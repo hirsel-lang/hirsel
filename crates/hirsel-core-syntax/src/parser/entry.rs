@@ -85,6 +85,11 @@ pub(crate) fn parse_derived(
     syntax.source = text.to_owned();
     p.tree.tokens = p.tokens;
     syntax.tree = p.tree;
+    if mode != ParseMode::Data
+        && let Err(diagnostic) = syntax.module_doc()
+    {
+        p.diagnostics.push(diagnostic);
+    }
     ParseOutput {
         syntax,
         diagnostics: p.diagnostics,

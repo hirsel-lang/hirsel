@@ -15,6 +15,7 @@ pub struct Interface<'a> {
 pub struct Module<'a> {
     pub path: Vec<String>,
     pub extends_core: bool,
+    pub doc: Option<String>,
     pub items: Vec<Declaration<'a>>,
 }
 
@@ -106,6 +107,7 @@ pub fn interface<'a>(
                         .module_at(&crate::package("core"), &path.modules)
                         .is_some(),
                 path: path.modules,
+                doc: file.syntax.module_doc().ok().flatten().map(|doc| doc.text),
                 items: Vec::new(),
             });
         for (ordinal, item) in file.syntax.items().enumerate() {
@@ -155,7 +157,13 @@ pub fn interface<'a>(
                 .items
                 .retain(|item| declaration_matches_filter(item, &needle));
         }
-        modules.retain(|module| !module.items.is_empty());
+        modules.retain(|module| {
+            !module.items.is_empty()
+                || module
+                    .doc
+                    .as_ref()
+                    .is_some_and(|doc| doc.to_ascii_lowercase().contains(&needle))
+        });
     }
     Ok(Interface {
         version: 1,

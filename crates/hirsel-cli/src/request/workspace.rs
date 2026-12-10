@@ -173,7 +173,10 @@ fn run_manifest(
     } else {
         BTreeMap::new()
     };
-    let skip_testless = test_mode && exact.is_empty() && !has_ad_hoc_test_root_limit(&invocation);
+    let skip_testless = test_mode
+        && exact.is_empty()
+        && !has_ad_hoc_test_root_limit(&invocation)
+        && !invocation.options.contains(&Opt::TestDoc);
     let mut filters: Vec<&str> = Vec::new();
     for option in &invocation.options {
         if let Opt::Filter(text) = option

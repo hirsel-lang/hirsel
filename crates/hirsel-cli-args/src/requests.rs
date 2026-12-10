@@ -705,6 +705,7 @@ pub enum CompilerOption {
     Interface,
     Json,
     Laws,
+    TestDoc,
     Libraries(String),
     LinkKit(String),
     ConsumerCompiler(String),

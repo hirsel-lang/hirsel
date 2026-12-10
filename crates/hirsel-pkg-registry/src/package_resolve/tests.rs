@@ -2,6 +2,62 @@ mod bruteforce;
 mod test_dependencies;
 
 #[test]
+fn package_topics_validate_and_do_not_enter_canonical_content() {
+    use super::*;
+    use crate::package_manifest::Manifest;
+    use std::fs;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hirsel.hcfg");
+    let manifest = |fields: &str| {
+        format!(
+            "pkg_v1.Package(name: \"fixture.test/demo\", version: \"1.0.0\", min_hirsel: \"0.5.0\", \
+             charge: ChargeV1, sources: [(\"demo.hirsel\", \"demo\")], dependencies: [], {fields})"
+        )
+    };
+    for (topics, expected) in [
+        (r#"Some(["bad_slug"])"#, "topics must match"),
+        (r#"Some(["Sql"])"#, "topics must match"),
+        (r#"Some(["a"])"#, "topics must match"),
+        (
+            r#"Some(["aa", "bb", "cc", "dd", "ee", "ff"])"#,
+            "at most five topics",
+        ),
+    ] {
+        let text = manifest(&format!("topics: {topics}"));
+        let error = Manifest::parse(text.as_bytes(), &path)
+            .err()
+            .expect("invalid topics");
+        assert!(error.contains(expected), "{text}\n{error}");
+    }
+
+    fs::write(
+        dir.path().join("demo.hirsel"),
+        "pub fn answer() -> u64 { 42u64 }\n",
+    )
+    .unwrap();
+    let store = PackageSources::new(Some(dir.path().join("store"))).unwrap();
+    let id = Id {
+        name: "fixture.test/demo".into(),
+        major: 1,
+    };
+    let pack = |fields: &str| {
+        fs::write(&path, manifest(fields)).unwrap();
+        let workspace = Workspace::discover(dir.path()).unwrap().unwrap();
+        let mut resolution = Resolution::resolve_pack(workspace, store.clone(), true, &id).unwrap();
+        let (_, archive) = resolution.make_archive(&id).unwrap();
+        (archive.head, archive.entries[&archive.head].encoded.clone())
+    };
+    let topics = r#"topics: Some(["sql", "db-2", "ab", "abcdefghijklmnopqrstuvwx", "cache"])"#;
+    let parsed = Manifest::parse(manifest(topics).as_bytes(), &path).unwrap();
+    assert_eq!(
+        parsed.package.unwrap().topics.unwrap(),
+        ["sql", "db-2", "ab", "abcdefghijklmnopqrstuvwx", "cache"],
+    );
+    assert_eq!(pack(""), pack(topics));
+}
+
+#[test]
 fn minimum_covers_a_transitive_selected_floor_not_just_its_tested_root() {
     use super::*;
     use crate::package_content::Content;

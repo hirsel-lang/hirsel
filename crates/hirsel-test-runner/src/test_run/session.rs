@@ -477,6 +477,8 @@ pub struct Prepare {
     pub failures: Option<(TestCache, PathBuf)>,
     /// The report rows of the package's refusal cases (PROG-4), decided before any test runs.
     pub refusals: Vec<serde_json::Value>,
+    /// Original locations for the generated module documentation tests.
+    pub doc_locations: Option<BTreeMap<DefPath, String>>,
     pub owner: Option<PackageId>,
     /// A filter or `--exact` chose the tests: the run cannot say what the
     /// suite misses, so it has no package reach section.
@@ -521,6 +523,7 @@ pub struct TestSession {
 /// a time; rows still report in unit order.
 pub struct Units {
     reporter: &'static dyn Reporter,
+    doc_locations: Option<BTreeMap<DefPath, String>>,
     product: Option<Arc<CheckProduct>>,
     options: NativeOptions,
     runner: Runner,
@@ -672,7 +675,8 @@ impl TestSession {
             || options.logical_charge_report.is_some()
             || !matches!(prepare.runner, Runner::Native);
         let jobs = if serial { 1 } else { prepare.jobs.get() };
-        let no_tests = instances.is_empty() && prepare.refusals.is_empty();
+        let no_tests =
+            instances.is_empty() && prepare.refusals.is_empty() && prepare.doc_locations.is_none();
         let reach = (prepare.laws && !prepare.explain)
             .then(|| prepare.owner.clone())
             .and_then(|owner| owner.or_else(|| Some(instances.first()?.0.0.package.clone())))
@@ -747,6 +751,7 @@ impl TestSession {
                 narrowed: prepare.narrowed,
                 no_tests,
                 reporter: prepare.reporter,
+                doc_locations: prepare.doc_locations,
                 json: prepare.json,
             },
             plan: Plan {

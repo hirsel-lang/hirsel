@@ -473,8 +473,11 @@ fn extract_package_overlay(
     sources: &[(Vec<String>, String, String)],
     out: &mut Vec<OverlaidDoc>,
 ) {
-    let mut by_module: BTreeMap<String, Vec<(String, String, String, Option<String>)>> =
-        BTreeMap::new();
+    struct Module {
+        doc: Option<String>,
+        declarations: Vec<(String, &'static str, String, Option<String>)>,
+    }
+    let mut by_module: BTreeMap<String, Module> = BTreeMap::new();
     let mut symbols = Symbols::default();
 
     for (module_path, _rel_file, text) in sources {
@@ -483,8 +486,16 @@ fn extract_package_overlay(
         } else {
             module_path.join("/")
         };
-        by_module.entry(mod_name.clone()).or_default();
         let parsed = parse(text, ParseMode::Source, &mut symbols);
+        let module = by_module.entry(mod_name).or_insert_with(|| Module {
+            doc: parsed
+                .syntax
+                .module_doc()
+                .ok()
+                .flatten()
+                .map(|doc| doc.text),
+            declarations: Vec::new(),
+        });
         for item in parsed.syntax.items() {
             let root = item.tree.node(item.root);
             let children = item.tree.children(item.root);
@@ -519,12 +530,9 @@ fn extract_package_overlay(
                 .any(|&child| item.tree.node(child).kind == NodeKind::Opaque);
             let sig = signature(item, def_kind, opaque).to_owned();
             let doc = doc_comment(item);
-            by_module.entry(mod_name.clone()).or_default().push((
-                name.to_owned(),
-                kind_str.to_owned(),
-                sig,
-                doc,
-            ));
+            module
+                .declarations
+                .push((name.to_owned(), kind_str, sig, doc));
         }
     }
 
@@ -533,9 +541,20 @@ fn extract_package_overlay(
         DocOrigin::Builtin { .. } => None,
     };
 
-    for (mod_name, decls) in by_module {
+    for (
+        mod_name,
+        Module {
+            doc,
+            declarations: decls,
+        },
+    ) in by_module
+    {
         let mod_id = format!("dep/{alias}/{mod_name}");
         let mut mod_md = format!("# `{alias}/{mod_name}`\n\n");
+        if let Some(doc) = &doc {
+            mod_md.push_str(doc);
+            mod_md.push_str("\n\n");
+        }
         for (name, kind_str, sig, doc) in &decls {
             let sym_id = format!("dep/{alias}/{mod_name}/{name}");
             let mut sym_md =
@@ -583,11 +602,17 @@ fn extract_package_overlay(
         }
 
         let mod_headings = parse_headings(&mod_md);
-        let mod_summary = format!(
-            "{} public declarations in `{alias}/{mod_name}`.",
-            decls.len()
+        let doc = doc.as_deref().unwrap_or("");
+        let mod_summary = doc.lines().next().map_or_else(
+            || {
+                format!(
+                    "{} public declarations in `{alias}/{mod_name}`.",
+                    decls.len()
+                )
+            },
+            |line| truncate_chars(line, 220),
         );
-        let mod_keywords = extract_keywords(&[alias, &mod_name, &mod_summary], 24);
+        let mod_keywords = extract_keywords(&[alias, &mod_name, &mod_summary, doc], 24);
         out.push(OverlaidDoc {
             record: IndexRecord {
                 id: mod_id.clone(),

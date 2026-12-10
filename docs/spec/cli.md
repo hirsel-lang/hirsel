@@ -2014,9 +2014,17 @@ Coverage never enters a law row.
 | Form | Runs |
 |---|---|
 | `hirsel test PKG` | One round with no seed. |
+| `hirsel test PKG --doc` | Run the fenced Hirsel examples in the package's module documentation. |
 | `--sim` | One round with seed zero. |
 | `--seed S` | One round with seed S. |
 | `--sim --seeds N [--seed-base K]` | N rounds beginning at K, or zero if omitted. A zero round count or a range past the last u64 is refused. |
+
+`--doc` runs each `hirsel` fence in a leading `//!` comment as statements in
+a test function. Reaching the end of the example passes the test. Refer to the
+documented package's public API as `package.member` for the root module and
+`package.module.member` for other modules. Failures identify the original
+source file and line.
+An empty set of module examples passes. Publication runs these examples before signing.
 
 `--explain` checks the selected package and prints the plan digest and each selected
 test and seed's bindings, eligibility, action and reason. It runs no tests and publishes

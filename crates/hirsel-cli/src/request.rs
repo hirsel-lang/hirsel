@@ -139,7 +139,7 @@ fn run_compiler_request(
         test_replay,
         test_laws,
         test_rerun,
-        test_schedule,
+        mut test_schedule,
         test_explain,
         test_since,
         mut test_cache,
@@ -185,7 +185,7 @@ fn run_compiler_request(
             (mode, Some(Ok(store)), None)
         }
     };
-    let pack_check = workspace_app.is_some();
+    let pack_check = workspace_app.is_some() && !test_schedule.doc;
     let mut package_stages = PackageStages::new(metrics.is_some());
     let mut foreign_symbols = None;
     let mut minimum = packages::Minimums::default();
@@ -227,7 +227,7 @@ fn run_compiler_request(
                 let selected = packages::selected(&workspace, dependency)?;
                 let library_root =
                     environment::libraries(libraries.as_deref(), source_core || source_std);
-                let include_tests = matches!(command, "check" | "test")
+                let include_tests = test_schedule.includes_test_sources(command)
                     || inspection
                         .as_ref()
                         .is_some_and(|option| option.includes_tests());
@@ -544,7 +544,7 @@ fn run_compiler_request(
             .flatten();
         CheckRequest::from_app(app, libraries, &store)?
     };
-    let test_exact = definition_path::resolve_request(&mut request, entry, test_exact)?;
+    let test_exact = test_schedule.resolve(&mut request, &mut package_owner, entry, test_exact)?;
     if let Some((lock, workspace)) = pending_lock {
         package_stages.measure("lock publication", || lock.commit(&workspace))?;
     }

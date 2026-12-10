@@ -1,3 +1,5 @@
+#[path = "publish_check.rs"]
+mod publish_check;
 #[path = "publish_minimum.rs"]
 mod publish_minimum;
 use super::output::admit_target;
@@ -206,7 +208,9 @@ pub(super) fn run(
                     hirsel_cli_package::registry_publish::run(
                         request,
                         |resolution, id, libraries, scratch| {
-                            check_registry_member(compiler, resolution, id, libraries, scratch)
+                            publish_check::check_registry_member(
+                                compiler, resolution, id, libraries, scratch,
+                            )
                         },
                         prove_registry_minimum,
                     ),
@@ -649,94 +653,6 @@ pub fn main(compiler: hirsel_core_ids::CompilerIdentity, mut args: Vec<String>) 
         std::process::exit(code);
     }
     std::process::exit(launch::admit(report_request_error(error.as_ref())))
-}
-
-fn check_registry_member(
-    compiler: hirsel_core_ids::CompilerIdentity,
-    resolution: &hirsel_pkg_registry::package_resolve::Resolution,
-    id: &hirsel_pkg::package_content::Id,
-    libraries: Option<&str>,
-    scratch: Option<&Path>,
-) -> hirsel_cli_package::registry_publish::contract::Result<()> {
-    use hirsel_cli_package::registry_publish::contract::Refusal;
-    use hirsel_envelope::RefusalCode;
-    let manifest = &resolution.workspace.members[id].manifest_path;
-    let refused = || {
-        Refusal::refused(
-            RefusalCode::RegistryCheckFailed,
-            format!("publish: {} does not check", manifest.display()),
-        )
-    };
-    let check = hirsel_cli_args::COMMANDS
-        .iter()
-        .find(|spec| spec.name == "check")
-        .unwrap();
-    let mut options = Vec::new();
-    if let Some(path) = libraries {
-        options.push(Opt::Libraries(path.to_owned()));
-    }
-    if let Some(path) = scratch {
-        options.push(Opt::Store(
-            path.join("compiler").to_string_lossy().into_owned(),
-        ));
-    }
-    let invocation = Request {
-        command: check,
-        positional: Some(manifest.parent().unwrap().to_string_lossy().into_owned()),
-        options,
-        arguments: Vec::new(),
-        typed: Vec::new(),
-    };
-    let app = resolution
-        .package_dir(
-            id,
-            false,
-            hirsel_core_driver::installation::installed_packages,
-        )
-        .map_err(|error| Refusal::refused(RefusalCode::RegistryCheckFailed, error))?;
-    let (checked, printed) = hirsel_guard::output::capture(|| {
-        match run_compiler_request(
-            compiler,
-            invocation,
-            check.name,
-            OutputKind::Executable,
-            false,
-            None,
-            None,
-            PackageInput::Captured(app),
-            None,
-            Default::default(),
-            None,
-            None,
-            None,
-        ) {
-            Ok(outcome) => Ok(outcome),
-            Err(error) => {
-                let diags = error
-                    .downcast_ref::<std::io::Error>()
-                    .and_then(|io_err| {
-                        io_err.get_ref().and_then(|c| {
-                            c.downcast_ref::<hirsel_core_driver::checked::RejectedCheck>()
-                        })
-                    })
-                    .and_then(|rejected| rejected.product.all_machine_diagnostics().ok())
-                    .unwrap_or_default();
-                report_request_error(error.as_ref());
-                Err(refused().with_diagnostics(diags))
-            }
-        }
-    });
-    for bytes in [&printed.err, &printed.out] {
-        eprint!("{}", String::from_utf8_lossy(bytes));
-    }
-    match checked {
-        Ok(Ok(Outcome::Exit(0))) => Ok(()),
-        Ok(Err(refusal)) => Err(refusal),
-        Ok(Ok(_)) => Err(refused()),
-        Err(_) => Err(Refusal::internal(
-            "the publish check terminated unexpectedly",
-        )),
-    }
 }
 
 pub(in crate::request) fn run_compiler(

@@ -530,7 +530,8 @@ limit.
 
 Return bindings in C order. `InterfaceV1` is the unfiltered interface projection of
 `hirsel inspect --interface --json` for the head package (version, package, modules with
-path, extends_core and items with definition, name, kind, signature and optional doc).
+path, extends_core, a nullable module doc and items with definition, name, kind,
+signature and optional doc).
 `Card` has the same fields and meanings as the §11 audit projection: `carried` maps export
 to `{takes,returns}`, `reached` maps export to `{kinds,operations,provided,contained,unresolved}`, and
 `verdict` is pure, conditional, unknown or the reached-kind list. `operations` is the set of

@@ -370,13 +370,22 @@ fn inspect_interface_and_empty_audit_use_current_package() {
         ".",
         "example.com/demo",
         "1.0.0",
-        "pub fn answer() -> u64 { 42u64 }",
+        "//! Answers to common questions.\n\n/// The answer.\npub fn answer() -> u64 { 42u64 }",
         "",
     );
     let implicit = PackageLaw::pass(law.run(&["inspect", "--interface"]));
     let explicit = PackageLaw::pass(law.run(&["inspect", ".", "--interface"]));
     assert_eq!(implicit, explicit);
     assert!(implicit.contains("pub fn answer() -> u64"), "{implicit}");
+    assert!(
+        implicit.contains("//! Answers to common questions."),
+        "{implicit}"
+    );
+    let json = PackageLaw::pass(law.run(&["inspect", "--interface", "--json"]));
+    let interface: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let module = &interface["result"]["modules"][0];
+    assert_eq!(module["doc"], "Answers to common questions.");
+    assert_eq!(module["items"][0]["doc"], "The answer.");
     assert_eq!(
         PackageLaw::pass(law.run(&["audit"])),
         "Audit complete, 0 dependency rows reported.\n"
@@ -386,6 +395,57 @@ fn inspect_interface_and_empty_audit_use_current_package() {
             .unwrap()["result"],
         serde_json::json!({"packages": [], "minimums": []})
     );
+}
+
+#[test]
+fn module_doc_examples_use_public_api_and_report_the_original_line() {
+    use hirsel_native_fixtures::PackageLaw;
+
+    let law = PackageLaw::new();
+    let source = "\n//! Usage.\n//! ```hirsel\n//! let answer = package.answer()\n//! let _: u64 = answer\n//! ```\n\n\
+                  /// ```hirsel\n/// invalid item example\n/// ```\n\
+                  pub fn answer() -> u64 { 42u64 }\nfn private_answer() -> u64 { 0u64 }\n";
+    law.library(".", "example.com/demo", "1.0.0", source, "");
+    let args = ["test", "--doc", "--backend", "eval"];
+    let report = PackageLaw::pass(law.run(&args));
+    assert!(report.contains("1 passed"), "{report}");
+
+    law.write(
+        "demo.hirsel",
+        source.replace(
+            "let _: u64 = answer",
+            "if answer == 42u64 { fail(\"example ran\") }",
+        ),
+    );
+    let (status, out, err) = law.run(&args);
+    let report = format!("{out}{err}");
+    assert_eq!(status, Some(1), "{report}");
+    assert!(
+        report.contains("example ran") && report.contains("demo.hirsel:5:"),
+        "{report}"
+    );
+
+    law.write(
+        "demo.hirsel",
+        source.replace("let _: u64 = answer", "let _: bool = answer"),
+    );
+    let (status, out, err) = law.run(&args);
+    let report = format!("{out}{err}");
+    assert_eq!(status, Some(1), "{report}");
+    assert!(report.contains("demo.hirsel:5:"), "{report}");
+
+    law.write(
+        "demo.hirsel",
+        source.replace("package.answer()", "package.private_answer()"),
+    );
+    let (status, out, err) = law.run(&args);
+    let report = format!("{out}{err}");
+    assert_eq!(status, Some(1), "{report}");
+    assert!(report.contains("demo.hirsel:4:"), "{report}");
+
+    law.library(".", "example.com/package", "1.0.0", source, "");
+    let report = PackageLaw::pass(law.run(&args));
+    assert!(report.contains("1 passed"), "{report}");
 }
 
 #[test]

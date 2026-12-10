@@ -137,6 +137,7 @@ flags! {
     Replay ["--replay"] => "Run each selected test in the recording build with recording on, then replay it and require Sealed.";
     ExpectVerdict ["--expect-verdict"] "VERDICT" => "With --replay, require each selected test's replay to end with VERDICT.";
     Laws ["--laws"] => "Observe settled law verdicts in the recording build.";
+    TestDoc ["--doc"] => "Run the Hirsel examples in this package's module documentation.";
     TestDebug ["--debug"] => "Keep determined failure tapes until hirsel cache gc --test-reports.";
     DebugReportBytes ["--debug-report-bytes"] "N" => "Retain at most N bytes of tapes in this debug report (default: 134217728; 0 retains none).";
     TapeOut ["--out"] "FILE" => "Create this private export file exclusively.";

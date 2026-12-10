@@ -491,8 +491,8 @@ fn project_interface(
                 if !modules.contains(&path.as_str()) {
                     continue;
                 }
-                if let Some(doc) = module.get("doc") {
-                    docs.insert(path.clone(), doc.clone());
+                if let Some(doc) = module["doc"].as_str() {
+                    docs.insert(path.clone(), Value::from(doc));
                 }
                 for item in module["items"].as_array().into_iter().flatten() {
                     exports.push(json!({

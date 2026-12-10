@@ -331,6 +331,21 @@ fn write_interface(
             println!("min_hirsel: {minimum}");
         }
         for module in interface.modules {
+            if let Some(doc) = module.doc {
+                println!(
+                    "{}@{}/{}",
+                    interface.package.name,
+                    interface.package.version,
+                    module.path.join("/")
+                );
+                for line in doc.lines() {
+                    if line.is_empty() {
+                        println!("  //!");
+                    } else {
+                        println!("  //! {line}");
+                    }
+                }
+            }
             for item in module.items {
                 println!("{}\t{}", item.definition, item.signature);
                 if let Some(doc) = item.doc {

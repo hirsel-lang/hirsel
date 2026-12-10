@@ -545,6 +545,7 @@ impl Reply {
         for module in &api.modules {
             self.strings(module.path.iter())?;
             self.write(&[u8::from(module.extends_core)])?;
+            self.optional(module.doc.as_deref())?;
             self.count(module.items.len())?;
             for item in &module.items {
                 self.text(&item.definition)?;

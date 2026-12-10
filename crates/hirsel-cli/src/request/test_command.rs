@@ -12,6 +12,9 @@ use hirsel_test_runner::{test_run, test_run::Runner};
 use std::num::NonZeroUsize;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+#[path = "test_docs.rs"]
+mod docs;
+pub(super) use docs::examples;
 
 /// The `--filter` values that select no test of the package. Their union
 /// selecting nothing skips a workspace member; the workspace refuses only a
@@ -153,6 +156,8 @@ impl Request<'_> {
                     tape: test_tape,
                     repro,
                     mut engines,
+                    doc: _,
+                    doc_locations,
                 },
             test_coverage,
             coverage,
@@ -179,8 +184,11 @@ impl Request<'_> {
         options.standalone |= corpus_path.is_some() || temporary_output.is_none() && !test_explain;
         let compiler = options.compiler;
         // Failures are recorded per package directory.
-        let scope =
+        let mut scope =
             std::fs::canonicalize(&repro.dir).or_else(|_| std::path::absolute(&repro.dir))?;
+        if doc_locations.is_some() {
+            scope.push(".hirsel-doc-examples");
+        }
         let remote_failed = remote.and_then(|remote| remote.failed.as_deref());
         let narrowed =
             test_failed || remote_failed.is_some() || !filter.is_empty() || !exact.is_empty();
@@ -348,6 +356,7 @@ impl Request<'_> {
                 outputs,
                 failures,
                 refusals,
+                doc_locations,
                 owner,
                 narrowed,
                 explain: test_explain,
@@ -415,6 +424,8 @@ impl Request<'_> {
 /// goes, and how it reproduces a failure.
 #[derive(Default)]
 pub(super) struct Schedule {
+    pub(super) doc: bool,
+    doc_locations: Option<std::collections::BTreeMap<DefPath, String>>,
     pub test_sweep: Option<TestSweep>,
     /// `--failed`: the instances that failed last in this package directory.
     pub failed: bool,
@@ -435,6 +446,24 @@ pub(super) struct Schedule {
 }
 
 impl Schedule {
+    pub(super) fn includes_test_sources(&self, command: &str) -> bool {
+        matches!(command, "check" | "test") && !self.doc
+    }
+
+    pub(super) fn resolve(
+        &mut self,
+        request: &mut CheckRequest,
+        owner: &mut Option<PackageId>,
+        entry: Option<String>,
+        exact: Vec<String>,
+    ) -> std::io::Result<Vec<DefPath>> {
+        if self.doc {
+            request.capture_sources()?;
+            self.doc_locations = Some(docs::add_examples(request, owner)?);
+        }
+        crate::definition_path::resolve_request(request, entry, exact)
+    }
+
     /// Whether LLVM is one of the engines, so libLLVM must load.
     pub(super) fn runs_llvm(&self) -> bool {
         self.engines.contains(&Engine::Native(Backend::Llvm))

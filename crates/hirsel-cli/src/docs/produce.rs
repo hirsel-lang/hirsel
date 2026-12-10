@@ -546,7 +546,7 @@ fn collect_symbols(
             facts,
             &mut interfaces,
         )?;
-        emit_interface(&iface, &key, &interfaces[&key], index, &mut docs);
+        emit_interface(&iface, &key, index, &mut docs);
     }
 
     // 2. Checked toolchain packages shipped in <prefix>/core-packages/*.hpkg
@@ -583,7 +583,7 @@ fn collect_symbols(
                     facts,
                     &mut interfaces,
                 )?;
-                emit_interface(&iface, &key, &interfaces[&key], index, &mut docs);
+                emit_interface(&iface, &key, index, &mut docs);
             }
         }
     }
@@ -613,11 +613,10 @@ fn record_interface(
 fn emit_interface(
     iface: &Interface<'_>,
     pkg_label: &str,
-    checked: &Value,
     index: &mut Vec<IndexRecord>,
     docs: &mut Vec<DocDocument>,
 ) {
-    for (number, module) in iface.modules.iter().enumerate() {
+    for module in &iface.modules {
         let mod_path = if module.path.is_empty() {
             iface.package.name.clone()
         } else {
@@ -630,7 +629,7 @@ fn emit_interface(
             mod_md.push_str("\n_Extends `core`._\n");
         }
         mod_md.push('\n');
-        let module_doc = checked["modules"][number]["doc"].as_str();
+        let module_doc = module.doc.as_deref();
         if let Some(doc) = module_doc {
             mod_md.push_str(doc);
             mod_md.push_str("\n\n");
@@ -714,7 +713,15 @@ fn emit_interface(
                 },
                 |line| truncate_chars(line, 220),
             );
-        let kw = extract_keywords(&[pkg_label, &mod_path, &member_names, &summary], 32);
+        let kw = extract_keywords(
+            &[
+                pkg_label,
+                &mod_path,
+                &member_names,
+                module_doc.unwrap_or(""),
+            ],
+            32,
+        );
         index.push(IndexRecord {
             id: mod_id.clone(),
             section: "symbols".into(),

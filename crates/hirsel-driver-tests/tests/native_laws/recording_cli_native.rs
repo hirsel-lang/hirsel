@@ -232,7 +232,7 @@ pub fn main() -> Result[(), Exit] { Ok(()) }
         serde_json::json!({
             "version": 1,
             "package": {"name": "local/app", "version": "1"},
-            "modules": [{"path": ["main"], "extends_core": false, "items": [
+            "modules": [{"path": ["main"], "extends_core": false, "doc": null, "items": [
                 {"definition": "local/app@1/main/Token", "name": "Token", "kind": "type", "signature": "pub opaque type Token"},
                 {"definition": "local/app@1/main/echo", "name": "echo", "kind": "function", "signature": "pub fn echo[T: plain](x: T, output: Stdout) -> T waits"},
                 {"definition": "local/app@1/main/main", "name": "main", "kind": "function", "signature": "pub fn main() -> Result[(), Exit]"}
@@ -346,7 +346,7 @@ pub fn spare() -> u64 { 0u64 }
         serde_json::json!({
             "version": 1,
             "package": {"name": "local/counter", "version": "2"},
-            "modules": [{"path": ["counter"], "extends_core": false, "items": [
+            "modules": [{"path": ["counter"], "extends_core": false, "doc": null, "items": [
                 {"definition": "local/counter@2/counter/main", "name": "main", "kind": "function", "signature": "pub fn main() -> Result[(), Exit]"},
                 {"definition": "local/counter@2/counter/count", "name": "count", "kind": "function", "signature": "pub fn count() -> u64"},
                 {"definition": "local/counter@2/counter/spare", "name": "spare", "kind": "function", "signature": "pub fn spare() -> u64"}

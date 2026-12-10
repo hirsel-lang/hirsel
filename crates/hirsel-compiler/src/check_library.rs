@@ -240,6 +240,8 @@ pub struct InterfaceV1 {
 pub struct InterfaceModule {
     pub path: Vec<String>,
     pub extends_core: bool,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub doc: Option<String>,
     pub items: Vec<InterfaceItem>,
 }
 

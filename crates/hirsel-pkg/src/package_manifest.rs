@@ -78,6 +78,8 @@ pub struct Package {
     pub min_hirsel: Option<Core>,
     /// The one-line summary a registry release of this package carries.
     pub description: Option<String>,
+    /// Registry discovery slugs, outside canonical library content.
+    pub topics: Option<Vec<String>>,
     /// LANG-16: every `loop` and `while` in this package's own sources states
     /// `limit` or `forever`. Outside canonical library content.
     pub stated_loops: bool,
@@ -675,6 +677,7 @@ impl Manifest {
             version,
             min_hirsel,
             description: package.description,
+            topics: package.topics,
             comptime,
             stated_loops: package.stated_loops.unwrap_or(false),
             inherit_charge,

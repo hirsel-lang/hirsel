@@ -19,7 +19,7 @@ line-comment  = "//", { non-newline-scalar } ;
 
 A `non-newline-scalar` is any scalar other than LF and CR. Tokens are formed by longest
 match, except that no float literal begins directly after a `.` token, so `p.0.1` is `p`,
-`.`, `0`, `.`, `1`. `///` is a documentation comment and otherwise a comment.
+`.`, `0`, `.`, `1`. `///` and `//!` are documentation comments.
 
 No token spans a newline, so every line tokenizes on its own. `//` is the only comment:
 there are no block comments, and `/*` is refused as one invalid token running to the end
@@ -186,6 +186,12 @@ deeper, and after a `-`, which ends its line.
 A `///` run documents the declaration, including its leading attributes, or
 schema field immediately after it. An ordinary comment or blank line breaks
 attachment. The formatter preserves blank lines that detach a documentation run.
+
+A contiguous `//!` run at the top of a module's primary source file documents the
+module. When multiple files contribute to one module, its first package-relative
+source path in byte order is primary. A blank line ends the run. Module docs
+allow up to 4096 bytes of Markdown without raw HTML and at most one fenced Hirsel
+example of up to 30 lines.
 
 The formatter tries to fit argument lists, parameters, generic parameters,
 type arguments, array literals, tuples, and constructor payloads and patterns

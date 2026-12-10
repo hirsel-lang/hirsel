@@ -232,7 +232,7 @@ fn producer_builds_signed_sidecar_and_consumer_distinguishes_missing_mismatch_an
     write_synthetic_toolchain_hpkg(
         &prefix,
         "store",
-        b"/// Open a durable store handle.\npub fn ping() -> u64 { 1u64 }\nfn secret() -> u64 { 0u64 }\n",
+        b"//! Durable handles.\n//!\n//! ```hirsel\n//! let n = package.api.ping()\n//! ```\n\n/// Open a durable store handle.\npub fn ping() -> u64 { 1u64 }\nfn secret() -> u64 { 0u64 }\n",
     );
 
     let tag = Tag::try_from("v0.4.6-pre".to_owned()).unwrap();
@@ -303,6 +303,16 @@ fn producer_builds_signed_sidecar_and_consumer_distinguishes_missing_mismatch_an
     let guides = verified.load_section("guides").unwrap();
     assert!(guides.documents.iter().any(|d| d.id == "guide/primer"));
     let symbols = verified.load_section("symbols").unwrap();
+    let module = symbols
+        .documents
+        .iter()
+        .find(|doc| doc.id == "module/store@1/api")
+        .unwrap();
+    assert!(
+        module
+            .text
+            .contains("Durable handles.\n\n```hirsel\nlet n = package.api.ping()\n```")
+    );
     assert!(
         symbols
             .documents
@@ -607,7 +617,7 @@ fn locked_dependency_overlay_is_read_only_labels_third_party_and_never_loads_pro
             Source {
                 module: vec!["widget".into()],
                 bytes: bytes::Bytes::from_static(
-                    b"/// Render a widget.\npub fn render_widget(x: u64) -> u64 { x }\nfn internal_only() -> u64 { 0u64 }\n",
+                    b"//! Widget rendering guide.\n\n/// Render a widget.\npub fn render_widget(x: u64) -> u64 { x }\nfn internal_only() -> u64 { 0u64 }\n",
                 ),
             },
         )]),
@@ -761,6 +771,9 @@ fn locked_dependency_overlay_is_read_only_labels_third_party_and_never_loads_pro
     // Show overlaid dependency symbol carries untrusted third-party banner and provenance.
     let shown = execute_show(&sidecar, &overlay, "dep/widget/widget/render_widget").unwrap();
     assert!(shown.text.contains("pub fn render_widget(x: u64) -> u64"));
+    let module = execute_show(&sidecar, &overlay, "dep/widget/widget").unwrap();
+    assert!(module.text.contains("Widget rendering guide."));
+    assert_eq!(module.origin, shown.origin);
     assert!(
         shown
             .origin

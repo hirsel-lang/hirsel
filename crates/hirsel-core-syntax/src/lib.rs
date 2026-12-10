@@ -7,6 +7,7 @@ mod format;
 mod grammar;
 mod lexer;
 mod literals;
+mod module_docs;
 #[cfg(feature = "formatter")]
 mod package_format;
 mod parser;
@@ -27,6 +28,7 @@ pub use lexer::{LexOutput, lex};
 pub use literals::{
     FormatSpec, byte_value, character_value, cooked_into, quoted_bytes, quoted_into,
 };
+pub use module_docs::{DocExample, ModuleDoc};
 #[cfg(feature = "formatter")]
 pub use package_format::{
     FormatAction, FormatRefusal, FormatReport, format_paths, format_sources, source_inputs,

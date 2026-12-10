@@ -240,6 +240,49 @@ fn lang_1_documentation_comments_are_otherwise_comments() {
     assert!(parsed(text).diagnostics.is_empty());
 }
 
+#[test]
+fn module_doc_attachment_and_limits() {
+    let text = "\n//! Overview.\n//! ```hirsel\n//! let x = 1u64\n//! ```\n\n/// Item.\nfn f() {}\n//! Detached.\n";
+    let output = parsed(text);
+    assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+    let doc = output.syntax.module_doc().unwrap().unwrap();
+    assert_eq!(doc.text, "Overview.\n```hirsel\nlet x = 1u64\n```");
+    let example = doc.example.unwrap();
+    assert_eq!(example.line, 4);
+    assert_eq!(example.text, "let x = 1u64");
+    assert_eq!(
+        output
+            .syntax
+            .item(0)
+            .doc_before(output.syntax.item(0).file_offset)
+            .as_deref(),
+        Some("Item.")
+    );
+    for (doc, expected) in [
+        (format!("//! {}", "é".repeat(2049)), "4096 bytes"),
+        (
+            format!("//! ```hirsel\n{}//! ```", "//! 0u64\n".repeat(31)),
+            "30 lines",
+        ),
+        (
+            "//! ```hirsel\n//! ```\n//! ```hirsel\n//! ```".to_owned(),
+            "only one",
+        ),
+        (
+            "//! <mark>raw HTML</mark>".to_owned(),
+            "raw HTML is forbidden",
+        ),
+    ] {
+        let output = parsed(&doc);
+        assert_eq!(output.diagnostics.len(), 1, "{doc}");
+        assert!(
+            output.diagnostics[0].message.contains(expected),
+            "{:?}",
+            output.diagnostics
+        );
+    }
+}
+
 // B2: `/*` opens no comment; it is one invalid token to its line end, and the next line lexes.
 #[test]
 fn lang_1_block_comments_are_refused() {

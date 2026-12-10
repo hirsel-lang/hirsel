@@ -11,12 +11,21 @@ impl Units {
         pending: Option<Pending>,
     ) {
         let (test, seed, engine) = self.instances[unit].clone();
+        let doc = self
+            .doc_locations
+            .as_ref()
+            .and_then(|sites| sites.get(&test));
         let (json, several) = (self.json, self.engines);
         let label = match (seed, several) {
             (None, false) => test.to_string(),
             (Some(seed), false) => format!("{test} (seed {seed})"),
             (None, true) => format!("{test} ({})", engine.name()),
             (Some(seed), true) => format!("{test} (seed {seed}, {})", engine.name()),
+        };
+        let label = if let Some(site) = doc {
+            format!("{label} ({site})")
+        } else {
+            label
         };
         let Some(result) = result else {
             if !json {
@@ -149,6 +158,12 @@ impl Units {
                 row
             }
         };
+        if let Some(site) = doc
+            && let Some(failure) = row.get_mut("failure")
+            && failure["site"].is_null()
+        {
+            failure["site"] = site.as_str().into();
+        }
         if let Some(seed) = seed {
             row["seed"] = seed.into();
         }

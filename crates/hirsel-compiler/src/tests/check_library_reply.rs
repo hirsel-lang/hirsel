@@ -56,7 +56,9 @@ fn check_library_worker_reply_matches_strict_reader() {
         &[(
             "wire.hirsel",
             &["wire"],
-            br#"/// Resolve a hostname.
+            br#"//! Name resolution helpers.
+
+/// Resolve a hostname.
 pub fn resolve(n: Net) waits {
     let mut ips: List[Ip] = list.new()
     let _ = host.resolve(n, "example.test", mut ips, Never)
@@ -98,6 +100,10 @@ pub fn pure() -> u64 { 1 }
     ));
     assert_eq!(checked.canonical_json_bytes().unwrap(), checked.facts_bytes);
     assert_eq!(
+        checked.interface.modules[0].doc.as_deref(),
+        Some("Name resolution helpers.")
+    );
+    assert_eq!(
         checked.interface.modules[0]
             .items
             .iter()
@@ -128,6 +134,15 @@ pub fn pure() -> u64 { 1 }
     assert_fields::<AuthorityCard>(authority);
     assert_fields::<CarriedAuthority>(&authority["carried"]["wire/resolve"]);
     assert_fields::<ReachedAuthority>(&authority["reached"]["wire/resolve"]);
+
+    let mut previous_layout = reply.clone();
+    previous_layout["interface"]["modules"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("doc")
+        .unwrap();
+    let error = serde_json::from_value::<CheckedLibrary>(previous_layout).unwrap_err();
+    assert_eq!(error.to_string(), "missing field `doc`");
 
     reply["authority"]["reached"]["wire/resolve"]
         .as_object_mut()

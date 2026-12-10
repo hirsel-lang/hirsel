@@ -170,6 +170,7 @@ impl CompilerFlags {
                 }
                 Opt::Replay => flags.test_replay = true,
                 Opt::Laws => flags.test_laws = true,
+                Opt::TestDoc => flags.test_schedule.doc = true,
                 Opt::TestDebug => flags.test_schedule.debug = true,
                 Opt::DebugReportBytes(value) => {
                     let bytes = (!value.is_empty()
@@ -492,6 +493,9 @@ impl CompilerFlags {
         } else {
             settings::BUILD_ROOT
         })?;
+        if flags.test_schedule.doc {
+            flags.root_limit.get_or_insert(settings::TEST_DEFAULT_ROOT);
+        }
         let native = matches!(command, "build" | "run" | "tape replay" | "test");
         if native {
             flags.workers = settings
