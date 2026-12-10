@@ -70,7 +70,7 @@ def tape_capture(name, duration_ms, incarnation=None):
 
 def registration_for(name, listen=b"127.0.0.1:0"):
     return (field(name) + field(b"tenant") + b"\x01"
-            + field(listen) + u32(0) * 6 + field(b"") + u32(0) * 2)
+            + field(listen) + u32(0) * 6 + field(b"") + u32(0) * 3)
 
 
 def tape_refusals(state, offered, pin):
@@ -207,7 +207,7 @@ def session(host, state, operator, control, ingress):
             "60000", "1000", "64", "64", "64", "4096", "4096", "1", "10",
             "1048576", "60000", "-", "1", "1048576", "00" * 32, str(os.geteuid()), "-",
             "1048576", "65536", "268435456", "536870912", "262144", "1048576",
-            str(state), f"{os.uname().machine}-unknown-linux-gnu", "4096", "4"]
+            str(state), f"{os.uname().machine}-unknown-linux-gnu", "4096", "4", "1"]
     env = dict(os.environ, HIRSEL_OPERATOR_LISTEN=f"{os.getpid()}:3:{os.geteuid()}")
     with subprocess.Popen([host, *args], cwd=state, env=env, pass_fds=(3,)) as child:
         with control.accept()[0] as ctl:

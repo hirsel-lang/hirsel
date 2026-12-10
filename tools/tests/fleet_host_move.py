@@ -202,7 +202,7 @@ def move(hirsel, work, receipt):
         bucket.stop_epoch = epoch + 1
         started_ns = time.monotonic_ns()
         receipt["checkpoint"] = "drain and held claim reply"
-        assert run("fleet", "drain", "2", "--state", control)["record"]["accepted"]
+        assert run("fleet", "drain", "2", "--state", control)["result"]["record"]["accepted"]
         assert bucket.claimed.wait(60), "the destination never claimed the source's Store"
         assert head_frames(bucket.claimed_head)[0x00E0][24] == 0, "handoff requires a Permit"
         assert status(target)["store_id"] is None, "PlaceOpened preceded the claim reply"
@@ -232,7 +232,7 @@ def move(hirsel, work, receipt):
         until("the source continued serving after handoff",
               lambda: status(source)["health"] == "StartFailed" and not serving(source.launcher))
         assert swap(hirsel, env, target.state, target.listen, 175) == 174
-        assert run("fleet", "drain", "2", "--wait=60s", "--state", control)["record"]["completed"]
+        assert run("fleet", "drain", "2", "--wait=60s", "--state", control)["result"]["record"]["completed"]
         assert not bucket.denied
         receipt["checkpoint"] = "verify the recovery I/O budget"
         recovery_io_budget(bucket, started_ns, released_ns, acknowledged_ns, stale_attempted)
