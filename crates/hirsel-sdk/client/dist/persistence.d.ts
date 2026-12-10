@@ -26,6 +26,16 @@ export type RetainedOutcome = Exclude<Outcome<Uint8Array>, {
     tag: 'LocalRefusal';
     value: string;
 };
+export interface OwedDelivery {
+    readonly unit: bigint;
+    readonly index: number;
+    readonly epoch: bigint;
+    readonly stream: string;
+    readonly version?: bigint;
+    readonly outcome: Exclude<Outcome<Uint8Array>, {
+        tag: 'Abandoned' | 'InDoubt';
+    }>;
+}
 export interface Stored {
     readonly queue: bigint;
     readonly key: string;
@@ -36,13 +46,28 @@ export interface Stored {
     readonly args: Uint8Array;
     readonly at: number;
     readonly deadlineMs?: number;
+    readonly position?: bigint;
     readonly sent?: true;
+    readonly delivery?: OwedDelivery;
     readonly retained?: {
         readonly outcome: RetainedOutcome;
         readonly deliveryVersion?: bigint;
     };
 }
+export interface QueueHeader {
+    token: bigint;
+    epoch: bigint;
+    genesis: boolean;
+    history: {
+        hi: bigint;
+        lo: bigint;
+    };
+    branch: number;
+    settled?: bigint;
+    allocated?: bigint;
+}
 export interface StreamRecord {
+    ordered?: QueueHeader;
     readonly caller: Caller | null;
     next: bigint;
     pending?: Pending;
@@ -51,7 +76,7 @@ export interface StreamRecord {
     minter: bigint | null;
     sent: boolean;
 }
-export declare const RECOVERY_VERSION = 7;
+export declare const RECOVERY_VERSION = 8;
 export interface Installation {
     readonly version: typeof RECOVERY_VERSION;
     readonly installation: bigint;

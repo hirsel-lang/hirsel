@@ -16,13 +16,13 @@ import {intentBytes} from './publication-driver.js';
 export interface Item {
   record: Stored; readonly key: string; readonly queue: Queue; readonly call: QueuedCall;
   // The submission write has committed. Nothing is dispatched before it.
-  slotIndex?: number; durable: boolean; withdrawn?: true;
+  slotIndex?: number; inFlight?: bigint; durable: boolean; withdrawn?: true;
   // The lane whose stream position the intent is bound to, or the LocalItem id of its one send.
   lane?: Lane; local?: bigint;
 }
 // A queue this client owns or has adopted (CLIENT-SPEC §6 "Queues"). `items` are its unsettled
 // intents in order. `lane` is the stream it keeps while it holds one.
-export interface Queue { readonly token: bigint; bytes?: Uint8Array; lease?: Lease; readonly items: Fifo<Item>; records: number; ownKey?: string; lane?: Lane }
+export interface Queue { readonly token: bigint; stream?: string; bytes?: Uint8Array; lease?: Lease; readonly items: Fifo<Item>; records: number; ownKey?: string; lane?: Lane }
 export interface Settlement { readonly edits: QueueEdits; applied(): void }
 export interface Adopted { readonly edits: QueueEdits; readonly restore: PendingIntent[]; readonly fates: Fate[] }
 
@@ -79,7 +79,9 @@ export class Queues {
     this.deadlines = new Deadlines(host.clock, () => { void host.enqueue(() => this.sweep()).catch(silent); });
   }
 
-  // Each owned queue can dispatch at most its head.
+  owned(): Iterable<Queue> { return this.held; }
+
+  // Pending queues with durable submissions.
   get width(): number {
     if (!this.held.size) return 0;
     let active = 0;
@@ -161,7 +163,10 @@ export class Queues {
     return lease;
   }
   private watch(queue: Queue, lease: Lease): void {
-    void lease.lost.then(() => { if (this.held.has(queue)) void this.host.enqueue(() => this.host.leaseLost()).catch(silent); });
+    void lease.lost.then(() => { if (this.held.has(queue) && queue.lease === lease) {
+      queue.lease = undefined;
+      void this.host.enqueue(() => this.host.leaseLost()).catch(silent);
+    } });
   }
 
   // Takes the lease of every queue of the last bound Caller whose owner holds none. `leased`
@@ -182,18 +187,15 @@ export class Queues {
       if (records.some(record => { const stream = bound.get(queueKey(token, record.order)); return stream !== undefined && !leased.has(stream); })) continue;
       const lease = await this.host.storage.lock(queueLock(state, token), false);
       if (!lease) continue;
-      const queue: Queue = {token, lease, items: new Fifo<Item>(), records: 0};
+      const owed = records.find(record => record.delivery)?.delivery;
+      const stream = owed?.stream ?? state.directory.find(name => state.streams[name]?.ordered?.token === token && !state.streams[name].retired);
+      const queue: Queue = {token, stream, lease, items: new Fifo<Item>(), records: 0};
       this.held.add(queue);
       this.watch(queue, lease);
       records.sort((a, b) => a.order < b.order ? -1 : 1);
       for (let record of records) {
         const key = queueKey(token, record.order);
         if (record.caller === null && state.caller !== null) record = edits[key] = {...record, caller: state.caller};
-        // The one send of an unrecovered entry left, and its reply never arrived.
-        if (record.sent && !record.retained) {
-          record = edits[key] = {...record, retained: {outcome: unknown}};
-          fates.push(fateOf(record));
-        }
         const binding = this.host.bindingFor(record.want);
         const call: QueuedCall = {want: record.want, args: record.args, intent: record.intent, order: record.order,
           binding, queue: key, resolve: silent, reject: silent};
@@ -201,17 +203,22 @@ export class Queues {
         queue.records++;
         this.byKey.set(key, item);
         this.byIntent.set(record.intent, item);
-        if (!record.retained) { queue.items.add(item); this.schedule(item); }
-        restore.push(this.pendingIntent(item, state.streams[bound.get(key) ?? '']?.pending?.p));
+        if (record.delivery || !record.retained) { queue.items.add(item); this.schedule(item); }
+        restore.push(this.pendingIntent(item, record.position ?? state.streams[bound.get(key) ?? '']?.pending?.p));
       }
     }
     return {edits, restore, fates};
   }
   private pendingIntent({record}: Item, p?: bigint): PendingIntent {
-    const phase: IntentPhase = record.retained ? {tag: 'Retained', value: fateOutcome(record.retained)}
+    const phase: IntentPhase = !record.delivery && record.retained ? {tag: 'Retained', value: fateOutcome(record.retained)}
       : p !== undefined ? {tag: 'Persisted', value: p} : {tag: 'Queued'};
     return {intent: intentBytes(record.intent), queue: intentBytes(record.queue), order: record.order, entry: record.want,
       arguments: record.args, phase};
+  }
+  dispatched(items: readonly Item[]): void {
+    this.host.reduce({tag: 'IntentPhases', updates: items.flatMap(({record}) =>
+      record.position === undefined ? [] : [{intent: record.intent, phase: {tag: 'Sent' as const, value: record.position}}])});
+    for (const item of items) this.schedule(item);
   }
   // Attaches a recovered lane to the intent its position is bound to.
   attach(lane: Lane): boolean {
@@ -273,7 +280,7 @@ export class Queues {
     if (now >= record.at + this.host.ageMs) return 'QueueAge';
   }
   private waiting(item: Item): boolean {
-    return item.durable && !item.lane && item.local === undefined && !item.record.retained;
+    return item.durable && !item.lane && item.local === undefined && item.record.position === undefined && !item.record.sent && !item.record.retained;
   }
   private schedule(item: Item): void {
     const {call, record} = item;
@@ -311,8 +318,13 @@ export class Queues {
     for (const item of this.byIntent.values()) {
       // An intent whose submission write is still running is refused by that write.
       if (item.record.retained || item.lane || !item.durable) continue;
-      if (item.local !== undefined || item.record.sent) this.detach(item, undefined, unknown);
+      if (item.local !== undefined || item.record.sent || item.record.position !== undefined) this.detach(item, undefined, unknown);
       else this.detach(item, error);
+    }
+  }
+  rejectDispatched(error: Error): void {
+    for (const item of this.byIntent.values()) {
+      if (!item.record.retained && (item.record.position !== undefined || item.record.sent)) this.detach(item, error);
     }
   }
   // A caller whose deadline passes after the send stops waiting. The queue still waits.
@@ -346,7 +358,7 @@ export class Queues {
     }
     if (queue.items.first) return;
     queue.lane = undefined;
-    if (queue.records !== 0) return;
+    if (queue.records !== 0 || (queue.stream && queue.ownKey !== undefined)) return;
     this.held.delete(queue);
     if (queue.ownKey !== undefined) this.own.delete(queue.ownKey);
     void queue.lease?.release();
@@ -361,6 +373,10 @@ export class Queues {
     edits[item.key] = success ? null : {...item.record, retained: {outcome, ...(deliveryVersion !== undefined && {deliveryVersion})}};
     return item;
   }
+  present(items: readonly Item[]): void {
+    this.host.reduce({tag: 'IntentPhases', updates: items.flatMap(({record}) =>
+      record.retained ? [{intent: record.intent, phase: {tag: 'Retained' as const, value: fateOutcome(record.retained)}}] : [])});
+  }
   applySettlement(item: Item, edits: QueueEdits): void {
     const record = edits[item.key];
     if (record) {
@@ -372,6 +388,9 @@ export class Queues {
   }
   private returnedError({call, record}: Item, bytes: Uint8Array): boolean {
     return call.failed ? call.failed(bytes) : this.host.returnedError?.(record.want, bytes) ?? false;
+  }
+  publish(item: Item, outcome: Outcome<Uint8Array>, deliveryVersion: bigint): void {
+    this.host.record({call: item.call, fate: {intent: item.record.intent, outcome, deliveryVersion}});
   }
   // Settles intents that hold no stream position, in one write, and publishes their Fates.
   async finish(ended: ReadonlyArray<readonly [Item, Outcome<Uint8Array> | RetainedOutcome, bigint?]>): Promise<void> {
@@ -429,7 +448,12 @@ export class Queues {
       }
     }
     return {edits, applied: () => {
-      for (const item of ended) this.applySettlement(item, edits);
+      for (const queue of this.held) queue.stream = undefined;
+      for (const item of ended) {
+        const ordered = item.record.position !== undefined || item.record.sent;
+        this.applySettlement(item, edits);
+        if (ordered) this.host.record({fate: {intent: item.record.intent, outcome: unknown}, call: item.call});
+      }
       for (const [key, record] of Object.entries(edits)) {
         const item = this.byKey.get(key)!;
         item.record = item.record.retained ? {...item.record, caller} : record;

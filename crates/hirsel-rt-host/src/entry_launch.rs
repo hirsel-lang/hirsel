@@ -182,6 +182,7 @@ pub(super) struct LaunchOptions<'a> {
     pub(super) wake: bool,
     pub(super) wake_phases: bool,
     pub(super) generation: Option<u64>,
+    pub(super) asset_generation: Option<[u8; 32]>,
     pub(super) install_child: Option<u64>,
     pub(super) move_envelope: Vec<u8>,
     pub(super) dev_store: bool,
@@ -290,6 +291,7 @@ pub(super) unsafe fn parse<'a, const OUTPUT_ONLY: bool>(
     let mut wake = false;
     let mut wake_phases = false;
     let mut generation = None;
+    let mut asset_generation = None;
     let mut install_child = None;
     let mut move_envelope = None;
     let mut dev_store = false;
@@ -418,6 +420,10 @@ pub(super) unsafe fn parse<'a, const OUTPUT_ONLY: bool>(
             dev_store = true;
             prefix += 1;
             break;
+        } else if let Some(value) = argument.strip_prefix(b"--hirsel-asset-generation=") {
+            if asset_generation.replace(prepare_hex(value)?).is_some() {
+                return Err(io::Error::from_raw_os_error(libc::EINVAL).into());
+            }
         } else if let Some(value) = argument.strip_prefix(b"--hirsel-generation=") {
             let parsed = std::str::from_utf8(value)
                 .ok()
@@ -592,6 +598,7 @@ pub(super) unsafe fn parse<'a, const OUTPUT_ONLY: bool>(
         wake,
         wake_phases,
         generation,
+        asset_generation,
         install_child,
         move_envelope: move_envelope.unwrap_or_default(),
         dev_store,

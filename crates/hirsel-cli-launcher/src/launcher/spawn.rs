@@ -545,6 +545,10 @@ pub(super) fn spawn_child(
         );
     }
     if let Some(tree) = assets {
+        command.arg(format!(
+            "--hirsel-asset-generation={}",
+            hex::encode(&launch.generation)
+        ));
         let slot = Application::Assets;
         slots.push((tree, slot));
         command.env(

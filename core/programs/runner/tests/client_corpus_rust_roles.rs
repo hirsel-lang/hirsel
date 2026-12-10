@@ -39,6 +39,7 @@ pub fn entry_validators_follow_the_entry_variant() -> Law {
             vec![complete],
             Vec::new(),
             Vec::new(),
+            Vec::new(),
         ))?;
         require(
             peer.page()?
@@ -55,6 +56,7 @@ pub fn entry_validators_follow_the_entry_variant() -> Law {
             Server::Holder,
             0,
             vec![delta],
+            Vec::new(),
             Vec::new(),
             Vec::new(),
         ))?;
@@ -82,6 +84,7 @@ pub fn entry_validators_follow_the_entry_variant() -> Law {
         Server::Holder,
         0,
         vec![complete],
+        Vec::new(),
         Vec::new(),
         Vec::new(),
     ))?;
@@ -167,10 +170,10 @@ pub(super) fn call_routes(file: &Path) -> Law {
         };
         let reply = match route.get("wire").text() {
             Some("CallItem") => {
-                let [item] = stream.as_slice() else {
+                let [CallStart::StreamStart(n, item)] = stream.as_slice() else {
                     return Err(format!("{kind} must use CallItem"));
                 };
-                require(local.is_empty(), "a stored call carried a local item")?;
+                require(local.is_empty() && *n as usize == item.arg.len(), "invalid stored start")?;
                 let stream_id = stream_id.get_or_insert_with(|| item.stream.clone());
                 require(
                     item.slot == slot as u32
@@ -184,21 +187,21 @@ pub(super) fn call_routes(file: &Path) -> Law {
                     p: item.p,
                     outcome: outcome.clone(),
                 };
-                Frame::Batch(1, Server::Holder, 0, Vec::new(), vec![done], Vec::new())
+                Frame::Batch(1, Server::Holder, 0, Vec::new(), vec![done], Vec::new(), Vec::new())
             }
             Some("LocalItem") => {
-                let [item] = local.as_slice() else {
+                let [CallStart::LocalStart(n, item)] = stream.as_slice() else {
                     return Err("missing LocalItem".into());
                 };
                 require(
-                    stream.is_empty() && item.slot == slot as u32 && item.arg == id,
+                    local.is_empty() && *n as usize == item.arg.len() && item.slot == slot as u32 && item.arg == id,
                     "wrong local slot or arguments",
                 )?;
                 let done = LocalDone {
                     id: item.id,
                     outcome: outcome.clone(),
                 };
-                Frame::Batch(1, Server::Holder, 0, Vec::new(), Vec::new(), vec![done])
+                Frame::Batch(1, Server::Holder, 0, Vec::new(), Vec::new(), vec![done], Vec::new())
             }
             _ => return Err("unknown wire list".into()),
         };

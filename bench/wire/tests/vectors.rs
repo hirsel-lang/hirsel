@@ -525,7 +525,7 @@ fn frame_vectors_match_w3a_and_decode_strictly() -> Result<()> {
             );
         }
     }
-    println!("matched {} canonical hirsel.13 vectors", vectors.len());
+    println!("matched {} canonical hirsel.14 vectors", vectors.len());
     assert!(codec::decode(&[255; 16]).is_err());
     assert!(codec::decode(&bytes("0000000000000000ffffffff")).is_err());
     Ok(())

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 
-export function signalLaws({signals,setup,ready,want,bytes,row,complete,delta,batch,settle,returned,entries}) {
+export function signalLaws({signals,setup,ready,want,bytes,row,complete,delta,batch,queueReply,settle,returned,entries}) {
   // The board's calls are one entry, registered as `main/board`. Each call's argument names the
   // projection the law gave it, so every intent has its own preview body.
   const raw={decode:b=>b.slice()};
@@ -20,11 +20,11 @@ export function signalLaws({signals,setup,ready,want,bytes,row,complete,delta,ba
     const left=subscribe(), right=second ? subscribe() : undefined;
     await settle();
     const emit=async(version,groups,outcomes=[])=>{
-      h.server.emit(h.server.sockets.at(-1),batch(BigInt(version),groups,outcomes));
+      h.server.emit(h.server.sockets.at(-1),batch(BigInt(version),groups,[],outcomes));
       await settle();
     };
     // Answers the i-th Call the server received: each in-flight call has its own stream.
-    const done=(i,outcome=returned(8))=>{const {stream,p}=h.server.calls[i].frame;return {stream,p,outcome};};
+    const done=(i,outcome=returned(8))=>queueReply(h.server.calls[i],outcome);
     await emit(1,[complete(0,[row(0,1,10)],bytes(4)),...(second ? [complete(1,[row(0,1,20)])] : [])]);
     // Each call names its own queue, so the calls of one law are in flight together.
     const call=project=>{
@@ -150,8 +150,8 @@ export function signalLaws({signals,setup,ready,want,bytes,row,complete,delta,ba
       const wire={slot:0,key:bytes(0,0,2,31,0,0,0,0,0,0,0,7),value:{tag:'Some',value:bytes(1,0,0,0,9)}};
       // Ok(Reply {n: 8}): the u32 tag 0, then n as a u64.
       const outcome={tag:'Returned',value:bytes(0,0,0,0,8,0,0,0,0,0,0,0)};
-      const {stream,p}=h.server.calls.at(-1).frame;
-      await send(batch(2n,[delta(0,[wire])],[{stream,p,outcome}]));
+      const reply=queueReply(h.server.calls.at(-1),outcome);
+      await send(batch(2n,[delta(0,[wire])],[],[reply]));
       assert.deepEqual(await confirmation,{tag:'Returned',value:{tag:'Ok',value:{n:8n}}});
       assert.equal(decodedChanges.length,1,'confirming an empty-slot insert must emit no second change');
       assert.strictEqual(decoded.map('rows').value,index);
@@ -262,7 +262,9 @@ export function signalLaws({signals,setup,ready,want,bytes,row,complete,delta,ba
       assert.deepEqual(changes.map(({change})=>change),[{invalidated:true,replaced:false,rows:[]}]);
       await settle(); await time.advance(50);
       assert.equal(server.calls.length,2);
-      await emit(1,[],[done(0)]);
+      assert.deepEqual(server.calls[1].frame.stream,server.calls[0].frame.stream);
+      assert.equal(server.calls[1].frame.p,server.calls[0].frame.p);
+      await emit(1,[],[done(1)]);
       assert.equal((await result).tag,'Returned');
       assert.deepEqual(sub.get(0,bytes(1)),{tag:'Pending'});
       assert.equal(changes.length,1);

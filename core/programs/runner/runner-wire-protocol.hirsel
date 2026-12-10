@@ -23,6 +23,34 @@ pub type LocalItem: codec + send {
     trace: Option[std.telemetry.Context],
 }
 
+pub type QueueCallItem: codec + send {
+    handle: u64,
+    epoch: u64,
+    key: Bytes,
+    position: u64,
+    slot: u32,
+    deadline_ms: u32,
+    arg: Bytes,
+    trace: Option[std.telemetry.Context],
+}
+
+// The length is the whole encoded argument. The byte string in the item is its first piece.
+pub type CallStart: codec + send =
+    StreamStart(u32, CallItem)
+    | LocalStart(u32, LocalItem)
+    | NumberedStart(u32, QueueCallItem)
+    | OnceStart(u32, QueueCallItem)
+
+pub fn inline_stream(take item: CallItem) -> CallStart {
+    let length: u32 = int.narrow(list.len(item.arg))
+    StreamStart(length, take item)
+}
+
+pub fn inline_local(take item: LocalItem) -> CallStart {
+    let length: u32 = int.narrow(list.len(item.arg))
+    LocalStart(length, take item)
+}
+
 pub type LocalDone: codec + send {
     id: u64,
     outcome: Outcome,
@@ -41,20 +69,88 @@ pub type Refusal: codec + shareable + send =
     | Behind(store.Position)
     | RoomMembershipQuota(limit: u32)
 
+pub type SettledCursor: codec + send {
+    handle: u64,
+    epoch: u64,
+    through: u64,
+}
+
+pub type QueuePendingSize: codec + send {
+    slot: u32,
+    argument_bytes: u32,
+    request_bytes: u64,
+}
+
+pub type ResumeQueue: codec + send {
+    history: store.StoreId,
+    branch: u32,
+    stream: StreamId,
+    binding: store.format.QueueBinding,
+    epoch: u64,
+    settled: Option[u64],
+    allocated: Option[u64],
+    genesis: bool,
+    pending: List[QueuePendingSize],
+}
+
+pub type QueueResult: codec + send =
+    Decided(Outcome)
+    | OnceDecided(Outcome)
+    | RetryNumbered(Outcome)
+    | RetryOnce(Outcome)
+    | Settled(u64)
+
+pub type QueueReply: codec + send {
+    send_id: u64,
+    handle: u64,
+    epoch: u64,
+    position: u64,
+    result: QueueResult,
+}
+
+pub type QueuePlacementStatus: codec + send =
+    Owned(u64, Option[u64], Option[u64])
+    | OwnershipLost
+    | HistoryMissing
+    | InvalidCursor
+    | QueueFull
+    | TooEarly(u64)
+    | QueueCapacity(u64, u64, u64)
+
+pub type QueueLimits: codec + shareable + send {
+    item_bytes: u32,
+    positions: u32,
+    retained_bytes: u64,
+}
+
 pub type Frame: codec + send =
     Hello(List[Want], WindowWant, Option[store.Position])
-    | Call(List[CallItem], List[LocalItem])
+    | Call(List[CallStart], List[SettledCursor])
     | Subscribe(u32, u32, Bytes, Option[Bytes], Option[Freshness], Option[std.telemetry.Context])
     | Unsubscribe(u32)
-    | Welcome(Caller, u64, CallCredit, u32, u64, Bytes, String, u64, u64, u64, store.StoreId, u32)
+    | Welcome(
+        Caller,
+        u64,
+        CallCredit,
+        u32,
+        u64,
+        Bytes,
+        String,
+        u64,
+        u64,
+        u64,
+        store.StoreId,
+        u32,
+        QueueLimits,
+    )
     | Placed(Entry)
-    | Batch(u64, Server, u64, List[Group], List[Done], List[LocalDone])
+    | Batch(u64, Server, u64, List[Group], List[Done], List[LocalDone], List[QueueReply])
     | Ended(u32, Outcome)
-    | Reset(u64, Server, u64, List[Done], List[LocalDone])
+    | Reset(u64, Server, u64, List[Done], List[LocalDone], List[QueueReply])
     | Set(u32, Option[Bytes])
     | Send(u32, Option[u32], Bytes)
     | Live(List[Part])
-    | Window(u64, WindowWant, u64, u64)
+    | Window(u64, WindowWant, u64, u64, List[SettledCursor])
     | Credit(u64, CallCredit)
     | WindowRefused(u64, u32, u32)
     | SubjectTooLong(u64, u64)
@@ -64,20 +160,28 @@ pub type Frame: codec + send =
     | Latest(StreamId)
     | LatestPosition(StreamId, Option[(u64, Bytes)])
     | RefusedOpen(Refusal)
+    | QueueResume(ResumeQueue)
+    | QueueReady(StreamId, u64, QueuePlacementStatus)
+    | CallPiece(u64, u32, Bytes)
+    | Revoked(u64)
 
 pub const CALL_FRAME_HEADER_BYTES: u64 = 12u64
 
-pub const CALL_ITEM_HEADER_BYTES: u64 = 40u64
+pub const CALL_ITEM_HEADER_BYTES: u64 = 48u64
 
-pub const LOCAL_ITEM_HEADER_BYTES: u64 = 24u64
+pub const LOCAL_ITEM_HEADER_BYTES: u64 = 32u64
+
+const QUEUE_ITEM_HEADER_BYTES: u64 = 52u64
+
+pub const CALL_PIECE_HEADER_BYTES: u64 = 20u64
 
 const WIRE_FRAME_MAX: u64 = 262144u64
 
 const POSITION_BYTES: u64 = 28u64
 
-const WELCOME_HEADER_BYTES: u64 = 109u64
+const WELCOME_HEADER_BYTES: u64 = 125u64
 
-const BATCH_HEADER_BYTES: u64 = 36u64
+const BATCH_HEADER_BYTES: u64 = 40u64
 
 const COMPLETE_HEADER_BYTES: u64 = 16u64
 
@@ -92,7 +196,7 @@ pub fn wire_socket_frame_floor() -> u64 noalloc {
     socket_frame_at_least(WIRE_FRAME_FLOOR)
 }
 
-const RESET_HEADER_BYTES: u64 = 32u64
+const RESET_HEADER_BYTES: u64 = 36u64
 
 pub fn single_call(
     stream: StreamId,
@@ -101,10 +205,17 @@ pub fn single_call(
     deadline_ms: u32,
     take arg: Bytes,
 ) -> Frame {
-    let mut items: List[CallItem] = list.with_capacity(1u64)
+    let mut items: List[CallStart] = list.with_capacity(1u64)
     list.push(
         mut items,
-        CallItem(stream, p, slot: wire_slot, deadline_ms, arg: take arg, trace: None),
+        inline_stream(CallItem(
+            stream,
+            p,
+            slot: wire_slot,
+            deadline_ms,
+            arg: take arg,
+            trace: None,
+        )),
     )
     Call(take items, list.new())
 }
@@ -177,6 +288,13 @@ fn trace_payload(trace: Option[std.telemetry.Context]) -> u64 noalloc {
     }
 }
 
+fn prefix_bytes(prefix: Option[u64]) -> u64 noalloc {
+    match prefix {
+        Some(_) => 8u64,
+        None => 0u64,
+    }
+}
+
 fn wire_optional_bytes(b: Option[Bytes]) -> u64 noalloc {
     match b {
         Some(value) => 4u64 + list.len(value),
@@ -222,6 +340,21 @@ fn wire_part_size(p: Part) -> u64 noalloc {
     }
 }
 
+fn queue_reply_bytes(rows: List[QueueReply]) -> u64 noalloc {
+    let mut size = 0u64
+    for row in rows {
+        size += 36u64
+            + match row.result {
+                Decided(value)
+                    | OnceDecided(value)
+                    | RetryNumbered(value)
+                    | RetryOnce(value) => wire_done_size(value) - DONE_POSITION_BYTES,
+                Settled(_) => 8u64,
+            }
+    }
+    size
+}
+
 fn wire_output_size(f: Frame) -> u64 noalloc {
     match f {
         Hello(wanted, _, bookmark) => {
@@ -237,16 +370,16 @@ fn wire_output_size(f: Frame) -> u64 noalloc {
             }
             size
         },
-        Call(calls, local) => {
-            let mut size = CALL_FRAME_HEADER_BYTES
-            for item in calls {
-                size += CALL_ITEM_HEADER_BYTES + list.len(item.arg) + trace_payload(item.trace)
-            }
-            for item in local {
-                size += LOCAL_ITEM_HEADER_BYTES + list.len(item.arg) + trace_payload(item.trace)
+        Call(items, cursors) => {
+            let mut size = CALL_FRAME_HEADER_BYTES + 24u64 * list.len(cursors)
+            for item in items {
+                let (_, initial, _, bytes_on_wire) = start_lengths(item)
+                size += bytes_on_wire + initial
             }
             size
         },
+        Revoked(_) => 12u64,
+        CallPiece(_, _, data) => CALL_PIECE_HEADER_BYTES + list.len(data),
         Subscribe(
             _,
             _,
@@ -278,6 +411,7 @@ fn wire_output_size(f: Frame) -> u64 noalloc {
             _,
             _,
             _,
+            _,
         ) => WELCOME_HEADER_BYTES
             + list.len(caller.subject)
             + list.len(digest)
@@ -292,7 +426,9 @@ fn wire_output_size(f: Frame) -> u64 noalloc {
             groups,
             done,
             local,
+            queued,
         ) => BATCH_HEADER_BYTES
+            + queue_reply_bytes(queued)
             + wire_groups_size(groups)
             + wire_done_bytes(done)
             + wire_local_done_bytes(local),
@@ -302,7 +438,11 @@ fn wire_output_size(f: Frame) -> u64 noalloc {
             _,
             done,
             local,
-        ) => RESET_HEADER_BYTES + wire_done_bytes(done) + wire_local_done_bytes(local),
+            queued,
+        ) => RESET_HEADER_BYTES
+            + queue_reply_bytes(queued)
+            + wire_done_bytes(done)
+            + wire_local_done_bytes(local),
         Ended(_, o) => 8u64 + wire_done_size(o) - DONE_POSITION_BYTES,
         Set(_, state) => 12u64 + wire_optional_bytes(state),
         Send(_, destination, message) => 16u64
@@ -321,7 +461,7 @@ fn wire_output_size(f: Frame) -> u64 noalloc {
             }
             size
         },
-        Window(..) => 44u64,
+        Window(_, _, _, _, cursors) => 48u64 + list.len(cursors) * 24u64,
         Credit(..) => 40u64,
         WindowRefused(..) => 20u64,
         SubjectTooLong(..) => 20u64,
@@ -337,6 +477,19 @@ fn wire_output_size(f: Frame) -> u64 noalloc {
                     0u64
                 }
             ),
+        QueueResume(
+            claim,
+        ) => 93u64
+            + prefix_bytes(claim.settled)
+            + prefix_bytes(claim.allocated)
+            + QUEUE_PENDING_BYTES * list.len(claim.pending),
+        QueueReady(_, _, status) => 32u64
+            + match status {
+                Owned(_, c, q) => 16u64 + prefix_bytes(c) + prefix_bytes(q),
+                TooEarly(_) => 8u64,
+                QueueCapacity(_, _, _) => 24u64,
+                _ => 0u64,
+            },
         RefusedOpen(why) => wire_done_size(Refused(why)) - DONE_POSITION_BYTES,
     }
 }
@@ -463,14 +616,14 @@ fn materialize_frame(take frame: Frame, tapes: List[OwedGroup]) -> Frame {
     if list.len(tapes) == 0u64 {
         return take frame
     }
-    let Batch(version, by, age_ms, _, take done, take local) = take frame else {
+    let Batch(version, by, age_ms, _, take done, take local, take queued) = take frame else {
         fail("runner: group tapes outside Batch")
     }
     let mut groups: List[Group] = list.with_capacity(list.len(tapes))
     for group in tapes {
         list.push(mut groups, unpack_group(group))
     }
-    Batch(version, by, age_ms, take groups, take done, take local)
+    Batch(version, by, age_ms, take groups, take done, take local, take queued)
 }
 
 fn put_batch_prefix(mut dst: Bytes, version: u64, by: Server, age_ms: u64) {
@@ -489,7 +642,7 @@ fn encode_published_frame(
     if list.len(tapes) == 0u64 {
         return row_frame(framing, frame)
     }
-    let Batch(version, by, age_ms, extra_groups, done, local) = view frame else {
+    let Batch(version, by, age_ms, extra_groups, done, local, queued) = view frame else {
         fail("runner: group tapes outside Batch")
     }
     let size = wire_output_size(frame) + cached_groups_size(tapes)
@@ -523,6 +676,8 @@ fn encode_published_frame(
             std.codec.encode(outcomes, mut bytes_out, done) ?=> |_| 1011u16
             let locals: std.codec.Codec[List[LocalDone]] = std.codec.of_list()
             std.codec.encode(locals, mut bytes_out, local) ?=> |_| 1011u16
+            let replies: std.codec.Codec[List[QueueReply]] = std.codec.of_list()
+            std.codec.encode(replies, mut bytes_out, queued) ?=> |_| 1011u16
             Ok(())
         },
     )?
@@ -543,7 +698,15 @@ fn filter_output_groups(
         external: external,
         check: check,
     ) = take output
-    let Batch(version, by, age_ms, take groups, take done, take local) = take frame else {
+    let Batch(
+        version,
+        by,
+        age_ms,
+        take groups,
+        take done,
+        take local,
+        take queued,
+    ) = take frame else {
         return None
     }
     let mut held = take groups
@@ -568,11 +731,12 @@ fn filter_output_groups(
     if !content
         && list.len(done) == 0u64
         && list.len(packed_rows) == 0u64
-        && list.len(local) == 0u64 {
+        && list.len(local) == 0u64
+        && list.len(queued) == 0u64 {
         return None
     }
     Some(WireOutput(
-        frame: Batch(version, by, age_ms, take held, take done, take local),
+        frame: Batch(version, by, age_ms, take held, take done, take local, take queued),
         encoded: take packed_rows,
         tapes: take tapes,
         marks: take marks,
@@ -654,8 +818,8 @@ fn wire_problem(c: WireConfig, target_size: u64) -> Option[StartError] {
     if c.socket.pending_max > 1024u64 {
         return exceeds("socket.pending_max", c.socket.pending_max, 1024u64)
     }
-    if c.budget > 1048576u64 {
-        return exceeds("budget", c.budget, 1048576u64)
+    if c.budget > WIRE_SESSION_CEILING {
+        return exceeds("budget", c.budget, WIRE_SESSION_CEILING)
     }
     if c.max_subs == 0u64 {
         return Some(Missing("max_subs"))
@@ -697,20 +861,129 @@ fn wire_problem(c: WireConfig, target_size: u64) -> Option[StartError] {
     None
 }
 
-// The stream item layout from CallItem's codec. The caller has consumed the tag and count.
-fn wire_call_item(b: Bytes, mut next: u64) -> Result[(u32, u64, u64), u16] noalloc {
+// (declared argument size, initial bytes, slot, encoded metadata)
+fn start_lengths(item: CallStart) -> (u32, u64, u32, u64) noalloc {
+    match item {
+        StreamStart(
+            n,
+            v,
+        ) => (n, list.len(v.arg), v.slot, CALL_ITEM_HEADER_BYTES + trace_payload(v.trace)),
+        LocalStart(
+            n,
+            v,
+        ) => (n, list.len(v.arg), v.slot, LOCAL_ITEM_HEADER_BYTES + trace_payload(v.trace)),
+        NumberedStart(n, v)
+            | OnceStart(
+                n,
+                v,
+            ) => (
+            n,
+            list.len(v.arg),
+            v.slot,
+            QUEUE_ITEM_HEADER_BYTES + list.len(v.key) + trace_payload(v.trace),
+        ),
+    }
+}
+
+// One call grant covers the whole start and the exact number of subsequent messages.
+fn start_charge(
+    declared: u32,
+    initial: u64,
+    metadata: u64,
+    frame_max: u64,
+) -> Result[u64, u16] noalloc {
+    let length: u64 = int.widen(declared)
+    if initial > length || frame_max <= CALL_PIECE_HEADER_BYTES {
+        return Error(1007u16)
+    }
+    let left = length - initial
+    let width = frame_max - CALL_PIECE_HEADER_BYTES
+    let pieces = if left == 0u64 {
+        0u64
+    } else {
+        1u64 + (left - 1u64) / width
+    }
+    let charge = metadata + length + pieces * CALL_PIECE_HEADER_BYTES
+    if charge > int.widen(int.U32_MAX) {
+        return Error(1008u16)
+    }
+    Ok(charge)
+}
+
+// A sender puts an incomplete start in its own frame, filling the available initial bytes.
+pub fn inline_capacity(metadata: u64, frame_max: u64) -> u64 noalloc {
+    int.saturating_sub(frame_max, CALL_FRAME_HEADER_BYTES + metadata)
+}
+
+pub fn client_start_cost(length: u64, metadata: u64, frame_max: u64) -> u64 noalloc {
+    if length > int.widen(int.U32_MAX) || frame_max < CALL_FRAME_HEADER_BYTES + metadata {
+        return int.U64_MAX
+    }
+    match start_charge(
+        int.narrow(length),
+        order.min(length, inline_capacity(metadata, frame_max)),
+        metadata,
+        frame_max,
+    ) {
+        Ok(cost) => cost,
+        Error(_) => int.U64_MAX,
+    }
+}
+
+type StartSpan {
+    slot: u32,
+    tag: u32,
+    declared: u32,
+    key_lo: u64,
+    key_hi: u64,
+    lo: u64,
+    hi: u64,
+}
+
+// Inspect one tagged start without allocating its key or argument.
+fn wire_call_item(b: Bytes, mut next: u64) -> Result[StartSpan, u16] noalloc {
     let size = list.len(b)
-    if size - next < CALL_ITEM_HEADER_BYTES {
+    if next > size || size - next < 8u64 {
         return Error(1007u16)
     }
-    let slot: u32 = list.word_le(b, next + 24u64)
-    let arg_len: u32 = list.word_le(b, next + CALL_ITEM_HEADER_BYTES - 8u64)
-    let lo = next + CALL_ITEM_HEADER_BYTES - 4u64
-    let n: u64 = int.widen(arg_len)
-    if n > size - lo {
+    let tag: u32 = list.word_le(b, next)
+    let declared: u32 = list.word_le(b, next + 4u64)
+    next += 8u64
+    let mut key_lo = next
+    let mut key_hi = next
+    match tag {
+        0u32 => {
+            if size - next < 16u64 {
+                return Error(1007u16)
+            }
+            next += 16u64
+        },
+        1u32 => (),
+        2u32 | 3u32 => {
+            if size - next < 20u64 {
+                return Error(1007u16)
+            }
+            let key_length: u32 = list.word_le(b, next + 16u64)
+            key_lo = next + 20u64
+            if int.widen(key_length) > size - key_lo {
+                return Error(1007u16)
+            }
+            key_hi = key_lo + int.widen(key_length)
+            next = key_hi
+        },
+        _ => return Error(1007u16),
+    }
+    // Position or local ID, slot, deadline, byte count, then the trace option.
+    if size - next < 20u64 {
         return Error(1007u16)
     }
-    let hi = lo + n
+    let slot: u32 = list.word_le(b, next + 8u64)
+    let length: u32 = list.word_le(b, next + 16u64)
+    let lo = next + 20u64
+    if length > declared || int.widen(length) > size - lo {
+        return Error(1007u16)
+    }
+    let hi = lo + int.widen(length)
     if size - hi < 4u64 {
         return Error(1007u16)
     }
@@ -721,56 +994,121 @@ fn wire_call_item(b: Bytes, mut next: u64) -> Result[(u32, u64, u64), u16] noall
     } else if present != 0u32 {
         return Error(1007u16)
     }
-    Ok((slot, lo, hi))
+    Ok(StartSpan(slot, tag, declared, key_lo, key_hi, lo, hi))
 }
 
-// Read both list counts without constructing any items. Stop on an over-credit
-// message even when its claimed argument count would fail typed decoding too.
-fn wire_call_cost(b: Bytes, remaining: CreditAmount) -> Result[CreditAmount, u16] noalloc {
-    let size = list.len(b)
-    if size < CALL_FRAME_HEADER_BYTES {
+fn wire_call_cost(
+    b: Bytes,
+    remaining: CreditAmount,
+    frame_max: u64,
+) -> Result[CreditAmount, u16] noalloc {
+    if list.len(b) < CALL_FRAME_HEADER_BYTES {
         return Error(1007u16)
     }
     let count: u32 = list.word_le(b, 4u64)
     let calls: u64 = int.widen(count)
-    let bytes_spent = size - CALL_FRAME_HEADER_BYTES
-    if count > CALLS_MAX || calls > remaining.calls || bytes_spent > remaining.byte_count {
+    if count == 0u32 || count > CALLS_MAX || calls > remaining.calls {
         return Error(1008u16)
     }
     let mut next = 8u64
+    let mut bytes_spent = 0u64
     for _ in 0 .. calls {
-        let _ = wire_call_item(b, mut next)?
+        let start = next
+        let span = wire_call_item(b, mut next)?
+        let initial = span.hi - span.lo
+        bytes_spent += start_charge(span.declared, initial, next - start - initial, frame_max)?
+        if bytes_spent > remaining.byte_count {
+            return Error(1008u16)
+        }
     }
-    if size - next < 4u64 {
-        return Error(1007u16)
-    }
-    let local: u32 = list.word_le(b, next)
-    let local_calls: u64 = int.widen(local)
-    let all = calls + local_calls
-    let max_calls: u64 = int.widen(CALLS_MAX)
-    if all == 0u64 || all > max_calls || all > remaining.calls {
-        return Error(1008u16)
-    }
-    Ok(CreditAmount(calls: all, byte_count: bytes_spent))
+    wire_counted_tail(b, next, 24u64, WIRE_WANTS_MAX)?
+    Ok(CreditAmount(calls, byte_count: bytes_spent))
 }
 
-fn wire_input_cost(b: Bytes, remaining: CreditAmount) -> Result[Option[CreditAmount], u16] noalloc {
+const QUEUE_PENDING_MAX: u64 = 64u64
+const QUEUE_PENDING_BYTES: u64 = 16u64
+
+// The two control lists fit in the fixed receive loan, including both optional prefixes.
+fn queue_control_max(tag: u32) -> u64 noalloc {
+    if tag == 12u32 {
+        48u64 + 24u64 * WIRE_WANTS_MAX
+    } else {
+        109u64 + QUEUE_PENDING_BYTES * QUEUE_PENDING_MAX
+    }
+}
+
+fn wire_counted_tail(b: Bytes, at: u64, width: u64, maximum: u64) -> Result[(), u16] noalloc {
+    let size = list.len(b)
+    if at > size || size - at < 4u64 {
+        return Error(1007u16)
+    }
+    let count: u32 = list.word_le(b, at)
+    let rows: u64 = int.widen(count)
+    if rows > maximum {
+        return Error(1008u16)
+    }
+    if size - at - 4u64 != rows * width {
+        return Error(1007u16)
+    }
+    Ok(())
+}
+
+fn wire_queue_control(b: Bytes, tag: u32) -> Result[(), u16] noalloc {
+    if tag == 12u32 {
+        return wire_counted_tail(b, 44u64, 24u64, WIRE_WANTS_MAX)
+    }
+    // history, branch, stream, binding and epoch precede the two optional positions.
+    let mut at = 80u64
+    for _ in 0u64 .. 2u64 {
+        if at > list.len(b) || list.len(b) - at < 4u64 {
+            return Error(1007u16)
+        }
+        let present: u32 = list.word_le(b, at)
+        if present > 1u32 {
+            return Error(1007u16)
+        }
+        at += 4u64 + 8u64 * int.widen(present)
+    }
+    if at >= list.len(b) || b[at] > 1u8 {
+        return Error(1007u16)
+    }
+    wire_counted_tail(b, at + 1u64, QUEUE_PENDING_BYTES, QUEUE_PENDING_MAX)
+}
+
+fn wire_input_cost(
+    b: Bytes,
+    remaining: CreditAmount,
+    frame_max: u64,
+) -> Result[Option[CreditAmount], u16] noalloc {
     if list.len(b) < 4u64 {
         return Error(1007u16)
     }
     let tag: u32 = list.word_le(b, 0u64)
-    if tag > 3u32 && tag != 9u32 && tag != 10u32 && tag != 12u32 && tag != 17u32 && tag != 19u32 {
+    if tag > 3u32
+        && tag != 9u32
+        && tag != 10u32
+        && tag != 12u32
+        && tag != 17u32
+        && tag != 19u32
+        && tag != 22u32 {
         return Error(1007u16)
     }
+    if tag == 12u32 || tag == 22u32 {
+        wire_queue_control(b, tag)?
+    }
     if tag == 1u32 {
-        Ok(Some(wire_call_cost(b, remaining)?))
+        Ok(Some(wire_call_cost(b, remaining, frame_max)?))
     } else {
         Ok(None)
     }
 }
 
-fn wire_decode(b: Bytes, remaining: CreditAmount) -> Result[(Frame, Option[CreditAmount]), u16] {
-    let cost = wire_input_cost(b, remaining)?
+fn wire_decode(
+    b: Bytes,
+    remaining: CreditAmount,
+    frame_max: u64,
+) -> Result[(Frame, Option[CreditAmount]), u16] {
+    let cost = wire_input_cost(b, remaining, frame_max)?
     let codec: std.codec.Codec[Frame] = std.codec.of()
     Ok((std.codec.decode(codec, b) ?=> |_| 1007u16, cost))
 }

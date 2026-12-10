@@ -25,6 +25,7 @@ type SiteExchange: send {
     pending: std.wsock.Pending,
     config: std.wsock.Config,
     dir: Dir,
+    deployment: Arc[Bytes],
     path: String,
     respond: Option[SiteResponder],
     clock: Clock,
@@ -49,10 +50,11 @@ fn opening_routes() -> List[(String, String)] {
 fn opening_document(
     target: Bytes,
     status: Latest[Status],
+    deployment: Bytes,
 ) -> Result[Option[(bool, String)], Capacity] {
     let path = list.slice(target, 0u64, uri_path_end(target))
     if path == string.as_bytes("/hirsel/status") {
-        return Ok(Some(status_response(latest.read(status))?))
+        return Ok(Some(status_response(latest.read(status), deployment)?))
     }
     if path == string.as_bytes("/hirsel/manifest.json") {
         let current = latest.read(status)
@@ -68,6 +70,7 @@ fn serve_site_exchange(take job: SiteExchange) waits {
         pending: take pending,
         config,
         dir,
+        deployment: take deployment,
         path: take site_path,
         respond,
         clock,
@@ -97,7 +100,7 @@ fn serve_site_exchange(take job: SiteExchange) waits {
                 if method == b"GET" || method == b"HEAD" {
                     if let Some(
                         (ready, take body),
-                    ) = opening_document(path, life.status) ?=> Allocation {
+                    ) = opening_document(path, life.status, deployment) ?=> Allocation {
                         let code = if ready {
                             200u16
                         } else {
@@ -111,7 +114,9 @@ fn serve_site_exchange(take job: SiteExchange) waits {
                 }
             }
             if let Some(handler) = respond {
-                return Ok(Some(handler(method, target, dir, site_path, report)?))
+                let mut reply = handler(method, target, dir, site_path, report)?
+                stamp_deployment(mut reply, deployment)?
+                return Ok(Some(take reply))
             }
             Ok(Some(std.http.response(404u16, b"", true)?))
         },
@@ -139,6 +144,7 @@ fn opening_chunk(
     config: std.wsock.Config,
     proxies: List[std.net.Prefix],
     lifecycle: Option[ServeDrain],
+    deployment: Bytes,
     clock: Clock,
 ) -> OpeningProgress waits {
     if host.mono_ns(clock) >= opening.until {
@@ -177,7 +183,16 @@ fn opening_chunk(
         if status != 0u16 {
             (None, clone(string.as_bytes(std.wsock.refusal_head(status))))
         } else {
-            opening_reply(read.input, read.head, opening.source, config, proxies, lifecycle, clock)
+            opening_reply(
+                read.input,
+                read.head,
+                opening.source,
+                config,
+                proxies,
+                lifecycle,
+                deployment,
+                clock,
+            )
         }
     } else {
         return OpenFailed
@@ -201,13 +216,14 @@ fn opening_reply(
     config: std.wsock.Config,
     proxies: List[std.net.Prefix],
     lifecycle: Option[ServeDrain],
+    deployment: Bytes,
     clock: Clock,
 ) -> (Option[(Ip, Option[Bytes])], Bytes) {
     if let Some(life) = lifecycle {
         let path = list.slice(input, head.target.start, head.target.end)
         let method = list.slice(input, head.method.start, head.method.end)
         if method == b"GET" || method == b"HEAD" {
-            let Ok(served) = opening_document(path, life.status) else {
+            let Ok(served) = opening_document(path, life.status, deployment) else {
                 return (None, b"")
             }
             if let Some((ready, take body)) = served {
@@ -405,5 +421,111 @@ fn start_socket_refusal(
             id,
             task.spawn(tasks, bytes 16384u64, take job, refuse_managed_socket),
         )
+    }
+}
+
+fn wire_open_after_flush[G: send](mut s: WireSession[G]) noalloc {
+    if let Flushing(..) = s.seat.handshake {
+        let prior = replace(mut s.seat.handshake, AwaitHello(None))
+        s.seat.handshake = match take prior {
+            Flushing(
+                caller: take caller,
+                entries: take entries,
+            ) => Open(caller: take caller, entries: take entries),
+            take other => take other,
+        }
+    }
+}
+
+fn wire_place_frame[G: send](
+    mut s: WireSession[G],
+    mut work: WireWork,
+) -> Result[Option[Frame], u16] {
+    let prior = replace(mut s.seat.handshake, AwaitHello(None))
+    match take prior {
+        Placing(caller: take caller, entries: take entries, next: next) => {
+            if next == 0u64 {
+                let for_welcome: Caller = clone(caller)
+                if list.len(entries) == 0u64 {
+                    s.seat.handshake = Flushing(caller: take caller, entries: take entries)
+                } else {
+                    s
+                        .seat
+                        .handshake = Placing(caller: take caller, entries: take entries, next: 1u64)
+                }
+                let Some(take sampled) = replace(mut work.state.opening.stream_time, None) else {
+                    return Error(1011u16)
+                }
+                let sample = box.unbox(take sampled)
+                let current = match work.state.retained.window {
+                    Some(window) => latest.read(window),
+                    None => return Error(1011u16),
+                }
+                work
+                    .state
+                    .retained
+                    .announced = if option.is_none(current.refusal)
+                    && option.is_none(current.restore) {
+                    Some(arc.share(current))
+                } else {
+                    Some(arc
+                        .new(CreditUpdate(
+                        sequence: 0u64,
+                        epoch: current.epoch,
+                        grant: current.grant,
+                        refusal: None,
+                        observed: current.observed,
+                        reclaim_head: current.reclaim_head,
+                        restore: None,
+                    )))
+                }
+                if let Some(bookmark) = replace(mut work.state.opening.hello_bookmark, None) {
+                    s.seat.last = order.max(s.seat.last, bookmark.version)
+                }
+                work.state.retained.history = Some((sample.position.store, sample.position.branch))
+                return Ok(Some(Welcome(
+                    take for_welcome,
+                    current.epoch,
+                    current.grant,
+                    int.narrow(s.origin.frame_max),
+                    s.budget,
+                    clone(s.seat.launch.release),
+                    clone(s.seat.launch.target),
+                    s.seat.n_place,
+                    sample.now_ms,
+                    sample.retention_ms,
+                    sample.position.store,
+                    sample.position.branch,
+                    QueueLimits(
+                        item_bytes: int.narrow(work.state.retained.item_max),
+                        positions: int.narrow(order.min(sample.queue_limits.0, QUEUE_PENDING_MAX)),
+                        retained_bytes: sample.queue_limits.1,
+                    ),
+                )))
+            }
+            let index = next - 1u64
+            let wire_slot: u32 = int.narrow(index)
+            let answer: Entry = match entries[index].1 {
+                Registered => Ready(wire_slot),
+                Neither => Gone,
+                Gone => Gone,
+            }
+            if index + 1u64 == list.len(entries) {
+                s.seat.handshake = Flushing(caller: take caller, entries: take entries)
+            } else {
+                s
+                    .seat
+                    .handshake = Placing(
+                    caller: take caller,
+                    entries: take entries,
+                    next: next + 1u64,
+                )
+            }
+            Ok(Some(Placed(take answer)))
+        },
+        take other => {
+            s.seat.handshake = take other
+            wire_take_output(s, mut work)
+        },
     }
 }

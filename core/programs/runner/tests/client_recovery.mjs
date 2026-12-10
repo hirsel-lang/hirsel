@@ -64,11 +64,11 @@ async function startPlace(executable, mode, directory) {
 
 export function observedSocket(frame, sends, receives) {
   return (url, protocol) => {
-    const ws = new WebSocket(url, protocol);
+    const ws = new WebSocket(url, protocol), owners = new Map();
     ws.binaryType = 'arraybuffer';
     const socket = {
       send(data) {
-        sends?.(frame.decode(new Uint8Array(data)));
+        sends?.(frame.decode(new Uint8Array(data)), owners);
         ws.send(data);
       },
       close: (code, reason) => ws.close(code, reason),
@@ -78,17 +78,36 @@ export function observedSocket(frame, sends, receives) {
     ws.onerror = event => socket.onerror?.(event);
     ws.onmessage = event => {
       const deliver = () => socket.onmessage?.(event);
-      if (receives) receives(frame.decode(new Uint8Array(event.data)), deliver);
+      const message = frame.decode(new Uint8Array(event.data));
+      if (message.tag === 'QueueReady') {
+        const [stream, epoch, status] = message.values;
+        if (status.tag === 'Owned') owners.set(status.values[0], {stream, epoch});
+      }
+      if (receives) receives(message, deliver, owners);
       else deliver();
     };
     return socket;
   };
 }
 
-export function outcomes(frame) {
-  if (frame.tag === 'Batch') return frame.values[4];
-  if (frame.tag === 'Reset') return frame.values[3];
-  return [];
+function observedIdentity(row, owners) {
+  const owner = owners.get(row.handle);
+  assert(owner && owner.epoch === row.epoch, 'the wire row belongs to its placed stream');
+  return {stream: owner.stream, p: row.position};
+}
+
+export function callItems(frame, owners) {
+  if (frame.tag !== 'Call') return [];
+  return frame.values[0].map(({tag, values: [, item]}) => {
+    return Object.hasOwn(item, 'handle') ? {...item, ...observedIdentity(item, owners), tag} : {...item, tag};
+  });
+}
+
+export function outcomes(frame, owners) {
+  if (frame.tag !== 'Batch' && frame.tag !== 'Reset') return [];
+  const [stored, local, ordered] = frame.values.slice(frame.tag === 'Batch' ? 4 : 3);
+  return [...stored, ...local, ...ordered.filter(row => row.result.tag === 'Decided' || row.result.tag === 'OnceDecided')
+    .map(row => ({...observedIdentity(row, owners), outcome: row.result.value}))];
 }
 
 function faultAfterCommit(mode) {
@@ -121,6 +140,181 @@ export async function realRecoveryLaws(runtime, compiler, executable, sdk, only)
   const {Frame} = await import(pathToFileURL(join(runtime.dir, 'protocol/frame.js')));
   const {bind, want, kind, identity} = await import(pathToFileURL(join(sdk, 'entries.js')));
   const tests = {
+    async ordered_chunked_recovery(h) {
+      // Four length bytes precede the Bytes value in the immutable encoded argument.
+      const bytes = Uint8Array.from({length: 4 * 1024 * 1024 - 4}, (_, i) => (i ^ (i >>> 13)) & 255);
+      for (const cut of ['before-final', 'after-commit']) {
+        const lost = Promise.withResolvers(), pieces = [];
+        let dropped = false, committed;
+        const a = await h.client(cut, {socket: (url, protocol) => {
+          const socket = observedSocket(Frame, undefined, (frame, deliver, owners) => {
+            const rows = outcomes(frame, owners);
+            if (cut === 'after-commit' && rows.length && !dropped) {
+              committed = rows[0].outcome;
+              dropped = true; lost.resolve(); socket.close();
+            } else deliver();
+          })(url, protocol);
+          const send = socket.send.bind(socket);
+          socket.send = data => {
+            const frame = Frame.decode(new Uint8Array(data));
+            if (frame.tag === 'CallPiece') {
+              const [, offset, part] = frame.values;
+              pieces.push(offset);
+              if (cut === 'before-final' && offset + part.length === bytes.length + 4 && !dropped) {
+                dropped = true; lost.resolve(); socket.close(); return;
+              }
+            }
+            send(data);
+          };
+          return socket;
+        }});
+        const call = a.prompt(bytes);
+        await within(lost.promise, cut);
+        await a.client.close();
+        assert.deepEqual(await call, unknown);
+        assert(pieces.length > 1);
+        const previous = cut === 'after-commit' ? 1 : 0;
+        await h.checkEffects([cut === 'after-commit' ? 2 : 0, 0, 0]);
+        if (cut === 'after-commit') {
+          await h.start('smaller-budget');
+          const capacity = Promise.withResolvers(), attempts = [], declarations = [];
+          const small = await h.client(cut, {ready: false,
+            onQueueCapacity: (...sizes) => capacity.resolve(sizes),
+            socket: observedSocket(Frame, frame => {
+              if (frame.tag === 'QueueResume') declarations.push(...frame.value.pending);
+              if (frame.tag === 'Call') attempts.push(...frame.values[0]);
+            }),
+          });
+          const [stream, position, request, reply] = await within(capacity.promise, 'numbered retry on a smaller link');
+          assert.equal(declarations.length, 1);
+          assert.equal(declarations[0].argument_bytes, bytes.length + 4);
+          assert.equal(request, declarations[0].request_bytes);
+          assert.equal(position, 0n);
+          assert.equal(reply, 16n); // Returned tag, Bytes length, and the eight encoded result bytes.
+          assert.equal(attempts.length, 0);
+          const held = await small.storage.read();
+          assert.equal(held.streams[stream].ordered.allocated, 0n);
+          assert.equal(held.streams[stream].ordered.settled, undefined);
+          assert.deepEqual(Object.values(held.queue).map(row => [row.intent, row.position]), [[call.intent, 0n]]);
+          await small.client.close();
+          await h.checkEffects([2, 0, 0]);
+        }
+        await h.start();
+        const recovered = Promise.withResolvers();
+        let replay, durablePrefix;
+        const b = await h.client(cut, {ready: false,
+          socket: observedSocket(Frame, undefined, (frame, deliver, owners) => {
+            const rows = outcomes(frame, owners);
+            if (frame.tag === 'QueueReady' && frame.values[2].tag === 'Owned')
+              durablePrefix = frame.values[2].values[2];
+            if (rows.length) replay = rows[0].outcome;
+            deliver();
+          }),
+          onPublication: unit => { if (unit.fates?.length) recovered.resolve(unit.fates[0]); },
+        });
+        const fate = await within(recovered.promise, 'recover logical argument from offset zero');
+        assert.equal(fate.intent, call.intent);
+        assert.deepEqual(durablePrefix, cut === 'before-final' ? {tag: 'None'} : {tag: 'Some', value: 0n});
+        assert.deepEqual(fate.outcome, {tag: 'Returned', value: Uint8Array.of(0, 0, 0, 0, 252, 255, 63, 0)});
+        if (committed) assert.deepEqual(replay, committed);
+        await b.client.close();
+        await h.checkEffects([previous + 1, 0, 0]);
+        await h.checkPrompt(bytes);
+        if (!previous) await h.start();
+      }
+    },
+    async argument_limit_before_numbering(h) {
+      const maximum = 4 * 1024 * 1024;
+      const starts = [];
+      const a = await h.client('limit', {socket: observedSocket(Frame, frame => {
+        if (frame.tag === 'Call') starts.push(...frame.values[0]);
+      })});
+      try {
+        await assert.rejects(within(a.prompt(new Uint8Array(maximum - 3)), 'oversized argument refusal'),
+          error => error.code === 'WindowRefused' && error.head === maximum + 1 && error.max === maximum);
+        assert.equal(starts.length, 0);
+        const disk = await a.storage.read();
+        assert(Object.values(disk.streams).every(record => record.ordered?.allocated === undefined));
+        assert(Object.values(disk.queue).every(record => record.position === undefined && !record.sent));
+        assert.deepEqual(await a.prompt(Uint8Array.of(17)), returned(1));
+        assert.equal(starts[0].values[1].position, 0n);
+      } finally {
+        await a.client.close();
+      }
+      await h.checkEffects([1, 0, 0]);
+    },
+    async last_credit_for_large_arguments(h) {
+      const first = new Uint8Array(4 * 1024 * 1024 - 4).fill(17);
+      const second = new Uint8Array(first.length).fill(23);
+      const final = Promise.withResolvers(), denied = Promise.withResolvers();
+      let releaseFinal, aDone = false, demand = 0n, starts = 0;
+      const a = await h.client('first', {socket: (url, protocol) => {
+        const socket = observedSocket(Frame)(url, protocol);
+        const send = socket.send.bind(socket);
+        socket.send = data => {
+          const message = Frame.decode(new Uint8Array(data));
+          if (message.tag === 'CallPiece' && message.values[1] + message.values[2].length === first.length + 4) {
+            const saved = new Uint8Array(data).slice();
+            releaseFinal = () => send(saved);
+            final.resolve();
+          } else send(data);
+        };
+        return socket;
+      }});
+      const b = await h.client('second', {socket: observedSocket(Frame, frame => {
+        if (frame.tag === 'Window' && frame.values[1].head_bytes) demand = BigInt(frame.values[1].head_bytes);
+        if (frame.tag === 'Call') starts += frame.values[0].length;
+      }, (frame, deliver) => {
+        if (!aDone && demand && frame.tag === 'Credit' && frame.values[1].byte_count < demand) denied.resolve();
+        deliver();
+      })});
+      const firstAnswer = a.prompt(first);
+      await within(final.promise, 'first sender holds the last piece');
+      const secondAnswer = b.prompt(second);
+      await within(denied.promise, 'second sender observes insufficient credit');
+      assert.equal(starts, 0);
+      const disk = await b.storage.read();
+      assert.equal(Object.values(disk.queue).filter(record => record.position !== undefined).length, 0);
+      aDone = true;
+      releaseFinal();
+      assert.deepEqual(await within(firstAnswer, 'first sender commits'), returned(first.length));
+      assert.deepEqual(await within(secondAnswer, 'second sender receives the released bytes'), returned(second.length));
+      assert.equal(starts, 1);
+      await a.client.close();
+      await b.client.close();
+      await h.checkEffects([2, 0, 0]);
+      await h.checkPrompt(second);
+    },
+    async ordered_hold_forty_ledger(h) {
+      for (const [ledger, queue] of [undefined, 'named'].entries()) {
+        const sent = [], held = [], fates = [], complete = Promise.withResolvers();
+        let withholding = true;
+        const a = await h.client('ledger-' + ledger, {
+          socket: observedSocket(Frame, frame => {
+            if (frame.tag === 'Call') for (const row of frame.values[0]) {
+              assert.equal(row.tag, 'NumberedStart');
+              sent.push(row.values[1].position);
+            }
+          }, (frame, deliver, owners) => {
+            const rows = frame.tag === 'Batch' ? frame.values[6] : frame.tag === 'Reset' ? frame.values[5] : [];
+            if (!withholding || !rows.length) { deliver(); return; }
+            held.push({deliver, rows});
+            if (held.reduce((n, unit) => n + unit.rows.length, 0) === 40) complete.resolve();
+          }),
+          onPublication: unit => fates.push(...(unit.fates ?? [])),
+        });
+        const atSubmission = fates.length;
+        const calls = Array.from({length: 40}, (_, i) => a.append(40 * ledger + i, queue ? {queue} : undefined));
+        await within(complete.promise, '40 ledger decisions before any Fate');
+        assert.deepEqual(sent, calls.map((_, i) => BigInt(i)));
+        assert.deepEqual(fates.slice(atSubmission), []);
+        withholding = false;
+        for (const unit of held) unit.deliver();
+        assert.deepEqual(await within(Promise.all(calls), '40 ordered host answers'), calls.map((_, i) => returned(i)));
+        assert.deepEqual(fates.slice(atSubmission).map(fate => fate.intent), calls.map(call => call.intent));
+        await a.client.close();
+      }
+    },
     async form_pending_reopen(h) {
       const {bindHttp} = await import(pathToFileURL(join(sdk, 'http.js')));
       const fault = faultAfterCommit('lost');
@@ -156,17 +350,20 @@ export async function realRecoveryLaws(runtime, compiler, executable, sdk, only)
       await h.checkEffects([1, 0, 0]);
     },
     // Only a stored (transact) call consumes its position: the compute and granted calls
-    // after the first bump go at p1 and leave it for the second bump (STORE-SPEC §1.8 P1).
+    // use their separate raw stream. Its p0 stays free. The next bump consumes ordered p1.
     async positions_move_only_on_stored_calls(h) {
       const calls = [];
       const a = await h.client('mixed', {
-        socket: observedSocket(Frame, frame => { if (frame.tag === 'Call') for (const item of frame.values[0]) calls.push([item.p, item.slot]); }),
+        socket: observedSocket(Frame, (frame, owners) => { for (const item of callItems(frame, owners)) calls.push([item.tag, item.stream, item.p, item.slot]); }),
       });
       assert.deepEqual(await a.bump(21), returned(21));
       assert.deepEqual(await within(a.double(5), 'compute'), answered(10));
       assert.deepEqual(await within(a.echo(7), 'granted'), answered(7));
       assert.deepEqual(await within(a.bump(22), 'second stored call'), returned(22));
-      assert.deepEqual(calls, [[0n, 0], [1n, 1], [1n, 2], [1n, 0]]);
+      const ordered = calls[0][1], raw = calls[1][1];
+      assert.notDeepEqual(ordered, raw);
+      assert.deepEqual(calls, [['NumberedStart', ordered, 0n, 0], ['StreamStart', raw, 0n, 1],
+        ['StreamStart', raw, 0n, 2], ['NumberedStart', ordered, 1n, 0]]);
       await h.checkEffects([1, 1, 0]);
     },
     // A granted body may have run once its Call was delivered, and nothing is stored to
@@ -178,10 +375,10 @@ export async function realRecoveryLaws(runtime, compiler, executable, sdk, only)
       const a = await h.client('granted', {
         watch: state => { if (dropped && state === 'Ready') back.resolve(); },
         socket: (url, protocol) => {
-          const socket = observedSocket(Frame, frame => {
-            if (frame.tag === 'Call') for (const item of frame.values[0]) calls.push([item.p, item.slot]);
-          }, (frame, deliver) => {
-            if (!dropped && outcomes(frame).some(row => row.p === 1n)) { dropped = true; socket.close(); }
+          const socket = observedSocket(Frame, (frame, owners) => {
+            for (const item of callItems(frame, owners)) calls.push([item.tag, item.stream, item.p, item.slot]);
+          }, (frame, deliver, owners) => {
+            if (!dropped && calls.at(-1)?.[3] === 2 && outcomes(frame, owners).length) { dropped = true; socket.close(); }
             else deliver();
           })(url, protocol);
           return socket;
@@ -192,7 +389,10 @@ export async function realRecoveryLaws(runtime, compiler, executable, sdk, only)
       assert(dropped);
       await within(back.promise, 'reconnect');
       assert.deepEqual(await within(a.bump(22), 'stored call after the loss'), returned(22));
-      assert.deepEqual(calls, [[0n, 0], [1n, 2], [1n, 0]]);
+      const ordered = calls[0][1], raw = calls[1][1];
+      assert.notDeepEqual(ordered, raw);
+      assert.deepEqual(calls, [['NumberedStart', ordered, 0n, 0], ['StreamStart', raw, 0n, 2],
+        ['NumberedStart', ordered, 1n, 0]]);
       await h.checkEffects([1, 1, 0]);
     },
     // Q1 (CLIENT-SPEC §6). Bug: an intent submitted with no connection is lost when its process
@@ -216,8 +416,8 @@ export async function realRecoveryLaws(runtime, compiler, executable, sdk, only)
         ready: false,
         // The first reply is lost with its connection, so the head of one queue is sent again.
         socket: (url, protocol) => {
-          const socket = observedSocket(Frame, undefined, (frame, deliver) => {
-            if (!dropped && outcomes(frame).length) { dropped = true; socket.close(); }
+          const socket = observedSocket(Frame, undefined, (frame, deliver, owners) => {
+            if (!dropped && outcomes(frame, owners).length) { dropped = true; socket.close(); }
             else deliver();
           })(url, protocol);
           return socket;
@@ -267,10 +467,10 @@ export async function realRecoveryLaws(runtime, compiler, executable, sdk, only)
       const sent = [], committed = new Map();
       const invisible = Promise.withResolvers();
       const a = await h.client('window', {
-        socket: (url, protocol) => observedSocket(Frame, frame => {
-          if (frame.tag === 'Call') sent.push(...frame.values[0]);
-        }, (frame, deliver) => {
-          const rows = outcomes(frame);
+        socket: (url, protocol) => observedSocket(Frame, (frame, owners) => {
+          sent.push(...callItems(frame, owners));
+        }, (frame, deliver, owners) => {
+          const rows = outcomes(frame, owners);
           if (rows.length === 0) { deliver(); return; }
           for (const {stream, p, outcome} of rows) committed.set(word(stream.t) + word(stream.n) + '.' + p, outcome);
           if (committed.size === count) invisible.resolve();
@@ -280,18 +480,19 @@ export async function realRecoveryLaws(runtime, compiler, executable, sdk, only)
       await within(invisible.promise, 'forty durable replies withheld from the client');
       const persisted = await a.storage.read();
       assert.equal(sent.length, count);
-      assert.equal(Object.values(persisted.streams).filter(record => record.pending?.inflight).length, count);
+      assert.equal(Object.values(persisted.queue).filter(record => record.position === 0n && !record.delivery).length, count);
       await a.client.close();
       assert.deepEqual(await Promise.all(first), values.map(() => unknown));
       await h.checkEffects([20, 20, 0]);
+      await h.stop();
       await h.start();
       const recovered = [], replayed = [], complete = Promise.withResolvers();
       await h.client('window', {
         ready: false,
-        socket: observedSocket(Frame, frame => {
-          if (frame.tag === 'Call') replayed.push(...frame.values[0]);
-        }, (frame, deliver) => {
-          for (const {stream, p, outcome} of outcomes(frame)) {
+        socket: observedSocket(Frame, (frame, owners) => {
+          replayed.push(...callItems(frame, owners));
+        }, (frame, deliver, owners) => {
+          for (const {stream, p, outcome} of outcomes(frame, owners)) {
             assert.deepEqual(outcome, committed.get(word(stream.t) + word(stream.n) + '.' + p));
           }
           deliver();
@@ -331,8 +532,8 @@ export async function realRecoveryLaws(runtime, compiler, executable, sdk, only)
     async concurrent_same_caller_bridge(h) {
       const captured = Promise.withResolvers();
       const browser = await h.client('browser', {
-        socket: observedSocket(Frame, undefined, (frame, deliver) => {
-          if (outcomes(frame).length) captured.resolve(deliver);
+        socket: observedSocket(Frame, undefined, (frame, deliver, owners) => {
+          if (outcomes(frame, owners).length) captured.resolve(deliver);
           else deliver();
         }),
       });
@@ -350,31 +551,35 @@ export async function realRecoveryLaws(runtime, compiler, executable, sdk, only)
       await h.checkEffects([1, 1, 0]);
     },
     async older_remint_refused_once(h) {
-      const calls = [], answers = [];
-      const a = await h.client('old', {
-        socket: observedSocket(Frame, frame => {
-          if (frame.tag === 'Call') for (const item of frame.values[0]) calls.push([item.stream, item.p]);
-        }, (frame, deliver) => {
-          answers.push(...outcomes(frame).map(row => row.outcome.tag === 'Returned' ? 'Returned' : row.outcome));
-          deliver();
-        }),
+      const offline = Promise.withResolvers(), claims = [], calls = [];
+      const socket = observedSocket(Frame, (frame, owners) => {
+        if (frame.tag === 'QueueResume') claims.push(frame.value);
+        calls.push(...callItems(frame, owners));
       });
+      const a = await h.client('old', {socket, watch: state => { if (state === 'Backoff') offline.resolve(); }});
       assert.deepEqual(await a.bump(21), returned(21));
-      const [[original, position]] = calls;
-      assert.equal(position, 0n);
-      // A later retained stream is legal within the Place's five-minute future
-      // allowance. Both Welcome samples for the SDK are behind its birth.
+      await h.stop();
+      await within(offline.promise, 'the original owner departed');
+      const waiting = a.bump(23);
+      const closed = assert.rejects(waiting, {code: 'Closed'});
+      await waiting.stored;
+      await a.client.close();
+      await closed;
+      await h.start();
       const later = BigInt(Date.now()) + 60000n;
       assertCliReturned(await h.cli(22, word(later) + word(0n)), 22);
-      assert.deepEqual(await a.bump(23), historyUnavailable);
-      assert.equal(a.client.state, 'Ready', 'a retired stream ends only its own call');
-      assert.equal(calls.length, 3);
-      assert.deepEqual(calls[1], [original, 1n]);
-      const [replacement, remintedPosition] = calls[2];
-      assert.notDeepEqual(replacement, original);
-      assert(replacement.t < later);
-      assert.equal(remintedPosition, 0n);
-      assert.deepEqual(answers, ['Returned', historyUnavailable, historyUnavailable]);
+      const outcome = Promise.withResolvers();
+      const b = await h.client('old', {socket, ready: false, onPublication: unit => {
+        for (const fate of unit.fates ?? []) if (fate.intent === waiting.intent) outcome.resolve(fate.outcome);
+      }});
+      assert.deepEqual(await within(outcome.promise, 'reminted queue refused at placement'), historyUnavailable);
+      assert.equal(b.client.state, 'Ready');
+      assert.deepEqual(claims.map(c => c.genesis), [true, false, true]);
+      assert.deepEqual(claims[0].stream, claims[1].stream);
+      assert.notDeepEqual(claims[2].stream, claims[0].stream);
+      assert(claims[2].stream.t < later);
+      assert.equal(calls.length, 1);
+      assert.deepEqual([calls[0].stream, calls[0].p], [claims[0].stream, 0n]);
       await h.checkEffects([1, 1, 0]);
     },
     async marked_410_after_invisible_delivery_through_reopen(h) {
@@ -445,7 +650,8 @@ export async function realRecoveryLaws(runtime, compiler, executable, sdk, only)
     const directory = join(name, 'disk');
     await mkdir(directory, {recursive: true});
     const quota = !['fresh_installations_share_caller', 'concurrent_same_caller_bridge',
-      'full_credit_batch', 'reopen_with_forty_pending_positions'].includes(name);
+      'full_credit_batch', 'ordered_hold_forty_ledger', 'reopen_with_forty_pending_positions',
+      'queue_exactly_once_in_order'].includes(name);
     const clients = [];
     let place;
     const stop = async () => {
@@ -457,7 +663,10 @@ export async function realRecoveryLaws(runtime, compiler, executable, sdk, only)
     const h = {
       ws: () => place.ws,
       http: () => place.http,
-      start: async () => { place = await startPlace(executable, quota ? 'quota-one' : 'serve', directory); },
+      start: async mode => {
+        const large = ['ordered_chunked_recovery', 'argument_limit_before_numbering', 'last_credit_for_large_arguments'].includes(name);
+        place = await startPlace(executable, mode ?? (large ? 'large' : quota ? 'quota-one' : 'serve'), directory);
+      },
       stop,
       client: async (label, options = {}) => {
         const {fetch, ready = true, followPlace = false, memory = false, watch, tap, ...callbacks} = options;
@@ -475,6 +684,8 @@ export async function realRecoveryLaws(runtime, compiler, executable, sdk, only)
         const {call} = bind(client);
         return {
           client, storage, tap: opened.tap, bump: (value, options) => call.modules.runner.entries.recovery_bump({value}, options),
+          prompt: bytes => call.modules.runner.entries.recovery_prompt(bytes),
+          append: (value, options) => call.modules.runner.entries.recovery_append({value}, options),
           double: value => call.modules.runner.entries.recovery_double({value}), echo: value => call.modules.runner.entries.recovery_echo({value}),
         };
       },
@@ -491,6 +702,10 @@ export async function realRecoveryLaws(runtime, compiler, executable, sdk, only)
         const next = BigInt(Date.now());
         assert(next > birth, 'the evicting call has a later birth');
         assertCliReturned(await h.cli(22, word(next) + word(0n)), 22);
+      },
+      checkPrompt: async expected => {
+        const {stdout} = await exec(executable, ['prompt', directory], {encoding: 'buffer', maxBuffer: 8 * 1024 * 1024});
+        assert.deepEqual(stdout, Buffer.from(expected));
       },
       checkEffects: async expected => {
         await stop();

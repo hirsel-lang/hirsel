@@ -33,17 +33,12 @@ export const controls = {
   advance_on_refusal: ['refused_p_reused', text => replace(text,
     'if (advance && p !== maxU64) record.next = p + 1n;',
     'if (p !== maxU64) record.next = p + 1n;'), 'lanes', /refused_p_reused/],
-  send_then_commit: ['commit_before_send', text => {
-    const withoutCommit = replace(text,
-      '    if (prepared.length > 0 && !await this.patchStorage(edits)) return;\n    const calls: CallItem[] = [];',
-      '    const calls: CallItem[] = [];');
-    return replace(withoutCommit,
-      '    this.sendCallFrame(epoch, calls, local, updates);\n  }',
-      '    this.sendCallFrame(epoch, calls, local, updates);\n    if (prepared.length > 0) await this.patchStorage(edits);\n  }');
-  }, 'live', /commit_before_send/],
+  send_then_commit: ['commit_before_send', text => replace(text,
+    '      if (!await this.host.patch(records, edits)) return;',
+    '      for (const frame of window.frames(starts)) this.host.send(frame);\n      if (!await this.host.patch(records, edits)) return;'), 'ordered'],
   settle_each_reply: ['adjacent_replies_share_a_durable_completion', text => replace(text,
     '        adjacent.push(frame);',
-    '        adjacent.push(frame);\n        await flush();'), 'inbox', /adjacent_replies_share_a_durable_completion/],
+    '        adjacent.push(frame); await receive.settle(adjacent); adjacent.length = 0;'), 'inbox', /adjacent_replies_share_a_durable_completion/],
   delay_invalidation_until_loss_recorded: ['L_D1e_invalidate_before_replacement', text => replace(text,
     "          ...teardown, {tag: 'RecordLoss'});",
     "          ...teardown.filter(action => action.tag !== 'ClearSubscriptions'), {tag: 'RecordLoss'});"), 'state'],
@@ -51,9 +46,12 @@ export const controls = {
     'const accepted = {...phase, credential:',
     'const accepted = {...phase, backoff: initialBackoff, credential:'), 'state'],
   collapse_delivery_versions: ['adjacent_replies_share_a_durable_completion', text => replace(text,
-    '      prior = version;\n      byFrame.push(this.session.storedAnswers(rows, version, seen));',
-    '      prior = version;\n      byFrame.push(this.session.storedAnswers(rows, frames.at(-1)!.values[0], seen));'),
-    'publication-driver', /adjacent_replies_share_a_durable_completion/],
+    'const settlement = {claim, item, outcome, version: frame.values[0], group};',
+    'const settlement = {claim, item, outcome, version: frames.at(-1)!.values[0], group};'),
+    'ordered', /adjacent_replies_share_a_durable_completion/],
+  reuse_decided_refusal: ['refused_p_reused', text => replace(text,
+    '          through.set(claim, row.position);',
+    "          if (outcome.tag !== 'Refused') through.set(claim, row.position);"), 'ordered'],
   publish_valid_prefix: ['batch_complete', text => replace(text,
     '        if ((!sub.image || sub.restored) && !initialized.has(sub)) return;',
     '        if ((!sub.image || sub.restored) && !initialized.has(sub)) continue;'), 'subscriptions'],
@@ -66,9 +64,9 @@ export const controls = {
 };
 
 export const corpusControls = {
-  send_then_commit: ['corpus_ordered_units', /the send attempt must be durable/],
+  send_then_commit: ['corpus_ordered_units', /the client sends each call once|allocated prefix is durable/],
   settle_each_reply: ['corpus_adjacent_replies', /adjacent replies share one durable completion/],
-  advance_on_refusal: ['corpus_equal_versions', /a refused position stays available/],
+  reuse_decided_refusal: ['corpus_equal_versions', /a decided position is durably settled/],
   collapse_delivery_versions: ['corpus_adjacent_replies', /each reply frame is delivered under its own version/],
   publish_valid_prefix: ['corpus_malformed_peers', /zero partial publication/],
 };

@@ -1,6 +1,6 @@
 import { type Installation, type InstallationScope, type Lease, type QueueEdits, type Storage, type StreamEdits } from './persistence.js';
 export declare class NodeStorage implements Storage {
-    readonly version = 7;
+    readonly version = 8;
     readonly durability: "crash";
     private readonly directory;
     private readonly walPath;

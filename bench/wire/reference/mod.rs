@@ -740,7 +740,7 @@ fn handshake(
         .and_then(|value| value.to_str().ok())
         .unwrap_or("")
         .split(',')
-        .any(|token| token.trim() == "hirsel.13");
+        .any(|token| token.trim() == "hirsel.14");
     if !current {
         return Err(Response::builder().status(400).body(None).unwrap());
     }
@@ -751,7 +751,7 @@ fn handshake(
         .and_then(crate::codec::bearer_credential);
     response
         .headers_mut()
-        .insert("Sec-WebSocket-Protocol", "hirsel.13".parse().unwrap());
+        .insert("Sec-WebSocket-Protocol", "hirsel.14".parse().unwrap());
     Ok(response)
 }
 

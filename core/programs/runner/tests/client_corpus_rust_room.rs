@@ -75,7 +75,7 @@ pub fn room_grant_transitions(file: &Path) -> Law {
         let mut peer = Peer::new(place.clone());
         let wire = room_subscribe(&mut peer, &want)?;
         let granted = Group::Complete(wire, from, Vec::new());
-        peer.received(Frame::Batch(1, Server::Holder, 0, vec![granted], Vec::new(), Vec::new()))?;
+        peer.received(Frame::Batch(1, Server::Holder, 0, vec![granted], Vec::new(), Vec::new(), Vec::new()))?;
         peer.page()?;
         if test.get("initial") != &Json::Null {
             peer.received(room_image(test.get("initial"), wire))?;
@@ -86,7 +86,7 @@ pub fn room_grant_transitions(file: &Path) -> Law {
         let seat = |peer: &Peer| peer.state.room_roster(90).and_then(|r| r.seat);
         let initial_seat = seat(&peer);
         let changed = Group::Delta(wire, Some(to.clone()), Vec::new(), Vec::new());
-        peer.received(Frame::Batch(2, Server::Holder, 0, vec![changed], Vec::new(), Vec::new()))?;
+        peer.received(Frame::Batch(2, Server::Holder, 0, vec![changed], Vec::new(), Vec::new(), Vec::new()))?;
         let delivered = vec![Group::Delta(90, Some(to), Vec::new(), Vec::new())];
         match peer.page()? {
             Publication::Batch(batch) if batch.groups == delivered => {}
@@ -174,7 +174,7 @@ pub fn room_full(file: &Path) -> Law {
         codec(decode::<Frame>(&bytes))? == expected && codec(encode(&expected))? == bytes,
         "membership quota frame",
     )?;
-    require(SUBPROTOCOL == "hirsel.13", "Rust kernel must advertise hirsel.13")?;
+    require(SUBPROTOCOL == "hirsel.14", "Rust kernel must advertise hirsel.14")?;
     for test in cases.get("waiting").list() {
         let reason = test.get("reason").text().unwrap_or("");
         let vector = unhex(test.get("live").text().unwrap_or(""));

@@ -21,9 +21,9 @@ import { CorruptState, fresh, intact, leaseStreams, maxU64, recover } from './pe
 /**
  * @import {SendWindow} from './credit.js'
  */
-import { callBytes, callHeader, callItemBytes, callsMax, localItemBytes } from './credit.js';
+import { defaultFrameMax, callHeader, callItemBytes, callsMax, localItemBytes } from './credit.js';
 /**
- * @import {CallItem, Done, Frame, LocalDone, LocalItem, Want, WindowWant} from './protocol/frame.js'
+ * @import {CallItem, CallStart, Done, LocalDone, LocalItem, Want, WindowWant} from './protocol/frame.js'
  */
 /**
  * @import {Outcome} from './outcome.js'
@@ -281,8 +281,9 @@ export const unrecovered = (/**
 (w) => w.recovery.tag === 'Some' && w.recovery.value.tag !== 'Recovered');
 export const callSize = (/**
  * @param {QueuedCall} call
+ * @param {number} frameMax
  */
-(call) => unrecovered(call.want) ? localItemBytes(call.args) : callItemBytes(call.args));
+(call, frameMax) => unrecovered(call.want) ? localItemBytes(call.args, frameMax) : callItemBytes(call.args, frameMax));
 /**
  * @param {PendingLanes} pending
  * @param {Iterable<Lane>} lanes
@@ -296,13 +297,13 @@ export function callDemand(pending, lanes, local, queue) {
         for (const lane of lanes) {
             const row = lane.record.pending;
             if (row && !row.http && !row.inflight) {
-                head = callItemBytes(row.args);
+                head = callItemBytes(row.args, pending.frameMax);
                 break;
             }
         }
     for (const call of local) {
         calls++;
-        bytes += localItemBytes(call.args);
+        bytes += localItemBytes(call.args, pending.frameMax);
     }
     for (const call of queue) {
         if (calls >= callsMax)
@@ -310,7 +311,7 @@ export function callDemand(pending, lanes, local, queue) {
         if (call.http)
             continue;
         calls++;
-        const size = callSize(call);
+        const size = callSize(call, pending.frameMax);
         bytes += size;
         if (head === 0)
             head = size;
@@ -351,9 +352,9 @@ export class CallSelection {
             if (!row || lane.connectDenied || laneAttempt(phase, lane.id).attempt.tag !== 'Idle')
                 continue;
             if (!row.http) {
-                const size = callItemBytes(row.args);
+                const size = callItemBytes(row.args, window.frameMax);
                 if (count === callsMax || BigInt(count + 1) > room.calls || BigInt(bytes + size) > room.bytes ||
-                    bytes + size + callHeader > window.frameMax)
+                    row.args.length > window.argumentMax || size > window.itemMax || (count > 0 && bytes + size + callHeader > window.frameMax))
                     break;
                 count++;
                 bytes += size;
@@ -365,9 +366,9 @@ export class CallSelection {
                 this.stored.push(call);
                 continue;
             }
-            const size = callSize(call);
+            const size = callSize(call, window.frameMax);
             if (count === callsMax || BigInt(count + 1) > room.calls || BigInt(bytes + size) > room.bytes ||
-                bytes + size + callHeader > window.frameMax)
+                size > window.itemMax || (count > 0 && bytes + size + callHeader > window.frameMax))
                 break;
             count++;
             bytes += size;
@@ -405,17 +406,20 @@ export function needsRemint({ id, sent, minter }, installation, now, age) {
     return !!id && !sent && minter === installation && now - id.t > age;
 }
 /**
- * @param {SendWindow} window
  * @param {CallItem[]} calls
  * @param {LocalItem[]} local
- * @returns {Frame | undefined}
+ * @returns {CallStart[]}
  */
-export function buildCallFrame(window, calls, local) {
-    const count = calls.length + local.length;
-    if (count === 0)
-        return;
-    window.spend(count, callBytes(calls, local));
-    return { tag: 'Call', values: [calls, local] };
+export function callStarts(calls, local) {
+    /**
+     * @type {CallStart[]}
+     */
+    const starts = [];
+    for (const item of calls)
+        starts.push({ tag: 'StreamStart', values: [item.arg.length, item] });
+    for (const item of local)
+        starts.push({ tag: 'LocalStart', values: [item.arg.length, item] });
+    return starts;
 }
 /**
  * @type {Outcome<Uint8Array>}
@@ -464,6 +468,21 @@ function httpKey(want, request) {
         want.recovery.tag === 'Some' ? want.recovery.value.tag : null, request.path, request.body, request.contentType]);
 }
 export class PendingLanes {
+    frameMax = defaultFrameMax;
+    /**
+     * @param {number} frameMax
+     * @param {Iterable<Lane>} lanes
+     * @returns {void}
+     */
+    reprice(frameMax, lanes) {
+        if (frameMax === this.frameMax)
+            return;
+        this.frameMax = frameMax;
+        this.wireBytes = 0;
+        for (const { record: { pending } } of lanes)
+            if (pending && !pending.http)
+                this.wireBytes += callItemBytes(pending.args, frameMax);
+    }
     wireCalls = 0;
     wireBytes = 0;
     unsent = 0;
@@ -487,7 +506,7 @@ export class PendingLanes {
         this.candidates.add(lane);
         if (!pending.http) {
             this.wireCalls++;
-            this.wireBytes += callItemBytes(pending.args);
+            this.wireBytes += callItemBytes(pending.args, this.frameMax);
             if (!pending.inflight)
                 this.unsent++;
             return;
@@ -509,7 +528,7 @@ export class PendingLanes {
         this.candidates.delete(lane);
         if (!pending.http) {
             this.wireCalls--;
-            this.wireBytes -= callItemBytes(pending.args);
+            this.wireBytes -= callItemBytes(pending.args, this.frameMax);
             if (!pending.inflight)
                 this.unsent--;
             return;

@@ -1,12 +1,10 @@
-fn item_bytes(f: Flight) -> u64 {
-    (
-        if f.local {
-            runner.LOCAL_ITEM_HEADER_BYTES
-        } else {
-            runner.CALL_ITEM_HEADER_BYTES
-        }
-    )
-        + list.len(f.arg)
+fn item_bytes(f: Flight, frame_max: u64) -> u64 {
+    let metadata = if f.local {
+        runner.LOCAL_ITEM_HEADER_BYTES
+    } else {
+        runner.CALL_ITEM_HEADER_BYTES
+    }
+    runner.client_start_cost(list.len(f.arg), metadata, frame_max)
 }
 
 fn load_head(mut lane: Lane) {
@@ -61,7 +59,7 @@ fn end_disconnected(mut c: Client, changed: bool) {
     }
 }
 
-fn ready_head(mut c: Client, lane: u64, now: u64, maximum: u64) -> bool {
+fn ready_head(mut c: Client, lane: u64, now: u64) -> bool {
     loop {
         load_head(mut c.lanes[lane])
         let Some(take f) = replace(mut c.lanes[lane].head, None) else {
@@ -71,16 +69,15 @@ fn ready_head(mut c: Client, lane: u64, now: u64, maximum: u64) -> bool {
             c.lanes[lane].head = Some(take f)
             return false
         }
-        let amount = item_bytes(f)
+        let amount = item_bytes(f, int.widen(c.window.frame_max))
         let result: Result[Landed, CallError] = if now >= f.until {
             Error(Deadline(f.ms))
         } else if f.slot == None {
             Ok(Landed(outcome: Refused(NoEntry), version: c.images.version))
-        } else if amount + runner.CALL_FRAME_HEADER_BYTES > maximum {
-            Error(WindowRefused(
-                int.narrow(order.min(amount, 4294967295u64)),
-                int.narrow(int.saturating_sub(maximum, runner.CALL_FRAME_HEADER_BYTES)),
-            ))
+        } else if list.len(f.arg) > int.widen(c.window.argument_max) {
+            Error(WindowRefused(int.narrow(order.min(list.len(f.arg), int.widen(int.U32_MAX))), c.window.argument_max))
+        } else if amount > int.widen(c.window.item_max) {
+            Error(WindowRefused(int.narrow(order.min(amount, 4294967295u64)), c.window.item_max))
         } else {
             c.lanes[lane].head = Some(take f)
             return true
@@ -127,18 +124,18 @@ fn advance(mut c: Client) -> bool waits {
         let mut want = wire_client.IDLE_WINDOW
         for offset in 0u64 .. count {
             let lane = (c.send_from + offset) % count
-            if !ready_head(mut c, lane, now, maximum) {
+            if !ready_head(mut c, lane, now) {
                 continue
             }
             let Some(f) = view c.lanes[lane].head else {
                 fail("client: ready lane has no head")
             }
-            let amount = item_bytes(f)
+            let amount = item_bytes(f, int.widen(c.window.frame_max))
             let total = sent.byte_count + amount
             if want.calls == 0u32
                 && int.widen(sent.calls) < c.window.grant.calls - c.window.spent_calls
                 && total <= c.window.grant.byte_count - c.window.spent_bytes
-                && total + runner.CALL_FRAME_HEADER_BYTES <= maximum {
+                && (sent.calls == 0u32 || total + runner.CALL_FRAME_HEADER_BYTES <= maximum) {
                 add_want(mut sent, amount)
                 list.push(mut chosen, lane)
             } else {
@@ -169,8 +166,7 @@ fn advance(mut c: Client) -> bool waits {
 }
 
 fn send_calls(mut c: Client, chosen: List[u64], now: u64, charge: runner.WindowWant) -> bool waits {
-    let mut stored: List[runner.CallItem] = list.new()
-    let mut local: List[runner.LocalItem] = list.new()
+    let mut items: List[runner.CallStart] = list.new()
     for lane in chosen {
         let stream_at = (c.lanes[lane].stream, c.lanes[lane].next_p)
         let mut f = option.unwrap(replace(mut c.lanes[lane].head, None))
@@ -180,20 +176,38 @@ fn send_calls(mut c: Client, chosen: List[u64], now: u64, charge: runner.WindowW
             c.next_local += 1u64
             f.local_id = c.next_local
             list.push(
-                mut local,
-                runner.LocalItem(id: f.local_id, slot, deadline_ms, arg: clone(f.arg), trace: None),
+                mut items,
+                runner
+                    .inline_local(runner.LocalItem(
+                    id: f.local_id,
+                    slot,
+                    deadline_ms,
+                    arg: clone(f.arg),
+                    trace: None,
+                )),
             )
         } else {
             let (stream, p) = option.unwrap_or(f.at, stream_at)
             f.at = Some((stream, p))
             list.push(
-                mut stored,
-                runner.CallItem(stream, p, slot, deadline_ms, arg: clone(f.arg), trace: None),
+                mut items,
+                runner
+                    .inline_stream(runner.CallItem(
+                    stream,
+                    p,
+                    slot,
+                    deadline_ms,
+                    arg: clone(f.arg),
+                    trace: None,
+                )),
             )
         }
         c.lanes[lane].head = Some(take f)
     }
-    if let Error(_) = write(mut c, Call(take stored, take local)) {
+    let Some(conn) = view c.conn else {
+        return false
+    }
+    if !wire_client.send_starts(conn.to, take items, c.window) {
         return false
     }
     c.window.spent_calls += int.widen(charge.calls)
@@ -267,7 +281,9 @@ fn refuse_demand(mut c: Client, size: u32, limit: u32) {
     for offset in 0u64 .. count {
         let lane = (c.send_from + offset) % count
         let matches = match c.lanes[lane].head {
-            Some(f) => !f.on_wire && item_bytes(f) == int.widen(size),
+            Some(
+                f,
+            ) => !f.on_wire && item_bytes(f, int.widen(c.window.frame_max)) == int.widen(size),
             None => false,
         }
         if matches {

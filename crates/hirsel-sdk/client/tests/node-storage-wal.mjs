@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {execFile} from 'node:child_process';
-import {appendFile, mkdtemp, readFile, readdir, rm, stat} from 'node:fs/promises';
+import {hash} from 'node:crypto';
+import {appendFile, mkdtemp, readFile, readdir, rm, stat, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {test} from 'node:test';
@@ -26,7 +27,7 @@ function intents(position) {
 // Each stream holds the one intent of its queue at `position`: every earlier intent is settled and deleted.
 function outbox(position) {
   return {
-    version: 7, installation: 2n, generation: 1n, caller, directory: queues,
+    version: 8, installation: 2n, generation: 1n, caller, directory: queues,
     streams: Object.fromEntries(queues.map((key, slot) => [key, {
       caller, id: {t: 0n, n: BigInt(slot + 1)},
       minter: 2n, next: position, retired: false, sent: true,
@@ -70,6 +71,29 @@ async function child(dir, body) {
     ${body}
   `, dir]);
 }
+
+test('v7 checkpoint and pending intents survive refusal by v8', async t => {
+  const dir = await directory(t);
+  const old = {...outbox(0n), version: 7};
+  const text = JSON.stringify(old, (_, value) => typeof value === 'bigint' ? {$bigint: String(value)}
+    : value instanceof Uint8Array ? {$bytes: [...value]} : value);
+  const payload = Buffer.from(text);
+  const header = Buffer.alloc(16);
+  header.writeUInt32BE(0x48535731, 0);
+  header.writeUInt32BE(payload.length, 4);
+  header.writeUInt32BE(~payload.length >>> 0, 8);
+  header.writeUInt32BE(hash('sha256', payload, 'buffer').readUInt32BE(), 12);
+  const original = Buffer.concat([header, payload]);
+  const path = join(dir, wal);
+  await writeFile(path, original);
+  const inode = (await stat(path)).ino;
+  const storage = new NodeStorage(dir);
+  const refused = error => error.code === 'StorageVersion' && error.found === 7 && error.current === 8;
+  await assert.rejects(storage.read(), refused);
+  await assert.rejects(write(storage, outbox(1n)), refused);
+  assert.equal((await stat(path)).ino, inode);
+  assert.deepEqual(await readFile(path), original);
+});
 
 test('recovers the committed outbox from WAL frames and a compacted checkpoint', async t => {
   const dir = await directory(t);

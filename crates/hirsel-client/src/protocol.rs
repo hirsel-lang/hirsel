@@ -1,8 +1,8 @@
 //! The client contract's types. `hirsel sdk rust-protocol` writes this file.
 
 pub const CLIENT_CONTRACT_DIGEST: Option<&str> =
-    Some("8160868d23e63d32103e0e2e796292c7564bcb6a3e35c8a2ba595283cc4670c3");
-pub const SUBPROTOCOL: &str = "hirsel.13";
+    Some("4c539ccd7e0897c9e41b098e17560cecf1010abb9b94d41714d40aa082e2c71b");
+pub const SUBPROTOCOL: &str = "hirsel.14";
 
 crate::wire! {
     type RowKeyTable = u32;
@@ -11,18 +11,18 @@ crate::wire! {
 crate::wire! {
     enum Frame {
         0 => Hello(f0: Vec<Want>, f1: WindowWant, f2: Option<StorePosition>),
-        1 => Call(f0: Vec<CallItem>, f1: Vec<LocalItem>),
+        1 => Call(f0: Vec<CallStart>, f1: Vec<SettledCursor>),
         2 => Subscribe(f0: u32, f1: u32, f2: Vec<u8>, f3: Option<Vec<u8>>, f4: Option<Freshness>, f5: Option<Context>),
         3 => Unsubscribe(f0: u32),
-        4 => Welcome(f0: Caller, f1: u64, f2: CallCredit, f3: u32, f4: u64, f5: Vec<u8>, f6: String, f7: u64, f8: u64, f9: u64, f10: StoreId, f11: u32),
+        4 => Welcome(f0: Caller, f1: u64, f2: CallCredit, f3: u32, f4: u64, f5: Vec<u8>, f6: String, f7: u64, f8: u64, f9: u64, f10: StoreId, f11: u32, f12: QueueLimits),
         5 => Placed(f0: Entry),
-        6 => Batch(f0: u64, f1: Server, f2: u64, f3: Vec<Group>, f4: Vec<Done>, f5: Vec<LocalDone>),
+        6 => Batch(f0: u64, f1: Server, f2: u64, f3: Vec<Group>, f4: Vec<Done>, f5: Vec<LocalDone>, f6: Vec<QueueReply>),
         7 => Ended(f0: u32, f1: Outcome),
-        8 => Reset(f0: u64, f1: Server, f2: u64, f3: Vec<Done>, f4: Vec<LocalDone>),
+        8 => Reset(f0: u64, f1: Server, f2: u64, f3: Vec<Done>, f4: Vec<LocalDone>, f5: Vec<QueueReply>),
         9 => Set(f0: u32, f1: Option<Vec<u8>>),
         10 => Send(f0: u32, f1: Option<u32>, f2: Vec<u8>),
         11 => Live(f0: Vec<Part>),
-        12 => Window(f0: u64, f1: WindowWant, f2: u64, f3: u64),
+        12 => Window(f0: u64, f1: WindowWant, f2: u64, f3: u64, f4: Vec<SettledCursor>),
         13 => Credit(f0: u64, f1: CallCredit),
         14 => WindowRefused(f0: u64, f1: u32, f2: u32),
         15 => SubjectTooLong(f0: u64, f1: u64),
@@ -32,6 +32,10 @@ crate::wire! {
         19 => Latest(f0: StreamId),
         20 => LatestPosition(f0: StreamId, f1: Option<(u64, Vec<u8>,)>),
         21 => RefusedOpen(f0: Refusal),
+        22 => QueueResume(f0: ResumeQueue),
+        23 => QueueReady(f0: StreamId, f1: u64, f2: QueuePlacementStatus),
+        24 => CallPiece(f0: u64, f1: u32, f2: Vec<u8>),
+        25 => Revoked(f0: u64),
     }
 }
 
@@ -72,6 +76,15 @@ crate::wire! {
     struct StoreId {
         hi: u64,
         lo: u64,
+    }
+}
+
+crate::wire! {
+    enum CallStart {
+        0 => StreamStart(f0: u32, f1: CallItem),
+        1 => LocalStart(f0: u32, f1: LocalItem),
+        2 => NumberedStart(f0: u32, f1: QueueCallItem),
+        3 => OnceStart(f0: u32, f1: QueueCallItem),
     }
 }
 
@@ -138,6 +151,27 @@ crate::wire! {
 }
 
 crate::wire! {
+    struct QueueCallItem {
+        handle: u64,
+        epoch: u64,
+        key: Vec<u8>,
+        position: u64,
+        slot: u32,
+        deadline_ms: u32,
+        arg: Vec<u8>,
+        trace: Option<Context>,
+    }
+}
+
+crate::wire! {
+    struct SettledCursor {
+        handle: u64,
+        epoch: u64,
+        through: u64,
+    }
+}
+
+crate::wire! {
     enum Freshness {
         0 => Primary,
         1 => AtLeast(f0: StorePosition),
@@ -158,6 +192,14 @@ crate::wire! {
         byte_count: u64,
         share_calls: u32,
         share_bytes: u64,
+    }
+}
+
+crate::wire! {
+    struct QueueLimits {
+        item_bytes: u32,
+        positions: u32,
+        retained_bytes: u64,
     }
 }
 
@@ -272,6 +314,26 @@ crate::wire! {
 }
 
 crate::wire! {
+    struct QueueReply {
+        send_id: u64,
+        handle: u64,
+        epoch: u64,
+        position: u64,
+        result: QueueResult,
+    }
+}
+
+crate::wire! {
+    enum QueueResult {
+        0 => Decided(f0: Outcome),
+        1 => OnceDecided(f0: Outcome),
+        2 => RetryNumbered(f0: Outcome),
+        3 => RetryOnce(f0: Outcome),
+        4 => Settled(f0: u64),
+    }
+}
+
+crate::wire! {
     enum Part {
         0 => Waiting(f0: u32, f1: RoomFullReason),
         1 => Complete(f0: u32, f1: Option<u32>, f2: RoomUpdate),
@@ -299,6 +361,68 @@ crate::wire! {
         left: Vec<u32>,
         gap: u32,
         lost: u32,
+    }
+}
+
+crate::wire! {
+    struct ResumeQueue {
+        history: StoreId,
+        branch: u32,
+        stream: StreamId,
+        binding: QueueBinding,
+        epoch: u64,
+        settled: Option<u64>,
+        allocated: Option<u64>,
+        genesis: bool,
+        pending: Vec<QueuePendingSize>,
+    }
+}
+
+crate::wire! {
+    struct ProtocolTuple1 {
+        item0: u8,
+        item1: u8,
+        item2: u8,
+        item3: u8,
+        item4: u8,
+        item5: u8,
+        item6: u8,
+        item7: u8,
+        item8: u8,
+        item9: u8,
+        item10: u8,
+        item11: u8,
+        item12: u8,
+        item13: u8,
+        item14: u8,
+        item15: u8,
+    }
+}
+
+crate::wire! {
+    struct QueueBinding {
+        generation: ProtocolTuple1,
+        token: ProtocolTuple1,
+    }
+}
+
+crate::wire! {
+    struct QueuePendingSize {
+        slot: u32,
+        argument_bytes: u32,
+        request_bytes: u64,
+    }
+}
+
+crate::wire! {
+    enum QueuePlacementStatus {
+        0 => Owned(f0: u64, f1: Option<u64>, f2: Option<u64>),
+        1 => OwnershipLost,
+        2 => HistoryMissing,
+        3 => InvalidCursor,
+        4 => QueueFull,
+        5 => TooEarly(f0: u64),
+        6 => QueueCapacity(f0: u64, f1: u64, f2: u64),
     }
 }
 

@@ -1,0 +1,551 @@
+type WireOrdered: send {
+    port: QueueSendPort,
+    replies: Map[u64, Receiver[QueueStaged]],
+    handles: Map[u64, u64],
+    staged: Deque[QueueStaged],
+    checking: Option[Receiver[List[QueueHandoff]]],
+    writing: Option[QueueWriting],
+    revoked: Option[QueueWriting],
+    retry_at: Option[u64],
+}
+
+fn wire_ordered(epoch: u64) -> WireOrdered {
+    WireOrdered(
+        port: queue_send_port(epoch),
+        replies: map.new(),
+        handles: map.new(),
+        staged: deque.new(),
+        checking: None,
+        writing: None,
+        revoked: None,
+        retry_at: None,
+    )
+}
+
+fn wire_end_argument[G: send](
+    mut s: WireSession[G],
+    mut work: WireWork,
+    take failure: ArgumentFailure,
+) -> Result[(), u16] {
+    let ArgumentFailure(route: take route, credit: take credit) = take failure
+    let id = credit.sequence
+    match take route {
+        PartialStream(stream, p) => wire_funded_refusal(mut s, mut work, stream, p, Deadline, Some(take credit)),
+        PartialLocal(local) => wire_funded_local(mut s, mut work, local, Refused(Deadline), Some(take credit)),
+        PartialQueue(handle, take identity, _) => {
+            if option.is_none(work.state.retained.ordered) {
+                work.state.retained.ordered = Some(box.new(wire_ordered(credit.epoch)))
+            }
+            if let Some(mut wire) = work.state.retained.ordered {
+                if wire.port.epoch != credit.epoch || map.contains(wire.port.outstanding, id) {
+                    return Error(1008u16)
+                }
+                let position = if identity.local {
+                    Unnumbered(clone(identity.owner), identity.position)
+                } else {
+                    QueueStatus(clone(identity.owner), identity.position)
+                }
+                map.insert(mut wire.port.outstanding, id, (take identity, false))
+                map.insert(mut wire.handles, id, handle)
+                deque.push_back(mut wire.staged, QueueStaged(
+                    position: take position,
+                    version: s.seat.last,
+                    payload: result.unwrap(encode_runner_reply(Refused(Deadline))),
+                    credit: take credit,
+                ))
+                wire.retry_at = Some(host.mono_ns(s.origin.clock))
+            }
+            Ok(())
+        },
+    }
+}
+
+fn wire_accept_ordered[G: send](
+    mut s: WireSession[G],
+    work: WireWork,
+    length: u32,
+    take item: QueueCallItem,
+    once: bool,
+    digest: Option[store.RequestDigest],
+    at: u64,
+) -> Result[(), u16] {
+    if int.widen(length) != list.len(item.arg) {
+        return Error(1007u16)
+    }
+    let Some(verified) = digest else {
+        return Error(1008u16)
+    }
+    for (stream, (handle, owner, _)) in work.state.retained.queue_handles {
+        if handle == item.handle && store.queue_owner_epoch(owner) == item.epoch {
+            list.push(
+                mut s.calls.pending,
+                OrderedCall(stream, clone(owner), once, take item, verified, at),
+            )
+            return Ok(())
+        }
+    }
+    Error(1008u16)
+}
+
+fn wire_plan_ordered[G: send, H: shareable + inert + send](
+    s: WireSession[G],
+    r: Registry[G, H],
+    stream: StreamId,
+    take owner: store.QueueOwner,
+    once: bool,
+    take item: QueueCallItem,
+    digest: store.RequestDigest,
+    at: u64,
+) -> Result[ServicePlan, u16] {
+    let Open(caller, entries) = view s.seat.handshake else {
+        return Error(1008u16)
+    }
+    let QueueCallItem(position, slot, deadline_ms, key: take key, arg: take raw, ..) = take item
+    let index: u64 = int.widen(slot)
+    let mut why: Option[Refusal] = None
+    if index >= list.len(entries) {
+        why = Some(NoEntry)
+    } else {
+        let (mapped, known) = entries[index]
+        let placed_key: View[Bytes] = mapped
+        if placed_key != key {
+            return Error(1008u16)
+        }
+        match known {
+            Neither => {
+                why = Some(NoEntry)
+            },
+            _ => if !wire_origin_allows(r, key, s.seat.ingress) {
+                why = Some(NotAllowed)
+            } else if let Registered = known {
+                let mode = entry_recovery(r, key)
+                if option.is_none(mode) || (mode == Some(Recovered)) == once {
+                    why = Some(NotAllowed)
+                }
+            },
+        }
+    }
+    let now = host.mono_ns(s.origin.clock)
+    let context = admitted(
+        clone(caller),
+        None,
+        list.new(),
+        at,
+        now,
+        s.budget,
+        order.max(list.len(raw), s.origin.frame_max),
+    )
+    if option.is_none(why) {
+        if let Error(
+            take refusal,
+        ) = validate_admitted_call(r, context, key, raw, int.widen(deadline_ms)) {
+            why = Some(take refusal)
+        }
+    }
+    let deadline = std.clock.deadline_after_ms(at, int.widen(deadline_ms))
+    let maximum = entry_reply_max(r, key)
+    let op = if once {
+        QueueLocal(position, prepare_local_send(context, maximum, take key, take raw, deadline))
+    } else {
+        QueueCall(prepare_send(
+            context,
+            maximum,
+            take key,
+            stream,
+            position,
+            take raw,
+            deadline,
+            digest,
+        ))
+    }
+    Ok(PlannedOrdered(take owner, take op, take why))
+}
+
+fn wire_post_ordered[G: send](
+    s: WireSession[G],
+    mut work: WireWork,
+    take owner: store.QueueOwner,
+    take op: QueueOperation,
+    take refusal: Option[Refusal],
+) -> Result[(), u16] {
+    let Some(take parts) = replace(mut work.state.requests.active_credit, None) else {
+        return Error(1008u16)
+    }
+    let id = parts.owner.sequence
+    let mut handle: Option[u64] = None
+    for (_, (number, bound, _)) in work.state.retained.queue_handles {
+        if bound == owner {
+            handle = Some(number);
+            break
+        }
+    }
+    let Some(number) = handle else {
+        return Error(1008u16)
+    }
+    let PostedHead(lease) = view work.state.retained.head else {
+        return Error(1008u16)
+    }
+    if option.is_none(work.state.retained.ordered) {
+        work.state.retained.ordered = Some(box.new(wire_ordered(parts.owner.epoch)))
+    }
+    if let Some(mut wire) = work.state.retained.ordered {
+        let (
+            take prepared,
+            take answer,
+        ) = queue_send(mut wire.port, lease, owner, s.origin.clock, take op, take parts)?
+        let mut request = take prepared
+        let mut why = take refusal
+        match request {
+            Requested(mut q) => if let Ordered(mut route) = q.origin {
+                route.wake = Some(wire_me(s))
+                route.refusal = replace(mut why, None)
+            },
+            LocalRequested(mut q) => if let Ordered(mut route) = q.origin {
+                route.wake = Some(wire_me(s))
+                route.refusal = replace(mut why, None)
+            },
+            _ => return Error(1011u16),
+        }
+        map.insert(mut wire.replies, id, take answer)
+        map.insert(mut wire.handles, id, number)
+        wire.retry_at = Some(std.clock.deadline_after_ms(host.mono_ns(s.origin.clock), 10u64))
+        list.push(mut work.state.requests.posts, take request)
+        Ok(())
+    } else {
+        Error(1011u16)
+    }
+}
+
+fn ordered_wire_frame(wire: WireOrdered, unit: QueueWriting, base: u64) -> Result[Frame, u16] {
+    let QueueValue(row) = view unit else {
+        let QueueRevoked(id, _) = view unit else {
+            return Error(1011u16)
+        }
+        return Ok(Revoked(id))
+    }
+    let id = row.credit.sequence
+    let Some(handle) = map.get(wire.handles, id) else {
+        return Error(1011u16)
+    }
+    let Some((identity, _)) = map.get(wire.port.outstanding, id) else {
+        return Error(1011u16)
+    }
+    let result: QueueResult = match view row.position {
+        AlreadySettled(_, _, c) => Settled(c),
+        InvalidQueueSend => return Error(1011u16),
+        _ => {
+            let codec: std.codec.Codec[Outcome] = std.codec.of()
+            let answer = std.codec.decode(codec, row.payload) ?=> |_| 1011u16
+            match row.position {
+                Numbered(_) => Decided(take answer),
+                Unnumbered(_, _) => OnceDecided(take answer),
+                _ => RetryNumbered(take answer),
+            }
+        },
+    }
+    let reply = QueueReply(
+        send_id: id,
+        handle,
+        epoch: store.queue_owner_epoch(identity.owner),
+        position: identity.position,
+        result: take result,
+    )
+    Ok(Batch(
+        order.max(base, row.version),
+        Holder,
+        0u64,
+        list.new(),
+        list.new(),
+        list.new(),
+        [take reply],
+    ))
+}
+
+// Called only for a writable socket after pending Reset and content. Check one
+// physical unit with the Head. Sent retires its identity and the writer half.
+fn wire_ordered_output[G: send](
+    s: WireSession[G],
+    mut work: WireWork,
+) -> Result[Option[Frame], u16] {
+    if let Some(mut wire) = work.state.retained.ordered {
+        return wire_ordered_handoff(s, mut wire)
+    }
+    Ok(None)
+}
+
+fn wire_ordered_handoff[G: send](
+    s: WireSession[G],
+    mut wire: WireOrdered,
+) -> Result[Option[Frame], u16] {
+    if map.len(wire.port.outstanding) == 0u64 {
+        return Ok(None)
+    }
+    if option.is_some(wire.writing) {
+        return Ok(None)
+    }
+    if let Some(take revoked) = replace(mut wire.revoked, None) {
+        let frame = ordered_wire_frame(wire, revoked, s.seat.last)?
+        wire.writing = Some(take revoked)
+        return Ok(Some(take frame))
+    }
+    let now = host.mono_ns(s.origin.clock)
+    wire.retry_at = Some(std.clock.deadline_after_ms(now, 10u64))
+    if let Some(take channel_in) = replace(mut wire.checking, None) {
+        match channel.try_receive(channel_in) {
+            Error(Empty) => {
+                wire.checking = Some(take channel_in);
+                return Ok(None)
+            },
+            Error(_) => return Error(1013u16),
+            Ok(take received) => {
+                let mut units = take received
+                if list.len(units) != 1u64 {
+                    return Error(1011u16)
+                }
+                match option.unwrap(list.pop(mut units)) {
+                    WriteQueueUnit(take unit) => {
+                        let frame = ordered_wire_frame(wire, unit, s.seat.last)?
+                        wire.writing = Some(take unit)
+                        return Ok(Some(take frame))
+                    },
+                    AwaitQueuePrefix(take row) => deque.push_back(mut wire.staged, take row),
+                    BeginQueueReset => return Error(1011u16),
+                }
+            },
+        }
+    }
+    let mut taken: List[u64] = list.new()
+    for (id, reply) in wire.replies {
+        match channel.try_receive(reply) {
+            Ok(take row) => {
+                deque.push_back(mut wire.staged, take row);
+                list.push(mut taken, id)
+            },
+            Error(Empty) => (),
+            Error(_) => return Error(1013u16),
+        }
+    }
+    for id in taken {
+        let _ = map.remove(mut wire.replies, id)
+    }
+    let Some(take row) = deque.pop_front(mut wire.staged) else {
+        return Ok(None)
+    }
+    let LifecycleHead(head) = view s.head else {
+        return Error(1011u16)
+    }
+    let (to, answer): (Sender[List[QueueHandoff]], Receiver[List[QueueHandoff]]) = channel.new(1u64)
+    let cmd = CheckQueueWrite(box
+        .new(QueueWriteRequest(
+        wake: Some(wire_me(s)),
+        reset: false,
+        rows: [take row],
+        writer: take to,
+    )))
+    match channel.try_send(head, take cmd) {
+        Ok(()) => {
+            wire.checking = Some(take answer)
+        },
+        Error(Full(CheckQueueWrite(take request))) => {
+            let QueueWriteRequest(rows: take bounced, ..) = box.unbox(take request)
+            let mut rows = take bounced
+            deque.push_front(mut wire.staged, option.unwrap(list.pop(mut rows)))
+        },
+        _ => return Error(1013u16),
+    }
+    Ok(None)
+}
+
+type WireQueueClaimJob: send {
+    watch: Latest[bool],
+    stream: StreamId,
+    epoch: u64,
+    head: Sender[HeadInput],
+    request: HeadInput,
+    answer: Receiver[store.QueueResume],
+    port: WirePort,
+}
+
+fn await_queue_claim(take job: WireQueueClaimJob) waits {
+    let WireQueueClaimJob(
+        watch: take watch,
+        stream,
+        epoch,
+        head: take head,
+        request: take request,
+        answer: take answer,
+        port: take port,
+    ) = take job
+    let claimed = if result.is_ok(channel.send(head, take request)) {
+        match channel.receive(answer) {
+            Ok(take ready) => Some(take ready),
+            Error(_) => None,
+        }
+    } else {
+        None
+    }
+    let _ = port_send(port, wire_event(QueueClaimed(stream, epoch, take watch, take claimed)))
+}
+
+fn wire_resume_queue[G: send](
+    s: WireSession[G],
+    mut work: WireWork,
+    take claim: ResumeQueue,
+) -> Result[(), u16] {
+    let LifecycleHead(head) = view s.head else {
+        return Error(1008u16)
+    }
+    let Some(port) = view s.me else {
+        return Error(1008u16)
+    }
+    if work.state.reading
+        || option.is_some(work.state.retained.queue_ready)
+        || work.state.retained.history != Some((claim.history, claim.branch))
+        || list.len(claim.pending) > QUEUE_PENDING_MAX
+        || claim.epoch == 0u64 {
+        return Error(1008u16)
+    }
+    if work.state.retained.next_handle == int.U64_MAX
+        || (
+            !map.contains(work.state.retained.queue_handles, claim.stream)
+                && map.len(work.state.retained.queue_handles) >= WIRE_WANTS_MAX
+        ) {
+        work
+            .state
+            .retained
+            .queue_ready = Some(box.new(QueueReady(claim.stream, claim.epoch, QueueFull)))
+        return Ok(())
+    }
+    let mut items: List[store.PlacementItem] = list.with_capacity(list.len(claim.pending))
+    for item in claim.pending {
+        let slot: u64 = int.widen(item.slot)
+        let maximum = if slot < list.len(s.seat.reply_bounds) {
+            s.seat.reply_bounds[slot]
+        } else {
+            REFUSAL_ROW_BYTES
+        }
+        list.push(
+            mut items,
+            store.PlacementItem(
+                argument_fits: int.widen(item.argument_bytes) <= s.budget,
+                request_bytes: item.request_bytes,
+                slot_reply_max: int.saturating_sub(maximum, DONE_POSITION_BYTES),
+            ),
+        )
+    }
+    let placement = store.QueuePlacement(
+        request_max: work.state.retained.item_max,
+        reply_max: int.saturating_sub(reply_slots_max(s.seat.reply_bounds), DONE_POSITION_BYTES),
+        items: take items,
+    )
+    let (to, answer): (Sender[store.QueueResume], Receiver[store.QueueResume]) = channel.new(1u64)
+    let watch = match map.get(work.state.retained.queue_handles, claim.stream) {
+        Some((_, owner, current)) if store.queue_owner_epoch(owner) == claim.epoch => latest.handle(current),
+        _ => latest.new(arc.new(true)),
+    }
+    let request = wire_queue_claim(
+        s,
+        mut work,
+        claim.stream,
+        claim.binding,
+        claim.epoch,
+        claim.settled,
+        claim.allocated,
+        claim.genesis,
+        Some(take placement),
+        watch,
+        take to,
+    )?
+    let job = WireQueueClaimJob(
+        watch: take watch,
+        stream: claim.stream,
+        epoch: claim.epoch,
+        head: channel.sender(head),
+        request: take request,
+        answer: take answer,
+        port: copy_port(port),
+    )
+    work
+        .spawned
+        .reading = Some(task.spawn(s.origin.tasks, bytes 4096u64, take job, await_queue_claim))
+    work.state.reading = true
+    Ok(())
+}
+
+fn wire_install_queue(
+    mut work: WireWork,
+    stream: StreamId,
+    epoch: u64,
+    take watch: Latest[bool],
+    take claim: store.QueueResume,
+) {
+    let status: QueuePlacementStatus = match take claim {
+        QueueReady(take owner, c, q) => {
+            let handle: u64 = match map.remove(mut work.state.retained.queue_handles, stream) {
+                Some((id, prior, _)) if prior == owner => id,
+                _ => {
+                    let id = work.state.retained.next_handle
+                    work.state.retained.next_handle += 1u64
+                    id
+                },
+            }
+            map.insert(mut work.state.retained.queue_handles, stream, (handle, take owner, take watch))
+            Owned(handle, c, q)
+        },
+        QueueFenced => OwnershipLost,
+        QueueUnavailable => HistoryMissing,
+        QueueBadCursor => InvalidCursor,
+        QueueFull => QueueFull,
+        QueueTooEarly(at) => TooEarly(at),
+        QueueCapacity(p, request, reply) => QueueCapacity(p, request, reply),
+    }
+    work.state.retained.queue_ready = Some(box.new(QueueReady(stream, epoch, take status)))
+}
+
+fn wire_report_cursors[G: send](
+    s: WireSession[G],
+    mut work: WireWork,
+    cursors: List[SettledCursor],
+) -> Result[(), u16] {
+    if list.len(cursors) == 0u64 {
+        return Ok(())
+    }
+    let LifecycleHead(head) = view s.head else {
+        return Error(1008u16)
+    }
+    let Some(wake) = view s.me else {
+        return Error(1008u16)
+    }
+    if list.len(cursors) > WIRE_WANTS_MAX {
+        return Error(1008u16)
+    }
+    if option.is_none(work.state.retained.cursor_valid) {
+        work.state.retained.cursor_valid = Some(latest.new(arc.new(true)))
+    }
+    let mut requests: List[QueueCursorRequest] = list.with_capacity(list.len(cursors))
+    for cursor in cursors {
+        let mut matched = false
+        for (_, (handle, owner, _)) in work.state.retained.queue_handles {
+            if handle == cursor.handle && store.queue_owner_epoch(owner) == cursor.epoch {
+                let Some(valid) = work.state.retained.cursor_valid else {
+                    return Error(1011u16)
+                }
+                let cmd = wire_queue_cursor(
+                    s,
+                    work,
+                    owner,
+                    Some(cursor.through),
+                    CursorGuard(latest.handle(valid), copy_port(wake)),
+                )?
+                list.push(mut requests, take cmd)
+                matched = true
+                break
+            }
+        }
+        if !matched {
+            return Error(1008u16)
+        }
+    }
+    channel.try_send(head, QueueCursor(take requests)) ?=> |_| 1013u16
+    Ok(())
+}

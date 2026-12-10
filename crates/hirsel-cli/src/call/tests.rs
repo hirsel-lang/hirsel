@@ -250,7 +250,7 @@ fn serve_stream_place(
         let accept = BASE64.encode(hirsel_client::live::sha1(
             format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes(),
         ));
-        write!(stream, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\nSec-WebSocket-Protocol: hirsel.13\r\n\r\n").unwrap();
+        write!(stream, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\nSec-WebSocket-Protocol: hirsel.14\r\n\r\n").unwrap();
         stream.flush().unwrap();
         message(&mut stream).unwrap();
         let credit = wire::CallCredit {
@@ -277,6 +277,11 @@ fn serve_stream_place(
             6,
             wire::StoreId { hi: 0, lo: 0 },
             0,
+            wire::QueueLimits {
+                item_bytes: 262144,
+                positions: 64,
+                retained_bytes: 65536,
+            },
         );
         send(&mut stream, &welcome);
         send(&mut stream, &wire::Frame::Placed(wire::Entry::Ready(3)));
@@ -292,7 +297,9 @@ fn serve_stream_place(
                     wire::Frame::LatestPosition(id, latest)
                 }
                 wire::Frame::Call(items, _) => {
-                    let item = &items[0];
+                    let wire::CallStart::StreamStart(_, item) = &items[0] else {
+                        panic!("expected stream call")
+                    };
                     let outcome = place.admit(&item.stream, item.p, &item.arg);
                     version += 1;
                     let done = wire::Done {
@@ -300,7 +307,15 @@ fn serve_stream_place(
                         p: item.p,
                         outcome,
                     };
-                    wire::Frame::Batch(version, wire::Server::Holder, 0, vec![], vec![done], vec![])
+                    wire::Frame::Batch(
+                        version,
+                        wire::Server::Holder,
+                        0,
+                        vec![],
+                        vec![done],
+                        vec![],
+                        vec![],
+                    )
                 }
                 _ => continue,
             };

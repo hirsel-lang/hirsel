@@ -458,7 +458,7 @@ pub fn law_group_deadline_in_flight(
     let _ = result.unwrap(wire_step(mut rig.owner, mut rig.work, WRunner(take expired)))
     let abandoned = match transport_receive(mut rig.owner, mut rig.work) {
         Some(
-            Batch(_, _, _, rows, done, _),
+            Batch(_, _, _, rows, done, _, _),
         ) => list.len(rows) == 0u64
             && list.len(done) == 1u64
             && done[0u64].stream == stream
@@ -485,7 +485,7 @@ pub fn law_group_deadline_in_flight(
     let _ = result.unwrap(wire_step(mut rig.owner, mut rig.work, WRunner(take answer)))
     let once = match transport_receive(mut rig.owner, mut rig.work) {
         None => true,
-        Some(Batch(_, _, _, _, done, _)) => list.len(done) == 0u64,
+        Some(Batch(_, _, _, _, done, _, _)) => list.len(done) == 0u64,
         Some(_) => false,
     }
     let at_last = store.snapshot(rig.head.db)
@@ -588,13 +588,21 @@ fn digest_held_through_writer_reset(
     }
     wire_queue_checked(
         mut rig.work.state.writes.output,
-        Batch(2u64, Holder, 0u64, [Complete(1u32, list.new(), list.new())], list.new(), list.new()),
+        Batch(
+            2u64,
+            Holder,
+            0u64,
+            [Complete(1u32, list.new(), list.new())],
+            list.new(),
+            list.new(),
+            list.new(),
+        ),
         list.new(),
         list.new(),
         Some(2u64),
     )
     let Some(
-        Batch(2u64, _, _, _, _, _),
+        Batch(2u64, _, _, _, _, _, _),
     ) = result.unwrap(wire_take_output(rig.owner, mut rig.work)) else {
         return Error("the writer did not receive the content unit")
     }
@@ -606,7 +614,7 @@ fn digest_held_through_writer_reset(
     }
     let same = single_call(stream, 0u64, 0u32, 20u32, w3c_arg(7u32))
     assert(wire_check_live(rig.owner, same, wire_law_carrier(digest)) == None)
-    let Some(Reset(2u64, _, _, done, _)) = transport_receive(mut rig.owner, mut rig.work) else {
+    let Some(Reset(2u64, _, _, done, _, _)) = transport_receive(mut rig.owner, mut rig.work) else {
         return Error("bounced retry did not return in Reset")
     }
     assert(list.len(done) == 1u64 && done[0u64].stream == stream && done[0u64].p == 0u64)
@@ -649,13 +657,13 @@ pub fn law_dropped_keeps_outcomes(tasks: Tasks, c: Clock, r: Random) -> bool {
         let CreditParts(owner: take older, ..) = credit_parts(to, 1u64, p, 40u64, 128u64, None)
         wire_queue_checked(
             mut work.state.writes.output,
-            Batch(4u64, Holder, 0u64, take whole, take done, list.new()),
+            Batch(4u64, Holder, 0u64, take whole, take done, list.new(), list.new()),
             [WireMark(kind: Unit(b"older"), credit: Some(take older))],
             list.new(),
             Some(4u64),
         )
         let taken = match result.unwrap(wire_take_output(owner, mut work)) {
-            Some(Batch(_, _, _, _, _, _)) => true,
+            Some(Batch(_, _, _, _, _, _, _)) => true,
             _ => false,
         }
         let CreditParts(
@@ -671,6 +679,7 @@ pub fn law_dropped_keeps_outcomes(tasks: Tasks, c: Clock, r: Random) -> bool {
                 list.new(),
                 [Done(stream, p: p + 1u64, outcome: Refused(NoEntry))],
                 list.new(),
+                list.new(),
             ),
             [WireMark(kind: Unit(b"younger"), credit: Some(take younger))],
             list.new(),
@@ -684,7 +693,7 @@ pub fn law_dropped_keeps_outcomes(tasks: Tasks, c: Clock, r: Random) -> bool {
         let dropped = result.is_ok(wire_step(mut owner, mut work, WDropped))
         let reset = match result.unwrap(wire_take_output(owner, mut work)) {
             Some(
-                Reset(_, _, _, ds, _),
+                Reset(_, _, _, ds, _, _),
             ) => list.len(ds) == 2u64
                 && ds[0].stream == stream
                 && ds[0].p == p
@@ -729,7 +738,8 @@ fn queue_law_handoff(mut rig: W3cRig, reset: bool, take staged: QueueStaged) -> 
     result
         .unwrap(channel.try_send(
         head,
-        CheckQueueWrite(box.new(QueueWriteRequest(reset, rows: take rows, writer: take to))),
+        CheckQueueWrite(box
+            .new(QueueWriteRequest(wake: None, reset, rows: take rows, writer: take to))),
     ))
     let _ = take head
     let mut tables: Option[triggers.Tables] = None
@@ -746,6 +756,16 @@ fn queue_law_handoff(mut rig: W3cRig, reset: bool, take staged: QueueStaged) -> 
     option.unwrap(list.pop(mut handed))
 }
 
+// Poll the production writer, service its ownership check at the Head, then collect its output.
+fn queue_law_writer(mut rig: W3cRig) -> Frame waits {
+    assert(option.is_none(result.unwrap(wire_step(mut rig.owner, mut rig.work, WPoll(true)))))
+    let CheckQueueWrite(take request) = result.unwrap(channel.try_receive(rig.requests)) else {
+        fail("writer skipped its Head fence check")
+    }
+    result.unwrap(check_queue_write(mut rig.head.db, box.unbox(take request)))
+    option.unwrap(result.unwrap(wire_step(mut rig.owner, mut rig.work, WPoll(true))))
+}
+
 @test
 fn queue_writer_retires_fenced_sends(
     tasks: Tasks,
@@ -758,8 +778,9 @@ fn queue_writer_retires_fenced_sends(
     see_anonymous(mut rig.head.anonymous, name.caller)
     let binding = store.queue_binding([1u8; 16], [2u8; 16])
     let (release, returned): (Sender[CreditRelease], Receiver[CreditRelease]) = channel.new(8u64)
-    let (take owned_row, take shared_state, _) = digest_law_seat(mut rig, 1u64, 1u64)
-    let mut shared = take shared_state
+    let config = wire_defaults(1048576u64, std.http_origin.native_origin())
+    let (to, _events): (Sender[ServeInput], Receiver[ServeInput]) = channel.new(8u64)
+    let mut shared = law_wire_shared(tasks, clock, config, 1u64, to)
     let amount = CreditAmount(calls: 1u64, byte_count: 40u64)
     shared.ledger = place_credit(amount, 1u64, WIRE_SESSION_CEILING, WIRE_SESSION_CEILING)
     let connection = credit_join(
@@ -786,7 +807,7 @@ fn queue_writer_retires_fenced_sends(
             QueueReady(take handle, _, _) => take handle,
             _ => return Error("the owner could not take the queue"),
         }
-        let expected = b"first"
+        let expected = result.unwrap(encode_runner_reply(Returned(b"first")))
         let digest = store.request_digest(b"entry", b"args")
         let answer = match result
             .unwrap(store.admit_queue(mut rig.head.db, owner, 0u64, digest, b"entry", 128u64)) {
@@ -876,26 +897,26 @@ fn queue_writer_retires_fenced_sends(
         assert(retired.epoch == connection && retired.sequence == cut + 1u64)
         shared_released(mut shared, [CallReleased(take retired)])
         assert(credit_available(shared.ledger, connection) == NO_CREDIT)
-        let mut staged = Some(take pending)
-        let mut handed: Option[QueueWriting] = None
+        let id = cut + 1u64
+        let mut wire = wire_ordered(connection)
+        let position = if cut == 2u64 { cut } else { 0u64 }
+        let identity = QueueIdentity(owner: clone(owner), local: cut == 2u64, position)
+        map.insert(mut wire.port.outstanding, id, (clone(identity), true))
+        map.insert(mut wire.port.live, take identity, LiveQueueSend(digest, count: 1u64))
+        map.insert(mut wire.handles, id, 11u64)
+        deque.push_back(mut wire.staged, take pending)
+        rig.work.state.retained.ordered = Some(box.new(take wire))
         if cut != 2u64 {
-            let WriteQueueUnit(
-                take written,
-            ) = queue_law_handoff(mut rig, false, option.unwrap(replace(mut staged, None))) else {
-                return Error("durable first blocked")
-            }
-            if let QueueValue(row) = view written {
-                assert(row.payload == expected)
-            } else {
+            let Batch(_, _, _, _, _, _, replies) = queue_law_writer(mut rig) else {
                 return Error("the current owner did not receive its bytes")
             }
+            assert(list.len(replies) == 1u64 && replies[0u64].send_id == id)
+            let Decided(Returned(raw)) = view replies[0u64].result else {
+                return Error("the retained answer changed")
+            }
+            assert(raw == b"first")
             if cut == 0u64 {
-                let QueueValue(take row) = take written else {
-                    return Error("missing bounced row")
-                }
-                staged = Some(take row)
-            } else {
-                handed = Some(take written)
+                let _ = result.unwrap(wire_step(mut rig.owner, mut rig.work, WDropped))
             }
         }
         let QueueReady(
@@ -915,23 +936,24 @@ fn queue_writer_retires_fenced_sends(
         )) else {
             return Error("the connection could not rotate its queue owner")
         }
-        if let Some(take held) = replace(mut staged, None) {
-            let WriteQueueUnit(
-                take revoked,
-            ) = queue_law_handoff(mut rig, cut == 0u64, take held) else {
-                return Error("fenced send blocked behind its prefix")
+        if cut == 0u64 {
+            let Some(
+                Reset(..),
+            ) = result.unwrap(wire_step(mut rig.owner, mut rig.work, WPoll(true))) else {
+                return Error("retirement overtook Reset")
             }
-            if let QueueRevoked(send_id, _) = view revoked {
-                assert(send_id == cut + 1u64)
-            } else {
+            wire_sent(mut rig.owner, mut rig.work)
+        }
+        if cut != 1u64 {
+            let Revoked(send_id) = queue_law_writer(mut rig) else {
                 return Error("stale outcome reached the writer")
             }
-            handed = Some(take revoked)
+            assert(send_id == id)
         }
         if let Error(Empty) = channel.try_receive(returned) {} else {
             return Error("a bounce or fence released writer credit")
         }
-        let _ = option.unwrap(replace(mut handed, None))
+        wire_sent(mut rig.owner, mut rig.work)
         let Ok(CallReleased(sent)) = channel.try_receive(returned) else {
             return Error("writer completion lost its send credit")
         }
@@ -985,7 +1007,8 @@ fn queue_writer_retires_fenced_sends(
     if let Error(Empty) = channel.try_receive(returned) {} else {
         return Error("extra send credit")
     }
-    digest_law_restore(mut rig, take owned_row, take shared)
+    let WireShared(relay: take relay, ..) = take shared
+    let _ = task.cancel_join(take relay)
     w3c_close(take rig)
     Ok(())
 }
@@ -1572,6 +1595,8 @@ fn ordered_law_claim(mut rig: W3cRig, stream: StreamId, epoch: u64) -> store.Que
         None,
         None,
         epoch == 1u64,
+        None,
+        latest.new(arc.new(true)),
         take to,
     ))
     ordered_law_command(mut rig, take cmd)
@@ -1654,8 +1679,9 @@ fn ordered_lease_fences_unrecovered_publish(
             None
         }
         let (to, status): (Sender[bool], Receiver[bool]) = channel.new(1u64)
-        let req = result.unwrap(wire_queue_cursor(rig.owner, rig.work, handle, cursor, take to))
-        ordered_law_command(mut rig, take req)
+        let req = result
+            .unwrap(wire_queue_cursor(rig.owner, rig.work, handle, cursor, CursorAnswer(take to)))
+        ordered_law_command(mut rig, QueueCursor([take req]))
         assert(result.unwrap(channel.try_receive(status)) == (which == 2u64))
     }
     let other = result.unwrap(head_lease(copy_wire_head(rig.owner.head)))
@@ -1743,6 +1769,7 @@ fn front_receipt_write_keeps_versions_and_credit_until_sent(
                     [Complete(1u32, b"", list.new())],
                     list.new(),
                     list.new(),
+                    list.new(),
                 ),
                 list.new(),
                 list.new(),
@@ -1754,7 +1781,7 @@ fn front_receipt_write_keeps_versions_and_credit_until_sent(
         list.push(
             mut rig.work.state.writes.output,
             WireOutput(
-                frame: Batch(17u64 + p, Holder, 0u64, list.new(), list.new(), list.new()),
+                frame: Batch(17u64 + p, Holder, 0u64, list.new(), list.new(), list.new(), list.new()),
                 encoded: [EncodedDone(stream, p, raw: take raw)],
                 tapes: list.new(),
                 marks: [WireMark(kind: WriteUnit(b"k"), credit: Some(take held))],
@@ -1782,7 +1809,7 @@ fn front_receipt_write_keeps_versions_and_credit_until_sent(
             return Error("a ready receipt waited for another Sent")
         }
         let Ok(
-            Batch(v, Holder, 0u64, _, done, _),
+            Batch(v, Holder, 0u64, _, done, _, _),
         ) = std.codec.decode((std.codec.of() : std.codec.Codec[Frame]), body) else {
             return Error("the peer did not receive a Batch")
         }

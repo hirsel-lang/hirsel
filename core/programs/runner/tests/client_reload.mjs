@@ -3,7 +3,7 @@ import {readFile, rename, writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
 import {pathToFileURL} from 'node:url';
-import {observedSocket, outcomes, within} from './client_recovery.mjs';
+import {callItems, observedSocket, outcomes, within} from './client_recovery.mjs';
 
 const [port, sdk, source] = process.argv.slice(2);
 const url = `ws://127.0.0.1:${port}/hirsel`;
@@ -64,19 +64,32 @@ async function waitForSuccessor(previous, signal) {
   }
 }
 
+async function checkDeployment(expected) {
+  const page = await fetch(new URL('/release-law', manifest));
+  assert.equal(page.status, 200);
+  assert.match(page.headers.get('content-type'), /^text\/html/);
+  assert.equal(page.headers.get('server-timing'), `hirsel-release;desc="${expected}"`);
+  const status = await fetch(new URL('/hirsel/status', manifest));
+  assert.equal(status.status, 200);
+  assert.equal(status.headers.get('cache-control'), 'no-store');
+  assert.equal((await status.json()).deployment, expected);
+}
+
 const initialDigest = await servingDigest();
+await checkDeployment(initialDigest);
 assert.equal(initialDigest, Buffer.from(identity.digest).toString('hex'));
 const withheld = Promise.withResolvers();
 const closed = Promise.withResolvers();
-const attempts = [], fates = [];
+const attempts = [], fates = [], welcomes = [], releases = [];
 let dropped = false, reconnecting = false;
 let cutConnection;
 const client = await open({
   socket(endpoint, protocol) {
-    const socket = observedSocket(Frame, frame => {
-      if (frame.tag === 'Call') attempts.push(...frame.values[0]);
-    }, (frame, deliver) => {
-      const done = outcomes(frame);
+    const socket = observedSocket(Frame, (frame, owners) => {
+      attempts.push(...callItems(frame, owners));
+    }, (frame, deliver, owners) => {
+      if (frame.tag === 'Welcome') welcomes.push(Buffer.from(frame.values[5]).toString('hex'));
+      const done = outcomes(frame, owners);
       if (!dropped && done.length) {
         dropped = true;
         withheld.resolve(done);
@@ -87,11 +100,14 @@ const client = await open({
     cutConnection ??= () => socket.close();
     return socket;
   },
+  onRelease: (booted, serving) => releases.push([booted, serving]),
   onPublication: unit => fates.push(...unit.fates ?? []),
 });
 
 try {
   await within(client.whenReady(), 'original client');
+  assert.deepEqual(welcomes, [initialDigest]);
+  assert.deepEqual(releases, []);
   client.observeState(state => {
     if (!reconnecting && state !== 'Ready') closed.resolve(state);
   });
@@ -127,10 +143,14 @@ try {
   }
   assert.equal(settled, false);
 
+  const successor = await servingDigest();
+  await checkDeployment(successor);
   reconnecting = true;
   cutConnection();
   assert.deepEqual(await within(answer, 'recovered keyed result'), returned);
   assert.deepEqual(await image(client, handle, 2), {tag: 'Ready', value: [row]});
+  assert.deepEqual(welcomes, [initialDigest, successor]);
+  assert.deepEqual(releases, [[initialDigest, successor]]);
   assert.equal(attempts.length, 2);
   assert.deepEqual([attempts[1].stream, attempts[1].p, attempts[1].arg], [original.stream, original.p, original.arg]);
   const callFates = fates.filter(({intent}) => intent === answer.intent);

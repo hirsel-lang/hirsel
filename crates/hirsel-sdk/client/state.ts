@@ -59,6 +59,7 @@ export type Action =
   | {tag: 'Credit'; frame: Extract<Frame, {tag: 'Credit'}>}
   | {tag: 'WindowRefused'; frame: Extract<Frame, {tag: 'WindowRefused'}>}
   | {tag: 'Placed'; index: number; entry: Extract<Frame, {tag: 'Placed'}>['value']}
+  | {tag: 'QueueControl'; frame: Extract<Frame, {tag: 'QueueReady' | 'Revoked'}>}
   | {tag: 'Update'; frame: Update}
   | {tag: 'ArmBackoff'; maxMs: number}
   | {tag: 'ArmRetry'; lane: number; maxMs: number}
@@ -282,6 +283,7 @@ export function transition(phase: Phase, event: Event, ctx: StepContext): Transi
       }
       if (phase.tag === 'Ready') {
         switch (frame.tag) {
+          case 'QueueReady': case 'Revoked': return change(phase, {tag: 'QueueControl', frame});
           case 'Batch':
           case 'Reset':
             if (frame.values[0] < phase.version) break;

@@ -20,14 +20,14 @@ import { Frame } from './protocol/frame.js';
  */
 function decodeReplyBatch(bytes) {
     // Batch with no subscription groups, all stored replies Returned, and no local replies.
-    if (bytes.byteLength < 36 || bytes[0] !== 6)
+    if (bytes.byteLength < 40 || bytes[0] !== 6)
         return;
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const by = view.getUint32(12, true);
     if (view.getUint32(0, true) !== 6 || by > 1 || view.getUint32(24, true) !== 0)
         return;
-    const count = view.getUint32(28, true), end = bytes.byteLength - 4;
-    if (!count || count > (end - 32) / 32 || view.getUint32(end, true) !== 0)
+    const count = view.getUint32(28, true), end = bytes.byteLength - 8;
+    if (!count || count > (end - 32) / 32 || view.getUint32(end, true) !== 0 || view.getUint32(end + 4, true) !== 0)
         return;
     /**
      * @type {Done[]}
@@ -51,7 +51,7 @@ function decodeReplyBatch(bytes) {
     }
     if (at === end)
         return { tag: 'Batch', values: [view.getBigUint64(4, true),
-                { tag: by === 0 ? 'Holder' : 'Reader' }, view.getBigUint64(16, true), [], done, []] };
+                { tag: by === 0 ? 'Holder' : 'Reader' }, view.getBigUint64(16, true), [], done, [], []] };
 }
 // A host command seals the current read-ahead group.
 export class Inbox {
@@ -159,8 +159,15 @@ export class Inbox {
                 await receive.invalid();
                 return;
             }
-            if (frame.tag === 'Batch' && frame.values[3].length === 0 && frame.values[5].length === 0 &&
-                frame.values[4].length > 0 && frame.values[4].every(({ outcome }) => outcome.tag === 'Returned' || outcome.tag === 'Failed')) {
+            const ordered = frame.tag === 'Batch' && frame.values[6].length > 0;
+            if (frame.tag === 'Batch' && !frame.values[3].length && !frame.values[5].length && (ordered
+                ? !frame.values[4].length && frame.values[6].every(({ result }) => result.tag === 'Decided' &&
+                    (result.value.tag === 'Returned' || result.value.tag === 'Failed'))
+                : frame.values[4].length > 0 && frame.values[4].every(({ outcome }) => outcome.tag === 'Returned' || outcome.tag === 'Failed'))) {
+                if (adjacent.length && ordered !== (adjacent[0].values[6].length > 0)) {
+                    await receive.settle(adjacent);
+                    adjacent.length = 0;
+                }
                 adjacent.push(frame);
             }
             else {

@@ -1,6 +1,6 @@
 import { patchMemory, runMemoryInstallation, type Installation, type InstallationScope, type Lease, type QueueEdits, type Storage, type StreamEdits } from './persistence.js';
 export declare class MemoryStorage implements Storage {
-    readonly version = 7;
+    readonly version = 8;
     private installation;
     private readonly locks;
     private readonly images;

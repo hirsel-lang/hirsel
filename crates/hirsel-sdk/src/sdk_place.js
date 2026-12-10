@@ -17,7 +17,7 @@ export function passkeyChallenge(text) {
 // Every option openPlace takes. Any other name is refused rather than ignored, so a callback
 // the client no longer has fails loudly (connection state comes from observeState).
 const placeOptions = new Set(['profile', 'credential', 'url', 'http', 'crashDurable', 'storage', 'wants',
-  'kinds', 'stubs', 'identity', 'settings', 'open', 'frame', 'socket', 'clock', 'onPublication', 'returnedError']);
+  'kinds', 'stubs', 'identity', 'settings', 'open', 'frame', 'socket', 'clock', 'onPublication', 'onQueueCapacity', 'onRelease', 'returnedError']);
 
 /**
  * @param {string | URL} path

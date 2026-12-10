@@ -176,6 +176,11 @@ export type Action = {
         tag: 'Placed';
     }>['value'];
 } | {
+    tag: 'QueueControl';
+    frame: Extract<Frame, {
+        tag: 'QueueReady' | 'Revoked';
+    }>;
+} | {
     tag: 'Update';
     frame: Update;
 } | {

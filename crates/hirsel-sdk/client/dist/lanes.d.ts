@@ -5,7 +5,7 @@ import { type EntryKind, type Options } from './client-api.js';
 import type { FindWant } from './bindings.js';
 import { type HttpRequest, type Installation, type Lease, type Pending, type Storage, type StreamId, type StreamRecord } from './persistence.js';
 import { type SendWindow } from './credit.js';
-import type { CallItem, Done, Frame, LocalDone, LocalItem, Want, WindowWant } from './protocol/frame.js';
+import type { CallItem, CallStart, Done, LocalDone, LocalItem, Want, WindowWant } from './protocol/frame.js';
 import type { Outcome } from './outcome.js';
 import type { PendingCall } from './publication.js';
 import type { PendingIntent, RecoveryIdentity, Scope } from './protocol/step.js';
@@ -89,7 +89,7 @@ export declare function recoverLanes(state: Installation, leased: readonly Lease
     lanes: Leased[];
 };
 export declare const unrecovered: (w: Want) => boolean;
-export declare const callSize: (call: QueuedCall) => number;
+export declare const callSize: (call: QueuedCall, frameMax: number) => number;
 export declare function callDemand(pending: PendingLanes, lanes: Iterable<Lane>, local: Iterable<QueuedCall>, queue: Iterable<QueuedCall>): WindowWant;
 export declare class CallSelection {
     readonly ready: Lane[];
@@ -103,13 +103,15 @@ export declare class CallSelection {
     clear(): void;
 }
 export declare function needsRemint({ id, sent, minter }: StreamRecord, installation: bigint, now: bigint, age: bigint): boolean;
-export declare function buildCallFrame(window: SendWindow, calls: CallItem[], local: LocalItem[]): Frame | undefined;
+export declare function callStarts(calls: CallItem[], local: LocalItem[]): CallStart[];
 export declare const deadlineRefused: Outcome<Uint8Array>;
 export declare const expired: (call: Waiter | undefined, now: number) => boolean;
 export declare function watchWaiter(clock: Clock, deadlines: Deadlines, call: QueuedCall, signal: AbortSignal | undefined, deadlineMs: number | undefined, drop: (why: {
     error?: unknown;
 }) => void): void;
 export declare class PendingLanes {
+    frameMax: number;
+    reprice(frameMax: number, lanes: Iterable<Lane>): void;
     wireCalls: number;
     wireBytes: number;
     unsent: number;

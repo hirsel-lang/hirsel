@@ -2,7 +2,7 @@ import { type Storage, type Installation, type InstallationScope, type Lease, ty
 export declare const BROWSER_STORAGE_VERSION = 3;
 export declare class BrowserStorage implements Storage {
     private name;
-    readonly version = 7;
+    readonly version = 8;
     readonly durability: "crash";
     discarded?: number;
     private db?;

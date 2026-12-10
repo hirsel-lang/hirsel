@@ -21,7 +21,17 @@ impl Metadata {
             &mut out,
             self.revision.as_ref().map_or(&[], |r| r.as_slice()),
         );
-        bytes(&mut out, self.digest());
+        // An installed image carries one executable digest, followed by its optional AssetSet.
+        // A missing executable has no deployment identity.
+        match (self.digest(), self.asset_generation) {
+            (digest, Some(assets)) if !digest.is_empty() => {
+                let mut image = [0; 64];
+                image[..32].copy_from_slice(digest);
+                image[32..].copy_from_slice(&assets);
+                bytes(&mut out, &image);
+            }
+            (digest, _) => bytes(&mut out, digest),
+        }
         bytes(&mut out, self.target.as_bytes());
         out.push(u8::from(self.wake));
         out.extend_from_slice(&self.idle_ms.to_le_bytes());
@@ -65,9 +75,15 @@ impl Metadata {
             [] => None,
             r => Some(<[u8; 32]>::try_from(r).ok()?),
         };
-        let executable = match c.field()? {
+        let image = c.field()?;
+        let (digest, assets) = image.split_at(image.len().min(32));
+        let executable = match digest {
             [] => Executable::Unavailable("the serving fields carry no image".into()),
             d => Executable::Digest(<[u8; 32]>::try_from(d).ok()?),
+        };
+        let asset_generation = match assets {
+            [] => None,
+            d => Some(<[u8; 32]>::try_from(d).ok()?),
         };
         let target = c.text()?;
         let wake = c.flag()?;
@@ -97,6 +113,7 @@ impl Metadata {
         let mut launch = Self::with_image(Image::Ready(executable), &target, n_place, false);
         launch.n_place_explicit = n_place_explicit;
         launch.revision = revision;
+        launch.asset_generation = asset_generation;
         launch.wake = wake;
         launch.idle_ms = idle_ms;
         launch.store_id = store_id;

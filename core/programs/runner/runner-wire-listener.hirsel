@@ -221,7 +221,10 @@ fn serve_sockets[C: send](
         take allocate,
         take sessions,
         take announce,
-        None,
+        SiteGeneration(
+            responder: None,
+            deployment: arc.new(launch_deployment()),
+        ),
         fn(mut _row: WireRow[C]) -> () {},
         fn(mut _row: WireRow[C], take _stored: ()) {},
         fn(take _asked: FrontStep) -> bool {
@@ -274,7 +277,7 @@ type ServeRowReply =
     | RowMeasured(u64, bool)
     | RowIds(List[u64])
     | RowRemoved(Option[(Option[u64], Option[WireRetirement])])
-    | RowRegenerated(Option[(u64, Map[u64, ()], Option[SiteResponder])])
+    | RowRegenerated(Option[(u64, Map[u64, ()], SiteGeneration)])
 
 fn serve_row_count(take reply: ServeRowReply) -> u64 {
     let RowCount(count) = take reply else {
@@ -308,7 +311,7 @@ fn serve_rows_loop(
     take seed: ServeTransport,
     lifecycle: Option[ServeDrain],
     take sessions: Option[SessionOwners],
-    initial_lookup: Option[SiteResponder],
+    take initial_site: SiteGeneration,
     link_reads: u64,
     step_ops: scoped fn(
         FrontFence,
@@ -483,7 +486,7 @@ fn serve_rows_loop(
         completed_rx,
     ): (Sender[u64], Receiver[u64]) = channel.new(limit + SERVE_REFUSALS)
     let mut site_workers: Map[u64, Task[()]] = map.new()
-    let mut site_responder = initial_lookup
+    let mut site = take initial_site
     let mut refusing: Map[u64, Task[()]] = map.new()
     let mut serial = 0u64
     let mut abandoned = 0u64
@@ -752,7 +755,7 @@ fn serve_rows_loop(
             RenewRows(
                 take applied,
             ) => if let Some(
-                (retired, take holding, respond),
+                (retired, take holding, take activated_site),
             ) = serve_row_regenerated(
                 step_ops(
                     front_fence,
@@ -771,7 +774,7 @@ fn serve_rows_loop(
                         map.insert(mut holders, id, ())
                     }
                 }
-                site_responder = respond
+                site = take activated_site
                 renew_begin(mut renewing, retired, take holders)
                 let _ = channel.try_send(applied, ()) // try_send-drop-ok: requester-owned ack
             },
@@ -1458,10 +1461,11 @@ fn serve_rows_loop(
                                 pending: take wire_slot,
                                 config: clone(config.socket),
                                 dir: files.dir,
+                                deployment: arc.share(site.deployment),
                                 path: string.from(files.path),
                                 respond: match files.handler {
                                     FixedResponder(respond) => Some(respond),
-                                    RegisteredResponder => site_responder,
+                                    RegisteredResponder => site.responder,
                                 },
                                 clock: time,
                                 control: owner_control(lifecycle, id, to),
@@ -1555,7 +1559,7 @@ fn serve_rows[C: send, S: send](
     take allocate: own[send] fn(mut C, take ServiceAllocation) -> Result[ServicePlan, u16],
     take sessions: Option[SessionOwners],
     take announce: Option[Sender[SessionPool[C]]],
-    site_responder: Option[SiteResponder],
+    take initial_site: SiteGeneration,
     park_service: scoped[view] fn(mut WireRow[C]) -> S,
     resume_service: scoped[view] fn(mut WireRow[C], take S),
     // PublishFront runs when the sessions take an activated generation, before any row
@@ -1595,6 +1599,7 @@ fn serve_rows[C: send, S: send](
     }
     let mut owners: SeatTable[u64, SessionTask[C, S]] = seat_table()
     let mut prepared_service: Option[(Box[Service[C]], Option[WireRetirement])] = None
+    let mut deployment = arc.share(initial_site.deployment)
     let step_ops = scoped fn(
         front_fence: FrontFence,
         take op: ServeRowOp,
@@ -1687,7 +1692,7 @@ fn serve_rows[C: send, S: send](
                 Ok(RowDone)
             },
             RegenerateRows => if let Some(
-                (generation, retired, respond),
+                (generation, retired, take activated_site),
             ) = shared_regenerate(mut shared, regenerated) {
                 if option.is_some(replace(mut shared.front_activation, None))
                     && !queue_front_output(front_fence.responses, DigestExpire) {
@@ -1707,7 +1712,8 @@ fn serve_rows[C: send, S: send](
                         }
                     },
                 )
-                Ok(RowRegenerated(Some((retired, take holding, respond))))
+                deployment = arc.share(activated_site.deployment)
+                Ok(RowRegenerated(Some((retired, take holding, take activated_site))))
             } else {
                 Ok(RowRegenerated(None))
             },
@@ -1788,6 +1794,7 @@ fn serve_rows[C: send, S: send](
                             config.socket,
                             proxies,
                             lifecycle,
+                            deployment,
                             time,
                         ) {
                             deque.push_back(mut effects, RowEnded(id, 0u64))
@@ -2044,29 +2051,10 @@ fn serve_rows[C: send, S: send](
         take seed,
         lifecycle,
         take sessions,
-        site_responder,
+        take initial_site,
         link_window(hooked || one_read),
         step_ops,
     )
-}
-
-fn owner_control(
-    lifecycle: Option[ServeDrain],
-    id: u64,
-    to: Sender[ServeInput],
-) -> Option[OwnerControl] {
-    match lifecycle {
-        Some(
-            life,
-        ) => Some(OwnerControl(
-            id: id,
-            to: channel.sender(to),
-            drain: latest.handle(life.window),
-            status: latest.handle(life.status),
-            first_write: copy_write_notice(life.first_write),
-        )),
-        _ => None,
-    }
 }
 
 pub fn serve_wire[C: send](
@@ -2088,6 +2076,7 @@ pub fn serve_wire[C: send](
         clock,
         to_publisher,
         c,
+        operator.call_window(operator.defaults()),
         max_sessions,
         take proxies,
         bind_term,
@@ -2146,6 +2135,7 @@ pub fn serve_wire_sessions[C: send](
         clock,
         to_publisher,
         c,
+        operator.call_window(operator.defaults()),
         sessions,
         list.new(),
         bind_term,
@@ -2163,6 +2153,7 @@ fn serve_wire_until[C: send](
     clock: Clock,
     to_publisher: PublisherPost,
     c: WireConfig,
+    window: operator.Window,
     max_sessions: u64,
     take proxies: List[std.net.Prefix],
     bind_term: u64,
@@ -2174,7 +2165,6 @@ fn serve_wire_until[C: send](
     if max_sessions == 0u64 || max_sessions > WIRE_OWNER_LIMIT || !wire_configuration(c) {
         return Error(Configuration)
     }
-    let window = operator.call_window(operator.defaults())
     if let Some(shortage) = wire_credit_budget(c, c.n_pool, max_sessions, window) {
         return Error(Allocation(window_budget_capacity(shortage)))
     }

@@ -220,6 +220,7 @@ type QueueHandoff: send =
     | BeginQueueReset
 
 pub opaque type QueueWriteRequest: send {
+    wake: Option[WirePort],
     reset: bool,
     rows: List[QueueStaged],
     writer: Sender[List[QueueHandoff]]
@@ -235,14 +236,15 @@ fn take_queue_output(
     let (to, writer): (Sender[List[QueueHandoff]], Receiver[List[QueueHandoff]]) = channel.new(1u64)
     channel.send(
         head,
-        CheckQueueWrite(box.new(QueueWriteRequest(reset, rows: take rows, writer: take to))),
+        CheckQueueWrite(box
+            .new(QueueWriteRequest(wake: None, reset, rows: take rows, writer: take to))),
     )
         ?=> |_| ()
     Ok(channel.receive(writer) ?=> |_| ())
 }
 
 fn check_queue_write(mut db: store.Db, take request: QueueWriteRequest) -> Result[(), store.Error] {
-    let QueueWriteRequest(reset, rows: take rows, writer: take to) = take request
+    let QueueWriteRequest(wake: take wake, reset, rows: take rows, writer: take to) = take request
     let mut batch: List[QueueHandoff] = list.with_capacity(
         list.len(rows)
             + (
@@ -261,6 +263,7 @@ fn check_queue_write(mut db: store.Db, take request: QueueWriteRequest) -> Resul
     }
     // try_send-drop-ok: take_queue_output owns a fresh one-slot channel for this handoff
     let _ = channel.try_send(to, take batch)
+    queue_wake(wake)
     Ok(())
 }
 
@@ -297,6 +300,8 @@ type QueueDecision: send =
     | RetireSend
 
 type QueueRecipient: send {
+    wake: Option[WirePort],
+    refusal: Option[Refusal],
     owner: store.QueueOwner,
     local: bool,
     decision: QueueDecision,
@@ -309,6 +314,7 @@ type QueueRecipient: send {
 }
 
 type QueueDelivery: send {
+    wake: Option[WirePort],
     to: Sender[QueueStaged],
     row: QueueStaged
 }
@@ -323,6 +329,8 @@ fn queue_origin(
     let CreditParts(owner: take writer, head: take head, digest) = take parts
     Ordered(box
         .new(QueueRecipient(
+        wake: None,
+        refusal: None,
         owner: take owner,
         local,
         decision: AwaitQueueDecision,
@@ -348,6 +356,7 @@ fn ordered_answer(
 
 fn ordered_queue_bytes(take recipient: Box[QueueRecipient], take raw: Bytes) -> CallAnswer {
     let QueueRecipient(
+        wake: take wake,
         owner: take owner,
         local,
         decision: take decision,
@@ -364,6 +373,7 @@ fn ordered_queue_bytes(take recipient: Box[QueueRecipient], take raw: Bytes) -> 
         AwaitQueueDecision => QueueStatus(take owner, position),
     }
     OrderedAnswer(QueueDelivery(
+        wake: take wake,
         to: take to,
         row: QueueStaged(
             position: take selected,
@@ -376,11 +386,20 @@ fn ordered_queue_bytes(take recipient: Box[QueueRecipient], take raw: Bytes) -> 
 
 fn queue_publish(mut queued: List[QueueDelivery], version: u64) {
     for take answer in replace(mut queued, list.new()) {
-        let QueueDelivery(to: take to, row: take staged) = take answer
+        let QueueDelivery(wake: take wake, to: take to, row: take staged) = take answer
         let mut row = take staged
         row.version = version
         // try_send-drop-ok: each funded send owns one publication slot; closure is departure
         let _ = channel.try_send(to, take row)
+        queue_wake(wake)
+    }
+}
+
+// The funded channel holds the row even if the shared Serve inbox is full.
+// The owner's deadline also rechecks that channel.
+fn queue_wake(port: Option[WirePort]) {
+    if let Some(to) = port {
+        let _ = port_try(to, wire_event(CreditWake)) // wake-only
     }
 }
 
@@ -391,6 +410,9 @@ pub opaque type QueueClaim: send {
     settled: Option[u64],
     allocated: Option[u64],
     genesis: bool,
+    placement: Option[store.QueuePlacement],
+    watch: Latest[bool],
+    wake: WirePort,
     live: Latest[HeadLife],
     identity: Latest[OwnerNumber],
     seed: Option[Arc[OwnerNumber]],
@@ -407,6 +429,8 @@ fn wire_queue_claim[G: send](
     settled: Option[u64],
     allocated: Option[u64],
     genesis: bool,
+    take placement: Option[store.QueuePlacement],
+    watch: Latest[bool],
     take to: Sender[store.QueueResume],
 ) -> Result[HeadInput, u16] {
     let Open(caller: caller, ..) = view s.seat.handshake else {
@@ -425,6 +449,9 @@ fn wire_queue_claim[G: send](
         settled,
         allocated,
         genesis,
+        placement: take placement,
+        watch: latest.handle(watch),
+        wake: wire_me(s),
         live: latest.handle(lease.live),
         identity: latest.handle(lease.identity),
         seed: take seed,
@@ -433,6 +460,8 @@ fn wire_queue_claim[G: send](
 }
 
 type LiveQueueClaim: send {
+    watch: Latest[bool],
+    wake: WirePort,
     owner: store.QueueOwner,
     live: Latest[HeadLife],
     session: u64,
@@ -453,6 +482,8 @@ fn reclaim_queue_claims(
     }
     for name in departed {
         let retired = option.unwrap(map.remove(mut claims, name))
+        latest.publish(retired.watch, arc.new(false))
+        let _ = port_try(retired.wake, wire_event(CreditWake))
         store.depart_queue(mut db, retired.owner)
     }
     Ok(())
@@ -477,7 +508,7 @@ fn claim_ordered_queue[G: send, H: shareable + inert + send](
         QueueFull
     } else {
         close_group(mut hd)?
-        store.resume_queue(
+        store.resume_placed_queue(
             mut hd.db,
             claim.name,
             claim.binding,
@@ -486,6 +517,7 @@ fn claim_ordered_queue[G: send, H: shareable + inert + send](
             claim.settled,
             claim.allocated,
             claim.genesis,
+            claim.placement,
         )?
     }
     if store.main_commit_version(hd.db) != before {
@@ -494,10 +526,16 @@ fn claim_ordered_queue[G: send, H: shareable + inert + send](
     }
     if let QueueReady(owner, _, _) = view ready {
         let key = result.unwrap(store.stream_key_bytes(claim.name))
+        if let Some(take previous) = map.remove(mut hd.ports.queue_claims, key) {
+            if previous.owner != owner {
+                latest.publish(previous.watch, arc.new(false))
+                let _ = port_try(previous.wake, wire_event(CreditWake))
+            }
+        }
         map.insert(
             mut hd.ports.queue_claims,
             take key,
-            LiveQueueClaim(owner: clone(owner), live: latest.handle(claim.live), session: id),
+            LiveQueueClaim(owner: clone(owner), live: latest.handle(claim.live), session: id, watch: latest.handle(claim.watch), wake: copy_port(claim.wake)),
         )
     }
     // try_send-drop-ok: each resume has a fresh reply slot; lease cleanup runs on departure
@@ -519,7 +557,7 @@ type LiveQueueSend: send {
 // One per connection. The writer retires identities here when it finishes their units.
 type QueueSendPort: send {
     epoch: u64,
-    outstanding: Map[u64, QueueIdentity],
+    outstanding: Map[u64, (QueueIdentity, bool)],
     live: Map[QueueIdentity, LiveQueueSend],
 }
 
@@ -591,7 +629,7 @@ fn queue_send(
     )) {
         map.insert(mut port.live, clone(identity), LiveQueueSend(digest, count: 1u64))
     }
-    map.insert(mut port.outstanding, id, take identity)
+    map.insert(mut port.outstanding, id, (take identity, true))
     Ok((take item, take reply))
 }
 
@@ -601,7 +639,10 @@ fn queue_writer_sent(mut port: QueueSendPort, take unit: QueueWriting) {
         QueueRevoked(send_id, credit) => (credit.epoch, send_id),
     }
     assert(port.epoch == connection)
-    let identity = option.unwrap(map.remove(mut port.outstanding, id))
+    let (take identity, verified) = option.unwrap(map.remove(mut port.outstanding, id))
+    if !verified {
+        return
+    }
     let retired = option
         .unwrap(map.update(
         mut port.live,
@@ -616,13 +657,15 @@ fn queue_writer_sent(mut port: QueueSendPort, take unit: QueueWriting) {
     }
 }
 
+type CursorReceipt: send = CursorAnswer(Sender[bool]) | CursorGuard(Latest[bool], WirePort)
+
 pub opaque type QueueCursorRequest: send {
     owner: store.QueueOwner,
     settled: Option[u64],
     caller: Caller,
     live: Latest[HeadLife],
     identity: Latest[OwnerNumber],
-    to: Sender[bool],
+    to: CursorReceipt,
 }
 
 fn wire_queue_cursor[G: send](
@@ -630,21 +673,20 @@ fn wire_queue_cursor[G: send](
     work: WireWork,
     owner: store.QueueOwner,
     settled: Option[u64],
-    take to: Sender[bool],
-) -> Result[HeadInput, u16] {
+    take to: CursorReceipt,
+) -> Result[QueueCursorRequest, u16] {
     let Open(caller: caller, ..) = view s.seat.handshake else {
         return Error(1008u16)
     }
     let PostedHead(lease) = view work.state.retained.head else {
         return Error(1008u16)
     }
-    Ok(QueueCursor(box
-        .new(QueueCursorRequest(
+    Ok(QueueCursorRequest(
         owner: clone(owner),
         settled,
         caller: clone(caller),
         live: latest.handle(lease.live),
         identity: latest.handle(lease.identity),
         to: take to,
-    ))))
+    ))
 }

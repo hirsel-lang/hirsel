@@ -21,6 +21,16 @@ export interface HttpOptions {
 export declare function placeHttpPrefix(place: URL): string;
 export declare function assertPlaceHttpDestination(place: URL, destination: URL): void;
 export declare function resolvePlaceHttpUrl(endpoint: string, path: string): URL;
+export declare function bootedRelease(socket: string, http?: HttpOptions): Promise<string | undefined>;
+export declare class ReleaseObserver {
+    private booted?;
+    private serving?;
+    observe(digest: Uint8Array, options: {
+        url: string;
+        http?: HttpOptions;
+        onRelease?: (booted: string, serving: string) => void;
+    }, live: () => boolean): void;
+}
 export declare const authorization: (credential: Uint8Array | undefined) => string | undefined;
 export declare function setHttpContentType(headers: Headers, request: HttpRequest): void;
 export declare function sendHttp(options: HttpOptions, credential: Uint8Array | undefined, request: HttpRequest, id: StreamId, p: bigint, caller: Caller, signal: AbortSignal): Promise<HttpAttempt>;

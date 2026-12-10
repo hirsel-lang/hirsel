@@ -1,3 +1,4 @@
+import { OrderedDispatch } from './ordered.js';
 import { type BoundSettings, type Options, type State } from './client-api.js';
 import { type Clock, type Socket } from './browser.js';
 import { type Caller, type Installation, type Lease, type QueueEdits, type StreamEdits, type StreamRecord } from './persistence.js';
@@ -6,14 +7,14 @@ import { Snapshots } from './snapshots.js';
 import { PublicationDriver } from './publication-driver.js';
 import { type Event, type Phase } from './state.js';
 import { type KernelEvent, type KernelState, type SessionAction, type Transition } from './kernel.js';
-import type { Completion as DriverCompletion, DriverRequest, StepEffect } from './protocol/step.js';
+import type { Completion as DriverCompletion, DriverRequest, PendingIntent, StepEffect } from './protocol/step.js';
 import { RecoveryDriver } from './recovery-driver.js';
 import { Fifo } from './fifo.js';
 import { Inbox } from './inbox.js';
 import type { Done, Frame, Want, WindowWant } from './protocol/frame.js';
 import { LeasedStreams, PendingLanes, KeyedTime, type Binding, type Completion, type FindBinding, type Lane, type Leased, type QueuedCall } from './lanes.js';
 import { Queues, type Item } from './queues.js';
-import { HttpAuthority } from './delivery.js';
+import { HttpAuthority, ReleaseObserver } from './delivery.js';
 import type { Outcome } from './outcome.js';
 export declare abstract class Session {
     protected readonly options: Options;
@@ -59,6 +60,8 @@ export declare abstract class Session {
     protected makeSubscriptions(): Subscriptions;
     protected calls: Fifo<QueuedCall>;
     protected readonly queues: Queues;
+    protected readonly ordered: OrderedDispatch;
+    protected readonly release: ReleaseObserver;
     protected readonly snapshots: Snapshots;
     protected readyResolve: () => void;
     protected readyReject: (error: unknown) => void;
@@ -70,6 +73,15 @@ export declare abstract class Session {
     get roundTrip(): import('./round-trip.js').RoundTrip | undefined;
     protected enqueue(fn: () => Promise<void>): Promise<void>;
     protected setState(state: State): void;
+    /** The session Caller's intents, in every connection state. */
+    pending(): Omit<PendingIntent, 'arguments'>[];
+    pending(access: 'arguments'): PendingIntent[];
+    /** The export key and decoded arguments of an intent whose entry, with its fingerprints and
+     * recovery, is one the loaded bindings name; undefined if no canonical key is available. */
+    decodeIntent(intent: Pick<PendingIntent, 'entry' | 'arguments'>): {
+        key: string;
+        args: unknown;
+    } | undefined;
     /** Reports each later change of `state`, with the close code that caused it when there is one. */
     observeState(listener: (state: State, lastCloseCode?: number) => void): () => void;
     /** Reports each stored intent the host submits or withdraws and each set of intents loaded from
@@ -87,6 +99,7 @@ export declare abstract class Session {
     protected run(event: Event): Promise<void>;
     protected effect(request: DriverRequest): StepEffect;
     protected request(request: DriverRequest): bigint;
+    protected abstract writeFrame(frame: Frame, epoch: number, operation?: bigint): void;
     protected writeStorage(state: Installation): Promise<void>;
     protected patchStorage(patch: StreamEdits, queue?: QueueEdits): true | Promise<boolean>;
     protected complete(operation: bigint, completion: DriverCompletion): Promise<void>;

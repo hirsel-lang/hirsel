@@ -65,6 +65,8 @@ export interface Options {
     socket?: (url: string, protocols: string[]) => Socket;
     clock?: Clock;
     onPublication?: (unit: Publication) => void;
+    onQueueCapacity?: (stream: string, position: bigint, requestBytes: bigint, replyBytes: bigint) => void;
+    onRelease?: (booted: string, serving: string) => void;
     returnedError?: (want: Want, bytes: Uint8Array) => boolean;
 }
 export declare class ClientError extends Error {

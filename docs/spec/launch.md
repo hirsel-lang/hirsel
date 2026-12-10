@@ -95,10 +95,13 @@ Launch metadata is an entry argument and passes the replay point
 of one program are different executables, so their digests differ
 ([recording](../recording.md#what-a-recording-holds)).
 
-`Welcome.executable` carries this digest, including an empty digest for
-unavailable identity. Generated bindings record digest, target and `n_place`.
-`Welcome` carries `(caller, epoch, grant, frame_max, budget, executable, target, n_place, now_ms, retention_ms)`
-under tag 4 of `hirsel.13`. Target and allowance are independent of the executable digest.
+`Welcome.release` identifies the serving deployment. With no AssetSet, it equals
+the executable digest. With an AssetSet, it is SHA-256 over the UTF-8 bytes of
+`hirsel.deployment.v1`, the 32 executable digest bytes and the 32 AssetSet digest
+bytes in that order. An unavailable executable identity yields an empty release.
+Generated bindings record digest, target and `n_place`.
+`Welcome` carries `(caller, epoch, grant, frame_max, argument_max, release, target, n_place, now_ms, retention_ms, store_id, branch, queue_limits)`
+under tag 4 of `hirsel.14`. Target and allowance are independent of the release digest.
 When either identity is unavailable the diagnostic is "identity unknown", with
 no mismatch report. A differing available digest, target or `n_place` produces
 a developer diagnostic only. Compatibility is decided by entry identity and
@@ -1555,15 +1558,14 @@ ends when that child stops.
 
 | Client | Unchanged surface | Changed surface |
 |---|---|---|
-| SDK client, bound Caller | closes, backs off, reconnects with the same Caller, resubscribes with new IDs and resends its pending recovered request with its original bytes. STORE-SPEC §1.8 decides whether it gets a retained reply, starts fresh or receives a refusal | one `Placed(Gone)` for any want makes the client `Incompatible` before it sends its pending call; nothing reloads the page unless the app's handler or the bundler does, in no guaranteed order |
+| SDK client, bound Caller | closes, backs off, reconnects with the same Caller, resubscribes with new IDs and resends its pending recovered request with its original bytes. STORE-SPEC §1.8 decides whether it gets a retained reply, starts fresh or receives a refusal | the TypeScript client reports `Gone` for each missing entry and continues serving matched entries. The application or bundler controls page reloads |
 | SDK client, anonymous | a new Caller on reconnect, so a pending call settles `LocallyUnknown` and its effect may exist | as above |
 | Page reload | promises and room handles are gone; a new client with the durable stream reports recovery through its callback | as left |
 | Raw WebSocket, HTTP | the socket closes during the swap; a raw client needs its own reconnect, Hello, placement and subscriptions, and an HTTP request can lose its reply | as left |
 | SDK client, any Caller, after a wire revision change | — | its reconnect offers its old `hirsel.N` and the neutral `hirsel`, gets a 101 on `hirsel` and Close 4405, and ends as `Incompatible(4405)` with no backoff; a page reload seats a client of the new revision (RUNNER-SPEC §3 "Frames") |
 
 Dev prints no warning about anonymous Callers; the client explains `LocallyUnknown` when it
-happens. There is no `Upgrade` frame: a changed surface reaches the page as `Placed(Gone)` and
-then `Incompatible` (RUNNER-SPEC §6 "Matching an old client").
+happens. There is no `Upgrade` frame: a removed entry reaches the page as `Placed(Gone)` (RUNNER-SPEC §6 "Matching an old client").
 
 <a id="browser-origin"></a>
 

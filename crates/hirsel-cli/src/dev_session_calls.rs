@@ -1,5 +1,5 @@
 //! Per-connection call-ring observer plugged into `dev_session::Session`.
-//! Captures wire `Call` (stored/local) and `Subscribe` invocations, decodes
+//! Captures wire `Call` and `Subscribe` invocations, decodes
 //! arguments and outcomes with the Place's `Describe` schemas, and records them
 //! into the dev session's bounded `CallRing`.
 use super::super::calls::{CallRecord, SharedCallRing};
@@ -27,14 +27,32 @@ struct PendingCall {
     pre_version: Option<u64>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ReplyKey {
+    Stream(u64, u64, u64),
+    Local(u64),
+    Queue(u64),
+}
+
+impl ReplyKey {
+    fn stream(item: &Value) -> Option<Self> {
+        Some(Self::Stream(
+            item["stream"]["t"].as_u64()?,
+            item["stream"]["n"].as_u64()?,
+            item["p"].as_u64()?,
+        ))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct CallTracker {
     ring: Option<SharedCallRing>,
     caller: (u8, String),
     slots: BTreeMap<u32, SlotMeta>,
     last_version: Option<u64>,
-    pending_stored: BTreeMap<(u64, u64, u64), PendingCall>,
-    pending_local: BTreeMap<u64, PendingCall>,
+    next_send: u64,
+    pending: BTreeMap<ReplyKey, (u64, PendingCall)>,
+    pieces: BTreeMap<u64, (ReplyKey, u64)>,
     pending_subs: BTreeMap<u32, PendingCall>,
 }
 
@@ -135,46 +153,74 @@ impl CallTracker {
         self.caller = (issuer, subject);
     }
 
-    pub(super) fn on_stored_call(&mut self, key: (u64, u64, u64), item: &Value) {
+    pub(super) fn on_client_call_frame(&mut self, frame: &Value) {
         if self.ring.is_none() {
             return;
         }
-        let Some(slot) = item["slot"].as_u64().and_then(|v| u32::try_from(v).ok()) else {
+        let values = &frame["values"];
+        if frame["tag"] == "CallPiece" {
+            if let (Some(send), Some(offset), Some(piece)) =
+                (values[0].as_u64(), values[1].as_u64(), values[2].as_str())
+                && let Some(&(key, length)) = self.pieces.get(&send)
+                && let Some((_, call)) = self.pending.get_mut(&key)
+                && offset == (call.args_hex.len() / 2) as u64
+                && let Some(end) = offset.checked_add((piece.len() / 2) as u64)
+                && end <= length
+            {
+                call.args_hex.push_str(piece);
+                if end == length {
+                    self.pieces.remove(&send);
+                }
+            }
             return;
-        };
-        let args_hex = item["arg"].as_str().unwrap_or("").to_owned();
-        let trace_hex = trace_hex_from_option(&item["trace"]);
-        self.pending_stored.insert(
-            key,
-            PendingCall {
-                slot,
-                args_hex,
-                trace_hex,
-                started: Instant::now(),
-                pre_version: self.last_version,
-            },
-        );
+        }
+        if frame["tag"] != "Call" {
+            return;
+        }
+        for start in values[0].as_array().into_iter().flatten() {
+            let send = self.next_send;
+            self.next_send = self.next_send.saturating_add(1);
+            let item = &start["values"][1];
+            let key = match start["tag"].as_str() {
+                Some("StreamStart") => ReplyKey::stream(item),
+                Some("LocalStart") => item["id"].as_u64().map(ReplyKey::Local),
+                Some("NumberedStart" | "OnceStart") => Some(ReplyKey::Queue(send)),
+                _ => None,
+            };
+            let (Some(key), Some(slot), Some(arg), Some(length)) = (
+                key,
+                item["slot"].as_u64().and_then(|v| u32::try_from(v).ok()),
+                item["arg"].as_str(),
+                start["values"][0].as_u64(),
+            ) else {
+                continue;
+            };
+            if let Some((old, _)) = self.pending.insert(
+                key,
+                (
+                    send,
+                    PendingCall {
+                        slot,
+                        args_hex: arg.to_owned(),
+                        trace_hex: trace_hex_from_option(&item["trace"]),
+                        started: Instant::now(),
+                        pre_version: self.last_version,
+                    },
+                ),
+            ) {
+                self.pieces.remove(&old);
+            }
+            if ((arg.len() / 2) as u64) < length {
+                self.pieces.insert(send, (key, length));
+            }
+        }
     }
 
-    pub(super) fn on_local_call(&mut self, id: u64, item: &Value) {
-        if self.ring.is_none() {
-            return;
+    pub(super) fn on_revoked(&mut self, value: &Value) {
+        if let Some(send) = value.as_u64() {
+            self.pending.remove(&ReplyKey::Queue(send));
+            self.pieces.remove(&send);
         }
-        let Some(slot) = item["slot"].as_u64().and_then(|v| u32::try_from(v).ok()) else {
-            return;
-        };
-        let args_hex = item["arg"].as_str().unwrap_or("").to_owned();
-        let trace_hex = trace_hex_from_option(&item["trace"]);
-        self.pending_local.insert(
-            id,
-            PendingCall {
-                slot,
-                args_hex,
-                trace_hex,
-                started: Instant::now(),
-                pre_version: self.last_version,
-            },
-        );
     }
 
     pub(super) fn on_subscribe(&mut self, sub: u32, frame: &Value) {
@@ -199,11 +245,7 @@ impl CallTracker {
         );
     }
 
-    pub(super) fn on_batch_or_reset(
-        &mut self,
-        frame: &Value,
-        stored_key: fn(&Value) -> Option<(u64, u64, u64)>,
-    ) {
+    pub(super) fn on_batch_or_reset(&mut self, frame: &Value) {
         let Some(ring) = self.ring.as_ref().cloned() else {
             return;
         };
@@ -224,20 +266,35 @@ impl CallTracker {
             }
         }
         let done_idx = if is_batch { 4 } else { 3 };
-        for done in values[done_idx].as_array().into_iter().flatten() {
-            if let Some(key) = stored_key(done)
-                && let Some(pending) = self.pending_stored.remove(&key)
-            {
-                let (tag, hex_val, json_fallback) = outcome_parts(&done["outcome"]);
-                self.emit_record(&ring, pending, version, tag, hex_val, json_fallback);
-            }
-        }
-        for done in values[done_idx + 1].as_array().into_iter().flatten() {
-            if let Some(id) = done["id"].as_u64()
-                && let Some(pending) = self.pending_local.remove(&id)
-            {
-                let (tag, hex_val, json_fallback) = outcome_parts(&done["outcome"]);
-                self.emit_record(&ring, pending, version, tag, hex_val, json_fallback);
+        for (i, rows) in values
+            .as_array()
+            .into_iter()
+            .flatten()
+            .skip(done_idx)
+            .enumerate()
+        {
+            for row in rows.as_array().into_iter().flatten() {
+                let key = match i {
+                    0 => ReplyKey::stream(row),
+                    1 => row["id"].as_u64().map(ReplyKey::Local),
+                    _ => row["send_id"].as_u64().map(ReplyKey::Queue),
+                };
+                if let Some((send, pending)) = key.and_then(|k| self.pending.remove(&k)) {
+                    self.pieces.remove(&send);
+                    let outcome = if i == 2 {
+                        if !matches!(
+                            row["result"]["tag"].as_str(),
+                            Some("Decided" | "OnceDecided")
+                        ) {
+                            continue;
+                        }
+                        &row["result"]["value"]
+                    } else {
+                        &row["outcome"]
+                    };
+                    let (tag, hex_val, json_fallback) = outcome_parts(outcome);
+                    self.emit_record(&ring, pending, version, tag, hex_val, json_fallback);
+                }
             }
         }
         if let Some(v) = version {

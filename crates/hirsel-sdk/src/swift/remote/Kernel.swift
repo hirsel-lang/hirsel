@@ -115,6 +115,8 @@ public struct ClientState: Sendable {
     private var nextPage: UInt64 = 1
 
     private var frameLimit = 262_144
+    private var itemLimit: UInt32 = 0
+    private var argumentLimit: UInt64 = 0
 
     public init(place: PlaceConfiguration, nonce: UInt64) {
         self.place = place
@@ -349,7 +351,7 @@ public struct ClientState: Sendable {
         switch (phase, frame) {
         case let (.welcome, .refusedOpen(.behind(applied))):
             try refusedOpen(.behind(applied), &effects)
-        case let (.welcome, .reset(_, _, _, stored, local)) where stored.isEmpty && local.isEmpty:
+        case let (.welcome, .reset(_, _, _, stored, local, queued)) where stored.isEmpty && local.isEmpty && queued.isEmpty:
             try refusedOpen(.bookmarkReset, &effects)
         case let (.welcome, .subjectTooLong(limit, actual)):
             guard actual > limit else { throw HirselCodecError.invalidTag }
@@ -360,7 +362,7 @@ public struct ClientState: Sendable {
             intents.removeAll()
             subscriptions.removeAll()
             _ = effect(.hangup, &effects)
-        case let (.welcome, .welcome(principal, epoch, grant, limit, _, digest, target, allowance, time, ttl, store, branch)):
+        case let (.welcome, .welcome(principal, epoch, grant, limit, argumentMax, digest, target, allowance, time, ttl, store, branch, limits)):
             guard limit >= frameHeader, digest == place.digest, target == place.target,
                   allowance == place.allowance, principal.subject.count <= 64 else {
                 end(.fenced, &effects)
@@ -384,6 +386,8 @@ public struct ClientState: Sendable {
             _ = effect(.clock, &effects)
             retention = ttl
             frameLimit = Int(limit)
+            itemLimit = limits.item_bytes
+            argumentLimit = argumentMax
             credit = grant
             creditEpoch = epoch
             spentCalls = 0
@@ -407,7 +411,7 @@ public struct ClientState: Sendable {
             }
         case let (.ready, .sendCredit(total)):
             sendCredit = max(sendCredit, total)
-        case let (.ready, .batch(version, _, _, groups, stored, local)):
+        case let (.ready, .batch(version, _, _, groups, stored, local, queued)) where queued.isEmpty:
             try advance(version)
             let fates = try settle(stored, local, version)
             let ordered = groups.enumerated().sorted {
@@ -433,7 +437,7 @@ public struct ClientState: Sendable {
             try enqueue(.batch(PublishedBatch(version: version, groups: mapped, fates: fates)),
                         bytes, work, fates, &effects)
             remember(version)
-        case let (.ready, .reset(version, _, _, stored, local)):
+        case let (.ready, .reset(version, _, _, stored, local, queued)) where queued.isEmpty:
             let after = self.version
             try advance(version)
             let fates = try settle(stored, local, version)
@@ -500,16 +504,26 @@ public struct ClientState: Sendable {
                 fates.append(refuse(index, "NoEntry"))
                 continue
             }
-            let cost = UInt64((usesStream ? 40 : 24) + intent.argument.count)
-            guard cost + UInt64(frameHeader) <= UInt64(frameLimit) else {
+            let metadata = usesStream ? 48 : 32
+            let length = intent.argument.count
+            let capacity = frameLimit - frameHeader - metadata
+            guard capacity >= 0 else {
                 fates.append(refuse(index, "FrameTooLarge"))
+                continue
+            }
+            let initial = min(length, capacity)
+            let width = frameLimit - 20
+            let pieces = length > initial ? 1 + (length - initial - 1) / width : 0
+            let cost = UInt64(metadata + length + pieces * 20)
+            guard UInt64(length) <= argumentLimit, cost <= itemLimit else {
+                fates.append(refuse(index, "WindowRefused"))
                 continue
             }
             guard spentCalls < credit.calls, cost <= credit.byte_count - spentBytes else {
                 let demand = WindowWant(calls: 1, byte_count: cost, head_bytes: UInt32(cost))
                 if window != demand {
                     window = demand
-                    send(.window(creditEpoch, demand, spentCalls, spentBytes), &effects)
+                    send(.window(creditEpoch, demand, spentCalls, spentBytes, []), &effects)
                 }
                 break
             }
@@ -534,15 +548,22 @@ public struct ClientState: Sendable {
                 lanes[id] = lane
                 intents[index].lane = id
                 intents[index].position = position
-                frame = .call([CallItem(stream: lane.stream, p: position, slot: slot,
-                                        deadline_ms: intent.deadline, arg: intent.argument, trace: nil)], [])
+                frame = .call([.streamStart(UInt32(length), CallItem(stream: lane.stream, p: position, slot: slot,
+                                        deadline_ms: intent.deadline, arg: intent.argument.prefix(initial), trace: nil))], [])
             } else {
-                frame = .call([], [LocalItem(id: intent.order, slot: slot, deadline_ms: intent.deadline, arg: intent.argument, trace: nil)])
+                frame = .call([.localStart(UInt32(length), LocalItem(id: intent.order, slot: slot, deadline_ms: intent.deadline, arg: intent.argument.prefix(initial), trace: nil))], [])
             }
             intents[index].sent = true
             spentCalls += 1
             spentBytes += cost
             send(frame, &effects)
+            var offset = initial
+            while offset < length {
+                let end = offset + min(width, length - offset)
+                let bytes = intent.argument.dropFirst(offset).prefix(end - offset)
+                send(.callPiece(spentCalls - 1, UInt32(offset), bytes), &effects)
+                offset = end
+            }
         }
         if !fates.isEmpty { try publishLocal(fates) }
     }

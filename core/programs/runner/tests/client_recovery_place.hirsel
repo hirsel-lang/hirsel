@@ -1,5 +1,6 @@
 type RecoveryTables: shareable + send {
-    effects: store.Table[u32, u32]
+    effects: store.Table[u32, u32],
+    prompt: store.Table[u32, Bytes],
 }
 
 type RecoveryInput: codec {
@@ -11,7 +12,10 @@ const RECOVERY_PLACE_BYTES: u64 = 1048576u64
 fn recovery_schema(mut d: store.Declare) -> Result[RecoveryTables, store.Error] {
     let values: std.codec.Codec[u32] = std.codec.of()
     let table = store.declare_table(mut d, "effects", std.codec.key_u32(), values)?
-    Ok(RecoveryTables(effects: store.finish(mut d, take table)?))
+    let effects = store.finish(mut d, take table)?
+    let encoded: std.codec.Codec[Bytes] = std.codec.of()
+    let prompt = store.declare_table(mut d, "prompt", std.codec.key_u32(), encoded)?
+    Ok(RecoveryTables(effects: take effects, prompt: store.finish(mut d, take prompt)?))
 }
 
 fn recovery_bump(
@@ -34,6 +38,26 @@ fn recovery_bump(
     Ok(input.value)
 }
 
+// Each successful append sees its predecessor and returns the previous ledger length.
+fn recovery_append(
+    mut tx: store.Tx,
+    h: RecoveryTables,
+    _caller: Caller,
+    take input: RecoveryInput,
+) -> Result[u32, ()] {
+    let ledger = 100u32 + input.value / 40u32
+    let expected = input.value % 40u32
+    let prior = match result.unwrap(store.fetch(tx, h.effects, ledger)) {
+        Some(n) => n,
+        None => 0u32,
+    }
+    if prior != expected {
+        return Error(())
+    }
+    result.unwrap(store.put(mut tx, h.effects, ledger, prior + 1u32))
+    Ok(prior)
+}
+
 // A compute and a granted entry store nothing, so neither consumes a stream position.
 fn recovery_double(take input: RecoveryInput) -> Result[u32, Capacity] {
     Ok(input.value * 2u32)
@@ -50,10 +74,33 @@ fn recovery_echo(
     Ok(result.unwrap(channel.receive(from)))
 }
 
+fn recovery_prompt(
+    mut tx: store.Tx,
+    h: RecoveryTables,
+    _caller: Caller,
+    take prompt: Bytes,
+) -> Result[u32, ()] {
+    let count = match result.unwrap(store.fetch(tx, h.effects, 21u32)) {
+        Some(n) => n,
+        None => 0u32,
+    }
+    result.unwrap(store.put(mut tx, h.effects, 21u32, count + 1u32))
+    let mut at = 0u64
+    while at < list.len(prompt) {
+        let end = order.min(at + 65536u64, list.len(prompt))
+        let part = clone(list.slice(prompt, at, end))
+        result.unwrap(store.put(mut tx, h.prompt, int.narrow(at), take part))
+        at = end
+    }
+    Ok(int.narrow(list.len(prompt)))
+}
+
 fn recovery_place(mut entries: Registry[(), RecoveryTables]) -> Result[(), RegisterError] {
     transact_recovered(mut entries, code.describe(recovery_bump), 65536u64, DEFAULT_STEPS)?
     compute(mut entries, code.describe(recovery_double), 65536u64, DEFAULT_STEPS)?
     granted(mut entries, code.describe(recovery_echo), 65536u64, DEFAULT_STEPS)?
+    transact_recovered(mut entries, code.describe(recovery_append), 65536u64, DEFAULT_STEPS)?
+    transact_recovered(mut entries, code.describe(recovery_prompt), 12582912u64, DEFAULT_STEPS)?
     let entry = {
         let row = view entries.t.exported[0u64]
         entry_key(view row.described.identity, row.args_fp, row.result_fp, row.described.recovery)
@@ -139,6 +186,7 @@ fn recovery_ws_grants(tasks: Tasks) -> PlaceGrants[()] {
 }
 
 type RecoveryWs: send {
+    large_budget: Option[u64],
     listener: Listener,
     head: Sender[HeadInput],
     publisher: PublisherPost,
@@ -149,6 +197,7 @@ type RecoveryWs: send {
 
 fn recovery_ws(take job: RecoveryWs) waits {
     let RecoveryWs(
+        large_budget,
         listener: take listener,
         head: take head,
         publisher: take post_to,
@@ -161,6 +210,14 @@ fn recovery_ws(take job: RecoveryWs) waits {
     config.n_pool = 4194304u64
     config.n_granted = 131072u64
     config.socket.max_frame = 65536u64
+    let mut window = operator.call_window(operator.defaults())
+    if let Some(budget) = large_budget {
+        config.socket.max_frame = WIRE_FRAME_MAX
+        config.budget = budget
+        config.n_service = 1048576u64
+        config.n_pool = 50331648u64
+        window.byte_count = 5242880u64
+    }
     let make: scoped[view] fn() -> Service[WireSession[()]] = fn() -> Service[WireSession[()]] {
         wire_target_service(
             random,
@@ -181,17 +238,21 @@ fn recovery_ws(take job: RecoveryWs) waits {
         u16,
     ] = result.unwrap(wire_place_allocator(code.describe(recovery_place), RECOVERY_PLACE_BYTES))
     result
-        .unwrap(serve_wire(
+        .unwrap(serve_wire_until(
         take listener,
+        HostSockets,
         tasks,
         clock,
         post_to,
         config,
+        window,
         4u64,
         list.new(),
         bind_owner_bytes(recovery_wire(binds)),
         make,
         take allocate,
+        None,
+        None,
     ))
     stop_grants(Some(take binds))
 }
@@ -270,6 +331,7 @@ fn recovery_http(take job: RecoveryHttp) waits {
 }
 
 type RecoveryServers: send {
+    large_budget: Option[u64],
     net: Net,
     head: Sender[HeadInput],
     orders: Latest[PlaceOrder],
@@ -288,6 +350,7 @@ fn recovery_port(mut line: String, address: Addr) {
 
 fn recovery_servers(take job: RecoveryServers) waits {
     let RecoveryServers(
+        large_budget,
         net,
         head: take head,
         orders: take orders,
@@ -314,8 +377,9 @@ fn recovery_servers(take job: RecoveryServers) waits {
     let (take http_listener, http_address) = result.unwrap(host.listen(net, address, 8u16))
     let ws = task.spawn(
         tasks,
-        bytes 33554432u64,
+        bytes (if option.is_some(large_budget) { 100663296u64 } else { 33554432u64 }),
         RecoveryWs(
+            large_budget,
             listener: take ws_listener,
             head: channel.sender(head),
             publisher: take post_to,
@@ -400,6 +464,20 @@ pub fn recovery_main(
                 options.settings.streams_per_caller_max = Some(1u64)
                 options.settings.streams_max = Some(1u64)
             }
+            if mode == "prompt" {
+                let disk = result.unwrap(store.open_read_only(directory, clock, options))
+                let encoded: std.codec.Codec[Bytes] = std.codec.of()
+                let table = result.unwrap(store.read_only_table(disk, "prompt", std.codec.key_u32(), encoded))
+                let mut at = 0u32
+                loop {
+                    let Some(take part) = result.unwrap(store.read_only_get(disk, table, at)) else {
+                        break
+                    }
+                    result.unwrap(stdout.write_bytes(out, part))
+                    at += int.narrow(list.len(part))
+                }
+                return Ok(())
+            }
             if mode == "inspect" {
                 recovery_inspect(directory, clock, out, options)
                 return Ok(())
@@ -408,10 +486,16 @@ pub fn recovery_main(
             let (head, inbox): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(32u64)
             let mail = result.unwrap(mailbox(16u64, RowsOnly))
             let orders = place_order()
+            let large_budget = match mode {
+                "large" => Some(4194304u64),
+                "smaller-budget" => Some(4194303u64),
+                _ => None,
+            }
             let work = task.spawn(
                 tasks,
-                bytes 50331648u64,
+                bytes (if option.is_some(large_budget) { 117440512u64 } else { 50331648u64 }),
                 RecoveryServers(
+                    large_budget,
                     net,
                     head: take head,
                     orders: latest.handle(orders),

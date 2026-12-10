@@ -79,7 +79,97 @@ fn digest_trailer_charge() -> u64 noalloc {
     option.unwrap(charge.seq(bytes[u8], digest_trailer_bytes(int.widen(CALLS_MAX))))
 }
 
-fn call_digest_trailer(payload: Bytes, mode: DigestIngress) -> Result[Bytes, u16] {
+type PartialHash {
+    hash: Option[store.RequestHash],
+    offset: u32,
+    length: u32,
+}
+
+type ArgumentHashes {
+    next_send: u64,
+    partial: Map[u64, PartialHash],
+}
+
+fn argument_hashes() -> ArgumentHashes {
+    ArgumentHashes(next_send: 0u64, partial: map.new())
+}
+
+fn piece_span(
+    payload: Bytes,
+    frame_max: u64,
+    expected: u32,
+    length: u32,
+) -> Result[u32, u16] noalloc {
+    if list.len(payload) <= CALL_PIECE_HEADER_BYTES || frame_max <= CALL_PIECE_HEADER_BYTES {
+        return Error(1007u16)
+    }
+    let at: u32 = list.word_le(payload, 12u64)
+    let size: u32 = list.word_le(payload, 16u64)
+    if at != expected
+        || at >= length
+        || int.widen(size) != list.len(payload) - CALL_PIECE_HEADER_BYTES
+        || int.widen(size)
+            != order.min(frame_max - CALL_PIECE_HEADER_BYTES, int.widen(length - at)) {
+        return Error(1007u16)
+    }
+    Ok(at + size)
+}
+
+fn ingress_piece_trailer(
+    payload: Bytes,
+    frame_max: u64,
+    mode: DigestIngress,
+    mut hashes: ArgumentHashes,
+) -> Result[Bytes, u16] {
+    match mode {
+        AwaitSlots => Error(1008u16),
+        ForwardOnly => Ok(list.new()),
+        BoundSlots(_) => piece_digest_trailer(payload, frame_max, mut hashes),
+    }
+}
+
+fn piece_digest_trailer(
+    payload: Bytes,
+    frame_max: u64,
+    mut hashes: ArgumentHashes,
+) -> Result[Bytes, u16] {
+    if list.len(payload) < CALL_PIECE_HEADER_BYTES {
+        return Error(1007u16)
+    }
+    let id: u64 = list.word_le(payload, 4u64)
+    let Some(take held) = map.remove(mut hashes.partial, id) else {
+        return Error(1008u16)
+    }
+    let mut partial = take held
+    let end = piece_span(payload, frame_max, partial.offset, partial.length)?
+    if let Some(mut hash) = partial.hash {
+        if !store.add_request_bytes(
+            mut hash,
+            partial.offset,
+            list.slice(payload, CALL_PIECE_HEADER_BYTES, list.len(payload)),
+        ) {
+            return Error(1007u16)
+        }
+    }
+    if end == partial.length {
+        if let Some(take hash) = take partial.hash {
+            let Some(digest) = store.finish_request_digest(take hash) else {
+                return Error(1007u16)
+            }
+            return Ok(store.request_digest_bytes(digest))
+        }
+    } else {
+        partial.offset = end
+        map.insert(mut hashes.partial, id, take partial)
+    }
+    Ok(list.new())
+}
+
+fn call_digest_trailer(
+    payload: Bytes,
+    mode: DigestIngress,
+    mut hashes: ArgumentHashes,
+) -> Result[Bytes, u16] {
     let bound = match view mode {
         ForwardOnly => return Ok(list.new()),
         AwaitSlots => return Error(1008u16),
@@ -93,29 +183,60 @@ fn call_digest_trailer(payload: Bytes, mode: DigestIngress) -> Result[Bytes, u16
         return Error(1008u16)
     }
     let n: u64 = int.widen(count)
+    let first = hashes.next_send
+    let Some(after) = int.checked_add(first, n) else {
+        return Error(1008u16)
+    }
+    hashes.next_send = after
     let size = digest_trailer_bytes(n)
     let mut trailer: Bytes = list.with_capacity(size)
     let mut present: Inline[u8, 32] = [0u8; 32]
     let mut next = 8u64
     for i in 0u64 .. n {
-        let (slot, lo, hi) = wire_call_item(payload, mut next)?
-        let index: u64 = int.widen(slot)
-        if index >= list.len(bound.offsets) || bound.offsets[index] == NO_DIGEST_KEY {
+        let item = wire_call_item(payload, mut next)?
+        let index: u64 = int.widen(item.slot)
+        let mapped = index < list.len(bound.offsets) && bound.offsets[index] != NO_DIGEST_KEY
+        let key: View[Bytes] = if mapped {
+            let offset = bound.offsets[index]
+            let keys: View[Bytes] = bound.keys
+            if offset > list.len(keys) || list.len(keys) - offset < 8u64 {
+                return Error(1008u16)
+            }
+            let length: u64 = list.word_le(keys, offset)
+            let start = offset + 8u64
+            if length > list.len(keys) - start {
+                return Error(1008u16)
+            }
+            list.slice(keys, start, start + length)
+        } else {
+            list.slice(payload, item.key_lo, item.key_hi)
+        }
+        if item.tag >= 2u32 && mapped && key != list.slice(payload, item.key_lo, item.key_hi) {
+            return Error(1008u16)
+        }
+        let identified = mapped || item.tag >= 2u32
+        let initial: u32 = int.narrow(item.hi - item.lo)
+        if initial < item.declared {
+            let hash = if identified {
+                let mut h = store.start_request_digest(key, item.declared)
+                assert(store.add_request_bytes(mut h, 0u32, list.slice(payload, item.lo, item.hi)))
+                Some(take h)
+            } else {
+                None
+            }
+            map.insert(
+                mut hashes.partial,
+                first + i,
+                PartialHash(hash: take hash, offset: initial, length: item.declared),
+            )
             list.fill(mut trailer, 32u64, 0u8)
             continue
         }
-        let offset = bound.offsets[index]
-        let keys: View[Bytes] = bound.keys
-        if offset > list.len(keys) || list.len(keys) - offset < 8u64 {
-            return Error(1008u16)
+        if !identified || item.tag == 1u32 {
+            list.fill(mut trailer, 32u64, 0u8)
+            continue
         }
-        let length: u64 = list.word_le(keys, offset)
-        let start = offset + 8u64
-        if length > list.len(keys) - start {
-            return Error(1008u16)
-        }
-        let key = list.slice(keys, start, start + length)
-        let digest = store.request_digest_range(key, payload, lo, hi)
+        let digest = store.request_digest_range(key, payload, item.lo, item.hi)
         store.append_request_digest(mut trailer, digest)
         present[i / 8u64] = present[i / 8u64] | (1u8 << (int.truncate(i % 8u64) : u8))
     }
@@ -127,6 +248,14 @@ fn call_digest_trailer(payload: Bytes, mode: DigestIngress) -> Result[Bytes, u16
 
 fn wire_message_end(message: Bytes) -> Result[u64, u16] noalloc {
     let size = list.len(message)
+    if size >= CALL_PIECE_HEADER_BYTES && list.word_le(message, 0u64) == 24u32 {
+        let bytes_in_piece: u32 = list.word_le(message, 16u64)
+        let end = CALL_PIECE_HEADER_BYTES + int.widen(bytes_in_piece)
+        if end > size || (end != size && size - end != 32u64) {
+            return Error(1007u16)
+        }
+        return Ok(end)
+    }
     if size < 4u64 || list.word_le(message, 0u64) != 1u32 {
         return Ok(size)
     }
@@ -319,7 +448,9 @@ fn wire_check_live[G: send](s: WireSession[G], f: Frame, parts: Deque[CreditPart
             return None
         }
         for i in 0 .. list.len(calls) {
-            let item = view calls[i]
+            let StreamStart(_, item) = view calls[i] else {
+                continue
+            }
             let index: u64 = int.widen(item.slot)
             if index >= list.len(entries) {
                 continue

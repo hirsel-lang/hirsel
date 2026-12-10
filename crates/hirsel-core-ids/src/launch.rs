@@ -364,6 +364,7 @@ pub struct Metadata {
     describe: bool,
     wake: bool,
     serving_generation: u64,
+    asset_generation: Option<[u8; 32]>,
     idle_ms: u64,
     store_id: Option<(u64, u64)>,
     preview: Option<Vec<u8>>,
@@ -434,6 +435,7 @@ impl Metadata {
             describe,
             wake: false,
             serving_generation: 1,
+            asset_generation: None,
             idle_ms: 0,
             store_id: None,
             preview: None,
@@ -538,6 +540,11 @@ impl Metadata {
 
     pub fn with_serving_generation(mut self, generation: u64) -> Self {
         self.serving_generation = generation;
+        self
+    }
+
+    pub fn with_asset_generation(mut self, generation: Option<[u8; 32]>) -> Self {
+        self.asset_generation = generation;
         self
     }
 
@@ -700,6 +707,11 @@ impl Metadata {
             30 => self.retention.len() as u64,
             31 => byte(&self.retention),
             32 => self.embed_input_bytes.unwrap_or(0),
+            33 => self.asset_generation.as_ref().map_or(0, |_| 32),
+            34 => self
+                .asset_generation
+                .as_ref()
+                .map_or(0, |digest| byte(digest)),
             _ => 0,
         }
     }

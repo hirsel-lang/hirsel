@@ -37,7 +37,7 @@ try {
   await setImmediate();
   // The credential rides the upgrade as one subprotocol entry after the wire revisions
   // (RUNNER-SPEC "Upgrade credential"): unpadded base64url of the source's bytes.
-  assert.deepEqual(opened, [['wss://client.test/hirsel', ['hirsel.13', 'hirsel', 'hirsel.bearer.' + encoded]]]);
+  assert.deepEqual(opened, [['wss://client.test/hirsel', ['hirsel.14', 'hirsel', 'hirsel.bearer.' + encoded]]]);
   // Close 4402 ends the binding (sdk.md "BindingRevoked"): the page hears the state with its code.
   const states = [];
   place.observeState((state, code) => states.push([state, code]));
@@ -57,7 +57,7 @@ const refused = await openPlace('/hirsel', {
   crashDurable: false,
   socket(url, protocols) {
     assert.equal(url, 'wss://client.test/hirsel');
-    assert.deepEqual(protocols, ['hirsel.13', 'hirsel']);
+    assert.deepEqual(protocols, ['hirsel.14', 'hirsel']);
     const socket = {binaryType: '', onopen: null, onmessage: null, onclose: null, onerror: null,
       send() {}, close() {}};
     protectedSockets.push(socket);
@@ -89,14 +89,14 @@ function session(caller) {
           const frame = Frame.decode(data);
           if (frame.tag === 'Hello') {
             emit({tag: 'Welcome', values: [caller, 1n, grant, 262144, 0n, identity.digest,
-              identity.target, identity.n_place, 14000000n, 5184000000n, {hi: 0n, lo: 0n}, 0]});
+              identity.target, identity.n_place, 14000000n, 5184000000n, {hi: 0n, lo: 0n}, 0, {item_bytes: 262132, positions: 64, retained_bytes: 262144n}]});
             want.forEach((_, i) => emit({tag: 'Placed', value: {tag: 'Ready', value: i}}));
           } else if (frame.tag === 'Window') {
             const [epoch, requested, usedCalls, usedBytes] = frame.values;
             emit({tag: 'Credit', values: [epoch, {...grant, calls: usedCalls + BigInt(requested.calls),
               byte_count: usedBytes + requested.byte_count}]});
           } else if (frame.tag === 'Call') {
-            calls.push(...frame.values[0]);
+            calls.push(...frame.values[0].map(start => start.values[1]));
             sent.resolve();
           }
         },

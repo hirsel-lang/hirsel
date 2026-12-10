@@ -50,7 +50,8 @@ fn describe_one(
     recovery: Option<hirsel_sdk::Recovery>,
     result: &[u8],
 ) -> Result<Describe, Box<dyn std::error::Error>> {
-    let mut wire = vec![255, 255, 255, 255, 12, 0, 0, 0];
+    let mut wire = u32::MAX.to_le_bytes().to_vec();
+    wire.extend(hirsel_core_ids::launch::DESCRIBE_VERSION.to_le_bytes());
     blob(&mut wire, &[1; 32]);
     blob(&mut wire, b"x86_64-unknown-linux-gnu");
     wire.extend_from_slice(&1024u64.to_le_bytes());
@@ -192,6 +193,11 @@ fn welcome_frame() -> Frame {
         0,
         StoreId { hi: 1, lo: 2 },
         0,
+        hirsel_client::protocol::QueueLimits {
+            item_bytes: 65536,
+            positions: 64,
+            retained_bytes: 65536,
+        },
     )
 }
 
@@ -840,14 +846,17 @@ fn call_ring_captures_wire_call_and_batch_outcome() {
     }
 
     let call_frame = Frame::Call(
-        vec![CallItem {
-            stream: StreamId { t: 1, n: 2 },
-            p: 0,
-            slot: 0,
-            deadline_ms: 1000,
-            arg: vec![0xaa, 0xbb],
-            trace: None,
-        }],
+        vec![hirsel_client::protocol::CallStart::StreamStart(
+            2,
+            CallItem {
+                stream: StreamId { t: 1, n: 2 },
+                p: 0,
+                slot: 0,
+                deadline_ms: 1000,
+                arg: vec![0xaa, 0xbb],
+                trace: None,
+            },
+        )],
         vec![],
     );
     write_ws_frame(&mut client, true, 2, &encode(&call_frame).unwrap());
@@ -863,6 +872,7 @@ fn call_ring_captures_wire_call_and_batch_outcome() {
             p: 0,
             outcome: Outcome::Returned(vec![0x01, 0x02]),
         }],
+        vec![],
         vec![],
     );
     write_ws_frame(&mut place, false, 2, &encode(&batch).unwrap());

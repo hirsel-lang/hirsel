@@ -18,8 +18,8 @@ impl ClientState {
             (Phase::Welcome, Frame::RefusedOpen(Refusal::Behind(applied))) => {
                 self.refused_open(HandshakeRefusal::Behind(applied), effects)?;
             }
-            (Phase::Welcome, Frame::Reset(_, _, _, stored, local))
-                if stored.is_empty() && local.is_empty() =>
+            (Phase::Welcome, Frame::Reset(_, _, _, stored, local, queued))
+                if stored.is_empty() && local.is_empty() && queued.is_empty() =>
             {
                 self.refused_open(HandshakeRefusal::BookmarkReset, effects)?;
             }
@@ -42,7 +42,7 @@ impl ClientState {
                     epoch,
                     grant,
                     limit,
-                    _,
+                    argument_limit,
                     digest,
                     target,
                     allowance,
@@ -50,6 +50,7 @@ impl ClientState {
                     ttl,
                     store,
                     branch,
+                    limits,
                 ),
             ) => {
                 // An empty digest is a launch whose identity is unavailable (launch.md
@@ -103,6 +104,8 @@ impl ClientState {
                 self.effect(DriverRequest::Clock, effects);
                 self.retention = ttl;
                 self.frame_limit = limit as usize;
+                self.item_limit = limits.item_bytes;
+                self.argument_limit = argument_limit;
                 self.credit = Some(grant);
                 self.credit_epoch = epoch;
                 self.spent_calls = 0;
@@ -143,7 +146,9 @@ impl ClientState {
                     }
                 }
             }
-            (Phase::Ready, Frame::Batch(version, _, _, mut groups, stored, local)) => {
+            (Phase::Ready, Frame::Batch(version, _, _, mut groups, stored, local, queued))
+                if queued.is_empty() =>
+            {
                 self.advance(version)?;
                 let fates = self.settle(stored, local, version)?;
                 groups.sort_by_key(|group| match group {
@@ -187,7 +192,9 @@ impl ClientState {
                 self.enqueue(Publication::Batch(batch), bytes, work as u64, effects)?;
                 self.remember(version);
             }
-            (Phase::Ready, Frame::Reset(version, _, _, stored, local)) => {
+            (Phase::Ready, Frame::Reset(version, _, _, stored, local, queued))
+                if queued.is_empty() =>
+            {
                 let after = self.version;
                 self.advance(version)?;
                 let fates = self.settle(stored, local, version)?;
@@ -307,11 +314,23 @@ impl ClientState {
                     continue;
                 }
             };
-            let cost = (if uses_stream { 40 } else { 24 }) + intent.argument.len() as u64;
-            if cost + FRAME_HEADER > self.frame_limit as u64 {
+            let metadata: usize = if uses_stream { 48 } else { 32 };
+            let Some(first) = self
+                .frame_limit
+                .checked_sub(FRAME_HEADER as usize + metadata)
+            else {
                 fates.push(self.refuse(index, "FrameTooLarge"));
                 continue;
+            };
+            let width = self.frame_limit - 20;
+            let length = intent.argument.len();
+            let pieces = length.saturating_sub(first).div_ceil(width);
+            let cost = metadata as u64 + length as u64 + pieces as u64 * 20;
+            if length as u64 > self.argument_limit || cost > u64::from(self.item_limit) {
+                fates.push(self.refuse(index, "WindowRefused"));
+                continue;
             }
+            let initial = length.min(first);
             if self.spent_calls >= credit.calls || cost > credit.byte_count - self.spent_bytes {
                 let demand = WindowWant {
                     calls: 1,
@@ -325,6 +344,7 @@ impl ClientState {
                         demand,
                         self.spent_calls,
                         self.spent_bytes,
+                        Vec::new(),
                     );
                     self.send(window, effects);
                 }
@@ -357,14 +377,17 @@ impl ClientState {
                 intent.marks.lane = Some(id);
                 intent.marks.position = Some(position);
                 Frame::Call(
-                    vec![CallItem {
-                        stream,
-                        p: position,
-                        slot,
-                        deadline_ms: intent.deadline,
-                        arg: intent.argument.clone(),
-                        trace: None,
-                    }],
+                    vec![CallStart::StreamStart(
+                        length as u32,
+                        CallItem {
+                            stream,
+                            p: position,
+                            slot,
+                            deadline_ms: intent.deadline,
+                            arg: intent.argument[..initial].to_vec(),
+                            trace: None,
+                        },
+                    )],
                     Vec::new(),
                 )
             } else {
@@ -372,15 +395,23 @@ impl ClientState {
                     id: intent.order,
                     slot,
                     deadline_ms: intent.deadline,
-                    arg: intent.argument.clone(),
+                    arg: intent.argument[..initial].to_vec(),
                     trace: None,
                 };
-                Frame::Call(Vec::new(), vec![item])
+                Frame::Call(vec![CallStart::LocalStart(length as u32, item)], Vec::new())
             };
             self.intents[index].marks.sent = true;
             self.spent_calls += 1;
             self.spent_bytes += cost;
             self.send(frame, effects);
+            for offset in (initial..length).step_by(width) {
+                let end = offset + width.min(length - offset);
+                let bytes = self.intents[index].argument[offset..end].to_vec();
+                self.send(
+                    Frame::CallPiece(self.spent_calls - 1, offset as u32, bytes),
+                    effects,
+                );
+            }
         }
         if !fates.is_empty() {
             self.publish_local(fates)?;

@@ -22,6 +22,11 @@ pub type SiteResponder = fn(
     Option[Stderr],
 ) -> Result[std.http.Response, std.http.HandlerError] waits
 
+type SiteGeneration: send {
+    responder: Option[SiteResponder],
+    deployment: Arc[Bytes],
+}
+
 pub type SiteHandler: send = FixedResponder(SiteResponder) | RegisteredResponder
 
 /// The serving factory grants the directory. A registered responder follows the active Registry.
@@ -238,6 +243,7 @@ pub type ServiceInput: send =
     | WPoll(bool)
     | WClose(u64)
     | WForce
+    | WArgumentEnded(Box[ArgumentFailure])
     | WRenew(u64)
     | WReaderReadDecided(u32, ReadAnswer)
     | WReaderVersionReached(u64, u64)
@@ -422,6 +428,7 @@ fn reader_wire_event(take ev: ReaderWireEvent) -> WireEvent {
 type WireInput: send =
     CreditWake
     | CreditExpired(u64)
+    | ArgumentEnded(Box[ArgumentFailure])
     | RegrantRoom
     | BellRoom(RoomBell)
     | RoomPassDone
@@ -431,6 +438,7 @@ type WireInput: send =
     | ReaderEvent(Box[ReaderWireEvent])
     | GrantedDone(Tick, Outcome)
     | LatestRead(Option[Frame])
+    | QueueClaimed(StreamId, u64, Latest[bool], Option[store.QueueResume])
     | JoinReady
     | HeadRetry
     | Decided(Option[SessionDecision])
@@ -451,7 +459,8 @@ type WireInput: send =
     | HttpStream(std.stream.Delivery)
 
 type WirePacket: send =
-    Fragment
+    IncompleteEnded(Box[ArgumentFailure])
+    | Fragment
     | Decoded(Frame, u64, Deque[CreditParts], Option[WireScratch])
     | Pinged(Box[std.websocket.Control])
     | Ponged
@@ -497,7 +506,7 @@ type SessionAllocator[C: send]: send {
     allocate: own[send] fn(mut C, take ServiceAllocation) -> Result[ServicePlan, u16],
     generation: u64,
     retired: u64,
-    site_responder: Option[SiteResponder],
+    site: SiteGeneration,
 }
 
 // Where the head leaves an activated generation's allocator for the Place's session
@@ -520,14 +529,14 @@ fn regenerate_sessions[C: send](
     take allocate: own[send] fn(mut C, take ServiceAllocation) -> Result[ServicePlan, u16],
     generation: u64,
     retired: u64,
-    site_responder: Option[SiteResponder],
+    take site: SiteGeneration,
     take applied: Sender[()],
 ) waits {
     if let Ok(
         (),
     ) = channel.send(
         pool.to,
-        SessionAllocator(allocate: take allocate, generation, retired, site_responder),
+        SessionAllocator(allocate: take allocate, generation, retired, site: take site),
     ) {
         if let Ok(()) = channel.send(pool.wake, Regenerated(take applied)) {
             return
@@ -626,14 +635,14 @@ fn cut_reached(take wait: CutWait, mut drain_cut: bool, mut effects: Deque[Serve
 fn shared_regenerate[C: send](
     mut shared: WireShared[C],
     from: Receiver[SessionAllocator[C]],
-) -> Option[(u64, u64, Option[SiteResponder])] {
+) -> Option[(u64, u64, SiteGeneration)] {
     let Ok(
-        SessionAllocator(allocate: take next, generation, retired, site_responder),
+        SessionAllocator(allocate: take next, generation, retired, site: take site),
     ) = channel.try_receive(from) else {
         return None
     }
     shared.allocate = take next
-    Some((generation, retired, site_responder))
+    Some((generation, retired, take site))
 }
 
 resource type CreditEpoch: send {
@@ -776,12 +785,24 @@ fn wire_preflight(
             && tag != 10u32
             && tag != 12u32
             && tag != 17u32
-            && tag != 19u32 {
+            && tag != 19u32
+            && tag != 22u32
+            && tag != 24u32 {
             return Error(1007u16)
+        }
+        if tag == 12u32 || tag == 22u32 {
+            let limit = order.min(non_call, queue_control_max(tag))
+            if total > limit {
+                return Error(1008u16)
+            }
+            return Ok(limit)
         }
         return Ok(non_call)
     }
-    let limit = int.saturating_add(remaining.byte_count, CALL_FRAME_HEADER_BYTES)
+    let limit = int.saturating_add(
+        remaining.byte_count,
+        CALL_FRAME_HEADER_BYTES + WIRE_WANTS_MAX * 24u64,
+    )
     if remaining.calls == 0u64 || total > limit {
         return Error(1008u16)
     }
@@ -800,6 +821,7 @@ fn wire_preflight(
 fn wire_message(
     payload: Bytes,
     trailer: Bytes,
+    frame_max: u64,
     at: u64,
     clock: Clock,
     epoch: u64,
@@ -808,7 +830,7 @@ fn wire_message(
     mut ledger: PlaceCredit,
 ) -> Result[Option[WirePacket], std.wsock.Error] {
     let remaining = credit_available(ledger, epoch)
-    match wire_decode(payload, remaining) {
+    match wire_decode(payload, remaining, frame_max) {
         Ok((take frame, charge)) => {
             let mut parts: Deque[CreditParts] = deque.new()
             if let Some(cost) = charge {
@@ -820,15 +842,14 @@ fn wire_message(
                     return Error(Protocol(1008u16))
                 }
                 credit_floor_arrived(mut ledger, epoch, at)
-                let Call(calls, local) = view frame else {
+                let Call(items, _) = view frame else {
                     fail("charged payload is not a Call")
                 }
-                let n = list.len(calls)
+                let n = list.len(items)
                 if list.len(trailer) != digest_trailer_bytes(n) {
                     return Error(Protocol(1007u16))
                 }
-                let mut i = 0u64
-                for item in calls {
+                for i in 0 .. n {
                     let digest = if trailer[n * 32u64 + i / 8u64]
                         & (1u8 << (int.truncate(i % 8u64) : u8))
                         != 0u8 {
@@ -836,32 +857,18 @@ fn wire_message(
                     } else {
                         None
                     }
-                    i += 1u64
+                    let (declared, initial, slot, metadata) = start_lengths(items[i])
+                    let cost = start_charge(declared, initial, metadata, frame_max)
+                        ?=> |code| Protocol(code)
                     deque.push_back(
                         mut parts,
                         credit_parts(
                             return_to,
                             epoch,
                             sequence,
-                            CALL_ITEM_HEADER_BYTES + list.len(item.arg) + trace_payload(item.trace),
-                            credit_price_slot(mut ledger, epoch, item.slot),
+                            cost,
+                            credit_price_slot(mut ledger, epoch, slot),
                             digest,
-                        ),
-                    )
-                    sequence += 1u64
-                }
-                for item in local {
-                    deque.push_back(
-                        mut parts,
-                        credit_parts(
-                            return_to,
-                            epoch,
-                            sequence,
-                            LOCAL_ITEM_HEADER_BYTES
-                                + list.len(item.arg)
-                                + trace_payload(item.trace),
-                            credit_price_slot(mut ledger, epoch, item.slot),
-                            None,
                         ),
                     )
                     sequence += 1u64
@@ -903,6 +910,219 @@ fn wire_message_scratch(
     Ok(Some(take claim))
 }
 
+type ArgumentRoute: send =
+    PartialStream(StreamId, u64)
+    | PartialLocal(u64)
+    | PartialQueue(u64, QueueIdentity, Latest[bool])
+
+type ArgumentFailure: send {
+    route: ArgumentRoute,
+    credit: CreditPart,
+}
+
+type HeldArgument {
+    route: ArgumentRoute,
+    start: CallStart,
+    length: u32,
+    offset: u32,
+    arrival: u64,
+    deadline: u64,
+    credit: CreditParts,
+}
+
+fn hold_argument(mut arg: Bytes, length: u32) -> Result[(), u16] {
+    list.try_reserve(mut arg, int.widen(length) - list.len(arg)) ?=> |_| 1013u16
+    Ok(())
+}
+
+fn argument_route(
+    start: CallStart,
+    handles: Map[StreamId, (u64, store.QueueOwner, Latest[bool])],
+) -> Result[ArgumentRoute, u16] {
+    let (requested, epoch, position, once) = match view start {
+        StreamStart(_, value) => return Ok(PartialStream(value.stream, value.p)),
+        LocalStart(_, value) => return Ok(PartialLocal(value.id)),
+        NumberedStart(_, value) => (value.handle, value.epoch, value.position, false),
+        OnceStart(_, value) => (value.handle, value.epoch, value.position, true),
+    }
+    for (_, (handle, owner, watch)) in handles {
+        if handle == requested && store.queue_owner_epoch(owner) == epoch {
+            return Ok(PartialQueue(handle, QueueIdentity(owner: clone(owner), local: once, position), latest.handle(watch)))
+        }
+    }
+    Error(1008u16)
+}
+
+fn argument_due(row: HeldArgument) -> u64 {
+    if let PartialQueue(_, _, watch) = view row.route {
+        if !latest.read(watch) {
+            return 0u64
+        }
+    }
+    row.deadline
+}
+
+fn end_argument(
+    take row: HeldArgument,
+    offset: u32,
+    mut draining: Map[u64, (u32, u32)],
+) -> Result[Box[ArgumentFailure], u16] {
+    let HeldArgument(route: take route, credit: take parts, length, ..) = take row
+    if offset < length {
+        // Only offsets survive a cut. A peer that accumulates more incomplete
+        // discarded sends than the transport can track must reconnect.
+        if map.len(draining) >= int.widen(CALLS_MAX) {
+            return Error(1008u16)
+        }
+        map.insert(mut draining, parts.owner.sequence, (offset, length))
+    }
+    let CreditParts(owner: take credit, ..) = take parts
+    Ok(box.new(ArgumentFailure(route: take route, credit: take credit)))
+}
+
+fn start_assembly(
+    take route: ArgumentRoute,
+    take start: CallStart,
+    arrival: u64,
+    take credit: CreditParts,
+) -> Result[HeldArgument, u16] {
+    let mut held = take start
+    let (length, initial, _, _) = start_lengths(held)
+    let deadline_ms = match held {
+        StreamStart(_, mut item) => {
+            hold_argument(mut item.arg, length)?;
+            item.deadline_ms
+        },
+        LocalStart(_, mut item) => {
+            hold_argument(mut item.arg, length)?;
+            item.deadline_ms
+        },
+        NumberedStart(_, mut item) | OnceStart(_, mut item) => {
+            hold_argument(mut item.arg, length)?;
+            item.deadline_ms
+        },
+    }
+    Ok(HeldArgument(
+        route: take route,
+        start: take held,
+        length,
+        offset: int.narrow(initial),
+        arrival,
+        deadline: std.clock.deadline_after_ms(arrival, int.widen(deadline_ms)),
+        credit: take credit,
+    ))
+}
+
+// The ledger has charged the complete starts. Retain only incomplete arguments,
+// leaving complete successors free to reach H1's gap queue in this turn.
+fn assemble_starts(
+    handles: Map[StreamId, (u64, store.QueueOwner, Latest[bool])],
+    mut pending: Map[u64, HeldArgument],
+    maximum: u64,
+    argument_max: u64,
+    take frame: Frame,
+    arrival: u64,
+    take parts: Deque[CreditParts],
+    take backing: Option[WireScratch],
+) -> Result[Option[WirePacket], u16] {
+    let mut split = false
+    if let Call(items, _) = frame {
+        for index in 0 .. list.len(items) {
+            let Some(part) = deque.get(parts, index) else {
+                return Error(1007u16)
+            }
+            let (length, initial, _, _) = start_lengths(items[index])
+            if int.widen(part.owner.byte_count) > maximum || int.widen(length) > argument_max {
+                return Error(1008u16)
+            }
+            if int.widen(length) != initial {
+                split = true
+            }
+        }
+    }
+    if !split {
+        return Ok(Some(Decoded(take frame, arrival, take parts, take backing)))
+    }
+    let Call(take starts, take cursors) = take frame else {
+        return Error(1007u16)
+    }
+    let mut credits = take parts
+    let mut ready: List[CallStart] = list.new()
+    let mut funded: Deque[CreditParts] = deque.new()
+    for take start in starts {
+        let (length, initial, _, _) = start_lengths(start)
+        let part = option.unwrap(deque.pop_front(mut credits))
+        if initial == int.widen(length) {
+            list.push(mut ready, take start)
+            deque.push_back(mut funded, take part)
+        } else {
+            let id = part.owner.sequence
+            if map.contains(pending, id) {
+                return Error(1008u16)
+            }
+            let route = argument_route(start, handles)?
+            let held = start_assembly(take route, take start, arrival, take part)?
+            map.insert(mut pending, id, take held)
+        }
+    }
+    if list.len(ready) == 0u64 && list.len(cursors) == 0u64 {
+        return Ok(Some(Fragment))
+    }
+    Ok(Some(Decoded(Call(take ready, take cursors), arrival, take funded, take backing)))
+}
+
+fn assemble_piece(
+    mut draining: Map[u64, (u32, u32)],
+    mut pending: Map[u64, HeldArgument],
+    payload: Bytes,
+    trailer: Bytes,
+    frame_max: u64,
+    at: u64,
+) -> Result[Option[WirePacket], u16] {
+    if list.len(payload) <= CALL_PIECE_HEADER_BYTES {
+        return Error(1007u16)
+    }
+    let id: u64 = list.word_le(payload, 4u64)
+    if let Some((offset, length)) = map.remove(mut draining, id) {
+        let end = piece_span(payload, frame_max, offset, length)?
+        if end < length {
+            map.insert(mut draining, id, (end, length))
+        }
+        return Ok(Some(Fragment))
+    }
+    let Some(take held) = map.remove(mut pending, id) else {
+        return Error(1008u16)
+    }
+    let mut row = take held
+    let end = piece_span(payload, frame_max, row.offset, row.length)?
+    if at >= argument_due(row) {
+        return Ok(Some(IncompleteEnded(end_argument(take row, end, mut draining)?)))
+    }
+    if end != row.length && list.len(trailer) != 0u64 {
+        return Error(1007u16)
+    }
+    let part = list.slice(payload, CALL_PIECE_HEADER_BYTES, list.len(payload))
+    match row.start {
+        StreamStart(_, mut item) => list.append(mut item.arg, part),
+        LocalStart(_, mut item) => list.append(mut item.arg, part),
+        NumberedStart(_, mut item) | OnceStart(_, mut item) => list.append(mut item.arg, part),
+    }
+    if end != row.length {
+        row.offset = end
+        map.insert(mut pending, id, take row)
+        return Ok(Some(Fragment))
+    }
+    if list.len(trailer) == 32u64 {
+        row.credit.digest = store.read_request_digest(trailer, 0u64)
+    } else if list.len(trailer) != 0u64 {
+        return Error(1007u16)
+    }
+    let mut parts: Deque[CreditParts] = deque.new()
+    let HeldArgument(start: take start, arrival, credit: take credit, ..) = take row
+    deque.push_back(mut parts, take credit)
+    Ok(Some(Decoded(Call([take start], list.new()), arrival, take parts, None)))
+}
+
 // A whole message of the session at `epoch`: charged against the ledger and decoded.
 // Ok(Some(Fragment)) is a Window message the ledger took.
 fn shared_message[C: send](
@@ -911,6 +1131,10 @@ fn shared_message[C: send](
     separate: Option[Bytes],
     at: u64,
     epoch: u64,
+    mut arguments: Map[u64, HeldArgument],
+    mut draining: Map[u64, (u32, u32)],
+    handles: Map[StreamId, (u64, store.QueueOwner, Latest[bool])],
+    item_max: u64,
 ) -> Result[Option[WirePacket], std.wsock.Error] {
     let end = if option.is_some(separate) {
         list.len(message)
@@ -921,6 +1145,12 @@ fn shared_message[C: send](
     let trailer: View[Bytes] = match view separate {
         Some(digests) => view digests,
         None => list.slice(message, end, list.len(message)),
+    }
+    if list.len(payload) >= 4u64 && list.word_le(payload, 0u64) == 24u32 {
+        return Ok(
+            assemble_piece(mut draining, mut arguments, payload, trailer, shared.frame_max, at)
+                ?=> |code| Protocol(code),
+        )
     }
     let parsed = match wire_message_scratch(
         payload,
@@ -934,6 +1164,7 @@ fn shared_message[C: send](
         ) => wire_message(
             payload,
             trailer,
+            shared.frame_max,
             at,
             shared.clock,
             epoch,
@@ -947,7 +1178,16 @@ fn shared_message[C: send](
     if shared.ledger.floor_raise || shared.ledger.floor_refresh {
         let _ = credit_publish_raises(mut shared.ledger, shared.owners, false)
     }
-    wire_apply_window(mut shared.ledger, shared.owners, epoch, shared.maximum, take parsed)
+    let assembled = match take parsed {
+        Ok(
+            Some(Decoded(take frame, arrival, take parts, take backing)),
+        ) => Ok(
+            assemble_starts(handles, mut arguments, item_max, shared.limits.budget, take frame, arrival, take parts, take backing)
+                ?=> |code| Protocol(code),
+        ),
+        take other => other,
+    }
+    wire_apply_window(mut shared.ledger, shared.owners, epoch, shared.maximum, take assembled)
 }
 
 // A session joins the ledger at its Hello. Error(1013) past the Place's session cap.
@@ -958,7 +1198,7 @@ fn shared_join[C: send](
     want: WindowWant,
     take reply_bounds: List[u64],
     sample: StreamTime,
-) -> Result[CreditEpoch, u16] {
+) -> Result[(CreditEpoch, u64), u16] {
     if shared.ledger.live_count >= shared.sessions {
         return Error(1013u16)
     }
@@ -993,7 +1233,7 @@ fn shared_join[C: send](
     publish_credit(owner, epoch, NO_GRANT, refusal, NO_CREDIT)
     seat_store(mut shared.owners, epoch, take owner)
     let _ = credit_publish_raises(mut shared.ledger, shared.owners, true)
-    Ok(take lease)
+    Ok((take lease, item_max))
 }
 
 // Credit halves the relay brought back; the emptied list returns to the relay.
@@ -1128,7 +1368,17 @@ fn shared_apply_call[C: send](
     shared: WireShared[C],
     take job: WireCallJob[C],
 ) -> Option[AppliedCall[C]] {
-    let ran = bound bytes shared.service_bytes {
+    // Planning validates one item at a time. Its encoded bytes are still held;
+    // the second copy in its admitted grant backs the typed check.
+    let mut largest = 0u64
+    if let BatchInput(_, _, parts) = view job.input {
+        for i in 0u64 .. deque.len(parts) {
+            let item = option.unwrap(deque.get(parts, i))
+            largest = order.max(largest, int.widen(item.owner.byte_count))
+        }
+    }
+    let allowance = shared.service_bytes + int.saturating_sub(largest, shared.frame_max)
+    let ran = bound bytes allowance {
         let (
             wire_slot,
             held,
@@ -1182,13 +1432,29 @@ fn wire_apply_window(
     maximum: u64,
     take packet: Result[Option[WirePacket], std.wsock.Error],
 ) -> Result[Option[WirePacket], std.wsock.Error] {
-    let (message_epoch, want, calls, spent_bytes) = match take packet {
+    let (
+        message_epoch,
+        want,
+        calls,
+        spent_bytes,
+        take cursors,
+        at,
+        take parts,
+        take scratch,
+    ) = match take packet {
         Ok(
-            Some(Decoded(Window(epoch_in, want, calls, spent_bytes), _, _, _)),
-        ) => (epoch_in, want, calls, spent_bytes),
+            Some(
+                Decoded(
+                    Window(epoch_in, want, calls, spent_bytes, take cursors),
+                    at,
+                    take parts,
+                    take scratch,
+                ),
+            ),
+        ) => (epoch_in, want, calls, spent_bytes, take cursors, at, take parts, take scratch),
         take other => return take other,
     }
-    if message_epoch != epoch || !valid_window_want(want) {
+    if message_epoch != epoch || !valid_window_want(want) || list.len(cursors) > WIRE_WANTS_MAX {
         return Error(Protocol(1008u16))
     }
     let (
@@ -1217,7 +1483,15 @@ fn wire_apply_window(
         let peer = option.unwrap(seat_value(ledger.peers, epoch))
         publish_credit(owner, epoch, credit_totals(peer.window), None, peer.window.arrived)
     }
-    Ok(Some(Fragment))
+    if list.len(cursors) == 0u64 {
+        return Ok(Some(Fragment))
+    }
+    Ok(Some(Decoded(
+        Window(epoch, want, calls, spent_bytes, take cursors),
+        at,
+        take parts,
+        take scratch,
+    )))
 }
 
 /// One whole binary frame for f, its codec bytes written once behind the header.
@@ -1291,12 +1565,12 @@ fn window_budget_capacity(budget: WindowBudget) -> Capacity noalloc {
     )
 }
 
-fn wire_window_item(frame_max: u64, byte_count: u64) -> u64 {
-    order.min(byte_count, int.saturating_sub(frame_max, CALL_FRAME_HEADER_BYTES))
+fn wire_window_item(byte_count: u64) -> u64 {
+    order.min(byte_count, int.widen(int.U32_MAX))
 }
 
 fn wire_window_buffers(window: operator.Window) -> u64 {
-    2u64 * wire_window_item(WIRE_FRAME_MAX, window.byte_count)
+    2u64 * order.min(window.byte_count, WIRE_FRAME_MAX - CALL_FRAME_HEADER_BYTES)
 }
 
 fn wire_credit_budget(
@@ -1380,7 +1654,7 @@ fn wire_shared[C: send](
         owners: seat_table(),
         settling: map.new(),
         sessions,
-        maximum: wire_window_item(c.socket.max_frame, window.byte_count),
+        maximum: wire_window_item(window.byte_count),
         frame_max: c.socket.max_frame,
         clock: clock,
         service_bytes: wire_service_job_bytes(c),

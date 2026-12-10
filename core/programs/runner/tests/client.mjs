@@ -19,11 +19,13 @@ const want = {identity: bytes(1), args_fp: 1n, result_fp: 2n, recovery: recovere
 const other = {identity: bytes(2), args_fp: 3n, result_fp: 4n, recovery: recovered};
 const credential = bytes(...Array(16).fill(1));
 const caller = {issuer:2,subject:bytes(...Array(16).fill(7))};
-const initial = () => ({version:7,installation:2n,generation:1n,caller:null,directory:[],streams:{},queue:{}});
+const initial = () => ({version:8,installation:2n,generation:1n,caller:null,directory:[],streams:{},queue:{}});
 const birth = 14000000n, retention = 5184000000n;
 const streamKey = id => typeof id === 'object'
   ? id.t.toString(16).padStart(16,'0') + id.n.toString(16).padStart(16,'0') : String(id);
 const savedStream = (state, position=0) => state.streams[state.directory[position]];
+const savedQueues = state => state.directory.map(name=>state.streams[name]).filter(record=>record?.ordered);
+const callFields = ({stream,p,slot,deadline_ms,arg,trace}) => ({stream,p,slot,deadline_ms,arg,trace});
 const returned = n => ({tag:'Returned',value:bytes(n)});
 const refused = tag => ({tag:'Refused',value:{tag}});
 const call = (stream,p,arg,slot=0,deadline=30000) => ({stream,p,slot,deadline_ms:deadline,arg:bytes(arg),trace:{tag:"None"}});
@@ -33,7 +35,9 @@ const row = (slot, key, value) => ({slot,key:bytes(key),value:value === undefine
   ? {tag:'None'} : {tag:'Some',value:bytes(value)}});
 const complete = (sub, rows, value = bytes()) => ({tag:'Complete',values:[sub,value,rows]});
 const delta = (sub, rows, value, events = []) => ({tag:'Delta',values:[sub,value === undefined ? {tag:'None'} : {tag:'Some',value},rows,events]});
-const batch = (version, groups, outcomes = []) => ({tag:'Batch',values:[version, {tag:'Holder'}, 0n,groups,outcomes,[]]});
+const batch = (version, groups, outcomes = [], queued = []) => ({tag:'Batch',values:[version, {tag:'Holder'}, 0n,groups,outcomes,[],queued]});
+const queueReply = ({send_id,frame:{handle,epoch,p}}, outcome) =>
+  ({handle,epoch,send_id,position:p,result:{tag:'Decided',value:outcome}});
 
 class Time {
   time=0; serial=0; timers=new Map();
@@ -52,7 +56,7 @@ class Time {
   }
 }
 class Memory {
-  version=7;raw=initial();locks=new Map();waiters=new Map();beforeWrite;afterWrite;images=new Map();onImage;
+  version=8;raw=initial();locks=new Map();waiters=new Map();beforeWrite;afterWrite;images=new Map();onImage;
   async image(key){return this.images.get(key)?.slice()??null;}
   async putImage(key,snapshot,bytesMax){if(snapshot.length<=bytesMax)this.images.set(key,snapshot.slice());this.onImage?.(key);}
   async clearImages(){this.images.clear();}
@@ -81,9 +85,14 @@ class Memory {
 }
 const samePrincipal = (a, b) => a === b ||
   (a !== null && b !== null && a.issuer === b.issuer && equalBytes(a.subject, b.subject));
+const placePrefixes = new WeakMap();
 class Server {
   sockets=[];calls=[];sent=[];errors=[];onCall;onHello;placed=true;anonymous=1;windowCalls=5;pauseCredit=false;onLocal;
-  constructor(codec,storage){this.codec=codec;this.storage=storage;}
+  constructor(codec,storage){
+    this.codec=codec;this.storage=storage;
+    this.prefixes=placePrefixes.get(storage)??new Map();
+    placePrefixes.set(storage,this.prefixes);
+  }
   // The credential rides the upgrade: the one `hirsel.bearer.<base64url>` entry offered beside the wire revision.
   socket=(_url,protocols=[])=>{
     const entry=protocols.find(p=>p.startsWith('hirsel.bearer.'));
@@ -96,9 +105,21 @@ class Server {
           const identity=s.token?(this.caller ?? caller):{issuer:1,subject:bytes(...Array(16).fill(++this.anonymous))};
           s.demand=f.values[1];this.allocate(s,false);
           this.emit(s,{tag:'Welcome',values:[identity,s.epoch,s.credit,262144,262144n,
-            this.revision ?? bytes(3),'test',1024n,birth,retention, {hi:0n, lo:0n}, 0]});
+            this.revision ?? bytes(3),'test',1024n,birth,retention, {hi:0n, lo:0n}, 0, {item_bytes:262132,positions:64,retained_bytes:262144n}]});
           s.principal=identity.subject;this.onHello?.(s,f);
           if(this.placed)for(const _ of f.values[0])this.emit(s,{tag:'Placed',value:{tag:'Ready',value:0}});
+        } else if(f.tag==='QueueResume') {
+          const {stream,epoch,settled,allocated}=f.value;
+          const name=streamKey(stream), persisted=this.storage.raw.streams[name];
+          assert.equal(persisted.ordered.epoch,epoch,'owner epoch committed before claim');
+          const claims=s.claims??=new Map();
+          const handle=BigInt(claims.size+1);
+          claims.set(handle,{stream,epoch});
+          const key=Buffer.from(s.principal).toString('hex')+':'+name;
+          const q=this.prefixes.get(key)??-1n;
+          assert(q>=(settled.tag==='Some'?settled.value:-1n),'Place prefix covers the SDK settlement');
+          const ready={tag:'QueueReady',values:[stream,epoch,{tag:'Owned',values:[handle,settled,q<0n?{tag:'None'}:{tag:'Some',value:q}]}]};
+          if(this.onClaim)this.onClaim(s,ready);else this.emit(s,ready);
         } else if(f.tag==='Window') {
           const [epoch,demand,calls,bytes]=f.values;
           assert.equal(epoch,s.epoch);
@@ -107,11 +128,31 @@ class Server {
           s.spentCalls=calls;s.spentBytes=bytes;s.demand=demand;
           this.allocate(s);
         } else if(f.tag==='Call') {
-          const [stored,local]=f.values;
+          const starts=f.values[0];
+          const stored=starts.filter(start=>start.tag==='StreamStart').map(start=>start.values[1]);
+          const local=starts.filter(start=>start.tag==='LocalStart').map(start=>start.values[1]);
+          for(const start of starts) if(start.tag==='NumberedStart'||start.tag==='OnceStart'){
+            const [length,item]=start.values, claim=s.claims.get(item.handle);
+            assert.equal(claim.epoch,item.epoch);
+            assert.equal(length,item.arg.length);
+            const send_id=s.spentCalls, name=streamKey(claim.stream);
+            this.spend(s,send_id,52+item.key.length+length);
+            const value={...item,stream:claim.stream,p:item.position,id:item.position};
+            const tx=this.storage.raw.streams[name].ordered;
+            if(start.tag==='NumberedStart'){
+              assert.ok(tx.allocated>=value.p,'allocated prefix is durable');
+              const stored=Object.values(this.storage.raw.queue).find(r=>r.queue===tx.token&&!r.retained&&r.position===value.p);
+              assert.deepEqual(stored?.args,item.arg,'immutable request persisted before send');
+              this.calls.push({frame:value,socket:s,send_id});
+              this.onCall?.(value,s);
+            } else {
+              this.onLocal?.(value,s);
+            }
+          }
           try {
             for (const item of stored) {
               const key=streamKey(item.stream)+':'+item.p;
-              this.spend(s,key,40+item.arg.byteLength+(item.trace.tag==='Some'?25:0));
+              this.spend(s,key,48+item.arg.byteLength+(item.trace.tag==='Some'?25:0));
               this.calls.push({frame:item,socket:s});
               const pending=this.storage.raw?.streams[streamKey(item.stream)]?.pending;
               assert(pending,'a send requires a durable pending request');
@@ -120,7 +161,7 @@ class Server {
               this.onCall?.(item,s);
             }
             for (const item of local) {
-              this.spend(s,'local:'+item.id,24+item.arg.byteLength+(item.trace.tag==='Some'?25:0));
+              this.spend(s,'local:'+item.id,32+item.arg.byteLength+(item.trace.tag==='Some'?25:0));
               this.onLocal?.(item,s);
             }
           }catch(e){this.errors.push(e);}
@@ -162,33 +203,53 @@ class Server {
     queueMicrotask(()=>{if(!socket.closed)socket.onmessage?.({data:data.buffer.slice(data.byteOffset,data.byteOffset+data.byteLength)});});
     const outcomes=frame.tag==='Batch' ? frame.values[4] : frame.tag==='Reset' ? frame.values[3] : [];
     const local=frame.tag==='Batch' ? frame.values[5] : frame.tag==='Reset' ? frame.values[4] : [];
+    const ordered=frame.tag==='Batch'?frame.values[6]:frame.tag==='Reset'?frame.values[5]:[];
     let freed=false;
+    for(const row of ordered){
+      if(row.result.tag==='Decided'){
+        const claim=socket.claims.get(row.handle);
+        const key=Buffer.from(socket.principal).toString('hex')+':'+streamKey(claim.stream);
+        const prior=this.prefixes.get(key)??-1n;
+        if(row.position===prior+1n)this.prefixes.set(key,row.position);
+        else assert(row.position<=prior,'Place commits a contiguous prefix');
+      }
+      freed=socket.active.delete(row.send_id)||freed;
+    }
     for(const row of outcomes)freed=socket.active.delete(streamKey(row.stream)+':'+row.p)||freed;
     for(const row of local)freed=socket.active.delete('local:'+row.id)||freed;
     if(freed)this.allocate(socket);
   }
-  answer(socket,stream,p,outcome,tag='Batch'){
+  answer(socket,stream,p,outcome,tag='Batch',version=1n,result='Decided'){
     if(stream===0)stream=this.calls.findLast(row=>row.socket===socket)?.frame.stream;
+    const sent=this.calls.findLast(row=>row.socket===socket&&streamKey(row.frame.stream)===streamKey(stream)&&row.frame.p===p);
+    if(sent?.send_id!==undefined){
+      const {handle,epoch}=sent.frame;
+      const reply={handle,epoch,send_id:sent.send_id,position:p,result:{tag:result,value:outcome}};
+      this.emit(socket,tag==='Batch'?{tag,values:[version,{tag:'Holder'},0n,[],[],[],[reply]]}:
+        {tag,values:[version,{tag:'Holder'},0n,[],[],[reply]]});return;
+    }
     const row={stream,p,outcome};
-    this.emit(socket,tag==='Batch'?batch(1n,[],[row]):{tag,values:[1n,{tag:'Holder'},0n,[row],[]]});
+    this.emit(socket,tag==='Batch'?batch(1n,[],[row]):{tag,values:[1n,{tag:'Holder'},0n,[row],[],[]]});
   }
   close(socket,code,reason){socket.closed=true;socket.onclose?.({code,reason});}
   check(){if(this.errors.length)throw this.errors[0];}
 }
 
-// The fixture implements STORE P1-P3 directly: one retained digest and reply
-// per principal/stream, consecutive positions, and no effects on AH1/AH2.
+// Keep the decided prefix across disconnects so an older pipelined position
+// replays its own outcome even after the Place commits its successor.
 class Ledger {
   streams=new Map();effects=0;byValue=new Map();
   attempt(principal,frame) {
     const {stream,p,arg}=frame,k=Buffer.from(principal).toString('hex')+':'+streamKey(stream);
-    const old=this.streams.get(k);
-    if(old && p<old.p)return refused('HistoryUnavailable');
-    if(old && p===old.p)return Buffer.from(arg).equals(Buffer.from(old.arg))?old.outcome:refused('RequestMismatch');
-    assert.equal(p,old?old.p+1n:0n);
+    const entries=this.streams.get(k)??new Map(), old=entries.get(p);
+    if(old)return equalBytes(arg,old.arg)&&equalBytes(frame.key,old.key)?old.outcome:refused('RequestMismatch');
+    assert.equal(p,BigInt(entries.size));
     this.effects++;
     this.byValue.set(arg[0],(this.byValue.get(arg[0])??0)+1);
-    const outcome=returned(arg[0]);this.streams.set(k,{p,arg:arg.slice(),outcome});return outcome;
+    const outcome=returned(arg[0]);
+    entries.set(p,{arg:arg.slice(),key:frame.key.slice(),outcome});
+    this.streams.set(k,entries);
+    return outcome;
   }
 }
 
@@ -220,7 +281,7 @@ export async function loadRuntime(mutant) {
     await writeFile(join(root,'package.json'),'{"type":"module"}');
     await cp(new URL('protocol/',source),join(dir,'protocol'),{recursive:true});
     await cp(new URL('http-subscribe.js',source),join(dir,'http-subscribe.js'));
-    for(const name of ['bindings','browser','live','client-api','credit','deadlines','delivery','durable-browser','event','fifo','image','inbox','kernel','lanes','memory','node','outcome','persistence','publication','publication-driver','queues','recovery-driver','room','round-trip','session','signals','snapshots','state','subscriptions','tap','testing']) {
+    for(const name of ['bindings','browser','live','client-api','credit','deadlines','delivery','durable-browser','event','fifo','image','inbox','kernel','lanes','memory','node','ordered','outcome','persistence','publication','publication-driver','queues','recovery-driver','room','round-trip','session','signals','snapshots','state','subscriptions','tap','testing']) {
       let text=await readFile(new URL(name+'.ts',source),'utf8');
       if(mutant)text=mutant(name,text);
       await writeFile(join(dir,name+'.js'),stripTypeScriptTypes(text,{mode:'transform'}));
@@ -278,6 +339,239 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
     return {client,server,storage,time,events,tap,opts,get diagnostics(){return tap?tap.diagnostics().map(d=>d.message):sink;}};
   }
   async function ready(h){await h.client.whenReady();h.server.check();}
+  tests.refuses_v7_before_recovery=async()=>{
+    const storage=new Memory();
+    storage.raw={...initial(),version:7};
+    const original=structuredClone(storage.raw);
+    let writes=0,clears=0;
+    storage.write=async()=>{writes++;};
+    storage.clearImages=async()=>{clears++;};
+    await assert.rejects(setup(storage),error=>
+      error instanceof runtime.StorageVersion && error.found===7 && error.current===8);
+    assert.deepEqual(storage.raw,original);
+    assert.equal(writes,0);
+    assert.equal(clears,0);
+  };
+  tests.release_change_on_welcome=async()=>{
+    const booted='41'.repeat(32), first='42'.repeat(32), second='43'.repeat(32);
+    const navigation=Object.getOwnPropertyDescriptor(performance,'getEntriesByType');
+    let timing=[];
+    Object.defineProperty(performance,'getEntriesByType',{configurable:true,value:type=>
+      type==='navigation'?[{name:'https://example.test/place/child/',serverTiming:timing}]:[]});
+    try {
+      for(const fromNavigation of [true,false]){
+        timing=fromNavigation?[{name:'hirsel-release',description:booted}]:[];
+        const reports=[],fetches=[];
+        const h=await setup(undefined,{
+          url:'wss://example.test/place/child/hirsel',
+          http:{url:'https://example.test/place/child/hirsel',fetch:async(url,init)=>{
+            fetches.push([url.href,init.cache,init.redirect]);
+            return Response.json({deployment:booted});
+          }},
+          prepare:server=>{server.revision=Buffer.from(first,'hex');},
+          onRelease:(page,serving)=>reports.push([page,serving]),
+        });
+        await ready(h);
+        assert.deepEqual(reports,[[booted,first]]);
+        for(const release of [first,second]){
+          h.server.revision=Buffer.from(release,'hex');
+          h.server.close(h.server.sockets.at(-1),1006,'');
+          await settle();await h.time.advance(60000);await settle();
+        }
+        assert.deepEqual(reports,[[booted,first],[booted,second]]);
+        assert.deepEqual(fetches,fromNavigation?[]:[['https://example.test/place/child/hirsel/status','no-store','error']]);
+      }
+    } finally {
+      if(navigation) Object.defineProperty(performance,'getEntriesByType',navigation);
+      else delete performance.getEntriesByType;
+    }
+  };
+  tests.hold_40_ordered_prefix=async()=>{
+    for(const name of [undefined,'ordered']){
+      const h=await setup(undefined,{prepare:server=>{server.windowCalls=64;}});
+      await ready(h);
+      const answers=Array.from({length:40},(_,i)=>h.client.call(want,bytes(i),x=>x,name?{queue:name}:undefined));
+      await Promise.all(answers.map(call=>call.stored));
+      await settle();
+      h.server.check();
+      assert.equal(h.server.calls.length,40,'the last position reaches the peer while the first answer is held');
+      const sent=h.server.calls, first=sent[0].frame;
+      for(const [i,{frame,socket}] of sent.entries()){
+        assert.deepEqual(frame.stream,first.stream);
+        assert.equal(frame.p,BigInt(i));assert.equal(frame.arg[0],i);
+        h.server.answer(socket,frame.stream,frame.p,returned(i));
+      }
+      assert.deepEqual(await Promise.all(answers),answers.map((_,i)=>returned(i)));
+      await settle();
+      const last=h.server.sent.filter(frame=>frame.tag==='Window'&&frame.values[4].length).at(-1);
+      assert.equal(last.values[4][0].through,39n);
+      await h.client.close();
+    }
+  };
+  tests.ordered_delivery_crash_cuts=async()=>{
+    const storage=new Memory(), cuts=new Map(), first=[];
+    const h=await setup(storage,{onPublication:unit=>{
+      if(!unit.fates?.length)return;
+      first.push(...unit.fates);
+      cuts.set('callback',structuredClone(storage.raw));
+    }});
+    await ready(h);
+    storage.afterWrite=state=>{
+      const debts=Object.values(state.queue).filter(row=>row.delivery);
+      if(debts.length)cuts.set('settled',structuredClone(state));
+    };
+    const promises=[3,8].map(i=>h.client.call(want,bytes(i),x=>x));
+    await Promise.all(promises.map(call=>call.stored));
+    await settle();
+    const rows=h.server.calls.map(({send_id,frame})=>({send_id,handle:frame.handle,epoch:frame.epoch,position:frame.p,
+      result:{tag:'Decided',value:returned(frame.arg[0])}}));
+    h.server.emit(h.server.sockets[0],{tag:'Batch',values:[19n,{tag:'Holder'},0n,[],[],[],rows]});
+    await Promise.all(promises);
+    await settle();
+    cuts.set('receipt',structuredClone(storage.raw));
+    assert.deepEqual([...cuts.keys()],['settled','callback','receipt']);
+    for(const [cut,raw] of cuts){
+      const disk=new Memory();disk.raw=raw;
+      const units=[],r=await setup(disk,{prepare:s=>{s.prefixes=new Map(h.server.prefixes);},
+        onPublication:unit=>{if(unit.fates?.length)units.push(unit);}});
+      await ready(r);await settle();
+      assert.equal(r.server.calls.length,0);
+      if(cut==='receipt')assert.deepEqual(units,[]);
+      else{
+        assert.equal(units.length,1);assert.equal(units[0].tag,'Gap');
+        assert.deepEqual(units[0].fates,first);
+        assert.deepEqual(first.map(f=>[f.intent,f.deliveryVersion]),promises.map(p=>[p.intent,19n]));
+      }
+      assert.equal(Object.keys(disk.raw.queue).length,0);
+      await r.client.close();
+    }
+  };
+  tests.ordered_missing_history_releases_only_unsent=async()=>{
+    for(const settled of [false,true]){
+      const fates=[],h=await setup(undefined,{prepare:server=>{server.windowCalls=1;},
+        onPublication:unit=>fates.push(...unit.fates??[])});
+      await ready(h);
+      const a=h.client.call(want,bytes(3),x=>x);
+      await a.stored;await settle();
+      const [{frame:head,socket}]=h.server.calls;
+      if(settled){h.server.answer(socket,head.stream,0n,returned(3));assert.deepEqual(await a,returned(3));}
+      const original=streamKey(head.stream);
+      h.server.onClaim=(peer,response)=>{
+        if(streamKey(response.values[0])===original)response.values[2]={tag:'HistoryMissing'};
+        h.server.emit(peer,response);
+      };
+      h.server.close(socket,1006,'');await settle();
+      const z=h.client.call(want,bytes(9),x=>x);await z.stored;
+      await h.time.advance(60000);await settle();
+      assert.equal(h.server.calls.length,2);
+      const next=h.server.calls[1];
+      assert.notEqual(streamKey(next.frame.stream),original);
+      assert.equal(next.frame.p,0n);assert.deepEqual(next.frame.arg,bytes(9));
+      if(!settled)assert.deepEqual(await a,{tag:'LocallyUnknown'});
+      h.server.answer(next.socket,next.frame.stream,0n,returned(9));assert.deepEqual(await z,returned(9));
+      assert.deepEqual(fates.filter(f=>f.intent===a.intent||f.intent===z.intent).map(f=>[f.intent,f.outcome]),
+        [[a.intent,settled?returned(3):{tag:'LocallyUnknown'}],[z.intent,returned(9)]]);
+      await h.client.close();
+    }
+  };
+  tests.ordered_adopted_capacity_and_failure=async()=>{
+    const source=await setup();
+    await ready(source);
+    const first=source.client.call(want,bytes(19),x=>x);
+    await first.stored;await settle();
+    const [sent]=source.server.calls;
+    const raw=structuredClone(source.storage.raw), name=streamKey(sent.frame.stream);
+    await source.client.close();
+    assert.deepEqual(await first,{tag:'LocallyUnknown'});
+    const disk=new Memory();disk.raw=raw;
+    let enough=false;
+    const sizes=[],units=[];
+    const h=await setup(disk,{onQueueCapacity:(...size)=>sizes.push(size),
+      onPublication:unit=>units.push(...(unit.fates??[]).filter(f=>f.intent===first.intent)),
+      prepare:server=>{
+        server.prefixes=new Map(source.server.prefixes);
+        server.onClaim=(socket,frame)=>{
+          if(!enough)frame.values[2]={tag:'QueueCapacity',values:[0n,91n,4096n]};
+          server.emit(socket,frame);
+        };
+      }});
+    await ready(h);await settle();
+    assert.deepEqual(sizes,[[name,0n,91n,4096n]]);
+    assert.equal(h.server.calls.length,0);assert.deepEqual(units,[]);
+    const held=disk.raw.streams[name].ordered;
+    assert.equal(held.allocated,0n);assert.equal(held.settled,undefined);
+    assert.deepEqual(Object.values(disk.raw.queue).map(r=>[r.intent,r.position,r.args]),[[first.intent,0n,bytes(19)]]);
+    enough=true;h.server.close(h.server.sockets.at(-1),1006,'');
+    await settle();await h.time.advance(60000);await settle();
+    assert.equal(h.server.calls.length,1);
+    const [retry]=h.server.calls;
+    assert.deepEqual([retry.frame.stream,retry.frame.p,retry.frame.arg],[sent.frame.stream,0n,bytes(19)]);
+    const failure=refused('NoEntry');
+    h.server.answer(retry.socket,retry.frame.stream,retry.frame.p,failure);
+    await settle();
+    assert.deepEqual(units.map(f=>[f.intent,f.outcome]),[[first.intent,failure]]);
+    const [record]=Object.values(disk.raw.queue);
+    assert.deepEqual(record.retained.outcome,failure);assert.equal(record.delivery,undefined);
+    assert.equal(disk.raw.streams[name].ordered.settled,0n);
+    await h.client.acknowledge(first.intent);
+    assert.equal(Object.keys(disk.raw.queue).length,0);
+    assert.equal(disk.raw.streams[name].ordered.settled,0n);
+  };
+  tests.ordered_handoff_rechecks_lease=async()=>{
+    const storage=new Memory(), fates=[];
+    const h=await setup(storage,{onPublication:unit=>fates.push(...unit.fates??[])});
+    await ready(h);
+    const call=h.client.call(want,bytes(19),x=>x);
+    await call.stored;await settle();
+    let fenced=false;
+    storage.afterWrite=async state=>{
+      if(fenced||!Object.values(state.queue).some(r=>r.delivery))return;
+      fenced=true;
+      const lock=[...storage.locks].find(([name])=>name.includes('queue'));
+      assert(lock);await lock[1].release();
+    };
+    const [sent]=h.server.calls;
+    h.server.answer(sent.socket,sent.frame.stream,sent.frame.p,returned(19));
+    await settle();
+    assert(fenced);
+    assert.equal(fates.filter(f=>f.intent===call.intent&&f.outcome.tag==='Returned').length,0);
+    const [record]=Object.values(storage.raw.queue);
+    assert.deepEqual(record.delivery.outcome,returned(19));
+  };
+  tests.mixed_live_epoch_barrier=async()=>{
+    for(const outcome of [{tag:'Abandoned'},refused('Deadline')]){
+      const once={...other,recovery:unrecovered}, trace=[];
+      let releaseClaim, u;
+      const h=await setup(undefined,{wants:[want,once],kinds:['transact','transact'],
+        prepare:server=>{
+          server.onLocal=(item,socket)=>{u={item,socket};trace.push('U sent');};
+          server.onClaim=(socket,ready)=>{
+            if(ready.values[1]===1n)server.emit(socket,ready);
+            else {trace.push('fence');releaseClaim=()=>server.emit(socket,ready);}
+          };
+        },onPublication:unit=>{for(const f of unit.fates??[])trace.push(f.outcome.tag);}});
+      await ready(h);
+      const [a,b,z]=[want,once,want].map((w,i)=>h.client.call(w,bytes(i),x=>x));
+      await Promise.all([a.stored,b.stored,z.stored]);await settle();
+      const socket=h.server.sockets[0], head=h.server.calls[0].frame;
+      assert.equal(h.server.calls.length,1);assert.equal(u,undefined);
+      h.server.answer(socket,head.stream,0n,returned(0));await a;await settle();
+      assert.deepEqual(trace,['Returned','U sent']);
+      const item=u.item, row={send_id:item.id,handle:item.handle,epoch:item.epoch,position:item.id,result:{tag:'OnceDecided',value:outcome}};
+      h.server.emit(socket,{tag:'Batch',values:[2n,{tag:'Holder'},0n,[],[],[],[row]]});await settle();
+      if(outcome.tag==='Abandoned'){
+        assert.deepEqual(trace,['Returned','U sent','fence']);assert.equal(h.server.calls.length,1);
+        releaseClaim();await settle();
+        assert.deepEqual(await b,{tag:'LocallyUnknown'});
+      }else assert.deepEqual(await b,outcome);
+      assert.equal(h.server.sockets.length,1);assert.equal(h.server.calls.length,2);
+      assert.equal(h.server.calls[1].frame.p,1n);
+      const suffix=h.server.calls[1].frame;
+      h.server.emit(socket,{tag:'Batch',values:[3n,{tag:'Holder'},0n,[],[],[],[{send_id:h.server.calls[1].send_id,
+        handle:suffix.handle,epoch:suffix.epoch,position:1n,result:{tag:'Decided',value:returned(2)}}]]});
+      assert.deepEqual(await z,returned(2));await h.client.close();
+    }
+  };
   tests.lone_call_untimed=async()=>{
     const h=await setup(undefined,{prepare:server=>{
       server.onCall=(item,socket)=>server.answer(socket,item.stream,item.p,returned(item.arg[0]));
@@ -307,7 +601,7 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
     h.server.answer(socket,stream,p,returned(7));
     assert.deepEqual(await answer,returned(7));await settle();
     credit(0,0n);await settle();
-    assert.deepEqual(windows().at(-1).values,[socket.epoch,{calls:0,byte_count:0n,head_bytes:0},2n,4096n]);
+    assert.deepEqual(windows().at(-1).values,[socket.epoch,{calls:0,byte_count:0n,head_bytes:0},2n,4096n,[]]);
     h.server.check();
   };
   tests.serial_refills_share_the_advertised_window=async()=>{
@@ -359,7 +653,7 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
     // One serial call per Call frame. The first call advertises one outstanding
     // item; each same-turn replacement needs the same share until the last reply.
     const calls=h.server.sent.filter(frame=>frame.tag==='Call');
-    assert.deepEqual(calls.map(frame=>frame.values[0].map(item=>item.arg[0])),[[1],[2],[3],[4],[5],[6],[7],[8]]);
+    assert.deepEqual(calls.map(frame=>frame.values[0].map(start=>start.values[1].arg[0])),[[1],[2],[3],[4],[5],[6],[7],[8]]);
     assert.deepEqual(h.server.sent.filter(frame=>frame.tag==='Window').map(frame=>frame.values[1].calls),[1,0]);
     h.server.check();
   };
@@ -370,7 +664,7 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
     const inputs=[1,2,3,4,5,6,7,8];
     const answers=inputs.map(n=>h.client.call(compute,bytes(n),x=>x));
     await settle();
-    const sent=()=>h.server.sent.filter(frame=>frame.tag==='Call').map(frame=>frame.values[0].map(item=>item.arg[0]));
+    const sent=()=>h.server.sent.filter(frame=>frame.tag==='Call').map(frame=>frame.values[0].map(start=>start.values[1].arg[0]));
     assert.deepEqual(sent(),[[1,2]]);
     h.server.pauseCredit=true;
     const socket=h.server.sockets[0];
@@ -415,10 +709,11 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
   };
   // Bug: the client sizes an item differently from Runner's charge (the encoded Call less its
   // 12-byte header), so it sends over its grant and earns 1008, or strands a grant that fits.
-  // Oracle: RUNNER-SPEC 3.1 and frame-vectors.json. With a 2-byte argument call_streamid is
-  // 54 bytes and call_local is 38, so the charges are 42 and 26.
+  // The numbered and once Starts each carry 52 metadata bytes, an 18-byte entry
+  // key and a two-byte argument. The 12-byte Call envelope is outside the grant.
   tests.credit_exact_item_bytes=async()=>{
-    for(const [entry,charge] of [[want,42],[{...want,recovery:unrecovered},26]]){
+    const charge=72;
+    for(const entry of [want,{...want,recovery:unrecovered}]){
       const h=await setup(new Memory(),{wants:[entry]});
       await ready(h);
       const socket=h.server.sockets[0];
@@ -446,14 +741,19 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
     }});
     await ready(h);
     const before=await storage.read();
-    assert.deepEqual(await h.client.call(localWant,bytes(7),x=>x),{tag:'LocallyUnknown'});
+    const answer=h.client.call(localWant,bytes(7),x=>x);await settle();
     await h.time.advance(1000);
+    assert.deepEqual(await answer,{tag:'LocallyUnknown'});
     assert.equal(items.length,1);
     // The stored intent is retained with its outcome. Nothing else in storage moved.
     const after=await storage.read();
     assert.deepEqual(Object.values(after.queue).map(({sent,retained,args})=>({sent,retained,args})),
       [{sent:true,retained:{outcome:{tag:'LocallyUnknown'}},args:bytes(7)}]);
-    assert.deepEqual({...after,queue:{}},before);
+    const [owner]=savedQueues(after);
+    assert.equal(owner.ordered.allocated,undefined);
+    assert.equal(owner.ordered.settled,undefined);
+    assert.equal(owner.ordered.epoch,2n);
+    for(const name of before.directory) assert.deepEqual(after.streams[name],before.streams[name]);
     await h.client.close();
     const reopened=await setup(storage,{wants:[localWant],prepare:server=>{
       server.onLocal=item=>items.push(item);
@@ -466,7 +766,7 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
     const h=await setup();await ready(h);
     const arg=new Uint8Array(262144);
     for(let i=0;i<2;i++)
-      await assert.rejects(h.client.call(want,arg,x=>x),{code:'WindowRefused',head:262184,max:262132});
+      await assert.rejects(h.client.call(want,arg,x=>x),{code:'WindowRefused',head:262234,max:262132});
     assert.equal(h.server.calls.length,0);
     assert.equal(h.client.state,'Ready');
   };
@@ -525,36 +825,34 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
     assert.equal(posts,1);assert.equal(effects,1);
   };
   tests.copied_storage_never_remints=async()=>{
-    // Rows 0 and 6a need this installation as minter. A request committed
-    // durably but never sent (crash after commit), reopened by its own
-    // installation past half the retention, rotates to a fresh id. The same
-    // bytes restored into another installation (export/restart) are touched
-    // with no minter: they send the original id, and HistoryUnavailable
-    // retires the stream instead of reminting (B2).
-    const late=birth+retention*3n/4n;
-    const lateWelcome=onCall=>server=>{
-      const emit=server.emit.bind(server);
-      server.emit=(s,f)=>{if(f.tag==='Welcome')f.values[8]=late;return emit(s,f);};
-      server.onCall=onCall(server);
+    // A cut after numbering but before send leaves an ambiguous position in both copies.
+    const source=await setup();await ready(source);
+    source.storage.afterWrite=state=>{
+      if(Object.values(state.queue).some(r=>r.position===0n))throw new Error('cut before send');
     };
-    const h=await setup(new Memory(),{prepare:server=>{server.onCall=()=>{};}});await ready(h);
-    h.storage.afterWrite=state=>{if(savedStream(state).pending?.inflight===false)throw new Error('crash after durable commit');};
-    const x=h.client.call(want,bytes(21),x=>x);void x.catch(()=>{});await settle();
-    assert.equal(h.server.calls.length,0);
-    const original=savedStream(h.storage.raw).id;
-    const copy=new Memory();copy.raw=structuredClone(h.storage.raw);copy.raw.installation=3n;
-    h.storage.afterWrite=undefined;await h.client.close();await settle();
-    const own=await setup(h.storage,{prepare:lateWelcome(server=>(f,s)=>server.answer(s,f.stream,f.p,returned(21)))});
-    await ready(own);await settle();
-    assert.notDeepEqual(own.server.calls[0].frame.stream,original);
-    assert.equal(own.server.calls[0].frame.stream.t,late);
-    await own.client.close();await settle();
-    const restored=await setup(copy,{prepare:lateWelcome(server=>(f,s)=>server.answer(s,f.stream,f.p,refused('HistoryUnavailable')))});
-    await ready(restored);await settle();await restored.time.advance(1000);
-    assert.equal(restored.server.calls.length,1);
-    assert.deepEqual(restored.server.calls[0].frame.stream,original);
-    // Retiring ends that stream's call alone; the client stays Ready.
-    assert.equal(restored.client.state,'Ready');assert(savedStream(restored.storage.raw).retired);
+    const pending=source.client.call(want,bytes(21),x=>x);void pending.catch(()=>{});
+    await settle();assert.equal(source.server.calls.length,0);
+    const original=savedQueues(source.storage.raw)[0].id;
+    const copy=new Memory();copy.raw=structuredClone(source.storage.raw);copy.raw.installation=3n;
+    source.storage.afterWrite=undefined;await source.client.close();
+    for(const storage of [source.storage,copy]){
+      const claims=[],fates=[];
+      const h=await setup(storage,{onPublication:unit=>fates.push(...unit.fates??[]),prepare:server=>{
+        const emit=server.emit.bind(server);
+        server.emit=(socket,frame)=>{
+          if(frame.tag==='Welcome')frame.values[8]=birth+retention*3n/4n;
+          return emit(socket,frame);
+        };
+        server.onClaim=(socket,frame)=>{
+          claims.push(frame.values[0]);frame.values[2]={tag:'HistoryMissing'};server.emit(socket,frame);
+        };
+      }});
+      await ready(h);await settle();await h.time.advance(1000);
+      assert.deepEqual(claims,[original]);assert.equal(h.server.calls.length,0);
+      assert.deepEqual(fates.filter(f=>f.intent===pending.intent).map(f=>f.outcome),[{tag:'LocallyUnknown'}]);
+      assert(storage.raw.streams[streamKey(original)].retired);assert.equal(h.client.state,'Ready');
+      await h.client.close();
+    }
   };
   async function subscribed(decode) {
     const h=await setup();await ready(h);
@@ -571,8 +869,12 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
   tests.lost_stream_fences_generation=async()=>{
     const h=await setup();await ready(h);
     const answer=h.client.call(want,bytes(7),x=>x);await settle();
-    assert.deepEqual(h.server.calls[0].frame,call(savedStream(h.storage.raw).id,0n,7));
-    delete h.storage.raw.streams[h.storage.raw.directory[0]];
+    const sent=h.server.calls[0].frame, name=streamKey(sent.stream);
+    const bound=h.storage.raw.streams[name];
+    assert.deepEqual(bound.id,sent.stream);
+    assert.deepEqual([bound.ordered.epoch,bound.ordered.allocated,sent.p,sent.slot,sent.arg],[sent.epoch,0n,0n,0,bytes(7)]);
+    assert(h.storage.raw.directory.includes(name));
+    delete h.storage.raw.streams[name];
     const fresh=await setup(h.storage);await ready(fresh);
     assert.notEqual(fresh.client.generation,h.client.generation);
     assert.equal(fresh.server.calls.length,0,'lost bytes must not replay under the new principal');
@@ -582,49 +884,64 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
   };
   tests.refused_p_reused=async()=>{
     const h=await setup();await ready(h);
-    let a=h.client.call(want,bytes(7),x=>x);await settle();
-    h.server.answer(h.server.sockets[0],0,0n,{tag:'Refused',value:{tag:'Malformed',value:{kind:1,at:0n}}});await settle();
-    assert.equal((await a).tag,'Refused');assert.equal(savedStream(h.storage.raw).next,0n,'refused_p_reused: a refusal leaves the position available');
-    a=h.client.call(want,bytes(8),x=>x);await settle();
-    assert.deepEqual(h.server.calls[1].frame,call(savedStream(h.storage.raw).id,0n,8));
-    h.server.answer(h.server.sockets[0],0,0n,returned(8));await settle();await a;
-    assert.equal(savedStream(h.storage.raw).next,1n);
-    a=h.client.call(want,bytes(9),x=>x);await settle();assert.deepEqual(h.server.calls[2].frame,call(savedStream(h.storage.raw).id,1n,9));
-    h.server.answer(h.server.sockets[0],0,1n,returned(9));await settle();await a;h.server.check();
+    const malformed={tag:'Refused',value:{tag:'Malformed',value:{kind:1,at:0n}}};
+    const first=h.client.call(want,bytes(7),x=>x);await settle();
+    const [sent]=h.server.calls;
+    h.server.answer(sent.socket,sent.frame.stream,0n,malformed);
+    assert.deepEqual(await first,malformed);
+    for(const n of [8,9]){
+      const answer=h.client.call(want,bytes(n),x=>x);await settle();
+      const p=BigInt(n-7),{frame,socket}=h.server.calls.at(-1);
+      assert.deepEqual(callFields(frame),call(sent.frame.stream,p,n));
+      h.server.answer(socket,frame.stream,p,returned(n));await answer;await settle();
+      assert.equal(savedQueues(h.storage.raw)[0].ordered.settled,p);
+    }
+    h.server.check();
   };
   tests.commit_before_send=async()=>{
     for(const cut of ['commit','send','outcome']) {
-      const store=new Ledger();
+      const ledger=new Ledger();
       const h=await setup(undefined,{prepare:server=>{server.onCall=(f,s)=>{
-        const outcome=store.attempt(s.principal,f);
-        if(cut==='outcome')server.answer(s,0,0n,outcome);
+        const outcome=ledger.attempt(s.principal,f);
+        if(cut==='outcome')server.answer(s,f.stream,f.p,outcome);
       };}});await ready(h);
-      if(cut==='commit')h.storage.afterWrite=state=>{if(savedStream(state).pending?.inflight===false)throw new Error('crash after durable commit');};
-      if(cut==='outcome')h.storage.beforeWrite=state=>{if(savedStream(state).next===1n)throw new Error('crash before reply settlement');};
+      if(cut==='commit')h.storage.afterWrite=state=>{
+        if(Object.values(state.queue).some(row=>row.position!==undefined))throw new Error('cut after position allocation');
+      };
+      if(cut==='outcome')h.storage.beforeWrite=state=>{
+        if(Object.values(state.queue).some(row=>row.delivery))throw new Error('cut before reply settlement');
+      };
       const answer=h.client.call(want,bytes(7),x=>x);void answer.catch(()=>{});await settle();
-      assert.equal(savedStream(h.storage.raw).pending.p,0n);
-      assert.deepEqual(savedStream(h.storage.raw).pending.args,bytes(7));
-      if(cut==='commit')assert.equal(h.server.calls.length,0);else assert.equal(h.server.calls.length,1);
-      h.storage.afterWrite=undefined;h.storage.beforeWrite=undefined;await h.client.close();await settle();
-      const recovered=await setup(h.storage,{wants:[other,want],kinds:['transact','transact'],prepare:server=>{server.onCall=(f,s)=>server.answer(s,0,0n,store.attempt(s.principal,f));}});
-      await ready(recovered);
-      assert.deepEqual(recovered.server.calls[0].frame,call(savedStream(h.storage.raw).id,0n,7,1));
-      assert.equal(store.effects,1);assert.equal(savedStream(h.storage.raw).next,1n);
-      assert.equal(savedStream(h.storage.raw).pending,undefined);
+      const [row]=Object.values(h.storage.raw.queue),[bound]=savedQueues(h.storage.raw);
+      assert.equal(bound.ordered.allocated,0n);
+      assert.equal(row.position,0n);assert.deepEqual(row.args,bytes(7));
+      assert.equal(h.server.calls.length,cut==='commit'?0:1);
+      h.storage.afterWrite=h.storage.beforeWrite=undefined;await h.client.close();await settle();
+      const recovered=await setup(h.storage,{wants:[other,want],kinds:['transact','transact'],prepare:server=>{
+        server.onCall=(f,s)=>server.answer(s,f.stream,f.p,ledger.attempt(s.principal,f));
+      }});
+      await ready(recovered);await settle();
+      assert.deepEqual(callFields(recovered.server.calls[0].frame),call(bound.id,0n,7,1));
+      assert.equal(ledger.effects,1);assert.equal(savedQueues(h.storage.raw)[0].ordered.settled,0n);
+      assert.deepEqual(h.storage.raw.queue,{});
       assert.deepEqual(recovered.events,[returned(7)]);h.server.check();recovered.server.check();
       await recovered.client.close();
     }
     const h=await setup();await ready(h);
     h.storage.afterWrite=state=>{
-      if(Object.values(state.streams).some(record=>record.pending?.inflight))
+      if(Object.values(state.queue).some(record=>record.position!==undefined))
         throw new Error('crash after the grouped attempt commit');
     };
     for(const n of [7,8,9])void h.client.call(want,bytes(n),x=>x,{queue:'q'+n}).catch(()=>{});
     await settle();
     assert.equal(h.server.calls.length,0,'commit_before_send: a failed attempt write must prevent the Call');
-    const saved=h.storage.raw.directory.map(key=>h.storage.raw.streams[key]);
-    assert.equal(saved.length,3);
-    assert(saved.every(record=>record.pending?.inflight));
+    const saved=savedQueues(h.storage.raw), intents=Object.values(h.storage.raw.queue);
+    assert.equal(saved.length,3);assert.equal(intents.length,3);
+    const expected=saved.map(record=>{
+      const item=intents.find(row=>row.queue===record.ordered.token);
+      assert.equal(record.ordered.allocated,0n);assert.equal(item.position,0n);
+      return call(record.id,item.position,item.args[0]);
+    });
     h.storage.afterWrite=undefined;
     await h.client.close();
 
@@ -633,8 +950,7 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
       server.answer(s,f.stream,f.p,store.attempt(s.principal,f));
     };}});
     await ready(recovered);await settle();
-    assert.deepEqual(recovered.server.calls.map(({frame})=>frame),
-      saved.map(({id,pending})=>call(id,pending.p,pending.args[0],pending.slot)));
+    assert.deepEqual(recovered.server.calls.map(({frame})=>callFields(frame)),expected);
     assert.equal(store.effects,3);
     assert.deepEqual(recovered.events,[7,8,9].map(returned));
     recovered.server.check();
@@ -702,12 +1018,14 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
     const b=await setup(h.storage);await ready(b);assert.notEqual(h.storage.raw.directory[0],h.storage.raw.directory[1]);
     const a=h.client.call(want,bytes(7),x=>x);await settle();
     await h.client.close();await a;await settle();
-    const c=await setup(h.storage);await ready(c);assert.equal(h.storage.raw.directory.length,2);
+    const recoveredId=savedQueues(h.storage.raw)[0].id;
+    const c=await setup(h.storage);await ready(c);
     const next=c.client.call(want,bytes(8),x=>x);await settle();
-    assert.deepEqual(savedStream(h.storage.raw).pending.args,bytes(7));
-    // The recovered call resends under its key; the new call goes alongside it on a third stream.
-    const recoveredId=savedStream(h.storage.raw).id,newId=savedStream(h.storage.raw,2).id;
-    assert.deepEqual(c.server.calls.map(x=>x.frame),[call(recoveredId,0n,7),call(newId,0n,8)]);
+    const [old, fresh]=c.server.calls.map(x=>x.frame);
+    assert.deepEqual(old.stream,recoveredId);assert.notDeepEqual(fresh.stream,recoveredId);
+    const newId=fresh.stream;
+    assert.deepEqual(c.server.calls.map(x=>callFields(x.frame)),[call(recoveredId,0n,7),call(newId,0n,8)]);
+    assert.equal(b.server.calls.length,0);
     c.server.answer(c.server.sockets[0],newId,0n,returned(8));c.server.answer(c.server.sockets[0],recoveredId,0n,returned(7));await settle();
     assert.deepEqual(await next,returned(8));assert.deepEqual(c.events,[returned(7)]);c.server.check();
   };
@@ -727,7 +1045,8 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
     await h.time.advance(30);
     h.server.answer(h.server.sockets[0],h.server.calls[1].frame.stream,0n,returned(80));await settle();
     assert.deepEqual(await b,returned(80));
-    assert.deepEqual(sent(),[[ka,0n,7],[kb,0n,8],[kb,1n,9]]);
+    const kc=sent()[2][0];assert(kc!==ka&&kc!==kb);
+    assert.deepEqual(sent(),[[ka,0n,7],[kb,0n,8],[kc,0n,9]]);
     const snapshot=rows=>rows.map(row=>[row.arguments[0], row.phase.tag]);
     assert.deepEqual(snapshot(before),[[7,'Sent'],[8,'Sent'],[9,'Queued']]);
     assert.deepEqual(snapshot(h.client.pending('arguments')),[[7,'Sent'],[9,'Sent']]);
@@ -769,7 +1088,7 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
       h.storage.beforeWrite=async state=>{
         writes.push(calls.filter(({stream,p})=>{
           const record=state.streams[streamKey(stream)];
-          return record.next===p+1n && record.pending===undefined;
+          return record.ordered?.settled===p;
         }).length);
         await gate;
       };
@@ -778,7 +1097,7 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
       h.server.pauseCredit=true;
       try {
         for(const [i,{stream,p}] of calls.entries())
-          h.server.emit(socket,batch(BigInt(i+1),[],[{stream,p,outcome:returned(i+7)}]));
+          h.server.answer(socket,stream,p,returned(i+7),'Batch',BigInt(i+1));
         await settle();
         assert.deepEqual(delivered,[]);
         assert.deepEqual(versions,[]);
@@ -789,7 +1108,7 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
       await settle();
       assert.deepEqual(delivered,expected);
       assert.deepEqual(versions,observe ? [1n,2n,3n] : [],'adjacent_replies_share_a_durable_completion: each frame keeps its delivery version');
-      assert.deepEqual(writes,[3]);
+      assert.deepEqual(writes,[3,3,3,3],'one settlement and one host receipt per unit');
       assert.deepEqual(fates,observe ? [1n,2n,3n] : [],'adjacent_replies_share_a_durable_completion: each Fate keeps its delivery version');
       h.server.check();await h.client.close();
     }
@@ -829,15 +1148,15 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
     const stop=new AbortController(),c=h.client.call(want,bytes(9),x=>x,{queue:'c',signal:stop.signal});
     await settle();
     const [ia,ib,ic]=h.server.calls.map(({frame})=>frame.stream);
-    assert.deepEqual(h.server.calls.map(({frame})=>frame),[call(ia,0n,7,0,1500),call(ib,0n,8,0,1000),call(ic,0n,9,0,1500)]);
+    assert.deepEqual(h.server.calls.map(({frame})=>callFields(frame)),[call(ia,0n,7,0,1500),call(ib,0n,8,0,1000),call(ic,0n,9,0,1500)]);
     // No reply has arrived. Execution is possible and the stored lane still owes an answer.
     let local;
     b.then(outcome=>{local=outcome;});
     await h.time.advance(1000);
     assert.deepEqual(local,{tag:'LocallyUnknown'});
-    assert(h.storage.raw.streams[streamKey(ib)].pending);
+    assert.equal(Object.values(h.storage.raw.queue).find(r=>r.intent===b.intent).position,0n);
     h.server.answer(h.server.sockets[0],ib,0n,returned(8));await settle();
-    const stored=h.storage.raw.streams[streamKey(ib)];assert.equal(stored.pending,undefined);assert.equal(stored.next,1n);
+    const stored=h.storage.raw.streams[streamKey(ib)];assert.equal(stored.ordered.settled,0n);assert(!Object.values(h.storage.raw.queue).some(r=>r.intent===b.intent));
     // Cancelling c ends c's caller only; its lane still learns the answer and reports it as recovered.
     stop.abort(new Error('cancelled'));
     await assert.rejects(c,/cancelled/);
@@ -845,20 +1164,22 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
     assert.deepEqual(await a,returned(7));assert.deepEqual(h.events,[returned(8),returned(9)]);
     const early=h.client.call(want,bytes(10),x=>x,{deadlineMs:1});await settle();
     const sent=h.server.calls.at(-1).frame;
-    h.server.answer(h.server.sockets[0],sent.stream,sent.p,refused('Deadline'));await settle();
+    // A post-dispatch deadline detaches the waiter. The position is still owed until a decision.
     await h.time.advance(1);
-    assert.deepEqual(await early,refused('Deadline'));
-    assert.equal(h.storage.raw.streams[streamKey(sent.stream)].next,sent.p);
-    await h.time.advance(60000);assert.equal(h.server.calls.length,4);h.server.check();
+    assert.deepEqual(await early,{tag:'LocallyUnknown'});
+    assert.equal(Object.values(h.storage.raw.queue).find(r=>r.intent===early.intent).position,sent.p);
+    h.server.answer(h.server.sockets[0],sent.stream,sent.p,returned(10));await settle();
+    assert.equal(h.storage.raw.streams[streamKey(sent.stream)].ordered.settled,sent.p);
+    assert.deepEqual(h.events,[returned(8),returned(9),returned(10)]);h.server.check();
   };
   tests.delaying_socket_keeps_reply_order_and_deadlines=async()=>{
     const {delayingSocketForTest}=await import(pathToFileURL(join(runtime.dir,'testing.js')).href);
     const time=new Time();
     let socket;
     const h=await setup(undefined,{clock:time,socket:(...args)=>socket(...args),prepare:server=>{
-      socket=delayingSocketForTest({createSocket:server.socket,clock:time,sendMs:5,receiveMs:data=>{
+      socket=delayingSocketForTest({createSocket:server.socket,clock:time,sendMs:data=>codec.decode(new Uint8Array(data)).tag==='QueueResume'?0:5,receiveMs:data=>{
         const frame=codec.decode(new Uint8Array(data));
-        return frame.tag==='Batch' && frame.values[4][0].outcome.value[0]!==8 ? 50 : 0;
+        return frame.tag==='Batch' && frame.values[6][0].result.value.value[0]!==8 ? 50 : 0;
       }});
     }});
     assert.deepEqual(h.server.sent,[],'the socket holds the outbound Hello');
@@ -874,21 +1195,21 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
     assert.deepEqual(sent.map(({arg})=>arg[0]),[7,8,9]);
     h.server.pauseCredit=true;
     for(const [index,{stream,p,arg}] of sent.entries())
-      h.server.emit(h.server.sockets[0],batch(BigInt(index+1),[],[{stream,p,outcome:returned(arg[0])}]));
+      h.server.answer(h.server.sockets[0],stream,p,returned(arg[0]),'Batch',BigInt(index+1));
     await settle();
     assert.deepEqual(resolved,[],'the second reply cannot overtake the held first reply');
     await time.advance(10);
     const deadline=[9,{tag:'LocallyUnknown'}];
     assert.deepEqual(resolved,[deadline],'the call deadline fires while its reply is held');
     const late=()=>h.storage.raw.streams[streamKey(sent[2].stream)];
-    assert(late().pending);
+    assert.equal(late().ordered.allocated,sent[2].p);assert.equal(late().ordered.settled,undefined);
     await time.advance(39);
     assert.deepEqual(resolved,[deadline]);
     await time.advance(1);
     assert.deepEqual(resolved,[deadline,[7,returned(7)],[8,returned(8)]]);
     await Promise.all(calls);
     assert.deepEqual(h.events,[returned(9)]);
-    assert.equal(late().next,sent[2].p+1n);
+    assert.equal(late().ordered.settled,sent[2].p);
     h.server.check();
   };
   tests.reconnect_replays_every_lane_once=async()=>{
@@ -898,7 +1219,7 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
     h.server.close(h.server.sockets[0],1001);await settle();await h.time.advance(50);await settle();
     const replayed=h.server.calls.slice(3);
     assert(replayed.every(({socket})=>socket===h.server.sockets[1]));
-    assert.deepEqual(replayed.map(({frame})=>frame).sort((x,y)=>x.arg[0]-y.arg[0]),before,'each key once, same stream and position');
+    assert.deepEqual(replayed.map(({frame})=>callFields(frame)).sort((x,y)=>x.arg[0]-y.arg[0]),before.map(callFields),'each key once, same stream and position');
     for(const {frame:{stream,p,arg}} of replayed.reverse())h.server.answer(h.server.sockets[1],stream,p,returned(arg[0]+10));
     await settle();
     assert.deepEqual(await Promise.all(calls),[returned(17),returned(18),returned(19)]);
@@ -929,7 +1250,7 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
     }
     const a=h.client.call(want,bytes(7),x=>x);await settle();
     h.server.close(h.server.sockets.at(-1),1008);await settle();h.client.reconnect();await settle();
-    assert.deepEqual(h.server.calls.at(-1).frame,call(savedStream(h.storage.raw).id,0n,7));
+    assert.deepEqual(callFields(h.server.calls.at(-1).frame),call(savedQueues(h.storage.raw)[0].id,0n,7));
     h.server.answer(h.server.sockets.at(-1),0,0n,returned(7));await settle();await a;
     h.server.check();
   };
@@ -943,12 +1264,16 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
     h.server.emit(latest,{tag:'Placed',value:{tag:'Ready',value:1}});
     await ready(h);
     const gone={tag:'Failed',value:{tag:'Gone'}};
+    await settle();
+    const replay=h.server.calls[1];
+    assert.deepEqual(callFields(replay.frame),callFields(h.server.calls[0].frame));
+    h.server.answer(latest,replay.frame.stream,replay.frame.p,gone);
     assert.deepEqual(await pending,gone);
     assert.deepEqual(await h.client.call(want,bytes(8),x=>x),gone);
-    assert.equal(h.server.calls.length,1,'the gone entry must send neither pending nor fresh calls');
+    assert.equal(h.server.calls.length,2,'only the numbered request replays');
     const live=h.client.call(other,bytes(9),x=>x);await settle();
-    assert.equal(h.server.calls.length,2);
-    const {socket,frame:{stream,p,slot,arg}}=h.server.calls[1];
+    assert.equal(h.server.calls.length,3);
+    const {socket,frame:{stream,p,slot,arg}}=h.server.calls[2];
     assert.equal(socket,latest);assert.equal(slot,1);assert.deepEqual(arg,bytes(9));
     h.server.answer(latest,stream,p,returned(9));
     assert.deepEqual(await live,returned(9));h.server.check();
@@ -1249,7 +1574,7 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
     const changes=[];observeSubscription(h.client,want,bytes(1),(_,change)=>changes.push(change));await settle();
     h.server.emit(h.server.sockets[0],batch(1n,[complete(0,[row(0,1,1)])]));await settle();
     const answer=h.client.call(want,bytes(7),x=>x);await settle();
-    assert.deepEqual(h.server.calls[0].frame,call(savedStream(h.storage.raw).id,0n,7));
+    assert.deepEqual(callFields(h.server.calls[0].frame),call(savedQueues(h.storage.raw)[0].id,0n,7));
     const seen=changes.length;
     h.server.close(h.server.sockets[0],4401);
     assert(changes.length>seen,'the public image clears when the expiry is observed');
@@ -1260,8 +1585,8 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
     assert.deepEqual(h.server.sockets[1].token,fresh);
     assert.deepEqual(h.server.sent.filter(f=>f.tag==='Hello')[1].values[2],
       {tag:'Some',value:{store:{hi:0n,lo:0n},branch:0,version:1n}});
-    assert.deepEqual(h.server.calls[1].frame,call(savedStream(h.storage.raw).id,0n,7));
-    h.server.answer(h.server.sockets[1],savedStream(h.storage.raw).id,0n,returned(7));await settle();
+    assert.deepEqual(callFields(h.server.calls[1].frame),call(savedQueues(h.storage.raw)[0].id,0n,7));
+    h.server.answer(h.server.sockets[1],savedQueues(h.storage.raw)[0].id,0n,returned(7));await settle();
     assert.deepEqual(await answer,returned(7));assert.equal(h.client.state,'Ready');h.server.check();
   };
   // An offline client whose ticket lapsed sees the expiry as 1008 before Welcome and recovers the same way.
@@ -1274,8 +1599,8 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
     await h.time.advance(50);await c.give(1,credential);
     assert.equal(h.client.state,'CredentialNeeded');assert.equal(h.server.calls.length,1);
     await c.give(2,fresh);await settle();
-    assert.deepEqual(h.server.calls[1].frame,call(savedStream(h.storage.raw).id,0n,7));
-    h.server.answer(h.server.sockets.at(-1),savedStream(h.storage.raw).id,0n,returned(7));await settle();
+    assert.deepEqual(callFields(h.server.calls[1].frame),call(savedQueues(h.storage.raw)[0].id,0n,7));
+    h.server.answer(h.server.sockets.at(-1),savedQueues(h.storage.raw)[0].id,0n,returned(7));await settle();
     assert.deepEqual(await answer,returned(7));h.server.check();
   };
   tests.http_refusal_tracks_hello_bytes=async()=>{
@@ -1369,7 +1694,7 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
     assert.deepEqual(h.server.sent,[],'the old socket must not send Hello when its lock arrives');
     assert.equal(h.client.state,'Backoff');
     h.client.reconnect();await settle();
-    const welcome={tag:'Welcome',values:[caller,2n,{calls:0n,byte_count:0n,share_calls:0,share_bytes:0n},262144,262144n,bytes(3),'test',1024n,birth,retention, {hi:0n, lo:0n}, 0]};
+    const welcome={tag:'Welcome',values:[caller,2n,{calls:0n,byte_count:0n,share_calls:0,share_bytes:0n},262144,262144n,bytes(3),'test',1024n,birth,retention, {hi:0n, lo:0n}, 0, {item_bytes:262132,positions:64,retained_bytes:262144n}]};
     const placed={tag:'Placed',value:{tag:'Ready',value:0}};
     const before=structuredClone(h.storage.raw);
     late({data:codec.encode(welcome)});late({data:codec.encode(placed)});await settle();
@@ -1418,7 +1743,7 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
     previous.onmessage({data:codec.encode(batch(5n,[],[{stream:id,p,outcome:returned(99)}]))});
     await settle();
     assert.deepEqual(batches,[]);
-    assert.equal(savedStream(h.storage.raw).pending.p,p);
+    assert.equal(Object.values(h.storage.raw.queue).find(r=>r.intent===ws.intent).position,p);
     h.server.answer(h.server.sockets[2],id,p,returned(3));
     assert.deepEqual(await ws,returned(3));
   };
@@ -1431,34 +1756,56 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
   tests.history_unavailable_retires=async()=>{
     const h=await setup();await ready(h);
     let a=h.client.call(want,bytes(7),x=>x);await settle();h.server.answer(h.server.sockets[0],0,0n,returned(7));await settle();await a;
-    h.server.answer(h.server.sockets[0],0,0n,refused('HistoryUnavailable'));await settle();
-    assert.equal(h.client.state,'Ready');assert.equal(savedStream(h.storage.raw).retired,false);
+    const old=h.server.calls[0].frame.stream;
+    assert.equal(h.client.state,'Ready');assert.equal(h.storage.raw.streams[streamKey(old)].retired,false);
     a=h.client.call(want,bytes(8),x=>x);await settle();
+    assert.deepEqual(callFields(h.server.calls[1].frame),call(old,1n,8));
+    h.server.onClaim=(s,f)=>{
+      if(streamKey(f.values[0])===streamKey(old))f.values[2]={tag:'HistoryMissing'};
+      h.server.emit(s,f);
+    };
     h.server.close(h.server.sockets[0],1001);await settle();await h.time.advance(50);
-    h.server.answer(h.server.sockets[1],0,1n,refused('HistoryUnavailable'),'Reset');await settle();
-    assert.equal(h.client.state,'Ready');assert(savedStream(h.storage.raw).retired,'history_unavailable_retires: a used position cannot be reassigned');assert.deepEqual(await a,{tag:'LocallyUnknown'});
-    // The retired stream's lane is gone; the next call starts a fresh stream at position 0.
+    assert.deepEqual(await a,{tag:'LocallyUnknown'});assert.equal(h.client.state,'Ready');
+    assert(h.storage.raw.streams[streamKey(old)].retired);
     const c=h.client.call(want,bytes(9),x=>x);await settle();
-    assert.deepEqual(h.server.calls[3].frame,call(savedStream(h.storage.raw,1).id,0n,9));
-    h.server.answer(h.server.sockets[1],0,0n,returned(9));assert.deepEqual(await c,returned(9));
-    const b=await setup(h.storage);await ready(b);assert.notEqual(h.storage.raw.directory[0],h.storage.raw.directory[1]);assert.equal(b.server.calls.length,0);
-    assert.equal(h.server.calls.length,4);h.server.check();
+    const fresh=h.server.calls[2].frame.stream;
+    assert.notDeepEqual(fresh,old);assert.deepEqual(callFields(h.server.calls[2].frame),call(fresh,0n,9));
+    h.server.answer(h.server.sockets[1],fresh,0n,returned(9));assert.deepEqual(await c,returned(9));
+    const b=await setup(h.storage);await ready(b);assert.equal(b.server.calls.length,0);
+    assert.equal(h.server.calls.length,3);h.server.check();
   };
   tests.request_mismatch_fences=async()=>{
     const store=new Ledger(),storage=new Memory();
-    const configure=server=>{server.onCall=(f,s)=>server.answer(s,0,0n,store.attempt(s.principal,f));};
-    const h=await setup(storage,{prepare:configure});await ready(h);
-    const a=h.client.call(want,bytes(7),x=>x);await settle();await a;
-    // Deliberately violate lease exclusivity and restore a stale local stream
-    // record to exercise AH1 against the first writer's real committed digest.
-    const locked=storage.lock.bind(storage);
-    storage.lock=async(name,wait)=>name.startsWith('stream-')?{lost:new Promise(()=>{}),release:async()=>{}}:locked(name,wait);
-    savedStream(storage.raw).next=0n;
-    const b=await setup(storage,{prepare:configure});await ready(b);assert.equal(storage.raw.directory.length,1);
-    const rejected=b.client.call(want,bytes(8),x=>x);await settle();
+    const h=await setup(storage);
+    await ready(h);
+    let committed;
+    h.server.onCall=(frame,socket)=>{committed=store.attempt(socket.principal,frame);};
+    const a=h.client.call(want,bytes(7),x=>x);await a.stored;await settle();
+    assert.deepEqual(committed,returned(7));
+    const directory=[...storage.raw.directory];
+    await h.client.close();assert.deepEqual(await a,{tag:'LocallyUnknown'});
+    // Keep the bound epoch and position, but replace the persisted bytes before adoption.
+    const [intent]=Object.values(storage.raw.queue);
+    assert.equal(intent.position,0n);
+    intent.args=bytes(8);
+    const rejected=Promise.withResolvers();
+    const b=await setup(storage,{onPublication:unit=>{
+      for(const fate of unit.fates??[])if(fate.intent===a.intent)rejected.resolve(fate.outcome);
+    },prepare:server=>{
+      server.onCall=(frame,socket)=>{
+        const outcome=store.attempt(socket.principal,frame);
+        assert.deepEqual(outcome,refused('RequestMismatch'));
+        const [{send_id}]=server.calls;
+        server.emit(socket,{tag:'Batch',values:[1n,{tag:'Holder'},0n,[],[],[],[{
+          handle:frame.handle,epoch:frame.epoch,position:frame.p,send_id,result:{tag:'RetryNumbered',value:outcome},
+        }]]});
+      };
+    }});
+    assert(directory.length>0);
+    await settle();
     await b.time.advance(100);assert.equal(b.server.calls.length,1,'mismatched bytes must never be resent');
     assert.equal(b.client.state,'Fenced');
-    assert.deepEqual(await rejected,refused('RequestMismatch'));assert.equal(store.effects,1);assert.notEqual(storage.raw.generation,h.client.generation);
+    assert.deepEqual(await rejected.promise,refused('RequestMismatch'));assert.equal(store.effects,1);assert.notEqual(storage.raw.generation,h.client.generation);
     await b.time.advance(120000);assert.equal(b.server.calls.length,1);
     assert.deepEqual(storage.raw.directory,[]);
     const c=await setup(storage);await ready(c);assert.equal(c.server.calls.length,0);b.server.check();h.server.check();
@@ -1469,10 +1816,10 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
     const pending=h.client.call(want,bytes(7),x=>x);await settle();
     h.server.close(h.server.sockets[0],1001);await settle();await h.time.advance(50);
     assert.deepEqual(await pending,{tag:'LocallyUnknown'});
-    assert.notDeepEqual(savedStream(h.storage.raw,1).caller,original);
+    assert(!samePrincipal(h.storage.raw.caller,original));
     assert.equal(h.server.calls.length,1);
     const fresh=h.client.call(want,bytes(8),x=>x);await settle();
-    assert.deepEqual(h.server.calls[1].frame,call(savedStream(h.storage.raw,1).id,0n,8));
+    assert.deepEqual(callFields(h.server.calls[1].frame),call(savedQueues(h.storage.raw).at(-1).id,0n,8));
     h.server.answer(h.server.sockets[1],0,0n,returned(8));await settle();
     assert.deepEqual(await fresh,returned(8));h.server.check();
   };
@@ -1483,7 +1830,7 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
     const h=await setup();await ready(h);
     for(const n of [7,8])void h.client.call(want,bytes(n),x=>x).catch(()=>{});
     await settle();
-    assert.deepEqual(h.server.calls.map(({frame})=>frame.arg[0]),[7]);
+    assert.deepEqual(h.server.calls.map(({frame})=>frame.arg[0]),[7,8]);
     await h.client.close();await settle();
     const stored=structuredClone(h.storage.raw.queue);
     assert.deepEqual(Object.values(stored).map(({args})=>args[0]).sort(),[7,8]);
@@ -1503,30 +1850,38 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
     h.server.placed=false;await h.time.advance(50);
     assert.equal(h.server.calls.length,1,'must wait for every Placed');
     h.server.emit(h.server.sockets[1],{tag:'Placed',value:{tag:'Ready',value:0}});await settle();
-    assert.deepEqual(h.server.calls[1].frame,call(savedStream(h.storage.raw).id,0n,7));
-    assert.deepEqual(h.server.sent.filter(f=>f.tag!=='Window').slice(-2),[{tag:'Call',values:[[call(savedStream(h.storage.raw).id,0n,7)],[]]},{tag:'Subscribe',values:[1,0,bytes(1),{tag:'None'}, {tag:'None'}, {tag:'None'}]}]);
-    h.server.answer(h.server.sockets[1],0,0n,refused('Deadline'));await settle();await h.time.advance(100);
-    assert.deepEqual(h.server.calls[2].frame,call(savedStream(h.storage.raw).id,0n,7));
+    assert.deepEqual(callFields(h.server.calls[1].frame),call(savedQueues(h.storage.raw)[0].id,0n,7));
+    const attempt=h.server.sent.slice(h.server.sent.findLastIndex(f=>f.tag==='Hello'));
+    assert(attempt.findIndex(f=>f.tag==='QueueResume')<attempt.findIndex(f=>f.tag==='Call'));
+    assert.deepEqual(attempt.filter(f=>f.tag==='Subscribe'),[{tag:'Subscribe',values:[1,0,bytes(1),{tag:'None'}, {tag:'None'}, {tag:'None'}]}]);
+    h.server.answer(h.server.sockets[1],0,0n,refused('Deadline'),'Batch',1n,'RetryNumbered');await settle();await h.time.advance(100);
+    assert.deepEqual(callFields(h.server.calls[2].frame),call(savedQueues(h.storage.raw)[0].id,0n,7));
     h.server.answer(h.server.sockets[1],0,0n,returned(7));await settle();await a;h.server.check();
   };
   tests.uncertain_refusal_retires=async()=>{
     const h=await setup();await ready(h);const a=h.client.call(want,bytes(7),x=>x);await settle();
     h.server.close(h.server.sockets[0],1001);await settle();await h.time.advance(50);
     h.server.answer(h.server.sockets[1],0,0n,refused('NoEntry'));await settle();
-    assert.deepEqual(await a,{tag:'LocallyUnknown'});assert.equal(h.client.state,'Ready');assert(savedStream(h.storage.raw).retired);
-    assert.equal(savedStream(h.storage.raw).next,0n);assert.deepEqual(savedStream(h.storage.raw).pending.args,bytes(7));
+    assert.deepEqual(await a,refused('NoEntry'));assert.equal(h.client.state,'Ready');
+    const stream=savedQueues(h.storage.raw)[0];assert.equal(stream.ordered.settled,0n);assert.equal(stream.retired,false);
+    const b=h.client.call(want,bytes(8),x=>x);await settle();
+    assert.deepEqual(callFields(h.server.calls.at(-1).frame),call(stream.id,1n,8));
+    h.server.answer(h.server.sockets[1],stream.id,1n,returned(8));assert.deepEqual(await b,returned(8));
   };
   tests.batch_complete=async()=>{
     const h=await setup();await ready(h);const caches=[];
     observeSubscription(h.client,want,bytes(1),(sub,change)=>{if(!change.invalidated)caches.push(sub.rows(0).value);});await settle();
     const a=h.client.call(want,bytes(7),x=>x);await settle();
-    h.server.emit(h.server.sockets[0],batch(1n,[complete(0,[{slot:0,key:bytes(1),value:{tag:'Some',value:bytes(2)}}])],[{stream:savedStream(h.storage.raw).id,p:0n,outcome:returned(7)}]));await settle();await a;
+    const sent=h.server.calls.at(-1);
+    const group=complete(0,[row(0,1,2)]);
+    h.server.emit(sent.socket,batch(1n,[group],[],[queueReply(sent,returned(7))]));
+    await settle();assert.deepEqual(await a,returned(7));
     assert.equal(caches[0][0].value.value[0],2);
-    h.server.emit(h.server.sockets[0],{tag:'Reset',values:[2n, {tag:'Holder'}, 0n,[],[]]});await settle();assert.equal(caches.length,1);
+    h.server.emit(h.server.sockets[0],{tag:'Reset',values:[2n, {tag:'Holder'}, 0n,[],[],[]]});await settle();assert.equal(caches.length,1);
     h.server.emit(h.server.sockets[0],batch(2n,[delta(0,[{slot:0,key:bytes(1),value:{tag:'None'}}])]));await settle();assert.equal(caches.length,1);
     h.server.emit(h.server.sockets[0],batch(2n,[complete(1,[])]));await settle();assert.deepEqual(caches,[caches[0],[]]);
     const before=caches.length;
-    h.server.emit(h.server.sockets[0],{tag:'Reset',values:[3n, {tag:'Holder'}, 0n,[],[]]});await settle();
+    h.server.emit(h.server.sockets[0],{tag:'Reset',values:[3n, {tag:'Holder'}, 0n,[],[],[]]});await settle();
     h.server.emit(h.server.sockets[0],batch(3n,[delta(2,[{slot:0,key:bytes(1),value:{tag:'Some',value:bytes(3)}}])]));await settle();
     assert.equal(h.client.state,'Incompatible');assert.equal(caches.length,before);
   };
@@ -1566,7 +1921,7 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
     assert.deepEqual(first.rows('left'),{tag:'Ready',value:[]});
     assert.deepEqual(first.rows('right'),{tag:'Ready',value:[{...sample,slot:'right'}]});
 
-    h.server.emit(socket,{tag:'Reset',values:[3n, {tag:'Holder'}, 0n,[],[]]}); await settle();
+    h.server.emit(socket,{tag:'Reset',values:[3n, {tag:'Holder'}, 0n,[],[],[]]}); await settle();
     assert.deepEqual(first.rows('right'),pending);
     assert.deepEqual(second.value(),pending);
     send(3n,[delta(0,[],bytes(42))]); await settle();
@@ -1736,7 +2091,7 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
       assert.deepEqual(events.slice(offset),handles.map(sub=>({sub,change:invalidation,view:bothPending})),
         'cleared handles must invalidate while their public images are Pending');
     };
-    await emit(first,{tag:'Reset',values:[2n, {tag:'Holder'}, 0n,[],[]]});
+    await emit(first,{tag:'Reset',values:[2n, {tag:'Holder'}, 0n,[],[],[]]});
     expectCleared(2);
     await emit(first,batch(2n,[complete(0,[secret],bytes(90))]));
     expectCleared(2);
@@ -1747,14 +2102,17 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
     // A staged group waits for a durable outcome while the old socket closes.
     const result=h.client.call(want,bytes(5),v=>v);
     await settle();
-    const stream=savedStream(h.storage.raw).id;
+    const [{frame:sent,send_id}]=h.server.calls;
+    const stream=sent.stream;
     let release;
     h.storage.beforeWrite=state=>{
       const record=state.streams[streamKey(stream)];
-      if(record.next===1n && record.pending===undefined)return new Promise(resolve=>{release=resolve;});
+      if(record.ordered?.settled===0n)return new Promise(resolve=>{release=resolve;});
     };
     try {
-      await emit(first,batch(4n,[complete(3,[secret],bytes(91))],[{stream,p:0n,outcome:returned(5)}]));
+      await emit(first,{tag:'Batch',values:[4n,{tag:'Holder'},0n,[complete(3,[secret],bytes(91))],[],[],[{
+        handle:sent.handle,epoch:sent.epoch,position:0n,send_id,result:{tag:'Decided',value:returned(5)},
+      }]]});
       assert.equal(typeof release,'function','reply settlement must be in progress when the socket closes');
       const late=first.onmessage;
       h.server.close(first,1001);
@@ -1764,12 +2122,14 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
       h.storage.beforeWrite=undefined;
       release?.();
     }
-    assert.deepEqual(await result,returned(5));
     await settle();await h.time.advance(50);
+    assert.deepEqual(await result,returned(5));
     expectCleared(5,[left]);
 
     const second=h.server.sockets[1];
-    await emit(second,batch(1n,[complete(4,[]),complete(5,[fresh],bytes(17))]));
+    const repair=h.server.sent.filter(frame=>frame.tag==='Subscribe').slice(-2).map(frame=>frame.values[0]);
+    assert(repair[0]>=4 && repair[1]>repair[0],'recovery subscribes with fresh wire IDs');
+    await emit(second,batch(1n,[complete(repair[0],[]),complete(repair[1],[fresh],bytes(17))]));
     assert.deepEqual(events[6].change,{replaced:true,value:{new:bytes()},rows:[]});
     assert.deepEqual(events[7].change,{replaced:true,value:{new:bytes(17)},rows:[{slot:0,key:'02',new:fresh}]});
     h.client.observeState(state=>{if(state==='StorageUnavailable')writeViews.push(view());});
@@ -1786,7 +2146,7 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
     void pending.catch(()=>{}); await settle();
     current.server.close(current.server.sockets[0],1009);
     await assert.rejects(pending,{code:'ReplyTooLarge'});
-    assert.equal(savedStream(current.storage.raw).pending.p,0n);
+    assert.equal(Object.values(current.storage.raw.queue)[0].position,0n);
     assert.match(current.diagnostics.at(-1),/Stored reply/);
   };
   tests.subscription_end_after_reset=async()=>{
@@ -1795,7 +2155,7 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
     const subscription=observeSubscription(h.client,want,bytes(1),()=>assert.fail('unexpected row delivery'),reason=>reasons.push(reason));
     await settle();
     const socket=h.server.sockets[0];
-    h.server.emit(socket,{tag:'Reset',values:[2n, {tag:'Holder'}, 0n,[],[]]});await settle();
+    h.server.emit(socket,{tag:'Reset',values:[2n, {tag:'Holder'}, 0n,[],[],[]]});await settle();
     assert.deepEqual(reasons,[],'Reset only resubscribes');
     assert.deepEqual(h.server.sent.at(-1),{tag:'Subscribe',values:[1,0,bytes(1),{tag:'None'}, {tag:'None'}, {tag:'None'}]});
     const reason={tag:'Refused',value:{tag:'Budget',value:{requested:9007199254740993n,available:4n}}};
@@ -1803,7 +2163,7 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
     assert.deepEqual(reasons,[reason],'Ended delivers the decoded refusal');
     assert.deepEqual(subscription.value(),{tag:'Ended'});
     h.server.emit(socket,{tag:'Ended',values:[1,reason]});
-    h.server.emit(socket,{tag:'Reset',values:[3n, {tag:'Holder'}, 0n,[],[]]});await settle();
+    h.server.emit(socket,{tag:'Reset',values:[3n, {tag:'Holder'}, 0n,[],[],[]]});await settle();
     subscription.unsubscribe();await settle();
     assert.deepEqual(reasons,[reason]);
     assert.deepEqual(h.server.sent.filter(f=>f.tag==='Subscribe').map(f=>f.values[0]),[0,1]);
@@ -1878,10 +2238,10 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
     const h=await setup();await ready(h);
     const arg=bytes(7),w=structuredClone(want);
     const a=h.client.call(w,arg,x=>x);arg[0]=9;w.identity[0]=9;await settle();
-    assert.deepEqual(h.server.calls[0].frame,call(savedStream(h.storage.raw).id,0n,7));
-    assert.deepEqual(savedStream(h.storage.raw).pending.want,want);
+    assert.deepEqual(callFields(h.server.calls[0].frame),call(savedQueues(h.storage.raw)[0].id,0n,7));
+    assert.deepEqual(Object.values(h.storage.raw.queue)[0].want,want);
     h.server.answer(h.server.sockets[0],0,0n,{tag:'Failed',value:{tag:'Raised',value:1}});await settle();
-    assert.deepEqual(await a,{tag:'Failed',value:{tag:'Raised',value:1}});assert.equal(savedStream(h.storage.raw).next,1n);
+    assert.deepEqual(await a,{tag:'Failed',value:{tag:'Raised',value:1}});assert.equal(savedQueues(h.storage.raw)[0].ordered.settled,0n);
   };
   // Q3 (CLIENT-SPEC §6). Bug: work that ended in a failure is gone after a restart, or a retained
   // intent stops counting against the bounds. Oracle: the submitted bytes and the scripted outcome.
@@ -1924,11 +2284,11 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
     const h=await setup();await ready(h);const a=h.client.call(want,bytes(7),x=>x);await settle();
     for(const outcome of [{tag:'Abandoned'},refused('Overloaded'),{tag:'Refused',value:{tag:'Budget',value:{requested:10n,available:0n}}}]) {
       const n=h.server.calls.length;
-      h.server.answer(h.server.sockets[0],0,0n,outcome);await settle();
-      assert.equal(savedStream(h.storage.raw).next,0n);
+      h.server.answer(h.server.sockets[0],0,0n,outcome,'Batch',1n,'RetryNumbered');await settle();
+      assert.equal(savedQueues(h.storage.raw)[0].ordered.settled,undefined);
       await h.time.advance(1000);
-      assert.equal(h.server.calls.length,n+1);assert.deepEqual(h.server.calls.at(-1).frame,call(savedStream(h.storage.raw).id,0n,7));
-      assert(!savedStream(h.storage.raw).pending.untouched);
+      assert.equal(h.server.calls.length,n+1);assert.deepEqual(callFields(h.server.calls.at(-1).frame),call(savedQueues(h.storage.raw)[0].id,0n,7));
+      assert.equal(Object.values(h.storage.raw.queue)[0].position,0n);
     }
     h.server.answer(h.server.sockets[0],0,0n,returned(7));await settle();await a;h.server.check();
   };
@@ -1956,7 +2316,7 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
     const replayed=h.server.calls.slice(3).map(({frame})=>frame);
     assert.equal(replayed.length,3);
     const byArg=(x,y)=>x.arg[0]-y.arg[0];
-    assert.deepEqual(replayed.sort(byArg),before.sort(byArg),'each outbox key is replayed once');
+    assert.deepEqual(replayed.map(callFields).sort(byArg),before.map(callFields).sort(byArg),'each outbox key is replayed once');
     assert.deepEqual(await Promise.all(calls),[returned(7),returned(8),returned(9)]);
     assert.equal(store.effects,3);
     assert.deepEqual([...store.byValue.entries()].sort((a,b)=>a[0]-b[0]),[[7,1],[8,1],[9,1]]);
@@ -2024,6 +2384,7 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
           delete:key=>{pending[name].delete(key);},
         }),
         commit:()=>{stored=pending;tx.oncomplete?.();},
+        abort:()=>tx.onabort?.(),
       };
       if(mode==='readwrite'){assert.deepEqual(options,{durability:'strict'});transactions.push(tx);}
       return tx;
@@ -2077,7 +2438,26 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
       await settle();transactions[3].commit();assert.equal(await fenced,false);
       assert.equal(savedStream(await storage.read()).retired,true);
       const failed=storage.write(initial());await settle();transactions[4].onabort();await assert.rejects(failed,/aborted/);
+      const compatible=stored.state.get('installation');
+      const oldHeader=JSON.stringify({...JSON.parse(compatible),version:7});
+      stored.state.set('installation',oldHeader);
+      stored.queue.set('old-intent','old-bytes');
+      const mismatch=error=>error instanceof runtime.StorageVersion && error.found===7 && error.current===8;
+      await assert.rejects(storage.read(),mismatch);
+      await assert.rejects(storage.write(initial()),mismatch);
+      await assert.rejects(storage.patch(initial(),{},{}),mismatch);
+      assert.equal(stored.state.get('installation'),oldHeader);
+      assert.equal(stored.queue.get('old-intent'),'old-bytes');
+      stored.state.set('installation',compatible);
+      stored.queue.delete('old-intent');
       storage.close();
+      const checkpoint=JSON.parse(stored.state.get('installation'));
+      stored.state.set('installation',JSON.stringify({...checkpoint,version:7}));
+      const oldRecords=structuredClone(stored), writeCount=transactions.length;
+      await assert.rejects(setup(new runtime.BrowserStorage()),error=>
+        error instanceof runtime.StorageVersion && error.found===7 && error.current===8);
+      assert.deepEqual(stored,oldRecords);
+      assert.equal(transactions.length,writeCount);
       // Bug: a database of an earlier client version was refused as it stands, so every open of a
       // returning browser failed until its site data was cleared by hand. The client deletes it, its
       // pending intents with it, opens empty as on a first visit and reports the version it
@@ -2118,7 +2498,7 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
         const proceed=()=>once(process,'message');
         if(mode==='crash') {
           await storage.lock('install',true);
-          const state={version:7,installation:2n,generation:1n,caller:null,directory:[],streams:{},queue:{}};
+          const state={version:8,installation:2n,generation:1n,caller:null,directory:[],streams:{},queue:{}};
           await storage.write(state);
           const stop=proceed();
           process.send('committed');
@@ -2180,7 +2560,7 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
       await rm(dir,{recursive:true,force:true});
     }
   };
-  Object.assign(tests,signalLaws({signals:runtime.signals,setup,ready,want,bytes,row,complete,delta,batch,settle,returned,entries}));
+  Object.assign(tests,signalLaws({signals:runtime.signals,setup,ready,want,bytes,row,complete,delta,batch,queueReply,settle,returned,entries}));
   Object.assign(tests,tapLaws({runtime,setup,ready,settle,want,bytes,returned}));
   if(corpus)Object.assign(tests,corpusTests({tap:runtime.tap,setup,ready,settle,streamKey,codec,corpus,caller,bytes,complete,delta,row,batch,want,returned,credential}));
   let cases=0;

@@ -1,8 +1,7 @@
-import { resolveSettings } from './client-api.js';
 /**
  * @import {EventTransport, Options, State} from './client-api.js'
  */
-import { ClientError, WindowRefused, connectionError } from './client-api.js';
+import { resolveSettings, ClientError, WindowRefused, connectionError } from './client-api.js';
 export { Behind, ClientError, StorageVersion, SubjectTooLong, WindowRefused } from './client-api.js';
 /**
  * @import {Socket} from './browser.js'
@@ -40,9 +39,9 @@ import { canReconnect, credential, current, laneOwed, ownsHttp, stableMs } from 
 /**
  * @import {SessionAction} from './kernel.js'
  */
-import { Frame as protocolFrame, initialState, pendingIntents, openRefusal } from './kernel.js';
+import { Frame as protocolFrame, initialState, openRefusal } from './kernel.js';
 /**
- * @import {IntentPhase, Open, PendingIntent} from './protocol/step.js'
+ * @import {IntentPhase, Open} from './protocol/step.js'
  */
 import { callHeader, CallWriter, SendWindow } from './credit.js';
 import { LinkProbe } from './round-trip.js';
@@ -72,7 +71,7 @@ function base64url(bytes) {
 /**
  * @import {Binding, Completion, Lane, QueuedCall, Waiter} from './lanes.js'
  */
-import { buildCallFrame, callDemand, deadlineRefused, expired, indexBindings, owner, pendingFor, loadLanes, mintStream, needsRemint, watchWaiter, readInstallation, recoverLanes, rejectLaneCall, settledRecord, collectAnswers, CallSelection, TypedCall } from './lanes.js';
+import { callStarts, callDemand, deadlineRefused, expired, indexBindings, owner, pendingFor, loadLanes, mintStream, needsRemint, watchWaiter, readInstallation, recoverLanes, rejectLaneCall, settledRecord, collectAnswers, CallSelection, TypedCall } from './lanes.js';
 import { Session } from './session.js';
 /**
  * @import {HttpAttempt, HttpReply} from './delivery.js'
@@ -245,6 +244,7 @@ export class Client extends Session {
                     this.socket = undefined;
                     this.probe?.stop();
                     this.window = undefined;
+                    this.ordered.close();
                     this.absent.clear();
                     this.nextLocal = 0n;
                     for (const [id, call] of this.local) {
@@ -339,6 +339,9 @@ export class Client extends Session {
                     if (this.window?.apply(...action.frame.values))
                         this.schedulePump();
                     break;
+                case 'QueueControl':
+                    await this.ordered.control(action.frame);
+                    break;
                 case 'WindowRefused':
                     await this.refuseWindow(...action.frame.values);
                     break;
@@ -370,6 +373,7 @@ export class Client extends Session {
                     this.readyReject(connectionError(this.phase, action.code));
                     break;
                 case 'RejectCalls':
+                    this.queues.rejectDispatched(connectionError(this.phase, action.code));
                     for (const lane of this.lanes.values())
                         rejectLaneCall(lane, connectionError(this.phase, action.code));
                     break;
@@ -491,6 +495,10 @@ export class Client extends Session {
                     // The new Caller owns none of these streams: retire them all and go on with one fresh stream.
                     for (const { stream } of lanes)
                         state.streams[stream] = { ...state.streams[stream], retired: true };
+                    for (const queue of this.queues.owned()) {
+                        if (queue.stream)
+                            state.streams[queue.stream] = { ...state.streams[queue.stream], retired: true };
+                    }
                     const moved = this.queues.move(caller);
                     applyQueue(state.queue, moved.edits);
                     const [first, ...rest] = lanes, record = emptyStream(caller);
@@ -520,8 +528,11 @@ export class Client extends Session {
         }
         if (!current(this.phase, { epoch }))
             return;
+        this.release.observe(frame.values[5], this.options, () => current(this.phase, { epoch }) && this.phase.tag !== 'Closed');
         this.keyed.sample(now, retention);
-        this.window = new SendWindow(wireEpoch, grant, frameMax, this.helloWant);
+        this.pendingLanes.reprice(frameMax, this.lanes.values());
+        this.ordered.open(frame.values[10], frame.values[11], frame.values[12]);
+        this.window = new SendWindow(wireEpoch, grant, frameMax, frame.values[12].item_bytes, Number(frame.values[4] > 0xffffffffn ? 0xffffffffn : frame.values[4]), this.helloWant);
         await this.complete(acquire, { tag: 'Acquired', values: [acquire, {
                     generation: acquire, streams: this.recovery.streams(this.lanes.values(), Object.fromEntries([...this.lanes.values()].map(lane => [lane.stream, lane.record])), this.caller),
                 }] });
@@ -543,6 +554,7 @@ export class Client extends Session {
             rejectLaneCall(lane, error);
             await this.dropLane(lane);
         }
+        this.queues.rejectDispatched(error);
         await this.queues.release(error);
         this.reduce({ tag: 'Forget' });
         state.caller = this.caller = caller;
@@ -561,23 +573,6 @@ export class Client extends Session {
             this.publications.record({ fate: { intent, outcome: { tag: 'LocallyUnknown' } } });
         for (const fate of fates)
             this.publications.record({ fate });
-    }
-    /**
-     * @param {'arguments'} [access]
-     * @returns {(PendingIntent | Omit<PendingIntent, 'arguments'>)[]}
-     */
-    pending(access) {
-        return pendingIntents(this.kernel, access === 'arguments');
-    }
-    /** The export key and decoded arguments of an intent whose entry, with its fingerprints and
-     * recovery, is one the loaded bindings name; undefined if no canonical key is available. */
-    /**
-     * @param {Pick<PendingIntent, 'entry' | 'arguments'>} intent
-     * @returns {{key: string; args: unknown} | undefined}
-     */
-    decodeIntent(intent) {
-        const slot = this.kernel.findWant(intent.entry), stub = slot === undefined ? undefined : this.options.stubs?.[slot];
-        return typeof stub?.key === 'string' ? { key: stub.key, args: stub.args.decode(intent.arguments) } : undefined;
     }
     /** Deletes a retained intent. Rejects with `ClientError('NotRetained')` for any other. */
     /**
@@ -720,7 +715,7 @@ export class Client extends Session {
             (refused))(intent, new ClientError(code));
         }
         const admitted = (/**
-         * @type {PendingIntent}
+         * @type {import("./kernel.js").PendingIntent}
          */
         (host.state.pending.get(intent)));
         const call = new TypedCall(intent, admitted, binding, http, decode);
@@ -809,7 +804,7 @@ export class Client extends Session {
         else
             this.queues.unwait(item);
     }
-    callDemand = () => callDemand(this.pendingLanes, this.lanes.values(), this.local.values(), this.queues.waitingCalls(this.calls));
+    callDemand = () => this.ordered.demand(callDemand(this.pendingLanes, this.lanes.values(), this.local.values(), [...this.calls]), this.window);
     /**
      * @param {bigint} wireEpoch
      * @param {number} head
@@ -845,13 +840,7 @@ export class Client extends Session {
         const { epoch } = this.phase, window = this.window;
         if (this.queues.deadlines.due(this.clock.now()))
             await this.queues.sweep();
-        if (this.absent.size)
-            for (const call of this.queues.waitingCalls())
-                if (this.absent.has((/**
-                 * @type {Binding}
-                 */
-                (call.binding)).slot))
-                    await this.queues.refuse(call, gone);
+        await this.ordered.pump(window);
         /**
          * @type {QueuedCall[]}
          */
@@ -864,6 +853,10 @@ export class Client extends Session {
             else if (call.binding && this.absent.has(call.binding.slot)) {
                 this.calls.delete(call);
                 this.publications.record({ fate: { intent: call.intent, outcome: gone }, call });
+            }
+            else if (!call.http && call.args.length > window.argumentMax) {
+                this.calls.delete(call);
+                this.publications.reject(call, new WindowRefused(call.args.length, window.argumentMax));
             }
             else if (call.http) {
                 const recovered = this.pendingLanes.find(call.want, call.http);
@@ -886,10 +879,7 @@ export class Client extends Session {
             return;
         const { ready, stored: take, local, free } = this.selection;
         try {
-            this.selection.select(this.pendingLanes.candidates.size > 1 ? this.lanes.values() : this.pendingLanes.candidates, this.queues.waitingCalls(this.calls), window, this.phase);
-            // The one send of an unrecovered intent is recorded before it leaves.
-            if (local.some(call => call.queue) && !await this.installationLock(() => this.queues.sending(local)))
-                return;
+            this.selection.select(this.pendingLanes.candidates.size > 1 ? this.lanes.values() : this.pendingLanes.candidates, queued.filter(call => call.slotIndex !== undefined), window, this.phase);
             if (!current(this.phase, { epoch }))
                 return;
             if (take.length || ready.length) {
@@ -920,7 +910,7 @@ export class Client extends Session {
         if (!current(this.phase, { epoch }))
             return;
         // Spend existing credit first, then report the remaining demand and return excess.
-        const update = window.request(this.callDemand());
+        const update = window.request(this.callDemand(), this.ordered.cursors());
         if (update)
             this.writeFrame(update, epoch);
     }
@@ -1175,8 +1165,7 @@ export class Client extends Session {
         }
         if (updates.length)
             this.reduce({ tag: 'IntentPhases', updates });
-        const frame = buildCallFrame(this.window, calls, local);
-        if (frame)
+        for (const frame of this.window.frames(callStarts(calls, local)))
             this.writeFrame(frame, epoch);
     }
     /**

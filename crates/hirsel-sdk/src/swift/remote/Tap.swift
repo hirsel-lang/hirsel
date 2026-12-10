@@ -280,7 +280,7 @@ public final class TapRecorder: @unchecked Sendable {
             }
         }
         if case let .host(.call(id, _, _, _, _)) = input { entry.intent = tapHex(id) }
-        if case let .received(_, .welcome(caller, _, _, _, _, _, _, _, _, _, _, _)) = input { principal = tapHex(caller.subject) }
+        if case let .received(_, .welcome(caller, _, _, _, _, _, _, _, _, _, _, _, _)) = input { principal = tapHex(caller.subject) }
         var unit: Publication?
         if case let .page(page)? = output.pull {
             unit = page.unit

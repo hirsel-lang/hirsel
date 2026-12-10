@@ -390,6 +390,87 @@ def check_fence_writer():
     return reports
 
 
+@dataclass(frozen=True)
+class Mixed:
+    # slot A is numbered zero and Z is numbered one. U has only a local send ID.
+    stage: str = 'A'
+    epoch: int = 1
+    marked: bool = False
+    body_sends: int = 0
+    worker: int = 0
+    applied: bool = False
+    live_answer: str = ''
+    fence_needed: bool = False
+    owed: tuple = ()
+    receipts: tuple = ()
+    observed: tuple = ()
+    handed: bool = False
+    redelivered: bool = False
+    z_saw_effect: bool | None = None
+
+
+def mixed_steps(st):
+    if st.stage == 'A':
+        yield replace(st, stage='wait U', owed=(('A', 'ok'),))
+    if st.stage == 'wait U' and st.receipts == (('A', 'ok'),):
+        yield replace(st, stage='U', marked=True)
+    if st.stage == 'U':
+        if not st.body_sends and not st.fence_needed:
+            yield replace(st, body_sends=1, worker=st.epoch)
+            yield replace(st, body_sends=1, live_answer='deadline')
+        if st.worker == st.epoch:
+            yield replace(st, applied=True, worker=0, live_answer='ok')
+        if st.live_answer and not st.fence_needed:
+            yield replace(st, stage='wait Z', owed=(('U', st.live_answer),))
+        if not st.fence_needed:
+            # Lost live reply, or reconnect after the possibly-sent patch.
+            yield replace(st, fence_needed=True, live_answer='')
+        else:
+            # The durable transfer and worker publish serialize at the Head.
+            yield replace(st, epoch=st.epoch+1, worker=0, stage='wait Z', owed=(('U', 'unknown'),))
+    if st.owed:
+        fate = st.owed[0]
+        if not st.handed:
+            if len(st.observed) == len(st.receipts):
+                yield replace(st, observed=st.observed+(fate,), handed=True)
+            else:
+                assert st.observed[-1] == fate
+                yield replace(st, handed=True, redelivered=True)
+        else:
+            yield replace(st, handed=False)  # process cut before the receipt write
+            yield replace(st, handed=False, owed=st.owed[1:], receipts=st.receipts+(fate,))
+    if st.stage == 'wait Z' and len(st.receipts) == 2:
+        yield replace(st, stage='Z', owed=(('Z', 'ok'),), z_saw_effect=st.applied)
+
+
+def check_mixed():
+    todo = deque([Mixed()])
+    seen, terminal = set(), set()
+    while todo:
+        st = todo.popleft()
+        if st in seen:
+            continue
+        seen.add(st)
+        assert st.body_sends <= int(st.marked)
+        assert st.receipts == st.observed[:len(st.receipts)]
+        assert tuple(i for i, _ in st.observed) == ('A', 'U', 'Z')[:len(st.observed)]
+        if st.stage == 'Z':
+            assert not st.worker and st.z_saw_effect == st.applied
+            u = st.receipts[1][1]
+            if u == 'unknown':
+                assert st.epoch > 1
+            else:
+                assert (u == 'ok') == st.applied
+        following = list(mixed_steps(st))
+        if not following:
+            assert len(st.receipts) == 3
+            terminal.add((st.receipts[1][1], st.z_saw_effect))
+        todo.extend(following)
+    assert terminal == {('deadline', False), ('ok', True), ('unknown', False), ('unknown', True)}
+    assert any(st.redelivered and len(st.receipts) == 3 for st in seen)
+    return f'[mixed queue] states={len(seen)} terminal cuts={len(terminal)} passed'
+
+
 def check_ordered():
     reports = []
     for mutant in ('none', 'compare_after_duplicate', 'unchecked_join', 'release_before_sync'):
@@ -424,6 +505,7 @@ def main():
             rows.append('    ' + caught[0][1][:400])
     rows.extend(check_ordered())
     rows.extend(check_fence_writer())
+    rows.append(check_mixed())
     print('\n'.join(rows))
     return 0 if ok else 1
 

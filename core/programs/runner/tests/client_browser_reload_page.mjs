@@ -12,21 +12,33 @@ export async function connect({withhold = false, holdCredential = false, freshRe
   const credential = Promise.withResolvers();
   if (!holdCredential) credential.resolve();
   const cut = Promise.withResolvers(), attempts = [], fates = [];
+  const offline = Promise.withResolvers();
+  let cutSocket = false;
   const place = await openPlace(endpoint, {
     profile: 'dev',
     credential: async () => {
       await credential.promise;
+      if (cutSocket) await offline.promise;
       return new TextEncoder().encode('0'.repeat(32));
     },
     ...(freshReader ? {storage: new MemoryStorage(), crashDurable: false} : {}),
     socket(url, protocols) {
       const ws = new WebSocket(url, protocols);
       ws.binaryType = 'arraybuffer';
+      const owners = new Map();
+      const position = row => {
+        const owner = owners.get(row.handle);
+        if (!owner || owner.epoch !== row.epoch) throw new Error('row outside placed queue');
+        return {stream: owner.stream, p: row.position};
+      };
       const socket = {
         send(data) {
           const frame = Frame.decode(new Uint8Array(data));
           if (frame.tag === 'Call') {
-            for (const {stream, p, arg} of frame.values[0]) attempts.push({stream, p, arg: Array.from(arg)});
+            for (const {tag, values: [, item]} of frame.values[0]) {
+              if (tag !== 'NumberedStart') throw new Error('expected a numbered reload call');
+              attempts.push({...position(item), arg: Array.from(item.arg)});
+            }
           }
           ws.send(data);
         },
@@ -36,11 +48,20 @@ export async function connect({withhold = false, holdCredential = false, freshRe
       ws.onerror = event => socket.onerror?.(event);
       ws.onclose = event => socket.onclose?.(event);
       ws.onmessage = event => {
+        const frame = Frame.decode(new Uint8Array(event.data));
+        if (frame.tag === 'QueueReady') {
+          const [stream, epoch, status] = frame.values;
+          if (status.tag === 'Owned') owners.set(status.values[0], {stream, epoch});
+        }
         if (withhold) {
-          const frame = Frame.decode(new Uint8Array(event.data));
-          const done = frame.tag === 'Batch' ? frame.values[4] : frame.tag === 'Reset' ? frame.values[3] : [];
+          const done = frame.tag === 'Batch' ? frame.values[6] : frame.tag === 'Reset' ? frame.values[5] : [];
           if (done.length) {
-            cut.resolve(done.map(({stream, p, outcome}) => ({stream, p, outcome: plainOutcome(outcome)})));
+            cutSocket = true;
+            ws.close();
+            cut.resolve(done.map(row => {
+              if (row.result.tag !== 'Decided') throw new Error('expected a committed queue position');
+              return {...position(row), outcome: plainOutcome(row.result.value)};
+            }));
             return;
           }
         }

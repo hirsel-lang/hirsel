@@ -127,7 +127,8 @@ struct Peer {
         try hello(reconnecting: reconnecting, configuration: configuration)
         let grant = CallCredit(calls: 100_000, byte_count: 10_000_000, share_calls: 256, share_bytes: 1_000_000)
         _ = try input(.received(attempt, .welcome(Caller(issuer: 2, subject: Data([1])), attempt,
-            grant, 262_144, 0, digest, "corpus", 1_048_576, 1_369_353_600_000, 100_000, StoreId(hi: 0, lo: 0), 0)))
+            grant, 262_144, 4_194_304, digest, "corpus", 1_048_576, 1_369_353_600_000, 100_000, StoreId(hi: 0, lo: 0), 0,
+            QueueLimits(item_bytes: 8_388_608, positions: 64, retained_bytes: 262_144))))
         for i in place.entries.indices {
             _ = try input(.received(attempt, .placed(.ready(i == 11 ? 0 : UInt32(i)))))
         }

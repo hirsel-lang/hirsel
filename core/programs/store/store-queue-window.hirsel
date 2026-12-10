@@ -16,6 +16,7 @@ pub type QueueResume: send =
     | QueueFenced
     | QueueUnavailable
     | QueueBadCursor
+    | QueueCapacity(u64, u64, u64)
     | QueueFull
     | QueueTooEarly(u64)
 
@@ -169,6 +170,67 @@ fn current_journal(db: Db) -> Ticket {
     )
 }
 
+// A claim declares every pending position in (settled, allocated]. The
+// session prices requests and supplies the registered fresh reply bound.
+// For committed positions the Store substitutes the exact retained length.
+pub type PlacementItem: send {
+    argument_fits: bool,
+    request_bytes: u64,
+    slot_reply_max: u64,
+}
+
+pub type QueuePlacement: send {
+    request_max: u64,
+    reply_max: u64,
+    items: List[PlacementItem],
+}
+
+fn check_queue_placement(
+    db: Db,
+    stream: Bytes,
+    settled: Option[u64],
+    allocated: Option[u64],
+    q: Option[u64],
+    placement: QueuePlacement,
+) -> Result[Option[QueueResume], Error] {
+    let count = list.len(placement.items)
+    if count > db.call_streams.window_limits.count {
+        return Ok(Some(QueueBadCursor))
+    }
+    let tree = pages.holder_heads(db.holders)[0].roots.streams
+    let mut previous = settled
+    for item in placement.items {
+        let Some(p) = txn.next_position(previous) else {
+            return Ok(Some(QueueBadCursor))
+        }
+        if txn.prefix_below(allocated, Some(p)) {
+            return Ok(Some(QueueBadCursor))
+        }
+        let required = if txn.prefix_below(q, Some(p)) {
+            item.slot_reply_max
+        } else {
+            let key = format.stream_entry_key(stream, p, 0)
+            let Some(head) = pages.get_page_row(tree, key) else {
+                return Error(Missing("queue entry"))
+            }
+            if !format.valid_window_entry(head) {
+                return failure_result_from_rep(Error(pages.malformed(0)))
+            }
+            format.read_le(head, 45, 4)
+        }
+        if !item.argument_fits
+            || item.request_bytes > placement.request_max
+            || required > order.min(placement.reply_max, item.slot_reply_max) {
+            return Ok(Some(QueueCapacity(p, item.request_bytes, required)))
+        }
+        previous = Some(p)
+    }
+    if previous != allocated {
+        return Ok(Some(QueueBadCursor))
+    }
+    Ok(None)
+}
+
 pub fn resume_queue(
     mut db: Db,
     name: StreamKey,
@@ -178,6 +240,20 @@ pub fn resume_queue(
     settled: Option[u64],
     allocated: Option[u64],
     genesis: bool,
+) -> Result[QueueResume, Error] waits {
+    resume_placed_queue(mut db, name, binding, epoch, claim, settled, allocated, genesis, None)
+}
+
+pub fn resume_placed_queue(
+    mut db: Db,
+    name: StreamKey,
+    binding: format.QueueBinding,
+    epoch: u64,
+    claim: u64,
+    settled: Option[u64],
+    allocated: Option[u64],
+    genesis: bool,
+    placement: Option[QueuePlacement],
 ) -> Result[QueueResume, Error] waits {
     journal_poll(mut db)?
     healthy(db)?
@@ -230,11 +306,19 @@ pub fn resume_queue(
                 || txn.prefix_below(allocated, settled) {
                 return Ok(QueueBadCursor)
             }
+            if epoch == held.epoch
+                && !queue_is_current(db, queue_owner(db, stream, epoch, claim, binding)) {
+                return Ok(QueueFenced)
+            }
+            if let Some(plan) = view placement {
+                if let Some(
+                    take refusal,
+                ) = check_queue_placement(db, stream, settled, allocated, q, plan)? {
+                    return Ok(take refusal)
+                }
+            }
             if epoch == held.epoch {
                 let owner = queue_owner(db, stream, epoch, claim, binding)
-                if !queue_is_current(db, owner) {
-                    return Ok(QueueFenced)
-                }
                 let prefix = current_journal(db)
                 durable(mut db, prefix)?
                 return Ok(QueueReady(take owner, held.cursor, q))
@@ -251,6 +335,11 @@ pub fn resume_queue(
             }
             if settled != None || allocated != None {
                 return Ok(QueueBadCursor)
+            }
+            if let Some(plan) = view placement {
+                if list.len(plan.items) != 0u64 {
+                    return Ok(QueueBadCursor)
+                }
             }
             format.QueueWindow(binding, epoch, cursor: None, latest: None, retained_bytes: 0)
         },

@@ -202,7 +202,7 @@ export function corpusLaws({tap,setup,ready,settle,streamKey,codec,corpus,caller
         if(unit.tag==='Batch' && unit.version!==undefined)log.push({tag:'version',version:unit.version});
       }} : {})});
     await ready(h);
-    h.storage.afterWrite=()=>{log.push({tag:'write'});};
+    h.storage.afterWrite=state=>{log.push({tag:'write',debt:Object.values(state.queue).filter(r=>r.delivery).map(r=>r.intent)});};
     return {h,log,calls:new Map(),handles:new Map(),socket:()=>h.server.sockets.at(-1),subscribes:()=>h.server.sent.filter(f=>f.tag==='Subscribe')};
   }
   function watch(p, slot, arg) {
@@ -227,7 +227,10 @@ export function corpusLaws({tap,setup,ready,settle,streamKey,codec,corpus,caller
   }
   async function up(p, frame) {
     if(frame.tag==='Call') {
-      const [item]=frame.values[0], before=p.h.server.calls.length;
+      const [start]=frame.values[0], before=p.h.server.calls.length;
+      assert.equal(start.tag,'StreamStart');
+      const [length,item]=start.values;
+      assert.equal(length,item.arg.length);
       const record={};
       // The recorded calls overlap, so each takes its own queue.
       const pending=p.h.client.call(wants[item.slot],item.arg,x=>x,{queue:item.stream.n+':'+item.p});
@@ -238,11 +241,12 @@ export function corpusLaws({tap,setup,ready,settle,streamKey,codec,corpus,caller
       });
       record.answer=pending.then(outcome=>{
         const saved=record.sent ? p.h.storage.raw.streams[streamKey(record.sent.stream)] : {};
-        p.log.push({tag:'fate',record,outcome,pending:saved.pending,next:saved.next});
+        p.log.push({tag:'fate',record,outcome,debt:Object.values(p.h.storage.raw.queue).find(r=>r.intent===pending.intent)?.delivery,settled:saved.ordered?.settled});
       });
       await settle(); p.h.server.check();
       assert.equal(p.h.server.calls.length,before+1,'the client sends each call once');
-      record.sent=p.h.server.calls.at(-1).frame;
+      const attempt=p.h.server.calls.at(-1);
+      record.sent=attempt.frame; record.sendId=attempt.send_id;
       assert.deepEqual([record.sent.slot,record.sent.deadline_ms,hex(record.sent.arg)],[item.slot,item.deadline_ms,hex(item.arg)],
         'the Call carries the recorded slot, deadline and argument');
       p.calls.set(item.stream.n+':'+item.p,record);
@@ -262,12 +266,17 @@ export function corpusLaws({tap,setup,ready,settle,streamKey,codec,corpus,caller
   }
   // Runner's frame with the recorded stream and subscription numbers replaced by the client's.
   function translate(p, frame) {
-    const done=rows=>rows.map(row=>({...row,stream:p.calls.get(row.stream.n+':'+row.p).sent.stream,p:p.calls.get(row.stream.n+':'+row.p).sent.p}));
+    const replies=rows=>rows.map(row=>{
+      const record=p.calls.get(row.stream.n+':'+row.p);
+      return {send_id:record.sendId,handle:record.sent.handle,epoch:record.sent.epoch,
+        position:record.sent.p,result:{tag:'Decided',value:row.outcome}};
+    });
     if(frame.tag==='Batch') {
-      const [version,by,age,groups,outcomes,local]=frame.values;
-      return {tag:'Batch',values:[version,by,age,groups.map(g=>({tag:g.tag,values:[p.handles.get(g.values[0]).id,...g.values.slice(1)]})),done(outcomes),local]};
+      const [version,by,age,groups,outcomes,local,ordered]=frame.values;
+      assert.equal(ordered.length,0);
+      return {tag:'Batch',values:[version,by,age,groups.map(g=>({tag:g.tag,values:[p.handles.get(g.values[0]).id,...g.values.slice(1)]})),[],local,replies(outcomes)]};
     }
-    if(frame.tag==='Reset')return {tag:'Reset',values:[frame.values[0],frame.values[1],frame.values[2],done(frame.values[3]),frame.values[4]]};
+    if(frame.tag==='Reset')return {tag:'Reset',values:[...frame.values.slice(0,3),[],frame.values[4],replies(frame.values[3])]};
     return {tag:'Ended',values:[p.handles.get(frame.values[0]).id,frame.values[1]]};
   }
   function fates(p, step, frame, slice) {
@@ -280,9 +289,8 @@ export function corpusLaws({tap,setup,ready,settle,streamKey,codec,corpus,caller
       assert.strictEqual(got.record,record,'Fates are exposed in the order of the unit');
       assert.deepEqual(got.outcome,rows[i].outcome,'the Fate carries Runner\'s outcome');
       assert.equal(record.deliveryVersion,BigInt(fate.version ?? step.version),'each reply frame is delivered under its own version, in order');
-      assert.equal(got.pending,undefined,'settle before notify: the stored request is settled when its call resolves');
-      if(got.outcome.tag==='Refused')assert.equal(got.next,record.sent.p,'a refused position stays available');
-      else assert.equal(got.next,record.sent.p+1n,'an answered position is spent');
+      assert.deepEqual(got.debt?.outcome,got.outcome,'settle before notify: the exact Fate survives a cut before host receipt');
+      assert.equal(got.settled,record.sent.p,'a decided position is durably settled');
     }
     const last=slice.findLastIndex(e=>e.tag==='change'), first=slice.findIndex(e=>e.tag==='fate');
     assert(last<0 || first<0 || last<first,'content before Fate: the image changes before the call resolves');
@@ -302,7 +310,7 @@ export function corpusLaws({tap,setup,ready,settle,streamKey,codec,corpus,caller
       if(observed)assert.deepEqual(slice.filter(e=>e.tag==='version').map(e=>e.version),run.map(step=>BigInt(step.version)),
         'each reply frame is delivered under its own version, in order');
       else if(rows.every(row=>row.outcome.tag==='Returned' || row.outcome.tag==='Failed') && !p.handles.size)
-        assert.equal(slice.filter(e=>e.tag==='write').length,1,'adjacent replies share one durable completion');
+        assert.equal(slice.filter(e=>e.tag==='write' && e.debt.length===rows.length).length,1,'adjacent replies share one durable completion');
       return;
     }
     const [step]=run, [frame]=frames;
@@ -422,16 +430,21 @@ export function corpusLaws({tap,setup,ready,settle,streamKey,codec,corpus,caller
       await settle();
       h.server.check();
       assert.equal(calls().length, before + 1);
-      const [streamItems, localItems] = calls().at(-1).values;
-      const labeled = route.wire === 'CallItem';
-      assert.deepEqual([streamItems.length, localItems.length], labeled ? [1, 0] : [0, 1], route.kind);
-      const item = (labeled ? streamItems : localItems)[0];
+      const [starts] = calls().at(-1).values;
+      assert.equal(starts.length,1);
+      const ordered=route.kind==='transact';
+      const labeled=route.wire==='CallItem';
+      const expected=ordered ? (labeled?'NumberedStart':'OnceStart') : 'StreamStart';
+      assert.equal(starts[0].tag,expected);
+      const [length,item]=starts[0].values;
+      assert.equal(length,1);
       assert.equal(item.slot, slot);
       assert.deepEqual(item.arg, bytes(slot));
-      if (labeled) {
+      if (expected==='NumberedStart') assert.equal(item.position,BigInt(route.position));
+      if (expected==='StreamStart') {
         stream ??= item.stream;
-        assert.deepEqual(item.stream, stream);
-        assert.equal(item.p, BigInt(route.position));
+        assert.deepEqual(item.stream,stream);
+        assert.equal(item.p,0n,'compute and granted calls do not advance their stream');
       }
       if (route.loss) {
         h.server.close(h.server.sockets.at(-1), route.loss);
@@ -446,13 +459,17 @@ export function corpusLaws({tap,setup,ready,settle,streamKey,codec,corpus,caller
         }
         assert.equal(route.reconnect, 'resend');
         assert.equal(calls().length, before + 2);
-        const [retry] = calls().at(-1).values[0];
+        const [retryStart] = calls().at(-1).values[0];
+        assert.equal(retryStart.tag,expected);
+        const [,retry]=retryStart.values;
         assert.deepEqual([retry.stream, retry.p, retry.slot, retry.arg], [item.stream, item.p, slot, item.arg]);
       }
       const outcome = route.reply === 'Returned' ? returned(slot) : {tag: route.reply};
-      const done = labeled ? [{stream: item.stream, p: item.p, outcome}] : [];
-      const local = labeled ? [] : [{id: item.id, outcome}];
-      h.server.emit(h.server.sockets.at(-1), {tag: 'Batch', values: [1n, {tag:'Holder'}, 0n, [], done, local]});
+      const socket=h.server.sockets.at(-1);
+      const done=ordered?[]:[{stream:item.stream,p:item.p,outcome}];
+      const replies=ordered ? [{handle:item.handle,epoch:item.epoch,position:item.position,send_id:socket.spentCalls-1n,
+        result:{tag:labeled?'Decided':'OnceDecided',value:outcome}}] : [];
+      h.server.emit(socket,{tag:'Batch',values:[1n,{tag:'Holder'},0n,[],done,[],replies]});
       await settle();
       if (route.end) {
         assert.equal(h.client.state, route.end, 'wire InDoubt must end the session');
@@ -480,7 +497,7 @@ export function corpusLaws({tap,setup,ready,settle,streamKey,codec,corpus,caller
       late.id=p.subscribes().at(-1).values[0];
       const value=shape==='delta_with_value' ? {tag:'Some',value:bytes(9)} : {tag:'None'};
       const lateDelta={tag:'Delta',values:[late.id,value,groups[0].values[2],[]]};
-      const frame={tag:'Batch',values:[version, {tag:'Holder'}, 0n,[groups[0],lateDelta],outcomes,[]]};
+      const frame={tag:'Batch',values:[version, {tag:'Holder'}, 0n,[groups[0],lateDelta],outcomes,[],update.values[6]]};
       const start=p.log.length;
       p.h.server.emit(p.socket(),frame); await settle();
       // The protocol error ends the session, which invalidates the image. Nothing else is published.
@@ -514,14 +531,14 @@ export function corpusLaws({tap,setup,ready,settle,streamKey,codec,corpus,caller
     const welcome=async()=>{
       const {epoch,credit}=socket();
       emit({tag:'Welcome',values:[caller,epoch,credit,262144,262144n,bytes(3),'test',
-        1024n,14000000n,5184000000n,domain.store,domain.branch]});
+        1024n,14000000n,5184000000n,domain.store,domain.branch,{item_bytes:262132,positions:64,retained_bytes:262144n}]});
       await ready(h);
     };
     const reopen=async()=>{
       h.client.reconnect();
       await settle();
     };
-    const reset=version=>({tag:'Reset',values:[version,{tag:'Reader'},3n,[],[]]});
+    const reset=version=>({tag:'Reset',values:[version,{tag:'Reader'},3n,[],[],[]]});
     assert.deepEqual(hello(),{tag:'None'});
     await welcome();
     emit(batch(11n,[]));
@@ -564,11 +581,12 @@ export function corpusLaws({tap,setup,ready,settle,streamKey,codec,corpus,caller
     const another=second.client.call(want,bytes(23),x=>x);
     await settle();
     const [old]=first.server.sockets, [other]=second.server.sockets;
-    const sent=first.server.calls[0].frame, distinct=second.server.calls[0].frame;
+    const sent=first.server.calls[0].frame;
     const wire=h=>h.server.sent.findLast(frame=>frame.tag==='Subscribe').values[0];
     first.server.emit(old,batch(1n,[complete(wire(first),[row(0,1,5)])]));
-    second.server.emit(other,batch(1n,[complete(wire(second),[row(0,1,23)])],
-      [{stream:distinct.stream,p:distinct.p,outcome:returned(23)}]));
+    const answered=(version,groups,{frame,send_id},outcome)=>({tag:'Batch',values:[version,{tag:'Holder'},0n,groups,[],[],[
+      {handle:frame.handle,epoch:frame.epoch,position:frame.position,send_id,result:{tag:'Decided',value:outcome}}]]});
+    second.server.emit(other,answered(1n,[complete(wire(second),[row(0,1,23)])],second.server.calls[0],returned(23)));
     await settle();
     assert.deepEqual(await another,returned(23));
     assert.deepEqual(left.get(0,bytes(1)).value.value.value,bytes(5));
@@ -584,15 +602,15 @@ export function corpusLaws({tap,setup,ready,settle,streamKey,codec,corpus,caller
     const latest=first.server.sockets.at(-1);
     assert.notEqual(latest,old);
     assert(wire(first)>previousWire,'a reconnect across a Place revision uses a fresh wire instance');
-    assert.deepEqual(first.server.calls[1].frame,sent,'recovery preserves the original scope, position and arguments');
-    const stale=codec.encode(batch(2n,[complete(previousWire,[row(0,1,99)])],
-      [{stream:sent.stream,p:sent.p,outcome:returned(99)}]));
+    const replay=first.server.calls[1].frame;
+    for(const key of ['stream','position','key','arg'])assert.deepEqual(replay[key],sent[key]);
+    assert(replay.epoch>sent.epoch);
+    const stale=codec.encode(answered(2n,[complete(previousWire,[row(0,1,99)])],first.server.calls[0],returned(99)));
     old.onmessage({data:stale});
     await settle();
     assert.equal(left.current(),false);
     assert.deepEqual(firstUnits.flatMap(unit=>unit.fates ?? []),[]);
-    first.server.emit(latest,batch(3n,[complete(wire(first),[row(0,1,7)])],
-      [{stream:sent.stream,p:sent.p,outcome:returned(5)}]));
+    first.server.emit(latest,answered(3n,[complete(wire(first),[row(0,1,7)])],first.server.calls[1],returned(5)));
     await settle();
     assert.deepEqual(await initial,returned(5));
     assert.deepEqual(firstUnits.flatMap(unit=>unit.fates ?? []).map(fate=>[fate.outcome,fate.deliveryVersion]),

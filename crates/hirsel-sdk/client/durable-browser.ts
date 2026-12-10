@@ -102,8 +102,9 @@ export class BrowserStorage implements Storage {
           if (keys.result.length === 0) { resolve(null); return; }
           const header = values.result[keys.result.indexOf('installation')];
           const directory = values.result[keys.result.indexOf('directory')];
-          if (typeof header !== 'string' || !Array.isArray(directory)) throw new CorruptState();
+          if (typeof header !== 'string') throw new CorruptState();
           const state = decodeState(header);
+          if (!Array.isArray(directory)) throw new CorruptState();
           if (state.directory.length !== 0 || Object.keys(state.streams).length !== 0
               || Object.keys(state.queue).length !== 0) throw new CorruptState();
           state.directory = directory;
@@ -131,12 +132,21 @@ export class BrowserStorage implements Storage {
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(intentStores, 'readwrite', {durability: 'strict'});
       const store = tx.objectStore('state'), queue = tx.objectStore('queue');
-      store.clear();
-      queue.clear();
-      store.put(encodeState({...state, directory: [], streams: {}, queue: {}}), 'installation');
-      store.put(state.directory, 'directory');
-      for (const [name, record] of Object.entries(state.streams)) store.put(encodeState(record), name);
-      for (const [key, record] of Object.entries(state.queue)) queue.put(encodeState(record), key);
+      const header = store.get('installation');
+      header.onsuccess = () => {
+        try {
+          if (typeof header.result === 'string') {
+            try { decodeState(header.result); }
+            catch (error) { if (!(error instanceof CorruptState)) throw error; }
+          }
+          store.clear();
+          queue.clear();
+          store.put(encodeState({...state, directory: [], streams: {}, queue: {}}), 'installation');
+          store.put(state.directory, 'directory');
+          for (const [name, record] of Object.entries(state.streams)) store.put(encodeState(record), name);
+          for (const [key, record] of Object.entries(state.queue)) queue.put(encodeState(record), key);
+        } catch (error) { reject(error); tx.abort(); }
+      };
       tx.oncomplete = () => resolve();
       tx.onabort = () => reject(tx.error ?? new Error('IndexedDB commit aborted'));
     });

@@ -254,7 +254,7 @@ impl Peer {
             self.attempt,
             grant,
             262_144,
-            0,
+            4_194_304,
             self.place.digest.clone(),
             self.place.target.clone(),
             self.place.allowance,
@@ -262,6 +262,7 @@ impl Peer {
             100_000,
             StoreId { hi: 0, lo: 0 },
             0,
+            QueueLimits { item_bytes: 8_388_608, positions: 64, retained_bytes: 262_144 },
         ))?;
         for i in 0..self.place.entries.len() as u32 {
             self.received(Frame::Placed(Entry::Ready(if i == 11 { 0 } else { i })))?;
@@ -297,9 +298,10 @@ impl Peer {
             Vec::new(),
         ))?;
         let sent = match self.sends.last() {
-            Some(Frame::Call(items, local)) if local.is_empty() && !items.is_empty() => {
-                items[items.len() - 1].clone()
-            }
+            Some(Frame::Call(items, cursors)) if cursors.is_empty() => match items.as_slice() {
+                [CallStart::StreamStart(n, item)] if *n as usize == item.arg.len() => item.clone(),
+                _ => return Err("expected one complete stream call".into()),
+            },
             _ => return Err("Call missing".into()),
         };
         require(
@@ -314,9 +316,11 @@ impl Peer {
 
     fn up(&mut self, frame: Frame) -> Law {
         match frame {
-            Frame::Call(items, local) => {
-                require(local.is_empty(), "the recorded case expected stored calls")?;
-                for item in &items {
+            Frame::Call(items, cursors) => {
+                require(cursors.is_empty(), "unexpected cursor")?;
+                for start in &items {
+                    let CallStart::StreamStart(n, item) = start else { return Err("expected a stored call".into()); };
+                    require(*n as usize == item.arg.len(), "incomplete recorded call")?;
                     self.call(item)?;
                 }
             }
@@ -390,7 +394,7 @@ impl Peer {
     fn down(&mut self, frame: Frame, step: &Json) -> Law {
         let version = step.get("version").u64();
         let translated = match frame.clone() {
-            Frame::Batch(version, _, _, groups, stored, local) => {
+            Frame::Batch(version, _, _, groups, stored, local, ordered) => {
                 let groups = groups
                     .into_iter()
                     .map(|group| match group {
@@ -409,10 +413,11 @@ impl Peer {
                     groups,
                     self.translated(stored),
                     local,
+                    ordered,
                 )
             }
-            Frame::Reset(version, _, _, stored, local) => {
-                Frame::Reset(version, Server::Holder, 0, self.translated(stored), local)
+            Frame::Reset(version, _, _, stored, local, ordered) => {
+                Frame::Reset(version, Server::Holder, 0, self.translated(stored), local, ordered)
             }
             Frame::Ended(wire, outcome) => Frame::Ended(self.handles[&wire], outcome),
             other => return Err(format!("unexpected corpus output {other:?}")),
@@ -565,6 +570,7 @@ fn malformed_and_budget() -> Law {
         vec![good.clone()],
         Vec::new(),
         Vec::new(),
+        Vec::new(),
     );
     let size = Budget {
         bytes: codec(encode(&frame))?.len() as u64,
@@ -636,6 +642,7 @@ fn malformed_and_budget() -> Law {
         vec![good, invalid],
         vec![done],
         Vec::new(),
+        Vec::new(),
     ))?;
     require(
         peer.page()?
@@ -666,6 +673,7 @@ fn malformed_and_budget() -> Law {
         Server::Holder,
         0,
         vec![Group::Complete(1, Vec::new(), vec![row.clone(), row])],
+        Vec::new(),
         Vec::new(),
         Vec::new(),
     );
@@ -714,7 +722,7 @@ fn crash_at_send() -> Law {
     )?;
     peer.open_with(true, config())?;
     require(
-        peer.sends == [Frame::Call(vec![original.clone()], Vec::new())],
+        peer.sends == [Frame::Call(vec![CallStart::StreamStart(original.arg.len() as u32, original.clone())], Vec::new())],
         "same-process retry changed the send identity",
     )?;
     let returned = Outcome::Returned(item.arg.clone());
@@ -729,6 +737,7 @@ fn crash_at_send() -> Law {
         0,
         Vec::new(),
         vec![done],
+        Vec::new(),
         Vec::new(),
     ))?;
     let settled = PublishedBatch {
@@ -780,6 +789,7 @@ fn crash_at_send() -> Law {
         0,
         Vec::new(),
         vec![done],
+        Vec::new(),
         Vec::new(),
     ))?;
     let unknown = PublishedBatch {

@@ -1,61 +1,98 @@
-import type {CallCredit, CallItem, Frame, LocalItem, WindowWant} from './protocol/frame.js';
+import type {CallCredit, CallStart, Frame, SettledCursor, WindowWant} from './protocol/frame.js';
 
 import {afterTurn, type Clock} from './browser.js';
 
 export const callsMax = 256;
 const pipelineBatch = 8;
 export const callHeader = 12;
-export const callItemBytes = (arg: Uint8Array) => 40 + arg.byteLength;
-export const localItemBytes = (arg: Uint8Array) => 24 + arg.byteLength;
+const pieceHeader = 20;
+export const defaultFrameMax = 262144;
 
-export function callBytes(calls: readonly CallItem[], local: readonly LocalItem[]): number {
-  let bytes = 0;
-  for (const item of calls) bytes += callItemBytes(item.arg) + (item.trace.tag === 'Some' ? 25 : 0);
-  for (const item of local) bytes += localItemBytes(item.arg) + (item.trace.tag === 'Some' ? 25 : 0);
-  return bytes;
+export function startCost(length: number, header: number, frameMax: number): number {
+  const capacity = frameMax - callHeader - header;
+  if (capacity < 0) return Infinity;
+  const pieces = Math.ceil(Math.max(0, length - capacity) / (frameMax - pieceHeader));
+  return header + length + pieces * pieceHeader;
 }
 
-// The Call envelope has two counted lists, each with a fixed prefix per item.
+export const callItemBytes = (arg: Uint8Array, frameMax = defaultFrameMax) => startCost(arg.byteLength, 48, frameMax);
+export const localItemBytes = (arg: Uint8Array, frameMax = defaultFrameMax) => startCost(arg.byteLength, 32, frameMax);
+
+export function startHeader(start: CallStart): number {
+  const trace = start.values[1].trace.tag === 'Some' ? 25 : 0;
+  switch (start.tag) {
+    case 'StreamStart': return 48 + trace;
+    case 'LocalStart': return 32 + trace;
+    default: return 52 + start.values[1].key.length + trace;
+  }
+}
+
+// The socket snapshots each frame before this writer reuses the buffer.
 export class CallWriter {
   private bytes = new Uint8Array(0);
   private view = new DataView(this.bytes.buffer);
 
-  private putTrace(at: number, trace: CallItem['trace']): number {
-    this.view.setUint32(at, trace.tag === 'None' ? 0 : 1, true);
-    if (trace.tag === 'None') return at + 4;
-    if (trace.value.length !== 25) throw new RangeError('Call trace must contain 25 bytes');
-    this.bytes.set(trace.value, at + 4);
-    return at + 29;
-  }
-  encode(calls: readonly CallItem[], local: readonly LocalItem[]): Uint8Array {
-    const size = callHeader + callBytes(calls, local);
+  encode(starts: readonly CallStart[], cursors: readonly SettledCursor[]): Uint8Array {
+    const size = starts.reduce((n, start) => n + startHeader(start) + start.values[1].arg.length,
+      callHeader + 24 * cursors.length);
     if (this.bytes.length < size) {
       this.bytes = new Uint8Array(size);
       this.view = new DataView(this.bytes.buffer);
     }
     const {bytes, view} = this;
     view.setUint32(0, 1, true);
-    view.setUint32(4, calls.length, true);
+    view.setUint32(4, starts.length, true);
     let at = 8;
-    for (const {stream, p, slot, deadline_ms, arg, trace} of calls) {
-      view.setBigUint64(at, stream.t, true);
-      view.setBigUint64(at + 8, stream.n, true);
-      view.setBigUint64(at + 16, p, true);
-      view.setUint32(at + 24, slot, true);
-      view.setUint32(at + 28, deadline_ms, true);
-      view.setUint32(at + 32, arg.byteLength, true);
-      bytes.set(arg, at + 36);
-      at = this.putTrace(at + 36 + arg.byteLength, trace);
+    for (const start of starts) {
+      const [length, item] = start.values;
+      view.setUint32(at + 4, length, true);
+      switch (start.tag) {
+        case 'StreamStart': {
+          const {stream, p} = start.values[1];
+          view.setUint32(at, 0, true);
+          view.setBigUint64(at + 8, stream.t, true);
+          view.setBigUint64(at + 16, stream.n, true);
+          view.setBigUint64(at + 24, p, true);
+          at += 32;
+          break;
+        }
+        case 'LocalStart':
+          view.setUint32(at, 1, true);
+          view.setBigUint64(at + 8, start.values[1].id, true);
+          at += 16;
+          break;
+        default: {
+          const {handle, epoch, key, position} = start.values[1];
+          view.setUint32(at, start.tag === 'NumberedStart' ? 2 : 3, true);
+          view.setBigUint64(at + 8, handle, true);
+          view.setBigUint64(at + 16, epoch, true);
+          view.setUint32(at + 24, key.length, true);
+          bytes.set(key, at + 28);
+          at += 28 + key.length;
+          view.setBigUint64(at, position, true);
+          at += 8;
+        }
+      }
+      view.setUint32(at, item.slot, true);
+      view.setUint32(at + 4, item.deadline_ms, true);
+      view.setUint32(at + 8, item.arg.length, true);
+      bytes.set(item.arg, at + 12);
+      at += 12 + item.arg.length;
+      view.setUint32(at, item.trace.tag === 'Some' ? 1 : 0, true);
+      at += 4;
+      if (item.trace.tag === 'Some') {
+        if (item.trace.value.length !== 25) throw new RangeError('Call trace must contain 25 bytes');
+        bytes.set(item.trace.value, at);
+        at += 25;
+      }
     }
-    view.setUint32(at, local.length, true);
+    view.setUint32(at, cursors.length, true);
     at += 4;
-    for (const {id, slot, deadline_ms, arg, trace} of local) {
-      view.setBigUint64(at, id, true);
-      view.setUint32(at + 8, slot, true);
-      view.setUint32(at + 12, deadline_ms, true);
-      view.setUint32(at + 16, arg.byteLength, true);
-      bytes.set(arg, at + 20);
-      at = this.putTrace(at + 20 + arg.byteLength, trace);
+    for (const cursor of cursors) {
+      view.setBigUint64(at, cursor.handle, true);
+      view.setBigUint64(at + 8, cursor.epoch, true);
+      view.setBigUint64(at + 16, cursor.through, true);
+      at += 24;
     }
     return size === bytes.length ? bytes : bytes.subarray(0, size);
   }
@@ -66,7 +103,7 @@ export class SendWindow {
   private spentCalls = 0n;
   private spentBytes = 0n;
 
-  constructor(readonly epoch: bigint, private grant: CallCredit, readonly frameMax: number, private want: WindowWant | undefined) {}
+  constructor(readonly epoch: bigint, private grant: CallCredit, readonly frameMax: number, readonly itemMax: number, readonly argumentMax: number, private want: WindowWant | undefined) {}
 
   apply(epoch: bigint, grant: CallCredit): boolean {
     if (epoch !== this.epoch || grant.calls < this.grant.calls || grant.byte_count < this.grant.byte_count) return false;
@@ -77,19 +114,46 @@ export class SendWindow {
       grant.byte_count - this.spentBytes > grant.share_bytes;
   }
 
+  get nextSend(): bigint { return this.spentCalls; }
+
   refused(): void { this.want = undefined; }
 
   available(): {calls: bigint; bytes: bigint} {
     return {calls: this.grant.calls - this.spentCalls, bytes: this.grant.byte_count - this.spentBytes};
   }
 
-  spend(calls: number, bytes: number): void {
+  *frames(starts: CallStart[]): Generator<Frame> {
+    if (!starts.length) return;
+    let cost = 0, physical = callHeader;
+    for (const start of starts) {
+      const [length, item] = start.values;
+      const header = startHeader(start), price = startCost(length, header, this.frameMax);
+      if (length !== item.arg.length || length > this.argumentMax || price > this.itemMax || header + callHeader > this.frameMax)
+        throw new RangeError('Call item exceeds the negotiated limit');
+      cost += price;
+      physical += header + length;
+    }
     const room = this.available();
-    if (BigInt(calls) > room.calls || BigInt(bytes) > room.bytes || bytes + callHeader > this.frameMax)
-      throw new RangeError('Call credit exceeded');
-    this.smallCallFrame = calls < pipelineBatch;
-    this.spentCalls += BigInt(calls);
-    this.spentBytes += BigInt(bytes);
+    if (BigInt(starts.length) > room.calls || BigInt(cost) > room.bytes ||
+        (physical > this.frameMax && starts.length !== 1)) throw new RangeError('Call credit exceeded');
+    const id = this.spentCalls;
+    this.spentCalls += BigInt(starts.length);
+    this.spentBytes += BigInt(cost);
+    this.smallCallFrame = starts.length < pipelineBatch;
+    if (physical <= this.frameMax) {
+      yield {tag: 'Call', values: [starts, []]};
+      return;
+    }
+    const first = starts[0], item = first.values[1], raw = item.arg;
+    let at = this.frameMax - callHeader - startHeader(first);
+    // Each start owns its item object. The persisted argument bytes stay intact.
+    item.arg = raw.subarray(0, at);
+    yield {tag: 'Call', values: [starts, []]};
+    while (at < raw.length) {
+      const end = Math.min(raw.length, at + this.frameMax - pieceHeader);
+      yield {tag: 'CallPiece', values: [id, at, raw.subarray(at, end)]};
+      at = end;
+    }
   }
 
   flush(depth: number, clock: Clock, pump: () => void): void {
@@ -99,7 +163,7 @@ export class SendWindow {
     else afterTurn(pump);
   }
 
-  request(want: WindowWant): Extract<Frame, {tag: 'Window'}> | undefined {
+  request(want: WindowWant, cursors: SettledCursor[] = []): Extract<Frame, {tag: 'Window'}> | undefined {
     const changed = want.calls !== this.want?.calls || want.byte_count !== this.want?.byte_count || want.head_bytes !== this.want?.head_bytes;
     const room = this.available();
     // Keep the advertised idle floor and any partial grant for the waiting head.
@@ -108,10 +172,10 @@ export class SendWindow {
     const keepBytes = head > this.grant.share_bytes ? head : this.grant.share_bytes;
     const calls = room.calls > keepCalls ? room.calls - keepCalls : 0n;
     const bytes = room.bytes > keepBytes ? room.bytes - keepBytes : 0n;
-    if (!changed && calls === 0n && bytes === 0n) return;
+    if (!changed && calls === 0n && bytes === 0n && !cursors.length) return;
     this.spentCalls += calls;
     this.spentBytes += bytes;
     this.want = want;
-    return {tag: 'Window', values: [this.epoch, want, this.spentCalls, this.spentBytes]};
+    return {tag: 'Window', values: [this.epoch, want, this.spentCalls, this.spentBytes, cursors]};
   }
 }

@@ -76,6 +76,13 @@ type WireWriteProgress: send {
 }
 
 type WireRetainedProgress: send {
+    history: Option[(store.StoreId, u32)],
+    item_max: u64,
+    ordered: Option[Box[WireOrdered]],
+    queue_handles: Map[StreamId, (u64, store.QueueOwner, Latest[bool])],
+    next_handle: u64,
+    queue_ready: Option[Box[Frame]],
+    cursor_valid: Option[Latest[bool]],
     window: Option[Latest[CreditUpdate]],
     announced: Option[Arc[CreditUpdate]],
     head: WireHeadUse,
@@ -154,6 +161,13 @@ fn wire_progress() -> WireProgress {
         requests: wire_request_progress(),
         writes: wire_write_progress(),
         retained: WireRetainedProgress(
+            history: None,
+            item_max: 0u64,
+            ordered: None,
+            queue_handles: map.new(),
+            next_handle: 1u64,
+            queue_ready: None,
+            cursor_valid: None,
             window: None,
             announced: None,
             head: NoHead,
@@ -484,7 +498,7 @@ type WireServiceConfig {
 
 type WireLaunch: shareable + send {
     target: String,
-    digest: Arc[Bytes]
+    release: Arc[Bytes]
 }
 
 type WireServiceGeneration: shareable + send {
@@ -617,7 +631,9 @@ fn wire_plan_local[G: send, H: shareable + inert + send](
         return Ok(LocalRefusal(id, Refused(Deadline)))
     }
     if let Some(check) = argument_check(r, key) {
-        if let Some(take refusal) = validate_argument(check, arg, s.origin.frame_max) {
+        if let Some(
+            take refusal,
+        ) = validate_argument(check, arg, order.max(list.len(arg), s.origin.frame_max)) {
             return Ok(LocalRefusal(id, Refused(take refusal)))
         }
     }
@@ -686,7 +702,7 @@ pub fn wire_service[G: send](
         tasks,
         config,
         launch_target(a),
-        arc.new(result.unwrap(launch_digest())),
+        arc.new(launch_deployment()),
     )
 }
 
@@ -727,7 +743,8 @@ fn wire_service_generation(
         max_subs: config.max_subs,
         n_granted: config.n_granted,
         quota_fixed: wire_fixed_pool_bytes(config) - config.budget + config.n_granted,
-        launch: arc.new(WireLaunch(target: take target, digest: take digest)),
+        launch: arc
+            .new(WireLaunch(target: take target, release: take digest)),
         clock,
         tasks,
     ))
@@ -993,6 +1010,7 @@ fn wire_begin_hello[G: send](
 }
 
 pub type StreamTime: send {
+    queue_limits: (u64, u64),
     now_ms: u64,
     retention_ms: u64,
     stream_max: u64,
@@ -1053,6 +1071,7 @@ pub type ServicePlan: send =
     | Rebound(Option[DigestSlots])
     | PlanRefusal(StreamId, u64, Refusal)
     | PlannedCall(Send, StreamId, Bytes, CallRun, u64)
+    | PlannedOrdered(store.QueueOwner, QueueOperation, Option[Refusal])
     | PlannedCalls(Deque[ServicePlan], bool)
     | PlannedLocal(u64, Caller, Bytes, Bytes, u64, u64)
     | LocalRefusal(u64, Outcome)
@@ -1108,7 +1127,7 @@ fn wire_plan_call[G: send, H: shareable + inert + send](
         at,
         host.mono_ns(s.origin.clock),
         s.budget,
-        s.origin.frame_max,
+        order.max(list.len(arg), s.origin.frame_max),
     )
     let want = CallWant(
         digest: hashed,
@@ -1159,6 +1178,11 @@ fn wire_apply_plan[G: send](
             p,
             take why,
         ) => return wire_refused(mut s, mut work, stream, p, take why),
+        PlannedOrdered(
+            take owner,
+            take op,
+            take why,
+        ) => return wire_post_ordered(s, mut work, take owner, take op, take why),
         PlannedCalls(take plans, _) => {
             let mut pending = take plans
             let previously_batching = work.state.retained.batching
@@ -1572,6 +1596,24 @@ fn wire_service_allocate[G: send, H: shareable + inert + send](
                 let planned = match take call_item {
                     StreamCall(take pending) => wire_plan_call(mut s, r, take pending)?,
                     LocalCall(take pending, at) => wire_plan_local(s, r, take pending, at)?,
+                    OrderedCall(
+                        stream,
+                        take owner,
+                        once,
+                        take pending,
+                        digest,
+                        at,
+                    ) => wire_plan_ordered(
+                        s,
+                        r,
+                        stream,
+                        take owner,
+                        once,
+                        take pending,
+                        digest,
+                        at,
+                    )?,
+
                 }
                 if let PlannedCall(_, _, _, Launched, _) = planned {
                     needs_owner = true
@@ -1726,7 +1768,7 @@ fn wire_carries_complete(f: Frame, tapes: List[OwedGroup]) -> bool noalloc {
             return true
         }
     }
-    if let Batch(_, _, _, groups, _, _) = f {
+    if let Batch(_, _, _, groups, _, _, _) = f {
         for group in groups {
             if let Complete(..) = group {
                 return true
@@ -1734,106 +1776,6 @@ fn wire_carries_complete(f: Frame, tapes: List[OwedGroup]) -> bool noalloc {
         }
     }
     false
-}
-
-fn wire_open_after_flush[G: send](mut s: WireSession[G]) noalloc {
-    if let Flushing(..) = s.seat.handshake {
-        let prior = replace(mut s.seat.handshake, AwaitHello(None))
-        s.seat.handshake = match take prior {
-            Flushing(
-                caller: take caller,
-                entries: take entries,
-            ) => Open(caller: take caller, entries: take entries),
-            take other => take other,
-        }
-    }
-}
-
-fn wire_place_frame[G: send](
-    mut s: WireSession[G],
-    mut work: WireWork,
-) -> Result[Option[Frame], u16] {
-    let prior = replace(mut s.seat.handshake, AwaitHello(None))
-    match take prior {
-        Placing(caller: take caller, entries: take entries, next: next) => {
-            if next == 0u64 {
-                let for_welcome: Caller = clone(caller)
-                if list.len(entries) == 0u64 {
-                    s.seat.handshake = Flushing(caller: take caller, entries: take entries)
-                } else {
-                    s
-                        .seat
-                        .handshake = Placing(caller: take caller, entries: take entries, next: 1u64)
-                }
-                let Some(take sampled) = replace(mut work.state.opening.stream_time, None) else {
-                    return Error(1011u16)
-                }
-                let sample = box.unbox(take sampled)
-                let current = match work.state.retained.window {
-                    Some(window) => latest.read(window),
-                    None => return Error(1011u16),
-                }
-                work
-                    .state
-                    .retained
-                    .announced = if option.is_none(current.refusal)
-                    && option.is_none(current.restore) {
-                    Some(arc.share(current))
-                } else {
-                    Some(arc
-                        .new(CreditUpdate(
-                        sequence: 0u64,
-                        epoch: current.epoch,
-                        grant: current.grant,
-                        refusal: None,
-                        observed: current.observed,
-                        reclaim_head: current.reclaim_head,
-                        restore: None,
-                    )))
-                }
-                if let Some(bookmark) = replace(mut work.state.opening.hello_bookmark, None) {
-                    s.seat.last = order.max(s.seat.last, bookmark.version)
-                }
-                return Ok(Some(Welcome(
-                    take for_welcome,
-                    current.epoch,
-                    current.grant,
-                    int.narrow(s.origin.frame_max),
-                    s.budget,
-                    clone(s.seat.launch.digest),
-                    clone(s.seat.launch.target),
-                    s.seat.n_place,
-                    sample.now_ms,
-                    sample.retention_ms,
-                    sample.position.store,
-                    sample.position.branch,
-                )))
-            }
-            let index = next - 1u64
-            let wire_slot: u32 = int.narrow(index)
-            let answer: Entry = match entries[index].1 {
-                Registered => Ready(wire_slot),
-                Neither => Gone,
-                Gone => Gone,
-            }
-            if index + 1u64 == list.len(entries) {
-                s.seat.handshake = Flushing(caller: take caller, entries: take entries)
-            } else {
-                s
-                    .seat
-                    .handshake = Placing(
-                    caller: take caller,
-                    entries: take entries,
-                    next: next + 1u64,
-                )
-            }
-            Ok(Some(Placed(take answer)))
-        },
-        take other => {
-            s.seat.handshake = take other
-            wire_take_output(s, mut work)
-        },
-    }
 }
 
 fn wire_credit_frame(mut work: WireWork) -> Option[Frame] {
@@ -1955,6 +1897,11 @@ fn wire_step_input[G: send](
             return Ok(())
         },
         WPoll(writable) => {
+            if let Some(valid) = work.state.retained.cursor_valid {
+                if !latest.read(valid) {
+                    return Error(1008u16)
+                }
+            }
             wire_poll_admit(mut s, mut work)
             wire_room_sync(s, mut work)
             if !writable {
@@ -1963,6 +1910,10 @@ fn wire_step_input[G: send](
             wire_open_after_flush(mut s)
             if let Placing(..) = s.seat.handshake {
                 frame = wire_place_frame(mut s, mut work)?
+                return Ok(())
+            }
+            if let Some(take ready) = replace(mut work.state.retained.queue_ready, None) {
+                frame = Some(box.unbox(take ready))
                 return Ok(())
             }
             // A Pong goes ahead of credit and content, so its delay is the link's.
@@ -1979,6 +1930,12 @@ fn wire_step_input[G: send](
                 return Ok(())
             }
             frame = wire_take_output(s, mut work)?
+            if option.is_none(frame) {
+                frame = wire_ordered_output(s, mut work)?
+                if let Some(Batch(version, ..)) = frame {
+                    s.seat.last = version
+                }
+            }
             return Ok(())
         },
         _ => wire_owned_input(mut s, mut work, replace(mut input, WDrained))?,
@@ -2000,6 +1957,7 @@ fn wire_owned_input[G: send](
     take input: ServiceInput,
 ) -> Result[(), u16] {
     match take input {
+        WArgumentEnded(take failure) => return wire_end_argument(mut s, mut work, box.unbox(take failure)),
         WAttach(_, take me, take pub_to, take offered) => {
             s.me = Some(take me);
             s.publisher = Some(take pub_to);
@@ -2035,40 +1993,74 @@ fn wire_owned_input[G: send](
                 work.state.opening.hello_bookmark = bookmark
                 wire_begin_hello(s, mut work, take token)?
             },
-            Call(take calls, take local) => {
+            Call(take items, take cursors) => {
                 if let Open(..) = s.seat.handshake {} else {
                     return Error(1008u16)
                 }
+                wire_report_cursors(s, mut work, cursors)?
                 let mut index = 0u64
-                for take item in calls {
+                for take start in items {
                     let Some(parts) = deque.get(work.state.requests.call_credits, index) else {
                         return Error(1007u16)
                     }
-                    let digest = parts.digest
                     index += 1u64
-                    let CallItem(
-                        stream,
-                        p,
-                        slot: wire_slot,
-                        deadline_ms,
-                        arg: take arg,
-                        ..,
-                    ) = take item
-                    list.push(
-                        mut s.calls.pending,
-                        StreamCall(WirePending(
-                            digest,
-                            stream,
-                            p,
-                            wire_slot,
-                            deadline: deadline_ms,
-                            arg: take arg,
+                    match take start {
+                        StreamStart(length, take item) => {
+                            if int.widen(length) != list.len(item.arg) {
+                                return Error(1007u16)
+                            }
+                            let CallItem(
+                                stream,
+                                p,
+                                slot: wire_slot,
+                                deadline_ms,
+                                arg: take arg,
+                                ..,
+                            ) = take item
+                            list.push(
+                                mut s.calls.pending,
+                                StreamCall(WirePending(
+                                    digest: parts.digest,
+                                    stream,
+                                    p,
+                                    wire_slot,
+                                    deadline: deadline_ms,
+                                    arg: take arg,
+                                    at,
+                                )),
+                            )
+                        },
+                        LocalStart(length, take item) => {
+                            if int.widen(length) != list.len(item.arg) {
+                                return Error(1007u16)
+                            }
+                            list.push(mut s.calls.pending, LocalCall(take item, at))
+                        },
+                        NumberedStart(
+                            length,
+                            take item,
+                        ) => wire_accept_ordered(
+                            mut s,
+                            work,
+                            length,
+                            take item,
+                            false,
+                            parts.digest,
                             at,
-                        )),
-                    )
-                }
-                for take item in local {
-                    list.push(mut s.calls.pending, LocalCall(take item, at))
+                        )?,
+                        OnceStart(
+                            length,
+                            take item,
+                        ) => wire_accept_ordered(
+                            mut s,
+                            work,
+                            length,
+                            take item,
+                            true,
+                            parts.digest,
+                            at,
+                        )?,
+                    }
                 }
                 work.state.requests.plan_call = true
             },
@@ -2086,6 +2078,8 @@ fn wire_owned_input[G: send](
                     wire_room_sync(s, mut work)
                 }
             },
+            Window(_, _, _, _, take cursors) => wire_report_cursors(s, mut work, cursors)?,
+            QueueResume(take claim) => wire_resume_queue(s, mut work, take claim)?,
             // One Latest at a time; a second while one is read is a protocol error.
             Latest(id) => {
                 let Open(caller, entries: _) = view s.seat.handshake else {
@@ -2203,7 +2197,7 @@ pub fn wire_target_service[G: send](
         tasks,
         config,
         take target,
-        arc.new(result.unwrap(launch_digest())),
+        arc.new(launch_deployment()),
     )
 }
 

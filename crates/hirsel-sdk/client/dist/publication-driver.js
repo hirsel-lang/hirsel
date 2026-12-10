@@ -1,3 +1,9 @@
+/**
+ * @import {Item} from './queues.js'
+ */
+/**
+ * @import {QueueReply} from './protocol/frame.js'
+ */
 import { eventCallback } from './event.js';
 /**
  * @import {BatchFrame, Sub} from './image.js'
@@ -59,7 +65,7 @@ function codecFate({ intent, deliveryVersion, outcome, localRefusal }, state) {
  * @typedef {{ readonly fate: Fate; readonly call?: Waiter }} Delivery
  */
 /**
- * @typedef {{ phase(): Phase; state(): KernelState; owed(): RecoveryIdentity[]; run(event: Event): Promise<void>; reduce(event: KernelEvent): Transition; inspectOutcomes(done: readonly Done[], local: readonly LocalDone[]): ReadonlyMap<bigint, number> | undefined; collectAnswers(rows: readonly Done[], version: bigint, seen: Set<Lane>, out: Completion[]): void; complete(done: readonly Completion[]): Promise<void>; outcomes(rows: readonly Done[], version: bigint): Promise<void>; finishLocal(id: bigint, outcome: Outcome<Uint8Array>, version?: bigint): Promise<void>; incompatible(code: number, epoch: number): Promise<void>; resubscribe(): Promise<void>; pump(): void; published(subs: readonly Sub[]): void }} Session
+ * @typedef {{ phase(): Phase; state(): KernelState; owed(): RecoveryIdentity[]; run(event: Event): Promise<void>; reduce(event: KernelEvent): Transition; inspectOutcomes(done: readonly Done[], local: readonly LocalDone[]): ReadonlyMap<bigint, number> | undefined; collectAnswers(rows: readonly Done[], version: bigint, seen: Set<Lane>, out: Completion[]): void; complete(done: readonly Completion[]): Promise<void>; outcomes(rows: readonly Done[], version: bigint): Promise<void>; adjacent(frames: readonly BatchFrame[], publish: (frame: BatchFrame) => Promise<boolean>): Promise<boolean | undefined>; handoff(publish: () => boolean): Promise<boolean>; ordered(rows: readonly QueueReply[], version: bigint): Promise<boolean>; finishLocal(id: bigint, outcome: Outcome<Uint8Array>, version?: bigint): Promise<void>; incompatible(code: number, epoch: number): Promise<void>; resubscribe(): Promise<void>; pump(): void; published(subs: readonly Sub[]): void }} Session
  */
 export class PublicationDriver {
     subscriptions;
@@ -112,7 +118,7 @@ export class PublicationDriver {
      * @param {Frame} [frame]
      * @param {Extract<CodecPublication, {tag: 'Batch'}>['value']['groups']} [groups]
      * @param {RecoveryIdentity[]} [owed]
-     * @returns {void}
+     * @returns {boolean}
      */
     emit(unit, frame, groups = [], owed) {
         const fates = unit.tag === 'Room' || unit.tag === 'Latest' ? [] : unit.fates.map(fate => codecFate(fate, this.session.state()));
@@ -152,11 +158,11 @@ export class PublicationDriver {
             }
         }
         this.session.reduce({ tag: 'Offer', unit: encoded, fates: 'fates' in unit ? unit.fates : undefined, frame, owed });
-        this.publishPage(unit);
+        return this.publishPage(unit);
     }
     /**
      * @param {Publication} unit
-     * @returns {void}
+     * @returns {boolean}
      */
     publishPage(unit) {
         const budget = (/**
@@ -165,7 +171,7 @@ export class PublicationDriver {
         (this.session.state().open)).hard;
         const pulled = this.session.reduce({ tag: 'Host', value: { tag: 'Pull', value: budget } }).pull;
         if (pulled.tag !== 'Some' || pulled.value.tag !== 'Page')
-            return;
+            return false;
         const { id, unit: page } = pulled.value.value;
         try {
             /**
@@ -175,6 +181,7 @@ export class PublicationDriver {
                 ? { tag: 'Ended', reason: 'Capacity', fates: [], capacity: page.value.reason.value } : unit;
             for (const listen of [...this.observers])
                 eventCallback(() => listen(visible));
+            return visible === unit;
         }
         finally {
             this.session.reduce({ tag: 'Host', value: { tag: 'Release', value: id } });
@@ -239,6 +246,59 @@ export class PublicationDriver {
         if (phase.tag !== 'Ready') {
             for (const frame of frames)
                 await this.session.run({ tag: 'Frame', frame, epoch });
+            return;
+        }
+        if (frames[0].values[6].length) {
+            let count = 0, prior = phase.version;
+            for (const frame of frames) {
+                if (frame.values[0] < prior || !frameFits(this.session.state(), frame))
+                    break;
+                prior = frame.values[0];
+                count++;
+            }
+            if (count === 1)
+                await this.receive(frames[0], epoch);
+            if (count > 1) {
+                this.deliveries = [];
+                /**
+                 * @type {boolean | undefined}
+                 */
+                let ok;
+                try {
+                    ok = await this.session.adjacent(frames.slice(0, count), async (frame) => {
+                        const own = this.takeDeliveries();
+                        this.deliveries = [];
+                        const version = frame.values[0];
+                        if (!current(this.session.phase(), { epoch }))
+                            return false;
+                        await this.session.run({ tag: 'PublishedVersion', epoch, version });
+                        this.version = version;
+                        return this.session.handoff(() => this.publishBatch(version, [], [], own, frame));
+                    });
+                }
+                finally {
+                    this.deliveries = undefined;
+                }
+                if (ok === undefined) {
+                    for (const frame of frames.slice(0, count)) {
+                        if (!current(this.session.phase(), { epoch }))
+                            return;
+                        await this.receive(frame, epoch);
+                    }
+                }
+                else if (!ok) {
+                    await this.session.incompatible(1008, epoch);
+                    return;
+                }
+            }
+            if (count < frames.length) {
+                if (frames[count].values[0] < prior)
+                    await this.session.incompatible(1008, epoch);
+                else
+                    await this.capacity(frames[count], epoch);
+            }
+            this.subscriptions.flushRooms();
+            this.session.pump();
             return;
         }
         // One driver write can settle several units. Each owns its frame's version
@@ -337,21 +397,38 @@ export class PublicationDriver {
             }
             const { cleared } = this;
             this.deliveries = [];
+            const ordered = (/**
+             * @type {QueueReply[]}
+             */
+            (frame.values.at(-1)));
+            if (ordered.length && !await this.session.ordered(ordered, version)) {
+                this.deliveries = undefined;
+                await this.session.incompatible(1008, epoch);
+                return;
+            }
             await this.session.outcomes(outcomes, version);
             if (local.length !== 0)
                 await this.localOutcomes(local, version);
             const delivered = this.takeDeliveries(order);
             if (!current(this.session.phase(), { epoch }) || cleared !== this.cleared) {
-                this.publishBatch(version, [], [], delivered);
+                if (!ordered.length)
+                    this.publishBatch(version, [], [], delivered);
                 return;
             }
             await this.session.run({ tag: 'PublishedVersion', epoch, version });
             this.version = version;
-            const { content, seatLosses, subs } = this.subscriptions.commit(staged);
-            for (const notify of seatLosses)
-                eventCallback(notify);
-            this.publishBatch(version, content, staged.events, delivered, frame, staged.groups);
-            this.session.published(subs);
+            const publish = () => {
+                const { content, seatLosses, subs } = this.subscriptions.commit(staged);
+                for (const notify of seatLosses)
+                    eventCallback(notify);
+                const visible = this.publishBatch(version, content, staged.events, delivered, frame, staged.groups);
+                this.session.published(subs);
+                return visible;
+            };
+            if (!ordered.length)
+                publish();
+            else if (!await this.session.handoff(publish))
+                await this.session.incompatible(1008, epoch);
         }
         else if (frame.tag === 'Reset') {
             const [version, , , outcomes, local] = frame.values;
@@ -361,6 +438,15 @@ export class PublicationDriver {
                 return;
             }
             this.deliveries = [];
+            const ordered = (/**
+             * @type {QueueReply[]}
+             */
+            (frame.values.at(-1)));
+            if (ordered.length && !await this.session.ordered(ordered, version)) {
+                this.deliveries = undefined;
+                await this.session.incompatible(1008, epoch);
+                return;
+            }
             await this.session.outcomes(outcomes, version);
             if (local.length !== 0)
                 await this.localOutcomes(local, version);
@@ -372,8 +458,18 @@ export class PublicationDriver {
             if (current(this.session.phase(), { epoch })) {
                 await this.session.run({ tag: 'PublishedVersion', epoch, version });
             }
-            this.emit({ tag: 'Gap', after, handles, events, fates: delivered.map(row => row.fate) }, frame);
-            this.deliver(delivered);
+            const publish = () => {
+                const visible = this.emit({ tag: 'Gap', after, handles, events, fates: delivered.map(row => row.fate) }, frame);
+                if (visible)
+                    this.deliver(delivered);
+                return visible;
+            };
+            if (!ordered.length)
+                publish();
+            else if (!await this.session.handoff(publish)) {
+                await this.session.incompatible(1008, epoch);
+                return;
+            }
             if (current(this.session.phase(), { epoch })) {
                 await this.session.resubscribe();
             }
@@ -406,6 +502,27 @@ export class PublicationDriver {
                 this.emit({ tag: 'Ended', handle: sub.handle, reason, fates: [] }, frame);
             }
         }
+    }
+    /**
+     * @param {readonly Item[]} items
+     * @returns {boolean}
+     */
+    recovered(items) {
+        const deliveries = items.map(({ call, record }) => ({
+            call, fate: { intent: record.intent, outcome: (/**
+                 * @type {import("./persistence.js").OwedDelivery}
+                 */
+                (record.delivery)).outcome, deliveryVersion: (/**
+                 * @type {import("./persistence.js").OwedDelivery}
+                 */
+                (record.delivery)).version },
+        }));
+        const { handles, events } = this.subscriptions.clear();
+        this.session.reduce({ tag: 'RetireInstances' });
+        const visible = this.emit({ tag: 'Gap', after: this.version, handles, events, fates: deliveries.map(row => row.fate) });
+        if (visible)
+            this.deliver(deliveries);
+        return visible;
     }
     /**
      * @param {Delivery} delivery
@@ -457,11 +574,13 @@ export class PublicationDriver {
      * @param {readonly Delivery[]} deliveries
      * @param {Frame} [frame]
      * @param {Extract<CodecPublication, {tag: 'Batch'}>['value']['groups']} [groups]
-     * @returns {void}
+     * @returns {boolean}
      */
     publishBatch(version, content, events, deliveries, frame, groups) {
-        this.emit({ tag: 'Batch', ...(version !== undefined && { version }), content, events, fates: deliveries.map(row => row.fate) }, frame, groups);
-        this.deliver(deliveries);
+        const visible = this.emit({ tag: 'Batch', ...(version !== undefined && { version }), content, events, fates: deliveries.map(row => row.fate) }, frame, groups);
+        if (visible)
+            this.deliver(deliveries);
+        return visible;
     }
     /**
      * @param {readonly Delivery[]} deliveries

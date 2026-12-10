@@ -1,14 +1,15 @@
+import {OrderedDispatch} from './ordered.js';
 import {ClientError, connectionError, type BoundSettings, type Options, type State} from './client-api.js';
 import {defaultClock, type Clock, type Socket} from './browser.js';
-import {runMemoryInstallation, maxU64, randomGeneration, type Caller, type Installation,
+import {fresh, runMemoryInstallation, maxU64, randomGeneration, type Caller, type Installation,
   type Lease, type QueueEdits, type StreamEdits, type StreamId, type StreamRecord} from './persistence.js';
 import {Subscriptions} from './subscriptions.js';
 import {Snapshots} from './snapshots.js';
 import {eventCallback} from './event.js';
 import {PublicationDriver} from './publication-driver.js';
 import {credential, type Event, type Phase} from './state.js';
-import {step, type KernelEvent, type KernelState, type SessionAction, type Transition} from './kernel.js';
-import type {Completion as DriverCompletion, DriverRequest, StepEffect} from './protocol/step.js';
+import {pendingIntents, step, type KernelEvent, type KernelState, type SessionAction, type Transition} from './kernel.js';
+import type {Completion as DriverCompletion, DriverRequest, PendingIntent, StepEffect} from './protocol/step.js';
 import {RecoveryDriver} from './recovery-driver.js';
 import {Fifo} from './fifo.js';
 import {Inbox} from './inbox.js';
@@ -16,7 +17,7 @@ import type {Done, Frame, Want, WindowWant} from './protocol/frame.js';
 import {LeasedStreams, PendingLanes, owedRecoveries, collectAnswers, inspectOutcomes,
   KeyedTime, type Binding, type Completion, type FindBinding, type Lane, type Leased, type QueuedCall} from './lanes.js';
 import {Queues, type Item} from './queues.js';
-import {credentialUsable, HttpAuthority} from './delivery.js';
+import {credentialUsable, HttpAuthority, ReleaseObserver} from './delivery.js';
 import type {Outcome} from './outcome.js';
 
 // The state of one open client and the plumbing every part of it shares: the serialized work
@@ -81,6 +82,8 @@ export abstract class Session {
   }
   protected calls = new Fifo<QueuedCall>();
   protected readonly queues: Queues;
+  protected readonly ordered: OrderedDispatch;
+  protected readonly release = new ReleaseObserver();
   protected readonly snapshots: Snapshots;
   protected readyResolve!: () => void;
   protected readyReject!: (error: unknown) => void;
@@ -103,6 +106,23 @@ export abstract class Session {
       enqueue: fn => this.enqueue(fn), pump: () => this.schedulePump(), expired: item => this.expire(item),
       timeout: call => this.drop(call, {}),
       leaseLost: () => this.apply({tag: 'LeaseLost', value: this.kernel.lease ?? 0n})});
+    this.ordered = new OrderedDispatch({
+      fence: async state => {
+        await this.writeStorage(fresh(state.installation));
+        await this.snapshots.clear();
+        await this.run({tag: 'Stop', state: 'Fenced', outcome: 'LocallyUnknown'});
+      },
+      capacity: (stream, p, request, reply) => eventCallback(() => options.onQueueCapacity?.(stream, p, request, reply)),
+      recovered: items => this.publications.recovered(items), resubscribe: () => this.subscribeAll(),
+      gone: slot => this.absent.has(slot),
+      queues: this.queues, caller: () => this.caller, now: () => this.keyed.now(),
+      clock: () => this.clock.now(), deadline: () => this.settings.deadlineMs,
+      current: () => this.phase.tag === 'Ready' && this.socket !== undefined,
+      transact: fn => this.installation(fn), save: state => this.writeStorage(state),
+      patch: (records, intents) => this.patchStorage(records, intents),
+      send: frame => this.writeFrame(frame, this.phase.epoch), pump: () => this.schedulePump(),
+      retry: (ms, fn) => this.clock.set(fn, ms), fail: () => this.incompatible(1008),
+    });
     this.httpAuthority = new HttpAuthority(() => this.state, () => credential(this.phase), options.credential !== undefined,
       (cause, retried) => this.run({tag: retried ? 'Unbound' : 'CredentialLost', cause}),
       work => this.enqueue(work));
@@ -119,6 +139,9 @@ export abstract class Session {
       collectAnswers: (rows, version, seen, out) => collectAnswers(this.streams, rows, version, seen, out, true),
       complete: done => this.completeCalls(done),
       outcomes: (rows, version) => this.outcomes(rows, version),
+      adjacent: (frames, publish) => this.ordered.adjacent(frames, publish),
+      handoff: publish => this.ordered.handoff(publish),
+      ordered: (rows, version) => this.ordered.answers(rows, version),
       finishLocal: (id, outcome, version) => this.finishLocal(id, outcome, version),
       incompatible: (code, epoch) => this.incompatible(code, epoch),
       resubscribe: () => this.subscribeAll(),
@@ -164,6 +187,18 @@ export abstract class Session {
     // The snapshots go when the binding ends (CLIENT-SPEC §6 "Image snapshot").
     if (state === 'Unbound' || state === 'BindingRevoked') void this.enqueue(() => this.snapshots.clear()).catch(() => {});
     for (const listen of [...this.stateListeners]) eventCallback(() => listen(state, this.closeCode));
+  }
+  /** The session Caller's intents, in every connection state. */
+  pending(): Omit<PendingIntent, 'arguments'>[];
+  pending(access: 'arguments'): PendingIntent[];
+  pending(access?: 'arguments'): (PendingIntent | Omit<PendingIntent, 'arguments'>)[] {
+    return pendingIntents(this.kernel, access === 'arguments');
+  }
+  /** The export key and decoded arguments of an intent whose entry, with its fingerprints and
+   * recovery, is one the loaded bindings name; undefined if no canonical key is available. */
+  decodeIntent(intent: Pick<PendingIntent, 'entry' | 'arguments'>): {key: string; args: unknown} | undefined {
+    const slot = this.kernel.findWant(intent.entry), stub = slot === undefined ? undefined : this.options.stubs?.[slot];
+    return typeof stub?.key === 'string' ? {key: stub.key, args: stub.args.decode(intent.arguments)} : undefined;
   }
   /** Reports each later change of `state`, with the close code that caused it when there is one. */
   observeState(listener: (state: State, lastCloseCode?: number) => void): () => void {
@@ -228,6 +263,7 @@ export abstract class Session {
   }
   protected request(request: DriverRequest): bigint { return this.effect(request).operation; }
 
+  protected abstract writeFrame(frame: Frame, epoch: number, operation?: bigint): void;
   protected async writeStorage(state: Installation): Promise<void> {
     await this.recovery.commit({state, lease: this.kernel.lease ?? 0n,
       streams: this.recovery.streams(this.lanes.values(), state.streams, this.caller),

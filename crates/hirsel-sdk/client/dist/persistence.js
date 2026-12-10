@@ -2,6 +2,7 @@
  * @import {Caller, StreamId, Want} from './protocol/frame.js'
  */
 import { equal } from './image.js';
+import { StorageVersion } from './client-api.js';
 /**
  * @import {Outcome} from './outcome.js'
  */
@@ -16,12 +17,18 @@ export const formContentType = 'application/x-www-form-urlencoded';
  * @typedef {Exclude<Outcome<Uint8Array>, {tag: 'Abandoned' | 'InDoubt'}> | {tag: 'LocalRefusal'; value: string}} RetainedOutcome
  */
 /**
- * @typedef {{ readonly queue: bigint; readonly key: string; readonly order: bigint; readonly intent: bigint; readonly caller: Caller | null; readonly want: Want; readonly args: Uint8Array; readonly at: number; readonly deadlineMs?: number; readonly sent?: true; readonly retained?: {readonly outcome: RetainedOutcome; readonly deliveryVersion?: bigint} }} Stored
+ * @typedef {{ readonly unit: bigint; readonly index: number; readonly epoch: bigint; readonly stream: string; readonly version?: bigint; readonly outcome: Exclude<Outcome<Uint8Array>, {tag: 'Abandoned' | 'InDoubt'}> }} OwedDelivery
  */
 /**
- * @typedef {{ readonly caller: Caller | null; next: bigint; pending?: Pending; retired: boolean; readonly id?: StreamId; minter: bigint | null; sent: boolean }} StreamRecord
+ * @typedef {{ readonly queue: bigint; readonly key: string; readonly order: bigint; readonly intent: bigint; readonly caller: Caller | null; readonly want: Want; readonly args: Uint8Array; readonly at: number; readonly deadlineMs?: number; readonly position?: bigint; readonly sent?: true; readonly delivery?: OwedDelivery; readonly retained?: {readonly outcome: RetainedOutcome; readonly deliveryVersion?: bigint} }} Stored
  */
-export const RECOVERY_VERSION = 7;
+/**
+ * @typedef {{ token: bigint; epoch: bigint; genesis: boolean; history: {hi: bigint; lo: bigint}; branch: number; settled?: bigint; allocated?: bigint }} QueueHeader
+ */
+/**
+ * @typedef {{ ordered?: QueueHeader; readonly caller: Caller | null; next: bigint; pending?: Pending; retired: boolean; readonly id?: StreamId; minter: bigint | null; sent: boolean }} StreamRecord
+ */
+export const RECOVERY_VERSION = 8;
 /**
  * @typedef {{ readonly version: typeof RECOVERY_VERSION; readonly installation: bigint; readonly generation: bigint; caller: Caller | null; directory: string[]; streams: Record<string, StreamRecord>; queue: Record<string, Stored> }} Installation
  */
@@ -272,10 +279,19 @@ export function randomGeneration() {
     return bytes.reduce((n, b) => (n << 32n) | BigInt(b), 0n);
 }
 /**
+ * @param {{version?: number} | null} value
+ * @returns {void}
+ */
+function checkVersion(value) {
+    if (typeof value?.version === 'number' && value.version !== RECOVERY_VERSION)
+        throw new StorageVersion(value.version, RECOVERY_VERSION);
+}
+/**
  * @param {Installation} s
  * @returns {boolean}
  */
 export function intact(s) {
+    checkVersion(s);
     if (s.version !== RECOVERY_VERSION || typeof s.installation !== 'bigint' ||
         typeof s.generation !== 'bigint' || !recordMap(s.queue) || !validBound(s.caller))
         return false;
@@ -341,12 +357,15 @@ function reviveState(value) {
  * @param {string} text
  * @returns {unknown}
  */
-function parseRecoveryValue(text) {
+function parseRecoveryValue(text, installation = false) {
     try {
-        return reviveState(JSON.parse(text));
+        const value = JSON.parse(text);
+        if (installation)
+            checkVersion(value);
+        return reviveState(value);
     }
     catch (error) {
-        if (error instanceof CorruptState)
+        if (error instanceof CorruptState || error instanceof StorageVersion)
             throw error;
         throw new CorruptState('unreadable client state');
     }
@@ -359,7 +378,7 @@ export function decodeState(text) {
     const state = (/**
      * @type {Installation}
      */
-    (parseRecoveryValue(text)));
+    (parseRecoveryValue(text, true)));
     if (!state || state.version !== RECOVERY_VERSION || !token(state.generation) || !token(state.installation)
         || !validDirectory(state.directory) || !recordMap(state.streams) || !validBound(state.caller)
         || !recordMap(state.queue))
@@ -566,14 +585,27 @@ function validStored(r, key) {
     if (!r || !token(r.queue) || !u64(r.order) || key !== queueKey(r.queue, r.order) || !token(r.intent)
         || typeof r.key !== 'string' || !validBound(r.caller) || !want(r.want) || !(r.args instanceof Uint8Array)
         || !Number.isSafeInteger(r.at) || r.at < 0 || (r.deadlineMs !== undefined && !u32(r.deadlineMs))
-        || (r.sent !== undefined && r.sent !== true))
+        || (r.position !== undefined && !u64(r.position)) || (r.sent !== undefined && r.sent !== true))
         return false;
+    if (r.delivery !== undefined) {
+        const d = r.delivery;
+        if (!d || !u64(d.unit) || !u32(d.index) || !u64(d.epoch) || !streamKey(d.stream)
+            || (d.version !== undefined && !u64(d.version)) || !validOutcome(d.outcome))
+            return false;
+    }
     if (r.retained === undefined)
         return true;
     const { outcome, deliveryVersion } = r.retained;
     if (!outcome || (deliveryVersion !== undefined && !u64(deliveryVersion)))
         return false;
-    switch (outcome.tag) {
+    return validOutcome(outcome);
+}
+/**
+ * @param {RetainedOutcome} outcome
+ * @returns {boolean}
+ */
+function validOutcome(outcome) {
+    switch (outcome?.tag) {
         case 'Returned': return outcome.value instanceof Uint8Array;
         case 'LocalRefusal': return typeof outcome.value === 'string' && localRefusal.test(outcome.value);
         case 'Failed':
@@ -619,6 +651,14 @@ function validRecord(r, name) {
         typeof r.retired !== 'boolean' || typeof r.sent !== 'boolean' ||
         (r.minter !== null && !token(r.minter)))
         return false;
+    if (r.ordered) {
+        const h = r.ordered;
+        if (!r.id || r.pending || !token(h.token) || !u64(h.epoch) || typeof h.genesis !== 'boolean'
+            || !h.history || !u64(h.history.hi) || !u64(h.history.lo) || !u32(h.branch)
+            || (h.allocated !== undefined && !u64(h.allocated))
+            || (h.settled !== undefined && (!u64(h.settled) || h.allocated === undefined || h.settled > h.allocated)))
+            return false;
+    }
     if (r.id === undefined) {
         return name.startsWith('pending-') && r.next === 0n && !r.pending && !r.sent && r.minter === null;
     }
@@ -692,7 +732,7 @@ export async function replaceStream(storage, state, previous, stream, record, ke
 export async function leaseIdleStream(storage, state, caller, held) {
     for (const name of state.directory) {
         const record = state.streams[name];
-        if (held.has(name) || record.retired || record.pending || !sameCaller(record.caller, caller))
+        if (record.ordered || held.has(name) || record.retired || record.pending || !sameCaller(record.caller, caller))
             continue;
         const lease = await storage.lock(streamLock(state, name), false);
         if (!lease)
@@ -731,7 +771,7 @@ export async function leaseStreams(storage, state) {
         for (const n of state.directory) {
             const record = state.streams[n];
             const own = record.caller === null || sameCaller(record.caller, state.caller);
-            if (record.retired || !own || (leased.length > 0 && !record.pending))
+            if (record.ordered || record.retired || !own || (leased.length > 0 && !record.pending))
                 continue;
             const lease = await storage.lock(streamLock(state, n), false);
             if (!lease)

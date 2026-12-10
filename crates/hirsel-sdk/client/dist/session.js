@@ -1,3 +1,4 @@
+import { OrderedDispatch } from './ordered.js';
 /**
  * @import {BoundSettings, Options, State} from './client-api.js'
  */
@@ -9,7 +10,7 @@ import { defaultClock } from './browser.js';
 /**
  * @import {Caller, Installation, Lease, QueueEdits, StreamEdits, StreamId, StreamRecord} from './persistence.js'
  */
-import { runMemoryInstallation, maxU64, randomGeneration } from './persistence.js';
+import { fresh, runMemoryInstallation, maxU64, randomGeneration } from './persistence.js';
 import { Subscriptions } from './subscriptions.js';
 import { Snapshots } from './snapshots.js';
 import { eventCallback } from './event.js';
@@ -21,9 +22,9 @@ import { credential } from './state.js';
 /**
  * @import {KernelEvent, KernelState, SessionAction, Transition} from './kernel.js'
  */
-import { step } from './kernel.js';
+import { pendingIntents, step } from './kernel.js';
 /**
- * @import {Completion as DriverCompletion, DriverRequest, StepEffect} from './protocol/step.js'
+ * @import {Completion as DriverCompletion, DriverRequest, PendingIntent, StepEffect} from './protocol/step.js'
  */
 import { RecoveryDriver } from './recovery-driver.js';
 import { Fifo } from './fifo.js';
@@ -39,7 +40,7 @@ import { LeasedStreams, PendingLanes, owedRecoveries, collectAnswers, inspectOut
  * @import {Item} from './queues.js'
  */
 import { Queues } from './queues.js';
-import { credentialUsable, HttpAuthority } from './delivery.js';
+import { credentialUsable, HttpAuthority, ReleaseObserver } from './delivery.js';
 /**
  * @import {Outcome} from './outcome.js'
  */
@@ -206,6 +207,11 @@ export class Session {
      */
     queues;
     /**
+     * @type {OrderedDispatch}
+     */
+    ordered;
+    release = new ReleaseObserver();
+    /**
      * @type {Snapshots}
      */
     snapshots;
@@ -264,6 +270,23 @@ export class Session {
             enqueue: fn => this.enqueue(fn), pump: () => this.schedulePump(), expired: item => this.expire(item),
             timeout: call => this.drop(call, {}),
             leaseLost: () => this.apply({ tag: 'LeaseLost', value: this.kernel.lease ?? 0n }) });
+        this.ordered = new OrderedDispatch({
+            fence: async (state) => {
+                await this.writeStorage(fresh(state.installation));
+                await this.snapshots.clear();
+                await this.run({ tag: 'Stop', state: 'Fenced', outcome: 'LocallyUnknown' });
+            },
+            capacity: (stream, p, request, reply) => eventCallback(() => options.onQueueCapacity?.(stream, p, request, reply)),
+            recovered: items => this.publications.recovered(items), resubscribe: () => this.subscribeAll(),
+            gone: slot => this.absent.has(slot),
+            queues: this.queues, caller: () => this.caller, now: () => this.keyed.now(),
+            clock: () => this.clock.now(), deadline: () => this.settings.deadlineMs,
+            current: () => this.phase.tag === 'Ready' && this.socket !== undefined,
+            transact: fn => this.installation(fn), save: state => this.writeStorage(state),
+            patch: (records, intents) => this.patchStorage(records, intents),
+            send: frame => this.writeFrame(frame, this.phase.epoch), pump: () => this.schedulePump(),
+            retry: (ms, fn) => this.clock.set(fn, ms), fail: () => this.incompatible(1008),
+        });
         this.httpAuthority = new HttpAuthority(() => this.state, () => credential(this.phase), options.credential !== undefined, (cause, retried) => this.run({ tag: retried ? 'Unbound' : 'CredentialLost', cause }), work => this.enqueue(work));
         this.snapshots = new Snapshots(options.storage, settings.imagesBytes, () => this.caller, sub => bindingFor(sub.want)?.kind === 'query');
         this.kernel = opened;
@@ -277,6 +300,9 @@ export class Session {
             collectAnswers: (rows, version, seen, out) => collectAnswers(this.streams, rows, version, seen, out, true),
             complete: done => this.completeCalls(done),
             outcomes: (rows, version) => this.outcomes(rows, version),
+            adjacent: (frames, publish) => this.ordered.adjacent(frames, publish),
+            handoff: publish => this.ordered.handoff(publish),
+            ordered: (rows, version) => this.ordered.answers(rows, version),
             finishLocal: (id, outcome, version) => this.finishLocal(id, outcome, version),
             incompatible: (code, epoch) => this.incompatible(code, epoch),
             resubscribe: () => this.subscribeAll(),
@@ -357,6 +383,23 @@ export class Session {
             void this.enqueue(() => this.snapshots.clear()).catch(() => { });
         for (const listen of [...this.stateListeners])
             eventCallback(() => listen(state, this.closeCode));
+    }
+    /**
+     * @param {'arguments'} [access]
+     * @returns {(PendingIntent | Omit<PendingIntent, 'arguments'>)[]}
+     */
+    pending(access) {
+        return pendingIntents(this.kernel, access === 'arguments');
+    }
+    /** The export key and decoded arguments of an intent whose entry, with its fingerprints and
+     * recovery, is one the loaded bindings name; undefined if no canonical key is available. */
+    /**
+     * @param {Pick<PendingIntent, 'entry' | 'arguments'>} intent
+     * @returns {{key: string; args: unknown} | undefined}
+     */
+    decodeIntent(intent) {
+        const slot = this.kernel.findWant(intent.entry), stub = slot === undefined ? undefined : this.options.stubs?.[slot];
+        return typeof stub?.key === 'string' ? { key: stub.key, args: stub.args.decode(intent.arguments) } : undefined;
     }
     /** Reports each later change of `state`, with the close code that caused it when there is one. */
     /**

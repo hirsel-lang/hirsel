@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
 """Regenerate the Runner frame schema used by the SDK and terminal client."""
 import argparse
-import json
 import os
 from pathlib import Path
 import subprocess
 import tempfile
 
-from store_tests import ROOT, inputs
+from store_tests import ROOT, inputs, place_fixture
 
 
 PROBE = """pub fn main(out: Stdout) -> Result[(), Exit] waits {
@@ -27,18 +26,13 @@ def generate(root, compiler, runtime):
         work = Path(directory)
         source = work / 'probe.hirsel'
         source.write_text(PROBE)
-        manifest = inputs(root, package='runner')
-        manifest['packages'].append({
-            'package': {'name': 'frame_schema', 'version': '1'},
-            'dependencies': [{'name': name, 'version': '1'} for name in ('core', 'std', 'runner')],
-            'sources': [{'file': str(source), 'modules': ['probe'], 'signatures': False}],
-        })
-        path = work / 'inputs.json'
-        path.write_text(json.dumps(manifest))
+        manifest = inputs(root, package='runner', compiler=compiler)
+        manifest['packages'][-1]['sources'].append(
+            {'file': str(source), 'modules': ['frame_schema_probe'], 'signatures': False})
+        package = place_fixture(work / 'fixture', manifest, 'runner@1/frame_schema_probe/main', [])
         executable = work / 'probe'
-        command = [compiler, 'build', '--source-core', '--source-std', '--inputs', path,
-                   '--entry', 'frame_schema@1/probe/main', '--grant', 'Stdout',
-                   '--store', work / 'store', '-o', executable]
+        command = [compiler, 'build', *package, '--source-core', '--source-std',
+                   '--grant', 'Stdout', '--store', work / 'store', '-o', executable]
         if runtime:
             command.extend(['--runtime', runtime])
         subprocess.run(command, cwd=work, check=True, stdout=subprocess.DEVNULL)

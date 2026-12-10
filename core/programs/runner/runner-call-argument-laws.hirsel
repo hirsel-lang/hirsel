@@ -91,13 +91,13 @@ fn argument_law_credit(raw: Bytes, local: bool) {
     }
     let max_item = ARG_LAW_LIMIT + header
     let max_frame = max_item + CALL_FRAME_HEADER_BYTES
-    let mut locals: List[LocalItem] = list.new()
+    let mut locals: List[CallStart] = list.new()
     let frame: Frame = if local {
         list.push(
             mut locals,
-            LocalItem(id: 0, slot: 0, deadline_ms: 10, arg: clone(raw), trace: None),
+            inline_local(LocalItem(id: 0, slot: 0, deadline_ms: 10, arg: clone(raw), trace: None)),
         )
-        Call(list.new(), take locals)
+        Call(take locals, list.new())
     } else {
         single_call(store.StreamId(t: 0, n: 1), 0, 0, 10, clone(raw))
     }
@@ -108,12 +108,21 @@ fn argument_law_credit(raw: Bytes, local: bool) {
         fail("wrong Call item charge")
     }
     for maximum in [
-        wire_window_item(max_frame, max_item + 1),
-        wire_window_item(max_frame + 1, max_item),
+        wire_window_item(max_item),
+        credit_item_maximum(
+            place_credit(
+                CreditAmount(calls: 1u64, byte_count: max_item),
+                1u64,
+                2u64 * max_item + CREDIT_ITEM_FIXED + DEFAULT_REPLY_MAX,
+                WIRE_SESSION_CEILING,
+            ),
+            max_item + 1u64,
+            DEFAULT_REPLY_MAX,
+        ),
     ] {
         let want = WindowWant(calls: 1, byte_count: amount, head_bytes: int.narrow(amount))
         let (_, refused) = bounded_window_want(want, maximum)
-        let decoded = wire_decode(packet, CreditAmount(calls: 1, byte_count: maximum))
+        let decoded = wire_decode(packet, CreditAmount(calls: 1, byte_count: maximum), max_frame)
         if list.len(raw) <= ARG_LAW_LIMIT {
             if let Ok((_, Some(charged))) = decoded {
                 if charged.byte_count != amount || charged.calls != 1 || option.is_some(refused) {
@@ -164,7 +173,7 @@ fn law_call_argument_bounds(
         let stream: u32 = int.narrow(n)
         let recovered = w3c_send(mut rig, stream, 0, wire_slot, clone(raw))
         let local = argument_law_local(mut rig, wire_slot + 1u32, clone(raw))
-        let Batch(at, _, _, _, _, locals) = view local else {
+        let Batch(at, _, _, _, _, locals, _) = view local else {
             fail("missing local batch")
         }
         if list.len(locals) != 1 || locals[0].id != 7 {
@@ -570,4 +579,413 @@ fn call_argument_crash_recovery(
     } else {
         Error(())
     }
+}
+
+@test
+fn native_chunked_argument_grant(clock: Clock) -> Result[(), String] waits {
+    let frame_max = WIRE_FRAME_MAX
+    let inline_max = frame_max - CALL_FRAME_HEADER_BYTES - CALL_ITEM_HEADER_BYTES
+    let mut keys: Bytes = list.new()
+    std.codec.put_u64(mut keys, 3u64)
+    list.append(mut keys, b"key")
+    let mode: DigestIngress = BoundSlots(box
+        .new(DigestSlots(activation: 0u64, keys: arc.new(take keys), offsets: [0u64])))
+    let logical = 4u64 * 1024u64 * 1024u64
+    for length in [inline_max, inline_max + 1u64, logical, logical + 1u64] {
+        let raw = argument_law_bytes(length)
+        let expected = store.request_digest(b"key", raw)
+        let charge = client_start_cost(length, CALL_ITEM_HEADER_BYTES, frame_max)
+        let room = CreditAmount(calls: 1u64, byte_count: charge)
+        let mut ledger = place_credit(room, 1u64, WIRE_SESSION_CEILING, WIRE_SESSION_CEILING)
+        let want = WindowWant(calls: 1u32, byte_count: charge, head_bytes: int.narrow(charge))
+        let epoch = credit_join(mut ledger, b"caller", want, one_reply_bound(DEFAULT_REPLY_MAX))
+        let _ = credit_raises(mut ledger)
+        let (
+            to,
+            frames,
+        ): (Sender[wire_client.Command], Receiver[wire_client.Command]) = channel.new(32u64)
+        let window = wire_client.ClientWindow(
+            epoch,
+            grant: credit_totals(option.unwrap(seat_value(ledger.peers, epoch)).window),
+            frame_max: int.narrow(frame_max),
+            argument_max: int.narrow(length),
+            item_max: int.narrow(charge),
+            spent_calls: 0u64,
+            spent_bytes: 0u64,
+            reported: want,
+        )
+        let start = inline_stream(CallItem(
+            stream: store.StreamId(t: 123u64, n: 1u64),
+            p: 0u64,
+            slot: 0u32,
+            deadline_ms: 60000u32,
+            arg: clone(raw),
+            trace: None,
+        ))
+        assert(wire_client.send_starts(to, [take start], window))
+        let Send(take start_frame) = result.unwrap(channel.try_receive(frames)) else {
+            return Error("missing Start")
+        }
+        let packet = link_law_frame(start_frame)
+        assert(list.len(packet) == frame_max)
+        assert(result
+            .is_err(wire_call_cost(
+            packet,
+            CreditAmount(calls: 1u64, byte_count: charge - 1u64),
+            frame_max,
+        )))
+        let mut hashes = argument_hashes()
+        let trailer = result.unwrap(call_digest_trailer(packet, mode, mut hashes))
+        let (
+            release,
+            returned,
+        ): (Sender[CreditRelease], Receiver[CreditRelease]) = channel.new(2u64)
+        let Some(
+            Decoded(take frame, at, take parts, take backing),
+        ) = result
+            .unwrap(wire_message(
+            packet,
+            trailer,
+            frame_max,
+            0u64,
+            clock,
+            epoch,
+            release,
+            None,
+            mut ledger,
+        )) else {
+            return Error("Start did not consume the grant")
+        }
+        assert(credit_available(ledger, epoch) == NO_CREDIT)
+        let mut partial: Map[u64, HeldArgument] = map.new()
+        let mut draining: Map[u64, (u32, u32)] = map.new()
+        let assembled = assemble_starts(
+            map.new(),
+            mut partial,
+            charge,
+            logical,
+            take frame,
+            at,
+            take parts,
+            take backing,
+        )
+        if length > logical {
+            if let Error(1008u16) = take assembled {} else {
+                return Error("over-limit Start was admitted")
+            }
+            assert(map.len(partial) == 0u64)
+            continue
+        }
+        let mut completed = result.unwrap(take assembled)
+        let mut offset = inline_max
+        while offset < length {
+            if let Some(Fragment) = completed {} else {
+                return Error("incomplete input escaped")
+            }
+            if let Error(Empty) = channel.try_receive(returned) {} else {
+                return Error("early credit return")
+            }
+            let Send(take piece) = result.unwrap(channel.try_receive(frames)) else {
+                return Error("missing piece")
+            }
+            let CallPiece(0u64, start_at, bytes_in_piece) = view piece else {
+                return Error("wrong send ID")
+            }
+            assert(int.widen(start_at) == offset)
+            let size = list.len(bytes_in_piece)
+            offset += size
+            let payload = link_law_frame(piece)
+            assert(size == frame_max - CALL_PIECE_HEADER_BYTES || offset == length)
+            let stamp = result.unwrap(piece_digest_trailer(payload, frame_max, mut hashes))
+            completed = result.unwrap(assemble_piece(mut draining, mut partial, payload, stamp, frame_max, 1u64))
+        }
+        let Some(Decoded(Call(starts, _), 0u64, take parts, _)) = take completed else {
+            return Error("missing complete call")
+        }
+        let StreamStart(declared, item) = view starts[0u64] else {
+            return Error("wrong call kind")
+        }
+        assert(int.widen(declared) == length && item.arg == raw)
+        assert(map.len(partial) == 0u64 && map.len(hashes.partial) == 0u64)
+        let held = option.unwrap(deque.get(parts, 0u64))
+        assert(held.digest == Some(expected) && int.widen(held.owner.byte_count) == charge)
+        if let Error(Empty) = channel.try_receive(frames) {} else {
+            return Error("extra piece")
+        }
+    }
+    Ok(())
+}
+
+@test
+fn assembled_argument_transacts(
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    trace_sink: Telemetry,
+) -> Result[(), String] waits {
+    let mut rig = w3c_rig(tasks, clock, random, trace_sink)
+    let maximum = 4u64 * 1024u64 * 1024u64
+    result
+        .unwrap(transact_recovered(
+        mut rig.head.r,
+        code.describe(argument_size),
+        2u64 * maximum,
+        DEFAULT_STEPS,
+    ))
+    let index = list.len(rig.head.r.t.exported) - 1u64
+    let key = http_law_key(rig.head.r.t.exported[index])
+    wire_know(mut rig.owner, rig.head.r, clone(key))
+    rig.owner.budget = maximum
+    let before = store.version(store.snapshot(rig.head.db))
+    let at = before + 1u64
+    let raw = argument_law_bytes(maximum)
+    let answer = w3c_send(mut rig, 1u32, 0u64, 4u32, clone(raw))
+    let stream = w3c_stream(rig, 1u32)
+    if !w3c_answer(answer, at, stream, 0u64, w3c_ok(at)) {
+        let Batch(delivery, _, _, _, done, _, _) = view answer else {
+            return Error("missing Batch")
+        }
+        let codec: std.codec.Codec[Outcome] = std.codec.of()
+        let mut encoded: Bytes = list.new()
+        result.unwrap(std.codec.encode(codec, mut encoded, done[0u64].outcome))
+        let mut why = string.from("first answer at \(delivery), expected \(at), outcome ")
+        std.hex.encode(mut why, encoded)
+        return Error(take why)
+    }
+    let again = w3c_send(mut rig, 1u32, 0u64, 4u32, take raw)
+    assert(w3c_answer(again, at, stream, 0u64, w3c_ok(at)))
+    let reader = result.unwrap(store.reader(rig.head.db))
+    assert(
+        result.unwrap(store.get(reader, store.snapshot(rig.head.db), rig.head.h.data, 0u64))
+            == Some(int.narrow(maximum - 4u64)),
+    )
+    w3c_close(take rig)
+    Ok(())
+}
+
+// A numbered answer is bounced while its successor occupies the last grant with
+// a partial argument. Transfer the live claim before the final piece arrives.
+@test
+fn fenced_piece_behind_bounced_answer(
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    sink: Telemetry,
+) -> Result[(), String] waits {
+    let mut rig = w3c_rig(tasks, clock, random, sink)
+    let stream = w3c_stream(rig, 0u32)
+    let owner = ordered_law_claim(mut rig, stream, 1u64)
+    let name = store.StreamKey(caller: group_caller(rig), id: stream)
+    let key = b"entry"
+    let digest = store.request_digest(key, b"first")
+    let QueueRun(
+        take reservation,
+    ) = result.unwrap(store.admit_queue(mut rig.head.db, owner, 0u64, digest, key, 128u64)) else {
+        return Error("missing first reservation")
+    }
+    let Committed(
+        receipt,
+    ) = result
+        .unwrap(store.conclude(
+        mut rig.head.db,
+        store.untried(take reservation),
+        result.unwrap(encode_runner_reply(Returned(b"saved"))),
+        Resident,
+    )) else {
+        return Error("first position did not commit")
+    }
+    result.unwrap(store.durable(mut rig.head.db, receipt.ticket))
+    let maximum = 256u64
+    let metadata = 52u64 + list.len(key)
+    let initial = inline_capacity(metadata, maximum)
+    let length = initial + 2u64
+    let first_charge = metadata + 5u64
+    let next_charge = client_start_cost(length, metadata, maximum)
+    let limit = CreditAmount(calls: 2u64, byte_count: first_charge + next_charge)
+    let (to, _events): (Sender[ServeInput], Receiver[ServeInput]) = channel.new(8u64)
+    let mut shared = law_wire_shared(
+        tasks,
+        clock,
+        wire_defaults(1048576u64, std.http_origin.native_origin()),
+        1u64,
+        take to,
+    )
+    shared.ledger = place_credit(limit, limit.calls, WIRE_SESSION_CEILING, WIRE_SESSION_CEILING)
+    let epoch = credit_join(
+        mut shared.ledger,
+        b"caller",
+        WindowWant(calls: 2u32, byte_count: limit.byte_count, head_bytes: int.narrow(first_charge)),
+        one_reply_bound(128u64),
+    )
+    let _ = credit_raises(mut shared.ledger)
+    assert(credit_arrived(mut shared.ledger, epoch, limit))
+    let (release, returned): (Sender[CreditRelease], Receiver[CreditRelease]) = channel.new(8u64)
+    let CreditParts(
+        owner: take credit,
+        ..,
+    ) = credit_parts(release, epoch, 0u64, first_charge, 128u64, Some(digest))
+    let mut wire = wire_ordered(epoch)
+    let identity = QueueIdentity(owner: clone(owner), local: false, position: 0u64)
+    map.insert(mut wire.port.outstanding, 0u64, (clone(identity), true))
+    map.insert(mut wire.port.live, take identity, LiveQueueSend(digest, count: 1u64))
+    map.insert(mut wire.handles, 0u64, 11u64)
+    deque.push_back(
+        mut wire.staged,
+        QueueStaged(
+            position: Numbered(result.unwrap(store.queue_issue(rig.head.db, owner, 0u64))),
+            version: store.main_commit_version(rig.head.db),
+            payload: clone(receipt.reply),
+            credit: take credit,
+        ),
+    )
+    rig.work.state.retained.ordered = Some(box.new(take wire))
+    let watch = latest.handle(
+        option
+            .unwrap(map.get(
+            rig.head.ports.queue_claims,
+            result.unwrap(store.stream_key_bytes(name)),
+        ))
+            .watch,
+    )
+    let mut handles: Map[StreamId, (u64, store.QueueOwner, Latest[bool])] = map.new()
+    map.insert(mut handles, stream, (11u64, clone(owner), latest.handle(watch)))
+    let start = NumberedStart(
+        int.narrow(length),
+        QueueCallItem(
+            handle: 11u64,
+            epoch: 1u64,
+            position: 1u64,
+            key: clone(key),
+            slot: 0u32,
+            arg: argument_law_bytes(initial),
+            trace: None,
+            deadline_ms: 60000u32,
+        ),
+    )
+    let mut parts: Deque[CreditParts] = deque.new()
+    deque.push_back(mut parts, credit_parts(release, epoch, 1u64, next_charge, 128u64, None))
+    let mut partial: Map[u64, HeldArgument] = map.new()
+    let mut draining: Map[u64, (u32, u32)] = map.new()
+    let at = host.mono_ns(clock)
+    let Some(
+        Fragment,
+    ) = result
+        .unwrap(assemble_starts(
+        handles,
+        mut partial,
+        limit.byte_count,
+        length,
+        Call([take start], list.new()),
+        at,
+        take parts,
+        None,
+    )) else {
+        return Error("partial Start escaped")
+    }
+    let Batch(_, _, _, _, _, _, rows) = queue_law_writer(mut rig) else {
+        return Error("answer was never handed off")
+    }
+    assert(list.len(rows) == 1u64 && rows[0u64].send_id == 0u64)
+    let _ = result.unwrap(wire_step(mut rig.owner, mut rig.work, WDropped))
+    let (reply, ready): (Sender[store.QueueResume], Receiver[store.QueueResume]) = channel.new(1u64)
+    let claim = result
+        .unwrap(wire_queue_claim(
+        rig.owner,
+        mut rig.work,
+        stream,
+        store.queue_binding([1u8; 16], [2u8; 16]),
+        2u64,
+        None,
+        Some(1u64),
+        false,
+        None,
+        latest.new(arc.new(true)),
+        take reply,
+    ))
+    ordered_law_command(mut rig, take claim)
+    let QueueReady(
+        take successor,
+        None,
+        Some(0u64),
+    ) = result.unwrap(channel.try_receive(ready)) else {
+        return Error("transfer lost the committed prefix")
+    }
+    assert(!latest.read(watch))
+    let piece = link_law_frame(CallPiece(1u64, int.narrow(initial), b"xx"))
+    let Some(
+        IncompleteEnded(take failed),
+    ) = result.unwrap(assemble_piece(mut draining, mut partial, piece, b"", maximum, at)) else {
+        return Error("stale piece produced a complete call")
+    }
+    assert(map.len(partial) == 0u64)
+    result.unwrap(wire_end_argument(mut rig.owner, mut rig.work, box.unbox(take failed)))
+    for id in 0 .. 2u64 {
+        let CallReleased(part) = result.unwrap(channel.try_receive(returned)) else {
+            return Error("missing head retirement")
+        }
+        assert(part.sequence == id)
+        shared_released(mut shared, [CallReleased(take part)])
+    }
+    assert(credit_available(shared.ledger, epoch) == NO_CREDIT)
+    let Some(
+        Reset(_, _, _, done, local, rows),
+    ) = result.unwrap(wire_step(mut rig.owner, mut rig.work, WPoll(true))) else {
+        return Error("retirement overtook Reset")
+    }
+    assert(list.len(done) + list.len(local) + list.len(rows) == 0u64)
+    wire_sent(mut rig.owner, mut rig.work)
+    for id in 0 .. 2u64 {
+        let Revoked(sent) = queue_law_writer(mut rig) else {
+            return Error("stale Fate at writer")
+        }
+        assert(sent == id)
+        if let Error(Empty) = channel.try_receive(returned) {} else {
+            return Error("credit before Sent")
+        }
+        wire_sent(mut rig.owner, mut rig.work)
+        let CallReleased(part) = result.unwrap(channel.try_receive(returned)) else {
+            return Error("missing writer retirement")
+        }
+        assert(part.sequence == id)
+        shared_released(mut shared, [CallReleased(take part)])
+    }
+    assert(credit_available(shared.ledger, epoch) == limit && map.len(shared.settling) == 0u64)
+    if let Error(Empty) = channel.try_receive(returned) {} else {
+        return Error("double retirement")
+    }
+    assert(credit_arrived(
+        mut shared.ledger,
+        epoch,
+        CreditAmount(calls: 1u64, byte_count: next_charge),
+    ))
+    let QueueRun(
+        take next,
+    ) = result
+        .unwrap(store.admit_queue(
+        mut rig.head.db,
+        successor,
+        1u64,
+        store.request_digest(key, b"next"),
+        key,
+        128u64,
+    )) else {
+        return Error("stale piece advanced the successor")
+    }
+    let Committed(
+        saved,
+    ) = result
+        .unwrap(store.conclude(
+        mut rig.head.db,
+        store.untried(take next),
+        b"successor",
+        Resident,
+    )) else {
+        return Error("successor did not commit")
+    }
+    result.unwrap(store.durable(mut rig.head.db, saved.ticket))
+    assert(saved.reply == b"successor")
+    let WireShared(relay: take relay, ..) = take shared
+    let _ = task.cancel_join(take relay)
+    w3c_close(take rig)
+    Ok(())
 }

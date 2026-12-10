@@ -70,6 +70,74 @@ export function resolvePlaceHttpUrl(endpoint, path) {
     assertPlaceHttpDestination(place, destination);
     return destination;
 }
+// Read the page's original deployment once. A cross-Place navigation describes a
+// different application, so only its own Place may use that timing entry.
+/**
+ * @param {string} socket
+ * @param {HttpOptions} [http]
+ * @returns {Promise<string | undefined>}
+ */
+export async function bootedRelease(socket, http) {
+    const valid = (/**
+     * @param {unknown} value
+     * @returns {value is string}
+     */
+    (value) => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value));
+    const endpoint = http ? new URL(http.url) : new URL(socket);
+    if (endpoint.protocol === 'ws:')
+        endpoint.protocol = 'http:';
+    if (endpoint.protocol === 'wss:')
+        endpoint.protocol = 'https:';
+    const navigation = (/**
+     * @type {PerformanceNavigationTiming | undefined}
+     */
+    (globalThis.performance?.getEntriesByType('navigation')[0]));
+    if (navigation?.name) {
+        const page = new URL(navigation.name);
+        if (page.origin === endpoint.origin && placeHttpPrefix(page) === placeHttpPrefix(endpoint)) {
+            const timing = navigation.serverTiming?.filter(metric => metric.name === 'hirsel-release');
+            if (timing?.length === 1 && valid(timing[0].description))
+                return timing[0].description;
+        }
+    }
+    const url = resolvePlaceHttpUrl(endpoint.href, '/hirsel/status');
+    const response = await (http?.fetch ?? globalThis.fetch)(url, { cache: 'no-store', redirect: 'error' });
+    if (!response.ok)
+        return;
+    const status = await response.json();
+    if (valid(status?.deployment))
+        return status.deployment;
+}
+export class ReleaseObserver {
+    /**
+     * @type {(Promise<string | undefined>) | undefined}
+     */
+    booted;
+    /**
+     * @type {(string) | undefined}
+     */
+    serving;
+    /**
+     * @param {Uint8Array} digest
+     * @param {{url: string; http?: HttpOptions; onRelease?: (booted: string, serving: string) => void}} options
+     * @param {() => boolean} live
+     * @returns {void}
+     */
+    observe(digest, options, live) {
+        const notify = options.onRelease;
+        if (!notify || digest.length !== 32)
+            return;
+        const serving = Array.from(digest, byte => byte.toString(16).padStart(2, '0')).join('');
+        this.booted ??= bootedRelease(options.url, options.http).catch(() => undefined);
+        void this.booted.then(booted => {
+            if (!booted || !live() || this.serving === serving)
+                return;
+            this.serving = serving;
+            if (serving !== booted)
+                notify(booted, serving);
+        });
+    }
+}
 export const authorization = (/**
  * @param {Uint8Array | undefined} credential
  */

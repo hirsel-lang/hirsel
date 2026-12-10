@@ -793,7 +793,7 @@ impl<'a> Gen<'a> {
         );
         let empty = empty.as_deref().unwrap_or("false");
         let make = format!("{c}storage_make({args}, {empty})");
-        let make = if self.scalar_record().is_some() {
+        let make = if self.can_validate_fields() {
             self.validator(out);
             format!("{c}storage_checked({make}, code.describe({name}$validate))")
         } else {

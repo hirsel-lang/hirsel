@@ -31,6 +31,7 @@ type FrontRow {
     backlog: Deque[(u8, Bytes)],
     uncovered: u64,
     scratch: bool,
+    paused_piece: Option[FrontPieceSource],
     shared: bool,
     shared_key: u64,
     assembly_ns: u64,
@@ -45,6 +46,7 @@ type FrontRow {
     // A Call before the session's Hello is refused when it arrives.
     hello: bool,
     digest: DigestIngress,
+    hashes: ArgumentHashes,
 }
 
 fn front_row_deadline(group: FrontGroup, row: FrontRow) -> Option[u64] noalloc {
@@ -266,8 +268,21 @@ fn front_row_flush(
             break
         }
         row.credit -= 1u64
-        let trailer: Bytes = if kind == 1u8 {
-            match call_digest_trailer(payload, row.digest) {
+        let tag: u32 = if kind <= 2u8 {
+            list.word_le(payload, 0u64)
+        } else {
+            int.U32_MAX
+        }
+        if tag == 12u32 {
+            row.hashes.next_send = list.word_le(payload, 28u64)
+        }
+        let trailer: Bytes = if kind == 1u8 || tag == 24u32 {
+            let hashed = if tag == 24u32 {
+                ingress_piece_trailer(payload, row.maximum, row.digest, mut row.hashes)
+            } else {
+                call_digest_trailer(payload, row.digest, mut row.hashes)
+            }
+            match take hashed {
                 Ok(take digests) => take digests,
                 Error(
                     why,
@@ -286,7 +301,7 @@ fn front_row_flush(
         }
         let size = list.len(payload) + list.len(trailer)
         if kind != 1u8 {
-            row.uncovered -= size + FRONT_ITEM_BYTES
+            row.uncovered -= list.len(payload) + FRONT_ITEM_BYTES
         }
         if kind > 2u8 {
             if !front_send(mut group, out, Control(session, kind, take payload)) {
@@ -318,9 +333,6 @@ fn front_row_flush(
 // that arrived is spent here too, in inbound order, so the grant the Front
 // holds admits no Call against it. The head checks the epoch and the want.
 fn front_forfeit(mut row: FrontRow, window: Bytes) -> bool noalloc {
-    if list.len(window) != 44u64 {
-        return false
-    }
     let spent = CreditAmount(
         calls: list.word_le(window, 28u64),
         byte_count: list.word_le(window, 36u64),
@@ -463,14 +475,21 @@ fn front_row_decode(
                         }
                         row.hello = true
                     }
-                    if tag == 1u32 && !row.hello {
+                    let shape = if tag == 12u32 || tag == 22u32 {
+                        wire_queue_control(payload, tag)
+                    } else {
+                        Ok(())
+                    }
+                    if let Error(code) = shape {
+                        code
+                    } else if tag == 1u32 && !row.hello {
                         1008u16
                     } else if tag == 1u32 && !stated {
                         row.uncovered += list.len(payload) + FRONT_ITEM_BYTES
                         deque.push_back(mut row.backlog, (0u8, take payload))
                         0u16
                     } else if tag == 1u32 {
-                        match wire_call_cost(payload, remaining) {
+                        match wire_call_cost(payload, remaining, row.maximum) {
                             Ok(cost) => {
                                 row
                                     .spent = CreditAmount(
@@ -541,23 +560,38 @@ fn front_row_bytes(
     let id = row.connection
     let kept = front_row_decode(mut group, session, mut row, data, out)
     let key = row.shared_key
-    // A told row keeps reading and discards what it reads, so the socket reaches the
-    // peer's end before it closes (front_close_flushed).
-    let credit = std.wsock.RECEIVE_LOAN_BYTES
+    let pause = kept == Some(true) && row.state == Live && row.credit == 0u64
+        && map.len(row.hashes.partial) != 0u64
+    if pause {
+        // The Start already paid for its pieces. Leave further bytes at the transport
+        // until Serve can take a message instead of accumulating uncovered frames.
+        row.paused_piece = Some(source)
+    }
     map.insert(mut group.rows, session, box.new(take row))
     match kept {
         None => false,
         Some(false) => finish_front_client(mut group, id, out),
-        Some(true) => match source {
-            SharedPiece => {
-                if let Some(mut shared) = group.shared {
-                    let _ = std.net.shared_credit(mut shared, key, credit)
-                }
-                true
-            },
-            RelayedPiece => front_read_order(mut group, session, FrameCredit(credit), out),
-            LocalPiece => true,
+        Some(true) => pause || front_next_piece(mut group, session, key, source, out),
+    }
+}
+
+fn front_next_piece(
+    mut group: FrontGroup,
+    session: u64,
+    key: u64,
+    source: FrontPieceSource,
+    out: Sender[FrontIn],
+) -> bool waits {
+    let credit = std.wsock.RECEIVE_LOAN_BYTES
+    match source {
+        SharedPiece => {
+            if let Some(mut shared) = group.shared {
+                let _ = std.net.shared_credit(mut shared, key, credit)
+            }
+            true
         },
+        RelayedPiece => front_read_order(mut group, session, FrameCredit(credit), out),
+        LocalPiece => front_watch_local(mut group, session, out),
     }
 }
 
@@ -777,9 +811,7 @@ fn front_local_ready(mut group: FrontGroup, session: u64, out: Sender[FrontIn]) 
     }
     match take received {
         Ok(take part) => {
-            if !front_row_bytes(mut group, session, part, LocalPiece, out) {
-                return false
-            }
+            return front_row_bytes(mut group, session, part, LocalPiece, out)
         },
         Error(Closed) => return front_row_end(mut group, session, out),
         Error(Capacity(_)) => {
@@ -790,6 +822,10 @@ fn front_local_ready(mut group: FrontGroup, session: u64, out: Sender[FrontIn]) 
         },
         Error(Empty) => {},
     }
+    front_watch_local(mut group, session, out)
+}
+
+fn front_watch_local(mut group: FrontGroup, session: u64, out: Sender[FrontIn]) -> bool waits {
     let armed = match map.get(group.local_inputs, session) {
         Some(input) => match group.shared {
             Some(mut shared) => match host.shared_watch(mut shared, input, session) {
@@ -850,6 +886,7 @@ fn front_framed(
             backlog: deque.new(),
             uncovered: 0u64,
             scratch: false,
+            paused_piece: None,
             shared: false,
             shared_key: 0u64,
             assembly_ns: assembly_ms * 1000000u64,
@@ -861,6 +898,7 @@ fn front_framed(
             stated: false,
             hello: false,
             digest: AwaitSlots,
+            hashes: argument_hashes(),
         )),
     )
     if map.contains(group.h1_readers, id) {
@@ -908,7 +946,7 @@ fn front_bound(
                 calls: int.saturating_sub(row.granted.calls, row.spent.calls),
                 byte_count: int.saturating_sub(row.granted.byte_count, row.spent.byte_count),
             )
-            match wire_call_cost(payload, remaining) {
+            match wire_call_cost(payload, remaining, row.maximum) {
                 Ok(cost) => {
                     row
                         .spent = CreditAmount(
@@ -957,10 +995,19 @@ fn front_row_credit(
     } else {
         Some(true)
     }
+    let key = row.shared_key
+    let resume = if row.credit > 0u64 {
+        replace(mut row.paused_piece, None)
+    } else {
+        None
+    }
     map.insert(mut group.rows, session, box.new(take row))
     match delivered {
         None => false,
-        Some(true) => true,
+        Some(true) => match resume {
+            Some(source) => front_next_piece(mut group, session, key, source, out),
+            None => true,
+        },
         Some(false) => finish_front_client(mut group, id, out),
     }
 }

@@ -46,13 +46,27 @@ impl<'a> Gen<'a> {
             })
     }
 
+    pub(super) fn can_validate_fields(&self) -> bool {
+        let Body::Record(fields) = &self.decl.body else {
+            return false;
+        };
+        self.decl.via.is_none()
+            && fields.iter().filter(|f| !f.removed).all(|f| {
+                matches!(f.ty, Ty::List("u8", ..))
+                    || matches!(f.ty, Ty::Scalar(name, _) if name != "string")
+            })
+    }
+
     pub(super) fn validator(&mut self, out: &mut String) {
         let Body::Record(fields) = &self.decl.body else {
             return;
         };
         let mut body = String::new();
         for field in fields.iter().filter(|f| !f.removed) {
-            let read = self.take(&field.ty);
+            let read = match field.ty {
+                Ty::List("u8", ..) => format!("{}take_bytes_view(b$, mut at$)?", self.c),
+                _ => self.take(&field.ty),
+            };
             writeln!(body, "    let _ = {read}").unwrap();
         }
         body.push_str("    Ok(())\n");

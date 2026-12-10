@@ -151,10 +151,10 @@ struct Session {
     room_states: BTreeMap<u32, Vec<u8>>,
     /// Room subscriptions waiting for their new Place's seat before replaying `Set`.
     owed_room_states: BTreeSet<u32>,
-    pending: BTreeSet<(u64, u64, u64)>,
-    local: BTreeSet<u64>,
+    /// Send IDs, credit and queue handles belong to one physical connection.
+    used_window: bool,
+    rejoined: bool,
     welcomes: usize,
-    delivery: Option<[Value; 3]>,
     /// The unanswered Ping and Latest, which a restarted Place must answer.
     ping: Option<Vec<u8>>,
     latest: Option<Vec<u8>>,
@@ -191,23 +191,11 @@ fn number(value: &Value) -> Result<u32, Error> {
     )?)
 }
 
-fn send(socket: &Socket, codec: &Schema, frame: &Value) -> Result<(), Error> {
-    socket.send(&encode(codec, frame)?)
-}
-
-fn stored_key(item: &Value) -> Option<(u64, u64, u64)> {
-    Some((
-        item["stream"]["t"].as_u64()?,
-        item["stream"]["n"].as_u64()?,
-        item["p"].as_u64()?,
-    ))
-}
-
 fn authentication_close(payload: &[u8]) -> bool {
     let Some(&[high, low]) = payload.get(..2) else {
         return false;
     };
-    matches!(u16::from_be_bytes([high, low]), 1008 | 4401 | 4402)
+    matches!(u16::from_be_bytes([high, low]), 1008 | 4401 | 4402 | 4405)
 }
 
 impl Session {
@@ -216,9 +204,8 @@ impl Session {
         codec: &Schema,
         raw: &[u8],
         upstream: Option<&Socket>,
-        client: &Socket,
         describe: Option<&Describe>,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         let frame = decode(codec, raw)?;
         let values = &frame["values"];
         match frame["tag"].as_str() {
@@ -249,33 +236,12 @@ impl Session {
                     self.owed_room_states.remove(&sub);
                 }
             }
-            Some("Call") => {
-                let calls = values[0].as_array().ok_or("missing stored calls")?;
-                let local = values[1].as_array().ok_or("missing local calls")?;
-                if upstream.is_none() {
-                    let refused = json!({"tag":"Refused", "value":{"tag":"Overloaded"}});
-                    let stored = calls
-                        .iter()
-                        .map(
-                            |item| json!({"stream":item["stream"],"p":item["p"],"outcome":refused}),
-                        )
-                        .collect();
-                    let local = local
-                        .iter()
-                        .map(|item| json!({"id":item["id"],"outcome":refused}))
-                        .collect();
-                    return self.outcomes(codec, client, stored, local);
+            Some("Call" | "CallPiece" | "Window" | "QueueResume") => {
+                if upstream.is_none() || self.rejoined {
+                    return Ok(false);
                 }
-                for call in calls {
-                    let key = stored_key(call).ok_or("missing stored call position")?;
-                    self.tracker.on_stored_call(key, call);
-                    self.pending.insert(key);
-                }
-                for call in local {
-                    let id = call["id"].as_u64().ok_or("missing local call id")?;
-                    self.tracker.on_local_call(id, call);
-                    self.local.insert(id);
-                }
+                self.used_window = true;
+                self.tracker.on_client_call_frame(&frame);
             }
             Some("Ping") => self.ping = Some(raw.to_vec()),
             Some("Latest") => self.latest = Some(raw.to_vec()),
@@ -285,7 +251,7 @@ impl Session {
         if let Some(upstream) = upstream {
             upstream.send(raw)?;
         }
-        Ok(())
+        Ok(true)
     }
 
     fn from_server(
@@ -300,9 +266,9 @@ impl Session {
         client.send(raw)?;
         if frame["tag"] == "Live" {
             for part in frame["value"].as_array().into_iter().flatten() {
-                if part["kind"]["tag"] == "Complete"
-                    && part["kind"]["value"]["tag"] == "Some"
-                    && let Ok(sub) = number(&part["sub"])
+                if part["tag"] == "Complete"
+                    && part["values"][1]["tag"] == "Some"
+                    && let Ok(sub) = number(&part["values"][0])
                     && self.owed_room_states.remove(&sub)
                     && let Some(set_raw) = self.room_states.get(&sub)
                 {
@@ -317,20 +283,7 @@ impl Session {
         let values = &frame["values"];
         match frame["tag"].as_str() {
             Some("Batch" | "Reset") => {
-                // Both frames prefix their payload with version, server, and age.
-                self.tracker.on_batch_or_reset(frame, stored_key);
-                self.delivery = Some(std::array::from_fn(|i| values[i].clone()));
-                let index = if frame["tag"] == "Batch" { 4 } else { 3 };
-                for done in values[index].as_array().into_iter().flatten() {
-                    if let Some(key) = stored_key(done) {
-                        self.pending.remove(&key);
-                    }
-                }
-                for done in values[index + 1].as_array().into_iter().flatten() {
-                    if let Some(id) = done["id"].as_u64() {
-                        self.local.remove(&id);
-                    }
-                }
+                self.tracker.on_batch_or_reset(frame);
                 if frame["tag"] == "Reset" {
                     self.subs.clear();
                     self.room_states.clear();
@@ -359,47 +312,10 @@ impl Session {
             Some("Placed") => {
                 self.welcomes += 1;
             }
+            Some("Revoked") => self.tracker.on_revoked(&frame["value"]),
             Some("Pong") => self.ping = None,
             Some("LatestPosition") => self.latest = None,
             _ => {}
-        }
-        Ok(())
-    }
-
-    fn outcomes(
-        &self,
-        codec: &Schema,
-        client: &Socket,
-        done: Vec<Value>,
-        local: Vec<Value>,
-    ) -> Result<(), Error> {
-        let [version, server, age_ms] = self
-            .delivery
-            .clone()
-            .unwrap_or_else(|| [json!(0), json!({"tag":"Holder"}), json!(0)]);
-        send(
-            client,
-            codec,
-            &json!({"tag":"Batch", "values":[version, server, age_ms, [], done, local]}),
-        )
-    }
-
-    fn interrupted(&mut self, codec: &Schema, client: &Socket) -> Result<(), Error> {
-        for (t, n, p) in std::mem::take(&mut self.pending) {
-            self.outcomes(
-                codec,
-                client,
-                vec![json!({"stream":{"t":t,"n":n},"p":p,"outcome":{"tag":"InDoubt"}})],
-                Vec::new(),
-            )?;
-        }
-        for id in std::mem::take(&mut self.local) {
-            self.outcomes(
-                codec,
-                client,
-                Vec::new(),
-                vec![json!({"id":id,"outcome":{"tag":"InDoubt"}})],
-            )?;
         }
         Ok(())
     }
@@ -456,6 +372,7 @@ impl Session {
                 want["identity"] = json!(hex::encode(&entry.identity));
             }
         }
+        self.rejoined = self.welcomes > 0;
         let replies = 1 + wants.len();
         self.tracker.on_hello(&hello, Some(describe));
         upstream.send_rejoin(&encode(codec, &hello)?, rejoin)?;
@@ -644,8 +561,10 @@ fn serve_request(
                     return client.close(&payload);
                 }
                 Ok(Incoming::Close(_)) | Err(TryRecvError::Disconnected) => {
+                    if session.used_window {
+                        return client.close(&1012u16.to_be_bytes());
+                    }
                     drop(upstream.take());
-                    session.interrupted(&codec, &client)?;
                 }
                 Err(TryRecvError::Empty) => {}
             }
@@ -653,13 +572,14 @@ fn serve_request(
         match client.incoming.try_recv() {
             Ok(Incoming::Binary(raw)) => {
                 idle = false;
-                session.from_client(
+                if !session.from_client(
                     &codec,
                     &raw,
                     upstream.as_ref(),
-                    &client,
                     joined.as_deref().and_then(Release::describe),
-                )?;
+                )? {
+                    return client.close(&1012u16.to_be_bytes());
+                }
             }
             Ok(Incoming::Close(_)) | Err(TryRecvError::Disconnected) => return Ok(()),
             Err(TryRecvError::Empty) => {}

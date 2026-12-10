@@ -173,6 +173,9 @@ impl OsProcess {
             } else {
                 startup::receive_assets()?
             };
+            if options.asset_generation.is_some() && assets.is_none() {
+                return Err(io::Error::from_raw_os_error(libc::EINVAL).into());
+            }
             let digest = crate::host::inherited::receive_launch_image()?;
             let env = if ops.grant_mask & GrantKind::Env.bit() != 0 {
                 let operations = ops.env_ops.as_ref().ok_or(StartupError::EnvPatterns)?;
@@ -187,6 +190,7 @@ impl OsProcess {
                 None => launch_metadata(target, n_place, describe_mode),
             }
             .with_launch_identity(input.revision.as_ref().copied(), n_place_explicit)
+            .with_asset_generation(options.asset_generation)
             .with_store_id(store_id)
             .with_move_envelope(move_envelope)
             .with_classes(classes)

@@ -50,6 +50,13 @@ fn place_registry_and_retention_have_distinct_launch_words() {
     assert_eq!(launch.word(29, 0), 0);
     launch.set_has_places(true);
     assert_eq!(launch.word(29, 0), 1);
+    assert_eq!(launch.word(33, 0), 0);
+    let mut assets = [0; 32];
+    assets[31] = 0xfe;
+    let launch = launch.with_asset_generation(Some(assets));
+    assert_eq!(launch.word(33, 0), 32);
+    assert_eq!(launch.word(34, 31), 0xfe);
+    assert_eq!(launch.word(34, 32), 0);
     assert_eq!(launch.word(30, 0), 2);
     assert_eq!(launch.word(31, 0), 0x3c);
     assert_eq!(launch.word(31, 1), 0xd2);
@@ -171,6 +178,7 @@ fn serving_fields_decode_exactly_what_runner_reads() {
         .with_witness(Some(11))
         .with_move_envelope(b"mv".into())
         .with_serving_generation(9)
+        .with_asset_generation(Some([0xa5; 32]))
         .with_retention(vec![0x3c])
         .with_classes(classes.clone());
     launch.set_seated(true);
@@ -182,6 +190,7 @@ fn serving_fields_decode_exactly_what_runner_reads() {
         (d.n_place(), d.n_place_explicit(), d.revision(), d.digest()),
         (419, true, Some([3; 32]), &[7; 32][..])
     );
+    assert_eq!(d.asset_generation, Some([0xa5; 32]));
     assert_eq!(d.target(), "x86_64-unknown-linux-gnu");
     assert_eq!(
         (d.is_wake(), d.idle_ms(), d.store_id()),

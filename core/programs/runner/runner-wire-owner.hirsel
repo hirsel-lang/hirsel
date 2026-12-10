@@ -39,24 +39,6 @@ fn wire_grant_read[C: send](mut st: WireRow[C]) -> () {
     st.transport.read_have += 1u64
 }
 
-// A standalone connection owns its pool. Reserve its session work, a progress
-// unit of call credit, and the return channel for the resulting pool size.
-fn wire_connection_pool_bytes(c: WireConfig, window: operator.Window) -> u64 {
-    let work = wire_fixed_pool_bytes(c)
-        + CREDIT_ITEM_FIXED
-        + REPLY_CEILING
-        + wire_window_buffers(window)
-    let mut n = order.min(c.n_pool, work)
-    loop {
-        let return_capacity = wire_return_capacity(c, n, 1u64, window.calls)
-        let required = order.min(c.n_pool, work + wire_return_fixed(return_capacity))
-        if n == required {
-            return n
-        }
-        n = required
-    }
-}
-
 // What a run of a row left: it waits for its next event or deadline, or it ended.
 type RowRun = Waiting | OtherRowReady | Finished(Result[(), std.wsock.Error])
 
@@ -102,6 +84,8 @@ fn wire_row_open[C: send](
     let heard_by = std.clock.deadline_after_ms(host.mono_ns(clock), c.socket.idle_ms)
     let attach = WAttach(source, copy_port(to), share_post(pub_to), take offered)
     let transport = WireTransport(
+        arguments: map.new(),
+        draining_arguments: map.new(),
         id,
         hooked,
         end_reported: false,
@@ -202,7 +186,17 @@ fn wire_row_message[C: send](
         Some(state) => latest.read(state).epoch,
         None => 0u64
     }
-    match shared_message(mut shared, payload, separate, host.mono_ns(shared.clock), epoch) {
+    match shared_message(
+        mut shared,
+        payload,
+        separate,
+        host.mono_ns(shared.clock),
+        epoch,
+        mut st.transport.arguments,
+        mut st.transport.draining_arguments,
+        st.work.retained.queue_handles,
+        st.work.retained.item_max,
+    ) {
         Ok(Some(Decoded(take frame, at, take parts, take backing))) => {
             st.transport.read_have = int.saturating_sub(st.transport.read_have, 1u64)
             deque.push_back(
@@ -210,6 +204,7 @@ fn wire_row_message[C: send](
                 wire_event(Input(take frame, at, take parts, take backing)),
             )
         },
+        Ok(Some(IncompleteEnded(take failure))) => deque.push_back(mut st.transport.mail, wire_event(ArgumentEnded(take failure))),
         Ok(_) => {},
         Error(Protocol(code)) => wire_row_read_over(mut st, Protocol, code),
         Error(_) => wire_row_read_over(mut st, Protocol, 1013u16),
@@ -535,6 +530,12 @@ fn wire_row_turn[C: send](
             },
             JoinReady => None,
             HeadRetry => None,
+            ArgumentEnded(take failure) => {
+                if let Error(code) = wire_owner_step(mut row, WArgumentEnded(take failure)) {
+                    wire_owner_refuse(mut row, code)
+                }
+                None
+            },
             CreditWake => None,
             CreditExpired(end) => {
                 if !row.transport.closing && row.transport.credit_end == Some(end) {
@@ -593,6 +594,19 @@ fn wire_row_turn[C: send](
                     continue
                 };
                 Some(take f)
+            },
+            QueueClaimed(stream, epoch, take watch, take answer) => {
+                let _ = replace(mut row.turn.requests.running.reading, None)
+                row.work.state.reading = false
+                if row.transport.closing {
+                    continue
+                }
+                if let Some(take claim) = take answer {
+                    wire_install_queue(mut row.work, stream, epoch, take watch, take claim)
+                } else {
+                    wire_owner_refuse(mut row, 1013u16)
+                }
+                None
             },
             LatestRead(take answer) => {
                 let _ = replace(mut row.turn.requests.running.reading, None)
@@ -1383,6 +1397,8 @@ type WireDue =
     | DueCredit(u64)
     | DueClose
     | DuePost
+    | DueQueue
+    | DueArgument(u64)
     | DueIdle
     | DueReaderHeld
     | DueReaderRetry
@@ -1413,6 +1429,16 @@ fn wire_owner_due[C: send](mut st: WireRow[C]) -> Option[(u64, WireDue)] {
             }
         }
         return first
+    }
+    for (id, arg) in st.transport.arguments {
+        first = wire_sooner(first, argument_due(arg), DueArgument(id))
+    }
+    if !st.transport.busy {
+        if let Some(wire) = st.work.state.retained.ordered {
+            if let Some(at) = wire.retry_at {
+                first = wire_sooner(first, at, DueQueue)
+            }
+        }
     }
     if let Some((at, generation)) = wire_first_deadline(mut st.work) {
         first = wire_sooner(first, at, DueService(generation))
@@ -1494,6 +1520,20 @@ fn wire_owner_fire[C: send](mut st: WireRow[C], what: WireDue) {
         },
         DueClose => {
             st.turn.output.done = Some(box.new(wire_event(Ended(1001u16))))
+        },
+        DueArgument(id) => {
+            if let Some(take row) = map.remove(mut st.transport.arguments, id) {
+                let offset = row.offset
+                match end_argument(take row, offset, mut st.transport.draining_arguments) {
+                    Ok(take failure) => {
+                        st.turn.output.done = Some(box.new(wire_event(ArgumentEnded(take failure))))
+                    },
+                    Error(code) => wire_owner_refuse(mut st, code),
+                }
+            }
+        },
+        DueQueue => {
+            st.turn.output.done = Some(box.new(wire_event(CreditWake)))
         },
         DuePost => {
             st.transport.post_retry = None
@@ -1834,6 +1874,7 @@ fn wire_owner_hello[C: send](
         Some(
             sample,
         ) => Some(StreamTime(
+            queue_limits: sample.queue_limits,
             now_ms: sample.now_ms,
             retention_ms: sample.retention_ms,
             stream_max: sample.stream_max,
@@ -1854,7 +1895,8 @@ fn wire_owner_hello[C: send](
         return
     }
     match shared_join(mut shared, take owner, for_window, want, take reply_bounds, sample) {
-        Ok(take lease) => {
+        Ok((take lease, item_max)) => {
+            st.work.state.retained.item_max = item_max
             st.transport.window_lease = Some(take lease)
         },
         Error(code) => wire_owner_refuse(mut st, code),
@@ -2015,51 +2057,6 @@ fn wire_owner_poll[C: send](
     Ok(true)
 }
 
-fn wire_excess(grant: CallCredit, observed: CreditAmount) -> bool noalloc {
-    int.saturating_sub(grant.calls, observed.calls) > int.widen(grant.share_calls)
-        || int.saturating_sub(grant.byte_count, observed.byte_count) > grant.share_bytes
-}
-
-fn wire_clear_reclaim[C: send](mut st: WireRow[C]) noalloc {
-    st.transport.credit_end = None
-    st.transport.credit_sent = None
-}
-
-fn wire_credit_sent[C: send](
-    mut st: WireRow[C],
-    mut shared: WireShared[C],
-    take sent: Arc[CreditUpdate],
-) {
-    let elapsed_from = host.mono_ns(st.turn.turn_route.clock)
-    let before = replace(mut st.transport.credit_sent, None)
-    // Observed spend only increases. A grant already within share when it was
-    // published needs no query when the write completes.
-    if !wire_excess(sent.grant, sent.observed) {
-        wire_clear_reclaim(mut st)
-        return
-    }
-    let observed = shared_observed(shared, sent.epoch)
-    if let Some(prior) = before {
-        if !wire_excess(prior.grant, observed) {
-            wire_clear_reclaim(mut st)
-        }
-    }
-    if !wire_excess(sent.grant, observed) {
-        wire_clear_reclaim(mut st)
-    } else if option.is_none(st.transport.credit_end) {
-        let Some(end) = int.checked_add(elapsed_from, st.turn.turn_route.reclaim_ns) else {
-            // No monotonic reading can reach this deadline.
-            return
-        }
-        st.transport.credit_end = Some(end)
-    }
-    if option.is_some(st.transport.credit_end) {
-        st.transport.credit_sent = Some(take sent)
-    }
-}
-
-// Packs and offers the next data frame or the queued control frame, and arms
-// the close alarm once closing.
 fn wire_owner_send[C: send](
     mut st: WireRow[C],
     mut shared: WireShared[C],

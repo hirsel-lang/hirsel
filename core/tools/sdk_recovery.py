@@ -14,7 +14,7 @@ from std_native import ROOT, source_manifest
 from store_tests import place_fixture
 
 
-def dev_reload(compiler, node, tests, browser=None):
+def dev_reload(compiler, node, tests, browser=None, platform_host=None):
     sys.path.insert(0, str(ROOT / 'tools/tests'))
     from wire_process import stop_process
 
@@ -45,7 +45,10 @@ def dev_reload(compiler, node, tests, browser=None):
         shutil.copyfile(tests / 'client_reload_place.hirsel', source)
         shutil.copyfile(tests.parent / 'fixtures/ingress.hirsel', place / 'ingress_fixture.hirsel')
         command = [compiler, 'dev', '.', '--member', 'board', '--backend', 'cranelift',
-                   '--set', 'place.n_place=1048576', '--json', '--', '--origin', '{origin}']
+                   '--set', 'place.n_place=1048576', '--json']
+        if platform_host is not None:
+            command.extend(['--platform-host', platform_host.resolve()])
+        command.extend(['--', '--origin', '{origin}'])
         dev = subprocess.Popen(command, cwd=work, stdout=subprocess.PIPE, text=True)
         try:
             for line in dev.stdout:
@@ -75,6 +78,7 @@ def main():
     parser.add_argument('--exact', help='run one named client recovery law')
     parser.add_argument('--case', choices=['dev_reload', 'chromium_reload'],
                         help='run a dev reload law with an installed --compiler')
+    parser.add_argument('--platform-host', type=Path, help='platform host for a test installation without an embedded host')
     parser.add_argument('--playwright', type=Path, help='path to the Playwright node package for chromium_reload')
     parser.add_argument('--chrome', type=Path,
                         default=Path.home() / '.local/share/hirsel-browser/current/chrome')
@@ -89,7 +93,7 @@ def main():
             if not args.chrome.is_file():
                 parser.error('chromium_reload requires the Chrome for Testing binary')
             browser = (args.playwright.resolve(), args.chrome.absolute())
-        dev_reload(compiler, args.node.resolve(), tests, browser)
+        dev_reload(compiler, args.node.resolve(), tests, browser, args.platform_host)
         return
     if args.runtime is None:
         parser.error('pass --runtime or set HIRSEL_CORE_RT_ARCHIVE')

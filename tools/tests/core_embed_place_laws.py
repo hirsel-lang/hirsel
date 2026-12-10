@@ -59,7 +59,7 @@ def ws_connect(port: int, timeout: float = 10.0) -> socket.socket:
         f"Connection: Upgrade\r\n"
         f"Sec-WebSocket-Key: {key}\r\n"
         f"Sec-WebSocket-Version: 13\r\n"
-        f"Sec-WebSocket-Protocol: hirsel.13\r\n"
+        f"Sec-WebSocket-Protocol: hirsel.14\r\n"
         f"Authorization: Bearer {bytes(range(1, 17)).hex()}\r\n\r\n"
     )
     sock.sendall(req.encode("ascii"))
@@ -135,7 +135,7 @@ def enc_hello(manifest: dict, item_sizes: list[int]) -> bytes:
 
 def enc_call(stream_t: int, stream_n: int, p: int, want: int, deadline_ms: int, args: bytes) -> bytes:
     return (
-        struct.pack("<IIQQQIII", 1, 1, stream_t, stream_n, p, want, deadline_ms, len(args))
+        struct.pack("<IIIIQQQIII", 1, 1, 0, len(args), stream_t, stream_n, p, want, deadline_ms, len(args))
         + args + struct.pack("<II", 0, 0)
     )
 
@@ -196,10 +196,10 @@ def extract_first_outcome_from_batch(payload: bytes) -> bytes:
     (n_out,) = struct.unpack_from("<I", payload, off)
     assert n_out == 1, "expected one outcome in Batch"
     off += 4
-    # Done carries the stream and position. The last word counts local outcomes.
+    # Done carries the stream and position. The two trailing lists count local and ordered outcomes.
     off += 24
-    assert payload[-4:] == bytes(4), "expected an empty local outcome list"
-    return payload[off:-4]
+    assert payload[-8:] == bytes(8), "expected empty local and ordered outcome lists"
+    return payload[off:-8]
 
 
 def recv_batch_outcome(sock: socket.socket) -> str:
@@ -555,7 +555,7 @@ class EmbedRealPlaceLaws(unittest.TestCase):
                 args_put = struct.pack("<QI", 100, 10) + b"diff-hello"
                 args_get100 = struct.pack("<Q", 100)
                 args_get999 = struct.pack("<Q", 999)
-                item_sizes = [40 + len(arg) for arg in (args_put, args_get100, args_get999)]
+                item_sizes = [48 + len(arg) for arg in (args_put, args_get100, args_get999)]
                 ws_send_binary(sock, enc_hello(self.manifest, item_sizes))
                 welcome = ws_recv_binary(sock)
                 now_ms = parse_welcome_now_ms(welcome)

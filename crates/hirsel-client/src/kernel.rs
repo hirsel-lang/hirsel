@@ -7,11 +7,11 @@ use crate::codec::{CodecError, encode};
 use crate::lanes::Lane;
 use crate::playout::{RoomPlayback, RoomSample, Tick};
 use crate::protocol::{
-    Budget, CallCredit, CallItem, Caller, Capability, CapacityEnd, Completion, DriverRequest,
-    EndReason, Entry, Fate, FateOutcome, Frame, Group, HostCommand, IntentPhase, LocalItem, Open,
-    Outcome, Page, Part, PendingIntent, Publication, PublishedBatch, PublishedEnd, PublishedGap,
-    PullResult, Recovery, Refusal, StepEffect, StepInput, StepOutput, StoreId, StorePosition,
-    StreamId, Want, WindowWant,
+    Budget, CallCredit, CallItem, CallStart, Caller, Capability, CapacityEnd, Completion,
+    DriverRequest, EndReason, Entry, Fate, FateOutcome, Frame, Group, HostCommand, IntentPhase,
+    LocalItem, Open, Outcome, Page, Part, PendingIntent, Publication, PublishedBatch, PublishedEnd,
+    PublishedGap, PullResult, Recovery, Refusal, StepEffect, StepInput, StepOutput, StoreId,
+    StorePosition, StreamId, Want, WindowWant,
 };
 use std::collections::VecDeque;
 
@@ -202,6 +202,8 @@ pub struct ClientState {
     held: Vec<(u64, Size)>,
     next_page: u64,
     frame_limit: usize,
+    item_limit: u32,
+    argument_limit: u64,
     handshake_refusal: Option<HandshakeRefusal>,
     last_close_code: Option<u32>,
     /// The room `Send` frames this connection may have written, and those it has.
@@ -246,6 +248,8 @@ impl ClientState {
             held: Vec::new(),
             next_page: 1,
             frame_limit: 262_144,
+            item_limit: 0,
+            argument_limit: 0,
             handshake_refusal: None,
             last_close_code: None,
             send_credit: 0,

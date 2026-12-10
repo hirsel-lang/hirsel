@@ -86,6 +86,10 @@ export interface Options {
   socket?: (url: string, protocols: string[]) => Socket; clock?: Clock;
   // Receives every unit, including one published while `Client.open` is still running.
   onPublication?: (unit: Publication) => void;
+  // The pending position keeps its binding. A new connection can offer different backing.
+  onQueueCapacity?: (stream: string, position: bigint, requestBytes: bigint, replyBytes: bigint) => void;
+  // Hex SHA-256 digests of the booted document and the release serving this connection.
+  onRelease?: (booted: string, serving: string) => void;
   // Whether the returned bytes of a stored intent are the entry's declared error. A restored
   // intent has no caller to decode its reply, so this decides whether it is deleted or retained.
   returnedError?: (want: Want, bytes: Uint8Array) => boolean;

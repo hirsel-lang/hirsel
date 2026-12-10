@@ -33,7 +33,7 @@ pub fn place_route(
 }
 
 /// A `wss://` route: TCP to `address`, `tls.connect` under `server_name` and `trust`
-/// (TLS-9), then the hirsel.13 upgrade of `target` with `authority` as Host. The `Net` needs
+/// (TLS-9), then the hirsel.14 upgrade of `target` with `authority` as Host. The `Net` needs
 /// Connect and a Tls rule for the name.
 pub type TlsRoute: send {
     net: Net,
@@ -318,4 +318,121 @@ fn socket_idle(d: Destination) -> u64 noalloc {
         InProcess(_) => NO_IDLE_MS,
         _ => d.idle_ms,
     }
+}
+
+// The native transport keeps only the original argument and one outgoing piece at a time.
+pub fn send_starts(
+    to: Sender[Command],
+    take items: List[runner.CallStart],
+    window: ClientWindow,
+) -> bool waits {
+    if list.len(items) != 1u64 {
+        return result.is_ok(channel.send(to, Send(Call(take items, list.new()))))
+    }
+    let frame_max: u64 = int.widen(window.frame_max)
+    let (meta, length): (u64, u64) = match items[0u64] {
+        StreamStart(n, _) => (runner.CALL_ITEM_HEADER_BYTES, int.widen(n)),
+        LocalStart(n, _) => (runner.LOCAL_ITEM_HEADER_BYTES, int.widen(n)),
+        _ => return false,
+    }
+    let first = runner.inline_capacity(meta, frame_max)
+    if length <= first {
+        return result.is_ok(channel.send(to, Send(Call(take items, list.new()))))
+    }
+    let mut starts = take items
+    let mut start = option.unwrap(list.pop(mut starts))
+    let raw = match start {
+        StreamStart(_, mut item) => replace(mut item.arg, list.new()),
+        LocalStart(_, mut item) => replace(mut item.arg, list.new()),
+        _ => return false,
+    }
+    if length != list.len(raw) || frame_max <= runner.CALL_PIECE_HEADER_BYTES {
+        return false
+    }
+    match start {
+        StreamStart(_, mut item) => list.append(mut item.arg, list.slice(raw, 0u64, first)),
+        LocalStart(_, mut item) => list.append(mut item.arg, list.slice(raw, 0u64, first)),
+        _ => return false,
+    }
+    if let Error(_) = channel.send(to, Send(Call([take start], list.new()))) {
+        return false
+    }
+    let mut at = first
+    while at < length {
+        let end = at + order.min(length - at, frame_max - runner.CALL_PIECE_HEADER_BYTES)
+        let piece: runner.Frame = CallPiece(
+            window.spent_calls,
+            int.narrow(at),
+            clone(list.slice(raw, at, end)),
+        )
+        if let Error(_) = channel.send(to, Send(take piece)) {
+            return false
+        }
+        at = end
+    }
+    true
+}
+
+fn try_send_item(
+    c: Conn,
+    amount_inline: u64,
+    take call: runner.Frame,
+) -> Result[(), SendError] waits {
+    let mut window = cell.get(c.window)
+    let Call(take starts, _) = take call else {
+        return Error(Gone)
+    }
+    let (length, metadata): (u64, u64) = match starts[0u64] {
+        StreamStart(n, _) => (int.widen(n), runner.CALL_ITEM_HEADER_BYTES),
+        LocalStart(n, _) => (int.widen(n), runner.LOCAL_ITEM_HEADER_BYTES),
+        _ => return Error(Gone),
+    }
+    assert(amount_inline == metadata + length)
+    let amount = runner.client_start_cost(length, metadata, int.widen(window.frame_max))
+    if length > int.widen(window.argument_max) {
+        return Error(WindowRefused(int.narrow(length), window.argument_max))
+    }
+    if amount > int.widen(window.item_max) {
+        return Error(WindowRefused(
+            int.narrow(order.min(amount, int.widen(int.U32_MAX))),
+            window.item_max,
+        ))
+    }
+    let head = one_call(amount)
+    if !can_send(window, amount) {
+        let demand = report_window(mut window, head, head)
+        cell.set(c.window, window)
+        if let Error(_) = channel.send(c.to, Send(take demand)) {
+            return Error(Gone)
+        }
+        while !can_send(window, amount) {
+            match accept_wire(c, hear_wire(c), false) {
+                Some(Gone) => return Error(Gone),
+                Some(
+                    Got(WindowRefused(epoch, size, limit), _),
+                ) if epoch == window.epoch
+                    && size == head.head_bytes => return Error(WindowRefused(size, limit)),
+                Some(take event) => defer(c, take event),
+                None => (),
+            }
+            window = cell.get(c.window)
+        }
+    }
+    // Withdraw demand before the Call can release backing for a speculative refill.
+    if window_news(window, IDLE_WINDOW, head) {
+        let empty = report_window(mut window, IDLE_WINDOW, head)
+        if let Error(_) = channel.send(c.to, Send(take empty)) {
+            return Error(Gone)
+        }
+    }
+    let issued = window
+    window.spent_calls += 1u64
+    window.spent_bytes += amount
+    cell.set(c.window, window)
+    if send_starts(c.to, take starts, issued) {
+        Ok(())
+    } else {
+        Error(Gone)
+    }
+
 }

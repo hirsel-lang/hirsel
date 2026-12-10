@@ -55,6 +55,8 @@ browser_sources!(
     "publication.d.ts",
     "publication-driver.js",
     "publication-driver.d.ts",
+    "ordered.js",
+    "ordered.d.ts",
     "queues.js",
     "queues.d.ts",
     "recovery-driver.js",

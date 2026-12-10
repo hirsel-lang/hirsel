@@ -356,8 +356,8 @@ fn waiting_room_part_has_only_subscription_and_reason() {
         StoreId, Want,
     };
 
-    assert_eq!(SUBPROTOCOL, "hirsel.13");
-    // Old contract identity hirsel.12 must fail handshake negotiation.
+    assert_eq!(SUBPROTOCOL, "hirsel.14");
+    // Old contract identity hirsel.13 must fail handshake negotiation.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = Address::parse(&format!("ws://{}/hirsel", listener.local_addr().unwrap())).unwrap();
     let server = thread::spawn(move || {
@@ -369,7 +369,7 @@ fn waiting_room_part_has_only_subscription_and_reason() {
             head.push(byte[0]);
         }
         let head = String::from_utf8(head).unwrap();
-        assert!(head.contains("Sec-WebSocket-Protocol: hirsel.13, hirsel\r\n"));
+        assert!(head.contains("Sec-WebSocket-Protocol: hirsel.14, hirsel\r\n"));
         let key = head
             .split("\r\n")
             .find_map(|line| line.strip_prefix("Sec-WebSocket-Key: "))
@@ -379,14 +379,14 @@ fn waiting_room_part_has_only_subscription_and_reason() {
         ));
         write!(
             stream,
-            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\nSec-WebSocket-Protocol: hirsel.12\r\n\r\n"
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\nSec-WebSocket-Protocol: hirsel.13\r\n\r\n"
         )
         .unwrap();
         stream.flush().unwrap();
     });
     let err = WebSocket::connect(&addr, None, Instant::now() + Duration::from_secs(5), 65_536)
         .err()
-        .expect("hirsel.12 response must be refused");
+        .expect("hirsel.13 response must be refused");
     assert_eq!(err.code, 1007);
     server.join().unwrap();
 
@@ -477,6 +477,11 @@ fn waiting_room_part_has_only_subscription_and_reason() {
             100_000,
             StoreId { hi: 0, lo: 0 },
             0,
+            hirsel_client::protocol::QueueLimits {
+                item_bytes: 262144,
+                positions: 64,
+                retained_bytes: 65536,
+            },
         );
         let conn = attempt;
         drive(

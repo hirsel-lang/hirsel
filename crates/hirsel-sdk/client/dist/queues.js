@@ -29,10 +29,10 @@ import { queueKey, queueLock, randomGeneration, sameCaller } from './persistence
  */
 import { intentBytes } from './publication-driver.js';
 /**
- * @typedef {{ record: Stored; readonly key: string; readonly queue: Queue; readonly call: QueuedCall; slotIndex?: number; durable: boolean; withdrawn?: true; lane?: Lane; local?: bigint }} Item
+ * @typedef {{ record: Stored; readonly key: string; readonly queue: Queue; readonly call: QueuedCall; slotIndex?: number; inFlight?: bigint; durable: boolean; withdrawn?: true; lane?: Lane; local?: bigint }} Item
  */
 /**
- * @typedef {{ readonly token: bigint; bytes?: Uint8Array; lease?: Lease; readonly items: Fifo<Item>; records: number; ownKey?: string; lane?: Lane }} Queue
+ * @typedef {{ readonly token: bigint; stream?: string; bytes?: Uint8Array; lease?: Lease; readonly items: Fifo<Item>; records: number; ownKey?: string; lane?: Lane }} Queue
  */
 /**
  * @typedef {{ readonly edits: QueueEdits; applied(): void }} Settlement
@@ -116,7 +116,11 @@ export class Queues {
         this.host = host;
         this.deadlines = new Deadlines(host.clock, () => { void host.enqueue(() => this.sweep()).catch(silent); });
     }
-    // Each owned queue can dispatch at most its head.
+    /**
+     * @returns {Iterable<Queue>}
+     */
+    owned() { return this.held; }
+    // Pending queues with durable submissions.
     /**
      * @returns {number}
      */
@@ -254,8 +258,12 @@ export class Queues {
      * @returns {void}
      */
     watch(queue, lease) {
-        void lease.lost.then(() => { if (this.held.has(queue))
-            void this.host.enqueue(() => this.host.leaseLost()).catch(silent); });
+        void lease.lost.then(() => {
+            if (this.held.has(queue) && queue.lease === lease) {
+                queue.lease = undefined;
+                void this.host.enqueue(() => this.host.leaseLost()).catch(silent);
+            }
+        });
     }
     // Takes the lease of every queue of the last bound Caller whose owner holds none. `leased`
     // names the streams this client holds: a queue bound to a stream held elsewhere has an owner.
@@ -305,10 +313,12 @@ export class Queues {
             const lease = await this.host.storage.lock(queueLock(state, token), false);
             if (!lease)
                 continue;
+            const owed = records.find(record => record.delivery)?.delivery;
+            const stream = owed?.stream ?? state.directory.find(name => state.streams[name]?.ordered?.token === token && !state.streams[name].retired);
             /**
              * @type {Queue}
              */
-            const queue = { token, lease, items: (/**
+            const queue = { token, stream, lease, items: (/**
                  * @type {Fifo<Item>}
                  */
                 (new Fifo())), records: 0 };
@@ -319,11 +329,6 @@ export class Queues {
                 const key = queueKey(token, record.order);
                 if (record.caller === null && state.caller !== null)
                     record = edits[key] = { ...record, caller: state.caller };
-                // The one send of an unrecovered entry left, and its reply never arrived.
-                if (record.sent && !record.retained) {
-                    record = edits[key] = { ...record, retained: { outcome: unknown } };
-                    fates.push(fateOf(record));
-                }
                 const binding = this.host.bindingFor(record.want);
                 /**
                  * @type {QueuedCall}
@@ -337,11 +342,11 @@ export class Queues {
                 queue.records++;
                 this.byKey.set(key, item);
                 this.byIntent.set(record.intent, item);
-                if (!record.retained) {
+                if (record.delivery || !record.retained) {
                     queue.items.add(item);
                     this.schedule(item);
                 }
-                restore.push(this.pendingIntent(item, state.streams[bound.get(key) ?? '']?.pending?.p));
+                restore.push(this.pendingIntent(item, record.position ?? state.streams[bound.get(key) ?? '']?.pending?.p));
             }
         }
         return { edits, restore, fates };
@@ -355,10 +360,22 @@ export class Queues {
         /**
          * @type {IntentPhase}
          */
-        const phase = record.retained ? { tag: 'Retained', value: fateOutcome(record.retained) }
+        const phase = !record.delivery && record.retained ? { tag: 'Retained', value: fateOutcome(record.retained) }
             : p !== undefined ? { tag: 'Persisted', value: p } : { tag: 'Queued' };
         return { intent: intentBytes(record.intent), queue: intentBytes(record.queue), order: record.order, entry: record.want,
             arguments: record.args, phase };
+    }
+    /**
+     * @param {readonly Item[]} items
+     * @returns {void}
+     */
+    dispatched(items) {
+        this.host.reduce({ tag: 'IntentPhases', updates: items.flatMap(({ record }) => record.position === undefined ? [] : [{ intent: record.intent, phase: { tag: (/**
+                         * @type {const}
+                         */
+                        ('Sent')), value: record.position } }]) });
+        for (const item of items)
+            this.schedule(item);
     }
     // Attaches a recovered lane to the intent its position is bound to.
     /**
@@ -492,7 +509,7 @@ export class Queues {
      * @returns {boolean}
      */
     waiting(item) {
-        return item.durable && !item.lane && item.local === undefined && !item.record.retained;
+        return item.durable && !item.lane && item.local === undefined && item.record.position === undefined && !item.record.sent && !item.record.retained;
     }
     /**
      * @param {Item} item
@@ -564,9 +581,19 @@ export class Queues {
             // An intent whose submission write is still running is refused by that write.
             if (item.record.retained || item.lane || !item.durable)
                 continue;
-            if (item.local !== undefined || item.record.sent)
+            if (item.local !== undefined || item.record.sent || item.record.position !== undefined)
                 this.detach(item, undefined, unknown);
             else
+                this.detach(item, error);
+        }
+    }
+    /**
+     * @param {Error} error
+     * @returns {void}
+     */
+    rejectDispatched(error) {
+        for (const item of this.byIntent.values()) {
+            if (!item.record.retained && (item.record.position !== undefined || item.record.sent))
                 this.detach(item, error);
         }
     }
@@ -625,7 +652,7 @@ export class Queues {
         if (queue.items.first)
             return;
         queue.lane = undefined;
-        if (queue.records !== 0)
+        if (queue.records !== 0 || (queue.stream && queue.ownKey !== undefined))
             return;
         this.held.delete(queue);
         if (queue.ownKey !== undefined)
@@ -647,6 +674,16 @@ export class Queues {
         const success = outcome.tag === 'Returned' && !this.returnedError(item, outcome.value);
         edits[item.key] = success ? null : { ...item.record, retained: { outcome, ...(deliveryVersion !== undefined && { deliveryVersion }) } };
         return item;
+    }
+    /**
+     * @param {readonly Item[]} items
+     * @returns {void}
+     */
+    present(items) {
+        this.host.reduce({ tag: 'IntentPhases', updates: items.flatMap(({ record }) => record.retained ? [{ intent: record.intent, phase: { tag: (/**
+                         * @type {const}
+                         */
+                        ('Retained')), value: fateOutcome(record.retained) } }] : []) });
     }
     /**
      * @param {Item} item
@@ -672,6 +709,15 @@ export class Queues {
      */
     returnedError({ call, record }, bytes) {
         return call.failed ? call.failed(bytes) : this.host.returnedError?.(record.want, bytes) ?? false;
+    }
+    /**
+     * @param {Item} item
+     * @param {Outcome<Uint8Array>} outcome
+     * @param {bigint} deliveryVersion
+     * @returns {void}
+     */
+    publish(item, outcome, deliveryVersion) {
+        this.host.record({ call: item.call, fate: { intent: item.record.intent, outcome, deliveryVersion } });
     }
     // Settles intents that hold no stream position, in one write, and publishes their Fates.
     /**
@@ -788,8 +834,14 @@ export class Queues {
             }
         }
         return { edits, applied: () => {
-                for (const item of ended)
+                for (const queue of this.held)
+                    queue.stream = undefined;
+                for (const item of ended) {
+                    const ordered = item.record.position !== undefined || item.record.sent;
                     this.applySettlement(item, edits);
+                    if (ordered)
+                        this.host.record({ fate: { intent: item.record.intent, outcome: unknown }, call: item.call });
+                }
                 for (const [key, record] of Object.entries(edits)) {
                     const item = (/**
                      * @type {Item}

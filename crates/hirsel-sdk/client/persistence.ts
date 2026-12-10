@@ -1,6 +1,7 @@
 import type {Caller, StreamId, Want} from './protocol/frame.js';
 export type {Caller, StreamId} from './protocol/frame.js';
 import {equal} from './image.js';
+import {StorageVersion} from './client-api.js';
 import type {Outcome} from './outcome.js';
 
 export const formContentType = 'application/x-www-form-urlencoded';
@@ -18,20 +19,32 @@ export interface Pending {
 // The outcome a failed stored intent is retained with until the host acknowledges it.
 export type RetainedOutcome = Exclude<Outcome<Uint8Array>, {tag: 'Abandoned' | 'InDoubt'}> | {tag: 'LocalRefusal'; value: string};
 // One stored intent (CLIENT-SPEC §6 "Stored intents"). A record is replaced whole and never edited in place.
+export interface OwedDelivery {
+  readonly unit: bigint; readonly index: number; readonly epoch: bigint; readonly stream: string;
+  readonly version?: bigint; readonly outcome: Exclude<Outcome<Uint8Array>, {tag: 'Abandoned' | 'InDoubt'}>;
+}
 export interface Stored {
   readonly queue: bigint; readonly key: string; readonly order: bigint; readonly intent: bigint;
   readonly caller: Caller | null; readonly want: Want; readonly args: Uint8Array;
   // Submission time on the clock driver, and the host's deadline measured from it.
   readonly at: number; readonly deadlineMs?: number;
   // The single send of an `unrecovered` entry has left. A reply lost after it is LocallyUnknown.
+  readonly position?: bigint;
   readonly sent?: true;
+  readonly delivery?: OwedDelivery;
   readonly retained?: {readonly outcome: RetainedOutcome; readonly deliveryVersion?: bigint};
 }
+// Authority and high-water marks of a Store-owned FIFO. Missing positions mean the empty prefix.
+export interface QueueHeader {
+  token: bigint; epoch: bigint; genesis: boolean; history: {hi: bigint; lo: bigint}; branch: number;
+  settled?: bigint; allocated?: bigint;
+}
 export interface StreamRecord {
+  ordered?: QueueHeader;
   readonly caller: Caller | null; next: bigint; pending?: Pending; retired: boolean;
   readonly id?: StreamId; minter: bigint | null; sent: boolean;
 }
-export const RECOVERY_VERSION = 7;
+export const RECOVERY_VERSION = 8;
 export interface Installation {
   readonly version: typeof RECOVERY_VERSION; readonly installation: bigint; readonly generation: bigint;
   // The last bound Caller, the stream records, and the stored intents keyed by queue and order.
@@ -178,7 +191,13 @@ export function randomGeneration(): bigint {
   const bytes = crypto.getRandomValues(new Uint32Array(4));
   return bytes.reduce((n, b) => (n << 32n) | BigInt(b), 0n);
 }
+function checkVersion(value: {version?: number} | null): void {
+  if (typeof value?.version === 'number' && value.version !== RECOVERY_VERSION)
+    throw new StorageVersion(value.version, RECOVERY_VERSION);
+}
+
 export function intact(s: Installation): boolean {
+  checkVersion(s);
   if (s.version !== RECOVERY_VERSION || typeof s.installation !== 'bigint' ||
       typeof s.generation !== 'bigint' || !recordMap(s.queue) || !validBound(s.caller)) return false;
   const {directory, streams} = s;
@@ -222,14 +241,16 @@ function reviveState(value: unknown): unknown {
   }
   return object;
 }
-function parseRecoveryValue(text: string): unknown {
+function parseRecoveryValue(text: string, installation = false): unknown {
   try {
-    return reviveState(JSON.parse(text));
-  } catch (error) { if (error instanceof CorruptState) throw error; throw new CorruptState('unreadable client state'); }
+    const value = JSON.parse(text);
+    if (installation) checkVersion(value);
+    return reviveState(value);
+  } catch (error) { if (error instanceof CorruptState || error instanceof StorageVersion) throw error; throw new CorruptState('unreadable client state'); }
 }
 
 export function decodeState(text: string): Installation {
-  const state = parseRecoveryValue(text) as Installation;
+  const state = parseRecoveryValue(text, true) as Installation;
   if (!state || state.version !== RECOVERY_VERSION || !token(state.generation) || !token(state.installation)
     || !validDirectory(state.directory) || !recordMap(state.streams) || !validBound(state.caller)
     || !recordMap(state.queue)) throw new CorruptState();
@@ -336,11 +357,19 @@ function validStored(r: Stored, key: string): boolean {
   if (!r || !token(r.queue) || !u64(r.order) || key !== queueKey(r.queue, r.order) || !token(r.intent)
       || typeof r.key !== 'string' || !validBound(r.caller) || !want(r.want) || !(r.args instanceof Uint8Array)
       || !Number.isSafeInteger(r.at) || r.at < 0 || (r.deadlineMs !== undefined && !u32(r.deadlineMs))
-      || (r.sent !== undefined && r.sent !== true)) return false;
+      || (r.position !== undefined && !u64(r.position)) || (r.sent !== undefined && r.sent !== true)) return false;
+  if (r.delivery !== undefined) {
+    const d = r.delivery;
+    if (!d || !u64(d.unit) || !u32(d.index) || !u64(d.epoch) || !streamKey(d.stream)
+        || (d.version !== undefined && !u64(d.version)) || !validOutcome(d.outcome)) return false;
+  }
   if (r.retained === undefined) return true;
   const {outcome, deliveryVersion} = r.retained;
   if (!outcome || (deliveryVersion !== undefined && !u64(deliveryVersion))) return false;
-  switch (outcome.tag) {
+  return validOutcome(outcome);
+}
+function validOutcome(outcome: RetainedOutcome): boolean {
+  switch (outcome?.tag) {
     case 'Returned': return outcome.value instanceof Uint8Array;
     case 'LocalRefusal': return typeof outcome.value === 'string' && localRefusal.test(outcome.value);
     case 'Failed': case 'Refused': return !!outcome.value && typeof outcome.value.tag === 'string';
@@ -367,6 +396,13 @@ function validRecord(r: StreamRecord, name: string): boolean {
   if (!r || (r.caller !== null && !validCaller(r.caller)) || !u64(r.next) ||
       typeof r.retired !== 'boolean' || typeof r.sent !== 'boolean' ||
       (r.minter !== null && !token(r.minter))) return false;
+  if (r.ordered) {
+    const h = r.ordered;
+    if (!r.id || r.pending || !token(h.token) || !u64(h.epoch) || typeof h.genesis !== 'boolean'
+        || !h.history || !u64(h.history.hi) || !u64(h.history.lo) || !u32(h.branch)
+        || (h.allocated !== undefined && !u64(h.allocated))
+        || (h.settled !== undefined && (!u64(h.settled) || h.allocated === undefined || h.settled > h.allocated))) return false;
+  }
   if (r.id === undefined) {
     return name.startsWith('pending-') && r.next === 0n && !r.pending && !r.sent && r.minter === null;
   }
@@ -410,7 +446,7 @@ export async function leaseIdleStream(storage: Storage, state: Installation, cal
   held: {has(name: string): boolean}): Promise<[string, Lease]> {
   for (const name of state.directory) {
     const record = state.streams[name];
-    if (held.has(name) || record.retired || record.pending || !sameCaller(record.caller, caller)) continue;
+    if (record.ordered || held.has(name) || record.retired || record.pending || !sameCaller(record.caller, caller)) continue;
     const lease = await storage.lock(streamLock(state, name), false);
     if (!lease) continue;
     recover(state, name, false, () => {});
@@ -432,7 +468,7 @@ export async function leaseStreams(storage: Storage, state: Installation): Promi
     for (const n of state.directory) {
       const record = state.streams[n];
       const own = record.caller === null || sameCaller(record.caller, state.caller);
-      if (record.retired || !own || (leased.length > 0 && !record.pending)) continue;
+      if (record.ordered || record.retired || !own || (leased.length > 0 && !record.pending)) continue;
       const lease = await storage.lock(streamLock(state, n), false);
       if (!lease) continue;
       leased.push([n, lease]);

@@ -31,6 +31,7 @@ class MemoryLease implements Lease {
 function copyStored(row: Stored | null): Stored | null {
   return row && {...row, want: copyWant(row.want), args: new Uint8Array(row.args),
     caller: row.caller && {...row.caller, subject: new Uint8Array(row.caller.subject)},
+    ...(row.delivery && {delivery: structuredClone(row.delivery)}),
     ...(row.retained && {retained: structuredClone(row.retained)})};
 }
 

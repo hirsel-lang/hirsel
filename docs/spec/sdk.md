@@ -637,16 +637,16 @@ The launch identity contains digest bytes, target and `n_place`. Fingerprints
 come from the described program; the generator does not implement fingerprinting.
 
 `client/protocol/frame.js` exports the Frame, Outcome, Fault and Refusal codecs, the fixed Raised
-and BadKind number tables, and `subprotocol = "hirsel.13"`. CallItem, LocalItem and Subscribe carry an optional trace context. A client with no context sends None. Frame is a protocol
+and BadKind number tables, and `subprotocol = "hirsel.14"`. CallItem, LocalItem and Subscribe carry an optional trace context. A client with no context sends None. Frame is a protocol
 type shared by every executable. The schema that `std.codec.schema(of[runner.Frame](), mut out)` appends
 is generated from the Runner and std sources by `core/tools/frame_schema.py`
 and checked in as `core/programs/runner/frame-schema.bin`. The
 `core-runner-frame-schema` CI target regenerates it and compares the bytes. The generator reads that file, and
 Describe contains only per-program data. A Frame change requires a subprotocol
-change. The client offers `hirsel.13` and then the revision-neutral `hirsel`, and
+change. The client offers `hirsel.14` and then the revision-neutral `hirsel`, and
 checks the negotiated subprotocol. The server answers HTTP 400 if the offer names
 neither, and a 101 selecting `hirsel` followed by Close 4405 if it names `hirsel`
-without `hirsel.13` ([wire revision](#wire-revision)). The SDK reports Close 1009 as `ReplyTooLarge`.
+without `hirsel.14` ([wire revision](#wire-revision)). The SDK reports Close 1009 as `ReplyTooLarge`.
 Outcome has Returned, Failed, Refused, Abandoned and InDoubt at tags 0 through
 4. Fault appends Conflict at tag 4 (RUNNER-SPEC §1.1). Refusal appends RequestMismatch at tag 6, HistoryUnavailable at tag 7, StreamFuture at tag 8 and Behind at tag 9. StreamFuture carries the store's keyed time as a u64 in milliseconds. Behind carries the reader's applied Store position (RUNNER-SPEC §16.3).
 Superseded is absent. The generated codecs follow the bundled declarations.
@@ -1024,7 +1024,7 @@ no option that makes a transact call durable or exempts one. The options are:
 
 | Option | Meaning |
 | --- | --- |
-| `queue` | A string of 1 through 64 UTF-8 bytes naming the queue. The default is the client's one default queue. Calls of one queue run in submission order, one at a time. Calls of different queues are independent. Any other value throws `RangeError`. |
+| `queue` | A string of 1 through 64 UTF-8 bytes naming the queue. The default is the client's one default queue. The Place decides calls of one queue in submission order. A contiguous recovered prefix can be in flight together. Calls of different queues are independent. Any other value throws `RangeError`. |
 | `deadlineMs` | Milliseconds from submission. An intent not dispatched by then ends with the local refusal `Deadline`, and its promise resolves `Refused(Deadline)`. With no `deadlineMs` a transact call has no deadline, and [`client.queue.age_ms`](../operator-settings.md#client-queue-age-ms) bounds its wait. |
 | `signal` | Aborting it before dispatch withdraws the intent: the client deletes it from storage and retains nothing. After dispatch it detaches the caller only, and the Fate is still published. |
 
@@ -1065,6 +1065,10 @@ reads `Pending`, as it does online before its complete. Stored images are
 bounded by [`client.images.bytes_max`](../operator-settings.md#client-images-bytes-max)
 and belong to the last bound Caller only.
 
+An open client can receive `onQueueCapacity(stream, position, requestBytes, replyBytes)` when the connection cannot fund a pending position. The installation preserves its binding and the client retries placement on reconnect. After a crash, `client.observe` receives any settled Fates awaiting durable delivery receipt in a Gap with their original intent IDs and source versions. A callback interrupted before receipt can run again for the same intent.
+
+When `onRelease(booted, serving)` is supplied, the SDK compares the navigation's `hirsel-release` Server-Timing metric with Welcome. If the metric is unavailable it reads the Place's no-store `/hirsel/status` deployment field. The callback receives the two hexadecimal SHA-256 digests on a mismatch. The host decides whether to reload.
+
 **Other tabs.** Each client owns its queues, so two tabs that name the same
 queue do not order their calls against each other. A client that opens the
 installation adopts the queues of a tab that is gone, sends their intents in
@@ -1076,7 +1080,8 @@ Browser storage is IndexedDB database `hirsel`, version 3
 (`BROWSER_STORAGE_VERSION`), with three object stores. `state` holds the
 installation, the directory and one record per stream. `queue` holds one
 record per stored intent, keyed by queue and order. `images` holds one record
-per stored image. `RECOVERY_VERSION` is 7. The client moves no record from a
+per stored image. `RECOVERY_VERSION` is 8. Opening a version 7 installation
+raises `StorageVersion(7, 8)` and preserves its intents, WAL and snapshots. The client moves no record from a
 database of another version. It deletes a database of an earlier version and
 opens empty, as on a first visit: the old database's pending intents are void,
 and `client.discardedStorage` (on `openPlace`'s result too) is the version it
@@ -1132,7 +1137,7 @@ be a nonempty HTTP field value. If omitted, the upgrade carries no credential.
 It mints a fresh stream ID from the keyed time in Welcome and a random nonce,
 sends one Call at position zero (with `--each`, one at each line's position), and
 reads Batch and Reset frames until the matching Done arrives. The Place applies its normal credential binding.
-The upgrade offers `hirsel.13` and `hirsel`
+The upgrade offers `hirsel.14` and `hirsel`
 and checks `Sec-WebSocket-Accept` and the selected subprotocol; a selected `hirsel`
 is followed by Close 4405, which ends the command as a malformed close does. The CLI sends
 one call within the window advertised by Welcome. [`cli.call_timeout_ms`](../launch-settings.md#cli-call-timeout-ms) bounds the

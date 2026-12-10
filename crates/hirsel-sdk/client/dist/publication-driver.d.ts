@@ -1,3 +1,5 @@
+import type { Item } from './queues.js';
+import type { QueueReply } from './protocol/frame.js';
 import type { BatchFrame, Sub } from './image.js';
 import { type KernelEvent, type KernelState, type Transition } from './kernel.js';
 import type { Completion, Lane, Waiter } from './lanes.js';
@@ -25,6 +27,9 @@ interface Session {
     collectAnswers(rows: readonly Done[], version: bigint, seen: Set<Lane>, out: Completion[]): void;
     complete(done: readonly Completion[]): Promise<void>;
     outcomes(rows: readonly Done[], version: bigint): Promise<void>;
+    adjacent(frames: readonly BatchFrame[], publish: (frame: BatchFrame) => Promise<boolean>): Promise<boolean | undefined>;
+    handoff(publish: () => boolean): Promise<boolean>;
+    ordered(rows: readonly QueueReply[], version: bigint): Promise<boolean>;
     finishLocal(id: bigint, outcome: Outcome<Uint8Array>, version?: bigint): Promise<void>;
     incompatible(code: number, epoch: number): Promise<void>;
     resubscribe(): Promise<void>;
@@ -46,7 +51,7 @@ export declare class PublicationDriver {
     observe(listener: (unit: Publication) => void): () => void;
     emit(unit: Publication, frame?: Frame, groups?: Extract<CodecPublication, {
         tag: 'Batch';
-    }>['value']['groups'], owed?: RecoveryIdentity[]): void;
+    }>['value']['groups'], owed?: RecoveryIdentity[]): boolean;
     private publishPage;
     end(phase: Phase): void;
     invalidate(): void;
@@ -55,6 +60,7 @@ export declare class PublicationDriver {
     receiveAdjacent(frames: readonly BatchFrame[], epoch: number): Promise<void>;
     private publishAdjacent;
     receive(frame: Update, epoch: number): Promise<void>;
+    recovered(items: readonly Item[]): boolean;
     record(delivery: Delivery): void;
     reject(call: Waiter, error: unknown): void;
     private localOutcomes;

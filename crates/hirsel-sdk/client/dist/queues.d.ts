@@ -14,6 +14,7 @@ export interface Item {
     readonly queue: Queue;
     readonly call: QueuedCall;
     slotIndex?: number;
+    inFlight?: bigint;
     durable: boolean;
     withdrawn?: true;
     lane?: Lane;
@@ -21,6 +22,7 @@ export interface Item {
 }
 export interface Queue {
     readonly token: bigint;
+    stream?: string;
     bytes?: Uint8Array;
     lease?: Lease;
     readonly items: Fifo<Item>;
@@ -68,6 +70,7 @@ export declare class Queues {
     private submitting?;
     readonly deadlines: Deadlines;
     constructor(host: Host);
+    owned(): Iterable<Queue>;
     get width(): number;
     tokenBytes(key: string): Uint8Array;
     submit(call: QueuedCall, key: string, order: bigint, deadlineMs: number | undefined, signal: AbortSignal | undefined): Promise<void>;
@@ -77,6 +80,7 @@ export declare class Queues {
     private watch;
     adopt(state: Installation, leased: ReadonlySet<string>): Promise<Adopted>;
     private pendingIntent;
+    dispatched(items: readonly Item[]): void;
     attach(lane: Lane): boolean;
     waitingCalls(calls?: Fifo<QueuedCall>): QueuedCall[];
     item(call: QueuedCall | Waiter | undefined): Item | undefined;
@@ -90,13 +94,16 @@ export declare class Queues {
     sweep(): Promise<void>;
     private detach;
     detachAll(error: unknown): void;
+    rejectDispatched(error: Error): void;
     unwait(item: Item): void;
     deadlineAt(call: Waiter | undefined): number | undefined;
     private withdraw;
     private forget;
     settle(edits: Record<string, Stored | null>, key: string | undefined, outcome: Outcome<Uint8Array> | RetainedOutcome, deliveryVersion?: bigint): Item | undefined;
+    present(items: readonly Item[]): void;
     applySettlement(item: Item, edits: QueueEdits): void;
     private returnedError;
+    publish(item: Item, outcome: Outcome<Uint8Array>, deliveryVersion: bigint): void;
     finish(ended: ReadonlyArray<readonly [Item, Outcome<Uint8Array> | RetainedOutcome, bigint?]>): Promise<void>;
     refuse(call: QueuedCall, why: string | Outcome<Uint8Array> | RetainedOutcome, deliveryVersion?: bigint): Promise<void>;
     sending(calls: readonly QueuedCall[]): Promise<boolean>;

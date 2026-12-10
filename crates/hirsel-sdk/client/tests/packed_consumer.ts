@@ -61,7 +61,7 @@ async function memoryStorageIsolation() {
       recovery: {tag: 'Some', value: {tag: 'Recovered'}}},
       args: new Uint8Array([7]), slot: 0, inflight: false, untouched: true, remintsLeft: 1},
   };
-  await storage.write({version: 7, installation: 2n, generation: 1n, caller: null, directory: [key],
+  await storage.write({version: 8, installation: 2n, generation: 1n, caller: null, directory: [key],
     streams: {[key]: record}, queue: {}});
   record.next = 9n;
   record.pending!.inflight = true;

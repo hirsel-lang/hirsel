@@ -18,7 +18,6 @@ export { RoomPlayouts } from './room.js';
 export type { Access, CallOptions, Change, Frozen, RowChange, Subscription, SubscriptionCodec, SubscriptionControl } from './image.js';
 import { type Phase } from './state.js';
 import { type SessionAction } from './kernel.js';
-import type { PendingIntent } from './protocol/step.js';
 export type { RoundTrip } from './round-trip.js';
 import type { Done, Frame, Want } from './protocol/frame.js';
 import type { Outcome } from './outcome.js';
@@ -42,15 +41,6 @@ export declare class Client extends Session implements EventTransport {
     reconnect(): void;
     private bindWelcome;
     private switchCaller;
-    /** The session Caller's intents, in every connection state. */
-    pending(): Omit<PendingIntent, 'arguments'>[];
-    pending(access: 'arguments'): PendingIntent[];
-    /** The export key and decoded arguments of an intent whose entry, with its fingerprints and
-     * recovery, is one the loaded bindings name; undefined if no canonical key is available. */
-    decodeIntent(intent: Pick<PendingIntent, 'entry' | 'arguments'>): {
-        key: string;
-        args: unknown;
-    } | undefined;
     /** Deletes a retained intent. Rejects with `ClientError('NotRetained')` for any other. */
     acknowledge(intent: bigint): Promise<void>;
     observe(listener: (unit: Publication) => void): () => void;
@@ -111,7 +101,7 @@ export declare class Client extends Session implements EventTransport {
     room<S, M, V, Slots extends object, Keys extends Record<keyof Slots, unknown>>(want: Want, args: Uint8Array, handlers: RoomHandlers<S, M>, decode: SubscriptionCodec<V, Slots, Keys>, live: RoomCodec<S, M>): LiveRoom<S, M, V, Slots, Keys>;
     protected roomFrame(frame: Frame): void;
     protected subscribeAll(): Promise<void>;
-    private writeFrame;
+    protected writeFrame(frame: Frame, epoch: number, operation?: bigint): void;
     protected send(frame: Frame, epoch: number, operation?: bigint): Promise<void>;
     close(): Promise<void>;
 }

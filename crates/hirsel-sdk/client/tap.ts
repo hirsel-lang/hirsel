@@ -248,7 +248,11 @@ export class Tap {
       const {id, unit} = result.pull.value.value;
       entry.page = summary(id, unit);
       then(projection => fold(projection, unit));
-      for (const {intent} of entry.page.fates) {
+      const finished = entry.page.fates.map(({intent}) => intent);
+      if (unit.tag === 'Ended' && unit.value.reason.tag === 'Closed') {
+        for (const [intent, timing] of this.open) if (timing.admittedAt !== undefined) finished.push(intent);
+      }
+      for (const intent of finished) {
         const timing = this.open.get(intent);
         this.intents.delete(intent);
         if (!timing) continue;
