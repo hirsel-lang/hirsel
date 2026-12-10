@@ -591,10 +591,12 @@ def main():
                         report = report['result']
                 except ValueError:
                     report = {'stdout': result.stdout, 'stderr': result.stderr}
+                # The report also carries the package's checked refusal rows; the run is the one executed row.
                 tests = report.get('tests', [])
-                good = (result.returncode == 0 and len(tests) == 1
-                        and tests[0].get('definition') == 'store@1/store/follow_schedules'
-                        and tests[0].get('passed'))
+                runs = [test for test in tests if not test.get('refusal')]
+                good = (result.returncode == 0 and all(test.get('passed') for test in tests) and len(runs) == 1
+                        and runs[0].get('definition') == 'store@1/store/follow_schedules'
+                        and runs[0].get('source') == 'executed')
                 rows.append(dict(engine=engine, schedules=32, passed=good, result=report))
                 print(f'{engine}: follow across 32 schedules {"PASS" if good else "FAIL"}', flush=True)
                 if (work / engine).is_dir():
