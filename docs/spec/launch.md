@@ -4066,8 +4066,10 @@ whose first path segment is `hirsel` or `place`, so an app route never shadows t
 or a Place route.
 
 `/place` and every path below it are reserved on every listener: a Front with no
-directory answers them with the `404`. A session reached through another group's
-listener also ends, without the close frame, when that group's own Place stream ends.
+directory answers them with the `404`. When the listening group's Place stream ends,
+ingress stops accepting on that attachment and closes the Place's own exchanges.
+An exchange already routed to another live Place keeps its client socket until the
+exchange ends.
 
 When the ingress Execution ends, every Place stream it held closes. For ordinary groups
 the launcher sends SIGTERM to each serving child whose Front end it had sent and
