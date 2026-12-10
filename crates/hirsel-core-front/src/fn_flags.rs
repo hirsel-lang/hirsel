@@ -35,7 +35,6 @@ pub(crate) const FN_CORE_FAIL: u32 = 1 << 24;
 pub(crate) const FN_WRITER_CALL: u32 = 1 << 25;
 pub(crate) const FN_RUNNER_BOUND_ADAPTER: u32 = 1 << 26;
 pub(crate) const FN_CORE_CLOSED: u32 = 1 << 27;
-pub(crate) const FN_CORE_SLOT_PUSH: u32 = 1 << 28;
 pub(crate) const FN_CALLABLE_HAS_ERROR: u32 = 1 << 29;
 pub(crate) const FN_HAS_NON_VIEW_PARAM: u32 = 1 << 30;
 
@@ -101,9 +100,6 @@ impl Program<'_> {
                     ("string", "from") => flags |= FN_CORE_STRING_FROM,
                     ("string", "push") => flags |= FN_CORE_STRING_PUSH,
                     ("list", "sort_ordered_comparison") => flags |= FN_CORE_SORT_ORDERED_COMPARISON,
-                    ("heap", "push") | ("deque", "push_front" | "push_back") => {
-                        flags |= FN_CORE_SLOT_PUSH
-                    }
                     _ => {}
                 }
                 if g.body.is_none()

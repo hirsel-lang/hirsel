@@ -3,165 +3,9 @@
 //! length counts live slots; locations of holes remain core's responsibility.
 use super::*;
 
-pub(super) fn slot_push_kind(path: &DefPath) -> Option<SlotPush> {
-    if path.is_core("deque.push_back") {
-        Some(SlotPush::Back)
-    } else if path.is_core("deque.push_front") {
-        Some(SlotPush::Front)
-    } else if path.is_core("heap.push") {
-        Some(SlotPush::Heap)
-    } else {
-        None
-    }
-}
-
 use hirsel_core_ir::{ArithMode, ArithOp};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum SlotPush {
-    Back,
-    Front,
-    Heap,
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct PreparedPush {
-    pub(super) slot: AddressId,
-    full: ValueId,
-    index: ValueId,
-    kind: SlotPush,
-}
-
 impl<'c, 'a> Cx<'c, 'a, '_> {
-    pub(super) fn prepare_slot_push(
-        &mut self,
-        kind: SlotPush,
-        item: TyId,
-        header: ValueId,
-        n: NodeId,
-    ) -> Option<PreparedPush> {
-        let ty = self.nonempty_aggregate(item)?;
-        // A slot past `len` of an owning carrier is dead (§3.5): an element with
-        // cleanup is built in its own place and the helper call moves it in.
-        if self.drop_id(item).is_some() {
-            return None;
-        }
-        let word = Ty::Scalar(Scalar::U64);
-        let len = self.read_sequence_word(header, 8, word, n);
-        let cap = self.read_sequence_word(header, 16, word, n);
-        let full = self.list_compare(CompareOp::Eq, len, cap, n);
-        let one = self.konst(word, 1, n)?;
-        let index = if kind == SlotPush::Heap {
-            len
-        } else {
-            let head_at = self.address(
-                AddressBase::Value(header),
-                &[Step::Field(1)],
-                PlaceTy::Value(word),
-                n,
-            );
-            let head = self.read_bits(head_at, word, n);
-            let past = match kind {
-                SlotPush::Front => {
-                    self.list_arith(ArithOp::Sub, ArithMode::Wrapping, cap, one, n)
-                        .0
-                }
-                _ => len,
-            };
-            self.ring_slot(head, past, cap, n)
-        };
-        let helper = if kind == SlotPush::Heap {
-            crate::CoreHelper::HeapPreparePush
-        } else {
-            crate::CoreHelper::DequePreparePush
-        };
-        let Some(prepare) = self.p.core_helper(helper) else {
-            self.gap(n, "a prepared push requires its slot preparation body");
-            return None;
-        };
-        let (slot, _) = self.choose_spare_slot(ty, full, n, |cx| {
-            cx.emit_call(prepare, &[item], &[Some(header), Some(index)], UNIT, n);
-            Some(cx.slots_at(item, header, index, n)?.0)
-        })?;
-        Some(PreparedPush {
-            slot,
-            full,
-            index,
-            kind,
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn finish_slot_push(
-        &mut self,
-        prepared: PreparedPush,
-        f: usize,
-        item: TyId,
-        header: ValueId,
-        value: Option<ValueId>,
-        result: TyId,
-        n: NodeId,
-    ) -> Option<ValueId> {
-        if !self.live() || value.and_then(|v| self.pointer_address(v)) != Some(prepared.slot) {
-            return self.emit_call(f, &[item], &[Some(header), value], result, n);
-        }
-        let owner = self.temp_index(value).map(|i| {
-            let cleanup::Owner::Temp(temp) = self.owners[i] else {
-                unreachable!("the index names a temporary");
-            };
-            (i, temp.avail)
-        });
-        let full = self.new_block(&[]);
-        let spare = self.new_block(&[]);
-        let join = self.new_result_join();
-        self.list_branch(prepared.full, full, spare, n);
-        self.start(full);
-        let mark = self.owner_mark();
-        let call_val = if let Ok(Rep::Place(ty)) = self.rep(item) {
-            let tmp = self.new_slot(PlaceTy::Declared(ty), n);
-            self.install(tmp, Rep::Place(ty), value, n);
-            let ptr = self.pointer(tmp, n);
-            self.temp(item, Some(ptr));
-            Some(ptr)
-        } else {
-            value
-        };
-        let built = self.emit_call(f, &[item], &[Some(header), call_val], result, n);
-        self.end_owners(mark, None, true, n);
-        self.goto(join, result, built, n);
-        if let Some((owner, state)) = owner {
-            self.set_temp(owner, state);
-        }
-        self.start(spare);
-        self.consume(value, n);
-        let helper = if prepared.kind == SlotPush::Heap {
-            crate::CoreHelper::HeapFinishPreparedPush
-        } else {
-            crate::CoreHelper::DequeFinishPreparedPush
-        };
-        let Some(publish) = self.p.core_helper(helper) else {
-            self.gap(n, "a prepared push requires its publication body");
-            return None;
-        };
-        let front = (prepared.kind != SlotPush::Heap)
-            .then(|| {
-                self.konst(
-                    Ty::Scalar(Scalar::Bool),
-                    u64::from(prepared.kind == SlotPush::Front),
-                    n,
-                )
-            })
-            .flatten();
-        let mut args = vec![Some(header), Some(prepared.index)];
-        if let Some(front) = front {
-            args.push(Some(front));
-        }
-        self.emit_call(publish, &[item], &args, UNIT, n);
-        let built = self.wrap_case(result, 0, UNIT, None, n);
-        self.goto(join, result, built, n);
-        self.land(join)
-    }
-
     fn publish_slot(&mut self, header: ValueId, n: NodeId) -> Option<()> {
         let one = self.konst(Ty::Scalar(Scalar::U64), 1, n)?;
         self.slots_count(header, true, one, n)
@@ -176,20 +20,13 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         n: NodeId,
     ) -> Option<Option<ValueId>> {
         match name {
-            "slots_needs_drop" => {
-                Some(self.key_operation(key_glue::KeyOp::NeedsDrop, item, &[], n))
-            }
             // list_with_capacity writes the payload's three carrier words by
             // byte offset. Slots' sole raw field has exactly those same words.
             "slots_new" => Some(self.slots_new(item, vals[0]?, result, n)),
             "slots_empty" => Some(self.empty_list(result, n)),
             // Slot liveness is the kernels' own count (slice 7 rewrites them):
             // these hand-offs emit nothing.
-            "slots_unmark_spare" | "slots_finish_list" => Some(None),
-            "slots_publish_spare" => {
-                self.publish_slot(vals[0]?, n)?;
-                Some(None)
-            }
+            "slots_finish_list" => Some(None),
             "slots_put" => {
                 let header = vals[0]?;
                 let index = vals[1]?;
@@ -306,39 +143,12 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 }
                 Some(None)
             }
-            "slots_forget_ring" => {
-                // Forgetting the ring's slots leaves it empty.
-                let zero = self.konst(Ty::Scalar(Scalar::U64), 0, n)?;
-                self.sequence_word(vals[0]?, 8, Ty::Scalar(Scalar::U64), zero, n);
-                Some(None)
-            }
             "slots_free" => {
                 self.slots_free(item, vals[0]?, n)?;
                 Some(None)
             }
             _ => None,
         }
-    }
-
-    /// core/core/deque.hirsel's `at`: the slot `i` places past `head` in a ring of `cap`
-    /// slots, for head < cap and i <= cap. `head + i` below `cap - head`, else
-    /// `i - (cap - head)`; no intermediate passes u64 at any capacity.
-    fn ring_slot(&mut self, head: ValueId, i: ValueId, cap: ValueId, n: NodeId) -> ValueId {
-        let word = Ty::Scalar(Scalar::U64);
-        let (room, _) = self.list_arith(ArithOp::Sub, ArithMode::Wrapping, cap, head, n);
-        let within = self.list_compare(CompareOp::Lt, i, room, n);
-        let (straight, _) = self.list_arith(ArithOp::Add, ArithMode::Wrapping, head, i, n);
-        let (wrapped, _) = self.list_arith(ArithOp::Sub, ArithMode::Wrapping, i, room, n);
-        let yes = self.new_block(&[]);
-        let no = self.new_block(&[]);
-        let join = self.new_block(&[word]);
-        self.list_branch(within, yes, no, n);
-        self.start(yes);
-        self.jump(join, &[straight], n);
-        self.start(no);
-        self.jump(join, &[wrapped], n);
-        self.start(join);
-        self.block_params(join)[0]
     }
 
     fn slots_new(

@@ -1988,15 +1988,12 @@ fn copy_libraries(shipped: &Path, copy: &Path, edit: &dyn Fn(String) -> String) 
 }
 
 /// A body whose lowering calls a core helper by a path it builds (list growth,
-/// heap and deque slot preparation and publication, Map's staged probe and
-/// commits) is rechecked when that helper's header moves; here the helper is
+/// Map's staged probe and commits) is rechecked when that helper's header moves; here the helper is
 /// renamed away, so lowering no longer finds it. The sets are read off the
 /// lowering by hand, not from the key's table: `list.push` calls `grow`
 /// (body/lists.rs `list_push`); `reserve` at a fresh amount, `append`, `fill`
 /// and String's `push` and `reserve` call `grow_by` (`list_reserve_shared`);
-/// a constructed `heap.push`, `deque.push_front` or `deque.push_back` value
-/// calls its module's `prepare_push` and `finish_prepared_push`
-/// (body/slots.rs); a constructed `map.insert` value calls `probe_staged`,
+/// a constructed `map.insert` value calls `probe_staged`,
 /// `commit_crowded` and `commit` (body/maps.rs). A body that calls none of
 /// them is never rechecked. Red on a key that hashed `probe_insert` for
 /// `map.insert` (cx-reuse-key-refs-1726).
@@ -2010,13 +2007,8 @@ fn append_list(mut xs: List[u64], ys: List[u64]) { list.append(mut xs, ys) }
 fn fill_list(mut xs: List[u64], n: u64) { list.fill(mut xs, n, 0u64) }
 fn push_string(mut s: String) { let _ = string.push(mut s, \"!\") }
 fn reserve_string(mut s: String, n: u64) { string.reserve(mut s, n) }
-fn push_heap(mut h: Heap[(u64, u64)]) { heap.push(mut h, (1u64, 2u64)) }
-fn push_front(mut d: Deque[(u64, u64)]) { deque.push_front(mut d, (1u64, 2u64)) }
-fn push_back(mut d: Deque[(u64, u64)]) { deque.push_back(mut d, (1u64, 2u64)) }
 fn insert_map(mut m: Map[u64, (u64, u64)]) { map.insert(mut m, 1u64, (2u64, 3u64)) }
 ";
-    let heap = ["push_heap"].as_slice();
-    let deque = ["push_back", "push_front"].as_slice();
     let map = ["insert_map"].as_slice();
     let growth = [
         "append_list",
@@ -2025,13 +2017,9 @@ fn insert_map(mut m: Map[u64, (u64, u64)]) { map.insert(mut m, 1u64, (2u64, 3u64
         "reserve_list",
         "reserve_string",
     ];
-    let cases: [(&str, &str, &[&str]); 9] = [
+    let cases: [(&str, &str, &[&str]); 5] = [
         ("list", "grow", &["push_list"]),
         ("list", "grow_by", &growth),
-        ("heap", "prepare_push", heap),
-        ("heap", "finish_prepared_push", heap),
-        ("deque", "prepare_push", deque),
-        ("deque", "finish_prepared_push", deque),
         ("map", "probe_staged", map),
         ("map", "commit_crowded", map),
         ("map", "commit", map),

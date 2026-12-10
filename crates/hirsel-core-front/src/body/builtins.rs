@@ -16,22 +16,11 @@ pub(super) struct AssertCapture {
 // with these operand layouts even after the call has passed type checking.
 fn builtin_arity(module: &str, name: &str) -> Option<(usize, usize)> {
     Some(match (module, name) {
-        ("list" | "deque" | "heap", "slots_empty") => (1, 0),
-        (
-            "list" | "deque" | "heap",
-            "slots_new" | "slots_needs_drop" | "slots_free" | "slots_finish_list",
-        ) => (1, 1),
-        (
-            "list" | "deque" | "heap",
-            "slots_unmark_spare"
-            | "slots_publish_spare"
-            | "slots_take"
-            | "slots_view"
-            | "slots_list_view"
-            | "slots_forget_ring",
-        ) => (1, 2),
-        ("list" | "deque" | "heap", "slots_put" | "slots_shift") => (1, 3),
-        ("list" | "deque" | "heap", "slots_move" | "slots_list_move") => (1, 5),
+        ("list", "slots_empty") => (1, 0),
+        ("list", "slots_new" | "slots_free" | "slots_finish_list") => (1, 1),
+        ("list", "slots_take" | "slots_view" | "slots_list_view") => (1, 2),
+        ("list", "slots_put" | "slots_shift") => (1, 3),
+        ("list", "slots_move" | "slots_list_move") => (1, 5),
         (
             "int" | "string" | "list" | "deque" | "log" | "compiler" | "hashbank" | "crc32"
             | "crc32c" | "crc64nvme",
@@ -138,9 +127,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             self.refuse_builtin_arity(&g.path, declared, required, n);
             return Some(None);
         }
-        if matches!(module, [m] if matches!(m.as_str(), "list" | "deque" | "heap"))
-            && name.starts_with("slots_")
-        {
+        if matches!(module, [m] if m == "list") && name.starts_with("slots_") {
             return self.slots_value(name, types[0], vals, result, n);
         }
         if module == ["bytebuf"] {

@@ -45,9 +45,6 @@ fn core_inputs(prelude: &str, list: &str) -> (hirsel_core_resolve::NameIndex, Ve
 fn private_slot_and_clone_contracts() {
     let mut laws = SLOT_LAWS.to_string();
     laws.push_str(CLONE_LAWS);
-    laws.push_str(include_str!(
-        "../../../core/front/fixtures/slots-needs-drop.hirsel"
-    ));
     laws.push_str("\ntype TestOwn { xs: List[u64] } drop(t) { list.clear(mut t.xs) }\n// expect: run slots_own_finalizer() = 9\nfn slots_own_finalizer() -> u64 { let mut xs: List[u64] = list.new(); list.push(mut xs, 1); list.push(mut xs, 2); let x = TestOwn(xs: take xs); let _ = take x; 9 }\n");
     let (index, modules) = core_inputs(CLONE_PRELUDE, &laws);
     let p = Program::declare(&index, &modules);

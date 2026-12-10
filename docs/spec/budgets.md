@@ -163,7 +163,8 @@ is the most any build charges for the allocation (MEM-28):
 | allocation | charge |
 |---|---|
 | `Box[T]` node | the payload's size, rounded up to 8 |
-| `List[T]`, `Deque[T]`, `Heap[T]`, `String` storage | capacity × element size (`String`: 1), rounded up to 8 |
+| `List[T]`, `Heap[T]`, `String` storage | capacity × element size (`String`: 1), rounded up to 8 |
+| `Deque[T]` storage | capacity × the size of `Option[T]` (8 + element size), rounded up to 8: each ring slot is vacant or holds one element |
 | `Columns[T]` storage | as `List[T]`: capacity × size(T), rounded up to 8, one block holding every column |
 | `list.sort_stable` scratch | at most length × element size, rounded up to 8, refunded before it returns; how much scratch, if any, is the build's ([core](core.md)) |
 | `Map[K, V]` storage | capacity × (key size + value size + 16), rounded up to 8 |
@@ -376,7 +377,7 @@ pub fn round(n: u64) -> Option[u64]                                    // up to 
 pub fn boxed(payload: u64) -> Option[u64]                              // Box[T]: round(payload)
 pub fn counted(payload: u64) -> Option[u64]                            // Rc, Arc, Unique node: round(payload + 8)
 pub fn shared(payload: u64) -> Option[u64]                             // Shared node: round(payload + 40)
-pub fn seq(element: u64, capacity: u64) -> Option[u64]                 // List, Deque, Heap, String storage
+pub fn seq(element: u64, capacity: u64) -> Option[u64]                 // List, Deque (element: Option[T]), Heap, String storage
 pub fn map(key: u64, value: u64, capacity: u64) -> Option[u64]        // Map storage
 pub fn channel(item: u64, capacity: u64) -> Option[u64]                // 64 + capacity × item
 pub fn task(result: u64, limit: u64) -> Option[u64]                    // 256 + result + 32 + limit

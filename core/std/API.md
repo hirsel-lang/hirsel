@@ -38,8 +38,8 @@ merges into core's name, so `list.sort` and
 `heap.pop`, `list.swap` and `list.sort_stable`. The stable sort's scratch is specified
 in [logical charges](../../docs/spec/budgets.md#mem-24-logical-charges). A comparator failure
 preserves every element in unspecified order, and Capacity leaves the list unchanged.
-The Deque ring uses uninhabited slots,
-and the Heap uses hole sifts over one List. Their modules are in `core/core`, with no
+The Deque ring is a List of `Option` slots,
+and the Heap sifts by swaps over one List. Their modules are in `core/core`, with no
 std copies or re-exports. `string.make_ascii_upper` and `string.make_ascii_lower` are core too, written over the carrier without a second UTF-8 pass; std no longer defines them, and callers keep the same names. Modules that are std's alone (order, omap, set, bitset, pool, tally, dir,
 file) are reached from another package through the package name: `std.order.compare`,
 `std.set.Set[u64]`, `std.bitset.BitSet`, `std.pool.Pool[T]`, `std.file.read(d, mut out, p)`, `std.file.Error`. Variants are

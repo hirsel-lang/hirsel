@@ -239,10 +239,6 @@ pub const PRELUDE: [&str; 15] = [
 pub enum CoreHelper {
     ListGrow,
     ListGrowBy,
-    HeapPreparePush,
-    HeapFinishPreparedPush,
-    DequePreparePush,
-    DequeFinishPreparedPush,
     MapProbeStaged,
     MapCommitCrowded,
     MapCommit,
@@ -253,10 +249,6 @@ impl CoreHelper {
         match self {
             Self::ListGrow => ("list", "grow"),
             Self::ListGrowBy => ("list", "grow_by"),
-            Self::HeapPreparePush => ("heap", "prepare_push"),
-            Self::HeapFinishPreparedPush => ("heap", "finish_prepared_push"),
-            Self::DequePreparePush => ("deque", "prepare_push"),
-            Self::DequeFinishPreparedPush => ("deque", "finish_prepared_push"),
             Self::MapProbeStaged => ("map", "probe_staged"),
             Self::MapCommitCrowded => ("map", "commit_crowded"),
             Self::MapCommit => ("map", "commit"),
@@ -290,29 +282,11 @@ impl SiblingReads {
 /// those items, though no resolved name of the body reaches them, so its reuse
 /// key hashes their closures (`Keys::for_body`). Lowering builds no other path:
 /// a new one is added here first.
-pub const SIBLING_READS: [(&str, &str, &str, SiblingReads); 12] = {
+pub const SIBLING_READS: [(&str, &str, &str, SiblingReads); 9] = {
     use CoreHelper::*;
     use SiblingReads::*;
     [
         ("core", "list", "push", Core(&[ListGrow])),
-        (
-            "core",
-            "heap",
-            "push",
-            Core(&[HeapPreparePush, HeapFinishPreparedPush]),
-        ),
-        (
-            "core",
-            "deque",
-            "push_front",
-            Core(&[DequePreparePush, DequeFinishPreparedPush]),
-        ),
-        (
-            "core",
-            "deque",
-            "push_back",
-            Core(&[DequePreparePush, DequeFinishPreparedPush]),
-        ),
         (
             "core",
             "map",

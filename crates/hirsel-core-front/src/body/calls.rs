@@ -345,7 +345,6 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let outer_args = std::mem::take(&mut self.direct_args);
         let mut push = None;
         let mut replacement = None;
-        let mut slot_push = None;
         let mut map_key_at = None;
         let mut map_insertion = None;
         let prior_refusals = self.out.refusals.len();
@@ -451,14 +450,6 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                     {
                         push = self.list_push_destination(t, header, e);
                         push.map(|(_, to, _)| to)
-                    } else if i == 1
-                        && flags & crate::FN_CORE_SLOT_PUSH != 0
-                        && let Some(kind) = slots::slot_push_kind(&g.path)
-                        && let Some(header) = vals[0]
-                        && self.can_construct(e)
-                    {
-                        slot_push = self.prepare_slot_push(kind, t, header, e);
-                        slot_push.map(|prepared| prepared.slot)
                     } else if i == 2
                         && flags & crate::FN_CORE_LIST_SET != 0
                         && let (Some(header), Some(index)) = (vals[0], vals[1])
@@ -679,11 +670,6 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         } else if let Some(replacement) = replacement {
             self.builtin_use(f, n);
             self.finish_list_replacement(tys[0], replacement, vals[2], n)
-        } else if let Some(prepared) = slot_push
-            && let Some(header) = vals[0]
-        {
-            self.builtin_use(f, n);
-            self.finish_slot_push(prepared, f, tys[0], header, vals[1], result, n)
         } else if let Some((full, to, local)) = push
             && self.live()
             && let Some(header) = vals[0]

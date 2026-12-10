@@ -97,7 +97,7 @@ the format's u32 field. Fixed-width scalar and key writers return unit.
 | `List[T]` | own | `shareable`, `send`, `key`, `ordered`, `codec` when T | 24 | T's |
 | `Map[K, V]` | own | `shareable`, `send`, `codec` when K and V | 24 | K's and V's |
 | `Columns[T]` | own | `shareable`, `send` when T | 24 | T's |
-| `Deque[T]` | own | `shareable`, `send` when T | 32 | T's |
+| `Deque[T]` | own | `shareable`, `send` when T | 40 | T's |
 | `Heap[T]` | own | `shareable`, `send` when T | 24 | T's |
 | `Box[T]` | own | `shareable`, `send`, `key`, `ordered` when T | 8 | T's |
 | `Rc[T]` | counted | `shareable`; `key`, `ordered` when T | 8 | T's |
@@ -153,7 +153,7 @@ computes, with `Option` and `Result` taking bounds as tuples do. `Task[R]` is ne
 result, not the handle. `Cell[T]` is a handle to a separately admitted node that owns a
 cell's payload, and `Log[E: inert]` is the `log` module's opaque library type over a
 `Cell[List[E]]` ([MEM-29](memory.md#mem-29-append-only-logs-and-task-local-cells)), as
-`Deque[T]` and `Heap[T]` are library types over `List`; and `StaticFn[F]` designates static
+`Deque[T]` (over a `List[Option[T]]` ring) and `Heap[T]` are library types over `List`; and `StaticFn[F]` designates static
 identity bytes, a revision and a function ([PROG-9](programs.md#prog-9-code-descriptors)).
 
 ## Contracts the signatures do not state
@@ -546,10 +546,12 @@ Outcome: success.
   and one add or subtract at every capacity. Each deque call is one
   [MEM-30](budgets.md#mem-30-step-bounds) step at every capacity, as any core call is;
   `remove` adds the work steps of the elements it shifts (MEM-30's work table), and growth,
-  `reserve` and `clone` move each element once. A `Deque` is cleaned from front to back, a `Heap` in an
-  unspecified order. A heap compares with `<` on an `ordered` type, which never fails, so
-  only `sort_stable` calls a caller's comparator. Both are core Hirsel code over private
-  bodiless functions, as `Map` is; no library module provides a deque or a heap.
+  `reserve` and `clone` move each element once. A `Deque` is cleaned as its ring `List` is,
+  from slot 0 up, so in front-to-back order only when the live interval does not wrap; a
+  `Heap` is cleaned in an unspecified order. A heap compares with `<` on an `ordered` type,
+  which never fails, so only `sort_stable` calls a caller's comparator. Both are core Hirsel
+  code over `List`, checked as any other CoreIR is; no library module provides a deque or a
+  heap.
 - **Hash bank.** A `hashbank.Bank` is a shared, immutable multiset of 64-bit key hashes.
   The caller hashes its keys; the module never sees one. `hashbank.holds(bank, hash)` is
   true for every hash the bank holds and may be true for another: a bank of at most

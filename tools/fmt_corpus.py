@@ -65,8 +65,6 @@ def committed_bytes(paths):
 
 
 def original_byte_reason(path, data):
-    if path in fmt.BYTE_SENSITIVE_FIXTURES:
-        return 'original-byte fixture registered in tools/buck2/fmt.py'
     if match := fmt.FIXTURE_EXPECTATION.search(data.decode(errors='replace')):
         return match.string[match.start():].strip().splitlines()[0]
     return None

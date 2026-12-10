@@ -91,7 +91,6 @@ SHARED_RUST_MODULES = {'core/front/support/cases.rs', 'core/front/support/refusa
 SOURCE_ROOTS = ('core/core', 'core/std', 'core/front/cases', 'core/programs/m1', 'core/programs/m2b',
                 'core/langarena')
 PROGRAM_ROOT = 'core/programs'
-BYTE_SENSITIVE_FIXTURES = {'core/front/fixtures/slots-needs-drop.hirsel'}
 FIXTURE_EXPECTATION = re.compile(r'^\s*//\s*expect:\s*(?:refuse|gap|resource)\b', re.MULTILINE)
 DARWIN_IMPORT_LAW = 'root//:hirsel-core-rt-archives-darwin-import-law'
 # Sources of the generated graph and toolchains that Buck cannot name as target inputs.
@@ -356,7 +355,6 @@ def case_modes(changed_only):
     foreign = declared_foreign_sources(manifest_paths(), config_projection)
     return {path: case_mode(path, foreign) for path in candidates
             if (Path(path).suffix == '.hcfg' or covered_case(path, foreign))
-            and path not in BYTE_SENSITIVE_FIXTURES
             and 'reports' not in Path(path).parts
             and (ROOT / path).is_file()
             and not (ROOT / path).is_symlink()
