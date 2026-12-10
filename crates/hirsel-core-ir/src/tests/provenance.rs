@@ -656,3 +656,67 @@ b5:
 ";
     refused(hostile_case, "case_field 1 where the case is not known");
 }
+
+/// Bug (bucket_stream_fork_terms): `reverse_owned` indexes `[lo]` under
+/// `lo < last ∧ last < len`, which proves `lo < len` only by transitivity. The
+/// lemma closure skips transitivity once a body holds more than 256 `le` pairs,
+/// so the same reversal was refused after enough unrelated guards: here 300
+/// pairs `p0 < pᵢ`, none of which chain.
+#[test]
+pub(super) fn an_index_bound_proven_by_transitivity_holds_past_the_closure_cap() {
+    let pad = 300;
+    let params: String = (0..=pad).map(|i| format!(", v{}: u64", 3 + i)).collect();
+    let guards: String = (1..=pad)
+        .map(|i| {
+            let (c, p) = (3 + pad + i, 3 + i);
+            format!(
+                "  v{c}: bool = lt v3, v{p}\n  branch v{c}, b{i}, b{}\nb{i}:\n",
+                pad + 2
+            )
+        })
+        .collect();
+    let (v, ok, no) = (4 + 2 * pad, pad + 1, pad + 2);
+    let body = |first: &str| {
+        format!(
+            "core v1
+type t0 = own \"List\" {{ items: seq u64 }}
+sig g0 = (&mut t0, u64, u64{tys}) -> (u64)
+inst n0 = p@0/m/reverse [] []
+fn f0 = n0 g0 {{
+  addr a0 = v0 field 0 seq len : u64
+  addr a1 = v0 field 0 deref index v1 : u64
+b0(v0: ptr(place t0), v1: u64, v2: u64{params}):
+{guards}  address a0
+  v{v}: u64 = read a0
+  v{}: bool = lt {first}
+  v{}: bool = lt v2, v{v}
+  v{}: bool = bitand v{}, v{}
+  branch v{}, b{ok}, b{no}
+b{ok}:
+  address a1
+  v{}: u64 = read a1
+  return v{}
+b{no}:
+  v{}: u64 = const 0
+  return v{}
+}}
+",
+            v + 1,
+            v + 2,
+            v + 3,
+            v + 1,
+            v + 2,
+            v + 3,
+            v + 4,
+            v + 4,
+            v + 5,
+            v + 5,
+            tys = ", u64".repeat(pad + 1),
+        )
+    };
+    accepted(&body("v1, v2"));
+    refused(
+        &body("v2, v1"),
+        "not proven below carrier length or capacity",
+    );
+}

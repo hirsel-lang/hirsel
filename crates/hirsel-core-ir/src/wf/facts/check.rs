@@ -178,24 +178,6 @@ impl<'a> Analysis<'a> {
         lens.chain(caps)
     }
 
-    fn carrier_bounds<'s>(&self, st: &'s State, carrier: &Pl) -> impl Iterator<Item = Term> + 's {
-        let lens = st
-            .mem
-            .carrier_words
-            .get(&(carrier.clone(), CarrierWord::Len))
-            .into_iter()
-            .flatten()
-            .copied();
-        let caps = st
-            .mem
-            .carrier_words
-            .get(&(carrier.clone(), CarrierWord::Cap))
-            .into_iter()
-            .flatten()
-            .copied();
-        lens.chain(caps)
-    }
-
     fn check_storage_single(
         &self,
         bi: usize,
@@ -212,7 +194,10 @@ impl<'a> Analysis<'a> {
                 let t = self.term_of(*idx);
                 let ok = self
                     .element_bounds(st, carrier, *owning)
-                    .any(|bound| st.val.proves_lt(t, bound));
+                    .any(|bound| st.val.proves_lt(t, bound))
+                    || self
+                        .element_bounds(st, carrier, *owning)
+                        .any(|bound| st.val.proves_lt_by_chain(t, bound));
                 need(ok, || {
                     format!(
                         "b{bi}: a{}: storage index v{} not proven below carrier length or capacity",
@@ -257,7 +242,7 @@ impl<'a> Analysis<'a> {
                 };
                 let t = self.term_of(*off);
                 let ok = self
-                    .carrier_bounds(st, carrier)
+                    .element_bounds(st, carrier, false)
                     .any(|bound| st.val.proves_range_in(t, Term::Const(width), bound));
                 need(ok, || {
                     format!(
@@ -308,10 +293,10 @@ impl<'a> Analysis<'a> {
                 let ok = (st.val.canon(len) == Term::Const(0)
                     && (st.val.canon(t) == Term::Const(0)
                         || self
-                            .carrier_bounds(st, carrier)
+                            .element_bounds(st, carrier, false)
                             .any(|bound| st.val.proves_le(t, bound))))
                     || self
-                        .carrier_bounds(st, carrier)
+                        .element_bounds(st, carrier, false)
                         .any(|bound| st.val.proves_range_in(t, len, bound));
                 need(ok, || {
                     format!(
@@ -360,7 +345,7 @@ impl<'a> Analysis<'a> {
         }
         let c_pl = carrier_prefix(&self.exact_pl[address.index()]);
         let ok = self
-            .carrier_bounds(st, &c_pl)
+            .element_bounds(st, &c_pl, false)
             .any(|bound| st.val.proves_le(val, bound));
         need(ok, || {
             format!(

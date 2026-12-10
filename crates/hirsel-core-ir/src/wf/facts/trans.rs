@@ -1,6 +1,8 @@
-//! Exact single-round bit-matrix transitivity over `facts.le` and `facts.lt`.
+//! Transitivity over `facts.le` and `facts.lt`: the closure's exact
+//! single-round bit-matrix join, and a search for one goal past its cap.
 
 use super::lemmas::{Term, ValueFacts};
+use std::collections::BTreeSet;
 
 /// Reusable scratch storage for bit-matrix transitivity across closure rounds.
 #[derive(Default)]
@@ -10,6 +12,34 @@ pub(super) struct TransScratch {
     lt_bits: Vec<u64>,
     add_le: Vec<(Term, Term)>,
     add_lt: Vec<(Term, Term)>,
+}
+
+impl ValueFacts {
+    /// Whether a chain of recorded `le`/`lt` pairs proves `a < b`: it leads from
+    /// `a` through an `lt` step to a term `proves_le` puts at or below `b`, or
+    /// through `le` steps only to one `proves_lt` puts below `b`. This is the
+    /// closure's transitivity asked for one goal: the closure stops deriving it
+    /// once `le` passes its pair cap, so without the search an index proof would
+    /// hang on the size of the rest of the body.
+    pub(super) fn proves_lt_by_chain(&self, a: Term, b: Term) -> bool {
+        let mut seen = BTreeSet::new();
+        let mut todo = vec![(a, false)];
+        while let Some((x, lt)) = todo.pop() {
+            if !seen.insert((x, lt)) {
+                continue;
+            }
+            if (lt && self.proves_le(x, b)) || (!lt && self.proves_lt(x, b)) {
+                return true;
+            }
+            for y in [x, self.canon(x)] {
+                let at_most = self.le.pairs.run(&y, |p| &p.0).iter();
+                let below = self.lt.pairs.run(&y, |p| &p.0).iter();
+                todo.extend(at_most.map(|&(_, z)| (z, lt)));
+                todo.extend(below.map(|&(_, z)| (z, true)));
+            }
+        }
+        false
+    }
 }
 
 /// Exact single-round transitivity over `facts.le` and `facts.lt`:
