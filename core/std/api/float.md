@@ -280,3 +280,9 @@ The f64 names are `PI`, `TAU`, `E`, `FRAC_PI_2`, `FRAC_PI_4`, `SQRT_2`,
 Add `_F32` for the f32 value. Each has the nearest representation at its
 declared width. `MIN` is the most negative finite value, `MIN_POSITIVE`
 is the smallest positive normal and `EPSILON` is the gap above 1.
+
+`is_finite[F: float](x)` accepts either float width and returns false for
+infinities and NaNs. `clamp[F: float](x, lo, hi)` takes three values of the
+same width. It raises Fail for NaN bounds or when lo exceeds hi. Values
+within the interval, including signed zeros on a bound, retain their bits.
+A NaN input passes through with valid bounds. Both functions declare `noalloc`.

@@ -119,3 +119,7 @@ RFC 3986 §6 normalization (case, percent-encoding and path normalization; resol
 removes dot segments), IRIs and IDNA, WHATWG URL parsing, the `authority-form` and `asterisk-form` request targets (`http1`
 parses those), host lowercasing, IPv4 and DNS validation of reg-names, IPvFuture, zone ids, and a query map type
 (`next_pair` into a `Map` is three lines).
+
+Pass `Unreserved` to `encode` to keep only RFC 3986's ASCII letters,
+digits, hyphen, period, underscore and tilde. Every other byte is written
+with an uppercase percent escape.

@@ -24,3 +24,8 @@ rejects the standard alphabet's `+` and `/`, misplaced or unexpected padding,
 whitespace, and nonzero pad bits, returning `false` with `out` at its entry length.
 Both operations can raise Capacity, including when a memory refusal precedes
 detection of malformed input.
+
+`encode_unpadded(mut out, bytes)` uses the standard `+` and `/` alphabet
+and omits the trailing padding. `decode_unpadded(mut out, text)` rejects
+padding, whitespace, the URL alphabet and nonzero unused bits. Invalid
+input leaves the output at its entry length.

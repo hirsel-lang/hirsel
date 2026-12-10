@@ -7,6 +7,7 @@ from pathlib import Path
 UNARY = ('signum', 'next_up', 'next_down', 'recip', 'sqrt', 'abs', 'floor', 'ceil',
          'trunc', 'round', 'round_even', 'fract')
 CORE = {'sqrt', 'abs', 'floor', 'ceil', 'trunc', 'round', 'round_even', 'mul_add'}
+GENERIC = CORE | {'is_finite', 'clamp'}
 BINARY = ('copysign', 'min', 'max', 'nextafter', 'fmod', 'rem_euclid', 'div_euclid', 'midpoint')
 PREDICATES = ('is_nan', 'is_infinite', 'is_finite', 'is_normal', 'is_subnormal',
               'is_sign_positive', 'is_sign_negative')
@@ -45,7 +46,7 @@ def read_rows():
 
 
 def implementation(width, op):
-    suffix = '_f32' if width == 32 and op not in CORE else ''
+    suffix = '_f32' if width == 32 and op not in GENERIC else ''
     bits = f'float.to_bits{width}'
     call = f'float.{op}{suffix}'
     args = ', '.join(('x', 'y', 'z')[:INPUTS[op]])

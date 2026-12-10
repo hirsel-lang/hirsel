@@ -109,3 +109,17 @@ byte allowance. Each take spends its returned byte count. `std.net.shared_credit
 key, credit)` replaces the remaining allowance. Set it to zero to pause one member
 while other members continue, then set it to the next allowance to resume.
 Both operations return `Result[(), NetError]`. [Shared receives](../../../docs/spec/net.md#net-20-shared-receives)
+
+## Full writes and exact reads
+
+`send_all(mut w, first, second, until)` sends two byte spans in order using
+one absolute deadline. An empty span requires no write of its own. On
+failure, `SendError.written` counts the bytes already accepted across the
+two spans. The cause is `Network(NetError)` or `ShortWrite` when the
+transport returns zero with bytes remaining.
+
+`read_exact_to(mut r, mut out, end, until)` fills out to the absolute length
+end. A buffer already at or beyond end returns `Complete` without reading.
+`EmptyEof` means this call read zero bytes before EOF. `ShortEof` means
+some bytes arrived before EOF. Both EOF outcomes and network errors leave
+out at its entry length. Every read uses the given deadline.

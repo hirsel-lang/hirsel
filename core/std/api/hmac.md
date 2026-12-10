@@ -113,3 +113,10 @@ The parent needs `digest`. The call refuses a child policy containing
 64 bytes for SHA-256. The recording keeps the parent designation, algorithm,
 encoding, affixes and child policy. Replay delivers the child designation
 without its key bytes (see [secrets](../../../docs/spec/tls.md#tls-5-secrets)).
+
+`sha384(key, data)` and `sha512(key, data)` return 48- and 64-byte tags.
+For streaming, use `start_sha384` or `start_sha512`, then the corresponding
+`add_*` and `add_*_byte` functions. `finish_sha384` and `finish_sha512`
+return the current tag without changing the state. Both algorithms use a
+128-byte key block. Keys longer than the block are hashed first. The
+one-shot and streaming operations declare `noalloc`.

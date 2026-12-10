@@ -17,3 +17,9 @@ the payload for its intended use.
 `pem.write(mut out, label, der, max_bytes)` appends a block with matching
 boundaries, 64 Base64 columns and LF line endings. `max_bytes` bounds the
 entire encoded block. A rejection or Capacity leaves the output unchanged.
+
+`parse_any(bundle, max_der)` opens the first envelope with any nonempty
+RFC 7468 label. It returns the label and the decoded bytes in an
+`AnyBlock`. The two boundary labels must match byte for byte. The same
+payload size and canonical Base64 checks apply. The result is `Ok(None)`
+when there is no opening marker.
