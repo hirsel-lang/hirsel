@@ -12,9 +12,9 @@ modules. `--full-tree` or `--heavy` adds the heavy stages (Apple checks, Darwin 
 openat2 suite, release archives) and gates the settings reference and std metadata on every Buck
 input of the compiler, not only on direct edits.
 Selected Hirsel and HCFG sources are checked, never rewritten. Documentation references
-and the std operation index must match the code. Workflows must pass the pinned actionlint, and every
-Buck test target must reach a hosted lane on landed code or be declared in tools/ci/reach.toml
-(tools/check_ci_reach.py). Changed source files must fit
+and the std operation index must match the code. Full-tree checks and changes beyond ordinary
+Markdown docs run the pinned actionlint. Every Buck test target must reach a hosted lane on landed
+code or be declared in tools/ci/reach.toml (tools/check_ci_reach.py). Changed source files must fit
 their line limits, cleaned specs must stay free of revision history,
 production sources must keep test code out and justify discarded try_sends and
 unbounded reads (tools/check_bug_classes.py), and platform decisions
@@ -673,6 +673,11 @@ def run_editor_corpus(plan):
     return call(command, cwd=ROOT).returncode
 
 
+def workflow_lint_applies(plan):
+    paths = plan.change.paths
+    return paths is None or any(not path.endswith('.md') or under(path, '.github') for path in paths)
+
+
 def ci_reach_applies(plan):
     paths = plan.change.paths
     return (paths is None or any(build_graph(path) or any(under(path, root) for root in CI_REACH_ROOTS)
@@ -750,7 +755,7 @@ STAGES = (
     source('bug classes', preflight(lambda: check_bug_classes(ROOT))),
     source('developer environment', script('tools/check_env_vars.py')),
     source('unreachable rationale', script('tools/check_unreachable_rationale.py')),
-    source('workflows', preflight(lambda: check_workflows(ROOT))),
+    source('workflows', preflight(lambda: check_workflows(ROOT)), workflow_lint_applies),
     source('pool budgets', preflight(lambda: check_pool_budgets(ROOT))),
     source('notices', preflight(lambda: check_notices())),
     source('doc references', script('tools/check_doc_refs.py')),

@@ -248,8 +248,23 @@ class ChangedCases(Fixture):
             status, output = self.run_fmt_result('--check')
         self.assertEqual(status, 0)
         self.assertIn('doc references', output)
+        self.assertNotIn('workflows', self.ran(output), output)
         for check in GATED + ('Darwin archive import law', 'parser corpus'):
             self.assertNotIn(check, output)
+
+    def test_workflow_lint_runs_when_docs_and_workflow_inputs_change(self):
+        self.write('docs/INSTALL.md', 'Updated installation instructions\n')
+        for path in ('.github/workflows/linux-ci.yml', '.github/actions/setup/action.yml',
+                     '.github/actionlint.yaml', 'tools/check_workflows.py', 'tools/buck2/fmt.py',
+                     'tools/toolchain-dist/linux-release-setup.sh', 'tools/toolchain-dist/canary'):
+            with self.subTest(path=path):
+                changed = self.write(path, 'changed\n')
+                try:
+                    status, output = self.run_fmt_result('--check')
+                finally:
+                    changed.unlink()
+                self.assertEqual(status, 0, output)
+                self.assertIn('workflows', self.ran(output), output)
 
     def test_ci_reach_runs_on_what_defines_the_test_universe_and_its_lanes(self):
         for path, runs in (('.github/workflows/linux-ci.yml', True), ('tools/ci/reach.toml', True),
@@ -287,6 +302,7 @@ class ChangedCases(Fixture):
         with patch.dict(os.environ, {'FIXTURE_PARSER_STATUS': '0'}):
             status, output = self.run_fmt_result('--check', '--full-tree')
         self.assertEqual(status, 0, output)
+        self.assertIn('workflows', self.ran(output), output)
         self.assertEqual(self.formatter_invocations(), [[
             '--check', 'core/front/cases/case.hirsel', 'core/front/cases/deleted.hirsel',
             'core/front/cases/legacy.hirsel',

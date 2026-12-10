@@ -2,10 +2,10 @@
 
 Hirsel is a new language—do not guess Rust, Zig, or Go syntax.
 
-## Before editing
+## Syntax and interfaces
 
-- Run `hirsel explain primer` for the full language primer matching this installed binary (trust it over web docs).
-- Never guess library names or signatures; query them with:
+- For unfamiliar syntax, run `hirsel explain primer` for your installed version.
+- If you do not know a library name or signature, look it up with `hirsel inspect`.
   - `hirsel inspect --std --module <name> --interface` (or `--filter <text>`)
   - `hirsel inspect --core --interface`
 
