@@ -1163,8 +1163,8 @@ describe (exit 2) and prevents startup.
    on both statuses. A mismatch names both ops.
 7. Build all routes together under HTTP-11's conflict rule.
 
-Describe version 12 adds Form with source tag 3. The u32 little-endian source tags for
-Path, Query and Body remain 0, 1 and 2. Describe appends a u32 little-endian binding
+Describe uses u32 little-endian source tags 0, 1, 2 and 3 for Path, Query, Body and
+Form, respectively. Describe appends a u32 little-endian binding
 count after its tables. Each binding is encoded
 in declaration order, then a u32 little-endian default count. Each default consists of its
 canonical argument definition number (u64 LE), UTF-8 field name and pre-encoded codec value
