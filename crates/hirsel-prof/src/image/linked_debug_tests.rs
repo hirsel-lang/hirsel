@@ -46,3 +46,35 @@ fn runtime_crate_paths_and_their_monomorphized_callers_are_runtime() {
         "foreign"
     );
 }
+
+#[test]
+fn detached_profile_keeps_the_native_idle_search_inline() {
+    let linked = include_bytes!("../../testdata/worker.elf");
+    let debug = hirsel_native_link::native_debug::bind_linked(
+        std::iter::empty::<(_, ())>(),
+        &hirsel_core_ir::source::SourceMap::default(),
+        &[],
+        &[],
+        linked,
+    )
+    .unwrap();
+    let stripped = include_bytes!("../../testdata/worker.stripped.elf");
+    let image = Image::parse(stripped, SymbolSource::DetachedDwarf(debug), true).unwrap();
+    let frames = image.frames(0x2012c0).unwrap();
+    let observed: Vec<_> = frames
+        .iter()
+        .map(|frame| {
+            let function = frame.function.as_ref().unwrap();
+            (function.name.as_str(), function.kind, frame.inlined)
+        })
+        .collect();
+    let [
+        ..,
+        (idle, "runtime", true),
+        ("worker_launch", "runtime", false),
+    ] = observed.as_slice()
+    else {
+        panic!("expected idle search inlined into worker launch: {observed:?}");
+    };
+    assert!(idle.ends_with("idle_search"), "{observed:?}");
+}

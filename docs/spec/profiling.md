@@ -211,6 +211,8 @@ otherwise. The sample keeps its original event and period.
 `symtab_only` for ELF symbols, or `offsets_only` if only mapping-relative
 addresses are available. A function's `module_kind` is `hirsel`, `runtime`,
 `foreign`, `kernel` or `unknown`.
+If the linked image contains native DWARF, the detached debug file preserves
+its inline frames alongside Hirsel's generated source positions.
 On Linux, the profiler uses a shared library's build ID to find debug data
 under `/usr/lib/debug/.build-id`. It also looks for its GNU debuglink file
 next to the library, under its `.debug` directory, or under the mirrored

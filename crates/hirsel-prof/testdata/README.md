@@ -53,3 +53,47 @@
   #line 13 "fixture-guest.hirsel"
   int fixture_guest(void) { return 31; }
   ```
+
+- `worker.elf` and `worker.stripped.elf` exercise Rust inline DWARF in the
+  native debug output. At `0x2012c0`, the worker's `pause` is inside
+  `idle_search`, inlined into `worker_launch`. Build the following `worker.rs`
+  with `rustc` 1.99.0 for x86-64 Linux.
+
+  ```rust
+  #![no_std]
+  #![no_main]
+
+  #[inline(always)]
+  fn idle_search(mut count: u64) -> u64 {
+      while count > 1 {
+          core::hint::spin_loop();
+          count -= 1;
+      }
+      count
+  }
+
+  #[unsafe(no_mangle)]
+  #[inline(never)]
+  pub fn worker_launch(count: u64) -> u64 {
+      idle_search(count) + 1
+  }
+
+  #[unsafe(no_mangle)]
+  extern "C" fn _start() -> ! {
+      core::hint::black_box(worker_launch(core::hint::black_box(2)));
+      loop { core::hint::spin_loop(); }
+  }
+
+  #[panic_handler]
+  fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
+      loop { core::hint::spin_loop(); }
+  }
+  ```
+
+  ```bash
+  rustc --edition 2024 -C opt-level=3 -C debuginfo=line-tables-only \
+    -C lto=fat -C codegen-units=1 -C panic=abort -C link-arg=-nostartfiles \
+    -C link-arg=-no-pie --remap-path-prefix "$PWD=/fixture/crates/hirsel-rt-kernel/src" \
+    worker.rs -o worker.elf
+  objcopy --strip-all --remove-section=.comment worker.elf worker.stripped.elf
+  ```

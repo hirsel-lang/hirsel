@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Derive a self-contained, debug-stripped runtime archive and its compiler builtins.
+"""Derive a self-contained runtime archive and its compiler builtins.
 
-Core runtime links always read the stripped archive. The builtins archive holds the archive's
-`compiler_builtins` members in archive order: the integer and float helpers a
-program library (which links no runtime) needs, the same implementations the
-runtime archive gives an executable. Both are deterministic.
+The builtins archive holds the runtime archive's `compiler_builtins` members in
+archive order. These give program libraries the same integer and float helpers
+the runtime archive gives executables. Both archives are deterministic.
 """
 import argparse
 from pathlib import Path
@@ -156,7 +155,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--llvm", required=True, help="the pinned LLVM tree")
     parser.add_argument("--archive", required=True)
-    parser.add_argument("--stripped", required=True)
+    parser.add_argument("--output", required=True)
+    parser.add_argument("--keep-dwarf", action="store_true")
     parser.add_argument("--role", required=True, choices=ROLES)
     parser.add_argument("--builtins")
     parser.add_argument("--native-archive", action="append", default=[])
@@ -165,7 +165,7 @@ def main():
     tree = Path(args.llvm).resolve()
     environment = {"LD_LIBRARY_PATH": str(tree / "lib"), "PATH": "/usr/bin:/bin"}
     tool = lambda name: str(tree / "bin" / name)
-    for output in filter(None, [args.stripped, args.builtins]):
+    for output in filter(None, [args.output, args.builtins]):
         Path(output).parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="hirsel-runtime-bundle-") as scratch:
         source = args.archive
@@ -177,20 +177,21 @@ def main():
         # emitted native objects, the VM's builtin table supplies their live
         # relocations. Remove the ELF retention markers so that programs with
         # no contained modules can discard the VM at the final link.
-        subprocess.run([tool("llvm-objcopy"), "--strip-debug", "--wildcard",
+        debug_flags = [] if args.keep_dwarf else ["--strip-debug"]
+        subprocess.run([tool("llvm-objcopy"), *debug_flags, "--wildcard",
                         "--remove-section=.data.rel.ro.*8wasmtime7runtime2vm8libcalls3raw*9I_AM_USED",
-                        source, args.stripped],
+                        source, args.output],
                        check=True, env=environment)
         if args.role == "program":
-            refuse_macho_initializers(args.stripped)
-        gate_aws_lc_lifecycle(tool, args.stripped, environment, Path(scratch))
+            refuse_macho_initializers(args.output)
+        gate_aws_lc_lifecycle(tool, args.output, environment, Path(scratch))
     if args.builtins:
-        members = subprocess.check_output([tool("llvm-ar"), "t", args.stripped], text=True, env=environment).split()
+        members = subprocess.check_output([tool("llvm-ar"), "t", args.output], text=True, env=environment).split()
         chosen = [m for m in members if m.startswith("compiler_builtins-")]
         if not chosen or len(set(chosen)) != len(chosen):
-            raise SystemExit(f"{args.stripped}: {len(chosen)} compiler_builtins members, or duplicate names")
+            raise SystemExit(f"{args.output}: {len(chosen)} compiler_builtins members, or duplicate names")
         with tempfile.TemporaryDirectory(prefix="hirsel-runtime-parts-") as scratch:
-            subprocess.run([tool("llvm-ar"), "x", f"--output={scratch}", str(Path(args.stripped).resolve()), *chosen], check=True, env=environment)
+            subprocess.run([tool("llvm-ar"), "x", f"--output={scratch}", str(Path(args.output).resolve()), *chosen], check=True, env=environment)
             subprocess.run([tool("llvm-ar"), "rcsD", str(Path(args.builtins).resolve()), *chosen], check=True, cwd=scratch, env=environment)
 
 

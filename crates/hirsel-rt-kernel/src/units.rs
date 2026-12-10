@@ -916,6 +916,30 @@ fn pool_done(p: &Pool) -> bool {
         || (p.stop.load(Ordering::SeqCst) && p.work.queued(Ordering::SeqCst) == 0)
 }
 
+#[inline(always)]
+fn idle_search(p: &Pool, ix: usize) -> Option<UnitPointer<Unit>> {
+    let t0 = now();
+    let mut i = 0u32;
+    loop {
+        if p.work.queued(Ordering::SeqCst) > 0
+            && let Some(u) = find(p, ix)
+        {
+            return Some(u);
+        }
+        i = i.wrapping_add(1);
+        if i % 64 == 0 {
+            if now() - t0 > p.spin_ns
+                || p.stop.load(Ordering::Relaxed)
+                || crate::run_stop::is_ended()
+            {
+                return None;
+            }
+            check_slot(p, ix);
+        }
+        std::hint::spin_loop();
+    }
+}
+
 /// Run slot `ix` on this thread until the pool stops.
 fn run_slot(p: &Pool, ix: usize) {
     WORKER_IX.set(ix);
@@ -939,30 +963,13 @@ fn run_slot(p: &Pool, ix: usize) {
         }
         // Search: at most half the workers at once. A searcher watches the
         // queued count without taking queue locks, and checks its own slot.
-        let mut got = None;
-        if std::mem::take(&mut handed) || 2 * p.searching.fetch_add(1, Ordering::SeqCst) < p.w {
-            let t0 = now();
-            let mut i = 0u32;
-            loop {
-                if p.work.queued(Ordering::SeqCst) > 0
-                    && let Some(u) = find(p, ix)
-                {
-                    got = Some(u);
-                    break;
-                }
-                i = i.wrapping_add(1);
-                if i % 64 == 0 {
-                    if now() - t0 > p.spin_ns
-                        || p.stop.load(Ordering::Relaxed)
-                        || crate::run_stop::is_ended()
-                    {
-                        break;
-                    }
-                    check_slot(p, ix);
-                }
-                std::hint::spin_loop();
-            }
-        }
+        let got = if std::mem::take(&mut handed)
+            || 2 * p.searching.fetch_add(1, Ordering::SeqCst) < p.w
+        {
+            idle_search(p, ix)
+        } else {
+            None
+        };
         p.searching.fetch_sub(1, Ordering::SeqCst);
         if let Some(u) = got {
             // SAFETY: a dequeued unit.

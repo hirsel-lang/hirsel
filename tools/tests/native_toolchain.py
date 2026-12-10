@@ -97,7 +97,7 @@ class RuntimeArchiveRole(unittest.TestCase):
             subprocess.run([llvm / 'bin/llvm-ar', 'rcsD', '--format=darwin', 'input.a', 'init.o'],
                            check=True, cwd=root, env=environment)
             return subprocess.run([sys.executable, tools / 'buck2/runtime_parts.py', '--llvm', llvm,
-                                   '--archive', root / 'input.a', '--stripped', root / 'out.a', '--role', role],
+                                   '--archive', root / 'input.a', '--output', root / 'out.a', '--role', role],
                                   capture_output=True, text=True, env=environment)
 
     def test_program_archive_with_a_macho_initializer_is_refused(self):

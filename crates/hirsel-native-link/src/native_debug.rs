@@ -13,3 +13,8 @@ pub use macho::{executable_uuid, macho_structure};
 #[cfg(any(test, feature = "test-dwarf"))]
 pub use positions::source_positions;
 pub use side::{Located, ProductLocations, SourceBindings, bind, bind_linked};
+
+/// Section name for linked native DWARF alongside the generated Hirsel unit.
+pub fn linked_dwarf_section(name: &str) -> String {
+    format!(".hirsel_native{name}")
+}

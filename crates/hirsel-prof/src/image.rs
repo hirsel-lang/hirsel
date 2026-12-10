@@ -4,6 +4,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use gimli::{AttributeValue, EndianArcSlice, LittleEndian, UnitOffset, UnitRef};
+use hirsel_native_link::native_debug::linked_dwarf_section;
 use object::{Object, ObjectSection, ObjectSegment, ObjectSymbol};
 use sha2::{Digest, Sha256};
 
@@ -40,6 +41,7 @@ pub(crate) struct Image {
     pub(crate) remarks: Vec<SourceRemark>,
     pub(crate) source_digests: BTreeMap<String, hirsel_core_ids::ContentHash>,
     dwarf: Option<addr2line::Context<Reader>>,
+    linked_dwarf: Option<addr2line::Context<Reader>>,
     symbols: Vec<Symbol>,
     segments: Vec<Segment>,
     /// A slab image's text (Gavel CS-3), which its host maps anonymously.
@@ -344,19 +346,16 @@ impl Image {
             symbols.sort_by_key(|symbol| (symbol.start, symbol.end));
         }
         let dwarf = debug_file
-            .map(|debug| {
-                let dwarf = gimli::Dwarf::load(|id| -> object::Result<Reader> {
-                    let bytes = debug
-                        .section_by_name(id.name())
-                        .map(|s| s.uncompressed_data())
-                        .transpose()?;
-                    Ok(EndianArcSlice::new(
-                        Arc::from(bytes.unwrap_or_default().as_ref()),
-                        LittleEndian,
-                    ))
-                })?;
-                Ok::<_, Box<dyn std::error::Error>>(addr2line::Context::from_dwarf(dwarf)?)
+            .map(|debug| dwarf_context(debug, |id| id.name().into()))
+            .transpose()?;
+        let linked_dwarf = detached
+            .as_ref()
+            .filter(|debug| {
+                debug
+                    .section_by_name(&linked_dwarf_section(".debug_info"))
+                    .is_some()
             })
+            .map(|debug| dwarf_context(debug, |id| linked_dwarf_section(id.name()).into()))
             .transpose()?;
         let segments = file
             .segments()
@@ -396,6 +395,7 @@ impl Image {
             main,
             entry,
             dwarf,
+            linked_dwarf,
             symbols,
             segments,
             slab: false,
@@ -417,6 +417,7 @@ impl Image {
             remarks: Vec::new(),
             source_digests: BTreeMap::new(),
             dwarf: None,
+            linked_dwarf: None,
             symbols: image
                 .symbols
                 .iter()
@@ -529,8 +530,11 @@ impl Image {
 
     pub(crate) fn frames(&self, address: u64) -> Result<Vec<Symbolized>> {
         let physical = self.physical_name(address);
-        if let Some(dwarf) = &self.dwarf {
+        for dwarf in [&self.dwarf, &self.linked_dwarf].into_iter().flatten() {
             let unit = dwarf.find_dwarf_and_unit(address).skip_all_loads();
+            if unit.is_none() {
+                continue;
+            }
             let hirsel_unit = unit.map(is_hirsel_unit).transpose()?.unwrap_or(false);
             let mut rows = dwarf.find_frames(address).skip_all_loads()?;
             let mut frames = Vec::new();
@@ -559,7 +563,7 @@ impl Image {
                     )?,
                     _ => None,
                 };
-                let function = raw
+                let mut function = raw
                     .as_deref()
                     .or(linkage.as_deref())
                     .or(def_name.as_deref())
@@ -598,6 +602,12 @@ impl Image {
                         .and_then(|path| path.strip_prefix('/'))
                         .unwrap_or(file)
                 });
+                if let Some(function) = &mut function
+                    && function.kind == "foreign"
+                    && file.is_some_and(crate::runtime_names::is_runtime_source)
+                {
+                    function.kind = "runtime";
+                }
                 frames.push(Symbolized {
                     function,
                     file: file.map(str::to_owned),
@@ -628,6 +638,24 @@ impl Image {
             ..Symbolized::default()
         }])
     }
+}
+
+fn dwarf_context(
+    file: &object::File<'_>,
+    section_name: impl Fn(gimli::SectionId) -> Cow<'static, str>,
+) -> Result<addr2line::Context<Reader>> {
+    let dwarf = gimli::Dwarf::load(|id| -> object::Result<Reader> {
+        let name = section_name(id);
+        let bytes = file
+            .section_by_name(&name)
+            .map(|s| s.uncompressed_data())
+            .transpose()?;
+        Ok(EndianArcSlice::new(
+            Arc::from(bytes.unwrap_or_default().as_ref()),
+            LittleEndian,
+        ))
+    })?;
+    Ok(addr2line::Context::from_dwarf(dwarf)?)
 }
 
 fn physical_function(raw: &str) -> Function {
@@ -839,7 +867,7 @@ mod tests {
     }
 
     #[test]
-    fn detached_debug_names_linked_native_code_without_source_rows() {
+    fn detached_debug_preserves_native_source_without_hirsel_rows() {
         let linked = include_bytes!("../testdata/host-guest.debug");
         let stripped = include_bytes!("../testdata/host-guest.elf");
         let debug = hirsel_native_link::native_debug::bind_linked(
@@ -853,7 +881,8 @@ mod tests {
         let image = Image::parse(stripped, SymbolSource::DetachedDwarf(debug), true).unwrap();
         let frames = image.frames(0x401004).unwrap();
         assert_eq!(frames[0].function.as_ref().unwrap().name, "fixture_host");
-        assert!(frames[0].file.is_none());
+        assert!(frames[0].file.as_ref().unwrap().ends_with("fixture-host.c"));
+        assert_eq!(frames[0].line, Some(7));
         assert!(image.frames(0x40100b).unwrap()[0].function.is_none());
     }
 

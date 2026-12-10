@@ -55,3 +55,13 @@ pub(crate) fn is_runtime(raw: &str) -> bool {
                 })
         })
 }
+
+pub(crate) fn is_runtime_source(file: &str) -> bool {
+    file.strip_prefix("crates/")
+        .or_else(|| file.rsplit_once("/crates/").map(|(_, tail)| tail))
+        .and_then(|tail| tail.split_once('/'))
+        .is_some_and(|(package, _)| {
+            let name = package.replace('-', "_");
+            RUNTIME_CRATES.binary_search(&name).is_ok()
+        })
+}

@@ -288,7 +288,8 @@ fn link_editor(
         crate::native_entry::release_points::linker_script(linked_sites),
     )?;
     process.arg("-T").arg(std::path::absolute(layout.path())?);
-    if !debug_lines {
+    // Release takes native DWARF from the linked image for its sidecar.
+    if !debug_lines && !optimize {
         process.arg("--strip-debug");
     }
     let mut inserted = false;
@@ -490,10 +491,12 @@ pub(super) fn link_bundled_once(
 /// Bind detached DWARF against the linked executable and, on ELF `--release`
 /// builds, strip `.symtab` and its linked `.strtab` from the delivered image
 /// while keeping every program header, allocatable section, `.note.gnu.build-id`,
-/// `.eh_frame`, `.rodata.hirsel_sites`, and any embedded `.debug_*` sections.
+/// `.eh_frame` and `.rodata.hirsel_sites`. Keep embedded `.debug_*` sections
+/// only when the build requests them.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn finalize_image<'a>(
     strip_elf: bool,
+    keep_embedded_debug: bool,
     assembling: bool,
     bytes: Arc<Vec<u8>>,
     rows: impl IntoIterator<Item = &'a Arc<hirsel_core_ir::source::NativeDebug>>,
@@ -516,7 +519,7 @@ pub(super) fn finalize_image<'a>(
         .map_err(|error| NativeStop::Link(format!("native debug binding: {error}")))?
     };
     let (bytes, assembly_digest) = if strip_elf {
-        let stripped = Arc::new(strip_elf_symtab(&bytes)?);
+        let stripped = Arc::new(strip_elf_metadata(&bytes, keep_embedded_debug)?);
         let assembly_digest =
             crate::native_debug::detached::retarget_digest(&mut debug, &stripped, assembling)?;
         (stripped, assembly_digest)
@@ -530,8 +533,11 @@ pub(super) fn finalize_image<'a>(
 
 /// Strip `.symtab` (and its linked non-allocatable `.strtab` / `SHT_SYMTAB_SHNDX`)
 /// from a linked ELF64 little-endian executable while preserving every program
-/// header, allocatable section, and any embedded `.debug_*` sections.
-pub(crate) fn strip_elf_symtab(bytes: &[u8]) -> Result<Vec<u8>, NativeStop> {
+/// header and allocatable section. Keep non-allocatable debug only on request.
+pub(crate) fn strip_elf_metadata(
+    bytes: &[u8],
+    keep_embedded_debug: bool,
+) -> Result<Vec<u8>, NativeStop> {
     const ELF_MAGIC: &[u8; 4] = b"\x7fELF";
     const ELFCLASS64: u8 = 2;
     const ELFDATA2LSB: u8 = 1;
@@ -657,11 +663,32 @@ pub(crate) fn strip_elf_symtab(bytes: &[u8]) -> Result<Vec<u8>, NativeStop> {
         });
     }
 
+    let section_names = if !keep_embedded_debug && shstrndx != 0 {
+        let names = sections
+            .get(shstrndx)
+            .ok_or_else(|| fail("shstrndx out of bounds"))?;
+        let end = names
+            .sh_offset
+            .checked_add(names.sh_size)
+            .ok_or_else(|| fail("section name table overflow"))?;
+        bytes
+            .get(names.sh_offset..end)
+            .ok_or_else(|| fail("section name table out of bounds"))?
+    } else {
+        &[]
+    };
     let mut remove = vec![false; shnum];
     for i in 1..shnum {
         let sec = &sections[i];
         if (sec.sh_flags & SHF_ALLOC) != 0 {
             continue;
+        }
+        let name_offset = u32_at(&sec.raw, 0)? as usize;
+        if section_names
+            .get(name_offset..)
+            .is_some_and(|name| name.starts_with(b".debug_") || name.starts_with(b".zdebug_"))
+        {
+            remove[i] = true;
         }
         if sec.sh_type == SHT_SYMTAB || sec.sh_type == SHT_SYMTAB_SHNDX {
             remove[i] = true;
@@ -825,7 +852,7 @@ pub(crate) fn strip_elf_symtab(bytes: &[u8]) -> Result<Vec<u8>, NativeStop> {
 
 #[cfg(test)]
 mod tests {
-    use super::{finalize_image, strip_elf_symtab};
+    use super::{finalize_image, strip_elf_metadata};
     use hirsel_native_link::native_debug::{SymbolSource, resolve_symbols, source_positions};
     use object::Object as _;
     use std::path::PathBuf;
@@ -901,9 +928,6 @@ mod tests {
             let image = dir.path().join(format!("img-{style}-{keep_debug}"));
             let mut ld = Command::new(bin.join("ld.lld"));
             ld.arg(style).args(["-e", "start", "-o"]).arg(&image);
-            if !keep_debug {
-                ld.arg("--strip-debug");
-            }
             ld.arg(&object);
             assert!(ld.status().unwrap().success());
 
@@ -913,6 +937,7 @@ mod tests {
 
             let binary = finalize_image(
                 true,
+                keep_debug,
                 true,
                 Arc::new(unstripped.clone()),
                 [&debug],
@@ -964,7 +989,10 @@ mod tests {
                 );
             }
             // Idempotent when already stripped.
-            assert_eq!(strip_elf_symtab(&binary.bytes).unwrap(), *binary.bytes);
+            assert_eq!(
+                strip_elf_metadata(&binary.bytes, true).unwrap(),
+                *binary.bytes
+            );
         }
     }
 }

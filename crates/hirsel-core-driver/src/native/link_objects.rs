@@ -430,6 +430,7 @@ pub(super) fn link_objects(
         let private_variants = objects.iter().map(|o| o.private_variants).sum();
         let mut binary = link::finalize_image(
             options.codegen.optimized() && elf,
+            options.debug_lines,
             assembly.is_some(),
             bytes,
             &rows,

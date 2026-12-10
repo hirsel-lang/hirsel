@@ -467,7 +467,7 @@ pub fn bind_linked<'a, L: ProductLocations>(
     remarks: &[CodegenRemark],
     image: &[u8],
 ) -> Result<Vec<u8>, String> {
-    use object::{Object as _, ObjectSymbol as _};
+    use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
     let file = object::File::parse(image).map_err(error)?;
     let symbols = match super::detached::format(file.format()).map_err(error)? {
         hirsel_core_layout::ObjectFormat::Elf => file
@@ -509,6 +509,20 @@ pub fn bind_linked<'a, L: ProductLocations>(
     .map_err(error)?;
     let mut object = debug_object(file.architecture());
     if file.format() == object::BinaryFormat::Elf {
+        // Keep linked Rust/C DWARF in a separate section namespace. Offsets
+        // inside those sections belong to the linker's original DWARF.
+        for section in file.sections() {
+            let Ok(name) = section.name() else { continue };
+            if !name.starts_with(".debug_") || section.size() == 0 {
+                continue;
+            }
+            let index = object.add_section(
+                vec![],
+                super::linked_dwarf_section(name).into_bytes(),
+                object::SectionKind::Debug,
+            );
+            object.append_section_data(index, &section.uncompressed_data().map_err(error)?, 1);
+        }
         // The delivered ELF can drop its symbol table after this binding.
         // Store linked virtual addresses in the sidecar's absolute symbols.
         for symbol in file.symbols().filter(|symbol| {
