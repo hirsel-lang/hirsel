@@ -23,7 +23,7 @@ pub type ObjectExportCopy: send {
     journal: Sender[object_writer.JournalMsg],
     health: Latest[status.Health],
     manifest: pages.HistoryRef,
-    packs: List[pages.HistoryRef],
+    packs: List[pages.PackRef],
     entries: List[pages.HistoryRef],
     direct_suffix: bool,
 }
@@ -50,15 +50,12 @@ pub fn copy_export_file(
 fn object_export_fetch_via(
     worker: Sender[object_writer.JournalMsg],
     health: Latest[status.Health],
-    lead: String,
-    reference: pages.HistoryRef,
+    take object: journal.ExportObject,
+    len: u64,
 ) -> Result[Bytes, types.Failure] waits {
-    let (
-        take key,
-        take buffer,
-    ) = manifest.disk_allocation(
-        scoped fn() -> Result[(String, Bytes), types.Failure] {
-            Ok((history.history_key(lead, reference), list.with_capacity(reference.len)))
+    let buffer = manifest.disk_allocation(
+        scoped fn() -> Result[Bytes, types.Failure] {
+            Ok(list.with_capacity(len))
         },
     )?
     let (
@@ -69,8 +66,7 @@ fn object_export_fetch_via(
         Receiver[Result[Bytes, types.Failure]],
     ) = channel.new(1)
     let request = journal.ObjectExportFetch(
-        key: take key,
-        reference,
+        object: take object,
         buffer: take buffer,
         reply: take outlet,
     )
@@ -83,12 +79,37 @@ fn object_export_fetch_via(
     Error(Io(Closed))
 }
 
+// An `m-` or `e-` object of the exported Place.
 pub fn object_export_fetch(
     plan: ObjectExportCopy,
     lead: String,
     reference: pages.HistoryRef,
 ) -> Result[Bytes, types.Failure] waits {
-    object_export_fetch_via(plan.journal, plan.health, lead, reference)
+    let key = manifest.disk_allocation(
+        scoped fn() -> Result[String, types.Failure] {
+            Ok(history.history_key(lead, reference))
+        },
+    )?
+    object_export_fetch_via(
+        plan.journal,
+        plan.health,
+        ExportHistory(take key, reference),
+        reference.len,
+    )
+}
+
+// A pack of the exporting Store `id`. A Directory holds only packs bound to
+// its own identity, so a pack another Store wrote is refused (D-38).
+pub fn object_export_pack(
+    journal_worker: Sender[object_writer.JournalMsg],
+    health: Latest[status.Health],
+    id: types.StoreKey,
+    pack: pages.PackRef,
+) -> Result[Bytes, types.Failure] waits {
+    if !types.same(pack.writer.hi, pack.writer.lo, id.hi, id.lo) {
+        return Error(Unsupported(0))
+    }
+    object_export_fetch_via(journal_worker, health, ExportPack(pack), pack.len)
 }
 
 pub fn object_tail_fetch(
@@ -96,7 +117,17 @@ pub fn object_tail_fetch(
     lead: String,
     reference: pages.HistoryRef,
 ) -> Result[Bytes, types.Failure] waits {
-    object_export_fetch_via(plan.journal, plan.health, lead, reference)
+    let key = manifest.disk_allocation(
+        scoped fn() -> Result[String, types.Failure] {
+            Ok(history.history_key(lead, reference))
+        },
+    )?
+    object_export_fetch_via(
+        plan.journal,
+        plan.health,
+        ExportHistory(take key, reference),
+        reference.len,
+    )
 }
 
 pub fn require_empty(d: Dir, take what: String) -> Result[(), DeployFailure] waits {
@@ -237,7 +268,21 @@ fn object_export_file(
     role: u8,
     local: String,
 ) -> Result[(), DeployFailure] waits {
-    let mut raw = deploy_result(object_export_fetch(plan, lead, reference))?
+    let raw = deploy_result(object_export_fetch(plan, lead, reference))?
+    object_export_rewrite(to, id, lead, reference, role, local, take raw)
+}
+
+// A fetched object of the Store `id`, checked and rebound to a Directory header.
+fn object_export_rewrite(
+    to: Dir,
+    id: types.StoreKey,
+    lead: String,
+    reference: pages.HistoryRef,
+    role: u8,
+    local: String,
+    take fetched: Bytes,
+) -> Result[(), DeployFailure] waits {
+    let mut raw = take fetched
     let key = history.history_key(lead, reference)
     let ctx = deploy_result(history.history_object_context(key, id, role, reference, raw))?
     deploy_result(history.history_object_digest(key, reference, raw))?
@@ -255,9 +300,10 @@ pub fn object_export_copy(
     terminal: u64,
     end: u64,
 ) -> Result[(), DeployFailure] waits {
-    for item in plan.packs {
-        let local = scratch_result(manifest.paged_pack_path(item.seq))?
-        object_export_file(plan, to, id, "p-", item, 3, local)?
+    for pack in plan.packs {
+        let local = scratch_result(manifest.paged_pack_path(pack.seq))?
+        let raw = deploy_result(object_export_pack(plan.journal, plan.health, id, pack))?
+        object_export_rewrite(to, id, "p-", pages.pack_history_ref(pack), 3, local, take raw)?
     }
     object_export_file(plan, to, id, "m-", plan.manifest, 1, manifest.MANIFEST_A)?
     object_export_file(plan, to, id, "m-", plan.manifest, 1, manifest.MANIFEST_B)?
