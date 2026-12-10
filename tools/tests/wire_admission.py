@@ -501,8 +501,10 @@ def published_place():
     """Publish the fixture's actual SDK manifest and relay its wire connection."""
     import select
 
-    manifest = subprocess.check_output([CLI['compiler'], 'sdk', 'json', CLI['server'],
-                                        '--set', 'place.n_place=1048576'])
+    described = subprocess.check_output([CLI['compiler'], 'sdk', 'json', CLI['server'],
+                                         '--set', 'place.n_place=1048576'])
+    # `sdk json` prints the v2 envelope; the published manifest is its result.
+    manifest = json.dumps(json.loads(described)['result']).encode()
     retired = threading.Event()
     live = threading.Condition()
     live.count = 0
