@@ -1,0 +1,423 @@
+// Ruling 3 = A laws (#3 head directory, #8 optional Tiered shared cache S,
+// #9 incremental hot Tiered index funding and orphan pin reclaim).
+
+fn r3_empty_extractor(_k: u64, _v: u64) -> Result[List[u64], Capacity] {
+    Ok(list.new())
+}
+
+fn r3_sparse_extractor(k: u64, _v: u64) -> Result[List[u64], Capacity] {
+    let mut out: List[u64] = list.new()
+    if k % 4u64 == 0u64 {
+        list.push(mut out, k % 31u64)
+    }
+    Ok(take out)
+}
+
+fn r3_late_large_extractor(k: u64, _v: u64) -> Result[List[Bytes], Capacity] {
+    let mut out: List[Bytes] = list.new()
+    if k < 4500u64 {
+        list.push(mut out, types.key_word(k % 97u64))
+    } else if k == 4500u64 {
+        // One oversized 4,000-byte index key emitted after earlier build cuts.
+        list.push(mut out, install_fixture_bytes(4000u64, 65u8))
+    }
+    Ok(take out)
+}
+
+/// bug: #3 head directory prices 8 hypothetical CreditColumns and probes 2*grant+walk upfront,
+/// refusing tight live forks and double-charging shared banks.
+/// oracle: credit(rows) equals real hashbank.bytes_for(rows); a live fork succeeds inside a
+/// 4096 B scope without double-charging shared bank bytes, and a genuinely tiny scope still
+/// refuses atomically without mutating the store.
+@test
+fn test_ruling3_item3_head_directory_working_peak_and_fallback(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    // Real hashbank pricing is strictly smaller than the old 8-column CreditColumns (721,192 B).
+    let Some(real_16k) = head_directory.credit(16384u64) else {
+        fail("R3 #3: credit(16384) must return Some")
+    }
+    if real_16k >= 300000u64 {
+        fail("R3 #3: credit(16384) still prices artificial CreditColumns instead of real hashbank")
+    }
+    // Tight live fork: shares the parent's bank Arc, so 4096 B must succeed instead of hitting
+    // the artificial 2*grant + walk_bytes cliff.
+    let mut limited = raw_test_db(c, 1048576u64)
+    if !put_one(mut limited, 1u64, 10u64) {
+        fail("R3 #3: seed put failed")
+    }
+    let before_used = accounts(limited).directory_used
+    let from = snapshot(limited)
+    let tight_fork = bound bytes 4096u64 {
+        fork(mut limited, "tight", from)
+    }
+    let Ok(Ok((branch_tight, _))) = tight_fork else {
+        fail("R3 #3: tight live fork inside 4096 B was refused by artificial directory cliff")
+    }
+    // Shared bank bytes must not be double-counted in directory_used.
+    if accounts(limited).directory_used != before_used {
+        fail("R3 #3: live fork double-charged shared bank bytes in directory_used")
+    }
+    if value_at(result.unwrap(snapshot_of(limited, branch_tight)), 1u64) != 10u64 {
+        fail("R3 #3: tight forked head did not preserve parent row")
+    }
+    // Genuinely underfunded live fork (too small for even Head/name/slots) must still refuse
+    // cleanly without publishing a branch.
+    let too_small = bound bytes 16u64 {
+        fork(mut limited, "underfunded-fork-name", from)
+    }
+    match too_small {
+        Ok(Error(Full(Allocation(_)))) | Error(_) => (),
+        _ => fail("R3 #3: genuinely underfunded fork unexpectedly succeeded"),
+    }
+    if option.is_some(branch(limited, "underfunded-fork-name")) {
+        fail("R3 #3: refused fork published a branch")
+    }
+    // Tight Directory reopen: seed a Directory store with 2000 rows, close, and reopen with a
+    // tight opener budget that fits real working peak (below the old 2*CreditColumns cliff).
+    let dir = disk_test_directory(d)
+    let mut settings = default_settings()
+    settings.resident_limit = Some(4u64 * history.MIB)
+    let need = directory_writer_need(settings)
+    let opening = writer_opening(Directory, need, settings)
+    let mut disk_db = open(tasks, dir, c, r, clone(opening))?
+    let _ = law_table(mut disk_db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    let rows_t = table(mut disk_db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    let Committed(
+        _,
+    ) = run(
+        mut disk_db,
+        None,
+        copy_env(rows_t),
+        fn(mut tx: Tx, t: Table[u64, u64]) -> Result[(), Error] {
+            for k in 0u64 .. 2000u64 {
+                put(mut tx, t, k, k * 3u64)?
+            }
+            Ok(())
+        },
+    )? else {
+        fail("R3 #3: Directory seed commit failed")
+    }
+    let _ = checkpoint(mut disk_db)?
+    close(take disk_db)?
+    let mut reopened = open(tasks, dir, c, r, opening)?
+    let t_reopened = table(mut reopened, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    let rd = reader(reopened)?
+    let snap = snapshot(reopened)
+    for k in [0u64, 17u64, 999u64, 1999u64] {
+        if get(rd, snap, t_reopened, k)? != Some(k * 3u64) {
+            fail("R3 #3: reopened Directory store lost row")
+        }
+    }
+    close(take reopened)
+}
+
+/// bug: #8 Tiered planner requires mandatory spare unpinned cache S = VALUE_LIMIT + 1 MiB,
+/// refusing Tiered below 200,135,528 B even when working pins + cut + dirty + pager + 64 MiB fit.
+/// oracle: Tiered funds at 182,375,272 B (S = 0), refuses at 182,375,271 B, and supports live
+/// Cold reads with a concurrent Reader and cut without mandatory spare cache S.
+@test
+fn test_ruling3_item8_tiered_optional_shared_cache(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    // Wmin = 34,471,936, U = 17,760,256 -> Cmin(S=0) = 52,232,192.
+    // Floor = 52,232,192 + 19,944,296 + 34,471,936 + 8,617,984 + 67,108,864 = 182,375,272.
+    let floor_no_s = 182375272u64
+    let mut overrides = default_settings()
+    overrides.resident_limit = Some(floor_no_s - 1u64)
+    let below = bind_settings(Directory, 2147483648u64, overrides)
+        ?=> |_| Missing("R3 #8 sizing below")
+    if (below.cache_bytes, below.writer_pin_bytes, below.dirty_bytes, below.pager_task_bytes)
+        != (0u64, 0u64, 0u64, 0u64) {
+        fail("R3 #8: one byte below the S=0 Tiered floor must not fund Tiered")
+    }
+    overrides.resident_limit = Some(floor_no_s)
+    let exact = bind_settings(Directory, 2147483648u64, overrides)
+        ?=> |_| Missing("R3 #8 sizing exact")
+    if (exact.cache_bytes, exact.writer_pin_bytes, exact.dirty_bytes, exact.pager_task_bytes)
+        != (52232192u64, 34471936u64, 34471936u64, 8617984u64) {
+        fail("R3 #8: Tiered must fund at 182,375,272 B with S=0")
+    }
+    // Configuring shared_cache_bytes restores the optional spare unpinned floor S.
+    overrides.shared_cache_bytes = Some(VALUE_LIMIT + history.MIB)
+    overrides.resident_limit = Some(200135527u64)
+    if let Ok(_) = bind_settings(Directory, 2147483648u64, overrides) {
+        fail("R3 #8: configured shared_cache_bytes must refuse below its requested S floor")
+    }
+    overrides.resident_limit = Some(200135528u64)
+    let configured_exact = bind_settings(Directory, 2147483648u64, overrides)
+        ?=> |_| Missing("R3 #8 configured S exact")
+    if configured_exact.cache_bytes != 69992448u64 {
+        fail("R3 #8: configured shared_cache_bytes must admit at W + U + S floor")
+    }
+    // End-to-end: open at S=0 floor, promote a table to Tiered, checkpoint, reopen, hold a live
+    // Reader reserving U (leaving 0 unpinned spare cache), and perform Cold reads + a writer cut.
+    let dir = disk_test_directory(d)
+    let mut db = open_funded(tasks, dir, c, r, exact)?
+    let _ = law_table(mut db, "rows", std.codec.key_u64(), std.codec.of_bytes())?
+    let rows = table(mut db, "rows", std.codec.key_u64(), std.codec.of_bytes())?
+    let payload = install_fixture_bytes(4096u64, 42u8)
+    let Committed(
+        _,
+    ) = run(
+        mut db,
+        None,
+        copy_env((clone(rows), clone(payload))),
+        fn(mut tx: Tx, env: (Table[u64, Bytes], Bytes)) -> Result[(), Error] {
+            for k in 0u64 .. 64u64 {
+                put(mut tx, env.0, k, clone(env.1))?
+            }
+            Ok(())
+        },
+    )? else {
+        fail("R3 #8: seed commit failed")
+    }
+    set_residency(mut db, rows.id, Tiered(compress: true))?
+    let _ = checkpoint(mut db)?
+    close(take db)?
+    let mut reopened = open_funded(tasks, dir, c, r, exact)?
+    let t = table(mut reopened, "rows", std.codec.key_u64(), std.codec.of_bytes())?
+    // Hold a live Reader (consumes all U = shared_bytes, leaving 0 spare unpinned cache).
+    let live_reader = reader(reopened)?
+    let snap = snapshot(reopened)
+    if get(live_reader, snap, t, 37u64)? != Some(clone(payload)) {
+        fail("R3 #8: Cold read under S=0 with live Reader failed")
+    }
+    // Concurrent writer commit + cut while Reader holds U.
+    let Committed(
+        _,
+    ) = run(
+        mut reopened,
+        Some(100000000u64),
+        copy_env((clone(t), clone(payload))),
+        fn(mut tx: Tx, env: (Table[u64, Bytes], Bytes)) -> Result[(), Error] {
+            put(mut tx, env.0, 100u64, clone(env.1))
+        },
+    )? else {
+        fail("R3 #8: writer commit under S=0 with live Reader failed")
+    }
+    let _ = checkpoint(mut reopened)?
+    let snap2 = snapshot(reopened)
+    if get(live_reader, snap2, t, 100u64)? != Some(clone(payload)) {
+        fail("R3 #8: post-cut Cold read under S=0 with live Reader failed")
+    }
+    close(take reopened)
+}
+
+/// bug: #9 hot_admit forecasts W0 = min(dirty_bytes, source_bytes) before extracting any row,
+/// refusing zero-emission and small-run indexes when Memory headroom is below dirty_bytes.
+/// oracle: zero-emission and incremental spilling builds succeed under tight Memory headroom,
+/// genuinely underfunded builds refuse cleanly keeping OLD visible, and any orphan build pin is
+/// reclaimed by a holder-free cut.
+@test
+fn test_ruling3_item9_hot_build_incremental_funding_and_reclaim(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let dir = disk_test_directory(d)
+    let mut options = hot_options(65536u64)?
+    let mut db = open_funded(tasks, dir, c, r, options)?
+    let _ = hot_seed(mut db, 6000u64)?
+    // Declare `pad` alongside `rows` and `other`, then fill `pad` so remaining Memory room
+    // above live + 126 is ~2,500 B: well below dirty_bytes (65,536 B) and source_bytes (~360 KiB).
+    let pad = {
+        let mut decl = declare(db, Migrate)?
+        let rows_decl = declare_table(mut decl, "rows", std.codec.key_u64(), std.codec.of_u64())?
+        let _ = finish(mut decl, take rows_decl)?
+        let other_decl = declare_table(mut decl, "other", std.codec.key_u64(), std.codec.of_u64())?
+        let _ = finish(mut decl, take other_decl)?
+        let pad_decl = declare_table(mut decl, "pad", std.codec.key_u64(), std.codec.of_bytes())?
+        let t = finish(mut decl, take pad_decl)?
+        let _ = seal(mut db, take decl)?
+        t
+    }
+    let room = txn.available_resident(db.accounting, db.call_streams.keyed_credit)
+    let used = db.accounting.resident
+    let target_free = 2500u64
+    let to_fill = int.saturating_sub(int.saturating_sub(room, used), target_free)
+    let chunk_size = 65536u64
+    let chunk_val = install_fixture_bytes(chunk_size, 77u8)
+    let mut k = 0u64
+    let mut filled = 0u64
+    while filled + 70000u64 < to_fill limit 4096u64 {
+        let Committed(
+            _,
+        ) = run(
+            mut db,
+            Some(100000000u64),
+            copy_env((clone(pad), k, clone(chunk_val))),
+            fn(mut tx: Tx, env: (Table[u64, Bytes], u64, Bytes)) -> Result[(), Error] {
+                for i in 0u64 .. 16u64 {
+                    put(mut tx, env.0, env.1 + i, clone(env.2))?
+                }
+                Ok(())
+            },
+        )? else {
+            break
+        }
+        k += 16u64
+        filled = db.accounting.resident - used
+        if room - db.accounting.resident <= 1100000u64 {
+            break
+        }
+    }
+    // Fine-tune to leave ~2,500 B free in Memory resident admission.
+    let small_val = install_fixture_bytes(1024u64, 88u8)
+    while int.saturating_sub(
+        txn.available_resident(db.accounting, db.call_streams.keyed_credit),
+        db.accounting.resident,
+    )
+        > 3200u64 limit 2048u64 {
+        let Committed(
+            _,
+        ) = run(
+            mut db,
+            Some(100000000u64),
+            copy_env((clone(pad), k, clone(small_val))),
+            fn(mut tx: Tx, env: (Table[u64, Bytes], u64, Bytes)) -> Result[(), Error] {
+                put(mut tx, env.0, env.1, clone(env.2))
+            },
+        )? else {
+            break
+        }
+        k += 1u64
+    }
+    let free_now = int.saturating_sub(
+        txn.available_resident(db.accounting, db.call_streams.keyed_credit),
+        db.accounting.resident,
+    )
+    if free_now >= 65536u64 || free_now < 1200u64 {
+        fail("R3 #9: fixture did not establish tight Memory headroom below dirty_bytes")
+    }
+    // (a) Zero-emission extractor on 6,000-row Tiered source MUST succeed under ~2.5 KiB headroom!
+    {
+        let mut decl = declare(db, Migrate)?
+        let mut rows_decl = declare_table(
+            mut decl,
+            "rows",
+            std.codec.key_u64(),
+            std.codec.of_u64(),
+        )?
+        let _ = index(
+            mut decl,
+            mut rows_decl,
+            "by_none",
+            Many,
+            r3_empty_extractor,
+            std.codec.key_u64(),
+        )?
+        let _ = finish(mut decl, take rows_decl)?
+        let other_decl = declare_table(mut decl, "other", std.codec.key_u64(), std.codec.of_u64())?
+        let _ = finish(mut decl, take other_decl)?
+        let pad_decl = declare_table(mut decl, "pad", std.codec.key_u64(), std.codec.of_bytes())?
+        let _ = finish(mut decl, take pad_decl)?
+        let _ = seal(mut db, take decl)?
+        if !l102_lists(db, string.from("by_none"))? {
+            fail("R3 #9: zero-emission index was not published")
+        }
+    }
+    // (b) Sparse emitting extractor spills incrementally within ~2.5 KiB headroom and succeeds!
+    {
+        let mut decl = declare(db, Migrate)?
+        let mut rows_decl = declare_table(
+            mut decl,
+            "rows",
+            std.codec.key_u64(),
+            std.codec.of_u64(),
+        )?
+        let _ = index(
+            mut decl,
+            mut rows_decl,
+            "by_none",
+            Many,
+            r3_empty_extractor,
+            std.codec.key_u64(),
+        )?
+        let sparse_ix = index(
+            mut decl,
+            mut rows_decl,
+            "by_sparse",
+            Many,
+            r3_sparse_extractor,
+            std.codec.key_u64(),
+        )?
+        let _ = finish(mut decl, take rows_decl)?
+        let other_decl = declare_table(mut decl, "other", std.codec.key_u64(), std.codec.of_u64())?
+        let _ = finish(mut decl, take other_decl)?
+        let pad_decl = declare_table(mut decl, "pad", std.codec.key_u64(), std.codec.of_bytes())?
+        let _ = finish(mut decl, take pad_decl)?
+        let _ = seal(mut db, take decl)?
+        let Public = lix_state(db, "by_sparse")? else {
+            fail("R3 #9: incrementally spilled index is not Public")
+        }
+        let _ = sparse_ix
+    }
+    // (c) Late oversized single emitted entry (> free_now) after earlier build cuts refuses with
+    // Full(Resident), keeps OLD visible, and a holder-free checkpoint reclaims the orphan build pin!
+    let head_before = pages.holder_heads(db.holders)[0u64].head
+    let cuts_before = db.accounting.checkpointed
+    {
+        let mut decl = declare(db, Migrate)?
+        let mut rows_decl = declare_table(
+            mut decl,
+            "rows",
+            std.codec.key_u64(),
+            std.codec.of_u64(),
+        )?
+        let _ = index(
+            mut decl,
+            mut rows_decl,
+            "by_none",
+            Many,
+            r3_empty_extractor,
+            std.codec.key_u64(),
+        )?
+        let _ = index(
+            mut decl,
+            mut rows_decl,
+            "by_sparse",
+            Many,
+            r3_sparse_extractor,
+            std.codec.key_u64(),
+        )?
+        let _ = index(
+            mut decl,
+            mut rows_decl,
+            "by_late_big",
+            Many,
+            r3_late_large_extractor,
+            std.codec.key_bytes(),
+        )?
+        let _ = finish(mut decl, take rows_decl)?
+        let other_decl = declare_table(mut decl, "other", std.codec.key_u64(), std.codec.of_u64())?
+        let _ = finish(mut decl, take other_decl)?
+        let pad_decl = declare_table(mut decl, "pad", std.codec.key_u64(), std.codec.of_bytes())?
+        let _ = finish(mut decl, take pad_decl)?
+        match seal(mut db, take decl) {
+            Error(Full(Resident(_))) => (),
+            _ => fail("R3 #9: late oversized entry did not refuse with Full(Resident)"),
+        }
+    }
+    if pages.holder_heads(db.holders)[0u64].head != head_before
+        || l102_lists(db, string.from("by_late_big"))? {
+        fail("R3 #9: refused build moved main head or published refused index")
+    }
+    if db.accounting.checkpointed == cuts_before || !l102_owner3_pin(db) {
+        fail("R3 #9: fixture did not create a build pin before late refusal")
+    }
+    // Holder-free cut reclaims the orphan build pin cleanly.
+    let _ = checkpoint(mut db)?
+    if l102_owner3_pin(db) {
+        fail("R3 #9: orphan build pin survived holder-free checkpoint")
+    }
+    hot_rows(mut db, string.from("rows"), 6000u64)?
+    close(take db)
+}

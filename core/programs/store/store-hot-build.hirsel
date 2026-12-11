@@ -9,58 +9,34 @@
 type HotBuild {
     map: pages.PageTree,
     built: List[u32],
-    // F5: the admitted resident figure, live plus 126 per built descriptor,
-    // and the run workspace admitted on top of it.
+    // Persistent descriptor commitment: live plus 126 per built descriptor.
+    // Transient run workspace is funded incrementally as entries are emitted.
     base: u64,
-    workspace: u64,
 }
 
-// A source's share of W₀: its `row_bytes` + 8 × `rows` on main's head.
-fn hot_source_bytes(head: Arc[page_layout.Page], id: u32) -> Result[u64, Error] {
-    let Some(raw) = page_layout.lookup(head, failure_result_from_rep(catalog.prefix(id))?) else {
-        return Ok(0u64)
-    }
-    let fields = pages.collection_descriptor(raw)
-    Ok(int.saturating_add(fields.row_bytes, int.saturating_mul(8u64, fields.rows)))
-}
-
-// F5: admits W₀ = 126 × (built descriptors) + min(`dirty_bytes`, Σ over the
-// sources of (`row_bytes` + 8 × `rows`)) on top of the plan's live bytes,
-// against the writer's resident admission, before any build draw.
+// Admits the persistent descriptor commitment (live + 126 × built descriptors)
+// against the writer's resident admission before any build draw or cut.
+// Transient run workspace is funded incrementally as entries are emitted.
 fn hot_admit(
     db: Db,
     plan: SchemaPlan,
     indexes: List[transfer.DeferredIndexBuild],
-) -> Result[(u64, u64), Error] {
-    let head = pages.holder_heads(db.holders)[0u64].roots.collections.root
-    let mut sources = 0u64
-    for job in indexes {
-        sources = int.saturating_add(
-            sources,
-            hot_source_bytes(head, decode_catalog(job.record_raw)?.owner)?,
-        )
-    }
+) -> Result[u64, Error] {
     let descriptors = list.len(indexes)
     let base = int.saturating_add(plan.schema.live, int.saturating_mul(126u64, descriptors))
-    let workspace = order.min(disk_state(db).options.dirty_bytes, sources)
     failure_result_from_rep(catalog.over_ceiling(
-        int.saturating_add(base, workspace),
+        base,
         txn.available_resident(db.accounting, db.call_streams.keyed_credit),
     ))?
-    Ok((base, workspace))
+    Ok(base)
 }
 
-// A run whose charge passes the admitted workspace grows it, with W₀'s refusal.
-fn hot_grow(db: Db, mut work: HotBuild, charge: u64) -> Result[(), Error] {
-    if charge <= work.workspace {
-        return Ok(())
-    }
+// Admits the current run's incremental charge against available resident room.
+fn hot_run_admit(db: Db, base: u64, charge: u64) -> Result[(), Error] {
     failure_result_from_rep(catalog.over_ceiling(
-        int.saturating_add(work.base, charge),
+        int.saturating_add(base, charge),
         txn.available_resident(db.accounting, db.call_streams.keyed_credit),
-    ))?
-    work.workspace = charge
-    Ok(())
+    ))
 }
 
 // Runs the plan's hot Tiered builds and grafts them into the plan. Returns the
@@ -85,7 +61,7 @@ fn run_hot_builds(mut db: Db, mut plan: SchemaPlan) -> Result[Option[u64], Error
             list.compare_bytes(a.catalog_key, b.catalog_key)
         },
     )
-    let (base, workspace) = hot_admit(db, plan, tiered_indexes)?
+    let base = hot_admit(db, plan, tiered_indexes)?
     // F2: the writer takes the plan's stamp counter before the first build
     // draw. No writer draw runs during staging, so the plan's is the larger.
     if plan.schema.next_node > pages.holder_next_node(db.holders) {
@@ -96,7 +72,6 @@ fn run_hot_builds(mut db: Db, mut plan: SchemaPlan) -> Result[Option[u64], Error
         map: pages.new_page_tree(CollectionMap, inline),
         built: list.new(),
         base: base,
-        workspace: workspace,
     )
     for take job in take tiered_indexes {
         hot_build_index(mut db, mut work, mut plan, take job)?
@@ -354,7 +329,8 @@ fn hot_run(
     let number = target.runs
     for take row in take rows {
         let page_layout.Row(key: take key, value: take value, charge: charge) = take row
-        let mut keyed: Bytes = list.with_capacity(4 + list.len(key))
+        let mut keyed: Bytes = list.new()
+        failure_result_from_rep(types.capacity(list.try_reserve(mut keyed, 4 + list.len(key))))?
         list.put_word_be(mut keyed, number)
         list.append(mut keyed, key)
         hot_push(
@@ -702,8 +678,20 @@ fn hot_build_index(
                 }
                 part += 1
                 let row_charge = txn.entry(entry_key, value)
-                charge = int.saturating_add(charge, row_charge + 8u64)
-                hot_grow(db, mut work, charge)?
+                let entry_cost = int.saturating_add(row_charge, 8u64)
+                let available_room = int.saturating_sub(
+                    txn.available_resident(db.accounting, db.call_streams.keyed_credit),
+                    work.base,
+                )
+                let spill_limit = order.min(dirty, available_room)
+                if list.len(kept) > 0 && int.saturating_add(charge, entry_cost) > spill_limit {
+                    hot_run(mut db, mut work.map, mut target, mut kept)?
+                    charge = 0
+                }
+                let next_charge = int.saturating_add(charge, entry_cost)
+                hot_run_admit(db, work.base, next_charge)?
+                failure_result_from_rep(types.capacity(list.try_reserve(mut kept, 1)))?
+                charge = next_charge
                 list.push(
                     mut kept,
                     page_layout.Row(
@@ -713,7 +701,7 @@ fn hot_build_index(
                         charge: row_charge,
                     ),
                 )
-                if charge >= dirty {
+                if charge >= spill_limit {
                     hot_run(mut db, mut work.map, mut target, mut kept)?
                     charge = 0
                 }

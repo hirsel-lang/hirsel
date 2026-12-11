@@ -200,6 +200,12 @@ An `AdmissionSettings` record with optional `arrival` and `pending` fields. The 
 
 `pending` defaults to the smaller of 64 and the tracked live limit. An explicit value must be in 1 through that live limit. Explicit `place.admission` requires a tracked session consumer. Wire, local dial and managed HTTP on one Place share the policy.
 
+<a id="place-publisher-staging-bytes"></a>
+
+## `place.publisher_staging_bytes`
+
+Runner binds this optional `u64` at Place activation. Optional explicit cap on the publisher's staging allowance in bytes; must be positive when supplied. When omitted, staging is derived from the publisher's remaining funded room after binding query slots less the outcome reserve.
+
 <a id="place-upkeep-jobs"></a>
 
 ## `place.upkeep.jobs`
@@ -330,7 +336,13 @@ Store binds this `u64` at open. Directory. Defaults to zero milliseconds for one
 
 ## `store.cache_bytes`
 
-Store binds this `u64` at open. Tiered disk writers. The planner derives the cache from the funded resident share. The cache must cover writer pins, reader reservations and a shared side of 16711680 + 1 MiB, and fit after the dirty, cut-pin and pager reservations.
+Store binds this `u64` at open. Tiered disk writers. The planner derives the cache from the funded resident share. The cache must cover writer pins, reader reservations and any configured shared_cache_bytes floor, and fit after the dirty, cut-pin and pager reservations.
+
+<a id="store-shared-cache-bytes"></a>
+
+## `store.shared_cache_bytes`
+
+Store binds this `u64` at open. Tiered disk writers. Optional minimum spare unpinned shared cache S beside writer pins and reader reservations. Defaults to 0 so tight Tiered opens fund without an artificial reuse cliff while larger resident shares still grow the cache up to 4q.
 
 <a id="store-writer-pin-bytes"></a>
 
@@ -390,7 +402,7 @@ Store binds this `bool` at open. Directory and Bucket. Defaults to true. False r
 
 ## `store.head_directory_bytes`
 
-Store binds this `u64` at open. All writers. The default funds the registry handles and a head with one row per 1024 resident bytes, up to 16384 eligible rows. The grant must cover four registry handles. The writer also funds private preparation and the directory walk.
+Store binds this `u64` at open. All writers. The default funds the registry handles and a real hashbank for one row per 1024 resident bytes, up to 16384 eligible rows. The grant must cover four registry handles. The writer also funds the directory walk; tight opens and forks fall back to tree lookup.
 
 <a id="store-free-budget"></a>
 

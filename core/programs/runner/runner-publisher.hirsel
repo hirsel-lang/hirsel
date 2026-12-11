@@ -1,6 +1,6 @@
 type Publish[G: send, H: shareable + inert + send]: send {
     registration: Registry[G, H],
-    staging: u64,
+    staging: Option[u64],
     h: Arc[H],
     read_handle: store.Reader,
     base: PublisherBase,
@@ -11,11 +11,27 @@ type Publish[G: send, H: shareable + inert + send]: send {
     waker: Option[ClockWaker]
 }
 
-// The publisher binds its query selectors before it reports readiness to the head.
+// Real working reserve kept outside the publisher's staging bound so owed
+// outcomes, session settle tables, and atomic per-round fallback stay funded
+// even when staging exhausts its allowance (RUNNER-SPEC §1.1).
+fn publisher_outcome_reserve() -> u64 {
+    option.unwrap(charge.seq(bytes[Joiner], 4u64))
+        + option.unwrap(charge.seq(bytes[Replies], 4u64))
+        + option.unwrap(charge.seq(bytes[Owe], 4u64))
+        + option.unwrap(charge.map(bytes[u64], bytes[u64], 4u64))
+        + option.unwrap(charge.map(bytes[u64], bytes[()], 4u64))
+        + option.unwrap(charge.seq(bytes[QueueDelivery], 4u64))
+        + option.unwrap(charge.seq(bytes[Option[RelayTell]], 4u64))
+        + publisher_join_slot_bytes()
+}
+
+// The publisher binds its query selectors, derives its staging allowance from
+// its remaining funded working peak (optionally capped by configuration), and
+// checks that every registered view fits before reporting readiness to the head.
 fn publish[G: send, H: shareable + inert + send](take p: Publish[G, H]) -> () waits {
     let Publish(
         registration: take source,
-        staging: staging,
+        staging: configured_staging,
         h: take h,
         read_handle: take read_handle,
         base: take base,
@@ -26,11 +42,16 @@ fn publish[G: send, H: shareable + inert + send](take p: Publish[G, H]) -> () wa
         waker: take waker,
     ) = take p
     let mut r = take source
-    if let Some(take e) = unfunded_view(r, staging) {
+    if let Error(take e) = bind_query_slots(mut r, h) {
         let _ = channel.send(ready, Some(take e))
         return
     }
-    if let Error(take e) = bind_query_slots(mut r, h) {
+    let derived = int.saturating_sub(place_charge_free(), publisher_outcome_reserve())
+    let staging = match configured_staging {
+        Some(limit) => order.min(limit, derived),
+        None => derived,
+    }
+    if let Some(take e) = unfunded_view(r, staging) {
         let _ = channel.send(ready, Some(take e))
         return
     }
@@ -969,6 +990,32 @@ fn start_publisher[G: send, H: shareable + inert + send](
     take generations: Option[PublisherGenerations[G, H]],
     take wake_to: Option[Sender[HeadInput]],
 ) -> Result[(PublisherPost, Task[()]), OpenError] waits {
+    start_publisher_with_staging(
+        owned,
+        images,
+        take source,
+        take shared,
+        take mail,
+        tasks,
+        n_publisher,
+        None,
+        take generations,
+        take wake_to,
+    )
+}
+
+fn start_publisher_with_staging[G: send, H: shareable + inert + send](
+    owned: store.Db,
+    images: bool,
+    take source: Registry[G, H],
+    take shared: Arc[H],
+    take mail: Mailbox,
+    tasks: Tasks,
+    n_publisher: u64,
+    staging_limit: Option[u64],
+    take generations: Option[PublisherGenerations[G, H]],
+    take wake_to: Option[Sender[HeadInput]],
+) -> Result[(PublisherPost, Task[()]), OpenError] waits {
     let Mailbox(to: take out, from: take from, rounds: take rounds) = take mail
     let (
         ready,
@@ -976,7 +1023,7 @@ fn start_publisher[G: send, H: shareable + inert + send](
     ): (Sender[Option[RegisterError]], Receiver[Option[RegisterError]]) = channel.new(1u64)
     let p = Publish(
         registration: take source,
-        staging: n_publisher / 2u64,
+        staging: staging_limit,
         h: take shared,
         read_handle: (store.reader(owned) ?=> Store),
         base: publisher_base(owned, images),
