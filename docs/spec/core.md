@@ -280,6 +280,12 @@ Outcome: failure, primary cause `Fail("assert")` at 2:3.
   to the `noalloc` callback `f`. If the spare capacity is less than `room`, it returns
   `Error(ShortBuffer)` before calling `f`. The tail accepts `push`, `append` and
   integer writes `put_le` and `put_be`. Each returns whether the entire write fit.
+  `put_uleb` and `put_sleb` write shortest-form LEB128. `put_quic_varint` and
+  `put_ebml_vint` write shortest-form RFC 9000 integers and RFC 8794 raw VINT
+  data. They return `Error(VarintOverflow)` without writing or latching
+  `ShortBuffer` when the value exceeds 62 or 56 bits, respectively. Otherwise
+  they return `Ok` with whether the entire write fit. Each varint is one tail
+  write. `append_uleb` writes into an owned `Bytes` and grows it as needed.
   A write past the window latches refusal. `remaining` gives the unused room, or zero
   after refusal. When `f` returns `Ok(r)`, the operation publishes all written bytes
   and returns `Ok(r)`, or returns `Error(ShortBuffer)` if a write was refused.

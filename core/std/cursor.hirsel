@@ -1,0 +1,183 @@
+// A bounded, allocation-free reader over borrowed bytes.
+pub opaque scoped type Cursor {
+    input: View[Bytes],
+    pos: u64,
+}
+
+pub type Error: key = Short | Bounds | Width | Overflow | NonCanonical | Invalid | Trailing
+
+/// Reads the entire input, starting at its first byte.
+pub fn new(input: Bytes) -> Cursor in input noalloc {
+    Cursor(input: view input, pos: 0)
+}
+
+/// Reads only input[lo .. hi]. A reversed or out-of-range span returns Bounds.
+pub fn over(input: Bytes, lo: u64, hi: u64) -> Result[Cursor, Error] in input noalloc {
+    if lo > hi || hi > list.len(input) {
+        return Error(Bounds)
+    }
+    Ok(Cursor(input: list.slice(input, lo, hi), pos: 0))
+}
+
+/// The number of unread bytes in this cursor.
+pub fn remaining(c: Cursor) -> u64 noalloc {
+    list.len(c.input) - c.pos
+}
+
+/// Reads an integer in little-endian order, advancing only on success.
+pub fn take_le[T: integer](mut c: Cursor) -> Result[T, Error] noalloc {
+    if bytes[T] > remaining(c) {
+        return Error(Short)
+    }
+    let word: u64 = match bytes[T] {
+        1 => int.widen(c.input[c.pos]),
+        2 => {
+            let word: u16 = list.word_le(c.input, c.pos)
+            int.widen(word)
+        },
+        4 => {
+            let word: u32 = list.word_le(c.input, c.pos)
+            int.widen(word)
+        },
+        _ => list.word_le(c.input, c.pos),
+    }
+    c.pos += bytes[T]
+    Ok(int.truncate(word))
+}
+
+/// Reads an integer in big-endian order, advancing only on success.
+pub fn take_be[T: integer](mut c: Cursor) -> Result[T, Error] noalloc {
+    let value: T = take_le(mut c)?
+    Ok(int.swap_bytes(value))
+}
+
+fn peek_be(c: Cursor, width: u64) -> Result[u64, Error] noalloc {
+    if width == 0 || width > 8 {
+        return Error(Width)
+    }
+    if width > remaining(c) {
+        return Error(Short)
+    }
+    let mut value = 0u64
+    for at in c.pos .. c.pos + width {
+        value = (value << 8) | int.widen(c.input[at])
+    }
+    Ok(value)
+}
+
+/// Reads an unsigned big-endian integer of 1 to 8 bytes.
+pub fn take_be_n(mut c: Cursor, width: u64) -> Result[u64, Error] noalloc {
+    let value = peek_be(c, width)?
+    c.pos += width
+    Ok(value)
+}
+
+/// Borrows the next n bytes and advances the cursor by n.
+pub fn take_bytes(mut c: Cursor, n: u64) -> Result[View[Bytes], Error] in c noalloc {
+    if n > remaining(c) {
+        return Error(Short)
+    }
+    let start = c.pos
+    c.pos += n
+    Ok(list.slice(c.input, start, c.pos))
+}
+
+/// Reads a 1- to 8-byte big-endian length and returns a cursor bounded to its payload.
+/// The parent advances past both the length and the payload on success.
+pub fn sub(mut c: Cursor, width: u64) -> Result[Cursor, Error] in c noalloc {
+    let n = peek_be(c, width)?
+    if n > remaining(c) - width {
+        return Error(Short)
+    }
+    let start = c.pos + width
+    c.pos = start + n
+    Ok(Cursor(input: list.slice(c.input, start, c.pos), pos: 0))
+}
+
+fn leb(mut c: Cursor, signed: bool) -> Result[u64, Error] noalloc {
+    let available = remaining(c)
+    let mut word = 0u64
+    let mut previous = 0u8
+    for i in 0u64 .. 10 {
+        if i == available {
+            return Error(Short)
+        }
+        let byte = c.input[c.pos + i]
+        if i == 9
+            && (
+                if signed {
+                    byte != 0 && byte != 127
+                } else {
+                    byte > 1
+                }
+            ) {
+            return Error(Overflow)
+        }
+        let payload: u64 = int.widen(byte & 127)
+        word |= payload << (7 * i)
+        if byte < 128 {
+            if i != 0
+                && (
+                    if signed {
+                        (byte == 0 && previous & 64 == 0) || (byte == 127 && previous & 64 != 0)
+                    } else {
+                        byte == 0
+                    }
+                ) {
+                return Error(NonCanonical)
+            }
+            if signed && byte & 64 != 0 && i < 9 {
+                word |= int.U64_MAX << (7 * (i + 1))
+            }
+            c.pos += i + 1
+            return Ok(word)
+        }
+        previous = byte
+    }
+    Error(Overflow)
+}
+
+/// Reads a shortest-form unsigned LEB128 integer that fits in u64.
+pub fn uleb(mut c: Cursor) -> Result[u64, Error] noalloc {
+    leb(mut c, false)
+}
+
+/// Reads a shortest-form signed LEB128 integer that fits in i64.
+pub fn sleb(mut c: Cursor) -> Result[i64, Error] noalloc {
+    let word = leb(mut c, true)?
+    Ok(int.truncate(word))
+}
+
+/// Reads a QUIC variable-length integer (RFC 9000 §16), including longer encodings.
+pub fn quic_varint(mut c: Cursor) -> Result[u64, Error] noalloc {
+    if remaining(c) == 0 {
+        return Error(Short)
+    }
+    let tag: u64 = int.widen(c.input[c.pos] >> 6)
+    let width: u64 = 1 << tag
+    let word = take_be_n(mut c, width)?
+    Ok(word & (int.U64_MAX >> (66 - 8 * width)))
+}
+
+/// Reads 1 to 8 bytes of EBML VINT data (RFC 8794 §4), removing the width marker.
+/// The caller interprets special payloads such as an unknown Element Data Size.
+pub fn ebml_vint(mut c: Cursor) -> Result[u64, Error] noalloc {
+    if remaining(c) == 0 {
+        return Error(Short)
+    }
+    let first = c.input[c.pos]
+    if first == 0 {
+        return Error(Invalid)
+    }
+    let width: u64 = int.widen(int.leading_zeros(first)) + 1
+    let word = take_be_n(mut c, width)?
+    Ok(word & ((1u64 << (7 * width)) - 1))
+}
+
+/// Verifies that the cursor has no unread bytes.
+pub fn end(c: Cursor) -> Result[(), Error] noalloc {
+    if remaining(c) != 0 {
+        return Error(Trailing)
+    }
+    Ok(())
+}

@@ -30,7 +30,7 @@ DOMAINS = {
         "arc arena bitset box bufio bytebuf cell charge columns deque dest heap indexed inline "
         "list map omap option order pool rc result seq set shared simd span tally unique writer"
     ),
-    "Data formats and compression": "base64 codec codec_mismatch codec_sink codec_source codec_storage codec_walk data flate hex json json_scan json_schema zstd",
+    "Data formats and compression": "base64 bits codec codec_mismatch codec_sink codec_source codec_storage codec_walk cursor data flate hex json json_scan json_schema zstd",
     "Files and configuration": "args config dir env file io path path_pattern stderr stdin stdout",
     "Networking and HTTP": "conn dns doh host http1 https media_type net packet proxy router sse stream stream_watch tls upgrade uri websocket wsock",
     "Cryptography and credentials": (
