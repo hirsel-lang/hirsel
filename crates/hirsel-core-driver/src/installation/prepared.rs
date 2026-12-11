@@ -13,7 +13,8 @@ mod contracts;
 mod projections;
 
 struct PreparedBody {
-    code: Arc<[u8]>,
+    code: Option<Arc<[u8]>>,
+    code_len: u64,
     annex: ContentHash,
     annex_len: u64,
     abi: Vec<u8>,
@@ -23,8 +24,9 @@ pub(crate) struct PreparedLibrary {
     compiler: ContentHash,
     image: ContentHash,
     target: String,
+    store: Option<CodeStore>,
     bodies: BTreeMap<ContentHash, PreparedBody>,
-    annexes: BTreeMap<ContentHash, Vec<u8>>,
+    annexes: BTreeMap<ContentHash, Option<Vec<u8>>>,
     contracts: BTreeMap<Identity, contracts::Contract>,
 }
 
@@ -34,9 +36,25 @@ impl PreparedLibrary {
             compiler,
             image,
             target: target.to_owned(),
+            store: None,
             bodies: BTreeMap::new(),
             annexes: BTreeMap::new(),
             contracts: BTreeMap::new(),
+        }
+    }
+
+    /// Stream verified body and annex objects directly into `root`'s prepared
+    /// object store during verification so large library walks do not retain
+    /// every verified blob in memory until [`Self::publish`].
+    pub(crate) fn with_store(
+        compiler: ContentHash,
+        image: ContentHash,
+        target: &str,
+        root: &Path,
+    ) -> Self {
+        Self {
+            store: Some(object_store(root)),
+            ..Self::new(compiler, image, target)
         }
     }
 
@@ -89,17 +107,43 @@ impl PreparedLibrary {
             );
             let annex_hash = ObjectKind::Annex.hash(&annex);
             let annex_len = annex.len() as u64;
+            let code_len = code.len() as u64;
             self.contracts.insert(identity, contract);
-            self.annexes.entry(annex_hash).or_insert(annex);
-            self.bodies.insert(
-                hash,
-                PreparedBody {
-                    code: code.clone(),
-                    annex: annex_hash,
-                    annex_len,
-                    abi,
-                },
-            );
+            if let Some(store) = &self.store {
+                if let std::collections::btree_map::Entry::Vacant(entry) =
+                    self.annexes.entry(annex_hash)
+                {
+                    install_file(&annex, &store.path(ObjectKind::Annex, annex_hash), 0o444)
+                        .map_err(AdmissionError::Io)?;
+                    entry.insert(None);
+                }
+                if !self.bodies.contains_key(&hash) {
+                    install_file(code, &store.path(ObjectKind::Body, hash), 0o444)
+                        .map_err(AdmissionError::Io)?;
+                }
+                self.bodies.insert(
+                    hash,
+                    PreparedBody {
+                        code: None,
+                        code_len,
+                        annex: annex_hash,
+                        annex_len,
+                        abi,
+                    },
+                );
+            } else {
+                self.annexes.entry(annex_hash).or_insert(Some(annex));
+                self.bodies.insert(
+                    hash,
+                    PreparedBody {
+                        code: Some(code.clone()),
+                        code_len,
+                        annex: annex_hash,
+                        annex_len,
+                        abi,
+                    },
+                );
+            }
         }
         Ok(())
     }
@@ -120,11 +164,15 @@ impl PreparedLibrary {
             bytes.extend_from_slice(&hash.0);
         }
         for (&body, unit) in &self.bodies {
-            install_file(&unit.code, &store.path(ObjectKind::Body, body), 0o444)?;
+            if let Some(code) = &unit.code {
+                install_file(code, &store.path(ObjectKind::Body, body), 0o444)?;
+            }
             bytes.extend_from_slice(&body.0);
         }
         for (&hash, annex) in &self.annexes {
-            install_file(annex, &store.path(ObjectKind::Annex, hash), 0o444)?;
+            if let Some(annex) = annex {
+                install_file(annex, &store.path(ObjectKind::Annex, hash), 0o444)?;
+            }
             bytes.extend_from_slice(&hash.0);
         }
         for unit in self.bodies.values() {
@@ -138,7 +186,7 @@ impl PreparedLibrary {
         bytes.extend_from_slice(&offset.to_le_bytes());
         projections::write(&groups, &mut bytes)?;
         for unit in self.bodies.values() {
-            bytes.extend_from_slice(&(unit.code.len() as u64).to_le_bytes());
+            bytes.extend_from_slice(&unit.code_len.to_le_bytes());
             bytes.extend_from_slice(&unit.annex_len.to_le_bytes());
             bytes.extend_from_slice(&unit.abi);
         }

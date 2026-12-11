@@ -98,33 +98,65 @@ impl Installed {
             .join("library-inputs")
             .join(compiler.0.to_string())
             .join(stamp.to_string());
-        input.set_store(root.join(&directory));
-        let (checked, image) =
-            Driver::new(compiler).produce_package(input, &mut Meter::new(false), true, stamp)?;
-        let image = image.ok_or_else(|| {
-            io::Error::other(format!(
-                "library selection refused: {:?}, {:?}, {:?}",
-                checked.diagnostics.first(),
-                checked.incomplete.first(),
-                checked.resources.first(),
-            ))
-        })?;
-        let image_id = image.identity;
-        let mut library = PreparedLibrary::new(compiler.0, image_id, triple);
+        let image_dir = root.join(&directory);
+        input.set_store(image_dir.clone());
+        let image_id = match Driver::new(compiler).produce_package_on_disk(
+            input,
+            &mut Meter::new(false),
+            true,
+            stamp,
+        )? {
+            Ok(identity) => identity,
+            Err(checked) => {
+                return Err(io::Error::other(format!(
+                    "library selection refused: {:?}, {:?}, {:?}",
+                    checked.diagnostics.first(),
+                    checked.incomplete.first(),
+                    checked.resources.first(),
+                )));
+            }
+        };
+        // Reopen the published image so the walk decodes bodies in bounded
+        // batches instead of retaining every checked file and body in RAM.
+        let image = CoreImage::open(compiler, &image_dir)?
+            .filter(|image| image.identity == image_id)
+            .ok_or_else(|| io::Error::other("prepared library image cannot be reopened"))?;
+        let check_scratch = tempfile::tempdir()?;
+        let check_request = CheckRequest {
+            manifest: None,
+            inputs: crate::CorpusManifest {
+                core: image.directory()?.inputs.core.clone(),
+                packages: vec![],
+            },
+            store: check_scratch.path().join("request"),
+            library: crate::LibraryInput::Image(std::sync::Arc::clone(&image)),
+            entry: None,
+        };
+        let checked = Driver::new(compiler).check(check_request, &mut Meter::new(false))?;
+        drop(check_scratch);
+        let mut library = PreparedLibrary::with_store(compiler.0, image_id, triple, &root);
         let mut resolver = hirsel_core_materialize::Resolver::default();
         let mut verified = BTreeSet::new();
-        let definitions: Vec<_> = image.directory()?.definitions.keys().cloned().collect();
-        let sources = checked.native_sources(&definitions)?;
+        let image_directory = image.directory()?;
+        let definitions: Vec<_> = image_directory
+            .definitions
+            .iter()
+            .map(|(path, &record)| (path.clone(), record))
+            .collect();
+        let definition_paths: Vec<_> = definitions.iter().map(|(path, _)| path.clone()).collect();
+        let sources = checked.native_sources(&definition_paths)?;
         let positions = sources.positions();
+        let mut reader = checked.prebuild_batch(&image);
         // Roots share most of their closures. Each instance is materialised by the
         // first walk that reaches it; later walks read its dependencies from here.
         let mut walked = BTreeMap::<Identity, Option<Walked>>::new();
         let mut failed = None;
-        for definition in &definitions {
-            let body = checked.demand_body(definition)?;
+        for (definition, record) in &definitions {
+            let body = image.read_body(&image_directory, definition, *record)?;
             if body.check.function.is_none() || body.check.template.is_some() {
                 continue;
             }
+            drop(body);
             let root_id = Identity::plain(definition.clone());
             if verified.contains(&root_id) {
                 continue;
@@ -140,8 +172,11 @@ impl Installed {
                     if let Some(known) = walked.get(id) {
                         return known.as_ref().map(|w| w.reads.clone()).ok_or_else(stopped);
                     }
-                    let mut set = InstanceSet::default().for_target(Some(target));
-                    let step = checked.instance_step(
+                    if walked.len().is_multiple_of(64) {
+                        reader = checked.prebuild_batch(&image);
+                    }
+                    let mut set = InstanceSet::compact().for_target(Some(target));
+                    let step = reader.instance_step(
                         id,
                         crate::native::DEFAULT_INSTANCE_LIMIT,
                         &mut set,
@@ -199,7 +234,20 @@ impl Installed {
             }
         }
         let record = library.publish(&root)?;
-        drop((library, walked, resolver));
+        drop(positions);
+        drop((
+            library,
+            walked,
+            resolver,
+            verified,
+            sources,
+            definitions,
+            definition_paths,
+            reader,
+            image_directory,
+        ));
+        crate::store::packs::settle::settle_packs();
+        crate::working_sets::release_unused_pages();
         // A packed dependency partition needs the ELF per-symbol object cuts.
         let packed_partitions = match target {
             Target::X86_64Linux => true,
@@ -219,10 +267,16 @@ impl Installed {
                 .join(llvm.file_name().expect("LLVM library filename"));
             let side = checked
                 .prebuild_batch(&image)
-                .prebuilt_packed_library(target, &root.join(&directory))
+                .prebuilt_packed_library(target, &image_dir)
                 .map_err(io::Error::other)?;
             drop((checked, image));
+            crate::store::packs::settle::settle_packs();
+            crate::working_sets::release_unused_pages();
             side.lower(Some(&consumer)).map_err(io::Error::other)?;
+            crate::store::packs::settle::settle_packs();
+            crate::working_sets::release_unused_pages();
+        } else {
+            drop((checked, image));
         }
         installed.registration.select(
             triple,
@@ -323,11 +377,15 @@ impl Installed {
             .collect::<Vec<_>>();
         if !held.is_empty() {
             self.archive_image(compiler, scratch, &held, meter)?;
+            crate::store::packs::settle::settle_packs();
+            crate::working_sets::release_unused_pages();
             // Publish the proofs with the shipped libraries, before any application
             // is selected. Each plain runtime has its own target's CoreIR.
             for (flavour, target, _) in self.runtimes() {
                 if flavour == Flavour::PLAIN {
                     Self::prepare_libraries(compiler, &self.root, target, None, &[])?;
+                    crate::store::packs::settle::settle_packs();
+                    crate::working_sets::release_unused_pages();
                 }
             }
         }
