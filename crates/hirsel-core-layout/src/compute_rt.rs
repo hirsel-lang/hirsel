@@ -147,7 +147,7 @@ pub const ENTRIES: &[Entry] = &[
     entry("hirsel_rt_unwrap", &[I64, I32, I32], &[], true),
     entry("hirsel_rt_isolate_enter", &[], &[I32], true),
     entry("hirsel_rt_isolate_leave", &[], &[], true),
-    entry("hirsel_rt_fail_causes", &[I32], &[I32], false),
+    entry("hirsel_rt_fail_causes", &[I32], &[I32], true),
     entry("hirsel_rt_isolate_catch", &[], &[I32], false),
     entry("hirsel_rt_step_enter", &[I64], &[I32], false),
     entry("hirsel_rt_step_leave", &[], &[], false),
@@ -482,4 +482,15 @@ pub fn json() -> String {
         imports = functions(IMPORTS),
         exports = functions(EXPORTS),
     )
+}
+
+#[cfg(test)]
+#[test]
+fn compute_kit_surface_matches_compiler() {
+    let kit_surface = include_str!("../../../tools/native-toolchain/wasm32/rt/compute-rt.json");
+    assert_eq!(
+        json(),
+        kit_surface,
+        "refresh the Wasm32 compute kit manifest"
+    );
 }
