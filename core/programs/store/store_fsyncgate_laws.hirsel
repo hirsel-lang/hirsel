@@ -1,0 +1,178 @@
+// The first pack written by this fixture's checkpoint.
+const FSYNCGATE_PACK_TMP: String = "p-3.tmp"
+
+fn fsyncgate_rows(mut db: Db) -> Result[Table[u64, u64], Error] waits {
+    table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())
+}
+
+fn fsyncgate_prefix(
+    db: Db,
+    rows: Table[u64, u64],
+    head: u64,
+    rewritten: bool,
+) -> Result[(), Error] waits {
+    let snap = snapshot(db)
+    let rd = reader(db)?
+    let mut cursor = scan(rd, snap, rows, Unbounded, Unbounded)?
+    if version(snap) != head
+        || next(rd, mut cursor)? != Some((0u64, 10u64))
+        || next(rd, mut cursor)? != Some((1u64, 11u64))
+        || (rewritten && next(rd, mut cursor)? != Some((2u64, 12u64)))
+        || next(rd, mut cursor)? != None {
+        fail("L8: reopen disagreed with the acknowledged prefix")
+    }
+    Ok(())
+}
+
+fn fsyncgate_poisoned[T](take reply: Result[T, Error]) -> bool {
+    match take reply {
+        Error(Poisoned(Other(5))) => true,
+        _ => false,
+    }
+}
+
+fn fsyncgate_checkpoint(
+    root: Dir,
+    mut db: Db,
+    receipts: Receiver[std.sim.world.Receipt],
+) -> Result[(), Error] waits {
+    // Keep an independent handle open across the Store write so it sees the
+    // same writeback error and can try a clean sync on that inode.
+    let mut peer = host.open(root, FSYNCGATE_PACK_TMP, CreateNew) ?=> Io
+    host.sync_dir(root) ?=> Io
+    if !fsyncgate_poisoned(checkpoint(mut db)) {
+        fail("L8: checkpoint did not poison the writer on its first sync error")
+    }
+    let fault = result.unwrap(channel.try_receive(receipts))
+    let std.sim.world.Receipt(
+        site,
+        path: take path,
+        op: take op,
+        fault: Some(WritebackError),
+        outcome: Barrier(false),
+        ..,
+    ) = take fault else {
+        fail("L8: the checkpoint sync did not consume the scripted writeback error")
+    }
+    if path != "/p-3.tmp" || op != "sync" {
+        fail("L8: expected checkpoint pack sync, saw \(op) of \(path) at site \(site)")
+    }
+
+    let mut stranded: Bytes = list.new()
+    result.unwrap(std.file.read(root, mut stranded, FSYNCGATE_PACK_TMP))
+    let Error(Other(5)) = host.sync(mut peer) else {
+        fail("L8: the peer did not see the writeback error")
+    }
+    host.sync(mut peer) ?=> Io
+    let mut cached: Bytes = list.new()
+    result.unwrap(std.file.read(root, mut cached, FSYNCGATE_PACK_TMP))
+    if list.len(stranded) == 0 || cached != stranded {
+        fail("L8: the clean retry changed the stranded checkpoint bytes")
+    }
+    host.close(take peer) ?=> Io
+    Ok(())
+}
+
+fn fsyncgate_cut(
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+    options: OpenPlan,
+    take image: std.sim.fs.Fs,
+) -> Result[(std.sim.fs.Fs, u64, u64), Error] waits {
+    let mut plan = std.sim.world.plan(0)
+    // The first checkpoint pack's buffered write follows its open at site 85.
+    std.sim.world.script(mut plan, 86, WritebackError)
+    let (
+        tap,
+        receipts,
+    ): (Sender[std.sim.world.Receipt], Receiver[std.sim.world.Receipt]) = channel.new(8)
+    let (
+        root,
+        mount,
+    ) = sim_disk_mount_tapped(tasks, c, take image, take plan, CSIM_ROOM, Some(take tap))
+    let mut db = journal_legacy_open(tasks, root, c, r, options)?
+    let rows = fsyncgate_rows(mut db)?
+    let first = journal_put_ticket(mut db, rows, 0)?
+    durable(mut db, first)?
+    let last = journal_put_ticket(mut db, rows, 1)?
+    durable(mut db, last)?
+    let head = version(snapshot(db))
+    let (_, before) = read_page_manifest_file(root)?
+    let generation = before.generation
+
+    fsyncgate_checkpoint(root, mut db, receipts)?
+    if !fsyncgate_poisoned(checkpoint(mut db))
+        || !fsyncgate_poisoned(durable(mut db, last))
+        || !fsyncgate_poisoned(journal_put_ticket(mut db, rows, 2)) {
+        fail("L8: a clean sync retry let the poisoned writer make progress")
+    }
+    // The test teardown hook requires a healthy writer. This handle has
+    // already proved poison, and the next open verifies the recovered image.
+    allow_unverified_teardown(mut db)
+    if !fsyncgate_poisoned(close(take db)) {
+        fail("L8: close did not retain the checkpoint error")
+    }
+    let mut image = sim_disk_unmount(take root, take mount)
+    let mut cut = st_cut(ST_ALL, 0)
+    std.sim.fs.crash(mut image, mut cut)
+    Ok((take image, head, generation))
+}
+
+fn fsyncgate_rewrite(
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+    options: OpenPlan,
+    take image: std.sim.fs.Fs,
+    head: u64,
+    generation: u64,
+) -> Result[std.sim.fs.Fs, Error] waits {
+    let (root, mount) = sim_disk_mount(tasks, c, take image, std.sim.world.plan(0), CSIM_ROOM)
+    let stat = host.stat(root, FSYNCGATE_PACK_TMP) ?=> Io
+    let (_, recovered) = read_page_manifest_file(root)?
+    if stat.size != 0 || recovered.generation != generation {
+        fail("L8: the failed checkpoint survived the cut")
+    }
+    let mut db = journal_legacy_open(tasks, root, c, r, options)?
+    let rows = fsyncgate_rows(mut db)?
+    fsyncgate_prefix(db, rows, head, false)?
+    let rewritten = checkpoint(mut db)?
+    durable(mut db, rewritten)?
+    let third = journal_put_ticket(mut db, rows, 2)?
+    durable(mut db, third)?
+    drop(take db)
+    let mut image = sim_disk_unmount(take root, take mount)
+    let mut cut = std.sim.world.plan_from(std.sim.world.Script(tail: None, streams: [[0u64]]), 0)
+    std.sim.fs.crash(mut image, mut cut)
+    Ok(take image)
+}
+
+@test
+fn checkpoint_writeback_error_poisons_and_recovers_prefix(tasks: Tasks) -> Result[(), Error] waits {
+    let (c, hand) = provide.clock(0, 0)
+    let r = provide.random(4)
+    let mut options = csim_publication_options()
+    let (root, mount) = sim_disk_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(0), CSIM_ROOM)
+    let mut db = journal_legacy_open(tasks, root, c, r, options)?
+    let schema = law_table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    durable(mut db, schema)?
+    close(take db)?
+    let image = sim_disk_unmount(take root, take mount)
+    options.create = false
+
+    let (take image, head, generation) = fsyncgate_cut(tasks, c, r, options, take image)?
+    let image = fsyncgate_rewrite(tasks, c, r, options, take image, head, generation)?
+    let (root, mount) = sim_disk_mount(tasks, c, take image, std.sim.world.plan(0), CSIM_ROOM)
+    let (_, published) = read_page_manifest_file(root)?
+    if published.generation != generation + 1 || published.branches[0].version != head {
+        fail("L8: the rewritten checkpoint did not survive the second cut")
+    }
+    let mut db = journal_legacy_open(tasks, root, c, r, options)?
+    let rows = fsyncgate_rows(mut db)?
+    fsyncgate_prefix(db, rows, head + 1, true)?
+    close(take db)?
+    let _ = sim_disk_unmount(take root, take mount)
+    drop(take hand)
+    Ok(())
+}
