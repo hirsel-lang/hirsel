@@ -1,0 +1,404 @@
+fn write_amp_payload(seed: u64, width: u64) -> Bytes {
+    let mut out: Bytes = list.with_capacity(width)
+    list.fill(mut out, width, int.truncate((seed * 37 + 13) % 251))
+    if width >= 8 {
+        list.set_word_le(mut out, 0, seed)
+    }
+    take out
+}
+
+fn dir_file_inventory(
+    d: Dir,
+    next_pack: u64,
+    max_seg: u64,
+) -> Result[(u64, u64, u64, u64, u64), Error] waits {
+    let mut journal_count = 0u64
+    let mut journal_bytes = 0u64
+    for seq in 1u64 .. max_seg + 2 {
+        let path = failure_result_from_rep(manifest.journal_path(seq, ""))?
+        if let Ok(info) = host.stat(d, path) {
+            journal_count += 1
+            journal_bytes += info.size
+        }
+        let end_path = failure_result_from_rep(manifest.journal_path(seq, ".end"))?
+        if let Ok(info) = host.stat(d, end_path) {
+            journal_bytes += info.size
+        }
+    }
+    let mut pack_count = 0u64
+    let mut pack_bytes = 0u64
+    for seq in 1u64 .. next_pack + 2 {
+        let path = failure_result_from_rep(manifest.paged_pack_path(seq))?
+        if let Ok(info) = host.stat(d, path) {
+            pack_count += 1
+            pack_bytes += info.size
+        }
+    }
+    let mut total_bytes = journal_bytes + pack_bytes
+    for name in ["MANIFEST.a", "MANIFEST.b"] {
+        if let Ok(info) = host.stat(d, name) {
+            total_bytes += info.size
+        }
+    }
+    Ok((journal_count, journal_bytes, pack_count, pack_bytes, total_bytes))
+}
+
+fn live_manifest_packs(
+    d: Dir,
+    id: StoreId,
+    record: manifest.PageManifest,
+) -> Result[Map[u64, ()], Error] waits {
+    let mut live: Map[u64, ()] = map.new()
+    let listed = failure_result_from_rep(manifest.validate_manifest_packs(
+        d,
+        store_key_to_rep(id),
+        "MANIFEST.a",
+        record,
+    ))?
+    for seq in listed {
+        map.insert(mut live, seq, ())
+    }
+    if let Some(index) = record.checkpoint {
+        map.insert(mut live, index.pack, ())
+    }
+    Ok(take live)
+}
+
+// Reproduces the 5530 multi-checkpoint Directory workload without manual
+// `tend()`: backpressure cuts (`relieve_journal`) must unlink superseded
+// journal segments, superseded class-2 list/index packs, and emptied data/blob
+// packs instead of accumulating every written file on disk until reopen.
+@test
+fn directory_backpressure_retires_superseded_files(
+    d: Dir,
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+) -> Result[(), Error] waits {
+    let dir = disk_test_directory(d)
+    let mut options = csim_publication_options()
+    options.pack_bytes = 16384
+    options.checkpoint_bytes = 16384
+    options.journal_limit = options.checkpoint_bytes + 16777296
+    options.resident_limit = 16777216
+    let mut db = open_funded(tasks, dir, c, r, options)?
+    let _ = law_pair(
+        mut db,
+        "log",
+        std.codec.key_u64(),
+        std.codec.of_bytes(),
+        "hot",
+        std.codec.key_u64(),
+        std.codec.of_bytes(),
+    )?
+    let log_tbl = table(mut db, "log", std.codec.key_u64(), std.codec.of_bytes())?
+    let hot_tbl = table(mut db, "hot", std.codec.key_u64(), std.codec.of_bytes())?
+
+    // Phase 1: write across multiple backpressure cuts with both inline rows,
+    // blobs (>1024 B), hot overwrites, and periodic compaction deletes.
+    let mut kept_floor = 0u64
+    let mut next_key = 0u64
+    for round in 0u64 .. 80 {
+        let written = run(
+            mut db,
+            None,
+            (copy_env(log_tbl), copy_env(hot_tbl), round, next_key, kept_floor),
+            fn(mut tx, env) -> Result[(), Error] {
+                let r_idx = env.2
+                let k0 = env.3
+                let floor = env.4
+                put(mut tx, env.0, k0, write_amp_payload(k0, 320))?
+                put(mut tx, env.0, k0 + 1, write_amp_payload(k0 + 1, 1280))?
+                put(mut tx, env.1, 0, write_amp_payload(r_idx + 1, 256))?
+                put(mut tx, env.1, 1, write_amp_payload(r_idx + 100, 1152))?
+                // Compact older log entries every 10 rounds so earlier packs become sparse.
+                if r_idx >= 10 && r_idx % 10 == 0 {
+                    for dead in floor .. floor + 16 {
+                        let _ = delete(mut tx, env.0, dead)?
+                    }
+                }
+                Ok(())
+            },
+        )?
+        let Committed(done) = written else {
+            fail("write-amp fixture refused its commit")
+        }
+        durable(mut db, done.ticket)?
+        next_key += 2
+        if round >= 10 && round % 10 == 0 {
+            kept_floor += 16
+        }
+    }
+
+    // Must have crossed several backpressure cuts without calling `tend()`.
+    if db.accounting.checkpointed < 6 {
+        fail("expected at least 6 backpressure cuts, saw generation \(db.accounting.checkpointed)")
+    }
+    let queued_before_close = removals_owed(db)
+    let last_seg = file_seq(db)
+    close(take db)?
+
+    let (id, record) = read_page_manifest_file(dir)?
+    let live_packs = live_manifest_packs(dir, id, record)?
+    let (
+        journal_count,
+        journal_bytes,
+        pack_count,
+        pack_bytes,
+        total_bytes,
+    ) = dir_file_inventory(dir, record.next_pack, last_seg)?
+
+    if queued_before_close != 0 {
+        fail(
+            "backpressure left \(queued_before_close) retired files queued: journals=\(journal_count) (\(journal_bytes) B), packs=\(pack_count) (live=\(map.len(live_packs)), \(pack_bytes) B), total=\(total_bytes) B",
+        )
+    }
+
+    // Only the active live journal segment (`first_live`) may remain on disk.
+    if journal_count != 1 {
+        fail(
+            "leaked retired journal segments on disk: count=\(journal_count), bytes=\(journal_bytes), first_live=\(record.first_live)",
+        )
+    }
+    for old_seg in 1u64 .. record.first_live {
+        let seg_path = failure_result_from_rep(manifest.journal_path(old_seg, ""))?
+        if let Ok(_) = host.stat(dir, seg_path) {
+            fail("retired journal segment \(seg_path) still on disk after backpressure cuts")
+        }
+        let end_path = failure_result_from_rep(manifest.journal_path(old_seg, ".end"))?
+        if let Ok(_) = host.stat(dir, end_path) {
+            fail("retired journal end file \(end_path) still on disk after backpressure cuts")
+        }
+    }
+
+    // Every pack file on disk must belong to the live MANIFEST inventory or checkpoint index.
+    if pack_count != map.len(live_packs) {
+        fail(
+            "leaked retired packs on disk: on_disk=\(pack_count), live=\(map.len(live_packs)), pack_bytes=\(pack_bytes), total=\(total_bytes)",
+        )
+    }
+    if total_bytes > 200000 {
+        fail(
+            "closed directory size still bloated after retirement: total=\(total_bytes) B (journals=\(journal_bytes) B, packs=\(pack_bytes) B)",
+        )
+    }
+    for seq in 1u64 .. record.next_pack {
+        if !map.contains(live_packs, seq) {
+            let path = failure_result_from_rep(manifest.paged_pack_path(seq))?
+            if let Ok(_) = host.stat(dir, path) {
+                fail("retired pack \(path) still on disk after backpressure cuts")
+            }
+        }
+    }
+
+    // Reopen and scrub must both succeed and preserve exact live & deleted state.
+    scrub_directory(dir, c)?
+    options.create = false
+    let reopened = open_funded(tasks, dir, c, r, options)?
+    let rd = reader(reopened)?
+    let snap = snapshot(reopened)
+    for k in 0u64 .. kept_floor {
+        if get(rd, snap, log_tbl, k)? != None {
+            fail("compacted key \(k) resurrected after reopen")
+        }
+    }
+    for k in kept_floor .. next_key {
+        let want = write_amp_payload(
+            k,
+            if k % 2 == 0 {
+                320
+            } else {
+                1280
+            },
+        )
+        if get(rd, snap, log_tbl, k)? != Some(want) {
+            fail("live key \(k) corrupted after reopen")
+        }
+    }
+    if get(rd, snap, hot_tbl, 0)? != Some(write_amp_payload(80, 256))
+        || get(rd, snap, hot_tbl, 1)? != Some(write_amp_payload(179, 1152)) {
+        fail("hot rows corrupted after reopen")
+    }
+    close(take reopened)
+}
+
+// Verify checkpoint index encoding uses compact fanout (8 leaf / 16 branch)
+// rather than tiny 4/8 test fanouts, cutting branch overhead by >2x while
+// preserving AP21 cold-open read scaling and authenticated lookup across 1,025 frames.
+@test
+fn directory_checkpoint_index_uses_full_fanout(d: Dir) -> Result[(), Error] waits {
+    let dir = disk_test_directory(d)
+    let mut frames: List[manifest.CheckpointRecord] = list.new()
+    let mut index: Bytes = list.new()
+    let mut wire: Bytes = list.new()
+    list.fill(mut wire, 72, 0u8)
+    for i in 0u64 .. 1025 {
+        let start = list.len(wire)
+        list.fill(mut wire, 16, 0u8)
+        list.put_word_le(mut wire, i)
+        let digest = std.sha256.hash(list.slice(wire, start, list.len(wire)))
+        let place = page_layout.LocatedFrame(
+            stamp: 1 + i,
+            pack: 1,
+            offset: start,
+            logical: 8,
+            wire: 8,
+            checksum: i,
+        )
+        let row = manifest.FrameLocation(
+            wire_digest: Some(digest),
+            place,
+            class: 1,
+            image: 0,
+            outgoing: list.new(),
+            incoming: list.new(),
+        )
+        let links = failure_result_from_rep(manifest.append_checkpoint_links(
+            mut index,
+            place.stamp,
+            row,
+        ))?
+        list.push(
+            mut frames,
+            manifest.CheckpointRecord(
+                frame: manifest.CheckpointFrame(place, class: 1, digest),
+                links,
+            ),
+        )
+    }
+    let tree_start = list.len(index)
+    let root = failure_result_from_rep(manifest.encode_checkpoint_index(frames, mut index))?
+    let tree_bytes = list.len(index) - tree_start
+    // With 1,025 frames * 117 B = 119,925 B of leaf payload:
+    // fanout 4/8 takes 135,561 B (+15,636 B overhead);
+    // fanout 8/16 takes 127,240 B (+7,315 B overhead, >2x less branch/node overhead
+    // while keeping single-leaf cold-open reads <= 937 B).
+    if tree_bytes > 128000 {
+        fail(
+            "checkpoint index tree bloated: \(tree_bytes) B for 1025 frames (expected <= 128000 B at fanout 8/16)",
+        )
+    }
+    failure_result_from_rep(manifest.disk_write_synced(dir, "index", index))?
+    let mut file = host.open(dir, "index", Read) ?=> Io
+    for i in [0u64, 31u64, 32u64, 512u64, 1023u64, 1024u64] {
+        let want = frames[i].frame
+        let Some(
+            found,
+        ) = failure_result_from_rep(manifest.find_checkpoint_frame(
+            mut file,
+            "index",
+            root,
+            want.place.stamp,
+        ))? else {
+            fail("full-fanout checkpoint index lost frame \(i)")
+        }
+        if found != want {
+            fail("full-fanout checkpoint index returned wrong frame for \(i)")
+        }
+    }
+    host.close(take file) ?=> Io
+    Ok(())
+}
+
+// Backpressure retirement must still honor an active scrub lease (TEND-7):
+// leased packs survive a backpressure cut and scrub cleanly, then unlink once
+// the tour finishes and a later backpressure cut publishes.
+@test
+fn directory_backpressure_honors_active_scrub_lease(
+    d: Dir,
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+) -> Result[(), Error] waits {
+    let dir = disk_test_directory(d)
+    let mut options = csim_publication_options()
+    options.pack_bytes = 8192
+    options.checkpoint_bytes = 8192
+    options.journal_limit = options.checkpoint_bytes + 16777296
+    options.resident_limit = 16777216
+    let mut db = open_funded(tasks, dir, c, r, options)?
+    let _ = law_table(mut db, "rows", std.codec.key_u64(), std.codec.of_bytes())?
+    let rows = table(mut db, "rows", std.codec.key_u64(), std.codec.of_bytes())?
+    for i in 0u64 .. 32 {
+        let written = run(
+            mut db,
+            None,
+            (copy_env(rows), i),
+            fn(mut tx, env) -> Result[(), Error] {
+                put(mut tx, env.0, env.1, write_amp_payload(env.1, 320))
+            },
+        )?
+        let Committed(done) = written else {
+            fail("lease fixture refused initial write")
+        }
+        durable(mut db, done.ticket)?
+    }
+    let _ = checkpoint(mut db)?
+    let mut tour = begin_scrub(mut db)?
+    let leased: List[u64] = clone(tour.lease.packs)
+    if list.len(leased) == 0 {
+        fail("expected active scrub tour to lease packs")
+    }
+    let gen_before = db.accounting.checkpointed
+    // Overwrite every row enough times to trigger a backpressure cut while the lease is held.
+    for round in 1u64 .. 3 {
+        for i in 0u64 .. 32 {
+            let written = run(
+                mut db,
+                None,
+                (copy_env(rows), i, round),
+                fn(mut tx, env) -> Result[(), Error] {
+                    put(mut tx, env.0, env.1, write_amp_payload(env.1 + env.2 * 1000, 320))
+                },
+            )?
+            let Committed(done) = written else {
+                fail("lease fixture refused overwrite")
+            }
+            durable(mut db, done.ticket)?
+        }
+    }
+    if db.accounting.checkpointed <= gen_before {
+        fail("expected backpressure cut during active scrub lease")
+    }
+    let mut faults: List[Fault] = list.new()
+    let _ = scrub_to_end(mut tour, 4096, mut faults)?
+    if list.len(faults) != 0 {
+        fail("active scrub lease saw faults after backpressure cut")
+    }
+    drop(take tour)
+    // Next backpressure cut after the lease ends must unlink the superseded leased packs.
+    let gen_after_lease = db.accounting.checkpointed
+    for round in 3u64 .. 5 {
+        for i in 0u64 .. 32 {
+            let written = run(
+                mut db,
+                None,
+                (copy_env(rows), i, round),
+                fn(mut tx, env) -> Result[(), Error] {
+                    put(mut tx, env.0, env.1, write_amp_payload(env.1 + env.2 * 1000, 320))
+                },
+            )?
+            let Committed(done) = written else {
+                fail("lease fixture refused post-lease overwrite")
+            }
+            durable(mut db, done.ticket)?
+        }
+    }
+    if db.accounting.checkpointed <= gen_after_lease {
+        fail("expected post-lease backpressure cut")
+    }
+    let mut gone = 0u64
+    for seq in leased {
+        let present = failure_result_from_rep(journal.disk_exists(
+            dir,
+            failure_result_from_rep(manifest.paged_pack_path(seq))?,
+        ))?
+        if !present {
+            gone += 1
+        }
+    }
+    if gone == 0 {
+        fail("superseded leased packs were never retired after scrub lease ended")
+    }
+    close(take db)
+}

@@ -569,7 +569,7 @@ The root is the only foreground coordinator.
 
    Memory opens never touch `frame_seq`. Their tickets use `changes`.
 6. **Handoff:** take `pending` and send it. Charge `inflight`, `uncovered` and `since_cut` only after the send succeeds (`store.hirsel:1142-1148`). A closed channel poisons the writer (Directory) or records the failure (Object).
-7. **Post-handoff:** `relieve_journal` runs (TEND-6; it is skipped on `Refused(Journal)` and on the empty-commit skip). While `uncovered` is at least the high-water mark and a cut is owed, it runs `tend` cut quanta; a refused cut (`Full(_)`, `Limit(Ids)`) ends it.
+7. **Post-handoff:** `relieve_journal` runs (TEND-6; it is skipped on `Refused(Journal)` and on the empty-commit skip). While `uncovered` is at least the high-water mark and a cut is owed, it runs `tend` cut quanta; a refused cut (`Full(_)`, `Limit(Ids)`) ends it. When backpressure drives a Directory cut to install (or finishes one with queued removals), it drains the installed removal plan via `remove_quantum` (honoring live leases).
 
 **Directory cut order:**
 1. Check health.
