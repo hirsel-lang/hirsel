@@ -13,16 +13,6 @@ fn digest_hex(digest: Inline[u8, 32]) -> String {
 }
 ```
 
-`hex.encode(mut out, b)` appends the same lowercase digits to a String and
-leaves it unchanged on a Capacity refusal. Pinned packages that predate
-templates can use this entry point.
-
-```hirsel
-fn append_hex(mut out: String, data: Bytes) {
-    std.hex.encode(mut out, data)
-}
-```
-
 `hex.encode_byte` returns the two ASCII digits of one byte without allocation.
 Pass `true` for wire formats that require upper-case digits.
 `hex.digit` returns the value 0 through 15 for one ASCII digit in either case
@@ -32,5 +22,4 @@ or 255 for any other byte.
 index order by a scoped callback. It reserves all output space before calling
 `read`, so a caller that encodes a fixed-size digest into `out` with enough spare
 capacity admits nothing. Use a `:016x` field to write a `u64` with sixteen
-lowercase digits, including leading zeros. Existing pinned packages can still
-call `hex.push_u64(mut out, n)` for that same spelling.
+lowercase digits, including leading zeros.

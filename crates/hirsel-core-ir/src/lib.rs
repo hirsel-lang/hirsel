@@ -300,7 +300,7 @@
 //! - **The private kernel `string.to_bytes`** is zero instructions, so it
 //!   requires a `String` that owns its storage or is empty (capacity not 0, or
 //!   length 0); it never turns a static carrier into an own `Bytes`. Callers meet
-//!   it by growing first (`push_char`, `push_u64` reserve), by testing the
+//!   it by growing first (`push_char`, `append_decimal` reserve), by testing the
 //!   capacity (`into_bytes` copies a static `s`), or, for an operation that only
 //!   shortens (`truncate`, `clear`), through the private `shorten(mut s, n)`: one
 //!   store of the length word, data and capacity unchanged.

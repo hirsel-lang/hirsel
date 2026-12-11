@@ -12,16 +12,6 @@ Allocation and growth use the underlying list rules. Copying is explicit through
 `string.view_utf8(b)` checks a byte span in O(len) time. It returns a borrowed
 string over the same bytes on success and `None` for invalid UTF-8.
 
-`string.push_i64(mut out, n)` appends a signed decimal integer. A Capacity
-refusal can leave the minus sign if it was appended before the magnitude.
-Pinned packages that predate templates can use this entry point.
-
-```hirsel
-fn append_signed(mut out: String, value: i64) {
-    string.push_i64(mut out, value)
-}
-```
-
 `string.find` returns the first matching byte offset at or after the given start.
 It allocates nothing and takes O(remaining bytes + pattern bytes) in the worst case.
 `string.contains` uses the same search from byte zero. An empty pattern always matches.

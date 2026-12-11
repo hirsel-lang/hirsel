@@ -344,7 +344,7 @@ Four checks, from the most independent to the least.
   `List[u64]`, are not in the byte tally. They are charged by the derived row at the call
   site, and O3c checks that charge.
 - **The instruction rule is skipped.** `S` is unbounded while any step-free cycle exists.
-  Core-source loops (`int/decimal_digits`, `string/push_u64`, the map's probe and rebuild
+  Core-source loops (`int/decimal_digits`, `string/append_decimal`, the map's probe and rebuild
   loops) are in every program, so every run reports the rule as skipped.
 - **Prepaid loops.** A step-free block cycle is prepaid when its body takes work steps outside
   the cycle, or when every direct call of the body follows a `work_steps` call in its block.
