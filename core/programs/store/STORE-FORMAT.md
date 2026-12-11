@@ -52,6 +52,8 @@ All integers are little-endian unless marked BE. "str" means a u16 length follow
 | 0x0073 | BASES | Base-index chunk, role 18 | 1 | 6,586,376 |
 | 0x0074 | RETIRED | Retirement receipt, role 19 | 1 | 6,144 minus the HEADER and frame envelope |
 | 0x0075 | BASE_SIG | Signed Place base MANIFEST (§15.3) | 1 | 1,024 |
+| 0x0076 | GENERATION_HEAD | Directory generation-head marker `GEN-<g>`, role 20 | 1 | 128 |
+| 0x0077 | SWAP_RECEIPT | Swapped generation MANIFEST, role 1 | 1 | 275,576 |
 | 0x0080 | Export stamp | EXPORT | 1 | 200 |
 | 0x0081 | Preparation metadata | PREPARED | 1 | 1,048,832 (AP1b) |
 | 0x0082 | Catalog delta | PREPARED | 1 | 2,097,480 |
@@ -148,7 +150,7 @@ Three failures stay distinct: a validation error (`Corrupt`, `Dangling` or `Unsu
 |---|---|---|---|
 | 0 | 8 | magic | `HIRSTORE`, else `Header` |
 | 8 | 4 | format u32 | the format word in §11.1 AP1 |
-| 12 | 1 | role u8 | 1 manifest, 2 journal segment (and an objects@1 entry), 3 pack, 4 end file, 7 the objects@1 `head`, 8 an objects@1 locator chunk, 18 an objects@1 base-index chunk, 19 an objects@1 retirement receipt (16 and 17 are retired and never reassigned); must match the file's or object's name |
+| 12 | 1 | role u8 | 1 manifest, 2 journal segment (and an objects@1 entry), 3 pack, 4 end file, 7 the objects@1 `head`, 8 an objects@1 locator chunk, 18 an objects@1 base-index chunk, 19 an objects@1 retirement receipt, 20 a Directory generation-head marker `GEN-<g>` (0, 16, 17 and 128–255 are reserved and never assigned); must match the file's or object's name |
 | 13 | 1 | authority u8 | 0 = log (unchanged for every existing directory store), 1 = objects, 2 = sim (§12.1), the same in every file of the store; a memory store writes no file. 3–255 are `Unsupported` |
 | 14 | 1 | class u8 | a pack's class (0–4, AP14), equal to its MANIFEST row's class, else `Header`; 0 in every other role. Above 4 is `Header`. |
 | 15 | 1 | zero | |
@@ -376,3 +378,78 @@ ATTACH (0x0100) and the host stream's own keys and frames (`reg`, `b-`, `x-`, `p
 | REG | 0x0103 | 1 | **`REG_LIMIT` = 1,048,576** | the register (below) |
 | XINDEX | 0x0104 | 1 | 16,777,216 | for each (store, epoch) with rows in `[low, covers_through]`, the batch seqs that hold its frames; then the pins in force when it was written (§12.11.8) |
 | FOOTER | 0x0105 | 1 | 32 | `body_digest [32]`, SHA-256 over HEADER through the last frame before FOOTER |
+
+<a id="format-freeze"></a>
+
+## Pre-1.0 format freeze envelope
+
+### Reserved discriminant bands
+
+Every format discriminant partitions its integer space into active values, retired values, future-protocol bands, and hard-refused reserved bands.
+
+| Discriminant | Width | Active | Retired / Reserved bands | Refusal rule |
+|---|---|---|---|---|
+| Frame `kind` | u16 | `0x0001`–`0x00FF` (Store v1), `0x0100`–`0x0105` (host stream) | `0x0000` invalid; `0x0020`, `0x0030`, `0x0050`, `0x0060`, `0x0110`, `0x0111` retired; `0x0200`–`0x7FFF` future protocol; `0x8000`–`0xFEFF` incompatible-epoch band; `0xFF00`–`0xFFFF` sentinel/private band | `0x0000` and `0xFF00`–`0xFFFF` are `Corrupt(Kind)` regardless of MUST; `0x8000`–`0xFEFF` is never skippable (`Unsupported(kind)` with MUST = 1, `Corrupt(Kind)` with MUST = 0); retired and `0x0200`–`0x7FFF` with MUST = 1 are `Unsupported(kind)` |
+| Frame `flags` | u16 | bit 0 (`MUST`), bit 1 (`Zstd1` on eligible class-3 PAGE / class-4 BLOB) | bits 2–15 (`0xFFFC`) reserved | `Corrupt(Flags)` |
+| HEADER `format` | u32 | `25` (`DISK_FORMAT`) | `0`–`24` retired; `26`–`0x7FFFFFFF` future physical formats; `0x80000000`–`0xFFFFFFFF` reserved high band | `NewStore(FormatWord(found, 25))` |
+| Logical `waist_format` | u32 | `1` (`CHANGE_WAIST_FORMAT`) | `0` invalid; `2`–`0x7FFFFFFF` future change-waist formats; `0x80000000`–`0xFFFFFFFF` reserved high band | `0` is `Corrupt(Malformed)`; any other value `≠ 1` is `Unsupported(word)` |
+| HEADER `role` | u8 | `1`–`4`, `5`–`6` (scratch), `7`–`8`, `10`–`13` (stream), `18`–`20` | `0`, `16`, `17` retired; `21`–`127` future; `128`–`255` reserved high band | `Corrupt(Header)` |
+| HEADER `authority` | u8 | `0` log, `1` objects, `2` sim | `3`–`127` future; `128`–`255` reserved high band | `Unsupported(authority)` |
+| HEADER `class` | u8 | `0`–`4` (role 3 packs only; `0` on every other role) | `5`–`127` future; `128`–`255` reserved high band | `Corrupt(Header)` |
+| Catalog & descriptor tags | u8 | `CatalogPrefix` `1`–`3`; `CatalogKind` `1`–`6`; `IndexForm` `0`–`4`; `CollectionKind` `1`–`5`; `Residency` `0`–`1`; `Compress` `0`–`1`; descriptor byte 55 = `0`; `PinOwner` `1`–`3`; branch transition `0` or `2` (`1` retired) | All other values reserved | Out-of-band tags are `Corrupt(Malformed)` (compress `> 1` is `UnsupportedPage`; retired transition `1` is `Unsupported(0x0031)`) |
+
+### Two clocks: physical format and logical change-waist
+
+`store@1` separates two format clocks:
+- **Physical format word (`DISK_FORMAT` = 25):** carried in every file HEADER (`offset 8..12`, u32 LE), `GENERATION_HEAD`, and `SWAP_RECEIPT`. A reader accepts only its compiled physical word (`25`), refusing every other value with `NewStore(FormatWord(found, 25))`.
+- **Logical change-waist word (`CHANGE_WAIST_FORMAT` = 1):** carried independently in `GENERATION_HEAD` (`0x0076`) and `SWAP_RECEIPT` (`0x0077`). It versions the logical export/rebuild waist: `changes_page` record grammar, canonical key bytes, and `std.codec` value schemas. A generation rebuild preserves logical state across physical format generations without conflating physical pack/index layout with the logical waist contract.
+
+### Zero custom collations and zero extension types in `store@1`
+
+`store@1` admits zero custom collations and zero extension types:
+- All tree keys compare strictly by raw unsigned byte order over `std.codec.Key[K]` encodings; no locale, collation ID, or comparator hook exists in the catalog, page headers, or frame envelopes.
+- The catalog and collection-map descriptor tags (`CatalogPrefix` `1`–`3`, `CatalogKind` `1`–`6`, `IndexForm` `0`–`4`, `CollectionKind` `1`–`5`, `Residency` `0`–`1`, `Compress` `0`–`1`, descriptor byte 55 = `0`) form closed sets with no extension-type escape tag.
+
+### Generation-head (`0x0076`) and swap-receipt (`0x0077`) envelope
+
+A generation-managed Directory root holds immutable generation subdirectories `gen-<g>/` (`g ≥ 1`) and canonical Pebble marker files `GEN-<g>` (`role = 20`, `seq = g`, `HEADER` 72 B followed by one `0x0076` frame with `flags = 1`, total file 216 B). Publication writes `GEN-<g>.tmp`, syncs and closes it, atomically renames it to `GEN-<g>`, and syncs the root directory. Open scans canonical `GEN-<g>` entries (ignoring `GEN-*.tmp` crash leftovers) and selects the highest valid `generation`.
+
+**`GENERATION_HEAD` (`0x0076`, 128 B fixed payload, MUST = 1):**
+
+| Off | Size | Field | Rule |
+|---|---|---|---|
+| 0 | 8 | `generation` u64 | Equals HEADER `seq`, `≥ 1` |
+| 8 | 8 | `prior_generation` u64 | `0` at generation 1; `1 ≤ prior_generation < generation` for `generation ≥ 2` |
+| 16 | 4 | `format_word` u32 | Equals `DISK_FORMAT` (25), else `NewStore(FormatWord)` |
+| 20 | 4 | `waist_format` u32 | Equals `CHANGE_WAIST_FORMAT` (1); `0` is `Corrupt(Malformed)`, any other value is `Unsupported` |
+| 24 | 8 | `fence_epoch` u64 | Monotonic swap/writer fence epoch, `≥ 1` |
+| 32 | 8 | `genesis_cut` u64 | Target generation's anchor MANIFEST cut, `≥ 1` |
+| 40 | 8 | `main_version` u64 | Logical `main` head version at publication/swap |
+| 48 | 4 | `branch_count` u32 | Live branches crossing into this generation, `≥ 1` |
+| 52 | 4 | `retired_pin_count` u32 | Historical pins retired at this swap (`0` at generation 1) |
+| 56 | 32 | `logical_digest` [32] | SHA-256 over the canonical logical waist state across `main`, all live branch heads, and all reserved `hirsel.*` collections |
+| 88 | 32 | `receipt_digest` [32] | SHA-256 of the target generation's `SWAP_RECEIPT` payload (all zero when `prior_generation == 0`; non-zero for every swap) |
+| 120 | 8 | `reserved` u64 | Must be `0`, else `Corrupt(Malformed)` |
+
+**`SWAP_RECEIPT` (`0x0077`, optional MUST = 1 frame in MANIFEST after `HORIZON` and before `BASE_SIG`, 120–275,576 B):**
+
+| Off | Size | Field | Rule |
+|---|---|---|---|
+| 0 | 8 | `source_generation` u64 | `≥ 1` |
+| 8 | 8 | `target_generation` u64 | `> source_generation` |
+| 16 | 4 | `source_format` u32 | `≥ 1` |
+| 20 | 4 | `target_format` u32 | Equals `DISK_FORMAT` (25), else `NewStore(FormatWord)` |
+| 24 | 4 | `waist_format` u32 | Equals `CHANGE_WAIST_FORMAT` (1); `0` is `Corrupt(Malformed)`, any other value is `Unsupported` |
+| 28 | 4 | `branches_crossed` u32 | `≥ 1` |
+| 32 | 8 | `fence_epoch` u64 | Equals `GENERATION_HEAD.fence_epoch`, `≥ 1` |
+| 40 | 8 | `source_main_version` u64 | Logical `main` head version in source generation |
+| 48 | 8 | `target_main_version` u64 | Equals `source_main_version` |
+| 56 | 32 | `logical_digest` [32] | SHA-256 over canonical logical waist state verified equal between source and target |
+| 88 | 8 | `logical_rows` u64 | Exact logical row count across all crossed heads |
+| 96 | 8 | `reserved_collections_crossed` u64 | Count of reserved `hirsel.*` collections preserved across the swap |
+| 104 | 8 | `reserved` u64 | Must be `0` |
+| 112 | 4 | `retired_pin_count` u32 | `0`–`1,024` |
+| 116 | 4 | `reserved2` u32 | Must be `0` |
+| 120 | var | `retired_pins` | `retired_pin_count` records in strict `(name, owner)` pin order: `owner u8` (`1`–`3`), `name_len u8`, `name` UTF-8, `branch u32`, `version u64` |
+
+A fenced generation swap (`store rebuild`) runs under the root `LOCK`, refuses any stale `(expected_generation, expected_fence)` with `Fenced(active.fence_epoch)` before mutating disk, rebuilds fresh packs, checkpoint index, journal segment, and `MANIFEST` in `gen-<g+1>/` carrying `main`, every live branch head, and every reserved `hirsel.*` collection while retiring all historical pins and prior `CutId`s into `SWAP_RECEIPT`, verifies the rebuilt generation through a full AP1 + AP21 open and exact logical-waist equality, re-checks the fence, and publishes `GEN-<g+1>` atomically. Subsequent cuts in the new generation preserve `SWAP_RECEIPT`.

@@ -1,0 +1,504 @@
+// Pre-1.0 Track 4 generation-head (0x0076, role 20) and swap-receipt (0x0077, role 1)
+// envelope codecs and atomic Directory Pebble marker protocol (STORE-FORMAT §2.7, §6; STORE-SPEC §11.1).
+
+pub type RetiredPinRef: shareable + send {
+    owner: pages.PinOwner,
+    name: String,
+    branch: u32,
+    version: u64
+}
+
+pub type SwapReceipt: shareable + send {
+    source_generation: u64,
+    target_generation: u64,
+    source_format: u32,
+    target_format: u32,
+    waist_format: u32,
+    branches_crossed: u32,
+    fence_epoch: u64,
+    source_main_version: u64,
+    target_main_version: u64,
+    logical_digest: Inline[u8, 32],
+    logical_rows: u64,
+    reserved_collections_crossed: u64,
+    retired_pins: List[RetiredPinRef]
+}
+
+pub type GenerationHead: shareable + send {
+    store: types.StoreKey,
+    generation: u64,
+    prior_generation: u64,
+    format_word: u32,
+    waist_format: u32,
+    fence_epoch: u64,
+    genesis_cut: u64,
+    main_version: u64,
+    branch_count: u32,
+    retired_pin_count: u32,
+    logical_digest: Inline[u8, 32],
+    receipt_digest: Inline[u8, 32]
+}
+
+pub fn swap_receipt_payload_size(receipt: SwapReceipt) -> u64 {
+    let mut size = format.SWAP_RECEIPT_FIXED_BYTES
+    for pin in receipt.retired_pins {
+        size = int.saturating_add(size, 14 + string.byte_len(pin.name))
+    }
+    size
+}
+
+pub fn swap_receipt_bytes(receipt: Option[SwapReceipt]) -> u64 {
+    match receipt {
+        Some(r) => 16 + swap_receipt_payload_size(r),
+        None => 0u64,
+    }
+}
+
+pub fn swap_receipt_payload(receipt: SwapReceipt) -> Result[Bytes, types.Failure] {
+    if receipt.source_generation == 0
+        || receipt.target_generation <= receipt.source_generation
+        || receipt.source_format == 0
+        || int.widen(receipt.target_format) != format.DISK_FORMAT
+        || int.widen(receipt.waist_format) != format.CHANGE_WAIST_FORMAT
+        || receipt.branches_crossed == 0
+        || receipt.fence_epoch == 0
+        || receipt.source_main_version != receipt.target_main_version
+        || list.len(receipt.retired_pins) > format.SWAP_RECEIPT_MAX_RETIRED_PINS {
+        return Error(format.disk_fault("MANIFEST", 72, Malformed))
+    }
+    let size = swap_receipt_payload_size(receipt)
+    if size > format.SWAP_RECEIPT_PAYLOAD_LIMIT {
+        return Error(Limit(Manifest))
+    }
+    let mut body: Bytes = list.new()
+    types.capacity(list.try_reserve(mut body, size))?
+    list.put_word_le(mut body, receipt.source_generation)
+    list.put_word_le(mut body, receipt.target_generation)
+    list.put_word_le(mut body, receipt.source_format)
+    list.put_word_le(mut body, receipt.target_format)
+    list.put_word_le(mut body, receipt.waist_format)
+    list.put_word_le(mut body, receipt.branches_crossed)
+    list.put_word_le(mut body, receipt.fence_epoch)
+    list.put_word_le(mut body, receipt.source_main_version)
+    list.put_word_le(mut body, receipt.target_main_version)
+    for i in 0u64 .. 32 {
+        list.push(mut body, receipt.logical_digest[i])
+    }
+    list.put_word_le(mut body, receipt.logical_rows)
+    list.put_word_le(mut body, receipt.reserved_collections_crossed)
+    list.put_word_le(mut body, 0u64)
+    let count: u32 = int.narrow(list.len(receipt.retired_pins))
+    list.put_word_le(mut body, count)
+    list.put_word_le(mut body, 0u32)
+    for i in 0 .. list.len(receipt.retired_pins) {
+        let pin = view receipt.retired_pins[i]
+        let name_len = string.byte_len(pin.name)
+        if name_len > 255 {
+            return Error(Limit(Name))
+        }
+        if i != 0
+            && pin_order(
+                receipt.retired_pins[i - 1].name,
+                receipt.retired_pins[i - 1].owner,
+                pin.name,
+                pin.owner,
+            )
+                != Less {
+            return Error(format.disk_fault("MANIFEST", 72, Order))
+        }
+        let owner_byte: u8 = int.truncate(pin_owner_tag(pin.owner))
+        let len_byte: u8 = int.truncate(name_len)
+        list.push(mut body, owner_byte)
+        list.push(mut body, len_byte)
+        list.append(mut body, string.as_bytes(pin.name))
+        list.put_word_le(mut body, pin.branch)
+        list.put_word_le(mut body, pin.version)
+    }
+    Ok(take body)
+}
+
+pub fn swap_receipt_digest(receipt: SwapReceipt) -> Result[Inline[u8, 32], types.Failure] {
+    let body = swap_receipt_payload(receipt)?
+    Ok(std.sha256.hash(body))
+}
+
+pub fn append_swap_receipt(
+    mut raw: Bytes,
+    ctx: format.DiskContext,
+    receipt: Option[SwapReceipt],
+) -> Result[(), types.Failure] {
+    let Some(r) = receipt else {
+        return Ok(())
+    }
+    let body = swap_receipt_payload(r)?
+    let frame = types
+        .capacity(format.disk_seal(ctx, list.len(raw), format.SWAP_RECEIPT_KIND, 1, body))?
+    types.capacity(list.try_reserve(mut raw, list.len(frame)))?
+    list.append(mut raw, frame)
+    Ok(())
+}
+
+pub fn decode_swap_receipt(
+    file: String,
+    at: u64,
+    payload: Bytes,
+) -> Result[SwapReceipt, types.Failure] {
+    let total = list.len(payload)
+    if total < format.SWAP_RECEIPT_FIXED_BYTES || total > format.SWAP_RECEIPT_PAYLOAD_LIMIT {
+        return Error(format.disk_fault(file, at, Malformed))
+    }
+    let mut cursor = 0u64
+    let source_generation = format.disk_number(file, payload, mut cursor, 8)?
+    let target_generation = format.disk_number(file, payload, mut cursor, 8)?
+    let source_format_u64 = format.disk_number(file, payload, mut cursor, 4)?
+    let target_format_u64 = format.disk_number(file, payload, mut cursor, 4)?
+    let waist_format_u64 = format.disk_number(file, payload, mut cursor, 4)?
+    let branches_crossed_u64 = format.disk_number(file, payload, mut cursor, 4)?
+    let fence_epoch = format.disk_number(file, payload, mut cursor, 8)?
+    let source_main_version = format.disk_number(file, payload, mut cursor, 8)?
+    let target_main_version = format.disk_number(file, payload, mut cursor, 8)?
+    if target_format_u64 != format.DISK_FORMAT {
+        return Error(NewStore(FormatWord(target_format_u64, format.DISK_FORMAT)))
+    }
+    format.check_waist_format(file, at, waist_format_u64)?
+    let mut logical_digest: Inline[u8, 32] = [0; 32]
+    for i in 0u64 .. 32 {
+        logical_digest[i] = payload[cursor + i]
+    }
+    cursor += 32
+    let logical_rows = format.disk_number(file, payload, mut cursor, 8)?
+    let reserved_collections_crossed = format.disk_number(file, payload, mut cursor, 8)?
+    let reserved = format.disk_number(file, payload, mut cursor, 8)?
+    let retired_count = format.disk_number(file, payload, mut cursor, 4)?
+    let reserved2 = format.disk_number(file, payload, mut cursor, 4)?
+    if source_generation == 0
+        || target_generation <= source_generation
+        || source_format_u64 == 0
+        || branches_crossed_u64 == 0
+        || fence_epoch == 0
+        || source_main_version != target_main_version
+        || reserved != 0
+        || reserved2 != 0
+        || retired_count > format.SWAP_RECEIPT_MAX_RETIRED_PINS {
+        return Error(format.disk_fault(file, at, Malformed))
+    }
+    let mut retired_pins: List[RetiredPinRef] = list.new()
+    types.capacity(list.try_reserve(mut retired_pins, retired_count))?
+    for i in 0 .. retired_count {
+        let owner: pages.PinOwner = match format.disk_number(file, payload, mut cursor, 1)? {
+            1 => ApplicationPin,
+            2 => ProjectorPin,
+            3 => ImportPin,
+            _ => return Error(format.disk_fault(file, at, Malformed)),
+        }
+        let name_len = format.disk_number(file, payload, mut cursor, 1)?
+        let name = format.disk_name_bytes(file, payload, mut cursor, name_len)?
+        if i != 0
+            && pin_order(retired_pins[i - 1].name, retired_pins[i - 1].owner, name, owner) != Less {
+            return Error(format.disk_fault(file, at, Order))
+        }
+        let branch: u32 = int.truncate(format.disk_number(file, payload, mut cursor, 4)?)
+        let version = format.disk_number(file, payload, mut cursor, 8)?
+        list.push(mut retired_pins, RetiredPinRef(owner, name: take name, branch, version))
+    }
+    if cursor != total {
+        return Error(format.disk_fault(file, at, Malformed))
+    }
+    Ok(SwapReceipt(
+        source_generation,
+        target_generation,
+        source_format: int.truncate(source_format_u64),
+        target_format: int.truncate(target_format_u64),
+        waist_format: int.truncate(waist_format_u64),
+        branches_crossed: int.truncate(branches_crossed_u64),
+        fence_epoch,
+        source_main_version,
+        target_main_version,
+        logical_digest,
+        logical_rows,
+        reserved_collections_crossed,
+        retired_pins: take retired_pins,
+    ))
+}
+
+pub fn generation_head_name(generation: u64) -> Result[String, types.Failure] {
+    disk_allocation(
+        scoped fn() -> Result[String, types.Failure] {
+            types.capacity(disk_path("GEN-", generation, ""))
+        },
+    )
+}
+
+pub fn generation_dir_name(generation: u64) -> Result[String, types.Failure] {
+    disk_allocation(
+        scoped fn() -> Result[String, types.Failure] {
+            types.capacity(disk_path("gen-", generation, ""))
+        },
+    )
+}
+
+pub fn parse_generation_head_name(buf: Bytes, from: u64, to: u64) -> Option[u64] noalloc {
+    if to <= from + 4 {
+        return None
+    }
+    if buf[from] != 71u8
+        || buf[from + 1] != 69u8
+        || buf[from + 2] != 78u8
+        || buf[from + 3] != 45u8 {
+        return None
+    }
+    // Reject leading zero (`GEN-0`, `GEN-01`).
+    if buf[from + 4] < 49u8 || buf[from + 4] > 57u8 {
+        return None
+    }
+    let mut value = 0u64
+    for i in from + 4 .. to {
+        let ch = buf[i]
+        if ch < 48u8 || ch > 57u8 {
+            return None
+        }
+        let digit: u64 = int.widen(ch - 48u8)
+        let Some(mul) = int.checked_mul(value, 10u64) else {
+            return None
+        }
+        let Some(next) = int.checked_add(mul, digit) else {
+            return None
+        }
+        value = next
+    }
+    Some(value)
+}
+
+pub fn encode_generation_head(head: GenerationHead) -> Result[Bytes, types.Failure] {
+    if head.generation == 0
+        || int.widen(head.format_word) != format.DISK_FORMAT
+        || int.widen(head.waist_format) != format.CHANGE_WAIST_FORMAT
+        || head.fence_epoch == 0
+        || head.genesis_cut == 0
+        || head.branch_count == 0 {
+        return Error(format.disk_fault("GEN", 72, Malformed))
+    }
+    if head.generation == 1 {
+        if head.prior_generation != 0
+            || head.retired_pin_count != 0
+            || head.receipt_digest != [0u8; 32] {
+            return Error(format.disk_fault("GEN", 72, Malformed))
+        }
+    } else if head.prior_generation == 0
+        || head.prior_generation >= head.generation
+        || head.receipt_digest == [0u8; 32] {
+        return Error(format.disk_fault("GEN", 72, Malformed))
+    }
+    let ctx = format.DiskContext(
+        store: head.store,
+        role: format.ROLE_GENERATION_HEAD,
+        seq: head.generation,
+    )
+    let header = types.capacity(format.disk_header_bytes(ctx, 0, 0, 0))?
+    let mut payload: Bytes = list.new()
+    types.capacity(list.try_reserve(mut payload, format.GENERATION_HEAD_PAYLOAD_BYTES))?
+    list.put_word_le(mut payload, head.generation)
+    list.put_word_le(mut payload, head.prior_generation)
+    list.put_word_le(mut payload, head.format_word)
+    list.put_word_le(mut payload, head.waist_format)
+    list.put_word_le(mut payload, head.fence_epoch)
+    list.put_word_le(mut payload, head.genesis_cut)
+    list.put_word_le(mut payload, head.main_version)
+    list.put_word_le(mut payload, head.branch_count)
+    list.put_word_le(mut payload, head.retired_pin_count)
+    for i in 0u64 .. 32 {
+        list.push(mut payload, head.logical_digest[i])
+    }
+    for i in 0u64 .. 32 {
+        list.push(mut payload, head.receipt_digest[i])
+    }
+    list.put_word_le(mut payload, 0u64)
+    let frame = types.capacity(format.disk_seal(ctx, 72, format.GENERATION_HEAD_KIND, 1, payload))?
+    let mut out: Bytes = list.new()
+    types.capacity(list.try_reserve(mut out, format.GENERATION_HEAD_FILE_BYTES))?
+    list.append(mut out, header)
+    list.append(mut out, frame)
+    Ok(take out)
+}
+
+pub fn decode_generation_head(
+    file: String,
+    raw: Bytes,
+    expected_generation: Option[u64],
+    expected_store: Option[types.StoreKey],
+) -> Result[GenerationHead, types.Failure] {
+    let header = disk_read_header(
+        file,
+        raw,
+        format.ROLE_GENERATION_HEAD,
+        expected_generation,
+        expected_store,
+    )?
+    let frame = disk_read_frame(file, header.context, raw, 72, 0)?
+    if frame.kind != format.GENERATION_HEAD_KIND {
+        return Error(format.disk_fault(file, 72, Kind(int.widen(frame.kind))))
+    }
+    if frame.flags != 1 {
+        return Error(format.disk_fault(file, 72, Flags))
+    }
+    let payload = list.slice(raw, frame.payload, frame.end)
+    if frame.end != list.len(raw) || list.len(payload) != format.GENERATION_HEAD_PAYLOAD_BYTES {
+        return Error(format.disk_fault(file, 72, Malformed))
+    }
+    let mut cursor = 0u64
+    let generation = format.disk_number(file, payload, mut cursor, 8)?
+    let prior_generation = format.disk_number(file, payload, mut cursor, 8)?
+    let format_word_u64 = format.disk_number(file, payload, mut cursor, 4)?
+    let waist_format_u64 = format.disk_number(file, payload, mut cursor, 4)?
+    let fence_epoch = format.disk_number(file, payload, mut cursor, 8)?
+    let genesis_cut = format.disk_number(file, payload, mut cursor, 8)?
+    let main_version = format.disk_number(file, payload, mut cursor, 8)?
+    let branch_count_u64 = format.disk_number(file, payload, mut cursor, 4)?
+    let retired_pin_count_u64 = format.disk_number(file, payload, mut cursor, 4)?
+    if generation == 0 || generation != header.context.seq {
+        return Error(format.disk_fault(file, 72, Header))
+    }
+    if format_word_u64 != format.DISK_FORMAT {
+        return Error(NewStore(FormatWord(format_word_u64, format.DISK_FORMAT)))
+    }
+    format.check_waist_format(file, 72, waist_format_u64)?
+    let mut logical_digest: Inline[u8, 32] = [0; 32]
+    for i in 0u64 .. 32 {
+        logical_digest[i] = payload[cursor + i]
+    }
+    cursor += 32
+    let mut receipt_digest: Inline[u8, 32] = [0; 32]
+    for i in 0u64 .. 32 {
+        receipt_digest[i] = payload[cursor + i]
+    }
+    cursor += 32
+    let reserved = format.disk_number(file, payload, mut cursor, 8)?
+    if fence_epoch == 0 || genesis_cut == 0 || branch_count_u64 == 0 || reserved != 0 {
+        return Error(format.disk_fault(file, 72, Malformed))
+    }
+    if generation == 1 {
+        if prior_generation != 0 || retired_pin_count_u64 != 0 || receipt_digest != [0u8; 32] {
+            return Error(format.disk_fault(file, 72, Malformed))
+        }
+    } else if prior_generation == 0
+        || prior_generation >= generation
+        || receipt_digest == [0u8; 32] {
+        return Error(format.disk_fault(file, 72, Malformed))
+    }
+    Ok(GenerationHead(
+        store: header.context.store,
+        generation,
+        prior_generation,
+        format_word: int.truncate(format_word_u64),
+        waist_format: int.truncate(waist_format_u64),
+        fence_epoch,
+        genesis_cut,
+        main_version,
+        branch_count: int.truncate(branch_count_u64),
+        retired_pin_count: int.truncate(retired_pin_count_u64),
+        logical_digest,
+        receipt_digest,
+    ))
+}
+
+// Atomic Pebble marker publication: write GEN-<g>.tmp, sync, close, rename to GEN-<g>, sync_dir.
+pub fn publish_generation_head(root: Dir, head: GenerationHead) -> Result[(), types.Failure] waits {
+    let raw = disk_allocation(
+        scoped fn() -> Result[Bytes, types.Failure] {
+            encode_generation_head(head)
+        },
+    )?
+    let final_name = generation_head_name(head.generation)?
+    let tmp_name = disk_allocation(
+        scoped fn() -> Result[String, types.Failure] {
+            types.capacity(disk_path("GEN-", head.generation, ".tmp"))
+        },
+    )?
+    disk_write_synced(root, tmp_name, raw)?
+    disk_io(host.rename(root, tmp_name, final_name))?
+    disk_io(host.sync_dir(root))
+}
+
+// Selects the highest valid canonical GEN-<g> marker in `root`, ignoring GEN-*.tmp crash leftovers.
+pub fn select_generation_head(
+    root: Dir,
+    expected_store: Option[types.StoreKey],
+) -> Result[GenerationHead, types.Failure] waits {
+    let mut gens: List[u64] = disk_allocation(
+        fn() -> Result[List[u64], types.Failure] {
+            Ok(list.with_capacity(8))
+        },
+    )?
+    let mut buf: Bytes = disk_allocation(
+        fn() -> Result[Bytes, types.Failure] {
+            Ok(list.with_capacity(host.ENTRY_RECORD_BYTES))
+        },
+    )?
+    let mut listing = disk_io(host.entries(root, None))?
+    // Unbounded: directory entry batches until the host reports none.
+    loop forever {
+        list.clear(mut buf)
+        let read_entries = disk_io(host.next_entries(mut listing, mut buf))?
+        if read_entries == 0 {
+            break
+        }
+        let mut offset = 0u64
+        while offset < list.len(buf) limit list.len(buf) {
+            let kind = buf[offset]
+            let size: u16 = list.word_le(buf, offset + 1)
+            let from = offset + 3
+            offset = from + int.widen(size)
+            if kind == 1u8 || kind == 2u8 {
+                continue
+            }
+            if let Some(g) = parse_generation_head_name(buf, from, offset) {
+                types.capacity(list.try_reserve(mut gens, 1))?
+                list.push(mut gens, g)
+            }
+        }
+    }
+    drop(take listing)
+    if list.len(gens) == 0 {
+        return Error(Io(NotFound))
+    }
+    list.sort_ordered(mut gens)
+    let mut best: Option[GenerationHead] = None
+    let mut first_corrupt: Option[types.Failure] = None
+    for g in gens {
+        let name = generation_head_name(g)?
+        let raw = match disk_read_file(root, name, format.GENERATION_HEAD_FILE_BYTES) {
+            Ok(take bytes_read) => take bytes_read,
+            Error(Io(NotFound)) => continue,
+            Error(Corrupt(take fault)) => {
+                if let None = first_corrupt {
+                    first_corrupt = Some(Corrupt(take fault))
+                }
+                continue
+            },
+            Error(take hard) => return Error(take hard),
+        }
+        let parsed = disk_allocation(
+            scoped fn() -> Result[GenerationHead, types.Failure] {
+                decode_generation_head(name, raw, Some(g), expected_store)
+            },
+        )
+        match take parsed {
+            Ok(head) => {
+                best = Some(head)
+            },
+            Error(Corrupt(take fault)) => {
+                if let None = first_corrupt {
+                    first_corrupt = Some(Corrupt(take fault))
+                }
+            },
+            Error(take hard) => return Error(take hard),
+        }
+    }
+    match best {
+        Some(head) => Ok(head),
+        None => match take first_corrupt {
+            Some(take err) => Error(take err),
+            None => Error(Io(NotFound)),
+        },
+    }
+}

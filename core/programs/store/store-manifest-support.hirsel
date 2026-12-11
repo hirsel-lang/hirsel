@@ -584,6 +584,8 @@ pub fn disk_kind_limit(kind: u16) -> Option[u64] noalloc {
         0x0072 => Some(HORIZON_PAYLOAD_LIMIT),
         0x0073 => Some(BASES_PAYLOAD_LIMIT),
         0x0074 => Some(RETIRED_PAYLOAD_LIMIT),
+        0x0076 => Some(format.GENERATION_HEAD_PAYLOAD_BYTES),
+        0x0077 => Some(format.SWAP_RECEIPT_PAYLOAD_LIMIT),
         0x0080 => Some(200),
         0x0081 => Some(1048832),
         0x0082 => Some(2097480),
@@ -623,12 +625,17 @@ fn decode_frame_head(raw: Bytes, class: u8) -> Result[format.DiskFrameHead, type
     let kind: u16 = list.word_le(raw, 0)
     let flags: u16 = list.word_le(raw, 2)
     let size = format.read_le(raw, 4, 4)
-    if kind == 0 {
-        return Error(Kind(0))
+    if kind == 0 || format.kind_in_reserved_sentinel_band(kind) {
+        return Error(Kind(int.widen(kind)))
+    }
+    // Incompatible-epoch kinds (0x8000..=0xFEFF) are never skippable.
+    if format.kind_in_reserved_epoch_band(kind) && (flags & 1 == 0) {
+        return Error(Kind(int.widen(kind)))
     }
     // Bit 0 is MUST and bit 1 Zstd1, which only a class-3 PAGE or class-4
     // BLOB may carry, and only beside MUST (STORE-FORMAT §5.1).
-    if flags & 65532 != 0 || (flags & 2 != 0 && (flags & 1 == 0 || !zstd1_eligible(kind, class))) {
+    if flags & format.FLAGS_RESERVED_MASK != 0
+        || (flags & 2 != 0 && (flags & 1 == 0 || !zstd1_eligible(kind, class))) {
         return Error(Flags)
     }
     match disk_kind_limit(kind) {
@@ -650,9 +657,28 @@ pub fn disk_check_frame_kind(
     at: u64,
     class: u8,
 ) -> Result[(), types.Failure] {
-    if ((kind == 0x0040 || kind == 0x0070 || kind == 0x0071 || kind == 0x0072) && ctx.role != 1)
+    if format.kind_in_reserved_sentinel_band(kind) {
+        return Error(format.disk_fault(file, at, Kind(int.widen(kind))))
+    }
+    if format.kind_in_reserved_epoch_band(kind) {
+        if flags & 1 != 0 {
+            return Error(Unsupported(int.widen(kind)))
+        }
+        return Error(format.disk_fault(file, at, Kind(int.widen(kind))))
+    }
+    if (
+        (
+            kind == 0x0040
+                || kind == 0x0070
+                || kind == 0x0071
+                || kind == 0x0072
+                || kind == format.SWAP_RECEIPT_KIND
+        )
+            && ctx.role != 1
+    )
         || (kind == 0x0073 && ctx.role != ROLE_BASES)
         || (kind == 0x0074 && ctx.role != ROLE_RETIRED)
+        || (kind == format.GENERATION_HEAD_KIND && ctx.role != format.ROLE_GENERATION_HEAD)
         || (kind == 0x0080 && ctx.role != 5)
         || (((kind >= 0x0081 && kind <= 0x0085) || kind == 0x008B) && ctx.role != 6) {
         return Error(format.disk_fault(file, at, Malformed))
@@ -675,7 +701,13 @@ pub fn disk_check_frame_kind(
         || (kind == 0x0031 && ctx.role != 1) {
         return Error(format.disk_fault(file, at, Kind(int.widen(kind))))
     }
-    if (kind == 0x0013 || kind == 0x0023) && flags != 1 {
+    if (
+        kind == 0x0013
+            || kind == 0x0023
+            || kind == format.GENERATION_HEAD_KIND
+            || kind == format.SWAP_RECEIPT_KIND
+    )
+        && flags != 1 {
         return Error(format.disk_fault(file, at, Flags))
     }
     if flags & 2 != 0 && !zstd1_eligible(kind, class) {
@@ -758,7 +790,10 @@ pub fn disk_read_header(
         Some(class) => class,
         None => return Error(format.disk_fault(file, 0, Header)),
     }
-    if magic != string.as_bytes("HIRSTORE") || raw[28] != role {
+    if magic != string.as_bytes("HIRSTORE")
+        || format.header_role_reserved(role)
+        || format.header_role_reserved(raw[28])
+        || raw[28] != role {
         return Error(format.disk_fault(file, 0, Header))
     }
     let disk_version = format.read_le(raw, 24, 4)
@@ -882,6 +917,7 @@ pub fn remove_numbered(
 
 pub opaque type PackDiskState: send {
     origin: Option[RestoreOrigin],
+    swap_receipt: Option[SwapReceipt],
     next_pack: u64,
     allocation_next: u64,
     direct: DirectPacks,
@@ -917,6 +953,7 @@ pub type RepairAccount: send {
 pub fn genesis_pack_disk() -> PackDiskState {
     PackDiskState(
         origin: None,
+        swap_receipt: None,
         next_pack: 1,
         allocation_next: 1,
         direct: empty_direct_packs(),
@@ -946,6 +983,7 @@ pub fn recovered_pack_disk(
 ) -> PackDiskState {
     PackDiskState(
         origin: m.origin,
+        swap_receipt: clone(m.swap_receipt),
         next_pack: m.next_pack,
         allocation_next: m.next_pack,
         direct: empty_direct_packs(),
@@ -983,6 +1021,7 @@ pub fn retired_pack_disk(
     let installed_lists: PagedLists = clone(layout.lists.roots)
     PackDiskState(
         origin: None,
+        swap_receipt: None,
         next_pack: layout.lists.run_packs.next_pack,
         allocation_next: layout.lists.run_packs.next_pack,
         direct: empty_direct_packs(),
@@ -1014,6 +1053,7 @@ pub fn install_pack_cut_with_live(
 ) {
     let mut installing = take candidate
     installing.origin = previous.origin
+    installing.swap_receipt = replace(mut previous.swap_receipt, None)
     installing.scrubs = replace(mut previous.scrubs, list.new())
     installing.feeds = replace(mut previous.feeds, list.new())
     installing.damaged = replace(mut previous.damaged, map.new())
@@ -1071,6 +1111,10 @@ pub fn set_repair_account(mut state: PackDiskState, account: RepairAccount) {
 
 pub fn pack_restore_origin(state: PackDiskState) -> Option[RestoreOrigin] {
     state.origin
+}
+
+pub fn pack_swap_receipt(state: PackDiskState) -> Option[SwapReceipt] {
+    clone(state.swap_receipt)
 }
 
 pub fn pack_next(state: PackDiskState) -> u64 {

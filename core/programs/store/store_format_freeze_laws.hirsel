@@ -1,0 +1,772 @@
+// P2 Pre-1.0 Track 4 Format Freeze Laws (R1=A, R2=Yes, R3=A):
+// 1. Reserved discriminant bands refused cleanly (Unsupported / Corrupt).
+// 2. Separated logical change-waist word (`CHANGE_WAIST_FORMAT = 1` vs `DISK_FORMAT = 25`).
+// 3. Zero custom collations and zero extension types inside `store@1`.
+// 4. Locked `GENERATION_HEAD` (`0x0076`) and `SWAP_RECEIPT` (`0x0077`) envelopes.
+// 5. Same-word fenced generation swap (`store rebuild`, stale fence refusal, crash-reopen).
+
+fn freeze_blob_bytes(len: u64, seed: u8) -> Bytes {
+    let mut out: Bytes = list.with_capacity(len)
+    for i in 0 .. len {
+        let byte: u8 = int.truncate((int.widen(seed) + i * 17) % 251)
+        list.push(mut out, byte)
+    }
+    take out
+}
+
+fn freeze_tag_extractor(k: u64, v: Bytes) -> Result[u64, Capacity] {
+    let first: u64 = if list.len(v) == 0 {
+        0
+    } else {
+        int.widen(v[0])
+    }
+    Ok((k % 3) * 1000 + first)
+}
+
+fn freeze_make_header_bytes(
+    store: types.StoreKey,
+    format_word: u32,
+    role: u8,
+    authority: u8,
+    class: u8,
+    seq: u64,
+) -> Bytes {
+    let ctx = format.DiskContext(store: store, role: role, seq: seq)
+    let mut payload: Bytes = list.with_capacity(56)
+    list.append(mut payload, string.as_bytes("HIRSTORE"))
+    list.put_word_le(mut payload, format_word)
+    list.push(mut payload, role)
+    list.push(mut payload, authority)
+    list.push(mut payload, class)
+    list.push(mut payload, 0u8)
+    list.put_word_le(mut payload, store.hi)
+    list.put_word_le(mut payload, store.lo)
+    list.put_word_le(mut payload, 0u64)
+    list.put_word_le(mut payload, seq)
+    list.put_word_le(mut payload, 0u64)
+    result.unwrap(format.disk_seal(ctx, 0, 0x0001, 1, payload))
+}
+
+fn freeze_open_options() -> Opening {
+    let mut settings = default_settings()
+    settings.pack_bytes = Some(262144)
+    settings.checkpoint_bytes = Some(8388608)
+    settings.journal_limit = Some(33554432)
+    writer_opening(Directory, 134217728u64, settings)
+}
+
+type FreezeInitEnv {
+    items: Table[u64, Bytes],
+    counter: Cell[u64],
+    events: Log[u64],
+    reserved: Table[u64, Bytes],
+    small: Bytes,
+    big: Bytes,
+    res: Bytes
+}
+
+@test
+fn format_freeze_reserved_discriminant_bands_refused() -> Result[(), Error] {
+    let store = types.StoreKey(hi: 0x0102030405060708u64, lo: 0x1112131415161718u64)
+    let m_ctx = format.DiskContext(store: store, role: 1, seq: 1)
+    let j_ctx = format.DiskContext(store: store, role: 2, seq: 1)
+    let g_ctx = format.DiskContext(store: store, role: format.ROLE_GENERATION_HEAD, seq: 1)
+    let empty: Bytes = list.new()
+    let mut pad: Bytes = list.with_capacity(72)
+    list.fill(mut pad, 72, 0u8)
+    // 1. Frame kind 0x0000 -> Corrupt(Kind(0)).
+    let mut zero_frame = clone(pad)
+    list.append(mut zero_frame, result.unwrap(format.disk_seal(j_ctx, 72, 0x0000, 1, empty)))
+    match manifest.disk_read_frame("j-1", j_ctx, zero_frame, 72, 0) {
+        Error(Corrupt(types.FaultRep(why: Kind(0), ..))) => (),
+        _ => return Error(ValidationFailed("kind 0x0000 was not refused as Corrupt(Kind(0))")),
+    }
+    // 2. Retired kinds with MUST=1 -> Unsupported(kind).
+    let retired_kinds: Inline[u16, 6] = [0x0020, 0x0030, 0x0050, 0x0060, 0x0110, 0x0111]
+    for k in retired_kinds {
+        if !format.kind_is_retired(k) {
+            return Error(ValidationFailed("retired kind predicate missed retired tag"))
+        }
+        let mut raw = clone(pad)
+        list.append(mut raw, result.unwrap(format.disk_seal(j_ctx, 72, k, 1, empty)))
+        match manifest.disk_read_frame("j-1", j_ctx, raw, 72, 0) {
+            Error(Unsupported(found)) if found == int.widen(k) => (),
+            _ => return Error(ValidationFailed("retired kind MUST=1 was not Unsupported")),
+        }
+    }
+    // 3. Reserved future protocol band (0x0200..=0x7FFF): MUST=1 -> Unsupported, MUST=0 -> skippable.
+    let future_kinds: Inline[u16, 2] = [0x0200, 0x7FFF]
+    for k in future_kinds {
+        if !format.kind_in_reserved_future_band(k) {
+            return Error(ValidationFailed("future band predicate mismatch"))
+        }
+        let mut must_raw = clone(pad)
+        list.append(mut must_raw, result.unwrap(format.disk_seal(j_ctx, 72, k, 1, empty)))
+        match manifest.disk_read_frame("j-1", j_ctx, must_raw, 72, 0) {
+            Error(Unsupported(found)) if found == int.widen(k) => (),
+            _ => return Error(ValidationFailed("future band MUST=1 was not Unsupported")),
+        }
+        let mut skip_raw = clone(pad)
+        list.append(mut skip_raw, result.unwrap(format.disk_seal(j_ctx, 72, k, 0, empty)))
+        match manifest.disk_read_frame("j-1", j_ctx, skip_raw, 72, 0) {
+            Ok(f) if f.kind == k => (),
+            _ => return Error(ValidationFailed("future band MUST=0 failed to skip")),
+        }
+    }
+    // 4. Reserved incompatible-epoch band (0x8000..=0xFEFF): MUST=1 -> Unsupported, MUST=0 -> Corrupt(Kind).
+    let epoch_kinds: Inline[u16, 2] = [0x8000, 0xFEFF]
+    for k in epoch_kinds {
+        if !format.kind_in_reserved_epoch_band(k) {
+            return Error(ValidationFailed("epoch band predicate mismatch"))
+        }
+        let mut must_raw = clone(pad)
+        list.append(mut must_raw, result.unwrap(format.disk_seal(j_ctx, 72, k, 1, empty)))
+        match manifest.disk_read_frame("j-1", j_ctx, must_raw, 72, 0) {
+            Error(Unsupported(found)) if found == int.widen(k) => (),
+            _ => return Error(ValidationFailed("epoch band MUST=1 was not Unsupported")),
+        }
+        let mut opt_raw = clone(pad)
+        list.append(mut opt_raw, result.unwrap(format.disk_seal(j_ctx, 72, k, 0, empty)))
+        match manifest.disk_read_frame("j-1", j_ctx, opt_raw, 72, 0) {
+            Error(Corrupt(types.FaultRep(why: Kind(found), ..))) if found == int.widen(k) => (),
+            _ => return Error(ValidationFailed("epoch band MUST=0 was not Corrupt(Kind)")),
+        }
+    }
+    // 5. Reserved sentinel/private band (0xFF00..=0xFFFF): always Corrupt(Kind) regardless of MUST.
+    let sentinel_kinds: Inline[u16, 2] = [0xFF00, 0xFFFF]
+    for k in sentinel_kinds {
+        if !format.kind_in_reserved_sentinel_band(k) {
+            return Error(ValidationFailed("sentinel band predicate mismatch"))
+        }
+        for fl in [0u16, 1u16] {
+            let mut raw = clone(pad)
+            list.append(mut raw, result.unwrap(format.disk_seal(j_ctx, 72, k, fl, empty)))
+            match manifest.disk_read_frame("j-1", j_ctx, raw, 72, 0) {
+                Error(Corrupt(types.FaultRep(why: Kind(found), ..))) if found == int.widen(k) => (),
+                _ => return Error(ValidationFailed("sentinel band was not Corrupt(Kind)")),
+            }
+        }
+    }
+    // 6. Reserved frame flags bits 2..=15 -> Corrupt(Flags).
+    let bad_flags: Inline[u16, 3] = [0x0004, 0x0008, 0x8000]
+    for fl in bad_flags {
+        let mut raw = clone(pad)
+        list.append(mut raw, result.unwrap(format.disk_seal(j_ctx, 72, 0x0011, fl, empty)))
+        match manifest.disk_read_frame("j-1", j_ctx, raw, 72, 0) {
+            Error(Corrupt(types.FaultRep(why: Flags, ..))) => (),
+            _ => return Error(ValidationFailed("reserved flags bit was not Corrupt(Flags)")),
+        }
+    }
+    // 7. Reserved HEADER format words -> NewStore(FormatWord).
+    let bad_formats: Inline[u32, 5] = [0, 24, 26, 0x80000000, 0xFFFFFFFF]
+    for fw in bad_formats {
+        let hdr = freeze_make_header_bytes(store, fw, 1, 0, 0, 1)
+        match manifest.disk_read_header("MANIFEST.a", hdr, 1, Some(1), Some(store)) {
+            Error(NewStore(FormatWord(found, 25))) if found == int.widen(fw) => (),
+            _ => return Error(ValidationFailed("non-25 format word was not refused as FormatWord")),
+        }
+    }
+    // 8. Reserved HEADER roles (0, 16, 17, 128, 255) -> Corrupt(Header).
+    let bad_roles: Inline[u8, 5] = [0, 16, 17, 128, 255]
+    for rl in bad_roles {
+        if !format.header_role_reserved(rl) {
+            return Error(ValidationFailed("reserved header role predicate mismatch"))
+        }
+        let hdr = freeze_make_header_bytes(store, 25, rl, 0, 0, 1)
+        match manifest.disk_read_header("BAD", hdr, rl, Some(1), Some(store)) {
+            Error(Corrupt(types.FaultRep(why: Header, ..))) => (),
+            _ => return Error(ValidationFailed("reserved header role was not Corrupt(Header)")),
+        }
+    }
+    // 9. Reserved HEADER authority (3, 128, 255) -> Unsupported(authority).
+    let bad_auth: Inline[u8, 3] = [3, 128, 255]
+    for auth in bad_auth {
+        let hdr = freeze_make_header_bytes(store, 25, 1, auth, 0, 1)
+        match manifest.disk_read_header("MANIFEST.a", hdr, 1, Some(1), Some(store)) {
+            Error(Unsupported(found)) if found == int.widen(auth) => (),
+            _ => return Error(ValidationFailed("reserved authority was not Unsupported")),
+        }
+    }
+    // 10. Reserved HEADER class (5, 128, 255 on pack; 1 on non-pack) -> Corrupt(Header).
+    let bad_classes: Inline[u8, 3] = [5, 128, 255]
+    for cls in bad_classes {
+        let hdr = freeze_make_header_bytes(store, 25, 3, 0, cls, 1)
+        match manifest.disk_read_header("p-1", hdr, 3, Some(1), Some(store)) {
+            Error(Corrupt(types.FaultRep(why: Header, ..))) => (),
+            _ => return Error(ValidationFailed("reserved pack class was not Corrupt(Header)")),
+        }
+    }
+    let non_pack_class = freeze_make_header_bytes(store, 25, 1, 0, 1, 1)
+    match manifest.disk_read_header("MANIFEST.a", non_pack_class, 1, Some(1), Some(store)) {
+        Error(Corrupt(types.FaultRep(why: Header, ..))) => (),
+        _ => return Error(ValidationFailed("non-zero class on role 1 was not Corrupt(Header)")),
+    }
+    // 11. Role-restricted new kinds (`0x0076` only role 20, `0x0077` only role 1).
+    let mut gh_in_manifest = clone(pad)
+    list.append(
+        mut gh_in_manifest,
+        result.unwrap(format.disk_seal(m_ctx, 72, format.GENERATION_HEAD_KIND, 1, empty)),
+    )
+    match manifest.disk_read_frame("MANIFEST.a", m_ctx, gh_in_manifest, 72, 0) {
+        Error(Corrupt(types.FaultRep(why: Malformed, ..))) => (),
+        _ => return Error(ValidationFailed("0x0076 in role 1 was not refused")),
+    }
+    let mut sr_in_gen = clone(pad)
+    list.append(
+        mut sr_in_gen,
+        result.unwrap(format.disk_seal(g_ctx, 72, format.SWAP_RECEIPT_KIND, 1, empty)),
+    )
+    match manifest.disk_read_frame("GEN-1", g_ctx, sr_in_gen, 72, 0) {
+        Error(Corrupt(types.FaultRep(why: Malformed, ..))) => (),
+        _ => return Error(ValidationFailed("0x0077 in role 20 was not refused")),
+    }
+    // 12. Closed catalog & descriptor sets (zero custom collations / zero extension types).
+    let mut desc: Bytes = list.with_capacity(56)
+    list.fill(mut desc, 56, 0u8)
+    desc[52] = 1u8
+    if let Error(_) = page_descriptor.validate(desc, 0, 56) {
+        return Error(ValidationFailed("valid table descriptor failed validation"))
+    }
+    for bad_kind in [0u8, 6u8, 255u8] {
+        desc[52] = bad_kind
+        match page_descriptor.validate(desc, 0, 56) {
+            Error(MalformedPage) => (),
+            _ => return Error(ValidationFailed("extension collection kind was not refused")),
+        }
+    }
+    desc[52] = 1u8
+    for bad_res in [2u8, 128u8] {
+        desc[53] = bad_res
+        match page_descriptor.validate(desc, 0, 56) {
+            Error(MalformedPage) => (),
+            _ => return Error(ValidationFailed("extension residency was not refused")),
+        }
+    }
+    desc[53] = 0u8
+    for bad_cmp in [2u8, 255u8] {
+        desc[54] = bad_cmp
+        match page_descriptor.validate(desc, 0, 56) {
+            Error(UnsupportedPage) => (),
+            _ => return Error(ValidationFailed("extension compress tag was not refused")),
+        }
+    }
+    desc[54] = 0u8
+    desc[55] = 1u8
+    match page_descriptor.validate(desc, 0, 56) {
+        Error(MalformedPage) => (),
+        _ => return Error(ValidationFailed("non-zero descriptor reserved byte 55 was not refused")),
+    }
+    for bad_prefix in [0u8, 4u8, 255u8] {
+        let mut ckey: Bytes = list.with_capacity(2)
+        list.push(mut ckey, bad_prefix)
+        list.push(mut ckey, 97u8)
+        match catalog.catalog_prefix(ckey) {
+            Error(_) => (),
+            Ok(_) => return Error(ValidationFailed("extension catalog prefix was not refused")),
+        }
+    }
+    // 13. Keys order strictly by raw unsigned byte order (no custom collation).
+    let k_codec = std.codec.key_u64()
+    let mut k1: Bytes = list.new()
+    let mut k2: Bytes = list.new()
+    let _ = std.codec.encode_key(k_codec, mut k1, 0x00000000000000FFu64)
+    let _ = std.codec.encode_key(k_codec, mut k2, 0x0000000000000100u64)
+    if !(k1 < k2) {
+        return Error(ValidationFailed("canonical unsigned byte order failed"))
+    }
+    Ok(())
+}
+
+@test
+fn format_freeze_separated_change_waist_word() -> Result[(), Error] {
+    if disk_format_word() != 25 || change_waist_format_word() != 1 {
+        return Error(ValidationFailed("physical format word or change-waist word drifted"))
+    }
+    if disk_format_word() == change_waist_format_word() {
+        return Error(ValidationFailed("physical format and change-waist clocks must stay distinct"))
+    }
+    if let Error(_) = format.check_waist_format("GEN-1", 72, 1) {
+        return Error(ValidationFailed("valid waist_format=1 was refused"))
+    }
+    match format.check_waist_format("GEN-1", 72, 0) {
+        Error(Corrupt(types.FaultRep(why: Malformed, ..))) => (),
+        _ => return Error(ValidationFailed("waist_format=0 was not Corrupt(Malformed)")),
+    }
+    for bad in [2u64, 0x80000000u64] {
+        match format.check_waist_format("GEN-1", 72, bad) {
+            Error(Unsupported(found)) if found == bad => (),
+            _ => return Error(ValidationFailed("unsupported waist_format was not Unsupported")),
+        }
+    }
+    // Verify GenerationHead enforces format_word (FormatWord) independently of waist_format (Unsupported).
+    let store = types.StoreKey(hi: 99, lo: 100)
+    let head = manifest.GenerationHead(
+        store,
+        generation: 1,
+        prior_generation: 0,
+        format_word: 25,
+        waist_format: 1,
+        fence_epoch: 1,
+        genesis_cut: 1,
+        main_version: 0,
+        branch_count: 1,
+        retired_pin_count: 0,
+        logical_digest: [0; 32],
+        receipt_digest: [0; 32],
+    )
+    let raw = failure_result_from_rep(manifest.encode_generation_head(head))?
+    let ctx = format.DiskContext(store, role: format.ROLE_GENERATION_HEAD, seq: 1)
+    let mut bad_waist = clone(raw)
+    list.set_word_le(mut bad_waist, 88 + 20, 2u32)
+    let payload_w = list.slice(bad_waist, 88, list.len(bad_waist))
+    let sealed_w = result
+        .unwrap(format.disk_seal(ctx, 72, format.GENERATION_HEAD_KIND, 1, payload_w))
+    let mut file_w = clone(list.slice(raw, 0, 72))
+    list.append(mut file_w, sealed_w)
+    match manifest.decode_generation_head("GEN-1", file_w, Some(1), Some(store)) {
+        Error(Unsupported(2)) => (),
+        _ => return Error(ValidationFailed("GenerationHead waist_format=2 was not Unsupported(2)")),
+    }
+    let mut bad_fmt = clone(raw)
+    list.set_word_le(mut bad_fmt, 88 + 16, 26u32)
+    let payload_f = list.slice(bad_fmt, 88, list.len(bad_fmt))
+    let sealed_f = result
+        .unwrap(format.disk_seal(ctx, 72, format.GENERATION_HEAD_KIND, 1, payload_f))
+    let mut file_f = clone(list.slice(raw, 0, 72))
+    list.append(mut file_f, sealed_f)
+    match manifest.decode_generation_head("GEN-1", file_f, Some(1), Some(store)) {
+        Error(NewStore(FormatWord(26, 25))) => (),
+        _ => return Error(ValidationFailed(
+            "GenerationHead format_word=26 was not FormatWord(26, 25)",
+        )),
+    }
+    Ok(())
+}
+
+@test
+fn format_freeze_generation_head_and_swap_receipt_envelope() -> Result[(), Error] {
+    let store = types.StoreKey(hi: 0xAA, lo: 0xBB)
+    let mut retired: List[manifest.RetiredPinRef] = list.new()
+    list.push(
+        mut retired,
+        manifest.RetiredPinRef(owner: ApplicationPin, name: "alpha", branch: 0, version: 3),
+    )
+    list.push(
+        mut retired,
+        manifest.RetiredPinRef(owner: ProjectorPin, name: "beta", branch: 0, version: 4),
+    )
+    list.push(
+        mut retired,
+        manifest.RetiredPinRef(owner: ImportPin, name: "gamma", branch: 1, version: 2),
+    )
+    let mut logical_digest: Inline[u8, 32] = [0; 32]
+    logical_digest[0] = 0x5Au8
+    logical_digest[31] = 0xA5u8
+    let receipt = manifest.SwapReceipt(
+        source_generation: 1,
+        target_generation: 2,
+        source_format: 25,
+        target_format: 25,
+        waist_format: 1,
+        branches_crossed: 2,
+        fence_epoch: 2,
+        source_main_version: 9,
+        target_main_version: 9,
+        logical_digest,
+        logical_rows: 42,
+        reserved_collections_crossed: 1,
+        retired_pins: take retired,
+    )
+    let r_digest = failure_result_from_rep(manifest.swap_receipt_digest(receipt))?
+    let mut m = manifest.page_manifest_empty(types.default_limits(), 64)
+    let plain_bytes = failure_result_from_rep(manifest.disk_page_manifest_bytes(store, m))?
+    let (
+        _,
+        plain_decoded,
+    ) = failure_result_from_rep(manifest.disk_read_page_manifest("MANIFEST.a", plain_bytes))?
+    if option.is_some(plain_decoded.swap_receipt) {
+        return Error(ValidationFailed(
+            "unswapped Format-25 MANIFEST carried unexpected swap_receipt",
+        ))
+    }
+    m.swap_receipt = Some(clone(receipt))
+    let swapped_bytes = failure_result_from_rep(manifest.disk_page_manifest_bytes(store, m))?
+    let (
+        _,
+        decoded,
+    ) = failure_result_from_rep(manifest.disk_read_page_manifest("MANIFEST.a", swapped_bytes))?
+    let Some(round_trip) = clone(decoded.swap_receipt) else {
+        return Error(ValidationFailed("MANIFEST lost SWAP_RECEIPT on round-trip"))
+    }
+    if failure_result_from_rep(manifest.swap_receipt_digest(round_trip))? != r_digest
+        || list.len(round_trip.retired_pins) != 3
+        || round_trip.logical_rows != 42
+        || round_trip.reserved_collections_crossed != 1 {
+        return Error(ValidationFailed("SWAP_RECEIPT fields drifted on round-trip"))
+    }
+    // Duplicate SWAP_RECEIPT frame in MANIFEST -> Corrupt(Malformed).
+    let ctx1 = format.DiskContext(store, role: 1, seq: 1)
+    let mut dup_manifest = clone(swapped_bytes)
+    failure_result_from_rep(manifest.append_swap_receipt(
+        mut dup_manifest,
+        ctx1,
+        Some(clone(receipt)),
+    ))?
+    match manifest.disk_read_page_manifest("MANIFEST.a", dup_manifest) {
+        Error(Corrupt(types.FaultRep(why: Malformed, ..))) => (),
+        _ => return Error(ValidationFailed("duplicate SWAP_RECEIPT in MANIFEST was not refused")),
+    }
+    // Negative SwapReceipt payload checks: non-zero reserved, mismatched main_version, unsorted pins.
+    let valid_payload = failure_result_from_rep(manifest.swap_receipt_payload(receipt))?
+    let mut bad_res = clone(valid_payload)
+    list.set_word_le(mut bad_res, 104, 1u64)
+    match manifest.decode_swap_receipt("MANIFEST.a", 72, bad_res) {
+        Error(Corrupt(types.FaultRep(why: Malformed, ..))) => (),
+        _ => return Error(ValidationFailed(
+            "non-zero reserved word in SWAP_RECEIPT was not refused",
+        )),
+    }
+    let mut bad_ver = clone(valid_payload)
+    list.set_word_le(mut bad_ver, 48, 10u64)
+    match manifest.decode_swap_receipt("MANIFEST.a", 72, bad_ver) {
+        Error(Corrupt(types.FaultRep(why: Malformed, ..))) => (),
+        _ => return Error(ValidationFailed(
+            "mismatched main_version in SWAP_RECEIPT was not refused",
+        )),
+    }
+    let mut bad_order = clone(valid_payload)
+    bad_order[122] = 122u8
+    match manifest.decode_swap_receipt("MANIFEST.a", 72, bad_order) {
+        Error(Corrupt(types.FaultRep(why: Order, ..))) => (),
+        _ => return Error(ValidationFailed(
+            "unsorted retired_pins in SWAP_RECEIPT was not Corrupt(Order)",
+        )),
+    }
+    // GenerationHead round-trip (generation 2 with receipt_digest) & negative checks.
+    let gen2 = manifest.GenerationHead(
+        store,
+        generation: 2,
+        prior_generation: 1,
+        format_word: 25,
+        waist_format: 1,
+        fence_epoch: 2,
+        genesis_cut: 1,
+        main_version: 9,
+        branch_count: 2,
+        retired_pin_count: 3,
+        logical_digest,
+        receipt_digest: r_digest,
+    )
+    let gen2_raw = failure_result_from_rep(manifest.encode_generation_head(gen2))?
+    if list.len(gen2_raw) != format.GENERATION_HEAD_FILE_BYTES {
+        return Error(ValidationFailed("GEN-2 file size did not match GENERATION_HEAD_FILE_BYTES"))
+    }
+    let gen2_dec = failure_result_from_rep(manifest.decode_generation_head(
+        "GEN-2",
+        gen2_raw,
+        Some(2),
+        Some(store),
+    ))?
+    if gen2_dec.generation != 2
+        || gen2_dec.prior_generation != 1
+        || gen2_dec.fence_epoch != 2
+        || gen2_dec.receipt_digest != r_digest {
+        return Error(ValidationFailed("GEN-2 fields drifted on decode"))
+    }
+    let ctx2 = format.DiskContext(store, role: format.ROLE_GENERATION_HEAD, seq: 2)
+    let mut bad_g_payload = clone(list.slice(gen2_raw, 88, list.len(gen2_raw)))
+    list.set_word_le(mut bad_g_payload, 120, 7u64)
+    let bad_g_frame = result
+        .unwrap(format.disk_seal(ctx2, 72, format.GENERATION_HEAD_KIND, 1, bad_g_payload))
+    let mut bad_g_file = clone(list.slice(gen2_raw, 0, 72))
+    list.append(mut bad_g_file, bad_g_frame)
+    match manifest.decode_generation_head("GEN-2", bad_g_file, Some(2), Some(store)) {
+        Error(Corrupt(types.FaultRep(why: Malformed, ..))) => (),
+        _ => return Error(ValidationFailed("non-zero reserved word in GEN-2 was not refused")),
+    }
+    Ok(())
+}
+
+@test
+fn format_freeze_fenced_generation_swap_rebuild_proof(
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+) -> Result[(), Error] waits {
+    let (
+        root,
+        server,
+    ) = sim_disk_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(4401), CSIM_ROOM)
+    let opening = freeze_open_options()
+    // 1. Initialize generation-managed root (`gen-1/` + `GEN-1`, fence_epoch = 1).
+    let (gen1_head, take db0) = init_generation_root(tasks, root, c, r, opening)?
+    let mut db = take db0
+    if gen1_head.generation != 1
+        || gen1_head.prior_generation != 0
+        || gen1_head.format_word != 25
+        || gen1_head.waist_format != 1
+        || gen1_head.fence_epoch != 1 {
+        return Error(ValidationFailed("GEN-1 genesis head mismatch"))
+    }
+    // 2. Declare table, secondary index, cell, log, AND reserved `hirsel.meta` table.
+    let mut decl = declare(db, Migrate)?
+    let mut t_items = declare_table_with(
+        mut decl,
+        "items",
+        std.codec.key_u64(),
+        std.codec.of_bytes(),
+    )?
+    let ix_tag = index_one(
+        mut decl,
+        mut t_items,
+        "by_tag",
+        Many,
+        freeze_tag_extractor,
+        std.codec.key_u64(),
+    )?
+    let items = finish(mut decl, take t_items)?
+    let counter = declare_cell(mut decl, "counter", std.codec.of_u64())?
+    let events = declare_log(mut decl, "events", std.codec.of_u64(), Forever)?
+    let _ = seal(mut db, take decl)?
+    let mut sys_plan = schema_plan(db)
+    stage_create_table(mut sys_plan, "hirsel.meta", std.codec.key_u64(), std.codec.of_bytes())?
+    let _ = publish_schema_plan(mut db, take sys_plan)?
+    let reserved_tbl = system_table(db, "hirsel.meta", std.codec.key_u64(), std.codec.of_bytes())?
+    // 3. Commit initial rows (including large >1 KiB blob value + reserved table + cell + log).
+    let big_val = freeze_blob_bytes(1600, 31)
+    let small_val = freeze_blob_bytes(32, 7)
+    let res_val = freeze_blob_bytes(48, 99)
+    let w1 = run(
+        mut db,
+        None,
+        FreezeInitEnv(
+            items: copy_env(items),
+            counter: copy_env(counter),
+            events: copy_env(events),
+            reserved: copy_env(reserved_tbl),
+            small: clone(small_val),
+            big: clone(big_val),
+            res: clone(res_val),
+        ),
+        fn(mut tx: Tx, env: FreezeInitEnv) -> Result[(), Error] {
+            put(mut tx, env.items, 1u64, clone(env.small))?
+            put(mut tx, env.items, 2u64, clone(env.big))?
+            cell_set(mut tx, env.counter, 42u64)?
+            let _ = append(mut tx, env.events, 100u64)?
+            let _ = append(mut tx, env.events, 200u64)?
+            put(mut tx, env.reserved, 7u64, clone(env.res))?
+            Ok(())
+        },
+    )?
+    let Committed(_) = w1 else {
+        return Error(ValidationFailed("initial fixture commit refused"))
+    }
+    // 4. Pin historical snapshot (`v_early`), fork branch `alt`, commit on both `alt` and `main`.
+    let early_snap = snapshot(db)
+    let _ = pin(mut db, "v_early", early_snap)?
+    let (alt, _) = fork(mut db, "alt", early_snap)?
+    let alt_val = freeze_blob_bytes(24, 55)
+    let w_alt = run_on(
+        mut db,
+        alt,
+        None,
+        (copy_env(items), clone(alt_val)),
+        fn(mut tx: Tx, env: (Table[u64, Bytes], Bytes)) -> Result[(), Error] {
+            put(mut tx, env.0, 1u64, clone(env.1))?
+            put(mut tx, env.0, 99u64, clone(env.1))?
+            Ok(())
+        },
+    )?
+    let Committed(_) = w_alt else {
+        return Error(ValidationFailed("alt branch commit refused"))
+    }
+    let main_late = freeze_blob_bytes(40, 88)
+    let w2 = run(
+        mut db,
+        None,
+        (copy_env(items), copy_env(counter), clone(main_late)),
+        fn(mut tx: Tx, env: (Table[u64, Bytes], Cell[u64], Bytes)) -> Result[(), Error] {
+            put(mut tx, env.0, 3u64, clone(env.2))?
+            cell_set(mut tx, env.1, 77u64)?
+            Ok(())
+        },
+    )?
+    let Committed(_) = w2 else {
+        return Error(ValidationFailed("late main commit refused"))
+    }
+    let _ = checkpoint(mut db)?
+    let old_waist = logical_waist_state(mut db)?
+    if old_waist.branch_count != 2 || old_waist.reserved_collections < 1 {
+        return Error(ValidationFailed("fixture missing branch or reserved collection"))
+    }
+    close(take db)?
+    // 5. Stale fence and stale generation rebuilds MUST refuse with Fenced(1) without mutating disk.
+    match rebuild_directory_generation(tasks, root, c, r, opening, 1, 99) {
+        Error(Fenced(1)) => (),
+        _ => return Error(ValidationFailed("stale fence rebuild was not refused as Fenced(1)")),
+    }
+    match rebuild_directory_generation(tasks, root, c, r, opening, 2, 1) {
+        Error(Fenced(1)) => (),
+        _ => return Error(ValidationFailed(
+            "stale generation rebuild was not refused as Fenced(1)",
+        )),
+    }
+    let still_gen1 = failure_result_from_rep(manifest.select_generation_head(root, None))?
+    if still_gen1.generation != 1 || still_gen1.fence_epoch != 1 {
+        return Error(ValidationFailed("refused stale rebuild mutated GEN head"))
+    }
+    // 6. Valid fenced rebuild (`gen-1` -> `gen-2`): crosses main + alt + reserved, retires `v_early`.
+    let report = rebuild_directory_generation(tasks, root, c, r, opening, 1, 1)?
+    if report.head.generation != 2
+        || report.head.prior_generation != 1
+        || report.head.format_word != 25
+        || report.head.waist_format != 1
+        || report.head.fence_epoch != 2
+        || report.head.branch_count != 2
+        || report.head.retired_pin_count != 1
+        || report.head.logical_digest != old_waist.digest {
+        return Error(ValidationFailed("GEN-2 head did not match expected rebuild report"))
+    }
+    if list.len(report.receipt.retired_pins) != 1
+        || report.receipt.retired_pins[0u64].name != "v_early"
+        || report.receipt.logical_rows != old_waist.total_rows
+        || report.receipt.reserved_collections_crossed != old_waist.reserved_collections {
+        return Error(ValidationFailed("SWAP_RECEIPT retired pin or logical counts mismatch"))
+    }
+    // 7. Reopen via `open_generation_root`: verify every collection, branch, index, reserved table, receipt.
+    let (opened_head, take db20) = open_generation_root(tasks, root, c, r, opening)?
+    let mut db2 = take db20
+    if opened_head.generation != 2 || opened_head.fence_epoch != 2 {
+        return Error(ValidationFailed("open_generation_root did not select GEN-2"))
+    }
+    let waist2 = logical_waist_state(mut db2)?
+    if waist2.digest != old_waist.digest
+        || waist2.total_rows != old_waist.total_rows
+        || list.len(pages.holder_pins(db2.holders)) != 0 {
+        return Error(ValidationFailed(
+            "rebuilt generation logical state or pin retirement mismatch",
+        ))
+    }
+    let Some(active_receipt) = swap_receipt(db2) else {
+        return Error(ValidationFailed("reopened GEN-2 missing swap_receipt"))
+    }
+    if active_receipt.target_generation != 2 || list.len(active_receipt.retired_pins) != 1 {
+        return Error(ValidationFailed("reopened GEN-2 swap_receipt fields drifted"))
+    }
+    let rd = reader(db2)?
+    let main_snap = snapshot(db2)
+    let Some(alt_br) = branch(db2, "alt") else {
+        return Error(ValidationFailed("forked branch alt missing after rebuild"))
+    }
+    let alt_snap = snapshot_of(db2, alt_br)?
+    if get(rd, main_snap, items, 1u64)? != Some(small_val)
+        || get(rd, main_snap, items, 2u64)? != Some(big_val)
+        || get(rd, main_snap, items, 3u64)? != Some(main_late)
+        || cell_get(rd, main_snap, counter)? != Some(77u64)
+        || get(rd, main_snap, reserved_tbl, 7u64)? != Some(res_val)
+        || get(rd, alt_snap, items, 1u64)? != Some(clone(alt_val))
+        || get(rd, alt_snap, items, 99u64)? != Some(alt_val) {
+        return Error(ValidationFailed("rebuilt generation readback mismatch on main/alt/reserved"))
+    }
+    // Verify secondary index survived rebuild intact.
+    let mut ix_cur = find(rd, main_snap, ix_tag, Unbounded, Unbounded)?
+    let mut ix_count = 0u64
+    // Unbounded: walks a cursor until its rows run out.
+    while let Some(_) = next(rd, mut ix_cur)? forever {
+        ix_count += 1
+    }
+    if ix_count != 3 {
+        return Error(ValidationFailed("secondary index row count drifted across rebuild"))
+    }
+    // Bind schema in Open mode on the reopened generation before writing to the indexed table.
+    let mut decl2 = declare(db2, Open)?
+    let mut t_items2 = declare_table_with(
+        mut decl2,
+        "items",
+        std.codec.key_u64(),
+        std.codec.of_bytes(),
+    )?
+    let _ = index_one(
+        mut decl2,
+        mut t_items2,
+        "by_tag",
+        Many,
+        freeze_tag_extractor,
+        std.codec.key_u64(),
+    )?
+    let items2 = finish(mut decl2, take t_items2)?
+    let _ = declare_cell(mut decl2, "counter", std.codec.of_u64())?
+    let _ = declare_log(mut decl2, "events", std.codec.of_u64(), Forever)?
+    let _ = seal(mut db2, take decl2)?
+    // Verify post-swap write + checkpoint preserves SwapReceipt across subsequent cuts!
+    let post_val = freeze_blob_bytes(28, 123)
+    let w_post = run(
+        mut db2,
+        None,
+        (copy_env(items2), clone(post_val)),
+        fn(mut tx: Tx, env: (Table[u64, Bytes], Bytes)) -> Result[(), Error] {
+            put(mut tx, env.0, 4u64, clone(env.1))
+        },
+    )?
+    let Committed(_) = w_post else {
+        return Error(ValidationFailed("post-swap write refused"))
+    }
+    let _ = checkpoint(mut db2)?
+    let post_waist = logical_waist_state(mut db2)?
+    close(take db2)?
+    // 8. Crash-reopen boundary A: simulate crash mid-staging (`GEN-3.tmp` + partial `gen-3/`).
+    let mut junk: Bytes = list.with_capacity(17)
+    list.fill(mut junk, 17, 0xCCu8)
+    failure_result_from_rep(manifest.disk_write_synced(root, "GEN-3.tmp", junk))?
+    let _ = host.mkdir(root, "gen-3")
+    failure_result_from_rep(manifest.disk_io(host.sync_dir(root)))?
+    let img1 = sim_disk_unmount(take root, take server)
+    let (root2, server2) = sim_disk_mount(tasks, c, take img1, std.sim.world.plan(4402), CSIM_ROOM)
+    let (crash_head, take db30) = open_generation_root(tasks, root2, c, r, opening)?
+    let mut db3 = take db30
+    if crash_head.generation != 2 || crash_head.fence_epoch != 2 {
+        return Error(ValidationFailed("crash reopen did not stay on GEN-2 past GEN-3.tmp"))
+    }
+    let Some(kept_receipt) = swap_receipt(db3) else {
+        return Error(ValidationFailed(
+            "swap_receipt was lost across post-swap checkpoint and crash reopen",
+        ))
+    }
+    if kept_receipt.target_generation != 2 {
+        return Error(ValidationFailed("kept swap_receipt generation drifted"))
+    }
+    let rd3 = reader(db3)?
+    let snap3 = snapshot(db3)
+    if get(rd3, snap3, items, 4u64)? != Some(post_val) {
+        return Error(ValidationFailed("post-swap write was lost across crash reopen"))
+    }
+    close(take db3)?
+    // 9. Crash-reopen boundary B: stale fence 1 refused as Fenced(2); valid rebuild to GEN-3 survives crash reopen.
+    match rebuild_directory_generation(tasks, root2, c, r, opening, 2, 1) {
+        Error(Fenced(2)) => (),
+        _ => return Error(ValidationFailed(
+            "stale fence 1 after GEN-2 was not refused as Fenced(2)",
+        )),
+    }
+    let report3 = rebuild_directory_generation(tasks, root2, c, r, opening, 2, 2)?
+    if report3.head.generation != 3
+        || report3.head.prior_generation != 2
+        || report3.head.fence_epoch != 3
+        || report3.head.logical_digest != post_waist.digest {
+        return Error(ValidationFailed("second fenced rebuild GEN-3 mismatch"))
+    }
+    let img2 = sim_disk_unmount(take root2, take server2)
+    let (root3, server3) = sim_disk_mount(tasks, c, take img2, std.sim.world.plan(4403), CSIM_ROOM)
+    let (final_head, take db40) = open_generation_root(tasks, root3, c, r, opening)?
+    let mut db4 = take db40
+    if final_head.generation != 3 || final_head.fence_epoch != 3 {
+        return Error(ValidationFailed("crash reopen after GEN-3 publish did not select GEN-3"))
+    }
+    let final_waist = logical_waist_state(mut db4)?
+    if final_waist.digest != post_waist.digest {
+        return Error(ValidationFailed("final GEN-3 logical waist diverged after crash reopen"))
+    }
+    close(take db4)?
+    let _ = sim_disk_unmount(take root3, take server3)
+    Ok(())
+}

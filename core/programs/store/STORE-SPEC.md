@@ -1403,6 +1403,15 @@ Ordinary stores retain their existing level. `fence_level(db)` returns the selec
 5. A known kind's payload never grows: decode is exact. Adding fields means adding a kind.
 6. AP1 in §11.1 gives the current format word and the reader's refusal rule.
 
+**Reserved discriminant bands and closed value space.**
+- Frame kinds partition `u16` into `0x0000` (invalid, `Corrupt(Kind)`), `0x0001`–`0x00FF` (Store v1), `0x0100`–`0x01FF` (host stream and retired archive kinds), `0x0200`–`0x7FFF` (reserved future protocol band; MUST = 1 returns `Unsupported(kind)`), `0x8000`–`0xFEFF` (reserved incompatible-epoch band, never skippable: MUST = 1 returns `Unsupported(kind)`, MUST = 0 returns `Corrupt(Kind)`), and `0xFF00`–`0xFFFF` (reserved sentinel/private band, always `Corrupt(Kind)`). Frame flags bits 2–15 (`0xFFFC`) are reserved and return `Corrupt(Flags)`.
+- HEADER discriminants reserve `format` values `0`–`24` (retired), `26`–`0x7FFFFFFF` (future), and `0x80000000`–`0xFFFFFFFF` (high reserved), all refused with `NewStore(FormatWord(found, 25))`; `role` values `0`, `16`, `17`, and `128`–`255` (`Corrupt(Header)`); `authority` values `3`–`255` (`Unsupported(authority)`); and pack `class` values `5`–`255` (`Corrupt(Header)`).
+- `store@1` admits zero custom collations and zero extension types. Keys order strictly by raw unsigned byte order over `std.codec.Key[K]`, and the catalog prefixes (`1`–`3`), catalog kinds (`1`–`6`), index forms (`0`–`4`), collection kinds (`1`–`5`), residencies (`0`–`1`), compression tags (`0`–`1`), descriptor reserved byte (`0`), and pin owner tags (`1`–`3`) are closed sets.
+
+**Separated logical change-waist word and fenced generation swap.**
+- The physical format word (`DISK_FORMAT = 25`) and the logical change-waist word (`CHANGE_WAIST_FORMAT = 1`) are separate clocks. The logical change-waist word versions `changes_page` record grammar, canonical key bytes, and `std.codec` value schemas independently of physical pack and index layout; `0` is `Corrupt(Malformed)` and any value other than `1` is `Unsupported(word)`.
+- `GENERATION_HEAD` (`0x0076`, role 20, `GEN-<g>`) and `SWAP_RECEIPT` (`0x0077`, role 1 inside MANIFEST) lock the generation-swap envelope in [Store format](STORE-FORMAT.md#format-freeze). A fenced generation rebuild swaps a Directory root from `gen-<g>/` to a freshly built `gen-<g+1>/` under the root lock, refuses stale `(generation, fence_epoch)` claims with `Fenced(active.fence_epoch)` before mutating disk, crosses `main`, every live branch head, and every reserved `hirsel.*` collection while retiring all historical pins into `SWAP_RECEIPT`, verifies byte-identical logical state through a full open before publishing `GEN-<g+1>` atomically, and preserves `SWAP_RECEIPT` across subsequent cuts.
+
 ### 2.8 What is checked on read, and what is not
 
 **Checked** (outside input: disk bytes, host rule):

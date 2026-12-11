@@ -1,0 +1,599 @@
+// Pre-1.0 Track 4 separated clocks, generation-root open/init, and fenced
+// same-word generation swap (`store rebuild`, R2=Yes, R3=A; STORE-FORMAT §6).
+
+pub fn disk_format_word() -> u64 noalloc {
+    format.DISK_FORMAT
+}
+
+pub fn change_waist_format_word() -> u64 noalloc {
+    format.CHANGE_WAIST_FORMAT
+}
+
+/// The swap receipt recorded in this store's MANIFEST, if it was produced by a
+/// fenced generation rebuild.
+pub fn swap_receipt(db: Db) -> Option[manifest.SwapReceipt] {
+    match view db.disk {
+        Some(state) => manifest.pack_swap_receipt(state.packs),
+        None => None,
+    }
+}
+
+pub type LogicalWaistDigest: shareable + send {
+    digest: Inline[u8, 32],
+    total_rows: u64,
+    branch_count: u32,
+    reserved_collections: u64,
+    main_version: u64
+}
+
+pub type RebuildReport: shareable + send {
+    head: manifest.GenerationHead,
+    receipt: manifest.SwapReceipt
+}
+
+type RebuiltHead {
+    id: u32,
+    name: String,
+    parent: u32,
+    forked_at: u64,
+    version: u64,
+    at: u64,
+    roots: pages.Roots
+}
+
+fn sha_put_u32(mut hasher: std.sha256.Sha256, value: u32) {
+    let mut raw: Bytes = list.with_capacity(4)
+    list.put_word_le(mut raw, value)
+    std.sha256.add(mut hasher, raw, 0, 4)
+}
+
+fn sha_put_u64(mut hasher: std.sha256.Sha256, value: u64) {
+    let mut raw: Bytes = list.with_capacity(8)
+    list.put_word_le(mut raw, value)
+    std.sha256.add(mut hasher, raw, 0, 8)
+}
+
+fn sha_put_bytes(mut hasher: std.sha256.Sha256, raw: Bytes) {
+    let len = list.len(raw)
+    sha_put_u64(mut hasher, len)
+    if len != 0 {
+        std.sha256.add(mut hasher, raw, 0, len)
+    }
+}
+
+fn hash_page_tree(
+    mut hasher: std.sha256.Sha256,
+    tree: pages.PageTree,
+    mut total_rows: u64,
+) -> Result[(), Error] {
+    let mut records = failure_result_from_rep(pages.open_page_range(tree, None, true, false, None))?
+    // Unbounded: walks a cursor until its rows run out.
+    while let Some(
+        (take key, raw),
+    ) = failure_result_from_rep(catalog.next_bytes(mut records))? forever {
+        sha_put_bytes(mut hasher, key)
+        sha_put_bytes(mut hasher, raw)
+        total_rows += 1
+    }
+    Ok(())
+}
+
+/// Computes the canonical SHA-256 logical waist digest across `main`, every
+/// live branch head, and every reserved `hirsel.*` collection.
+pub fn logical_waist_state(mut db: Db) -> Result[LogicalWaistDigest, Error] waits {
+    hydrate_checkpoint_holders(mut db)?
+    let r = reader(db)?
+    let head_count = list.len(pages.holder_heads(db.holders))
+    let mut hasher = std.sha256.start()
+    sha_put_u32(mut hasher, int.truncate(format.CHANGE_WAIST_FORMAT))
+    sha_put_u32(mut hasher, int.truncate(head_count))
+    let mut total_rows = 0u64
+    let mut reserved_count = 0u64
+    let mut main_version = 0u64
+    let mut hi: Bytes = list.with_capacity(5)
+    for _ in 0u64 .. 5 {
+        list.push(mut hi, 255u8)
+    }
+    for i in 0 .. head_count {
+        let snap = head_snapshot(db, i)
+        let (br_id, br_name, br_parent, br_forked_at, br_head, br_at) = {
+            let heads = pages.holder_heads(db.holders)
+            let h = view heads[i]
+            (h.id, string.from(h.name), h.parent, h.forked_at, h.head, h.at)
+        }
+        if i == 0 {
+            main_version = br_head
+            reserved_count = list.len(reserved_collections(snap)?)
+        }
+        sha_put_u32(mut hasher, br_id)
+        sha_put_bytes(mut hasher, string.as_bytes(br_name))
+        sha_put_u32(mut hasher, br_parent)
+        sha_put_u64(mut hasher, br_forked_at)
+        sha_put_u64(mut hasher, br_head)
+        sha_put_u64(mut hasher, br_at)
+        // 1. Catalog rows (tables, indexes, aggregates, cells, logs, blobs, reserved hirsel.*).
+        sha_put_u32(mut hasher, 1u32)
+        hash_page_tree(mut hasher, snap.roots.catalog, mut total_rows)?
+        // 2. Collection rows through the logical change-waist (`changes_page` on internal Reader).
+        sha_put_u32(mut hasher, 2u32)
+        let mut cursor: Bytes = list.new()
+        let page_limits = Limits(rows: 1024, byte_limit: 4194304, postings: 1024)
+        // Unbounded: pages forward until `next` is None.
+        loop forever {
+            let page = changes_page(r, None, snap, cursor, hi, page_limits)?
+            let ChangePage(changes: take page_rows, next: take next_key_opt, ..) = take page
+            for row in page_rows {
+                sha_put_bytes(mut hasher, row.tree_key)
+                match row.value {
+                    Some(val) => {
+                        sha_put_u32(mut hasher, 1u32)
+                        sha_put_bytes(mut hasher, val)
+                    },
+                    None => sha_put_u32(mut hasher, 0u32),
+                }
+                total_rows += 1
+            }
+            match take next_key_opt {
+                Some(take next_key) => {
+                    cursor = take next_key
+                },
+                None => break,
+            }
+        }
+        // 3. Stream rows.
+        sha_put_u32(mut hasher, 3u32)
+        hash_page_tree(mut hasher, snap.roots.streams, mut total_rows)?
+        // 4. Keyed claim trees.
+        sha_put_u32(mut hasher, 4u32)
+        sha_put_u32(mut hasher, int.truncate(list.len(snap.roots.keyed)))
+        for k in 0 .. list.len(snap.roots.keyed) {
+            sha_put_u32(mut hasher, int.truncate(k))
+            hash_page_tree(mut hasher, snap.roots.keyed[k], mut total_rows)?
+        }
+    }
+    Ok(LogicalWaistDigest(
+        digest: std.sha256.finish(hasher),
+        total_rows,
+        branch_count: int.truncate(head_count),
+        reserved_collections: reserved_count,
+        main_version,
+    ))
+}
+
+fn ensure_dir_exists(root: Dir, name: String) -> Result[Dir, Error] waits {
+    match host.mkdir(root, name) {
+        Ok(()) => failure_result_from_rep(manifest.disk_io(host.sync_dir(root)))?,
+        Error(Exists) => (),
+        Error(e) => return Error(Io(e)),
+    }
+    failure_result_from_rep(manifest.disk_io(host.open_dir(root, name)))
+}
+
+fn rebuild_clear_staging_dir(d: Dir) -> Result[(), Error] waits {
+    let mut names: List[String] = list.new()
+    let mut buf: Bytes = list.with_capacity(host.ENTRY_RECORD_BYTES)
+    let mut listing = failure_result_from_rep(manifest.disk_io(host.entries(d, None)))?
+    // Unbounded: directory entry batches until the host reports none.
+    loop forever {
+        list.clear(mut buf)
+        let read_entries = failure_result_from_rep(manifest
+            .disk_io(host.next_entries(mut listing, mut buf)))?
+        if read_entries == 0 {
+            break
+        }
+        let mut offset = 0u64
+        while offset < list.len(buf) limit list.len(buf) {
+            let kind = buf[offset]
+            let size: u16 = list.word_le(buf, offset + 1)
+            let from = offset + 3
+            offset = from + int.widen(size)
+            if kind == 1u8 {
+                continue
+            }
+            let slice = list.slice(buf, from, offset)
+            let copied = failure_result_from_rep(types.copied(slice))?
+            if let Ok(take text) = string.from_utf8(take copied) {
+                list.push(mut names, take text)
+            }
+        }
+    }
+    drop(take listing)
+    for name in names {
+        let _ = failure_result_from_rep(manifest.disk_remove_optional(d, name))?
+    }
+    failure_result_from_rep(manifest.disk_io(host.sync_dir(d)))
+}
+
+/// Initializes a generation-managed Directory root (`gen-1/` + atomic `GEN-1`
+/// Pebble marker) and returns its active `GenerationHead` and open `Db`.
+pub fn init_generation_root(
+    tasks: Tasks,
+    root: Dir,
+    c: Clock,
+    r: Random,
+    input: Opening,
+) -> Result[(manifest.GenerationHead, Db), Error] waits {
+    require_writable_directory(root, "Store generation root")?
+    let lock = failure_result_from_rep(journal.disk_lock(
+        root,
+        c,
+        history.size_or(input.settings.lock_wait_ms, 0),
+        lock_poll(input.settings.journal),
+    ))?
+    let gen1_dir = ensure_dir_exists(root, "gen-1")?
+    let mut db = open(tasks, gen1_dir, c, r, input)?
+    let waist = logical_waist_state(mut db)?
+    let head = manifest.GenerationHead(
+        store: store_key_to_rep(db.store),
+        generation: 1,
+        prior_generation: 0,
+        format_word: int.truncate(format.DISK_FORMAT),
+        waist_format: int.truncate(format.CHANGE_WAIST_FORMAT),
+        fence_epoch: 1,
+        genesis_cut: 1,
+        main_version: waist.main_version,
+        branch_count: waist.branch_count,
+        retired_pin_count: 0,
+        logical_digest: waist.digest,
+        receipt_digest: [0; 32],
+    )
+    failure_result_from_rep(manifest.publish_generation_head(root, head))?
+    drop(take lock)
+    Ok((head, take db))
+}
+
+/// Opens the active generation under `root` by selecting the highest valid
+/// canonical `GEN-<g>` marker (ignoring `GEN-*.tmp` crash leftovers), opening
+/// `gen-<g>/`, and verifying its `SWAP_RECEIPT` when `prior_generation > 0`.
+pub fn open_generation_root(
+    tasks: Tasks,
+    root: Dir,
+    c: Clock,
+    r: Random,
+    input: Opening,
+) -> Result[(manifest.GenerationHead, Db), Error] waits {
+    let head = failure_result_from_rep(manifest.select_generation_head(
+        root,
+        optional_store_key_to_rep(input.expect),
+    ))?
+    let dir_name = failure_result_from_rep(manifest.generation_dir_name(head.generation))?
+    let gen_dir = failure_result_from_rep(manifest.disk_io(host.open_dir(root, dir_name)))?
+    let mut open_input = clone(input)
+    open_input.expect = Some(store_key_from_rep(head.store))
+    open_input.settings.create = Some(false)
+    let db = open(tasks, gen_dir, c, r, take open_input)?
+    if head.prior_generation != 0 {
+        let Some(receipt) = swap_receipt(db) else {
+            let _ = close(take db)
+            return Error(failure_from_rep(format.disk_fault("MANIFEST", 72, Malformed)))
+        }
+        let digest = match manifest.swap_receipt_digest(receipt) {
+            Ok(d) => d,
+            Error(take err) => {
+                let _ = close(take db)
+                return Error(failure_from_rep(take err))
+            },
+        }
+        if digest != head.receipt_digest
+            || receipt.source_generation != head.prior_generation
+            || receipt.target_generation != head.generation
+            || receipt.fence_epoch != head.fence_epoch
+            || receipt.target_format != head.format_word
+            || receipt.waist_format != head.waist_format {
+            let _ = close(take db)
+            return Error(failure_from_rep(format.disk_fault("MANIFEST", 72, Malformed)))
+        }
+    }
+    Ok((head, take db))
+}
+
+/// Same-word fenced generation swap (`store rebuild`, R2=Yes, R3=A):
+/// - Acquires the root `LOCK` and verifies `(expected_generation, expected_fence)`,
+///   refusing stale callers with `Fenced(active.fence_epoch)` before mutating disk.
+/// - Rebuilds `main`, every live branch head, and every reserved `hirsel.*`
+///   collection into fresh packs, a fresh AP21 checkpoint index, a fresh journal
+///   segment, and dual-slot `MANIFEST` carrying `SWAP_RECEIPT (0x0077)` in `gen-<g+1>/`,
+///   retiring all historical pins into `SWAP_RECEIPT.retired_pins`.
+/// - Verifies the rebuilt generation through a full AP1 + AP21 open and exact
+///   logical-waist equality, re-checks the fence, and publishes `GEN-<g+1>` atomically.
+pub fn rebuild_directory_generation(
+    tasks: Tasks,
+    root: Dir,
+    c: Clock,
+    r: Random,
+    input: Opening,
+    expected_generation: u64,
+    expected_fence: u64,
+) -> Result[RebuildReport, Error] waits {
+    require_writable_directory(root, "Store rebuild root")?
+    let lock = failure_result_from_rep(journal.disk_lock(
+        root,
+        c,
+        history.size_or(input.settings.lock_wait_ms, 0),
+        lock_poll(input.settings.journal),
+    ))?
+    let current = failure_result_from_rep(manifest.select_generation_head(
+        root,
+        optional_store_key_to_rep(input.expect),
+    ))?
+    if current.generation != expected_generation || current.fence_epoch != expected_fence {
+        drop(take lock)
+        return Error(Fenced(current.fence_epoch))
+    }
+    let old_dir_name = failure_result_from_rep(manifest.generation_dir_name(current.generation))?
+    let old_dir = failure_result_from_rep(manifest.disk_io(host.open_dir(root, old_dir_name)))?
+    let mut old_input = clone(input)
+    old_input.expect = Some(store_key_from_rep(current.store))
+    old_input.settings.create = Some(false)
+    let mut old_db = open_directory_settings(
+        tasks,
+        old_dir,
+        c,
+        r,
+        take old_input,
+        list.new(),
+        None,
+        false,
+    )?
+    let old_waist = logical_waist_state(mut old_db)?
+    let store_id = old_db.store
+    let store_key = store_key_to_rep(store_id)
+    let old_limits = old_db.limits
+    let limits_rep = limits_to_rep(old_limits)
+    let streams_max = old_db.call_streams.streams_max
+    let fence_level = catalog.current_fence(old_db.schema)
+    let next_branch = pages.holder_next_branch(old_db.holders)
+    let next_table = catalog.next_table_id(old_db.schema)
+    let inline = pages.holder_heads(old_db.holders)[0u64].roots.collections.inline
+    let origin = manifest.pack_restore_origin(disk_state(old_db).packs)
+    let pack_bytes = disk_state(old_db).options.pack_bytes
+    let mut next_stamp = int.saturating_add(pages.holder_next_node(old_db.holders), 2)
+    let mut rebuilt_heads: List[
+        RebuiltHead,
+    ] = list.with_capacity(list.len(pages.holder_heads(old_db.holders)))
+    let mut live_ids: List[u32] = list.with_capacity(list.len(pages.holder_heads(old_db.holders)))
+    for h in pages.holder_heads(old_db.holders) {
+        list.push(mut live_ids, h.id)
+        list.push(
+            mut rebuilt_heads,
+            RebuiltHead(
+                id: h.id,
+                name: string.from(h.name),
+                parent: h.parent,
+                forked_at: h.forked_at,
+                version: h.head,
+                at: h.at,
+                roots: pages.share_roots(h.roots),
+            ),
+        )
+    }
+    let mut rebuilt_lineage = manifest.empty_lineage()
+    for (child, fork_row) in manifest.pack_lists(disk_state(old_db).packs).rows.forks {
+        map.insert(mut rebuilt_lineage.forks, child, fork_row)
+    }
+    for fork_row in manifest.pack_forked(disk_state(old_db).packs) {
+        map.insert(mut rebuilt_lineage.forks, fork_row.child, fork_row)
+    }
+    manifest.prune_lineage_forks(mut rebuilt_lineage.forks, live_ids, list.new(), list.new())
+    let mut retired_pins: List[
+        manifest.RetiredPinRef,
+    ] = list.with_capacity(list.len(pages.holder_pins(old_db.holders)))
+    for p in pages.holder_pins(old_db.holders) {
+        list.push(
+            mut retired_pins,
+            manifest.RetiredPinRef(
+                owner: p.owner,
+                name: string.from(p.name),
+                branch: p.branch,
+                version: p.version,
+            ),
+        )
+    }
+    close(take old_db)?
+    let Some(next_gen) = int.checked_add(current.generation, 1) else {
+        drop(take lock)
+        return Error(Limit(Ids))
+    }
+    let Some(next_fence) = int.checked_add(current.fence_epoch, 1) else {
+        drop(take lock)
+        return Error(Limit(Ids))
+    }
+    let receipt = manifest.SwapReceipt(
+        source_generation: current.generation,
+        target_generation: next_gen,
+        source_format: current.format_word,
+        target_format: int.truncate(format.DISK_FORMAT),
+        waist_format: int.truncate(format.CHANGE_WAIST_FORMAT),
+        branches_crossed: old_waist.branch_count,
+        fence_epoch: next_fence,
+        source_main_version: old_waist.main_version,
+        target_main_version: old_waist.main_version,
+        logical_digest: old_waist.digest,
+        logical_rows: old_waist.total_rows,
+        reserved_collections_crossed: old_waist.reserved_collections,
+        retired_pins: take retired_pins,
+    )
+    let receipt_digest = failure_result_from_rep(manifest.swap_receipt_digest(receipt))?
+    let new_dir_name = failure_result_from_rep(manifest.generation_dir_name(next_gen))?
+    let new_dir = ensure_dir_exists(root, new_dir_name)?
+    rebuild_clear_staging_dir(new_dir)?
+    let mut holders: List[manifest.HeldPage] = list.new()
+    let mut page_roots: List[pages.PageRoots] = list.with_capacity(list.len(rebuilt_heads))
+    for h in rebuilt_heads {
+        manifest.note_held_roots(mut holders, 0, int.widen(h.id), h.roots)
+        list.push(mut page_roots, pages.share_roots(h.roots))
+    }
+    let base = failure_result_from_rep(manifest.page_retry_base(
+        manifest.new_page_locations(),
+        map.new(),
+        holders,
+        page_roots,
+    ))?
+    let account_tiered = failure_result_from_rep(pager.cut_tiered_account(page_roots))?
+    let empty_queue = manifest.CutQueue(
+        added: list.new(),
+        rewritten: list.new(),
+        drained: list.new(),
+        kills: list.new(),
+        folded: list.new(),
+        moved: list.new(),
+        retiring: list.new(),
+    )
+    let planned_layout = plan_page_cut(
+        base,
+        holders,
+        manifest.empty_paged_lists(),
+        empty_queue,
+        rebuilt_lineage,
+        None,
+        1u64,
+        pack_bytes,
+        map.new(),
+        None,
+        map.new(),
+        mut next_stamp,
+    )?
+    let mut buffers = failure_result_from_rep(manifest.cut_output_buffers(
+        planned_layout,
+        manifest.MANIFEST_FIXED_BYTES + manifest.swap_receipt_bytes(Some(clone(receipt))) + 4096,
+        order.max(cut_output_bytes(pack_bytes, old_limits), manifest.PAGE_MANIFEST_FILE_LIMIT),
+    ))?
+    let mut layout = failure_result_from_rep(manifest.write_page_cut(
+        new_dir,
+        store_key,
+        take planned_layout,
+        mut buffers,
+    ))?
+    let index_pack = layout.lists.run_packs.next_pack
+    let Some(frontier) = int.checked_add(index_pack, 1) else {
+        drop(take lock)
+        return Error(Limit(Ids))
+    }
+    let index = failure_result_from_rep(manifest.write_checkpoint_index(
+        new_dir,
+        store_key,
+        index_pack,
+        layout.locations,
+        layout.lists.removals,
+    ))?
+    layout.locations.checkpoint = Some(index)
+    layout.lists.run_packs.next_pack = frontier
+    let mut located_branches: List[
+        manifest.LocatedBranch,
+    ] = list.with_capacity(list.len(rebuilt_heads))
+    for h in rebuilt_heads {
+        list.push(
+            mut located_branches,
+            manifest.LocatedBranch(
+                id: h.id,
+                name: string.from(h.name),
+                parent: h.parent,
+                forked_at: h.forked_at,
+                version: h.version,
+                at: h.at,
+                roots: manifest.published_page_roots(layout.locations, h.roots),
+            ),
+        )
+    }
+    let new_manifest = manifest.PageManifest(
+        generation: 1,
+        fence: fence_level,
+        inline,
+        limits: limits_rep,
+        streams_max,
+        next_stamp,
+        next_branch,
+        next_table,
+        next_pack: frontier,
+        first_live: 1,
+        prev_first: 1,
+        account_memory: base.account,
+        account_tiered,
+        lineage: manifest.published_tree_pointer(layout.locations, layout.lists.roots.lineage),
+        deferred_frees: manifest.published_tree_pointer(
+            layout.locations,
+            layout.lists.roots.deferred,
+        ),
+        deferred_next: layout.lists.roots.deferred_next,
+        main_transition: false,
+        origin,
+        horizon: None,
+        swap_receipt: Some(clone(receipt)),
+        checkpoint_sig: None,
+        manifest_body_digest: [0; 48],
+        sweep: manifest.SweepCursor(position: 0, epoch: 0, digest: 0),
+        pack_root: manifest.published_tree_pointer(layout.locations, layout.lists.roots.packs),
+        checkpoint: layout.locations.checkpoint,
+        branches: take located_branches,
+        pins: list.new(),
+    )
+    let jpath = failure_result_from_rep(manifest.journal_path(1, ""))?
+    let jheader = failure_result_from_rep(types
+        .capacity(format.disk_header_bytes(
+        format.DiskContext(store: store_key, role: 2, seq: 1),
+        0,
+        0,
+        0,
+    )))?
+    failure_result_from_rep(manifest.disk_write_synced(new_dir, jpath, jheader))?
+    failure_result_from_rep(manifest.disk_publish_manifest(new_dir, store_key, take new_manifest))?
+    failure_result_from_rep(manifest.disk_io(host.sync_dir(new_dir)))?
+    // Pre-swap verification: full AP1 + AP21 open on the rebuilt generation.
+    let mut verify_input = clone(input)
+    verify_input.expect = Some(store_id)
+    verify_input.settings.create = Some(false)
+    let mut new_db = open_directory_settings(
+        tasks,
+        new_dir,
+        c,
+        r,
+        take verify_input,
+        list.new(),
+        None,
+        false,
+    )?
+    let new_waist = logical_waist_state(mut new_db)?
+    let verified_pins = list.len(pages.holder_pins(new_db.holders))
+    let verified_receipt = swap_receipt(new_db)
+    close(take new_db)?
+    let receipt_ok = match verified_receipt {
+        Some(found) => match manifest.swap_receipt_digest(found) {
+            Ok(d) => d == receipt_digest,
+            Error(_) => false,
+        },
+        None => false,
+    }
+    if !receipt_ok
+        || verified_pins != 0
+        || new_waist.digest != old_waist.digest
+        || new_waist.total_rows != old_waist.total_rows
+        || new_waist.branch_count != old_waist.branch_count
+        || new_waist.reserved_collections != old_waist.reserved_collections
+        || new_waist.main_version != old_waist.main_version {
+        drop(take lock)
+        return Error(ValidationFailed("generation swap logical waist mismatch"))
+    }
+    // Re-check fence immediately before atomic Pebble marker publish.
+    let rechecked = failure_result_from_rep(manifest.select_generation_head(root, Some(store_key)))?
+    if rechecked.generation != expected_generation || rechecked.fence_epoch != expected_fence {
+        drop(take lock)
+        return Error(Fenced(rechecked.fence_epoch))
+    }
+    let new_head = manifest.GenerationHead(
+        store: store_key,
+        generation: next_gen,
+        prior_generation: current.generation,
+        format_word: int.truncate(format.DISK_FORMAT),
+        waist_format: int.truncate(format.CHANGE_WAIST_FORMAT),
+        fence_epoch: next_fence,
+        genesis_cut: 1u64,
+        main_version: old_waist.main_version,
+        branch_count: old_waist.branch_count,
+        retired_pin_count: int.truncate(list.len(receipt.retired_pins)),
+        logical_digest: old_waist.digest,
+        receipt_digest,
+    )
+    failure_result_from_rep(manifest.publish_generation_head(root, new_head))?
+    drop(take lock)
+    Ok(RebuildReport(head: new_head, receipt: take receipt))
+}
