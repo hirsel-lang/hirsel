@@ -53,6 +53,9 @@ pub mod reply;
 pub use reply::{Reply, file_poller, file_request, uses_file_ring};
 #[path = "units_report.rs"]
 pub mod report;
+#[cfg(feature = "sim-world")]
+#[path = "units_sim.rs"]
+pub mod sim;
 #[cfg(feature = "unit-check")]
 use report::USTATS;
 use report::{
@@ -415,6 +418,10 @@ impl Slot {
 /// decision to stop and is final: `admit` refuses from zero.
 pub static LIVE: AtomicUsize = AtomicUsize::new(0);
 pub fn now() -> u64 {
+    #[cfg(feature = "sim-world")]
+    if let Some(world_ns) = crate::sim_hooks::now_world_ns() {
+        return world_ns;
+    }
     sync::monotonic_ns()
 }
 
@@ -702,6 +709,11 @@ pub fn here() -> Option<hirsel_rt_reactor::Here> {
 }
 
 fn enqueue(p: &Pool, u: &Unit) {
+    #[cfg(feature = "sim-world")]
+    if crate::sim_hooks::is_active() {
+        crate::unit::wake_key(u.key());
+        return;
+    }
     #[cfg(feature = "testing")]
     observe::queued(u);
     let ix = worker_ix();

@@ -500,10 +500,29 @@ unsafe fn conn_send<const REC: bool>(
                 attach_sockets(context, value, offsets(), sockets.as_ref());
                 outcome
             };
+            #[cfg(feature = "sim-world")]
+            let sim_conn = {
+                let id = client.sim_id();
+                let kind = if wait {
+                    crate::sim_hooks::CrossingKind::ConnSend(id)
+                } else {
+                    crate::sim_hooks::CrossingKind::ConnTrySend(id)
+                };
+                crate::sim_hooks::on_crossing(crate::sim_hooks::CrossingPoint::before(
+                    kind,
+                    Some(id),
+                ));
+                (kind, id)
+            };
             let id = match attempt.admit(context, task) {
                 SendAdmission::Waiting(id) => id,
                 SendAdmission::Accepted => {
                     free_owners(Some(&*context), value, owners);
+                    #[cfg(feature = "sim-world")]
+                    crate::sim_hooks::on_crossing(crate::sim_hooks::CrossingPoint::after(
+                        sim_conn.0,
+                        Some(sim_conn.1),
+                    ));
                     return out(0);
                 }
                 SendAdmission::Closed => return restore(out(1)),
@@ -537,6 +556,11 @@ unsafe fn conn_send<const REC: bool>(
                 .get_or_insert_with(|| Box::new(map()))
                 .insert(id, &raw mut (*state).frame);
             (*unit).ctx.wait_add();
+            #[cfg(feature = "sim-world")]
+            crate::sim_hooks::on_crossing(crate::sim_hooks::CrossingPoint::after(
+                sim_conn.0,
+                Some(sim_conn.1),
+            ));
         }
         let unit = tasks::lang_unit_for(task);
         let st = &mut *state;
@@ -588,8 +612,22 @@ unsafe fn conn_send<const REC: bool>(
                 // A withdrawal that wins settles Withdrawn; one that loses
                 // waits for the acceptance or close on its way.
                 st.withdrawn = true;
-                if crate::tasks::host_input::withdraw_send(u, client, st.id) {
+                let withdrew = crate::tasks::host_input::withdraw_send(u, client, st.id);
+                if withdrew {
                     tasks::check_cancel_for(context, site, task);
+                }
+                #[cfg(feature = "sim-world")]
+                {
+                    let id = client.sim_id();
+                    let kind = if wait {
+                        crate::sim_hooks::CrossingKind::ConnSend(id)
+                    } else {
+                        crate::sim_hooks::CrossingKind::ConnTrySend(id)
+                    };
+                    crate::sim_hooks::on_crossing(crate::sim_hooks::CrossingPoint::after(
+                        kind,
+                        Some(id),
+                    ));
                 }
                 continue;
             }
@@ -657,6 +695,20 @@ struct JoinOutcome {
     ended: Ended,
     terms: JoinTerms,
     value: Value,
+    #[cfg(feature = "sim-world")]
+    child_sim_id: crate::sim_hooks::SimUnitId,
+}
+
+#[cfg(feature = "sim-world")]
+pub(super) unsafe fn helper_sim_id(h: *mut HelperH) -> crate::sim_hooks::SimUnitId {
+    // SAFETY: caller pins `h`.
+    match unsafe { &(*h).state } {
+        JoinState::Running(Some(port)) => {
+            crate::sim_hooks::unit_id_for_key(port.key()).unwrap_or_default()
+        }
+        JoinState::Running(None) => crate::sim_hooks::SimUnitId(0),
+        JoinState::Ended(outcome) => outcome.child_sim_id,
+    }
 }
 
 impl crate::unit::ledger::JoinResult for JoinOutcome {
@@ -837,6 +889,14 @@ pub unsafe extern "C" fn hirsel_core_spawn_unit(
             unit_pins,
         );
         crate::units::spawn_language_job(job);
+        #[cfg(feature = "sim-world")]
+        if crate::sim_hooks::is_active() {
+            let child_id = helper_sim_id(h);
+            crate::sim_hooks::on_crossing(crate::sim_hooks::CrossingPoint::after(
+                crate::sim_hooks::CrossingKind::SpawnUnit(child_id),
+                None,
+            ));
+        }
         #[cfg(all(hirsel_fault_laws, feature = "testing"))]
         // SAFETY: this operation pins its live arguments through the point.
         crate::fault_fixture::hit(crate::fault_fixture::Point::HelperSpawned, context, task, 0);
@@ -852,127 +912,9 @@ pub unsafe extern "C" fn hirsel_core_spawn_unit(
 pub mod helper;
 pub(crate) use helper::HelperJob;
 use helper::helper_job;
-
-/// Consume an ended helper. A join delivers the result or the cause chain.
-/// The spawn's charge is released except what the delivered owners keep.
-#[expect(clippy::unreachable, reason = "join runs before end take")]
-unsafe fn consume(context: *mut Context, h: *mut HelperH, dest: Option<*mut u8>) -> (bool, Causes) {
-    // SAFETY: the owner consumes the sole handle once.
-    unsafe {
-        let u = unit();
-        u.ctx.wait_sub();
-        let HelperH {
-            state,
-            charge: mut held,
-            ..
-        } = *Box::from_raw(h);
-        let JoinState::Ended(outcome) = state else {
-            unreachable!("join before end take")
-        };
-        let JoinOutcome {
-            ended,
-            terms,
-            value,
-        } = *outcome;
-        if let Some((donor, _)) = terms.resources.and_then(|r| r.donor) {
-            crate::steps::settle(donor, ended.residual);
-        }
-        let mut chain = Causes::default();
-        if !ended.failed {
-            let v = &value;
-            if let Some(dest) = dest
-                && !dest.is_null()
-            {
-                let s = live_charge(v.item().as_ptr(), &terms.layout.owners);
-                let payer = held.partition(s);
-                unpack(
-                    context,
-                    payer,
-                    v.item(),
-                    v.item_sockets(),
-                    dest,
-                    terms.layout.bytes,
-                    &terms.layout.owners,
-                );
-            } else {
-                drop_packed_owners(
-                    context,
-                    u,
-                    v.item().as_ptr(),
-                    &terms.layout.owners,
-                    v.item_sockets(),
-                );
-            }
-        } else if dest.is_some() {
-            for cause in ended.causes {
-                let cell = Cell::prepaid(held.partition(charge::CAUSE_CELL));
-                cause.unpack_into(&*context, &mut held, cell.as_ptr());
-                chain.append(cell);
-            }
-        }
-        u.ctx.drop_value(value);
-        drop(held);
-        (ended.failed, chain)
-    }
-}
-
-/// `join` on a helper's handle; `REC` and `resumed` as `wait_end`'s.
-#[inline(always)]
-pub(crate) unsafe fn join<const REC: bool>(
-    context: *mut Context,
-    task: *mut tasks::TaskHandle,
-    result: *mut u8,
-    site: u64,
-    resumed: bool,
-) -> Option<tasks::Join> {
-    let h = helper_of(task);
-    // SAFETY: as `hirsel_core_join`.
-    unsafe {
-        if !wait_end::<REC>(context, h, site, false, resumed)? {
-            return Some(tasks::Join {
-                kind: 0,
-                causes: ptr::null_mut(),
-                status: 1,
-            });
-        }
-        let (failed, chain) = consume(context, h, Some(result));
-        let cancelled = chain.iter().next().is_some_and(|c| c.kind() == CANCELLED);
-        Some(tasks::Join {
-            kind: if cancelled { 2 } else { u8::from(failed) },
-            causes: chain.into_raw(),
-            status: 0,
-        })
-    }
-}
-
-/// `task.try_join` on a helper's handle: take what has reached the unit, then
-/// join an ended helper as `join` does, or record a JOIN poll and keep the handle.
-/// # Safety
-/// As `hirsel_core_try_join`.
-pub(crate) unsafe fn try_join(
-    context: *mut Context,
-    task: *mut tasks::TaskHandle,
-    result: *mut u8,
-) -> tasks::TryJoin {
-    let h = helper_of(task);
-    // SAFETY: as `hirsel_core_try_join`; the owner pins the handle.
-    unsafe {
-        let u = unit();
-        if matches!((*h).state, JoinState::Running(_)) {
-            u.reach();
-            pump(u);
-        }
-        if !matches!((*h).state, JoinState::Ended(_)) {
-            return tasks::TryJoin::running(0);
-        }
-        let (failed, chain) = consume(context, h, Some(result));
-        let cancelled = chain.iter().next().is_some_and(|c| c.kind() == CANCELLED);
-        tasks::TryJoin {
-            kind: if cancelled { 2 } else { u8::from(failed) },
-            causes: chain.into_raw(),
-        }
-    }
-}
+mod join;
+use join::consume;
+pub(crate) use join::{join, try_join};
 
 #[doc(hidden)]
 #[path = "units_lang_cause.rs"]

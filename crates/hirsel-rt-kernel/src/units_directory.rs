@@ -158,6 +158,20 @@ impl UnitDirectory {
         debug_assert!(previous.is_none());
     }
 
+    pub(super) fn claim_initial_key(
+        &self,
+        id: u32,
+        execution: &crate::run_stop::Execution,
+    ) -> UnitKey {
+        let mut claims = self
+            .claims
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = UnitKey::new(id, claims.first_generation);
+        claims.join(ptr::from_ref(execution).addr(), key);
+        key
+    }
+
     pub(super) fn next_generation(&self) -> u64 {
         self.claims
             .lock()
@@ -577,6 +591,18 @@ impl Unit {
     }
 }
 
+#[cfg(feature = "sim-world")]
+pub(super) fn publish_initial_job(
+    p: &Pool,
+    unit: UnitPin,
+    key: UnitKey,
+    view: Arc<RunView>,
+    execution: &crate::run_stop::Execution,
+    dispatch: Dispatch,
+) {
+    publish_unit(p, unit, key, view, execution, dispatch);
+}
+
 #[expect(clippy::unwrap_used, reason = "creation stamps created_ns")]
 fn publish_unit(
     p: &Pool,
@@ -604,6 +630,11 @@ fn publish_unit(
             S_CREATE_NS,
             now() - unsafe { unit.local() }.created_ns.get().unwrap(),
         );
+    }
+    #[cfg(feature = "sim-world")]
+    if crate::sim_hooks::is_active() {
+        let _ = crate::sim_hooks::on_unit_spawned(key);
+        return;
     }
     enqueue(p, &unit);
 }

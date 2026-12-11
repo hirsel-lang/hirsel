@@ -6,7 +6,7 @@ use crate::{
     Context,
     funding::{Payer, charge::HandedOver},
 };
-use hirsel_rt_reactor::Sockets;
+pub use hirsel_rt_reactor::Sockets;
 
 /// The grants a helper inherits from the Unit that spawns it.
 #[derive(Clone)]

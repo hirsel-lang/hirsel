@@ -9,13 +9,18 @@ pub struct TestChooser {
 }
 
 impl TestChooser {
-    pub fn from_launch() -> Option<Self> {
-        let seed = std::env::var(TEST_SCHEDULE_ENV).ok()?.parse().ok()?;
-        Some(Self {
+    /// Construct a deterministic intra-Unit task chooser from a pre-derived seed.
+    pub fn from_seed(seed: u64) -> Self {
+        Self {
             // "hirselT1" is the v1 test scheduler's SplitMix stream.
             draw: SplitMix64::new(seed, u64::from_be_bytes(*b"hirselT1")),
             remaining: 0,
-        })
+        }
+    }
+
+    pub fn from_launch() -> Option<Self> {
+        let seed = std::env::var(TEST_SCHEDULE_ENV).ok()?.parse().ok()?;
+        Some(Self::from_seed(seed))
     }
 
     fn next(&mut self) -> usize {

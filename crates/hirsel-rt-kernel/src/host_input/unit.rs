@@ -40,7 +40,7 @@ impl UnitArrival {
 #[inline(always)]
 pub(crate) fn unit_pending(unit: &LangUnit) -> bool {
     let pending = unit.ctx.port.pending();
-    #[cfg(any(feature = "unit-check", feature = "testing"))]
+    #[cfg(any(feature = "unit-check", feature = "testing", feature = "sim-world"))]
     let pending = pending || unit.ctx.has_reached();
     #[cfg(feature = "record")]
     let pending = pending || unit.ctx.parking;
@@ -69,7 +69,12 @@ pub(crate) unsafe fn pump_unit(
         if took_replay {
             continue;
         }
-        #[cfg(any(feature = "unit-check", feature = "testing", feature = "record"))]
+        #[cfg(any(
+            feature = "unit-check",
+            feature = "testing",
+            feature = "record",
+            feature = "sim-world"
+        ))]
         u.ctx.hold_published();
         if u.ctx.port.arm() {
             return;

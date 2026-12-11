@@ -49,6 +49,41 @@ pub enum WorldProviderKind {
     Random,
 }
 
+/// Strictly ordered cross-Unit arrival lanes preserving CONC-15 / CONC-17 ordering laws.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ArrivalLaneKey {
+    /// Per-connection FIFO (CONC-17: items, close, and seal-answer stay FIFO per connection).
+    ConnToOwner { conn: SimObjectId, owner: SimUnitId },
+    /// Waiting-send settlements back to sender.
+    ConnSettleToSender {
+        conn: SimObjectId,
+        sender: SimUnitId,
+    },
+    /// Helper cancellation request (at most 1).
+    HelperCancel { child: SimUnitId },
+    /// Helper terminal result delivery (at most 1).
+    HelperEnd { child: SimUnitId, parent: SimUnitId },
+    /// Cross-Unit `Shared` last-release refund to home (per-sender FIFO).
+    SharedRefund { from: SimUnitId, home: SimUnitId },
+    /// Connection `LastRelease` charge refund to owner.
+    ConnLastRelease { conn: SimObjectId, owner: SimUnitId },
+    /// P2 forward slot: cross-Unit `Posted[T]` last-release refund to home.
+    PostedRefund { from: SimUnitId, home: SimUnitId },
+}
+
+impl ArrivalLaneKey {
+    /// The receiving Unit whose port this arrival lane targets.
+    pub const fn target_unit(self) -> SimUnitId {
+        match self {
+            Self::ConnToOwner { owner, .. } | Self::ConnLastRelease { owner, .. } => owner,
+            Self::ConnSettleToSender { sender, .. } => sender,
+            Self::HelperCancel { child } => child,
+            Self::HelperEnd { parent, .. } => parent,
+            Self::SharedRefund { home, .. } | Self::PostedRefund { home, .. } => home,
+        }
+    }
+}
+
 /// Complete catalogue of cross-Unit synchronization and scheduling points.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CrossingKind {
@@ -103,7 +138,33 @@ impl CrossingPoint {
 #[cfg(feature = "sim-world")]
 mod active {
     use super::*;
+    use crate::unit::{
+        UnitKey,
+        ledger::{ArrivalRef, PortRef},
+    };
     use std::cell::Cell;
+
+    /// Opaque intercepted cross-Unit arrival held by `InFlightArrivals` until
+    /// `SimCoordinator` chooses `SimMove::DeliverArrival(lane)`.
+    pub struct SimArrival {
+        port: PortRef,
+        arrival: ArrivalRef,
+    }
+
+    impl SimArrival {
+        pub(crate) fn new(port: PortRef, arrival: ArrivalRef) -> Self {
+            Self { port, arrival }
+        }
+
+        pub(crate) fn into_arrival(self) -> ArrivalRef {
+            self.arrival
+        }
+
+        /// Deliver this arrival directly into its target Unit's port.
+        pub fn deliver(self) {
+            self.port.publish_direct(self.arrival);
+        }
+    }
 
     /// Callbacks installed by `hirsel-rt-sim` on the single simulated worker thread.
     #[derive(Clone, Copy)]
@@ -114,6 +175,14 @@ mod active {
         pub next_clock_id: fn() -> SimClockId,
         pub next_event_seq: fn() -> SimEventSeq,
         pub now_world_ns: fn() -> u64,
+        pub on_unit_spawned: fn(UnitKey) -> SimUnitId,
+        pub unit_id_for_key: fn(UnitKey) -> Option<SimUnitId>,
+        pub current_unit_id: fn() -> Option<SimUnitId>,
+        pub intra_unit_task_seed: fn() -> Option<u64>,
+        pub enqueue_arrival: fn(ArrivalLaneKey, SimArrival) -> Result<(), SimArrival>,
+        pub register_object: fn(usize) -> SimObjectId,
+        pub object_id: fn(usize) -> SimObjectId,
+        pub unregister_object: fn(usize),
     }
 
     thread_local! {
@@ -195,13 +264,63 @@ mod active {
     pub fn now_world_ns() -> Option<u64> {
         SIM_HOOKS.get().map(|hooks| (hooks.now_world_ns)())
     }
+
+    #[inline(always)]
+    pub fn on_unit_spawned(key: UnitKey) -> Option<SimUnitId> {
+        SIM_HOOKS.get().map(|hooks| (hooks.on_unit_spawned)(key))
+    }
+
+    #[inline(always)]
+    pub fn unit_id_for_key(key: UnitKey) -> Option<SimUnitId> {
+        SIM_HOOKS
+            .get()
+            .and_then(|hooks| (hooks.unit_id_for_key)(key))
+    }
+
+    #[inline(always)]
+    pub fn current_unit_id() -> Option<SimUnitId> {
+        SIM_HOOKS.get().and_then(|hooks| (hooks.current_unit_id)())
+    }
+
+    #[inline(always)]
+    pub fn intra_unit_task_seed() -> Option<u64> {
+        SIM_HOOKS
+            .get()
+            .and_then(|hooks| (hooks.intra_unit_task_seed)())
+    }
+
+    #[inline(always)]
+    pub fn enqueue_arrival(lane: ArrivalLaneKey, arrival: SimArrival) -> Result<(), SimArrival> {
+        match SIM_HOOKS.get() {
+            Some(hooks) => (hooks.enqueue_arrival)(lane, arrival),
+            None => Err(arrival),
+        }
+    }
+
+    #[inline(always)]
+    pub fn register_object(addr: usize) -> Option<SimObjectId> {
+        SIM_HOOKS.get().map(|hooks| (hooks.register_object)(addr))
+    }
+
+    #[inline(always)]
+    pub fn object_id(addr: usize) -> Option<SimObjectId> {
+        SIM_HOOKS.get().map(|hooks| (hooks.object_id)(addr))
+    }
+
+    #[inline(always)]
+    pub fn unregister_object(addr: usize) {
+        if let Some(hooks) = SIM_HOOKS.get() {
+            (hooks.unregister_object)(addr);
+        }
+    }
 }
 
 #[cfg(feature = "sim-world")]
 pub use active::{
-    SimHooks, SimHooksGuard, alloc_clock_id, alloc_event_seq, alloc_object_id, alloc_unit_id,
-    install_sim_hooks, is_active, now_world_ns, on_crossing, on_register_publish, on_register_read,
-    on_step_slice,
+    SimArrival, SimHooks, SimHooksGuard, alloc_clock_id, alloc_event_seq, alloc_object_id,
+    alloc_unit_id, current_unit_id, enqueue_arrival, install_sim_hooks, intra_unit_task_seed,
+    is_active, now_world_ns, object_id, on_crossing, on_register_publish, on_register_read,
+    on_step_slice, on_unit_spawned, register_object, unit_id_for_key, unregister_object,
 };
 
 #[cfg(not(feature = "sim-world"))]
@@ -255,6 +374,34 @@ pub const fn alloc_event_seq() -> Option<SimEventSeq> {
 pub const fn now_world_ns() -> Option<u64> {
     None
 }
+
+#[cfg(not(feature = "sim-world"))]
+#[inline(always)]
+pub const fn current_unit_id() -> Option<SimUnitId> {
+    None
+}
+
+#[cfg(not(feature = "sim-world"))]
+#[inline(always)]
+pub const fn intra_unit_task_seed() -> Option<u64> {
+    None
+}
+
+#[cfg(not(feature = "sim-world"))]
+#[inline(always)]
+pub const fn register_object(_addr: usize) -> Option<SimObjectId> {
+    None
+}
+
+#[cfg(not(feature = "sim-world"))]
+#[inline(always)]
+pub const fn object_id(_addr: usize) -> Option<SimObjectId> {
+    None
+}
+
+#[cfg(not(feature = "sim-world"))]
+#[inline(always)]
+pub fn unregister_object(_addr: usize) {}
 
 #[cfg(test)]
 mod tests {

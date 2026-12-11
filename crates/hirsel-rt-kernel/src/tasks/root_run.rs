@@ -224,14 +224,21 @@ unsafe fn open_root(
         None => Readies::standalone(key, view),
     };
     let mut operations = RunOperations {
-        test_chooser: if unit.is_none() {
+        test_chooser: {
             #[cfg(feature = "record")]
             let unrecorded = group.is_none();
             #[cfg(not(feature = "record"))]
             let unrecorded = true;
-            unrecorded.then(TestChooser::from_launch).flatten()
-        } else {
-            None
+            if unrecorded {
+                #[cfg(feature = "sim-world")]
+                let sim_chooser =
+                    crate::sim_hooks::intra_unit_task_seed().map(TestChooser::from_seed);
+                #[cfg(not(feature = "sim-world"))]
+                let sim_chooser = None;
+                sim_chooser.or_else(|| unit.is_none().then(TestChooser::from_launch).flatten())
+            } else {
+                None
+            }
         },
         provider,
         #[cfg(any(feature = "unit-check", feature = "testing"))]

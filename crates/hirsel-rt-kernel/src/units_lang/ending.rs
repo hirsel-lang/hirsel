@@ -96,8 +96,21 @@ unsafe fn request_cancel(task: *mut tasks::TaskHandle) {
         if unit().unstarted.contains_key(&h.addr()) {
             return;
         }
+        #[cfg(feature = "sim-world")]
+        let child_id = if crate::sim_hooks::is_active() {
+            Some(super::helper_sim_id(h))
+        } else {
+            None
+        };
         if let JoinState::Running(Some(port)) = &(*h).state {
             port.request_cancel();
+        }
+        #[cfg(feature = "sim-world")]
+        if let Some(child_id) = child_id {
+            crate::sim_hooks::on_crossing(crate::sim_hooks::CrossingPoint::after(
+                crate::sim_hooks::CrossingKind::UnitCancel(child_id),
+                None,
+            ));
         }
     }
 }

@@ -437,6 +437,13 @@ impl Execution {
         execution
     }
 
+    #[cfg(feature = "sim-world")]
+    pub fn for_sim_units(run: &'static (dyn Fn() -> u8 + Sync)) -> Self {
+        let mut execution = Self::contained();
+        execution.launch = Some(Box::new(Launch { run }));
+        execution
+    }
+
     pub(crate) fn bind_lane_wake(&mut self, wake: impl Fn() + Send + Sync + 'static) {
         self.generation.end.wake_lanes = Some(Box::new(wake));
     }

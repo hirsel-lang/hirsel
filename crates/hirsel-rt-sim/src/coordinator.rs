@@ -1,9 +1,18 @@
-//! Single-worker deterministic `SimCoordinator` state machine foundation.
-use crate::profile::{DOMAIN_UNIT_TASKS, SimProfile, derive_seed};
-use hirsel_rt_kernel::sim_hooks::{
-    CrossingPoint, SimClockId, SimEventSeq, SimObjectId, SimUnitId, WorldProviderKind,
+//! Single-worker deterministic `SimCoordinator` state machine (P1 §1.4).
+use crate::{
+    arrivals::{ArrivalLaneKey, HeldArrival, InFlightArrivals},
+    chooser::{ChoiceContext, SimChooser, SimScript},
+    profile::{DOMAIN_UNIT_TASKS, SimProfile, derive_seed},
+    trace::{SimDeadlock, SimDeadlockUnit, SimTraceRecorder},
 };
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use hirsel_rt_kernel::{
+    sim_hooks::{
+        CrossingPoint, SimArrival, SimClockId, SimEventSeq, SimObjectId, SimUnitId,
+        WorldProviderKind,
+    },
+    unit::UnitKey,
+};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Execution state of a Unit managed by `SimCoordinator`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,26 +41,6 @@ pub enum ParkReason {
     LegacyServedPort,
 }
 
-/// Strictly ordered arrival lanes preserving CONC-15 / CONC-17 ordering laws.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum ArrivalLaneKey {
-    /// Per-connection FIFO (CONC-17: items/close/seal-answer stay FIFO per connection).
-    ConnToOwner { conn: SimObjectId, owner: SimUnitId },
-    /// Waiting-send settlements back to sender.
-    ConnSettleToSender {
-        conn: SimObjectId,
-        sender: SimUnitId,
-    },
-    /// Helper cancellation request (at most 1).
-    HelperCancel { child: SimUnitId },
-    /// Helper terminal result delivery (at most 1).
-    HelperEnd { child: SimUnitId, parent: SimUnitId },
-    /// Cross-Unit `Shared` last-release refund to home (per-sender FIFO).
-    SharedRefund { from: SimUnitId, home: SimUnitId },
-    /// Connection `LastRelease` charge refund to owner.
-    ConnLastRelease { conn: SimObjectId, owner: SimUnitId },
-}
-
 /// Canonical scheduling move available to the cross-Unit chooser.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SimMove {
@@ -65,14 +54,8 @@ pub struct SimUnitEntry {
     pub id: SimUnitId,
     pub state: UnitSimState,
     pub crossings: u64,
-}
-
-/// One in-flight cross-Unit arrival queued on its `ArrivalLaneKey`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct HeldArrival {
-    pub seq: SimEventSeq,
-    pub enqueued_step: u64,
-    pub tag: u64,
+    pub last_crossing: Option<CrossingPoint>,
+    pub blocked_object: Option<SimObjectId>,
 }
 
 /// Recorded crossing event observed by `SimCoordinator`.
@@ -84,10 +67,11 @@ pub struct CrossingRecord {
     pub point: CrossingPoint,
 }
 
-/// Deterministic single-worker coordinator foundation for P1 Cross-Unit DST.
+/// Deterministic single-worker coordinator for P1 Cross-Unit DST.
 pub struct SimCoordinator {
     pub root_seed: u64,
     pub profile: SimProfile,
+    pub chooser: SimChooser,
     pub now_world_ns: u64,
     pub next_unit_id: u64,
     pub next_object_id: u64,
@@ -95,14 +79,24 @@ pub struct SimCoordinator {
     pub next_event_seq: u64,
     pub step_count: u64,
     pub current_unit: Option<SimUnitId>,
+    pub last_unit: Option<SimUnitId>,
+    pub last_crossing: Option<CrossingPoint>,
     /// All live and ended Units indexed by stable `SimUnitId` (canonical ascending order).
     pub units: BTreeMap<SimUnitId, SimUnitEntry>,
     /// Canonical sorted set of currently `Runnable` Units.
     pub ready_units: BTreeSet<SimUnitId>,
     /// Cross-Unit arrivals held before becoming visible to the target Unit.
-    pub in_flight: BTreeMap<ArrivalLaneKey, VecDeque<HeldArrival>>,
+    pub in_flight: InFlightArrivals,
     /// Observed crossing points in exact execution order.
     pub crossing_log: Vec<CrossingRecord>,
+    /// Optional compact decision recorder for replay & S4 schedule minimization.
+    pub recorder: Option<SimTraceRecorder>,
+    /// Fast `UnitKey` -> `SimUnitId` lookup (never iterated for scheduling order).
+    key_to_unit: HashMap<u64, SimUnitId>,
+    /// Canonical `SimUnitId` -> `UnitKey` mapping.
+    unit_to_key: BTreeMap<SimUnitId, UnitKey>,
+    /// Runtime pointer address -> deterministic `SimObjectId` lookup for `Shared` nodes.
+    object_ids: HashMap<usize, SimObjectId>,
 }
 
 impl SimCoordinator {
@@ -111,9 +105,20 @@ impl SimCoordinator {
     }
 
     pub fn with_profile(root_seed: u64, profile: SimProfile) -> Self {
+        let chooser = SimChooser::new(root_seed, profile.strategy, profile.max_arrival_deferral);
+        Self::with_chooser(root_seed, profile, chooser)
+    }
+
+    pub fn with_script(root_seed: u64, profile: SimProfile, script: SimScript) -> Self {
+        let chooser = SimChooser::from_script(root_seed, script, profile.max_arrival_deferral);
+        Self::with_chooser(root_seed, profile, chooser)
+    }
+
+    fn with_chooser(root_seed: u64, profile: SimProfile, chooser: SimChooser) -> Self {
         Self {
             root_seed,
             profile,
+            chooser,
             now_world_ns: 0,
             next_unit_id: 0,
             next_object_id: 0,
@@ -121,11 +126,26 @@ impl SimCoordinator {
             next_event_seq: 0,
             step_count: 0,
             current_unit: None,
+            last_unit: None,
+            last_crossing: None,
             units: BTreeMap::new(),
             ready_units: BTreeSet::new(),
-            in_flight: BTreeMap::new(),
+            in_flight: InFlightArrivals::new(),
             crossing_log: Vec::new(),
+            recorder: None,
+            key_to_unit: HashMap::new(),
+            unit_to_key: BTreeMap::new(),
+            object_ids: HashMap::new(),
         }
+    }
+
+    /// Enable decision recording (`verbose = true` keeps full `SimDecision` metadata).
+    pub fn enable_recording(&mut self, verbose: bool) {
+        self.recorder = Some(if verbose {
+            SimTraceRecorder::verbose()
+        } else {
+            SimTraceRecorder::compact()
+        });
     }
 
     pub fn alloc_unit_id(&mut self) -> SimUnitId {
@@ -169,10 +189,58 @@ impl SimCoordinator {
                 id,
                 state: UnitSimState::Runnable,
                 crossings: 0,
+                last_crossing: None,
+                blocked_object: None,
             },
         );
         self.ready_units.insert(id);
         id
+    }
+
+    /// Register a pool Unit identified by `key`, assigning its monotonic `SimUnitId`.
+    pub fn register_unit_for_key(&mut self, key: UnitKey) -> SimUnitId {
+        let raw_key = key_raw(key);
+        if let Some(&existing) = self.key_to_unit.get(&raw_key) {
+            return existing;
+        }
+        let id = self.register_unit();
+        self.key_to_unit.insert(raw_key, id);
+        self.unit_to_key.insert(id, key);
+        id
+    }
+
+    pub fn unit_id_for_key(&self, key: UnitKey) -> Option<SimUnitId> {
+        if key == UnitKey::NONE {
+            return None;
+        }
+        self.key_to_unit.get(&key_raw(key)).copied()
+    }
+
+    pub fn unit_key_for(&self, id: SimUnitId) -> Option<UnitKey> {
+        self.unit_to_key.get(&id).copied()
+    }
+
+    pub fn is_unit_parked(&self, id: SimUnitId) -> bool {
+        self.units
+            .get(&id)
+            .is_some_and(|e| matches!(e.state, UnitSimState::Parked(_)))
+    }
+
+    pub fn register_object_addr(&mut self, addr: usize) -> SimObjectId {
+        let id = self.alloc_object_id();
+        self.object_ids.insert(addr, id);
+        id
+    }
+
+    pub fn object_id_for_addr(&mut self, addr: usize) -> SimObjectId {
+        if let Some(&id) = self.object_ids.get(&addr) {
+            return id;
+        }
+        self.register_object_addr(addr)
+    }
+
+    pub fn unregister_object_addr(&mut self, addr: usize) {
+        self.object_ids.remove(&addr);
     }
 
     /// Transition `id` from `Runnable` into `Running`.
@@ -186,6 +254,7 @@ impl SimCoordinator {
         self.ready_units.remove(&id);
         entry.state = UnitSimState::Running;
         self.current_unit = Some(id);
+        self.last_unit = Some(id);
         true
     }
 
@@ -247,47 +316,80 @@ impl SimCoordinator {
         true
     }
 
-    /// Hold a cross-Unit arrival on `lane` in strict per-lane FIFO order.
+    /// Hold a synthetic cross-Unit arrival on `lane` in strict per-lane FIFO order.
     pub fn enqueue_arrival(&mut self, lane: ArrivalLaneKey, tag: u64) -> SimEventSeq {
         let seq = self.alloc_event_seq();
-        let entry = HeldArrival {
-            seq,
-            enqueued_step: self.step_count,
-            tag,
-        };
-        self.in_flight.entry(lane).or_default().push_back(entry);
+        self.in_flight
+            .enqueue(lane, seq, self.step_count, tag, None);
+        seq
+    }
+
+    /// Hold a live runtime cross-Unit arrival on `lane` in strict per-lane FIFO order.
+    pub fn enqueue_sim_arrival(
+        &mut self,
+        lane: ArrivalLaneKey,
+        arrival: SimArrival,
+    ) -> SimEventSeq {
+        let seq = self.alloc_event_seq();
+        self.in_flight
+            .enqueue(lane, seq, self.step_count, seq.0, Some(arrival));
         seq
     }
 
     /// Pop the oldest arrival from `lane`, removing empty lanes from the map.
     pub fn pop_arrival(&mut self, lane: ArrivalLaneKey) -> Option<HeldArrival> {
-        let queue = self.in_flight.get_mut(&lane)?;
-        let item = queue.pop_front();
-        if queue.is_empty() {
-            self.in_flight.remove(&lane);
-        }
-        item
+        self.in_flight.pop_front(lane)
     }
 
     /// Canonical sorted list of currently eligible moves: runnable Units in
     /// ascending `SimUnitId` order followed by non-empty arrival lanes in
     /// ascending `ArrivalLaneKey` order.
     pub fn eligible_moves(&self) -> Vec<SimMove> {
-        let mut moves = Vec::with_capacity(self.ready_units.len() + self.in_flight.len());
+        let mut moves = Vec::with_capacity(self.ready_units.len() + self.in_flight.lane_count());
         for &unit in &self.ready_units {
             moves.push(SimMove::RunUnit(unit));
         }
-        for (&lane, queue) in &self.in_flight {
-            if !queue.is_empty() {
-                moves.push(SimMove::DeliverArrival(lane));
-            }
+        for lane in self.in_flight.non_empty_lanes() {
+            moves.push(SimMove::DeliverArrival(lane));
         }
         moves
     }
 
+    /// Whether at least one other Unit is runnable or an in-flight arrival awaits delivery.
+    pub fn has_other_eligible_moves(&self) -> bool {
+        !self.in_flight.is_empty()
+            || self
+                .ready_units
+                .iter()
+                .any(|&u| Some(u) != self.current_unit)
+    }
+
+    /// Choose the next move via `SimChooser`, recording the decision if a recorder is installed.
+    pub fn pick_next_move(&mut self) -> Option<SimMove> {
+        let eligible = self.eligible_moves();
+        if eligible.is_empty() {
+            return None;
+        }
+        let overdue = self
+            .in_flight
+            .overdue_lanes(self.step_count, self.chooser.max_arrival_deferral());
+        let ctx = ChoiceContext {
+            eligible_moves: &eligible,
+            ready_unit_count: self.ready_units.len(),
+            last_unit: self.last_unit,
+            last_crossing: self.last_crossing,
+            overdue_lanes: &overdue,
+        };
+        let (ix, chosen) = self.chooser.pick(&ctx)?;
+        if let Some(recorder) = self.recorder.as_mut() {
+            recorder.record(self.step_count, ix, eligible.len(), chosen, 0);
+        }
+        Some(chosen)
+    }
+
     /// Whole-world quiescence predicate: no runnable Units and no in-flight arrivals.
     pub fn is_quiescent(&self) -> bool {
-        self.ready_units.is_empty() && self.in_flight.values().all(VecDeque::is_empty)
+        self.ready_units.is_empty() && self.in_flight.is_empty()
     }
 
     /// Whether any registered Unit has not yet reached `Done`.
@@ -302,13 +404,76 @@ impl SimCoordinator {
         self.is_quiescent() && self.has_live_units()
     }
 
+    /// All remaining live `UnitKey`s in canonical ascending `SimUnitId` order.
+    pub fn live_unit_keys(&self) -> Vec<UnitKey> {
+        self.units
+            .values()
+            .filter(|entry| entry.state != UnitSimState::Done)
+            .filter_map(|entry| self.unit_to_key.get(&entry.id).copied())
+            .collect()
+    }
+
+    /// Build a structured `SimDeadlock` snapshot of all live Units.
+    pub fn build_deadlock(&self) -> SimDeadlock {
+        let live_units = self
+            .units
+            .values()
+            .filter(|entry| entry.state != UnitSimState::Done)
+            .map(|entry| {
+                let mut blocked_objects = Vec::new();
+                if let Some(obj) = entry.blocked_object {
+                    blocked_objects.push(obj);
+                }
+                if let UnitSimState::Parked(ParkReason::WorldProvider { obj, .. }) = entry.state
+                    && !blocked_objects.contains(&obj)
+                {
+                    blocked_objects.push(obj);
+                }
+                SimDeadlockUnit {
+                    id: entry.id,
+                    state: entry.state,
+                    crossings: entry.crossings,
+                    last_crossing: entry.last_crossing,
+                    blocked_objects,
+                }
+            })
+            .collect();
+        SimDeadlock {
+            root_seed: self.root_seed,
+            profile: self.profile,
+            now_world_ns: self.now_world_ns,
+            step_count: self.step_count,
+            live_units,
+        }
+    }
+
+    /// Drop any remaining in-flight arrivals cleanly before pool teardown.
+    pub fn clear_in_flight(&mut self) {
+        self.in_flight.clear();
+    }
+
     /// Record a crossing point observed on the active simulated worker.
     pub fn record_crossing(&mut self, point: CrossingPoint) {
         self.step_count += 1;
+        self.last_crossing = Some(point);
         if let Some(id) = self.current_unit
             && let Some(entry) = self.units.get_mut(&id)
         {
             entry.crossings += 1;
+            entry.last_crossing = Some(point);
+            match point.phase {
+                hirsel_rt_kernel::sim_hooks::CrossingPhase::Before => {
+                    entry.blocked_object = point.object;
+                }
+                hirsel_rt_kernel::sim_hooks::CrossingPhase::After => {
+                    if !matches!(
+                        point.kind,
+                        hirsel_rt_kernel::sim_hooks::CrossingKind::StepSlice
+                    ) {
+                        entry.blocked_object = None;
+                    }
+                }
+            }
         }
         self.crossing_log.push(CrossingRecord {
             step: self.step_count,
@@ -319,9 +484,15 @@ impl SimCoordinator {
     }
 }
 
+#[inline]
+fn key_raw(key: UnitKey) -> u64 {
+    (u64::from(key.generation()) << 32) | u64::from(key.slot())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hirsel_rt_kernel::sim_hooks::CrossingKind;
 
     #[test]
     fn eligible_moves_and_arrivals_follow_canonical_id_ordering() {
@@ -381,8 +552,8 @@ mod tests {
         // Per-connection FIFO preserved on pop.
         assert_eq!(coord.pop_arrival(lane_conn_b).map(|a| a.tag), Some(10));
         assert_eq!(coord.pop_arrival(lane_conn_b).map(|a| a.tag), Some(20));
-        assert_eq!(coord.pop_arrival(lane_conn_b), None);
-        assert!(!coord.in_flight.contains_key(&lane_conn_b));
+        assert!(coord.pop_arrival(lane_conn_b).is_none());
+        assert!(!coord.in_flight.contains_lane(&lane_conn_b));
     }
 
     #[test]
@@ -394,13 +565,25 @@ mod tests {
         assert!(!coord.is_deadlocked());
 
         assert!(coord.mark_running(u0));
+        coord.record_crossing(CrossingPoint::before(
+            CrossingKind::ConnRecv(SimObjectId(0)),
+            Some(SimObjectId(0)),
+        ));
         assert!(coord.park_unit(u0, ParkReason::LedgerWait));
         assert!(coord.mark_running(u1));
+        coord.record_crossing(CrossingPoint::before(
+            CrossingKind::ConnRecv(SimObjectId(1)),
+            Some(SimObjectId(1)),
+        ));
         assert!(coord.park_unit(u1, ParkReason::LedgerWait));
 
         assert!(coord.is_quiescent());
         assert!(coord.has_live_units());
         assert!(coord.is_deadlocked());
+        let dl = coord.build_deadlock();
+        assert_eq!(dl.live_units.len(), 2);
+        assert_eq!(dl.live_units[0].blocked_objects, vec![SimObjectId(0)]);
+        assert_eq!(dl.live_units[1].blocked_objects, vec![SimObjectId(1)]);
 
         // An in-flight arrival breaks quiescence until delivered.
         let lane = ArrivalLaneKey::HelperCancel { child: u1 };

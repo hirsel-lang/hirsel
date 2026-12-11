@@ -146,6 +146,8 @@ pub struct ConnCore {
     cleaned: std::sync::atomic::AtomicBool,
     slow: Mutex<Slow>,
     side: UnsafeCell<Side>,
+    #[cfg(feature = "sim-world")]
+    sim_id: crate::sim_hooks::SimObjectId,
     #[cfg(feature = "unit-check")]
     pub(crate) label: String,
 }
@@ -375,6 +377,17 @@ impl ConnCore {
         // holds two of these at once.
         unsafe { &mut *self.side.get() }
     }
+
+    #[cfg(feature = "sim-world")]
+    pub(crate) fn sim_id(&self) -> crate::sim_hooks::SimObjectId {
+        self.sim_id
+    }
+
+    #[cfg(not(feature = "sim-world"))]
+    #[inline(always)]
+    pub(crate) fn sim_id(&self) -> crate::sim_hooks::SimObjectId {
+        crate::sim_hooks::SimObjectId(0)
+    }
 }
 
 /// The owner's handle: receive, seal, clean.
@@ -584,6 +597,8 @@ impl UnitCtx {
                 seal_taken: false,
                 sealed: false,
             }),
+            #[cfg(feature = "sim-world")]
+            sim_id: crate::sim_hooks::alloc_object_id().unwrap_or_default(),
             #[cfg(feature = "unit-check")]
             label,
         });
@@ -644,7 +659,18 @@ impl UnitCtx {
             self.drop_value(v);
             return Sent::Bounds;
         }
-        match c.room.admit_fast(&c.hot.word, bytes) {
+        #[cfg(feature = "sim-world")]
+        let sim_kind = {
+            let id = c.sim_id();
+            let kind = if blocking {
+                crate::sim_hooks::CrossingKind::ConnSend(id)
+            } else {
+                crate::sim_hooks::CrossingKind::ConnTrySend(id)
+            };
+            crate::sim_hooks::on_crossing(crate::sim_hooks::CrossingPoint::before(kind, Some(id)));
+            (kind, id)
+        };
+        let result = match c.room.admit_fast(&c.hot.word, bytes) {
             Ok(w) => {
                 Self::pay_into_room(c, &mut v);
                 Self::publish_item(c, w, Outgoing::Ledger(v), bytes);
@@ -652,7 +678,13 @@ impl UnitCtx {
             }
             Err(w) if w & SEALED != 0 => Sent::Closed(v),
             Err(_) => self.issue_slow(c, Outgoing::Ledger(v), bytes, blocking),
-        }
+        };
+        #[cfg(feature = "sim-world")]
+        crate::sim_hooks::on_crossing(crate::sim_hooks::CrossingPoint::after(
+            sim_kind.0,
+            Some(sim_kind.1),
+        ));
+        result
     }
 
     /// # Safety
@@ -801,7 +833,7 @@ impl UnitCtx {
                 format!("conn:{}", c.label),
                 format!("settlement:{}:Accepted", wt.label)
             );
-            wt.sender.publish(a);
+            wt.sender.publish_for_conn(a, c.sim_id());
         }
     }
 
@@ -829,7 +861,7 @@ impl UnitCtx {
             format!("conn:{}", c.label),
             format!("settlement:{}:Withdrawn", wt.label)
         );
-        self.port.publish(a);
+        self.port.publish_for_conn(a, c.sim_id());
         Self::serve(c, &mut s);
         true
     }
@@ -838,6 +870,15 @@ impl UnitCtx {
     #[expect(clippy::unwrap_used, reason = "a successful take has a taken item")]
     pub fn receive(&mut self, inbox: &Inbox) -> Received {
         let c = &*inbox.0;
+        #[cfg(feature = "sim-world")]
+        let sim_id = {
+            let id = c.sim_id();
+            crate::sim_hooks::on_crossing(crate::sim_hooks::CrossingPoint::before(
+                crate::sim_hooks::CrossingKind::ConnRecv(id),
+                Some(id),
+            ));
+            id
+        };
         let side = c.side();
         let Some(front) = side.taken.front(c) else {
             return if side.closed {
@@ -865,6 +906,11 @@ impl UnitCtx {
                 &mut c.slow.lock().unwrap_or_else(PoisonError::into_inner),
             );
         }
+        #[cfg(feature = "sim-world")]
+        crate::sim_hooks::on_crossing(crate::sim_hooks::CrossingPoint::after(
+            crate::sim_hooks::CrossingKind::ConnRecv(sim_id),
+            Some(sim_id),
+        ));
         Received::Ok(v)
     }
 }

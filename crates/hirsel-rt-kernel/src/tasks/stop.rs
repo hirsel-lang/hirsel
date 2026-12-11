@@ -30,7 +30,14 @@ pub unsafe fn run_root(
         )
     } {
         Ok(failed) => failed,
-        Err(EndReason::RunStop(stop)) => crate::run_stop::raise(stop),
+        Err(EndReason::RunStop(stop)) => {
+            #[cfg(feature = "sim-world")]
+            if crate::sim_hooks::is_active() {
+                crate::run_stop::record(stop);
+                return 0;
+            }
+            crate::run_stop::raise(stop)
+        }
         Err(EndReason::HostStop) => 0,
     }
 }
@@ -347,6 +354,11 @@ impl Scheduler {
     /// A stackful Unit parks outside the network poller. Give its parked
     /// task frames the same idle grace period before discarding dead pages.
     pub(super) fn park_unit(&mut self, deadline: Option<u64>) {
+        #[cfg(feature = "sim-world")]
+        if crate::sim_hooks::is_active() {
+            crate::units::park(deadline);
+            return;
+        }
         if self.warm.is_null() {
             crate::units::park(deadline);
             return;

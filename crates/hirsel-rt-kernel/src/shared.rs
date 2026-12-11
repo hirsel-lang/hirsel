@@ -138,6 +138,10 @@ pub unsafe extern "C" fn hirsel_core_shared_new(
                 .sum::<u64>();
         let node = header.cast::<u8>().add(COUNT);
         unit.home_node(node.addr(), held);
+        #[cfg(feature = "sim-world")]
+        if crate::sim_hooks::is_active() {
+            let _ = crate::sim_hooks::register_object(node.addr());
+        }
         #[cfg(feature = "record")]
         crate::recording::units::shared_new(
             crate::tasks::running::current_group(),
@@ -192,8 +196,35 @@ pub unsafe extern "C" fn hirsel_core_shared_release(context: *mut Context, node:
                 return;
             }
         }
+        #[cfg(feature = "sim-world")]
+        let crossed_id = if crate::sim_hooks::is_active() {
+            let hdr = &*header(node);
+            let crossed = hdr.count.load(Ordering::Acquire) > 1
+                || (!hdr.home.is_null() && !(*hdr.home).leads_to(&(*tasks::lang_unit()).ctx.port));
+            if crossed {
+                let id = crate::sim_hooks::object_id(node.addr()).unwrap_or_default();
+                crate::sim_hooks::on_crossing(crate::sim_hooks::CrossingPoint::before(
+                    crate::sim_hooks::CrossingKind::SharedLastRelease(id),
+                    Some(id),
+                ));
+                Some(id)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         if last(node) {
-            release_last(&mut *tasks::lang_unit(), context, node);
+            let remote = release_last(&mut *tasks::lang_unit(), context, node);
+            #[cfg(feature = "sim-world")]
+            if remote && let Some(id) = crossed_id {
+                crate::sim_hooks::on_crossing(crate::sim_hooks::CrossingPoint::after(
+                    crate::sim_hooks::CrossingKind::SharedLastRelease(id),
+                    Some(id),
+                ));
+            }
+            #[cfg(not(feature = "sim-world"))]
+            let _ = remote;
         }
     }
 }
@@ -214,8 +245,35 @@ pub(crate) unsafe fn release(unit: &mut LangUnit, context: *mut Context, node: *
             }
             return;
         }
+        #[cfg(feature = "sim-world")]
+        let crossed_id = if crate::sim_hooks::is_active() {
+            let hdr = &*header(node);
+            let crossed = hdr.count.load(Ordering::Acquire) > 1
+                || (!hdr.home.is_null() && !(*hdr.home).leads_to(&unit.ctx.port));
+            if crossed {
+                let id = crate::sim_hooks::object_id(node.addr()).unwrap_or_default();
+                crate::sim_hooks::on_crossing(crate::sim_hooks::CrossingPoint::before(
+                    crate::sim_hooks::CrossingKind::SharedLastRelease(id),
+                    Some(id),
+                ));
+                Some(id)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         if last(node) {
-            release_last(unit, context, node);
+            let remote = release_last(unit, context, node);
+            #[cfg(feature = "sim-world")]
+            if remote && let Some(id) = crossed_id {
+                crate::sim_hooks::on_crossing(crate::sim_hooks::CrossingPoint::after(
+                    crate::sim_hooks::CrossingKind::SharedLastRelease(id),
+                    Some(id),
+                ));
+            }
+            #[cfg(not(feature = "sim-world"))]
+            let _ = remote;
         }
     }
 }
@@ -234,9 +292,10 @@ unsafe fn last(node: *mut u8) -> bool {
 }
 
 /// The last release: clean here when this is home, or home has ended and
-/// forwards here; else send the node home. Each forward on that path was set
-/// by this unit's own end takes, so the choice does not depend on timing.
-unsafe fn release_last(unit: &mut LangUnit, context: *mut Context, node: *mut u8) {
+/// forwards here; else send the node home. Returns `true` when the release was
+/// posted remotely to home. Each forward on that path was set by this unit's
+/// own end takes, so the choice does not depend on timing.
+unsafe fn release_last(unit: &mut LangUnit, context: *mut Context, node: *mut u8) -> bool {
     // SAFETY: the last holder owns the node; its count pins the home port.
     unsafe {
         let home = (*header(node)).home;
@@ -244,8 +303,10 @@ unsafe fn release_last(unit: &mut LangUnit, context: *mut Context, node: *mut u8
             #[cfg(feature = "record")]
             unit.shared_release_take(node.addr());
             clean(unit, context, node);
+            false
         } else {
             (*home).release_shared(node.addr());
+            true
         }
     }
 }
@@ -295,6 +356,8 @@ pub(crate) unsafe fn clean(unit: &mut LangUnit, context: *mut Context, node: *mu
         drop(PortRef::from_raw(home));
         // Home's own node, or a survivor of an ended home helper.
         unit.release_node(node.addr());
+        #[cfg(feature = "sim-world")]
+        crate::sim_hooks::unregister_object(node.addr());
     }
 }
 

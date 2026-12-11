@@ -708,11 +708,22 @@ fn helper_end(
             r.grant.take();
             std::mem::take(&mut r.pins)
         });
+        #[cfg(feature = "sim-world")]
+        let child_sim_id = crate::sim_hooks::current_unit_id().unwrap_or_default();
         ctx.end_join(Box::new(JoinOutcome {
             ended,
             terms,
             value: ret,
+            #[cfg(feature = "sim-world")]
+            child_sim_id,
         }));
+        #[cfg(feature = "sim-world")]
+        if crate::sim_hooks::is_active() {
+            crate::sim_hooks::on_crossing(crate::sim_hooks::CrossingPoint::after(
+                crate::sim_hooks::CrossingKind::UnitEnd(child_sim_id),
+                None,
+            ));
+        }
     }
 }
 

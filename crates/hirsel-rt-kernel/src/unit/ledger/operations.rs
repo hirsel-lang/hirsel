@@ -27,7 +27,12 @@ impl UnitCtx {
             #[cfg(feature = "unit-check")]
             books: Vec::new(),
             first_connection: None,
-            #[cfg(any(feature = "unit-check", feature = "testing", feature = "record"))]
+            #[cfg(any(
+                feature = "unit-check",
+                feature = "testing",
+                feature = "record",
+                feature = "sim-world"
+            ))]
             held: None,
             #[cfg(feature = "record")]
             parking: false,
@@ -170,8 +175,13 @@ impl UnitCtx {
         if !self.reached_is_empty() {
             return false;
         }
-        #[cfg(any(feature = "unit-check", feature = "testing", feature = "record"))]
-        if self.hooked() {
+        #[cfg(any(
+            feature = "unit-check",
+            feature = "testing",
+            feature = "record",
+            feature = "sim-world"
+        ))]
+        if self.hooked() || crate::sim_hooks::is_active() {
             return false;
         }
         let Some(arrival) = self.port.take_single_item(c) else {
@@ -446,7 +456,12 @@ impl UnitCtx {
             ptr::from_ref(&*self.port)
         );
         let mut rest = VecDeque::new();
-        #[cfg(any(feature = "unit-check", feature = "testing", feature = "record"))]
+        #[cfg(any(
+            feature = "unit-check",
+            feature = "testing",
+            feature = "record",
+            feature = "sim-world"
+        ))]
         if let Some(held) = h.held.take() {
             rest.extend(held);
         }
@@ -575,7 +590,12 @@ impl UnitCtx {
 
     /// Where an arrival goes once it has reached this unit.
     pub(super) fn layer(&mut self, a: ArrivalRef) {
-        #[cfg(any(feature = "unit-check", feature = "testing", feature = "record"))]
+        #[cfg(any(
+            feature = "unit-check",
+            feature = "testing",
+            feature = "record",
+            feature = "sim-world"
+        ))]
         if let Some(h) = self.held.as_mut() {
             h.push_back(a);
             return;
@@ -620,9 +640,19 @@ impl UnitCtx {
     /// into the language pump, its hot caller; `release_take` is cold.
     #[inline(always)]
     pub fn take(&mut self) -> Option<LedgerTake> {
-        #[cfg(any(feature = "unit-check", feature = "testing", feature = "record"))]
+        #[cfg(any(
+            feature = "unit-check",
+            feature = "testing",
+            feature = "record",
+            feature = "sim-world"
+        ))]
         let hooked = self.held.is_some();
-        #[cfg(not(any(feature = "unit-check", feature = "testing", feature = "record")))]
+        #[cfg(not(any(
+            feature = "unit-check",
+            feature = "testing",
+            feature = "record",
+            feature = "sim-world"
+        )))]
         let hooked = false;
         let reached = if self.rare.is_some() {
             self.pop_reached()
@@ -728,7 +758,7 @@ impl UnitCtx {
             self.released_own = true;
             return Vec::new();
         }
-        #[cfg(any(feature = "unit-check", feature = "testing"))]
+        #[cfg(any(feature = "unit-check", feature = "testing", feature = "sim-world"))]
         self.reach_notice(conn);
         let mut took = Vec::new();
         while let Some(arrival) = self.take() {
@@ -771,7 +801,12 @@ impl UnitCtx {
         if let Some(rare) = self.rare.as_mut() {
             drop(rare.reached.drain());
         }
-        #[cfg(any(feature = "unit-check", feature = "testing", feature = "record"))]
+        #[cfg(any(
+            feature = "unit-check",
+            feature = "testing",
+            feature = "record",
+            feature = "sim-world"
+        ))]
         {
             self.held = None;
         }

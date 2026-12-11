@@ -77,9 +77,24 @@ pub struct SimPoolHooks {
 }
 
 #[cfg(feature = "sim-world")]
+fn sim_off_slot(_class: HostCall, _call: &mut (dyn FnMut() + Send)) -> bool {
+    // Run inline on the single simulated worker; zero Helpers OS threads.
+    false
+}
+
+#[cfg(feature = "sim-world")]
+fn sim_off_slot_charged(charge: Held, call: &mut (dyn FnMut() + Send)) -> Result<(), Stop> {
+    if !crate::run_stop::is_ended() {
+        call();
+    }
+    drop(charge);
+    Ok(())
+}
+
+#[cfg(feature = "sim-world")]
 impl PoolHooks {
     /// Construct a `PoolHooks` table that routes scheduling and readiness callbacks
-    /// to the simulator while keeping non-scheduling defaults intact.
+    /// to the simulator while running host calls inline with zero helper threads.
     pub const fn for_sim(sim: SimPoolHooks) -> Self {
         Self {
             memory: pool_memory,
@@ -87,8 +102,8 @@ impl PoolHooks {
             alone: pool_alone,
             park: sim.park,
             maybe_yield: sim.maybe_yield,
-            off_slot: run_off_slot,
-            off_slot_charged: run_off_slot_charged,
+            off_slot: sim_off_slot,
+            off_slot_charged: sim_off_slot_charged,
             abandon_charged_call: pool_abandon_charged_call,
             has_ready: sim.has_ready,
             take_ready: sim.take_ready,

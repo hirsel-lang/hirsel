@@ -1,4 +1,7 @@
-#![cfg_attr(not(any(test, feature = "testing")), allow(dead_code))]
+#![cfg_attr(
+    not(any(test, feature = "testing", feature = "sim-world")),
+    allow(dead_code)
+)]
 //! The ledger's hold hook, driven a step at a time (RL8): hold what is
 //! published, let the oldest held arrival reach the unit, stop holding.
 //! A native law drives it through `hirsel_core_test_hold`

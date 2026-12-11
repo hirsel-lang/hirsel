@@ -29,7 +29,7 @@ impl UnitCtx {
                 format!("conn:{}", c.label),
                 format!("settlement:{}:Closed", wt.label)
             );
-            wt.sender.publish(a);
+            wt.sender.publish_for_conn(a, c.sim_id());
         }
         drop(s);
         let due = c.room.occupied(w) as u32 - side.reservations;
@@ -88,7 +88,11 @@ impl UnitCtx {
         };
         self.remove_connection(Arc::as_ptr(&inbox.0).addr());
         let took = if last {
-            inbox.0.owner.publish(Self::last_release(&inbox.0));
+            let own = inbox.0.owner.leads_to(&self.port);
+            inbox
+                .0
+                .owner
+                .publish_arrival(Self::last_release(&inbox.0), own);
             self.own_release(&inbox.0)
         } else {
             Vec::new()

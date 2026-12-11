@@ -128,6 +128,17 @@ impl PortRef {
     pub unsafe fn from_raw(port: *const Port) -> Self {
         Self(unsafe { NonNull::new_unchecked(port.cast_mut()) })
     }
+
+    /// Clone a counted `PortRef` from a live `&Port` reference.
+    /// Every `Port` is heap-allocated via `PortOwner::allocate` or `PortRecord::new`
+    /// with `pins >= 1` for its entire lifetime.
+    #[cfg(feature = "sim-world")]
+    pub(crate) fn pin(port: &Port) -> Self {
+        if port.pins.fetch_add(1, Ordering::Relaxed) > isize::MAX as usize {
+            std::process::abort();
+        }
+        Self(NonNull::from(port))
+    }
 }
 
 /// The typed owner of a port's dispatch record.

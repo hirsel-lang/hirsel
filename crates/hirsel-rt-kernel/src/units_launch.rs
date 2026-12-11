@@ -7,7 +7,7 @@ use super::{
 const IDLE_SPIN_NS: u64 = 5_000;
 static NEXT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-struct Installation;
+pub(super) struct Installation;
 
 impl Drop for Installation {
     #[expect(clippy::unwrap_used, reason = "a live pool is taken once")]
@@ -56,7 +56,7 @@ pub fn launch(
 }
 
 // Serialize startup, foreign reservations, and retirement of the current pool.
-fn reserve_pool() -> Result<std::sync::MutexGuard<'static, ()>, String> {
+pub(super) fn reserve_pool() -> Result<std::sync::MutexGuard<'static, ()>, String> {
     static START: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let reservation = START
         .try_lock()

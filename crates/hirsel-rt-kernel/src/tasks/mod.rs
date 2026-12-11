@@ -58,6 +58,8 @@ pub(crate) use park::{
     ChannelDeadline, event_wake_waiters, park, park_channel, park_for, park_returning,
     returnable_waits, returned, step_checkpoint,
 };
+#[cfg(feature = "sim-world")]
+pub(crate) use park::{callback_task_is_null, leave_task_tls_for_sim, resume_task_tls_for_sim};
 #[cfg(feature = "unit-check")]
 pub use park::{channel_deadline_registered, checkpoint_at};
 pub use park::{checkpoint, park_unit_alone, zero_block};
