@@ -1,15 +1,16 @@
-"""G-138 L7 and named purity refusals through a deployed Hub."""
+"""G-138 package staging and mixed-workspace publication through a deployed Hub."""
 
 import os
 from pathlib import Path
 import re
 import shutil
 import tempfile
+from urllib.parse import urlsplit
 
 from deploy_e2e_golden_manifest import SECRET_NAME, render_stack_manifest
 from deploy_e2e_golden_path import (
     FIXTURE_ROOT, SECRET_VALUE, approve_creation, free_address, product_env, run_cli, run_json,
-    running_launcher, wait_ready, ws_granted,
+    running_launcher, wait_ready, ws_granted, ws_query,
 )
 
 FIXTURE = Path("tools/tests/fixtures/supplied-pure")
@@ -48,11 +49,7 @@ def mixed_tree(hirsel, env, work, version, guest, approved):
         name: "fixture.test/local", version: "1.0.0", min_hirsel: "0.5.0",
         charge: ChargeV1, sources: [("api.hirsel", "api")], dependencies: [])''')
     (local / "api.hirsel").write_text("pub const part: u64 = 20u64\n")
-    child = (FIXTURE_ROOT / "sidecar/main.hirsel").read_text().replace(
-        '"sidecar-v1"', '"mixed:\\(parts.part() + local.api.part + guest.api.part + approved.api.part)"'
-    )
-    child = child.replace('    if !has_flag(args, "--tag") {\n        return Error(Exit(status: 2u8))\n    }\n', '')
-    (directory / "main.hirsel").write_text(child)
+    shutil.copyfile(FIXTURE / "child.hirsel", directory / "main.hirsel")
     (directory / "parts.hirsel").write_text("pub fn part() -> u64 { 3u64 }\n")
     (directory / "laws.hirsel").write_text("""@test
 fn all_members_link() -> Result[(), ()] {
@@ -179,9 +176,13 @@ fn inline_package(content: Bytes) -> places.TreeFile {{
     recovery, _ = run_cli(hirsel, env, "secret", "recovery-public", binary_stdin=os.urandom(32))
     run_cli(hirsel, env, "secret", "init", "--state", state, "--recovery-recipient", recovery.strip())
     log = work / "launcher.log"
-    # The frozen check retains both the production and law variants of the Runner workspace.
+    settings = (
+        "host.places.publish.memory_bytes=2147483648",
+        # Cranelift's edit-density module includes capacity for subsequent edits.
+        "host.places.image_bytes=536870912",
+    )
     with running_launcher(hirsel, state, env, log, extra_args=("--platform-host", str(platform_host)),
-                          settings=("host.places.publish.memory_bytes=2147483648",)):
+                          settings=settings):
         try:
             run_cli(hirsel, env, "secret", "set", SECRET_NAME, binary_stdin=SECRET_VALUE)
             issued = run_json(
@@ -194,9 +195,9 @@ fn inline_package(content: Bytes) -> places.TreeFile {{
             modules = state / "objects/modules"
             hub_image = state / "objects/images" / status["digest"]
 
-            def call(n):
+            def call(n, *, timeout_ms=90000):
                 return ws_granted(hirsel, env, hub_image, f"ws://{addr}/hirsel",
-                               "main/staged_root_law", str(n), timeout_ms=90000)
+                                  "main/staged_root_law", str(n), timeout_ms=timeout_ms)
 
             initial_modules = set(modules.iterdir())
             before = call(0)
@@ -222,6 +223,15 @@ fn inline_package(content: Bytes) -> places.TreeFile {{
                 assert msg.startswith("Uncompiled: ") and want in msg, msg
             assert set(modules.iterdir()) == initial_modules
             print("Compiler refused the mutable function and non-codec type by name", flush=True)
+
+            answer = call(4, timeout_ms=300000)
+            reach = urlsplit(answer)
+            assert re.fullmatch(r"/place/[^/]+/hirsel", reach.path), answer
+            wait_ready(addr, reach.path.removesuffix("/hirsel"))
+            [module] = set(modules.iterdir()) - initial_modules
+            version = ws_query(hirsel, env, module, f"ws://{addr}{reach.path}", "main/version")
+            assert version == "mixed:1123", version
+            print("G-138 mixed workspace publish, cold birth and call passed on Cranelift", flush=True)
         except Exception as error:
             error.add_note(log.read_text(errors="replace")[-6000:])
             raise

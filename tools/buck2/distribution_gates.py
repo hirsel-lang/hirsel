@@ -526,6 +526,7 @@ def distribution_gates(out, call, Raw, reads, slots):
     out.append("\n" + call("hirsel_script_test", name="core-supplied-pure", host=True,
                             script="tools/tests/supplied_pure.py",
                             data=["tools/tests/deploy_e2e_golden_path.py",
+                                  "tools/tests/fixtures/supplied-pure/child.hirsel",
                                   "tools/tests/fixtures/supplied-pure/publish.hirsel", *golden_fixtures],
                             extra_env={"HIRSEL_TEST_OPERATOR_ROOT": "1"},
                             files_env={"HIRSEL_PLACE_TEST_INSTALL": "//:place-test-install",
