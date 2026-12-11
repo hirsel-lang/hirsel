@@ -874,6 +874,7 @@ fn call_ring_captures_wire_call_and_batch_outcome() {
         }],
         vec![],
         vec![],
+        None,
     );
     write_ws_frame(&mut place, false, 2, &encode(&batch).unwrap());
     let _ = read_ws_frame(&mut client);

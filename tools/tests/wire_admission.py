@@ -126,7 +126,7 @@ def stand_in_welcome(caller, now):
     """A Welcome granting four calls and 1 MiB, with no launch identity to check."""
     credit = u64(4) + u64(1048576) + u32(4) + u64(1048576)
     return (u32(4) + caller + u64(0) + credit + u32(1048576) + u64(1048576) + blob(b'') + blob(b'')
-            + u64(0) + u64(now) + u64(5184000000) + bytes(36))
+            + u64(0) + u64(now) + u64(5184000000) + bytes(20) + u32(1048576) + bytes(12))
 
 
 def call(stream, p, slot=0, arg=b'', deadline=10000):
@@ -229,8 +229,9 @@ class Decode:
             assert tag == 8, tag
             out = ('reset', version, [self.done() for _ in range(self.word())])
         if tag in (6, 8):
-            assert self.word() == 0, 'unexpected local outcomes'
-            assert self.word() == 0, 'unexpected queued outcomes'
+            assert (self.word(), self.word()) == (0, 0), 'unexpected local or queued outcomes'
+        if tag == 6 and (has_credit := self.word()):
+            assert has_credit == 1 and self.word(28) >= 0, has_credit
         assert self.at == len(self.b), (out, self.at, len(self.b))
         return out
 
@@ -800,7 +801,7 @@ def supplied_id_never_rotates():
                 assert payload[8:12] == u32(0), payload
                 assert payload[16:44] == u64(t) + u64(n) + u64(0) + u32(0), payload
                 done = u64(t) + u64(n) + u64(0) + u32(2) + u32(7)
-                s.sendall(frame(2, u32(6) + u64(0) + u32(0) + u64(0) + u32(0) + u32(1) + done + u32(0) + u32(0), masked=False))
+                s.sendall(frame(2, u32(6) + u64(0) + u32(0) + u64(0) + u32(0) + u32(1) + done + u32(0) + u32(0) + u32(0), masked=False))
                 assert read_frame(s, masked=True)[0] == 8
             out, err = process.communicate(timeout=10)
             assert process.returncode == 1 and json.loads(out) == {

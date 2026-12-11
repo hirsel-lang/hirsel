@@ -30,7 +30,7 @@ export declare class SendWindow {
         calls: bigint;
         bytes: bigint;
     };
-    frames(starts: CallStart[]): Generator<Frame>;
+    frames(starts: CallStart[], cursors?: (limit: number) => SettledCursor[]): Generator<Frame>;
     flush(depth: number, clock: Clock, pump: () => void): void;
     request(want: WindowWant, cursors: (reporting: boolean) => SettledCursor[]): Extract<Frame, {
         tag: 'Window';

@@ -13,22 +13,22 @@ interface Receive {
 
 function decodeReplyBatch(bytes: Uint8Array): Batch | undefined {
   // Batch with only Returned replies from one kind of stored call.
-  if (bytes.byteLength < 40 || bytes[0] !== 6) return;
+  if (bytes.byteLength < 44 || bytes[0] !== 6) return;
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const by = view.getUint32(12, true);
   if (view.getUint32(0, true) !== 6 || by > 1 || view.getUint32(24, true) !== 0) return;
   const legacy = view.getUint32(28, true);
-  const end = bytes.byteLength - (legacy ? 8 : 0);
-  if (legacy ? view.getUint32(end, true) !== 0 || view.getUint32(end + 4, true) !== 0 : view.getUint32(32, true) !== 0) return;
+  if (!legacy && view.getUint32(32, true) !== 0) return;
+  const limit = bytes.byteLength - (legacy ? 12 : 4);
   const count = legacy || view.getUint32(36, true), header = legacy ? 32 : 44;
   const done: Done[] = [], ordered: QueueReply[] = [];
   let at = legacy ? 32 : 40;
-  if (!count || count > (end - at) / header) return;
+  if (!count || count > (limit - at) / header) return;
   for (let i = 0; i < count; i++) {
-    if (at > end - header || view.getUint32(at + header - 8, true) !== 0) return;
+    if (at > limit - header || view.getUint32(at + header - 8, true) !== 0) return;
     if (!legacy && view.getUint32(at + 32, true) !== 0) return;
     const length = view.getUint32(at + header - 4, true), next = at + header + length;
-    if (next > end) return;
+    if (next > limit) return;
     // A user-supplied result decoder can inspect or transfer its entire backing buffer.
     // Parse in place, then isolate only the payload that crosses that boundary.
     const outcome = {tag: 'Returned' as const, value: new Uint8Array(length)};
@@ -40,8 +40,20 @@ function decodeReplyBatch(bytes: Uint8Array): Batch | undefined {
       result: {tag: 'Decided', value: outcome}});
     at = next;
   }
-  if (at === end) return {tag: 'Batch', values: [view.getBigUint64(4, true),
-    {tag: by === 0 ? 'Holder' : 'Reader'}, view.getBigUint64(16, true), [], done, [], ordered]};
+  if (legacy) {
+    if (view.getUint32(at, true) !== 0 || view.getUint32(at + 4, true) !== 0) return;
+    at += 8;
+  }
+  const creditTag = view.getUint32(at, true);
+  let credit: Batch['values'][7];
+  if (creditTag === 0 && at + 4 === bytes.byteLength) credit = {tag: 'None'};
+  else if (creditTag === 1 && at + 32 === bytes.byteLength) credit = {tag: 'Some', value: {
+    calls: view.getBigUint64(at + 4, true), byte_count: view.getBigUint64(at + 12, true),
+    share_calls: view.getUint32(at + 20, true), share_bytes: view.getBigUint64(at + 24, true),
+  }};
+  else return;
+  return {tag: 'Batch', values: [view.getBigUint64(4, true),
+    {tag: by === 0 ? 'Holder' : 'Reader'}, view.getBigUint64(16, true), [], done, [], ordered, credit]};
 }
 
 function decodeCredit(bytes: Uint8Array): Extract<Frame, {tag: 'Credit'}> | undefined {

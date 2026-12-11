@@ -66,13 +66,13 @@ fn reply_law_calls(mut rig: W3cRig, stream: u32, retry: bool) -> () waits {
     for count in [280u32, 281u32] {
         let ok = count == 280u32
         let frame = w3c_send(mut rig, stream + count, 0, 4, w3c_arg(count))
-        let Batch(_, _, _, _, rows, _, _) = view frame else {
+        let Batch(_, _, _, _, rows, _, _, _) = view frame else {
             fail("missing recovered reply")
         }
         reply_law_outcome(rows[0].outcome, ok)
         if !retry {
             let local = argument_law_local(mut rig, 5, w3c_arg(count))
-            let Batch(_, _, _, _, _, answers, _) = view local else {
+            let Batch(_, _, _, _, _, answers, _, _) = view local else {
                 fail("missing local reply")
             }
             reply_law_outcome(answers[0].outcome, ok)
@@ -478,13 +478,13 @@ fn reply_law_matrix(mut rig: W3cRig, tables: triggers.Tables, tasks: Tasks) wait
         for count in [280u32, 281u32] {
             if row == 7 || row == 11 {
                 let got = w3c_send(mut rig, wire_slot * 1000 + count, 0, wire_slot, w3c_arg(count))
-                let Batch(_, _, _, _, recovered, _, _) = view got else {
+                let Batch(_, _, _, _, recovered, _, _, _) = view got else {
                     fail("missing stream answer")
                 }
                 reply_law_outcome(recovered[0].outcome, count == 280)
             } else {
                 let got = argument_law_local(mut rig, wire_slot, w3c_arg(count))
-                let Batch(_, _, _, _, _, answers, _) = view got else {
+                let Batch(_, _, _, _, _, answers, _, _) = view got else {
                     fail("missing local answer")
                 }
                 reply_law_outcome(answers[0].outcome, count == 280)
@@ -851,7 +851,7 @@ fn queue_burst_count(
     let mut encoded: Bytes = list.new()
     result.unwrap(std.codec.encode(codec, mut encoded, frame))
     assert(list.len(encoded) <= frame_max)
-    let Batch(_, _, _, _, _, _, take replies) = take frame else {
+    let Batch(_, _, _, _, _, _, take replies, _) = take frame else {
         return Error("the writer failed to return numbered replies")
     }
     let mut next = first
@@ -1128,7 +1128,7 @@ fn cursor_backpressure_replies(mut rig: W3cRig, first: u64) -> Result[(), String
         ?=> |code| "reply authorization closed with \(code)"
     cursor_backpressure_drain(mut rig)
     let Some(
-        Batch(_, _, _, _, _, _, replies),
+        Batch(_, _, _, _, _, _, replies, _),
     ) = wire_step(mut rig.owner, mut rig.work, WPoll(true))
         ?=> |code| "reply drain closed with \(code)" else {
         return Error("numbered replies did not reach the writer")
@@ -1279,7 +1279,7 @@ fn ordered_outrun_server_zero_1013_closes(
             ?=> |code| "wave \(wave) authorization closed with \(code)"
         cursor_backpressure_drain(mut rig)
         let Some(
-            Batch(_, _, _, _, _, _, replies),
+            Batch(_, _, _, _, _, _, replies, _),
         ) = wire_step(mut rig.owner, mut rig.work, WPoll(true))
             ?=> |code| "wave \(wave) reply drain closed with \(code)" else {
             return Error("wave \(wave) replies did not reach the writer")
@@ -1761,6 +1761,220 @@ fn ordered_dense_ring_l33_outstanding_and_owner_change(
     assert(queue_port_len(port) == 0u64)
 
     let _ = take lease
+    w3c_close(take rig)
+    Ok(())
+}
+
+// Same-turn credit piggyback law (W1-11 / RUNNER-SPEC §3.1):
+// 1. A non-droppable Batch already ready to write carries pending CallCredit in one frame.
+// 2. When no Batch is ready, pending CallCredit leaves immediately as standalone Credit (no hold).
+// 3. A droppable content Batch (`check = Some(_)`) never steals pending CallCredit.
+// 4. An ordered reply Batch carries pending CallCredit in the same frame when checked and ready.
+@test
+fn wire_credit_piggybacks_on_batch_without_holding(
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    sink: Telemetry,
+) -> Result[(), String] waits {
+    let mut rig = w3c_rig(tasks, clock, random, sink)
+    let credit_root = new_credit_update()
+    let initial = CreditUpdate(
+        sequence: 1u64,
+        epoch: 1u64,
+        grant: CallCredit(calls: 1u64, byte_count: 100u64, share_calls: 1u32, share_bytes: 100u64),
+        refusal: None,
+        observed: NO_CREDIT,
+        reclaim_head: 0u64,
+        restore: None,
+    )
+    latest.publish(credit_root, arc.new(copy_credit_update(initial)))
+    rig.work.state.retained.announced = Some(latest.read(credit_root))
+    rig.work.state.retained.window = Some(latest.handle(credit_root))
+
+    // Case 1: ready non-droppable Batch piggybacks pending CallCredit with zero duplicate Credit.
+    list.push(
+        mut rig.work.state.writes.output,
+        WireOutput(
+            frame: Batch(1u64, Holder, 0u64, list.new(), list.new(), list.new(), list.new(), None),
+            encoded: list.new(),
+            tapes: list.new(),
+            marks: list.new(),
+            generations: list.new(),
+            external: External,
+            check: None,
+        ),
+    )
+    let raised = CallCredit(calls: 2u64, byte_count: 200u64, share_calls: 2u32, share_bytes: 200u64)
+    latest.publish(
+        credit_root,
+        arc
+            .new(CreditUpdate(
+            sequence: 2u64,
+            epoch: 1u64,
+            grant: raised,
+            refusal: None,
+            observed: NO_CREDIT,
+            reclaim_head: 0u64,
+            restore: None,
+        )),
+    )
+    let Some(
+        Batch(1u64, Holder, 0u64, _, _, _, _, Some(got_raised)),
+    ) = result.unwrap(wire_step(mut rig.owner, mut rig.work, WPoll(true))) else {
+        return Error("ready non-droppable Batch did not piggyback pending Credit")
+    }
+    assert(got_raised == raised)
+    wire_sent(mut rig.owner, mut rig.work)
+    if let Some(_) = result.unwrap(wire_step(mut rig.owner, mut rig.work, WPoll(true))) {
+        return Error("piggybacked Credit emitted a duplicate standalone frame")
+    }
+
+    // Case 2: with no Batch ready, pending CallCredit leaves immediately without holding.
+    let standalone = CallCredit(
+        calls: 3u64,
+        byte_count: 300u64,
+        share_calls: 3u32,
+        share_bytes: 300u64,
+    )
+    latest.publish(
+        credit_root,
+        arc
+            .new(CreditUpdate(
+            sequence: 3u64,
+            epoch: 1u64,
+            grant: standalone,
+            refusal: None,
+            observed: NO_CREDIT,
+            reclaim_head: 0u64,
+            restore: None,
+        )),
+    )
+    let Some(
+        Credit(1u64, got_standalone),
+    ) = result.unwrap(wire_step(mut rig.owner, mut rig.work, WPoll(true))) else {
+        return Error("idle pending Credit was held instead of leaving immediately")
+    }
+    assert(got_standalone == standalone)
+    wire_sent(mut rig.owner, mut rig.work)
+
+    // Case 3: droppable content Batch (`check = Some(_)`) must not steal pending CallCredit.
+    list.push(
+        mut rig.work.state.writes.output,
+        WireOutput(
+            frame: Batch(2u64, Holder, 0u64, list.new(), list.new(), list.new(), list.new(), None),
+            encoded: list.new(),
+            tapes: list.new(),
+            marks: list.new(),
+            generations: list.new(),
+            external: External,
+            check: Some(2u64),
+        ),
+    )
+    let protected = CallCredit(
+        calls: 4u64,
+        byte_count: 400u64,
+        share_calls: 4u32,
+        share_bytes: 400u64,
+    )
+    latest.publish(
+        credit_root,
+        arc
+            .new(CreditUpdate(
+            sequence: 4u64,
+            epoch: 1u64,
+            grant: protected,
+            refusal: None,
+            observed: NO_CREDIT,
+            reclaim_head: 0u64,
+            restore: None,
+        )),
+    )
+    let Some(
+        Credit(1u64, got_protected),
+    ) = result.unwrap(wire_step(mut rig.owner, mut rig.work, WPoll(true))) else {
+        return Error("droppable content Batch stole pending Credit")
+    }
+    assert(got_protected == protected)
+    wire_sent(mut rig.owner, mut rig.work)
+    let Some(
+        Batch(2u64, Holder, 0u64, _, _, _, _, None),
+    ) = result.unwrap(wire_step(mut rig.owner, mut rig.work, WPoll(true))) else {
+        return Error("content Batch did not follow standalone Credit")
+    }
+    wire_sent(mut rig.owner, mut rig.work)
+
+    // Case 4: checked ordered reply Batch piggybacks pending CallCredit in one frame.
+    let stream = w3c_stream(rig, 0u32)
+    let owner = ordered_law_claim(mut rig, stream, 1u64)
+    let digest = store.request_digest(b"entry", b"args")
+    let QueueRun(
+        take reservation,
+    ) = result
+        .unwrap(store.admit_queue(mut rig.head.db, owner, 0u64, digest, b"entry", 128u64)) else {
+        return Error("queue position 0 was not admitted")
+    }
+    let Committed(
+        receipt,
+    ) = result
+        .unwrap(store.conclude(
+        mut rig.head.db,
+        store.untried(take reservation),
+        result.unwrap(encode_runner_reply(Returned(b"ok"))),
+        Resident,
+    )) else {
+        return Error("queue position 0 was not decided")
+    }
+    result.unwrap(store.durable(mut rig.head.db, receipt.ticket))
+    let (release, _returned): (Sender[CreditRelease], Receiver[CreditRelease]) = channel.new(4u64)
+    let CreditParts(
+        owner: take writer_credit,
+        ..,
+    ) = credit_parts(release, 1u64, 0u64, 40u64, 128u64, Some(digest))
+    let mut wire = wire_ordered(1u64)
+    result.unwrap(queue_port_register_verified(mut wire.port, 0u64, owner, false, 0u64, digest))
+    map.insert(mut wire.handles, 0u64, 11u64)
+    deque.push_back(
+        mut wire.staged,
+        QueueStaged(
+            position: Numbered(result.unwrap(store.queue_issue(rig.head.db, owner, 0u64))),
+            version: store.main_commit_version(rig.head.db),
+            payload: clone(receipt.reply),
+            credit: take writer_credit,
+        ),
+    )
+    rig.work.state.retained.ordered = Some(box.new(take wire))
+    assert(option.is_none(result.unwrap(wire_step(mut rig.owner, mut rig.work, WPoll(true)))))
+    let CheckQueueWrite(take request) = result.unwrap(channel.try_receive(rig.requests)) else {
+        return Error("ordered writer skipped Head fence check")
+    }
+    result.unwrap(check_queue_write(mut rig.head.db, box.unbox(take request)))
+    let ordered_grant = CallCredit(
+        calls: 5u64,
+        byte_count: 500u64,
+        share_calls: 5u32,
+        share_bytes: 500u64,
+    )
+    latest.publish(
+        credit_root,
+        arc
+            .new(CreditUpdate(
+            sequence: 5u64,
+            epoch: 1u64,
+            grant: ordered_grant,
+            refusal: None,
+            observed: NO_CREDIT,
+            reclaim_head: 0u64,
+            restore: None,
+        )),
+    )
+    let Some(
+        Batch(_, Holder, 0u64, _, _, _, replies, Some(got_ordered)),
+    ) = result.unwrap(wire_step(mut rig.owner, mut rig.work, WPoll(true))) else {
+        return Error("checked ordered Batch did not piggyback pending Credit")
+    }
+    assert(list.len(replies) == 1u64 && got_ordered == ordered_grant)
+    assert(option.is_none(result.unwrap(wire_step(mut rig.owner, mut rig.work, WPoll(true)))))
     w3c_close(take rig)
     Ok(())
 }

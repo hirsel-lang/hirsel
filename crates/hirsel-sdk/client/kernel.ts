@@ -248,10 +248,10 @@ function finish(state: KernelState, operation: bigint, completed: Completion): T
 export function frameCost(frame: Frame): Budget {
   let work = 0;
   if (frame.tag === 'Batch') {
-    const [, , , groups, done, local, ordered] = frame.values;
+    const [, , , groups, done, local, ordered, credit] = frame.values;
     work = done.length + local.length + ordered.length;
     if (groups.length === 0 && local.length === 0) {
-      let bytes = 40;
+      let bytes = credit.tag === 'Some' ? 72 : 44;
       for (const {outcome} of done) {
         if (outcome.tag !== 'Returned') { bytes = 0; break; }
         bytes += 32 + outcome.value.byteLength;

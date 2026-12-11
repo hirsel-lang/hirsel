@@ -5,7 +5,7 @@ import { WindowRefused } from './client-api.js';
 /**
  * @import {SendWindow} from './credit.js'
  */
-import { callHeader, callsMax, startCost, startHeader } from './credit.js';
+import { callHeader, callsMax, startCost } from './credit.js';
 /**
  * @import {Binding} from './lanes.js'
  */
@@ -823,13 +823,8 @@ export class OrderedDispatch {
                 return false;
             if (!saved)
                 return this.host.fail().then(() => false);
-            for (const frame of window.frames(saved)) {
-                if (frame.tag === 'Call') {
-                    const used = frame.values[0].reduce((n, start) => n + startHeader(start) + start.values[1].arg.length, callHeader);
-                    frame.values[1] = this.cursors(Math.min(64, Math.floor((window.frameMax - used) / 24)), false);
-                }
+            for (const frame of window.frames(saved, room => this.cursors(room, false)))
                 this.host.send(frame);
-            }
             return true;
         });
         return save instanceof Promise ? save.then(send) : send(save);

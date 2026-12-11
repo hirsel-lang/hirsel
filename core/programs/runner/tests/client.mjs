@@ -36,7 +36,7 @@ const row = (slot, key, value) => ({slot,key:bytes(key),value:value === undefine
   ? {tag:'None'} : {tag:'Some',value:bytes(value)}});
 const complete = (sub, rows, value = bytes()) => ({tag:'Complete',values:[sub,value,rows]});
 const delta = (sub, rows, value, events = []) => ({tag:'Delta',values:[sub,value === undefined ? {tag:'None'} : {tag:'Some',value},rows,events]});
-const batch = (version, groups, outcomes = [], queued = []) => ({tag:'Batch',values:[version, {tag:'Holder'}, 0n,groups,outcomes,[],queued]});
+const batch = (version, groups, outcomes = [], queued = [], credit = {tag:'None'}) => ({tag:'Batch',values:[version, {tag:'Holder'}, 0n,groups,outcomes,[],queued,credit]});
 const queueReply = ({send_id,frame:{handle,epoch,p}}, outcome) =>
   ({handle,epoch,send_id,position:p,result:{tag:'Decided',value:outcome}});
 
@@ -230,7 +230,7 @@ class Server {
     if(sent?.send_id!==undefined){
       const {handle,epoch}=sent.frame;
       const reply={handle,epoch,send_id:sent.send_id,position:p,result:{tag:result,value:outcome}};
-      this.emit(socket,tag==='Batch'?{tag,values:[version,{tag:'Holder'},0n,[],[],[],[reply]]}:
+      this.emit(socket,tag==='Batch'?{tag,values:[version,{tag:'Holder'},0n,[],[],[],[reply],{tag:'None'}]}:
         {tag,values:[version,{tag:'Holder'},0n,[],[],[reply]]});return;
     }
     const row={stream,p,outcome};
@@ -430,7 +430,7 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
     await settle();
     const rows=h.server.calls.map(({send_id,frame})=>({send_id,handle:frame.handle,epoch:frame.epoch,position:frame.p,
       result:{tag:'Decided',value:returned(frame.arg[0])}}));
-    h.server.emit(h.server.sockets[0],{tag:'Batch',values:[19n,{tag:'Holder'},0n,[],[],[],rows]});
+    h.server.emit(h.server.sockets[0],{tag:'Batch',values:[19n,{tag:'Holder'},0n,[],[],[],rows,{tag:'None'}]});
     await Promise.all(promises);
     await settle();
     cuts.set('receipt',structuredClone(storage.raw));
@@ -563,7 +563,7 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
       h.server.answer(socket,head.stream,0n,returned(0));await a;await settle();
       assert.deepEqual(trace,['Returned','U sent']);
       const item=u.item, row={send_id:item.id,handle:item.handle,epoch:item.epoch,position:item.id,result:{tag:'OnceDecided',value:outcome}};
-      h.server.emit(socket,{tag:'Batch',values:[2n,{tag:'Holder'},0n,[],[],[],[row]]});await settle();
+      h.server.emit(socket,{tag:'Batch',values:[2n,{tag:'Holder'},0n,[],[],[],[row],{tag:'None'}]});await settle();
       if(outcome.tag==='Abandoned'){
         assert.deepEqual(trace,['Returned','U sent','fence']);assert.equal(h.server.calls.length,1);
         releaseClaim();await settle();
@@ -573,7 +573,7 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
       assert.equal(h.server.calls[1].frame.p,1n);
       const suffix=h.server.calls[1].frame;
       h.server.emit(socket,{tag:'Batch',values:[3n,{tag:'Holder'},0n,[],[],[],[{send_id:h.server.calls[1].send_id,
-        handle:suffix.handle,epoch:suffix.epoch,position:1n,result:{tag:'Decided',value:returned(2)}}]]});
+        handle:suffix.handle,epoch:suffix.epoch,position:1n,result:{tag:'Decided',value:returned(2)}}],{tag:'None'}]});
       assert.deepEqual(await z,returned(2));await h.client.close();
     }
   };
@@ -769,6 +769,151 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
       h.server.check();
       await h.client.close();
     }
+  };
+  // Bug: RUNNER-SPEC §3.1 credit riding on Batch is dropped, double-granted, or ignored on share
+  // withdrawal, stalling queued calls or triggering 1013 reclaim closes under backpressure.
+  tests.piggybacked_credit_conserves_window=async()=>{
+    const h=await setup(undefined,{prepare:server=>{server.windowCalls=1;}});
+    await ready(h);
+    const socket=h.server.sockets[0];
+    const first=h.client.call(want,bytes(1),x=>x);
+    const second=h.client.call(want,bytes(2),x=>x);
+    await Promise.all([first.stored,second.stored]);await settle();
+    assert.equal(h.server.calls.length,1);
+    h.server.pauseCredit=true;
+    const sent0=h.server.calls[0];
+    const raised={calls:socket.credit.calls+1n,byte_count:socket.credit.byte_count+71n,share_calls:1,share_bytes:71n};
+    socket.credit=raised;
+    // Ordered reply Batch with piggybacked CallCredit (exercises decodeReplyBatch + receiveAdjacent).
+    h.server.emit(socket,batch(1n,[],[],[{
+      send_id:sent0.send_id,handle:sent0.frame.handle,epoch:sent0.frame.epoch,position:sent0.frame.p,
+      result:{tag:'Decided',value:returned(1)},
+    }],{tag:'Some',value:raised}));
+    assert.deepEqual(await first,returned(1));
+    await settle();
+    assert.equal(h.server.calls.length,2,'piggybacked Credit on Batch must unlock the waiting call');
+    // Stale/duplicate credit on the next Batch must neither lose credit nor double-grant.
+    const sent1=h.server.calls[1];
+    const third=h.client.call(want,bytes(3),x=>x);
+    await third.stored;await settle();
+    assert.equal(h.server.calls.length,2);
+    h.server.emit(socket,batch(2n,[],[],[{
+      send_id:sent1.send_id,handle:sent1.frame.handle,epoch:sent1.frame.epoch,position:sent1.frame.p,
+      result:{tag:'Decided',value:returned(2)},
+    }],{tag:'Some',value:{...raised,calls:raised.calls-1n}}));
+    assert.deepEqual(await second,returned(2));
+    await settle();
+    assert.equal(h.server.calls.length,2,'stale piggybacked Credit must not grant extra room');
+    // Duplicate of current grant also adds zero room.
+    h.server.emit(socket,batch(3n,[],[],[],{tag:'Some',value:raised}));
+    await settle();
+    assert.equal(h.server.calls.length,2,'duplicate piggybacked Credit must not double-grant');
+    // New piggybacked grant on empty Batch (receive path) unlocks third + leaves 1 spare call.
+    const nextGrant={calls:raised.calls+2n,byte_count:raised.byte_count+142n,share_calls:2,share_bytes:142n};
+    socket.credit=nextGrant;
+    h.server.emit(socket,batch(4n,[],[],[],{tag:'Some',value:nextGrant}));
+    await settle();
+    assert.equal(h.server.calls.length,3);
+    const sent2=h.server.calls[2];
+    h.server.emit(socket,batch(5n,[],[],[{
+      send_id:sent2.send_id,handle:sent2.frame.handle,epoch:sent2.frame.epoch,position:sent2.frame.p,
+      result:{tag:'Decided',value:returned(3)},
+    }],{tag:'None'}));
+    assert.deepEqual(await third,returned(3));
+    await settle();
+    // Share withdrawal riding on a Batch must immediately trigger a forfeit Window (zero 1013 close).
+    const windowsBefore=h.server.sent.filter(f=>f.tag==='Window').length;
+    const withdrawn={...nextGrant,share_calls:0,share_bytes:0n};
+    socket.credit=withdrawn;
+    h.server.emit(socket,batch(6n,[],[],[],{tag:'Some',value:withdrawn}));
+    await settle();
+    const windowsAfter=h.server.sent.filter(f=>f.tag==='Window');
+    assert(windowsAfter.length>windowsBefore,'share withdrawal riding on Batch must forfeit excess credit');
+    const lastWindow=windowsAfter.at(-1);
+    assert.equal(lastWindow.values[2],nextGrant.calls,'excess calls must be forfeited cleanly');
+    assert.equal(lastWindow.values[3],nextGrant.byte_count,'excess bytes must be forfeited cleanly');
+    h.server.check();
+    await h.client.close();
+  };
+  // Bug: settled Window cursor fails to piggyback on the next same-turn Call (ordered or local),
+  // or stalls waiting for a Call when idle instead of flushing standalone Window.
+  tests.window_cursor_piggybacks_on_call_and_flushes_when_idle=async()=>{
+    const compute={...want,identity:bytes(9,9),recovery:{tag:'None'}};
+    const h=await setup(undefined,{wants:[want,compute],kinds:['transact','compute'],prepare:server=>{
+      server.windowCalls=8;
+    }});
+    await ready(h);
+    const socket=h.server.sockets[0];
+    // Pre-grant room for c0, c1, and comp with a steady share so settling c0 needs no forfeit Window.
+    h.server.pauseCredit=true;
+    const steady={calls:4n,byte_count:1024n,share_calls:4,share_bytes:1024n};
+    socket.credit=steady;
+    h.server.emit(socket,{tag:'Credit',values:[socket.epoch,steady]});
+    await settle();
+    const c0=h.client.call(want,bytes(10),x=>x);
+    const c1=h.client.call(want,bytes(11),x=>x);
+    await Promise.all([c0.stored,c1.stored]);await settle();
+    const [s0,s1]=h.server.calls;
+    const windowsBefore=h.server.sent.filter(f=>f.tag==='Window').length;
+    // Answer c0 and submit a compute Call in the same turn (on c0 resolution, before pump runs):
+    // cursor 0 must piggyback on the outgoing Call frame (sendCallFrame path) with zero extra Window.
+    let comp;
+    const sameTurn=c0.then(reply=>{
+      assert.deepEqual(reply,returned(10));
+      comp=h.client.call(compute,bytes(42),x=>x);
+    });
+    h.server.answer(socket,s0.frame.stream,s0.frame.p,returned(10));
+    await sameTurn;
+    await settle();
+    const callFrames=h.server.sent.filter(f=>f.tag==='Call');
+    const compCall=callFrames.find(f=>f.values[0].some(s=>s.tag==='StreamStart' && s.values[1].arg[0]===42));
+    assert(compCall,'compute Call must leave immediately');
+    assert.deepEqual(compCall.values[1],[{handle:s0.frame.handle,epoch:s0.frame.epoch,through:0n}],
+      'settled ordered cursor must piggyback on the same-turn outgoing Call frame');
+    assert(!h.server.sent.slice(windowsBefore).some(f=>f.tag==='Window' && f.values[4].some(c=>c.through===0n)),
+      'piggybacked cursor must not be duplicated on a standalone Window');
+    // Finish compute call and c1; now connection is idle with settled cursor 1 -> must flush standalone Window!
+    const compSent=h.server.calls.find(c=>c.frame.arg[0]===42);
+    h.server.answer(socket,compSent.frame.stream,compSent.frame.p,returned(42));
+    assert.deepEqual(await comp,returned(42));
+    h.server.answer(socket,s1.frame.stream,s1.frame.p,returned(11));
+    assert.deepEqual(await c1,returned(11));
+    await settle();
+    const flushed=h.server.sent.filter(f=>f.tag==='Window' && f.values[4].some(c=>c.through===1n));
+    assert.equal(flushed.length,1,'idle connection must flush standalone Window cursor so server never stalls');
+    h.server.check();
+    await h.client.close();
+  };
+  // Bug: a lone call on an idle connection waits for a timer or batch threshold instead of
+  // leaving in the turn it was made.
+  tests.lone_call_leaves_in_same_turn=async()=>{
+    const compute={...want,recovery:{tag:'None'}};
+    const h=await setup(undefined,{wants:[compute],kinds:['compute'],prepare:server=>{
+      server.windowCalls=4;
+      server.onCall=(item,socket)=>{
+        const nextCredit={calls:socket.credit.calls+1n,byte_count:socket.credit.byte_count+BigInt(item.arg.length+48),
+          share_calls:4,share_bytes:socket.credit.share_bytes};
+        socket.credit=nextCredit;
+        server.emit(socket,batch(1n,[],[{stream:item.stream,p:item.p,outcome:returned(item.arg[0])}],[],
+          {tag:'Some',value:nextCredit}));
+      };
+    }});
+    await ready(h);
+    const socket=h.server.sockets[0];
+    // Give the idle connection an existing floor credit before the lone call arrives.
+    const floor={calls:1n,byte_count:4096n,share_calls:1,share_bytes:4096n};
+    socket.credit=floor;
+    h.server.emit(socket,{tag:'Credit',values:[socket.epoch,floor]});
+    await settle();
+    const before=h.time.now();
+    const timers=h.time.pending?.size ?? 0;
+    const p=h.client.call(compute,bytes(99),x=>x);
+    await settle();
+    assert.equal(h.server.calls.length,1,'lone call on an idle connection must leave in the same turn');
+    assert.equal(h.time.now(),before,'lone call must never wait for a timer');
+    assert.deepEqual(await p,returned(99));
+    h.server.check();
+    await h.client.close();
   };
   tests.unrecovered_send_once=async()=>{
     const localWant={...want,recovery:unrecovered};
@@ -1835,7 +1980,7 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
         const [{send_id}]=server.calls;
         server.emit(socket,{tag:'Batch',values:[1n,{tag:'Holder'},0n,[],[],[],[{
           handle:frame.handle,epoch:frame.epoch,position:frame.p,send_id,result:{tag:'RetryNumbered',value:outcome},
-        }]]});
+        }],{tag:'None'}]});
       };
     }});
     assert(directory.length>0);
@@ -2149,7 +2294,7 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
     try {
       await emit(first,{tag:'Batch',values:[4n,{tag:'Holder'},0n,[complete(3,[secret],bytes(91))],[],[],[{
         handle:sent.handle,epoch:sent.epoch,position:0n,send_id,result:{tag:'Decided',value:returned(5)},
-      }]]});
+      }],{tag:'None'}]});
       assert.equal(typeof release,'function','reply settlement must be in progress when the socket closes');
       const late=first.onmessage;
       h.server.close(first,1001);
@@ -2488,7 +2633,7 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
         origEmit(s, frame);
       };
       server.onCall = (f, s) => server.answer(s, f.stream, f.p, returned(f.arg[0]));
-      server.onLocal = (f, s) => server.emit(s, {tag: 'Batch', values: [1n, {tag: 'Holder'}, 0n, [], [], [{id: f.id, outcome: returned(f.arg[0])}], []]});
+      server.onLocal = (f, s) => server.emit(s, {tag: 'Batch', values: [1n, {tag: 'Holder'}, 0n, [], [], [{id: f.id, outcome: returned(f.arg[0])}], [], {tag: 'None'}]});
       client = await runtime.Client.open({
         url: 'ws://scripted', storage, frame: codec, wants: [want, compute], kinds: ['transact', 'compute'],
         socket: syncSocket, clock: time, credential: async () => credential,

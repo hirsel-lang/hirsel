@@ -394,7 +394,7 @@ impl Peer {
     fn down(&mut self, frame: Frame, step: &Json) -> Law {
         let version = step.get("version").u64();
         let translated = match frame.clone() {
-            Frame::Batch(version, _, _, groups, stored, local, ordered) => {
+            Frame::Batch(version, _, _, groups, stored, local, ordered, credit) => {
                 let groups = groups
                     .into_iter()
                     .map(|group| match group {
@@ -414,6 +414,7 @@ impl Peer {
                     self.translated(stored),
                     local,
                     ordered,
+                    credit,
                 )
             }
             Frame::Reset(version, _, _, stored, local, ordered) => {
@@ -571,6 +572,7 @@ fn malformed_and_budget() -> Law {
         Vec::new(),
         Vec::new(),
         Vec::new(),
+        None,
     );
     let size = Budget {
         bytes: codec(encode(&frame))?.len() as u64,
@@ -643,6 +645,7 @@ fn malformed_and_budget() -> Law {
         vec![done],
         Vec::new(),
         Vec::new(),
+        None,
     ))?;
     require(
         peer.page()?
@@ -676,6 +679,7 @@ fn malformed_and_budget() -> Law {
         Vec::new(),
         Vec::new(),
         Vec::new(),
+        None,
     );
     let required = Budget {
         bytes: codec(encode(&big))?.len() as u64,
@@ -739,6 +743,7 @@ fn crash_at_send() -> Law {
         vec![done],
         Vec::new(),
         Vec::new(),
+        None,
     ))?;
     let settled = PublishedBatch {
         version: Some(8),
@@ -791,6 +796,7 @@ fn crash_at_send() -> Law {
         vec![done],
         Vec::new(),
         Vec::new(),
+        None,
     ))?;
     let unknown = PublishedBatch {
         version: Some(8),

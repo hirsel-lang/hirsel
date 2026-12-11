@@ -124,14 +124,14 @@ extension Peer {
     mutating func down(_ frame: Frame, _ step: Transcript.Step) throws {
         let translated: Frame
         switch frame {
-        case let .batch(version, by, age, groups, stored, local, ordered):
+        case let .batch(version, by, age, groups, stored, local, ordered, credit):
             let groups = groups.map {
                 switch $0 {
                 case let .complete(wire, value, rows): return Group.complete(handles[wire]!, value, rows)
                 case let .delta(wire, value, rows, events): return Group.delta(handles[wire]!, value, rows, events)
                 }
             }
-            translated = .batch(version, by, age, groups, self.translated(stored), local, ordered)
+            translated = .batch(version, by, age, groups, self.translated(stored), local, ordered, credit)
         case let .reset(version, by, age, stored, local, ordered):
             translated = .reset(version, by, age, self.translated(stored), local, ordered)
         case let .ended(wire, outcome):
@@ -317,14 +317,14 @@ func roomGrantTransitions(_ cases: [RoomGrantCase]) throws {
         let handle: UInt32 = 90
         _ = try peer.input(.host(.subscribe(handle, want, Data())))
         guard case let .subscribe(wire, _, _, _, _, _)? = peer.sends.last else { throw LawFailure("Subscribe missing") }
-        _ = try peer.input(.received(peer.attempt, .batch(1, .holder, 0, [.complete(wire, test.from.bytes, [])], [], [], [])))
+        _ = try peer.input(.received(peer.attempt, .batch(1, .holder, 0, [.complete(wire, test.from.bytes, [])], [], [], [], nil)))
         _ = try peer.page()
         if let initial = test.initial {
             _ = try peer.input(.received(peer.attempt, initial.live(wire)))
             guard case .room = try peer.page() else { throw LawFailure("initial roster missing") }
         }
         let initialSeat = peer.state.roomRoster(handle)?.seat
-        _ = try peer.input(.received(peer.attempt, .batch(2, .holder, 0, [.delta(wire, test.to.bytes, [], [])], [], [], [])))
+        _ = try peer.input(.received(peer.attempt, .batch(2, .holder, 0, [.delta(wire, test.to.bytes, [], [])], [], [], [], nil)))
         guard case let .batch(batch) = try peer.page(),
               batch.groups == [.delta(handle, test.to.bytes, [], [])] else { throw LawFailure("grant Batch missing") }
         let atBatch = peer.state.roomRoster(handle)
@@ -390,11 +390,11 @@ func callRoutes(_ file: URL) throws {
             streamID = streamID ?? item.stream
             try require(item.slot == UInt32(slot) && item.stream == streamID && item.p == route.position &&
                         item.arg == id, "wrong stream, position or arguments for \(route.kind)")
-            reply = .batch(1, .holder, 0, [], [Done(stream: item.stream, p: item.p, outcome: outcome)], [], [])
+            reply = .batch(1, .holder, 0, [], [Done(stream: item.stream, p: item.p, outcome: outcome)], [], [], nil)
         case "LocalItem":
             guard case let .localStart(n, item)? = stream.first, n == item.arg.count, stream.count == 1, local.isEmpty else { throw LawFailure("missing LocalItem") }
             try require(item.slot == UInt32(slot) && item.arg == id, "wrong local slot or arguments")
-            reply = .batch(1, .holder, 0, [], [], [LocalDone(id: item.id, outcome: outcome)], [])
+            reply = .batch(1, .holder, 0, [], [], [LocalDone(id: item.id, outcome: outcome)], [], nil)
         default: throw LawFailure("unknown wire list")
         }
         if let code = route.loss {
@@ -463,7 +463,7 @@ func malformedAndBudget() throws {
     _ = try peer.input(.host(.subscribe(102, want, Data())))
     let row = Row(slot: 0, key: Data(hex: "000000010000000000000001"), value: try u64.encode(1))
     let good = Group.complete(1, Data(), [row])
-    let frame = Frame.batch(1, .holder, 0, [good], [], [], [])
+    let frame = Frame.batch(1, .holder, 0, [good], [], [], [], nil)
     _ = try peer.input(.received(peer.attempt, frame))
     let size = Budget(bytes: UInt64(try FrameCodec.encode(frame).count), work: 2)
     let short = Budget(bytes: size.bytes, work: 1)
@@ -475,7 +475,7 @@ func malformedAndBudget() throws {
     let (sent, id) = try peer.call(original)
     let owed = [Fate(intent: id, outcome: .locallyUnknown)]
     let done = Done(stream: sent.stream, p: sent.p, outcome: .returned(Data()))
-    _ = try peer.input(.received(peer.attempt, .batch(2, .holder, 0, [good, invalid], [done], [], [])))
+    _ = try peer.input(.received(peer.attempt, .batch(2, .holder, 0, [good, invalid], [done], [], [], nil)))
     try require(try peer.page() == .ended(PublishedEnd(reason: .malformed, fates: owed)),
                 "late malformed group exposed a partial unit or its staged reply")
 
@@ -484,7 +484,7 @@ func malformedAndBudget() throws {
     try limited.open(configuration: Open(required: [.sessionMemory], hard: hard,
                                          reserve: Budget(bytes: 1024, work: 1)))
     _ = try limited.input(.host(.subscribe(101, want, Data())))
-    let big = Frame.batch(1, .holder, 0, [.complete(1, Data(), [row, row])], [], [], [])
+    let big = Frame.batch(1, .holder, 0, [.complete(1, Data(), [row, row])], [], [], [], nil)
     _ = try limited.input(.received(limited.attempt, big))
     let required = Budget(bytes: UInt64(try FrameCodec.encode(big).count), work: 3)
     let capacity = CapacityEnd(required: required, hard: hard, owed: [])
@@ -504,7 +504,7 @@ func crashAtSend() throws {
     try peer.open(reconnecting: true)
     try require(peer.sends == [.call([.streamStart(UInt32(original.arg.count), original)], [])], "same-process retry changed the send identity")
     let returned = Outcome.returned(try u64.encode(5))
-    _ = try peer.input(.received(peer.attempt, .batch(8, .holder, 0, [], [Done(stream: original.stream, p: original.p, outcome: returned)], [], [])))
+    _ = try peer.input(.received(peer.attempt, .batch(8, .holder, 0, [], [Done(stream: original.stream, p: original.p, outcome: returned)], [], [], nil)))
     try require(try peer.page() == .batch(PublishedBatch(version: 8, groups: [],
         fates: [Fate(intent: id, outcome: .runner(returned, 8))])), "stored reply did not settle the original intent")
     let fresh = ClientState(place: memoryPlace, nonce: 3800)
@@ -525,7 +525,7 @@ func crashAtSend() throws {
     _ = try expired.page()
     try expired.open(reconnecting: true)
     _ = try expired.input(.received(expired.attempt, .batch(8, .holder, 0, [],
-        [Done(stream: old.stream, p: old.p, outcome: .refused(.historyUnavailable))], [], [])))
+        [Done(stream: old.stream, p: old.p, outcome: .refused(.historyUnavailable))], [], [], nil)))
     try require(try expired.page() == .batch(PublishedBatch(version: 8, groups: [],
         fates: [Fate(intent: lostID, outcome: .locallyUnknown)])),
         "expired retry reported a refusal as the original call's outcome")

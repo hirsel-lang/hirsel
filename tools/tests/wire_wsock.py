@@ -158,11 +158,11 @@ def incomplete_deadline(port):
 
 def max_batch_exchange():
     # The transport fixture echoes Send as a Batch with one Done and no LocalDone rows.
-    # The Batch envelope is 40 bytes and the Returned row header is 32 bytes.
-    arg = b'a' * (262144 - 72)
+    # The Batch envelope is 44 bytes (including Option[CallCredit] = None) and the Returned row header is 32 bytes.
+    arg = b'a' * (262144 - 76)
     request = struct.pack('<IIII', 10, 7, 0, len(arg)) + arg
     batch = (struct.pack('<IQIQII', 6, 0, 0, 0, 0, 1) +
-             struct.pack('<QQQII', 0, 7, 2, 0, len(arg)) + arg + struct.pack('<II', 0, 0))
+             struct.pack('<QQQII', 0, 7, 2, 0, len(arg)) + arg + struct.pack('<III', 0, 0, 0))
     assert len(batch) == 262144
     return request, batch
 

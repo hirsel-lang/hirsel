@@ -1642,3 +1642,153 @@ fn wire_connection_pool_bytes(c: WireConfig, window: operator.Window) -> u64 {
         n = required
     }
 }
+
+fn wire_has_window_refusal(work: WireWork) -> bool {
+    let Some(window) = work.state.retained.window else {
+        return false
+    }
+    let Some(previous) = work.state.retained.announced else {
+        return false
+    }
+    let current = latest.read(window)
+    if let Some(restored) = current.restore {
+        if previous.restore != Some(restored) {
+            return false
+        }
+    }
+    option.is_some(current.refusal) && previous.sequence != current.sequence
+}
+
+fn wire_has_pending_credit(work: WireWork) -> bool {
+    let Some(window) = work.state.retained.window else {
+        return false
+    }
+    let Some(previous) = work.state.retained.announced else {
+        return false
+    }
+    let current = latest.read(window)
+    if let Some(restored) = current.restore {
+        if previous.restore != Some(restored) {
+            return true
+        }
+    }
+    if option.is_some(current.refusal) && previous.sequence != current.sequence {
+        return false
+    }
+    previous.grant != current.grant
+}
+
+fn wire_take_credit(mut work: WireWork) -> Option[CallCredit] {
+    let current = match work.state.retained.window {
+        Some(window) => latest.read(window),
+        None => return None,
+    }
+    let Some(take previous) = replace(mut work.state.retained.announced, None) else {
+        return None
+    }
+    if let Some(restored) = current.restore {
+        if previous.restore != Some(restored) {
+            let grant = credit_with_share(current.grant, restored.share)
+            let next = CreditUpdate(
+                sequence: previous.sequence,
+                epoch: current.epoch,
+                grant,
+                refusal: previous.refusal,
+                observed: current.observed,
+                reclaim_head: current.reclaim_head,
+                restore: current.restore,
+            )
+            work.state.retained.announced = Some(arc.new(next))
+            return Some(grant)
+        }
+    }
+    if option.is_some(current.refusal) && previous.sequence != current.sequence {
+        work.state.retained.announced = Some(take previous)
+        return None
+    }
+    if previous.grant != current.grant {
+        work.state.retained.announced = Some(arc.share(current))
+        return Some(current.grant)
+    }
+    work.state.retained.announced = Some(take previous)
+    None
+}
+
+fn wire_front_piggybackable(work: WireWork) -> bool noalloc {
+    if list.len(work.state.writes.output) == 0u64 {
+        return true
+    }
+    let head = view work.state.writes.output[0u64]
+    if option.is_some(head.check) {
+        return false
+    }
+    match head.frame {
+        Batch(_, _, _, _, _, _, _, None) => true,
+        _ => false,
+    }
+}
+
+fn wire_piggyback_credit(mut work: WireWork, take frame: Frame, maximum: u64) -> Frame {
+    if option.is_some(work.state.writes.check) {
+        return take frame
+    }
+    if let Batch(_, _, _, _, _, _, _, None) = frame {
+        let size = wire_output_size(frame)
+            + cached_groups_size(work.state.writes.packing)
+            + encoded_done_bytes(work.state.writes.encoded)
+        if size + CALL_CREDIT_BYTES > maximum {
+            return take frame
+        }
+        let Some(grant) = wire_take_credit(mut work) else {
+            return take frame
+        }
+        match take frame {
+            Batch(v, from, age, take gs, take ds, take ls, take qs, _) => {
+                Batch(v, from, age, take gs, take ds, take ls, take qs, Some(grant))
+            },
+            take other => take other,
+        }
+    } else {
+        take frame
+    }
+}
+
+fn wire_credit_frame(mut work: WireWork) -> Option[Frame] {
+    let current = match work.state.retained.window {
+        Some(window) => latest.read(window),
+        None => return None,
+    }
+    let Some(take previous) = replace(mut work.state.retained.announced, None) else {
+        return None
+    }
+    if let Some(restored) = current.restore {
+        if previous.restore != Some(restored) {
+            let grant = credit_with_share(current.grant, restored.share)
+            let next = CreditUpdate(
+                sequence: previous.sequence,
+                epoch: current.epoch,
+                grant,
+                refusal: previous.refusal,
+                observed: current.observed,
+                reclaim_head: current.reclaim_head,
+                restore: current.restore,
+            )
+            work.state.retained.announced = Some(arc.new(next))
+            return Some(Credit(current.epoch, grant))
+        }
+    }
+    if let Some((head, maximum)) = current.refusal {
+        if previous.sequence != current.sequence {
+            let mut announced = copy_credit_update(current)
+            announced.grant = previous.grant
+            work.state.retained.announced = Some(arc.new(announced))
+            return Some(WindowRefused(current.epoch, head, maximum))
+        }
+    }
+    if previous.grant != current.grant {
+        work.state.retained.announced = Some(arc.share(current))
+        return Some(Credit(current.epoch, current.grant))
+    }
+    work.state.retained.announced = Some(take previous)
+    None
+}

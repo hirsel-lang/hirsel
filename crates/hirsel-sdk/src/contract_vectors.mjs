@@ -33,9 +33,9 @@ vector(Frame, {tag:'Hello',values:[[want[0]],{calls:0,byte_count:0n,head_bytes:0
   '00000000 01000000 20000000 ' + identity
   + ' 3094f3da2a0e9b67 86d4db36fb9f16cb 00000000 00000000 0000000000000000 00000000 00000000');
 
-// runner.Frame.Reset(version, Holder, age_ms, [], [LocalDone(id, Returned(Bytes))]).
-const reset = {tag:'Reset', values:[12n, {tag:'Holder'}, 0n, [], [{id:9n, outcome:{tag:'Returned', value:Uint8Array.of(42)}}]]};
-const resetBytes = '08000000 0c00000000000000 00000000 0000000000000000 00000000 01000000 0900000000000000 00000000 01000000 2a';
+// runner.Frame.Reset(version, Holder, age_ms, [], [LocalDone(id, Returned(Bytes))], []).
+const reset = {tag:'Reset', values:[12n, {tag:'Holder'}, 0n, [], [{id:9n, outcome:{tag:'Returned', value:Uint8Array.of(42)}}], []]};
+const resetBytes = '08000000 0c00000000000000 00000000 0000000000000000 00000000 01000000 0900000000000000 00000000 01000000 2a 00000000';
 vector(Frame, reset, resetBytes);
 // CLIENT-SPEC step schema: Received(attempt, Frame) and an operation-tagged Send.
 vector(StepInput, {tag:'Received', values:[3n, reset]}, '01000000 0300000000000000 ' + resetBytes);

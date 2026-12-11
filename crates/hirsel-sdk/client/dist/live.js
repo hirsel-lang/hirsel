@@ -1194,8 +1194,9 @@ export class Client extends Session {
         }
         if (updates.length)
             this.reduce({ tag: 'IntentPhases', updates });
-        for (const frame of this.window.frames(callStarts(calls, local)))
+        for (const frame of this.window.frames(callStarts(calls, local), room => this.ordered.cursors(room, false))) {
             this.writeFrame(frame, epoch);
+        }
     }
     /**
      * @param {Lane} lane

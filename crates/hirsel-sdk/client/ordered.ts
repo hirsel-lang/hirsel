@@ -1,6 +1,6 @@
 import type {BatchFrame} from './image.js';
 import {WindowRefused} from './client-api.js';
-import {callHeader, callsMax, startCost, startHeader, type SendWindow} from './credit.js';
+import {callHeader, callsMax, startCost, type SendWindow} from './credit.js';
 import {mintStream, unrecovered, type Binding} from './lanes.js';
 import {emptyStream, maxU64, sameCaller, streamHex, type Caller, type Installation, type InstallationRows, type MemoryIssueEntry,
   type MemoryLedger, type MemorySettleEntry, type MemorySlot, type OwedDelivery, type QueueHeader, type Stored,
@@ -488,13 +488,7 @@ export class OrderedDispatch {
     const send = (saved: CallStart[] | undefined) => {
       if (!this.host.current()) return false;
       if (!saved) return this.host.fail().then(() => false);
-      for (const frame of window.frames(saved)) {
-        if (frame.tag === 'Call') {
-          const used = frame.values[0].reduce((n, start) => n + startHeader(start) + start.values[1].arg.length, callHeader);
-          frame.values[1] = this.cursors(Math.min(64, Math.floor((window.frameMax - used) / 24)), false);
-        }
-        this.host.send(frame);
-      }
+      for (const frame of window.frames(saved, room => this.cursors(room, false))) this.host.send(frame);
       return true;
     };
     return save instanceof Promise ? save.then(send) : send(save);

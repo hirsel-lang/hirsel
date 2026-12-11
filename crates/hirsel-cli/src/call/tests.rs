@@ -315,6 +315,7 @@ fn serve_stream_place(
                         vec![done],
                         vec![],
                         vec![],
+                        None,
                     )
                 }
                 _ => continue,

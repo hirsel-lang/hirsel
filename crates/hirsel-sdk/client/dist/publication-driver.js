@@ -22,7 +22,7 @@ import { frameFits } from './kernel.js';
  * @import {Option} from './protocol/codec.js'
  */
 /**
- * @import {Done, Frame, LocalDone} from './protocol/frame.js'
+ * @import {CallCredit, Done, Frame, LocalDone} from './protocol/frame.js'
  */
 /**
  * @import {EndReason, Fate as CodecFate, Publication as CodecPublication, RecoveryIdentity} from './protocol/step.js'
@@ -65,7 +65,7 @@ function codecFate({ intent, deliveryVersion, outcome, localRefusal }, state) {
  * @typedef {{ readonly fate: Fate; readonly call?: Waiter }} Delivery
  */
 /**
- * @typedef {{ phase(): Phase; state(): KernelState; owed(): RecoveryIdentity[]; run(event: Event): Promise<void>; reduce(event: KernelEvent): Transition; inspectOutcomes(done: readonly Done[], local: readonly LocalDone[]): ReadonlyMap<bigint, number> | undefined; collectAnswers(rows: readonly Done[], version: bigint, seen: Set<Lane>, out: Completion[]): void; complete(done: readonly Completion[]): Promise<void>; outcomes(rows: readonly Done[], version: bigint): Promise<void>; adjacent(frames: readonly BatchFrame[], publish: (frame: BatchFrame) => boolean | Promise<boolean>): boolean | undefined | Promise<boolean | undefined>; handoff(publish: () => boolean): boolean | Promise<boolean>; ordered(rows: readonly QueueReply[], version: bigint): Promise<boolean>; finishLocal(id: bigint, outcome: Outcome<Uint8Array>, version?: bigint): Promise<void>; incompatible(code: number, epoch: number): Promise<void>; resubscribe(): Promise<void>; pump(): void; published(subs: readonly Sub[]): void }} Session
+ * @typedef {{ phase(): Phase; state(): KernelState; owed(): RecoveryIdentity[]; run(event: Event): Promise<void>; reduce(event: KernelEvent): Transition; inspectOutcomes(done: readonly Done[], local: readonly LocalDone[]): ReadonlyMap<bigint, number> | undefined; collectAnswers(rows: readonly Done[], version: bigint, seen: Set<Lane>, out: Completion[]): void; complete(done: readonly Completion[]): Promise<void>; outcomes(rows: readonly Done[], version: bigint): Promise<void>; adjacent(frames: readonly BatchFrame[], publish: (frame: BatchFrame) => boolean | Promise<boolean>): boolean | undefined | Promise<boolean | undefined>; handoff(publish: () => boolean): boolean | Promise<boolean>; ordered(rows: readonly QueueReply[], version: bigint): Promise<boolean>; finishLocal(id: bigint, outcome: Outcome<Uint8Array>, version?: bigint): Promise<void>; incompatible(code: number, epoch: number): Promise<void>; resubscribe(): Promise<void>; applyCredit(grant: CallCredit): void; pump(): void; published(subs: readonly Sub[]): void }} Session
  */
 export class PublicationDriver {
     subscriptions;
@@ -284,6 +284,9 @@ export class PublicationDriver {
                         const version = frame.values[0];
                         if (!current(this.session.phase(), { epoch }))
                             return false;
+                        const credit = frame.values[7];
+                        if (credit.tag === 'Some')
+                            this.session.applyCredit(credit.value);
                         this.session.reduce({ tag: 'Phase', event: { tag: 'PublishedVersion', epoch, version } });
                         this.version = version;
                         return this.session.handoff(() => this.publishBatch(version, [], [], own, frame));
@@ -396,6 +399,9 @@ export class PublicationDriver {
         for (let index = 0; index < ends.length; ++index) {
             const frame = frames[index];
             const version = frame.values[0];
+            const credit = frame.values[7];
+            if (credit.tag === 'Some')
+                this.session.applyCredit(credit.value);
             await this.session.run({ tag: 'PublishedVersion', epoch, version });
             this.version = version;
             const own = frames.length === 1 ? deliveries : deliveries.slice(cursor, ends[index]);
@@ -416,7 +422,7 @@ export class PublicationDriver {
             return;
         }
         if (frame.tag === 'Batch') {
-            const [version, , , , outcomes, local] = frame.values;
+            const [version, , , , outcomes, local, ordered, credit] = frame.values;
             /**
              * @type {ReturnType<Subscriptions['stage']>}
              */
@@ -435,10 +441,6 @@ export class PublicationDriver {
             }
             const { cleared } = this;
             this.deliveries = [];
-            const ordered = (/**
-             * @type {QueueReply[]}
-             */
-            (frame.values.at(-1)));
             if (ordered.length && !await this.session.ordered(ordered, version)) {
                 this.deliveries = undefined;
                 await this.session.incompatible(1008, epoch);
@@ -454,6 +456,8 @@ export class PublicationDriver {
                     this.publishBatch(version, [], [], delivered);
                 return;
             }
+            if (credit.tag === 'Some')
+                this.session.applyCredit(credit.value);
             await this.session.run({ tag: 'PublishedVersion', epoch, version });
             this.version = version;
             const publish = () => {

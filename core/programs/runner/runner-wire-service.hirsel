@@ -72,9 +72,7 @@ type WireWriteProgress: send {
     reader_named: Option[Box[NamedReaderWire]],
     encoded: List[EncodedDone],
     packing: List[OwedGroup],
-    pong: Option[u64],
-    piggyback_allowed: bool,
-    piggyback: Option[Box[Frame]]
+    pong: Option[u64]
 }
 
 type WireRetainedProgress: send {
@@ -205,8 +203,6 @@ fn wire_write_progress() -> WireWriteProgress {
         encoded: list.new(),
         packing: list.new(),
         pong: None,
-        piggyback_allowed: false,
-        piggyback: None,
     )
 }
 
@@ -269,8 +265,7 @@ fn park_wire_work(take work: WireWork) -> WireParkedWork {
         || option.is_some(write_work.reader_named)
         || list.len(write_work.encoded) != 0u64
         || list.len(write_work.packing) != 0u64
-        || option.is_some(write_work.pong)
-        || option.is_some(write_work.piggyback) {
+        || option.is_some(write_work.pong) {
         Some(box.new(take write_work))
     } else {
         None
@@ -1708,7 +1703,7 @@ fn wire_carries_complete(f: Frame, tapes: List[OwedGroup]) -> bool noalloc {
             return true
         }
     }
-    if let Batch(_, _, _, groups, _, _, _) = f {
+    if let Batch(_, _, _, groups, _, _, _, _) = f {
         for group in groups {
             if let Complete(..) = group {
                 return true
@@ -1716,46 +1711,6 @@ fn wire_carries_complete(f: Frame, tapes: List[OwedGroup]) -> bool noalloc {
         }
     }
     false
-}
-
-fn wire_credit_frame(mut work: WireWork) -> Option[Frame] {
-    let current = match work.state.retained.window {
-        Some(window) => latest.read(window),
-        None => return None,
-    }
-    let Some(take previous) = replace(mut work.state.retained.announced, None) else {
-        return None
-    }
-    if let Some(restored) = current.restore {
-        if previous.restore != Some(restored) {
-            let grant = credit_with_share(current.grant, restored.share)
-            let next = CreditUpdate(
-                sequence: previous.sequence,
-                epoch: current.epoch,
-                grant,
-                refusal: previous.refusal,
-                observed: current.observed,
-                reclaim_head: current.reclaim_head,
-                restore: current.restore,
-            )
-            work.state.retained.announced = Some(arc.new(next))
-            return Some(Credit(current.epoch, grant))
-        }
-    }
-    if let Some((head, maximum)) = current.refusal {
-        if previous.sequence != current.sequence {
-            let mut announced = copy_credit_update(current)
-            announced.grant = previous.grant
-            work.state.retained.announced = Some(arc.new(announced))
-            return Some(WindowRefused(current.epoch, head, maximum))
-        }
-    }
-    if previous.grant != current.grant {
-        work.state.retained.announced = Some(arc.share(current))
-        return Some(Credit(current.epoch, current.grant))
-    }
-    work.state.retained.announced = Some(take previous)
-    None
 }
 
 fn wire_step[G: send](
@@ -1861,20 +1816,31 @@ fn wire_step_input[G: send](
                 frame = Some(Pong(nonce))
                 return Ok(())
             }
-            if let Some(take out) = wire_try_piggyback_credit(mut s, mut work)? {
-                frame = Some(take out)
-                return Ok(())
-            }
             if let Some(take credit) = wire_room_credit(mut work) {
                 frame = Some(take credit)
                 return Ok(())
             }
-            frame = wire_take_output(s, mut work)?
-            if option.is_none(frame) {
-                frame = wire_ordered_output(s, mut work)?
-                if let Some(Batch(version, ..)) = frame {
-                    s.seat.last = version
+            // Same-turn piggyback: when a non-droppable Batch is already ready to write,
+            // carry any pending CallCredit on that Batch instead of emitting two frames.
+            // Never hold Credit or Batch when the other is not ready.
+            let pending_credit = wire_has_pending_credit(work)
+            if !wire_has_window_refusal(work)
+                && (!pending_credit || wire_front_piggybackable(work)) {
+                frame = wire_take_output(s, mut work)?
+                if option.is_none(frame) {
+                    frame = wire_ordered_output(s, mut work)?
+                    if let Some(Batch(version, ..)) = frame {
+                        s.seat.last = version
+                    }
                 }
+                if let Some(take ready) = replace(mut frame, None) {
+                    frame = Some(wire_piggyback_credit(mut work, take ready, s.origin.frame_max))
+                    return Ok(())
+                }
+            }
+            if let Some(take credit) = wire_credit_frame(mut work) {
+                frame = Some(take credit)
+                return Ok(())
             }
             return Ok(())
         },

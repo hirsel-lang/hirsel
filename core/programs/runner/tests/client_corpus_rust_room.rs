@@ -75,7 +75,7 @@ pub fn room_grant_transitions(file: &Path) -> Law {
         let mut peer = Peer::new(place.clone());
         let wire = room_subscribe(&mut peer, &want)?;
         let granted = Group::Complete(wire, from, Vec::new());
-        peer.received(Frame::Batch(1, Server::Holder, 0, vec![granted], Vec::new(), Vec::new(), Vec::new()))?;
+        peer.received(Frame::Batch(1, Server::Holder, 0, vec![granted], Vec::new(), Vec::new(), Vec::new(), None))?;
         peer.page()?;
         if test.get("initial") != &Json::Null {
             peer.received(room_image(test.get("initial"), wire))?;
@@ -86,7 +86,7 @@ pub fn room_grant_transitions(file: &Path) -> Law {
         let seat = |peer: &Peer| peer.state.room_roster(90).and_then(|r| r.seat);
         let initial_seat = seat(&peer);
         let changed = Group::Delta(wire, Some(to.clone()), Vec::new(), Vec::new());
-        peer.received(Frame::Batch(2, Server::Holder, 0, vec![changed], Vec::new(), Vec::new(), Vec::new()))?;
+        peer.received(Frame::Batch(2, Server::Holder, 0, vec![changed], Vec::new(), Vec::new(), Vec::new(), None))?;
         let delivered = vec![Group::Delta(90, Some(to), Vec::new(), Vec::new())];
         match peer.page()? {
             Publication::Batch(batch) if batch.groups == delivered => {}

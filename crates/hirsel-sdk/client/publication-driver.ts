@@ -6,7 +6,7 @@ import {frameFits, type KernelEvent, type KernelState, type Transition} from './
 import type {Completion, Lane, Waiter} from './lanes.js';
 import type {Outcome} from './outcome.js';
 import type {Option} from './protocol/codec.js';
-import type {Done, Frame, LocalDone} from './protocol/frame.js';
+import type {CallCredit, Done, Frame, LocalDone} from './protocol/frame.js';
 import type {EndReason, Fate as CodecFate, Publication as CodecPublication, RecoveryIdentity} from './protocol/step.js';
 import type {Fate, Publication} from './publication.js';
 import {current, type Event, type Phase} from './state.js';
@@ -48,6 +48,7 @@ interface Session {
   finishLocal(id: bigint, outcome: Outcome<Uint8Array>, version?: bigint): Promise<void>;
   incompatible(code: number, epoch: number): Promise<void>;
   resubscribe(): Promise<void>;
+  applyCredit(grant: CallCredit): void;
   pump(): void;
   // The handles whose images a publication changed, once it is published.
   published(subs: readonly Sub[]): void;
@@ -174,6 +175,8 @@ export class PublicationDriver {
             this.deliveries = [];
             const version = frame.values[0];
             if (!current(this.session.phase(), {epoch})) return false;
+            const credit = frame.values[7];
+            if (credit.tag === 'Some') this.session.applyCredit(credit.value);
             this.session.reduce({tag: 'Phase', event: {tag: 'PublishedVersion', epoch, version}});
             this.version = version;
             return this.session.handoff(() => this.publishBatch(version, [], [], own, frame));
@@ -247,6 +250,8 @@ export class PublicationDriver {
     for (let index = 0; index < ends.length; ++index) {
       const frame = frames[index];
       const version = frame.values[0];
+      const credit = frame.values[7];
+      if (credit.tag === 'Some') this.session.applyCredit(credit.value);
       await this.session.run({tag: 'PublishedVersion', epoch, version});
       this.version = version;
       const own = frames.length === 1 ? deliveries : deliveries.slice(cursor, ends[index]);
@@ -260,7 +265,7 @@ export class PublicationDriver {
   async receive(frame: Update, epoch: number): Promise<void> {
     if (!frameFits(this.session.state(), frame)) { await this.capacity(frame, epoch); return; }
     if (frame.tag === 'Batch') {
-      const [version, , , , outcomes, local] = frame.values;
+      const [version, , , , outcomes, local, ordered, credit] = frame.values;
       let staged: ReturnType<Subscriptions['stage']>;
       try { staged = this.subscriptions.stage(frame); }
       catch { await this.session.incompatible(1007, epoch); return; }
@@ -268,7 +273,6 @@ export class PublicationDriver {
       if (!staged || !order) { await this.session.incompatible(1008, epoch); return; }
       const {cleared} = this;
       this.deliveries = [];
-      const ordered = frame.values.at(-1) as QueueReply[];
       if (ordered.length && !await this.session.ordered(ordered, version)) {
         this.deliveries = undefined; await this.session.incompatible(1008, epoch); return;
       }
@@ -279,6 +283,7 @@ export class PublicationDriver {
         if (!ordered.length) this.publishBatch(version, [], [], delivered);
         return;
       }
+      if (credit.tag === 'Some') this.session.applyCredit(credit.value);
       await this.session.run({tag: 'PublishedVersion', epoch, version});
       this.version = version;
       const publish = () => {

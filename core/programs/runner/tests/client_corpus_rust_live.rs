@@ -141,11 +141,11 @@ pub fn live_feature(live: &Live, event: &EventBinding<u8, (), u8>, write: &Emit)
     submit(&mut remote, codec(write.command(place, id.clone(), &9, 10_000))?)?;
     advance(&mut remote, &mut view)?;
     let Some(Publication::Batch(update)) = &view.unit else {
-        return Err("Runner write did not publish its content and Fate".into());
+        return Err(format!("Runner write did not publish its content and Fate: got {:?}", &view.unit));
     };
     let [Fate { intent, outcome: FateOutcome::Runner(Outcome::Returned(answer), _) }] = update.fates.as_slice()
     else {
-        return Err("Runner write did not publish its content and Fate".into());
+        return Err(format!("Runner write did not publish its content and Fate: batch={update:?}"));
     };
     require(*intent == id && remote.state().pending().is_empty(), "pending survived its Fate")?;
     require(codec(write.result.decode(answer))? == Ok(9), "Runner write returned the wrong result")?;

@@ -164,6 +164,7 @@ export abstract class Session {
       finishLocal: (id, outcome, version) => this.finishLocal(id, outcome, version),
       incompatible: (code, epoch) => this.incompatible(code, epoch),
       resubscribe: () => this.subscribeAll(),
+      applyCredit: grant => { if (this.window?.apply(this.window.epoch, grant)) this.schedulePump(); },
       pump: () => this.schedulePump(),
       published: subs => this.snapshots.published(subs),
     });

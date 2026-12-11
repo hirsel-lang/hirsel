@@ -1,7 +1,7 @@
 //! The client contract's types. `hirsel sdk rust-protocol` writes this file.
 
 pub const CLIENT_CONTRACT_DIGEST: Option<&str> =
-    Some("4c539ccd7e0897c9e41b098e17560cecf1010abb9b94d41714d40aa082e2c71b");
+    Some("0528894fb8cc67b02684f9fa2daaddddeac20aa38bb627ba7bceedd16bc71496");
 pub const SUBPROTOCOL: &str = "hirsel.14";
 
 crate::wire! {
@@ -16,7 +16,7 @@ crate::wire! {
         3 => Unsubscribe(f0: u32),
         4 => Welcome(f0: Caller, f1: u64, f2: CallCredit, f3: u32, f4: u64, f5: Vec<u8>, f6: String, f7: u64, f8: u64, f9: u64, f10: StoreId, f11: u32, f12: QueueLimits),
         5 => Placed(f0: Entry),
-        6 => Batch(f0: u64, f1: Server, f2: u64, f3: Vec<Group>, f4: Vec<Done>, f5: Vec<LocalDone>, f6: Vec<QueueReply>),
+        6 => Batch(f0: u64, f1: Server, f2: u64, f3: Vec<Group>, f4: Vec<Done>, f5: Vec<LocalDone>, f6: Vec<QueueReply>, f7: Option<CallCredit>),
         7 => Ended(f0: u32, f1: Outcome),
         8 => Reset(f0: u64, f1: Server, f2: u64, f3: Vec<Done>, f4: Vec<LocalDone>, f5: Vec<QueueReply>),
         9 => Set(f0: u32, f1: Option<Vec<u8>>),

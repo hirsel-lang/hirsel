@@ -4,7 +4,7 @@ import type { BatchFrame, Sub } from './image.js';
 import { type KernelEvent, type KernelState, type Transition } from './kernel.js';
 import type { Completion, Lane, Waiter } from './lanes.js';
 import type { Outcome } from './outcome.js';
-import type { Done, Frame, LocalDone } from './protocol/frame.js';
+import type { CallCredit, Done, Frame, LocalDone } from './protocol/frame.js';
 import type { Publication as CodecPublication, RecoveryIdentity } from './protocol/step.js';
 import type { Fate, Publication } from './publication.js';
 import { type Event, type Phase } from './state.js';
@@ -33,6 +33,7 @@ interface Session {
     finishLocal(id: bigint, outcome: Outcome<Uint8Array>, version?: bigint): Promise<void>;
     incompatible(code: number, epoch: number): Promise<void>;
     resubscribe(): Promise<void>;
+    applyCredit(grant: CallCredit): void;
     pump(): void;
     published(subs: readonly Sub[]): void;
 }

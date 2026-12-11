@@ -703,7 +703,9 @@ export class Client extends Session implements EventTransport {
       local.push({id, slot: call.binding!.slot, deadline_ms: Math.min(defaultDeadline, remaining), arg: call.args, trace: {tag: 'None'}});
     }
     if (updates.length) this.reduce({tag: 'IntentPhases', updates});
-    for (const frame of this.window.frames(callStarts(calls, local))) this.writeFrame(frame, epoch);
+    for (const frame of this.window.frames(callStarts(calls, local), room => this.ordered.cursors(room, false))) {
+      this.writeFrame(frame, epoch);
+    }
   }
   private startHttp(lane: Lane, request: HttpRequest, id: StreamId, p: bigint, caller: Caller, epoch: number): void {
     const abort = new AbortController();

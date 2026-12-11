@@ -67,8 +67,8 @@ def delta(sub, value, rows, events):
     return u32(1) + u32(sub) + changed + seq(rows) + seq([u32(order) + blob(payload) for order, payload in events])
 
 
-def batch(groups, outcomes, version=V, local=(), ordered=()):
-    return pack('<IQIQ', 6, version, 1, AGE) + seq(groups) + seq(outcomes) + seq(local) + seq(ordered)
+def batch(groups, outcomes, version=V, local=(), ordered=(), credit=None):
+    return pack('<IQIQ', 6, version, 1, AGE) + seq(groups) + seq(outcomes) + seq(local) + seq(ordered) + optional(credit)
 
 
 def vectors():
@@ -216,14 +216,14 @@ def vectors():
         row(3, key, None), 'slot u16, key blob and None tag')
     sample = board_row(0x05060708)
     add('row', 'Row', 'row(0x05060708u32)', sample, 'slot u16, key blob, Some tag and value blob')
-    frame('batch_empty', 'batch_empty()', batch([], []), 'Batch tag, version, reader, age and four empty lists')
+    frame('batch_empty', 'batch_empty()', batch([], []), 'Batch tag, version, reader, age, four empty lists and None credit')
     frame('empty_initial', 'batch_initial()', batch([complete(7, b'', [])], []),
           'one Complete group with an empty value and no rows', True)
     update = delta(7, None, [sample], [])
     frame('viewer_update', 'batch_viewer()', batch([update], []), 'one Delta group with one row and no outcomes', True)
     frame('caller_update', 'batch_caller()', batch([update], [done]), 'one Delta group with one row and one Done', True)
     local_done = u32(0) + blob(bytes.fromhex('aabb'))
-    frame('local_update', f'Batch({HV}, Reader, 0x{AGE:016x}u64, list.new(), list.new(), one(runner.LocalDone(id: 7u64, outcome: Returned(b("aabb")))), list.new())',
+    frame('local_update', f'Batch({HV}, Reader, 0x{AGE:016x}u64, list.new(), list.new(), one(runner.LocalDone(id: 7u64, outcome: Returned(b("aabb")))), list.new(), None)',
           batch([], [], local=[pack('<Q', 7) + local_done]), 'one local outcome with no subscription or stream outcomes')
     board = complete(7, b'', [board_row(chunk) for chunk in range(1954)])
     frame('full_board', 'batch_board()', batch([board], []), 'one Complete group with 1954 rows', True)
@@ -238,9 +238,12 @@ def vectors():
     reset = pack('<IQIQ', 8, V, 0, 0)
     frame('revoked_send', 'Revoked(7u64)', pack('<IQ', 25, 7), 'A send retirement without an outcome')
     ordered = 'runner.QueueReply(send_id: 7u64, handle: 8u64, epoch: 9u64, position: 2u64, result: Decided(Returned(b("aabb"))))'
-    frame('ordered_decision', f'Batch({HV}, Reader, 0x{AGE:016x}u64, list.new(), list.new(), list.new(), one({ordered}))',
+    frame('ordered_decision', f'Batch({HV}, Reader, 0x{AGE:016x}u64, list.new(), list.new(), list.new(), one({ordered}), None)',
           batch([], [], ordered=[pack('<QQQQII', 7, 8, 9, 2, 0, 0) + blob(identity)]),
           'A terminal decision names its transport send, handle, epoch and position')
+    frame('ordered_decision_credit', f'Batch({HV}, Reader, 0x{AGE:016x}u64, list.new(), list.new(), list.new(), one({ordered}), Some({grant}))',
+          batch([], [], ordered=[pack('<QQQQII', 7, 8, 9, 2, 0, 0) + blob(identity)], credit=grant_bytes),
+          'A terminal decision piggybacking a cumulative CallCredit grant', True)
     frame('reset_empty', f'Reset({HV}, Holder, 0u64, list.new(), list.new(), list.new())',
           reset + seq([]) + seq([])+ seq([]), 'Pre-Welcome Reset from the holder with no outcomes')
     frame('reset_outcome', f'Reset({HV}, Reader, 0x{AGE:016x}u64, one({HD}), list.new(), list.new())',
@@ -253,8 +256,8 @@ def vectors():
     budget_expr = f'runner.Done(stream: {HS}, p: 0x{POSITION:016x}u64, outcome: {budget})'
     budget_done = stream + pack('<QIIQQ', POSITION, 2, 4, 0x4142434445464748, 0x5152535455565758)
     add('done_refused_budget', 'Done', budget_expr, budget_done, '48 bytes: stream, position, two tags and Room')
-    frame('batch_one_refusal', f'Batch(0x{VERSION:016x}u64, Reader, 0x{AGE:016x}u64, list.new(), one({budget_expr}), list.new(), list.new())',
-          batch([], [budget_done], VERSION), '40-byte Batch envelope and one 48-byte Done', True)
+    frame('batch_one_refusal', f'Batch(0x{VERSION:016x}u64, Reader, 0x{AGE:016x}u64, list.new(), one({budget_expr}), list.new(), list.new(), None)',
+          batch([], [budget_done], VERSION), '44-byte Batch envelope and one 48-byte Done', True)
     frame('reset_one_refusal', f'Reset(0x{VERSION:016x}u64, Holder, 0u64, one({budget_expr}), list.new(), list.new())',
           pack('<IQIQ', 8, VERSION, 0, 0) + seq([budget_done]) + seq([])+ seq([]), '36-byte Reset envelope and one 48-byte Done', True)
     future = f'Refused(StreamFuture(0x{NOW:016x}u64))'
@@ -309,24 +312,26 @@ def frame_module(root):
     lines = ['// Generated from frame-vectors.json by core/tools/runner_tests.py, then',
              '// formatted; the r0 frame_vectors part refuses a stale copy.', helpers, '',
              'pub fn law_frame_vectors() -> bool {',
-             '    let out = result.unwrap(std.wsock.outbound(Server, std.wsock.defaults(std.http_origin.native_origin()), None))']
+             '    let out = result.unwrap(std.wsock.outbound(Server, std.wsock.defaults(std.http_origin.native_origin()), None))',
+             '    let c_frame: std.codec.Codec[runner.Frame] = std.codec.of()']
     for v in vectors:
         payload = bytes.fromhex(v['hex'])
         if 'wire_bytes' in v:
             header = 2 if len(payload) <= 125 else 4 if len(payload) <= 65535 else 10
             assert len(payload) + header == v['wire_bytes'], v['name']
-        lines += [f'    // {v["name"]}: {v["derivation"]}',
-                  f'    let c_{v["name"]}: std.codec.Codec[runner.{v["type"]}] = std.codec.of()',
-                  f'    let value_{v["name"]}: runner.{v["type"]} = {v["value"]}',
-                  f'    if !vector(c_{v["name"]}, value_{v["name"]}, b("{v["hex"]}")) {{ return false }}']
-        # Admission, max_frame and the in-place WebSocket header all take a
-        # frame's size from wire_output_size; the encoder fails closed unless
-        # it counts exactly the codec's bytes, which the hex fixes by hand.
+        lines.append(f'    // {v["name"]}: {v["derivation"]}')
         if v['type'] == 'Frame':
+            # Admission, max_frame and the in-place WebSocket header all take a
+            # frame's size from wire_output_size; the encoder fails closed unless
+            # it counts exactly the codec's bytes, which the hex fixes by hand.
             # RFC 6455 5.2 unmasked final binary frame header, derived here.
             n = len(payload)
             size = bytes([n]) if n <= 125 else bytes([126]) + n.to_bytes(2, 'big') if n <= 65535 else bytes([127]) + n.to_bytes(8, 'big')
-            lines += [f'    if !wire(out, value_{v["name"]}, b("{(bytes([0x82]) + size + payload).hex()}")) {{ return false }}']
+            framed = (bytes([0x82]) + size + payload).hex()
+            lines += [f'    if !frame_vector(out, c_frame, {v["value"]}, b("{v["hex"]}"), b("{framed}")) {{ return false }}']
+        else:
+            lines += [f'    let c_{v["name"]}: std.codec.Codec[runner.{v["type"]}] = std.codec.of()',
+                      f'    if !vector(c_{v["name"]}, {v["value"]}, b("{v["hex"]}")) {{ return false }}']
     lines += ['    true', '}', '', '@test', 'fn test_frame_vectors() -> Result[(), ()] {',
               '    if law_frame_vectors() { Ok(()) } else { Error(()) }', '}', '']
     return '\n'.join(lines), len(vectors)

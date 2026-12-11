@@ -146,9 +146,17 @@ impl ClientState {
                     }
                 }
             }
-            (Phase::Ready, Frame::Batch(version, _, _, mut groups, stored, local, queued))
-                if queued.is_empty() =>
-            {
+            (
+                Phase::Ready,
+                Frame::Batch(version, _, _, mut groups, stored, local, queued, credit),
+            ) if queued.is_empty() => {
+                if let Some(grant) = credit
+                    && self.credit.as_ref().is_some_and(|current| {
+                        grant.calls >= current.calls && grant.byte_count >= current.byte_count
+                    })
+                {
+                    self.credit = Some(grant);
+                }
                 self.advance(version)?;
                 let fates = self.settle(stored, local, version)?;
                 groups.sort_by_key(|group| match group {

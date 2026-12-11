@@ -177,9 +177,10 @@ export class SendWindow {
     }
     /**
      * @param {CallStart[]} starts
+     * @param {(limit: number) => SettledCursor[]} [cursors]
      * @returns {Generator<Frame>}
      */
-    *frames(starts) {
+    *frames(starts, cursors) {
         if (!starts.length)
             return;
         let cost = 0, physical = callHeader;
@@ -200,7 +201,11 @@ export class SendWindow {
         this.spentBytes += BigInt(cost);
         this.smallCallFrame = starts.length < pipelineBatch;
         if (physical <= this.frameMax) {
-            yield { tag: 'Call', values: [starts, []] };
+            const limit = cursors ? Math.min(64, Math.floor((this.frameMax - physical) / 24)) : 0;
+            yield { tag: 'Call', values: [starts, limit > 0 ? (/**
+                     * @type {(limit: number) => SettledCursor[]}
+                     */
+                    (cursors))(limit) : []] };
             return;
         }
         const first = starts[0], item = first.values[1], raw = item.arg;
