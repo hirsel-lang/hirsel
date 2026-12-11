@@ -1,8 +1,194 @@
 use super::*;
 
+/// Reverse postorder of reachable blocks from block 0 (for `ReturnSlots`).
+fn block_order(body: &Body) -> Vec<usize> {
+    let mut seen = vec![false; body.blocks.len()];
+    let mut pending = vec![(0usize, false)];
+    let mut result = Vec::with_capacity(body.blocks.len());
+    while let Some((b, exit)) = pending.pop() {
+        if exit {
+            result.push(b);
+            continue;
+        }
+        if std::mem::replace(&mut seen[b], true) {
+            continue;
+        }
+        pending.push((b, true));
+        let mut target = |block: BlockId| pending.push((block.index(), false));
+        let mut edge = |e: EdgeId| target(body.edges[e.index()].target);
+        match &body.terminators[b] {
+            Terminator::Jump(e) => edge(*e),
+            Terminator::Branch { yes, no, .. } => {
+                edge(*no);
+                edge(*yes);
+            }
+            Terminator::Switch {
+                arms, otherwise, ..
+            } => {
+                edge(*otherwise);
+                for arm in arms.get(&body.pools.arms).unwrap() {
+                    edge(arm.edge);
+                }
+            }
+            Terminator::Raise {
+                cleanup: Some(block),
+                ..
+            } => target(*block),
+            _ => {}
+        }
+        for inst in body.blocks[b].insts.get(&body.insts).unwrap() {
+            if let Some(block) = inst.fail(body) {
+                target(block);
+            }
+        }
+    }
+    result.reverse();
+    result
+}
+
+/// The native size of a parameter's place.
+pub(super) fn place_size(
+    module: &Module,
+    recipes: &[hirsel_core_layout::RecipeRow],
+    place: PlaceTy,
+) -> u64 {
+    match place {
+        PlaceTy::Value(t) => size(t),
+        PlaceTy::Declared(t)
+            if matches!(
+                module.types[t.index()].repr,
+                hirsel_core_layout::Repr::Resource | hirsel_core_layout::Repr::Region
+            ) =>
+        {
+            8
+        }
+        PlaceTy::Declared(t) => match &recipes[t.index()].layout {
+            hirsel_core_layout::Layout::Fixed(layout) => layout.size,
+            _ => unreachable!("address parameter has a fixed native place"),
+        },
+    }
+}
+
+pub(super) fn return_slots_and_scoped(
+    module: &Module,
+    recipes: &[hirsel_core_layout::RecipeRow],
+    sig: &Signature,
+    body: &Body,
+    constants: &[Option<u64>],
+) -> (
+    hirsel_core_ir::extent::ReturnSlots,
+    hirsel_core_ir::extent::ScopedSlots,
+) {
+    let returns = if let Some(t) = sig.dest
+        && body.slots.contains(&PlaceTy::Declared(t))
+    {
+        let order = block_order(body);
+        hirsel_core_ir::extent::ReturnSlots::new(
+            body,
+            &module.signatures,
+            t,
+            place_size(module, recipes, PlaceTy::Declared(t)),
+            constants,
+            &order,
+        )
+    } else {
+        Default::default()
+    };
+    let mut scoped = hirsel_core_ir::extent::scoped_slots(body, &module.signatures);
+    for (slot, coalesced) in returns.slots.iter().enumerate() {
+        if *coalesced {
+            scoped.slots[slot] = false;
+        }
+    }
+    (returns, scoped)
+}
+
+/// An emitter for module-level glue: no CoreIR body, no debug locations.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn glue_emitter<'a>(
+    module: &'a Module,
+    recipes: &'a [hirsel_core_layout::RecipeRow],
+    failures: &'a failure::Failures,
+    facts: bool,
+    body: &'a Body,
+    abi: abi::Return,
+    has_status: bool,
+    caller_site: Value,
+    sink: &'a mut dyn Sink,
+    items: &'a mut Items,
+) -> FunctionEmitter<'a> {
+    FunctionEmitter {
+        function: None,
+        restore_context: false,
+        level: None,
+        analyses: None,
+        append_fast: false,
+        shadow_callee: None,
+        module,
+        body,
+        recipes,
+        abi,
+        has_status,
+        failures,
+        constants: &[],
+        observe_charge: false,
+        facts,
+        aliases: None,
+        pointer_origins: Box::default(),
+        caller_site,
+        caller_site_owner: int(0),
+        debug_location: None,
+        anchor: None,
+        relocatable_sites: false,
+        fixed_sites: &[],
+        test_hooks: cfg!(test),
+        value_slots: Vec::new(),
+        static_vectors: None,
+        literals: Vec::new(),
+        address_slots: Vec::new(),
+        null_guard: Default::default(),
+        returns: Default::default(),
+        scoped: hirsel_core_ir::extent::ScopedSlots::none(body.slots.len()),
+        live: None,
+        scoped_ended: false,
+        current: None,
+        exits: Vec::new(),
+        exit_live: Some(Vec::new()),
+        raised_exit: None,
+        law: None,
+        step_labels: Default::default(),
+        unchecked_steps: false,
+        step_neutral: Some(&[]),
+        step_counter: None,
+        neutral_step_call: false,
+        contain: Default::default(),
+        row: 0,
+        view_invariants: Vec::new(),
+        view_ends_before_exit: false,
+        empty_bounds: hirsel_core_ir::byte_scopes::NativeRows::empty(),
+        sink,
+        items,
+        next: 0,
+        fixed_point: None,
+        fixed_rank: None,
+        coverage: None,
+    }
+}
+
 impl FunctionEmitter<'_> {
+    pub(super) fn slot_home(&self, slot: SlotId) -> Value {
+        Value::from(if self.returns.slots.get(slot.index()) == Some(&true) {
+            Local::DEST
+        } else {
+            Local::Slot(slot.index())
+        })
+    }
+
     pub(super) fn allocate_storage(&mut self) {
         for (i, t) in self.body.slots.iter().enumerate() {
+            if self.returns.slots.get(i) == Some(&true) {
+                continue;
+            }
             let (bytes, align) = self.place_layout(*t);
             self.sink
                 .alloca(Local::Slot(i), &Type::bytes(bytes), align as u32);

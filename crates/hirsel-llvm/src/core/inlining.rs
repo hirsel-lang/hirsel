@@ -109,6 +109,33 @@ pub(super) fn definition(
         _ if function.cold => Inline::Never,
         "core@1/string/push_char" => Inline::Always,
         "core@1/map/placement" | "core@1/map/probe" => Inline::Always,
+        "std@1/codec/need"
+        | "std@1/codec/put_byte"
+        | "std@1/codec/put_unit"
+        | "std@1/codec/put_bool"
+        | "std@1/codec/put_u8"
+        | "std@1/codec/put_u16"
+        | "std@1/codec/put_u32"
+        | "std@1/codec/put_u64"
+        | "std@1/codec/put_i8"
+        | "std@1/codec/put_i16"
+        | "std@1/codec/put_i32"
+        | "std@1/codec/put_i64"
+        | "std@1/codec/take_unit"
+        | "std@1/codec/take_bool"
+        | "std@1/codec/take_u8"
+        | "std@1/codec/take_u16"
+        | "std@1/codec/take_u32"
+        | "std@1/codec/take_u64"
+        | "std@1/codec/take_i8"
+        | "std@1/codec/take_i16"
+        | "std@1/codec/take_i32"
+        | "std@1/codec/take_i64"
+        | "std@1/codec/take_tag"
+        | "std@1/codec/emit_with"
+        | "std@1/codec/take_with"
+        | "std@1/codec/take_payload"
+        | "std@1/codec/encode_octets" => Inline::Always,
         // pivot.rs leaves the recursive sample to the inliner.
         "core@1/list/median3_rec" => Inline::Default,
         "std@1/float/shortest64" | "std@1/float/push_fixed64" => Inline::Always,

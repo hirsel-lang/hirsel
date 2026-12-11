@@ -9,10 +9,12 @@
 //! and the declared bounds are copied as written, and each codec a field needs comes from a
 //! typed `let` of `codec.of()`.
 mod declarations;
+mod direct;
 mod field;
 mod least;
 mod recursive;
 use declarations::File;
+use direct::{DirectPlan, reaches};
 
 use crate::*;
 use least::Least;
@@ -416,12 +418,13 @@ fn generate(syntax: &SyntaxFile, d: &Derive) -> (String, Vec<GeneratedOrigin>) {
         }
         groups.extend(group);
     }
+    let direct = DirectPlan::compute(&decls, &names, &group_of);
     let mut out = String::new();
     for (i, decl) in decls.iter().enumerate() {
         match group_of[i] {
-            None => Gen::new(d, decl, &mapped).items(&mut out),
+            None => Gen::new(d, decl, &mapped, &direct).items(&mut out),
             Some(Some((g, at))) => {
-                let mut w = Gen::new(d, decl, &mapped);
+                let mut w = Gen::new(d, decl, &mapped, &direct);
                 w.group = Some((&groups[g], at));
                 w.items(&mut out)
             }
@@ -429,21 +432,6 @@ fn generate(syntax: &SyntaxFile, d: &Derive) -> (String, Vec<GeneratedOrigin>) {
         }
     }
     mapped.finish(out)
-}
-
-/// Whether `from`'s fields reach `to` through this module's codec declarations.
-fn reaches(
-    decls: &[Decl],
-    names: &BTreeMap<&str, usize>,
-    from: usize,
-    to: usize,
-    seen: &mut BTreeSet<usize>,
-) -> bool {
-    decls[from]
-        .mentions
-        .iter()
-        .filter_map(|m| names.get(m))
-        .any(|&n| n == to || (seen.insert(n) && reaches(decls, names, n, to, seen)))
 }
 
 /// Each line of `text` indented four more.
@@ -463,6 +451,7 @@ struct Gen<'a> {
     c: &'a str,
     package: &'a str,
     mapped: &'a MappedText<'a>,
+    direct: &'a DirectPlan<'a>,
     path: String,
     decl: &'a Decl<'a>,
     /// `D[P1, ..]`, `[P1: codec + .., ..]`.
@@ -475,7 +464,12 @@ struct Gen<'a> {
     group: Option<(&'a Group<'a>, usize)>,
 }
 impl<'a> Gen<'a> {
-    fn new(d: &'a Derive, decl: &'a Decl<'a>, mapped: &'a MappedText<'a>) -> Self {
+    fn new(
+        d: &'a Derive,
+        decl: &'a Decl<'a>,
+        mapped: &'a MappedText<'a>,
+        direct: &'a DirectPlan<'a>,
+    ) -> Self {
         let params: Vec<_> = decl.generics.iter().map(|(n, _)| *n).collect();
         let (ty, generics) = if params.is_empty() {
             (decl.name.to_owned(), String::new())
@@ -498,6 +492,7 @@ impl<'a> Gen<'a> {
             c: &d.codec,
             package: &d.package,
             mapped,
+            direct,
             path: format!("{}.{}", d.path, decl.name),
             decl,
             ty,

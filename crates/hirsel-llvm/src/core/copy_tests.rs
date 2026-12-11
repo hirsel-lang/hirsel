@@ -559,3 +559,177 @@ int main(void) {{
         }
     }
 }
+
+/// Wide non-plain `take` parameters mutated through a local move chain copy
+/// only once (into the distinct caller destination), and wide return slots
+/// construct directly in the caller destination with zero copied bytes on both
+/// Cranelift and LLVM (`forward_inputs` + `forward_moves` + `ReturnSlots`).
+#[test]
+fn wide_take_param_and_return_slot_eliminate_redundant_copies() {
+    use hirsel_core_ids::ContentHash;
+    use hirsel_core_ir::{text, wf};
+    let module = text::parse(
+        r#"core v1
+type t0 = own "Leaf" { x: u64 }
+type t1 = own "Wide" { a: u64, b: array 1 box t0, rest: array 61 u64, tail: u64 }
+sig g0 = (&take t1, u64) -> () dest t1
+sig g1 = (u64, u64) -> () dest t1
+inst n0 = p@0/m/mutate_and_forward [] []
+inst n1 = p@0/m/construct_return [] []
+fn f0 = n0 g0 {
+  slot s0 = t1
+  slot s1 = t1
+  addr a0 = v0 : t1
+  addr a1 = v1 : t1
+  addr a2 = s0 : t1
+  addr a3 = s0 field 0 : u64
+  addr a4 = s1 : t1
+b0(v0: ptr(place t1), v1: ptr(place t1), v2: u64):
+  live s0
+  address a1
+  address a2
+  copy a2, a1, whole move
+  address a3
+  store a3, v2
+  live s1
+  address a4
+  copy a4, a2, whole move
+  dead s0
+  address a0
+  copy a0, a4, whole move
+  dead s1
+  return
+}
+fn f1 = n1 g1 {
+  slot s0 = t1
+  addr a0 = v0 : t1
+  addr a1 = s0 : t1
+  addr a2 = s0 field 0 : u64
+  addr a3 = s0 field 3 : u64
+b0(v0: ptr(place t1), v1: u64, v2: u64):
+  live s0
+  address a2
+  store a2, v1
+  address a3
+  store a3, v2
+  address a0
+  address a1
+  copy a0, a1, whole move
+  dead s0
+  return
+}
+"#,
+    )
+    .unwrap();
+    wf::module(&module).unwrap();
+    let recipes = hirsel_core_layout::compute(&module.types).unwrap();
+    let hirsel_core_layout::Layout::Fixed(wide) = &recipes[1].layout else {
+        panic!("expected fixed layout for Wide");
+    };
+    let a_idx = wide.offsets[0][0] / 8;
+    let b_idx = wide.offsets[0][1] / 8;
+    let tail_idx = wide.offsets[0][3] / 8;
+    let symbols = module.link_symbols();
+    let f0_sym = &symbols[0];
+    let f1_sym = &symbols[1];
+
+    let c = format!(
+        r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+static uint64_t copy_bytes;
+extern void *__real_memmove(void*, const void*, size_t);
+void *__wrap_memmove(void *d, const void *s, size_t n) {{
+    copy_bytes += n;
+    return __real_memmove(d, s, n);
+}}
+extern void *__real_memcpy(void*, const void*, size_t);
+void *__wrap_memcpy(void *d, const void *s, size_t n) {{
+    copy_bytes += n;
+    return __real_memcpy(d, s, n);
+}}
+extern unsigned char {f0_sym}(void*, void*, void*, uint64_t, uint64_t);
+extern unsigned char {f1_sym}(void*, void*, uint64_t, uint64_t, uint64_t);
+int main(void) {{
+    uint64_t built[64];
+    memset(built, 0xaa, sizeof built);
+    copy_bytes = 0;
+    if ({f1_sym}(0, built, 41, 99, 0)) return 1;
+    uint64_t build_copies = copy_bytes;
+    if (built[{a_idx}] != 41 || built[{b_idx}] != 0 || built[{tail_idx}] != 99) {{
+        fprintf(stderr, "built: a=%llu b=%llu tail=%llu\n",
+                (unsigned long long)built[{a_idx}],
+                (unsigned long long)built[{b_idx}],
+                (unsigned long long)built[{tail_idx}]);
+        return 2;
+    }}
+
+    uint64_t out[64] = {{0}};
+    copy_bytes = 0;
+    if ({f0_sym}(0, out, built, 77, 0)) return 3;
+    uint64_t forward_copies = copy_bytes;
+    if (out[{a_idx}] != 77 || out[{b_idx}] != 0 || out[{tail_idx}] != 99) {{
+        fprintf(stderr, "out: a=%llu b=%llu tail=%llu\n",
+                (unsigned long long)out[{a_idx}],
+                (unsigned long long)out[{b_idx}],
+                (unsigned long long)out[{tail_idx}]);
+        return 4;
+    }}
+
+    printf("%llu %llu\n", (unsigned long long)build_copies, (unsigned long long)forward_copies);
+    return 0;
+}}
+"#
+    );
+    let prefix = PathBuf::from(std::env::var_os("LLVM_SYS_231_PREFIX").unwrap());
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path();
+    std::fs::write(dir.join("wide.c"), c).unwrap();
+    let clif = hirsel_cranelift::core::emit_object_with_layouts(
+        &module,
+        &recipes,
+        &hirsel_cranelift::core::Options {
+            target: "x86_64-unknown-linux-gnu",
+            codegen: hirsel_core_ids::CodegenProfile::Dev,
+            debug_lines: false,
+        },
+        ContentHash([0; 32]),
+    )
+    .unwrap();
+    let llvm = super::emit_object(&module, super::Optimization::None).unwrap();
+    for (engine, object) in [("Cranelift", clif.bytes), ("LLVM", llvm)] {
+        std::fs::write(dir.join("wide.o"), object).unwrap();
+        let built = Command::new(prefix.join("bin/clang"))
+            .current_dir(dir)
+            .arg(format!("--ld-path={}", prefix.join("bin/ld.lld").display()))
+            .args([
+                "-std=c11",
+                "-no-pie",
+                "-Wl,--wrap=memmove",
+                "-Wl,--wrap=memcpy",
+                "wide.c",
+                "wide.o",
+                "-o",
+                "wide",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            built.status.success(),
+            "{engine}: {}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+        let run = Command::new(dir.join("wide")).output().unwrap();
+        assert!(run.status.success(), "{engine}: {run:?}");
+        let stdout = std::str::from_utf8(&run.stdout).unwrap().trim();
+        let mut nums = stdout.split_whitespace().map(|s| s.parse::<u64>().unwrap());
+        let build_copies = nums.next().unwrap();
+        let forward_copies = nums.next().unwrap();
+        assert_eq!(build_copies, 0, "{engine}: build_copies={build_copies}");
+        assert_eq!(
+            forward_copies, 512,
+            "{engine}: forward_copies={forward_copies}"
+        );
+    }
+}

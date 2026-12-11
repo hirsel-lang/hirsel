@@ -843,7 +843,17 @@ impl Derive<'_> {
             CodecOp::Describe => ("schema_desc", vec![], vec![out(rows.schema)], None),
             CodecOp::Of => unreachable!("descending key protocol"),
         };
-        self.sibling(name, arguments, Signature::new(params, vec![], dest))
+        let mut sig = Signature::new(params, vec![], dest);
+        if op == CodecOp::Decode {
+            // `take_key_desc[T]` shares generic `T` between `key: Key[T]` (param 2)
+            // and its fixed result `Result[Desc[T], DecodeError]`.
+            sig.anchors.push(hirsel_core_ir::Kept {
+                into: hirsel_core_ir::Held::Result,
+                from: hirsel_core_ir::KeptFrom::RegionOf(2),
+                fields: vec![],
+            });
+        }
+        self.sibling(name, arguments, sig)
     }
 
     fn schema_tuple(&mut self) -> (FuncId, SigId) {

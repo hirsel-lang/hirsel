@@ -305,13 +305,14 @@ pub const SIBLING_READS: [(&str, &str, &str, SiblingReads); 8] = {
 };
 /// Codec row construction reads these signatures even when the source never
 /// calls a maker. The driver's prelude component records them.
-pub const TUPLE_CODEC_READS: [&str; 6] = [
+pub const TUPLE_CODEC_READS: [&str; 7] = [
     "take_with",
     "emit_with",
     "emit_key_with",
     "schema_of",
     "take_key_with",
     "schema_key",
+    "encode_octets",
 ];
 /// The core prelude types whose codec is std's structural maker, each with that
 /// maker in `std.codec` (EXPANSION 9.1). Laying out a closed codec row of one of

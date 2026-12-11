@@ -31,30 +31,75 @@ pub const MOVE_BYTES: u64 = native_layout::REGISTER_RECORD_BYTES;
 /// Remove whole-aggregate copies between private places before native lowering.
 pub fn forward_moves<'a>(mut module: Cow<'a, Module>, recipes: &[RecipeRow]) -> Cow<'a, Module> {
     for index in 0..module.functions.len() {
-        let Some(body) = &module.functions[index].body else {
+        let f = &module.functions[index];
+        let Some(body) = &f.body else {
             continue;
         };
-        if let Some(rewritten) = forward_body(&module, recipes, body) {
+        let sig = &module.signatures[f.signature.index()];
+        if let Some(rewritten) = forward_body(&module, recipes, sig, body) {
             module.to_mut().functions[index].body = Some(rewritten);
         }
     }
     module
 }
 
-pub(super) fn forward_body(m: &Module, recipes: &[RecipeRow], body: &Body) -> Option<Body> {
+pub(super) fn forward_body(
+    m: &Module,
+    recipes: &[RecipeRow],
+    sig: &Signature,
+    body: &Body,
+) -> Option<Body> {
     let mut out: Option<Body> = None;
     loop {
         let b = out.as_ref().unwrap_or(body);
-        let merges = round(m, recipes, b);
+        let take_homes = take_param_homes(m, recipes, sig, b);
+        let merges = round(m, recipes, b, &take_homes);
         if merges.is_empty() {
             break;
         }
         let mut next = b.clone();
-        apply(&mut next, &merges);
+        apply(&mut next, &merges, &take_homes);
         out = Some(next);
     }
     if let Some(b) = &mut out {
         compact(b);
+    }
+    out
+}
+
+/// Exclusive non-plain `Loan::Take` parameters wide enough to serve as virtual
+/// merge homes `b.slots.len()..`, eliminating move-chain copies into local slots.
+fn take_param_homes(
+    m: &Module,
+    recipes: &[RecipeRow],
+    sig: &Signature,
+    b: &Body,
+) -> Vec<(ValueId, TypeId, u64)> {
+    let Some(entry) = b.blocks.first() else {
+        return vec![];
+    };
+    if !predecessors(b)[0].is_empty() {
+        return vec![];
+    }
+    let Some(params) = entry.params.get(&b.pools.values) else {
+        return vec![];
+    };
+    let mut out = Vec::new();
+    for (&value, param) in params[usize::from(sig.dest.is_some())..]
+        .iter()
+        .zip(&sig.params)
+    {
+        if let Param::Address {
+            place: PlaceTy::Declared(ty),
+            loan: Loan::Take,
+        } = *param
+            && matches!(m.types[ty.index()].repr, Repr::Own)
+            && !recipes[ty.index()].plain
+            && let Layout::Fixed(f) = &recipes[ty.index()].layout
+            && f.size > MOVE_BYTES
+        {
+            out.push((value, ty, f.size));
+        }
     }
     out
 }
@@ -140,7 +185,8 @@ fn row_at(m: &Module, ty: PlaceTy, path: &[Step]) -> Option<TypeId> {
     Some(t)
 }
 
-fn roots(b: &Body) -> Vec<Option<Root>> {
+fn roots(b: &Body, take_homes: &[(ValueId, TypeId, u64)]) -> Vec<Option<Root>> {
+    let k = b.slots.len();
     let mut pointers = vec![None; b.values.len()];
     for inst in &b.insts {
         if let Inst::Pointer { result, address } = *inst {
@@ -165,16 +211,27 @@ fn roots(b: &Body) -> Vec<Option<Root>> {
                     exact: true,
                 }),
                 AddressBase::Address(x) if done[x.index()] => out[x.index()].clone(),
-                AddressBase::Value(v) => match pointers[v.index()] {
-                    // A pointer may be read back at another row: then the
-                    // steps that follow are not steps of the pointed-to row.
-                    Some(x) if done[x] => out[x].clone().map(|mut r| {
-                        r.exact &= info.steps.len == 0 || b.addresses[x].ty == info.ty;
-                        r
-                    }),
-                    Some(_) => continue,
-                    None => None,
-                },
+                AddressBase::Value(v) => {
+                    if let Some(idx) = take_homes.iter().position(|(param, _, _)| *param == v) {
+                        let expected = PlaceTy::Declared(take_homes[idx].1);
+                        Some(Root {
+                            slot: k + idx,
+                            path: vec![],
+                            exact: info.steps.len != 0 || info.ty == expected,
+                        })
+                    } else {
+                        match pointers[v.index()] {
+                            // A pointer may be read back at another row: then the
+                            // steps that follow are not steps of the pointed-to row.
+                            Some(x) if done[x] => out[x].clone().map(|mut r| {
+                                r.exact &= info.steps.len == 0 || b.addresses[x].ty == info.ty;
+                                r
+                            }),
+                            Some(_) => continue,
+                            None => None,
+                        }
+                    }
+                }
                 AddressBase::Address(_) => continue,
             };
             out[i] = base.map(|mut r| {
@@ -327,14 +384,22 @@ fn begun_before(b: &Body, f: &Flow, slot: usize) -> Vec<bool> {
     out
 }
 
-fn round(m: &Module, recipes: &[RecipeRow], b: &Body) -> Vec<Merge> {
+fn round(
+    m: &Module,
+    recipes: &[RecipeRow],
+    b: &Body,
+    take_homes: &[(ValueId, TypeId, u64)],
+) -> Vec<Merge> {
     let k = b.slots.len();
-    let sizes: Vec<Option<u64>> = b
+    let total = k + take_homes.len();
+    let mut sizes: Vec<Option<u64>> = b
         .slots
         .iter()
         .map(|&t| fixed_size(m, recipes, t).filter(|&s| s > MOVE_BYTES))
         .collect();
-    if sizes.iter().filter(|s| s.is_some()).count() < 2
+    sizes.extend(take_homes.iter().map(|&(_, _, s)| Some(s)));
+    if !sizes[..k].iter().any(Option::is_some)
+        || sizes.iter().filter(|s| s.is_some()).count() < 2
         || !b.insts.iter().any(|i| matches!(i, Inst::Copy { .. }))
     {
         return vec![];
@@ -349,8 +414,15 @@ fn round(m: &Module, recipes: &[RecipeRow], b: &Body) -> Vec<Merge> {
             constants[result.index()] = Some(LayoutQuery::HeldSize(t).native(&m.types, recipes));
         }
     }
-    let roots = roots(b);
+    let roots = roots(b, take_homes);
     let f = flow(b);
+    let slot_ty = |s: usize| {
+        if s < k {
+            b.slots[s]
+        } else {
+            PlaceTy::Declared(take_homes[s - k].1)
+        }
+    };
     // (slot, home, path, point, instruction index), in instruction order.
     let mut copies = vec![];
     for (bi, blk) in b.blocks.iter().enumerate() {
@@ -374,9 +446,9 @@ fn round(m: &Module, recipes: &[RecipeRow], b: &Body) -> Vec<Merge> {
             if b.addresses[from.index()].ty != ty {
                 continue;
             }
-            let (slot, home) = if dst.path.is_empty() && b.slots[dst.slot] == ty {
+            let (slot, home) = if dst.slot < k && dst.path.is_empty() && b.slots[dst.slot] == ty {
                 (dst, src)
-            } else if src.path.is_empty() && b.slots[src.slot] == ty {
+            } else if src.slot < k && src.path.is_empty() && b.slots[src.slot] == ty {
                 (src, dst)
             } else {
                 continue;
@@ -388,7 +460,7 @@ fn round(m: &Module, recipes: &[RecipeRow], b: &Body) -> Vec<Merge> {
             };
             if sizes[slot.slot].is_none()
                 || sizes[home.slot].is_none()
-                || row_at(m, b.slots[home.slot], &home.path).map(PlaceTy::Declared) != Some(ty)
+                || row_at(m, slot_ty(home.slot), &home.path).map(PlaceTy::Declared) != Some(ty)
                 || !len_matches
             {
                 continue;
@@ -405,10 +477,11 @@ fn round(m: &Module, recipes: &[RecipeRow], b: &Body) -> Vec<Merge> {
     if copies.is_empty() {
         return vec![];
     }
-    let from = provenance(b, &m.signatures);
-    let escapes = escaping(b, &m.signatures, &from, Loans::Typed, false);
-    let anchored = anchored(b, &m.signatures, &from);
-    let mut private: Vec<bool> = (0..k)
+    let take_values: Vec<ValueId> = take_homes.iter().map(|&(v, _, _)| v).collect();
+    let from = provenance_with_formals(b, &m.signatures, &take_values);
+    let escapes = escaping(b, &m.signatures, &from, Loans::Typed, take_homes.len());
+    let anchored = anchored(b, &m.signatures, &from, total);
+    let mut private: Vec<bool> = (0..total)
         .map(|s| sizes[s].is_some() && !escapes[s] && !anchored[s])
         .collect();
     for address in b.frame_obligations() {
@@ -424,7 +497,7 @@ fn round(m: &Module, recipes: &[RecipeRow], b: &Body) -> Vec<Merge> {
         return vec![];
     }
     let accesses = accesses(m, recipes, b, &f, &roots, &from, &private, &constants);
-    let mut busy = vec![false; k];
+    let mut busy = vec![false; total];
     let mut merges = vec![];
     for (slot, home, path, point, copy) in copies {
         if busy[slot] || busy[home] {
@@ -432,7 +505,11 @@ fn round(m: &Module, recipes: &[RecipeRow], b: &Body) -> Vec<Merge> {
         }
         let slot_needed = needed_after(&f, &accesses, slot, &[]);
         let home_needed = needed_after(&f, &accesses, home, &path);
-        let begun = begun_before(b, &f, home);
+        let begun = if home < k {
+            begun_before(b, &f, home)
+        } else {
+            vec![true; f.points]
+        };
         let sound = (0..f.points).all(|p| {
             let (mut slot_any, mut slot_write, mut home_any, mut home_write) =
                 (false, false, false, false);
@@ -471,8 +548,8 @@ fn round(m: &Module, recipes: &[RecipeRow], b: &Body) -> Vec<Merge> {
 /// pointer result, or a destination anchored on that parameter (OWN-20).
 /// Provenance does not follow call results, so such a slot's uses do not show
 /// every access of it.
-fn anchored(b: &Body, signatures: &[Signature], from: &[Vec<u32>]) -> Vec<bool> {
-    let mut out = vec![false; b.slots.len()];
+fn anchored(b: &Body, signatures: &[Signature], from: &[Vec<u32>], total: usize) -> Vec<bool> {
+    let mut out = vec![false; total];
     for site in &b.calls {
         let Some(g) = signatures.get(site.signature.index()) else {
             continue;
@@ -641,35 +718,74 @@ fn accesses(
     out
 }
 
-fn apply(b: &mut Body, merges: &[Merge]) {
+fn apply(b: &mut Body, merges: &[Merge], take_homes: &[(ValueId, TypeId, u64)]) {
     let k = b.slots.len();
     let mut into: Vec<Option<&Merge>> = vec![None; k];
     let mut homes = vec![false; k];
     let mut omit = HashSet::new();
     for merge in merges {
         into[merge.slot] = Some(merge);
-        homes[merge.home] = true;
+        if merge.home < k {
+            homes[merge.home] = true;
+        }
         omit.insert(merge.copy);
     }
-    for i in 0..b.addresses.len() {
+    let mut take_roots: Vec<Option<AddressId>> = vec![None; take_homes.len()];
+    let mut new_roots: Vec<AddressId> = Vec::new();
+    let mut take_root = |b: &mut Body, idx: usize| {
+        if let Some(id) = take_roots[idx] {
+            return id;
+        }
+        let (param, ty, _) = take_homes[idx];
+        let id = AddressId(b.addresses.len() as u32);
+        b.addresses.push(AddressInfo {
+            base: AddressBase::Value(param),
+            steps: PoolRange::EMPTY,
+            ty: PlaceTy::Declared(ty),
+        });
+        take_roots[idx] = Some(id);
+        new_roots.push(id);
+        id
+    };
+    let original_addresses = b.addresses.len();
+    for i in 0..original_addresses {
         let AddressBase::Slot(s) = b.addresses[i].base else {
             continue;
         };
         let Some(merge) = into[s.index()] else {
             continue;
         };
-        b.addresses[i].base = AddressBase::Slot(SlotId(merge.home as u32));
+        if merge.home < k {
+            b.addresses[i].base = AddressBase::Slot(SlotId(merge.home as u32));
+        } else {
+            let idx = merge.home - k;
+            if merge.path.is_empty() && b.addresses[i].steps.len == 0 {
+                b.addresses[i].base = AddressBase::Value(take_homes[idx].0);
+            } else {
+                let root = take_root(b, idx);
+                b.addresses[i].base = AddressBase::Address(root);
+            }
+        }
         if !merge.path.is_empty() {
             let mut steps = merge.path.clone();
             steps.extend_from_slice(b.addresses[i].steps.get(&b.pools.steps).unwrap_or_default());
             b.addresses[i].steps = PoolRange::push(&mut b.pools.steps, steps);
         }
     }
-    let mut insts = Vec::with_capacity(b.insts.len());
-    let mut anchors = Vec::with_capacity(b.inst_anchors.len());
+    let mut insts = Vec::with_capacity(b.insts.len() + new_roots.len());
+    let mut anchors = Vec::with_capacity(b.inst_anchors.len() + new_roots.len());
     for bi in 0..b.blocks.len() {
         let r = b.blocks[bi].insts;
         let start = insts.len();
+        if bi == 0 {
+            for &address in &new_roots {
+                insts.push(Inst::Address {
+                    address,
+                    fail: None,
+                });
+                anchors.push(None);
+            }
+        }
         for j in r.start as usize..(r.start + r.len) as usize {
             let gone = match b.insts[j] {
                 Inst::StorageLive { slot } => into[slot.index()].is_some(),

@@ -16,7 +16,7 @@ pub(crate) fn use_after_end_with_budget(
     {
         return Ok(None);
     }
-    let from = provenance(b, signatures, None, &scratch)?;
+    let from = provenance(b, signatures, &[], &scratch)?;
     let slots = slots_with_budget(b, &from, &scratch)?;
     Ok(uses_after_end_budgeted(b, &slots, true, &scratch)?
         .into_iter()
@@ -26,7 +26,7 @@ pub(crate) fn use_after_end_with_budget(
 pub(super) fn provenance(
     b: &Body,
     signatures: &[Signature],
-    formal: Option<ValueId>,
+    formals: &[ValueId],
     scratch: &Debit<'_>,
 ) -> DecodeResult<Vec<Vec<u32>>> {
     let n = b.values.len();
@@ -57,10 +57,10 @@ pub(super) fn provenance(
             }
         }
     }
-    if let Some(formal) = formal {
+    for (idx, &formal) in formals.iter().enumerate() {
         scratch.reserve(&mut from[formal.index()], 1)?;
         scratch.reserve(&mut work, 1)?;
-        from[formal.index()].push(b.slots.len() as u32);
+        from[formal.index()].push((b.slots.len() + idx) as u32);
         work.push(formal.index());
     }
     if work.is_empty() {
@@ -142,10 +142,10 @@ fn slots_with_budget(b: &Body, from: &[Vec<u32>], scratch: &Debit<'_>) -> Decode
     let mut out = Slots { lives, deads, uses };
     let n = b.values.len();
     let mut seen: Vec<u32> = Vec::new();
-    let mut note_one = |uses: &mut Vec<Vec<Point>>,
-                        seen: &mut Vec<u32>,
-                        name: usize,
-                        at: Point|
+    let note_one = |uses: &mut Vec<Vec<Point>>,
+                    seen: &mut Vec<u32>,
+                    name: usize,
+                    at: Point|
      -> DecodeResult<()> {
         for &s in &from[name] {
             if !seen.contains(&s) {

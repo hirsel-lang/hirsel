@@ -35,6 +35,44 @@ impl Derive<'_> {
             }
             return Ok(());
         }
+        if self.rows.format == Format::Value
+            && item == FieldTy::Scalar(Scalar::U8)
+            && let Some((_, result)) = outcome
+        {
+            let view = Self::slot(c, self.rows.bytes);
+            let lo = c.constant(0);
+            let hi = c.constant(count);
+            c.inst(Inst::Carrier {
+                to: view,
+                kind: CarrierKind::Slice {
+                    from: tuple,
+                    lo,
+                    hi,
+                },
+            });
+            let mut sig = CodecOp::Encode.sealed(
+                self.module,
+                self.rows.bytes,
+                self.rows.codec,
+                self.rows.decoded,
+                self.rows,
+                Format::Value,
+            );
+            sig.params.remove(0);
+            let (encode, signature) = self.sibling("encode_octets", vec![], sig);
+            self.call(
+                c,
+                Callee::Direct(encode),
+                signature,
+                &[Arg::Address(result), Arg::Address(view), Arg::Address(out)],
+            );
+            Self::returns(c);
+            if let Some((failed, _)) = outcome {
+                c.start(failed);
+                Self::returns(c);
+            }
+            return Ok(());
+        }
         let _ = item;
         let count = c.constant(count);
         for_elements(c, count, |c, index| {
@@ -215,6 +253,78 @@ impl Derive<'_> {
             ShapeBody::Variant(cs)
                 if matches!(cs.first().and_then(|c| c.fields.first()).map(|f| &f.ty), Some(FieldTy::Inline(_)))
         );
+        if self.rows.format == Format::Value && *item == FieldTy::Scalar(Scalar::U8) {
+            let u64t = Ty::Scalar(Scalar::U64);
+            let len_addr = Self::address(
+                c,
+                AddressBase::Address(input),
+                &[Step::Field(0), Step::Seq(SeqWord::Len)],
+                PlaceTy::Value(u64t),
+            );
+            let len = c.read_at(len_addr, u64t);
+            let pos = c.read_at(position, u64t);
+            let count_val = c.constant(count);
+            let end = c.value(u64t);
+            let over = c.value(Ty::Scalar(Scalar::Bool));
+            c.inst(Inst::IntArith {
+                result: end,
+                flag: Some(over),
+                op: ArithOp::Add,
+                mode: ArithMode::Checked,
+                left: pos,
+                right: count_val,
+            });
+            let no_over = c.value(Ty::Scalar(Scalar::Bool));
+            c.inst(Inst::Unary {
+                result: no_over,
+                op: UnaryOp::Not,
+                operand: over,
+                fail: None,
+            });
+            let fits = c.compare(CompareOp::Le, end, len);
+            let ok = c.value(Ty::Scalar(Scalar::Bool));
+            c.inst(Inst::Binary {
+                result: ok,
+                op: BinaryOp::BitAnd,
+                left: no_over,
+                right: fits,
+                fail: None,
+            });
+            let fast = c.block(&[]);
+            let slow = c.block(&[]);
+            c.branch(ok, fast, slow);
+            c.start(fast);
+            let byte = PlaceTy::Value(Ty::Scalar(Scalar::U8));
+            let zero = c.constant(0);
+            let from = Self::address(
+                c,
+                AddressBase::Address(input),
+                &[Step::Deref, Step::Index(pos)],
+                byte,
+            );
+            let to_steps: &[Step] = if wrapped {
+                &[
+                    Step::CaseField { case: 0, field: 0 },
+                    Step::Field(0),
+                    Step::Index(zero),
+                ]
+            } else {
+                &[Step::CaseField { case: 0, field: 0 }, Step::Index(zero)]
+            };
+            let to = Self::address(c, AddressBase::Address(result), to_steps, byte);
+            c.inst(Inst::Copy {
+                to,
+                from,
+                len: CopyLen::Elements(count_val),
+                transfer: Transfer::Plain,
+            });
+            c.inst(Inst::Store {
+                address: position,
+                value: end,
+            });
+            Self::returns(c);
+            c.start(slow);
+        }
         let part = self.rows.parts[0];
         let slot = Self::slot(c, part.decoded);
         let count = c.constant(count);

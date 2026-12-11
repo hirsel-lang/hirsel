@@ -13,7 +13,7 @@ impl<'a> Gen<'a> {
             })
             .collect();
         let mut body = String::new();
-        if let Some(size) = self.scalar_record().filter(|&n| n > 0) {
+        if let Some(size) = self.record_reserve_hint().filter(|&n| n > 0) {
             // A refused reservation leaves the usual incremental prefix available.
             writeln!(
                 body,
@@ -29,21 +29,19 @@ impl<'a> Gen<'a> {
         format!("{package}codec_sink.")
     }
 
-    /// Small leaf records have one exact size and need no constructed value to validate.
-    pub(super) fn scalar_record(&self) -> Option<u64> {
+    /// Static lower bound on encoded bytes for any derived record, used as a single
+    /// upfront `reserve_hint` so encoding into a fresh `Bytes` avoids repeated growth.
+    pub(super) fn record_reserve_hint(&self) -> Option<u64> {
         let Body::Record(fields) = &self.decl.body else {
             return None;
         };
-        if self.decl.via.is_some() || fields.len() > 8 {
+        if self.decl.via.is_some() {
             return None;
         }
-        fields
-            .iter()
-            .filter(|f| !f.removed)
-            .try_fold(0, |sum, f| match f.ty {
-                Ty::Scalar(name, n) if name != "string" => Some(sum + n),
-                _ => None,
-            })
+        let size = fields.iter().filter(|f| !f.removed).fold(0u64, |sum, f| {
+            sum.saturating_add(super::direct::ty_static_min(&f.ty, &self.direct.fixed_mins))
+        });
+        (size > 0).then_some(size)
     }
 
     pub(super) fn can_validate_fields(&self) -> bool {
@@ -90,6 +88,7 @@ impl<'a> Gen<'a> {
             Ty::Result(t, e) => {
                 format!("{c}emit_result({v}, {}, {}, out$)", self.of(t), self.of(e))
             }
+            Ty::With(t) if self.direct.encode.contains(t) => format!("{t}$encode({v}, out$)"),
             Ty::With(t) => format!("{c}emit_with({v}, {}, out$)", self.of(t)),
         };
         if !matches!(*ty, Ty::Scalar(name, _) if name != "string") {
@@ -112,6 +111,7 @@ impl<'a> Gen<'a> {
                 self.of(t),
                 self.of(e)
             ),
+            Ty::With(t) if self.direct.decode.contains(t) => format!("{t}$decode(b$, mut at$)?"),
             Ty::With(t) => format!("{c}take_with(b$, mut at$, {})?", self.of(t)),
         }
     }

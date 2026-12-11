@@ -40,6 +40,7 @@ mod float_simd;
 use hirsel_core_ir::dominance as flow;
 mod forward;
 mod frame;
+use frame::place_size;
 mod growth;
 mod inlining;
 mod inputs;
@@ -704,6 +705,8 @@ fn emit_prepared(
                 )
             });
             let flow = flow::Flow::new(body);
+            let (returns, scoped) =
+                frame::return_slots_and_scoped(module, &recipes, sig, body, &failures.constants[i]);
             let mut e = FunctionEmitter {
                 restore_context: false,
                 function: Some(FuncId(i as u32)),
@@ -731,7 +734,8 @@ fn emit_prepared(
                     body,
                     &module.signatures[f.signature.index()],
                 ),
-                scoped: hirsel_core_ir::extent::scoped_slots(body, &module.signatures),
+                returns,
+                scoped,
                 live: None,
                 scoped_ended: false,
                 current: None,
@@ -1018,25 +1022,6 @@ fn emit_prepared(
     Ok(foreign)
 }
 
-/// The native size of a parameter's place.
-fn place_size(module: &Module, recipes: &[hirsel_core_layout::RecipeRow], place: PlaceTy) -> u64 {
-    match place {
-        PlaceTy::Value(t) => size(t),
-        PlaceTy::Declared(t)
-            if matches!(
-                module.types[t.index()].repr,
-                hirsel_core_layout::Repr::Resource | hirsel_core_layout::Repr::Region
-            ) =>
-        {
-            8
-        }
-        PlaceTy::Declared(t) => match &recipes[t.index()].layout {
-            hirsel_core_layout::Layout::Fixed(layout) => layout.size,
-            _ => unreachable!("address parameter has a fixed native place"),
-        },
-    }
-}
-
 /// Emit source-independent IR whose failure sites bind to the fresh link table.
 /// `debug_lines` requests item-relative DWARF independently of cause-site emission.
 pub fn emit_ir_relocatable_for_target(
@@ -1254,6 +1239,9 @@ struct FunctionEmitter<'a> {
     address_slots: Vec<bool>,
     /// Which `address` bases are compared with null (FAIL-15 `Null`).
     null_guard: hirsel_core_ir::null_guard::NullGuard,
+    /// Private return slots coalesced directly into `Local::DEST` and the
+    /// final return copies that no longer need to run.
+    returns: hirsel_core_ir::extent::ReturnSlots,
     /// Slots whose `StorageLive` and `StorageDead` begin and end their storage
     /// (hirsel_core_ir::extent::scoped_slots). Every return ends those that
     /// may be live there too, so an inlined copy's storage ends where the
@@ -1507,6 +1495,9 @@ impl FunctionEmitter<'_> {
 
     /// Ends a scoped slot's storage, unless it is known to have ended.
     fn end_slot(&mut self, slot: usize) {
+        if !self.scoped.slots[slot] {
+            return;
+        }
         let (word, bit) = (slot / 64, 1u64 << (slot % 64));
         if let Some(live) = self.live.as_mut() {
             if live[word] & bit == 0 {
@@ -1536,6 +1527,9 @@ impl FunctionEmitter<'_> {
     fn inst_body(&mut self, inst: &Inst, index: usize) -> Result<()> {
         self.anchor = self.body.inst_anchors[index];
         self.row = index;
+        if self.returns.copies.get(index) == Some(&true) {
+            return Ok(());
+        }
         if let Inst::StorageDead { slot } = *inst {
             if self.scoped.slots[slot.index()] {
                 self.end_slot(slot.index());

@@ -61,10 +61,18 @@ fn provenance_with_result(
     signatures: &[Signature],
     formal: Option<ValueId>,
 ) -> Vec<Vec<u32>> {
+    provenance_with_formals(b, signatures, formal.as_slice())
+}
+
+fn provenance_with_formals(
+    b: &Body,
+    signatures: &[Signature],
+    formals: &[ValueId],
+) -> Vec<Vec<u32>> {
     budget::provenance(
         b,
         signatures,
-        formal,
+        formals,
         &crate::decode::DecodeBudget::built().debit(),
     )
     .expect("a walk over a built module is never refused")
@@ -84,7 +92,7 @@ pub(crate) fn slot_facts(b: &Body, signatures: &[Signature]) -> SlotFacts {
     let from = provenance(b, signatures);
     SlotFacts {
         uses: slots_with(b, &from).uses,
-        escapes: escaping(b, signatures, &from, Loans::Direct, false),
+        escapes: escaping(b, signatures, &from, Loans::Direct, 0),
         from,
     }
 }
@@ -179,7 +187,7 @@ pub fn share_slots(b: &mut Body, signatures: &[Signature]) {
         return;
     }
     let from = provenance(b, signatures);
-    let mut escapes = escaping(b, signatures, &from, Loans::Escape, false);
+    let mut escapes = escaping(b, signatures, &from, Loans::Escape, 0);
     needed::preserve_guards(b, &from, &mut escapes);
     for address in b.frame_obligations() {
         if let AddressBase::Slot(slot) = b.addresses[address.index()].base {
@@ -324,10 +332,10 @@ fn escaping(
     signatures: &[Signature],
     from: &[Vec<u32>],
     loans: Loans,
-    result: bool,
+    extra: usize,
 ) -> Vec<bool> {
     let n = b.values.len();
-    let mut out = vec![false; b.slots.len() + usize::from(result)];
+    let mut out = vec![false; b.slots.len() + extra];
     let mut mark = |name: usize| {
         for &s in &from[name] {
             out[s as usize] = true;
@@ -475,7 +483,7 @@ pub(crate) fn result_provenance(
     dest: ValueId,
 ) -> (Vec<Vec<u32>>, Vec<bool>) {
     let from = provenance_with_result(b, signatures, Some(dest));
-    let escapes = escaping(b, signatures, &from, Loans::Direct, true);
+    let escapes = escaping(b, signatures, &from, Loans::Direct, 1);
     (from, escapes)
 }
 
@@ -518,7 +526,7 @@ pub fn scoped_slots(b: &Body, signatures: &[Signature]) -> ScopedSlots {
         return ScopedSlots::none(k);
     }
     let from = provenance(b, signatures);
-    let mut out: Vec<bool> = escaping(b, signatures, &from, Loans::Scoped, false)
+    let mut out: Vec<bool> = escaping(b, signatures, &from, Loans::Scoped, 0)
         .into_iter()
         .map(|e| !e)
         .collect();

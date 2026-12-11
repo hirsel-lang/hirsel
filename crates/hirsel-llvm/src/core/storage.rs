@@ -489,7 +489,7 @@ impl FunctionEmitter<'_> {
         let info = &self.body.addresses[address.index()];
         let (mut p, mut at) = match info.base {
             AddressBase::Slot(s) => (
-                Value::from(Local::Slot(s.index())),
+                self.slot_home(s),
                 self.place_kind(self.body.slots[s.index()]),
             ),
             AddressBase::Value(v) => (

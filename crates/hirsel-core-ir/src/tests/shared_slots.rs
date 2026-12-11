@@ -175,3 +175,78 @@ b4:
     crate::extent::share_slots(m.functions[0].body.as_mut().unwrap(), &m.signatures);
     wf::module(&m).unwrap();
 }
+
+#[test]
+fn forward_inputs_and_moves_forward_wide_take_and_view_safely() {
+    let m = load(
+        "wide_take_and_view",
+        r#"core v1
+type t0 = own "app@1/main/Leaf" { x: u64 }
+type t1 = own "app@1/main/Wide" { a: u64, b: box t0, rest: array 62 u64 }
+sig g0 = (&view t1) -> (u64)
+sig g1 = (&take t1, u64) -> (u64)
+inst n0 = app@1/main/inspect [] []
+inst n1 = app@1/main/take_chain [] []
+inst n2 = app@1/main/view_call [] []
+fn f0 = n0 g0 {
+  addr a0 = v0 : t1
+  addr a1 = a0 field 0 : u64
+b0(v0: ptr(place t1)):
+  address a0
+  address a1
+  v1: u64 = read a1
+  return v1
+}
+fn f1 = n1 g1 {
+  slot s0 = t1
+  slot s1 = t1
+  addr a0 = v0 : t1
+  addr a1 = s0 : t1
+  addr a2 = s0 field 0 : u64
+  addr a3 = s1 : t1
+b0(v0: ptr(place t1), v1: u64):
+  live s0
+  address a0
+  address a1
+  copy a1, a0, whole move
+  address a2
+  store a2, v1
+  live s1
+  address a3
+  copy a3, a1, whole move
+  dead s0
+  v2: u64 = call f0 g0 (&a3)
+  drop a3 t1
+  dead s1
+  return v2
+}
+fn f2 = n2 g0 {
+  slot s0 = t1
+  addr a0 = v0 : t1
+  addr a1 = s0 : t1
+b0(v0: ptr(place t1)):
+  live s0
+  address a0
+  address a1
+  copy a1, a0, whole lend
+  v1: u64 = call f0 g0 (&a1)
+  dead s0
+  return v1
+}
+"#,
+    );
+    wf::module(&m).unwrap();
+    let recipes = hirsel_core_layout::compute(&m.types).unwrap();
+    let after_inputs = crate::extent::forward_inputs(std::borrow::Cow::Borrowed(&m), &recipes);
+    let after_moves = crate::extent::forward_moves(after_inputs, &recipes);
+    // Both f1 (mutated wide &take move chain) and f2 (read-only &view with non-escaping view call)
+    // should eliminate all copies and local wide slots.
+    for idx in [1usize, 2usize] {
+        let body = after_moves.functions[idx].body.as_ref().unwrap();
+        assert!(
+            !body.insts.iter().any(|i| matches!(i, Inst::Copy { .. })),
+            "f{idx} still has a copy: {:?}",
+            body.insts
+        );
+    }
+}

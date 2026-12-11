@@ -135,76 +135,7 @@ fn direct_types(
     }
 }
 
-/// An emitter for module-level glue: no CoreIR body, no debug locations.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn glue_emitter<'a>(
-    module: &'a Module,
-    recipes: &'a [hirsel_core_layout::RecipeRow],
-    failures: &'a failure::Failures,
-    facts: bool,
-    body: &'a Body,
-    abi: abi::Return,
-    has_status: bool,
-    caller_site: Value,
-    sink: &'a mut dyn Sink,
-    items: &'a mut Items,
-) -> FunctionEmitter<'a> {
-    FunctionEmitter {
-        function: None,
-        restore_context: false,
-        level: None,
-        analyses: None,
-        append_fast: false,
-        shadow_callee: None,
-        module,
-        body,
-        recipes,
-        abi,
-        has_status,
-        failures,
-        constants: &[],
-        observe_charge: false,
-        facts,
-        aliases: None,
-        pointer_origins: Box::default(),
-        caller_site,
-        caller_site_owner: int(0),
-        debug_location: None,
-        anchor: None,
-        relocatable_sites: false,
-        fixed_sites: &[],
-        test_hooks: cfg!(test),
-        value_slots: Vec::new(),
-        static_vectors: None,
-        literals: Vec::new(),
-        address_slots: Vec::new(),
-        null_guard: Default::default(),
-        scoped: hirsel_core_ir::extent::ScopedSlots::none(body.slots.len()),
-        live: None,
-        scoped_ended: false,
-        current: None,
-        exits: Vec::new(),
-        exit_live: Some(Vec::new()),
-        raised_exit: None,
-        law: None,
-        step_labels: Default::default(),
-        unchecked_steps: false,
-        step_neutral: Some(&[]),
-        step_counter: None,
-        neutral_step_call: false,
-        contain: Default::default(),
-        row: 0,
-        view_invariants: Vec::new(),
-        view_ends_before_exit: false,
-        empty_bounds: hirsel_core_ir::byte_scopes::NativeRows::empty(),
-        sink,
-        items,
-        next: 0,
-        fixed_point: None,
-        fixed_rank: None,
-        coverage: None,
-    }
-}
+pub(super) use super::frame::glue_emitter;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn drop_glue(

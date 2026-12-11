@@ -409,7 +409,7 @@ impl FunctionEmitter<'_> {
     /// zeroed when [`zeroed_slot`](hirsel_core_layout::storage::zeroed_slot)
     /// says it must be.
     pub(super) fn storage_live(&mut self, slot: SlotId) {
-        let home = Value::from(Local::Slot(slot.index()));
+        let home = self.slot_home(slot);
         if self.scoped.slots[slot.index()] {
             self.intrinsic_void("llvm.lifetime.start.p0", &[ptr(home.clone())]);
         }
