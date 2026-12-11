@@ -1640,20 +1640,12 @@ fn damaged_and_foreign_records_rebuild_the_fresh_publication() {
             // Valid body records referenced in each other's places: a body
             // record must name the path and key of the row that cites it.
             "body records under each other's rows" => {
-                check_index::forge(&store, |_, leaves| {
-                    let rows: Vec<_> = leaves.iter_mut().flat_map(|l| &mut l.1).collect();
-                    let (mut d, mut m) = (None, None);
-                    for r in rows {
-                        if r.0 == dispatch {
-                            d = Some(r);
-                        } else if r.0 == main {
-                            m = Some(r);
-                        }
-                    }
-                    // Each row keeps its own key; only the body records it
-                    // names trade places.
-                    std::mem::swap(&mut d.unwrap().1.body, &mut m.unwrap().1.body);
-                });
+                let dispatch_body = index.live(&dispatch).unwrap().1;
+                let main_body = index.live(&main).unwrap().1;
+                check_index::forge_bodies(
+                    &store,
+                    &[(&dispatch, main_body), (&main, dispatch_body)],
+                );
                 vec!["dispatch", "main"]
             }
             _ => unreachable!(),

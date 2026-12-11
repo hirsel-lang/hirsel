@@ -297,36 +297,31 @@ fn children(
     }
     Ok(out)
 }
-/// Republish the selected root with its file references and one-level leaves
-/// edited: every record it writes is valid, only what references what changes.
+/// Replace body references while preserving keys and the selected index's trie shape.
 #[cfg(any(test, feature = "native-test-fixtures"))]
-pub fn forge(
-    store: &Store,
-    edit: impl FnOnce(&mut Vec<(ModuleKey, ContentHash)>, &mut Vec<(u8, Vec<(DefPath, Row)>)>),
-) {
-    let root = store.selection(SELECTION).unwrap().unwrap();
-    let mut node: RootNode = decode(&store.get(root).unwrap().unwrap()).unwrap();
-    let mut leaves: Vec<(u8, Vec<(DefPath, Row)>)> = node
-        .children
-        .iter()
-        .map(
-            |&(n, hash)| match decode(&store.get(hash).unwrap().unwrap()).unwrap() {
-                Node::Leaf(rows) => (n, rows),
-                Node::Inner(_) => panic!("a forged index has one level"),
-            },
-        )
+pub fn forge_bodies(store: &Store, bodies: &[(&DefPath, ContentHash)]) {
+    let mut prior = ProgramIndex::open(store).unwrap();
+    for &(path, body) in bodies {
+        prior.rows.get_mut(path).expect("body to forge").body = body;
+    }
+    let mut rows: Vec<_> = prior
+        .rows()
+        .map(|(path, row)| (path_hash(path).unwrap(), path.clone(), *row))
         .collect();
-    edit(&mut node.files, &mut leaves);
-    node.children = leaves
-        .into_iter()
-        .map(|(n, rows)| {
-            let (hash, bytes) = Store::frame(&encode(&Node::Leaf(rows)).unwrap());
-            store.write_framed(hash, bytes).unwrap();
-            (n, hash)
+    rows.sort_unstable_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    let mut writes = Vec::new();
+    let children = children(&rows, 0, &mut writes, &prior).unwrap();
+    let (root, bytes) = Store::frame_owned(
+        encode(&RootNode {
+            shape: prior.shape.unwrap(),
+            files: prior.files,
+            children,
         })
-        .collect();
-    node.children.sort_unstable();
-    let (root, bytes) = Store::frame(&encode(&node).unwrap());
+        .unwrap(),
+    );
+    for (hash, framed) in writes {
+        store.write_framed(hash, framed).unwrap();
+    }
     store.write_framed(root, bytes).unwrap();
     store.select(SELECTION, root).unwrap();
 }

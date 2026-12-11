@@ -380,7 +380,7 @@ fn a_body_record_with_another_module_part_misses_its_object() {
         )
         .unwrap();
         let store = Store::cas(&dir.path().join("store")).unwrap();
-        let (key, record) = check_index::ProgramIndex::open(&store)
+        let (_, record) = check_index::ProgramIndex::open(&store)
             .unwrap()
             .live(&path)
             .unwrap();
@@ -393,15 +393,7 @@ fn a_body_record_with_another_module_part_misses_its_object() {
         let (forged, part, bytes) = Store::frame_body(&head, &other, &rows);
         assert_ne!(part, check(SHAPE, "store").definitions[&path].ir_hash());
         store.write_framed(forged, bytes).unwrap();
-        check_index::forge(&store, |_, leaves| {
-            for (_, rows) in leaves {
-                for (p, row) in rows {
-                    if *p == path {
-                        *row = check_index::Row { key, body: forged };
-                    }
-                }
-            }
-        });
+        check_index::forge_bodies(&store, &[(&path, forged)]);
         let served = check(SHAPE, "store");
         assert!(served.rechecked.is_empty());
         assert_eq!(served.demand(&path).unwrap().record, forged);

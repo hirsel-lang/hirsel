@@ -10,7 +10,7 @@ pub mod callable_variants {
     pub use crate::callable_variants::{PREPARE_CALLS, Roots, prepare};
 }
 pub mod check_index {
-    pub use crate::check_index::{ProgramIndex, Row, SELECTION, forge};
+    pub use crate::check_index::{ProgramIndex, Row, SELECTION, forge_bodies};
 }
 pub mod layers {
     pub use crate::layers::{Probe, SELECTION};
