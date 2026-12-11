@@ -38,22 +38,55 @@ pub type MoveError: codec + key + send =
     | DisruptionFrozen
     | AffinityIncompatible
     | AffinitySplit
+    | NetAllowance
+    | NetCapability
+
+/// Reported in each host Place worker's volatile incarnation report (fleet.md FLT-4).
+pub type NodeNetCapabilities: codec + key + send {
+    tcp_kernel_bytes_total: u64,
+    udp_kernel_bytes_total: u64,
+    busy_poll_us_max: u32,
+    hw_timestamps: bool
+}
+
+/// Default host network capabilities (zero explicit allowance / no busy-poll / no PHC).
+pub fn no_net_capabilities() -> NodeNetCapabilities noalloc {
+    NodeNetCapabilities(
+        tcp_kernel_bytes_total: 0u64,
+        udp_kernel_bytes_total: 0u64,
+        busy_poll_us_max: 0u32,
+        hw_timestamps: false,
+    )
+}
 
 /// What a host's node view says about the Places it runs, carried by its `MoveReport`: per
 /// reason, the Places that stayed awake past their idle deadline (SPEC 9424 §11.9), and the
 /// planned bytes it wants against its Store memory budget, which a move target's score reads
 /// (FLT-4 "Destination choice"). `owed_count` includes every serving generation and the
-/// host's journal stream; it does not affect placement or health.
+/// host's journal stream; it does not affect placement or health. `net` carries the host's
+/// volatile network capabilities for `NetAllowances` placement admission.
 pub type Gauge: codec + key + send {
     awake: List[(runner.AwakeWhy, u64)],
     wanted_bytes: u64,
     capacity_bytes: u64,
-    owed_count: u64
+    owed_count: u64,
+    net: NodeNetCapabilities
 }
 
 /// The gauge of a host that has not read its node view.
 pub fn no_gauge() -> Gauge {
-    Gauge(awake: list.new(), wanted_bytes: 0, capacity_bytes: 0, owed_count: 0)
+    Gauge(
+        awake: list.new(),
+        wanted_bytes: 0,
+        capacity_bytes: 0,
+        owed_count: 0,
+        net: no_net_capabilities(),
+    )
+}
+
+/// A host gauge reporting explicit network capabilities alongside empty awake/memory fields.
+pub fn gauge_with_net(net: NodeNetCapabilities) -> Gauge {
+    Gauge(awake: list.new(), wanted_bytes: 0, capacity_bytes: 0, owed_count: 0, net)
 }
 
 /// One scope's answer in `Wire.HorizonTimesAnswer` (9431 §4.2).
@@ -170,7 +203,8 @@ pub type Worker {
     slots: u64,
     progress: u64,
     reported: Option[u64],
-    reported_at: u64
+    reported_at: u64,
+    net: NodeNetCapabilities
 }
 
 /// Best-effort send. The transport is lossy, so a failed send is one more loss.
@@ -236,7 +270,14 @@ pub fn open_worker(
         progress: 0,
         reported: None,
         reported_at: 0,
+        net: no_net_capabilities(),
     )
+}
+
+/// Configure the volatile network capabilities this worker reports in its `MoveReport`.
+pub fn worker_set_net(mut w: Worker, net: NodeNetCapabilities) {
+    w.net = net
+    w.reported = None
 }
 
 /// The head pair under which this host serves `place`.
@@ -626,7 +667,7 @@ pub fn worker_poll(
     if w.reported != Some(w.progress) || now - w.reported_at >= REPORT_NS {
         w.reported = Some(w.progress)
         w.reported_at = now
-        send(mut hub, w.controller, 0, MoveReport(w.slots, w.progress, no_gauge()))
+        send(mut hub, w.controller, 0, MoveReport(w.slots, w.progress, gauge_with_net(w.net)))
     }
     let mut places: List[u64] = list.new()
     for (place, _) in w.held {
@@ -758,8 +799,9 @@ fn score_view(
     score_view_prefer(c, hub, node, room, None)
 }
 
-// The eligible node other than `leaving` with at least `slots_needed` free slots and the
-// lowest move score, preferring `preferred` when eligible.
+// The eligible node other than `leaving` with at least `slots_needed` free slots, matching
+// network capabilities/allowances for `demand`, and the lowest move score, preferring
+// `preferred` when eligible.
 fn destination_for_slots(
     c: Control,
     hub: host_links.HostLinks,
@@ -767,6 +809,7 @@ fn destination_for_slots(
     room: runner.ResolvedRoom,
     slots_needed: u64,
     preferred: Option[u64],
+    demand: platform.operator.NetAllowances,
 ) -> Option[u64] {
     let mut views: List[ScoreView] = list.new()
     for m in host_links.member_rows(hub) {
@@ -774,6 +817,9 @@ fn destination_for_slots(
             continue
         }
         let Some(seen) = fresh_witness(c, hub, m.node) else {
+            continue
+        }
+        if !node_net_eligible(c, m.node, seen.net, demand) {
             continue
         }
         if int.saturating_sub(seen.slots, reserved(c, m.node)) >= slots_needed {
@@ -789,8 +835,9 @@ fn destination_prefer(
     leaving: u64,
     room: runner.ResolvedRoom,
     preferred: Option[u64],
+    demand: platform.operator.NetAllowances,
 ) -> Option[u64] {
-    destination_for_slots(c, hub, leaving, room, 1u64, preferred)
+    destination_for_slots(c, hub, leaving, room, 1u64, preferred, demand)
 }
 
 fn destination_for_unit(
@@ -799,8 +846,9 @@ fn destination_for_unit(
     leaving: u64,
     room: runner.ResolvedRoom,
     slots_needed: u64,
+    demand: platform.operator.NetAllowances,
 ) -> Option[u64] {
-    destination_for_slots(c, hub, leaving, room, slots_needed, None)
+    destination_for_slots(c, hub, leaving, room, slots_needed, None, demand)
 }
 
 // The eligible node other than `leaving` with a free slot and the lowest move score.
@@ -810,5 +858,127 @@ fn destination(
     leaving: u64,
     room: runner.ResolvedRoom,
 ) -> Option[u64] {
-    destination_for_slots(c, hub, leaving, room, 1u64, None)
+    destination_for_slots(
+        c,
+        hub,
+        leaving,
+        room,
+        1u64,
+        None,
+        platform.operator.default_net_allowances(),
+    )
+}
+
+/// Current in-memory additive `(charged_tcp_kernel_bytes, charged_udp_kernel_bytes)` for `node`.
+pub fn node_charged_net(c: Control, node: u64) -> (u64, u64) noalloc {
+    let n = load_of(c, node)
+    (n.charged_tcp_kernel_bytes, n.charged_udp_kernel_bytes)
+}
+
+/// Configure the network capabilities reported for the controller's own founder node.
+pub fn set_founder_net(mut c: Control, net: NodeNetCapabilities) {
+    c.founder_net = net
+}
+
+fn effective_net_allowances(
+    a: Option[platform.operator.NetAllowances],
+) -> platform.operator.NetAllowances noalloc {
+    match a {
+        Some(v) => v,
+        None => platform.operator.default_net_allowances(),
+    }
+}
+
+fn combine_net_allowances(
+    a: platform.operator.NetAllowances,
+    b: platform.operator.NetAllowances,
+) -> Option[platform.operator.NetAllowances] noalloc {
+    let tcp = int.checked_add(a.tcp_kernel_bytes, b.tcp_kernel_bytes)?
+    let udp = int.checked_add(a.udp_kernel_bytes, b.udp_kernel_bytes)?
+    let poll = if a.busy_poll_us > b.busy_poll_us {
+        a.busy_poll_us
+    } else {
+        b.busy_poll_us
+    }
+    Some(platform.operator.NetAllowances(
+        tcp_kernel_bytes: tcp,
+        udp_kernel_bytes: udp,
+        busy_poll_us: poll,
+        hw_timestamps: a.hw_timestamps || b.hw_timestamps,
+    ))
+}
+
+// Enforce the four NetAllowances eligibility predicates (docs/spec/fleet.md FLT-4):
+//   - demand.busy_poll_us <= node.net.busy_poll_us_max  (else NetCapability / InvalidClass)
+//   - !demand.hw_timestamps || node.net.hw_timestamps   (else NetCapability / InvalidClass)
+//   - charged_tcp + demand.tcp <= tcp_total             (else NetAllowance / FullClass)
+//   - charged_udp + demand.udp <= udp_total             (else NetAllowance / FullClass)
+fn check_net_eligibility(
+    c: Control,
+    node: u64,
+    caps: NodeNetCapabilities,
+    demand: platform.operator.NetAllowances,
+) -> Result[(), MoveError] noalloc {
+    if demand.busy_poll_us > caps.busy_poll_us_max
+        || (demand.hw_timestamps && !caps.hw_timestamps) {
+        return Error(NetCapability)
+    }
+    let load = load_of(c, node)
+    if demand.tcp_kernel_bytes > 0u64 {
+        let Some(
+            tcp_sum,
+        ) = int.checked_add(load.charged_tcp_kernel_bytes, demand.tcp_kernel_bytes) else {
+            return Error(NetAllowance)
+        }
+        if tcp_sum > caps.tcp_kernel_bytes_total {
+            return Error(NetAllowance)
+        }
+    }
+    if demand.udp_kernel_bytes > 0u64 {
+        let Some(
+            udp_sum,
+        ) = int.checked_add(load.charged_udp_kernel_bytes, demand.udp_kernel_bytes) else {
+            return Error(NetAllowance)
+        }
+        if udp_sum > caps.udp_kernel_bytes_total {
+            return Error(NetAllowance)
+        }
+    }
+    Ok(())
+}
+
+fn node_net_eligible(
+    c: Control,
+    node: u64,
+    caps: NodeNetCapabilities,
+    demand: platform.operator.NetAllowances,
+) -> bool noalloc {
+    match check_net_eligibility(c, node, caps, demand) {
+        Ok(()) => true,
+        Error(_) => false,
+    }
+}
+
+// Eligibility check when `node` already carries `demand` in `Control.load` (incumbent or open
+// permit during move recovery): re-checks capabilities and total bounds without double-charging.
+fn node_net_eligible_charged(
+    c: Control,
+    node: u64,
+    caps: NodeNetCapabilities,
+    demand: platform.operator.NetAllowances,
+) -> bool noalloc {
+    if demand.busy_poll_us > caps.busy_poll_us_max
+        || (demand.hw_timestamps && !caps.hw_timestamps) {
+        return false
+    }
+    let load = load_of(c, node)
+    if demand.tcp_kernel_bytes > 0u64
+        && load.charged_tcp_kernel_bytes > caps.tcp_kernel_bytes_total {
+        return false
+    }
+    if demand.udp_kernel_bytes > 0u64
+        && load.charged_udp_kernel_bytes > caps.udp_kernel_bytes_total {
+        return false
+    }
+    true
 }

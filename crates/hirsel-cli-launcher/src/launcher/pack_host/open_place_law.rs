@@ -373,6 +373,7 @@ fn packed_open_place_serves(backend: &str, optimize: bool) {
             place: None,
             seat: None,
             memory: None,
+            net_allowances: None,
         },
         root: listed(&code, root),
         decoded_bytes: decoded_limit,

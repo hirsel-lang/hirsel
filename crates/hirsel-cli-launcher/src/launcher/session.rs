@@ -64,6 +64,8 @@ pub struct Launch {
     /// The group's release memory allowance (a class child's line `memory_bytes`): no
     /// workspace widen takes the child's root limit past it. `None` states none.
     pub memory: Option<u64>,
+    /// Approved `NetAllowances` propagated into child network settings.
+    pub net_allowances: Option<crate::operator::NetAllowances>,
 }
 
 impl Launch {

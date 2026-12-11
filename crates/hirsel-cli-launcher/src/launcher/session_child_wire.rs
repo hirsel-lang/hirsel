@@ -83,6 +83,7 @@ impl Wire for Launch {
             w.bytes(tenant.as_bytes());
         });
         w.option(&self.memory, |w, &memory| w.u64(memory));
+        w.option(&self.net_allowances, |w, net| net.put(w));
     }
     fn get(r: &mut Reader<'_>) -> io::Result<Self> {
         let group = Group::get(r)?;
@@ -103,6 +104,7 @@ impl Wire for Launch {
             place: r.option(|r| Ok((r.u64()?, r.u64()?)))?,
             seat: r.option(|r| Ok((Seat::get(r)?, r.string()?)))?,
             memory: r.option(|r| r.u64())?,
+            net_allowances: r.option(crate::operator::NetAllowances::get)?,
         })
     }
 }

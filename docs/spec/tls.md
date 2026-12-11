@@ -120,6 +120,10 @@ pub fn connect(n: Net, take s: Socket, name: String, trust: Trust, alpn: List[St
 - **STARTTLS.** `s` may be a socket that `net.join` rebuilt after a plaintext exchange
   ([NET-7](net.md#net-7-owned-connections)). The handshake treats it as it treats any
   socket from `host.connect`.
+- **Stamped sockets.** A socket with `Stamps` configured (`stamps: Some(_)`,
+  [NET-1a](net.md#net-1a-socket-option-allowance-timestamp-and-info-contract))
+  cannot be upgraded to TLS; `tls.connect` and `tls.connect_presenting` refuse it with
+  `Other(net.OPTION_UNSUPPORTED)` before any handshake bytes are sent.
 
 The following checks run in order, before issue. Each refuses with no host effect.
 
@@ -2707,10 +2711,10 @@ name the program chooses whether to decline or to serve a default certificate.
   socket's ring does, and no secret reaches the program or any other process. A server's records pace a new
   connection: the first 64 KiB of application bytes go in records whose wire
   form fits one 1,400-byte TCP segment (1,378 bytes of plaintext), so the peer opens each
-  as its segment arrives during slow start, and later bytes go in full 16 KiB records. An
-  accepted session's socket sets `TCP_NOTSENT_LOWAT` to 16 KiB: it reports writable only
-  once its unsent bytes fall below one full record, so a later urgent write does not queue
-  behind megabytes the peer has not yet asked for. `accept` requests no client certificate; `accept_verified` requires one
+  as its segment arrives during slow start, and later bytes go in full 16 KiB records. The
+  handshake never silently mutates socket options such as `TCP_NOTSENT_LOWAT`; callers that
+  want unsent-buffer pacing request `notsent_lowat` explicitly via `TcpOptions`
+  ([NET-1a](net.md#net-1a-socket-option-allowance-timestamp-and-info-contract)). `accept` requests no client certificate; `accept_verified` requires one
   (client certificates, below). Neither computes a channel binding value (TLS-6).
 
 Checks before issue. Each sends one nonblocking fatal `internal_error` alert (80), closes
@@ -2724,6 +2728,10 @@ the connection, and has no other host effect:
    Certificate message body that `tls.connect` reads. The check
    examines only the outer structure and verifies no signature.
 3. `alpn` breaks TLS-1's limits: `Tls(Alpn)`.
+4. `s` was opened with kernel timestamping (`stamps: Some(_)`): `Other(net.OPTION_UNSUPPORTED)`
+   (TLS ciphertext record boundaries do not map 1:1 to plaintext reads or TCP segments, so
+   both `tls.connect` and `tls.accept*` refuse stamped sockets rather than silently dropping
+   or misattributing stamps).
 
 When the provider is asked to perform the handshake, these failures are possible:
 

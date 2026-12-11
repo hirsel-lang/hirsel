@@ -650,6 +650,7 @@ impl Declaration {
                 origin: origin
                     .map(|h::ClassOrigin::Suffix(name)| crate::operator::ClassOrigin::Suffix(name)),
                 asset_bytes: asset_bytes.unwrap_or(0),
+                net_allowances: None,
             });
         }
         let spread = deploy.spread.map(|h::Spread::Regions(regions)| regions);
@@ -798,6 +799,7 @@ impl Declaration {
                 assets: None,
                 pitr_days,
                 affinity: None,
+                net_allowances: None,
             },
             desired_digest: desired.digest,
             approvals,

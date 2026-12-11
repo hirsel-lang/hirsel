@@ -158,6 +158,7 @@ fn launch(image: u8, mode: Mode) -> Request {
         place: None,
         seat: None,
         memory: None,
+        net_allowances: None,
     })
 }
 
@@ -435,6 +436,7 @@ int main(int argc, char **argv) {
             place: None,
             seat: None,
             memory: None,
+            net_allowances: None,
         })
     };
     let (first, second) = (start(1), start(2));

@@ -330,6 +330,7 @@ fn children_inherit_only_their_allowlist() {
         place: None,
         seat: None,
         memory: None,
+        net_allowances: None,
     }));
     rig.until(|e| ended(e, &control));
     check(

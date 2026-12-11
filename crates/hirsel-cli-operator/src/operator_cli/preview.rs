@@ -30,8 +30,13 @@ pub(super) fn class_json(
         }}),
     };
     let process_owned = class.ceiling.iter().any(|grant| grant.owns_process());
+    let net_forces_process = class
+        .net_allowances
+        .as_ref()
+        .is_some_and(|n| n.busy_poll_us > 0 || n.hw_timestamps);
     let owner = if tenant.is_empty() { app } else { tenant };
-    let process = process_owned || matches!(class.room, Some(ClassRoom::Process));
+    let process =
+        process_owned || net_forces_process || matches!(class.room, Some(ClassRoom::Process));
     const SHARED: &str = "share a PID, memory and seed exposure, side channels and crash fate";
     let mut warnings = Vec::new();
     if process_owned {
@@ -99,6 +104,38 @@ pub(super) fn class_json(
     }
     if let Some(ClassOrigin::Suffix(name)) = &class.origin {
         shown["origin"] = json!(name);
+    }
+    if let Some(net) = &class.net_allowances {
+        let mut net_obj = serde_json::Map::new();
+        if net.tcp_kernel_bytes > 0 {
+            net_obj.insert(
+                "tcp_kernel_bytes".into(),
+                if string_counts {
+                    json!(net.tcp_kernel_bytes.to_string())
+                } else {
+                    json!(net.tcp_kernel_bytes)
+                },
+            );
+        }
+        if net.udp_kernel_bytes > 0 {
+            net_obj.insert(
+                "udp_kernel_bytes".into(),
+                if string_counts {
+                    json!(net.udp_kernel_bytes.to_string())
+                } else {
+                    json!(net.udp_kernel_bytes)
+                },
+            );
+        }
+        if net.busy_poll_us > 0 {
+            net_obj.insert("busy_poll_us".into(), json!(net.busy_poll_us));
+        }
+        if net.hw_timestamps {
+            net_obj.insert("hw_timestamps".into(), json!(true));
+        }
+        if !net_obj.is_empty() {
+            shown["net_allowances"] = serde_json::Value::Object(net_obj);
+        }
     }
     shown
 }
@@ -211,4 +248,43 @@ fn migration_json(m: &Migration) -> serde_json::Value {
 /// An entry path as `--held-entry` takes it: its text, or hex when it is not UTF-8.
 fn entry_path(path: &[u8]) -> String {
     std::str::from_utf8(path).map_or_else(|_| hex::encode(path), str::to_owned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::operator::{ClassLine, Code, Disposal, NetAllowances};
+
+    #[test]
+    fn class_json_forces_process_and_renders_non_default_net_allowances() {
+        let class = ClassLine {
+            param: "workers".into(),
+            code: Code::Pinned([0xaa; 32]),
+            ceiling: Vec::new(),
+            children: 8,
+            memory: None,
+            retire: Disposal::Keep,
+            room: None,
+            fork: None,
+            origin: None,
+            asset_bytes: 0,
+            net_allowances: Some(NetAllowances {
+                tcp_kernel_bytes: 64 * 1024 * 1024,
+                udp_kernel_bytes: 16 * 1024 * 1024,
+                busy_poll_us: 50,
+                hw_timestamps: true,
+            }),
+        };
+        let shown = class_json(&class, "acme", "hub", false);
+        assert_eq!(shown["room"], "Process");
+        assert_eq!(
+            shown["net_allowances"],
+            serde_json::json!({
+                "tcp_kernel_bytes": 64 * 1024 * 1024,
+                "udp_kernel_bytes": 16 * 1024 * 1024,
+                "busy_poll_us": 50,
+                "hw_timestamps": true,
+            })
+        );
+    }
 }

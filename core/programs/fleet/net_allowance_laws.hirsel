@@ -1,0 +1,449 @@
+// Laws of Fleet NetAllowances and NodeNetCapabilities placement enforcement
+// (P3 NET-1 Rewrite Slice S6, Law 7, docs/spec/fleet.md FLT-4, docs/spec/net.md NET-1a).
+
+const MIB: u64 = 1048576u64
+
+fn net_placement(
+    id: u8,
+    place: u64,
+    node: Option[u64],
+    group: String,
+    moving: bool,
+    take room: runner.ResolvedRoom,
+    take net: Option[platform.operator.NetAllowances],
+) -> platform.operator.Placement {
+    let mut request: Bytes = list.new()
+    list.fill(mut request, 16, id)
+    let allowed: Option[List[u64]] = match node {
+        Some(n) => Some([n]),
+        None => None,
+    }
+    platform.operator.Placement(
+        request: take request,
+        group: clone(group),
+        place,
+        allowed: take allowed,
+        move_existing: moving,
+        room: take room,
+        affinity: None,
+        scope: root_scope(group),
+        net_allowances: take net,
+    )
+}
+
+fn set_worker_caps(
+    mut cl: MoveCluster,
+    clock: Clock,
+    random: Random,
+    n1: live.NodeNetCapabilities,
+    n2: live.NodeNetCapabilities,
+) waits {
+    live.worker_set_net(mut cl.w1, n1)
+    live.worker_set_net(mut cl.w2, n2)
+    let start = host.mono_ns(clock)
+    loop {
+        move_step(mut cl, clock, random)
+        let ok1 = match map.get(cl.control.witness, 1u64) {
+            Some(w) => w.net == n1,
+            None => false,
+        }
+        let ok2 = match map.get(cl.control.witness, 2u64) {
+            Some(w) => w.net == n2,
+            None => false,
+        }
+        if ok1 && ok2 {
+            return
+        }
+        check_time(clock, start, "net allowance law: worker NodeNetCapabilities did not arrive")
+    }
+}
+
+/// bug: Fleet admits a Place declaring `busy_poll_us > 0 || hw_timestamps` into a packed Room,
+/// places it onto a node lacking `hw_timestamps` or with `busy_poll_us_max < requested`, or
+/// returns the wrong refusal class (`InvalidClass` / `"NetCapability"`).
+/// oracle: P3 Law 7 and FLT-4 "Network allowances and capabilities".
+/// (a) `NetAllowances { tcp_kernel_bytes: 64 MiB, udp_kernel_bytes: 0, busy_poll_us: 50,
+/// hw_timestamps: true }` with `Room::Pool(Static("shared"))` is refused `InvalidRequest`
+/// (`InvalidClass`) without mutating `fleet.places`; explicit `tcp_kernel_bytes: 64 MiB` with
+/// `busy_poll_us: 0, hw_timestamps: false` is permitted in `Room::Pool(Static("shared"))` when
+/// funded. (b) With node 1 lacking `hw_timestamps` and node 2 having `busy_poll_us_max: 25`,
+/// pinned placements onto node 1 or node 2 and automatic placement all refuse with
+/// `PlacementDenied(InvalidClass, "NetCapability")` and zero mutated rows. (c) Raising node 2's
+/// volatile report to `busy_poll_us_max: 50, hw_timestamps: true` lets automatic placement skip
+/// unqualified node 1 and deploy onto node 2.
+@test
+fn fleet_net_allowances_forces_process_and_checks_capabilities(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut cl = move_cluster_offering(network, clock, random, tasks, 8)
+    let strict_demand = platform.operator.NetAllowances(
+        tcp_kernel_bytes: 64u64 * MIB,
+        udp_kernel_bytes: 0u64,
+        busy_poll_us: 50u32,
+        hw_timestamps: true,
+    )
+    let pooled_tcp_only = platform.operator.NetAllowances(
+        tcp_kernel_bytes: 64u64 * MIB,
+        udp_kernel_bytes: 0u64,
+        busy_poll_us: 0u32,
+        hw_timestamps: false,
+    )
+    let no_hw = live.NodeNetCapabilities(
+        tcp_kernel_bytes_total: 128u64 * MIB,
+        udp_kernel_bytes_total: 0u64,
+        busy_poll_us_max: 50u32,
+        hw_timestamps: false,
+    )
+    let low_poll = live.NodeNetCapabilities(
+        tcp_kernel_bytes_total: 128u64 * MIB,
+        udp_kernel_bytes_total: 0u64,
+        busy_poll_us_max: 25u32,
+        hw_timestamps: true,
+    )
+    set_worker_caps(mut cl, clock, random, no_hw, low_poll)
+
+    let before = result.unwrap(live.control_bytes(cl.db, cl.control))
+
+    // (a) busy_poll_us > 0 || hw_timestamps refuses Room::Pool at placement.
+    let DeployRefused(
+        InvalidRequest,
+    ) = operator_ask(
+        mut cl,
+        PlaceCommand(net_placement(
+            1,
+            1,
+            Some(1),
+            "packed-bad",
+            false,
+            Pool(Static("shared")),
+            Some(strict_demand),
+        )),
+    ) else {
+        fail("busy_poll_us/hw_timestamps must refuse Room::Pool")
+    }
+
+    // (b) Pinned placement onto node 1 (lacks hw_timestamps) and node 2 (busy_poll_us_max < 50)
+    // and automatic placement all refuse with PlacementDenied(InvalidClass, "NetCapability").
+    let mut round: live.PlaceRound[
+        u64,
+    ] = result.unwrap(live.round_open(mut cl.control, mut cl.deliveries, mut cl.db, cl.root.hub))
+    let _ = result
+        .unwrap(live.round_command(
+        mut cl.control,
+        mut cl.deliveries,
+        mut cl.db,
+        mut cl.root.hub,
+        clock,
+        mut round,
+        net_placement(2, 2, Some(1), "pin-no-hw", false, Process, Some(strict_demand)),
+        1u64,
+    ))
+    let _ = result
+        .unwrap(live.round_command(
+        mut cl.control,
+        mut cl.deliveries,
+        mut cl.db,
+        mut cl.root.hub,
+        clock,
+        mut round,
+        net_placement(3, 3, Some(2), "pin-low-poll", false, Process, Some(strict_demand)),
+        2u64,
+    ))
+    let _ = result
+        .unwrap(live.round_command(
+        mut cl.control,
+        mut cl.deliveries,
+        mut cl.db,
+        mut cl.root.hub,
+        clock,
+        mut round,
+        net_placement(4, 4, None, "auto-none", false, Process, Some(strict_demand)),
+        3u64,
+    ))
+    let answers = result
+        .unwrap(live.round_close(
+        mut cl.control,
+        mut cl.deliveries,
+        mut cl.db,
+        mut cl.root.hub,
+        clock,
+        mut round,
+    ))
+    assert(list.len(answers) == 3u64)
+    for pair in answers {
+        let (_, PlacementAnswer(_, PlacementDenied(InvalidClass, why))) = pair else {
+            fail(
+                "missing net capability did not return PlacementDenied(InvalidClass, NetCapability)",
+            )
+        }
+        assert(why == "NetCapability")
+    }
+    assert(result.unwrap(live.control_bytes(cl.db, cl.control)) == before)
+
+    // Explicit tcp_kernel_bytes > 0 WITHOUT busy_poll_us/hw_timestamps is permitted in Room::Pool.
+    let Deployed(
+        1,
+        6,
+    ) = operator_ask(
+        mut cl,
+        PlaceCommand(net_placement(
+            5,
+            5,
+            Some(1),
+            "pooled-tcp",
+            false,
+            Pool(Static("shared")),
+            Some(pooled_tcp_only),
+        )),
+    ) else {
+        fail("explicit tcp_kernel_bytes in Room::Pool should succeed when funded")
+    }
+    assert(live.node_charged_net(cl.control, 1) == (64u64 * MIB, 0u64))
+
+    // (c) Qualifying node 2 lets automatic placement skip unqualified node 1 and pick node 2.
+    let qualified = live.NodeNetCapabilities(
+        tcp_kernel_bytes_total: 128u64 * MIB,
+        udp_kernel_bytes_total: 0u64,
+        busy_poll_us_max: 50u32,
+        hw_timestamps: true,
+    )
+    set_worker_caps(mut cl, clock, random, no_hw, qualified)
+    let Deployed(
+        2,
+        7,
+    ) = operator_ask(
+        mut cl,
+        PlaceCommand(net_placement(6, 6, None, "auto-ok", false, Process, Some(strict_demand))),
+    ) else {
+        fail("automatic placement did not select qualified node 2")
+    }
+    assert(live.node_charged_net(cl.control, 2) == (64u64 * MIB, 0u64))
+    move_done(take cl)
+}
+
+/// bug: Controller fails to enforce additive `tcp_kernel_bytes`/`udp_kernel_bytes` capacity
+/// across batched Placements in one turn, across moves (open permits + incumbent), or after
+/// reconstructing its in-memory ledger from committed rows at controller start.
+/// oracle: P3 Law 7 and FLT-4 "Network allowances and capabilities".
+/// (a) Node 1 offers 128 MiB TCP / 32 MiB UDP and node 2 offers 64 MiB TCP / 32 MiB UDP, both
+/// with `busy_poll_us_max: 50, hw_timestamps: true`. Three 64 MiB TCP / 16 MiB UDP Placements
+/// pinned to node 1 in a single batched turn accept the first two and refuse the third with
+/// `PlacementDenied(FullClass, "NetAllowance")`. (b) Rebuilding in-memory counts via
+/// `places_open` preserves exact `(128 MiB, 32 MiB)` charged bytes on node 1. (c) Moving
+/// Place 1 (64 MiB) to node 2 succeeds and charges node 2's 64 MiB budget immediately while the
+/// permit is open, so moving Place 2 (64 MiB) onto node 2 refuses with `NetAllowance`
+/// (`FullClass`); after Place 1 settles on node 2, node 1's charged TCP drops to 64 MiB and
+/// admits a new 64 MiB Placement.
+@test
+fn fleet_net_allowances_additive_ledger_across_batch_moves_and_restart(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut cl = move_cluster_offering(network, clock, random, tasks, 8)
+    let caps1 = live.NodeNetCapabilities(
+        tcp_kernel_bytes_total: 128u64 * MIB,
+        udp_kernel_bytes_total: 32u64 * MIB,
+        busy_poll_us_max: 50u32,
+        hw_timestamps: true,
+    )
+    let caps2 = live.NodeNetCapabilities(
+        tcp_kernel_bytes_total: 64u64 * MIB,
+        udp_kernel_bytes_total: 32u64 * MIB,
+        busy_poll_us_max: 50u32,
+        hw_timestamps: true,
+    )
+    set_worker_caps(mut cl, clock, random, caps1, caps2)
+
+    let demand = platform.operator.NetAllowances(
+        tcp_kernel_bytes: 64u64 * MIB,
+        udp_kernel_bytes: 16u64 * MIB,
+        busy_poll_us: 50u32,
+        hw_timestamps: true,
+    )
+
+    // (a) Single batched turn: 2 x 64 MiB succeed, 3rd 64 MiB refuses FullClass("NetAllowance").
+    let mut round: live.PlaceRound[
+        u64,
+    ] = result.unwrap(live.round_open(mut cl.control, mut cl.deliveries, mut cl.db, cl.root.hub))
+    let _ = result
+        .unwrap(live.round_command(
+        mut cl.control,
+        mut cl.deliveries,
+        mut cl.db,
+        mut cl.root.hub,
+        clock,
+        mut round,
+        net_placement(1, 1, Some(1), "p1", false, Process, Some(demand)),
+        1u64,
+    ))
+    let _ = result
+        .unwrap(live.round_command(
+        mut cl.control,
+        mut cl.deliveries,
+        mut cl.db,
+        mut cl.root.hub,
+        clock,
+        mut round,
+        net_placement(2, 2, Some(1), "p2", false, Process, Some(demand)),
+        2u64,
+    ))
+    let _ = result
+        .unwrap(live.round_command(
+        mut cl.control,
+        mut cl.deliveries,
+        mut cl.db,
+        mut cl.root.hub,
+        clock,
+        mut round,
+        net_placement(3, 3, Some(1), "p3", false, Process, Some(demand)),
+        3u64,
+    ))
+    let answers = result
+        .unwrap(live.round_close(
+        mut cl.control,
+        mut cl.deliveries,
+        mut cl.db,
+        mut cl.root.hub,
+        clock,
+        mut round,
+    ))
+    assert(list.len(answers) == 3u64)
+    let (_, PlacementAnswer(_, PlacementAccepted(1, 6))) = answers[0] else {
+        fail("batched placement 1 did not land on node 1")
+    }
+    let (_, PlacementAnswer(_, PlacementAccepted(1, 6))) = answers[1] else {
+        fail("batched placement 2 did not land on node 1")
+    }
+    let (_, PlacementAnswer(_, PlacementDenied(FullClass, why))) = answers[2] else {
+        fail("batched placement 3 did not refuse FullClass(NetAllowance)")
+    }
+    assert(why == "NetAllowance")
+    assert(live.node_charged_net(cl.control, 1) == (128u64 * MIB, 32u64 * MIB))
+
+    // (b) Reconstruct in-memory ledger from committed rows at controller start.
+    result.unwrap(live.places_open(mut cl.control, mut cl.deliveries, cl.db))
+    assert(live.node_charged_net(cl.control, 1) == (128u64 * MIB, 32u64 * MIB))
+
+    // (c) Bind Places 1 & 2 on node 1, move Place 1 to node 2 (charges node 2's 64 MiB),
+    // verify moving Place 2 onto node 2 refuses NetAllowance, then settle Place 1 and verify
+    // node 1's refunded 64 MiB admits a new Place.
+    genesis_on(mut cl, clock, random, 1, 1)
+    genesis_on(mut cl, clock, random, 2, 1)
+    wait_bound(mut cl, clock, random, 1, 1)
+    wait_bound(mut cl, clock, random, 2, 1)
+
+    let Ok(_) = ask_move(mut cl, 1, 2) else {
+        fail("moving Place 1 (64 MiB) to node 2 (64 MiB) was refused")
+    }
+    assert(live.node_charged_net(cl.control, 2) == (64u64 * MIB, 16u64 * MIB))
+
+    let Error(NetAllowance) = ask_move(mut cl, 2, 2) else {
+        fail(
+            "moving Place 2 (64 MiB) to already-charged node 2 (64 MiB) did not refuse NetAllowance",
+        )
+    }
+
+    wait_settled_on(mut cl, clock, random, 1, 2)
+    assert(live.node_charged_net(cl.control, 1) == (64u64 * MIB, 16u64 * MIB))
+    assert(live.node_charged_net(cl.control, 2) == (64u64 * MIB, 16u64 * MIB))
+
+    let Deployed(
+        1,
+        6,
+    ) = operator_ask(
+        mut cl,
+        PlaceCommand(net_placement(4, 4, Some(1), "p4", false, Process, Some(demand))),
+    ) else {
+        fail("node 1 did not admit a new 64 MiB Place after Place 1 settled on node 2")
+    }
+    assert(live.node_charged_net(cl.control, 1) == (128u64 * MIB, 32u64 * MIB))
+    move_done(take cl)
+}
+
+/// bug: Drain degrades a Place requiring `hw_timestamps` or `busy_poll_us` onto an unqualified
+/// node when no qualified destination exists.
+/// oracle: P3 Law 7 and FLT-4 "Network allowances and capabilities". Place 1 declares
+/// `NetAllowances { tcp_kernel_bytes: 64 MiB, busy_poll_us: 50, hw_timestamps: true }` and
+/// Place 2 declares default allowances, both bound on qualified node 1 while node 2 lacks
+/// `hw_timestamps`. Draining node 1 moves Place 2 onto node 2, leaves Place 1 seated on node 1
+/// with zero permits onto unqualified node 2 (`completed == false, held == 1`), and completes
+/// once node 2 reports qualified capabilities.
+@test
+fn fleet_net_allowances_drain_never_degrades_onto_unqualified_node(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut cl = move_cluster_offering(network, clock, random, tasks, 8)
+    let qualified = live.NodeNetCapabilities(
+        tcp_kernel_bytes_total: 128u64 * MIB,
+        udp_kernel_bytes_total: 0u64,
+        busy_poll_us_max: 50u32,
+        hw_timestamps: true,
+    )
+    let unqualified = live.NodeNetCapabilities(
+        tcp_kernel_bytes_total: 128u64 * MIB,
+        udp_kernel_bytes_total: 0u64,
+        busy_poll_us_max: 50u32,
+        hw_timestamps: false,
+    )
+    set_worker_caps(mut cl, clock, random, qualified, unqualified)
+
+    let strict = platform.operator.NetAllowances(
+        tcp_kernel_bytes: 64u64 * MIB,
+        udp_kernel_bytes: 0u64,
+        busy_poll_us: 50u32,
+        hw_timestamps: true,
+    )
+    let Deployed(
+        1,
+        6,
+    ) = operator_ask(
+        mut cl,
+        PlaceCommand(net_placement(1, 1, Some(1), "strict", false, Process, Some(strict))),
+    ) else {
+        fail("fixture: strict Place 1 did not deploy on node 1")
+    }
+    let Deployed(
+        1,
+        6,
+    ) = operator_ask(
+        mut cl,
+        PlaceCommand(net_placement(2, 2, Some(1), "plain", false, Process, None)),
+    ) else {
+        fail("fixture: plain Place 2 did not deploy on node 1")
+    }
+    genesis_on(mut cl, clock, random, 1, 1)
+    genesis_on(mut cl, clock, random, 2, 1)
+    wait_bound(mut cl, clock, random, 1, 1)
+    wait_bound(mut cl, clock, random, 2, 1)
+
+    let DrainAccepted(_, _) = operator_ask(mut cl, DrainNode(1)) else {
+        fail("fixture: DrainNode(1) was not accepted")
+    }
+    wait_settled_on(mut cl, clock, random, 2, 2)
+    for _ in 0u64 .. 12u64 {
+        move_step(mut cl, clock, random)
+    }
+    let st = drain_of(cl, 1)
+    assert(!st.completed && st.held == 1 && drain_of(cl, 2).incoming_permits == 0)
+    assert(live.route(cl.control, cl.db, 1) == Some((1u64, 1u64)))
+
+    // Qualifying node 2 allows drain to finish cleanly without degradation.
+    set_worker_caps(mut cl, clock, random, qualified, qualified)
+    let start = host.mono_ns(clock)
+    while !drain_of(cl, 1).completed {
+        move_step(mut cl, clock, random)
+        check_time(clock, start, "drain did not finish after node 2 became qualified")
+    }
+    wait_settled_on(mut cl, clock, random, 1, 2)
+    assert(live.node_charged_net(cl.control, 1) == (0u64, 0u64))
+    assert(live.node_charged_net(cl.control, 2) == (64u64 * MIB, 0u64))
+    move_done(take cl)
+}

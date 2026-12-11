@@ -322,3 +322,43 @@ os.execv(cmd[0], cmd)
         String::from_utf8_lossy(&bad_out.stderr)
     );
 }
+
+#[test]
+fn child_network_settings_propagates_approved_net_allowances() {
+    use hirsel_config_schema::{Config, Limits, host_v1};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let inherited_path = tmp.path().join("inherited.hcfg");
+    std::fs::write(
+        &inherited_path,
+        "host_v1.Network(net: Some(NetSettings(udp_batch: Some(32))), tls: Some(TlsSettings(alpn_count: Some(8))))",
+    )
+    .unwrap();
+    let allowances = crate::operator::NetAllowances {
+        tcp_kernel_bytes: 64 * 1024 * 1024,
+        udp_kernel_bytes: 16 * 1024 * 1024,
+        busy_poll_us: 50,
+        hw_timestamps: true,
+    };
+    let out_path = super::write_child_network_settings(
+        tmp.path(),
+        Some(inherited_path.as_os_str()),
+        &allowances,
+    )
+    .unwrap();
+    let raw = std::fs::read(&out_path).unwrap();
+    let parsed = host_v1::Network::read(&raw, Limits::default()).unwrap();
+    assert_eq!(
+        parsed.tcp.as_ref().unwrap().kernel_bytes,
+        Some(64 * 1024 * 1024)
+    );
+    assert_eq!(
+        parsed.udp.as_ref().unwrap().kernel_bytes,
+        Some(16 * 1024 * 1024)
+    );
+    let net = parsed.net.as_ref().unwrap();
+    assert_eq!(net.busy_poll_us, Some(50));
+    assert_eq!(net.hw_timestamps, Some(true));
+    assert_eq!(net.udp_batch, Some(32));
+    assert_eq!(parsed.tls.as_ref().unwrap().alpn_count, Some(8));
+}

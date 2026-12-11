@@ -2872,7 +2872,8 @@ peer return the secret bytes to the child. Births of every class in one named po
 or in one partition of a `ScopedPool` class, share a PID, memory and seed exposure, side
 channels and crash fate; preview names the pool, the partition bound and the host's
 `host.places.pack_processes` pack hosts, shared by every pool. Process-owning grants
-(Foreign, Exec, Stdin, Env, Compiler, Loader and unrouted UDP or Unix sockets) force
+(Foreign, Exec, Stdin, Env, Compiler, Loader, unrouted UDP or Unix sockets, and
+`NetAllowances` with `busy_poll_us > 0` or `hw_timestamps: true`) force
 `Room::Process` and cause preview to refuse an explicit `Room::Pool(name)` or
 `Room::ScopedPool`. Preview reports the host enclosure warning.
 
@@ -2916,6 +2917,30 @@ remains a dedicated process.
   make a hard edge unavailable.
 Laws `platform_affinity_refuses_impossible_same_pack_host_at_preview` and
 `platform_affinity_refuses_incompatible_start_and_move_accept`.
+
+#### Network allowances
+
+A Place or Place class may declare `NetAllowances { tcp_kernel_bytes: u64,
+udp_kernel_bytes: u64, busy_poll_us: u32, hw_timestamps: bool }` (default all-zero/false,
+bounded by `busy_poll_us <= 50_000`).
+
+- **Room isolation.** Declaring `busy_poll_us > 0` or `hw_timestamps == true` forces
+  `Room::Process` and causes deploy preview to refuse an explicit `Room::Pool(name)` or
+  `Room::ScopedPool` (`InvalidClass`), keeping busy-poll CPU burn and NIC PHC state isolated
+  from shared pack-host co-tenants. Explicit `tcp_kernel_bytes > 0` alone is permitted in
+  `Room::Process` or in `Room::Pool` when the host's ceiling funds the sum.
+- **Deploy preview and approval.** Preview displays every non-default `NetAllowances` field.
+  Changing any field changes the reviewed policy/class digest and holds for operator approval.
+- **Launcher propagation.** When starting a serving child with non-default approved
+  `NetAllowances`, the launcher propagates `tcp_kernel_bytes`, `udp_kernel_bytes`,
+  `busy_poll_us`, and `hw_timestamps` into the child process's network settings
+  (`host.tcp.kernel_bytes`, `host.udp.kernel_bytes`, `host.net.busy_poll_us`, and
+  `host.net.hw_timestamps`), preserving any other inherited `HIRSEL_NETWORK_SETTINGS` fields.
+- **Fleet placement.** The Catalog stamps approved `NetAllowances` onto forwarded `Placement`
+  commands and signed `PlaceWant` requests so the Fleet controller enforces additive byte
+  accounting and capability matching against each host's `NodeNetCapabilities`
+  ([FLT-4](fleet.md#flt-4-placement-and-drain)).
+Law `class_net_allowances_forces_process_displays_preview_and_holds_on_change`.
 
 #### What `ensure` supplies
 

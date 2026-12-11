@@ -205,6 +205,7 @@ fn group_requests_touch_only_their_own_directory() {
                                 place: None,
                                 seat: None,
                                 memory: None,
+                                net_allowances: None,
                             });
                             (child(Role::Serving(generation)), request, 1)
                         } else {
@@ -231,6 +232,7 @@ fn group_requests_touch_only_their_own_directory() {
                                 place: None,
                                 seat: None,
                                 memory: None,
+                                net_allowances: None,
                             });
                             (child(Role::StoreControl(generation)), request, 2)
                         };
@@ -438,6 +440,7 @@ fn place_directories_refuse_links_reap_older_and_drop_safely() {
             place: Some((place, inc)),
             seat: Some((seat(), "acme".into())),
             memory: None,
+            net_allowances: None,
         })
     };
 

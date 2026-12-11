@@ -170,6 +170,7 @@ fn start_req(group: Group, image: u8, mode: Mode) -> Request {
         place: None,
         seat: None,
         memory: None,
+        net_allowances: None,
     })
 }
 
@@ -896,6 +897,7 @@ fn launch_resolves_launched_recipe_and_refuses_missing_recipe() {
             place: None,
             seat: None,
             memory: None,
+            net_allowances: None,
         };
         assert!(ChildSupervisor::check_launched_recipe(&serving, asm, &image).is_ok());
         ChildSupervisor::apply_launched_recipe(&mut serving, &image);

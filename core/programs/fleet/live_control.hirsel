@@ -24,7 +24,8 @@ pub type PlaceRow: codec + key + send {
     // Written once by `pin_pool` (or by the want that creates the row) and never changed.
     pool: Option[Bytes],
     room: runner.ResolvedRoom,
-    affinity: Option[platform.operator.PlaceAffinity] = None
+    affinity: Option[platform.operator.PlaceAffinity] = None,
+    net_allowances: Option[platform.operator.NetAllowances] = None
 }
 
 // Every assigned Place's head is read at this period.
@@ -47,7 +48,8 @@ pub type Witness: codec + key + send {
     slots: u64,
     progress: u64,
     heard_ns: u64,
-    advanced_ns: u64
+    advanced_ns: u64,
+    net: NodeNetCapabilities
 }
 
 /// One open permit as drain evidence. `witness` is the last report of the permitted
@@ -226,6 +228,7 @@ pub type Control {
     probe_evidence: u64,
     dns: Option[steering.State],
     founder: Option[(u64, u64)],
+    founder_net: NodeNetCapabilities,
     policy: fleet_kernel.move_kernel.Policy,
     me: u64,
     tables: ControlTables,
@@ -327,40 +330,61 @@ pub type HostRequest: codec + key + send {
 type NodeLoad {
     held: u64,
     incoming: u64,
-    reserved: u64
+    reserved: u64,
+    charged_tcp_kernel_bytes: u64,
+    charged_udp_kernel_bytes: u64
+}
+
+fn empty_load() -> NodeLoad noalloc {
+    NodeLoad(
+        held: 0,
+        incoming: 0,
+        reserved: 0,
+        charged_tcp_kernel_bytes: 0,
+        charged_udp_kernel_bytes: 0,
+    )
 }
 
 fn load_of(c: Control, node: u64) -> NodeLoad noalloc {
     match option.copied(map.get(c.load, node)) {
         Some(n) => n,
-        None => NodeLoad(held: 0, incoming: 0, reserved: 0),
+        None => empty_load(),
     }
 }
 
 fn shift(mut load: Map[u64, NodeLoad], node: u64, by: NodeLoad, up: bool) {
     let mut n = match option.copied(map.get(load, node)) {
         Some(n) => n,
-        None => NodeLoad(held: 0, incoming: 0, reserved: 0),
+        None => empty_load(),
     }
     if up {
         n.held += by.held
         n.incoming += by.incoming
         n.reserved += by.reserved
+        n.charged_tcp_kernel_bytes += by.charged_tcp_kernel_bytes
+        n.charged_udp_kernel_bytes += by.charged_udp_kernel_bytes
     } else {
         n.held -= by.held
         n.incoming -= by.incoming
         n.reserved -= by.reserved
+        n.charged_tcp_kernel_bytes -= by.charged_tcp_kernel_bytes
+        n.charged_udp_kernel_bytes -= by.charged_udp_kernel_bytes
     }
-    if n.held == 0 && n.incoming == 0 && n.reserved == 0 {
+    if n.held == 0
+        && n.incoming == 0
+        && n.reserved == 0
+        && n.charged_tcp_kernel_bytes == 0
+        && n.charged_udp_kernel_bytes == 0 {
         let _ = map.remove(mut load, node)
     } else {
         map.insert(mut load, node, n)
     }
 }
 
-// Add (`up`) or take away one live row's share of each node's counts.
+// Add (`up`) or take away one live row's share of each node's counts and additive net bytes.
 fn charge(mut c: Control, row: PlaceRow, up: bool) {
     charge_affinity(mut c, row, up)
+    let demand = effective_net_allowances(row.net_allowances)
     let holder = row.kernel.incumbent_node
     if let Pool(pool) = view row.room {
         let key = (holder, clone(pool))
@@ -373,20 +397,53 @@ fn charge(mut c: Control, row: PlaceRow, up: bool) {
             map.insert(mut c.pool_members, take key, count - 1)
         }
     }
-    shift(mut c.load, holder, NodeLoad(held: 1, incoming: 0, reserved: 1), up)
+    shift(
+        mut c.load,
+        holder,
+        NodeLoad(
+            held: 1,
+            incoming: 0,
+            reserved: 1,
+            charged_tcp_kernel_bytes: demand.tcp_kernel_bytes,
+            charged_udp_kernel_bytes: demand.udp_kernel_bytes,
+        ),
+        up,
+    )
     let mut counted: List[u64] = list.new()
     for permit in row.kernel.open_permits {
         let target = permit.target_node
         if target == holder {
             continue
         }
-        let share = if std.list.contains(counted, target) {
-            0u64
-        } else {
+        let fresh = !std.list.contains(counted, target)
+        let share = if fresh {
             1u64
+        } else {
+            0u64
+        }
+        let tcp_share = if fresh {
+            demand.tcp_kernel_bytes
+        } else {
+            0u64
+        }
+        let udp_share = if fresh {
+            demand.udp_kernel_bytes
+        } else {
+            0u64
         }
         list.push(mut counted, target)
-        shift(mut c.load, target, NodeLoad(held: 0, incoming: 1, reserved: share), up)
+        shift(
+            mut c.load,
+            target,
+            NodeLoad(
+                held: 0,
+                incoming: 1,
+                reserved: share,
+                charged_tcp_kernel_bytes: tcp_share,
+                charged_udp_kernel_bytes: udp_share,
+            ),
+            up,
+        )
     }
 }
 
@@ -618,6 +675,7 @@ fn fixed_control_row_bytes() -> u64 {
         pool: Some(take max_pool),
         room: Process,
         affinity: Some(platform.operator.PlaceAffinity(kind: RequireSamePackHost, anchor: 0u64)),
+        net_allowances: Some(platform.operator.default_net_allowances()),
     )
     // The row's bytes without its Room: `room_bytes` bounds the encoded Room itself.
     let rooms: std.codec.Codec[runner.ResolvedRoom] = std.codec.of()
@@ -682,6 +740,7 @@ pub fn control_open(
         probe_evidence: 0,
         dns: None,
         founder: None,
+        founder_net: no_net_capabilities(),
         policy,
         me,
         tables: take tables,
@@ -991,6 +1050,7 @@ fn head_seen(
                 pool: clone(row.pool),
                 room: clone(row.room),
                 affinity: clone(row.affinity),
+                net_allowances: clone(row.net_allowances),
             ),
             winner,
         )?
@@ -1079,6 +1139,7 @@ pub fn assign(
             pool: None,
             room: Process,
             affinity: None,
+            net_allowances: None,
         ),
         None,
     )?
@@ -1162,6 +1223,11 @@ fn prepare_move(
     let Some(seen) = fresh_witness(c, hub, target) else {
         return Error(TargetUnhealthy)
     }
+    if before_row.kernel.incumbent_node == target {
+        return Error(Busy)
+    }
+    let demand = effective_net_allowances(before_row.net_allowances)
+    check_net_eligibility(c, target, seen.net, demand)?
     if seen.slots <= reserved(c, target) {
         return Error(TargetFull)
     }
@@ -1176,6 +1242,13 @@ fn prepare_move(
     }
     check_move_affinity(c, db, place, clone(row), target, [place])?
     permit_admission(mut c, mut db, hub)?
+    let Some(seen2) = fresh_witness(c, hub, target) else {
+        return Error(TargetUnhealthy)
+    }
+    check_net_eligibility(c, target, seen2.net, effective_net_allowances(row.net_allowances))?
+    if seen2.slots <= reserved(c, target) {
+        return Error(TargetFull)
+    }
     let mut admitted = clone(row.kernel)
     admitted.frozen = false
     let (
@@ -1196,6 +1269,7 @@ fn prepare_move(
         pool: clone(row.pool),
         room: clone(row.room),
         affinity: clone(row.affinity),
+        net_allowances: clone(row.net_allowances),
     ))
 }
 
@@ -1823,6 +1897,7 @@ pub fn control_message(
             }
         },
         MoveReport(slots, progress, take gauge) => {
+            let net = gauge.net
             let _ = map.remove(mut c.gauge, from)
             map.insert(mut c.gauge, from, (incarnation, take gauge))
             let now = host_links.boot_now(hub)
@@ -1835,7 +1910,7 @@ pub fn control_message(
             map.insert(
                 mut c.witness,
                 from,
-                Witness(node: from, incarnation, slots, progress, heard_ns: now, advanced_ns),
+                Witness(node: from, incarnation, slots, progress, heard_ns: now, advanced_ns, net),
             )
         },
         _ => (),

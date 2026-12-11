@@ -20,15 +20,16 @@ fn placement_capacity(
     c: Control,
     hub: host_links.HostLinks,
     m: fleet_kernel.roster.Member,
+    demand: platform.operator.NetAllowances,
 ) -> Result[(u64, u64), MoveError] {
     if m.status != Serving {
         return Error(TargetNotServing)
     }
-    let slots = if m.node == c.me {
+    let (slots, caps) = if m.node == c.me {
         let Some((_, count)) = c.founder else {
             return Error(TargetNotServing)
         }
-        count
+        (count, c.founder_net)
     } else {
         if !reachable(hub, m.node) {
             return Error(TargetUnhealthy)
@@ -36,8 +37,9 @@ fn placement_capacity(
         let Some(seen) = fresh_witness(c, hub, m.node) else {
             return Error(TargetUnhealthy)
         }
-        seen.slots
+        (seen.slots, seen.net)
     }
+    check_net_eligibility(c, m.node, caps, demand)?
     let used = reserved(c, m.node)
     if used >= slots {
         return Error(TargetFull)
@@ -54,9 +56,9 @@ fn placement_incarnation(c: Control, m: fleet_kernel.roster.Member) -> u64 {
     m.incarnation
 }
 
-// The allowed host with a free slot and the lowest move score, ties to the lower node
-// (FLT-4 "Destination choice"), constrained by any hard affinity (`required`) and softly
-// preferring `preferred` when capacity allows.
+// The allowed host with a free slot, matching network capabilities/allowances and the
+// lowest move score, ties to the lower node (FLT-4 "Destination choice"), constrained by
+// any hard affinity (`required`) and softly preferring `preferred` when capacity allows.
 fn placement_target(
     c: Control,
     hub: host_links.HostLinks,
@@ -65,6 +67,7 @@ fn placement_target(
     room: runner.ResolvedRoom,
     preferred: Option[u64],
     required: Option[u64],
+    demand: platform.operator.NetAllowances,
 ) -> Result[(u64, u64), MoveError] {
     let excluded_local = if command.move_existing {
         Some(c.me)
@@ -86,7 +89,7 @@ fn placement_target(
         let Some(m) = host_links.member(hub, req) else {
             return Error(TargetNotServing)
         }
-        let _ = placement_capacity(c, hub, m)?
+        let _ = placement_capacity(c, hub, m, demand)?
         return Ok((m.node, placement_incarnation(c, m)))
     }
     if let Some(nodes) = command.allowed {
@@ -100,11 +103,14 @@ fn placement_target(
             let Some(m) = host_links.member(hub, nodes[0]) else {
                 return Error(TargetNotServing)
             }
-            let _ = placement_capacity(c, hub, m)?
+            let _ = placement_capacity(c, hub, m, demand)?
             return Ok((m.node, placement_incarnation(c, m)))
         }
     }
     let mut views: List[ScoreView] = list.new()
+    let mut saw_net_allowance = false
+    let mut saw_target_full = false
+    let mut saw_net_capability = false
     for m in host_links.member_rows(hub) {
         if Some(m.node) == leaving || Some(m.node) == excluded_local {
             continue
@@ -114,13 +120,32 @@ fn placement_target(
                 continue
             }
         }
-        if let Ok(_) = placement_capacity(c, hub, m) {
-            list.push(mut views, score_view_prefer(c, hub, m.node, room, preferred))
+        match placement_capacity(c, hub, m, demand) {
+            Ok(_) => list.push(mut views, score_view_prefer(c, hub, m.node, room, preferred)),
+            Error(NetAllowance) => {
+                saw_net_allowance = true
+            },
+            Error(TargetFull) => {
+                saw_target_full = true
+            },
+            Error(NetCapability) => {
+                saw_net_capability = true
+            },
+            Error(_) => (),
         }
     }
     let Some(
         node,
     ) = lowest_score(views, c.place_host_max, c.score_prefer_ppm, c.score_max_ppm) else {
+        if saw_net_allowance {
+            return Error(NetAllowance)
+        }
+        if saw_target_full {
+            return Error(TargetFull)
+        }
+        if saw_net_capability {
+            return Error(NetCapability)
+        }
         return Error(TargetFull)
     }
     let Some(m) = host_links.member(hub, node) else {
@@ -178,6 +203,10 @@ fn plan_placement(
         if command.affinity != current.affinity {
             return Error(PlacementConflict)
         }
+        let demand = effective_net_allowances(current.net_allowances)
+        if effective_net_allowances(command.net_allowances) != demand {
+            return Error(PlacementConflict)
+        }
         let (preferred, required) = resolve_single_move_affinity(c, db, command.place, current)?
         let target = placement_target(
             c,
@@ -187,12 +216,23 @@ fn plan_placement(
             current.room,
             preferred,
             required,
+            demand,
         )?
         let row = prepare_move(mut c, mut d, mut db, hub, command.place, target.0)?
         return Ok(PlacementEdit(row: take row, delivery: None, target))
     }
     if exists {
         return Error(Busy)
+    }
+    let demand = effective_net_allowances(command.net_allowances)
+    if demand.busy_poll_us > 50000u32 {
+        return Error(InvalidRequest)
+    }
+    if platform.operator.net_allowances_forces_process(demand) {
+        match view command.room {
+            Process => (),
+            _ => return Error(InvalidRequest),
+        }
     }
     // A root group's Place is scoped to the group the forwarding catalog named.
     match platform.operator.decode_horizon_scope(command.scope) {
@@ -203,7 +243,7 @@ fn plan_placement(
         preferred,
         required,
     ) = resolve_new_placement_affinity(c, db, command.place, command.room, command.affinity)?
-    let target = placement_target(c, hub, command, None, command.room, preferred, required)?
+    let target = placement_target(c, hub, command, None, command.room, preferred, required, demand)?
     let (
         take row,
         take sent,
@@ -218,6 +258,7 @@ fn plan_placement(
         clone(command.scope),
         clone(command.room),
         clone(command.affinity),
+        clone(command.net_allowances),
         None,
     )?
     Ok(PlacementEdit(row: take row, delivery: Some(take sent), target))
@@ -602,6 +643,8 @@ fn placement_result(verdict: Result[(u64, u64), MoveError]) -> platform.operator
         Error(MoveSetting(name)) => PlacementDenied(InvalidClass, clone(name)),
         Error(AffinityIncompatible) => PlacementDenied(InvalidClass, "AffinityIncompatible"),
         Error(AffinitySplit) => PlacementDenied(ConflictClass, "AffinitySplit"),
+        Error(NetAllowance) => PlacementDenied(FullClass, "NetAllowance"),
+        Error(NetCapability) => PlacementDenied(InvalidClass, "NetCapability"),
         _ => PlacementDenied(StoreClass, "Storage"),
     }
     result
@@ -782,6 +825,31 @@ fn want_decision(
     if want_affinity_refused(c, db, queued.from, queued.want)? {
         return Ok(Some(Refused(AffinityRefused)))
     }
+    let demand = effective_net_allowances(queued.want.net_allowances)
+    if !platform.operator.net_allowances_is_default(demand) {
+        if demand.busy_poll_us > 50000u32 {
+            return Ok(Some(Refused(NetCapabilityRefused)))
+        }
+        if platform.operator.net_allowances_forces_process(demand) {
+            match view queued.want.room {
+                Process => (),
+                _ => return Ok(Some(Refused(NetCapabilityRefused))),
+            }
+        }
+        let caps = if queued.from == c.me {
+            c.founder_net
+        } else {
+            let Some(seen) = fresh_witness(c, hub, queued.from) else {
+                return Ok(Some(Refused(NotServing)))
+            }
+            seen.net
+        }
+        match check_net_eligibility(c, queued.from, caps, demand) {
+            Ok(()) => (),
+            Error(NetAllowance) => return Ok(Some(Refused(Full))),
+            Error(_) => return Ok(Some(Refused(NetCapabilityRefused))),
+        }
+    }
     Ok(None)
 }
 
@@ -863,6 +931,7 @@ fn want_commit(
         clone(queued.want.scope),
         clone(queued.want.room),
         clone(queued.want.affinity),
+        clone(queued.want.net_allowances),
         // The want creates the row it pins (G-124 v1.3 D-34 rule 3 (b)).
         Some(clone(queued.want.pool)),
     )

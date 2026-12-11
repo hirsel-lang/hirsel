@@ -432,6 +432,7 @@ fn launch_place_and_seat_carrier_invariants() {
             place,
             seat: seat.map(|home| (home, "acme".into())),
             memory: None,
+            net_allowances: None,
         })
     };
 
@@ -782,6 +783,7 @@ with open("streamed-ok", "w") as f:
         place: Some((1, 1)),
         seat: Some((seat.clone(), "acme".into())),
         memory: None,
+        net_allowances: None,
     }));
     let offered = rig.until(|events| {
         events
@@ -881,6 +883,7 @@ with open("control-ok", "w") as f:
             "other-tenant".into(),
         )),
         memory: None,
+        net_allowances: None,
     }));
     if !offered
         .iter()
@@ -978,21 +981,13 @@ with open("standalone-ok", "w") as f:
         place: None,
         seat: Some((seat, "acme".into())),
         memory: None,
+        net_allowances: None,
     }));
     let events = rig.until(|e| ended(e, &serving(1)));
-    assert!(
-        events.iter().any(|e| matches!(
-            e,
-            Event::Ended(
-                c,
-                End {
-                    status: Status::Code(0),
-                    ..
-                }
-            ) if *c == serving(1)
-        )),
-        "standalone child failed: {events:?}"
+    let ok = events.iter().any(
+        |e| matches!(e, Event::Ended(c, End { status: Status::Code(0), .. }) if *c == serving(1)),
     );
+    assert!(ok, "standalone child failed: {events:?}");
     assert_eq!(
         fs::read_to_string(standalone_state.join("groups/g/standalone-ok")).unwrap(),
         standalone_checkpoint

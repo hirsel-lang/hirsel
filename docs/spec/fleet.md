@@ -667,6 +667,36 @@ can request local founder placement, which also verifies its Catalog attestation
   `fleet_move_vetoes_splitting_hard_affinity_pair_before_cut`,
   `fleet_co_move_and_drain_keep_hard_affinity_pair_colocated`, and
   `fleet_prefer_same_host_prefers_anchor_and_degrades_gracefully`.
+- **Network allowances and capabilities.** Because [NET-1a](net.md#net-1a-socket-option-allowance-timestamp-and-info-contract)
+  refuses rather than clamps socket options and allowances, a Place or Place class may
+  declare `NetAllowances { tcp_kernel_bytes: u64, udp_kernel_bytes: u64, busy_poll_us: u32,
+  hw_timestamps: bool }` (persisted on the Fleet Place row; default all-zero/false preserves
+  backwards compatibility). Each host Place worker's volatile incarnation report (`MoveReport`)
+  carries `NodeNetCapabilities { tcp_kernel_bytes_total: u64, udp_kernel_bytes_total: u64,
+  busy_poll_us_max: u32, hw_timestamps: bool }`.
+  - *Room isolation.* Any Place declaring `busy_poll_us > 0 || hw_timestamps` forces
+    `Room::Process`; Fleet refuses a packed Room (`Room::Pool`) for such a Place
+    (`InvalidRequest`). Explicit `tcp_kernel_bytes > 0` without `busy_poll_us` or
+    `hw_timestamps` is permitted in `Room::Process` or in `Room::Pool` when funded.
+  - *Additive ledger and eligibility predicates.* The controller maintains per-node
+    `charged_tcp_kernel_bytes` and `charged_udp_kernel_bytes` in memory—reconstructed from
+    committed live Place rows and open permits at controller start (`places_open`) and
+    updated atomically at each Place-row commit so batched Placements in the same turn see
+    earlier charges. A `Serving`, healthy node with a fresh witness is eligible for `demand`
+    iff:
+    - `node.charged_tcp_kernel_bytes + demand.tcp_kernel_bytes <= node.net.tcp_kernel_bytes_total`
+    - `node.charged_udp_kernel_bytes + demand.udp_kernel_bytes <= node.net.udp_kernel_bytes_total`
+    - `demand.busy_poll_us <= node.net.busy_poll_us_max`
+    - `!demand.hw_timestamps || node.net.hw_timestamps`
+  - *Refusal codes, moves and drain.* Pinned placement onto an ineligible node returns
+    `PlacementDenied(InvalidClass, "NetCapability")` when `busy_poll_us_max` or
+    `hw_timestamps` is insufficient, or `PlacementDenied(FullClass, "NetAllowance")` on
+    additive TCP/UDP byte exhaustion. Automatic placement, moves, co-moves (`MoveUnit`),
+    recovery, and drain skip ineligible nodes; drain never silently degrades a Place onto a
+    host lacking its declared `NetAllowances`.
+  Laws `fleet_net_allowances_forces_process_and_checks_capabilities`,
+  `fleet_net_allowances_additive_ledger_across_batch_moves_and_restart`, and
+  `fleet_net_allowances_drain_never_degrades_onto_unqualified_node`.
 - **Drain status.** The controller answers one record per node, read from its committed
   Place rows and the roster:
   - `accepted`: the roster marks the node `Draining`, so admission to it is closed.

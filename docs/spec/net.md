@@ -14,17 +14,32 @@ address ([SEM-10](semantics.md#sem-10-codecs)); sockets and every other net reso
 
 ### NET-1: Socket operation declarations
 
-Core declares `host.connect`, `host.listen`, `host.accept`, `host.recv_bounded`,
-`host.recv_ready` and `host.send_pair`. Each operation is `waits`. Run `hirsel inspect --core --interface`
-for their signatures.
+Core declares `host.connect`, `host.connect_with`, `host.listen`, `host.listen_with`,
+`host.tcp_set_option`, `host.tcp_quick_ack`, `host.accept`, `host.recv_bounded`,
+`host.recv_stamped`, `host.recv_ready` and `host.send_pair`, alongside `net.tcp_defaults`,
+`net.tcp_options`, `net.info`, `net.read_info` and `net.write_info`. Each I/O and query
+operation is `waits`. Run `hirsel inspect --core --interface` for their full signatures.
 
-```hirsel core
+```hirsel signatures core/host
 pub fn connect(n: Net, a: Addr, until: Until) -> Result[Socket, NetError] waits
+pub fn connect_with(n: Net, a: Addr, opts: TcpOptions, until: Until) -> Result[Socket, NetError] waits
 pub fn listen(n: Net, a: Addr, backlog: u16) -> Result[(Listener, Addr), NetError] waits
+pub fn listen_with(n: Net, a: Addr, backlog: u16, opts: TcpOptions) -> Result[(Listener, Addr), NetError] waits
+pub fn tcp_set_option(mut s: Socket, opt: TcpOptionUpdate) -> Result[(), NetError] waits
+pub fn tcp_quick_ack(mut r: ReadHalf) -> Result[(), NetError] waits
 pub fn accept(mut l: Listener, until: Until) -> Result[(Socket, Addr), NetError] waits
 pub fn recv_bounded(mut r: ReadHalf, mut buf: Bytes, max_receive: u64, until: Until) -> Result[u64, NetError] waits
+pub fn recv_stamped(mut r: ReadHalf, mut buf: Bytes, max_receive: u64, until: Until) -> Result[(u64, Option[RxStamp]), NetError] waits
 pub fn recv_ready(mut r: ReadHalf, until: Until) -> Result[(), NetError] waits
 pub fn send_pair(mut w: WriteHalf, prefix: Bytes, tail: Bytes, until: Until) -> Result[u64, NetError] waits
+```
+
+```hirsel signatures core/net
+pub fn tcp_defaults() -> TcpOptions noalloc
+pub fn tcp_options(s: Socket) -> Result[TcpEffectiveOptions, NetError] waits noalloc
+pub fn info(s: Socket) -> Result[TcpInfo, NetError] waits noalloc
+pub fn read_info(r: ReadHalf) -> Result[TcpInfo, NetError] waits noalloc
+pub fn write_info(w: WriteHalf) -> Result[TcpInfo, NetError] waits noalloc
 ```
 
 Receive appends at most `max_receive` bytes and cannot exceed the caller's
@@ -45,22 +60,29 @@ stream has an error. On a pipe served by an Exec port, which has no readiness ca
 ready at once and the next receive waits.
 
 An address argument outside the grant returns `Denied` before issue.
-`listen` has a backlog, with no
-`Until` parameter.
+`listen` and `listen_with` take a backlog, with no `Until` parameter.
 `NetError = Denied | Refused | Unreachable | InUse | Reset | TimedOut | Aborted | Other(u32) | Tls(TlsFailure) | BoundNotListening(u32) | Oversize(max: u32) | Exhausted`.
 [TLS-1](tls.md#tls-1-client-handshake) defines `Tls`. On a TLS stream, receive and send
 move plaintext ([TLS-2](tls.md#tls-2-plaintext-on-a-tls-stream)).
 
-`host.accept` and `host.accept_unix` return `Exhausted` when the host has no descriptor or
-memory for the next connection (`EMFILE`, `ENFILE`, `ENOBUFS`, `ENOMEM`); the listener and
-its queue are unchanged, and a caller backs off and accepts again. An error that belongs to
-one queued connection is not the listener's: a peer that aborted before it was taken, a
-pending network error the kernel passes through accept (on Linux `ENETDOWN`, `EPROTO`,
+`host.connect` and `host.listen` are convenience wrappers that delegate directly to
+`host.connect_with` and `host.listen_with` with `net.tcp_defaults()`. There are no hidden
+per-path host TCP defaults: the native host keeps only mandatory security and addressing
+invariants (`IPV6_V6ONLY = 1` on IPv6 sockets, `SO_REUSEADDR = 1` on listeners, and
+`SO_NOSIGPIPE = 1` on Darwin). Every caller-visible TCP option—including `nodelay` and
+`notsent_lowat`—is governed solely by `TcpOptions` and `host.tcp_set_option`.
+
+`host.accept` and `host.accept_unix` return `Exhausted` when the host has no descriptor,
+memory, or `host.tcp.kernel_bytes` allowance for the next connection (`EMFILE`, `ENFILE`,
+`ENOBUFS`, `ENOMEM`, or an unfunded `TcpKernelCharge`); the listener and its queue are
+unchanged, and a caller backs off and accepts again. An error that belongs to one queued
+connection is not the listener's: a peer that aborted before it was taken, a pending
+network error the kernel passes through accept (on Linux `ENETDOWN`, `EPROTO`,
 `ENOPROTOOPT`, `EHOSTDOWN`, `ENONET`, `EHOSTUNREACH`, `EOPNOTSUPP`, `ENETUNREACH`, and a
-firewall's `EPERM`), or a socket option the host cannot set on the accepted socket. The host
-drops that connection and takes the next one in the same call. One call absorbs a bounded
-run of such errors; past it, the call returns the last one with its ordinary meaning, and the
-next call tries the queue again before it waits.
+firewall's `EPERM`), or a per-peer socket option failure other than `Exhausted` or
+`Other(net.OPTION_UNSUPPORTED)`. The host drops that connection and takes the next one in
+the same call. One call absorbs a bounded run of such errors; past it, the call returns the
+last one with its ordinary meaning, and the next call tries the queue again before it waits.
 
 `net.local_addr(s: Socket)` and `net.peer_addr(s: Socket)` return the local and
 remote TCP endpoints. `net.listener_addr(l: Listener)` returns the bound TCP
@@ -68,15 +90,194 @@ endpoint. The queries borrow the resource and return `Result[Addr, NetError]`.
 They `waits` because a served Net can supply the answer. A native TCP query
 reads the socket's address without waiting for network I/O.
 
-**Host TCP defaults.** These are native host implementation defaults, not portable
-caller-settable options. On every ordinary TCP `connect` and `accept`, the native host
-enables `TCP_NODELAY` (and sets `SO_REUSEADDR` on IPv4 listeners and `IPV6_V6ONLY` on
-IPv6 listeners and connects). On the TLS server accept path only, after the handshake
-completes, the native host also sets `TCP_NOTSENT_LOWAT` to 16 KiB (16,384 bytes) so
-unsent kernel buffers do not build ahead of urgent writes; it does **not** set
-`TCP_NOTSENT_LOWAT` on plain TCP sockets or TLS client connections. That path asymmetry
-is a current host default pending a typed `TcpOptions` surface. UDP sockets have their
-own options and single-socket group ownership ([NET-16](#net-16-udp-groups)).
+### NET-1a: Socket option, allowance, timestamp and info contract
+
+TCP (`TcpOptions`) and UDP (`UdpOptions`, [NET-16](#net-16-udp-groups)) share one unified
+option and allowance contract under `Net`. No separate `Sys` or `LowLevel` capability is
+minted: every socket option lives under `Net`, absolute kernel timestamps additionally
+require presenting a `Clock` capability (`Stamps`), and host CPU/NIC resources
+(`busy_poll_us`, `hw_timestamps`) are bounded by default-zero host allowances.
+
+**Portable error constants.** Module `net` defines two OS-independent `NetError::Other(u32)`
+codes:
+
+- `net.OPTION_UNSUPPORTED` (`0x40000002`): the host OS kernel, NIC driver, socket kind, or
+  provider does not support the requested option, timestamp domain, or `net.info` query.
+- `net.RECORDING_UNSUPPORTED` (`0x40000003`): `G-134` fail-closed gate—non-default socket
+  options, live option updates, option readback, stamped I/O, and `net.info` fail closed
+  under active tape recording until dedicated tape frames land.
+
+**TCP options and canonical default.**
+
+```hirsel core
+pub type TcpKeepalive: codec + key { idle_s: u32, interval_s: u32, count: u32 }
+pub type TimestampDomain: codec + key = Software | Hardware
+pub type StampQuality: codec + key = Exact | Coalesced | Unavailable
+pub type TimestampMask: codec + key { rx: bool, tx_sched: bool, tx_sw: bool, tx_hw: bool, tx_ack: bool }
+pub type TimestampConfig: codec + key { domain: TimestampDomain, mask: TimestampMask }
+pub type Stamps { clock: Clock, domain: TimestampDomain, mask: TimestampMask }
+pub type TcpOptions {
+    nodelay: bool,
+    quick_ack: bool,
+    keepalive: Option[TcpKeepalive],
+    user_timeout_ms: u32,
+    notsent_lowat: u32,
+    recv_bytes: u32,
+    send_bytes: u32,
+    busy_poll_us: u32,
+    stamps: Option[Stamps]
+}
+pub type TcpOptionUpdate: codec + key = Nodelay(bool) | QuickAck | Keepalive(Option[TcpKeepalive]) | UserTimeoutMs(u32) | NotsentLowat(u32)
+pub type TcpEffectiveOptions: codec + key {
+    nodelay: bool,
+    quick_ack_supported: bool,
+    keepalive: Option[TcpKeepalive],
+    user_timeout_ms: u32,
+    notsent_lowat: u32,
+    recv_bytes_requested: u32,
+    recv_bytes_actual: u32,
+    send_bytes_requested: u32,
+    send_bytes_actual: u32,
+    busy_poll_us: u32,
+    stamps: Option[TimestampConfig]
+}
+```
+
+`net.tcp_defaults()` returns `TcpOptions` with `nodelay: true`, `quick_ack: false`,
+`keepalive: None`, `user_timeout_ms: 0`, `notsent_lowat: 0`, `recv_bytes: 0`,
+`send_bytes: 0`, `busy_poll_us: 0`, and `stamps: None`. Servers that want low-latency
+write pacing (such as Runner HTTP/TLS fronts) explicitly pass `notsent_lowat: 16384` in
+`host.listen_with` rather than relying on a hidden handshake side effect.
+
+- **Semantic vs. timing options.** `keepalive`, `user_timeout_ms`, `notsent_lowat`,
+  `recv_bytes`, `send_bytes`, and `stamps` are **semantic** (they affect observable errors,
+  readiness backpressure, or delivered data) and are simulated directly on virtual time in
+  `std.sim.net` and `WorldSimNet`. `nodelay`, `quick_ack`, and `busy_poll_us` are **timing**
+  options; they are validated against allowances, `SocketCeiling`, and OS support on every
+  provider identically.
+- **Creation-only vs. live updates.** Buffer sizes (`recv_bytes`, `send_bytes`),
+  `busy_poll_us`, and `stamps` are creation-only (so RFC 7323 window scaling, kernel-byte
+  allowances, and `OPT_ID` byte cursors stay consistent from SYN/SYN-ACK). `host.tcp_set_option`
+  applies single-field atomic live updates (`Nodelay`, `QuickAck`, `Keepalive`,
+  `UserTimeoutMs`, `NotsentLowat`) on an already-connected plain TCP socket, and
+  `host.tcp_quick_ack` re-arms one-shot `TCP_QUICKACK` on a split `ReadHalf` without
+  rejoining. `net.tcp_options(s)` returns exact `getsockopt` readback in `TcpEffectiveOptions`.
+
+**Canonical refusal matrix (validate before issue; refuse, never clamp).**
+
+| Failure cause | Exact `NetError` | Side effects |
+|---|---|---|
+| Invalid scalar option (`> i32::MAX`, zero keepalive field, empty `TimestampMask`, `tx_hw` with `Software`, `tx_ack` on UDP, `recv_stamped` on unstamped socket) | `Other(22)` (`EINVAL`) | Checked before issue; zero descriptor created, zero allowance reserved. |
+| Disallowed by narrowed `Net` grant (`Rule::SocketCeiling`) | `Denied` | Checked before issue; counted as capability denial; zero host effect. |
+| Active tape recording on any non-default P3 option, live update, readback, stamped I/O, or `net.info` (`G-134`) | `Other(net.RECORDING_UNSUPPORTED)` | Checked before issue; zero descriptor created, zero host I/O; tape format stays untouched. |
+| Exceeds `host.tcp.kernel_bytes` / `host.udp.kernel_bytes`, `host.net.busy_poll_us` (default `0`), `host.net.hw_timestamps` (default `false`), kernel ceiling clamp (`SO_RCVBUF`/`SO_SNDBUF` readback `< 2 × req` on Linux or `< req` on Darwin, `SO_BUSY_POLL` short readback or `EPERM`), or FD exhaustion | `Exhausted` | Descriptor closed and any partial reservation refunded atomically before returning. |
+| Unsupported on host OS/kernel/NIC or socket kind (`quick_ack`, `user_timeout_ms`, `busy_poll_us`, TCP `stamps` on Darwin; `Hardware` PHC absent; `net.info` on Unix stream / Exec pipe; TLS on a stamped socket) | `Other(net.OPTION_UNSUPPORTED)` | Descriptor closed (for open ops) or socket left unchanged (for live ops). |
+
+**Host allowances and lifecycle.**
+
+- [`host.tcp.kernel_bytes`](../operator-settings.md#host-tcp-kernel-bytes) (default 128 MiB)
+  and [`host.udp.kernel_bytes`](../operator-settings.md#host-udp-kernel-bytes) (default 64 MiB)
+  bound process-wide nominal kernel buffer reservations. Default buffers (`0`) reserve the
+  host default observed at first native open; nonzero sizes reserve the requested nominal
+  bytes before `connect()`/`bind()`/`listen()`. `SO_RCVBUF` and `SO_SNDBUF` are read back via
+  `getsockopt` and refused with `Exhausted` if clamped below `2 × requested` on Linux or
+  `requested` on Darwin.
+- [`host.net.busy_poll_us`](../operator-settings.md#host-net-busy-poll-us) defaults to `0`
+  (accepts `0..=50_000`; values above `50_000` refuse startup). Any request with
+  `busy_poll_us > host.net.busy_poll_us` returns `Exhausted`.
+- [`host.net.hw_timestamps`](../operator-settings.md#host-net-hw-timestamps) defaults to
+  `false`. When `false`, any `TimestampDomain::Hardware` request returns `Exhausted`.
+- **Listener inheritance and crossing.** A `Listener` stores its `TcpOptions` (and any
+  `Stamps` clock binding) and applies them to every accepted socket, taking a separate
+  `TcpKernelCharge` per accepted connection. Inherited `LISTEN_FDS` ([NET-6](#net-6-network-rules))
+  verifies existing buffer readback satisfies any nonzero requested sizes before adopting the
+  descriptor. Crossing a plain `Socket` or `Listener` between units transfers its options,
+  timestamp binding, and `TcpKernelCharge` in O(1); the charge is refunded once when the final
+  owner closes the socket.
+
+**Explicit keep-outs.** `SO_REUSEPORT` is excluded from both `TcpOptions` and `UdpOptions`
+because it breaks endpoint exclusivity across same-UID processes; Hirsel achieves multi-core
+scaling via cross-unit `Listener`/`Socket` transfer (`CrossedSocket`) and zero-downtime
+restarts via launcher-brokered `LISTEN_FDS` ([NET-6](#net-6-network-rules)). `TCP_CORK` is
+excluded because it introduces hidden 200 ms cross-call kernel stall state; callers use
+vectored `host.send_pair(prefix, tail)` and explicit `nodelay: false`.
+
+**`Clock`-gated RX/TX kernel timestamps.**
+
+```hirsel core
+pub type RxStamp: codec + key { domain: TimestampDomain, quality: StampQuality, ns: u64 }
+pub type TxStage: codec + key = Sched | Software | Hardware | Ack
+pub type TxStamp: codec + key { key: u64, seq: u32, stage: TxStage, domain: TimestampDomain, ns: u64 }
+```
+
+Constructing `Stamps` requires presenting a `Clock` capability, so a component without `Clock`
+cannot manufacture wall or hardware time out of `Net`. Domains are never silently mixed or
+downgraded:
+
+- `TimestampDomain::Software` reads Linux `scm_timestamping.ts[0]` (`CLOCK_REALTIME` Unix
+  nanoseconds; subject to wall-clock steps, not monotonic).
+- `TimestampDomain::Hardware` reads Linux `scm_timestamping.ts[2]` (raw NIC PHC nanoseconds,
+  an independent clock domain not comparable to `host.mono_ns` or `host.wall_ms` without
+  external calibration). If `ts[2]` is zero (for example on loopback), RX reports
+  `RxStamp { domain: Hardware, quality: Unavailable, ns: 0 }` rather than falling back to
+  `ts[0]`. Even on a `Hardware`-configured socket, kernel `TX_SCHED` and `TX_ACK` completions
+  carry `domain: Software`.
+- **Linux mechanics.** Creation sets `SOF_TIMESTAMPING_OPT_TSONLY | SOF_TIMESTAMPING_OPT_ID`
+  plus RX flags on the socket, and `host.shared_send_stamped` passes per-send TX flags via
+  `SO_TIMESTAMPING` `cmsg` so unstamped sends never pollute `MSG_ERRQUEUE`. When `EPOLLERR` /
+  `POLLERR` fires on a TX-stamped socket, the poller drains `MSG_ERRQUEUE` up to
+  [`host.net.tx_stamp_batch`](../operator-settings.md#host-net-tx-stamp-batch) (default 64)
+  entries per turn into the `SharedReceive` ring capped at
+  [`host.net.tx_stamp_queue`](../operator-settings.md#host-net-tx-stamp-queue) (default 256,
+  overflow drops newest and increments `host.shared_tx_stamps_dropped`), and checks
+  `SO_ERROR` only after draining so healthy errqueue traffic never triggers a spurious socket
+  reset. On Darwin, TCP timestamps return `Other(net.OPTION_UNSUPPORTED)` honestly.
+- **TLS interaction.** `tls.connect` and `tls.accept*` refuse any `Socket` opened with
+  `stamps: Some(_)` with `Other(net.OPTION_UNSUPPORTED)` ([TLS-1](tls.md#tls-1-client-handshake),
+  [TLS-9](tls.md#tls-9-server-handshake)).
+
+**Portable TCP transport metrics (`net.info`).**
+
+```hirsel core
+pub type TcpState: codec + key = Established | SynSent | SynRecv | FinWait1 | FinWait2 | TimeWait | Close | CloseWait | LastAck | Listen | Closing | Unknown
+pub type TcpInfo: codec + key {
+    state: TcpState,
+    rtt_us: u32,
+    rttvar_us: u32,
+    min_rtt_us: Option[u32],
+    snd_mss: u32,
+    snd_cwnd_bytes: u32,
+    snd_ssthresh_bytes: u32,
+    retransmits: u64,
+    reordering: Option[u32],
+    lost_packets: Option[u32],
+    unacked_packets: Option[u32],
+    bytes_acked: Option[u64],
+    bytes_sent: Option[u64],
+    bytes_received: Option[u64],
+    pacing_rate_bps: Option[u64],
+    delivery_rate_bps: Option[u64],
+    delivery_rate_app_limited: Option[bool]
+}
+```
+
+`net.info(s)`, `net.read_info(r)`, `net.write_info(w)`, and `host.shared_info(sr, key)`
+query `TCP_INFO` on Linux (guarding every optional field against `getsockopt` `optlen` and
+normalizing `tcpi_snd_cwnd` / `tcpi_snd_ssthresh` from segments to bytes) and
+`TCP_CONNECTION_INFO` (`0x106`) on Darwin (normalizing `tcpi_srtt`/`tcpi_rttvar` from ms to
+µs and returning `None` for Linux-only fields without fabricating zeroes). `net.info` works on
+both plain TCP sockets and TLS halves (querying the underlying TCP descriptor without touching
+TLS state), refuses Unix stream sockets and Exec pipes with `Other(net.OPTION_UNSUPPORTED)`,
+requires no `Clock` capability (only relative durations and counters), and fails closed under
+`--record` with `Other(net.RECORDING_UNSUPPORTED)` (`G-134`).
+
+**`G-134` tape fail-closed gate.** Plain `host.connect`, `host.listen`, and
+`connect_with`/`listen_with` with `opts == net.tcp_defaults()` continue to record and replay
+identically. Every non-default `TcpOptions` open, `tcp_set_option`, `tcp_quick_ack`,
+`net.tcp_options`, `recv_stamped`, `shared_take_stamped`, `shared_send_stamped`,
+`shared_tx_stamp`, `net.info`, `net.read_info`, `net.write_info`, and `host.shared_info`
+checks active recording before issue and returns `Error(Other(net.RECORDING_UNSUPPORTED))`
+without creating a descriptor, charging an allowance, or mutating the tape.
 
 ### NET-7: Owned connections
 
@@ -169,13 +370,19 @@ or an attacker sent.
 ### NET-6: Network rules
 
 ```hirsel core
-pub type Rule = Rule(dir: NetDirection, prefix: Ip, bits: u8, ports: (u16, u16), reach: Reach) | Tls(names: String, ports: (u16, u16), trust: TlsPin) | Resolve(names: String) | Unix(dir: UnixDirection, root: String, path: String) | TlsClient(names: String, ports: (u16, u16), roots: Bytes)
+pub type Rule = Rule(dir: NetDirection, prefix: Ip, bits: u8, ports: (u16, u16), reach: Reach) | Tls(names: String, ports: (u16, u16), trust: TlsPin) | Resolve(names: String) | Unix(dir: UnixDirection, root: String, path: String) | TlsClient(names: String, ports: (u16, u16), roots: Bytes) | SocketCeiling(max_recv_bytes: u32, max_send_bytes: u32, max_busy_poll_us: u32, allow_tcp_tuning: bool, allow_sw_stamps: bool, allow_hw_stamps: bool)
 ```
 
 `net.narrow(n: Net, rules: List[Rule]) -> Result[Net, RuleError]` limits `n` to the
 union of `rules`: each parent rule is kept as its intersection with every listed rule of
 its kind, and empty intersections are dropped. A kind the list lacks is dropped, so a
-narrow only removes authority; narrowing by one rule is a list of one. Address rules have `dir: NetDirection`,
+narrow only removes authority; narrowing by one rule is a list of one. `SocketCeiling`
+bounds socket options monotonically ([CAP-7](capabilities.md#cap-7-monotonic-narrowing)): a
+`Net` grant with no `SocketCeiling` permits all valid `TcpOptions`/`UdpOptions` up to host
+allowances; listing one or more `SocketCeiling` entries installs their pointwise minimum on
+`u32` fields and logical AND on `bool` fields; omitting `SocketCeiling` when `n` already
+carries a ceiling retains `n`'s existing ceiling so narrowing never widens authority. Requests
+exceeding the active ceiling return `Denied` before issue. Address rules have `dir: NetDirection`,
 `prefix: Ip`, `bits: u8`, `ports: (u16, u16)`, where
 `NetDirection = Connect | Listen`. A `Tls` rule has name patterns, ports and a pinned trust
 instead ([TLS-3](tls.md#tls-3-authority)), and a `Resolve` rule has name patterns alone
@@ -1769,9 +1976,14 @@ pub fn shared_receive(tx: Sender[u64], note: u64) -> Result[SharedReceive, NetEr
 pub fn shared_add(mut s: SharedReceive, take r: ReadHalf, key: u64) -> Result[(), NetError]
 pub fn shared_remove(mut s: SharedReceive, key: u64) -> Result[(), NetError]
 pub fn shared_take(mut s: SharedReceive, mut buf: Bytes) -> Result[(u64, u64), NetError]
+pub fn shared_take_stamped(mut s: SharedReceive, mut buf: Bytes) -> Result[(u64, u64, Option[RxStamp]), NetError]
 pub fn shared_add_writer(mut s: SharedReceive, take w: WriteHalf, key: u64) -> Result[(), NetError]
 pub fn shared_remove_writer(mut s: SharedReceive, key: u64) -> Result[(), NetError]
 pub fn shared_send(mut s: SharedReceive, key: u64, prefix: Bytes, tail: Bytes) -> Result[u64, NetError]
+pub fn shared_send_stamped(mut s: SharedReceive, key: u64, prefix: Bytes, tail: Bytes) -> Result[(u64, u32), NetError]
+pub fn shared_tx_stamp(mut s: SharedReceive) -> Result[TxStamp, NetError]
+pub fn shared_tx_stamps_dropped(s: SharedReceive) -> u64 noalloc
+pub fn shared_info(s: SharedReceive, key: u64) -> Result[TcpInfo, NetError] waits noalloc
 pub fn shared_commit(mut s: SharedReceive, key: u64, prefix: Bytes, tail: Bytes) -> Result[(), NetError]
 pub fn shared_writable(mut s: SharedReceive) -> Result[(u64, u64), NetError]
 pub fn shared_watch[T: cross](mut s: SharedReceive, i: Inbox[T], key: u64) -> Result[(), NetError]
@@ -1846,7 +2058,23 @@ A half is owed at most one wake however many attempts blocked, and none after it
 removal. With no wake due the result is `Error(TimedOut)`.
 
 `shared_remove_writer` forgets the name and closes the write half, as dropping it would:
-an owed wake is discarded, and a half later lent under the same name starts with none.
+an owed wake and any uncollected `TxStamp` entries matching `key` are discarded, so a half
+later lent under the same name starts clean.
+
+**Stamped shared receive and TX completions.** `shared_take_stamped` works on mixed sets:
+unstamped members and EOF (`n == 0`) return `None`, while RX-stamped members return
+`Some(RxStamp)` (readiness mode is used on io_uring for RX-stamped members so `recvmsg`
+ancillary data is captured identically to epoll). `shared_send_stamped` performs a
+nonblocking stamped send on a lent plain TCP write half opened with at least one `tx_*`
+flag (refusing unstamped writers with `Other(22)` and TLS streams with
+`Other(net.OPTION_UNSUPPORTED)`), returning `Ok((committed_bytes, seq_tskey))` where
+`seq_tskey` is the `u32` stream byte offset of the last committed byte. `shared_tx_stamp`
+drains the next queued `TxStamp` in errqueue arrival order or returns `Error(TimedOut)` when
+empty, participating in the same `note` publication cycle as `shared_take` and
+`shared_writable`. `shared_tx_stamps_dropped` reports completions dropped due to the bounded
+[`host.net.tx_stamp_queue`](../operator-settings.md#host-net-tx-stamp-queue) cap. A lent
+TX-stamped writer counts as an outside wait while registered and open. `shared_info(s, key)`
+queries `TcpInfo` for a read member or lent writer by `key` (`Other(ENOENT)` if absent).
 
 **A provided Net's sockets.** A served socket has no readiness of its own: its server
 answers calls ([core](core.md#provide)). The shared receive issues those calls with no

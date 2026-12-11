@@ -615,6 +615,11 @@ pub(super) fn spawn_child(
                 &launch.args,
             );
             std::fs::create_dir_all(scratch)?;
+            super::net_allowances::apply_child_network_settings(
+                &mut command,
+                scratch,
+                launch.net_allowances.as_ref(),
+            )?;
             command
                 .env("HIRSEL_CONTROL_FD", "4")
                 .env("HIRSEL_SCRATCH", scratch)
@@ -984,6 +989,8 @@ fn spawn_packed_inspection(
         }
     }
 }
+
+pub(crate) use super::net_allowances::write_child_network_settings;
 
 #[cfg(test)]
 #[path = "spawn_laws.rs"]
