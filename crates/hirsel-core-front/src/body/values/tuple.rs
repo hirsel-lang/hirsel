@@ -23,6 +23,7 @@ impl Cx<'_, '_, '_> {
             let place = if can_place_fields
                 && self.live()
                 && let Some(ty) = expected
+                && !self.is_view(ty)
                 && let Ok(Rep::Place(field_ty)) = self.rep(ty)
                 && let Some(want) = want
                 && matches!(self.t.kind(want.ty), TyKind::Tuple(xs) if xs.len() == fields.len())

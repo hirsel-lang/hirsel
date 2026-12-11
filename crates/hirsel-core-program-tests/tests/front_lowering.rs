@@ -31,6 +31,33 @@ fn lazy_failure_expressions() {
 }
 
 #[test]
+fn tuple_of_view_call_results_lowers_checked() {
+    let (program, names) = SourceProgram::lower(
+        r#"
+fn part(input: Bytes, lo: u64, hi: u64) -> View[Bytes] in input noalloc {
+    list.slice(input, lo, hi)
+}
+
+fn headers(input: Bytes, found: bool) -> Option[(View[Bytes], View[Bytes])] in input noalloc {
+    if !found {
+        return None
+    }
+    Some((part(input, 0, 1), part(input, 1, 3)))
+}
+
+fn observed() -> u64 {
+    let input: Bytes = b"abc"
+    let (name, value) = option.unwrap(headers(input, true))
+    if name[0] == 97u8 && value[0] == 98u8 && value[1] == 99u8 { 1 } else { 0 }
+}
+"#,
+        None,
+    );
+    let report = hirsel_core_eval::run(&program, names["observed"], &[], 1_000_000);
+    assert_eq!(report.outcome, hirsel_core_eval::Outcome::Returned(vec![1]));
+}
+
+#[test]
 fn every_front_run_case_lowers_checked() {
     let repo = hirsel_core_program_tests::repo();
     let paths = front_run_paths();
