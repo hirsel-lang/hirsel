@@ -22,9 +22,9 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             return Some(None);
         }
         match name {
-            // list_with_capacity writes the payload's three carrier words by
-            // byte offset. Slots' sole raw field has exactly those same words.
-            "slots_new" => Some(self.slots_new(item, vals[0]?, result, n)),
+            // Slots wraps an owned List. With zero-sized elements its carrier
+            // has no storage, and the kernels still use the input's length.
+            "slots_new" => Some(self.list_with_capacity(item, vals[0]?, result, n)),
             "slots_list_view" => {
                 let (at, _) = self.slots_at(item, vals[0]?, vals[1]?, n)?;
                 Some(self.read_carried(at, item, n))
@@ -119,100 +119,6 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         self.jump(done, &[], n);
         self.start(done);
         Some(())
-    }
-
-    fn slots_new(
-        &mut self,
-        item: TyId,
-        count: ValueId,
-        result: TyId,
-        n: NodeId,
-    ) -> Option<ValueId> {
-        let list_id = match self.rep(result) {
-            Ok(Rep::Place(id)) => id,
-            Err(what) => {
-                self.gap(n, what);
-                return None;
-            }
-            _ => return None,
-        };
-        let carrier = self.list_carrier(item, n)?;
-        let zero = self.konst(Ty::Scalar(Scalar::U64), 0, n)?;
-        let emit_zst_slots = |cx: &mut Self, to: AddressId| -> Option<()> {
-            // List uses MAX capacity for ZSTs. Form a Slice(0..count) from an Empty ZST
-            // carrier so cap == count without any heap allocation or raw cap store, then
-            // reset len to 0.
-            let tmp = cx.new_slot(PlaceTy::Declared(carrier), n);
-            cx.inst(
-                Inst::Carrier {
-                    to: tmp,
-                    kind: hirsel_core_ir::CarrierKind::Empty,
-                },
-                n,
-            );
-            let tmp_ptr = cx.pointer(tmp, n);
-            let tmp_cap = cx.carrier_word(tmp_ptr, carrier, SeqWord::Cap, n);
-            let fits = cx.list_compare(CompareOp::Le, count, tmp_cap, n);
-            cx.require_invariant(fits, n);
-            cx.set_carrier_word(tmp_ptr, carrier, SeqWord::Len, count, n);
-            cx.inst(
-                Inst::Carrier {
-                    to,
-                    kind: hirsel_core_ir::CarrierKind::Slice {
-                        from: tmp,
-                        lo: zero,
-                        hi: count,
-                    },
-                },
-                n,
-            );
-            let out_ptr = cx.pointer(to, n);
-            cx.sequence_word(out_ptr, 8, Ty::Scalar(Scalar::U64), zero, n);
-            Some(())
-        };
-        match self.list_storage(item, n)? {
-            lists::ListStorage::Stored => self.list_with_capacity(item, count, result, n),
-            lists::ListStorage::Empty => {
-                let to = self.result_slot(PlaceTy::Declared(list_id), n);
-                emit_zst_slots(self, to)?;
-                let value = self.pointer(to, n);
-                self.temp(result, Some(value));
-                Some(value)
-            }
-            lists::ListStorage::Dynamic(is_zst) => {
-                let to = self.result_slot(PlaceTy::Declared(list_id), n);
-                let zst_blk = self.new_block(&[]);
-                let stored_blk = self.new_block(&[]);
-                let done = self.new_block(&[]);
-                self.list_branch(is_zst, zst_blk, stored_blk, n);
-                self.start(zst_blk);
-                emit_zst_slots(self, to)?;
-                self.jump(done, &[], n);
-                self.start(stored_blk);
-                let built = self.list_with_capacity(item, count, result, n)?;
-                self.consume(Some(built), n);
-                let src = self.address(
-                    AddressBase::Value(built),
-                    &[],
-                    PlaceTy::Declared(list_id),
-                    n,
-                );
-                self.inst(
-                    Inst::Copy {
-                        to,
-                        from: src,
-                        len: hirsel_core_ir::CopyLen::Whole,
-                        transfer: Transfer::Move,
-                    },
-                    n,
-                );
-                self.jump(done, &[], n);
-                self.start(done);
-                let value = self.pointer(to, n);
-                self.temp(result, Some(value));
-                Some(value)
-            }
-        }
     }
 
     fn slots_at(
