@@ -37,3 +37,55 @@ fn export_widening_link_flags_are_refused() {
         "a split --export was admitted"
     );
 }
+
+#[test]
+fn compute_profile_admits_and_bounds_wire_bytes() {
+    use super::ComputeProfile;
+    let default = ComputeProfile {
+        memory_pages: 128,
+        stack_bytes: 1_048_576,
+        cleanup_bytes: 16_384,
+    };
+    default.admit(None).expect("word boundary");
+    default
+        .admit(Some(crate::DEFAULT_WIRE_BYTES))
+        .expect("default 1 MiB wire_bytes fits in 128 pages");
+    default
+        .admit(Some(4 * 1024 * 1024))
+        .expect("4 MiB wire_bytes fits in 128 pages");
+
+    let large = ComputeProfile {
+        memory_pages: 32768,
+        stack_bytes: 1_048_576,
+        cleanup_bytes: 16_384,
+    };
+    large
+        .admit(Some(crate::MAX_WIRE_BYTES))
+        .expect("1 GiB wire_bytes fits in 32768 pages");
+
+    for bad in [0, crate::MAX_WIRE_BYTES + 1, u32::MAX] {
+        let error = large
+            .admit(Some(bad))
+            .expect_err(&format!("wire_bytes {bad} must be refused"))
+            .to_string();
+        assert!(
+            error.starts_with("compute.wire_bytes:"),
+            "expected compute.wire_bytes diagnostic for {bad}, got: {error}"
+        );
+    }
+
+    let tight = ComputeProfile {
+        memory_pages: 64,
+        stack_bytes: 1_048_576,
+        cleanup_bytes: 16_384,
+    };
+    let error = tight
+        .admit(Some(4 * 1024 * 1024))
+        .expect_err("4 MiB wire_bytes cannot fit in 64 pages")
+        .to_string();
+    assert!(
+        error.starts_with("compute.memory_pages: 64 pages")
+            && error.contains("compute.wire_bytes 4194304"),
+        "unexpected memory overflow diagnostic: {error}"
+    );
+}

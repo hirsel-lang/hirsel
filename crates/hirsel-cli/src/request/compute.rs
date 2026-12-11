@@ -151,7 +151,7 @@ fn build_selected(
         );
     }
     let state = declared_state(state, workspace.as_ref())?;
-    let (mut request, package, profile, pending_lock) =
+    let (mut request, package, profile, wire_bytes, pending_lock) =
         prepare(dir, workspace, libraries, store, packages, mode, source)?;
     request.capture_sources()?;
     let resolved = roots
@@ -174,7 +174,7 @@ fn build_selected(
             &kit,
             profile,
             goal,
-            WIRE_BYTES,
+            wire_bytes,
             &mut meter,
         )?;
         let level = 9;
@@ -206,6 +206,7 @@ fn build_selected(
         &kit,
         profile,
         goal,
+        wire_bytes,
         &mut meter,
     )?;
     if let ComputeOutput::Sdk { package } = output_kind {
@@ -286,6 +287,7 @@ fn prepare(
         CheckRequest,
         hirsel_core_ids::PackageId,
         ComputeProfile,
+        u32,
         PendingLock,
     ),
     Error,
@@ -325,6 +327,7 @@ fn prepare(
         stack_bytes: declared.stack_bytes,
         cleanup_bytes: declared.cleanup_bytes,
     };
+    let wire_bytes = declared.wire_bytes;
     let store = store.map_or_else(hirsel_config_schema::user_config::compiler_store, Ok)?;
     let mut request = CheckRequest::from_app(app, libraries.as_deref(), &store)?;
     if !request
@@ -339,9 +342,10 @@ fn prepare(
         });
     }
     request.entry = None;
-    Ok((request, package, profile, pending_lock))
+    Ok((request, package, profile, wire_bytes, pending_lock))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_wasm(
     driver: &mut Driver,
     request: CheckRequest,
@@ -351,15 +355,13 @@ fn build_wasm(
     kit: &ComputeKit,
     profile: ComputeProfile,
     goal: hirsel_core_ids::CodegenProfile,
+    wire_bytes: u32,
     meter: &mut Meter,
 ) -> Result<(hirsel_core_driver::compute::ComputeDescriptor, Vec<u8>), Error> {
     Ok(driver.compile_compute_abi(
-        request, package, roots, state, kit, profile, goal, WIRE_BYTES, meter,
+        request, package, roots, state, kit, profile, goal, wire_bytes, meter,
     )?)
 }
-
-/// The compute ABI's limit on one encoded input.
-const WIRE_BYTES: u32 = 1024 * 1024;
 
 #[path = "compute_parity.rs"]
 mod parity;

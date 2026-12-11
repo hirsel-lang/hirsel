@@ -1,4 +1,4 @@
-use super::{Error, WIRE_BYTES, Workspace, build_wasm, installed, kit, prepare};
+use super::{Error, Workspace, build_wasm, installed, kit, prepare};
 use hirsel_cli_args::{ComputeParityOption, Request};
 use hirsel_core_contained::{
     compute_run::{Guest, HELD, Outcome as WasmOutcome, RETIRED},
@@ -54,8 +54,9 @@ struct Case {
 
 impl Case {
     fn new(export: DefPath, input: &str) -> Result<Self, Error> {
-        if input.len() > 2 * WIRE_BYTES as usize {
-            return Err(format!("{export}: input exceeds the {WIRE_BYTES}-byte wire limit").into());
+        let ceiling = hirsel_config_schema::COMPUTE_WIRE_BYTES_MAX;
+        if input.len() > 2 * ceiling as usize {
+            return Err(format!("{export}: input exceeds the {ceiling}-byte wire limit").into());
         }
         let input =
             hex::decode(input).ok_or_else(|| format!("{export}: input must be hex bytes"))?;
@@ -190,8 +191,17 @@ pub(in super::super) fn parity(
     let installed = installed()?;
     let workspace = Workspace::discover(dir)?;
     let state = super::declared_state(state, workspace.as_ref())?;
-    let (mut request, package, profile, pending_lock) =
+    let (mut request, package, profile, wire_bytes, pending_lock) =
         prepare(dir, workspace, None, None, None, Mode::UPDATE, false)?;
+    for case in traces.iter().flat_map(Trace::cases) {
+        if case.input.len() > wire_bytes as usize {
+            return Err(format!(
+                "{}: input exceeds the {wire_bytes}-byte wire limit",
+                case.export
+            )
+            .into());
+        }
+    }
     request.capture_sources()?;
     let state = super::resolve_state(state, &request)?;
     if let Some((lock, workspace)) = pending_lock {
@@ -222,6 +232,7 @@ pub(in super::super) fn parity(
         &kit(&installed)?,
         profile,
         hirsel_core_ids::CodegenProfile::Speed,
+        wire_bytes,
         &mut meter,
     )?;
     let (native, sources) = driver.compile_compute_native(
@@ -260,7 +271,7 @@ pub(in super::super) fn parity(
             };
             return Err(format!("{}: {refusal}", trace.label(number, at)).into());
         }
-        let host = native_trace(&native.executable, &frames, &sites)
+        let host = native_trace(&native.executable, &frames, wire_bytes, &sites)
             .map_err(|error| format!("{} native: {error}", trace.label(number, 0)))?;
         // A frame that diverges under both keys is reported once.
         let mut reported = BTreeSet::new();
@@ -569,10 +580,11 @@ fn parse_native_stderr_cause(line: &str) -> Option<Cause> {
 fn native_trace(
     executable: &Path,
     frames: &[Frame<'_>],
+    wire_bytes: u32,
     sites: &SiteResolver<'_>,
 ) -> Result<Vec<Outcome>, Error> {
     let mut input = tempfile::tempfile()?;
-    for value in [u64::from(WIRE_BYTES), BYTES, STEPS] {
+    for value in [u64::from(wire_bytes), BYTES, STEPS] {
         input.write_all(&value.to_le_bytes())?;
     }
     for &((id, _), bytes) in frames {

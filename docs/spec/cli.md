@@ -806,7 +806,8 @@ numbers after it start at one.
 
 Each pair, open and frame gets the same SEM-10 argument frame, 32 MiB of logical byte credit
 and 20 million steps. On both targets the credit of a frame covers the state
-its machine holds. The command accepts at most 1 MiB per frame. It reports
+its machine holds. The command accepts at most `compute.wire_bytes` per frame
+(1 MiB by default). It reports
 the first differing byte or the differing outcome for each pair and each
 trace frame on stderr.
 Input numbers start at one and byte offsets start at zero. It exits 0 when

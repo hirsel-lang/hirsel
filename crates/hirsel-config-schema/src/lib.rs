@@ -8,6 +8,7 @@ pub mod runner_profile;
 mod vector;
 pub use vector::{compose as vector_package, compose_static as vector_static_package};
 
+pub use hirsel_core_layout::{COMPUTE_WIRE_BYTES_DEFAULT, COMPUTE_WIRE_BYTES_MAX};
 pub use hirsel_data::{Descriptor, Document, Edit, Limits, PathPart, quote};
 use serde_json::Value;
 #[cfg(test)]

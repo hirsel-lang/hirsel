@@ -710,3 +710,58 @@ fn deploy_assets_schema_and_lowering() {
     );
     assert!(pkg_v1::Stack::read(conflict_stack.as_bytes(), limits).is_err());
 }
+
+#[test]
+fn compute_wire_bytes_defaults_and_bounds() {
+    hirsel_core_eval::validate::install();
+    let limits = Limits::default();
+    let omitted = pkg_v1::Compute::omitted();
+    assert_eq!(omitted.wire_bytes, COMPUTE_WIRE_BYTES_DEFAULT);
+    assert_eq!(omitted.wire_bytes, 1_048_576);
+
+    let read = |compute: &str| {
+        let doc = format!(
+            r#"pkg_v1.Package(name: "local/wire", version: "1.0.0", min_hirsel: "0.4.4", charge: ChargeV1, sources: [], dependencies: []{compute})"#
+        );
+        pkg_v1::Package::read(doc.as_bytes(), limits)
+    };
+
+    assert!(read("").unwrap().compute.is_none());
+    let partial = read(", compute: Some(Compute(memory_pages: 256))")
+        .unwrap()
+        .compute
+        .unwrap();
+    assert_eq!(partial.memory_pages, 256);
+    assert_eq!(partial.wire_bytes, 1_048_576);
+
+    for valid in [1u32, 4_194_304, COMPUTE_WIRE_BYTES_MAX] {
+        let parsed = read(&format!(
+            ", compute: Some(Compute(memory_pages: 256, wire_bytes: {valid}))"
+        ))
+        .unwrap()
+        .compute
+        .unwrap();
+        assert_eq!(parsed.wire_bytes, valid);
+    }
+
+    for invalid in [0u64, u64::from(COMPUTE_WIRE_BYTES_MAX) + 1] {
+        let report = read(&format!(
+            ", compute: Some(Compute(memory_pages: 256, wire_bytes: {invalid}))"
+        ))
+        .unwrap_err();
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|issue| issue.message.contains("compute.wire_bytes")),
+            "expected compute.wire_bytes refusal for {invalid}, got {report:?}"
+        );
+    }
+
+    for overflow in ["4294967296", "-1"] {
+        assert!(
+            read(&format!(", compute: Some(Compute(wire_bytes: {overflow}))")).is_err(),
+            "expected parse refusal for wire_bytes {overflow}"
+        );
+    }
+}

@@ -165,7 +165,7 @@ impl Driver {
         profile: ComputeProfile,
         meter: &mut Meter,
     ) -> io::Result<(ComputeDescriptor, hirsel_core_ir::Module)> {
-        profile.admit(0)?;
+        profile.admit(None)?;
         let mut units = Units::default();
         let (descriptor, _) = self.compute_selection(
             request,
@@ -265,7 +265,7 @@ impl Driver {
         symbols: Option<&mut Vec<RetainedSymbol>>,
         meter: &mut Meter,
     ) -> io::Result<(ComputeDescriptor, Vec<u8>)> {
-        profile.admit(input_bytes.unwrap_or(0))?;
+        profile.admit(input_bytes)?;
         let mut request = request;
         let store = request.store.clone();
         let adapters = if input_bytes.is_some() {

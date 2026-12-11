@@ -34,6 +34,15 @@ impl ManifestLaunch {
             .and_then(|p| p.n_place)
             .map(|value| PLACE_BYTES.check(value))
             .transpose()?;
+        if let Some(compute) = &compute
+            && !(1..=hirsel_config_schema::COMPUTE_WIRE_BYTES_MAX).contains(&compute.wire_bytes)
+        {
+            return Err(format!(
+                "compute.wire_bytes: {} is outside 1 through {}",
+                compute.wire_bytes,
+                hirsel_config_schema::COMPUTE_WIRE_BYTES_MAX
+            ));
+        }
         Ok(Self {
             deploy,
             root_limit,

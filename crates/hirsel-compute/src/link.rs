@@ -223,20 +223,32 @@ pub struct ComputeProfile {
 impl ComputeProfile {
     /// Refuse declared extents that cannot fit the declared memory. Each message
     /// starts with the package manifest field to change.
-    pub fn admit(self, wire: u32) -> io::Result<()> {
+    pub fn admit(self, wire: Option<u32>) -> io::Result<()> {
         let pages = self.memory_pages;
         if !(1..=65536).contains(&pages) {
             return Err(io::Error::other(format!(
                 "compute.memory_pages: {pages} is outside 1 through 65536"
             )));
         }
+        let wire = match wire {
+            Some(wire) => {
+                if !(1..=crate::MAX_WIRE_BYTES).contains(&wire) {
+                    return Err(io::Error::other(format!(
+                        "compute.wire_bytes: {wire} is outside 1 through {}",
+                        crate::MAX_WIRE_BYTES
+                    )));
+                }
+                wire
+            }
+            None => 0,
+        };
         let (stack, cleanup) = (self.stack_bytes, self.cleanup_bytes);
         let needed =
             u64::from(C_STACK_BYTES) + u64::from(stack) + u64::from(cleanup) + u64::from(wire);
         let bytes = u64::from(pages) * 65536;
         if needed > bytes {
             return Err(io::Error::other(format!(
-                "compute.memory_pages: {pages} pages hold {bytes} bytes, fewer than the {C_STACK_BYTES}-byte machine stack + compute.stack_bytes {stack} + compute.cleanup_bytes {cleanup} + the {wire}-byte wire buffer need"
+                "compute.memory_pages: {pages} pages hold {bytes} bytes, fewer than the {C_STACK_BYTES}-byte machine stack + compute.stack_bytes {stack} + compute.cleanup_bytes {cleanup} + compute.wire_bytes {wire} need"
             )));
         }
         Ok(())
@@ -401,7 +413,7 @@ pub fn link_module(
     build: &ModuleBuild<'_>,
     tools: &LinkTools,
 ) -> io::Result<ModuleLink> {
-    profile.admit(0)?;
+    profile.admit(None)?;
     let revisions = compute::revisions(module);
     link(
         module,

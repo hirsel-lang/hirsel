@@ -82,6 +82,10 @@ mod tests;
 
 /// Physical bytes available for the first storage of an eligible local list.
 pub const FRAME_LIST_BYTES: u64 = 128;
+/// Default maximum encoded input or result frame for a Wasm32 compute module (1 MiB).
+pub const COMPUTE_WIRE_BYTES_DEFAULT: u32 = 1024 * 1024;
+/// Upper bound on `compute.wire_bytes` for a Wasm32 compute module (1 GiB).
+pub const COMPUTE_WIRE_BYTES_MAX: u32 = 1024 * 1024 * 1024;
 /// A loaned list's frame slot also holds its allocation link and original payer.
 pub const FRAME_LIST_LINK_BYTES: u64 = 24;
 

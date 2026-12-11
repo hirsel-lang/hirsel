@@ -530,8 +530,10 @@ gives each field's default, and an omitted `compute` or an omitted field takes i
 | `memory_pages` | `u32` | Linear memory in 64 KiB pages, from 1 through 65536. The module's memory never grows. It holds the machine stack, the activation stack, the cleanup reserve, the wire buffer, static data and the heap. The heap holds the [state](cli.md#compute-export-roles) of an artifact that names one, so the pages bound the state a machine can hold. |
 | `stack_bytes` | `u32` | Activation stack of the functions that can recurse. A call chain through them that needs more fails with [`Stack`](failure.md#fail-17-stack-exhaustion). Every other activation runs in the engine reserve, which the build proves sufficient. |
 | `cleanup_bytes` | `u32` | Bytes past the activation stack that only cleanup after a failure may use. |
+| `wire_bytes` | `u32` | Maximum encoded input or result frame in bytes, from 1 through 1073741824 (1 MiB by default). Emitted as `wireBytes` in the module descriptor and enforced on both encoded inputs and encoded results. |
 
-Admission refuses a stack smaller than the largest aligned activation frame
+Admission refuses `wire_bytes` outside 1 through 1073741824 with a
+`compute.wire_bytes:` diagnostic. Admission refuses a stack smaller than the largest aligned activation frame
 of a function that can recurse. The `compute.stack_bytes:` diagnostic states the
 minimum. Admission also refuses a profile whose stack, cleanup reserve, wire
 buffer and static data do not fit in `memory_pages`. The diagnostic starts with
