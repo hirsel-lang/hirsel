@@ -817,13 +817,13 @@ fn opt_goal_separates_std_and_preserves_step_limits_and_failures() {
     let library = image.store_root();
     let shipped =
         Store::cas_artifact(&library.join(native_support::std_release::PREBUILT)).unwrap();
-    let finite =
-        hirsel_core_ir::Identity::plain(DefPath::from_full("std@1/float/is_finite").unwrap());
+    let parse_uint =
+        hirsel_core_ir::Identity::plain(DefPath::from_full("std@1/int/parse_uint").unwrap());
     prebuild_std_roots(
         &product,
         &options.target,
         shipped.clone(),
-        vec![finite.clone()],
+        vec![parse_uint.clone()],
     )
     .unwrap();
     let mut keys = Vec::new();
@@ -838,7 +838,7 @@ fn opt_goal_separates_std_and_preserves_step_limits_and_failures() {
             .unwrap();
         assert_eq!(std.lowered, 0);
         assert!(
-            std.roots.contains(&finite),
+            std.roots.contains(&parse_uint),
             "{goal:?} roots: {:?}",
             std.roots
         );
