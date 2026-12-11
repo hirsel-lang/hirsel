@@ -292,9 +292,24 @@ pub fn open_span_changes(
             true,
         ),
     }
+    let hydrated_collections: Option[
+        pages.PageTree,
+    ] = if option.is_some(s.roots.collections.checkpoint) {
+        Some(
+            failure_result_from_rep(manifest.hydrate_page_tree(
+                snapshot_checkpoint_dir(s)?,
+                s.roots.collections,
+            ))?,
+        )
+    } else {
+        None
+    }
     disk_allocation(
         scoped fn() -> Result[SpanRows, Error] {
-            let captured: Snapshot = clone(s)
+            let mut captured: Snapshot = clone(s)
+            if let Some(ready) = view hydrated_collections {
+                captured.roots.collections = pages.share_page_tree(ready)
+            }
             Ok(SpanRows(
                 capture: take captured,
                 app: r.app,
@@ -404,8 +419,16 @@ fn span_part(r: Reader, s: Snapshot, lo: Bytes, hi: Bytes) -> Result[List[Change
         }
         return Ok(take out)
     }
+    let ready_tree = if option.is_some(s.roots.collections.checkpoint) {
+        failure_result_from_rep(manifest.hydrate_page_tree(
+            snapshot_checkpoint_dir(s)?,
+            s.roots.collections,
+        ))?
+    } else {
+        pages.share_page_tree(s.roots.collections)
+    }
     let mut cursor = byte_cursor(
-        s.roots.collections,
+        ready_tree,
         Included(failure_result_from_rep(types.copied(lo))?),
         hi,
     )?
@@ -484,9 +507,6 @@ fn count_span(
         if low == id && list.slice(high, 0, 4) != id {
             return Ok(fields.rows)
         }
-        let ColdPage(child) = edge else {
-            return Ok(0u64)
-        }
         let start = if list.len(low) > 4 {
             list.slice(low, 4, list.len(low))
         } else {
@@ -497,14 +517,28 @@ fn count_span(
         } else {
             None
         }
-        return failure_result_from_rep(manifest.checkpoint_count(
-            snapshot_checkpoint_dir(s)?,
-            backing,
-            child,
-            start,
-            take end,
-            fields.rows,
-        ))
+        return match edge {
+            ColdPage(
+                child,
+            ) => failure_result_from_rep(manifest.checkpoint_count(
+                snapshot_checkpoint_dir(s)?,
+                backing,
+                child,
+                start,
+                take end,
+                fields.rows,
+            )),
+            HotPage(
+                child,
+            ) => failure_result_from_rep(manifest.checkpoint_mixed_count(
+                snapshot_checkpoint_dir(s)?,
+                backing,
+                child,
+                start,
+                take end,
+                fields.rows,
+            )),
+        }
     }
     if let Some(inventory) = view tree.paging {
         let id = failure_result_from_rep(catalog.prefix(collection))?
@@ -669,6 +703,7 @@ pub fn next[K, V](r: Reader, mut rows: Rows[K, V]) -> Result[Option[(K, V)], Err
                 failure_result_from_rep(manifest.checkpoint_cursor(
                     d,
                     tree,
+                    rows.capture.roots.collections.root,
                     leading,
                     rows.raw.low,
                     rows.raw.high,
@@ -1674,6 +1709,28 @@ fn decode_table_row[K, V](
     failure_result_from_rep(read.decode_table_row(decoder, suffix, raw, read_row_value))
 }
 
+fn walk_snapshot_mixed_leaf(
+    page: Arc[page_layout.Page],
+    key: Bytes,
+) -> Result[Option[(View[Arc[page_layout.Page]], u64)], page_layout.PagePtr] in page noalloc {
+    let image = page_layout.image_of(page)
+    if let Some(slot) = page_layout.descend(image, key) {
+        let Some(edge) = page_layout.child_slot(page, slot) else {
+            return Ok(None)
+        }
+        return match edge {
+            HotPage(kid) => walk_snapshot_mixed_leaf(kid, key),
+            ColdPage(ptr) => Error(ptr),
+        }
+    }
+    let (slot, hit) = page_layout.search(image, key)
+    if hit {
+        Ok(Some((view page, slot)))
+    } else {
+        Ok(None)
+    }
+}
+
 fn snapshot_point[R](
     r: Reader,
     s: Snapshot,
@@ -1710,24 +1767,50 @@ fn snapshot_point[R](
                     return decode_row(None)
                 }
             }
+            let inner = list.slice(logical, 4, list.len(logical))
             match edge {
                 ColdPage(child) => {
                     let row = failure_result_from_rep(manifest.checkpoint_collection_child_row(
                         snapshot_checkpoint_dir(s)?,
                         tree,
                         child,
-                        list.slice(logical, 4, list.len(logical)),
+                        inner,
                     ))?
                     return match row {
                         Some(data) => decode_row(Some(view data)),
                         None => decode_row(None),
                     }
                 },
-                HotPage(empty) => {
-                    return decode_row(page_layout.lookup(
-                        empty,
-                        list.slice(logical, 4, list.len(logical)),
-                    ))
+                HotPage(root) => {
+                    return match walk_snapshot_mixed_leaf(root, inner) {
+                        Ok(None) => decode_row(None),
+                        Ok(Some((leaf, slot))) => match page_inline.read_row(leaf, slot) {
+                            Some(ResidentValue(data)) => decode_row(Some(data)),
+                            Some(ExternalValue(body)) => {
+                                let data = failure_result_from_rep(manifest.checkpoint_blob_row(
+                                    snapshot_checkpoint_dir(s)?,
+                                    tree,
+                                    body,
+                                ))?
+                                decode_row(Some(view data))
+                            },
+                            None => decode_row(None),
+                        },
+                        Error(child) => {
+                            let row = failure_result_from_rep(
+                                manifest.checkpoint_collection_child_row(
+                                    snapshot_checkpoint_dir(s)?,
+                                    tree,
+                                    child,
+                                    inner,
+                                ),
+                            )?
+                            match row {
+                                Some(data) => decode_row(Some(view data)),
+                                None => decode_row(None),
+                            }
+                        },
+                    }
                 },
             }
         }

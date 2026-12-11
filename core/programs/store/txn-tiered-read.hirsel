@@ -1,3 +1,25 @@
+fn walk_mixed_checkpoint_leaf(
+    page: Arc[page_layout.Page],
+    key: Bytes,
+) -> Result[Option[(View[Arc[page_layout.Page]], u64)], page_layout.PagePtr] in page noalloc {
+    let image = page_layout.image_of(page)
+    if let Some(slot) = page_layout.descend(image, key) {
+        let Some(edge) = page_layout.child_slot(page, slot) else {
+            return Ok(None)
+        }
+        return match edge {
+            HotPage(kid) => walk_mixed_checkpoint_leaf(kid, key),
+            ColdPage(ptr) => Error(ptr),
+        }
+    }
+    let (slot, hit) = page_layout.search(image, key)
+    if hit {
+        Ok(Some((view page, slot)))
+    } else {
+        Ok(None)
+    }
+}
+
 fn fetch_base[Event: inert + shareable + send](
     tx: TxState[Event],
     key: Bytes,
@@ -16,7 +38,66 @@ fn fetch_base[Event: inert + shareable + send](
         let Some(attempt) = tx.attempt else {
             return Error(Missed)
         }
-        return pager.checkpoint_pinned_row(attempt, tx.pins, checkpoint, CollectionMap, key)
+        if page_layout.count(page_layout.image_of(tree.root)) == 0 {
+            return pager.checkpoint_pinned_row(attempt, tx.pins, checkpoint, CollectionMap, key)
+        }
+        let Some(
+            (edge, descriptor),
+        ) = page_layout.collection_slot(tree.root, list.slice(key, 0, 4)) else {
+            return Ok(None)
+        }
+        let fields = pages.collection_descriptor(descriptor)
+        if fields.kind == CellCollection {
+            if list.len(key) != 4 {
+                return Ok(None)
+            }
+            if let Some(raw) = pages.inline_cell(descriptor) {
+                return Ok(Some(raw))
+            }
+        }
+        if fields.kind == LogCollection {
+            if list.len(key) != 12 {
+                return Ok(None)
+            }
+            let sequence: u64 = list.word_be(key, 4)
+            let window = pager.descriptor_bounds(descriptor)
+            if sequence < window.first || sequence >= window.next {
+                return Ok(None)
+            }
+        }
+        let inner = list.slice(key, 4, list.len(key))
+        return match edge {
+            ColdPage(
+                child,
+            ) => pager.checkpoint_pinned_collection_child(
+                attempt,
+                tx.pins,
+                checkpoint,
+                child,
+                inner,
+            ),
+            HotPage(root) => match walk_mixed_checkpoint_leaf(root, inner) {
+                Ok(None) => Ok(None),
+                Ok(Some((leaf, slot))) => match page_inline.read_row(leaf, slot) {
+                    Some(ResidentValue(data)) => Ok(Some(data)),
+                    Some(ExternalValue(body)) => {
+                        pager.tiered_seek(attempt, SeekCheckpoint(clone(checkpoint), Collection))
+                        let value = pager.tiered_pinned_blob(attempt, tx.pins, body)?
+                        Ok(Some(view value))
+                    },
+                    None => Ok(None),
+                },
+                Error(
+                    ptr,
+                ) => pager.checkpoint_pinned_collection_child(
+                    attempt,
+                    tx.pins,
+                    checkpoint,
+                    ptr,
+                    inner,
+                ),
+            },
+        }
     }
     let Some(
         (edge, descriptor),

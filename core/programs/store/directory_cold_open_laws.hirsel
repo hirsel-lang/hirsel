@@ -706,3 +706,622 @@ fn directory_reopen_bounds_journal_debt(
     }
     close(take db)
 }
+
+fn cold_open_tail_value(key: u64, generation: u64) -> Bytes {
+    let mut value: Bytes = list.with_capacity(384)
+    list.fill(mut value, 384, int.truncate((generation * 37 + 19) % 251))
+    list.set_word_le(mut value, 0, key)
+    list.set_word_le(mut value, 8, generation)
+    take value
+}
+
+fn cold_open_blob_value(key: u64, generation: u64) -> Bytes {
+    let mut value: Bytes = list.with_capacity(1600)
+    list.fill(mut value, 1600, int.truncate((generation * 53 + key % 199 + 11) % 251))
+    list.set_word_le(mut value, 0, key)
+    list.set_word_le(mut value, 8, generation)
+    take value
+}
+
+fn cold_open_tail_bytes(
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+    count: u64,
+) -> Result[(u64, u64), Error] waits {
+    let mut options = csim_publication_options()
+    options.pack_bytes = 262144
+    options.checkpoint_bytes = 8388608
+    options.resident_limit = 33554432
+    let (
+        root,
+        server,
+    ) = sim_disk_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(5530), CSIM_ROOM)
+    let dir = csim_publication_set_up(root, "store")?
+    let mut db = open_funded(tasks, dir, c, r, options)?
+    let rows = cold_open_fixture(mut db, count)?
+    let (_, cp_record) = read_page_manifest_file(dir)?
+    let cp_head = cp_record.branches[0u64].version
+    let cp_first_live = cp_record.first_live
+    // Append a fixed 64-commit non-empty journal tail touching a small hot working set
+    // WITHOUT cutting a new checkpoint.
+    for step in 0u64 .. 64 {
+        let written = run(
+            mut db,
+            None,
+            (copy_env(rows), step),
+            fn(mut tx, env) -> Result[(), Error] {
+                let s = env.1
+                if s < 32 {
+                    put(mut tx, env.0, s, cold_open_tail_value(s, 1))?
+                } else if s < 40 {
+                    let _ = delete(mut tx, env.0, s)?
+                } else {
+                    let k = 20000 + (s - 40)
+                    put(mut tx, env.0, k, cold_open_tail_value(k, 2))?
+                }
+                Ok(())
+            },
+        )?
+        let Committed(done) = written else {
+            fail("non-empty tail fixture refused a commit")
+        }
+        if step == 63 {
+            durable(mut db, done.ticket)?
+        }
+    }
+    let live_head = version(snapshot(db))
+    close(take db)?
+    let (_, record) = read_page_manifest_file(dir)?
+    if record.first_live != cp_first_live || live_head <= cp_head {
+        fail("non-empty tail fixture unexpectedly cut a checkpoint")
+    }
+    let mut pack_bytes = 0u64
+    for seq in 1u64 .. record.next_pack {
+        let path = failure_result_from_rep(manifest.paged_pack_path(seq))?
+        match host.stat(dir, path) {
+            Ok(file) => {
+                pack_bytes += file.size
+            },
+            Error(NotFound) => (),
+            Error(e) => return Error(Io(e)),
+        }
+    }
+    drop(take dir)
+    let image = sim_disk_unmount(take root, take server)
+    let (
+        send,
+        recv,
+    ): (Sender[List[std.sim.fs.IoEvent]], Receiver[List[std.sim.fs.IoEvent]]) = channel.new(1)
+    let (
+        fresh,
+        worker,
+    ) = sim_disk_mount_with(
+        tasks,
+        c,
+        take image,
+        std.sim.world.plan(5531),
+        CSIM_ROOM,
+        Some(IoOrder(take send)),
+    )
+    let directory = host.open_dir(fresh, "store") ?=> Io
+    options.create = false
+    let reopened = open_funded(tasks, directory, c, r, options)?
+    if !has_lazy_checkpoint(reopened) {
+        fail("non-empty tail cold open did not stay lazy")
+    }
+    {
+        let known = manifest.pack_locations(disk_state(reopened).packs)
+        if option.is_none(known.pending)
+            || std.omap.len(known.frames.values) != 0
+            || std.omap.len(known.members.values) != 0 {
+            fail("non-empty tail cold open eagerly built checkpoint ownership maps")
+        }
+    }
+    let rd = reader(reopened)?
+    let snap = snapshot(reopened)
+    if version(snap) != live_head {
+        fail("non-empty tail cold open lost tail head version")
+    }
+    if get(rd, snap, rows, 0)? != Some(cold_open_tail_value(0, 1))
+        || get(rd, snap, rows, 31)? != Some(cold_open_tail_value(31, 1))
+        || get(rd, snap, rows, 35)? != None
+        || get(rd, snap, rows, 20010)? != Some(cold_open_tail_value(20010, 2))
+        || get(rd, snap, rows, count - 1)? != Some(cold_open_value(count - 1)) {
+        fail("non-empty tail cold open returned wrong tail or cold row")
+    }
+    host.sync_dir(fresh) ?=> Io
+    close(take reopened)?
+    drop(take directory)
+    let _ = sim_disk_unmount(take fresh, take worker)
+    let trace = result.unwrap(channel.receive(recv))
+    let mut read_bytes = 0u64
+    for event in trace {
+        match event {
+            FileRead(_, _, bytes_read) => {
+                read_bytes += bytes_read
+            },
+            DirectorySynced(0, _) => return Ok((pack_bytes, read_bytes)),
+            _ => (),
+        }
+    }
+    Error(Missing("non-empty tail cold open read measurement boundary"))
+}
+
+@test
+fn directory_cold_open_non_empty_tail_read_scaling(
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+) -> Result[(), Error] waits {
+    let (small, small_read) = cold_open_tail_bytes(tasks, c, r, 1024)?
+    let (large, large_read) = cold_open_tail_bytes(tasks, c, r, 8192)?
+    let read_ratio: f64 = float.from_int(large_read) / float.from_int(small_read)
+    let size_ratio: f64 = float.from_int(large) / float.from_int(small)
+    if small_read == 0
+        || large_read == 0
+        || large < 4 * small
+        || small_read * 2 > small
+        || large_read * 4 > large
+        || float.lt(0.1 * std.float.ln(size_ratio), std.float.ln(read_ratio)) {
+        fail(
+            "non-empty tail cold open read \(small_read)/\(small) and \(large_read)/\(large) bytes",
+        )
+    }
+    Ok(())
+}
+
+@test
+fn directory_cold_open_non_empty_tail_equivalence_and_mutation(
+    d: Dir,
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+) -> Result[(), Error] waits {
+    let dir = disk_test_directory(d)
+    let mut options = csim_publication_options()
+    options.pack_bytes = 262144
+    options.checkpoint_bytes = 8388608
+    options.resident_limit = 33554432
+    let mut db = open_funded(tasks, dir, c, r, options)?
+    let (rows, meta_cell, events) = {
+        let mut decl = declare(db, Migrate)?
+        let mut t_rows = declare_table_with(
+            mut decl,
+            "rows",
+            std.codec.key_u64(),
+            std.codec.of_bytes(),
+        )?
+        let rows_h = finish(mut decl, take t_rows)?
+        let cell_h = declare_cell(mut decl, "meta_cell", std.codec.of_u64())?
+        let log_h = declare_log(mut decl, "events", std.codec.of_bytes(), Forever)?
+        let _ = seal(mut db, take decl)?
+        (rows_h, cell_h, log_h)
+    }
+    let reserved_tbl = {
+        let mut sys_plan = schema_plan(db)
+        stage_create_table(mut sys_plan, "hirsel.meta", std.codec.key_u64(), std.codec.of_bytes())?
+        let _ = publish_schema_plan(mut db, take sys_plan)?
+        system_table(db, "hirsel.meta", std.codec.key_u64(), std.codec.of_bytes())?
+    }
+    for batch in 0u64 .. 4 {
+        let written = run(
+            mut db,
+            None,
+            (copy_env(rows), copy_env(batch)),
+            fn(mut tx, env) -> Result[(), Error] {
+                for key in env.1 * 64 .. (env.1 + 1) * 64 {
+                    put(mut tx, env.0, key, cold_open_value(key))?
+                }
+                Ok(())
+            },
+        )?
+        let Committed(_) = written else {
+            fail("equivalence fixture rows refused")
+        }
+    }
+    // Seed initial cell, log, reserved table, and blob rows before cutting the indexed checkpoint.
+    let seeded = run(
+        mut db,
+        None,
+        (copy_env(rows), copy_env(meta_cell), copy_env(events), copy_env(reserved_tbl)),
+        fn(mut tx, env) -> Result[(), Error] {
+            put(mut tx, env.0, 500, cold_open_blob_value(500, 1))?
+            put(mut tx, env.0, 501, cold_open_blob_value(501, 1))?
+            cell_set(mut tx, env.1, 42u64)?
+            for i in 0u64 .. 8 {
+                let _ = append(mut tx, env.2, cold_open_tail_value(i, 3))?
+            }
+            put(mut tx, env.3, 1u64, cold_open_tail_value(1, 1))?
+            put(mut tx, env.3, 2u64, cold_open_tail_value(2, 1))?
+            Ok(())
+        },
+    )?
+    let Committed(_) = seeded else {
+        fail("equivalence fixture seed refused")
+    }
+    let _ = checkpoint(mut db)?
+    let (_, cp_record) = read_page_manifest_file(dir)?
+    let cp_first_live = cp_record.first_live
+    // Non-empty journal tail: puts, overwrites (inline + blob), deletes, cell edit,
+    // log append + trim, reserved table edit, keyed stream claim completion, and live branch fork + edits.
+    let tail_main = run(
+        mut db,
+        None,
+        (copy_env(rows), copy_env(meta_cell), copy_env(events), copy_env(reserved_tbl)),
+        fn(mut tx, env) -> Result[(), Error] {
+            put(mut tx, env.0, 2, cold_open_tail_value(2, 9))?
+            put(mut tx, env.0, 500, cold_open_blob_value(500, 9))?
+            put(mut tx, env.0, 600, cold_open_blob_value(600, 4))?
+            let _ = delete(mut tx, env.0, 5)?
+            let _ = delete(mut tx, env.0, 6)?
+            cell_set(mut tx, env.1, 99u64)?
+            let _ = append(mut tx, env.2, cold_open_tail_value(8, 5))?
+            trim_before(mut tx, env.2, 3)?
+            put(mut tx, env.3, 2u64, cold_open_tail_value(2, 9))?
+            put(mut tx, env.3, 3u64, cold_open_tail_value(3, 9))?
+            Ok(())
+        },
+    )?
+    let Committed(tail_done) = tail_main else {
+        fail("equivalence tail main commit refused")
+    }
+    durable(mut db, tail_done.ticket)?
+    // Admit and complete a keyed claim in the journal tail (exercises streams/keyed trees).
+    let claim_key = claim_law_key(b"tail-stream")
+    let claim_arg: Bytes = clone(b"payload-5530")
+    let claim_digest = request_digest(b"tail-op", claim_arg)
+    let claim_policy = claim_law_policy()
+    let Accepted(
+        admitted,
+    ) = admit_claim(
+        mut db,
+        clone(claim_key),
+        claim_digest,
+        claim_arg,
+        Some(clone(claim_policy)),
+    )? else {
+        fail("equivalence fixture claim admit failed")
+    }
+    durable(mut db, claim_ticket(admitted))?
+    let claim_plan = Plan(n_e: 1048576, s_e: 1000000, reply_max: 64, trace: None)
+    let Some(
+        ClaimRecovery(completion: take claim_comp, ..),
+    ) = recover_claim(db, claim_key_bytes(claim_key)?)? else {
+        fail("equivalence fixture missing admitted claim")
+    }
+    let served = serve(
+        mut db,
+        keyed_completion(take claim_comp, 4096),
+        claim_plan,
+        copy_env(rows),
+        fn(mut tx, table) -> Result[Bytes, Bytes] {
+            let _ = put(mut tx, table, 700, cold_open_tail_value(700, 7))
+            Ok(clone(b"ok-700"))
+        },
+    )
+    let Ok(Committed(served_done)) = served else {
+        fail("equivalence fixture claim serve failed")
+    }
+    durable(mut db, served_done.ticket)?
+    // Fork a live branch in the journal tail and mutate both branches independently.
+    let fork_base = snapshot(db)
+    let (alt, fork_ticket) = fork(mut db, "alt", fork_base)?
+    durable(mut db, fork_ticket)?
+    let alt_edit = run_on(
+        mut db,
+        alt,
+        None,
+        copy_env(rows),
+        fn(mut tx, table) -> Result[(), Error] {
+            put(mut tx, table, 2, cold_open_tail_value(2, 77))?
+            put(mut tx, table, 800, cold_open_tail_value(800, 77))?
+            let _ = delete(mut tx, table, 10)?
+            Ok(())
+        },
+    )?
+    let Committed(alt_done) = alt_edit else {
+        fail("equivalence alt branch edit failed")
+    }
+    durable(mut db, alt_done.ticket)?
+    let main_after_fork = run(
+        mut db,
+        None,
+        copy_env(rows),
+        fn(mut tx, table) -> Result[(), Error] {
+            put(mut tx, table, 3, cold_open_tail_value(3, 11))?
+            put(mut tx, table, 801, cold_open_tail_value(801, 11))?
+            Ok(())
+        },
+    )?
+    let Committed(main2_done) = main_after_fork else {
+        fail("equivalence main post-fork edit failed")
+    }
+    durable(mut db, main2_done.ticket)?
+    let expected_logical = accounts(db).logical
+    let expected_resident = accounts(db).resident
+    let oracle_waist = logical_waist_state(mut db)?
+    close(take db)?
+    let (_, after_tail_record) = read_page_manifest_file(dir)?
+    if after_tail_record.first_live != cp_first_live {
+        fail("equivalence fixture unexpectedly cut a checkpoint during tail")
+    }
+    options.create = false
+    let mut reopened = open_funded(tasks, dir, c, r, options)?
+    if !has_lazy_checkpoint(reopened) {
+        fail("equivalence reopen did not stay lazy with non-empty tail")
+    }
+    if accounts(reopened).logical != expected_logical {
+        fail(
+            "lazy non-empty tail logical account \(accounts(reopened).logical) != oracle \(expected_logical)",
+        )
+    }
+    if accounts(reopened).resident >= expected_resident {
+        fail(
+            "lazy non-empty tail loaded too many pages into RAM: \(accounts(reopened).resident) >= \(expected_resident)",
+        )
+    }
+    // Verify reads BEFORE hydration (point gets, blobs, cell, log, scans, reverse scans,
+    // visit_scan, count_at, look_scoped, branch snapshot, and stream claim replay).
+    let rd = reader(reopened)?
+    let snap = snapshot(reopened)
+    if get(rd, snap, rows, 2)? != Some(cold_open_tail_value(2, 9))
+        || get(rd, snap, rows, 3)? != Some(cold_open_tail_value(3, 11))
+        || get(rd, snap, rows, 5)? != None
+        || get(rd, snap, rows, 6)? != None
+        || get(rd, snap, rows, 10)? != Some(cold_open_value(10))
+        || get(rd, snap, rows, 250)? != Some(cold_open_value(250))
+        || get(rd, snap, rows, 500)? != Some(cold_open_blob_value(500, 9))
+        || get(rd, snap, rows, 501)? != Some(cold_open_blob_value(501, 1))
+        || get(rd, snap, rows, 600)? != Some(cold_open_blob_value(600, 4))
+        || get(rd, snap, rows, 700)? != Some(cold_open_tail_value(700, 7))
+        || get(rd, snap, rows, 800)? != None
+        || get(rd, snap, rows, 801)? != Some(cold_open_tail_value(801, 11)) {
+        fail("lazy non-empty tail main point gets diverged")
+    }
+    if cell_get(rd, snap, meta_cell)? != Some(99u64) {
+        fail("lazy non-empty tail cell_get diverged")
+    }
+    if get(rd, snap, reserved_tbl, 1)? != Some(cold_open_tail_value(1, 1))
+        || get(rd, snap, reserved_tbl, 2)? != Some(cold_open_tail_value(2, 9))
+        || get(rd, snap, reserved_tbl, 3)? != Some(cold_open_tail_value(3, 9)) {
+        fail("lazy non-empty tail reserved hirsel.meta table diverged")
+    }
+    let lb = log_bounds(rd, snap, events)?
+    if lb.first != 3
+        || lb.next != 9
+        || log_get(rd, snap, events, 2)? != None
+        || log_get(rd, snap, events, 3)? != Some(cold_open_tail_value(3, 3))
+        || log_get(rd, snap, events, 8)? != Some(cold_open_tail_value(8, 5)) {
+        fail("lazy non-empty tail log state diverged")
+    }
+    // Count on mixed HotPage/ColdPage tree: keys 0..256 minus {5,6} = 254, plus {500,501,600,700,801} = 259.
+    if count_at(rd, snap, rows, Unbounded, Unbounded)? != 259
+        || count_at(rd, snap, rows, Included(0), Excluded(10))? != 8 {
+        fail("lazy non-empty tail count_at diverged")
+    }
+    // Forward & reverse scans crossing hot tail keys and cold checkpoint keys.
+    for reverse in [false, true] {
+        let mut cursor = if reverse {
+            scan_reverse(rd, snap, rows, Included(0), Excluded(20))?
+        } else {
+            scan(rd, snap, rows, Included(0), Excluded(20))?
+        }
+        let mut seen_keys: List[u64] = list.new()
+        while let Some((k, take v)) = next(rd, mut cursor)? forever {
+            let expected = if k == 2 {
+                cold_open_tail_value(2, 9)
+            } else if k == 3 {
+                cold_open_tail_value(3, 11)
+            } else {
+                cold_open_value(k)
+            }
+            if v != expected {
+                fail("lazy non-empty tail scan returned wrong value")
+            }
+            list.push(mut seen_keys, k)
+        }
+        if list.len(seen_keys) != 18 {
+            fail("lazy non-empty tail scan returned wrong count")
+        }
+    }
+    // Scoped Tx fetch mixing tail-modified, deleted, and cold historical rows.
+    let looked = look_scoped(
+        rd,
+        snap,
+        Some(10000000),
+        scoped fn(tx: Tx) -> Result[bool, Error] {
+            Ok(
+                fetch(tx, rows, 2)? == Some(cold_open_tail_value(2, 9))
+                    && fetch(tx, rows, 5)? == None
+                    && fetch(tx, rows, 255)? == Some(cold_open_value(255))
+                    && fetch(tx, rows, 500)? == Some(cold_open_blob_value(500, 9))
+                    && fetch(tx, rows, 501)? == Some(cold_open_blob_value(501, 1)),
+            )
+        },
+    )?
+    let Seen(Seen(value: take ok_look, ..)) = take looked else {
+        fail("lazy non-empty tail look_scoped did not complete")
+    }
+    if !(take ok_look)? {
+        fail("lazy non-empty tail look_scoped returned wrong values")
+    }
+    // Check forked branch `alt` BEFORE hydration.
+    let Some(alt_branch) = branch(reopened, "alt") else {
+        fail("lazy non-empty tail lost forked branch")
+    }
+    let alt_snap = snapshot_of(reopened, alt_branch)?
+    if get(rd, alt_snap, rows, 2)? != Some(cold_open_tail_value(2, 77))
+        || get(rd, alt_snap, rows, 3)? != Some(cold_open_value(3))
+        || get(rd, alt_snap, rows, 10)? != None
+        || get(rd, alt_snap, rows, 250)? != Some(cold_open_value(250))
+        || get(rd, alt_snap, rows, 800)? != Some(cold_open_tail_value(800, 77))
+        || get(rd, alt_snap, rows, 801)? != None {
+        fail("lazy non-empty tail forked branch reads diverged")
+    }
+    // Still lazy before any write/cut/waist check!
+    if !has_lazy_checkpoint(reopened) {
+        fail("read-only checks unexpectedly hydrated lazy checkpoint")
+    }
+    // Full logical waist equivalence (hydrates holders cleanly while keeping all tail commits).
+    let lazy_waist = logical_waist_state(mut reopened)?
+    if lazy_waist.digest != oracle_waist.digest
+        || lazy_waist.total_rows != oracle_waist.total_rows {
+        fail("lazy non-empty tail logical waist diverged from oracle")
+    }
+    // Verify stream claim replay idempotency after reopen.
+    claim_law_retry(
+        mut reopened,
+        claim_key,
+        claim_digest,
+        claim_arg,
+        take claim_policy,
+        clone(b"ok-700"),
+    )?
+    // Subsequent mutations, checkpoint cut, reopen, and offline scrub.
+    let mutated = run(
+        mut reopened,
+        None,
+        copy_env(rows),
+        fn(mut tx, table) -> Result[(), Error] {
+            put(mut tx, table, 250, cold_open_tail_value(250, 22))?
+            put(mut tx, table, 900, cold_open_tail_value(900, 22))?
+            let _ = delete(mut tx, table, 2)?
+            Ok(())
+        },
+    )?
+    let Committed(_) = mutated else {
+        fail("post-reopen mutation failed")
+    }
+    let _ = checkpoint(mut reopened)?
+    {
+        let published = manifest.pack_locations(disk_state(reopened).packs)
+        if option.is_some(published.pending) || std.omap.len(published.members.values) == 0 {
+            fail("post-tail cut did not restore checkpoint ownership")
+        }
+    }
+    let post_waist = logical_waist_state(mut reopened)?
+    close(take reopened)?
+    let mut final_db = open_funded(tasks, dir, c, r, options)?
+    let final_waist = logical_waist_state(mut final_db)?
+    if final_waist.digest != post_waist.digest {
+        fail("reopen after post-tail cut diverged")
+    }
+    close(take final_db)?
+    let _ = scrub_directory(dir, c)?
+    Ok(())
+}
+
+@test
+fn directory_cold_open_non_empty_tail_corruption(
+    d: Dir,
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+) -> Result[(), Error] waits {
+    let dir = disk_test_directory(d)
+    let mut options = csim_publication_options()
+    options.checkpoint_bytes = 8388608
+    let mut db = open_funded(tasks, dir, c, r, options)?
+    let rows = cold_open_fixture(mut db, 256)?
+    let (touched_ptr, cold_ptr) = {
+        let head = snapshot(db)
+        let prefix = failure_result_from_rep(catalog.prefix(rows.id))?
+        let Some(tree) = page_layout.collection_child(head.roots.collections.root, prefix) else {
+            fail("missing checkpoint collection")
+        }
+        let Some(first_leaf) = page_layout.leaf_at_rank(tree, 0) else {
+            fail("missing first checkpoint leaf")
+        }
+        let Some(mid_leaf) = page_layout.leaf_at_rank(tree, 128) else {
+            fail("missing middle checkpoint leaf")
+        }
+        let Some(last_leaf) = page_layout.leaf_at_rank(tree, 255) else {
+            fail("missing last checkpoint leaf")
+        }
+        let locations = manifest.pack_locations(disk_state(db).packs)
+        let first_stamp = page_layout.stamp(page_layout.image_of(first_leaf))
+        let mid_stamp = page_layout.stamp(page_layout.image_of(mid_leaf))
+        let last_stamp = page_layout.stamp(page_layout.image_of(last_leaf))
+        if first_stamp == mid_stamp || mid_stamp == last_stamp {
+            fail("fixture needs distinct touched and cold leaves")
+        }
+        let first_frame = option.unwrap(std.omap.get(locations.frames.values, first_stamp))
+        let mid_frame = option.unwrap(std.omap.get(locations.frames.values, mid_stamp))
+        (first_frame.place, mid_frame.place)
+    }
+    // Append a non-empty journal tail touching key 0 (in first_leaf) without cutting.
+    let tail_seq = file_seq(db)
+    let written = run(
+        mut db,
+        None,
+        copy_env(rows),
+        fn(mut tx, table) -> Result[(), Error] {
+            put(mut tx, table, 0, cold_open_tail_value(0, 5))?
+            put(mut tx, table, 999, cold_open_tail_value(999, 5))?
+            Ok(())
+        },
+    )?
+    let Committed(done) = written else {
+        fail("corruption fixture tail commit failed")
+    }
+    durable(mut db, done.ticket)?
+    let tail_end = file_end(db)
+    close(take db)?
+    let touched_name = failure_result_from_rep(manifest.paged_pack_path(touched_ptr.pack))?
+    let cold_name = failure_result_from_rep(manifest.paged_pack_path(cold_ptr.pack))?
+    let journal_name = failure_result_from_rep(manifest.journal_path(tail_seq, ""))?
+    options.create = false
+    // 1. Corrupt untouched cold checkpoint page: open succeeds lazily, tail keys read ok,
+    //    reading the damaged cold key fails with Corrupt at its exact location.
+    let cold_flip = cold_ptr.offset + 16 + int.widen(cold_ptr.wire) - 1
+    l66_flip_byte(dir, cold_name, cold_flip)?
+    {
+        let mut reopened = open_funded(tasks, dir, c, r, options)?
+        allow_unverified_teardown(mut reopened)
+        if !has_lazy_checkpoint(reopened) {
+            fail("corruption arm 1 did not stay lazy")
+        }
+        let rd = reader(reopened)?
+        let snap = snapshot(reopened)
+        if get(rd, snap, rows, 0)? != Some(cold_open_tail_value(0, 5))
+            || get(rd, snap, rows, 999)? != Some(cold_open_tail_value(999, 5)) {
+            fail("untouched cold page damage broke tail keys")
+        }
+        match get(rd, snap, rows, 128) {
+            Error(
+                Corrupt(fault),
+            ) if fault.file == cold_name && fault.offset == cold_ptr.offset => (),
+            _ => fail("damaged untouched cold leaf did not refuse at its own location"),
+        }
+        close(take reopened)?
+    }
+    l66_flip_byte(dir, cold_name, cold_flip)?
+    // 2. Corrupt checkpoint page touched by the tail: open MUST fail with Corrupt at its location.
+    let touched_flip = touched_ptr.offset + 16 + int.widen(touched_ptr.wire) - 1
+    l66_flip_byte(dir, touched_name, touched_flip)?
+    match open_funded(tasks, dir, c, r, options) {
+        Error(
+            Corrupt(fault),
+        ) if fault.file == touched_name && fault.offset == touched_ptr.offset => (),
+        _ => fail("damaged tail-touched checkpoint page was not refused on open"),
+    }
+    l66_flip_byte(dir, touched_name, touched_flip)?
+    // 3. Corrupt journal tail record: open MUST fail with Corrupt.
+    l66_flip_byte(dir, journal_name, tail_end - 1)?
+    match open_funded(tasks, dir, c, r, options) {
+        Error(Corrupt(_)) => (),
+        _ => fail("damaged journal tail record was not refused on open"),
+    }
+    l66_flip_byte(dir, journal_name, tail_end - 1)?
+    // Clean reopen succeeds after restoring all flips.
+    let clean = open_funded(tasks, dir, c, r, options)?
+    let rd = reader(clean)?
+    let snap = snapshot(clean)
+    if get(rd, snap, rows, 0)? != Some(cold_open_tail_value(0, 5))
+        || get(rd, snap, rows, 128)? != Some(cold_open_value(128))
+        || get(rd, snap, rows, 999)? != Some(cold_open_tail_value(999, 5)) {
+        fail("restored store lost rows")
+    }
+    close(take clean)
+}

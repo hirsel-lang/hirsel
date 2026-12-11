@@ -143,10 +143,14 @@ pub fn tree_domain(tree: PageTree) -> page_layout.Domain {
 }
 
 pub fn tree_stamp(tree: PageTree) -> u64 {
+    let live = page_layout.stamp(page_layout.image_of(tree.root))
+    if live != 0 {
+        return live
+    }
     if let Some(source) = view tree.checkpoint {
         return source.root.stamp
     }
-    page_layout.stamp(page_layout.image_of(tree.root))
+    0
 }
 
 fn install_page_tree(mut tree: PageTree, take replacement: PageTree) {
@@ -494,7 +498,7 @@ fn count_row_versions(walks: List[page_walk.Walk], mut group: List[u64], key_wid
     charge
 }
 
-fn row_version_union(roots: List[Arc[page_layout.Page]], prefix_width: u64) -> u64 {
+pub fn row_version_union(roots: List[Arc[page_layout.Page]], prefix_width: u64) -> u64 {
     let mut walks: List[page_walk.Walk] = list.with_capacity(list.len(roots))
     let mut ready: Heap[(Bytes, u64)] = heap.new()
     let mut seen: Map[u64, ()] = map.new()
@@ -775,6 +779,199 @@ fn blob_leaf_prior(page: Arc[page_layout.Page], key: Bytes) -> u32 {
     } else {
         0
     }
+}
+
+fn leaf_prior_resolved(
+    page: Arc[page_layout.Page],
+    key: Bytes,
+    load: scoped fn(page_layout.PagePtr) -> Result[Arc[page_layout.Page], page_layout.Error],
+) -> Result[u32, page_layout.Error] {
+    let image = page_layout.image_of(page)
+    if let Some(slot) = page_layout.descend(image, key) {
+        let next_page = match option.unwrap(page_layout.child_slot(page, slot)) {
+            HotPage(kid) => arc.share(kid),
+            ColdPage(ptr) => load(ptr)?,
+        }
+        return leaf_prior_resolved(take next_page, key, load)
+    }
+    let (slot, hit) = page_layout.search(image, key)
+    if hit {
+        Ok(page_layout.slot_prior(image, slot))
+    } else {
+        Ok(0)
+    }
+}
+
+pub fn row_prior_resolved(
+    tree: PageTree,
+    key: Bytes,
+    load: scoped fn(page_layout.PagePtr) -> Result[Arc[page_layout.Page], page_layout.Error],
+) -> Result[u32, page_layout.Error] {
+    if tree_domain(tree) != CollectionMap {
+        return leaf_prior_resolved(tree.root, key, load)
+    }
+    if list.len(key) < 4 {
+        return Ok(0)
+    }
+    let Some(
+        (edge, descriptor),
+    ) = page_layout.collection_slot(tree.root, list.slice(key, 0, 4)) else {
+        return Ok(0)
+    }
+    if collection_descriptor(descriptor).kind == CellCollection {
+        if list.len(key) != 4 {
+            return Ok(0)
+        }
+        if let Some(raw) = inline_cell(descriptor) {
+            return Ok(int.narrow(list.len(raw) + 1))
+        }
+    }
+    let root = match edge {
+        HotPage(page) => arc.share(page),
+        ColdPage(ptr) => load(ptr)?,
+    }
+    leaf_prior_resolved(take root, list.slice(key, 4, list.len(key)), load)
+}
+
+pub fn put_page_row_resolved(
+    mut tree: PageTree,
+    key: Bytes,
+    value: Bytes,
+    private_from: u64,
+    mut ids: u64,
+    load: scoped fn(page_layout.PagePtr) -> Result[Arc[page_layout.Page], page_layout.Error],
+) -> Result[(), types.Failure] {
+    if tree_domain(tree) != CollectionMap {
+        return page_result(page_layout.insert_resolved(
+            mut tree.root,
+            key,
+            value,
+            None,
+            None,
+            tree.inline,
+            private_from,
+            false,
+            mut ids,
+            load,
+        ))
+    }
+    if list.len(key) < 4 {
+        return Error(Limit(Key))
+    }
+    let collection_key = list.slice(key, 0, 4)
+    if let None = page_layout.collection_slot(tree.root, collection_key) {
+        return Error(Stale(list.word_be(key, 0)))
+    }
+    let inline = tree.inline
+    let suffix = list.slice(key, 4, list.len(key))
+    page_result(page_layout.edit_collection_resolved(
+        mut tree.root,
+        collection_key,
+        private_from,
+        mut ids,
+        scoped fn(
+            mut root: Arc[page_layout.Page],
+            mut stamps: u64,
+        ) -> Result[(), page_layout.Error] {
+            page_layout.insert_resolved(
+                mut root,
+                suffix,
+                value,
+                None,
+                None,
+                inline,
+                private_from,
+                false,
+                mut stamps,
+                load,
+            )
+        },
+        load,
+    ))
+}
+
+pub fn put_direct_page_row_resolved(
+    mut tree: PageTree,
+    key: Bytes,
+    reference: page_layout.BlobRef,
+    resident: Option[Arc[Bytes]],
+    private_from: u64,
+    mut ids: u64,
+    load: scoped fn(page_layout.PagePtr) -> Result[Arc[page_layout.Page], page_layout.Error],
+) -> Result[(), types.Failure] {
+    let suffix = list.slice(key, 4, list.len(key))
+    page_result(page_layout.edit_collection_resolved(
+        mut tree.root,
+        list.slice(key, 0, 4),
+        private_from,
+        mut ids,
+        scoped fn(
+            mut root: Arc[page_layout.Page],
+            mut stamps: u64,
+        ) -> Result[(), page_layout.Error] {
+            page_layout.insert_blob_ref(
+                mut root,
+                suffix,
+                reference,
+                resident,
+                private_from,
+                mut stamps,
+                load,
+            )
+        },
+        load,
+    ))
+}
+
+pub fn remove_page_row_resolved(
+    mut tree: PageTree,
+    key: Bytes,
+    private_from: u64,
+    mut ids: u64,
+    load: scoped fn(page_layout.PagePtr) -> Result[Arc[page_layout.Page], page_layout.Error],
+) -> Result[bool, types.Failure] {
+    if tree_domain(tree) != CollectionMap {
+        let empty = page_layout.empty(0, 0, tree_domain(tree))
+        return page_result(page_layout.remove_resolved(
+            mut tree.root,
+            key,
+            empty,
+            private_from,
+            mut ids,
+            load,
+        ))
+    }
+    let present = page_result(row_prior_resolved(tree, key, load))? != 0
+    if !present {
+        return Ok(false)
+    }
+    let collection_key = list.slice(key, 0, 4)
+    let suffix = list.slice(key, 4, list.len(key))
+    let Some(empty_root) = view tree.empty_collection else {
+        fail("store: missing empty collection page")
+    }
+    page_result(page_layout.edit_collection_resolved(
+        mut tree.root,
+        collection_key,
+        private_from,
+        mut ids,
+        scoped fn(
+            mut root: Arc[page_layout.Page],
+            mut stamps: u64,
+        ) -> Result[(), page_layout.Error] {
+            let _ = page_layout.remove_resolved(
+                mut root,
+                suffix,
+                empty_root,
+                private_from,
+                mut stamps,
+                load,
+            )?
+            Ok(())
+        },
+        load,
+    ))?
+    Ok(true)
 }
 
 pub fn put_direct_page_row(
