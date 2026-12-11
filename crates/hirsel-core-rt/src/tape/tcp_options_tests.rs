@@ -3,13 +3,16 @@
 use super::*;
 use crate::tape::tests::{Counted, REVISION, Store, expect, header};
 use hirsel_core_net::tcp_options::{
-    RECORDING_UNSUPPORTED, TcpEffectiveOptionsAbi, TcpOptions, TcpOptionsAbi,
+    RECORDING_UNSUPPORTED, RxStampAbi, TcpEffectiveOptionsAbi, TcpOptions, TcpOptionsAbi,
+    TxStampAbi,
 };
 use hirsel_rt_host::{
     host_file,
     net::{
-        RulesStorage, SocketTape, TcpOrigin, TcpRoute, hirsel_core_host_connect_with,
-        hirsel_core_host_listen_with, hirsel_core_host_tcp_quick_ack,
+        RulesStorage, SocketTape, TcpOrigin, TcpRoute, empty_buffer, hirsel_core_host_connect_with,
+        hirsel_core_host_listen_with, hirsel_core_host_recv_stamped,
+        hirsel_core_host_shared_send_stamped, hirsel_core_host_shared_take_stamped,
+        hirsel_core_host_shared_tx_stamp, hirsel_core_host_tcp_quick_ack,
         hirsel_core_host_tcp_set_option, hirsel_core_net_tcp_options,
     },
 };
@@ -181,6 +184,39 @@ fn p3_s1_law6_g134_recording_defaults_pass_and_tuned_ops_fail_closed() {
             assert_eq!(set_res.error, EXPECTED_REC_UNSUPPORTED);
             assert_eq!(qa_res.error, EXPECTED_REC_UNSUPPORTED);
             assert_eq!(eff_res.error, EXPECTED_REC_UNSUPPORTED);
+
+            // S3 timestamp ops fail closed under active recording before Group::reach or host I/O.
+            let mut rx_buf = empty_buffer();
+            let mut rx_stamp = RxStampAbi::default();
+            let recv_st = hirsel_core_host_recv_stamped(
+                &mut context,
+                socket | 1,
+                &mut rx_buf,
+                64,
+                0,
+                0,
+                0,
+                &mut rx_stamp,
+                1,
+            );
+            let take_st = hirsel_core_host_shared_take_stamped(
+                &mut context,
+                0,
+                &mut rx_buf,
+                &mut rx_stamp,
+                1,
+            );
+            let prefix = empty_buffer();
+            let tail = empty_buffer();
+            let send_st =
+                hirsel_core_host_shared_send_stamped(&mut context, 0, 1, &prefix, &tail, 1);
+            let mut tx_stamp = TxStampAbi::default();
+            let tx_st = hirsel_core_host_shared_tx_stamp(&mut context, 0, &mut tx_stamp, 1);
+
+            assert_eq!(recv_st.error, EXPECTED_REC_UNSUPPORTED);
+            assert_eq!(take_st.error, EXPECTED_REC_UNSUPPORTED);
+            assert_eq!(send_st.error, EXPECTED_REC_UNSUPPORTED);
+            assert_eq!(tx_st.error, EXPECTED_REC_UNSUPPORTED);
 
             // Zero host calls were made for any refused P3 op.
             assert_eq!(ISSUED_OPS.load(Ordering::Relaxed), 2);

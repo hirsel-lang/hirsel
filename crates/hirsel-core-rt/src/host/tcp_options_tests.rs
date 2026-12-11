@@ -161,36 +161,30 @@ fn p3_s1_law3_monotone_socket_ceiling() {
         );
         assert_eq!(denied.error, IoError { tag: 1, code: 0 });
 
-        // Stamps remain OPTION_UNSUPPORTED in S1 (implemented in S3).
-        let mut stamped = TcpOptions::defaults();
-        stamped.stamps = Some(TimestampConfig {
-            domain: TimestampDomain::Software,
+        // Default `host.net.hw_timestamps = false` refuses Hardware timestamps with Exhausted.
+        let mut hw_stamped = TcpOptions::defaults();
+        hw_stamped.stamps = Some(TimestampConfig {
+            domain: TimestampDomain::Hardware,
             mask: TimestampMask {
                 rx: true,
                 ..TimestampMask::default()
             },
         });
-        let stamped_abi = TcpOptionsAbi::encode(&stamped, 0);
-        let unsupported = hirsel_core_host_connect_with(
+        let hw_abi = TcpOptionsAbi::encode(&hw_stamped, 0);
+        let refused_hw = hirsel_core_host_connect_with(
             &mut context,
             net_grant,
             0,
             0,
             0x7f000001,
             80,
-            &stamped_abi,
+            &hw_abi,
             0,
             0,
             0,
             1,
         );
-        assert_eq!(
-            unsupported.error,
-            IoError {
-                tag: 8,
-                code: OPTION_UNSUPPORTED
-            }
-        );
+        assert_eq!(refused_hw.error, EXHAUSTED);
         files.close_all(&mut context);
     }
 }

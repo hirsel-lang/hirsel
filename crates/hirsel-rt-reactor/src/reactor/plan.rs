@@ -13,6 +13,12 @@ const COMPLETIONS: u32 = 128;
 const IMDS_TTL_S: u32 = 21_600;
 const UDP_KERNEL_BYTES: u64 = 64 * 1024 * 1024;
 const TCP_KERNEL_BYTES: u64 = 128 * 1024 * 1024;
+const TX_STAMP_QUEUE: u32 = 256;
+const MIN_TX_STAMP_QUEUE: u32 = 16;
+const MAX_TX_STAMP_QUEUE: u32 = 4096;
+const TX_STAMP_BATCH: u32 = 64;
+const MIN_TX_STAMP_BATCH: u32 = 1;
+const MAX_TX_STAMP_BATCH: u32 = 256;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UdpBackend {
@@ -58,6 +64,21 @@ impl TcpSettings {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TimestampSettings {
+    pub hw_timestamps: bool,
+    pub tx_stamp_queue: u32,
+    pub tx_stamp_batch: u32,
+}
+
+impl TimestampSettings {
+    pub const DEFAULT: Self = Self {
+        hw_timestamps: false,
+        tx_stamp_queue: TX_STAMP_QUEUE,
+        tx_stamp_batch: TX_STAMP_BATCH,
+    };
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct TurnPlan {
     pub(super) udp_batch: u32,
     pub(super) udp_bytes: u32,
@@ -83,6 +104,7 @@ pub(super) struct NetworkSettings {
     pub(super) udp: UdpSettings,
     pub(super) tcp: TcpSettings,
     pub(super) busy_poll_us: u32,
+    pub(super) timestamps: TimestampSettings,
     pub(super) backend: UdpBackend,
 }
 
@@ -104,6 +126,7 @@ impl PartialEq for NetworkSettings {
             && self.udp == other.udp
             && self.tcp == other.tcp
             && self.busy_poll_us == other.busy_poll_us
+            && self.timestamps == other.timestamps
             && self.backend == other.backend
     }
 }
@@ -163,6 +186,7 @@ impl NetworkSettings {
         udp: UdpSettings::DEFAULT,
         tcp: TcpSettings::DEFAULT,
         busy_poll_us: 0,
+        timestamps: TimestampSettings::DEFAULT,
         backend: UdpBackend::Auto,
     };
 
@@ -216,6 +240,7 @@ impl NetworkSettings {
                 udp,
                 tcp,
                 busy_poll_us: 0,
+                timestamps: TimestampSettings::DEFAULT,
                 backend,
                 turn: TurnPlan {
                     group_measure,
@@ -230,12 +255,28 @@ impl NetworkSettings {
             0,
             hirsel_core_net::tcp_options::MAX_BUSY_POLL_US,
         )?;
+        let timestamps = TimestampSettings {
+            hw_timestamps: net.hw_timestamps.unwrap_or(false),
+            tx_stamp_queue: check(
+                "host.net.tx_stamp_queue",
+                net.tx_stamp_queue.unwrap_or(TX_STAMP_QUEUE),
+                MIN_TX_STAMP_QUEUE,
+                MAX_TX_STAMP_QUEUE,
+            )?,
+            tx_stamp_batch: check(
+                "host.net.tx_stamp_batch",
+                net.tx_stamp_batch.unwrap_or(TX_STAMP_BATCH),
+                MIN_TX_STAMP_BATCH,
+                MAX_TX_STAMP_BATCH,
+            )?,
+        };
         Ok(Self {
             imds_ttl_s,
             tls,
             udp,
             tcp,
             busy_poll_us,
+            timestamps,
             backend,
             turn: TurnPlan {
                 group_measure,
@@ -439,6 +480,11 @@ pub fn tcp_settings() -> io::Result<TcpSettings> {
 /// Read the process's configured `host.net.busy_poll_us` ceiling (default 0).
 pub fn busy_poll_us() -> io::Result<u32> {
     NetworkSettings::configured().map(|settings| settings.busy_poll_us)
+}
+
+/// Read the process's configured timestamp settings (`hw_timestamps`, `tx_stamp_queue`, `tx_stamp_batch`).
+pub fn timestamp_settings() -> io::Result<TimestampSettings> {
+    NetworkSettings::configured().map(|settings| settings.timestamps)
 }
 
 /// Make the process's slot pollers, one per worker slot; the first takes the

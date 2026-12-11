@@ -110,6 +110,8 @@ mod tls {
 #[cfg(test)]
 mod tcp_options_tests;
 #[cfg(test)]
+mod tcp_stamps_tests;
+#[cfg(test)]
 mod udp_net {
     mod allowance_tests;
 }

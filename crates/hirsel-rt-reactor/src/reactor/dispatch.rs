@@ -102,7 +102,40 @@ impl Sockets {
         let Some(r) = slot.record.as_mut() else {
             return;
         };
-        let failed = flags.is_failed();
+        let mut failed = flags.is_failed();
+        if flags.is_error()
+            && let Some(config) = r
+                .tcp
+                .as_ref()
+                .filter(|tcp| tcp.tx_opt_id_armed)
+                .and_then(|tcp| tcp.options.stamps)
+        {
+            let fd = r.fd.as_raw_fd();
+            let so_error = if let Some(writer) = r.lent.as_ref() {
+                let key = (u64::from(slot.generation) << 34) | ((index as u64) << 2) | 2;
+                sets.drain_tx_errqueue(writer.set, key, writer.user, fd, config)
+            } else {
+                let (_hit_cap, so_error) = super::tcp::stamps::drain_errqueue_fd(
+                    fd,
+                    None,
+                    config,
+                    crate::TimestampSettings::DEFAULT.tx_stamp_batch as usize,
+                    |_| {},
+                );
+                so_error
+            };
+            if so_error != 0 {
+                if let Some(tcp) = r.tcp.as_mut()
+                    && tcp.pending_error.is_none()
+                {
+                    tcp.pending_error = Some(so_error);
+                }
+                failed = true;
+            } else {
+                // `EPOLLERR` with `SO_ERROR == 0` came solely from `MSG_ERRQUEUE`.
+                failed = flags.is_hang_up();
+            }
+        }
         let terminal = failed || flags.is_read_closed();
         if terminal || flags.is_readable() {
             r.read_drained = false;
@@ -137,12 +170,17 @@ impl Sockets {
         if self.shared.is_some() {
             return Ok(0);
         }
+        if self.sets.has_errqueue_pending() {
+            shared::Sets::drain_rescheduled(self);
+        }
         let Some(poller) = self.poller.as_ref() else {
             return Ok(0);
         };
-        if timeout_ns == Some(0) && self.waiting == 0 && !poller.has_udp_groups() {
+        let errqueue_due = self.sets.has_errqueue_pending();
+        if timeout_ns == Some(0) && self.waiting == 0 && !poller.has_udp_groups() && !errqueue_due {
             return Ok(0);
         }
+        let timeout_ns = if errqueue_due { Some(0) } else { timeout_ns };
         let poller = poller.clone();
         (poller.operations.poll_registry)(&poller, self.edges(), timeout_ns, &mut ready)
     }

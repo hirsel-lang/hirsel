@@ -15,7 +15,11 @@
 //! send that would block arms the half, and the half's next writable edge
 //! queues its name once, however many edges follow.
 use super::*;
+use hirsel_core_net::tcp_options::{RxStamp, TimestampConfig, TxStamp};
 use std::collections::{BTreeMap, VecDeque};
+
+mod stamps;
+use stamps::drain_tx_errqueue_for_set;
 
 /// A socket's membership of a shared receive.
 pub(super) struct Member {
@@ -36,9 +40,9 @@ pub(super) struct Member {
 
 /// A socket's write half, lent to the holder of a shared receive.
 pub(super) struct Writer {
-    set: u32,
+    pub(super) set: u32,
     /// The holder's name for the socket.
-    user: u64,
+    pub(super) user: u64,
     /// A send would block: its next writable edge is wanted.
     armed: bool,
     /// In the set's writable queue.
@@ -68,16 +72,52 @@ impl Member {
     }
 }
 
-#[derive(Default)]
 struct Set {
     /// Read halves to try, oldest edge first.
     ready: VecDeque<u64>,
     /// Write halves whose blocked send can go on, oldest edge first.
     writable: VecDeque<u64>,
+    /// Bounded queue of keyed TX timestamp completions drained from `MSG_ERRQUEUE`.
+    tx_stamps: VecDeque<TxStamp>,
+    /// Total TX timestamp completions dropped on queue overflow.
+    tx_stamps_dropped: u64,
+    /// Per-set cap (`host.net.tx_stamp_queue`, default 256).
+    tx_stamp_queue: usize,
+    /// Max `MSG_ERRQUEUE` entries drained per socket per poller turn (`host.net.tx_stamp_batch`).
+    tx_stamp_batch: usize,
+    /// Lent writer keys that hit `tx_stamp_batch` before `EAGAIN` and need another drain pass.
+    errqueue_reschedule: VecDeque<u64>,
     #[cfg(target_os = "linux")]
     arrivals: Arc<uring::recv::Arrivals>,
     #[cfg(target_os = "linux")]
     try_ready_first: bool,
+}
+
+impl Set {
+    fn new() -> Self {
+        let ts = crate::timestamp_settings().unwrap_or(crate::TimestampSettings::DEFAULT);
+        Self {
+            ready: VecDeque::new(),
+            writable: VecDeque::new(),
+            tx_stamps: VecDeque::new(),
+            tx_stamps_dropped: 0,
+            tx_stamp_queue: ts.tx_stamp_queue as usize,
+            tx_stamp_batch: ts.tx_stamp_batch as usize,
+            errqueue_reschedule: VecDeque::new(),
+            #[cfg(target_os = "linux")]
+            arrivals: Arc::default(),
+            #[cfg(target_os = "linux")]
+            try_ready_first: false,
+        }
+    }
+
+    fn push_tx_stamp(&mut self, stamp: TxStamp) {
+        if self.tx_stamps.len() >= self.tx_stamp_queue {
+            self.tx_stamps_dropped = self.tx_stamps_dropped.saturating_add(1);
+        } else {
+            self.tx_stamps.push_back(stamp);
+        }
+    }
 }
 
 /// Opening the first shared receive installs its edge and teardown code.
@@ -91,6 +131,9 @@ pub(super) struct Sets {
 struct Operations {
     readable: fn(&mut Member, u64, &mut BTreeMap<u32, Set>),
     writable: fn(&mut Writer, u64, &mut BTreeMap<u32, Set>, &mut usize),
+    drain_tx_errqueue: fn(&mut BTreeMap<u32, Set>, u32, u64, u64, i32, TimestampConfig) -> i32,
+    has_errqueue_pending: fn(&BTreeMap<u32, Set>) -> bool,
+    drain_rescheduled: fn(&mut Sockets),
     close_all: fn(&mut Sockets),
     release_entries: fn(&mut BTreeMap<u32, Set>),
 }
@@ -104,6 +147,29 @@ impl Sets {
     pub(super) fn writable(&mut self, writer: &mut Writer, key: u64, waiting: &mut usize) {
         let operations = self.operations.unwrap();
         (operations.writable)(writer, key, &mut self.entries, waiting);
+    }
+
+    pub(super) fn drain_tx_errqueue(
+        &mut self,
+        set_id: u32,
+        writer_key: u64,
+        user: u64,
+        fd: i32,
+        config: TimestampConfig,
+    ) -> i32 {
+        let operations = self.operations.unwrap();
+        (operations.drain_tx_errqueue)(&mut self.entries, set_id, writer_key, user, fd, config)
+    }
+
+    pub(super) fn has_errqueue_pending(&self) -> bool {
+        self.operations
+            .is_some_and(|operations| (operations.has_errqueue_pending)(&self.entries))
+    }
+
+    pub(super) fn drain_rescheduled(sockets: &mut Sockets) {
+        if let Some(operations) = sockets.sets.operations {
+            (operations.drain_rescheduled)(sockets);
+        }
     }
 }
 
@@ -154,6 +220,21 @@ pub enum SharedSent {
     Failed(i32),
 }
 
+/// One stamped send on a lent plain TCP write half (`shared_send_stamped`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SharedSentStamped {
+    /// Committed `len` bytes; `seq` is the wrapping `u32` byte-offset `tskey` of the last byte.
+    Committed { len: usize, seq: u32 },
+    /// The socket took nothing; the half is armed for writable readiness.
+    Blocked,
+    /// Writer was not opened with at least one `tx_*` timestamp flag (`Other(22)`).
+    Invalid,
+    /// Host OS or socket does not support stamped TX sends (`Other(OPTION_UNSUPPORTED)`).
+    Unsupported,
+    /// The socket failed with `errno` and took nothing.
+    Failed(i32),
+}
+
 fn slot_of(key: u64) -> usize {
     ((key >> 2) as u32) as usize
 }
@@ -164,6 +245,13 @@ impl Sockets {
         self.sets.operations = Some(&Operations {
             readable: Member::readable,
             writable: Writer::writable,
+            drain_tx_errqueue: drain_tx_errqueue_for_set,
+            has_errqueue_pending: |entries| {
+                entries
+                    .values()
+                    .any(|set| !set.errqueue_reschedule.is_empty())
+            },
+            drain_rescheduled: Self::shared_drain_rescheduled_errqueues,
             close_all: Self::shared_close_all,
             release_entries: |entries| drop(std::mem::take(entries)),
         });
@@ -176,7 +264,7 @@ impl Sockets {
                     .find(|id| !entries.contains_key(id))
                     .expect("shared receive slots exhausted")
             });
-        entries.insert(set, Set::default());
+        entries.insert(set, Set::new());
         set
     }
 
@@ -246,6 +334,15 @@ impl Sockets {
     ) -> io::Result<()> {
         assert_eq!(key & 3, 1, "a shared receive takes a read half");
         self.register(key)?;
+        // `io_uring` `RecvMulti` cannot return `cmsg` ancillary timestamps, so RX-stamped
+        // members use readiness mode (`recvmsg`) identically across io_uring and epoll.
+        let rx_stamped = self
+            .record(key)
+            .tcp
+            .as_ref()
+            .and_then(|tcp| tcp.options.stamps)
+            .is_some_and(|stamps| stamps.mask.rx);
+        let prefetch = prefetch && !rx_stamped;
         let mut member = Member {
             set,
             user,
@@ -329,14 +426,17 @@ impl Sockets {
         self.release(key)
     }
 
-    /// Whether a take from `set` would find something to try.
+    /// Whether a take, writable wake, or TX timestamp from `set` would find something to try.
     pub fn shared_pending(&self, set: u32) -> bool {
         let set = &self.sets.entries[&set];
         #[cfg(target_os = "linux")]
         if !set.arrivals.queue().is_empty() {
             return true;
         }
-        !set.ready.is_empty() || !set.writable.is_empty()
+        !set.ready.is_empty()
+            || !set.writable.is_empty()
+            || !set.tx_stamps.is_empty()
+            || !set.errqueue_reschedule.is_empty()
     }
 
     /// Take the next available piece from `set` into `out`, which is not
@@ -352,20 +452,41 @@ impl Sockets {
         out: &mut [u8],
         room: impl Fn(u64) -> usize,
     ) -> SharedTaken {
+        self.shared_take_inner(set, out, room, false).0
+    }
+
+    /// Take the next available piece from `set` into `out`, extracting `RxStamp`
+    /// for RX-stamped members (`None` for unstamped members and EOF).
+    pub fn shared_take_stamped_with_credit(
+        &mut self,
+        set: u32,
+        out: &mut [u8],
+        room: impl Fn(u64) -> usize,
+    ) -> (SharedTaken, Option<RxStamp>) {
+        self.shared_take_inner(set, out, room, true)
+    }
+
+    fn shared_take_inner(
+        &mut self,
+        set: u32,
+        out: &mut [u8],
+        room: impl Fn(u64) -> usize,
+        want_stamp: bool,
+    ) -> (SharedTaken, Option<RxStamp>) {
         debug_assert!(!out.is_empty());
         #[cfg(target_os = "linux")]
         if std::mem::take(&mut self.sets.entries.get_mut(&set).unwrap().try_ready_first) {
-            let taken = self.take_ready(set, out, &room);
-            if taken != SharedTaken::Empty {
+            let taken = self.take_ready(set, out, &room, want_stamp);
+            if taken.0 != SharedTaken::Empty {
                 return taken;
             }
         }
         #[cfg(target_os = "linux")]
         if let Some(taken) = self.take_arrival(set, out) {
             self.sets.entries.get_mut(&set).unwrap().try_ready_first = true;
-            return taken;
+            return (taken, None);
         }
-        self.take_ready(set, out, &room)
+        self.take_ready(set, out, &room, want_stamp)
     }
 
     #[cfg(target_os = "linux")]
@@ -442,54 +563,83 @@ impl Sockets {
         set: u32,
         out: &mut [u8],
         room: &impl Fn(u64) -> usize,
-    ) -> SharedTaken {
+        want_stamp: bool,
+    ) -> (SharedTaken, Option<RxStamp>) {
         loop {
             let ready = &mut self.sets.entries.get_mut(&set).unwrap().ready;
             let Some(socket) = ready.pop_front() else {
-                return SharedTaken::Empty;
+                return (SharedTaken::Empty, None);
             };
             let record = self.slots[slot_of(socket)].record.as_mut().unwrap();
             let fd = record.fd.as_raw_fd();
+            let rx_domain = if want_stamp {
+                record
+                    .tcp
+                    .as_ref()
+                    .and_then(|tcp| tcp.options.stamps)
+                    .filter(|stamps| stamps.mask.rx)
+                    .map(|stamps| stamps.domain)
+            } else {
+                None
+            };
             let member = record.shared.as_mut().unwrap();
             let key = member.user;
             if member.layered {
                 member.queued = false;
-                return SharedTaken::Readable { key, socket };
+                return (SharedTaken::Readable { key, socket }, None);
             }
             let limit = room(key).min(out.len());
             let out = &mut out[..limit];
             debug_assert!(!out.is_empty());
-            // SAFETY: a live socket and a writable buffer of `out.len()`.
-            let n =
-                unsafe { libc::recv(fd, out.as_mut_ptr().cast(), out.len(), libc::MSG_DONTWAIT) };
-            if n > 0 {
-                let len = n as usize;
-                if len == out.len() || record.read_terminal {
-                    // It may hold more, or EOF/error already arrived on this
-                    // edge: keep it queued behind peers until recv observes it.
-                    ready.push_back(socket);
-                } else {
-                    // A short read drained it; the next byte is a new edge.
-                    member.queued = false;
-                }
-                return SharedTaken::Bytes { key, len };
-            }
-            let errno = if n == 0 {
-                0
+            let read_result = if let Some(domain) = rx_domain {
+                super::tcp::stamps::recv_stamped_fd(fd, out, domain, libc::MSG_DONTWAIT)
             } else {
-                io::Error::last_os_error().raw_os_error().unwrap_or(0)
+                // SAFETY: a live socket and a writable buffer of `out.len()`.
+                let n = unsafe {
+                    libc::recv(fd, out.as_mut_ptr().cast(), out.len(), libc::MSG_DONTWAIT)
+                };
+                if n >= 0 {
+                    Ok((n as usize, None))
+                } else {
+                    Err(io::Error::last_os_error().raw_os_error().unwrap_or(0))
+                }
             };
-            match errno {
-                libc::EINTR => ready.push_front(socket),
-                libc::EAGAIN => member.queued = false,
-                _ => {
+            match read_result {
+                Ok((len, stamp)) if len > 0 => {
+                    if len == out.len() || record.read_terminal {
+                        // It may hold more, or EOF/error already arrived on this
+                        // edge: keep it queued behind peers until recv observes it.
+                        ready.push_back(socket);
+                    } else {
+                        // A short read drained it; the next byte is a new edge.
+                        member.queued = false;
+                    }
+                    return (SharedTaken::Bytes { key, len }, stamp);
+                }
+                Ok(_) => {
                     member.queued = false;
                     member.done = true;
-                    return if n == 0 {
-                        SharedTaken::Ended { key }
-                    } else {
-                        SharedTaken::Failed { key, errno }
-                    };
+                    if let Some(errno) =
+                        record.tcp.as_mut().and_then(|tcp| tcp.pending_error.take())
+                    {
+                        return (SharedTaken::Failed { key, errno }, None);
+                    }
+                    return (SharedTaken::Ended { key }, None);
+                }
+                Err(libc::EINTR) => ready.push_front(socket),
+                Err(libc::EAGAIN) => {
+                    member.queued = false;
+                    if let Some(errno) =
+                        record.tcp.as_mut().and_then(|tcp| tcp.pending_error.take())
+                    {
+                        member.done = true;
+                        return (SharedTaken::Failed { key, errno }, None);
+                    }
+                }
+                Err(errno) => {
+                    member.queued = false;
+                    member.done = true;
+                    return (SharedTaken::Failed { key, errno }, None);
                 }
             }
         }
@@ -549,9 +699,10 @@ impl Sockets {
         Ok(())
     }
 
-    /// Take the write half `key` back and close it. Its queued name is
-    /// forgotten, so a later socket in its slot is never named by it. Returns
-    /// whether the socket's last half closed.
+    /// Take the write half `key` back and close it. Its queued name and any
+    /// uncollected TX timestamps are forgotten, so a later socket under its
+    /// slot or key never sees stale completions. Returns whether the socket's
+    /// last half closed.
     pub fn shared_unlend(&mut self, key: u64) -> bool {
         let Some(writer) = self.record_mut(key).lent.take() else {
             return false;
@@ -559,10 +710,12 @@ impl Sockets {
         if writer.armed {
             self.waiting -= 1;
         }
+        let set = self.sets.entries.get_mut(&writer.set).unwrap();
         if writer.queued {
-            let set = self.sets.entries.get_mut(&writer.set).unwrap();
             set.writable.retain(|&queued| queued != key);
         }
+        set.tx_stamps.retain(|stamp| stamp.key != writer.user);
+        set.errqueue_reschedule.retain(|&queued| queued != key);
         self.release(key)
     }
 
@@ -599,6 +752,9 @@ impl Sockets {
     /// Send `prefix` then `tail` on the lent write half `key` without
     /// waiting. Nothing of either slice is kept past the call.
     pub fn shared_send(&mut self, key: u64, prefix: &[u8], tail: &[u8]) -> SharedSent {
+        if let Some(errno) = self.take_pending_error(key) {
+            return SharedSent::Failed(errno);
+        }
         let fd = self.record(key).fd.as_raw_fd();
         let flags = libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT;
         loop {
@@ -620,7 +776,11 @@ impl Sockets {
                 }
             };
             if n >= 0 {
-                return SharedSent::Committed(n as usize);
+                let committed = n as usize;
+                if committed > 0 {
+                    self.advance_tx_cursor(key, committed);
+                }
+                return SharedSent::Committed(committed);
             }
             match io::Error::last_os_error().raw_os_error().unwrap_or(0) {
                 libc::EINTR => {}

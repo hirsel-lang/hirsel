@@ -88,3 +88,125 @@ fn p3_s1_tls_accept_leaves_notsent_lowat_unchanged_and_explicit_listen_with_appl
     let _ = c2.peer.joined().unwrap();
     unsafe { hirsel_core_socket_drop(&raw mut *run.context, explicit_server.listener) };
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn p3_s3_law4_tls_connect_and_accept_refuse_stamped_sockets() {
+    use hirsel_core_net::tcp_options::{
+        OPTION_UNSUPPORTED, TimestampConfig, TimestampDomain, TimestampMask,
+    };
+
+    let mut run = Run::new();
+    let mut stamped = TcpOptions::defaults();
+    stamped.stamps = Some(TimestampConfig {
+        domain: TimestampDomain::Software,
+        mask: TimestampMask {
+            rx: true,
+            tx_sw: true,
+            ..TimestampMask::default()
+        },
+    });
+    let abi = TcpOptionsAbi::encode(&stamped, run.clock);
+
+    // 1. Server side: accepted socket from stamped listener is refused by tls.hello with OPTION_UNSUPPORTED.
+    let l = unsafe {
+        hirsel_core_host_listen_with(
+            &raw mut *run.context,
+            run.net,
+            0,
+            0,
+            0x7f000001,
+            0,
+            8,
+            &abi,
+            1,
+        )
+    };
+    assert_eq!(l.error, IoError::OK);
+    let server = Server {
+        listener: l.value,
+        port: l.port,
+    };
+    let c1 = client(server.port, Some("alpha.test"), &[b"http/1.1"]);
+    let accepted = run.take(&server, &c1);
+    let hello = run.hello(accepted);
+    assert_eq!(
+        hello.error,
+        IoError {
+            tag: 8,
+            code: OPTION_UNSUPPORTED,
+        },
+        "tls.hello/accept must refuse stamped socket with OPTION_UNSUPPORTED"
+    );
+    let _ = c1.peer.joined();
+    unsafe { hirsel_core_socket_drop(&raw mut *run.context, server.listener) };
+
+    // 2. Client side: stamped socket from connect_with is refused by tls.connect with OPTION_UNSUPPORTED.
+    let plain_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let plain_port = plain_listener.local_addr().unwrap().port();
+    let c2 = unsafe {
+        hirsel_core_host_connect_with(
+            &raw mut *run.context,
+            run.net,
+            0,
+            0,
+            0x7f000001,
+            plain_port,
+            &abi,
+            0,
+            0,
+            0,
+            1,
+        )
+    };
+    assert_eq!(c2.error, IoError::OK);
+    let _accepted_plain = plain_listener.accept().unwrap();
+    let mut protocol_out = [0u8; 255];
+    let mut protocol = Buffer {
+        data: protocol_out.as_mut_ptr(),
+        len: 0,
+        capacity: protocol_out.len(),
+    };
+    let mut peer_out = [0u8; 32];
+    let empty_view = hirsel_rt_kernel::process::View {
+        data: ptr::null(),
+        len: 0,
+    };
+    let empty_buf = Buffer {
+        data: ptr::null_mut(),
+        len: 0,
+        capacity: 0,
+    };
+    let name = b"alpha.test";
+    let name_view = hirsel_rt_kernel::process::View {
+        data: name.as_ptr(),
+        len: name.len(),
+    };
+    let outcome = unsafe {
+        hirsel_core_host_tls_connect(
+            &raw mut *run.context,
+            run.net,
+            c2.value,
+            &name_view,
+            0,
+            &empty_buf,
+            &empty_view,
+            &empty_view,
+            0,
+            &mut protocol,
+            &mut peer_out,
+            0,
+            0,
+            0,
+            1,
+        )
+    };
+    assert_eq!(
+        outcome.error,
+        IoError {
+            tag: 8,
+            code: OPTION_UNSUPPORTED,
+        },
+        "tls.connect must refuse stamped socket with OPTION_UNSUPPORTED"
+    );
+}

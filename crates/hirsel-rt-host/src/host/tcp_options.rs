@@ -9,7 +9,7 @@ use crate::{
 };
 use hirsel_core_net::tcp_options::{
     OPTION_UNSUPPORTED, TcpEffectiveOptions, TcpEffectiveOptionsAbi, TcpKeepalive, TcpOptionUpdate,
-    TcpOptions, validate_tcp_option_update, validate_tcp_options,
+    TcpOptions, TimestampDomain, validate_tcp_option_update, validate_tcp_options,
 };
 use hirsel_rt_kernel::provider::{Outcome, Request};
 use hirsel_rt_reactor::{TcpKernelAllowance, TcpKernelCharge, TcpSocketState};
@@ -124,8 +124,19 @@ pub(crate) fn check_open_allowances(opts: &TcpOptions) -> Result<TcpKernelCharge
             return Err(TcpOptionError::Exhausted);
         }
     }
-    if opts.stamps.is_some() {
-        return Err(TcpOptionError::Unsupported);
+    if let Some(stamps) = opts.stamps {
+        if matches!(stamps.domain, TimestampDomain::Hardware) {
+            let hw_allowed = hirsel_rt_reactor::timestamp_settings()
+                .map_err(|e| TcpOptionError::Errno(e.raw_os_error().unwrap_or(libc::EINVAL)))?
+                .hw_timestamps;
+            if !hw_allowed {
+                return Err(TcpOptionError::Exhausted);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            return Err(TcpOptionError::Unsupported);
+        }
     }
     Ok(charge)
 }
@@ -267,8 +278,8 @@ pub(crate) fn apply_tcp_options(
         }
     }
 
-    if opts.stamps.is_some() {
-        return Err(TcpOptionError::Unsupported);
+    if let Some(stamps) = opts.stamps {
+        crate::host::tcp_stamps::apply_socket_timestamps(fd, stamps, role)?;
     }
     Ok(())
 }
@@ -318,13 +329,7 @@ pub(crate) unsafe fn open_tcp_socket(
     let key = unsafe { register_socket(n, owned) }.map_err(TcpOptionError::Errno)?;
     // SAFETY: `key` was just inserted into `n.sockets`.
     unsafe {
-        (*n.sockets).set_tcp_state(
-            key,
-            TcpSocketState {
-                options: opts,
-                charge: Some(charge),
-            },
-        );
+        (*n.sockets).set_tcp_state(key, TcpSocketState::new(opts, Some(charge)));
     }
     Ok(key)
 }

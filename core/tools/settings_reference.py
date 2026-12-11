@@ -298,7 +298,11 @@ def network_reference():
                     f'{owner} binds this `{kind}` {boundary}. {prose}\n')
 
     for prose, name, kind in fields(schema, "NetSettings"):
-        add("Net", f"host.net.{name}", kind, "when creating the reactor", prose)
+        boundary = {
+            "hw_timestamps": "at the first stamped net open",
+            "tx_stamp_queue": "at the first SharedReceive open",
+        }.get(name, "when creating the reactor")
+        add("Net", f"host.net.{name}", kind, boundary, prose)
     for prose, name, kind in fields(schema, "UdpSettings"):
         boundary = {
             "kernel_bytes": "at the first native UDP open",

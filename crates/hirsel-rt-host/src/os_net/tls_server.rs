@@ -58,6 +58,13 @@ unsafe fn hello_step(request: *mut Request, token: u64, first: bool) -> Step {
         let state = &mut *hello.state.cast::<HelloState>();
         let sockets = &mut *hello.network.sockets;
         if first {
+            if sockets.has_tcp_stamps(key) {
+                return hello_finish(
+                    hello,
+                    key,
+                    crate::net::other_code(hirsel_core_net::tcp_options::OPTION_UNSUPPORTED),
+                );
+            }
             state.acceptor = Some(rustls::server::Acceptor::default());
         } else {
             sockets.disarm(key, false);
@@ -119,6 +126,13 @@ unsafe fn accept_step(request: *mut Request, token: u64, first: bool) -> Step {
         let sockets = &mut *tls.network.sockets;
         let fd = sockets.fd(key);
         if first {
+            if sockets.has_tcp_stamps(key) {
+                return accept_finish(
+                    tls,
+                    key,
+                    crate::net::other_code(hirsel_core_net::tcp_options::OPTION_UNSUPPORTED),
+                );
+            }
             // A Hello this provider did not read has no handshake to resume.
             let Some(client_hello) = state.client_hello.take() else {
                 return accept_finish(tls, key, crate::net::tls_failure(4, 0));

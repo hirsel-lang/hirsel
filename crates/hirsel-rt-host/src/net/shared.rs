@@ -29,10 +29,15 @@ pub use read::{
     hirsel_core_host_shared_credit, hirsel_core_host_shared_remove, hirsel_core_host_shared_take,
 };
 mod served;
+mod stamps;
 pub use local::{
     hirsel_core_host_shared_forget, hirsel_core_host_shared_reserve, hirsel_core_host_shared_watch,
 };
 pub use served::Completions;
+pub use stamps::{
+    hirsel_core_host_shared_send_stamped, hirsel_core_host_shared_take_stamped,
+    hirsel_core_host_shared_tx_stamp, hirsel_core_host_shared_tx_stamps_dropped,
+};
 
 /// The carrier tag of a shared receive: above every socket carrier and UDP
 /// handle, below a process handle.
@@ -69,6 +74,8 @@ struct Writer {
     blocked: bool,
     /// Committed TLS ciphertext is still on its way to the socket.
     flushing: bool,
+    /// The socket has TX timestamping enabled: counts as an outside wait while registered.
+    tx_stamped: bool,
     /// A served socket's half: a blocked send's bytes are with its server.
     served: Option<served::Sender>,
 }
@@ -155,11 +162,10 @@ impl SharedReceives for Sets {
             set.armed
                 && (set.members.values().any(|member| {
                     member.done.is_none() && member.credit != Some(0) && member.served.is_none()
-                }) || set
-                    .writers
-                    .values()
-                    .any(|writer| (writer.blocked || writer.flushing) && writer.served.is_none())
-                    || set.local.reserving())
+                }) || set.writers.values().any(|writer| {
+                    (writer.blocked || writer.flushing || writer.tx_stamped)
+                        && writer.served.is_none()
+                }) || set.local.reserving())
                 && unsafe { hirsel_rt_kernel::channel::open(set.channel) }
         })
     }
@@ -381,6 +387,7 @@ pub unsafe extern "C" fn hirsel_core_host_shared_add_writer(
                     carrier: half,
                     blocked: false,
                     flushing: false,
+                    tx_stamped: false,
                     served: Some(Set::lend_served(provider)),
                 },
             );
@@ -390,7 +397,13 @@ pub unsafe extern "C" fn hirsel_core_host_shared_add_writer(
             hirsel_core_socket_drop(context, half);
             return crate::os_net::error(libc::EINVAL);
         }
+        let mut tx_stamped = false;
         if let Some(source) = source(files, half) {
+            tx_stamped = (*files)
+                .sockets
+                .tcp_options(source)
+                .and_then(|opts| opts.stamps)
+                .is_some_and(|stamps| stamps.mask.any_tx());
             let lent = (*files).sockets.poller().and_then(|poller| {
                 (*files).sockets.shared_lend(set.reactor, source, name)?;
                 Ok(poller)
@@ -411,6 +424,7 @@ pub unsafe extern "C" fn hirsel_core_host_shared_add_writer(
                 carrier: half,
                 blocked: false,
                 flushing: false,
+                tx_stamped,
                 served: None,
             },
         );

@@ -628,3 +628,263 @@ int main(void) {{ assert(hirsel_core_run(wire_config(), entry) == 0); return 0; 
         );
     }
 }
+
+#[test]
+fn p3_tcp_stamps_native_cranelift_and_llvm() {
+    let source = r#"
+fn p3_stamps_native(n: Net, c: Clock) -> u64 waits {
+    // 1. Default host.net.hw_timestamps = false refuses Hardware with Exhausted.
+    let hw_opts = TcpOptions(
+        nodelay: true,
+        quick_ack: false,
+        keepalive: None,
+        user_timeout_ms: 0,
+        notsent_lowat: 0,
+        recv_bytes: 0,
+        send_bytes: 0,
+        busy_poll_us: 0,
+        stamps: Some(Stamps(
+            clock: c,
+            domain: Hardware,
+            mask: TimestampMask(rx: true, tx_sched: false, tx_sw: false, tx_hw: false, tx_ack: false),
+        )),
+    )
+    let hw_refused = match host.listen_with(n, Addr(ip: V4(127u8, 0u8, 0u8, 1u8), port: 0u16), 8u16, hw_opts) {
+        Error(Exhausted) => true,
+        _ => false,
+    }
+    if !hw_refused { return 1 }
+
+    // 2. Unstamped socket refuses recv_stamped with Other(22).
+    let (plain_l0, plain_addr) = result.unwrap(
+        host.listen_with(n, Addr(ip: V4(127u8, 0u8, 0u8, 1u8), port: 0u16), 8u16, net.tcp_defaults()),
+    )
+    let mut plain_l = take plain_l0
+    let plain_c = result.unwrap(host.connect_with(n, plain_addr, net.tcp_defaults(), Never))
+    let (plain_s, _) = result.unwrap(host.accept(mut plain_l, Never))
+    let (plain_r0, plain_w) = net.split(take plain_s)
+    let mut plain_r = take plain_r0
+    let mut plain_buf: Bytes = list.with_capacity(64)
+    let invalid_recv = match host.recv_stamped(mut plain_r, mut plain_buf, 64u64, Never) {
+        Error(Other(code)) => code == 22u32,
+        _ => false,
+    }
+    let _ = take plain_r
+    let _ = take plain_w
+    let _ = take plain_c
+    let _ = take plain_l
+    if !invalid_recv { return 2 }
+
+    // 3. Software RX + TX timestamps on SharedReceive via note channel wakeups (Linux)
+    //    or honest Other(OPTION_UNSUPPORTED) refusal (Darwin).
+    let stamp_opts = TcpOptions(
+        nodelay: true,
+        quick_ack: false,
+        keepalive: None,
+        user_timeout_ms: 0,
+        notsent_lowat: 0,
+        recv_bytes: 0,
+        send_bytes: 0,
+        busy_poll_us: 0,
+        stamps: Some(Stamps(
+            clock: c,
+            domain: Software,
+            mask: TimestampMask(rx: true, tx_sched: true, tx_sw: true, tx_hw: false, tx_ack: true),
+        )),
+    )
+    let (l0, addr) = match host.listen_with(n, Addr(ip: V4(127u8, 0u8, 0u8, 1u8), port: 0u16), 8u16, stamp_opts) {
+        Ok(take pair) => take pair,
+        Error(Other(code)) => {
+            if code == net.OPTION_UNSUPPORTED { return 77 } else { return 30 }
+        },
+        Error(_) => return 31,
+    }
+    let mut l = take l0
+    let client = result.unwrap(host.connect_with(n, addr, stamp_opts, Never))
+    let (server, _) = result.unwrap(host.accept(mut l, Never))
+
+    let (cr, cw) = net.split(take client)
+    let (sr, sw) = net.split(take server)
+
+    let (tx_note, rx_note): (Sender[u64], Receiver[u64]) = channel.new(16)
+    let mut set = result.unwrap(host.shared_receive(tx_note, 999u64))
+    result.unwrap(host.shared_add(mut set, take cr, 1u64))
+    result.unwrap(host.shared_add_writer(mut set, take cw, 1u64))
+    result.unwrap(host.shared_add(mut set, take sr, 2u64))
+    result.unwrap(host.shared_add_writer(mut set, take sw, 2u64))
+
+    let mut rc: u64 = 77
+
+    // Stamped send from client (key 1): 11 bytes -> seq == 10.
+    let (sent1, seq1) = result.unwrap(
+        host.shared_send_stamped(mut set, 1u64, b"hello", b" world"),
+    )
+    if sent1 != 11u64 || seq1 != 10u32 { rc = 7 }
+
+    // Wait on note channel for server RX stamp and client TX stamps (Sched | Software | Ack).
+    let mut rx_total: u64 = 0
+    let mut saw_sched = false
+    let mut saw_sw = false
+    let mut saw_ack = false
+    let mut buf: Bytes = list.with_capacity(64)
+    while rc == 77 && !(rx_total == 11u64 && saw_sched && saw_sw && saw_ack) {
+        let mut progress = true
+        while rc == 77 && progress {
+            progress = false
+            list.clear(mut buf)
+            match host.shared_take_stamped(mut set, mut buf) {
+                Ok((k, len, st_opt)) => {
+                    progress = true
+                    if k == 2u64 && len > 0u64 {
+                        match st_opt {
+                            Some(rx_st) => {
+                                let dom_ok = match rx_st.domain {
+                                    Software => true,
+                                    Hardware => false,
+                                }
+                                let qual_ok = match rx_st.quality {
+                                    Coalesced => true,
+                                    _ => false,
+                                }
+                                if !dom_ok {
+                                    rc = 8
+                                } else if !qual_ok {
+                                    rc = 9
+                                } else if rx_st.ns == 0u64 {
+                                    rc = 10
+                                } else {
+                                    rx_total = rx_total + len
+                                }
+                            },
+                            None => { rc = 11 },
+                        }
+                    }
+                },
+                Error(TimedOut) => {},
+                Error(_) => { rc = 12 },
+            }
+            if rc == 77 {
+                match host.shared_tx_stamp(mut set) {
+                    Ok(ts) => {
+                        progress = true
+                        if ts.key != 1u64 || ts.seq != seq1 || ts.ns == 0u64 {
+                            rc = 13
+                        } else {
+                            let dom_ok = match ts.domain {
+                                Software => true,
+                                Hardware => false,
+                            }
+                            if !dom_ok {
+                                rc = 14
+                            } else {
+                                match ts.stage {
+                                    Sched => { saw_sched = true },
+                                    Software => { saw_sw = true },
+                                    Ack => { saw_ack = true },
+                                    Hardware => { rc = 15 },
+                                }
+                            }
+                        }
+                    },
+                    Error(TimedOut) => {},
+                    Error(_) => { rc = 16 },
+                }
+            }
+        }
+        if rc == 77 && !(rx_total == 11u64 && saw_sched && saw_sw && saw_ack) {
+            match channel.receive(rx_note) {
+                Ok(note) => {
+                    if note != 999u64 { rc = 18 }
+                },
+                Error(_) => { rc = 17 },
+            }
+        }
+    }
+
+    // Confirm socket is STILL healthy after EPOLLERR by sending a reply back from server (key 2) to client (key 1).
+    if rc == 77 {
+        let (sent2, seq2) = result.unwrap(
+            host.shared_send_stamped(mut set, 2u64, b"ok", b""),
+        )
+        if sent2 != 2u64 || seq2 != 1u32 { rc = 19 }
+        let mut got_client_rx = false
+        while rc == 77 && !got_client_rx {
+            list.clear(mut buf)
+            match host.shared_take_stamped(mut set, mut buf) {
+                Ok((k, len, st_opt)) => {
+                    if k == 1u64 && len == 2u64 {
+                        match st_opt {
+                            Some(rx_st) => {
+                                if rx_st.ns == 0u64 { rc = 20 } else { got_client_rx = true }
+                            },
+                            None => { rc = 24 },
+                        }
+                    }
+                },
+                Error(TimedOut) => {
+                    match channel.receive(rx_note) {
+                        Ok(_) => {},
+                        Error(_) => { rc = 21 },
+                    }
+                },
+                Error(_) => { rc = 22 },
+            }
+        }
+    }
+    if rc == 77 && host.shared_tx_stamps_dropped(set) != 0u64 { rc = 23 }
+
+    let _ = take set
+    let _ = take l
+    rc
+}
+"#;
+    let (program, names) = SourceProgram::lower(source, None);
+    wf::module(&program).unwrap();
+    let symbol = program
+        .identity(program.functions[names["p3_stamps_native"].index()].instance)
+        .symbol();
+    for backend in [Backend::Cranelift, Backend::Llvm] {
+        let engine = Engine {
+            program: &program,
+            backend,
+        };
+        let scratch = NativeArtifacts::new();
+        fs::write(
+            scratch.path().join("input.o"),
+            engine.object(false, false, false),
+        )
+        .unwrap();
+        let caller = format!(
+            r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <assert.h>
+#include "hirsel_core_rt.h"
+{binding}
+{sites}
+typedef struct {{ uint64_t value; uint8_t status; }} WireResult;
+extern WireResult {symbol}(HirselCoreContext *, uint64_t, uint64_t, uint64_t);
+static uint8_t entry(HirselCoreContext *ctx, const HirselCoreProcessConfig *cfg, HirselCoreMainResult *out) {{
+    (void)cfg; (void)out;
+    WireResult r = {symbol}(ctx, 1, 2, 0);
+    if (r.status != 0 || r.value != 77) {{
+        fprintf(stderr, "p3_stamps_native failed: status=%d value=%llu\n", r.status, (unsigned long long)r.value);
+        return 1;
+    }}
+    return 0;
+}}
+int main(void) {{ assert(hirsel_core_run(wire_config(), entry) == 0); return 0; }}
+"#,
+            binding = hirsel_core_program_tests::wire_socket::BINDINGS,
+            sites = program.site_bindings(),
+        );
+        let executable = link_program(&scratch, &caller);
+        let output = std::process::Command::new(executable).output().unwrap();
+        assert!(
+            output.status.success(),
+            "backend={backend:?}\n{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}

@@ -31,6 +31,40 @@ pub struct TcpKernelCharge {
 pub struct TcpSocketState {
     pub options: TcpOptions,
     pub charge: Option<TcpKernelCharge>,
+    /// Wrapping mod `2^32` committed TX byte cursor for Linux `SOF_TIMESTAMPING_OPT_ID`
+    /// correlation (`seq = old_cursor.wrapping_add(committed as u32).wrapping_sub(1)`).
+    pub tx_byte_cursor: u32,
+    /// True once `SOF_TIMESTAMPING_OPT_ID` has been armed on a connected/accepted TX-stamped
+    /// TCP socket, so `EPOLLERR` drains `MSG_ERRQUEUE` and checks `SO_ERROR`.
+    pub tx_opt_id_armed: bool,
+    /// Real socket error observed via `SO_ERROR` after draining `MSG_ERRQUEUE`.
+    pub pending_error: Option<i32>,
+}
+
+impl TcpSocketState {
+    pub const fn new(options: TcpOptions, charge: Option<TcpKernelCharge>) -> Self {
+        Self {
+            options,
+            charge,
+            tx_byte_cursor: 0,
+            tx_opt_id_armed: false,
+            pending_error: None,
+        }
+    }
+
+    pub const fn new_accepted(options: TcpOptions, charge: Option<TcpKernelCharge>) -> Self {
+        let tx_opt_id_armed = match options.stamps {
+            Some(st) => st.mask.any_tx(),
+            None => false,
+        };
+        Self {
+            options,
+            charge,
+            tx_byte_cursor: 0,
+            tx_opt_id_armed,
+            pending_error: None,
+        }
+    }
 }
 
 impl TcpKernelAllowance {

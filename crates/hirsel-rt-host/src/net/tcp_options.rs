@@ -739,77 +739,57 @@ pub unsafe extern "C" fn hirsel_core_host_recv_stamped(
             (*operand).len = new_len;
             return outcome;
         }
-        if recording_active(None) {
+        let files = host_file::files(context);
+        if super::tcp_info::recording_active_for(files, Some(key)) {
             return other_code(RECORDING_UNSUPPORTED);
         }
-        other_code(OPTION_UNSUPPORTED)
-    }
-}
-
-/// # Safety
-/// Live shared receive, writable Bytes carrier, and writable 16-byte `RxStampAbi` out slot.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_host_shared_take_stamped(
-    context: *mut Context,
-    _shared: u64,
-    _operand: *mut Buffer,
-    stamp_out: *mut RxStampAbi,
-    _site: u64,
-) -> Outcome {
-    unsafe {
-        hirsel_rt_kernel::process::deny_describe_capability(context);
-        stamp_out.write(RxStampAbi::encode(None));
-        if recording_active(None) {
-            return other_code(RECORDING_UNSUPPORTED);
+        #[cfg(feature = "sim-world")]
+        if (*files).sim_sockets.contains_key(&(key & !3)) {
+            return other_code(OPTION_UNSUPPORTED);
         }
-        other_code(OPTION_UNSUPPORTED)
+        if (*files).exec_pipes.contains_key(&key)
+            || (*files).datagrams.contains_key(&key)
+            || crate::udp_net::is_socket(key)
+            || crate::exec_runtime::is_proc(key)
+            || shared::is_shared(key)
+            || (*files).tls_sessions.contains_key(&(key & !3))
+        {
+            return other_code(libc::EINVAL as u32);
+        }
+        let has_rx_stamps = (*files)
+            .sockets
+            .tcp_options(key)
+            .and_then(|opts| opts.stamps)
+            .is_some_and(|stamps| stamps.mask.rx);
+        if !has_rx_stamps {
+            return other_code(libc::EINVAL as u32);
+        }
+        let provider = socket_provider(context, key);
+        if !crate::os::is_os_provider(&provider) {
+            return other_code(OPTION_UNSUPPORTED);
+        }
+        let mut buffer = *operand;
+        let max = usize::try_from(max_receive).unwrap_or(usize::MAX);
+        buffer.capacity = buffer.capacity.min(buffer.len.saturating_add(max));
+        let (outcome, new_len) = served_socket_op(
+            context,
+            provider,
+            RECV_STAMPED,
+            key,
+            buffer,
+            max_receive,
+            until_kind,
+            clock,
+            deadline_ns,
+            (0, 0, 0, 0),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            stamp_out,
+            site,
+        );
+        (*operand).len = new_len;
+        outcome
     }
-}
-
-/// # Safety
-/// Live shared receive, member name, and pinned prefix/tail Bytes carriers.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_host_shared_send_stamped(
-    context: *mut Context,
-    _shared: u64,
-    _name: u64,
-    _prefix: *const Buffer,
-    _tail: *const Buffer,
-    _site: u64,
-) -> Outcome {
-    hirsel_rt_kernel::process::deny_describe_capability(context);
-    if recording_active(None) {
-        return other_code(RECORDING_UNSUPPORTED);
-    }
-    other_code(OPTION_UNSUPPORTED)
-}
-
-/// # Safety
-/// Live shared receive and writable 24-byte `TxStampAbi` out slot.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_host_shared_tx_stamp(
-    context: *mut Context,
-    _shared: u64,
-    _out: *mut TxStampAbi,
-    _site: u64,
-) -> Outcome {
-    hirsel_rt_kernel::process::deny_describe_capability(context);
-    if recording_active(None) {
-        return other_code(RECORDING_UNSUPPORTED);
-    }
-    other_code(OPTION_UNSUPPORTED)
-}
-
-/// # Safety
-/// Live shared receive.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_host_shared_tx_stamps_dropped(
-    context: *mut Context,
-    _shared: u64,
-    _site: u64,
-) -> Outcome {
-    hirsel_rt_kernel::process::deny_describe_capability(context);
-    Outcome::default()
 }
 
 /// # Safety

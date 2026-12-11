@@ -27,8 +27,8 @@ pub(crate) use kqueue as sys;
 mod plan;
 mod tls_settings;
 pub use plan::{
-    Choice, Fallback, ReactorPlan, TcpSettings, UdpBackend, UdpSettings, busy_poll_us,
-    slot_pollers, slot_readiness_pollers, tcp_settings,
+    Choice, Fallback, ReactorPlan, TcpSettings, TimestampSettings, UdpBackend, UdpSettings,
+    busy_poll_us, slot_pollers, slot_readiness_pollers, tcp_settings, timestamp_settings,
 };
 use plan::{NetworkSettings, TurnPlan};
 pub use tls_settings::{TlsSettingFailure, TlsSettings, TlsSettingsError};
@@ -950,7 +950,7 @@ pub use socket_send::SocketSend;
 mod dispatch;
 use dispatch::Edges;
 mod shared;
-pub use shared::{SharedSent, SharedTaken};
+pub use shared::{SharedSent, SharedSentStamped, SharedTaken};
 mod tcp;
 mod tcp_info;
 

@@ -1,7 +1,7 @@
 //! Linux try-first socket attempts. Go's SO_ERROR + getpeername sequence rejects
 //! spurious writable connect events; combined interests live in core-net.
 mod addr;
-use crate::host::tcp_options;
+use crate::host::{tcp_options, tcp_stamps};
 mod tls_client;
 mod tls_server;
 use addr::{address, decoded, query_address};
@@ -309,6 +309,7 @@ unsafe fn attempt(request: &mut Request, n: &mut NetworkRequest, first: bool) ->
             TCP_SET_OPTION | TCP_QUICK_ACK | TCP_OPTIONS => {
                 return Some(tcp_options::step_tcp_option_op(request, sockets));
             }
+            RECV_STAMPED => return tcp_stamps::attempt_recv_stamped(request, n),
             LOCAL_ADDR | PEER_ADDR => {
                 query_address(sockets.fd(key), request.operation, &mut n.address)
             }
@@ -402,10 +403,7 @@ unsafe fn attempt(request: &mut Request, n: &mut NetworkRequest, first: bool) ->
                             len,
                         ) as isize
                     }) {
-                        Ok(_) => Ok(Outcome {
-                            value: key,
-                            ..Outcome::default()
-                        }),
+                        Ok(_) => tcp_stamps::finalize_connected_timestamps(&mut *n.sockets, key),
                         Err(libc::EINPROGRESS) => return None,
                         Err(e) => Err(e),
                     }
@@ -435,10 +433,7 @@ unsafe fn attempt(request: &mut Request, n: &mut NetworkRequest, first: bool) ->
                                     &mut len,
                                 ) as isize
                             }) {
-                                Ok(_) => Ok(Outcome {
-                                    value: key,
-                                    ..Outcome::default()
-                                }),
+                                Ok(_) => tcp_stamps::finalize_connected_timestamps(sockets, key),
                                 Err(libc::ENOTCONN) => return None,
                                 Err(e) => Err(e),
                             }
@@ -486,10 +481,7 @@ unsafe fn attempt(request: &mut Request, n: &mut NetworkRequest, first: bool) ->
                             });
                             sockets.set_tcp_state(
                                 value,
-                                hirsel_rt_reactor::TcpSocketState {
-                                    options: opts,
-                                    charge: Some(charge),
-                                },
+                                hirsel_rt_reactor::TcpSocketState::new_accepted(opts, Some(charge)),
                             );
                             #[cfg(hirsel_fault_laws)]
                             if let Some(id) = wire_connection {
@@ -698,6 +690,8 @@ unsafe fn attempt(request: &mut Request, n: &mut NetworkRequest, first: bool) ->
                                 // Linux stream short reads drain the readable prefix.
                                 sockets.mark_read_drained(key);
                             }
+                        } else if !pipe && count > 0 {
+                            sockets.advance_tx_cursor(key, count as usize);
                         }
                         Ok(Outcome {
                             value: count as u64,
@@ -776,7 +770,7 @@ pub unsafe fn step(request: *mut Request, token: u64, first: bool) -> Step {
         }
         let drained = first
             && (request.operation == RECV_READY
-                || (request.operation == RECV_BOUNDED
+                || (matches!(request.operation, RECV_BOUNDED | RECV_STAMPED)
                     && request.buffer.len < request.buffer.capacity))
             && (*n.sockets).read_drained(request.handle)
             && n.tls
@@ -866,6 +860,13 @@ unsafe fn tls_step(request: *mut Request, token: u64, first: bool) -> Step {
         let sockets = &mut *n.sockets;
         let s = &mut *tls.state.cast::<HandshakeState>();
         if first {
+            if sockets.has_tcp_stamps(key) {
+                return tls_finish(
+                    tls,
+                    key,
+                    crate::net::other_code(hirsel_core_net::tcp_options::OPTION_UNSUPPORTED),
+                );
+            }
             let mut byte = 0u8;
             let peek = libc::recv(
                 sockets.fd(key),

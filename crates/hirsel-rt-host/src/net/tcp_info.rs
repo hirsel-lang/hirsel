@@ -10,7 +10,7 @@ use hirsel_rt_reactor::TcpInfoError;
 /// Outside a unit task (e.g. direct `Tape` runtime fixtures), fall back to `files.net_tape`
 /// and the socket route's provider.
 #[inline]
-unsafe fn recording_active_for(files: *mut host_file::Files, key: Option<u64>) -> bool {
+pub(super) unsafe fn recording_active_for(files: *mut host_file::Files, key: Option<u64>) -> bool {
     #[cfg(feature = "record")]
     {
         if hirsel_rt_kernel::tasks::current_group().is_some() {

@@ -43,6 +43,12 @@ impl Ready {
     pub const fn is_read_closed(self) -> bool {
         self.0 & sys::READ_CLOSED != 0
     }
+    pub const fn is_error(self) -> bool {
+        self.0 & sys::ERROR != 0
+    }
+    pub const fn is_hang_up(self) -> bool {
+        self.0 & sys::HANG_UP != 0
+    }
     /// An error or a hang-up: every direction's waiter learns of it.
     pub const fn is_failed(self) -> bool {
         self.0 & (sys::ERROR | sys::HANG_UP) != 0

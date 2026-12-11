@@ -1034,6 +1034,24 @@ Net binds this `PollOrder` when creating the reactor. Rotating starts with a wai
 
 Net binds this `u32` when creating the reactor. Defaults to 0 microseconds. Accepts 0 through 50,000; values above 50,000 refuse startup. Any socket request with `busy_poll_us` above this ceiling returns Exhausted.
 
+<a id="host-net-hw-timestamps"></a>
+
+## `host.net.hw_timestamps`
+
+Net binds this `bool` at the first stamped net open. Defaults to false. When false, any `TimestampDomain::Hardware` socket request returns Exhausted. NIC `SIOCSHWTSTAMP` setup is performed by the host at boot, never by guest processes.
+
+<a id="host-net-tx-stamp-queue"></a>
+
+## `host.net.tx_stamp_queue`
+
+Net binds this `u32` at the first SharedReceive open. Defaults to 256. Accepts 16 through 4,096; values outside that range refuse startup. Per-`SharedReceive` ring cap for queued `TxStamp` completions; overflow drops newest and increments `shared_tx_stamps_dropped`.
+
+<a id="host-net-tx-stamp-batch"></a>
+
+## `host.net.tx_stamp_batch`
+
+Net binds this `u32` when creating the reactor. Defaults to 64. Accepts 1 through 256; values outside that range refuse startup. Maximum `MSG_ERRQUEUE` timestamp entries drained per socket per poller turn.
+
 <a id="host-udp-kernel-bytes"></a>
 
 ## `host.udp.kernel_bytes`

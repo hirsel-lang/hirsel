@@ -113,7 +113,7 @@ unsafe fn add(
 
 impl Set {
     /// Update the taker's allowance and its readiness as one transition.
-    unsafe fn credit(&mut self, name: u64, credit: u64) -> Outcome {
+    pub(super) unsafe fn credit(&mut self, name: u64, credit: u64) -> Outcome {
         let Some(member) = self.members.get_mut(&name) else {
             return crate::os_net::error(libc::ENOENT);
         };
@@ -349,6 +349,63 @@ unsafe fn take_live(set: &mut Set, out: &mut [u8]) -> SharedTaken {
                             errno: pack(got) as i32,
                         }
                     };
+                }
+            }
+        }
+    }
+}
+
+/// The next piece of a live set with an optional `RxStamp` for RX-stamped TCP members.
+pub(super) unsafe fn take_live_stamped(
+    set: &mut Set,
+    out: &mut [u8],
+) -> (SharedTaken, Option<hirsel_core_net::tcp_options::RxStamp>) {
+    // SAFETY: the run pins its files, and a layered member has a session.
+    unsafe {
+        let files = set.files;
+        loop {
+            let (taken, stamp) =
+                (*files)
+                    .sockets
+                    .shared_take_stamped_with_credit(set.reactor, out, |key| {
+                        set.members[&key].credit.unwrap_or(u64::MAX) as usize
+                    });
+            let (key, socket) = match taken {
+                SharedTaken::Readable { key, socket } => (key, socket),
+                taken => return (taken, stamp),
+            };
+            let fd = (*files).sockets.fd(socket);
+            #[expect(
+                clippy::unwrap_used,
+                reason = "a readable member here is layered, so it has a session"
+            )]
+            let stream = (*files).tls_sessions.get_mut(&(socket & !3)).unwrap();
+            let room = out
+                .len()
+                .min(set.members[&key].credit.unwrap_or(u64::MAX) as usize);
+            match stream.receive(fd, &mut out[..room]) {
+                None => {}
+                Some(got) if got.error == IoError::OK && got.status == 0 && got.value != 0 => {
+                    (*files).sockets.shared_requeue(socket);
+                    return (
+                        SharedTaken::Bytes {
+                            key,
+                            len: got.value as usize,
+                        },
+                        None,
+                    );
+                }
+                Some(got) => {
+                    (*files).sockets.shared_finish(socket);
+                    let end = if got.error == IoError::OK && got.status == 0 {
+                        SharedTaken::Ended { key }
+                    } else {
+                        SharedTaken::Failed {
+                            key,
+                            errno: pack(got) as i32,
+                        }
+                    };
+                    return (end, None);
                 }
             }
         }
