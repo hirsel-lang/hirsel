@@ -27,16 +27,6 @@ pub fn header_in(tree: pages.PageTree, stream: Bytes) -> Result[format.QueueWind
     Ok(format.read_queue_window(raw) ?=> |_| pages.malformed(0))
 }
 
-fn draft_window[Event: inert + shareable + send](
-    tx: TxState[Event],
-    stream: Bytes,
-) -> Result[format.QueueWindow, types.Failure] {
-    let Some(raw) = transaction_stream(tx, stream) else {
-        return Error(Missing("queue"))
-    }
-    Ok(format.read_queue_window(raw) ?=> |_| pages.malformed(0))
-}
-
 pub fn window_write[Event: inert + shareable + send](
     mut tx: TxState[Event],
     stream: Bytes,
@@ -201,27 +191,69 @@ pub fn append_window[Event: inert + shareable + send](
     disposition: u8,
     reply: Bytes,
 ) -> Result[(), types.Failure] {
-    for trim in grant.trims {
-        let mut donor = draft_window(tx, trim.stream)?
-        if donor.epoch != trim.epoch || donor.cursor != trim.base {
-            return Error(Missing("queue reservation"))
-        }
-        if trim_window(mut tx, trim.stream, mut donor, trim.through)? != trim.charge {
-            return Error(pages.malformed(0))
-        }
-        window_write(mut tx, trim.stream, donor)?
-    }
-    let mut header = draft_window(tx, stream)?
+    let clean = pages.data_row_count(tx.stream_ops.rows) == 0u64 && list.len(tx.below) == 0u64
+    let mut header = grant.header
     if header.binding != grant.binding
         || header.epoch != grant.epoch
         || latest_position(header) != grant.predecessor
         || next_position(grant.predecessor) != Some(p) {
         return Error(Missing("queue reservation"))
     }
+    let mut self_trimmed_count = 0u64
+    let mut self_trimmed_charge = 0u64
+    let mut donors: List[WindowTrimCommit] = list.new()
+    for trim in grant.trims {
+        let first = option.unwrap(next_position(trim.base))
+        let trimmed_count = trim.through - first + 1u64
+        if trim.stream == stream {
+            if header.epoch != trim.epoch || header.cursor != trim.base {
+                return Error(Missing("queue reservation"))
+            }
+            if trim_window(mut tx, trim.stream, mut header, trim.through)? != trim.charge {
+                return Error(pages.malformed(0))
+            }
+            self_trimmed_count += trimmed_count
+            self_trimmed_charge += trim.charge
+        } else {
+            let mut donor = trim.header
+            if donor.epoch != trim.epoch || donor.cursor != trim.base {
+                return Error(Missing("queue reservation"))
+            }
+            if trim_window(mut tx, trim.stream, mut donor, trim.through)? != trim.charge {
+                return Error(pages.malformed(0))
+            }
+            window_write(mut tx, trim.stream, donor)?
+            if clean {
+                types.capacity(list.try_reserve(mut donors, 1u64))?
+                list.push(
+                    mut donors,
+                    WindowTrimCommit(
+                        stream: types.copied(trim.stream)?,
+                        header: donor,
+                        trimmed_count,
+                        trimmed_charge: trim.charge,
+                    ),
+                )
+            }
+        }
+    }
     write_window_entry(mut tx, stream, p, digest, entry_key, bound, disposition, reply)?
+    let added_charge = window_entry_charge(stream, list.len(entry_key), list.len(reply))
     header.latest = Some((p, digest))
-    header.retained_bytes += window_entry_charge(stream, list.len(entry_key), list.len(reply))
-    window_write(mut tx, stream, header)
+    header.retained_bytes += added_charge
+    window_write(mut tx, stream, header)?
+    if clean {
+        tx
+            .window_commit = Some(WindowCommit(
+            stream: types.copied(stream)?,
+            header,
+            added_charge,
+            self_trimmed_count,
+            self_trimmed_charge,
+            donors: take donors,
+        ))
+    }
+    Ok(())
 }
 
 pub fn remove_stream[Event: inert + shareable + send](

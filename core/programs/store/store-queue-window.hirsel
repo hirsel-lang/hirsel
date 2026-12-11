@@ -30,14 +30,22 @@ pub type QueueAdmission =
     | QueueBusy
     | QueueLost
 
-fn queue_is_current(db: Db, owner: QueueOwner) -> bool {
+fn current_live_queue(db: Db, owner: QueueOwner) -> Option[View[txn.LiveQueue]] in db {
     if db.store != owner.store || open_number(db) != owner.opened {
-        return false
+        return None
     }
     let Some(live) = map.get(db.call_streams.queues, owner.stream) else {
-        return false
+        return None
     }
-    live.epoch == owner.epoch && live.claim == owner.claim
+    if live.epoch == owner.epoch && live.claim == owner.claim {
+        Some(live)
+    } else {
+        None
+    }
+}
+
+fn queue_is_current(db: Db, owner: QueueOwner) -> bool {
+    option.is_some(current_live_queue(db, owner))
 }
 
 pub fn queue_owner_active(db: Db, owner: QueueOwner) -> Result[bool, Error] {
@@ -414,6 +422,13 @@ pub fn resume_placed_queue(
     }
     header.epoch = epoch
     failure_result_from_rep(types.capacity(map.try_reserve(mut db.call_streams.queues, 1)))?
+    let live_key = failure_result_from_rep(types.copied(stream))?
+    let entry_charges = load_entry_charges(
+        pages.holder_heads(db.holders)[0].roots.streams,
+        stream,
+        settled,
+        txn.latest_position(header),
+    )?
     let max_streams = db.call_streams.streams_max
     let no_reply: Option[fn(Error) -> bool] = None
     let outcome = store_body_at(
@@ -422,7 +437,7 @@ pub fn resume_placed_queue(
         at,
         None,
         no_reply,
-        scoped fn(mut tx: Tx) -> Result[(), Error] {
+        scoped fn(mut tx: Tx) -> Result[format.QueueWindow, Error] {
             if let Some(token) = view insert {
                 if let Some(added) = view token.insert {
                     failure_result_from_rep(txn.write_reserved_stream_changes(
@@ -441,11 +456,15 @@ pub fn resume_placed_queue(
                     option.unwrap(settled),
                 ))?
             }
-            failure_result_from_rep(txn.window_write(mut tx.inner, stream, next))
+            failure_result_from_rep(txn.window_write(mut tx.inner, stream, next))?
+            Ok(next)
         },
     )?
-    match take outcome {
-        Committed(done) => durable(mut db, done.ticket)?,
+    let committed_header = match take outcome {
+        Committed(done) => {
+            durable(mut db, done.ticket)?
+            done.value
+        },
         Refused(c) => return Error(Full(c)),
         Aborted(Undone(value: take problem, ..)) => return Error(take problem),
         _ => return Error(Missing("queue transfer")),
@@ -456,13 +475,20 @@ pub fn resume_placed_queue(
     drop_queue_reservations(mut db, stream)
     map.insert(
         mut db.call_streams.queues,
-        clone(stream),
-        txn.LiveQueue(claim, epoch, issued: settled, acknowledged: settled),
+        take live_key,
+        txn.LiveQueue(
+            claim,
+            epoch,
+            issued: settled,
+            acknowledged: settled,
+            header: committed_header,
+            entry_charges: take entry_charges,
+        ),
     )
     Ok(QueueReady(
         queue_owner(db, stream, epoch, claim, binding),
         settled,
-        txn.latest_position(header),
+        txn.latest_position(committed_header),
     ))
 }
 
@@ -496,13 +522,10 @@ pub opaque type QueueIssue: shareable + send {
 // H3 may wait on the newest ticket for a whole group.
 pub fn queue_issue(db: Db, owner: QueueOwner, p: u64) -> Result[QueueIssue, Error] {
     healthy(db)?
-    if !queue_is_current(db, owner) {
+    let Some(live) = current_live_queue(db, owner) else {
         return Error(Foreign)
     }
-    let header = failure_result_from_rep(txn.header_in(
-        pages.holder_heads(db.holders)[0].roots.streams,
-        owner.stream,
-    ))?
+    let header = live.header
     if header.epoch != owner.epoch
         || header.binding != owner.binding
         || txn.prefix_below(txn.latest_position(header), Some(p)) {
@@ -547,25 +570,411 @@ fn same_queue_caller(left: Bytes, right: Bytes) -> bool {
     list.len(right) == n + 16u64 && list.slice(left, 0, n) == list.slice(right, 0, n)
 }
 
-fn queue_range_charge(root: Arc[page_layout.Page], prefix: Bytes) -> u64 {
-    let end = match txn.stream_prefix_end(prefix) {
-        Some(next) => page_layout.charge_before(root, next),
-        None => {
-            let (_, charge) = page_layout.totals(root);
-            charge
+fn load_entry_charges(
+    tree: pages.PageTree,
+    stream: Bytes,
+    cursor: Option[u64],
+    latest: Option[u64],
+) -> Result[txn.ChargeRing, Error] {
+    if !txn.prefix_below(cursor, latest) {
+        return Ok(txn.empty_charge_ring())
+    }
+    let first = option.unwrap(txn.next_position(cursor))
+    let last = option.unwrap(latest)
+    let count = last - first + 1u64
+    let mut ring = txn.empty_charge_ring()
+    failure_result_from_rep(types.capacity(txn.charge_ring_try_reserve(mut ring, count)))?
+    let start = format.stream_entry_key(stream, first, 0u32)
+    let stop = format.stream_entry_key(stream, last, 0xffffffffu32)
+    let mut rows = page_layout.cursor_open(tree.root, Some(start), true, false)
+    let mut current_p = first
+    let mut current_charge = 0u64
+    let mut have_row = false
+    // Unbounded: walks retained stream chunks up to `stop`.
+    while let Some(row) = page_layout.cursor_next(mut rows) forever {
+        if order.compare(row.key, stop) != Less {
+            break
+        }
+        let p: u64 = list.word_be(row.key, list.len(row.key) - 12u64)
+        if p != current_p {
+            if !have_row || p != current_p + 1u64 {
+                return Error(failure_from_rep(pages.malformed(0)))
+            }
+            txn.charge_ring_push_within(mut ring, current_charge)
+            current_p = p
+            current_charge = 0u64
+        }
+        current_charge += txn.entry(row.key, row.value)
+        have_row = true
+    }
+    if !have_row || current_p != last {
+        return Error(failure_from_rep(pages.malformed(0)))
+    }
+    txn.charge_ring_push_within(mut ring, current_charge)
+    Ok(take ring)
+}
+
+fn rebuild_stream_totals(mut db: Db) -> Result[(), Error] {
+    db.call_streams.caller_bytes = map.new()
+    db.call_streams.place_bytes = 0u64
+    if list.len(pages.holder_heads(db.holders)) == 0u64 {
+        return Ok(())
+    }
+    let root = pages.holder_heads(db.holders)[0u64].roots.streams.root
+    let (count, total) = page_layout.totals(root)
+    if count == 0u64 {
+        return Ok(())
+    }
+    db.call_streams.place_bytes = total
+    let mut rows = page_layout.cursor_open(root, None, true, false)
+    // Unbounded: walks every row in the streams tree once at open or root replacement.
+    while let Some(row) = page_layout.cursor_next(mut rows) forever {
+        let Some(caller) = txn.stream_caller_prefix(row.key) else {
+            continue
+        }
+        let c = txn.entry(row.key, row.value)
+        let updated = map.update(
+            mut db.call_streams.caller_bytes,
+            caller,
+            scoped fn(mut used: u64) {
+                used += c
+            },
+        )
+        if option.is_none(updated) {
+            failure_result_from_rep(types
+                .capacity(map.try_reserve(mut db.call_streams.caller_bytes, 1u64)))?
+            let key = failure_result_from_rep(types.copied(caller))?
+            map.insert(mut db.call_streams.caller_bytes, take key, c)
+        }
+    }
+    Ok(())
+}
+
+fn sync_stream_cache_after_replace(mut db: Db) {
+    result.unwrap(rebuild_stream_totals(mut db))
+    if map.len(db.call_streams.queues) == 0u64 {
+        return ()
+    }
+    let mut stale: List[Bytes] = list.new()
+    let mut keys: List[Bytes] = list.with_capacity(map.len(db.call_streams.queues))
+    for (stream, _) in db.call_streams.queues {
+        list.push(mut keys, clone(stream))
+    }
+    for stream in keys {
+        let mut parsed: Option[(format.QueueWindow, txn.ChargeRing)] = {
+            let tree = pages.holder_heads(db.holders)[0u64].roots.streams
+            match pages.get_page_row(tree, stream) {
+                Some(raw) if list.len(raw) != 0u64 && raw[0u64] == format.QUEUE_HEADER_TAG => {
+                    match format.read_queue_window(raw) {
+                        Ok(header) => {
+                            let charges = result
+                                .unwrap(load_entry_charges(
+                                tree,
+                                stream,
+                                header.cursor,
+                                txn.latest_position(header),
+                            ))
+                            Some((header, take charges))
+                        },
+                        Error(_) => None,
+                    }
+                },
+                _ => None,
+            }
+        }
+        let valid = match take parsed {
+            Some((header, take charges)) => {
+                let mut ring = take charges
+                let mut drop_it = false
+                let _ = map.update(
+                    mut db.call_streams.queues,
+                    stream,
+                    scoped fn(mut live: txn.LiveQueue) {
+                        if header.epoch != live.epoch {
+                            drop_it = true
+                        } else {
+                            live.header = header
+                            live.entry_charges = replace(mut ring, txn.empty_charge_ring())
+                        }
+                    },
+                )
+                !drop_it
+            },
+            None => false,
+        }
+        if !valid {
+            list.push(mut stale, clone(stream))
+        }
+    }
+    for stream in stale {
+        drop_queue_reservations(mut db, stream)
+        let _ = map.remove(mut db.call_streams.queues, stream)
+    }
+}
+
+fn prepare_stream_cache_commit[R, A](mut db: Db, mut draft: Ran[R, A]) -> Result[(), Error] {
+    if let Some(wc) = view draft.window_commit {
+        if wc.self_trimmed_count == 0u64 {
+            let reserved = map.update(
+                mut db.call_streams.queues,
+                wc.stream,
+                scoped fn(mut live: txn.LiveQueue) -> Result[(), Capacity] {
+                    txn.charge_ring_try_reserve(mut live.entry_charges, 1u64)
+                },
+            )
+            if let Some(Error(problem)) = reserved {
+                return Error(Full(Allocation(problem)))
+            }
+        }
+        return Ok(())
+    }
+    let mut reserved_callers: List[Bytes] = list.new()
+    for slot in 0u64 .. pages.data_row_count(draft.replies) {
+        let op = pages.data_row(draft.replies, slot)
+        if option.is_none(op.value) {
+            continue
+        }
+        let Some(caller) = txn.stream_caller_prefix(op.key) else {
+            continue
+        }
+        if map.contains(db.call_streams.caller_bytes, caller) {
+            continue
+        }
+        let mut seen = false
+        for existing in reserved_callers {
+            if existing == caller {
+                seen = true
+                break
+            }
+        }
+        if !seen {
+            failure_result_from_rep(types.capacity(list.try_reserve(mut reserved_callers, 1u64)))?
+            list.push(mut reserved_callers, failure_result_from_rep(types.copied(caller))?)
+        }
+    }
+    if list.len(reserved_callers) != 0u64 {
+        failure_result_from_rep(types
+            .capacity(map.try_reserve(
+            mut db.call_streams.caller_bytes,
+            list.len(reserved_callers),
+        )))?
+    }
+    draft.stream_callers = take reserved_callers
+    Ok(())
+}
+
+fn adjust_caller_bytes_existing(
+    mut caller_bytes: Map[Bytes, u64],
+    caller: Bytes,
+    sub: u64,
+    add: u64,
+) {
+    let zero = map.update(
+        mut caller_bytes,
+        caller,
+        scoped fn(mut used: u64) -> bool {
+            used = used - sub + add
+            used == 0u64
+        },
+    )
+    if zero == Some(true) {
+        let _ = map.remove(mut caller_bytes, caller)
+    }
+}
+
+fn take_reserved_caller(mut reserved: List[Bytes], caller: Bytes) -> Bytes {
+    for i in 0u64 .. list.len(reserved) {
+        if reserved[i] == caller {
+            return list.remove(mut reserved, i)
+        }
+    }
+    clone(caller)
+}
+
+fn apply_caller_bytes_delta(
+    mut caller_bytes: Map[Bytes, u64],
+    mut reserved: List[Bytes],
+    caller: Bytes,
+    old_charge: u64,
+    new_charge: u64,
+) {
+    let updated = map.update(
+        mut caller_bytes,
+        caller,
+        scoped fn(mut used: u64) -> bool {
+            used = used - old_charge + new_charge
+            used == 0u64
+        },
+    )
+    match updated {
+        Some(true) => {
+            let _ = map.remove(mut caller_bytes, caller)
+        },
+        Some(false) => (),
+        None => if new_charge > 0u64 {
+            let key = take_reserved_caller(mut reserved, caller)
+            map.insert(mut caller_bytes, take key, new_charge)
         },
     }
-    end - page_layout.charge_before(root, prefix)
+}
+
+fn apply_stream_cache_commit(
+    mut db: Db,
+    take window_commit: Option[txn.WindowCommit],
+    replies: pages.DataRows,
+    take reserved_callers: List[Bytes],
+) {
+    if let Some(wc) = take window_commit {
+        let mut place_sub = wc.self_trimmed_charge
+        let place_add = wc.added_charge
+        let self_caller = option.unwrap(txn.stream_caller_prefix(wc.stream))
+        adjust_caller_bytes_existing(
+            mut db.call_streams.caller_bytes,
+            self_caller,
+            wc.self_trimmed_charge,
+            wc.added_charge,
+        )
+        let _ = map.update(
+            mut db.call_streams.queues,
+            wc.stream,
+            scoped fn(mut live: txn.LiveQueue) {
+                live.header = wc.header
+                txn.charge_ring_pop_n(mut live.entry_charges, wc.self_trimmed_count)
+                txn.charge_ring_push_within(mut live.entry_charges, wc.added_charge)
+            },
+        )
+        for donor in wc.donors {
+            place_sub += donor.trimmed_charge
+            let donor_caller = option.unwrap(txn.stream_caller_prefix(donor.stream))
+            adjust_caller_bytes_existing(
+                mut db.call_streams.caller_bytes,
+                donor_caller,
+                donor.trimmed_charge,
+                0u64,
+            )
+            let _ = map.update(
+                mut db.call_streams.queues,
+                donor.stream,
+                scoped fn(mut live: txn.LiveQueue) {
+                    live.header = donor.header
+                    txn.charge_ring_pop_n(mut live.entry_charges, donor.trimmed_count)
+                },
+            )
+        }
+        db.call_streams.place_bytes = db.call_streams.place_bytes - place_sub + place_add
+        return ()
+    }
+    let mut reserved = take reserved_callers
+    let old_tree = pages.holder_heads(db.holders)[0u64].roots.streams
+    let count = pages.data_row_count(replies)
+    let mut place_sub = 0u64
+    let mut place_add = 0u64
+    for pass in 0u64 .. 2u64 {
+        let deletes = pass == 1u64
+        for slot in 0u64 .. count {
+            let op = pages.data_row(replies, slot)
+            if option.is_none(op.value) != deletes {
+                continue
+            }
+            let old_charge = match pages.get_page_row(old_tree, op.key) {
+                Some(raw) => txn.entry(op.key, raw),
+                None => 0u64,
+            }
+            let new_charge = match view op.value {
+                Some(raw) => txn.entry(op.key, format.staged_bytes(raw)),
+                None => 0u64,
+            }
+            place_sub += old_charge
+            place_add += new_charge
+            if old_charge != new_charge {
+                if let Some(caller) = txn.stream_caller_prefix(op.key) {
+                    apply_caller_bytes_delta(
+                        mut db.call_streams.caller_bytes,
+                        mut reserved,
+                        caller,
+                        old_charge,
+                        new_charge,
+                    )
+                }
+            }
+        }
+    }
+    db.call_streams.place_bytes = db.call_streams.place_bytes - place_sub + place_add
+}
+
+fn replace_main_head(
+    mut db: Db,
+    take roots: pages.Roots,
+    head: u64,
+    at: u64,
+    old_bytes: u64,
+    count_bytes: u64,
+) {
+    let old_streams = pages.tree_stamp(pages.holder_heads(db.holders)[0u64].roots.streams)
+    pages.replace_head(mut db.holders, 0, take roots, head, at, old_bytes, count_bytes)
+    if pages.tree_stamp(pages.holder_heads(db.holders)[0u64].roots.streams) != old_streams {
+        sync_stream_cache_after_replace(mut db)
+    }
+}
+
+fn refresh_live_queues_after_stream_ops(mut db: Db, replies: pages.DataRows) {
+    for slot in 0u64 .. pages.data_row_count(replies) {
+        let op = pages.data_row(replies, slot)
+        if !map.contains(db.call_streams.queues, op.key) {
+            continue
+        }
+        let keep = match view op.value {
+            Some(raw) => {
+                let encoded = format.staged_bytes(raw)
+                if list.len(encoded) != 0u64 && encoded[0u64] == format.QUEUE_HEADER_TAG {
+                    match format.read_queue_window(encoded) {
+                        Ok(header) => {
+                            let mut same_epoch = false
+                            let _ = map.update(
+                                mut db.call_streams.queues,
+                                op.key,
+                                scoped fn(mut live: txn.LiveQueue) {
+                                    if header.epoch == live.epoch
+                                        && txn.latest_position(header)
+                                            == txn.latest_position(live.header)
+                                        && !txn.prefix_below(header.cursor, live.header.cursor) {
+                                        if txn.prefix_below(live.header.cursor, header.cursor) {
+                                            let first = option
+                                                .unwrap(txn.next_position(live.header.cursor))
+                                            let trimmed = option.unwrap(header.cursor) -
+                                                first
+                                                + 1u64
+                                            txn.charge_ring_pop_n(mut live.entry_charges, trimmed)
+                                        }
+                                        live.header = header
+                                        same_epoch = true
+                                    }
+                                },
+                            )
+                            same_epoch
+                        },
+                        Error(_) => false,
+                    }
+                } else {
+                    false
+                }
+            },
+            None => false,
+        }
+        if !keep {
+            drop_queue_reservations(mut db, op.key)
+            let _ = map.remove(mut db.call_streams.queues, op.key)
+        }
+    }
 }
 
 fn queue_room(db: Db, stream: Bytes) -> Result[(u64, u64), Error] {
-    let root = pages.holder_heads(db.holders)[0].roots.streams.root
     let caller = list.slice(stream, 0, list.len(stream) - 16)
-    let mut chunks: Bytes = clone(b"\xff\xff")
-    list.append(mut chunks, caller)
-    let mut caller_used = queue_range_charge(root, caller) + queue_range_charge(root, chunks)
-    let (_, total) = page_layout.totals(root)
-    let mut place_used = total
+    let mut caller_used: u64 = match map.get(db.call_streams.caller_bytes, caller) {
+        Some(used) => used,
+        None => 0u64,
+    }
+    let mut place_used = db.call_streams.place_bytes
     for (key, active) in db.call_streams.admits {
         if let Some(grant) = view active.window {
             place_used = int.saturating_add(place_used, grant.place_debit)
@@ -605,22 +1014,24 @@ fn eligible_trim(
     if stream_admit_held(db, stream) || queue_pinned(db, stream) {
         return Ok(None)
     }
-    let tree = pages.holder_heads(db.holders)[0].roots.streams
-    let header = failure_result_from_rep(txn.header_in(tree, stream))?
+    let header = live.header
     if header.epoch != live.epoch || !txn.prefix_below(header.cursor, Some(through)) {
         return Ok(None)
     }
     let first = option.unwrap(txn.next_position(header.cursor))
-    let start = format.stream_entry_key(stream, first, 0)
-    let last = format.stream_entry_key(stream, through, 0xffffffffu32)
-    let charge = page_layout.charge_before(tree.root, last) -
-        page_layout.charge_before(tree.root, start)
+    let trim_count = through - first + 1u64
+    let charge = if txn.latest_position(header) == Some(through) {
+        header.retained_bytes
+    } else {
+        txn.charge_ring_prefix_sum(live.entry_charges, trim_count)
+    }
     Ok(Some(txn.StreamTrim(
         stream: clone(stream),
         epoch: live.epoch,
         base: header.cursor,
         through,
         charge,
+        header,
     )))
 }
 
@@ -635,8 +1046,9 @@ pub fn admit_queue(
     journal_poll(mut db)?
     healthy(db)?
     collect_released_streams(mut db)
-    if !queue_is_current(db, owner) {
-        return Ok(QueueLost)
+    let header = match current_live_queue(db, owner) {
+        Some(live) => live.header,
+        None => return Ok(QueueLost),
     }
     let stream = view owner.stream
     let name = option.unwrap(optional_stream_key_from_rep(format.parse_stream_key(stream)))
@@ -660,10 +1072,6 @@ pub fn admit_queue(
         depart_queue(mut db, owner)
         return Ok(QueueLost)
     }
-    let header = failure_result_from_rep(txn.header_in(
-        pages.holder_heads(db.holders)[0].roots.streams,
-        stream,
-    ))?
     if header.epoch != owner.epoch || header.binding != owner.binding {
         return Ok(QueueLost)
     }
@@ -710,12 +1118,14 @@ pub fn admit_queue(
     let mut cursor = header.cursor
     let mut caller_trim = 0u64
     let mut place_trim = 0u64
-    let live = clone(option.unwrap(map.get(db.call_streams.queues, stream)))
-    if let Some(take own) = eligible_trim(db, stream, live)? {
-        cursor = Some(own.through)
-        caller_trim = own.charge
-        place_trim = own.charge
-        list.push(mut trims, take own)
+    {
+        let live = option.unwrap(map.get(db.call_streams.queues, stream))
+        if let Some(take own) = eligible_trim(db, stream, live)? {
+            cursor = Some(own.through)
+            caller_trim = own.charge
+            place_trim = own.charge
+            list.push(mut trims, take own)
+        }
     }
     let first = option.unwrap(txn.next_position(cursor))
     if p - first >= limits.count
@@ -753,6 +1163,7 @@ pub fn admit_queue(
         predecessor: q,
         caller_debit,
         place_debit,
+        header,
         trims: take trims,
     ))
     let Admitted(take token) = reserve_stream(mut db, clone(stream), p, digest, None)? else {
@@ -782,13 +1193,10 @@ pub fn run_queue_barrier[R, A](
     body: scoped[view] fn(mut BodyDraft, WriteIndexes) -> Result[R, A],
 ) -> Result[Outcome[R, A], Error] waits {
     healthy(db)?
-    if !queue_is_current(db, owner) {
-        return Error(Foreign)
+    let header = match current_live_queue(db, owner) {
+        Some(live) => live.header,
+        None => return Error(Foreign),
     }
-    let header = failure_result_from_rep(txn.header_in(
-        pages.holder_heads(db.holders)[0].roots.streams,
-        owner.stream,
-    ))?
     if header.epoch != owner.epoch || header.binding != owner.binding {
         return Error(Foreign)
     }

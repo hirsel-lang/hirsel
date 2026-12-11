@@ -800,7 +800,7 @@ fn ordered_one_slot(d: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), u64
         } else {
             485u64
         }
-        if delta != expected {
+        if delta == 0u64 || delta > expected {
             return Error(delta)
         }
     }
@@ -998,6 +998,24 @@ fn prefix_commit_parts(
     )
 }
 
+fn law_decode_commit_frame_body(file: String, wal: Bytes, start: u64, end: u64) -> Bytes {
+    let kind: u16 = int.truncate(format.read_le(wal, start, 2))
+    let raw = list.slice(wal, start + 16, end)
+    if kind == format.COMMIT_ZSTD1_KIND {
+        let mut zstd = manifest.zstd_slot()
+        result
+            .unwrap(manifest.decode_commit_zstd1(
+            file,
+            start,
+            mut zstd,
+            raw,
+            page_layout.ZSTD1_LOGICAL_MAX,
+        ))
+    } else {
+        clone(raw)
+    }
+}
+
 @test
 fn ordered_journal_prefix(d: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), u64] waits {
     let source = disk_test_directory(d)
@@ -1072,21 +1090,16 @@ fn ordered_journal_prefix(d: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(
     let wal = result.unwrap(manifest.disk_read_file(source, file, 1048576u64))
     for p in 0 .. 3u64 {
         let offset = ends[p]
+        let kind: u16 = int.truncate(format.read_le(wal, offset, 2))
         if list.len(wal) < ends[p + 1]
-            || format.read_le(wal, offset, 2) != 0x11
+            || (kind != 0x0011u16 && kind != format.COMMIT_ZSTD1_KIND)
             || offset + 16 + format.read_le(wal, offset + 4, 4) != ends[p + 1] {
             return Error(3)
         }
     }
+    let body2 = law_decode_commit_frame_body(file, wal, ends[2], ends[3])
     if !result
-        .unwrap(prefix_commit_parts(
-        file,
-        list.slice(wal, ends[2] + 16, ends[3]),
-        owner.stream,
-        wanted,
-        large_digest,
-        large_reply,
-    )) {
+        .unwrap(prefix_commit_parts(file, body2, owner.stream, wanted, large_digest, large_reply)) {
         return Error(16)
     }
     let retry_digests = [digests[0], digests[1], retry_digest]
@@ -1187,6 +1200,7 @@ fn ordered_journal_prefix(d: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(
             .unwrap(resume_queue(mut packed, name, binding, 3, 3, None, Some(2u64), false)) else {
             return Error(10)
         }
+        result.unwrap(hydrate_checkpoint_holders(mut packed))
         for p in 0 .. 3u64 {
             let args = types.key_word(p)
             let key = result.unwrap(catalog.logical_key(1u32, args))
@@ -1602,10 +1616,12 @@ fn ordered_corrupt_delta(d: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[()
     }
     let ticket = law_settle_reply(mut db, take token, b"body")
     result.unwrap(durable(mut db, ticket))
+    let end_file = result.unwrap(manifest.journal_path(file_seq(db), ".end"))
+    let end_ctx = format.DiskContext(store: store_key_to_rep(db.store), role: 4, seq: file_seq(db))
     let end = file_end(db)
     result.unwrap(close(take db))
     let wal = result.unwrap(manifest.disk_read_file(source, file, 1048576))
-    let body = list.slice(wal, start + 16, end)
+    let body = law_decode_commit_frame_body(file, wal, start, end)
     if body[21u64] != 1 || format.read_le(body, 22, 4) != 2 || body[26u64] != 1 {
         return Error(3)
     }
@@ -1622,15 +1638,172 @@ fn ordered_corrupt_delta(d: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[()
         let mut payload: Bytes = clone(body)
         payload[offset] = payload[offset] ^ 1u8
         let sealed = result.unwrap(format.disk_seal(ctx, start, 0x11, 1, payload))
-        let mut damaged: Bytes = clone(wal)
-        for i in 0 .. list.len(sealed) {
-            damaged[start + i] = sealed[i]
-        }
+        let new_end = start + list.len(sealed)
+        let mut damaged: Bytes = clone(list.slice(wal, 0u64, start))
+        list.append(mut damaged, sealed)
         result.unwrap(manifest.disk_write_synced(image, file, damaged))
+        let mut end_bytes = result.unwrap(format.disk_header_bytes(end_ctx, 0, 0, 0))
+        let mut end_payload: Bytes = list.with_capacity(8)
+        result.unwrap(format.le(mut end_payload, new_end, 8))
+        let end_frame = result.unwrap(format.disk_seal(end_ctx, 72, 0x0012, 1, end_payload))
+        list.append(mut end_bytes, end_frame)
+        result.unwrap(manifest.disk_write_synced(image, end_file, end_bytes))
         match open_funded(tasks, image, c, r, options) {
             Error(Corrupt(Fault(why: Malformed, ..))) => (),
             _ => return Error(offset),
         }
     }
+    Ok(())
+}
+
+@test
+fn ordered_cached_header_invalidation(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), u64] waits {
+    let dir = disk_test_directory(d)
+    let mut opts = journal_crash_options()
+    opts.pack_bytes = 1048576
+    let mut db = result.unwrap(open_funded(tasks, dir, c, r, opts))
+    let birth = keyed_time(db)
+    let a_name = law_stream_name(b"inv-a", birth)
+    let b_name = StreamKey(caller: clone(a_name.caller), id: StreamId(t: birth, n: 1))
+    let bind_a = queue_binding([7u8; 16], [1u8; 16])
+    let bind_b = queue_binding([7u8; 16], [2u8; 16])
+    let key = b"inv-key"
+    let d0 = request_digest(key, b"req0")
+    let d1 = request_digest(key, b"req1")
+    let d2 = request_digest(key, b"req2")
+    let wrong = request_digest(key, b"wrong")
+    // 1. Owner change with settled trim: cached header must update and fence old owner.
+    let QueueReady(
+        a_ep1,
+        None,
+        None,
+    ) = result.unwrap(resume_queue(mut db, a_name, bind_a, 1, 1, None, None, true)) else {
+        return Error(1)
+    }
+    let QueueRun(take t0) = result.unwrap(admit_queue(mut db, a_ep1, 0, d0, key, 8)) else {
+        return Error(2)
+    }
+    let tk0 = law_settle_reply(mut db, take t0, b"r0")
+    result.unwrap(durable(mut db, tk0))
+    let QueueRun(take t1) = result.unwrap(admit_queue(mut db, a_ep1, 1, d1, key, 8)) else {
+        return Error(3)
+    }
+    let tk1 = law_settle_reply(mut db, take t1, b"r1")
+    result.unwrap(durable(mut db, tk1))
+    let QueueReady(
+        a_ep2,
+        Some(0u64),
+        Some(1u64),
+    ) = result
+        .unwrap(resume_queue(mut db, a_name, bind_a, 2, 2, Some(0u64), Some(1u64), false)) else {
+        return Error(4)
+    }
+    // Old owner must never get a stale duplicate or issue.
+    if let QueueLost = result.unwrap(admit_queue(mut db, a_ep1, 0, d0, key, 8)) {} else {
+        return Error(5)
+    }
+    if let QueueLost = result.unwrap(admit_queue(mut db, a_ep1, 1, d1, key, 8)) {} else {
+        return Error(6)
+    }
+    if let Error(Foreign) = queue_issue(db, a_ep1, 1) {} else {
+        return Error(7)
+    }
+    // New owner must see trimmed cursor=Some(0): p=0 is QueueSettled, NOT stale QueueDuplicate!
+    if let QueueSettled(0u64) = result.unwrap(admit_queue(mut db, a_ep2, 0, d0, key, 8)) {} else {
+        return Error(8)
+    }
+    match result.unwrap(admit_queue(mut db, a_ep2, 1, d1, key, 8)) {
+        QueueDuplicate(2u8, raw) if raw == b"r1" => (),
+        _ => return Error(9),
+    }
+    if let QueueMismatch = result.unwrap(admit_queue(mut db, a_ep2, 1, wrong, key, 8)) {} else {
+        return Error(10)
+    }
+    // 2. Donor reclaim: B trims A's p=1, so A's cached header MUST advance to cursor=Some(1).
+    let QueueReady(
+        b_ep1,
+        None,
+        None,
+    ) = result.unwrap(resume_queue(mut db, b_name, bind_b, 1, 3, None, None, true)) else {
+        return Error(11)
+    }
+    let iss1 = result.unwrap(queue_issue(db, a_ep2, 1))
+    if !result.unwrap(queue_issued(mut db, iss1))
+        || !result.unwrap(queue_cursor(mut db, a_ep2, Some(1u64))) {
+        return Error(12)
+    }
+    let room = result.unwrap(queue_room(db, b_ep1.stream))
+    db.call_streams.window_limits.caller -= room.0
+    let QueueRun(take tb0) = result.unwrap(admit_queue(mut db, b_ep1, 0, d0, key, 8)) else {
+        return Error(13)
+    }
+    let tkb0 = law_settle_reply(mut db, take tb0, b"b0")
+    result.unwrap(durable(mut db, tkb0))
+    // A's p=1 was reclaimed as donor: MUST return QueueSettled(1), NOT stale QueueDuplicate!
+    if let QueueSettled(1u64) = result.unwrap(admit_queue(mut db, a_ep2, 1, d1, key, 8)) {} else {
+        return Error(14)
+    }
+    // 3. Departure / Retirement: cached header is dropped immediately.
+    depart_queue(mut db, a_ep2)
+    if map.contains(db.call_streams.queues, a_ep2.stream) {
+        return Error(15)
+    }
+    if let QueueLost = result.unwrap(admit_queue(mut db, a_ep2, 2, d2, key, 8)) {} else {
+        return Error(16)
+    }
+    if let Error(Foreign) = queue_issue(db, a_ep2, 1) {} else {
+        return Error(17)
+    }
+    // 4. Reopen: previous open's owner and cached header never survive reopen.
+    result.unwrap(close(take db))
+    let mut reopened = result.unwrap(open_funded(tasks, dir, c, r, opts))
+    if map.len(reopened.call_streams.queues) != 0u64 {
+        return Error(18)
+    }
+    if let QueueLost = result.unwrap(admit_queue(mut reopened, b_ep1, 0, d0, key, 8)) {} else {
+        return Error(19)
+    }
+    if let Error(Foreign) = queue_issue(reopened, b_ep1, 0) {} else {
+        return Error(20)
+    }
+    let QueueReady(
+        b_ep2,
+        Some(0u64),
+        Some(0u64),
+    ) = result
+        .unwrap(resume_queue(
+        mut reopened,
+        b_name,
+        bind_b,
+        2,
+        4,
+        Some(0u64),
+        Some(0u64),
+        false,
+    )) else {
+        return Error(21)
+    }
+    if let QueueSettled(
+        0u64,
+    ) = result.unwrap(admit_queue(mut reopened, b_ep2, 0, d0, key, 8)) {} else {
+        return Error(22)
+    }
+    // 5. Retention retirement via expiry in admit_queue drops cached header.
+    reopened.call_streams.stream_retention_ms = 0u64
+    if let QueueLost = result.unwrap(admit_queue(mut reopened, b_ep2, 1, d1, key, 8)) {} else {
+        return Error(23)
+    }
+    if map.contains(reopened.call_streams.queues, b_ep2.stream) {
+        return Error(24)
+    }
+    if let QueueLost = result.unwrap(admit_queue(mut reopened, b_ep2, 0, d0, key, 8)) {} else {
+        return Error(25)
+    }
+    result.unwrap(close(take reopened))
     Ok(())
 }

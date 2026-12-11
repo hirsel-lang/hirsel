@@ -36,11 +36,110 @@ pub type WindowLimits: shareable + send {
     place: u64
 }
 
+pub type ChargeRing: shareable + send {
+    slots: List[u64],
+    head: u64,
+    count: u64
+}
+
+pub fn empty_charge_ring() -> ChargeRing noalloc {
+    ChargeRing(slots: list.new(), head: 0u64, count: 0u64)
+}
+
+pub fn charge_ring_len(r: ChargeRing) -> u64 noalloc {
+    r.count
+}
+
+pub fn charge_ring_try_reserve(mut r: ChargeRing, extra: u64) -> Result[(), Capacity] {
+    let cap = list.len(r.slots)
+    if int.wrapping_sub(cap, r.count) >= extra {
+        return Ok(())
+    }
+    let Some(needed) = int.checked_add(r.count, extra) else {
+        return list.try_reserve(mut r.slots, extra)
+    }
+    let mut next: u64 = if cap > 9223372036854775807u64 {
+        needed
+    } else {
+        cap * 2u64
+    }
+    if next < needed {
+        next = needed
+    }
+    if next < 4u64 {
+        next = 4u64
+    }
+    let mut fresh: List[u64] = list.new()
+    list.try_reserve(mut fresh, next)?
+    let count = r.count
+    for i in 0u64 .. count {
+        let room = cap - r.head
+        let at = if i < room {
+            r.head + i
+        } else {
+            i - room
+        }
+        list.push(mut fresh, r.slots[at])
+    }
+    for _ in count .. next {
+        list.push(mut fresh, 0u64)
+    }
+    r.slots = take fresh
+    r.head = 0u64
+    Ok(())
+}
+
+pub fn charge_ring_push_within(mut r: ChargeRing, charge: u64) noalloc {
+    let cap = list.len(r.slots)
+    assert(r.count < cap)
+    let room = cap - r.head
+    let at = if r.count < room {
+        r.head + r.count
+    } else {
+        r.count - room
+    }
+    r.slots[at] = charge
+    r.count += 1u64
+}
+
+pub fn charge_ring_pop_n(mut r: ChargeRing, n: u64) noalloc {
+    assert(n <= r.count)
+    if n == 0u64 {
+        return ()
+    }
+    let cap = list.len(r.slots)
+    let room = cap - r.head
+    r.head = if n < room {
+        r.head + n
+    } else {
+        n - room
+    }
+    r.count -= n
+}
+
+pub fn charge_ring_prefix_sum(r: ChargeRing, n: u64) -> u64 noalloc {
+    assert(n <= r.count)
+    let cap = list.len(r.slots)
+    let room = cap - r.head
+    let mut total = 0u64
+    for i in 0u64 .. n {
+        let at = if i < room {
+            r.head + i
+        } else {
+            i - room
+        }
+        total += r.slots[at]
+    }
+    total
+}
+
 pub type LiveQueue: shareable + send {
     claim: u64,
     epoch: u64,
     issued: Option[u64],
-    acknowledged: Option[u64]
+    acknowledged: Option[u64],
+    header: format.QueueWindow,
+    entry_charges: ChargeRing
 }
 
 pub type StreamTrim: shareable + send {
@@ -48,7 +147,8 @@ pub type StreamTrim: shareable + send {
     epoch: u64,
     base: Option[u64],
     through: u64,
-    charge: u64
+    charge: u64,
+    header: format.QueueWindow
 }
 
 pub type WindowGrant: shareable + send {
@@ -58,13 +158,54 @@ pub type WindowGrant: shareable + send {
     predecessor: Option[u64],
     caller_debit: u64,
     place_debit: u64,
+    header: format.QueueWindow,
     trims: List[StreamTrim]
+}
+
+pub type WindowTrimCommit: shareable + send {
+    stream: Bytes,
+    header: format.QueueWindow,
+    trimmed_count: u64,
+    trimmed_charge: u64
+}
+
+pub type WindowCommit: shareable + send {
+    stream: Bytes,
+    header: format.QueueWindow,
+    added_charge: u64,
+    self_trimmed_count: u64,
+    self_trimmed_charge: u64,
+    donors: List[WindowTrimCommit]
+}
+
+pub fn stream_caller_prefix(key: Bytes) -> Option[View[Bytes]] in key noalloc {
+    let n = list.len(key)
+    if n < 2u64 {
+        return None
+    }
+    if key[0u64] == 255u8 && key[1u64] == 255u8 {
+        if n < 4u64 {
+            return None
+        }
+        let subject: u64 = int.widen(key[3u64])
+        if subject > format.SUBJECT_MAX || n < 4u64 + subject {
+            return None
+        }
+        return Some(list.slice(key, 2u64, 4u64 + subject))
+    }
+    let subject: u64 = int.widen(key[1u64])
+    if subject > format.SUBJECT_MAX || n < 2u64 + subject {
+        return None
+    }
+    Some(list.slice(key, 0u64, 2u64 + subject))
 }
 
 pub type CallStreamState {
     keyed_credit: format.KeyedCredit,
     admits: Map[Bytes, OpenAdmit],
     queues: Map[Bytes, LiveQueue],
+    caller_bytes: Map[Bytes, u64],
+    place_bytes: u64,
     window_limits: WindowLimits,
     victims: Map[Bytes, ()],
     pending_callers: Map[Bytes, u64],
@@ -106,6 +247,8 @@ pub fn new_call_streams(
         keyed_credit: format.no_keyed_credit(),
         admits: map.new(),
         queues: map.new(),
+        caller_bytes: map.new(),
+        place_bytes: 0u64,
         window_limits: limits,
         victims: map.new(),
         pending_callers: map.new(),
