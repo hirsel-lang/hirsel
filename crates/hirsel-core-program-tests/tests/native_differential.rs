@@ -323,3 +323,95 @@ fn native_differential_smoke() {
         }
     }
 }
+
+#[test]
+fn sealed_builders_publish_and_refund_to_the_original_payer() {
+    let source = r#"
+@compact(u16)
+type Note { body: Text }
+
+fn handoff[in r](take b: Builder[Note, in r]) -> Note in r {
+    finish_trim(take b)
+}
+
+fn destination() -> u64 {
+    match (bound bytes 64 {
+        region r {
+            let made = build_in(
+                r, bytes 64,
+                fn(mut d: Dest[Note]) -> Result[Child[Note], BuildError] {
+                    dest.put(mut d, Note(body: "hi"))
+                },
+            )
+            match made {
+                Ok(take b) => match (bound bytes 0 { handoff(take b) }) {
+                    Ok(note) => {
+                        let after = text.copy_in(r, "123456789012345678901234567890123456789012345678")
+                        text.len(note.body) * 100 + text.len(after)
+                    },
+                    Error(_) => 901,
+                },
+                Error(_) => 902,
+            }
+        }
+    }) {
+        Ok(v) => v,
+        Error(_) => 903,
+    }
+}
+
+fn streaming() -> u64 {
+    match (bound bytes 64 {
+        region r {
+            let made = build_stream_in(
+                r, bytes 64,
+                fn(take w: Writer[Note, in r]) -> Result[Child[Note], BuildError] {
+                    emit(take w, Note(body: "bye"))
+                },
+            )
+            match made {
+                Ok(take b) => match (bound bytes 0 { handoff(take b) }) {
+                    Ok(note) => {
+                        let after = text.copy_in(r, "123456789012345678901234567890123456789012345678")
+                        text.len(note.body) * 100 + text.len(after)
+                    },
+                    Error(_) => 901,
+                },
+                Error(_) => 902,
+            }
+        }
+    }) {
+        Ok(v) => v,
+        Error(_) => 903,
+    }
+}
+"#;
+    let (program, names) = SourceProgram::lower(source, None);
+    wf::module(&program).unwrap();
+    let runs = [(names["destination"], vec![]), (names["streaming"], vec![])];
+    let reports: Vec<_> = runs
+        .iter()
+        .zip([248, 348])
+        .map(|((f, args), expected)| {
+            let report = eval::run(&program, *f, args, 64);
+            assert_eq!(report.outcome, Outcome::Returned(vec![expected]));
+            assert_eq!(report.used, 0);
+            report
+        })
+        .collect();
+    for backend in [Backend::Cranelift, Backend::Llvm] {
+        let engine = Engine {
+            program: &program,
+            backend,
+        };
+        execute_reports_checked(
+            &engine,
+            &runs,
+            false,
+            64,
+            None,
+            Some(&reports),
+            NativeCheck::Exact,
+        );
+    }
+}

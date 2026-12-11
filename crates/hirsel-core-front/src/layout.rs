@@ -472,7 +472,7 @@ impl<T: TyRead> Shapes<'_, T> {
                         return self.fill(r, ty, LRepr::Scoped, body, None, None);
                     }
                     Some(Role::Builder) => {
-                        let blob = Blob::Buffer.field();
+                        let blob = Blob::View.field();
                         let region_pt = self.intern_pointee(Pointee::Token(TokenKind::Region));
                         let u64t = FieldTy::Scalar(Scalar::U64);
                         let body = record(vec![

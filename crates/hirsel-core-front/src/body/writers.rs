@@ -978,7 +978,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 let fty = subst(&mut self.t, g.params[2].ty, tys);
                 self.build_stream_in(tys[0], vals[0]?, vals[1]?, fty, vals[2]?, result, n)
             }
-            ("core", "finish") => {
+            ("core", "finish" | "finish_trim") => {
                 let u64t = Ty::Scalar(Scalar::U64);
                 let builder = vals[0]?;
                 let Some(Pointee::Place(b_place)) =
@@ -986,7 +986,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 else {
                     return None;
                 };
-                let blob_row = self.e.blob_buffer_row();
+                let blob_row = self.e.blob_carrier_row();
                 let b_root = self.address(AddressBase::Value(builder), &[], b_place, n);
                 let blob = self.address(
                     AddressBase::Address(b_root),
@@ -994,78 +994,39 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                     PlaceTy::Declared(blob_row),
                     n,
                 );
-                let root_addr = self.address(
-                    AddressBase::Address(b_root),
-                    &[Step::Field(1)],
-                    PlaceTy::Value(u64t),
-                    n,
-                );
-                let root = self.read_bits(root_addr, u64t, n);
-                let to = self.new_locator(tys[0], blob, root, Transfer::Move, n)?;
-                Some(self.pointer(to, n))
-            }
-            ("core", "finish_trim") => {
-                // MEM-24: lower the blob's charge from round8(n) to round8(used), then
-                // publish as `finish` does.
-                let u64t = Ty::Scalar(Scalar::U64);
-                let builder = vals[0]?;
-                let Some(Pointee::Place(b_place)) =
-                    self.e.pointee_of(self.b.values[builder.index()]).cloned()
-                else {
-                    return None;
+                let field = |cx: &mut Self, index, ty| {
+                    let at = cx.address(
+                        AddressBase::Address(b_root),
+                        &[Step::Field(index)],
+                        PlaceTy::Value(ty),
+                        n,
+                    );
+                    cx.read_bits(at, ty, n)
                 };
-                let blob_row = self.e.blob_buffer_row();
-                let b_root = self.address(AddressBase::Value(builder), &[], b_place, n);
-                let blob = self.address(
-                    AddressBase::Address(b_root),
-                    &[Step::Field(0)],
-                    PlaceTy::Declared(blob_row),
-                    n,
-                );
-                let root_addr = self.address(
-                    AddressBase::Address(b_root),
-                    &[Step::Field(1)],
-                    PlaceTy::Value(u64t),
-                    n,
-                );
-                let root = self.read_bits(root_addr, u64t, n);
-                let used_addr = self.address(
-                    AddressBase::Address(b_root),
-                    &[Step::Field(2)],
-                    PlaceTy::Value(u64t),
-                    n,
-                );
-                let used = self.read_bits(used_addr, u64t, n);
-                let region_ty = self.e.token_ptr(IrTokenKind::Region);
-                let region_addr = self.address(
-                    AddressBase::Address(b_root),
-                    &[Step::Field(3)],
-                    PlaceTy::Value(region_ty),
-                    n,
-                );
-                let region = self.read_bits(region_addr, region_ty, n);
-                let entry_addr = self.address(
-                    AddressBase::Address(b_root),
-                    &[Step::Field(4)],
-                    PlaceTy::Value(u64t),
-                    n,
-                );
-                let entry = self.read_bits(entry_addr, u64t, n);
-                let bytes = self.blob_get_u64(blob, 0, n)?;
-                let previous = self.round8(bytes, n)?;
-                let charge = self.round8(used, n)?;
-                let block_ptr = self.blob_data(blob, n);
-                self.inst(
-                    Inst::Trim {
-                        block: block_ptr,
-                        region,
-                        entry,
-                        previous,
-                        charge,
-                    },
-                    n,
-                );
-                let to = self.new_locator(tys[0], blob, root, Transfer::Move, n)?;
+                let root = field(self, 1, u64t);
+                if name == "finish_trim" {
+                    let used = field(self, 2, u64t);
+                    let region_ty = self.e.token_ptr(IrTokenKind::Region);
+                    let region = field(self, 3, region_ty);
+                    let entry = field(self, 4, u64t);
+                    let len = self.blob_len(blob, n);
+                    let head = self.u64k(HEAD, n)?;
+                    let budget = self.word_op(BinaryOp::Sub, len, head, n);
+                    let previous = self.round8(budget, n)?;
+                    let charge = self.round8(used, n)?;
+                    let block = self.blob_data(blob, n);
+                    self.inst(
+                        Inst::Trim {
+                            block,
+                            region,
+                            entry,
+                            previous,
+                            charge,
+                        },
+                        n,
+                    );
+                }
+                let to = self.new_locator(tys[0], blob, root, Transfer::Plain, n)?;
                 Some(self.pointer(to, n))
             }
             ("writer", "append") => {
@@ -1424,7 +1385,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         );
         self.jump(join, &[], n);
         self.start(admit);
-        let (block, size, entry) = self.admit_blob(region, bytes, true, n)?;
+        let (block, size, entry) = self.admit_blob(region, bytes, n)?;
         let wv = self.u64k(w, n)?;
         let head = self.u64k(HEAD, n)?;
         let s = self.writer_state_slot(5, n);
@@ -1483,46 +1444,43 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             },
             n,
         );
-        // The builder also keeps what `finish_trim` refunds against: the bytes used,
-        // the region and the payer entry its blob was admitted under (MEM-24).
         let used = self.state_word(state, 8, u64t, n)?;
         let used = self.word_op(BinaryOp::Sub, used, head, n);
+        self.blob_put_u64(s_blob, 0, used, n)?;
+        self.seal_builder(to, s_blob, [head, used, region, entry], n)?;
+        self.jump(join, &[], n);
+        self.close_build_sinks(sinks, state, to, eid, join, n)
+    }
+
+    /// Whole move into a read-only carrier before the Builder can leave this body.
+    fn seal_builder(
+        &mut self,
+        to: AddressId,
+        blob: AddressId,
+        [root, used, region, entry]: [ValueId; 4],
+        n: NodeId,
+    ) -> Option<()> {
+        let row = self.e.blob_carrier_row();
         let dst_blob = self.address(
             AddressBase::Address(to),
             &[Step::CaseField { case: 0, field: 0 }, Step::Field(0)],
-            PlaceTy::Declared(blob_row),
+            PlaceTy::Declared(row),
             n,
         );
-        self.inst(
-            Inst::Copy {
-                to: dst_blob,
-                from: s_blob,
-                len: hirsel_core_ir::CopyLen::Whole,
-                transfer: Transfer::Move,
-            },
-            n,
-        );
-        for (fi, v) in [head, used, region, entry?].into_iter().enumerate() {
-            let t = self.b.values[v.index()];
+        self.freeze_blob(dst_blob, blob, n);
+        for (i, value) in [root, used, region, entry].into_iter().enumerate() {
             let at = self.address(
                 AddressBase::Address(to),
                 &[
                     Step::CaseField { case: 0, field: 0 },
-                    Step::Field((fi + 1) as u32),
+                    Step::Field((i + 1) as u32),
                 ],
-                PlaceTy::Value(t),
+                PlaceTy::Value(self.b.values[value.index()]),
                 n,
             );
-            self.inst(
-                Inst::Store {
-                    address: at,
-                    value: v,
-                },
-                n,
-            );
+            self.inst(Inst::Store { address: at, value }, n);
         }
-        self.jump(join, &[], n);
-        self.close_build_sinks(sinks, state, to, eid, join, n)
+        Some(())
     }
     /// Admit a blob of `bytes` after its 16-byte head in `region`, charged round8(n)
     /// (MEM-24). Returns `(block, size, region_entry)`.
@@ -1531,9 +1489,8 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         &mut self,
         region: ValueId,
         bytes: ValueId,
-        entry: bool,
         n: NodeId,
-    ) -> Option<(ValueId, ValueId, Option<ValueId>)> {
+    ) -> Option<(ValueId, ValueId, ValueId)> {
         let u64t = Ty::Scalar(Scalar::U64);
         // A size past u64 is flagged as the charge's overflow, so the admission is
         // refused.
@@ -1558,12 +1515,12 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let blob_ty = self.e.byte_storage_ptr();
         let blob = self.value(blob_ty);
         let available = self.value(u64t);
-        let region_entry = entry.then(|| self.value(u64t));
+        let region_entry = self.value(u64t);
         self.inst(
             Inst::Alloc {
                 result: blob,
                 available,
-                region_entry,
+                region_entry: Some(region_entry),
                 kind: AllocKind::Region,
                 place: AllocPlace::Region(region),
                 charge,
@@ -1978,7 +1935,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         self.compact_root(ty, w, n)?;
         let (to, eid) = self.build_result(result, n)?;
         let join = self.new_block(&[]);
-        let (block, size, _) = self.admit_blob(region, bytes, false, n)?;
+        let (block, size, entry) = self.admit_blob(region, bytes, n)?;
         // The room a put may use: n, but never past the blob cap of W (MEM-9).
         let cap = if w == 8 {
             u64::MAX - HEAD
@@ -2108,34 +2065,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             },
             n,
         );
-        let dst_blob = self.address(
-            AddressBase::Address(to),
-            &[Step::CaseField { case: 0, field: 0 }, Step::Field(0)],
-            PlaceTy::Declared(blob_row),
-            n,
-        );
-        self.inst(
-            Inst::Copy {
-                to: dst_blob,
-                from: s_blob,
-                len: hirsel_core_ir::CopyLen::Whole,
-                transfer: Transfer::Move,
-            },
-            n,
-        );
-        let dst_root = self.address(
-            AddressBase::Address(to),
-            &[Step::CaseField { case: 0, field: 0 }, Step::Field(1)],
-            PlaceTy::Value(u64t),
-            n,
-        );
-        self.inst(
-            Inst::Store {
-                address: dst_root,
-                value: root,
-            },
-            n,
-        );
+        self.seal_builder(to, s_blob, [root, used, region, entry], n)?;
         self.jump(join, &[], n);
         self.start(join);
         Some(self.pointer(to, n))

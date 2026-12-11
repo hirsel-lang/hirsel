@@ -66,8 +66,7 @@
 //! - Fixed-layout region blocks and scoped records, compact records and active-size compact variants
 //!   (MEM-9..11), links (MEM-10), `Text` (`W` count, then bytes) and `FixedSpan`
 //!   (`W` count, then elements at a fixed stride) (MEM-12), with the charges
-//!   `charge::standalone` and `charge::span_builder` (MEM-24). Span builders are
-//!   ordinary code over these: `alloc .. in`, `copy`.
+//!   `charge::standalone` and `charge::span_builder`. Span builders use `alloc .. in` and `copy` (MEM-24).
 //! - Callable environments: an `own fn` is a code pointer and an environment
 //!   pointer (logically 16). The environment block (`alloc env tN`) is one word
 //!   naming row `tN`'s fixed descriptor, then the captures from offset 8 laid out
@@ -1177,6 +1176,7 @@ pub mod roles;
 pub mod source;
 pub mod static_data;
 pub mod step_contexts;
+pub mod stream;
 mod target;
 pub mod text;
 pub mod wf;
