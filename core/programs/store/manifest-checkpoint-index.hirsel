@@ -1,0 +1,234 @@
+// A checkpoint index node is a level byte followed by sorted fixed-width rows.
+// Every branch row commits to the complete child extent. Leaves commit to the
+// complete framed bytes at a pack location, including the frame header.
+pub type CheckpointExtent: key {
+    offset: u64,
+    width: u32,
+    digest: Inline[u8, 32]
+}
+
+pub type CheckpointFrame: key {
+    place: page_layout.LocatedFrame,
+    class: u8,
+    digest: Inline[u8, 32]
+}
+
+type CheckpointChild {
+    last: u64,
+    extent: CheckpointExtent
+}
+
+const CHECKPOINT_FANOUT: u64 = 32
+const CHECKPOINT_BRANCH_WIDTH: u64 = 52
+const CHECKPOINT_LEAF_WIDTH: u64 = 73
+
+fn checkpoint_digest(raw: Bytes, at: u64) -> Inline[u8, 32] noalloc {
+    let mut digest: Inline[u8, 32] = [0; 32]
+    for i in 0u64 .. 32 {
+        digest[i] = raw[at + i]
+    }
+    digest
+}
+
+fn checkpoint_child(raw: Bytes, at: u64) -> CheckpointExtent noalloc {
+    CheckpointExtent(
+        offset: list.word_le(raw, at + 8),
+        width: list.word_le(raw, at + 16),
+        digest: checkpoint_digest(raw, at + 20),
+    )
+}
+
+fn checkpoint_frame(raw: Bytes, at: u64) -> CheckpointFrame noalloc {
+    CheckpointFrame(
+        place: page_layout.LocatedFrame(
+            stamp: list.word_le(raw, at),
+            pack: list.word_le(raw, at + 8),
+            offset: list.word_le(raw, at + 16),
+            logical: list.word_le(raw, at + 24),
+            wire: list.word_le(raw, at + 28),
+            checksum: list.word_le(raw, at + 32),
+        ),
+        class: raw[at + 40],
+        digest: checkpoint_digest(raw, at + 41),
+    )
+}
+
+fn finish_checkpoint_node(raw: Bytes, start: u64) -> CheckpointExtent {
+    let end = list.len(raw)
+    CheckpointExtent(
+        offset: start,
+        width: int.narrow(end - start),
+        digest: std.sha256.hash(list.slice(raw, start, end)),
+    )
+}
+
+// Input is the live location index in stamp order, after the pack writer
+// has sealed the frames. A parent follows its children in the immutable file.
+pub fn encode_checkpoint_index(
+    frames: List[CheckpointFrame],
+    mut raw: Bytes,
+) -> Result[CheckpointExtent, types.Failure] {
+    list.clear(mut raw)
+    let mut children: List[CheckpointChild] = list.new()
+    let mut from = 0u64
+    let mut last = 0u64
+    loop forever {
+        let start = list.len(raw)
+        let count = order.min(CHECKPOINT_FANOUT, list.len(frames) - from)
+        types.capacity(list.try_reserve(mut raw, 1 + count * CHECKPOINT_LEAF_WIDTH))?
+        list.push(mut raw, 0u8)
+        for i in from .. from + count {
+            let frame = frames[i]
+            let place = frame.place
+            if place.stamp <= last || place.pack == 0 || place.offset < 72 {
+                return Error(format.disk_fault("checkpoint index", start, Order))
+            }
+            last = place.stamp
+            list.put_word_le(mut raw, place.stamp)
+            list.put_word_le(mut raw, place.pack)
+            list.put_word_le(mut raw, place.offset)
+            list.put_word_le(mut raw, place.logical)
+            list.put_word_le(mut raw, place.wire)
+            list.put_word_le(mut raw, place.checksum)
+            list.push(mut raw, frame.class)
+            for byte in frame.digest {
+                list.push(mut raw, byte)
+            }
+        }
+        let extent = finish_checkpoint_node(raw, start)
+        types.capacity(list.try_reserve(mut children, 1))?
+        list.push(mut children, CheckpointChild(last, extent))
+        from += count
+        if from == list.len(frames) {
+            break
+        }
+    }
+    let mut level = 0u8
+    while list.len(children) > 1 limit 16 {
+        level += 1
+        let mut parents: List[CheckpointChild] = list.new()
+        from = 0
+        while from < list.len(children) limit list.len(children) {
+            let start = list.len(raw)
+            let count = order.min(CHECKPOINT_FANOUT, list.len(children) - from)
+            types.capacity(list.try_reserve(mut raw, 1 + count * CHECKPOINT_BRANCH_WIDTH))?
+            list.push(mut raw, level)
+            for i in from .. from + count {
+                let child = children[i]
+                list.put_word_le(mut raw, child.last)
+                list.put_word_le(mut raw, child.extent.offset)
+                list.put_word_le(mut raw, child.extent.width)
+                for byte in child.extent.digest {
+                    list.push(mut raw, byte)
+                }
+            }
+            from += count
+            let extent = finish_checkpoint_node(raw, start)
+            types.capacity(list.try_reserve(mut parents, 1))?
+            list.push(mut parents, CheckpointChild(last: children[from - 1].last, extent))
+        }
+        children = take parents
+    }
+    Ok(children[0u64].extent)
+}
+
+fn checkpoint_node(
+    mut file: HostFile,
+    path: String,
+    extent: CheckpointExtent,
+    end: u64,
+) -> Result[Bytes, types.Failure] waits {
+    let width: u64 = int.widen(extent.width)
+    if extent.offset > end || width > end - extent.offset
+        || width < 1 || width > 1 + CHECKPOINT_FANOUT * CHECKPOINT_LEAF_WIDTH {
+        return Error(format.disk_fault(path, extent.offset, Malformed))
+    }
+    let raw = read_disk_bytes(mut file, path, extent.offset, width)?
+    if std.sha256.hash(raw) != extent.digest {
+        return Error(format.disk_fault(path, extent.offset, Checksum))
+    }
+    Ok(take raw)
+}
+
+pub fn find_checkpoint_frame(
+    mut file: HostFile,
+    path: String,
+    root: CheckpointExtent,
+    stamp: u64,
+) -> Result[Option[CheckpointFrame], types.Failure] waits {
+    let mut end = disk_io(host.stat_file(mut file))?.size
+    let mut extent = root
+    let mut expected: Option[(u8, u64)] = None
+    loop forever {
+        let raw = checkpoint_node(mut file, path, extent, end)?
+        let level = raw[0u64]
+        let stride = if level == 0 { CHECKPOINT_LEAF_WIDTH } else { CHECKPOINT_BRANCH_WIDTH }
+        let width = list.len(raw) - 1
+        let count = width / stride
+        if level > 13 || count > CHECKPOINT_FANOUT || width % stride != 0
+            || (count == 0 && (level != 0 || expected != None)) {
+            return Error(format.disk_fault(path, extent.offset, Malformed))
+        }
+        let mut last = 0u64
+        let mut selected: Option[u64] = None
+        for i in 0 .. count {
+            let at = 1 + stride * i
+            let upper: u64 = list.word_le(raw, at)
+            if upper <= last {
+                return Error(format.disk_fault(path, extent.offset, Order))
+            }
+            if selected == None && stamp <= upper {
+                selected = Some(at)
+            }
+            last = upper
+        }
+        if let Some((height, upper)) = expected {
+            if height != level || upper != last {
+                return Error(format.disk_fault(path, extent.offset, Malformed))
+            }
+        }
+        let Some(at) = selected else {
+            return Ok(None)
+        }
+        let upper: u64 = list.word_le(raw, at)
+        if level == 0 {
+            return Ok(if upper == stamp { Some(checkpoint_frame(raw, at)) } else { None })
+        }
+        end = extent.offset
+        extent = checkpoint_child(raw, at)
+        expected = Some((level - 1, upper))
+    }
+}
+
+// The index binds a frame to one stamp and physical location. Check the
+// caller's entire pointer before using either its range or its class.
+pub fn read_checkpoint_frame(
+    d: Dir,
+    indexed: CheckpointFrame,
+    expected: page_layout.LocatedFrame,
+    class: u8,
+) -> Result[Bytes, types.Failure] waits {
+    let name = paged_pack_path(expected.pack)?
+    let width: u64 = int.widen(expected.wire)
+    let limit = if class == 1 || class == 4 { BLOB_LIMIT } else { PAGE_LIMIT }
+    if indexed.place != expected || indexed.class != class || class > 4
+        || expected.offset < 72 || width == 0 || expected.wire > expected.logical
+        || int.widen(expected.logical) > limit {
+        return Error(format.disk_fault(name, expected.offset, Malformed))
+    }
+    let mut file = match host.open(d, name, Read) {
+        Ok(take opened) => take opened,
+        Error(NotFound) => return Error(format.disk_fault(name, expected.offset, Absent)),
+        Error(e) => return Error(Io(e)),
+    }
+    let size = disk_io(host.stat_file(mut file))?.size
+    if expected.offset > size || 16 + width > size - expected.offset {
+        return Error(format.disk_fault(name, expected.offset, Truncated))
+    }
+    let raw = read_disk_bytes(mut file, name, expected.offset, 16 + width)?
+    disk_io(host.close(take file))?
+    if std.sha256.hash(raw) != indexed.digest {
+        return Error(format.disk_fault(name, expected.offset, Checksum))
+    }
+    Ok(take raw)
+}

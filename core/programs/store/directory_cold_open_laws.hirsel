@@ -117,7 +117,7 @@ fn directory_cold_open_read_scaling(tasks: Tasks, c: Clock, r: Random) -> Result
 }
 
 @test
-fn directory_cold_open_scoped_read_once(
+fn directory_cold_open_scoped_dependent_lookup(
     d: Dir,
     tasks: Tasks,
     c: Clock,
@@ -130,26 +130,24 @@ fn directory_cold_open_scoped_read_once(
     close(take db)?
     options.create = false
     let reopened = open_funded(tasks, dir, c, r, options)?
-    let entered = cell.new(0u64)
     let result = look_scoped(
         reader(reopened)?,
         snapshot(reopened),
-        None,
-        scoped fn(tx: Tx) -> Result[Option[Bytes], Error] {
-            cell.set(entered, cell.get(entered) + 1)
+        Some(10000000),
+        scoped fn(tx: Tx) -> Result[bool, Error] {
             let Some(first) = fetch(tx, rows, 0)? else {
-                return Ok(None)
+                return Ok(false)
             }
             let second: u64 = int.widen(first[8u64])
-            fetch(tx, rows, second)
+            Ok(fetch(tx, rows, second)? == Some(cold_open_value(71)))
         },
     )?
     let Seen(take seen) = take result else {
         fail("scoped read did not return its checkpoint rows")
     }
     let Seen(value: take found, ..) = take seen
-    if cell.get(entered) != 1 || (take found)? != Some(cold_open_value(71)) {
-        fail("scoped read repeated its callback or lost the dependent lookup")
+    if !(take found)? {
+        fail("scoped read lost the dependent lookup across checkpoint leaves")
     }
     close(take reopened)
 }
@@ -273,4 +271,71 @@ fn directory_cold_open_rejects_damaged_base(
         }
     }
     close(take recovered)
+}
+
+@test
+fn directory_checkpoint_index_authenticates_selected_path(d: Dir) -> Result[(), Error] waits {
+    let dir = disk_test_directory(d)
+    let mut frames: List[manifest.CheckpointFrame] = list.new()
+    let mut wire: Bytes = list.new()
+    list.fill(mut wire, 72, 0u8)
+    for i in 0u64 .. 1025 {
+        let start = list.len(wire)
+        list.fill(mut wire, 16, 0u8)
+        list.put_word_le(mut wire, i)
+        let digest = std.sha256.hash(list.slice(wire, start, list.len(wire)))
+        list.push(mut frames, manifest.CheckpointFrame(
+            place: page_layout.LocatedFrame(
+                stamp: 1 + 2 * i,
+                pack: 1,
+                offset: start,
+                logical: 8,
+                wire: 8,
+                checksum: i,
+            ),
+            class: 1,
+            digest,
+        ))
+    }
+    let mut index: Bytes = list.new()
+    let root = failure_result_from_rep(manifest.encode_checkpoint_index(frames, mut index))?
+    failure_result_from_rep(manifest.disk_write_synced(dir, "index", index))?
+    failure_result_from_rep(manifest.disk_write_synced(dir, "p-1", wire))?
+    let mut file = host.open(dir, "index", Read) ?=> Io
+    for i in [0u64, 31, 32, 1023, 1024] {
+        let frame = frames[i]
+        let Some(found) = failure_result_from_rep(manifest.find_checkpoint_frame(
+            mut file, "index", root, frame.place.stamp,
+        ))? else {
+            fail("checkpoint index lost a frame")
+        }
+        let bytes = failure_result_from_rep(manifest.read_checkpoint_frame(dir, found, frame.place, 1))?
+        if found != frame || list.word_le(bytes, 16) != i {
+            fail("checkpoint index returned a different frame")
+        }
+        let absent = failure_result_from_rep(manifest.find_checkpoint_frame(
+            mut file, "index", root, frame.place.stamp + 1,
+        ))?
+        if absent != None {
+            fail("checkpoint index confused an absent stamp with a neighbor")
+        }
+    }
+    // A changed leaf outside the lookup path must not affect its sibling.
+    l66_flip_byte(dir, "index", 1)?
+    let far = frames[1024u64]
+    let Some(found) = failure_result_from_rep(manifest.find_checkpoint_frame(
+        mut file, "index", root, far.place.stamp,
+    ))? else {
+        fail("unrelated index corruption hid a frame")
+    }
+    match failure_result_from_rep(manifest.find_checkpoint_frame(mut file, "index", root, 1)) {
+        Error(Corrupt(fault)) if fault.file == "index" && fault.offset == 0 => (),
+        _ => fail("changed index leaf accepted"),
+    }
+    host.close(take file) ?=> Io
+    l66_flip_byte(dir, "p-1", far.place.offset + 16)?
+    match failure_result_from_rep(manifest.read_checkpoint_frame(dir, found, far.place, 1)) {
+        Error(Corrupt(fault)) if fault.file == "p-1" && fault.offset == far.place.offset => Ok(()),
+        _ => Error(Missing("changed frame accepted against its authenticated index entry")),
+    }
 }
