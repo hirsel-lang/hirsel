@@ -323,6 +323,7 @@ impl Stale {
                     let skip = usize::from(matches!(site.callee, Callee::Closure(_)));
                     let args = site.args.get(&b.pools.args).unwrap_or_default();
                     carried::call(
+                        m,
                         sig,
                         args,
                         skip,

@@ -180,6 +180,7 @@ pub(super) fn activate(
 }
 
 pub(super) fn call(
+    m: &Module,
     sig: &Signature,
     args: &[Arg],
     skip: usize,
@@ -243,8 +244,15 @@ pub(super) fn call(
             )?;
             scratch.reserve(&mut ctx.stores, 1)?;
             scratch.reserve(carried, 1)?;
-            let to =
-                projection::fields(ctx.l, &mut ctx.projected, a.index(), &keep.fields, scratch)?;
+            let to = if keep.into == Held::Result
+                && keep.fields.is_empty()
+                && let Some(result) = sig.dest
+                && let Some(payload) = projection::region_payload(m, result, scratch)?
+            {
+                projection::part(ctx.l, &mut ctx.projected, a.index(), &[payload], scratch)?
+            } else {
+                projection::fields(ctx.l, &mut ctx.projected, a.index(), &keep.fields, scratch)?
+            };
             ctx.stores.push((to, token));
             carried.push(true);
         }

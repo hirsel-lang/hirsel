@@ -250,6 +250,54 @@ fn f1 = n1 g1 extern
     assert_eq!(refusal("cleared_case_region", &source(0)), Ok(()));
 }
 
+#[test]
+fn copying_a_scalar_result_payload_does_not_keep_its_siblings_region() {
+    let source = |case, payload| {
+        format!(
+            r#"core v1
+type t0 = scoped "View" {{ data: view seq u8 }}
+type t1 = own "Error" | Overflow {{ }} | Syntax {{ index: u64 }}
+type t2 = scoped "Result" | Ok {{ value: t0 }} | Error {{ error: t1 }}
+pointee p0 = token region
+sig g0 = () -> () dest {payload}
+sig g1 = (borrow view p0) -> () dest t2 keep (result from region 0)
+inst n0 = app@1/main/caller [] []
+inst n1 = app@1/main/parse [] []
+fn f0 = n0 g0 {{
+  slot s0 = t2
+  addr a0 = v0 : {payload}
+  addr a1 = s0 : t2
+  addr a2 = a1 case {case} 0 : {payload}
+b0(v0: ptr(place {payload})):
+  live s0
+  address a1
+  v1: ptr p0 = region_open
+  call f1 g1 (&a1, v1)
+  v2: u32 = case a1
+  v3: u32 = const {case}
+  v4: bool = eq v2, v3
+  branch v4, b1, b2
+b1:
+  address a0
+  address a2
+  copy a0, a2, whole
+  region_close v1
+  return
+b2:
+  region_close v1
+  raise bounds
+}}
+fn f1 = n1 g1 extern
+"#
+        )
+    };
+    assert_eq!(refusal("return_scalar_error", &source(1, "t1")), Ok(()));
+    assert_eq!(
+        refusal("return_closed_region", &source(0, "t0")),
+        Err((RefusalKind::StaleBorrow, Some(1)))
+    );
+}
+
 /// The only storage owner after an install is the buffer. Its allocation
 /// remains live until the region closes, including after a whole freeze.
 #[test]

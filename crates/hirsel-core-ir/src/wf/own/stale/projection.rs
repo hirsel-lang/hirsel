@@ -53,6 +53,78 @@ pub(super) fn fields(
     intern(l, extra, Some(to), places, scratch)
 }
 
+/// A whole-variant region anchor can name a single payload field when every
+/// other field has only scalar or vector storage.
+pub(super) fn region_payload(
+    m: &Module,
+    result: TypeId,
+    scratch: &Debit<'_>,
+) -> Result<Option<(u8, u32, u32)>, Error> {
+    use hirsel_core_layout::{Body::Variant, Repr};
+    let row = &m.types[result.index()];
+    let Variant(cases) = &row.body else {
+        return Ok(None);
+    };
+    if !matches!(row.repr, Repr::Own | Repr::Scoped) {
+        return Ok(None);
+    };
+    let mut payload = None;
+    for (case, row) in cases.iter().enumerate() {
+        for (field, entry) in row.fields.iter().enumerate() {
+            if !scalar_storage(m, &entry.ty, 0, scratch)? {
+                if payload.is_some() {
+                    return Ok(None);
+                }
+                payload = Some((1, case as u32, field as u32));
+            }
+        }
+    }
+    Ok(payload)
+}
+
+fn scalar_storage(
+    m: &Module,
+    field: &hirsel_core_layout::FieldTy,
+    depth: usize,
+    scratch: &Debit<'_>,
+) -> Result<bool, Error> {
+    use hirsel_core_layout::{Body as RowBody, Field, FieldTy, Repr};
+    scratch.check()?;
+    if depth > DEEP {
+        return Ok(false);
+    }
+    let fields_are_scalar = |fields: &[Field]| {
+        for field in fields {
+            if !scalar_storage(m, &field.ty, depth + 1, scratch)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    };
+    match field {
+        FieldTy::Scalar(_) | FieldTy::Vector(_) => Ok(true),
+        FieldTy::Array(elem, _) => scalar_storage(m, elem, depth + 1, scratch),
+        FieldTy::Inline(t) => {
+            let row = &m.types[t.index()];
+            if !matches!(row.repr, Repr::Own | Repr::Scoped) {
+                return Ok(false);
+            }
+            match &row.body {
+                RowBody::Record(fields) => fields_are_scalar(fields),
+                RowBody::Variant(cases) => {
+                    for case in cases {
+                        if !fields_are_scalar(&case.fields)? {
+                            return Ok(false);
+                        }
+                    }
+                    Ok(true)
+                }
+            }
+        }
+        _ => Ok(false),
+    }
+}
+
 pub(super) fn copied(
     l: &Names,
     extra: &mut Vec<Vec<Pl>>,
