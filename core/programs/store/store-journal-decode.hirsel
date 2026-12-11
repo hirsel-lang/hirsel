@@ -123,9 +123,161 @@ fn journal_decode(file: String, kind: u16, raw: Bytes) -> Result[format.JournalE
     Ok(Fork(failure_result_from_rep(format.journal_decode_fork(file, raw))?))
 }
 
-// Middle segments stop at the next HEADER's prev_end. Only the last segment
-// reads beyond its durable boundary, stopping at the first physically bad frame.
-fn journal_scan[S](
+fn journal_prescan_streams(file: String, raw: Bytes, mut at: u64) -> Result[(), types.Failure] {
+    let count = format.disk_count(file, raw, mut at, 5)?
+    for _ in 0 .. count {
+        let op_at = at
+        let tag = format.disk_number(file, raw, mut at, 1)?
+        if tag != 1 && tag != 2 {
+            return Error(format.disk_fault(file, op_at, Malformed))
+        }
+        let (key_lo, key_hi) = format.skip_disk_blob(file, raw, mut at, 4096)?
+        if key_hi == key_lo {
+            return Error(format.disk_fault(file, at, Malformed))
+        }
+        if tag == 1 {
+            let (val_lo, val_hi) = format.skip_disk_blob(file, raw, mut at, 1048576)?
+            if !format.valid_journal_stream_value(
+                list.slice(raw, key_lo, key_hi),
+                list.slice(raw, val_lo, val_hi),
+            ) {
+                return Error(format.disk_fault(file, op_at, Malformed))
+            }
+        }
+    }
+    Ok(())
+}
+
+fn journal_prescan_control(file: String, raw: Bytes, mut at: u64) -> Result[(), types.Failure] {
+    if format.disk_count(file, raw, mut at, 5)? != 1
+        || format.disk_number(file, raw, mut at, 1)? != 1
+        || format.disk_number(file, raw, mut at, 4)? != 0 {
+        return Error(format.disk_fault(file, at, Malformed))
+    }
+    let (val_lo, val_hi) = format.skip_disk_blob(file, raw, mut at, 1048576)?
+    let _ = txn.decode_stream_control(list.slice(raw, val_lo, val_hi))
+        ?=> |_| format.disk_fault(file, at, Malformed)
+    Ok(())
+}
+
+fn journal_prescan_keyed(file: String, raw: Bytes, mut at: u64) -> Result[(), types.Failure] {
+    let edit_count = format.disk_count(file, raw, mut at, 7)?
+    if edit_count == 0 {
+        return Error(format.disk_fault(file, at, Malformed))
+    }
+    for _ in 0 .. edit_count {
+        let tree: u8 = int.truncate(format.disk_number(file, raw, mut at, 1)?)
+        let width = match tree {
+            0 => 65u64,
+            4 => 65u64,
+            1 => 387u64,
+            6 => 387u64,
+            2 => 460u64,
+            3 => 526u64,
+            5 => 131u64,
+            _ => return Error(format.disk_fault(file, at - 1, Malformed)),
+        }
+        let kind = format.disk_number(file, raw, mut at, 1)?
+        if kind != 1 && kind != 2 {
+            return Error(format.disk_fault(file, at - 1, Malformed))
+        }
+        let (key_lo, key_hi) = format.skip_disk_blob(file, raw, mut at, width)?
+        if key_hi == key_lo {
+            return Error(format.disk_fault(file, at, Malformed))
+        }
+        if kind == 1 {
+            let maximum = match tree {
+                0 => 16384u64,
+                1 => types.FORMAT_VALUE_MAX,
+                4 => 8u64,
+                5 => 8u64,
+                _ => 0u64,
+            }
+            let _ = format.skip_disk_blob(file, raw, mut at, maximum)?
+        }
+    }
+    Ok(())
+}
+
+fn journal_prescan_commit(
+    file: String,
+    raw: Bytes,
+    mut introduced: List[Arc[format.DirectBlob]],
+    mut high_stamp: u64,
+) -> Result[(), types.Failure] {
+    let mut at = 0u64
+    let br: u32 = int.truncate(format.disk_number(file, raw, mut at, 4)?)
+    let _ = format.disk_number(file, raw, mut at, 8)?
+    let _ = format.disk_number(file, raw, mut at, 8)?
+    let sections = format.disk_number(file, raw, mut at, 1)?
+    if sections == 0 || sections > 4 {
+        return Error(format.disk_fault(file, at - 1, Malformed))
+    }
+    let mut previous_tag: Option[u64] = None
+    for _ in 0 .. sections {
+        let tag = format.disk_number(file, raw, mut at, 1)?
+        if tag > 3u64
+            || (
+                if let Some(prior_tag) = previous_tag {
+                    tag <= prior_tag
+                } else {
+                    false
+                }
+            ) {
+            return Error(format.disk_fault(file, at - 1, Malformed))
+        }
+        previous_tag = Some(tag)
+        match tag {
+            0 => format.journal_ops_prescan(file, raw, mut at, mut introduced, mut high_stamp)?,
+            1 => journal_prescan_streams(file, raw, mut at)?,
+            2 => journal_prescan_control(file, raw, mut at)?,
+            _ => {
+                if br != 0 {
+                    return Error(format.disk_fault(file, at, Malformed))
+                }
+                journal_prescan_keyed(file, raw, mut at)?
+            },
+        }
+    }
+    if at != list.len(raw) {
+        return Error(format.disk_fault(file, at, Malformed))
+    }
+    Ok(())
+}
+
+fn journal_prescan_event(
+    file: String,
+    kind: u16,
+    raw: Bytes,
+) -> Result[(List[Arc[format.DirectBlob]], u64), Error] {
+    let mut introduced: List[Arc[format.DirectBlob]] = list.new()
+    let mut high_stamp = 0u64
+    if kind == 0x0011 {
+        failure_result_from_rep(journal_prescan_commit(file, raw, mut introduced, mut high_stamp))?
+        return Ok((take introduced, high_stamp))
+    }
+    if kind == format.COMMIT_ZSTD1_KIND {
+        let mut zstd = manifest.zstd_slot()
+        let decoded = failure_result_from_rep(manifest.decode_commit_zstd1(
+            file,
+            0,
+            mut zstd,
+            raw,
+            page_layout.ZSTD1_LOGICAL_MAX,
+        ))?
+        failure_result_from_rep(journal_prescan_commit(
+            file,
+            decoded,
+            mut introduced,
+            mut high_stamp,
+        ))?
+        return Ok((take introduced, high_stamp))
+    }
+    let _ = failure_result_from_rep(format.journal_decode_fork(file, raw))?
+    Ok((take introduced, 0u64))
+}
+
+fn journal_scan_raw[S](
     mut input: format.JournalInput,
     path: String,
     id: StoreId,
@@ -133,8 +285,9 @@ fn journal_scan[S](
     start: u64,
     boundary: Option[u64],
     final_item: bool,
+    verify_checksum: bool,
     mut destination: S,
-    consume: scoped fn(mut S, take format.JournalEvent) -> Result[(), Error] waits,
+    consume: scoped fn(mut S, u16, Bytes) -> Result[(), Error] waits,
 ) -> Result[(u64, u64), Error] waits {
     let header = failure_result_from_rep(manifest.disk_read_header(
         path,
@@ -165,17 +318,46 @@ fn journal_scan[S](
     }
     let mut at = start
     let mut accepted = 0u64
-    let mut zstd = manifest.zstd_slot()
+    let mut zstd = manifest.journal_zstd_scratch()
     while at < stop limit stop {
-        let received = failure_result_from_rep(manifest.journal_read_frame_zstd(
+        let mut frame_end = at
+        let mut frame_accepted = 0u64
+        let mut consumer_err: Option[Error] = None
+        let step = failure_result_from_rep(manifest.journal_with_frame_zstd(
             mut input,
             path,
             header.context,
             at,
+            verify_checksum,
             mut zstd,
+            scoped fn(
+                kind: u16,
+                end: u64,
+                has_payload: bool,
+                raw: Bytes,
+            ) -> Result[(), types.Failure] waits {
+                if at < durable_end && end > durable_end {
+                    return Error(format.disk_fault(path, at, Truncated))
+                }
+                if has_payload {
+                    if let Error(take problem) = consume(mut destination, kind, raw) {
+                        consumer_err = Some(take problem)
+                        return Ok(())
+                    }
+                    frame_accepted = end - at
+                }
+                frame_end = end
+                Ok(())
+            },
         ))
-        let frame = match take received {
-            Ok(take valid) => take valid,
+        match take step {
+            Ok(()) => {
+                if let Some(take problem) = take consumer_err {
+                    return Error(take problem)
+                }
+                accepted += frame_accepted
+                at = frame_end
+            },
             Error(Corrupt(take fault)) => {
                 if !final_item || at < durable_end || !format.journal_torn(why_to_rep(fault.why)) {
                     return Error(Corrupt(take fault))
@@ -184,19 +366,349 @@ fn journal_scan[S](
             },
             Error(take problem) => return Error(take problem),
         }
-        if at < durable_end && frame.end > durable_end {
-            return Error(failure_from_rep(format.disk_fault(path, at, Truncated)))
-        }
-        if let Some(payload) = frame.payload {
+    }
+    Ok((at, accepted))
+}
+
+// Middle segments stop at the next HEADER's prev_end. Only the last segment
+// reads beyond its durable boundary, stopping at the first physically bad frame.
+fn journal_scan[S](
+    mut input: format.JournalInput,
+    path: String,
+    id: StoreId,
+    seq: u64,
+    start: u64,
+    boundary: Option[u64],
+    final_item: bool,
+    mut destination: S,
+    consume: scoped fn(mut S, take format.JournalEvent) -> Result[(), Error] waits,
+) -> Result[(u64, u64), Error] waits {
+    journal_scan_raw(
+        mut input,
+        path,
+        id,
+        seq,
+        start,
+        boundary,
+        final_item,
+        true,
+        mut destination,
+        scoped fn(mut dest: S, kind: u16, raw: Bytes) -> Result[(), Error] waits {
             let event = disk_allocation(
                 scoped fn() -> Result[format.JournalEvent, Error] {
-                    journal_decode(path, frame.kind, payload)
+                    journal_decode(path, kind, raw)
                 },
             )?
-            consume(mut destination, take event)?
-            accepted += frame.end - at
+            consume(mut dest, take event)
+        },
+    )
+}
+
+fn select_directory_segment(
+    mut input: format.JournalInput,
+    path: String,
+    id: StoreId,
+    seq: u64,
+    boundary: Option[u64],
+    final_item: bool,
+    mut selected: DirectoryJournalPrefix,
+) -> Result[(u64, u64), Error] waits {
+    let header = failure_result_from_rep(manifest.disk_read_header(
+        path,
+        failure_result_from_rep(manifest.journal_prefix(mut input, path, 0, 72))?,
+        2,
+        Some(seq),
+        optional_store_key_to_rep(Some(id)),
+    ))?
+    let durable_end = match boundary {
+        Some(d) => d,
+        None => 72u64
+    }
+    let file_size = format.journal_input_size(input)
+    if durable_end < 72 || durable_end > file_size {
+        return Error(failure_from_rep(format.disk_fault(path, file_size, Truncated)))
+    }
+    let stop = if final_item {
+        file_size
+    } else {
+        durable_end
+    }
+    failure_result_from_rep(types.capacity(format.ensure_journal_binding(mut input)))?
+    let mut at = 72u64
+    let mut accepted = 0u64
+    let mut zstd = manifest.journal_zstd_scratch()
+    while at < stop limit stop {
+        let refill = failure_result_from_rep(format.journal_input_contiguous(
+            mut input,
+            path,
+            at,
+            16,
+        ))
+        let has_chunk = match take refill {
+            Ok(pos) => option.is_some(pos),
+            Error(Corrupt(take fault)) => {
+                if !final_item || at < durable_end || !format.journal_torn(why_to_rep(fault.why)) {
+                    return Error(Corrupt(take fault))
+                }
+                break
+            },
+            Error(take problem) => return Error(take problem),
         }
-        at = frame.end
+        if has_chunk {
+            let mut need_fallback = false
+            let mut refill_need = 0u64
+            let mut torn_stop = false
+            while at < stop limit stop {
+                let chunk_base = format.journal_input_base(input)
+                let chunk_len = list.len(format.journal_input_chunk(input))
+                if at < chunk_base || at - chunk_base + 16 > chunk_len {
+                    break
+                }
+                let fpos = at - chunk_base
+                let frame = match failure_result_from_rep(manifest.disk_read_frame_head(
+                    path,
+                    list.slice(format.journal_input_chunk(input), fpos, fpos + 16),
+                    at,
+                )) {
+                    Ok(h) => h,
+                    Error(Corrupt(take fault)) => {
+                        if !final_item
+                            || at < durable_end
+                            || !format.journal_torn(why_to_rep(fault.why)) {
+                            return Error(Corrupt(take fault))
+                        }
+                        torn_stop = true
+                        break
+                    },
+                    Error(take problem) => return Error(take problem),
+                }
+                if frame.kind == format.COMMIT_ZSTD1_KIND && frame.size > manifest.ZSTD1_WIRE_MAX {
+                    if !final_item || at < durable_end {
+                        return Error(failure_from_rep(format.disk_fault(path, at, Malformed)))
+                    }
+                    torn_stop = true
+                    break
+                }
+                if frame.size > file_size - at - 16 {
+                    if !final_item || at < durable_end {
+                        return Error(failure_from_rep(format.disk_fault(path, at, Truncated)))
+                    }
+                    torn_stop = true
+                    break
+                }
+                if fpos + 16 + frame.size > chunk_len {
+                    if 16 + frame.size > list.capacity(format.journal_input_chunk(input)) {
+                        need_fallback = true
+                    } else {
+                        refill_need = 16 + frame.size
+                    }
+                    break
+                }
+                let end = at + 16 + frame.size
+                if at < durable_end && end > durable_end {
+                    return Error(failure_from_rep(format.disk_fault(path, at, Truncated)))
+                }
+                if format.journal_input_check_frame(mut input, header.context, at, fpos, frame.size)
+                    != frame.checksum {
+                    if !final_item || at < durable_end {
+                        return Error(failure_from_rep(format.disk_fault(path, at, Checksum)))
+                    }
+                    torn_stop = true
+                    break
+                }
+                match failure_result_from_rep(manifest.disk_check_frame_kind(
+                    path,
+                    header.context,
+                    frame.kind,
+                    frame.flags,
+                    at,
+                    0,
+                )) {
+                    Ok(()) => (),
+                    Error(Corrupt(take fault)) => {
+                        if !final_item
+                            || at < durable_end
+                            || !format.journal_torn(why_to_rep(fault.why)) {
+                            return Error(Corrupt(take fault))
+                        }
+                        torn_stop = true
+                        break
+                    },
+                    Error(take problem) => return Error(take problem),
+                }
+                if format.journal_event_kind(frame.kind) {
+                    let is_zstd = frame.kind == format.COMMIT_ZSTD1_KIND
+                    if is_zstd {
+                        let wire = list.slice(
+                            format.journal_input_chunk(input),
+                            fpos + 16,
+                            fpos + 16 + frame.size,
+                        )
+                        match failure_result_from_rep(manifest.decode_commit_zstd1_into(
+                            path,
+                            at,
+                            mut zstd.slot,
+                            wire,
+                            page_layout.ZSTD1_LOGICAL_MAX,
+                            mut zstd.out,
+                        )) {
+                            Ok(()) => (),
+                            Error(Corrupt(take fault)) => {
+                                if !final_item
+                                    || at < durable_end
+                                    || !format.journal_torn(why_to_rep(fault.why)) {
+                                    return Error(Corrupt(take fault))
+                                }
+                                torn_stop = true
+                                break
+                            },
+                            Error(take problem) => return Error(take problem),
+                        }
+                    }
+                    selected.frames += 1u64
+                    let event_kind = if is_zstd {
+                        0x0011u16
+                    } else {
+                        frame.kind
+                    }
+                    let raw = if is_zstd {
+                        list.slice(zstd.out, 0, list.len(zstd.out))
+                    } else {
+                        list.slice(
+                            format.journal_input_chunk(input),
+                            fpos + 16,
+                            fpos + 16 + frame.size,
+                        )
+                    }
+                    let fast_ok = if event_kind == 0x0011 {
+                        failure_result_from_rep(format.journal_prescan_raw_data_noalloc(path, raw))?
+                    } else {
+                        false
+                    }
+                    if !fast_ok {
+                        let (
+                            take found,
+                            high,
+                        ) = disk_allocation(
+                            scoped fn() -> Result[(List[Arc[format.DirectBlob]], u64), Error] {
+                                journal_prescan_event(path, event_kind, raw)
+                            },
+                        )?
+                        if list.len(found) != 0 {
+                            failure_result_from_rep(types
+                                .capacity(list.try_reserve(
+                                mut selected.introduced,
+                                list.len(found),
+                            )))?
+                            for place in found {
+                                list.push(mut selected.introduced, arc.share(place))
+                            }
+                            selected.high_stamp = order.max(selected.high_stamp, high)
+                        }
+                    }
+                    accepted += end - at
+                }
+                at = end
+            }
+            if torn_stop {
+                break
+            }
+            if refill_need > 0 {
+                match failure_result_from_rep(format.journal_input_contiguous(
+                    mut input,
+                    path,
+                    at,
+                    refill_need,
+                )) {
+                    Ok(_) => (),
+                    Error(Corrupt(take fault)) => {
+                        if !final_item
+                            || at < durable_end
+                            || !format.journal_torn(why_to_rep(fault.why)) {
+                            return Error(Corrupt(take fault))
+                        }
+                        break
+                    },
+                    Error(take problem) => return Error(take problem),
+                }
+                continue
+            }
+            if !need_fallback {
+                continue
+            }
+        }
+        let mut frame_end = at
+        let mut frame_accepted = 0u64
+        let mut consumer_err: Option[Error] = None
+        let step = failure_result_from_rep(manifest.journal_with_frame_zstd(
+            mut input,
+            path,
+            header.context,
+            at,
+            true,
+            mut zstd,
+            scoped fn(
+                kind: u16,
+                end: u64,
+                has_payload: bool,
+                raw: Bytes,
+            ) -> Result[(), types.Failure] waits {
+                if at < durable_end && end > durable_end {
+                    return Error(format.disk_fault(path, at, Truncated))
+                }
+                if has_payload {
+                    selected.frames += 1u64
+                    let scanned = disk_allocation(
+                        scoped fn() -> Result[(List[Arc[format.DirectBlob]], u64), Error] {
+                            journal_prescan_event(path, kind, raw)
+                        },
+                    )
+                    match take scanned {
+                        Ok((take found, high)) => {
+                            if list.len(found) != 0 {
+                                if let Error(
+                                    take problem,
+                                ) = failure_result_from_rep(types
+                                    .capacity(list.try_reserve(
+                                    mut selected.introduced,
+                                    list.len(found),
+                                ))) {
+                                    consumer_err = Some(take problem)
+                                    return Ok(())
+                                }
+                                for place in found {
+                                    list.push(mut selected.introduced, arc.share(place))
+                                }
+                                selected.high_stamp = order.max(selected.high_stamp, high)
+                            }
+                        },
+                        Error(take problem) => {
+                            consumer_err = Some(take problem)
+                            return Ok(())
+                        },
+                    }
+                    frame_accepted = end - at
+                }
+                frame_end = end
+                Ok(())
+            },
+        ))
+        match take step {
+            Ok(()) => {
+                if let Some(take problem) = take consumer_err {
+                    return Error(take problem)
+                }
+                accepted += frame_accepted
+                at = frame_end
+            },
+            Error(Corrupt(take fault)) => {
+                if !final_item || at < durable_end || !format.journal_torn(why_to_rep(fault.why)) {
+                    return Error(Corrupt(take fault))
+                }
+                break
+            },
+            Error(take problem) => return Error(take problem),
+        }
     }
     Ok((at, accepted))
 }

@@ -46,33 +46,14 @@ fn select_directory_prefix(
             None => failure_result_from_rep(journal.disk_end(d, store_key_to_rep(id), seq))?
         }
         let final_item = option.is_none(following)
-        let scanned = journal_scan(
+        let scanned = select_directory_segment(
             mut source,
             path,
             id,
             seq,
-            72,
             boundary,
             final_item,
             mut prefix,
-            scoped fn(
-                mut selected: DirectoryJournalPrefix,
-                take event: format.JournalEvent,
-            ) -> Result[(), Error] {
-                selected.frames += 1u64
-                if let Commit(commit) = view event {
-                    for op in commit.data {
-                        if let DirectPut(edit) = view op {
-                            let place = view edit.place
-                            failure_result_from_rep(types
-                                .capacity(list.try_reserve(mut selected.introduced, 1)))?
-                            list.push(mut selected.introduced, arc.share(place))
-                            selected.high_stamp = order.max(selected.high_stamp, place.stamp)
-                        }
-                    }
-                }
-                Ok(())
-            },
         )
         let consumed_file = format.take_journal_file(take source)
         let mut consumed = take consumed_file
@@ -132,7 +113,231 @@ fn journal_recover(
 
 type RecoverAcc {
     replay: pager.JournalReplay,
-    frames: u64
+    frames: u64,
+    roots_slot: core.Cell[Option[pages.Roots]],
+    binding_slot: core.Cell[Option[Bytes]],
+    zstd_slot: core.Cell[Option[manifest.JournalZstdScratch]]
+}
+
+fn canonicalize_replay_state(
+    mut replay: pager.JournalReplay,
+    roots_slot: core.Cell[Option[pages.Roots]],
+) -> Result[(), Error] {
+    if replay.immutable {
+        return Ok(())
+    }
+    for i in 0 .. list.len(replay.state.tips) {
+        let taken = replace(mut replay.state.tips[i].roots, pages.empty_roots())
+        let _ = cell.replace(roots_slot, Some(take taken))
+        let res = disk_allocation(
+            scoped fn() -> Result[(), Error] {
+                let mut roots = option.unwrap(cell.replace(roots_slot, None))
+                let done = failure_result_from_rep(pages.canonical_roots(mut roots))
+                let _ = cell.replace(roots_slot, Some(take roots))
+                done
+            },
+        )
+        if let Some(take restored) = cell.replace(roots_slot, None) {
+            replay.state.tips[i].roots = take restored
+        }
+        res?
+    }
+    Ok(())
+}
+
+fn recover_directory_segment(
+    d: Dir,
+    id: StoreId,
+    mut input: format.JournalInput,
+    path: String,
+    seq: u64,
+    boundary: u64,
+    mut state: RecoverAcc,
+) -> Result[(), Error] waits {
+    let header = failure_result_from_rep(manifest.disk_read_header(
+        path,
+        failure_result_from_rep(manifest.journal_prefix(mut input, path, 0, 72))?,
+        2,
+        Some(seq),
+        optional_store_key_to_rep(Some(id)),
+    ))?
+    let file_size = format.journal_input_size(input)
+    if boundary < 72 || boundary > file_size {
+        return Error(failure_from_rep(format.disk_fault(path, file_size, Truncated)))
+    }
+    let resident_load = fn(
+        _ptr: page_layout.PagePtr,
+    ) -> Result[Arc[page_layout.Page], page_layout.Error] {
+        Error(MalformedPage)
+    }
+    let mut at = 72u64
+    let mut accepted = 0u64
+    let mut op_cursor = 0u64
+    let mut byte_cursor = 0u64
+    while at < boundary limit boundary {
+        if !state.replay.immutable {
+            let pos = failure_result_from_rep(format.journal_input_contiguous(
+                mut input,
+                path,
+                at,
+                16,
+            ))?
+            if option.is_some(pos) {
+                let mut frames = state.frames
+                let chunk_stop = failure_result_from_rep(txn.journal_apply_raw_chunk_in_place(
+                    path,
+                    header.context,
+                    format.journal_input_chunk(input),
+                    format.journal_input_base(input),
+                    file_size,
+                    boundary,
+                    boundary,
+                    false,
+                    true,
+                    mut state.replay,
+                    mut at,
+                    mut accepted,
+                    mut frames,
+                    mut op_cursor,
+                    mut byte_cursor,
+                    state.roots_slot,
+                    state.binding_slot,
+                    state.zstd_slot,
+                    resident_load,
+                ))?
+                state.frames = frames
+                match take chunk_stop {
+                    ChunkDone => {
+                        if at >= boundary {
+                            break
+                        }
+                        let refill_size: Option[u64] = {
+                            let fpos = at - format.journal_input_base(input)
+                            let chunk = format.journal_input_chunk(input)
+                            if fpos + 16 <= list.len(chunk) {
+                                let fh = failure_result_from_rep(manifest.disk_read_frame_head(
+                                    path,
+                                    list.slice(chunk, fpos, fpos + 16),
+                                    at,
+                                ))?
+                                if 16 + fh.size <= list.capacity(chunk) {
+                                    Some(16 + fh.size)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                Some(0u64)
+                            }
+                        }
+                        if let Some(need) = refill_size {
+                            if need > 0 {
+                                let _ = failure_result_from_rep(format.journal_input_contiguous(
+                                    mut input,
+                                    path,
+                                    at,
+                                    need,
+                                ))?
+                            }
+                            continue
+                        }
+                    },
+                    NeedFallback => (),
+                    ChunkFault(take problem) => return Error(failure_from_rep(take problem)),
+                }
+            }
+        }
+        let mut frame_end = at
+        let mut consumer_err: Option[Error] = None
+        let mut resume_op = op_cursor
+        let mut zstd = match cell.replace(state.zstd_slot, None) {
+            Some(take z) => take z,
+            None => manifest.journal_zstd_scratch(),
+        }
+        let step = failure_result_from_rep(manifest.journal_with_frame_zstd(
+            mut input,
+            path,
+            header.context,
+            at,
+            false,
+            mut zstd,
+            scoped fn(
+                kind: u16,
+                end: u64,
+                has_payload: bool,
+                raw: Bytes,
+            ) -> Result[(), types.Failure] waits {
+                if end > boundary {
+                    return Error(format.disk_fault(path, at, Truncated))
+                }
+                if has_payload {
+                    state.frames += 1u64
+                    let decoded = disk_allocation(
+                        scoped fn() -> Result[format.JournalEvent, Error] {
+                            journal_decode(path, kind, raw)
+                        },
+                    )
+                    let event = match take decoded {
+                        Ok(take ev) => take ev,
+                        Error(take problem) => {
+                            consumer_err = Some(take problem)
+                            return Ok(())
+                        },
+                    }
+                    let ready = match capture_directory_event(d, id, None, take event) {
+                        Ok(take ev) => take ev,
+                        Error(take problem) => {
+                            consumer_err = Some(take problem)
+                            return Ok(())
+                        },
+                    }
+                    match take ready {
+                        Commit(take commit) => {
+                            if let Error(
+                                take problem,
+                            ) = failure_result_from_rep(txn.journal_apply_commit_in_place(
+                                path,
+                                mut state.replay,
+                                commit,
+                                true,
+                                mut resume_op,
+                                state.roots_slot,
+                                resident_load,
+                            )) {
+                                consumer_err = Some(take problem)
+                                return Ok(())
+                            }
+                        },
+                        Fork(take encoded) => {
+                            if let Error(
+                                take problem,
+                            ) = canonicalize_replay_state(mut state.replay, state.roots_slot) {
+                                consumer_err = Some(take problem)
+                                return Ok(())
+                            }
+                            if let Error(
+                                take problem,
+                            ) = journal_apply(path, mut state.replay, Fork(take encoded)) {
+                                consumer_err = Some(take problem)
+                                return Ok(())
+                            }
+                        },
+                    }
+                    accepted += end - at
+                }
+                frame_end = end
+                Ok(())
+            },
+        ))
+        let _ = cell.replace(state.zstd_slot, Some(take zstd))
+        step?
+        if let Some(take problem) = take consumer_err {
+            return Error(take problem)
+        }
+        at = frame_end
+        op_cursor = 0u64
+        byte_cursor = 0u64
+    }
+    Ok(())
 }
 
 fn recover_directory_prefix(
@@ -143,7 +348,13 @@ fn recover_directory_prefix(
 ) -> Result[journal.JournalRecovered, Error] waits {
     let mut replay_init = take initial
     replay_init.next_node = order.max(replay_init.next_node, prefix.high_stamp)
-    let mut acc = RecoverAcc(replay: take replay_init, frames: 0u64)
+    let mut acc = RecoverAcc(
+        replay: take replay_init,
+        frames: 0u64,
+        roots_slot: cell.new(None),
+        binding_slot: cell.new(None),
+        zstd_slot: cell.new(None),
+    )
     let segments_replayed = list.len(prefix.ends)
     let mut seq = prefix.first - 1
     let mut end = 0u64
@@ -158,30 +369,20 @@ fn recover_directory_prefix(
             let path = failure_result_from_rep(manifest.journal_path(seq, ""))?
             let file = failure_result_from_rep(manifest.disk_io(host.open(d, path, Read)))?
             let mut input = failure_result_from_rep(journal.journal_input(take file, false))?
-            let _ = journal_scan(
-                mut input,
-                path,
-                id,
-                seq,
-                72,
-                Some(boundary),
-                false,
-                mut acc,
-                scoped fn(
-                    mut state: RecoverAcc,
-                    take event: format.JournalEvent,
-                ) -> Result[(), Error] waits {
-                    state.frames += 1u64
-                    let ready = capture_directory_event(d, id, None, take event)?
-                    journal_apply(path, mut state.replay, take ready)
-                },
-            )?
+            recover_directory_segment(d, id, mut input, path, seq, boundary, mut acc)?
             failure_result_from_rep(manifest
                 .disk_io(host.close(format.take_journal_file(take input))))?
             end = boundary
         }
     }
-    let RecoverAcc(replay: take replay, frames: frames_replayed) = take acc
+    let RecoverAcc(
+        replay: take mut_replay,
+        frames: frames_replayed,
+        roots_slot: take roots_slot,
+        ..,
+    ) = take acc
+    let mut replay = take mut_replay
+    canonicalize_replay_state(mut replay, roots_slot)?
     let DirectoryJournalPrefix(introduced: take introduced, uncovered, ..) = take prefix
     Ok(journal.JournalRecovered(
         replay: take replay,
@@ -222,81 +423,6 @@ fn lazy_load_blob_cached(
     failure_result_from_rep(types.capacity(map.try_reserve(mut loaded_blobs, 1)))?
     map.insert(mut loaded_blobs, body.stamp, arc.share(loaded))
     Ok(take loaded)
-}
-
-fn lazy_prewarm_path(
-    mut source: manifest.CheckpointReader,
-    mut loaded_pages: Map[u64, (page_layout.PagePtr, Arc[page_layout.Page])],
-    root: Arc[page_layout.Page],
-    key: Bytes,
-) -> Result[(), Error] waits {
-    if list.len(key) < 4 {
-        return Ok(())
-    }
-    let Some((edge, descriptor)) = page_layout.collection_slot(root, list.slice(key, 0, 4)) else {
-        return Ok(())
-    }
-    if pages.collection_descriptor(descriptor).kind == CellCollection {
-        return Ok(())
-    }
-    let inner = list.slice(key, 4, list.len(key))
-    let mut current = match edge {
-        HotPage(page) => arc.share(page),
-        ColdPage(ptr) => {
-            if ptr.stamp == 0 {
-                return Ok(())
-            }
-            lazy_load_page_cached(mut source, mut loaded_pages, ptr)?
-        },
-    }
-    loop forever {
-        let Some(slot) = page_layout.descend(page_layout.image_of(current), inner) else {
-            return Ok(())
-        }
-        let next_edge = clone(option.unwrap(page_layout.child_slot(current, slot)))
-        current = match take next_edge {
-            HotPage(take kid) => take kid,
-            ColdPage(ptr) => {
-                if ptr.stamp == 0 {
-                    return Ok(())
-                }
-                lazy_load_page_cached(mut source, mut loaded_pages, ptr)?
-            },
-        }
-    }
-}
-
-fn lazy_prewarm_commit(
-    mut source: manifest.CheckpointReader,
-    mut loaded_pages: Map[u64, (page_layout.PagePtr, Arc[page_layout.Page])],
-    replay: pager.JournalReplay,
-    commit: format.JournalCommit,
-) -> Result[(), Error] waits {
-    let mut root: Option[Arc[page_layout.Page]] = None
-    for tip in replay.state.tips {
-        if tip.id == commit.branch {
-            root = Some(arc.share(tip.roots.collections.root))
-            break
-        }
-    }
-    let Some(collections_root) = view root else {
-        return Ok(())
-    }
-    for op in commit.data {
-        match view op {
-            Row(row) => {
-                lazy_prewarm_path(mut source, mut loaded_pages, collections_root, row.key)?
-            },
-            DirectPut(direct) => {
-                lazy_prewarm_path(mut source, mut loaded_pages, collections_root, direct.key)?
-            },
-            LogTrim(collection, trim) => {
-                let key = failure_result_from_rep(pager.log_key(collection, trim.floor))?
-                lazy_prewarm_path(mut source, mut loaded_pages, collections_root, key)?
-            },
-        }
-    }
-    Ok(())
 }
 
 type LazyFrame {
@@ -926,12 +1052,69 @@ fn lazy_apply_commit_once(
     mut replay: pager.JournalReplay,
     loaded_pages: Map[u64, (page_layout.PagePtr, Arc[page_layout.Page])],
     commit: format.JournalCommit,
+    mut op_start: u64,
+    roots_slot: core.Cell[Option[pages.Roots]],
     missed: core.Cell[Option[page_layout.PagePtr]],
 ) -> Result[(), types.Failure] {
-    txn.journal_apply_commit_resolved(
+    txn.journal_apply_commit_in_place(
         path,
         mut replay,
         commit,
+        true,
+        mut op_start,
+        roots_slot,
+        scoped fn(ptr: page_layout.PagePtr) -> Result[Arc[page_layout.Page], page_layout.Error] {
+            if let Some((cached_ptr, page)) = map.get(loaded_pages, ptr.stamp) {
+                if cached_ptr == ptr {
+                    return Ok(arc.share(page))
+                }
+            }
+            cell.set(missed, Some(ptr))
+            Error(MalformedPage)
+        },
+    )
+}
+
+fn lazy_apply_chunk_once(
+    path: String,
+    context: format.DiskContext,
+    chunk: Bytes,
+    chunk_base: u64,
+    file_size: u64,
+    durable_end: u64,
+    stop: u64,
+    verify_checksum: bool,
+    mut replay: pager.JournalReplay,
+    loaded_pages: Map[u64, (page_layout.PagePtr, Arc[page_layout.Page])],
+    mut at: u64,
+    mut accepted: u64,
+    mut frames: u64,
+    mut op_cursor: u64,
+    mut byte_cursor: u64,
+    roots_slot: core.Cell[Option[pages.Roots]],
+    binding_slot: core.Cell[Option[Bytes]],
+    zstd_slot: core.Cell[Option[manifest.JournalZstdScratch]],
+    missed: core.Cell[Option[page_layout.PagePtr]],
+) -> Result[txn.RawChunkStop, types.Failure] {
+    txn.journal_apply_raw_chunk_in_place(
+        path,
+        context,
+        chunk,
+        chunk_base,
+        file_size,
+        durable_end,
+        stop,
+        verify_checksum,
+        true,
+        mut replay,
+        mut at,
+        mut accepted,
+        mut frames,
+        mut op_cursor,
+        mut byte_cursor,
+        roots_slot,
+        binding_slot,
+        zstd_slot,
         scoped fn(ptr: page_layout.PagePtr) -> Result[Arc[page_layout.Page], page_layout.Error] {
             if let Some((cached_ptr, page)) = map.get(loaded_pages, ptr.stamp) {
                 if cached_ptr == ptr {
@@ -948,7 +1131,563 @@ type LazyRecoverAcc {
     replay: pager.JournalReplay,
     frames: u64,
     source: manifest.CheckpointReader,
-    loaded_pages: Map[u64, (page_layout.PagePtr, Arc[page_layout.Page])]
+    loaded_pages: Map[u64, (page_layout.PagePtr, Arc[page_layout.Page])],
+    roots_slot: core.Cell[Option[pages.Roots]],
+    binding_slot: core.Cell[Option[Bytes]],
+    zstd_slot: core.Cell[Option[manifest.JournalZstdScratch]],
+    missed: core.Cell[Option[page_layout.PagePtr]]
+}
+
+fn collect_single_pass_direct(
+    commit: format.JournalCommit,
+    mut next_node: u64,
+    mut introduced: List[Arc[format.DirectBlob]],
+) -> Result[bool, Error] {
+    for op in commit.data {
+        if let DirectPut(direct) = view op {
+            if direct.place.stamp <= next_node {
+                return Ok(false)
+            }
+            failure_result_from_rep(types.capacity(list.try_reserve(mut introduced, 1)))?
+            list.push(mut introduced, arc.share(direct.place))
+            next_node = order.max(next_node, direct.place.stamp)
+        }
+    }
+    Ok(true)
+}
+
+fn recover_directory_segment_lazy(
+    d: Dir,
+    id: StoreId,
+    mut input: format.JournalInput,
+    path: String,
+    seq: u64,
+    boundary: Option[u64],
+    final_item: bool,
+    verify_checksum: bool,
+    mut state: LazyRecoverAcc,
+    mut introduced: List[Arc[format.DirectBlob]],
+    mut restart_two_pass: bool,
+) -> Result[(u64, u64), Error] waits {
+    let header = failure_result_from_rep(manifest.disk_read_header(
+        path,
+        failure_result_from_rep(manifest.journal_prefix(mut input, path, 0, 72))?,
+        2,
+        Some(seq),
+        optional_store_key_to_rep(Some(id)),
+    ))?
+    let durable_end = match boundary {
+        Some(b) => b,
+        None => 72u64,
+    }
+    let file_size = format.journal_input_size(input)
+    if durable_end < 72 || durable_end > file_size {
+        return Error(failure_from_rep(format.disk_fault(path, file_size, Truncated)))
+    }
+    let stop = if final_item {
+        file_size
+    } else {
+        durable_end
+    }
+    let mut at = 72u64
+    let mut accepted = 0u64
+    let mut op_cursor = 0u64
+    let mut byte_cursor = 0u64
+    while at < stop limit stop {
+        if !state.replay.immutable {
+            let refill = failure_result_from_rep(format.journal_input_contiguous(
+                mut input,
+                path,
+                at,
+                16,
+            ))
+            let has_chunk = match take refill {
+                Ok(pos) => option.is_some(pos),
+                Error(Corrupt(take fault)) => {
+                    if !final_item
+                        || at < durable_end
+                        || !format.journal_torn(why_to_rep(fault.why)) {
+                        return Error(Corrupt(take fault))
+                    }
+                    break
+                },
+                Error(take problem) => return Error(take problem),
+            }
+            if has_chunk {
+                let mut frames = state.frames
+                let chunk_stop = failure_result_from_rep(lazy_apply_chunk_once(
+                    path,
+                    header.context,
+                    format.journal_input_chunk(input),
+                    format.journal_input_base(input),
+                    file_size,
+                    durable_end,
+                    stop,
+                    verify_checksum,
+                    mut state.replay,
+                    state.loaded_pages,
+                    mut at,
+                    mut accepted,
+                    mut frames,
+                    mut op_cursor,
+                    mut byte_cursor,
+                    state.roots_slot,
+                    state.binding_slot,
+                    state.zstd_slot,
+                    state.missed,
+                ))?
+                state.frames = frames
+                match take chunk_stop {
+                    ChunkDone => {
+                        if at >= stop {
+                            break
+                        }
+                        let refill_size: Option[u64] = {
+                            let fpos = at - format.journal_input_base(input)
+                            let chunk = format.journal_input_chunk(input)
+                            if fpos + 16 <= list.len(chunk) {
+                                let fh_res = failure_result_from_rep(manifest.disk_read_frame_head(
+                                    path,
+                                    list.slice(chunk, fpos, fpos + 16),
+                                    at,
+                                ))
+                                match take fh_res {
+                                    Ok(fh) => if fh.size > file_size - at - 16 {
+                                        if !final_item || at < durable_end {
+                                            return Error(failure_from_rep(format.disk_fault(
+                                                path,
+                                                at,
+                                                Truncated,
+                                            )))
+                                        }
+                                        Some(file_size + 1)
+                                    } else if 16 + fh.size <= list.capacity(chunk) {
+                                        Some(16 + fh.size)
+                                    } else {
+                                        None
+                                    },
+                                    Error(Corrupt(take fault)) => {
+                                        if !final_item
+                                            || at < durable_end
+                                            || !format.journal_torn(why_to_rep(fault.why)) {
+                                            return Error(Corrupt(take fault))
+                                        }
+                                        Some(file_size + 1)
+                                    },
+                                    Error(take problem) => return Error(take problem),
+                                }
+                            } else {
+                                Some(0u64)
+                            }
+                        }
+                        if let Some(need) = refill_size {
+                            if need > file_size {
+                                break
+                            }
+                            if need > 0 {
+                                match failure_result_from_rep(format.journal_input_contiguous(
+                                    mut input,
+                                    path,
+                                    at,
+                                    need,
+                                )) {
+                                    Ok(_) => (),
+                                    Error(Corrupt(take fault)) => {
+                                        if !final_item
+                                            || at < durable_end
+                                            || !format.journal_torn(why_to_rep(fault.why)) {
+                                            return Error(Corrupt(take fault))
+                                        }
+                                        break
+                                    },
+                                    Error(take problem) => return Error(take problem),
+                                }
+                            }
+                            continue
+                        }
+                    },
+                    NeedFallback => (),
+                    ChunkFault(take problem) => {
+                        if let Some(ptr) = cell.replace(state.missed, None) {
+                            let _ = lazy_load_page_cached(
+                                mut state.source,
+                                mut state.loaded_pages,
+                                ptr,
+                            )?
+                            continue
+                        }
+                        match failure_from_rep(take problem) {
+                            Corrupt(take fault) => {
+                                if final_item
+                                    && at >= durable_end
+                                    && format.journal_torn(why_to_rep(fault.why)) {
+                                    break
+                                }
+                                return Error(Corrupt(take fault))
+                            },
+                            take other => return Error(take other),
+                        }
+                    },
+                }
+            }
+        }
+        let mut frame_end = at
+        let mut consumer_err: Option[Error] = None
+        let mut resume_op = op_cursor
+        let frame_verify = verify_checksum && op_cursor == 0
+        let mut zstd = match cell.replace(state.zstd_slot, None) {
+            Some(take z) => take z,
+            None => manifest.journal_zstd_scratch(),
+        }
+        let step = failure_result_from_rep(manifest.journal_with_frame_zstd(
+            mut input,
+            path,
+            header.context,
+            at,
+            frame_verify,
+            mut zstd,
+            scoped fn(
+                kind: u16,
+                end: u64,
+                has_payload: bool,
+                raw: Bytes,
+            ) -> Result[(), types.Failure] waits {
+                if at < durable_end && end > durable_end {
+                    return Error(format.disk_fault(path, at, Truncated))
+                }
+                if has_payload {
+                    let decoded = disk_allocation(
+                        scoped fn() -> Result[format.JournalEvent, Error] {
+                            journal_decode(path, kind, raw)
+                        },
+                    )
+                    let event = match take decoded {
+                        Ok(take ev) => take ev,
+                        Error(take problem) => {
+                            consumer_err = Some(take problem)
+                            return Ok(())
+                        },
+                    }
+                    if verify_checksum {
+                        if let Commit(ref_commit) = view event {
+                            match collect_single_pass_direct(
+                                ref_commit,
+                                mut state.replay.next_node,
+                                mut introduced,
+                            ) {
+                                Ok(true) => (),
+                                Ok(false) => {
+                                    restart_two_pass = true
+                                    return Ok(())
+                                },
+                                Error(take problem) => {
+                                    consumer_err = Some(take problem)
+                                    return Ok(())
+                                },
+                            }
+                        }
+                    }
+                    state.frames += 1u64
+                    let ready = match capture_directory_event(d, id, None, take event) {
+                        Ok(take ev) => take ev,
+                        Error(take problem) => {
+                            consumer_err = Some(take problem)
+                            return Ok(())
+                        },
+                    }
+                    match take ready {
+                        Fork(take encoded) => {
+                            if let Error(
+                                take problem,
+                            ) = canonicalize_replay_state(mut state.replay, state.roots_slot) {
+                                consumer_err = Some(take problem)
+                                return Ok(())
+                            }
+                            if let Error(
+                                take problem,
+                            ) = failure_result_from_rep(txn.journal_apply(
+                                path,
+                                mut state.replay,
+                                Fork(take encoded),
+                            )) {
+                                consumer_err = Some(take problem)
+                                return Ok(())
+                            }
+                        },
+                        Commit(take commit) => {
+                            loop forever {
+                                let applied = lazy_apply_commit_once(
+                                    path,
+                                    mut state.replay,
+                                    state.loaded_pages,
+                                    commit,
+                                    mut resume_op,
+                                    state.roots_slot,
+                                    state.missed,
+                                )
+                                match take applied {
+                                    Ok(()) => break,
+                                    Error(take problem) => {
+                                        if let Some(ptr) = cell.replace(state.missed, None) {
+                                            if let Error(
+                                                take load_err,
+                                            ) = lazy_load_page_cached(
+                                                mut state.source,
+                                                mut state.loaded_pages,
+                                                ptr,
+                                            ) {
+                                                consumer_err = Some(take load_err)
+                                                return Ok(())
+                                            }
+                                            continue
+                                        }
+                                        consumer_err = Some(failure_from_rep(take problem))
+                                        return Ok(())
+                                    },
+                                }
+                            }
+                        },
+                    }
+                    accepted += end - at
+                }
+                frame_end = end
+                Ok(())
+            },
+        ))
+        let _ = cell.replace(state.zstd_slot, Some(take zstd))
+        match take step {
+            Ok(()) => {
+                if restart_two_pass {
+                    return Ok((at, accepted))
+                }
+                if let Some(take problem) = take consumer_err {
+                    return Error(take problem)
+                }
+                at = frame_end
+                op_cursor = 0u64
+                byte_cursor = 0u64
+            },
+            Error(Corrupt(take fault)) => {
+                if !final_item || at < durable_end || !format.journal_torn(why_to_rep(fault.why)) {
+                    return Error(Corrupt(take fault))
+                }
+                break
+            },
+            Error(take problem) => return Error(take problem),
+        }
+    }
+    Ok((at, accepted))
+}
+
+fn recover_directory_single_pass_lazy(
+    d: Dir,
+    id: StoreId,
+    first: u64,
+    c: Clock,
+    poll_ns: u64,
+    take source: manifest.CheckpointReader,
+    take initial: pager.JournalReplay,
+) -> Result[Option[(journal.JournalRecovered, u64)], Error] waits {
+    let scratch = failure_result_from_rep(types.capacity(format.new_check_scratch()))?
+    let mut acc = LazyRecoverAcc(
+        replay: take initial,
+        frames: 0u64,
+        source: take source,
+        loaded_pages: map.new(),
+        roots_slot: cell.new(None),
+        binding_slot: cell.new(Some(take scratch)),
+        zstd_slot: cell.new(None),
+        missed: cell.new(None),
+    )
+    let mut introduced: List[Arc[format.DirectBlob]] = list.new()
+    let mut seq = first
+    let mut last_seq = first - 1
+    let mut end = 0u64
+    let mut uncovered = 0u64
+    let mut segments_replayed = 0u64
+    let mut restart_two_pass = false
+    let mut scan_fault: Option[Error] = None
+    loop forever {
+        let path = match failure_result_from_rep(manifest.journal_path(seq, "")) {
+            Ok(take p) => take p,
+            Error(take problem) => {
+                scan_fault = Some(take problem)
+                break
+            },
+        }
+        let mut file = match host.open(d, path, Read) {
+            Ok(take handle) => take handle,
+            Error(NotFound) => {
+                scan_fault = Some(failure_from_rep(format.disk_fault(path, 0, Header)))
+                break
+            },
+            Error(e) => {
+                scan_fault = Some(Io(e))
+                break
+            },
+        }
+        if let Error(
+            take problem,
+        ) = failure_result_from_rep(manifest.journal_wait_shared(mut file, c, poll_ns)) {
+            let _ = host.close(take file)
+            scan_fault = Some(take problem)
+            break
+        }
+        let mut input = match failure_result_from_rep(journal.journal_input(take file, true)) {
+            Ok(take inp) => take inp,
+            Error(take problem) => {
+                scan_fault = Some(take problem)
+                break
+            },
+        }
+        let following = match failure_result_from_rep(journal.journal_following(
+            d,
+            store_key_to_rep(id),
+            seq,
+            Some((c, poll_ns)),
+        )) {
+            Ok(f) => f,
+            Error(take problem) => {
+                let mut f = format.take_journal_file(take input)
+                let _ = host.unlock(mut f)
+                let _ = host.close(take f)
+                scan_fault = Some(take problem)
+                break
+            },
+        }
+        let boundary = match following {
+            Some(h) => Some(h.prev_end),
+            None => match failure_result_from_rep(journal.disk_end(d, store_key_to_rep(id), seq)) {
+                Ok(b) => b,
+                Error(take problem) => {
+                    let mut f = format.take_journal_file(take input)
+                    let _ = host.unlock(mut f)
+                    let _ = host.close(take f)
+                    scan_fault = Some(take problem)
+                    break
+                },
+            },
+        }
+        let final_item = option.is_none(following)
+        let scanned = recover_directory_segment_lazy(
+            d,
+            id,
+            mut input,
+            path,
+            seq,
+            boundary,
+            final_item,
+            true,
+            mut acc,
+            mut introduced,
+            mut restart_two_pass,
+        )
+        let mut consumed = format.take_journal_file(take input)
+        let unlocked = failure_result_from_rep(manifest.disk_io(host.unlock(mut consumed)))
+        let closed_input = failure_result_from_rep(manifest.disk_io(host.close(take consumed)))
+        if restart_two_pass {
+            break
+        }
+        let (seg_end, seg_bytes) = match take scanned {
+            Ok(pair) => pair,
+            Error(Corrupt(take fault)) => {
+                let no_end = option.is_none(boundary)
+                let next_ok = match failure_result_from_rep(manifest.journal_path(seq + 1, "")) {
+                    Ok(
+                        next_path,
+                    ) => match failure_result_from_rep(journal.disk_exists(d, next_path)) {
+                        Ok(exists) => !exists,
+                        Error(_) => false,
+                    },
+                    Error(_) => false,
+                }
+                if final_item && no_end && seq == first && next_ok {
+                    if let Error(
+                        Corrupt(_),
+                    ) = failure_result_from_rep(manifest.journal_header(
+                        d,
+                        store_key_to_rep(id),
+                        seq,
+                        None,
+                    )) {
+                        break
+                    }
+                }
+                scan_fault = Some(Corrupt(take fault))
+                break
+            },
+            Error(take problem) => {
+                scan_fault = Some(take problem)
+                break
+            },
+        }
+        if let Error(take problem) = take unlocked {
+            scan_fault = Some(take problem)
+            break
+        }
+        if let Error(take problem) = take closed_input {
+            scan_fault = Some(take problem)
+            break
+        }
+        last_seq = seq
+        end = seg_end
+        segments_replayed += 1u64
+        uncovered = int.saturating_add(uncovered, seg_bytes)
+        if final_item {
+            break
+        }
+        seq += 1
+    }
+    let LazyRecoverAcc(
+        replay: take mut_replay,
+        frames: frames_replayed,
+        source: take mut_source,
+        loaded_pages: take mut_loaded_pages,
+        roots_slot: take roots_slot,
+        ..,
+    ) = take acc
+    let mut replay = take mut_replay
+    let mut reader = take mut_source
+    let mut loaded_pages = take mut_loaded_pages
+    if restart_two_pass {
+        let _ = manifest.close_checkpoint_reader(take reader)
+        return Ok(None)
+    }
+    if let Some(take problem) = take scan_fault {
+        let _ = manifest.close_checkpoint_reader(take reader)
+        return Error(take problem)
+    }
+    if frames_replayed > 0 {
+        if let Error(take problem) = canonicalize_replay_state(mut replay, roots_slot) {
+            let _ = manifest.close_checkpoint_reader(take reader)
+            return Error(take problem)
+        }
+    }
+    let refreshed = failure_result_from_rep(manifest.reader_checkpoint_cache(reader))
+    let mut loaded_blobs: Map[u64, Arc[Bytes]] = map.new()
+    let live_res = match view refreshed {
+        Ok(cache) => {
+            refresh_lazy_caches(mut replay.state, cache)
+            lazy_state_account(mut reader, mut loaded_pages, mut loaded_blobs, replay.state)
+        },
+        Error(_) => Ok(0u64),
+    }
+    let closed_reader = failure_result_from_rep(manifest.close_checkpoint_reader(take reader))
+    let _ = refreshed?
+    let live_bytes = live_res?
+    closed_reader?
+    Ok(Some((
+        journal.JournalRecovered(
+            replay: take replay,
+            seq: last_seq,
+            end: end,
+            uncovered,
+            introduced: take introduced,
+            segments_replayed,
+            frames_replayed,
+        ),
+        live_bytes,
+    )))
 }
 
 fn recover_directory_prefix_lazy(
@@ -970,114 +1709,88 @@ fn recover_directory_prefix_lazy(
         frames: 0u64,
         source: take source,
         loaded_pages: map.new(),
+        roots_slot: cell.new(None),
+        binding_slot: cell.new(None),
+        zstd_slot: cell.new(None),
+        missed: cell.new(None),
     )
+    let mut unused_introduced: List[Arc[format.DirectBlob]] = list.new()
+    let mut unused_restart = false
     let segments_replayed = list.len(prefix.ends)
     let mut seq = prefix.first - 1
     let mut end = 0u64
     let mut scan_fault: Option[Error] = None
-    for boundary in prefix.ends {
-        seq += 1
-        let path = match failure_result_from_rep(manifest.journal_path(seq, "")) {
-            Ok(take p) => take p,
-            Error(take problem) => {
+    if prefix.frames == 0 {
+        if segments_replayed != 0 {
+            seq = prefix.first + segments_replayed - 1
+            end = prefix.ends[segments_replayed - 1]
+        }
+    } else {
+        for boundary in prefix.ends {
+            seq += 1
+            let path = match failure_result_from_rep(manifest.journal_path(seq, "")) {
+                Ok(take p) => take p,
+                Error(take problem) => {
+                    scan_fault = Some(take problem)
+                    break
+                },
+            }
+            let file = match failure_result_from_rep(manifest.disk_io(host.open(d, path, Read))) {
+                Ok(take f) => take f,
+                Error(take problem) => {
+                    scan_fault = Some(take problem)
+                    break
+                },
+            }
+            let mut input = match failure_result_from_rep(journal.journal_input(take file, false)) {
+                Ok(take inp) => take inp,
+                Error(take problem) => {
+                    scan_fault = Some(take problem)
+                    break
+                },
+            }
+            let scanned = recover_directory_segment_lazy(
+                d,
+                id,
+                mut input,
+                path,
+                seq,
+                Some(boundary),
+                false,
+                false,
+                mut acc,
+                mut unused_introduced,
+                mut unused_restart,
+            )
+            let closed_input = failure_result_from_rep(manifest
+                .disk_io(host.close(format.take_journal_file(take input))))
+            if let Error(take problem) = take scanned {
                 scan_fault = Some(take problem)
                 break
-            },
-        }
-        let file = match failure_result_from_rep(manifest.disk_io(host.open(d, path, Read))) {
-            Ok(take f) => take f,
-            Error(take problem) => {
+            }
+            if let Error(take problem) = take closed_input {
                 scan_fault = Some(take problem)
                 break
-            },
+            }
+            end = boundary
         }
-        let mut input = match failure_result_from_rep(journal.journal_input(take file, false)) {
-            Ok(take inp) => take inp,
-            Error(take problem) => {
-                scan_fault = Some(take problem)
-                break
-            },
-        }
-        let scanned = journal_scan(
-            mut input,
-            path,
-            id,
-            seq,
-            72,
-            Some(boundary),
-            false,
-            mut acc,
-            scoped fn(
-                mut state: LazyRecoverAcc,
-                take event: format.JournalEvent,
-            ) -> Result[(), Error] waits {
-                state.frames += 1u64
-                let ready = capture_directory_event(d, id, None, take event)?
-                match take ready {
-                    Fork(
-                        take encoded,
-                    ) => failure_result_from_rep(txn.journal_apply(
-                        path,
-                        mut state.replay,
-                        Fork(take encoded),
-                    )),
-                    Commit(take commit) => {
-                        lazy_prewarm_commit(
-                            mut state.source,
-                            mut state.loaded_pages,
-                            state.replay,
-                            commit,
-                        )?
-                        loop forever {
-                            let missed: core.Cell[Option[page_layout.PagePtr]] = cell.new(None)
-                            let applied = lazy_apply_commit_once(
-                                path,
-                                mut state.replay,
-                                state.loaded_pages,
-                                commit,
-                                missed,
-                            )
-                            match take applied {
-                                Ok(()) => return Ok(()),
-                                Error(take problem) => {
-                                    if let Some(ptr) = cell.replace(missed, None) {
-                                        let _ = lazy_load_page_cached(
-                                            mut state.source,
-                                            mut state.loaded_pages,
-                                            ptr,
-                                        )?
-                                        continue
-                                    }
-                                    return Error(failure_from_rep(take problem))
-                                },
-                            }
-                        }
-                    },
-                }
-            },
-        )
-        let closed_input = failure_result_from_rep(manifest
-            .disk_io(host.close(format.take_journal_file(take input))))
-        if let Error(take problem) = take scanned {
-            scan_fault = Some(take problem)
-            break
-        }
-        if let Error(take problem) = take closed_input {
-            scan_fault = Some(take problem)
-            break
-        }
-        end = boundary
     }
     let LazyRecoverAcc(
         replay: take mut_replay,
         frames: frames_replayed,
         source: take mut_source,
         loaded_pages: take mut_loaded_pages,
+        roots_slot: take roots_slot,
+        ..,
     ) = take acc
     let mut replay = take mut_replay
     let mut reader = take mut_source
     let mut loaded_pages = take mut_loaded_pages
     if let Some(take problem) = take scan_fault {
+        let _ = manifest.close_checkpoint_reader(take reader)
+        return Error(take problem)
+    }
+    if let Error(take problem) = canonicalize_replay_state(mut replay, roots_slot) {
         let _ = manifest.close_checkpoint_reader(take reader)
         return Error(take problem)
     }

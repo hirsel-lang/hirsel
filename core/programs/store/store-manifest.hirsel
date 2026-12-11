@@ -1674,3 +1674,81 @@ pub fn journal_header(
     disk_io(host.close(take file))?
     Ok(Some(disk_read_header(path, raw, 2, Some(seq), Some(id))?))
 }
+
+pub fn journal_with_frame(
+    mut input: format.JournalInput,
+    path: String,
+    context: format.DiskContext,
+    offset: u64,
+    verify_checksum: bool,
+    body: scoped fn(u16, u64, bool, Bytes) -> Result[(), types.Failure] waits,
+) -> Result[(), types.Failure] waits {
+    let mut zstd = journal_zstd_scratch()
+    journal_with_frame_zstd(mut input, path, context, offset, verify_checksum, mut zstd, body)
+}
+
+pub fn journal_with_frame_zstd(
+    mut input: format.JournalInput,
+    path: String,
+    context: format.DiskContext,
+    offset: u64,
+    verify_checksum: bool,
+    mut zstd: JournalZstdScratch,
+    body: scoped fn(u16, u64, bool, Bytes) -> Result[(), types.Failure] waits,
+) -> Result[(), types.Failure] waits {
+    if let Some(hpos) = format.journal_input_contiguous(mut input, path, offset, 16)? {
+        let frame = disk_read_frame_head(
+            path,
+            list.slice(format.journal_input_chunk(input), hpos, hpos + 16),
+            offset,
+        )?
+        if frame.kind == format.COMMIT_ZSTD1_KIND && frame.size > ZSTD1_WIRE_MAX {
+            return Error(format.disk_fault(path, offset, Malformed))
+        }
+        if frame.size > format.journal_input_size(input) - offset - 16 {
+            return Error(format.disk_fault(path, offset, Truncated))
+        }
+        if let Some(
+            fpos,
+        ) = format.journal_input_contiguous(mut input, path, offset, 16 + frame.size)? {
+            if verify_checksum {
+                if list.len(format.journal_input_chunk(input)) < fpos + 16 + frame.size {
+                    return Error(format.disk_fault(path, offset, Truncated))
+                }
+                types.capacity(format.ensure_journal_binding(mut input))?
+                if format.journal_input_check_frame(mut input, context, offset, fpos, frame.size)
+                    != frame.checksum {
+                    return Error(format.disk_fault(path, offset, Checksum))
+                }
+            }
+            disk_check_frame_kind(path, context, frame.kind, frame.flags, offset, 0)?
+            let end = offset + 16 + frame.size
+            if format.journal_event_kind(frame.kind) {
+                let chunk = format.journal_input_chunk(input)
+                if frame.kind == format.COMMIT_ZSTD1_KIND {
+                    decode_commit_zstd1_into(
+                        path,
+                        offset,
+                        mut zstd.slot,
+                        list.slice(chunk, fpos + 16, fpos + 16 + frame.size),
+                        page_layout.ZSTD1_LOGICAL_MAX,
+                        mut zstd.out,
+                    )?
+                    return body(0x0011, end, true, zstd.out)
+                }
+                return body(
+                    frame.kind,
+                    end,
+                    true,
+                    list.slice(chunk, fpos + 16, fpos + 16 + frame.size),
+                )
+            }
+            return body(frame.kind, end, false, b"")
+        }
+    }
+    let received = journal_read_frame_zstd(mut input, path, context, offset, mut zstd.slot)?
+    match view received.payload {
+        Some(raw) => body(received.kind, received.end, true, raw),
+        None => body(received.kind, received.end, false, b""),
+    }
+}

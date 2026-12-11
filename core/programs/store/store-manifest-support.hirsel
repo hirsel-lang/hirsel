@@ -303,6 +303,15 @@ pub fn zstd_slot() -> ZstdSlot {
     ZstdSlot(decoder: None)
 }
 
+pub type JournalZstdScratch: send {
+    slot: ZstdSlot,
+    out: Bytes
+}
+
+pub fn journal_zstd_scratch() -> JournalZstdScratch {
+    JournalZstdScratch(slot: zstd_slot(), out: list.new())
+}
+
 pub type JournalZstdEncoder: send {
     encoder: Option[std.zstd.Encoder],
     out: Bytes
@@ -364,7 +373,12 @@ pub fn admit_commit_zstd1(
     max_logical: u64,
 ) -> Result[u64, types.Failure] {
     let minimum: u64 = int.widen(page_layout.ZSTD1_WIRE_MIN)
-    if list.len(wire) < minimum || list.len(wire) > ZSTD1_WIRE_MAX {
+    let wire_len = list.len(wire)
+    if wire_len < minimum || wire_len > ZSTD1_WIRE_MAX {
+        return Error(format.disk_fault(file, at, Malformed))
+    }
+    let magic: u32 = list.word_le(wire, 0)
+    if magic != 0xFD2FB528u32 {
         return Error(format.disk_fault(file, at, Malformed))
     }
     let Ok(info) = std.zstd.frame_info(wire) else {
@@ -373,14 +387,30 @@ pub fn admit_commit_zstd1(
     let Some(logical) = info.content_size else {
         return Error(format.disk_fault(file, at, Malformed))
     }
-    if logical == 0
+    if option.is_some(info.dictionary_id)
+        || !info.single_segment
+        || info.checksum
+        || info.frame_len != wire_len
+        || logical == 0
         || logical > page_layout.ZSTD1_LOGICAL_MAX
         || logical > max_logical
-        || list.len(wire) >= logical {
+        || wire_len >= logical {
         return Error(format.disk_fault(file, at, Malformed))
     }
-    admit_zstd1(wire, logical) ?=> |why| format.disk_fault(file, at, why)
     Ok(logical)
+}
+
+pub fn decode_commit_zstd1_into(
+    file: String,
+    at: u64,
+    mut slot: ZstdSlot,
+    wire: Bytes,
+    max_logical: u64,
+    mut out: Bytes,
+) -> Result[(), types.Failure] {
+    let logical = admit_commit_zstd1(file, at, wire, max_logical)?
+    list.clear(mut out)
+    decode_zstd1_admitted(file, at, mut slot, wire, logical, mut out)
 }
 
 pub fn decode_commit_zstd1(
@@ -390,9 +420,8 @@ pub fn decode_commit_zstd1(
     wire: Bytes,
     max_logical: u64,
 ) -> Result[Bytes, types.Failure] {
-    let logical = admit_commit_zstd1(file, at, wire, max_logical)?
     let mut out: Bytes = list.new()
-    decode_zstd1(file, at, mut slot, wire, logical, mut out)?
+    decode_commit_zstd1_into(file, at, mut slot, wire, max_logical, mut out)?
     Ok(take out)
 }
 
@@ -491,6 +520,17 @@ pub fn decode_zstd1(
     if list.len(wire) > ZSTD1_WIRE_MAX {
         return Error(format.disk_fault(file, at, Malformed))
     }
+    decode_zstd1_admitted(file, at, mut slot, wire, logical, mut out)
+}
+
+fn decode_zstd1_admitted(
+    file: String,
+    at: u64,
+    mut slot: ZstdSlot,
+    wire: Bytes,
+    logical: u64,
+    mut out: Bytes,
+) -> Result[(), types.Failure] {
     let entry = list.len(out)
     types.capacity(list.try_reserve(mut out, logical))?
     let mut decoder = match replace(mut slot.decoder, None) {

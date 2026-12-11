@@ -10,48 +10,330 @@ fn disk_start_selected(
     allow_lazy: bool,
 ) -> Result[journal.DiskStartup, Error] waits {
     let mut repaired: Map[u64, ()] = map.new()
-    let mut loaded_pair = match take selected {
+    let mut loaded_bundle: (
+        manifest.DiskLoaded,
+        manifest.DirectoryCleanup,
+        Option[manifest.ManifestMirror],
+        bool,
+        Map[manifest.IncomingEdge, u64],
+        journal.JournalRecovered,
+        Option[u64],
+    ) = match take selected {
         Ok((id, take page_record, take mirror)) => {
             failure_result_from_rep(manifest.check_expected_store(
                 optional_store_key_to_rep(options.expect),
                 store_key_to_rep(id),
             ))?
             check_recorded_open_limits(options, page_record.limits, page_record.streams_max)?
-            let (
-                take validated,
-                take prefix,
-                take cleanup,
-                stay_lazy,
-            ) = select_page_manifest_repairing(
-                d,
-                id,
-                take page_record,
-                c,
-                options.lock_poll_ns,
-                repair_images(sources, store_key_to_rep(id)),
-                mut repaired,
-                options.diagnostics,
-                allow_lazy && option.is_none(evolution),
-            )?
-            let loaded = failure_result_from_rep(history.disk_loaded_lazy(
-                store_key_to_rep(id),
-                take validated,
-                stay_lazy,
-            ))?
-            // §13.8: a catalog with a Tiered collection opens only on a funded
-            // plan, refused before the journal is read or a task is started.
-            if !tiered_open_funded(options)
-                && (
-                    pages.holders_tiered(loaded.all)
-                        || page_layout.count(page_layout.image_of(loaded.lists.deferred)) != 0
+            let can_single_pass = list.len(sources) == 0
+                && allow_lazy
+                && option.is_none(evolution)
+                && option.is_some(page_record.checkpoint)
+                && page_record.deferred_frees.stamp == 0
+            if can_single_pass {
+                let index = option.unwrap(page_record.checkpoint)
+                failure_result_from_rep(manifest.disk_io(host.sync_dir(d)))?
+                let mut reader: Option[
+                    manifest.CheckpointReader,
+                ] = Some(
+                    failure_result_from_rep(manifest.open_checkpoint_reader(
+                        d,
+                        store_key_to_rep(id),
+                        index,
+                        page_record.next_stamp,
+                    ))?,
+                )
+                let lists = directory_list_roots_with_reader(d, id, page_record, mut reader)?
+                note_open_event(options.diagnostics, WakePhase(WAKE_STORE_MANIFEST_DECODED))
+                let mut source = option.unwrap(take reader)
+                let (
+                    stay_lazy,
+                    take validated,
+                ) = match failure_result_from_rep(manifest.recover_indexed_with_reader(
+                    mut source,
+                    take page_record,
+                    take lists,
+                    true,
+                    true,
+                )) {
+                    Ok(pair) => pair,
+                    Error(take problem) => {
+                        let _ = manifest.close_checkpoint_reader(take source)
+                        return Error(take problem)
+                    },
+                }
+                let mut cleanup = match failure_result_from_rep(manifest.directory_cleanup_plan(
+                    d,
+                    store_key_to_rep(id),
+                    validated,
+                    list.new(),
+                )) {
+                    Ok(take plan) => take plan,
+                    Error(take problem) => {
+                        let _ = manifest.close_checkpoint_reader(take source)
+                        return Error(take problem)
+                    },
+                }
+                let mut loaded = match failure_result_from_rep(history.disk_loaded_lazy(
+                    store_key_to_rep(id),
+                    take validated,
+                    stay_lazy,
+                )) {
+                    Ok(take ld) => take ld,
+                    Error(take problem) => {
+                        let _ = manifest.close_checkpoint_reader(take source)
+                        return Error(take problem)
+                    },
+                }
+                if !tiered_open_funded(options)
+                    && (
+                        pages.holders_tiered(loaded.all)
+                            || page_layout.count(page_layout.image_of(loaded.lists.deferred)) != 0
+                    ) {
+                    let _ = manifest.close_checkpoint_reader(take source)
+                    return Error(Missing("cache_bytes"))
+                }
+                if pages.holders_tiered(loaded.all)
+                    || page_layout.count(page_layout.image_of(loaded.lists.deferred)) != 0 {
+                    if let Error(take problem) = pager_floor_funded(options, 0) {
+                        let _ = manifest.close_checkpoint_reader(take source)
+                        return Error(take problem)
+                    }
+                }
+                let manifested = match disk_allocation(
+                    scoped fn() -> Result[pages.State, Error] {
+                        failure_result_from_rep(types
+                            .capacity(manifest.manifest_state(loaded.manifest, loaded.all)))
+                    },
                 ) {
-                return Error(Missing("cache_bytes"))
+                    Ok(take m) => take m,
+                    Error(take problem) => {
+                        let _ = manifest.close_checkpoint_reader(take source)
+                        return Error(take problem)
+                    },
+                }
+                list.clear(mut loaded.all)
+                let owners = match disk_allocation(
+                    scoped fn() -> Result[Map[manifest.IncomingEdge, u64], Error] {
+                        Ok(manifest.located_owners(loaded.manifest))
+                    },
+                ) {
+                    Ok(take o) => take o,
+                    Error(take problem) => {
+                        let _ = manifest.close_checkpoint_reader(take source)
+                        return Error(take problem)
+                    },
+                }
+                let initial = match failure_result_from_rep(pager.journal_replay_manifest(
+                    take manifested,
+                    loaded.manifest,
+                )) {
+                    Ok(take init) => take init,
+                    Error(take problem) => {
+                        let _ = manifest.close_checkpoint_reader(take source)
+                        return Error(take problem)
+                    },
+                }
+                if stay_lazy {
+                    let single = recover_directory_single_pass_lazy(
+                        d,
+                        id,
+                        loaded.manifest.first_live,
+                        c,
+                        options.lock_poll_ns,
+                        take source,
+                        take initial,
+                    )?
+                    if let Some((take done, live_account)) = take single {
+                        failure_result_from_rep(manifest.directory_cleanup_add_introduced(
+                            mut cleanup,
+                            loaded.manifest,
+                            done.introduced,
+                        ))?
+                        (
+                            take loaded,
+                            take cleanup,
+                            take mirror,
+                            true,
+                            take owners,
+                            take done,
+                            Some(live_account),
+                        )
+                    } else {
+                        // Defensive 2-pass fallback if a DirectPut stamp ever collided.
+                        let prefix = select_directory_prefix(
+                            d,
+                            id,
+                            loaded.manifest.first_live,
+                            c,
+                            options.lock_poll_ns,
+                        )?
+                        let _ = failure_result_from_rep(catalog.stamp_after(prefix.high_stamp))?
+                        failure_result_from_rep(manifest.directory_cleanup_add_introduced(
+                            mut cleanup,
+                            loaded.manifest,
+                            prefix.introduced,
+                        ))?
+                        let mut re_reader_opt: Option[
+                            manifest.CheckpointReader,
+                        ] = Some(
+                            failure_result_from_rep(manifest.open_checkpoint_reader(
+                                d,
+                                store_key_to_rep(id),
+                                index,
+                                loaded.manifest.next_stamp,
+                            ))?,
+                        )
+                        let re_lists = directory_list_roots_with_reader(
+                            d,
+                            id,
+                            loaded.manifest,
+                            mut re_reader_opt,
+                        )?
+                        let mut re_reader = option.unwrap(take re_reader_opt)
+                        let (
+                            _,
+                            take re_validated,
+                        ) = failure_result_from_rep(manifest.recover_indexed_with_reader(
+                            mut re_reader,
+                            clone(loaded.manifest),
+                            take re_lists,
+                            true,
+                            true,
+                        ))?
+                        failure_result_from_rep(manifest.close_checkpoint_reader(take re_reader))?
+                        let mut re_loaded = failure_result_from_rep(history.disk_loaded_lazy(
+                            store_key_to_rep(id),
+                            take re_validated,
+                            true,
+                        ))?
+                        let re_manifested = disk_allocation(
+                            scoped fn() -> Result[pages.State, Error] {
+                                failure_result_from_rep(types
+                                    .capacity(manifest.manifest_state(
+                                    re_loaded.manifest,
+                                    re_loaded.all,
+                                )))
+                            },
+                        )?
+                        list.clear(mut re_loaded.all)
+                        let re_initial = failure_result_from_rep(pager.journal_replay_manifest(
+                            take re_manifested,
+                            re_loaded.manifest,
+                        ))?
+                        let (
+                            take done,
+                            live_account,
+                        ) = recover_directory_prefix_lazy(d, id, take prefix, take re_initial)?
+                        (
+                            take re_loaded,
+                            take cleanup,
+                            take mirror,
+                            true,
+                            take owners,
+                            take done,
+                            Some(live_account),
+                        )
+                    }
+                } else {
+                    failure_result_from_rep(manifest.close_checkpoint_reader(take source))?
+                    let prefix = select_directory_prefix(
+                        d,
+                        id,
+                        loaded.manifest.first_live,
+                        c,
+                        options.lock_poll_ns,
+                    )?
+                    let _ = failure_result_from_rep(catalog.stamp_after(prefix.high_stamp))?
+                    failure_result_from_rep(manifest.directory_cleanup_add_introduced(
+                        mut cleanup,
+                        loaded.manifest,
+                        prefix.introduced,
+                    ))?
+                    let done = recover_directory_prefix(d, id, take prefix, take initial)?
+                    (take loaded, take cleanup, take mirror, false, take owners, take done, None)
+                }
+            } else {
+                let (
+                    take validated,
+                    take prefix,
+                    take cleanup,
+                    stay_lazy,
+                ) = select_page_manifest_repairing(
+                    d,
+                    id,
+                    take page_record,
+                    c,
+                    options.lock_poll_ns,
+                    repair_images(sources, store_key_to_rep(id)),
+                    mut repaired,
+                    options.diagnostics,
+                    allow_lazy && option.is_none(evolution),
+                )?
+                let mut loaded = failure_result_from_rep(history.disk_loaded_lazy(
+                    store_key_to_rep(id),
+                    take validated,
+                    stay_lazy,
+                ))?
+                // §13.8: a catalog with a Tiered collection opens only on a funded
+                // plan, refused before the journal is read or a task is started.
+                if !tiered_open_funded(options)
+                    && (
+                        pages.holders_tiered(loaded.all)
+                            || page_layout.count(page_layout.image_of(loaded.lists.deferred)) != 0
+                    ) {
+                    return Error(Missing("cache_bytes"))
+                }
+                if pages.holders_tiered(loaded.all)
+                    || page_layout.count(page_layout.image_of(loaded.lists.deferred)) != 0 {
+                    pager_floor_funded(options, 0)?
+                }
+                let manifested = disk_allocation(
+                    scoped fn() -> Result[pages.State, Error] {
+                        failure_result_from_rep(types
+                            .capacity(manifest.manifest_state(loaded.manifest, loaded.all)))
+                    },
+                )?
+                list.clear(mut loaded.all)
+                let owners = disk_allocation(
+                    scoped fn() -> Result[Map[manifest.IncomingEdge, u64], Error] {
+                        Ok(manifest.located_owners(loaded.manifest))
+                    },
+                )?
+                let initial = failure_result_from_rep(pager.journal_replay_manifest(
+                    take manifested,
+                    loaded.manifest,
+                ))?
+                let (take done, lazy_live) = if stay_lazy && prefix.frames > 0 {
+                    let (
+                        take recovered_done,
+                        live_account,
+                    ) = recover_directory_prefix_lazy(
+                        d,
+                        store_key_from_rep(loaded.store),
+                        take prefix,
+                        take initial,
+                    )?
+                    (take recovered_done, Some(live_account))
+                } else {
+                    let recovered_done = recover_directory_prefix(
+                        d,
+                        store_key_from_rep(loaded.store),
+                        take prefix,
+                        take initial,
+                    )?
+                    (take recovered_done, None)
+                }
+                (
+                    take loaded,
+                    take cleanup,
+                    take mirror,
+                    stay_lazy,
+                    take owners,
+                    take done,
+                    lazy_live,
+                )
             }
-            if pages.holders_tiered(loaded.all)
-                || page_layout.count(page_layout.image_of(loaded.lists.deferred)) != 0 {
-                pager_floor_funded(options, 0)?
-            }
-            (take loaded, take prefix, take cleanup, take mirror, stay_lazy)
         },
         Error(Io(NotFound)) => {
             if let Some(_) = options.expect {
@@ -105,44 +387,15 @@ fn disk_start_selected(
         },
         Error(take problem) => return Error(take problem),
     }
-    let (take loaded_init, take prefix, take cleanup, take mirror, stay_lazy) = take loaded_pair
-    let mut loaded = take loaded_init
-    let manifested = disk_allocation(
-        scoped fn() -> Result[pages.State, Error] {
-            failure_result_from_rep(types
-                .capacity(manifest.manifest_state(loaded.manifest, loaded.all)))
-        },
-    )?
-    list.clear(mut loaded.all)
-    let owners = disk_allocation(
-        scoped fn() -> Result[Map[manifest.IncomingEdge, u64], Error] {
-            Ok(manifest.located_owners(loaded.manifest))
-        },
-    )?
-    let initial = failure_result_from_rep(pager.journal_replay_manifest(
-        take manifested,
-        loaded.manifest,
-    ))?
-    let (take recovered, lazy_live) = if stay_lazy && prefix.frames > 0 {
-        let (
-            take done,
-            live_account,
-        ) = recover_directory_prefix_lazy(
-            d,
-            store_key_from_rep(loaded.store),
-            take prefix,
-            take initial,
-        )?
-        (take done, Some(live_account))
-    } else {
-        let done = recover_directory_prefix(
-            d,
-            store_key_from_rep(loaded.store),
-            take prefix,
-            take initial,
-        )?
-        (take done, None)
-    }
+    let (
+        take loaded,
+        take cleanup,
+        take mirror,
+        stay_lazy,
+        take owners,
+        take recovered,
+        lazy_live,
+    ) = take loaded_bundle
     let journal.JournalRecovered(
         replay: take replay,
         seq: last_seq,

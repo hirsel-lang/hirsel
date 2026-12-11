@@ -1,0 +1,714 @@
+pub type RawChunkStop = ChunkDone | NeedFallback | ChunkFault(types.Failure)
+
+type RawChunkProgress {
+    at: u64,
+    accepted: u64,
+    frames: u64,
+    next_node: u64,
+    head: u64,
+    wall: u64,
+    op_cursor: u64,
+    byte_cursor: u64
+}
+
+fn apply_raw_table_run(
+    file: String,
+    context: format.DiskContext,
+    chunk: Bytes,
+    chunk_base: u64,
+    file_size: u64,
+    durable_end: u64,
+    stop: u64,
+    verify_checksum: bool,
+    mut binding: Bytes,
+    mut zstd: manifest.JournalZstdScratch,
+    first_decoded: bool,
+    active_br: u32,
+    txn_limit: u64,
+    value_limit: u64,
+    inline: u64,
+    target_cid: u32,
+    mut coll_root: Arc[page_layout.Page],
+    mut next_stamp: u64,
+    mut p: RawChunkProgress,
+    mut stop_kind: RawChunkStop,
+    load: scoped[view] fn(page_layout.PagePtr) -> Result[Arc[page_layout.Page], page_layout.Error],
+) -> Result[(), page_layout.Error] {
+    let chunk_len = list.len(chunk)
+    let empty_collection = page_layout.empty(0, 0, Collection)
+    let mut skip_first_check = true
+    let mut already_decoded = first_decoded
+    while p.at < stop limit stop {
+        if p.at < chunk_base || p.at - chunk_base + 16 > chunk_len {
+            break
+        }
+        let fpos = p.at - chunk_base
+        let frame = match manifest.disk_read_frame_head(
+            file,
+            list.slice(chunk, fpos, fpos + 16),
+            p.at,
+        ) {
+            Ok(h) => h,
+            Error(take problem) => {
+                stop_kind = ChunkFault(take problem)
+                break
+            },
+        }
+        if frame.kind == format.COMMIT_ZSTD1_KIND && frame.size > manifest.ZSTD1_WIRE_MAX {
+            stop_kind = ChunkFault(format.disk_fault(file, p.at, Malformed))
+            break
+        }
+        if frame.size > file_size - p.at - 16 {
+            stop_kind = ChunkFault(format.disk_fault(file, p.at, Truncated))
+            break
+        }
+        if fpos + 16 + frame.size > chunk_len {
+            break
+        }
+        let end = p.at + 16 + frame.size
+        if p.at < durable_end && end > durable_end {
+            stop_kind = ChunkFault(format.disk_fault(file, p.at, Truncated))
+            break
+        }
+        if verify_checksum
+            && p.op_cursor == 0
+            && !skip_first_check
+            && format.check_frame_in_chunk(mut binding, chunk, context, p.at, fpos, frame.size)
+                != frame.checksum {
+            stop_kind = ChunkFault(format.disk_fault(file, p.at, Checksum))
+            break
+        }
+        skip_first_check = false
+        if let Error(
+            take problem,
+        ) = manifest.disk_check_frame_kind(file, context, frame.kind, frame.flags, p.at, 0) {
+            stop_kind = ChunkFault(take problem)
+            break
+        }
+        if !format.journal_event_kind(frame.kind) {
+            p.at = end
+            continue
+        }
+        let is_zstd = frame.kind == format.COMMIT_ZSTD1_KIND
+        if frame.kind != 0x0011 && !is_zstd {
+            stop_kind = NeedFallback
+            break
+        }
+        if is_zstd && !already_decoded {
+            let wire = list.slice(chunk, fpos + 16, fpos + 16 + frame.size)
+            if let Error(
+                take problem,
+            ) = manifest.decode_commit_zstd1_into(
+                file,
+                p.at,
+                mut zstd.slot,
+                wire,
+                page_layout.ZSTD1_LOGICAL_MAX,
+                mut zstd.out,
+            ) {
+                stop_kind = ChunkFault(take problem)
+                break
+            }
+        }
+        already_decoded = false
+        let raw = if is_zstd {
+            list.slice(zstd.out, 0, list.len(zstd.out))
+        } else {
+            list.slice(chunk, fpos + 16, fpos + 16 + frame.size)
+        }
+        if list.len(raw) < 26 || raw[20u64] != 1u8 || raw[21u64] != 0u8 {
+            stop_kind = NeedFallback
+            break
+        }
+        let br: u32 = list.word_le(raw, 0)
+        if br != active_br {
+            stop_kind = NeedFallback
+            break
+        }
+        let commit_version: u64 = list.word_le(raw, 4)
+        let wall: u64 = list.word_le(raw, 12)
+        if int.checked_add(p.head, 1) != Some(commit_version) {
+            stop_kind = ChunkFault(format.disk_fault(file, 0, Gap(commit_version)))
+            break
+        }
+        if list.len(raw) > txn_limit {
+            stop_kind = ChunkFault(format.disk_fault(file, 0, Malformed))
+            break
+        }
+        let mut op_at = 22u64
+        let op_count = match format.disk_count(file, raw, mut op_at, 9) {
+            Ok(n) => n,
+            Error(take problem) => {
+                stop_kind = ChunkFault(take problem)
+                break
+            },
+        }
+        if op_count == 0 {
+            if op_at != list.len(raw) {
+                stop_kind = ChunkFault(format.disk_fault(file, op_at, Malformed))
+                break
+            }
+            p.head = commit_version
+            p.wall = wall
+            p.frames += 1u64
+            p.accepted += end - p.at
+            p.at = end
+            p.op_cursor = 0u64
+            p.byte_cursor = 0u64
+            continue
+        }
+        if op_count > 8 {
+            stop_kind = NeedFallback
+            break
+        }
+        let mut cur_at = if p.op_cursor == 0 {
+            op_at
+        } else {
+            p.byte_cursor
+        }
+        let mut cur_op = p.op_cursor
+        let mut switched = false
+        while cur_op < op_count limit op_count {
+            let saved_at = cur_at
+            let kind = match format.disk_number(file, raw, mut cur_at, 1) {
+                Ok(v) => v,
+                Error(take problem) => {
+                    stop_kind = ChunkFault(take problem)
+                    switched = true
+                    break
+                },
+            }
+            if kind != 1 && kind != 2 {
+                cur_at = saved_at
+                switched = true
+                break
+            }
+            let (key_lo, key_hi) = match format.skip_disk_blob(file, raw, mut cur_at, 4096) {
+                Ok(pair) => pair,
+                Error(take problem) => {
+                    stop_kind = ChunkFault(take problem)
+                    switched = true
+                    break
+                },
+            }
+            if key_hi - key_lo < 4 {
+                stop_kind = ChunkFault(format.disk_fault(file, 0, Malformed))
+                switched = true
+                break
+            }
+            let op_cid: u32 = list.word_be(raw, key_lo)
+            if op_cid != target_cid {
+                cur_at = saved_at
+                switched = true
+                break
+            }
+            let prior_u64 = match format.disk_number(file, raw, mut cur_at, 4) {
+                Ok(v) => v,
+                Error(take problem) => {
+                    stop_kind = ChunkFault(take problem)
+                    switched = true
+                    break
+                },
+            }
+            if prior_u64 > types.FORMAT_VALUE_MAX + 1 {
+                stop_kind = ChunkFault(format.disk_fault(file, saved_at, Malformed))
+                switched = true
+                break
+            }
+            let prior: u32 = int.truncate(prior_u64)
+            let (val_lo, val_hi) = if kind == 1 {
+                let (
+                    vlo,
+                    vhi,
+                ) = match format.skip_disk_blob(file, raw, mut cur_at, types.FORMAT_VALUE_MAX) {
+                    Ok(pair) => pair,
+                    Error(take problem) => {
+                        stop_kind = ChunkFault(take problem)
+                        switched = true
+                        break
+                    },
+                }
+                if vhi - vlo > value_limit {
+                    stop_kind = ChunkFault(format.disk_fault(file, 0, Malformed))
+                    switched = true
+                    break
+                }
+                (vlo, vhi)
+            } else {
+                (0u64, 0u64)
+            }
+            let suffix = list.slice(raw, key_lo + 4, key_hi)
+            let saved_stamp = next_stamp
+            let res = if kind == 1 {
+                page_layout.insert_checked_resolved(
+                    mut coll_root,
+                    suffix,
+                    list.slice(raw, val_lo, val_hi),
+                    None,
+                    inline,
+                    0,
+                    false,
+                    Some(prior),
+                    mut next_stamp,
+                    load,
+                )
+            } else {
+                match page_layout.remove_checked_resolved(
+                    mut coll_root,
+                    suffix,
+                    empty_collection,
+                    0,
+                    Some(prior),
+                    mut next_stamp,
+                    load,
+                ) {
+                    Ok(_) => Ok(()),
+                    Error(e) => Error(e),
+                }
+            }
+            match res {
+                Ok(()) => {
+                    cur_op += 1
+                    p.next_node = next_stamp - 1
+                },
+                Error(MalformedPage) => {
+                    next_stamp = saved_stamp
+                    cur_at = saved_at
+                    stop_kind = ChunkFault(format.disk_fault(file, 0, Malformed))
+                    switched = true
+                    break
+                },
+                Error(problem) => {
+                    next_stamp = saved_stamp
+                    cur_at = saved_at
+                    stop_kind = ChunkFault(pages.page_error(problem))
+                    switched = true
+                    break
+                },
+            }
+        }
+        p.op_cursor = cur_op
+        p.byte_cursor = cur_at
+        if switched {
+            break
+        }
+        if cur_at != list.len(raw) {
+            stop_kind = ChunkFault(format.disk_fault(file, cur_at, Malformed))
+            break
+        }
+        p.head = commit_version
+        p.wall = wall
+        p.frames += 1u64
+        p.accepted += end - p.at
+        p.at = end
+        p.op_cursor = 0u64
+        p.byte_cursor = 0u64
+    }
+    Ok(())
+}
+
+/// Applies all complete single-section data-only COMMIT frames resident in
+/// `chunk` inside a single `disk_allocation` isolate, keeping `owned_roots`
+/// unique across commits with zero per-commit `waits`, `isolate`, or `Bytes`
+/// allocations. Stops on chunk end (`ChunkDone`), non-fast-path frame
+/// (`NeedFallback`, preserving `op_cursor` if partially applied), or error/miss
+/// (`ChunkFault`).
+pub fn journal_apply_raw_chunk_in_place(
+    file: String,
+    context: format.DiskContext,
+    chunk: Bytes,
+    chunk_base: u64,
+    file_size: u64,
+    durable_end: u64,
+    stop: u64,
+    verify_checksum: bool,
+    defer_canonical: bool,
+    mut replay: pager.JournalReplay,
+    mut at: u64,
+    mut accepted: u64,
+    mut frames: u64,
+    mut op_cursor: u64,
+    mut byte_cursor: u64,
+    roots_slot: core.Cell[Option[pages.Roots]],
+    binding_slot: core.Cell[Option[Bytes]],
+    zstd_slot: core.Cell[Option[manifest.JournalZstdScratch]],
+    load: scoped[view] fn(page_layout.PagePtr) -> Result[Arc[page_layout.Page], page_layout.Error],
+) -> Result[RawChunkStop, types.Failure] {
+    if replay.immutable || list.len(replay.state.tips) == 0 {
+        return Ok(NeedFallback)
+    }
+    let chunk_len = list.len(chunk)
+    if at >= stop || at < chunk_base || at - chunk_base + 16 > chunk_len {
+        return Ok(ChunkDone)
+    }
+    let tip_index = 0u64
+    let active_br = replay.state.tips[tip_index].id
+    let txn_limit = types.transaction_limit(replay.limits)
+    let value_limit = replay.limits.value
+    let taken = replace(mut replay.state.tips[tip_index].roots, pages.empty_roots())
+    let _ = cell.replace(roots_slot, Some(take taken))
+    let progress_cell: core.Cell[
+        RawChunkProgress,
+    ] = cell
+        .new(RawChunkProgress(
+        at,
+        accepted,
+        frames,
+        next_node: replay.next_node,
+        head: replay.state.tips[tip_index].head,
+        wall: replay.state.tips[tip_index].at,
+        op_cursor,
+        byte_cursor,
+    ))
+    let applied = manifest.disk_allocation(
+        scoped fn() -> Result[RawChunkStop, types.Failure] {
+            let mut owned_roots = option.unwrap(cell.replace(roots_slot, None))
+            let mut binding: Bytes = match cell.replace(binding_slot, None) {
+                Some(take b) => take b,
+                None => list.new(),
+            }
+            let mut zstd = match cell.replace(zstd_slot, None) {
+                Some(take z) => take z,
+                None => manifest.journal_zstd_scratch(),
+            }
+            let mut p = cell.get(progress_cell)
+            let mut stop_kind = ChunkDone
+            let is_coll_map = pages.tree_domain(owned_roots.collections) == CollectionMap
+            let inline = owned_roots.collections.inline
+            while p.at < stop limit stop {
+                if p.at < chunk_base || p.at - chunk_base + 16 > chunk_len {
+                    break
+                }
+                let fpos = p.at - chunk_base
+                let frame = match manifest.disk_read_frame_head(
+                    file,
+                    list.slice(chunk, fpos, fpos + 16),
+                    p.at,
+                ) {
+                    Ok(h) => h,
+                    Error(take problem) => {
+                        stop_kind = ChunkFault(take problem)
+                        break
+                    },
+                }
+                if frame.kind == format.COMMIT_ZSTD1_KIND && frame.size > manifest.ZSTD1_WIRE_MAX {
+                    stop_kind = ChunkFault(format.disk_fault(file, p.at, Malformed))
+                    break
+                }
+                if frame.size > file_size - p.at - 16 {
+                    stop_kind = ChunkFault(format.disk_fault(file, p.at, Truncated))
+                    break
+                }
+                if fpos + 16 + frame.size > chunk_len {
+                    break
+                }
+                let end = p.at + 16 + frame.size
+                if p.at < durable_end && end > durable_end {
+                    stop_kind = ChunkFault(format.disk_fault(file, p.at, Truncated))
+                    break
+                }
+                if verify_checksum
+                    && p.op_cursor == 0
+                    && format.check_frame_in_chunk(
+                        mut binding,
+                        chunk,
+                        context,
+                        p.at,
+                        fpos,
+                        frame.size,
+                    )
+                        != frame.checksum {
+                    stop_kind = ChunkFault(format.disk_fault(file, p.at, Checksum))
+                    break
+                }
+                if let Error(
+                    take problem,
+                ) = manifest.disk_check_frame_kind(
+                    file,
+                    context,
+                    frame.kind,
+                    frame.flags,
+                    p.at,
+                    0,
+                ) {
+                    stop_kind = ChunkFault(take problem)
+                    break
+                }
+                if !format.journal_event_kind(frame.kind) {
+                    p.at = end
+                    continue
+                }
+                let is_zstd = frame.kind == format.COMMIT_ZSTD1_KIND
+                if frame.kind != 0x0011 && !is_zstd {
+                    stop_kind = NeedFallback
+                    break
+                }
+                if is_zstd {
+                    let wire = list.slice(chunk, fpos + 16, fpos + 16 + frame.size)
+                    if let Error(
+                        take problem,
+                    ) = manifest.decode_commit_zstd1_into(
+                        file,
+                        p.at,
+                        mut zstd.slot,
+                        wire,
+                        page_layout.ZSTD1_LOGICAL_MAX,
+                        mut zstd.out,
+                    ) {
+                        stop_kind = ChunkFault(take problem)
+                        break
+                    }
+                }
+                let mut commit_version = 0u64
+                let mut wall = 0u64
+                let mut op_count = 0u64
+                let mut cur_start = 0u64
+                let mut plain_target_cid: Option[u32] = None
+                let mut header_break = false
+                let mut header_continue = false
+                {
+                    let raw = if is_zstd {
+                        list.slice(zstd.out, 0, list.len(zstd.out))
+                    } else {
+                        list.slice(chunk, fpos + 16, fpos + 16 + frame.size)
+                    }
+                    if list.len(raw) < 26 || raw[20u64] != 1u8 || raw[21u64] != 0u8 {
+                        stop_kind = NeedFallback
+                        header_break = true
+                    } else {
+                        let br: u32 = list.word_le(raw, 0)
+                        commit_version = list.word_le(raw, 4)
+                        wall = list.word_le(raw, 12)
+                        if br != active_br {
+                            stop_kind = NeedFallback
+                            header_break = true
+                        } else if int.checked_add(p.head, 1) != Some(commit_version) {
+                            stop_kind = ChunkFault(format.disk_fault(file, 0, Gap(commit_version)))
+                            header_break = true
+                        } else if list.len(raw) > txn_limit {
+                            stop_kind = ChunkFault(format.disk_fault(file, 0, Malformed))
+                            header_break = true
+                        } else {
+                            let mut op_at = 22u64
+                            match format.disk_count(file, raw, mut op_at, 9) {
+                                Ok(n) => {
+                                    op_count = n
+                                    if op_count == 0 {
+                                        if op_at != list.len(raw) {
+                                            stop_kind = ChunkFault(format.disk_fault(
+                                                file,
+                                                op_at,
+                                                Malformed,
+                                            ))
+                                            header_break = true
+                                        } else {
+                                            p.head = commit_version
+                                            p.wall = wall
+                                            p.frames += 1u64
+                                            p.accepted += end - p.at
+                                            p.at = end
+                                            p.op_cursor = 0u64
+                                            p.byte_cursor = 0u64
+                                            header_continue = true
+                                        }
+                                    } else if op_count > 8 {
+                                        stop_kind = NeedFallback
+                                        header_break = true
+                                    } else {
+                                        cur_start = if p.op_cursor == 0 {
+                                            op_at
+                                        } else {
+                                            p.byte_cursor
+                                        }
+                                        if is_coll_map
+                                            && cur_start + 9 <= list.len(raw)
+                                            && (raw[cur_start] == 1u8 || raw[cur_start] == 2u8) {
+                                            let key_len: u32 = list.word_le(raw, cur_start + 1)
+                                            if key_len >= 4 {
+                                                let cid_slice = list.slice(
+                                                    raw,
+                                                    cur_start + 5,
+                                                    cur_start + 9,
+                                                )
+                                                if let Some(
+                                                    descriptor,
+                                                ) = page_layout.lookup(
+                                                    owned_roots.collections.root,
+                                                    cid_slice,
+                                                ) {
+                                                    let (
+                                                        coll_kind,
+                                                        tiered_descriptor,
+                                                        _,
+                                                    ) = pager.journal_collection_descriptor(
+                                                        descriptor,
+                                                    )
+                                                    if coll_kind != LogCollection
+                                                        && coll_kind != CellCollection
+                                                        && option.is_none(tiered_descriptor) {
+                                                        plain_target_cid = Some(list.word_be(
+                                                            raw,
+                                                            cur_start + 5,
+                                                        ))
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                },
+                                Error(take problem) => {
+                                    stop_kind = ChunkFault(take problem)
+                                    header_break = true
+                                },
+                            }
+                        }
+                    }
+                }
+                if header_break {
+                    break
+                }
+                if header_continue {
+                    continue
+                }
+                // Fast run: hold the active Table collection's root open across all
+                // consecutive commits/ops targeting the same collection in this chunk!
+                if let Some(target_cid) = plain_target_cid {
+                    let cid_key = match catalog.prefix(target_cid) {
+                        Ok(take k) => take k,
+                        Error(take problem) => {
+                            stop_kind = ChunkFault(take problem)
+                            break
+                        },
+                    }
+                    let mut next_stamp = match catalog.stamp_after(p.next_node) {
+                        Ok(s) => s,
+                        Error(take problem) => {
+                            stop_kind = ChunkFault(take problem)
+                            break
+                        },
+                    }
+                    let edited = page_layout.edit_collection_resolved(
+                        mut owned_roots.collections.root,
+                        cid_key,
+                        0,
+                        mut next_stamp,
+                        scoped fn(
+                            mut coll_root: Arc[page_layout.Page],
+                            mut stamps: u64,
+                        ) -> Result[(), page_layout.Error] {
+                            apply_raw_table_run(
+                                file,
+                                context,
+                                chunk,
+                                chunk_base,
+                                file_size,
+                                durable_end,
+                                stop,
+                                verify_checksum,
+                                mut binding,
+                                mut zstd,
+                                is_zstd,
+                                active_br,
+                                txn_limit,
+                                value_limit,
+                                inline,
+                                target_cid,
+                                mut coll_root,
+                                mut stamps,
+                                mut p,
+                                mut stop_kind,
+                                load,
+                            )
+                        },
+                        load,
+                    )
+                    p.next_node = order.max(p.next_node, next_stamp - 1)
+                    match edited {
+                        Ok(()) => {
+                            match view stop_kind {
+                                ChunkDone => {
+                                    if p.at >= stop
+                                        || p.at < chunk_base
+                                        || p.at - chunk_base + 16 > chunk_len {
+                                        break
+                                    }
+                                    continue
+                                },
+                                NeedFallback => break,
+                                ChunkFault(_) => break,
+                            }
+                        },
+                        Error(MalformedPage) => {
+                            stop_kind = ChunkFault(format.disk_fault(file, 0, Malformed))
+                            break
+                        },
+                        Error(problem) => {
+                            stop_kind = ChunkFault(pages.page_error(problem))
+                            break
+                        },
+                    }
+                }
+                let raw = if is_zstd {
+                    list.slice(zstd.out, 0, list.len(zstd.out))
+                } else {
+                    list.slice(chunk, fpos + 16, fpos + 16 + frame.size)
+                }
+                let mut cur_at = cur_start
+                let mut cur_op = p.op_cursor
+                let mut next_node = p.next_node
+                let mut fell_back = false
+                let res = apply_raw_data_ops(
+                    file,
+                    raw,
+                    op_count,
+                    value_limit,
+                    defer_canonical,
+                    mut owned_roots.collections,
+                    mut next_node,
+                    mut cur_op,
+                    mut cur_at,
+                    mut fell_back,
+                    load,
+                )
+                p.next_node = next_node
+                p.op_cursor = cur_op
+                p.byte_cursor = cur_at
+                if let Error(take problem) = take res {
+                    stop_kind = ChunkFault(take problem)
+                    break
+                }
+                if fell_back {
+                    stop_kind = NeedFallback
+                    break
+                }
+                p.head = commit_version
+                p.wall = wall
+                p.frames += 1u64
+                p.accepted += end - p.at
+                p.at = end
+                p.op_cursor = 0u64
+                p.byte_cursor = 0u64
+            }
+            let _ = cell.replace(roots_slot, Some(take owned_roots))
+            if list.len(binding) != 0 {
+                let _ = cell.replace(binding_slot, Some(take binding))
+            }
+            let _ = cell.replace(zstd_slot, Some(take zstd))
+            cell.set(progress_cell, p)
+            Ok(take stop_kind)
+        },
+    )
+    if let Some(take restored) = cell.replace(roots_slot, None) {
+        replay.state.tips[tip_index].roots = take restored
+    }
+    let final_p = cell.get(progress_cell)
+    replay.next_node = final_p.next_node
+    replay.state.tips[tip_index].head = final_p.head
+    replay.state.tips[tip_index].at = final_p.wall
+    at = final_p.at
+    accepted = final_p.accepted
+    frames = final_p.frames
+    op_cursor = final_p.op_cursor
+    byte_cursor = final_p.byte_cursor
+    applied
+}

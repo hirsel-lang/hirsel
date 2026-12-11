@@ -18,18 +18,174 @@ pub fn journal_apply_commit_resolved(
     commit: format.JournalCommit,
     load: scoped[view] fn(page_layout.PagePtr) -> Result[Arc[page_layout.Page], page_layout.Error],
 ) -> Result[(), types.Failure] {
+    let mut op_start = 0u64
+    let unused_slot: core.Cell[Option[pages.Roots]] = cell.new(None)
+    journal_apply_commit_mode(
+        file,
+        mut replay,
+        commit,
+        false,
+        false,
+        mut op_start,
+        unused_slot,
+        load,
+    )
+}
+
+/// Applies a decoded commit in-place when `!replay.immutable` (taking ownership
+/// of the branch roots via `replace` so `arc.with_unique` edits pages without
+/// deep copying) and defers `canonical_tree` to the end of replay.
+pub fn journal_apply_commit_in_place(
+    file: String,
+    mut replay: pager.JournalReplay,
+    commit: format.JournalCommit,
+    defer_canonical: bool,
+    mut op_start: u64,
+    roots_slot: core.Cell[Option[pages.Roots]],
+    load: scoped[view] fn(page_layout.PagePtr) -> Result[Arc[page_layout.Page], page_layout.Error],
+) -> Result[(), types.Failure] {
+    journal_apply_commit_mode(
+        file,
+        mut replay,
+        commit,
+        !replay.immutable,
+        defer_canonical,
+        mut op_start,
+        roots_slot,
+        load,
+    )
+}
+
+fn journal_apply_commit_mode(
+    file: String,
+    mut replay: pager.JournalReplay,
+    commit: format.JournalCommit,
+    in_place: bool,
+    defer_canonical: bool,
+    mut op_start: u64,
+    roots_slot: core.Cell[Option[pages.Roots]],
+    load: scoped[view] fn(page_layout.PagePtr) -> Result[Arc[page_layout.Page], page_layout.Error],
+) -> Result[(), types.Failure] {
     // Section 3.4 step 6: the branch must exist, and the version is its head + 1.
     let total_count = list.len(replay.state.tips)
     let mut i = total_count
     for k in 0 .. total_count {
         if replay.state.tips[k].id == commit.branch {
             i = k
+            break
         }
     }
     if i == total_count || int.checked_add(replay.state.tips[i].head, 1) != Some(commit.version) {
         return Error(format.disk_fault(file, 0, Gap(commit.version)))
     }
     format.replay_within_limits(file, replay.limits, commit)?
+    if in_place {
+        let taken = replace(mut replay.state.tips[i].roots, pages.empty_roots())
+        let _ = cell.replace(roots_slot, Some(take taken))
+        let state_cell: core.Cell[
+            (u64, u64, u64, u64),
+        ] = cell.new((replay.next_node, replay.tiered.total, replay.record_bytes, op_start))
+        let tiered_exact = replay.tiered.exact
+        let applied = manifest.disk_allocation(
+            scoped fn() -> Result[(), types.Failure] {
+                let mut owned_roots = option.unwrap(cell.replace(roots_slot, None))
+                let (init_node, init_tiered, init_record, init_ops) = cell.get(state_cell)
+                let mut next_node = init_node
+                let mut tiered = pager.ReplayTieredAccount(total: init_tiered, exact: tiered_exact)
+                let mut record_bytes = init_record
+                let mut done_ops = init_ops
+                let res: Result[(), types.Failure] = {
+                    let step1 = journal_apply_ops_mode(
+                        file,
+                        mut next_node,
+                        mut owned_roots.collections,
+                        commit.data,
+                        mut tiered,
+                        replay.immutable,
+                        defer_canonical,
+                        mut done_ops,
+                        load,
+                    )
+                    match take step1 {
+                        Error(take e) => Error(take e),
+                        Ok(
+                            (),
+                        ) => match journal_apply_streams(
+                            mut next_node,
+                            mut owned_roots.streams,
+                            commit.control,
+                            commit.streams,
+                            replay.immutable || defer_canonical,
+                        ) {
+                            Error(take e) => Error(take e),
+                            Ok(()) => if list.len(commit.keyed) != 0 {
+                                let before = manifest.keyed_root_record_bytes(owned_roots.keyed)
+                                match catalog.stamp_after(next_node) {
+                                    Error(take e) => Error(take e),
+                                    Ok(init_draw) => {
+                                        let mut draw = init_draw
+                                        match pages.materialize_keyed_edits(
+                                            mut owned_roots,
+                                            commit.keyed,
+                                            0,
+                                            mut draw,
+                                        ) {
+                                            Error(take e) => Error(take e),
+                                            Ok(()) => {
+                                                let canon = if !replay.immutable
+                                                    && !defer_canonical {
+                                                    pages.canonical_roots(mut owned_roots)
+                                                } else {
+                                                    Ok(())
+                                                }
+                                                match take canon {
+                                                    Error(take e) => Error(take e),
+                                                    Ok(()) => {
+                                                        next_node = draw - 1
+                                                        record_bytes = record_bytes -
+                                                            before
+                                                            + manifest.keyed_root_record_bytes(
+                                                                owned_roots.keyed,
+                                                            )
+                                                        if record_bytes > replay.limits.meta {
+                                                            Error(format.disk_fault(
+                                                                file,
+                                                                0,
+                                                                Malformed,
+                                                            ))
+                                                        } else {
+                                                            Ok(())
+                                                        }
+                                                    },
+                                                }
+                                            },
+                                        }
+                                    },
+                                }
+                            } else {
+                                Ok(())
+                            },
+                        },
+                    }
+                }
+                let _ = cell.replace(roots_slot, Some(take owned_roots))
+                cell.set(state_cell, (next_node, tiered.total, record_bytes, done_ops))
+                res
+            },
+        )
+        if let Some(take restored) = cell.replace(roots_slot, None) {
+            replay.state.tips[i].roots = take restored
+        }
+        let (final_node, final_tiered, final_record, final_ops) = cell.get(state_cell)
+        replay.next_node = final_node
+        replay.tiered.total = final_tiered
+        op_start = final_ops
+        applied?
+        replay.record_bytes = final_record
+        replay.state.tips[i].head = commit.version
+        replay.state.tips[i].at = commit.at
+        return Ok(())
+    }
     // Page edits raise Capacity where they are refused. The commit is applied
     // to roots shared from the branch and installed whole, so a refusal is
     // returned with the replay state as it was before the commit.
@@ -47,13 +203,16 @@ pub fn journal_apply_commit_resolved(
                 exact: replay.tiered.exact,
             )
             let mut record_bytes = replay.record_bytes
-            journal_apply_ops_resolved(
+            let mut done_ops = 0u64
+            journal_apply_ops_mode(
                 file,
                 mut next_node,
                 mut roots.collections,
                 commit.data,
                 mut tiered,
                 replay.immutable,
+                defer_canonical,
+                mut done_ops,
                 load,
             )?
             journal_apply_streams(
@@ -61,13 +220,13 @@ pub fn journal_apply_commit_resolved(
                 mut roots.streams,
                 commit.control,
                 commit.streams,
-                replay.immutable,
+                replay.immutable || defer_canonical,
             )?
             if list.len(commit.keyed) != 0 {
                 let before = manifest.keyed_root_record_bytes(roots.keyed)
                 let mut draw = catalog.stamp_after(next_node)?
                 pages.materialize_keyed_edits(mut roots, commit.keyed, 0, mut draw)?
-                if !replay.immutable {
+                if !replay.immutable && !defer_canonical {
                     pages.canonical_roots(mut roots)?
                 }
                 next_node = draw - 1
@@ -85,6 +244,385 @@ pub fn journal_apply_commit_resolved(
     replay.record_bytes = record_bytes
     replay.state.tips[i].head = commit.version
     replay.state.tips[i].at = commit.at
+    Ok(())
+}
+
+/// Zero-copy fast path for single-section (data-only) Directory COMMIT payloads
+/// without DirectPut or Tiered collections. Decodes and applies ops directly
+/// from `raw` slices with zero key/value heap copies and in-place Arc mutation.
+/// Returns `Ok(false)` (leaving `replay` untouched) if the payload needs the
+/// full decoder (multi-section, DirectPut, or Tiered collection).
+pub fn journal_apply_raw_data_commit_in_place(
+    file: String,
+    mut replay: pager.JournalReplay,
+    raw: Bytes,
+    defer_canonical: bool,
+    mut op_cursor: u64,
+    mut byte_cursor: u64,
+    roots_slot: core.Cell[Option[pages.Roots]],
+    load: scoped[view] fn(page_layout.PagePtr) -> Result[Arc[page_layout.Page], page_layout.Error],
+) -> Result[bool, types.Failure] {
+    if replay.immutable || list.len(raw) < 26 {
+        return Ok(false)
+    }
+    let sections = raw[20u64]
+    let tag = raw[21u64]
+    if sections != 1u8 || tag != 0u8 {
+        return Ok(false)
+    }
+    let br: u32 = list.word_le(raw, 0)
+    let commit_version: u64 = list.word_le(raw, 4)
+    let wall: u64 = list.word_le(raw, 12)
+    let mut at = 22u64
+    let op_count = format.disk_count(file, raw, mut at, 9)?
+    let total_count = list.len(replay.state.tips)
+    let mut i = total_count
+    for k in 0 .. total_count {
+        if replay.state.tips[k].id == br {
+            i = k
+            break
+        }
+    }
+    if i == total_count || int.checked_add(replay.state.tips[i].head, 1) != Some(commit_version) {
+        return Error(format.disk_fault(file, 0, Gap(commit_version)))
+    }
+    if list.len(raw) > types.transaction_limit(replay.limits) {
+        return Error(format.disk_fault(file, 0, Malformed))
+    }
+    if op_count == 0 {
+        if at != list.len(raw) {
+            return Error(format.disk_fault(file, at, Malformed))
+        }
+        replay.state.tips[i].head = commit_version
+        replay.state.tips[i].at = wall
+        return Ok(true)
+    }
+    let taken = replace(mut replay.state.tips[i].roots, pages.empty_roots())
+    let _ = cell.replace(roots_slot, Some(take taken))
+    let init_at = if op_cursor == 0 {
+        at
+    } else {
+        byte_cursor
+    }
+    let cursor_cell: core.Cell[
+        (u64, u64, u64, bool),
+    ] = cell.new((replay.next_node, op_cursor, init_at, false))
+    let value_limit = replay.limits.value
+    let applied = manifest.disk_allocation(
+        scoped fn() -> Result[(), types.Failure] {
+            let mut owned_roots = option.unwrap(cell.replace(roots_slot, None))
+            let (init_node, start_op, start_at, _) = cell.get(cursor_cell)
+            let mut next_node = init_node
+            let mut cur_op = start_op
+            let mut cur_at = start_at
+            let mut fell_back = false
+            let res = apply_raw_data_ops(
+                file,
+                raw,
+                op_count,
+                value_limit,
+                defer_canonical,
+                mut owned_roots.collections,
+                mut next_node,
+                mut cur_op,
+                mut cur_at,
+                mut fell_back,
+                load,
+            )
+            let _ = cell.replace(roots_slot, Some(take owned_roots))
+            cell.set(cursor_cell, (next_node, cur_op, cur_at, fell_back))
+            res
+        },
+    )
+    if let Some(take restored) = cell.replace(roots_slot, None) {
+        replay.state.tips[i].roots = take restored
+    }
+    let (final_node, final_op, final_at, fell_back) = cell.get(cursor_cell)
+    replay.next_node = final_node
+    op_cursor = final_op
+    byte_cursor = final_at
+    applied?
+    if fell_back {
+        return Ok(false)
+    }
+    replay.state.tips[i].head = commit_version
+    replay.state.tips[i].at = wall
+    Ok(true)
+}
+
+fn apply_raw_data_ops(
+    file: String,
+    raw: Bytes,
+    op_count: u64,
+    value_limit: u64,
+    defer_canonical: bool,
+    mut tree: pages.PageTree,
+    mut next_node: u64,
+    mut cur_op: u64,
+    mut cur_at: u64,
+    mut fell_back: bool,
+    load: scoped[view] fn(page_layout.PagePtr) -> Result[Arc[page_layout.Page], page_layout.Error],
+) -> Result[(), types.Failure] {
+    let mut next_stamp = catalog.stamp_after(next_node)?
+    let domain = pages.tree_domain(tree)
+    let lazy = option.is_some(tree.checkpoint)
+    while cur_op < op_count limit op_count {
+        let op_at = cur_at
+        let kind = format.disk_number(file, raw, mut cur_at, 1)?
+        if kind == 4 {
+            cur_at = op_at
+            fell_back = true
+            return Ok(())
+        }
+        if kind == 3 {
+            if list.len(raw) - cur_at < 20 {
+                return Error(format.disk_fault(file, op_at, Malformed))
+            }
+            let collection: u32 = list.word_be(raw, cur_at)
+            let floor = format.word_be(raw, cur_at + 4)
+            let dropped = format.word_be(raw, cur_at + 12)
+            cur_at += 20
+            if domain != CollectionMap {
+                return Error(format.disk_fault(file, 0, Malformed))
+            }
+            let trim_key = catalog.prefix(collection)?
+            let is_tiered = {
+                let Some(descriptor) = page_layout.lookup(tree.root, trim_key) else {
+                    return Error(format.disk_fault(file, 0, Malformed))
+                }
+                let (_, tiered_descriptor, _) = pager.journal_collection_descriptor(descriptor)
+                option.is_some(tiered_descriptor)
+            }
+            if is_tiered {
+                cur_at = op_at
+                fell_back = true
+                return Ok(())
+            }
+            let saved_stamp = next_stamp
+            match trim_log_page_resolved(
+                mut tree,
+                trim_key,
+                floor,
+                Some(dropped),
+                0,
+                mut next_stamp,
+                load,
+            ) {
+                Ok(_) => (),
+                Error(Corrupt(_)) => {
+                    next_stamp = saved_stamp
+                    cur_at = op_at
+                    return Error(format.disk_fault(file, 0, Malformed))
+                },
+                Error(take problem) => {
+                    next_stamp = saved_stamp
+                    cur_at = op_at
+                    return Error(take problem)
+                },
+            }
+            cur_op += 1
+            next_node = next_stamp - 1
+            continue
+        }
+        if kind != 1 && kind != 2 {
+            return Error(format.disk_fault(file, op_at, Malformed))
+        }
+        let (key_lo, key_hi) = format.skip_disk_blob(file, raw, mut cur_at, 4096)?
+        let prior_u64 = format.disk_number(file, raw, mut cur_at, 4)?
+        if prior_u64 > types.FORMAT_VALUE_MAX + 1 {
+            return Error(format.disk_fault(file, op_at, Malformed))
+        }
+        let prior: u32 = int.truncate(prior_u64)
+        let (val_lo, val_hi) = if kind == 1 {
+            let (vlo, vhi) = format.skip_disk_blob(file, raw, mut cur_at, types.FORMAT_VALUE_MAX)?
+            if vhi - vlo > value_limit {
+                return Error(format.disk_fault(file, 0, Malformed))
+            }
+            (vlo, vhi)
+        } else {
+            (0u64, 0u64)
+        }
+        let key = list.slice(raw, key_lo, key_hi)
+        let saved_stamp = next_stamp
+        if domain != CollectionMap {
+            let res = if kind == 1 {
+                pages.put_checked_page_row_resolved(
+                    mut tree,
+                    key,
+                    list.slice(raw, val_lo, val_hi),
+                    0,
+                    None,
+                    mut next_stamp,
+                    load,
+                )
+            } else {
+                match pages.remove_checked_page_row_resolved(
+                    mut tree,
+                    key,
+                    0,
+                    None,
+                    mut next_stamp,
+                    load,
+                ) {
+                    Ok(_) => Ok(()),
+                    Error(e) => Error(e),
+                }
+            }
+            match res {
+                Ok(()) => {
+                    cur_op += 1
+                    next_node = next_stamp - 1
+                    continue
+                },
+                Error(MalformedPage) => {
+                    next_stamp = saved_stamp
+                    cur_at = op_at
+                    return Error(format.disk_fault(file, 0, Malformed))
+                },
+                Error(problem) => {
+                    next_stamp = saved_stamp
+                    cur_at = op_at
+                    return Error(pages.page_error(problem))
+                },
+            }
+        }
+        if key_hi - key_lo < 4 {
+            return Error(format.disk_fault(file, 0, Malformed))
+        }
+        let (coll_kind, tiered_descriptor, _) = {
+            let Some(descriptor) = page_layout.lookup(tree.root, list.slice(key, 0, 4)) else {
+                return Error(format.disk_fault(file, 0, Malformed))
+            }
+            pager.journal_collection_descriptor(descriptor)
+        }
+        if option.is_some(tiered_descriptor) {
+            cur_at = op_at
+            fell_back = true
+            return Ok(())
+        }
+        if coll_kind == LogCollection {
+            if kind != 1 || key_hi - key_lo != 12 || prior != 0 || val_hi - val_lo < 2 {
+                return Error(format.disk_fault(file, 0, Malformed))
+            }
+            let seq: u64 = list.word_be(key, 4)
+            let cid: u32 = list.word_be(key, 0)
+            let limits = committed_log_bounds(tree, cid)?
+            if seq != limits.next || seq == 18446744073709551615u64 {
+                return Error(format.disk_fault(file, 0, Malformed))
+            }
+            let res = if lazy {
+                journal.apply_log_append_resolved(
+                    mut tree,
+                    key,
+                    list.slice(raw, val_lo, val_hi),
+                    None,
+                    0,
+                    mut next_stamp,
+                    load,
+                )
+            } else {
+                journal.apply_log_append(
+                    mut tree,
+                    key,
+                    list.slice(raw, val_lo, val_hi),
+                    None,
+                    0,
+                    mut next_stamp,
+                )
+            }
+            match res {
+                Ok(()) => {
+                    cur_op += 1
+                    next_node = next_stamp - 1
+                    continue
+                },
+                Error(take problem) => {
+                    next_stamp = saved_stamp
+                    cur_at = op_at
+                    return Error(take problem)
+                },
+            }
+        }
+        if coll_kind == CellCollection {
+            let actual_prior = if lazy {
+                match pages.row_prior_resolved(tree, key, load) {
+                    Ok(p) => p,
+                    Error(MalformedPage) => {
+                        next_stamp = saved_stamp
+                        cur_at = op_at
+                        return Error(format.disk_fault(file, 0, Malformed))
+                    },
+                    Error(problem) => {
+                        next_stamp = saved_stamp
+                        cur_at = op_at
+                        return Error(pages.page_error(problem))
+                    },
+                }
+            } else {
+                format.stored_prior(pages.get_page_row(tree, key))
+            }
+            if prior != actual_prior || key_hi - key_lo != 4 {
+                return Error(format.disk_fault(file, 0, Malformed))
+            }
+            let cell_raw: Option[View[Bytes]] = if kind == 1 {
+                if val_hi - val_lo < 2 {
+                    return Error(format.disk_fault(file, 0, Malformed))
+                }
+                Some(list.slice(raw, val_lo, val_hi))
+            } else {
+                None
+            }
+            apply_cell(mut tree, key, cell_raw, None, 0, mut next_stamp)?
+            cur_op += 1
+            next_node = next_stamp - 1
+            continue
+        }
+        let res = if kind == 1 {
+            pages.put_checked_page_row_resolved(
+                mut tree,
+                key,
+                list.slice(raw, val_lo, val_hi),
+                0,
+                Some(prior),
+                mut next_stamp,
+                load,
+            )
+        } else {
+            match pages.remove_checked_page_row_resolved(
+                mut tree,
+                key,
+                0,
+                Some(prior),
+                mut next_stamp,
+                load,
+            ) {
+                Ok(_) => Ok(()),
+                Error(e) => Error(e),
+            }
+        }
+        match res {
+            Ok(()) => {
+                cur_op += 1
+                next_node = next_stamp - 1
+            },
+            Error(MalformedPage) => {
+                next_stamp = saved_stamp
+                cur_at = op_at
+                return Error(format.disk_fault(file, 0, Malformed))
+            },
+            Error(problem) => {
+                next_stamp = saved_stamp
+                cur_at = op_at
+                return Error(pages.page_error(problem))
+            },
+        }
+    }
+    if !fell_back && cur_at != list.len(raw) {
+        return Error(format.disk_fault(file, cur_at, Malformed))
+    }
+    if !fell_back && !defer_canonical {
+        pages.canonical_tree(mut tree)?
+    }
     Ok(())
 }
 
@@ -129,24 +667,87 @@ pub fn journal_apply_ops_resolved(
     immutable: bool,
     load: scoped fn(page_layout.PagePtr) -> Result[Arc[page_layout.Page], page_layout.Error],
 ) -> Result[(), types.Failure] {
+    let mut op_start = 0u64
+    journal_apply_ops_mode(
+        file,
+        mut ids,
+        mut tree,
+        ops,
+        mut account,
+        immutable,
+        false,
+        mut op_start,
+        load,
+    )
+}
+
+fn journal_apply_ops_mode(
+    file: String,
+    mut ids: u64,
+    mut tree: pages.PageTree,
+    ops: List[format.JournalOp],
+    mut account: pager.ReplayTieredAccount,
+    immutable: bool,
+    defer_canonical: bool,
+    mut op_start: u64,
+    load: scoped fn(page_layout.PagePtr) -> Result[Arc[page_layout.Page], page_layout.Error],
+) -> Result[(), types.Failure] {
     if list.len(ops) == 0 {
         return Ok(())
     }
     let lazy = option.is_some(tree.checkpoint)
     let mut next_stamp = catalog.stamp_after(ids)?
     let domain = pages.tree_domain(tree)
-    let mut processed = 0u64
-    for slot in 0 .. list.len(ops) {
+    let mut processed = op_start
+    for slot in op_start .. list.len(ops) {
         if slot < processed {
             continue
         }
         let op = view ops[slot]
+        let saved_stamp = next_stamp
         if domain != CollectionMap {
             let Row(row) = view op else {
                 return Error(format.disk_fault(file, 0, Malformed))
             }
-            apply_journal_row_resolved(mut tree, row.key, row.edit, mut next_stamp, load)?
-            continue
+            let applied = match view row.edit {
+                JournalPut(
+                    value,
+                ) => pages.put_checked_page_row_resolved(
+                    mut tree,
+                    row.key,
+                    value,
+                    0,
+                    None,
+                    mut next_stamp,
+                    load,
+                ),
+                JournalDelete => match pages.remove_checked_page_row_resolved(
+                    mut tree,
+                    row.key,
+                    0,
+                    None,
+                    mut next_stamp,
+                    load,
+                ) {
+                    Ok(_) => Ok(()),
+                    Error(e) => Error(e),
+                },
+            }
+            match applied {
+                Ok(()) => {
+                    op_start = slot + 1
+                    ids = next_stamp - 1
+                    continue
+                },
+                Error(MalformedPage) => {
+                    next_stamp = saved_stamp
+                    return Error(format.disk_fault(file, 0, Malformed))
+                },
+                Error(problem) => {
+                    next_stamp = saved_stamp
+                    return Error(pages.page_error(problem))
+                },
+            }
         }
         let trim_key = journal_trim_key(op)?
         let key = match view op {
@@ -170,6 +771,8 @@ pub fn journal_apply_ops_resolved(
         }
         if let Some(before) = tiered_descriptor {
             replay_tiered_edit(file, mut tree, mut next_stamp, mut account, before, key, op)?
+            op_start = slot + 1
+            ids = next_stamp - 1
             continue
         }
         match view op {
@@ -183,40 +786,44 @@ pub fn journal_apply_ops_resolved(
                     mut next_stamp,
                     load,
                 ) {
-                    Ok(_) => (),
-                    Error(Corrupt(_)) => return Error(format.disk_fault(file, 0, Malformed)),
-                    Error(take problem) => return Error(take problem),
+                    Ok(_) => {
+                        op_start = slot + 1
+                        ids = next_stamp - 1
+                    },
+                    Error(Corrupt(_)) => {
+                        next_stamp = saved_stamp
+                        return Error(format.disk_fault(file, 0, Malformed))
+                    },
+                    Error(take problem) => {
+                        next_stamp = saved_stamp
+                        return Error(take problem)
+                    },
                 }
             },
             DirectPut(direct) => {
-                let prior = if lazy {
-                    pages.page_result(pages.row_prior_resolved(tree, key, load))?
-                } else {
-                    pages.blob_row_prior(tree, key)
-                }
-                if direct.prior != prior {
-                    return Error(format.disk_fault(file, 0, Malformed))
-                }
                 let resident = journal_direct_body(file, direct)?
-                if lazy {
-                    pages.put_direct_page_row_resolved(
-                        mut tree,
-                        key,
-                        format.direct_ref(direct.place),
-                        take resident,
-                        0,
-                        mut next_stamp,
-                        load,
-                    )?
-                } else {
-                    pages.put_direct_page_row(
-                        mut tree,
-                        key,
-                        format.direct_ref(direct.place),
-                        take resident,
-                        0,
-                        mut next_stamp,
-                    )?
+                match pages.put_direct_checked_page_row_resolved(
+                    mut tree,
+                    key,
+                    format.direct_ref(direct.place),
+                    take resident,
+                    0,
+                    Some(direct.prior),
+                    mut next_stamp,
+                    load,
+                ) {
+                    Ok(()) => {
+                        op_start = slot + 1
+                        ids = next_stamp - 1
+                    },
+                    Error(MalformedPage) => {
+                        next_stamp = saved_stamp
+                        return Error(format.disk_fault(file, 0, Malformed))
+                    },
+                    Error(problem) => {
+                        next_stamp = saved_stamp
+                        return Error(pages.page_error(problem))
+                    },
                 }
             },
             Row(row) => {
@@ -233,7 +840,7 @@ pub fn journal_apply_ops_resolved(
                     if seq != limits.next || seq == 18446744073709551615u64 {
                         return Error(format.disk_fault(file, 0, Malformed))
                     }
-                    if lazy {
+                    let appended = if lazy {
                         journal.apply_log_append_resolved(
                             mut tree,
                             key,
@@ -242,14 +849,25 @@ pub fn journal_apply_ops_resolved(
                             0,
                             mut next_stamp,
                             load,
-                        )?
+                        )
                     } else {
-                        journal.apply_log_append(mut tree, key, value, None, 0, mut next_stamp)?
+                        journal.apply_log_append(mut tree, key, value, None, 0, mut next_stamp)
                     }
-                    continue
+                    match appended {
+                        Ok(()) => {
+                            op_start = slot + 1
+                            ids = next_stamp - 1
+                            continue
+                        },
+                        Error(take problem) => {
+                            next_stamp = saved_stamp
+                            return Error(take problem)
+                        },
+                    }
                 }
-                if !lazy && (kind == TableCollection || kind == IndexCollection) {
-                    processed = journal.journal_collection_run(
+                if slot + 1 < list.len(ops)
+                    && (kind == TableCollection || kind == IndexCollection) {
+                    match journal.journal_collection_run_resolved(
                         file,
                         mut tree,
                         ops,
@@ -257,23 +875,29 @@ pub fn journal_apply_ops_resolved(
                         key,
                         immutable && row_count == 0,
                         mut next_stamp,
-                    )?
-                    if processed > slot + 1 {
-                        continue
+                        load,
+                    ) {
+                        Ok(run_end) => {
+                            processed = run_end
+                            if processed > slot + 1 {
+                                op_start = processed
+                                ids = next_stamp - 1
+                                continue
+                            }
+                        },
+                        Error(take problem) => {
+                            next_stamp = saved_stamp
+                            return Error(take problem)
+                        },
                     }
                 }
-                let prior = if lazy {
-                    pages.page_result(pages.row_prior_resolved(tree, key, load))?
-                } else if kind == BlobsCollection {
-                    pages.blob_row_prior(tree, key)
-                } else {
-                    format.stored_prior(pages.get_page_row(tree, key))
-                }
-                if row.prior != prior {
-                    return Error(format.disk_fault(file, 0, Malformed))
-                }
                 if kind == CellCollection {
-                    if list.len(key) != 4 {
+                    let prior = if lazy {
+                        pages.page_result(pages.row_prior_resolved(tree, key, load))?
+                    } else {
+                        format.stored_prior(pages.get_page_row(tree, key))
+                    }
+                    if row.prior != prior || list.len(key) != 4 {
                         return Error(format.disk_fault(file, 0, Malformed))
                     }
                     let raw: Option[View[Bytes]] = match view row.edit {
@@ -286,15 +910,52 @@ pub fn journal_apply_ops_resolved(
                         JournalDelete => None,
                     }
                     apply_cell(mut tree, key, raw, None, 0, mut next_stamp)?
-                } else if lazy {
-                    apply_journal_row_resolved(mut tree, key, row.edit, mut next_stamp, load)?
-                } else {
-                    apply_journal_row(mut tree, key, row.edit, mut next_stamp)?
+                    op_start = slot + 1
+                    ids = next_stamp - 1
+                    continue
+                }
+                let applied = match view row.edit {
+                    JournalPut(
+                        value,
+                    ) => pages.put_checked_page_row_resolved(
+                        mut tree,
+                        key,
+                        value,
+                        0,
+                        Some(row.prior),
+                        mut next_stamp,
+                        load,
+                    ),
+                    JournalDelete => match pages.remove_checked_page_row_resolved(
+                        mut tree,
+                        key,
+                        0,
+                        Some(row.prior),
+                        mut next_stamp,
+                        load,
+                    ) {
+                        Ok(_) => Ok(()),
+                        Error(e) => Error(e),
+                    },
+                }
+                match applied {
+                    Ok(()) => {
+                        op_start = slot + 1
+                        ids = next_stamp - 1
+                    },
+                    Error(MalformedPage) => {
+                        next_stamp = saved_stamp
+                        return Error(format.disk_fault(file, 0, Malformed))
+                    },
+                    Error(problem) => {
+                        next_stamp = saved_stamp
+                        return Error(pages.page_error(problem))
+                    },
                 }
             },
         }
     }
-    if !immutable {
+    if !immutable && !defer_canonical {
         pages.canonical_tree(mut tree)?
     }
     ids = next_stamp - 1

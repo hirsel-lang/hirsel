@@ -638,36 +638,89 @@ fn edit_page(
     }
 }
 
-fn insert_private(
+fn slot_is_cold(slot: Slot) -> bool noalloc {
+    match slot {
+        ColdPage(_) => true,
+        HotPage(_) => false,
+    }
+}
+
+fn sibling_index(slot: u64, siblings: u64) -> u64 noalloc {
+    if slot + 1 == siblings {
+        slot - 1
+    } else {
+        slot + 1
+    }
+}
+
+fn child_needs_rebalance(child: Arc[Page]) -> bool noalloc {
+    let n = count(child.image)
+    if n == 0 {
+        return false
+    }
+    let lvl = level(child.image)
+    (lvl != 0 && n == 1) || sealed_size(child.image) < TARGET / 4
+}
+
+fn leaf_value_shrinks(image: Image, slot: u64, value_len: u64, inline: u64) -> bool noalloc {
+    let old_size = entry_size(image, slot)
+    let at = entry_at(image, slot)
+    let suffix_len = u16_at(image.raw, at)
+    let new_cell = if value_len <= inline {
+        3 + value_len
+    } else {
+        1 + REF_BYTES
+    }
+    2 + suffix_len + new_cell < old_size
+}
+
+fn check_expected_prior(
+    image: Image,
+    pos: u64,
+    hit: bool,
+    expected_prior: Option[u32],
+) -> Result[(), Error] noalloc {
+    if let Some(expected) = expected_prior {
+        let actual = if hit {
+            slot_prior(image, pos)
+        } else {
+            0u32
+        }
+        if actual != expected {
+            return Error(MalformedPage)
+        }
+    }
+    Ok(())
+}
+
+fn finish_insert_child(
     mut page: Page,
-    incoming: PageSlot,
-    private_from: u64,
-    rightmost: bool,
+    slot: u64,
+    extends: bool,
+    sib_cold: bool,
+    check_sib: bool,
+    take loaded: Option[Arc[Page]],
+    take revised: Option[List[PagePiece]],
+    shrank: bool,
     mut next: u64,
     load: scoped fn(PagePtr) -> Result[Arc[Page], Error],
 ) -> Result[(Option[List[PagePiece]], bool), Error] {
-    let Some(slot) = descend(page.image, incoming.row.key) else {
-        let (position, hit) = search(page.image, incoming.row.key)
-        let extends = rightmost && !hit && position == count(page.image)
-        let edit = private_put(mut page, incoming.row, incoming.kid, incoming.blob, position, hit)?
-        if edit == Split {
-            return Ok((
-                Some(split_insert(page, incoming, position, hit, extends, mut next)?),
-                false,
-            ))
+    if shrank && sib_cold && check_sib {
+        let candidate = match view revised {
+            Some(parts) => arc.share(parts[0u64].root),
+            None => match view loaded {
+                Some(opened) => arc.share(opened),
+                None => arc.share(hot_child(page.kids[slot])),
+            },
         }
-        return Ok((None, edit == Shrunk))
-    }
-    let extends = rightmost && slot + 1 == count(page.image)
-    let mut loaded: Option[Arc[Page]] = None
-    let (take revised, shrank) = match page.kids[slot] {
-        HotPage(mut kid) => insert_path(mut kid, incoming, private_from, extends, mut next, load)?,
-        ColdPage(place) => {
-            let mut opened = load_edit_frame(place, level(page.image) - 1, load)?
-            let edited = insert_path(mut opened, incoming, private_from, extends, mut next, load)?
-            loaded = Some(take opened)
-            take edited
-        },
+        if child_needs_rebalance(candidate) {
+            let siblings = count(page.image)
+            let _ = edit_page(
+                page.kids[sibling_index(slot, siblings)],
+                level(page.image) - 1,
+                load,
+            )?
+        }
     }
     if let Some(take opened) = take loaded {
         page.kids[slot] = HotPage(take opened)
@@ -695,21 +748,240 @@ fn insert_private(
     Ok((take rebuilt, smaller))
 }
 
-fn insert_path(
-    mut root: Arc[Page],
-    incoming: PageSlot,
+fn checked_leaf_apply_at(
+    mut page: Page,
+    position: u64,
+    hit: bool,
+    key: Bytes,
+    value: Bytes,
+    shared: Option[View[Arc[Bytes]]],
+    inline: u64,
+    rightmost: bool,
+    mut next: u64,
+) -> Result[(Option[List[PagePiece]], bool), Error] {
+    let n = list.len(value)
+    if hit && n <= inline && page.image.domain != CollectionMap {
+        let at = entry_at(page.image, position)
+        let cell = at + 2 + u16_at(page.image.raw, at)
+        if page.image.raw[cell] == 0 && u16_at(page.image.raw, cell + 1) == n {
+            list.copy_from_slice(mut page.image.raw, cell + 3, value)
+            return Ok((None, false))
+        }
+    }
+    let incoming = if n <= inline || page.image.domain == CollectionMap {
+        PageSlot(
+            row: Entry(key: clone(key), cell: InlineValue(clone(value))),
+            kid: None,
+            blob: None,
+        )
+    } else {
+        let edge = hot_blob_ref(take_stamp(mut next)?, value, n, 0)
+        let shared_body = match shared {
+            Some(held) => arc.share(held),
+            None => arc.new(clone(value)),
+        }
+        PageSlot(
+            row: Entry(key: clone(key), cell: BlobValue(edge)),
+            kid: None,
+            blob: Some(HotBlob(take shared_body)),
+        )
+    }
+    let extends = rightmost && !hit && position == count(page.image)
+    let edit = private_put(mut page, incoming.row, incoming.kid, incoming.blob, position, hit)?
+    if edit == Split {
+        return Ok((Some(split_insert(page, incoming, position, hit, extends, mut next)?), false))
+    }
+    Ok((None, edit == Shrunk))
+}
+
+fn insert_checked_private(
+    mut page: Page,
+    key: Bytes,
+    value: Bytes,
+    shared: Option[View[Arc[Bytes]]],
+    inline: u64,
     private_from: u64,
     rightmost: bool,
+    expected_prior: Option[u32],
+    guard_shrink: bool,
     mut next: u64,
     load: scoped fn(PagePtr) -> Result[Arc[Page], Error],
 ) -> Result[(Option[List[PagePiece]], bool), Error] {
+    let Some(slot) = descend(page.image, key) else {
+        let (position, hit) = search(page.image, key)
+        check_expected_prior(page.image, position, hit, expected_prior)?
+        return checked_leaf_apply_at(
+            mut page,
+            position,
+            hit,
+            key,
+            value,
+            shared,
+            inline,
+            rightmost,
+            mut next,
+        )
+    }
+    let siblings = count(page.image)
+    let extends = rightmost && slot + 1 == siblings
+    let sib_cold = siblings > 1 && slot_is_cold(page.kids[sibling_index(slot, siblings)])
+    let child_guard = guard_shrink || sib_cold
+    let mut loaded: Option[Arc[Page]] = None
+    let (take revised, shrank) = match page.kids[slot] {
+        HotPage(
+            mut kid,
+        ) => insert_checked_path(
+            mut kid,
+            key,
+            value,
+            shared,
+            inline,
+            private_from,
+            extends,
+            expected_prior,
+            child_guard,
+            mut next,
+            load,
+        )?,
+        ColdPage(place) => {
+            let mut opened = load_edit_frame(place, level(page.image) - 1, load)?
+            let edited = insert_checked_path(
+                mut opened,
+                key,
+                value,
+                shared,
+                inline,
+                private_from,
+                extends,
+                expected_prior,
+                child_guard,
+                mut next,
+                load,
+            )?
+            loaded = Some(take opened)
+            take edited
+        },
+    }
+    finish_insert_child(
+        mut page,
+        slot,
+        extends,
+        sib_cold,
+        true,
+        take loaded,
+        take revised,
+        shrank,
+        mut next,
+        load,
+    )
+}
+
+fn insert_checked_path(
+    mut root: Arc[Page],
+    key: Bytes,
+    value: Bytes,
+    shared: Option[View[Arc[Bytes]]],
+    inline: u64,
+    private_from: u64,
+    rightmost: bool,
+    expected_prior: Option[u32],
+    guard_shrink: bool,
+    mut next: u64,
+    load: scoped fn(PagePtr) -> Result[Arc[Page], Error],
+) -> Result[(Option[List[PagePiece]], bool), Error] {
+    if level(root.image) == 0 {
+        let (pos, hit) = search(root.image, key)
+        check_expected_prior(root.image, pos, hit, expected_prior)?
+        if guard_shrink && hit && leaf_value_shrinks(root.image, pos, list.len(value), inline) {
+            let mut draft = copy_with_stamp(root, take_stamp(mut next)?)
+            let (
+                take revised,
+                shrank,
+            ) = option
+                .unwrap(arc.with_unique(
+                mut draft,
+                scoped fn(mut page: Page) -> Result[(Option[List[PagePiece]], bool), Error] {
+                    checked_leaf_apply_at(
+                        mut page,
+                        pos,
+                        hit,
+                        key,
+                        value,
+                        shared,
+                        inline,
+                        rightmost,
+                        mut next,
+                    )
+                },
+            ))?
+            if let Some(take parts) = take revised {
+                return Ok((Some(take parts), shrank))
+            }
+            let mut one: List[PagePiece] = list.with_capacity(1)
+            list.push(mut one, PagePiece(root: take draft, separator: list.new()))
+            return Ok((Some(take one), shrank))
+        }
+        let prior = stamp(root.image)
+        if prior != 0 && prior >= private_from {
+            let update = arc.with_unique(
+                mut root,
+                scoped fn(mut page: Page) -> Result[(Option[List[PagePiece]], bool), Error] {
+                    stamp_replay_edit(mut page, private_from, mut next)?
+                    checked_leaf_apply_at(
+                        mut page,
+                        pos,
+                        hit,
+                        key,
+                        value,
+                        shared,
+                        inline,
+                        rightmost,
+                        mut next,
+                    )
+                },
+            )
+            if let Some(take result) = take update {
+                return take result
+            }
+        }
+        root = copy_with_stamp(root, take_stamp(mut next)?)
+        return option
+            .unwrap(arc.with_unique(
+            mut root,
+            scoped fn(mut page: Page) -> Result[(Option[List[PagePiece]], bool), Error] {
+                checked_leaf_apply_at(
+                    mut page,
+                    pos,
+                    hit,
+                    key,
+                    value,
+                    shared,
+                    inline,
+                    rightmost,
+                    mut next,
+                )
+            },
+        ))
+    }
     let prior = stamp(root.image)
     if prior != 0 && prior >= private_from {
         let update = arc.with_unique(
             mut root,
             scoped fn(mut page: Page) -> Result[(Option[List[PagePiece]], bool), Error] {
                 stamp_replay_edit(mut page, private_from, mut next)?
-                insert_private(mut page, incoming, private_from, rightmost, mut next, load)
+                insert_checked_private(
+                    mut page,
+                    key,
+                    value,
+                    shared,
+                    inline,
+                    private_from,
+                    rightmost,
+                    expected_prior,
+                    guard_shrink,
+                    mut next,
+                    load,
+                )
             },
         )
         if let Some(take result) = take update {
@@ -721,7 +993,193 @@ fn insert_path(
         .unwrap(arc.with_unique(
         mut root,
         scoped fn(mut page: Page) -> Result[(Option[List[PagePiece]], bool), Error] {
-            insert_private(mut page, incoming, private_from, rightmost, mut next, load)
+            insert_checked_private(
+                mut page,
+                key,
+                value,
+                shared,
+                inline,
+                private_from,
+                rightmost,
+                expected_prior,
+                guard_shrink,
+                mut next,
+                load,
+            )
+        },
+    ))
+}
+
+fn insert_private(
+    mut page: Page,
+    incoming: PageSlot,
+    private_from: u64,
+    rightmost: bool,
+    expected_prior: Option[u32],
+    guard_shrink: bool,
+    mut next: u64,
+    load: scoped fn(PagePtr) -> Result[Arc[Page], Error],
+) -> Result[(Option[List[PagePiece]], bool), Error] {
+    let Some(slot) = descend(page.image, incoming.row.key) else {
+        let (position, hit) = search(page.image, incoming.row.key)
+        check_expected_prior(page.image, position, hit, expected_prior)?
+        let extends = rightmost && !hit && position == count(page.image)
+        let edit = private_put(mut page, incoming.row, incoming.kid, incoming.blob, position, hit)?
+        if edit == Split {
+            return Ok((
+                Some(split_insert(page, incoming, position, hit, extends, mut next)?),
+                false,
+            ))
+        }
+        return Ok((None, edit == Shrunk))
+    }
+    let siblings = count(page.image)
+    let extends = rightmost && slot + 1 == siblings
+    let sib_cold = siblings > 1 && slot_is_cold(page.kids[sibling_index(slot, siblings)])
+    let child_guard = guard_shrink || (option.is_some(expected_prior) && sib_cold)
+    let mut loaded: Option[Arc[Page]] = None
+    let (take revised, shrank) = match page.kids[slot] {
+        HotPage(
+            mut kid,
+        ) => insert_path_checked(
+            mut kid,
+            incoming,
+            private_from,
+            extends,
+            expected_prior,
+            child_guard,
+            mut next,
+            load,
+        )?,
+        ColdPage(place) => {
+            let mut opened = load_edit_frame(place, level(page.image) - 1, load)?
+            let edited = insert_path_checked(
+                mut opened,
+                incoming,
+                private_from,
+                extends,
+                expected_prior,
+                child_guard,
+                mut next,
+                load,
+            )?
+            loaded = Some(take opened)
+            take edited
+        },
+    }
+    finish_insert_child(
+        mut page,
+        slot,
+        extends,
+        sib_cold,
+        option.is_some(expected_prior),
+        take loaded,
+        take revised,
+        shrank,
+        mut next,
+        load,
+    )
+}
+
+fn insert_path(
+    mut root: Arc[Page],
+    incoming: PageSlot,
+    private_from: u64,
+    rightmost: bool,
+    mut next: u64,
+    load: scoped fn(PagePtr) -> Result[Arc[Page], Error],
+) -> Result[(Option[List[PagePiece]], bool), Error] {
+    insert_path_checked(mut root, incoming, private_from, rightmost, None, false, mut next, load)
+}
+
+fn insert_path_checked(
+    mut root: Arc[Page],
+    incoming: PageSlot,
+    private_from: u64,
+    rightmost: bool,
+    expected_prior: Option[u32],
+    guard_shrink: bool,
+    mut next: u64,
+    load: scoped fn(PagePtr) -> Result[Arc[Page], Error],
+) -> Result[(Option[List[PagePiece]], bool), Error] {
+    if level(root.image) == 0 && guard_shrink {
+        let (pos, hit) = search(root.image, incoming.row.key)
+        if let Some(expected) = expected_prior {
+            let actual = if hit {
+                slot_prior(root.image, pos)
+            } else {
+                0u32
+            }
+            if actual != expected {
+                return Error(MalformedPage)
+            }
+        }
+        if hit && leaf_value_shrinks(root.image, pos, INLINE_MAX + 1, INLINE_MAX) {
+            let mut draft = copy_with_stamp(root, take_stamp(mut next)?)
+            let (
+                take revised,
+                shrank,
+            ) = option
+                .unwrap(arc.with_unique(
+                mut draft,
+                scoped fn(mut page: Page) -> Result[(Option[List[PagePiece]], bool), Error] {
+                    insert_private(
+                        mut page,
+                        incoming,
+                        private_from,
+                        rightmost,
+                        None,
+                        false,
+                        mut next,
+                        load,
+                    )
+                },
+            ))?
+            if let Some(take parts) = take revised {
+                return Ok((Some(take parts), shrank))
+            }
+            let mut one: List[PagePiece] = list.with_capacity(1)
+            list.push(mut one, PagePiece(root: take draft, separator: list.new()))
+            return Ok((Some(take one), shrank))
+        }
+    }
+    let prior = stamp(root.image)
+    if prior != 0 && prior >= private_from {
+        let update = arc.with_unique(
+            mut root,
+            scoped fn(mut page: Page) -> Result[(Option[List[PagePiece]], bool), Error] {
+                stamp_replay_edit(mut page, private_from, mut next)?
+                insert_private(
+                    mut page,
+                    incoming,
+                    private_from,
+                    rightmost,
+                    expected_prior,
+                    guard_shrink,
+                    mut next,
+                    load,
+                )
+            },
+        )
+        if let Some(take result) = take update {
+            return take result
+        }
+    }
+    root = copy_with_stamp(root, take_stamp(mut next)?)
+    option
+        .unwrap(arc.with_unique(
+        mut root,
+        scoped fn(mut page: Page) -> Result[(Option[List[PagePiece]], bool), Error] {
+            insert_private(
+                mut page,
+                incoming,
+                private_from,
+                rightmost,
+                expected_prior,
+                guard_shrink,
+                mut next,
+                load,
+            )
         },
     ))
 }
@@ -817,119 +1275,25 @@ fn edge_slot(image: Image, reverse: bool) -> u64 noalloc {
     }
 }
 
-scoped type RemoveTarget = DeleteKey(View[Bytes]) | DeleteEdge(bool)
-
-fn remove_private(
+fn finish_remove_child(
     mut page: Page,
-    target: RemoveTarget,
-    private_from: u64,
+    slot: u64,
+    parts: Option[List[PagePiece]],
     mut next: u64,
-    mut popped_key: Bytes,
-    mut value: Option[Arc[Bytes]],
     load: scoped fn(PagePtr) -> Result[Arc[Page], Error],
 ) -> Result[Option[List[PagePiece]], Error] {
-    let selected = match target {
-        DeleteKey(key) => descend(page.image, key),
-        DeleteEdge(reverse) => if level(page.image) == 0 {
-            None
-        } else {
-            Some(edge_slot(page.image, reverse))
-        },
-    }
-    let Some(slot) = selected else {
-        match target {
-            DeleteKey(key) => private_delete(mut page, key),
-            DeleteEdge(reverse) => {
-                let at = edge_slot(page.image, reverse)
-                push_slot_key(mut popped_key, page.image, at, entry_at(page.image, at))
-                value = Some(shared_slot_value(page.image, page.blobs, entry_at(page.image, at)))
-                delete_slot(mut page, at)
-            },
-        }
-        return Ok(None)
-    }
-    let mut loaded: Option[Arc[Page]] = None
-    let revised = match page.kids[slot] {
-        HotPage(
-            mut kid,
-        ) => remove_path(mut kid, target, private_from, mut next, mut popped_key, mut value, load)?,
-        ColdPage(place) => {
-            let mut opened = load_edit_frame(place, level(page.image) - 1, load)?
-            let edited = remove_path(
-                mut opened,
-                target,
-                private_from,
-                mut next,
-                mut popped_key,
-                mut value,
-                load,
-            )?
-            loaded = Some(take opened)
-            take edited
-        },
-    }
-    if let Some(take opened) = take loaded {
-        page.kids[slot] = HotPage(take opened)
-    }
     if child_loose(page.kids[slot]) {
         page.loose_below = true
     }
-    if let Some(parts) = revised {
+    if let Some(revised) = parts {
         page.loose_below = true
-        if list.len(parts) == 1 {
-            page.kids[slot] = HotPage(arc.share(parts[0].root))
+        if list.len(revised) == 1 {
+            page.kids[slot] = HotPage(arc.share(revised[0].root))
             return rebalance_child(mut page, slot, mut next, load)
         }
-        return adopt_children(mut page, slot, parts, false, mut next)
+        return adopt_children(mut page, slot, revised, false, mut next)
     }
     rebalance_child(mut page, slot, mut next, load)
-}
-
-fn remove_path(
-    mut root: Arc[Page],
-    target: RemoveTarget,
-    private_from: u64,
-    mut next: u64,
-    mut popped_key: Bytes,
-    mut value: Option[Arc[Bytes]],
-    load: scoped fn(PagePtr) -> Result[Arc[Page], Error],
-) -> Result[Option[List[PagePiece]], Error] {
-    if stamp(root.image) >= private_from {
-        let update = arc.with_unique(
-            mut root,
-            scoped fn(mut page: Page) -> Result[Option[List[PagePiece]], Error] {
-                stamp_replay_edit(mut page, private_from, mut next)?
-                remove_private(
-                    mut page,
-                    target,
-                    private_from,
-                    mut next,
-                    mut popped_key,
-                    mut value,
-                    load,
-                )
-            },
-        )
-        if let Some(take result) = take update {
-            return take result
-        }
-    }
-    root = copy_with_stamp(root, take_stamp(mut next)?)
-    option
-        .unwrap(arc.with_unique(
-        mut root,
-        scoped fn(mut page: Page) -> Result[Option[List[PagePiece]], Error] {
-            remove_private(
-                mut page,
-                target,
-                private_from,
-                mut next,
-                mut popped_key,
-                mut value,
-                load,
-            )
-        },
-    ))
 }
 
 fn finish_split(mut root: Arc[Page], parts: List[PagePiece], mut next: u64) -> Result[(), Error] {
@@ -985,6 +1349,217 @@ pub fn remove_resolved(
     remove_to(mut root, key, Some(view empty_root), private_from, mut next, load)
 }
 
+fn remove_checked_private(
+    mut page: Page,
+    key: Bytes,
+    private_from: u64,
+    expected_prior: Option[u32],
+    mut next: u64,
+    mut deleted: bool,
+    load: scoped fn(PagePtr) -> Result[Arc[Page], Error],
+) -> Result[Option[List[PagePiece]], Error] {
+    let Some(slot) = descend(page.image, key) else {
+        let (pos, hit) = search(page.image, key)
+        if let Some(expected) = expected_prior {
+            let actual = if hit {
+                slot_prior(page.image, pos)
+            } else {
+                0u32
+            }
+            if actual != expected {
+                return Error(MalformedPage)
+            }
+        }
+        if !hit {
+            deleted = false
+            return Ok(None)
+        }
+        deleted = true
+        delete_slot(mut page, pos)
+        return Ok(None)
+    }
+    let siblings = count(page.image)
+    let sib_cold = siblings > 1 && slot_is_cold(page.kids[sibling_index(slot, siblings)])
+    let guard_delete = sib_cold
+        && match page.kids[slot] {
+            HotPage(kid) => level(kid.image) != 0 || sealed_size(kid.image) < TARGET / 4 + 1200,
+            ColdPage(_) => true,
+        }
+    if guard_delete {
+        let mut child = match page.kids[slot] {
+            HotPage(kid) => arc.share(kid),
+            ColdPage(place) => load_edit_frame(place, level(page.image) - 1, load)?,
+        }
+        let revised = remove_checked_path(
+            mut child,
+            key,
+            private_from,
+            expected_prior,
+            mut next,
+            mut deleted,
+            load,
+        )?
+        if !deleted {
+            return Ok(None)
+        }
+        let candidate = match view revised {
+            Some(parts) if list.len(parts) == 1 => Some(arc.share(parts[0u64].root)),
+            Some(_) => None,
+            None => Some(arc.share(child)),
+        }
+        if let Some(check_child) = view candidate {
+            if child_needs_rebalance(check_child) {
+                let _ = edit_page(
+                    page.kids[sibling_index(slot, siblings)],
+                    level(page.image) - 1,
+                    load,
+                )?
+            }
+        }
+        page.kids[slot] = HotPage(take child)
+        return finish_remove_child(mut page, slot, revised, mut next, load)
+    }
+    let mut loaded: Option[Arc[Page]] = None
+    let revised = match page.kids[slot] {
+        HotPage(
+            mut kid,
+        ) => remove_checked_path(
+            mut kid,
+            key,
+            private_from,
+            expected_prior,
+            mut next,
+            mut deleted,
+            load,
+        )?,
+        ColdPage(place) => {
+            let mut opened = load_edit_frame(place, level(page.image) - 1, load)?
+            let edited = remove_checked_path(
+                mut opened,
+                key,
+                private_from,
+                expected_prior,
+                mut next,
+                mut deleted,
+                load,
+            )?
+            loaded = Some(take opened)
+            take edited
+        },
+    }
+    if let Some(take opened) = take loaded {
+        page.kids[slot] = HotPage(take opened)
+    }
+    if !deleted {
+        return Ok(None)
+    }
+    finish_remove_child(mut page, slot, revised, mut next, load)
+}
+
+fn remove_checked_path(
+    mut root: Arc[Page],
+    key: Bytes,
+    private_from: u64,
+    expected_prior: Option[u32],
+    mut next: u64,
+    mut deleted: bool,
+    load: scoped fn(PagePtr) -> Result[Arc[Page], Error],
+) -> Result[Option[List[PagePiece]], Error] {
+    if level(root.image) == 0 {
+        let (pos, hit) = search(root.image, key)
+        if let Some(expected) = expected_prior {
+            let actual = if hit {
+                slot_prior(root.image, pos)
+            } else {
+                0u32
+            }
+            if actual != expected {
+                return Error(MalformedPage)
+            }
+        }
+        if !hit {
+            deleted = false
+            return Ok(None)
+        }
+    }
+    if stamp(root.image) >= private_from {
+        let update = arc.with_unique(
+            mut root,
+            scoped fn(mut page: Page) -> Result[Option[List[PagePiece]], Error] {
+                stamp_replay_edit(mut page, private_from, mut next)?
+                remove_checked_private(
+                    mut page,
+                    key,
+                    private_from,
+                    expected_prior,
+                    mut next,
+                    mut deleted,
+                    load,
+                )
+            },
+        )
+        if let Some(take result) = take update {
+            return take result
+        }
+    }
+    root = copy_with_stamp(root, take_stamp(mut next)?)
+    option
+        .unwrap(arc.with_unique(
+        mut root,
+        scoped fn(mut page: Page) -> Result[Option[List[PagePiece]], Error] {
+            remove_checked_private(
+                mut page,
+                key,
+                private_from,
+                expected_prior,
+                mut next,
+                mut deleted,
+                load,
+            )
+        },
+    ))
+}
+
+/// Delete one row in a single B-tree descent, optionally verifying `expected_prior`
+/// at the leaf before mutating.
+pub fn remove_checked_resolved(
+    mut root: Arc[Page],
+    key: Bytes,
+    empty_root: Arc[Page],
+    private_from: u64,
+    expected_prior: Option[u32],
+    mut next: u64,
+    load: scoped fn(PagePtr) -> Result[Arc[Page], Error],
+) -> Result[bool, Error] {
+    let mut deleted = false
+    let parts = remove_checked_path(
+        mut root,
+        key,
+        private_from,
+        expected_prior,
+        mut next,
+        mut deleted,
+        load,
+    )?
+    if !deleted {
+        return Ok(false)
+    }
+    finish_remove(mut root, parts, Some(view empty_root), mut next, load)?
+    Ok(true)
+}
+
+fn contains_row(
+    root: Arc[Page],
+    key: Bytes,
+    load: scoped fn(PagePtr) -> Result[Arc[Page], Error],
+) -> Result[bool, Error] {
+    if let Some(slot) = descend(root.image, key) {
+        return contains_row(edit_page(root.kids[slot], level(root.image) - 1, load)?, key, load)
+    }
+    let (_, hit) = search(root.image, key)
+    Ok(hit)
+}
+
 fn remove_to(
     mut root: Arc[Page],
     key: Bytes,
@@ -996,57 +1571,13 @@ fn remove_to(
     if !contains_row(root, key, load)? {
         return Ok(false)
     }
-    let mut unused_key: Bytes = list.new()
-    let mut unused_value: Option[Arc[Bytes]] = None
-    let parts = remove_path(
-        mut root,
-        DeleteKey(view key),
-        private_from,
-        mut next,
-        mut unused_key,
-        mut unused_value,
-        load,
-    )?
+    let mut deleted = false
+    let parts = remove_checked_path(mut root, key, private_from, None, mut next, mut deleted, load)?
+    if !deleted {
+        return Ok(false)
+    }
     finish_remove(mut root, parts, empty_root, mut next, load)?
     Ok(true)
-}
-
-/// Remove an edge row from a resident tree, append its encoded key to `out` and give back its
-/// shared value, or `None` with `out` unchanged when the tree is empty. An error leaves `out`
-/// unchanged. Alloc: growth of `out` by the key's length.
-pub fn pop_edge_with_empty(
-    mut root: Arc[Page],
-    mut out: Bytes,
-    empty_root: Arc[Page],
-    reverse: bool,
-    private_from: u64,
-    mut next: u64,
-) -> Result[Option[Arc[Bytes]], Error] {
-    if count(root.image) == 0 {
-        return Ok(None)
-    }
-    let entry_len = list.len(out)
-    let mut value: Option[Arc[Bytes]] = None
-    let popped = remove_path(
-        mut root,
-        DeleteEdge(reverse),
-        private_from,
-        mut next,
-        mut out,
-        mut value,
-        resident_edit_frame,
-    )
-    let finished = match popped {
-        Ok(
-            parts,
-        ) => finish_remove(mut root, parts, Some(view empty_root), mut next, resident_edit_frame),
-        Error(e) => Error(e),
-    }
-    if let Error(e) = finished {
-        list.truncate(mut out, entry_len)
-        return Error(e)
-    }
-    Ok(take value)
 }
 
 fn finish_remove(
@@ -1068,18 +1599,6 @@ fn finish_remove(
         root = edit_page(root.kids[0u64], level(root.image) - 1, load)?
     }
     Ok(())
-}
-
-fn contains_row(
-    root: Arc[Page],
-    key: Bytes,
-    load: scoped fn(PagePtr) -> Result[Arc[Page], Error],
-) -> Result[bool, Error] {
-    if let Some(slot) = descend(root.image, key) {
-        return contains_row(edit_page(root.kids[slot], level(root.image) - 1, load)?, key, load)
-    }
-    let (_, hit) = search(root.image, key)
-    Ok(hit)
 }
 
 /// Upsert one row, copying a shared path and keeping private pages editable.
@@ -1248,6 +1767,55 @@ fn insert_value(
         )
     }
     insert_slot(mut root, take incoming, private_from, rightmost, mut next, load)
+}
+
+/// Upsert one row in a single descent, verifying `expected_prior` at the leaf
+/// before mutating and avoiding redundant key/value copies on same-size overwrites.
+pub fn insert_checked_resolved(
+    mut root: Arc[Page],
+    key: Bytes,
+    value: Bytes,
+    shared: Option[View[Arc[Bytes]]],
+    inline: u64,
+    private_from: u64,
+    rightmost: bool,
+    expected_prior: Option[u32],
+    mut next: u64,
+    load: scoped fn(PagePtr) -> Result[Arc[Page], Error],
+) -> Result[(), Error] {
+    let domain = root.image.domain
+    let n = list.len(value)
+    if inline > INLINE_MAX || n > VALUE_MAX || list.len(key) > key_limit(domain) {
+        return Error(PageLimit)
+    }
+    if private_from == 0 && n <= inline && domain != CollectionMap {
+        if try_fast_overwrite_checked(mut root, key, value, n, expected_prior, mut next)? {
+            return Ok(())
+        }
+    }
+    let (
+        take revised,
+        _,
+    ) = insert_checked_path(
+        mut root,
+        key,
+        value,
+        shared,
+        inline,
+        private_from,
+        rightmost,
+        expected_prior,
+        false,
+        mut next,
+        load,
+    )?
+    if let Some(parts) = view revised {
+        finish_split(mut root, parts, mut next)?
+        if level(root.image) != 0 && count(root.image) == 1 {
+            root = edit_page(root.kids[0u64], level(root.image) - 1, load)?
+        }
+    }
+    Ok(())
 }
 
 /// Insert an already sealed BLOB using its reserved stamp. The edited leaf

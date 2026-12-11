@@ -283,7 +283,7 @@ fn directory_cold_open_rejects_damaged_base(
     let tail = file_seq(db)
     retirement_put(mut db, rows, 1)?
     let tail_end = file_end(db)
-    close(take db)?
+    close_without_cut(take db)?
     let (_, record) = read_page_manifest_file(dir)?
     let orphan = failure_result_from_rep(manifest.paged_pack_path(record.next_pack + 7))?
     let old = failure_result_from_rep(manifest.journal_path(obsolete, ""))?
@@ -680,7 +680,7 @@ fn directory_reopen_bounds_journal_debt(
             None,
             (copy_env(rows), key),
             fn(mut tx, env) -> Result[(), Error] {
-                put(mut tx, env.0, env.1, cold_open_value(env.1))
+                put(mut tx, env.0, env.1, write_amp_incompressible(env.1, 384))
             },
         )?
         let Committed(done) = result else {
@@ -690,7 +690,7 @@ fn directory_reopen_bounds_journal_debt(
         if queue_accounting(disk_state(db)).uncovered >= journal_high_water(db) {
             fail("reopening between writes defeated byte-triggered checkpointing")
         }
-        close(take db)?
+        close_without_cut(take db)?
     }
     let (_, record) = read_page_manifest_file(dir)?
     if record.first_live <= before {
@@ -700,7 +700,7 @@ fn directory_reopen_bounds_journal_debt(
     let rd = reader(db)?
     let snap = snapshot(db)
     for k in 0u64 .. 12 {
-        if get(rd, snap, rows, k)? != Some(cold_open_value(k)) {
+        if get(rd, snap, rows, k)? != Some(write_amp_incompressible(k, 384)) {
             fail("checkpointing across reopen lost an acknowledged row")
         }
     }
@@ -771,7 +771,7 @@ fn cold_open_tail_bytes(
         }
     }
     let live_head = version(snapshot(db))
-    close(take db)?
+    close_without_cut(take db)?
     let (_, record) = read_page_manifest_file(dir)?
     if record.first_live != cp_first_live || live_head <= cp_head {
         fail("non-empty tail fixture unexpectedly cut a checkpoint")
@@ -1041,7 +1041,7 @@ fn directory_cold_open_non_empty_tail_equivalence_and_mutation(
     let expected_logical = accounts(db).logical
     let expected_resident = accounts(db).resident
     let oracle_waist = logical_waist_state(mut db)?
-    close(take db)?
+    close_without_cut(take db)?
     let (_, after_tail_record) = read_page_manifest_file(dir)?
     if after_tail_record.first_live != cp_first_live {
         fail("equivalence fixture unexpectedly cut a checkpoint during tail")
@@ -1267,7 +1267,7 @@ fn directory_cold_open_non_empty_tail_corruption(
     }
     durable(mut db, done.ticket)?
     let tail_end = file_end(db)
-    close(take db)?
+    close_without_cut(take db)?
     let touched_name = failure_result_from_rep(manifest.paged_pack_path(touched_ptr.pack))?
     let cold_name = failure_result_from_rep(manifest.paged_pack_path(cold_ptr.pack))?
     let journal_name = failure_result_from_rep(manifest.journal_path(tail_seq, ""))?
@@ -1324,4 +1324,347 @@ fn directory_cold_open_non_empty_tail_corruption(
         fail("restored store lost rows")
     }
     close(take clean)
+}
+
+fn cold_open_raw_tail_value(key: u64, generation: u64) -> Bytes {
+    let mut value = write_amp_incompressible(key * 1000003u64 + generation, 384)
+    list.set_word_le(mut value, 0, key)
+    list.set_word_le(mut value, 8, generation)
+    take value
+}
+
+fn cold_open_raw_blob_value(key: u64, generation: u64) -> Bytes {
+    let mut value = write_amp_incompressible(key * 1000033u64 + generation, 1600)
+    list.set_word_le(mut value, 0, key)
+    list.set_word_le(mut value, 8, generation)
+    take value
+}
+
+@test
+fn directory_crash_tail_replay_speed_and_equivalence(
+    d: Dir,
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+) -> Result[(), Error] waits {
+    // 1. Raw 0x0011 2,048-commit crash tail (incompressible 384 B / 1,600 B payloads):
+    // proves single-pass in-place replay stays well below 8,000 ns/commit on Cranelift
+    // (baseline before S&R-1 was ~19,057 ns/commit).
+    let dir = disk_test_directory(d)
+    let mut options = csim_publication_options()
+    options.pack_bytes = 262144
+    options.checkpoint_bytes = 8388608
+    options.journal_limit = 16777216
+    options.resident_limit = 67108864
+    let mut db = open_funded(tasks, dir, c, r, options)?
+    let rows = cold_open_fixture(mut db, 512)?
+    let (_, cp_record) = read_page_manifest_file(dir)?
+    let cp_first_live = cp_record.first_live
+    let commits = 2048u64
+    for step in 0u64 .. commits {
+        let written = run(
+            mut db,
+            None,
+            (copy_env(rows), step),
+            fn(mut tx, env) -> Result[(), Error] {
+                let s = env.1
+                let hot_k = s % 64
+                put(mut tx, env.0, hot_k, cold_open_raw_tail_value(hot_k, s + 1))?
+                if s % 8 == 0 {
+                    let k = 10000 + s / 8
+                    put(mut tx, env.0, k, cold_open_raw_tail_value(k, 2))?
+                } else if s % 8 == 5 && s >= 16 {
+                    let k = 10000 + (s - 13) / 8
+                    let _ = delete(mut tx, env.0, k)?
+                } else if s % 64 == 7 {
+                    let bk = 20000 + s / 64
+                    put(mut tx, env.0, bk, cold_open_raw_blob_value(bk, s + 1))?
+                }
+                Ok(())
+            },
+        )?
+        let Committed(done) = written else {
+            fail("crash-tail speed fixture refused a commit")
+        }
+        if step + 1 == commits {
+            durable(mut db, done.ticket)?
+        }
+    }
+    let expected_logical = accounts(db).logical
+    let expected_head = version(snapshot(db))
+    let oracle_waist = logical_waist_state(mut db)?
+    close_without_cut(take db)?
+    let (_, after_record) = read_page_manifest_file(dir)?
+    if after_record.first_live != cp_first_live {
+        fail("crash-tail speed fixture unexpectedly cut a checkpoint")
+    }
+    options.create = false
+    let t0 = host.mono_ns(c)
+    let mut reopened = open_funded(tasks, dir, c, r, options)?
+    let t1 = host.mono_ns(c)
+    let elapsed_ns = t1 - t0
+    let ns_per_commit = elapsed_ns / commits
+    if !has_lazy_checkpoint(reopened) {
+        fail("crash-tail speed reopen did not stay lazy")
+    }
+    if version(snapshot(reopened)) != expected_head {
+        fail("crash-tail speed reopen lost head version")
+    }
+    if accounts(reopened).logical != expected_logical {
+        fail(
+            "crash-tail speed logical account \(accounts(reopened).logical) != \(expected_logical)",
+        )
+    }
+    let rd = reader(reopened)?
+    let snap = snapshot(reopened)
+    // Verify overwritten hot key, untouched cold key, inserted key, deleted key, and blob key.
+    let last_k0_gen = commits - 64 + 1
+    if get(rd, snap, rows, 0)? != Some(cold_open_raw_tail_value(0, last_k0_gen))
+        || get(rd, snap, rows, 500)? != Some(cold_open_value(500))
+        || get(rd, snap, rows, 10001)? != None
+        || get(rd, snap, rows, 10255)? != Some(cold_open_raw_tail_value(10255, 2))
+        || get(rd, snap, rows, 20000)? != Some(cold_open_raw_blob_value(20000, 8)) {
+        fail("crash-tail speed reopen returned wrong row")
+    }
+    let lazy_waist = logical_waist_state(mut reopened)?
+    if lazy_waist.digest != oracle_waist.digest
+        || lazy_waist.total_rows != oracle_waist.total_rows {
+        fail("crash-tail speed reopen logical waist diverged from oracle")
+    }
+    close(take reopened)?
+    // Baseline before S&R-1 was ~19,057 ns/commit on Cranelift (~39 ms total);
+    // single-pass in-place replay must stay well below 8,000 ns/commit even
+    // under unoptimized Cranelift and noisy CI load.
+    if ns_per_commit > 8000u64 {
+        fail("crash-tail replay too slow: \(elapsed_ns) ns total, \(ns_per_commit) ns/commit")
+    }
+    // 2. Compressed 0x0014 COMMIT_ZSTD1 512-commit crash tail: proves single-pass
+    // in-place replay decodes Zstd1 frames directly into the reusable scratch buffer
+    // with exact lazy-waist equivalence and bounded latency under unoptimized Cranelift.
+    let zdir = disk_test_directory(d)
+    let mut zopts = csim_publication_options()
+    zopts.pack_bytes = 262144
+    zopts.checkpoint_bytes = 8388608
+    zopts.journal_limit = 16777216
+    zopts.resident_limit = 67108864
+    let mut zdb = open_funded(tasks, zdir, c, r, zopts)?
+    let zrows = cold_open_fixture(mut zdb, 128)?
+    let zcommits = 512u64
+    for step in 0u64 .. zcommits {
+        let written = run(
+            mut zdb,
+            None,
+            (copy_env(zrows), step),
+            fn(mut tx, env) -> Result[(), Error] {
+                let s = env.1
+                let hot_k = s % 32
+                put(mut tx, env.0, hot_k, cold_open_tail_value(hot_k, s + 1))?
+                if s % 8 == 0 {
+                    let k = 10000 + s / 8
+                    put(mut tx, env.0, k, cold_open_tail_value(k, 2))?
+                } else if s % 8 == 5 && s >= 16 {
+                    let k = 10000 + (s - 13) / 8
+                    let _ = delete(mut tx, env.0, k)?
+                }
+                Ok(())
+            },
+        )?
+        let Committed(done) = written else {
+            fail("zstd1 crash-tail fixture refused a commit")
+        }
+        if step + 1 == zcommits {
+            durable(mut zdb, done.ticket)?
+        }
+    }
+    let z_oracle_waist = logical_waist_state(mut zdb)?
+    close_without_cut(take zdb)?
+    zopts.create = false
+    let zt0 = host.mono_ns(c)
+    let mut zreopened = open_funded(tasks, zdir, c, r, zopts)?
+    let zt1 = host.mono_ns(c)
+    let z_ns_per_commit = (zt1 - zt0) / zcommits
+    if !has_lazy_checkpoint(zreopened) {
+        fail("zstd1 crash-tail reopen did not stay lazy")
+    }
+    let z_lazy_waist = logical_waist_state(mut zreopened)?
+    if z_lazy_waist.digest != z_oracle_waist.digest
+        || z_lazy_waist.total_rows != z_oracle_waist.total_rows {
+        fail("zstd1 crash-tail reopen logical waist diverged from oracle")
+    }
+    close(take zreopened)?
+    if z_ns_per_commit > 60000u64 {
+        fail("zstd1 crash-tail replay too slow: \(z_ns_per_commit) ns/commit")
+    }
+    Ok(())
+}
+
+@test
+fn directory_clean_close_checkpoints_and_drains_tail(
+    d: Dir,
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+) -> Result[(), Error] waits {
+    let dir = disk_test_directory(d)
+    let mut options = csim_publication_options()
+    options.checkpoint_bytes = 8388608
+    let mut db = open_funded(tasks, dir, c, r, options)?
+    let (rows, meta_cell, events) = {
+        let mut decl = declare(db, Migrate)?
+        let mut t_rows = declare_table_with(
+            mut decl,
+            "rows",
+            std.codec.key_u64(),
+            std.codec.of_bytes(),
+        )?
+        let rows_h = finish(mut decl, take t_rows)?
+        let cell_h = declare_cell(mut decl, "meta_cell", std.codec.of_u64())?
+        let log_h = declare_log(mut decl, "events", std.codec.of_bytes(), Forever)?
+        let _ = seal(mut db, take decl)?
+        (rows_h, cell_h, log_h)
+    }
+    for k in 0u64 .. 64 {
+        let written = run(
+            mut db,
+            None,
+            (copy_env(rows), k),
+            fn(mut tx, env) -> Result[(), Error] {
+                put(mut tx, env.0, env.1, cold_open_value(env.1))
+            },
+        )?
+        let Committed(_) = written else {
+            fail("clean-close fixture seed failed")
+        }
+    }
+    let _ = checkpoint(mut db)?
+    let seg_before_close = file_seq(db)
+    for step in 0u64 .. 32 {
+        let written = run(
+            mut db,
+            None,
+            (copy_env(rows), copy_env(meta_cell), copy_env(events), step),
+            fn(mut tx, env) -> Result[(), Error] {
+                let s = env.3
+                put(mut tx, env.0, s, cold_open_tail_value(s, 3))?
+                if s == 31 {
+                    let _ = delete(mut tx, env.0, 60)?
+                    cell_set(mut tx, env.1, 777u64)?
+                    let _ = append(mut tx, env.2, cold_open_tail_value(0, 9))?
+                }
+                Ok(())
+            },
+        )?
+        let Committed(done) = written else {
+            fail("clean-close fixture tail write failed")
+        }
+        if step == 31 {
+            durable(mut db, done.ticket)?
+        }
+    }
+    if queue_accounting(disk_state(db)).uncovered == 0 {
+        fail("clean-close fixture expected non-zero uncovered tail before close")
+    }
+    let oracle_waist = logical_waist_state(mut db)?
+    close(take db)?
+    let (id, record) = read_page_manifest_file(dir)?
+    if record.first_live <= seg_before_close {
+        fail(
+            "clean close did not cut a checkpoint: first_live=\(record.first_live), before=\(seg_before_close)",
+        )
+    }
+    // All segments prior to first_live must be unlinked.
+    for old_seg in 1u64 .. record.first_live {
+        let old_path = failure_result_from_rep(manifest.journal_path(old_seg, ""))?
+        if let Ok(_) = host.stat(dir, old_path) {
+            fail("clean close leaked retired journal segment \(old_path)")
+        }
+    }
+    let live_end = failure_result_from_rep(journal.disk_end(
+        dir,
+        store_key_to_rep(id),
+        record.first_live,
+    ))?
+    if live_end != Some(72u64) {
+        fail("clean close left uncovered tail in live segment")
+    }
+    options.create = false
+    let mut reopened = open_funded(tasks, dir, c, r, options)?
+    if !has_lazy_checkpoint(reopened) {
+        fail("reopen after clean close did not stay lazy")
+    }
+    if queue_accounting(disk_state(reopened)).uncovered != 0 {
+        fail("reopen after clean close saw non-zero uncovered journal bytes")
+    }
+    let rd = reader(reopened)?
+    let snap = snapshot(reopened)
+    if get(rd, snap, rows, 0)? != Some(cold_open_tail_value(0, 3))
+        || get(rd, snap, rows, 60)? != None
+        || get(rd, snap, rows, 63)? != Some(cold_open_value(63))
+        || cell_get(rd, snap, meta_cell)? != Some(777u64)
+        || log_get(rd, snap, events, 0)? != Some(cold_open_tail_value(0, 9)) {
+        fail("reopen after clean close lost state")
+    }
+    let reopened_waist = logical_waist_state(mut reopened)?
+    if reopened_waist.digest != oracle_waist.digest {
+        fail("reopen after clean close waist diverged")
+    }
+    close(take reopened)?
+    let _ = scrub_directory(dir, c)?
+    Ok(())
+}
+
+@test
+fn directory_default_checkpoint_bytes_capped_at_2_mib(
+    d: Dir,
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+) -> Result[(), Error] waits {
+    let dir = disk_test_directory(d)
+    let two_mib = 2 * history.MIB
+    let one_mib = history.MIB
+    let sizes_128 = result
+        .unwrap(writer_sizes(writer_opening(Directory, 128 * history.MIB, default_settings())))
+    if sizes_128.checkpoint_bytes != two_mib {
+        fail(
+            "128 MiB share default checkpoint_bytes=\(sizes_128.checkpoint_bytes), expected \(two_mib)",
+        )
+    }
+    let sizes_512 = result
+        .unwrap(writer_sizes(writer_opening(Directory, 512 * history.MIB, default_settings())))
+    if sizes_512.checkpoint_bytes != two_mib {
+        fail(
+            "512 MiB share default checkpoint_bytes=\(sizes_512.checkpoint_bytes), expected \(two_mib)",
+        )
+    }
+    if default_checkpoint_bytes(16 * history.MIB, 2 * history.MIB) != one_mib {
+        fail("16 MiB share default_checkpoint_bytes expected \(one_mib)")
+    }
+    let mut small_pack = default_settings()
+    small_pack.pack_bytes = Some(one_mib)
+    let sizes_small_pack = result
+        .unwrap(writer_sizes(writer_opening(Directory, 128 * history.MIB, small_pack)))
+    if sizes_small_pack.checkpoint_bytes != one_mib {
+        fail(
+            "1 MiB pack default checkpoint_bytes=\(sizes_small_pack.checkpoint_bytes), expected \(one_mib)",
+        )
+    }
+    let mut explicit = default_settings()
+    explicit.checkpoint_bytes = Some(8 * history.MIB)
+    let sizes_explicit = result
+        .unwrap(writer_sizes(writer_opening(Directory, 128 * history.MIB, explicit)))
+    if sizes_explicit.checkpoint_bytes != 8 * history.MIB {
+        fail("explicit checkpoint_bytes override was not respected")
+    }
+    let db = open(
+        tasks,
+        dir,
+        c,
+        r,
+        writer_opening(Directory, 128 * history.MIB, default_settings()),
+    )?
+    if journal_high_water(db) > two_mib {
+        fail("default 128 MiB journal_high_water=\(journal_high_water(db)) exceeded 2 MiB")
+    }
+    close(take db)
 }

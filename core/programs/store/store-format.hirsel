@@ -300,6 +300,14 @@ fn write_binding(mut out: Bytes, ctx: DiskContext, offset: u64) noalloc {
     list.set_word_le(mut out, at + 25, offset)
 }
 
+pub fn write_binding_in(mut out: Bytes, ctx: DiskContext, offset: u64) noalloc {
+    list.set_word_le(mut out, 0, ctx.store.hi)
+    list.set_word_le(mut out, 8, ctx.store.lo)
+    out[16] = ctx.role
+    list.set_word_le(mut out, 17, ctx.seq)
+    list.set_word_le(mut out, 25, offset)
+}
+
 pub fn disk_check_start(
     ctx: DiskContext,
     offset: u64,
@@ -483,14 +491,25 @@ pub fn disk_blob(
     mut at: u64,
     limit: u64,
 ) -> Result[Bytes, types.Failure] {
+    let (start, end) = skip_disk_blob(file, raw, mut at, limit)?
+    let value = list.slice(raw, start, end)
+    let out = types.copied(value)?
+    Ok(take out)
+}
+
+pub fn skip_disk_blob(
+    file: String,
+    raw: Bytes,
+    mut at: u64,
+    limit: u64,
+) -> Result[(u64, u64), types.Failure] {
     let size = disk_number(file, raw, mut at, 4)?
     if size > limit || size > list.len(raw) - at {
         return Error(disk_fault(file, at, Malformed))
     }
-    let value = list.slice(raw, at, at + size)
-    let out = types.copied(value)?
+    let start = at
     at += size
-    Ok(take out)
+    Ok((start, at))
 }
 
 pub type JournalTrim: shareable + send {
@@ -626,6 +645,91 @@ pub fn journal_ops(
     Ok(take ops)
 }
 
+pub fn journal_prescan_raw_data_noalloc(file: String, raw: Bytes) -> Result[bool, types.Failure] {
+    if list.len(raw) < 26 || raw[20u64] != 1u8 || raw[21u64] != 0u8 {
+        return Ok(false)
+    }
+    let mut at = 22u64
+    let operation_count = disk_count(file, raw, mut at, 9)?
+    for _ in 0 .. operation_count {
+        let op_at = at
+        let kind = disk_number(file, raw, mut at, 1)?
+        if kind == 4 {
+            return Ok(false)
+        }
+        if kind == 3 {
+            if list.len(raw) - at < 20 {
+                return Error(disk_fault(file, op_at, Malformed))
+            }
+            at += 20
+            continue
+        }
+        if kind != 1 && kind != 2 {
+            return Error(disk_fault(file, op_at, Malformed))
+        }
+        let _ = skip_disk_blob(file, raw, mut at, 4096)?
+        let prior = disk_number(file, raw, mut at, 4)?
+        if prior > types.FORMAT_VALUE_MAX + 1 {
+            return Error(disk_fault(file, op_at, Malformed))
+        }
+        if kind == 1 {
+            let _ = skip_disk_blob(file, raw, mut at, types.FORMAT_VALUE_MAX)?
+        }
+    }
+    if at != list.len(raw) {
+        return Error(disk_fault(file, at, Malformed))
+    }
+    Ok(true)
+}
+
+pub fn journal_ops_prescan(
+    file: String,
+    raw: Bytes,
+    mut at: u64,
+    mut introduced: List[Arc[DirectBlob]],
+    mut high_stamp: u64,
+) -> Result[(), types.Failure] {
+    let operation_count = disk_count(file, raw, mut at, 9)?
+    let mut identities: Option[DirectIdentities] = None
+    for _ in 0 .. operation_count {
+        let op_at = at
+        let kind = disk_number(file, raw, mut at, 1)?
+        if kind == 3 {
+            if list.len(raw) - at < 20 {
+                return Error(disk_fault(file, op_at, Malformed))
+            }
+            at += 20
+            continue
+        }
+        if kind < 1 || kind > 4 {
+            return Error(disk_fault(file, op_at, Malformed))
+        }
+        let (key_lo, key_hi) = skip_disk_blob(file, raw, mut at, 4096)?
+        let prior = disk_number(file, raw, mut at, 4)?
+        if prior > types.FORMAT_VALUE_MAX + 1 {
+            return Error(disk_fault(file, op_at, Malformed))
+        }
+        if kind == 4 {
+            let place = decode_direct_blob(
+                file,
+                raw,
+                mut at,
+                list.slice(raw, key_lo, key_hi),
+                types.FORMAT_VALUE_MAX,
+            )?
+            record_direct_identity(file, op_at, mut identities, place)?
+            types.capacity(list.try_reserve(mut introduced, 1))?
+            high_stamp = order.max(high_stamp, place.stamp)
+            list.push(mut introduced, arc.new(place))
+            continue
+        }
+        if kind == 1 {
+            let _ = skip_disk_blob(file, raw, mut at, types.FORMAT_VALUE_MAX)?
+        }
+    }
+    Ok(())
+}
+
 pub fn journal_torn(why: types.WhyRep) -> bool noalloc {
     match why {
         Truncated => true,
@@ -702,6 +806,7 @@ pub opaque type JournalInput {
     base: u64,
     aligned: bool,
     chunk: Bytes,
+    binding: Bytes,
     copy_to: Option[HostFile],
     deadline: Option[(Clock, u64)]
 }
@@ -916,6 +1021,7 @@ pub fn open_journal_input(
         base: 0,
         aligned: false,
         chunk: take chunk,
+        binding: list.new(),
         copy_to: None,
         deadline,
     ))
@@ -934,6 +1040,7 @@ pub fn object_scrub_input(
         base: 0,
         aligned: false,
         chunk: take chunk,
+        binding: list.new(),
         copy_to: None,
         deadline: None,
     )
@@ -1075,4 +1182,94 @@ pub fn refresh_journal_size(
         }
     }
     Ok(())
+}
+
+pub fn journal_input_base(input: JournalInput) -> u64 noalloc {
+    input.base
+}
+
+const CHECK_SCRATCH_MAX_PAYLOAD: u64 = 4096
+
+const CHECK_SCRATCH_BYTES: u64 = BINDING_BYTES + 8 + CHECK_SCRATCH_MAX_PAYLOAD
+
+pub fn ensure_journal_binding(mut input: JournalInput) -> Result[(), Capacity] {
+    if list.len(input.binding) < CHECK_SCRATCH_BYTES {
+        list.clear(mut input.binding)
+        list.try_reserve(mut input.binding, CHECK_SCRATCH_BYTES)?
+        assert(list.fill_within(mut input.binding, CHECK_SCRATCH_BYTES, 0u8))
+    }
+    Ok(())
+}
+
+pub fn journal_input_contiguous(
+    mut input: JournalInput,
+    path: String,
+    offset: u64,
+    width: u64,
+) -> Result[Option[u64], types.Failure] waits {
+    if offset > input.size || width > input.size - offset {
+        return Error(disk_fault(path, offset, Truncated))
+    }
+    if offset >= input.base && offset - input.base + width <= list.len(input.chunk) {
+        return Ok(Some(offset - input.base))
+    }
+    if input.aligned || option.is_some(input.copy_to) || width > list.capacity(input.chunk) {
+        return Ok(None)
+    }
+    if let LocalInput(mut file) = input.source {
+        check_journal_deadline(input.deadline)?
+        list.clear(mut input.chunk)
+        let count = host.read_at(mut file, offset, mut input.chunk) ?=> Io
+        if count < width {
+            return Error(disk_fault(path, offset, Truncated))
+        }
+        input.base = offset
+        return Ok(Some(0))
+    }
+    Ok(None)
+}
+
+pub fn new_check_scratch() -> Result[Bytes, Capacity] {
+    let mut scratch: Bytes = list.new()
+    list.try_reserve(mut scratch, CHECK_SCRATCH_BYTES)?
+    assert(list.fill_within(mut scratch, CHECK_SCRATCH_BYTES, 0u8))
+    Ok(take scratch)
+}
+
+pub fn check_frame_in_chunk(
+    mut binding: Bytes,
+    chunk: Bytes,
+    ctx: DiskContext,
+    offset: u64,
+    pos: u64,
+    size: u64,
+) -> u64 noalloc {
+    write_binding_in(mut binding, ctx, offset)
+    if size <= CHECK_SCRATCH_MAX_PAYLOAD && list.len(binding) >= CHECK_SCRATCH_BYTES {
+        let head_word: u64 = list.word_le(chunk, pos)
+        list.set_word_le(mut binding, BINDING_BYTES, head_word)
+        if size > 0 {
+            list.copy_from_slice(
+                mut binding,
+                BINDING_BYTES + 8,
+                list.slice(chunk, pos + 16, pos + 16 + size),
+            )
+        }
+        return std.check.xxh3(binding, 0, BINDING_BYTES + 8 + size)
+    }
+    let mut state = std.check.start()
+    std.check.add(mut state, binding, 0, BINDING_BYTES)
+    std.check.add(mut state, chunk, pos, pos + 8)
+    std.check.add(mut state, chunk, pos + 16, pos + 16 + size)
+    std.check.finish(state)
+}
+
+pub fn journal_input_check_frame(
+    mut input: JournalInput,
+    ctx: DiskContext,
+    offset: u64,
+    pos: u64,
+    size: u64,
+) -> u64 noalloc {
+    check_frame_in_chunk(mut input.binding, input.chunk, ctx, offset, pos, size)
 }
