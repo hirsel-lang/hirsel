@@ -1,25 +1,30 @@
 //! A counted store loop with no per-element effects can emit one bulk fill.
 use crate::{
-    AddressBase, AddressId, ArithMode, ArithOp, Body, CompareOp, Inst, PlaceTy, Step, Terminator,
-    ValueId, failure, ir::for_each_successor,
+    AddressBase, AddressId, ArithMode, ArithOp, Body, CompareOp, Inst, Module, PlaceTy, Step,
+    Terminator, ValueId, failure, ir::for_each_successor,
 };
-use hirsel_core_layout::{Scalar, Ty};
+use hirsel_core_layout::{FieldTy, Scalar, Ty};
 
 #[derive(Clone, Copy)]
 pub struct Fill {
     pub index: ValueId,
     pub bound: ValueId,
-    pub base: ValueId,
+    pub access: FillAccess,
     /// A runtime byte for u8, or None for a scalar with zero bits.
     pub byte: Option<ValueId>,
     pub store: AddressId,
     pub stride: u64,
-    pub offset: ValueId,
     pub next: ValueId,
 }
 
+#[derive(Clone, Copy)]
+pub enum FillAccess {
+    Byte { base: ValueId, offset: ValueId },
+    Carrier { address: AddressId },
+}
+
 /// The effect-free fill body at each block, when there is one.
-pub fn fills(body: &Body) -> Vec<Option<Fill>> {
+pub fn fills(module: &Module, body: &Body) -> Vec<Option<Fill>> {
     if !body.blocks.iter().any(|b| {
         matches!(b.insts.get(&body.insts), Some([_, _, Inst::Store { value, .. }, _]) if matches!(body.values[value.index()], Ty::Scalar(_)))
     }) {
@@ -35,14 +40,7 @@ pub fn fills(body: &Body) -> Vec<Option<Fill>> {
         .enumerate()
         .map(|(block, b)| {
             let [
-                Inst::IntArith {
-                    result: offset,
-                    flag: None,
-                    op: ArithOp::Mul,
-                    mode: ArithMode::Wrapping,
-                    left: index,
-                    right: stride,
-                },
+                base,
                 Inst::Address {
                     address,
                     fail: None,
@@ -56,7 +54,7 @@ pub fn fills(body: &Body) -> Vec<Option<Fill>> {
                     flag: None,
                     op: ArithOp::Add,
                     mode: ArithMode::Wrapping,
-                    left: incremented,
+                    left: index,
                     right: one,
                 },
             ] = b.insts.get(&body.insts)?
@@ -66,10 +64,7 @@ pub fn fills(body: &Body) -> Vec<Option<Fill>> {
             let Ty::Scalar(scalar) = body.values[byte.index()] else {
                 return None;
             };
-            let stride = constants[stride.index()]?;
-            if stride != scalar.size() {
-                return None;
-            }
+            let stride = scalar.size();
             let byte = if scalar == Scalar::U8 {
                 Some(*byte)
             } else {
@@ -80,21 +75,70 @@ pub fn fills(body: &Body) -> Vec<Option<Fill>> {
                 || predecessors[block] != 1
                 || b.params.len != 0
                 || address != store
-                || index != incremented
                 || constants[one.index()] != Some(1)
                 || body.values[index.index()] != Ty::Scalar(Scalar::U64)
             {
                 return None;
             }
             let a = &body.addresses[address.index()];
-            let AddressBase::Value(base) = a.base else {
-                return None;
-            };
-            if a.ty != PlaceTy::Value(Ty::Scalar(scalar))
-                || a.steps.get(&body.pools.steps)? != [Step::Byte(*offset)]
-            {
+            if a.ty != PlaceTy::Value(Ty::Scalar(scalar)) {
                 return None;
             }
+            let steps = a.steps.get(&body.pools.steps)?;
+            let access = match (base, a.base, steps) {
+                (
+                    Inst::IntArith {
+                        result,
+                        flag: None,
+                        op: ArithOp::Mul,
+                        mode: ArithMode::Wrapping,
+                        left,
+                        right,
+                    },
+                    AddressBase::Value(base),
+                    [Step::Byte(offset)],
+                ) if left == index
+                    && result == offset
+                    && constants[right.index()] == Some(stride) =>
+                {
+                    FillAccess::Byte {
+                        base,
+                        offset: *offset,
+                    }
+                }
+                (
+                    Inst::Address {
+                        address,
+                        fail: None,
+                    },
+                    AddressBase::Address(carrier),
+                    [Step::Deref, Step::Index(at)],
+                ) if *address == carrier && at == index => {
+                    let carrier_place = &body.addresses[carrier.index()];
+                    let PlaceTy::Declared(row) = carrier_place.ty else {
+                        return None;
+                    };
+                    if matches!(carrier_place.base, AddressBase::Address(_))
+                        || !carrier_place
+                            .steps
+                            .get(&body.pools.steps)?
+                            .iter()
+                            .all(|step| matches!(step, Step::Field(_)))
+                    {
+                        return None;
+                    }
+                    let fields = module.types[row.index()].fields(None)?;
+                    let [field] = fields else { return None };
+                    let FieldTy::Seq(item) = field.ty.projection_type(&module.types) else {
+                        return None;
+                    };
+                    if item.as_ref() != &FieldTy::Scalar(scalar) {
+                        return None;
+                    }
+                    FillAccess::Carrier { address: carrier }
+                }
+                _ => return None,
+            };
             let Terminator::Jump(back) = body.terminators[block] else {
                 return None;
             };
@@ -127,7 +171,7 @@ pub fn fills(body: &Body) -> Vec<Option<Fill>> {
             };
             if left != index
                 || tested != *condition
-                || bound == offset
+                || matches!(access, FillAccess::Byte { offset, .. } if *bound == offset)
                 || bound == next
                 || body.edges[yes.index()].target.index() != block
                 || body.edges[no.index()].target.index() == block
@@ -137,11 +181,10 @@ pub fn fills(body: &Body) -> Vec<Option<Fill>> {
             Some(Fill {
                 index: *index,
                 bound: *bound,
-                base,
+                access,
                 byte,
                 store: *store,
                 stride,
-                offset: *offset,
                 next: *next,
             })
         })

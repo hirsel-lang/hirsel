@@ -3,8 +3,9 @@
 //! zeroed past what moved into them, and slots zeroed by [`zeroed_slot`].
 use super::function::Function;
 use super::*;
-use cranelift_codegen::ir::{Value, condcodes::IntCC};
+use cranelift_codegen::ir::{MemFlagsData as MemFlags, Value, condcodes::IntCC};
 use cranelift_frontend::FunctionBuilder;
+use hirsel_core_ids::native_import;
 use hirsel_core_layout::storage::{Arith, StorageBytes, zeroed_slot};
 
 /// [`Arith`] as Cranelift instructions.
@@ -44,6 +45,43 @@ impl Arith for Steps<'_, '_> {
 }
 
 impl Function<'_, '_, '_> {
+    pub(super) fn bulk_fill(&mut self, fill: c::fills::Fill) -> Result<Value> {
+        let index = self.get(fill.index);
+        let bound = self.get(fill.bound);
+        use c::fills::FillAccess;
+        let base = match fill.access {
+            FillAccess::Byte { base, .. } => self.get(base),
+            FillAccess::Carrier { address } => {
+                let carrier = self.address(address, None)?;
+                self.b
+                    .ins()
+                    .load(types::I64, MemFlags::new(), carrier.base, carrier.offset)
+            }
+        };
+        let offset = self.b.ins().imul_imm(index, fill.stride as i64);
+        let to = self.b.ins().iadd(base, offset);
+        let remaining = self.b.ins().isub(bound, index);
+        let bytes = self.b.ins().imul_imm(remaining, fill.stride as i64);
+        let byte = if let Some(value) = fill.byte {
+            let byte = self.get(value);
+            self.resize(byte, types::I32, false)
+        } else {
+            self.b.ins().iconst(types::I32, 0)
+        };
+        self.c_call(
+            native_import::memset,
+            &[RAW_PTR, Ty::Scalar(Scalar::U32), Ty::Scalar(Scalar::U64)],
+            &[RAW_PTR],
+            &[to, byte, bytes],
+        )?;
+        // This block is entered only for index < bound. Preserve its
+        // evaluated address snapshot and scalar definitions as the last
+        // iteration; its existing backedge then carries bound to the test.
+        let last = self.b.ins().iadd_imm_s(bound, -1);
+        self.set(fill.index, last);
+        Ok(index)
+    }
+
     /// The bytes of `form`'s storage for `capacity`.
     pub fn storage_bytes(&mut self, form: &hirsel_core_layout::FieldTy, capacity: Value) -> Value {
         StorageBytes::of(

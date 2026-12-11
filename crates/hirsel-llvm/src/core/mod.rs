@@ -905,7 +905,7 @@ fn emit_prepared(
                     && e.scoped.slots.iter().any(|&scoped| scoped)
                     && !empty::loop_free(body);
             }
-            let fills = hirsel_core_ir::fills::fills(body);
+            let fills = hirsel_core_ir::fills::fills(module, body);
             e.set_flag(0, None);
             e.br(Label::block(0u32));
             for (i, b) in body.blocks.iter().enumerate() {
