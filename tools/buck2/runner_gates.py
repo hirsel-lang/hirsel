@@ -20,6 +20,10 @@ RUNNER_BASE_DATA = (
     '"core/tools/runner_crash.c", "core/tools/case_progress.py"]'
 )
 RUNNER_R0_DATA = RUNNER_BASE_DATA + ' + ["core/programs/runner/frame-vectors.json", "core/tools/runner_mark.c", "core/tools/store_crash.c"]'
+RUNNER_PLACES_ENV = {
+    "HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic",
+    "HIRSEL_RUNNER_TEST_INSTALL": "//:runner-places-test-install",
+}
 
 # Split specs: (name, part, backends, host, need_compiler, need_eval, files_env, extra_args)
 RUNNER_R0_SPLITS = (
@@ -78,24 +82,22 @@ RUNNER_R1_SPLITS = (
      {"HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic",
       "HIRSEL_CORE_RT_SCRIPTED_ARCHIVE": "//:core-scripted-runtime-pic"}, ()),
     *(
-        (f"core-runner-r1-calls-{slug}-llvm", "r1-calls-counts", ("llvm",), False, True, False,
-         {"HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic",
-          "HIRSEL_CORE_RT_SCRIPTED_ARCHIVE": "//:core-scripted-runtime-pic"},
+        (f"core-runner-r1-calls-{slug}-llvm", "r1-calls-counts", ("llvm",), False, False, False,
+         {**RUNNER_PLACES_ENV, "HIRSEL_CORE_RT_SCRIPTED_ARCHIVE": "//:core-scripted-runtime-pic"},
          ("--case", law))
         for slug, law in (("runs-once", "calls_runs_once"), ("deadline-hung", "calls_deadline_hung"))
     ),
     ("core-runner-r1-calls-placement-cranelift", "r1-calls-placement", ("cranelift",), True, True, False,
      {"HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic"}, ()),
     *(
-        (f"core-runner-r1-calls-{slug}-llvm", "r1-calls-placement", ("llvm",), True, True, False,
-         {"HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic"},
+        (f"core-runner-r1-calls-{slug}-llvm", "r1-calls-placement", ("llvm",), True, False, False,
+         RUNNER_PLACES_ENV,
          ("--case", law))
         for slug, law in (("ready", "ready_after_activation"), ("lag", "lag_window"))
     ),
     *(
         (f"core-runner-r1-idle-stop-{eng}", "idle-stop-core", (eng,), True, False, False,
-         {"HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic",
-          "HIRSEL_RUNNER_TEST_INSTALL": "//:runner-places-test-install"}, ())
+         RUNNER_PLACES_ENV, ())
         for eng in ("cranelift", "llvm")
     ),
     *(
@@ -220,7 +222,7 @@ def runner_gates(out):
                             bin_exes={"hirsel": "//:hirsel-cli-bin-hirsel"},
                             files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic"},
                             data=Raw('glob(["core/core/**", "core/std/**", "core/programs/store/*.hirsel", "core/programs/claim_rule/*.hirsel", "core/programs/runner/*.hirsel", "core/programs/runner/fixtures/**", "core/programs/runner/observe/*.hirsel", "core/programs/runner/refusals/*.hirsel"]) + ["crates/hirsel-sdk/client/package.json", "core/programs/store/hirsel.hcfg", "core/programs/claim_rule/hirsel.hcfg", "core/programs/runner/hirsel.hcfg", "core/programs/runner/frame-schema.bin", "core/tools/store_tests.py", "core/tools/std_native.py", "core/tools/contract_exec.py", "core/tools/std_contracts.py", "core/tools/case_progress.py", "tools/loopback_peer.py"]')))
-    # Idle/stop uses the launcher's installed places stream helper.
+    # Runner laws that launch Places need the helper in the compiler installation.
     out.append("\n" + call("genrule", name="runner-places-test-install", out="install", remote=True,
                             cmd='mkdir -p "$OUT/libexec/hirsel" && '
                             'tar -m -C "$OUT" -xf "$(location //:hirsel-toolchain-base)" && '

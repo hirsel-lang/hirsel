@@ -388,8 +388,9 @@ def distribution_gates(out, call, Raw, reads, slots):
         "genrule", name="land-combined-tree-inputs", out="combined-tree",
         srcs=Raw(f'glob({land_sources!r}, exclude = ["core/core/tests/**", "core/std/tests/**"])'
                  f' + {[land_driver, "//tools/lib:__init__.py", "//tools/lib:hcfg.py"]!r}'),
-        cmd=f'python3 "$SRCDIR/{land_driver}" stage "$SRCDIR/core" "$OUT" '
-            '"$(location //:hirsel-toolchain-base)" ' + " ".join(sorted(land_packages))))
+        cmd=f'python3 "$SRCDIR/{land_driver}" stage "$SRCDIR/core" "$OUT" ' + " ".join(sorted(land_packages))))
+    land_env = {"HIRSEL_LAND_TREE": ":land-combined-tree-inputs",
+                "HIRSEL_RUNNER_TEST_INSTALL": "//:runner-places-test-install"}
     land_leaves = {
         "check-runner": ["check", "runner"],
         "check-platform": ["check", "platform"],
@@ -402,8 +403,7 @@ def distribution_gates(out, call, Raw, reads, slots):
     }
     for suffix, args in land_leaves.items():
         out.append("\n" + call("hirsel_script_test", name=f"land-combined-tree-{suffix}", script=land_driver,
-                                args=args, data=[], files_env={"HIRSEL_LAND_TREE": ":land-combined-tree-inputs"},
-                                needs_llvm=False))
+                                args=args, data=[], files_env=land_env, needs_llvm=False))
     out.append("\n" + call("suite", name="land-combined-tree",
                             tests=[f":land-combined-tree-{suffix}" for suffix in land_leaves]))
     # The generation-switch laws, and the app HTTP front's switch laws beside them.
@@ -411,7 +411,7 @@ def distribution_gates(out, call, Raw, reads, slots):
     out.append("\n" + call("hirsel_script_test", name="core-runner-generation-laws", script=land_driver, host=True,
                             args=["exact", "cranelift", "--laws-of", "runner_generation_laws.hirsel",
                                   "--laws-of", "runner_generation_http_laws.hirsel"],
-                            data=[], files_env={"HIRSEL_LAND_TREE": ":land-combined-tree-inputs"}, needs_llvm=False,
+                            data=[], files_env=land_env, needs_llvm=False,
                             expected_wall_time=(187, "sr-handoff-5340/REPORT.md")))
     out.append("\n" + call("hirsel_script_test", name="operator-ingress", script="tools/tests/operator_ingress.py",
                             host=True, data=[], files_env={"HIRSEL_PLACE_TEST_HOST": "//:toolchain-helpers[platform_main]"}))

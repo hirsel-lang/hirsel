@@ -24,14 +24,6 @@ def stage_libraries(source, root, packages):
         shutil.copytree(source / library, root / library)
 
 
-def stage_tree(source, tree, base, packages):
-    install = tree / "install"
-    install.mkdir(parents=True)
-    subprocess.run(["tar", "-mxf", base, "-C", install], check=True)
-    stage_libraries(source, tree / "libraries", packages)
-    return 0
-
-
 def run(compiler, libraries, verb, package, *args):
     command = [compiler, verb, libraries / "programs" / package, "--libraries", libraries, "--offline", *args]
     print(" ".join(map(str, command)), flush=True)
@@ -116,14 +108,15 @@ def exact(compiler, libraries, backend, *flags):
 def main(args):
     verb, *arguments = args
     if verb == "stage":
-        source, tree, base, *packages = arguments
-        return stage_tree(Path(source), Path(tree), Path(base), packages)
+        source, tree, *packages = arguments
+        stage_libraries(Path(source), Path(tree), packages)
+        return 0
     tree = Path(os.environ["HIRSEL_LAND_TREE"]).resolve(strict=True)
-    compiler = tree / "install" / "hirsel"
+    compiler = Path(os.environ["HIRSEL_RUNNER_TEST_INSTALL"]).resolve(strict=True) / "hirsel"
     with tempfile.TemporaryDirectory(prefix="hirsel-land-", dir=os.environ["XDG_CACHE_HOME"]) as directory:
         libraries = Path(directory) / "libraries"
         # A compiler invocation can resolve a lockfile in its private copy.
-        shutil.copytree(tree / "libraries", libraries)
+        shutil.copytree(tree, libraries)
         if verb == "check":
             package, = arguments
             result = run(compiler, libraries, "check", package)

@@ -647,8 +647,8 @@ def native_run(args, engine, inputs_path, store, prefix, cc=None, runtime=None, 
         command.append('--release')
     if cc or args.cc:
         command += ['--cc', str(cc or args.cc.resolve())]
-    # Keep launcher sockets under the law's private, short work directory.
-    env = os.environ | {'TMPDIR': str(store.parent)}
+    # Host work directories at / keep sockets short. Pool actions already have a short TMPDIR.
+    env = os.environ | {'TMPDIR': str(store.parent)} if os.environ.get('HIRSEL_OPERATOR_TEST_ROOT') else None
     result = run_case(f'{prefix} [{inputs_path.stem}]', engine, command, env=env, capture_output=True, text=True)
     try:
         raw = json.loads(result.stdout)

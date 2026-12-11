@@ -17,7 +17,7 @@ import tempfile
 import time
 
 from case_progress import run_case
-from store_crash_tests import checked, run_crashes
+from store_crash_tests import CRASH_LIMIT, checked, run_crashes
 from store_tests import place_fixture
 
 
@@ -132,8 +132,10 @@ def crash_part(args, root, work, engine, name, inputs_path, stop_cases, part):
     rows = []
     if part in cases:
         entry, scenarios, count_only = cases[part]
+        # The deadline fixture hosts a Place and funds two 1 MiB socket client workers alongside it.
+        limit = CRASH_LIMIT + 2 * 1024 * 1024 if part == 'deadline' else CRASH_LIMIT
         rows.extend(run_crashes(root, args.compiler, args.runtime, args.bridge, args.cc, inputs_path, build, engine,
-                                entry=entry, adapter='runner_crash.c', scenarios=scenarios, count_only=count_only))
+                                entry=entry, adapter='runner_crash.c', scenarios=scenarios, count_only=count_only, limit=limit))
     if part in ('l61-crash', 'l61-events'):
         event_build = build / 'events'
         event_build.mkdir()
