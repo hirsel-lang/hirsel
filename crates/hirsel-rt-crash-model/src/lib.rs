@@ -83,14 +83,14 @@ pub mod crash {
             z ^ (z >> 31)
         }
 
-        /// Returns the number of candidate sectors of a Direct file.
+        /// Returns the number of candidate sectors of a sector-written file.
         fn file(&mut self, durable: &mut Vec<u8>, live: &[u8], direct: Option<u64>) -> usize {
             const SECTOR: usize = 512;
             if durable == live {
                 return 0;
             }
             if let Some(mask) = direct {
-                // An O_DIRECT write lands as any subset of its sectors, below
+                // An interrupted durable write lands as any subset of its sectors, below
                 // or past durable EOF; a hole before a landed sector reads as
                 // zeros. Every sector that differs or lies past EOF is a
                 // candidate; the mask picks none, all, the first, the last or
@@ -166,7 +166,7 @@ pub mod crash {
         durable_data: BTreeMap<u64, Vec<u8>>,
         pending_names: Vec<NameChange>,
         pending_truncations: BTreeMap<u64, usize>,
-        direct: BTreeSet<u64>,
+        sector_writes: BTreeSet<u64>,
     }
 
     impl FileSystem {
@@ -254,15 +254,15 @@ pub mod crash {
             self.pending_truncations.clear();
         }
 
-        /// Marks an inode as opened O_DIRECT, so a damaged restart keeps a
+        /// Marks an inode written through Durable or Direct, so a damaged restart keeps a
         /// sector subset of its pending bytes instead of a prefix.
-        pub fn mark_direct(&mut self, inode: u64) {
-            self.direct.insert(inode);
+        pub fn mark_sector_writes(&mut self, inode: u64) {
+            self.sector_writes.insert(inode);
         }
 
-        pub fn is_direct(&self, name: &str) -> bool {
+        pub fn has_sector_writes(&self, name: &str) -> bool {
             self.inode(name)
-                .is_some_and(|inode| self.direct.contains(&inode))
+                .is_some_and(|inode| self.sector_writes.contains(&inode))
         }
 
         /// Returns, for each inode whose pending bytes were damaged, whether
@@ -285,14 +285,13 @@ pub mod crash {
                     && durable != live
                 {
                     let old = durable.clone();
-                    let mask =
-                        self.direct
-                            .contains(&inode)
-                            .then_some(if seed & SECTOR_SUBSET != 0 {
-                                seed
-                            } else {
-                                seed % 5
-                            });
+                    let mask = self.sector_writes.contains(&inode).then_some(
+                        if seed & SECTOR_SUBSET != 0 {
+                            seed
+                        } else {
+                            seed % 5
+                        },
+                    );
                     let candidates = damage.file(durable, live, mask);
                     let image = if *durable == old {
                         Image::Old

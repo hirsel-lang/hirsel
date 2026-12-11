@@ -154,14 +154,15 @@ static void schedule_event(void *state,HirselCoreEvent event) {
  * turns, not time: an expired Until re-runs wait at the next turn. */
 static struct { int enabled, schedule_probe, child_probe; uint64_t token[64], calls[64]; } hold;
 /* follower-restart (BL9 (iii)): the read phase's new owner is held at step 8's
- * Direct create of its segment until the follower main writes RELEASE; the
+ * Durable create of its segment until the follower main writes RELEASE; the
  * main's WAIT is held until the owner has reached that create. */
 static struct { int enabled, reached, released, early; } gate;
 /* follower-cut (BL7 part 1, 2249 M1): the write main's WAIT is held until the
- * reader's "BL7" open; that open until the cut's Direct open of a segment; the
+ * reader's "BL7" open; that open until the cut's Durable open of a segment; the
  * creator's try_lock of it until the reader's first shared fence take; and
  * that take, issued, until RELEASE. A refused creator try_lock is the bug. */
 static struct { int enabled, armed, created, fenced, released, early; uint64_t segment, token; HirselCoreHostOutcome out; } bl7;
+enum { DURABLE_MODE = 5 };
 static int segment_path(const uint8_t *path,size_t len) {
     if(len<3 || memcmp(path,"j-",2)) return 0;
     for(size_t i=2;i<len;i++) if(path[i]<'0' || path[i]>'9') return 0;
@@ -191,7 +192,7 @@ static HirselCoreWait ready(void *state,HirselCoreHostRequest *request,uint64_t 
         const HirselCoreWait turn={1,(uint64_t)now.tv_sec*1000000000u+(uint64_t)now.tv_nsec};
         if(request->operation==12 && request->buffer.len==4 && !memcmp(request->buffer.data,"WAIT",4) && !gate.reached)
             return turn;
-        if(request->operation==0 && request->mode==6 && segment_path(request->path,request->path_len)) {
+        if(request->operation==0 && request->mode==DURABLE_MODE && segment_path(request->path,request->path_len)) {
             gate.reached=1;
             if(!gate.released) return turn;
         }
@@ -268,7 +269,7 @@ static HirselCoreStep issue(void *state,HirselCoreHostRequest *r,uint64_t token)
             bl7.released=1;
             if(bl7.token) hirsel_core_ready(bl7.token);
         }
-        if(r->operation==0 && r->mode==6 && bl7.armed && !bl7.created && !out.error.tag && segment_path(r->path,r->path_len)) {
+        if(r->operation==0 && r->mode==DURABLE_MODE && bl7.armed && !bl7.created && !out.error.tag && segment_path(r->path,r->path_len)) {
             bl7.created=1; bl7.segment=out.value;
         }
         /* The suspended reader never lets go, so the creator would poll forever. */
@@ -364,8 +365,8 @@ static uint8_t run_crash_once(const HirselCoreOsConfig *input,HirselCoreEntry en
     parked.target=cut;
     int uncut=!strcmp(raw_cut,"count");
     enum { ORPHAN_END_SYNC_FAILURE=6, OPEN_MANIFEST_SYNC_FAILURE=8, SECOND_SEGMENT_SHORT_WRITE=9,
-        WINDOW_CHUNK_FAILURE=10, WINDOW_SYNC_FAILURE=11, POISON_GROUP=12 };
-    window.enabled=!strcmp(scenario,"window") || !strcmp(scenario,"window-chunk-failure") || !strcmp(scenario,"window-sync-failure");
+        APPEND_WRITE_FAILURE=10, APPEND_COMPLETION_FAILURE=11, POISON_GROUP=12 };
+    window.enabled=!strcmp(scenario,"window") || !strcmp(scenario,"append-write-failure") || !strcmp(scenario,"append-completion-failure");
     window.issued=0; window.issuing=0;
     int recovery_failure=!strcmp(scenario,"orphan-end-recovery-sync");
     int open_sync_failure=!strcmp(scenario,"checkpoint-reopen-sync-failure");
@@ -374,8 +375,8 @@ static uint8_t run_crash_once(const HirselCoreOsConfig *input,HirselCoreEntry en
         !strcmp(scenario,"poison-end")?2:!strcmp(scenario,"poison-pack")?3:
         !strcmp(scenario,"poison-write")?4:!strcmp(scenario,"journal-place-split")?5:
         !strcmp(scenario,"journal-place-short")?SECOND_SEGMENT_SHORT_WRITE:
-        !strcmp(scenario,"window-chunk-failure")?WINDOW_CHUNK_FAILURE:
-        !strcmp(scenario,"window-sync-failure")?WINDOW_SYNC_FAILURE:
+        !strcmp(scenario,"append-write-failure")?APPEND_WRITE_FAILURE:
+        !strcmp(scenario,"append-completion-failure")?APPEND_COMPLETION_FAILURE:
         (!strcmp(scenario,"follower-poison") || !strcmp(scenario,"follower-restart"))?POISON_GROUP:
         recovery_failure?ORPHAN_END_SYNC_FAILURE:open_sync_failure?OPEN_MANIFEST_SYNC_FAILURE:0;
     int orphan_end=recovery_failure || !strcmp(scenario,"orphan-end");
@@ -440,7 +441,7 @@ static uint8_t run_crash_once(const HirselCoreOsConfig *input,HirselCoreEntry en
         /* Law 8 opens at midnight, noon and the following midnight. */
         park_wall_ms=!strcmp(scenario,"steps-park")?1000+phase*UINT64_C(43200000):0;
         parked.phase=phase; parked.worker=0;
-        /* follower-poison: each parked Direct write lets the writer refill the queue. */
+        /* follower-poison: each parked journal write lets the writer refill the queue. */
         hold.enabled=phase==1 && (!strcmp(scenario,"journal-ack") || !strcmp(scenario,"follower-poison") || !strcmp(scenario,"follower-restart"));
         gate.enabled=phase==2 && !strcmp(scenario,"follower-restart");
         gate.reached=gate.released=gate.early=0;

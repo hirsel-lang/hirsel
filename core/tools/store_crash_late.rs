@@ -1,4 +1,4 @@
-//! The two-event model of one Direct segment write (BL11-BL14): the bytes
+//! The two-event model of one durable segment write (BL11-BL14): the bytes
 //! become readable at one later callback and complete (durable) at another.
 use super::Bridge;
 use std::ffi::c_void;
@@ -10,7 +10,7 @@ fn overwrite(image: &[u8], at: usize, data: &[u8]) -> Vec<u8> {
     image
 }
 
-pub(super) struct DirectWrite {
+pub(super) struct PendingWrite {
     inode: u64,
     handle: u64,
     at: usize,
@@ -25,7 +25,7 @@ pub(super) struct LateWriteSchedule {
     complete: u64,
     power_cut: u64,
     point: u64,
-    pub(super) pending: Option<DirectWrite>,
+    pub(super) pending: Option<PendingWrite>,
 }
 
 impl Bridge {
@@ -73,7 +73,7 @@ impl Bridge {
             return false;
         }
         assert!(late.pending.is_none());
-        late.pending = Some(DirectWrite {
+        late.pending = Some(PendingWrite {
             inode,
             handle,
             at,

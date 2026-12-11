@@ -57,7 +57,7 @@ def provider_checks(executable, engine, env):
     print(f'{engine}: {len(FAILURES)} named I/O failure laws passed', flush=True)
     # BL2: an interrupted Direct or Durable write recovers under the commit law
     # from each sector image it can leave.
-    if sector_images(executable, ('journal', 'journal-rotate'), engine, env):
+    if sector_images(executable, ('journal', 'journal-rotate', 'journal-tail'), engine, env):
         raise RuntimeError(f'{engine}: sector images broke the commit law or were vacuous')
     if tail_subsets(executable, 'journal-tail', engine, env):
         raise RuntimeError(f'{engine}: a tail-block sector subset broke the commit law or none was wide')

@@ -65,18 +65,12 @@ impl Bridge {
             return false;
         }
         if self.phase == 1 && self.trace_cuts {
-            // BL2: where a Direct write first changes the durable image. A
-            // group over a tail block starts past a block boundary (72 for a
-            // fresh segment's first group, behind its creation HEADER).
-            if let Op::Write(name, bytes) = &op
-                && self.fs.is_direct(name)
-                && let Some(inode) = self.fs.inode(name)
+            if let Op::Append(name, _) = &op
+                && is_segment(name)
+                && self.fs.has_sector_writes(name)
             {
-                let durable = self.fs.durable_inode(inode);
-                let first = (0..bytes.len()).find(|&at| durable.get(at) != Some(&bytes[at]));
-                if let Some(first) = first {
-                    eprintln!("w2-direct {} {name} {first}", self.events + 1);
-                }
+                let at = self.fs.read(name).unwrap().len();
+                eprintln!("w2-append {} {name} {at}", self.events + 1);
             }
         }
         match (inode, &op) {
@@ -98,18 +92,9 @@ impl Bridge {
         let kind = match op {
             Op::Create(_) => "create",
             Op::Write(name, bytes) => {
-                // §3.3b's mode-specific images: a Direct extension (the
-                // creation block or a window step), a Direct overwrite
-                // of the zeroed window, and a Durable END rewrite whose
-                // one sector straddles EOF. Each is pending until the
-                // sync event that follows it.
                 let old = self.fs.read(name).unwrap_or(&[]);
                 let differs = old.iter().zip(*bytes).any(|(old, new)| old != new);
-                if self.fs.is_direct(name) && bytes.len() > old.len() {
-                    "extend"
-                } else if self.fs.is_direct(name) && differs {
-                    "window"
-                } else if name.ends_with(".end") && differs && bytes.len() % 512 != 0 {
+                if name.ends_with(".end") && differs && bytes.len() % 512 != 0 {
                     "straddle"
                 } else if differs {
                     "overwrite"
@@ -117,6 +102,10 @@ impl Bridge {
                     "write"
                 }
             }
+            Op::Append(name, _) if is_segment(name) && self.fs.read(name).unwrap().len() == 72 => {
+                "first-append"
+            }
+            Op::Append(name, _) if is_segment(name) => "later-append",
             Op::Append(..) => "append",
             Op::Sync(_) => "sync",
             Op::Rename(..) => "rename",

@@ -1,6 +1,6 @@
 //! Segment barriers and their named failures. The persistence of an O_DSYNC
 //! write is a separate cut at which the write can fail.
-use super::window::WINDOW_SYNC_FAILURE;
+use super::window::APPEND_COMPLETION_FAILURE;
 use super::{
     Bridge, ORPHAN_END_SYNC_FAILURE, Op, Outcome, SECOND_SEGMENT_SHORT_WRITE,
     SECOND_SEGMENT_SYNC_FAILURE, WindowObservation, fork_frame_start, is_segment,
@@ -52,10 +52,10 @@ impl Bridge {
         }
         let window_sync = self.phase == 1 && is_segment(&name);
         let matches = match self.sync_failure {
-            WINDOW_SYNC_FAILURE if window_sync => self
+            APPEND_COMPLETION_FAILURE if window_sync => self
                 .window
                 .as_ref()
-                .is_some_and(WindowObservation::syncs_zeros),
+                .is_some_and(WindowObservation::crosses_block),
             1 => name.starts_with("j-") && !name.ends_with(".end"),
             2 => name.starts_with("j-") && name.ends_with(".end"),
             3 => name.starts_with("p-"),
@@ -73,7 +73,10 @@ impl Bridge {
             }
             _ => false,
         };
-        if self.phase == 1 && (self.armed || self.sync_failure == WINDOW_SYNC_FAILURE) && matches {
+        if self.phase == 1
+            && (self.armed || self.sync_failure == APPEND_COMPLETION_FAILURE)
+            && matches
+        {
             self.failed_syncs += 1;
             if self.sync_failure == 5 {
                 // Only the first seven bytes of B reached storage.

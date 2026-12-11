@@ -84,13 +84,11 @@ struct Bridge {
     /// After ARM in the write phase: `.end` opens, END syncs, segment syncs
     /// and other syncs (files and directories).
     armed_io: [u64; 4],
-    /// Direct segment group writes after ARM in the write phase.
+    /// Durable segment group writes after ARM in the write phase.
     armed_groups: u64,
     reader_syncs: [u64; 2],
     reader_segment_reads: u64,
     late: Option<LateWriteSchedule>,
-    /// Each direct segment's frame end, after its last completed write.
-    ends: BTreeMap<u64, usize>,
     split_at: usize,
     random: u8,
     orphan_end: bool,
@@ -295,8 +293,8 @@ impl Bridge {
                 let id = self.next_file;
                 self.next_file += 1;
                 let inode = self.fs.inode(&name).unwrap();
-                if mode == DIRECT {
-                    self.fs.mark_direct(inode);
+                if durable(mode) {
+                    self.fs.mark_sector_writes(inode);
                 }
                 self.files.insert(
                     id,
@@ -365,29 +363,33 @@ impl Bridge {
                 } else {
                     file.cursor
                 };
-                if mode == DIRECT {
+                let segment_write = durable(mode) && is_segment(&name);
+                if segment_write {
                     assert_eq!(
                         self.locks.get(&(inode, handle)),
                         Some(&true),
-                        "direct write without its exclusive fence"
+                        "durable journal write without its exclusive fence"
                     );
+                    let eof = self.fs.read_inode(inode).unwrap().len();
+                    if cursor == 0 {
+                        // A fenced genesis retry can replace a late creator's header.
+                        assert_eq!(len, 72);
+                        assert!(eof <= len, "header overwrote committed frames");
+                    } else {
+                        assert_eq!(cursor, eof, "journal append must start at EOF");
+                    }
+                }
+                if mode == DIRECT {
                     assert_eq!((cursor | len) % 4096, 0);
                 }
-                // A direct segment write rewrites the block holding the frame
-                // end; its new frames start at that end.
-                let start = match self.ends.get(&inode) {
-                    Some(&end) if mode == DIRECT && (cursor..cursor + len).contains(&end) => end,
-                    _ => cursor,
-                };
                 if self.phase == 1
                     && self.armed
-                    && mode == DIRECT
-                    && is_segment(&name)
+                    && segment_write
                     && self.hold_late_write(inode, handle, cursor, &data[..len])
                 {
                     return Self::error(5);
                 }
-                if self.phase == 1 && self.armed && mode == DIRECT && is_segment(&name) {
+                if self.phase == 1 && self.armed && segment_write {
                     self.armed_groups += 1;
                     if self.sync_failure == POISON_GROUP && self.armed_groups == 64 {
                         self.failed_syncs += 1;
@@ -398,8 +400,7 @@ impl Bridge {
                     }
                 }
                 if self.phase == 1 && is_segment(&name) {
-                    let image = self.fs.read_inode(inode).unwrap().to_vec();
-                    if let Some(outcome) = self.window_write(&image, cursor, &data[..len]) {
+                    if let Some(outcome) = self.window_write(cursor, &data[..len]) {
                         return outcome;
                     }
                 }
@@ -407,8 +408,8 @@ impl Bridge {
                     if let Some(fork) = &self.fork_observation {
                         if fork.image == 5
                             && fork.synced
-                            && data[start - cursor..len].starts_with(&[17, 0])
-                            && data[start - cursor..len].get(16..20) == Some(&[1, 0, 0, 0])
+                            && data[..len].starts_with(&[17, 0])
+                            && data[..len].get(16..20) == Some(&[1, 0, 0, 0])
                         {
                             assert!(
                                 fork.child_returned,
@@ -459,7 +460,7 @@ impl Bridge {
                     len
                 };
                 if self.phase == 1 && self.armed && self.sync_failure == 5 && is_segment(&name) {
-                    self.split_at = start;
+                    self.split_at = cursor;
                 }
                 let append = self.fs.inode(&name) == Some(inode)
                     && (op == 2 && mode == 2
@@ -486,8 +487,6 @@ impl Bridge {
                         if synced.error.tag != 0 {
                             return synced;
                         }
-                        let end = window::frames_end(&data[..len], start - cursor);
-                        self.ends.insert(inode, cursor + end);
                     } else {
                         // A successful O_DSYNC write persists its bytes at completion.
                         self.count_sync(&name);
@@ -543,20 +542,12 @@ impl Bridge {
                     );
                     assert_eq!((at | count) % 4096, 0);
                 }
-                if self.phase == 1
-                    && is_segment(&name)
-                    && let Some(outcome) = self.window_zero(at, count)
-                {
-                    return outcome;
-                }
+                assert!(!is_segment(&name), "journal pre-wrote a zero window");
                 let mut bytes = self.fs.read_inode(inode).unwrap().to_vec();
                 bytes.resize(bytes.len().max(at + count), 0);
                 bytes[at..at + count].fill(0);
                 if !self.apply_open_file(inode, &name, &bytes) {
                     return Self::error(5);
-                }
-                if mode == DIRECT && is_segment(&name) {
-                    return self.sync_file(handle, Some(at..at + count));
                 }
                 if durable(mode) {
                     self.count_sync(&name);
@@ -692,7 +683,6 @@ pub extern "C" fn store_crash_new(cut: u64) -> *mut c_void {
         reader_syncs: [0; 2],
         reader_segment_reads: 0,
         late: None,
-        ends: BTreeMap::new(),
         split_at: 0,
         random: 1,
         orphan_end: false,
@@ -933,7 +923,7 @@ pub unsafe extern "C" fn store_crash_floor(p: *mut c_void) -> u64 {
 /// `p` is live and quiescent. `kind` is 0 (off), 1 (segment), 2 (END),
 /// 3 (pack), 4 (segment write), 5 (byte split), 6 (orphan END recovery), or
 /// 7 (second segment sync), 8 (O1 open barrier), 9 (second segment short write),
-/// 10 (window chunk), 11 (window sync), or 12 (the 64th group, ENOSPC).
+/// 10 (append issue), 11 (append completion), or 12 (the 64th group, ENOSPC).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn store_crash_sync_failure(p: *mut c_void, kind: u8) {
     assert!(kind <= POISON_GROUP);

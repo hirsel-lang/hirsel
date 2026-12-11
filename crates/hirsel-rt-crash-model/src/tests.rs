@@ -122,7 +122,7 @@ fn completed_range_survives_with_or_without_unrelated_buffered_bytes() {
     clean.restart();
     assert_eq!(clean.read("a"), Some(&b"old\0end"[..]));
 
-    fs.mark_direct(inode);
+    fs.mark_sector_writes(inode);
     let mut damaged = fs.clone();
     damaged.restart_damaged(0, 1);
     assert_eq!(damaged.read("a"), Some(&b"new\0end"[..]));

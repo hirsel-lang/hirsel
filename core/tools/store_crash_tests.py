@@ -20,15 +20,14 @@ TIERED_SCENARIOS = ('hot-index-build',)
 CRASH_LIMIT = 64 * 1024 * 1024
 TIERED_CRASH_LIMIT = 512 * 1024 * 1024
 CUT_SHARDS = 4
-WINDOW_FAILURES = ('window-chunk-failure', 'window-sync-failure')
+WINDOW_FAILURES = ('append-write-failure', 'append-completion-failure')
 JOURNAL_SCENARIOS = ('journal', 'journal-group', 'journal-rotate', 'journal-place-split',
                      'journal-place-idle', 'journal-fork', 'journal-tail')
-# STORE-SPEC §3.3b: a Direct extension (creation block or window step) and a
-# Direct overwrite of the zeroed window keep any subset of their sectors; a
-# Durable END rewrite's one sector straddles EOF and keeps old or new bytes.
-SMOKE_KINDS = ('extend', 'window', 'straddle', 'create', 'rename', 'unlink')
-SECTOR_KINDS = {'extend': 'Partial', 'window': 'Partial', 'straddle': 'Old'}
-# Seeds 0-4 select each Direct sector mask: none, all, first, last, alternate.
+# Require torn COMMITs both behind a fresh header and behind earlier frames,
+# plus a torn END choosing the previous watermark.
+SMOKE_KINDS = ('first-append', 'later-append', 'straddle', 'create', 'rename', 'unlink')
+SECTOR_KINDS = {'first-append': 'Partial', 'later-append': 'Partial', 'straddle': 'Old'}
+# Seeds 0-4 select none, all, first, last or alternating sectors.
 SECTOR_SEEDS = range(5)
 NIGHTLY_SEEDS = 4
 
@@ -319,7 +318,7 @@ def tail_subsets(executable, scenario, engine, env):
     first group, at 72) or acked frames, so a lost sector must not reach them."""
     _, trace = count_cuts(executable, scenario, engine, dict(env, HIRSEL_W2_TRACE_CUTS='1'))
     writes = [(int(cut), int(first)) for cut, _, first in
-              re.findall(r'^w2-direct ([0-9]+) (\S+) ([0-9]+)$', trace, re.M) if int(first) % 4096]
+              re.findall(r'^w2-append ([0-9]+) (\S+) ([0-9]+)$', trace, re.M) if int(first) % 4096]
     failed = 0
     wide = {'fresh': 0, 'acked': 0}
     runs = 0
@@ -334,7 +333,7 @@ def tail_subsets(executable, scenario, engine, env):
             continue
         sectors = int(counts[0])
         if sectors >= 3:
-            wide['fresh' if first % 4096 == 72 else 'acked'] += 1
+            wide['fresh' if first == 72 else 'acked'] += 1
         for mask in range(1 << sectors):
             command = [str(executable), scenario, str(cut), '0', str(SECTOR_SUBSET | mask)]
             ran = subprocess.run(command, env=env, capture_output=True, text=True, timeout=300)

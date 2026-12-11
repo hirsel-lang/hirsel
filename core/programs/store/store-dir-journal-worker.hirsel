@@ -97,35 +97,18 @@ pub fn journal_write_end(
     Ok(())
 }
 
-fn journal_window_target(end: u64, limit: u64) -> u64 {
-    order.min(limit, (end - 72) / 4096 * 4096)
-}
-
-fn journal_align_up(n: u64) -> u64 {
-    (n + 4095) / 4096 * 4096
-}
-
+// Keep the admitted worker grant compatible with existing Store plans.
 pub fn journal_group_room(limit: u64) -> u64 {
-    journal_align_up(limit) + 4096
+    (limit + 4095) / 4096 * 4096 + 4096
 }
 
-fn journal_window_step(
+fn journal_append(
     mut segment: HostFile,
     at: u64,
-    width: u64,
-) -> Result[(), types.Failure] waits {
-    manifest.disk_io(host.zero_at(mut segment, at, width))
-}
-
-fn journal_write_aligned(
-    mut segment: HostFile,
-    at: u64,
-    mut buffer: Bytes,
+    buffer: Bytes,
     clock: Clock,
     mut timing: Option[WaitBatch],
 ) -> Result[(), types.Failure] waits {
-    let len = list.len(buffer)
-    list.fill(mut buffer, journal_align_up(len) - len, 0u8)
     let started = if option.is_some(timing) {
         host.mono_ns(clock)
     } else {
@@ -144,9 +127,35 @@ fn journal_write_aligned(
     }
 }
 
+// A detached frame can arrive in very small messages. Coalesce them in the
+// worker's admitted buffer so a transport boundary need not issue a disk sync.
+fn append_oversized_part(
+    mut segment: HostFile,
+    mut buffer: Bytes,
+    chunk: Bytes,
+    end: u64,
+    mut flushed: u64,
+    clock: Clock,
+    mut timing: Option[WaitBatch],
+) -> Result[(), types.Failure] waits {
+    let room = list.capacity(buffer)
+    let size = list.len(chunk)
+    let mut at = 0u64
+    while at < size limit size {
+        let n = order.min(room - list.len(buffer), size - at)
+        list.append(mut buffer, list.slice(chunk, at, at + n))
+        at += n
+        if list.len(buffer) == room {
+            journal_append(mut segment, end + flushed, buffer, clock, mut timing)?
+            flushed += room
+            list.clear(mut buffer)
+        }
+    }
+    Ok(())
+}
+
 fn seal_group_frames(
     mut active: Bytes,
-    start: u64,
     size: u64,
     id: types.StoreKey,
     seq: u64,
@@ -154,10 +163,8 @@ fn seal_group_frames(
     mut schema_binding: Bytes,
 ) noalloc {
     let ctx = format.DiskContext(store: id, role: 2, seq: seq)
-    let mut pos = start
-    let stop = start + size
-    let mut file_offset = file_end
-    while pos < stop limit size {
+    let mut pos = 0u64
+    while pos < size limit size {
         let payload_len: u32 = list.word_le(active, pos + 4)
         let frame_len = 16u64 + int.widen(payload_len)
         format.seal_frame_with_binding(
@@ -165,74 +172,15 @@ fn seal_group_frames(
             pos,
             pos + frame_len,
             ctx,
-            file_offset,
+            file_end + pos,
             mut schema_binding,
         )
         pos += frame_len
-        file_offset += frame_len
     }
-}
-
-fn flush_oversized_chunk(
-    mut segment: HostFile,
-    mut block_at: u64,
-    chunk: Bytes,
-    mut active: Bytes,
-    mut spare: Bytes,
-    clock: Clock,
-    mut timing: Option[WaitBatch],
-) -> Result[(), types.Failure] waits {
-    let room = list.capacity(active)
-    let mut consumed = 0u64
-    let chunk_len = list.len(chunk)
-    while consumed < chunk_len limit chunk_len {
-        let width = order.min(room - list.len(active), chunk_len - consumed)
-        list.append(mut active, list.slice(chunk, consumed, consumed + width))
-        consumed += width
-        if list.len(active) == room {
-            journal_write_aligned(mut segment, block_at, mut active, clock, mut timing)?
-            block_at += room
-            list.clear(mut active)
-        }
-    }
-    let _ = view spare
-    Ok(())
-}
-
-fn finish_oversized(
-    mut segment: HostFile,
-    mut block_at: u64,
-    chunk: Bytes,
-    mut active: Bytes,
-    mut spare: Bytes,
-    clock: Clock,
-    mut timing: Option[WaitBatch],
-) -> Result[(), types.Failure] waits {
-    flush_oversized_chunk(
-        mut segment,
-        mut block_at,
-        chunk,
-        mut active,
-        mut spare,
-        clock,
-        mut timing,
-    )?
-    let used = list.len(active)
-    if used != 0 {
-        list.clear(mut spare)
-        let tail_start = used - used % 4096
-        list.append(mut spare, list.slice(active, tail_start, used))
-        journal_write_aligned(mut segment, block_at, mut active, clock, mut timing)?
-        list.clear(mut active)
-        list.append(mut active, spare)
-        list.clear(mut spare)
-    }
-    Ok(())
 }
 
 pub fn log_unit_worker(take input: LogUnitStart) -> Result[(), types.Failure] waits {
     let limit = group_payload(int.widen(input.group_bytes))
-    let room = journal_group_room(limit)
     let inbox_room = option
         .unwrap(charge.seq(bytes[u8], log_chunk_bytes(int.widen(input.group_bytes))))
     let made: Result[
@@ -253,20 +201,10 @@ pub fn log_unit_worker(take input: LogUnitStart) -> Result[(), types.Failure] wa
             return Ok(())
         },
     }
-    let mut creation = match disk_creation_block() {
-        Ok(take block) => take block,
-        Error(take e) => {
-            let _ = conn.send(input.ready, Error(take e))
-            return Ok(())
-        },
-    }
-    let (take first, take second) = bytebuf.file_pair(room)
-    let mut active = take first
-    let mut spare = take second
+    let active: Bytes = list.with_capacity(journal_group_room(limit))
     let (
         take segment,
         take end_file,
-        take header,
     ) = match disk_new_segment(
         input.d,
         input.clock,
@@ -274,7 +212,6 @@ pub fn log_unit_worker(take input: LogUnitStart) -> Result[(), types.Failure] wa
         input.seq,
         input.prev_end,
         input.poll_ns,
-        mut creation,
     ) {
         Ok(take opened) => take opened,
         Error(take e) => {
@@ -282,7 +219,6 @@ pub fn log_unit_worker(take input: LogUnitStart) -> Result[(), types.Failure] wa
             return Ok(())
         },
     }
-    list.append(mut active, header)
     if let Error(_) = conn.send(input.ready, Ok(take journal_client)) {
         let _ = host.close(take segment)
         let _ = host.close(take end_file)
@@ -294,9 +230,7 @@ pub fn log_unit_worker(take input: LogUnitStart) -> Result[(), types.Failure] wa
         store: id,
         seq: initial_seq,
         poll_ns,
-        group_bytes: max_bytes,
         cadence: cadence_spec,
-        zero_extension,
         acks: take send,
         written: take notices,
         synced: take synced,
@@ -313,17 +247,13 @@ pub fn log_unit_worker(take input: LogUnitStart) -> Result[(), types.Failure] wa
         poll_ns,
         take segment,
         take end_file,
-        take creation,
         take active,
-        take spare,
         journal_inbox,
         send,
         notices,
         synced,
         returned,
-        max_bytes,
         cadence_spec,
-        zero_extension,
         take scratch,
         mut trace_writer,
     )
@@ -362,28 +292,21 @@ fn log_unit_run(
     poll_ns: u64,
     take segment: HostFile,
     take end_file: HostFile,
-    take creation_block: Bytes,
     take active_buf: Bytes,
-    take spare_buf: Bytes,
     receive: Inbox[DirJournalMsg],
     send: core.Client[DirAck],
     notices: core.Client[WriteNotice],
     synced: core.Client[()],
     returned: core.Client[()],
-    max_bytes: u32,
     cadence_spec: JournalCadence,
-    zero_extension: bool,
     take scratch: JournalBuffers,
     mut trace_writer: Option[WaitWriter],
 ) -> Result[(), types.Failure] waits {
     let mut segment_file = take segment
     let mut end_handle = take end_file
-    let mut creation = take creation_block
     let mut active = take active_buf
-    let mut spare = take spare_buf
     let mut seq = initial_seq
     let mut end = 72u64
-    let mut window = 4096u64
     let mut end_named = 72u64
     let mut written = 0u64
     let mut groups = 0u64
@@ -392,25 +315,13 @@ fn log_unit_run(
     let JournalBuffers(end_bytes: take initial_end, binding: take initial_binding) = take scratch
     let mut end_bytes = take initial_end
     let mut schema_binding = take initial_binding
-    let max_group_bytes: u64 = int.widen(max_bytes)
-    let mut window_limit = if zero_extension {
-        order.max(
-            JOURNAL_WINDOW_STEP,
-            (max_group_bytes + JOURNAL_WINDOW_STEP - 1) / JOURNAL_WINDOW_STEP * JOURNAL_WINDOW_STEP,
-        )
-    } else {
-        0u64
-    }
-    let mut small_groups = cadence_spec.small_groups
-    let mut group_start = list.len(active)
-    let mut oversized_at = 0u64
-    let mut in_oversized = false
+    let mut oversized_bytes = 0u64
     let mut timing: Option[WaitBatch] = None
     // Unbounded: the Log Unit's service loop.
     loop forever {
         let mut next_message: Option[DirJournalMsg] = None
         let mut closing = false
-        if groups != 0 && !in_oversized && list.len(active) == group_start {
+        if groups != 0 && oversized_bytes == 0 && list.len(active) == 0 {
             let pending: Result[DirJournalMsg, InboxPoll] = if let Some(due) = end_due {
                 if host.mono_ns(clock) >= due {
                     Error(Empty)
@@ -446,36 +357,8 @@ fn log_unit_run(
             }
         }
         if let None = next_message {
-            if !in_oversized && list.len(active) == group_start {
-                let target = if end == end_named && small_groups >= cadence_spec.small_groups {
-                    journal_window_target(end, window_limit)
-                } else {
-                    0u64
-                }
-                // Unbounded: grows the read window until it covers the target.
-                while window - end < target / 2 forever {
-                    match conn.try_receive(receive) {
-                        Ok(take msg) => {
-                            next_message = Some(take msg)
-                            break
-                        },
-                        Error(Empty) => {
-                            let width = order.min(
-                                JOURNAL_WINDOW_STEP,
-                                journal_align_up(end + target) - window,
-                            )
-                            journal_window_step(mut segment_file, window, width)?
-                            window += width
-                        },
-                        Error(Closed) => break,
-                        Error(Capacity(c)) => return Error(Full(Allocation(c))),
-                    }
-                }
-            }
-        }
-        if let None = next_message {
             if !closing {
-                if !in_oversized && list.len(active) == group_start && end != end_named {
+                if oversized_bytes == 0 && list.len(active) == 0 && end != end_named {
                     journal_write_end(
                         id,
                         seq,
@@ -498,7 +381,6 @@ fn log_unit_run(
         let mut rotate_target: Option[(u64, u64)] = None
         let mut group_bytes = 0u64
         let mut last_frame = 0u64
-        let block_at = end - end % 4096
         let frames: u64 = match next_message {
             Some(Group(_, _, _, count)) => int.widen(count),
             Some(OversizedEnd(..)) => 1u64,
@@ -530,51 +412,47 @@ fn log_unit_run(
             },
             Some(Group(take chunk, number, size, _)) => {
                 list.append(mut active, chunk)
-                seal_group_frames(mut active, group_start, size, id, seq, end, mut schema_binding)
-                let new_used = group_start + size
-                list.clear(mut spare)
-                let tail_start = new_used - new_used % 4096
-                list.append(mut spare, list.slice(active, tail_start, new_used))
-                journal_write_aligned(mut segment_file, block_at, mut active, clock, mut timing)?
-                let finished = replace(mut active, replace(mut spare, list.new()))
-                spare = take finished
-                group_start = list.len(active)
+                seal_group_frames(mut active, size, id, seq, end, mut schema_binding)
+                journal_append(mut segment_file, end, active, clock, mut timing)?
+                list.clear(mut active)
                 // try_send-drop-ok: cap 1 is the one group buffer; the head sends no group until acquire_ready takes it back
                 let _ = conn.try_send(returned, ())
                 group_bytes = size
                 last_frame = number
             },
             Some(OversizedPart(take chunk)) => {
-                if !in_oversized {
-                    oversized_at = block_at
-                    in_oversized = true
-                }
-                flush_oversized_chunk(
+                append_oversized_part(
                     mut segment_file,
-                    mut oversized_at,
-                    chunk,
                     mut active,
-                    mut spare,
+                    chunk,
+                    end,
+                    mut oversized_bytes,
                     clock,
                     mut timing,
                 )?
                 continue
             },
             Some(OversizedEnd(take chunk, number, total_size)) => {
-                if !in_oversized {
-                    oversized_at = block_at
-                }
-                finish_oversized(
+                append_oversized_part(
                     mut segment_file,
-                    mut oversized_at,
-                    chunk,
                     mut active,
-                    mut spare,
+                    chunk,
+                    end,
+                    mut oversized_bytes,
                     clock,
                     mut timing,
                 )?
-                in_oversized = false
-                group_start = list.len(active)
+                if list.len(active) != 0 {
+                    journal_append(
+                        mut segment_file,
+                        end + oversized_bytes,
+                        active,
+                        clock,
+                        mut timing,
+                    )?
+                    list.clear(mut active)
+                }
+                oversized_bytes = 0
                 // try_send-drop-ok: cap 1 is the one group buffer; the head sends no group until acquire_ready takes it back
                 let _ = conn.try_send(returned, ())
                 group_bytes = total_size
@@ -583,19 +461,8 @@ fn log_unit_run(
             Some(Rotate(new_seq, previous_end)) => {
                 rotate_target = Some((new_seq, previous_end))
             },
-            Some(ZeroExtension(enabled)) => {
-                window_limit = if enabled {
-                    order.max(
-                        JOURNAL_WINDOW_STEP,
-                        (max_group_bytes + JOURNAL_WINDOW_STEP - 1)
-                            / JOURNAL_WINDOW_STEP
-                            * JOURNAL_WINDOW_STEP,
-                    )
-                } else {
-                    0u64
-                }
-                continue
-            },
+            // Exact appends require no space ahead of the next frame.
+            Some(ZeroExtension(_)) => continue,
             Some(Barrier) => {
                 // try_send-drop-ok: cap 2 is one Written per Barrier or Rotate the head reads before its next command, plus the terminal WriteFailed
                 let _ = conn.try_send(notices, Written)
@@ -613,7 +480,6 @@ fn log_unit_run(
                 record_wait_event(writer.output, mut writer.totals, Synced(batch))
             }
             end += group_bytes
-            window = order.max(window, journal_align_up(end))
             written += group_bytes
             if let Error(_) = conn.send(send, DirJournaled(last_frame, written)) {
                 let _ = host.close(take segment_file)
@@ -627,11 +493,6 @@ fn log_unit_run(
             // wake-only: a pending wake already wakes the receiver
             let _ = conn.try_send(synced, ())
             groups += 1
-            small_groups = if group_bytes >= cadence_spec.bulk_bytes {
-                0u64
-            } else {
-                order.min(cadence_spec.small_groups, int.saturating_add(small_groups, 1))
-            }
         }
         let rotate_now = option.is_some(rotate_target)
         let load_end = groups >= int.widen(cadence_spec.end_groups)
@@ -644,29 +505,18 @@ fn log_unit_run(
             end_named = end
             groups = 0
             end_due = None
-            let target = journal_window_target(end, window_limit)
-            if load_end && small_groups >= cadence_spec.small_groups && window - end < target / 2 {
-                let width = order.min(JOURNAL_WINDOW_STEP, journal_align_up(end + target) - window)
-                journal_window_step(mut segment_file, window, width)?
-                window += width
-            }
         }
         if let Some((new_seq, previous_end)) = rotate_target {
             let (
                 take new_file,
                 take new_end,
-                take new_header,
-            ) = disk_new_segment(d, clock, id, new_seq, previous_end, poll_ns, mut creation)?
+            ) = disk_new_segment(d, clock, id, new_seq, previous_end, poll_ns)?
             manifest.disk_io(host.close(take segment_file))?
             manifest.disk_io(host.close(replace(mut end_handle, take new_end)))?
             segment_file = take new_file
             seq = new_seq
             end = 72
-            window = 4096
             end_named = 72
-            list.clear(mut active)
-            list.append(mut active, new_header)
-            group_start = list.len(active)
             // try_send-drop-ok: cap 2 is one Written per Barrier or Rotate the head reads before its next command, plus the terminal WriteFailed
             let _ = conn.try_send(notices, Written)
         }
@@ -678,18 +528,6 @@ fn log_unit_run(
     }
 }
 
-// A new segment: its Direct creation block (header and zeros to 4096) and
-// its Durable END, then the directory sync (§3.3b).
-pub fn disk_creation_block() -> Result[Bytes, types.Failure] {
-    manifest.disk_allocation(
-        scoped fn() -> Result[Bytes, types.Failure] {
-            let mut raw: Bytes = list.with_capacity_aligned(4096, 4096)
-            list.fill(mut raw, 4096, 0u8)
-            Ok(take raw)
-        },
-    )
-}
-
 pub fn disk_new_segment(
     d: Dir,
     c: Clock,
@@ -697,8 +535,7 @@ pub fn disk_new_segment(
     seq: u64,
     prev_end: u64,
     poll_ns: u64,
-    mut creation: Bytes,
-) -> Result[(HostFile, HostFile, Bytes), types.Failure] waits {
+) -> Result[(HostFile, HostFile), types.Failure] waits {
     let (
         take path,
         take end_path,
@@ -724,13 +561,12 @@ pub fn disk_new_segment(
             Ok((take path, take end_path, take header, take end_bytes))
         },
     )?
-    let mut file = manifest.disk_io(host.open(d, path, Direct))?
+    let mut file = manifest.disk_io(host.open(d, path, Durable))?
     // Unbounded: waits until the lock is free.
     while !manifest.disk_io(host.try_lock(mut file))? forever {
         std.clock.sleep_ns(c, poll_ns)
     }
-    list.copy_from_slice(mut creation, 0, journal)
-    match host.write_at(mut file, 0, creation) {
+    match host.write_at(mut file, 0, journal) {
         Ok(()) => (),
         Error(e) => return Error(Io(e.error)),
     }
@@ -740,5 +576,5 @@ pub fn disk_new_segment(
         Error(e) => return Error(Io(e.error)),
     }
     manifest.disk_io(host.sync_dir(d))?
-    Ok((take file, take end_file, take journal))
+    Ok((take file, take end_file))
 }
