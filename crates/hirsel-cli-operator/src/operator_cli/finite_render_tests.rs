@@ -191,3 +191,76 @@ fn a_missing_grant_names_the_manifest_edit_then_the_rerun() {
         "{human}"
     );
 }
+
+#[test]
+fn tape_verify_cli_emits_human_and_validated_json_envelopes() {
+    let valid_bytes = crate::tape_cli::minimal_valid_tape_for_test();
+
+    let dir = tempfile::tempdir().unwrap();
+    let ok_path = dir.path().join("ok.tape");
+    std::fs::write(&ok_path, &valid_bytes).unwrap();
+    let mut damaged_bytes = valid_bytes;
+    *damaged_bytes.last_mut().unwrap() ^= 0xff;
+    let bad_path = dir.path().join("bad.tape");
+    std::fs::write(&bad_path, &damaged_bytes).unwrap();
+    let missing_path = dir.path().join("missing.tape");
+
+    let run = |args: &[&str]| -> (i32, String, String) {
+        let cli::Action::Invoke(cli::Invocation::Tape(req)) =
+            cli::parse(args.iter().map(|s| (*s).to_owned())).unwrap()
+        else {
+            panic!("expected tape invocation for {args:?}");
+        };
+        let (res, cap) = hirsel_guard::output::capture(|| tape_export(req));
+        (
+            res.unwrap(),
+            String::from_utf8(cap.out).unwrap(),
+            String::from_utf8(cap.err).unwrap(),
+        )
+    };
+
+    // 1. Consistent tape: human + JSON.
+    let (code, out, err) = run(&["tape", "verify", ok_path.to_str().unwrap()]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert_eq!(
+        out.trim(),
+        "verify: consistent (sealed: 1, opaque: 0, pruned: 0, blobs: 0)"
+    );
+    assert!(err.is_empty(), "{err}");
+
+    let (code, out, err) = run(&["tape", "verify", ok_path.to_str().unwrap(), "--json"]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    let env: serde_json::Value = serde_json::from_str(&out).unwrap();
+    hirsel_envelope::schema::validate_envelope(&env).unwrap();
+    assert_eq!(env["command"], "tape verify");
+    assert_eq!(env["outcome"]["kind"], "Consistent");
+    assert_eq!(env["result"]["consistent"], true);
+    assert_eq!(env["result"]["sealed"], 1);
+    assert_eq!(env["result"]["violations"], json!([]));
+
+    // 2. Damaged tape: exit 1 + minimal witness in human & structured JSON.
+    let (code, out, err) = run(&["tape", "verify", bad_path.to_str().unwrap()]);
+    assert_eq!(code, 1, "{out}\n{err}");
+    assert!(out.is_empty(), "{out}");
+    assert_eq!(err.trim(), "verify: DamagedBlock at block 1");
+
+    let (code, out, err) = run(&["tape", "verify", bad_path.to_str().unwrap(), "--json"]);
+    assert_eq!(code, 1, "{out}\n{err}");
+    let env: serde_json::Value = serde_json::from_str(&out).unwrap();
+    hirsel_envelope::schema::validate_envelope(&env).unwrap();
+    assert_eq!(env["exit"], 1);
+    assert_eq!(env["result"]["consistent"], false);
+    assert_eq!(env["result"]["violations"][0]["kind"], "DamagedBlock");
+    assert_eq!(env["result"]["violations"][0]["block"], 1);
+
+    // 3. Missing tape: exit 2 refusal in human & JSON.
+    let (code, out, err) = run(&["tape", "verify", missing_path.to_str().unwrap()]);
+    assert_eq!(code, 2, "{out}\n{err}");
+    assert!(err.starts_with("verify: refused: "), "{err}");
+
+    let (code, out, err) = run(&["tape", "verify", missing_path.to_str().unwrap(), "--json"]);
+    assert_eq!(code, 2, "{out}\n{err}");
+    let env: serde_json::Value = serde_json::from_str(&out).unwrap();
+    hirsel_envelope::schema::validate_envelope(&env).unwrap();
+    assert_eq!(env["exit"], 2);
+}

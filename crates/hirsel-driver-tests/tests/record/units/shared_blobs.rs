@@ -218,6 +218,39 @@ fn p6_s1_foreign_shared_nested_stride_parallel_and_across() {
             backend,
             "p6s1-ok",
         );
+        // Offline `hirsel tape verify` (human + `--json`) passes on real multi-unit
+        // `Shared[Bytes]` + nested-owner + `CONN_SEND` + survivor tape.
+        let (v_code, v_out, v_err) = crate::command::request(
+            &["tape".into(), "verify".into(), path.display().to_string()],
+            dir.path(),
+        );
+        assert_eq!(
+            v_code,
+            Some(0),
+            "{backend:?} tape verify human:\n{v_out}\n{v_err}"
+        );
+        assert!(
+            v_out.contains("verify: consistent (sealed: 7, opaque: 0, pruned: 0, blobs:"),
+            "{backend:?} unexpected verify output: {v_out}"
+        );
+        let (vj_code, vj_out, vj_err) = crate::command::request(
+            &[
+                "tape".into(),
+                "verify".into(),
+                path.display().to_string(),
+                "--json".into(),
+            ],
+            dir.path(),
+        );
+        assert_eq!(
+            vj_code,
+            Some(0),
+            "{backend:?} tape verify json:\n{vj_out}\n{vj_err}"
+        );
+        let vj_env: serde_json::Value = serde_json::from_str(&vj_out).unwrap();
+        assert_eq!(vj_env["result"]["consistent"], true, "{vj_env}");
+        assert_eq!(vj_env["result"]["sealed"], 7, "{vj_env}");
+
         let program = dir.path().join(format!("p6s1-foreign-{backend:?}"));
         for only in [
             None,

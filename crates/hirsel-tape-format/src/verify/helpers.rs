@@ -143,6 +143,7 @@ pub(super) fn extract_shortest_cycle(
     indegree: &[usize],
 ) -> Vec<CausalEdge> {
     let in_cycle: Vec<bool> = indegree.iter().map(|&d| d > 0).collect();
+    let mut best: Option<Vec<CausalEdge>> = None;
     for start in 0..nodes.len() {
         if !in_cycle[start] {
             continue;
@@ -174,7 +175,13 @@ pub(super) fn extract_shortest_cycle(
                     }
                 }
                 edges.reverse();
-                return edges;
+                if best.as_ref().is_none_or(|b| edges.len() < b.len()) {
+                    if edges.len() <= 2 {
+                        return edges;
+                    }
+                    best = Some(edges);
+                }
+                break;
             }
             for &(v, kind) in &adj[u] {
                 if in_cycle[v] && parent[v].is_none() {
@@ -184,7 +191,15 @@ pub(super) fn extract_shortest_cycle(
             }
         }
     }
-    Vec::new()
+    best.unwrap_or_default()
+}
+
+pub(super) fn literal_spawn_descriptor(args: &crate::Args) -> Option<&[u8]> {
+    let crate::Args::Literal(bytes) = args else {
+        return None;
+    };
+    let mut c = crate::Cursor::new(bytes);
+    c.bytes().ok()
 }
 
 pub(super) fn unit_spawn_args(entry: &Entry) -> Vec<u8> {

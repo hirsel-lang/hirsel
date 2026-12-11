@@ -1400,6 +1400,67 @@ per truncated stream, ordered by spawn-index path, compared numerically. Its rep
 they are stored in full and the recording stays credential-bearing. A `Secret` that moves
 between units moves as its designation, never as bytes.
 
+### Offline verification
+
+`hirsel tape verify TAPE [--json]` checks a recording's structural integrity and cross-unit
+history consistency offline via `hirsel_tape_format::verify`, without executing guest code,
+requiring a compiler or binary, or printing payload bytes. It accepts both raw `.tape` files
+and sealed `.htseal` recordings (using `HIRSEL_TAPE_KEY_FILE` when sealed) and requires no
+`--include-credentials` flag because every violation witness is redacted.
+
+Checks performed in one linear index/stream pass plus graph verification (`C1`–`C7`):
+
+- **C1 (Block & index integrity):** Every block header, sequence number, and `xxh3` check
+  passes; stream `0` is present; no parent cycles or orphan streams with missing parents; no
+  `TRUNCATED` or unended recorded streams or truncated `BLOB_STREAM`. `OPAQUE` and `PRUNED`
+  blocks are valid single-block stream tombstones.
+- **C2 (`BLOB_STREAM` integrity & acyclicity):** Every blob hashes to its 32-byte `SHA-256`
+  digest, every `BlobKind::SharedPayload` decodes cleanly, every digest referenced by an
+  `Entry`, `Arrival::Item`, `Settlement::Closed`, `Arrival::HelperEnd`, `Frame::HelperEnd`,
+  `POST_PUBLISH`, `Arrival::PostedRead`, or nested `SharedPayload` exists in `BLOB_STREAM`
+  (even when the blob's home unit is `Opaque` or `Pruned`), and the nested blob graph is
+  acyclic.
+- **C3 (`UNIT_SPAWN` ↔ `Entry` ↔ `HelperEnd` parity):** Every recorded `UNIT_SPAWN` matches a
+  child stream with matching `(parent, spawn_index)` (and every child of a `Recorded` parent
+  has a matching `UNIT_SPAWN`). For `Recorded` children, `Args::of(entry_spawn_args)` matches
+  `UNIT_SPAWN.args`, and matched `Arrival::HelperEnd` takes agree with the child's
+  `Frame::HelperEnd` on outcome kind, residual steps, and canonical outcome body. For `Opaque`
+  children, `(parent, spawn_index)` (and literal descriptor when present) are checked while
+  `HelperEnd` outcomes are unconstrained; `Pruned` children check `(parent, spawn_index)` only.
+  Children spawned by an `Opaque` or `Pruned` parent are admitted without a parent `UNIT_SPAWN`.
+- **C4 (Per-sender FIFO `CONN_SEND` ↔ `Arrival::Item`):** For every `Arrival::Item` in a
+  recorded stream whose `sender_stream` is `Recorded`, `send_seq` advances strictly
+  `0, 1, 2, ...` per `(sender_stream, receiver, conn_ordinal)`, matches an accepted
+  `CONN_SEND` / `CONN_TRY_SEND` (`OP` with outcome `0` or `ISSUE` settled with
+  `Settlement::Accepted`), and matches the canonical payload digest (`Args::of`). Items from
+  `Opaque` or `Pruned` senders are unconstrained external peers (blob digests still verified by
+  C2); items naming an absent stream ID fail with `UnmatchedTake`.
+- **C5 (Release uniqueness & survivor adoption):** Across `LastRelease`, `SharedRelease`, and
+  `PostedRelease` (`SurvivorKind::Posted` = tag 8), each `(kind, home_stream, home_ordinal)`
+  releases at most once across the entire tape, and any release by a unit other than
+  `home_stream` must follow an earlier `Arrival::HelperEnd` survivor adoption in that unit.
+- **C6 (Cross-unit causal acyclicity):** Intra-stream program order plus `spawn`, `helper_end`,
+  `conn_send`, and `posted_read` edges across recorded streams must form a DAG (verified by
+  Kahn's topological sort, emitting a shortest-cycle witness on failure). Edges incident to
+  `Opaque` or `Pruned` streams are omitted.
+- **C7 (`RegisterVerifier` / `PostedRegisterVerifier`):** Every `Arrival::PostedRead` has
+  `repeat_count >= 1`, is monotonic per `(reader_stream, reader_ordinal, home_stream,
+  home_reg_ord)`, matches a recorded `POST_PUBLISH` (or initial version 1, or an
+  `Opaque`/`Pruned` publisher), has no duplicate publish versions, and satisfies
+  happens-before linearizability (`publish(v1)` happens-before `read(v2)` implies `v2 >= v1`).
+
+**Exit codes and output:**
+
+- Exit `0` (consistent): prints `verify: consistent (sealed: n, opaque: k, pruned: p, blobs: b)`
+  on stdout (or JSON envelope with `outcome.kind = "Consistent"`, `result.consistent = true`,
+  counts, and empty `violations`).
+- Exit `1` (inconsistent or damaged/truncated): prints one `verify: <witness>` line per
+  violation on stderr (or JSON envelope with `result.consistent = false` and structured
+  redacted `result.violations` entries carrying `kind`, `message`, and structural fields).
+- Exit `2` (refused): missing/unreadable file, missing tape key for `.htseal`, or
+  `UnsupportedFormat`, printing `verify: refused: <reason>` on stderr (or invalid-input JSON
+  envelope).
+
 ### Unit stream format
 
 The reader admits the current format under the [replay admission rules](#replay).
@@ -1429,17 +1490,7 @@ root's header block payload starts with the format word 36 (`u16`, `0x0024`) and
 tape id every check uses. Replay checks the word at open and refuses any other value with
 `UnsupportedFormat`.
 
-**Offline verification (`hirsel tape verify`, C1–C7).** `hirsel_tape_format::verify` checks a
-recording offline without executing guest code: C1 block/index integrity, C2 `BLOB_STREAM`
-SHA-256 verification and blob DAG acyclicity, C3 `UNIT_SPAWN` ↔ child `Entry` ↔ `HelperEnd`
-parity, C4 per-sender FIFO `CONN_SEND`/`CONN_TRY_SEND` ↔ `Arrival::Item` agreement, C5
-release uniqueness and survivor adoption across `LastRelease`, `SharedRelease`, and
-`PostedRelease` (`SurvivorKind::Posted` = tag 8), C6 causal DAG acyclicity via Kahn's
-topological sort, and C7 (`RegisterVerifier` / `PostedRegisterVerifier`) verifying that every
-`Arrival::PostedRead` matches a recorded `POST_PUBLISH` (or initial version 1, or an
-`Opaque`/`Pruned` publisher), maintains per-`(reader, reg)` version monotonicity with
-`repeat_count >= 1`, and satisfies happens-before linearizability (`publish(v1)` happens-before
-`read(v2)` implies `v2 >= v1`).
+**Offline verification (`hirsel tape verify`, C1–C7).** See [Offline verification](#offline-verification) below for the CLI contract, peer semantics, and redacted violation witnesses.
 
 **Blob stream (`BLOB_STREAM = u32::MAX`).** Large content-addressed payloads (starting with
 `Shared` payloads) are stored once inside the same tape file under the reserved stream

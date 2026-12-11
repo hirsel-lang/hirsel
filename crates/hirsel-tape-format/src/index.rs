@@ -106,6 +106,7 @@ pub struct Index {
     children: BTreeMap<(u32, u64), u32>,
     blobs: BTreeMap<[u8; 32], BlobEntry>,
     partial: bool,
+    blob_truncated: bool,
 }
 
 impl Index {
@@ -127,6 +128,7 @@ impl Index {
             children: BTreeMap::new(),
             blobs: BTreeMap::new(),
             partial: false,
+            blob_truncated: false,
         };
         index.streams.insert(
             0,
@@ -173,6 +175,7 @@ impl Index {
                 blob_next_seq += 1;
                 if flags == TRUNCATED {
                     blob_truncated = true;
+                    index.blob_truncated = true;
                     index.partial = true;
                     open_blob = None;
                     continue;
@@ -401,6 +404,11 @@ impl Index {
     /// The tape's 16-byte identifier from block 0.
     pub fn tape_id(&self) -> [u8; 16] {
         self.tape_id
+    }
+
+    /// Whether `BLOB_STREAM` ended with an explicit `TRUNCATED` block.
+    pub fn is_blob_truncated(&self) -> bool {
+        self.blob_truncated
     }
 
     /// Indexed blobs in `BLOB_STREAM`, keyed by SHA-256 digest.

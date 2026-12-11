@@ -327,7 +327,21 @@ impl fmt::Display for Violation {
                 "UnadoptedSurvivorRelease ({kind} {home_stream}, {home_ordinal}) in {unit} at frame {frame}"
             ),
             Self::CausalCycle { edges } => {
-                write!(f, "CausalCycle ({} edges)", edges.len())
+                write!(f, "CausalCycle ({} edges)", edges.len())?;
+                if !edges.is_empty() {
+                    write!(f, ": ")?;
+                    for (i, e) in edges.iter().enumerate() {
+                        if i > 0 {
+                            write!(f, ", ")?;
+                        }
+                        write!(
+                            f,
+                            "{}@{} --[{}]--> {}@{}",
+                            e.from.stream, e.from.frame, e.kind, e.to.stream, e.to.frame
+                        )?;
+                    }
+                }
+                Ok(())
             }
             Self::RegisterViolation(w) => write!(f, "RegisterViolation: {w}"),
         }

@@ -106,6 +106,13 @@ pub mod portable;
 #[path = "tape_telemetry.rs"]
 pub mod telemetry;
 
+#[path = "tape_verify.rs"]
+mod verify_cli;
+
+#[cfg(feature = "host-test-fixtures")]
+pub use verify_cli::minimal_valid_tape_for_test;
+pub use verify_cli::{VerifyCliError, verify_file, violation_json};
+
 pub(super) fn write_staged_noclobber(
     destination: &Path,
     write: impl FnOnce(&mut File) -> io::Result<()>,
@@ -128,59 +135,6 @@ pub fn inspect_to(path: &Path, destination: &Path) -> io::Result<()> {
         inspect(path, |record| write_text(&mut writer, record))?;
         writer.flush()
     })
-}
-
-/// Offline consistency verification (`hirsel tape verify TAPE [--json]`) across
-/// raw `.tape` files and sealed `.htseal` recordings (C1–C7).
-pub fn verify_file(path: &Path) -> Result<format::verify::VerifyReport, VerifyCliError> {
-    let mut magic = [0u8; 8];
-    let is_sealed = {
-        let mut f = File::open(path).map_err(VerifyCliError::Io)?;
-        f.read_exact(&mut magic).is_ok() && &magic == b"HTSEAL1\0"
-    };
-    let _scratch;
-    let plain_path = if is_sealed {
-        let dir = tempfile::tempdir().map_err(VerifyCliError::Io)?;
-        let (opened, _) = portable::open(path, dir.path()).map_err(VerifyCliError::Io)?;
-        _scratch = Some(dir);
-        opened
-    } else {
-        _scratch = None;
-        path.to_path_buf()
-    };
-    let file = File::open(&plain_path).map_err(VerifyCliError::Io)?;
-    let read_at = |offset, buf: &mut [u8]| loop {
-        match file.read_at(buf, offset) {
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            result => break result,
-        }
-    };
-    format::verify::verify(read_at).map_err(|err| match err {
-        format::verify::VerifyError::Source(e) => VerifyCliError::Io(e),
-        format::verify::VerifyError::UnsupportedFormat(v) => VerifyCliError::UnsupportedFormat(v),
-    })
-}
-
-/// Error opening or refusing a tape before consistency verification can run.
-#[derive(Debug)]
-pub enum VerifyCliError {
-    Io(io::Error),
-    UnsupportedFormat(u16),
-}
-
-impl std::fmt::Display for VerifyCliError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Io(e) => write!(f, "{e}"),
-            Self::UnsupportedFormat(v) => {
-                write!(
-                    f,
-                    "unsupported tape format {v} (expected {})",
-                    format::FORMAT
-                )
-            }
-        }
-    }
 }
 
 fn inspect(path: &Path, mut emit: impl FnMut(Record<'_>) -> io::Result<()>) -> io::Result<()> {
@@ -713,5 +667,41 @@ mod tests {
         std::fs::write(&corrupt, &bad_bytes).unwrap();
         let bad_report = verify_file(&corrupt).unwrap();
         assert!(!bad_report.is_consistent());
+        assert!(matches!(
+            bad_report.violations.as_slice(),
+            [format::verify::Violation::DamagedBlock { block: 1 }]
+        ));
+
+        // Sealed `.htseal` tape verifies cleanly without `--include-credentials`.
+        let _lock = TAPE_KEY_ENV.lock().unwrap();
+        let key_path = root.path().join("tape.key");
+        std::fs::write(&key_path, [0x6bu8; 32]).unwrap();
+        let _env = KeyEnvGuard::set(&key_path);
+
+        let sealed_ok = root.path().join("valid.htseal");
+        portable::seal(minimal_tape_bytes().as_slice(), &sealed_ok, None).unwrap();
+        let sealed_report = verify_file(&sealed_ok).unwrap();
+        assert!(
+            sealed_report.is_consistent(),
+            "{:?}",
+            sealed_report.violations
+        );
+        assert_eq!(sealed_report.sealed, 1);
+
+        // Unsupported format returns VerifyCliError::UnsupportedFormat.
+        let mut old_fmt = minimal_tape_bytes();
+        // Overwrite format u16 (bytes 20..22 inside block 0 payload) and re-seal block 0 xxh3.
+        let old_ver = format::FORMAT - 1;
+        old_fmt[format::BLOCK_HEAD..format::BLOCK_HEAD + 2].copy_from_slice(&old_ver.to_le_bytes());
+        let len0 = u32::from_le_bytes(old_fmt[16..20].try_into().unwrap()) as usize;
+        let check0 = format::BLOCK_HEAD + len0;
+        let digest0 = format::xxh3(&[&[0x11u8; 16], &old_fmt[..check0]]);
+        old_fmt[check0..check0 + format::BLOCK_CHECK].copy_from_slice(&digest0.to_le_bytes());
+        let old_path = root.path().join("old.tape");
+        std::fs::write(&old_path, &old_fmt).unwrap();
+        assert!(matches!(
+            verify_file(&old_path),
+            Err(VerifyCliError::UnsupportedFormat(v)) if v == old_ver
+        ));
     }
 }

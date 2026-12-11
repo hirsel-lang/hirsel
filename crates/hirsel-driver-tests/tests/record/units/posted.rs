@@ -268,6 +268,34 @@ fn p2_s4_posted_law5_fanout_workers_single_unit_coalesce_verify_and_tamper() {
             report.blobs, 100,
             "{backend:?}: BLOB_STREAM stores each of v1..v100 once"
         );
+        // 1b. CLI `hirsel tape verify` (human + `--json`) agrees on the real recorded Posted tape.
+        let (vc, vo, ve) = crate::command::request(
+            &[
+                "tape".into(),
+                "verify".into(),
+                tape_path.display().to_string(),
+            ],
+            dir.path(),
+        );
+        assert_eq!(vc, Some(0), "{backend:?} cli verify:\n{vo}\n{ve}");
+        assert_eq!(
+            vo.trim(),
+            "verify: consistent (sealed: 5, opaque: 0, pruned: 0, blobs: 100)"
+        );
+        let (vjc, vjo, vje) = crate::command::request(
+            &[
+                "tape".into(),
+                "verify".into(),
+                tape_path.display().to_string(),
+                "--json".into(),
+            ],
+            dir.path(),
+        );
+        assert_eq!(vjc, Some(0), "{backend:?} cli verify json:\n{vjo}\n{vje}");
+        let vj: serde_json::Value = serde_json::from_str(&vjo).unwrap();
+        assert_eq!(vj["result"]["consistent"], true, "{vj}");
+        assert_eq!(vj["result"]["sealed"], 5, "{vj}");
+        assert_eq!(vj["result"]["blobs"], 100, "{vj}");
 
         // 2. Verify inline `repeat_count` coalescing on `Arrival::PostedRead`.
         let (mut index, hdr) = Index::open(read_at).unwrap();
@@ -360,6 +388,39 @@ fn p2_s4_posted_law5_fanout_workers_single_unit_coalesce_verify_and_tamper() {
             )),
             "{backend:?}: expected BlobDigestMismatch, got {:?}",
             bad_rep.violations
+        );
+        let (tvc, _tvo, tve) = crate::command::request(
+            &[
+                "tape".into(),
+                "verify".into(),
+                tampered_path.display().to_string(),
+            ],
+            dir.path(),
+        );
+        assert_eq!(tvc, Some(1), "{backend:?} tampered cli verify:\n{tve}");
+        assert!(
+            tve.contains("verify: BlobDigestMismatch"),
+            "{backend:?} tampered cli verify stderr:\n{tve}"
+        );
+        let (tvjc, tvjo, tvje) = crate::command::request(
+            &[
+                "tape".into(),
+                "verify".into(),
+                tampered_path.display().to_string(),
+                "--json".into(),
+            ],
+            dir.path(),
+        );
+        assert_eq!(
+            tvjc,
+            Some(1),
+            "{backend:?} tampered cli verify json:\n{tvjo}\n{tvje}"
+        );
+        let tvj: serde_json::Value = serde_json::from_str(&tvjo).unwrap();
+        assert_eq!(tvj["result"]["consistent"], false, "{tvj}");
+        assert_eq!(
+            tvj["result"]["violations"][0]["kind"], "BlobDigestMismatch",
+            "{tvj}"
         );
 
         let (code, _out, err) = u4_replay(&prog_w1, &tampered_path, Some("root.1"));

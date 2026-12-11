@@ -208,7 +208,6 @@ pub fn tape_export(req: Request<cli::TapeOption>) -> i32 {
 
 fn tape_verify(req: Request<cli::TapeOption>) -> i32 {
     use cli::TapeOption as O;
-    use std::io::Write;
     let json = req.options.contains(&O::Json);
     let mut env = Envelope::read(req.command.name);
     let Some(source) = req.positional else {
@@ -229,8 +228,7 @@ fn tape_verify(req: Request<cli::TapeOption>) -> i32 {
                 env.set_outcome("Consistent", Effect::None);
                 env.render(true)
             } else {
-                let _ = writeln!(
-                    hirsel_guard::output::stdout().lock(),
+                hirsel_cli_output::println!(
                     "verify: consistent (sealed: {}, opaque: {}, pruned: {}, blobs: {})",
                     report.sealed,
                     report.opaque,
@@ -241,15 +239,19 @@ fn tape_verify(req: Request<cli::TapeOption>) -> i32 {
             }
         }
         Ok(report) => {
-            let rendered: Vec<String> = report.violations.iter().map(ToString::to_string).collect();
             if json {
+                let witnesses: Vec<serde_json::Value> = report
+                    .violations
+                    .iter()
+                    .map(crate::tape_cli::violation_json)
+                    .collect();
                 env.set_result(json!({
                     "consistent": false,
                     "sealed": report.sealed,
                     "opaque": report.opaque,
                     "pruned": report.pruned,
                     "blobs": report.blobs,
-                    "violations": rendered,
+                    "violations": witnesses,
                 }));
                 env.fail(Failure::negative(
                     RefusalCode::Failed,
@@ -257,9 +259,8 @@ fn tape_verify(req: Request<cli::TapeOption>) -> i32 {
                 ));
                 env.render(true)
             } else {
-                let mut err = hirsel_guard::output::stderr().lock();
-                for line in rendered {
-                    let _ = writeln!(err, "verify: {line}");
+                for v in &report.violations {
+                    hirsel_cli_output::eprintln!("verify: {v}");
                 }
                 1
             }
@@ -269,10 +270,7 @@ fn tape_verify(req: Request<cli::TapeOption>) -> i32 {
                 env.fail(Failure::authority(Class::Invalid, error.to_string()));
                 env.render(true)
             } else {
-                let _ = writeln!(
-                    hirsel_guard::output::stderr().lock(),
-                    "verify: refused: {error}"
-                );
+                hirsel_cli_output::eprintln!("verify: refused: {error}");
                 2
             }
         }

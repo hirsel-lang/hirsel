@@ -28,7 +28,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use self::helpers::{
     canonical_helper_ending_outcome_bytes, canonical_helper_outcome_bytes, check_release,
-    extract_shortest_cycle, find_blob_cycle, read_blob_raw, unit_spawn_args,
+    extract_shortest_cycle, find_blob_cycle, literal_spawn_descriptor, read_blob_raw,
+    unit_spawn_args,
 };
 use crate::blobs::{BlobEntry, BlobKind, SharedPayload, blob_digest};
 use crate::{
@@ -155,6 +156,13 @@ pub fn verify_with<E>(
     }
 
     let tape_id = index.tape_id();
+    if index.is_blob_truncated() {
+        violations.push(Violation::TruncatedStream {
+            unit: String::from("BLOB_STREAM"),
+            stream: BLOB_STREAM,
+            frame: 0,
+        });
+    }
     let blob_entries: BTreeMap<[u8; 32], BlobEntry> = index.blobs().clone();
     let blobs_count = blob_entries.len();
 
@@ -544,6 +552,17 @@ pub fn verify_with<E>(
             .unwrap_or_else(|| format!("stream.{s}"))
     };
 
+    // C1: Reject orphan helper streams whose parent stream is missing from the index.
+    for (&child_id, &(parent_id, _)) in &stream_parents {
+        if !stream_states.contains_key(&parent_id) {
+            violations.push(Violation::CorruptStream {
+                unit: name_of(child_id),
+                stream: child_id,
+                frame: 0,
+            });
+        }
+    }
+
     // C6 causal edges collected across C3, C4, C7.
     let mut causal_edges: Vec<CausalEdge> = Vec::new();
 
@@ -569,10 +588,35 @@ pub fn verify_with<E>(
                 });
                 continue;
             }
-            if matches!(state, StreamState::Recorded { .. }) {
-                if let Some(entry) = entries_by_stream.get(&sp.child_stream) {
-                    let expected = Args::of(&unit_spawn_args(entry));
-                    if expected != sp.args {
+            match state {
+                StreamState::Recorded { .. } => {
+                    if let Some(entry) = entries_by_stream.get(&sp.child_stream) {
+                        let expected = Args::of(&unit_spawn_args(entry));
+                        if expected != sp.args {
+                            violations.push(Violation::SpawnEntryMismatch {
+                                parent: parent_name.clone(),
+                                spawn_frame: sp.frame,
+                                child: name_of(sp.child_stream),
+                                child_stream: sp.child_stream,
+                            });
+                        }
+                    }
+                    causal_edges.push(CausalEdge {
+                        from: FramePos {
+                            stream: parent_id,
+                            frame: sp.frame,
+                        },
+                        to: FramePos {
+                            stream: sp.child_stream,
+                            frame: 0,
+                        },
+                        kind: "spawn",
+                    });
+                }
+                StreamState::Opaque { descriptor, .. } => {
+                    if let Some(expected_desc) = literal_spawn_descriptor(&sp.args)
+                        && expected_desc != descriptor.as_slice()
+                    {
                         violations.push(Violation::SpawnEntryMismatch {
                             parent: parent_name.clone(),
                             spawn_frame: sp.frame,
@@ -581,30 +625,92 @@ pub fn verify_with<E>(
                         });
                     }
                 }
-                causal_edges.push(CausalEdge {
-                    from: FramePos {
-                        stream: parent_id,
-                        frame: sp.frame,
-                    },
-                    to: FramePos {
-                        stream: sp.child_stream,
-                        frame: 0,
-                    },
-                    kind: "spawn",
+                StreamState::Pruned { .. } => {}
+            }
+        }
+    }
+
+    // C3 (reverse): Every child of a Recorded parent must correspond to a recorded UNIT_SPAWN.
+    for (&child_id, &(parent_id, spawn_idx)) in &stream_parents {
+        if !matches!(
+            stream_states.get(&parent_id),
+            Some(StreamState::Recorded { .. })
+        ) {
+            continue;
+        }
+        let matched = spawns_by_parent.get(&parent_id).is_some_and(|spawns| {
+            spawns
+                .iter()
+                .any(|sp| sp.spawn_index == spawn_idx && sp.child_stream == child_id)
+        });
+        if !matched {
+            violations.push(Violation::SpawnEntryMismatch {
+                parent: name_of(parent_id),
+                spawn_frame: 0,
+                child: name_of(child_id),
+                child_stream: child_id,
+            });
+        }
+    }
+
+    // C3 (HelperEnd): Match HelperEnd takes to spawned children by strictly increasing helper_ord.
+    let helper_end_parents: BTreeSet<u32> = spawns_by_parent
+        .keys()
+        .chain(helper_end_takes.keys())
+        .copied()
+        .collect();
+    for parent_id in helper_end_parents {
+        let Some(takes) = helper_end_takes.get(&parent_id) else {
+            continue;
+        };
+        let parent_name = name_of(parent_id);
+        let spawns = spawns_by_parent
+            .get(&parent_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let mut seen_ords = BTreeSet::new();
+        let mut has_dup = false;
+        for take in takes {
+            if !seen_ords.insert(take.helper_ord) {
+                has_dup = true;
+                violations.push(Violation::HelperEndMismatch {
+                    parent: parent_name.clone(),
+                    take_frame: take.frame,
+                    child: format!("helper#{}", take.helper_ord),
+                    child_end_frame: 0,
+                    field: "duplicate_take",
                 });
             }
         }
-        // Match HelperEnd takes to spawned children by strictly increasing helper_ord.
-        if let Some(takes) = helper_end_takes.get(&parent_id)
-            && takes.len() == spawns.len()
-        {
+        if takes.len() > spawns.len() {
+            let extra = takes.last().expect("non-empty takes");
+            violations.push(Violation::HelperEndMismatch {
+                parent: parent_name.clone(),
+                take_frame: extra.frame,
+                child: format!("helper#{}", extra.helper_ord),
+                child_end_frame: 0,
+                field: "extra_take",
+            });
+            continue;
+        }
+        if !has_dup && takes.len() == spawns.len() && !spawns.is_empty() {
             let mut sorted: Vec<&HelperEndTakeRec> = takes.iter().collect();
             sorted.sort_by_key(|t| t.helper_ord);
             for (sp, take) in spawns.iter().zip(sorted.into_iter()) {
-                let Some(StreamState::Recorded { .. }) = stream_states.get(&sp.child_stream) else {
+                let Some(StreamState::Recorded { ended, .. }) = stream_states.get(&sp.child_stream)
+                else {
                     continue;
                 };
                 let Some((end_frame, ending)) = child_ends.get(&sp.child_stream) else {
+                    if *ended {
+                        violations.push(Violation::HelperEndMismatch {
+                            parent: parent_name.clone(),
+                            take_frame: take.frame,
+                            child: name_of(sp.child_stream),
+                            child_end_frame: 0,
+                            field: "missing_child_end",
+                        });
+                    }
                     continue;
                 };
                 if take.kind != ending.kind() {
@@ -650,11 +756,19 @@ pub fn verify_with<E>(
     // C4: Send-Matches-Take & Per-Sender FIFO.
     let mut next_expected_seq: BTreeMap<(u32, u32, u64), u64> = BTreeMap::new();
     for item in &item_takes {
-        if !matches!(
-            stream_states.get(&item.sender_stream),
-            Some(StreamState::Recorded { .. })
-        ) {
-            continue;
+        match stream_states.get(&item.sender_stream) {
+            Some(StreamState::Opaque { .. } | StreamState::Pruned { .. }) => continue,
+            None => {
+                violations.push(Violation::UnmatchedTake {
+                    receiver: name_of(item.receiver),
+                    take_frame: item.frame,
+                    conn: item.conn_ord,
+                    sender: name_of(item.sender_stream),
+                    send_seq: item.send_seq,
+                });
+                continue;
+            }
+            Some(StreamState::Recorded { .. }) => {}
         }
         let fifo_key = (item.sender_stream, item.receiver, item.conn_ord);
         let expected = next_expected_seq.entry(fifo_key).or_insert(0);

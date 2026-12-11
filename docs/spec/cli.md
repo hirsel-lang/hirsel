@@ -1814,6 +1814,7 @@ every root is already at its target, the command exits 0 with `AlreadyAt`.
 | `hirsel tape export TAPE --out FILE [--state DIR]` | Creates a [sealed tape](../recording.md#credentials). |
 | `hirsel tape inspect TAPE --include-credentials --out FILE` | Writes credential-bearing frame details to a private file. |
 | `hirsel tape replay FILE [--candidate DIR\|IMAGE] [--entry NAME] [--json]` | Returns the [desk replay verdict](../recording.md#desk-replay). A run left idle before an undeliverable frame ends `Different` with kind `Idle` at that frame ([replay verdicts](../recording.md#replay-verdicts)). |
+| `hirsel tape verify TAPE [--json]` | Verifies block, `BLOB_STREAM` SHA-256, and cross-unit history consistency (`C1`–`C7`) offline on raw or sealed (`.htseal`) recordings without executing guest code or printing payload bytes ([offline verification](../recording.md#offline-verification)). Exits `0` if consistent, `1` on consistency/integrity violations with minimal redacted witnesses, and `2` on refusal (missing file or unsupported format). |
 
 ## Debug commands
 

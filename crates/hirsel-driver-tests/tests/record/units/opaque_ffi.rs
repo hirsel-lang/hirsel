@@ -334,6 +334,109 @@ pub fn main(tasks: Tasks, f: Foreign[NativeI], out: Stdout) -> Result[(), Exit] 
         "inspect output missing OPAQUE line:\n{inspect_text}"
     );
 
+    // 2b. `hirsel tape verify` (human + `--json`) passes on real recorded multi-unit + opaque tape,
+    //     and fails with exact `BlobDigestMismatch` witness on a blob-tampered copy.
+    let (v_code, v_out, v_err) = request(
+        &["tape".into(), "verify".into(), tape.display().to_string()],
+        &pkg,
+    );
+    assert_eq!(
+        v_code,
+        Some(0),
+        "tape verify human failed:\n{v_out}\n{v_err}"
+    );
+    assert_eq!(
+        v_out.trim(),
+        "verify: consistent (sealed: 2, opaque: 1, pruned: 0, blobs: 1)"
+    );
+    assert!(v_err.is_empty(), "{v_err}");
+
+    let (vj_code, vj_out, vj_err) = request(
+        &[
+            "tape".into(),
+            "verify".into(),
+            tape.display().to_string(),
+            "--json".into(),
+        ],
+        &pkg,
+    );
+    assert_eq!(
+        vj_code,
+        Some(0),
+        "tape verify json failed:\n{vj_out}\n{vj_err}"
+    );
+    let vj_env: serde_json::Value = serde_json::from_str(&vj_out).unwrap();
+    assert_eq!(vj_env["outcome"]["kind"], "Consistent", "{vj_env}");
+    assert_eq!(vj_env["result"]["consistent"], true, "{vj_env}");
+    assert_eq!(vj_env["result"]["sealed"], 2, "{vj_env}");
+    assert_eq!(vj_env["result"]["opaque"], 1, "{vj_env}");
+    assert_eq!(vj_env["result"]["pruned"], 0, "{vj_env}");
+    assert_eq!(vj_env["result"]["blobs"], 1, "{vj_env}");
+
+    // Tamper 1 byte inside the opaque worker's blob body (re-sealing block xxh3).
+    let (&blob_digest, blob_meta) = index.blobs().iter().next().unwrap();
+    let (_, hdr) = Index::open(read_at).unwrap();
+    let slice = blob_meta.chunks[0];
+    let mut tampered = std::fs::read(&tape).unwrap();
+    let blk_off = slice.block_offset as usize;
+    let payload_len =
+        u32::from_le_bytes(tampered[blk_off + 16..blk_off + 20].try_into().unwrap()) as usize;
+    let byte_idx = blk_off
+        + hirsel_tape_format::BLOCK_HEAD
+        + slice.payload_offset as usize
+        + slice.len as usize
+        - 1;
+    tampered[byte_idx] ^= 0x01;
+    let check_off = blk_off + hirsel_tape_format::BLOCK_HEAD + payload_len;
+    let new_check = hirsel_tape_format::xxh3(&[&hdr.tape_id, &tampered[blk_off..check_off]]);
+    tampered[check_off..check_off + hirsel_tape_format::BLOCK_CHECK]
+        .copy_from_slice(&new_check.to_le_bytes());
+    let tampered_tape = dir.path().join("run-tampered.tape");
+    std::fs::write(&tampered_tape, &tampered).unwrap();
+
+    let expected_hex = format!("sha256:{}", hirsel_core_ids::hex::encode(&blob_digest));
+    let (tv_code, tv_out, tv_err) = request(
+        &[
+            "tape".into(),
+            "verify".into(),
+            tampered_tape.display().to_string(),
+        ],
+        &pkg,
+    );
+    assert_eq!(
+        tv_code,
+        Some(1),
+        "tampered verify human:\n{tv_out}\n{tv_err}"
+    );
+    assert!(
+        tv_err.contains("verify: BlobDigestMismatch") && tv_err.contains(&expected_hex),
+        "expected BlobDigestMismatch witness in stderr:\n{tv_err}"
+    );
+    let (tvj_code, tvj_out, tvj_err) = request(
+        &[
+            "tape".into(),
+            "verify".into(),
+            tampered_tape.display().to_string(),
+            "--json".into(),
+        ],
+        &pkg,
+    );
+    assert_eq!(
+        tvj_code,
+        Some(1),
+        "tampered verify json:\n{tvj_out}\n{tvj_err}"
+    );
+    let tvj_env: serde_json::Value = serde_json::from_str(&tvj_out).unwrap();
+    assert_eq!(tvj_env["result"]["consistent"], false, "{tvj_env}");
+    assert_eq!(
+        tvj_env["result"]["violations"][0]["kind"], "BlobDigestMismatch",
+        "{tvj_env}"
+    );
+    assert_eq!(
+        tvj_env["result"]["violations"][0]["digest"], expected_hex,
+        "{tvj_env}"
+    );
+
     // 3. Full replay via `hirsel tape replay --json`: partial verdict, zero native calls!
     let (code, stdout, stderr) = cli_run(
         &pkg,

@@ -501,3 +501,6 @@ fn verify_catches_non_monotonic_unmatched_stale_hb_causal_cycle_and_blob_tamper(
         rep.violations
     );
 }
+
+#[path = "history_tests.rs"]
+mod history_tests;
