@@ -6,7 +6,14 @@ durable write. `sim.fs` is the only intended caller; tests read `SECTOR`.
 File versions share a sparse tree of 4 KiB pages. A write copies the
 pages it touches and their paths to the root. Unwritten ranges read as
 zeros. Each version tracks the intended and presented lengths, and only
-pages with write damage store separate presented bytes.
+pages with write damage store separate presented bytes. A scripted
+writeback failure leaves the live tree readable and keeps a separate
+recoverable root that excludes the failed write. Later writes update
+both trees. Sync and crash use the recoverable tree for persistence.
+
+A completed durable write projects its range into each earlier crash
+image, including the durable base. The cut still chooses whether to keep
+earlier buffered changes outside the range.
 
 `tear` decides what a power cut keeps of one `Pending` write. Its
 candidates are the write's `SECTOR`-byte sectors that differ from the bytes

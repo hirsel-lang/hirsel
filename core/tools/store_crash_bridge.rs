@@ -474,15 +474,15 @@ impl Bridge {
                     let mut bytes = self.fs.read_inode(inode).unwrap_or(&[]).to_vec();
                     bytes.resize(bytes.len().max(cursor + written), 0);
                     bytes[cursor..cursor + written].copy_from_slice(&data[..written]);
-                    self.apply_open_file(inode, &name, Some(&bytes))
+                    self.apply_open_file(inode, &name, &bytes)
                 };
                 if !applied {
                     return Self::error(5);
                 }
                 if durable(mode) && !short {
                     if name.starts_with("j-") {
-                        // An O_DSYNC journal write is its write and its sync.
-                        let synced = self.sync_file(handle);
+                        // Count the persistence of this range as a separate cut.
+                        let synced = self.sync_file(handle, Some(cursor..cursor + written));
                         if synced.error.tag != 0 {
                             return synced;
                         }
@@ -491,7 +491,7 @@ impl Bridge {
                     } else {
                         // A successful O_DSYNC write persists its bytes at completion.
                         self.count_sync(&name);
-                        self.fs.sync_inode(inode);
+                        self.fs.sync_range(inode, cursor..cursor + written);
                     }
                 }
                 if op == 2 {
@@ -552,15 +552,15 @@ impl Bridge {
                 let mut bytes = self.fs.read_inode(inode).unwrap().to_vec();
                 bytes.resize(bytes.len().max(at + count), 0);
                 bytes[at..at + count].fill(0);
-                if !self.apply(Op::Write(&name, &bytes)) {
+                if !self.apply_open_file(inode, &name, &bytes) {
                     return Self::error(5);
                 }
                 if mode == DIRECT && is_segment(&name) {
-                    return self.sync_file(handle);
+                    return self.sync_file(handle, Some(at..at + count));
                 }
                 if durable(mode) {
                     self.count_sync(&name);
-                    self.fs.sync_inode(inode);
+                    self.fs.sync_range(inode, at..at + count);
                 }
                 Outcome::default()
             }
@@ -619,7 +619,7 @@ impl Bridge {
                     Self::error(5)
                 }
             }
-            16 => self.sync_file(handle),
+            16 => self.sync_file(handle, None),
             17 => {
                 self.reader_syncs[1] += 1;
                 if self.checkpoint_reopen

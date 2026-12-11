@@ -45,6 +45,8 @@ pub type Version: send {
     sequence: u64,
     modified: i64,
     image: Image,
+    recoverable: Option[Image],
+    truncated: bool,
     names: Map[Bytes, u64]
 }
 
@@ -53,6 +55,8 @@ pub fn empty() -> Version noalloc {
         sequence: 0,
         modified: 0,
         image: Image(root: None, height: 0, size: 0, disk_size: 0),
+        recoverable: None,
+        truncated: false,
         names: map.new(),
     )
 }
@@ -62,13 +66,22 @@ pub fn revised(v: Version, seq: u64, modified: i64) -> Version {
     Version(
         sequence: seq,
         modified: modified,
-        image: Image(
-            root: share_root(v.image.root),
-            height: v.image.height,
-            size: v.image.size,
-            disk_size: v.image.disk_size,
-        ),
+        image: share_image(v.image),
+        recoverable: match v.recoverable {
+            Some(image) => Some(share_image(image)),
+            None => None,
+        },
+        truncated: false,
         names: clone(v.names),
+    )
+}
+
+fn share_image(image: Image) -> Image noalloc {
+    Image(
+        root: share_root(image.root),
+        height: image.height,
+        size: image.size,
+        disk_size: image.disk_size,
     )
 }
 
@@ -139,7 +152,11 @@ fn page_bytes(page: Page, disk: bool) -> View[Bytes] in page noalloc {
 }
 
 pub fn byte(v: Version, at: u64) -> u8 noalloc {
-    if let Some(page) = page_at(v.image, at / PAGE_BYTES) {
+    image_byte(v.image, at)
+}
+
+fn image_byte(image: Image, at: u64) -> u8 noalloc {
+    if let Some(page) = page_at(image, at / PAGE_BYTES) {
         let contents = page_bytes(page, true)
         let offset = at % PAGE_BYTES
         if offset < list.len(contents) {
@@ -308,46 +325,145 @@ fn patch(mut image: Image, at: u64, input: Bytes, plane: Plane) {
     }
 }
 
-/// Applies one write to the intended and presented bytes. Returns where
-/// the disk presented the write, which can differ under a write fault.
+/// The actual destination and damage of one write, shared by live and crash images.
+pub type WriteEffect {
+    fault: Option[sim.world.Fault],
+    landed: u64,
+    corruption: Option[(u64, u8)]
+}
+
+/// Applies one write to the intended and presented bytes.
 pub fn write(
     mut v: Version,
     at: u64,
     input: Bytes,
     fault: Option[sim.world.Fault],
     mut plan: sim.world.Plan,
-) -> u64 {
+) -> WriteEffect {
     let n = list.len(input)
-    let mut landed = at
-    match fault {
+    let (landed, corruption) = match fault {
         Some(Corrupt) => {
-            patch(mut v.image, at, input, Both)
             let offset = sim.world.pick(mut plan, n)
             let bit: u8 = int.truncate(sim.world.pick(mut plan, 8))
-            patch(mut v.image, at + offset, [input[offset] ^ (1u8 << bit)], Presented)
+            (at, Some((offset, input[offset] ^ (1u8 << bit))))
         },
         Some(Misdirect) => {
-            patch(mut v.image, at, input, Intended)
             let after = int.checked_add(at + n, n)
             // One adjacent, disjoint range, preserving direct I/O alignment.
-            if at >= n && (after == None || sim.world.pick(mut plan, 2) == 0) {
-                landed = at - n
-                patch(mut v.image, landed, input, Presented)
-            } else if after != None {
-                landed = at + n
-                patch(mut v.image, landed, input, Presented)
+            let landed = if at >= n && (after == None || sim.world.pick(mut plan, 2) == 0) {
+                at - n
+            } else if option.is_some(after) {
+                at + n
+            } else {
+                at
+            }
+            (landed, None)
+        },
+        _ => (at, None),
+    }
+    let effect = WriteEffect(fault: fault, landed: landed, corruption: corruption)
+    if let Some(WritebackError) = fault {
+        if let None = v.recoverable {
+            v.recoverable = Some(share_image(v.image))
+        }
+    } else if let Some(mut image) = v.recoverable {
+        patch_write(mut image, at, input, effect)
+    }
+    patch_write(mut v.image, at, input, effect)
+    effect
+}
+
+fn patch_write(mut image: Image, at: u64, input: Bytes, effect: WriteEffect) {
+    match effect.fault {
+        Some(Misdirect) => {
+            patch(mut image, at, input, Intended)
+            if effect.landed != at {
+                patch(mut image, effect.landed, input, Presented)
             }
         },
-        Some(LostWrite) => patch(mut v.image, at, input, Intended),
-        _ => patch(mut v.image, at, input, Both),
+        Some(LostWrite) => patch(mut image, at, input, Intended),
+        _ => {
+            patch(mut image, at, input, Both)
+            if let Some((offset, damaged)) = effect.corruption {
+                patch(mut image, at + offset, [damaged], Presented)
+            }
+        },
     }
-    landed
+}
+
+/// Keeps one snapshot as the entire persisted history.
+pub fn retain(mut history: List[Version], at: u64) {
+    let saved = list.set(mut history, at, empty())
+    list.clear(mut history)
+    list.push(mut history, take saved)
+}
+
+/// Persists the latest eligible image, keeping stranded bytes readable.
+pub fn settle(mut history: List[Version]) {
+    let latest = list.len(history) - 1
+    retain(mut history, latest)
+    history[0].truncated = false
+    if option.is_some(history[0].recoverable) {
+        let saved = revised(history[0], history[0].sequence, history[0].modified)
+        discard_cache(mut history[0])
+        list.push(mut history, take saved)
+    }
+}
+
+/// Drops cached bytes that a failed writeback left ineligible for persistence.
+pub fn discard_cache(mut v: Version) {
+    if let Some(take image) = replace(mut v.recoverable, None) {
+        v.image = take image
+    }
+}
+
+/// Applies a completed write to every possible earlier crash image.
+/// Returns true when the entire inode is now persisted.
+pub fn commit_range(
+    mut history: List[Version],
+    at: u64,
+    input: Bytes,
+    effect: WriteEffect,
+) -> bool {
+    let latest = list.len(history) - 1
+    let mut first = latest - 1
+    while first > 0 && !history[first].truncated {
+        first -= 1
+    }
+    if first == latest - 1 && !option.is_some(history[latest].recoverable) {
+        retain(mut history, latest)
+        return true
+    }
+    // A write after truncation must persist the new extent. The older
+    // versions still participate in the cut, with the old extent removed.
+    for i in 0 .. first {
+        history[i] = empty()
+    }
+    history[first].truncated = false
+    let modified = history[latest].modified
+    for i in 0 .. latest {
+        patch_write(mut history[i].image, at, input, effect)
+        if let Some(mut image) = history[i].recoverable {
+            patch_write(mut image, at, input, effect)
+        }
+        history[i].modified = modified
+    }
+    // The projected previous tip already contains the completed write.
+    list.truncate(mut history, latest)
+    false
 }
 
 /// Flips bit `bit` of the byte the disk presents at `at` if it is still `old`.
 pub fn rot(mut v: Version, at: u64, old: u8, bit: u8) {
-    if at < size(v, true) && byte(v, at) == old {
-        patch(mut v.image, at, [old ^ (1u8 << bit)], Presented)
+    rot_image(mut v.image, at, old, bit)
+    if let Some(mut image) = v.recoverable {
+        rot_image(mut image, at, old, bit)
+    }
+}
+
+fn rot_image(mut image: Image, at: u64, old: u8, bit: u8) {
+    if at < image.disk_size && image_byte(image, at) == old {
+        patch(mut image, at, [old ^ (1u8 << bit)], Presented)
     }
 }
 
@@ -432,4 +548,61 @@ pub fn tear(
     }
     history[at] = take base
     Some(take t)
+}
+
+/// One pending change to a directory's names: operation `sequence` moved
+/// `name` in directory `dir` from `before` to `after`. A create, mkdir or
+/// remove is one edit and a rename is two with the same sequence.
+pub type NameEdit {
+    sequence: u64,
+    dir: u64,
+    name: Bytes,
+    before: Option[u64],
+    after: Option[u64]
+}
+
+pub fn named(names: Map[Bytes, u64], name: Bytes) -> Option[u64] noalloc {
+    match map.get(names, name) {
+        Some(id) => Some(id),
+        None => None
+    }
+}
+
+/// Appends the edits that turn directory `dir`'s names from `old` into `next`.
+pub fn name_edits(
+    mut out: List[NameEdit],
+    sequence: u64,
+    dir: u64,
+    old: Map[Bytes, u64],
+    next: Map[Bytes, u64],
+) {
+    for (name, id) in old {
+        if named(next, name) == None {
+            list.push(
+                mut out,
+                NameEdit(
+                    sequence: sequence,
+                    dir: dir,
+                    name: clone(name),
+                    before: Some(id),
+                    after: None,
+                ),
+            )
+        }
+    }
+    for (name, id) in next {
+        let before = named(old, name)
+        if before != Some(id) {
+            list.push(
+                mut out,
+                NameEdit(
+                    sequence: sequence,
+                    dir: dir,
+                    name: clone(name),
+                    before: before,
+                    after: Some(id),
+                ),
+            )
+        }
+    }
 }

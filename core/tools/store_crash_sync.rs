@@ -1,6 +1,5 @@
-//! A segment sync, and the named sync failures it can carry. A direct
-//! (O_DSYNC) segment write is its write and this sync, so the failures fall
-//! on the write.
+//! Segment barriers and their named failures. The persistence of an O_DSYNC
+//! write is a separate cut at which the write can fail.
 use super::window::WINDOW_SYNC_FAILURE;
 use super::{
     Bridge, ORPHAN_END_SYNC_FAILURE, Op, Outcome, SECOND_SEGMENT_SHORT_WRITE,
@@ -27,7 +26,11 @@ impl Bridge {
         }
     }
 
-    pub(super) fn sync_file(&mut self, handle: u64) -> Outcome {
+    pub(super) fn sync_file(
+        &mut self,
+        handle: u64,
+        range: Option<std::ops::Range<usize>>,
+    ) -> Outcome {
         let file = &self.files[&handle];
         let name = file.name.clone();
         let inode = file.inode;
@@ -36,7 +39,7 @@ impl Bridge {
         if is_segment(&name) && reader {
             self.reader_syncs[0] += 1;
         }
-        if self.sync_late_write(inode) {
+        if range.is_none() && self.sync_late_write(inode) {
             return Outcome::default();
         }
         if self.phase == 1
@@ -94,7 +97,7 @@ impl Bridge {
             return Self::error(5);
         }
         if self.fs.inode(&name) != Some(inode) {
-            return if self.apply_open_file(inode, &name, None) {
+            return if self.apply_file_barrier(inode, &name, range) {
                 Outcome::default()
             } else {
                 Self::error(5)
@@ -128,7 +131,7 @@ impl Bridge {
                 return Self::error(5);
             }
         }
-        if self.apply(Op::Sync(&name)) {
+        if self.apply_file_barrier(inode, &name, range) {
             if window_sync && let Some(window) = self.window.as_mut() {
                 window.synced();
             }

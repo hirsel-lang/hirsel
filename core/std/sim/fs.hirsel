@@ -38,6 +38,7 @@ pub type IoEvent: send =
 type Inode: send {
     directory: bool,
     history: List[sim.fs_disk.Version],
+    writeback_error: u64,
     locks: Map[u64, bool]
 }
 
@@ -49,7 +50,8 @@ type OpenFile {
     append: bool,
     durable: bool,
     direct: bool,
-    cursor: u64
+    cursor: u64,
+    seen_writeback: u64
 }
 
 type Listing {
@@ -72,7 +74,7 @@ type Session {
 fn inode(directory: bool) -> Inode {
     let mut history: List[sim.fs_disk.Version] = list.with_capacity(1)
     list.push(mut history, sim.fs_disk.empty())
-    Inode(directory: directory, history: take history, locks: map.new())
+    Inode(directory: directory, history: take history, writeback_error: 0, locks: map.new())
 }
 
 /// Creates an empty filesystem. A new port from provide.dir mounts its root.
@@ -225,16 +227,9 @@ fn current(node: Inode) -> View[sim.fs_disk.Version] in node noalloc {
     node.history[list.len(node.history) - 1]
 }
 
-fn retain(mut node: Inode, at: u64) {
-    let saved = list.set(mut node.history, at, sim.fs_disk.empty())
-    list.clear(mut node.history)
-    list.push(mut node.history, take saved)
-}
-
-// Makes a node's newest version durable, its pending writes included.
+// A barrier persists all still-eligible writes to the node.
 fn settle(mut fs: Fs, node: u64) {
-    let latest = list.len(fs.nodes[node].history) - 1
-    retain(mut fs.nodes[node], latest)
+    sim.fs_disk.settle(mut fs.nodes[node].history)
     list.retain(
         mut fs.pending,
         scoped fn(p: sim.fs_disk.Pending) -> bool {
@@ -243,71 +238,15 @@ fn settle(mut fs: Fs, node: u64) {
     )
 }
 
-// One pending change to a directory's names: operation `sequence` moved
-// `name` in directory `dir` from `before` to `after`. A create, mkdir or
-// remove is one edit and a rename is two with the same sequence.
-type NameEdit {
-    sequence: u64,
-    dir: u64,
-    name: Bytes,
-    before: Option[u64],
-    after: Option[u64]
-}
-
-fn named(names: Map[Bytes, u64], name: Bytes) -> Option[u64] noalloc {
-    match map.get(names, name) {
-        Some(id) => Some(id),
-        None => None
-    }
-}
-
-// Appends the edits that turn directory `dir`'s names from `old` into `next`.
-fn name_edits(
-    mut out: List[NameEdit],
-    sequence: u64,
-    dir: u64,
-    old: Map[Bytes, u64],
-    next: Map[Bytes, u64],
-) {
-    for (name, id) in old {
-        if named(next, name) == None {
-            list.push(
-                mut out,
-                NameEdit(
-                    sequence: sequence,
-                    dir: dir,
-                    name: clone(name),
-                    before: Some(id),
-                    after: None,
-                ),
-            )
-        }
-    }
-    for (name, id) in next {
-        let before = named(old, name)
-        if before != Some(id) {
-            list.push(
-                mut out,
-                NameEdit(
-                    sequence: sequence,
-                    dir: dir,
-                    name: clone(name),
-                    before: before,
-                    after: Some(id),
-                ),
-            )
-        }
-    }
-}
-
 // Applies the name change whose edits are `edits[from .. to]` to the names
 // the cut has kept so far. A change applies whole, and only if each name it
 // touches still holds the inode it held when the operation was issued: a
 // rename whose source's create was dropped, or a create over a remove that
 // was dropped, is dropped too. Returns whether it applied.
-fn persist_names(mut fs: Fs, edits: List[NameEdit], from: u64, to: u64) -> bool {
+fn persist_names(mut fs: Fs, edits: List[sim.fs_disk.NameEdit], from: u64, to: u64) -> bool {
     for i in from .. to {
-        if named(fs.nodes[edits[i].dir].history[0].names, edits[i].name) != edits[i].before {
+        if sim.fs_disk.named(fs.nodes[edits[i].dir].history[0].names, edits[i].name)
+            != edits[i].before {
             return false
         }
     }
@@ -341,7 +280,7 @@ pub fn crash(mut fs: Fs, mut plan: sim.world.Plan) {
     let cut = sim.world.pick(mut plan, fs.sequence + 1)
     let pending = replace(mut fs.pending, list.new())
     let mut torn: List[sim.world.Receipt] = list.new()
-    let mut edits: List[NameEdit] = list.new()
+    let mut edits: List[sim.fs_disk.NameEdit] = list.new()
     list.clear(mut fs.renamed)
     for i in 0 .. list.len(fs.nodes) {
         let mut at = list.len(fs.nodes[i].history) - 1
@@ -350,7 +289,7 @@ pub fn crash(mut fs: Fs, mut plan: sim.world.Plan) {
         }
         if fs.nodes[i].directory {
             for k in 1u64 .. at + 1 {
-                name_edits(
+                sim.fs_disk.name_edits(
                     mut edits,
                     fs.nodes[i].history[k].sequence,
                     i,
@@ -359,9 +298,12 @@ pub fn crash(mut fs: Fs, mut plan: sim.world.Plan) {
                 )
             }
             let durable: Map[Bytes, u64] = clone(fs.nodes[i].history[0].names)
-            retain(mut fs.nodes[i], at)
+            sim.fs_disk.retain(mut fs.nodes[i].history, at)
             fs.nodes[i].history[0].names = take durable
         } else {
+            for j in 1u64 .. list.len(fs.nodes[i].history) {
+                sim.fs_disk.discard_cache(mut fs.nodes[i].history[j])
+            }
             for p in pending {
                 if p.node == i {
                     if let Some(
@@ -387,14 +329,15 @@ pub fn crash(mut fs: Fs, mut plan: sim.world.Plan) {
                     }
                 }
             }
-            retain(mut fs.nodes[i], at)
+            sim.fs_disk.retain(mut fs.nodes[i].history, at)
         }
         fs.nodes[i].locks = map.new()
+        fs.nodes[i].writeback_error = 0
     }
     if list.len(edits) != 0 {
         list.sort_stable(
             mut edits,
-            fn(a: NameEdit, b: NameEdit) -> Order {
+            fn(a: sim.fs_disk.NameEdit, b: sim.fs_disk.NameEdit) -> Order {
                 order.compare(a.sequence, b.sequence)
             },
         )
@@ -691,6 +634,7 @@ fn open(
         let mut v = sim.fs_disk.empty()
         v.sequence = seq
         v.modified = modified
+        v.truncated = true
         if !answer(mut s, take c, File(id)) {
             return
         }
@@ -719,6 +663,7 @@ fn open(
             durable: durable,
             direct: direct,
             cursor: 0,
+            seen_writeback: fs.nodes[node].writeback_error,
         ),
     )
 }
@@ -870,7 +815,7 @@ fn stage(
 }
 
 // The readable event of a durable write whose success is not delivered. Its
-// bytes are visible; a sync or a later durable write makes them durable, and
+// bytes are visible; a sync makes them durable, and
 // a power cut before that keeps a subset of its sectors.
 fn pend(mut fs: Fs, session: Session, node: u64, take v: sim.fs_disk.Version, at: u64, len: u64) {
     list.push(
@@ -942,11 +887,16 @@ fn write(
     }
     let mut v = take staged
     let effect = match fault {
+        Some(WritebackError) if f.durable => None,
         Some(scripted) => Some(scripted),
         None => sim.world.write_fault(mut plan),
     }
-    let landed = sim.fs_disk.write(mut v, at, data, effect, mut plan)
-    let damaging = option.is_some(effect)
+    let applied = sim.fs_disk.write(mut v, at, data, effect, mut plan)
+    let landed = applied.landed
+    let damaging = match effect {
+        Some(WritebackError) | None => false,
+        Some(_) => true,
+    }
     if damaging {
         emit(mut fs, session, "write", f.node, (at, n, landed), effect, Acknowledged)
         if f.durable {
@@ -963,12 +913,22 @@ fn write(
     } else {
         fs.sequence = v.sequence
         edit(mut fs, f.node, take v)
+        if let Some(WritebackError) = effect {
+            fs.nodes[f.node].writeback_error += 1
+        }
+        let whole = f.durable
+            && sim.fs_disk.commit_range(mut fs.nodes[f.node].history, at, data, applied)
         if f.durable {
-            settle(mut fs, f.node)
+            list.retain(
+                mut fs.pending,
+                scoped fn(p: sim.fs_disk.Pending) -> bool {
+                    p.node != f.node || (!whole && (p.at < at || p.at + p.len > at + n))
+                },
+            )
         }
         if let Some(mut trace) = session.io_trace {
             list.push(mut trace, FileChanged(f.node))
-            if f.durable {
+            if whole {
                 list.push(mut trace, FileSynced(f.node))
             }
         }
@@ -1297,7 +1257,10 @@ fn sync(
     mut s: Served[DirOp],
     take c: Call[DirOp],
 ) {
-    let error = io_fault(fault)
+    let error = match fault {
+        Some(WritebackError) => true,
+        _ => io_fault(fault),
+    }
     let noted = error || (advanced && sim.fs_disk.damaged(current(fs.nodes[node])))
     if noted {
         emit(
@@ -1324,7 +1287,7 @@ fn sync(
         undelivered(mut fs, mut session, node, op)
     } else if delivered && advanced {
         settle(mut fs, node)
-        if !error {
+        if !error && list.len(fs.nodes[node].history) == 1 {
             if let Some(mut trace) = session.io_trace {
                 if fs.nodes[node].directory {
                     list.push(
@@ -1351,6 +1314,7 @@ fn sync_commits(mut plan: sim.world.Plan, fault: Option[sim.world.Fault]) -> boo
     match fault {
         Some(SyncUnknown) => sim.world.pick(mut plan, 2) == 1,
         Some(Eio) => false,
+        Some(WritebackError) => false,
         _ => true,
     }
 }
@@ -1374,6 +1338,11 @@ fn request(
         Some(Rot) => {
             rot(mut fs, mut session, mut plan)
             None
+        },
+        Some(WritebackError) => match op {
+            Write(..) => Some(WritebackError),
+            WriteAt(..) => Some(WritebackError),
+            _ => None,
         },
         Some(scripted) => Some(scripted),
         None => {
@@ -1522,17 +1491,22 @@ fn request(
             )
         },
         Sync(file: id) => {
+            let file = file_handle(session, id)
+            let generation = fs.nodes[file.node].writeback_error
+            let fault: Option[sim.world.Fault] = if file.seen_writeback < generation {
+                let _ = map.update(
+                    mut session.files,
+                    id,
+                    scoped fn(mut f: OpenFile) {
+                        f.seen_writeback = generation
+                    },
+                )
+                Some(WritebackError)
+            } else {
+                fault
+            }
             let advanced = sync_commits(mut plan, fault)
-            sync(
-                mut fs,
-                mut session,
-                file_handle(session, id).node,
-                "sync",
-                fault,
-                advanced,
-                mut s,
-                take c,
-            )
+            sync(mut fs, mut session, file.node, "sync", fault, advanced, mut s, take c)
         },
         Entries(dir: dir, path: n) => {
             let base = dir_handle(session, dir)

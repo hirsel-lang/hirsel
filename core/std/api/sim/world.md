@@ -133,7 +133,7 @@ pub fn progress(mut l: Liveness, point: String)
 
 A uniform fault rate hides bugs that need one fault kind on and another off.
 `swarm` draws a `SoakProfile` (`soak`) fault mix as a pure function of its
-seed, from `plan(seed)`: for each kind in `Fault` order it picks on or off
+seed, from `plan(seed)`: for each swarm kind in `Fault` order it picks on or off
 (`pick(2) == 1` is on), then a level `k = pick(4)`. An enabled `Eio` or
 `SyncUnknown` gets the chance `250 * (k + 1)` per 1,000 mounts; an enabled
 `Corrupt`, `Misdirect`, `LostWrite` or `Rot` gets the rate `2^k` per 10,000.
@@ -142,7 +142,8 @@ profile with the same `Eio`/`SyncUnknown` band, write fault kinds each drawn
 from `{0, 100, 500, 1000}` per 10,000 (sum at most 3,000 <= 10,000), and `Rot`
 from `{0, 1000, 5000}` per 10,000. Kinds outside `kinds` stay off, but their
 draws are still consumed, so each kind's setting depends only on the seed and
-profile. `swarm(seed, [])` turns every fault off. `show_swarm` appends `swarm
+profile. `WritebackError` is available only through `script`.
+`swarm(seed, [])` turns every swarm fault off. `show_swarm` appends `swarm
 <seed> profile=.. eio=.. sync_unknown=.. corrupt=.. misdirect=.. lost_write=..
 rot=..` for a failure's repro line.
 

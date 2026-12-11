@@ -42,3 +42,122 @@ fn capture_services_synchronous_writes_before_join(tasks: Tasks) -> Result[(), (
     assert(list.len(diagnostics) == 5 && list.starts_with(diagnostics, b"noise"))
     Ok(())
 }
+
+type WritebackMount: send {
+    port: Served[DirOp],
+    clock: Clock,
+}
+
+fn serve_writeback(take mount: WritebackMount) -> std.sim.fs.Fs waits {
+    let WritebackMount(port: take port, clock) = take mount
+    let mut fs = std.sim.fs.new()
+    let mut plan = std.sim.world.plan(0)
+    std.sim.world.script(mut plan, 5, WritebackError)
+    std.sim.fs.serve(mut fs, mut plan, clock, take port)
+    take fs
+}
+
+fn assert_file_bytes(dir: Dir, want: Bytes) waits {
+    let mut got: Bytes = list.new()
+    result.unwrap(std.file.read(dir, mut got, "note"))
+    assert(got == want)
+}
+
+fn writeback_cut(tasks: Tasks, rewrite: bool) waits {
+    let (clock, take hand) = provide.clock(0, 0)
+    let (dir, port) = provide.dir(bytes 65536)
+    let disk = task.spawn(
+        tasks,
+        bytes 1048576,
+        WritebackMount(port: take port, clock: clock),
+        serve_writeback,
+    )
+    let mut writer = result.unwrap(host.open(dir, "note", CreateNew))
+    let mut peer = result.unwrap(host.open(dir, "note", ReadWrite))
+    result.unwrap(host.write(mut writer, b"saved tail"))
+    result.unwrap(host.sync(mut writer))
+    result.unwrap(host.sync_dir(dir))
+    result.unwrap(host.write_at(mut writer, 0, b"later"))
+    let Error(Other(5)) = host.sync(mut writer) else {
+        fail("writer did not observe writeback EIO")
+    }
+    result.unwrap(host.sync(mut writer))
+    let Error(Other(5)) = host.sync(mut peer) else {
+        fail("peer did not observe writeback EIO")
+    }
+    result.unwrap(host.sync(mut peer))
+    let mut opened_later = result.unwrap(host.open(dir, "note", ReadWrite))
+    result.unwrap(host.sync(mut opened_later))
+    assert_file_bytes(dir, b"later tail")
+    // An unrelated dirty range can still flush after the failed writeback.
+    result.unwrap(host.write_at(mut peer, 6, b"next"))
+    if rewrite {
+        result.unwrap(host.write_at(mut peer, 0, b"later"))
+    }
+    result.unwrap(host.sync(mut peer))
+    assert_file_bytes(dir, b"later next")
+
+    // Even a cut selecting the whole operation prefix cannot keep the
+    // stranded cache range. The unrelated write survives both cases.
+    let image = result.unwrap(std.sim.fs.power_cut(take disk, cut_at(0xffffffffffffffff)))
+    let (fresh, remounted) = std.sim.fs.mount(tasks, clock, take image, 8192, bytes 1048576)
+    assert_file_bytes(
+        fresh,
+        if rewrite {
+            b"later next"
+        } else {
+            b"saved next"
+        },
+    )
+    let _ = result.unwrap(task.join(take remounted))
+    drop(take hand)
+}
+
+@test
+fn writeback_error_is_consumed_per_handle_and_retry_leaves_range_stranded(
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    writeback_cut(tasks, false)
+    Ok(())
+}
+
+@test
+fn rewriting_after_writeback_error_persists_the_stranded_range(
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    writeback_cut(tasks, true)
+    Ok(())
+}
+
+fn cut_at(word: u64) -> std.sim.world.Plan {
+    std.sim.world.plan_from(std.sim.world.Script(tail: None, streams: [[word]]), 0)
+}
+
+fn durable_range_cut(tasks: Tasks, sync: bool, cut: u64, want: Bytes) waits {
+    let (clock, take hand) = provide.clock(0, 0)
+    let (dir, disk) = std.sim.fs.mount(tasks, clock, std.sim.fs.new(), 8192, bytes 1048576)
+    // Open the Durable handle first because this mode creates or truncates.
+    let mut durable = result.unwrap(host.open(dir, "note", Durable))
+    result.unwrap(host.write(mut durable, b"old"))
+    result.unwrap(host.sync_dir(dir))
+    let mut buffered = result.unwrap(host.open(dir, "note", ReadWrite))
+    result.unwrap(host.write_at(mut buffered, 0, b"new"))
+    result.unwrap(host.write_at(mut durable, 4, b"end"))
+    assert_file_bytes(dir, b"new\x00end")
+    if sync {
+        result.unwrap(host.sync(mut buffered))
+    }
+    let image = result.unwrap(std.sim.fs.power_cut(take disk, cut_at(cut)))
+    let (fresh, remounted) = std.sim.fs.mount(tasks, clock, take image, 8192, bytes 1048576)
+    assert_file_bytes(fresh, want)
+    let _ = result.unwrap(task.join(take remounted))
+    drop(take hand)
+}
+
+@test
+fn durable_write_persists_its_range_and_required_file_length(tasks: Tasks) -> Result[(), ()] waits {
+    durable_range_cut(tasks, false, 0, b"old\x00end")
+    durable_range_cut(tasks, false, 0xffffffffffffffff, b"new\x00end")
+    durable_range_cut(tasks, true, 0, b"new\x00end")
+    Ok(())
+}

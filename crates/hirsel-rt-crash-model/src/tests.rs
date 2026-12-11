@@ -103,3 +103,31 @@ fn spool_rejects_a_position_gap() {
     let mut provider = Provider::default();
     provider.append(1, "reply", 1, b"gap");
 }
+
+#[test]
+fn completed_range_survives_with_or_without_unrelated_buffered_bytes() {
+    let mut fs = FileSystem::default();
+    for op in [
+        Op::Create("a"),
+        Op::Write("a", b"old"),
+        Op::Sync("a"),
+        Op::SyncDir,
+    ] {
+        fs.issue(&op);
+    }
+    let inode = fs.inode("a").unwrap();
+    fs.issue(&Op::Write("a", b"new\0end"));
+    fs.sync_range(inode, 4..7);
+    let mut clean = fs.clone();
+    clean.restart();
+    assert_eq!(clean.read("a"), Some(&b"old\0end"[..]));
+
+    fs.mark_direct(inode);
+    let mut damaged = fs.clone();
+    damaged.restart_damaged(0, 1);
+    assert_eq!(damaged.read("a"), Some(&b"new\0end"[..]));
+
+    fs.sync_inode(inode);
+    fs.restart();
+    assert_eq!(fs.read("a"), Some(&b"new\0end"[..]));
+}

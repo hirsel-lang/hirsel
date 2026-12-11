@@ -756,14 +756,17 @@ Outcome: success.
   writing, creating the file when absent and emptying it otherwise; `Append` opens for
   writing at the end, creating it when absent; `CreateNew` creates a file for writing and
   returns `Exists` when one is present; `ReadWrite` opens for reading and writing, creating
-  the file when absent and never emptying it. `Durable` is `Write` whose every
-  completed write survives a host crash, as if `host.sync` had returned after it. `Direct`
+  the file when absent and never emptying it. `Durable` is `Write` with a
+  persistence guarantee for each successful write's byte range and the
+  metadata needed to read it back. A crash may keep or lose earlier buffered
+  writes to other ranges of the same file. Use `host.sync` to persist the whole
+  file. `Direct`
   is `Durable` whose `write_at` and `host.zero_at(f, at, len)` (write `len` zeros at `at`)
   take offsets, lengths and buffer addresses that are multiples of 4,096, else `Other(22)`
   with no effect; the host checks this on every provider. A crash while such a write is
   issued keeps any subset of its 512-byte sectors old or new, in the sim fs and the crash
-  bridge too. Completion of a `Durable` or `Direct` write means its bytes are durable only when it succeeds;
-  a write that fails can leave bytes readable that a crash takes back. A process's exit does not wait for
+  bridge too. A failed write can leave bytes readable that a crash takes back.
+  A process's exit does not wait for
   its in-flight direct writes, so another process can run while they land: a program that hands such a
   file to another process orders the handoff itself, as Store does with an exclusive `host.try_lock` on
   the writing handle, which the kernel holds until the last request issued through it completes

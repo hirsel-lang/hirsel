@@ -38,7 +38,13 @@ it.
 A plan applies faults by the zero-based order in which the server takes
 operations, excluding release notices. `Eio` refuses the operation.
 `SyncUnknown` reports EIO and uses the plan to decide whether the barrier
-took effect. Closing releases the file and its lock even when close reports EIO.
+took effect. `WritebackError` on a nonempty buffered write leaves its new
+bytes readable in cache and ineligible for persistence. The next `host.sync`
+on each handle that was open at the fault reports EIO once. Handles opened
+later start with the error already observed. A clean retry can persist other
+writes while the stranded bytes remain readable until a power cut. Rewrite
+the range and sync to make its new bytes survive a cut. Closing releases the
+file and its lock even when close reports EIO.
 
 `Corrupt`, `Misdirect` and `LostWrite` acknowledge a nonempty write.
 `Corrupt` flips one bit in the written range. `Misdirect` leaves the
@@ -63,11 +69,13 @@ inode and path, the byte offset as `at` and `landed`, `len` 1, `fault`
 
 A write on a `Durable` or `Direct` handle has two events (docs/spec/core.md,
 Host files). Its bytes are readable once the server takes it. They are
-durable once its success is delivered, and a crash then keeps the whole
-write. When the write is refused with `Eio`, or its success is never
-delivered, the bytes stay readable and the image records the write as
-pending. A `sync` of the file or a later successful write on a durable
-handle of it makes a pending write durable. `crash` tears a pending write
+durable once its success is delivered, with any metadata needed to read
+the written range back. The crash cut still chooses whether to keep earlier
+buffered writes outside that range. When the write is refused with `Eio`,
+or its success is never delivered, the bytes stay readable and the image
+records the write as pending. Explicit `host.sync` of the file persists the
+whole eligible image. A later successful durable write supersedes earlier
+writes within its own range. `crash` tears a pending write
 instead of cutting it whole: after its cut pick it calls `sim.fs_disk.tear`
 for each pending write, in inode order and then issue order, which keeps a
 drawn subset of the write's 512-byte sectors over the bytes the cut kept.
@@ -98,8 +106,8 @@ oracles; the server never reads them back. `receipts_dropped` counts
 receipts the server could not send because the tap was full or closed.
 
 Use `serve_observed(mut fs, mut out, mut plan, c, take port)` to append
-successful file changes, file syncs, renames and directory syncs to `out`
-in serving order. Renames and directory
+successful file changes, whole-file persistence, renames and directory
+syncs to `out` in serving order. Renames and directory
 syncs include the directory's current names and their inode identities.
 A failed sync does not enter this trace, even if its persistence outcome
 is unknown to the caller. The server returns when the mount closes.

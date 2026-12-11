@@ -31,20 +31,30 @@ fn fnv(mut hash: u64, text: &str) -> u64 {
 
 impl Bridge {
     pub(super) fn apply(&mut self, op: Op<'_>) -> bool {
-        self.apply_to(op, None)
+        self.apply_to(op, None, None)
     }
 
-    pub(super) fn apply_open_file(&mut self, inode: u64, name: &str, bytes: Option<&[u8]>) -> bool {
-        let op = match bytes {
-            Some(data) => Op::Write(name, data),
-            None => Op::Sync(name),
-        };
+    pub(super) fn apply_open_file(&mut self, inode: u64, name: &str, bytes: &[u8]) -> bool {
         // Retirement can unlink the name before the worker closes the file.
         let orphaned = (self.fs.inode(name) != Some(inode)).then_some(inode);
-        self.apply_to(op, orphaned)
+        self.apply_to(Op::Write(name, bytes), orphaned, None)
     }
 
-    fn apply_to(&mut self, op: Op<'_>, inode: Option<u64>) -> bool {
+    pub(super) fn apply_file_barrier(
+        &mut self,
+        inode: u64,
+        name: &str,
+        range: Option<std::ops::Range<usize>>,
+    ) -> bool {
+        self.apply_to(Op::Sync(name), Some(inode), range)
+    }
+
+    fn apply_to(
+        &mut self,
+        op: Op<'_>,
+        inode: Option<u64>,
+        range: Option<std::ops::Range<usize>>,
+    ) -> bool {
         assert!(
             self.read_only.is_none()
                 || matches!(op, Op::Sync(name) if is_segment(name))
@@ -71,7 +81,10 @@ impl Bridge {
         }
         match (inode, &op) {
             (Some(inode), Op::Write(_, bytes)) => self.fs.write_inode(inode, bytes.to_vec()),
-            (Some(inode), Op::Sync(_)) => self.fs.sync_inode(inode),
+            (Some(inode), Op::Sync(_)) => match range {
+                Some(range) => self.fs.sync_range(inode, range),
+                None => self.fs.sync_inode(inode),
+            },
             _ => self.fs.issue(&op),
         }
         if self.phase == 1 {

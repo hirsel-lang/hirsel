@@ -165,7 +165,7 @@ pub mod crash {
         live_data: BTreeMap<u64, Vec<u8>>,
         durable_data: BTreeMap<u64, Vec<u8>>,
         pending_names: Vec<NameChange>,
-        pending_truncations: BTreeSet<u64>,
+        pending_truncations: BTreeMap<u64, usize>,
         direct: BTreeSet<u64>,
     }
 
@@ -280,7 +280,7 @@ pub mod crash {
                 let durable = self.durable_data.entry(inode).or_default();
                 // Keep the pre-truncate image if a shrink crossed durable EOF.
                 // Later appends to the truncated file are a different extent.
-                if !self.pending_truncations.contains(&inode)
+                if !self.pending_truncations.contains_key(&inode)
                     && let Some(live) = self.live_data.get(&inode)
                     && durable != live
                 {
@@ -326,11 +326,32 @@ pub mod crash {
                 .get(&inode)
                 .is_some_and(|old| bytes.len() < old.len())
             {
-                self.pending_truncations.insert(inode);
+                let extent = self.pending_truncations.entry(inode).or_insert(bytes.len());
+                *extent = (*extent).min(bytes.len());
             }
             self.live_data.insert(inode, bytes);
         }
 
+        /// Persists a completed write and any size change needed to read it.
+        pub fn persist_range(&mut self, inode: u64, at: usize, bytes: &[u8]) {
+            if bytes.is_empty() {
+                return;
+            }
+            let image = self.durable_data.entry(inode).or_default();
+            if let Some(extent) = self.pending_truncations.remove(&inode) {
+                image.truncate(extent);
+            }
+            let end = at + bytes.len();
+            image.resize(image.len().max(end), 0);
+            image[at..end].copy_from_slice(bytes);
+        }
+
+        pub fn sync_range(&mut self, inode: u64, range: std::ops::Range<usize>) {
+            let bytes = self.live_data[&inode][range.clone()].to_vec();
+            self.persist_range(inode, range.start, &bytes);
+        }
+
+        /// Persists every byte written before an explicit file barrier.
         pub fn sync_inode(&mut self, inode: u64) {
             self.sync_image(inode, self.live_data[&inode].clone());
         }

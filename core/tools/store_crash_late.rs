@@ -51,8 +51,7 @@ impl Bridge {
         if late.point == late.complete {
             assert!(write.before_readable.is_some());
             if !late.fails {
-                let durable = overwrite(self.fs.durable_inode(write.inode), write.at, &write.data);
-                self.fs.sync_image(write.inode, durable);
+                self.fs.persist_range(write.inode, write.at, &write.data);
             }
             self.locks.remove(&(write.inode, write.handle));
             late.pending = None;
