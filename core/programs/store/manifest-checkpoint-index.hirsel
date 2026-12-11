@@ -7,6 +7,11 @@ pub type CheckpointExtent: key {
     digest: Inline[u8, 32]
 }
 
+pub type CheckpointRoot: key {
+    pack: u64,
+    node: CheckpointExtent
+}
+
 pub type CheckpointFrame: key {
     place: page_layout.LocatedFrame,
     class: u8,
@@ -68,7 +73,6 @@ pub fn encode_checkpoint_index(
     frames: List[CheckpointFrame],
     mut raw: Bytes,
 ) -> Result[CheckpointExtent, types.Failure] {
-    list.clear(mut raw)
     let mut children: List[CheckpointChild] = list.new()
     let mut from = 0u64
     let mut last = 0u64
@@ -231,4 +235,88 @@ pub fn read_checkpoint_frame(
         return Error(format.disk_fault(name, expected.offset, Checksum))
     }
     Ok(take raw)
+}
+
+fn open_checkpoint_index(
+    d: Dir,
+    id: types.StoreKey,
+    root: CheckpointRoot,
+) -> Result[HostFile, types.Failure] waits {
+    let path = paged_pack_path(root.pack)?
+    let mut file = match host.open(d, path, Read) {
+        Ok(take opened) => take opened,
+        Error(NotFound) => return Error(format.disk_fault(path, 0, Absent)),
+        Error(e) => return Error(Io(e)),
+    }
+    let head = read_disk_bytes(mut file, path, 0, 72)?
+    let header = disk_read_header(path, head, 3, Some(root.pack), Some(id))?
+    if header.class != 2 {
+        return Error(format.disk_fault(path, 0, Header))
+    }
+    Ok(take file)
+}
+
+pub fn check_checkpoint_root(
+    d: Dir,
+    id: types.StoreKey,
+    root: CheckpointRoot,
+) -> Result[(), types.Failure] waits {
+    let mut file = open_checkpoint_index(d, id, root)?
+    let path = paged_pack_path(root.pack)?
+    let size = disk_io(host.stat_file(mut file))?.size
+    if root.node.offset > size || int.widen(root.node.width) != size - root.node.offset {
+        return Error(format.disk_fault(path, root.node.offset, Malformed))
+    }
+    let _ = checkpoint_node(mut file, path, root.node, size)?
+    disk_io(host.close(take file))
+}
+
+pub fn write_checkpoint_index(
+    d: Dir,
+    id: types.StoreKey,
+    seq: u64,
+    locations: PageLocations,
+) -> Result[CheckpointRoot, types.Failure] waits {
+    let mut prior = if let Some(root) = locations.checkpoint {
+        Some(open_checkpoint_index(d, id, root)?)
+    } else {
+        None
+    }
+    let mut frames: List[CheckpointFrame] = list.new()
+    let mut rows = std.omap.range(locations.frames.values, Unbounded, Unbounded)
+    // Unbounded: consumes each located stamp of the selected generation once.
+    while let Some((stamp, row)) = std.omap.next(mut rows) forever {
+        let frame = if let Some(digest) = row.wire_digest {
+            CheckpointFrame(place: row.place, class: row.class, digest)
+        } else {
+            let Some(root) = locations.checkpoint else {
+                return Error(format.disk_fault("MANIFEST", 72, Dangling(stamp)))
+            }
+            let path = paged_pack_path(root.pack)?
+            let hit = match prior {
+                Some(mut file) => find_checkpoint_frame(mut file, path, root.node, stamp)?,
+                None => return Error(format.disk_fault(path, 0, Absent)),
+            }
+            let Some(found) = hit else {
+                return Error(format.disk_fault(path, root.node.offset, Dangling(stamp)))
+            }
+            if found.place != row.place || found.class != row.class {
+                return Error(format.disk_fault(path, root.node.offset, Malformed))
+            }
+            found
+        }
+        types.capacity(list.try_reserve(mut frames, 1))?
+        list.push(mut frames, frame)
+    }
+    if let Some(take file) = take prior {
+        disk_io(host.close(take file))?
+    }
+    let context = format.DiskContext(store: id, role: 3, seq)
+    let mut raw = types.capacity(format.disk_header_bytes(context, 0, 0, 2))?
+    let node = encode_checkpoint_index(frames, mut raw)?
+    let path = paged_pack_path(seq)?
+    let temporary = types.capacity(disk_path("p-", seq, ".tmp"))?
+    disk_write_synced(d, temporary, raw)?
+    disk_io(host.rename(d, temporary, path))?
+    Ok(CheckpointRoot(pack: seq, node))
 }
