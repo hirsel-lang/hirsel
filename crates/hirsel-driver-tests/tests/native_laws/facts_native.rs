@@ -12,7 +12,7 @@ fn program_facts_source_changes(backend: Backend) {
     let mut caller_key = None;
     let mut consumed = Vec::new();
     for (lend, status) in [
-        ("string.truncate(mut s, 1)", 1),
+        ("let _ = string.byte_len(s)", 3),
         ("string.push(mut s, \"x\")", 4),
     ] {
         let source = format!(
@@ -88,11 +88,11 @@ fn program_facts_source_changes(backend: Backend) {
         assert!(!built.linked);
         run_clean(&built.executable, status);
     }
-    if let [truncate, push] = consumed.as_slice() {
+    if let [read, push] = consumed.as_slice() {
         // The two lend bodies give s different facts; the caller's body is
         // unchanged, and its consumed rows must take the callee's change.
         assert_ne!(
-            truncate, push,
+            read, push,
             "a callee's fact change must reach its unchanged caller's consumed rows"
         );
     }
