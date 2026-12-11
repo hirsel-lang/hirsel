@@ -11,41 +11,15 @@ use std::collections::BTreeMap;
 
 #[test]
 fn publication_serving_receipt_is_identical_after_checked_body_reuse() {
-    let scratch = tempfile::tempdir().unwrap();
-    let install = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join(std::env::var_os("HIRSEL_PLACE_TEST_INSTALL").expect("installed archives"))
-        .canonicalize()
-        .unwrap();
-    if std::env::var_os("HIRSEL_RECEIPT_LAW_CHILD").is_none() {
-        for item in ["core-packages", "hirsel-core-toolchain.json"] {
-            std::os::unix::fs::symlink(install.join(item), scratch.path().join(item)).unwrap();
-        }
-        let exe = scratch.path().join("hirsel");
-        fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
-        let output = Command::new(exe)
-            .args([
-                "--exact",
-                concat!(
-                    module_path!(),
-                    "::publication_serving_receipt_is_identical_after_checked_body_reuse"
-                )
-                .split_once("::")
-                .unwrap()
-                .1,
-                "--nocapture",
-            ])
-            .env("HIRSEL_RECEIPT_LAW_CHILD", "1")
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success() && stdout.contains("1 passed"),
-            "{stdout}\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+    let test = concat!(
+        module_path!(),
+        "::publication_serving_receipt_is_identical_after_checked_body_reuse"
+    );
+    if !super::test_installation::in_installed_harness(test.split_once("::").unwrap().1) {
         return;
     }
+    let scratch = tempfile::tempdir().unwrap();
+    let install = super::test_installation::path();
     hirsel_core_eval::validate::install();
     let dir = scratch.path();
     let source = dir.join("src");

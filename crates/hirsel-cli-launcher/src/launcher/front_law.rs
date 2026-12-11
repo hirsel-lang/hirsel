@@ -112,33 +112,12 @@ fn declared_front_admission() {
     let dir = tempfile::tempdir().unwrap();
     let work = dir.path();
     let child = work.join("place");
-    fs::write(
+    hirsel_core_driver::executable::write(
         &child,
-        r#"#!/usr/bin/env python3
-import socket, struct
-from pathlib import Path
-
-control = socket.socket(fileno=4)
-front = socket.socket(fileno=7)
-control.sendall(Path("opened").read_bytes())
-front.sendall(struct.pack("<III", 8, 0, 0))  # Routes([])
-while True:
-    header = front.recv(4, socket.MSG_WAITALL)
-    if not header:
-        break
-    frame = front.recv(struct.unpack("<I", header)[0], socket.MSG_WAITALL)
-    if frame[:4] == bytes(4):  # Open
-        session, = struct.unpack_from("<Q", frame, 4)
-        # Frames([(session, 8)], session.to_le_bytes())
-        reply = struct.pack("<IIQQIQ", 3, 1, session, 8, 8, session)
-        front.sendall(struct.pack("<I", len(reply)) + reply)
-        # Read through the request head so a disconnected client releases its slot.
-        credit = struct.pack("<IQQ", 1, session, 4096)
-        front.sendall(struct.pack("<I", len(credit)) + credit)
-"#,
+        include_bytes!("../testdata/front_admission_place.py"),
+        0o755,
     )
     .unwrap();
-    fs::set_permissions(&child, fs::Permissions::from_mode(0o755)).unwrap();
     let declare = |sockets_max| {
         let ready = PlaceReady {
             version: 0,
@@ -193,12 +172,14 @@ while True:
         write!(client, "GET {target} HTTP/1.1\r\nHost: local\r\n\r\n").unwrap();
         client
     };
-    let expect_session = |client: &mut TcpStream, session| {
-        let mut response = [0; 8];
+    let expect_session = |client: &mut TcpStream, session: u64| {
+        const HEAD: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\n";
+        let mut response = [0; HEAD.len() + 8];
         client
             .read_exact(&mut response)
             .unwrap_or_else(|e| panic!("socket {session}: {e}"));
-        assert_eq!(u64::from_le_bytes(response), session);
+        assert_eq!(&response[..HEAD.len()], HEAD);
+        assert_eq!(&response[HEAD.len()..], &session.to_le_bytes());
     };
     let mut held = Vec::new();
     for session in 1..=SOCKETS {

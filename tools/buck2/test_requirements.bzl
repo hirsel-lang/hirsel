@@ -80,6 +80,13 @@ GATE_TEST_CASES = {
 
 # Give these laws their own action on the pool.
 POOL_TEST_CASES = {
+    "hirsel-cli-launcher-unittest": [
+        "launcher::pack_host::open_place_law::packed_open_place_serves_with_llvm_partitioned_module",
+        "launcher::pack_host::open_place_law::packed_open_place_serves_with_store_authority_only",
+        "launcher::pack_host::retirement_law::packed_retirement_reserves_headroom_before_runner_stage",
+        "launcher::s1_assembly_laws::s1_launcher_single_executor_and_assembly_cache_law",
+        "launcher::source_laws::publish_bounds_laws::cold_fleet_place_assembles_under_two_gib",
+    ],
     "hirsel-driver-tests-test-native_laws": [
         "native::tests::installed_packed_std_owners_match_recipe",
     ],

@@ -725,6 +725,9 @@ fn session_admission() {
     use hirsel_core_driver::code_store::CodeStore;
     use hirsel_core_driver::test_fixtures::admission::{Fixture, limits};
     use std::sync::Arc;
+    if !super::admit::test_installation::in_installed_harness("launcher::laws::session_admission") {
+        return;
+    }
     let mut rig = rig(&[SLEEP]);
     rig.bind();
     let state = rig.dir.path().join("state");

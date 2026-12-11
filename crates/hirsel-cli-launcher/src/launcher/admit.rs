@@ -805,6 +805,10 @@ impl Admission {
 }
 
 #[cfg(test)]
+#[path = "test_installation.rs"]
+pub(in crate::launcher) mod test_installation;
+
+#[cfg(test)]
 #[path = "publication_receipt_law.rs"]
 mod receipt_law;
 

@@ -518,7 +518,7 @@ fn packed_child_gets_its_group_directory_and_serves_seed_before_started() {
     let state = super::private_dir(dir.path().join("state")).unwrap();
     let scripts = [
         "touch ran-packed-as-process\nexec sleep 30",
-        "pwd > ran-in-workdir\nexec sleep 30",
+        "pwd > ran-in-workdir.tmp && mv ran-in-workdir.tmp ran-in-workdir\nexec sleep 30",
     ];
     let launcher = Launcher::new(&state, Leader, || {
         Ok(SeedModules(images(dir.path(), &scripts)))
@@ -551,8 +551,7 @@ fn packed_child_gets_its_group_directory_and_serves_seed_before_started() {
     fs::write(work.join("group"), group.to_str().unwrap()).unwrap();
 
     let host = work.join("seed-pack-host");
-    fs::write(&host, SEED_PACK_HOST).unwrap();
-    fs::set_permissions(&host, fs::Permissions::from_mode(0o755)).unwrap();
+    hirsel_core_driver::executable::write(&host, SEED_PACK_HOST.as_bytes(), 0o755).unwrap();
     rig.launcher.supervise_pack_host(
         host,
         crate::launcher::pack_host::WorkspaceSettings::DEFAULT,
@@ -874,62 +873,7 @@ fn runtime_stamp_fences_live_owner_and_replaces_dead_stamp() {
     }
 }
 
-const STDERR_PACK_HOST: &str = r#"#!/usr/bin/env python3
-import os, socket, struct
-orders = socket.socket(fileno=3)
-def order():
-    head, fds, _, _ = socket.recv_fds(orders, 4, 8)
-    size = struct.unpack("<I", head)[0]
-    body = b""
-    while len(body) < size:
-        body += orders.recv(size - len(body))
-    return struct.unpack("<I", body[:4])[0], body, fds
-def tell(body):
-    orders.sendall(struct.pack("<I", len(body)) + body)
-def close_all(fds):
-    for fd in fds:
-        os.close(fd)
-
-# 1. Start-time non-zero exit after writing a refusal line.
-c1 = open("c1", "rb").read()
-tag, _, fds = order()
-assert tag == 1 and len(fds) == 5
-os.write(fds[3], b"place: missing: streamed object link\n")
-close_all(fds)
-tell(struct.pack("<I", 1) + c1)
-tell(struct.pack("<I", 3) + c1 + struct.pack("<Ii", 0, 1))
-
-# 2. >64 KiB written before Started is drained while starting and capped to its tail.
-c2 = open("c2", "rb").read()
-tag, _, fds = order()
-assert tag == 1 and len(fds) == 5
-payload = b"DROPPED_PREFIX\n" + b"x" * 70000 + b"\nTAIL_MARKER\n"
-view = memoryview(payload)
-while view:
-    view = view[os.write(fds[3], view):]
-close_all(fds)
-tell(struct.pack("<I", 1) + c2)
-tell(struct.pack("<I", 3) + c2 + struct.pack("<Ii", 0, 1))
-
-# 3. Startup refusal before Started logs what was written to stderr.
-c3 = open("c3", "rb").read()
-tag, _, fds = order()
-assert tag == 1 and len(fds) == 5
-os.write(fds[3], b"grant open refused\n")
-close_all(fds)
-why = b"grants: Startup"
-tell(struct.pack("<I", 2) + c3 + struct.pack("<I", len(why)) + why)
-
-# 4. Clean exit logs nothing.
-c4 = open("c4", "rb").read()
-tag, _, fds = order()
-assert tag == 1 and len(fds) == 5
-os.write(fds[3], b"ignored clean stderr\n")
-close_all(fds)
-tell(struct.pack("<I", 1) + c4)
-tell(struct.pack("<I", 3) + c4 + struct.pack("<Ii", 0, 0))
-order()
-"#;
+const STDERR_PACK_HOST: &str = include_str!("../testdata/stderr_pack_host.py");
 
 /// A packed child's stderr pipe is drained while starting and running, and its bounded tail is
 /// logged when it ends in failure or is refused at startup, and omitted on a clean exit.
@@ -946,8 +890,7 @@ fn packed_child_stderr_reaches_the_launcher_log_on_failure() {
         fs::write(work.join(name), serving(generation).encode()).unwrap();
     }
     let host = work.join("stderr-pack-host");
-    fs::write(&host, STDERR_PACK_HOST).unwrap();
-    fs::set_permissions(&host, fs::Permissions::from_mode(0o755)).unwrap();
+    hirsel_core_driver::executable::write(&host, STDERR_PACK_HOST.as_bytes(), 0o755).unwrap();
     rig.launcher.supervise_pack_host(
         host,
         crate::launcher::pack_host::WorkspaceSettings::DEFAULT,
@@ -955,7 +898,8 @@ fn packed_child_stderr_reaches_the_launcher_log_on_failure() {
         work,
     );
 
-    rig.ask(launch(0, Mode::Serving(1, serve(0, None))));
+    rig.launcher
+        .handle(launch(0, Mode::Serving(1, serve(0, None))));
     rig.until(|e| ended(e, &serving(1)));
     assert_eq!(rig.launcher.supervisor.logged_stderr.len(), 1);
     assert!(
@@ -965,7 +909,8 @@ fn packed_child_stderr_reaches_the_launcher_log_on_failure() {
         rig.launcher.supervisor.logged_stderr
     );
 
-    rig.ask(launch(0, Mode::Serving(2, serve(0, None))));
+    rig.launcher
+        .handle(launch(0, Mode::Serving(2, serve(0, None))));
     rig.until(|e| ended(e, &serving(2)));
     assert_eq!(rig.launcher.supervisor.logged_stderr.len(), 2);
     let tail = &rig.launcher.supervisor.logged_stderr[1];
@@ -974,7 +919,8 @@ fn packed_child_stderr_reaches_the_launcher_log_on_failure() {
         "{tail}"
     );
 
-    rig.ask(launch(0, Mode::Serving(3, serve(0, None))));
+    rig.launcher
+        .handle(launch(0, Mode::Serving(3, serve(0, None))));
     rig.until(|e| {
         e.iter()
             .any(|ev| matches!(ev, Event::Refused(c, _) if *c == serving(3)))
@@ -986,7 +932,8 @@ fn packed_child_stderr_reaches_the_launcher_log_on_failure() {
         rig.launcher.supervisor.logged_stderr
     );
 
-    rig.ask(launch(0, Mode::Serving(4, serve(0, None))));
+    rig.launcher
+        .handle(launch(0, Mode::Serving(4, serve(0, None))));
     rig.until(|e| ended(e, &serving(4)));
     assert_eq!(
         rig.launcher.supervisor.logged_stderr.len(),
