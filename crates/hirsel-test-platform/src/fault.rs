@@ -7,6 +7,9 @@ use std::os::unix::process::CommandExt;
 use std::process::Command;
 use std::time::Duration;
 
+mod durability;
+pub use durability::{Barrier, Identity};
+
 const VERSION: [u8; 4] = *b"HFL1";
 pub const CONTROLLER_FLAG: &str = "--hirsel-fault-controller";
 pub const INSTALL_FD: RawFd = 17;
@@ -25,6 +28,7 @@ pub enum Point {
     PublishAfter = 7,
     CommitBefore = 8,
     CommitAfter = 9,
+    PackageLock = 10,
 }
 
 impl Point {
@@ -39,6 +43,7 @@ impl Point {
             7 => Self::PublishAfter,
             8 => Self::CommitBefore,
             9 => Self::CommitAfter,
+            10 => Self::PackageLock,
             _ => return Err(invalid()),
         })
     }
@@ -47,6 +52,7 @@ impl Point {
         match self {
             Self::InstallBeforeClaim | Self::InstallClosedBeforeReply => Role::Installer,
             Self::DevStateBeforeRename => Role::Dev,
+            Self::PackageLock => Role::PackageLock,
             _ => Role::Distribution,
         }
     }
@@ -58,6 +64,7 @@ pub enum Role {
     Dev = 1,
     Installer = 2,
     Distribution = 3,
+    PackageLock = 4,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -70,6 +77,9 @@ pub enum Action {
     CrossDevice = 5,
     Io = 6,
     Access = 7,
+    Observe = 8,
+    OmitFileSync = 9,
+    OmitDirectorySync = 10,
 }
 
 impl Action {
@@ -87,13 +97,18 @@ impl Action {
             (ExtractBefore | PublishBefore | CommitBefore, 5) => Self::CrossDevice,
             (ExtractBefore | PublishBefore | CommitBefore, 6) => Self::Io,
             (ExtractBefore | PublishBefore | CommitBefore, 7) => Self::Access,
+            (PackageLock, 8) => Self::Observe,
+            (PackageLock, 9) => Self::OmitFileSync,
+            (PackageLock, 10) => Self::OmitDirectorySync,
             _ => return Err(invalid()),
         })
     }
 
     pub fn apply(self) -> io::Result<()> {
         let errno = match self {
-            Self::Hold => return Err(invalid()),
+            Self::Hold | Self::Observe | Self::OmitFileSync | Self::OmitDirectorySync => {
+                return Err(invalid());
+            }
             Self::Exit => std::process::exit(121),
             Self::Kill => {
                 // SAFETY: this is the current fault-law subject, which owns the process.
@@ -160,6 +175,9 @@ impl Plan {
             return Err(invalid());
         }
         let point = Point::decode(point)?;
+        if point == Point::PackageLock && occurrence != 1 {
+            return Err(invalid());
+        }
         Ok(Self {
             invocation,
             point,

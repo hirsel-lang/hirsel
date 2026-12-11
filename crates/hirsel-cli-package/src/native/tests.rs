@@ -1,5 +1,3 @@
-use hirsel_core_driver::test_fixtures::native_options;
-use hirsel_core_driver::{Backend, Link};
 use hirsel_driver_fixtures::{
     PACKAGE_MAIN, PACKAGE_W, PACKAGE_X, PACKAGE_X_SOURCE, PACKAGE_Y, PACKAGE_Y_SOURCE,
     package_bundle, package_entry,

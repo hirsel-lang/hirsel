@@ -237,7 +237,7 @@ def emit_native_driver_and_llvm_gates(out: list[str], std_schema_vectors: str) -
                     "HIRSEL_TOOLCHAIN_BUNDLE": "//:hirsel-toolchain",
                     "HIRSEL_CORE_RT_DEFAULT_ARCHIVES": "//:hirsel-core-rt-archives",
                     "HIRSEL_CORE_RT_RECORD_ARCHIVE": "//:core-scripted-record-runtime-pic"},
-         data=Raw('glob(["core/core/**", "core/std/**", "crates/hirsel-core-rt/include/**"]) + ["crates/hirsel-driver-tests/tests/native_laws/tape_tls_observe.c", "tools/loopback_peer.py", "core/tools/operator_fixture.py"]'))
+         data=Raw('glob(["core/core/**", "core/std/**", "crates/hirsel-core-rt/include/**"]) + ["tools/tests/fixtures/store_sync_trace.c", "crates/hirsel-driver-tests/tests/native_laws/tape_tls_observe.c", "tools/loopback_peer.py", "core/tools/operator_fixture.py"]'))
     emit(out, "hirsel_script_test", name="core-memory-report", script="tools/tests/core_memory_report.py",
          files_env={"HIRSEL_REPORT_COMPILER": "//:hirsel-cli-bin-hirsel", "HIRSEL_REPORT_EVALUATOR": "//:hirsel-core-contract-eval-bin-hirsel-core-contract-eval", "HIRSEL_CORE_RT_DEFAULT_ARCHIVES": "//:hirsel-core-rt-archives", "HIRSEL_CORE_RT_OBSERVED_ARCHIVES": "//:hirsel-core-rt-observed-archives"},
          data=Raw('glob(["crates/hirsel-core-rt/include/**", "core/core/**", "core/std/**"]) + ["crates/hirsel-core-rt/testdata/memory_report.c"]'))

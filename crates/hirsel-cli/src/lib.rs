@@ -15,7 +15,10 @@ mod discovery_http;
 pub mod docs;
 pub(crate) mod eval;
 #[cfg(hirsel_fault_laws)]
-pub use hirsel_cli_launcher::fault::arm_dev as arm_dev_faults;
+pub fn arm_faults(args: &mut Vec<String>) -> std::io::Result<()> {
+    hirsel_pkg::fs::arm_lock_faults(args)?;
+    hirsel_cli_launcher::fault::arm_dev(args)
+}
 mod front_cli;
 mod host;
 mod info;

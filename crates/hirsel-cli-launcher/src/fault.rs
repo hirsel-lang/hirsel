@@ -28,7 +28,9 @@ pub fn arm_dev(args: &mut Vec<String>) -> io::Result<()> {
     if slot.is_some() {
         return Err(io::Error::other("dev fault controller already armed"));
     }
-    *slot = Some(Armed::receive(socket, |role| role != Role::Distribution)?);
+    *slot = Some(Armed::receive(socket, |role| {
+        matches!(role, Role::Dev | Role::Installer)
+    })?);
     args.drain(..2);
     Ok(())
 }

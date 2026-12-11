@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Exercise login, deployment receipts and lifecycle conformance through the launcher."""
+import base64
 from contextlib import contextmanager
 from hashlib import sha256
 import json
@@ -299,8 +300,12 @@ def lifecycle(root, local, remote, run, host, fault_runtime):
             digest = receipt["result"]["plan_digest"]
             doc = f'host_v1.Decision(plan_digest: "{digest}", verdict: Approve, entries: [])'
             args = [*command, "--decision", "-"]
-            result = run(remote, *args, input=doc, exit_code=1 if stale else (0, 75),
-                         timeout=120)
+            try:
+                result = run(remote, *args, input=doc, exit_code=1 if stale else (0, 75),
+                             timeout=120)
+            except subprocess.TimeoutExpired as error:
+                error.add_note((root / "host.log").read_text()[-8192:])
+                raise
             assert result["operation"]["id"] == operation, result
             if result["outcome"]["kind"] != "AwaitDecision":
                 if lost:
@@ -345,8 +350,15 @@ def lifecycle(root, local, remote, run, host, fault_runtime):
         image, = (p for p in images.iterdir() if p.name.removeprefix("sha256:") == digest)
         assert sha256(image.read_bytes()).hexdigest() == digest
         assert not has_fault_hooks(image), "hosted deploy selected a law runtime"
+        fault_upgrade = Request(origin + "/hirsel/fault-controller", headers={
+            "Connection": "Upgrade",
+            "Upgrade": "websocket",
+            "Sec-WebSocket-Version": "13",
+            "Sec-WebSocket-Key": base64.b64encode(b"the sample nonce").decode("ascii"),
+            "Sec-WebSocket-Protocol": "hirsel.14",
+        })
         try:
-            urlopen(Request(origin + "/hirsel/fault-controller", data=b"HFL1"), timeout=5).close()
+            urlopen(fault_upgrade, timeout=5).close()
         except HTTPError as refused:
             assert refused.code == 404, refused
         else:

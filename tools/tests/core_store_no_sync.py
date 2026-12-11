@@ -6,14 +6,17 @@ pack row is a miss. Host admission syncs each received code object once,
 followed by fsyncs of its kind directory and the code-store root. See "Durable
 publication" in docs/spec/launch.md.
 
-The preload shim traces fsync, fdatasync, syncfs, sync and sync_file_range in
-the compiler and its subprocesses.
+The syscall witness observes fsync, fdatasync, syncfs, sync and sync_file_range
+in the compiler, the installed launcher and their descendants. This law uses
+the readiness reactor and refuses a trace if asynchronous I/O was enabled.
 """
 
 import argparse
+import errno
 import json
 import os
 import shlex
+import signal
 import socketserver
 import stat
 import subprocess
@@ -33,70 +36,6 @@ from operator_fixture import deploy_fixture, pin_host, submit_fixture
 from scratch_xdg import scratch_xdg
 from loopback_peer import log_stray, owned_by
 
-SHIM = r"""
-#define _GNU_SOURCE
-#include <dlfcn.h>
-#include <errno.h>
-#include <fcntl.h>
-#include <inttypes.h>
-#include <limits.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <sys/stat.h>
-#include <unistd.h>
-
-static void log_call(const char *name, int result, int fd) {
-    int saved_errno = errno;
-    const char *log_path = getenv("SYNC_LOG");
-    if (!log_path) return;
-
-    struct stat info = {0};
-    char type = '?';
-    if (fd >= 0 && fstat(fd, &info) == 0) {
-        type = S_ISREG(info.st_mode) ? 'f' : S_ISDIR(info.st_mode) ? 'd' : 'o';
-    }
-    char record[128 + PATH_MAX];
-    int prefix = snprintf(record, sizeof(record), "%s %d %c %ju %ju ",
-                          name, result, type, (uintmax_t)info.st_dev, (uintmax_t)info.st_ino);
-    if (prefix < 0 || prefix >= 128) _exit(125);
-    ssize_t length = 0;
-    if (fd >= 0) {
-        char descriptor[32];
-        snprintf(descriptor, sizeof(descriptor), "/proc/self/fd/%d", fd);
-        length = readlink(descriptor, record + prefix, PATH_MAX);
-        if (length < 0 || length == PATH_MAX) length = 0;
-    }
-    // Terminate each record with NUL so whitespace in paths stays intact.
-    record[prefix + length] = '\0';
-    size_t size = prefix + length + 1;
-    int log = open(log_path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0600);
-    if (log < 0 || write(log, record, size) != (ssize_t)size || close(log) != 0) _exit(125);
-    errno = saved_errno;
-}
-
-#define RESOLVE(ret, name, params) \
-    int incoming_errno = errno; \
-    ret (*real) params = dlsym(RTLD_NEXT, #name); \
-    errno = incoming_errno
-#define WRAP(name, params, args) \
-    int name params { \
-        RESOLVE(int, name, params); \
-        int result = real args; \
-        log_call(#name, result, fd); \
-        return result; \
-    }
-WRAP(fsync, (int fd), (fd))
-WRAP(fdatasync, (int fd), (fd))
-WRAP(syncfs, (int fd), (fd))
-WRAP(sync_file_range, (int fd, off_t offset, off_t count, unsigned int flags), (fd, offset, count, flags))
-void sync(void) {
-    RESOLVE(void, sync, (void));
-    real();
-    log_call("sync", 0, -1);
-}
-"""
-
-
 class SyncCall(NamedTuple):
     operation: str
     result: int
@@ -105,31 +44,25 @@ class SyncCall(NamedTuple):
     path: Path | None
 
 
-def syncs(args, shim, log, **extra):
-    """Run args with the shim and return the subprocess result and sync calls."""
-    log.unlink(missing_ok=True)
-    env = dict(os.environ, LD_PRELOAD=str(shim), SYNC_LOG=str(log), **extra)
-    run = subprocess.run(args, capture_output=True, text=True, env=env, check=False)
-    return run, read_syncs(log)
+def syncs(args, witness, log, **extra):
+    """Run the traced process tree and require a complete kernel observation."""
+    pidfile = log.with_suffix(".pid")
+    pidfile.unlink(missing_ok=True)
+    run = subprocess.run([witness, log, pidfile, *args], capture_output=True,
+                         text=True, env=dict(os.environ, **extra), check=False)
+    return run, read_syncs(log, run.stderr)
 
 
-def read_syncs(log):
+def read_syncs(log, diagnostic=""):
+    records = log.read_bytes().split(b"\0") if log.exists() else []
+    if records[-2:] != [b"complete", b""]:
+        raise ValueError(f"incomplete Store sync trace {log}\n{diagnostic}")
     calls = []
-    if log.exists():
-        records = log.read_bytes().split(b"\0")
-        if records.pop():
-            raise ValueError(f"incomplete sync record in {log}")
-        for record in records:
-            operation, result, kind, device, inode, path = record.split(b" ", 5)
-            calls.append(
-                SyncCall(
-                    operation.decode(),
-                    int(result),
-                    kind.decode(),
-                    (int(device), int(inode)),
-                    Path(os.fsdecode(path)) if path else None,
-                )
-            )
+    for record in records[:-2]:
+        operation, result, kind, device, inode, path = record.split(b" ", 5)
+        calls.append(SyncCall(operation.decode(), int(result), kind.decode(),
+                              (int(device), int(inode)),
+                              Path(os.fsdecode(path)) if path else None))
     return calls
 
 
@@ -414,31 +347,47 @@ class StoreNoSync(unittest.TestCase):
             dir=os.environ.get("HIRSEL_OPERATOR_TEST_ROOT"),
         ) as scratch:
             scratch = Path(scratch).resolve()
-            shim = scratch / "shim.so"
-            shim_source = scratch / "shim.c"
-            shim_source.write_text(SHIM)
+            witness = scratch / "store-sync-trace"
             subprocess.run(
-                [cc, "-shared", "-fPIC", "-O1", "-o", shim, shim_source, "-ldl"],
-                check=True,
+                [cc, "-std=c17", "-Wall", "-Wextra", "-Werror", "-O2", "-o", witness,
+                 ROOT / "tools/tests/fixtures/store_sync_trace.c"], check=True,
             )
-
             probe = scratch / "probe file"
             probe.touch()
+            info = probe.stat()
+            expected = SyncCall("fsync", 0, "f", (info.st_dev, info.st_ino), probe)
             run, calls = syncs(
-                [
-                    "python3",
-                    "-c",
-                    "import os, sys; os.fsync(os.open(sys.argv[1], os.O_RDONLY))",
-                    probe,
-                ],
-                shim,
-                scratch / "probe.log",
+                [sys.executable, "-c", "import os, sys; os.fsync(os.open(sys.argv[1], os.O_RDONLY))", probe],
+                witness, scratch / "probe.log",
             )
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-            info = probe.stat()
-            self.assertEqual(
-                calls, [SyncCall("fsync", 0, "f", (info.st_dev, info.st_ino), probe)]
+            self.assertEqual(calls, [expected])
+
+            second = scratch / "second inode"
+            second.touch()
+            info = second.stat()
+            # The workload forks and execs a child that uses the Linux x86_64
+            # syscall directly, reuses the same fd, then syncs the closed fd.
+            raw = """
+import ctypes, errno, os, sys
+syscall = ctypes.CDLL(None, use_errno=True).syscall
+first = os.open(sys.argv[1], os.O_RDONLY)
+assert syscall(74, first) == 0
+os.close(first)
+second = os.open(sys.argv[2], os.O_RDONLY)
+assert second == first
+assert syscall(74, second) == 0
+os.close(second)
+assert syscall(74, second) == -1 and ctypes.get_errno() == errno.EBADF
+"""
+            run, calls = syncs(
+                [sys.executable, "-c", "import subprocess, sys; subprocess.run(sys.argv[1:], check=True)",
+                 sys.executable, "-c", raw, probe, second], witness, scratch / "raw.log",
             )
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertEqual(calls, [expected,
+                                     SyncCall("fsync", 0, "f", (info.st_dev, info.st_ino), second),
+                                     SyncCall("fsync", -errno.EBADF, "?", (0, 0), None)])
 
             # The user's store key exists already. Its creation is synced once,
             # on first use, outside every cache (docs/spec/cli.md); a cold check
@@ -455,7 +404,7 @@ class StoreNoSync(unittest.TestCase):
             )
             check = [self.compiler, "check", source, "--store", scratch / "check-store"]
             for request in ("cold", "warm"):
-                run, calls = syncs(check, shim, scratch / "check.log", **user)
+                run, calls = syncs(check, witness, scratch / "check.log", **user)
                 self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
                 self.assertEqual(calls, [], f"{request} check")
 
@@ -483,12 +432,12 @@ class StoreNoSync(unittest.TestCase):
                 binary,
                 "--json",
             ]
-            run, calls = syncs(build, shim, scratch / "build.log", **user)
+            run, calls = syncs(build, witness, scratch / "build.log", **user)
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
             self.assertEqual(calls, [], "cold build")
             recipe = bytes(json.loads(run.stdout)["result"]["native"]["recipe"]).hex()
 
-            run, calls = syncs(build, shim, scratch / "build.log", **user)
+            run, calls = syncs(build, witness, scratch / "build.log", **user)
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
             self.assertEqual(calls, [], "unchanged build")
             self.assertEqual(subprocess.run([binary], check=False).returncode, 7)
@@ -516,22 +465,39 @@ class StoreNoSync(unittest.TestCase):
             host_code = state / "code"
             operator = state / "operator.sock"
             host_log = scratch / "host.log"
-            env = dict(os.environ, LD_PRELOAD=str(shim), SYNC_LOG=str(host_log), **user)
+            host_pidfile = scratch / "host.pid"
+            network = scratch / "network.hcfg"
+            network.write_text("host_v1.Network(udp: Some(UdpSettings(backend: Some(Epoll))))\n")
+            env = dict(os.environ, **user, HIRSEL_NETWORK_SETTINGS=str(network))
             spec = scratch / "deploy-package"
             pin = scratch / "host.toml"
             binding = deploy_fixture(spec, "app", "127.0.0.1:0")
             command = [installed, "deploy", "--recipe", recipe, *binding, "--context", pin,
                        "--code-store", code, "--json", "--wait"]
             with tempfile.TemporaryFile(mode="w+") as output, subprocess.Popen(
-                [installed, 'dev', 'launcher', '--control', str(state / 'launcher.sock'), '--operator-listen', str(state / 'operator.sock'), '--state', state, '--set', 'host.max_places=1'],
+                [witness, host_log, host_pidfile, installed, "dev", "launcher",
+                 "--control", state / "launcher.sock", "--operator-listen", operator,
+                 "--state", state, "--set", "host.max_places=1"],
                 stdout=output, stderr=output, env=env,
             ) as host:
+                host_fd = None
+                failure = None
                 try:
                     deadline = time.monotonic() + 120
                     while (not operator.is_socket() and host.poll() is None
                            and time.monotonic() < deadline):
                         time.sleep(0.025)
                     self.assertTrue(operator.is_socket(), "host did not open its operator socket")
+                    host_pid = int(host_pidfile.read_text())
+                    candidate = os.pidfd_open(host_pid)
+                    try:
+                        proc = Path("/proc") / str(host_pid)
+                        self.assertEqual((proc / "comm").read_text().strip(), "hirsel")
+                        self.assertIn(f"TracerPid:\t{host.pid}", (proc / "status").read_text().splitlines())
+                    except BaseException:
+                        os.close(candidate)
+                        raise
+                    host_fd = candidate
                     pin_host(state, pin)
                     # The release commits, and its start fails with main's status.
                     output_row = submit_fixture(command, exit=1)
@@ -540,32 +506,41 @@ class StoreNoSync(unittest.TestCase):
                     self.assertEqual(output_row["result"]["report"]["pause"],
                                      {"state": "start failed", "detail": "exit status 7"})
                 except Exception as error:
-                    output.seek(0)
-                    error.add_note(output.read())
-                    raise
+                    failure = error
                 finally:
-                    if host.poll() is None:
-                        comm = subprocess.check_output(
-                            ["ps", "-o", "comm=", "-p", str(host.pid)], text=True
-                        )
-                        self.assertEqual(comm.strip(), "hirsel")
+                    if host_fd is not None:
+                        try:
+                            signal.pidfd_send_signal(host_fd, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                        finally:
+                            os.close(host_fd)
+                    elif host.poll() is None:
+                        # Startup failed before the launcher could be identified.
+                        # The tracer's EXITKILL stops its owned tree on this path.
                         host.kill()
-            # The launcher also persists its admission envelope, assembly
-            # records and images, and the platform host syncs its own catalog:
-            # host state with its own barriers, and a confined helper (no /proc,
-            # so no recorded path) may sync scratch under the launcher's TMPDIR.
-            # Keep every code-store call, and every unnamed call on the code
-            # store's device.
+                returncode = host.wait()
+                output.seek(0)
+                diagnostic = output.read()
+            if failure is not None:
+                failure.add_note(f"Store sync trace exit {returncode}\n{diagnostic}")
+                raise failure
+            calls = read_syncs(host_log, diagnostic)
+            self.assertEqual(returncode, 128 + signal.SIGKILL, diagnostic)
+            # The launcher also persists its envelope, assembly records, images
+            # and catalog. The tracer can see descriptors even when a helper
+            # lacks /proc. Retain all calls on code-store paths and every unnamed
+            # call on the code store's device.
             code_device = host_code.stat().st_dev
             publication = [
                 call
-                for call in read_syncs(host_log)
+                for call in calls
                 if not (
                     call.operation in ("fsync", "fdatasync")
                     and call.result == 0
                     and (
                         not call.path.is_relative_to(host_code)
-                        if call.path
+                        if call.path and call.path.is_absolute()
                         else call.identity[0] != code_device
                     )
                 )

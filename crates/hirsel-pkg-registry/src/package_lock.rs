@@ -257,6 +257,12 @@ impl Lock {
             if input_watch::active() {
                 input_watch::publishing(&workspace.directory.join(self.name), text.as_bytes());
             }
+            #[cfg(hirsel_fault_laws)]
+            let atomic_write = if self.name == NAME {
+                crate::fs::atomic_write_lock
+            } else {
+                atomic_write
+            };
             atomic_write(&directory.join(self.name), text.as_bytes())?;
             if input_watch::active() {
                 input_watch::file(&workspace.directory.join(self.name), Some(text.as_bytes()));

@@ -787,71 +787,93 @@ fn forms_that_fetch_nothing() {
     PackageLaw::pass(law.run(&["build", "work/apps/ui", "--frozen"]));
 }
 
-/// The view of `app/hirsel.lock` a power cut leaves right after `hirsel lock`
-/// returns. An entry update is durable only once its directory is synced,
-/// and a file's bytes only once the file is synced.
-/// `testdata/durable_view.c` logs each sync; the durable entry
-/// is the inode the directory named at its last sync.
+/// Model the bytes and directory entry that survive a cut after `lock` returns.
+#[cfg(hirsel_fault_laws)]
 #[test]
 fn s6_lock_survives_a_power_cut_after_it_returns() {
+    use hirsel_test_platform::fault::{
+        Action, Barrier, CONTROLLER_FLAG, Controller, Identity, Plan, Point,
+    };
+    use std::os::unix::fs::MetadataExt;
+
+    let compiler = |name| {
+        hirsel_native_fixtures::workspace()
+            .join(std::env::var_os(name).unwrap())
+            .canonicalize()
+            .unwrap()
+    };
+    let law_compiler = compiler("HIRSEL_PACKAGE_FAULT_COMPILER");
+    let release_compiler = compiler("HIRSEL_DEV_TEST_DRIVER");
+    let plan = Plan {
+        invocation: 1,
+        point: Point::PackageLock,
+        action: Action::Observe,
+        occurrence: 1,
+    };
+    let launch = |compiler: &std::path::Path, law: &PackageLaw, plan| {
+        Controller::spawn(plan, Duration::from_secs(30), |fd| {
+            let mut command = Command::new(compiler);
+            command
+                .args([CONTROLLER_FLAG, &fd.to_string()])
+                .args(law.request_args(&["lock", "app"], "packages"))
+                .current_dir(law.dir.path())
+                .env("XDG_CACHE_HOME", law.path("cache"))
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            command
+        })
+        .unwrap()
+    };
+    let identity = |path| {
+        let metadata = fs::metadata(path).unwrap();
+        Identity {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        }
+    };
+
     let law = PackageLaw::new();
     law.app("app", "");
-    law.write("durable_view.c", include_str!("../testdata/durable_view.c"));
-    let super::Link::Driver(cc) = super::native_options(
-        hirsel_compiler_id::IDENTITY,
-        super::Backend::Cranelift,
-        law.dir.path(),
-    )
-    .link
-    else {
-        unreachable!()
-    };
-    let (library, preload, extra) = match hirsel_core_driver::host::HOST_TARGET.object_format() {
-        hirsel_core_layout::ObjectFormat::Elf => ("durable_view.so", "LD_PRELOAD", &["-ldl"][..]),
-        hirsel_core_layout::ObjectFormat::MachO => {
-            ("durable_view.dylib", "DYLD_INSERT_LIBRARIES", &[][..])
-        }
-    };
-    let built = Command::new(cc)
-        .args(["-shared", "-fPIC", "-o"])
-        .arg(law.path(library))
-        .arg(law.path("durable_view.c"))
-        .args(extra)
-        .output()
-        .unwrap();
+    let (release, child) = launch(&release_compiler, &law, plan);
+    let refused = child.wait_with_output().unwrap();
+    assert_eq!(refused.status.code(), Some(2), "{refused:?}");
     assert!(
-        built.status.success(),
-        "{}",
-        String::from_utf8_lossy(&built.stderr)
+        String::from_utf8_lossy(&refused.stderr).contains(CONTROLLER_FLAG),
+        "{refused:?}"
     );
-    let log = law.path("durable.log");
-    let mut lock = law.command(&["lock", "app"], "packages");
-    lock.env(preload, law.path(library))
-        .env("DURABLE_LOG", &log)
-        .env("DURABLE_DIR", law.path("app"))
-        .env("DURABLE_NAME", "hirsel.lock");
-    PackageLaw::pass(PackageLaw::output(lock));
-    let written =
-        std::os::unix::fs::MetadataExt::ino(&fs::metadata(law.path("app/hirsel.lock")).unwrap());
-    let records = fs::read_to_string(&log).unwrap_or_default();
-    let mut entry = 0;
-    let mut synced = vec![];
-    for record in records.lines() {
-        let (kind, inode) = record.split_once(' ').unwrap();
-        let inode: u64 = inode.parse().unwrap();
-        match kind {
-            "dir" => entry = inode,
-            _ => synced.push(inode),
-        }
+    release.refused().unwrap();
+    assert!(!law.path("app/hirsel.lock").exists());
+
+    for (invocation, action, survival) in [
+        (2, Action::Observe, (true, true)),
+        (3, Action::OmitFileSync, (false, true)),
+        (4, Action::OmitDirectorySync, (true, false)),
+    ] {
+        let law = PackageLaw::new();
+        law.app("app", "");
+        let plan = Plan {
+            invocation,
+            action,
+            ..plan
+        };
+        let (controller, child) = launch(&law_compiler, &law, plan);
+        let completed = child.wait_with_output().unwrap();
+        assert!(completed.status.success(), "{completed:?}");
+        let lock = identity(law.path("app/hirsel.lock"));
+        let directory = identity(law.path("app"));
+        let expected = [
+            survival.0.then_some(Barrier::File(lock)),
+            survival.1.then_some(Barrier::Directory {
+                directory,
+                entry: Some(lock),
+            }),
+        ];
+        assert_eq!(
+            controller.package_barriers().unwrap(),
+            expected.into_iter().flatten().collect::<Vec<_>>(),
+            "{action:?}"
+        );
     }
-    assert_eq!(
-        entry, written,
-        "the lock's rename is not durable: {records}"
-    );
-    assert!(
-        synced.contains(&written),
-        "the lock's bytes are not durable: {records}"
-    );
 }
 
 #[test]

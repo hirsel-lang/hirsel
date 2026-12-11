@@ -211,12 +211,13 @@ def buck_outputs(*targets):
 def build_driver(destination, inputs):
     options = ["--locked", "--profile", "checked", "-p", DRIVER]
     env = os.environ.copy()
+    fault_env = dict(env, RUSTFLAGS=f"{env.get('RUSTFLAGS', '')} --cfg hirsel_fault_laws")
     harness = cargo_executable(["cargo", "test", *options, "--lib", "--no-run"], env, test=True)
     cli = ["--locked", "--profile", "checked", "-p", "hirsel-cli"]
     cli_harness = cargo_executable(["cargo", "test", *cli, "--lib", "--no-run"], env, test=True)
     package = cargo_executable(
         ["cargo", "test", "--locked", "--profile", "checked", "-p", "hirsel-cli-package", "--lib", "--no-run"],
-        env, test=True,
+        fault_env, test=True,
     )
     launcher = cargo_executable(
         ["cargo", "test", "--locked", "--profile", "checked", "-p", "hirsel-cli-launcher", "--lib", "--no-run"],
@@ -294,7 +295,6 @@ def build_driver(destination, inputs):
                 check=True, env=helper_env,
             )
 
-    fault_env = dict(env, RUSTFLAGS=f"{env.get('RUSTFLAGS', '')} --cfg hirsel_fault_laws")
     fault_cli = cargo_executable(["cargo", "test", *cli, "--lib", "--no-run"], fault_env, test=True)
     fault_compiler = cargo_executable(["cargo", "build", *cli_bin, "--bin", "hirsel"], fault_env, test=False)
     subprocess.run(
@@ -410,6 +410,7 @@ def run_driver(source, inputs, shard=0, shards=1):
         raise SystemExit("The place starter law requires Node")
     env = dict(os.environ, HIRSEL_JOBS="1", HIRSEL_LINK_KIT=str(kit),
                HIRSEL_DEV_TEST_DRIVER=str(source / "compiler"),
+               HIRSEL_PACKAGE_FAULT_COMPILER=str(source / "fault-compiler"),
                HIRSEL_REQUEST_TEST_HARNESS=str(source / "cli"),
                HIRSEL_PACK_HOST_TEST_HELPER=str(source / "pack_host"),
                HIRSEL_CORE_RT_SCRIPTED_RECORD_ARCHIVE=str(scripted_record),

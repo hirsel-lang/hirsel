@@ -494,6 +494,7 @@ impl Control {
             match stream.read(&mut buf[read..]) {
                 Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
                 Ok(n) => read += n,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) => return Err(timed_out(error)),
             }
         }

@@ -88,6 +88,7 @@ TEST_FILES_ENV = {
     "hirsel-cli-package-unittest": {
         "HIRSEL_PLACE_TEST_INSTALL": "//:place-test-install",
         "HIRSEL_DEV_TEST_DRIVER": "//:hirsel-cli-bin-hirsel",
+        "HIRSEL_PACKAGE_FAULT_COMPILER": "//:hirsel-cli-fault-laws",
         "HIRSEL_REQUEST_TEST_HARNESS": "//:hirsel-cli-unittest-harness",
         "HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic",
         "HIRSEL_LINK_KIT": "//tools/buck2/native-toolchain:kit",
