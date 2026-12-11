@@ -47,6 +47,8 @@ mod platform;
 pub(crate) mod prepared;
 #[cfg(test)]
 mod prepared_laws;
+#[cfg(test)]
+mod prepared_parity_laws;
 mod profiles;
 pub use platform::PlatformPack;
 pub(crate) use prepared::{PreparedLibrary, PreparedObjects};

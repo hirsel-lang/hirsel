@@ -155,7 +155,6 @@ pub(super) fn verify_packs<'a>(
                         },
                         verifier,
                         prepared,
-                        prepared,
                         &mut local_seen,
                         &mut engine_error,
                         &mut wf_error,
@@ -356,7 +355,6 @@ pub(super) fn verify_chunk(
                         true
                     },
                     verifier,
-                    prepared,
                     prepared,
                     &mut local_seen,
                     &mut engine_error,

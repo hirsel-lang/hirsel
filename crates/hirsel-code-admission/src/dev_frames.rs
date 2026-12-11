@@ -31,40 +31,10 @@ struct CachedBody {
     slots: Vec<SlotContract>,
     constant_slots: Vec<hirsel_core_ids::DefPath>,
     pack_export: bool,
+    has_pack_exports: bool,
     function_count: usize,
     engine_row: [u8; engine::ROW],
     wf_ok: bool,
-    /// Prepared coverage of the pair when these facts were checked: a covered
-    /// annex is read as a frame and a covered body skips WF, so the facts hold
-    /// only while the same coverage does.
-    coverage: Coverage,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct Coverage {
-    body: bool,
-    pair: bool,
-}
-
-impl Coverage {
-    fn of(pair: &BodyRef, prepared: Option<PreparedEvidence<'_>>) -> Self {
-        Self {
-            body: prepared.is_some_and(|p| p.covers(pair)),
-            pair: prepared.is_some_and(|p| p.covers_pair(pair)),
-        }
-    }
-}
-
-impl CachedBody {
-    /// Facts checked without coverage were checked in full; covered facts
-    /// replay only under the same coverage.
-    fn holds(&self, pair: &BodyRef, prepared: Option<PreparedEvidence<'_>>) -> bool {
-        let uncovered = Coverage {
-            body: false,
-            pair: false,
-        };
-        self.coverage == uncovered || self.coverage == Coverage::of(pair, prepared)
-    }
 }
 
 /// Verified facts retained between builds or serving admissions in one dev session.
@@ -81,13 +51,13 @@ pub struct DevFrames {
     /// Bodies a binding check decoded, by body key, with the bytes each charged.
     decoded: BTreeMap<Key, (Arc<DecodedBody>, usize)>,
     /// Constant-slot pairs whose slots bound these (claim, value object) rows
-    /// and whose bound body passed WF under this coverage.
+    /// and whose bound body passed WF.
     bound: BTreeSet<BoundFact>,
 }
 
 /// A constant-slot pair, the (claim, value object) each slot binds in slot
-/// order, and the coverage its bound body was checked under.
-pub(super) type BoundFact = (PairKey, Vec<(ContentHash, ContentHash)>, Coverage);
+/// order.
+pub(super) type BoundFact = (PairKey, Vec<(ContentHash, ContentHash)>);
 
 #[derive(Clone)]
 struct RetainedEntry {
@@ -179,16 +149,8 @@ impl<'a> Frames<'a> {
         }
     }
 
-    pub(super) fn bound_fact(
-        pair: &BodyRef,
-        values: Vec<(ContentHash, ContentHash)>,
-        prepared: Option<PreparedEvidence<'_>>,
-    ) -> BoundFact {
-        (
-            (key(&pair.body), key(&pair.annex)),
-            values,
-            Coverage::of(pair, prepared),
-        )
+    pub(super) fn bound_fact(pair: &BodyRef, values: Vec<(ContentHash, ContentHash)>) -> BoundFact {
+        ((key(&pair.body), key(&pair.annex)), values)
     }
 
     pub(super) fn group(
@@ -223,7 +185,6 @@ impl<'a> Frames<'a> {
         budget: &Debit<'_>,
         supports_tag: &mut impl FnMut(EngineTag) -> bool,
         verify_core: &VerifyCore<'_>,
-        trusted: Option<PreparedEvidence<'_>>,
         prepared: Option<PreparedEvidence<'_>>,
         seen_tags: &mut [u8; engine::ROW],
         first_engine_err: &mut Option<AdmissionError>,
@@ -231,7 +192,19 @@ impl<'a> Frames<'a> {
         entry_candidate: &mut Option<(usize, DecodedBody, Arc<Annex>)>,
         mut load: impl FnMut(ObjectKind, &ObjectRef, &Debit<'_>) -> Result<Vec<u8>, AdmissionError>,
     ) -> Result<BodySummary, AdmissionError> {
-        if let Some((cached, annex)) = self.reusable(pair, prepared) {
+        if let Some(summary) = installed_body(
+            root,
+            pair,
+            recipe,
+            budget,
+            prepared,
+            supports_tag,
+            seen_tags,
+            first_engine_err,
+        )? {
+            return Ok(summary);
+        }
+        if let Some((cached, annex)) = self.reusable(pair) {
             if self.reread {
                 let wire_scratch = budget.scratch();
                 load(ObjectKind::Body, &pair.body, &wire_scratch).map_err(|e| {
@@ -277,8 +250,6 @@ impl<'a> Frames<'a> {
             budget,
             supports_tag,
             verify_core,
-            trusted,
-            prepared,
             seen_tags,
             first_engine_err,
             first_wf_err,
@@ -298,7 +269,6 @@ impl<'a> Frames<'a> {
         budget: &Debit<'_>,
         supports_tag: &mut impl FnMut(EngineTag) -> bool,
         verify_core: &VerifyCore<'_>,
-        trusted: Option<PreparedEvidence<'_>>,
         prepared: Option<PreparedEvidence<'_>>,
         seen_tags: &mut [u8; engine::ROW],
         first_engine_err: &mut Option<AdmissionError>,
@@ -313,9 +283,21 @@ impl<'a> Frames<'a> {
             return Err(AdmissionError::Hash(pair.annex.hash));
         }
         check_hash(ObjectKind::Annex.hash(annex_bytes), pair.annex.hash)?;
+        if let Some(summary) = installed_body(
+            root,
+            pair,
+            recipe,
+            budget,
+            prepared,
+            supports_tag,
+            seen_tags,
+            first_engine_err,
+        )? {
+            return Ok(summary);
+        }
         // A repacked member can keep its verified pair. Authenticate its
         // current bytes before using the facts from its previous pack.
-        if let Some((cached, annex)) = self.reusable(pair, prepared) {
+        if let Some((cached, annex)) = self.reusable(pair) {
             drop((body_bytes, wire_scratch));
             self.replayed_packed_pairs += 1;
             return self.replay(
@@ -342,8 +324,6 @@ impl<'a> Frames<'a> {
             budget,
             supports_tag,
             verify_core,
-            trusted,
-            prepared,
             seen_tags,
             first_engine_err,
             first_wf_err,
@@ -364,8 +344,6 @@ impl<'a> Frames<'a> {
         budget: &Debit<'_>,
         supports_tag: &mut impl FnMut(EngineTag) -> bool,
         verify_core: &VerifyCore<'_>,
-        trusted: Option<PreparedEvidence<'_>>,
-        prepared: Option<PreparedEvidence<'_>>,
         seen_tags: &mut [u8; engine::ROW],
         first_engine_err: &mut Option<AdmissionError>,
         first_wf_err: &mut Option<AdmissionError>,
@@ -434,13 +412,13 @@ impl<'a> Frames<'a> {
         }
         let constant_slots = decoded.constant_slots.clone();
         let pack_export = decoded.module.functions[0].pack_export;
+        let has_pack_exports = decoded
+            .module
+            .functions
+            .iter()
+            .any(|f| f.pack_export && f.body.is_some());
         let function_count = decoded.module.functions.len();
-        let annex = if trusted.is_some_and(|p| p.covers_pair(pair)) {
-            Annex::read_frame(&annex_bytes, function_count, &body_scratch)
-        } else {
-            Annex::decode(&annex_bytes, &decoded.module, &body_scratch)
-        }
-        .map_err(|e| {
+        let annex = Annex::decode(&annex_bytes, &decoded.module, &body_scratch).map_err(|e| {
             AdmissionError::from(e).with_limit_context(
                 Some(root),
                 Some(ObjectKind::Annex),
@@ -455,32 +433,20 @@ impl<'a> Frames<'a> {
 
         let mut engine_row = [0u8; engine::ROW];
         let collect_row = self.previous.is_some();
-        if let Some(row) = trusted.and_then(|library| library.engine_row(pair.body.hash)) {
+        engine::visit(&decoded.module, |req| {
             if collect_row {
-                engine_row.copy_from_slice(row);
+                req.insert(&mut engine_row);
             }
-            engine::visit_installed(row, |req| {
-                check_requirement(req, &identity, seen_tags, first_engine_err)
-            })
-            .map_err(|e| {
-                e.with_limit_context(Some(root), Some(ObjectKind::Body), Some(pair.body.hash))
-            })?;
-        } else {
-            engine::visit(&decoded.module, |req| {
-                if collect_row {
-                    req.insert(&mut engine_row);
-                }
-                check_requirement(req, &identity, seen_tags, first_engine_err)
-            })
-            .map_err(|e| {
-                e.with_limit_context(Some(root), Some(ObjectKind::Body), Some(pair.body.hash))
-            })?;
-        }
+            check_requirement(req, &identity, seen_tags, first_engine_err)
+        })
+        .map_err(|e| {
+            e.with_limit_context(Some(root), Some(ObjectKind::Body), Some(pair.body.hash))
+        })?;
 
         let mut wf_ok = true;
-        if constant_slots.is_empty() && !self.verified_core(pair, prepared) {
+        if constant_slots.is_empty() && !self.verified_core(pair) {
             let wf_scratch = budget.scratch();
-            match verify_core.check(pair, &decoded, None, prepared, &wf_scratch) {
+            match verify_core.check(pair, &decoded, None, &wf_scratch) {
                 Ok(()) => {}
                 Err(err @ AdmissionError::Limit(..)) => {
                     return Err(err.with_limit_context(
@@ -523,10 +489,10 @@ impl<'a> Frames<'a> {
                     slots: slots.clone(),
                     constant_slots: constant_slots.clone(),
                     pack_export,
+                    has_pack_exports,
                     function_count,
                     engine_row,
                     wf_ok,
-                    coverage: Coverage::of(pair, prepared),
                 },
             );
             self.next.annexes.insert(
@@ -545,6 +511,7 @@ impl<'a> Frames<'a> {
             slots,
             constant_slots,
             pack_export,
+            has_pack_exports,
             function_count,
             has_entry_params,
             has_error_desc,
@@ -553,10 +520,10 @@ impl<'a> Frames<'a> {
         })
     }
 
-    fn verified_core(&self, pair: &BodyRef, prepared: Option<PreparedEvidence<'_>>) -> bool {
+    fn verified_core(&self, pair: &BodyRef) -> bool {
         self.previous
             .and_then(|prior| prior.bodies.get(&key(&pair.body)))
-            .is_some_and(|body| body.wf_ok && body.holds(pair, prepared))
+            .is_some_and(|body| body.wf_ok)
     }
 
     /// The previous facts for `pair` when they replay without decoding: an
@@ -564,18 +531,13 @@ impl<'a> Frames<'a> {
     /// holds. A constant-slot body's facts precede its binding, which
     /// [`Frames::bound_before`] replays. The Serve entry replays only from
     /// its retained decode.
-    fn reusable(
-        &self,
-        pair: &BodyRef,
-        prepared: Option<PreparedEvidence<'_>>,
-    ) -> Option<(&'a CachedBody, &'a AnnexSummary)> {
+    fn reusable(&self, pair: &BodyRef) -> Option<(&'a CachedBody, &'a AnnexSummary)> {
         let prior = self.previous?;
         let pair_key = (key(&pair.body), key(&pair.annex));
         let cached = prior.bodies.get(&pair_key.0)?;
         let annex = prior.annexes.get(&pair_key)?;
         let entry = || prior.entry.as_ref().is_some_and(|e| e.pair == pair_key);
-        (cached.wf_ok && cached.holds(pair, prepared) && (!annex.has_entry_params || entry()))
-            .then_some((cached, annex))
+        (cached.wf_ok && (!annex.has_entry_params || entry())).then_some((cached, annex))
     }
 
     /// Ask the engine the remembered questions of `pair` in body order and
@@ -630,6 +592,7 @@ impl<'a> Frames<'a> {
             slots: cached.slots.clone(),
             constant_slots: cached.constant_slots.clone(),
             pack_export: cached.pack_export,
+            has_pack_exports: cached.has_pack_exports,
             function_count: cached.function_count,
             has_entry_params: annex.has_entry_params,
             has_error_desc: annex.has_error_desc,
@@ -670,7 +633,6 @@ impl<'a> Frames<'a> {
         recipe: &Recipe,
         budget: &Debit<'_>,
         supports_tag: &mut impl FnMut(EngineTag) -> bool,
-        prepared: Option<PreparedEvidence<'_>>,
         seen_tags: &mut [u8; engine::ROW],
         first_engine_err: &mut Option<AdmissionError>,
         entry_candidate: &mut Option<(usize, DecodedBody, Arc<Annex>)>,
@@ -683,7 +645,7 @@ impl<'a> Frames<'a> {
         if prior.packs.get(&key(pack)) != Some(table)
             || !members
                 .iter()
-                .all(|&idx| self.reusable(&recipe.bodies[idx], prepared).is_some())
+                .all(|&idx| self.reusable(&recipe.bodies[idx]).is_some())
         {
             return Ok(false);
         }
@@ -702,7 +664,7 @@ impl<'a> Frames<'a> {
                 )
             })?;
             let (cached, annex) = self
-                .reusable(pair, prepared)
+                .reusable(pair)
                 .expect("checked above against unchanged previous frames");
             slots[idx] = Some(self.replay(
                 idx,
@@ -753,6 +715,53 @@ impl<'a> Frames<'a> {
         }
         Ok(value)
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn installed_body(
+    root: ContentHash,
+    pair: &BodyRef,
+    recipe: &Recipe,
+    budget: &Debit<'_>,
+    prepared: Option<PreparedEvidence<'_>>,
+    supports_tag: &mut impl FnMut(EngineTag) -> bool,
+    seen_tags: &mut [u8; engine::ROW],
+    first_engine_err: &mut Option<AdmissionError>,
+) -> Result<Option<BodySummary>, AdmissionError> {
+    let Some(prepared) = prepared else {
+        return Ok(None);
+    };
+    let Some((abi, requirements)) = prepared.member_abi(pair, budget).map_err(|error| {
+        error.with_limit_context(Some(root), Some(ObjectKind::Body), Some(pair.body.hash))
+    })?
+    else {
+        return Ok(None);
+    };
+    for code in requirements.as_chunks::<2>().0 {
+        check_requirement(
+            engine::Requirement::from_code(u16::from_le_bytes(*code))?,
+            &abi.identity,
+            recipe,
+            budget,
+            supports_tag,
+            seen_tags,
+            first_engine_err,
+        )?;
+    }
+    hirsel_meter::trace::count("admission installed pairs", 1);
+    Ok(Some(BodySummary {
+        identity: abi.identity,
+        signature: abi.signature,
+        slots: abi.slots,
+        constant_slots: Vec::new(),
+        pack_export: abi.pack_export,
+        has_pack_exports: abi.has_pack_exports,
+        function_count: abi.function_count,
+        has_entry_params: false,
+        has_error_desc: abi.has_error_desc,
+        export_decl: abi.export_decl,
+        values: Vec::new(),
+    }))
 }
 
 fn check_requirement(

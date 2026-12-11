@@ -70,7 +70,7 @@ pub fn visit(
 pub const ROW: usize = 164;
 
 impl Requirement {
-    fn code(self) -> u16 {
+    pub fn code(self) -> u16 {
         use EngineTag::*;
         match self {
             Self::Tag(tag) => {
@@ -89,7 +89,7 @@ impl Requirement {
             Self::InstalledBinding => 1283,
         }
     }
-    fn from_code(code: u16) -> Result<Self, AdmissionError> {
+    pub(super) fn from_code(code: u16) -> Result<Self, AdmissionError> {
         use EngineTag::*;
         let n = code as u8;
         Ok(match code / 256 {

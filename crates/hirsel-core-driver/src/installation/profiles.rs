@@ -282,6 +282,13 @@ impl Installed {
             .collect::<Vec<_>>();
         if !held.is_empty() {
             self.archive_image(compiler, scratch, &held, meter)?;
+            // Publish the proofs with the shipped libraries, before any application
+            // is selected. Each plain runtime has its own target's CoreIR.
+            for (flavour, target, _) in self.runtimes() {
+                if flavour == Flavour::PLAIN {
+                    Self::prepare_libraries(compiler, &self.root, target, None, &[])?;
+                }
+            }
         }
         Ok(())
     }

@@ -71,6 +71,8 @@ fn runtime_place_projection_reads_each_selected_pack_once() {
                     annex: crate::code_admission::AdmittedAnnex::decoded(Arc::new(annex)),
                     builtins: Vec::new(),
                     dependencies: Vec::new(),
+                    builtin_identities: Vec::new(),
+                    has_pack_exports: false,
                 },
             );
             if name != 'e' {
@@ -85,9 +87,10 @@ fn runtime_place_projection_reads_each_selected_pack_once() {
         units,
         addresses: Arc::new(addresses),
     };
-    let source = BodySource::store(store.clone(), None, &packs);
+    let source = Arc::new(BodySource::store(store.clone(), None, &packs));
     let mut decoded_order = Vec::new();
-    let projected = project_place(&serving, &bodies, &source, |identity, _, _, module| {
+    let projected = project_place(&serving, &bodies, &source, |identity, module| {
+        let module = module.into_module();
         assert_eq!(module.instances[0].definition, identity.definition);
         decoded_order.push(identity.definition.0.name.clone());
         Ok(AdmittedModule::owned(module))
@@ -154,9 +157,8 @@ inst n3 = app@1/main/c [] []
 inst n4 = app@1/main/d [] []
 fn f0 = n0 g0 {
   addr a0 = v0 : t1
-  addr a1 = a0 byte v1 : u8
-  addr a2 = a0 case 1 0 : t0
-  addr a3 = a2 field 0 : u8
+  addr a1 = a0 case 1 0 : t0
+  addr a2 = a1 field 0 : u8
 b0(v0: ptr(place t1)):
   step
   call f1 g1 ()
@@ -166,15 +168,12 @@ b0(v0: ptr(place t1)):
   call f3 g1 ()
   step
   call f4 g1 ()
-  v1: u64 = const 0
-  v2: u8 = const 1
-  v3: u8 = const 37
+  v1: u8 = const 37
   address a0
+  set_case a0, 1
   address a1
-  store a1, v2
   address a2
-  address a3
-  store a3, v3
+  store a2, v1
   return
 }
 fn f1 = n1 g1 extern

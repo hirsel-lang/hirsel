@@ -17,14 +17,6 @@ pub(crate) fn uleb(bytes: &mut Vec<u8>, mut value: u64) {
     bytes.push(value as u8);
 }
 
-pub fn encode_identity(identity: &Identity) -> Vec<u8> {
-    let empty = Module::default();
-    let mut order = ModuleOrder::new(&empty);
-    let mut out = Write::module(&mut order);
-    identity.write(&mut out);
-    out.bytes
-}
-
 // Closure identities hash rows followed by their referenced signatures and pointees.
 pub(crate) fn closure_hash(
     rows: &[ClosureRow],
@@ -55,6 +47,8 @@ pub use retained::{
 };
 pub use retained::{assembly_module, prepare_retained_assembly, retain, retained_annex};
 mod annex;
+mod member_abi;
+pub use member_abi::{MemberAbi, SlotContract, encode_identity};
 pub(crate) mod wire;
 use annex::annex_in_order;
 pub use annex::{Annex, EntryParameter, ExportDeclaration, HubSchemas, Site};

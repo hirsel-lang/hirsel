@@ -238,6 +238,10 @@ impl<'b> Debit<'b> {
     }
 
     /// Remaining byte allowance on the shared budget.
+    pub fn limit_depth(&self) -> usize {
+        self.budget.depth
+    }
+
     pub fn remaining_bytes(&self) -> usize {
         self.budget.bytes.get()
     }

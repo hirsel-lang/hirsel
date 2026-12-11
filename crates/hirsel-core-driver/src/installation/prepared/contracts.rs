@@ -9,8 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) struct Contract {
     hash: ContentHash,
-    signature: ContentHash,
-    slots: Vec<SlotContract>,
+    pub(super) signature: ContentHash,
+    pub(super) slots: Vec<SlotContract>,
 }
 
 impl Contract {

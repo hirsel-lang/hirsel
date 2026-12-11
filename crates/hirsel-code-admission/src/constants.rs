@@ -4,7 +4,6 @@
 use super::VerifyCore;
 use super::types::{BodySummary, bind_module_constants};
 use super::{AdmissionError, ObjectKey, ObjectKind, dev_frames, require_object};
-use crate::prepared::PreparedEvidence;
 use hirsel_core_ids::ContentHash;
 use hirsel_core_ir::address::Group;
 use hirsel_core_ir::decode::Debit;
@@ -26,7 +25,6 @@ pub(super) fn bind_constant_slots(
     budget: &Debit<'_>,
     closure: &mut ExactClosure<ObjectKey>,
     verify_core: &VerifyCore<'_>,
-    prepared: Option<PreparedEvidence<'_>>,
     first_wf_err: &mut Option<AdmissionError>,
     entry_candidate: &mut Option<(usize, DecodedBody, std::sync::Arc<Annex>)>,
     frames: &mut dev_frames::Frames<'_>,
@@ -83,7 +81,7 @@ pub(super) fn bind_constant_slots(
             })
             .collect::<Option<Vec<_>>>()
             .filter(|rows| rows.len() == body.constant_slots.len())
-            .map(|rows| dev_frames::Frames::bound_fact(pair, rows, prepared));
+            .map(|rows| dev_frames::Frames::bound_fact(pair, rows));
         if let Some(fact) = &fact
             && frames.bound_before(fact)
         {
@@ -105,7 +103,14 @@ pub(super) fn bind_constant_slots(
             continue;
         }
         let body_scratch = budget.scratch();
-        let mut decoded = load_body(at, &body_scratch)?;
+        let mut loaded;
+        let decoded = match entry_candidate.as_mut() {
+            Some((entry, decoded, _)) if *entry == at => decoded,
+            _ => {
+                loaded = load_body(at, &body_scratch)?;
+                &mut loaded
+            }
+        };
         let module = &mut decoded.module;
         let recipes = hirsel_core_layout::compute(&module.types)
             .map_err(|_| AdmissionError::Malformed("a constant slot's type has no layout"))?;
@@ -152,9 +157,8 @@ pub(super) fn bind_constant_slots(
         }
         match verify_core.check(
             pair,
-            &decoded,
+            decoded,
             fact.as_ref().map(|f| f.1.as_slice()),
-            prepared,
             &budget.scratch(),
         ) {
             Ok(()) => {
@@ -173,8 +177,6 @@ pub(super) fn bind_constant_slots(
                 first_wf_err.get_or_insert(err);
             }
         }
-        bind_entry_constants(entry_candidate, at, body);
-        drop((decoded, body_scratch));
     }
     Ok(())
 }

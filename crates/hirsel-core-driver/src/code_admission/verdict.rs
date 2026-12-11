@@ -168,9 +168,33 @@ impl AdmittedAnnex {
     }
 
     pub(crate) fn shared(&self) -> &Arc<Annex> {
+        match self.0.stored.as_ref() {
+            Some(stored) => self.shared_from(&stored.source),
+            None => self.0.decoded.get().expect("decoded annex"),
+        }
+    }
+
+    /// Reopen lazy annexes against the assembly attempt's lease. A live verdict
+    /// can outlast the staging paths of the attempt that admitted it.
+    pub(crate) fn for_source(&self, source: &Arc<BodySource>) -> Self {
+        let Some(stored) = self.0.stored.as_ref() else {
+            return self.clone();
+        };
+        if Arc::ptr_eq(&stored.source, source) || self.0.decoded.get().is_some() {
+            return self.clone();
+        }
+        Self::stored(
+            source.clone(),
+            stored.code,
+            stored.functions,
+            stored.declaration.clone(),
+        )
+    }
+
+    pub(crate) fn shared_from(&self, source: &BodySource) -> &Arc<Annex> {
         self.0.decoded.get_or_init(|| {
             let stored = self.0.stored.as_ref().expect("stored annex");
-            Self::decode(&stored.source, &stored.code, stored.functions)
+            Self::decode(source, &stored.code, stored.functions)
         })
     }
 
@@ -198,6 +222,8 @@ pub(crate) struct AssemblyUnit<M> {
     pub annex: AdmittedAnnex,
     pub builtins: Vec<u32>,
     pub dependencies: Vec<ContentHash>,
+    pub builtin_identities: Vec<Identity>,
+    pub has_pack_exports: bool,
 }
 
 pub(crate) struct ExportClosure<M> {
@@ -321,6 +347,7 @@ impl VerifiedRelease {
                 slots,
                 constant_slots,
                 function_count,
+                has_pack_exports,
                 values,
                 export_decl,
                 ..
@@ -330,11 +357,13 @@ impl VerifiedRelease {
                 Group::member_address(self.group_hashes[index], i as u32),
             );
             let mut builtins = Vec::new();
+            let mut builtin_identities = Vec::new();
             for (slot, binding) in slots.iter().zip(&member.slots) {
                 if let Binding::Builtin(number) = binding {
                     let address =
                         hirsel_core_ir::builtin_address(&slot.identity).expect("admitted builtin");
                     addresses.insert(slot.identity.clone(), address);
+                    builtin_identities.push(slot.identity.clone());
                     builtins.push(*number);
                 }
             }
@@ -366,6 +395,8 @@ impl VerifiedRelease {
                     values,
                     annex,
                     builtins,
+                    builtin_identities,
+                    has_pack_exports,
                 },
             );
         }
@@ -576,7 +607,7 @@ impl AdmissionStore {
                     let pass = Arc::new(ServingClosure {
                         root,
                         limits: *limits,
-                        export: verified.serving(false),
+                        export: verified.serving(true),
                         place,
                         requirements: observed.1.into_inner(),
                     });

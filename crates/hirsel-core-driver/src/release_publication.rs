@@ -687,6 +687,22 @@ impl CheckProduct {
                     }
                 }
                 if added {
+                    let mut installed_groups = Vec::new();
+                    for (&hash, group) in &inline_groups {
+                        if library.contains(ObjectKind::Group, hash)
+                            && bodies
+                                .get(&group.body)
+                                .is_some_and(|body| library.covers(body))
+                        {
+                            installed_groups.push(hash);
+                        }
+                    }
+                    for hash in installed_groups {
+                        let group = inline_groups.remove(&hash).expect("selected group");
+                        let bytes = group.to_group().encode();
+                        let object = store.put_addressed(ObjectKind::Group, hash, &bytes)?;
+                        groups.insert(hash, object);
+                    }
                     prepared.push(digest);
                 }
             }

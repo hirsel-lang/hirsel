@@ -1,8 +1,7 @@
 use crate::{ObjectKey, ObjectKind};
 use hirsel_core_ids::ContentHash;
-use hirsel_core_ir::decode::{Debit, DecodeError, DecodeLimit};
-use hirsel_core_ir::normal::{DecodedBody, Slot};
-use hirsel_core_ir::{FuncId, Identity};
+use hirsel_core_ir::Identity;
+use hirsel_core_ir::decode::{DecodeError, DecodeLimit};
 use std::{fmt, io, sync::Arc};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -187,37 +186,7 @@ impl From<io::Error> for AdmissionError {
     }
 }
 
-#[derive(Clone)]
-pub struct SlotContract {
-    pub identity: Identity,
-    pub signature: Option<ContentHash>,
-    pub func: Option<FuncId>,
-}
-
-impl SlotContract {
-    pub fn read_all(
-        decoded: &mut DecodedBody,
-        budget: &Debit<'_>,
-    ) -> Result<Vec<Self>, DecodeError> {
-        let mut slots = Vec::new();
-        budget.reserve(&mut slots, decoded.slots.len())?;
-        for index in 0..decoded.slots.len() {
-            let identity = decoded.slot_identity(index, budget)?;
-            let (signature, func) = match decoded.slots[index] {
-                Slot::External(function) => {
-                    (Some(decoded.signature(function, budget)?), Some(function))
-                }
-                Slot::Builtin(_) => (None, None),
-            };
-            slots.push(SlotContract {
-                identity,
-                signature,
-                func,
-            });
-        }
-        Ok(slots)
-    }
-}
+pub use hirsel_core_ir::normal::SlotContract;
 
 /// Compact verified metadata for one recipe body; decoded `Module` and `Annex`
 /// payloads are dropped immediately after per-body streaming verification.
@@ -228,6 +197,7 @@ pub struct BodySummary {
     pub slots: Vec<SlotContract>,
     pub constant_slots: Vec<hirsel_core_ids::DefPath>,
     pub(super) pack_export: bool,
+    pub has_pack_exports: bool,
     pub function_count: usize,
     pub(super) has_entry_params: bool,
     pub(super) has_error_desc: bool,

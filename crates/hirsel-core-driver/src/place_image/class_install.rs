@@ -73,7 +73,9 @@ fn stored(source: &Arc<BodySource>, unit: &AssemblyUnit<()>) -> AssemblyUnit<Adm
         values: unit.values.clone(),
         builtins: unit.builtins.clone(),
         dependencies: Vec::new(),
-        annex: unit.annex.clone(),
+        builtin_identities: unit.builtin_identities.clone(),
+        has_pack_exports: unit.has_pack_exports,
+        annex: unit.annex.for_source(source),
         module: AdmittedModule::new(source.clone(), unit.code, unit.values.clone()),
     }
 }
@@ -258,6 +260,12 @@ fn project_helper<'a>(
                 values: unit.values.clone(),
                 builtins: unit.builtins.clone(),
                 dependencies: Vec::new(),
+                builtin_identities: unit.builtin_identities.clone(),
+                has_pack_exports: row
+                    .module
+                    .functions
+                    .iter()
+                    .any(|f| f.pack_export && f.body.is_some()),
             },
         );
     }
@@ -282,8 +290,9 @@ fn project_member(
         .iter()
         .map(|f| module.identity(f.instance))
         .collect();
-    let added = bind_module(&mut module, &unit.annex, Some(&private_id.symbol()));
-    let bound = binding::Bound::of(&unit.annex, Some(added));
+    let annex = unit.annex.shared_from(source);
+    let added = bind_module(&mut module, annex, Some(&private_id.symbol()));
+    let bound = binding::Bound::of(annex, Some(added));
     let map =
         binding::projected_positions(&BTreeMap::from([(private_id.clone(), Arc::new(bound))]))?;
     // Capture revisions before specializing: the program observes the revision

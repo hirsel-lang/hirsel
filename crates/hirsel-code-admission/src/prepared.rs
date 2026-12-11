@@ -1,15 +1,16 @@
 //! Bounded read and authenticated lookup of install-time Core evidence.
-use super::{AdmissionError, Limit, LimitContext, ObjectKind, engine};
+use super::{AdmissionError, Limit, LimitContext, ObjectKind};
 use hirsel_core_ids::ContentHash;
 use hirsel_core_ir::{
-    decode::Debit,
+    decode::{Debit, NESTING},
+    normal::MemberAbi,
     release_recipe::{BodyRef, Recipe},
 };
 use std::{io::Read, path::Path};
 
 pub fn digest(compiler: ContentHash, target: &str, bytes: &[u8]) -> ContentHash {
     ContentHash::of_parts(
-        "hirsel.prepared-library.v4",
+        "hirsel.prepared-library.v5",
         [compiler.0.as_slice(), target.as_bytes(), bytes],
     )
 }
@@ -21,9 +22,10 @@ pub struct PreparedIndex {
     body_offset: usize,
     annex_offset: usize,
     pair_offset: usize,
-    engine_offset: usize,
+    abi_offset: usize,
     projection_offset: usize,
     member_offset: usize,
+    abi_data: usize,
 }
 
 impl PreparedIndex {
@@ -33,7 +35,9 @@ impl PreparedIndex {
         let offsets = self.index[self.projection_offset..self.member_offset]
             .as_chunks::<8>()
             .0;
-        let members = self.index[self.member_offset..].as_chunks::<4>().0;
+        let members = self.index[self.member_offset..self.abi_data]
+            .as_chunks::<4>()
+            .0;
         // The install record's digest authenticates the producer's offsets and ordinals.
         let start = u64::from_le_bytes(offsets[at]) as usize;
         let end = u64::from_le_bytes(offsets[at + 1]) as usize;
@@ -44,25 +48,34 @@ impl PreparedIndex {
         )
     }
 
-    pub fn engine_row(&self, body: ContentHash) -> Option<&[u8]> {
-        let hashes = self.index[self.body_offset..self.annex_offset]
-            .as_chunks::<32>()
-            .0;
-        let i = hashes.binary_search(&body.0).ok()?;
-        let start = self.engine_offset + i * engine::ROW;
-        Some(&self.index[start..start + engine::ROW])
-    }
-
-    pub fn covers_pair(&self, pair: &BodyRef) -> bool {
+    fn pair_abi(&self, pair: &BodyRef) -> Option<&[u8]> {
         let bodies = self.index[self.body_offset..self.annex_offset]
             .as_chunks::<32>()
             .0;
-        bodies.binary_search(&pair.body.hash.0).is_ok_and(|i| {
-            self.index[self.pair_offset..self.engine_offset]
-                .as_chunks::<32>()
-                .0[i]
-                == pair.annex.hash.0
-        })
+        let at = bodies.binary_search(&pair.body.hash.0).ok()?;
+        let pairs = self.index[self.pair_offset..self.abi_offset]
+            .as_chunks::<32>()
+            .0;
+        if pairs[at] != pair.annex.hash.0 {
+            return None;
+        }
+        let offsets = self.index[self.abi_offset..self.projection_offset]
+            .as_chunks::<8>()
+            .0;
+        let start = u64::from_le_bytes(offsets[at]) as usize;
+        let end = u64::from_le_bytes(offsets[at + 1]) as usize;
+        let abi = &self.index[self.abi_data + start..self.abi_data + end];
+        let lengths = abi[..16].as_chunks::<8>().0;
+        if u64::from_le_bytes(lengths[0]) != pair.body.len
+            || u64::from_le_bytes(lengths[1]) != pair.annex.len
+        {
+            return None;
+        }
+        Some(&abi[16..])
+    }
+
+    pub fn covers_pair(&self, pair: &BodyRef) -> bool {
+        self.pair_abi(pair).is_some()
     }
 
     pub fn covers(&self, body: &BodyRef) -> bool {
@@ -91,16 +104,28 @@ impl<'a> PreparedEvidence<'a> {
         self.0.iter().find_map(|library| library.projected(group))
     }
 
-    pub(crate) fn engine_row(self, body: ContentHash) -> Option<&'a [u8]> {
-        self.0.iter().find_map(|library| library.engine_row(body))
-    }
-
-    pub(crate) fn covers_pair(self, pair: &BodyRef) -> bool {
-        self.0.iter().any(|library| library.covers_pair(pair))
-    }
-
-    pub(crate) fn covers(self, body: &BodyRef) -> bool {
-        self.0.iter().any(|library| library.covers(body))
+    pub(crate) fn member_abi(
+        self,
+        pair: &BodyRef,
+        budget: &Debit<'_>,
+    ) -> Result<Option<(MemberAbi, &'a [u8])>, AdmissionError> {
+        if budget.limit_depth() < NESTING {
+            return Ok(None);
+        }
+        let Some(bytes) = self.0.iter().find_map(|library| library.pair_abi(pair)) else {
+            return Ok(None);
+        };
+        if bytes[0] != 0 {
+            return Ok(None);
+        }
+        let bytes = &bytes[1..];
+        let counts = bytes[..16].as_chunks::<8>().0;
+        let limit = |_| AdmissionError::Binding("prepared member debit");
+        budget.charge_members(usize::try_from(u64::from_le_bytes(counts[0])).map_err(limit)?)?;
+        budget.charge_slots(usize::try_from(u64::from_le_bytes(counts[1])).map_err(limit)?)?;
+        let count = u16::from_le_bytes(bytes[16..18].try_into().unwrap()) as usize;
+        let (requirements, abi) = bytes[18..].split_at(count * 2);
+        Ok(Some((MemberAbi::decode(abi, budget)?, requirements)))
     }
 }
 
@@ -126,7 +151,7 @@ impl PreparedIndex {
                 },
             )
         })?;
-        if len < 64 || !len.is_multiple_of(4) {
+        if len < 72 {
             return Err(AdmissionError::Binding("prepared library length"));
         }
         let mut bytes = Vec::new();
@@ -156,22 +181,31 @@ impl PreparedIndex {
         let body_offset = end(56, groups, 32)?;
         let annex_offset = end(body_offset, bodies, 32)?;
         let pair_offset = end(annex_offset, annexes, 32)?;
-        let engine_offset = end(pair_offset, bodies, 32)?;
-        let projection_offset = end(engine_offset, bodies, engine::ROW)?;
+        let abi_offset = end(pair_offset, bodies, 32)?;
+        let projection_offset = end(abi_offset, bodies.checked_add(1).ok_or_else(invalid)?, 8)?;
         let member_offset = end(
             projection_offset,
             groups.checked_add(1).ok_or_else(invalid)?,
             8,
         )?;
+        let last = |end: usize| {
+            usize::try_from(u64::from_le_bytes(bytes[end - 8..end].try_into().unwrap()))
+                .map_err(|_| invalid())
+        };
+        let abi_data = end(member_offset, last(member_offset)?, 4)?;
+        if end(abi_data, last(projection_offset)?, 1)? != len {
+            return Err(invalid());
+        }
         budget.check()?;
         Ok(PreparedIndex {
             index: bytes,
             body_offset,
             annex_offset,
             pair_offset,
-            engine_offset,
+            abi_offset,
             projection_offset,
             member_offset,
+            abi_data,
         })
     }
 }

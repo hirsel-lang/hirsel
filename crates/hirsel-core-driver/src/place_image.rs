@@ -496,21 +496,13 @@ fn assemble_place_closure(
             preflight.clone(),
         ];
         for (identity, unit) in ordered {
-            let module = if unit.module.is_owned() {
-                Cow::Borrowed(unit.module.module())
-            } else {
-                Cow::Owned(unit.module.decode_fresh())
-            };
-            activation::collect_bindings(&module, &mut table)?;
-            if &identity != entry
-                && module
-                    .functions
-                    .iter()
-                    .any(|f| f.pack_export && f.body.is_some())
-            {
-                entered.push(identity.clone());
+            if unit.has_pack_exports {
+                let module = unit.module.transient();
+                activation::collect_bindings(&module, &mut table)?;
+                if &identity != entry {
+                    entered.push(identity.clone());
+                }
             }
-            drop(module);
             let module = if unit.module.is_owned() {
                 UnitModule::Decoded(Box::new(unit.module.into_module()))
             } else {

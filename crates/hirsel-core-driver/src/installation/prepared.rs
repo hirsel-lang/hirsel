@@ -15,7 +15,8 @@ mod projections;
 struct PreparedBody {
     code: Arc<[u8]>,
     annex: ContentHash,
-    requirements: [u8; engine::ROW],
+    annex_len: u64,
+    abi: Vec<u8>,
 }
 
 pub(crate) struct PreparedLibrary {
@@ -44,21 +45,50 @@ impl PreparedLibrary {
         code: &Arc<[u8]>,
         annex: Vec<u8>,
     ) -> Result<(), AdmissionError> {
-        let budget_budget = crate::code_admission::limits::local_budget();
-        let budget = budget_budget.debit();
+        let limits = crate::code_admission::limits::local_budget();
+        let budget = limits.debit();
         let mut decoded = normal::decode(code, &budget)?;
         if decoded.constant_slots.is_empty() {
-            hirsel_core_ir::wf::metering_with_budget(&decoded.module, &budget)?;
             let hash = ObjectKind::Body.hash(code);
             let identity = decoded.identity(FuncId(0), &budget)?;
             let contract = contracts::Contract::read(&mut decoded, hash, &budget)?;
-            let mut requirements = [0; engine::ROW];
-            engine::visit(&decoded.module, |r| {
-                r.insert(&mut requirements);
+            let verified_annex = normal::Annex::decode(&annex, &decoded.module, &budget)?;
+            hirsel_core_ir::wf::metering_with_budget(&decoded.module, &budget.scratch())?;
+            let mut requirements = Vec::new();
+            let mut seen = [false; engine::ROW * 8];
+            engine::visit(&decoded.module, |requirement| {
+                let code = requirement.code();
+                if !std::mem::replace(&mut seen[usize::from(code)], true) {
+                    requirements.push(code);
+                }
                 Ok(())
             })?;
-            normal::Annex::decode(&annex, &decoded.module, &budget)?;
+            let mut abi = vec![u8::from(verified_annex.1.is_some())];
+            abi.extend_from_slice(&(limits.used_members() as u64).to_le_bytes());
+            abi.extend_from_slice(&(limits.used_slots() as u64).to_le_bytes());
+            abi.extend_from_slice(&(requirements.len() as u16).to_le_bytes());
+            for code in requirements {
+                abi.extend_from_slice(&code.to_le_bytes());
+            }
+            abi.extend_from_slice(
+                &normal::MemberAbi {
+                    identity: identity.clone(),
+                    signature: contract.signature,
+                    slots: contract.slots.clone(),
+                    pack_export: decoded.module.functions[0].pack_export,
+                    has_pack_exports: decoded
+                        .module
+                        .functions
+                        .iter()
+                        .any(|f| f.pack_export && f.body.is_some()),
+                    function_count: decoded.module.functions.len(),
+                    has_error_desc: verified_annex.2.is_some(),
+                    export_decl: verified_annex.3,
+                }
+                .encode(),
+            );
             let annex_hash = ObjectKind::Annex.hash(&annex);
+            let annex_len = annex.len() as u64;
             self.contracts.insert(identity, contract);
             self.annexes.entry(annex_hash).or_insert(annex);
             self.bodies.insert(
@@ -66,7 +96,8 @@ impl PreparedLibrary {
                 PreparedBody {
                     code: code.clone(),
                     annex: annex_hash,
-                    requirements,
+                    annex_len,
+                    abi,
                 },
             );
         }
@@ -99,10 +130,18 @@ impl PreparedLibrary {
         for unit in self.bodies.values() {
             bytes.extend_from_slice(&unit.annex.0);
         }
+        let mut offset = 0u64;
         for unit in self.bodies.values() {
-            bytes.extend_from_slice(&unit.requirements);
+            bytes.extend_from_slice(&offset.to_le_bytes());
+            offset += 16 + unit.abi.len() as u64;
         }
+        bytes.extend_from_slice(&offset.to_le_bytes());
         projections::write(&groups, &mut bytes)?;
+        for unit in self.bodies.values() {
+            bytes.extend_from_slice(&(unit.code.len() as u64).to_le_bytes());
+            bytes.extend_from_slice(&unit.annex_len.to_le_bytes());
+            bytes.extend_from_slice(&unit.abi);
+        }
         let digest = digest(self.compiler, &self.target, &bytes);
         install_file(&bytes, &path(root, digest), 0o444)?;
         Ok(digest)
@@ -122,7 +161,9 @@ pub(crate) struct PreparedObjects {
 
 impl PreparedObjects {
     pub(crate) fn covers(&self, body: &BodyRef) -> bool {
-        self.libraries.iter().any(|library| library.covers(body))
+        self.libraries
+            .iter()
+            .any(|library| library.covers_pair(body))
     }
 
     pub(crate) fn contains(&self, kind: ObjectKind, hash: ContentHash) -> bool {

@@ -73,6 +73,11 @@ impl crate::code_admission::RuntimeRelease {
         lease: &crate::code_admission::ReleaseLease<'_>,
         options: &NativeOptions,
     ) -> Result<BuildProduct, NativeStop> {
+        if lease.root() != self.root() {
+            return Err(
+                AdmissionError::Binding("Place assembly lease differs from its release").into(),
+            );
+        }
         let main = self.recipe().serve().expect("admitted Serve");
         let Role::Serve(wire::Serve::Place(placement)) = &main.role else {
             return Err(NativeStop::Entry(
@@ -105,18 +110,11 @@ impl crate::code_admission::RuntimeRelease {
             &self.closure.export,
             &place.bodies,
             &body_source,
-            |identity, source, bytes, mut module| {
+            |identity, module| {
                 let Some(facts) = precomputed_facts.as_mut() else {
-                    return Ok(AdmittedModule::verified_bytes(bytes, source.values.clone()));
+                    return Ok(module);
                 };
-                if !source.values.is_empty() {
-                    let bindings: Vec<_> = source
-                        .values
-                        .iter()
-                        .map(|(path, value)| (path.clone(), (**value).clone()))
-                        .collect();
-                    crate::instances::bind_values(&mut module, &bindings);
-                }
+                let module = module.into_module();
                 // Stream non-entry, non-view Core IR. Emission loads cold
                 // modules from the body source as it needs them.
                 let fact = place_members::Facts::compute(&module)?;
@@ -166,13 +164,8 @@ impl crate::code_admission::RuntimeRelease {
 pub(super) fn project_place(
     serving: &ExportClosure<()>,
     bodies: &[ContentHash],
-    source: &BodySource,
-    mut prepare: impl FnMut(
-        &Identity,
-        &AssemblyUnit<()>,
-        Vec<u8>,
-        Module,
-    ) -> Result<AdmittedModule, NativeStop>,
+    source: &Arc<BodySource>,
+    mut prepare: impl FnMut(&Identity, AdmittedModule) -> Result<AdmittedModule, NativeStop>,
 ) -> Result<ExportClosure<AdmittedModule>, NativeStop> {
     let mut ordered: Vec<_> = serving
         .units
@@ -187,30 +180,26 @@ pub(super) fn project_place(
     let mut addresses = BTreeMap::new();
     for (identity, unit) in ordered {
         addresses.insert(identity.clone(), serving.addresses[identity]);
-        let bytes = source.read_body(&unit.code)?;
-        let decoded = normal::decode(
-            &bytes,
-            &crate::code_admission::limits::local_budget().debit(),
-        )
-        .map_err(AdmissionError::from)?;
-        for slot in decoded.slots {
-            if let normal::Slot::Builtin(definition) = slot {
-                let target = Identity::plain(definition);
-                if let Some(&address) = serving.addresses.get(&target) {
-                    addresses.insert(target, address);
-                }
-            }
+        for builtin in &unit.builtin_identities {
+            addresses.insert(builtin.clone(), serving.addresses[builtin]);
         }
-        let module = prepare(identity, unit, bytes, decoded.module)?;
+        let module = if unit.code.pack.is_some() {
+            AdmittedModule::verified_bytes(source.read_body(&unit.code)?, unit.values.clone())
+        } else {
+            AdmittedModule::new(source.clone(), unit.code, unit.values.clone())
+        };
+        let module = prepare(identity, module)?;
         units.insert(
             identity.clone(),
             AssemblyUnit {
                 code: unit.code,
                 module,
                 values: unit.values.clone(),
-                annex: unit.annex.clone(),
+                annex: unit.annex.for_source(source),
                 builtins: unit.builtins.clone(),
                 dependencies: unit.dependencies.clone(),
+                builtin_identities: unit.builtin_identities.clone(),
+                has_pack_exports: unit.has_pack_exports,
             },
         );
     }
