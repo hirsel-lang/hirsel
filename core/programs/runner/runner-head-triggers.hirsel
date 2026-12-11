@@ -11,6 +11,13 @@ pub type FencedRefusal: send = Refusal(TriggerCallError) | BodyOutcome(Outcome)
 
 type TriggerAction: send =
     Invoke(triggers.Attempt, Bytes, Bytes, Sender[Result[Outcome, TriggerCallError]])
+    | InvokeFinish(
+        triggers.Attempt,
+        Bytes,
+        Bytes,
+        triggers.Terminal,
+        Sender[Result[Outcome, TriggerCallError]],
+    )
     | Boundary(triggers.Attempt, Sender[Result[(), TriggerCallError]])
     | MarkHold(triggers.Attempt, u64, Bytes, Bytes, Sender[Result[(), TriggerCallError]])
     | Snap(triggers.Attempt, Sender[Result[(store.Reader, store.Snapshot), TriggerCallError]])
@@ -61,6 +68,30 @@ pub fn trigger_call(
         ) -> TriggerAction {
             let (take wanted, take value) = take p
             Invoke(a, take wanted, take value, take to)
+        },
+    )
+}
+
+/// Runs a fenced attempt entry and, if and only if that entry commits `Ok`, atomically
+/// finishes the current trigger attempt in the same Store transaction (eliminating the
+/// follow-up standalone `triggers.finish` commit). For `Work::Obligation`, `store.triggers.outcomes`
+/// is elided and only the pending row deletion commits alongside the settlement writes.
+pub fn trigger_call_finish(
+    ctx: TriggerContext,
+    take key: Bytes,
+    take arg: Bytes,
+    take terminal: triggers.Terminal,
+) -> Result[Outcome, TriggerCallError] waits {
+    trigger_request(
+        ctx,
+        (take key, take arg, take terminal),
+        fn(
+            a: triggers.Attempt,
+            take p: (Bytes, Bytes, triggers.Terminal),
+            take to: Sender[Result[Outcome, TriggerCallError]],
+        ) -> TriggerAction {
+            let (take wanted, take value, take term) = take p
+            InvokeFinish(a, take wanted, take value, take term, take to)
         },
     )
 }
@@ -952,6 +983,9 @@ fn finish_trigger[G: send, H: shareable + inert + send](
     a: triggers.Attempt,
     outcome: triggers.Terminal,
 ) -> Result[(), store.Error] waits {
+    if !triggers.can_finish(store.reader(hd.db)?, store.snapshot(hd.db), drive.tables, a)? {
+        return Ok(())
+    }
     let settled = store.run(
         mut hd.db,
         None,
@@ -1238,6 +1272,22 @@ fn answer_trigger[G: send, H: shareable + inert + send](
             }
             let _ = channel.send(answer, take reply)
         },
+        InvokeFinish(a, take key, take arg, take terminal, take answer) => {
+            let reply: Result[Outcome, TriggerCallError] = if stopped {
+                Error(Closed)
+            } else {
+                trigger_effect_with_finish(
+                    mut hd,
+                    drive.tables,
+                    drive.author,
+                    a,
+                    key,
+                    arg,
+                    Some(take terminal),
+                )?
+            }
+            let _ = channel.send(answer, take reply)
+        },
         Boundary(a, take answer) => {
             let reply: Result[(), TriggerCallError] = if stopped {
                 Error(Closed)
@@ -1331,6 +1381,19 @@ fn mark_trigger_hold[G: send, H: shareable + inert + send](
     }
 }
 
+fn finish_attempt_in_tx(
+    mut tx: store.Tx,
+    tables: triggers.Tables,
+    a: triggers.Attempt,
+    terminal: triggers.Terminal,
+) -> Result[(), FencedRefusal] {
+    match triggers.finish_if_open(mut tx, tables, a, terminal) {
+        Ok(()) => Ok(()),
+        Error(Store(take problem)) => Error(Refusal(Store(take problem))),
+        Error(_) => Error(Refusal(StaleAttempt)),
+    }
+}
+
 fn trigger_effect[G: send, H: shareable + inert + send](
     mut hd: Head[G, H],
     trigger_tables: triggers.Tables,
@@ -1338,6 +1401,18 @@ fn trigger_effect[G: send, H: shareable + inert + send](
     a: triggers.Attempt,
     key: Bytes,
     arg: Bytes,
+) -> Result[Result[Outcome, TriggerCallError], store.Error] waits {
+    trigger_effect_with_finish(mut hd, trigger_tables, author, a, key, arg, None)
+}
+
+fn trigger_effect_with_finish[G: send, H: shareable + inert + send](
+    mut hd: Head[G, H],
+    trigger_tables: triggers.Tables,
+    author: Caller,
+    a: triggers.Attempt,
+    key: Bytes,
+    arg: Bytes,
+    take finish: Option[triggers.Terminal],
 ) -> Result[Result[Outcome, TriggerCallError], store.Error] waits {
     reserve_event_turn(mut hd, key)?
     let mut emitted: Option[(store.Snapshot, Arc[Emission])] = None
@@ -1355,10 +1430,21 @@ fn trigger_effect[G: send, H: shareable + inert + send](
                 trigger_tables,
                 a,
                 arg,
+                take finish,
             )?
             Ok(unpack_event_local(take ran, take before, mut emitted))
         },
-        _ => apply_attempt(mut hd.db, hd.r, hd.h, trigger_tables, author, a, key, arg),
+        _ => apply_attempt_with_finish(
+            mut hd.db,
+            hd.r,
+            hd.h,
+            trigger_tables,
+            author,
+            a,
+            key,
+            arg,
+            take finish,
+        ),
     }
     match take invoked {
         Ok(Committed(store.Done(value: take value, ticket: ticket, ..))) => {
@@ -1445,6 +1531,20 @@ pub fn apply_attempt[G: send, H: shareable + inert + send](
     key: Bytes,
     arg: Bytes,
 ) -> Result[store.Outcome[Outcome, FencedRefusal], store.Error] waits {
+    apply_attempt_with_finish(mut db, registered, h, trigger_tables, author, a, key, arg, None)
+}
+
+pub fn apply_attempt_with_finish[G: send, H: shareable + inert + send](
+    mut db: store.Db,
+    registered: Registry[G, H],
+    h: H,
+    trigger_tables: triggers.Tables,
+    author: Caller,
+    a: triggers.Attempt,
+    key: Bytes,
+    arg: Bytes,
+    take finish: Option[triggers.Terminal],
+) -> Result[store.Outcome[Outcome, FencedRefusal], store.Error] waits {
     match registered_adapter(registered, key) {
         Some(
             Transact(_, s, _, go),
@@ -1455,7 +1555,17 @@ pub fn apply_attempt[G: send, H: shareable + inert + send](
                 mut draft: store.BodyDraft,
                 writes: store.WriteIndexes,
             ) -> Result[Outcome, FencedRefusal] {
-                (go.attempt)(mut draft, writes, h, author, trigger_tables, a, arg)
+                let outcome = (go.attempt)(mut draft, writes, h, author, trigger_tables, a, arg)?
+                if let Some(terminal) = view finish {
+                    store.apply_body(
+                        mut draft,
+                        writes,
+                        scoped fn(mut tx: store.Tx) -> Result[(), FencedRefusal] {
+                            finish_attempt_in_tx(mut tx, trigger_tables, a, terminal)
+                        },
+                    )?
+                }
+                Ok(take outcome)
             },
         ),
         Some(
@@ -1467,7 +1577,17 @@ pub fn apply_attempt[G: send, H: shareable + inert + send](
                 mut draft: store.BodyDraft,
                 writes: store.WriteIndexes,
             ) -> Result[Outcome, FencedRefusal] {
-                go(mut draft, writes, h, trigger_tables, a, arg)
+                let outcome = go(mut draft, writes, h, trigger_tables, a, arg)?
+                if let Some(terminal) = view finish {
+                    store.apply_body(
+                        mut draft,
+                        writes,
+                        scoped fn(mut tx: store.Tx) -> Result[(), FencedRefusal] {
+                            finish_attempt_in_tx(mut tx, trigger_tables, a, terminal)
+                        },
+                    )?
+                }
+                Ok(take outcome)
             },
         ),
         _ => store.run(

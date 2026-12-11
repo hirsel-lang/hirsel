@@ -559,6 +559,63 @@ pub fn pending_destination(p: Pending) -> Destination {
     Destination(path: clone(p.def.path), schema: clone(p.def.schema), granted: p.def.granted)
 }
 
+fn scan_max_index[V](
+    tx: store.Tx,
+    table: store.Table[TriggerKey, V],
+    origin_id: u32,
+    version: u64,
+    found0: bool,
+    max0: u64,
+) -> Result[(bool, u64), Error] {
+    let mut found = found0
+    let mut max_index = max0
+    let low = TriggerKey(origin: origin_id, version: version, index: 0u64)
+    let high: store.Bound[TriggerKey] = match int.checked_add(version, 1u64) {
+        Some(next_v) => Excluded(TriggerKey(origin: origin_id, version: next_v, index: 0u64)),
+        None => if origin_id == 4294967295u32 {
+            Unbounded
+        } else {
+            Excluded(TriggerKey(origin: origin_id + 1u32, version: 0u64, index: 0u64))
+        },
+    }
+    let mut rows = store.range(tx, table, Included(low), high) ?=> Store
+    while let Some((key, _)) = store.next_in(tx, mut rows) ?=> Store {
+        if !found || key.index > max_index {
+            found = true
+            max_index = key.index
+        }
+    }
+    Ok((found, max_index))
+}
+
+fn next_index_for_version(
+    tx: store.Tx,
+    t: Tables,
+    origin_id: u32,
+    version: u64,
+) -> Result[u64, Error] {
+    let (found_r, max_r) = scan_max_index(tx, t.rows, origin_id, version, false, 0u64)?
+    let (found, max_idx) = scan_max_index(tx, t.outcomes, origin_id, version, found_r, max_r)?
+    if !found {
+        return Ok(0u64)
+    }
+    let Some(next) = int.checked_add(max_idx, 1u64) else {
+        return Error(IndexLimit)
+    }
+    Ok(next)
+}
+
+/// Next trigger index that will be allocated in the current transaction.
+pub fn next_tx_index(mut tx: store.Tx, t: Tables) -> Result[u64, Error] {
+    let info = store.info(mut tx)
+    let Some(
+        origin_id,
+    ) = find_origin_tx(tx, t, info.id.store.hi, info.id.store.lo, info.id.branch)? else {
+        return Ok(0u64)
+    }
+    next_index_for_version(tx, t, origin_id, info.id.version)
+}
+
 fn allocate_id[A](
     mut tx: store.Tx,
     t: Tables,
@@ -571,15 +628,8 @@ fn allocate_id[A](
     }
     let info = store.info(mut tx)
     let origin_id = intern_origin_tx(mut tx, t, info.id.store.hi, info.id.store.lo, info.id.branch)?
-    let mut key = TriggerKey(origin: origin_id, version: info.id.version, index: 0u64)
-    // A caller can cancel an obligation in the transaction that armed it.
-    while option.is_some(stored(store.fetch(tx, t.rows, key))?)
-        || option.is_some(stored(store.fetch(tx, t.outcomes, key))?) {
-        let Some(next) = int.checked_add(key.index, 1u64) else {
-            return Error(IndexLimit)
-        }
-        key.index = next
-    }
+    let index = next_index_for_version(tx, t, origin_id, info.id.version)?
+    let key = TriggerKey(origin: origin_id, version: info.id.version, index: index)
     let id = Id(
         store_hi: info.id.store.hi,
         store_lo: info.id.store.lo,
@@ -727,6 +777,14 @@ pub fn run_id(a: Attempt) -> Id {
 
 pub fn number(a: Attempt) -> u64 {
     a.number
+}
+
+/// True when `a` is the very first durable attempt started for `run_id(a)` (`number(a) == 1`).
+/// `triggers.start` durably commits `attempt = 1, state = Running` before launching attempt 1,
+/// and never decrements or resets `attempt` across crashes, holds, or releases; any retry after
+/// crash or release observes `number(a) > 1`.
+pub fn is_first_attempt(a: Attempt) -> bool {
+    a.number == 1u64
 }
 
 pub fn is_granted(p: Pending) -> bool {
@@ -1102,7 +1160,7 @@ pub fn start_or_gone(
             return Ok(HeldGone)
         }
     }
-    consume_key(mut tx, t, key, Gone)?
+    consume_row(mut tx, t, key, row.observer, Gone)?
     Ok(SettledGone)
 }
 
@@ -1163,17 +1221,20 @@ pub fn request_cancel(mut tx: store.Tx, t: Tables, id: Id) -> Result[(), Error] 
     mark_cancel(mut tx, t, key, take row)
 }
 
+fn is_obligation(observer: Observer) -> bool {
+    match observer {
+        Run(Obligation(_)) => true,
+        _ => false,
+    }
+}
+
 fn cancel_obligation_row(
     mut tx: store.Tx,
     t: Tables,
     key: TriggerKey,
     take row: StoredSubRow,
 ) -> Result[(), Error] {
-    let obligation = match row.observer {
-        Run(Obligation(_)) => true,
-        _ => false,
-    }
-    if !obligation {
+    if !is_obligation(row.observer) {
         return Error(StaleAttempt)
     }
     let Some(def) = stored(resolve_def_tx(tx, t, row.def_id))? else {
@@ -1182,7 +1243,7 @@ fn cancel_obligation_row(
     if def.granted {
         return mark_cancel(mut tx, t, key, take row)
     }
-    consume_key(mut tx, t, key, Cancelled)
+    consume_row(mut tx, t, key, row.observer, Cancelled)
 }
 
 /// Settles a transactional obligation in the caller's transaction.
@@ -1200,6 +1261,45 @@ pub fn cancel_obligation_key(mut tx: store.Tx, t: Tables, key: TriggerKey) -> Re
     cancel_obligation_row(mut tx, t, key, take row)
 }
 
+/// Cancels a pending transactional obligation on this Store's current branch by `(version, index)`.
+pub fn cancel_obligation_local(
+    mut tx: store.Tx,
+    t: Tables,
+    version: u64,
+    index: u64,
+) -> Result[(), Error] {
+    let origin = store.info(mut tx).id
+    let Some(
+        origin_id,
+    ) = find_origin_tx(tx, t, origin.store.hi, origin.store.lo, origin.branch)? else {
+        return Error(StaleAttempt)
+    }
+    cancel_obligation_key(mut tx, t, TriggerKey(origin: origin_id, version: version, index: index))
+}
+
+/// Reads the due timestamp of a pending row on this Store's current branch by `(version, index)`.
+pub fn pending_due_local(
+    mut tx: store.Tx,
+    t: Tables,
+    version: u64,
+    index: u64,
+) -> Result[Option[u64], store.Error] {
+    let origin = store.info(mut tx).id
+    let Some(
+        origin_id,
+    ) = find_origin_tx_store(tx, t, origin.store.hi, origin.store.lo, origin.branch)? else {
+        return Ok(None)
+    }
+    let key = TriggerKey(origin: origin_id, version: version, index: index)
+    let Some(raw) = store.fetch(tx, t.rows, key)? else {
+        return Ok(None)
+    }
+    let Ok(row) = decode_stored_subrow_bytes(raw) else {
+        return Ok(None)
+    }
+    Ok(Some(row.due))
+}
+
 /// Atomically retires a pending `NamedAlarm` in the caller's transaction, removing it
 /// from `store.triggers.pending` and its `due` index immediately.
 pub fn cancel_alarm(mut tx: store.Tx, t: Tables, id: Id) -> Result[(), Error] {
@@ -1207,7 +1307,7 @@ pub fn cancel_alarm(mut tx: store.Tx, t: Tables, id: Id) -> Result[(), Error] {
     if !alarm_owner(row.observer) {
         return Error(StaleAttempt)
     }
-    consume_key(mut tx, t, key, Cancelled)
+    consume_row(mut tx, t, key, row.observer, Cancelled)
 }
 
 // request_cancel's write to the rows table. withdraw writes only the ready table.
@@ -1234,18 +1334,88 @@ fn consume_key(
     Ok(())
 }
 
-pub fn finish(mut tx: store.Tx, t: Tables, a: Attempt, terminal: Terminal) -> Result[(), Error] {
-    let (key, row) = read_with_key(mut tx, t, a.id)?
+// Elides `store.triggers.outcomes` writes for `Work::Obligation` (unobserved by callers),
+// while preserving outcomes for `Invocation`, `NamedAlarm`, and `Queued` triggers.
+fn consume_row(
+    mut tx: store.Tx,
+    t: Tables,
+    key: TriggerKey,
+    observer: Observer,
+    terminal: Terminal,
+) -> Result[(), Error] {
+    if !is_obligation(observer) {
+        stored(store.put(mut tx, t.outcomes, key, terminal))?
+    }
+    let _ = stored(store.delete(mut tx, t.rows, key))?
+    Ok(())
+}
+
+fn finish_row(
+    mut tx: store.Tx,
+    t: Tables,
+    key: TriggerKey,
+    row: StoredSubRow,
+    a: Attempt,
+    terminal: Terminal,
+) -> Result[(), Error] {
     if row.attempt != a.number {
         return Error(StaleAttempt)
     }
     if row.cancel {
-        return consume_key(mut tx, t, key, Cancelled)
+        return consume_row(mut tx, t, key, row.observer, Cancelled)
     }
     if !running(row.state) {
         return Error(StaleAttempt)
     }
-    consume_key(mut tx, t, key, terminal)
+    consume_row(mut tx, t, key, row.observer, terminal)
+}
+
+pub fn finish(mut tx: store.Tx, t: Tables, a: Attempt, terminal: Terminal) -> Result[(), Error] {
+    let (key, row) = read_with_key(mut tx, t, a.id)?
+    finish_row(mut tx, t, key, row, a, terminal)
+}
+
+/// Finishes `a` inside the current transaction if its pending row is still open.
+/// Intended for fused settlement paths after `triggers.fence` has already verified `a` was
+/// current at transaction start: if the body itself already finished `a` in this transaction,
+/// this returns `Ok(())`; if the body parked `a` or `a` is stale, it returns `StaleAttempt`.
+pub fn finish_if_open(
+    mut tx: store.Tx,
+    t: Tables,
+    a: Attempt,
+    terminal: Terminal,
+) -> Result[(), Error] {
+    let Some((key, row)) = read_owned_with_key(mut tx, t, a.id)? else {
+        return Ok(())
+    }
+    finish_row(mut tx, t, key, row, a, terminal)
+}
+
+/// Read-only check matching `finish`'s guard: returns `true` iff `finish(tx, t, a, ..)` can
+/// still consume `a` on snapshot `s`. Lets the head skip a redundant `triggers.finish` commit
+/// when a granted attempt already settled and finished itself atomically.
+pub fn can_finish(
+    read_handle: store.Reader,
+    s: store.Snapshot,
+    t: Tables,
+    a: Attempt,
+) -> Result[bool, store.Error] waits {
+    if !serving_origin(a.id, store.snapshot_identity(s)) {
+        return Ok(false)
+    }
+    let Some(key) = key_for_id_snap(read_handle, s, t, a.id)? else {
+        return Ok(false)
+    }
+    let Some(raw) = store.get(read_handle, s, t.rows, key)? else {
+        return Ok(false)
+    }
+    let Ok(row) = decode_stored_subrow_bytes(raw) else {
+        return Ok(false)
+    }
+    if row.attempt != a.number {
+        return Ok(false)
+    }
+    Ok(row.cancel || running(row.state))
 }
 
 pub fn finish_cancel(mut tx: store.Tx, t: Tables, p: Pending) -> Result[(), Error] {
@@ -1253,7 +1423,7 @@ pub fn finish_cancel(mut tx: store.Tx, t: Tables, p: Pending) -> Result[(), Erro
     if !row.cancel {
         return Error(StaleAttempt)
     }
-    consume_key(mut tx, t, key, Cancelled)
+    consume_row(mut tx, t, key, row.observer, Cancelled)
 }
 
 fn alarm_owner(owner: Observer) -> bool {
@@ -1267,20 +1437,47 @@ pub fn is_alarm(p: Pending) -> bool {
     alarm_owner(p.stored.observer)
 }
 
+/// Verifies `p` is still live and eligible for transactional settlement before its body runs.
+pub fn check_transact(mut tx: store.Tx, t: Tables, p: Pending) -> Result[(), Error] {
+    let (_, row) = read_with_key(mut tx, t, p.id)?
+    let Some(def) = stored(resolve_def_tx(tx, t, row.def_id))? else {
+        return Error(StaleAttempt)
+    }
+    if def.granted && !alarm_owner(row.observer) {
+        return Error(StaleAttempt)
+    }
+    Ok(())
+}
+
 pub fn finish_transact(
     mut tx: store.Tx,
     t: Tables,
     p: Pending,
     terminal: Terminal,
 ) -> Result[(), Error] {
-    let Some((key, take row)) = read_owned_with_key(mut tx, t, p.id)? else {
-        // The obligation's body can suppress its own wake in this transaction.
-        if let Run(Obligation(_)) = view p.stored.observer {
-            if let Some(key) = stored(key_for_id_tx(tx, t, p.id))? {
-                if let Some(Cancelled) = stored(store.fetch(tx, t.outcomes, key))? {
-                    return Ok(())
-                }
-            }
+    let (key, row) = read_with_key(mut tx, t, p.id)?
+    let Some(def) = stored(resolve_def_tx(tx, t, row.def_id))? else {
+        return Error(StaleAttempt)
+    }
+    if def.granted && !alarm_owner(row.observer) {
+        return Error(StaleAttempt)
+    }
+    consume_row(mut tx, t, key, row.observer, terminal)
+}
+
+/// Settles a transactional trigger after `check_transact` already verified it was live at the
+/// start of this transaction. If an obligation body cancelled its own wake inside this
+/// transaction, its pending row is already absent and settlement succeeds without writing an
+/// outcome row.
+pub fn finish_transact_ran(
+    mut tx: store.Tx,
+    t: Tables,
+    p: Pending,
+    terminal: Terminal,
+) -> Result[(), Error] {
+    let Some((key, row)) = read_owned_with_key(mut tx, t, p.id)? else {
+        if is_obligation(p.stored.observer) {
+            return Ok(())
         }
         return Error(StaleAttempt)
     }
@@ -1290,7 +1487,21 @@ pub fn finish_transact(
     if def.granted && !alarm_owner(row.observer) {
         return Error(StaleAttempt)
     }
-    consume_key(mut tx, t, key, terminal)
+    consume_row(mut tx, t, key, row.observer, terminal)
+}
+
+/// Counts live rows in `store.triggers.outcomes` on snapshot `s`.
+pub fn count_outcomes(
+    read_handle: store.Reader,
+    s: store.Snapshot,
+    t: Tables,
+) -> Result[u64, store.Error] waits {
+    let mut rows = store.scan(read_handle, s, t.outcomes, Unbounded, Unbounded)?
+    let mut count = 0u64
+    while let Some(_) = store.next(read_handle, mut rows)? {
+        count += 1u64
+    }
+    Ok(count)
 }
 
 /// Deletes up to `limit` settled outcomes for this Store's current branch whose commit

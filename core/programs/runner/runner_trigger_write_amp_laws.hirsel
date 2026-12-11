@@ -547,11 +547,11 @@ fn runner_trigger_write_amp_steady_state(
     store.close(take db)?
     assert(result.unwrap(conn.try_receive(counts)).lost == 0u64)
 
-    // Strict post-cut wholehog ceilings (RED before 5530-S3, GREEN after):
+    // Strict post-cut wholehog ceilings (RED before 5530-S3 / 5533 S&R-3, GREEN after):
     // 1. Granted trigger (arm + start + finish): <= 420 B/trigger (measured 351; was 876 B/trigger)
     // 2. Gone granted settlement: 1 commit/trigger, <= 150 B/trigger (measured 103; was 2 commits, 522 B)
     // 3. Transactional trigger (arm + execute+settle): <= 340 B/trigger (measured 285; was 602 B/trigger)
-    // 4. Timed park promise (create + complete + wake): <= 700 B/park (measured 607; was 1,420 B/park)
+    // 4. Timed park promise (create + complete + wake): <= 560 B/park (was 607 before S&R-3; 1,420 before 5530-S3)
     // 5. Schedule replacement: 1 commit/replace, 0 drained cancels, <= 340 B/rep (measured 275; was 10 commits, 680 B)
     if granted_commits != n_granted * 3u64
         || granted_per > 420u64
@@ -560,7 +560,7 @@ fn runner_trigger_write_amp_steady_state(
         || tx_commits != n_tx * 2u64
         || tx_per > 340u64
         || park_commits != n_parks * 3u64
-        || park_per > 700u64
+        || park_per > 560u64
         || sched_commits != n_sched
         || sched_drained != 0u64
         || sched_per > 340u64 {
@@ -802,4 +802,574 @@ fn runner_trigger_write_amp_lifecycle_and_reopen(
     let _ = write_amp_commit(mut final_db, take sched_arm)
     stop_grants(Some(take running2))
     store.close(take final_db)
+}
+
+// ---- Lane 30668 / 5533 S&R-3: Obligation outcome elision, fused settle+finish,
+//      canonical attempt-fence contract for Lash-1, and slim inline park timers ----
+
+fn write_amp_settle_fused(
+    mut tx: store.Tx,
+    h: WriteAmpHandles,
+    attempt: triggers.Attempt,
+    take arg: WriteAmpArg,
+) -> Result[u64, store.Error] {
+    if arg.slot == 999u64 {
+        return Error(Missing("intentional settle refusal"))
+    }
+    let prior = option.unwrap_or(store.fetch(tx, h.effects, 2u64)?, 0u64)
+    store.put(mut tx, h.effects, 2u64, prior + arg.turn)?
+    Ok(triggers.number(attempt))
+}
+
+fn write_amp_settle_direct_finish(
+    mut tx: store.Tx,
+    h: WriteAmpHandles,
+    attempt: triggers.Attempt,
+    take arg: WriteAmpArg,
+) -> Result[u64, store.Error] {
+    let prior = option.unwrap_or(store.fetch(tx, h.effects, 3u64)?, 0u64)
+    store.put(mut tx, h.effects, 3u64, prior + arg.turn)?
+    triggers.finish(mut tx, h.triggers, attempt, Returned(list.new())) ?=> |_| Missing("finish")
+    Ok(triggers.number(attempt))
+}
+
+fn write_amp_settle_arg_bytes(arg: WriteAmpArg) -> Bytes {
+    let codec: std.codec.Codec[WriteAmpArg] = std.codec.of()
+    let mut raw: Bytes = list.new()
+    result.unwrap(std.codec.encode(codec, mut raw, arg))
+    take raw
+}
+
+fn write_amp_fused_key() -> Bytes {
+    let ca: std.codec.Codec[WriteAmpArg] = std.codec.of()
+    let cr: std.codec.Codec[u64] = std.codec.of()
+    result.unwrap(attempt_key(write_amp_settle_fused, ca, cr))
+}
+
+fn write_amp_direct_finish_key() -> Bytes {
+    let ca: std.codec.Codec[WriteAmpArg] = std.codec.of()
+    let cr: std.codec.Codec[u64] = std.codec.of()
+    result.unwrap(attempt_key(write_amp_settle_direct_finish, ca, cr))
+}
+
+fn write_amp_granted_fused_obligation(
+    ctx: TriggerContext,
+    _who: Caller,
+    take arg: WriteAmpArg,
+) -> Result[u64, Capacity] waits {
+    // Lash-1 canonical attempt-fence pattern: attempt 1 reads a fenced snapshot (0 commits)
+    // without a separate `harness.begin`, then atomically settles and finishes in 1 commit.
+    let attempt = trigger_attempt(ctx)
+    assert(triggers.is_first_attempt(attempt))
+    let Ok((_, _)) = trigger_snapshot(ctx) else {
+        fail("fused obligation: fenced snapshot failed")
+    }
+    let key = write_amp_fused_key()
+    let raw = write_amp_settle_arg_bytes(arg)
+    match trigger_call_finish(ctx, take key, take raw, Returned(list.new())) {
+        Ok(Returned(_)) => Ok(triggers.number(attempt)),
+        _ => fail("fused obligation: trigger_call_finish failed"),
+    }
+}
+
+fn write_amp_granted_direct_finish(
+    ctx: TriggerContext,
+    _who: Caller,
+    take arg: WriteAmpArg,
+) -> Result[u64, Capacity] waits {
+    let attempt = trigger_attempt(ctx)
+    let key = write_amp_direct_finish_key()
+    let raw = write_amp_settle_arg_bytes(arg)
+    match trigger_call(ctx, take key, take raw) {
+        Ok(Returned(_)) => Ok(triggers.number(attempt)),
+        _ => fail("direct finish obligation: trigger_call failed"),
+    }
+}
+
+fn write_amp_obligation_places(
+    mut reg: Registry[TriggerContext, WriteAmpHandles],
+) -> Result[(), RegisterError] {
+    write_amp_places(mut reg)?;
+    register_attempt(
+        mut reg,
+        write_amp_settle_fused,
+        (),
+        fn(
+            mut tx: store.Tx,
+            h: WriteAmpHandles,
+            a: triggers.Attempt,
+            take arg: WriteAmpArg,
+            _env: (),
+        ) -> Result[u64, store.Error] {
+            write_amp_settle_fused(mut tx, h, a, take arg)
+        },
+        131072u64,
+        DEFAULT_STEPS,
+    )?;
+    register_attempt(
+        mut reg,
+        write_amp_settle_direct_finish,
+        (),
+        fn(
+            mut tx: store.Tx,
+            h: WriteAmpHandles,
+            a: triggers.Attempt,
+            take arg: WriteAmpArg,
+            _env: (),
+        ) -> Result[u64, store.Error] {
+            write_amp_settle_direct_finish(mut tx, h, a, take arg)
+        },
+        131072u64,
+        DEFAULT_STEPS,
+    )?;
+    granted(mut reg, write_amp_granted_fused_obligation, 131072u64, DEFAULT_STEPS)?;
+    granted(mut reg, write_amp_granted_direct_finish, 131072u64, DEFAULT_STEPS)
+}
+
+// Proves:
+// 1. 0 live `store.triggers.outcomes` rows remain after `Work::Obligation` completion
+//    (granted fused finish, granted direct finish, transactional obligation, timed park.until
+//    arm+cancel, and timed park.create+complete+wake), including across checkpoint/reopen.
+// 2. Fused granted obligation settlement takes 2 post-arm commits (`start` + fused `settle+finish`,
+//    3 total including arm) instead of 4 (dropping both `begin` and standalone `triggers.finish`).
+// 3. Short-lived `park.until` run deadlines (arm + cancel) write 0 `*.next`, 0 `*.signals`, and
+//    0 `store.triggers.outcomes` rows.
+@test
+fn runner_trigger_write_amp_obligations_and_fused_finish(
+    d: Dir,
+    r: Random,
+    tasks: Tasks,
+    trace_sink: Telemetry,
+    out: Stdout,
+) -> Result[(), store.Error] waits {
+    let (c, _) = provide.clock(0u64, 1700000000000u64)
+    let dir = triggers.law_directory(d)
+    let (take trace, take events, take counts) = result.unwrap(store.journal.capture_wait(2048u64))
+    let mut db = store.open_wait_trace(tasks, dir, c, r, write_amp_options(), take trace)?
+    let h = store.bind_declaration(mut db, Migrate, write_amp_schema)?
+    let (take base_entries, take tx_e, _, _, take park_e, _) = write_amp_entries()
+    let fused_e: triggers.Entry[
+        WriteAmpArg,
+    ] = result.unwrap(triggers.granted(write_amp_granted_fused_obligation))
+    let direct_e: triggers.Entry[
+        WriteAmpArg,
+    ] = result.unwrap(triggers.granted(write_amp_granted_direct_finish))
+    let mut entries = take base_entries
+    result.unwrap(triggers.allow(mut entries, fused_e))
+    result.unwrap(triggers.allow(mut entries, direct_e))
+    let rev = trigger_scan_law_bytes(32u64, 0x55u8)
+    let mut reg = result.unwrap(placed(write_amp_obligation_places, 1048576u64))
+    let running = write_amp_mints(tasks, h)
+
+    // Warm up catalog entries (origin, defs, rev stamp) using Obligations only so outcomes stay 0.
+    let warm = store.run(
+        mut db,
+        None,
+        (
+            store.copy_env(h),
+            store.copy_env(entries),
+            store.copy_env(fused_e),
+            store.copy_env(direct_e),
+            store.copy_env(tx_e),
+            store.copy_env(park_e),
+        ),
+        fn(mut tx, env) -> Result[park.ParkId, park.Error] {
+            let _ = triggers.write_for(
+                mut tx,
+                env.0.triggers,
+                env.1,
+                env.2,
+                WriteAmpArg(turn: 0u64, slot: 0u64, tag: "w"),
+                AfterCommit,
+                Obligation(b"e"),
+            )
+                ?=> Trigger
+            let _ = triggers.write_for(
+                mut tx,
+                env.0.triggers,
+                env.1,
+                env.3,
+                WriteAmpArg(turn: 0u64, slot: 0u64, tag: "w"),
+                AfterCommit,
+                Obligation(b"e"),
+            )
+                ?=> Trigger
+            let _ = triggers.write_for(
+                mut tx,
+                env.0.triggers,
+                env.1,
+                env.4,
+                WriteAmpArg(turn: 0u64, slot: 0u64, tag: "w"),
+                AfterCommit,
+                Obligation(b"t"),
+            )
+                ?=> Trigger
+            park.until(
+                mut tx,
+                env.0.parks,
+                env.1,
+                env.5,
+                WriteAmpState(turn: 0u64, label: "w"),
+                1700000060000u64,
+            )
+        },
+    )
+    let warm_park = write_amp_commit(mut db, take warm)
+    let warm_cancel = store.run(
+        mut db,
+        None,
+        (store.copy_env(h.parks), warm_park),
+        fn(mut tx, env) -> Result[bool, park.Error] {
+            park.cancel(mut tx, env.0, env.1)
+        },
+    )
+    assert(write_amp_commit(mut db, take warm_cancel))
+    let (
+        take db_w,
+        take reg_w,
+        ran_w,
+    ) = run_due_triggers(
+        take db,
+        take reg,
+        h,
+        trigger_law_config(clone(entries)),
+        rev,
+        c,
+        tasks,
+        grant_attempts_of(running),
+        head_telemetry(trace_sink, r, 1000000),
+    )
+    assert(ran_w? == 3u64)
+    db = take db_w
+    reg = take reg_w
+    let _ = write_amp_synced(events)
+
+    // Phase A: 16 granted Work::Obligation triggers using `runner.trigger_call_finish`
+    // (arm + start + fused settle+finish = 3 commits total, 2 post-arm commits).
+    let n = 16u64
+    for i in 0u64 .. n {
+        let ran_arm = store.run(
+            mut db,
+            None,
+            (store.copy_env(h.triggers), store.copy_env(entries), store.copy_env(fused_e), i),
+            fn(mut tx, env) -> Result[triggers.Id, triggers.Error] {
+                triggers.write_for(
+                    mut tx,
+                    env.0,
+                    env.1,
+                    env.2,
+                    WriteAmpArg(turn: 1u64, slot: env.3, tag: "fused"),
+                    AfterCommit,
+                    Obligation(b"eff"),
+                )
+            },
+        )
+        let _ = write_amp_commit(mut db, take ran_arm)
+        let (
+            take db_n,
+            take reg_n,
+            ran_n,
+        ) = run_due_triggers(
+            take db,
+            take reg,
+            h,
+            trigger_law_config(clone(entries)),
+            rev,
+            c,
+            tasks,
+            grant_attempts_of(running),
+            head_telemetry(trace_sink, r, 1000000),
+        )
+        assert(ran_n? == 1u64)
+        db = take db_n
+        reg = take reg_n
+    }
+    let (fused_commits, fused_bytes) = write_amp_synced(events)
+
+    // Phase B: 16 granted Work::Obligation triggers calling `triggers.finish` directly inside
+    // their `register_attempt` handler (`trigger_done` skips standalone finish commit).
+    for i in 0u64 .. n {
+        let ran_arm = store.run(
+            mut db,
+            None,
+            (store.copy_env(h.triggers), store.copy_env(entries), store.copy_env(direct_e), i),
+            fn(mut tx, env) -> Result[triggers.Id, triggers.Error] {
+                triggers.write_for(
+                    mut tx,
+                    env.0,
+                    env.1,
+                    env.2,
+                    WriteAmpArg(turn: 1u64, slot: env.3, tag: "direct"),
+                    AfterCommit,
+                    Obligation(b"eff"),
+                )
+            },
+        )
+        let _ = write_amp_commit(mut db, take ran_arm)
+        let (
+            take db_n,
+            take reg_n,
+            ran_n,
+        ) = run_due_triggers(
+            take db,
+            take reg,
+            h,
+            trigger_law_config(clone(entries)),
+            rev,
+            c,
+            tasks,
+            grant_attempts_of(running),
+            head_telemetry(trace_sink, r, 1000000),
+        )
+        assert(ran_n? == 1u64)
+        db = take db_n
+        reg = take reg_n
+    }
+    let (direct_commits, direct_bytes) = write_amp_synced(events)
+
+    // Phase C: 16 short-lived `park.until` run deadlines (arm in tx 1, cancel in tx 2).
+    for i in 0u64 .. n {
+        let ran_arm = store.run(
+            mut db,
+            None,
+            (store.copy_env(h.parks), store.copy_env(entries), store.copy_env(park_e), i),
+            fn(mut tx, env) -> Result[park.ParkId, park.Error] {
+                park.until(
+                    mut tx,
+                    env.0,
+                    env.1,
+                    env.2,
+                    WriteAmpState(turn: env.3, label: "due"),
+                    1700000060000u64 + env.3,
+                )
+            },
+        )
+        let pid = write_amp_commit(mut db, take ran_arm)
+        let ran_cancel = store.run(
+            mut db,
+            None,
+            (store.copy_env(h.parks), pid),
+            fn(mut tx, env) -> Result[bool, park.Error] {
+                park.cancel(mut tx, env.0, env.1)
+            },
+        )
+        assert(write_amp_commit(mut db, take ran_cancel))
+    }
+    let (deadline_commits, deadline_bytes) = write_amp_synced(events)
+
+    // Verify 0 live `store.triggers.outcomes` rows BEFORE and AFTER checkpoint + close + reopen!
+    let r1 = store.reader(db)?
+    let s1 = store.snapshot(db)
+    assert(triggers.count_outcomes(r1, s1, h.triggers)? == 0u64)
+    assert(store.get(r1, s1, h.effects, 2u64)? == Some(n))
+    assert(store.get(r1, s1, h.effects, 3u64)? == Some(n))
+    let _ = store.checkpoint(mut db)?
+    stop_grants(Some(take running))
+    store.close(take db)?
+    assert(result.unwrap(conn.try_receive(counts)).lost == 0u64)
+
+    let mut reopened = store.open(tasks, dir, c, r, write_amp_options())?
+    let h2 = store.bind_declaration(mut reopened, Open, write_amp_schema)?
+    let r2 = store.reader(reopened)?
+    let s2 = store.snapshot(reopened)
+    assert(triggers.count_outcomes(r2, s2, h2.triggers)? == 0u64)
+    assert(store.get(r2, s2, h2.effects, 2u64)? == Some(n))
+    assert(store.get(r2, s2, h2.effects, 3u64)? == Some(n))
+    assert(option.is_none(
+        triggers.next_pending(
+            r2,
+            s2,
+            h2.triggers,
+            scoped fn(_id: triggers.Id) -> bool {
+                false
+            },
+        )?,
+    ))
+    store.close(take reopened)?
+
+    let fused_per = fused_bytes / n
+    let direct_per = direct_bytes / n
+    let deadline_per = deadline_bytes / n
+    let receipt = "write-amp obligations: fused=\(fused_commits) commits (\(fused_per) B/trig) direct=\(direct_commits) commits (\(direct_per) B/trig) deadline=\(deadline_commits) commits (\(deadline_per) B/deadline) outcomes=0\n"
+    result.unwrap(stdout.write(out, receipt))
+
+    if fused_commits != n * 3u64
+        || fused_per > 410u64
+        || direct_commits != n * 3u64
+        || direct_per > 410u64
+        || deadline_commits != n * 2u64
+        || deadline_per > 320u64 {
+        fail(take receipt)
+    }
+    Ok(())
+}
+
+// Proves the Lash-1 canonical attempt-fence & fused-finish safety contract across crash/reopen:
+//   - Attempt 1 observes `number(a1) == 1` (`is_first_attempt == true`) and can check
+//     `triggers.boundary` read-only with 0 commits (dropping `harness.begin`).
+//   - A crash after `triggers.start` and reopen advances `triggers.start` to `number(a2) == 2`
+//     (`!is_first_attempt`), deterministically fencing out stale `a1` across `fence`, `boundary`,
+//     `finish`, and `apply_attempt_with_finish`.
+//   - An aborted `apply_attempt_with_finish` leaves the pending row open at attempt 2.
+//   - A committing `apply_attempt_with_finish` settles domain state and deletes `pending` in
+//     1 commit with 0 `store.triggers.outcomes` rows (persisting across checkpoint/reopen).
+@test
+fn runner_trigger_write_amp_attempt_fence_and_crash_reopen(
+    d: Dir,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), store.Error] waits {
+    let (c, _) = provide.clock(0u64, 1700000000000u64)
+    let dir = triggers.law_directory(d)
+    let mut db = store.open(tasks, dir, c, r, write_amp_options())?
+    let h = store.bind_declaration(mut db, Migrate, write_amp_schema)?
+    let (take base_entries, _, _, _, _, _) = write_amp_entries()
+    let fused_e: triggers.Entry[
+        WriteAmpArg,
+    ] = result.unwrap(triggers.granted(write_amp_granted_fused_obligation))
+    let mut entries = take base_entries
+    result.unwrap(triggers.allow(mut entries, fused_e))
+    let rev = trigger_scan_law_bytes(32u64, 0x77u8)
+
+    // 1. Arm a granted Work::Obligation trigger.
+    let armed = store.run(
+        mut db,
+        None,
+        (store.copy_env(h.triggers), store.copy_env(entries), store.copy_env(fused_e)),
+        fn(mut tx, env) -> Result[triggers.Id, triggers.Error] {
+            triggers.write_for(
+                mut tx,
+                env.0,
+                env.1,
+                env.2,
+                WriteAmpArg(turn: 7u64, slot: 1u64, tag: "once-effect"),
+                AfterCommit,
+                Obligation(b"once"),
+            )
+        },
+    )
+    let id = write_amp_commit(mut db, take armed)
+
+    // 2. Start attempt 1: durable attempt-fence commit (`attempt: 0 -> 1`).
+    let r1 = store.reader(db)?
+    let p1 = option.unwrap(triggers.pending_at(r1, store.snapshot(db), h.triggers, id)?)
+    let start1 = store.run(
+        mut db,
+        None,
+        (store.copy_env(h.triggers), store.copy_env(p1), store.copy_env(rev)),
+        fn(mut tx, env) -> Result[triggers.Started, triggers.Error] {
+            triggers.start(mut tx, env.0, env.1, env.2)
+        },
+    )
+    let Body(a1) = write_amp_commit(mut db, take start1) else {
+        fail("attempt-fence law: start 1 did not yield Body")
+    }
+    assert(triggers.number(a1) == 1u64 && triggers.is_first_attempt(a1))
+    // Read-only boundary check succeeds at 0 extra commits (no `harness.begin` needed).
+    let v_after_start1 = store.version(store.snapshot(db))
+    assert(result.unwrap(triggers.boundary(r1, store.snapshot(db), h.triggers, a1)) == false)
+    assert(store.version(store.snapshot(db)) == v_after_start1)
+
+    // 3. Simulate crash mid-flight (before settle) via cold close & reopen.
+    store.close(take db)?
+    let mut db2 = store.open(tasks, dir, c, r, write_amp_options())?
+    let h2 = store.bind_declaration(mut db2, Open, write_amp_schema)?
+    let r2 = store.reader(db2)?
+    let p2 = option.unwrap(triggers.pending_at(r2, store.snapshot(db2), h2.triggers, id)?)
+    assert(triggers.attempts(p2) == 1u64)
+    assert(triggers.count_outcomes(r2, store.snapshot(db2), h2.triggers)? == 0u64)
+
+    // 4. Start attempt 2 on reopen: must observe `number == 2` (`!is_first_attempt`).
+    let start2 = store.run(
+        mut db2,
+        None,
+        (store.copy_env(h2.triggers), store.copy_env(p2), store.copy_env(rev)),
+        fn(mut tx, env) -> Result[triggers.Started, triggers.Error] {
+            triggers.start(mut tx, env.0, env.1, env.2)
+        },
+    )
+    let Body(a2) = write_amp_commit(mut db2, take start2) else {
+        fail("attempt-fence law: start 2 did not yield Body")
+    }
+    assert(triggers.number(a2) == 2u64 && !triggers.is_first_attempt(a2))
+
+    // 5. Stale attempt 1 is strictly fenced across boundary, fence, finish, and apply_attempt.
+    match triggers.boundary(r2, store.snapshot(db2), h2.triggers, a1) {
+        Error(StaleAttempt) => (),
+        _ => fail("attempt-fence law: stale a1 passed boundary"),
+    }
+    let reg = result.unwrap(placed(write_amp_obligation_places, 1048576u64))
+    let key = write_amp_fused_key()
+    let stale_call = apply_attempt_with_finish(
+        mut db2,
+        reg,
+        h2,
+        h2.triggers,
+        law_caller(0u64),
+        a1,
+        key,
+        write_amp_settle_arg_bytes(WriteAmpArg(turn: 99u64, slot: 1u64, tag: "stale")),
+        Some(Returned(list.new())),
+    )?
+    match take stale_call {
+        Aborted(store.Undone(value: Refusal(StaleAttempt), ..)) => (),
+        _ => fail("attempt-fence law: stale a1 was not refused by apply_attempt_with_finish"),
+    }
+    assert(store.get(r2, store.snapshot(db2), h2.effects, 2u64)? == None)
+
+    // 6. An aborted fused settle (`slot == 999`) rolls back and keeps `a2` open & finishable.
+    let fail_call = apply_attempt_with_finish(
+        mut db2,
+        reg,
+        h2,
+        h2.triggers,
+        law_caller(0u64),
+        a2,
+        key,
+        write_amp_settle_arg_bytes(WriteAmpArg(turn: 7u64, slot: 999u64, tag: "abort")),
+        Some(Returned(list.new())),
+    )?
+    match take fail_call {
+        Aborted(store.Undone(value: Refusal(Store(_)), ..)) => (),
+        _ => fail("attempt-fence law: failing settle did not abort"),
+    }
+    assert(triggers.can_finish(r2, store.snapshot(db2), h2.triggers, a2)?)
+    assert(option.is_some(triggers.pending_at(r2, store.snapshot(db2), h2.triggers, id)?))
+
+    // 7. Committing fused settle+finish atomically writes domain row and retires `pending` in 1 commit.
+    let v_before_settle = store.version(store.snapshot(db2))
+    let ok_call = apply_attempt_with_finish(
+        mut db2,
+        reg,
+        h2,
+        h2.triggers,
+        law_caller(0u64),
+        a2,
+        key,
+        write_amp_settle_arg_bytes(WriteAmpArg(turn: 7u64, slot: 1u64, tag: "settle")),
+        Some(Returned(list.new())),
+    )
+    let _ = write_amp_commit(mut db2, take ok_call)
+    let snap_settled = store.snapshot(db2)
+    assert(store.version(snap_settled) == v_before_settle + 1u64)
+    assert(store.get(r2, snap_settled, h2.effects, 2u64)? == Some(7u64))
+    assert(option.is_none(triggers.pending_at(r2, snap_settled, h2.triggers, id)?))
+    assert(!triggers.can_finish(r2, snap_settled, h2.triggers, a2)?)
+    assert(triggers.count_outcomes(r2, snap_settled, h2.triggers)? == 0u64)
+
+    // 8. Post-settlement `a2` is fenced; checkpoint + reopen preserves 0 pending and 0 outcomes.
+    match triggers.boundary(r2, snap_settled, h2.triggers, a2) {
+        Error(StaleAttempt) => (),
+        _ => fail("attempt-fence law: finished a2 passed boundary"),
+    }
+    let _ = store.checkpoint(mut db2)?
+    store.close(take db2)?
+    let mut db3 = store.open(tasks, dir, c, r, write_amp_options())?
+    let h3 = store.bind_declaration(mut db3, Open, write_amp_schema)?
+    let r3 = store.reader(db3)?
+    let s3 = store.snapshot(db3)
+    assert(store.get(r3, s3, h3.effects, 2u64)? == Some(7u64))
+    assert(option.is_none(triggers.pending_at(r3, s3, h3.triggers, id)?))
+    assert(triggers.count_outcomes(r3, s3, h3.triggers)? == 0u64)
+    store.close(take db3)
 }

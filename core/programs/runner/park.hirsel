@@ -233,17 +233,90 @@ pub fn state_table[S](tables: Tables[S]) -> store.Table[ParkId, S] {
     clone(tables.states)
 }
 
-fn allocate[S](mut tx: store.Tx, tables: Tables[S]) -> Result[ParkId, Error] {
-    let saved = store.fetch(tx, tables.next, 0u64) ?=> Store
-    let prior = match saved {
-        Some(n) => n,
-        None => 0u64
+const INLINE_INDEX_BITS: u64 = 11u64
+
+const INLINE_INDEX_LIMIT: u64 = 2048u64
+
+const INLINE_INDEX_MASK: u64 = 2047u64
+
+const INLINE_VERSION_SHIFT: u64 = 12u64
+
+const INLINE_VERSION_LIMIT: u64 = 4503599627370496u64
+
+fn legacy_floor[S](tx: store.Tx, tables: Tables[S]) -> Result[u64, Error] {
+    match store.fetch(tx, tables.next, 0u64) ?=> Store {
+        Some(n) => Ok(n),
+        None => Ok(0u64),
     }
-    let Some(next) = int.checked_add(prior, 1u64) else {
+}
+
+fn scan_odd_max_slot[V](
+    tx: store.Tx,
+    table: store.Table[ParkId, V],
+    base: u64,
+    high: u64,
+    found0: bool,
+    max0: u64,
+) -> Result[(bool, u64), Error] {
+    let mut found = found0
+    let mut max_slot = max0
+    let mut rows = store.range(
+        tx,
+        table,
+        Included(ParkId(number: base | 1u64)),
+        Excluded(ParkId(number: high)),
+    )
+        ?=> Store
+    while let Some((pid, _)) = store.next_in(tx, mut rows) ?=> Store {
+        if (pid.number & 1u64) == 1u64 {
+            let slot = (pid.number - (base | 1u64)) >> 1u64
+            if !found || slot > max_slot {
+                found = true
+                max_slot = slot
+            }
+        }
+    }
+    Ok((found, max_slot))
+}
+
+// Allocates a strictly monotonic odd ParkId (bit 0 = 1) from the Store's commit version without
+// writing `*.next`. Legacy migrated stores keep `*.next[0]` as a read-only floor so new IDs
+// never collide with migrated rows.
+fn allocate[S](mut tx: store.Tx, tables: Tables[S]) -> Result[ParkId, Error] {
+    let version = store.info(mut tx).id.version
+    let legacy = legacy_floor(tx, tables)?
+    let legacy_v = if legacy == 0u64 {
+        0u64
+    } else {
+        (legacy >> INLINE_VERSION_SHIFT) + 1u64
+    }
+    let Some(base_v) = int.checked_add(legacy_v, version) else {
         return Error(IdLimit)
     }
-    store.put(mut tx, tables.next, 0u64, next) ?=> Store
-    Ok(ParkId(number: next))
+    if base_v + 1u64 >= INLINE_VERSION_LIMIT {
+        return Error(IdLimit)
+    }
+    let base = base_v << INLINE_VERSION_SHIFT
+    let high = (base_v + 1u64) << INLINE_VERSION_SHIFT
+    let (found_s, max_s) = scan_odd_max_slot(tx, tables.signals, base, high, false, 0u64)?
+    let (found, max_slot) = scan_odd_max_slot(tx, tables.states, base, high, found_s, max_s)?
+    let slot = if found {
+        max_slot + 1u64
+    } else {
+        0u64
+    }
+    if slot >= INLINE_INDEX_LIMIT {
+        return Error(IdLimit)
+    }
+    Ok(ParkId(number: (((base_v << INLINE_INDEX_BITS) | slot) << 1u64) | 1u64))
+}
+
+fn is_inline_timer(id: ParkId) -> bool {
+    (id.number & 1u64) == 0u64 && (id.number >> INLINE_VERSION_SHIFT) > 0u64
+}
+
+fn inline_timer_coords(id: ParkId) -> (u64, u64) {
+    (id.number >> INLINE_VERSION_SHIFT, (id.number >> 1u64) & INLINE_INDEX_MASK)
 }
 
 // The compact states collection and ParkId identify the state that still needs a wake after rollback.
@@ -295,6 +368,24 @@ fn defer[S](
     state: S,
     requested: ParkRequest,
 ) -> Result[ParkId, Error] {
+    if let TimerRequest(at) = requested {
+        let info = store.info(mut tx)
+        let legacy = legacy_floor(tx, tables)?
+        let next_idx = triggers.next_tx_index(mut tx, tables.triggers) ?=> Trigger
+        if info.id.branch == 0u32
+            && info.id.version > 0u64
+            && info.id.version < INLINE_VERSION_LIMIT
+            && next_idx < INLINE_INDEX_LIMIT
+            && (legacy == 0u64 || (info.id.version << INLINE_VERSION_SHIFT) > legacy) {
+            let id = ParkId(number: ((info.id.version << INLINE_INDEX_BITS) | next_idx) << 1u64)
+            let alarm = arm_alarm(mut tx, tables, entries, wake, id, at)?
+            store.put(mut tx, tables.states, id, state) ?=> Store
+            if alarm.key.version != info.id.version || alarm.key.index != next_idx {
+                put_signal(mut tx, tables, id, CompactTimed(alarm))?
+            }
+            return Ok(id)
+        }
+    }
     let id = allocate(mut tx, tables)?
     let signal = match requested {
         TimerRequest(at) => CompactTimed(arm_alarm(mut tx, tables, entries, wake, id, at)?),
@@ -347,7 +438,21 @@ pub fn take_wake[S: send](
     id: ParkId,
 ) -> Result[Option[Wake[S]], store.Error] {
     let Some(raw) = store.fetch(tx, tables.signals, id)? else {
-        return Ok(None)
+        if !is_inline_timer(id) {
+            return Ok(None)
+        }
+        let Some(take state) = store.fetch(tx, tables.states, id)? else {
+            return Ok(None)
+        }
+        let (version, index) = inline_timer_coords(id)
+        let Some(at) = triggers.pending_due_local(mut tx, tables.triggers, version, index)? else {
+            return Ok(None)
+        }
+        if store.info(mut tx).at < at {
+            return Ok(None)
+        }
+        let _ = store.delete(mut tx, tables.states, id)?
+        return Ok(Some(Due(take state)))
     }
     let Some(take signal) = decode_stored_signal(raw) else {
         return Ok(None)
@@ -382,7 +487,20 @@ pub fn take_wake[S: send](
 /// Suppresses a wake and discards its state. Returns whether the park was open.
 pub fn cancel[S](mut tx: store.Tx, tables: Tables[S], id: ParkId) -> Result[bool, Error] {
     let Some(raw) = store.fetch(tx, tables.signals, id) ?=> Store else {
-        return Ok(false)
+        if !is_inline_timer(id) {
+            return Ok(false)
+        }
+        if option.is_none(store.fetch(tx, tables.states, id) ?=> Store) {
+            return Ok(false)
+        }
+        let (version, index) = inline_timer_coords(id)
+        match triggers.cancel_obligation_local(mut tx, tables.triggers, version, index) {
+            Ok(()) => (),
+            Error(StaleAttempt) => (),
+            Error(take problem) => return Error(Trigger(take problem)),
+        }
+        let _ = store.delete(mut tx, tables.states, id) ?=> Store
+        return Ok(true)
     }
     if let Some(signal) = decode_stored_signal(raw) {
         match signal {
@@ -433,7 +551,21 @@ pub fn pending_trigger[S](
     id: ParkId,
 ) -> Result[Option[triggers.Id], store.Error] waits {
     let Some(raw) = store.get(reader, snapshot, tables.signals, id)? else {
-        return Ok(None)
+        if !is_inline_timer(id) {
+            return Ok(None)
+        }
+        if option.is_none(store.get(reader, snapshot, tables.states, id)?) {
+            return Ok(None)
+        }
+        let (version, index) = inline_timer_coords(id)
+        let origin = store.snapshot_identity(snapshot)
+        return Ok(Some(triggers.Id(
+            store_hi: origin.hi,
+            store_lo: origin.lo,
+            branch: 0u32,
+            version: version,
+            index: index,
+        )))
     }
     let Some(signal) = decode_stored_signal(raw) else {
         return Ok(None)
