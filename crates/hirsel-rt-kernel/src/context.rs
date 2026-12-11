@@ -425,6 +425,17 @@ impl Context {
         unsafe { crate::funding::Payer::from_current(self.limit_record()) }
     }
 
+    /// Running task id without a TLS lookup when executing under a scheduler.
+    #[inline(always)]
+    pub(crate) fn running_id(&self) -> u64 {
+        if self.events != 0 {
+            // SAFETY: while a scheduler task runs, `events` points to its pinned RunningTask.
+            unsafe { (*(self.events as *const crate::tasks::running::RunningTask)).id }
+        } else {
+            crate::tasks::running::current_id()
+        }
+    }
+
     /// Run the physical allocation for `charge`, already admitted against
     /// `payer`. A contained context keeps the charge until the allocator
     /// returns, so a stop raised inside settles it when the context drops.

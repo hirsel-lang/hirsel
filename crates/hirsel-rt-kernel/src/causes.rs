@@ -697,7 +697,7 @@ pub struct Resource {
     observer: &'static dyn crate::funding::Operations,
     pub cell: Option<OwnedCell>,
     pub(crate) private_bytes: usize,
-    free_unused: unsafe fn(std::ptr::NonNull<u8>, *mut Resource, u64),
+    free_unused: unsafe fn(&Context, std::ptr::NonNull<u8>, *mut Resource, u64),
     grant: Option<Funding>,
     creator: u64,
     previous: Option<Funding>,
@@ -819,10 +819,21 @@ pub unsafe fn finalizer_end(context: &mut Context, pointer: std::ptr::NonNull<u8
 /// been cleaned or wholly transferred. Storage is its logical field storage.
 /// Whole destructure uses this directly, without finalizer_begin/end (W5).
 pub unsafe fn resource_free(pointer: std::ptr::NonNull<u8>, storage: u64) {
+    // SAFETY: as this function's contract, without an explicit task context.
+    unsafe { resource_free_with(pointer, storage, None) };
+}
+
+/// # Safety
+/// As [`resource_free`]; `context` (if any) is the running task's.
+unsafe fn resource_free_with(
+    pointer: std::ptr::NonNull<u8>,
+    storage: u64,
+    context: Option<&Context>,
+) {
     // SAFETY: take ownership of the resource's native metadata exactly once.
     let resource = unsafe { Box::from_raw(block::resource(pointer)) };
     if resource.private_bytes != 0 {
-        // SAFETY: this resource owns these payload bytes until block::free.
+        // SAFETY: this resource owns these payload bytes until block::free_with.
         unsafe {
             crate::abi::hirsel_core_ct_erase(pointer.as_ptr(), resource.private_bytes as u64)
         };
@@ -834,7 +845,7 @@ pub unsafe fn resource_free(pointer: std::ptr::NonNull<u8>, storage: u64) {
     drop(resource); // unused cell refunds here; a used cell belongs to Causes.
     // SAFETY: grant/cell charges are settled separately; refund all container storage.
     unsafe {
-        block::free(pointer, storage);
+        block::free_with(pointer, storage, context);
     }
 }
 
@@ -896,7 +907,11 @@ pub unsafe fn resource_step(
             return false;
         }
         let (payload, storage) = ((*resource).payload, (*resource).storage);
-        resource_free(std::ptr::NonNull::new_unchecked(payload), storage);
+        resource_free_with(
+            std::ptr::NonNull::new_unchecked(payload),
+            storage,
+            Some(&*context),
+        );
         true
     }
 }
@@ -905,6 +920,7 @@ pub unsafe fn resource_step(
 /// # Safety
 /// The caller owns a live block and has moved or cleaned all fields. A resource
 /// has not begun finalization, and `charge` is its complete remaining charge.
+#[inline(always)]
 pub unsafe fn free_value(context: &Context, pointer: std::ptr::NonNull<u8>, charge: u64) {
     // SAFETY: the caller owns the block and its initialized allocation metadata.
     unsafe {
@@ -912,7 +928,7 @@ pub unsafe fn free_value(context: &Context, pointer: std::ptr::NonNull<u8>, char
         if crate::task_heap::Page::kind(page) == block::RESOURCE {
             let resource = block::resource_state(pointer);
             if !resource.is_null() {
-                ((*resource).free_unused)(pointer, resource, charge);
+                ((*resource).free_unused)(context, pointer, resource, charge);
                 return;
             }
         }
@@ -923,6 +939,7 @@ pub unsafe fn free_value(context: &Context, pointer: std::ptr::NonNull<u8>, char
 #[cold]
 #[inline(never)]
 unsafe fn free_unused_resource(
+    context: &Context,
     pointer: std::ptr::NonNull<u8>,
     resource: *mut Resource,
     charge: u64,
@@ -931,7 +948,7 @@ unsafe fn free_unused_resource(
     unsafe {
         #[expect(clippy::unwrap_used, reason = "the caller holds the grant")]
         let storage = charge - 32 - (*resource).grant.as_ref().unwrap().available();
-        resource_free(pointer, storage);
+        resource_free_with(pointer, storage, Some(context));
     }
 }
 

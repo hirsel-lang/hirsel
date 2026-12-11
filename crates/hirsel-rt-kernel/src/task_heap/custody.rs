@@ -42,6 +42,7 @@ unsafe fn record_slot(
     }
 }
 
+#[cold]
 #[inline(never)]
 fn remove_slot(ledger: &Weak<dyn Ledger>, payload: NonNull<u8>) {
     if let Some(ledger) = ledger.upgrade() {

@@ -29,16 +29,20 @@ pub fn allocate(
     };
     payload
 }
+#[inline(always)]
+pub fn owns_heap_in(context: &Context, heap: &Arc<Heap>) -> bool {
+    context
+        .heap
+        .get()
+        .is_some_and(|owner| Arc::ptr_eq(owner, heap))
+}
+
 #[inline]
 pub fn owns_heap(context: Option<&Context>, heap: &Arc<Heap>) -> bool {
     match context {
-        Some(context) => context
-            .heap
-            .get()
-            .is_some_and(|owner| Arc::ptr_eq(owner, heap)),
+        Some(context) => owns_heap_in(context, heap),
         None => unsafe { crate::tasks::running::current().as_ref() }
             .and_then(|task| unsafe { task.context.as_ref() })
-            .and_then(|context| context.heap.get())
-            .is_some_and(|owner| Arc::ptr_eq(owner, heap)),
+            .is_some_and(|context| owns_heap_in(context, heap)),
     }
 }

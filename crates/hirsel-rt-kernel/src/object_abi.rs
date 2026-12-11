@@ -684,7 +684,7 @@ pub unsafe extern "C" fn hirsel_core_free_value(
         let context = &*context;
         if let Some((payer, _)) = context.frame_lists.remove(pointer) {
             unsafe { crate::funding::Payer::from_current(payer.as_ptr()) }
-                .settle_in(context.limit_record(), charge);
+                .settle_in(context, charge);
         } else {
             causes::free_value(context, pointer, charge);
         }
@@ -778,7 +778,7 @@ pub unsafe fn inline_own_free_current(
         crate::task_heap::release::release_page(
             crate::task_heap::release::page_of(pointer),
             pointer,
-            |heap| crate::task_heap::allocation::owns_heap(Some(context), heap),
+            |heap| crate::task_heap::allocation::owns_heap_in(context, heap),
         );
     }
 }

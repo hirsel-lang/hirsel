@@ -77,8 +77,8 @@ impl Payer {
         if self.domain().compact() {
             return self;
         }
-        // SAFETY: local task exclusively owns the local record fields.
-        if unsafe { (*self.links()).parent.is_none() } {
+        // SAFETY: domain is expanded and local task exclusively owns routing.
+        if unsafe { (*self.links_expanded()).parent.is_none() } {
             self
         } else {
             self.forest().find(self)
@@ -118,10 +118,11 @@ impl Payer {
         }
     }
     /// A pointer match proves this is the canonical current record. The slow
-    /// path follows unions.
+    /// path follows unions, reusing `context` to avoid TLS lookups on the same
+    /// domain.
     #[inline(always)]
-    pub fn settle_in(self, current: *mut LimitRecord, bytes: u64) {
-        if bytes != 0 && self.0.as_ptr().cast::<LimitRecord>() == current {
+    pub fn settle_in(self, context: &crate::Context, bytes: u64) {
+        if bytes != 0 && self.0.as_ptr().cast::<LimitRecord>() == context.limit_record() {
             // SAFETY: current is canonical and task-exclusive; this block's
             // outstanding bytes prevent reuse of its stored payer slot.
             unsafe {
@@ -130,6 +131,18 @@ impl Payer {
                 self.observe(r.available);
                 r.refund_block(bytes);
             }
+        } else {
+            self.settle_in_slow(context, bytes);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn settle_in_slow(self, context: &crate::Context, bytes: u64) {
+        if self.same_domain(context.payer()) {
+            // SAFETY: `context.current` is a live handle in this domain, so the
+            // calling task is running on its owner Unit and `handles != 0`.
+            self.settle_local(bytes, context.running_id());
         } else {
             self.settle(bytes);
         }
@@ -212,44 +225,53 @@ impl Payer {
             .is_some_and(|binding| binding.domain == self.slot().domain)
             || d.owner == crate::unit::funding_owner();
         if local && d.handles.get() != 0 {
-            if d.compact() && d.inbox.owner() == crate::tasks::running::current_id() {
-                return d.refund_root(bytes);
-            }
-            let mut root = self.root();
-            // SAFETY: scheduler execution serializes reads of live routing.
-            let mut live = unsafe { (*root.links()).live };
-            if bytes != 0 && live.owner != crate::tasks::running::current_id() {
-                #[cfg(feature = "record")]
-                self.domain().operations.before_commit();
-                root = self.root();
-                // SAFETY: an outstanding charge pins the current route.
-                live = unsafe { (*root.links()).live };
-            }
-            if live.owner != crate::tasks::running::current_id() {
-                // SAFETY: a bound or owning caller runs on the owner Unit.
-                let publish = || unsafe { &mut *d.remote() }.enqueue(self, bytes, Some(root));
-                if bytes == 0 {
-                    publish();
-                } else {
-                    d.operations.record_refund(live.owner, bytes);
-                    publish();
-                    d.operations.poll_after_refund();
-                }
-                return;
-            }
-            let root = self.canonical();
-            // SAFETY: this task owns the table; outstanding stays on its original slot.
-            let link = unsafe { &*self.links() };
-            if bytes != 0 && link.parent.is_none() && link.refs != 0 {
-                let r = unsafe { &mut *self.local() };
-                #[cfg(feature = "prof")]
-                self.observe(r.available);
-                r.refund_block(bytes);
-            } else {
-                self.forest().refund_rooted(self, root, bytes);
-            }
+            self.settle_local(bytes, crate::tasks::running::current_id());
         } else {
             self.remote_refund(bytes);
+        }
+    }
+
+    #[inline(always)]
+    fn settle_local(self, bytes: u64, running: u64) {
+        let d = self.domain();
+        if d.compact() && d.inbox.owner() == running {
+            return d.refund_root(bytes);
+        }
+        let root = self.canonical();
+        // SAFETY: scheduler execution serializes reads of live routing; a
+        // compact domain whose owner differs expands here before queueing.
+        let live = unsafe { (*root.links()).live };
+        #[cfg(feature = "record")]
+        let (root, live) = if bytes != 0 && live.owner != running {
+            d.operations.before_commit();
+            let root = self.canonical();
+            // SAFETY: an outstanding charge pins the current route.
+            let live = unsafe { (*root.links_expanded()).live };
+            (root, live)
+        } else {
+            (root, live)
+        };
+        if live.owner != running {
+            // SAFETY: a bound or owning caller runs on the owner Unit.
+            let publish = || unsafe { &mut *d.remote() }.enqueue(self, bytes, Some(root));
+            if bytes == 0 {
+                publish();
+            } else {
+                d.operations.record_refund(live.owner, bytes);
+                publish();
+                d.operations.poll_after_refund();
+            }
+            return;
+        }
+        // SAFETY: this task owns the expanded table; outstanding stays on its
+        // original slot.
+        if bytes != 0 && root == self && unsafe { (*self.links_expanded()).refs != 0 } {
+            let r = unsafe { &mut *self.local() };
+            #[cfg(feature = "prof")]
+            self.observe(r.available);
+            r.refund_block(bytes);
+        } else {
+            self.forest().refund_rooted(self, root, bytes);
         }
     }
 

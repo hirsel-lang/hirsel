@@ -832,3 +832,114 @@ fn concurrent_foreign_posts_leave_exactly_the_kept_charges_outstanding() {
     assert_eq!(context.available(), CAPACITY);
     assert_eq!(context.current.zero_pins(), 0);
 }
+
+/// MEM-20 / MEM-24 law for the context-carrying free fast path: freeing blocks
+/// funded by another task (direct root, forwarded nested scope, zero-charge pin,
+/// or unused resource) while passing the freeing task's `Context` must credit
+/// the original payer via ordered refund, never the freeing task's own limit,
+/// and must restore exact balances with zero charge drift.
+#[test]
+fn cross_task_free_with_context_refunds_original_payer_not_freeing_task() {
+    use crate::tasks_tests::{layout, run};
+    use hirsel_rt_kernel::{
+        block,
+        tasks::{REFUND, SPAWN, hirsel_core_join, hirsel_core_spawn},
+    };
+
+    struct Payload {
+        plain: NonNull<u8>,
+        forwarded: NonNull<u8>,
+        zero_box: NonNull<u8>,
+        resource: NonNull<u8>,
+    }
+
+    unsafe extern "C" fn freeing_child(context: *mut Context, out: *mut u8, input: *mut u8) -> u8 {
+        // SAFETY: parent transferred exclusive custody of all four blocks.
+        unsafe {
+            let payload = input.cast::<Payload>().read();
+            let before = (*context).available();
+            block::free_in(&*context, payload.plain, 24);
+            assert_eq!((*context).available(), before);
+            object_abi::hirsel_core_free_value(context, payload.forwarded, 32);
+            assert_eq!((*context).available(), before);
+            object_abi::hirsel_core_free_box(context, payload.zero_box, 0);
+            assert_eq!((*context).available(), before);
+            // Unused resource: 16 storage + 32 cause cell + 32 grant = 80.
+            object_abi::hirsel_core_free_value(context, payload.resource, 16 + 32 + 32);
+            assert_eq!((*context).available(), before);
+            out.cast::<u64>().write(1);
+        }
+        0
+    }
+
+    unsafe extern "C" fn parent(context: *mut Context, out: *mut u8, _: *mut u8) -> u8 {
+        // SAFETY: parent owns its live context and transfers blocks to child.
+        unsafe {
+            let start = (*context).available();
+            let plain = Block::new(&*context, Some(24), 24, 8).unwrap().into_raw();
+            (*context).limit_enter(64).unwrap();
+            let forwarded = Block::new(&*context, Some(32), 32, 8).unwrap().into_raw();
+            (*context).limit_exit();
+            let zero_box = Block::new(&*context, Some(0), 8, 8).unwrap().into_raw();
+            let resource = NonNull::new(
+                object_abi::hirsel_core_resource_alloc(context, 16, 8, 16, 32).pointer,
+            )
+            .unwrap();
+            assert_eq!((*context).available(), start - (24 + 32 + 16 + 32 + 32));
+            let mut payload = Payload {
+                plain,
+                forwarded,
+                zero_box,
+                resource,
+            };
+            let child = hirsel_core_spawn(
+                context,
+                0,
+                4096,
+                (&raw mut payload).cast(),
+                freeing_child,
+                layout::<Payload, u64>(8),
+                0,
+            );
+            let mut child_ok = 0u64;
+            assert_eq!(
+                hirsel_core_join(context, child.task, (&raw mut child_ok).cast(), 8).kind,
+                0
+            );
+            assert_eq!(child_ok, 1);
+            (*context).current.drain();
+            assert_eq!((*context).available(), start);
+            assert_eq!((*context).current.zero_pins(), 0);
+            out.cast::<u64>().write(start);
+        }
+        0
+    }
+
+    let (start, events) = run(parent, ());
+    assert!(start >= 4096);
+    let child_id = events.iter().find(|e| e.kind == SPAWN).unwrap().object;
+    let refunds: Vec<u64> = events
+        .iter()
+        .filter(|e| e.kind == REFUND && e.task == child_id && e.object == 0)
+        .map(|e| e.value)
+        .collect();
+    // Child refunded: plain (24), forwarded (32), resource grant (32), resource
+    // cell (32), resource storage (16), and its own unused spawn reservation (4096).
+    assert_eq!(refunds, [24, 32, 32, 32, 16, 4096]);
+
+    // Cross-domain free with foreign `Context` passed must refund original domain.
+    let owner = context::new(256);
+    let raw = Block::new(&owner, Some(40), 40, 8).unwrap().into_raw();
+    let addr = raw.as_ptr().expose_provenance();
+    std::thread::spawn(move || {
+        let foreign = context::new(128);
+        let ptr = NonNull::new(std::ptr::with_exposed_provenance_mut(addr)).unwrap();
+        // SAFETY: exclusive ownership moved to this thread.
+        unsafe { block::free_in(&foreign, ptr, 40) };
+        assert_eq!(foreign.available(), 128);
+    })
+    .joined();
+    assert_eq!(owner.available(), 216);
+    owner.current.drain();
+    assert_eq!(owner.available(), 256);
+}

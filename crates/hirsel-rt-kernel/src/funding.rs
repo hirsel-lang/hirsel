@@ -147,14 +147,14 @@ impl Forest {
 
     #[inline(always)]
     fn record(&self, payer: Payer) -> &Links {
-        // SAFETY: the payer is pinned and the caller owns routing as the
-        // running owner or through the retired mailbox.
-        unsafe { &*payer.links() }
+        // SAFETY: the payer is pinned in an expanded domain and the caller owns
+        // routing as the running owner or through the retired mailbox.
+        unsafe { &*payer.links_expanded() }
     }
     #[inline(always)]
     fn record_mut(&mut self, payer: Payer) -> &mut Links {
         // SAFETY: as record, with exclusive access to the links.
-        unsafe { &mut *payer.links() }
+        unsafe { &mut *payer.links_expanded() }
     }
     #[inline]
     fn retain(&mut self, payer: Payer) {

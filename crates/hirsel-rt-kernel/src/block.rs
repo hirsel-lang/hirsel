@@ -239,36 +239,55 @@ pub unsafe fn free_on_page(
     unsafe {
         if crate::task_heap::Page::kind(page) == SPLIT_BYTES {
             crate::split_bytes::free(page, payload, charge, context);
+        } else if let Some(context) = context {
+            free_unsplit_in_page(page, payload, charge, context);
         } else {
-            free_unsplit_on_page(page, payload, charge, context);
+            free_unsplit_detached(page, payload, charge);
         }
     }
 }
 
 /// # Safety
-/// As `free_on_page`, with an unsplit allocation.
-#[inline(never)]
-unsafe fn free_unsplit_on_page(
+/// As `free_on_page`, with an unsplit allocation and the running task's context.
+#[inline(always)]
+unsafe fn free_unsplit_in_page(
     page: NonNull<crate::task_heap::Page>,
     payload: NonNull<u8>,
     charge: u64,
-    context: Option<&Context>,
+    context: &Context,
 ) {
     // SAFETY: the payer remains pinned until settlement. The live slot
     // keeps the page after settlement and through physical return.
     unsafe {
         if charge != 0 {
-            let payer = crate::task_heap::Page::funding(page, payload);
-            if let Some(context) = context {
-                payer.settle_in(context.limit_record(), charge);
-            } else {
-                payer.settle(charge);
-            }
+            crate::task_heap::Page::funding(page, payload).settle_in(context, charge);
+        } else if crate::task_heap::Page::kind(page) != RESOURCE {
+            crate::task_heap::Page::funding(page, payload).settle_in(context, 0);
+        }
+        crate::task_heap::release::release_page(page, payload, |heap| {
+            crate::task_heap::allocation::owns_heap_in(context, heap)
+        });
+    }
+}
+
+/// # Safety
+/// As `free_on_page`, with an unsplit allocation and no explicit context.
+#[inline(never)]
+unsafe fn free_unsplit_detached(
+    page: NonNull<crate::task_heap::Page>,
+    payload: NonNull<u8>,
+    charge: u64,
+) {
+    // SAFETY: the payer remains pinned until settlement. The live slot
+    // keeps the page after settlement and through physical return.
+    unsafe {
+        if charge != 0 {
+            crate::task_heap::Page::funding(page, payload).settle(charge);
         } else if crate::task_heap::Page::kind(page) != RESOURCE {
             crate::task_heap::Page::funding(page, payload).settle(0);
         }
         crate::task_heap::release::release_page(page, payload, |heap| {
-            crate::task_heap::allocation::owns_heap(context, heap)
+            crate::task_heap::allocation::owns_heap(None, heap)
         });
     }
 }
@@ -279,11 +298,11 @@ unsafe fn free_unsplit_on_page(
 pub unsafe fn free_dead_in(context: &Context, payload: NonNull<u8>, charge: u64) {
     // SAFETY: the exclusive slot is unsplit and pins its page and payer.
     unsafe {
-        free_unsplit_on_page(
+        free_unsplit_in_page(
             crate::task_heap::release::page_of(payload),
             payload,
             charge,
-            Some(context),
+            context,
         )
     }
 }

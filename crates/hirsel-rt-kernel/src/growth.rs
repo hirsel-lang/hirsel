@@ -74,7 +74,7 @@ pub unsafe fn replace(
             crate::task_heap::Page::own_raw(old, charge, block::free);
             carrier.add(16).cast::<u64>().write(capacity);
         }
-        original.settle_in(context.limit_record(), refund);
+        original.settle_in(context, refund);
         return Ok(old);
     }
     // SAFETY: the caller owns the carrier and the full charge was admitted.
@@ -116,7 +116,7 @@ unsafe fn replace_backing(
             crate::task_heap::Page::own_raw(old, charge, block::free);
             carrier.add(16).cast::<u64>().write(capacity);
         }
-        payer.settle_in(context.limit_record(), refund);
+        payer.settle_in(context, refund);
         return old;
     }
     let replacement = unsafe {
@@ -135,7 +135,7 @@ unsafe fn replace_backing(
             #[expect(clippy::unwrap_used, reason = "a framed backing has a frame list")]
             let (payer, _) = context.frame_lists.remove(old).unwrap();
             unsafe { crate::funding::Payer::from_current(payer.as_ptr()) }
-                .settle_in(context.limit_record(), refund);
+                .settle_in(context, refund);
         } else {
             block::free_in(context, old, refund);
         }

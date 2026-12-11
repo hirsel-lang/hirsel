@@ -131,7 +131,7 @@ pub unsafe fn free(
     // SAFETY: settlement below is the first one for this owner's exact charge.
     let payer = unsafe { payer(page, range) };
     if let Some(ctx) = context {
-        payer.settle_in(ctx.limit_record(), charge);
+        payer.settle_in(ctx, charge);
     } else {
         payer.settle(charge);
     }

@@ -35,6 +35,8 @@ pub fn purge() {
 
 /// # Safety
 /// The caller transfers a cleaned slot and its live count to the owning page.
+#[cold]
+#[inline(never)]
 pub(super) unsafe fn publish(page: PagePointer, payload: NonNull<u8>) {
     unsafe {
         let header = page.as_ref();

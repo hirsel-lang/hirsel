@@ -401,3 +401,168 @@ fn payer_record_pointer_preserves_full_slot_provenance() {
     round_tripped.refund(64);
     assert_eq!(round_tripped.usage(), (0, 4096));
 }
+
+/// MEM-20 / MEM-24 law for multi-level `Payer::settle` resolution and path
+/// compression: settling across deep nested scope chains (both same-task and
+/// cross-task) resolves the exact root once, compresses safely, and settles
+/// every byte and zero-pin with zero charge drift.
+#[test]
+fn nested_multi_level_payer_settle_compresses_and_preserves_exact_balances() {
+    use crate::tasks_tests::{layout, run, value};
+    use hirsel_rt_kernel::{
+        block,
+        channel::*,
+        tasks::{hirsel_core_join, hirsel_core_spawn},
+    };
+    use std::mem::MaybeUninit;
+
+    // 1. Same-task 6-level nested scope chain with survivors at every level.
+    const CAPACITY: u64 = 4096;
+    let mut ctx = context::new(CAPACITY);
+    let mut blocks: Vec<(NonNull<u8>, u64)> = Vec::new();
+    let mut total_charged = 0u64;
+    for level in 1..=6u64 {
+        ctx.limit_enter(ctx.available() - 32).unwrap();
+        let c1 = level * 8;
+        let c2 = level * 16;
+        blocks.push((
+            Block::new(&ctx, Some(c1), c1 as usize, 8)
+                .unwrap()
+                .into_raw(),
+            c1,
+        ));
+        blocks.push((
+            Block::new(&ctx, Some(c2), c2 as usize, 8)
+                .unwrap()
+                .into_raw(),
+            c2,
+        ));
+        blocks.push((Block::new(&ctx, Some(0), 8, 8).unwrap().into_raw(), 0));
+        total_charged += c1 + c2;
+    }
+    for _ in 0..6 {
+        ctx.limit_exit();
+    }
+    assert_eq!(ctx.available(), CAPACITY - total_charged);
+
+    let mut remaining = total_charged;
+    // Free from deepest to shallowest, mixing context and detached free paths.
+    for (index, (ptr, charge)) in blocks.into_iter().rev().enumerate() {
+        // SAFETY: exclusive ownership and exact charge from allocation above.
+        unsafe {
+            match index % 4 {
+                0 => block::free_in(&ctx, ptr, charge),
+                1 => object_abi::hirsel_core_free_value(&ctx, ptr, charge),
+                2 => object_abi::hirsel_core_free_box(&ctx, ptr, charge),
+                _ => block::free(ptr, charge),
+            }
+        }
+        remaining -= charge;
+        assert_eq!(ctx.available(), CAPACITY - remaining);
+    }
+    assert_eq!(ctx.available(), CAPACITY);
+    assert_eq!(ctx.current.zero_pins(), 0);
+
+    // 2. Cross-task multi-level nested scope chain under MEM-20.
+    struct Channels {
+        to_parent: *mut Channel,
+        ack: *mut Channel,
+    }
+    #[derive(Clone, Copy)]
+    struct DeepBlocks {
+        items: [(NonNull<u8>, u64); 5],
+    }
+
+    unsafe extern "C" fn child_nested(context: *mut Context, out: *mut u8, input: *mut u8) -> u8 {
+        // SAFETY: child owns its context and channel endpoints.
+        unsafe {
+            let ch = input.cast::<Channels>().read();
+            let start = (*context).available();
+            // Build a 4-level forwarded chain with survivors at every level.
+            (*context).limit_enter(1024).unwrap();
+            let s1 = Block::new(&*context, Some(8), 8, 8).unwrap().into_raw();
+            (*context).limit_enter(512).unwrap();
+            let s2 = Block::new(&*context, Some(8), 8, 8).unwrap().into_raw();
+            (*context).limit_enter(256).unwrap();
+            let s3 = Block::new(&*context, Some(8), 8, 8).unwrap().into_raw();
+            (*context).limit_enter(128).unwrap();
+            let leaf_a = Block::new(&*context, Some(16), 16, 8).unwrap().into_raw();
+            let leaf_b = Block::new(&*context, Some(24), 24, 8).unwrap().into_raw();
+            for _ in 0..4 {
+                (*context).limit_exit();
+            }
+            assert_eq!((*context).available(), start - 64);
+
+            let mut msg = DeepBlocks {
+                items: [(leaf_a, 16), (leaf_b, 24), (s3, 8), (s2, 8), (s1, 8)],
+            };
+            assert!(hirsel_core_send(context, ch.to_parent, (&raw mut msg).cast(), 1).transferred);
+            let mut done = MaybeUninit::<u64>::uninit();
+            assert!(hirsel_core_receive(context, ch.ack, done.as_mut_ptr().cast(), 2).transferred);
+            // Waking from receive drained child's inbox: all 64 bytes returned.
+            assert_eq!((*context).available(), start);
+            hirsel_core_sender_drop(ch.to_parent);
+            assert_eq!(hirsel_core_receiver_drop(context, ch.ack), 0);
+            out.cast::<u64>().write(1);
+        }
+        0
+    }
+
+    unsafe extern "C" fn parent_nested(context: *mut Context, out: *mut u8, _: *mut u8) -> u8 {
+        // SAFETY: parent owns its context and spawns child_nested.
+        unsafe {
+            let start = (*context).available();
+            let q_blocks = hirsel_core_channel_new(context, 1, value::<DeepBlocks>(64), 0);
+            let q_ack = hirsel_core_channel_new(context, 1, value::<u64>(0), 0);
+            let mut ch = Channels {
+                to_parent: q_blocks.sender,
+                ack: q_ack.receiver,
+            };
+            let child = hirsel_core_spawn(
+                context,
+                0,
+                4096,
+                (&raw mut ch).cast(),
+                child_nested,
+                layout::<Channels, u64>(8),
+                0,
+            );
+            let mut msg = MaybeUninit::<DeepBlocks>::uninit();
+            assert!(
+                hirsel_core_receive(context, q_blocks.receiver, msg.as_mut_ptr().cast(), 1)
+                    .transferred
+            );
+            let msg = msg.assume_init();
+            let before = (*context).available();
+            // Free deepest blocks first (compressing child's 4-level chain while
+            // routing refunds to child's inbox), then intermediate levels.
+            for (index, (ptr, charge)) in msg.items.into_iter().enumerate() {
+                if index % 2 == 0 {
+                    block::free_in(&*context, ptr, charge);
+                } else {
+                    object_abi::hirsel_core_free_value(context, ptr, charge);
+                }
+                assert_eq!((*context).available(), before);
+            }
+            let mut signal = 1u64;
+            assert!(
+                hirsel_core_send(context, q_ack.sender, (&raw mut signal).cast(), 2).transferred
+            );
+            let mut child_ok = 0u64;
+            assert_eq!(
+                hirsel_core_join(context, child.task, (&raw mut child_ok).cast(), 3).kind,
+                0
+            );
+            assert_eq!(child_ok, 1);
+            hirsel_core_sender_drop(q_ack.sender);
+            assert_eq!(hirsel_core_receiver_drop(context, q_blocks.receiver), 0);
+            (*context).current.drain();
+            assert_eq!((*context).available(), start);
+            out.cast::<u64>().write(start);
+        }
+        0
+    }
+
+    let (start, _) = run(parent_nested, ());
+    assert!(start >= 4096);
+}
