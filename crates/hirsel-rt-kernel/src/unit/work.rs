@@ -38,10 +38,11 @@ pub struct WorkQueues<T> {
 }
 
 const LIFO_RUNS: u32 = 3;
-const FAIR_EVERY: u32 = 61;
+const FAIR_EVERY: i32 = 61;
 thread_local! {
-    // Turns this worker has taken since it last looked past its own work first.
-    static TURNS: Cell<u32> = const { Cell::new(0) };
+    // At 0, give the injector priority. At -1, give sibling queues priority.
+    static TURNS_LEFT: Cell<i32> = const { Cell::new(FAIR_EVERY - 1) };
+    static NEXT_SIBLING: Cell<usize> = const { Cell::new(0) };
 }
 
 impl<T> WorkQueues<T> {
@@ -117,25 +118,34 @@ impl<T> WorkQueues<T> {
             .push_back(unit);
         self.queued.fetch_add(1, Ordering::SeqCst);
     }
-    /// The longest-queued unit that is not worker `ix`'s own: the injector's
-    /// front, else the front of the next other worker's queue that holds one.
-    fn waiting_elsewhere(&self, ix: usize) -> Option<(UnitPointer<T>, Queue)> {
-        if let Some(u) = self
-            .injector
+    #[inline]
+    fn pop_injector(&self) -> Option<UnitPointer<T>> {
+        self.injector
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .pop_front()
-        {
-            return Some((u, Queue::Injector));
-        }
-        (1..self.locals.len()).find_map(|j| {
-            let v = (ix + j) % self.locals.len();
-            let u = self.locals[v]
+    }
+
+    /// Take the oldest unit from the next nonempty sibling queue. Start after
+    /// this sibling on the next fairness turn, even if it stays busy.
+    fn steal_oldest(&self, ix: usize) -> Option<UnitPointer<T>> {
+        let workers = self.locals.len();
+        let mut next = NEXT_SIBLING.get() % workers;
+        for _ in 1..workers {
+            if next == ix {
+                next = (next + 1) % workers;
+            }
+            let unit = self.locals[next]
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .pop_front()?;
-            Some((u, Queue::Stolen))
-        })
+                .pop_front();
+            next = (next + 1) % workers;
+            if unit.is_some() {
+                NEXT_SIBLING.set(next);
+                return unit;
+            }
+        }
+        None
     }
     /// The next unit for worker `ix`, taken off the queues and the count.
     pub fn find(
@@ -146,19 +156,23 @@ impl<T> WorkQueues<T> {
         count: impl Fn(Queue),
         #[cfg(feature = "testing")] found: impl Fn(Queue),
     ) -> Option<UnitPointer<T>> {
-        // A worker kept busy by its private slot or its own queue still takes
-        // from the injector, and then from the front of another worker's
-        // queue, every FAIR_EVERY turns (Go's schedtick % 61). Yielded and
-        // outside-woken units are not held back behind it for ever, and
-        // neither are the units queued on a worker whose running unit
-        // computes without bound (PACK-13).
-        let turns = TURNS.get() + 1;
-        TURNS.set(turns);
-        if turns >= FAIR_EVERY {
-            TURNS.set(0);
-            if self.queued.load(Ordering::SeqCst) != 0
-                && let Some((u, from)) = self.waiting_elsewhere(ix)
-            {
+        // Give the injector and sibling queues separate turns in each
+        // 61-turn cycle (PACK-13). Only the sibling turn needs the cursor.
+        let turns_left = TURNS_LEFT.get() - 1;
+        TURNS_LEFT.set(turns_left);
+        if turns_left <= 0 {
+            let sibling_turn = turns_left < 0;
+            if sibling_turn {
+                TURNS_LEFT.set(FAIR_EVERY - 1);
+            }
+            let ready = if self.queued.load(Ordering::SeqCst) == 0 {
+                None
+            } else if sibling_turn {
+                self.steal_oldest(ix).map(|u| (u, Queue::Stolen))
+            } else {
+                self.pop_injector().map(|u| (u, Queue::Injector))
+            };
+            if let Some((u, from)) = ready {
                 self.queued.fetch_sub(1, Ordering::SeqCst);
                 // This unit may itself compute without bound, and no other
                 // worker reaches this worker's private slot.
@@ -220,12 +234,7 @@ impl<T> WorkQueues<T> {
             found(Queue::Local);
             return taken(u);
         }
-        if let Some(u) = self
-            .injector
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .pop_front()
-        {
+        if let Some(u) = self.pop_injector() {
             #[cfg(feature = "testing")]
             found(Queue::Injector);
             return taken(u);
@@ -265,5 +274,49 @@ impl<T> WorkQueues<T> {
     }
     pub fn injector(&self) -> &Mutex<VecDeque<UnitPointer<T>>> {
         &self.injector
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_busy_injector_leaves_sibling_queues_served_within_the_turn_bound() {
+        for workers in [2, 4] {
+            let queues = WorkQueues::new(workers);
+            let units: Vec<_> = (0..workers + 2).collect();
+            for (ix, unit) in units.iter().enumerate() {
+                queues.push((ix < workers).then_some(ix), UnitPointer(unit));
+            }
+
+            // Only worker 0 runs. Requeue each dispatched unit. The injector
+            // still holds a unit after each pop.
+            let mut last_served = vec![0; workers + 1];
+            let sibling_bound = 61 * (workers - 1);
+            for turn in 1..=3 * sibling_bound {
+                let unit = queues
+                    .find(
+                        0,
+                        || {},
+                        || {},
+                        |_| {},
+                        #[cfg(feature = "testing")]
+                        |_| {},
+                    )
+                    .unwrap();
+                let ix = units.iter().position(|u| ptr::eq(u, unit.0)).unwrap();
+                queues.push((ix < workers).then_some(ix), unit);
+                last_served[ix.min(workers)] = turn;
+
+                for (ix, &last) in last_served.iter().enumerate().skip(1) {
+                    let bound = if ix == workers { 61 } else { sibling_bound };
+                    assert!(
+                        turn - last < bound,
+                        "queue {ix} in a {workers}-worker pool went {bound} turns without service"
+                    );
+                }
+            }
+        }
     }
 }
