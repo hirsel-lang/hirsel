@@ -106,8 +106,9 @@ oracles; the server never reads them back. `receipts_dropped` counts
 receipts the server could not send because the tap was full or closed.
 
 Use `serve_observed(mut fs, mut out, mut plan, c, take port)` to append
-successful file changes, whole-file persistence, renames and directory
-syncs to `out` in serving order. Renames and directory
+completed file reads, file changes, whole-file persistence, renames and directory
+syncs to `out` in serving order. `FileRead(inode, offset, count)` records
+the bytes delivered by a read at its starting offset. Renames and directory
 syncs include the directory's current names and their inode identities.
 A failed sync does not enter this trace, even if its persistence outcome
 is unknown to the caller. The server returns when the mount closes.
