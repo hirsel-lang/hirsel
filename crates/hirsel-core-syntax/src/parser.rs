@@ -925,9 +925,7 @@ impl<const BORROWED: bool> Parser<'_, BORROWED> {
             return self.bytes_of();
         }
         if PREFIX.contains(&self.word(0)) {
-            let op = self.bump();
-            let e = self.required(|p| p.expr(11))?;
-            return self.node(s, NodeKind::Unary, Some(op), &[e]);
+            return self.prefix(s);
         }
         if self.token(0).kind == TokenKind::Label {
             let t = self.bump();

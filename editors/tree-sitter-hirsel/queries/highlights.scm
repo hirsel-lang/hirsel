@@ -130,6 +130,8 @@
 (named_argument
   name: (identifier) @property)
 
+(record_move_update "with" @keyword)
+
 (line_comment) @comment
 
 [

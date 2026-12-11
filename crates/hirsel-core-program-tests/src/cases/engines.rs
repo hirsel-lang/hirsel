@@ -254,3 +254,14 @@ fn guarded_pattern_selection() {
         assert!(failures.is_empty(), "{path}: {}", failures.join("\n"));
     }
 }
+
+#[test]
+fn record_move_update() {
+    for name in ["record-move-update", "record-move-update-refused"] {
+        let path = super::root()
+            .join("cases/own")
+            .join(format!("{name}.hirsel"));
+        let failures = super::run_case(&path);
+        assert!(failures.is_empty(), "{name}: {}", failures.join("\n"));
+    }
+}

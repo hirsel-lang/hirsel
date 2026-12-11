@@ -116,6 +116,33 @@ impl<const BORROWED: bool> Parser<'_, BORROWED> {
             &c,
         )
     }
+
+    #[inline]
+    pub(super) fn prefix(&mut self, start: usize) -> Parsed<NodeId> {
+        let take = self.at(sym::TAKE);
+        let op = self.bump();
+        let operand = self.required(|p| p.expr(11))?;
+        if take && self.at(sym::WITH) && self.continuing() {
+            self.record_move_update(start, operand)
+        } else {
+            self.node(start, NodeKind::Unary, Some(op), &[operand])
+        }
+    }
+
+    fn record_move_update(&mut self, start: usize, base: NodeId) -> Parsed<NodeId> {
+        let with = self.bump();
+        self.expect(sym::LBRACE)?;
+        let mut children = smallvec![base];
+        self.list_into(sym::RBRACE, &mut children, |p| {
+            let start = p.pos;
+            let field = p.member_name()?;
+            p.expect(sym::COLON)?;
+            let value = p.expr(0)?;
+            p.node(start, NodeKind::LabelledArgument, Some(field), &[value])
+        })?;
+        self.node(start, NodeKind::RecordMoveUpdate, Some(with), &children)
+    }
+
     /// SEM-10: `was old` after a field's type or a variant, once per earlier name.
     /// `was` stays a name: a field `was: T` on the next line is a field.
     pub(super) fn was(&mut self, children: &mut Nodes, field: bool) -> Parsed<()> {

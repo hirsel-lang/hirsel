@@ -117,7 +117,7 @@ impl ConstCx<'_, '_> {
                 }
             })
             .collect();
-        let plan = match plan(&fields, labelled, args, &operands) {
+        let plan = match plan::<true>(&fields, labelled, args, &operands) {
             Ok(plan) => plan,
             Err(e) => {
                 let site = match e.at() {

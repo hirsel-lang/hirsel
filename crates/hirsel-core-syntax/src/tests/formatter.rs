@@ -627,3 +627,25 @@ fn bound_alias_and_hex_array_roundtrip() {
         );
     }
 }
+
+#[test]
+fn record_move_update() {
+    assert_eq!(
+        formatted("fn f(){take with with{x:with.x,y:2,}}", ParseMode::Source),
+        "fn f() {\n    take with with { x: with.x, y: 2 }\n}\n"
+    );
+    let source = "fn f(){consume((take old with{ // retain\nx: old.x, y: 2}).x)}";
+    let printed = formatted(source, ParseMode::Source);
+    assert!(printed.contains("// retain"), "{printed}");
+    for malformed in [
+        "take old with { x }",
+        "take old with { x: }",
+        "take old with x",
+    ] {
+        let source = format!("fn f() {{ {malformed} }}");
+        assert!(
+            !parse(&source, ParseMode::Source).diagnostics.is_empty(),
+            "{source}"
+        );
+    }
+}

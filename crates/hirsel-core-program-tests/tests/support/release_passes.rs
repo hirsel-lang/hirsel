@@ -578,3 +578,18 @@ fn lazy_failure_expressions() {
     assert_eq!(cases.len(), 11);
     agree_cases(&program, &cases, true);
 }
+
+#[test]
+fn record_move_update() {
+    let path =
+        hirsel_core_program_tests::repo().join("core/front/cases/own/record-move-update.hirsel");
+    let source = std::fs::read_to_string(path).unwrap();
+    let (module, names) = hirsel_core_program_tests::SourceProgram::lower(&source, Some("main"));
+    let cases: Vec<_> = source
+        .lines()
+        .filter_map(|line| line.strip_prefix("// expect: run "))
+        .map(|run| front_case(&module, &names, run))
+        .collect();
+    assert_eq!(cases.len(), 8);
+    agree_cases(&module, &cases, true);
+}

@@ -2090,7 +2090,6 @@ impl<'c, 'a, 'e> Cx<'c, 'a, 'e> {
         self.debug_bindings();
         self.frame_ceiling();
     }
-    // ---- expressions
     fn can_construct(&self, n: NodeId) -> bool {
         match self.kind(n) {
             NodeKind::Call | NodeKind::Tuple | NodeKind::Array | NodeKind::RepeatArray => true,
@@ -2413,6 +2412,7 @@ impl<'c, 'a, 'e> Cx<'c, 'a, 'e> {
                 self.literal_operand(n, sc)
             }
             NodeKind::Unary => self.unary(n, want),
+            NodeKind::RecordMoveUpdate => self.record_move_update(n),
             NodeKind::Binary => self.binary(n, want),
             NodeKind::Call => self.call(n, want),
             NodeKind::Error => {

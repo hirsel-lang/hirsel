@@ -54,7 +54,7 @@ pub(crate) enum PlanError {
 /// The plan of `args` against `fields`. A positional payload is planned by position; its
 /// arity is the caller's (LANG-11). A labelled one takes any order of the live fields,
 /// each exactly once.
-pub(crate) fn plan(
+pub(crate) fn plan<const COMPLETE: bool>(
     fields: &[FieldDecl],
     labelled: bool,
     args: &[NodeId],
@@ -142,7 +142,7 @@ pub(crate) fn plan(
             operand,
         });
     }
-    if plan.len() < fields.len() {
+    if COMPLETE && plan.len() < fields.len() {
         let names = unsupplied.iter().map(|n| (*n).to_owned()).collect();
         return Err(PlanError::Missing { names });
     }

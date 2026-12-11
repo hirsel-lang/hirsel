@@ -38,6 +38,7 @@ pub mod sym {
     pub const LIMIT: Symbol = Symbol(125);
     pub const FOREVER: Symbol = Symbol(126);
     pub const WAS: Symbol = Symbol(127);
+    pub const WITH: Symbol = Symbol(128);
     pub const FN: Symbol = Symbol(1);
     pub const LET: Symbol = Symbol(2);
     pub const MUT: Symbol = Symbol(3);
@@ -374,6 +375,7 @@ impl Default for Symbols {
                 "limit",
                 "forever",
                 "was",
+                "with",
             ]
             .map(Arc::from),
         );
@@ -658,6 +660,7 @@ pub(crate) fn fixed_symbol(text: &str) -> Option<Symbol> {
         "limit" => sym::LIMIT,
         "forever" => sym::FOREVER,
         "was" => sym::WAS,
+        "with" => sym::WITH,
         _ => return None,
     })
 }

@@ -64,6 +64,12 @@ pub(super) fn delimiters(tree: &Tree, id: NodeId) -> Option<Delimiters> {
             children,
             false,
         ),
+        RecordMoveUpdate => (
+            next_significant(tree, node.token?.0 + 1, range.end)?,
+            range.end - 1,
+            &children[1..],
+            true,
+        ),
         _ => return None,
     };
     Some(Delimiters {

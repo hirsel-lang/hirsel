@@ -62,3 +62,23 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         }
     }
 }
+
+impl Cx<'_, '_, '_> {
+    pub(in crate::body) fn replace_descriptor_component(
+        &mut self,
+        result: ValueId,
+        component: anchors::Component,
+        value: Option<ValueId>,
+    ) {
+        let old = self.descriptors.of(Some(result));
+        let new = self.descriptors.of(value);
+        match self.descriptors.replace(old, &[component], new) {
+            Some(id) => {
+                self.descriptors.values.insert(result, id);
+            }
+            None => {
+                self.descriptors.values.remove(&result);
+            }
+        }
+    }
+}

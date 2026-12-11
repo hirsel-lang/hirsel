@@ -634,6 +634,19 @@ owner of the enclosing scope in pattern order, then drops the omitted fields in
 declaration order ([T3.7](#own-26-the-transition-table)). A resource is destructured only in
 its defining module; a transparent type anywhere it is visible.
 
+`take r with { f: e, ... }` builds a value of the same record type. It evaluates
+each override in written order with the whole source slot live and readable. Each
+override has its field's instantiated type as its expected type. Every override
+names a distinct live field. The source must be a whole owned slot for a record
+whose fields are visible here. A resource record can be updated in its defining
+module, reusing its block. Region values cannot be consumed this way.
+
+After all overrides return, the update moves the source whole, transfers its
+unlisted fields without cloning them, and drops the replaced fields in declaration
+order. The same move applies to records of plain fields. If an override exits
+early, the source is still live on that edge. If a replaced field's drop fails,
+cleanup drops the remaining replaced fields in order, followed by the new record.
+
 ```hirsel
 type Person { name: String, age: u64 }
 fn name_of(take p: Person) -> String { let Person(name: n, ..) = take p; n }

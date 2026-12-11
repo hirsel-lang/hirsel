@@ -242,6 +242,8 @@ pub enum NodeKind {
     LoopForever,
     BoundAlias,
     BoundAliasUse,
+    /// `take place with { field: value, ... }`, with the base as its first child.
+    RecordMoveUpdate,
 }
 /// `token` is the defining name, operator, literal or projection token, according to kind.
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]

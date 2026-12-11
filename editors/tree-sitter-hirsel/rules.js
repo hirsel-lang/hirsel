@@ -250,6 +250,9 @@ module.exports = (name, entry, data = false) => grammar({
     arguments: $ => seq('(', commaList($._argument), ')'),
     _argument: $ => choice($._expression, $.named_argument, $.marked_argument),
     named_argument: $ => seq(field('name', $._member_name), ':', field('value', $._expression)),
+    record_move_update: $ => prec(1, seq(
+      'take', field('base', $._prefix), 'with', '{', commaList($.named_argument), '}',
+    )),
     marked_argument: $ => seq(
       field('mode', choice(alias($._bytes_mode, 'bytes'), $.steps_mode)), field('value', $._expression),
     ),
@@ -272,6 +275,7 @@ module.exports = (name, entry, data = false) => grammar({
       $._literal, ...(data ? [$.identifier, alias('bound', $.identifier)] : [$.format_literal, $.raw_string_lines]),
       $.parenthesized_expression, $.ascription_expression, $.bytes_expression,
       $.tuple_expression, $.array_expression, $.repeat_array_expression,
+      $.record_move_update,
       $.block, $.labelled_expression, $._loop, $.if_expression, $.match_expression,
       $.closure, $.region_expression, $.bound_expression,
     ),

@@ -510,6 +510,7 @@ impl<'a> Lower<'a> {
         let mut previous = opener;
         let empty = inside.is_empty() && opener.last + 1 == closer.first;
         let vertical = list.braces || root_data;
+        let edge_space = if kind == RecordMoveUpdate { " " } else { "" };
         let optional = list.optional_comma_at;
         for (i, &part) in inside.iter().enumerate() {
             let terminal = self.token_kind(part.first);
@@ -517,7 +518,7 @@ impl<'a> Lower<'a> {
                 if vertical {
                     Gap::Hard(1)
                 } else {
-                    Gap::Soft("")
+                    Gap::Soft(edge_space)
                 }
             } else if part.kind.is_some()
                 && (vertical || self.token_kind(previous.last) == TokenKind::Comma)
@@ -552,7 +553,7 @@ impl<'a> Lower<'a> {
             let layout = if vertical {
                 Gap::Hard(1)
             } else {
-                Gap::Soft("")
+                Gap::Soft(edge_space)
             };
             docs.push(self.join(previous, closer, layout));
         }

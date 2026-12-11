@@ -328,12 +328,15 @@ shift       = additive, { ( "<<" | ">>" ), additive } ;
 additive    = product, { ( "+" | "-" ), product } ;
 product     = prefix, { ( "*" | "/" | "%" ), prefix } ;
 prefix      = ( "-" | "!" | "~" | "take" | "mut" | "copy" | "view" ), prefix | postfix ;
+move-update = "take", prefix, "with", "{", list(override), "}" ;
+override    = member-name, ":", expression ;
 explicit-call = type-path, "::", "[", nonempty(type), "]", "(", list(argument), ")" ;
 postfix     = ( primary | explicit-call ), { "(", list(argument), ")" | "[", expression, "]"
                        | ".", ( member-name | digits(digit) ) | "?" }, [ "?=>", mapper ] ;
 mapper      = prefix | "|", pattern-atom, "|", prefix ;
 argument    = [ member-name, ":" ], expression | ( "bytes" | "steps" ), expression ;
-primary     = literal | format-string | raw-lines | type-path | "(", ")" | "(", expression, ")"
+primary     = literal | format-string | raw-lines | type-path | move-update
+            | "(", ")" | "(", expression, ")"
             | "bytes", "[", type, "]"
             | "(", expression, ":", type, ")"
             | "(", expression, ",", list(expression), ")"
@@ -367,6 +370,8 @@ nonempty(X) = X, { ",", X }, [ "," ] ;
 END         = NL, { NL } | ";" ;
 entry-sep   = "," , { NL } | NL, { NL } ;
 ```
+
+`with` is contextual after the operand of `take`. Elsewhere it is an ordinary identifier.
 
 A format field belongs to its enclosing cooked string. Parse one expression on the
 same physical line using ordinary tokens, including quoted arguments, nested fields,

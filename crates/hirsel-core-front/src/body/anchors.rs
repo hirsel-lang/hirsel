@@ -121,7 +121,7 @@ impl Anchors {
             }
         }
     }
-    fn replace(&mut self, value: Fact, path: &[Component], new: Fact) -> Fact {
+    pub(super) fn replace(&mut self, value: Fact, path: &[Component], new: Fact) -> Fact {
         let Some((&first, rest)) = path.split_first() else {
             return new;
         };

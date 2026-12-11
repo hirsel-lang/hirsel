@@ -21,7 +21,28 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             return None;
         }
         let operands: Vec<Operand<'a>> = args.iter().map(|&a| self.field_operand(a)).collect();
-        match plan(fields, labelled, args, &operands) {
+        self.plan_fields::<true>(n, fields, labelled, args, &operands)
+    }
+
+    pub(in crate::body) fn override_plan(
+        &mut self,
+        n: NodeId,
+        fields: &[crate::decls::FieldDecl],
+        args: &[NodeId],
+    ) -> Option<Vec<Supplied>> {
+        let operands: Vec<_> = args.iter().map(|&a| self.field_operand(a)).collect();
+        self.plan_fields::<false>(n, fields, true, args, &operands)
+    }
+
+    fn plan_fields<const COMPLETE: bool>(
+        &mut self,
+        n: NodeId,
+        fields: &[crate::decls::FieldDecl],
+        labelled: bool,
+        args: &[NodeId],
+        operands: &[Operand<'_>],
+    ) -> Option<Vec<Supplied>> {
+        match plan::<COMPLETE>(fields, labelled, args, operands) {
             Ok(plan) => Some(plan),
             Err(e) => {
                 self.refuse_plan(n, &e);

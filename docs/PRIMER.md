@@ -75,8 +75,9 @@ fn area(s: Shape) -> f64 { match s { Circle(r) => 3.14 * r * r, Rect(w: w, h: h)
 fn origin() -> Point { Point(x: 0, y: 0) }
 ```
 
-A record is built with every field labelled, in order, and `match` is exhaustive.
-Every top-level function writes its whole signature. A call's expected result type
+A record constructor names every field. `take old with { y: old.y + 1 }`
+reads `old.y`, then consumes `old` and moves its other fields.
+`match` is exhaustive. Top-level functions write their signatures. A call's expected result type
 can fix its type parameters before its arguments are checked. Expected types reach
 nested calls, including through `?`. Inference is local to the expression. Unsuffixed
 literals need an expected type:

@@ -329,3 +329,10 @@ fn check_constant_budget(program: &c::Module, render: FuncId) {
         assert_eq!(got.used, used, "constant limit {limit}");
     }
 }
+
+#[test]
+fn record_move_update() {
+    check_run_cases(vec![
+        hirsel_core_program_tests::repo().join("core/front/cases/own/record-move-update.hirsel"),
+    ]);
+}
