@@ -274,6 +274,101 @@ fn gt_deliver(mut rig: W3cRig, lease: HeadLease, mut t: GtTrace, mut c: GtClient
     gt_released(rig, mut t, mut c)
 }
 
+// W3-2 S4: Batched-turn delivery popping 2..=4 ready sends from c.inbox into a single
+// `TurnBatch`-backed turn (matching `run_requests_turn`), emitting one `execute` row per call.
+fn gt_deliver_turn(
+    mut rig: W3cRig,
+    lease: HeadLease,
+    mut t: GtTrace,
+    mut c: GtClient,
+    take_n: u64,
+    first_pick: u64,
+) waits {
+    let mut picked: List[(u32, u64)] = list.with_capacity(take_n)
+    list.push(mut picked, list.remove(mut c.inbox, first_pick))
+    for _ in 1u64 .. take_n {
+        list.push(mut picked, list.remove(mut c.inbox, 0u64))
+    }
+    let mut turn_items: List[HeadIn] = list.with_capacity(take_n)
+    for (s, p) in picked {
+        let ask = GroupCall(stream: s, p: p, value: gt_put_value(s, p))
+        list.push(mut turn_items, group_request(rig, lease, ask))
+    }
+    // Reverse so run_requests_turn pops in arrival order (matching RunRequests).
+    for i in 0 .. take_n / 2u64 {
+        list.swap(mut turn_items, i, take_n - 1u64 - i)
+    }
+    let turn_batch = Requests(to: Some(copy_port(wire_me(rig.owner))), items: take turn_items)
+    let _ = result.unwrap(store.begin_turn_batch(mut rig.head.db))
+    let mut loop_batch = take turn_batch
+    let mut queued_batch: List[QueueDelivery] = list.new()
+    let mut cached_owner = 0u64
+    let has_sink = option.is_some(rig.head.tel.t)
+    for (s, p) in picked {
+        let before = store.main_commit_version(rig.head.db)
+        let waiters = gt_waiters(rig, s)
+        let held = list.len(rig.head.held)
+        let item = option.unwrap(list.pop(mut loop_batch.items))
+        let _ = result
+            .unwrap(run_requests_turn_item(
+            mut rig.head,
+            mut queued_batch,
+            take item,
+            loop_batch.to,
+            false,
+            false,
+            has_sink,
+            mut cached_owner,
+        ))
+        let after = store.main_commit_version(rig.head.db)
+        let released = gt_releases(rig)
+        gt_row(mut t.out, "execute")
+        gt_u64(mut t.out, "s", int.widen(s))
+        gt_u64(mut t.out, "p", p + 1u64)
+        let mut loose = false
+        if after != before {
+            let Some(ticket) = rig.head.last else {
+                fail("gate trace: a fresh commit leaves the open group's ticket")
+            }
+            list.push(mut t.tickets, ticket)
+            list.push(mut t.versions, after)
+            gt_str(mut t.out, "mode", "fresh")
+            gt_u64(mut t.out, "v", after)
+        } else if waiters != None && gt_waiters(rig, s) != waiters {
+            gt_str(mut t.out, "mode", "join")
+        } else {
+            gt_str(mut t.out, "mode", "commitless")
+            if list.len(released) == 1u64 {
+                string.push(mut t.out, ",\"held\":false")
+                gt_rows(mut t.out, released[0u64])
+            } else if list.len(released) == 0u64 {
+                string.push(mut t.out, ",\"held\":true")
+                loose = list.len(rig.head.held) != held
+            } else {
+                fail("gate trace: one commitless send released more than once")
+            }
+        }
+        gt_end(mut t.out)
+        if list.len(released) == 1u64 && after == before {
+            for (rs, rp, v) in released[0u64] {
+                if v != 0u64 {
+                    list.push(mut c.answered, (rs, rp - 1u64))
+                }
+            }
+        } else if list.len(released) != 0u64 {
+            fail("gate trace: a fresh commit or a join released a group")
+        }
+        if loose {
+            gt_row(mut t.out, "close")
+            gt_end(mut t.out)
+        }
+    }
+    flush_queued_batch(mut rig.head, mut queued_batch)
+    result.unwrap(store.flush_turn_batch(mut rig.head.db))
+    gt_acks(rig, mut t)
+    gt_released(rig, mut t, mut c)
+}
+
 // The head's seal step: false while the writer still has the previous group.
 fn gt_seal(mut rig: W3cRig, mut t: GtTrace, mut c: GtClient) -> bool waits {
     let sealed = result.unwrap(seal_open(mut rig.head))
@@ -386,6 +481,7 @@ fn gt_run(
     }
     let mut flight = false
     let mut crashes = 0u64
+    let mut batched_turns = 0u64
     for at in 0 .. GT_STEPS {
         let roll = std.rand.below(mut g, 100)
         let s: u32 = 1u32 + int.narrow(std.rand.below(mut g, int.widen(GT_STREAMS)))
@@ -405,7 +501,13 @@ fn gt_run(
         } else if roll < 54 {
             if list.len(c.inbox) != 0u64 {
                 let pick = std.rand.below(mut g, list.len(c.inbox))
-                gt_deliver(mut rig, lease, mut t, mut c, pick)
+                if list.len(c.inbox) >= 2u64 && roll < 38u64 {
+                    let take_n = order.min(list.len(c.inbox), 2u64 + (roll % 3u64))
+                    batched_turns += 1u64
+                    gt_deliver_turn(mut rig, lease, mut t, mut c, take_n, pick)
+                } else {
+                    gt_deliver(mut rig, lease, mut t, mut c, pick)
+                }
             }
         } else if roll < 70 {
             if !flight && option.is_some(rig.head.last) {
@@ -456,6 +558,9 @@ fn gt_run(
             gt_end(mut t.out)
         }
     }
+    if batched_turns == 0u64 {
+        fail("gate trace: gt_deliver_turn did not execute any batched turn")
+    }
     let _ = take lease
     w3c_close(take rig)
     let _ = fate_crash_unmount(take dir, take server)
@@ -472,7 +577,7 @@ fn test_runner_gate_trace(
     out: Stdout,
     trace_sink: Telemetry,
 ) -> Result[(), ()] waits {
-    let t = gt_run(tasks, clock, random, 3985u64, trace_sink)
+    let t = gt_run(tasks, clock, random, 3989u64, trace_sink)
     let _ = stdout.write(out, t.out)
     Ok(())
 }

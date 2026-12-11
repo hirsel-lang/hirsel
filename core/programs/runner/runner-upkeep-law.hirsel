@@ -1579,3 +1579,318 @@ fn head_hoisted_upkeep_runs_on_batch_turns(random: Random) -> Result[(), store.E
     }
     store.close(take kept)
 }
+
+// W3-2 S4 law: N=1 single-item RunRequests turn bypasses TurnBatch completely (zero latency
+// hold) while still committing through `run_requests_turn`, and N>=2 multi-item turns flush
+// TurnBatch cleanly on exit (including when `project_commits` breaks mid-batch).
+@test
+fn head_turn_batch_single_item_bypass_and_multi_flush(
+    random: Random,
+) -> Result[(), store.Error] waits {
+    let (time, take _clock_handle) = provide.clock(0, 100)
+    let mut db = result
+        .unwrap(store.memory(
+        time,
+        random,
+        store.writer_opening(Memory, 1073741824u64, store.default_settings()),
+    ))
+    let mut d = store.declare(db, Migrate)?
+    let rows_def = store.declare_table_with(mut d, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    let rows = store.finish(mut d, take rows_def)?
+    let _ = store.seal(mut db, take d)?
+    let definition = code.describe(upkeep_law_write)
+    let result_codec: std.codec.Codec[Result[(), u64]] = std.codec.of()
+    let entry = result.unwrap(transact_key(definition, Recovered, std.codec.of_u64(), result_codec))
+    let mut entries: Registry[(), store.Table[u64, u64]] = registry()
+    result.unwrap(transact_recovered(mut entries, definition, 131072, 65536))
+    let (to_head, from_head): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(8)
+    let (reply_to, _replies): (Sender[WireEvent], Receiver[WireEvent]) = channel.new(16)
+    // 1. N=1 single-item batch (bypasses TurnBatch).
+    let mut arg0: Bytes = list.new()
+    std.codec.put_u64(mut arg0, 0u64)
+    let single = head_request(
+        store.Caller(issuer: 1u8, subject: list.new()),
+        store.StreamId(t: 100, n: 1),
+        0,
+        clone(entry),
+        take arg0,
+        wire_port(channel.sender(reply_to)),
+    )
+    result.unwrap(channel.send(to_head, RunRequests(take single)))
+    // 2. N=6 multi-item batch (enters TurnBatch, flushes cleanly at turn end).
+    let mut multi: Option[Requests] = None
+    for key in 1u64 ..= 6u64 {
+        let mut arg: Bytes = list.new()
+        std.codec.put_u64(mut arg, key)
+        let one = head_request(
+            store.Caller(issuer: 1u8, subject: list.new()),
+            store.StreamId(t: 100, n: key + 1),
+            0,
+            clone(entry),
+            take arg,
+            wire_port(channel.sender(reply_to)),
+        )
+        match multi {
+            Some(mut merged) => merge_requests(mut merged, take one),
+            None => {
+                multi = Some(take one)
+            },
+        }
+    }
+    result.unwrap(channel.send(to_head, RunRequests(option.unwrap(take multi))))
+    let _ = take to_head
+    let (out, published): (PublisherPost, PublisherInbox) = publisher_channel(32, RowsOnly)
+    let mut head = Head(
+        publisher_funded: store.reader_pins_active(db),
+        db: take db,
+        publish_images: true,
+        anonymous: anonymous_streams(),
+        r: take entries,
+        h: arc.new(store.copy_env(rows)),
+        out: take out,
+        busy: map.new(),
+        waiting: list.new(),
+        group: list.new(),
+        last: None,
+        held: list.new(),
+        wakes: false,
+        minted: 0u64,
+        ports: head_ports(),
+        cut: false,
+        trigger_drive: None,
+        parked: list.new(),
+        recovery: None,
+        session: None,
+        desk: no_desk(),
+        upkeep: upkeep(operator.upkeep_defaults()),
+        tel: place_telemetry(None, random, 0),
+    )
+    let mut no_triggers: Option[triggers.Tables] = None
+    let mut failed_cleanup: Option[(SessionId, CloseCause)] = None
+    let _ = serve_head(
+        mut head,
+        take from_head,
+        place_order(),
+        None,
+        mut no_triggers,
+        mut failed_cleanup,
+    )?
+    if store.turn_batch_active(head.db) {
+        fail("turn_batch remained active after serve_head")
+    }
+    let Head(db: take kept, ..) = take head
+    let r = store.reader(kept)?
+    let snap = store.snapshot(kept)
+    for key in 0u64 ..= 6u64 {
+        if store.get(r, snap, rows, key)? != Some(key + 1u64) {
+            fail("missing committed row from single or multi-item turn")
+        }
+    }
+    let mut releases = 0u64
+    while let Ok(Command(take msg)) = channel.try_receive(plain_messages(published)) {
+        if let Released(_) = take msg {
+            releases += 1u64
+        }
+    }
+    if releases == 0u64 {
+        fail("expected releases for committed turns")
+    }
+    store.close(take kept)
+}
+
+// W3-2 S4 ordered-queue law: exercises real Ordered `RunRequests` batches through
+// `serve_head` -> `run_requests_turn` -> `begin_ordered_in_turn` -> `store.serve_ordered_in_turn`
+// -> `QueuedBatch` O(1) staging:
+//   1. N=1 ordered batch bypasses `TurnBatch` (zero latency hold).
+//   2. N=8 ordered batch commits inside `TurnBatch` and delivers all 8 replies in decision order.
+//   3. Mid-turn same-turn `TurnDuplicate` flushes `TurnBatch` so `window_reply` returns the exact
+//      stored reply (V3 held behind `hd.last`), and subsequent calls in the same batch re-enter
+//      `TurnBatch` and commit cleanly.
+//   4. Mid-turn `TurnMismatch` refuses only call k without undoing `1..k-1`, leaving
+//      `!store.turn_batch_active` on every boundary.
+fn ordered_turn_prepare(
+    rig: W3cRig,
+    mut port: QueueSendPort,
+    owner: store.QueueOwner,
+    p: u64,
+    value: u32,
+    seq: u64,
+    release: Sender[CreditRelease],
+) -> (HeadIn, Receiver[QueueStaged]) {
+    let PostedHead(lease) = view rig.work.state.retained.head else {
+        fail("missing posted head lease")
+    }
+    result.unwrap(ordered_law_prepare(rig, lease, mut port, owner, 0u32, p, value, seq, release))
+}
+
+@test
+fn head_ordered_turn_batch_and_mid_turn_faults(
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    sink: Telemetry,
+) -> Result[(), String] waits {
+    let mut rig = w3c_rig(tasks, clock, random, sink)
+    let stream = w3c_stream(rig, 0u32)
+    let owner = ordered_law_claim(mut rig, stream, 1u64)
+    let publishing = ordered_law_publisher(mut rig, tasks)
+    let mut port = queue_send_port(7u64)
+    let (release, _returned): (Sender[CreditRelease], Receiver[CreditRelease]) = channel.new(64u64)
+    let mut seq = 0u64
+    let mut answers: List[Receiver[QueueStaged]] = list.new()
+
+    // 1. N=1 ordered batch (bypasses TurnBatch).
+    let (
+        take item0,
+        take ans0,
+    ) = ordered_turn_prepare(rig, mut port, owner, 0u64, 100u32, seq, release)
+    seq += 1u64
+    list.push(mut answers, take ans0)
+    ordered_law_command(mut rig, RunRequests(Requests(to: None, items: [take item0])))
+    assert(!store.turn_batch_active(rig.head.db))
+
+    // 2. N=8 multi-call ordered batch (enters TurnBatch, O(1) QueuedBatch move).
+    //    `serve_head` reverses `RunRequests.items` once on receipt, so pass items in arrival order.
+    let mut batch8: List[HeadIn] = list.with_capacity(8u64)
+    for i in 1u64 ..= 8u64 {
+        let (
+            take item,
+            take ans,
+        ) = ordered_turn_prepare(rig, mut port, owner, i, 100u32 + int.narrow(i), seq, release)
+        seq += 1u64
+        list.push(mut batch8, take item)
+        list.push(mut answers, take ans)
+    }
+    ordered_law_command(mut rig, RunRequests(Requests(to: None, items: take batch8)))
+    assert(!store.turn_batch_active(rig.head.db))
+
+    // Verify all 9 replies (p=0..8) arrived with exact increasing versions.
+    let codec: std.codec.Codec[Outcome] = std.codec.of()
+    let mut prev_ver = 0u64
+    for i in 0u64 .. 9u64 {
+        let staged = result.unwrap(channel.receive(answers[i]))
+        {
+            let Numbered(issue) = view staged.position else {
+                return Error("expected Numbered issue for ordered commit")
+            }
+            let (_, pos) = store.queue_issue_position(issue)
+            assert(pos == i)
+        }
+        let Returned(raw) = result.unwrap(std.codec.decode(codec, staged.payload)) else {
+            return Error("expected Returned outcome for ordered commit")
+        }
+        let mut at = 4u64
+        let ver = result.unwrap(std.codec.take_u64(raw, mut at))
+        assert(ver > prev_ver)
+        prev_ver = ver
+        queue_writer_sent(mut port, QueueValue(take staged))
+    }
+
+    // 3. Mid-turn same-turn duplicate + continuation in ONE RunRequests batch:
+    //    [p=9 (fresh), p=9 (same-turn duplicate!), p=10 (fresh), p=11 (fresh)].
+    let (
+        take p9a,
+        take ans9a,
+    ) = ordered_turn_prepare(rig, mut port, owner, 9u64, 109u32, seq, release)
+    seq += 1u64
+    let (
+        take p9b,
+        take ans9b,
+    ) = ordered_turn_prepare(rig, mut port, owner, 9u64, 109u32, seq, release)
+    seq += 1u64
+    let (
+        take p10,
+        take ans10,
+    ) = ordered_turn_prepare(rig, mut port, owner, 10u64, 110u32, seq, release)
+    seq += 1u64
+    let (
+        take p11,
+        take ans11,
+    ) = ordered_turn_prepare(rig, mut port, owner, 11u64, 111u32, seq, release)
+    seq += 1u64
+    // Forward arrival order: p9a, p9b, p10, p11 (`serve_head` reverses once on receipt).
+    ordered_law_command(
+        mut rig,
+        RunRequests(Requests(to: None, items: [take p9a, take p9b, take p10, take p11])),
+    )
+    assert(!store.turn_batch_active(rig.head.db))
+    let s9a = result.unwrap(channel.receive(ans9a))
+    let s9b = result.unwrap(channel.receive(ans9b))
+    let s10 = result.unwrap(channel.receive(ans10))
+    let s11 = result.unwrap(channel.receive(ans11))
+    assert(s9a.payload == s9b.payload)
+    {
+        let Numbered(i9a) = view s9a.position else {
+            return Error("expected Numbered for p=9")
+        }
+        let Numbered(i9b) = view s9b.position else {
+            return Error("expected Numbered for duplicate p=9")
+        }
+        let Numbered(i10) = view s10.position else {
+            return Error("expected Numbered for p=10")
+        }
+        let Numbered(i11) = view s11.position else {
+            return Error("expected Numbered for p=11")
+        }
+        let (_, p9a_pos) = store.queue_issue_position(i9a)
+        let (_, p9b_pos) = store.queue_issue_position(i9b)
+        let (_, p10_pos) = store.queue_issue_position(i10)
+        let (_, p11_pos) = store.queue_issue_position(i11)
+        assert(p9a_pos == 9u64 && p9b_pos == 9u64 && p10_pos == 10u64 && p11_pos == 11u64)
+    }
+    queue_writer_sent(mut port, QueueValue(take s9a))
+    queue_writer_sent(mut port, QueueValue(take s9b))
+    queue_writer_sent(mut port, QueueValue(take s10))
+    queue_writer_sent(mut port, QueueValue(take s11))
+
+    // 4. Mid-turn TurnMismatch in ONE RunRequests batch:
+    //    [p=12 (fresh), p=12 (conflicting digest -> RequestMismatch), p=13 (fresh)].
+    //    Use a second port for the conflicting digest so QueueSendPort's client guard doesn't block it.
+    let mut bad_port = queue_send_port(8u64)
+    let (
+        take p12,
+        take ans12,
+    ) = ordered_turn_prepare(rig, mut port, owner, 12u64, 112u32, seq, release)
+    seq += 1u64
+    let (
+        take p12_bad,
+        take ans12_bad,
+    ) = ordered_turn_prepare(rig, mut bad_port, owner, 12u64, 999u32, seq, release)
+    seq += 1u64
+    let (
+        take p13,
+        take ans13,
+    ) = ordered_turn_prepare(rig, mut port, owner, 13u64, 113u32, seq, release)
+    ordered_law_command(
+        mut rig,
+        RunRequests(Requests(to: None, items: [take p12, take p12_bad, take p13])),
+    )
+    assert(!store.turn_batch_active(rig.head.db))
+    let s12 = result.unwrap(channel.receive(ans12))
+    let s12_bad = result.unwrap(channel.receive(ans12_bad))
+    let s13 = result.unwrap(channel.receive(ans13))
+    match result.unwrap(std.codec.decode(codec, s12.payload)) {
+        Returned(_) => (),
+        Refused(Overloaded) => return Error("p=12 got Refused(Overloaded)"),
+        Refused(RequestMismatch) => return Error("p=12 got Refused(RequestMismatch)"),
+        Refused(NotAllowed) => return Error("p=12 got Refused(NotAllowed)"),
+        Refused(Deadline) => return Error("p=12 got Refused(Deadline)"),
+        Refused(_) => return Error("p=12 got other Refused"),
+        _ => return Error("p=12 got non-Returned outcome"),
+    }
+    let Refused(RequestMismatch) = result.unwrap(std.codec.decode(codec, s12_bad.payload)) else {
+        return Error("conflicting p=12 must refuse with RequestMismatch")
+    }
+    let Returned(_) = result.unwrap(std.codec.decode(codec, s13.payload)) else {
+        return Error("p=13 after mid-turn mismatch must commit cleanly")
+    }
+
+    // Verify Store image has all committed values (p=13 wrote value 113 to key 0).
+    let reader = result.unwrap(store.reader(rig.head.db))
+    let snap = store.snapshot(rig.head.db)
+    assert(result.unwrap(store.get(reader, snap, rig.head.h.data, 0u64)) == Some(113u32))
+
+    ordered_law_finish(mut rig, take publishing)
+    w3c_close(take rig)
+    Ok(())
+}

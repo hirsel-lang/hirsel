@@ -324,6 +324,13 @@ fn begin[G: send, H: shareable + inert + send](
     if !ordered_route_current(hd.db, q)? {
         return retire_wrong_queue(mut hd, take q)
     }
+    begin_checked(mut hd, take q)
+}
+
+fn begin_checked[G: send, H: shareable + inert + send](
+    mut hd: Head[G, H],
+    take q: Request,
+) -> Result[(), store.Error] waits {
     if option.is_some(q.claim) {
         return begin_keyed_request(mut hd, take q)
     }
@@ -891,6 +898,10 @@ fn refuse_parked[G: send, H: shareable + inert + send](
 }
 
 fn ordered_route_current(db: store.Db, q: Request) -> Result[bool, store.Error] {
+    ordered_route_current_owner(db, q, latest.read(q.identity).number)
+}
+
+fn ordered_route_current_owner(db: store.Db, q: Request, owner: u64) -> Result[bool, store.Error] {
     let Ordered(route) = view q.origin else {
         return Ok(true)
     }
@@ -903,7 +914,7 @@ fn ordered_route_current(db: store.Db, q: Request) -> Result[bool, store.Error] 
                 q.stream,
                 store.StreamKey(caller: clone(q.caller), id: q.stream_id),
             )
-            && store.queue_matches(db, route.owner, q.stream, latest.read(q.identity).number)?,
+            && store.queue_matches(db, route.owner, q.stream, owner)?,
     )
 }
 
@@ -1044,15 +1055,38 @@ fn stage_queue_worker[G: send, H: shareable + inert + send](
         fail("runner: expected queue worker")
     }
     let mut first = take first_raw
-    let issue = store.queue_issue(hd.db, first.owner, p)?
     store.record_wait_call(hd.db, version, ticket, flight.dispatched)
     flight_complete(mut hd.ports.recorder, flight, deadline, true, false)
     if list.len(hd.waiting) == 0u64 {
-        first.decision = SelectedIssue(take issue)
-        list.push(mut hd.group, LocalReply(ordered_answer(take first, take value)))
+        let QueueRecipient(
+            wake: take wake,
+            owner: take owner,
+            writer: take writer,
+            to: take to,
+            ..,
+        ) = take first
+        let issue = store.queue_issue_committed(take owner, p, ticket)
+        let raw = match take value {
+            EncodedOutcome(take payload) => take payload,
+            Immediate(outcome) => result.unwrap(encode_runner_reply(outcome)),
+        }
+        list.push(
+            mut hd.group,
+            LocalReply(OrderedAnswer(QueueDelivery(
+                wake: take wake,
+                to: take to,
+                row: QueueStaged(
+                    position: Numbered(take issue),
+                    version: 0u64,
+                    payload: take raw,
+                    credit: take writer,
+                ),
+            ))),
+        )
         hd.last = Some(ticket)
         return Ok(())
     }
+    let issue = store.queue_issue(hd.db, first.owner, p)?
     let owner = clone(first.owner)
     first.decision = SelectedIssue(clone(issue))
     let mut last = take first
@@ -1111,4 +1145,313 @@ fn queue_park_live(db: store.Db, q: Request, parked: store.Parked) -> Result[boo
         Ordered(route) => store.queue_parked_active(db, parked, route.owner, q.p, q.digest, q.key),
         _ => Ok(true),
     }
+}
+
+// W3-2 S4: Flush accumulated turn-ordered replies into `hd.group` as one QueuedBatch
+// (preserving exact decision order before any non-batch reply or group close).
+fn flush_queued_batch[G: send, H: shareable + inert + send](
+    mut hd: Head[G, H],
+    mut queued_batch: List[QueueDelivery],
+) {
+    if list.len(queued_batch) != 0u64 {
+        list.push(mut hd.group, QueuedBatch(replace(mut queued_batch, list.new())))
+    }
+}
+
+fn ordered_delivery_committed(
+    take recipient: QueueRecipient,
+    p: u64,
+    ticket: store.Ticket,
+    take raw: Bytes,
+) -> QueueDelivery {
+    let QueueRecipient(
+        wake: take wake,
+        owner: take owner,
+        writer: take writer,
+        to: take to,
+        ..,
+    ) = take recipient
+    let issue = store.queue_issue_committed(take owner, p, ticket)
+    QueueDelivery(
+        wake: take wake,
+        to: take to,
+        row: QueueStaged(
+            position: Numbered(take issue),
+            version: 0u64,
+            payload: take raw,
+            credit: take writer,
+        ),
+    )
+}
+
+fn stage_turn_queue_reply[G: send, H: shareable + inert + send](
+    mut hd: Head[G, H],
+    mut queued_batch: List[QueueDelivery],
+    take q: Request,
+    take raw: Bytes,
+    ticket: store.Ticket,
+    version: u64,
+) -> Result[(), store.Error] {
+    if list.len(hd.waiting) != 0u64 {
+        flush_queued_batch(mut hd, mut queued_batch)
+        return stage_queue_worker(mut hd, take q, EncodedOutcome(take raw), ticket, version)
+    }
+    let Request(
+        flight: flight,
+        p: p,
+        deadline: deadline,
+        origin: Ordered(take first),
+        ..,
+    ) = take q else {
+        fail("runner: expected queue worker")
+    }
+    store.record_wait_call(hd.db, version, ticket, flight.dispatched)
+    flight_complete(mut hd.ports.recorder, flight, deadline, true, false)
+    list.push(mut queued_batch, ordered_delivery_committed(take first, p, ticket, take raw))
+    // V3 invariant: update `hd.last` immediately per committed call so any subsequent
+    // commitless reply in the same turn is held behind this commit.
+    hd.last = Some(ticket)
+    Ok(())
+}
+
+// W3-2 S4: Fused ordered-queue execution inside `run_requests_turn` (also used on N=1
+// without TurnBatch). Single `ordered_route_current_owner` check, zero `OpenAdmit`,
+// zero `queue_completion_active`, and O(1) QueuedBatch staging.
+fn begin_ordered_in_turn[G: send, H: shareable + inert + send](
+    mut hd: Head[G, H],
+    mut queued_batch: List[QueueDelivery],
+    take incoming: Request,
+    owner: u64,
+    has_sink: bool,
+) -> Result[(), store.Error] waits {
+    if !ordered_route_current_owner(hd.db, incoming, owner)? {
+        flush_queued_batch(mut hd, mut queued_batch)
+        store.flush_turn_batch(mut hd.db)?
+        return retire_wrong_queue(mut hd, take incoming)
+    }
+    if list.len(hd.parked) != 0u64 {
+        if conflicting_parked_queue(hd, incoming) {
+            flush_queued_batch(mut hd, mut queued_batch)
+            store.flush_turn_batch(mut hd.db)?
+            return commitless(mut hd, take incoming, Refused(RequestMismatch))
+        }
+        if parked_stream(hd, incoming.stream) {
+            list.push(
+                mut hd.waiting,
+                Waiting(req: take incoming, parked: false, held_by_pause: false),
+            )
+            return Ok(())
+        }
+        flush_queued_batch(mut hd, mut queued_batch)
+        store.flush_turn_batch(mut hd.db)?
+        let _ = rerun_parked(mut hd, None)?
+    }
+    if map.len(hd.busy) != 0u64 && map.contains(hd.busy, incoming.stream) {
+        list.push(mut hd.waiting, Waiting(req: take incoming, parked: false, held_by_pause: false))
+        return Ok(())
+    }
+    if !activation_serves(hd.r, incoming.activation) {
+        flush_queued_batch(mut hd, mut queued_batch)
+        store.flush_turn_batch(mut hd.db)?
+        return commitless(mut hd, take incoming, Refused(NotAllowed))
+    }
+    let ordinal = resolved_ordinal(hd.r, incoming.key, incoming.ordinal)
+    let maximum = match ordinal {
+        Some(i) => hd.r.t.rows[i].reply_max,
+        None => REFUSAL_ROW_BYTES,
+    } -
+        DONE_POSITION_BYTES
+    let mut q = take incoming
+    let has_preflight = match view q.origin {
+        Ordered(route) => option.is_some(route.refusal),
+        _ => false,
+    }
+    if !has_preflight
+        && option.is_some(ordinal)
+        && ordinal_recovery(hd.r, ordinal) != Some(Recovered) {
+        flush_queued_batch(mut hd, mut queued_batch)
+        store.flush_turn_batch(mut hd.db)?
+        return retire_wrong_queue(mut hd, take q)
+    }
+    let bound: u64 = match view q.origin {
+        Ordered(route) => int.widen(route.writer.reply_max),
+        _ => fail("runner: ordered admission without a queue"),
+    }
+    if maximum + DONE_POSITION_BYTES > bound {
+        flush_queued_batch(mut hd, mut queued_batch)
+        store.flush_turn_batch(mut hd.db)?
+        return commitless(mut hd, take q, Refused(Overloaded))
+    }
+    if has_preflight {
+        flush_queued_batch(mut hd, mut queued_batch)
+        store.flush_turn_batch(mut hd.db)?
+        return begin_ordered(mut hd, take q, ordinal, maximum)
+    }
+    if host.mono_ns(store.claim_clock(hd.db)) >= q.deadline {
+        flush_queued_batch(mut hd, mut queued_batch)
+        store.flush_turn_batch(mut hd.db)?
+        return commitless(mut hd, take q, Refused(Deadline))
+    }
+    let is_transact = match ordinal_entry(hd.r, ordinal) {
+        Some(Checked(Transact(..))) => true,
+        _ => false,
+    }
+    if !is_transact {
+        flush_queued_batch(mut hd, mut queued_batch)
+        store.flush_turn_batch(mut hd.db)?
+        return begin_ordered(mut hd, take q, ordinal, maximum)
+    }
+    flight_worker(hd.ports.recorder, mut q.flight)
+    let mut span: Option[CallSpan] = None
+    let facts = if has_sink {
+        call_facts(ordinal, q)
+    } else {
+        CallFacts(entry: 0xFFFFFFFFu32, arg_bytes: 0u64, deadline: 0u64)
+    }
+    let trace = if has_sink {
+        match hd.tel.t {
+            Some(sink) => {
+                let at = trace_root(mut hd.tel.ids)
+                span = open_span(Some(sink), at, WIRE_CALL)
+                Some(std.telemetry.scope(sink, Some(at)))
+            },
+            None => None,
+        }
+    } else {
+        None
+    }
+    let served = {
+        let Some(Checked(Transact(n, s, _, go))) = ordinal_entry(hd.r, ordinal) else {
+            fail("runner: ordered transact entry")
+        }
+        let plan = store.Plan(n_e: n, s_e: s, reply_max: maximum, trace)
+        let handles = arc.share(hd.h)
+        let sent_by = reply_session(hd.r, q.origin)
+        match view q.origin {
+            Ordered(
+                route,
+            ) => store.serve_ordered_in_turn(
+                mut hd.db,
+                route.owner,
+                q.p,
+                q.digest,
+                q.key,
+                maximum,
+                plan,
+                scoped fn(
+                    mut draft: store.BodyDraft,
+                    writes: store.WriteIndexes,
+                ) -> Result[Bytes, Bytes] {
+                    (go.serve)(mut draft, writes, handles, q.caller, sent_by, q.arg)
+                },
+            ),
+            _ => fail("runner: ordered admission without a queue"),
+        }
+    }
+    match take served {
+        Ok(TurnCommitted(store.Receipt(ticket, reply: take raw), version)) => {
+            stage_turn_queue_reply(mut hd, mut queued_batch, take q, take raw, ticket, version)?
+            if has_sink {
+                end_call(hd.tel.t, take span, facts, Returned, 0, version)
+            }
+        },
+        Ok(TurnKept(store.Receipt(ticket, reply: take raw), version)) => {
+            stage_turn_queue_reply(mut hd, mut queued_batch, take q, take raw, ticket, version)?
+            if has_sink {
+                end_call(hd.tel.t, take span, facts, Returned, 0, 0)
+            }
+        },
+        Ok(TurnFailed(take pending_run, stop)) => {
+            flush_queued_batch(mut hd, mut queued_batch)
+            store.flush_turn_batch(mut hd.db)?
+            let (tag, number) = stop_tag(stop)
+            reply_only(mut hd, take q, take pending_run, failed_stop(stop)?)?
+            if has_sink {
+                end_call(hd.tel.t, take span, facts, tag, number, 0)
+            }
+        },
+        Ok(TurnNoRoom(_)) => {
+            flush_queued_batch(mut hd, mut queued_batch)
+            store.flush_turn_batch(mut hd.db)?
+            commitless(mut hd, take q, Refused(Overloaded))?
+            if has_sink {
+                end_call(hd.tel.t, take span, facts, Refused, 2, 0)
+            }
+        },
+        Ok(TurnParked(take parked_call)) => {
+            flush_queued_batch(mut hd, mut queued_batch)
+            store.flush_turn_batch(mut hd.db)?
+            if option.is_some(span) {
+                note_park(span, CALL_PARK, facts)
+            }
+            list.push(
+                mut hd.parked,
+                ParkedCall(req: take q, served: take parked_call, span: take span, facts),
+            )
+        },
+        Ok(TurnDuplicate(_, take exact)) => {
+            flush_queued_batch(mut hd, mut queued_batch)
+            store.flush_turn_batch(mut hd.db)?
+            if list.len(exact) + DONE_POSITION_BYTES > bound {
+                commitless(mut hd, take q, Refused(Overloaded))?
+            } else {
+                capture_queue_issue(hd.db, mut q)?
+                let Request(origin: Ordered(take recipient), ..) = take q else {
+                    fail("runner: missing queue recipient")
+                }
+                publish_selected_answer(
+                    mut hd,
+                    ordered_answer(take recipient, EncodedOutcome(take exact)),
+                )?
+            }
+        },
+        Ok(TurnSettled(cursor)) => {
+            flush_queued_batch(mut hd, mut queued_batch)
+            store.flush_turn_batch(mut hd.db)?
+            if let Ordered(mut target) = q.origin {
+                target.decision = SettledThrough(cursor)
+            }
+            let Request(origin: Ordered(take recipient), ..) = take q else {
+                fail("runner: missing queue recipient")
+            }
+            publish_selected_answer(mut hd, ordered_queue_bytes(take recipient, list.new()))?
+        },
+        Ok(TurnLost) => {
+            flush_queued_batch(mut hd, mut queued_batch)
+            store.flush_turn_batch(mut hd.db)?
+            commitless(mut hd, take q, Refused(NotAllowed))?
+        },
+        Ok(TurnMismatch) => {
+            flush_queued_batch(mut hd, mut queued_batch)
+            store.flush_turn_batch(mut hd.db)?
+            commitless(mut hd, take q, Refused(RequestMismatch))?
+        },
+        Ok(TurnBusy) => {
+            flush_queued_batch(mut hd, mut queued_batch)
+            store.flush_turn_batch(mut hd.db)?
+            commitless(mut hd, take q, Refused(Overloaded))?
+        },
+        Ok(TurnGap(_)) | Ok(TurnJoined) => {
+            list.push(mut hd.waiting, Waiting(req: take q, parked: true, held_by_pause: false))
+        },
+        Error(Before(Full(_), _)) => {
+            flush_queued_batch(mut hd, mut queued_batch)
+            store.flush_turn_batch(mut hd.db)?
+            commitless(mut hd, take q, Refused(Overloaded))?
+            if has_sink {
+                end_call(hd.tel.t, take span, facts, Refused, 2, 0)
+            }
+        },
+        Error(Before(take problem, _)) => {
+            flush_queued_batch(mut hd, mut queued_batch)
+            store.flush_turn_batch(mut hd.db)?
+            return Error(take problem)
+        },
+        Error(After(take problem)) => {
+            flush_queued_batch(mut hd, mut queued_batch)
+            store.flush_turn_batch(mut hd.db)?
+            return Error(take problem)
+        },
+    }
+    Ok(())
 }

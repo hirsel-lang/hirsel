@@ -385,23 +385,8 @@ fn head_until_wait[G: send, H: shareable + inert + send, A: send](
             }
         }
         if turn {
-            let mut batch = option.unwrap(deque.pop_front(mut state.waiting))
-            let item = option.unwrap(list.pop(mut batch.items))
-            head_arrival(
-                mut head,
-                take item,
-                batch.to,
-                state.closed,
-                option.is_some(state.pause) || state.resuming,
-            )?
-            state.project_left = int.saturating_sub(state.project_left, 1u64)
-            let batch_done = list.len(batch.items) == 0u64
-            if !batch_done {
-                deque.push_front(mut state.waiting, take batch)
-            }
-            if batch_done || state.project_left == 0u64 || option.is_some(state.pause) {
-                state.upkeep_due = true
-            }
+            let batch = option.unwrap(deque.pop_front(mut state.waiting))
+            run_requests_turn(mut head, mut state, take batch)?
             if option.is_none(state.pause) {
                 continue
             }
@@ -1103,6 +1088,170 @@ fn seal_open[G: send, H: shareable + inert + send](
     }
     close_group(mut head)?
     Ok(true)
+}
+
+// W3-2 S4: Execute one item inside a `RunRequests` turn. Returns true if it stayed
+// on the fast batched ordered path, false if it flushed TurnBatch and ran `head_arrival`.
+fn run_requests_turn_item[G: send, H: shareable + inert + send](
+    mut head: Head[G, H],
+    mut queued_batch: List[QueueDelivery],
+    take item: HeadIn,
+    to: Option[WirePort],
+    closed: bool,
+    hold: bool,
+    has_sink: bool,
+    mut cached_owner: u64,
+) -> Result[bool, store.Error] waits {
+    let fast_ordered = !closed
+        && !hold
+        && (head.r.event_width == 0u64 || held_events(head.held) == 0u64)
+        && match view item {
+            Requested(q) => option.is_none(q.claim) && is_queue_origin(q.origin),
+            LocalRequested(_) => false,
+        }
+    if !fast_ordered {
+        flush_queued_batch(mut head, mut queued_batch)
+        store.flush_turn_batch(mut head.db)?
+        head_arrival(mut head, take item, to, closed, hold)?
+        return Ok(false)
+    }
+    let Requested(take raw) = take item else {
+        fail("runner: expected ordered request")
+    }
+    let mut req = take raw
+    see_anonymous(mut head.anonymous, req.caller)
+    if list.len(head.waiting) != 0u64 {
+        refresh_waiting(mut head, true)
+    }
+    let owner = if option.is_none(req.seed) && cached_owner != 0u64 {
+        let cur = latest.read(req.identity).number
+        if cur == cached_owner {
+            cur
+        } else {
+            if !latest.read(req.live).active {
+                return Ok(true)
+            }
+            note_port(mut head.ports, cur, to, req.live)
+            cached_owner = cur
+            cur
+        }
+    } else {
+        if !latest.read(req.live).active {
+            return Ok(true)
+        }
+        let num = owner_number(mut head, req.identity, mut req.seed)
+        if !latest.read(req.live).active {
+            return Ok(true)
+        }
+        note_port(mut head.ports, num, to, req.live)
+        cached_owner = num
+        num
+    }
+    begin_ordered_in_turn(mut head, mut queued_batch, take req, owner, has_sink)?
+    Ok(true)
+}
+
+fn run_requests_turn_body[G: send, H: shareable + inert + send](
+    mut head: Head[G, H],
+    mut state: HeadLoop,
+    mut batch: Requests,
+    mut queued_batch: List[QueueDelivery],
+    has_sink: bool,
+) -> Result[(), store.Error] waits {
+    let mut cached_owner = 0u64
+    let mut ran_any = false
+    while list.len(batch.items) != 0u64 {
+        if head.cut || state.closed || option.is_some(state.pause) || state.resuming {
+            break
+        }
+        if ran_any && state.project_left == 0u64 {
+            break
+        }
+        let item = option.unwrap(list.pop(mut batch.items))
+        let _ = run_requests_turn_item(
+            mut head,
+            mut queued_batch,
+            take item,
+            batch.to,
+            state.closed,
+            option.is_some(state.pause) || state.resuming,
+            has_sink,
+            mut cached_owner,
+        )?
+        ran_any = true
+        state.project_left = int.saturating_sub(state.project_left, 1u64)
+        if !store.turn_batch_active(head.db)
+            && list.len(batch.items) >= 2u64
+            && !head.cut
+            && state.project_left > 1u64
+            && !state.closed
+            && option.is_none(state.pause)
+            && !state.resuming {
+            let _ = store.begin_turn_batch(mut head.db)?
+        }
+    }
+    Ok(())
+}
+
+// W3-2 S4: Drain a `Requests` batch in one turn.
+// - N == 1 (`off` mode): bypasses `TurnBatch` completely (zero latency hold), still using
+//   fused `begin_ordered_in_turn` -> `store.serve_ordered_in_turn` + `queue_issue_committed`.
+// - N >= 2 (`p40` mode): wraps the batch in `store.begin_turn_batch` .. `store.flush_turn_batch`
+//   with O(1) `QueuedBatch` staging and guaranteed turn-exit flush on every return path.
+fn run_requests_turn[G: send, H: shareable + inert + send](
+    mut head: Head[G, H],
+    mut state: HeadLoop,
+    take incoming: Requests,
+) -> Result[(), store.Error] waits {
+    let mut batch = take incoming
+    let count = list.len(batch.items)
+    if count == 0u64 {
+        return Ok(())
+    }
+    let hold = option.is_some(state.pause) || state.resuming
+    let has_sink = option.is_some(head.tel.t)
+    if count == 1u64 || state.closed || hold {
+        let item = option.unwrap(list.pop(mut batch.items))
+        let mut queued_batch: List[QueueDelivery] = list.new()
+        let mut cached_owner = 0u64
+        let res = run_requests_turn_item(
+            mut head,
+            mut queued_batch,
+            take item,
+            batch.to,
+            state.closed,
+            hold,
+            has_sink,
+            mut cached_owner,
+        )
+        flush_queued_batch(mut head, mut queued_batch)
+        state.project_left = int.saturating_sub(state.project_left, 1u64)
+        let batch_done = list.len(batch.items) == 0u64
+        if !batch_done {
+            deque.push_front(mut state.waiting, take batch)
+        }
+        if batch_done || state.project_left == 0u64 || option.is_some(state.pause) {
+            state.upkeep_due = true
+        }
+        let _ = res?
+        return Ok(())
+    }
+    let cap = if state.project_left == 0u64 {
+        1u64
+    } else {
+        order.min(count, state.project_left)
+    }
+    let mut queued_batch: List[QueueDelivery] = list.with_capacity(cap)
+    let _ = store.begin_turn_batch(mut head.db)?
+    let res = run_requests_turn_body(mut head, mut state, mut batch, mut queued_batch, has_sink)
+    flush_queued_batch(mut head, mut queued_batch)
+    let flush_res = store.flush_turn_batch(mut head.db)
+    if list.len(batch.items) != 0u64 {
+        deque.push_front(mut state.waiting, take batch)
+    }
+    state.upkeep_due = true
+    res?
+    flush_res
 }
 
 // Sends the store's attention to Status when its mark moved since the last
