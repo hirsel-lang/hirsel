@@ -14,6 +14,7 @@ fn developer_diagnostics_follow_the_compiler_build_profile() {
         DevDiag::LlvmNoFacts,
         DevDiag::LlvmPartitionInstructions,
         DevDiag::PerfControl,
+        DevDiag::CanaryRusageLog,
     ] {
         assert_eq!(setting.key().is_some(), enabled, "{setting:?}");
     }

@@ -9,14 +9,16 @@ from pathlib import Path
 import random
 import re
 import socket
-import struct
 import subprocess
 import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'core/tools'))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'http'))
+from allocations import COUNT_ENV, read_count
 from loopback_peer import accept_from
+from measurement_artifacts import phase_allocations
 from timing_shield import BOARD, REGIMES, hold
 
 BODY = 8 * 1024 * 1024
@@ -77,19 +79,16 @@ def counters(client, event, path, record):
         )
 
 
-def sample(cpu, client, event, work, instrument, profile=None):
+def sample(cpu, client, event, work, profile=None, *, allocation=None):
     perf_path = profile or work / "perf.tsv"
-    alloc_path = work / "allocations"
-    alloc_path.unlink(missing_ok=True)
-    preload = []
-    if instrument:
-        # taskset must exec before the allocation counter's constructor runs.
-        preload = ["env", f"LD_PRELOAD={instrument}", f"HTTP_BENCH_C_ALLOC={alloc_path}"]
+    alloc_path = None
+    environment = []
+    if allocation == "libc":
+        alloc_path = work / "allocations"
+        alloc_path.unlink(missing_ok=True)
+        environment = ["env", f"{COUNT_ENV}={alloc_path}"]
 
-    def c_allocations():
-        return struct.unpack("=Q", alloc_path.read_bytes())[0]
-
-    with counters([*cpu, *preload, *client], event, perf_path, profile is not None) as (argv, fds, toggle):
+    with counters([*cpu, *environment, *client], event, perf_path, profile is not None) as (argv, fds, toggle):
         with (work / "client.stderr").open("w+") as error, subprocess.Popen(
             argv, pass_fds=tuple(fd.fileno() for fd in fds), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=error, text=True,
@@ -99,7 +98,7 @@ def sample(cpu, client, event, work, instrument, profile=None):
             try:
                 ready = process.stdout.readline()
                 if ready == "READY\n":
-                    before = c_allocations() if instrument else None
+                    before = read_count(alloc_path) if alloc_path is not None else None
                     if toggle:
                         toggle("enable")
                     advance(process)
@@ -108,7 +107,7 @@ def sample(cpu, client, event, work, instrument, profile=None):
                     if elapsed:
                         if toggle:
                             toggle("disable")
-                        allocations = c_allocations() - before if instrument else None
+                        allocations = read_count(alloc_path) - before if alloc_path is not None else None
                         advance(process)
                     else:
                         allocations = None
@@ -128,10 +127,10 @@ def sample(cpu, client, event, work, instrument, profile=None):
         count, = [int(row[0]) for row in values if len(row) > 2 and row[2] == event and row[0].isdigit()]
     else:
         count = None
-    if not instrument:
-        marks = re.findall(r"^BENCH_ALLOCATIONS (READY|DONE) ([0-9]+)$", stderr, re.M)
-        if [phase for phase, _ in marks] == ["READY", "DONE"]:
-            allocations = int(marks[1][1]) - int(marks[0][1])
+    if allocation == "hirsel":
+        allocations = phase_allocations(stderr)
+    if allocations is not None and allocations < 0:
+        raise RuntimeError("allocation counter went backwards")
     return int(elapsed[1]), count, allocations, tuple(map(int, ring.groups())) if ring else (None, None)
 
 
@@ -186,7 +185,6 @@ def run(args, work, results):
                 if args.stage == "time" and not args.boat:
                     timing_window()
                 tls = MODES[mode]
-                instrument = None
                 if mode in LANG:
                     client = command("env", "-u", "HIRSEL_NETWORK_SETTINGS", args.hirsel, method,
                                      ports[tls], args.requests, measure)
@@ -196,11 +194,8 @@ def run(args, work, results):
                         client.append(pem)
                 else:
                     client = command(args.rust, "client", mode, method, ports[tls], args.cert, args.requests, measure)
-                    if args.stage == "allocations":
-                        instrument = args.preload
-                ns, count, alloc, (zc, copied) = sample(cpu, client, event, work, instrument)
-                if args.stage == "allocations" and alloc is None:
-                    raise RuntimeError(f"{mode} did not publish allocation counts")
+                allocation = ("hirsel" if mode in LANG else "libc") if args.stage == "allocations" else None
+                ns, count, alloc, (zc, copied) = sample(cpu, client, event, work, allocation=allocation)
                 result = dict(mode=mode, method=method, run=repetition, requests=args.requests,
                               bytes=BODY * args.requests, ns=ns, event=event, event_count=count,
                               allocations=alloc, send_zc_bytes=zc, send_copied_bytes=copied)
@@ -229,7 +224,7 @@ def profile(args, work, results):
                     if path.exists():
                         raise FileExistsError(path)
                     client = probe_client(args, work, reactor, method, port, args.requests)
-                    ns, _, _, _ = sample(cpu, client, "cycles", work, None, path)
+                    ns, _, _, _ = sample(cpu, client, "cycles", work, path)
                     print(json.dumps(dict(reactor=reactor, method=method, run=repetition,
                                           requests=args.requests, bytes=BODY * args.requests,
                                           ns=ns, profile=str(path.resolve()))), file=results, flush=True)
@@ -295,7 +290,6 @@ def main():
     parser.add_argument("--rust", type=lambda path: Path(path).resolve())
     parser.add_argument("--hirsel", type=lambda path: Path(path).resolve())
     parser.add_argument("--cert", type=lambda path: Path(path).resolve())
-    parser.add_argument("--preload", type=lambda path: Path(path).resolve())
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--mode", action="append", choices=MODES)
     parser.add_argument("--reactor", action="append", choices=REACTORS)
@@ -333,8 +327,6 @@ def main():
         parser.error("this stage requires --rust")
     if args.mode and any(mode in LANG for mode in args.mode) and not args.hirsel:
         parser.error("Hirsel modes require --hirsel")
-    if args.stage == "allocations" and not args.preload and (not args.mode or any(mode in RUST for mode in args.mode)):
-        parser.error("Rust allocation counts require the glibc allocation preload")
     if args.plan:
         if args.stage != "time":
             parser.error("--plan requires the time stage")

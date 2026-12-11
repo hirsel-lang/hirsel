@@ -6,8 +6,12 @@ use hirsel_core_ir::release_recipe::ObjectRef;
 use hirsel_native_link::incremental_link::Collection;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
+
+#[path = "host/linker_process.rs"]
+mod linker_process;
+pub use linker_process::command;
+use linker_process::linker_command;
 
 #[derive(Clone, Copy, serde::Serialize)]
 pub struct AssemblyIdentity {
@@ -96,20 +100,6 @@ pub(super) fn deliver(
             error,
         }),
     }
-}
-
-pub fn command(command: &mut Command) -> Result<Vec<u8>, NativeStop> {
-    let result = command
-        .output()
-        .map_err(|e| NativeStop::Link(format!("launch {command:?}: {e}")))?;
-    if !result.status.success() {
-        return Err(NativeStop::Link(crate::tool_inputs::tool_failure(
-            format_args!("{command:?}"),
-            command.get_program(),
-            &result,
-        )));
-    }
-    Ok(result.stdout)
 }
 
 /// Recapture a vanished link input only if the resulting recipe names the
@@ -320,7 +310,7 @@ fn link_editor(
         process.arg("-O0");
     }
     process.arg("-o").arg("program");
-    let report = command(&mut process)?;
+    let report = linker_command(&mut process)?;
     #[expect(
         clippy::disallowed_methods,
         reason = "linker scratch; publishes nothing a reader trusts after a crash (executable::write publishes)"
@@ -385,7 +375,7 @@ fn macho_link(
     }
     process.arg("-S");
     process.arg("-o").arg("program");
-    command(&mut process)?;
+    linker_command(&mut process)?;
     #[expect(
         clippy::disallowed_methods,
         reason = "linker scratch; publishes nothing a reader trusts after a crash (executable::write publishes)"

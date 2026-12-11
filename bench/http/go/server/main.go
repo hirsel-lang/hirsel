@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"runtime"
+	"strconv"
 	"time"
 
 	_ "github.com/mattn/go-sqlite3"
@@ -113,17 +114,26 @@ INSERT INTO counter VALUES (1, 0)`)
 	return db
 }
 
+func publishAllocations(file *os.File) {
+	var stats runtime.MemStats
+	runtime.ReadMemStats(&stats)
+	var digits [20]byte
+	value := strconv.AppendUint(digits[:0], stats.Mallocs, 10)
+	var buf [20]byte
+	for i := range buf {
+		buf[i] = '0'
+	}
+	copy(buf[len(buf)-len(value):], value)
+	if _, err := file.WriteAt(buf[:], 0); err != nil {
+		log.Fatal(err)
+	}
+}
+
 func observeAllocations(file *os.File) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for range ticker.C {
-		var stats runtime.MemStats
-		runtime.ReadMemStats(&stats)
-		var buf [20]byte
-		copy(buf[:], fmt.Sprintf("%020d", stats.Mallocs))
-		if _, err := file.WriteAt(buf[:], 0); err != nil {
-			log.Fatal(err)
-		}
+		publishAllocations(file)
 	}
 }
 
@@ -171,6 +181,7 @@ func main() {
 			log.Fatal(err)
 		}
 		defer file.Close()
+		publishAllocations(file)
 		go observeAllocations(file)
 	}
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")

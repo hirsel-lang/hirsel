@@ -62,7 +62,7 @@ def stage_compile_assets(args, kit, track):
     if args.probe_bundle is None or args.sdk_node_dist is None or args.sdk_tarballs is None:
         raise ValueError("Compile main needs the shared dev/Clang inputs and the pinned SDK Node distribution and archives")
     sdk = stage_sdk(kit, args.sdk_node_dist, args.sdk_tarballs)
-    for name in ("clang", "dev-tools", "native-tools", "wait-rss.so"):
+    for name in ("clang", "dev-tools", "native-tools"):
         source = build.llvm_path() if name == "clang" else args.probe_bundle / name
         destination = kit / "probes" / name
         if source.is_dir():

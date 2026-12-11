@@ -17,6 +17,7 @@ pub enum DevDiag {
     LlvmNoFacts,
     LlvmPartitionInstructions,
     PerfControl,
+    CanaryRusageLog,
 }
 
 impl DevDiag {
@@ -34,6 +35,7 @@ impl DevDiag {
                 Self::LlvmNoFacts => "HIRSEL_LLVM_NO_FACTS",
                 Self::LlvmPartitionInstructions => "HIRSEL_LLVM_PARTITION_INSTRUCTIONS",
                 Self::PerfControl => "PERF_CTL_FIFO",
+                Self::CanaryRusageLog => "HIRSEL_CANARY_RUSAGE_LOG",
             })
         }
         #[cfg(not(any(debug_assertions, feature = "dev-diagnostics")))]

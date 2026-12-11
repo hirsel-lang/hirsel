@@ -48,7 +48,13 @@ own knee. An invalid point is censored.
 
 The plaintext and store soaks run at 70% of each server's knee. The minute
 samples track Linux process peak and current RSS. Allocation rates count
-successful libc allocation calls and add Go heap allocations for Go. The
-counter changes the soak's allocation path. The latency sweep uses the
-ordinary allocator. The report includes per-minute ratios and flags when
-median RSS in the last third exceeds the first third by more than 5%.
+successful calls to `malloc`, `calloc`, `realloc`, `aligned_alloc` and
+`posix_memalign` from the linked executable, including native dependencies
+such as SQLite. Go adds the runtime's heap allocation count. The soak uses
+separately linked measurement executables. The report includes per-minute
+ratios and flags when median RSS in the last third exceeds the first third
+by more than 5%.
+
+Run `python3 bench/http/check_allocations.py` to check successful and failed
+allocator calls from C, Rust and cgo. Run `go test ./server -run TestPublishAllocations`
+from `bench/http/go` to check the Go heap counter.

@@ -70,7 +70,7 @@ def main():
             commands = [part for name, path in binaries.items() for part in (f"--{name}", path)]
             measure("compare_b1.py", "--source", source, *commands)
         if args.stage in ("all", "services"):
-            build_services(artifacts)
+            build_services(artifacts, with_allocations=not args.knee_only)
             options = ["--check"] if args.check else ["--soak-seconds", "0"] if args.knee_only else []
             if args.replay:
                 options += ["--replay", args.replay.resolve()]

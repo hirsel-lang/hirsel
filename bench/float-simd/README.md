@@ -10,10 +10,16 @@ source and destination extents. The 257-element slice begins at offset one.
 `fma` takes the argument count as runtime input to prevent constant folding.
 Run the executable with no arguments. Its `closed` entry takes no grants.
 `entry` compares rounding and gradual underflow before and after a timed wait.
-Compile `entry/host.c` as a shared library and load it when starting the guest
-(`LD_PRELOAD` on Linux, `DYLD_INSERT_LIBRARIES` on macOS). The exit bits are
-subnormal and rounding failures at entry (bits 0 and 1) and after resumption
-(bits 2 and 3). The library prints the host control word at entry and return.
+The `float_simd_stored_oracle` Cranelift test links `entry/host.c` with the
+compiled guest and native runtime. The host sets MXCSR on x86-64 or FPCR on
+AArch64, runs the guest through `hirsel_core_os_run`, and checks that the
+host control word survives the call. The exit bits are subnormal and rounding
+failures at entry (bits 0 and 1) and after resumption (bits 2 and 3). Exit 16
+means the host control-word check failed.
+
+```sh
+tools/test-filter //:hirsel-core-program-tests-test-cranelift_source -- float_simd_stored_oracle --exact --nocapture
+```
 
 ## Pinned backend code generation
 

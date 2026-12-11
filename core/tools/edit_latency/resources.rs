@@ -8,7 +8,6 @@ pub(super) struct Resources {
     cgroup_peak: File,
     exits: BufReader<File>,
     exit_path: PathBuf,
-    preload: PathBuf,
 }
 
 impl Resources {
@@ -27,15 +26,11 @@ impl Resources {
             cgroup_peak,
             exits: BufReader::new(File::open(&exit_path).unwrap()),
             exit_path,
-            preload: fs::canonicalize(std::env::var_os("HIRSEL_CANARY_RUSAGE_LIBRARY").unwrap())
-                .unwrap(),
         }
     }
 
     pub(super) fn configure(&self, command: &mut Command) {
-        command
-            .env("LD_PRELOAD", &self.preload)
-            .env("HIRSEL_CANARY_RUSAGE_LOG", &self.exit_path);
+        command.env("HIRSEL_CANARY_RUSAGE_LOG", &self.exit_path);
     }
 
     pub(super) fn reset(&mut self, supervisor: Option<u32>) {
@@ -64,9 +59,13 @@ impl Resources {
                 break;
             }
             let fields = line.split_whitespace().collect::<Vec<_>>();
-            if let [_, pid, amount, "ld.lld"] = fields.as_slice() {
-                links.push(json!({"pid": pid.parse::<u32>().unwrap(), "peak_rss_kib": amount.parse::<u64>().unwrap()}));
-            }
+            let [pid, amount] = fields.as_slice() else {
+                panic!("invalid linker rusage record: {line:?}");
+            };
+            let pid = pid.parse::<u32>().unwrap();
+            let peak = amount.parse::<u64>().unwrap();
+            assert!(pid > 0 && peak > 0, "invalid linker rusage: {line:?}");
+            links.push(json!({"pid": pid, "peak_rss_kib": peak}));
         }
         let maximum = persistent
             .iter()

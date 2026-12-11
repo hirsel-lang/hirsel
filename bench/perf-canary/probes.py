@@ -46,7 +46,7 @@ def dev_latency(rows, bundle, out, env, cpu, *, group_end=None, emit=None):
         argv = [bundle / "dev-tools/edit-latency", "--two-saves", bundle / "native-tools/hirsel",
                 bundle / "dev-tools/runtime.a", "1", scratch]
         (raw / "argv.json").write_text(json.dumps(list(map(str, argv))) + "\n")
-        local_env = env | {"HIRSEL_CANARY_RUSAGE_LIBRARY": str(bundle / "wait-rss.so"), "TMPDIR": scratch}
+        local_env = env | {"TMPDIR": scratch}
         with (raw / "stdout").open("w", buffering=1) as log, (raw / "stderr").open("w") as errors:
             process = subprocess.Popen(list(map(str, argv)), stdout=subprocess.PIPE, stderr=errors,
                                        cwd=ROOT, env=local_env, start_new_session=True)

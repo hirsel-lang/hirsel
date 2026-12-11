@@ -263,6 +263,10 @@ def _rust(rule, name, **attrs):
         })
         if read_root_config("hirsel", "dev_diagnostics", "false") == "true":
             attrs["features"] = attrs["features"] + ["dev-diagnostics"]
+        else:
+            attrs["features"] = attrs["features"] + select({
+                "root//tools/buck2:dev_diagnostics_enabled": ["dev-diagnostics"], "DEFAULT": [],
+            })
     rule(name = name, **attrs)
     if CLIPPY_TWINS:
         twin = attrs | dict(exec_compatible_with = [budget_constraint(pool_budget_name(*CLIPPY_REQUEST))], visibility = ["PUBLIC"])

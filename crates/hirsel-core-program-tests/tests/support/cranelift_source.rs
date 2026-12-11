@@ -330,15 +330,15 @@ fn spawned_vector(tasks: Tasks) -> bool waits {
 
 #[test]
 fn float_simd_stored_oracle() {
-    if EMULATED {
-        float_simd::verify_fp_controls(|program, _, caller| run_float_simd(program, caller, None));
-    }
     let support = match NATIVE.arch() {
         hirsel_core_layout::Arch::X86_64 => {
             Some(fs::read(input_path("HIRSEL_BASELINE_FMA")).unwrap())
         }
         hirsel_core_layout::Arch::Aarch64 => None,
     };
+    float_simd::verify_fp_controls(|program, _, caller| {
+        run_float_simd(program, caller, support.clone())
+    });
     float_simd::replay(NATIVE_TARGET, |program, _, caller| {
         vec![((), run_float_simd(program, caller, support.clone()))]
     });

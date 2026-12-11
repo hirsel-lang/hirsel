@@ -16,7 +16,6 @@ bin=$(taskset -c 8-11 cargo build --manifest-path bench/objstore/Cargo.toml \
     jq -r 'select(.reason == "compiler-artifact" and .executable != null) | .executable')
 "$bin" cert "$out/cert"
 taskset -c 8-11 python3 bench/objstore/build_client.py "$out/cert" "$out/client"
-taskset -c 8-11 cc -O2 -shared -fPIC bench/http/allocation_count.c -o "$out/alloc.so"
 
 systemd-run --user --scope --quiet -p MemoryMax=2G -p MemorySwapMax=0 \
     taskset -c 8-11 python3 bench/objstore/run.py smoke \
@@ -31,11 +30,22 @@ interleaved samples of eight requests per cell after one warmup request per
 connection. It gates client cycles with perf and locks the local timing cores.
 Divide bytes by nanoseconds for GB/s and cycles by bytes for cycles/byte.
 
-Use `instructions` with the shipping client for user instructions. Use
-`allocations --preload "$out/alloc.so"` with `--hirsel "$out/client/hirsel-allocations"`
-for successful allocation calls during the measurement phase. Rust counts
-glibc allocation calls and Hirsel counts allocations through the instrumented
-runtime. The Hirsel DONE marker adds a small fixed cost per batch.
+Use `instructions` with the shipping client for user instructions. For
+allocation counts, build the linked Rust measurement executable and select
+the instrumented Hirsel client.
+
+```sh
+counted=$(taskset -c 8-11 python3 bench/http/allocations.py "$out/counted")
+systemd-run --user --scope --quiet -p MemoryMax=2G -p MemorySwapMax=0 \
+    taskset -c 8-11 python3 bench/objstore/run.py allocations \
+    --rust "$counted" --cert "$out/cert" --hirsel "$out/client/hirsel-allocations" \
+    --output "$out/allocations.jsonl"
+```
+
+The Rust executable counts successful calls to five libc allocation APIs
+from Rust and the native libraries linked into the executable. Hirsel counts
+allocations through its instrumented runtime. The Hirsel DONE marker adds
+a small fixed cost per batch.
 
 The default matrix includes `ktls-send` (kernel TLS using ordinary
 `IORING_OP_SEND` and fixed-buffer receives). Select `--mode ktls` to

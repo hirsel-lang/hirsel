@@ -9,13 +9,13 @@ import os
 from pathlib import Path
 import shutil
 from statistics import median
-import struct
 import subprocess
 import sys
 import tempfile
 import time
 
 from b1 import ALLOWED_CPUS, ready_line, stop
+from allocations import COUNT_ENV, read_count
 
 SERVERS = ("hirsel", "axum", "go")
 ROUTES = ("plaintext", "json", "store")
@@ -27,11 +27,10 @@ LATENCIES = (("p50", "P50NS"), ("p99", "P99NS"), ("p99.9", "P999NS"), ("max", "M
 
 
 class ServiceSet:
-    def __init__(self, binaries, loader, hirsel_db, sampler, out, server_cpu, client_cpu, connections):
-        self.binaries = binaries
-        self.loader = loader
-        self.hirsel_db = hirsel_db
-        self.sampler = sampler
+    def __init__(self, artifacts, out, server_cpu, client_cpu, connections):
+        self.artifacts = artifacts
+        self.loader = artifacts / "load"
+        self.hirsel_db = artifacts / "hirsel-db"
         self.out = out
         self.server_cpu = server_cpu
         self.client_cpu = client_cpu
@@ -41,19 +40,21 @@ class ServiceSet:
     def server(self, name, label, soak):
         with tempfile.TemporaryDirectory(prefix="service-", dir=self.hirsel_db.parent) as scratch:
             scratch = Path(scratch)
-            env_command = ["taskset", "-c", str(self.server_cpu)]
-            argv = [str(self.binaries[name])]
+            argv = ["taskset", "-c", str(self.server_cpu),
+                    str(self.artifacts / (f"{name}-allocations" if soak else name))]
+            env = os.environ.copy()
             if name == "hirsel":
                 self.hirsel_db.mkdir()
             else:
                 argv.append(str(scratch / "counter.sqlite"))
-            c_count, go_count = scratch / "c-count", scratch / "go-count"
+            c_count = scratch / "c-count"
+            go_count = scratch / "go-count" if name == "go" and soak else None
             if soak:
-                env_command += ["env", f"LD_PRELOAD={self.sampler}", f"HTTP_BENCH_C_ALLOC={c_count}"]
-                if name == "go":
-                    env_command.append(f"HTTP_BENCH_GO_ALLOC={go_count}")
+                env[COUNT_ENV] = str(c_count)
+            if go_count is not None:
+                env["HTTP_BENCH_GO_ALLOC"] = str(go_count)
             with (self.out / f"{label}.stderr").open("wb") as errors:
-                process = subprocess.Popen([*env_command, *argv], stdout=subprocess.PIPE, stderr=errors)
+                process = subprocess.Popen(argv, env=env, stdout=subprocess.PIPE, stderr=errors)
                 try:
                     port = ready_line(process.stdout)
                     yield process, port, c_count, go_count
@@ -63,8 +64,10 @@ class ServiceSet:
                     if name == "hirsel":
                         shutil.rmtree(self.hirsel_db)
 
-    def probe(self, name):
-        with self.server(name, f"{name}-probe", False) as (_, port, _, _):
+    def probe(self, name, soak=False):
+        label = f"{name}-allocations-probe" if soak else f"{name}-probe"
+        with self.server(name, label, soak) as (_, port, c_count, go_count):
+            before = allocations(c_count, go_count) if soak else None
             client = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
             try:
                 expected = [("plaintext", "text/plain", b"Hello, world"),
@@ -78,6 +81,8 @@ class ServiceSet:
                         raise ValueError(f"{name} /{route} replied {observed!r}")
             finally:
                 client.close()
+            if soak and allocations(c_count, go_count) < before:
+                raise RuntimeError(f"{name} allocation counter went backwards")
 
     def trial(self, name, route, rate, seconds, label, soak=False):
         print(f"{name} {route} {label}", flush=True, file=sys.stderr)
@@ -179,20 +184,15 @@ def read_rss(process):
     return values["VmHWM"], values["VmRSS"]
 
 
-def allocations(c_count, go_count, go):
-    count, = struct.unpack("=Q", c_count.read_bytes())
-    return count + (int(go_count.read_bytes()) if go else 0)
+def allocations(c_count, go_count):
+    count = read_count(c_count)
+    return count + (int(go_count.read_bytes()) if go_count is not None else 0)
 
 
 def soak_minutes(load, server, seconds, c_count, go_count):
     start = time.monotonic()
-    while go_count.exists() and not go_count.stat().st_size:
-        if time.monotonic() - start > 5:
-            raise RuntimeError("Go allocation sampler did not publish its first count")
-        time.sleep(0.05)
-    go = go_count.exists()
     last_time = time.monotonic()
-    last_count = allocations(c_count, go_count, go)
+    last_count = allocations(c_count, go_count)
     samples = []
     for minute in range(1, seconds // 60 + 1):
         at = start + minute * 60
@@ -202,7 +202,7 @@ def soak_minutes(load, server, seconds, c_count, go_count):
             time.sleep(min(delay, 5))
         now = time.monotonic()
         peak, current = read_rss(server)
-        count = allocations(c_count, go_count, go)
+        count = allocations(c_count, go_count)
         if count < last_count:
             raise RuntimeError("nonmonotonic allocation counter")
         samples.append({"peak": peak, "rss": current, "allocation_rate": (count - last_count) / (now - last_time)})
@@ -286,12 +286,13 @@ def main():
     artifacts = args.artifacts.resolve()
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=True)
-    service = ServiceSet({name: artifacts / name for name in SERVERS}, artifacts / "load",
-                         artifacts / "hirsel-db", artifacts / "allocation_count.so", out,
+    service = ServiceSet(artifacts, out,
                          args.server_cpu, args.client_cpu, args.connections)
     for name in SERVERS:
         service.probe(name)
     if args.check:
+        for name in SERVERS:
+            service.probe(name, soak=True)
         return
     knees = {(name, route): service.sweep(name, route, args.minimum_rate, args.maximum_rate,
                                          args.dwell, args.tail_seconds, replay.get(f"{name}/{route}", {}).get("tails"))
