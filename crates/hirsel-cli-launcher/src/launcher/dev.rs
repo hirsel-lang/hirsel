@@ -256,7 +256,7 @@ fn spawn_child(
     timing: DevTiming,
     places: Option<&Harness>,
 ) -> io::Result<DevChild> {
-    strip_launch_environment(&mut command);
+    prepare_environment(&mut command);
     command.env("HIRSEL_HOST_PID", std::process::id().to_string());
     let null = File::open("/dev/null")?;
     let mut slots = vec![
@@ -377,6 +377,14 @@ pub(super) fn session(executable: &Path) -> Command {
     let mut command = Command::new(executable);
     command.envs(std::env::vars_os());
     command
+}
+
+pub(super) fn prepare_environment(command: &mut Command) {
+    strip_launch_environment(command);
+    crate::child_env::apply_default_worker_cap(
+        command,
+        crate::child_env::HELPER_DEFAULT_MAX_WORKERS,
+    );
 }
 
 pub(super) fn strip_launch_environment(command: &mut Command) {

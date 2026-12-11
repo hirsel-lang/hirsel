@@ -41,6 +41,12 @@ impl Drop for BucketChild {
     }
 }
 
+/// Build the `local_bucket` helper command with a bounded default untied worker count
+/// unless the caller explicitly set `HIRSEL_UNTIED`.
+pub(crate) fn local_bucket_command(bin: &Path) -> std::process::Command {
+    crate::child_env::helper_command(bin)
+}
+
 impl LocalBucketProcess {
     /// Starts the one loopback authority for `state`. The caller owns the state lock.
     /// Refuse an incompatible profile before writing credentials or starting the helper.
@@ -88,7 +94,7 @@ impl LocalBucketProcess {
         }
         let requested = persisted.unwrap_or(profile.port);
         let bin = std::path::absolute(bin)?;
-        let mut cmd = crate::child_env::command(&bin, crate::child_env::Kind::Helper);
+        let mut cmd = local_bucket_command(&bin);
         cmd.current_dir(bucket_dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

@@ -39,7 +39,10 @@ pub mod launch;
 #[path = "units_ledger.rs"]
 pub mod ledger;
 use launch::worker_main;
-pub use launch::{HostPool, launch, resolve_workers};
+pub use launch::{
+    HELPER_DEFAULT_MAX_WORKERS, HostPool, UNTIED_WORKERS_ENV, capped_default_workers,
+    env_untied_workers, launch, parse_untied_workers, resolve_workers, resolve_workers_with,
+};
 #[path = "units_plan.rs"]
 pub mod plan;
 pub use crate::unit::untied;

@@ -292,7 +292,7 @@ pub(super) fn spawn_store_control(
             StoreControl::Scratch,
         ),
     ];
-    let mut command = crate::child_env::command(program, crate::child_env::Kind::Helper);
+    let mut command = crate::child_env::helper_command(program);
     command.arg(hex::encode(&selected.encode()));
     let mut resolver = hirsel_launch::resolver::Ceiling::default();
     let mut opener = None;
@@ -480,7 +480,7 @@ pub(super) fn spawn_child(
     };
     let mut command = if dev_workdir.is_some() {
         let mut command = super::dev::session(path);
-        super::dev::strip_launch_environment(&mut command);
+        super::dev::prepare_environment(&mut command);
         command
     } else {
         crate::child_env::command(path, kind)

@@ -171,7 +171,7 @@ fn command_with_move_limits(
     resolver: &mut hirsel_launch::resolver::Ceiling,
     move_limits: [Option<u32>; 2],
 ) -> Result<(Command, Vec<SecretRight>), Error> {
-    let mut cmd = crate::child_env::command(helper, crate::child_env::Kind::Helper);
+    let mut cmd = crate::child_env::helper_command(helper);
     cmd.arg(listen);
     let mut rights = Vec::new();
     rights.extend(crate::launch_settings::fleet_dns(state, &mut cmd)?);

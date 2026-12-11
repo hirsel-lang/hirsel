@@ -24,17 +24,60 @@ impl Drop for Installation {
     }
 }
 
-/// Resolve the worker pool count: an explicit `build.workers` count is used
-/// as given; zero (omitted) derives `max(1, C - P)` from the CPUs this
-/// process may run on when it starts and its `P` pinned foreign lanes.
-pub fn resolve_workers(configured: u64, pinned_lanes: usize) -> usize {
+/// Environment variable overriding the default untied worker count when no
+/// compiled `build.workers` count is set.
+pub const UNTIED_WORKERS_ENV: &str = "HIRSEL_UNTIED";
+
+/// Default upper bound on untied worker threads for dev-mode processes and
+/// single-purpose platform/fleet helper services when `HIRSEL_UNTIED` is unset.
+pub const HELPER_DEFAULT_MAX_WORKERS: usize = 4;
+
+/// Parse a positive worker count from an `HIRSEL_UNTIED` environment value.
+pub fn parse_untied_workers(value: Option<&std::ffi::OsStr>) -> Option<usize> {
+    let workers = value?.to_str()?.trim().parse::<usize>().ok()?;
+    (workers > 0).then_some(workers)
+}
+
+/// Read an explicit positive worker count from `HIRSEL_UNTIED`, if set.
+pub fn env_untied_workers() -> Option<usize> {
+    parse_untied_workers(std::env::var_os(UNTIED_WORKERS_ENV).as_deref())
+}
+
+/// Pure helper for [`resolve_workers`]: honors an explicit compiled
+/// `build.workers` count first, then an explicit positive `HIRSEL_UNTIED`
+/// override, and otherwise derives `max(1, allowed_cpus - pinned_lanes)`.
+pub fn resolve_workers_with(
+    configured: u64,
+    pinned_lanes: usize,
+    env_override: Option<usize>,
+    allowed_cpus: usize,
+) -> usize {
     if configured != 0 {
         usize::try_from(configured).unwrap_or(usize::MAX)
+    } else if let Some(workers) = env_override.filter(|&w| w > 0) {
+        workers
     } else {
-        crate::host::sys::allowed_cpu_count()
-            .saturating_sub(pinned_lanes)
-            .max(1)
+        allowed_cpus.saturating_sub(pinned_lanes).max(1)
     }
+}
+
+/// Default bounded worker count for a dev-mode or single-purpose helper
+/// process when `HIRSEL_UNTIED` is unset: `min(allowed_cpus, cap).max(1)`.
+pub fn capped_default_workers(cap: usize, allowed_cpus: usize) -> usize {
+    allowed_cpus.min(cap).max(1)
+}
+
+/// Resolve the worker pool count: an explicit `build.workers` count is used
+/// as given; otherwise an explicit positive `HIRSEL_UNTIED` override is used;
+/// otherwise zero (omitted) derives `max(1, C - P)` from the CPUs this
+/// process may run on when it starts and its `P` pinned foreign lanes.
+pub fn resolve_workers(configured: u64, pinned_lanes: usize) -> usize {
+    resolve_workers_with(
+        configured,
+        pinned_lanes,
+        env_untied_workers(),
+        crate::host::sys::allowed_cpu_count(),
+    )
 }
 
 /// Run `run` as `k` root units (a program has one; the reference bench two) on
@@ -524,8 +567,51 @@ pub(super) fn worker_main(p: &Pool, ix: usize) {
 #[cfg(test)]
 #[allow(clippy::panic, reason = "a test fails by panicking")]
 mod tests {
-    use super::{StartGate, start_workers};
+    use super::{
+        HELPER_DEFAULT_MAX_WORKERS, StartGate, capped_default_workers, parse_untied_workers,
+        resolve_workers_with, start_workers,
+    };
+    use std::ffi::OsStr;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[test]
+    fn parse_untied_workers_accepts_only_positive_integers() {
+        assert_eq!(parse_untied_workers(None), None);
+        for invalid in ["", "   ", "0", "-1", "abc", "4x"] {
+            assert_eq!(parse_untied_workers(Some(OsStr::new(invalid))), None);
+        }
+        assert_eq!(parse_untied_workers(Some(OsStr::new("1"))), Some(1));
+        assert_eq!(parse_untied_workers(Some(OsStr::new(" 4 "))), Some(4));
+        assert_eq!(parse_untied_workers(Some(OsStr::new("32"))), Some(32));
+    }
+
+    #[test]
+    fn resolve_workers_honors_configured_and_env_override_and_full_default() {
+        // Explicit compiled build.workers always wins.
+        assert_eq!(resolve_workers_with(8, 0, None, 32), 8);
+        assert_eq!(resolve_workers_with(8, 3, Some(2), 32), 8);
+        // Explicit HIRSEL_UNTIED overrides default allowed_cpus (both smaller and larger).
+        assert_eq!(resolve_workers_with(0, 0, Some(4), 32), 4);
+        assert_eq!(resolve_workers_with(0, 2, Some(16), 32), 16);
+        assert_eq!(resolve_workers_with(0, 0, Some(12), 4), 12);
+        // Zero override is ignored and falls back to full allowed_cpus - pinned_lanes.
+        assert_eq!(resolve_workers_with(0, 0, Some(0), 32), 32);
+        // Unthrottled production default uses full allowed_cpus.
+        assert_eq!(resolve_workers_with(0, 0, None, 32), 32);
+        assert_eq!(resolve_workers_with(0, 4, None, 32), 28);
+        assert_eq!(resolve_workers_with(0, 8, None, 4), 1);
+    }
+
+    #[test]
+    fn capped_default_workers_bounds_wide_hosts_without_inflating_small_hosts() {
+        assert_eq!(capped_default_workers(HELPER_DEFAULT_MAX_WORKERS, 32), 4);
+        assert_eq!(capped_default_workers(HELPER_DEFAULT_MAX_WORKERS, 16), 4);
+        assert_eq!(capped_default_workers(HELPER_DEFAULT_MAX_WORKERS, 4), 4);
+        assert_eq!(capped_default_workers(HELPER_DEFAULT_MAX_WORKERS, 2), 2);
+        assert_eq!(capped_default_workers(HELPER_DEFAULT_MAX_WORKERS, 1), 1);
+        assert_eq!(capped_default_workers(HELPER_DEFAULT_MAX_WORKERS, 0), 1);
+        assert_eq!(capped_default_workers(0, 32), 1);
+    }
 
     /// A worker that panics before it reports fails the start: the
     /// coordinator neither waits forever on the survivors (`w >= 2`) nor

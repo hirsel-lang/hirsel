@@ -231,7 +231,7 @@ pub(super) struct Journal {
 /// The janitor `program`'s command: a helper's environment, its journal designation and
 /// its services.
 pub(super) fn command(program: &std::path::Path) -> io::Result<Command> {
-    let mut command = crate::child_env::command(program, crate::child_env::Kind::Helper);
+    let mut command = crate::child_env::helper_command(program);
     // SAFETY: getpid has no failure.
     let parent = unsafe { libc::getpid() };
     command.env(JOURNAL_ENV, journal_designation(parent));

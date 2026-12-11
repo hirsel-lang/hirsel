@@ -418,7 +418,7 @@ enum StopReason {
 
 /// The telemetry image `image`'s command: a helper's environment and its designation.
 pub(super) fn command(image: &std::path::Path) -> Command {
-    let mut command = crate::child_env::command(image, crate::child_env::Kind::Helper);
+    let mut command = crate::child_env::helper_command(image);
     command.env(
         TELEMETRY_ENV,
         ingress_designation(std::process::id() as i32, None),

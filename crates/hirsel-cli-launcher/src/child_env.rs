@@ -29,10 +29,54 @@ pub enum Kind<'a> {
 }
 
 /// Names every Hirsel runtime child reads from the launcher's environment.
-const RUNTIME: &[(&str, &str)] = &[(
-    "HIRSEL_NETWORK_SETTINGS",
-    "the reactor's open-time settings (net.md)",
-)];
+const RUNTIME: &[(&str, &str)] = &[
+    (
+        "HIRSEL_NETWORK_SETTINGS",
+        "the reactor's open-time settings (net.md)",
+    ),
+    (
+        hirsel_rt_kernel::units::UNTIED_WORKERS_ENV,
+        "explicit untied worker count override (tasks.md)",
+    ),
+];
+
+/// Default upper bound on untied worker threads for dev-mode processes and
+/// single-purpose platform/fleet helper services when `HIRSEL_UNTIED` is unset.
+pub const HELPER_DEFAULT_MAX_WORKERS: usize = hirsel_rt_kernel::units::HELPER_DEFAULT_MAX_WORKERS;
+
+/// Read a positive `HIRSEL_UNTIED` worker count currently configured on `command`.
+pub(crate) fn untied_workers(command: &Command) -> Option<usize> {
+    command
+        .get_envs()
+        .find(|(name, _)| *name == hirsel_rt_kernel::units::UNTIED_WORKERS_ENV)
+        .and_then(|(_, value)| hirsel_rt_kernel::units::parse_untied_workers(value))
+}
+
+/// Apply a default upper bound on untied worker threads for `command` unless a
+/// positive `HIRSEL_UNTIED` override is already set on `command` (inherited from
+/// the environment or configured explicitly by the caller).
+pub fn apply_default_worker_cap(command: &mut Command, max_workers: usize) {
+    apply_default_worker_cap_with(
+        command,
+        max_workers,
+        hirsel_rt_kernel::host::sys::allowed_cpu_count(),
+    );
+}
+
+pub(crate) fn apply_default_worker_cap_with(
+    command: &mut Command,
+    max_workers: usize,
+    allowed_cpus: usize,
+) {
+    if untied_workers(command).is_some() {
+        return;
+    }
+    let capped = hirsel_rt_kernel::units::capped_default_workers(max_workers, allowed_cpus);
+    command.env(
+        hirsel_rt_kernel::units::UNTIED_WORKERS_ENV,
+        capped.to_string(),
+    );
+}
 
 /// Names every child that runs work on the host (helpers, applications binding their
 /// grants) reads from the launcher's environment. Inspection reads none of them.
@@ -182,6 +226,14 @@ pub fn compiler_command(program: impl AsRef<OsStr>) -> Command {
     command(program, Kind::Compiler)
 }
 
+/// Build a single-purpose helper command with a helper's environment and a
+/// bounded default untied worker count unless `HIRSEL_UNTIED` is explicitly set.
+pub fn helper_command(program: impl AsRef<OsStr>) -> Command {
+    let mut command = command(program, Kind::Helper);
+    apply_default_worker_cap(&mut command, HELPER_DEFAULT_MAX_WORKERS);
+    command
+}
+
 /// `program` with an environment of exactly the names `kind` inherits from this process,
 /// and an application's own XDG bases.
 pub fn command(program: impl AsRef<OsStr>, kind: Kind) -> Command {
@@ -211,4 +263,44 @@ pub fn command(program: impl AsRef<OsStr>, kind: Kind) -> Command {
         }
     }
     command
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hirsel_rt_kernel::units::UNTIED_WORKERS_ENV;
+
+    #[test]
+    fn runtime_allowlist_propagates_hirsel_untied() {
+        assert!(runtime(UNTIED_WORKERS_ENV));
+    }
+
+    #[test]
+    fn default_worker_cap_bounds_wide_hosts_and_preserves_explicit_override() {
+        let mut uncapped = command("/bin/true", Kind::Helper);
+        uncapped.env_remove(UNTIED_WORKERS_ENV);
+        apply_default_worker_cap_with(&mut uncapped, HELPER_DEFAULT_MAX_WORKERS, 32);
+        assert_eq!(untied_workers(&uncapped), Some(4));
+
+        let mut small_host = command("/bin/true", Kind::Helper);
+        small_host.env_remove(UNTIED_WORKERS_ENV);
+        apply_default_worker_cap_with(&mut small_host, HELPER_DEFAULT_MAX_WORKERS, 2);
+        assert_eq!(untied_workers(&small_host), Some(2));
+
+        // Explicit positive HIRSEL_UNTIED (larger or smaller than cap) is always honored.
+        for explicit in [1usize, 16, 32] {
+            let mut overridden = command("/bin/true", Kind::Helper);
+            overridden.env(UNTIED_WORKERS_ENV, explicit.to_string());
+            apply_default_worker_cap_with(&mut overridden, HELPER_DEFAULT_MAX_WORKERS, 32);
+            assert_eq!(untied_workers(&overridden), Some(explicit));
+        }
+
+        // Zero or non-numeric values do not block applying the default cap.
+        for invalid in ["0", "bad"] {
+            let mut malformed = command("/bin/true", Kind::Helper);
+            malformed.env(UNTIED_WORKERS_ENV, invalid);
+            apply_default_worker_cap_with(&mut malformed, HELPER_DEFAULT_MAX_WORKERS, 32);
+            assert_eq!(untied_workers(&malformed), Some(4));
+        }
+    }
 }

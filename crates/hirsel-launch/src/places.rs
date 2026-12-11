@@ -27,7 +27,18 @@ impl Harness {
             hirsel_core_ids::hex::encode(&nonce::<8>()?)
         ));
         std::fs::create_dir(&dir)?;
-        let child = match Command::new(helper)
+        let mut command = Command::new(helper);
+        if !std::env::var_os("HIRSEL_UNTIED")
+            .and_then(|value| value.to_str().and_then(|s| s.trim().parse::<usize>().ok()))
+            .is_some_and(|workers| workers > 0)
+        {
+            let cap = std::thread::available_parallelism()
+                .map_or(1, usize::from)
+                .min(4)
+                .max(1);
+            command.env("HIRSEL_UNTIED", cap.to_string());
+        }
+        let child = match command
             .current_dir(&dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

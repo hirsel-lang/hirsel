@@ -28,8 +28,8 @@ mod daemon;
 mod laws;
 
 pub(crate) use daemon::{
-    DaemonReply, DaemonRpc, DaemonStart, FleetDevDaemon, LocalBucketProcess, probe_daemon,
-    reset_state, send_rpc,
+    DaemonReply, DaemonRpc, DaemonStart, FleetDevDaemon, LocalBucketProcess, local_bucket_command,
+    probe_daemon, reset_state, send_rpc,
 };
 
 pub(crate) const STATE_ENV: &str = "HIRSEL_STATE";

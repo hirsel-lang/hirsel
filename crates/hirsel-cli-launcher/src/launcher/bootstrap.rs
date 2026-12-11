@@ -210,7 +210,7 @@ pub(super) struct Bootstrap {
 /// The host `program`'s command: a helper's environment and the operator listener's
 /// designation for `uid`.
 pub(super) fn command(program: &std::path::Path, uid: u32) -> Command {
-    let mut command = crate::child_env::command(program, crate::child_env::Kind::Helper);
+    let mut command = crate::child_env::helper_command(program);
     // SAFETY: getpid has no failure.
     let parent = unsafe { libc::getpid() };
     command.env(OPERATOR_ENV, format!("{parent}:{OPERATOR_FD}:{uid}"));
@@ -287,7 +287,7 @@ impl Bootstrap {
         let mut command = if self.operator.is_some() {
             command(&self.program, self.uid)
         } else {
-            crate::child_env::command(&self.program, crate::child_env::Kind::Helper)
+            crate::child_env::helper_command(&self.program)
         };
         command.args(&self.args);
         let null = File::options().read(true).open("/dev/null")?;

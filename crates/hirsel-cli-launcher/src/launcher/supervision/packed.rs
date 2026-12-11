@@ -115,6 +115,10 @@ pub(super) struct PackConfig {
     dev_store: Option<OwnedFd>,
     /// Dev's working directory, which its Place runs in instead of a group directory.
     dev_workdir: Option<(OwnedFd, PathBuf)>,
+    /// Optional default upper bound on untied worker threads (`Some` for dev
+    /// single-Place pack hosts; `None` for production pack hosts so they scale
+    /// to full `available_parallelism()` unless `HIRSEL_UNTIED` is set).
+    default_worker_cap: Option<usize>,
     sinks: Option<Sinks>,
 }
 
@@ -222,6 +226,22 @@ pub(in crate::launcher) fn command(
     command
 }
 
+/// The pack host `program`'s command: a helper's environment, its memory limit,
+/// an optional default untied worker cap (used only for dev single-Place pack
+/// hosts), the wake-phase sink and the workspace settings.
+pub(in crate::launcher) fn command_with_worker_cap(
+    program: &std::path::Path,
+    workspace: WorkspaceSettings,
+    memory_limit: u64,
+    default_worker_cap: Option<usize>,
+) -> Command {
+    let mut command = command(program, workspace, memory_limit);
+    if let Some(cap) = default_worker_cap {
+        crate::child_env::apply_default_worker_cap(&mut command, cap);
+    }
+    command
+}
+
 impl PackConfig {
     /// A pack host for at most `max_places` live Places.
     pub(in crate::launcher) fn new(
@@ -246,6 +266,7 @@ impl PackConfig {
             protected,
             dev_store: None,
             dev_workdir: None,
+            default_worker_cap: None,
             sinks,
         }
     }
@@ -326,10 +347,11 @@ impl PackHost {
 
     fn start(&mut self, poll: &Readiness) -> io::Result<Running> {
         let (ours, theirs) = UnixStream::pair()?;
-        let mut command = command(
+        let mut command = command_with_worker_cap(
             &self.config.program,
             self.config.workspace,
             self.config.memory_limit,
+            self.config.default_worker_cap,
         );
         command
             .arg(self.config.retired_code_bytes.to_string())
@@ -598,6 +620,7 @@ impl ChildSupervisor {
         );
         pack.dev_store = Some(crate::host::spawn::open_cwd(app_dir)?);
         pack.dev_workdir = Some((crate::host::spawn::open_cwd(workdir)?, workdir.to_owned()));
+        pack.default_worker_cap = Some(crate::child_env::HELPER_DEFAULT_MAX_WORKERS);
         self.dev_workdir = Some(workdir.to_owned());
         self.dev_store = Some(app_dir.to_owned());
         self.pack_config = Some(std::sync::Arc::new(pack));

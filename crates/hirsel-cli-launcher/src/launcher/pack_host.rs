@@ -934,7 +934,7 @@ pub unsafe fn run_worker(
         eprintln!("hirsel pack host: {error}");
         return 1;
     }
-    let workers = std::thread::available_parallelism().map_or(1, usize::from);
+    let workers = hirsel_rt_kernel::units::resolve_workers(0, 0);
     let served = HostPool::scope(workers, POOL_BYTES, |pool| {
         let installer =
             start_installer(retired_code_bytes).map_err(|refused| format!("{refused:?}"))?;

@@ -24,11 +24,11 @@ const XDG: [&str; 4] = [
     "XDG_DATA_HOME",
     "XDG_STATE_HOME",
 ];
-const HELPER: [&str; 2] = ["HIRSEL_NETWORK_SETTINGS", "TMPDIR"];
+const HELPER: [&str; 3] = ["HIRSEL_NETWORK_SETTINGS", "HIRSEL_UNTIED", "TMPDIR"];
 /// The memory limit the law starts its pack host under.
 const PACK_HOST_LIMIT: u64 = 6 << 30;
 /// Describe and preview, which bind no live grant, run nothing on the host.
-const INSPECTION: [&str; 1] = ["HIRSEL_NETWORK_SETTINGS"];
+const INSPECTION: [&str; 2] = ["HIRSEL_NETWORK_SETTINGS", "HIRSEL_UNTIED"];
 const COMPILER: [&str; 11] = [
     "HOME",
     "XDG_CACHE_HOME",
@@ -171,6 +171,7 @@ fn children_inherit_only_their_allowlist() {
             .env(format!("UNLISTED_{tag}"), "secret")
             .env(format!("GRANTED_{tag}"), "granted")
             .env("HIRSEL_NETWORK_SETTINGS", "/nonexistent")
+            .env_remove(hirsel_rt_kernel::units::UNTIED_WORKERS_ENV)
             .env("TMPDIR", std::env::temp_dir())
             .env("AWS_ACCESS_KEY_ID", "secret")
             .env("AWS_REGION", "eu-west-1");
@@ -333,11 +334,12 @@ fn children_inherit_only_their_allowlist() {
         net_allowances: None,
     }));
     rig.until(|e| ended(e, &control));
-    check(
-        "store control",
-        names(&fs::read(control_dir.join("names")).unwrap()),
-        inherited(&HELPER),
+    let mut store_control_seen = names(&fs::read(control_dir.join("names")).unwrap());
+    assert!(
+        store_control_seen.remove(hirsel_rt_kernel::units::UNTIED_WORKERS_ENV),
+        "store control should set its default worker cap"
     );
+    check("store control", store_control_seen, inherited(&HELPER));
 
     // The CLI's describe child of an application image.
     let described = crate::describe::preview_child(
@@ -393,6 +395,19 @@ fn children_inherit_only_their_allowlist() {
         assert_eq!(
             limit,
             (kind == "pack host").then_some(PACK_HOST_LIMIT),
+            "{kind}"
+        );
+        // Single-purpose helpers bound default untied workers; production pack hosts stay
+        // uncapped so they use full available_parallelism() unless HIRSEL_UNTIED is set.
+        let expected_workers = (kind != "pack host").then(|| {
+            hirsel_rt_kernel::units::capped_default_workers(
+                crate::child_env::HELPER_DEFAULT_MAX_WORKERS,
+                hirsel_rt_kernel::host::sys::allowed_cpu_count(),
+            )
+        });
+        assert_eq!(
+            crate::child_env::untied_workers(&started),
+            expected_workers,
             "{kind}"
         );
         let ran = started.output().unwrap();
@@ -478,9 +493,19 @@ fn children_inherit_only_their_allowlist() {
             );
         }
     }
+    let expected_controller_workers = hirsel_rt_kernel::units::capped_default_workers(
+        crate::child_env::HELPER_DEFAULT_MAX_WORKERS,
+        hirsel_rt_kernel::host::sys::allowed_cpu_count(),
+    );
+    assert_eq!(
+        crate::child_env::untied_workers(&controller),
+        Some(expected_controller_workers)
+    );
     let ran = controller.output().unwrap();
     assert!(ran.status.success());
-    check("fleet controller", names(&ran.stdout), inherited(&HELPER));
+    let mut controller_seen = names(&ran.stdout);
+    assert!(controller_seen.remove(hirsel_rt_kernel::units::UNTIED_WORKERS_ENV));
+    check("fleet controller", controller_seen, inherited(&HELPER));
     use hirsel_core_net::secret_rights::{EDGE_DNS_CRED, FLEET_SEAT, SEAT_CRED_MATERIAL, label};
     let material = &rights
         .iter()

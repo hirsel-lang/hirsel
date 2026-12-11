@@ -271,7 +271,7 @@ pub(super) fn command(
     https: Option<bool>,
     waiters: u64,
 ) -> std::process::Command {
-    let mut command = crate::child_env::command(program, crate::child_env::Kind::Helper);
+    let mut command = crate::child_env::helper_command(program);
     command.arg("ingress").arg(waiters.to_string());
     // SAFETY: getpid has no failure.
     let parent = unsafe { libc::getpid() };

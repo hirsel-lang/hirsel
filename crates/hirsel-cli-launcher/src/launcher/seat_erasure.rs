@@ -50,7 +50,7 @@ pub(super) struct Erasures {
 
 /// The eraser `program`'s command: a helper's environment and its `services`.
 pub(super) fn command(program: &Path, services: &hirsel_launch::Services) -> io::Result<Command> {
-    let mut command = crate::child_env::command(program, crate::child_env::Kind::Helper);
+    let mut command = crate::child_env::helper_command(program);
     services.designate(&mut command)?;
     Ok(command)
 }

@@ -169,6 +169,7 @@ fn derived_count_follows_allowed_cpus() {
             .env(DERIVED_LANES, lanes.to_string())
             .env("HIRSEL_XSTATS", "1")
             .env_remove("HIRSEL_NETWORK_SETTINGS")
+            .env_remove(hirsel_rt_kernel::units::UNTIED_WORKERS_ENV)
             .output()
             .unwrap();
         let stderr = String::from_utf8_lossy(&outcome.stderr);
@@ -192,6 +193,39 @@ fn derived_count_child() {
     let lanes: usize = std::env::var(DERIVED_LANES).unwrap().parse().unwrap();
     hirsel_rt_kernel::host::sys::confine_to_cpus(cpus);
     let workers = hirsel_rt_kernel::units::resolve_workers(0, lanes);
+    let status = hirsel_rt_kernel::units::launch(1, workers, 64 * MIB as u64, 2, &|| 0);
+    assert_eq!(status, 0);
+}
+
+#[test]
+fn explicit_hirsel_untied_env_override_controls_worker_count() {
+    let outcome = hirsel_test_platform::process::command()
+        .args([
+            "--exact",
+            "units::plan::tests::explicit_hirsel_untied_child",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env(hirsel_rt_kernel::units::UNTIED_WORKERS_ENV, "3")
+        .env("HIRSEL_XSTATS", "1")
+        .env_remove("HIRSEL_NETWORK_SETTINGS")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&outcome.stderr);
+    assert!(outcome.status.success(), "{:?}\n{stderr}", outcome.status);
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line.starts_with("untied-stats workers=3 ")),
+        "expected `untied-stats workers=3 ` in:\n{stderr}"
+    );
+}
+
+#[test]
+#[ignore = "runs with HIRSEL_UNTIED=3 under explicit_hirsel_untied_env_override_controls_worker_count"]
+fn explicit_hirsel_untied_child() {
+    let workers = hirsel_rt_kernel::units::resolve_workers(0, 0);
+    assert_eq!(workers, 3);
     let status = hirsel_rt_kernel::units::launch(1, workers, 64 * MIB as u64, 2, &|| 0);
     assert_eq!(status, 0);
 }
