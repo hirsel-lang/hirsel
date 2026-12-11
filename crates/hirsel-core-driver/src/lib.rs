@@ -564,6 +564,7 @@ impl Driver {
             #[cfg(any(test, feature = "native-test-fixtures"))]
             {
                 self.layers.shape = Some(publication.shape);
+                self.layers.installed = installed.is_some();
             }
             let retain_declarations = dev.is_some() && (retained.is_none() || installed.is_none());
             let mut p = installed.unwrap_or_else(|| {

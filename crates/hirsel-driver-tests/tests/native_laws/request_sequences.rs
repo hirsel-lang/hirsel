@@ -282,9 +282,6 @@ struct Answer {
     native: Option<serde_json::Value>,
     /// The declared-state record's part (crate::layers::Probe).
     layer: crate::layers::Probe,
-    /// Whether the request took the fast path, by the meter's
-    /// `declared_installs`; None when it declared nothing.
-    installed: Option<bool>,
     /// The gate's logged class (`Measurements::layer_class`); None when the
     /// request reached no front.
     class: Option<crate::meter::LayerClass>,
@@ -322,7 +319,6 @@ fn answer(product: &CheckProduct, req: &Req, options: Option<&NativeOptions>) ->
         root: Some(product.root),
         native,
         layer: Default::default(),
-        installed: None,
         class: None,
     }
 }
@@ -359,7 +355,6 @@ fn request(
                     root: None,
                     native: None,
                     layer: std::mem::take(driver_layers(driver)),
-                    installed: None,
                     class: meter.result.layer_class,
                 };
             }
@@ -369,9 +364,6 @@ fn request(
     };
     let layer = std::mem::take(driver_layers(driver));
     Answer {
-        installed: layer
-            .shape
-            .map(|_| meter.result.counters.declared_installs == 1),
         layer,
         class: meter.result.layer_class,
         ..answer(&product, req, options.as_ref())
@@ -397,8 +389,8 @@ fn fault(store: &Path, fault: Fault) {
 }
 /// The declared-state record's law (OPTION-L v3.2, fast path on). The gate
 /// logs its class before resolve (L2). A primed request the gate logs Fast
-/// installs the store's record in place of declaration, and the meter counts
-/// it; one logged Fallback installs nothing; an installed program's tables
+/// installs the store's record in place of declaration. A request logged
+/// Fallback installs nothing. An installed program's tables
 /// equal an empty store's declared ones, table by table. A last request (the
 /// third request of A, A', B) logs its recorded gate class.
 #[derive(Default)]
@@ -500,7 +492,7 @@ fn run_sequence(
             options(&format!("fresh{n}"), req),
         );
         for (path, primed) in [("resident", &resident_answer), ("disk", &disk_answer)] {
-            let installed = primed.installed == Some(true);
+            let installed = primed.layer.installed;
             // A request given the image declares over the image's
             // declarations whether its program reads them or not, so an
             // installed record's rows sit above the library's.
@@ -537,7 +529,7 @@ fn run_sequence(
                     seq.name,
                     seq.gate,
                     primed.class,
-                    primed.installed,
+                    primed.layer.shape.map(|_| installed),
                     if primed.layer.shape == first_shape {
                         "equal to"
                     } else {

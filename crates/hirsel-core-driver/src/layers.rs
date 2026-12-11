@@ -83,5 +83,7 @@ pub struct Probe {
     pub law: bool,
     /// None when the request declared nothing (served by snapshot).
     pub shape: Option<ContentHash>,
+    /// Whether this request installed its declared-state record.
+    pub installed: bool,
     pub tables: Vec<(&'static str, Vec<String>)>,
 }
