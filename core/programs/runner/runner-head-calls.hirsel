@@ -109,6 +109,16 @@ fn execute[G: send, H: shareable + inert + send](
     take incoming: Request,
     take complete: store.Completion,
 ) -> Result[(), store.Error] waits {
+    let ordinal = resolved_ordinal(hd.r, incoming.key, incoming.ordinal)
+    execute_with_ordinal(mut hd, take incoming, take complete, ordinal)
+}
+
+fn execute_with_ordinal[G: send, H: shareable + inert + send](
+    mut hd: Head[G, H],
+    take incoming: Request,
+    take complete: store.Completion,
+    ordinal: Option[u64],
+) -> Result[(), store.Error] waits {
     // An emitting entry runs out of line, so an ordinary call's frame never holds the
     // snapshot and event result.
     let current = match view incoming.origin {
@@ -130,23 +140,25 @@ fn execute[G: send, H: shareable + inert + send](
     let mut q = take incoming
     flight_worker(hd.ports.recorder, mut q.flight)
     let mut span: Option[CallSpan] = None
-    let ordinal = registered_ordinal(hd.r, q.key)
-    let facts = call_facts(ordinal, q)
+    let has_sink = option.is_some(hd.tel.t)
+    let facts = if has_sink {
+        call_facts(ordinal, q)
+    } else {
+        CallFacts(entry: 0xFFFFFFFFu32, arg_bytes: 0u64, deadline: 0u64)
+    }
     let run: HeadRun[store.Completion] = match ordinal_entry(hd.r, ordinal) {
         Some(Checked(Transact(n, s, _, go))) => {
-            // Every root is a new root until the Wire carries a caller's context.
-            let at = trace_root(mut hd.tel.ids)
-            span = open_span(hd.tel.t, at, WIRE_CALL)
-            let reply_max = hd.r.t.rows[option.unwrap(ordinal)].reply_max
-            let plan = store.Plan(
-                n_e: n,
-                s_e: s,
-                reply_max: reply_max - DONE_POSITION_BYTES,
-                trace: match hd.tel.t {
-                    Some(sink) => Some(std.telemetry.scope(sink, Some(at))),
-                    None => None,
+            let trace = match hd.tel.t {
+                Some(sink) => {
+                    // Every root is a new root until the Wire carries a caller's context.
+                    let at = trace_root(mut hd.tel.ids)
+                    span = open_span(Some(sink), at, WIRE_CALL)
+                    Some(std.telemetry.scope(sink, Some(at)))
                 },
-            )
+                None => None,
+            }
+            let reply_max = hd.r.t.rows[option.unwrap(ordinal)].reply_max
+            let plan = store.Plan(n_e: n, s_e: s, reply_max: reply_max - DONE_POSITION_BYTES, trace)
             let handles = arc.share(hd.h)
             let sent_by = reply_session(hd.r, q.origin)
             Ran(store.serve_draft_scoped(
@@ -186,24 +198,34 @@ fn settle_served[G: send, H: shareable + inert + send](
 ) -> Result[(), store.Error] waits {
     match take ran {
         Ok(Committed(take receipt)) => {
-            answered(mut hd, take q, take receipt)?
-            end_call(hd.tel.t, take span, facts, Returned, 0, store.main_commit_version(hd.db))
+            let version = answered_version(mut hd, take q, take receipt)?
+            if option.is_some(hd.tel.t) {
+                end_call(hd.tel.t, take span, facts, Returned, 0, version)
+            }
         },
         Ok(Kept(take receipt)) => {
-            answered(mut hd, take q, take receipt)?
-            end_call(hd.tel.t, take span, facts, Returned, 0, 0)
+            let _ = answered_version(mut hd, take q, take receipt)?
+            if option.is_some(hd.tel.t) {
+                end_call(hd.tel.t, take span, facts, Returned, 0, 0)
+            }
         },
         Ok(Failed(take pending_run, stop)) => {
             let (tag, number) = stop_tag(stop)
             reply_only(mut hd, take q, take pending_run, failed_stop(stop)?)?
-            end_call(hd.tel.t, take span, facts, tag, number, 0)
+            if option.is_some(hd.tel.t) {
+                end_call(hd.tel.t, take span, facts, tag, number, 0)
+            }
         },
         Ok(NoRoom(_, _)) => {
             refuse_admitted(mut hd, take q, Overloaded)?
-            end_call(hd.tel.t, take span, facts, Refused, 2, 0)
+            if option.is_some(hd.tel.t) {
+                end_call(hd.tel.t, take span, facts, Refused, 2, 0)
+            }
         },
         Ok(Parked(take parked_call)) => {
-            note_park(span, CALL_PARK, facts)
+            if option.is_some(span) {
+                note_park(span, CALL_PARK, facts)
+            }
             list.push(
                 mut hd.parked,
                 ParkedCall(req: take q, served: take parked_call, span: take span, facts),
@@ -211,7 +233,9 @@ fn settle_served[G: send, H: shareable + inert + send](
         },
         Error(Before(Full(_), _)) => {
             refuse_admitted(mut hd, take q, Overloaded)?
-            end_call(hd.tel.t, take span, facts, Refused, 2, 0)
+            if option.is_some(hd.tel.t) {
+                end_call(hd.tel.t, take span, facts, Refused, 2, 0)
+            }
         },
         Error(Before(take problem, _)) => return Error(take problem),
         Error(After(take problem)) => return Error(take problem),
@@ -224,9 +248,19 @@ fn answered[G: send, H: shareable + inert + send](
     take q: Request,
     take receipt: store.Receipt,
 ) -> Result[(), store.Error] {
+    let _ = answered_version(mut hd, take q, take receipt)?
+    Ok(())
+}
+
+fn answered_version[G: send, H: shareable + inert + send](
+    mut hd: Head[G, H],
+    take q: Request,
+    take receipt: store.Receipt,
+) -> Result[u64, store.Error] {
     let version = store.main_commit_version(hd.db)
     let store.Receipt(ticket: ticket, reply: take raw) = take receipt
-    worker(mut hd, take q, EncodedOutcome(take raw), ticket, version)
+    worker(mut hd, take q, EncodedOutcome(take raw), ticket, version)?
+    Ok(version)
 }
 
 fn held_stream(busy: Map[Bytes, Worker], waiting: List[Waiting], pending: store.StreamKey) -> bool {
@@ -298,17 +332,17 @@ fn begin[G: send, H: shareable + inert + send](
     if !activation_serves(hd.r, q.activation) {
         return commitless(mut hd, take q, Refused(NotAllowed))
     }
-    let name = store.StreamKey(caller: clone(q.caller), id: q.stream_id)
+    let ordinal = resolved_ordinal(hd.r, q.key, q.ordinal)
     // A new position on a gone slot can only record Failed(Gone).
-    let maximum = if option.is_none(registered_ordinal(hd.r, q.key)) {
-        REFUSAL_ROW_BYTES
-    } else {
-        entry_reply_max(hd.r, q.key)
+    let maximum = match ordinal {
+        Some(i) => hd.r.t.rows[i].reply_max,
+        None => REFUSAL_ROW_BYTES,
     } -
         DONE_POSITION_BYTES
     if let Ordered(_) = q.origin {
-        return begin_ordered(mut hd, take q, maximum)
+        return begin_ordered(mut hd, take q, ordinal, maximum)
     }
+    let name = store.StreamKey(caller: clone(q.caller), id: q.stream_id)
     let a = match admit_head_stream(
         mut hd.db,
         hd.busy,
@@ -324,7 +358,7 @@ fn begin[G: send, H: shareable + inert + send](
         Error(e) => return Error(e),
     }
     match take a {
-        Admitted(take complete) => execute(mut hd, take q, take complete),
+        Admitted(take complete) => execute_with_ordinal(mut hd, take q, take complete, ordinal),
         Duplicate(stored) => duplicate_reply(mut hd, take q, stored),
         Rejected(_) => {
             list.push(mut hd.waiting, Waiting(req: take q, parked: true, held_by_pause: false))
@@ -419,6 +453,8 @@ fn execute_local[G: send, H: shareable + inert + send](
         Ordered(route) => clone(route.refusal),
         _ => None
     }
+    let ordinal = resolved_ordinal(hd.r, request.key, request.ordinal)
+    let recovery = ordinal_recovery(hd.r, ordinal)
     let ordered_ok = match view request.origin {
         Ordered(
             route,
@@ -428,9 +464,9 @@ fn execute_local[G: send, H: shareable + inert + send](
             && route.digest == Some(store.request_digest(request.key, request.arg))
             && (
                 option.is_some(preflight)
-                    || entry_recovery(hd.r, request.key) == Some(Unrecovered)
-                    || entry_recovery(hd.r, request.key) == Some(Participating)
-                    || option.is_none(registered_ordinal(hd.r, request.key))
+                    || recovery == Some(Unrecovered)
+                    || recovery == Some(Participating)
+                    || option.is_none(ordinal)
             ),
         _ => true,
     }
@@ -466,7 +502,7 @@ fn execute_local[G: send, H: shareable + inert + send](
         (Refused(Deadline), None)
     } else if let Some(take why) = take preflight {
         (Refused(take why), None)
-    } else if let Some(entry) = registered_entry(hd.r, key) {
+    } else if let Some(entry) = ordinal_entry(hd.r, ordinal) {
         flight_worker(hd.ports.recorder, mut stage)
         let ran = match entry {
             Checked(Transact(_, s, _, adapters)) => {
@@ -891,6 +927,7 @@ fn capture_queue_issue(db: store.Db, mut q: Request) -> Result[(), store.Error] 
 fn begin_ordered[G: send, H: shareable + inert + send](
     mut hd: Head[G, H],
     take incoming: Request,
+    ordinal: Option[u64],
     maximum: u64,
 ) -> Result[(), store.Error] waits {
     let mut q = take incoming
@@ -899,18 +936,21 @@ fn begin_ordered[G: send, H: shareable + inert + send](
         _ => None,
     }
     if option.is_none(preflight)
-        && option.is_some(registered_ordinal(hd.r, q.key))
-        && entry_recovery(hd.r, q.key) != Some(Recovered) {
+        && option.is_some(ordinal)
+        && ordinal_recovery(hd.r, ordinal) != Some(Recovered) {
         return retire_wrong_queue(mut hd, take q)
     }
-    let (owner, bound): (store.QueueOwner, u64) = match view q.origin {
-        Ordered(route) => (clone(route.owner), int.widen(route.writer.reply_max)),
+    let bound: u64 = match view q.origin {
+        Ordered(route) => int.widen(route.writer.reply_max),
         _ => fail("runner: ordered admission without a queue"),
     }
     if maximum + DONE_POSITION_BYTES > bound {
         return commitless(mut hd, take q, Refused(Overloaded))
     }
-    let admission = store.admit_queue(mut hd.db, owner, q.p, q.digest, q.key, maximum)?
+    let admission = match view q.origin {
+        Ordered(route) => store.admit_queue(mut hd.db, route.owner, q.p, q.digest, q.key, maximum)?,
+        _ => fail("runner: ordered admission without a queue"),
+    }
     match take admission {
         QueueRun(take complete) => {
             if host.mono_ns(store.claim_clock(hd.db)) >= q.deadline {
@@ -929,7 +969,7 @@ fn begin_ordered[G: send, H: shareable + inert + send](
                     _ => return commitless(mut hd, take q, Refused(take why)),
                 }
             }
-            execute(mut hd, take q, take complete)
+            execute_with_ordinal(mut hd, take q, take complete, ordinal)
         },
         QueueDuplicate(_, take exact) => {
             if list.len(exact) + DONE_POSITION_BYTES > bound {
@@ -992,22 +1032,30 @@ fn stage_queue_worker[G: send, H: shareable + inert + send](
     ticket: store.Ticket,
     version: u64,
 ) -> Result[(), store.Error] {
-    let owner = match view q.origin {
-        Ordered(recipient) => clone(recipient.owner),
-        _ => fail("runner: expected queue worker"),
+    let Request(
+        flight: flight,
+        stream: take stream,
+        p: p,
+        digest: digest,
+        deadline: deadline,
+        origin: Ordered(take first_raw),
+        ..,
+    ) = take q else {
+        fail("runner: expected queue worker")
     }
-    let stream = clone(q.stream)
-    let p = q.p
-    let digest = q.digest
-    let issue = store.queue_issue(hd.db, owner, p)?
-    store.record_wait_call(hd.db, version, ticket, q.flight.dispatched)
-    flight_complete(mut hd.ports.recorder, q.flight, q.deadline, true, false)
-    let Request(origin: Ordered(take recipient), ..) = take q else {
-        fail("runner: missing queue recipient")
+    let mut first = take first_raw
+    let issue = store.queue_issue(hd.db, first.owner, p)?
+    store.record_wait_call(hd.db, version, ticket, flight.dispatched)
+    flight_complete(mut hd.ports.recorder, flight, deadline, true, false)
+    if list.len(hd.waiting) == 0u64 {
+        first.decision = SelectedIssue(take issue)
+        list.push(mut hd.group, LocalReply(ordered_answer(take first, take value)))
+        hd.last = Some(ticket)
+        return Ok(())
     }
-    let mut first = box.unbox(take recipient)
+    let owner = clone(first.owner)
     first.decision = SelectedIssue(clone(issue))
-    let mut last = box.new(take first)
+    let mut last = take first
     let mut i = 0u64
     while i < list.len(hd.waiting) {
         let join = {
@@ -1032,12 +1080,12 @@ fn stage_queue_worker[G: send, H: shareable + inert + send](
             continue
         }
         let Waiting(req: take waiting, ..) = list.remove(mut hd.waiting, i)
-        let Request(origin: Ordered(take recipient), ..) = take waiting else {
+        let Request(origin: Ordered(take joined_raw), ..) = take waiting else {
             fail("runner: missing queue join")
         }
-        let mut joined = box.unbox(take recipient)
+        let mut joined = take joined_raw
         joined.decision = SelectedIssue(clone(issue))
-        let previous = replace(mut last, box.new(take joined))
+        let previous = replace(mut last, take joined)
         list.push(mut hd.group, LocalReply(ordered_answer(take previous, clone(value))))
     }
     list.push(mut hd.group, LocalReply(ordered_answer(take last, take value)))

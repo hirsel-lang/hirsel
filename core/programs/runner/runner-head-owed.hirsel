@@ -28,7 +28,7 @@ type Origin: send =
     Wire(Option[CreditPart])
     | Hooked(Box[(Option[CreditPart], SessionWork)])
     | Relayed(RelayRecipient)
-    | Ordered(Box[QueueRecipient])
+    | Ordered(QueueRecipient)
 
 // The head's record of a session's port, by owner number, from the session's first batch
 // until its lease ends.
@@ -327,8 +327,7 @@ fn queue_origin(
     take to: Sender[QueueStaged],
 ) -> Origin {
     let CreditParts(owner: take writer, head: take head, digest) = take parts
-    Ordered(box
-        .new(QueueRecipient(
+    Ordered(QueueRecipient(
         wake: None,
         refusal: None,
         owner: take owner,
@@ -340,13 +339,10 @@ fn queue_origin(
         head: take head,
         writer: take writer,
         to: take to,
-    )))
+    ))
 }
 
-fn ordered_answer(
-    take recipient: Box[QueueRecipient],
-    take outcome: DeliveryOutcome,
-) -> CallAnswer {
+fn ordered_answer(take recipient: QueueRecipient, take outcome: DeliveryOutcome) -> CallAnswer {
     let raw = match take outcome {
         EncodedOutcome(take value) => take value,
         Immediate(value) => result.unwrap(encode_runner_reply(value)),
@@ -354,7 +350,7 @@ fn ordered_answer(
     ordered_queue_bytes(take recipient, take raw)
 }
 
-fn ordered_queue_bytes(take recipient: Box[QueueRecipient], take raw: Bytes) -> CallAnswer {
+fn ordered_queue_bytes(take recipient: QueueRecipient, take raw: Bytes) -> CallAnswer {
     let QueueRecipient(
         wake: take wake,
         owner: take owner,
@@ -364,7 +360,7 @@ fn ordered_queue_bytes(take recipient: Box[QueueRecipient], take raw: Bytes) -> 
         writer: take writer,
         to: take to,
         ..,
-    ) = box.unbox(take recipient)
+    ) = take recipient
     let selected = match take decision {
         RetireSend => InvalidQueueSend,
         SettledThrough(c) => AlreadySettled(take owner, position, c),
@@ -558,20 +554,371 @@ type QueueIdentity: key + shareable + send {
     position: u64,
 }
 
-type LiveQueueSend: send {
+const QUEUE_RING_INITIAL: u64 = 16u64
+
+type OutstandingSend: send {
+    id: u64,
+    owner_tag: u64,
+    owner_epoch: u64,
+    local: bool,
+    position: u64,
+    verified: bool,
+}
+
+type PositionSlot: send {
+    position: u64,
+    local: bool,
     digest: store.RequestDigest,
     count: u64,
 }
 
-// One per connection. The writer retires identities here when it finishes their units.
+type OwnerRing: send {
+    tag: u64,
+    owner: store.QueueOwner,
+    slots: List[Option[PositionSlot]],
+    active: u64,
+}
+
+// One per connection. Dense power-of-two rings indexed by send sequence and queue position
+// replace per-call Map hashing. A ring index is never reused while its position is still
+// outstanding or after the queue owner has changed (L33).
 type QueueSendPort: send {
     epoch: u64,
-    outstanding: Map[u64, (QueueIdentity, bool)],
-    live: Map[QueueIdentity, LiveQueueSend],
+    next_owner_tag: u64,
+    outstanding_slots: List[Option[OutstandingSend]],
+    outstanding_count: u64,
+    owners: List[OwnerRing],
+}
+
+fn empty_outstanding_ring(cap: u64) -> List[Option[OutstandingSend]] {
+    let mut slots: List[Option[OutstandingSend]] = list.with_capacity(cap)
+    for _ in 0u64 .. cap {
+        list.push(mut slots, None)
+    }
+    take slots
+}
+
+fn empty_position_ring(cap: u64) -> List[Option[PositionSlot]] {
+    let mut slots: List[Option[PositionSlot]] = list.with_capacity(cap)
+    for _ in 0u64 .. cap {
+        list.push(mut slots, None)
+    }
+    take slots
+}
+
+fn position_home(position: u64, local: bool, mask: u64) -> u64 noalloc {
+    let bit = if local {
+        1u64
+    } else {
+        0u64
+    }
+    (((position & mask) << 1u64) | bit) & mask
+}
+
+fn outstanding_find(slots: List[Option[OutstandingSend]], id: u64) -> Option[u64] noalloc {
+    let cap = list.len(slots)
+    let mask = cap - 1u64
+    let mut idx = id & mask
+    for _ in 0u64 .. cap {
+        let Some(entry) = view slots[idx] else {
+            return None
+        }
+        if entry.id == id {
+            return Some(idx)
+        }
+        idx = (idx + 1u64) & mask
+    }
+    None
+}
+
+fn outstanding_put_raw(mut slots: List[Option[OutstandingSend]], take item: OutstandingSend) {
+    let cap = list.len(slots)
+    let mask = cap - 1u64
+    let mut idx = item.id & mask
+    for _ in 0u64 .. cap {
+        if option.is_none(slots[idx]) {
+            slots[idx] = Some(take item)
+            return
+        }
+        idx = (idx + 1u64) & mask
+    }
+    fail("runner: outstanding send ring full")
+}
+
+fn outstanding_insert(mut port: QueueSendPort, take item: OutstandingSend) {
+    let cap = list.len(port.outstanding_slots)
+    if (port.outstanding_count + 1u64) * 2u64 > cap {
+        let mut grown = empty_outstanding_ring(cap * 2u64)
+        let old = replace(mut port.outstanding_slots, list.new())
+        for take slot in take old {
+            if let Some(take existing) = take slot {
+                outstanding_put_raw(mut grown, take existing)
+            }
+        }
+        port.outstanding_slots = take grown
+    }
+    outstanding_put_raw(mut port.outstanding_slots, take item)
+    port.outstanding_count += 1u64
+}
+
+fn outstanding_remove(mut port: QueueSendPort, id: u64) -> Option[OutstandingSend] {
+    let found = outstanding_find(port.outstanding_slots, id)?
+    let removed = option.unwrap(replace(mut port.outstanding_slots[found], None))
+    port.outstanding_count -= 1u64
+    let cap = list.len(port.outstanding_slots)
+    let mask = cap - 1u64
+    let mut hole = found
+    let mut scan = (hole + 1u64) & mask
+    for _ in 0u64 .. cap {
+        let Some(entry) = view port.outstanding_slots[scan] else {
+            break
+        }
+        let home = entry.id & mask
+        let dist_hole = (hole + cap - home) & mask
+        let dist_scan = (scan + cap - home) & mask
+        if dist_hole < dist_scan {
+            let moved = replace(mut port.outstanding_slots[scan], None)
+            port.outstanding_slots[hole] = take moved
+            hole = scan
+        }
+        scan = (scan + 1u64) & mask
+    }
+    Some(take removed)
+}
+
+fn position_find(
+    slots: List[Option[PositionSlot]],
+    position: u64,
+    local: bool,
+) -> Option[u64] noalloc {
+    let cap = list.len(slots)
+    let mask = cap - 1u64
+    let mut idx = position_home(position, local, mask)
+    for _ in 0u64 .. cap {
+        let Some(entry) = view slots[idx] else {
+            return None
+        }
+        if entry.position == position && entry.local == local {
+            return Some(idx)
+        }
+        idx = (idx + 1u64) & mask
+    }
+    None
+}
+
+fn position_put_raw(mut slots: List[Option[PositionSlot]], take item: PositionSlot) {
+    let cap = list.len(slots)
+    let mask = cap - 1u64
+    let mut idx = position_home(item.position, item.local, mask)
+    for _ in 0u64 .. cap {
+        if option.is_none(slots[idx]) {
+            slots[idx] = Some(take item)
+            return
+        }
+        idx = (idx + 1u64) & mask
+    }
+    fail("runner: queue position ring full")
+}
+
+fn position_insert(mut ring: OwnerRing, position: u64, local: bool, digest: store.RequestDigest) {
+    if let Some(idx) = position_find(ring.slots, position, local) {
+        if let Some(mut held) = ring.slots[idx] {
+            held.count += 1u64
+        }
+        return
+    }
+    let cap = list.len(ring.slots)
+    if (ring.active + 1u64) * 2u64 > cap {
+        let mut grown = empty_position_ring(cap * 2u64)
+        let old = replace(mut ring.slots, list.new())
+        for take slot in take old {
+            if let Some(take existing) = take slot {
+                position_put_raw(mut grown, take existing)
+            }
+        }
+        ring.slots = take grown
+    }
+    position_put_raw(mut ring.slots, PositionSlot(position, local, digest, count: 1u64))
+    ring.active += 1u64
+}
+
+fn position_release(mut ring: OwnerRing, position: u64, local: bool) {
+    let found = option.unwrap(position_find(ring.slots, position, local))
+    let retired = match ring.slots[found] {
+        Some(mut held) => {
+            held.count -= 1u64
+            held.count == 0u64
+        },
+        None => fail("runner: missing live position slot"),
+    }
+    if !retired {
+        return
+    }
+    let _ = replace(mut ring.slots[found], None)
+    ring.active -= 1u64
+    let cap = list.len(ring.slots)
+    let mask = cap - 1u64
+    let mut hole = found
+    let mut scan = (hole + 1u64) & mask
+    for _ in 0u64 .. cap {
+        let Some(entry) = view ring.slots[scan] else {
+            break
+        }
+        let home = position_home(entry.position, entry.local, mask)
+        let dist_hole = (hole + cap - home) & mask
+        let dist_scan = (scan + cap - home) & mask
+        if dist_hole < dist_scan {
+            let moved = replace(mut ring.slots[scan], None)
+            ring.slots[hole] = take moved
+            hole = scan
+        }
+        scan = (scan + 1u64) & mask
+    }
+}
+
+fn owner_ring_conflict(
+    port: QueueSendPort,
+    authority: store.QueueOwner,
+    local: bool,
+    position: u64,
+    digest: store.RequestDigest,
+) -> bool {
+    for ring in port.owners {
+        if ring.owner == authority {
+            if let Some(idx) = position_find(ring.slots, position, local) {
+                if let Some(held) = view ring.slots[idx] {
+                    return held.digest != digest || local
+                }
+            }
+            return false
+        }
+    }
+    false
+}
+
+fn owner_ring_acquire(
+    mut port: QueueSendPort,
+    authority: store.QueueOwner,
+    local: bool,
+    position: u64,
+    digest: store.RequestDigest,
+) -> u64 {
+    for i in 0u64 .. list.len(port.owners) {
+        if port.owners[i].owner == authority {
+            position_insert(mut port.owners[i], position, local, digest)
+            return port.owners[i].tag
+        }
+    }
+    let mut i = 0u64
+    while i < list.len(port.owners) {
+        if port.owners[i].active == 0u64 {
+            let _ = list.remove(mut port.owners, i)
+        } else {
+            i += 1u64
+        }
+    }
+    let tag = port.next_owner_tag
+    port.next_owner_tag += 1u64
+    let mut ring = OwnerRing(
+        tag,
+        owner: clone(authority),
+        slots: empty_position_ring(QUEUE_RING_INITIAL),
+        active: 0u64,
+    )
+    position_insert(mut ring, position, local, digest)
+    list.push(mut port.owners, take ring)
+    tag
+}
+
+fn owner_ring_release(mut port: QueueSendPort, owner_tag: u64, local: bool, position: u64) {
+    let mut found: Option[u64] = None
+    for i in 0u64 .. list.len(port.owners) {
+        if port.owners[i].tag == owner_tag {
+            found = Some(i)
+            break
+        }
+    }
+    let idx = option.unwrap(found)
+    position_release(mut port.owners[idx], position, local)
+    if port.owners[idx].active == 0u64 && list.len(port.owners) > 1u64 {
+        let _ = list.remove(mut port.owners, idx)
+    }
 }
 
 fn queue_send_port(epoch: u64) -> QueueSendPort {
-    QueueSendPort(epoch, outstanding: map.new(), live: map.new())
+    QueueSendPort(
+        epoch,
+        next_owner_tag: 1u64,
+        outstanding_slots: empty_outstanding_ring(QUEUE_RING_INITIAL),
+        outstanding_count: 0u64,
+        owners: list.new(),
+    )
+}
+
+fn queue_port_len(port: QueueSendPort) -> u64 noalloc {
+    port.outstanding_count
+}
+
+fn queue_port_contains(port: QueueSendPort, id: u64) -> bool noalloc {
+    option.is_some(outstanding_find(port.outstanding_slots, id))
+}
+
+fn queue_port_get(port: QueueSendPort, id: u64) -> Option[(u64, u64)] noalloc {
+    let idx = outstanding_find(port.outstanding_slots, id)?
+    let Some(entry) = view port.outstanding_slots[idx] else {
+        return None
+    }
+    Some((entry.owner_epoch, entry.position))
+}
+
+fn queue_port_register_unverified(
+    mut port: QueueSendPort,
+    epoch: u64,
+    id: u64,
+    identity: QueueIdentity,
+) -> Result[(), u16] {
+    if port.epoch != epoch || queue_port_contains(port, id) {
+        return Error(1008u16)
+    }
+    outstanding_insert(
+        mut port,
+        OutstandingSend(
+            id,
+            owner_tag: 0u64,
+            owner_epoch: store.queue_owner_epoch(identity.owner),
+            local: identity.local,
+            position: identity.position,
+            verified: false,
+        ),
+    )
+    Ok(())
+}
+
+fn queue_port_register_verified(
+    mut port: QueueSendPort,
+    id: u64,
+    authority: store.QueueOwner,
+    local: bool,
+    position: u64,
+    digest: store.RequestDigest,
+) -> Result[(), u16] {
+    if queue_port_contains(port, id)
+        || owner_ring_conflict(port, authority, local, position, digest) {
+        return Error(1008u16)
+    }
+    let owner_tag = owner_ring_acquire(mut port, authority, local, position, digest)
+    outstanding_insert(
+        mut port,
+        OutstandingSend(
+            id,
+            owner_tag,
+            owner_epoch: store.queue_owner_epoch(authority),
+            local,
+            position,
+            verified: true,
+        ),
+    )
+    Ok(())
 }
 
 type QueueOperation: send = QueueCall(Send) | QueueLocal(u64, LocalSend)
@@ -591,21 +938,16 @@ fn queue_send(
             item,
         ) => (id, true, store.request_digest(item.key, item.arg), item.reply_max),
     }
-    let identity = QueueIdentity(owner: clone(authority), local, position)
     let id = parts.owner.sequence
     if parts.owner.epoch != port.epoch
         || parts.digest != Some(digest)
-        || map.contains(port.outstanding, id) {
+        || queue_port_contains(port, id) {
         return Error(1008u16)
     }
     if int.widen(parts.owner.reply_max) < maximum {
         return Error(1013u16)
     }
-    let conflict = match map.get(port.live, identity) {
-        Some(held) => held.digest != digest || local,
-        None => false,
-    }
-    if conflict {
+    if owner_ring_conflict(port, authority, local, position, digest) {
         return Error(1008u16)
     }
     let seed = owner_seed(lease) ?=> |_| 1013u16
@@ -629,16 +971,18 @@ fn queue_send(
             at,
         ),
     }
-    if option.is_none(map.update(
-        mut port.live,
-        identity,
-        scoped fn(mut live: LiveQueueSend) {
-            live.count += 1u64
-        },
-    )) {
-        map.insert(mut port.live, clone(identity), LiveQueueSend(digest, count: 1u64))
-    }
-    map.insert(mut port.outstanding, id, (take identity, true))
+    let owner_tag = owner_ring_acquire(mut port, authority, local, position, digest)
+    outstanding_insert(
+        mut port,
+        OutstandingSend(
+            id,
+            owner_tag,
+            owner_epoch: store.queue_owner_epoch(authority),
+            local,
+            position,
+            verified: true,
+        ),
+    )
     Ok((take item, take reply))
 }
 
@@ -648,22 +992,17 @@ fn queue_writer_sent(mut port: QueueSendPort, take unit: QueueWriting) {
         QueueRevoked(send_id, credit) => (credit.epoch, send_id),
     }
     assert(port.epoch == connection)
-    let (take identity, verified) = option.unwrap(map.remove(mut port.outstanding, id))
+    let OutstandingSend(
+        owner_tag,
+        local,
+        position,
+        verified,
+        ..,
+    ) = option.unwrap(outstanding_remove(mut port, id))
     if !verified {
         return
     }
-    let retired = option
-        .unwrap(map.update(
-        mut port.live,
-        identity,
-        scoped fn(mut live: LiveQueueSend) -> bool {
-            live.count -= 1u64
-            live.count == 0u64
-        },
-    ))
-    if retired {
-        let _ = map.remove(mut port.live, identity)
-    }
+    owner_ring_release(mut port, owner_tag, local, position)
 }
 
 type CursorReceipt: send = CursorAnswer(Sender[bool]) | CursorGuard(Latest[bool], WirePort)

@@ -1427,3 +1427,155 @@ fn test_upkeep_scrub_catches_device_rot(
     }
     Ok(())
 }
+
+// W1-8 bug law: hoisted per-turn upkeep MUST NOT be skipped on a turn that needs it.
+// (1) Draining a single multi-item RunRequests batch with project_commits=8 still interleaves
+//     the projector at the exact commit threshold before the next item runs.
+// (2) With a dev DeskTimeline enabled, draining a single multi-item batch records every commit.
+// (3) Running a Head with no telemetry sink attached (`place_telemetry(None, ...)`) serves
+//     and commits identically without error.
+@test
+fn head_hoisted_upkeep_runs_on_batch_turns(random: Random) -> Result[(), store.Error] waits {
+    let commits = 8u64
+    let mut policy = operator.upkeep_defaults()
+    policy.project_commits = commits
+    let (time, take _clock_handle) = provide.clock(0, 100)
+    let mut db = result
+        .unwrap(store.memory(
+        time,
+        random,
+        store.writer_opening(Memory, 1073741824u64, store.default_settings()),
+    ))
+    let mut d = store.declare(db, Migrate)?
+    let decl = store.projection(mut d, "batch_under_load")?
+    let rows_def = store.declare_table_with(mut d, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    let rows = store.finish(mut d, take rows_def)?
+    let image_key: std.codec.Key[(u32, u64)] = std.codec.key_of()
+    let image_value: std.codec.Codec[Option[u64]] = std.codec.of()
+    let images_def = store.declare_table_with(mut d, "images", image_key, image_value)?
+    let images = store.finish(mut d, take images_def)?
+    let folds: store.Fold[
+        store.Table[(u32, u64), Option[u64]],
+        u64,
+        u64,
+        store.Error,
+    ] = store.Fold(
+        env: take images,
+        apply: code.describe(upkeep_law_apply),
+        merge: code.describe(upkeep_law_merge),
+        drop: code.describe(upkeep_law_drop),
+    )
+    store.projector(
+        mut d,
+        decl,
+        rows,
+        Local,
+        folds,
+        store.Cadence(tail: 1, ratio: 0, generations: 18446744073709551615u64),
+        16777216,
+    )?
+    let _ = store.seal(mut db, take d)?
+    let source = store.binding(rows, store.main_branch(db))
+    let definition = code.describe(upkeep_law_write)
+    let result_codec: std.codec.Codec[Result[(), u64]] = std.codec.of()
+    let entry = result.unwrap(transact_key(definition, Recovered, std.codec.of_u64(), result_codec))
+    let mut entries: Registry[(), store.Table[u64, u64]] = registry()
+    result.unwrap(transact_recovered(mut entries, definition, 131072, 65536))
+    let second_turn = 2 * commits
+    let last_write = 4 * commits
+    let (to_head, from_head): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(4)
+    let (reply_to, _replies): (Sender[WireEvent], Receiver[WireEvent]) = channel.new(1)
+    let mut batch: Option[Requests] = None
+    for key in 0u64 .. last_write + 1 {
+        let author = store.Caller(issuer: 1u8, subject: list.new())
+        let mut arg: Bytes = list.new()
+        std.codec.put_u64(mut arg, key)
+        let one = head_request(
+            take author,
+            store.StreamId(t: 100, n: key + 1),
+            0,
+            clone(entry),
+            take arg,
+            wire_port(channel.sender(reply_to)),
+        )
+        match batch {
+            Some(mut merged) => {
+                merge_requests(mut merged, take one)
+            },
+            None => {
+                batch = Some(take one)
+            },
+        }
+    }
+    result.unwrap(channel.send(to_head, RunRequests(option.unwrap(take batch))))
+    let _ = take to_head
+    let (out, published): (PublisherPost, PublisherInbox) = publisher_channel(128, RowsOnly)
+    let mut head = Head(
+        publisher_funded: store.reader_pins_active(db),
+        db: take db,
+        publish_images: true,
+        anonymous: anonymous_streams(),
+        r: take entries,
+        h: arc.new(store.copy_env(rows)),
+        out: take out,
+        busy: map.new(),
+        waiting: list.new(),
+        group: list.new(),
+        last: None,
+        held: list.new(),
+        wakes: false,
+        minted: 0u64,
+        ports: head_ports(),
+        cut: false,
+        trigger_drive: None,
+        parked: list.new(),
+        recovery: None,
+        session: None,
+        desk: no_desk(),
+        upkeep: upkeep(take policy),
+        tel: place_telemetry(None, random, 0),
+    )
+    let mut no_triggers: Option[triggers.Tables] = None
+    let mut failed_cleanup: Option[(SessionId, CloseCause)] = None
+    let _ = serve_head(
+        mut head,
+        take from_head,
+        place_order(),
+        None,
+        mut no_triggers,
+        mut failed_cleanup,
+    )?
+    let Head(db: take kept, ..) = take head
+    let r = store.reader(kept)?
+    let mut rebound = false
+    let mut published_image = false
+    while let Ok(Command(take message)) = channel.try_receive(plain_messages(published)) {
+        if let Released(Release(snapshot: Some(take at), ..)) = take message {
+            let Seen(
+                store.Seen(value: take read, ..),
+            ) = store.look(r, at, None, store.copy_env(decl), store.projection_row)? else {
+                fail("batch projector release could not be read")
+            }
+            let row = (take read)?
+            if row.binding == Some(source) && !rebound {
+                if store.get(r, at, rows, commits - 1)? != Some(commits)
+                    || store.get(r, at, rows, commits)? != None {
+                    fail("hoisted upkeep skipped projector bind at the configured commit threshold")
+                }
+                rebound = true
+            }
+            if !published_image && row.image != None {
+                if list.len(row.generations) != 1
+                    || row.generations[0].rows != second_turn
+                    || store.get(r, at, rows, last_write)? != None {
+                    fail("hoisted upkeep skipped projector publish before later batch calls")
+                }
+                published_image = true
+            }
+        }
+    }
+    if !rebound || !published_image {
+        fail("hoisted upkeep did not run projector interleaving during a multi-item batch")
+    }
+    store.close(take kept)
+}

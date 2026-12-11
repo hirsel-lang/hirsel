@@ -967,9 +967,7 @@ fn queue_writer_burst(
             owner: take writer,
             ..,
         ) = credit_parts(release, epoch, pos, 40u64, int.narrow(reply_max), Some(digest))
-        let identity = QueueIdentity(owner: clone(owner), local: false, position: pos)
-        map.insert(mut wire.port.outstanding, pos, (clone(identity), true))
-        map.insert(mut wire.port.live, take identity, LiveQueueSend(digest, count: 1u64))
+        result.unwrap(queue_port_register_verified(mut wire.port, pos, owner, false, pos, digest))
         map.insert(mut wire.handles, pos, 11u64)
         deque.push_back(
             mut wire.staged,
@@ -1215,6 +1213,392 @@ fn ordered_cursor_and_calls_wait_for_full_head(
     assert(!result.unwrap(store.queue_cursor(mut rig.head.db, owner, Some(2u64))))
     assert(result.unwrap(store.queue_cursor(mut rig.head.db, owner, Some(3u64))))
     ordered_law_finish(mut rig, take publishing)
+    w3c_close(take rig)
+    Ok(())
+}
+
+// W1-8 bug law: zero 1013 closes when client outruns server across multiple full-Head waves
+// exceeding the initial dense ring capacity (16) while interleaving QueueCursor backpressure.
+@test
+fn ordered_outrun_server_zero_1013_closes(
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    sink: Telemetry,
+) -> Result[(), String] waits {
+    let mut rig = w3c_rig(tasks, clock, random, sink)
+    let stream = w3c_stream(rig, 0u32)
+    let owner = ordered_law_claim(mut rig, stream, 1u64)
+    wire_install_queue(
+        mut rig.work,
+        stream,
+        1u64,
+        latest.new(arc.new(true)),
+        QueueReady(clone(owner), None, None),
+    )
+    let _ = replace(mut rig.work.state.retained.queue_ready, None)
+    let publishing = ordered_law_publisher(mut rig, tasks)
+    let (release, _returned): (Sender[CreditRelease], Receiver[CreditRelease]) = channel.new(64u64)
+    let mut next_p = 0u64
+    let mut settled_through: Option[u64] = None
+    for wave in 0u64 .. 6u64 {
+        {
+            let LifecycleHead(head) = view rig.owner.head else {
+                return Error("missing Head inbox")
+            }
+            for _ in 0u64 .. 5u64 {
+                result.unwrap(channel.try_send(head, HeadWake))
+            }
+        }
+        let wave_start = next_p
+        let mut cursors: List[SettledCursor] = list.new()
+        if let Some(prev) = settled_through {
+            list.push(mut cursors, SettledCursor(handle: 1u64, epoch: 1u64, through: prev))
+        }
+        for i in 0u64 .. 4u64 {
+            let carried = if i == 0u64 {
+                replace(mut cursors, list.new())
+            } else {
+                list.new()
+            }
+            cursor_backpressure_call(mut rig, release, next_p, take carried)?
+            next_p += 1u64
+        }
+        if let PostHeld = wire_post(mut rig.work, wire_me(rig.owner)) {} else {
+            return Error("full Head inbox did not hold outrunning wave \(wave)")
+        }
+        cursor_backpressure_drain(mut rig)
+        if let PostTaken = wire_post(mut rig.work, wire_me(rig.owner)) {} else {
+            return Error("held wave \(wave) did not post after Head drained")
+        }
+        cursor_backpressure_drain(mut rig)
+        for _ in 0u64 .. 4u64 {
+            let _ = result.unwrap(channel.receive(rig.inbox))
+        }
+        let _ = wire_step(mut rig.owner, mut rig.work, WPoll(true))
+            ?=> |code| "wave \(wave) authorization closed with \(code)"
+        cursor_backpressure_drain(mut rig)
+        let Some(
+            Batch(_, _, _, _, _, _, replies),
+        ) = wire_step(mut rig.owner, mut rig.work, WPoll(true))
+            ?=> |code| "wave \(wave) reply drain closed with \(code)" else {
+            return Error("wave \(wave) replies did not reach the writer")
+        }
+        assert(list.len(replies) == 4u64)
+        for i in 0u64 .. 4u64 {
+            let reply = view replies[i]
+            assert(reply.send_id == wave_start + i && reply.position == wave_start + i)
+            if let Decided(Returned(_)) = reply.result {} else {
+                return Error("wave \(wave) call \(i) did not complete")
+            }
+        }
+        wire_sent(mut rig.owner, mut rig.work)
+        while let Ok(_) = channel.try_receive(rig.inbox) {}
+        settled_through = Some(next_p - 1u64)
+    }
+    cursor_backpressure_window(mut rig, option.unwrap(settled_through))?
+    if let PostTaken = wire_post(mut rig.work, wire_me(rig.owner)) {} else {
+        return Error("final Window cursor did not post")
+    }
+    cursor_backpressure_drain(mut rig)
+    assert(option.is_none(result.unwrap(wire_step(mut rig.owner, mut rig.work, WPoll(true)))))
+    if let Some(wire) = view rig.work.state.retained.ordered {
+        assert(queue_port_len(wire.port) == 0u64)
+    } else {
+        return Error("missing ordered wire state")
+    }
+    ordered_law_finish(mut rig, take publishing)
+    w3c_close(take rig)
+    Ok(())
+}
+
+// W1-8 L33 bug law: QueueSendPort's dense ring MUST NEVER reuse a ring index while its
+// position is still outstanding (including modulo wrap-around collisions) or after the
+// queue owner has changed (owner epoch rotation).
+@test
+fn ordered_dense_ring_l33_outstanding_and_owner_change(
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    trace_sink: Telemetry,
+) -> Result[(), String] waits {
+    let mut rig = w3c_rig(tasks, clock, random, trace_sink)
+    let lease = result.unwrap(head_lease(copy_wire_head(rig.owner.head)))
+    let mut seed = result.unwrap(owner_seed(lease))
+    let claim = owner_number(mut rig.head, lease.identity, mut seed)
+    let stream = w3c_stream(rig, 0u32)
+    let name = store.StreamKey(caller: group_caller(rig), id: stream)
+    let binding = store.queue_binding([1u8; 16], [2u8; 16])
+    let QueueReady(
+        owner_e1,
+        _,
+        _,
+    ) = result
+        .unwrap(store.resume_queue(
+        mut rig.head.db,
+        name,
+        binding,
+        1u64,
+        claim,
+        None,
+        None,
+        true,
+    )) else {
+        return Error("epoch 1 genesis failed")
+    }
+    let QueueReady(
+        owner_e2,
+        _,
+        _,
+    ) = result
+        .unwrap(store.resume_queue(
+        mut rig.head.db,
+        name,
+        binding,
+        2u64,
+        claim,
+        None,
+        None,
+        false,
+    )) else {
+        return Error("epoch 2 rotation failed")
+    }
+    let (release, _returned): (Sender[CreditRelease], Receiver[CreditRelease]) = channel.new(64u64)
+    let mut port = queue_send_port(7u64)
+
+    // Subcase A: wrap-around collision in both position ring (p=0, p=8, p=16 share home 0
+    // on initial capacity 16) and outstanding ring (id=0 and id=16 share home 0).
+    let _ = result
+        .unwrap(ordered_law_prepare(
+        rig,
+        lease,
+        mut port,
+        owner_e1,
+        0u32,
+        0u64,
+        10u32,
+        0u64,
+        release,
+    ))
+    let _ = result
+        .unwrap(ordered_law_prepare(
+        rig,
+        lease,
+        mut port,
+        owner_e1,
+        0u32,
+        8u64,
+        20u32,
+        1u64,
+        release,
+    ))
+    let _ = result
+        .unwrap(ordered_law_prepare(
+        rig,
+        lease,
+        mut port,
+        owner_e1,
+        0u32,
+        16u64,
+        30u32,
+        16u64,
+        release,
+    ))
+    assert(queue_port_len(port) == 3u64)
+    assert(queue_port_get(port, 0u64) == Some((1u64, 0u64)))
+    assert(queue_port_get(port, 1u64) == Some((1u64, 8u64)))
+    assert(queue_port_get(port, 16u64) == Some((1u64, 16u64)))
+
+    // Duplicate send_id must be rejected even across ring wrap-around.
+    if let Error(
+        1008u16,
+    ) = ordered_law_prepare(
+        rig,
+        lease,
+        mut port,
+        owner_e1,
+        0u32,
+        2u64,
+        11u32,
+        16u64,
+        release,
+    ) {} else {
+        return Error("duplicate wrapped send_id accepted")
+    }
+    // Conflicting digest for still-outstanding p=0 MUST be rejected (slot 0 was NOT overwritten by p=8).
+    if let Error(
+        1008u16,
+    ) = ordered_law_prepare(
+        rig,
+        lease,
+        mut port,
+        owner_e1,
+        0u32,
+        0u64,
+        99u32,
+        2u64,
+        release,
+    ) {} else {
+        return Error("conflicting digest for wrapped outstanding p=0 accepted")
+    }
+    // Conflicting digest for still-outstanding p=8 MUST also be rejected.
+    if let Error(
+        1008u16,
+    ) = ordered_law_prepare(
+        rig,
+        lease,
+        mut port,
+        owner_e1,
+        0u32,
+        8u64,
+        99u32,
+        3u64,
+        release,
+    ) {} else {
+        return Error("conflicting digest for colliding outstanding p=8 accepted")
+    }
+    // Matching retry for p=0 increments refcount without disturbing p=8 or p=16.
+    let _ = result
+        .unwrap(ordered_law_prepare(
+        rig,
+        lease,
+        mut port,
+        owner_e1,
+        0u32,
+        0u64,
+        10u32,
+        4u64,
+        release,
+    ))
+    assert(queue_port_len(port) == 4u64)
+
+    // Retire id=0 (one of two sends at p=0): p=0 is STILL live (count=1) and must still reject conflict!
+    let CreditParts(owner: take c0, ..) = credit_parts(release, 7u64, 0u64, 40u64, 128u64, None)
+    queue_writer_sent(mut port, QueueRevoked(0u64, take c0))
+    if let Error(
+        1008u16,
+    ) = ordered_law_prepare(
+        rig,
+        lease,
+        mut port,
+        owner_e1,
+        0u32,
+        0u64,
+        99u32,
+        5u64,
+        release,
+    ) {} else {
+        return Error("partially retired p=0 lost its conflict guard")
+    }
+    // Retire id=4 (second send at p=0): backward-shift delete MUST keep p=8 and id=16 intact!
+    let CreditParts(owner: take c4, ..) = credit_parts(release, 7u64, 4u64, 40u64, 128u64, None)
+    queue_writer_sent(mut port, QueueRevoked(4u64, take c4))
+    assert(queue_port_get(port, 16u64) == Some((1u64, 16u64)))
+    if let Error(
+        1008u16,
+    ) = ordered_law_prepare(
+        rig,
+        lease,
+        mut port,
+        owner_e1,
+        0u32,
+        8u64,
+        99u32,
+        6u64,
+        release,
+    ) {} else {
+        return Error("backward-shift delete lost colliding outstanding p=8")
+    }
+    let CreditParts(owner: take c1, ..) = credit_parts(release, 7u64, 1u64, 40u64, 128u64, None)
+    queue_writer_sent(mut port, QueueRevoked(1u64, take c1))
+    let CreditParts(owner: take c16, ..) = credit_parts(release, 7u64, 16u64, 40u64, 128u64, None)
+    queue_writer_sent(mut port, QueueRevoked(16u64, take c16))
+    assert(queue_port_len(port) == 0u64)
+
+    // Subcase B: L33 owner change while p=0 is still outstanding under owner_e1.
+    // owner_e2 at the SAME position p=0 with a DIFFERENT digest must NOT reuse or clobber
+    // owner_e1's ring slot, and both owners keep independent conflict protection.
+    let _ = result
+        .unwrap(ordered_law_prepare(
+        rig,
+        lease,
+        mut port,
+        owner_e1,
+        0u32,
+        0u64,
+        11u32,
+        20u64,
+        release,
+    ))
+    let _ = result
+        .unwrap(ordered_law_prepare(
+        rig,
+        lease,
+        mut port,
+        owner_e2,
+        0u32,
+        0u64,
+        22u32,
+        21u64,
+        release,
+    ))
+    assert(queue_port_len(port) == 2u64)
+    assert(queue_port_get(port, 20u64) == Some((1u64, 0u64)))
+    assert(queue_port_get(port, 21u64) == Some((2u64, 0u64)))
+    if let Error(
+        1008u16,
+    ) = ordered_law_prepare(
+        rig,
+        lease,
+        mut port,
+        owner_e1,
+        0u32,
+        0u64,
+        22u32,
+        22u64,
+        release,
+    ) {} else {
+        return Error("owner_e2 clobbered owner_e1 conflict guard at p=0")
+    }
+    if let Error(
+        1008u16,
+    ) = ordered_law_prepare(
+        rig,
+        lease,
+        mut port,
+        owner_e2,
+        0u32,
+        0u64,
+        11u32,
+        23u64,
+        release,
+    ) {} else {
+        return Error("owner_e2 lost its own conflict guard at p=0")
+    }
+    // Retiring owner_e1 must NOT disturb owner_e2's slot.
+    let CreditParts(owner: take c20, ..) = credit_parts(release, 7u64, 20u64, 40u64, 128u64, None)
+    queue_writer_sent(mut port, QueueRevoked(20u64, take c20))
+    assert(queue_port_get(port, 21u64) == Some((2u64, 0u64)))
+    if let Error(
+        1008u16,
+    ) = ordered_law_prepare(
+        rig,
+        lease,
+        mut port,
+        owner_e2,
+        0u32,
+        0u64,
+        11u32,
+        24u64,
+        release,
+    ) {} else {
+        return Error("retiring owner_e1 cleared owner_e2 conflict guard")
+    }
+    let CreditParts(owner: take c21, ..) = credit_parts(release, 7u64, 21u64, 40u64, 128u64, None)
+    queue_writer_sent(mut port, QueueRevoked(21u64, take c21))
+    assert(queue_port_len(port) == 0u64)
+
+    let _ = take lease
     w3c_close(take rig)
     Ok(())
 }

@@ -93,6 +93,10 @@ type HeadLoop {
     clock_due: bool,
     // The handle of the generation the head serves.
     serving: u64,
+    // Whether per-turn upkeep checks are owed before the next request turn.
+    upkeep_due: bool,
+    // Remaining requests before the next R4 `project_commits` projector check.
+    project_left: u64,
 }
 
 pub opaque type ReaderHoldAdmission: send {
@@ -159,6 +163,8 @@ fn serve_generations[G: send, H: shareable + inert + send, A: send](
             Some(from) => from.serving,
             None => 0u64,
         },
+        upkeep_due: true,
+        project_left: 0u64,
     )
     head.r.activation = state.serving
     state.clocked = store.manage_journal_groups(mut head.db) && head.wakes
@@ -221,20 +227,30 @@ fn head_until_wait[G: send, H: shareable + inert + send, A: send](
     mut staged: Option[Box[StagedGeneration[G, H]]],
     mailbox_to: Option[(Clock, Sender[HostOut])],
 ) -> Result[HeadWait, store.Error] waits {
+    state.upkeep_due = true
     loop {
-        let held_flights = replace(mut head.ports.hub_flights, list.new())
-        for take mark in take held_flights {
-            if let Error(Empty) = channel.try_receive(mark) {
-                list.push(mut head.ports.hub_flights, take mark)
+        let upkeep_ran = state.upkeep_due
+        if upkeep_ran {
+            if list.len(head.ports.hub_flights) != 0u64 {
+                let held_flights = replace(mut head.ports.hub_flights, list.new())
+                for take mark in take held_flights {
+                    if let Error(Empty) = channel.try_receive(mark) {
+                        list.push(mut head.ports.hub_flights, take mark)
+                    }
+                }
             }
+            check_store_health(head.db)?
+            report_mailbox_depth(inbox, mailbox_to, mut state)
+            // An ended desk pin is dropped before this turn's writes (§14.13).
+            if head.desk.pins_active {
+                store.desk_pins_sweep(mut head.desk.pins, head.db)
+            }
+            // A dev session records each new commit into its bounded timeline; production is O(1) no-op.
+            if head.desk.timeline_active {
+                store.desk_timeline_record(mut head.desk.timeline, head.db)
+            }
+            report_attention(head.db, head.upkeep, drain, mut state.reported)
         }
-        check_store_health(head.db)?
-        report_mailbox_depth(inbox, mailbox_to, mut state)
-        // An ended desk pin is dropped before this turn's writes (§14.13).
-        store.desk_pins_sweep(mut head.desk.pins, head.db)
-        // A dev session records each new commit into its bounded timeline; production is O(1) no-op.
-        store.desk_timeline_record(mut head.desk.timeline, head.db)
-        report_attention(head.db, head.upkeep, drain, mut state.reported)
         if head.cut {
             return Ok(HeadDone(false))
         }
@@ -244,76 +260,95 @@ fn head_until_wait[G: send, H: shareable + inert + send, A: send](
             let open = option.is_some(head.last)
             if seal_open(mut head)? {
                 state.closed_group = state.closed_group || open
-            } else {
-                state.flight = true
             }
+            state.flight = true
         }
-        // The Place's orders (RUNNER-SPEC invariant A), read every turn.
-        let ordered = latest.read(orders)
-        if ordered.finish {
-            gate(mut head)?;
-            return Ok(HeadDone(false))
-        }
-        if ordered.closed && !state.closed {
-            state.closed = true
-            close_head_admission(mut head)?
-        }
-        if let Some(control) = drain {
-            if let Some(_) = drain_window(latest.read(control.window)) {
-                end_write_pause(mut head.db, mut state.pause, control, AttemptBusy)
-                // A drain cuts running attempts. Their current rows stay until
-                // the next open, which starts a higher attempt.
-                if let Some(take scheduled) = replace(mut head.trigger_drive, None) {
-                    tables = Some(stop_triggers(take scheduled))
-                }
-            } else if let Some(ms) = control.idle {
-                let eligible = option.is_none(state.pause)
-                    && option.is_none(head_awake(head, state.hold, ms)?)
-                if eligible != state.idle {
-                    state.idle = eligible
-                    let _ = channel.send(control.events, HeadIdle(state.idle))
-                }
+        let mut trigger_progress = false
+        if upkeep_ran {
+            // The Place's orders (RUNNER-SPEC invariant A), read every turn.
+            let ordered = latest.read(orders)
+            if ordered.finish {
+                gate(mut head)?;
+                return Ok(HeadDone(false))
             }
-            if option.is_some(state.pause)
-                && pause_expires(state.pause, host.mono_ns(control.clock)) {
-                end_write_pause(mut head.db, mut state.pause, control, Expired)
-                refresh_waiting(mut head, true)
-                state.resuming = true
-            }
-            if !state.closed && closing_at(control.window, control.clock) {
+            if ordered.closed && !state.closed {
                 state.closed = true
                 close_head_admission(mut head)?
             }
-            if state.closed
-                && !state.settled
-                && state.live_sessions == 0u64
-                && list.len(head.group) == 0u64
-                && list.len(head.held) == 0u64 {
-                let _ = channel.send(control.events, Settled)
-                state.settled = true
+            let mut drain_active = false
+            if let Some(control) = drain {
+                if let Some(_) = drain_window(latest.read(control.window)) {
+                    drain_active = true
+                    end_write_pause(mut head.db, mut state.pause, control, AttemptBusy)
+                    // A drain cuts running attempts. Their current rows stay until
+                    // the next open, which starts a higher attempt.
+                    if let Some(take scheduled) = replace(mut head.trigger_drive, None) {
+                        tables = Some(stop_triggers(take scheduled))
+                    }
+                } else if let Some(ms) = control.idle {
+                    let eligible = option.is_none(state.pause)
+                        && option.is_none(head_awake(head, state.hold, ms)?)
+                    if eligible != state.idle {
+                        state.idle = eligible
+                        let _ = channel.send(control.events, HeadIdle(state.idle))
+                    }
+                }
+                if option.is_some(state.pause)
+                    && pause_expires(state.pause, host.mono_ns(control.clock)) {
+                    end_write_pause(mut head.db, mut state.pause, control, Expired)
+                    refresh_waiting(mut head, true)
+                    state.resuming = true
+                }
+                if !state.closed && closing_at(control.window, control.clock) {
+                    state.closed = true
+                    close_head_admission(mut head)?
+                }
+                if state.closed
+                    && !state.settled
+                    && state.live_sessions == 0u64
+                    && list.len(head.group) == 0u64
+                    && list.len(head.held) == 0u64 {
+                    let _ = channel.send(control.events, Settled)
+                    state.settled = true
+                }
             }
-        }
-        let mut trigger_progress = false
-        if option.is_none(state.pause) && !state.closed {
-            if !state.ended && interleave_projector(mut head)? {
-                continue
-            }
-            if state.resuming {
-                if next_waiting(mut head, drain)? {
+            if option.is_none(state.pause) && !state.closed {
+                if !state.ended && interleave_projector(mut head)? {
                     continue
                 }
-                state.resuming = list.len(head.waiting) != 0u64
+                if state.resuming {
+                    if next_waiting(mut head, drain)? {
+                        continue
+                    }
+                    state.resuming = list.len(head.waiting) != 0u64
+                }
+                // One due trigger per turn, then give queued requests a dispatch opportunity.
+                trigger_progress = advance_triggers(mut head)?
+                if head.cut {
+                    return Ok(HeadDone(false))
+                }
+                if state.clock_due {
+                    state.clock_due = false
+                    clock_tick(mut head)?
+                    continue
+                }
             }
-            // One due trigger per turn, then give queued requests a dispatch opportunity.
-            trigger_progress = advance_triggers(mut head)?
-            if head.cut {
-                return Ok(HeadDone(false))
-            }
-            if state.clock_due {
-                state.clock_due = false
-                clock_tick(mut head)?
-                continue
-            }
+            let version = store.main_commit_version(head.db)
+            let since = int.saturating_sub(version, head.upkeep.project_checked)
+            state.project_left = int.saturating_sub(head.upkeep.policy.project_commits, since)
+            state
+                .upkeep_due = state.closed
+                || option.is_some(state.pause)
+                || state.resuming
+                || state.clock_due
+                || state.idle
+                || drain_active
+                || option.is_some(head.trigger_drive)
+                || head.desk.pins_active
+                || head.desk.timeline_active
+                || list.len(head.ports.hub_flights) != 0u64
+                || state.project_left == 0u64
+                || trigger_progress
         }
         // A round takes one request from the oldest batch or one inbox message, in turn.
         // Batches are taken whole and in arrival order, so a session's requests keep its order.
@@ -359,13 +394,24 @@ fn head_until_wait[G: send, H: shareable + inert + send, A: send](
                 state.closed,
                 option.is_some(state.pause) || state.resuming,
             )?
-            if list.len(batch.items) != 0u64 {
+            state.project_left = int.saturating_sub(state.project_left, 1u64)
+            let batch_done = list.len(batch.items) == 0u64
+            if !batch_done {
                 deque.push_front(mut state.waiting, take batch)
+            }
+            if batch_done || state.project_left == 0u64 || option.is_some(state.pause) {
+                state.upkeep_due = true
             }
             if option.is_none(state.pause) {
                 continue
             }
             state.held_write = state.held_write || list.len(head.waiting) != 0u64
+        }
+        match view next {
+            Some(RunRequests(_)) | None => (),
+            Some(_) => {
+                state.upkeep_due = true
+            },
         }
         match take next {
             Some(CloseSession(take request)) => {
@@ -600,6 +646,7 @@ fn head_until_wait[G: send, H: shareable + inert + send, A: send](
             },
             Some(DeskTimelineCommand(budget)) => {
                 store.desk_timeline_set_budget(mut head.desk.timeline, budget, head.db)
+                head.desk.timeline_active = budget != 0u64
                 continue
             },
             Some(DeskTimelineStats(take host_result)) => {
@@ -959,6 +1006,10 @@ fn head_until_wait[G: send, H: shareable + inert + send, A: send](
             },
             Some(_) => continue,
             None => (),
+        }
+        if !upkeep_ran {
+            state.upkeep_due = true
+            continue
         }
         // Ready parked calls rerun before any call not yet started, a write pause included.
         if rerun_parked(mut head, drain)? {

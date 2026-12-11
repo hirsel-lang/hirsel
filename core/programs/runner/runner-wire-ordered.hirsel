@@ -49,15 +49,12 @@ fn wire_end_argument[G: send](
                 work.state.retained.ordered = Some(box.new(wire_ordered(credit.epoch)))
             }
             if let Some(mut wire) = work.state.retained.ordered {
-                if wire.port.epoch != credit.epoch || map.contains(wire.port.outstanding, id) {
-                    return Error(1008u16)
-                }
+                queue_port_register_unverified(mut wire.port, credit.epoch, id, identity)?
                 let position = if identity.local {
                     Unnumbered(clone(identity.owner), identity.position)
                 } else {
                     QueueStatus(clone(identity.owner), identity.position)
                 }
-                map.insert(mut wire.port.outstanding, id, (take identity, false))
                 map.insert(mut wire.handles, id, handle)
                 deque.push_back(
                     mut wire.staged,
@@ -117,6 +114,7 @@ fn wire_plan_ordered[G: send, H: shareable + inert + send](
     }
     let QueueCallItem(position, slot, deadline_ms, key: take key, arg: take raw, ..) = take item
     let index: u64 = int.widen(slot)
+    let ordinal = registered_ordinal(r, key)
     let mut why: Option[Refusal] = None
     if index >= list.len(entries) {
         why = Some(NoEntry)
@@ -133,7 +131,7 @@ fn wire_plan_ordered[G: send, H: shareable + inert + send](
             _ => if !wire_origin_allows(r, key, s.seat.ingress) {
                 why = Some(NotAllowed)
             } else if let Registered = known {
-                let mode = entry_recovery(r, key)
+                let mode = ordinal_recovery(r, ordinal)
                 if option.is_none(mode) || (mode == Some(Recovered)) == once {
                     why = Some(NotAllowed)
                 }
@@ -153,16 +151,19 @@ fn wire_plan_ordered[G: send, H: shareable + inert + send](
     if option.is_none(why) {
         if let Error(
             take refusal,
-        ) = validate_admitted_call(r, context, key, raw, int.widen(deadline_ms)) {
+        ) = validate_admitted_call_ordinal(r, context, ordinal, raw, int.widen(deadline_ms)) {
             why = Some(take refusal)
         }
     }
     let deadline = std.clock.deadline_after_ms(at, int.widen(deadline_ms))
-    let maximum = entry_reply_max(r, key)
+    let maximum = ordinal_reply_max(r, ordinal, key)
+    let hint = ordinal_hint(ordinal)
     let op = if once {
-        QueueLocal(position, prepare_local_send(context, maximum, take key, take raw, deadline))
+        let mut sent = prepare_local_send(context, maximum, take key, take raw, deadline)
+        sent.ordinal = hint
+        QueueLocal(position, take sent)
     } else {
-        QueueCall(prepare_send(
+        let mut sent = prepare_send(
             context,
             maximum,
             take key,
@@ -171,7 +172,9 @@ fn wire_plan_ordered[G: send, H: shareable + inert + send](
             take raw,
             deadline,
             digest,
-        ))
+        )
+        sent.ordinal = hint
+        QueueCall(take sent)
     }
     Ok(PlannedOrdered(take owner, take op, take why))
 }
@@ -239,7 +242,7 @@ fn ordered_wire_reply(wire: WireOrdered, row: QueueStaged) -> Result[QueueReply,
     let Some(handle) = map.get(wire.handles, id) else {
         return Error(1011u16)
     }
-    let Some((identity, _)) = map.get(wire.port.outstanding, id) else {
+    let Some((owner_epoch, position)) = queue_port_get(wire.port, id) else {
         return Error(1011u16)
     }
     let result: QueueResult = match view row.position {
@@ -255,13 +258,7 @@ fn ordered_wire_reply(wire: WireOrdered, row: QueueStaged) -> Result[QueueReply,
             }
         },
     }
-    Ok(QueueReply(
-        send_id: id,
-        handle,
-        epoch: store.queue_owner_epoch(identity.owner),
-        position: identity.position,
-        result: take result,
-    ))
+    Ok(QueueReply(send_id: id, handle, epoch: owner_epoch, position, result: take result))
 }
 
 fn ordered_wire_batch(
@@ -297,8 +294,8 @@ fn ordered_wire_batch(
 }
 
 fn ordered_reply_position(port: QueueSendPort, row: QueueStaged) -> u64 noalloc {
-    let (identity, _) = option.unwrap(map.get(port.outstanding, row.credit.sequence))
-    identity.position
+    let (_, position) = option.unwrap(queue_port_get(port, row.credit.sequence))
+    position
 }
 
 fn take_ordered_rows(mut wire: WireOrdered, maximum: u64) -> List[QueueStaged] {
@@ -353,7 +350,7 @@ fn wire_ordered_handoff[G: send](
     s: WireSession[G],
     mut wire: WireOrdered,
 ) -> Result[Option[Frame], u16] {
-    if map.len(wire.port.outstanding) == 0u64 {
+    if queue_port_len(wire.port) == 0u64 {
         return Ok(None)
     }
     if list.len(wire.writing) != 0u64 {
@@ -672,4 +669,48 @@ fn wire_report_cursors[G: send](
         )
     }
     Ok(())
+}
+
+fn wire_plan_local[G: send, H: shareable + inert + send](
+    s: WireSession[G],
+    r: Registry[G, H],
+    take item: LocalItem,
+    at: u64,
+) -> Result[ServicePlan, u16] {
+    let LocalItem(id, slot: wire_slot, deadline_ms, arg: take arg, ..) = take item
+    let Open(caller, entries) = view s.seat.handshake else {
+        return Error(1008u16)
+    }
+    let index: u64 = int.widen(wire_slot)
+    if index >= list.len(entries) {
+        return Ok(LocalRefusal(id, Refused(NoEntry)))
+    }
+    let (key, known) = entries[index]
+    if !wire_origin_allows(r, key, s.seat.ingress) {
+        return Ok(LocalRefusal(id, Refused(NotAllowed)))
+    }
+    if let Gone = known {
+        return Ok(LocalRefusal(id, Failed(Gone)))
+    }
+    let ordinal = registered_ordinal(r, key)
+    let recovery = ordinal_recovery(r, ordinal)
+    if option.is_none(recovery) || recovery == Some(Recovered) {
+        return Ok(LocalRefusal(id, Refused(Malformed(Bad(kind: 6u32, at: 0u64)))))
+    }
+    let amount = list.len(arg)
+    if amount > s.budget {
+        return Ok(LocalRefusal(id, Refused(Budget(Room(requested: amount, available: s.budget)))))
+    }
+    let until = std.clock.deadline_after_ms(at, int.widen(deadline_ms))
+    if deadline_ms == 0u32 || until <= host.mono_ns(s.origin.clock) {
+        return Ok(LocalRefusal(id, Refused(Deadline)))
+    }
+    if let Some(check) = ordinal_argument_check(r, ordinal) {
+        if let Some(
+            take refusal,
+        ) = validate_argument(check, arg, order.max(list.len(arg), s.origin.frame_max)) {
+            return Ok(LocalRefusal(id, Refused(take refusal)))
+        }
+    }
+    Ok(PlannedLocal(id, clone(caller), clone(key), ordinal_hint(ordinal), take arg, until, at))
 }
