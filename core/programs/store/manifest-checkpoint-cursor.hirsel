@@ -1,0 +1,113 @@
+// The path retains authenticated images while a waiting cursor is on their
+// subtree. The half-open slot interval is clipped to the caller's key bounds.
+type CheckpointPosition: send {
+    ptr: page_layout.PagePtr,
+    image: page_layout.Image,
+    first: u64,
+    end: u64
+}
+
+pub opaque type CheckpointCursor: send {
+    tree: pages.DirectoryTree,
+    index: HostFile,
+    path: String,
+    low: Bytes,
+    high: Option[Bytes],
+    reverse: bool,
+    positions: List[CheckpointPosition]
+}
+
+fn push_checkpoint_position(
+    d: Dir,
+    mut cursor: CheckpointCursor,
+    ptr: page_layout.PagePtr,
+    height: Option[u8],
+) -> Result[(), types.Failure] waits {
+    let path = paged_pack_path(ptr.pack)?
+    if ptr.stamp == 0 || ptr.stamp >= cursor.tree.next_stamp {
+        return Error(format.disk_fault(path, ptr.offset, Malformed))
+    }
+    let wire = indexed_wire(d, mut cursor.index, cursor.path, cursor.tree.index, page_layout.page_frame(ptr), 0)?
+    let image = decode_memory_page(path, cursor.tree.store, ptr, take wire, Collection)?
+    let level = page_layout.level(image)
+    if level >= 65 || (option.is_some(height) && height != Some(level)) {
+        return Error(format.disk_fault(path, ptr.offset, Malformed))
+    }
+    let first = if level == 0 {
+        let (slot, _) = page_layout.search(image, cursor.low)
+        slot
+    } else {
+        option.unwrap(page_layout.descend(image, cursor.low))
+    }
+    // For a branch the slot whose separator equals the exclusive upper
+    // bound is outside the range, just as it is in a leaf.
+    let end = match cursor.high {
+        Some(high) => {
+            let (slot, _) = page_layout.search(image, high)
+            slot
+        },
+        None => page_layout.count(image),
+    }
+    types.capacity(list.try_reserve(mut cursor.positions, 1))?
+    list.push(mut cursor.positions, CheckpointPosition(ptr, image: take image, first, end))
+    Ok(())
+}
+
+pub fn checkpoint_cursor(
+    d: Dir, tree: pages.DirectoryTree, leading: Bytes, low: Bytes, high: Bytes, reverse: bool,
+) -> Result[CheckpointCursor, types.Failure] waits {
+    let index = open_checkpoint_index(d, tree.store, tree.index)?
+    let path = paged_pack_path(tree.index.pack)?
+    let mut cursor = CheckpointCursor(
+        tree: clone(tree), index: take index, path: take path, low: list.new(),
+        high: None, reverse, positions: list.new(),
+    )
+    if list.len(low) < 4 || list.len(high) < 4 || list.slice(low, 0, 4) != leading
+        || list.compare_bytes(low, high) != Less {
+        return Ok(take cursor)
+    }
+    cursor.low = types.copied(list.slice(low, 4, list.len(low)))?
+    if list.slice(high, 0, 4) == leading {
+        cursor.high = Some(types.copied(list.slice(high, 4, list.len(high)))?)
+    }
+    let child = checkpoint_collection(d, mut cursor.index, cursor.path, tree, leading)?
+    if let Some(ptr) = child {
+        push_checkpoint_position(d, mut cursor, ptr, None)?
+    }
+    Ok(take cursor)
+}
+
+pub fn checkpoint_next(
+    d: Dir, mut cursor: CheckpointCursor,
+) -> Result[Option[(Bytes, Bytes)], types.Failure] waits {
+    // Each iteration consumes a slot or releases an exhausted page.
+    while list.len(cursor.positions) != 0 forever {
+        let i = list.len(cursor.positions) - 1
+        if cursor.positions[i].first >= cursor.positions[i].end {
+            let _ = list.pop(mut cursor.positions)
+            continue
+        }
+        let slot = if cursor.reverse {
+            cursor.positions[i].end -= 1
+            cursor.positions[i].end
+        } else {
+            cursor.positions[i].first += 1
+            cursor.positions[i].first - 1
+        }
+        let ptr = cursor.positions[i].ptr
+        let level = page_layout.level(cursor.positions[i].image)
+        if level == 0 {
+            let mut key: Bytes = list.new()
+            let _ = page_layout.key_at(mut key, cursor.positions[i].image, slot)
+            let row = checkpoint_value(d, mut cursor.index, cursor.path, cursor.tree, ptr, cursor.positions[i].image, slot)?
+            return Ok(Some((take key, option.unwrap(take row))))
+        }
+        let name = paged_pack_path(ptr.pack)?
+        let Some(PageEdge(child)) = page_layout.owning_edge(cursor.positions[i].image, slot) else {
+            return Error(format.disk_fault(name, ptr.offset, Malformed))
+        }
+        format.page_edge_order(name, ptr, child)?
+        push_checkpoint_position(d, mut cursor, child, Some(level - 1))?
+    }
+    Ok(None)
+}

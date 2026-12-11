@@ -223,6 +223,8 @@ fn directory_cold_open_rejects_damaged_base(
     let orphan = failure_result_from_rep(manifest.paged_pack_path(record.next_pack + 7))?
     let old = failure_result_from_rep(manifest.journal_path(obsolete, ""))?
     let root = failure_result_from_rep(manifest.paged_pack_path(record.pack_root.pack))?
+    let index = option.unwrap(record.checkpoint)
+    let index_file = failure_result_from_rep(manifest.paged_pack_path(index.pack))?
     let journal_name = failure_result_from_rep(manifest.journal_path(tail, ""))?
     if tail_end <= 72 || obsolete >= record.first_live {
         fail("fixture needs a committed tail and an obsolete segment")
@@ -238,6 +240,7 @@ fn directory_cold_open_rejects_damaged_base(
     ) in [
         (manifest.MANIFEST_A, 80u64),
         (root, record.pack_root.offset + 8),
+        (index_file, index.node.offset),
         (journal_name, tail_end - 1),
     ] {
         l66_flip_byte(dir, name, at)?
@@ -384,4 +387,87 @@ fn directory_checkpoint_publishes_frame_index(
         }
     }
     Ok(())
+}
+
+@test
+fn directory_checkpoint_catalog_lookup(
+    d: Dir, tasks: Tasks, c: Clock, r: Random,
+) -> Result[(), Error] waits {
+    let dir = disk_test_directory(d)
+    let mut db = open_funded(tasks, dir, c, r, csim_publication_options())?
+    let rows = cold_open_fixture(mut db, 64)?
+    let (owner, record) = read_page_manifest_file(dir)?
+    let index = option.unwrap(record.checkpoint)
+    let ptr = record.branches[0u64].roots.catalog
+    let mut snap = snapshot(db)
+    snap.roots.catalog = pages.new_page_tree(Unprefixed, record.inline)
+    snap.roots.catalog.checkpoint = Some(arc.new(pages.DirectoryTree(
+        store: store_key_to_rep(owner), index, next_stamp: record.next_stamp, root: ptr,
+    )))
+    if !has_table(snap, "rows")? || has_table(snap, "missing")? {
+        fail("indexed catalog lookup lost its presence or absence result")
+    }
+    let table = snapshot_table(snap, "rows", std.codec.key_u64(), std.codec.of_bytes())?
+    if table.id != rows.id {
+        fail("indexed catalog resolved the wrong table")
+    }
+    snap.roots.collections = pages.new_page_tree(CollectionMap, record.inline)
+    snap.roots.collections.checkpoint = Some(arc.new(pages.DirectoryTree(
+        store: store_key_to_rep(owner), index, next_stamp: record.next_stamp,
+        root: record.branches[0u64].roots.collections,
+    )))
+    let rd = reader(db)?
+    if get(rd, snap, table, 62)? != Some(cold_open_value(62)) || get(rd, snap, table, 64)? != None {
+        fail("indexed collection lost its presence or absence result")
+    }
+    for reverse in [false, true] {
+        let mut cursor = if reverse {
+            scan_reverse(rd, snap, table, Included(7), Excluded(53))?
+        } else {
+            scan(rd, snap, table, Included(7), Excluded(53))?
+        }
+        let mut n = 0u64
+        while let Some((key, take value)) = next(rd, mut cursor)? forever {
+            let want = if reverse { 52 - n } else { 7 + n }
+            if key != want || value != cold_open_value(want) {
+                fail("indexed cursor lost ordering or bounds")
+            }
+            n += 1
+        }
+        if n != 46 {
+            fail("indexed cursor returned the wrong number of rows")
+        }
+        let mut count = 0u64
+        let visit = scoped fn(row: RowView[u64, Bytes]) -> Result[Visit, Error] {
+            let want = if reverse { 52 - count } else { 7 + count }
+            if row_key(row)? != want || row_bytes(row)? != cold_open_value(want) {
+                return Error(Missing("indexed visitor row"))
+            }
+            count += 1
+            Ok(if count == 18 { Stop } else { Continue })
+        }
+        let outcome = if reverse {
+            visit_scan_reverse(rd, snap, table, Included(7), Excluded(53), visit)?
+        } else {
+            visit_scan(rd, snap, table, Included(7), Excluded(53), visit)?
+        }
+        outcome?
+        if count != 18 {
+            fail("indexed visitor ignored Stop")
+        }
+    }
+    let path = failure_result_from_rep(manifest.paged_pack_path(ptr.pack))?
+    l66_flip_byte(dir, path, ptr.offset + 16)?
+    match snapshot_table(snap, "rows", std.codec.key_u64(), std.codec.of_bytes()) {
+        Error(Corrupt(found)) if found.file == path && found.offset == ptr.offset => (),
+        _ => fail("indexed catalog accepted a damaged page"),
+    }
+    l66_flip_byte(dir, path, ptr.offset + 16)?
+    close(take db)?
+    l66_flip_byte(dir, path, ptr.offset + 16)?
+    match scrub_directory(dir, c) {
+        Error(Corrupt(found)) if found.file == path && found.offset == ptr.offset => Ok(()),
+        Error(take problem) => Error(take problem),
+        Ok(_) => Error(Missing("scrub accepted the damaged indexed catalog page")),
+    }
 }
