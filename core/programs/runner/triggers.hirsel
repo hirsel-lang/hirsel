@@ -496,7 +496,9 @@ fn allocate_id[A](
         version: info.id.version,
         index: 0u64,
     )
-    while let Some(_) = stored(store.fetch(tx, t.rows, id))? {
+    // A caller can cancel an obligation in the transaction that armed it.
+    while option.is_some(stored(store.fetch(tx, t.rows, id))?)
+        || option.is_some(stored(store.fetch(tx, t.outcomes, id))?) {
         let Some(next) = int.checked_add(id.index, 1u64) else {
             return Error(IndexLimit)
         }
@@ -748,14 +750,18 @@ pub fn settle(
     store.stage_rewrite(mut staged, t.rows, p.id, row)
 }
 
-fn read(mut tx: store.Tx, t: Tables, id: Id) -> Result[SubRow, Error] {
+fn read_owned(mut tx: store.Tx, t: Tables, id: Id) -> Result[Option[SubRow], Error] {
     let origin = store.info(mut tx).id
     if id.store_hi != origin.store.hi
         || id.store_lo != origin.store.lo
         || id.branch != origin.branch {
         return Error(StaleAttempt)
     }
-    match stored(store.fetch(tx, t.rows, id))? {
+    stored(store.fetch(tx, t.rows, id))
+}
+
+fn read(mut tx: store.Tx, t: Tables, id: Id) -> Result[SubRow, Error] {
+    match read_owned(mut tx, t, id)? {
         Some(take row) => Ok(take row),
         None => Error(StaleAttempt),
     }
@@ -903,6 +909,23 @@ pub fn request_cancel(mut tx: store.Tx, t: Tables, id: Id) -> Result[(), Error] 
     mark_cancel(mut tx, t, id, take row)
 }
 
+/// Settles a transactional obligation in the caller's transaction.
+/// A granted obligation goes through the head's attempt cancellation fence.
+pub fn cancel_obligation(mut tx: store.Tx, t: Tables, id: Id) -> Result[(), Error] {
+    let row = read(mut tx, t, id)?
+    let obligation = match row.observer {
+        Run(Obligation(_)) => true,
+        _ => false,
+    }
+    if !obligation {
+        return Error(StaleAttempt)
+    }
+    if row.granted {
+        return mark_cancel(mut tx, t, id, take row)
+    }
+    consume(mut tx, t, id, Cancelled)
+}
+
 // request_cancel's write to the rows table. withdraw writes only the ready table.
 fn mark_cancel(mut tx: store.Tx, t: Tables, id: Id, take row: SubRow) -> Result[(), Error] {
     let mut marked = take row
@@ -910,6 +933,7 @@ fn mark_cancel(mut tx: store.Tx, t: Tables, id: Id, take row: SubRow) -> Result[
     stored(store.put(mut tx, t.rows, id, marked))
 }
 
+// The terminal receipt and deletion of the live row and its derived due index commit together.
 fn consume(mut tx: store.Tx, t: Tables, id: Id, terminal: Terminal) -> Result[(), Error] {
     stored(store.put(mut tx, t.outcomes, id, terminal))?
     let _ = stored(store.delete(mut tx, t.rows, id))?
@@ -955,7 +979,15 @@ pub fn finish_transact(
     p: Pending,
     terminal: Terminal,
 ) -> Result[(), Error] {
-    let row = read(mut tx, t, p.id)?
+    let Some(take row) = read_owned(mut tx, t, p.id)? else {
+        // The obligation's body can suppress its own wake in this transaction.
+        if let Run(Obligation(_)) = view p.row.observer {
+            if let Some(Cancelled) = stored(store.fetch(tx, t.outcomes, p.id))? {
+                return Ok(())
+            }
+        }
+        return Error(StaleAttempt)
+    }
     if row.granted && !alarm_owner(row.observer) {
         return Error(StaleAttempt)
     }

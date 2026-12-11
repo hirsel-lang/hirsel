@@ -226,6 +226,32 @@ fn trigger_law_driving_head[G: send](
     running: PlaceGrants[G],
     trace_sink: Telemetry,
 ) -> (Head[G, TriggerLawTables], PublisherInbox) waits {
+    trigger_law_head_with_publisher(
+        take db,
+        take h,
+        take reg,
+        c,
+        tasks,
+        take to,
+        take allowed,
+        grant_attempts_of(running),
+        32u64,
+        trace_sink,
+    )
+}
+
+fn trigger_law_head_with_publisher[G: send](
+    take db: store.Db,
+    take h: TriggerLawTables,
+    take reg: Registry[G, TriggerLawTables],
+    c: Clock,
+    tasks: Tasks,
+    take to: Sender[HeadInput],
+    take allowed: triggers.Entries,
+    take attempts: Option[Sender[MintRequest[TriggerContext, G]]],
+    published_max: u64,
+    trace_sink: Telemetry,
+) -> (Head[G, TriggerLawTables], PublisherInbox) waits {
     let revision = result.unwrap(copy_bytes(string.as_bytes("trigger-law-r1")))
     let config = trigger_law_config(take allowed)
     let drive = result
@@ -236,9 +262,9 @@ fn trigger_law_driving_head[G: send](
         take to,
         revision,
         take config,
-        grant_attempts_of(running),
+        take attempts,
     ))
-    let (out, from): (PublisherPost, PublisherInbox) = publisher_channel(32u64, RowsOnly)
+    let (out, from): (PublisherPost, PublisherInbox) = publisher_channel(published_max, RowsOnly)
     let head = Head(
         publisher_funded: store.reader_pins_active(db),
         db: take db,
@@ -909,6 +935,11 @@ fn trigger_law_granted_body(
     }
 }
 
+// A journaled commit adds in-flight bytes until the Store takes its acknowledgement.
+fn trigger_law_synced_next(db: store.Db, before: u64) -> bool {
+    store.main_commit_version(db) == before + 1u64 && store.accounts(db).frames == 0u64
+}
+
 // ENDSTATE granted Start/End and steps law 7. After the start is durable,
 // close before a body can write. Reopen and run attempt 2, then try the old
 // attempt's write during attempt 2. The first attempt must have changed no row,
@@ -947,6 +978,7 @@ pub fn journal_law_trigger_granted(
         take grants2,
     ) = trigger_law_head(take initial, c, tasks, take first_to, take first_allowed, trace_sink)
     let mut running_head = take first_head
+    let pre_start = store.main_commit_version(running_head.db)
     if !result.unwrap(advance_triggers(mut running_head)) {
         return false
     }
@@ -959,7 +991,7 @@ pub fn journal_law_trigger_granted(
     let Boundary(old, _) = view first_request.action else {
         return false
     }
-    if triggers.number(old) != 1u64 {
+    if triggers.number(old) != 1u64 || !trigger_law_synced_next(running_head.db, pre_start) {
         return false
     }
     let Head(db: take before, trigger_drive: take active, ..) = take running_head
@@ -995,15 +1027,22 @@ pub fn journal_law_trigger_granted(
     let TriggerMessage(take request) = take inbound else {
         return false
     }
+    let pre_effect = store.main_commit_version(head.db)
     result.unwrap(trigger_message(mut head, take request, false))
     let scope_end = result.unwrap(channel.receive(inbox))
     let TriggerDone(a, take answer) = take scope_end else {
         return false
     }
-    if triggers.number(a) != 2u64 || triggers.run_id(a) != committed.value {
+    if triggers.number(a) != 2u64
+        || triggers.run_id(a) != committed.value
+        || !trigger_law_synced_next(head.db, pre_effect) {
         return false
     }
+    let pre_outcome = store.main_commit_version(head.db)
     result.unwrap(trigger_done(mut head, a, take answer, false))
+    if !trigger_law_synced_next(head.db, pre_outcome) {
+        return false
+    }
     if trigger_law_value(head) != Some(7u64) || result.unwrap(advance_triggers(mut head)) {
         return false
     }
@@ -1791,4 +1830,132 @@ fn journal_test_trigger_cancel(
     } else {
         Error(())
     }
+}
+
+fn overdue_foreground(
+    mut tx: store.Tx,
+    h: TriggerLawTables,
+    _caller: Caller,
+    take _arg: u64,
+) -> Result[(), u64] {
+    let count = result.unwrap(store.fetch(tx, h.effects, 0u64))
+    result.unwrap(store.put(mut tx, h.effects, 1u64, option.unwrap_or(count, 0u64)))
+    Ok(())
+}
+
+fn overdue_tick(
+    mut tx: store.Tx,
+    h: TriggerLawTables,
+    _caller: Caller,
+    take _arg: u64,
+) -> Result[(), u64] {
+    let count = option.unwrap_or(result.unwrap(store.fetch(tx, h.effects, 0u64)), 0u64)
+    result.unwrap(store.put(mut tx, h.effects, 0u64, count + 1u64))
+    Ok(())
+}
+
+fn overdue_places(mut reg: Registry[(), TriggerLawTables]) -> Result[(), RegisterError] {
+    transact_recovered(mut reg, code.describe(overdue_tick), 131072u64, DEFAULT_STEPS)?
+    transact_recovered(mut reg, code.describe(overdue_foreground), 131072u64, DEFAULT_STEPS)
+}
+
+@test
+fn overdue_triggers_yield_to_foreground(
+    d: Dir,
+    r: Random,
+    tasks: Tasks,
+    trace_sink: Telemetry,
+) -> Result[(), store.Error] waits {
+    let (c, take wall) = provide.clock(0u64, 100u64)
+    let mut time = take wall
+    let dir = triggers.law_directory(d)
+    let mut db = store.open(tasks, dir, c, r, triggers.law_options())?
+    let h = store.bind_declaration(mut db, Migrate, trigger_law_schema)?
+    let target: triggers.Entry[u64] = result.unwrap(triggers.transact(code.describe(overdue_tick)))
+    let mut allowed = triggers.empty_entries()
+    result.unwrap(triggers.allow(mut allowed, target))
+    let total = 128u64
+    for _ in 0u64 .. total / 16u64 {
+        let seeded = store.run(
+            mut db,
+            None,
+            (store.copy_env(h.triggers), store.copy_env(target), store.copy_env(allowed)),
+            fn(mut tx, env) -> Result[(), triggers.Error] {
+                for n in 0u64 .. 16u64 {
+                    let _ = triggers.write(mut tx, env.0, env.2, env.1, n, At(200u64))?
+                }
+                Ok(())
+            },
+        )
+        store.durable(mut db, trigger_commit(take seeded)?.ticket)?
+    }
+    store.close(take db)?
+    clock.set_wall(mut time, 201u64)
+    let mut reopened = store.open(tasks, dir, c, r, triggers.law_options())?
+    let h = store.bind_declaration(mut reopened, Open, trigger_law_schema)?
+    let reg = result.unwrap(placed(code.describe(overdue_places), 1048576u64))
+    let reply: std.codec.Codec[Result[(), u64]] = std.codec.of()
+    let key = result
+        .unwrap(transact_key(
+        code.describe(overdue_foreground),
+        Recovered,
+        std.codec.of_u64(),
+        reply,
+    ))
+    let (wake, _wakes): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(4u64)
+    let (
+        take built,
+        _unused,
+    ) = trigger_law_head_with_publisher(
+        take reopened,
+        clone(h),
+        take reg,
+        c,
+        tasks,
+        take wake,
+        take allowed,
+        None,
+        total + 8u64,
+        trace_sink,
+    )
+    let mut head = take built
+    head.publish_images = false
+    let (send, from): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(2u64)
+    let (reply, _replies): (Sender[WireEvent], Receiver[WireEvent]) = channel.new(1u64)
+    let request = head_request(
+        law_caller(1u64),
+        store.StreamId(t: 201u64, n: 1u64),
+        0u64,
+        take key,
+        result.unwrap(trigger_law_argument(0u64)),
+        wire_port(take reply),
+    )
+    result.unwrap(channel.send(send, RunRequests(take request)))
+    drop(take send)
+    let mut tables: Option[triggers.Tables] = None
+    let mut cleanup: Option[(SessionId, CloseCause)] = None
+    let _ = serve_head(mut head, take from, place_order(), None, mut tables, mut cleanup)?
+    let snap = store.snapshot(head.db)
+    let reader = store.reader(head.db)?
+    assert(store.get(reader, snap, h.effects, 0u64)? == Some(total))
+    assert(option.is_none(
+        triggers.next_pending(
+            reader,
+            snap,
+            h.triggers,
+            scoped fn(_id: triggers.Id) -> bool {
+                false
+            },
+        )?,
+    ))
+    let Some(ahead) = store.get(reader, snap, h.effects, 1u64)? else {
+        fail("overdue timer law: foreground submit did not commit")
+    }
+    if ahead > 2u64 {
+        let mut message = string.from("overdue timer law: before queued submit, settled ")
+        string.push_u64(mut message, ahead)
+        fail(take message)
+    }
+    let Head(db: take kept, ..) = take head
+    store.close(take kept)
 }

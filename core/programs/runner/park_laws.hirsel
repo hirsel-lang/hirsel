@@ -129,7 +129,7 @@ fn promise_resumes_once(
         mut db,
         None,
         initial,
-        fn(mut tx, env) -> Result[(park.ParkId, park.ParkId), park.Error] {
+        fn(mut tx, env) -> Result[(park.ParkId, park.ParkId, park.ParkId), park.Error] {
             let parked = park.until(mut tx, env.0, env.1, env.2, 41u64, 0u64)?
             let promise = park.create(mut tx, env.0, env.1, env.2, 42u64, Some(0u64))?
             if let Recorded = park.complete(
@@ -150,10 +150,11 @@ fn promise_resumes_once(
             )? {} else {
                 fail("promise law: completion repeated")
             }
-            Ok((parked, park.park_id(promise)))
+            let cancelled = park.until(mut tx, env.0, env.1, env.2, 43u64, 0u64)?
+            Ok((parked, park.park_id(promise), cancelled))
         },
     )
-    let (parked, promise) = park_law_commit(mut db, take asked)
+    let (parked, promise, cancelled) = park_law_commit(mut db, take asked)
     let mut upgrade = result.unwrap(store.declare(db, Migrate))
     result
         .unwrap(store.evolve(
@@ -169,15 +170,25 @@ fn promise_resumes_once(
     result.unwrap(store.close(take db))
     let mut reopened = result.unwrap(store.open(tasks, dir, c, r, triggers.law_options()))
     let h = result.unwrap(store.bind_declaration(mut reopened, Migrate, park_law_schema))
+    let reader = result.unwrap(store.reader(reopened))
+    let alarm = option
+        .unwrap(result
+        .unwrap(park.pending_trigger(reader, store.snapshot(reopened), h.parks, cancelled)))
     let ran = store.run(
         mut reopened,
         None,
-        (store.copy_env(h.triggers), store.copy_env(entries), store.copy_env(wake), parked),
-        fn(mut tx, env) -> Result[triggers.Id, triggers.Error] {
-            triggers.write(mut tx, env.0, env.1, env.2, env.3, AfterCommit)
+        (store.copy_env(h), store.copy_env(entries), store.copy_env(wake), parked, cancelled),
+        fn(mut tx, env) -> Result[triggers.Id, park.Error] {
+            assert(park.cancel(mut tx, env.0.parks, env.4)?)
+            Ok(triggers.write(mut tx, env.0.triggers, env.1, env.2, env.3, AfterCommit) ?=> Trigger)
         },
     )
     let _ = park_law_commit(mut reopened, take ran)
+    let Some(
+        Cancelled,
+    ) = result.unwrap(triggers.outcome(reader, store.snapshot(reopened), h.triggers, alarm)) else {
+        fail("park law: cancellation retained the deadline after evolving the state table")
+    }
     let expected: List[(park.ParkId, u64)] = [(parked, 41u64), (promise, 142u64)]
     park_law_drain(
         take reopened,
@@ -189,7 +200,7 @@ fn promise_resumes_once(
         trace_sink,
         code.describe(park_law_places),
         expected,
-        Some(4u64),
+        Some(3u64),
     )
 }
 
@@ -582,4 +593,143 @@ fn signal_states_survive_reopen(
         expected,
         None,
     )
+}
+
+// The trace reports the encoded frames that reached the sync, including commit framing.
+fn park_law_synced_bytes(events: Inbox[store.journal.WaitEvent]) -> (u64, u64) {
+    let mut frames = 0u64
+    let mut total = 0u64
+    while let Ok(event) = conn.try_receive(events) forever {
+        if let Synced(group) = event {
+            frames += group.last - group.first + 1u64
+            total += group.bytes
+        }
+    }
+    (frames, total)
+}
+
+@test
+fn park_settlement_retires_deadlines(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    trace_sink: Telemetry,
+    out: Stdout,
+) -> Result[(), store.Error] waits {
+    let dir = triggers.law_directory(d)
+    let (take trace, take events, take counts) = result.unwrap(store.journal.capture_wait(64u64))
+    let mut db = store.open_wait_trace(tasks, dir, c, r, triggers.law_options(), take trace)?
+    let h = store.bind_declaration(mut db, Migrate, park_law_schema)?
+    let wake: triggers.Entry[
+        park.ParkId,
+    ] = result.unwrap(triggers.transact(code.describe(park_law_wake)))
+    let mut entries = triggers.empty_entries()
+    result.unwrap(triggers.allow(mut entries, wake))
+    let seeded = store.run(
+        mut db,
+        None,
+        (store.copy_env(h.parks), store.copy_env(entries), store.copy_env(wake)),
+        fn(mut tx, env) -> Result[(park.PromiseId, park.ParkId, park.ParkId), park.Error] {
+            let state = ParkLawState(value: 42u64, label: "v2")
+            let promise = park.create(mut tx, env.0, env.1, env.2, state, Some(0u64))?
+            let cancelled = park.until(mut tx, env.0, env.1, env.2, state, 0u64)?
+            let timed = park.until(mut tx, env.0, env.1, env.2, state, 0u64)?
+            Ok((promise, cancelled, timed))
+        },
+    )
+    let (promise, cancelled, timed) = park_law_commit(mut db, take seeded)
+    let before = store.snapshot(db)
+    let reader = store.reader(db)?
+    let promise_alarm = option.unwrap(
+        park.pending_trigger(reader, before, h.parks, park.park_id(promise))?,
+    )
+    let cancel_alarm = option.unwrap(park.pending_trigger(reader, before, h.parks, cancelled)?)
+    let timeout_alarm = option.unwrap(park.pending_trigger(reader, before, h.parks, timed)?)
+    let _ = park_law_synced_bytes(events)
+    let completed = store.run(
+        mut db,
+        None,
+        (store.copy_env(h.parks), store.copy_env(entries), promise, cancelled),
+        fn(mut tx, env) -> Result[(), park.Error] {
+            let Recorded = park.complete(mut tx, env.0, env.1, env.2, b"ready")? else {
+                fail("park settlement law: promise did not complete")
+            }
+            assert(park.cancel(mut tx, env.0, env.3)?)
+            Ok(())
+        },
+    )
+    park_law_commit(mut db, take completed)
+    let after = store.snapshot(db)
+    let mut retired = true
+    for id in [promise_alarm, cancel_alarm] {
+        let still_due = triggers.next_pending(
+            reader,
+            after,
+            h.triggers,
+            scoped fn(candidate: triggers.Id) -> bool {
+                candidate != id
+            },
+        )?
+        retired = retired && option.is_none(still_due)
+        if let Some(Cancelled) = triggers.outcome(reader, after, h.triggers, id)? {} else {
+            retired = false
+        }
+    }
+    let replacement = option.unwrap(
+        park.pending_trigger(reader, after, h.parks, park.park_id(promise))?,
+    )
+    assert(replacement != promise_alarm && replacement != cancel_alarm)
+    let reg = result.unwrap(placed(code.describe(park_law_places), 1048576u64))
+    let (
+        db,
+        _,
+        ran,
+    ) = run_due_triggers(
+        take db,
+        take reg,
+        h,
+        trigger_law_config(take entries),
+        b"v2",
+        c,
+        tasks,
+        None,
+        head_telemetry(trace_sink, r, 1000000),
+    )
+    let drained = ran?
+    let snap = store.snapshot(db)
+    let commits = store.version(snap) - store.version(before)
+    let (frames, journal_bytes) = park_law_synced_bytes(events)
+    assert(frames == commits && journal_bytes > 0u64)
+    let mut receipt = string.from("park settlement: commits=")
+    string.push_u64(mut receipt, commits)
+    string.push(mut receipt, " journal bytes=")
+    string.push_u64(mut receipt, journal_bytes)
+    string.push(mut receipt, "\n")
+    result.unwrap(stdout.write(out, receipt))
+    assert(store.get(reader, snap, h.seen, park.park_id(promise))? == Some(142u64))
+    assert(store.get(reader, snap, h.seen, timed)? == Some(42u64))
+    assert(store.get(reader, snap, h.seen, cancelled)? == None)
+    for id in [replacement, timeout_alarm] {
+        if let Some(Returned(_)) = triggers.outcome(reader, snap, h.triggers, id)? {} else {
+            fail("park settlement law: wake did not settle")
+        }
+    }
+    assert(option.is_none(
+        triggers.next_pending(
+            reader,
+            snap,
+            h.triggers,
+            scoped fn(_id: triggers.Id) -> bool {
+                false
+            },
+        )?,
+    ))
+    store.close(take db)?
+    assert(result.unwrap(conn.try_receive(counts)).lost == 0u64)
+    assert(result.unwrap(conn.try_receive(counts)).lost == 0u64)
+    if !retired || commits != 3u64 || drained != 2u64 || journal_bytes >= 1695u64 {
+        fail(take receipt)
+    }
+    Ok(())
 }
