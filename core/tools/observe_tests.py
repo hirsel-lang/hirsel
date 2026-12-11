@@ -177,9 +177,9 @@ def traced_calls(files, work):
         want(returned, "wire granted: each call receives a minted grant")
     }
     want(finish(take cn, 1000u64), "wire granted: session closes")''')
-    text = replace(text, '''let put_entry = fixture.transact_entry(code.describe(write))
-    let arm_entry = fixture.transact_entry(code.describe(arm_probe))
-    let probe_entry = fixture.granted_entry(code.describe(probed))''', '''let probe_keys = result.unwrap(fixture.entry_keys(code.describe(probe_place)))
+    text = replace(text, '''let put_entry = fixture.transact_entry(write)
+    let arm_entry = fixture.transact_entry(arm_probe)
+    let probe_entry = fixture.granted_entry(probed)''', '''let probe_keys = result.unwrap(fixture.entry_keys(probe_place))
     let arm_key = key_of(code.identity(code.describe(arm_probe)), std.codec.of_u64(), reply(), Some(Recovered))
     let probe_codec: std.codec.Codec[ProbeReply] = std.codec.of()
     let probe_key = key_of(code.identity(code.describe(probed)), std.codec.of_u64(), probe_codec, None)''')
@@ -211,7 +211,7 @@ def traced_calls(files, work):
         },
         _ => false,
     }''')
-    text = replace(text, '''let probe_keys = result.unwrap(fixture.entry_keys(code.describe(probe_place)))
+    text = replace(text, '''let probe_keys = result.unwrap(fixture.entry_keys(probe_place))
     let address''', 'let address')
     text = replace(text, 'fixture.close(take c)\n    let stopped = match fixture.end(take wired',
                    'want(finish(take c, 1000u64), "bind granted: wired session closes")\n    let stopped = match fixture.end(take wired')
