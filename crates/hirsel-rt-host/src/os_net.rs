@@ -515,10 +515,17 @@ unsafe fn attempt(request: &mut Request, n: &mut NetworkRequest, first: bool) ->
                     };
                     match set {
                         Ok(()) => {
+                            #[cfg(hirsel_fault_laws)]
+                            let wire_connection = crate::wire_law::accepted(&accepted);
+                            let value = sockets.insert(accepted).unwrap_or_else(|| {
+                                hirsel_rt_kernel::run_stop::stop_static(b"HostHandles")
+                            });
+                            #[cfg(hirsel_fault_laws)]
+                            if let Some(id) = wire_connection {
+                                *sockets.wire_write(value) = Some((id, 0));
+                            }
                             break Ok(Outcome {
-                                value: sockets.insert(accepted).unwrap_or_else(|| {
-                                    hirsel_rt_kernel::run_stop::stop_static(b"HostHandles")
-                                }),
+                                value,
                                 ..Outcome::default()
                             });
                         }
@@ -658,21 +665,45 @@ unsafe fn attempt(request: &mut Request, n: &mut NetworkRequest, first: bool) ->
                 }
                 let fd = sockets.fd(key);
                 let pipe = sockets.pipe(key);
-                let rc = if let Some(tail) = tail
-                    && pipe
-                {
-                    writev_pipe_nosigpipe(fd, b, tail)
-                } else {
-                    retry(|| {
-                        if let Some(tail) = tail {
-                            send_pair(fd, b, tail)
-                        } else if pipe {
-                            libc::read(fd, b.data.add(b.len).cast(), b.capacity - b.len)
-                        } else {
-                            libc::recv(fd, b.data.add(b.len).cast(), b.capacity - b.len, 0)
-                        }
+                #[cfg(hirsel_fault_laws)]
+                let wire = tail
+                    .filter(|_| !pipe)
+                    .map(|tail| {
+                        crate::wire_law::before_write(
+                            sockets,
+                            key,
+                            crate::tls::bytes(b),
+                            crate::tls::bytes(tail),
+                        )
                     })
+                    .transpose();
+                let send_or_receive = || {
+                    if let Some(tail) = tail
+                        && pipe
+                    {
+                        writev_pipe_nosigpipe(fd, b, tail)
+                    } else {
+                        retry(|| {
+                            if let Some(tail) = tail {
+                                send_pair(fd, b, tail)
+                            } else if pipe {
+                                libc::read(fd, b.data.add(b.len).cast(), b.capacity - b.len)
+                            } else {
+                                libc::recv(fd, b.data.add(b.len).cast(), b.capacity - b.len, 0)
+                            }
+                        })
+                    }
                 };
+                #[cfg(hirsel_fault_laws)]
+                let rc = wire.and_then(|remaining| {
+                    let result = send_or_receive();
+                    if let (Ok(count), Some(remaining)) = (result, remaining) {
+                        crate::wire_law::written(sockets, key, remaining, count as usize);
+                    }
+                    result
+                });
+                #[cfg(not(hirsel_fault_laws))]
+                let rc = send_or_receive();
                 match rc {
                     Ok(0) if receiving && sockets.reset(key) && !sockets.terminal(key) => {
                         return Some(signal(5));

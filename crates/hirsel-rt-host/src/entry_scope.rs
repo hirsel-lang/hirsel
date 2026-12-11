@@ -138,6 +138,19 @@ impl OsProcess {
                 }
                 crate::host::disk_fault::start(fd)?;
             }
+            #[cfg(hirsel_fault_laws)]
+            if let Some(fd) = options.fault_wire {
+                if preparing
+                    || place.store_op()
+                    || options.installing()
+                    || options.describe_mode
+                    || options.wake
+                    || ops.grant_mask & GrantKind::Net.bit() == 0
+                {
+                    return Err(io::Error::from_raw_os_error(libc::EINVAL).into());
+                }
+                crate::wire_law::arm(fd)?;
+            }
             let isolated_store = place.isolated_store().map(Path::to_owned);
             let dry_run = place.store_op();
             let installing = options.installing();

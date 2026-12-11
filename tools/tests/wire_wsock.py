@@ -3,7 +3,6 @@
 import argparse
 import base64
 import hashlib
-import os
 from pathlib import Path
 import socket
 import struct
@@ -14,13 +13,12 @@ import time
 from wire_process import accept_from, owned_by, start_listening, stop_process
 from concurrent.futures import ThreadPoolExecutor
 
-ROOT = Path(__file__).resolve().parents[2]
 KEY = b'dGhlIHNhbXBsZSBub25jZQ=='
 GUID = b'258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
 REQUEST = (b'GET /hirsel HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n'
            b'Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n'
            b'Sec-WebSocket-Key: ' + KEY + b'\r\nSec-WebSocket-Protocol: hirsel.14\r\n\r\n')
-EMPTY_RESET = struct.pack('<IQIQII', 8, 0, 0, 0, 0, 0)
+EMPTY_RESET = struct.pack('<IQIQIII', 8, 0, 0, 0, 0, 0, 0)
 EMPTY_HELLO = bytes(28)
 
 
@@ -114,8 +112,8 @@ def wait_ready(process, port):
     raise AssertionError('echo did not listen')
 
 
-def concurrent_copies_own_bound_endpoints(first, first_port, executable, env, stderr):
-    second, second_port = start_listening(executable, env=env, stderr=stderr)
+def concurrent_copies_own_bound_endpoints(first, first_port, executable, stderr):
+    second, second_port = start_listening(executable, stderr=stderr, fault="buffer")
     try:
         assert first_port != second_port
         for process, port, payload in ((first, first_port, b'first'), (second, second_port, b'second')):
@@ -192,7 +190,6 @@ def main():
     session_mode = parser.add_mutually_exclusive_group()
     session_mode.add_argument('--session-codes-only', action='store_true')
     session_mode.add_argument('--session-deadlines-only', action='store_true')
-    parser.add_argument('--cc', default='cc')
     parser.add_argument('--idle-echo', type=Path)
     echo_mode = parser.add_mutually_exclusive_group()
     echo_mode.add_argument('--client-only', action='store_true')
@@ -200,10 +197,8 @@ def main():
     args = parser.parse_args()
     if args.session:
         with tempfile.TemporaryDirectory(prefix='wire-session-') as tmp:
-            shim = Path(tmp) / 'socket.so'
-            subprocess.run([args.cc, '-shared', '-fPIC', str(ROOT/'core/tools/std_socket.c'), '-ldl', '-o', str(shim)], check=True)
             with (Path(tmp)/'stderr').open('wb') as errors:
-                process, port = start_listening(args.session, env=os.environ | {'LD_PRELOAD': str(shim)}, stderr=errors)
+                process, port = start_listening(args.session, stderr=errors, fault="buffer")
                 try:
                     wait_ready(process, port)
                     if args.session_deadlines_only:
@@ -271,7 +266,7 @@ def main():
                     stop_process(process)
             if args.idle_session:
                 with (Path(tmp)/'idle-stderr').open('wb') as errors:
-                    process, port = start_listening(args.idle_session, env=os.environ | {'LD_PRELOAD': str(shim)}, stderr=errors)
+                    process, port = start_listening(args.idle_session, stderr=errors, fault="buffer")
                     try:
                         wait_ready(process, port)
                         with connect(port) as s:
@@ -289,14 +284,11 @@ def main():
     if args.echo is None or (args.client is None and not args.concurrent_only):
         parser.error('--echo and --client are required unless --session or --concurrent-only is selected')
     with tempfile.TemporaryDirectory(prefix='wire-wsock-') as tmp:
-        shim = Path(tmp) / 'socket.so'
-        subprocess.run([args.cc, '-shared', '-fPIC', str(ROOT/'core/tools/std_socket.c'), '-ldl', '-o', str(shim)], check=True)
         if not args.client_only:
             with (Path(tmp)/'stderr').open('wb') as errors:
-                env = os.environ | {'LD_PRELOAD': str(shim)}
-                process, port = start_listening(args.echo, env=env, stderr=errors)
+                process, port = start_listening(args.echo, stderr=errors, fault="buffer")
                 try:
-                    concurrent_copies_own_bound_endpoints(process, port, args.echo, env, errors)
+                    concurrent_copies_own_bound_endpoints(process, port, args.echo, errors)
                     if args.concurrent_only:
                         return 0
                     # RFC 6455 hand vector and read-ahead handoff.
@@ -402,7 +394,7 @@ def main():
                 if client.poll() is None:
                     stop_process(client)
     if args.idle_echo:
-        process, port = start_listening(args.idle_echo)
+        process, port = start_listening(args.idle_echo, fault="buffer")
         try:
             wait_ready(process, port)
             with upgrade(port) as s:

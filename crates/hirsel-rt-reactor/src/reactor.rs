@@ -642,6 +642,8 @@ enum DescriptorKind {
 
 struct Record {
     fd: Arc<OwnedFd>,
+    #[cfg(hirsel_fault_laws)]
+    wire: Option<(u64, usize)>,
     kind: DescriptorKind,
     owners: u8,
     reset: bool,
@@ -691,6 +693,11 @@ struct Shared {
     slots: Arc<SlotPollers>,
 }
 impl Sockets {
+    #[cfg(hirsel_fault_laws)]
+    pub fn wire_write(&mut self, key: u64) -> &mut Option<(u64, usize)> {
+        &mut self.record_mut(key).wire
+    }
+
     /// Lazily created once per run, at its first real socket operation.
     pub fn poller(&mut self) -> io::Result<Arc<Poller>> {
         if self.poller.is_none() {
@@ -778,6 +785,8 @@ impl Sockets {
     fn insert_fd(&mut self, fd: Arc<OwnedFd>, kind: DescriptorKind, direction: u64) -> Option<u64> {
         let key = self.insert_record(Record {
             fd,
+            #[cfg(hirsel_fault_laws)]
+            wire: None,
             kind,
             owners: 1 << direction,
             reset: false,

@@ -539,7 +539,7 @@ def socket_laws(args, root, work, engines, row):
         output = work / ('socket-' + engine)
         command = [sys.executable, str(root / 'tools/tests/wire_build.py'),
                    '--compiler', str(args.compiler.resolve()), '--runtime', str(args.runtime.resolve()),
-                   '--admission-only', '--backend', engine, '--output', str(output)]
+                   '--fault-install', str(Path(os.environ['HIRSEL_WIRE_FAULT_INSTALL']).resolve()), '--admission-only', '--backend', engine, '--output', str(output)]
         if args.cc:
             command += ['--cc', str(args.cc.resolve())]
         built = run_case('wire_socket_build', engine, command, cwd=root, capture_output=True, text=True)

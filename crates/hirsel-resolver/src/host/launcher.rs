@@ -256,12 +256,18 @@ pub fn write_answer(out: &mut UnixStream, answer: Answer) -> io::Result<()> {
     out.write_all(&bytes)
 }
 
+#[cfg(hirsel_fault_laws)]
+pub type LawLookup = Arc<dyn Fn(&CStr, usize) -> Answer + Send + Sync>;
+
 /// The launcher's side of one child's channel: what that child may look up.
 pub struct Broker {
     instance: Instance,
     rules: Vec<crate::ResolveRule>,
     endpoints: std::collections::BTreeMap<String, String>,
+    #[cfg(not(hirsel_fault_laws))]
     lookup: fn(&CStr, usize) -> Answer,
+    #[cfg(hirsel_fault_laws)]
+    lookup: LawLookup,
 }
 
 impl Broker {
@@ -274,8 +280,19 @@ impl Broker {
             instance,
             rules,
             endpoints,
+            #[cfg(not(hirsel_fault_laws))]
             lookup: crate::getaddrinfo,
+            #[cfg(hirsel_fault_laws)]
+            lookup: Arc::new(crate::getaddrinfo),
         }
+    }
+
+    #[cfg(hirsel_fault_laws)]
+    pub fn with_lookup(mut self, lookup: Option<LawLookup>) -> Self {
+        if let Some(lookup) = lookup {
+            self.lookup = lookup;
+        }
+        self
     }
 
     fn request(&self, service: u8, mut payload: &[u8]) -> io::Result<(CString, usize)> {
@@ -338,7 +355,10 @@ pub fn serve(mut host: UnixStream, broker: Broker) {
         }
         let answer = match broker.request(service, payload) {
             Ok((name, capacity)) => {
+                #[cfg(not(hirsel_fault_laws))]
                 let lookup = broker.lookup;
+                #[cfg(hirsel_fault_laws)]
+                let lookup = Arc::clone(&broker.lookup);
                 match reply.try_clone().and_then(|mut destination| {
                     crate::pool::submit(move || {
                         let _ = write_answer(&mut destination, lookup(&name, capacity));

@@ -200,7 +200,7 @@ def _codegen_flags(name):
 _FAULT_CFG = "root//tools/buck2:fault_laws_enabled"
 _DISTRIBUTION_FAULT_WORKER = "hirsel-distribution-example-fault-worker"
 _FAULT_PROTOCOL = "hirsel-test-platform-fault-protocol"
-_FAULT_PACKAGES = ["hirsel-cli", "hirsel-cli-bin", "hirsel-cli-launcher", "hirsel-cli-package", "hirsel-pkg", "hirsel-pkg-registry", "hirsel-rt-host", "hirsel-test-platform"]
+_FAULT_PACKAGES = ["hirsel-cli", "hirsel-cli-bin", "hirsel-cli-launcher", "hirsel-cli-package", "hirsel-driver-tests", "hirsel-launch", "hirsel-pkg", "hirsel-pkg-registry", "hirsel-resolver", "hirsel-rt-host", "hirsel-rt-reactor", "hirsel-test-platform"]
 
 def _flags(manifest_dir, extra = [], host_code = False, target = None):
     if target in [_DISTRIBUTION_FAULT_WORKER, _FAULT_PROTOCOL]:
@@ -209,6 +209,8 @@ def _flags(manifest_dir, extra = [], host_code = False, target = None):
         extra = extra + ["--check-cfg=cfg(hirsel_fault_laws)"] + select({
             _FAULT_CFG: ["--cfg=hirsel_fault_laws"], "DEFAULT": [],
         })
+    if manifest_dir == "crates/hirsel-driver-tests":
+        extra = extra + ["--check-cfg=cfg(test)"]
     if manifest_dir in ["crates/hirsel-llvm", "crates/hirsel-llvm-lazy"]:
         extra = extra + ["--check-cfg=cfg(hirsel_lazy_core)"]
     if manifest_dir == "crates/hirsel-llvm-lazy":
@@ -310,8 +312,10 @@ def hirsel_library(name, crate, crate_root, srcs, features, deps, manifest_dir, 
         srcs = selects.apply(features, lambda enabled: runtime_srcs if "standalone" in enabled else [
             path for path in runtime_srcs if path != "crates/hirsel-core-rt/src/standalone_allocator.rs"
         ])
-    if package_name in ["hirsel-cli-launcher", "hirsel-pkg", "hirsel-rt-host"]:
+    if package_name in ["hirsel-cli-launcher", "hirsel-launch", "hirsel-pkg", "hirsel-rt-host"]:
         deps = deps + select({_FAULT_CFG: ["//:hirsel-test-platform"], "DEFAULT": []})
+    if package_name == "hirsel-rt-host":
+        deps = deps + select({_FAULT_CFG: ["//:hirsel-client"], "DEFAULT": []})
     _rust(
         native.rust_library,
         name = name,

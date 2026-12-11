@@ -27,6 +27,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--compiler', type=Path, required=True)
     parser.add_argument('--runtime', type=Path, required=True)
+    parser.add_argument('--fault-install', type=Path,
+                        help='private installation for the socket and admission laws')
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--backend', choices=['cranelift', 'llvm'], required=True)
     parser.add_argument('--cc', type=Path)
@@ -46,11 +48,17 @@ def main():
     libraries = args.libraries.absolute()
     for name, entry in entries:
         stem = f'{name}-{args.backend}'
-        command = [str(args.compiler.resolve()), 'build', str(libraries / 'programs/wire'),
+        fault = args.fault_install and name in ('main', 'idle_probe', 'session', 'session-idle', 'admission')
+        compiler = args.fault_install / 'hirsel' if fault else args.compiler
+        command = [str(compiler.resolve()), 'build', str(libraries / 'programs/wire'),
                    '--libraries', str(libraries), '--source-core',
                    '--entry', 'hirsel.ai/wire@1/' + entry, '--backend', args.backend,
-                   '--runtime', str(args.runtime.resolve()), '--set', f'build.root_limit={limit}',
-                   '--grant', 'Clock', '--grant', net, '--json', '-o', str(output / stem)]
+                   '--set', f'build.root_limit={limit}', '--grant', 'Clock', '--grant', net,
+                   '--json', '-o', str(output / stem)]
+        if not fault:
+            command.extend(['--runtime', str(args.runtime.resolve())])
+            if args.cc:
+                command.extend(['--cc', str(args.cc.resolve())])
         if name in ('main', 'idle_probe', 'session', 'session-idle', 'admission'):
             command.extend(['--grant', 'Stdout'])
         if name not in ('client_probe', 'finish'):
@@ -64,8 +72,6 @@ def main():
                             '--dir', str(output / 'migration-store')])
         if args.backend == 'llvm':
             command.append('--release')
-        if args.cc:
-            command += ['--cc', str(args.cc.resolve())]
         result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
         (output / (stem + '.json')).write_text(result.stdout)
         (output / (stem + '.stderr')).write_text(result.stderr)

@@ -1,7 +1,10 @@
 /// NET-11: the host supplies a duplicate IPv6 result followed by IPv4.
 /// Replay must deliver the same list with the resolver disabled.
+#[cfg(hirsel_fault_laws)]
 #[test]
 fn cli_replays_resolution_without_resolver() {
+    use std::time::Duration;
+
     const PROGRAM: &str = r#"fn one_rule(take r: Rule) -> List[Rule] {
     let mut rules: List[Rule] = list.new()
     list.push(mut rules, take r)
@@ -9,7 +12,7 @@ fn cli_replays_resolution_without_resolver() {
 }
 pub fn main(n: Net) -> Result[(), Exit] waits {
     let child = result.unwrap(net.narrow(n, one_rule(Resolve(names: "dup.test"))))
-    let mut ips: List[Ip] = list.with_capacity(4)
+    let mut ips: List[Ip] = list.with_capacity(2)
     result.unwrap(std.net.lookup(child, mut ips, "DUP.TEST.", Never))
     if list.len(ips) != 2 {
         return Error(Exit(status: 31))
@@ -23,8 +26,6 @@ pub fn main(n: Net) -> Result[(), Exit] waits {
     Ok(())
 }
 "#;
-    const RESOLVER: &str =
-        include_str!("../../../../hirsel-core-driver/src/testdata/replay_resolver.c");
 
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
@@ -36,26 +37,11 @@ pub fn main(n: Net) -> Result[(), Exit] waits {
     std::fs::write(app.join("main.hirsel"), PROGRAM).unwrap();
 
     let native = native_options(Backend::Cranelift, dir.path());
-    let source = dir.path().join("resolve.c");
-    use hirsel_core_layout::ObjectFormat;
-    let elf = match crate::host::HOST_TARGET.object_format() {
-        ObjectFormat::Elf => true,
-        ObjectFormat::MachO => false,
-    };
-    let library = dir.path().join(if elf {
-        "libnss_hirsellaw.so.2"
-    } else {
-        "libresolve.dylib"
-    });
-    std::fs::write(&source, RESOLVER).unwrap();
-    command(
-        Command::new(native.link.driver())
-            .args(["-shared", "-fPIC"])
-            .arg(source)
-            .arg("-o")
-            .arg(&library),
-    )
-    .unwrap();
+    use hirsel_test_platform::fault::{Action, Controller, Plan, Point};
+    let compiler = root
+        .join(std::env::var_os("HIRSEL_RESOLVER_FAULT_COMPILER").unwrap())
+        .canonicalize()
+        .unwrap();
     let common = [
         app.display().to_string(),
         "--backend".into(),
@@ -71,40 +57,49 @@ pub fn main(n: Net) -> Result[(), Exit] waits {
         "--store".into(),
         dir.path().join("cache").display().to_string(),
     ];
-    let invoke = |command: &str, args: &[&str]| {
-        let mut call = command
-            .split_ascii_whitespace()
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        call.extend(common.iter().cloned());
-        call.extend(args.iter().map(|&arg| arg.to_owned()));
-        let mut command = hirsel_native_fixtures::process::tape_request_command(&call, dir.path());
-        if elf {
-            let mut paths = vec![dir.path().to_owned()];
-            paths.extend(std::env::split_paths(
-                &std::env::var_os("LD_LIBRARY_PATH").unwrap_or_default(),
-            ));
-            command
-                .env("LD_LIBRARY_PATH", std::env::join_paths(paths).unwrap())
-                .env("HIRSEL_TEST_NSS", "1");
-        } else {
-            command.env("DYLD_INSERT_LIBRARIES", &library);
-        }
-        command
+    let invoke = |invocation, action, words: &[&str], args: &[&str]| {
+        Controller::spawn(
+            Plan {
+                invocation,
+                point: Point::ResolverLookup,
+                action,
+                occurrence: 1,
+            },
+            Duration::from_secs(8),
+            |fd| {
+                let mut command = Command::new(&compiler);
+                command
+                    .arg("--hirsel-fault-resolver")
+                    .arg(fd.to_string())
+                    .args(words)
+                    .args(&common)
+                    .args(args)
+                    .current_dir(dir.path())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped());
+                command
+            },
+        )
+        .unwrap()
     };
     let tape = dir.path().join("resolve.tape");
     let path = tape.to_str().unwrap();
     let rule = "Resolve *.test,2001:db8::1";
-    let record = invoke(
-        "run",
+    let (controller, record) = invoke(
+        1,
+        Action::ResolveFixture,
+        &["run"],
         &["--grant", &format!("Net={rule}"), "--record", path],
-    )
-    .env_remove("HIRSEL_NET11_OFFLINE")
-    .output()
-    .unwrap();
+    );
+    let record = record.wait_with_output().unwrap();
     let record_log = String::from_utf8_lossy(&record.stderr);
     assert_eq!(record.status.code(), Some(0), "{record_log}");
-    assert_eq!(record_log.matches("resolver called\n").count(), 1);
+    controller
+        .receipt()
+        .expect("the broker invoked its ordered provider");
+    controller
+        .finished()
+        .expect("the broker invoked its provider exactly once");
 
     use hirsel_tape_format::{Blocks, Decoder, END, Frame, op::RESOLVE};
     let recorded = std::fs::read(&tape).unwrap();
@@ -135,15 +130,20 @@ pub fn main(n: Net) -> Result[(), Exit] waits {
         "resolve_records_one_issue_and_delivery"
     );
 
-    let replay = invoke("tape replay", &["--tape", path])
-        .env("HIRSEL_NET11_OFFLINE", "1")
-        .output()
-        .unwrap();
-    let replay_log = String::from_utf8_lossy(&replay.stderr);
-    assert!(
-        !replay_log.contains("offline resolver called"),
-        "resolve_replay_makes_no_query: {replay_log}"
+    let (controller, replay) = invoke(
+        2,
+        Action::ResolverOffline,
+        &["tape", "replay"],
+        &["--tape", path],
     );
+    let replay = replay.wait_with_output().unwrap();
+    let replay_log = String::from_utf8_lossy(&replay.stderr);
+    controller
+        .acknowledge()
+        .expect("the offline provider was armed");
+    controller
+        .finished()
+        .expect("replay performed no resolver lookup");
     assert_eq!(
         replay.status.code(),
         Some(0),

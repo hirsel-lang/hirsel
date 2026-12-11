@@ -191,6 +191,8 @@ pub(super) struct LaunchOptions<'a> {
     pub(super) fault_disk: Option<i32>,
     #[cfg(hirsel_fault_laws)]
     pub(super) fault_install: Option<u64>,
+    #[cfg(hirsel_fault_laws)]
+    pub(super) fault_wire: Option<i32>,
     pub(super) install_predecessor: Option<[u8; 32]>,
     pub(super) idle_ms: Option<u64>,
     pub(super) store_id: Option<(u64, u64)>,
@@ -302,6 +304,8 @@ pub(super) unsafe fn parse<'a, const OUTPUT_ONLY: bool>(
     let mut fault_install = None;
     #[cfg(hirsel_fault_laws)]
     let mut fault_disk = None;
+    #[cfg(hirsel_fault_laws)]
+    let mut fault_wire = None;
     let mut install_predecessor = None;
     let mut idle_ms = None;
     let mut store_id = None;
@@ -339,6 +343,18 @@ pub(super) unsafe fn parse<'a, const OUTPUT_ONLY: bool>(
                 .filter(|fd| *fd >= hirsel_test_platform::fault::disk::MIN_FD)
                 .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
             if prefix != 0 || fault_disk.replace(fd).is_some() {
+                return Err(io::Error::from_raw_os_error(libc::EINVAL).into());
+            }
+            prefix += 1;
+            continue;
+        }
+        #[cfg(hirsel_fault_laws)]
+        if let Some(fd) = argument.strip_prefix(crate::wire_law::FLAG) {
+            let fd = std::str::from_utf8(fd)
+                .ok()
+                .and_then(|fd| fd.parse().ok())
+                .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
+            if OUTPUT_ONLY || prefix != 0 || fault_wire.replace(fd).is_some() {
                 return Err(io::Error::from_raw_os_error(libc::EINVAL).into());
             }
             prefix += 1;
@@ -625,6 +641,8 @@ pub(super) unsafe fn parse<'a, const OUTPUT_ONLY: bool>(
         fault_install,
         #[cfg(hirsel_fault_laws)]
         fault_disk,
+        #[cfg(hirsel_fault_laws)]
+        fault_wire,
         install_predecessor,
         idle_ms,
         store_id,

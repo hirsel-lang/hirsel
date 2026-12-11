@@ -84,6 +84,7 @@ MULTI_BUILD_DEV_CASES = {
         "package_dev_releases_held_runs",
     )
 }
+FAULT_RESOLVER_CASE = "native::tests::cli_replays_resolution_without_resolver"
 FAULT_DEV_CASES = {
     case for case in MULTI_BUILD_DEV_CASES
     if "recovers_" in case or case.endswith("::package_dev_releases_held_runs")
@@ -296,12 +297,17 @@ def build_driver(destination, inputs):
             )
 
     fault_cli = cargo_executable(["cargo", "test", *cli, "--lib", "--no-run"], fault_env, test=True)
+    fault_resolver = cargo_executable(
+        ["cargo", "test", "--locked", "--profile", "checked", "-p", COMMAND,
+         "--test", "native_laws", "--no-run"], fault_env, test=True,
+    )
     fault_compiler = cargo_executable(["cargo", "build", *cli_bin, "--bin", "hirsel"], fault_env, test=False)
     subprocess.run(
         ["cargo", "rustc", "--locked", "--profile", "checked", "-p", "hirsel-core-rt", "--lib",
          "--features", "standalone", "--crate-type", "staticlib"], check=True, env=fault_env,
     )
     for name, file in (("fault-cli", fault_cli), ("fault-compiler", fault_compiler),
+                       ("fault-resolver", fault_resolver),
                        ("fault-runtime.a", Path(fault_compiler).parent / "libhirsel_core_rt.a")):
         shutil.copy2(file, destination / name)
 
@@ -411,6 +417,7 @@ def run_driver(source, inputs, shard=0, shards=1):
     env = dict(os.environ, HIRSEL_JOBS="1", HIRSEL_LINK_KIT=str(kit),
                HIRSEL_DEV_TEST_DRIVER=str(source / "compiler"),
                HIRSEL_PACKAGE_FAULT_COMPILER=str(source / "fault-compiler"),
+               HIRSEL_RESOLVER_FAULT_COMPILER=str(source / "fault-compiler"),
                HIRSEL_REQUEST_TEST_HARNESS=str(source / "cli"),
                HIRSEL_PACK_HOST_TEST_HELPER=str(source / "pack_host"),
                HIRSEL_CORE_RT_SCRIPTED_RECORD_ARCHIVE=str(scripted_record),
@@ -444,7 +451,12 @@ def run_driver(source, inputs, shard=0, shards=1):
     fault_cases = set(driver_cases(source / "fault-cli", env, cwd=CLI_DIR))
     if missing := FAULT_DEV_CASES - fault_cases:
         raise SystemExit(f"Fault dev laws missing from the Mac harness: {sorted(missing)}")
-    all_cases = sorted(ordinary_cases + [(case, source / "fault-cli", CLI_DIR) for case in FAULT_DEV_CASES])
+    resolver = source / "fault-resolver"
+    if FAULT_RESOLVER_CASE not in driver_cases(resolver, env, cwd=COMMAND_DIR):
+        raise SystemExit(f"Resolver law missing from the Mac harness: {FAULT_RESOLVER_CASE}")
+    all_cases = sorted(ordinary_cases
+                       + [(case, source / "fault-cli", CLI_DIR) for case in FAULT_DEV_CASES]
+                       + [(FAULT_RESOLVER_CASE, resolver, COMMAND_DIR)])
     cases = all_cases[shard::shards]
     if not cases:
         raise SystemExit(f"Empty shard {shard} of {shards} for {len(all_cases)} driver cases")

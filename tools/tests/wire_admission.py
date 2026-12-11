@@ -126,13 +126,13 @@ def stand_in_welcome(caller, now):
     """A Welcome granting four calls and 1 MiB, with no launch identity to check."""
     credit = u64(4) + u64(1048576) + u32(4) + u64(1048576)
     return (u32(4) + caller + u64(0) + credit + u32(1048576) + u64(1048576) + blob(b'') + blob(b'')
-            + u64(0) + u64(now) + u64(5184000000) + bytes(20))
+            + u64(0) + u64(now) + u64(5184000000) + bytes(36))
 
 
 def call(stream, p, slot=0, arg=b'', deadline=10000):
-    """A Call frame holding one recovered item and no local items."""
+    """A Call frame with one complete StreamStart and no settled cursors."""
     item = u64(TEST_BIRTH) + u64(stream) + u64(p) + u32(slot) + u32(deadline) + blob(arg) + u32(0)
-    return u32(1) + u32(1) + item + u32(0)
+    return u32(1) + u32(1) + u32(0) + u32(len(arg)) + item + u32(0)
 
 
 class Decode:
@@ -190,11 +190,12 @@ class Decode:
             assert (self.word(), self.word(8)) == (0, 0)
         if tag == 4:
             # Caller, epoch, CallCredit, frame limit, budget, launch digest, target,
-            # n_place, keyed time, retention and the Store domain.
+            # n_place, keyed time, retention, Store domain and queue limits.
             out = ('welcome', (self.word(1), self.blob()), self.word(8),
                    (self.word(8), self.word(8), self.word(), self.word(8)), self.word(), self.word(8),
                    self.blob(), self.blob(), self.word(8), self.word(8), self.word(8))
             self.word(20)
+            self.word(16)
         elif tag == 5:
             entry = self.word()
             out = ('placed', entry) if entry == 2 else ('placed', entry, self.word())
@@ -229,6 +230,7 @@ class Decode:
             out = ('reset', version, [self.done() for _ in range(self.word())])
         if tag in (6, 8):
             assert self.word() == 0, 'unexpected local outcomes'
+            assert self.word() == 0, 'unexpected queued outcomes'
         assert self.at == len(self.b), (out, self.at, len(self.b))
         return out
 
@@ -755,8 +757,8 @@ def cli_mcp_drive():
 
 
 def cli_mcp_lost_reply():
-    # The server runs with the WIRE_CUT_OUTCOME socket shim: the first
-    # outcome-only Batch fails before any byte leaves, after the write is durable.
+    # The first outcome-only Batch fails at the TCP writer before any byte
+    # leaves, after the write is durable.
     # Drive reports LocallyUnknown with guidance and does not send again: the
     # row holds the value written once, at the next version after the empty Store.
     with published_place() as (url, _):
@@ -769,6 +771,7 @@ def cli_mcp_lost_reply():
             assert 'deliveryVersion' not in fate and 'Read the Place' in fate['guidance'], fate
             contents = drive.request('resources/read', {'uri': 'hirsel://place/admission/own_row'})['contents']
             cut = json.loads(contents[0]['text'])
+            assert cut['version'] == BASE + COMMIT, cut
             assert cut['rows'] == own_rows({'tag': 'Some', 'value': 5}), cut
             drive.close()
         finally:
@@ -793,9 +796,11 @@ def supplied_id_never_rotates():
                 welcome = stand_in_welcome(bytes([2]) + blob(b'one-caller'), t + 6000000000)
                 s.sendall(frame(2, welcome, masked=False) + frame(2, u32(5) + u32(0) + u32(0), masked=False))
                 op, payload = read_frame(s, masked=True)
-                assert op == 2 and payload[:36] == u32(1) + u32(1) + u64(t) + u64(n) + u64(0) + u32(0), payload
+                assert op == 2 and payload[:8] == u32(1) + u32(1), payload
+                assert payload[8:12] == u32(0), payload
+                assert payload[16:44] == u64(t) + u64(n) + u64(0) + u32(0), payload
                 done = u64(t) + u64(n) + u64(0) + u32(2) + u32(7)
-                s.sendall(frame(2, u32(6) + u64(0) + u32(0) + u64(0) + u32(0) + u32(1) + done + u32(0), masked=False))
+                s.sendall(frame(2, u32(6) + u64(0) + u32(0) + u64(0) + u32(0) + u32(1) + done + u32(0) + u32(0), masked=False))
                 assert read_frame(s, masked=True)[0] == 8
             out, err = process.communicate(timeout=10)
             assert process.returncode == 1 and json.loads(out) == {
@@ -957,15 +962,9 @@ def main():
             continue
         if args.server is None:
             p.error('--server is required for the admission cases')
-        temporary = TemporaryDirectory(prefix='wire-cut-') if name in ('resend_same_p', 'cli_mcp_lost_reply') else None
-        environment = None
-        if temporary:
-            shim = Path(temporary.name) / 'socket.so'
-            fixture = Path(__file__).resolve().parents[2] / 'core/tools/std_socket.c'
-            subprocess.run(['cc', '-shared', '-fPIC', '-DWIRE_CUT_OUTCOME', str(fixture), '-ldl', '-o', str(shim)], check=True)
-            environment = os.environ | {'LD_PRELOAD': str(shim)}
+        fault = 'outcome' if name in ('resend_same_p', 'cli_mcp_lost_reply') else None
         global PORT
-        process, PORT = start_listening(args.server, name, str(TEST_BIRTH), env=environment)
+        process, PORT = start_listening(args.server, name, str(TEST_BIRTH), fault=fault)
         try:
             wait_ready(process, PORT)
             TRACE.clear()
@@ -977,6 +976,8 @@ def main():
                     assert refused.wait(timeout=8) == 0, 'mandatory control budget was not refused at serve'
                 finally:
                     stop_process(refused)
+            if fault:
+                stop_process(process, grace=30)
             rows.append({'law': name, 'passed': True})
             print(f'{name}: PASS', flush=True)
         except Exception as error:
@@ -986,8 +987,6 @@ def main():
         finally:
             # A server that stopped reading ignores SIGTERM too; its law has already failed.
             stop_process(process, grace=30)
-            if temporary:
-                temporary.cleanup()
             stderr = process.stderr.read().decode(errors='replace')
             if stderr:
                 print(stderr[-3000:], flush=True)

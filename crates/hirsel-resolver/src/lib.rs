@@ -57,30 +57,40 @@ pub fn getaddrinfo(name: &CStr, capacity: usize) -> Answer {
         code => return Err(Failure::Resolver(code)),
     }
     let list = AddrInfo(head);
-    let mut entry = list.0;
-    let mut addresses = Vec::new();
+    Ok(distinct_addresses(
+        std::iter::successors(std::ptr::NonNull::new(list.0), |entry| {
+            // SAFETY: the list owns all records until iteration is complete.
+            std::ptr::NonNull::new(unsafe { entry.as_ref() }.ai_next)
+        })
+        .filter_map(|entry| {
+            // SAFETY: getaddrinfo supplies initialized addresses for these families.
+            let item = unsafe { entry.as_ref() };
+            match item.ai_family {
+                libc::AF_INET => {
+                    let v4 = unsafe { &*item.ai_addr.cast::<libc::sockaddr_in>() };
+                    Some(Ipv4Addr::from(u32::from_be(v4.sin_addr.s_addr)).into())
+                }
+                libc::AF_INET6 => {
+                    let v6 = unsafe { &*item.ai_addr.cast::<libc::sockaddr_in6>() };
+                    Some(Ipv6Addr::from(v6.sin6_addr.s6_addr).into())
+                }
+                _ => None,
+            }
+        }),
+        capacity,
+    ))
+}
+
+fn distinct_addresses(ordered: impl IntoIterator<Item = IpAddr>, capacity: usize) -> Vec<IpAddr> {
     let mut seen = std::collections::HashSet::new();
-    while addresses.len() < capacity && !entry.is_null() {
-        // SAFETY: getaddrinfo owns a list of live records, each pointing to
-        // its initialized address structure for the reported family.
-        let item = unsafe { &*entry };
-        let address = match item.ai_family {
-            libc::AF_INET => {
-                let v4 = unsafe { &*item.ai_addr.cast::<libc::sockaddr_in>() };
-                Some(Ipv4Addr::from(u32::from_be(v4.sin_addr.s_addr)).into())
-            }
-            libc::AF_INET6 => {
-                let v6 = unsafe { &*item.ai_addr.cast::<libc::sockaddr_in6>() };
-                Some(Ipv6Addr::from(v6.sin6_addr.s6_addr).into())
-            }
-            _ => None,
-        };
-        if let Some(address) = address
-            && seen.insert(address)
-        {
-            addresses.push(address);
-        }
-        entry = item.ai_next;
-    }
-    Ok(addresses)
+    ordered
+        .into_iter()
+        .filter(|address| seen.insert(*address))
+        .take(capacity)
+        .collect()
+}
+
+#[cfg(hirsel_fault_laws)]
+pub fn fixture_answer(ordered: impl IntoIterator<Item = IpAddr>, capacity: usize) -> Answer {
+    Ok(distinct_addresses(ordered, capacity))
 }

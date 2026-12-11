@@ -16,6 +16,7 @@ pub mod docs;
 pub(crate) mod eval;
 #[cfg(hirsel_fault_laws)]
 pub fn arm_faults(args: &mut Vec<String>) -> std::io::Result<()> {
+    hirsel_launch::resolver::arm(args)?;
     hirsel_pkg::fs::arm_lock_faults(args)?;
     hirsel_cli_launcher::fault::arm_dev(args)
 }

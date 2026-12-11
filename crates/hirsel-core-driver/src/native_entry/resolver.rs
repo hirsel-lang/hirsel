@@ -50,17 +50,13 @@ mod tests {
 
     #[test]
     fn launch_ceiling_and_host_resolver_agree() {
-        use hirsel_core_layout::Os;
-        let nss = match crate::host::HOST_TARGET.os() {
-            Os::Linux => true,
-            Os::Macos | Os::Ios => false,
-        };
+        let nss = hirsel_test_platform::resolver::has_nss_oracle();
         if nss && std::env::var_os("HIRSEL_TEST_NSS").is_none() {
             // Configure NSS only in the isolated test process. Other tests and
             // the host's nsswitch.conf retain their normal resolver order.
             let dir = tempfile::tempdir().unwrap();
             let source = dir.path().join("hosts.c");
-            std::fs::write(&source, include_str!("../testdata/replay_resolver.c")).unwrap();
+            std::fs::write(&source, include_str!("../testdata/resolver_nss.c")).unwrap();
             let link = crate::test_fixtures::test_link();
             assert!(
                 Command::new(link.driver())
@@ -101,7 +97,7 @@ mod tests {
             );
             return;
         }
-        hirsel_test_platform::resolver::configure();
+        hirsel_test_platform::resolver::configure_nss_oracle();
         let fixture = std::env::var_os("HIRSEL_TEST_NSS").is_some();
         let endpoint = if fixture { "sts.test" } else { "localhost" };
         let source =

@@ -9,7 +9,10 @@ use std::time::Duration;
 
 pub mod disk;
 mod durability;
+#[path = "host/wire_fault.rs"]
+mod wire;
 pub use durability::{Barrier, Identity};
+pub use wire::Wire;
 
 const VERSION: [u8; 4] = *b"HFL1";
 pub const CONTROLLER_FLAG: &str = "--hirsel-fault-controller";
@@ -30,6 +33,9 @@ pub enum Point {
     CommitBefore = 8,
     CommitAfter = 9,
     PackageLock = 10,
+    WireAccept = 11,
+    WireOutcome = 12,
+    ResolverLookup = 13,
 }
 
 impl Point {
@@ -45,6 +51,9 @@ impl Point {
             8 => Self::CommitBefore,
             9 => Self::CommitAfter,
             10 => Self::PackageLock,
+            11 => Self::WireAccept,
+            12 => Self::WireOutcome,
+            13 => Self::ResolverLookup,
             _ => return Err(invalid()),
         })
     }
@@ -54,6 +63,8 @@ impl Point {
             Self::InstallBeforeClaim | Self::InstallClosedBeforeReply => Role::Installer,
             Self::DevStateBeforeRename => Role::Dev,
             Self::PackageLock => Role::PackageLock,
+            Self::WireAccept | Self::WireOutcome => Role::Wire,
+            Self::ResolverLookup => Role::Resolver,
             _ => Role::Distribution,
         }
     }
@@ -66,6 +77,8 @@ pub enum Role {
     Installer = 2,
     Distribution = 3,
     PackageLock = 4,
+    Wire = 5,
+    Resolver = 6,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -81,6 +94,10 @@ pub enum Action {
     Observe = 8,
     OmitFileSync = 9,
     OmitDirectorySync = 10,
+    SmallSendBuffer = 11,
+    BrokenPipe = 12,
+    ResolveFixture = 13,
+    ResolverOffline = 14,
 }
 
 impl Action {
@@ -101,13 +118,23 @@ impl Action {
             (PackageLock, 8) => Self::Observe,
             (PackageLock, 9) => Self::OmitFileSync,
             (PackageLock, 10) => Self::OmitDirectorySync,
+            (WireAccept, 11) => Self::SmallSendBuffer,
+            (WireOutcome, 12) => Self::BrokenPipe,
+            (ResolverLookup, 13) => Self::ResolveFixture,
+            (ResolverLookup, 14) => Self::ResolverOffline,
             _ => return Err(invalid()),
         })
     }
 
     pub fn apply(self) -> io::Result<()> {
         let errno = match self {
-            Self::Hold | Self::Observe | Self::OmitFileSync | Self::OmitDirectorySync => {
+            Self::Hold
+            | Self::Observe
+            | Self::OmitFileSync
+            | Self::OmitDirectorySync
+            | Self::SmallSendBuffer
+            | Self::ResolveFixture
+            | Self::ResolverOffline => {
                 return Err(invalid());
             }
             Self::Exit => std::process::exit(121),
@@ -120,6 +147,7 @@ impl Action {
             Self::CrossDevice => libc::EXDEV,
             Self::Io => libc::EIO,
             Self::Access => libc::EACCES,
+            Self::BrokenPipe => libc::EPIPE,
         };
         Err(io::Error::from_raw_os_error(errno))
     }
@@ -135,6 +163,10 @@ pub struct Plan {
 
 impl Plan {
     pub fn send(self, mut socket: &UnixStream) -> io::Result<()> {
+        self.encode(&mut socket)
+    }
+
+    fn encode(self, out: &mut impl Write) -> io::Result<()> {
         let mut bytes = [0; 16];
         bytes[..4].copy_from_slice(&VERSION);
         bytes[4..12].copy_from_slice(&self.invocation.to_le_bytes());
@@ -142,7 +174,7 @@ impl Plan {
         bytes[13] = self.action as u8;
         bytes[14..16].copy_from_slice(&self.occurrence.to_le_bytes());
         Self::decode(bytes)?;
-        socket.write_all(&bytes)
+        out.write_all(&bytes)
     }
 
     pub fn receive(mut socket: &UnixStream) -> io::Result<Self> {
@@ -176,7 +208,11 @@ impl Plan {
             return Err(invalid());
         }
         let point = Point::decode(point)?;
-        if point == Point::PackageLock && occurrence != 1 {
+        if matches!(
+            point,
+            Point::PackageLock | Point::WireAccept | Point::ResolverLookup
+        ) && occurrence != 1
+        {
             return Err(invalid());
         }
         Ok(Self {
@@ -204,7 +240,9 @@ pub unsafe fn inherit(fd: RawFd) -> io::Result<UnixStream> {
     }
     // SAFETY: the descriptor exists and is transferred by the caller.
     let socket = unsafe { UnixStream::from_raw_fd(fd) };
-    socket.peer_addr()?;
+    if !socket.peer_addr()?.is_unnamed() || !socket.local_addr()?.is_unnamed() {
+        return Err(invalid());
+    }
     // SAFETY: the socket now owns this descriptor.
     if unsafe { libc::fcntl(socket.as_raw_fd(), libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
         return Err(io::Error::last_os_error());
@@ -277,15 +315,36 @@ impl Controller {
     }
 
     pub fn receipt(&self) -> io::Result<Option<InstallScope>> {
-        let mut bytes = [0; 3];
+        self.acknowledge()?;
+        self.reached()
+    }
+
+    pub fn acknowledge(&self) -> io::Result<()> {
+        let mut byte = [0; 1];
+        (&self.socket).read_exact(&mut byte)?;
+        if byte != [0] {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    pub fn reached(&self) -> io::Result<Option<InstallScope>> {
+        let mut bytes = [0; 2];
         (&self.socket).read_exact(&mut bytes)?;
         let role = self.plan.point.role();
-        if bytes != [0, 1, role as u8] || Plan::receive(&self.socket)? != self.plan {
+        if bytes != [1, role as u8] || Plan::receive(&self.socket)? != self.plan {
             return Err(invalid());
         }
         (role == Role::Installer)
             .then(|| InstallScope::receive(&self.socket))
             .transpose()
+    }
+
+    pub fn finished(&self) -> io::Result<()> {
+        match (&self.socket).read(&mut [0])? {
+            0 => Ok(()),
+            _ => Err(invalid()),
+        }
     }
 
     pub fn refused(&self) -> io::Result<()> {
@@ -327,6 +386,29 @@ impl Armed {
             std::process::exit(122);
         }
         self.plan.action.apply()
+    }
+
+    pub(crate) fn require_controller(&self) -> io::Result<()> {
+        let mut peer = self.socket.try_clone()?;
+        peer.set_read_timeout(None)?;
+        std::thread::Builder::new()
+            .name("hirsel-fault-controller".into())
+            .spawn(move || {
+                // Both subjects have a fixed launch plan. Any new message,
+                // read failure or EOF means controller custody is lost.
+                let _ = peer.read_exact(&mut [0]);
+                std::process::exit(122);
+            })?;
+        Ok(())
+    }
+
+    pub(crate) fn report(&self, detail: &[u8]) -> io::Result<()> {
+        let mut bytes = [0; 39];
+        let mut out = bytes.as_mut_slice();
+        out.write_all(&[1, self.plan.point.role() as u8])?;
+        self.plan.encode(&mut out)?;
+        out.write_all(detail)?;
+        (&self.socket).write_all(&bytes[..18 + detail.len()])
     }
 
     pub fn plan(&self) -> Plan {

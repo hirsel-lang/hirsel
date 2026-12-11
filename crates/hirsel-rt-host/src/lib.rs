@@ -53,3 +53,6 @@ pub mod zero;
 
 use hirsel_rt_kernel::Context;
 use host::unix_api as os_unix;
+
+#[cfg(hirsel_fault_laws)]
+mod wire_law;

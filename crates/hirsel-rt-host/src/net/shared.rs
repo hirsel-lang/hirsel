@@ -456,8 +456,19 @@ unsafe fn send_live(set: &mut Set, name: u64, whole: bool, prefix: &[u8], tail: 
             if whole {
                 return Answer::Failed(crate::os_net::error(libc::EINVAL));
             }
-            return match (*files).sockets.shared_send(source, prefix, tail) {
-                SharedSent::Committed(n) => Answer::Committed(n as u64),
+            let sockets = &mut (*files).sockets;
+            #[cfg(hirsel_fault_laws)]
+            let remaining = match crate::wire_law::before_write(sockets, source, prefix, tail) {
+                Ok(remaining) => remaining,
+                Err(errno) => return Answer::Failed(failed(errno)),
+            };
+            return match sockets.shared_send(source, prefix, tail) {
+                SharedSent::Committed(n) => {
+                    #[cfg(hirsel_fault_laws)]
+                    crate::wire_law::written(sockets, source, remaining, n);
+                    Answer::Committed(n as u64)
+                }
+
                 SharedSent::Blocked => Answer::Blocked,
                 SharedSent::Failed(errno) => Answer::Failed(failed(errno)),
             };

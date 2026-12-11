@@ -20,10 +20,13 @@ def main():
                         help='hirsel executable (installed toolchain for cli_dev_restores_subscription)')
     parser.add_argument('--runtime', type=Path, default=os.environ.get('HIRSEL_CORE_RT_ARCHIVE'))
     parser.add_argument('--backend', choices=['cranelift', 'llvm'], default='cranelift')
-    parser.add_argument('--case', choices=['resend_same_p', 'cli_dev_restores_subscription'])
+    parser.add_argument('--fault-install', type=Path, default=os.environ.get('HIRSEL_WIRE_FAULT_INSTALL'))
+    parser.add_argument('--case', choices=['resend_same_p', 'cli_mcp_lost_reply', 'cli_dev_restores_subscription'])
     args = parser.parse_args()
     if args.runtime is None and args.case != 'cli_dev_restores_subscription':
         parser.error('pass --runtime or set HIRSEL_CORE_RT_ARCHIVE')
+    if args.fault_install is None and args.case != 'cli_dev_restores_subscription':
+        parser.error('pass --fault-install or set HIRSEL_WIRE_FAULT_INSTALL')
     compiler = args.compiler.resolve()
     runtime = str(args.runtime.resolve()) if args.runtime else None
     with tempfile.TemporaryDirectory(prefix='wire-gate-') as tmp:
@@ -37,13 +40,15 @@ def main():
         admission = [sys.executable, str(TESTS / 'wire_admission.py'), '--compiler', str(compiler)]
         if runtime is not None:
             admission += ['--runtime', runtime]
+        if args.fault_install:
+            build += ['--fault-install', str(args.fault_install.resolve())]
         if args.case:
             report = out / 'case.json'
             command = admission + ['--case', args.case, '--report', str(report)]
             receipt = dict(case=args.case, verdict='fail', checkpoint='build the selected fixture',
                            backend=args.backend)
             try:
-                if args.case == 'resend_same_p':
+                if args.case in ('resend_same_p', 'cli_mcp_lost_reply'):
                     subprocess.run(build + ['--admission-only'], cwd=ROOT, check=True)
                     command += ['--server', fixture('admission')]
                 receipt['checkpoint'] = 'admission assertions'

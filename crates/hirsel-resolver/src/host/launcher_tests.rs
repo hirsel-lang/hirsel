@@ -31,7 +31,10 @@ fn child_lookups_past_the_host_pool_queue_or_refuse_without_threads() {
         instance,
         rules: vec![crate::ResolveRule::new("*.flood.test").unwrap()],
         endpoints: Default::default(),
+        #[cfg(not(hirsel_fault_laws))]
         lookup: held,
+        #[cfg(hirsel_fault_laws)]
+        lookup: Arc::new(held),
     };
     thread::spawn(move || serve(host, broker));
     let client = Client::new(child, instance);

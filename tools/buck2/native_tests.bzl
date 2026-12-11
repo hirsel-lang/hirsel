@@ -83,6 +83,13 @@ def hirsel_core_driver_native_test(name, data, case_filter = "native::tests::", 
     )
     host_targets = []
     for case in cases:
+        case_common = common
+        if case == "native::tests::cli_replays_resolution_without_resolver":
+            case_common = dict(common, harness = "//:resolver-fault-law-harness", files_env = {
+                "HIRSEL_CORE_RT_ARCHIVE": files_env["HIRSEL_CORE_RT_ARCHIVE"],
+                "HIRSEL_CORE_RT_RECORD_ARCHIVE": files_env["HIRSEL_CORE_RT_RECORD_ARCHIVE"],
+                "HIRSEL_RESOLVER_FAULT_COMPILER": "//:hirsel-cli-fault-laws",
+            })
         target = host_case_target(name, "openat2", case)
         environment = {"HIRSEL_TEST_DEDICATED_CASE": case}
         if case in NATIVE_EXEC_TEST_CASES:
@@ -96,7 +103,7 @@ def hirsel_core_driver_native_test(name, data, case_filter = "native::tests::", 
             pool = False,
             extra_env = environment,
             test_binary = name,
-            **common
+            **case_common
         )
     if cases or included:
         _suite(name = name + "-openat2", tests = host_targets + [target + "-openat2" for target in included],

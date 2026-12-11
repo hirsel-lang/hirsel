@@ -68,6 +68,8 @@ impl Ceiling {
                 .collect::<io::Result<_>>()?,
             self.endpoints.clone(),
         );
+        #[cfg(hirsel_fault_laws)]
+        let broker = broker.with_lookup(fault_lookup::provider());
         thread::Builder::new()
             .name("hirsel-resolver-channel".into())
             .spawn(move || wire::serve(host, broker))?;
@@ -99,6 +101,11 @@ impl Ceiling {
         Ok(())
     }
 }
+
+#[cfg(hirsel_fault_laws)]
+mod fault_lookup;
+#[cfg(hirsel_fault_laws)]
+pub use fault_lookup::arm;
 
 #[cfg(test)]
 #[path = "resolver_tests.rs"]

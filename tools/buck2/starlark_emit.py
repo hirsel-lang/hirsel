@@ -160,6 +160,9 @@ def std_schema_vector_expr() -> str:
 
 
 def emit_native_driver_and_llvm_gates(out: list[str], std_schema_vectors: str) -> None:
+    emit(out, "configured_alias", name="resolver-fault-law-harness",
+         actual="//:hirsel-driver-tests-test-native_laws-harness",
+         platform="//tools/buck2:checked-fault-laws")
     emit(out, "hirsel_core_driver_native_test", name="core-driver-native", harness="hirsel-driver-tests-test-native_laws", cwd="crates/hirsel-driver-tests",
          included=[":core-driver-record-native", ":core-driver-backend-native"],
          included_pool=[":core-driver-runner-native"],

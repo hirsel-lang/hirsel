@@ -1,7 +1,12 @@
 """Stop only a direct endpoint child started by these wire qualification scripts."""
+import errno
+import fcntl
 import os
 from pathlib import Path
 import queue
+import secrets
+import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -40,9 +45,53 @@ def read_port(process, timeout=8):
     return port
 
 
-def start_listening(path, *args, env=None, stderr=subprocess.PIPE):
-    process = subprocess.Popen([str(Path(path).resolve()), *map(str, args)], stdout=subprocess.PIPE,
-                               stderr=stderr, env=env)
+class WireController:
+    def __init__(self, outcome):
+        self.socket, peer = socket.socketpair()
+        self.socket.settimeout(8)
+        self.outcome = outcome
+        operation = 12 if outcome else 11
+        self.plan = struct.pack('<4sQBBH', b'HFL1', secrets.randbits(64) or 1, operation, operation, 1)
+        with peer:
+            self.fd = fcntl.fcntl(peer, fcntl.F_DUPFD_CLOEXEC, 32)
+        self.socket.sendall(self.plan)
+
+    def verify(self):
+        with self.socket, self.socket.makefile('rb') as receipts:
+            assert receipts.read(1) == b'\0', 'wire controller was not acknowledged'
+            accepted = set()
+            cuts = []
+            while header := receipts.read(18):
+                assert header == b'\x01\x05' + self.plan, header
+                operation, connection, result, detail, written = struct.unpack('<BQiiI', receipts.read(21))
+                if operation == 1:
+                    effective = 8192 if sys.platform.startswith('linux') else 4096
+                    assert connection == len(accepted) + 1 and (result, detail, written) == (0, effective, 0)
+                    accepted.add(connection)
+                else:
+                    assert operation == 2 and connection in accepted
+                    assert (result, detail, written) == (-1, errno.EPIPE, 0)
+                    cuts.append(connection)
+            assert accepted, 'no verified TCP accept'
+            assert len(cuts) == int(self.outcome), cuts
+
+
+def start_listening(path, *args, env=None, stderr=subprocess.PIPE, fault=None):
+    command = [str(Path(path).resolve())]
+    controller = WireController(outcome=fault == 'outcome') if fault else None
+    if controller:
+        command.append(f'--hirsel-fault-wire={controller.fd}')
+    try:
+        process = subprocess.Popen([*command, *map(str, args)], stdout=subprocess.PIPE,
+                                   stderr=stderr, env=env, pass_fds=(controller.fd,) if controller else ())
+    except BaseException:
+        if controller:
+            controller.socket.close()
+        raise
+    finally:
+        if controller:
+            os.close(controller.fd)
+    process.wire_controller = controller
     try:
         return process, read_port(process)
     except BaseException:
@@ -51,6 +100,16 @@ def start_listening(path, *args, env=None, stderr=subprocess.PIPE):
 
 
 def stop_process(process, grace=None):
+    controller = getattr(process, 'wire_controller', None)
+    process.wire_controller = None
+    try:
+        return _stop_process(process, grace)
+    finally:
+        if controller:
+            controller.verify()
+
+
+def _stop_process(process, grace=None):
     """SIGTERM the child and wait; with `grace`, SIGKILL it if it is still running after
     `grace` seconds (a wedged server that ignores SIGTERM) and return False."""
     if process.poll() is not None:
