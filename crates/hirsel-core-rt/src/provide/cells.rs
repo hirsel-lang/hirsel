@@ -24,6 +24,7 @@ pub(crate) struct Table {
     words: HashMap<usize, hirsel_rt_host::host_file::CellWords>,
     free: [Vec<usize>; 7],
     next: u64,
+    next_clock_id: u64,
 }
 
 /// The run's cell slots, each charged cell's payer and amount (`cells`).
@@ -244,6 +245,10 @@ impl Cells {
         }
         table.next += 1;
         let generation = table.next;
+        if let Cell::Clock(clock) = &cell {
+            lock(clock).id = hirsel_rt_kernel::sim_hooks::SimClockId(table.next_clock_id);
+            table.next_clock_id += 1;
+        }
         let address = match table.free[kind].pop() {
             Some(address) => {
                 // SAFETY: the table owns the slot; its kind matches.
@@ -312,6 +317,10 @@ impl Cells {
             lock(p).root = root;
             root
         } else {
+            if let Cell::Clock(clock) = &cell {
+                lock(clock).id = hirsel_rt_kernel::sim_hooks::SimClockId(table.next_clock_id);
+                table.next_clock_id += 1;
+            }
             table.next
         };
         let reused = table.free[kind].pop();

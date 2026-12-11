@@ -51,7 +51,7 @@ pub unsafe extern "C" fn hirsel_core_inbox_drop(context: *mut Context, inbox: *m
         }
         let key = inbox.addr();
         if let Some(held) = h.take_guest_charge() {
-            u.charges().retained.insert(key, held);
+            u.charges().insert_retained(key, held);
         }
         // With no client left the cleaning is the owner's own release: it
         // takes through the notice, which refunds the retained charge.

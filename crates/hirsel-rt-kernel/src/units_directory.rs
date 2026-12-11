@@ -38,6 +38,7 @@ pub struct UnitDirectory {
 }
 
 pub(super) struct RootOwner {
+    pub(super) order: crate::sim_hooks::SimEventSeq,
     pub(super) execution: Arc<crate::run_stop::Execution>,
     pub(super) ended: Box<dyn FnOnce() + Send>,
     pub(super) units: usize,
@@ -45,8 +46,10 @@ pub(super) struct RootOwner {
 
 struct Claims {
     hosted: std::collections::HashMap<usize, RootOwner>,
-    /// Each execution's live Unit slots, so its stop wakes only its own.
-    members: std::collections::HashMap<usize, std::collections::HashSet<u32>>,
+    /// Each execution's live Unit slots in canonical ascending order, so its
+    /// stop wakes only its own in deterministic order (never `HashSet` random order).
+    members: std::collections::HashMap<usize, std::collections::BTreeSet<u32>>,
+    next_hosted: u64,
     first_generation: u32,
     next_generation: u64,
     admitting: bool,
@@ -92,6 +95,7 @@ impl UnitDirectory {
             claims: Mutex::new(Claims {
                 hosted: Default::default(),
                 members: Default::default(),
+                next_hosted: 0,
                 first_generation,
                 next_generation: u64::from(first_generation),
                 admitting: false,
@@ -169,7 +173,7 @@ impl UnitDirectory {
     }
 
     pub(super) fn close_admission(&self) {
-        let owners = {
+        let mut owners = {
             let mut claims = self
                 .claims
                 .lock()
@@ -178,11 +182,12 @@ impl UnitDirectory {
             claims
                 .hosted
                 .values()
-                .map(|root| root.execution.clone())
+                .map(|root| (root.order, root.execution.clone()))
                 .collect::<Vec<_>>()
         };
+        owners.sort_unstable_by_key(|(order, _)| *order);
         // A stop wakes through this directory, so release the claims lock first.
-        for owner in owners {
+        for (_, owner) in owners {
             owner.request_host_stop();
         }
         if LIVE.load(Ordering::SeqCst) == 0 {
@@ -464,9 +469,12 @@ pub fn admit_root(
             .units
             .claim_locked(&mut claims, key)
             .map_err(|_| std::io::ErrorKind::WouldBlock)?;
+        let order = crate::sim_hooks::SimEventSeq(claims.next_hosted);
+        claims.next_hosted += 1;
         claims.hosted.insert(
             key,
             RootOwner {
+                order,
                 execution: execution.clone(),
                 ended,
                 units: 1,
@@ -643,5 +651,84 @@ impl<T> Drop for OnceBox<T> {
             // SAFETY: the record's last owner frees what get_or_init installed.
             drop(unsafe { Box::from_raw(installed) });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sim_hooks::SimEventSeq;
+
+    #[test]
+    fn claims_members_iterate_in_canonical_ascending_slot_order() {
+        let mut claims = Claims {
+            hosted: Default::default(),
+            members: Default::default(),
+            next_hosted: 0,
+            first_generation: 1,
+            next_generation: 1,
+            admitting: true,
+            next: 0,
+            spare: Vec::new(),
+        };
+        let execution = 0xdead_beefusize;
+        for slot in [42u32, 3, 19, 0, 7, 100, 1] {
+            claims.join(execution, UnitKey::new(slot, 1));
+        }
+        let ordered: Vec<u32> = claims
+            .members
+            .get(&execution)
+            .into_iter()
+            .flatten()
+            .copied()
+            .collect();
+        assert_eq!(ordered, vec![0, 1, 3, 7, 19, 42, 100]);
+
+        claims.leave(execution, 19);
+        let after_leave: Vec<u32> = claims
+            .members
+            .get(&execution)
+            .into_iter()
+            .flatten()
+            .copied()
+            .collect();
+        assert_eq!(after_leave, vec![0, 1, 3, 7, 42, 100]);
+    }
+
+    #[test]
+    fn hosted_close_order_follows_admission_seq_not_pointer_address() {
+        let mut claims = Claims {
+            hosted: Default::default(),
+            members: Default::default(),
+            next_hosted: 0,
+            first_generation: 1,
+            next_generation: 1,
+            admitting: true,
+            next: 0,
+            spare: Vec::new(),
+        };
+        // Insert with descending synthetic pointer keys; admission order must win.
+        let keys = [0x9000_0000usize, 0x1000, 0x5000_0000];
+        for key in keys {
+            let order = SimEventSeq(claims.next_hosted);
+            claims.next_hosted += 1;
+            claims.hosted.insert(
+                key,
+                RootOwner {
+                    order,
+                    execution: Arc::new(crate::run_stop::Execution::standalone()),
+                    ended: Box::new(|| {}),
+                    units: 1,
+                },
+            );
+        }
+        let mut ordered: Vec<(SimEventSeq, usize)> = claims
+            .hosted
+            .iter()
+            .map(|(&addr, root)| (root.order, addr))
+            .collect();
+        ordered.sort_unstable_by_key(|(order, _)| *order);
+        let addrs: Vec<usize> = ordered.into_iter().map(|(_, addr)| addr).collect();
+        assert_eq!(addrs, keys);
     }
 }

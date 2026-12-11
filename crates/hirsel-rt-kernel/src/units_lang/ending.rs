@@ -29,7 +29,7 @@ pub unsafe fn end_take(u: &mut LangUnit, h: &mut HelperH) {
     };
     drop(taken);
     for &(key, bytes) in &ended.survivors {
-        u.charges().retained.insert(key, held.split(bytes));
+        u.charges().insert_retained(key, held.split(bytes));
     }
     #[cfg(feature = "record")]
     if !ended.replay_survivors.is_empty() {

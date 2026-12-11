@@ -275,6 +275,8 @@ unsafe fn idle(context: *mut Context, hand: u64, site: u64, mode: u8) -> Outcome
 
 #[derive(Default)]
 pub(super) struct ClockCell {
+    /// Deterministic per-run clock identity used for canonical quiescence ordering.
+    pub(super) id: hirsel_rt_kernel::sim_hooks::SimClockId,
     pub(super) mono: u64,
     pub(super) boot: u64,
     pub(super) wall: u64,

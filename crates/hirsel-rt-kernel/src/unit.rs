@@ -118,15 +118,49 @@ pub struct Wake {
 }
 static WAKE: std::sync::OnceLock<Wake> = std::sync::OnceLock::new();
 
+#[cfg(feature = "sim-world")]
+thread_local! {
+    static SIM_WAKE: Cell<Option<&'static Wake>> = const { Cell::new(None) };
+}
+
+/// Restores the previously installed simulated `Wake` callbacks when dropped.
+#[cfg(feature = "sim-world")]
+pub struct SimWakeGuard {
+    previous: Option<&'static Wake>,
+}
+
+#[cfg(feature = "sim-world")]
+impl Drop for SimWakeGuard {
+    fn drop(&mut self) {
+        SIM_WAKE.set(self.previous);
+    }
+}
+
+/// Install simulated `Wake` callbacks on the current thread until the guard drops.
+#[cfg(feature = "sim-world")]
+pub fn install_sim_wake(ops: &'static Wake) -> SimWakeGuard {
+    let previous = SIM_WAKE.replace(Some(ops));
+    SimWakeGuard { previous }
+}
+
+#[inline(always)]
+fn active_wake() -> Option<&'static Wake> {
+    #[cfg(feature = "sim-world")]
+    if let Some(sim) = SIM_WAKE.get() {
+        return Some(sim);
+    }
+    WAKE.get()
+}
+
 pub fn install_wake(ops: Wake) {
     let _ = WAKE.set(ops);
 }
 #[expect(clippy::unwrap_used, reason = "WAKE is installed before units run")]
 pub fn wake_key(id: UnitKey) {
-    (WAKE.get().unwrap().unit)(id);
+    (active_wake().unwrap().unit)(id);
 }
 pub fn wake_execution(end: &crate::run_stop::RunEnd) {
-    if let Some(wake) = WAKE.get() {
+    if let Some(wake) = active_wake() {
         (wake.stop)(end);
     }
 }
@@ -150,12 +184,24 @@ pub mod packing;
 
 #[expect(clippy::unwrap_used, reason = "WAKE is installed before units run")]
 fn spin_peer(peer: UnitKey, ready: &mut dyn FnMut() -> bool) -> bool {
-    peer != UnitKey::NONE && (WAKE.get().unwrap().spin_peer)(peer, ready)
+    peer != UnitKey::NONE && (active_wake().unwrap().spin_peer)(peer, ready)
 }
 
 #[expect(clippy::unwrap_used, reason = "WAKE is installed before units run")]
 fn park_receiver() {
-    (WAKE.get().unwrap().park_receiver)()
+    (active_wake().unwrap().park_receiver)()
+}
+
+/// Expose the active `Wake::spin_peer` path to `hirsel-rt-sim` verification tests.
+#[cfg(feature = "sim-world")]
+pub fn sim_spin_peer(peer: UnitKey, ready: &mut dyn FnMut() -> bool) -> bool {
+    spin_peer(peer, ready)
+}
+
+/// Expose the active `Wake::park_receiver` path to `hirsel-rt-sim` verification tests.
+#[cfg(feature = "sim-world")]
+pub fn sim_park_receiver() {
+    park_receiver();
 }
 
 pub mod work;

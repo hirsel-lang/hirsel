@@ -44,7 +44,9 @@ pub use launch::{HostPool, launch, resolve_workers};
 pub mod plan;
 pub use crate::unit::untied;
 use hooks::{POOL, installed_pool};
-pub use hooks::{Stock, install_pool, memory, pool, pool_hooks};
+pub use hooks::{PoolHooks, Stock, install_pool, memory, pool, pool_hooks};
+#[cfg(feature = "sim-world")]
+pub use hooks::{SimPoolHooks, SimPoolHooksGuard, install_sim_pool_hooks};
 use plan::UntiedPlan;
 #[path = "units_reply.rs"]
 pub mod reply;

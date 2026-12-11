@@ -1,3 +1,16 @@
+/// External crates the `hirsel` binary must not link: SQLite costs its clean
+/// build a long C compile, and only the installed profiler
+/// (`libexec/hirsel/prof`) reads a profile's database.
+pub(super) const NOT_IN_HIRSEL: &[&str] = &["rusqlite", "libsqlite3-sys"];
+
+/// Shared utilities and data crates that take no external production dependency.
+pub(super) const NO_EXTERNAL_PRODUCTION: &[&str] = &[
+    "hirsel-core-ir",
+    "hirsel-core-layout",
+    "hirsel-rt-crash-model",
+    "hirsel-rt-sim",
+];
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Class {
     /// Shared data crates: identities, IR, layouts. They depend only on data crates.
@@ -34,6 +47,7 @@ pub(super) const CRATES: &[(&str, Class)] = &[
     ("hirsel-driver-tests", Class::TestFixture),
     ("hirsel-check-tests", Class::TestFixture),
     ("hirsel-rt-crash-model", Class::TestFixture),
+    ("hirsel-rt-sim", Class::TestFixture),
     ("hirsel-build-inputs", Class::Data),
     ("hirsel-bundled", Class::Data),
     ("hirsel-host-tools", Class::Implementation),

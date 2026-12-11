@@ -76,6 +76,7 @@ pub mod run_stop;
 pub mod schedule_script;
 pub mod shards;
 pub mod shared;
+pub mod sim_hooks;
 mod size_class;
 pub mod slot_pool;
 pub mod split_bytes;

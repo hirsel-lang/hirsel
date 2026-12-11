@@ -619,12 +619,7 @@ fn helper_end(
             .and_then(|ops| ops.charges.take())
             .map(|charges| *charges)
             .unwrap_or_default();
-        let survivors = kept
-            .retained
-            .drain()
-            .map(|(k, h)| (k, h.bytes()))
-            .chain(kept.homed.drain())
-            .collect();
+        let survivors = kept.drain_survivors();
         let payer = context.current.payer();
         // What the limit holds before the hand-over refunds: replay must hold
         // the same (recording.md, helper `END`).

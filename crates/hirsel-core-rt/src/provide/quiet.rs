@@ -31,22 +31,24 @@ enum Wake {
 }
 
 fn wake_auto_clocks(scope: Scope) -> Vec<Wake> {
-    let candidates: Vec<usize> = {
+    let raw: Vec<(u64, usize)> = {
         let auto = lock(&AUTO_TIMERS);
-        let mut states = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
         for (&token, &(state, run)) in auto.iter() {
-            if scope.has(token, run) {
-                states.insert(state);
+            if scope.has(token, run) && seen.insert(state) {
+                out.push((token, state));
             }
         }
-        states.into_iter().collect()
+        out
     };
-    if candidates.is_empty() {
+    if raw.is_empty() {
         return Vec::new();
     }
+    let mut ordered = Vec::with_capacity(raw.len());
     let mut min_mono: Option<u64> = None;
     let mut min_wall: Option<u64> = None;
-    for &state in &candidates {
+    for (first_token, state) in raw {
         // SAFETY: a parked timer in AUTO_TIMERS pins its run and its cell slot.
         let Cell::Clock(clock) = (unsafe { cell(state as *mut u8) }) else {
             continue;
@@ -61,7 +63,12 @@ fn wake_auto_clocks(scope: Scope) -> Vec<Wake> {
         if let Some(at) = clock.wall_timers.iter().map(|&(at, _)| at).min() {
             min_wall = Some(min_wall.map_or(at, |cur| cur.min(at)));
         }
+        ordered.push((clock.id, first_token, state));
     }
+    // Order clocks canonically by `(SimClockId, first_token)` rather than raw
+    // heap address (`state.addr()`).
+    ordered.sort_unstable_by_key(|&(clock_id, first_token, _)| (clock_id, first_token));
+    let candidates: Vec<usize> = ordered.into_iter().map(|(_, _, state)| state).collect();
     let mut wakes = Vec::new();
     let mut fired_tokens = Vec::new();
     if let Some(target) = min_mono {
@@ -239,5 +246,75 @@ pub(super) fn forget_wait(cell: &Cell, token: u64) {
         }
         Cell::Process(process) => lock(process).waiters.retain(|&t| t != token),
         Cell::Random(_) | Cell::Port(_) => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provide::{cells::test_slot, clock::ClockCell};
+    use hirsel_rt_kernel::sim_hooks::SimClockId;
+
+    #[test]
+    fn wake_auto_clocks_orders_by_sim_clock_id_not_pointer_address() {
+        let slot_a = test_slot(Cell::Clock(Mutex::new(ClockCell {
+            auto_advance: true,
+            ..ClockCell::default()
+        })));
+        let slot_b = test_slot(Cell::Clock(Mutex::new(ClockCell {
+            auto_advance: true,
+            ..ClockCell::default()
+        })));
+        let addr_a = (&raw const *slot_a) as usize;
+        let addr_b = (&raw const *slot_b) as usize;
+
+        // Place the LOWER SimClockId at the HIGHER heap address so pointer
+        // ordering and SimClockId ordering strictly disagree.
+        let (high_slot, low_slot) = if addr_a > addr_b {
+            (&slot_a, &slot_b)
+        } else {
+            (&slot_b, &slot_a)
+        };
+        let high_addr = (&raw const **high_slot) as usize;
+        let low_addr = (&raw const **low_slot) as usize;
+        assert!(high_addr > low_addr);
+
+        // Unique tokens scoped to this test so parallel unit tests never collide.
+        let token_first = 0x7000_0000_0001u64;
+        let token_second = 0x7000_0000_0002u64;
+        let run_id = 0x51a0_0000usize;
+
+        if let Cell::Clock(c) = &high_slot.cell {
+            let mut c = lock(c);
+            c.id = SimClockId(1);
+            c.timers.push((1_000, 1, token_first));
+        }
+        if let Cell::Clock(c) = &low_slot.cell {
+            let mut c = lock(c);
+            c.id = SimClockId(2);
+            c.timers.push((1_000, 1, token_second));
+        }
+        {
+            let mut auto = lock(&AUTO_TIMERS);
+            // Insert higher SimClockId first with a smaller address.
+            auto.insert(token_second, (low_addr, run_id));
+            auto.insert(token_first, (high_addr, run_id));
+        }
+
+        let wakes = wake_auto_clocks(Scope::Run(run_id));
+        let tokens: Vec<u64> = wakes
+            .into_iter()
+            .filter_map(|w| match w {
+                Wake::Token(t) => Some(t),
+                Wake::Channel(_, _) => None,
+            })
+            .collect();
+        // SimClockId(1) (at high_addr) MUST wake before SimClockId(2) (at low_addr).
+        assert_eq!(tokens, vec![token_first, token_second]);
+
+        // Clean up in case of any residual entry.
+        let mut auto = lock(&AUTO_TIMERS);
+        auto.remove(&token_first);
+        auto.remove(&token_second);
     }
 }

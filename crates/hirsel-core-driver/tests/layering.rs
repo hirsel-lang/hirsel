@@ -11,19 +11,7 @@ use std::process::Command;
 
 #[path = "layering/registry.rs"]
 mod registry;
-use registry::{CRATES, Class};
-
-/// External crates the `hirsel` binary must not link: SQLite costs its clean
-/// build a long C compile, and only the installed profiler
-/// (`libexec/hirsel/prof`) reads a profile's database.
-const NOT_IN_HIRSEL: &[&str] = &["rusqlite", "libsqlite3-sys"];
-
-/// Shared utilities and data crates that take no external production dependency.
-const NO_EXTERNAL_PRODUCTION: &[&str] = &[
-    "hirsel-core-ir",
-    "hirsel-core-layout",
-    "hirsel-rt-crash-model",
-];
+use registry::{CRATES, Class, NO_EXTERNAL_PRODUCTION, NOT_IN_HIRSEL};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Kind {
@@ -537,6 +525,7 @@ fn check_edge(from: &str, to: &str, kind: Kind) -> Result<(), String> {
                 from,
                 "hirsel-core-rt"
                     | "hirsel-rt-host"
+                    | "hirsel-rt-sim"
                     | "hirsel-core-driver"
                     | "hirsel-pack"
                     | "hirsel-store-retain"
@@ -560,6 +549,12 @@ fn check_edge(from: &str, to: &str, kind: Kind) -> Result<(), String> {
         _ if to == "hirsel-rt-crash-model" => from == "hirsel-core-rt" && kind == Kind::Production,
         (_, Class::TestFixture) => false,
         _ if from == "hirsel-rt-crash-model" => false,
+        _ if from == "hirsel-rt-sim" => {
+            matches!(
+                to,
+                "hirsel-rt-kernel" | "hirsel-core-ids" | "hirsel-core-net"
+            ) && kind == Kind::Production
+        }
         _ if from == "hirsel-driver-fixtures" => {
             matches!(
                 to,

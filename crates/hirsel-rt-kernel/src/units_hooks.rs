@@ -27,7 +27,31 @@ fn pool_memory() -> Option<Arc<dyn SharedMemory>> {
         .then(|| p.memory.clone() as Arc<dyn SharedMemory>)
 }
 
-pub(super) struct PoolHooks {
+fn pool_heap() -> std::sync::Arc<crate::task_heap::Heap> {
+    // SAFETY: the caller is executing this Unit's turn.
+    unsafe { (*super::cur()).local() }
+        .heap
+        .get_or_init(crate::task_heap::executing::new_heap)
+        .clone()
+}
+
+fn pool_alone() -> *const crate::tasks::Alone {
+    // SAFETY: the caller holds the running Unit through its callback.
+    unsafe { (*super::cur()).local() }
+        .alone
+        .get_or_init(|| crate::tasks::Alone::new(crate::unit::current_key()))
+}
+
+fn pool_abandon_charged_call() {
+    // SAFETY: only the current Unit may tear down its guest stacks.
+    if let Some(unit) = unsafe { super::cur().as_ref() }
+        && let Some(call) = unit.take_charged_call()
+    {
+        call.abandon(&self::pool());
+    }
+}
+
+pub struct PoolHooks {
     pub(super) memory: fn() -> Option<Arc<dyn SharedMemory>>,
     pub(super) heap: fn() -> std::sync::Arc<crate::task_heap::Heap>,
     pub(super) alone: fn() -> *const crate::tasks::Alone,
@@ -42,36 +66,75 @@ pub(super) struct PoolHooks {
     pub(super) file_request: unsafe fn(hirsel_rt_reactor::FileEntry) -> std::io::Result<i32>,
 }
 
+/// Simulator overrides for `PoolHooks` installed on the single simulated worker thread.
+#[cfg(feature = "sim-world")]
+#[derive(Clone, Copy)]
+pub struct SimPoolHooks {
+    pub park: fn(Option<u64>),
+    pub maybe_yield: fn(),
+    pub has_ready: fn() -> bool,
+    pub take_ready: fn(&mut dyn FnMut(u64, Ready)),
+}
+
+#[cfg(feature = "sim-world")]
+impl PoolHooks {
+    /// Construct a `PoolHooks` table that routes scheduling and readiness callbacks
+    /// to the simulator while keeping non-scheduling defaults intact.
+    pub const fn for_sim(sim: SimPoolHooks) -> Self {
+        Self {
+            memory: pool_memory,
+            heap: pool_heap,
+            alone: pool_alone,
+            park: sim.park,
+            maybe_yield: sim.maybe_yield,
+            off_slot: run_off_slot,
+            off_slot_charged: run_off_slot_charged,
+            abandon_charged_call: pool_abandon_charged_call,
+            has_ready: sim.has_ready,
+            take_ready: sim.take_ready,
+            file_poller: reply::current_file_poller,
+            file_request: reply::file_request_pool,
+        }
+    }
+}
+
 static POOL_HOOKS: OnceLock<PoolHooks> = OnceLock::new();
+
+#[cfg(feature = "sim-world")]
+thread_local! {
+    static SIM_POOL_HOOKS: std::cell::Cell<Option<&'static PoolHooks>> = const { std::cell::Cell::new(None) };
+}
+
+/// Restores the previously installed simulated `PoolHooks` when dropped.
+#[cfg(feature = "sim-world")]
+pub struct SimPoolHooksGuard {
+    previous: Option<&'static PoolHooks>,
+}
+
+#[cfg(feature = "sim-world")]
+impl Drop for SimPoolHooksGuard {
+    fn drop(&mut self) {
+        SIM_POOL_HOOKS.set(self.previous);
+    }
+}
+
+/// Install simulated `PoolHooks` on the current thread until the guard drops.
+#[cfg(feature = "sim-world")]
+pub fn install_sim_pool_hooks(hooks: &'static PoolHooks) -> SimPoolHooksGuard {
+    let previous = SIM_POOL_HOOKS.replace(Some(hooks));
+    SimPoolHooksGuard { previous }
+}
 
 pub fn install_pool(pool: Pool) -> Result<(), String> {
     let _ = POOL_HOOKS.set(PoolHooks {
         memory: pool_memory,
-        heap: || {
-            // SAFETY: the caller is executing this Unit's turn.
-            unsafe { (*super::cur()).local() }
-                .heap
-                .get_or_init(crate::task_heap::executing::new_heap)
-                .clone()
-        },
-        alone: || {
-            // SAFETY: the caller holds the running Unit through its callback.
-            unsafe { (*super::cur()).local() }
-                .alone
-                .get_or_init(|| crate::tasks::Alone::new(crate::unit::current_key()))
-        },
+        heap: pool_heap,
+        alone: pool_alone,
         park: park_unit,
         maybe_yield: yield_unit_if_needed,
         off_slot: run_off_slot,
         off_slot_charged: run_off_slot_charged,
-        abandon_charged_call: || {
-            // SAFETY: only the current Unit may tear down its guest stacks.
-            if let Some(unit) = unsafe { super::cur().as_ref() }
-                && let Some(call) = unit.take_charged_call()
-            {
-                call.abandon(&self::pool());
-            }
-        },
+        abandon_charged_call: pool_abandon_charged_call,
         has_ready: super::poll::has_ready,
         take_ready: super::poll::take_ready,
         file_poller: reply::current_file_poller,
@@ -102,6 +165,10 @@ pub fn install_pool(pool: Pool) -> Result<(), String> {
 // scheduler does not name the pool's records or queues through its wait path.
 #[expect(clippy::unwrap_used, reason = "launch installs the hooks")]
 pub fn pool_hooks() -> &'static PoolHooks {
+    #[cfg(feature = "sim-world")]
+    if let Some(sim) = SIM_POOL_HOOKS.get() {
+        return sim;
+    }
     POOL_HOOKS.get().unwrap()
 }
 
