@@ -241,3 +241,49 @@ fn implicit_writer_results_keep_their_region_witness() {
         );
     }
 }
+
+#[test]
+fn loop_joined_slice_views_and_captured_cells_lower_checked() {
+    let source = r#"
+fn use_bytes(b: Bytes) -> u64 {
+    list.len(b)
+}
+
+fn next_bytes(i: u64) -> Bytes {
+    if i == 0u64 { b"abcdef" } else { b"xyz" }
+}
+
+fn loop_slice_join(flag: bool) -> u64 {
+    let mut total = 0u64
+    let mut i = 0u64
+    while i < 3u64 limit 4 {
+        let row = next_bytes(i)
+        let piece = if flag && list.len(row) > 2u64 {
+            list.slice(row, 1u64, list.len(row) - 1u64)
+        } else {
+            view row
+        }
+        total += use_bytes(piece)
+        i += 1u64
+    }
+    total
+}
+
+fn apply(body: scoped[view] fn() -> u64) -> u64 {
+    body()
+}
+
+fn captured_cell_replace() -> u64 {
+    let held: Cell[Option[Bytes]] = cell.new(Some(b"hello"))
+    apply(scoped fn() -> u64 {
+        match cell.replace(held, None) {
+            Some(take b) => list.len(b),
+            None => 0u64,
+        }
+    })
+}
+"#;
+    let (program, _) = SourceProgram::lower(source, Some("main"));
+    hirsel_core_ir::wf::module(&program)
+        .expect("loop-joined slice views and captured cells must verify");
+}

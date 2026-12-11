@@ -297,6 +297,16 @@ impl Stale {
         for &(bit, on_failure) in pending {
             if !failed || on_failure {
                 now[self.at + bit as usize] = 1;
+                if let Some(listeners) = self.on_arm.get(&bit) {
+                    for &(reach, armed_via, hold_via, hold_e) in listeners {
+                        if now[self.at + reach as usize] != 0 {
+                            now[self.at + armed_via as usize] = 1;
+                            if now[self.at + hold_e as usize] != 0 {
+                                now[self.at + hold_via as usize] = 1;
+                            }
+                        }
+                    }
+                }
             }
         }
     }

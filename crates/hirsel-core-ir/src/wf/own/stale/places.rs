@@ -216,6 +216,26 @@ impl<T: Copy> ByRoot<T> {
     }
 }
 
+impl<I> Default for At<I> {
+    fn default() -> Self {
+        At {
+            full: Vec::new(),
+            write: None,
+            clear: Vec::new(),
+            case_holds: Vec::new(),
+            hold: Vec::new(),
+            walk: Vec::new(),
+            through: Vec::new(),
+            payload: None,
+            shared: false,
+            view_carrier: false,
+            through_shared: Vec::new(),
+            contains_shared: Vec::new(),
+            mutates_shared: Vec::new(),
+        }
+    }
+}
+
 impl At<Id> {
     /// Record the active lends that restrict writes to this address or its carriers.
     pub(super) fn shared_writes(

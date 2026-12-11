@@ -30,6 +30,7 @@ mod act;
 mod capture_words;
 mod carried;
 mod input_regions;
+mod joins;
 mod places;
 mod plain;
 mod projection;
@@ -54,6 +55,11 @@ enum Id {
     /// Its word or copy may still hold what its store or `lend` copy wrote: set
     /// there, cleared by a write over all of it or its slot's `live`.
     Armed(u32),
+    /// Join-routed hold bits: `HoldVia` = `v` reaches `e`'s target and `e` is
+    /// armed & stale; `ArmedVia` = reaches and armed; `ReachVia` = reaches.
+    HoldVia(u32, u32),
+    ArmedVia(u32, u32),
+    ReachVia(u32, u32),
     Walk(u32),
     /// Borrow `v` reaches dropped place `i`, and it may be dropped where `v`
     /// reaches it. Per borrow, so a join of a borrow with another pointer checks
@@ -89,25 +95,9 @@ struct At<I> {
     mutates_shared: Vec<I>,
 }
 
-impl<I> Default for At<I> {
-    fn default() -> Self {
-        At {
-            full: Vec::new(),
-            write: None,
-            clear: Vec::new(),
-            case_holds: Vec::new(),
-            hold: Vec::new(),
-            walk: Vec::new(),
-            through: Vec::new(),
-            payload: None,
-            shared: false,
-            view_carrier: false,
-            through_shared: Vec::new(),
-            contains_shared: Vec::new(),
-            mutates_shared: Vec::new(),
-        }
-    }
-}
+/// One parameter write of an edge: (argument bit, optional AND bit, parameter
+/// bit, the parameter's bit when the argument has none).
+type Move = (u32, u32, u32, u8);
 
 #[derive(Default)]
 pub(in crate::wf) struct Stale {
@@ -136,9 +126,12 @@ pub(in crate::wf) struct Stale {
     escapes: HashMap<Arg, Vec<u32>>,
     /// Per `mut` borrow argument into a payload: the nodes one of which must be clear.
     muts: HashMap<usize, Vec<u32>>,
-    /// Per edge: the nodes it clears, then (argument bit, parameter bit, the
-    /// parameter's bit when the argument has none).
-    edges: HashMap<usize, (Vec<u32>, Vec<(u32, u32, u8)>)>,
+    /// Per edge: the nodes it clears, then its parameter writes.
+    edges: HashMap<usize, (Vec<u32>, Vec<Move>)>,
+    /// Per `Hold(e)` bit: `(ArmedVia, HoldVia)` bits updated when `Hold(e)` is set.
+    on_kill: HashMap<u32, Vec<(u32, u32)>>,
+    /// Per `Armed(e)` bit: `(ReachVia, ArmedVia, HoldVia, Hold(e))` updated on arm.
+    on_arm: HashMap<u32, Vec<(u32, u32, u32, u32)>>,
     /// Per borrow: its places as reached through it, each taken from its dropped
     /// place's bit when the borrow is made.
     defs: HashMap<usize, Vec<(u32, u32)>>,
@@ -404,7 +397,7 @@ impl Stale {
         let mut shared = Vec::new();
         scratch.reserve(&mut shared, nv)?;
         shared.resize(nv, false);
-        let read_only = capture_words::read_only(m, b, ats, l, scratch)?;
+        let read_only = capture_words::read_only(m, b, ats, modes, l, scratch)?;
         let mut out = Vec::new();
         for v in 0..nv {
             if !matches!(b.values[v], Ty::Ptr(_)) {
@@ -426,6 +419,7 @@ impl Stale {
         let regions = region_tokens::Origins::new(m, own, l, &ctx, sig, scratch)?;
         let invalid = input_regions::invalid(&ctx, &regions, scratch)?;
         let (holds, held) = carried::holds(&ctx, &regions, scratch)?;
+        let mut joins = joins::JoinHolds::new(b, modes, &borrow, &holds, scratch)?;
         let mut targets: ByRoot<u32> = ByRoot::new();
         for (e, ts) in holds.iter().enumerate() {
             for t in ts.iter() {
@@ -510,10 +504,12 @@ impl Stale {
                 }
                 for (t, e) in targets.at(p.root) {
                     if used[a] && overlap(p, t) {
-                        push(&mut x.hold, (Id::Hold(*e), Id::Armed(*e)));
+                        let pair = joins.check_target(l, modes.base[a], *e, &holds, scratch)?;
+                        push(&mut x.hold, pair);
                     }
                     if (written[a] || dropped[a]) && behind(p, t) {
-                        push(&mut x.through, (Id::Hold(*e), Id::Armed(*e)));
+                        let pair = joins.check_target(l, modes.base[a], *e, &holds, scratch)?;
+                        push(&mut x.through, pair);
                     }
                 }
                 // A drop of a place a borrow reaches and its drop does not free: the
@@ -578,6 +574,7 @@ impl Stale {
             y.contains_shared = x.contains_shared;
             y.mutates_shared = x.mutates_shared;
         }
+        joins.close(b, l, &holds, scratch)?;
         // A write of one place that covers a dropped place, or its slot's `live`,
         // ends its drop, as reached through every borrow; one that covers every
         // place a word or copy may be ends what it may hold. A write that may be of
@@ -604,10 +601,7 @@ impl Stale {
                 && t.root < slots
                 && ts.iter().all(|u| u.root == t.root)
             {
-                scratch.allocation::<Id>(2)?;
-                let ends = begins.entry(t.root).or_default();
-                push(ends, Id::Hold(e as u32));
-                push(ends, Id::Armed(e as u32));
+                joins.extend_clears(e as u32, begins.entry(t.root).or_default(), scratch)?;
             }
         }
         for a in (0..na).filter(|&a| written[a]) {
@@ -621,14 +615,14 @@ impl Stale {
             for (e, ts) in holds.iter().enumerate() {
                 if !ts.is_empty() && ts.iter().all(|t| covers(m, b, w, t)) {
                     if let Some(case) = carried::payload_case(w, ts) {
-                        scratch.allocation::<(u32, Id)>(1)?;
-                        at.entry(a)
-                            .or_default()
-                            .case_holds
-                            .push((case, Id::Armed(e as u32)));
+                        joins.extend_case_holds(
+                            e as u32,
+                            case,
+                            &mut at.entry(a).or_default().case_holds,
+                            scratch,
+                        )?;
                     }
-                    clear.push(Id::Hold(e as u32));
-                    clear.push(Id::Armed(e as u32));
+                    joins.extend_clears(e as u32, &mut clear, scratch)?;
                 }
             }
             if !clear.is_empty() {
@@ -801,6 +795,7 @@ impl Stale {
             .collect();
         checked.extend(walked);
         set.extend(consumes.values().chain(deads.values()).flatten());
+        joins.activate_bits(&mut set, &mut checked);
         let mut st = Stale::default();
         st.mut_buffers = carried::mut_holes(own, sig, &dropped, scratch)?;
         let mut bits: HashMap<Id, u32> = HashMap::new();
@@ -822,9 +817,12 @@ impl Stale {
         spot.sort_by_key(|id| match *id {
             Id::Hold(e) => (0, e, 0),
             Id::Armed(e) => (0, e, 1),
-            Id::Walk(w) => (1, w, 0),
-            Id::Through(v, w) => (2, w, v),
-            Id::Val(v) | Id::Node(v) => (3, v, 0),
+            Id::HoldVia(v, e) => (1, e, v * 3),
+            Id::ArmedVia(v, e) => (1, e, v * 3 + 1),
+            Id::ReachVia(v, e) => (1, e, v * 3 + 2),
+            Id::Walk(w) => (2, w, 0),
+            Id::Through(v, w) => (3, w, v),
+            Id::Val(v) | Id::Node(v) => (4, v, 0),
         });
         scratch.allocation::<(Id, u32)>(spot.len() + nv)?;
         for id in spot {
@@ -958,7 +956,7 @@ impl Stale {
             for (a, p) in ptr_args(b, edge) {
                 let (a, p) = (a.index(), p.index());
                 if st.bit[p] != NONE {
-                    moves.push((st.bit[a], st.bit[p], 0));
+                    moves.push((st.bit[a], NONE, st.bit[p], 0));
                 }
                 for (w, vs) in through_of.iter().enumerate() {
                     let w = w as u32;
@@ -967,18 +965,19 @@ impl Stale {
                     }
                     if let Some(&to) = bits.get(&Id::Through(p as u32, w)) {
                         let from = bits.get(&Id::Through(a as u32, w)).copied();
-                        moves.push((from.unwrap_or(NONE), to, 0));
+                        moves.push((from.unwrap_or(NONE), NONE, to, 0));
                     }
                 }
                 if st.node[p] != NONE {
-                    moves.push((st.node[a], st.node[p], 1));
+                    moves.push((st.node[a], NONE, st.node[p], 1));
                 }
             }
             if !moves.is_empty() {
-                scratch.allocation::<(u32, u32, u8)>(moves.len() + 1)?;
+                scratch.allocation::<Move>(moves.len() + 1)?;
                 st.edges.insert(e, (Vec::new(), moves));
             }
         }
+        joins.finish(b, l, &holds, &bits, &mut st, scratch)?;
         for t in &b.terminators {
             if let Terminator::Branch { condition, yes, .. } = *t
                 && let Some(&h) = unwraps.get(&condition.index())

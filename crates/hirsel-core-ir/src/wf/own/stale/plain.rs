@@ -33,7 +33,7 @@ impl Stale {
                 &mut clears
                     .iter()
                     .copied()
-                    .chain(moves.iter().map(|&(_, to, _)| to)),
+                    .chain(moves.iter().map(|&(_, _, to, _)| to)),
             );
         }
         for x in self.defs.values() {

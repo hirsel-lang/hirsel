@@ -17,6 +17,19 @@ impl Own<'_> {
                 now[at + b as usize] = to;
             }
         };
+        let kill_bit = |now: &mut [u8], b: u32| {
+            now[at + b as usize] = 1;
+            if let Some(listeners) = s.on_kill.get(&b) {
+                for &(armed_via, hold_via) in listeners {
+                    now[at + hold_via as usize] |= now[at + armed_via as usize];
+                }
+            }
+        };
+        let kill = |now: &mut [u8], bits: &[u32]| {
+            for &b in bits {
+                kill_bit(now, b);
+            }
+        };
         let clear = |now: &[u8], bits: &[u32]| bits.iter().all(|&b| now[at + b as usize] == 0);
         let walked = |now: &[u8], a: AddressId, x: &At<u32>| {
             refuse(clear(now, &x.walk), Kind::UseDroppedThrough, || {
@@ -84,7 +97,7 @@ impl Own<'_> {
                         behind(now, a, x)?;
                         unique(now, x.payload.as_deref(), &|| format!("a{}", a.0))?;
                     }
-                    set(now, &x.full, 1);
+                    kill(now, &x.full);
                 }
             }
             Act::Refill(a)
@@ -117,21 +130,21 @@ impl Own<'_> {
                     }
                     if let Some(i) = x.write {
                         let write = &s.writes[i];
-                        set(now, &write.deep, 1);
+                        kill(now, &write.deep);
                         let kept = match *act {
                             Act::Retag(_, case) => Some(case),
                             _ => None,
                         };
                         for &(c, b) in &write.cased {
                             if kept != Some(c) {
-                                now[at + b as usize] = 1;
+                                kill_bit(now, b);
                             }
                         }
                     }
                 }
             }
-            Act::Consume(v) => set(now, s.consumes.get(&v.index()).map_or(&[], |x| x), 1),
-            Act::Dead(slot) => set(now, s.deads.get(&slot).map_or(&[], |x| x), 1),
+            Act::Consume(v) => kill(now, s.consumes.get(&v.index()).map_or(&[], |x| x)),
+            Act::Dead(slot) => kill(now, s.deads.get(&slot).map_or(&[], |x| x)),
             Act::Begin(slot) => set(now, s.begins.get(&slot).map_or(&[], |x| x), 0),
             Act::Live(v) => {
                 if check && s.tracks(v) {
@@ -229,11 +242,13 @@ impl Stale {
             now[self.at + b as usize] = 0;
         }
         // A parallel move: every source is read before any parameter is written.
-        let read = |&(from, _, other): &(u32, u32, u8)| {
+        let read = |&(from, and_from, _, other): &Move| {
             if from == NONE {
                 other
-            } else {
+            } else if and_from == NONE {
                 now[self.at + from as usize]
+            } else {
+                now[self.at + from as usize] & now[self.at + and_from as usize]
             }
         };
         let mut small = [0u8; 8];
@@ -247,7 +262,7 @@ impl Stale {
             large.extend(moves.iter().map(read));
             &large
         };
-        for (&g, &(_, to, _)) in got.iter().zip(moves) {
+        for (&g, &(_, _, to, _)) in got.iter().zip(moves) {
             now[self.at + to as usize] = g;
         }
     }
