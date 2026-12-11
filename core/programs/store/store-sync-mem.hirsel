@@ -1,0 +1,849 @@
+// Synchronous (non-`waits`) in-memory Store for pure compute modules (including
+// `wasm32-unknown-unknown`): zero host authorities, zero tasks/channels, full
+// `Declare` / `Tx` / `Snapshot` compatibility, and Format-25 journal-frame
+// export & replay with checksum and structural validation.
+
+/// Size in bytes of a Format-25 journal segment HEADER frame.
+pub const SYNC_JOURNAL_HEADER_BYTES: u64 = 72
+
+/// A pure synchronous in-memory Store holding no host authorities or tasks.
+pub opaque type MemoryDb {
+    store: StoreId,
+    holders: pages.HolderTable,
+    indexes: indexes.IndexOwner,
+    schema: catalog.SchemaState,
+    limits: StoreLimits,
+    accounting: txn.AccountingState,
+    frame_seq: u64,
+    journal_seq: u64,
+    journal_prev_end: u64
+}
+
+/// The outcome of a synchronous framed transaction on a `MemoryDb`, paired with
+/// its exported Format-25 journal segment bytes when the commit advanced head.
+pub type MemoryCommit[R, A] {
+    outcome: Outcome[R, A],
+    frame: Option[Bytes]
+}
+
+/// Opens a fresh synchronous in-memory Store with the given identity and
+/// resident-byte ceiling. Requires no host authority and never waits.
+pub fn open_memory(id: StoreId, resident_limit: u64) -> Result[MemoryDb, Error] {
+    if resident_limit == 0 {
+        return Error(Missing("resident_limit"))
+    }
+    let mut holders = pages.empty_holders()
+    pages.init_main(mut holders)
+    Ok(MemoryDb(
+        store: id,
+        holders: take holders,
+        indexes: indexes.empty_index_owner(),
+        schema: catalog.schema_state(0, 1),
+        limits: default_limits(),
+        accounting: txn.new_accounting(resident_limit),
+        frame_seq: 0,
+        journal_seq: 1,
+        journal_prev_end: SYNC_JOURNAL_HEADER_BYTES,
+    ))
+}
+
+/// The Store identity of `db`.
+pub fn memory_identity(db: MemoryDb) -> StoreId {
+    db.store
+}
+
+/// An immutable point-in-time Snapshot of `db`'s main branch.
+pub fn memory_snapshot(db: MemoryDb) -> Snapshot {
+    let head = pages.holder_heads(db.holders)[0]
+    Snapshot(
+        domain: 0,
+        clock: Some(head.at),
+        lease: None,
+        store: db.store,
+        open: 0,
+        branch: 0,
+        head: head.head,
+        roots: pages.share_roots(head.roots),
+        watermark: int.saturating_add(pages.holder_next_node(db.holders), 1),
+        bases: pages.no_tail_bases(),
+        shared: None,
+    )
+}
+
+fn memory_declaration_base(db: MemoryDb) -> catalog.DeclarationBase {
+    catalog.DeclarationBase(
+        store: store_key_to_rep(db.store),
+        opened: 0,
+        version: pages.holder_heads(db.holders)[0].head,
+        stamp: pages.holder_next_node(db.holders),
+        changes: db.accounting.changes,
+        live: db.accounting.resident,
+    )
+}
+
+fn memory_schema_plan(db: MemoryDb) -> SchemaPlan {
+    SchemaPlan(
+        first_table: catalog.next_table_id(db.schema),
+        row_builds: None,
+        read_indexes: map.new(),
+        minimum_at: 0,
+        schema: catalog.schema_plan(
+            pages.share_roots(pages.holder_heads(db.holders)[0].roots),
+            pages.holder_next_node(db.holders),
+            catalog.next_table_id(db.schema),
+            db.accounting.resident,
+            db.accounting.ceiling,
+            false,
+            db.limits.value,
+        ),
+        store: db.store,
+        bindings: indexes.empty_bindings(),
+        chunk_freed: None,
+        step_rows: list.new(),
+        step_drift: false,
+        migrate_sources: list.new(),
+        pending_indexes: list.new(),
+        evolution: no_evolution(),
+        staged_map: pages.share_page_tree(pages.holder_heads(db.holders)[0].roots.collections),
+    )
+}
+
+/// Begins a synchronous schema declaration on `db` (`Migrate` or `Open`).
+pub fn memory_declare(db: MemoryDb, mode: Mode) -> Result[Declare, Error] {
+    match mode {
+        Follower => Error(Foreign),
+        Migrate => Ok(new_declaration(
+            mode,
+            memory_declaration_base(db),
+            memory_schema_plan(db),
+            false,
+        )),
+        Open => Ok(new_declaration(
+            mode,
+            memory_declaration_base(db),
+            memory_schema_plan(db),
+            false,
+        )),
+    }
+}
+
+/// Seals a synchronous schema declaration onto `db` without waiting.
+pub fn memory_seal(mut db: MemoryDb, take d: Declare) -> Result[Ticket, Error] {
+    if let Follower = d.mode {
+        return Error(Foreign)
+    }
+    if !catalog.same_declaration_base(d.inner, memory_declaration_base(db)) {
+        return Error(Foreign)
+    }
+    complete_declaration(d)?
+    let Declare(plan: take candidate, projectors: take registered, ..) = take d
+    if list.len(registered) != 0 {
+        return Error(Unsupported(0))
+    }
+    let mut proposal = take candidate
+    let retained = replace(mut proposal.schema.retention, list.new())
+    if proposal.schema.changed {
+        if list.len(proposal.pending_indexes) != 0 {
+            return Error(Tiered(Memory))
+        }
+        let SchemaPlan(
+            minimum_at: minimum_at,
+            schema: catalog.SchemaPlan(
+                roots: take roots,
+                next_node: ids,
+                next_table: tables,
+                live: live_bytes,
+                ..,
+            ),
+            bindings: take bindings,
+            ..,
+        ) = take proposal
+        failure_result_from_rep(catalog.over_ceiling(live_bytes, db.accounting.ceiling))?
+        let exact_live = pages.one_page_account(roots)
+        failure_result_from_rep(catalog.over_ceiling(exact_live, db.accounting.ceiling))?
+        let bank = try_directory_bank(roots.collections.root)?
+        let low = failure_result_from_rep(catalog.named_key(SequencePrefix, ""))?
+        let high = failure_result_from_rep(catalog.prefix_after(low))?
+        let required_fence = if page_layout.rank(roots.catalog.root, low, false)
+            != page_layout.rank(roots.catalog.root, high, false) {
+            2u32
+        } else {
+            0u32
+        }
+        let next_head = pages.holder_heads(db.holders)[0u64].head + 1
+        let next_at = order.max(minimum_at, pages.holder_heads(db.holders)[0u64].at)
+        let old_bytes = manifest.keyed_root_record_bytes(
+            pages.holder_heads(db.holders)[0u64].roots.keyed,
+        )
+        let new_bytes = manifest.keyed_root_record_bytes(roots.keyed)
+        pages.set_next_node(mut db.holders, ids)
+        pages.replace_head(mut db.holders, 0, take roots, next_head, next_at, old_bytes, new_bytes)
+        pages.install_bank(mut db.holders, 0, take bank)
+        catalog.set_next_table(mut db.schema, tables)
+        let _ = catalog.propose_fence(mut db.schema, required_fence)
+        indexes.install_bindings(mut db.indexes, take bindings)
+        indexes.bind_retention(mut db.indexes, take retained)
+        db.accounting.resident = exact_live
+        db.accounting.changes += 1
+        db.accounting.settled = db.accounting.changes
+        db.accounting.checkpointed += 1
+        return Ok(Ticket(store: db.store, open: 0, mark: Cut(db.accounting.checkpointed)))
+    }
+    indexes.install_declaration(
+        mut db.indexes,
+        replace(mut proposal.bindings, indexes.empty_bindings()),
+        false,
+    )
+    indexes.bind_retention(mut db.indexes, take retained)
+    Ok(Ticket(
+        store: db.store,
+        open: 0,
+        mark: Journal(db.frame_seq, 0, pages.holder_heads(db.holders)[0].head),
+    ))
+}
+
+/// Declares and seals a schema synchronously on `db`.
+pub fn memory_bind_declaration[H](
+    mut db: MemoryDb,
+    mode: Mode,
+    schema: fn(mut Declare) -> Result[H, Error],
+) -> Result[H, Error] {
+    let mut declaration = memory_declare(db, mode)?
+    let handles = schema(mut declaration)?
+    let _ = memory_seal(mut db, take declaration)?
+    Ok(take handles)
+}
+
+/// Runs a synchronous read/write transaction on `db` at deterministic wall-clock
+/// time `at_ms` (clamped monotonic to the current head timestamp).
+pub fn memory_run[E: inert, R, A](
+    mut db: MemoryDb,
+    at_ms: u64,
+    steps: Option[u64],
+    env: E,
+    body: fn(mut Tx, E) -> Result[R, A],
+) -> Result[Outcome[R, A], Error] {
+    let committed = memory_run_inner(mut db, at_ms, steps, false, env, body)?
+    let MemoryCommit(outcome: take outcome, ..) = take committed
+    Ok(take outcome)
+}
+
+/// Runs a synchronous read/write transaction on `db` and exports its committed
+/// Format-25 journal segment bytes (`HEADER` + `COMMIT` frame) when head advances.
+pub fn memory_run_framed[E: inert, R, A](
+    mut db: MemoryDb,
+    at_ms: u64,
+    steps: Option[u64],
+    env: E,
+    body: fn(mut Tx, E) -> Result[R, A],
+) -> Result[MemoryCommit[R, A], Error] {
+    memory_run_inner(mut db, at_ms, steps, true, env, body)
+}
+
+/// Runs a synchronous read-only transaction against an immutable in-memory
+/// `Snapshot` (no `Reader` or `waits` required).
+pub fn memory_look[E: inert, R](
+    s: Snapshot,
+    steps: Option[u64],
+    env: E,
+    body: fn(Tx, E) -> R,
+) -> Result[Looked[R], Error] {
+    if captured_tiered(s.roots.collections, s.bases, s.branch) || option.is_some(s.shared) {
+        return Error(Tiered(Memory))
+    }
+    if target.arch == (Wasm32 : target.Arch) {
+        let reads: core.Log[Read] = log.new()
+        let issued: core.Cell[u64] = cell.new(0)
+        let observed_info: core.Cell[bool] = cell.new(false)
+        let pins: Map[pager.TieredCacheKey, Arc[format.TieredFrame]] = map.new()
+        let attempt: Option[core.Cell[pager.TieredTouchSet]] = None
+        let ran: Result[R, OutOfTime] = {
+            let scope = txn.TxViews(
+                bank: None,
+                base: view s.roots,
+                shared: None,
+                reads: Some(view reads),
+                issued: view issued,
+                observed_info: view observed_info,
+                attempt: view attempt,
+                pins: view pins,
+            )
+            let start = txn.TxStart(
+                store: store_key_to_rep(s.store),
+                ids: 0,
+                resident: 0,
+                retain_old: false,
+                journaled: false,
+                limits: types.default_limits(),
+                overlay: false,
+            )
+            match steps {
+                Some(n) => bound steps n {
+                    let tx = Tx(
+                        inner: txn.begin_tx(scope, s.bases, start),
+                        indexes: None,
+                        info: CallInfo(
+                            id: CallId(store: s.store, branch: s.branch, version: s.head),
+                            at: 0,
+                            seed: 0,
+                            trace: None,
+                        ),
+                        reply_room: None,
+                        sent_by: None,
+                        clock: s.clock,
+                        sink: None,
+                        faults: Some(0),
+                        app: false,
+                        overlay: false,
+                    )
+                    body(tx, env)
+                },
+                None => {
+                    let tx = Tx(
+                        inner: txn.begin_tx(scope, s.bases, start),
+                        indexes: None,
+                        info: CallInfo(
+                            id: CallId(store: s.store, branch: s.branch, version: s.head),
+                            at: 0,
+                            seed: 0,
+                            trace: None,
+                        ),
+                        reply_room: None,
+                        sent_by: None,
+                        clock: s.clock,
+                        sink: None,
+                        faults: Some(0),
+                        app: false,
+                        overlay: false,
+                    )
+                    Ok(body(tx, env))
+                },
+            }
+        }
+        let _ = cell.into_inner(take observed_info)
+        let _ = cell.into_inner(take issued)
+        let seen = log.finish(take reads)
+        return Ok(
+            match take ran {
+                Ok(take value) => Seen(Seen(value: take value, version: s.head, reads: take seen)),
+                Error(e) => Stopped(e, take seen),
+            },
+        )
+    }
+    memory_look_scoped(
+        s,
+        steps,
+        scoped fn(tx: Tx) -> R {
+            body(tx, env)
+        },
+    )
+}
+
+/// `memory_look` for a caller-borrowed closure.
+pub fn memory_look_scoped[R](
+    s: Snapshot,
+    steps: Option[u64],
+    body: scoped[view] fn(Tx) -> R,
+) -> Result[Looked[R], Error] {
+    if captured_tiered(s.roots.collections, s.bases, s.branch) || option.is_some(s.shared) {
+        return Error(Tiered(Memory))
+    }
+    let (take looked, _) = look_attempt_scoped(s, steps, body, None, map.new(), 0, false)
+    Ok(take looked)
+}
+
+fn memory_tx_start(db: MemoryDb, framed: bool) -> txn.TxStart {
+    txn.TxStart(
+        store: store_key_to_rep(db.store),
+        ids: pages.holder_next_node(db.holders),
+        resident: db.accounting.resident,
+        retain_old: false,
+        journaled: framed,
+        limits: limits_to_rep(db.limits),
+        overlay: false,
+    )
+}
+
+fn memory_run_direct[E: inert, R, A](
+    db: MemoryDb,
+    ci: CallInfo,
+    framed: bool,
+    reads: View[core.Log[Read]],
+    issued: core.Cell[u64],
+    env: E,
+    body: fn(mut Tx, E) -> Result[R, A],
+) -> Finished[R, A] {
+    let head = pages.holder_heads(db.holders)[0]
+    let start = memory_tx_start(db, framed)
+    let observed_info: core.Cell[bool] = cell.new(false)
+    let attempt: Option[core.Cell[pager.TieredTouchSet]] = None
+    let pins: Map[pager.TieredCacheKey, Arc[format.TieredFrame]] = map.new()
+    let (take outcome, take state) = {
+        let scope = txn.TxViews(
+            bank: Some(view head.bank),
+            base: view head.roots,
+            shared: None,
+            reads: Some(reads),
+            issued: view issued,
+            observed_info: view observed_info,
+            attempt: view attempt,
+            pins: view pins,
+        )
+        let writes = write_index_service(indexes.index_registry(db.indexes))
+        let mut tx = Tx(
+            inner: txn.begin_tx(scope, pages.holder_bases(db.holders), start),
+            indexes: Some(writes),
+            info: ci,
+            reply_room: None,
+            sent_by: None,
+            clock: Some(ci.at),
+            sink: None,
+            faults: None,
+            app: false,
+            overlay: false,
+        )
+        let res = body(mut tx, env)
+        let Tx(inner: take completed, ..) = take tx
+        (take res, take completed)
+    }
+    let mut staged: Finished[
+        R,
+        A,
+    ] = match txn.finish_body(
+        take state,
+        take outcome,
+        None,
+        head.roots,
+        start.resident,
+        0,
+        false,
+        observed_info,
+    ) {
+        BodyPrepared(take value, take prepared) => Prepared(take value, take prepared),
+        OutOfRoom(problem) => RolledBack(Refused(capacity_from_rep(problem))),
+        BodyAborted(take value) => RolledBack(Aborted(Undone(value: take value, ticket: None))),
+        DuplicateIndex(take name) => RolledBack(Failed(Conflict(take name))),
+        BodyDrifted(take name, take evidence) => Drifted(take name, take evidence),
+    }
+    if let Prepared(_, mut prepared) = staged {
+        if pages.draft_has_chunks(prepared.ops) {
+            return DraftFault(Unsupported(0))
+        }
+        match failure_result_from_rep(txn.prepare_metered_pages(
+            head.roots,
+            issued,
+            None,
+            map.new(),
+            mut prepared,
+        )) {
+            Ok(()) => (),
+            Error(Full(problem)) => return RolledBack(Refused(problem)),
+            Error(take problem) => return DraftFault(take problem),
+        }
+        let skipped = prepared.can_skip
+            && pages.data_row_count(prepared.ops) == 0
+            && pages.data_row_count(prepared.stream_ops) == 0
+            && option.is_none(prepared.keyed)
+        prepared.skipped = skipped
+        if !skipped && framed {
+            match encode_staged(
+                ci,
+                Some(view head.roots.collections),
+                Some(prepared.base_stamp),
+                None,
+                mut prepared.ops,
+                prepared.order,
+                prepared.frame_tail,
+                prepared.stream_ops,
+                prepared.keyed,
+                db.journal_seq,
+                SYNC_JOURNAL_HEADER_BYTES,
+                db.limits.frame,
+            ) {
+                Ok(take raw) => {
+                    prepared.frame = Some(Detached(take raw))
+                },
+                Error(problem) => return RolledBack(Refused(Allocation(problem))),
+            }
+        }
+    }
+    take staged
+}
+
+fn memory_run_inner[E: inert, R, A](
+    mut db: MemoryDb,
+    at_ms: u64,
+    steps: Option[u64],
+    framed: bool,
+    env: E,
+    body: fn(mut Tx, E) -> Result[R, A],
+) -> Result[MemoryCommit[R, A], Error] {
+    let reads: core.Log[Read] = log.new()
+    let issued: core.Cell[u64] = cell.new(0)
+    let ci = call_info(
+        db.store,
+        0,
+        pages.holder_heads(db.holders)[0].head + 1,
+        at_ms,
+        pages.holder_heads(db.holders)[0].at,
+    )
+    if target.arch == (Wasm32 : target.Arch) {
+        let ran: Result[Finished[R, A], OutOfTime] = match steps {
+            Some(n) => bound steps n {
+                memory_run_direct(db, ci, framed, view reads, issued, env, body)
+            },
+            None => Ok(memory_run_direct(db, ci, framed, view reads, issued, env, body)),
+        }
+        let high = cell.into_inner(take issued)
+        if high > pages.holder_next_node(db.holders) {
+            pages.set_next_node(mut db.holders, high)
+        }
+        let seen = log.finish(take reads)
+        let staged: Stage[R, A] = match take ran {
+            Error(e) => Over(Stopped(e)),
+            Ok(
+                take f,
+            ) => txn.finish_stage(
+                CallInfo(id: ci.id, at: ci.at, seed: ci.seed, trace: None),
+                take f,
+                take seen,
+            ),
+        }
+        return match take staged {
+            Over(take o) => Ok(MemoryCommit(outcome: take o, frame: None)),
+            DraftError(take problem) => Error(take problem),
+            Latched => fail("store: synchronous memory attempt cannot latch"),
+            DriftStop(
+                take name,
+                _,
+            ) => Ok(MemoryCommit(outcome: Failed(Drift(take name)), frame: None)),
+            Ran(take ran) => memory_commit_ran(mut db, framed, take ran),
+        }
+    }
+    let (take caught, _) = {
+        let perform: scoped[view] fn() -> Finished[R, A] = scoped fn() -> Finished[R, A] {
+            memory_run_direct(db, ci, framed, view reads, issued, env, body)
+        }
+        run_attempt_steps(steps, perform)
+    }
+    let high = cell.into_inner(take issued)
+    if high > pages.holder_next_node(db.holders) {
+        pages.set_next_node(mut db.holders, high)
+    }
+    let seen = log.finish(take reads)
+    let staged: Stage[R, A] = match take caught {
+        Error(c) => Over(Refused(Allocation(c))),
+        Ok(Error(take cs)) => match manifest.raised_capacity(cs) {
+            Some(c) => Over(Refused(Allocation(c))),
+            None => Over(Failed(Raised(take cs))),
+        },
+        Ok(Ok(Error(e))) => Over(Stopped(e)),
+        Ok(
+            Ok(Ok(take f)),
+        ) => txn.finish_stage(
+            CallInfo(id: ci.id, at: ci.at, seed: ci.seed, trace: None),
+            take f,
+            take seen,
+        ),
+    }
+    match take staged {
+        Over(take o) => Ok(MemoryCommit(outcome: take o, frame: None)),
+        DraftError(take problem) => Error(take problem),
+        Latched => fail("store: synchronous memory attempt cannot latch"),
+        DriftStop(take name, _) => Ok(MemoryCommit(outcome: Failed(Drift(take name)), frame: None)),
+        Ran(take ran) => memory_commit_ran(mut db, framed, take ran),
+    }
+}
+
+fn memory_materialize_inline[R, A](mut db: MemoryDb, mut draft: Ran[R, A]) -> Result[(), Error] {
+    if let Some(_) = draft.roots {
+        return Ok(())
+    }
+    let base = pages.holder_heads(db.holders)[0].roots
+    let keyed_bytes = option.unwrap(charge.seq(bytes[pages.PageTree], list.len(base.keyed)))
+    let mut roots = failure_result_from_rep(types.capacity(
+        bound bytes keyed_bytes {
+            pages.share_roots(base)
+        },
+    ))?
+    let Some(take inline_plan) = replace(mut draft.inline_plan, None) else {
+        draft.roots = Some(take roots)
+        return Ok(())
+    }
+    let mut plan = take inline_plan
+    draft.keep_slots = page_layout.inline_preserves_slots(plan.data)
+    failure_result_from_rep(types
+        .capacity(txn.reserve_inline_tree(mut roots.collections, mut plan.data)))?
+    failure_result_from_rep(types
+        .capacity(txn.reserve_stream_pages(mut roots.streams, mut plan.streams)))?
+    txn.install_inline_tree(mut roots.collections, mut plan.data, draft.edits, draft.order)
+    txn.install_stream_pages(mut roots.streams, mut plan.streams, draft.replies)
+    draft.roots = Some(take roots)
+    Ok(())
+}
+
+fn memory_prepare_directory[R, A](mut db: MemoryDb, mut draft: Ran[R, A]) -> Result[(), Error] {
+    let insert = match draft.inline_plan {
+        Some(plan) => !page_layout.inline_preserves_slots(plan.data),
+        None => false,
+    }
+    if insert {
+        memory_materialize_inline(mut db, mut draft)?
+    }
+    if let Some(roots) = draft.roots {
+        if !draft.keep_slots && pages.data_row_count(draft.edits) != 0 {
+            let head = pages.holder_heads(db.holders)[0]
+            let patched = disk_allocation(
+                scoped fn() -> Result[Option[Option[head_directory.Bank]], Error] {
+                    Ok(head_directory.patch(
+                        head.bank,
+                        head.roots.collections.root,
+                        roots.collections.root,
+                        draft.edits,
+                    ))
+                },
+            )?
+            let Some(take change) = take patched else {
+                return Error(Limit(Ids))
+            }
+            if let Some(take bank) = take change {
+                draft.directory = ReplaceDirectory(take bank)
+            }
+        }
+    }
+    if let Some(mut plan) = draft.inline_plan {
+        failure_result_from_rep(types
+            .capacity(pages.edit_inline_collection(
+            mut db.holders,
+            0,
+            scoped fn(mut tree: pages.PageTree) -> Result[(), Capacity] {
+                txn.reserve_inline_tree(mut tree, mut plan.data)
+            },
+        )))?
+        failure_result_from_rep(types
+            .capacity(pages.edit_head_streams(
+            mut db.holders,
+            0,
+            scoped fn(mut tree: pages.PageTree) -> Result[(), Capacity] {
+                txn.reserve_stream_pages(mut tree, mut plan.streams)
+            },
+        )))?
+    }
+    Ok(())
+}
+
+fn memory_commit_ran[R, A](
+    mut db: MemoryDb,
+    framed: bool,
+    take ran: Ran[R, A],
+) -> Result[MemoryCommit[R, A], Error] {
+    if ran.skipped {
+        let txn.Ran(value: take value, reads: take seen, ..) = take ran
+        let seq = if framed {
+            db.frame_seq
+        } else {
+            db.accounting.changes
+        }
+        let ticket = Ticket(
+            store: db.store,
+            open: 0,
+            mark: Journal(seq, 0, pages.holder_heads(db.holders)[0].head),
+        )
+        let outcome: Outcome[R, A] = match take value {
+            Ok(
+                take v,
+            ) => Committed(Done(value: take v, ticket: ticket, info: None, reads: take seen)),
+            Error(_) => fail("store: skipped commit must return Ok"),
+        }
+        return Ok(MemoryCommit(outcome: take outcome, frame: None))
+    }
+    if ran.admits_rows && ran.live > db.accounting.ceiling {
+        return Ok(MemoryCommit(
+            outcome: Refused(Resident(Capacity(
+                requested: ran.live,
+                available: db.accounting.ceiling,
+            ))),
+            frame: None,
+        ))
+    }
+    let mut draft = take ran
+    match memory_prepare_directory(mut db, mut draft) {
+        Ok(()) => (),
+        Error(Full(problem)) => return Ok(MemoryCommit(outcome: Refused(problem), frame: None)),
+        Error(take problem) => return Error(take problem),
+    }
+    let exported: Option[Bytes] = if framed {
+        match replace(mut draft.frame, None) {
+            Some(Detached(take raw)) => {
+                let ctx = format.DiskContext(
+                    store: store_key_to_rep(db.store),
+                    role: 2u8,
+                    seq: db.journal_seq,
+                )
+                let built = disk_allocation(
+                    scoped fn() -> Result[Bytes, Error] {
+                        let mut segment = failure_result_from_rep(types.capacity(
+                            format.disk_header_bytes(ctx, db.journal_prev_end, 0u8, 0u8),
+                        ))?
+                        list.append(mut segment, raw)
+                        Ok(take segment)
+                    },
+                )
+                match take built {
+                    Ok(take seg) => Some(take seg),
+                    Error(
+                        Full(problem),
+                    ) => return Ok(MemoryCommit(outcome: Refused(problem), frame: None)),
+                    Error(take problem) => return Error(take problem),
+                }
+            },
+            Some(InGroup(_)) => fail("store: synchronous memory frame must be detached"),
+            None => None,
+        }
+    } else {
+        None
+    }
+    if let Some(take inline_plan) = replace(mut draft.inline_plan, None) {
+        let mut plan = take inline_plan
+        pages.edit_inline_collection(
+            mut db.holders,
+            0,
+            scoped fn(mut tree: pages.PageTree) {
+                txn.install_inline_tree(mut tree, mut plan.data, draft.edits, draft.order)
+            },
+        )
+        pages.edit_head_streams(
+            mut db.holders,
+            0,
+            scoped fn(mut tree: pages.PageTree) {
+                txn.install_stream_pages(mut tree, mut plan.streams, draft.replies)
+            },
+        )
+    }
+    let txn.Ran(
+        value: take value,
+        roots: take roots,
+        directory: take directory,
+        live: live_bytes,
+        info: ci,
+        reads: take seen,
+        ..,
+    ) = take draft
+    if let Some(take candidate) = take roots {
+        let old_bytes = manifest.keyed_root_record_bytes(
+            pages.holder_heads(db.holders)[0u64].roots.keyed,
+        )
+        let count_bytes = manifest.keyed_root_record_bytes(candidate.keyed)
+        let bank = match take directory {
+            ReplaceDirectory(take built) => Some(take built),
+            _ => None,
+        }
+        pages.commit_roots(mut db.holders, 0, take candidate, take bank, old_bytes, count_bytes)
+    }
+    db.accounting.resident = live_bytes
+    pages.advance_head(mut db.holders, 0, ci.at)
+    db.accounting.changes += 1
+    db.accounting.settled = db.accounting.changes
+    if let Some(seg) = view exported {
+        db.frame_seq += 1
+        db.journal_seq += 1
+        db.journal_prev_end = list.len(seg)
+    }
+    let sent_sequence = if framed {
+        db.frame_seq
+    } else {
+        db.accounting.changes
+    }
+    let commit_ticket = Ticket(
+        store: db.store,
+        open: 0,
+        mark: Journal(sent_sequence, 0, pages.holder_heads(db.holders)[0].head),
+    )
+    let outcome: Outcome[R, A] = match take value {
+        Ok(
+            take v,
+        ) => Committed(Done(
+            value: take v,
+            ticket: commit_ticket,
+            info: Some(ci),
+            reads: take seen,
+        )),
+        Error(take a) => Aborted(Undone(value: take a, ticket: Some(commit_ticket))),
+    }
+    Ok(MemoryCommit(outcome: take outcome, frame: take exported))
+}
+
+/// Validates and replays Format-25 journal segment bytes (one or more `COMMIT`
+/// frames preceded by a 72-byte `HEADER`) synchronously onto `db`. Refuses
+/// truncated, tampered, malformed, foreign-identity, or out-of-order frames
+/// with `Error(Corrupt(_))` and leaves `db` untouched on any failure.
+pub fn memory_replay(mut db: MemoryDb, raw: Bytes) -> Result[Ticket, Error] {
+    let file = "memory-journal"
+    let header = failure_result_from_rep(manifest.disk_read_header(
+        file,
+        raw,
+        2u8,
+        None,
+        Some(store_key_to_rep(db.store)),
+    ))?
+    if list.len(raw) <= SYNC_JOURNAL_HEADER_BYTES {
+        return Error(Corrupt(Fault(file: file, offset: list.len(raw), why: Truncated)))
+    }
+    let initial = {
+        let head = pages.holder_heads(db.holders)[0]
+        failure_result_from_rep(types
+            .capacity(pages.main_state(pages.share_roots(head.roots), head.head, head.at)))?
+    }
+    let mut replay = failure_result_from_rep(pager.journal_replay(
+        take initial,
+        pages.holder_next_node(db.holders),
+        limits_to_rep(db.limits),
+    ))?
+    let mut at = SYNC_JOURNAL_HEADER_BYTES
+    let mut applied = 0u64
+    while at < list.len(raw) limit list.len(raw) {
+        let frame = failure_result_from_rep(manifest.disk_read_frame(
+            file,
+            header.context,
+            raw,
+            at,
+            0u8,
+        ))?
+        if frame.kind != 0x0011u16 {
+            return Error(Corrupt(Fault(file: file, offset: at, why: Kind(int.widen(frame.kind)))))
+        }
+        let payload = list.slice(raw, frame.payload, frame.end)
+        let commit = disk_allocation(
+            scoped fn() -> Result[format.JournalCommit, Error] {
+                journal_decode_commit(file, payload)
+            },
+        )?
+        if commit.branch != 0u32 {
+            return Error(Corrupt(Fault(file: file, offset: at, why: Gap(commit.version))))
+        }
+        failure_result_from_rep(txn.journal_apply_commit(file, mut replay, commit))?
+        applied += 1
+        at = frame.end
+    }
+    let tip = view replay.state.tips[0]
+    let live_bytes = pages.one_page_account(tip.roots)
+    failure_result_from_rep(catalog.over_ceiling(live_bytes, db.accounting.ceiling))?
+    let bank = try_directory_bank(tip.roots.collections.root)?
+    let new_head = tip.head
+    let new_at = tip.at
+    let new_roots = pages.share_roots(tip.roots)
+    let old_bytes = manifest.keyed_root_record_bytes(
+        pages.holder_heads(db.holders)[0u64].roots.keyed,
+    )
+    let new_bytes = manifest.keyed_root_record_bytes(new_roots.keyed)
+    pages.set_next_node(mut db.holders, replay.next_node)
+    pages.replace_head(mut db.holders, 0, take new_roots, new_head, new_at, old_bytes, new_bytes)
+    pages.install_bank(mut db.holders, 0, take bank)
+    db.accounting.resident = live_bytes
+    db.accounting.changes += applied
+    db.accounting.settled = db.accounting.changes
+    db.frame_seq += applied
+    db.journal_seq = order.max(db.journal_seq, header.context.seq + 1)
+    db.journal_prev_end = list.len(raw)
+    Ok(Ticket(store: db.store, open: 0, mark: Journal(db.frame_seq, 0, new_head)))
+}

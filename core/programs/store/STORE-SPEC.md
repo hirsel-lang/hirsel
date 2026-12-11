@@ -1265,6 +1265,32 @@ Laws (L-OW2, O6): `upkeep_jobs_owed` in `tend_quantum_laws.hirsel` refuses each 
 
 **Who is told.** A served Place's head sends its `owed` list to its host each time the list changes, and the host answers it as `Workload.owed` to `hirsel status` and `hirsel ps`, dating each entry by its own clock (RUNNER-SPEC §12.5 "Owed work to the host"). A host stream's Fleet journal helper forwards each changed `journal_owed` list to its catalog host, which answers it as `Node.stream_owed` (fleet.md "Owed work"). Health and readiness do not change: a Place that owes work is serving and ready. The Place's list crosses the Runner's host protocol and the operator wire as `Duty` and `OwedCause` in their declared order, so a new variant is a change to those wires.
 
+### 1.17 Synchronous in-memory store
+
+Pure compute modules (including `wasm32-unknown-unknown` packages with `authority: []`) cannot invoke `waits` or construct host capabilities (`Clock`, `Random`, `Dir`, `Tasks`). `MemoryDb` provides a synchronous, authority-free in-memory Store over the same `Declare`, `Tx`, `Snapshot`, `Table`, `SeqTable`, `Index`, `Cell`, and `Log` handles, together with Format-25 journal-segment export and validated replay.
+
+```hirsel signatures store/store
+pub const SYNC_JOURNAL_HEADER_BYTES: u64 = 72
+pub opaque type MemoryDb
+pub type MemoryCommit[R, A] { outcome: Outcome[R, A], frame: Option[Bytes] }
+pub fn open_memory(id: StoreId, resident_limit: u64) -> Result[MemoryDb, Error]
+pub fn memory_identity(db: MemoryDb) -> StoreId
+pub fn memory_snapshot(db: MemoryDb) -> Snapshot
+pub fn memory_declare(db: MemoryDb, mode: Mode) -> Result[Declare, Error]
+pub fn memory_seal(mut db: MemoryDb, take d: Declare) -> Result[Ticket, Error]
+pub fn memory_bind_declaration[H](mut db: MemoryDb, mode: Mode, schema: fn(mut Declare) -> Result[H, Error]) -> Result[H, Error]
+pub fn memory_run[E: inert, R, A](mut db: MemoryDb, at_ms: u64, steps: Option[u64], env: E, body: fn(mut Tx, E) -> Result[R, A]) -> Result[Outcome[R, A], Error]
+pub fn memory_run_framed[E: inert, R, A](mut db: MemoryDb, at_ms: u64, steps: Option[u64], env: E, body: fn(mut Tx, E) -> Result[R, A]) -> Result[MemoryCommit[R, A], Error]
+pub fn memory_look[E: inert, R](s: Snapshot, steps: Option[u64], env: E, body: fn(Tx, E) -> R) -> Result[Looked[R], Error]
+pub fn memory_look_scoped[R](s: Snapshot, steps: Option[u64], body: scoped[view] fn(Tx) -> R) -> Result[Looked[R], Error]
+pub fn memory_replay(mut db: MemoryDb, raw: Bytes) -> Result[Ticket, Error]
+```
+
+- **Opening and time.** `open_memory(id, resident_limit)` takes an explicit `StoreId` and a positive `resident_limit` (`0` refuses with `Missing("resident_limit")`), and holds no `Clock`, `Random`, file, channel, or task handle. Each transaction supplies `at_ms`, clamped monotonically against the current head timestamp (`order.max(at_ms, head.at)`), so `info(mut tx).at`, `commit_time(s)`, and `is_due(tx, deadline)` are deterministic.
+- **Schema declaration.** `memory_declare`, `memory_seal`, and `memory_bind_declaration` accept `Migrate` and `Open` declarations using the standard `Declare` builders (tables, sequence tables, secondary/unique indexes, row expiry, cells, logs). Projectors (`Unsupported(0)`) and Tiered index builds (`Tiered(Memory)`) are refused.
+- **Transactions and snapshots.** `memory_run` and `memory_run_framed` execute `Tx` bodies synchronously with full isolation, step bounds, resident admission, and `Unique` index conflict detection. `memory_snapshot` captures an immutable point-in-time `Snapshot`; `memory_look` and `memory_look_scoped` read any non-Tiered, non-shared `Snapshot` synchronously without a `Reader` or `waits` (refusing Tiered or shared snapshots with `Tiered(Memory)`).
+- **Journal-frame export and replay.** Whenever a `memory_run_framed` commit advances head, `MemoryCommit.frame` holds a self-contained Format-25 journal segment: a 72-byte `HEADER` (`role = 2`, bound to `StoreId` and segment sequence) followed by the checksummed `COMMIT` frame (`kind = 0x0011`, bound at offset `SYNC_JOURNAL_HEADER_BYTES`). Skipped read-only commits, aborts, failures, refusals, and step stops return `frame = None`. `memory_replay(mut db, raw)` validates the Format-25 `HEADER` (identity, format word, checksum), requires at least one `COMMIT` frame, verifies every frame's XXH3 binding checksum, kind, flags, payload structure, consecutive version, prior-row checks, and `resident_limit`, and installs the resulting roots atomically. Any truncated, tampered, malformed, foreign-identity, or out-of-order input returns `Error(Corrupt(_))` (or `NewStore` / `Unsupported` / `Full(Resident(_))`) and leaves `db` unchanged.
+
 ---
 
 ## 2. On-disk format

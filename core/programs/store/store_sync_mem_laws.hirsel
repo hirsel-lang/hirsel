@@ -1,0 +1,617 @@
+type SyncMemPosting: codec + send {
+    request: u32,
+    from: u32,
+    to: u32,
+    amount: u64
+}
+
+type SyncMemReceipt: codec + send {
+    request: u32,
+    ordinal: u64,
+    amount: u64,
+    expires_at_ms: u64
+}
+
+type SyncMemTables: shareable + send {
+    accounts: Table[u32, u64],
+    postings: SeqTable[SyncMemPosting],
+    receipts: Table[u32, SyncMemReceipt],
+    by_ordinal: Index[u64, u32, SyncMemReceipt, ()],
+    note: Cell[u64]
+}
+
+fn sync_mem_receipt_ordinal(_req: u32, r: SyncMemReceipt) -> Result[u64, Capacity] {
+    Ok(r.ordinal)
+}
+
+fn sync_mem_receipt_expires(_req: u32, r: SyncMemReceipt) -> Option[u64] {
+    Some(r.expires_at_ms)
+}
+
+fn sync_mem_ledger_schema(mut d: Declare) -> Result[SyncMemTables, Error] {
+    let post_c: std.codec.Codec[SyncMemPosting] = std.codec.of()
+    let receipt_c: std.codec.Codec[SyncMemReceipt] = std.codec.of()
+    let accounts = declare_table(mut d, "accounts", std.codec.key_u32(), std.codec.of_u64())?
+    let postings = declare_seq_table(mut d, "postings", post_c)?
+    let mut receipts = declare_table(mut d, "receipts", std.codec.key_u32(), receipt_c)?
+    let by_ordinal = index_one(
+        mut d,
+        mut receipts,
+        "by_ordinal",
+        Unique,
+        sync_mem_receipt_ordinal,
+        std.codec.key_u64(),
+    )?
+    expire_rows(mut d, mut receipts, sync_mem_receipt_expires)?
+    let note = declare_cell(mut d, "note", std.codec.of_u64())?
+    Ok(SyncMemTables(
+        accounts: finish(mut d, take accounts)?,
+        postings: finish_seq(mut d, take postings)?,
+        receipts: finish(mut d, take receipts)?,
+        by_ordinal: take by_ordinal,
+        note: take note,
+    ))
+}
+
+fn sync_mem_fund_tx(mut tx: Tx, t: SyncMemTables) -> Result[u64, Error] {
+    put(mut tx, t.accounts, 1u32, 1000u64)?
+    put(mut tx, t.accounts, 2u32, 500u64)?
+    put(mut tx, t.accounts, 99u32, 42u64)?
+    cell_set(mut tx, t.note, 777u64)?
+    Ok(info(mut tx).at)
+}
+
+fn sync_mem_post_tx(
+    mut tx: Tx,
+    args: (SyncMemTables, SyncMemPosting),
+) -> Result[SyncMemReceipt, Error] {
+    let t = clone(args.0)
+    let p = clone(args.1)
+    if let Some(take prev) = fetch(tx, t.receipts, p.request)? {
+        return Ok(take prev)
+    }
+    let from_bal = match fetch(tx, t.accounts, p.from)? {
+        Some(v) => v,
+        None => 0u64,
+    }
+    if from_bal < p.amount {
+        return Error(Missing("funds"))
+    }
+    let to_bal = match fetch(tx, t.accounts, p.to)? {
+        Some(v) => v,
+        None => 0u64,
+    }
+    put(mut tx, t.accounts, p.from, from_bal - p.amount)?
+    put(mut tx, t.accounts, p.to, to_bal + p.amount)?
+    let ord = put_next(mut tx, t.postings, p)?
+    let at = info(mut tx).at
+    let r = SyncMemReceipt(
+        request: p.request,
+        ordinal: ord,
+        amount: p.amount,
+        expires_at_ms: at + 86_400_000u64,
+    )
+    put(mut tx, t.receipts, p.request, r)?
+    Ok(take r)
+}
+
+fn sync_mem_read_state(
+    snap: Snapshot,
+    t: SyncMemTables,
+) -> Result[
+    (
+        Option[u64],
+        Option[u64],
+        Option[u64],
+        u64,
+        Option[SyncMemPosting],
+        Option[SyncMemReceipt],
+        Option[u64],
+    ),
+    Error,
+] {
+    let looked = memory_look(
+        snap,
+        None,
+        t,
+        fn(
+            tx,
+            tables,
+        ) -> Result[
+            (
+                Option[u64],
+                Option[u64],
+                Option[u64],
+                u64,
+                Option[SyncMemPosting],
+                Option[SyncMemReceipt],
+                Option[u64],
+            ),
+            Error,
+        ] {
+            let a1 = fetch(tx, tables.accounts, 1u32)?
+            let a2 = fetch(tx, tables.accounts, 2u32)?
+            let a99 = fetch(tx, tables.accounts, 99u32)?
+            let cnt = seq_count(tx, tables.postings, Unbounded, Unbounded)?
+            let p0 = seq_fetch(tx, tables.postings, 0u64)?
+            let r7 = fetch(tx, tables.receipts, 7u32)?
+            let n = cell_fetch(tx, tables.note)?
+            Ok((a1, a2, a99, cnt, take p0, take r7, n))
+        },
+    )?
+    let Seen(Seen(value: take inner, ..)) = take looked else {
+        fail("expected Seen from memory_look")
+    }
+    take inner
+}
+
+@test
+fn test_sync_mem_open_declare_tx_and_snapshot_isolation() -> Result[(), Error] {
+    let id = StoreId(hi: 0x1122334455667788u64, lo: 0x8877665544332211u64)
+    if let Error(Missing(name)) = open_memory(id, 0u64) {
+        assert(name == "resident_limit")
+    } else {
+        fail("zero resident_limit must refuse")
+    }
+    let mut db = open_memory(id, 4_194_304u64)?
+    assert(memory_identity(db) == id)
+    assert(version(memory_snapshot(db)) == 0u64)
+
+    let tables = memory_bind_declaration(mut db, Migrate, sync_mem_ledger_schema)?
+    assert(version(memory_snapshot(db)) == 1u64)
+    assert(has_table(memory_snapshot(db), "accounts")?)
+    assert(has_table(memory_snapshot(db), "postings")?)
+    assert(has_table(memory_snapshot(db), "receipts")?)
+
+    // Open-mode rebind leaves version unchanged.
+    let _ = memory_bind_declaration(mut db, Open, sync_mem_ledger_schema)?
+    assert(version(memory_snapshot(db)) == 1u64)
+
+    // Synchronous write tx 1 (funding).
+    let funded = memory_run(mut db, 1000u64, None, tables, sync_mem_fund_tx)?
+    match take funded {
+        Committed(Done(value: at, info: Some(ci), ..)) => {
+            assert(at == 1000u64 && ci.at == 1000u64 && ci.id.version == 2u64)
+        },
+        _ => fail("expected committed fund tx"),
+    }
+    let snap_before = memory_snapshot(db)
+    assert(version(snap_before) == 2u64)
+    assert(commit_time(snap_before) == Some(1000u64))
+
+    // Read-only tx without info() is skipped and does not advance version.
+    let ro = memory_run(
+        mut db,
+        1500u64,
+        None,
+        tables,
+        fn(mut tx, t) -> Result[Option[u64], Error] {
+            fetch(tx, t.accounts, 1u32)
+        },
+    )?
+    match take ro {
+        Committed(Done(value: Some(1000u64), info: None, ..)) => (),
+        _ => fail("expected skipped read-only tx"),
+    }
+    assert(version(memory_snapshot(db)) == 2u64)
+
+    // Aborted tx rolls back staged mutations and leaves version unchanged.
+    let aborted = memory_run(
+        mut db,
+        1600u64,
+        None,
+        tables,
+        fn(mut tx, t) -> Result[(), String] {
+            result.unwrap(put(mut tx, t.accounts, 1u32, 0u64))
+            Error(string.from("abort"))
+        },
+    )?
+    match take aborted {
+        Aborted(Undone(value: msg, ticket: None)) => assert(msg == "abort"),
+        _ => fail("expected Aborted"),
+    }
+    assert(version(memory_snapshot(db)) == 2u64)
+
+    // Synchronous write tx 2 (payment posting + receipt + Unique index + expiry).
+    let p = SyncMemPosting(request: 7u32, from: 1u32, to: 2u32, amount: 250u64)
+    let posted = memory_run(mut db, 2000u64, None, (clone(tables), p), sync_mem_post_tx)?
+    match take posted {
+        Committed(Done(value: r, info: Some(ci), ..)) => {
+            assert(r.request == 7u32 && r.ordinal == 0u64 && r.amount == 250u64)
+            assert(r.expires_at_ms == 2000u64 + 86_400_000u64)
+            assert(ci.at == 2000u64 && ci.id.version == 3u64)
+        },
+        _ => fail("expected committed post tx"),
+    }
+    let snap_after = memory_snapshot(db)
+    assert(version(snap_after) == 3u64)
+    assert(commit_time(snap_after) == Some(2000u64))
+
+    // Snapshot isolation: snap_before still sees pre-payment state.
+    let (b1, b2, b99, bcnt, bp0, br7, bnote) = sync_mem_read_state(snap_before, tables)?
+    assert(b1 == Some(1000u64) && b2 == Some(500u64) && b99 == Some(42u64))
+    assert(bcnt == 0u64 && option.is_none(bp0) && option.is_none(br7) && bnote == Some(777u64))
+
+    // snap_after sees post-payment state and Unique index lookup via memory_look_scoped.
+    let (a1, a2, a99, acnt, ap0, ar7, anote) = sync_mem_read_state(snap_after, tables)?
+    assert(a1 == Some(750u64) && a2 == Some(750u64) && a99 == Some(42u64))
+    assert(acnt == 1u64 && anote == Some(777u64))
+    let Some(post0) = ap0 else {
+        fail("missing posting 0")
+    }
+    assert(post0.request == 7u32 && post0.amount == 250u64)
+    let Some(rec7) = ar7 else {
+        fail("missing receipt 7")
+    }
+    assert(rec7.ordinal == 0u64 && rec7.amount == 250u64)
+
+    let indexed = memory_look_scoped(
+        snap_after,
+        None,
+        scoped fn(tx: Tx) -> Result[(Option[(u32, SyncMemReceipt)], bool, bool), Error] {
+            let mut rows = lookup(tx, tables.by_ordinal, Included(0u64), Included(0u64))?
+            let first = next_indexed(mut rows)?
+            let due_now = is_due(tx, 2000u64)?
+            let due_later = is_due(tx, 3000u64)?
+            Ok((take first, due_now, due_later))
+        },
+    )?
+    let Seen(
+        Seen(value: Ok((Some((req_key, idx_rec)), due_now, due_later)), ..),
+    ) = take indexed else {
+        fail("expected indexed lookup and clock check")
+    }
+    assert(req_key == 7u32 && idx_rec.ordinal == 0u64 && due_now && !due_later)
+
+    // Unique index conflict aborts cleanly when propagated, and fails commit even if swallowed.
+    let conflict_aborted = memory_run(
+        mut db,
+        2500u64,
+        None,
+        clone(tables),
+        fn(mut tx: Tx, t: SyncMemTables) -> Result[(), Error] {
+            put(
+                mut tx,
+                t.receipts,
+                8u32,
+                SyncMemReceipt(request: 8u32, ordinal: 0u64, amount: 1u64, expires_at_ms: 9999u64),
+            )
+        },
+    )?
+    match take conflict_aborted {
+        Aborted(Undone(value: Conflict(name), ticket: None)) => assert(name == "by_ordinal"),
+        _ => fail("expected Aborted Unique index Conflict"),
+    }
+    let conflict_swallowed = memory_run(
+        mut db,
+        2500u64,
+        None,
+        tables,
+        fn(mut tx: Tx, t: SyncMemTables) -> Result[(), Error] {
+            let _ = put(
+                mut tx,
+                t.receipts,
+                8u32,
+                SyncMemReceipt(request: 8u32, ordinal: 0u64, amount: 1u64, expires_at_ms: 9999u64),
+            )
+            Ok(())
+        },
+    )?
+    match take conflict_swallowed {
+        Failed(Conflict(name)) => assert(name == "by_ordinal"),
+        _ => fail("expected Failed Unique index Conflict"),
+    }
+    assert(version(memory_snapshot(db)) == 3u64)
+    Ok(())
+}
+
+@test
+fn test_sync_mem_export_and_replay_exact_parity() -> Result[(), Error] {
+    let id = StoreId(hi: 0x63cbe1e459320dd7u64, lo: 0x044c3cd7f43c661cu64)
+    let mut source = open_memory(id, 4_194_304u64)?
+    let st = memory_bind_declaration(mut source, Migrate, sync_mem_ledger_schema)?
+
+    // Read-only skipped tx emits no frame.
+    let skipped = memory_run_framed(
+        mut source,
+        900u64,
+        None,
+        st,
+        fn(mut tx, t) -> Result[Option[u64], Error] {
+            fetch(tx, t.accounts, 1u32)
+        },
+    )?
+    assert(option.is_none(skipped.frame))
+
+    // Aborted tx emits no frame.
+    let aborted = memory_run_framed(
+        mut source,
+        950u64,
+        None,
+        st,
+        fn(mut tx, t) -> Result[(), String] {
+            result.unwrap(put(mut tx, t.accounts, 1u32, 999u64))
+            Error(string.from("nope"))
+        },
+    )?
+    assert(option.is_none(aborted.frame))
+
+    // Frame 1: fund accounts + cell.
+    let MemoryCommit(
+        frame: take frame1,
+        ..,
+    ) = memory_run_framed(mut source, 1000u64, None, st, sync_mem_fund_tx)?
+    let Some(take f1) = take frame1 else {
+        fail("expected frame 1")
+    }
+    assert(list.len(f1) > SYNC_JOURNAL_HEADER_BYTES)
+    assert(format.read_le(f1, 24, 4) == format.DISK_FORMAT)
+
+    // Frame 2: payment #1 (posting 0 + receipt 7 + Unique index + expiry).
+    let p1 = SyncMemPosting(request: 7u32, from: 1u32, to: 2u32, amount: 250u64)
+    let MemoryCommit(
+        frame: take frame2,
+        ..,
+    ) = memory_run_framed(mut source, 1500u64, None, (clone(st), p1), sync_mem_post_tx)?
+    let Some(take f2) = take frame2 else {
+        fail("expected frame 2")
+    }
+    assert(list.len(f2) > SYNC_JOURNAL_HEADER_BYTES)
+
+    // Frame 3: payment #2 + delete account 99 + update cell.
+    let p2 = SyncMemPosting(request: 8u32, from: 2u32, to: 1u32, amount: 100u64)
+    let MemoryCommit(
+        frame: take frame3,
+        ..,
+    ) = memory_run_framed(
+        mut source,
+        2000u64,
+        None,
+        (clone(st), p2),
+        fn(mut tx: Tx, args: (SyncMemTables, SyncMemPosting)) -> Result[SyncMemReceipt, Error] {
+            let r = sync_mem_post_tx(mut tx, args)?
+            let deleted = delete(mut tx, args.0.accounts, 99u32)?
+            assert(deleted)
+            cell_set(mut tx, args.0.note, 888u64)?
+            Ok(take r)
+        },
+    )?
+    let Some(take f3) = take frame3 else {
+        fail("expected frame 3")
+    }
+
+    // Replay all 3 frames onto a fresh MemoryDb with the same StoreId and schema.
+    let mut replica = open_memory(id, 4_194_304u64)?
+    let rt = memory_bind_declaration(mut replica, Migrate, sync_mem_ledger_schema)?
+    let _ = memory_replay(mut replica, f1)?
+    let _ = memory_replay(mut replica, f2)?
+    let _ = memory_replay(mut replica, f3)?
+
+    let s_snap = memory_snapshot(source)
+    let r_snap = memory_snapshot(replica)
+    assert(version(r_snap) == version(s_snap))
+    assert(commit_time(r_snap) == commit_time(s_snap))
+
+    let (sa1, sa2, sa99, scnt, sp0, sr7, snote) = sync_mem_read_state(s_snap, st)?
+    let (ra1, ra2, ra99, rcnt, rp0, rr7, rnote) = sync_mem_read_state(r_snap, rt)?
+    assert(ra1 == sa1 && ra1 == Some(850u64))
+    assert(ra2 == sa2 && ra2 == Some(650u64))
+    assert(ra99 == sa99 && option.is_none(ra99))
+    assert(rcnt == scnt && rcnt == 2u64)
+    assert(rnote == snote && rnote == Some(888u64))
+    let (Some(sp0_v), Some(rp0_v)) = (sp0, rp0) else {
+        fail("missing posting 0")
+    }
+    assert(sp0_v.request == rp0_v.request && sp0_v.amount == rp0_v.amount)
+    let (Some(sr7_v), Some(rr7_v)) = (sr7, rr7) else {
+        fail("missing receipt 7")
+    }
+    assert(sr7_v.ordinal == rr7_v.ordinal && sr7_v.expires_at_ms == rr7_v.expires_at_ms)
+
+    // Verify posting #1 and Unique index lookup on replica.
+    let check_idx = memory_look_scoped(
+        r_snap,
+        None,
+        scoped fn(
+            tx: Tx,
+        ) -> Result[(Option[SyncMemPosting], Option[(u32, SyncMemReceipt)]), Error] {
+            let p1_read = seq_fetch(tx, rt.postings, 1u64)?
+            let mut rows = lookup(tx, rt.by_ordinal, Included(1u64), Included(1u64))?
+            let rec1 = next_indexed(mut rows)?
+            Ok((take p1_read, take rec1))
+        },
+    )?
+    let Seen(Seen(value: Ok((Some(rp1), Some((rk8, rrec8)))), ..)) = take check_idx else {
+        fail("expected replayed posting 1 and unique index entry")
+    }
+    assert(rp1.request == 8u32 && rp1.amount == 100u64)
+    assert(rk8 == 8u32 && rrec8.ordinal == 1u64 && rrec8.amount == 100u64)
+
+    // Replica continues accepting synchronous commits with preserved SeqTable counter (ordinal 2).
+    let p3 = SyncMemPosting(request: 9u32, from: 1u32, to: 2u32, amount: 50u64)
+    let c4 = memory_run(mut replica, 3000u64, None, (rt, p3), sync_mem_post_tx)?
+    match take c4 {
+        Committed(Done(value: r, ..)) => assert(r.ordinal == 2u64 && r.request == 9u32),
+        _ => fail("expected replica to commit ordinal 2 after replay"),
+    }
+    Ok(())
+}
+
+@test
+fn test_sync_mem_replay_refuses_corrupt_truncated_and_wrong_frames() -> Result[(), Error] {
+    let id = StoreId(hi: 0x0102030405060708u64, lo: 0x090a0b0c0d0e0f10u64)
+    let mut source = open_memory(id, 4_194_304u64)?
+    let st = memory_bind_declaration(mut source, Migrate, sync_mem_ledger_schema)?
+
+    let MemoryCommit(
+        frame: take frame1,
+        ..,
+    ) = memory_run_framed(mut source, 1000u64, None, st, sync_mem_fund_tx)?
+    let Some(take f1) = take frame1 else {
+        fail("expected frame 1")
+    }
+    let p1 = SyncMemPosting(request: 7u32, from: 1u32, to: 2u32, amount: 250u64)
+    let MemoryCommit(
+        frame: take frame2,
+        ..,
+    ) = memory_run_framed(mut source, 2000u64, None, (clone(st), p1), sync_mem_post_tx)?
+    let Some(take f2) = take frame2 else {
+        fail("expected frame 2")
+    }
+
+    let mut replica = open_memory(id, 4_194_304u64)?
+    let rt = memory_bind_declaration(mut replica, Migrate, sync_mem_ledger_schema)?
+    let _ = memory_replay(mut replica, f1)?
+    assert(version(memory_snapshot(replica)) == 2u64)
+
+    // Truncated at empty, mid-header, exact header boundary, mid-frame-head, and mid-payload.
+    let cuts: List[
+        u64,
+    ] = [
+        0u64,
+        36u64,
+        SYNC_JOURNAL_HEADER_BYTES,
+        SYNC_JOURNAL_HEADER_BYTES + 8u64,
+        SYNC_JOURNAL_HEADER_BYTES + 20u64,
+        list.len(f2) - 1u64,
+    ]
+    for cut in cuts {
+        let truncated = clone(list.slice(f2, 0, cut))
+        match memory_replay(mut replica, truncated) {
+            Error(Corrupt(Fault(why: Truncated, ..))) => (),
+            _ => fail("expected Corrupt(Truncated)"),
+        }
+    }
+
+    // Tampered header byte -> Corrupt(Checksum).
+    let mut bad_header = clone(f2)
+    bad_header[20] = bad_header[20] ^ 0xffu8
+    match memory_replay(mut replica, bad_header) {
+        Error(Corrupt(Fault(why: Checksum, ..))) => (),
+        _ => fail("expected Corrupt(Checksum) on tampered header"),
+    }
+
+    // Tampered COMMIT frame checksum byte -> Corrupt(Checksum).
+    let mut bad_check = clone(f2)
+    bad_check[
+        SYNC_JOURNAL_HEADER_BYTES + 10u64
+    ] = bad_check[SYNC_JOURNAL_HEADER_BYTES + 10u64] ^ 0x01u8
+    match memory_replay(mut replica, bad_check) {
+        Error(Corrupt(Fault(why: Checksum, ..))) => (),
+        _ => fail("expected Corrupt(Checksum) on tampered frame head"),
+    }
+
+    // Tampered COMMIT payload byte -> Corrupt(Checksum).
+    let mut bad_payload = clone(f2)
+    let last = list.len(bad_payload) - 1u64
+    bad_payload[last] = bad_payload[last] ^ 0x80u8
+    match memory_replay(mut replica, bad_payload) {
+        Error(Corrupt(Fault(why: Checksum, ..))) => (),
+        _ => fail("expected Corrupt(Checksum) on tampered payload"),
+    }
+
+    // Trailing garbage byte after valid frame -> Corrupt and atomic rollback.
+    let mut trailing = clone(f2)
+    list.push(mut trailing, 0xabu8)
+    match memory_replay(mut replica, trailing) {
+        Error(Corrupt(_)) => (),
+        _ => fail("expected Corrupt on trailing bytes"),
+    }
+
+    // Duplicate replay of frame 1 -> Corrupt(Gap).
+    match memory_replay(mut replica, f1) {
+        Error(Corrupt(Fault(why: Gap(2u64), ..))) => (),
+        _ => fail("expected Corrupt(Gap) on duplicate replay"),
+    }
+
+    // Replaying frame 2 onto a store with a different StoreId -> Corrupt(Header).
+    let mut other = open_memory(StoreId(hi: 99u64, lo: 100u64), 4_194_304u64)?
+    let _ = memory_bind_declaration(mut other, Migrate, sync_mem_ledger_schema)?
+    match memory_replay(mut other, f1) {
+        Error(Corrupt(Fault(why: Header, ..))) => (),
+        _ => fail("expected Corrupt(Header) on foreign StoreId"),
+    }
+
+    // None of the refused replays mutated replica.
+    assert(version(memory_snapshot(replica)) == 2u64)
+    let (a1, a2, _, cnt, _, r7, _) = sync_mem_read_state(memory_snapshot(replica), rt)?
+    assert(a1 == Some(1000u64) && a2 == Some(500u64) && cnt == 0u64 && option.is_none(r7))
+
+    // Intact frame 2 still replays cleanly afterward.
+    let _ = memory_replay(mut replica, f2)?
+    assert(version(memory_snapshot(replica)) == 3u64)
+    let (b1, b2, _, bcnt, _, br7, _) = sync_mem_read_state(memory_snapshot(replica), rt)?
+    assert(b1 == Some(750u64) && b2 == Some(750u64) && bcnt == 1u64 && option.is_some(br7))
+    Ok(())
+}
+
+@test
+fn test_sync_mem_step_bound_and_resident_limit() -> Result[(), Error] {
+    let id = StoreId(hi: 0x5555555555555555u64, lo: 0xaaaaaaaaaaaaaaaau64)
+    let mut db = open_memory(id, 4096u64)?
+    let tables = memory_bind_declaration(mut db, Migrate, sync_mem_ledger_schema)?
+
+    // Step bound stops runaway loop without harming the store.
+    let stopped = memory_run(
+        mut db,
+        1000u64,
+        Some(500u64),
+        (),
+        fn(mut _tx, _) -> Result[(), Error] {
+            loop forever {}
+            Ok(())
+        },
+    )?
+    match take stopped {
+        Stopped(_) => (),
+        _ => fail("expected Stopped(OutOfTime)"),
+    }
+    assert(version(memory_snapshot(db)) == 1u64)
+
+    // Resident limit refuses oversized write without mutating the store.
+    let mut big = open_memory(id, 4_194_304u64)?
+    let bt = memory_bind_declaration(mut big, Migrate, sync_mem_ledger_schema)?
+    let too_big = memory_run(
+        mut db,
+        1000u64,
+        None,
+        tables,
+        fn(mut tx: Tx, t: SyncMemTables) -> Result[(), Error] {
+            for i in 0u32 .. 200u32 {
+                put(mut tx, t.accounts, i, int.widen(i))?
+            }
+            Ok(())
+        },
+    )?
+    match take too_big {
+        Refused(Resident(_)) => (),
+        _ => fail("expected Refused(Resident)"),
+    }
+    assert(version(memory_snapshot(db)) == 1u64)
+
+    // Oversized frame replay also refuses with Full(Resident) cleanly.
+    let MemoryCommit(
+        frame: take big_frame,
+        ..,
+    ) = memory_run_framed(
+        mut big,
+        1000u64,
+        None,
+        bt,
+        fn(mut tx: Tx, t: SyncMemTables) -> Result[(), Error] {
+            for i in 0u32 .. 200u32 {
+                put(mut tx, t.accounts, i, int.widen(i))?
+            }
+            Ok(())
+        },
+    )?
+    let Some(take frame) = take big_frame else {
+        fail("expected big frame")
+    }
+    match memory_replay(mut db, frame) {
+        Error(Full(Resident(_))) => (),
+        _ => fail("expected Full(Resident) on oversized replay"),
+    }
+    assert(version(memory_snapshot(db)) == 1u64)
+    Ok(())
+}
