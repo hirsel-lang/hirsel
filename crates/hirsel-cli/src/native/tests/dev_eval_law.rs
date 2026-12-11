@@ -99,6 +99,7 @@ fn package_dev_warm_eval_reads_live_store_and_preserves_build_worker() {
 
     dev.stop();
 }
+
 #[test]
 fn package_dev_what_if_overlay_isolates_live_store_l_d7() {
     let fixture = Fixture::dedicated();
@@ -177,6 +178,94 @@ fn package_dev_what_if_overlay_isolates_live_store_l_d7() {
         val.starts_with("(Ok(2), Ok(None), Ok(Some("),
         "live Store mutated by --what-if overlay! got: {live}"
     );
+
+    dev.stop();
+}
+
+/// Lists every child of `parent_pid` whose command line includes `--dev-build-worker`
+/// or that is a zombie child of `parent_pid`.
+pub(super) fn dev_build_worker_or_zombie_children(parent_pid: u32) -> Vec<(u32, String)> {
+    let output = Command::new("ps")
+        .args(["-eo", "pid=,ppid=,stat=,args="])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let mut found = Vec::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let mut parts = line.split_whitespace();
+        let Some(pid) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Some(ppid) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Some(state) = parts.next() else {
+            continue;
+        };
+        if ppid != parent_pid {
+            continue;
+        }
+        let args: Vec<&str> = parts.collect();
+        if state.starts_with('Z')
+            || args
+                .iter()
+                .any(|&arg| arg == crate::request::launch::dev::compiler::WORKER)
+        {
+            found.push((pid, format!("{state}: {}", args.join(" "))));
+        }
+    }
+    found
+}
+
+#[test]
+fn package_dev_no_reload_terminates_build_worker_and_allows_lazy_eval() {
+    let fixture = Fixture::dedicated();
+    write_dev_diff_fixture(&fixture);
+    let mut dev = fixture.dev("no-reload", &["--no-reload"]);
+    dev.wait_for(PUBLIC);
+    let address = dev_public_address(&dev);
+    let dev_pid = dev.child.id();
+
+    // 1. Once the initial build serves under --no-reload, --dev-build-worker must
+    //    be terminated and reaped (no live worker and no zombie child).
+    let lingering = dev_build_worker_or_zombie_children(dev_pid);
+    assert!(
+        lingering.is_empty(),
+        "--no-reload left --dev-build-worker or zombie children alive: {lingering:?}"
+    );
+
+    // 2. The Place serves requests normally while the compiler worker is gone.
+    dev_call_entry(
+        &fixture,
+        &address,
+        "runner/dev_fixture_put_row",
+        &["--k", "1", "--v", "111"],
+    );
+
+    // 3. Editing source under --no-reload must not start watch-driven rebuilds or
+    //    respawn --dev-build-worker.
+    fixture.release(1);
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    let after_edit = dev_build_worker_or_zombie_children(dev_pid);
+    assert!(
+        after_edit.is_empty(),
+        "--no-reload must not respawn --dev-build-worker after a source edit: {after_edit:?}"
+    );
+
+    // 4. Explicit `hirsel eval --dev` lazily respawns the worker on demand.
+    let (code, expr) = run_eval_json(
+        &fixture,
+        &[
+            "eval",
+            "--dev",
+            "--in-package",
+            "runner",
+            "--json",
+            "1u64 + 2u64",
+        ],
+    );
+    assert_eq!(code, 0, "{expr}");
+    assert_eq!(expr["value"], "3");
 
     dev.stop();
 }

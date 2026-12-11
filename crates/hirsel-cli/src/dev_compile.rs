@@ -284,6 +284,7 @@ fn work(compiler: hirsel_core_ids::CompilerIdentity) -> Result<(), Error> {
             let mut reply = serde_json::to_vec(&answer)?;
             reply.push(b'\n');
             channel.get_ref().write_all(&reply)?;
+            hirsel_core_driver::working_sets::release_unused_pages();
             continue;
         }
         if let Some(pos) = args.iter().position(|a| a == "--libraries")
@@ -359,5 +360,49 @@ impl super::Supervisor<'_> {
             *slot = None;
         }
         answer
+    }
+
+    pub(super) fn stop_compiler(&self) {
+        *self.compiler.lock().unwrap() = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn compiler_drop_terminates_and_reaps_child_without_zombie() {
+        let (parent, worker) = UnixStream::pair().unwrap();
+        let mut command = Command::new("/bin/sh");
+        command
+            .process_group(0)
+            .args(["-c", "sleep 60"])
+            .stdin(Stdio::from(OwnedFd::from(worker)))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let child = command.spawn().unwrap();
+        let pid = child.id() as libc::pid_t;
+        let compiler = Compiler {
+            timing: DevTiming {
+                rescan: Duration::from_millis(200),
+                poll: Duration::from_millis(5),
+                stop_grace: Duration::from_secs(2),
+                ready: Duration::from_secs(2),
+                desk_timeline_bytes: 0,
+            },
+            child,
+            channel: BufReader::new(parent),
+        };
+        drop(compiler);
+        // SAFETY: signal 0 only checks whether `pid` still exists (including as a zombie).
+        let alive = unsafe { libc::kill(pid, 0) };
+        assert_eq!(alive, -1, "dropped compiler child {pid} still exists");
+        assert_eq!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH),
+            "dropped compiler child {pid} must be reaped with no zombie remaining"
+        );
     }
 }

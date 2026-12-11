@@ -301,6 +301,11 @@ process.exit(0);
         script_head2.starts_with("HTTP/1.1 404 "),
         "--no-reload must not expose /__hirsel_dev/client.js: {script_head2}"
     );
+    let lingering = super::eval_law::dev_build_worker_or_zombie_children(dev2.child.id());
+    assert!(
+        lingering.is_empty(),
+        "--no-reload must terminate and reap --dev-build-worker after initial build: {lingering:?}"
+    );
     dev2.stop();
 }
 

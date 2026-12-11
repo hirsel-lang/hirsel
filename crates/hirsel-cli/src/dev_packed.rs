@@ -83,13 +83,13 @@ impl Image {
         code: &Path,
         number: u64,
         root_limit: u64,
-        frames: &mut hirsel_core_driver::code_admission::DevFrames,
+        frames: Option<&mut hirsel_core_driver::code_admission::DevFrames>,
     ) -> Result<Self, String> {
         let (image, recipe, target) = crate::launcher::Image::packed(
             compiler,
             code.to_path_buf(),
             path.to_path_buf(),
-            Some(frames),
+            frames,
         )?;
         let packed = Stageable {
             digest: image.digest,
@@ -131,13 +131,14 @@ impl<'a> Supervisor<'a> {
         if hirsel_launch::is_place(&file) || hirsel_launch::is_executable(&file) {
             return Image::read(&path, self.options, number, root_limit);
         }
+        let mut admission = self.admission.borrow_mut();
         Ok(Image::module(
             self.options.compiler,
             &path,
             &self.directory.code(),
             number,
             root_limit,
-            &mut self.admission.borrow_mut(),
+            (!self.options.no_reload).then_some(&mut *admission),
         )?)
     }
 
@@ -148,13 +149,14 @@ impl<'a> Supervisor<'a> {
             return Ok(host);
         }
         let path = self.directory.image(image.reference.number);
+        let mut admission = self.admission.borrow_mut();
         let mut found = Image::module(
             self.options.compiler,
             &path,
             &self.directory.code(),
             image.reference.number,
             image.reference.root_limit,
-            &mut self.admission.borrow_mut(),
+            (!self.options.no_reload).then_some(&mut *admission),
         )?;
         let found = found.packed.take().and_then(|found| found.host);
         found.ok_or_else(|| "the Place module was not admitted".into())
@@ -398,14 +400,17 @@ impl<'a> Supervisor<'a> {
         let executable = hirsel_launch::is_executable(&file) || hirsel_launch::is_place(&file);
         drop(file);
         if !executable {
-            let module = Image::module(
-                self.options.compiler,
-                path,
-                &self.directory.code(),
-                number,
-                root_limit,
-                &mut self.admission.borrow_mut(),
-            );
+            let module = {
+                let mut admission = self.admission.borrow_mut();
+                Image::module(
+                    self.options.compiler,
+                    path,
+                    &self.directory.code(),
+                    number,
+                    root_limit,
+                    (!self.options.no_reload).then_some(&mut *admission),
+                )
+            };
             match module {
                 Ok(mut image) => {
                     image.reference.build = build;

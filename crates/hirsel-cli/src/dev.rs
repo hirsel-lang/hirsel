@@ -317,6 +317,9 @@ impl<'a> Supervisor<'a> {
             self.channel.emit_reload("schema-changed", Some(number));
         }
         self.channel.emit_activated(number, elapsed_ms);
+        if self.options.no_reload {
+            self.finish_build_cycle();
+        }
         self.lifecycle(
             "Serving",
             serde_json::json!({"pid":pid,"generation":number.to_string()}),
@@ -326,6 +329,23 @@ impl<'a> Supervisor<'a> {
             self.announced = true;
         }
         Ok(())
+    }
+
+    /// Release per-cycle staging buffers and, under `--no-reload`, terminate and reap
+    /// the `--dev-build-worker` child so its compiler session does not stay resident.
+    pub(super) fn finish_build_cycle(&mut self) {
+        self.executable_args.clear();
+        self.executable_args.shrink_to_fit();
+        if self.options.no_reload {
+            self.stop_compiler();
+            *self.admission.borrow_mut() = Default::default();
+            hirsel_core_driver::working_sets::release_unused_pages();
+            #[cfg(target_env = "gnu")]
+            // SAFETY: glibc `malloc_trim(0)` returns free heap arenas to the OS and takes no pointers.
+            unsafe {
+                libc::malloc_trim(0);
+            }
+        }
     }
 
     fn announce_build(&self, first: bool) {

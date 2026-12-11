@@ -35,12 +35,23 @@ pub(super) fn watch(
         .iter()
         .map(|output| output.path().to_path_buf())
         .collect();
-    let mut web_files = web_assets(&dev.options.server, &sdk_dirs);
-    let mut seen_web = web_state(&web_files);
+    let no_reload = dev.options.no_reload;
+    let mut web_files = if no_reload {
+        Vec::new()
+    } else {
+        web_assets(&dev.options.server, &sdk_dirs)
+    };
+    let mut seen_web = if no_reload {
+        BTreeMap::new()
+    } else {
+        web_state(&web_files)
+    };
     let watches = |files: &[PathBuf], web: &[PathBuf], missing| {
         notifications::Watch::open(files.iter().chain(web).chain(&fallback), missing)
     };
-    let mut watcher = watches(&files, &web_files, inputs.is_err())?;
+    let mut watcher = (!no_reload)
+        .then(|| watches(&files, &web_files, inputs.is_err()))
+        .transpose()?;
     let mut seen = source_state(&files);
     let mut build = true;
     let mut event = notifications::Wake::Timeout;
@@ -80,7 +91,7 @@ pub(super) fn watch(
                 dev.announce_build(attempt == 1);
             }
             let result = match &inputs {
-                Ok(found) => dev.build(found, &|| source_state(&files) != seen),
+                Ok(found) => dev.build(found, &|| !no_reload && source_state(&files) != seen),
                 Err(error) => {
                     dev.broken("discovery failed", error);
                     Ok(Cycle::Settled)
@@ -111,7 +122,12 @@ pub(super) fn watch(
             if dev.options.workspace && !dev.options.json {
                 eprintln!("hirsel dev {}: {outcome:?}", dev.options.name);
             }
-            if !dev.options.json && attempt == 1 && outcome == Outcome::Failed && result.is_ok() {
+            if !dev.options.json
+                && !no_reload
+                && attempt == 1
+                && outcome == Outcome::Failed
+                && result.is_ok()
+            {
                 eprintln!(
                     "hirsel dev {}: watching for changes. Save a fix to try again.",
                     dev.options.name
@@ -141,13 +157,20 @@ pub(super) fn watch(
             if build {
                 continue;
             }
-            // Refresh web asset baseline after a build (e.g. SDK regen).
-            let next_web = web_assets(&dev.options.server, &sdk_dirs);
-            if next_web != web_files {
-                web_files = next_web;
-                watcher = watches(&files, &web_files, inputs.is_err())?;
+            if !no_reload {
+                // Refresh web asset baseline after a build (e.g. SDK regen).
+                let next_web = web_assets(&dev.options.server, &sdk_dirs);
+                if next_web != web_files {
+                    web_files = next_web;
+                    watcher = Some(watches(&files, &web_files, inputs.is_err())?);
+                }
+                seen_web = web_state(&web_files);
             }
-            seen_web = web_state(&web_files);
+            dev.finish_build_cycle();
+        }
+        if no_reload {
+            std::thread::sleep(timing.poll);
+            continue;
         }
         let now = Instant::now();
         let periodic = now >= rescan;
@@ -163,7 +186,7 @@ pub(super) fn watch(
                     web_files = web_assets(&dev.options.server, &sdk_dirs);
                     // Keep existing watches through a discovery failure. Register
                     // replacements before observing metadata for the next receipt.
-                    watcher = watches(&files, &web_files, found.is_err())?;
+                    watcher = Some(watches(&files, &web_files, found.is_err())?);
                 }
                 inputs = found;
                 rescan = now + timing.rescan;
@@ -178,10 +201,13 @@ pub(super) fn watch(
             }
         }
         if check_web_changes(dev, &sdk_dirs, &mut web_files, &mut seen_web) {
-            watcher = watches(&files, &web_files, inputs.is_err())?;
+            watcher = Some(watches(&files, &web_files, inputs.is_err())?);
         }
         let wake = rescan.min(now + timing.poll);
-        event = watcher.wait(wake.saturating_duration_since(Instant::now()))?;
+        event = watcher
+            .as_mut()
+            .expect("watcher active when reload is enabled")
+            .wait(wake.saturating_duration_since(Instant::now()))?;
     }
     Ok(())
 }
