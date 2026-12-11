@@ -70,7 +70,7 @@ use stored::{
     code_name, load_record, named_rows, part_name, read_prebuilt_object, record_files, whole,
 };
 
-const STD_SCHEMA: u32 = 17;
+const STD_SCHEMA: u32 = 18;
 
 /// The largest body, in LLVM instructions after the std's optimiser, the std
 /// lends a program's inliner. LLVM's inline cost decides each call site; this
@@ -113,6 +113,12 @@ struct StdRecord {
     parts: Vec<StdPart>,
     /// One checked bitcode frame per module, in the order of its exports.
     lent: Vec<Bare>,
+    /// Whether each module lends bodies (`true`) or defers a non-lending
+    /// partition (`false`), in the order of `exports`.
+    lends: Vec<bool>,
+    /// Symbols of internal helpers promoted to single shared definitions across
+    /// non-lending modules under [`SHARED_NAMESPACE`].
+    shared: BTreeSet<String>,
     /// Direct dependencies in the installed packed closure, indexed by `units`.
     /// The ordinary std product has no packed library closure.
     dependencies: Option<Vec<Vec<u32>>>,
@@ -179,11 +185,19 @@ impl LowerUnit for StagedStdUnit {
 #[derive(Clone, Default)]
 struct ModuleRoots {
     roots: Vec<Identity>,
+    /// Shared internal helpers owned by this module (not exported to programs,
+    /// renamed into [`SHARED_NAMESPACE`] so every non-lending module shares
+    /// one definition).
+    shared: Vec<Identity>,
     reached: BTreeSet<Identity>,
+    lends: bool,
 }
 
 /// The suffix of the std's own hidden names.
 const STD_NAMESPACE: &str = hirsel_llvm_lazy::LENT_NAMESPACE;
+/// The suffix of internal helpers shared across non-lending packed modules.
+/// Ends with [`STD_NAMESPACE`] so reach resolution treats it as std-owned.
+const SHARED_NAMESPACE: &str = "$shared$std";
 
 fn namespace(module: usize) -> Cow<'static, str> {
     if module == 0 {
@@ -191,6 +205,64 @@ fn namespace(module: usize) -> Cow<'static, str> {
     } else {
         Cow::Owned(format!("$part{module}{STD_NAMESPACE}"))
     }
+}
+
+/// Whether a non-exported symbol defined in a deferred (`lends == false`)
+/// packed library module is content-addressed and ABI-self-describing, so
+/// every deferred module can share a single definition under
+/// [`SHARED_NAMESPACE`]. Register-carrier `.words` twins stay module-private
+/// because their split-carrier signature depends on per-module role facts.
+fn is_shared_deferred_symbol(name: &[u8]) -> bool {
+    if name.ends_with(b".words") {
+        return false;
+    }
+    if name.starts_with(b"hirsel.g.") {
+        return true;
+    }
+    name.len() >= 65
+        && name[0] == b'h'
+        && name[1..65]
+            .iter()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+        && (name.len() == 65 || name[65] == b'.')
+}
+
+fn symbol_suffix(
+    name: &[u8],
+    module: usize,
+    lends: bool,
+    is_shared_helper: bool,
+    is_private_local: bool,
+) -> Option<Cow<'static, str>> {
+    if !lends && is_shared_helper {
+        Some(Cow::Borrowed(SHARED_NAMESPACE))
+    } else if is_private_local {
+        if !lends && is_shared_deferred_symbol(name) {
+            Some(Cow::Borrowed(SHARED_NAMESPACE))
+        } else {
+            Some(namespace(module))
+        }
+    } else {
+        None
+    }
+}
+
+fn part_final_name(
+    part: &StdPart,
+    exports: &BTreeSet<String>,
+    lends: bool,
+    shared: &BTreeSet<String>,
+) -> Vec<u8> {
+    let mut name = part.name.as_bytes().to_vec();
+    if !part.name.is_empty() && !exports.contains(&part.name) {
+        let is_shared_helper = !lends && shared.contains(&part.name);
+        if let Some(suffix) =
+            symbol_suffix(&name, part.module, lends, is_shared_helper, part.strong)
+        {
+            name.extend_from_slice(suffix.as_bytes());
+        }
+    }
+    name
 }
 
 /// The release std a program's publication assembles against under
@@ -576,6 +648,8 @@ fn side(
             instance: Some(instance),
             store: Some(store.clone()),
             exports: record.exports,
+            lends: record.lends,
+            shared: record.shared,
             parts: record.parts,
         },
     })
@@ -594,16 +668,23 @@ pub(crate) struct StdParts {
     /// generated.
     store: Option<Store>,
     exports: Vec<BTreeSet<String>>,
+    lends: Vec<bool>,
+    shared: BTreeSet<String>,
     parts: Vec<StdPart>,
 }
 
 fn private_names<'a>(
     parts: &'a [StdPart],
     exports: &[BTreeSet<String>],
+    lends: &[bool],
+    shared: &BTreeSet<String>,
 ) -> Vec<BTreeSet<&'a [u8]>> {
     let mut names = vec![BTreeSet::new(); exports.len()];
     for part in parts {
-        if part.strong && !exports[part.module].contains(&part.name) {
+        if part.strong
+            && !exports[part.module].contains(&part.name)
+            && (lends[part.module] || !shared.contains(&part.name))
+        {
             names[part.module].insert(part.name.as_bytes());
         }
     }
@@ -637,10 +718,12 @@ impl StdSide {
             .enumerate()
             .filter(|(_, part)| !part.name.is_empty())
             .map(|(i, part)| {
-                let mut name = part.name.clone().into_bytes();
-                if part.strong && !parts.exports[part.module].contains(&part.name) {
-                    name.extend_from_slice(namespace(part.module).as_bytes());
-                }
+                let name = part_final_name(
+                    part,
+                    &parts.exports[part.module],
+                    parts.lends[part.module],
+                    &parts.shared,
+                );
                 (name, i)
             })
             .collect();
@@ -743,8 +826,12 @@ impl StdSide {
                     .collect::<Result<Vec<_>, NativeStop>>()?;
                 let target = hirsel_core_layout::Target::from_triple(&options.target)
                     .expect("supported native target");
-                let private_names = private_names
-                    .get_or_insert_with(|| self::private_names(&parts.parts, &parts.exports));
+                let private_names = private_names.get_or_insert_with(|| {
+                    self::private_names(&parts.parts, &parts.exports, &parts.lends, &parts.shared)
+                });
+                let empty_shared = BTreeSet::new();
+                let shared_bytes: BTreeSet<&[u8]> =
+                    parts.shared.iter().map(String::as_bytes).collect();
                 deferred::generate(
                     options.codegen,
                     bitcode.iter(),
@@ -754,12 +841,19 @@ impl StdSide {
                     |n, object| {
                         let i = missed[n];
                         let part = &parts.parts[i];
+                        let module_shared = if parts.lends[part.module] {
+                            &empty_shared
+                        } else {
+                            &shared_bytes
+                        };
                         let (object, adjacency) = finish(
                             bitcode[n].alias,
                             part,
                             object,
                             &parts.exports[part.module],
                             &private_names[part.module],
+                            parts.lends[part.module],
+                            module_shared,
                         )
                         .map_err(emit)?;
                         let key = part_name(self.key, i)?;

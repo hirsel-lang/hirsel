@@ -606,8 +606,10 @@ static void emit_program(const HirselLlvmUnit *units, size_t count,
     LLVMErrorRef e = LLVMErrorSuccess;
     // A library (`lend`) is optimised whole however large: every program
     // runs its code and inlines its lent bodies, and it is lowered once.
+    // A deferred non-lending library partition (`!lend && code`) takes the
+    // bounded large-partition pipeline rather than unbounded O3 inlining.
     if (profile == HIRSEL_CODEGEN_SIZE) hirsel_llvm_size_attributes(module);
-    if (profile != HIRSEL_CODEGEN_DEV && !lend && partition) {
+    if (profile != HIRSEL_CODEGEN_DEV && !lend && (partition || code)) {
         e = hirsel_llvm_run_release_partition(module, machine, profile == HIRSEL_CODEGEN_SIZE, report, source,
                                               receiver);
     } else if (profile != HIRSEL_CODEGEN_DEV) {

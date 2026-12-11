@@ -3,19 +3,23 @@
 use super::*;
 
 /// Lower one std unit on this thread. The constructing LLVM context remains
-/// local to its caller, as for a borrowed Core program.
+/// local to its caller, as for a borrowed Core program. When `bound_inlining`
+/// is true, cap `always_inline` helpers at [`inlining::PARTITION_ALWAYS_LIMIT`]
+/// to match partitioned release compilation.
 #[cfg(hirsel_lazy_core)]
 pub(crate) fn emit_std_unit(
     module: Module,
     roles: &hirsel_core_ir::roles::Facts,
     target: Target,
     observe_charge: bool,
+    bound_inlining: bool,
     neutral: &BTreeSet<hirsel_core_ids::ContentHash>,
     scratch: impl Fn() -> std::io::Result<std::fs::File> + Sync,
 ) -> Result<crate::construction::NativeModule> {
-    with_prepared(
+    with_prepared_bounded(
         module,
         None,
+        bound_inlining,
         roles,
         target,
         observe_charge,
@@ -34,6 +38,34 @@ pub(crate) fn emit_std_unit(
 pub(super) fn with_prepared<R, E>(
     module: Module,
     partition: Option<(&hirsel_core_ids::PackageId, usize)>,
+    roles: &hirsel_core_ir::roles::Facts,
+    target: Target,
+    observe_charge: bool,
+    number_sites: bool,
+    neutral: &BTreeSet<hirsel_core_ids::ContentHash>,
+    scratch: impl Fn() -> std::io::Result<std::fs::File> + Sync,
+    with: impl FnOnce(Prepared<'_>, usize) -> std::result::Result<R, Stop<E>>,
+) -> std::result::Result<R, Stop<E>> {
+    with_prepared_bounded(
+        module,
+        partition,
+        false,
+        roles,
+        target,
+        observe_charge,
+        number_sites,
+        neutral,
+        scratch,
+        with,
+    )
+}
+
+#[cfg(hirsel_lazy_core)]
+#[allow(clippy::too_many_arguments)]
+fn with_prepared_bounded<R, E>(
+    module: Module,
+    partition: Option<(&hirsel_core_ids::PackageId, usize)>,
+    bound_inlining: bool,
     roles: &hirsel_core_ir::roles::Facts,
     target: Target,
     observe_charge: bool,
@@ -69,7 +101,7 @@ pub(super) fn with_prepared<R, E>(
     let mut analyses = Analyses::new(&module, &recipes, source, provided, facts, observe_charge);
     let plan = partition
         .and_then(|(own, bound)| partitions(&module, &analyses.items.function_symbols, own, bound));
-    if plan.is_some() {
+    if plan.is_some() || bound_inlining {
         analyses.bound_partition_inlining(&module);
     }
     let bodies = bodies::Bodies::seal(module.to_mut(), scratch()?)?;

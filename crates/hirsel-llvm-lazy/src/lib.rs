@@ -324,8 +324,42 @@ pub fn lower_std(
     scratch: impl Fn() -> std::io::Result<std::fs::File> + Sync,
 ) -> Result<Lowered, String> {
     let neutral = core::step_neutral_program(&[&module]);
-    let module = core::emit_std_unit(module, facts, target, observe_charge, &neutral, scratch)
-        .map_err(|error| error.to_string())?;
+    let module = core::emit_std_unit(
+        module,
+        facts,
+        target,
+        observe_charge,
+        false,
+        &neutral,
+        scratch,
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(Lowered {
+        units: vec![loader::ProgramUnit::Native(module)],
+        target,
+    })
+}
+
+/// Lower one deferred non-lending library partition with partition-bounded
+/// `always_inline` limits, matching partitioned release compilation.
+pub fn lower_std_partition(
+    module: hirsel_core_ir::Module,
+    facts: &hirsel_core_ir::roles::Facts,
+    target: hirsel_core_layout::Target,
+    observe_charge: bool,
+    scratch: impl Fn() -> std::io::Result<std::fs::File> + Sync,
+) -> Result<Lowered, String> {
+    let neutral = core::step_neutral_program(&[&module]);
+    let module = core::emit_std_unit(
+        module,
+        facts,
+        target,
+        observe_charge,
+        true,
+        &neutral,
+        scratch,
+    )
+    .map_err(|error| error.to_string())?;
     Ok(Lowered {
         units: vec![loader::ProgramUnit::Native(module)],
         target,
@@ -542,6 +576,72 @@ define ptr @entry(i1 %spawn) {
                 .iter()
                 .any(|name| name == b"entry$static")
         }));
+    }
+
+    #[test]
+    fn deferred_library_uses_large_partition_pipeline_and_lending_uses_full_release() {
+        use hirsel_core_ir::source::{LlvmReleasePipeline, RemarkKind};
+
+        let module = hirsel_core_ir::text::parse(
+            r#"core v1
+item i0 = app@1/main/scale
+sig g0 = (u64) -> (u64)
+inst n0 = app@1/main/scale [] []
+fn f0 = n0 g0 {
+b0(v0: u64):
+  v1: u64 = const 3
+  v2: u64 = mul v0, v1 at i0 18..23
+  return v2
+}
+"#,
+        )
+        .unwrap();
+        let export = core::symbol(&module, hirsel_core_ir::FuncId(0));
+        let facts = hirsel_core_ir::roles::Facts::new(&module);
+        let target = hirsel_core_layout::Target::X86_64Linux;
+        let run = |lend| {
+            super::emit_program_parts(
+                &[super::Unit::Core {
+                    module: &module,
+                    facts: &facts,
+                    observe_charge: false,
+                    debug_lines: true,
+                }],
+                std::slice::from_ref(&export),
+                target,
+                1,
+                &mut super::Unheld,
+                lend,
+            )
+            .unwrap()
+        };
+        let deferred = run(super::Lend::Defer);
+        assert!(
+            deferred
+                .remarks
+                .iter()
+                .any(|r| r.kind == RemarkKind::LlvmPipeline(LlvmReleasePipeline::LargePartition)),
+            "expected LargePartition remark for Lend::Defer, got {:?}",
+            deferred.remarks
+        );
+        assert!(
+            !deferred
+                .remarks
+                .iter()
+                .any(|r| r.kind == RemarkKind::LlvmPipeline(LlvmReleasePipeline::FullRelease)),
+            "Lend::Defer must not run FullRelease pipeline"
+        );
+        let lent = run(super::Lend::Lend {
+            limit: 2000,
+            namespace: super::LENT_NAMESPACE,
+        });
+        assert!(
+            lent.remarks
+                .iter()
+                .any(|r| r.kind == RemarkKind::LlvmPipeline(LlvmReleasePipeline::FullRelease)),
+            "expected FullRelease remark for Lend::Lend, got {:?}",
+            lent.remarks
+        );
     }
 
     #[test]

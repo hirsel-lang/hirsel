@@ -105,6 +105,7 @@ pub(super) fn load_record(
     let sound = record.schema == STD_SCHEMA
         && !record.parts.is_empty()
         && record.lent.len() == record.exports.len()
+        && record.lends.len() == record.exports.len()
         && record.dependencies.as_ref().is_none_or(|rows| {
             record.prebuilt
                 && rows.len() == record.units.len()

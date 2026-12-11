@@ -11,6 +11,8 @@ pub(super) fn finish(
     object: &[u8],
     exports: &BTreeSet<String>,
     private_names: &BTreeSet<&[u8]>,
+    lends: bool,
+    shared_names: &BTreeSet<&[u8]>,
 ) -> Result<(NativeObject, Adjacency), String> {
     let mut cut =
         hirsel_llvm_lazy::core::split_native_object(object, &[(&part.name, alias)], true, None)?;
@@ -33,20 +35,27 @@ pub(super) fn finish(
             ));
         }
     }
-    let namespace = namespace(part.module);
-    let is_renamed = |name: &[u8]| private_names.contains(name) || own.contains(name);
+    let suffix = |name: &[u8]| {
+        symbol_suffix(
+            name,
+            part.module,
+            lends,
+            !lends && shared_names.contains(name),
+            private_names.contains(name) || own.contains(name),
+        )
+    };
     let rename = |name: &[u8]| {
-        is_renamed(name).then(|| {
+        suffix(name).map(|suffix| {
             let mut renamed = name.to_vec();
-            renamed.extend_from_slice(namespace.as_bytes());
+            renamed.extend_from_slice(suffix.as_bytes());
             renamed
         })
     };
     object.bytes = hirsel_llvm_lazy::core::rewrite_std_symbols(&object.bytes, &rename)?;
     if let Some(debug) = &mut object.debug {
         for section in &mut debug.sections {
-            if is_renamed(section.symbol.as_bytes()) {
-                section.symbol.push_str(&namespace);
+            if let Some(suffix) = suffix(section.symbol.as_bytes()) {
+                section.symbol.push_str(&suffix);
             }
         }
     }

@@ -208,18 +208,35 @@ fn write_part(side: &StdSide, i: usize, callee: Option<&str>, legacy: bool) {
     let store = parts.store.as_ref().unwrap();
     let part = &parts.parts[i];
     let key = part_name(side.key, i).unwrap();
-    let private = private_names(&parts.parts, &parts.exports);
+    let private = private_names(&parts.parts, &parts.exports, &parts.lends, &parts.shared);
+    let empty_shared = BTreeSet::new();
+    let shared_bytes: BTreeSet<&[u8]> = parts.shared.iter().map(String::as_bytes).collect();
+    let module_shared = if parts.lends[part.module] {
+        &empty_shared
+    } else {
+        &shared_bytes
+    };
     let (object, names) = finish(
         key,
         part,
         &elf(&part.name, callee),
-        &parts.exports[0],
-        &private[0],
+        &parts.exports[part.module],
+        &private[part.module],
+        parts.lends[part.module],
+        module_shared,
     )
     .unwrap();
     let rewritten = |name: &str| {
-        if private[0].contains(name.as_bytes()) {
-            format!("{name}{STD_NAMESPACE}").into_bytes()
+        let is_shared = !parts.lends[part.module] && module_shared.contains(name.as_bytes());
+        let is_private = private[part.module].contains(name.as_bytes());
+        if let Some(suffix) = symbol_suffix(
+            name.as_bytes(),
+            part.module,
+            parts.lends[part.module],
+            is_shared,
+            is_private,
+        ) {
+            format!("{name}{suffix}").into_bytes()
         } else {
             name.as_bytes().to_vec()
         }
@@ -288,6 +305,8 @@ fn std_adjacency_preserves_reach_after_a_provider_changes() {
                 instance: Some(root.clone()),
                 store: Some(store.side(key)),
                 exports: vec![BTreeSet::from(["entry".into()])],
+                lends: vec![true],
+                shared: BTreeSet::new(),
                 parts: ["leaf", "entry", "relay", "replacement"]
                     .map(|name| StdPart {
                         name: name.to_owned(),
@@ -345,5 +364,125 @@ fn std_adjacency_preserves_reach_after_a_provider_changes() {
             assert!(matches!(error, NativeStop::Emit { message, .. }
                 if message == format!("no part of the release std defines {missing}")));
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn deferred_modules_share_one_internal_helper_definition() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = NativeOptions::development(
+        hirsel_compiler_id::IDENTITY,
+        "x86_64-unknown-linux-gnu".to_owned(),
+        Default::default(),
+        Link::Driver(Default::default()),
+        dir.path().join("out"),
+        dir.path().join("cas"),
+    );
+    let store = Store::cas(&options.cas).unwrap();
+    let spool = crate::native::object_product::Spool::new(&store);
+    let root = Identity::plain(DefPath::core("shared_adjacency"));
+    let program = [("caller_a", "entry_a"), ("caller_b", "entry_b")].map(|(name, callee)| {
+        let bytes = elf(name, Some(callee));
+        let bare = Bare::of(&bytes);
+        ObjectProduct::shared(
+            (root.clone(), bare.address),
+            &store,
+            (bare, bytes.into()),
+            None,
+            false,
+        )
+    });
+    let key = ContentHash::of_bytes(b"shared-deferred-helper");
+    let side = StdSide {
+        key,
+        roots: BTreeSet::from([root.clone()]),
+        summaries: Default::default(),
+        points: Default::default(),
+        lent: Vec::new(),
+        lowered: 0,
+        parts: StdParts {
+            key,
+            prebuilt: true,
+            packed_library: true,
+            instance: Some(root),
+            store: Some(store.side(key)),
+            exports: vec![
+                BTreeSet::from(["entry_a".into()]),
+                BTreeSet::from(["entry_b".into()]),
+                BTreeSet::new(),
+            ],
+            lends: vec![false, false, false],
+            shared: BTreeSet::from(["shared_helper".into()]),
+            parts: vec![
+                StdPart {
+                    name: "entry_a".into(),
+                    strong: true,
+                    module: 0,
+                },
+                StdPart {
+                    name: "entry_b".into(),
+                    strong: true,
+                    module: 1,
+                },
+                StdPart {
+                    name: "shared_helper".into(),
+                    strong: true,
+                    module: 2,
+                },
+            ],
+        },
+    };
+    write_part(&side, 0, Some("shared_helper"), false);
+    write_part(&side, 1, Some("shared_helper"), false);
+    write_part(&side, 2, None, false);
+
+    let (parts, trace) = capture(|| side.objects(&program, &options, (&store, &spool)).unwrap());
+    assert_eq!(trace.scanned, 0);
+    assert_eq!(
+        parts.iter().map(|part| part.key).collect::<Vec<_>>(),
+        [0, 1, 2].map(|i| part_name(key, i).unwrap()),
+    );
+    let helper_defs: Vec<_> = parts
+        .iter()
+        .flat_map(|part| {
+            hirsel_llvm_lazy::core::native_names(&part.read())
+                .unwrap()
+                .defined
+        })
+        .filter(|name| name.starts_with(b"shared_helper"))
+        .collect();
+    assert_eq!(
+        helper_defs,
+        vec![format!("shared_helper{SHARED_NAMESPACE}").into_bytes()]
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn deferred_content_named_glue_and_bodies_share_namespace_while_words_stay_private() {
+    let body = format!("h{}.body", "a".repeat(64));
+    let words = format!("h{}.body.words", "a".repeat(64));
+    let glue = "hirsel.g.555da6f817b9a5549e16cb3a1bc34618";
+    let empty = BTreeSet::new();
+    for (name, expected_suffix) in [
+        (body.as_str(), SHARED_NAMESPACE),
+        (glue, SHARED_NAMESPACE),
+        (words.as_str(), "$part3$std"),
+    ] {
+        let part = StdPart {
+            name: name.into(),
+            strong: true,
+            module: 3,
+        };
+        assert_eq!(
+            part_final_name(&part, &empty, false, &empty),
+            format!("{name}{expected_suffix}").into_bytes()
+        );
+        // Lending modules keep every private symbol under their module namespace.
+        assert_eq!(
+            part_final_name(&part, &empty, true, &empty),
+            format!("{name}$part3$std").into_bytes()
+        );
     }
 }

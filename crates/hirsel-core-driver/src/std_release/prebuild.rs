@@ -48,6 +48,12 @@ impl PrebuiltStd {
         // The variants the store does not hold yet; a prebuilt side is taken whole.
         let mut generating = Vec::new();
         let mut records = Vec::new();
+        let shared_symbols: BTreeSet<String> = self
+            .modules
+            .iter()
+            .flat_map(|module| module.shared.iter().map(Identity::symbol))
+            .collect();
+        let empty_shared = BTreeSet::new();
         for generator in generators {
             let kin = generator.kin(llvm)?;
             let key = side_key(
@@ -73,10 +79,12 @@ impl PrebuiltStd {
                     requested.clone(),
                     owners.clone(),
                     dependencies.clone(),
+                    shared_symbols.clone(),
                 ),
             ));
         }
         drop(named);
+        let mut published_shared: Vec<BTreeSet<Vec<u8>>> = vec![BTreeSet::new(); generating.len()];
         if !generating.is_empty() {
             let target =
                 hirsel_core_layout::Target::from_triple(&self.target).ok_or_else(|| {
@@ -101,6 +109,7 @@ impl PrebuiltStd {
                     },
                     run,
                     |(index, module)| {
+                        let lends = module.lends;
                         let reached = module
                             .reached
                             .into_iter()
@@ -109,13 +118,21 @@ impl PrebuiltStd {
                                 (identity, unit)
                             })
                             .collect();
-                        let prepared = prepare(module.roots, reached, &files, store, false, false)?;
-                        let lends = dependencies.is_none()
-                            || prepared
-                                .kept
-                                .roots
-                                .iter()
-                                .all(|root| library(&root.definition));
+                        let prepared = prepare(
+                            module.roots,
+                            module.shared,
+                            reached,
+                            &files,
+                            store,
+                            false,
+                            false,
+                            lends,
+                        )?;
+                        let module_shared = if lends {
+                            &empty_shared
+                        } else {
+                            &shared_symbols
+                        };
                         let generated = generating
                             .iter()
                             .map(|generator| {
@@ -127,25 +144,42 @@ impl PrebuiltStd {
                                     &prepared,
                                     emitted,
                                     store,
+                                    lends,
+                                    module_shared,
                                 )
                             })
                             .collect::<Result<Vec<_>, NativeStop>>()?;
-                        Ok::<_, NativeStop>((prepared.kept, generated))
+                        Ok::<_, NativeStop>((prepared.kept, lends, generated))
                     },
                 )?;
-                for (kept, generated) in built {
-                    for ((_, key, record), generated) in records.iter_mut().zip(generated) {
-                        let offset = record.parts.len();
-                        for (j, (frame, adjacency)) in generated.objects.iter().enumerate() {
+                for (kept, lends, generated) in built {
+                    let module_exports: BTreeSet<String> = kept.exports.iter().cloned().collect();
+                    for (((_, key, record), seen_shared), generated) in
+                        records.iter_mut().zip(&mut published_shared).zip(generated)
+                    {
+                        let mut kept_parts = Vec::with_capacity(generated.parts.len());
+                        for (part, (frame, adjacency)) in
+                            generated.parts.into_iter().zip(generated.objects)
+                        {
+                            let final_name =
+                                part_final_name(&part, &module_exports, lends, &record.shared);
+                            let dedup = !lends
+                                && (final_name.ends_with(SHARED_NAMESPACE.as_bytes())
+                                    || part.name.starts_with("hirsel.llvm.cleanup."));
+                            if dedup && !seen_shared.insert(final_name) {
+                                continue;
+                            }
+                            let index = record.parts.len() + kept_parts.len();
                             stored::put_prebuilt_object(
                                 store,
-                                part_name(*key, offset + j)?,
-                                frame,
-                                adjacency,
+                                part_name(*key, index)?,
+                                &frame,
+                                &adjacency,
                             )?;
+                            kept_parts.push(part);
                         }
                         let lent = store.put_blob(&generated.lent)?;
-                        record.keep(&kept, generated.parts, lent)?;
+                        record.keep(&kept, kept_parts, lent, lends)?;
                     }
                     // A product store holds what it has not published on the heap.
                     store.commit()?;
@@ -167,6 +201,7 @@ impl StdRecord {
         requested: Vec<Identity>,
         units: Vec<(Identity, ContentHash)>,
         dependencies: Option<Vec<Vec<u32>>>,
+        shared: BTreeSet<String>,
     ) -> Self {
         StdRecord {
             schema: STD_SCHEMA,
@@ -179,13 +214,21 @@ impl StdRecord {
             exports: Vec::new(),
             parts: Vec::new(),
             lent: Vec::new(),
+            lends: Vec::new(),
+            shared,
             dependencies,
         }
     }
 
     /// Add the next module: what every variant keeps of it, its parts and
     /// its lent bodies' frame.
-    fn keep(&mut self, kept: &Kept, parts: Vec<StdPart>, lent: Bare) -> Result<(), NativeStop> {
+    fn keep(
+        &mut self,
+        kept: &Kept,
+        parts: Vec<StdPart>,
+        lent: Bare,
+        lends: bool,
+    ) -> Result<(), NativeStop> {
         self.exports.push(kept.exports.iter().cloned().collect());
         self.parts.extend(parts);
         self.roots.extend(kept.roots.iter().cloned());
@@ -198,6 +241,7 @@ impl StdRecord {
         crate::source_delta::extend_file_points(&mut self.points, kept.sources.clone())
             .map_err(NativeStop::Entry)?;
         self.lent.push(lent);
+        self.lends.push(lends);
         Ok(())
     }
 
@@ -254,14 +298,16 @@ pub(super) fn lower<U: LowerUnit>(
     {
         return Ok((store, key, record, 0));
     }
-    let mut record = StdRecord::new(false, requested, owners, dependencies);
+    let mut record = StdRecord::new(false, requested, owners, dependencies, BTreeSet::new());
     let prepared = prepare(
         record.requested.clone(),
+        Vec::new(),
         units,
         &files,
         &store,
         options.recording,
         options.capture,
+        true,
     )?;
     let emitted = emit_module(options, &prepared, 0, &store, true)?;
     let mut parts = Vec::with_capacity(emitted.parts.len());
@@ -270,7 +316,7 @@ pub(super) fn lower<U: LowerUnit>(
         parts.push(part);
     }
     let lent = stored::put_lent(&store, &emitted.lent)?;
-    record.keep(&prepared.kept, parts, lent)?;
+    record.keep(&prepared.kept, parts, lent, true)?;
     record.close();
     store.put_keyed(key, &encode(&record)?)?;
     remote.iter().for_each(|r| r.offer_side(&store, key));
@@ -284,6 +330,9 @@ struct Prepared {
     module: hirsel_core_ir::Module,
     /// The root failures name.
     first: Identity,
+    /// Symbols exported from LLVM during optimization/splitting: public roots
+    /// (`kept.exports`) plus any cross-module shared internal helpers.
+    emit_exports: Vec<String>,
     kept: Kept,
 }
 
@@ -296,19 +345,23 @@ struct Kept {
     sources: hirsel_core_ir::source::SourceMap,
 }
 
-/// Join `units` into one module exporting `roots`, and run every pass a
-/// program's release image runs before lowering (`emit_release_image`).
-/// `recording` and `capture` are the generator's, which every variant of a
-/// prebuilt side shares.
+/// Join `units` into one module exporting `roots` (plus any `shared` internal
+/// helpers kept alive for cross-module calls), and run every pass a program's
+/// release image runs before lowering (`emit_release_image`). `recording` and
+/// `capture` are the generator's, which every variant of a prebuilt side shares.
+#[allow(clippy::too_many_arguments)]
 fn prepare<U: LowerUnit>(
     roots: Vec<Identity>,
+    shared: Vec<Identity>,
     units: BTreeMap<Identity, U>,
     files: &[SourceRow],
     store: &Store,
     recording: bool,
     capture: bool,
+    lends: bool,
 ) -> Result<Prepared, NativeStop> {
     let reached: Vec<Identity> = units.keys().cloned().collect();
+    let all_roots: Vec<Identity> = roots.iter().chain(&shared).cloned().collect();
     let mut prepared = crate::callable_variants::OrderedUnits::new(
         tempfile::tempfile_in(store.root())?,
         units.len(),
@@ -329,7 +382,7 @@ fn prepare<U: LowerUnit>(
     let mut owners = owners.into_iter();
     let body_keys = prepared.specialize(
         &reached,
-        crate::callable_variants::Roots::All(&roots),
+        crate::callable_variants::Roots::All(&all_roots),
         SIDE_INSTANCE_LIMIT,
         |identity| {
             let owner = owners.next().expect("one owner per std unit")?;
@@ -345,7 +398,7 @@ fn prepare<U: LowerUnit>(
             "the release std module holds no body".into(),
         ));
     }
-    let first = roots
+    let first = all_roots
         .first()
         .cloned()
         .ok_or_else(|| NativeStop::Entry("the release std has no root".into()))?;
@@ -353,7 +406,7 @@ fn prepare<U: LowerUnit>(
     module.law_observation = recording;
     // Each root's function: the row holding its own body.
     let mut functions: BTreeMap<Identity, FuncId> = BTreeMap::new();
-    let wanted: BTreeSet<&Identity> = roots.iter().collect();
+    let wanted: BTreeSet<&Identity> = all_roots.iter().collect();
     for (f, function) in module.functions.iter().enumerate() {
         let id = FuncId(f as u32);
         if function.body.is_none() || module.code_variants.contains_key(&id) {
@@ -369,10 +422,41 @@ fn prepare<U: LowerUnit>(
         .into_iter()
         .filter(|unit| functions.contains_key(unit))
         .collect();
-    let ids: Vec<FuncId> = roots.iter().map(|root| functions[root]).collect();
+    let shared: Vec<Identity> = shared
+        .into_iter()
+        .filter(|unit| functions.contains_key(unit))
+        .collect();
+    let all_ids: Vec<FuncId> = roots
+        .iter()
+        .chain(&shared)
+        .map(|root| functions[root])
+        .collect();
     hirsel_core_ir::residue::specialize(&mut module, None);
-    let codes: Vec<_> = ids.iter().map(|&f| module.code_identity(f)).collect();
-    let summaries = hirsel_core_ir::step_contexts::specialize_library(&mut module, &ids);
+    let public_count = roots.len();
+    let codes: Vec<_> = all_ids[..public_count]
+        .iter()
+        .map(|&f| module.code_identity(f))
+        .collect();
+    // Packed library deferred modules (`lends == false`, runner@1/store@1) are
+    // only linked into packed Places (`closed_executable == false`), which
+    // never specialize step-free entry points. Skipping `specialize_library`
+    // avoids duplicating every body into `.checked.body`/`.checked.ok` copies.
+    let summaries = if lends {
+        let mut summaries =
+            hirsel_core_ir::step_contexts::specialize_library(&mut module, &all_ids);
+        summaries.truncate(public_count);
+        summaries
+    } else {
+        vec![
+            Summary {
+                free: false,
+                opens_bound: true,
+                launches: true,
+                calls_values: u64::MAX,
+            };
+            public_count
+        ]
+    };
     held::descriptors(&mut module);
     let mut exports = Vec::with_capacity(roots.len() * 2);
     for ((root, code), summary) in roots.iter().zip(&codes).zip(&summaries) {
@@ -383,6 +467,9 @@ fn prepare<U: LowerUnit>(
             ));
         }
     }
+    let mut emit_exports = Vec::with_capacity(exports.len() + shared.len());
+    emit_exports.extend(exports.iter().cloned());
+    emit_exports.extend(shared.iter().map(Identity::symbol));
     hirsel_core_ir::residue::version(&mut module);
     // The last pass, as in a program (`emit_release_image`).
     if capture {
@@ -394,6 +481,7 @@ fn prepare<U: LowerUnit>(
     Ok(Prepared {
         module,
         first,
+        emit_exports,
         kept: Kept {
             roots,
             codes,
@@ -430,11 +518,20 @@ fn emit_module(
     let target =
         hirsel_core_layout::Target::from_triple(options.target).expect("supported native target");
     let facts = hirsel_core_ir::roles::Facts::program(&[&module], &[]);
-    let lowered =
+    let lowered = if lends {
         hirsel_llvm_lazy::lower_std(module, &facts[0], target, options.observe_charge, || {
             tempfile::tempfile_in(store.root())
         })
-        .map_err(emit)?;
+    } else {
+        hirsel_llvm_lazy::lower_std_partition(
+            module,
+            &facts[0],
+            target,
+            options.observe_charge,
+            || tempfile::tempfile_in(store.root()),
+        )
+    }
+    .map_err(emit)?;
     drop(facts);
     let mut deferred = deferred::Deferred {
         path: store.root(),
@@ -456,7 +553,7 @@ fn emit_module(
     let program = lowered
         .emit(
             options.codegen,
-            &prepared.kept.exports,
+            &prepared.emit_exports,
             hirsel_guard::jobs() as u32,
             &mut deferred,
             lend,
@@ -492,6 +589,8 @@ fn generate_module(
     prepared: &Prepared,
     emitted: Emitted,
     store: &Store,
+    lends: bool,
+    shared: &BTreeSet<String>,
 ) -> Result<Generated, NativeStop> {
     let emit = |message: String| NativeStop::Emit {
         definition: prepared.first.definition.clone(),
@@ -499,9 +598,10 @@ fn generate_module(
     };
     let exports: BTreeSet<String> = prepared.kept.exports.iter().cloned().collect();
     let (parts, codes): (Vec<_>, Vec<_>) = emitted.parts.into_iter().unzip();
+    let shared_bytes: BTreeSet<&[u8]> = shared.iter().map(String::as_bytes).collect();
     let private: BTreeSet<&[u8]> = parts
         .iter()
-        .filter(|part| part.strong && !exports.contains(&part.name))
+        .filter(|part| part.strong && !exports.contains(&part.name) && !shared.contains(&part.name))
         .map(|part| part.name.as_bytes())
         .collect();
     let mut objects = Vec::with_capacity(parts.len());
@@ -512,8 +612,16 @@ fn generate_module(
         target,
         &emit,
         |j, object| {
-            let (object, adjacency) =
-                finish(codes[j].alias, &parts[j], object, &exports, &private).map_err(emit)?;
+            let (object, adjacency) = finish(
+                codes[j].alias,
+                &parts[j],
+                object,
+                &exports,
+                &private,
+                lends,
+                &shared_bytes,
+            )
+            .map_err(emit)?;
             objects.push((stored::object_frame(&object)?, adjacency));
             Ok(())
         },
