@@ -146,6 +146,18 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
         }
     }
 
+    pub(super) fn count_instruction(&mut self) -> X<()> {
+        if self.instructions == 0 {
+            if H::PURE {
+                return Err(Stop::Run(PureStop::Instructions));
+            }
+            panic!("evaluator instruction budget exhausted");
+        }
+        self.instructions -= 1;
+        self.check_wall_deadline();
+        Ok(())
+    }
+
     pub(super) fn blocks(&mut self, t: &mut Task, b: &Body, args: &[u64], slots: &[u64]) -> X<()> {
         let depth = t.limits.len();
         let reserved = t.reserved.len();
@@ -162,14 +174,9 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
         incoming.extend_from_slice(args);
         let mut outgoing = self.take_words();
         let r = 'blocks: loop {
-            if self.instructions == 0 {
-                if H::PURE {
-                    break 'blocks Err(Stop::Run(PureStop::Instructions));
-                }
-                panic!("evaluator instruction budget exhausted");
+            if let Err(stop) = self.count_instruction() {
+                break 'blocks Err(stop);
             }
-            self.instructions -= 1;
-            self.check_wall_deadline();
             let blk = &b.blocks[block.index()];
             vectors.unpack(b, &mut vals, pool(blk.params), &incoming);
             let first = blk.insts.start as usize;
@@ -194,14 +201,9 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                     }
                     continue;
                 }
-                if self.instructions == 0 {
-                    if H::PURE {
-                        break 'blocks Err(Stop::Run(PureStop::Instructions));
-                    }
-                    panic!("evaluator instruction budget exhausted");
+                if let Err(stop) = self.count_instruction() {
+                    break 'blocks Err(stop);
                 }
-                self.instructions -= 1;
-                self.check_wall_deadline();
                 t.at.last_mut().unwrap().at = Pos::Inst((first + k) as u32);
                 // Keep the large instruction dispatcher off the recursive call stack.
                 let r = match *inst {

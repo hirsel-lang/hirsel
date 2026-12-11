@@ -23,11 +23,12 @@ impl Cx<'_, '_, '_> {
     pub(super) fn span_builder_op(
         &mut self,
         name: &str,
-        elem: TyId,
+        tys: &[TyId],
         vals: &[Option<ValueId>],
         result: TyId,
         n: NodeId,
     ) -> Option<ValueId> {
+        let elem = tys[0];
         let known = self.packed_plain_size(elem);
         if known.is_none() && !has_param(&self.t, elem) {
             self.gap(n, "span elements of this type are not built");
@@ -77,8 +78,8 @@ impl Cx<'_, '_, '_> {
                 Some(self.pointer(to, n))
             }
             "with_capacity" => self.span_with_capacity(vals[0]?, vals[1]?, es, result, n),
-            "push" => self.span_push(vals[0]?, vals[1], elem, es, n),
-            "finish" => self.span_finish(vals[0]?, result, n),
+            "push" => self.span_push(vals[0]?, vals[1], elem, tys.get(1).copied(), es, n),
+            "finish" => self.span_finish(vals[0]?, tys.get(1).copied(), result, n),
             _ => {
                 self.gap(n, "this span construction operation is not built");
                 None
@@ -155,27 +156,6 @@ impl Cx<'_, '_, '_> {
             }
             let word = (offset / 8) as u32;
             match fty.projection_type(types) {
-                FieldTy::Locator(_)
-                | FieldTy::Text
-                | FieldTy::FixedSpan(_)
-                | FieldTy::SeqSpan(_)
-                | FieldTy::IndexedSpan(_)
-                    if word < 4 =>
-                {
-                    if word < 3 {
-                        out.push(Step::Field(0));
-                        let w = match word {
-                            0 => SeqWord::Data,
-                            1 => SeqWord::Len,
-                            2 => SeqWord::Cap,
-                            _ => return None,
-                        };
-                        out.push(Step::Seq(w));
-                    } else {
-                        out.push(Step::Field(1));
-                    }
-                    Some(())
-                }
                 FieldTy::FrozenBytes if word < 3 => {
                     out.push(Step::Field(word));
                     Some(())
@@ -537,6 +517,7 @@ impl Cx<'_, '_, '_> {
         b: ValueId,
         x: Option<ValueId>,
         elem: TyId,
+        region_arg: Option<TyId>,
         es: ElemSize,
         n: NodeId,
     ) -> Option<ValueId> {
@@ -556,13 +537,18 @@ impl Cx<'_, '_, '_> {
             PlaceTy::Declared(blob_row),
             n,
         );
-        let region_field = self.address(
-            AddressBase::Address(builder_root),
-            &[Step::Field(1)],
-            PlaceTy::Value(region_ty),
-            n,
-        );
-        let region = self.read_bits(region_field, region_ty, n);
+        let region = match region_arg {
+            Some(rt) => self.lexical_region(rt, n)?,
+            None => {
+                let region_field = self.address(
+                    AddressBase::Address(builder_root),
+                    &[Step::Field(1)],
+                    PlaceTy::Value(region_ty),
+                    n,
+                );
+                self.read_bits(region_field, region_ty, n)
+            }
+        };
         let null = self.konst(blob_ty, 0, n)?;
         let zero = self.konst(u64t, 0, n)?;
         let cur_len = self.blob_len(blob_field, n);
@@ -876,7 +862,13 @@ impl Cx<'_, '_, '_> {
         }
     }
 
-    fn span_finish(&mut self, b: ValueId, result: TyId, n: NodeId) -> Option<ValueId> {
+    fn span_finish(
+        &mut self,
+        b: ValueId,
+        region_ty: Option<TyId>,
+        result: TyId,
+        n: NodeId,
+    ) -> Option<ValueId> {
         let id = self.place_row(result, "a built-in result without a place is not built", n)?;
         let to = self.new_slot(PlaceTy::Declared(id), n);
         let blob_row = self.e.blob_buffer_row();
@@ -892,13 +884,6 @@ impl Cx<'_, '_, '_> {
             PlaceTy::Declared(blob_row),
             n,
         );
-        let view = self.e.blob_carrier_row();
-        let dst_blob = self.address(
-            AddressBase::Address(to),
-            &[Step::Field(0), Step::Field(0)],
-            PlaceTy::Declared(view),
-            n,
-        );
         let zero = self.konst(Ty::Scalar(Scalar::U64), 0, n)?;
         let cur_len = self.blob_len(blob_field, n);
         let empty = self.test(CompareOp::Eq, cur_len, zero, n);
@@ -908,42 +893,70 @@ impl Cx<'_, '_, '_> {
         self.start(none);
         // The empty span allocates nothing: a static blob of count 0.
         let mut bytes = vec![0u8; HEAD as usize];
+        bytes[0] = 8;
         bytes[8] = 8;
         let d = self.e.static_bytes(&bytes);
         self.inst(
             Inst::Carrier {
-                to: dst_blob,
-                kind: hirsel_core_ir::CarrierKind::Static { data: d, len: HEAD },
+                to,
+                kind: hirsel_core_ir::CarrierKind::StaticLocator { data: d, at: 0 },
             },
             n,
         );
         self.jump(done, &[], n);
         self.start(some);
-        self.inst(
-            Inst::Copy {
-                to: dst_blob,
-                from: blob_field,
-                len: hirsel_core_ir::CopyLen::Whole,
-                transfer: Transfer::Move,
-            },
-            n,
+        let region = match region_ty {
+            Some(rt) => self.lexical_region(rt, n)?,
+            None => {
+                let region_ptr = self.e.token_ptr(IrTokenKind::Region);
+                let region_field = self.address(
+                    AddressBase::Address(builder_root),
+                    &[Step::Field(1)],
+                    PlaceTy::Value(region_ptr),
+                    n,
+                );
+                self.read_bits(region_field, region_ptr, n)
+            }
+        };
+        let region_param = self.region_param(region)?;
+        let signature = self.e.sig(Signature {
+            params: vec![
+                Param::Address {
+                    place: PlaceTy::Declared(blob_row),
+                    loan: Loan::Take,
+                },
+                region_param,
+            ],
+            results: vec![],
+            dest: Some(id),
+            never: false,
+            anchors: hirsel_core_ir::writer_lookup_anchors().to_vec(),
+        });
+        let args = PoolRange::push(
+            &mut self.b.pools.args,
+            [
+                Arg::Address(to),
+                Arg::Address(blob_field),
+                Arg::Value(region),
+            ],
         );
+        let results = PoolRange::push(&mut self.b.pools.values, []);
+        let fail = self.fail_to(n);
+        let call = CallId(self.b.calls.len() as u32);
+        self.b.calls.push(CallSite {
+            callee: Callee::Runtime(hirsel_core_ir::RtOp::FreezeSpan {
+                input: blob_row,
+                output: id,
+            }),
+            signature,
+            args,
+            results,
+            fail,
+            cold: false,
+        });
+        self.inst(Inst::Call { call }, n);
         self.jump(done, &[], n);
         self.start(done);
-        let at = self.konst(Ty::Scalar(Scalar::U64), 16, n)?;
-        let dst_at = self.address(
-            AddressBase::Address(to),
-            &[Step::Field(0), Step::Field(1)],
-            PlaceTy::Value(Ty::Scalar(Scalar::U64)),
-            n,
-        );
-        self.inst(
-            Inst::Store {
-                address: dst_at,
-                value: at,
-            },
-            n,
-        );
         Some(self.pointer(to, n))
     }
 }

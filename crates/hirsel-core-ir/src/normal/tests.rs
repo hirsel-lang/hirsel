@@ -337,10 +337,10 @@ fn f0 = n0 g0 {
 ",
     );
     let encoded = encode(&module, FuncId(0));
-    // Literal v12 wire fields and hashes derived independently from PROG-10.
+    // Literal v13 wire fields and hashes derived independently from PROG-10.
     // SHA-256 frames the domain and payload with u64le lengths.
     let body = hex(concat!(
-        "484952424f4459000c00",               // HIRBODY, NUL, u16le version 12
+        "484952424f4459000d00",               // HIRBODY, NUL, u16le version 13
         "000100010000090000000000",           // types, () -> (u64) signature, pointees, statics
         "010c61707040312f6d61696e2f66000000", // instance app@1/main/f
         "01000000010100010000",               // one function and block, const v0
@@ -351,7 +351,7 @@ fn f0 = n0 g0 {
     let hash = encoded.hash();
     assert_eq!(
         hash.0.as_slice(),
-        hex("525f41970bda8cf476229ccea10fa4f2cb99f9639e3b4a9cf22858de7db023da")
+        hex("cb456a898d76f842f2f321a9b94bdaa6cf2bc16f5c77ea6b393c9650ebe5ae25")
     );
     let identity = module.identity(module.functions[0].instance);
     let addresses = crate::address::code_groups(
@@ -366,7 +366,7 @@ fn f0 = n0 g0 {
         |group, _| {
             assert_eq!(
                 group.0.as_slice(),
-                hex("e5a073f69451f71921a1013b0ed1ebb74b35222be31881a9842ae2a37179012b"),
+                hex("cef2fc03e7e529425bbb9de3586ea8417b8b7fbd1d4c01fb3953bdb5872aeab0"),
             )
         },
     )
@@ -374,11 +374,11 @@ fn f0 = n0 g0 {
     let address = addresses[&identity];
     assert_eq!(
         address.0.as_slice(),
-        hex("9335abe03c109f9bbdd89f019454175367ce9bb3af621bcea2678af02f2687af")
+        hex("fc235e2a78dcd26c5b1824e36ae3af64c929fa12a8642a9f05d1fc319a09cf35")
     );
     assert_eq!(
         crate::code_revision(address).0.as_slice(),
-        hex("353566bdf9ead08794a3a648be7a74c277822e0fa6943a02e9118e9b4cac12a9")
+        hex("21fb293969124dd083c6798ac62f9bf6cf54e3a2dbff16ff35fa052e9a3c7f2f")
     );
     let widen = Identity::plain(DefPath::core("float.widen"));
     assert_eq!(
@@ -707,6 +707,9 @@ fn logical_admission_is_in_the_body() {
 #[test]
 fn decoder_rejects_missing_or_nonminimal_fields() {
     let a = encode(&checked(ORIGINAL), FuncId(0));
+    let mut old = a.bytes.clone();
+    old[8..10].copy_from_slice(&12_u16.to_le_bytes());
+    assert!(decode(&old).is_err());
     let mut extra = a.bytes.clone();
     extra.push(0);
     assert!(decode(&extra).is_err());

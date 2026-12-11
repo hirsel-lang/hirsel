@@ -773,3 +773,119 @@ b2:
     refused(&body("v4", "v1", "a4"), unbound);
     refused(&body("v4", "v0", "a5"), "writes read-only carrier storage");
 }
+
+#[test]
+pub(super) fn writer_region_control_state_has_no_address() {
+    let source = |declaration: &str, body: &str| {
+        format!(
+            r#"core v1
+pointee p0 = writer indexed text
+pointee p1 = token region
+sig g0 = (own p0, borrow view p1) -> () keep (input 0 from region 1)
+inst n0 = app@1/main/use_writer [] []
+fn f0 = n0 g0 {{
+{declaration}
+b0(v0: ptr p0, v1: ptr p1):
+{body}
+  return
+}}
+"#
+        )
+    };
+    accepted(&source("", ""));
+    for projection in ["field 0", "byte v2"] {
+        refused(
+            &source(
+                &format!("  addr a0 = v0 {projection} : u64"),
+                "  v2: u64 = const 0\n  address a0\n  store a0, v2",
+            ),
+            "writer frame has no projectable storage",
+        );
+    }
+    refused(
+        &source("", "  v2: ptr p0 = const 0x0"),
+        "a constant cannot introduce a writer",
+    );
+    refused(
+        &source("", "").replace(" keep (input 0 from region 1)", ""),
+        "requires exactly one region witness",
+    );
+    let valid = source("", "");
+    refused(
+        &valid.replace("sig g0", "pointee p2 = place ptr p0\nsig g0"),
+        "a pointer to a writer slot cannot escape",
+    );
+    refused(
+        &valid.replace("own p0", "&mut ptr p0"),
+        "a writer requires a consuming parameter or a scoped loan",
+    );
+    refused(
+        &valid.replace("-> ()", "-> (own p0)"),
+        "a writer cannot leave its invocation",
+    );
+    refused(
+        &source("", "  v2: bool = eq v0, v0"),
+        "writer handle outside a writer operation",
+    );
+}
+
+#[test]
+fn writer_region_admission_checks_every_reachable_case() {
+    let source = r#"core v1
+type t0 = compact u16 "J" | Leaf { n: u8 } | More { children: indexed t0 }
+pointee p0 = writer seqspan t0
+pointee p1 = token region
+sig g0 = (own p0, borrow view p1) -> () keep (input 0 from region 1)
+inst n0 = app@1/main/use_writer [] []
+fn f0 = n0 g0 {
+b0(v0: ptr p0, v1: ptr p1):
+  return
+}
+"#;
+    accepted(source);
+    refused(
+        &source.replace("children: indexed t0", "previous: link t0"),
+        "invalid writer element layout",
+    );
+}
+
+#[test]
+pub(super) fn writer_region_forwarding_preserves_the_loan_and_type() {
+    let source = |mode: &str, witness: &str| {
+        format!(
+            r#"core v1
+pointee p0 = writer indexed text
+pointee p1 = token region
+sig g0 = ({mode} p0, borrow view p1, bool, borrow view p1) -> () keep (input 0 from region 1)
+sig g1 = (borrow mut p0, borrow view p1) -> () keep (input 0 from region 1)
+inst n0 = app@1/main/forward [] []
+inst n1 = app@1/main/use_writer [] []
+fn f0 = n0 g0 {{
+b0(v0: ptr p0, v1: ptr p1, v2: bool, v3: ptr p1):
+  branch v2, b1(v0), b1(v0)
+b1(v4: ptr p0):
+  call f1 g1 (v4, {witness})
+  return
+}}
+fn f1 = n1 g1 {{
+b0(v0: ptr p0, v1: ptr p1):
+  return
+}}
+"#
+        )
+    };
+    accepted(&source("own", "v1"));
+    refused(
+        &source("own", "v3"),
+        "the argument holds storage from a different region witness",
+    );
+    refused(
+        &source("borrow view", "v1"),
+        "a read loan cannot give mutable writer authority",
+    );
+    let exported = source("own", "v1").replace(
+        "  call f1",
+        "  v5: ptr(pack_entry g1) = const 0x0\n  call export.v5",
+    );
+    refused(&exported, "a writer requires a checked callee");
+}

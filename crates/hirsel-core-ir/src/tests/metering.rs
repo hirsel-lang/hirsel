@@ -764,7 +764,19 @@ b2:
     let locator = load("compact view", &compact);
     let error = wf::module(&locator).unwrap_err();
     assert!(
-        error.contains("field step on a place with no declared row"),
+        error.contains("a locator has no projectable fields"),
         "{error}"
     );
+    let metadata = compact
+        .replace(
+            "sig g0",
+            "type t2 = own \"RowView\" { at: locator t0 }\nsig g0",
+        )
+        .replace("case 1 0 : t0", "case 1 0 : t2")
+        .replace("  addr a2 = a1 field 0 element v1 : u64\n", "")
+        .replace(
+            "  address a2 at i0 1..2\n  v2: u64 = read a2",
+            "  v2: u64 = locator_width a1",
+        );
+    wf::module(&load("compact locator width", &metadata)).unwrap();
 }

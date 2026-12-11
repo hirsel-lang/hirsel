@@ -150,8 +150,10 @@ pub(super) fn map_uses(inst: &Inst, f: &mut impl FnMut(ValueId) -> ValueId) -> I
             | CarrierKind::MapStrongEmpty
             | CarrierKind::Column { .. }
             | CarrierKind::MapGroups { .. }
+            | CarrierKind::LocatorWindow { .. }
             | CarrierKind::FrozenView { .. }
             | CarrierKind::Static { .. }
+            | CarrierKind::StaticLocator { .. }
             | CarrierKind::StaticComputed { .. } => {}
             CarrierKind::Block {
                 block,

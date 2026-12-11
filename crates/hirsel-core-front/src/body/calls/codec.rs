@@ -171,3 +171,8 @@ impl Cx<'_, '_, '_> {
         Some(p)
     }
 }
+
+/// Whether `path` is `std.codec.of`, whose calls name a maker per instance.
+pub(in crate::body) fn is_codec_of(path: &DefPath) -> bool {
+    path.0.name == "of" && path.0.package.name == "std" && path.0.modules == ["codec"]
+}

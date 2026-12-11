@@ -640,7 +640,7 @@ fn packing_operations_check_source_arguments_and_authority() {
     let runner_cases = [
         (activation, true, Some("PACK-14")),
         (adapter, true, None),
-        (adapter, false, Some("LANG-12")),
+        (adapter, false, None),
     ]
     .into_iter()
     .map(|(source, supplied, expected)| {
@@ -674,14 +674,6 @@ fn packing_operations_check_source_arguments_and_authority() {
                     failures.push(format!("{}: {error}", fd.path));
                 }
             }
-        }
-        if case == adapter && expected == Some("LANG-12") {
-            assert!(
-                matches!(refusals.as_slice(), [r] if r.rule == "LANG-12"
-                    && r.message.contains("toolchain-supplied Runner")
-                    && r.message.contains("--libraries core")),
-                "{refusals:?}"
-            );
         }
         if !gaps.is_empty()
             || expected.map_or(!refusals.is_empty(), |rule| {

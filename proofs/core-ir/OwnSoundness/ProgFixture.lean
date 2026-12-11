@@ -3229,6 +3229,126 @@ set_option maxRecDepth 100000 in
 theorem «a_sub_field_hole_hides_every_element».«read_after_refill».accepted : Accepted «a_sub_field_hole_hides_every_element».«read_after_refill» :=
   ⟨«a_sub_field_hole_hides_every_element».«read_after_refill».start, by decide +kernel⟩
 
+/-- `a_ranged_move_out_of_owning_elements_is_refused/ranged_move`: refused at `b1`, faulting [.deadElement]. -/
+def «a_ranged_move_out_of_owning_elements_is_refused».«ranged_move» : Prog where
+  slots := 0
+  roots := 3
+  views := [false, false, false]
+  joins := []
+  under := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨1, [], false⟩]
+    | 2 => [⟨2, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨0, [(0, 0, 0), (2, 1, 0)], false⟩]
+    | 1 => [⟨1, [(0, 0, 0), (2, 1, 0)], false⟩]
+    | 2 => [⟨1, [(0, 0, 0), (2, 2, 0)], false⟩]
+    | 8 => [⟨0, [(0, 0, 0)], false⟩]
+    | 9 => [⟨1, [(0, 0, 0)], false⟩]
+    | _ => []
+  base := fun
+    | 0 => some (0, ⟨[(0, 0, 0), (2, 1, 0)], false⟩)
+    | 1 => some (1, ⟨[(0, 0, 0), (2, 1, 0)], false⟩)
+    | 2 => some (1, ⟨[(0, 0, 0), (2, 2, 0)], false⟩)
+    | 8 => some (0, ⟨[(0, 0, 0)], false⟩)
+    | 9 => some (1, ⟨[(0, 0, 0)], false⟩)
+    | _ => none
+  sole := fun _ => false
+  tracked := []
+  cells := []
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.use 0], none, false⟩,
+      ⟨[.use 1], none, false⟩,
+      ⟨[.use 2], none, false⟩,
+    ], .other [.sealed] [⟨1, [], []⟩, ⟨2, [], []⟩]⟩,
+    ⟨[
+      ⟨[.reach ⟨0, [(6, 0, 0), (9, 0, 0)], false⟩], none, false⟩,
+      ⟨[.reach ⟨1, [(6, 0, 0), (9, 0, 0)], false⟩], none, false⟩,
+      ⟨[.use 3, .use 8, .drop 3, .write 4, .guard false, .sealed], none, false⟩,
+    ], .other [.sealed] []⟩,
+    ⟨[
+    ], .other [.sealed] []⟩,
+  ]
+  owned := []
+  nulls := []
+
+/-- `solve`'s block start states. -/
+def «a_ranged_move_out_of_owning_elements_is_refused».«ranged_move».start : Nat → Option AState := table «a_ranged_move_out_of_owning_elements_is_refused».«ranged_move» [
+    some ⟨[], [], [], [], [], []⟩,
+    some ⟨[], [], [], [], [], []⟩,
+    some ⟨[], [], [], [], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «a_ranged_move_out_of_owning_elements_is_refused».«ranged_move».refused : refuses «a_ranged_move_out_of_owning_elements_is_refused».«ranged_move» «a_ranged_move_out_of_owning_elements_is_refused».«ranged_move».start 1 = true := by
+  decide +kernel
+
+set_option maxRecDepth 100000 in
+theorem «a_ranged_move_out_of_owning_elements_is_refused».«ranged_move».rejected : ¬ Accepted «a_ranged_move_out_of_owning_elements_is_refused».«ranged_move» :=
+  rejected_of_faults (ks := [.deadElement]) (fuel := 40) (by decide +kernel)
+
+/-- `a_ranged_move_out_of_owning_elements_is_refused/empty_ranged_move`: accepted. -/
+def «a_ranged_move_out_of_owning_elements_is_refused».«empty_ranged_move» : Prog where
+  slots := 0
+  roots := 3
+  views := [false, false, false]
+  joins := []
+  under := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨1, [], false⟩]
+    | 2 => [⟨2, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨0, [(0, 0, 0), (2, 1, 0)], false⟩]
+    | 1 => [⟨1, [(0, 0, 0), (2, 1, 0)], false⟩]
+    | 2 => [⟨1, [(0, 0, 0), (2, 2, 0)], false⟩]
+    | 8 => [⟨0, [(0, 0, 0)], false⟩]
+    | 9 => [⟨1, [(0, 0, 0)], false⟩]
+    | _ => []
+  base := fun
+    | 0 => some (0, ⟨[(0, 0, 0), (2, 1, 0)], false⟩)
+    | 1 => some (1, ⟨[(0, 0, 0), (2, 1, 0)], false⟩)
+    | 2 => some (1, ⟨[(0, 0, 0), (2, 2, 0)], false⟩)
+    | 8 => some (0, ⟨[(0, 0, 0)], false⟩)
+    | 9 => some (1, ⟨[(0, 0, 0)], false⟩)
+    | _ => none
+  sole := fun _ => false
+  tracked := []
+  cells := []
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.use 0], none, false⟩,
+      ⟨[.use 1], none, false⟩,
+      ⟨[.use 2], none, false⟩,
+    ], .other [.sealed] [⟨1, [], []⟩, ⟨2, [], []⟩]⟩,
+    ⟨[
+      ⟨[.reach ⟨0, [(6, 0, 0), (9, 0, 0)], false⟩], none, false⟩,
+      ⟨[.reach ⟨1, [(6, 0, 0), (9, 0, 0)], false⟩], none, false⟩,
+      ⟨[.use 3, .use 8, .drop 3, .write 4, .sealed], none, false⟩,
+    ], .other [.sealed] []⟩,
+    ⟨[
+    ], .other [.sealed] []⟩,
+  ]
+  owned := []
+  nulls := []
+
+/-- `solve`'s block start states. -/
+def «a_ranged_move_out_of_owning_elements_is_refused».«empty_ranged_move».start : Nat → Option AState := table «a_ranged_move_out_of_owning_elements_is_refused».«empty_ranged_move» [
+    some ⟨[], [], [], [], [], []⟩,
+    some ⟨[], [], [], [], [], []⟩,
+    some ⟨[], [], [], [], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «a_ranged_move_out_of_owning_elements_is_refused».«empty_ranged_move».accepted : Accepted «a_ranged_move_out_of_owning_elements_is_refused».«empty_ranged_move» :=
+  ⟨«a_ranged_move_out_of_owning_elements_is_refused».«empty_ranged_move».start, by decide +kernel⟩
+
 /-- `an_install_with_live_elements_is_refused/install_len_4`: refused at `b1`, faulting [.deadElement]. -/
 def «an_install_with_live_elements_is_refused».«install_len_4» : Prog where
   slots := 0
@@ -6427,49 +6547,8 @@ set_option maxRecDepth 100000 in
 theorem «a_failed_call_may_leave_a_region_hold_in_its_mut_argument».«mut_failure_cleared».accepted : Accepted «a_failed_call_may_leave_a_region_hold_in_its_mut_argument».«mut_failure_cleared» :=
   ⟨«a_failed_call_may_leave_a_region_hold_in_its_mut_argument».«mut_failure_cleared».start, by decide +kernel⟩
 
-/-- `whole_lend_result_pending_s8w_cutover/whole_lend`: accepted. -/
-def «whole_lend_result_pending_s8w_cutover».«whole_lend» : Prog where
-  slots := 0
-  roots := 3
-  views := [false, false, false]
-  joins := []
-  under := fun
-    | 0 => [⟨0, [], false⟩]
-    | 1 => [⟨1, [], false⟩]
-    | 2 => [⟨2, [], false⟩]
-    | _ => []
-  names := fun
-    | 0 => [⟨0, [], false⟩]
-    | 1 => [⟨1, [], false⟩]
-    | _ => []
-  base := fun
-    | 0 => some (0, ⟨[], false⟩)
-    | 1 => some (1, ⟨[], false⟩)
-    | _ => none
-  sole := fun _ => false
-  tracked := []
-  cells := []
-  borrows := []
-  reads := []
-  blocks := [
-    ⟨[
-      ⟨[.use 1, .write 0], none, false⟩,
-    ], .other [] []⟩,
-  ]
-  owned := []
-  nulls := []
-
-/-- `solve`'s block start states. -/
-def «whole_lend_result_pending_s8w_cutover».«whole_lend».start : Nat → Option AState := table «whole_lend_result_pending_s8w_cutover».«whole_lend» [
-    some ⟨[], [], [], [], [], []⟩,
-  ]
-
-set_option maxRecDepth 100000 in
-theorem «whole_lend_result_pending_s8w_cutover».«whole_lend».accepted : Accepted «whole_lend_result_pending_s8w_cutover».«whole_lend» :=
-  ⟨«whole_lend_result_pending_s8w_cutover».«whole_lend».start, by decide +kernel⟩
-
-/-- `whole_lend_result_pending_s8w_cutover/frozen`: accepted. -/
-def «whole_lend_result_pending_s8w_cutover».«frozen» : Prog where
+/-- `a_region_anchor_does_not_publish_a_whole_lend/frozen`: accepted. -/
+def «a_region_anchor_does_not_publish_a_whole_lend».«frozen» : Prog where
   slots := 0
   roots := 3
   views := [false, false, false]
@@ -6502,13 +6581,13 @@ def «whole_lend_result_pending_s8w_cutover».«frozen» : Prog where
   nulls := []
 
 /-- `solve`'s block start states. -/
-def «whole_lend_result_pending_s8w_cutover».«frozen».start : Nat → Option AState := table «whole_lend_result_pending_s8w_cutover».«frozen» [
+def «a_region_anchor_does_not_publish_a_whole_lend».«frozen».start : Nat → Option AState := table «a_region_anchor_does_not_publish_a_whole_lend».«frozen» [
     some ⟨[3], [], [], [false], [], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
-theorem «whole_lend_result_pending_s8w_cutover».«frozen».accepted : Accepted «whole_lend_result_pending_s8w_cutover».«frozen» :=
-  ⟨«whole_lend_result_pending_s8w_cutover».«frozen».start, by decide +kernel⟩
+theorem «a_region_anchor_does_not_publish_a_whole_lend».«frozen».accepted : Accepted «a_region_anchor_does_not_publish_a_whole_lend».«frozen» :=
+  ⟨«a_region_anchor_does_not_publish_a_whole_lend».«frozen».start, by decide +kernel⟩
 
 /-- `refilling_the_result_removes_its_holder_dependency/replaced_lend`: accepted. -/
 def «refilling_the_result_removes_its_holder_dependency».«replaced_lend» : Prog where
@@ -6633,6 +6712,57 @@ def «retagging_preserves_only_the_selected_payloads_region_hold».«cleared_cas
 set_option maxRecDepth 100000 in
 theorem «retagging_preserves_only_the_selected_payloads_region_hold».«cleared_case_region».accepted : Accepted «retagging_preserves_only_the_selected_payloads_region_hold».«cleared_case_region» :=
   ⟨«retagging_preserves_only_the_selected_payloads_region_hold».«cleared_case_region».start, by decide +kernel⟩
+
+/-- `copying_a_scalar_result_payload_does_not_keep_its_siblings_region/return_scalar_error`: accepted. -/
+def «copying_a_scalar_result_payload_does_not_keep_its_siblings_region».«return_scalar_error» : Prog where
+  slots := 1
+  roots := 2
+  views := [false]
+  joins := []
+  under := fun
+    | 0 => [⟨1, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨1, [], false⟩]
+    | 1 => [⟨0, [], false⟩]
+    | 2 => [⟨0, [(1, 1, 0)], false⟩]
+    | _ => []
+  base := fun
+    | 0 => some (0, ⟨[], false⟩)
+    | _ => none
+  sole := fun _ => false
+  tracked := []
+  cells := []
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.begin 0], none, false⟩,
+      ⟨[.define 1], none, false⟩,
+      ⟨[.write 1], none, false⟩,
+      ⟨[.use 1], none, false⟩,
+    ], .other [] [⟨1, [], []⟩, ⟨2, [], []⟩]⟩,
+    ⟨[
+      ⟨[.use 2, .write 0], none, false⟩,
+      ⟨[.consume 1], none, false⟩,
+    ], .other [] []⟩,
+    ⟨[
+      ⟨[.consume 1], none, false⟩,
+    ], .other [] []⟩,
+  ]
+  owned := [1]
+  nulls := []
+
+/-- `solve`'s block start states. -/
+def «copying_a_scalar_result_payload_does_not_keep_its_siblings_region».«return_scalar_error».start : Nat → Option AState := table «copying_a_scalar_result_payload_does_not_keep_its_siblings_region».«return_scalar_error» [
+    some ⟨[], [], [], [], [], []⟩,
+    some ⟨[], [], [], [], [], []⟩,
+    some ⟨[], [], [], [], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «copying_a_scalar_result_payload_does_not_keep_its_siblings_region».«return_scalar_error».accepted : Accepted «copying_a_scalar_result_payload_does_not_keep_its_siblings_region».«return_scalar_error» :=
+  ⟨«copying_a_scalar_result_payload_does_not_keep_its_siblings_region».«return_scalar_error».start, by decide +kernel⟩
 
 /-- `a_buffer_transfers_its_storage_and_keeps_its_region/second_install`: refused at `b1`, faulting [.doubleConsume]. -/
 def «a_buffer_transfers_its_storage_and_keeps_its_region».«second_install» : Prog where
@@ -7170,6 +7300,52 @@ def «forwarding_a_parameter_buffer_requires_its_region_witness».«other_region
 set_option maxRecDepth 100000 in
 theorem «forwarding_a_parameter_buffer_requires_its_region_witness».«other_region».accepted : Accepted «forwarding_a_parameter_buffer_requires_its_region_witness».«other_region» :=
   ⟨«forwarding_a_parameter_buffer_requires_its_region_witness».«other_region».start, by decide +kernel⟩
+
+/-- `copying_a_nested_locator_requires_its_region_at_exit/anchored_locator`: accepted. -/
+def «copying_a_nested_locator_requires_its_region_at_exit».«anchored_locator» : Prog where
+  slots := 1
+  roots := 5
+  views := [false, false, false, false]
+  joins := []
+  under := fun
+    | 0 => [⟨1, [], false⟩]
+    | 1 => [⟨2, [], false⟩]
+    | 2 => [⟨3, [], false⟩]
+    | 3 => [⟨4, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨1, [], false⟩]
+    | 1 => [⟨2, [], false⟩]
+    | 2 => [⟨0, [], false⟩]
+    | _ => []
+  base := fun
+    | 0 => some (0, ⟨[], false⟩)
+    | 1 => some (1, ⟨[], false⟩)
+    | _ => none
+  sole := fun p => [⟨0, [], false⟩].contains p
+  tracked := []
+  cells := []
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.begin 0], none, false⟩,
+      ⟨[.use 1, .write 2], none, false⟩,
+      ⟨[.use 2, .write 0], none, false⟩,
+      ⟨[.dead 0], none, false⟩,
+    ], .other [] []⟩,
+  ]
+  owned := []
+  nulls := []
+
+/-- `solve`'s block start states. -/
+def «copying_a_nested_locator_requires_its_region_at_exit».«anchored_locator».start : Nat → Option AState := table «copying_a_nested_locator_requires_its_region_at_exit».«anchored_locator» [
+    some ⟨[], [], [], [], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «copying_a_nested_locator_requires_its_region_at_exit».«anchored_locator».accepted : Accepted «copying_a_nested_locator_requires_its_region_at_exit».«anchored_locator» :=
+  ⟨«copying_a_nested_locator_requires_its_region_at_exit».«anchored_locator».start, by decide +kernel⟩
 
 /-- `a_lend_copy_of_a_view_is_shared_until_it_is_refilled/replaced_list`: accepted. -/
 def «a_lend_copy_of_a_view_is_shared_until_it_is_refilled».«replaced_list» : Prog where
@@ -7946,8 +8122,6 @@ theorem «a_drop_through_a_join_reads_what_the_join_is_bound_to».«rewritten».
 * `a_raw_length_store_over_dropped_elements_is_refused/raised_over_dropped`: tracks no place; refused by another check: f0: b2: i1: an owning carrier's length or storage changes outside a proven closed length instruction
 * `a_raw_length_store_over_dropped_elements_is_refused/map_slots`: tracks no place; refused by another check: f0: b1: i0: an owning carrier's length or storage changes outside a proven closed length instruction
 * `a_pointer_to_a_popped_element_is_stale/walk_after_pop`: refused by a check the model does not have: b1: v6: a borrow used where its place may have died
-* `a_ranged_move_out_of_owning_elements_is_refused/ranged_move`: tracks no place; refused by another check: f0: b1: i2: a ranged move out of an owning carrier's elements leaves them dead
-* `a_ranged_move_out_of_owning_elements_is_refused/empty_ranged_move`: tracks no place, so the analysis checks nothing
 * `a_map_entry_is_held_to_the_element_ledger/map`: tracks no place; refused by another check: f0: b1: i0: a map entry's key or value is reached, the entry used whole, or its meta written non-zero, where it is not proven Live
 * `a_map_value_is_reached_only_in_a_live_entry/unproven`: tracks no place; refused by another check: f0: b1: i0: a map entry's key or value is reached, the entry used whole, or its meta written non-zero, where it is not proven Live
 * `a_map_value_is_reached_only_in_a_live_entry/live`: tracks no place, so the analysis checks nothing
@@ -7980,26 +8154,30 @@ theorem «a_drop_through_a_join_reads_what_the_join_is_bound_to».«rewritten».
 * `view_capture_stops_at_box_holder_barrier_but_keeps_other_writes_refused/write_cell_header`: refused by a check the model does not have: b0: a1: writes through shared storage
 * `view_capture_stops_at_box_holder_barrier_but_keeps_other_writes_refused/spill_view_capture`: refused before the analysis has tables: v2: a mutable argument through a read-only capture
 * `view_capture_stops_at_box_holder_barrier_but_keeps_other_writes_refused/write_seq_element`: refused by a check the model does not have: b1: a3: writes through shared storage
-* `a_region_allocation_keeps_its_region_when_published/wrong_region`: refused by a check the model does not have: b1: leaves a region hold in a caller's place without its region anchor
-* `a_region_allocation_keeps_its_region_when_published/wrong_region_2`: refused by a check the model does not have: b1: leaves a region hold in a caller's place without its region anchor
-* `a_region_allocation_keeps_its_region_when_published/wrong_region_3`: refused by a check the model does not have: b1: leaves a region hold in a caller's place without its region anchor
-* `a_region_allocation_keeps_its_region_when_published/wrong_region_4`: refused by a check the model does not have: b1: leaves a region hold in a caller's place without its region anchor
-* `a_failed_call_may_leave_a_region_hold_in_its_mut_argument/mut_failure`: refused by a check the model does not have: b1: leaves a region hold in a caller's place without its region anchor
-* `a_mut_call_may_preserve_the_callers_region_hold/mut_call`: refused by a check the model does not have: b0: leaves a region hold in a caller's place without its region anchor
-* `retagging_preserves_only_the_selected_payloads_region_hold/same_case_region`: refused by a check the model does not have: b0: leaves a region hold in a caller's place without its region anchor
+* `a_region_allocation_keeps_its_region_when_published/wrong_region`: refused by a check the model does not have: b1: leaves a borrow in a caller's place without a permitted origin
+* `a_region_allocation_keeps_its_region_when_published/wrong_region_2`: refused by a check the model does not have: b1: leaves a borrow in a caller's place without a permitted origin
+* `a_region_allocation_keeps_its_region_when_published/wrong_region_3`: refused by a check the model does not have: b1: leaves a borrow in a caller's place without a permitted origin
+* `a_region_allocation_keeps_its_region_when_published/wrong_region_4`: refused by a check the model does not have: b1: leaves a borrow in a caller's place without a permitted origin
+* `a_failed_call_may_leave_a_region_hold_in_its_mut_argument/mut_failure`: refused by a check the model does not have: b1: leaves a borrow in a caller's place without a permitted origin
+* `a_region_anchor_does_not_publish_a_whole_lend/whole_lend`: refused by a check the model does not have: b0: leaves a borrow in a caller's place without a permitted origin
+* `a_mut_call_may_preserve_the_callers_region_hold/mut_call`: refused by a check the model does not have: b0: leaves a borrow in a caller's place without a permitted origin
+* `retagging_preserves_only_the_selected_payloads_region_hold/same_case_region`: refused by a check the model does not have: b0: leaves a borrow in a caller's place without a permitted origin
+* `copying_a_scalar_result_payload_does_not_keep_its_siblings_region/return_closed_region`: refused by a check the model does not have: b1: leaves a view of a block given up in a place the caller keeps
 * `a_buffer_transfers_its_storage_and_keeps_its_region/closed`: refused by a check the model does not have: b1: a3: reads a word that may hold a stale borrow
 * `a_buffer_transfers_its_storage_and_keeps_its_region/second_install_2`: refused by a check the model does not have: b1: v2: used where it may be consumed
 * `a_buffer_transfers_its_storage_and_keeps_its_region/closed_2`: refused by a check the model does not have: b1: a3: reads a word that may hold a stale borrow
 * `a_buffer_transfers_its_storage_and_keeps_its_region/plain`: refused before the analysis has tables: a0: a plain copy of owning bytes
-* `forwarding_a_spilled_region_requires_its_actual_anchor/wrong_forwarded_region`: refused by a check the model does not have: b0: leaves a region hold in a caller's place without its region anchor
-* `forwarding_a_spilled_region_requires_its_actual_anchor/wrong_forwarded_region_2`: refused by a check the model does not have: b0: leaves a region hold in a caller's place without its region anchor
-* `a_region_result_field_only_publishes_the_declared_hold/wrong_field`: refused by a check the model does not have: b0: leaves a region hold in a caller's place without its region anchor
+* `forwarding_a_spilled_region_requires_its_actual_anchor/wrong_forwarded_region`: refused by a check the model does not have: b0: leaves a borrow in a caller's place without a permitted origin
+* `forwarding_a_spilled_region_requires_its_actual_anchor/wrong_forwarded_region_2`: refused by a check the model does not have: b0: leaves a borrow in a caller's place without a permitted origin
+* `a_region_result_field_only_publishes_the_declared_hold/wrong_field`: refused by a check the model does not have: b0: leaves a borrow in a caller's place without a permitted origin
 * `captured_pointer_permissions_follow_the_word_through_a_join/view_capture`: refused by a check the model does not have: b1: a1: writes through shared storage
-* `an_unbound_input_buffer_cannot_be_frozen_into_an_unrelated_region/unrelated_witness`: refused by a check the model does not have: b0: leaves a region hold in a caller's place without its region anchor
-* `an_unbound_input_buffer_cannot_be_frozen_into_an_unrelated_region/unrelated_witness_2`: refused by a check the model does not have: b0: leaves a region hold in a caller's place without its region anchor
+* `an_unbound_input_buffer_cannot_be_frozen_into_an_unrelated_region/unrelated_witness`: refused by a check the model does not have: b0: leaves a borrow in a caller's place without a permitted origin
+* `an_unbound_input_buffer_cannot_be_frozen_into_an_unrelated_region/unrelated_witness_2`: refused by a check the model does not have: b0: leaves a borrow in a caller's place without a permitted origin
 * `forwarding_a_parameter_buffer_requires_its_region_witness/frame_actual_region`: more than one function checks its borrows
 * `forwarding_a_parameter_buffer_requires_its_region_witness/frame_other_region`: more than one function checks its borrows
 * `forwarding_a_parameter_buffer_requires_its_region_witness/frame_unbound_region`: more than one function checks its borrows
+* `copying_a_nested_locator_requires_its_region_at_exit/unanchored_locator`: refused by a check the model does not have: b0: leaves a borrow in a caller's place without a permitted origin
+* `copying_a_nested_locator_requires_its_region_at_exit/unanchored_locator_2`: refused by a check the model does not have: b0: leaves a borrow in a caller's place without a permitted origin
 * `a_view_parameters_storage_is_not_written/mut_list`: tracks no place, so the analysis checks nothing
 * `a_view_parameters_storage_is_not_written/view_list`: refused by a check the model does not have: b1: a1: writes through shared storage
 * `a_view_parameters_storage_is_not_written/mut_list_2`: tracks no place, so the analysis checks nothing
@@ -8174,6 +8352,9 @@ theorem verdicts :
     refuses «a_sub_field_hole_hides_every_element».«read_in_hole» «a_sub_field_hole_hides_every_element».«read_in_hole».start 1 = true ∧
     ¬ Accepted «a_sub_field_hole_hides_every_element».«read_in_hole» ∧
     Accepted «a_sub_field_hole_hides_every_element».«read_after_refill» ∧
+    refuses «a_ranged_move_out_of_owning_elements_is_refused».«ranged_move» «a_ranged_move_out_of_owning_elements_is_refused».«ranged_move».start 1 = true ∧
+    ¬ Accepted «a_ranged_move_out_of_owning_elements_is_refused».«ranged_move» ∧
+    Accepted «a_ranged_move_out_of_owning_elements_is_refused».«empty_ranged_move» ∧
     refuses «an_install_with_live_elements_is_refused».«install_len_4» «an_install_with_live_elements_is_refused».«install_len_4».start 1 = true ∧
     ¬ Accepted «an_install_with_live_elements_is_refused».«install_len_4» ∧
     Accepted «an_install_with_live_elements_is_refused».«install_len_0» ∧
@@ -8250,11 +8431,11 @@ theorem verdicts :
     ¬ Accepted «moving_a_buffer_from_a_mut_parameter_requires_a_refill».«hole» ∧
     Accepted «moving_a_buffer_from_a_mut_parameter_requires_a_refill».«refilled» ∧
     Accepted «a_failed_call_may_leave_a_region_hold_in_its_mut_argument».«mut_failure_cleared» ∧
-    Accepted «whole_lend_result_pending_s8w_cutover».«whole_lend» ∧
-    Accepted «whole_lend_result_pending_s8w_cutover».«frozen» ∧
+    Accepted «a_region_anchor_does_not_publish_a_whole_lend».«frozen» ∧
     Accepted «refilling_the_result_removes_its_holder_dependency».«replaced_lend» ∧
     Accepted «a_mut_call_may_preserve_the_callers_region_hold».«anchored_mut_call» ∧
     Accepted «retagging_preserves_only_the_selected_payloads_region_hold».«cleared_case_region» ∧
+    Accepted «copying_a_scalar_result_payload_does_not_keep_its_siblings_region».«return_scalar_error» ∧
     refuses «a_buffer_transfers_its_storage_and_keeps_its_region».«second_install» «a_buffer_transfers_its_storage_and_keeps_its_region».«second_install».start 1 = true ∧
     ¬ Accepted «a_buffer_transfers_its_storage_and_keeps_its_region».«second_install» ∧
     Accepted «a_buffer_transfers_its_storage_and_keeps_its_region».«new_holder» ∧
@@ -8269,6 +8450,7 @@ theorem verdicts :
     Accepted «captured_pointer_permissions_follow_the_word_through_a_join».«mut_capture» ∧
     Accepted «forwarding_a_parameter_buffer_requires_its_region_witness».«actual_region» ∧
     Accepted «forwarding_a_parameter_buffer_requires_its_region_witness».«other_region» ∧
+    Accepted «copying_a_nested_locator_requires_its_region_at_exit».«anchored_locator» ∧
     Accepted «a_lend_copy_of_a_view_is_shared_until_it_is_refilled».«replaced_list» ∧
     Accepted «a_sealed_blob_data_word_cannot_recover_write_authority».«frozen_read» ∧
     Accepted «a_sealed_blob_data_word_cannot_recover_write_authority».«buffer_write» ∧
@@ -8373,6 +8555,9 @@ theorem verdicts :
     «a_sub_field_hole_hides_every_element».«read_in_hole».refused,
     «a_sub_field_hole_hides_every_element».«read_in_hole».rejected,
     «a_sub_field_hole_hides_every_element».«read_after_refill».accepted,
+    «a_ranged_move_out_of_owning_elements_is_refused».«ranged_move».refused,
+    «a_ranged_move_out_of_owning_elements_is_refused».«ranged_move».rejected,
+    «a_ranged_move_out_of_owning_elements_is_refused».«empty_ranged_move».accepted,
     «an_install_with_live_elements_is_refused».«install_len_4».refused,
     «an_install_with_live_elements_is_refused».«install_len_4».rejected,
     «an_install_with_live_elements_is_refused».«install_len_0».accepted,
@@ -8449,11 +8634,11 @@ theorem verdicts :
     «moving_a_buffer_from_a_mut_parameter_requires_a_refill».«hole».rejected,
     «moving_a_buffer_from_a_mut_parameter_requires_a_refill».«refilled».accepted,
     «a_failed_call_may_leave_a_region_hold_in_its_mut_argument».«mut_failure_cleared».accepted,
-    «whole_lend_result_pending_s8w_cutover».«whole_lend».accepted,
-    «whole_lend_result_pending_s8w_cutover».«frozen».accepted,
+    «a_region_anchor_does_not_publish_a_whole_lend».«frozen».accepted,
     «refilling_the_result_removes_its_holder_dependency».«replaced_lend».accepted,
     «a_mut_call_may_preserve_the_callers_region_hold».«anchored_mut_call».accepted,
     «retagging_preserves_only_the_selected_payloads_region_hold».«cleared_case_region».accepted,
+    «copying_a_scalar_result_payload_does_not_keep_its_siblings_region».«return_scalar_error».accepted,
     «a_buffer_transfers_its_storage_and_keeps_its_region».«second_install».refused,
     «a_buffer_transfers_its_storage_and_keeps_its_region».«second_install».rejected,
     «a_buffer_transfers_its_storage_and_keeps_its_region».«new_holder».accepted,
@@ -8468,6 +8653,7 @@ theorem verdicts :
     «captured_pointer_permissions_follow_the_word_through_a_join».«mut_capture».accepted,
     «forwarding_a_parameter_buffer_requires_its_region_witness».«actual_region».accepted,
     «forwarding_a_parameter_buffer_requires_its_region_witness».«other_region».accepted,
+    «copying_a_nested_locator_requires_its_region_at_exit».«anchored_locator».accepted,
     «a_lend_copy_of_a_view_is_shared_until_it_is_refilled».«replaced_list».accepted,
     «a_sealed_blob_data_word_cannot_recover_write_authority».«frozen_read».accepted,
     «a_sealed_blob_data_word_cannot_recover_write_authority».«buffer_write».accepted,

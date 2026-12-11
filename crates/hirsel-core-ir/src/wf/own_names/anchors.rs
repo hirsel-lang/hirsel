@@ -30,7 +30,7 @@ pub(in crate::wf) fn anchors(m: &Module, s: &Signature, specialized: bool) -> Re
         let from = k.from.parameter();
         let param = s.params.get(from as usize);
         match k.from {
-            KeptFrom::Place(_) => refuse(
+            KeptFrom::Place(_) | KeptFrom::RegionOf(_) => refuse(
                 matches!(param, Some(Param::Address { .. })),
                 Kind::AnchorNotAddress,
                 || format!("anchor {from} is not an address parameter"),

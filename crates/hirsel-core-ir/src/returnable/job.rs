@@ -185,6 +185,7 @@ pub(super) fn transfer_job(
                 | F::Ptr(_)
                 | F::BorrowMut(_)
                 | F::View(_)
+                | F::SealedBuilder(_)
                 | F::Mut(_)
                 | F::Locator(_)
                 | F::RegionRef(_) => {

@@ -122,3 +122,18 @@ impl NameRecipe {
         name
     }
 }
+
+/// std's maker of the built-in type whose row is named `name`.
+pub(in crate::body) fn builtin_codec(name: &str) -> Option<&'static str> {
+    BUILTIN_CODECS
+        .iter()
+        .find_map(|&(row, maker, _)| (row == name).then_some(maker))
+}
+
+/// Built-in makers witness their implicit codec bound. A legacy
+/// protocol helper alone does not; nominal types get the bound from declarations.
+pub(super) fn builtin_codec_bound(name: &str) -> bool {
+    BUILTIN_CODECS
+        .iter()
+        .any(|&(row, _, bound)| row == name && bound)
+}

@@ -150,14 +150,12 @@ b0(v0: ptr(place t1), v1: ptr(place t0), v2: ptr(token region)):
 "#
     )
 }
-// L3: when s8w replaces both streaming whole lends, this same anchored
-// program must return BorrowEscape at b0. The whole move remains accepted.
 #[test]
-pub(in crate::tests) fn whole_lend_result_pending_s8w_cutover() {
+pub(in crate::tests) fn a_region_anchor_does_not_publish_a_whole_lend() {
     let input = ", input 0 from region 1";
     assert_eq!(
         refusal("whole_lend", &buffer_publication("lend", "", input)),
-        Ok(())
+        Err((RefusalKind::BorrowEscape, Some(0)))
     );
     assert_eq!(
         refusal(
@@ -251,7 +249,7 @@ fn f1 = n1 g1 extern
 }
 
 #[test]
-fn copying_a_scalar_result_payload_does_not_keep_its_siblings_region() {
+pub(in crate::tests) fn copying_a_scalar_result_payload_does_not_keep_its_siblings_region() {
     let source = |case, payload| {
         format!(
             r#"core v1
@@ -576,4 +574,45 @@ b0(v0: ptr(place t1), v1: ptr p0, v2: ptr(place t0)):
         refusal("other_region", &source("v1")),
         Err((RefusalKind::BorrowEscape, Some(1)))
     );
+}
+
+#[test]
+pub(in crate::tests) fn copying_a_nested_locator_requires_its_region_at_exit() {
+    let source = |anchor: &str| {
+        format!(
+            r#"core v1
+type t0 = own "TextValue" {{ text: locator text }}
+type t1 = own "Maybe" | None {{ }} | Some {{ value: t0 }}
+type t2 = own "Wrapper" {{ inner: t1 }}
+pointee p0 = token region
+sig g0 = (&mut t2, borrow view p0, borrow view p0) -> () dest t2 keep ({anchor}input 0 from region 1)
+inst n0 = app@1/main/forward [] []
+fn f0 = n0 g0 {{
+  slot s0 = t2
+  addr a0 = v0 : t2
+  addr a1 = v1 : t2
+  addr a2 = s0 : t2
+b0(v0: ptr(place t2), v1: ptr(place t2), v2: ptr p0, v3: ptr p0):
+  live s0
+  address a0
+  address a1
+  address a2
+  copy a2, a1, whole
+  copy a0, a2, whole
+  dead s0
+  return
+}}
+"#
+        )
+    };
+    assert_eq!(
+        refusal("anchored_locator", &source("result from region 1, ")),
+        Ok(())
+    );
+    for anchor in ["", "result from region 2, "] {
+        assert_eq!(
+            refusal("unanchored_locator", &source(anchor)),
+            Err((RefusalKind::BorrowEscape, Some(0)))
+        );
+    }
 }

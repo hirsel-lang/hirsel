@@ -418,15 +418,6 @@ impl Emitter {
             words,
         )
     }
-
-    pub(super) fn writer_frame_row(&mut self) -> TypeId {
-        crate::layout::writer_frame_row(
-            &mut self.module.types,
-            &mut self.types,
-            &mut self.module.pointees,
-            &mut self.pointees,
-        )
-    }
     pub(super) fn node_ptr(&mut self, field: FieldTy) -> Ty {
         self.ptr(Pointee::Node(field))
     }
@@ -1210,6 +1201,8 @@ struct Cx<'c, 'a, 'e> {
     pending: Option<(AddressBase, TypeId)>,
     out: CoreCheck,
     capture_frame: Option<closures::CaptureFrame>,
+    /// Region tokens passed to the generated callable adapter in its own signature.
+    adapter_regions: Vec<(TyId, ValueId)>,
     enclosing_frame: Option<&'e closures::EnclosingFrame<'e>>,
     /// Resolution, an enclosing closure or a callee's header already has a refusal.
     inherited_refusal: bool,
@@ -1535,73 +1528,6 @@ impl<'c, 'a, 'e> Cx<'c, 'a, 'e> {
         }
     }
 
-    /// MEM-6: whether `from` differs from `to` only in region roots, in an anchored
-    /// type's root, a type's region arguments, or inside `Option` and tuples; then
-    /// whether each of `from`'s roots there outlives `to`'s. `None` when the types
-    /// differ otherwise, or a differing root is not a region.
-    fn region_fit(&self, from: TyId, to: TyId) -> Option<bool> {
-        if from == to {
-            return Some(true);
-        }
-        match (self.t.kind(from), self.t.kind(to)) {
-            (TyKind::Region(a), TyKind::Region(b)) => {
-                let (a, b) = (*a, *b);
-                Some(
-                    self.region_root(a)?
-                        && self.region_root(b)?
-                        && self.outlives_root(a, b, from, to),
-                )
-            }
-            (TyKind::Anchored(x, a), TyKind::Anchored(y, b)) => {
-                let (x, a, y, b) = (*x, *a, *y, *b);
-                Some(self.region_fit(x, y)? & self.region_fit(a, b)?)
-            }
-            (TyKind::Tuple(xs), TyKind::Tuple(ys)) if xs.len() == ys.len() => {
-                let mut ok = true;
-                for (&x, &y) in xs.iter().zip(ys) {
-                    ok &= self.region_fit(x, y)?;
-                }
-                Some(ok)
-            }
-            (TyKind::Adt(d, xs), TyKind::Adt(e, ys)) if d == e && xs.len() == ys.len() => {
-                let option = is_core_prelude(&self.p.decls[d.index()].path, &["Option"]);
-                let mut ok = true;
-                for (&x, &y) in xs.iter().zip(ys) {
-                    if x == y {
-                        continue;
-                    }
-                    let region = matches!(self.t.kind(x), TyKind::Region(_))
-                        && matches!(self.t.kind(y), TyKind::Region(_));
-                    if !(option || region) {
-                        return None;
-                    }
-                    ok &= self.region_fit(x, y)?;
-                }
-                Some(ok)
-            }
-            _ => None,
-        }
-    }
-    /// Whether `root` names a region: a region generic, a `Region` parameter or a
-    /// local bound to a `Region` (MEM-6). Other roots anchor to places (OWN-20).
-    fn region_root(&self, root: Root) -> Option<bool> {
-        let region = match root {
-            Root::Generic(i) => self.fd.generics.get(i as usize).is_some_and(|g| g.region),
-            Root::Parameter(i) => self
-                .fd
-                .params
-                .get(i as usize)
-                .is_some_and(|p| self.region_handle(p.ty)),
-            Root::Local(slot) => self
-                .vars
-                .get(slot as usize)
-                .copied()
-                .flatten()
-                .is_some_and(|v| self.region_handle(v.ty)),
-            Root::Enclosing | Root::CallableParameter { .. } => false,
-        };
-        region.then_some(true)
-    }
     /// MEM-6 outlives, from the lexical nesting and the signature only: `a` is `b`;
     /// a signature region outlives every region the body opens; a region opened in
     /// an enclosing block outlives one opened inside it; `where` edges, transitively.
@@ -2008,6 +1934,14 @@ impl<'c, 'a, 'e> Cx<'c, 'a, 'e> {
                     Mode::Take => Origin::TakeParam,
                 };
                 let binding = match (pd.mode, v) {
+                    (_, Some(raw))
+                        if matches!(
+                            self.e.pointee_of(self.b.values[raw.index()]),
+                            Some(Pointee::Writer(_))
+                        ) =>
+                    {
+                        Binding::Value(Some(raw))
+                    }
                     // A finalizer borrows its resource's block: `t` is bound to the
                     // block pointer and its fields are where it points. No holder slot
                     // is made, as storing a borrowed pointer into one would forge an owner.

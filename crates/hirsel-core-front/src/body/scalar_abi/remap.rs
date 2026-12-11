@@ -282,8 +282,10 @@ pub(super) fn values(inst: &mut Inst, definitions: bool, f: &mut impl FnMut(&mut
             | hirsel_core_ir::CarrierKind::MapStrongEmpty
             | hirsel_core_ir::CarrierKind::Column { .. }
             | hirsel_core_ir::CarrierKind::MapGroups { .. }
+            | hirsel_core_ir::CarrierKind::LocatorWindow { .. }
             | hirsel_core_ir::CarrierKind::FrozenView { .. }
             | hirsel_core_ir::CarrierKind::Static { .. }
+            | hirsel_core_ir::CarrierKind::StaticLocator { .. }
             | hirsel_core_ir::CarrierKind::StaticComputed { .. } => {}
             hirsel_core_ir::CarrierKind::Block {
                 block,
@@ -324,6 +326,7 @@ pub(super) fn addresses(inst: &mut Inst, f: &mut impl FnMut(&mut AddressId)) {
                 hirsel_core_ir::CarrierKind::Slice { from, .. }
                 | hirsel_core_ir::CarrierKind::Column { from, .. }
                 | hirsel_core_ir::CarrierKind::MapGroups { from }
+                | hirsel_core_ir::CarrierKind::LocatorWindow { from }
                 | hirsel_core_ir::CarrierKind::FrozenView { from }
                 | hirsel_core_ir::CarrierKind::Frame { storage: from, .. } => f(from),
                 _ => {}

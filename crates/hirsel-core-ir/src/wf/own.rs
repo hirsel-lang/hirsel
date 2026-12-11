@@ -548,7 +548,7 @@ pub(super) fn prepare<'a>(
     modes::keeps(m, sig, b, &n, &modes, entry.len(), scratch)?;
     // The one loan check: every call's `mut` places against its other arguments
     // in the loan view, whose bytes go back before the flow is built.
-    let stale = stale::wanted(m, b, &views, &modes, ats);
+    let stale = stale::wanted(m, sig, b, &views, &modes, ats);
     let l = if b.calls.is_empty() && !stale {
         None
     } else {

@@ -97,6 +97,13 @@ impl Scalar {
             Scalar::I64 | Scalar::U64 | Scalar::F64 => 8,
         }
     }
+    pub fn valid_bits(self, bits: u64) -> bool {
+        match self {
+            Self::Bool => bits <= 1,
+            Self::Char => u32::try_from(bits).ok().and_then(char::from_u32).is_some(),
+            _ => self.size() == 8 || bits < (1 << (8 * self.size())),
+        }
+    }
     pub const fn name(self) -> &'static str {
         match self {
             Scalar::Bool => "bool",
@@ -455,6 +462,9 @@ pub enum FieldTy {
     Mut(Box<FieldTy>),
     /// A writable loan of a caller's place, stored in a scoped environment.
     BorrowMut(PtRef),
+    /// The completed locator and its original region charge receipt. Only a
+    /// checked builder finish operation can read or consume this descriptor.
+    SealedBuilder(Box<FieldTy>),
 }
 
 impl FieldTy {
@@ -486,6 +496,7 @@ impl FieldTy {
             | FieldTy::Array(ty, _)
             | FieldTy::View(ty)
             | FieldTy::Mut(ty)
+            | FieldTy::SealedBuilder(ty)
             | FieldTy::Locator(ty)
             | FieldTy::FixedSpan(ty)
             | FieldTy::SeqSpan(ty)
@@ -522,6 +533,7 @@ impl FieldTy {
             | FieldTy::Array(ty, _)
             | FieldTy::View(ty)
             | FieldTy::Mut(ty)
+            | FieldTy::SealedBuilder(ty)
             | FieldTy::Locator(ty)
             | FieldTy::FixedSpan(ty)
             | FieldTy::SeqSpan(ty)
@@ -554,6 +566,7 @@ impl FieldTy {
             | FieldTy::Array(ty, _)
             | FieldTy::View(ty)
             | FieldTy::Mut(ty)
+            | FieldTy::SealedBuilder(ty)
             | FieldTy::Locator(ty)
             | FieldTy::FixedSpan(ty)
             | FieldTy::SeqSpan(ty)
@@ -603,6 +616,7 @@ impl FieldTy {
             | FieldTy::Array(ty, _)
             | FieldTy::View(ty)
             | FieldTy::Mut(ty)
+            | FieldTy::SealedBuilder(ty)
             | FieldTy::Locator(ty)
             | FieldTy::FixedSpan(ty)
             | FieldTy::SeqSpan(ty)
@@ -642,6 +656,7 @@ impl FieldTy {
             | FieldTy::Array(ty, _)
             | FieldTy::View(ty)
             | FieldTy::Mut(ty)
+            | FieldTy::SealedBuilder(ty)
             | FieldTy::Locator(ty)
             | FieldTy::FixedSpan(ty)
             | FieldTy::SeqSpan(ty)

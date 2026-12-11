@@ -25,12 +25,8 @@ enum At<'a> {
     Storage(&'a FieldTy),
     StorageRegion(&'a FieldTy, u32),
     MapEntry(&'a FieldTy, &'a FieldTy),
-    Locator,
     Words,
 }
-
-static U8_SEQ_FIELD: std::sync::LazyLock<FieldTy> =
-    std::sync::LazyLock::new(|| FieldTy::Seq(Box::new(FieldTy::Scalar(Scalar::U8))));
 
 fn fixed(layouts: &[RecipeRow], id: TypeId) -> Result<&Fixed> {
     match &layouts[id.index()].layout {
@@ -63,7 +59,7 @@ fn field_at<'a>(input: &'a c::Module, t: &'a FieldTy) -> At<'a> {
         | FieldTy::Text
         | FieldTy::FixedSpan(_)
         | FieldTy::SeqSpan(_)
-        | FieldTy::IndexedSpan(_) => At::Locator,
+        | FieldTy::IndexedSpan(_) => At::Other,
         FieldTy::FrozenBytes => At::Words,
         _ => At::Other,
     }
@@ -189,11 +185,6 @@ impl<'c> Function<'_, '_, 'c> {
                     1 => At::Declared(t),
                     _ => unreachable!("env payload field"),
                 },
-                At::Locator => match f {
-                    0 => At::Carrier(&*U8_SEQ_FIELD),
-                    1 => At::Other,
-                    _ => unreachable!("locator field"),
-                },
                 At::Words => At::Other,
                 At::Declared(t) => field_at(
                     self.input,
@@ -314,11 +305,6 @@ impl<'c> Function<'_, '_, 'c> {
                     At::Env(_) => match f {
                         1 => self.offset_address(ptr, 8),
                         _ => unreachable!("env payload field"),
-                    },
-                    At::Locator => match f {
-                        0 => ptr,
-                        1 => self.offset_address(ptr, 24),
-                        _ => unreachable!("locator field"),
                     },
                     At::Words => self.offset_address(ptr, u64::from(f) * 8),
                     At::Declared(t) => {

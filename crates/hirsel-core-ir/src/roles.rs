@@ -925,6 +925,7 @@ impl<'a> Seal<'a> {
                     crate::CarrierKind::Empty
                     | crate::CarrierKind::MapStrongEmpty
                     | crate::CarrierKind::Static { .. }
+                    | crate::CarrierKind::StaticLocator { .. }
                     | crate::CarrierKind::StaticComputed { .. } => {}
                     crate::CarrierKind::Block {
                         block,
@@ -942,6 +943,7 @@ impl<'a> Seal<'a> {
                     }
                     crate::CarrierKind::Column { from, .. }
                     | crate::CarrierKind::MapGroups { from }
+                    | crate::CarrierKind::LocatorWindow { from }
                     | crate::CarrierKind::FrozenView { from } => self.whole(from),
                     crate::CarrierKind::DescriptorIdentity { descriptor }
                     | crate::CarrierKind::DescriptorRevision { descriptor } => {

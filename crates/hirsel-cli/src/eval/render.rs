@@ -1,6 +1,6 @@
 //! Renders a `hirsel_core_layout::show::Show` program into JSON alongside
 //! `Show::render`'s Hirsel literal text.
-use hirsel_core_layout::show::{Memory, Node, Show};
+use hirsel_core_layout::show::{Memory, Node, Show, located_text};
 use hirsel_core_layout::{Scalar, case_of};
 use serde_json::{Map, Value, json};
 
@@ -61,19 +61,7 @@ fn node_json(show: &Show, id: u32, at: u64, memory: &impl Memory, depth: usize) 
             }
             Value::String(String::from_utf8_lossy(&bytes).into_owned())
         }
-        Node::Located => {
-            let blob = read_word(memory, at);
-            let start = blob + read_word(memory, at + 8);
-            let width = read_word(memory, blob + 8) as usize;
-            let mut len = [0u8; 8];
-            memory.read(start, &mut len[..width]);
-            let len = u64::from_le_bytes(len) as usize;
-            let mut bytes = vec![0u8; len];
-            if len != 0 {
-                memory.read(start + width as u64, &mut bytes);
-            }
-            Value::String(String::from_utf8_lossy(&bytes).into_owned())
-        }
+        Node::Located => located_text(memory, at).map_or(Value::Null, Value::String),
         Node::List { element, stride } => {
             let data = read_word(memory, at);
             let len = read_word(memory, at + 8);

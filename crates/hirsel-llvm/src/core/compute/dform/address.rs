@@ -115,17 +115,6 @@ impl Dfn<'_, '_> {
                         1 => 8,
                         _ => return None,
                     },
-                    Some(WalkTy::Field(
-                        FieldTy::Locator(_)
-                        | FieldTy::Text
-                        | FieldTy::FixedSpan(_)
-                        | FieldTy::SeqSpan(_)
-                        | FieldTy::IndexedSpan(_),
-                    )) => match field {
-                        0 => 0,
-                        1 => 24,
-                        _ => return None,
-                    },
                     Some(WalkTy::Field(FieldTy::FrozenBytes)) => u64::from(field) * 8,
                     Some(WalkTy::MapEntry(k, v)) => {
                         let me = PHYSICAL.map_entry(&self.module().types, self.input.recipes, k, v);
@@ -510,18 +499,6 @@ impl Dfn<'_, '_> {
                     1 => Some(WalkTy::Field(FieldTy::Inline(t))),
                     _ => return Err(Lowering("env field out of range".into())),
                 },
-                Some(WalkTy::Field(
-                    FieldTy::Locator(_)
-                    | FieldTy::Text
-                    | FieldTy::FixedSpan(_)
-                    | FieldTy::SeqSpan(_)
-                    | FieldTy::IndexedSpan(_),
-                )) => match field {
-                    0 => Some(WalkTy::Field(FieldTy::Seq(Box::new(FieldTy::Scalar(
-                        Scalar::U8,
-                    ))))),
-                    _ => None,
-                },
                 Some(WalkTy::Field(FieldTy::FrozenBytes)) => None,
                 Some(WalkTy::Field(FieldTy::Inline(row))) => Some(WalkTy::Field(
                     types[row.index()].fields(None).unwrap()[field as usize]
@@ -710,17 +687,6 @@ impl Dfn<'_, '_> {
                     Some(WalkTy::Env(_)) => match field {
                         1 => p = self.offset_word(&p, 8),
                         _ => return Err(Lowering("env field out of range".into())),
-                    },
-                    Some(WalkTy::Field(
-                        FieldTy::Locator(_)
-                        | FieldTy::Text
-                        | FieldTy::FixedSpan(_)
-                        | FieldTy::SeqSpan(_)
-                        | FieldTy::IndexedSpan(_),
-                    )) => match field {
-                        0 => {}
-                        1 => p = self.offset_word(&p, 24),
-                        _ => return Err(Lowering("locator field out of range".into())),
                     },
                     Some(WalkTy::Field(FieldTy::FrozenBytes)) => {
                         p = self.offset_word(&p, u64::from(field) * 8);

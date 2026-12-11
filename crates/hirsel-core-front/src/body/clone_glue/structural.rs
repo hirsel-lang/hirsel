@@ -50,6 +50,7 @@ impl Derive<'_> {
             allow_hooks: bool,
         ) -> bool {
             match ty {
+                FieldTy::SealedBuilder(_) => true,
                 FieldTy::Inline(t)
                 | FieldTy::Box(t)
                 | FieldTy::Rc(t)

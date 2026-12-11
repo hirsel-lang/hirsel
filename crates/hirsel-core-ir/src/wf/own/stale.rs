@@ -218,7 +218,7 @@ impl Stale {
         // Per region: the blocks allocated in it, which its close gives up.
         let mut in_region: HashMap<usize, Vec<usize>> = HashMap::new();
         // Each `copy` or `move` that is no `lend`: (to, from).
-        let mut copies: Vec<(usize, usize, usize)> = Vec::new();
+        let mut copies: Vec<(usize, usize, usize, bool)> = Vec::new();
         // Per entry of `ctx.stores`: whether a copy of the word carries its owner's hold.
         let mut carried: Vec<bool> = Vec::new();
         let initial = input_regions::initial(m, sig, own, entry, &mut ctx, &mut carried, scratch)?;
@@ -330,6 +330,7 @@ impl Stale {
                         index,
                         &mut ctx,
                         &mut carried,
+                        &mut copies,
                         &mut activations,
                         scratch,
                     )?;
@@ -351,7 +352,7 @@ impl Stale {
                 }
                 _ => {}
             }
-            if let Some((to, from, lends)) = carried::copy_source(i) {
+            if let Some((to, from, lends)) = carried::copy_source(b, i) {
                 if lends {
                     scratch.reserve(&mut ctx.lends, 1)?;
                     scratch.reserve(&mut lend_sites, 1)?;
@@ -371,10 +372,12 @@ impl Stale {
                     ctx.lends.push((to.index(), from.index()));
                 }
                 scratch.reserve(&mut copies, 1)?;
-                copies.push((index, to.index(), from.index()));
+                copies.push((index, to.index(), from.index(), false));
             }
         }
         let first_share = carried::copies(
+            m,
+            b,
             l,
             &mut ctx,
             &copies,
@@ -783,9 +786,16 @@ impl Stale {
                 checked.insert(Id::Armed(src as u32));
             }
         }
-        // A view carrier's hold whose word lies in a place the caller keeps is
-        // checked at each exit.
-        let exits = carried::exits(sig, own, entry, &ctx, &carried, &regions, scratch)?;
+        let exits = carried::exits(
+            sig,
+            own,
+            entry,
+            &ctx,
+            &carried,
+            &holder_lends,
+            &regions,
+            scratch,
+        )?;
         checked.extend(exits.iter().flat_map(|(h, a, _, _)| [h, a]));
         // A borrow's walk bit is taken from its place's when the borrow is made.
         let walked: Vec<Id> = checked
@@ -953,42 +963,8 @@ impl Stale {
                 }
             }
         }
-        for (e, edge) in b.edges.iter().enumerate() {
-            let mut moves = Vec::new();
-            for (a, p) in ptr_args(b, edge) {
-                let (a, p) = (a.index(), p.index());
-                if st.bit[p] != NONE {
-                    moves.push((st.bit[a], NONE, st.bit[p], 0));
-                }
-                for (w, vs) in through_of.iter().enumerate() {
-                    let w = w as u32;
-                    if !vs.contains(&(p as u32)) {
-                        continue;
-                    }
-                    if let Some(&to) = bits.get(&Id::Through(p as u32, w)) {
-                        let from = bits.get(&Id::Through(a as u32, w)).copied();
-                        moves.push((from.unwrap_or(NONE), NONE, to, 0));
-                    }
-                }
-                if st.node[p] != NONE {
-                    moves.push((st.node[a], NONE, st.node[p], 1));
-                }
-            }
-            if !moves.is_empty() {
-                scratch.allocation::<Move>(moves.len() + 1)?;
-                st.edges.insert(e, (Vec::new(), moves));
-            }
-        }
+        wanted::record_edges(b, &through_of, &bits, &unwraps, &mut st, scratch)?;
         joins.finish(b, l, &holds, &bits, &mut st, scratch)?;
-        for t in &b.terminators {
-            if let Terminator::Branch { condition, yes, .. } = *t
-                && let Some(&h) = unwraps.get(&condition.index())
-                && st.node[h] != NONE
-            {
-                scratch.allocation::<u32>(1)?;
-                st.edges.entry(yes.index()).or_default().0.push(st.node[h]);
-            }
-        }
         Ok(st)
     }
 }

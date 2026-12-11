@@ -165,3 +165,57 @@ pub(super) fn plain_whole_no_tags(m: &Module, recipes: &[RecipeRow], at: &At) ->
         _ => false,
     }
 }
+
+impl Analysis<'_> {
+    pub(super) fn fixed_byte_extent(&self, st: &State, a: AddressId) -> Option<(Term, u64)> {
+        let info = &self.b.addresses[a.index()];
+        let steps = info.steps.get(&self.b.pools.steps).unwrap_or_default();
+        if let Some(&Step::Byte(off)) = steps.last() {
+            let mut at = match info.base {
+                AddressBase::Slot(s) => places::stated(self.m, self.b.slots[s.index()]),
+                AddressBase::Address(x) => self.ats[x.index()].at.clone(),
+                AddressBase::Value(v) => match self.b.values[v.index()] {
+                    Ty::Ptr(pt) => pointee_at(self.m, pt)?,
+                    _ => return None,
+                },
+            };
+            for s in &steps[..steps.len() - 1] {
+                at = match *s {
+                    Step::Deref => deref_at(self.m, at)?,
+                    Step::Field(f) => field_step_at(self.m, at, f)?,
+                    Step::CaseField { case, field: f } => {
+                        let At::Declared(t) = at else { return None };
+                        let field = &self.m.types[t.index()].fields(Some(case))?[f as usize];
+                        places::field_at(self.m, &field.ty)
+                    }
+                    _ => return None,
+                };
+            }
+            match at {
+                At::Static(d) => match self.m.statics.get(d.index()) {
+                    Some(Static::Bytes { bytes, .. }) => {
+                        return Some((self.term_of(off), bytes.len() as u64));
+                    }
+                    _ => return None,
+                },
+                At::Descriptor(_) | At::Storage(_) | At::StorageRegion { .. } => return None,
+                _ => {
+                    let sz = at_fixed_size(self.m, self.recipes, &at)?;
+                    let start = st.val.const_u64(off).map_or(self.term_of(off), Term::Const);
+                    return Some((start, sz));
+                }
+            }
+        }
+        match &self.ats[a.index()].at {
+            At::Static(d) => match self.m.statics.get(d.index()) {
+                Some(Static::Bytes { bytes, .. }) => Some((Term::Const(0), bytes.len() as u64)),
+                _ => None,
+            },
+            At::Descriptor(_) | At::Storage(_) | At::StorageRegion { .. } => None,
+            at => {
+                let sz = at_fixed_size(self.m, self.recipes, at)?;
+                Some((Term::Const(0), sz))
+            }
+        }
+    }
+}

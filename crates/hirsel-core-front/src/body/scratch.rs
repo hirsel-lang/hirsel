@@ -368,6 +368,7 @@ impl<'c, 'a, 'e> Cx<'c, 'a, 'e> {
             pending: None,
             out: CoreCheck::default(),
             capture_frame: None,
+            adapter_regions: Vec::new(),
             enclosing_frame: None,
             inherited_refusal: refused,
             has_callback_parameters: false,

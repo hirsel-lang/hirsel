@@ -59,11 +59,6 @@ impl FunctionEmitter<'_> {
                     match self.walk(address, step_index) {
                         At::Declared(t) => self.fixed(t).offsets[case][field as usize],
                         At::Node(_) | At::Env(_) | At::Words => u64::from(field) * 8,
-                        At::Locator => match field {
-                            0 => 0,
-                            1 => LOCATOR_AT,
-                            _ => unreachable!("locator field"),
-                        },
                         _ => unreachable!("producer declared projection"),
                     }
                 }

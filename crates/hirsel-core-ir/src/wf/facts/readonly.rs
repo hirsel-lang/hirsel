@@ -10,6 +10,7 @@
 //! seen here; each body is checked alone.
 
 use super::*;
+use crate::wf::{RefusalKind, refuse};
 
 /// A constant index names the same element on every visit to a loop. A variable
 /// index can change, so its prefix represents every element for a may-fact.
@@ -76,7 +77,7 @@ impl<'a> Analysis<'a> {
                         .get(&block.0)
                         .map(|&(_, cap)| cap != capacity),
                     // A map writes its groups only through its own carrier.
-                    CarrierKind::MapGroups { .. } => Some(true),
+                    CarrierKind::MapGroups { .. } | CarrierKind::LocatorWindow { .. } => Some(true),
                     // A view's capacity word is its length.
                     CarrierKind::Slice { from, .. }
                     | CarrierKind::Column { from, .. }
@@ -175,7 +176,7 @@ impl<'a> Analysis<'a> {
         bi: usize,
         st: &State,
         inst: &Inst,
-    ) -> Result<(), String> {
+    ) -> Result<(), Error> {
         if st.mem.static_carriers.is_empty() {
             return Ok(());
         }
@@ -257,9 +258,10 @@ impl<'a> Analysis<'a> {
                     may_reach(t, &place) && (strict || !self.within_capacity(st, s, range))
                 })
             });
-            need(!hit, || {
-                format!("b{bi}: a{}: writes read-only carrier storage", a.0)
-            })?;
+            refuse(!hit, RefusalKind::WriteThroughShared, || {
+                format!("a{}: writes read-only carrier storage", a.0)
+            })
+            .map_err(|r| Error::Own(r.in_block(bi)))?;
         }
         Ok(())
     }

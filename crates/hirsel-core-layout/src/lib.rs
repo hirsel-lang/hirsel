@@ -36,6 +36,7 @@ pub mod source_positions;
 pub mod stack;
 pub mod storage;
 mod target;
+pub mod writer;
 
 pub use continuation::{Frames, Point, frames, spare_words};
 pub use foreign::{foreign_cleanup, foreign_kind, next_foreign_handle};

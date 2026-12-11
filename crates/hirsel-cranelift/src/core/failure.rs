@@ -117,14 +117,7 @@ impl Function<'_, '_, '_> {
         self.calls
             .raise(self.object, &mut self.b, self.context, addr)
     }
-    pub fn record_unwrap(&mut self, address: Option<AddressId>) -> Result<()> {
-        let program = c::unwrap_program(
-            address,
-            self.body,
-            &self.input.types,
-            self.layouts,
-            hirsel_core_layout::PhysicalLayout::Native64,
-        );
+    pub(super) fn constant_bytes(&mut self, program: Vec<u8>) -> Result<(Value, Value)> {
         let len = self.b.ins().iconst(types::I64, program.len() as i64);
         let id = self
             .object
@@ -135,6 +128,17 @@ impl Function<'_, '_, '_> {
         self.object.define_data(id, &data).map_err(error)?;
         let global = self.object.declare_data_in_func(id, self.b.func);
         let program = self.b.ins().symbol_value(types::I64, global);
+        Ok((program, len))
+    }
+    pub fn record_unwrap(&mut self, address: Option<AddressId>) -> Result<()> {
+        let program = c::unwrap_program(
+            address,
+            self.body,
+            &self.input.types,
+            self.layouts,
+            hirsel_core_layout::PhysicalLayout::Native64,
+        );
+        let (program, len) = self.constant_bytes(program)?;
         let site = self.site()?;
         let value = match address {
             Some(address) => self.addr(address),
@@ -168,16 +172,7 @@ impl Function<'_, '_, '_> {
             self.layouts,
             hirsel_core_layout::PhysicalLayout::Native64,
         );
-        let len = self.b.ins().iconst(types::I64, program.len() as i64);
-        let id = self
-            .object
-            .declare_anonymous_data(false, false)
-            .map_err(error)?;
-        let mut data = DataDescription::new();
-        data.define(program.into_boxed_slice());
-        self.object.define_data(id, &data).map_err(error)?;
-        let global = self.object.declare_data_in_func(id, self.b.func);
-        let program = self.b.ins().symbol_value(types::I64, global);
+        let (program, len) = self.constant_bytes(program)?;
         let site = self.site()?;
         let text = self.addr(text);
         let (left, right) = (self.addr(left), self.addr(right));

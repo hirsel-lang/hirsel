@@ -58,6 +58,9 @@ pub(super) fn field_wf(
                     "ptr field is allowed only inside scoped rows".into(),
                 ));
             }
+            if matches!(pt, Pointee::Writer(_)) {
+                return Err(Error::Invalid("a writer cannot be stored in a row".into()));
+            }
             if pt.is_static() {
                 return Err(Error::Invalid(
                     "static pointee is not allowed in a row field".into(),
@@ -78,6 +81,7 @@ pub(super) fn field_wf(
         F::Array(e, _)
         | F::View(e)
         | F::Mut(e)
+        | F::SealedBuilder(e)
         | F::Locator(e)
         | F::FixedSpan(e)
         | F::SeqSpan(e)

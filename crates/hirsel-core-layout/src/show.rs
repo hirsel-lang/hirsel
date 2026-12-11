@@ -81,8 +81,7 @@ pub enum Node {
     Scalar(Scalar),
     /// A `String` carrier: data pointer, then length.
     Str,
-    /// A `Text` locator: its blob pointer, then its offset in the blob, where a
-    /// length of the blob's width `W` (the blob's second word) precedes the bytes.
+    /// A `Text` locator. Its window contains a W-byte length followed by UTF-8.
     Located,
     /// A `List[T]` carrier: data pointer, then length; elements `stride` apart.
     List {
@@ -130,6 +129,34 @@ pub trait Memory {
     fn read(&self, at: u64, out: &mut [u8]);
 }
 
+/// Decode a Text inside its locator's read window. Check both the header and
+/// the payload before reading the corresponding bytes.
+pub fn located_text(memory: &impl Memory, descriptor: u64) -> Option<String> {
+    let word = |offset| {
+        let mut bytes = [0; 8];
+        memory.read(descriptor.checked_add(offset)?, &mut bytes);
+        Some(u64::from_le_bytes(bytes))
+    };
+    let base = word(0)?;
+    let len = word(8)?;
+    let at = word(16)?;
+    let width = word(24)?;
+    if !matches!(width, 2 | 4 | 8) || width > len.checked_sub(at)? {
+        return None;
+    }
+    base.checked_add(len)?;
+    let mut count = [0; 8];
+    memory.read(base + at, &mut count[..width as usize]);
+    let size = u64::from_le_bytes(count);
+    let payload = at + width;
+    if size > len - payload {
+        return None;
+    }
+    let mut bytes = vec![0; usize::try_from(size).ok()?];
+    memory.read(base + payload, &mut bytes);
+    String::from_utf8(bytes).ok()
+}
+
 enum Step<'a> {
     Value(u32, u64),
     Lit(&'a str),
@@ -166,15 +193,11 @@ impl Show {
                     quote(&String::from_utf8_lossy(&bytes), '"', &mut out);
                 }
                 Node::Located => {
-                    let blob = word(at);
-                    let start = blob + word(at + 24);
-                    let width = word(blob + 8) as usize;
-                    let mut len = [0; 8];
-                    memory.read(start, &mut len[..width]);
-                    let len = u64::from_le_bytes(len);
-                    let mut bytes = vec![0; len as usize];
-                    memory.read(start + width as u64, &mut bytes);
-                    quote(&String::from_utf8_lossy(&bytes), '"', &mut out);
+                    if let Some(text) = located_text(memory, at) {
+                        quote(&text, '"', &mut out);
+                    } else {
+                        out.push_str("<invalid Text>");
+                    }
                 }
                 Node::List { element, stride } => {
                     let (data, len) = (word(at), word(at + 8));

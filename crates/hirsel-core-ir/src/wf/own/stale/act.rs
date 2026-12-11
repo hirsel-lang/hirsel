@@ -201,7 +201,7 @@ impl Own<'_> {
                 || "leaves a view of a block given up in a place the caller keeps".into(),
             )?;
             refuse(permits, Kind::BorrowEscape, || {
-                "leaves a region hold in a caller's place without its region anchor".into()
+                "leaves a borrow in a caller's place without a permitted origin".into()
             })?;
         }
         Ok(())

@@ -38,6 +38,7 @@ pub(super) fn field_ty(f: &FieldTy) -> String {
         FieldTy::SeqSpan(e) => format!("seqspan {}", field_ty(e)),
         FieldTy::IndexedSpan(e) => format!("indexed {}", field_ty(e)),
         FieldTy::Link(t) => format!("link t{}", t.0),
+        FieldTy::SealedBuilder(t) => format!("sealed_builder {}", field_ty(t)),
         FieldTy::Locator(t) => format!("locator {}", field_ty(t)),
     }
 }
@@ -62,12 +63,14 @@ impl Line<'_> {
                 self.next()?;
                 FieldTy::FrozenBytes
             }
-            "seq" | "columns" | "fixed" | "seqspan" | "indexed" | "view" | "mut" | "locator" => {
+            "seq" | "columns" | "fixed" | "seqspan" | "indexed" | "view" | "mut" | "locator"
+            | "sealed_builder" => {
                 let w = self.next()?;
                 let e = boxed(self)?;
                 match w {
                     "view" => FieldTy::View(e),
                     "mut" => FieldTy::Mut(e),
+                    "sealed_builder" => FieldTy::SealedBuilder(e),
                     "locator" => FieldTy::Locator(e),
                     "seq" => FieldTy::Seq(e),
                     "columns" => FieldTy::Columns(e),
@@ -139,6 +142,44 @@ impl Line<'_> {
                     }
                 }
             }
+        })
+    }
+}
+
+impl Line<'_> {
+    pub(super) fn pointee(&mut self) -> R<Pointee> {
+        Ok(match self.next()? {
+            "place" => Pointee::Place(self.place()?),
+            "node" => Pointee::Node(self.field_ty()?),
+            "env" => Pointee::Env(TypeId(self.id('t')?)),
+            "storage" => Pointee::Storage(self.field_ty()?),
+            "writer" => Pointee::Writer(self.field_ty()?),
+            "static" => Pointee::Static(StaticId(self.id('d')?)),
+            "fn" => Pointee::Function(SigId(self.id('g')?)),
+            "descriptor" => Pointee::Descriptor(SigId(self.id('g')?)),
+            "pack" => Pointee::Pack(SigId(self.id('g')?)),
+            "packslot" => Pointee::PackSlot(SigId(self.id('g')?)),
+            "pack_entry" => Pointee::PackEntry(SigId(self.id('g')?)),
+            "token" => {
+                let w = self.next()?;
+                let kind = match w {
+                    "region" => TokenKind::Region,
+                    "region_entry" => TokenKind::RegionEntry,
+                    "writer" => TokenKind::Writer,
+                    "dest" => TokenKind::Dest,
+                    "context" => TokenKind::Context,
+                    "no_storage" => TokenKind::NoStorage,
+                    "env" => TokenKind::Env,
+                    _ => TokenKind::Handle(
+                        HANDLE_NAMES
+                            .iter()
+                            .find_map(|&(name, kind)| (w == name).then_some(kind))
+                            .ok_or_else(|| format!("unknown token kind `{w}`"))?,
+                    ),
+                };
+                Pointee::Token(kind)
+            }
+            other => return Err(format!("unknown pointee `{other}`")),
         })
     }
 }

@@ -145,6 +145,12 @@ pub(super) fn stated(m: &Module, p: PlaceTy) -> At {
 
 pub(super) fn field_at(m: &Module, f: &FieldTy) -> At {
     match f.projection_type(&m.types) {
+        FieldTy::View(inner)
+            if matches!(&**inner, FieldTy::Inline(t)
+            if matches!(m.types[t.index()].repr, Repr::Compact(_))) =>
+        {
+            At::Field(FieldTy::Locator(inner.clone()))
+        }
         FieldTy::Inline(t) | FieldTy::RegionRef(t) => held(m, TypeId(t.0)),
         FieldTy::Box(t) => At::Pointer(FieldTy::Box(*t)),
         FieldTy::Rc(t) => At::Counted(FieldTy::Rc(*t)),
@@ -155,6 +161,21 @@ pub(super) fn field_at(m: &Module, f: &FieldTy) -> At {
         FieldTy::Vector(v) => At::Value(Ty::Vector(*v)),
         FieldTy::Ptr(pt) | FieldTy::BorrowMut(pt) => At::Value(Ty::Ptr(*pt)),
         other => At::Field(other.clone()),
+    }
+}
+
+impl At {
+    pub(super) fn is_locator(&self) -> bool {
+        matches!(
+            self,
+            Self::Field(
+                FieldTy::Locator(_)
+                    | FieldTy::Text
+                    | FieldTy::FixedSpan(_)
+                    | FieldTy::SeqSpan(_)
+                    | FieldTy::IndexedSpan(_)
+            )
+        )
     }
 }
 
@@ -195,6 +216,7 @@ fn pointee_walk(m: &Module, pt: PtId, i: usize) -> Result<(At, bool), String> {
         },
         Pointee::Descriptor(g) => Ok((At::Descriptor(*g), true)),
         Pointee::Pack(g) => Ok((At::Pack(*g), true)),
+        Pointee::Writer(_) => Err(format!("a{i}: a writer frame has no projectable storage")),
         Pointee::Storage(_) => Err(format!(
             "a{i}: a storage pointer is walked from its carrier"
         )),
@@ -664,20 +686,9 @@ pub(super) fn address(
                     1 => At::Declared(t),
                     _ => return Err(format!("a{i}: environment block payload is field 1")),
                 },
-                At::Field(
-                    FieldTy::Locator(_)
-                    | FieldTy::Text
-                    | FieldTy::FixedSpan(_)
-                    | FieldTy::SeqSpan(_)
-                    | FieldTy::IndexedSpan(_),
-                ) => match f {
-                    0 => {
-                        view = true;
-                        At::Field(FieldTy::Seq(Box::new(FieldTy::Scalar(Scalar::U8))))
-                    }
-                    1 => At::Value(Ty::Scalar(Scalar::U64)),
-                    _ => return Err(format!("a{i}: locator has only fields 0 and 1")),
-                },
+                at if at.is_locator() => {
+                    return Err(format!("a{i}: a locator has no projectable fields"));
+                }
                 At::Field(FieldTy::FrozenBytes) => match f {
                     0 => {
                         let pt = byte_storage_pt(m).ok_or_else(|| {
@@ -770,6 +781,17 @@ pub(super) fn read(c: &mut Ctx, result: ValueId, address: AddressId, mode: ReadM
                     result.0, g.0
                 )
             })
+        }
+        ReadMode::LocatorAt | ReadMode::LocatorWidth => {
+            c.place(address)?;
+            let at = unwrap(c.m, c.ats[address.index()].at.clone());
+            need(at.is_locator(), || {
+                format!(
+                    "a{}: locator metadata requires a compact locator",
+                    address.0
+                )
+            })?;
+            c.is(result, Ty::Scalar(Scalar::U64))
         }
         ReadMode::PackEntry => {
             let walked = c

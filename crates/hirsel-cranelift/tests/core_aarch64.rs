@@ -33,6 +33,7 @@ fn ownership_stable_counted_and_failure() {
         include_str!("../../hirsel-core-ir/samples/counted.core"),
         include_str!("../../hirsel-core-ir/samples/failure.core"),
         include_str!("../../hirsel-core-ir/samples/variants.core"),
+        include_str!("../../hirsel-core-ir/samples/region-text.core"),
         include_str!("../../hirsel-core-ir/samples/stable-keys.core"),
         include_str!("../../hirsel-core-ir/samples/sequences.core"),
         include_str!("../../hirsel-core-ir/samples/strings.core"),

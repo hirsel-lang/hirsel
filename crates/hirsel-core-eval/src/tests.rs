@@ -104,6 +104,14 @@ const SAMPLES: &[(&str, &str)] = &[
         include_str!("../../hirsel-core-ir/samples/providers.core"),
     ),
     (
+        "clone-locator",
+        include_str!("../../hirsel-core-ir/samples/clone-locator.core"),
+    ),
+    (
+        "region-text",
+        include_str!("../../hirsel-core-ir/samples/region-text.core"),
+    ),
+    (
         "stable-keys",
         include_str!("../../hirsel-core-ir/samples/stable-keys.core"),
     ),

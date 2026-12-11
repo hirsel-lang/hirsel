@@ -79,6 +79,15 @@ pub(super) fn origins(
                     let KeptFrom::Place(j) = kept.from else {
                         continue;
                     };
+                    if matches!(
+                        sig.params.get(j as usize),
+                        Some(Param::Address {
+                            loan: Loan::Take,
+                            ..
+                        })
+                    ) {
+                        continue;
+                    }
                     let from = anywhere(param(j));
                     scratch.allocation::<Pl>(from.len())?;
                     let into = match kept.into {

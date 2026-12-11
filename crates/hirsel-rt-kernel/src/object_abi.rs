@@ -38,6 +38,76 @@ pub unsafe extern "C" fn hirsel_core_region_alloc(
     }
 }
 
+mod locator;
+pub use locator::{
+    hirsel_core_clone_locator, hirsel_core_finish_builder, hirsel_core_freeze_span,
+    hirsel_core_locator_element, hirsel_core_locator_field, hirsel_core_locator_step,
+    hirsel_core_seal_builder, hirsel_core_seq_index_element, hirsel_core_sequence_offsets,
+};
+mod writers;
+pub use writers::{
+    hirsel_core_build_stream, hirsel_core_writer_append, hirsel_core_writer_case,
+    hirsel_core_writer_close_sequence, hirsel_core_writer_close_text, hirsel_core_writer_completed,
+    hirsel_core_writer_emit_leaf, hirsel_core_writer_emit_plain, hirsel_core_writer_field,
+    hirsel_core_writer_field_scalar, hirsel_core_writer_field_value,
+    hirsel_core_writer_finish_record, hirsel_core_writer_last, hirsel_core_writer_plain,
+    hirsel_core_writer_push, hirsel_core_writer_scalar,
+};
+
+/// Copy a byte sequence into a standalone Text in its destination region.
+/// # Safety
+/// The checked call supplies a live context and region slot, a readable sequence
+/// descriptor, and a disjoint, aligned destination for the four locator words.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hirsel_core_text_copy_in(
+    context: *mut Context,
+    dest: *mut [u64; 4],
+    slot: *mut *mut crate::region::Region,
+    source: *const u64,
+    site: u64,
+) -> u8 {
+    // SAFETY: The sequence descriptor contains a data word and initialized length.
+    let len = unsafe { source.add(1).read() };
+    let extent = hirsel_core_layout::charge::region_text(len);
+    let ctx = unsafe { &mut *context };
+    let (size, charge) = extent.unwrap_or((u64::MAX, u64::MAX));
+    // SAFETY: native region tokens point to the owning activation's lazy slot.
+    let allocation = unsafe {
+        crate::abi::hirsel_core_region_slot_alloc(
+            ctx,
+            slot,
+            size as usize,
+            8,
+            charge,
+            extent.is_none(),
+        )
+    };
+    let block = allocation.pointer;
+    if block.is_null() {
+        unsafe { causes::record_capacity(ctx, allocation.capacity, site) };
+        return 1;
+    }
+    if len != 0 {
+        // SAFETY: A nonempty checked sequence has len readable bytes. Its
+        // backing storage cannot overlap this newly admitted block.
+        let data = unsafe { source.read() } as *const u8;
+        let bytes = unsafe { std::slice::from_raw_parts(data, len as usize) };
+        if std::str::from_utf8(bytes).is_err() {
+            unsafe { causes::record(ctx, Cause::new(crate::cause::BOUNDS, site)) };
+            return 1;
+        }
+        unsafe { ptr::copy_nonoverlapping(data, block.add(24), bytes.len()) };
+    }
+    let used = len + 8;
+    // SAFETY: The region admitted 24+len bytes at alignment 8. Publish the
+    // locator only after both length words and the payload are initialized.
+    unsafe {
+        block.cast::<[u64; 3]>().write([used, 8, len]);
+        dest.write([block.add(16) as u64, used, 0, 8]);
+    }
+    0
+}
+
 /// Lower a live region allocation's charge, without moving published bytes.
 /// # Safety
 /// The sole destination writer owns a live allocation and proves its unused tail;

@@ -958,16 +958,6 @@ pub(super) fn field_step_at(m: &Module, at: At, f: u32) -> Option<At> {
         At::Field(ft @ (FieldTy::Seq(_) | FieldTy::Columns(_) | FieldTy::Map(..))) if f == 0 => {
             At::Field(ft)
         }
-        At::Field(
-            FieldTy::Locator(_)
-            | FieldTy::Text
-            | FieldTy::FixedSpan(_)
-            | FieldTy::SeqSpan(_)
-            | FieldTy::IndexedSpan(_),
-        ) => match f {
-            0 => At::Field(FieldTy::Seq(Box::new(FieldTy::Scalar(Scalar::U8)))),
-            _ => At::Value(Ty::Scalar(Scalar::U64)),
-        },
         At::Field(FieldTy::FrozenBytes) => match f {
             0 => At::Value(Ty::Ptr(places::byte_storage_pt(m)?)),
             _ => At::Value(Ty::Scalar(Scalar::U64)),

@@ -133,15 +133,19 @@ static void abort_string(struct AbortOutput *out, struct AbortMemory mem,
     ABORT_LITERAL(out, "\"");
 }
 
-/* The bytes a `Text` locator at `addr` names: its blob's W-wide length
- * at the locator's offset, then the bytes. */
-static uint64_t abort_located(struct AbortMemory mem, const unsigned char *program,
-                              uint64_t addr, uint64_t *n) {
-    uint64_t blob = abort_load(mem, addr, program[4]);
-    uint64_t start = blob + abort_load(mem, addr + 8, 8);
-    unsigned width = (unsigned)abort_load(mem, blob + 8, 8);
-    *n = abort_load(mem, start, width);
-    return start + width;
+/* Read the Text header only if it fits, then validate the whole payload. */
+static unsigned abort_located(struct AbortMemory mem, const unsigned char *program,
+                              uint64_t addr, uint64_t *data, uint64_t *n) {
+    uint64_t base = abort_load(mem, addr, program[4]);
+    uint64_t len = abort_load(mem, addr + 8, 8);
+    uint64_t at = abort_load(mem, addr + 16, 8);
+    uint64_t width = abort_load(mem, addr + 24, 8);
+    if ((width != 2 && width != 4 && width != 8) || len > UINT64_MAX - base ||
+        at > len || width > len - at) return 0;
+    *n = abort_load(mem, base + at, (unsigned)width);
+    if (*n > len - at - width) return 0;
+    *data = base + at + width;
+    return 1;
 }
 
 /* A cut output ends in `...` within its limit, on a character boundary. */
@@ -255,9 +259,9 @@ static void abort_value(struct AbortOutput *out, struct AbortMemory mem,
                         abort_load(mem, addr, program[4]), depth + 1);
             break;
         case 8: {
-            uint64_t n;
-            uint64_t data = abort_located(mem, program, addr, &n);
-            abort_string(out, mem, data, n);
+            uint64_t data, n;
+            if (abort_located(mem, program, addr, &data, &n)) abort_string(out, mem, data, n);
+            else ABORT_LITERAL(out, "<invalid Text>");
             break;
         }
         case 6:
@@ -493,9 +497,9 @@ static unsigned assert_walk(struct AbortMemory mem, const unsigned char *program
             return 1;
         }
         case 8: {
-            uint64_t an, bn;
-            uint64_t ad = abort_located(mem, program, a, &an);
-            uint64_t bd = abort_located(mem, program, b, &bn);
+            uint64_t ad, an, bd, bn;
+            if (!abort_located(mem, program, a, &ad, &an) ||
+                !abort_located(mem, program, b, &bd, &bn)) break;
             return assert_bytes(mem, found, ad, bd, an, bn, 1);
         }
         case 5:

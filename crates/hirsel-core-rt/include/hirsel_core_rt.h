@@ -198,6 +198,32 @@ HirselCoreAllocation hirsel_core_region_slot_alloc(const HirselCoreContext *,
     HirselCoreRegion **slot, size_t bytes, size_t alignment, uint64_t charge, bool charge_overflow);
 void hirsel_core_region_lower_charge(HirselCoreRegion *, size_t entry,
     uint64_t previous_charge, uint64_t retained_charge);
+uint8_t hirsel_core_writer_plain(HirselCoreContext *, uint64_t *, const uint64_t *, uint64_t, uint64_t, uint64_t, uint64_t);
+uint8_t hirsel_core_writer_push(HirselCoreContext *, const uint64_t *, const uint64_t *, uint8_t *, uint64_t);
+uint8_t hirsel_core_writer_scalar(HirselCoreContext *, const uint64_t *, uint32_t, uint8_t *, uint64_t);
+uint8_t hirsel_core_writer_append(HirselCoreContext *, uint64_t *, void *, const uint64_t *, uint8_t *, uint64_t, uint64_t);
+uint8_t hirsel_core_writer_close_sequence(HirselCoreContext *, uint64_t *, uint8_t *, uint64_t *, uint64_t *, const uint8_t *, uint64_t, uint64_t);
+uint8_t hirsel_core_writer_emit_leaf(HirselCoreContext *, uint64_t *, const uint8_t *, uint8_t *, uint64_t *, uint64_t *, uint64_t, uint64_t);
+uint8_t hirsel_core_writer_close_text(HirselCoreContext *, uint64_t *, uint8_t *, uint64_t *, uint64_t *, uint64_t);
+uint8_t hirsel_core_writer_completed(HirselCoreContext *, uint64_t *, const uint64_t *, uint64_t, const uint8_t *, uint64_t, uint64_t);
+uint8_t hirsel_core_writer_last(HirselCoreContext *, uint64_t *, const uint64_t *, uint64_t);
+uint8_t hirsel_core_locator_element(HirselCoreContext *, uint64_t *, const uint64_t *, uint64_t, const uint8_t *, uint64_t, uint64_t);
+uint8_t hirsel_core_locator_field(HirselCoreContext *, uint64_t *, const uint64_t *, const uint8_t *, uint64_t, uint64_t);
+uint8_t hirsel_core_sequence_offsets(HirselCoreContext *, uint64_t *, HirselCoreRegion **, const uint64_t *, const uint8_t *, uint64_t, uint64_t);
+uint8_t hirsel_core_build_stream(HirselCoreContext *, uint8_t *, HirselCoreRegion **, uint64_t, const uint64_t *, uint64_t, uint64_t, uint64_t, uint64_t);
+void hirsel_core_finish_builder(uint64_t *, const uint64_t *, HirselCoreRegion **, uint64_t);
+uint8_t hirsel_core_clone_locator(HirselCoreContext *, uint64_t *, HirselCoreRegion **, const uint64_t *, const uint8_t *, uint64_t, uint64_t);
+uint8_t hirsel_core_text_copy_in(HirselCoreContext *, uint64_t *, HirselCoreRegion **, const uint64_t *, uint64_t);
+uint8_t hirsel_core_seal_builder(HirselCoreContext *, uint64_t *, uint64_t *, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+uint8_t hirsel_core_freeze_span(HirselCoreContext *, uint64_t *, uint64_t *, uint64_t);
+uint8_t hirsel_core_locator_step(HirselCoreContext *, uint64_t *, const uint64_t *, uint64_t *, const uint8_t *, uint64_t, uint64_t);
+uint8_t hirsel_core_seq_index_element(HirselCoreContext *, uint64_t *, const uint64_t *, uint64_t, const uint8_t *, uint64_t, uint64_t);
+uint8_t hirsel_core_writer_emit_plain(HirselCoreContext *, uint64_t *, const uint8_t *, uint8_t *, uint64_t *, uint64_t *, const uint8_t *, uint64_t, uint64_t);
+uint8_t hirsel_core_writer_case(HirselCoreContext *, uint64_t *, uint8_t *, uint64_t, uint64_t);
+uint8_t hirsel_core_writer_field(HirselCoreContext *, uint64_t *, uint8_t *, const uint64_t *, uint8_t *, uint64_t, uint64_t, uint64_t, uint64_t);
+uint8_t hirsel_core_writer_field_scalar(HirselCoreContext *, uint64_t *, const uint8_t *, uint8_t *, uint64_t, uint64_t, uint64_t, uint64_t);
+uint8_t hirsel_core_writer_field_value(HirselCoreContext *, uint64_t *, const uint8_t *, uint8_t *, uint64_t, uint64_t, const uint8_t *, uint64_t, uint64_t);
+uint8_t hirsel_core_writer_finish_record(HirselCoreContext *, uint64_t *, uint8_t *, uint64_t *, uint64_t *, uint64_t, uint64_t);
 void hirsel_core_region_close(HirselCoreRegion *);
 typedef struct HirselCoreWorklist HirselCoreWorklist;
 /* Resumable glue: cursor starts at 0. Advance it, enqueue at most one child,

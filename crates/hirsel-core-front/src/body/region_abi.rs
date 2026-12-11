@@ -26,13 +26,20 @@ pub(crate) fn fields(t: &impl TyRead, ty: TyId, root: TyId) -> Vec<Vec<u32>> {
 
 pub(crate) fn bind_inputs(
     t: &impl TyRead,
-    params: &[(TyId, u32)],
+    params: &[(TyId, u32, bool)],
     root: TyId,
     witness: u32,
     anchors: &mut Vec<Kept>,
 ) {
-    for &(ty, k) in params {
+    for &(ty, k, mutable_place) in params {
         for fields in fields(t, ty, root) {
+            if mutable_place {
+                anchors.push(Kept {
+                    into: Held::Param(k),
+                    from: hirsel_core_ir::KeptFrom::Region(witness),
+                    fields: fields.clone(),
+                });
+            }
             anchors.push(Kept {
                 into: Held::Input(k),
                 from: hirsel_core_ir::KeptFrom::Region(witness),
@@ -42,14 +49,13 @@ pub(crate) fn bind_inputs(
     }
 }
 
-/// Region arguments embedded in region-buffer types (`Writer`, `Builder`,
-/// `SpanBuilder`) have a physical witness when a callable receives them across
+/// Region buffers and compact locators carry a physical region witness across
 /// an activation boundary. Ordinary borrow lifetimes (such as `CutInput[in a]`)
 /// carry no region buffer and take no runtime region token.
 pub(crate) fn external_inputs(
     decls: &Rows<TypeDecl>,
     t: &impl TyRead,
-    params: impl Iterator<Item = TyId>,
+    params: impl Iterator<Item = (Mode, TyId)>,
 ) -> Vec<TyId> {
     fn resolve(t: &impl TyRead, ty: TyId, env: &[TyId]) -> TyId {
         match *t.kind(ty) {
@@ -86,6 +92,7 @@ pub(crate) fn external_inputs(
     fn visit(
         decls: &Rows<TypeDecl>,
         t: &impl TyRead,
+        mode: Mode,
         ty: TyId,
         env: &[TyId],
         seen: &mut Vec<DeclId>,
@@ -108,7 +115,7 @@ pub(crate) fn external_inputs(
                     return;
                 }
                 for &arg in args {
-                    visit(decls, t, arg, env, seen, roots);
+                    visit(decls, t, mode, arg, env, seen, roots);
                 }
                 if seen.contains(d) {
                     return;
@@ -118,37 +125,63 @@ pub(crate) fn external_inputs(
                 match &decl.body {
                     DeclBody::Record(fields) => {
                         for f in fields {
-                            visit(decls, t, f.ty, &child_env, seen, roots);
+                            visit(decls, t, mode, f.ty, &child_env, seen, roots);
                         }
                     }
                     DeclBody::Variant(cases) => {
                         for c in cases {
                             for f in &c.fields {
-                                visit(decls, t, f.ty, &child_env, seen, roots);
+                                visit(decls, t, mode, f.ty, &child_env, seen, roots);
                             }
                         }
                     }
                     DeclBody::Alias(target) => {
-                        visit(decls, t, *target, &child_env, seen, roots);
+                        visit(decls, t, mode, *target, &child_env, seen, roots);
                     }
                 }
                 seen.pop();
             }
             TyKind::Tuple(items) => {
                 for &ty in items {
-                    visit(decls, t, ty, env, seen, roots);
+                    visit(decls, t, mode, ty, env, seen, roots);
                 }
             }
-            TyKind::View(inner) | TyKind::Anchored(inner, _) | TyKind::Array(inner, _) => {
-                visit(decls, t, *inner, env, seen, roots)
+            TyKind::Anchored(inner, root) => {
+                if mode != Mode::View {
+                    let mut value = resolve(t, *inner, env);
+                    while let TyKind::View(inner) = t.kind(value) {
+                        value = resolve(t, *inner, env);
+                    }
+                    if let TyKind::Adt(d, _) = t.kind(value) {
+                        let decl = &decls[d.index()];
+                        if decl.compact.is_some()
+                            || matches!(
+                                decl.role,
+                                Some(
+                                    Role::Text
+                                        | Role::FixedSpan
+                                        | Role::SeqSpan
+                                        | Role::IndexedSpan
+                                        | Role::SeqIndex
+                                )
+                            )
+                        {
+                            collect_buffer_roots(t, *root, env, roots);
+                        }
+                    }
+                }
+                visit(decls, t, mode, *inner, env, seen, roots);
+            }
+            TyKind::View(inner) | TyKind::Array(inner, _) => {
+                visit(decls, t, mode, *inner, env, seen, roots)
             }
             _ => {}
         }
     }
     let mut roots = vec![];
     let mut seen = vec![];
-    for ty in params {
-        visit(decls, t, ty, &[], &mut seen, &mut roots);
+    for (mode, ty) in params {
+        visit(decls, t, mode, ty, &[], &mut seen, &mut roots);
     }
     roots
 }
@@ -157,7 +190,7 @@ pub(super) fn generic_regions(decls: &Rows<TypeDecl>, t: &impl TyRead, fd: &FnDe
     if !fd.generics.iter().any(|g| g.region) {
         return vec![];
     }
-    let mut roots = external_inputs(decls, t, fd.params.iter().map(|p| p.ty));
+    let mut roots = external_inputs(decls, t, fd.params.iter().map(|p| (p.mode, p.ty)));
     roots.retain(|r| matches!(t.kind(*r), TyKind::Region(Root::Generic(_))));
     roots
 }
@@ -182,8 +215,15 @@ impl Cx<'_, '_, '_> {
     }
 
     pub(super) fn lexical_region(&mut self, root: TyId, n: NodeId) -> Option<ValueId> {
+        if let Some(&(_, token)) = self.adapter_regions.iter().find(|&&(r, _)| r == root) {
+            return Some(token);
+        }
         let hidden = if self.capture_frame.is_some() {
-            external_inputs(&self.p.decls, &self.t, self.fd.params.iter().map(|p| p.ty))
+            external_inputs(
+                &self.p.decls,
+                &self.t,
+                self.fd.params.iter().map(|p| (p.mode, p.ty)),
+            )
         } else {
             generic_regions(&self.p.decls, &self.t, &self.fd)
         };
@@ -232,7 +272,7 @@ impl Cx<'_, '_, '_> {
             out.extend(explicit.iter().copied().map(Arg::Value));
             return Some(());
         }
-        for root in external_inputs(&self.p.decls, &self.t, params.iter().map(|p| p.1)) {
+        for root in external_inputs(&self.p.decls, &self.t, params.iter().copied()) {
             let Some(token) = self.lexical_region(root, n) else {
                 self.gap(n, "a callable region argument has no runtime witness");
                 return None;
@@ -240,5 +280,75 @@ impl Cx<'_, '_, '_> {
             out.push(Arg::Value(token));
         }
         Some(())
+    }
+}
+
+impl Cx<'_, '_, '_> {
+    /// MEM-6: whether `from` differs from `to` only in region roots, in an anchored
+    /// type's root, a type's region arguments, or inside `Option` and tuples; then
+    /// whether each of `from`'s roots there outlives `to`'s. `None` when the types
+    /// differ otherwise, or a differing root is not a region.
+    pub(super) fn region_fit(&self, from: TyId, to: TyId) -> Option<bool> {
+        if from == to {
+            return Some(true);
+        }
+        match (self.t.kind(from), self.t.kind(to)) {
+            (TyKind::Region(a), TyKind::Region(b)) => {
+                let (a, b) = (*a, *b);
+                Some(
+                    self.region_root(a)?
+                        && self.region_root(b)?
+                        && self.outlives_root(a, b, from, to),
+                )
+            }
+            (TyKind::Anchored(x, a), TyKind::Anchored(y, b)) => {
+                let (x, a, y, b) = (*x, *a, *y, *b);
+                Some(self.region_fit(x, y)? & self.region_fit(a, b)?)
+            }
+            (TyKind::Tuple(xs), TyKind::Tuple(ys)) if xs.len() == ys.len() => {
+                let mut ok = true;
+                for (&x, &y) in xs.iter().zip(ys) {
+                    ok &= self.region_fit(x, y)?;
+                }
+                Some(ok)
+            }
+            (TyKind::Adt(d, xs), TyKind::Adt(e, ys)) if d == e && xs.len() == ys.len() => {
+                let option = is_core_prelude(&self.p.decls[d.index()].path, &["Option"]);
+                let mut ok = true;
+                for (&x, &y) in xs.iter().zip(ys) {
+                    if x == y {
+                        continue;
+                    }
+                    let region = matches!(self.t.kind(x), TyKind::Region(_))
+                        && matches!(self.t.kind(y), TyKind::Region(_));
+                    if !(option || region) {
+                        return None;
+                    }
+                    ok &= self.region_fit(x, y)?;
+                }
+                Some(ok)
+            }
+            _ => None,
+        }
+    }
+    /// Whether `root` names a region: a region generic, a `Region` parameter or a
+    /// local bound to a `Region` (MEM-6). Other roots anchor to places (OWN-20).
+    pub(super) fn region_root(&self, root: Root) -> Option<bool> {
+        let region = match root {
+            Root::Generic(i) => self.fd.generics.get(i as usize).is_some_and(|g| g.region),
+            Root::Parameter(i) => self
+                .fd
+                .params
+                .get(i as usize)
+                .is_some_and(|p| self.region_handle(p.ty)),
+            Root::Local(slot) => self
+                .vars
+                .get(slot as usize)
+                .copied()
+                .flatten()
+                .is_some_and(|v| self.region_handle(v.ty)),
+            Root::Enclosing | Root::CallableParameter { .. } => false,
+        };
+        region.then_some(true)
     }
 }

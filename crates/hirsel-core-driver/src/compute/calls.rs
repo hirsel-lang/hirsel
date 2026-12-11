@@ -369,12 +369,47 @@ impl Calls {
                     }
                     Inst::Call { call: id } => {
                         let call = &body.calls[id.index()];
-                        let sig = &module.signatures[call.signature.index()];
+                        let operands = call.args.get(&body.pools.args).unwrap();
+                        let root_build = matches!(
+                            call.callee,
+                            Callee::Runtime(hirsel_core_ir::RtOp::BuildStream { .. })
+                        );
+                        let append = root_build
+                            || matches!(
+                                call.callee,
+                                Callee::Runtime(
+                                    hirsel_core_ir::RtOp::WriterAppend { .. }
+                                        | hirsel_core_ir::RtOp::WriterField { .. }
+                                )
+                            );
+                        let (callee, sig_id, input_args) = if append {
+                            let Some(hirsel_core_ir::Arg::Address(closure)) =
+                                operands.get(if root_build { 3 } else { 2 })
+                            else {
+                                return Err("writer append has no scoped closure".into());
+                            };
+                            // The destination and child frame are private. Only the
+                            // environment and the region come from the caller.
+                            let sig = call
+                                .indirect_signature(module)
+                                .ok_or("writer callback signature")?;
+                            (Callee::Closure(*closure), sig, &operands[..0])
+                        } else {
+                            (call.callee, call.signature, operands)
+                        };
+                        let sig = &module.signatures[sig_id.index()];
                         let mut args = Vec::new();
                         let mut outputs = Vec::new();
-                        let is_closure = matches!(call.callee, Callee::Closure(_));
+                        let is_closure = matches!(callee, Callee::Closure(_));
+                        if append {
+                            let region = origins
+                                .address_origin(operands[1])
+                                .map(map_origin)
+                                .unwrap_or(Origin::Unknown);
+                            args.push((Input::Value(3), region));
+                        }
                         let env_idx = usize::from(sig.dest.is_some());
-                        let target = match call.callee {
+                        let target = match callee {
                             Callee::Direct(f) => Target::Direct(module.code_identity(f)),
                             Callee::Indirect(v) => {
                                 let path = &module.instances[fun.instance.index()].definition;
@@ -448,8 +483,7 @@ impl Calls {
                             }
                             Callee::PackExport(_) | Callee::Runtime(_) => continue,
                         };
-                        for (n, &arg) in call.args.get(&body.pools.args).unwrap().iter().enumerate()
-                        {
+                        for (n, &arg) in input_args.iter().enumerate() {
                             let param_n = if is_closure && n >= env_idx { n + 1 } else { n };
                             match parameter(sig, param_n) {
                                 Some(Param::Own(_) | Param::Borrow { .. }) => {
@@ -504,7 +538,7 @@ impl Calls {
                                 self.edge(value(res), Origin::CallResult(own, id, output));
                             }
                         }
-                        if let Some(t) = sig.dest {
+                        if let Some(t) = sig.dest.filter(|_| !append) {
                             outputs.extend(words(t).into_iter().map(Output::Word));
                         }
                         self.calls.entry(own).or_default().push(Call {

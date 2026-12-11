@@ -60,6 +60,9 @@ const CORPUS: &[fn()] = &[
     provenance::indexed_record_sibling_carriers_do_not_share_length_facts,
     provenance::loop_rebound_row_index_forgets_element_must_facts,
     provenance::a_map_writes_its_groups_only_through_its_own_carrier,
+    provenance::writer_region_control_state_has_no_address,
+    provenance::writer_region_forwarding_preserves_the_loan_and_type,
+    writer_region::a_published_text_window_only_lends_read_access_to_its_bytes,
     own_modes::a_plain_copy_of_owning_bytes_is_refused,
     own_modes::a_scoped_row_escapes_no_frame,
     own_modes::a_pointer_parameter_states_its_mode,
@@ -70,6 +73,7 @@ const CORPUS: &[fn()] = &[
 /// Every source of `wf`, by its path under `src/`.
 const SOURCES: &[(&str, &str)] = &[
     ("wf.rs", include_str!("../wf.rs")),
+    ("wf/carrier.rs", include_str!("../wf/carrier.rs")),
     ("wf/alloc_size.rs", include_str!("../wf/alloc_size.rs")),
     ("wf/available.rs", include_str!("../wf/available.rs")),
     ("wf/closed.rs", include_str!("../wf/closed.rs")),
@@ -156,6 +160,7 @@ const SOURCES: &[(&str, &str)] = &[
     ("wf/roots.rs", include_str!("../wf/roots.rs")),
     ("wf/signatures.rs", include_str!("../wf/signatures.rs")),
     ("wf/simd.rs", include_str!("../wf/simd.rs")),
+    ("wf/writers.rs", include_str!("../wf/writers.rs")),
     ("wf/written.rs", include_str!("../wf/written.rs")),
 ];
 

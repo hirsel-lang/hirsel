@@ -47,6 +47,8 @@ pub enum Pointee {
     PackEntry(SigId),
     /// An opaque runtime token that CoreIR never walks.
     Token(TokenKind),
+    /// An invocation-scoped writer. Its frame and storage have no address in CoreIR.
+    Writer(FieldTy),
 }
 
 impl Pointee {
@@ -74,7 +76,7 @@ impl Pointee {
             Self::Place(PlaceTy::Declared(t)) | Self::Env(t) => f.ty(TypeRef(t.0)),
             Self::Place(PlaceTy::Value(Ty::Ptr(pt))) => f.pointee(*pt),
             Self::Place(PlaceTy::Value(_)) | Self::Static(_) | Self::Token(_) => {}
-            Self::Node(ft) | Self::Storage(ft) => ft.for_each_ref(f),
+            Self::Node(ft) | Self::Storage(ft) | Self::Writer(ft) => ft.for_each_ref(f),
             Self::Function(s)
             | Self::Descriptor(s)
             | Self::Pack(s)
@@ -89,7 +91,7 @@ impl Pointee {
             Self::Place(PlaceTy::Declared(t)) | Self::Env(t) => *t = TypeId(f.ty(TypeRef(t.0)).0),
             Self::Place(PlaceTy::Value(Ty::Ptr(pt))) => *pt = f.pointee(*pt),
             Self::Place(PlaceTy::Value(_)) | Self::Static(_) | Self::Token(_) => {}
-            Self::Node(ft) | Self::Storage(ft) => ft.map_refs(f),
+            Self::Node(ft) | Self::Storage(ft) | Self::Writer(ft) => ft.map_refs(f),
             Self::Function(s)
             | Self::Descriptor(s)
             | Self::Pack(s)
@@ -141,4 +143,8 @@ pub enum CarrierKind {
     MapGroups { from: AddressId },
     /// Non-dropping `Seq(u8)` view of a `FrozenBytes` place `from`.
     FrozenView { from: AddressId },
+    /// A read-only view over exactly the locator's byte window.
+    LocatorWindow { from: AddressId },
+    /// A compact value at a data-relative offset in an immutable, checked blob literal.
+    StaticLocator { data: StaticId, at: u64 },
 }

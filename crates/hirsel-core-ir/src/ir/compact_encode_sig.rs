@@ -73,6 +73,7 @@ impl FastVec<'_> {
             self.u8_u(match a.from {
                 KeptFrom::Place(_) => 0,
                 KeptFrom::Region(_) => 1,
+                KeptFrom::RegionOf(_) => 2,
             });
             self.var_u32_u(a.from.parameter());
             self.var_u64_u(a.fields.len() as u64);

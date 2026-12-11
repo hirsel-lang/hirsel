@@ -194,6 +194,11 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                     }
                 };
                 match rep {
+                    Rep::Scalar(Ty::Ptr(pt))
+                        if matches!(self.e.module.pointees[pt.index()], Pointee::Writer(_)) =>
+                    {
+                        None
+                    }
                     _ if p.mode == Mode::Mut => {
                         Some(self.e.mut_place(self.p, &mut self.t, ty, rep)?)
                     }

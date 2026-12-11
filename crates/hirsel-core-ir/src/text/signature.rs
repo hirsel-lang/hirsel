@@ -47,6 +47,7 @@ pub(super) fn print(s: &Signature) -> (String, String, String) {
             Some(match a.from {
                 KeptFrom::Place(j) => format!("{into} from {j}"),
                 KeptFrom::Region(j) => format!("{into} from region {j}"),
+                KeptFrom::RegionOf(j) => format!("{into} from regions {j}"),
             })
         })
         .collect();
@@ -153,6 +154,8 @@ impl Line<'_> {
                 l.expect("from")?;
                 let from = if l.eat("region") {
                     KeptFrom::Region(anchor(l)?)
+                } else if l.eat("regions") {
+                    KeptFrom::RegionOf(anchor(l)?)
                 } else {
                     KeptFrom::Place(anchor(l)?)
                 };

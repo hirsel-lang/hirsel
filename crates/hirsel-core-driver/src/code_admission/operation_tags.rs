@@ -361,7 +361,27 @@ fn every_admitted_tag_lowers_in_both_engines() {
             "closed sequences",
             include_str!("../../../hirsel-core-ir/samples/failure.core"),
         ),
+        (
+            "region text",
+            include_str!("../../../hirsel-core-ir/samples/region-text.core"),
+        ),
+        (
+            "writer last",
+            include_str!("../../../hirsel-core-ir/samples/writer-last.core"),
+        ),
+        (
+            "writer index",
+            include_str!("../../../hirsel-core-ir/samples/writer-index.core"),
+        ),
+        (
+            "clone and sequence offsets",
+            include_str!("../../../hirsel-core-ir/samples/clone-locator.core"),
+        ),
         ("other instructions", include_str!("operation_tags.core")),
+        (
+            "writer and locator operations",
+            include_str!("operation_tags_writers.core"),
+        ),
     ];
     let mut exercised = [const { BTreeSet::new() }; 5];
     let modules = [("runtime operation probes", runtime_probes())]

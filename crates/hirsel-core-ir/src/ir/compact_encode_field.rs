@@ -62,6 +62,10 @@ impl FastVec<'_> {
                 self.u8_u(13);
                 self.field_ty(inner);
             }
+            FieldTy::SealedBuilder(inner) => {
+                self.u8_u(32);
+                self.field_ty(inner);
+            }
             FieldTy::Mut(inner) => {
                 self.u8_u(30);
                 self.field_ty(inner);

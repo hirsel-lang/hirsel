@@ -1,6 +1,6 @@
 //! Where slots are needed, and which slots may share bytes for it.
 
-use super::{Loans, Point, escaping, provenance, slots_with, targets};
+use super::{Loans, Point, escaping, provenance, slots_with};
 use crate::*;
 
 pub(super) fn preserve_guards(b: &Body, from: &[Vec<u32>], keep: &mut [bool]) {
@@ -254,4 +254,24 @@ pub fn place_slots(
         .into_iter()
         .map(|(i, off, end)| (slots[i].0, off, end))
         .collect()
+}
+
+/// The blocks reached by this block's terminator.
+pub(super) fn targets(b: &Body, bi: usize) -> Vec<usize> {
+    let edge = |e: &EdgeId| b.edges[e.index()].target.index();
+    match &b.terminators[bi] {
+        Terminator::Jump(e) => vec![edge(e)],
+        Terminator::Branch { yes, no, .. } => vec![edge(yes), edge(no)],
+        Terminator::Switch {
+            arms, otherwise, ..
+        } => arms
+            .get(&b.pools.arms)
+            .unwrap_or_default()
+            .iter()
+            .map(|a| edge(&a.edge))
+            .chain([edge(otherwise)])
+            .collect(),
+        Terminator::Raise { cleanup, .. } => cleanup.iter().map(|c| c.index()).collect(),
+        Terminator::Return(_) | Terminator::Propagate | Terminator::Unreachable => vec![],
+    }
 }

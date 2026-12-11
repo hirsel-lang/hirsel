@@ -93,13 +93,16 @@ impl FastReachState<'_, '_> {
                     CarrierKind::Slice { from, .. }
                     | CarrierKind::Column { from, .. }
                     | CarrierKind::MapGroups { from }
+                    | CarrierKind::LocatorWindow { from }
                     | CarrierKind::FrozenView { from } => {
                         self.visit_address(body, from, bepoch, slots_seen, addrs_seen);
                     }
                     CarrierKind::Frame { storage, .. } => {
                         self.visit_address(body, storage, bepoch, slots_seen, addrs_seen);
                     }
-                    CarrierKind::Static { data, .. } | CarrierKind::StaticComputed { data } => {
+                    CarrierKind::Static { data, .. }
+                    | CarrierKind::StaticLocator { data, .. }
+                    | CarrierKind::StaticComputed { data } => {
                         self.visit_static(data.index());
                     }
                     CarrierKind::Empty
@@ -187,6 +190,248 @@ impl FastReachState<'_, '_> {
             if let Arg::Address(a) = *arg {
                 self.visit_address(body, a, bepoch, slots_seen, addrs_seen);
             }
+        }
+    }
+
+    fn visit_rtop(&mut self, op: RtOp) {
+        match op {
+            RtOp::Spawn { x, r } | RtOp::SpawnUnit { x, r } | RtOp::Transfer { x, r } => {
+                self.visit_type(x.index(), false);
+                self.visit_type(r.index(), false);
+            }
+            RtOp::Join { r } | RtOp::TryJoin { r } => self.visit_type(r.index(), false),
+            RtOp::ChannelNew { item }
+            | RtOp::Send { item }
+            | RtOp::TrySend { item }
+            | RtOp::Receive { item }
+            | RtOp::ReceiveUntil { item }
+            | RtOp::TryReceive { item }
+            | RtOp::LatestNew { item }
+            | RtOp::LatestPublish { item }
+            | RtOp::LatestRead { item }
+            | RtOp::ConnNew { item }
+            | RtOp::ConnSend { item }
+            | RtOp::ConnTrySend { item }
+            | RtOp::ConnReceive { item }
+            | RtOp::ConnTryReceive { item }
+            | RtOp::ConnReceiveUntil { item }
+            | RtOp::SharedNew { item }
+            | RtOp::SharedShare { item }
+            | RtOp::SharedRelease { item }
+            | RtOp::ReceiveRec { item }
+            | RtOp::HeldNew { item }
+            | RtOp::HeldTake { item }
+            | RtOp::ResourceOrigin { item } => self.visit_type(item.index(), false),
+            RtOp::GluePush { frame } | RtOp::GluePop { frame } => {
+                self.visit_type(frame.index(), false)
+            }
+            RtOp::LaunchTarget { view }
+            | RtOp::ServingFields { view }
+            | RtOp::PrepareFields { view }
+            | RtOp::ClassInstallFields { view } => {
+                self.visit_type(view.index(), false);
+            }
+            RtOp::WriterPush { input: output }
+            | RtOp::WriterLast { output }
+            | RtOp::WriterCompleted { output }
+            | RtOp::InstalledBindings { output }
+            | RtOp::AdoptBindings { output } => {
+                self.visit_type(output.index(), false);
+            }
+            RtOp::WriterAppend { callback: row }
+            | RtOp::WriterCloseSequence { row }
+            | RtOp::WriterEmitPlain { input: row }
+            | RtOp::WriterCase { row, .. }
+            | RtOp::WriterFieldScalar { row, .. }
+            | RtOp::WriterFinishRecord { row, .. }
+            | RtOp::CloneLocator { row } => self.visit_type(row.index(), false),
+            RtOp::BuildStream {
+                callback: input,
+                output,
+            }
+            | RtOp::FinishBuilder { input, output, .. }
+            | RtOp::SealBuilder { input, output }
+            | RtOp::FreezeSpan { input, output }
+            | RtOp::LocatorElement { input, output }
+            | RtOp::LocatorStep { input, output }
+            | RtOp::SeqIndexElement { input, output }
+            | RtOp::LocatorField { input, output, .. }
+            | RtOp::WriterField {
+                row: output,
+                callback: input,
+                ..
+            }
+            | RtOp::WriterFieldValue {
+                row: output, input, ..
+            }
+            | RtOp::SequenceOffsets { input, output }
+            | RtOp::WriterPlain { input, output, .. }
+            | RtOp::TextCopyIn { output, input }
+            | RtOp::RunnerCompute { output, input }
+            | RtOp::RunnerGranted { output, input } => {
+                self.visit_type(output.index(), false);
+                self.visit_type(input.index(), false);
+            }
+            RtOp::RunnerTransactLocal {
+                output,
+                draft,
+                indexes,
+                input,
+            }
+            | RtOp::RunnerTransactServe {
+                output,
+                draft,
+                indexes,
+                input,
+            }
+            | RtOp::RunnerTransactResume {
+                output,
+                draft,
+                indexes,
+                input,
+            }
+            | RtOp::RunnerTransactTrigger {
+                output,
+                draft,
+                indexes,
+                input,
+            }
+            | RtOp::RunnerTransactAttempt {
+                output,
+                draft,
+                indexes,
+                input,
+            }
+            | RtOp::RunnerFencedAttempt {
+                output,
+                draft,
+                indexes,
+                input,
+            } => {
+                self.visit_type(output.index(), false);
+                self.visit_type(draft.index(), false);
+                self.visit_type(indexes.index(), false);
+                self.visit_type(input.index(), false);
+            }
+            RtOp::RunnerQuery {
+                output,
+                declarations,
+                input,
+            } => {
+                self.visit_type(output.index(), false);
+                self.visit_type(declarations.index(), false);
+                self.visit_type(input.index(), false);
+            }
+            RtOp::ByteCapacity { carrier } => self.visit_type(carrier.index(), false),
+            RtOp::DataDecode {
+                witness,
+                bytes,
+                output,
+            } => {
+                self.visit_type(witness.index(), false);
+                self.visit_type(bytes.index(), false);
+                self.visit_type(output.index(), false);
+            }
+            RtOp::Returnable(wait) => match wait {
+                Wait::Host(_) => {}
+                Wait::Join { r } => self.visit_type(r.index(), false),
+                Wait::ConnSend { item } | Wait::ConnReceive { item } => {
+                    self.visit_type(item.index(), false);
+                }
+            },
+            RtOp::Cancel
+            | RtOp::Widen
+            | RtOp::GiveBack
+            | RtOp::CheckCancel
+            | RtOp::ChannelDepth
+            | RtOp::ChannelSender
+            | RtOp::LatestHandle
+            | RtOp::ConnClient
+            | RtOp::SecretShare
+            | RtOp::DestId
+            | RtOp::CompareBytes
+            | RtOp::MapHashBytes
+            | RtOp::MapHashWord
+            | RtOp::MapHashStart
+            | RtOp::MapHashAddWord
+            | RtOp::MapHashAddBytes
+            | RtOp::MapHashFinish
+            | RtOp::MapPlaceWord
+            | RtOp::MapPlaceBytes
+            | RtOp::MapStrongWord
+            | RtOp::MapStrongBytes
+            | RtOp::MapStrongStart
+            | RtOp::Sha256Blocks
+            | RtOp::Sha512Blocks
+            | RtOp::FailCauses
+            | RtOp::CauseNext
+            | RtOp::CauseValue
+            | RtOp::ArgsLen
+            | RtOp::ArgsGet
+            | RtOp::Host(_)
+            | RtOp::IsolateEnter
+            | RtOp::IsolateLeave
+            | RtOp::IsolateCatch
+            | RtOp::StepEnter
+            | RtOp::WriterEmitLeaf(_)
+            | RtOp::WriterCloseText
+            | RtOp::WriterScalar
+            | RtOp::StepRemaining
+            | RtOp::StepEnterClamped
+            | RtOp::StepLeave
+            | RtOp::StepCatch
+            | RtOp::WorkSteps
+            | RtOp::ByteGrant { .. }
+            | RtOp::LaunchWord
+            | RtOp::ClassInstallReply
+            | RtOp::DescribeEmit
+            | RtOp::Flow(_)
+            | RtOp::Sha1Blocks
+            | RtOp::ZeroBytes
+            | RtOp::Xxh3Short
+            | RtOp::Xxh3Stripes
+            | RtOp::Xxh3Blocks
+            | RtOp::LifecycleSession
+            | RtOp::StartupScratch
+            | RtOp::FrontSession
+            | RtOp::IngressRight
+            | RtOp::SeatRight
+            | RtOp::ReleaseBindings
+            | RtOp::Crc32
+            | RtOp::Crc32c
+            | RtOp::Crc64Nvme
+            | RtOp::CtBarrier
+            | RtOp::TryAesRound
+            | RtOp::TryClmul
+            | RtOp::TelemetryEmit
+            | RtOp::TelemetryOpen
+            | RtOp::TelemetryClose
+            | RtOp::TelemetryAdd
+            | RtOp::TelemetryDrain
+            | RtOp::TelemetryCell
+            | RtOp::Mldsa65Verify
+            | RtOp::Argon2id
+            | RtOp::FrameRecord(_)
+            | RtOp::Sha1Compress
+            | RtOp::GlueMark
+            | RtOp::GlueCut
+            | RtOp::Closed(_)
+            | RtOp::CodeBind
+            | RtOp::CodeLoad
+            | RtOp::CodeShare
+            | RtOp::CodeSlotNew
+            | RtOp::CodeActivate
+            | RtOp::CodeDispatchBegin
+            | RtOp::CodeDispatchEnd
+            | RtOp::StaticString
+            | RtOp::StaticFrozen
+            | RtOp::DropStaticStrings
+            | RtOp::ShareStaticFrozen
+            | RtOp::ReleaseStaticBytes
+            | RtOp::CodeIdentity
+            | RtOp::CodeRevision
+            | RtOp::StepRoom
+            | RtOp::StepPaid => {}
         }
     }
 }

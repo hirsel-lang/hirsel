@@ -13,18 +13,20 @@ pub(super) fn stored_owner(modes: &Modes, b: &Body, address: AddressId, value: V
     modes.owned(value) && !modes.store_takes(b, address, value)
 }
 
-/// Add to `stores` a hold for each `copy` or `move` (`copies`, as (to, from)) of a
-/// view carrier's words: a copy from behind the carrier's `deref` copies
+/// Add to `stores` a hold for each `copy` or `move` (`copies`, as (index, to, from, region_only))
+/// of a view carrier's words: a copy from behind the carrier's `deref` copies
 /// elements, not the words, so it holds nothing.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn copied(
     l: &Names,
-    copies: &[(usize, usize, usize)],
+    copies: &[(usize, usize, usize, bool)],
     projected: &mut Vec<Vec<Pl>>,
     stores: &mut Vec<(usize, usize)>,
     first: usize,
     slots: Option<usize>,
     carried: &mut Vec<bool>,
     activations: &mut Vec<Activation<usize>>,
+    allow_region_only: Option<&dyn Fn(usize) -> bool>,
     scratch: &Debit<'_>,
 ) -> Result<(), Error> {
     let mut k = 0;
@@ -35,7 +37,10 @@ pub(super) fn copied(
         if !carried[k - 1] {
             continue;
         }
-        for &(index, to, from) in copies {
+        for &(index, to, from, region_only) in copies {
+            if region_only && !allow_region_only.is_some_and(|f| f(v)) {
+                continue;
+            }
             scratch.check()?;
             let Some(to) = projection::copied(l, projected, to, from, a, slots, scratch)? else {
                 continue;
@@ -74,6 +79,7 @@ pub(super) fn exits(
     entry: &[ValueId],
     ctx: &Sources<'_>,
     carried: &[bool],
+    holder_lends: &[bool],
     regions: &region_tokens::Origins,
     scratch: &Debit<'_>,
 ) -> Result<Vec<(Id, Id, bool, bool)>, Error> {
@@ -118,10 +124,21 @@ pub(super) fn exits(
                 .checked_sub(own.b.values.len())
                 .and_then(|i| ctx.snapshots.get(i))
                 .and_then(|s| match s {
-                    region_tokens::Source::Input(j, _) => Some(Held::Param(*j)),
+                    region_tokens::Source::Input(j, _) => Some(*j),
                     _ => None,
                 });
-            let permits = original_input == Some(into)
+            let place_anchored = original_input.is_some_and(|j| {
+                Held::Param(j) == into || sig.anchors.iter().any(|k| {
+                    k.into == into
+                        && matches!(k.from, KeptFrom::Place(x) | KeptFrom::RegionOf(x) if x == j)
+                        && k.fields.len() <= target.steps.len()
+                        && k.fields
+                            .iter()
+                            .zip(&target.steps)
+                            .all(|(&f, &step)| step == (0, f, 0))
+                })
+            });
+            let permits = place_anchored
                 || regions.by_value.get(&v).is_none_or(|tokens| {
                     tokens.iter().all(|&token| {
                         let Some(Held::Param(j)) = formal(own.slots + token) else {
@@ -147,8 +164,18 @@ pub(super) fn exits(
             ));
         }
     }
-    // s8w slices 3 and 4 replace the streaming writer's whole lend. At that
-    // cutover, check active holder-derived lends here on both caller outputs.
+    for (i, &(to, _)) in ctx.lends.iter().enumerate() {
+        if !holder_lends[i] {
+            continue;
+        }
+        let e = (ctx.stores.len() + i) as u32;
+        for target in ctx.addr(to) {
+            if let Some(into) = output(target.root) {
+                scratch.reserve(&mut exits, 1)?;
+                exits.push((Id::Hold(e), Id::Armed(e), into == Held::Result, false));
+            }
+        }
+    }
     Ok(exits)
 }
 
@@ -179,6 +206,7 @@ pub(super) fn activate(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn call(
     m: &Module,
     sig: &Signature,
@@ -187,18 +215,39 @@ pub(super) fn call(
     index: usize,
     ctx: &mut Sources<'_>,
     carried: &mut Vec<bool>,
+    copies: &mut Vec<(usize, usize, usize, bool)>,
     acts: &mut Vec<Activation<usize>>,
     scratch: &Debit<'_>,
 ) -> Result<(), Error> {
     let dest = usize::from(sig.dest.is_some());
     for keep in &sig.anchors {
-        let KeptFrom::Region(j) = keep.from else {
-            continue;
-        };
         let arg = |k: u32| {
             (k as usize)
                 .checked_sub(skip)
                 .and_then(|i| args.get(dest + i))
+        };
+        if let KeptFrom::Place(j) | KeptFrom::RegionOf(j) = keep.from {
+            let out = match keep.into {
+                Held::Result if dest != 0 => args.first(),
+                Held::Param(k) => arg(k),
+                Held::Input(_) | Held::Result => None,
+            };
+            let region_only = matches!(keep.from, KeptFrom::RegionOf(_));
+            if let (Some(Arg::Address(to)), Some(Arg::Address(from))) = (out, arg(j)) {
+                let to = projection::fields(
+                    ctx.l,
+                    &mut ctx.projected,
+                    to.index(),
+                    &keep.fields,
+                    scratch,
+                )?;
+                scratch.reserve(copies, 1)?;
+                copies.push((index, to, from.index(), region_only));
+            }
+            continue;
+        }
+        let KeptFrom::Region(j) = keep.from else {
+            continue;
         };
         let token = match arg(j) {
             Some(Arg::Value(v)) => v.index(),
@@ -366,8 +415,27 @@ pub(super) fn payload_case(tag: &Pl, targets: &[Pl]) -> Option<u32> {
 }
 
 /// The words or derived storage whose active holds an instruction carries forward.
-pub(super) fn copy_source(inst: &Inst) -> Option<(AddressId, AddressId, bool)> {
+pub(super) fn copy_source(body: &Body, inst: &Inst) -> Option<(AddressId, AddressId, bool)> {
     match *inst {
+        Inst::Call { call } => {
+            let site = body.calls.get(call.index())?;
+            if !matches!(
+                site.callee,
+                Callee::Runtime(
+                    RtOp::LocatorElement { .. }
+                        | RtOp::LocatorField { .. }
+                        | RtOp::LocatorStep { .. }
+                        | RtOp::SeqIndexElement { .. }
+                )
+            ) {
+                return None;
+            }
+            let [Arg::Address(to), Arg::Address(from), ..] = site.args.get(&body.pools.args)?
+            else {
+                return None;
+            };
+            Some((*to, *from, false))
+        }
         Inst::Copy {
             to, from, transfer, ..
         } => Some((to, from, transfer == Transfer::Lend)),
@@ -378,6 +446,7 @@ pub(super) fn copy_source(inst: &Inst) -> Option<(AddressId, AddressId, bool)> {
                 CarrierKind::Slice { from, .. }
                 | CarrierKind::Column { from, .. }
                 | CarrierKind::MapGroups { from }
+                | CarrierKind::LocatorWindow { from }
                 | CarrierKind::FrozenView { from },
         } => Some((to, from, true)),
         _ => None,
@@ -426,10 +495,13 @@ pub(super) fn holds<'a>(
     Ok((holds, held))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn copies(
+    m: &Module,
+    b: &Body,
     l: &Names,
     ctx: &mut Sources<'_>,
-    copies: &[(usize, usize, usize)],
+    copies: &[(usize, usize, usize, bool)],
     carried: &mut Vec<bool>,
     holder_lends: &mut Vec<bool>,
     lend_sites: Vec<usize>,
@@ -437,6 +509,13 @@ pub(super) fn copies(
     activations: &mut Vec<Activation<usize>>,
     scratch: &Debit<'_>,
 ) -> Result<usize, Error> {
+    let is_region = |v: usize| {
+        v >= b.values.len()
+            || matches!(
+                b.values[v],
+                Ty::Ptr(pt) if m.pointees[pt.index()] == Pointee::Token(TokenKind::Region)
+            )
+    };
     // A view carrier's words copied elsewhere hold its block there too.
     copied(
         l,
@@ -447,6 +526,7 @@ pub(super) fn copies(
         Some(ctx.slots),
         carried,
         activations,
+        Some(&is_region),
         scratch,
     )?;
     for (k, index) in lend_sites.into_iter().enumerate() {
@@ -468,6 +548,7 @@ pub(super) fn copies(
         None,
         holder_lends,
         activations,
+        None,
         scratch,
     )?;
     let first_share = ctx.stores.len() + ctx.lends.len();
@@ -486,6 +567,7 @@ pub(super) fn copies(
         None,
         &mut follows,
         activations,
+        None,
         scratch,
     )?;
     Ok(first_share)

@@ -35,6 +35,7 @@ pub fn field_drop_can_fail(ty: &FieldTy, row: &mut impl FnMut(TypeId)) -> bool {
         | FieldTy::Descriptor(_)
         | FieldTy::CodeSlot(_)
         | FieldTy::View(_)
+        | FieldTy::SealedBuilder(_)
         | FieldTy::Mut(_)
         | FieldTy::Handle(
             Handle::Sender

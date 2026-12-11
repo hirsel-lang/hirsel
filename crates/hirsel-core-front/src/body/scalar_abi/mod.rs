@@ -141,7 +141,8 @@ impl Plan {
                     fields: a.fields.clone(),
                     into,
                     from: match a.from {
-                        hirsel_core_ir::KeptFrom::Place(_) => a.from.remap(address)?,
+                        hirsel_core_ir::KeptFrom::Place(_)
+                        | hirsel_core_ir::KeptFrom::RegionOf(_) => a.from.remap(address)?,
                         hirsel_core_ir::KeptFrom::Region(_) => a.from.remap(moved)?,
                     },
                 })

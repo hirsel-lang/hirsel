@@ -209,8 +209,10 @@ pub(super) fn slots(body: &Body, flow: &flow::Flow<'_>) -> Vec<bool> {
                     | CarrierKind::MapStrongEmpty
                     | CarrierKind::Column { .. }
                     | CarrierKind::MapGroups { .. }
+                    | CarrierKind::LocatorWindow { .. }
                     | CarrierKind::FrozenView { .. }
                     | CarrierKind::Static { .. }
+                    | CarrierKind::StaticLocator { .. }
                     | CarrierKind::StaticComputed { .. } => {}
                 },
                 Inst::Free { block, charge } => {
@@ -429,6 +431,7 @@ pub(super) fn address_slots(body: &Body, flow: &flow::Flow<'_>) -> Vec<bool> {
                         CarrierKind::Slice { from, .. }
                         | CarrierKind::Column { from, .. }
                         | CarrierKind::MapGroups { from }
+                        | CarrierKind::LocatorWindow { from }
                         | CarrierKind::FrozenView { from } => {
                             read(from);
                         }

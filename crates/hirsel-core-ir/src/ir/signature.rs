@@ -156,12 +156,14 @@ pub struct Kept {
 pub enum KeptFrom {
     Place(u32),
     Region(u32),
+    /// Interior region holds carried by address parameter `k`, without borrowing its place.
+    RegionOf(u32),
 }
 
 impl KeptFrom {
     pub fn parameter(self) -> u32 {
         match self {
-            Self::Place(k) | Self::Region(k) => k,
+            Self::Place(k) | Self::Region(k) | Self::RegionOf(k) => k,
         }
     }
 
@@ -170,6 +172,7 @@ impl KeptFrom {
         Some(match self {
             Self::Place(_) => Self::Place(parameter),
             Self::Region(_) => Self::Region(parameter),
+            Self::RegionOf(_) => Self::RegionOf(parameter),
         })
     }
 }

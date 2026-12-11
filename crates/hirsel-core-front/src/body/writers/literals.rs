@@ -1,16 +1,6 @@
 use super::*;
 
 impl<'c, 'a> Cx<'c, 'a, '_> {
-    /// A writer argument carries the frame pointer directly or borrows its slot.
-    pub(super) fn read_writer(&mut self, place: ValueId, n: NodeId) -> ValueId {
-        let frame_ty = self.writer_frame_ptr();
-        if self.b.values[place.index()] == frame_ty {
-            return place;
-        }
-        let at = self.address(AddressBase::Value(place), &[], PlaceTy::Value(frame_ty), n);
-        self.read_bits(at, frame_ty, n)
-    }
-
     /// `emit(f)` is a nested writer form, not a call with a missing writer operand.
     pub(super) fn emit_callback(&self, a: NodeId) -> Option<(usize, NodeId, NodeId)> {
         if self.kind(a) != NodeKind::Call {
@@ -95,55 +85,72 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         result: TyId,
         n: NodeId,
     ) -> Option<ValueId> {
-        let u64t = Ty::Scalar(Scalar::U64);
-        let id = self.place_row(result, "a built-in result without a place is not built", n)?;
-        let to = self.new_slot(PlaceTy::Declared(id), n);
-        let len = self.get_word(AddressBase::Value(s), 8, u64t, n)?;
-        let (block, available, charge, size) =
-            self.region_blob(region, len, super::spans::ElemSize::Known(1), n)?;
-        let blob_ty = self.e.byte_storage_ptr();
-        let null = self.konst(blob_ty, 0, n)?;
-        let admitted = self.test(CompareOp::Ne, block, null, n);
-        self.raise_unless(admitted, charge, available, n);
-        let blob_row = self.e.blob_carrier_row();
-        let published = self.address(
-            AddressBase::Address(to),
-            &[Step::Field(0), Step::Field(0)],
-            PlaceTy::Declared(blob_row),
+        let output = self.place_row(result, "Text requires a locator place", n)?;
+        let Some(Pointee::Place(PlaceTy::Declared(input))) =
+            self.e.pointee_of(self.b.values[s.index()]).cloned()
+        else {
+            return None;
+        };
+        let to = self.new_slot(PlaceTy::Declared(output), n);
+        let source = self.address(AddressBase::Value(s), &[], PlaceTy::Declared(input), n);
+        self.copy_to_region(
+            region,
+            source,
+            output,
+            to,
+            hirsel_core_ir::RtOp::TextCopyIn { input, output },
             n,
-        );
-        let dst_blob = self.new_blob_buffer(n);
-        self.inst(
-            Inst::Carrier {
-                to: dst_blob,
-                kind: CarrierKind::Block {
-                    block,
-                    len: size,
-                    capacity: size,
+        )
+    }
+
+    pub(super) fn copy_to_region(
+        &mut self,
+        region: ValueId,
+        source: AddressId,
+        output: TypeId,
+        to: AddressId,
+        op: hirsel_core_ir::RtOp,
+        n: NodeId,
+    ) -> Option<ValueId> {
+        let Ty::Ptr(region_type) = self.b.values[region.index()] else {
+            return None;
+        };
+        let signature = self.e.sig(Signature {
+            params: vec![
+                Param::Borrow {
+                    pt: region_type,
+                    loan: Loan::View,
                 },
-            },
-            n,
+                Param::Address {
+                    place: self.b.addresses[source.index()].ty,
+                    loan: Loan::View,
+                },
+            ],
+            dest: Some(output),
+            results: vec![],
+            anchors: vec![Kept {
+                into: Held::Result,
+                from: hirsel_core_ir::KeptFrom::Region(0),
+                fields: vec![],
+            }],
+            never: false,
+        });
+        let args = PoolRange::push(
+            &mut self.b.pools.args,
+            [Arg::Address(to), Arg::Value(region), Arg::Address(source)],
         );
-        let w = self.u64k(8, n)?;
-        self.blob_put_u64(dst_blob, 8, w, n)?;
-        self.blob_put_u64(dst_blob, 16, len, n)?;
-        let data = self.u64k(24, n)?;
-        self.copy_string(dst_blob, data, s, len, n)?;
-        let at = self.u64k(16, n)?;
-        self.freeze_blob(published, dst_blob, n);
-        let dst_at = self.address(
-            AddressBase::Address(to),
-            &[Step::Field(0), Step::Field(1)],
-            PlaceTy::Value(u64t),
-            n,
-        );
-        self.inst(
-            Inst::Store {
-                address: dst_at,
-                value: at,
-            },
-            n,
-        );
+        let results = PoolRange::push(&mut self.b.pools.values, []);
+        let fail = self.fail_to(n);
+        let call = CallId(self.b.calls.len() as u32);
+        self.b.calls.push(CallSite {
+            callee: Callee::Runtime(op),
+            signature,
+            args,
+            results,
+            fail,
+            cold: false,
+        });
+        self.inst(Inst::Call { call }, n);
         Some(self.pointer(to, n))
     }
 }

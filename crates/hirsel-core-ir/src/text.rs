@@ -120,6 +120,7 @@ fn pointee(pt: &Pointee) -> String {
         Pointee::Place(p) => format!("place {}", place(*p)),
         Pointee::Node(f) => format!("node {}", field_ty(f)),
         Pointee::Env(t) => format!("env t{}", t.0),
+        Pointee::Writer(f) => format!("writer {}", field_ty(f)),
         Pointee::Storage(f) => format!("storage {}", field_ty(f)),
         Pointee::Static(d) => format!("static d{}", d.0),
         Pointee::Function(s) => format!("fn g{}", s.0),
@@ -659,6 +660,9 @@ impl Printer {
                             CarrierKind::Static { data, len } => {
                                 format!("static d{} len {len}", data.0)
                             }
+                            CarrierKind::StaticLocator { data, at } => {
+                                format!("static_locator d{} offset {at}", data.0)
+                            }
                             CarrierKind::StaticComputed { data } => {
                                 format!("static_computed d{}", data.0)
                             }
@@ -674,6 +678,9 @@ impl Printer {
                                 capacity,
                             } => format!("frame a{}, {}, {}", storage.0, v(len), v(capacity)),
                             CarrierKind::MapGroups { from } => format!("map_groups a{}", from.0),
+                            CarrierKind::LocatorWindow { from } => {
+                                format!("locator_window a{}", from.0)
+                            }
                             CarrierKind::FrozenView { from } => format!("frozen_view a{}", from.0),
                         };
                         format!("carrier a{} {kind}", to.0)
@@ -915,40 +922,6 @@ impl<'a> Line<'a> {
         Scalar::from_name(t)
             .map(Ty::Scalar)
             .ok_or_else(|| format!("unknown type `{t}`"))
-    }
-    fn pointee(&mut self) -> R<Pointee> {
-        Ok(match self.next()? {
-            "place" => Pointee::Place(self.place()?),
-            "node" => Pointee::Node(self.field_ty()?),
-            "env" => Pointee::Env(TypeId(self.id('t')?)),
-            "storage" => Pointee::Storage(self.field_ty()?),
-            "static" => Pointee::Static(StaticId(self.id('d')?)),
-            "fn" => Pointee::Function(SigId(self.id('g')?)),
-            "descriptor" => Pointee::Descriptor(SigId(self.id('g')?)),
-            "pack" => Pointee::Pack(SigId(self.id('g')?)),
-            "packslot" => Pointee::PackSlot(SigId(self.id('g')?)),
-            "pack_entry" => Pointee::PackEntry(SigId(self.id('g')?)),
-            "token" => {
-                let w = self.next()?;
-                let kind = match w {
-                    "region" => TokenKind::Region,
-                    "region_entry" => TokenKind::RegionEntry,
-                    "writer" => TokenKind::Writer,
-                    "dest" => TokenKind::Dest,
-                    "context" => TokenKind::Context,
-                    "no_storage" => TokenKind::NoStorage,
-                    "env" => TokenKind::Env,
-                    _ => TokenKind::Handle(
-                        HANDLE_NAMES
-                            .iter()
-                            .find_map(|&(name, kind)| (w == name).then_some(kind))
-                            .ok_or_else(|| format!("unknown token kind `{w}`"))?,
-                    ),
-                };
-                Pointee::Token(kind)
-            }
-            other => return Err(format!("unknown pointee `{other}`")),
-        })
     }
     fn place(&mut self) -> R<PlaceTy> {
         if self.peek().is_some_and(|t| t.starts_with('t')) {
@@ -1314,6 +1287,11 @@ impl BodyParser {
                             len: l.num()?,
                         }
                     }
+                    "static_locator" => {
+                        let data = StaticId(l.id('d')?);
+                        l.expect("offset")?;
+                        CarrierKind::StaticLocator { data, at: l.num()? }
+                    }
                     "static_computed" => CarrierKind::StaticComputed {
                         data: StaticId(l.id('d')?),
                     },
@@ -1324,6 +1302,7 @@ impl BodyParser {
                         descriptor: l.value()?,
                     },
                     "map_groups" => CarrierKind::MapGroups { from: l.addr()? },
+                    "locator_window" => CarrierKind::LocatorWindow { from: l.addr()? },
                     "frozen_view" => CarrierKind::FrozenView { from: l.addr()? },
                     "frame" => {
                         let storage = l.addr()?;
@@ -1678,108 +1657,112 @@ impl BodyParser {
                 a.parse().map_err(|_| format!("bad callee `{t}`"))?,
             ))
         } else if let Some(name) = t.strip_prefix("rt.") {
-            let mut tys = |n| runtime::type_args(l, t, n);
-            Callee::Runtime(match name {
-                "spawn" => tys(2).map(|ts| RtOp::Spawn { x: ts[0], r: ts[1] })?,
-                "join" => RtOp::Join { r: tys(1)?[0] },
-                "try_join" => RtOp::TryJoin { r: tys(1)?[0] },
-                name if let Some(op) = runtime::task(name) => op,
-                "channel_new" => RtOp::ChannelNew { item: tys(1)?[0] },
-                "send" => RtOp::Send { item: tys(1)?[0] },
-                "try_send" => RtOp::TrySend { item: tys(1)?[0] },
-                "receive" => RtOp::Receive { item: tys(1)?[0] },
-                "receive_rec" => RtOp::ReceiveRec { item: tys(1)?[0] },
-                "receive_until" => RtOp::ReceiveUntil { item: tys(1)?[0] },
-                "try_receive" => RtOp::TryReceive { item: tys(1)?[0] },
-                "latest_new" => RtOp::LatestNew { item: tys(1)?[0] },
-                "latest_handle" => RtOp::LatestHandle,
-                "conn_new" => RtOp::ConnNew { item: tys(1)?[0] },
-                "conn_client" => RtOp::ConnClient,
-                "conn_send" => RtOp::ConnSend { item: tys(1)?[0] },
-                "conn_try_send" => RtOp::ConnTrySend { item: tys(1)?[0] },
-                "conn_receive" => RtOp::ConnReceive { item: tys(1)?[0] },
-                "conn_try_receive" => RtOp::ConnTryReceive { item: tys(1)?[0] },
-                "conn_receive_until" => RtOp::ConnReceiveUntil { item: tys(1)?[0] },
-                "spawn_unit" => {
-                    let ts = tys(2)?;
-                    RtOp::SpawnUnit { x: ts[0], r: ts[1] }
-                }
-                "transfer" => {
-                    let ts = tys(2)?;
-                    RtOp::Transfer { x: ts[0], r: ts[1] }
-                }
-                "latest_publish" => RtOp::LatestPublish { item: tys(1)?[0] },
-                "latest_read" => RtOp::LatestRead { item: tys(1)?[0] },
-                "shared_new" => RtOp::SharedNew { item: tys(1)?[0] },
-                "shared_share" => RtOp::SharedShare { item: tys(1)?[0] },
-                "shared_release" => RtOp::SharedRelease { item: tys(1)?[0] },
-                "dest_id" => RtOp::DestId,
-                "compare_bytes" => RtOp::CompareBytes,
-                "map_hash_bytes" => RtOp::MapHashBytes,
-                "map_hash_word" => RtOp::MapHashWord,
-                "map_hash_start" => RtOp::MapHashStart,
-                "map_hash_add_word" => RtOp::MapHashAddWord,
-                "map_hash_add_bytes" => RtOp::MapHashAddBytes,
-                "map_hash_finish" => RtOp::MapHashFinish,
-                "map_place_word" => RtOp::MapPlaceWord,
-                "map_place_bytes" => RtOp::MapPlaceBytes,
-                "map_strong_word" => RtOp::MapStrongWord,
-                "map_strong_bytes" => RtOp::MapStrongBytes,
-                "map_strong_start" => RtOp::MapStrongStart,
-                "xxh3_short" => RtOp::Xxh3Short,
-                "xxh3_stripes" => RtOp::Xxh3Stripes,
-                name if let Some(op) = runtime::crypto(name) => op,
-                "zero_bytes" => RtOp::ZeroBytes,
-                "glue_mark" => RtOp::GlueMark,
-                "glue_push" => RtOp::GluePush { frame: tys(1)?[0] },
-                "glue_pop" => RtOp::GluePop { frame: tys(1)?[0] },
-                "glue_cut" => RtOp::GlueCut,
-                name if let Some(op) = runtime::telemetry(name) => op,
-                name if let Some(op) = runtime::verify(name) => op,
-                "argon2id" => RtOp::Argon2id,
-                "fail_causes" => RtOp::FailCauses,
-                "cause_next" => RtOp::CauseNext,
-                "cause_value" => RtOp::CauseValue,
-                "args_len" => RtOp::ArgsLen,
-                "args_get" => RtOp::ArgsGet,
-                "launch_word" => RtOp::LaunchWord,
-                "secret_share" => RtOp::SecretShare,
-                "describe_emit" => RtOp::DescribeEmit,
-                "launch_target" => RtOp::LaunchTarget { view: tys(1)?[0] },
-                "isolate_enter" => RtOp::IsolateEnter,
-                "isolate_leave" => RtOp::IsolateLeave,
-                "isolate_catch" => RtOp::IsolateCatch,
-                name if let Some(op) = runtime::step(name) => op,
-                name if let Some(op) = runtime::parse_pack(name, &mut tys)? => op,
-                name if let Some(op) = hirsel_core_layout::flow::Op::ALL
-                    .iter()
-                    .copied()
-                    .find(|op| op.name() == name) =>
-                {
-                    RtOp::Flow(op)
-                }
-                "frame_record" => RtOp::FrameRecord(tys(1)?[0]),
-                name if let Some(i) = name
-                    .strip_prefix("closed_")
-                    .and_then(|i| i.parse::<u8>().ok())
-                    .filter(|&i| usize::from(i) < crate::CLOSED.len()) =>
-                {
-                    RtOp::Closed(i)
-                }
-                "join_rec" => RtOp::Returnable(Wait::Join { r: tys(1)?[0] }),
-                "conn_send_rec" => RtOp::Returnable(Wait::ConnSend { item: tys(1)?[0] }),
-                "conn_receive_rec" => RtOp::Returnable(Wait::ConnReceive { item: tys(1)?[0] }),
-                name if let Some(op) = name
-                    .strip_suffix("_rec")
-                    .and_then(|n| HostOp::ALL.iter().copied().find(|op| op.name() == n)) =>
-                {
-                    RtOp::Returnable(Wait::Host(op))
-                }
-                _ => match HostOp::ALL.iter().copied().find(|op| op.name() == name) {
-                    Some(op) => RtOp::Host(op),
-                    None => return Err(format!("unknown engine operation `{t}`")),
-                },
-            })
+            if let Some(op) = runtime::parse_indexed_writer(name, l, t)? {
+                Callee::Runtime(op)
+            } else {
+                let mut tys = |n| runtime::type_args(l, t, n);
+                Callee::Runtime(match name {
+                    "spawn" => tys(2).map(|ts| RtOp::Spawn { x: ts[0], r: ts[1] })?,
+                    "join" => RtOp::Join { r: tys(1)?[0] },
+                    "try_join" => RtOp::TryJoin { r: tys(1)?[0] },
+                    name if let Some(op) = runtime::task(name) => op,
+                    "channel_new" => RtOp::ChannelNew { item: tys(1)?[0] },
+                    "send" => RtOp::Send { item: tys(1)?[0] },
+                    "try_send" => RtOp::TrySend { item: tys(1)?[0] },
+                    "receive" => RtOp::Receive { item: tys(1)?[0] },
+                    "receive_rec" => RtOp::ReceiveRec { item: tys(1)?[0] },
+                    "receive_until" => RtOp::ReceiveUntil { item: tys(1)?[0] },
+                    "try_receive" => RtOp::TryReceive { item: tys(1)?[0] },
+                    "latest_new" => RtOp::LatestNew { item: tys(1)?[0] },
+                    "latest_handle" => RtOp::LatestHandle,
+                    "conn_new" => RtOp::ConnNew { item: tys(1)?[0] },
+                    "conn_client" => RtOp::ConnClient,
+                    "conn_send" => RtOp::ConnSend { item: tys(1)?[0] },
+                    "conn_try_send" => RtOp::ConnTrySend { item: tys(1)?[0] },
+                    "conn_receive" => RtOp::ConnReceive { item: tys(1)?[0] },
+                    "conn_try_receive" => RtOp::ConnTryReceive { item: tys(1)?[0] },
+                    "conn_receive_until" => RtOp::ConnReceiveUntil { item: tys(1)?[0] },
+                    "spawn_unit" => {
+                        let ts = tys(2)?;
+                        RtOp::SpawnUnit { x: ts[0], r: ts[1] }
+                    }
+                    "transfer" => {
+                        let ts = tys(2)?;
+                        RtOp::Transfer { x: ts[0], r: ts[1] }
+                    }
+                    "latest_publish" => RtOp::LatestPublish { item: tys(1)?[0] },
+                    "latest_read" => RtOp::LatestRead { item: tys(1)?[0] },
+                    "shared_new" => RtOp::SharedNew { item: tys(1)?[0] },
+                    "shared_share" => RtOp::SharedShare { item: tys(1)?[0] },
+                    "shared_release" => RtOp::SharedRelease { item: tys(1)?[0] },
+                    "dest_id" => RtOp::DestId,
+                    "compare_bytes" => RtOp::CompareBytes,
+                    "map_hash_bytes" => RtOp::MapHashBytes,
+                    "map_hash_word" => RtOp::MapHashWord,
+                    "map_hash_start" => RtOp::MapHashStart,
+                    "map_hash_add_word" => RtOp::MapHashAddWord,
+                    "map_hash_add_bytes" => RtOp::MapHashAddBytes,
+                    "map_hash_finish" => RtOp::MapHashFinish,
+                    "map_place_word" => RtOp::MapPlaceWord,
+                    "map_place_bytes" => RtOp::MapPlaceBytes,
+                    "map_strong_word" => RtOp::MapStrongWord,
+                    "map_strong_bytes" => RtOp::MapStrongBytes,
+                    "map_strong_start" => RtOp::MapStrongStart,
+                    "xxh3_short" => RtOp::Xxh3Short,
+                    "xxh3_stripes" => RtOp::Xxh3Stripes,
+                    name if let Some(op) = runtime::crypto(name) => op,
+                    "zero_bytes" => RtOp::ZeroBytes,
+                    "glue_mark" => RtOp::GlueMark,
+                    "glue_push" => RtOp::GluePush { frame: tys(1)?[0] },
+                    "glue_pop" => RtOp::GluePop { frame: tys(1)?[0] },
+                    "glue_cut" => RtOp::GlueCut,
+                    name if let Some(op) = runtime::telemetry(name) => op,
+                    name if let Some(op) = runtime::verify(name) => op,
+                    "argon2id" => RtOp::Argon2id,
+                    "fail_causes" => RtOp::FailCauses,
+                    "cause_next" => RtOp::CauseNext,
+                    "cause_value" => RtOp::CauseValue,
+                    "args_len" => RtOp::ArgsLen,
+                    "args_get" => RtOp::ArgsGet,
+                    "launch_word" => RtOp::LaunchWord,
+                    "secret_share" => RtOp::SecretShare,
+                    "describe_emit" => RtOp::DescribeEmit,
+                    "launch_target" => RtOp::LaunchTarget { view: tys(1)?[0] },
+                    "isolate_enter" => RtOp::IsolateEnter,
+                    "isolate_leave" => RtOp::IsolateLeave,
+                    "isolate_catch" => RtOp::IsolateCatch,
+                    name if let Some(op) = runtime::step(name) => op,
+                    name if let Some(op) = runtime::parse_pack(name, &mut tys)? => op,
+                    name if let Some(op) = hirsel_core_layout::flow::Op::ALL
+                        .iter()
+                        .copied()
+                        .find(|op| op.name() == name) =>
+                    {
+                        RtOp::Flow(op)
+                    }
+                    "frame_record" => RtOp::FrameRecord(tys(1)?[0]),
+                    name if let Some(i) = name
+                        .strip_prefix("closed_")
+                        .and_then(|i| i.parse::<u8>().ok())
+                        .filter(|&i| usize::from(i) < crate::CLOSED.len()) =>
+                    {
+                        RtOp::Closed(i)
+                    }
+                    "join_rec" => RtOp::Returnable(Wait::Join { r: tys(1)?[0] }),
+                    "conn_send_rec" => RtOp::Returnable(Wait::ConnSend { item: tys(1)?[0] }),
+                    "conn_receive_rec" => RtOp::Returnable(Wait::ConnReceive { item: tys(1)?[0] }),
+                    name if let Some(op) = name
+                        .strip_suffix("_rec")
+                        .and_then(|n| HostOp::ALL.iter().copied().find(|op| op.name() == n)) =>
+                    {
+                        RtOp::Returnable(Wait::Host(op))
+                    }
+                    _ => match HostOp::ALL.iter().copied().find(|op| op.name() == name) {
+                        Some(op) => RtOp::Host(op),
+                        None => return Err(format!("unknown engine operation `{t}`")),
+                    },
+                })
+            }
         } else {
             return Err(format!("bad callee `{t}`"));
         };

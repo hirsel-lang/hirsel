@@ -303,18 +303,23 @@ fn contexts(
                         new_bits |= s.calls_values;
                     }
                 }
-                Callee::Indirect(_) | Callee::Closure(_) | Callee::PackExport(_) => {
-                    match spawned.get(&f) {
-                        Some(callees) => pending.extend(callees.iter().map(|&g| (g, context))),
-                        None if context == CHECKED => {
-                            let key = convention_of(site.signature);
-                            if hot.insert(key) {
-                                new_keys.push(key);
-                            }
+                Callee::Indirect(_)
+                | Callee::Closure(_)
+                | Callee::PackExport(_)
+                | Callee::Runtime(
+                    RtOp::WriterAppend { .. } | RtOp::WriterField { .. } | RtOp::BuildStream { .. },
+                ) => match spawned.get(&f) {
+                    Some(callees) => pending.extend(callees.iter().map(|&g| (g, context))),
+                    None if context == CHECKED => {
+                        let key = convention_of(
+                            site.indirect_signature(module).unwrap_or(site.signature),
+                        );
+                        if hot.insert(key) {
+                            new_keys.push(key);
                         }
-                        None => {}
                     }
-                }
+                    None => {}
+                },
                 // The task inherits the current bound.
                 Callee::Runtime(RtOp::Spawn { .. } | RtOp::SpawnUnit { .. })
                     if context == CHECKED =>
@@ -442,9 +447,9 @@ pub fn specialize_library(module: &mut Module, roots: &[FuncId]) -> Vec<Summary>
     let values = reach(&|b| {
         b.calls
             .iter()
-            .filter(|c| matches!(c.callee, Callee::Indirect(_) | Callee::Closure(_)))
+            .filter_map(|c| c.indirect_signature(module))
             .fold(0, |bits, c| {
-                bits | convention_bit(convention(module, c.signature, &mut closures.borrow_mut()))
+                bits | convention_bit(convention(module, c, &mut closures.borrow_mut()))
             })
     });
     // A body may reach a bound or a launch only through a function value it

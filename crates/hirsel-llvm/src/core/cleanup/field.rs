@@ -128,6 +128,7 @@ impl FunctionEmitter<'_> {
             | FieldTy::Writer
             | FieldTy::View(_)
             | FieldTy::Mut(_)
+            | FieldTy::SealedBuilder(_)
             | FieldTy::Locator(_) => None,
             FieldTy::Handle(
                 h @ (hirsel_core_layout::Handle::HostFile

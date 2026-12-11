@@ -324,8 +324,8 @@ pub(super) const TESTS: &[(&str, &str, fn())] = &[
     ),
     (
         "own_stale/region",
-        "whole_lend_result_pending_s8w_cutover",
-        own_stale::region::whole_lend_result_pending_s8w_cutover,
+        "a_region_anchor_does_not_publish_a_whole_lend",
+        own_stale::region::a_region_anchor_does_not_publish_a_whole_lend,
     ),
     (
         "own_stale/region",
@@ -341,6 +341,11 @@ pub(super) const TESTS: &[(&str, &str, fn())] = &[
         "own_stale/region",
         "retagging_preserves_only_the_selected_payloads_region_hold",
         own_stale::region::retagging_preserves_only_the_selected_payloads_region_hold,
+    ),
+    (
+        "own_stale/region",
+        "copying_a_scalar_result_payload_does_not_keep_its_siblings_region",
+        own_stale::region::copying_a_scalar_result_payload_does_not_keep_its_siblings_region,
     ),
     (
         "own_stale/region",
@@ -371,6 +376,11 @@ pub(super) const TESTS: &[(&str, &str, fn())] = &[
         "own_stale/region",
         "forwarding_a_parameter_buffer_requires_its_region_witness",
         own_stale::region::forwarding_a_parameter_buffer_requires_its_region_witness,
+    ),
+    (
+        "own_stale/region",
+        "copying_a_nested_locator_requires_its_region_at_exit",
+        own_stale::region::copying_a_nested_locator_requires_its_region_at_exit,
     ),
     (
         "own_stale/view_storage",

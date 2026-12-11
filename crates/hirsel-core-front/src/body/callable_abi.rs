@@ -479,6 +479,12 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             k += 1;
             values.push(value);
         }
+        let roots = region_abi::external_inputs(&child.p.decls, &child.t, params.iter().copied());
+        debug_assert_eq!(roots.len(), incoming.len() - k);
+        child.adapter_regions = roots
+            .into_iter()
+            .zip(incoming[k..].iter().copied())
+            .collect();
         let value = if let Some((f, types)) = item {
             let g = &child.p.fns[f];
             if g.path.package_is("core", "1")
@@ -707,6 +713,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 }
             }
         }
+        self.push_callable_region_witnesses(params, &[], &mut args, n)?;
         let args = PoolRange::push(&mut self.b.pools.args, args);
         let value = self.e.module.signatures[signature.index()]
             .results

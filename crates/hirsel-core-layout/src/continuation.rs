@@ -218,6 +218,7 @@ fn plan_field(shapes: &[Row], recipes: &[RecipeRow], ty: &FieldTy, at: u64) -> N
         | FieldTy::Ptr(_)
         | FieldTy::BorrowMut(_)
         | FieldTy::View(_)
+        | FieldTy::SealedBuilder(_)
         | FieldTy::Mut(_)
         | FieldTy::Locator(_) => Node::Empty,
         // Compact data is plain bytes inside its blob: nothing to clean (MEM-9).

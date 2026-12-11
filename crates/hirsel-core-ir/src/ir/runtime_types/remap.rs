@@ -23,8 +23,42 @@ impl RtOp {
                 rewrite(bytes);
                 rewrite(output);
             }
-            RtOp::InstalledBindings { output } | RtOp::AdoptBindings { output } => rewrite(output),
-            RtOp::RunnerCompute { output, input } | RtOp::RunnerGranted { output, input } => {
+            RtOp::WriterPush { input: output }
+            | RtOp::WriterLast { output }
+            | RtOp::WriterCompleted { output }
+            | RtOp::InstalledBindings { output }
+            | RtOp::AdoptBindings { output } => rewrite(output),
+            RtOp::WriterAppend { callback: row }
+            | RtOp::WriterCloseSequence { row }
+            | RtOp::WriterEmitPlain { input: row }
+            | RtOp::WriterCase { row, .. }
+            | RtOp::WriterFieldScalar { row, .. }
+            | RtOp::WriterFinishRecord { row, .. }
+            | RtOp::CloneLocator { row } => rewrite(row),
+            RtOp::BuildStream {
+                callback: input,
+                output,
+            }
+            | RtOp::FinishBuilder { input, output, .. }
+            | RtOp::SealBuilder { input, output }
+            | RtOp::FreezeSpan { input, output }
+            | RtOp::LocatorElement { input, output }
+            | RtOp::LocatorStep { input, output }
+            | RtOp::SeqIndexElement { input, output }
+            | RtOp::LocatorField { input, output, .. }
+            | RtOp::WriterField {
+                row: output,
+                callback: input,
+                ..
+            }
+            | RtOp::WriterFieldValue {
+                row: output, input, ..
+            }
+            | RtOp::SequenceOffsets { input, output }
+            | RtOp::WriterPlain { input, output, .. }
+            | RtOp::TextCopyIn { output, input }
+            | RtOp::RunnerCompute { output, input }
+            | RtOp::RunnerGranted { output, input } => {
                 rewrite(output);
                 rewrite(input);
             }
@@ -184,6 +218,9 @@ impl RtOp {
             | RtOp::StepRoom
             | RtOp::StepPaid
             | RtOp::StepEnter
+            | RtOp::WriterEmitLeaf(_)
+            | RtOp::WriterCloseText
+            | RtOp::WriterScalar
             | RtOp::StepRemaining
             | RtOp::StepEnterClamped
             | RtOp::StepLeave

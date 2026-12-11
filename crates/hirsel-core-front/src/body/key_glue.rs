@@ -74,10 +74,6 @@ impl KeyOp {
             place: PlaceTy::Declared(ty),
             loan: Loan::View,
         };
-        let out = |types: &[hirsel_core_layout::Row], ty| Param::Address {
-            place: scalar_abi::mut_place(types, ty),
-            loan: Loan::Mut,
-        };
         let mut params = vec![view(ty)];
         match self {
             Self::NeedsDrop => {
@@ -110,19 +106,7 @@ impl KeyOp {
                 params.push(view(ty))
             }
             Self::Clone | Self::Encode => {
-                if self == Self::Clone {
-                    params.push(out(&module.types, ty));
-                } else {
-                    let blob_row = blob_row_in(module, crate::layout::Blob::Buffer);
-                    params.extend([
-                        Param::Address {
-                            place: PlaceTy::Declared(blob_row),
-                            loan: Loan::Mut,
-                        },
-                        Param::Value(Ty::Scalar(Scalar::U64)),
-                    ]);
-                }
-                return Signature::new(params, vec![], None);
+                return blob::clone_or_encode_signature(module, self == Self::Clone, params, ty);
             }
         }
         let result = match self {
@@ -1060,22 +1044,11 @@ impl Derive<'_> {
         b: AddressId,
         different: BlockId,
     ) -> Result<(), &'static str> {
-        let blob_row = blob_carrier_row_in(self.module);
-        if self.recipes.len() < self.module.types.len() {
-            hirsel_core_layout::extend(&self.module.types, &mut self.recipes)
-                .map_err(|_| "blob carrier recipe is not built")?;
-        }
-        let u64t = Ty::Scalar(Scalar::U64);
-        let eight = c.constant(8);
-        let mut blobs = [AddressId(0); 2];
-        let mut ats = [ValueId(0); 2];
-        let mut widths = [ValueId(0); 2];
-        for (i, p) in [a, b].into_iter().enumerate() {
-            blobs[i] = c.word_field_addr(p, 0, PlaceTy::Declared(blob_row));
-            let a_at = c.word_field_addr(p, 1, PlaceTy::Value(u64t));
-            ats[i] = c.read_at(a_at, u64t);
-            widths[i] = Self::packed_word(c, blobs[i], eight, Scalar::U64);
-        }
+        let (left, left_at, left_width) = self.locator_window(c, a)?;
+        let (right, right_at, right_width) = self.locator_window(c, b)?;
+        let blobs = [left, right];
+        let ats = [left_at, right_at];
+        let widths = [left_width, right_width];
         self.order_packed(c, target, blobs, ats, widths, different)?;
         Ok(())
     }
@@ -1692,17 +1665,7 @@ impl Derive<'_> {
             // A located value hashes its packed encoding's values, as order and
             // equality read them (FORM #63, #65), never the locator.
             FieldTy::Locator(target) => {
-                let blob_row = blob_carrier_row_in(self.module);
-                if self.recipes.len() < self.module.types.len() {
-                    hirsel_core_layout::extend(&self.module.types, &mut self.recipes)
-                        .map_err(|_| "blob carrier recipe is not built")?;
-                }
-                let u64t = Ty::Scalar(Scalar::U64);
-                let blob = c.word_field_addr(p, 0, PlaceTy::Declared(blob_row));
-                let a_at = c.word_field_addr(p, 1, PlaceTy::Value(u64t));
-                let at = c.read_at(a_at, u64t);
-                let eight = c.constant(8);
-                let width = Self::packed_word(c, blob, eight, Scalar::U64);
+                let (blob, at, width) = self.locator_window(c, p)?;
                 self.fold_packed(c, target, blob, at, width, state)?;
             }
             _ => return Err("hashing this key recipe is not built"),
@@ -2655,180 +2618,105 @@ mod tests {
             (
                 "type t0 = own \"located\" { at:locator text }",
                 "static d0 = align 8 hex 050000000000000002000000000000000300616263",
-                vec![
-                    (0, "ptr(static d0)", "static d0"),
-                    (8, "u64", "const 21"),
-                    (16, "u64", "const 0"),
-                    (24, "u64", "const 16"),
-                ],
+                vec![],
                 None,
                 0xe2e227ca3979c07a,
             ),
             (
                 "type t0 = own \"located\" { at:locator fixed u64 }",
                 "static d0 = align 8 hex 12000000000000000200000000000000020007000000000000000900000000000000",
-                vec![
-                    (0, "ptr(static d0)", "static d0"),
-                    (8, "u64", "const 34"),
-                    (16, "u64", "const 0"),
-                    (24, "u64", "const 16"),
-                ],
+                vec![],
                 None,
                 0xd5db90606bcd1ba5,
             ),
             (
                 "type t0 = own \"located\" { at:locator seqspan u64 }",
                 "static d0 = align 8 hex 140000000000000002000000000000000200100007000000000000000900000000000000",
-                vec![
-                    (0, "ptr(static d0)", "static d0"),
-                    (8, "u64", "const 36"),
-                    (16, "u64", "const 0"),
-                    (24, "u64", "const 16"),
-                ],
+                vec![],
                 None,
                 0xd5db90606bcd1ba5,
             ),
             (
                 "type t0 = own \"located\" { at:locator indexed u64 }",
                 "static d0 = align 8 hex 18000000000000000200000000000000020010000700000000000000090000000000000000000800",
-                vec![
-                    (0, "ptr(static d0)", "static d0"),
-                    (8, "u64", "const 40"),
-                    (16, "u64", "const 0"),
-                    (24, "u64", "const 16"),
-                ],
+                vec![],
                 None,
                 0xd5db90606bcd1ba5,
             ),
             (
                 "type t0 = own \"located\" { at:locator t1 }\ntype t1 = compact u16 \"Native\" { a:indexed u64, tail:i8 }",
                 "static d0 = align 8 hex 19000000000000000200000000000000020010000700000000000000090000000000000000000800ff",
-                vec![
-                    (0, "ptr(static d0)", "static d0"),
-                    (8, "u64", "const 41"),
-                    (16, "u64", "const 0"),
-                    (24, "u64", "const 16"),
-                ],
+                vec![],
                 None,
                 0x26ae89defe6d5bf4,
             ),
             (
                 "type t0 = own \"located\" { at:locator text }",
                 "static d0 = align 8 hex 0700000000000000040000000000000003000000616263",
-                vec![
-                    (0, "ptr(static d0)", "static d0"),
-                    (8, "u64", "const 23"),
-                    (16, "u64", "const 0"),
-                    (24, "u64", "const 16"),
-                ],
+                vec![],
                 None,
                 0xe2e227ca3979c07a,
             ),
             (
                 "type t0 = own \"located\" { at:locator fixed u64 }",
                 "static d0 = align 8 hex 140000000000000004000000000000000200000007000000000000000900000000000000",
-                vec![
-                    (0, "ptr(static d0)", "static d0"),
-                    (8, "u64", "const 36"),
-                    (16, "u64", "const 0"),
-                    (24, "u64", "const 16"),
-                ],
+                vec![],
                 None,
                 0xd5db90606bcd1ba5,
             ),
             (
                 "type t0 = own \"located\" { at:locator seqspan u64 }",
                 "static d0 = align 8 hex 18000000000000000400000000000000020000001000000007000000000000000900000000000000",
-                vec![
-                    (0, "ptr(static d0)", "static d0"),
-                    (8, "u64", "const 40"),
-                    (16, "u64", "const 0"),
-                    (24, "u64", "const 16"),
-                ],
+                vec![],
                 None,
                 0xd5db90606bcd1ba5,
             ),
             (
                 "type t0 = own \"located\" { at:locator indexed u64 }",
                 "static d0 = align 8 hex 200000000000000004000000000000000200000010000000070000000000000009000000000000000000000008000000",
-                vec![
-                    (0, "ptr(static d0)", "static d0"),
-                    (8, "u64", "const 48"),
-                    (16, "u64", "const 0"),
-                    (24, "u64", "const 16"),
-                ],
+                vec![],
                 None,
                 0xd5db90606bcd1ba5,
             ),
             (
                 "type t0 = own \"located\" { at:locator t1 }\ntype t1 = compact u16 \"Native\" { a:indexed u64, tail:i8 }",
                 "static d0 = align 8 hex 210000000000000004000000000000000200000010000000070000000000000009000000000000000000000008000000ff",
-                vec![
-                    (0, "ptr(static d0)", "static d0"),
-                    (8, "u64", "const 49"),
-                    (16, "u64", "const 0"),
-                    (24, "u64", "const 16"),
-                ],
+                vec![],
                 None,
                 0x26ae89defe6d5bf4,
             ),
             (
                 "type t0 = own \"located\" { at:locator text }",
                 "static d0 = align 8 hex 0b0000000000000008000000000000000300000000000000616263",
-                vec![
-                    (0, "ptr(static d0)", "static d0"),
-                    (8, "u64", "const 27"),
-                    (16, "u64", "const 0"),
-                    (24, "u64", "const 16"),
-                ],
+                vec![],
                 None,
                 0xe2e227ca3979c07a,
             ),
             (
                 "type t0 = own \"located\" { at:locator fixed u64 }",
                 "static d0 = align 8 hex 18000000000000000800000000000000020000000000000007000000000000000900000000000000",
-                vec![
-                    (0, "ptr(static d0)", "static d0"),
-                    (8, "u64", "const 40"),
-                    (16, "u64", "const 0"),
-                    (24, "u64", "const 16"),
-                ],
+                vec![],
                 None,
                 0xd5db90606bcd1ba5,
             ),
             (
                 "type t0 = own \"located\" { at:locator seqspan u64 }",
                 "static d0 = align 8 hex 200000000000000008000000000000000200000000000000100000000000000007000000000000000900000000000000",
-                vec![
-                    (0, "ptr(static d0)", "static d0"),
-                    (8, "u64", "const 48"),
-                    (16, "u64", "const 0"),
-                    (24, "u64", "const 16"),
-                ],
+                vec![],
                 None,
                 0xd5db90606bcd1ba5,
             ),
             (
                 "type t0 = own \"located\" { at:locator indexed u64 }",
                 "static d0 = align 8 hex 30000000000000000800000000000000020000000000000010000000000000000700000000000000090000000000000000000000000000000800000000000000",
-                vec![
-                    (0, "ptr(static d0)", "static d0"),
-                    (8, "u64", "const 64"),
-                    (16, "u64", "const 0"),
-                    (24, "u64", "const 16"),
-                ],
+                vec![],
                 None,
                 0xd5db90606bcd1ba5,
             ),
             (
                 "type t0 = own \"located\" { at:locator t1 }\ntype t1 = compact u16 \"Native\" { a:indexed u64, tail:i8 }",
                 "static d0 = align 8 hex 31000000000000000800000000000000020000000000000010000000000000000700000000000000090000000000000000000000000000000800000000000000ff",
-                vec![
-                    (0, "ptr(static d0)", "static d0"),
-                    (8, "u64", "const 65"),
-                    (16, "u64", "const 0"),
-                    (24, "u64", "const 16"),
-                ],
+                vec![],
                 None,
                 0x26ae89defe6d5bf4,
             ),
@@ -2842,48 +2730,28 @@ mod tests {
             (
                 "type t0 = own \"located\" { at:locator fixed u8 }",
                 "static d0 = align 8 hex 050000000000000002000000000000000300616263",
-                vec![
-                    (0, "ptr(static d0)", "static d0"),
-                    (8, "u64", "const 21"),
-                    (16, "u64", "const 0"),
-                    (24, "u64", "const 16"),
-                ],
+                vec![],
                 None,
                 0xe2e227ca3979c07a,
             ),
             (
                 "type t0 = own \"located\" { at:locator seqspan u8 }",
                 "static d0 = align 8 hex 0700000000000000020000000000000003000300616263",
-                vec![
-                    (0, "ptr(static d0)", "static d0"),
-                    (8, "u64", "const 23"),
-                    (16, "u64", "const 0"),
-                    (24, "u64", "const 16"),
-                ],
+                vec![],
                 None,
                 0xe2e227ca3979c07a,
             ),
             (
                 "type t0 = own \"located\" { at:locator indexed u8 }",
                 "static d0 = align 8 hex 0d00000000000000020000000000000003000300616263000001000200",
-                vec![
-                    (0, "ptr(static d0)", "static d0"),
-                    (8, "u64", "const 29"),
-                    (16, "u64", "const 0"),
-                    (24, "u64", "const 16"),
-                ],
+                vec![],
                 None,
                 0xe2e227ca3979c07a,
             ),
             (
                 "type t0 = own \"located\" { at:locator t1 }\ntype t1 = compact u16 \"Tag\" | Empty { } | Value { n:u64 }",
                 "static d0 = align 8 hex 09000000000000000200000000000000010700000000000000",
-                vec![
-                    (0, "ptr(static d0)", "static d0"),
-                    (8, "u64", "const 25"),
-                    (16, "u64", "const 0"),
-                    (24, "u64", "const 16"),
-                ],
+                vec![],
                 None,
                 0x957b376efb4ab749,
             ),
@@ -2923,6 +2791,11 @@ mod tests {
                     v + 1
                 ));
             }
+            let located = matches!(&m.types[0].body, ShapeBody::Record(fs) if matches!(fs[0].ty, FieldTy::Locator(_)));
+            if located {
+                assert!(fields.is_empty());
+                stores.push_str("carrier a0 static_locator d0 offset 0\n");
+            }
             let result = fields.len() * 2;
             let u64_ = Ty::Scalar(Scalar::U64);
             let g = signature_id(
@@ -2939,6 +2812,9 @@ mod tests {
                 sig.0
             );
             let m = text::parse(&fixture).unwrap();
+            if located {
+                wf::module(&m).unwrap();
+            }
             let run = eval::run_map_hash(&m, FuncId(f as u32), &[], 0, [0; 16]).0;
             assert_eq!(run.outcome, eval::Outcome::Returned(vec![want]), "{types}");
             assert_eq!(run.used, 0);
@@ -3138,14 +3014,9 @@ mod located_order_tests {
                         f.0
                     )
                 } else {
-                    let blob_row = blob_carrier_row_in(&mut m);
-                    let len0 = a.len() + 16;
-                    let len1 = b.len() + 16;
                     format!(
-                        "{}\nsig g{sig} = () -> ({result})\ninst n{n} = app@1/located/check [] []\nfn f{row} = n{n} g{sig} {{\nslot s0=t0\nslot s1=t0\naddr a0=s0:t0\naddr a1=s1:t0\naddr a2=a0 field 0 field 0:t{}\naddr a3=a0 field 0 field 1:u64\naddr a4=a1 field 0 field 0:t{}\naddr a5=a1 field 0 field 1:u64\nb0:\nlive s0\nlive s1\naddress a0\naddress a1\nv0:u64=const 16\naddress a2\ncarrier a2 static d0 len {len0}\naddress a3\nstore a3,v0\naddress a4\ncarrier a4 static d1 len {len1}\naddress a5\nstore a5,v0\nv1:{result}=call f{} g{g} ({call})\nreturn v1\n}}\n",
+                        "{}\nsig g{sig} = () -> ({result})\ninst n{n} = app@1/located/check [] []\nfn f{row} = n{n} g{sig} {{\nslot s0=t0\nslot s1=t0\naddr a0=s0:t0\naddr a1=s1:t0\nb0:\nlive s0\nlive s1\naddress a0\naddress a1\ncarrier a0 static_locator d0 offset 0\ncarrier a1 static_locator d1 offset 0\nv0:{result}=call f{} g{g} ({call})\nreturn v0\n}}\n",
                         text::print(&m),
-                        blob_row.0,
-                        blob_row.0,
                         f.0
                     )
                 };

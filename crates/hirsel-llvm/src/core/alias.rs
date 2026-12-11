@@ -188,36 +188,12 @@ impl FunctionEmitter<'_> {
 // memory effects; no claim is made about a runtime call's access to Context.
 const STEP_ACCESS: usize = 5;
 const PROGRAM_ACCESS: usize = 6;
-const WRITER_STATE_ACCESS: usize = 8;
 // Program storage splits into the words of `seq` carriers and the scalar
 // leaves of declared fields, array elements and element buffers. A
 // collection's backing never holds its own carrier, so an element store leaves
 // every length and data pointer in place (Goose's typed kills, LLVM's TBAA).
 pub(super) const SEQ_WORD_ACCESS: usize = 11;
 pub(super) const DATA_ACCESS: usize = 12;
-pub(super) fn writer_state_memory(
-    module: &Module,
-    body: &hirsel_core_ir::Body,
-    mut address: AddressId,
-) -> Option<usize> {
-    let private = |place| {
-        matches!(place, PlaceTy::Declared(t) if matches!(module.types[t.index()].name.as_str(),
-        hirsel_core_ir::WRITER_STATE_SHAPE | hirsel_core_ir::WRITER_DEST_STATE_SHAPE))
-    };
-    loop {
-        let at = &body.addresses[address.index()];
-        if private(at.ty) {
-            return Some(WRITER_STATE_ACCESS);
-        }
-        match at.base {
-            AddressBase::Address(parent) => address = parent,
-            AddressBase::Slot(slot) => {
-                return private(body.slots[slot.index()]).then_some(WRITER_STATE_ACCESS);
-            }
-            AddressBase::Value(_) => return None,
-        }
-    }
-}
 pub(super) fn private_steps(sink: &mut dyn Sink) -> usize {
     for (id, items) in [
         (
@@ -236,14 +212,6 @@ pub(super) fn private_steps(sink: &mut dyn Sink) -> usize {
             4,
             vec![
                 MdItem::String("program storage".into()),
-                MdItem::Node(2),
-                MdItem::I64(0),
-            ],
-        ),
-        (
-            7,
-            vec![
-                MdItem::String("writer state".into()),
                 MdItem::Node(2),
                 MdItem::I64(0),
             ],
@@ -271,10 +239,6 @@ pub(super) fn private_steps(sink: &mut dyn Sink) -> usize {
         (
             DATA_ACCESS,
             vec![MdItem::Node(10), MdItem::Node(10), MdItem::I64(0)],
-        ),
-        (
-            WRITER_STATE_ACCESS,
-            vec![MdItem::Node(7), MdItem::Node(7), MdItem::I64(0)],
         ),
         (
             STEP_ACCESS,

@@ -423,7 +423,9 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                         address: address.0,
                     },
                     Inst::Read {
-                        result, address, ..
+                        result,
+                        address,
+                        mode: ReadMode::Bits | ReadMode::Take,
                     } if !matches!(ty(result), Ty::Vector(_)) => Op::Read {
                         result: result.0,
                         address: address.0,
@@ -631,14 +633,6 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                         1 => {
                             add_offset(&mut pieces, 8);
                             at = At::Decl(t);
-                        }
-                        _ => return None,
-                    },
-                    At::Locator => match field {
-                        0 => at = At::Carrier(0),
-                        1 => {
-                            add_offset(&mut pieces, 24);
-                            at = At::Other;
                         }
                         _ => return None,
                     },

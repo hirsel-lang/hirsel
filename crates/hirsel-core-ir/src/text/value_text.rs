@@ -38,6 +38,8 @@ impl ReadMode {
             Self::Take => "take",
             Self::DescriptorCode => "descriptor_code",
             Self::PackEntry => "pack_entry",
+            Self::LocatorAt => "locator_at",
+            Self::LocatorWidth => "locator_width",
         }
     }
 
@@ -47,6 +49,8 @@ impl ReadMode {
             Self::Take,
             Self::DescriptorCode,
             Self::PackEntry,
+            Self::LocatorAt,
+            Self::LocatorWidth,
         ]
         .into_iter()
         .find(|mode| mode.keyword() == word)

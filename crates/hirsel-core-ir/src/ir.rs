@@ -40,7 +40,10 @@ pub use closed::CLOSED;
 pub use host_op::{HostOp, host_drop_symbol};
 mod signature;
 pub use pointee::{CarrierKind, Pointee, PtId, TokenKind};
-pub use runtime_types::{RtOp, RtParam, RtPtr, RtSig, RtTy, Wait};
+pub use runtime_types::{
+    RtOp, RtParam, RtPtr, RtSig, RtTy, Wait, WriterBuild, WriterCallback, writer_build,
+    writer_callback,
+};
 pub use signature::{Held, Kept, KeptFrom, Loan, Param, Result_, Signature};
 pub use simd::{LaneMap, SimdOp, SimdTernaryOp};
 
@@ -880,11 +883,6 @@ pub enum Static {
     },
 }
 
-/// Compiler-owned writer bookkeeping, never reachable as source payload storage.
-pub const WRITER_STATE_SHAPE: &str = "$hirsel.writer.state";
-/// The same bookkeeping with the destination identity in its sixth word.
-pub const WRITER_DEST_STATE_SHAPE: &str = "$hirsel.writer.destination-state";
-
 /// One unit of emission.
 #[derive(serde::Deserialize, Clone, Debug, Default, Eq, PartialEq, Hash)]
 pub struct Module {
@@ -947,3 +945,22 @@ pub struct Module {
 
 mod serialization;
 pub use serialization::ModuleFormat;
+
+/// The result and the incoming writer must agree on the same region witness.
+pub fn writer_lookup_anchors() -> [Kept; 2] {
+    [
+        Kept {
+            into: Held::Result,
+            ..writer_input_anchor()
+        },
+        writer_input_anchor(),
+    ]
+}
+
+pub fn writer_input_anchor() -> Kept {
+    Kept {
+        into: Held::Input(0),
+        from: KeptFrom::Region(1),
+        fields: vec![],
+    }
+}

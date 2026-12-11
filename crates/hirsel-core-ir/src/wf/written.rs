@@ -97,6 +97,7 @@ fn touch(m: &Module, b: &Body, i: &Inst) -> Touch {
                 CarrierKind::Slice { from, .. }
                 | CarrierKind::Column { from, .. }
                 | CarrierKind::MapGroups { from }
+                | CarrierKind::LocatorWindow { from }
                 | CarrierKind::FrozenView { from } => {
                     let p = read(&mut t, from);
                     t.reads.extend(bytes(from, p));

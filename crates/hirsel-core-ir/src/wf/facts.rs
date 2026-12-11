@@ -633,9 +633,7 @@ pub(super) fn check(
                     // Ensure derived facts from recent instructions inside this block are closed.
                     close_lemmas(&mut st.val, &analysis.adds, &analysis.subs);
                     analysis.deduce_cases(&mut st);
-                    analysis
-                        .verify_inst(bi, &st, inst)
-                        .map_err(Error::Invalid)?;
+                    analysis.verify_inst(bi, &st, inst)?;
                 }
             }
             analysis.step_inst(&mut st, inst);

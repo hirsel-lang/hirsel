@@ -149,7 +149,10 @@ pub fn body(map: &mut impl Renumber, body: &mut Body) {
                 ..
             } => *ty = map.row(*ty),
             Inst::Carrier {
-                kind: CarrierKind::Static { data, .. } | CarrierKind::StaticComputed { data },
+                kind:
+                    CarrierKind::Static { data, .. }
+                    | CarrierKind::StaticLocator { data, .. }
+                    | CarrierKind::StaticComputed { data },
                 ..
             } => *data = map.data(*data),
             _ => {}

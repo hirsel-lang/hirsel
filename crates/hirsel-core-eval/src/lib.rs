@@ -37,6 +37,7 @@ mod host_io;
 mod instructions;
 mod memory;
 mod metering;
+mod writer_callback;
 pub use metering::{
     CompilerGrant, EntryObservations, StepMeter, run_args, run_args_with_meter, run_entry,
     run_entry_with_deadline, run_entry_with_grants, run_entry_with_meter, run_injected,
@@ -478,8 +479,6 @@ enum At {
     StorageRegion(usize, u32),
     /// One entry `(meta, k, v)` of `Map` carrier `i`.
     MapEntry(usize),
-    /// A 32-byte `Locator`: field 0 is `Seq(u8)` carrier @ 0, field 1 is `at: u64` @ 24.
-    Locator,
     /// A built-in 8-byte-word field (`FrozenBytes`): fields at `8 * f`.
     Words,
     /// A word of a `seq` field whose element has this logical size (FORM #113).
@@ -497,6 +496,7 @@ struct Machine<'m, H = WorldHost<'m>> {
     m: &'m Module,
     /// The module's layouts; a pure run borrows its [`PureModule`]'s.
     recipes: std::borrow::Cow<'m, [RecipeRow]>,
+    writer_tables: HashMap<RtOp, Arc<[u8]>>,
     show_programs: HashMap<cause_value::Shown, Vec<u8>>,
     mem: Blocks,
     root: Option<Limit>,

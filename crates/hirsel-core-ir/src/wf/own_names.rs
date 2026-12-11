@@ -827,7 +827,7 @@ pub(super) fn local_owned_slots(
 ) -> Result<Vec<bool>, Error> {
     let mut owned = Vec::new();
     scratch.reserve(&mut owned, b.slots.len())?;
-    owned.resize(b.slots.len(), sig.anchors.is_empty());
+    owned.resize(b.slots.len(), sig.result_anchors().next().is_none());
     for i in &b.insts {
         match *i {
             Inst::Drop { address, .. } => {
@@ -840,7 +840,7 @@ pub(super) fn local_owned_slots(
             Inst::Call { call } => {
                 let site = &b.calls[call.index()];
                 let csig = &m.signatures[site.signature.index()];
-                if csig.dest.is_some() && csig.anchors.is_empty() {
+                if csig.dest.is_some() && csig.result_anchors().next().is_none() {
                     let args = site.args.get(&b.pools.args).unwrap_or_default();
                     if let Some(&Arg::Address(d)) = args.first() {
                         for r in &n.addrs[d.index()] {

@@ -43,8 +43,9 @@ pub(super) mod dispatch;
 pub use dispatch::{CallOperation, GenericCall};
 mod names;
 mod signatures;
-use names::names_of;
+pub(super) use names::builtin_codec;
 pub use names::{NamePart, NameRecipe};
+use names::{builtin_codec_bound, names_of};
 
 /// The instance `identity` of the generic body `function` of `source`, whose type
 /// arguments are `arguments` (the closure of each, in parameter order): the closures'
@@ -269,21 +270,6 @@ pub const BUILTIN_CODEC_MAKERS: [&str; BUILTIN_CODECS.len()] = {
     makers
 };
 
-/// std's maker of the built-in type whose row is named `name`.
-pub(super) fn builtin_codec(name: &str) -> Option<&'static str> {
-    BUILTIN_CODECS
-        .iter()
-        .find_map(|&(row, maker, _)| (row == name).then_some(maker))
-}
-
-/// Built-in makers witness their implicit codec bound. A legacy
-/// protocol helper alone does not; nominal types get the bound from declarations.
-fn builtin_codec_bound(name: &str) -> bool {
-    BUILTIN_CODECS
-        .iter()
-        .any(|&(row, _, bound)| row == name && bound)
-}
-
 struct Substitution<'a> {
     module: &'a mut Module,
     rows: &'a mut Names,
@@ -318,6 +304,7 @@ impl Substitution<'_> {
                 Pointee::Place(p)
             }
             Pointee::Node(f) => Pointee::Node(self.field(&f, false)),
+            Pointee::Writer(f) => Pointee::Writer(self.field(&f, false)),
             Pointee::Storage(f) => Pointee::Storage(self.field(&f, false)),
             Pointee::Env(t) => Pointee::Env(self.ty(t)),
             Pointee::Function(g) => Pointee::Function(self.signature(g)),
@@ -546,6 +533,7 @@ impl Substitution<'_> {
             ),
             FieldTy::View(x) => crate::layout::view_field(self.field(x, compact)),
             FieldTy::Mut(x) => FieldTy::Mut(Box::new(self.field(x, compact))),
+            FieldTy::SealedBuilder(x) => FieldTy::SealedBuilder(Box::new(self.field(x, compact))),
             FieldTy::Locator(x) => FieldTy::Locator(Box::new(self.field(x, compact))),
             FieldTy::FixedSpan(x) => FieldTy::FixedSpan(Box::new(self.field(x, true))),
             FieldTy::SeqSpan(x) => FieldTy::SeqSpan(Box::new(self.field(x, true))),

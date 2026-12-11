@@ -24,6 +24,7 @@ use super::*;
 use hirsel_core_ir::{ArithMode, ArithOp, RaiseCause, RtOp};
 
 mod literals;
+mod text;
 
 const HEAD: u64 = 16;
 
@@ -55,7 +56,6 @@ enum Piece {
 #[derive(Default)]
 struct Sinks {
     over: Option<BlockId>,
-    failed: Option<BlockId>,
 }
 
 impl<'c, 'a> Cx<'c, 'a, '_> {
@@ -70,15 +70,8 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
     fn writer_state_type(&mut self, words: u64) -> TypeId {
         self.e.writer_state_row(words)
     }
-    fn writer_frame_type(&mut self) -> TypeId {
-        self.e.writer_frame_row()
-    }
     fn writer_state_ptr(&mut self, words: u64) -> Ty {
         let row = self.writer_state_type(words);
-        self.e.decl_ptr(row)
-    }
-    pub(super) fn writer_frame_ptr(&mut self) -> Ty {
-        let row = self.writer_frame_type();
         self.e.decl_ptr(row)
     }
     fn writer_state_slot(&mut self, words: u64, n: NodeId) -> AddressId {
@@ -131,68 +124,8 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         self.inst(Inst::Store { address: at, value }, n);
         Some(())
     }
-    fn frame_word(&mut self, frame: ValueId, field: u32, t: Ty, n: NodeId) -> ValueId {
-        let row = self.writer_frame_type();
-        let root = self.address(AddressBase::Value(frame), &[], PlaceTy::Declared(row), n);
-        let at = self.address(
-            AddressBase::Address(root),
-            &[Step::Field(field)],
-            PlaceTy::Value(t),
-            n,
-        );
-        self.read_bits(at, t, n)
-    }
-    fn put_frame_word(&mut self, frame: ValueId, field: u32, value: ValueId, n: NodeId) {
-        let row = self.writer_frame_type();
-        let root = self.address(AddressBase::Value(frame), &[], PlaceTy::Declared(row), n);
-        let t = self.b.values[value.index()];
-        let at = self.address(
-            AddressBase::Address(root),
-            &[Step::Field(field)],
-            PlaceTy::Value(t),
-            n,
-        );
-        self.inst(Inst::Store { address: at, value }, n);
-    }
     fn over(&mut self, sinks: &mut Sinks) -> BlockId {
         *sinks.over.get_or_insert_with(|| self.new_block(&[]))
-    }
-    /// An operand evaluated since `mark` made temporaries: until they end, a write
-    /// that does not fit leaves through a block that drops them first, so no drop
-    /// runs on a path where they were never made (LANG-6).
-    fn operand_over(&mut self, sinks: &mut Sinks, mark: usize) -> Option<(BlockId, BlockId)> {
-        if self.owner_mark() == mark || !self.live() {
-            return None;
-        }
-        let shared = self.over(sinks);
-        let mine = self.new_block(&[]);
-        sinks.over = Some(mine);
-        Some((mine, shared))
-    }
-    /// The operand's bytes are copied: its temporaries end here, and on its
-    /// overflow edge before the shared one.
-    fn end_operand(
-        &mut self,
-        sinks: &mut Sinks,
-        mark: usize,
-        over: Option<(BlockId, BlockId)>,
-        n: NodeId,
-    ) {
-        let Some((mine, shared)) = over else {
-            return;
-        };
-        sinks.over = Some(shared);
-        self.side(mine, |cx| {
-            cx.clean_temps(mark, n);
-            cx.jump(shared, &[], n);
-        });
-        self.end_owners(mark, None, true, n);
-    }
-    fn failed(&mut self, sinks: &mut Sinks, eid: TypeId) -> BlockId {
-        let err_ty = self.e.decl_ptr(eid);
-        *sinks
-            .failed
-            .get_or_insert_with(|| self.new_block(&[err_ty]))
     }
     pub(super) fn u64k(&mut self, k: u64, n: NodeId) -> Option<ValueId> {
         self.konst(Ty::Scalar(Scalar::U64), k, n)
@@ -308,50 +241,6 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         Some(())
     }
 
-    /// A new writer for a `ty` at the build's next byte, its header reserved.
-    fn new_frame(
-        &mut self,
-        state: ValueId,
-        ty: TyId,
-        sinks: &mut Sinks,
-        n: NodeId,
-    ) -> Option<ValueId> {
-        let u64t = Ty::Scalar(Scalar::U64);
-        let w = self.state_word(state, 24, u64t, n)?;
-        let start = match self.shape(ty) {
-            Shape::Text => self.reserve(state, w, sinks, n)?,
-            Shape::Seq | Shape::Indexed => {
-                let two = self.add(w, w, n);
-                self.reserve(state, two, sinks, n)?
-            }
-            Shape::Other => {
-                // A writer that reserves nothing still fails once the build has.
-                let zero = self.u64k(0, n)?;
-                self.reserve(state, zero, sinks, n)?
-            }
-        };
-        let frame_row = self.writer_frame_type();
-        let f = self.new_slot(PlaceTy::Declared(frame_row), n);
-        let zero = self.u64k(0, n)?;
-        for (i, v) in [state, start, zero, zero, zero].into_iter().enumerate() {
-            let t = self.b.values[v.index()];
-            let at = self.address(
-                AddressBase::Address(f),
-                &[Step::Field(i as u32)],
-                PlaceTy::Value(t),
-                n,
-            );
-            self.inst(
-                Inst::Store {
-                    address: at,
-                    value: v,
-                },
-                n,
-            );
-        }
-        Some(self.pointer(f, n))
-    }
-
     /// The `Result[_, BuildError]` slot of `result` and the `BuildError` row.
     fn build_result(&mut self, result: TyId, n: NodeId) -> Option<(AddressId, TypeId)> {
         let id = self.place_row(result, "a built-in result without a place is not built", n)?;
@@ -403,53 +292,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         self.put_word(AddressBase::Address(to), &ok, 0, id, n)?;
         self.put_word(AddressBase::Address(to), &ok, 8, start, n)
     }
-    fn poison_writer(&mut self, state: ValueId, n: NodeId) -> Option<()> {
-        let one = self.u64k(1, n)?;
-        self.store_state_word(state, 32, one, n)?;
-        // Admission bounds bytes by MAX-HEAD-7, so end is at most MAX-7.
-        // MAX is therefore above end; adding any positive size overflows,
-        // while a zero-size reservation fails the unchanged capacity test.
-        // Completed views use recorded frame offsets, never this cursor, and
-        // publication reads it only after checking the sticky error flag.
-        let stopped = self.u64k(u64::MAX, n)?;
-        self.store_state_word(state, 8, stopped, n)
-    }
-    /// End an operation: its sinks write their errors into `to` and mark the build
-    /// failed; everything continues at `join`.
-    fn close_sinks(
-        &mut self,
-        sinks: Sinks,
-        state: ValueId,
-        to: AddressId,
-        eid: TypeId,
-        join: BlockId,
-        n: NodeId,
-    ) -> Option<()> {
-        if let Some(over) = sinks.over {
-            self.start(over);
-            self.poison_writer(state, n)?;
-            let e = self.error_place(to, eid, n);
-            self.inst(
-                Inst::SetCase {
-                    address: e,
-                    case: 0,
-                },
-                n,
-            );
-            self.jump(join, &[], n);
-        }
-        if let Some(failed) = sinks.failed {
-            self.start(failed);
-            let from = self.block_params(failed)[0];
-            self.poison_writer(state, n)?;
-            let e = self.error_place(to, eid, n);
-            self.copy_to(e, from, eid, n);
-            self.jump(join, &[], n);
-        }
-        self.start(join);
-        Some(())
-    }
-    fn raise_bounds(&mut self, n: NodeId) {
+    pub(super) fn raise_bounds(&mut self, n: NodeId) {
         let cleanup = self.fail_to(n);
         self.end(
             Terminator::Raise {
@@ -491,100 +334,6 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         )))
     }
 
-    /// Call `f` (of type `fty`) with a new writer for a `ty`; continue once it returned
-    /// the child of that writer's completed value. Its error goes to `failed`.
-    #[allow(clippy::too_many_arguments)]
-    fn run_callback(
-        &mut self,
-        state: ValueId,
-        ty: TyId,
-        fty: TyId,
-        f: ValueId,
-        region: Option<ValueId>,
-        sinks: &mut Sinks,
-        n: NodeId,
-    ) -> Option<()> {
-        let u64t = Ty::Scalar(Scalar::U64);
-        let frame = self.new_frame(state, ty, sinks, n)?;
-        let r = match region {
-            Some(region) => self.call_lowered_in_region(fty, f, &[Some(frame)], region, n)?,
-            None => self.call_lowered(fty, f, &[Some(frame)], n)?,
-        };
-        let TyKind::Fn(_, rt, _, _) = self.t.kind(fty).clone() else {
-            self.gap(n, "a builder callback that is not a function is not built");
-            return None;
-        };
-        let rid = self.place_row(rt, "a built-in result without a place is not built", n)?;
-        let at = self.address(AddressBase::Value(r), &[], PlaceTy::Declared(rid), n);
-        let case = self.value(Ty::Scalar(Scalar::U32));
-        self.inst(
-            Inst::Case {
-                result: case,
-                address: at,
-            },
-            n,
-        );
-        let zero = self.konst(Ty::Scalar(Scalar::U32), 0, n)?;
-        let ok = self.test(CompareOp::Eq, case, zero, n);
-        let (good, bad) = (self.new_block(&[]), self.new_block(&[]));
-        self.branch(ok, good, bad, n);
-        self.start(bad);
-        let error = self.prelude("BuildError", n)?;
-        let error = self.t.mk(TyKind::Adt(error, vec![]));
-        let eid = self.place_row(error, "a build error without a place is not built", n)?;
-        let e = self.address(
-            AddressBase::Address(at),
-            &[Step::CaseField { case: 1, field: 0 }],
-            PlaceTy::Declared(eid),
-            n,
-        );
-        let e = self.pointer(e, n);
-        let failed = self.failed(sinks, eid);
-        self.jump(failed, &[e], n);
-        self.start(good);
-        let child = [Step::CaseField { case: 0, field: 0 }];
-        let id = self.word_at(AddressBase::Address(at), &child, 0, u64t, n)?;
-        let id = self.read_bits(id, u64t, n);
-        let offset = self.word_at(AddressBase::Address(at), &child, 8, u64t, n)?;
-        let offset = self.read_bits(offset, u64t, n);
-        let blob_addr = self.state_blob(state, n)?;
-        let blob = self.blob_data(blob_addr, n);
-        let blob_id = self.value(u64t);
-        self.inst(
-            Inst::Convert {
-                result: blob_id,
-                flag: None,
-                operand: blob,
-                mode: ConvertMode::PtrToInt,
-            },
-            n,
-        );
-        let start = self.frame_word(frame, 1, u64t, n);
-        let done = self.frame_word(frame, 3, u64t, n);
-        // MEM-4: the child must be the one of the frame handed out.
-        let same = self.test(CompareOp::Eq, id, blob_id, n);
-        self.or_bounds(same, n);
-        let here = self.test(CompareOp::Eq, offset, start, n);
-        self.or_bounds(here, n);
-        let zero = self.u64k(0, n)?;
-        let complete = self.test(CompareOp::Ne, done, zero, n);
-        self.or_bounds(complete, n);
-        Some(())
-    }
-
-    /// Complete the frame: its child `{blob, start}`.
-    fn complete(&mut self, frame: ValueId, n: NodeId) -> Option<(ValueId, ValueId)> {
-        let u64t = Ty::Scalar(Scalar::U64);
-        let state_ty = self.writer_state_ptr(5);
-        let state = self.frame_word(frame, 0, state_ty, n);
-        let blob_addr = self.state_blob(state, n)?;
-        let blob = self.blob_data(blob_addr, n);
-        let start = self.frame_word(frame, 1, u64t, n);
-        let one = self.u64k(1, n)?;
-        self.put_frame_word(frame, 3, one, n);
-        Some((blob, start))
-    }
-
     pub(super) fn is_emit(&self, f: usize) -> bool {
         let g = &self.p.fns[f];
         g.body.is_none()
@@ -593,195 +342,6 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             && g.path.0.name == "emit"
     }
 
-    /// Write a `ty` from operand `a` at the build's next byte (MEM-4): `emit(f)`, a
-    /// construction literal of a compact type, a view of a `String` for a `Text`, or a
-    /// value of a plain type. `writer` is the writer type the build's writers share.
-    fn write_operand(
-        &mut self,
-        state: ValueId,
-        writer: TyId,
-        ty: TyId,
-        a: NodeId,
-        sinks: &mut Sinks,
-    ) -> Option<()> {
-        // A field's anchor to its holder's region (MEM-6) is not part of its writer.
-        let ty = self.bare(ty);
-        if let Some((emit, head, f)) = self.emit_callback(a) {
-            let (_, types) = self.item.tree.callee_parts(head);
-            if !types.is_empty() {
-                let mut scratch = self.call_scratch.pop().unwrap_or_default();
-                let previous = self
-                    .diagnostic_callee
-                    .replace(calls::DiagnosticCallee::Named(emit));
-                let seeded = self.seed_call(emit, head, types, &mut scratch);
-                if seeded {
-                    self.coerce(ty, Want::new(scratch.found[0].unwrap()), a);
-                }
-                self.diagnostic_callee = previous;
-                self.call_scratch.push(scratch);
-                if !seeded {
-                    return None;
-                }
-            }
-            let fty = self.writer_fn(writer, ty)?;
-            let (_, fv) = self.expr(f, Some(Want::new(fty)));
-            return self.run_callback(state, ty, fty, fv?, None, sinks, a);
-        }
-        if let Some((d, _)) = self.compact_adt(ty) {
-            let Some((case, fields, labelled, args)) = self.literal_parts(a, d) else {
-                let _ = self.expr(a, None);
-                self.refuse(
-                    "MEM-4",
-                    a,
-                    "an emitted compact value is a construction literal of its type",
-                );
-                return None;
-            };
-            let plan = self.field_plan(a, fields, labelled, args)?;
-            // A streaming writer writes each field once at its final offset (MEM-4).
-            if let Some(s) = plan.iter().enumerate().find(|(i, s)| s.field != *i) {
-                let (field, at) = (&fields[s.0].name, s.1.arg);
-                let message = format!(
-                    "an emitted literal writes its fields in declaration order; `{field}` is next"
-                );
-                self.refuse("MEM-4", at, message);
-                return None;
-            }
-            let ftys = self.compact_fields(ty, case);
-            let ftys = self.named(
-                ftys,
-                "an emitted literal of a type without fields is not built",
-                a,
-            )?;
-            if let Some(c) = case {
-                let cases = self.variant_cases(ty);
-                let s = Self::tag_scalar(self.named(
-                    cases,
-                    "an emitted case of a type without cases is not built",
-                    a,
-                )?);
-                let size = self.u64k(s.size(), a)?;
-                let at = self.reserve(state, size, sinks, a)?;
-                let tag = self.konst(Ty::Scalar(s), u64::from(c), a)?;
-                let blob = self.state_blob(state, a)?;
-                self.store_at(blob, at, tag, a)?;
-            }
-            for s in plan {
-                self.write_operand(state, writer, ftys[s.field], s.operand, sinks)?;
-            }
-            return Some(());
-        }
-        match self.shape(ty) {
-            Shape::Text => {
-                let mark = self.owner_mark();
-                let s = self.string_view(a)?;
-                let over = self.operand_over(sinks, mark);
-                let w = self.state_word(state, 24, Ty::Scalar(Scalar::U64), a)?;
-                let len = self.get_word(AddressBase::Value(s), 8, Ty::Scalar(Scalar::U64), a)?;
-                let k = self.add(w, len, a);
-                let at = self.reserve(state, k, sinks, a)?;
-                let blob = self.state_blob(state, a)?;
-                self.put_w(blob, at, w, len, a)?;
-                let data = self.add(at, w, a);
-                self.copy_string(blob, data, s, len, a)?;
-                self.end_operand(sinks, mark, over, a);
-                Some(())
-            }
-            Shape::Seq | Shape::Indexed => {
-                let _ = self.expr(a, None);
-                self.refuse("MEM-4", a, "a sequence is written through `emit(f)`");
-                None
-            }
-            Shape::Other if self.role_of(ty).is_some_and(|r| r.0 == Role::FixedSpan) => {
-                self.write_span(state, ty, a, sinks)
-            }
-            Shape::Other => {
-                let (_, v) = self.expr(a, expect(ty));
-                let v = v?;
-                if let Some(size) = self.packed_plain_size(ty) {
-                    let k = self.u64k(size, a)?;
-                    let at = self.reserve(state, k, sinks, a)?;
-                    let blob = self.state_blob(state, a)?;
-                    let r = self.rep_at(ty, a)?;
-                    return self.encode_plain(blob, at, ty, r, v, a);
-                }
-                self.gap(a, "this field of an emitted literal is not built");
-                None
-            }
-        }
-    }
-    /// Write a `FixedSpan[T]` from a view of a `List[T]` (MEM-4, MEM-12): one fit check
-    /// for the `W`-wide count and the elements at `T`'s packed stride, then the count and
-    /// each element encoded in order.
-    fn write_span(&mut self, state: ValueId, ty: TyId, a: NodeId, sinks: &mut Sinks) -> Option<()> {
-        let u64t = Ty::Scalar(Scalar::U64);
-        let elem = self.role_of(ty).and_then(|(_, xs)| xs.first().copied());
-        let elem = self.named(elem, "a fixed span without an element type is not built", a)?;
-        let list = self.prelude("List", a)?;
-        let list = self.t.mk(TyKind::Adt(list, vec![elem]));
-        let mark = self.owner_mark();
-        let (t, v) = self.operand(a, expect(list));
-        self.coerce(t, Want::new(list), a);
-        let xs = v?;
-        let Some(packed) = self.packed_plain_size(elem) else {
-            self.unencoded_element(elem, a);
-            return None;
-        };
-        let r = self.rep_at(elem, a)?;
-        let over = self.operand_over(sinks, mark);
-        let list_carrier = self.list_carrier(elem, a)?;
-        let count = self.carrier_word(xs, list_carrier, SeqWord::Len, a);
-        let w = self.state_word(state, 24, u64t, a)?;
-        let stride = self.u64k(packed, a)?;
-        let bytes = self.mul(count, stride, a);
-        let k = self.add(w, bytes, a);
-        let at = self.reserve(state, k, sinks, a)?;
-        let blob = self.state_blob(state, a)?;
-        self.put_w(blob, at, w, count, a)?;
-        let first = self.add(at, w, a);
-        let zero = self.u64k(0, a)?;
-        let head = self.new_block(&[u64t]);
-        let (body, done) = (self.new_block(&[]), self.new_block(&[]));
-        self.jump(head, &[zero], a);
-        self.start(head);
-        let i = self.block_params(head)[0];
-        let cur_len = self.carrier_word(xs, list_carrier, SeqWord::Len, a);
-        let more = self.test(CompareOp::Lt, i, cur_len, a);
-        self.branch(more, body, done, a);
-        self.start(body);
-        let x = match r {
-            Rep::Scalar(t) => {
-                let place = self.carrier_deref_index(xs, list_carrier, i, PlaceTy::Value(t), a);
-                let x = self.value(t);
-                self.inst(
-                    Inst::Read {
-                        result: x,
-                        address: place,
-                        mode: ReadMode::Bits,
-                    },
-                    a,
-                );
-                x
-            }
-            Rep::Place(id) => {
-                let place = self.carrier_deref_index(xs, list_carrier, i, PlaceTy::Declared(id), a);
-                self.pointer(place, a)
-            }
-            _ => {
-                self.unencoded_element(elem, a);
-                return None;
-            }
-        };
-        let off = self.mul(i, stride, a);
-        let to = self.add(first, off, a);
-        self.encode_plain(blob, to, elem, r, x, a)?;
-        let one = self.u64k(1, a)?;
-        let next = self.add(i, one, a);
-        self.jump(head, &[next], a);
-        self.start(done);
-        self.end_operand(sinks, mark, over, a);
-        Some(())
-    }
     /// Copy the `len` bytes of the `String` that `s` points at to `blob + at`.
     fn copy_string(
         &mut self,
@@ -895,27 +455,300 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             let _ = self.expr(x, None);
             return None;
         }
-        let (to, eid) = self.build_result(result, n)?;
-        let state_ty = self.writer_state_ptr(5);
-        let state = self.frame_word(frame, 0, state_ty, n);
-        let mut sinks = Sinks::default();
-        let join = self.new_block(&[]);
-        if shape == Shape::Text {
-            // The header was reserved with the writer; the bytes follow it.
+        let (_, args) = self.role_of(wty)?;
+        let region = self.lexical_region(args[1], n)?;
+        let bare = self.bare(ty);
+        if let TyKind::Scalar(s) = *self.t.kind(bare) {
             let mark = self.owner_mark();
-            let s = self.string_view(x)?;
-            let over = self.operand_over(&mut sinks, mark);
-            self.push_bytes(state, s, &mut sinks, n)?;
-            self.end_operand(&mut sinks, mark, over, n);
-            self.close_text(frame, n)?;
-        } else {
-            self.write_operand(state, wty, ty, x, &mut sinks)?;
+            let (_, value) = self.expr(x, expect(ty));
+            let value = value?;
+            let input = self.new_slot(PlaceTy::Value(Ty::Scalar(s)), n);
+            self.inst(
+                Inst::Store {
+                    address: input,
+                    value,
+                },
+                n,
+            );
+            self.end_owners(mark, None, true, n);
+            return self.emit_leaf(frame, region, s, input, result, n);
         }
-        let (blob, start) = self.complete(frame, n)?;
-        self.ok_child(to, blob, start, n)?;
-        self.jump(join, &[], n);
-        self.close_sinks(sinks, state, to, eid, join, n)?;
-        Some(self.pointer(to, n))
+        if shape == Shape::Text {
+            let mark = self.owner_mark();
+            let text = self.string_view(x)?;
+            self.append_text(frame, region, text, false, n)?;
+            self.end_owners(mark, None, true, n);
+            return self.finish_writer(
+                frame,
+                region,
+                hirsel_core_ir::RtOp::WriterCloseText,
+                result,
+                n,
+            );
+        }
+        if let Some((d, _)) = self.compact_adt(bare) {
+            return self.emit_compact(frame, region, wty, bare, d, x, result, n);
+        }
+        if let Some((Role::FixedSpan, span_args)) = self.role_of(bare) {
+            let elem = self.named(
+                span_args.first().copied(),
+                "a fixed span without an element type is not built",
+                x,
+            )?;
+            if self.packed_plain_size(elem).is_none() {
+                self.unencoded_element(elem, x);
+                return None;
+            }
+            let list = self.prelude("List", x)?;
+            let list = self.t.mk(TyKind::Adt(list, vec![elem]));
+            let mark = self.owner_mark();
+            let (t, v) = self.operand(x, expect(list));
+            self.coerce(t, Want::new(list), x);
+            let xs = v?;
+            let input = self.pointer_row(xs)?;
+            let src = self.address(AddressBase::Value(xs), &[], PlaceTy::Declared(input), x);
+            let out = self.emit_plain_writer(frame, region, input, src, result, n)?;
+            self.end_owners(mark, None, true, x);
+            return Some(out);
+        }
+        if self.packed_plain_size(bare).is_some() {
+            let mark = self.owner_mark();
+            let (_, v) = self.expr(x, expect(ty));
+            let (input, src) = match self.rep_at(bare, x)? {
+                Rep::Place(input) => {
+                    let v = v?;
+                    let src = self.address(AddressBase::Value(v), &[], PlaceTy::Declared(input), x);
+                    (input, src)
+                }
+                Rep::None => {
+                    let input =
+                        self.place_row(bare, "a plain emitted value requires a place", x)?;
+                    let src = self.new_slot(PlaceTy::Declared(input), x);
+                    (input, src)
+                }
+                Rep::Scalar(Ty::Scalar(s)) => {
+                    let v = v?;
+                    let slot = self.new_slot(PlaceTy::Value(Ty::Scalar(s)), x);
+                    self.inst(
+                        Inst::Store {
+                            address: slot,
+                            value: v,
+                        },
+                        x,
+                    );
+                    self.end_owners(mark, None, true, x);
+                    return self.emit_leaf(frame, region, s, slot, result, n);
+                }
+                Rep::Scalar(_) => {
+                    self.gap(x, "this emitted value is not built");
+                    return None;
+                }
+            };
+            let out = self.emit_plain_writer(frame, region, input, src, result, n)?;
+            self.end_owners(mark, None, true, x);
+            return Some(out);
+        }
+        self.gap(x, "this emitted value is not built");
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_compact(
+        &mut self,
+        frame: ValueId,
+        region: ValueId,
+        wty: TyId,
+        ty: TyId,
+        d: DeclId,
+        a: NodeId,
+        result: TyId,
+        n: NodeId,
+    ) -> Option<ValueId> {
+        let Some(Pointee::Writer(FieldTy::Inline(row))) =
+            self.e.pointee_of(self.b.values[frame.index()]).cloned()
+        else {
+            return None;
+        };
+        let row = TypeId(row.0);
+        let Some((case, fields, labelled, args)) = self.literal_parts(a, d) else {
+            let _ = self.expr(a, None);
+            self.refuse(
+                "MEM-4",
+                a,
+                "an emitted compact value is a construction literal of its type",
+            );
+            return None;
+        };
+        let plan = self.field_plan(a, fields, labelled, args)?;
+        // A streaming writer writes each field once at its final offset (MEM-4).
+        if let Some(s) = plan.iter().enumerate().find(|(i, s)| s.field != *i) {
+            let (field, at) = (&fields[s.0].name, s.1.arg);
+            let message = format!(
+                "an emitted literal writes its fields in declaration order; `{field}` is next"
+            );
+            self.refuse("MEM-4", at, message);
+            return None;
+        }
+        let ftys = self.compact_fields(ty, case);
+        let ftys = self.named(
+            ftys,
+            "an emitted literal of a type without fields is not built",
+            a,
+        )?;
+        let case_index = case.unwrap_or(0);
+        let finish = self.new_block(&[]);
+        if let Some(c) = case {
+            let fit = self.writer_case(frame, region, row, c, a)?;
+            let ok = self.read_bits(fit, Ty::Scalar(Scalar::Bool), a);
+            let next = self.new_block(&[]);
+            self.branch(ok, next, finish, a);
+            self.start(next);
+        }
+        for s in plan {
+            let field = s.field as u32;
+            let fty = self.bare(ftys[s.field]);
+            let operand = s.operand;
+            let mark = self.owner_mark();
+            let fit = if let Some((emit, head, f)) = self.emit_callback(operand) {
+                let (_, types) = self.item.tree.callee_parts(head);
+                if !types.is_empty() {
+                    let mut scratch = self.call_scratch.pop().unwrap_or_default();
+                    let previous = self
+                        .diagnostic_callee
+                        .replace(calls::DiagnosticCallee::Named(emit));
+                    let seeded = self.seed_call(emit, head, types, &mut scratch);
+                    if seeded {
+                        self.coerce(fty, Want::new(scratch.found[0].unwrap()), operand);
+                    }
+                    self.diagnostic_callee = previous;
+                    self.call_scratch.push(scratch);
+                    if !seeded {
+                        return None;
+                    }
+                }
+                let fty_fn = self.writer_fn(wty, fty)?;
+                let (_, fv) = self.expr(f, Some(Want::new(fty_fn)));
+                let fv = fv?;
+                let callback = self.place_row(
+                    fty_fn,
+                    "a scoped writer callback needs a closure place",
+                    operand,
+                )?;
+                let closure = self.address(
+                    AddressBase::Value(fv),
+                    &[],
+                    PlaceTy::Declared(callback),
+                    operand,
+                );
+                self.writer_field_callback(
+                    frame, region, row, case_index, field, callback, closure, operand,
+                )?
+            } else if self.compact_adt(fty).is_some() {
+                let _ = self.expr(operand, None);
+                self.refuse(
+                    "MEM-4",
+                    operand,
+                    "a nested compact field is written through `emit(f)`",
+                );
+                return None;
+            } else if matches!(self.shape(fty), Shape::Seq | Shape::Indexed) {
+                let _ = self.expr(operand, None);
+                self.refuse("MEM-4", operand, "a sequence is written through `emit(f)`");
+                return None;
+            } else if self.shape(fty) == Shape::Text {
+                let s = self.string_view(operand)?;
+                let input = self.pointer_row(s)?;
+                let src = self.address(
+                    AddressBase::Value(s),
+                    &[],
+                    PlaceTy::Declared(input),
+                    operand,
+                );
+                self.writer_field_value(frame, region, row, case_index, field, input, src, operand)?
+            } else if let Some((Role::FixedSpan, span_args)) = self.role_of(fty) {
+                let elem = self.named(
+                    span_args.first().copied(),
+                    "a fixed span without an element type is not built",
+                    operand,
+                )?;
+                if self.packed_plain_size(elem).is_none() {
+                    self.unencoded_element(elem, operand);
+                    return None;
+                }
+                let list = self.prelude("List", operand)?;
+                let list = self.t.mk(TyKind::Adt(list, vec![elem]));
+                let (t, v) = self.operand(operand, expect(list));
+                self.coerce(t, Want::new(list), operand);
+                let xs = v?;
+                let input = self.pointer_row(xs)?;
+                let src = self.address(
+                    AddressBase::Value(xs),
+                    &[],
+                    PlaceTy::Declared(input),
+                    operand,
+                );
+                self.writer_field_value(frame, region, row, case_index, field, input, src, operand)?
+            } else if let TyKind::Scalar(scalar) = *self.t.kind(fty) {
+                let (_, v) = self.expr(operand, expect(fty));
+                let v = v?;
+                let slot = self.new_slot(PlaceTy::Value(Ty::Scalar(scalar)), operand);
+                self.inst(
+                    Inst::Store {
+                        address: slot,
+                        value: v,
+                    },
+                    operand,
+                );
+                self.writer_field_scalar(
+                    frame, region, row, case_index, field, scalar, slot, operand,
+                )?
+            } else if self.packed_plain_size(fty).is_some() {
+                let (_, v) = self.expr(operand, expect(fty));
+                let (input, src) = match self.rep_at(fty, operand)? {
+                    Rep::Place(input) => {
+                        let v = v?;
+                        let src = self.address(
+                            AddressBase::Value(v),
+                            &[],
+                            PlaceTy::Declared(input),
+                            operand,
+                        );
+                        (input, src)
+                    }
+                    Rep::None => {
+                        let input =
+                            self.place_row(fty, "a plain emitted field requires a place", operand)?;
+                        let src = self.new_slot(PlaceTy::Declared(input), operand);
+                        (input, src)
+                    }
+                    Rep::Scalar(_) => {
+                        self.gap(operand, "this field of an emitted literal is not built");
+                        return None;
+                    }
+                };
+                self.writer_field_value(frame, region, row, case_index, field, input, src, operand)?
+            } else {
+                self.gap(operand, "this field of an emitted literal is not built");
+                return None;
+            };
+            self.end_owners(mark, None, true, operand);
+            let ok = self.read_bits(fit, Ty::Scalar(Scalar::Bool), operand);
+            let next = self.new_block(&[]);
+            self.branch(ok, next, finish, operand);
+            self.start(next);
+        }
+        self.jump(finish, &[], n);
+        self.start(finish);
+        self.finish_writer(
+            frame,
+            region,
+            hirsel_core_ir::RtOp::WriterFinishRecord {
+                row,
+                case: case_index,
+            },
+            result,
+            n,
+        )
     }
     /// A pointer to the `String` a `Text` is written from: a place is viewed for the
     /// copy, never moved (OWN-7); any other operand is a `String` value.
@@ -926,32 +759,6 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         self.coerce(t, Want::new(string), a);
         v
     }
-    fn push_bytes(
-        &mut self,
-        state: ValueId,
-        s: ValueId,
-        sinks: &mut Sinks,
-        n: NodeId,
-    ) -> Option<()> {
-        let len = self.get_word(AddressBase::Value(s), 8, Ty::Scalar(Scalar::U64), n)?;
-        let at = self.reserve(state, len, sinks, n)?;
-        let blob = self.state_blob(state, n)?;
-        self.copy_string(blob, at, s, len, n)
-    }
-    /// Write a `Text` frame's byte count into its reserved header.
-    fn close_text(&mut self, frame: ValueId, n: NodeId) -> Option<()> {
-        let u64t = Ty::Scalar(Scalar::U64);
-        let state_ty = self.writer_state_ptr(5);
-        let state = self.frame_word(frame, 0, state_ty, n);
-        let blob = self.state_blob(state, n)?;
-        let used = self.state_word(state, 8, u64t, n)?;
-        let w = self.state_word(state, 24, u64t, n)?;
-        let start = self.frame_word(frame, 1, u64t, n);
-        let body = self.add(start, w, n);
-        let len = self.word_op(BinaryOp::Sub, used, body, n);
-        self.put_w(blob, start, w, len, n)
-    }
-
     /// `writer.*`, `text.*`, `build_stream_in`, `finish` and `finish_trim`.
     pub(super) fn writer_op(
         &mut self,
@@ -979,55 +786,37 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 self.build_stream_in(tys[0], vals[0]?, vals[1]?, fty, vals[2]?, result, n)
             }
             ("core", "finish" | "finish_trim") => {
-                let u64t = Ty::Scalar(Scalar::U64);
                 let builder = vals[0]?;
-                let Some(Pointee::Place(b_place)) =
-                    self.e.pointee_of(self.b.values[builder.index()]).cloned()
-                else {
-                    return None;
-                };
-                let blob_row = self.e.blob_carrier_row();
-                let b_root = self.address(AddressBase::Value(builder), &[], b_place, n);
-                let blob = self.address(
-                    AddressBase::Address(b_root),
-                    &[Step::Field(0)],
-                    PlaceTy::Declared(blob_row),
+                let region = self.lexical_region(tys[1], n)?;
+                let input = self.pointer_row(builder)?;
+                let output = self.place_row(result, "a finished builder requires a locator", n)?;
+                let from = self.address(
+                    AddressBase::Value(builder),
+                    &[],
+                    PlaceTy::Declared(input),
                     n,
                 );
-                let field = |cx: &mut Self, index, ty| {
-                    let at = cx.address(
-                        AddressBase::Address(b_root),
-                        &[Step::Field(index)],
-                        PlaceTy::Value(ty),
-                        n,
-                    );
-                    cx.read_bits(at, ty, n)
+                let op = RtOp::FinishBuilder {
+                    input,
+                    output,
+                    trim: name == "finish_trim",
                 };
-                let root = field(self, 1, u64t);
-                if name == "finish_trim" {
-                    let used = field(self, 2, u64t);
-                    let region_ty = self.e.token_ptr(IrTokenKind::Region);
-                    let region = field(self, 3, region_ty);
-                    let entry = field(self, 4, u64t);
-                    let len = self.blob_len(blob, n);
-                    let head = self.u64k(HEAD, n)?;
-                    let budget = self.word_op(BinaryOp::Sub, len, head, n);
-                    let previous = self.round8(budget, n)?;
-                    let charge = self.round8(used, n)?;
-                    let block = self.blob_data(blob, n);
-                    self.inst(
-                        Inst::Trim {
-                            block,
-                            region,
-                            entry,
-                            previous,
-                            charge,
-                        },
-                        n,
-                    );
-                }
-                let to = self.new_locator(tys[0], blob, root, Transfer::Plain, n)?;
-                Some(self.pointer(to, n))
+                self.build_call(
+                    output,
+                    op,
+                    vec![
+                        (
+                            Param::Address {
+                                place: PlaceTy::Declared(input),
+                                loan: Loan::Take,
+                            },
+                            Arg::Address(from),
+                        ),
+                        (self.region_param(region)?, Arg::Value(region)),
+                    ],
+                    hirsel_core_ir::writer_lookup_anchors().to_vec(),
+                    n,
+                )
             }
             ("writer", "append") => {
                 let shape = self.shape(tys[0]);
@@ -1040,34 +829,35 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                     );
                     return None;
                 }
-                let frame = self.read_writer(vals[0]?, n);
+                let frame = vals[0]?;
+                let region = self.lexical_region(tys[2], n)?;
                 let fty = subst(&mut self.t, g.params[1].ty, tys);
-                self.append(frame, tys[1], fty, vals[1]?, result, n)
+                self.append(frame, region, fty, vals[1]?, result, n)
             }
-            ("writer", "scalar") => {
-                let frame = self.read_writer(vals[0]?, n);
-                self.writer_scalar(frame, vals[1]?, result, n)
+            ("writer", name @ ("scalar" | "push")) => {
+                let region = self.lexical_region(tys[0], n)?;
+                let fit = self.append_text(vals[0]?, region, vals[1]?, name == "scalar", n)?;
+                self.writer_result(result, fit, None, n)
             }
-            ("writer", "push") => {
-                let frame = self.read_writer(vals[0]?, n);
-                let (to, eid) = self.build_result(result, n)?;
-                let state_ty = self.writer_state_ptr(5);
-                let state = self.frame_word(frame, 0, state_ty, n);
-                let mut sinks = Sinks::default();
-                let join = self.new_block(&[]);
-                self.push_bytes(state, vals[1]?, &mut sinks, n)?;
-                self.inst(
-                    Inst::SetCase {
-                        address: to,
-                        case: 0,
-                    },
-                    n,
-                );
-                self.jump(join, &[], n);
-                self.close_sinks(sinks, state, to, eid, join, n)?;
-                Some(self.pointer(to, n))
+            ("writer", "close") => {
+                let region = self.lexical_region(tys[1], n)?;
+                let op = match self.shape(tys[0]) {
+                    Shape::Text => hirsel_core_ir::RtOp::WriterCloseText,
+                    Shape::Seq | Shape::Indexed => {
+                        let row = self.place_row(tys[0], "sequence requires a locator row", n)?;
+                        hirsel_core_ir::RtOp::WriterCloseSequence { row }
+                    }
+                    _ => {
+                        self.refuse(
+                            "MEM-4",
+                            n,
+                            "`writer.close` completes a `Text` or a sequence",
+                        );
+                        return None;
+                    }
+                };
+                self.finish_writer(vals[0]?, region, op, result, n)
             }
-            ("writer", "close") => self.close(tys[0], vals[0]?, result, n),
             ("writer", op @ ("completed" | "last_completed")) => {
                 let shape = self.shape(tys[0]);
                 let elem = self.role_of(tys[0]).and_then(|r| r.1.first().copied());
@@ -1084,8 +874,40 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 } else {
                     None
                 };
-                let frame = self.read_writer(vals[0]?, n);
-                self.completed(frame, tys[1], index, result, n)
+                let frame = vals[0]?;
+                let region = self.lexical_region(tys[2], n)?;
+                let last = index.is_none();
+                if self.is_locator(tys[1]) {
+                    let output =
+                        self.place_row(result, "a completed locator requires an Option place", n)?;
+                    let op = if last {
+                        hirsel_core_ir::RtOp::WriterLast { output }
+                    } else {
+                        hirsel_core_ir::RtOp::WriterCompleted { output }
+                    };
+                    let to = self.writer_lookup(frame, region, index, output, op, n)?;
+                    Some(self.pointer(to, n))
+                } else {
+                    let input = self.place_row(tys[0], "sequence requires a locator row", n)?;
+                    let output = self.e.blob_carrier_row();
+                    let index = match index {
+                        Some(i) => i,
+                        None => self.u64k(0, n)?,
+                    };
+                    let blob = self.writer_lookup(
+                        frame,
+                        region,
+                        Some(index),
+                        output,
+                        hirsel_core_ir::RtOp::WriterPlain {
+                            input,
+                            output,
+                            last,
+                        },
+                        n,
+                    )?;
+                    self.completed_plain(blob, tys[1], result, n)
+                }
             }
             ("text", "len") => {
                 let (blob, at, w) = self.locator(vals[0]?, n)?;
@@ -1109,215 +931,25 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         result: TyId,
         n: NodeId,
     ) -> Option<ValueId> {
-        let u64t = Ty::Scalar(Scalar::U64);
         let ty = self.bare(ty);
-        let head = self.u64k(HEAD, n)?;
-        let blob_ty = self.e.byte_storage_ptr();
-        let blob_row = self.e.blob_carrier_row();
         let rid = self.place_row(result, "a built-in result without a place is not built", n)?;
         let to = self.new_slot(PlaceTy::Declared(rid), n);
-        if matches!(self.role_of(ty), Some((Role::SeqIndex, _))) {
-            // An index holds a reference to the same sequence and its own offset table.
-            let Some(Pointee::Place(from_place)) =
-                self.e.pointee_of(self.b.values[from.index()]).cloned()
-            else {
-                return None;
-            };
-            let from_root = self.address(AddressBase::Value(from), &[], from_place, n);
-            let from_seq_blob = self.address(
-                AddressBase::Address(from_root),
-                &[Step::Field(0), Step::Field(0)],
-                PlaceTy::Declared(blob_row),
-                n,
-            );
-            let from_seq_at_addr = self.address(
-                AddressBase::Address(from_root),
-                &[Step::Field(0), Step::Field(1)],
-                PlaceTy::Value(u64t),
-                n,
-            );
-            let from_seq_at = self.read_bits(from_seq_at_addr, u64t, n);
-            let from_offs_blob = self.address(
-                AddressBase::Address(from_root),
-                &[Step::Field(1), Step::Field(0)],
-                PlaceTy::Declared(blob_row),
-                n,
-            );
-            let count = self.blob_get_u64(from_offs_blob, 16, n)?;
-            let eight = self.u64k(8, n)?;
-            let slots = self.mul(count, eight, n);
-            let size = self.add_k(slots, 24, n)?;
-            let charge = self.round8(size, n)?;
-            let block = self.value(blob_ty);
-            let available = self.value(u64t);
-            self.inst(
-                Inst::Alloc {
-                    result: block,
-                    available,
-                    region_entry: None,
-                    kind: AllocKind::Region,
-                    place: AllocPlace::Region(region),
-                    charge,
-                    overflow: None,
-                    size: AllocSize::Bytes(size),
-                    align: 8,
-                },
-                n,
-            );
-            let null = self.konst(blob_ty, 0, n)?;
-            let admitted = self.test(CompareOp::Ne, block, null, n);
-            self.raise_unless(admitted, charge, available, n);
-            let to_seq_blob = self.address(
-                AddressBase::Address(to),
-                &[Step::Field(0), Step::Field(0)],
-                PlaceTy::Declared(blob_row),
-                n,
-            );
-            self.inst(
-                Inst::Copy {
-                    to: to_seq_blob,
-                    from: from_seq_blob,
-                    len: hirsel_core_ir::CopyLen::Whole,
-                    transfer: Transfer::Lend,
-                },
-                n,
-            );
-            let to_seq_at = self.address(
-                AddressBase::Address(to),
-                &[Step::Field(0), Step::Field(1)],
-                PlaceTy::Value(u64t),
-                n,
-            );
-            self.inst(
-                Inst::Store {
-                    address: to_seq_at,
-                    value: from_seq_at,
-                },
-                n,
-            );
-            let published = self.address(
-                AddressBase::Address(to),
-                &[Step::Field(1), Step::Field(0)],
-                PlaceTy::Declared(blob_row),
-                n,
-            );
-            let to_offs_blob = self.new_blob_buffer(n);
-            self.inst(
-                Inst::Carrier {
-                    to: to_offs_blob,
-                    kind: CarrierKind::Block {
-                        block,
-                        len: size,
-                        capacity: size,
-                    },
-                },
-                n,
-            );
-            let zero = self.u64k(0, n)?;
-            let src_bytes = self.blob_range_at(from_offs_blob, zero, size, n)?;
-            let dst_bytes = self.blob_range_at(to_offs_blob, zero, size, n)?;
-            self.inst(
-                Inst::Copy {
-                    to: dst_bytes,
-                    from: src_bytes,
-                    len: hirsel_core_ir::CopyLen::Bytes(size),
-                    transfer: Transfer::Plain,
-                },
-                n,
-            );
-            self.freeze_blob(published, to_offs_blob, n);
-            let sixteen = self.u64k(16, n)?;
-            let to_offs_at = self.address(
-                AddressBase::Address(to),
-                &[Step::Field(1), Step::Field(1)],
-                PlaceTy::Value(u64t),
-                n,
-            );
-            self.inst(
-                Inst::Store {
-                    address: to_offs_at,
-                    value: sixteen,
-                },
-                n,
-            );
-            return Some(self.pointer(to, n));
+        if let Some((Role::SeqIndex, args)) = self.role_of(ty) {
+            let root = self.address(AddressBase::Value(from), &[], PlaceTy::Declared(rid), n);
+            let [seq, offsets] = self.index_locator_places(args[0], n)?;
+            let sequence = self.address(AddressBase::Address(root), &[Step::Field(0)], seq, n);
+            let table = self.address(AddressBase::Address(root), &[Step::Field(1)], offsets, n);
+            return self.index_with_offsets(to, sequence, table, offsets, region, n);
         }
-        let (blob, offset, w) = self.locator(from, n)?;
-        let (start, bytes, out_offset) =
-            if has_bounds(&self.p.decls, &self.t, ty, &self.params) & crate::STREAMABLE != 0 {
-                let end = self.skip(blob, offset, w, ty, n)?;
-                (offset, self.word_op(BinaryOp::Sub, end, offset, n), head)
-            } else {
-                let used = self.blob_get_u64(blob, 0, n)?;
-                (head, used, offset)
-            };
-        let charge = self.round8(bytes, n)?;
-        let size = self.add(bytes, head, n);
-        let block = self.value(blob_ty);
-        let available = self.value(u64t);
-        self.inst(
-            Inst::Alloc {
-                result: block,
-                available,
-                region_entry: None,
-                kind: AllocKind::Region,
-                place: AllocPlace::Region(region),
-                charge,
-                overflow: None,
-                size: AllocSize::Bytes(size),
-                align: 8,
-            },
+        let source = self.address(AddressBase::Value(from), &[], PlaceTy::Declared(rid), n);
+        self.copy_to_region(
+            region,
+            source,
+            rid,
+            to,
+            hirsel_core_ir::RtOp::CloneLocator { row: rid },
             n,
-        );
-        let null = self.konst(blob_ty, 0, n)?;
-        let admitted = self.test(CompareOp::Ne, block, null, n);
-        self.raise_unless(admitted, charge, available, n);
-        let published = self.address(
-            AddressBase::Address(to),
-            &[Step::Field(0), Step::Field(0)],
-            PlaceTy::Declared(blob_row),
-            n,
-        );
-        let dst_blob = self.new_blob_buffer(n);
-        self.inst(
-            Inst::Carrier {
-                to: dst_blob,
-                kind: CarrierKind::Block {
-                    block,
-                    len: size,
-                    capacity: size,
-                },
-            },
-            n,
-        );
-        let src_bytes = self.blob_range_at(blob, start, bytes, n)?;
-        let dst_bytes = self.blob_range_at(dst_blob, head, bytes, n)?;
-        self.inst(
-            Inst::Copy {
-                to: dst_bytes,
-                from: src_bytes,
-                len: hirsel_core_ir::CopyLen::Bytes(bytes),
-                transfer: Transfer::Plain,
-            },
-            n,
-        );
-        self.blob_put_u64(dst_blob, 0, bytes, n)?;
-        self.blob_put_u64(dst_blob, 8, w, n)?;
-        self.freeze_blob(published, dst_blob, n);
-        let dst_at = self.address(
-            AddressBase::Address(to),
-            &[Step::Field(0), Step::Field(1)],
-            PlaceTy::Value(u64t),
-            n,
-        );
-        self.inst(
-            Inst::Store {
-                address: dst_at,
-                value: out_offset,
-            },
-            n,
-        );
-        Some(self.pointer(to, n))
+        )
     }
 
     /// Record that this body roots a blob of `ty` whose `W` is `w` bytes: what
@@ -1351,8 +983,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         result: TyId,
         n: NodeId,
     ) -> Option<ValueId> {
-        let u64t = Ty::Scalar(Scalar::U64);
-        let w: u64 = match (self.compact_adt(ty), self.shape(ty)) {
+        let width = match (self.compact_adt(ty), self.shape(ty)) {
             (Some(_), _) => self.compact_w(ty)?,
             (None, Shape::Text | Shape::Seq | Shape::Indexed) => 8,
             _ => {
@@ -1364,133 +995,94 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 return None;
             }
         };
-        self.compact_root(ty, w, n)?;
-        let (to, eid) = self.build_result(result, n)?;
-        let join = self.new_block(&[]);
-        let mut sinks = Sinks::default();
-        // The blob cap of `W` (MEM-9), checked before anything is admitted.
-        let cap = if w == 8 { u64::MAX } else { (1 << (8 * w)) - 1 };
-        let cap = self.u64k(cap, n)?;
-        let big = self.test(CompareOp::Gt, bytes, cap, n);
-        let (capped, admit) = (self.new_block(&[]), self.new_block(&[]));
-        self.branch(big, capped, admit, n);
-        self.start(capped);
-        let e = self.error_place(to, eid, n);
-        self.inst(
-            Inst::SetCase {
-                address: e,
-                case: 0,
-            },
+        self.compact_root(ty, width, n)?;
+        let output = self.place_row(result, "a builder result requires a place", n)?;
+        let callback = self.place_row(fty, "a scoped writer callback needs a closure place", n)?;
+        let closure = self.address(AddressBase::Value(f), &[], PlaceTy::Declared(callback), n);
+        self.build_call(
+            output,
+            RtOp::BuildStream { callback, output },
+            vec![
+                (self.region_param(region)?, Arg::Value(region)),
+                (Param::Value(Ty::Scalar(Scalar::U64)), Arg::Value(bytes)),
+                (
+                    Param::Address {
+                        place: PlaceTy::Declared(callback),
+                        loan: Loan::View,
+                    },
+                    Arg::Address(closure),
+                ),
+            ],
+            vec![hirsel_core_ir::Kept {
+                into: hirsel_core_ir::Held::Result,
+                from: hirsel_core_ir::KeptFrom::Region(0),
+                fields: vec![],
+            }],
             n,
-        );
-        self.jump(join, &[], n);
-        self.start(admit);
-        let (block, size, entry) = self.admit_blob(region, bytes, n)?;
-        let wv = self.u64k(w, n)?;
-        let head = self.u64k(HEAD, n)?;
-        let s = self.writer_state_slot(5, n);
-        let blob_row = self.e.blob_buffer_row();
-        let s_blob = self.address(
-            AddressBase::Address(s),
-            &[Step::Field(0)],
-            PlaceTy::Declared(blob_row),
-            n,
-        );
-        self.inst(
-            Inst::Carrier {
-                to: s_blob,
-                kind: CarrierKind::Block {
-                    block,
-                    len: size,
-                    capacity: size,
-                },
-            },
-            n,
-        );
-        self.blob_put_u64(s_blob, 0, bytes, n)?;
-        self.blob_put_u64(s_blob, 8, wv, n)?;
-        let end = self.add(bytes, head, n);
-        let zero = self.u64k(0, n)?;
-        for (i, v) in [head, end, wv, zero].into_iter().enumerate() {
-            let t = self.b.values[v.index()];
-            let at = self.address(
-                AddressBase::Address(s),
-                &[Step::Field((i + 1) as u32)],
-                PlaceTy::Value(t),
-                n,
-            );
-            self.inst(
-                Inst::Store {
-                    address: at,
-                    value: v,
-                },
-                n,
-            );
-        }
-        let state = self.pointer(s, n);
-        self.run_callback(state, ty, fty, f, Some(region), &mut sinks, n)?;
-        // A build whose writes failed publishes nothing, whatever its callback returned.
-        let failed = self.state_word(state, 32, u64t, n)?;
-        let bad = self.test(CompareOp::Ne, failed, zero, n);
-        let over = self.over(&mut sinks);
-        let good = self.new_block(&[]);
-        self.branch(bad, over, good, n);
-        self.start(good);
-        // The root is where the callback's frame started: the first byte after the head.
-        self.inst(
-            Inst::SetCase {
-                address: to,
-                case: 0,
-            },
-            n,
-        );
-        let used = self.state_word(state, 8, u64t, n)?;
-        let used = self.word_op(BinaryOp::Sub, used, head, n);
-        self.blob_put_u64(s_blob, 0, used, n)?;
-        self.seal_builder(to, s_blob, [head, used, region, entry], n)?;
-        self.jump(join, &[], n);
-        self.close_build_sinks(sinks, state, to, eid, join, n)
+        )
     }
 
-    /// Whole move into a read-only carrier before the Builder can leave this body.
-    fn seal_builder(
-        &mut self,
-        to: AddressId,
-        blob: AddressId,
-        [root, used, region, entry]: [ValueId; 4],
-        n: NodeId,
-    ) -> Option<()> {
-        let row = self.e.blob_carrier_row();
-        let dst_blob = self.address(
-            AddressBase::Address(to),
-            &[Step::CaseField { case: 0, field: 0 }, Step::Field(0)],
-            PlaceTy::Declared(row),
-            n,
-        );
-        self.freeze_blob(dst_blob, blob, n);
-        for (i, value) in [root, used, region, entry].into_iter().enumerate() {
-            let at = self.address(
-                AddressBase::Address(to),
-                &[
-                    Step::CaseField { case: 0, field: 0 },
-                    Step::Field((i + 1) as u32),
-                ],
-                PlaceTy::Value(self.b.values[value.index()]),
-                n,
-            );
-            self.inst(Inst::Store { address: at, value }, n);
+    pub(super) fn pointer_row(&self, v: ValueId) -> Option<TypeId> {
+        match self.e.pointee_of(self.b.values[v.index()])? {
+            Pointee::Place(PlaceTy::Declared(row)) => Some(*row),
+            _ => None,
         }
-        Some(())
     }
+
+    pub(super) fn region_param(&self, region: ValueId) -> Option<Param> {
+        let Ty::Ptr(pt) = self.b.values[region.index()] else {
+            return None;
+        };
+        Some(Param::Borrow {
+            pt,
+            loan: Loan::View,
+        })
+    }
+
+    fn build_call(
+        &mut self,
+        output: TypeId,
+        op: RtOp,
+        operands: Vec<(Param, Arg)>,
+        anchors: Vec<hirsel_core_ir::Kept>,
+        n: NodeId,
+    ) -> Option<ValueId> {
+        let to = self.new_slot(PlaceTy::Declared(output), n);
+        let signature = self.e.sig(Signature {
+            params: operands.iter().map(|(p, _)| *p).collect(),
+            results: vec![],
+            dest: Some(output),
+            never: false,
+            anchors,
+        });
+        let args = PoolRange::push(
+            &mut self.b.pools.args,
+            std::iter::once(Arg::Address(to)).chain(operands.into_iter().map(|(_, a)| a)),
+        );
+        let results = PoolRange::push(&mut self.b.pools.values, []);
+        let fail = op.fails().then(|| self.fail_to(n)).flatten();
+        let call = CallId(self.b.calls.len() as u32);
+        self.b.calls.push(CallSite {
+            callee: Callee::Runtime(op),
+            signature,
+            args,
+            results,
+            fail,
+            cold: false,
+        });
+        self.inst(Inst::Call { call }, n);
+        Some(self.pointer(to, n))
+    }
+
     /// Admit a blob of `bytes` after its 16-byte head in `region`, charged round8(n)
-    /// (MEM-24). Returns `(block, size, region_entry)`.
+    /// (MEM-24). Returns `(block, size, region_entry, charge)`.
     #[allow(clippy::too_many_arguments)]
     fn admit_blob(
         &mut self,
         region: ValueId,
         bytes: ValueId,
         n: NodeId,
-    ) -> Option<(ValueId, ValueId, ValueId)> {
+    ) -> Option<(ValueId, ValueId, ValueId, ValueId)> {
         let u64t = Ty::Scalar(Scalar::U64);
         // A size past u64 is flagged as the charge's overflow, so the admission is
         // refused.
@@ -1533,7 +1125,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let null = self.konst(blob_ty, 0, n)?;
         let admitted = self.test(CompareOp::Ne, blob, null, n);
         self.raise_unless(admitted, charge, available, n);
-        Some((blob, size, region_entry))
+        Some((blob, size, region_entry, charge))
     }
     /// `x` rounded up to a multiple of 8; `x` is below the blob cap, so it does not wrap.
     pub(super) fn round8(&mut self, x: ValueId, n: NodeId) -> Option<ValueId> {
@@ -1935,7 +1527,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         self.compact_root(ty, w, n)?;
         let (to, eid) = self.build_result(result, n)?;
         let join = self.new_block(&[]);
-        let (block, size, entry) = self.admit_blob(region, bytes, n)?;
+        let (block, size, entry, charge) = self.admit_blob(region, bytes, n)?;
         // The room a put may use: n, but never past the blob cap of W (MEM-9).
         let cap = if w == 8 {
             u64::MAX - HEAD
@@ -2054,6 +1646,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         );
         self.check_child(AddressBase::Address(child), id, n)?;
         let root = self.get_word(AddressBase::Address(child), 8, u64t, n)?;
+        let root_at = self.word_op(BinaryOp::Sub, root, head, n);
         let cursor = self.state_word(state, 8, u64t, n)?;
         let used = self.word_op(BinaryOp::Sub, cursor, head, n);
         self.blob_put_u64(s_blob, 0, used, n)?;
@@ -2065,216 +1658,66 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             },
             n,
         );
-        self.seal_builder(to, s_blob, [root, used, region, entry], n)?;
+        let builder_ty = match self.t.kind(result).clone() {
+            TyKind::Adt(_, args) => args[0],
+            _ => return None,
+        };
+        let builder_row = self.place_row(builder_ty, "a builder requires a place", n)?;
+        let dest = self.address(
+            AddressBase::Address(to),
+            &[Step::CaseField { case: 0, field: 0 }],
+            PlaceTy::Declared(builder_row),
+            n,
+        );
+        let region_param = self.region_param(region)?;
+        let signature = self.e.sig(Signature {
+            params: vec![
+                Param::Address {
+                    place: PlaceTy::Declared(blob_row),
+                    loan: Loan::Take,
+                },
+                region_param,
+                Param::Value(u64t),
+                Param::Value(u64t),
+                Param::Value(u64t),
+                Param::Value(u64t),
+                Param::Value(u64t),
+            ],
+            results: vec![],
+            dest: Some(builder_row),
+            never: false,
+            anchors: hirsel_core_ir::writer_lookup_anchors().to_vec(),
+        });
+        let args = PoolRange::push(
+            &mut self.b.pools.args,
+            [
+                Arg::Address(dest),
+                Arg::Address(s_blob),
+                Arg::Value(region),
+                Arg::Value(root_at),
+                Arg::Value(used),
+                Arg::Value(wv),
+                Arg::Value(entry),
+                Arg::Value(charge),
+            ],
+        );
+        let results = PoolRange::push(&mut self.b.pools.values, []);
+        let fail = self.fail_to(n);
+        let call = CallId(self.b.calls.len() as u32);
+        self.b.calls.push(CallSite {
+            callee: Callee::Runtime(RtOp::SealBuilder {
+                input: blob_row,
+                output: builder_row,
+            }),
+            signature,
+            args,
+            results,
+            fail,
+            cold: false,
+        });
+        self.inst(Inst::Call { call }, n);
         self.jump(join, &[], n);
         self.start(join);
-        Some(self.pointer(to, n))
-    }
-    /// `close_sinks` for `build_stream_in`, whose state exists only after admission.
-    fn close_build_sinks(
-        &mut self,
-        sinks: Sinks,
-        state: ValueId,
-        to: AddressId,
-        eid: TypeId,
-        join: BlockId,
-        n: NodeId,
-    ) -> Option<ValueId> {
-        self.close_sinks(sinks, state, to, eid, join, n)?;
-        Some(self.pointer(to, n))
-    }
-
-    fn append(
-        &mut self,
-        frame: ValueId,
-        elem: TyId,
-        fty: TyId,
-        f: ValueId,
-        result: TyId,
-        n: NodeId,
-    ) -> Option<ValueId> {
-        let u64t = Ty::Scalar(Scalar::U64);
-        let (to, eid) = self.build_result(result, n)?;
-        let state_ty = self.writer_state_ptr(5);
-        let state = self.frame_word(frame, 0, state_ty, n);
-        let mut sinks = Sinks::default();
-        let join = self.new_block(&[]);
-        // The element starts at the build's next byte, where its writer is made.
-        let at = self.state_word(state, 8, u64t, n)?;
-        self.run_callback(state, elem, fty, f, None, &mut sinks, n)?;
-        let count = self.frame_word(frame, 2, u64t, n);
-        let next = self.add_k(count, 1, n)?;
-        self.put_frame_word(frame, 2, next, n);
-        self.put_frame_word(frame, 4, at, n);
-        self.inst(
-            Inst::SetCase {
-                address: to,
-                case: 0,
-            },
-            n,
-        );
-        self.jump(join, &[], n);
-        self.close_sinks(sinks, state, to, eid, join, n)?;
-        Some(self.pointer(to, n))
-    }
-
-    /// `writer.scalar`: `c` in UTF-8 after one fit check.
-    fn writer_scalar(
-        &mut self,
-        frame: ValueId,
-        c: ValueId,
-        result: TyId,
-        n: NodeId,
-    ) -> Option<ValueId> {
-        let u32t = Ty::Scalar(Scalar::U32);
-        let (to, eid) = self.build_result(result, n)?;
-        let state_ty = self.writer_state_ptr(5);
-        let state = self.frame_word(frame, 0, state_ty, n);
-        let mut sinks = Sinks::default();
-        let join = self.new_block(&[]);
-        // MEM-9: a char's encoding is its scalar value; FORM widens it to that u32 (#57).
-        let u = self.value(u32t);
-        self.inst(
-            Inst::Convert {
-                result: u,
-                flag: None,
-                operand: c,
-                mode: ConvertMode::Widen,
-            },
-            n,
-        );
-        let done = self.new_block(&[]);
-        let limits = [(0x80u64, 1u64), (0x800, 2), (0x1_0000, 3)];
-        for len in 1..=4u64 {
-            let next = if len < 4 {
-                let k = self.konst(u32t, limits[len as usize - 1].0, n)?;
-                let small = self.test(CompareOp::Lt, u, k, n);
-                let (yes, no) = (self.new_block(&[]), self.new_block(&[]));
-                self.branch(small, yes, no, n);
-                self.start(yes);
-                Some(no)
-            } else {
-                None
-            };
-            let k = self.u64k(len, n)?;
-            let at = self.reserve(state, k, &mut sinks, n)?;
-            let blob = self.state_blob(state, n)?;
-            let lead: u64 = [0, 0, 0xC0, 0xE0, 0xF0][len as usize];
-            for i in 0..len {
-                let shift = 6 * (len - 1 - i);
-                let shifted = if shift == 0 {
-                    u
-                } else {
-                    let s = self.konst(u32t, shift, n)?;
-                    self.u32_op(BinaryOp::Shr, u, s, n)
-                };
-                let (mask, mark) = if i == 0 {
-                    (if len == 1 { 0x7F } else { 0x3F >> (len - 2) }, lead)
-                } else {
-                    (0x3F, 0x80)
-                };
-                let m = self.konst(u32t, mask, n)?;
-                let bits = self.u32_op(BinaryOp::BitAnd, shifted, m, n);
-                let mk = self.konst(u32t, mark, n)?;
-                let byte = self.u32_op(BinaryOp::BitOr, bits, mk, n);
-                let byte = self.narrow(byte, Scalar::U8, n);
-                let off = self.add_k(at, i, n)?;
-                self.store_at(blob, off, byte, n)?;
-            }
-            self.jump(done, &[], n);
-            if let Some(no) = next {
-                self.start(no);
-            }
-        }
-        self.start(done);
-        self.inst(
-            Inst::SetCase {
-                address: to,
-                case: 0,
-            },
-            n,
-        );
-        self.jump(join, &[], n);
-        self.close_sinks(sinks, state, to, eid, join, n)?;
-        Some(self.pointer(to, n))
-    }
-    fn u32_op(&mut self, op: BinaryOp, left: ValueId, right: ValueId, n: NodeId) -> ValueId {
-        let result = self.value(Ty::Scalar(Scalar::U32));
-        self.inst(
-            Inst::Binary {
-                result,
-                op,
-                left,
-                right,
-                fail: None,
-            },
-            n,
-        );
-        result
-    }
-
-    /// `writer.close`: a `Text`'s count, or a sequence's count and byte length, into
-    /// the header reserved with the writer; an `IndexedSpan`'s table, checked whole,
-    /// then written in one walk of the elements.
-    fn close(&mut self, ty: TyId, frame: ValueId, result: TyId, n: NodeId) -> Option<ValueId> {
-        let u64t = Ty::Scalar(Scalar::U64);
-        let shape = self.shape(ty);
-        if shape == Shape::Other {
-            self.refuse(
-                "MEM-4",
-                n,
-                "`writer.close` completes a `Text` or a sequence",
-            );
-            return None;
-        }
-        let (to, eid) = self.build_result(result, n)?;
-        let state_ty = self.writer_state_ptr(5);
-        let state = self.frame_word(frame, 0, state_ty, n);
-        let mut sinks = Sinks::default();
-        let join = self.new_block(&[]);
-        // A failed build completes nothing.
-        let zero = self.u64k(0, n)?;
-        let _ = self.reserve(state, zero, &mut sinks, n)?;
-        if shape == Shape::Text {
-            self.close_text(frame, n)?;
-        } else {
-            let blob = self.state_blob(state, n)?;
-            let w = self.state_word(state, 24, u64t, n)?;
-            let used = self.state_word(state, 8, u64t, n)?;
-            let start = self.frame_word(frame, 1, u64t, n);
-            let count = self.frame_word(frame, 2, u64t, n);
-            let second = self.packed_add(start, w, n);
-            let data = self.packed_add(second, w, n);
-            let len = self.word_op(BinaryOp::Sub, used, data, n);
-            if shape == Shape::Indexed {
-                let k = self.mul(count, w, n);
-                let table = self.reserve(state, k, &mut sinks, n)?;
-                let elem = self.role_of(ty)?.1[0];
-                let lp = self.new_block(&[u64t, u64t]);
-                self.jump(lp, &[zero, data], n);
-                self.start(lp);
-                let p = self.block_params(lp);
-                let (i, at) = (p[0], p[1]);
-                let more = self.test(CompareOp::Lt, i, count, n);
-                let (body, after) = (self.new_block(&[]), self.new_block(&[]));
-                self.branch(more, body, after, n);
-                self.start(body);
-                let iw = self.packed_mul(i, w, n);
-                let slot = self.packed_add(table, iw, n);
-                let off = self.word_op(BinaryOp::Sub, at, data, n);
-                self.put_w(blob, slot, w, off, n)?;
-                let next = self.skip(blob, at, w, elem, n)?;
-                let i1 = self.packed_add_k(i, 1, n)?;
-                self.jump(lp, &[i1, next], n);
-                self.start(after);
-            }
-            self.put_w(blob, start, w, count, n)?;
-            self.put_w(blob, second, w, len, n)?;
-        }
-        let (blob, start) = self.complete(frame, n)?;
-        self.ok_child(to, blob, start, n)?;
-        self.jump(join, &[], n);
-        self.close_sinks(sinks, state, to, eid, join, n)?;
         Some(self.pointer(to, n))
     }
 
@@ -2338,8 +1781,40 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         );
         self.branch(more, load, empty, n);
         self.start(load);
-        let (blob, off, w) = self.packed_element_offset(header, elem, index, indexed, n)?;
-        self.some_element(to, blob, off, w, elem, n)?;
+        if self.is_locator(elem) {
+            let Some(Pointee::Place(PlaceTy::Declared(input))) =
+                self.e.pointee_of(self.b.values[header.index()]).cloned()
+            else {
+                return None;
+            };
+            let output =
+                self.place_row(self.bare(elem), "a sequence element requires a locator", n)?;
+            self.inst(
+                Inst::SetCase {
+                    address: to,
+                    case: 1,
+                },
+                n,
+            );
+            let dest = self.address(
+                AddressBase::Address(to),
+                &[Step::CaseField { case: 1, field: 0 }],
+                PlaceTy::Declared(output),
+                n,
+            );
+            let source = self.address(AddressBase::Value(header), &[], PlaceTy::Declared(input), n);
+            self.project_locator(
+                dest,
+                source,
+                output,
+                hirsel_core_ir::RtOp::LocatorElement { input, output },
+                Some(index),
+                n,
+            )?;
+        } else {
+            let (blob, off, w) = self.packed_element_offset(header, elem, index, indexed, n)?;
+            self.some_element(to, blob, off, w, elem, n)?;
+        }
         self.jump(done, &[], n);
         self.start(empty);
         self.inst(
@@ -2353,6 +1828,17 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         self.start(done);
         Some(self.pointer(to, n))
     }
+    fn index_locator_places(&mut self, elem: TyId, n: NodeId) -> Option<[PlaceTy; 2]> {
+        let span = self.p.core_decl_uncached("SeqSpan")?;
+        let offsets = self.p.core_decl_uncached("FixedSpan")?;
+        let span = self.t.mk(TyKind::Adt(span, vec![elem]));
+        let offsets = self.t.mk(TyKind::Adt(offsets, vec![scalar(Scalar::U64)]));
+        Some([
+            self.rep_at(span, n)?.stored()?,
+            self.rep_at(offsets, n)?.stored()?,
+        ])
+    }
+
     /// `seq.index_in(r, s)` (MEM-12): one region block in `r`, charged
     /// round8(24 + 8 count) (MEM-24): `{capacity @0, W=8 @8, count @16, offsets[0..count] @24}`.
     /// `SeqIndex` holds `{ seq: Locator(SeqSpan), offsets: Locator(FixedSpan(u64)) }`.
@@ -2365,130 +1851,52 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         result: TyId,
         n: NodeId,
     ) -> Option<ValueId> {
-        let u64t = Ty::Scalar(Scalar::U64);
-        let elem = self.bare(elem);
-        let id = self.place_row(result, "a built-in result without a place is not built", n)?;
-        let to = self.new_slot(PlaceTy::Declared(id), n);
-        let (blob, at, w, count) = self.span_parts(span, n)?;
-        // Every element is at least one byte of an admitted blob, so 24 + 8 count fits.
-        let eight = self.u64k(8, n)?;
-        let words = self.mul(count, eight, n);
-        let size = self.add_k(words, 24, n)?;
-        let blob_ty = self.e.byte_storage_ptr();
-        let block = self.value(blob_ty);
-        let available = self.value(u64t);
-        self.inst(
-            Inst::Alloc {
-                result: block,
-                available,
-                region_entry: None,
-                kind: AllocKind::Region,
-                place: AllocPlace::Region(region),
-                charge: size,
-                overflow: None,
-                size: AllocSize::Bytes(size),
-                align: 8,
-            },
+        let rid = self.place_row(result, "a sequence index needs a place", n)?;
+        let to = self.new_slot(PlaceTy::Declared(rid), n);
+        let [seq, offsets] = self.index_locator_places(elem, n)?;
+        let sequence = self.address(AddressBase::Value(span), &[], seq, n);
+        self.index_with_offsets(to, sequence, sequence, offsets, region, n)
+    }
+
+    fn index_with_offsets(
+        &mut self,
+        to: AddressId,
+        seq: AddressId,
+        source: AddressId,
+        offsets: PlaceTy,
+        region: ValueId,
+        n: NodeId,
+    ) -> Option<ValueId> {
+        let PlaceTy::Declared(input) = self.b.addresses[source.index()].ty else {
+            return None;
+        };
+        let PlaceTy::Declared(output) = offsets else {
+            return None;
+        };
+        let table = self.address(AddressBase::Address(to), &[Step::Field(1)], offsets, n);
+        self.copy_to_region(
+            region,
+            source,
+            output,
+            table,
+            RtOp::SequenceOffsets { input, output },
             n,
-        );
-        let null = self.konst(blob_ty, 0, n)?;
-        let admitted = self.test(CompareOp::Ne, block, null, n);
-        self.raise_unless(admitted, size, available, n);
-        let blob_row = self.e.blob_carrier_row();
-        // Field 0: seq locator
-        let dst_seq_blob = self.address(
+        )?;
+        let sequence = self.address(
             AddressBase::Address(to),
-            &[Step::Field(0), Step::Field(0)],
-            PlaceTy::Declared(blob_row),
+            &[Step::Field(0)],
+            self.b.addresses[seq.index()].ty,
             n,
         );
         self.inst(
             Inst::Copy {
-                to: dst_seq_blob,
-                from: blob,
+                to: sequence,
+                from: seq,
                 len: hirsel_core_ir::CopyLen::Whole,
-                transfer: Transfer::Lend,
+                transfer: Transfer::Plain,
             },
             n,
         );
-        let dst_seq_at = self.address(
-            AddressBase::Address(to),
-            &[Step::Field(0), Step::Field(1)],
-            PlaceTy::Value(u64t),
-            n,
-        );
-        self.inst(
-            Inst::Store {
-                address: dst_seq_at,
-                value: at,
-            },
-            n,
-        );
-        // Field 1: offsets locator { offs_blob, 16 }
-        let published = self.address(
-            AddressBase::Address(to),
-            &[Step::Field(1), Step::Field(0)],
-            PlaceTy::Declared(blob_row),
-            n,
-        );
-        let offs_blob = self.new_blob_buffer(n);
-        self.inst(
-            Inst::Carrier {
-                to: offs_blob,
-                kind: CarrierKind::Block {
-                    block,
-                    len: size,
-                    capacity: size,
-                },
-            },
-            n,
-        );
-        self.blob_put_u64(offs_blob, 0, count, n)?;
-        self.blob_put_u64(offs_blob, 8, eight, n)?;
-        self.blob_put_u64(offs_blob, 16, count, n)?;
-        let sixteen = self.u64k(16, n)?;
-        let dst_offs_at = self.address(
-            AddressBase::Address(to),
-            &[Step::Field(1), Step::Field(1)],
-            PlaceTy::Value(u64t),
-            n,
-        );
-        self.inst(
-            Inst::Store {
-                address: dst_offs_at,
-                value: sixteen,
-            },
-            n,
-        );
-        let second = self.add(at, w, n);
-        let data = self.add(second, w, n);
-        let zero = self.u64k(0, n)?;
-        let lp = self.new_block(&[u64t, u64t]);
-        self.jump(lp, &[zero, data], n);
-        self.start(lp);
-        let p = self.block_params(lp);
-        let (i, el) = (p[0], p[1]);
-        let more = self.test(CompareOp::Lt, i, count, n);
-        let (body, done) = (self.new_block(&[]), self.new_block(&[]));
-        self.branch(more, body, done, n);
-        self.start(body);
-        let eight = self.u64k(8, n)?;
-        let iw = self.mul(i, eight, n);
-        let slot = self.add_k(iw, 24, n)?;
-        let off = self.word_op(BinaryOp::Sub, el, data, n);
-        let a = self.byte_at(offs_blob, slot, PlaceTy::Value(u64t), n)?;
-        self.inst(
-            Inst::Store {
-                address: a,
-                value: off,
-            },
-            n,
-        );
-        let next = self.skip(blob, el, w, elem, n)?;
-        let i1 = self.add_k(i, 1, n)?;
-        self.jump(lp, &[i1, next], n);
-        self.start(done);
-        self.freeze_blob(published, offs_blob, n);
         Some(self.pointer(to, n))
     }
     /// `seq.get(x, i)` (MEM-12): a bounds check against the block's count and one
@@ -2511,28 +1919,18 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         else {
             return None;
         };
-        let blob_row = self.e.blob_carrier_row();
+        let [seq_place, offsets_place] = self.index_locator_places(elem, n)?;
         let root = self.address(AddressBase::Value(index), &[], index_place, n);
-        let seq_blob = self.address(
+        let seq = self.address(AddressBase::Address(root), &[Step::Field(0)], seq_place, n);
+        let offsets = self.address(
             AddressBase::Address(root),
-            &[Step::Field(0), Step::Field(0)],
-            PlaceTy::Declared(blob_row),
+            &[Step::Field(1)],
+            offsets_place,
             n,
         );
-        let seq_at_addr = self.address(
-            AddressBase::Address(root),
-            &[Step::Field(0), Step::Field(1)],
-            PlaceTy::Value(u64t),
-            n,
-        );
-        let seq_at = self.read_bits(seq_at_addr, u64t, n);
-        let offs_blob = self.address(
-            AddressBase::Address(root),
-            &[Step::Field(1), Step::Field(0)],
-            PlaceTy::Declared(blob_row),
-            n,
-        );
-        let count = self.blob_get_u64(offs_blob, 16, n)?;
+        let (seq_blob, seq_at, w) = self.locator_parts(seq, n);
+        let (offs_blob, offs_at, offsets_w) = self.locator_parts(offsets, n);
+        let count = self.word_in(offs_blob, offs_at, offsets_w, n)?;
         // A zero-sized result has no value to build, and none is owed (FORM #120).
         let Some(place) = self.rep_at(result, n)?.stored() else {
             return None;
@@ -2546,16 +1944,44 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         );
         self.branch(more, load, empty, n);
         self.start(load);
-        let w = self.blob_get_u64(seq_blob, 8, n)?;
-        let eight = self.u64k(8, n)?;
-        let iw = self.mul(i, eight, n);
-        let slot = self.add_k(iw, 24, n)?;
-        let a = self.byte_at(offs_blob, slot, PlaceTy::Value(u64t), n)?;
-        let off = self.read_bits(a, u64t, n);
-        let second = self.add(seq_at, w, n);
-        let data = self.add(second, w, n);
-        let el = self.add(data, off, n);
-        self.some_element(to, seq_blob, el, w, elem, n)?;
+        if self.is_locator(elem) {
+            let PlaceTy::Declared(input) = index_place else {
+                return None;
+            };
+            let output = self.place_row(elem, "a sequence index element requires a locator", n)?;
+            self.inst(
+                Inst::SetCase {
+                    address: to,
+                    case: 1,
+                },
+                n,
+            );
+            let dest = self.address(
+                AddressBase::Address(to),
+                &[Step::CaseField { case: 1, field: 0 }],
+                PlaceTy::Declared(output),
+                n,
+            );
+            self.project_locator(
+                dest,
+                root,
+                output,
+                RtOp::SeqIndexElement { input, output },
+                Some(i),
+                n,
+            )?;
+        } else {
+            let eight = self.u64k(8, n)?;
+            let iw = self.mul(i, eight, n);
+            let entries = self.add(offs_at, offsets_w, n);
+            let slot = self.add(entries, iw, n);
+            let a = self.byte_at(offs_blob, slot, PlaceTy::Value(u64t), n)?;
+            let off = self.read_bits(a, u64t, n);
+            let second = self.add(seq_at, w, n);
+            let data = self.add(second, w, n);
+            let el = self.add(data, off, n);
+            self.some_element(to, seq_blob, el, w, elem, n)?;
+        }
         self.jump(done, &[], n);
         self.start(empty);
         self.inst(
@@ -2603,67 +2029,82 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         }
         Some(())
     }
-    /// `writer.completed(w, i)` and, with no `index`, `writer.last_completed(w)`
-    /// (MEM-4): `Some` view of complete element `i`, walked from the first, or of the
-    /// last one appended, which the frame keeps; `None` past the count.
-    fn completed(
+    fn writer_lookup(
         &mut self,
         frame: ValueId,
-        elem: TyId,
+        region: ValueId,
         index: Option<ValueId>,
+        output: TypeId,
+        operation: hirsel_core_ir::RtOp,
+        n: NodeId,
+    ) -> Option<AddressId> {
+        let mut parameters = [frame, region]
+            .map(|v| {
+                let Ty::Ptr(pt) = self.b.values[v.index()] else {
+                    unreachable!("typed writer and region")
+                };
+                Param::Borrow {
+                    pt,
+                    loan: Loan::View,
+                }
+            })
+            .to_vec();
+        if index.is_some() {
+            parameters.push(Param::Value(Ty::Scalar(Scalar::U64)));
+        }
+        let signature = self.e.sig(Signature {
+            params: parameters,
+            dest: Some(output),
+            results: vec![],
+            anchors: hirsel_core_ir::writer_lookup_anchors().into(),
+            never: false,
+        });
+        let to = self.new_slot(PlaceTy::Declared(output), n);
+        let args = PoolRange::push(
+            &mut self.b.pools.args,
+            [Arg::Address(to), Arg::Value(frame), Arg::Value(region)]
+                .into_iter()
+                .chain(index.map(Arg::Value)),
+        );
+        let results = PoolRange::push(&mut self.b.pools.values, []);
+        let fail = self.fail_to(n);
+        let call = CallId(self.b.calls.len() as u32);
+        self.b.calls.push(CallSite {
+            callee: Callee::Runtime(operation),
+            signature,
+            args,
+            results,
+            fail,
+            cold: false,
+        });
+        self.inst(Inst::Call { call }, n);
+        Some(to)
+    }
+
+    /// The closed lookup returns a nonempty byte window for a plain element.
+    /// Decode from that exact window before the local carrier goes out of scope.
+    fn completed_plain(
+        &mut self,
+        blob: AddressId,
+        elem: TyId,
         result: TyId,
         n: NodeId,
     ) -> Option<ValueId> {
-        let u64t = Ty::Scalar(Scalar::U64);
-        let elem = self.bare(elem);
-        // A zero-sized result has no value to build, and none is owed (FORM #120).
-        let Some(place) = self.rep_at(result, n)?.stored() else {
-            return None;
-        };
+        let place = self.rep_at(result, n)?.stored()?;
         let to = self.new_slot(place, n);
-        let count = self.frame_word(frame, 2, u64t, n);
-        let more = match index {
-            Some(i) => self.test(CompareOp::Lt, i, count, n),
-            None => {
-                let zero = self.u64k(0, n)?;
-                self.test(CompareOp::Ne, count, zero, n)
-            }
-        };
+        let len = self.blob_len(blob, n);
+        let zero = self.u64k(0, n)?;
+        let present = self.test(CompareOp::Ne, len, zero, n);
         let (load, empty, done) = (
             self.new_block(&[]),
             self.new_block(&[]),
             self.new_block(&[]),
         );
-        self.branch(more, load, empty, n);
+        self.branch(present, load, empty, n);
         self.start(load);
-        let state_ty = self.writer_state_ptr(5);
-        let state = self.frame_word(frame, 0, state_ty, n);
-        let blob = self.state_blob(state, n)?;
-        let w = self.state_word(state, 24, u64t, n)?;
-        let off = match index {
-            None => self.frame_word(frame, 4, u64t, n),
-            Some(index) => {
-                let start = self.frame_word(frame, 1, u64t, n);
-                let second = self.add(start, w, n);
-                let data = self.add(second, w, n);
-                let zero = self.u64k(0, n)?;
-                let lp = self.new_block(&[u64t, u64t]);
-                self.jump(lp, &[zero, data], n);
-                self.start(lp);
-                let p = self.block_params(lp);
-                let (i, el) = (p[0], p[1]);
-                let walk = self.test(CompareOp::Lt, i, index, n);
-                let (body, after) = (self.new_block(&[]), self.new_block(&[]));
-                self.branch(walk, body, after, n);
-                self.start(body);
-                let next = self.skip(blob, el, w, elem, n)?;
-                let i1 = self.add_k(i, 1, n)?;
-                self.jump(lp, &[i1, next], n);
-                self.start(after);
-                el
-            }
-        };
-        self.some_element(to, blob, off, w, elem, n)?;
+        // Plain packed scalars and records have width-independent encodings.
+        let w = self.u64k(8, n)?;
+        self.some_element(to, blob, zero, w, elem, n)?;
         self.jump(done, &[], n);
         self.start(empty);
         self.inst(

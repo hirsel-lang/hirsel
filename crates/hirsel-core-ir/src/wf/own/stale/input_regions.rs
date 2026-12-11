@@ -1,7 +1,7 @@
 //! Region identity at a function boundary. An incoming buffer carries its own
 //! region even if the body never allocates, stores a pointer, or calls a helper.
 use super::*;
-use hirsel_core_layout::{Body as RowBody, FieldTy, TypeRef};
+use hirsel_core_layout::{Body as RowBody, FieldTy, Repr, TypeRef};
 
 use std::collections::HashSet;
 
@@ -35,7 +35,12 @@ fn fields(m: &Module, field: FieldTy, root: usize, scratch: &Debit<'_>) -> Resul
                 continue;
             }
         }
-        if matches!(field, FieldTy::Mut(_)) {
+        if matches!(
+            field,
+            FieldTy::Mut(_) | FieldTy::SealedBuilder(_) | FieldTy::Locator(_)
+        ) || matches!(&field, FieldTy::View(f) if matches!(&**f, FieldTy::Inline(t) if matches!(m.types[t.index()].repr, Repr::Compact(_))))
+            || matches!(field, FieldTy::Ptr(pt) if matches!(m.pointees[pt.index()], Pointee::Writer(_)))
+        {
             scratch.reserve(&mut result, 1)?;
             result.push(path);
             continue;
@@ -48,7 +53,12 @@ fn fields(m: &Module, field: FieldTy, root: usize, scratch: &Debit<'_>) -> Resul
             Ok(())
         };
         match field {
-            FieldTy::Inline(t) if m.types[t.index()].repr == hirsel_core_layout::Repr::Scoped => {
+            FieldTy::Inline(t)
+                if matches!(
+                    m.types[t.index()].repr,
+                    Repr::Own | Repr::Scoped | Repr::Region
+                ) =>
+            {
                 match &m.types[t.index()].body {
                     RowBody::Record(fs) => {
                         for (i, f) in fs.iter().enumerate() {
@@ -99,6 +109,7 @@ pub(super) fn initial(
         let place = match *p {
             Param::Borrow { pt, .. } | Param::Own(pt) => match m.pointees[pt.index()] {
                 Pointee::Place(place) => Some(place),
+                Pointee::Writer(_) => Some(PlaceTy::Value(Ty::Ptr(pt))),
                 _ => None,
             },
             Param::Address { place, .. } => Some(place),

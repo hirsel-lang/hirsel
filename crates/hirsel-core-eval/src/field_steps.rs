@@ -54,3 +54,23 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
         })
     }
 }
+
+impl<'m, H: Host<'m>> Machine<'m, H> {
+    /// `f`'s null guard ([`NullGuard`]), made on its first `address`.
+    pub(super) fn null_guard(&self, f: FuncId, b: &Body) -> &NullGuard {
+        self.null_guards[f.index()].get_or_init(|| {
+            let sig = &self.m.signatures[self.m.functions[f.index()].signature.index()];
+            NullGuard::new(self.m, b, sig)
+        })
+    }
+
+    /// FAIL-15 `Null`: an `address` would leave a null pointer.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn null_walk<T>(&self) -> X<T> {
+        if H::PURE {
+            return Err(Stop::Run(PureStop::Null));
+        }
+        std::panic::resume_unwind(Box::new(RunStop("Null")))
+    }
+}

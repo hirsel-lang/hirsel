@@ -101,7 +101,7 @@ impl Origins {
                     let args = site.args.get(&b.pools.args).unwrap_or_default();
                     let env = usize::from(matches!(site.callee, Callee::Closure(_)));
                     for keep in &callee.anchors {
-                        let KeptFrom::Place(j) = keep.from else {
+                        let (KeptFrom::Place(j) | KeptFrom::RegionOf(j)) = keep.from else {
                             continue;
                         };
                         let arg = (j as usize)

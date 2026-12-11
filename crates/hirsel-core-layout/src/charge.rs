@@ -181,6 +181,15 @@ pub const fn region(bytes: u64) -> Option<u64> {
     round8(bytes)
 }
 
+/// Physical bytes (including the private blob header) and logical charge for
+/// a standalone region Text. The payload begins after its eight-byte count.
+pub const fn region_text(len: u64) -> Option<(u64, u64)> {
+    if len > u64::MAX - 24 - ROUND_MASK {
+        return None;
+    }
+    Some((24 + len, (8 + len + ROUND_MASK) & !ROUND_MASK))
+}
+
 /// A channel of `capacity` items of logical size `item`, admitted whole at creation.
 pub const fn channel(capacity: u64, item: u64) -> Option<u64> {
     match capacity.checked_mul(item) {

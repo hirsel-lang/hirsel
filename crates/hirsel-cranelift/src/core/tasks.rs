@@ -11,6 +11,7 @@ mod signature;
 
 use super::{abi::op_signature, function::Function, *};
 use cranelift_codegen::ir::{MemFlagsData, Value};
+mod writers;
 const P: Ty = RAW_PTR;
 const U: Ty = Ty::Scalar(Scalar::U64);
 const W: Ty = Ty::Scalar(Scalar::U32);
@@ -35,6 +36,21 @@ impl Function<'_, '_, '_> {
             RtOp::Host(_)
             | RtOp::Returnable(_)
             | RtOp::CheckCancel
+            | RtOp::WriterCompleted { .. }
+            | RtOp::WriterLast { .. }
+            | RtOp::WriterPush { .. }
+            | RtOp::WriterCloseSequence { .. }
+            | RtOp::WriterPlain { .. }
+            | RtOp::BuildStream { .. }
+            | RtOp::WriterAppend { .. }
+            | RtOp::WriterEmitLeaf(_)
+            | RtOp::WriterCloseText
+            | RtOp::WriterScalar
+            | RtOp::LocatorElement { .. }
+            | RtOp::LocatorField { .. }
+            | RtOp::SequenceOffsets { .. }
+            | RtOp::CloneLocator { .. }
+            | RtOp::TextCopyIn { .. }
             | RtOp::DataDecode { .. }
             | RtOp::WorkSteps
             | RtOp::StepEnter
@@ -145,6 +161,32 @@ impl Function<'_, '_, '_> {
                 outputs[0] = values[0];
                 1
             }
+            RtOp::WriterPush { .. }
+            | RtOp::WriterScalar
+            | RtOp::BuildStream { .. }
+            | RtOp::WriterAppend { .. }
+            | RtOp::WriterEmitLeaf(_)
+            | RtOp::WriterCloseText
+            | RtOp::WriterCloseSequence { .. }
+            | RtOp::WriterCompleted { .. }
+            | RtOp::WriterPlain { .. }
+            | RtOp::WriterLast { .. }
+            | RtOp::LocatorElement { .. }
+            | RtOp::LocatorField { .. }
+            | RtOp::SequenceOffsets { .. }
+            | RtOp::CloneLocator { .. }
+            | RtOp::FinishBuilder { .. }
+            | RtOp::TextCopyIn { .. }
+            | RtOp::SealBuilder { .. }
+            | RtOp::FreezeSpan { .. }
+            | RtOp::LocatorStep { .. }
+            | RtOp::SeqIndexElement { .. }
+            | RtOp::WriterEmitPlain { .. }
+            | RtOp::WriterCase { .. }
+            | RtOp::WriterField { .. }
+            | RtOp::WriterFieldScalar { .. }
+            | RtOp::WriterFieldValue { .. }
+            | RtOp::WriterFinishRecord { .. } => self.writer_call(op, call, &args, site)?,
             RtOp::DestId => {
                 outputs[0] = self.c_call(hirsel_core_dest_id, &[], &[U], &[])?[0];
                 1

@@ -212,7 +212,7 @@ def python_gates(out, reads, root):
           "tools/native-toolchain/wasm32/runtime_archive.py", "tools/native-toolchain/wasm32/wasm_object.py",
           *(f"tools/native-toolchain/wasm32/rt/{name}" for name in (
               "abi.h", "causes.h", "compute-rt.json", "drop.h", "heap.h", "map.h", "packet.h", "packet_owner.h",
-              "packet_rt.c", "resource.h", "runtime.c", "runtime.h", "steps.h")),
+              "packet_rt.c", "resource.h", "runtime.c", "runtime.h", "steps.h", "writers.h")),
           "crates/hirsel-core-layout/src/show/abort.c",
           "core/tools/langarena.py", "core/tools/m1.py", "core/tools/m2b.py",
           "core/tools/measure.py", "core/tools/measurement_artifacts.py",

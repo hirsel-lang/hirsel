@@ -1015,15 +1015,11 @@ fn aarch64_carrier_twins_match_the_evaluator_in_program_builds() {
 #[test]
 fn every_whole_v1_memory_sample_matches_the_evaluator() {
     let mut count = 0;
-    for source in [
-        include_str!("../../../hirsel-core-ir/samples/admission.core"),
-        include_str!("../../../hirsel-core-ir/samples/cleanup.core"),
-        include_str!("../../../hirsel-core-ir/samples/counted.core"),
-        include_str!("../../../hirsel-core-ir/samples/failure.core"),
-        include_str!("../../../hirsel-core-ir/samples/variants.core"),
-        include_str!("../../../hirsel-core-ir/samples/stable-keys.core"),
-        include_str!("../../../hirsel-core-ir/samples/finalizer.core"),
-    ] {
+    #[path = "../../../hirsel-core-ir/samples/memory_samples.rs"]
+    mod memory;
+    for source in memory::PROGRAMS.into_iter().chain([include_str!(
+        "../../../hirsel-core-ir/samples/finalizer.core"
+    )]) {
         let module = text::parse(source).unwrap();
         wf::module(&module).unwrap();
         let cases = sample_cases(&module, source);

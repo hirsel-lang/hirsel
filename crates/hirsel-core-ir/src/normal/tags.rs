@@ -113,6 +113,7 @@ tags!(FieldTy {
     29 => CodeSlot(part0),
     30 => Mut(part0),
     31 => BorrowMut(part0),
+    32 => SealedBuilder(part0),
 });
 
 tags!(TokenKind {
@@ -138,6 +139,7 @@ tags!(Pointee {
     8 => PackSlot(part0),
     9 => PackEntry(part0),
     10 => Token(part0),
+    11 => Writer(part0),
 });
 
 tags!(CarrierKind {
@@ -153,6 +155,8 @@ tags!(CarrierKind {
     9 => MapStrongEmpty,
     10 => MapGroups { from },
     11 => FrozenView { from },
+    12 => LocatorWindow { from },
+    13 => StaticLocator { data, at },
 });
 
 tags!(hirsel_core_layout::Body {
@@ -277,6 +281,8 @@ tags!(ReadMode {
     1 => Take,
     2 => DescriptorCode,
     3 => PackEntry,
+    4 => LocatorAt,
+    5 => LocatorWidth,
 });
 
 tags!(SimdOp {
@@ -586,6 +592,32 @@ tags!(RtOp {
     153 => FailCauses,
     152 => Xxh3Blocks,
     154 => StepRemaining,
+    161 => CloneLocator { row },
+    155 => TextCopyIn { input, output },
+    156 => WriterLast { output },
+    157 => WriterPush { input },
+    158 => WriterScalar,
+    159 => WriterCloseText,
+    166 => WriterEmitLeaf(part0),
+    167 => WriterAppend { callback },
+    170 => BuildStream { callback, output },
+    169 => FinishBuilder { input, output, trim },
+    168 => LocatorElement { input, output },
+    160 => WriterCompleted { output },
+    162 => WriterCloseSequence { row },
+    163 => WriterPlain { input, output, last },
+    164 => SequenceOffsets { input, output },
+    165 => LocatorField { input, output, case, field },
+    171 => SealBuilder { input, output },
+    172 => FreezeSpan { input, output },
+    173 => LocatorStep { input, output },
+    174 => SeqIndexElement { input, output },
+    175 => WriterEmitPlain { input },
+    176 => WriterCase { row, case },
+    177 => WriterField { row, case, field, callback },
+    178 => WriterFieldScalar { row, case, field, scalar },
+    179 => WriterFieldValue { row, case, field, input },
+    180 => WriterFinishRecord { row, case },
 });
 
 tags!(Wait {
@@ -884,6 +916,7 @@ tags!(Held {
 tags!(KeptFrom {
     0 => Place(part0),
     1 => Region(part0),
+    2 => RegionOf(part0),
 });
 
 tags!(Loan {

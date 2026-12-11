@@ -194,47 +194,256 @@ fn explicit_region_of_a_finished_value() {
 }
 
 #[test]
-fn explicit_region_of_a_completed_writer_element() {
-    use hirsel_core_ir::{Held, Kept, KeptFrom};
-    let (program, names) = SourceProgram::lower(
-        r#"
+fn region_of_a_completed_writer_element() {
+    use hirsel_core_ir::{Held, Kept, KeptFrom, Loan, Param, Pointee, TokenKind};
+    for (generics, params, caller, handle, witness, loan) in [
+        (
+            "",
+            "r: Region, mut w: Writer[IndexedSpan[J], in r]",
+            "",
+            1,
+            0,
+            Loan::Mut,
+        ),
+        (
+            "[in r]",
+            "mut w: Writer[IndexedSpan[J], in r]",
+            "fn entry(r: Region, mut w: Writer[IndexedSpan[J], in r]) -> Option[View[J]] in r { last_j(mut w) }",
+            0,
+            1,
+            Loan::Mut,
+        ),
+        (
+            "[in r]",
+            "w: Writer[IndexedSpan[J], in r]",
+            "fn entry(r: Region, w: Writer[IndexedSpan[J], in r]) -> Option[View[J]] in r { last_j(w) }",
+            0,
+            1,
+            Loan::View,
+        ),
+    ] {
+        for (helper, expression) in [
+            ("last_j", "writer.last_completed(w)"),
+            ("first_j", "writer.completed(w, 0)"),
+        ] {
+            let caller = caller.replace("last_j", helper);
+            let source = format!(
+                r#"
 @compact(u16)
 type J = Null | Num(u64) | Str(Text) | Arr(IndexedSpan[J])
+fn {helper}{generics}({params}) -> Option[View[J]] in r {{ {expression} }}
+{caller}
+"#
+            );
+            let (program, _) = SourceProgram::lower(&source, None);
+            let (index, f) = program
+                .functions
+                .iter()
+                .enumerate()
+                .find(|(_, f)| {
+                    f.body.is_some()
+                        && program.instances[f.instance.index()].definition.0.name == helper
+                })
+                .unwrap();
+            let sig = &program.signatures[f.signature.index()];
+            assert!(sig.dest.is_some());
+            assert!(
+                matches!(sig.params[handle], Param::Borrow { pt, loan: actual }
+            if actual == loan && matches!(program.pointees[pt.index()], Pointee::Writer(_)))
+            );
+            assert!(
+                matches!(sig.params[witness], Param::Borrow { pt, loan: Loan::View }
+            if program.pointees[pt.index()] == Pointee::Token(TokenKind::Region))
+            );
+            let keeps = [Held::Result, Held::Input(handle as u32)];
+            assert_eq!(
+                sig.anchors,
+                keeps.map(|into| Kept {
+                    into,
+                    fields: vec![],
+                    from: KeptFrom::Region(witness as u32),
+                })
+            );
+            for remove in keeps {
+                let mut unbound = (*program).clone();
+                // The read-loan helper and the lookup instruction can share one
+                // interned ABI. Change the helper and its callers as one declaration.
+                let mut changed = sig.clone();
+                changed.anchors.retain(|a| a.into != remove);
+                let signature = hirsel_core_ir::SigId(unbound.signatures.len() as u32);
+                unbound.signatures.push(changed);
+                unbound.functions[index].signature = signature;
+                for body in unbound.functions.iter_mut().filter_map(|f| f.body.as_mut()) {
+                    for call in &mut body.calls {
+                        if matches!(call.callee, hirsel_core_ir::Callee::Direct(id) if id.index() == index)
+                        {
+                            call.signature = signature;
+                        }
+                    }
+                }
+                unbound.intern();
+                let err = hirsel_core_ir::wf::module_with_budget(
+                    &unbound,
+                    &hirsel_core_ir::decode::DecodeBudget::listed(1 << 20).debit(),
+                )
+                .unwrap_err();
+                assert!(
+                    matches!(err, hirsel_core_ir::wf::Error::Own(ref r)
+                if r.kind == hirsel_core_ir::wf::RefusalKind::BorrowEscape),
+                    "removing {remove:?} from {helper}({params}): {err:?}"
+                );
+            }
+        }
+    }
+}
 
-fn last_j(r: Region, mut w: Writer[IndexedSpan[J], in r]) -> Option[View[J]] in r {
-    writer.last_completed(w)
+#[test]
+fn text_writer_appends_use_the_checked_mutable_frame() {
+    use hirsel_core_ir::{Callee, RtOp};
+    let (program, _) = SourceProgram::lower(
+        r#"
+fn put[in r](mut w: Writer[Text, in r], s: String, c: char) -> Result[(), BuildError] {
+    writer.push(mut w, s)?
+    writer.scalar(mut w, c)
+}
+fn entry(r: Region, mut w: Writer[Text, in r], s: String, c: char) -> Result[(), BuildError] {
+    put(mut w, s, c)
 }
 "#,
         None,
     );
-    let signature = program.functions[names["last_j"].index()].signature;
-    assert_eq!(
-        program.signatures[signature.index()].anchors,
-        [
-            Kept {
-                fields: vec![],
-                into: Held::Result,
-                from: KeptFrom::Region(0)
-            },
-            Kept {
-                into: Held::Input(1),
-                from: KeptFrom::Region(0),
-                fields: vec![],
-            }
-        ]
-    );
-    let mut unbound = (*program).clone();
-    unbound.signatures[signature.index()]
-        .anchors
-        .retain(|a| a.into != Held::Input(1));
-    let err = hirsel_core_ir::wf::module_with_budget(
-        &unbound,
-        &hirsel_core_ir::decode::DecodeBudget::listed(1 << 20).debit(),
-    )
-    .unwrap_err();
+    let put = program
+        .functions
+        .iter()
+        .find(|f| {
+            f.body.is_some() && program.instances[f.instance.index()].definition.0.name == "put"
+        })
+        .unwrap()
+        .body
+        .as_ref()
+        .unwrap();
+    let ops: Vec<_> = put
+        .calls
+        .iter()
+        .filter_map(|call| match call.callee {
+            Callee::Runtime(op @ (RtOp::WriterPush { .. } | RtOp::WriterScalar)) => Some(op),
+            _ => None,
+        })
+        .collect();
     assert!(
-        matches!(err, hirsel_core_ir::wf::Error::Own(r) if r.kind == hirsel_core_ir::wf::RefusalKind::BorrowEscape)
+        matches!(
+            ops.as_slice(),
+            [RtOp::WriterPush { .. }, RtOp::WriterScalar]
+        ),
+        "{ops:?}"
     );
+}
+
+#[test]
+fn text_writer_close_consumes_the_frame_and_returns_the_receipt() {
+    use hirsel_core_ir::{Callee, Param, Pointee, RtOp};
+    for target in ["Text", "SeqSpan[u8]", "IndexedSpan[Text]"] {
+        let source = r#"
+fn done[in r](take w: Writer[Text, in r]) -> Result[Child[Text], BuildError] {
+    writer.close(take w)
+}
+fn entry(r: Region, take w: Writer[Text, in r]) -> Result[Child[Text], BuildError] {
+    done(take w)
+}
+"#
+        .replace("Text", target);
+        let (program, _) = SourceProgram::lower(&source, None);
+        let body = program
+            .functions
+            .iter()
+            .find(|f| {
+                f.body.is_some()
+                    && program.instances[f.instance.index()].definition.0.name == "done"
+            })
+            .unwrap()
+            .body
+            .as_ref()
+            .unwrap();
+        let closes: Vec<_> = body
+            .calls
+            .iter()
+            .filter(|c| match target {
+                "Text" => c.callee == Callee::Runtime(RtOp::WriterCloseText),
+                _ => matches!(c.callee, Callee::Runtime(RtOp::WriterCloseSequence { .. })),
+            })
+            .collect();
+        assert_eq!(closes.len(), 1);
+        let params = &program.signatures[closes[0].signature.index()].params;
+        assert!(
+            matches!(params[0],Param::Own(pt) if matches!(program.pointees[pt.index()], Pointee::Writer(_)))
+        );
+    }
+}
+
+#[test]
+fn sequence_append_invokes_a_typed_child_callback() {
+    use hirsel_core_ir::{Callee, RtOp};
+    let (program, _) = SourceProgram::lower(
+        r#"
+fn put[in r](mut w: Writer[SeqSpan[u8], in r]) -> Result[(), BuildError] {
+    writer.append(mut w, scoped fn(take child: Writer[u8,in r]) -> Result[Child[u8], BuildError] {
+        emit(take child, 42u8)
+    })
+}
+fn entry(r: Region, mut w: Writer[SeqSpan[u8], in r]) -> Result[(), BuildError] {
+    put(mut w)
+}
+"#,
+        None,
+    );
+    let put = program
+        .functions
+        .iter()
+        .find(|f| {
+            f.body.is_some() && program.instances[f.instance.index()].definition.0.name == "put"
+        })
+        .unwrap()
+        .body
+        .as_ref()
+        .unwrap();
+    assert!(
+        put.calls
+            .iter()
+            .any(|c| matches!(c.callee, Callee::Runtime(RtOp::WriterAppend { .. })))
+    );
+}
+
+#[test]
+fn scalar_emit_requires_the_matching_writer_and_scalar() {
+    use hirsel_core_ir::{Callee, RtOp, Scalar};
+    let (program, _) = SourceProgram::lower(
+        r#"
+fn put[in r](take w: Writer[char, in r], c: char) -> Result[Child[char], BuildError] {
+    emit(take w, c)
+}
+fn entry(r: Region, take w: Writer[char, in r], c: char) -> Result[Child[char], BuildError] {
+    put(take w, c)
+}
+"#,
+        None,
+    );
+    let put = program
+        .functions
+        .iter()
+        .find(|f| {
+            f.body.is_some() && program.instances[f.instance.index()].definition.0.name == "put"
+        })
+        .unwrap();
+    let call = put
+        .body
+        .as_ref()
+        .unwrap()
+        .calls
+        .iter()
+        .find(|c| c.callee == Callee::Runtime(RtOp::WriterEmitLeaf(Scalar::Char)))
+        .unwrap();
+    let sig = &program.signatures[call.signature.index()];
+    assert!(!RtOp::WriterEmitLeaf(Scalar::U32).check_call_sig(&program, &[], sig));
 }
 
 #[test]
@@ -325,4 +534,299 @@ fn captured_cell_replace() -> u64 {
     let (program, _) = SourceProgram::lower(source, Some("main"));
     hirsel_core_ir::wf::module(&program)
         .expect("loop-joined slice views and captured cells must verify");
+}
+
+#[test]
+fn forwarding_a_locator_passes_its_region_witness() {
+    use hirsel_core_ir::{Held, Kept, KeptFrom, Loan, Param, Pointee, TokenKind};
+    let (program, _) = SourceProgram::lower(
+        r#"
+fn relay[in r](take x: Text in r) -> Text in r { x }
+fn forward[in r](take x: Text in r) -> Text in r { relay(take x) }
+fn entry(r: Region, take x: Text in r) -> Text in r { forward(take x) }
+"#,
+        None,
+    );
+    for name in ["relay", "forward"] {
+        let function = program
+            .functions
+            .iter()
+            .find(|f| {
+                f.body.is_some() && program.instances[f.instance.index()].definition.0.name == name
+            })
+            .expect(name);
+        let sig = &program.signatures[function.signature.index()];
+        let [
+            _,
+            Param::Borrow {
+                pt,
+                loan: Loan::View,
+            },
+        ] = sig.params.as_slice()
+        else {
+            panic!("missing region witness in {name}: {sig:?}");
+        };
+        assert_eq!(
+            program.pointees[pt.index()],
+            Pointee::Token(TokenKind::Region)
+        );
+        assert_eq!(
+            sig.anchors,
+            [Held::Result, Held::Input(0)].map(|into| Kept {
+                into,
+                fields: vec![],
+                from: KeptFrom::Region(1),
+            })
+        );
+    }
+}
+
+#[test]
+fn forwarding_a_writer_passes_its_capability_and_region() {
+    use hirsel_core_ir::{Held, Kept, KeptFrom, Loan, Param, Pointee, TokenKind};
+    use hirsel_core_layout::FieldTy;
+    let (program, _) = SourceProgram::lower(
+        r#"
+fn inspect[in r](w: Writer[SeqSpan[u8], in r]) -> u64 { 7u64 }
+fn relay[in r](mut w: Writer[SeqSpan[u8], in r]) -> u64 { inspect(w) }
+fn entry(r: Region, take w: Writer[SeqSpan[u8], in r]) -> u64 { relay(mut w) }
+"#,
+        None,
+    );
+    for (name, loan) in [
+        ("entry", None),
+        ("relay", Some(Loan::Mut)),
+        ("inspect", Some(Loan::View)),
+    ] {
+        let f = program
+            .functions
+            .iter()
+            .find(|f| {
+                f.body.is_some() && program.instances[f.instance.index()].definition.0.name == name
+            })
+            .expect(name);
+        let sig = &program.signatures[f.signature.index()];
+        let (handle_position, region_position) = if name == "entry" { (1, 0) } else { (0, 1) };
+        let handle = sig.params[handle_position];
+        let Param::Borrow {
+            pt: region,
+            loan: Loan::View,
+        } = sig.params[region_position]
+        else {
+            panic!("unexpected parameters in {name}: {:?}", sig.params);
+        };
+        let writer = match (handle, loan) {
+            (Param::Own(pt), None) => pt,
+            (Param::Borrow { pt, loan: actual }, Some(expected)) if actual == expected => pt,
+            other => panic!("unexpected writer mode in {name}: {other:?}"),
+        };
+        assert_eq!(
+            program.pointees[writer.index()],
+            Pointee::Writer(FieldTy::SeqSpan(Box::new(FieldTy::Scalar(
+                hirsel_core_ir::Scalar::U8
+            ))))
+        );
+        assert_eq!(
+            program.pointees[region.index()],
+            Pointee::Token(TokenKind::Region)
+        );
+        assert_eq!(
+            sig.anchors,
+            [Kept {
+                into: Held::Input(handle_position as u32),
+                from: KeptFrom::Region(region_position as u32),
+                fields: vec![]
+            }]
+        );
+    }
+}
+
+#[test]
+fn replacing_a_mutable_text_field_keeps_its_region_on_return() {
+    use hirsel_core_ir::{Held, KeptFrom};
+    let (program, _) = SourceProgram::lower(
+        r#"
+scoped type Cursor[in r] { input: View[Text in r] in r }
+fn replace[in r](mut c: Cursor[in r], t: Text in r) {
+    c = Cursor(input: view t)
+}
+fn entry(r: Region, mut c: Cursor[in r], t: Text in r) { replace(mut c, t) }
+"#,
+        None,
+    );
+    let f = program
+        .functions
+        .iter()
+        .find(|f| {
+            f.body.is_some() && program.instances[f.instance.index()].definition.0.name == "replace"
+        })
+        .unwrap();
+    let sig = &program.signatures[f.signature.index()];
+    assert!(
+        sig.anchors
+            .iter()
+            .any(|k| k.into == Held::Param(0) && k.from == KeptFrom::Region(2))
+    );
+}
+
+#[test]
+fn completed_plain_elements_lower_to_bounded_reads() {
+    use hirsel_core_ir::{Callee, RtOp};
+    for elem in ["u64", "Pair"] {
+        let source = r#"
+type Pair { a: u8, b: u64 }
+fn at[in r](w: Writer[SeqSpan[E], in r]) -> Option[View[E]] in r {
+    writer.completed(w, 1)
+}
+fn last[in r](w: Writer[SeqSpan[E], in r]) -> Option[View[E]] in r {
+    writer.last_completed(w)
+}
+fn entry(r: Region, w: Writer[SeqSpan[E], in r]) -> Option[View[E]] in r {
+    match at(w) {
+        Some(x) => Some(x),
+        None => last(w)
+    }
+}
+"#
+        .replace("[E]", &format!("[{elem}]"));
+        let (program, _) = SourceProgram::lower(&source, None);
+        for (name, last) in [("at", false), ("last", true)] {
+            let body = program
+                .functions
+                .iter()
+                .find_map(|f| {
+                    (program.instances[f.instance.index()].definition.0.name == name)
+                        .then_some(f.body.as_ref())
+                        .flatten()
+                })
+                .expect(name);
+            assert!(body.calls.iter().any(|c| matches!(c.callee, Callee::Runtime(RtOp::WriterPlain { last: op, .. }) if op == last)));
+        }
+    }
+}
+
+#[test]
+fn sequence_index_build_and_clone_write_typed_offset_locators() {
+    use hirsel_core_ir::{Callee, RtOp};
+    let (program, _) = SourceProgram::lower(
+        r#"
+fn run(r: Region, xs: SeqSpan[u64] in r) -> u64 {
+    let first = seq.index_in(r, xs)
+    let second: SeqIndex[u64, in r] in r = clone_in(r, first)
+    match seq.get(second, 1) {
+        Some(x) => x,
+        None => 0
+    }
+}
+"#,
+        None,
+    );
+    let body = program
+        .functions
+        .iter()
+        .find_map(|f| {
+            (program.instances[f.instance.index()].definition.0.name == "run")
+                .then_some(f.body.as_ref())
+                .flatten()
+        })
+        .unwrap();
+    let inputs: Vec<_> = body
+        .calls
+        .iter()
+        .filter_map(|call| {
+            let Callee::Runtime(RtOp::SequenceOffsets { input, output }) = call.callee else {
+                return None;
+            };
+            Some((input, output))
+        })
+        .collect();
+    let [(sequence, offsets), (table, copied)] = inputs.as_slice() else {
+        panic!("SeqIndex build and clone lost their closed calls: {inputs:?}");
+    };
+    assert_ne!(sequence, offsets);
+    assert_eq!(offsets, table);
+    assert_eq!(table, copied);
+}
+
+#[test]
+fn compact_projection_selects_a_typed_field_after_a_variable_sibling() {
+    use hirsel_core_ir::{Callee, RtOp};
+    let (program, _) = SourceProgram::lower(
+        r#"
+@compact(u16) type PairText { first: Text, second: Text }
+fn run(p: PairText) -> u64 { text.len(p.second) }
+"#,
+        None,
+    );
+    let body = program
+        .functions
+        .iter()
+        .find_map(|f| {
+            (program.instances[f.instance.index()].definition.0.name == "run")
+                .then_some(f.body.as_ref())
+                .flatten()
+        })
+        .unwrap();
+    assert!(body.calls.iter().any(|c| matches!(
+        c.callee,
+        Callee::Runtime(RtOp::LocatorField {
+            case: 0,
+            field: 1,
+            ..
+        })
+    )));
+}
+
+#[test]
+fn optional_backward_link_projects_a_typed_target() {
+    let (program, _) = SourceProgram::lower(
+        r#"
+@compact(u32) type Node { n: u64, previous: Option[Link[Node]] }
+fn run(p: Node) -> u64 { match p.previous { Some(prev) => prev.n, None => 0u64 } }
+"#,
+        None,
+    );
+    let body = program
+        .functions
+        .iter()
+        .find_map(|f| {
+            (program.instances[f.instance.index()].definition.0.name == "run")
+                .then_some(f.body.as_ref())
+                .flatten()
+        })
+        .unwrap();
+    assert!(body.calls.iter().any(|c| matches!(
+        c.callee,
+        hirsel_core_ir::Callee::Runtime(hirsel_core_ir::RtOp::LocatorField {
+            case: 0,
+            field: 1,
+            ..
+        })
+    )));
+}
+
+#[test]
+fn nested_sequence_lookup_projects_an_element_at_the_parent_width() {
+    use hirsel_core_ir::{Callee, RtOp};
+    let (program, _) = SourceProgram::lower(
+        r#"
+@compact(u16)
+type Article { title: Text }
+fn run(xs: IndexedSpan[Article], i: u64) -> u64 {
+    match indexed.get(xs, i) {
+        Some(a) => text.len(a.title),
+        None => 0u64,
+    }
+}
+"#,
+        None,
+    );
+    assert!(
+        program
+            .functions
+            .iter()
+            .filter_map(|f| f.body.as_ref())
+            .flat_map(|b| &b.calls)
+            .any(|c| matches!(c.callee, Callee::Runtime(RtOp::LocatorElement { .. })))
+    );
 }

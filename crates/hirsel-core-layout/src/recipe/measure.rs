@@ -117,6 +117,14 @@ pub(super) fn measure<'r>(
             ));
         }
         FieldTy::RegionRef(_) => (pointer, pointer, 16),
+        FieldTy::SealedBuilder(target) if holder == Repr::Scoped && locates(shapes, target) => {
+            (64, 8, 56)
+        }
+        FieldTy::SealedBuilder(_) => {
+            return Err(MeasureError::Field(
+                "a sealed builder requires a scoped holder and compact target",
+            ));
+        }
         FieldTy::Locator(target) if locates(shapes, target) => (32, 8, 16),
         FieldTy::Locator(_) => {
             return Err(MeasureError::Field(
@@ -215,6 +223,7 @@ fn array_element(shapes: &[Row], ty: &FieldTy) -> bool {
         | FieldTy::BorrowMut(_)
         | FieldTy::View(_)
         | FieldTy::Mut(_)
+        | FieldTy::SealedBuilder(_)
         | FieldTy::Code(_)
         | FieldTy::CodeSlot(_)
         | FieldTy::Handle(_) => false,
@@ -225,7 +234,7 @@ fn array_element(shapes: &[Row], ty: &FieldTy) -> bool {
 /// Only inline storage carries a buffer's move obligation into its enclosing row.
 pub(super) fn has_buffer<'r>(field: &FieldTy, get: &dyn Fn(TypeRef) -> &'r Recipe) -> bool {
     match field {
-        FieldTy::Mut(_) => true,
+        FieldTy::Mut(_) | FieldTy::SealedBuilder(_) => true,
         FieldTy::Array(e, n) => *n != 0 && has_buffer(e, get),
         FieldTy::Inline(t) => get(*t).has_buffer,
         _ => false,

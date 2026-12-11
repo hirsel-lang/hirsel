@@ -1,8 +1,6 @@
-use std::collections::HashMap;
+use crate::decode::{Debit, DecodeError, DecodeResult};
 
-use hirsel_core_layout::{
-    Body, Field, FieldTy, Layout, RecipeRow, Repr, Row, Scalar, TypeRef, Width,
-};
+use hirsel_core_layout::{Body, Field, FieldTy, Layout, RecipeRow, Repr, Row, TypeRef, Width};
 
 use super::Error;
 
@@ -22,7 +20,12 @@ pub struct StreamLayout<'a> {
 }
 
 impl<'a> StreamLayout<'a> {
-    pub fn new(shapes: &'a [Row], recipes: &'a [RecipeRow], root: FieldTy) -> Result<Self, Error> {
+    pub fn new(
+        shapes: &'a [Row],
+        recipes: &'a [RecipeRow],
+        root: FieldTy,
+        budget: &Debit<'_>,
+    ) -> Result<Self, Error> {
         let width = match &root {
             FieldTy::Inline(t) => match shapes.get(t.index()).map(|r| r.repr) {
                 Some(Repr::Compact(width)) => width,
@@ -37,24 +40,40 @@ impl<'a> StreamLayout<'a> {
             shapes,
             recipes,
         };
-        layout.validate()?;
+        Self::check_frame(shapes, recipes, &layout.root, width, budget).map_err(|e| match e {
+            DecodeError::Limit(_) => Error::Interrupted,
+            _ => Error::InvalidLayout,
+        })?;
         Ok(layout)
     }
 
-    fn validate(&self) -> Result<(), Error> {
+    pub(crate) fn check_frame(
+        shapes: &'a [Row],
+        recipes: &[RecipeRow],
+        field: &FieldTy,
+        width: Width,
+        scratch: &Debit<'_>,
+    ) -> DecodeResult<()> {
+        const INVALID: DecodeError = DecodeError::Malformed("invalid writer element layout");
         enum Step<'a> {
             Field(&'a FieldTy, bool),
             End(TypeRef),
         }
-        let mut roots = vec![&self.root];
-        let mut states = HashMap::new();
+        let mut roots = Vec::new();
+        scratch.reserve(&mut roots, 1)?;
+        roots.push(field);
+        let mut states = Vec::new();
+        scratch.reserve(&mut states, shapes.len())?;
+        states.resize(shapes.len(), None);
         let mut work = Vec::new();
         while let Some(root) = roots.pop() {
+            scratch.reserve(&mut work, 1)?;
             work.push(Step::Field(root, true));
             while let Some(step) = work.pop() {
+                scratch.poll()?;
                 let (ty, element) = match step {
                     Step::End(t) => {
-                        states.insert(t, Visit::Done);
+                        states[t.index()] = Some(Visit::Done);
                         continue;
                     }
                     Step::Field(ty, element) => (ty, element),
@@ -62,28 +81,23 @@ impl<'a> StreamLayout<'a> {
                 match ty {
                     FieldTy::Scalar(_) | FieldTy::Text => {}
                     FieldTy::Inline(t) => {
-                        let row = self.shapes.get(t.index()).ok_or(Error::InvalidLayout)?;
+                        let row = shapes.get(t.index()).ok_or(INVALID)?;
                         let packed = row.repr == Repr::Own && element;
                         if !packed && !matches!(row.repr, Repr::Compact(_)) {
-                            return Err(Error::InvalidLayout);
+                            return Err(INVALID);
                         }
-                        match states.get(t) {
-                            Some(Visit::Inline) => return Err(Error::InvalidLayout),
+                        match states[t.index()] {
+                            Some(Visit::Inline) => return Err(INVALID),
                             Some(Visit::Done) => continue,
                             None => {}
                         }
-                        let layout = &self
-                            .recipes
-                            .get(t.index())
-                            .ok_or(Error::InvalidLayout)?
-                            .layout;
+                        let layout = &recipes.get(t.index()).ok_or(INVALID)?.layout;
                         let valid = match (&row.body, layout, packed) {
                             (Body::Record(fields), Layout::Fixed(_), true) => {
                                 !fields.is_empty()
                                     && fields.iter().all(|f| match f.ty {
                                         FieldTy::Scalar(_) => true,
-                                        FieldTy::Inline(t) => self
-                                            .shapes
+                                        FieldTy::Inline(t) => shapes
                                             .get(t.index())
                                             .is_some_and(|r| r.repr == Repr::Own),
                                         _ => false,
@@ -94,29 +108,36 @@ impl<'a> StreamLayout<'a> {
                             _ => false,
                         };
                         if !valid {
-                            return Err(Error::InvalidLayout);
+                            return Err(INVALID);
                         }
-                        states.insert(*t, Visit::Inline);
+                        states[t.index()] = Some(Visit::Inline);
+                        scratch.reserve(&mut work, 1)?;
                         work.push(Step::End(*t));
-                        let mut push = |fields: &'a [Field]| {
+                        let mut push = |fields: &'a [Field]| -> DecodeResult<()> {
+                            scratch.reserve(&mut work, fields.len())?;
                             work.extend(fields.iter().map(|f| Step::Field(&f.ty, packed)));
+                            Ok(())
                         };
                         match &row.body {
-                            Body::Record(fields) => push(fields),
-                            Body::Variant(cases) => cases.iter().for_each(|c| push(&c.fields)),
+                            Body::Record(fields) => push(fields)?,
+                            Body::Variant(cases) => {
+                                cases.iter().try_for_each(|c| push(&c.fields))?
+                            }
                         }
                     }
                     FieldTy::FixedSpan(elem) => {
-                        if self.fixed_extent(elem).is_none_or(|n| n == 0) {
-                            return Err(Error::InvalidLayout);
+                        if fixed_extent(recipes, width, elem).is_none_or(|n| n == 0) {
+                            return Err(INVALID);
                         }
+                        scratch.reserve(&mut work, 1)?;
                         work.push(Step::Field(elem, true));
                     }
                     FieldTy::SeqSpan(elem) | FieldTy::IndexedSpan(elem) => {
                         // A length header guards recursion through an element.
+                        scratch.reserve(&mut roots, 1)?;
                         roots.push(elem);
                     }
-                    _ => return Err(Error::InvalidLayout),
+                    _ => return Err(INVALID),
                 }
             }
         }
@@ -131,24 +152,14 @@ impl<'a> StreamLayout<'a> {
     }
 
     pub(super) fn fixed_extent(&self, ty: &FieldTy) -> Option<u64> {
-        match ty {
-            FieldTy::Scalar(s) => Some(s.size()),
-            FieldTy::Inline(t) => {
-                let recipe = self.recipes.get(t.index())?;
-                match &recipe.layout {
-                    Layout::Fixed(_) => recipe.logical_size,
-                    Layout::Compact(c) => c.at(self.width).fixed_extent,
-                }
-            }
-            _ => None,
-        }
+        fixed_extent(self.recipes, self.width, ty)
     }
 
     pub(super) fn validate_packed(&self, ty: &FieldTy, bytes: &mut &[u8]) -> Result<(), Error> {
         match ty {
             FieldTy::Scalar(s) => {
                 let bits = take_word(bytes, s.size())?;
-                if !valid_scalar(*s, bits) {
+                if !s.valid_bits(bits) {
                     return Err(Error::InvalidValue);
                 }
             }
@@ -230,6 +241,20 @@ impl<'a> StreamLayout<'a> {
     }
 }
 
+fn fixed_extent(recipes: &[RecipeRow], width: Width, ty: &FieldTy) -> Option<u64> {
+    match ty {
+        FieldTy::Scalar(s) => Some(s.size()),
+        FieldTy::Inline(t) => {
+            let recipe = recipes.get(t.index())?;
+            match &recipe.layout {
+                Layout::Fixed(_) => recipe.logical_size,
+                Layout::Compact(c) => c.at(width).fixed_extent,
+            }
+        }
+        _ => None,
+    }
+}
+
 fn checked_end(at: u64, len: u64, end: u64) -> Result<u64, Error> {
     at.checked_add(len)
         .filter(|&p| p <= end)
@@ -244,12 +269,4 @@ fn take_word(bytes: &mut &[u8], len: u64) -> Result<u64, Error> {
     let mut bits = [0; 8];
     bits[..word.len()].copy_from_slice(word);
     Ok(u64::from_le_bytes(bits))
-}
-
-pub(super) fn valid_scalar(s: Scalar, bits: u64) -> bool {
-    match s {
-        Scalar::Bool => bits <= 1,
-        Scalar::Char => u32::try_from(bits).ok().and_then(char::from_u32).is_some(),
-        _ => s.size() == 8 || bits < (1 << (8 * s.size())),
-    }
 }

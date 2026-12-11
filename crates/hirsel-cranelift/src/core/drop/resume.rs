@@ -105,7 +105,8 @@ fn plan_field(tables: &Tables<'_>, t: &FieldTy) -> Result<Plan> {
         | FieldTy::Writer
         | FieldTy::View(_)
         | FieldTy::Mut(_)
-        | FieldTy::Locator(_) => Plan::Empty,
+        | FieldTy::Locator(_)
+        | FieldTy::SealedBuilder(_) => Plan::Empty,
         FieldTy::Array(e, n) => Plan::Array(
             *n,
             field_size(&tables.input.types, tables.layouts, e).0,

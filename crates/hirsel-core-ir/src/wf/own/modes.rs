@@ -89,7 +89,12 @@ pub(in crate::wf) fn modes(
     let ptr = |v: ValueId| match b.values[v.index()] {
         Ty::Ptr(pt) => matches!(
             m.pointees.get(pt.index()),
-            Some(Pointee::Node(_) | Pointee::Storage(_) | Pointee::Token(TokenKind::Region))
+            Some(
+                Pointee::Node(_)
+                    | Pointee::Storage(_)
+                    | Pointee::Writer(_)
+                    | Pointee::Token(TokenKind::Region)
+            )
         ),
         _ => false,
     };

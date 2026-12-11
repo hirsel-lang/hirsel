@@ -8,24 +8,6 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
         }
     }
 
-    /// `f`'s null guard ([`NullGuard`]), made on its first `address`.
-    pub(super) fn null_guard(&self, f: FuncId, b: &Body) -> &NullGuard {
-        self.null_guards[f.index()].get_or_init(|| {
-            let sig = &self.m.signatures[self.m.functions[f.index()].signature.index()];
-            NullGuard::new(self.m, b, sig)
-        })
-    }
-
-    /// FAIL-15 `Null`: an `address` would leave a null pointer.
-    #[cold]
-    #[inline(never)]
-    pub(super) fn null_walk<T>(&self) -> X<T> {
-        if H::PURE {
-            return Err(Stop::Run(PureStop::Null));
-        }
-        std::panic::resume_unwind(Box::new(RunStop("Null")))
-    }
-
     /// Address `a` of `f`'s body `b`: a null pointer its walk would leave stops
     /// the run ([`NullGuard`]), in step order with its `element` bounds checks.
     pub(super) fn address(
@@ -125,18 +107,6 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                             continue;
                         }
                         _ => panic!("environment block payload is field 1"),
-                    },
-                    At::Locator => match f {
-                        0 => {
-                            at = At::Carrier(0);
-                            continue;
-                        }
-                        1 => {
-                            p += 24;
-                            at = At::Other;
-                            continue;
-                        }
-                        _ => panic!("locator has only fields 0 and 1"),
                     },
                     At::Words => {
                         p += u64::from(f) * 8;
@@ -476,16 +446,19 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                 mode,
             } => {
                 let n = bytes_of(ty(result));
-                self.touch(address, places[address.index()].0, n, false);
+                let p = places[address.index()].0 + mode.locator_offset().unwrap_or(0);
+                self.touch(address, p, n, false);
                 if matches!(ty(result), Ty::Vector(_)) {
                     vectors.set(result, self.load_vector(places[address.index()].0, n));
                 } else {
-                    let p = places[address.index()].0;
                     let word = self.read_scalar(p, n);
                     // A descriptor's code word is the distance from it to the code.
                     vals[result.index()] = match mode {
                         ReadMode::DescriptorCode | ReadMode::PackEntry => p.wrapping_add(word),
-                        ReadMode::Bits | ReadMode::Take => word,
+                        ReadMode::Bits
+                        | ReadMode::Take
+                        | ReadMode::LocatorAt
+                        | ReadMode::LocatorWidth => word,
                     };
                 }
                 if let (p, At::Word(w, size)) = places[address.index()] {
@@ -943,6 +916,15 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                         let data = if src_data == 0 { 0 } else { src_data + off };
                         (data, src_len, src_len)
                     }
+                    CarrierKind::StaticLocator { data, at } => {
+                        let (bytes, width) = self.m.statics[data.index()]
+                            .compact_window()
+                            .expect("checked frozen locator");
+                        let len = bytes.len() as u64;
+                        self.touch(to, p, 32, true);
+                        self.store(p + 24, 8, width.bytes());
+                        (ptr(data.index(), 16), len, at)
+                    }
                     CarrierKind::Static { data, len } => (ptr(data.index(), 0), len, 0),
                     CarrierKind::StaticComputed { data } => {
                         let base = ptr(data.index(), 0);
@@ -992,6 +974,13 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                         } else {
                             (0, 0, 0)
                         }
+                    }
+                    CarrierKind::LocatorWindow { from } => {
+                        let fp = places[from.index()].0;
+                        self.touch(from, fp, 16, false);
+                        let base = self.read_scalar(fp, 8);
+                        let len = self.read_scalar(fp + 8, 8);
+                        (base, len, len)
                     }
                     CarrierKind::FrozenView { from } => {
                         let fp = places[from.index()].0;

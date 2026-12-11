@@ -63,9 +63,6 @@ pub(super) fn pointer_origins(body: &Body, sig: &Signature) -> Box<[Option<Point
     origins.into_boxed_slice()
 }
 
-/// The offset of a `Locator`'s `at` word, after its `Seq(u8)` carrier.
-const LOCATOR_AT: u64 = 24;
-
 #[derive(Clone)]
 pub(super) enum At {
     Declared(TypeId),
@@ -84,8 +81,6 @@ pub(super) enum At {
     StorageRegion(Box<FieldTy>, u32),
     /// One entry `(meta, k, v)` of a `Map(k, v)`'s region 0.
     MapEntry(Box<FieldTy>, Box<FieldTy>),
-    /// 32-byte `Locator`: field 0 is `Seq(u8)` carrier @ 0, field 1 is `at: u64` @ [`LOCATOR_AT`].
-    Locator,
     /// A built-in 8-byte-word field (`FrozenBytes`): fields at `8 * f`.
     Words,
     Other,
@@ -152,7 +147,7 @@ impl FunctionEmitter<'_> {
             | FieldTy::Text
             | FieldTy::FixedSpan(_)
             | FieldTy::SeqSpan(_)
-            | FieldTy::IndexedSpan(_) => At::Locator,
+            | FieldTy::IndexedSpan(_) => At::Other,
             FieldTy::FrozenBytes => At::Words,
             _ => At::Other,
         }
@@ -471,12 +466,6 @@ impl FunctionEmitter<'_> {
                             1 => At::Declared(t),
                             _ => unreachable!("the environment link holds one environment field"),
                         },
-                        At::Locator => match field {
-                            0 => At::Carrier(Box::new(FieldTy::Seq(Box::new(FieldTy::Scalar(
-                                Scalar::U8,
-                            ))))),
-                            _ => At::Other,
-                        },
                         At::Words => At::Other,
                         At::Declared(t) => self.field_kind(
                             &self.module.types[t.index()].fields(None).unwrap()[field as usize].ty,
@@ -671,18 +660,6 @@ impl FunctionEmitter<'_> {
                             at = At::Declared(t);
                         }
                         _ => panic!("env payload field"),
-                    },
-                    At::Locator => match field {
-                        0 => {
-                            at = At::Carrier(Box::new(FieldTy::Seq(Box::new(FieldTy::Scalar(
-                                Scalar::U8,
-                            )))));
-                        }
-                        1 => {
-                            p = self.offset_with_bounds(&p, LOCATOR_AT, in_place);
-                            at = At::Other;
-                        }
-                        _ => panic!("locator field"),
                     },
                     At::Words => {
                         p = self.offset_with_bounds(&p, u64::from(field) * 8, in_place);

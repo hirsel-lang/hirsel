@@ -193,6 +193,32 @@ impl Node {
             | RtOp::ShareStaticFrozen
             | RtOp::DropStaticStrings
             | RtOp::ReleaseStaticBytes
+            | RtOp::WriterLast { .. }
+            | RtOp::WriterCompleted { .. }
+            | RtOp::WriterPush { .. }
+            | RtOp::WriterCloseSequence { .. }
+            | RtOp::WriterPlain { .. }
+            | RtOp::BuildStream { .. }
+            | RtOp::WriterAppend { .. }
+            | RtOp::WriterEmitLeaf(_)
+            | RtOp::WriterCloseText
+            | RtOp::WriterScalar
+            | RtOp::FinishBuilder { .. }
+            | RtOp::LocatorElement { .. }
+            | RtOp::LocatorField { .. }
+            | RtOp::SequenceOffsets { .. }
+            | RtOp::CloneLocator { .. }
+            | RtOp::TextCopyIn { .. }
+            | RtOp::SealBuilder { .. }
+            | RtOp::FreezeSpan { .. }
+            | RtOp::LocatorStep { .. }
+            | RtOp::SeqIndexElement { .. }
+            | RtOp::WriterEmitPlain { .. }
+            | RtOp::WriterCase { .. }
+            | RtOp::WriterField { .. }
+            | RtOp::WriterFieldScalar { .. }
+            | RtOp::WriterFieldValue { .. }
+            | RtOp::WriterFinishRecord { .. }
             | RtOp::Closed(_) => &[],
         };
         for kind in kinds {

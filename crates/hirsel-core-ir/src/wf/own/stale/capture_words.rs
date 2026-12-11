@@ -337,7 +337,7 @@ pub(super) fn shared_pointers(
                 pointers[result.index()] = true;
             }
             _ => {
-                if let Some((to, from, true)) = carried::copy_source(inst)
+                if let Some((to, from, true)) = carried::copy_source(b, inst)
                     && shared_places[from.index()] == Permission::Frozen
                 {
                     ensure(&mut pointers)?;

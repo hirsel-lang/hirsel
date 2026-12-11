@@ -159,6 +159,7 @@ impl FunctionEmitter<'_> {
             | FieldTy::Writer
             | FieldTy::View(_)
             | FieldTy::Mut(_)
+            | FieldTy::SealedBuilder(_)
             | FieldTy::Locator(_)
             | FieldTy::Text
             | FieldTy::FixedSpan(_)

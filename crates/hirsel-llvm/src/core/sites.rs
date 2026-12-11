@@ -543,7 +543,7 @@ impl ReleaseDebug {
 
 impl FunctionEmitter<'_> {
     /// A private constant holding a text program, named by its content.
-    fn show_program(&mut self, what: &str, bytes: Vec<u8>) -> (String, u64) {
+    pub(super) fn constant_bytes(&mut self, what: &str, bytes: Vec<u8>) -> (String, u64) {
         let len = bytes.len() as u64;
         let name = format!(
             "hirsel.core.{what}.{}",
@@ -571,7 +571,7 @@ impl FunctionEmitter<'_> {
             self.recipes,
             hirsel_core_layout::PhysicalLayout::Native64,
         );
-        let (name, len) = self.show_program("unwrap", bytes);
+        let (name, len) = self.constant_bytes("unwrap", bytes);
         let site = self.site_word();
         let value = address.map_or(Value::Null, |address| self.address(address));
         self.intrinsic(
@@ -605,7 +605,7 @@ impl FunctionEmitter<'_> {
             self.recipes,
             hirsel_core_layout::PhysicalLayout::Native64,
         );
-        let (name, len) = self.show_program("assert", bytes);
+        let (name, len) = self.constant_bytes("assert", bytes);
         let site = self.site_word();
         let text = self.address(text);
         let (left, right) = (self.address(left), self.address(right));

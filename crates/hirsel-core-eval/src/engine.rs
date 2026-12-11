@@ -1,10 +1,460 @@
 use super::*;
 
 impl<'m, H: Host<'m>> Machine<'m, H> {
+    fn copy_region_text(
+        &mut self,
+        t: &mut Task,
+        dest: u64,
+        region: u64,
+        source: u64,
+    ) -> X<Vec<u64>> {
+        let data = self.load(source, 8);
+        let len = self.load(source + 8, 8);
+        let extent = charge::region_text(len);
+        let (size, requested) = extent.unwrap_or((u64::MAX, u64::MAX));
+        let block = self.admit_locator_block(t, region, size, requested, extent.is_none())?;
+        if len != 0 {
+            if std::str::from_utf8(self.get(data, len as usize)).is_err() {
+                return Err(Stop::Cause("Bounds"));
+            }
+            self.copy_bytes(data, block + 24, len as usize);
+        }
+        let used = 8 + len;
+        self.store(block, 8, used);
+        self.store(block + 8, 8, 8);
+        self.store(block + 16, 8, len);
+        for (i, word) in [block + 16, used, 0, 8].into_iter().enumerate() {
+            self.store(dest + 8 * i as u64, 8, word);
+        }
+        Ok(vec![])
+    }
+
+    pub(super) fn admit_locator_block(
+        &mut self,
+        t: &mut Task,
+        region: u64,
+        size: u64,
+        requested: u64,
+        overflow: bool,
+    ) -> X<u64> {
+        let payer = t.limits.last().unwrap().clone();
+        if let Err(available) = self.guest_admission(&payer, requested, overflow)? {
+            self.record(
+                t,
+                Cause {
+                    kind: "Capacity",
+                    message: [requested, available, 0],
+                    site: self.site(t),
+                    detail: Default::default(),
+                },
+            );
+            return Err(Stop::Chained);
+        }
+        let block = self.try_block(size, Some(payer), requested, None)?;
+        let index = split(block).0;
+        self.mem[index].align = 8;
+        self.mem[index].class = Some(None);
+        self.regions[(region - REGION_BASE) as usize].push(index);
+        Ok(block)
+    }
+
+    fn clone_locator(
+        &mut self,
+        t: &mut Task,
+        row: TypeId,
+        dest: u64,
+        region: u64,
+        source: u64,
+    ) -> X<Vec<u64>> {
+        let [base, len, at, width] = std::array::from_fn(|i| self.load(source + i as u64 * 8, 8));
+        let (start, bytes, offset) = hirsel_core_layout::writer::clone::range(
+            &self.writer_tables[&RtOp::CloneLocator { row }],
+            width,
+            at,
+            len,
+            |off, n| self.load(base + off, n),
+        )
+        .ok_or(Stop::Cause("Bounds"))?;
+        let size = bytes.checked_add(16);
+        let charge = charge::round8(bytes);
+        let block = self.admit_locator_block(
+            t,
+            region,
+            size.unwrap_or(u64::MAX),
+            charge.unwrap_or(u64::MAX),
+            size.is_none() || charge.is_none(),
+        )?;
+        if bytes != 0 {
+            self.copy_bytes(base + start, block + 16, bytes as usize);
+        }
+        self.store(block, 8, bytes);
+        self.store(block + 8, 8, width);
+        for (i, word) in [block + 16, bytes, offset, width].into_iter().enumerate() {
+            self.store(dest + i as u64 * 8, 8, word);
+        }
+        Ok(vec![])
+    }
+
+    fn sequence_offsets(&mut self, t: &mut Task, op: RtOp, args: &[u64]) -> X<Vec<u64>> {
+        use hirsel_core_layout::writer::extent::{OffsetSource, skip};
+        let [base, len, at, width] = std::array::from_fn(|i| self.load(args[2] + i as u64 * 8, 8));
+        let table = self.writer_tables[&op].clone();
+        let plan = OffsetSource::read(&table, width, at, len, |off, n| self.load(base + off, n))
+            .ok_or(Stop::Cause("Bounds"))?;
+        let size = plan.allocation_size();
+        let block = self.admit_locator_block(
+            t,
+            args[1],
+            size.unwrap_or(u64::MAX),
+            size.unwrap_or(u64::MAX),
+            size.is_none(),
+        )?;
+        let used = size.unwrap() - 16;
+        if plan.copy {
+            self.copy_bytes(base + plan.first, block + 24, (used - 8) as usize);
+        } else {
+            let mut cursor = plan.first;
+            for i in 0..plan.count {
+                self.take_steps(t, 1)?;
+                self.count_instruction()?;
+                let next = skip(&table, width, cursor, plan.end, |off, n| {
+                    self.load(base + off, n)
+                })
+                .ok_or(Stop::Cause("Bounds"))?;
+                self.store(block + 24 + i * 8, 8, cursor - plan.first);
+                cursor = next;
+            }
+            if cursor != plan.end {
+                return Err(Stop::Cause("Bounds"));
+            }
+        }
+        self.store(block, 8, used);
+        self.store(block + 8, 8, 8);
+        self.store(block + 16, 8, plan.count);
+        for (i, word) in [block + 16, used, 0, 8].into_iter().enumerate() {
+            self.store(args[0] + i as u64 * 8, 8, word);
+        }
+        Ok(vec![])
+    }
+
+    fn writer_root(&self, frame: u64) -> (u64, hirsel_core_layout::writer::WriteRoot) {
+        let root = self.load(frame, 8);
+        let [data, width, capacity, used, active, failure, build_id] =
+            std::array::from_fn(|i| self.load(root + 8 * i as u64, 8));
+        (
+            root,
+            hirsel_core_layout::writer::WriteRoot {
+                data,
+                width,
+                capacity,
+                used,
+                active,
+                failure,
+                build_id,
+            },
+        )
+    }
+
+    fn writer_text(&mut self, a: &[u64], scalar: bool) -> X<Vec<u64>> {
+        use hirsel_core_layout::writer::{BOUNDS, Reservation};
+        let (root_address, mut root) = self.writer_root(a[0]);
+        let mut encoded = [0; 4];
+        let (data, len, valid_scalar) = if scalar {
+            let text = u32::try_from(a[2])
+                .ok()
+                .and_then(char::from_u32)
+                .map(|c| c.encode_utf8(&mut encoded));
+            (
+                0,
+                text.as_ref().map_or(0, |s| s.len() as u64),
+                text.is_some(),
+            )
+        } else {
+            (self.load(a[2], 8), self.load(a[2] + 8, 8), true)
+        };
+        let reservation = root.reserve(a[0], len);
+        self.store(root_address + 24, 8, root.used);
+        self.store(root_address + 40, 8, root.failure);
+        let fit = match reservation {
+            Reservation::Fits(at) => {
+                if !valid_scalar
+                    || (!scalar
+                        && len != 0
+                        && std::str::from_utf8(self.get(data, len as usize)).is_err())
+                {
+                    self.store(root_address + 40, 8, BOUNDS);
+                    return Err(Stop::Cause("Bounds"));
+                }
+                if scalar {
+                    for (i, &byte) in encoded[..len as usize].iter().enumerate() {
+                        self.store(at + i as u64, 1, u64::from(byte));
+                    }
+                } else if len != 0 {
+                    self.copy_bytes(data, at, len as usize);
+                }
+                1
+            }
+            Reservation::Overflow => 0,
+            Reservation::Bounds => return Err(Stop::Cause("Bounds")),
+        };
+        self.store(a[3], 1, fit);
+        Ok(vec![])
+    }
+
+    pub(super) fn writer_frame(
+        &self,
+        writer: u64,
+    ) -> (
+        hirsel_core_layout::writer::SequenceFrame,
+        hirsel_core_layout::writer::WriteRoot,
+    ) {
+        use hirsel_core_layout::writer::{Sequence, SequenceFrame};
+        let (address, root) = self.writer_root(writer);
+        let [start, first, count, end, last_start, finished] =
+            std::array::from_fn(|i| self.load(writer + 8 * (i as u64 + 1), 8));
+        let frame = SequenceFrame {
+            root: address,
+            start,
+            finished,
+            sequence: Sequence {
+                first,
+                count,
+                end,
+                last_start,
+            },
+        };
+        (frame, root)
+    }
+
+    fn finish_writer(&mut self, t: &mut Task, op: RtOp, a: &[u64]) -> X<Vec<u64>> {
+        use hirsel_core_layout::writer::Reservation;
+        let (mut frame, mut root) = self.writer_frame(a[0]);
+        let address = frame.root;
+        let start = frame.start;
+        let hirsel_core_layout::writer::Sequence {
+            first, count, end, ..
+        } = frame.sequence;
+        let width = root.width;
+        let data = root.data;
+        let result = if op == RtOp::WriterCloseText {
+            Ok(frame.finish_text(a[0], &mut root))
+        } else {
+            let table = self.writer_tables[&op].clone();
+            frame.finish_sequence(
+                a[0],
+                &mut root,
+                *table != u64::MAX.to_le_bytes(),
+                |slot, at| {
+                    self.take_steps(t, 1)?;
+                    self.count_instruction()?;
+                    let next = hirsel_core_layout::writer::extent::skip(
+                        &table,
+                        width,
+                        at,
+                        end,
+                        |off, n| self.load(data + off, n),
+                    );
+                    if next.is_some() {
+                        self.store(data + slot, width as usize, at - first);
+                    }
+                    Ok(next)
+                },
+            )
+        };
+        self.store(address + 24, 8, root.used);
+        self.store(address + 32, 8, root.active);
+        self.store(address + 40, 8, root.failure);
+        self.store(a[0] + 48, 8, frame.finished);
+        let receipt = match result? {
+            Reservation::Fits(length) => {
+                let header = data + start;
+                if op == RtOp::WriterCloseText {
+                    self.store(header, width as usize, length);
+                } else {
+                    self.store(header, width as usize, count);
+                    self.store(header + width, width as usize, length);
+                }
+                (1, root.build_id, start)
+            }
+            Reservation::Overflow => (0, 0, 0),
+            Reservation::Bounds => return Err(Stop::Cause("Bounds")),
+        };
+        self.store(a[2], 1, receipt.0);
+        self.store(a[3], 8, receipt.1);
+        self.store(a[4], 8, receipt.2);
+        Ok(vec![])
+    }
+
     // ---- engine operations (CONC-3..6)
     pub(super) fn rt(&mut self, t: &mut Task, op: RtOp, a: &[u64]) -> X<Vec<u64>> {
         let cur = t.limits.last().unwrap();
         Ok(match op {
+            RtOp::WriterAppend { callback } => return self.append_writer(t, callback, a),
+            RtOp::WriterEmitLeaf(s) => {
+                let (mut frame, mut root) = self.writer_frame(a[0]);
+                let bits = self.load(a[2], s.size() as usize);
+                let result = frame.emit_leaf(a[0], &mut root, s, bits, |at, size, bits| {
+                    self.store(at, size, bits)
+                });
+                self.store(frame.root + 24, 8, root.used);
+                self.store(frame.root + 32, 8, root.active);
+                self.store(frame.root + 40, 8, root.failure);
+                self.store(a[0] + 48, 8, frame.finished);
+                use hirsel_core_layout::writer::Reservation;
+                let (fit, id, start) = match result {
+                    Reservation::Fits(start) => (1, root.build_id, start),
+                    Reservation::Overflow => (0, 0, 0),
+                    Reservation::Bounds => return Err(Stop::Cause("Bounds")),
+                };
+                self.store(a[3], 1, fit);
+                self.store(a[4], 8, id);
+                self.store(a[5], 8, start);
+                vec![]
+            }
+            RtOp::WriterPush { .. } | RtOp::WriterScalar => {
+                return self.writer_text(a, op == RtOp::WriterScalar);
+            }
+            RtOp::WriterCloseText | RtOp::WriterCloseSequence { .. } => {
+                return self.finish_writer(t, op, a);
+            }
+            RtOp::WriterPlain { input, last, .. } => {
+                let (frame, root) = self.writer_frame(a[1]);
+                let stride = hirsel_core_layout::writer::extent::plain_stride(
+                    &self.m.types,
+                    &self.recipes,
+                    hirsel_core_layout::TypeRef(input.0),
+                )
+                .expect("checked plain writer element");
+                let words = frame
+                    .plain_window(a[1], &root, (!last).then_some(a[3]), stride, || {
+                        self.take_steps(t, 1)?;
+                        self.count_instruction()
+                    })?
+                    .ok_or(Stop::Cause("Bounds"))?;
+                for (i, word) in words.into_iter().enumerate() {
+                    self.store(a[0] + 8 * i as u64, 8, word);
+                }
+                vec![]
+            }
+            RtOp::WriterLast { .. } | RtOp::WriterCompleted { .. } => {
+                let (frame, root) = self.writer_frame(a[1]);
+                let hirsel_core_layout::writer::Sequence {
+                    first, count, end, ..
+                } = frame.sequence;
+                if !frame.active(a[1], &root) {
+                    return Err(Stop::Cause("Bounds"));
+                }
+                let range = if let RtOp::WriterCompleted { .. } = op {
+                    let table = self.writer_tables[&op].clone();
+                    let mut at = first;
+                    if a[3] >= count {
+                        None
+                    } else {
+                        let skip = |machine: &Self, at| {
+                            hirsel_core_layout::writer::extent::skip(
+                                &table,
+                                root.width,
+                                at,
+                                end,
+                                |off, n| machine.load(root.data + off, n),
+                            )
+                            .ok_or(Stop::Cause("Bounds"))
+                        };
+                        for _ in 0..a[3] {
+                            self.take_steps(t, 1)?;
+                            self.count_instruction()?;
+                            at = skip(self, at)?;
+                        }
+                        Some((
+                            at,
+                            if a[3] == count - 1 {
+                                end
+                            } else {
+                                skip(self, at)?
+                            },
+                        ))
+                    }
+                } else {
+                    frame.sequence.last()
+                };
+                let words = frame.option(range, &root).ok_or(Stop::Cause("Bounds"))?;
+                for (i, word) in words.into_iter().enumerate() {
+                    self.store(a[0] + 8 * i as u64, 8, word);
+                }
+                vec![]
+            }
+            RtOp::BuildStream { callback, output } => {
+                return self.build_stream(t, callback, output, a);
+            }
+            RtOp::FinishBuilder { trim, .. } => {
+                if trim {
+                    let block = self.load(a[1] + 32, 8);
+                    let previous = self.load(a[1] + 48, 8);
+                    let retained = self.load(a[1] + 56, 8);
+                    let (blk, _) = split(block);
+                    let payer = self.mem[blk]
+                        .limit
+                        .clone()
+                        .expect("sealed region allocation");
+                    debug_assert_eq!(self.mem[blk].charge, previous);
+                    self.mem[blk].charge = retained;
+                    self.refund(payer, previous - retained);
+                }
+                self.copy_bytes(a[1], a[0], 32);
+                return Ok(vec![]);
+            }
+            RtOp::LocatorElement { .. } => {
+                let [base, len, at, width] =
+                    std::array::from_fn(|i| self.load(a[1] + i as u64 * 8, 8));
+                let table = self.writer_tables[&op].clone();
+                let (off, len, at) = hirsel_core_layout::writer::element::range(
+                    self,
+                    &table,
+                    width,
+                    at,
+                    len,
+                    a[2],
+                    |cx, off, n| cx.load(base + off, n),
+                    |cx| {
+                        cx.take_steps(t, 1)?;
+                        cx.count_instruction()
+                    },
+                )?
+                .ok_or(Stop::Cause("Bounds"))?;
+                for (i, word) in [base + off, len, at, width].into_iter().enumerate() {
+                    self.store(a[0] + i as u64 * 8, 8, word);
+                }
+                return Ok(vec![]);
+            }
+            RtOp::LocatorField { .. } => {
+                let [base, len, at, width] =
+                    std::array::from_fn(|i| self.load(a[1] + i as u64 * 8, 8));
+                let (offset, len, at) = hirsel_core_layout::writer::projection::range(
+                    &self.writer_tables[&op],
+                    width,
+                    at,
+                    len,
+                    |off, n| self.load(base + off, n),
+                )
+                .ok_or(Stop::Cause("Bounds"))?;
+                for (i, word) in [base + offset, len, at, width].into_iter().enumerate() {
+                    self.store(a[0] + i as u64 * 8, 8, word);
+                }
+                return Ok(vec![]);
+            }
+            RtOp::SequenceOffsets { .. } => return self.sequence_offsets(t, op, a),
+            RtOp::CloneLocator { row } => return self.clone_locator(t, row, a[0], a[1], a[2]),
+            RtOp::TextCopyIn { .. } => return self.copy_region_text(t, a[0], a[1], a[2]),
+            RtOp::SealBuilder { .. }
+            | RtOp::FreezeSpan { .. }
+            | RtOp::LocatorStep { .. }
+            | RtOp::SeqIndexElement { .. }
+            | RtOp::WriterCase { .. }
+            | RtOp::WriterField { .. }
+            | RtOp::WriterFieldScalar { .. }
+            | RtOp::WriterFieldValue { .. }
+            | RtOp::WriterEmitPlain { .. }
+            | RtOp::WriterFinishRecord { .. } => return self.writer_record_op(t, op, a),
             RtOp::DataDecode { .. } => return self.data_decode(t, a),
             RtOp::WorkSteps => self.work_steps(t, a)?,
             RtOp::StepPaid => self.take_steps(t, a[0]).map(|()| vec![])?,

@@ -391,14 +391,14 @@ fn graph(module: &Module, recipes: &[RecipeRow], options: Options) -> Graph {
         for call in &body.calls {
             match call.callee {
                 Callee::Direct(g) => out.push(Target::Func(g)),
-                Callee::Indirect(_) | Callee::Closure(_) => {
-                    let ty = lower(&module.signatures[call.signature.index()], site);
+                _ if let Some(sig) = call.indirect_signature(module) => {
+                    let ty = lower(&module.signatures[sig.index()], site);
                     let c = class_of(ty, &mut classes);
                     classes[c].1.sites += 1;
                     out.push(Target::Class(c));
                 }
                 Callee::PackExport(_) => pack[f.index()] = true,
-                Callee::Runtime(_) => {}
+                _ => {}
             }
         }
         for (i, inst) in body.insts.iter().enumerate() {

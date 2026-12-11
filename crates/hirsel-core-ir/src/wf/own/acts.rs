@@ -104,6 +104,7 @@ impl Own<'_> {
                 if let CarrierKind::Slice { from, .. }
                 | CarrierKind::Column { from, .. }
                 | CarrierKind::MapGroups { from }
+                | CarrierKind::LocatorWindow { from }
                 | CarrierKind::FrozenView { from } = kind
                 {
                     out.push(Act::Use(from));

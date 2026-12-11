@@ -13,9 +13,100 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
             observed: input.observe_maps.then(MapObservation::default),
             ..MapKeys::new(input.map_hash_key.unwrap_or_else(map::fresh_key))
         };
+        let mut writer_tables = HashMap::new();
+        for call in m
+            .functions
+            .iter()
+            .filter_map(|f| f.body.as_ref())
+            .flat_map(|b| &b.calls)
+        {
+            let Callee::Runtime(op) = call.callee else {
+                continue;
+            };
+            let row = match op {
+                RtOp::CloneLocator { row }
+                | RtOp::WriterCloseSequence { row }
+                | RtOp::WriterFieldValue { row, .. } => row,
+                RtOp::WriterCompleted { output } => output,
+                RtOp::WriterEmitPlain { input } => input,
+                RtOp::LocatorElement { input, .. }
+                | RtOp::LocatorStep { input, .. }
+                | RtOp::SeqIndexElement { input, .. }
+                | RtOp::LocatorField { input, .. }
+                | RtOp::SequenceOffsets { input, .. } => input,
+                _ => continue,
+            };
+            writer_tables.entry(op).or_insert_with(|| {
+                use hirsel_core_layout::writer::{clone, element, encode, extent};
+                let row = hirsel_core_layout::TypeRef(row.0);
+                match op {
+                    RtOp::LocatorElement { output, .. } | RtOp::LocatorStep { output, .. } => {
+                        element::table(
+                            &m.types,
+                            &recipes,
+                            row,
+                            hirsel_core_layout::TypeRef(output.0),
+                        )
+                    }
+                    RtOp::SeqIndexElement { output, .. } => element::seq_index_table(
+                        &m.types,
+                        &recipes,
+                        row,
+                        hirsel_core_layout::TypeRef(output.0),
+                    ),
+                    RtOp::LocatorField {
+                        output,
+                        case,
+                        field,
+                        ..
+                    } => hirsel_core_layout::writer::projection::table(
+                        &m.types,
+                        &recipes,
+                        row,
+                        hirsel_core_layout::TypeRef(output.0),
+                        case,
+                        field,
+                    ),
+                    RtOp::WriterFieldValue {
+                        case, field, input, ..
+                    } => encode::field_table(
+                        &m.types,
+                        &recipes,
+                        row,
+                        case,
+                        field,
+                        hirsel_core_layout::TypeRef(input.0),
+                    ),
+                    RtOp::WriterEmitPlain { input } => {
+                        let sig = &m.signatures[call.signature.index()];
+                        let Param::Own(pt) = sig.params[0] else {
+                            unreachable!("checked writer emit plain")
+                        };
+                        let Pointee::Writer(ref target) = m.pointees[pt.index()] else {
+                            unreachable!("checked writer emit plain pointee")
+                        };
+                        encode::value_table(
+                            &m.types,
+                            &recipes,
+                            target,
+                            hirsel_core_layout::TypeRef(input.0),
+                        )
+                    }
+                    RtOp::SequenceOffsets { .. } => extent::offsets_table(&m.types, &recipes, row),
+                    RtOp::CloneLocator { .. } => clone::clone_table(&m.types, &recipes, row),
+                    RtOp::WriterCloseSequence { .. } => {
+                        extent::close_table(&m.types, &recipes, row)
+                    }
+                    _ => extent::lookup_table(&m.types, &recipes, row),
+                }
+                .expect("checked compact layout")
+                .into()
+            });
+        }
         Self {
             step_book: step_accounts::StepBook::default(),
             m,
+            writer_tables,
             show_programs: show_programs(m, &recipes),
             recipes,
             mem: Blocks::default(),
@@ -522,7 +613,7 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
             | FieldTy::Text
             | FieldTy::FixedSpan(_)
             | FieldTy::SeqSpan(_)
-            | FieldTy::IndexedSpan(_) => At::Locator,
+            | FieldTy::IndexedSpan(_) => At::Other,
             FieldTy::FrozenBytes => At::Words,
             _ => At::Other,
         }

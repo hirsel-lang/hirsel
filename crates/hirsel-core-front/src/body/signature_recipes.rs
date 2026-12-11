@@ -63,6 +63,36 @@ impl RowDemand {
 
 const UNBUILT: &str = "values of this type are not built";
 
+fn collect_generic_keys(t: &impl TyRead, ty: TyId, witnessed: &[TyId], out: &mut Vec<(bool, u32)>) {
+    match t.kind(ty).clone() {
+        TyKind::Param(p) => out.push((false, p)),
+        TyKind::Region(Root::Generic(g)) => {
+            if !witnessed.contains(&ty) {
+                out.push((true, g));
+            }
+        }
+        TyKind::Anchored(x, root) => {
+            collect_generic_keys(t, x, witnessed, out);
+            collect_generic_keys(t, root, witnessed, out);
+        }
+        TyKind::View(x) | TyKind::Array(x, _) => {
+            collect_generic_keys(t, x, witnessed, out);
+        }
+        TyKind::Adt(_, args) | TyKind::Tuple(args) => {
+            for a in args {
+                collect_generic_keys(t, a, witnessed, out);
+            }
+        }
+        TyKind::Fn(params, result, ..) => {
+            for (_, p) in params {
+                collect_generic_keys(t, p, witnessed, out);
+            }
+            collect_generic_keys(t, result, witnessed, out);
+        }
+        _ => {}
+    }
+}
+
 impl SignatureRecipe {
     fn prepare(
         p: &Program,
@@ -86,6 +116,7 @@ impl SignatureRecipe {
             };
             let anchored_result = subst(t, published, arguments);
             let mut source_params = Vec::with_capacity(fd.params.len());
+            let mut addr_params = Vec::new();
             let mut region_params = Vec::new();
             for (i, q) in fd.params.iter().enumerate() {
                 let ty = subst(t, q.ty, arguments);
@@ -107,6 +138,13 @@ impl SignatureRecipe {
                         None,
                         false,
                     ),
+                    (Mode::Mut, CarriedShape::Pointer) if matches!(t.kind(shape), TyKind::Adt(d, _) if p.decls[d.index()].role == Some(Role::Writer)) => {
+                        (
+                            Param::Value(Ty::Scalar(Scalar::U64)),
+                            Some(RowDemand::Ptr(shape, Mode::Mut)),
+                            false,
+                        )
+                    }
                     (Mode::Mut, CarriedShape::Pointer) => (
                         Param::Address {
                             place: PlaceTy::Value(Ty::Scalar(Scalar::U64)),
@@ -139,7 +177,20 @@ impl SignatureRecipe {
                 } else if matches!(param, Param::Address { .. })
                     || matches!(demand, Some(RowDemand::Ptr(..)))
                 {
-                    source_params.push((q.ty, physical));
+                    source_params.push((
+                        q.ty,
+                        physical,
+                        matches!(
+                            param,
+                            Param::Address {
+                                loan: Loan::Mut,
+                                ..
+                            }
+                        ),
+                    ));
+                }
+                if let Param::Address { loan, .. } = param {
+                    addr_params.push((q.ty, physical, loan));
                 }
                 if fd.anchors.contains(&(i as u32)) {
                     let k = signature.params.len() as u32;
@@ -190,7 +241,52 @@ impl SignatureRecipe {
             if !matches!(result, Some(RowDemand::Fixed(_))) {
                 anchors.clear();
             }
-            for root in super::region_abi::generic_regions(&p.decls, t, fd) {
+            let generic_witnesses = super::region_abi::generic_regions(&p.decls, t, fd);
+            if !addr_params.is_empty() {
+                let mut dst_keys = Vec::new();
+                let mut src_keys = Vec::new();
+                if matches!(result, Some(RowDemand::Fixed(_))) {
+                    collect_generic_keys(t, published, &generic_witnesses, &mut dst_keys);
+                    if !dst_keys.is_empty() {
+                        for &(pty, physical, _) in &addr_params {
+                            src_keys.clear();
+                            collect_generic_keys(t, pty, &generic_witnesses, &mut src_keys);
+                            if src_keys.iter().any(|k| dst_keys.contains(k)) {
+                                anchors.push(Kept {
+                                    into: Held::Result,
+                                    from: hirsel_core_ir::KeptFrom::RegionOf(physical),
+                                    fields: vec![],
+                                });
+                            }
+                        }
+                    }
+                }
+                for &(dst_ty, dst_phys, dst_loan) in &addr_params {
+                    if dst_loan != Loan::Mut {
+                        continue;
+                    }
+                    dst_keys.clear();
+                    collect_generic_keys(t, dst_ty, &generic_witnesses, &mut dst_keys);
+                    if dst_keys.is_empty() {
+                        continue;
+                    }
+                    for &(src_ty, src_phys, _) in &addr_params {
+                        if src_phys == dst_phys {
+                            continue;
+                        }
+                        src_keys.clear();
+                        collect_generic_keys(t, src_ty, &generic_witnesses, &mut src_keys);
+                        if src_keys.iter().any(|k| dst_keys.contains(k)) {
+                            anchors.push(Kept {
+                                into: Held::Param(dst_phys),
+                                from: hirsel_core_ir::KeptFrom::RegionOf(src_phys),
+                                fields: vec![],
+                            });
+                        }
+                    }
+                }
+            }
+            for root in generic_witnesses {
                 let j = signature.params.len();
                 params.push((j, RowDemand::Region));
                 signature.params.push(Param::Value(Ty::Scalar(Scalar::U64)));

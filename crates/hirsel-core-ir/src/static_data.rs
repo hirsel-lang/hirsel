@@ -29,6 +29,21 @@ impl Static {
         }
     }
 
+    /// Read the MEM-4 header of a frozen literal and exclude its unused capacity.
+    pub fn compact_window(&self) -> Option<(&[u8], hirsel_core_layout::Width)> {
+        let bytes = self.literal_bytes()?;
+        let (header, data) = bytes.split_at_checked(16)?;
+        let used = u64::from_le_bytes(header[..8].try_into().ok()?);
+        let width = u64::from_le_bytes(header[8..].try_into().ok()?);
+        let width = hirsel_core_layout::Width::ALL
+            .into_iter()
+            .find(|w| w.bytes() == width)?;
+        if used > width.max_blob() {
+            return None;
+        }
+        Some((data.get(..usize::try_from(used).ok()?)?, width))
+    }
+
     /// Materialize a read-only object using the same recipes as field projection.
     pub fn native<'a>(&'a self, shapes: &[Row], recipes: &[RecipeRow]) -> (u32, Cow<'a, [u8]>) {
         self.physical(PhysicalLayout::Native64, shapes, recipes)

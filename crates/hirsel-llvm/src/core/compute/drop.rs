@@ -168,6 +168,7 @@ impl Plan {
             | FieldTy::CodeSlot(_)
             | FieldTy::Fn(_)
             | FieldTy::RegionRef(_)
+            | FieldTy::SealedBuilder(_)
             | FieldTy::Locator(_)
             | FieldTy::ScopedFn(_)
             | FieldTy::Dest

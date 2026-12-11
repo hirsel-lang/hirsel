@@ -5,6 +5,7 @@ mod cross;
 mod held;
 mod layout;
 use super::*;
+mod writers;
 const P: Ty = RAW_PTR;
 const U: Ty = Ty::Scalar(Scalar::U64);
 const W: Ty = Ty::Scalar(Scalar::U32);
@@ -210,6 +211,21 @@ impl FunctionEmitter<'_> {
                 | RtOp::CheckCancel
                 | RtOp::Argon2id
                 | RtOp::StepEnter
+                | RtOp::WriterCompleted { .. }
+                | RtOp::WriterLast { .. }
+                | RtOp::WriterPush { .. }
+                | RtOp::WriterCloseSequence { .. }
+                | RtOp::WriterPlain { .. }
+                | RtOp::BuildStream { .. }
+                | RtOp::WriterAppend { .. }
+                | RtOp::WriterEmitLeaf(_)
+                | RtOp::WriterCloseText
+                | RtOp::WriterScalar
+                | RtOp::LocatorElement { .. }
+                | RtOp::LocatorField { .. }
+                | RtOp::SequenceOffsets { .. }
+                | RtOp::CloneLocator { .. }
+                | RtOp::TextCopyIn { .. }
                 | RtOp::DataDecode { .. }
                 | RtOp::WorkSteps
                 | RtOp::ChannelNew { .. }
@@ -325,6 +341,34 @@ impl FunctionEmitter<'_> {
             }
             RtOp::IsolateCatch => {
                 self.native_call(hirsel_core_isolate_catch, &[P, K], &[ptr(CONTEXT)])
+            }
+            RtOp::WriterPush { .. }
+            | RtOp::WriterScalar
+            | RtOp::BuildStream { .. }
+            | RtOp::WriterAppend { .. }
+            | RtOp::WriterEmitLeaf(_)
+            | RtOp::WriterCloseText
+            | RtOp::WriterCloseSequence { .. }
+            | RtOp::WriterCompleted { .. }
+            | RtOp::WriterPlain { .. }
+            | RtOp::WriterLast { .. }
+            | RtOp::LocatorElement { .. }
+            | RtOp::LocatorField { .. }
+            | RtOp::SequenceOffsets { .. }
+            | RtOp::CloneLocator { .. }
+            | RtOp::FinishBuilder { .. }
+            | RtOp::TextCopyIn { .. }
+            | RtOp::SealBuilder { .. }
+            | RtOp::FreezeSpan { .. }
+            | RtOp::LocatorStep { .. }
+            | RtOp::SeqIndexElement { .. }
+            | RtOp::WriterEmitPlain { .. }
+            | RtOp::WriterCase { .. }
+            | RtOp::WriterField { .. }
+            | RtOp::WriterFieldScalar { .. }
+            | RtOp::WriterFieldValue { .. }
+            | RtOp::WriterFinishRecord { .. } => {
+                self.writer_call(op, site.signature, &args, at.clone())
             }
             RtOp::DestId => self.native_call(hirsel_core_dest_id, &[U], &[]),
             RtOp::ArgsLen => {

@@ -15,6 +15,7 @@
 //! per `v128` half, aligned to 16 (W4.1).
 
 use super::*;
+mod writer_append;
 use hirsel_core_ir::liveness;
 
 const START: Label = Label::plain("start");
@@ -213,6 +214,7 @@ impl Plan {
 /// An F function's frame.
 pub(super) struct FrameLayout {
     pub stride: u64,
+    writer_buffer: u64,
     /// The cells of the entry parameters and of the results.
     params: Vec<u64>,
     results: Vec<u64>,
@@ -245,8 +247,8 @@ impl Dfn<'_, '_> {
                 let call = &self.body.calls[call.index()];
                 match call.callee {
                     Callee::Direct(g) => self.plan.is_f(g),
-                    Callee::Indirect(_) | Callee::Closure(_) => {
-                        !classes.direct_site(self.module(), call.signature)
+                    _ if let Some(sig) = call.indirect_signature(self.module()) => {
+                        !classes.direct_site(self.module(), sig)
                     }
                     _ => false,
                 }
@@ -313,7 +315,13 @@ impl Dfn<'_, '_> {
             charges.push((a.index(), at));
             at += compute_rt::FRAME_CHARGE_BYTES;
         }
+        let writer_buffer = at.next_multiple_of(8);
+        let writer_scratch = self.writer_scratch();
+        if writer_scratch != 0 {
+            at = writer_buffer + writer_scratch;
+        }
         Ok(FrameLayout {
+            writer_buffer,
             stride: at.next_multiple_of(compute_rt::FRAME_ALIGN),
             params,
             results,

@@ -617,23 +617,11 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             self.set_carrier_word(header, carrier, SeqWord::Len, zero, n);
             self.drain_owner(header, carrier, next, end, elem);
         }
-        let packed_cursor = match sequence {
-            Some((collection, Some(header))) if self.live() => match self.role_of(collection) {
-                Some((role @ (Role::FixedSpan | Role::SeqSpan | Role::IndexedSpan), _)) => {
-                    self.locator(header, n).and_then(|(blob, at, w)| {
-                        let bytes = if role == Role::FixedSpan {
-                            w
-                        } else {
-                            self.packed_add(w, w, n)
-                        };
-                        let first = self.packed_add(at, bytes, n);
-                        self.slot(scalar(Scalar::U64), Some(first), n)
-                            .map(|slot| (blob, w, slot))
-                    })
-                }
-                _ => None,
-            },
-            _ => None,
+        let locator_step_cursor = self.locator_step_cursor(sequence, elem, n);
+        let packed_cursor = if locator_step_cursor.is_some() {
+            None
+        } else {
+            self.packed_span_cursor(sequence, n)
         };
         self.push_frame(label, FrameKind::While { condition: None }, expect(UNIT));
         let fi = self.frames.len() - 1;
@@ -724,8 +712,10 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                     self.map_pair(pointer, collection, index, elem, skip, n)
                 } else if matches!(self.t.kind(collection), TyKind::Adt(d, _) if matches!(self.p.decls[d.index()].role, Some(Role::FixedSpan | Role::SeqSpan | Role::IndexedSpan)))
                 {
-                    packed_cursor
-                        .and_then(|(blob, w, cursor)| {
+                    let element = if let Some(cursor) = locator_step_cursor {
+                        self.locator_step_element(pointer, elem, cursor, n)
+                    } else {
+                        packed_cursor.and_then(|(blob, w, cursor)| {
                             if matches!(self.role_of(collection), Some((Role::FixedSpan, _)))
                                 && self.packed_plain_size(elem).is_none()
                             {
@@ -749,7 +739,8 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                             );
                             Some(el)
                         })
-                        .and_then(|at| self.load_at_address(at, elem, n))
+                    };
+                    element.and_then(|at| self.load_at_address(at, elem, n))
                 } else {
                     let place = self.place_ty(collection, n);
                     let element = self.place_ty(elem, n);

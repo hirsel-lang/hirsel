@@ -10,6 +10,58 @@ pub(super) fn type_args(l: &mut Line, op: &str, n: usize) -> R<Vec<TypeId>> {
     }
 }
 
+pub(super) fn parse_indexed_writer(name: &str, l: &mut Line, op: &str) -> R<Option<RtOp>> {
+    Ok(Some(match name {
+        "locator_field" => {
+            let ts = type_args(l, op, 2)?;
+            RtOp::LocatorField {
+                input: ts[0],
+                output: ts[1],
+                case: l.num()?,
+                field: l.num()?,
+            }
+        }
+        "writer_case" => RtOp::WriterCase {
+            row: type_args(l, op, 1)?[0],
+            case: l.num()?,
+        },
+        "writer_field" => {
+            let ts = type_args(l, op, 2)?;
+            RtOp::WriterField {
+                row: ts[0],
+                callback: ts[1],
+                case: l.num()?,
+                field: l.num()?,
+            }
+        }
+        "writer_field_value" => {
+            let ts = type_args(l, op, 2)?;
+            RtOp::WriterFieldValue {
+                row: ts[0],
+                input: ts[1],
+                case: l.num()?,
+                field: l.num()?,
+            }
+        }
+        "writer_finish_record" => RtOp::WriterFinishRecord {
+            row: type_args(l, op, 1)?[0],
+            case: l.num()?,
+        },
+        name if let Some(scalar) = name
+            .strip_prefix("writer_field_")
+            .and_then(crate::Scalar::from_name) =>
+        {
+            RtOp::WriterFieldScalar {
+                row: type_args(l, op, 1)?[0],
+                case: l.num()?,
+                field: l.num()?,
+                scalar,
+            }
+        }
+        _ => return Ok(None),
+    }))
+}
+
 pub(super) fn parse_pack(
     name: &str,
     tys: &mut impl FnMut(usize) -> Result<Vec<TypeId>, String>,
@@ -112,6 +164,95 @@ pub(super) fn parse_pack(
         "code_dispatch_end" => RtOp::CodeDispatchEnd,
         "code_identity" => RtOp::CodeIdentity,
         "code_revision" => RtOp::CodeRevision,
+        "writer_push" => RtOp::WriterPush { input: tys(1)?[0] },
+        "writer_close_sequence" => RtOp::WriterCloseSequence { row: tys(1)?[0] },
+        "writer_plain_last" | "writer_plain_completed" => {
+            let rows = tys(2)?;
+            RtOp::WriterPlain {
+                input: rows[0],
+                output: rows[1],
+                last: name == "writer_plain_last",
+            }
+        }
+        "writer_close_text" => RtOp::WriterCloseText,
+        name if let Some(s) = name
+            .strip_prefix("writer_emit_")
+            .and_then(crate::Scalar::from_name) =>
+        {
+            RtOp::WriterEmitLeaf(s)
+        }
+        "writer_append" => RtOp::WriterAppend {
+            callback: tys(1)?[0],
+        },
+        "writer_scalar" => RtOp::WriterScalar,
+        "writer_completed" => RtOp::WriterCompleted { output: tys(1)?[0] },
+        "writer_last" => RtOp::WriterLast { output: tys(1)?[0] },
+        name @ ("finish_builder" | "finish_trim_builder") => {
+            let rows = tys(2)?;
+            RtOp::FinishBuilder {
+                input: rows[0],
+                output: rows[1],
+                trim: name == "finish_trim_builder",
+            }
+        }
+        "build_stream" => {
+            let rows = tys(2)?;
+            RtOp::BuildStream {
+                callback: rows[0],
+                output: rows[1],
+            }
+        }
+        "locator_element" => {
+            let rows = tys(2)?;
+            RtOp::LocatorElement {
+                input: rows[0],
+                output: rows[1],
+            }
+        }
+        "sequence_offsets" => {
+            let rows = tys(2)?;
+            RtOp::SequenceOffsets {
+                input: rows[0],
+                output: rows[1],
+            }
+        }
+        "clone_locator" => RtOp::CloneLocator { row: tys(1)?[0] },
+        "text_copy_in" => {
+            let rows = tys(2)?;
+            RtOp::TextCopyIn {
+                input: rows[0],
+                output: rows[1],
+            }
+        }
+        "seal_builder" => {
+            let rows = tys(2)?;
+            RtOp::SealBuilder {
+                input: rows[0],
+                output: rows[1],
+            }
+        }
+        "freeze_span" => {
+            let rows = tys(2)?;
+            RtOp::FreezeSpan {
+                input: rows[0],
+                output: rows[1],
+            }
+        }
+        "locator_step" => {
+            let rows = tys(2)?;
+            RtOp::LocatorStep {
+                input: rows[0],
+                output: rows[1],
+            }
+        }
+        "seq_index_element" => {
+            let rows = tys(2)?;
+            RtOp::SeqIndexElement {
+                input: rows[0],
+                output: rows[1],
+            }
+        }
+        "writer_emit_plain" => RtOp::WriterEmitPlain { input: tys(1)?[0] },
         "data_decode" => {
             let rows = tys(3)?;
             RtOp::DataDecode {
@@ -206,6 +347,100 @@ pub(super) fn rt(op: RtOp) -> String {
         RtOp::Widen => "rt.widen".into(),
         RtOp::GiveBack => "rt.give_back".into(),
         RtOp::CheckCancel => "rt.check_cancel".into(),
+        RtOp::WriterPush { input } => format!("rt.writer_push[t{}]", input.0),
+        RtOp::WriterCloseSequence { row } => format!("rt.writer_close_sequence[t{}]", row.0),
+        RtOp::WriterPlain {
+            input,
+            output,
+            last,
+        } => format!(
+            "rt.writer_plain_{}[t{},t{}]",
+            if last { "last" } else { "completed" },
+            input.0,
+            output.0
+        ),
+        RtOp::WriterCloseText => "rt.writer_close_text".into(),
+        RtOp::WriterEmitLeaf(s) => format!("rt.writer_emit_{}", s.name()),
+        RtOp::WriterAppend { callback } => format!("rt.writer_append[t{}]", callback.0),
+        RtOp::WriterScalar => "rt.writer_scalar".into(),
+        RtOp::WriterCompleted { output } => format!("rt.writer_completed[t{}]", output.0),
+        RtOp::WriterLast { output } => format!("rt.writer_last[t{}]", output.0),
+        RtOp::LocatorField {
+            input,
+            output,
+            case,
+            field,
+        } => format!(
+            "rt.locator_field[t{},t{}] {case} {field}",
+            input.0, output.0
+        ),
+        RtOp::FinishBuilder {
+            input,
+            output,
+            trim,
+        } => {
+            let name = if trim {
+                "finish_trim_builder"
+            } else {
+                "finish_builder"
+            };
+            format!("rt.{name}[t{},t{}]", input.0, output.0)
+        }
+        RtOp::BuildStream { callback, output } => {
+            format!("rt.build_stream[t{},t{}]", callback.0, output.0)
+        }
+        RtOp::LocatorElement { input, output } => {
+            format!("rt.locator_element[t{},t{}]", input.0, output.0)
+        }
+        RtOp::SequenceOffsets { input, output } => {
+            format!("rt.sequence_offsets[t{},t{}]", input.0, output.0)
+        }
+        RtOp::CloneLocator { row } => format!("rt.clone_locator[t{}]", row.0),
+        RtOp::TextCopyIn { input, output } => {
+            format!("rt.text_copy_in[t{},t{}]", input.0, output.0)
+        }
+        RtOp::SealBuilder { input, output } => {
+            format!("rt.seal_builder[t{},t{}]", input.0, output.0)
+        }
+        RtOp::FreezeSpan { input, output } => {
+            format!("rt.freeze_span[t{},t{}]", input.0, output.0)
+        }
+        RtOp::LocatorStep { input, output } => {
+            format!("rt.locator_step[t{},t{}]", input.0, output.0)
+        }
+        RtOp::SeqIndexElement { input, output } => {
+            format!("rt.seq_index_element[t{},t{}]", input.0, output.0)
+        }
+        RtOp::WriterEmitPlain { input } => format!("rt.writer_emit_plain[t{}]", input.0),
+        RtOp::WriterCase { row, case } => format!("rt.writer_case[t{}] {case}", row.0),
+        RtOp::WriterField {
+            row,
+            case,
+            field,
+            callback,
+        } => format!("rt.writer_field[t{},t{}] {case} {field}", row.0, callback.0),
+        RtOp::WriterFieldScalar {
+            row,
+            case,
+            field,
+            scalar,
+        } => format!(
+            "rt.writer_field_{}[t{}] {case} {field}",
+            scalar.name(),
+            row.0
+        ),
+        RtOp::WriterFieldValue {
+            row,
+            case,
+            field,
+            input,
+        } => format!(
+            "rt.writer_field_value[t{},t{}] {case} {field}",
+            row.0, input.0
+        ),
+        RtOp::WriterFinishRecord { row, case } => {
+            format!("rt.writer_finish_record[t{}] {case}", row.0)
+        }
         RtOp::DataDecode {
             witness,
             bytes,

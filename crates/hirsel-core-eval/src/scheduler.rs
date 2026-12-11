@@ -598,6 +598,7 @@ impl<'m> Machine<'m> {
             step_book: step_accounts::StepBook::default(),
             m: self.m,
             recipes: std::borrow::Cow::Borrowed(&[]),
+            writer_tables: HashMap::new(),
             show_programs: HashMap::new(),
             mem: Blocks::default(),
             root: None,

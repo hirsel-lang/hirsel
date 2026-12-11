@@ -24,7 +24,8 @@ impl<T: TyRead> Shapes<'_, T> {
         let mut explicit = Vec::new();
         for (i, &(mode, pty)) in params.iter().enumerate() {
             let c = self.shape_carried(pty)?;
-            let p = if mode == Mode::Mut {
+            let writer = matches!(c, Carried::Value(Ty::Ptr(pt)) if matches!(self.pointees[pt.index()], Pointee::Writer(_)));
+            let p = if mode == Mode::Mut && !writer {
                 let place = match c {
                     Carried::Value(t) => PlaceTy::Value(t),
                     Carried::Nothing | Carried::Address => {
@@ -102,7 +103,17 @@ impl<T: TyRead> Shapes<'_, T> {
                 p,
                 Param::Address { .. } | Param::Own(_) | Param::Borrow { .. }
             ) {
-                sources.push((pty, physical));
+                sources.push((
+                    pty,
+                    physical,
+                    matches!(
+                        p,
+                        Param::Address {
+                            loan: Loan::Mut,
+                            ..
+                        }
+                    ),
+                ));
             }
             ir_params.push(p);
         }
@@ -118,11 +129,9 @@ impl<T: TyRead> Shapes<'_, T> {
         if dest.is_none() {
             anchors.clear();
         }
-        for root in crate::body::region_abi::external_inputs(
-            self.decls,
-            self.types,
-            params.iter().map(|p| p.1),
-        ) {
+        for root in
+            crate::body::region_abi::external_inputs(self.decls, self.types, params.iter().copied())
+        {
             let from = KeptFrom::Region(ir_params.len() as u32);
             explicit.push((root, ir_params.len() as u32));
             if dest.is_some() {

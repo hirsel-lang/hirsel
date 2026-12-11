@@ -1,6 +1,7 @@
 use super::{types::open_type_parameters, *};
 mod clone;
 mod codec;
+pub(super) use codec::is_codec_of;
 mod data_decode;
 mod diagnostics;
 mod emit;
@@ -784,7 +785,11 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                             );
                             return true;
                         }
-                        *val = self.place_ptr(at, e);
+                        *val = if matches!(self.role_of(at.ty), Some((Role::Writer, _))) {
+                            self.emit_place(at, e)
+                        } else {
+                            self.place_ptr(at, e)
+                        };
                         self.mut_descriptor(at);
                     }
                     Ok(None) => {
@@ -1243,7 +1248,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 }
                 name => {
                     let result = subst(&mut self.t, g.result, tys);
-                    self.span_builder_op(name, tys[0], vals, result, n)
+                    self.span_builder_op(name, tys, vals, result, n)
                 }
             };
         }
@@ -1473,9 +1478,4 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         }
         Some(self.pointer(to, n))
     }
-}
-
-/// Whether `path` is `std.codec.of`, whose calls name a maker per instance.
-pub(super) fn is_codec_of(path: &DefPath) -> bool {
-    path.0.name == "of" && path.0.package.name == "std" && path.0.modules == ["codec"]
 }

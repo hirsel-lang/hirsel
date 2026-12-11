@@ -874,12 +874,12 @@ fn packed_iteration_uses_one_cursor_for_variable_records() {
                     }
                 }
                 let data = emitter.module.statics.len();
-                let blob_len = blob.len();
+                let used = (blob.len() - 16) as u64;
+                blob[..8].copy_from_slice(&used.to_le_bytes());
                 emitter.module.statics.push(Static::Bytes {
                     align: 8,
                     bytes: blob,
                 });
-                let blob_row = emitter.blob_carrier_row();
                 let g = emitter.module.signatures.len();
                 let inst = emitter.module.instances.len();
                 let entry = emitter.module.functions.len();
@@ -890,25 +890,18 @@ inst n{inst} = app@1/fixture/entry [] []
 fn f{entry} = n{inst} g{g} {{
  slot s0 = t{ty}
  addr a0 = s0 : t{ty}
- addr a1 = a0 field 0 field 0 : t{blob_row}
- addr a2 = a0 field 0 field 1 : u64
  b0:
   live s0
-  v0: u64 = const 16
   address a0
-  address a1
-  address a2
-  carrier a1 static d{data} len {blob_len}
-  store a2, v0
-  v1: u64 = call f{} g{} (&a0)
-  return v1
+  carrier a0 static_locator d{data} offset 0
+  v0: u64 = call f{} g{} (&a0)
+  return v0
 }}
 "#,
                     text::print(&emitter.module),
                     target.0,
                     sig.0,
-                    ty = ty.0,
-                    blob_row = blob_row.0
+                    ty = ty.0
                 );
                 let mut module = text::parse(&fixture).unwrap();
                 module.intern();

@@ -14,6 +14,12 @@ pub(super) fn constant(c: &mut Ctx, result: ValueId, bits: u64) -> R {
     need(fits, || {
         format!("const v{} does not fit its type", result.0)
     })?;
+    if let Ty::Ptr(pt) = c.ty(result)? {
+        need(
+            !matches!(c.m.pointees[pt.index()], Pointee::Writer(_)),
+            || format!("v{}: a constant cannot introduce a writer", result.0),
+        )?;
+    }
     // No integer becomes a pointer: the only `ptr` constant is null.
     need(!matches!(c.ty(result)?, Ty::Ptr(_)) || bits == 0, || {
         format!("v{}: a pointer constant is null", result.0)

@@ -519,6 +519,7 @@ pub(super) fn homed_slot_needs_storage_live(module: &Module, body: &Body, homed:
                         && let CarrierKind::Slice { from, .. }
                         | CarrierKind::Column { from, .. }
                         | CarrierKind::MapGroups { from }
+                        | CarrierKind::LocatorWindow { from }
                         | CarrierKind::FrozenView { from } = kind
                         && uses_bad(cur, from)
                     {

@@ -37,27 +37,7 @@ pub use return_slots::ReturnSlots;
 mod needed;
 pub use needed::place_slots;
 pub(crate) use needed::slot_conflicts;
-use needed::{anchored_views, needed_ranges};
-
-/// The blocks block `bi`'s terminator continues at.
-fn targets(b: &Body, bi: usize) -> Vec<usize> {
-    let edge = |e: &EdgeId| b.edges[e.index()].target.index();
-    match &b.terminators[bi] {
-        Terminator::Jump(e) => vec![edge(e)],
-        Terminator::Branch { yes, no, .. } => vec![edge(yes), edge(no)],
-        Terminator::Switch {
-            arms, otherwise, ..
-        } => arms
-            .get(&b.pools.arms)
-            .unwrap_or_default()
-            .iter()
-            .map(|a| edge(&a.edge))
-            .chain([edge(otherwise)])
-            .collect(),
-        Terminator::Raise { cleanup, .. } => cleanup.iter().map(|c| c.index()).collect(),
-        Terminator::Return(_) | Terminator::Propagate | Terminator::Unreachable => vec![],
-    }
-}
+use needed::{anchored_views, needed_ranges, targets};
 
 /// A point of a body: block, and the instruction index in it (the block's length
 /// is its terminator).
@@ -442,10 +422,12 @@ fn escaping(
                     CarrierKind::Empty
                     | CarrierKind::MapStrongEmpty
                     | CarrierKind::Static { .. }
+                    | CarrierKind::StaticLocator { .. }
                     | CarrierKind::StaticComputed { .. }
                     | CarrierKind::Block { .. }
                     | CarrierKind::Column { .. }
                     | CarrierKind::MapGroups { .. }
+                    | CarrierKind::LocatorWindow { .. }
                     | CarrierKind::FrozenView { .. }
                     | CarrierKind::DescriptorIdentity { .. }
                     | CarrierKind::DescriptorRevision { .. } => {}

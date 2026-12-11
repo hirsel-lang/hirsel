@@ -274,6 +274,7 @@ impl Dfn<'_, '_> {
     pub(super) fn runtime(
         &mut self,
         op: RtOp,
+        signature: SigId,
         args: &[Arg],
         results: &[ValueId],
         fail: Option<BlockId>,
@@ -332,6 +333,266 @@ impl Dfn<'_, '_> {
                     hirsel_core_ir::CLOSED.get(usize::from(index)),
                     Some(&"code.revision" | &"unique.new")
                 ) => {}
+            RtOp::WriterPush { .. } | RtOp::WriterScalar => {
+                let entry = if op == RtOp::WriterScalar {
+                    "hirsel_rt_writer_scalar"
+                } else {
+                    "hirsel_rt_writer_push"
+                };
+                let status = self
+                    .rt(entry, &[a[0].clone(), a[2].clone(), a[3].clone(), site])
+                    .unwrap();
+                self.stop_test();
+                let failed = self.cmp(Predicate::Ne, &Type::I32, &status, &int(0));
+                self.branch_failure(&failed, fail, None);
+            }
+            RtOp::WriterEmitLeaf(s) => {
+                let status = self
+                    .rt(
+                        "hirsel_rt_writer_emit_leaf",
+                        &[
+                            a[0].clone(),
+                            a[2].clone(),
+                            a[3].clone(),
+                            a[4].clone(),
+                            a[5].clone(),
+                            (int(s.writer_leaf_code()), Type::I64),
+                            site,
+                        ],
+                    )
+                    .unwrap();
+                self.stop_test();
+                let failed = self.cmp(Predicate::Ne, &Type::I32, &status, &int(0));
+                self.branch_failure(&failed, fail, None);
+            }
+            RtOp::WriterCloseText => {
+                let status = self
+                    .rt(
+                        "hirsel_rt_writer_close_text",
+                        &[a[0].clone(), a[2].clone(), a[3].clone(), a[4].clone(), site],
+                    )
+                    .unwrap();
+                self.stop_test();
+                let failed = self.cmp(Predicate::Ne, &Type::I32, &status, &int(0));
+                self.branch_failure(&failed, fail, None);
+            }
+            RtOp::WriterCloseSequence { row } => {
+                let table = hirsel_core_layout::writer::extent::close_table(
+                    &self.module().types,
+                    self.input.recipes,
+                    hirsel_core_layout::TypeRef(row.0),
+                )
+                .expect("checked writer sequence extent");
+                let global = self.code.unit.unwrap_program(table);
+                let status = self
+                    .rt(
+                        "hirsel_rt_writer_close_sequence",
+                        &[
+                            a[0].clone(),
+                            a[2].clone(),
+                            a[3].clone(),
+                            a[4].clone(),
+                            (Value::global(global), Type::Ptr),
+                            site,
+                        ],
+                    )
+                    .unwrap();
+                self.stop_test();
+                let failed = self.cmp(Predicate::Ne, &Type::I32, &status, &int(0));
+                self.branch_failure(&failed, fail, None);
+            }
+            RtOp::FinishBuilder { trim, .. } => {
+                self.rt(
+                    "hirsel_rt_finish_builder",
+                    &[
+                        a[0].clone(),
+                        a[1].clone(),
+                        (int(u64::from(trim)), Type::I64),
+                    ],
+                );
+            }
+            RtOp::SealBuilder { .. }
+            | RtOp::FreezeSpan { .. }
+            | RtOp::LocatorStep { .. }
+            | RtOp::SeqIndexElement { .. }
+            | RtOp::WriterEmitPlain { .. }
+            | RtOp::WriterCase { .. }
+            | RtOp::WriterFieldScalar { .. }
+            | RtOp::WriterFieldValue { .. }
+            | RtOp::WriterFinishRecord { .. } => {
+                self.writer_runtime(op, signature, &a, site, fail)?;
+            }
+            RtOp::LocatorElement { input: row, output } => {
+                let table = hirsel_core_layout::writer::element::table(
+                    &self.module().types,
+                    self.input.recipes,
+                    hirsel_core_layout::TypeRef(row.0),
+                    hirsel_core_layout::TypeRef(output.0),
+                )
+                .expect("checked sequence element projection");
+                let global = self.code.unit.unwrap_program(table);
+                let status = self
+                    .rt(
+                        "hirsel_rt_locator_element",
+                        &[
+                            a[0].clone(),
+                            a[1].clone(),
+                            a[2].clone(),
+                            (Value::global(global), Type::Ptr),
+                            site,
+                        ],
+                    )
+                    .unwrap();
+                self.stop_test();
+                let failed = self.cmp(Predicate::Ne, &Type::I32, &status, &int(0));
+                self.branch_failure(&failed, fail, None);
+            }
+            RtOp::LocatorField {
+                input: row,
+                output,
+                case,
+                field,
+            } => {
+                let table = hirsel_core_layout::writer::projection::table(
+                    &self.module().types,
+                    self.input.recipes,
+                    hirsel_core_layout::TypeRef(row.0),
+                    hirsel_core_layout::TypeRef(output.0),
+                    case,
+                    field,
+                )
+                .expect("checked compact field projection");
+                let global = self.code.unit.unwrap_program(table);
+                let status = self
+                    .rt(
+                        "hirsel_rt_locator_field",
+                        &[
+                            a[0].clone(),
+                            a[1].clone(),
+                            (Value::global(global), Type::Ptr),
+                            site,
+                        ],
+                    )
+                    .unwrap();
+                self.stop_test();
+                let failed = self.cmp(Predicate::Ne, &Type::I32, &status, &int(0));
+                self.branch_failure(&failed, fail, None);
+            }
+            RtOp::SequenceOffsets { input: row, .. } => {
+                let table = hirsel_core_layout::writer::extent::offsets_table(
+                    &self.module().types,
+                    self.input.recipes,
+                    hirsel_core_layout::TypeRef(row.0),
+                )
+                .expect("checked SeqIndex source extent");
+                let global = self.code.unit.unwrap_program(table);
+                let status = self
+                    .rt(
+                        "hirsel_rt_sequence_offsets",
+                        &[
+                            a[0].clone(),
+                            a[1].clone(),
+                            a[2].clone(),
+                            (Value::global(global), Type::Ptr),
+                            site,
+                        ],
+                    )
+                    .unwrap();
+                self.stop_test();
+                let failed = self.cmp(Predicate::Ne, &Type::I32, &status, &int(0));
+                self.branch_failure(&failed, fail, None);
+            }
+            RtOp::CloneLocator { row } => {
+                let table = hirsel_core_layout::writer::clone::clone_table(
+                    &self.module().types,
+                    self.input.recipes,
+                    hirsel_core_layout::TypeRef(row.0),
+                )
+                .expect("checked locator clone extent");
+                let global = self.code.unit.unwrap_program(table);
+                let status = self
+                    .rt(
+                        "hirsel_rt_clone_locator",
+                        &[
+                            a[0].clone(),
+                            a[1].clone(),
+                            a[2].clone(),
+                            (Value::global(global), Type::Ptr),
+                            site,
+                        ],
+                    )
+                    .unwrap();
+                self.stop_test();
+                let failed = self.cmp(Predicate::Ne, &Type::I32, &status, &int(0));
+                self.branch_failure(&failed, fail, None);
+            }
+            RtOp::WriterCompleted { output } => {
+                let table = hirsel_core_layout::writer::extent::lookup_table(
+                    &self.module().types,
+                    self.input.recipes,
+                    hirsel_core_layout::TypeRef(output.0),
+                )
+                .expect("checked writer element extent");
+                let global = self.code.unit.unwrap_program(table);
+                let status = self
+                    .rt(
+                        "hirsel_rt_writer_completed",
+                        &[
+                            a[0].clone(),
+                            a[1].clone(),
+                            a[3].clone(),
+                            (Value::global(global), Type::Ptr),
+                            site,
+                        ],
+                    )
+                    .unwrap();
+                self.stop_test();
+                let failed = self.cmp(Predicate::Ne, &Type::I32, &status, &int(0));
+                self.branch_failure(&failed, fail, None);
+            }
+            RtOp::WriterPlain { input, last, .. } => {
+                let stride = hirsel_core_layout::writer::extent::plain_stride(
+                    &self.module().types,
+                    self.input.recipes,
+                    hirsel_core_layout::TypeRef(input.0),
+                )
+                .expect("checked plain writer element");
+                let status = self
+                    .rt(
+                        "hirsel_rt_writer_plain",
+                        &[
+                            a[0].clone(),
+                            a[1].clone(),
+                            a[3].clone(),
+                            (int(u64::from(last)), Type::I64),
+                            (int(stride), Type::I64),
+                            site,
+                        ],
+                    )
+                    .unwrap();
+                self.stop_test();
+                let failed = self.cmp(Predicate::Ne, &Type::I32, &status, &int(0));
+                self.branch_failure(&failed, fail, None);
+            }
+            RtOp::WriterLast { .. } => {
+                let status = self
+                    .rt("hirsel_rt_writer_last", &[a[0].clone(), a[1].clone(), site])
+                    .unwrap();
+                self.stop_test();
+                let failed = self.cmp(Predicate::Ne, &Type::I32, &status, &int(0));
+                self.branch_failure(&failed, fail, None);
+            }
+            RtOp::TextCopyIn { .. } => {
+                let status = self
+                    .rt(
+                        "hirsel_rt_text_copy_in",
+                        &[a[0].clone(), a[1].clone(), a[2].clone(), site],
+                    )
+                    .unwrap();
+                self.stop_test();
+                let failed = self.cmp(Predicate::Ne, &Type::I32, &status, &int(0));
+                self.branch_failure(&failed, fail, None);
+            }
             RtOp::DestId => {
                 let r = self.rt("hirsel_rt_dest_id", &[]).unwrap();
                 result(self, 0, r, Type::I64);

@@ -38,6 +38,7 @@ impl Sendable {
             | FieldTy::Ptr(_)
             | FieldTy::BorrowMut(_)
             | FieldTy::View(_)
+            | FieldTy::SealedBuilder(_)
             | FieldTy::Mut(_)
             | FieldTy::RegionRef(_) => false,
             FieldTy::Text
@@ -95,6 +96,7 @@ pub(super) fn owned_rows(
         | FieldTy::Ptr(_)
         | FieldTy::BorrowMut(_)
         | FieldTy::View(_)
+        | FieldTy::SealedBuilder(_)
         | FieldTy::Mut(_)
         | FieldTy::Text
         | FieldTy::Link(_)

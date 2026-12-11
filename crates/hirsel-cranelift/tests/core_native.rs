@@ -306,15 +306,12 @@ b0(v0: ptr(place t0), v1: u64):
 
 #[test]
 fn every_whole_v1a_sample_matches_evaluator() {
-    for source in [
-        include_str!("../../hirsel-core-ir/samples/admission.core"),
-        include_str!("../../hirsel-core-ir/samples/cleanup.core"),
-        include_str!("../../hirsel-core-ir/samples/counted.core"),
-        include_str!("../../hirsel-core-ir/samples/failure.core"),
-        include_str!("../../hirsel-core-ir/samples/variants.core"),
-        include_str!("../../hirsel-core-ir/samples/stable-keys.core"),
-        include_str!("../../hirsel-core-ir/samples/zeroed.core"),
-    ] {
+    #[path = "../../hirsel-core-ir/samples/memory_samples.rs"]
+    mod memory;
+    for source in memory::PROGRAMS
+        .into_iter()
+        .chain([include_str!("../../hirsel-core-ir/samples/zeroed.core")])
+    {
         check_sample_with_refusals(source, false);
     }
 }

@@ -1,8 +1,5 @@
-//! MEM-9..12 compact values, read through their locators. A compact value, a `Text`
-//! and a region sequence are each held as a locator `{blob @0, at @8}` (16 bytes): the
-//! blob records its `W` in bytes as a word at byte 8, and `at` is the byte where the
-//! value's encoding starts. A field is found by skipping the fields before it, at a cost
-//! fixed by their types (MEM-12); a view of a compact value is its locator, copied.
+//! MEM-9..12 compact values, read through their bounded byte windows. Offsets
+//! are relative to the window and every nested value uses the root encoding width.
 use super::*;
 
 impl Cx<'_, '_, '_> {
@@ -85,23 +82,37 @@ impl Cx<'_, '_, '_> {
         else {
             return None;
         };
-        let blob_row = self.e.blob_carrier_row();
-        let root = self.address(AddressBase::Value(header), &[], header_place, n);
-        let blob = self.address(
-            AddressBase::Address(root),
-            &[Step::Field(0), Step::Field(0)],
-            PlaceTy::Declared(blob_row),
+        let source = self.address(AddressBase::Value(header), &[], header_place, n);
+        Some(self.locator_parts(source, n))
+    }
+
+    pub(super) fn locator_parts(
+        &mut self,
+        source: AddressId,
+        n: NodeId,
+    ) -> (AddressId, ValueId, ValueId) {
+        let row = self.e.blob_carrier_row();
+        let blob = self.new_slot(PlaceTy::Declared(row), n);
+        self.inst(
+            Inst::Carrier {
+                to: blob,
+                kind: CarrierKind::LocatorWindow { from: source },
+            },
             n,
         );
-        let at_addr = self.address(
-            AddressBase::Address(root),
-            &[Step::Field(0), Step::Field(1)],
-            PlaceTy::Value(Ty::Scalar(Scalar::U64)),
-            n,
-        );
-        let at = self.read_bits(at_addr, Ty::Scalar(Scalar::U64), n);
-        let w = self.blob_get_u64(blob, 8, n)?;
-        Some((blob, at, w))
+        let at = self.value(Ty::Scalar(Scalar::U64));
+        let w = self.value(Ty::Scalar(Scalar::U64));
+        for (result, mode) in [(at, ReadMode::LocatorAt), (w, ReadMode::LocatorWidth)] {
+            self.inst(
+                Inst::Read {
+                    result,
+                    address: source,
+                    mode,
+                },
+                n,
+            );
+        }
+        (blob, at, w)
     }
     /// The `W` of a blob holding a `ty`, from its header word `word`: tagged with
     /// `ty`'s row, so a release unit whose roots reaching `ty` write one `W` reads
@@ -125,66 +136,6 @@ impl Cx<'_, '_, '_> {
     pub(super) fn new_blob_buffer(&mut self, n: NodeId) -> AddressId {
         let row = self.e.blob_buffer_row();
         self.new_slot(PlaceTy::Declared(row), n)
-    }
-    pub(super) fn freeze_blob(&mut self, to: AddressId, from: AddressId, n: NodeId) {
-        self.inst(
-            Inst::Copy {
-                to,
-                from,
-                len: hirsel_core_ir::CopyLen::Whole,
-                transfer: Transfer::Move,
-            },
-            n,
-        );
-    }
-    /// Store `{blob, at}` into a locator field reached by `prefix` from `base`.
-    pub(super) fn store_locator(
-        &mut self,
-        base: AddressBase,
-        prefix: &[Step],
-        blob: AddressId,
-        at: ValueId,
-        transfer: Transfer,
-        n: NodeId,
-    ) -> Option<()> {
-        let blob_row = self.e.blob_carrier_row();
-        let mut blob_steps = prefix.to_vec();
-        blob_steps.extend([Step::Field(0), Step::Field(0)]);
-        let dst_blob = self.address(base, &blob_steps, PlaceTy::Declared(blob_row), n);
-        self.inst(
-            Inst::Copy {
-                to: dst_blob,
-                from: blob,
-                len: hirsel_core_ir::CopyLen::Whole,
-                transfer,
-            },
-            n,
-        );
-        let mut at_steps = prefix.to_vec();
-        at_steps.extend([Step::Field(0), Step::Field(1)]);
-        let dst_at = self.address(base, &at_steps, PlaceTy::Value(Ty::Scalar(Scalar::U64)), n);
-        self.inst(
-            Inst::Store {
-                address: dst_at,
-                value: at,
-            },
-            n,
-        );
-        Some(())
-    }
-    /// A new locator of `ty` for `{blob, at}`.
-    pub(super) fn new_locator(
-        &mut self,
-        ty: TyId,
-        blob: AddressId,
-        at: ValueId,
-        transfer: Transfer,
-        n: NodeId,
-    ) -> Option<AddressId> {
-        let id = self.place_row(ty, "a locator without a place is not built", n)?;
-        let to = self.new_slot(PlaceTy::Declared(id), n);
-        self.store_locator(AddressBase::Address(to), &[], blob, at, transfer, n)?;
-        Some(to)
     }
     pub(super) fn add(&mut self, left: ValueId, right: ValueId, n: NodeId) -> ValueId {
         let result = self.value(Ty::Scalar(Scalar::U64));
@@ -221,43 +172,47 @@ impl Cx<'_, '_, '_> {
         );
         result
     }
-    // Construction admits the whole encoding before publishing a locator. For
-    // offsets inside that encoding, its count/stride/header bounds already prove
-    // these operations fit. Keep source arithmetic on the checked helpers above.
+    /// Compute a data-relative offset before forming a place within a locator.
+    /// A wrapped offset could otherwise pass the byte-range check at a smaller address.
+    fn packed_arith(
+        &mut self,
+        op: hirsel_core_ir::ArithOp,
+        left: ValueId,
+        right: ValueId,
+        n: NodeId,
+    ) -> ValueId {
+        let (offset, overflow) =
+            self.list_arith(op, hirsel_core_ir::ArithMode::Checked, left, right, n);
+        let (failed, valid) = (self.new_block(&[]), self.new_block(&[]));
+        self.branch(
+            overflow.expect("checked arithmetic has an overflow flag"),
+            failed,
+            valid,
+            n,
+        );
+        self.start(failed);
+        self.raise_bounds(n);
+        self.start(valid);
+        offset
+    }
+
     pub(super) fn packed_add(&mut self, left: ValueId, right: ValueId, n: NodeId) -> ValueId {
-        self.list_arith(
-            hirsel_core_ir::ArithOp::Add,
-            hirsel_core_ir::ArithMode::Wrapping,
-            left,
-            right,
-            n,
-        )
-        .0
+        self.packed_arith(hirsel_core_ir::ArithOp::Add, left, right, n)
     }
+
     pub(super) fn packed_mul(&mut self, left: ValueId, right: ValueId, n: NodeId) -> ValueId {
-        self.list_arith(
-            hirsel_core_ir::ArithOp::Mul,
-            hirsel_core_ir::ArithMode::Wrapping,
-            left,
-            right,
-            n,
-        )
-        .0
+        self.packed_arith(hirsel_core_ir::ArithOp::Mul, left, right, n)
     }
-    /// The offset a link at `off` refers to: one subtraction with no check (MEM-10).
-    /// Every blob that can hold a link is made by `dest.put`, which checks each
-    /// link's child identity and writes a distance back to a complete earlier
-    /// child, or is a whole-blob copy of one by `clone_in`, which keeps every
-    /// offset. Streamable documents, span builders and copied text hold no links.
-    fn link_target(&mut self, off: ValueId, distance: ValueId, n: NodeId) -> ValueId {
-        self.list_arith(
-            hirsel_core_ir::ArithOp::Sub,
-            hirsel_core_ir::ArithMode::Wrapping,
-            off,
-            distance,
-            n,
-        )
-        .0
+
+    /// Links point strictly backward within the frozen window. Zero denotes the
+    /// absent case of an optional link and is handled before this projection.
+    fn link_target(&mut self, off: ValueId, distance: ValueId, n: NodeId) -> Option<ValueId> {
+        let zero = self.u64k(0, n)?;
+        let backward = self.test(CompareOp::Ne, distance, zero, n);
+        let in_window = self.test(CompareOp::Le, distance, off, n);
+        let valid = self.list_bool(BinaryOp::BitAnd, backward, in_window, n);
+        self.or_bounds(valid, n);
+        Some(self.word_op(BinaryOp::Sub, off, distance, n))
     }
     pub(super) fn packed_add_k(&mut self, left: ValueId, k: u64, n: NodeId) -> Option<ValueId> {
         if k == 0 {
@@ -478,6 +433,15 @@ impl Cx<'_, '_, '_> {
         n: NodeId,
     ) -> Option<(AddressId, TyId)> {
         let fields = self.compact_fields(ty, case)?;
+        let fty = fields[field as usize];
+        let value_ty = self.linked(fty);
+        if self.is_locator(value_ty) {
+            let output =
+                self.place_row(self.bare(value_ty), "a compact field requires a locator", n)?;
+            let to = self.new_slot(PlaceTy::Declared(output), n);
+            self.project_field(header, ty, case, field, to, n)?;
+            return Some((to, value_ty));
+        }
         let (blob, at, w) = self.locator(header, n)?;
         let w = self.compact_width(w, ty, n);
         let mut off = at;
@@ -488,9 +452,105 @@ impl Cx<'_, '_, '_> {
         for &f in &fields[..field as usize] {
             off = self.skip(blob, off, w, f, n)?;
         }
-        let fty = fields[field as usize];
+        if let Some(inner) = self.link_option(fty) {
+            let option =
+                self.place_row(value_ty, "an optional link requires an Option place", n)?;
+            let output = self.place_row(inner, "a compact link target requires a locator", n)?;
+            let to = self.new_slot(PlaceTy::Declared(option), n);
+            let distance = self.word_in(blob, off, w, n)?;
+            let zero = self.u64k(0, n)?;
+            let none = self.test(CompareOp::Eq, distance, zero, n);
+            let empty = self.new_block(&[]);
+            let present = self.new_block(&[]);
+            let join = self.new_block(&[]);
+            self.branch(none, empty, present, n);
+            self.start(empty);
+            self.inst(
+                Inst::SetCase {
+                    address: to,
+                    case: 0,
+                },
+                n,
+            );
+            self.jump(join, &[], n);
+            self.start(present);
+            self.inst(
+                Inst::SetCase {
+                    address: to,
+                    case: 1,
+                },
+                n,
+            );
+            let payload = self.address(
+                AddressBase::Address(to),
+                &[Step::CaseField { case: 1, field: 0 }],
+                PlaceTy::Declared(output),
+                n,
+            );
+            self.project_field(header, ty, case, field, payload, n)?;
+            self.jump(join, &[], n);
+            self.start(join);
+            return Some((to, value_ty));
+        }
         let a = self.compact_value_at(blob, off, w, fty, n)?;
         Some((a, self.linked(fty)))
+    }
+    fn project_field(
+        &mut self,
+        header: ValueId,
+        parent: TyId,
+        case: Option<u32>,
+        field: u32,
+        to: AddressId,
+        n: NodeId,
+    ) -> Option<()> {
+        let input = self.place_row(self.bare(parent), "a compact parent requires a locator", n)?;
+        let PlaceTy::Declared(output) = self.b.addresses[to.index()].ty else {
+            return None;
+        };
+        let from = self.address(AddressBase::Value(header), &[], PlaceTy::Declared(input), n);
+        let op = hirsel_core_ir::RtOp::LocatorField {
+            input,
+            output,
+            case: case.unwrap_or(0),
+            field,
+        };
+        self.project_locator(to, from, output, op, None, n)
+    }
+
+    pub(super) fn project_locator(
+        &mut self,
+        to: AddressId,
+        from: AddressId,
+        output: TypeId,
+        op: hirsel_core_ir::RtOp,
+        index: Option<ValueId>,
+        n: NodeId,
+    ) -> Option<()> {
+        let mut params = vec![Param::Address {
+            place: self.b.addresses[from.index()].ty,
+            loan: Loan::View,
+        }];
+        let mut args = vec![Arg::Address(to), Arg::Address(from)];
+        if let Some(i) = index {
+            params.push(Param::Value(Ty::Scalar(Scalar::U64)));
+            args.push(Arg::Value(i));
+        }
+        let signature = self.e.sig(Signature::new(params, vec![], Some(output)));
+        let args = PoolRange::push(&mut self.b.pools.args, args);
+        let results = PoolRange::push(&mut self.b.pools.values, []);
+        let call = CallId(self.b.calls.len() as u32);
+        let fail = self.fail_to(n);
+        self.b.calls.push(CallSite {
+            callee: Callee::Runtime(op),
+            signature,
+            args,
+            results,
+            fail,
+            cold: false,
+        });
+        self.inst(Inst::Call { call }, n);
+        Some(())
     }
     /// The type a field of type `ty` reads as: a link reads as a view of its target
     /// and an optional link as an optional view (MEM-10), anything else as itself.
@@ -506,6 +566,7 @@ impl Cx<'_, '_, '_> {
         }
     }
     /// The value of type `fty` encoded at `blob + off`, as a place.
+    /// Locators and links are projected exclusively through closed runtime ops.
     pub(super) fn compact_value_at(
         &mut self,
         blob: AddressId,
@@ -515,80 +576,6 @@ impl Cx<'_, '_, '_> {
         n: NodeId,
     ) -> Option<AddressId> {
         let bare = self.bare(fty);
-        if let Some((Role::Link, args)) = self.role_of(bare) {
-            let distance = self.word_in(blob, off, w, n)?;
-            let target = self.link_target(off, distance, n);
-            return self.new_locator(args[0], blob, target, Transfer::Lend, n);
-        }
-        // `Option[Link[U]]` (MEM-10): distance 0 is `None`, else `Some` of a view of
-        // the target that many bytes back.
-        if self.link_option(bare).is_some() {
-            let read = self.linked(bare);
-            let Ok(Rep::Place(id)) = self.rep(read) else {
-                self.gap(n, "an optional link field is not built");
-                return None;
-            };
-            let distance = self.word_in(blob, off, w, n)?;
-            let to = self.new_slot(PlaceTy::Declared(id), n);
-            let zero = self.u64k(0, n)?;
-            let none = self.test(CompareOp::Eq, distance, zero, n);
-            let (empty, some, join) = (
-                self.new_block(&[]),
-                self.new_block(&[]),
-                self.new_block(&[]),
-            );
-            self.branch(none, empty, some, n);
-            self.start(empty);
-            self.inst(
-                Inst::SetCase {
-                    address: to,
-                    case: 0,
-                },
-                n,
-            );
-            self.jump(join, &[], n);
-            self.start(some);
-            self.inst(
-                Inst::SetCase {
-                    address: to,
-                    case: 1,
-                },
-                n,
-            );
-            let target = self.link_target(off, distance, n);
-            let blob_row = self.e.blob_carrier_row();
-            let dst_blob = self.address(
-                AddressBase::Address(to),
-                &[Step::CaseField { case: 1, field: 0 }, Step::Field(0)],
-                PlaceTy::Declared(blob_row),
-                n,
-            );
-            self.inst(
-                Inst::Copy {
-                    to: dst_blob,
-                    from: blob,
-                    len: hirsel_core_ir::CopyLen::Whole,
-                    transfer: Transfer::Lend,
-                },
-                n,
-            );
-            let dst_at = self.address(
-                AddressBase::Address(to),
-                &[Step::CaseField { case: 1, field: 0 }, Step::Field(1)],
-                PlaceTy::Value(Ty::Scalar(Scalar::U64)),
-                n,
-            );
-            self.inst(
-                Inst::Store {
-                    address: dst_at,
-                    value: target,
-                },
-                n,
-            );
-            self.jump(join, &[], n);
-            self.start(join);
-            return Some(to);
-        }
         match self.rep(bare) {
             Ok(Rep::Scalar(t)) => {
                 let a = self.byte_at(blob, off, PlaceTy::Value(t), n)?;
@@ -605,9 +592,6 @@ impl Cx<'_, '_, '_> {
             }
             Ok(Rep::None) => None,
             Ok(Rep::Place(id)) => {
-                if self.is_locator(bare) {
-                    return self.new_locator(bare, blob, off, Transfer::Lend, n);
-                }
                 if self.plain_fields(bare).is_some()
                     || self.private_variant_cases(bare).is_some()
                     || matches!(self.t.kind(bare), TyKind::Array(..))
@@ -722,6 +706,105 @@ impl Cx<'_, '_, '_> {
         })();
         self.project_descriptor(value, v, anchors::Component::Field(i as u32), ty);
         (ty, v)
+    }
+
+    pub(super) fn locator_step_cursor(
+        &mut self,
+        sequence: Option<(TyId, Option<ValueId>)>,
+        elem: TyId,
+        n: NodeId,
+    ) -> Option<AddressId> {
+        let (collection, Some(_)) = sequence? else {
+            return None;
+        };
+        if !self.live()
+            || !self.is_locator(elem)
+            || !matches!(
+                self.role_of(collection),
+                Some((Role::SeqSpan | Role::IndexedSpan, _))
+            )
+        {
+            return None;
+        }
+        let zero = self.konst(Ty::Scalar(Scalar::U64), 0, n);
+        self.slot(scalar(Scalar::U64), zero, n)
+    }
+
+    pub(super) fn packed_span_cursor(
+        &mut self,
+        sequence: Option<(TyId, Option<ValueId>)>,
+        n: NodeId,
+    ) -> Option<(AddressId, ValueId, AddressId)> {
+        let (collection, Some(header)) = sequence? else {
+            return None;
+        };
+        if !self.live() {
+            return None;
+        }
+        let Some((role @ (Role::FixedSpan | Role::SeqSpan | Role::IndexedSpan), _)) =
+            self.role_of(collection)
+        else {
+            return None;
+        };
+        self.locator(header, n).and_then(|(blob, at, w)| {
+            let bytes = if role == Role::FixedSpan {
+                w
+            } else {
+                self.packed_add(w, w, n)
+            };
+            let first = self.packed_add(at, bytes, n);
+            self.slot(scalar(Scalar::U64), Some(first), n)
+                .map(|slot| (blob, w, slot))
+        })
+    }
+
+    pub(super) fn locator_step_element(
+        &mut self,
+        pointer: ValueId,
+        elem: TyId,
+        cursor: AddressId,
+        n: NodeId,
+    ) -> Option<AddressId> {
+        let input = self.pointer_row(pointer)?;
+        let output = self.place_row(self.bare(elem), "a sequence element requires a locator", n)?;
+        let to = self.new_slot(PlaceTy::Declared(output), n);
+        let from = self.address(
+            AddressBase::Value(pointer),
+            &[],
+            PlaceTy::Declared(input),
+            n,
+        );
+        let signature = self.e.sig(Signature::new(
+            vec![
+                Param::Address {
+                    place: PlaceTy::Declared(input),
+                    loan: Loan::View,
+                },
+                Param::Address {
+                    place: PlaceTy::Value(Ty::Scalar(Scalar::U64)),
+                    loan: Loan::Mut,
+                },
+            ],
+            vec![],
+            Some(output),
+        ));
+        let args = PoolRange::push(
+            &mut self.b.pools.args,
+            [Arg::Address(to), Arg::Address(from), Arg::Address(cursor)],
+        );
+        let results = PoolRange::push(&mut self.b.pools.values, []);
+        let fail = self.fail_to(n);
+        let call = CallId(self.b.calls.len() as u32);
+        self.b.calls.push(CallSite {
+            callee: Callee::Runtime(hirsel_core_ir::RtOp::LocatorStep { input, output }),
+            signature,
+            args,
+            results,
+            fail,
+            cold: false,
+        });
+        self.inst(Inst::Call { call }, n);
+        Some(to)
     }
 }
 

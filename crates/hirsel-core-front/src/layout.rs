@@ -206,6 +206,12 @@ impl<T: TyRead> Shapes<'_, T> {
             let target = self.shape(inner)?;
             return Some(view_row(self.shapes, self.of, target));
         }
+        // A writer is an SSA capability. It has no row representation to project,
+        // capture or pass through an aggregate ABI.
+        if matches!(self.types.kind(ty), TyKind::Adt(d, _) if self.decls[d.index()].role == Some(Role::Writer))
+        {
+            return None;
+        }
         let name = match self.with_name(ty, |name| {
             self.of
                 .get(name.as_ref())
@@ -421,16 +427,6 @@ impl<T: TyRead> Shapes<'_, T> {
                     // A stream builder (MEM-4) is its blob, the root's offset, the bytes
                     // used, its region and the blob's payer entry (for `finish_trim`);
                     // a child is its destination's identity and its offset. Plain words.
-                    // A writer held as a value: the pointer to its frame in the build
-                    // (MEM-4), scoped and never cleaned.
-                    Some(Role::Writer) => {
-                        let frame_row =
-                            writer_frame_row(self.shapes, self.of, self.pointees, self.pointee_map);
-                        let pt = self.intern_pointee(Pointee::Place(PlaceTy::Declared(frame_row)));
-                        let field = FieldTy::Ptr(hirsel_core_layout::PtRef(pt.0));
-                        let body = record(vec![("frame", field.clone())]);
-                        return self.fill(r, ty, LRepr::Scoped, body, None, Some(field));
-                    }
                     Some(Role::Dest) => {
                         let state_row = writer_state_row(
                             self.shapes,
@@ -472,19 +468,9 @@ impl<T: TyRead> Shapes<'_, T> {
                         return self.fill(r, ty, LRepr::Scoped, body, None, None);
                     }
                     Some(Role::Builder) => {
-                        let blob = Blob::View.field();
-                        let region_pt = self.intern_pointee(Pointee::Token(TokenKind::Region));
-                        let u64t = FieldTy::Scalar(Scalar::U64);
-                        let body = record(vec![
-                            ("blob", blob),
-                            ("root", u64t.clone()),
-                            ("used", u64t.clone()),
-                            (
-                                "region",
-                                FieldTy::Ptr(hirsel_core_layout::PtRef(region_pt.0)),
-                            ),
-                            ("entry", u64t),
-                        ]);
+                        let target = self.field_in(args[0], true)?;
+                        let body =
+                            record(vec![("sealed", FieldTy::SealedBuilder(Box::new(target)))]);
                         return self.fill(r, ty, LRepr::Scoped, body, None, None);
                     }
                     Some(Role::Child) => {
@@ -742,11 +728,8 @@ impl<T: TyRead> Shapes<'_, T> {
                     self.intern_pointee(Pointee::Token(TokenKind::Region)),
                 )),
                 Some(Role::Writer) => {
-                    let frame_row =
-                        writer_frame_row(self.shapes, self.of, self.pointees, self.pointee_map);
-                    Carried::Value(Ty::Ptr(
-                        self.intern_pointee(Pointee::Place(PlaceTy::Declared(frame_row))),
-                    ))
+                    let target = self.field_in(args[0], true)?;
+                    Carried::Value(Ty::Ptr(self.intern_pointee(Pointee::Writer(target))))
                 }
                 Some(Role::Dest) => {
                     let state_row =
@@ -926,12 +909,7 @@ impl<T: TyRead> Shapes<'_, T> {
                     let pt = self.intern_pointee(Pointee::Place(PlaceTy::Declared(state_row)));
                     FieldTy::Ptr(hirsel_core_layout::PtRef(pt.0))
                 }
-                Some(Role::Writer) => {
-                    let frame_row =
-                        writer_frame_row(self.shapes, self.of, self.pointees, self.pointee_map);
-                    let pt = self.intern_pointee(Pointee::Place(PlaceTy::Declared(frame_row)));
-                    FieldTy::Ptr(hirsel_core_layout::PtRef(pt.0))
-                }
+                Some(Role::Writer) => return None,
                 Some(Role::SpanBuilder | Role::Builder) => FieldTy::Inline(self.shape(ty)?),
                 Some(Role::Child) => FieldTy::Array(Box::new(FieldTy::Scalar(Scalar::U64)), 2),
                 Some(Role::Unique | Role::Site) => FieldTy::Scalar(Scalar::U64),
@@ -1132,10 +1110,7 @@ pub(crate) fn writer_state_row(
     words: u64,
 ) -> TypeId {
     let which = usize::from(words == 6);
-    let names = [
-        hirsel_core_ir::WRITER_STATE_SHAPE,
-        hirsel_core_ir::WRITER_DEST_STATE_SHAPE,
-    ];
+    let names = ["$hirsel.writer.state", "$hirsel.writer.destination-state"];
     if let Some(&r) = of.get(names[which]) {
         return TypeId(r.0);
     }
@@ -1156,54 +1131,6 @@ pub(crate) fn writer_state_row(
         Shape {
             presentation: Default::default(),
             name: names[which].into(),
-            repr: LRepr::Scoped,
-            carried: Carried::Address,
-            body: Body::Record(fields),
-            finalizer: None,
-            clone: None,
-            codec: None,
-            key_codec: None,
-            grant: 0,
-            send: false,
-            held: None,
-        },
-    );
-    TypeId(row.0)
-}
-
-pub(crate) fn writer_frame_row(
-    shapes: &mut Vec<Row>,
-    of: &mut ShapeNames,
-    pointees: &mut Vec<Pointee>,
-    pointee_map: &mut PointeeMap,
-) -> TypeId {
-    const NAME: &str = "$hirsel.writer.frame";
-    if let Some(&r) = of.get(NAME) {
-        return TypeId(r.0);
-    }
-    let state_row = writer_state_row(shapes, of, pointees, pointee_map, 5);
-    let state_pt = intern_pointee(
-        pointees,
-        pointee_map,
-        Pointee::Place(PlaceTy::Declared(state_row)),
-    );
-    let mut fields = Vec::with_capacity(5);
-    fields.push(hirsel_core_layout::Field {
-        name: "w0".into(),
-        ty: FieldTy::Ptr(hirsel_core_layout::PtRef(state_pt.0)),
-    });
-    for i in 1..5 {
-        fields.push(hirsel_core_layout::Field {
-            name: format!("w{i}"),
-            ty: FieldTy::Scalar(Scalar::U64),
-        });
-    }
-    let (row, _) = intern_shape(
-        shapes,
-        of,
-        Shape {
-            presentation: Default::default(),
-            name: NAME.into(),
             repr: LRepr::Scoped,
             carried: Carried::Address,
             body: Body::Record(fields),

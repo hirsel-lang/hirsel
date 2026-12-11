@@ -12,6 +12,7 @@ pub(super) fn unit_params(m: &Module, f: u32) -> Option<&[Param]> {
 
 pub(super) fn check_signatures(
     m: &Module,
+    recipes: &[hirsel_core_layout::RecipeRow],
     scratch: &Debit<'_>,
     specialized: bool,
 ) -> Result<(), Error> {
@@ -30,6 +31,11 @@ pub(super) fn check_signatures(
                     .map_err(Error::Invalid)?;
             }
             Pointee::Place(PlaceTy::Value(Ty::Ptr(p))) => {
+                need(
+                    !matches!(m.pointees.get(p.index()), Some(Pointee::Writer(_))),
+                    || format!("p{i}: a pointer to a writer slot cannot escape"),
+                )
+                .map_err(Error::Invalid)?;
                 need(p.index() < m.pointees.len(), || {
                     format!("p{i}: unknown pointee")
                 })
@@ -57,6 +63,20 @@ pub(super) fn check_signatures(
                     format!("p{i}: unknown env type")
                 })
                 .map_err(Error::Invalid)?;
+            }
+            Pointee::Writer(f) => {
+                field_wf(&m.types, m.signatures.len(), &m.pointees, false, f, scratch)?;
+                // A forwarded child can come from a root at any compact width.
+                for width in hirsel_core_layout::Width::ALL {
+                    crate::stream::StreamLayout::check_frame(
+                        &m.types,
+                        recipes,
+                        f,
+                        width,
+                        &scratch.scratch(),
+                    )
+                    .map_err(|e| Error::from(e).within(format_args!("p{i}")))?;
+                }
             }
             Pointee::Storage(f) => {
                 need(
@@ -150,7 +170,39 @@ pub(super) fn check_signatures(
             })
             .map_err(Error::Invalid)
         };
-        for p in &s.params {
+        for (index, p) in s.params.iter().enumerate() {
+            if p.pointee()
+                .is_some_and(|pt| matches!(m.pointees.get(pt.index()), Some(Pointee::Writer(_))))
+            {
+                need(
+                    matches!(
+                        p,
+                        Param::Own(_)
+                            | Param::Borrow {
+                                loan: Loan::View | Loan::Mut,
+                                ..
+                            }
+                    ),
+                    || format!("g{i}: a writer requires a consuming parameter or a scoped loan"),
+                )
+                .map_err(Error::Invalid)?;
+                let mut witnesses = s
+                    .anchors
+                    .iter()
+                    .filter(|k| k.into == Held::Input(index as u32));
+                refuse(
+                    witnesses.next().is_some_and(|k| {
+                        k.fields.is_empty() && matches!(k.from, KeptFrom::Region(_))
+                    }) && witnesses.next().is_none(),
+                    RefusalKind::BorrowEscape,
+                    || {
+                        format!(
+                            "g{i}: writer parameter {index} requires exactly one region witness"
+                        )
+                    },
+                )
+                .map_err(Error::Own)?;
+            }
             match *p {
                 Param::Address {
                     place: PlaceTy::Declared(ty),
@@ -172,7 +224,14 @@ pub(super) fn check_signatures(
         }
         for &r in &s.results {
             match r {
-                Result_::Own(pt) | Result_::Borrow(pt) => check_pt(pt)?,
+                Result_::Own(pt) | Result_::Borrow(pt) => {
+                    check_pt(pt)?;
+                    need(
+                        !matches!(m.pointees[pt.index()], Pointee::Writer(_)),
+                        || format!("g{i}: a writer cannot leave its invocation"),
+                    )
+                    .map_err(Error::Invalid)?;
+                }
                 Result_::Value(t) => need(!matches!(t, Ty::Ptr(_)), || {
                     format!("g{i}: a pointer result states no mode")
                 })

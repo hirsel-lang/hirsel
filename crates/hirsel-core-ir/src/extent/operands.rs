@@ -287,6 +287,7 @@ pub(crate) fn visit_operands(
                 CarrierKind::Empty
                 | CarrierKind::MapStrongEmpty
                 | CarrierKind::Static { .. }
+                | CarrierKind::StaticLocator { .. }
                 | CarrierKind::StaticComputed { .. } => {}
                 CarrierKind::Block {
                     block,
@@ -296,6 +297,7 @@ pub(crate) fn visit_operands(
                 CarrierKind::Slice { from, lo, hi } => uses.extend([a(from), v(lo), v(hi)]),
                 CarrierKind::Column { from, .. }
                 | CarrierKind::MapGroups { from }
+                | CarrierKind::LocatorWindow { from }
                 | CarrierKind::FrozenView { from } => uses.push(a(from)),
                 CarrierKind::DescriptorIdentity { descriptor }
                 | CarrierKind::DescriptorRevision { descriptor } => uses.push(v(descriptor)),

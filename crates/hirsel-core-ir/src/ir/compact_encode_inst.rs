@@ -564,6 +564,11 @@ impl FastVec<'_> {
                         self.var_u32_u(data.0);
                         self.var_u64_u(len);
                     }
+                    CarrierKind::StaticLocator { data, at } => {
+                        self.u8_u(13);
+                        self.var_u32_u(data.0);
+                        self.var_u64_u(at);
+                    }
                     CarrierKind::StaticComputed { data } => {
                         self.u8_u(5);
                         self.var_u32_u(data.0);
@@ -588,6 +593,10 @@ impl FastVec<'_> {
                     }
                     CarrierKind::MapGroups { from } => {
                         self.u8_u(10);
+                        self.var_u32_u(from.0);
+                    }
+                    CarrierKind::LocatorWindow { from } => {
+                        self.u8_u(12);
                         self.var_u32_u(from.0);
                     }
                     CarrierKind::FrozenView { from } => {

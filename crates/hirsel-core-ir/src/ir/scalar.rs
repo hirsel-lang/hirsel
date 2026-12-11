@@ -11,6 +11,21 @@ pub enum ReadMode {
     Take,
     /// Read the PACK-15 export entry pointer of a `Code[F]` (`Pointee::Pack(g)`) handle.
     PackEntry,
+    /// Read the data-relative offset of a bounded compact locator.
+    LocatorAt,
+    /// Read the compact encoding width carried by the locator.
+    LocatorWidth,
+}
+
+impl ReadMode {
+    /// Byte offset of the scalar word read from a whole locator.
+    pub const fn locator_offset(self) -> Option<u64> {
+        match self {
+            Self::LocatorAt => Some(16),
+            Self::LocatorWidth => Some(24),
+            _ => None,
+        }
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Eq, PartialEq, Hash)]

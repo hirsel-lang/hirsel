@@ -403,6 +403,10 @@ impl<'a> FastVec<'a> {
                 self.u8_u(2);
                 self.var_u32_u(t.0);
             }
+            Pointee::Writer(f) => {
+                self.u8_u(11);
+                self.field_ty(f);
+            }
             Pointee::Storage(f) => {
                 self.u8_u(3);
                 self.field_ty(f);

@@ -83,7 +83,7 @@ pub(super) fn is_byte_carrier_row(module: &Module, mut id: TypeId) -> bool {
         }
         match ty {
             FieldTy::Seq(inner) if **inner == FieldTy::Scalar(Scalar::U8) => return true,
-            FieldTy::Text | FieldTy::FrozenBytes => return true,
+            FieldTy::FrozenBytes => return true,
             FieldTy::Inline(inner) => id = TypeId(inner.0),
             _ => return false,
         }
@@ -160,4 +160,59 @@ pub(super) fn latest_arc_target(module: &Module, arc_row: TypeId) -> Option<Type
         },
         _ => None,
     }
+}
+
+pub(super) fn writer_lookup_result(
+    module: &Module,
+    recipes: &[hirsel_core_layout::RecipeRow],
+    output: TypeId,
+    pt: &crate::Pointee,
+) -> bool {
+    use hirsel_core_layout::{Encoding, Layout, Tag};
+    let crate::Pointee::Writer(FieldTy::SeqSpan(element) | FieldTy::IndexedSpan(element)) = pt
+    else {
+        return false;
+    };
+    let Some(row) = module.types.get(output.index()) else {
+        return false;
+    };
+    let ShapeBody::Variant(cases) = &row.body else {
+        return false;
+    };
+    let [none, some] = cases.as_slice() else {
+        return false;
+    };
+    let [field] = some.fields.as_slice() else {
+        return false;
+    };
+    let FieldTy::View(payload) = &field.ty else {
+        return false;
+    };
+    let matches_element = matches!(&**payload, FieldTy::Locator(target) if target == element);
+    let Some(Layout::Fixed(layout)) = recipes.get(output.index()).map(|r| &r.layout) else {
+        return false;
+    };
+    matches_element
+        && matches!(row.repr, Repr::Own | Repr::Scoped)
+        && row.finalizer.is_none()
+        && none.fields.is_empty()
+        && layout.size == 40
+        && layout.offsets[1] == [8]
+        && matches!(
+            layout.tag,
+            Some(Tag {
+                offset: 0,
+                width: 1,
+                encoding: Encoding::Direct
+            })
+        )
+}
+
+pub(super) fn text_bytes(module: &Module, input: TypeId) -> bool {
+    module
+        .types
+        .get(input.index())
+        .is_some_and(|r| matches!(r.repr, Repr::Own | Repr::Scoped))
+        && matches!(crate::carrier_edge(&module.types, PlaceTy::Declared(input)),
+            Some(FieldTy::Seq(elem)) if **elem == FieldTy::Scalar(Scalar::U8))
 }
