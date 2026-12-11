@@ -1,11 +1,15 @@
 //! The published edges toolchain pins add to a closure, and the source a lock row names for
 //! a root (packages sections 5 and 8).
 
-use super::{Declarations, Graph, Members};
+use super::{Declarations, Graph, Members, path_text};
 use crate::package_content::{Id, Root};
 use crate::package_sources::Libraries;
 use crate::package_workspace::Edge;
 use std::collections::{BTreeMap, BTreeSet};
+
+pub(crate) fn exact_pin(path: &[Id], root: Root) -> String {
+    format!("{} pins {root} exactly", path_text(path))
+}
 
 /// The installed toolchain packages other than std that the members and published libraries bind.
 pub(super) fn toolchain_bound(graph: &Graph<'_>, libraries: &Libraries) -> BTreeSet<Id> {

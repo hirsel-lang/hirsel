@@ -118,7 +118,10 @@ fn l1b_selected_floor_and_version_collision() {
     PackageLaw::refuse(
         law.run(&["lock", "app"]),
         &format!(
-            "fixture.test/json@1 is bound to {PACKAGE_Y} (selected in app/hirsel.hcfg), but local/app@1 -> fixture.test/json@1 pins {PACKAGE_X} exactly\nrebind local/app@1's dependency on fixture.test/json@1 to {PACKAGE_Y} or republish local/app@1 with a floor for fixture.test/json@1 that accepts 1.0.1"
+            "fixture.test/json@1 is bound to {PACKAGE_Y} (selected in app/hirsel.hcfg), but local/app@1 -> fixture.test/json@1 pins {PACKAGE_X} exactly\n\n\
+             hint: Rebind local/app@1's dependency on fixture.test/json@1 to {PACKAGE_Y}, or republish \
+             local/app@1 with a floor edge for fixture.test/json@1 that accepts 1.0.1. \
+             For a local override, put local/app@1 in the workspace and bind fixture.test/json@1 with `Path`."
         ),
     );
     // The stale row cannot supply its locator to an unrelated identity at the same root.
@@ -398,8 +401,12 @@ fn cookbook_workspace_member_replaces_a_published_floor() {
     assert_eq!(status, Some(2), "{stdout}\n{stderr}");
     assert!(
         stderr.contains(&format!(
-            "local/app@1 -> fixture.test/wrap@1 -> fixture.test/json@1 pins {PACKAGE_X} exactly"
-        )) && stderr.contains("republish fixture.test/wrap@1 with a floor"),
+            "local/app@1 -> fixture.test/wrap@1 -> fixture.test/json@1 pins {PACKAGE_X} exactly\n\n\
+             hint: Rebind fixture.test/wrap@1's dependency on fixture.test/json@1 to "
+        )) && stderr.ends_with(
+            "or republish fixture.test/wrap@1 with a floor edge for fixture.test/json@1 that accepts 1.0.1. \
+             For a local override, put fixture.test/wrap@1 in the workspace and bind fixture.test/json@1 with `Path`.\n"
+        ),
         "{stderr}"
     );
     assert_eq!(fs::read(law.path("hirsel.lock")).unwrap(), before);

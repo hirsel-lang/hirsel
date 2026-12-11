@@ -15,7 +15,7 @@ pub use minimums::{MinimumBound, MinimumBounds};
 mod pins;
 use crate::package_workspace::supply;
 use archive::{archive_entries, git_archive, member_root};
-pub(crate) use pins::via;
+pub(crate) use pins::{exact_pin, via};
 use pins::{incoming, source, toolchain_bound};
 
 type Failure = Box<dyn std::error::Error>;
@@ -69,10 +69,6 @@ fn path_text(path: &[Id]) -> String {
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join(" -> ")
-}
-
-pub(crate) fn exact_pin(path: &[Id], root: Root) -> String {
-    format!("{} pins {root} exactly", path_text(path))
 }
 
 struct Graph<'a> {
@@ -687,7 +683,10 @@ fn bind(
                 return Err(pack_displaced(binder, id, edge.root, root).into());
             }
             return Err(format!(
-                "{id} is bound to {root} ({by}), but {}\nrebind {binder}'s dependency on {id} to {root} or republish {binder} with a floor for {id} that accepts {version}",
+                "{id} is bound to {root} ({by}), but {}\n\n\
+                 hint: Rebind {binder}'s dependency on {id} to {root}, or republish \
+                 {binder} with a floor edge for {id} that accepts {version}. \
+                 For a local override, put {binder} in the workspace and bind {id} with `Path`.",
                 exact_pin(&edge.path, edge.root)
             )
             .into());

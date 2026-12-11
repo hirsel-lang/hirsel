@@ -236,26 +236,25 @@ differing paths for a file or directory, and writing no formatted bytes for stdi
 
 ## Try a local checkout of a published dependency
 
-Suppose `app` depends on a published `fixture.test/wrap@1`, and `wrap` has a
-floor edge to `fixture.test/json@1` tested at `1.0.0`. Put the `json` checkout
-inside the workspace next to `app` and list both directories in the root
-`hirsel.hcfg`.
+Suppose `app` depends on the published package `fixture.test/wrap@1`, and
+`wrap` has a floor edge to `fixture.test/json@1` tested at `1.0.0`. To try
+an unpublished change to `json`, put the checkout next to `app` inside the
+workspace and list both directories in the root `hirsel.hcfg`.
 
 ```hcfg
 pkg_v1.Workspace(members: ["app", "json"])
 ```
 
-Keep `name: "fixture.test/json"` in `json/hirsel.hcfg` and give the edited
-checkout a distinct release version, such as `1.0.1`. It must satisfy every
-incoming floor. A major-zero floor also requires the same minor version.
-An incoming exact edge must match the checkout's content root. If `wrap` pins
-the old root exactly, rebind its `json` dependency to the checkout or
-republish `wrap` with a floor that accepts the checkout's version. Offline
-`hirsel pack` writes exact pins. [Workspace resolution](spec/packages.md#5-resolution)
+Keep `name: "fixture.test/json"` and major `1` in `json/hirsel.hcfg`. Give
+the edited checkout a distinct version such as `1.0.1`. A different content
+root can replace the tested root of a floor edge if the member's version is
+a release at or above the bound version. For major `0`, the minor version
+must also match. The member must satisfy every incoming edge.
 
-Keep the published `wrap` binding in `app/hirsel.hcfg`. If `app` also imports
-`json` directly, replace that alias's `Published` dependency with the following
-entry. The path is relative to `app/hirsel.hcfg`.
+Keep the published `wrap` binding in `app/hirsel.hcfg`. Hirsel resolves
+`wrap`'s edge to the workspace member by package identity. If `app` also
+imports `json` directly, bind that alias with `Path`. The path is relative
+to `app/hirsel.hcfg`.
 
 ```hcfg
 ("json", Path(package: "fixture.test/json", major: 1, path: "../json", authority: []))
@@ -265,6 +264,14 @@ Run `hirsel check app` from the workspace root to check `wrap` against the
 checkout and regenerate `hirsel.lock`. Run `hirsel check app --locked` to
 verify that the lock records that resolution. Restore the original manifests
 and lock when finished with the local checkout.
+
+Offline `hirsel pack` writes exact edges. An exact edge accepts only its
+pinned content root. If `wrap` pins a different root, Hirsel refuses the
+override and names the exact pin. To use the local checkout, add `wrap` as
+a workspace member, make `app`'s binding to `wrap` a `Path` binding, and
+make `wrap`'s binding to `json` a `Path` binding too. To keep using a
+published `wrap`, republish it with a floor edge that accepts the member's
+version. [Workspace resolution](spec/packages.md#5-resolution)
 
 ## Build and run
 
