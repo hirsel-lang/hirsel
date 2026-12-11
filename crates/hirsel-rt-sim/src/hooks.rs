@@ -429,7 +429,9 @@ pub fn with_active_world<R>(f: impl FnOnce(&mut crate::clock::SimWorld) -> R) ->
 }
 
 mod providers;
+mod tcp_options;
 use providers::*;
+use tcp_options::*;
 
 fn hook_sim_telemetry_stamp() -> Option<u64> {
     with_active(|state| state.coordinator.world.clock.telemetry_stamp())
@@ -521,6 +523,27 @@ static SIM_HOOKS_TABLE: SimHooks = SimHooks {
     sim_telemetry_stamp: hook_sim_telemetry_stamp,
     net_listen: hook_net_listen,
     net_connect: hook_net_connect,
+    net_listen_with: hook_net_listen_with,
+    net_connect_with: hook_net_connect_with,
+    net_tcp_set_option: hook_net_tcp_set_option,
+    net_tcp_quick_ack: hook_net_tcp_quick_ack,
+    net_tcp_options: hook_net_tcp_options,
+    net_tcp_info: hook_net_tcp_info,
+    net_recv_stamped: hook_net_recv_stamped,
+    net_socket_meta: hook_net_socket_meta,
+    net_shared_open: hook_net_shared_open,
+    net_shared_close: hook_net_shared_close,
+    net_shared_pending: hook_net_shared_pending,
+    net_shared_add_member: hook_net_shared_add_member,
+    net_shared_credit: hook_net_shared_credit,
+    net_shared_remove_member: hook_net_shared_remove_member,
+    net_shared_take: hook_net_shared_take,
+    net_shared_add_writer: hook_net_shared_add_writer,
+    net_shared_remove_writer: hook_net_shared_remove_writer,
+    net_shared_send: hook_net_shared_send,
+    net_shared_writable: hook_net_shared_writable,
+    net_shared_tx_stamp: hook_net_shared_tx_stamp,
+    net_shared_tx_stamps_dropped: hook_net_shared_tx_stamps_dropped,
     net_accept: hook_net_accept,
     net_recv_ready: hook_net_recv_ready,
     net_recv: hook_net_recv,
@@ -858,124 +881,4 @@ fn map_outcome(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use hirsel_rt_kernel::{
-        sim_hooks::{
-            self, CrossingPhase, alloc_clock_id, alloc_event_seq, alloc_object_id, alloc_unit_id,
-            bind_sim_telemetry, clock_bind_telemetry, clock_create, clock_mono_ns, now_world_ns,
-            on_register_last_release, on_register_new, on_register_publish, on_register_read,
-            on_step_slice, sim_telemetry_stamp,
-        },
-        unit::{sim_park_receiver, sim_spin_peer, wake_key},
-        units::{hooks::has_xready, hooks::take_xready, maybe_yield, park},
-    };
-
-    #[test]
-    fn sim_session_wires_sim_hooks_pool_hooks_and_wake_contract() {
-        assert!(!sim_hooks::is_active());
-        assert_eq!(alloc_unit_id(), None);
-
-        let session = SimSession::enter(SimCoordinator::new(0x2a));
-        assert!(sim_hooks::is_active());
-
-        // Logical ID allocation routes through SimCoordinator monotonically.
-        assert_eq!(alloc_unit_id(), Some(SimUnitId(0)));
-        assert_eq!(alloc_unit_id(), Some(SimUnitId(1)));
-        assert_eq!(alloc_object_id(), Some(SimObjectId(0)));
-        assert_eq!(alloc_clock_id(), Some(SimClockId(0)));
-        assert_eq!(alloc_event_seq(), Some(SimEventSeq(0)));
-        assert_eq!(now_world_ns(), Some(0));
-
-        // P2 register hooks (Fable finding #6 completeness) & StepSlice record deterministically.
-        let reg = on_register_new(0xfeed_0000);
-        assert_eq!(reg, SimObjectId(1));
-        on_register_publish(reg, CrossingPhase::Before);
-        on_register_publish(reg, CrossingPhase::After);
-        on_register_read(reg, CrossingPhase::Before);
-        on_register_read(reg, CrossingPhase::After);
-        on_register_last_release(reg, CrossingPhase::Before);
-        on_register_last_release(reg, CrossingPhase::After);
-        on_step_slice();
-
-        // Scoped SimWorld telemetry clock binding.
-        bind_sim_telemetry();
-        assert_eq!(sim_telemetry_stamp(), Some(0));
-        let c1 = clock_create(777_000, 1_700_000_000_000, true);
-        assert_eq!(clock_mono_ns(c1), 777_000);
-        clock_bind_telemetry(c1);
-        assert_eq!(sim_telemetry_stamp(), Some(777_000));
-
-        // PoolHooks park / maybe_yield / has_xready / take_xready intercept cleanly.
-        park(Some(5_000));
-        maybe_yield();
-        assert!(!has_xready());
-        session.push_ready(11, Ready::READABLE);
-        session.push_ready(22, Ready::WRITABLE);
-        assert!(has_xready());
-        let mut seen = Vec::new();
-        take_xready(|tag, ready| seen.push((tag, ready)));
-        assert_eq!(seen, vec![(11, Ready::READABLE), (22, Ready::WRITABLE)]);
-        assert!(!has_xready());
-
-        // Wake overrides disable spin_peer and route unit wakes & park_receiver.
-        let key = UnitKey::new(3, 1);
-        let mut ready_probe_called = false;
-        assert!(!sim_spin_peer(key, &mut || {
-            ready_probe_called = true;
-            true
-        }));
-        assert!(!ready_probe_called);
-        wake_key(key);
-        sim_park_receiver();
-
-        let (coord, counters) = session.finish();
-        assert!(!sim_hooks::is_active());
-        assert_eq!(alloc_unit_id(), None);
-        assert_eq!(sim_telemetry_stamp(), None);
-
-        assert_eq!(counters.park_deadlines, vec![Some(5_000), None]);
-        assert_eq!(counters.yield_count, 1);
-        assert_eq!(counters.woken_keys, vec![key]);
-        assert_eq!(coord.crossing_log.len(), 8);
-        assert_eq!(
-            coord.crossing_log[0].point,
-            CrossingPoint::before(CrossingKind::RegisterPublish(reg), Some(reg))
-        );
-        assert_eq!(
-            coord.crossing_log[1].point,
-            CrossingPoint::after(CrossingKind::RegisterPublish(reg), Some(reg))
-        );
-        assert_eq!(
-            coord.crossing_log[2].point,
-            CrossingPoint::before(CrossingKind::RegisterRead(reg), Some(reg))
-        );
-        assert_eq!(
-            coord.crossing_log[3].point,
-            CrossingPoint::after(CrossingKind::RegisterRead(reg), Some(reg))
-        );
-        assert_eq!(
-            coord.crossing_log[4].point,
-            CrossingPoint::before(CrossingKind::RegisterLastRelease(reg), Some(reg))
-        );
-        assert_eq!(
-            coord.crossing_log[5].point,
-            CrossingPoint::after(CrossingKind::RegisterLastRelease(reg), Some(reg))
-        );
-        assert_eq!(
-            coord.crossing_log[6].point,
-            CrossingPoint::after(CrossingKind::StepSlice, None)
-        );
-        assert_eq!(
-            coord.crossing_log[7].point,
-            CrossingPoint::after(CrossingKind::StepSlice, None)
-        );
-
-        // Second SimSession has completely isolated SimWorld telemetry state (zero global leak).
-        let session2 = SimSession::enter(SimCoordinator::new(0x2b));
-        assert_eq!(sim_telemetry_stamp(), None);
-        bind_sim_telemetry();
-        assert_eq!(sim_telemetry_stamp(), Some(0));
-        let _ = session2.finish();
-    }
-}
+mod tests;

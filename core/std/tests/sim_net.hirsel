@@ -142,3 +142,239 @@ fn sim_connection_black_hole(tasks: Tasks) -> bool waits {
     result.unwrap(task.join(take driver))
     true
 }
+
+fn is_exhausted[T](take outcome: Result[T, NetError]) -> bool {
+    match take outcome {
+        Error(Exhausted) => true,
+        _ => false,
+    }
+}
+
+fn is_unsupported[T](take outcome: Result[T, NetError]) -> bool {
+    match take outcome {
+        Error(Other(code)) => code == net.OPTION_UNSUPPORTED,
+        _ => false,
+    }
+}
+
+fn serve_p3_linux(take input: (Tasks, Net, Clock, Served[NetOp])) waits {
+    let (tasks, network, clock, take port) = take input
+    let mut link = sim
+        .net
+        .new(sim.net.Config(queue_bytes: 65536, fragment_bytes: 1460, latency_ns: 2_000_000))
+    sim.net.with_allowances(
+        mut link,
+        sim.net.Allowances(
+            tcp_kernel_bytes: 32768u64,
+            udp_kernel_bytes: 65536u64,
+            busy_poll_us: 100u32,
+            hw_timestamps: false,
+            os_profile: sim.net.LinuxProfile,
+        ),
+    )
+    let mut plan = sim.world.plan(1)
+    let _ = sim.net.serve(tasks, network, link, mut plan, clock, take port)
+}
+
+fn serve_p3_darwin(take input: (Tasks, Net, Clock, Served[NetOp])) waits {
+    let (tasks, network, clock, take port) = take input
+    let mut link = sim
+        .net
+        .new(sim.net.Config(queue_bytes: 65536, fragment_bytes: 1460, latency_ns: 2_000_000))
+    sim.net.with_allowances(
+        mut link,
+        sim.net.Allowances(
+            tcp_kernel_bytes: 65536u64,
+            udp_kernel_bytes: 65536u64,
+            busy_poll_us: 100u32,
+            hw_timestamps: false,
+            os_profile: sim.net.DarwinProfile,
+        ),
+    )
+    let mut plan = sim.world.plan(1)
+    let _ = sim.net.serve(tasks, network, link, mut plan, clock, take port)
+}
+
+// Law 8 parity for served std.sim.net (provide.net): connect_with, listen_with,
+// tcp_set_option, tcp_quick_ack, tcp_options, net.info/read_info/write_info/shared_info,
+// recv_stamped, shared_take_stamped, Allowances (Exhausted), and DarwinProfile.
+// expect: run sim_net_p3_options_info_and_stamps(tasks) = true
+fn sim_net_p3_options_info_and_stamps(tasks: Tasks) -> bool waits {
+    let (world, c) = sim.world.new(1, 0, 0)
+    let (n, port) = provide.net(bytes 16384)
+    let driver = task.spawn(tasks, bytes 65536, take world, drive_clock)
+    let server = task.spawn(tasks, bytes 524288, (tasks, n, c, take port), serve_p3_linux)
+
+    // Allowance enforcement: busy_poll_us > 100 and hw_timestamps == false -> Exhausted.
+    let mut over_busy = net.tcp_defaults()
+    over_busy.busy_poll_us = 101u32
+    assert(is_exhausted(host.listen_with(n, net.localhost(0), 4, over_busy)))
+    let mut over_hw = net.tcp_defaults()
+    over_hw
+        .stamps = Some(Stamps(
+        clock: c,
+        domain: Hardware,
+        mask: TimestampMask(rx: true, tx_sched: false, tx_sw: false, tx_hw: false, tx_ack: false),
+    ))
+    assert(is_exhausted(host.listen_with(n, net.localhost(0), 4, over_hw)))
+
+    // Valid Linux options with Software RX/TX timestamps + buffer sizing (8192+8192 = 16384).
+    let mut opts = net.tcp_defaults()
+    opts.recv_bytes = 8192u32
+    opts.send_bytes = 8192u32
+    opts.busy_poll_us = 50u32
+    opts.quick_ack = true
+    opts
+        .stamps = Some(Stamps(
+        clock: c,
+        domain: Software,
+        mask: TimestampMask(rx: true, tx_sched: false, tx_sw: true, tx_hw: false, tx_ack: false),
+    ))
+    let (take listener, addr) = result.unwrap(host.listen_with(n, net.localhost(0), 4, opts))
+    let mut l = take listener
+    let mut client = result.unwrap(host.connect_with(n, addr, opts, Never))
+    // Accept inherits 16384 -> exceeds 32768 -> Exhausted!
+    assert(is_exhausted(host.accept(mut l, Never)))
+
+    // Readback + live mutation on client.
+    let eff = result.unwrap(net.tcp_options(client))
+    assert(eff.recv_bytes_requested == 8192u32)
+    assert(eff.recv_bytes_actual == 16384u32)
+    assert(eff.send_bytes_actual == 16384u32)
+    assert(eff.quick_ack_supported)
+    result.unwrap(host.tcp_set_option(mut client, Nodelay(false)))
+    result.unwrap(host.tcp_set_option(mut client, UserTimeoutMs(75u32)))
+    let eff2 = result.unwrap(net.tcp_options(client))
+    assert(!eff2.nodelay && eff2.user_timeout_ms == 75u32)
+
+    // TLS on a stamped socket is refused with OPTION_UNSUPPORTED.
+    let mut tls_alpn: List[String] = list.with_capacity(0)
+    assert(is_unsupported(tls.connect(n, take client, "example.test", System, tls_alpn, Never)))
+    let _ = take l
+
+    // Stamped round-trip (default buffer sizes = 0 charge) testing recv_stamped & net.info.
+    let mut st_opts = net.tcp_defaults()
+    st_opts
+        .stamps = Some(Stamps(
+        clock: c,
+        domain: Software,
+        mask: TimestampMask(rx: true, tx_sched: false, tx_sw: true, tx_hw: false, tx_ack: false),
+    ))
+    let (take l2_h, addr2) = result.unwrap(host.listen_with(n, net.localhost(0), 4, st_opts))
+    let mut l2 = take l2_h
+    let c2 = result.unwrap(host.connect_with(n, addr2, st_opts, Never))
+    let (take s2, _) = result.unwrap(host.accept(mut l2, Never))
+    let (take c2_r, take c2_w) = net.split(take c2)
+    let (take s2_r, take s2_w) = net.split(take s2)
+    let mut tx = take c2_w
+    let mut rx = take s2_r
+    result.unwrap(host.tcp_quick_ack(mut rx))
+    let sent = result.unwrap(host.send_pair(mut tx, b"hi!", b"", At(c, 5_000_000)))
+    assert(sent >= 1u64 && sent <= 3u64)
+    let mut buf: Bytes = list.with_capacity(8)
+    let (got, stamp) = result.unwrap(host.recv_stamped(mut rx, mut buf, 8, At(c, 10_000_000)))
+    assert(got >= 1u64 && got <= sent && buf == list.slice(b"hi!", 0, got))
+    let st = match stamp {
+        Some(s) => s,
+        None => {
+            assert(false)
+            RxStamp(domain: Software, quality: Unavailable, ns: 0u64)
+        },
+    }
+    assert(st.domain == Software && st.quality == Coalesced && st.ns == 2_000_000u64)
+    let rinfo = result.unwrap(net.read_info(rx))
+    let winfo = result.unwrap(net.write_info(tx))
+    assert(
+        rinfo.state == Established && rinfo.rtt_us == 4000u32 && rinfo.bytes_received == Some(got),
+    )
+    assert(winfo.state == Established && winfo.bytes_sent == Some(sent) && winfo.min_rtt_us != None)
+
+    // SharedReceive stamped send/take/info on served std.sim.net.
+    let (note_tx, note_rx): (Sender[u64], Receiver[u64]) = channel.new(16)
+    let mut sr = result.unwrap(host.shared_receive(note_tx, 9u64))
+    result.unwrap(host.shared_add(mut sr, take rx, 1u64))
+    result.unwrap(host.shared_add_writer(mut sr, take tx, 2u64))
+    let sinfo = result.unwrap(host.shared_info(sr, 1u64))
+    assert(sinfo.state == Established && sinfo.rtt_us == 4000u32)
+    // Served shared_send_stamped queues on the server (returns TimedOut while in flight)
+    // and delivers its wake + TxStamp when answered.
+    let _ = host.shared_send_stamped(mut sr, 2u64, b"z", b"")
+    let mut woke = false
+    while !woke {
+        match host.shared_writable(mut sr) {
+            Ok((2u64, committed)) => {
+                assert(committed == 1u64)
+                woke = true
+            },
+            Error(TimedOut) => {
+                let _ = result.unwrap(channel.receive(note_rx))
+            },
+            _ => {
+                assert(false)
+                woke = true
+            },
+        }
+    }
+    let tx_st = result.unwrap(host.shared_tx_stamp(mut sr))
+    assert(tx_st.key == 2u64 && tx_st.domain == Software)
+    assert(host.shared_tx_stamps_dropped(sr) == 0u64)
+    let mut took_stamped = false
+    while !took_stamped {
+        let mut sbuf: Bytes = list.with_capacity(8)
+        match host.shared_take_stamped(mut sr, mut sbuf) {
+            Ok((1u64, n_got, Some(rx_st))) => {
+                assert(n_got >= 1u64 && rx_st.domain == Software && rx_st.quality == Coalesced)
+                took_stamped = true
+            },
+            Error(TimedOut) => {
+                let _ = result.unwrap(channel.receive(note_rx))
+            },
+            _ => {
+                assert(false)
+                took_stamped = true
+            },
+        }
+    }
+    let _ = take sr
+    let _ = take c2_r
+    let _ = take s2_w
+    let _ = take l2
+    result.unwrap(task.join(take server))
+    result.unwrap(task.join(take driver))
+
+    // DarwinProfile served std.sim.net parity check.
+    let (world_d, c_d) = sim.world.new(2, 0, 0)
+    let (n_d, port_d) = provide.net(bytes 16384)
+    let driver_d = task.spawn(tasks, bytes 65536, take world_d, drive_clock)
+    let server_d = task.spawn(tasks, bytes 524288, (tasks, n_d, c_d, take port_d), serve_p3_darwin)
+
+    let mut d_busy = net.tcp_defaults()
+    d_busy.busy_poll_us = 200u32
+    assert(is_exhausted(host.listen_with(n_d, net.localhost(0), 4, d_busy)))
+    let mut d_qa = net.tcp_defaults()
+    d_qa.quick_ack = true
+    assert(is_unsupported(host.listen_with(n_d, net.localhost(0), 4, d_qa)))
+    let mut d_ok = net.tcp_defaults()
+    d_ok.recv_bytes = 4096u32
+    d_ok.send_bytes = 4096u32
+    let (take dl_h, d_addr) = result.unwrap(host.listen_with(n_d, net.localhost(0), 4, d_ok))
+    let mut dl = take dl_h
+    let dc = result.unwrap(host.connect_with(n_d, d_addr, d_ok, Never))
+    let (take ds, _) = result.unwrap(host.accept(mut dl, Never))
+    let d_eff = result.unwrap(net.tcp_options(dc))
+    assert(
+        d_eff.recv_bytes_actual == 4096u32
+            && d_eff.send_bytes_actual == 4096u32
+            && !d_eff.quick_ack_supported,
+    )
+    let d_info = result.unwrap(net.info(dc))
+    assert(
+        d_info.rtt_us == 4000u32 && d_info.min_rtt_us == None && d_info.delivery_rate_bps == None,
+    )
+    let _ = take ds
+    let _ = take dc
+    let _ = take dl
+    result.unwrap(task.join(take server_d))
+    result.unwrap(task.join(take driver_d))
+    true
+}

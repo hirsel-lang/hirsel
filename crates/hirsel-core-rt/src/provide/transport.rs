@@ -388,7 +388,32 @@ unsafe fn reply_live(
         return udp::reply(p, id, tag, w, outcome, sequence);
     }
     if let Some(kind) = kind {
-        p.handles.insert(w[0], Handle::new(kind));
+        let mut handle = Handle::new(kind);
+        if p.vocab == Vocab::Net {
+            let call_words = p.calls[&id].words;
+            if matches!(call_words[0], NET_CONNECT_WITH | NET_LISTEN_WITH) {
+                let flags = call_words[6];
+                if flags & 8 != 0 {
+                    let mut sf = 8u8;
+                    if flags & 32 != 0 {
+                        sf |= 1;
+                    }
+                    if flags & (64 | 128 | 256 | 512) != 0 {
+                        sf |= 2;
+                    }
+                    if flags & 16 != 0 {
+                        sf |= 4;
+                    }
+                    handle.stamp_flags = sf;
+                }
+            } else if call_words[0] == NET_ACCEPT {
+                handle.stamp_flags = p
+                    .handles
+                    .get(&call_words[1])
+                    .map_or(0, |listener| listener.stamp_flags);
+            }
+        }
+        p.handles.insert(w[0], handle);
         outcome.value = p.issue_key(w[0], sequence.next().unwrap());
     }
     if p.vocab == Vocab::Net && matches!(tag, R_SOCKET | R_LISTENER | R_ADDRESS) {

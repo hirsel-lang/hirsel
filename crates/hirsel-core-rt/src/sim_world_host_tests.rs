@@ -161,6 +161,99 @@ fn stub_udp_detach(id: SimObjectId) {
 fn stub_udp_attach(id: SimObjectId) {
     ATTACHED_UDP_ID.store(id.0, Ordering::SeqCst);
 }
+fn stub_net_listen_with(
+    addr: SimNetAddr,
+    _: u16,
+    _: hirsel_core_net::tcp_options::TcpOptions,
+    _: Option<SimClockId>,
+) -> Result<(SimObjectId, SimNetAddr), IoError> {
+    Ok((SimObjectId(1), addr))
+}
+fn stub_net_connect_with(
+    addr: SimNetAddr,
+    _: bool,
+    _: hirsel_core_net::tcp_options::TcpOptions,
+    _: Option<SimClockId>,
+) -> Result<(SimObjectId, SimNetAddr), IoError> {
+    Ok((SimObjectId(2), addr))
+}
+fn stub_net_tcp_set_option(
+    _: SimObjectId,
+    _: hirsel_core_net::tcp_options::TcpOptionUpdate,
+) -> Result<(), IoError> {
+    Ok(())
+}
+fn stub_net_tcp_quick_ack(_: SimObjectId) -> Result<(), IoError> {
+    Ok(())
+}
+fn stub_net_tcp_options(
+    _: SimObjectId,
+) -> Result<hirsel_core_net::tcp_options::TcpEffectiveOptions, IoError> {
+    Err(IoError { tag: 8, code: 0 })
+}
+fn stub_net_tcp_info(_: SimObjectId) -> Result<hirsel_core_net::tcp_options::TcpInfo, IoError> {
+    Err(IoError { tag: 8, code: 0 })
+}
+fn stub_net_recv_stamped(
+    _: SimObjectId,
+    _: &mut [u8],
+    _: u64,
+) -> Result<Option<(usize, Option<hirsel_core_net::tcp_options::RxStamp>)>, IoError> {
+    Ok(None)
+}
+fn stub_net_socket_meta(_: SimObjectId) -> Option<hirsel_rt_kernel::sim_hooks::SimSocketMeta> {
+    None
+}
+fn stub_net_shared_open(_: &hirsel_rt_kernel::readiness::Readies) -> SimObjectId {
+    SimObjectId(1)
+}
+fn stub_net_shared_close(_: SimObjectId) {}
+fn stub_net_shared_pending(_: SimObjectId) -> bool {
+    false
+}
+fn stub_net_shared_add_member(
+    _: SimObjectId,
+    _: SimObjectId,
+    _: u64,
+    _: Option<u64>,
+) -> Result<(), IoError> {
+    Ok(())
+}
+fn stub_net_shared_credit(_: SimObjectId, _: u64, _: u64) {}
+fn stub_net_shared_remove_member(_: SimObjectId, _: SimObjectId, _: u64) {}
+fn stub_net_shared_take(
+    _: SimObjectId,
+    _: &mut [u8],
+    _: bool,
+) -> Option<hirsel_rt_kernel::sim_hooks::SimSharedTaken> {
+    None
+}
+fn stub_net_shared_add_writer(_: SimObjectId, _: SimObjectId, _: u64) -> Result<bool, IoError> {
+    Ok(false)
+}
+fn stub_net_shared_remove_writer(_: SimObjectId, _: SimObjectId, _: u64) {}
+fn stub_net_shared_send(
+    _: SimObjectId,
+    _: SimObjectId,
+    _: u64,
+    _: &[u8],
+    _: &[u8],
+    _: bool,
+) -> hirsel_rt_kernel::sim_hooks::SimSharedSent {
+    hirsel_rt_kernel::sim_hooks::SimSharedSent::Blocked
+}
+fn stub_net_shared_writable(_: SimObjectId) -> Option<u64> {
+    None
+}
+fn stub_net_shared_tx_stamp(_: SimObjectId) -> Option<hirsel_core_net::tcp_options::TxStamp> {
+    None
+}
+fn stub_net_shared_tx_stamps_dropped(_: SimObjectId) -> u64 {
+    0
+}
+fn stub_net_control(_: &str, _: &str) -> Result<bool, IoError> {
+    Ok(false)
+}
 fn stub_fs_request(_: *mut Request, _: u64) -> Step {
     Step::default()
 }
@@ -203,6 +296,27 @@ static TEST_HOOKS: SimHooks = SimHooks {
     sim_telemetry_stamp: stub_tel_stamp,
     net_listen: stub_net_listen,
     net_connect: stub_net_connect,
+    net_listen_with: stub_net_listen_with,
+    net_connect_with: stub_net_connect_with,
+    net_tcp_set_option: stub_net_tcp_set_option,
+    net_tcp_quick_ack: stub_net_tcp_quick_ack,
+    net_tcp_options: stub_net_tcp_options,
+    net_tcp_info: stub_net_tcp_info,
+    net_recv_stamped: stub_net_recv_stamped,
+    net_socket_meta: stub_net_socket_meta,
+    net_shared_open: stub_net_shared_open,
+    net_shared_close: stub_net_shared_close,
+    net_shared_pending: stub_net_shared_pending,
+    net_shared_add_member: stub_net_shared_add_member,
+    net_shared_credit: stub_net_shared_credit,
+    net_shared_remove_member: stub_net_shared_remove_member,
+    net_shared_take: stub_net_shared_take,
+    net_shared_add_writer: stub_net_shared_add_writer,
+    net_shared_remove_writer: stub_net_shared_remove_writer,
+    net_shared_send: stub_net_shared_send,
+    net_shared_writable: stub_net_shared_writable,
+    net_shared_tx_stamp: stub_net_shared_tx_stamp,
+    net_shared_tx_stamps_dropped: stub_net_shared_tx_stamps_dropped,
     net_accept: stub_net_accept,
     net_recv_ready: stub_net_ready,
     net_recv: stub_net_recv,

@@ -145,10 +145,16 @@ impl CrossingPoint {
 mod providers;
 #[cfg(feature = "sim-world")]
 pub use providers::{
-    SimNetAddr, SimUdpCreateOpts, SimUdpRxDesc, SimUdpTxDesc, fs_abort, fs_request, net_abort,
-    net_accept, net_attach, net_connect, net_control, net_detach, net_listen, net_local_addr,
-    net_peer_addr, net_recv, net_recv_ready, net_release, net_resolve, net_send, udp_abort,
-    udp_attach, udp_create, udp_detach, udp_local_addr, udp_recv, udp_release, udp_send,
+    SimNetAddr, SimSharedSent, SimSharedTaken, SimSocketMeta, SimUdpCreateOpts, SimUdpRxDesc,
+    SimUdpTxDesc, fs_abort, fs_request, net_abort, net_accept, net_attach, net_connect,
+    net_connect_with, net_control, net_detach, net_listen, net_listen_with, net_local_addr,
+    net_peer_addr, net_recv, net_recv_ready, net_recv_stamped, net_release, net_resolve, net_send,
+    net_shared_add_member, net_shared_add_writer, net_shared_close, net_shared_credit,
+    net_shared_open, net_shared_pending, net_shared_remove_member, net_shared_remove_writer,
+    net_shared_send, net_shared_take, net_shared_tx_stamp, net_shared_tx_stamps_dropped,
+    net_shared_writable, net_socket_meta, net_tcp_info, net_tcp_options, net_tcp_quick_ack,
+    net_tcp_set_option, udp_abort, udp_attach, udp_create, udp_detach, udp_local_addr, udp_recv,
+    udp_release, udp_send,
 };
 
 #[cfg(feature = "sim-world")]
@@ -222,6 +228,46 @@ mod active {
         // Slice S3: WorldSimNet hooks
         pub net_listen: fn(SimNetAddr, u16) -> Result<(SimObjectId, SimNetAddr), IoError>,
         pub net_connect: fn(SimNetAddr, bool) -> Result<(SimObjectId, SimNetAddr), IoError>,
+        pub net_listen_with: fn(
+            SimNetAddr,
+            u16,
+            hirsel_core_net::tcp_options::TcpOptions,
+            Option<SimClockId>,
+        ) -> Result<(SimObjectId, SimNetAddr), IoError>,
+        pub net_connect_with: fn(
+            SimNetAddr,
+            bool,
+            hirsel_core_net::tcp_options::TcpOptions,
+            Option<SimClockId>,
+        ) -> Result<(SimObjectId, SimNetAddr), IoError>,
+        pub net_tcp_set_option:
+            fn(SimObjectId, hirsel_core_net::tcp_options::TcpOptionUpdate) -> Result<(), IoError>,
+        pub net_tcp_quick_ack: fn(SimObjectId) -> Result<(), IoError>,
+        pub net_tcp_options:
+            fn(SimObjectId) -> Result<hirsel_core_net::tcp_options::TcpEffectiveOptions, IoError>,
+        pub net_tcp_info: fn(SimObjectId) -> Result<hirsel_core_net::tcp_options::TcpInfo, IoError>,
+        pub net_recv_stamped:
+            fn(
+                SimObjectId,
+                &mut [u8],
+                u64,
+            )
+                -> Result<Option<(usize, Option<hirsel_core_net::tcp_options::RxStamp>)>, IoError>,
+        pub net_socket_meta: fn(SimObjectId) -> Option<SimSocketMeta>,
+        pub net_shared_open: fn(&crate::readiness::Readies) -> SimObjectId,
+        pub net_shared_close: fn(SimObjectId),
+        pub net_shared_pending: fn(SimObjectId) -> bool,
+        pub net_shared_add_member:
+            fn(SimObjectId, SimObjectId, u64, Option<u64>) -> Result<(), IoError>,
+        pub net_shared_credit: fn(SimObjectId, u64, u64),
+        pub net_shared_remove_member: fn(SimObjectId, SimObjectId, u64),
+        pub net_shared_take: fn(SimObjectId, &mut [u8], bool) -> Option<SimSharedTaken>,
+        pub net_shared_add_writer: fn(SimObjectId, SimObjectId, u64) -> Result<bool, IoError>,
+        pub net_shared_remove_writer: fn(SimObjectId, SimObjectId, u64),
+        pub net_shared_send: fn(SimObjectId, SimObjectId, u64, &[u8], &[u8], bool) -> SimSharedSent,
+        pub net_shared_writable: fn(SimObjectId) -> Option<u64>,
+        pub net_shared_tx_stamp: fn(SimObjectId) -> Option<hirsel_core_net::tcp_options::TxStamp>,
+        pub net_shared_tx_stamps_dropped: fn(SimObjectId) -> u64,
         pub net_accept: fn(SimObjectId, u64) -> Result<Option<(SimObjectId, SimNetAddr)>, IoError>,
         pub net_recv_ready: fn(SimObjectId, u64) -> Result<bool, IoError>,
         pub net_recv: fn(SimObjectId, &mut [u8], u64) -> Result<Option<usize>, IoError>,

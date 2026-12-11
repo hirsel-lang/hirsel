@@ -7,17 +7,20 @@
 
 use crate::{
     host_file::Files,
-    net::{Address, NetworkRequest, TcpRoute},
+    net::{Address, NetworkRequest, TcpOptionRequest, TcpRoute, other_code},
     os_net::signal,
     provider::*,
     udp_net::SocketCharge,
+};
+use hirsel_core_net::tcp_options::{
+    RxStampAbi, TcpEffectiveOptionsAbi, TcpInfoAbi, TcpOptionUpdate,
 };
 use hirsel_rt_kernel::{
     provider::{
         ABORT_DEADLINE, IoError, Outcome, Provider, Request, STEP_PENDING, Step, Wait,
         deadline::{DeadlineSite, Due},
     },
-    sim_hooks::{self, SimNetAddr, SimObjectId},
+    sim_hooks::{self, SimClockId, SimNetAddr, SimObjectId, SimSocketMeta},
 };
 use std::{net::SocketAddr, sync::Arc};
 
@@ -60,6 +63,7 @@ pub(crate) struct SimSocketTransfer {
     pub(crate) id: SimObjectId,
     pub(crate) route: Option<TcpRoute>,
     pub(crate) hello: Option<Box<crate::tls_server::Hello>>,
+    pub(crate) meta: Option<SimSocketMeta>,
 }
 
 /// Simulated UDP socket handle owned by `udp_net::Carrier::SimWorld`, retaining
@@ -261,7 +265,117 @@ unsafe extern "C" fn sim_net_issue(_state: *mut u8, request: *mut Request, token
                     Err(err) => failed(err),
                 }
             }
-            ACCEPT | RECV_READY | RECV_BOUNDED | SEND_PAIR => {
+            LISTEN_WITH => {
+                let opt = &mut *req.path.cast_mut().cast::<TcpOptionRequest>();
+                let Some((opts, _)) = opt.options.decode() else {
+                    return done(other_code(libc::EINVAL as u32));
+                };
+                let stamp_clock = opt
+                    .has_stamp_clock
+                    .then_some(SimClockId(opt.stamp_clock_id));
+                match sim_hooks::net_listen_with(
+                    to_sim_addr(n.address),
+                    n.backlog,
+                    opts,
+                    stamp_clock,
+                ) {
+                    Ok((sim_id, bound)) => {
+                        let key = alloc_sim_net_key(files);
+                        files.sim_sockets.insert(key, sim_id);
+                        n.address = from_sim_addr(bound);
+                        done(Outcome {
+                            value: key,
+                            ..Outcome::default()
+                        })
+                    }
+                    Err(err) => failed(err),
+                }
+            }
+            CONNECT_WITH => {
+                let opt = &mut *req.path.cast_mut().cast::<TcpOptionRequest>();
+                let Some((opts, _)) = opt.options.decode() else {
+                    return done(other_code(libc::EINVAL as u32));
+                };
+                let stamp_clock = opt
+                    .has_stamp_clock
+                    .then_some(SimClockId(opt.stamp_clock_id));
+                match sim_hooks::net_connect_with(
+                    to_sim_addr(n.address),
+                    n.public,
+                    opts,
+                    stamp_clock,
+                ) {
+                    Ok((sim_id, remote)) => {
+                        let key = alloc_sim_net_key(files);
+                        files.sim_sockets.insert(key, sim_id);
+                        n.address = from_sim_addr(remote);
+                        done(Outcome {
+                            value: key,
+                            ..Outcome::default()
+                        })
+                    }
+                    Err(err) => failed(err),
+                }
+            }
+            TCP_SET_OPTION => {
+                let Some(&sim_id) = files.sim_sockets.get(&(req.handle & !3)) else {
+                    return done(signal(5));
+                };
+                let opt = &*req.path.cast::<TcpOptionRequest>();
+                let Some(update) = TcpOptionUpdate::decode_abi(
+                    opt.update_kind,
+                    opt.update_a0,
+                    opt.update_a1,
+                    opt.update_a2,
+                ) else {
+                    return done(other_code(libc::EINVAL as u32));
+                };
+                match sim_hooks::net_tcp_set_option(sim_id, update) {
+                    Ok(()) => done(Outcome::default()),
+                    Err(err) => failed(err),
+                }
+            }
+            TCP_QUICK_ACK => {
+                let Some(&sim_id) = files.sim_sockets.get(&(req.handle & !3)) else {
+                    return done(signal(5));
+                };
+                match sim_hooks::net_tcp_quick_ack(sim_id) {
+                    Ok(()) => done(Outcome::default()),
+                    Err(err) => failed(err),
+                }
+            }
+            TCP_OPTIONS => {
+                let Some(&sim_id) = files.sim_sockets.get(&(req.handle & !3)) else {
+                    return done(signal(5));
+                };
+                let opt = &*req.path.cast::<TcpOptionRequest>();
+                match sim_hooks::net_tcp_options(sim_id) {
+                    Ok(eff) => {
+                        if !opt.effective_out.is_null() {
+                            opt.effective_out
+                                .write(TcpEffectiveOptionsAbi::encode(&eff));
+                        }
+                        done(Outcome::default())
+                    }
+                    Err(err) => failed(err),
+                }
+            }
+            TCP_INFO | READ_INFO | WRITE_INFO => {
+                let Some(&sim_id) = files.sim_sockets.get(&(req.handle & !3)) else {
+                    return done(signal(5));
+                };
+                let opt = &*req.path.cast::<TcpOptionRequest>();
+                match sim_hooks::net_tcp_info(sim_id) {
+                    Ok(info) => {
+                        if !opt.info_out.is_null() {
+                            opt.info_out.write(TcpInfoAbi::encode(&info));
+                        }
+                        done(Outcome::default())
+                    }
+                    Err(err) => failed(err),
+                }
+            }
+            ACCEPT | RECV_READY | RECV_BOUNDED | RECV_STAMPED | SEND_PAIR => {
                 let Some(&sim_id) = files.sim_sockets.get(&(req.handle & !3)) else {
                     return done(signal(5));
                 };
@@ -292,6 +406,28 @@ unsafe extern "C" fn sim_net_issue(_state: *mut u8, request: *mut Request, token
                         sim_hooks::net_recv(sim_id, slice, token).map(|opt| {
                             opt.map(|count| {
                                 b.len += count;
+                                Outcome {
+                                    value: count as u64,
+                                    ..Outcome::default()
+                                }
+                            })
+                        })
+                    }
+                    RECV_STAMPED => {
+                        let opt_req = &*req.path.cast::<TcpOptionRequest>();
+                        let b = &mut req.buffer;
+                        let spare = b.capacity.saturating_sub(b.len);
+                        let slice = if spare == 0 {
+                            &mut [][..]
+                        } else {
+                            std::slice::from_raw_parts_mut(b.data.add(b.len), spare)
+                        };
+                        sim_hooks::net_recv_stamped(sim_id, slice, token).map(|opt| {
+                            opt.map(|(count, stamp)| {
+                                b.len += count;
+                                if !opt_req.rx_stamp_out.is_null() {
+                                    opt_req.rx_stamp_out.write(RxStampAbi::encode(stamp));
+                                }
                                 Outcome {
                                     value: count as u64,
                                     ..Outcome::default()
@@ -351,7 +487,7 @@ unsafe extern "C" fn sim_net_abort(
         }
         if matches!(
             req.operation,
-            ACCEPT | RECV_READY | RECV_BOUNDED | SEND_PAIR
+            ACCEPT | RECV_READY | RECV_BOUNDED | RECV_STAMPED | SEND_PAIR
         ) {
             let n = &*req.path.cast::<NetworkRequest>();
             if !n.sockets.is_null() {

@@ -239,6 +239,12 @@ impl Port {
                 let id = self.socket(request.handle, Kind::Socket)?;
                 w[..4].copy_from_slice(&[NET_RECV_STAMPED, id, spare, n.max_receive]);
             }
+            SHARED_SEND_STAMPED => {
+                let id = self.socket(request.handle, Kind::Socket)?;
+                // SAFETY: SHARED_SEND_STAMPED pins its tail carrier through delivery.
+                let tail = unsafe { (*n.send_tail).len } as u64;
+                w[..4].copy_from_slice(&[NET_SEND_STAMPED, id, b.len as u64, tail]);
+            }
             _ => return None,
         }
         Some(w)
@@ -415,6 +421,18 @@ fn track_derived_word(
 #[unsafe(export_name = "hirsel_rt_port_socket_live")]
 fn socket_live(provider: &Provider, key: u64) -> bool {
     net_port(provider).is_none_or(|p| lock(p).keys.contains_key(&(key & !3)))
+}
+
+#[unsafe(export_name = "hirsel_rt_port_socket_stamps")]
+fn socket_stamps(provider: &Provider, key: u64) -> u8 {
+    let Some(port) = net_port(provider) else {
+        return 0;
+    };
+    let p = lock(port);
+    let Some(&id) = p.keys.get(&(key & !3)) else {
+        return 0;
+    };
+    p.handles.get(&id).map_or(0, |h| h.stamp_flags)
 }
 
 /// NET-18 counts belong to the generation that authorized the connect.

@@ -12,7 +12,10 @@ next arrival on that Net. Run the world clock driver alongside the server.
 below. A listener can accept only queued connections, and closing a write
 half lets its peer drain the pipe before EOF.
 
-`resolve_as` and `handshake_as` configure name-specific replies. `accept_tls`
+`resolve_as` and `handshake_as` configure name-specific replies. `with_allowances`
+sets simulated host TCP/UDP kernel buffer limits, `SO_BUSY_POLL` cap, hardware
+timestamp availability, and `OsProfile` (`LinuxProfile` or `DarwinProfile`) for
+a served `Network` before calling `serve`. `accept_tls`
 enables peer-to-peer TLS server handshakes (`tls.hello` and `tls.accept`)
 between simulated peers on the network. The server
 counts each successful opaque secret send once, including sends with base64 runs

@@ -11,6 +11,20 @@ pub(crate) unsafe fn next_call_id(context: *mut Context, served: u64) -> u64 {
 }
 use hirsel_rt_kernel::tasks::channel_clock::{self, ChannelClock};
 
+/// Logical clock identifier of a live virtual Clock cell (used for `Stamps.clock` binding).
+#[unsafe(export_name = "hirsel_rt_port_clock_id")]
+fn clock_id(provider: &Provider, handle: u64) -> Option<u64> {
+    if !owns(provider) {
+        return None;
+    }
+    // SAFETY: an owned provider's state is a run-pinned cell slot.
+    let Cell::Clock(clock) = (unsafe { cell(provider.state) }) else {
+        return None;
+    };
+    let clock = lock(clock);
+    live(provider.state, handle).then_some(clock.id.0)
+}
+
 /// Remove the timer a completed I/O operation registered under its token.
 /// # Safety
 /// The provider is live and belongs to a Clock capability.

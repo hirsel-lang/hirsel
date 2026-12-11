@@ -1,6 +1,14 @@
 use super::*;
 
+pub(super) fn flush_shared_readies() {
+    let readies = with_active(|state| state.coordinator.world.net.take_shared_readies());
+    for r in readies {
+        r.notify();
+    }
+}
+
 pub(super) fn apply_net_wakes(wakes: Vec<SimNetWake>) {
+    flush_shared_readies();
     for wake in wakes {
         if let (Some(unit), Some(tag)) = (wake.unit, wake.shared_tag)
             && !wake.edge.is_empty()
@@ -34,60 +42,24 @@ pub(super) fn hook_net_listen(
     addr: SimNetAddr,
     backlog: u16,
 ) -> Result<(SimObjectId, SimNetAddr), IoError> {
-    let res = with_active(|state| {
-        let id = state.coordinator.alloc_object_id();
-        let owner = state
-            .coordinator
-            .current_unit
-            .map_or(SimNetOwner::Detached, SimNetOwner::Unit);
-        let bound = state.coordinator.world.net.listen(
-            SimSocketId(id),
-            owner,
-            SocketAddr::from(addr),
-            backlog,
-        )?;
-        Ok((id, SimNetAddr::from(bound)))
-    });
-    if let Ok((id, _)) = res {
-        hook_on_crossing(CrossingPoint::after(
-            CrossingKind::WorldProviderOp(WorldProviderKind::Net, id),
-            Some(id),
-        ));
-    }
-    res
+    hook_net_listen_with(
+        addr,
+        backlog,
+        hirsel_core_net::tcp_options::TcpOptions::defaults(),
+        None,
+    )
 }
 
 pub(super) fn hook_net_connect(
     addr: SimNetAddr,
     public: bool,
 ) -> Result<(SimObjectId, SimNetAddr), IoError> {
-    let res = with_active(|state| {
-        let client_id = state.coordinator.alloc_object_id();
-        let server_id = state.coordinator.alloc_object_id();
-        let owner = state
-            .coordinator
-            .current_unit
-            .map_or(SimNetOwner::Detached, SimNetOwner::Unit);
-        let (remote, wakes) = state.coordinator.world.net.connect(
-            SimSocketId(client_id),
-            SimSocketId(server_id),
-            owner,
-            SocketAddr::from(addr),
-            public,
-        )?;
-        Ok((client_id, SimNetAddr::from(remote), wakes))
-    });
-    match res {
-        Ok((client_id, remote, wakes)) => {
-            apply_net_wakes(wakes);
-            hook_on_crossing(CrossingPoint::after(
-                CrossingKind::WorldProviderOp(WorldProviderKind::Net, client_id),
-                Some(client_id),
-            ));
-            Ok((client_id, remote))
-        }
-        Err(err) => Err(err),
-    }
+    hook_net_connect_with(
+        addr,
+        public,
+        hirsel_core_net::tcp_options::TcpOptions::defaults(),
+        None,
+    )
 }
 
 pub(super) fn hook_net_accept(
@@ -97,11 +69,14 @@ pub(super) fn hook_net_accept(
     let res = with_active(|state| {
         let unit = state.coordinator.current_unit;
         let owner = unit.map_or(SimNetOwner::Detached, SimNetOwner::Unit);
-        let accepted = state
-            .coordinator
-            .world
-            .net
-            .accept(SimSocketId(id), owner, token, unit)?;
+        let world = &mut state.coordinator.world;
+        let accepted = world.net.accept_with(
+            SimSocketId(id),
+            owner,
+            token,
+            unit,
+            Some(&mut world.allowances),
+        )?;
         Ok(accepted.map(|(peer_id, addr)| (peer_id.0, SimNetAddr::from(addr))))
     });
     if let Ok(Some((peer_id, _))) = res {
@@ -193,6 +168,18 @@ pub(super) fn hook_net_send(
         } else {
             None
         };
+        let next_seq = &mut state.coordinator.next_event_seq;
+        let mut alloc = || {
+            let s = SimEventSeq(*next_seq);
+            *next_seq += 1;
+            s
+        };
+        let (arms, cancels) = state.coordinator.world.net.sync_socket_stall_deadlines(
+            SimSocketId(id),
+            now,
+            &mut alloc,
+        );
+        apply_deadline_updates(&mut state.coordinator, arms, cancels);
         Ok((sent_count, wakes))
     });
     match res {
@@ -250,7 +237,16 @@ pub(super) fn hook_net_abort(id: SimObjectId, token: u64) {
 }
 
 pub(super) fn hook_net_release(id: SimObjectId, part: u8) {
-    let wakes = with_active(|state| state.coordinator.world.net.release(SimSocketId(id), part));
+    let wakes = with_active(|state| {
+        let (wakes, cancels) = {
+            let world = &mut state.coordinator.world;
+            world
+                .net
+                .release_with_allowances(SimSocketId(id), part, Some(&mut world.allowances))
+        };
+        apply_deadline_updates(&mut state.coordinator, Vec::new(), cancels);
+        wakes
+    });
     apply_net_wakes(wakes);
 }
 
@@ -323,45 +319,67 @@ pub(super) fn hook_net_control(root: &str, path: &str) -> Result<bool, IoError> 
             let (Some(from), Some(to)) = (parse_ip_at(&words, 1), parse_ip_at(&words, 4)) else {
                 return Ok(false);
             };
-            let (applied, wakes) = with_active(|state| match words[0] {
-                0 if words.len() == 7 => (true, state.coordinator.world.net.restore(from, to)),
-                1 if words.len() == 7 => (
-                    true,
-                    state
-                        .coordinator
-                        .world
-                        .net
-                        .cut(from, to, crate::net::SimPartition::Stall),
-                ),
-                2 if words.len() == 7 => (
-                    true,
-                    state
-                        .coordinator
-                        .world
-                        .net
-                        .cut(from, to, crate::net::SimPartition::Break),
-                ),
-                3 if words.len() == 7 => {
-                    state.coordinator.world.net.set_source_ip(Some(from));
-                    (true, Vec::new())
-                }
-                4 if words.len() == 9 && words[7] <= 65535 && words[8] <= 65535 => {
-                    let ok = state.coordinator.world.net.black_hole(
-                        SocketAddr::new(from, words[7] as u16),
-                        SocketAddr::new(to, words[8] as u16),
-                    );
-                    (ok, Vec::new())
-                }
-                5 if words.len() == 9 && words[7] <= 65535 && words[8] <= 65535 => {
-                    match state.coordinator.world.net.abort_connection(
-                        SocketAddr::new(from, words[7] as u16),
-                        SocketAddr::new(to, words[8] as u16),
-                    ) {
-                        Some(wakes) => (true, wakes),
-                        None => (false, Vec::new()),
+            let (applied, wakes) = with_active(|state| {
+                let now = state.coordinator.now_world_ns;
+                let (applied, wakes, sync_deadlines) = match words[0] {
+                    0 if words.len() == 7 => {
+                        (true, state.coordinator.world.net.restore(from, to), true)
                     }
+                    1 if words.len() == 7 => (
+                        true,
+                        state
+                            .coordinator
+                            .world
+                            .net
+                            .cut(from, to, crate::net::SimPartition::Stall),
+                        true,
+                    ),
+                    2 if words.len() == 7 => (
+                        true,
+                        state
+                            .coordinator
+                            .world
+                            .net
+                            .cut(from, to, crate::net::SimPartition::Break),
+                        true,
+                    ),
+                    3 if words.len() == 7 => {
+                        state.coordinator.world.net.set_source_ip(Some(from));
+                        (true, Vec::new(), false)
+                    }
+                    4 if words.len() == 9 && words[7] <= 65535 && words[8] <= 65535 => {
+                        let ok = state.coordinator.world.net.black_hole(
+                            SocketAddr::new(from, words[7] as u16),
+                            SocketAddr::new(to, words[8] as u16),
+                        );
+                        (ok, Vec::new(), false)
+                    }
+                    5 if words.len() == 9 && words[7] <= 65535 && words[8] <= 65535 => {
+                        match state.coordinator.world.net.abort_connection(
+                            SocketAddr::new(from, words[7] as u16),
+                            SocketAddr::new(to, words[8] as u16),
+                        ) {
+                            Some(wakes) => (true, wakes, false),
+                            None => (false, Vec::new(), false),
+                        }
+                    }
+                    _ => (false, Vec::new(), false),
+                };
+                if sync_deadlines {
+                    let next_seq = &mut state.coordinator.next_event_seq;
+                    let mut alloc = || {
+                        let s = SimEventSeq(*next_seq);
+                        *next_seq += 1;
+                        s
+                    };
+                    let (arms, cancels) = state
+                        .coordinator
+                        .world
+                        .net
+                        .sync_all_stall_deadlines(now, &mut alloc);
+                    apply_deadline_updates(&mut state.coordinator, arms, cancels);
                 }
-                _ => (false, Vec::new()),
+                (applied, wakes)
             });
             if !wakes.is_empty() {
                 apply_net_wakes(wakes);

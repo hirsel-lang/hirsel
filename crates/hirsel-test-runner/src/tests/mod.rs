@@ -37,5 +37,6 @@ include!("slots_native.rs");
 include!("stack_native.rs");
 include!("sim_providers_native.rs");
 include!("sim_world_native.rs");
+include!("sim_world_p3_net.rs");
 include!("verdict_native.rs");
 include!("verdict_cli.rs");

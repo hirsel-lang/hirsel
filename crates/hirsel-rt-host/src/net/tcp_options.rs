@@ -14,13 +14,53 @@ pub struct TcpOptionRequest {
     pub network: NetworkRequest,
     pub options: TcpOptionsAbi,
     pub update_kind: u8,
+    pub has_stamp_clock: bool,
     pub update_a0: u32,
     pub update_a1: u32,
     pub update_a2: u32,
+    pub stamp_clock_id: u64,
     pub effective_out: *mut TcpEffectiveOptionsAbi,
     pub info_out: *mut TcpInfoAbi,
     pub rx_stamp_out: *mut RxStampAbi,
     pub tx_stamp_out: *mut TxStampAbi,
+}
+
+#[inline]
+fn is_sim_world_net(provider: &Provider) -> bool {
+    #[cfg(feature = "sim-world")]
+    {
+        crate::sim_world::owns_net(provider)
+    }
+    #[cfg(not(feature = "sim-world"))]
+    {
+        let _ = provider;
+        false
+    }
+}
+
+/// Resolve `Stamps.clock` capability word to its logical virtual clock ID, or signal withdrawal.
+unsafe fn resolve_stamp_clock(
+    context: *mut Context,
+    has_stamps: bool,
+    clock_word: u64,
+    site: u64,
+) -> Result<(bool, u64), Outcome> {
+    if !has_stamps || clock_word == 0 {
+        return Ok((false, 0));
+    }
+    // SAFETY: caller holds a live Clock capability word inside `Stamps`.
+    unsafe {
+        let clock_provider = *hirsel_core_capability_provider(context, clock_word);
+        let clock_handle = hirsel_core_capability_handle(context, clock_word);
+        if hirsel_rt_kernel::cell::owns(&clock_provider) {
+            match crate::port::clock_id(&clock_provider, clock_handle) {
+                Some(cid) => Ok((true, cid)),
+                None => Err(crate::provider::withdrawn(context, site)),
+            }
+        } else {
+            Ok((false, 0))
+        }
+    }
 }
 
 #[inline]
@@ -105,12 +145,17 @@ pub unsafe extern "C" fn hirsel_core_host_connect_with(
     unsafe {
         hirsel_rt_kernel::process::deny_describe_capability(context);
         let abi = opts_ptr.read();
-        let Some((opts, _stamp_clock)) = abi.decode() else {
+        let Some((opts, stamp_clock)) = abi.decode() else {
             return other_code(libc::EINVAL as u32);
         };
         if !validate_tcp_options(&opts) {
             return other_code(libc::EINVAL as u32);
         }
+        let (has_stamp_clock, stamp_clock_id) =
+            match resolve_stamp_clock(context, opts.stamps.is_some(), stamp_clock, site) {
+                Ok(v) => v,
+                Err(withdrawn) => return withdrawn,
+            };
         let provider = *hirsel_core_capability_provider(context, n);
         let handle = hirsel_core_capability_handle(context, n);
         if !crate::port::grant_live(&provider, handle) {
@@ -123,8 +168,9 @@ pub unsafe extern "C" fn hirsel_core_host_connect_with(
             return DENIED;
         }
         let served = hirsel_rt_kernel::cell::owns(&provider);
+        let sim_world = is_sim_world_net(&provider);
         if !served {
-            if opts.is_default() {
+            if !sim_world && opts.is_default() {
                 return hirsel_core_host_connect(
                     context,
                     n,
@@ -141,7 +187,7 @@ pub unsafe extern "C" fn hirsel_core_host_connect_with(
             if recording_active(Some(&provider)) {
                 return other_code(RECORDING_UNSUPPORTED);
             }
-            if !crate::os::is_os_provider(&provider) {
+            if !crate::os::is_os_provider(&provider) && !sim_world {
                 return other_code(OPTION_UNSUPPORTED);
             }
         }
@@ -155,6 +201,7 @@ pub unsafe extern "C" fn hirsel_core_host_connect_with(
             lo,
             port,
             abi,
+            (has_stamp_clock, stamp_clock_id),
             until_kind,
             clock,
             deadline_ns,
@@ -186,12 +233,17 @@ pub unsafe extern "C" fn hirsel_core_host_listen_with(
         hirsel_rt_kernel::process::deny_describe_capability(context);
         let fail = |o| AddressOutcome::new(o, Address::default());
         let abi = opts_ptr.read();
-        let Some((opts, _stamp_clock)) = abi.decode() else {
+        let Some((opts, stamp_clock)) = abi.decode() else {
             return fail(other_code(libc::EINVAL as u32));
         };
         if !validate_tcp_options(&opts) {
             return fail(other_code(libc::EINVAL as u32));
         }
+        let (has_stamp_clock, stamp_clock_id) =
+            match resolve_stamp_clock(context, opts.stamps.is_some(), stamp_clock, site) {
+                Ok(v) => v,
+                Err(withdrawn) => return fail(withdrawn),
+            };
         let provider = *hirsel_core_capability_provider(context, n);
         let handle = hirsel_core_capability_handle(context, n);
         if !crate::port::grant_live(&provider, handle) {
@@ -204,14 +256,15 @@ pub unsafe extern "C" fn hirsel_core_host_listen_with(
             return fail(DENIED);
         }
         let served = hirsel_rt_kernel::cell::owns(&provider);
+        let sim_world = is_sim_world_net(&provider);
         if !served {
-            if opts.is_default() {
+            if !sim_world && opts.is_default() {
                 return hirsel_core_host_listen(context, n, family, hi, lo, port, backlog, site);
             }
             if recording_active(Some(&provider)) {
                 return fail(other_code(RECORDING_UNSUPPORTED));
             }
-            if !crate::os::is_os_provider(&provider) {
+            if !crate::os::is_os_provider(&provider) && !sim_world {
                 return fail(other_code(OPTION_UNSUPPORTED));
             }
         }
@@ -225,6 +278,7 @@ pub unsafe extern "C" fn hirsel_core_host_listen_with(
             lo,
             port,
             abi,
+            (has_stamp_clock, stamp_clock_id),
             0,
             0,
             0,
@@ -246,6 +300,7 @@ unsafe fn open_with_provider(
     lo: u64,
     port: u16,
     abi: TcpOptionsAbi,
+    stamp_clock: (bool, u64),
     until_kind: u8,
     clock: u64,
     deadline_ns: u64,
@@ -279,9 +334,11 @@ unsafe fn open_with_provider(
             },
             options: abi,
             update_kind: 0,
+            has_stamp_clock: stamp_clock.0,
             update_a0: 0,
             update_a1: 0,
             update_a2: 0,
+            stamp_clock_id: stamp_clock.1,
             effective_out: ptr::null_mut(),
             info_out: ptr::null_mut(),
             rx_stamp_out: ptr::null_mut(),
@@ -396,9 +453,11 @@ unsafe fn served_socket_op(
             },
             options: TcpOptionsAbi::default(),
             update_kind: update.0,
+            has_stamp_clock: false,
             update_a0: update.1,
             update_a1: update.2,
             update_a2: update.3,
+            stamp_clock_id: 0,
             effective_out,
             info_out,
             rx_stamp_out,
@@ -471,7 +530,9 @@ pub unsafe extern "C" fn hirsel_core_host_tcp_set_option(
         if recording_active(candidate.as_ref()) {
             return other_code(RECORDING_UNSUPPORTED);
         }
-        let Some(provider) = candidate.filter(crate::os::is_os_provider) else {
+        let Some(provider) =
+            candidate.filter(|p| crate::os::is_os_provider(p) || is_sim_world_net(p))
+        else {
             return other_code(OPTION_UNSUPPORTED);
         };
         served_socket_op(
@@ -537,7 +598,9 @@ pub unsafe extern "C" fn hirsel_core_host_tcp_quick_ack(
         if recording_active(candidate.as_ref()) {
             return other_code(RECORDING_UNSUPPORTED);
         }
-        let Some(provider) = candidate.filter(crate::os::is_os_provider) else {
+        let Some(provider) =
+            candidate.filter(|p| crate::os::is_os_provider(p) || is_sim_world_net(p))
+        else {
             return other_code(OPTION_UNSUPPORTED);
         };
         served_socket_op(
@@ -597,7 +660,9 @@ pub unsafe extern "C" fn hirsel_core_net_tcp_options(
         if recording_active(candidate.as_ref()) {
             return other_code(RECORDING_UNSUPPORTED);
         }
-        let Some(provider) = candidate.filter(crate::os::is_os_provider) else {
+        let Some(provider) =
+            candidate.filter(|p| crate::os::is_os_provider(p) || is_sim_world_net(p))
+        else {
             return other_code(OPTION_UNSUPPORTED);
         };
         served_socket_op(
@@ -745,7 +810,27 @@ pub unsafe extern "C" fn hirsel_core_host_recv_stamped(
         }
         #[cfg(feature = "sim-world")]
         if (*files).sim_sockets.contains_key(&(key & !3)) {
-            return other_code(OPTION_UNSUPPORTED);
+            let mut buffer = *operand;
+            let max = usize::try_from(max_receive).unwrap_or(usize::MAX);
+            buffer.capacity = buffer.capacity.min(buffer.len.saturating_add(max));
+            let (outcome, new_len) = served_socket_op(
+                context,
+                crate::sim_world::net_provider(),
+                RECV_STAMPED,
+                key,
+                buffer,
+                max_receive,
+                until_kind,
+                clock,
+                deadline_ns,
+                (0, 0, 0, 0),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                stamp_out,
+                site,
+            );
+            (*operand).len = new_len;
+            return outcome;
         }
         if (*files).exec_pipes.contains_key(&key)
             || (*files).datagrams.contains_key(&key)

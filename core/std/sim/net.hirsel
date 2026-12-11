@@ -20,7 +20,8 @@ pub opaque type Network: send {
     dns: Map[String, List[List[Ip]]],
     tls_outcomes: Map[String, Result[Handshake, TlsFailure]],
     tls_server: bool,
-    local: List[Ip]
+    local: List[Ip],
+    allowances: Allowances
 }
 
 // Traffic sent from `from` to `to`.
@@ -37,7 +38,9 @@ const ALARM_PATH: String = "sim-net-alarm"
 type Listening {
     addr: Addr,
     backlog: u64,
-    queued: List[u64]
+    queued: List[u64],
+    opts: TcpOptionConfig,
+    kernel_charge: u64
 }
 
 type Endpoint {
@@ -46,7 +49,14 @@ type Endpoint {
     read_closed: bool,
     write_closed: bool,
     black_holed: bool,
-    reset: bool
+    reset: bool,
+    opts: TcpOptionConfig,
+    kernel_charge: u64,
+    tx_byte_cursor: u32,
+    bytes_sent: u64,
+    bytes_acked: u64,
+    bytes_received: u64,
+    retransmits: u64
 }
 
 // `outgoing` holds the bytes this end sent and its peer has not read; the
@@ -54,7 +64,8 @@ type Endpoint {
 type Pipe {
     info: Endpoint,
     outgoing: Bytes,
-    landed: u64
+    landed: u64,
+    land_stamps: Deque[(u64, u64)]
 }
 
 // Bytes sent on pipe `pipe` that arrive at `at`.
@@ -68,6 +79,8 @@ type State {
     next_id: u64,
     ephemeral: u64,
     secret_sends: u64,
+    start_mono_ns: u64,
+    tcp_reserved_bytes: u64,
     // How many resolves of each scripted name the run has answered.
     resolves: Map[String, u64],
     listeners: Map[u64, Listening],
@@ -79,6 +92,30 @@ type State {
     // In arrival order: every send waits the same latency and the clock never
     // goes back, so arrivals join at the back.
     flight: Deque[Flight]
+}
+
+fn default_tcp_opts() -> TcpOptionConfig noalloc {
+    TcpOptionConfig(
+        nodelay: true,
+        quick_ack: false,
+        keepalive: None,
+        user_timeout_ms: 0u32,
+        notsent_lowat: 0u32,
+        recv_bytes: 0u32,
+        send_bytes: 0u32,
+        busy_poll_us: 0u32,
+        stamps: None,
+    )
+}
+
+fn default_allowances() -> Allowances noalloc {
+    Allowances(
+        tcp_kernel_bytes: 67108864u64,
+        udp_kernel_bytes: 67108864u64,
+        busy_poll_us: 0u32,
+        hw_timestamps: false,
+        os_profile: LinuxProfile,
+    )
 }
 
 /// The link's one-way propagation time.
@@ -102,7 +139,13 @@ pub fn new(config: Config) -> Network noalloc {
         tls_outcomes: map.new(),
         tls_server: false,
         local: list.new(),
+        allowances: default_allowances(),
     )
+}
+
+/// Configures simulated host socket allowances and OS profile on a served `Network`.
+pub fn with_allowances(mut n: Network, allowances: Allowances) noalloc {
+    n.allowances = allowances
 }
 
 /// Enables peer-to-peer TLS server handshakes (`tls.hello` and `tls.accept`) on this network.
@@ -178,7 +221,252 @@ fn reject(mut s: Served[NetOp], take c: Call[NetOp], error: NetError) -> Option[
     None
 }
 
-fn listen(mut state: State, wanted: Addr, backlog: u16, mut s: Served[NetOp], take c: Call[NetOp]) {
+fn is_linux_profile(n: Network) -> bool noalloc {
+    match n.allowances.os_profile {
+        LinuxProfile => true,
+        DarwinProfile => false,
+    }
+}
+
+fn check_tcp_open(
+    n: Network,
+    mut state: State,
+    opts: TcpOptionConfig,
+) -> Result[u64, NetError] noalloc {
+    if opts.busy_poll_us > 0u32 && opts.busy_poll_us > n.allowances.busy_poll_us {
+        return Error(Exhausted)
+    }
+    if let Some(st) = opts.stamps {
+        if let Hardware = st.domain {
+            if !n.allowances.hw_timestamps {
+                return Error(Exhausted)
+            }
+        }
+    }
+    if !is_linux_profile(n)
+        && (
+            opts.quick_ack
+                || opts.user_timeout_ms > 0u32
+                || opts.busy_poll_us > 0u32
+                || opts.stamps != None
+        ) {
+        return Error(Other(net.OPTION_UNSUPPORTED))
+    }
+    if n.allowances.tcp_kernel_bytes == 0u64 {
+        return Error(Exhausted)
+    }
+    let charge: u64 = (int.widen(opts.recv_bytes) : u64) + (int.widen(opts.send_bytes) : u64)
+    if state.tcp_reserved_bytes + charge > n.allowances.tcp_kernel_bytes {
+        return Error(Exhausted)
+    }
+    state.tcp_reserved_bytes += charge
+    Ok(charge)
+}
+
+fn pipe_capacity(n: Network, local: Endpoint, remote: Endpoint) -> u64 noalloc {
+    let s: u64 = int.widen(local.opts.send_bytes)
+    let r: u64 = int.widen(remote.opts.recv_bytes)
+    if s == 0u64 && r == 0u64 {
+        n.config.queue_bytes
+    } else if s == 0u64 {
+        r
+    } else if r == 0u64 {
+        s
+    } else {
+        order.min(s, r)
+    }
+}
+
+fn clock_stamp_ns(clock: Clock, start_mono_ns: u64) -> u64 noalloc {
+    let mono = host.mono_ns(clock)
+    let elapsed = if mono >= start_mono_ns {
+        mono - start_mono_ns
+    } else {
+        0u64
+    }
+    int.saturating_add(int.saturating_mul(host.wall_ms(clock), 1000000u64), elapsed)
+}
+
+fn any_tx_mask(stamps: Option[TimestampConfig]) -> bool noalloc {
+    match stamps {
+        Some(st) => st.mask.tx_sched || st.mask.tx_sw || st.mask.tx_hw || st.mask.tx_ack,
+        None => false,
+    }
+}
+
+fn push_u64_le(mut out: Bytes, v: u64) {
+    list.push(mut out, int.truncate(v))
+    list.push(mut out, int.truncate(v >> 8))
+    list.push(mut out, int.truncate(v >> 16))
+    list.push(mut out, int.truncate(v >> 24))
+    list.push(mut out, int.truncate(v >> 32))
+    list.push(mut out, int.truncate(v >> 40))
+    list.push(mut out, int.truncate(v >> 48))
+    list.push(mut out, int.truncate(v >> 56))
+}
+
+fn clamp_u32(v: u64) -> u64 noalloc {
+    order.min(v, 4294967295u64)
+}
+
+fn encode_effective_options(n: Network, opts: TcpOptionConfig) -> Bytes {
+    let is_linux = is_linux_profile(n)
+    let mut flags: u64 = 0u64
+    if opts.nodelay {
+        flags |= 1u64
+    }
+    if is_linux {
+        flags |= 2u64
+    }
+    let (idle_s, interval_s, count): (u64, u64, u64) = match opts.keepalive {
+        Some(k) => {
+            flags |= 4u64
+            (int.widen(k.idle_s), int.widen(k.interval_s), int.widen(k.count))
+        },
+        None => (0u64, 0u64, 0u64),
+    }
+    if let Some(st) = opts.stamps {
+        flags |= 8u64
+        if let Hardware = st.domain {
+            flags |= 16u64
+        }
+        if st.mask.rx {
+            flags |= 32u64
+        }
+        if st.mask.tx_sched {
+            flags |= 64u64
+        }
+        if st.mask.tx_sw {
+            flags |= 128u64
+        }
+        if st.mask.tx_hw {
+            flags |= 256u64
+        }
+        if st.mask.tx_ack {
+            flags |= 512u64
+        }
+    }
+    let def_buf = clamp_u32(n.config.queue_bytes)
+    let recv_req: u64 = int.widen(opts.recv_bytes)
+    let send_req: u64 = int.widen(opts.send_bytes)
+    let recv_actual = if recv_req == 0u64 {
+        def_buf
+    } else if is_linux {
+        clamp_u32(recv_req * 2u64)
+    } else {
+        recv_req
+    }
+    let send_actual = if send_req == 0u64 {
+        def_buf
+    } else if is_linux {
+        clamp_u32(send_req * 2u64)
+    } else {
+        send_req
+    }
+    let mut out: Bytes = list.with_capacity(48)
+    push_u64_le(mut out, flags)
+    push_u64_le(mut out, recv_req | (recv_actual << 32))
+    push_u64_le(mut out, send_req | (send_actual << 32))
+    push_u64_le(
+        mut out,
+        (int.widen(opts.user_timeout_ms) : u64) | ((int.widen(opts.notsent_lowat) : u64) << 32),
+    )
+    push_u64_le(mut out, (int.widen(opts.busy_poll_us) : u64) | (idle_s << 32))
+    push_u64_le(mut out, interval_s | (count << 32))
+    take out
+}
+
+fn encode_tcp_info(n: Network, state: State, id: u64) -> Option[Bytes] {
+    let is_linux = is_linux_profile(n)
+    let rtt_us = clamp_u32(int.saturating_mul(2u64, n.config.latency_ns) / 1000u64)
+    let snd_mss = order.max(1u64, clamp_u32(n.config.fragment_bytes))
+    let (
+        state_tag,
+        cwnd,
+        retransmits,
+        bytes_acked,
+        bytes_sent,
+        bytes_received,
+    ): (u64, u64, u64, u64, u64, u64) = match map.get(state.listeners, id) {
+        Some(_) => (9u64, clamp_u32(n.config.queue_bytes), 0u64, 0u64, 0u64, 0u64),
+        None => {
+            let Some(local) = endpoint(state, id) else {
+                return None
+            }
+            let (peer_write_closed, cap): (bool, u64) = match endpoint(state, local.peer) {
+                Some(remote) => (remote.write_closed, pipe_capacity(n, local, remote)),
+                None => (true, n.config.queue_bytes),
+            }
+            let st: u64 = if local.reset {
+                6u64
+            } else if local.write_closed && peer_write_closed {
+                5u64
+            } else if local.write_closed {
+                3u64
+            } else if peer_write_closed {
+                7u64
+            } else {
+                0u64
+            }
+            (
+                st,
+                clamp_u32(cap),
+                local.retransmits,
+                local.bytes_acked,
+                local.bytes_sent,
+                local.bytes_received,
+            )
+        },
+    }
+    let mut header: u64 = state_tag | 8192u64 | 16384u64
+    let (min_rtt, unacked_pkts, acked_word): (u64, u64, u64) = if is_linux {
+        header |= 256u64 | 512u64 | 1024u64 | 2048u64 | 4096u64 | 131072u64
+        let unacked_bytes = if bytes_sent > bytes_acked {
+            bytes_sent - bytes_acked
+        } else {
+            0u64
+        }
+        let pkts = if unacked_bytes == 0u64 {
+            0u64
+        } else {
+            clamp_u32((unacked_bytes + snd_mss - 1u64) / snd_mss)
+        }
+        (rtt_us, pkts, bytes_acked)
+    } else {
+        (0u64, 0u64, 0u64)
+    }
+    let mut out: Bytes = list.with_capacity(96)
+    push_u64_le(mut out, header)
+    push_u64_le(mut out, rtt_us)
+    push_u64_le(mut out, min_rtt | (snd_mss << 32))
+    push_u64_le(mut out, cwnd | (4294967295u64 << 32))
+    push_u64_le(mut out, retransmits)
+    push_u64_le(mut out, 0u64)
+    push_u64_le(mut out, unacked_pkts)
+    push_u64_le(mut out, acked_word)
+    push_u64_le(mut out, bytes_sent)
+    push_u64_le(mut out, bytes_received)
+    push_u64_le(mut out, 0u64)
+    push_u64_le(mut out, 0u64)
+    Some(take out)
+}
+
+fn listen_with(
+    n: Network,
+    mut state: State,
+    wanted: Addr,
+    backlog: u16,
+    opts: TcpOptionConfig,
+    mut s: Served[NetOp],
+    take c: Call[NetOp],
+) {
+    let charge = match check_tcp_open(n, mut state, opts) {
+        Ok(ch) => ch,
+        Error(err) => {
+            let _ = reject(mut s, take c, err)
+            return
+        },
+    }
     let (addr, ephemeral) = if wanted.port == 0 {
         let mut cursor = state.ephemeral
         loop {
@@ -188,12 +476,14 @@ fn listen(mut state: State, wanted: Addr, backlog: u16, mut s: Served[NetOp], ta
                 break (at, cursor)
             }
             if cursor == state.ephemeral {
+                state.tcp_reserved_bytes -= charge
                 let _ = reject(mut s, take c, InUse)
                 return
             }
         }
     } else {
         if listener(state, wanted) != None {
+            state.tcp_reserved_bytes -= charge
             let _ = reject(mut s, take c, InUse)
             return
         }
@@ -209,12 +499,20 @@ fn listen(mut state: State, wanted: Addr, backlog: u16, mut s: Served[NetOp], ta
         map.insert(
             mut state.listeners,
             id,
-            Listening(addr: addr, backlog: limit, queued: take queue),
+            Listening(
+                addr: addr,
+                backlog: limit,
+                queued: take queue,
+                opts: opts,
+                kernel_charge: charge,
+            ),
         )
+    } else {
+        state.tcp_reserved_bytes -= charge
     }
 }
 
-fn pipe(peer: u64, addr: Addr, room: u64) -> Pipe {
+fn pipe(peer: u64, addr: Addr, room: u64, opts: TcpOptionConfig, kernel_charge: u64) -> Pipe {
     Pipe(
         info: Endpoint(
             peer: peer,
@@ -223,23 +521,37 @@ fn pipe(peer: u64, addr: Addr, room: u64) -> Pipe {
             write_closed: false,
             black_holed: false,
             reset: false,
+            opts: opts,
+            kernel_charge: kernel_charge,
+            tx_byte_cursor: 0u32,
+            bytes_sent: 0u64,
+            bytes_acked: 0u64,
+            bytes_received: 0u64,
+            retransmits: 0u64,
         ),
         outgoing: list.with_capacity(room),
         landed: 0,
+        land_stamps: deque.new(),
     )
 }
 
-fn connect(
+fn connect_with(
     n: Network,
     mut state: State,
     addr: Addr,
     public: bool,
+    opts: TcpOptionConfig,
     mut s: Served[NetOp],
     take c: Call[NetOp],
 ) -> Option[Call[NetOp]] {
+    let charge = match check_tcp_open(n, mut state, opts) {
+        Ok(ch) => ch,
+        Error(err) => return reject(mut s, take c, err),
+    }
     if public {
         for own in n.local {
             if (own == addr.ip) {
+                state.tcp_reserved_bytes -= charge
                 return reject(mut s, take c, Denied)
             }
         }
@@ -249,24 +561,29 @@ fn connect(
         None => addr.ip
     }
     if let Some(_) = split(n, ip, addr.ip) {
+        state.tcp_reserved_bytes -= charge
         return reject(mut s, take c, Reset)
     }
     let id = match listener(state, addr) {
         Some(id) => id,
-        None => return reject(mut s, take c, Refused)
+        None => {
+            state.tcp_reserved_bytes -= charge
+            return reject(mut s, take c, Refused)
+        }
     }
-    let available = match map.get(state.listeners, id) {
-        Some(l) => list.len(l.queued) < l.backlog,
-        None => false
+    let (available, listener_opts): (bool, TcpOptionConfig) = match map.get(state.listeners, id) {
+        Some(l) => (list.len(l.queued) < l.backlog, l.opts),
+        None => (false, default_tcp_opts())
     }
     if !available {
+        state.tcp_reserved_bytes -= charge
         return reject(mut s, take c, Refused)
     }
     let client = state.next_id
     let peer = client + 1
     let local = Addr(ip: ip, port: int.truncate(1024 + (state.ephemeral % 64512)))
-    let first = pipe(peer, local, n.config.queue_bytes)
-    let second = pipe(client, addr, n.config.queue_bytes)
+    let first = pipe(peer, local, n.config.queue_bytes, opts, charge)
+    let second = pipe(client, addr, n.config.queue_bytes, listener_opts, 0u64)
     map.reserve(mut state.pipes, 2)
     if sim.control.answer(mut s, take c, Socket(client, addr)) {
         state.next_id += 2
@@ -280,7 +597,9 @@ fn connect(
                 list.push(mut l.queued, peer)
             },
         )
-        wake_accept(mut state, id, mut s)
+        wake_accept(n, mut state, id, mut s)
+    } else {
+        state.tcp_reserved_bytes -= charge
     }
     None
 }
@@ -293,15 +612,16 @@ fn endpoint(state: State, id: u64) -> Option[Endpoint] noalloc {
 }
 
 fn accept(
+    n: Network,
     mut state: State,
     id: u64,
     mut s: Served[NetOp],
     take c: Call[NetOp],
 ) -> Option[Call[NetOp]] {
-    let head: Option[u64] = match map.get(state.listeners, id) {
+    let (head, listener_opts): (Option[u64], TcpOptionConfig) = match map.get(state.listeners, id) {
         Some(l) => match list.get(l.queued, 0) {
-            Some(peer) => Some(peer),
-            None => None
+            Some(peer) => (Some(peer), l.opts),
+            None => (None, l.opts)
         },
         None => return reject(mut s, take c, Reset)
     }
@@ -309,9 +629,31 @@ fn accept(
         map.insert(mut state.accept_waiters, id, take c)
         return None
     }
+    let child_charge: u64 = (int.widen(listener_opts.recv_bytes) : u64)
+        + (int.widen(listener_opts.send_bytes) : u64)
+    if n.allowances.tcp_kernel_bytes == 0u64
+        || state.tcp_reserved_bytes + child_charge > n.allowances.tcp_kernel_bytes {
+        let _ = map.update(
+            mut state.listeners,
+            id,
+            scoped fn(mut l: Listening) {
+                list.drop_prefix(mut l.queued, 1)
+            },
+        )
+        release(n, mut state, peer, Whole, mut s)
+        return reject(mut s, take c, Exhausted)
+    }
     let info = option.unwrap(endpoint(state, peer))
     let remote = option.unwrap(endpoint(state, info.peer))
     if sim.control.answer(mut s, take c, Socket(peer, remote.addr)) {
+        state.tcp_reserved_bytes += child_charge
+        let _ = map.update(
+            mut state.pipes,
+            peer,
+            scoped fn(mut p: Pipe) {
+                p.info.kernel_charge = child_charge
+            },
+        )
         let _ = map.update(
             mut state.listeners,
             id,
@@ -323,9 +665,9 @@ fn accept(
     None
 }
 
-fn wake_accept(mut state: State, id: u64, mut s: Served[NetOp]) {
+fn wake_accept(n: Network, mut state: State, id: u64, mut s: Served[NetOp]) {
     if let Some(take waiting) = map.remove(mut state.accept_waiters, id) {
-        let _ = accept(mut state, id, mut s, take waiting)
+        let _ = accept(n, mut state, id, mut s, take waiting)
     }
 }
 
@@ -353,9 +695,19 @@ fn release(n: Network, mut state: State, id: u64, part: Part, mut s: Served[NetO
         let _ = reject(mut s, take waiting, Reset)
     }
     if let Some(take l) = map.remove(mut state.listeners, id) {
+        if state.tcp_reserved_bytes >= l.kernel_charge {
+            state.tcp_reserved_bytes -= l.kernel_charge
+        } else {
+            state.tcp_reserved_bytes = 0u64
+        }
         for queued in l.queued {
             let mut mate = map.remove(mut state.pipes, queued)
             if let Some(take p) = take mate {
+                if state.tcp_reserved_bytes >= p.info.kernel_charge {
+                    state.tcp_reserved_bytes -= p.info.kernel_charge
+                } else {
+                    state.tcp_reserved_bytes = 0u64
+                }
                 let peer = p.info.peer
                 let _ = map.update(
                     mut state.pipes,
@@ -386,12 +738,25 @@ fn release(n: Network, mut state: State, id: u64, part: Part, mut s: Served[NetO
         }
         let _ = map.remove(mut state.tls_results, id)
     }
+    let refund = if read_closed && write_closed {
+        info.kernel_charge
+    } else {
+        0u64
+    }
+    if state.tcp_reserved_bytes >= refund {
+        state.tcp_reserved_bytes -= refund
+    } else {
+        state.tcp_reserved_bytes = 0u64
+    }
     let _ = map.update(
         mut state.pipes,
         id,
         scoped fn(mut local: Pipe) {
             local.info.read_closed = read_closed
             local.info.write_closed = write_closed
+            if read_closed && write_closed {
+                local.info.kernel_charge = 0u64
+            }
         },
     )
     let other = endpoint(state, info.peer)
@@ -416,18 +781,46 @@ fn fin_visible(e: Endpoint) -> bool noalloc {
     e.write_closed && !e.black_holed
 }
 
-fn receive(
+fn consume_land_stamps(mut stamps: Deque[(u64, u64)], count: u64) -> u64 {
+    let mut rem = count
+    let mut newest = 0u64
+    while rem > 0u64 {
+        let Some((chunk, ts)) = deque.pop_front(mut stamps) else {
+            break
+        }
+        newest = ts
+        if chunk > rem {
+            deque.push_front(mut stamps, (chunk - rem, ts))
+            rem = 0u64
+        } else {
+            rem -= chunk
+        }
+    }
+    newest
+}
+
+fn receive_mode(
     n: Network,
     mut state: State,
     mut plan: sim.world.Plan,
     id: u64,
     room: u64,
+    stamped: bool,
     mut s: Served[NetOp],
     take call: Call[NetOp],
 ) -> Option[Call[NetOp]] {
     let mut c = take call
     let Some(local) = endpoint(state, id) else {
         return reject(mut s, take c, Reset)
+    }
+    if stamped {
+        let has_rx = match local.opts.stamps {
+            Some(st) => st.mask.rx,
+            None => false,
+        }
+        if !has_rx {
+            return reject(mut s, take c, Other(22u32))
+        }
     }
     let count = {
         let Some(source) = map.get(state.pipes, local.peer) else {
@@ -454,17 +847,79 @@ fn receive(
             provide.fill(mut s, mut c, list.slice(source.outgoing, 0, prefix_count))
         }
     }
-    if sim.control.answer(mut s, take c, Count(count)) && count != 0 {
+    let mut newest_ts = 0u64
+    if count != 0u64 {
+        let _ = map.update(
+            mut state.pipes,
+            local.peer,
+            scoped fn(mut source: Pipe) {
+                let mut rem = count
+                let n_stamps = deque.len(source.land_stamps)
+                for i in 0u64 .. n_stamps {
+                    let Some(entry) = deque.get(source.land_stamps, i) else {
+                        break
+                    }
+                    let (chunk, ts) = entry
+                    newest_ts = ts
+                    if chunk >= rem {
+                        break
+                    }
+                    rem -= chunk
+                }
+            },
+        )
+    }
+    let reply: NetReply = if stamped {
+        let rx_stamp: Option[RxStamp] = if count == 0u64 {
+            None
+        } else {
+            match local.opts.stamps {
+                Some(st) => match st.domain {
+                    Software => Some(RxStamp(domain: Software, quality: Coalesced, ns: newest_ts)),
+                    Hardware => Some(RxStamp(
+                        domain: Hardware,
+                        quality: Coalesced,
+                        ns: int.saturating_add(1000000000000000u64, newest_ts),
+                    )),
+                },
+                None => None,
+            }
+        }
+        StampedCount(count: count, stamp: rx_stamp)
+    } else {
+        Count(count)
+    }
+    if sim.control.answer(mut s, take c, reply) && count != 0 {
         let _ = map.update(
             mut state.pipes,
             local.peer,
             scoped fn(mut source: Pipe) {
                 list.drop_prefix(mut source.outgoing, count)
                 source.landed -= count
+                let _ = consume_land_stamps(mut source.land_stamps, count)
+            },
+        )
+        let _ = map.update(
+            mut state.pipes,
+            id,
+            scoped fn(mut dest: Pipe) {
+                dest.info.bytes_received += count
             },
         )
     }
     None
+}
+
+fn receive(
+    n: Network,
+    mut state: State,
+    mut plan: sim.world.Plan,
+    id: u64,
+    room: u64,
+    mut s: Served[NetOp],
+    take call: Call[NetOp],
+) -> Option[Call[NetOp]] {
+    receive_mode(n, mut state, mut plan, id, room, false, mut s, take call)
 }
 
 /// NET-1 readiness: answered once the half's next receive would not wait, as
@@ -504,20 +959,25 @@ fn ready(
 }
 
 // A send is answered at once; its bytes arrive the link's latency later.
-fn transmit(
+fn transmit_mode(
     n: Network,
     mut state: State,
     mut plan: sim.world.Plan,
-    now: u64,
+    clock: Clock,
     id: u64,
     prefix: u64,
     tail: u64,
+    stamped: bool,
     mut s: Served[NetOp],
     take c: Call[NetOp],
 ) -> Option[Call[NetOp]] {
+    let now = host.mono_ns(clock)
     let (local, queued): (Endpoint, u64) = match map.get(state.pipes, id) {
         Some(p) => (p.info, list.len(p.outgoing)),
         None => return reject(mut s, take c, Reset)
+    }
+    if stamped && !any_tx_mask(local.opts.stamps) {
+        return reject(mut s, take c, Other(22u32))
     }
     let Some(remote) = endpoint(state, local.peer) else {
         return reject(mut s, take c, Reset)
@@ -531,14 +991,22 @@ fn transmit(
         None => ()
     }
     let offered = prefix + tail
+    let cap = pipe_capacity(n, local, remote)
     let space = if local.black_holed {
-        n.config.queue_bytes
+        cap
+    } else if queued >= cap {
+        0u64
     } else {
-        n.config.queue_bytes - queued
+        cap - queued
     }
     let limit = order.min(n.config.fragment_bytes, order.min(space, offered))
     if offered == 0 {
-        let _ = sim.control.answer(mut s, take c, Count(0))
+        let reply: NetReply = if stamped {
+            SentStamped(count: 0u64, seq: local.tx_byte_cursor)
+        } else {
+            Count(0)
+        }
+        let _ = sim.control.answer(mut s, take c, reply)
         return None
     }
     if limit == 0 {
@@ -552,31 +1020,50 @@ fn transmit(
     }
     let sent = 1 + sim.world.pick(mut plan, limit)
     let latency = n.config.latency_ns
-    if sim.control.answer(mut s, take c, Count(sent)) && !local.black_holed {
+    let old_cur: u64 = int.widen(local.tx_byte_cursor)
+    let next_cur: u32 = int.truncate((old_cur + sent) & 4294967295u64)
+    let seq: u32 = int.truncate((old_cur + sent - 1u64) & 4294967295u64)
+    let reply: NetReply = if stamped {
+        SentStamped(count: sent, seq: seq)
+    } else {
+        Count(sent)
+    }
+    let ts_now = clock_stamp_ns(clock, state.start_mono_ns)
+    if sim.control.answer(mut s, take c, reply) {
         let _ = map.update(
             mut state.pipes,
             id,
             scoped fn(mut dest: Pipe) {
-                list.append(mut dest.outgoing, list.slice(data, 0, sent))
-                if latency == 0 {
-                    dest.landed += sent
+                dest.info.tx_byte_cursor = next_cur
+                dest.info.bytes_sent += sent
+                if !local.black_holed {
+                    list.append(mut dest.outgoing, list.slice(data, 0, sent))
+                    if latency == 0 {
+                        dest.landed += sent
+                        dest.info.bytes_acked += sent
+                        deque.push_back(mut dest.land_stamps, (sent, ts_now))
+                    }
                 }
             },
         )
-        if latency == 0 {
-            wake_ready(n, mut state, local.peer, mut s)
-        } else {
-            deque.push_back(
-                mut state.flight,
-                Flight(at: int.saturating_add(now, latency), pipe: id, count: sent),
-            )
+        if !local.black_holed {
+            if latency == 0 {
+                wake_ready(n, mut state, local.peer, mut s)
+            } else {
+                deque.push_back(
+                    mut state.flight,
+                    Flight(at: int.saturating_add(now, latency), pipe: id, count: sent),
+                )
+            }
         }
     }
     None
 }
 
 // Lands every send whose arrival time has come and wakes its reader's readiness.
-fn land(n: Network, mut state: State, now: u64, mut s: Served[NetOp]) {
+fn land(n: Network, mut state: State, clock: Clock, mut s: Served[NetOp]) {
+    let now = host.mono_ns(clock)
+    let wall_base = int.saturating_mul(host.wall_ms(clock), 1000000u64)
     loop {
         let due = match deque.front(state.flight) {
             Some(next) => next.at <= now,
@@ -586,11 +1073,19 @@ fn land(n: Network, mut state: State, now: u64, mut s: Served[NetOp]) {
             break
         }
         let arrived = option.unwrap(deque.pop_front(mut state.flight))
+        let land_elapsed = if arrived.at >= state.start_mono_ns {
+            arrived.at - state.start_mono_ns
+        } else {
+            0u64
+        }
+        let land_ts = int.saturating_add(wall_base, land_elapsed)
         let _ = map.update(
             mut state.pipes,
             arrived.pipe,
             scoped fn(mut p: Pipe) {
                 p.landed += arrived.count
+                p.info.bytes_acked += arrived.count
+                deque.push_back(mut p.land_stamps, (arrived.count, land_ts))
             },
         )
         if let Some(sender) = endpoint(state, arrived.pipe) {
@@ -746,6 +1241,11 @@ fn peer_handshake(
     mut s: Served[NetOp],
     take c: Call[NetOp],
 ) -> Option[Call[NetOp]] {
+    if let Some(local) = endpoint(state, id) {
+        if local.opts.stamps != None {
+            return reject(mut s, take c, Other(net.OPTION_UNSUPPORTED))
+        }
+    }
     if !n.tls_server {
         handshake(n, namelen, mut s, take c)
         return None
@@ -760,6 +1260,9 @@ fn peer_handshake(
     }
     let Some(local) = endpoint(state, id) else {
         return reject(mut s, take c, Tls(Closed))
+    }
+    if local.opts.stamps != None {
+        return reject(mut s, take c, Other(net.OPTION_UNSUPPORTED))
     }
     let Some(remote) = endpoint(state, local.peer) else {
         return reject(mut s, take c, Tls(Closed))
@@ -798,6 +1301,9 @@ fn server_hello(
     let Some(local) = endpoint(state, id) else {
         return reject(mut s, take c, Tls(Closed))
     }
+    if local.opts.stamps != None {
+        return reject(mut s, take c, Other(net.OPTION_UNSUPPORTED))
+    }
     let Some(remote) = endpoint(state, local.peer) else {
         return reject(mut s, take c, Tls(Closed))
     }
@@ -828,6 +1334,9 @@ fn server_accept(
     }
     let Some(local) = endpoint(state, id) else {
         return reject(mut s, take c, Tls(Closed))
+    }
+    if local.opts.stamps != None {
+        return reject(mut s, take c, Other(net.OPTION_UNSUPPORTED))
     }
     let Some((_, take client_alpn)) = map.remove(mut state.tls_hellos, id) else {
         return reject(mut s, take c, Tls(Closed))
@@ -894,6 +1403,124 @@ fn send_secret(
     None
 }
 
+fn tcp_set_option(
+    n: Network,
+    mut state: State,
+    id: u64,
+    update: TcpOptionUpdate,
+    mut s: Served[NetOp],
+    take c: Call[NetOp],
+) -> Option[Call[NetOp]] {
+    if !is_linux_profile(n) {
+        let unsupported = match update {
+            QuickAck => true,
+            UserTimeoutMs(ms) => ms > 0u32,
+            _ => false,
+        }
+        if unsupported {
+            return reject(mut s, take c, Other(net.OPTION_UNSUPPORTED))
+        }
+    }
+    let Some(local) = endpoint(state, id) else {
+        return reject(mut s, take c, Reset)
+    }
+    if local.reset {
+        return reject(mut s, take c, Reset)
+    }
+    let _ = map.update(
+        mut state.pipes,
+        id,
+        scoped fn(mut p: Pipe) {
+            match update {
+                Nodelay(v) => {
+                    p.info.opts.nodelay = v
+                },
+                QuickAck => {
+                    p.info.opts.quick_ack = true
+                },
+                Keepalive(k) => {
+                    p.info.opts.keepalive = k
+                },
+                UserTimeoutMs(ms) => {
+                    p.info.opts.user_timeout_ms = ms
+                },
+                NotsentLowat(b) => {
+                    p.info.opts.notsent_lowat = b
+                },
+            }
+        },
+    )
+    let _ = sim.control.answer(mut s, take c, Done)
+    None
+}
+
+fn tcp_quick_ack(
+    n: Network,
+    mut state: State,
+    id: u64,
+    mut s: Served[NetOp],
+    take c: Call[NetOp],
+) -> Option[Call[NetOp]] {
+    if !is_linux_profile(n) {
+        return reject(mut s, take c, Other(net.OPTION_UNSUPPORTED))
+    }
+    let Some(local) = endpoint(state, id) else {
+        return reject(mut s, take c, Reset)
+    }
+    if local.reset {
+        return reject(mut s, take c, Reset)
+    }
+    let _ = map.update(
+        mut state.pipes,
+        id,
+        scoped fn(mut p: Pipe) {
+            p.info.opts.quick_ack = true
+        },
+    )
+    let _ = sim.control.answer(mut s, take c, Done)
+    None
+}
+
+fn tcp_options_reply(
+    n: Network,
+    state: State,
+    id: u64,
+    mut s: Served[NetOp],
+    take call: Call[NetOp],
+) -> Option[Call[NetOp]] {
+    let mut c = take call
+    let found: Option[TcpOptionConfig] = match map.get(state.listeners, id) {
+        Some(l) => Some(l.opts),
+        None => match endpoint(state, id) {
+            Some(e) => Some(e.opts),
+            None => None,
+        },
+    }
+    let Some(opts) = found else {
+        return reject(mut s, take c, Reset)
+    }
+    let wire = encode_effective_options(n, opts)
+    let _ = provide.fill(mut s, mut c, wire)
+    let _ = sim.control.answer(mut s, take c, EffectiveOptions)
+    None
+}
+
+fn tcp_info_reply(
+    n: Network,
+    state: State,
+    id: u64,
+    mut s: Served[NetOp],
+    take call: Call[NetOp],
+) -> Option[Call[NetOp]] {
+    let mut c = take call
+    let Some(take wire) = encode_tcp_info(n, state, id) else {
+        return reject(mut s, take c, Reset)
+    }
+    let _ = provide.fill(mut s, mut c, wire)
+    let _ = sim.control.answer(mut s, take c, TransportInfo)
+    None
+}
+
 fn attempt(
     n: Network,
     mut state: State,
@@ -907,12 +1534,21 @@ fn attempt(
         Connect(
             addr: addr,
             public: public,
-        ) => connect(n, mut state, addr, public, mut port, take c),
+        ) => connect_with(n, mut state, addr, public, default_tcp_opts(), mut port, take c),
+        ConnectWith(
+            addr: addr,
+            public: public,
+            opts: opts,
+        ) => connect_with(n, mut state, addr, public, opts, mut port, take c),
         Listen(addr: addr, backlog: backlog) => {
-            listen(mut state, addr, backlog, mut port, take c)
+            listen_with(n, mut state, addr, backlog, default_tcp_opts(), mut port, take c)
             None
         },
-        Accept(listener: id) => accept(mut state, id, mut port, take c),
+        ListenWith(addr: addr, backlog: backlog, opts: opts) => {
+            listen_with(n, mut state, addr, backlog, opts, mut port, take c)
+            None
+        },
+        Accept(listener: id) => accept(n, mut state, id, mut port, take c),
         LocalAddr(id: id) => {
             let found = match map.get(state.listeners, id) {
                 Some(l) => Some(l.addr),
@@ -944,22 +1580,40 @@ fn attempt(
             room: room,
             ..,
         ) => receive(n, mut state, mut plan, id, room, mut port, take c),
+        RecvStamped(
+            socket: id,
+            room: room,
+            ..,
+        ) => receive_mode(n, mut state, mut plan, id, room, true, mut port, take c),
         Ready(socket: id) => ready(n, mut state, id, mut port, take c),
         Send(
             socket: id,
             prefix: prefix,
             tail: tail,
-        ) => transmit(
+        ) => transmit_mode(
             n,
             mut state,
             mut plan,
-            host.mono_ns(clock),
+            clock,
             id,
             prefix,
             tail,
+            false,
             mut port,
             take c,
         ),
+        SendStamped(
+            socket: id,
+            prefix: prefix,
+            tail: tail,
+        ) => transmit_mode(n, mut state, mut plan, clock, id, prefix, tail, true, mut port, take c),
+        TcpSetOption(
+            socket: id,
+            update: update,
+        ) => tcp_set_option(n, mut state, id, update, mut port, take c),
+        TcpQuickAck(socket: id) => tcp_quick_ack(n, mut state, id, mut port, take c),
+        TcpOptions(socket: id, ..) => tcp_options_reply(n, state, id, mut port, take c),
+        TcpInfo(socket: id, ..) => tcp_info_reply(n, state, id, mut port, take c),
         Resolve(name: len, room: room) => {
             resolve(n, mut state.resolves, true, len, room, mut port, take c);
             None
@@ -988,8 +1642,10 @@ fn attempt(
 fn waiter(op: NetOp) -> Option[(u64, u64)] noalloc {
     match op {
         Recv(socket: id, ..) => Some((id, 0)),
+        RecvStamped(socket: id, ..) => Some((id, 0)),
         Ready(socket: id) => Some((id, 0)),
         Send(socket: id, ..) => Some((id, 1)),
+        SendStamped(socket: id, ..) => Some((id, 1)),
         SendSecret(socket: id, ..) => Some((id, 1)),
         Accept(listener: id) => Some((id, 2)),
         Handshake(socket: id, ..) => Some((id, 3)),
@@ -1029,10 +1685,11 @@ fn dispatch_directly(n: Network, pending: Deque[Call[NetOp]], incoming: NetOp) -
     }
     if count == 1 && !interrupted(n) {
         match incoming {
-            Ready(..) | Recv(..) => {
+            Ready(..) | Recv(..) | RecvStamped(..) => {
                 if let Some(c) = deque.front(pending) {
-                    if let Send(..) = provide.net_op(c) {
-                        return true
+                    match provide.net_op(c) {
+                        Send(..) | SendStamped(..) => return true,
+                        _ => (),
                     }
                 }
             },
@@ -1061,6 +1718,8 @@ pub fn serve(
         next_id: 1,
         ephemeral: ephemeral,
         secret_sends: 0,
+        start_mono_ns: host.mono_ns(clock),
+        tcp_reserved_bytes: 0,
         resolves: map.new(),
         listeners: map.new(),
         pipes: map.new(),
@@ -1080,7 +1739,7 @@ pub fn serve(
             break
         }
         if deque.len(state.flight) != 0 {
-            land(net, mut state, host.mono_ns(clock), mut port)
+            land(net, mut state, clock, mut port)
         }
         let op = provide.net_op(incoming)
         if let ConnectUnix(root, path) = op {

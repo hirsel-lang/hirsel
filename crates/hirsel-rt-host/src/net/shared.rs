@@ -29,6 +29,8 @@ pub use read::{
     hirsel_core_host_shared_credit, hirsel_core_host_shared_remove, hirsel_core_host_shared_take,
 };
 mod served;
+#[cfg(feature = "sim-world")]
+mod sim_world;
 mod stamps;
 pub use local::{
     hirsel_core_host_shared_forget, hirsel_core_host_shared_reserve, hirsel_core_host_shared_watch,
@@ -109,6 +111,8 @@ struct Set {
     writers: BTreeMap<u64, Writer>,
     served: served::Served,
     local: local::Local,
+    #[cfg(feature = "sim-world")]
+    sim: sim_world::SimShared,
 }
 
 impl Set {
@@ -116,11 +120,16 @@ impl Set {
     /// # Safety
     /// The run pins the set's files.
     unsafe fn takes_something(&self) -> bool {
+        #[cfg(feature = "sim-world")]
+        let sim_pending = self.sim.pending();
+        #[cfg(not(feature = "sim-world"))]
+        let sim_pending = false;
         // SAFETY: by the contract.
         self.armed
             && (unsafe { (*self.files).sockets.shared_pending(self.reactor) }
                 || self.served.pending()
-                || self.local.pending())
+                || self.local.pending()
+                || sim_pending)
     }
 }
 
@@ -355,6 +364,8 @@ pub unsafe extern "C" fn hirsel_core_host_shared_receive(
             writers: BTreeMap::new(),
             served: served::Served::new(),
             local: Default::default(),
+            #[cfg(feature = "sim-world")]
+            sim: sim_world::SimShared::default(),
         };
         sets.live.insert(ordinal, Box::new(set));
         Outcome {
@@ -388,7 +399,7 @@ pub unsafe extern "C" fn hirsel_core_host_shared_add_writer(
                     blocked: false,
                     flushing: false,
                     tx_stamped: false,
-                    served: Some(Set::lend_served(provider)),
+                    served: Some(Set::lend_served(provider, half)),
                 },
             );
             return Outcome::default();
@@ -396,6 +407,31 @@ pub unsafe extern "C" fn hirsel_core_host_shared_add_writer(
         if !stream_half(context, files, half, 2) || set.writers.contains_key(&name) {
             hirsel_core_socket_drop(context, half);
             return crate::os_net::error(libc::EINVAL);
+        }
+        #[cfg(feature = "sim-world")]
+        if let Some(&sim_id) = (*files).sim_sockets.get(&(half & !3)) {
+            return match set.sim.add_writer(sim_id, name) {
+                Ok(tx_stamped) => {
+                    set.writers.insert(
+                        name,
+                        Writer {
+                            carrier: half,
+                            blocked: false,
+                            flushing: false,
+                            tx_stamped,
+                            served: None,
+                        },
+                    );
+                    Outcome::default()
+                }
+                Err(error) => {
+                    hirsel_core_socket_drop(context, half);
+                    Outcome {
+                        error,
+                        ..Outcome::default()
+                    }
+                }
+            };
         }
         let mut tx_stamped = false;
         if let Some(source) = source(files, half) {
@@ -449,7 +485,15 @@ pub unsafe extern "C" fn hirsel_core_host_shared_remove_writer(
         };
         match writer.served.take() {
             Some(sender) => set.remove_served_writer(name, writer.carrier, sender),
-            None => release_writer(set.files, writer.carrier),
+            None => {
+                #[cfg(feature = "sim-world")]
+                if let Some(&sim_id) = (*set.files).sim_sockets.get(&(writer.carrier & !3)) {
+                    set.sim.remove_writer(sim_id, name);
+                    hirsel_rt_kernel::sim_hooks::net_release(sim_id, (writer.carrier & 3) as u8);
+                    return Outcome::default();
+                }
+                release_writer(set.files, writer.carrier);
+            }
         }
         Outcome::default()
     }
@@ -463,6 +507,24 @@ unsafe fn send_live(set: &mut Set, name: u64, whole: bool, prefix: &[u8], tail: 
         let Some(writer) = set.writers.get_mut(&name) else {
             return Answer::Failed(crate::os_net::error(libc::ENOENT));
         };
+        #[cfg(feature = "sim-world")]
+        if let Some(&sim_id) = (*files).sim_sockets.get(&(writer.carrier & !3)) {
+            if whole {
+                return Answer::Failed(crate::os_net::error(libc::EINVAL));
+            }
+            return match set.sim.send(sim_id, name, prefix, tail, false) {
+                hirsel_rt_kernel::sim_hooks::SimSharedSent::Committed { len, .. } => {
+                    Answer::Committed(len as u64)
+                }
+                hirsel_rt_kernel::sim_hooks::SimSharedSent::Blocked => Answer::Blocked,
+                hirsel_rt_kernel::sim_hooks::SimSharedSent::Failed(error) => {
+                    Answer::Failed(Outcome {
+                        error,
+                        ..Outcome::default()
+                    })
+                }
+            };
+        }
         let Some(source) = source(files, writer.carrier) else {
             return Answer::Failed(RESET);
         };
@@ -703,6 +765,16 @@ pub unsafe extern "C" fn hirsel_core_host_shared_writable(
                 ..Outcome::default()
             };
         }
+        #[cfg(feature = "sim-world")]
+        if let Some(name) = set.sim.writable() {
+            if let Some(writer) = set.writers.get_mut(&name) {
+                writer.blocked = false;
+            }
+            return Outcome {
+                value: name,
+                ..Outcome::default()
+            };
+        }
         #[cfg(feature = "record")]
         let replayed = group.filter(|group| group.replaying()).map(|group| {
             let due =
@@ -819,15 +891,39 @@ pub(crate) unsafe fn drop_shared(key: u64) {
         for (name, mut member) in std::mem::take(&mut set.members) {
             match member.served.take() {
                 Some(reader) => set.remove_served_reader(name, member.carrier, reader),
-                None => release(set.files, member.carrier),
+                None => {
+                    #[cfg(feature = "sim-world")]
+                    if let Some(&sim_id) = (*set.files).sim_sockets.get(&(member.carrier & !3)) {
+                        set.sim.remove_member(sim_id, name);
+                        hirsel_rt_kernel::sim_hooks::net_release(
+                            sim_id,
+                            (member.carrier & 3) as u8,
+                        );
+                        continue;
+                    }
+                    release(set.files, member.carrier);
+                }
             }
         }
         for (name, mut writer) in std::mem::take(&mut set.writers) {
             match writer.served.take() {
                 Some(sender) => set.remove_served_writer(name, writer.carrier, sender),
-                None => release_writer(set.files, writer.carrier),
+                None => {
+                    #[cfg(feature = "sim-world")]
+                    if let Some(&sim_id) = (*set.files).sim_sockets.get(&(writer.carrier & !3)) {
+                        set.sim.remove_writer(sim_id, name);
+                        hirsel_rt_kernel::sim_hooks::net_release(
+                            sim_id,
+                            (writer.carrier & 3) as u8,
+                        );
+                        continue;
+                    }
+                    release_writer(set.files, writer.carrier);
+                }
             }
         }
+        #[cfg(feature = "sim-world")]
+        set.sim.close();
         set.local.clear();
         (*set.files).sockets.shared_close(set.reactor);
         hirsel_rt_kernel::channel::hirsel_core_sender_drop(set.channel);

@@ -29,9 +29,18 @@ pub unsafe extern "C" fn hirsel_core_host_shared_take_stamped(
             return crate::os_net::error(libc::ENOBUFS);
         }
         let out = std::slice::from_raw_parts_mut(buffer.data.add(buffer.len), room);
-        let (taken, stamp) = match set.take_served(out) {
-            Some(taken) => (taken, None),
-            None => read::take_live_stamped(set, out),
+        let (taken, stamp) = match set.take_served_stamped(out) {
+            Some(pair) => pair,
+            None => {
+                #[cfg(feature = "sim-world")]
+                let sim = set.sim.take(out, true);
+                #[cfg(not(feature = "sim-world"))]
+                let sim = None;
+                match sim {
+                    Some(pair) => pair,
+                    None => read::take_live_stamped(set, out),
+                }
+            }
         };
         let finish = |set: &mut Set, key: u64, errno: u32| {
             if let Some(member) = set.members.get_mut(&key) {
@@ -83,20 +92,56 @@ pub unsafe extern "C" fn hirsel_core_host_shared_send_stamped(
             return other_code(RECORDING_UNSUPPORTED);
         }
         let set = set_of(shared);
+        let (prefix, tail) = (crate::tls::bytes(&*prefix), crate::tls::bytes(&*tail));
         let Some(writer) = set.writers.get_mut(&name) else {
             return crate::os_net::error(libc::ENOENT);
         };
         if writer.served.is_some() {
-            return other_code(OPTION_UNSUPPORTED);
+            return match set.send_served_stamped(name, prefix, tail) {
+                Answer::Committed(n) => Outcome {
+                    value: n,
+                    ..Outcome::default()
+                },
+                Answer::Blocked => {
+                    if let Some(writer) = set.writers.get_mut(&name) {
+                        writer.blocked = true;
+                    }
+                    crate::os_net::signal(6)
+                }
+                Answer::Failed(outcome) => outcome,
+            };
         }
         let files = set.files;
-        let Some(source) = source(files, writer.carrier) else {
+        let carrier = writer.carrier;
+        #[cfg(feature = "sim-world")]
+        if let Some(&sim_id) = (*files).sim_sockets.get(&(carrier & !3)) {
+            if (*files).tls_sessions.contains_key(&(carrier & !3)) {
+                return other_code(OPTION_UNSUPPORTED);
+            }
+            return match set.sim.send(sim_id, name, prefix, tail, true) {
+                hirsel_rt_kernel::sim_hooks::SimSharedSent::Committed { len, seq } => Outcome {
+                    value: len as u64,
+                    written: u64::from(seq),
+                    ..Outcome::default()
+                },
+                hirsel_rt_kernel::sim_hooks::SimSharedSent::Blocked => {
+                    if let Some(writer) = set.writers.get_mut(&name) {
+                        writer.blocked = true;
+                    }
+                    crate::os_net::signal(6)
+                }
+                hirsel_rt_kernel::sim_hooks::SimSharedSent::Failed(error) => Outcome {
+                    error,
+                    ..Outcome::default()
+                },
+            };
+        }
+        let Some(source) = source(files, carrier) else {
             return RESET;
         };
         if (*files).tls_sessions.contains_key(&(source & !3)) {
             return other_code(OPTION_UNSUPPORTED);
         }
-        let (prefix, tail) = (crate::tls::bytes(&*prefix), crate::tls::bytes(&*tail));
         match (*files).sockets.shared_send_stamped(source, prefix, tail) {
             SharedSentStamped::Committed { len, seq } => Outcome {
                 value: len as u64,
@@ -130,6 +175,15 @@ pub unsafe extern "C" fn hirsel_core_host_shared_tx_stamp(
             return other_code(RECORDING_UNSUPPORTED);
         }
         let set = set_of(shared);
+        if let Some(stamp) = set.tx_stamp_served() {
+            out.write(TxStampAbi::encode(stamp));
+            return Outcome::default();
+        }
+        #[cfg(feature = "sim-world")]
+        if let Some(stamp) = set.sim.tx_stamp() {
+            out.write(TxStampAbi::encode(stamp));
+            return Outcome::default();
+        }
         match (*set.files).sockets.shared_tx_stamp(set.reactor) {
             Some(stamp) => {
                 out.write(TxStampAbi::encode(stamp));
@@ -155,7 +209,12 @@ pub unsafe extern "C" fn hirsel_core_host_shared_tx_stamps_dropped(
     unsafe {
         hirsel_rt_kernel::process::deny_describe_capability(context);
         let set = set_of(shared);
-        let dropped = (*set.files).sockets.shared_tx_stamps_dropped(set.reactor);
+        let mut dropped = (*set.files).sockets.shared_tx_stamps_dropped(set.reactor);
+        dropped = dropped.saturating_add(set.tx_stamps_dropped_served());
+        #[cfg(feature = "sim-world")]
+        {
+            dropped = dropped.saturating_add(set.sim.tx_stamps_dropped());
+        }
         Outcome {
             value: dropped,
             ..Outcome::default()

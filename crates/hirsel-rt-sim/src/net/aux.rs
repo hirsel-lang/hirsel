@@ -126,8 +126,9 @@ impl WorldSimNet {
         // First inspect peer state for streams before borrowing `id` mutably.
         let (is_stream, stream_ready) = match self.sockets.get(&id) {
             Some(SimTcpEndpoint::Stream(s)) => {
+                let pipe_cap = self.pipe_capacity(id, s.peer);
                 let mut r = Ready::EMPTY;
-                if (s.outgoing.len() as u64) < self.config.queue_bytes && !s.write_closed {
+                if s.is_writable(pipe_cap) {
                     r = r.union(Ready::WRITABLE);
                 }
                 if let Some(SimTcpEndpoint::Stream(p)) = self.sockets.get(&s.peer) {
@@ -235,9 +236,24 @@ impl WorldSimNet {
 
     /// Release a whole socket/listener (`part == 0`), read half (`1`), or write half (`2`).
     pub fn release(&mut self, id: SimSocketId, part: u8) -> Vec<SimNetWake> {
+        self.release_with_allowances(id, part, None).0
+    }
+
+    /// Release a socket/listener, refunding its `TcpKernelCharge` once to `allowances` and
+    /// returning any stall deadlines to cancel on `WorldSimClock`.
+    pub fn release_with_allowances(
+        &mut self,
+        id: SimSocketId,
+        part: u8,
+        mut allowances: Option<&mut SimAllowances>,
+    ) -> (Vec<SimNetWake>, Vec<SimDeadlineCancel>) {
         let mut wakes = Vec::new();
+        let mut cancels = Vec::new();
         if let Some(SimTcpEndpoint::Listener(_)) = self.sockets.get(&id) {
             if let Some(SimTcpEndpoint::Listener(l)) = self.sockets.remove(&id) {
+                if let Some(a) = allowances.as_deref_mut() {
+                    a.release_tcp(l.kernel_charge);
+                }
                 for waiter in l.accept_waiters {
                     wakes.push(SimNetWake {
                         unit: waiter.unit,
@@ -248,6 +264,9 @@ impl WorldSimNet {
                 }
                 for queued_id in l.queued {
                     if let Some(SimTcpEndpoint::Stream(queued)) = self.sockets.remove(&queued_id) {
+                        if let Some(a) = allowances.as_deref_mut() {
+                            a.release_tcp(queued.kernel_charge);
+                        }
                         let peer_id = queued.peer;
                         if let Some(SimTcpEndpoint::Stream(peer)) = self.sockets.get_mut(&peer_id) {
                             peer.reset = true;
@@ -256,11 +275,11 @@ impl WorldSimNet {
                     }
                 }
             }
-            return wakes;
+            return (wakes, cancels);
         }
 
         let Some(SimTcpEndpoint::Stream(local)) = self.sockets.get_mut(&id) else {
-            return wakes;
+            return (wakes, cancels);
         };
         let peer_id = local.peer;
         let local_ip = local.local_addr.ip();
@@ -285,9 +304,28 @@ impl WorldSimNet {
         let local_done = local.read_closed && local.write_closed;
         let wrote_fin = local.write_closed;
         let read_shut = local.read_closed;
+        let refund = if local_done {
+            std::mem::take(&mut local.kernel_charge)
+        } else {
+            0
+        };
+        if local_done {
+            if let Some(a) = allowances {
+                a.release_tcp(refund);
+            }
+            cancels.extend(self.cancel_socket_deadlines(id));
+        }
 
         if read_shut {
             wakes.extend(self.wake_stream_writers(peer_id));
+            if let Some(u) = self.notify_shared_writable(peer_id) {
+                wakes.push(SimNetWake {
+                    unit: Some(u),
+                    token: 0,
+                    shared_tag: None,
+                    edge: Ready::EMPTY,
+                });
+            }
         }
         if wrote_fin {
             wakes.extend(self.notify_peer_readable(peer_id, local_ip));
@@ -303,7 +341,7 @@ impl WorldSimNet {
                 self.sockets.remove(&peer_id);
             }
         }
-        wakes
+        (wakes, cancels)
     }
 
     /// Stage a peer-to-peer mock TLS client hello (`std.sim.net.accept_tls` / `handshake_as`).
@@ -313,6 +351,11 @@ impl WorldSimNet {
         server_name: &str,
         alpn: Vec<u8>,
     ) -> Result<Option<Result<SimTlsHandshake, SimTlsFailure>>, IoError> {
+        if let Some(SimTcpEndpoint::Stream(s)) = self.sockets.get(&client_id)
+            && s.options.stamps.is_some()
+        {
+            return Err(NET_ERR_OPTION_UNSUPPORTED);
+        }
         let lower = server_name.to_ascii_lowercase();
         if let Some(scripted) = self.tls_outcomes.get(&lower).cloned() {
             return Ok(Some(scripted));
@@ -349,6 +392,11 @@ impl WorldSimNet {
         server_id: SimSocketId,
         chosen_alpn: Vec<u8>,
     ) -> Result<SimTlsHandshake, IoError> {
+        if let Some(SimTcpEndpoint::Stream(s)) = self.sockets.get(&server_id)
+            && s.options.stamps.is_some()
+        {
+            return Err(NET_ERR_OPTION_UNSUPPORTED);
+        }
         let (peer_id, hello) = match self.sockets.get_mut(&server_id) {
             Some(SimTcpEndpoint::Stream(s)) => {
                 let Some(hello) = s.tls_hello.take() else {
@@ -478,6 +526,14 @@ impl WorldSimNet {
                 }
             }
         }
+        if let Some(u) = self.notify_shared_readable(peer_id) {
+            wakes.push(SimNetWake {
+                unit: Some(u),
+                token: 0,
+                shared_tag: None,
+                edge: Ready::EMPTY,
+            });
+        }
         wakes
     }
 
@@ -501,6 +557,14 @@ impl WorldSimNet {
                 SimNetOwner::Detached => {}
             }
         }
+        if let Some(u) = self.notify_shared_writable(id) {
+            wakes.push(SimNetWake {
+                unit: Some(u),
+                token: 0,
+                shared_tag: None,
+                edge: Ready::EMPTY,
+            });
+        }
         wakes
     }
 
@@ -508,12 +572,15 @@ impl WorldSimNet {
         let mut wakes = Vec::new();
         let ids: Vec<SimSocketId> = self.sockets.keys().copied().collect();
         for id in ids {
+            let mut wake_r = false;
+            let mut wake_w = false;
             if let Some(SimTcpEndpoint::Stream(s)) = self.sockets.get_mut(&id) {
                 let owner_unit = match s.owner {
                     SimNetOwner::Unit(u) => Some(u),
                     _ => None,
                 };
                 if s.local_addr.ip() == from && s.peer_addr.ip() == to {
+                    wake_w = true;
                     for w in s.send_waiters.drain(..) {
                         wakes.push(SimNetWake {
                             unit: w.unit.or(owner_unit),
@@ -524,6 +591,7 @@ impl WorldSimNet {
                     }
                 }
                 if s.peer_addr.ip() == from && s.local_addr.ip() == to {
+                    wake_r = true;
                     for w in s.ready_waiters.drain(..) {
                         wakes.push(SimNetWake {
                             unit: w.unit.or(owner_unit),
@@ -541,6 +609,22 @@ impl WorldSimNet {
                         });
                     }
                 }
+            }
+            if wake_r && let Some(u) = self.notify_shared_readable(id) {
+                wakes.push(SimNetWake {
+                    unit: Some(u),
+                    token: 0,
+                    shared_tag: None,
+                    edge: Ready::EMPTY,
+                });
+            }
+            if wake_w && let Some(u) = self.notify_shared_writable(id) {
+                wakes.push(SimNetWake {
+                    unit: Some(u),
+                    token: 0,
+                    shared_tag: None,
+                    edge: Ready::EMPTY,
+                });
             }
         }
         wakes

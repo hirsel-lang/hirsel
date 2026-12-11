@@ -2,11 +2,49 @@
 //!
 //! Compiled strictly under `#[cfg(feature = "sim-world")]`.
 
-use super::{SimObjectId, active::current_hooks};
+use super::{SimClockId, SimObjectId, active::current_hooks};
 use crate::{
     provider::{IoError, Outcome, Request, Step},
+    readiness::Readies,
     units::Ready,
 };
+use hirsel_core_net::tcp_options::{
+    RxStamp, TcpEffectiveOptions, TcpInfo, TcpOptionUpdate, TcpOptions, TxStamp,
+};
+
+/// P3 metadata carried across Units for a `WorldSimNet` socket/listener (`CrossedSocket::SimWorld`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SimSocketMeta {
+    pub options: TcpOptions,
+    pub kernel_charge: u64,
+    pub tx_byte_cursor: u32,
+    pub stamp_clock: Option<SimClockId>,
+}
+
+/// Outcome of a `SharedReceive` take on a `WorldSimNet` member.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SimSharedTaken {
+    Bytes {
+        key: u64,
+        len: usize,
+        stamp: Option<RxStamp>,
+    },
+    Ended {
+        key: u64,
+    },
+    Failed {
+        key: u64,
+        error: IoError,
+    },
+}
+
+/// Outcome of a `SharedReceive` send (plain or stamped) on a `WorldSimNet` lent writer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SimSharedSent {
+    Committed { len: usize, seq: u32 },
+    Blocked,
+    Failed(IoError),
+}
 
 /// Plain-data network address crossing the `sim_hooks` vtable boundary (Slice S3).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -99,6 +137,186 @@ pub fn net_connect(addr: SimNetAddr, public: bool) -> Result<(SimObjectId, SimNe
         Some(hooks) => (hooks.net_connect)(addr, public),
         None => Err(IoError { tag: 5, code: 0 }),
     }
+}
+
+#[inline(always)]
+pub fn net_listen_with(
+    addr: SimNetAddr,
+    backlog: u16,
+    opts: TcpOptions,
+    stamp_clock: Option<SimClockId>,
+) -> Result<(SimObjectId, SimNetAddr), IoError> {
+    match current_hooks() {
+        Some(hooks) => (hooks.net_listen_with)(addr, backlog, opts, stamp_clock),
+        None => Err(IoError { tag: 5, code: 0 }),
+    }
+}
+
+#[inline(always)]
+pub fn net_connect_with(
+    addr: SimNetAddr,
+    public: bool,
+    opts: TcpOptions,
+    stamp_clock: Option<SimClockId>,
+) -> Result<(SimObjectId, SimNetAddr), IoError> {
+    match current_hooks() {
+        Some(hooks) => (hooks.net_connect_with)(addr, public, opts, stamp_clock),
+        None => Err(IoError { tag: 5, code: 0 }),
+    }
+}
+
+#[inline(always)]
+pub fn net_tcp_set_option(id: SimObjectId, update: TcpOptionUpdate) -> Result<(), IoError> {
+    match current_hooks() {
+        Some(hooks) => (hooks.net_tcp_set_option)(id, update),
+        None => Err(IoError { tag: 5, code: 0 }),
+    }
+}
+
+#[inline(always)]
+pub fn net_tcp_quick_ack(id: SimObjectId) -> Result<(), IoError> {
+    match current_hooks() {
+        Some(hooks) => (hooks.net_tcp_quick_ack)(id),
+        None => Err(IoError { tag: 5, code: 0 }),
+    }
+}
+
+#[inline(always)]
+pub fn net_tcp_options(id: SimObjectId) -> Result<TcpEffectiveOptions, IoError> {
+    match current_hooks() {
+        Some(hooks) => (hooks.net_tcp_options)(id),
+        None => Err(IoError { tag: 5, code: 0 }),
+    }
+}
+
+#[inline(always)]
+pub fn net_tcp_info(id: SimObjectId) -> Result<TcpInfo, IoError> {
+    match current_hooks() {
+        Some(hooks) => (hooks.net_tcp_info)(id),
+        None => Err(IoError { tag: 5, code: 0 }),
+    }
+}
+
+#[inline(always)]
+pub fn net_recv_stamped(
+    id: SimObjectId,
+    buf: &mut [u8],
+    token: u64,
+) -> Result<Option<(usize, Option<RxStamp>)>, IoError> {
+    match current_hooks() {
+        Some(hooks) => (hooks.net_recv_stamped)(id, buf, token),
+        None => Err(IoError { tag: 5, code: 0 }),
+    }
+}
+
+#[inline(always)]
+pub fn net_socket_meta(id: SimObjectId) -> Option<SimSocketMeta> {
+    current_hooks().and_then(|hooks| (hooks.net_socket_meta)(id))
+}
+
+#[inline(always)]
+pub fn net_shared_open(readies: &Readies) -> SimObjectId {
+    match current_hooks() {
+        Some(hooks) => (hooks.net_shared_open)(readies),
+        None => SimObjectId(0),
+    }
+}
+
+#[inline(always)]
+pub fn net_shared_close(set_id: SimObjectId) {
+    if let Some(hooks) = current_hooks() {
+        (hooks.net_shared_close)(set_id);
+    }
+}
+
+#[inline(always)]
+pub fn net_shared_pending(set_id: SimObjectId) -> bool {
+    current_hooks().is_some_and(|hooks| (hooks.net_shared_pending)(set_id))
+}
+
+#[inline(always)]
+pub fn net_shared_add_member(
+    set_id: SimObjectId,
+    sock_id: SimObjectId,
+    key: u64,
+    credit: Option<u64>,
+) -> Result<(), IoError> {
+    match current_hooks() {
+        Some(hooks) => (hooks.net_shared_add_member)(set_id, sock_id, key, credit),
+        None => Err(IoError { tag: 5, code: 0 }),
+    }
+}
+
+#[inline(always)]
+pub fn net_shared_credit(set_id: SimObjectId, key: u64, credit: u64) {
+    if let Some(hooks) = current_hooks() {
+        (hooks.net_shared_credit)(set_id, key, credit);
+    }
+}
+
+#[inline(always)]
+pub fn net_shared_remove_member(set_id: SimObjectId, sock_id: SimObjectId, key: u64) {
+    if let Some(hooks) = current_hooks() {
+        (hooks.net_shared_remove_member)(set_id, sock_id, key);
+    }
+}
+
+#[inline(always)]
+pub fn net_shared_take(
+    set_id: SimObjectId,
+    out: &mut [u8],
+    stamped: bool,
+) -> Option<SimSharedTaken> {
+    current_hooks().and_then(|hooks| (hooks.net_shared_take)(set_id, out, stamped))
+}
+
+#[inline(always)]
+pub fn net_shared_add_writer(
+    set_id: SimObjectId,
+    sock_id: SimObjectId,
+    key: u64,
+) -> Result<bool, IoError> {
+    match current_hooks() {
+        Some(hooks) => (hooks.net_shared_add_writer)(set_id, sock_id, key),
+        None => Err(IoError { tag: 5, code: 0 }),
+    }
+}
+
+#[inline(always)]
+pub fn net_shared_remove_writer(set_id: SimObjectId, sock_id: SimObjectId, key: u64) {
+    if let Some(hooks) = current_hooks() {
+        (hooks.net_shared_remove_writer)(set_id, sock_id, key);
+    }
+}
+
+#[inline(always)]
+pub fn net_shared_send(
+    set_id: SimObjectId,
+    sock_id: SimObjectId,
+    key: u64,
+    prefix: &[u8],
+    tail: &[u8],
+    stamped: bool,
+) -> SimSharedSent {
+    match current_hooks() {
+        Some(hooks) => (hooks.net_shared_send)(set_id, sock_id, key, prefix, tail, stamped),
+        None => SimSharedSent::Failed(IoError { tag: 5, code: 0 }),
+    }
+}
+
+#[inline(always)]
+pub fn net_shared_writable(set_id: SimObjectId) -> Option<u64> {
+    current_hooks().and_then(|hooks| (hooks.net_shared_writable)(set_id))
+}
+
+#[inline(always)]
+pub fn net_shared_tx_stamp(set_id: SimObjectId) -> Option<TxStamp> {
+    current_hooks().and_then(|hooks| (hooks.net_shared_tx_stamp)(set_id))
+}
+
+#[inline(always)]
+pub fn net_shared_tx_stamps_dropped(set_id: SimObjectId) -> u64 {
+    current_hooks().map_or(0, |hooks| (hooks.net_shared_tx_stamps_dropped)(set_id))
 }
 
 #[inline(always)]

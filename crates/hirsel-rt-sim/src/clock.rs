@@ -131,6 +131,16 @@ impl WorldSimClock {
         self.clocks.get(&id).map(|c| c.wall_ms)
     }
 
+    /// Read a software timestamp in nanoseconds for `id` at world time `t_world`,
+    /// reflecting `id`'s exact drift, pauses, steps, and wall clock base.
+    pub fn read_stamp_ns(&self, id: SimClockId, t_world: u64) -> u64 {
+        let Some(c) = self.clocks.get(&id) else {
+            return t_world;
+        };
+        let elapsed = c.mono_at(t_world).saturating_sub(c.start_mono_ns);
+        c.wall_ms.saturating_mul(1_000_000).saturating_add(elapsed)
+    }
+
     pub fn add_pause(&mut self, id: SimClockId, start_ns: u64, end_ns: u64) -> bool {
         let now = self.now_world_ns;
         let Some(clock) = self.clocks.get_mut(&id) else {
@@ -410,6 +420,11 @@ impl WorldSimClock {
     pub fn schedule_world_event(&mut self, event: ScheduledWorldEvent) {
         self.world_events
             .insert((event.at_world_ns, event.key), event);
+    }
+
+    /// Cancel a previously scheduled world-provider event if it has not yet fired.
+    pub fn cancel_world_event(&mut self, at_world_ns: u64, key: WorldEventKey) -> bool {
+        self.world_events.remove(&(at_world_ns, key)).is_some()
     }
 
     pub fn push_immediate_wake(&mut self, wake: ImmediateWake) {

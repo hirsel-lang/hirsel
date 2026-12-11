@@ -8,10 +8,15 @@
 //! A port's server answers a replay as it answered the recording, so none of
 //! this passes the replay point: only the note's publication does.
 use super::*;
+use hirsel_core_net::tcp_options::{
+    RxStamp, RxStampAbi, TcpOptionsAbi, TimestampDomain, TxStage, TxStamp,
+};
 use hirsel_rt_kernel::readiness::Readies;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+
+const SERVED_TX_STAMP_QUEUE_CAP: usize = 256;
 
 /// The most bytes one pending `Send` or `Recv` holds.
 const ROOM: usize = 64 * 1024;
@@ -46,12 +51,14 @@ pub(super) fn token() -> u64 {
 /// One detached call and everything its request borrows, at one address
 /// from issue until its answer is collected.
 pub(super) struct Call {
-    network: NetworkRequest,
+    option_req: TcpOptionRequest,
+    rx_stamp: RxStampAbi,
     request: Request,
     tail: Buffer,
     bytes: Vec<u8>,
     provider: Provider,
     token: u64,
+    stamped_send: bool,
 }
 
 impl Call {
@@ -85,6 +92,7 @@ enum Read {
 
 pub(super) struct Reader {
     provider: Provider,
+    rx_stamped: bool,
     state: Read,
 }
 
@@ -96,6 +104,8 @@ impl Reader {
 
 pub(super) struct Sender {
     provider: Provider,
+    tx_stamped: bool,
+    tx_hw: bool,
     pending: Option<Box<Call>>,
     failed: Option<Outcome>,
 }
@@ -115,6 +125,9 @@ pub(super) struct Served {
     readable: VecDeque<u64>,
     /// Owed wakes: a writer's name and the bytes its send committed.
     woken: VecDeque<(u64, u64)>,
+    /// Completed TX timestamps for served writers opened with TX stamping.
+    tx_stamps: VecDeque<TxStamp>,
+    tx_stamps_dropped: u64,
 }
 
 impl Served {
@@ -132,6 +145,8 @@ impl Served {
             calls: BTreeMap::new(),
             readable: VecDeque::new(),
             woken: VecDeque::new(),
+            tx_stamps: VecDeque::new(),
+            tx_stamps_dropped: 0,
         }
     }
 
@@ -139,9 +154,9 @@ impl Served {
         self.done.clone()
     }
 
-    /// Whether a take or a wake would find something.
+    /// Whether a take, a wake, or a TX stamp would find something.
     pub(super) fn pending(&self) -> bool {
-        !self.readable.is_empty() || !self.woken.is_empty()
+        !self.readable.is_empty() || !self.woken.is_empty() || !self.tx_stamps.is_empty()
     }
 
     /// Queue `op` on `key`'s port for the member `owner`. `bytes` are a
@@ -156,35 +171,50 @@ impl Served {
         owner: (bool, u64),
     ) -> Result<Box<Call>, Outcome> {
         let token = token();
+        let is_send = matches!(op, SEND_PAIR | SHARED_SEND_STAMPED);
         let buffer = Buffer {
             data: bytes.as_mut_ptr(),
-            len: if op == SEND_PAIR { bytes.len() } else { 0 },
+            len: if is_send { bytes.len() } else { 0 },
             capacity: bytes.len(),
         };
         // SAFETY: the run pins its files.
         let mut call = unsafe {
             Box::new(Call {
-                network: NetworkRequest {
-                    send_tail: ptr::null(),
-                    address: Address::default(),
-                    sockets: &raw mut (*files).sockets,
-                    until: None,
-                    backlog: 0,
-                    connecting: None,
-                    denial: None,
-                    public: false,
-                    direction: (key & 3) as u8,
-                    os: &crate::os_net::OPERATIONS,
-                    tls: &raw mut (*files).tls_sessions,
-                    tls_send_pending: false,
-                    max_receive: bytes.len() as u64,
+                option_req: TcpOptionRequest {
+                    network: NetworkRequest {
+                        send_tail: ptr::null(),
+                        address: Address::default(),
+                        sockets: &raw mut (*files).sockets,
+                        until: None,
+                        backlog: 0,
+                        connecting: None,
+                        denial: None,
+                        public: false,
+                        direction: (key & 3) as u8,
+                        os: &crate::os_net::OPERATIONS,
+                        tls: &raw mut (*files).tls_sessions,
+                        tls_send_pending: false,
+                        max_receive: bytes.len() as u64,
+                    },
+                    options: TcpOptionsAbi::default(),
+                    update_kind: 0,
+                    has_stamp_clock: false,
+                    update_a0: 0,
+                    update_a1: 0,
+                    update_a2: 0,
+                    stamp_clock_id: 0,
+                    effective_out: ptr::null_mut(),
+                    info_out: ptr::null_mut(),
+                    rx_stamp_out: ptr::null_mut(),
+                    tx_stamp_out: ptr::null_mut(),
                 },
+                rx_stamp: RxStampAbi::encode(None),
                 request: Request {
                     operation: op,
                     mode: 0,
                     handle: key,
                     path: ptr::null(),
-                    path_len: size_of::<NetworkRequest>(),
+                    path_len: size_of::<TcpOptionRequest>(),
                     buffer,
                     site: 0,
                 },
@@ -192,10 +222,14 @@ impl Served {
                 bytes,
                 provider,
                 token,
+                stamped_send: op == SHARED_SEND_STAMPED,
             })
         };
-        call.network.send_tail = &raw const call.tail;
-        call.request.path = (&raw const call.network).cast();
+        call.option_req.network.send_tail = &raw const call.tail;
+        if op == RECV_STAMPED {
+            call.option_req.rx_stamp_out = &raw mut call.rx_stamp;
+        }
+        call.request.path = (&raw const call.option_req).cast();
         // SAFETY: the box keeps the request and what it borrows in place
         // until the call is collected.
         match unsafe { crate::port::detach(&provider, &raw mut call.request, token, &self.done) } {
@@ -299,15 +333,20 @@ impl Set {
                 (false, name),
             )
         }?;
+        let rx_stamped = crate::port::socket_stamps(&provider, half) & 1 != 0;
         Ok(Reader {
             provider,
+            rx_stamped,
             state: Read::Waiting(call),
         })
     }
 
-    pub(super) fn lend_served(provider: Provider) -> Sender {
+    pub(super) fn lend_served(provider: Provider, half: u64) -> Sender {
+        let flags = crate::port::socket_stamps(&provider, half);
         Sender {
             provider,
+            tx_stamped: flags & 2 != 0,
+            tx_hw: flags & 4 != 0,
             pending: None,
             failed: None,
         }
@@ -327,6 +366,7 @@ impl Set {
 
     pub(super) unsafe fn remove_served_writer(&mut self, name: u64, carrier: u64, sender: Sender) {
         self.served.woken.retain(|&(queued, _)| queued != name);
+        self.served.tx_stamps.retain(|stamp| stamp.key != name);
         self.served.forget(sender.pending);
         // SAFETY: the set owned the half.
         unsafe { release(self.files, &sender.provider, carrier) };
@@ -359,8 +399,34 @@ impl Set {
                 let Some(call) = sender.pending.take() else {
                     continue;
                 };
+                let stamped_send = call.stamped_send;
+                let tx_hw = sender.tx_hw;
                 let outcome = call.collect();
                 let committed = if ok(outcome) {
+                    if stamped_send && outcome.value > 0 {
+                        let domain = if tx_hw {
+                            TimestampDomain::Hardware
+                        } else {
+                            TimestampDomain::Software
+                        };
+                        let stamp = TxStamp {
+                            key: name,
+                            seq: outcome.written as u32,
+                            stage: if tx_hw {
+                                TxStage::Hardware
+                            } else {
+                                TxStage::Software
+                            },
+                            domain,
+                            ns: 0,
+                        };
+                        if self.served.tx_stamps.len() >= SERVED_TX_STAMP_QUEUE_CAP {
+                            self.served.tx_stamps_dropped =
+                                self.served.tx_stamps_dropped.saturating_add(1);
+                        } else {
+                            self.served.tx_stamps.push_back(stamp);
+                        }
+                    }
                     outcome.value
                 } else {
                     sender.failed = Some(outcome);
@@ -391,6 +457,14 @@ impl Set {
 
     /// The next piece a served member has, if any.
     pub(super) unsafe fn take_served(&mut self, out: &mut [u8]) -> Option<SharedTaken> {
+        unsafe { self.take_served_stamped(out) }.map(|(taken, _)| taken)
+    }
+
+    /// The next piece a served member has along with its optional `RxStamp`.
+    pub(super) unsafe fn take_served_stamped(
+        &mut self,
+        out: &mut [u8],
+    ) -> Option<(SharedTaken, Option<RxStamp>)> {
         self.settle_served();
         while let Some(name) = self.served.readable.pop_front() {
             let Some(member) = self.members.get_mut(&name) else {
@@ -403,33 +477,37 @@ impl Set {
                 continue;
             };
             let provider = reader.provider;
+            let rx_stamped = reader.rx_stamped;
             match std::mem::replace(&mut reader.state, Read::Done) {
                 Read::Readable => {
                     let room = vec![0; room.min(ROOM)];
+                    let op = if rx_stamped {
+                        RECV_STAMPED
+                    } else {
+                        RECV_BOUNDED
+                    };
                     // SAFETY: the run pins its files.
                     let issued = unsafe {
-                        self.served.issue(
-                            self.files,
-                            provider,
-                            RECV_BOUNDED,
-                            carrier,
-                            room,
-                            (false, name),
-                        )
+                        self.served
+                            .issue(self.files, provider, op, carrier, room, (false, name))
                     };
                     match issued {
                         Ok(call) => reader.state = Read::Receiving(call),
                         Err(outcome) => {
-                            return Some(SharedTaken::Failed {
-                                key: name,
-                                errno: pack(outcome) as i32,
-                            });
+                            return Some((
+                                SharedTaken::Failed {
+                                    key: name,
+                                    errno: pack(outcome) as i32,
+                                },
+                                None,
+                            ));
                         }
                     }
                 }
                 Read::Holding(call, at) => {
                     let len = (call.bytes.len() - at).min(room);
                     out[..len].copy_from_slice(&call.bytes[at..at + len]);
+                    let stamp = call.rx_stamp.decode().flatten();
                     if at + len < call.bytes.len() {
                         reader.state = Read::Holding(call, at + len);
                         self.served.readable.push_front(name);
@@ -454,19 +532,56 @@ impl Set {
                             }
                         }
                     }
-                    return Some(SharedTaken::Bytes { key: name, len });
+                    return Some((SharedTaken::Bytes { key: name, len }, stamp));
                 }
-                Read::Ended => return Some(SharedTaken::Ended { key: name }),
+                Read::Ended => return Some((SharedTaken::Ended { key: name }, None)),
                 Read::Failed(outcome) => {
-                    return Some(SharedTaken::Failed {
-                        key: name,
-                        errno: pack(outcome) as i32,
-                    });
+                    return Some((
+                        SharedTaken::Failed {
+                            key: name,
+                            errno: pack(outcome) as i32,
+                        },
+                        None,
+                    ));
                 }
                 state => reader.state = state,
             }
         }
         None
+    }
+
+    /// A stamped send on a served lent write half (`SHARED_SEND_STAMPED` -> `NetOp::SendStamped`).
+    pub(super) unsafe fn send_served_stamped(
+        &mut self,
+        name: u64,
+        prefix: &[u8],
+        tail: &[u8],
+    ) -> Answer {
+        self.settle_served();
+        let Some(writer) = self.writers.get_mut(&name) else {
+            return Answer::Failed(crate::os_net::error(libc::ENOENT));
+        };
+        let carrier = writer.carrier;
+        // SAFETY: the run pins its files.
+        if unsafe { (*self.files).tls_writes.contains_key(&(carrier & !3)) } {
+            return Answer::Failed(other_code(hirsel_core_net::tcp_options::OPTION_UNSUPPORTED));
+        }
+        let Some(sender) = writer.served.as_mut() else {
+            return Answer::Failed(crate::os_net::error(libc::ENOENT));
+        };
+        if !sender.tx_stamped {
+            return Answer::Failed(other_code(libc::EINVAL as u32));
+        }
+        unsafe { self.send_served_op(name, SHARED_SEND_STAMPED, false, prefix, tail) }
+    }
+
+    pub(super) fn tx_stamp_served(&mut self) -> Option<TxStamp> {
+        self.settle_served();
+        self.served.tx_stamps.pop_front()
+    }
+
+    pub(super) fn tx_stamps_dropped_served(&self) -> u64 {
+        self.served.tx_stamps_dropped
     }
 
     /// A send on the served lent half `name`: its bytes go to the server on
@@ -480,6 +595,17 @@ impl Set {
     pub(super) unsafe fn send_served(
         &mut self,
         name: u64,
+        whole: bool,
+        prefix: &[u8],
+        tail: &[u8],
+    ) -> Answer {
+        unsafe { self.send_served_op(name, SEND_PAIR, whole, prefix, tail) }
+    }
+
+    unsafe fn send_served_op(
+        &mut self,
+        name: u64,
+        op: u8,
         whole: bool,
         prefix: &[u8],
         tail: &[u8],
@@ -531,14 +657,8 @@ impl Set {
         let provider = sender.provider;
         // SAFETY: the run pins its files.
         let issued = unsafe {
-            self.served.issue(
-                self.files,
-                provider,
-                SEND_PAIR,
-                carrier,
-                bytes,
-                (true, name),
-            )
+            self.served
+                .issue(self.files, provider, op, carrier, bytes, (true, name))
         };
         match issued {
             Ok(call) => {

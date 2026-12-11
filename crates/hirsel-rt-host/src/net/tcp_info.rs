@@ -37,8 +37,17 @@ unsafe fn native_tcp_info(files: *mut host_file::Files, key: u64, out: *mut TcpI
     // SAFETY: `files` is pinned for this call and `out` is a writable 96-byte `TcpInfoAbi` slot.
     unsafe {
         #[cfg(feature = "sim-world")]
-        if (*files).sim_sockets.contains_key(&(key & !3)) {
-            return other_code(OPTION_UNSUPPORTED);
+        if let Some(&sim_id) = (*files).sim_sockets.get(&(key & !3)) {
+            return match hirsel_rt_kernel::sim_hooks::net_tcp_info(sim_id) {
+                Ok(info) => {
+                    out.write(TcpInfoAbi::encode(&info));
+                    Outcome::default()
+                }
+                Err(error) => Outcome {
+                    error,
+                    ..Outcome::default()
+                },
+            };
         }
         if (*files).exec_pipes.contains_key(&key)
             || (*files).datagrams.contains_key(&key)

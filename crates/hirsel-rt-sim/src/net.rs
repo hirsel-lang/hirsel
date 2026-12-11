@@ -4,11 +4,15 @@
 //! plain TCP sockets and listeners cross Units cleanly (`CrossedSocket::SimWorld`)
 //! with zero `UnitSocket` stops and zero host socket syscalls.
 
-use crate::profile::{DOMAIN_NET, derive_stream};
-use hirsel_core_net::SplitMix64;
+use crate::{
+    allowances::SimAllowances,
+    clock::WorldEventKey,
+    profile::{DOMAIN_NET, derive_stream},
+};
+use hirsel_core_net::{SplitMix64, tcp_options::TcpOptions};
 use hirsel_rt_kernel::{
     provider::IoError,
-    sim_hooks::{SimEventSeq, SimObjectId, SimUnitId},
+    sim_hooks::{SimClockId, SimEventSeq, SimObjectId, SimUnitId},
     units::Ready,
 };
 use std::{
@@ -22,6 +26,11 @@ pub const NET_ERR_REFUSED: IoError = IoError { tag: 2, code: 0 };
 pub const NET_ERR_IN_USE: IoError = IoError { tag: 4, code: 0 };
 pub const NET_ERR_RESET: IoError = IoError { tag: 5, code: 0 };
 pub const NET_ERR_TIMED_OUT: IoError = IoError { tag: 6, code: 0 };
+pub const NET_ERR_EINVAL: IoError = IoError { tag: 8, code: 22 };
+pub const NET_ERR_OPTION_UNSUPPORTED: IoError = IoError {
+    tag: 8,
+    code: hirsel_core_net::tcp_options::OPTION_UNSUPPORTED,
+};
 pub const NET_ERR_EXHAUSTED: IoError = IoError { tag: 13, code: 0 };
 
 /// World-unique identifier for a simulated TCP socket or listener.
@@ -108,17 +117,8 @@ pub struct SimTlsHello {
     pub alpn: Vec<u8>,
 }
 
-/// Future P3 TCP socket options mirrored on each simulated TCP stream.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct SimTcpOptions {
-    pub user_timeout_ms: u32,
-    pub keepalive: bool,
-    pub notsent_lowat: u32,
-    pub recv_bytes: u32,
-    pub send_bytes: u32,
-    pub rx_timestamps: bool,
-    pub tx_timestamps: bool,
-}
+/// P3 TCP socket options mirrored on each simulated TCP stream and listener.
+pub type SimTcpOptions = TcpOptions;
 
 /// A waiter parked on a simulated TCP endpoint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,6 +147,9 @@ pub struct SimTcpListener {
     pub accept_waiters: Vec<SimNetWaiter>,
     pub local_key: Option<u64>,
     pub pending_edge: Ready,
+    pub options: TcpOptions,
+    pub stamp_clock: Option<SimClockId>,
+    pub kernel_charge: u64,
 }
 
 /// Simulated TCP stream endpoint state (one half of a connected pipe pair).
@@ -161,6 +164,8 @@ pub struct SimTcpStream {
     /// The first `landed` bytes have arrived; the tail is still in flight on `T_world`.
     pub outgoing: VecDeque<u8>,
     pub landed: usize,
+    /// Landed segment chunks `(remaining_bytes, land_world_ns)` for coalesced RX timestamps.
+    pub landed_stamps: VecDeque<(usize, u64)>,
     pub read_closed: bool,
     pub write_closed: bool,
     pub black_holed: bool,
@@ -170,10 +175,72 @@ pub struct SimTcpStream {
     pub send_waiters: Vec<SimNetWaiter>,
     pub local_key: Option<u64>,
     pub shared_tag: Option<u64>,
+    pub shared_read: Option<(SimObjectId, u64)>,
+    pub shared_write: Option<(SimObjectId, u64)>,
     pub pending_edge: Ready,
     pub tls_hello: Option<SimTlsHello>,
     pub tls_result: Option<Result<SimTlsHandshake, SimTlsFailure>>,
-    pub options: SimTcpOptions,
+    pub options: TcpOptions,
+    pub stamp_clock: Option<SimClockId>,
+    pub kernel_charge: u64,
+    pub tx_byte_cursor: u32,
+    pub bytes_sent: u64,
+    pub bytes_acked: u64,
+    pub bytes_received: u64,
+    pub retransmits: u64,
+    pub stall_gen: u64,
+    pub stall_timeout: Option<(u64, WorldEventKey, u64)>,
+    pub keepalive_timeout: Option<(u64, WorldEventKey, u64)>,
+}
+
+impl SimTcpStream {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        id: SimSocketId,
+        peer: SimSocketId,
+        owner: SimNetOwner,
+        local_addr: SocketAddr,
+        peer_addr: SocketAddr,
+        options: TcpOptions,
+        stamp_clock: Option<SimClockId>,
+        kernel_charge: u64,
+    ) -> Self {
+        Self {
+            id,
+            peer,
+            owner,
+            local_addr,
+            peer_addr,
+            outgoing: VecDeque::new(),
+            landed: 0,
+            landed_stamps: VecDeque::new(),
+            read_closed: false,
+            write_closed: false,
+            black_holed: false,
+            reset: false,
+            ready_waiters: Vec::new(),
+            recv_waiters: Vec::new(),
+            send_waiters: Vec::new(),
+            local_key: None,
+            shared_tag: None,
+            shared_read: None,
+            shared_write: None,
+            pending_edge: Ready::EMPTY,
+            tls_hello: None,
+            tls_result: None,
+            options,
+            stamp_clock,
+            kernel_charge,
+            tx_byte_cursor: 0,
+            bytes_sent: 0,
+            bytes_acked: 0,
+            bytes_received: 0,
+            retransmits: 0,
+            stall_gen: 0,
+            stall_timeout: None,
+            keepalive_timeout: None,
+        }
+    }
 }
 
 /// An endpoint stored in `WorldSimNet::sockets`.
@@ -210,6 +277,7 @@ pub struct SimFlight {
 
 /// World-level simulated TCP/DNS/TLS network owned per `SimWorld` (zero globals).
 pub struct WorldSimNet {
+    root_seed: u64,
     config: SimNetConfig,
     rng: SplitMix64,
     ephemeral_cursor: u16,
@@ -222,6 +290,8 @@ pub struct WorldSimNet {
     tls_outcomes: BTreeMap<String, Result<SimTlsHandshake, SimTlsFailure>>,
     sockets: BTreeMap<SimSocketId, SimTcpEndpoint>,
     flights: BTreeMap<(u64, SimEventSeq), SimFlight>,
+    shared_sets: BTreeMap<SimObjectId, shared::SimSharedSet>,
+    pending_shared_readies: Vec<hirsel_rt_kernel::readiness::Readies>,
     secret_sends: u64,
 }
 
@@ -229,6 +299,7 @@ impl WorldSimNet {
     /// Construct a fresh `WorldSimNet` seeded from `DOMAIN_NET` (`"hirsel.sim-net.v1"`).
     pub fn new(root_seed: u64) -> Self {
         Self {
+            root_seed,
             config: SimNetConfig::default(),
             rng: derive_stream(DOMAIN_NET, &[&root_seed.to_le_bytes()]),
             ephemeral_cursor: 0,
@@ -241,6 +312,8 @@ impl WorldSimNet {
             tls_outcomes: BTreeMap::new(),
             sockets: BTreeMap::new(),
             flights: BTreeMap::new(),
+            shared_sets: BTreeMap::new(),
+            pending_shared_readies: Vec::new(),
             secret_sends: 0,
         }
     }
@@ -383,7 +456,7 @@ impl WorldSimNet {
         }
     }
 
-    /// Bind a simulated TCP listener at `wanted`.
+    /// Bind a simulated TCP listener at `wanted` with canonical default options.
     pub fn listen(
         &mut self,
         id: SimSocketId,
@@ -391,36 +464,19 @@ impl WorldSimNet {
         wanted: SocketAddr,
         backlog: u16,
     ) -> Result<SocketAddr, IoError> {
-        let actual = if wanted.port() == 0 {
-            let Some(port) = self.alloc_ephemeral_port(wanted.ip()) else {
-                return Err(NET_ERR_IN_USE);
-            };
-            SocketAddr::new(wanted.ip(), port)
-        } else {
-            if self.find_listener(wanted).is_some() {
-                return Err(NET_ERR_IN_USE);
-            }
-            wanted
-        };
-        let limit = usize::from(backlog).max(1);
-        self.sockets.insert(
+        self.listen_with(
             id,
-            SimTcpEndpoint::Listener(SimTcpListener {
-                id,
-                owner,
-                addr: actual,
-                backlog: limit,
-                queued: VecDeque::with_capacity(limit),
-                accept_waiters: Vec::new(),
-                local_key: None,
-                pending_edge: Ready::EMPTY,
-            }),
-        );
-        Ok(actual)
+            owner,
+            wanted,
+            backlog,
+            TcpOptions::defaults(),
+            None,
+            None,
+        )
     }
 
-    /// Connect to a simulated TCP listener at `remote_addr`, creating a matched
-    /// `(client_id, server_id)` pipe pair and waking any parked `accept` waiter.
+    /// Connect to a simulated TCP listener at `remote_addr` with canonical default options,
+    /// creating a matched `(client_id, server_id)` pipe pair and waking any parked `accept` waiter.
     pub fn connect(
         &mut self,
         client_id: SimSocketId,
@@ -429,100 +485,16 @@ impl WorldSimNet {
         remote_addr: SocketAddr,
         public: bool,
     ) -> Result<(SocketAddr, Vec<SimNetWake>), IoError> {
-        if public && self.local_addrs.contains(&remote_addr.ip()) {
-            return Err(IoError {
-                tag: 1,
-                code: hirsel_core_net::OWN_ADDRESS,
-            });
-        }
-        let local_ip = self.source_ip.unwrap_or_else(|| remote_addr.ip());
-        if self.split(local_ip, remote_addr.ip()).is_some() {
-            return Err(NET_ERR_RESET);
-        }
-        let Some(listener_id) = self.find_listener(remote_addr) else {
-            return Err(NET_ERR_REFUSED);
-        };
-        let has_room = match self.sockets.get(&listener_id) {
-            Some(SimTcpEndpoint::Listener(l)) => l.queued.len() < l.backlog,
-            _ => false,
-        };
-        if !has_room {
-            return Err(NET_ERR_REFUSED);
-        }
-        let local_port = 1024u16.wrapping_add(self.ephemeral_cursor);
-        self.ephemeral_cursor = ((u32::from(self.ephemeral_cursor) + 1) % 64_512) as u16;
-        let local_addr = SocketAddr::new(local_ip, local_port);
-
-        let client_ep = SimTcpStream {
-            id: client_id,
-            peer: server_id,
-            owner: client_owner,
-            local_addr,
-            peer_addr: remote_addr,
-            outgoing: VecDeque::new(),
-            landed: 0,
-            read_closed: false,
-            write_closed: false,
-            black_holed: false,
-            reset: false,
-            ready_waiters: Vec::new(),
-            recv_waiters: Vec::new(),
-            send_waiters: Vec::new(),
-            local_key: None,
-            shared_tag: None,
-            pending_edge: Ready::EMPTY,
-            tls_hello: None,
-            tls_result: None,
-            options: SimTcpOptions::default(),
-        };
-        let server_ep = SimTcpStream {
-            id: server_id,
-            peer: client_id,
-            owner: SimNetOwner::Detached,
-            local_addr: remote_addr,
-            peer_addr: local_addr,
-            outgoing: VecDeque::new(),
-            landed: 0,
-            read_closed: false,
-            write_closed: false,
-            black_holed: false,
-            reset: false,
-            ready_waiters: Vec::new(),
-            recv_waiters: Vec::new(),
-            send_waiters: Vec::new(),
-            local_key: None,
-            shared_tag: None,
-            pending_edge: Ready::EMPTY,
-            tls_hello: None,
-            tls_result: None,
-            options: SimTcpOptions::default(),
-        };
-        self.sockets
-            .insert(client_id, SimTcpEndpoint::Stream(client_ep));
-        self.sockets
-            .insert(server_id, SimTcpEndpoint::Stream(server_ep));
-
-        let mut wakes = Vec::new();
-        if let Some(SimTcpEndpoint::Listener(l)) = self.sockets.get_mut(&listener_id) {
-            l.queued.push_back(server_id);
-            match l.owner {
-                SimNetOwner::InTransit => {
-                    l.pending_edge = l.pending_edge.union(Ready::READABLE);
-                }
-                SimNetOwner::Unit(u) => {
-                    for waiter in l.accept_waiters.drain(..) {
-                        wakes.push(SimNetWake {
-                            unit: waiter.unit.or(Some(u)),
-                            token: waiter.token,
-                            shared_tag: None,
-                            edge: Ready::READABLE,
-                        });
-                    }
-                }
-                SimNetOwner::Detached => {}
-            }
-        }
-        Ok((remote_addr, wakes))
+        self.connect_with(
+            client_id,
+            server_id,
+            client_owner,
+            remote_addr,
+            public,
+            TcpOptions::defaults(),
+            None,
+            None,
+        )
     }
 
     /// Accept the next queued peer from `listener_id`, assigning `caller_owner`.
@@ -534,26 +506,7 @@ impl WorldSimNet {
         token: u64,
         caller_unit: Option<SimUnitId>,
     ) -> Result<Option<(SimSocketId, SocketAddr)>, IoError> {
-        let Some(SimTcpEndpoint::Listener(l)) = self.sockets.get_mut(&listener_id) else {
-            return Err(NET_ERR_RESET);
-        };
-        let Some(server_id) = l.queued.pop_front() else {
-            if token != 0 && !l.accept_waiters.iter().any(|w| w.token == token) {
-                l.accept_waiters.push(SimNetWaiter {
-                    token,
-                    unit: caller_unit,
-                });
-            }
-            return Ok(None);
-        };
-        let peer_addr = match self.sockets.get_mut(&server_id) {
-            Some(SimTcpEndpoint::Stream(s)) => {
-                s.owner = caller_owner;
-                s.peer_addr
-            }
-            _ => return Err(NET_ERR_RESET),
-        };
-        Ok(Some((server_id, peer_addr)))
+        self.accept_with(listener_id, caller_owner, token, caller_unit, None)
     }
 
     /// Check NET-1 receive readiness on `id`: returns `Ok(true)` if the next receive
@@ -607,6 +560,18 @@ impl WorldSimNet {
         token: u64,
         caller_unit: Option<SimUnitId>,
     ) -> Result<(Option<usize>, Vec<SimNetWake>), IoError> {
+        let (got, wakes) = self.recv_inner(id, buf, token, caller_unit)?;
+        Ok((got.map(|(n, _)| n), wakes))
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn recv_inner(
+        &mut self,
+        id: SimSocketId,
+        buf: &mut [u8],
+        token: u64,
+        caller_unit: Option<SimUnitId>,
+    ) -> Result<(Option<(usize, u64)>, Vec<SimNetWake>), IoError> {
         let (peer_id, local_addr, local_reset) = match self.sockets.get(&id) {
             Some(SimTcpEndpoint::Stream(s)) => (s.peer, s.local_addr, s.reset),
             _ => return Err(NET_ERR_RESET),
@@ -635,7 +600,7 @@ impl WorldSimNet {
         }
         let room = buf.len();
         if room == 0 {
-            return Ok((Some(0), Vec::new()));
+            return Ok((Some((0, 0)), Vec::new()));
         }
         let limit = (self.config.fragment_bytes as usize).min(room).min(landed);
         if limit == 0 {
@@ -643,14 +608,17 @@ impl WorldSimNet {
                 self.push_recv_waiter(id, token, caller_unit);
                 return Ok((None, Vec::new()));
             }
-            return Ok((Some(0), Vec::new()));
+            return Ok((Some((0, 0)), Vec::new()));
         }
         let take_n = if self.config.random_fragments && limit > 1 {
             1 + self.rng.choose(limit)
         } else {
             limit
         };
+        let pipe_cap = self.pipe_capacity(peer_id, id);
         let mut wakes = Vec::new();
+        let mut newest_land_ns = 0u64;
+        let mut notify_peer_shared_writable = false;
         if let Some(SimTcpEndpoint::Stream(peer)) = self.sockets.get_mut(&peer_id) {
             for slot in buf.iter_mut().take(take_n) {
                 if let Some(byte) = peer.outgoing.pop_front() {
@@ -658,8 +626,24 @@ impl WorldSimNet {
                 }
             }
             peer.landed = peer.landed.saturating_sub(take_n);
-            // Opening queue room wakes any blocked writer on `peer`.
-            if (peer.outgoing.len() as u64) < self.config.queue_bytes {
+            let mut rem = take_n;
+            while rem > 0 {
+                if let Some((chunk_bytes, land_ns)) = peer.landed_stamps.front_mut() {
+                    newest_land_ns = *land_ns;
+                    if *chunk_bytes <= rem {
+                        rem -= *chunk_bytes;
+                        peer.landed_stamps.pop_front();
+                    } else {
+                        *chunk_bytes -= rem;
+                        rem = 0;
+                    }
+                } else {
+                    break;
+                }
+            }
+            // Opening queue room (and satisfying `notsent_lowat`) wakes any blocked writer on `peer`.
+            if peer.is_writable(pipe_cap) {
+                notify_peer_shared_writable = true;
                 match peer.owner {
                     SimNetOwner::InTransit => {
                         peer.pending_edge = peer.pending_edge.union(Ready::WRITABLE);
@@ -686,7 +670,18 @@ impl WorldSimNet {
                 }
             }
         }
-        Ok((Some(take_n), wakes))
+        if let Some(SimTcpEndpoint::Stream(local)) = self.sockets.get_mut(&id) {
+            local.bytes_received = local.bytes_received.saturating_add(take_n as u64);
+        }
+        if notify_peer_shared_writable && let Some(u) = self.notify_shared_writable(peer_id) {
+            wakes.push(SimNetWake {
+                unit: Some(u),
+                token: 0,
+                shared_tag: None,
+                edge: Ready::EMPTY,
+            });
+        }
+        Ok((Some((take_n, newest_land_ns)), wakes))
     }
 
     /// Send bytes from `prefix` then `tail` over `id`.
@@ -704,7 +699,7 @@ impl WorldSimNet {
         token: u64,
         caller_unit: Option<SimUnitId>,
     ) -> Result<(Option<(usize, Option<SimFlight>)>, Vec<SimNetWake>), IoError> {
-        let (peer_id, local_addr, local_reset, local_black_holed, queued) =
+        let (peer_id, local_addr, local_reset, local_black_holed, queued, notsent_lowat) =
             match self.sockets.get(&id) {
                 Some(SimTcpEndpoint::Stream(s)) => (
                     s.peer,
@@ -712,6 +707,7 @@ impl WorldSimNet {
                     s.reset,
                     s.black_holed,
                     s.outgoing.len(),
+                    s.options.notsent_lowat as usize,
                 ),
                 _ => return Err(NET_ERR_RESET),
             };
@@ -734,7 +730,11 @@ impl WorldSimNet {
         if offered == 0 {
             return Ok((Some((0, None)), Vec::new()));
         }
-        let queue_cap = self.config.queue_bytes as usize;
+        let queue_cap = self.pipe_capacity(id, peer_id) as usize;
+        if !local_black_holed && notsent_lowat > 0 && queued >= notsent_lowat {
+            self.push_send_waiter(id, token, caller_unit);
+            return Ok((None, Vec::new()));
+        }
         let space = if local_black_holed {
             queue_cap
         } else {
@@ -753,6 +753,10 @@ impl WorldSimNet {
             limit
         };
         if local_black_holed {
+            if let Some(SimTcpEndpoint::Stream(sender)) = self.sockets.get_mut(&id) {
+                sender.tx_byte_cursor = sender.tx_byte_cursor.wrapping_add(sent as u32);
+                sender.bytes_sent = sender.bytes_sent.saturating_add(sent as u64);
+            }
             return Ok((Some((sent, None)), Vec::new()));
         }
 
@@ -764,8 +768,12 @@ impl WorldSimNet {
             if from_tail > 0 {
                 sender.outgoing.extend(&tail[..from_tail]);
             }
+            sender.tx_byte_cursor = sender.tx_byte_cursor.wrapping_add(sent as u32);
+            sender.bytes_sent = sender.bytes_sent.saturating_add(sent as u64);
             if latency == 0 {
                 sender.landed += sent;
+                sender.bytes_acked = sender.bytes_acked.saturating_add(sent as u64);
+                sender.landed_stamps.push_back((sent, now_world_ns));
             }
         }
         if latency == 0 {
@@ -795,6 +803,10 @@ impl WorldSimNet {
                 let remaining_in_flight = s.outgoing.len().saturating_sub(s.landed);
                 let landed_now = flight.count.min(remaining_in_flight);
                 s.landed += landed_now;
+                s.bytes_acked = s.bytes_acked.saturating_add(landed_now as u64);
+                if landed_now > 0 {
+                    s.landed_stamps.push_back((landed_now, arrive_at_ns));
+                }
                 (s.peer, s.local_addr.ip())
             }
             _ => return Vec::new(),
@@ -804,6 +816,11 @@ impl WorldSimNet {
 }
 
 mod aux;
+pub mod options;
+pub mod shared;
+
+pub use options::{SimDeadlineArm, SimDeadlineCancel, SimDeadlineKind, phc_ns};
+pub use shared::SimTxStampEvent;
 
 fn ip_covers(bound: IpAddr, target: IpAddr) -> bool {
     match (bound, target) {

@@ -5,6 +5,7 @@ fn handle(kind: Kind, state: State) -> Handle {
         kind,
         state,
         write: None,
+        stamp_flags: 0,
     }
 }
 

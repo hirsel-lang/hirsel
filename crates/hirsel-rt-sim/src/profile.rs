@@ -7,6 +7,7 @@ pub const DOMAIN_UNIT_SCHED: &str = "hirsel.sim-unit-sched.v1";
 pub const DOMAIN_UNIT_TASKS: &str = "hirsel.sim-unit-tasks.v1";
 pub const DOMAIN_CLOCK_SKEW: &str = "hirsel.sim-clock-skew.v1";
 pub const DOMAIN_NET: &str = "hirsel.sim-net.v1";
+pub const DOMAIN_PHC: &str = "hirsel.sim-phc.v1";
 pub const DOMAIN_UDP: &str = "hirsel.sim-udp.v1";
 pub const DOMAIN_FS: &str = "hirsel.sim-fs.v1";
 

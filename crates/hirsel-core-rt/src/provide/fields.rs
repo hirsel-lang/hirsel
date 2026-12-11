@@ -83,8 +83,10 @@ pub(super) unsafe fn field_bytes(vocab: Vocab, call: &PortCall, field: u64) -> &
                     _ => &[],
                 }
             }
-            (Vocab::Exec, exec::SEND, 1) | (Vocab::Net, NET_SEND | NET_SEND_SECRET, 1) => buffer,
-            (Vocab::Exec, exec::SEND, 2) | (Vocab::Net, NET_SEND | NET_SEND_SECRET, 2) => {
+            (Vocab::Exec, exec::SEND, 1)
+            | (Vocab::Net, NET_SEND | NET_SEND_SECRET | NET_SEND_STAMPED, 1) => buffer,
+            (Vocab::Exec, exec::SEND, 2)
+            | (Vocab::Net, NET_SEND | NET_SEND_SECRET | NET_SEND_STAMPED, 2) => {
                 let n = &*r.path.cast::<hirsel_rt_host::net::NetworkRequest>();
                 request_bytes((*n.send_tail).data, (*n.send_tail).len)
             }

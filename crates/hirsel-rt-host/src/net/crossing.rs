@@ -56,11 +56,13 @@ impl CrossedSocket {
         }
         #[cfg(feature = "sim-world")]
         if let Some(sim_id) = files.sim_sockets.remove(&key) {
+            let meta = hirsel_rt_kernel::sim_hooks::net_socket_meta(sim_id);
             hirsel_rt_kernel::sim_hooks::net_detach(sim_id);
             return Self::SimWorld(crate::sim_world::SimSocketTransfer {
                 id: sim_id,
                 route: files.tcp_routes.remove(&key),
                 hello: files.tls_hellos.remove(&key),
+                meta,
             });
         }
         let route = files.tcp_routes.remove(&key);

@@ -24,6 +24,10 @@ pub struct SimAllowances {
     pub busy_poll_us: u32,
     /// Whether hardware RX/TX timestamps are admitted by this simulated host.
     pub hw_timestamps: bool,
+    /// Whether the simulated NIC supports hardware timestamping (when `false`, HW RX returns `Unavailable`).
+    pub hw_nic_stamping: bool,
+    /// Per-`SharedReceive` cap for queued `TxStamp` completions (mirrors `host.net.tx_stamp_queue`).
+    pub tx_stamp_queue: usize,
     /// Simulated OS profile (`Linux` or `Darwin`).
     pub os_profile: SimOsProfile,
     /// Currently reserved TCP kernel buffer bytes.
@@ -39,6 +43,8 @@ impl Default for SimAllowances {
             udp_kernel_bytes: 64 << 20,
             busy_poll_us: 0,
             hw_timestamps: false,
+            hw_nic_stamping: true,
+            tx_stamp_queue: 256,
             os_profile: SimOsProfile::Linux,
             tcp_reserved_bytes: 0,
             udp_reserved_bytes: 0,
@@ -60,10 +66,24 @@ impl SimAllowances {
             udp_kernel_bytes,
             busy_poll_us,
             hw_timestamps,
+            hw_nic_stamping: true,
+            tx_stamp_queue: 256,
             os_profile,
             tcp_reserved_bytes: 0,
             udp_reserved_bytes: 0,
         }
+    }
+
+    /// Configure whether the simulated NIC hardware produces PHC timestamps.
+    pub const fn with_hw_nic_stamping(mut self, enabled: bool) -> Self {
+        self.hw_nic_stamping = enabled;
+        self
+    }
+
+    /// Configure the per-`SharedReceive` TX timestamp ring capacity.
+    pub const fn with_tx_stamp_queue(mut self, cap: usize) -> Self {
+        self.tx_stamp_queue = cap;
+        self
     }
 
     /// Remaining unreserved TCP kernel bytes.

@@ -68,6 +68,30 @@ unsafe fn add(
             hirsel_core_socket_drop(context, half);
             return crate::os_net::error(libc::EINVAL);
         }
+        #[cfg(feature = "sim-world")]
+        if let Some(&sim_id) = (*files).sim_sockets.get(&(half & !3)) {
+            return match set.sim.add_member(sim_id, name, credit) {
+                Ok(()) => {
+                    set.members.insert(
+                        name,
+                        Member {
+                            carrier: half,
+                            done: None,
+                            credit,
+                            served: None,
+                        },
+                    );
+                    Outcome::default()
+                }
+                Err(error) => {
+                    hirsel_core_socket_drop(context, half);
+                    Outcome {
+                        error,
+                        ..Outcome::default()
+                    }
+                }
+            };
+        }
         if let Some(source) = source(files, half) {
             let poller = match (*files).sockets.poller() {
                 Ok(poller) => poller,
@@ -123,11 +147,23 @@ impl Set {
         let old = std::mem::replace(remaining, credit);
         if let Some(reader) = &mut member.served {
             self.served.credit(name, reader, old, credit);
-        } else if (old == 0) != (credit == 0) {
-            // SAFETY: the set owns this read half and its files.
-            unsafe {
-                if let Some(key) = source(self.files, member.carrier) {
-                    (*self.files).sockets.shared_pause(key, credit == 0);
+        } else {
+            #[cfg(feature = "sim-world")]
+            // SAFETY: the run pins its files.
+            if unsafe {
+                (*self.files)
+                    .sim_sockets
+                    .contains_key(&(member.carrier & !3))
+            } {
+                self.sim.credit(name, credit);
+                return Outcome::default();
+            }
+            if (old == 0) != (credit == 0) {
+                // SAFETY: the set owns this read half and its files.
+                unsafe {
+                    if let Some(key) = source(self.files, member.carrier) {
+                        (*self.files).sockets.shared_pause(key, credit == 0);
+                    }
                 }
             }
         }
@@ -166,7 +202,17 @@ pub unsafe extern "C" fn hirsel_core_host_shared_remove(
         };
         match member.served.take() {
             Some(reader) => set.remove_served_reader(name, member.carrier, reader),
-            None => release(set.files, member.carrier),
+            None => {
+                #[cfg(feature = "sim-world")]
+                if let Some(&sim_id) = (*set.files).sim_sockets.get(&(member.carrier & !3)) {
+                    set.sim.remove_member(sim_id, name);
+                    hirsel_rt_kernel::sim_hooks::net_release(sim_id, (member.carrier & 3) as u8);
+                } else {
+                    release(set.files, member.carrier);
+                }
+                #[cfg(not(feature = "sim-world"))]
+                release(set.files, member.carrier);
+            }
         }
         match member.done {
             Some(errno) if errno != 0 => failed(errno as i32),
@@ -252,24 +298,26 @@ pub unsafe extern "C" fn hirsel_core_host_shared_take(
         let taken = match served.or(replayed) {
             Some(taken) => taken,
             None => {
-                let taken = take_live(set, out);
-                #[cfg(feature = "record")]
-                {
-                    use hirsel_tape_format::Taken;
-                    let ordinal = shared_ordinal(shared);
-                    let record = crate::recording::shared_taken;
-                    match taken {
-                        SharedTaken::Empty | SharedTaken::Readable { .. } => {}
-                        SharedTaken::Bytes { key, len } => {
-                            record(group, ordinal, key, Taken::Bytes(&out[..len]));
-                        }
-                        SharedTaken::Ended { key } => record(group, ordinal, key, Taken::Ended),
-                        SharedTaken::Failed { key, errno } => {
-                            record(group, ordinal, key, Taken::Failed(errno as u32));
-                        }
-                    }
+                #[cfg(feature = "sim-world")]
+                if let Some((taken, _)) = set.sim.take(out, false) {
+                    taken
+                } else {
+                    take_live_and_record(
+                        set,
+                        out,
+                        shared,
+                        #[cfg(feature = "record")]
+                        group,
+                    )
                 }
-                taken
+                #[cfg(not(feature = "sim-world"))]
+                take_live_and_record(
+                    set,
+                    out,
+                    shared,
+                    #[cfg(feature = "record")]
+                    group,
+                )
             }
         };
         let finish = |set: &mut Set, key: u64, errno: u32| {
@@ -302,6 +350,34 @@ pub unsafe extern "C" fn hirsel_core_host_shared_take(
             SharedTaken::Failed { key, errno } => finish(set, key, (errno as u32).max(1)),
         }
     }
+}
+
+unsafe fn take_live_and_record(
+    set: &mut Set,
+    out: &mut [u8],
+    shared: u64,
+    #[cfg(feature = "record")] group: Option<Group>,
+) -> SharedTaken {
+    let taken = unsafe { take_live(set, out) };
+    #[cfg(feature = "record")]
+    {
+        use hirsel_tape_format::Taken;
+        let ordinal = shared_ordinal(shared);
+        let record = crate::recording::shared_taken;
+        match taken {
+            SharedTaken::Empty | SharedTaken::Readable { .. } => {}
+            SharedTaken::Bytes { key, len } => {
+                record(group, ordinal, key, Taken::Bytes(&out[..len]));
+            }
+            SharedTaken::Ended { key } => record(group, ordinal, key, Taken::Ended),
+            SharedTaken::Failed { key, errno } => {
+                record(group, ordinal, key, Taken::Failed(errno as u32));
+            }
+        }
+    }
+    #[cfg(not(feature = "record"))]
+    let _ = shared;
+    taken
 }
 
 /// The next piece of a live set. A TLS member's bytes come through its
