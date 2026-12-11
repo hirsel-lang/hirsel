@@ -16,6 +16,8 @@ pub mod clock;
 mod clock_tests;
 pub mod coordinator;
 pub mod fs;
+#[cfg(test)]
+mod fs_tests;
 pub mod hooks;
 pub mod net;
 #[cfg(test)]

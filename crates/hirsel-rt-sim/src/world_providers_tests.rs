@@ -596,15 +596,8 @@ fn world_sim_fs_multi_unit_durability_torn_sector_power_cut_faults_and_zero_host
         .expect("write mid");
     coord.world.fs.close_file(f_mid).expect("close mid");
 
-    // Now open alpha.dat in MODE_DURABLE (pending durable write spanning 2x 4096 B sectors)
-    // and trigger power_cut BEFORE sync!
-    let f_dur = coord
-        .world
-        .fs
-        .open_file(root_u1, b"alpha.dat", 4, 300)
-        .expect("reopen alpha");
-    // Write a 2-sector pending durable write directly via MODE_DURABLE handle (mode 5 = MODE_DURABLE).
-    coord.world.fs.close_file(f_dur).expect("close");
+    // Now open alpha.dat in MODE_DURABLE and inject an Eio fault on a 2x 4096 B sector write
+    // so the unacknowledged durable write stays in `pending_durable` and tears on power_cut!
     let f_dur = coord
         .world
         .fs
@@ -615,15 +608,20 @@ fn world_sim_fs_multi_unit_durability_torn_sector_power_cut_faults_and_zero_host
             300,
         )
         .expect("open durable");
-    let mut new_data = vec![0x55u8; (SIM_SECTOR_BYTES * 2) as usize];
-    // Overwrite alpha with 2x 4096B sectors; note MODE_DURABLE truncates live version while
-    // durable history[0] still retains `baseline` (0xAA).
-    let _ = &mut new_data;
+    let new_data = vec![0x55u8; (SIM_SECTOR_BYTES * 2) as usize];
+    let dur_site = coord.world.fs.mount(mount_id).expect("mount").site_counter;
     coord
         .world
         .fs
-        .write_file(f_dur, Some(0), &new_data, 300)
-        .expect("durable write");
+        .mount_mut(mount_id)
+        .expect("mount mut")
+        .scripted_faults
+        .insert(dur_site, SimFsFault::Eio);
+    assert_eq!(
+        coord.world.fs.write_file(f_dur, Some(0), &new_data, 300),
+        Err(5),
+        "refused MODE_DURABLE write returns EIO while remaining pending for torn-sector cut"
+    );
     coord.world.fs.close_file(f_dur).expect("close dur");
     coord.world.fs.close_file(f_alpha).expect("close alpha");
 

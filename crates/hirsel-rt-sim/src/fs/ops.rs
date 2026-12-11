@@ -184,7 +184,9 @@ impl WorldSimFs {
                     let seq = img.next_seq();
                     let mtime = img.mtime(now_world_ns);
                     if let Some(node) = img.inodes.get_mut(&id) {
-                        node.push_revision(seq, mtime).image.truncate(0);
+                        let ver = node.push_revision(seq, mtime);
+                        ver.image.truncate(0);
+                        ver.truncated = true;
                     }
                     if img.record_io_events {
                         img.io_events.push(SimFsIoEvent::FileChanged(id));
@@ -241,20 +243,6 @@ impl WorldSimFs {
             img.rot(&mut self.rng);
         }
         let fault = img.take_fault(site, !bytes.is_empty(), &mut self.rng);
-        if fault == Some(SimFsFault::Eio) {
-            img.emit_receipt(
-                site,
-                "write",
-                open.inode,
-                offset.unwrap_or(open.cursor),
-                bytes.len() as u64,
-                offset.unwrap_or(open.cursor),
-                Some(SimFsFault::Eio),
-                SimFsOutcome::Refused,
-            );
-            return Err(libc::EIO);
-        }
-
         let current_size = img
             .inodes
             .get(&open.inode)
@@ -269,55 +257,92 @@ impl WorldSimFs {
         } else {
             open.cursor
         };
-        let old_bytes = img
-            .inodes
-            .get(&open.inode)
-            .ok_or(libc::EBADF)?
-            .current()
-            .image
-            .read(at, bytes.len(), true);
+
+        if fault == Some(SimFsFault::Eio) {
+            if open.durable || open.direct {
+                let old_bytes = img
+                    .inodes
+                    .get(&open.inode)
+                    .ok_or(libc::EBADF)?
+                    .current()
+                    .image
+                    .read(at, bytes.len(), true);
+                let seq = img.next_seq();
+                let mtime = img.mtime(now_world_ns);
+                if let Some(node) = img.inodes.get_mut(&open.inode) {
+                    node.push_revision(seq, mtime).image.write_both(at, bytes);
+                }
+                img.pending_durable.push(SimPendingWrite {
+                    site,
+                    inode: open.inode,
+                    sequence: seq,
+                    at,
+                    len: bytes.len() as u64,
+                    old_bytes,
+                    old_size: current_size,
+                });
+            }
+            img.emit_receipt(
+                site,
+                "write",
+                open.inode,
+                at,
+                bytes.len() as u64,
+                at,
+                Some(SimFsFault::Eio),
+                SimFsOutcome::Refused,
+            );
+            return Err(libc::EIO);
+        }
 
         let seq = img.next_seq();
         let mtime = img.mtime(now_world_ns);
-        let mut landed = at;
+        let effect = match fault {
+            Some(SimFsFault::Corrupt) if !bytes.is_empty() => {
+                let off = self.rng.choose(bytes.len()) as u64;
+                let bit = self.rng.choose(8) as u8;
+                let flipped = bytes[off as usize] ^ (1u8 << (bit & 7));
+                SimWriteEffect {
+                    fault,
+                    landed: at,
+                    corruption: Some((off, flipped)),
+                }
+            }
+            Some(SimFsFault::Misdirect) if !bytes.is_empty() => {
+                let n = bytes.len() as u64;
+                let landed = if at >= n && self.rng.choose(2) == 0 {
+                    at - n
+                } else {
+                    at.saturating_add(n)
+                };
+                SimWriteEffect {
+                    fault,
+                    landed,
+                    corruption: None,
+                }
+            }
+            _ => SimWriteEffect {
+                fault,
+                landed: at,
+                corruption: None,
+            },
+        };
 
+        let mut whole_durable = false;
         if let Some(node) = img.inodes.get_mut(&open.inode) {
-            let ver = node.push_revision(seq, mtime);
-            match fault {
-                Some(SimFsFault::Corrupt) if !bytes.is_empty() => {
-                    ver.image.write_both(at, bytes);
-                    let off = self.rng.choose(bytes.len()) as u64;
-                    let bit = self.rng.choose(8) as u8;
-                    ver.image.flip_presented_bit(at + off, bit);
-                }
-                Some(SimFsFault::Misdirect) if !bytes.is_empty() => {
-                    let n = bytes.len() as u64;
-                    landed = if at >= n && self.rng.choose(2) == 0 {
-                        at - n
-                    } else {
-                        at.saturating_add(n)
-                    };
-                    ver.image.write_intended_only(at, bytes);
-                    ver.image.write_presented_only(landed, bytes);
-                }
-                Some(SimFsFault::LostWrite) if !bytes.is_empty() => {
-                    ver.image.write_intended_only(at, bytes);
-                }
-                _ => {
-                    ver.image.write_both(at, bytes);
-                }
+            node.push_revision(seq, mtime)
+                .image
+                .apply_write(at, bytes, effect);
+            if open.durable || open.direct {
+                whole_durable = node.commit_range(at, bytes, effect);
             }
         }
 
         if open.durable || open.direct {
-            img.pending_durable.push(SimPendingWrite {
-                site,
-                inode: open.inode,
-                sequence: seq,
-                at,
-                len: bytes.len() as u64,
-                old_bytes,
-                old_size: current_size,
+            let write_end = at.saturating_add(bytes.len() as u64);
+            img.pending_durable.retain(|p| {
+                p.inode != open.inode
+                    || (!whole_durable && (p.at < at || p.at.saturating_add(p.len) > write_end))
             });
         }
         if matches!(
@@ -330,13 +355,28 @@ impl WorldSimFs {
                 open.inode,
                 at,
                 bytes.len() as u64,
-                landed,
+                effect.landed,
                 fault,
                 SimFsOutcome::Acknowledged,
             );
+            if open.durable || open.direct {
+                img.emit_receipt(
+                    site,
+                    "write",
+                    open.inode,
+                    at,
+                    bytes.len() as u64,
+                    effect.landed,
+                    None,
+                    SimFsOutcome::Persisted,
+                );
+            }
         }
         if img.record_io_events {
             img.io_events.push(SimFsIoEvent::FileChanged(open.inode));
+            if whole_durable {
+                img.io_events.push(SimFsIoEvent::FileSynced(open.inode));
+            }
         }
         if offset.is_none() {
             open.cursor = at.saturating_add(bytes.len() as u64);

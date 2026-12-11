@@ -297,6 +297,35 @@ impl SimSectorImage {
         let flipped = old ^ (1u8 << (bit & 7));
         self.write_presented_only(at, &[flipped]);
     }
+
+    pub(super) fn apply_write(&mut self, at: u64, bytes: &[u8], effect: SimWriteEffect) {
+        match effect.fault {
+            Some(SimFsFault::Corrupt) if !bytes.is_empty() => {
+                self.write_both(at, bytes);
+                if let Some((off, flipped)) = effect.corruption {
+                    self.write_presented_only(at + off, &[flipped]);
+                }
+            }
+            Some(SimFsFault::Misdirect) if !bytes.is_empty() => {
+                self.write_intended_only(at, bytes);
+                self.write_presented_only(effect.landed, bytes);
+            }
+            Some(SimFsFault::LostWrite) if !bytes.is_empty() => {
+                self.write_intended_only(at, bytes);
+            }
+            _ => {
+                self.write_both(at, bytes);
+            }
+        }
+    }
+}
+
+/// Fault destination and damage shared by live and committed crash images of one write.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SimWriteEffect {
+    pub fault: Option<SimFsFault>,
+    pub landed: u64,
+    pub corruption: Option<(u64, u8)>,
 }
 
 fn place_in_sector(page: &mut Vec<u8>, offset: usize, chunk: &[u8]) {
@@ -325,6 +354,8 @@ pub struct SimInodeVersion {
     pub sequence: u64,
     pub modified_ns: i64,
     pub image: SimSectorImage,
+    /// Whether this revision opened the inode with `O_TRUNC`.
+    pub truncated: bool,
     /// Sorted directory entries (`BTreeMap` guarantees deterministic `readdir`).
     pub names: BTreeMap<Vec<u8>, u64>,
 }
@@ -348,6 +379,7 @@ impl SimInode {
                 sequence: 0,
                 modified_ns,
                 image: SimSectorImage::default(),
+                truncated: false,
                 names: BTreeMap::new(),
             }],
             locks: BTreeMap::new(),
@@ -367,15 +399,51 @@ impl SimInode {
         let mut next = self.current().clone();
         next.sequence = sequence;
         next.modified_ns = modified_ns;
+        next.truncated = false;
         self.history.push(next);
         #[expect(clippy::unwrap_used, reason = "pushed revision is present")]
         self.history.last_mut().unwrap()
     }
 
     fn settle(&mut self) {
-        let latest = self.current().clone();
+        let mut latest = self.current().clone();
+        latest.truncated = false;
         self.history.clear();
         self.history.push(latest);
+    }
+
+    /// Commit a completed `O_DSYNC` (`MODE_DURABLE` / `MODE_DIRECT`) write range into every
+    /// earlier crash image (mirroring `core/std/sim/fs_disk.hirsel::commit_range`).
+    /// Returns `true` when the entire inode state is now durable (`history.len() == 1`).
+    fn commit_range(&mut self, at: u64, bytes: &[u8], effect: SimWriteEffect) -> bool {
+        let latest = self.history.len() - 1;
+        if latest == 0 {
+            self.history[0].truncated = false;
+            return true;
+        }
+        let mut first = latest - 1;
+        while first > 0 && !self.history[first].truncated {
+            first -= 1;
+        }
+        if first == latest - 1 {
+            let mut saved = self.history.swap_remove(latest);
+            saved.truncated = false;
+            self.history.clear();
+            self.history.push(saved);
+            return true;
+        }
+        for ver in &mut self.history[..first] {
+            ver.image = SimSectorImage::default();
+            ver.truncated = false;
+        }
+        self.history[first].truncated = false;
+        let modified_ns = self.history[latest].modified_ns;
+        for ver in &mut self.history[..latest] {
+            ver.image.apply_write(at, bytes, effect);
+            ver.modified_ns = modified_ns;
+        }
+        self.history.truncate(latest);
+        false
     }
 }
 

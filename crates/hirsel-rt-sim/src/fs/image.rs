@@ -274,29 +274,35 @@ impl SimFsImage {
                 node.history.clear();
                 node.history.push(durable);
             } else {
-                let mut chosen = node.history[at_idx].clone();
+                let mut at_idx = at_idx;
+                let mut torn_receipts = Vec::new();
                 for p in pending.iter().filter(|p| p.inode == id) {
-                    if let Some(tear) = apply_torn_sectors(&mut chosen.image, p, rng) {
-                        let receipt = SimFsReceipt {
-                            mount: self.mount_id,
-                            site: p.site,
-                            op: "write",
-                            inode: id,
-                            path: String::new(),
-                            at: p.at,
-                            len: p.len,
-                            landed: p.at,
-                            fault: None,
-                            outcome: SimFsOutcome::Torn(tear),
-                            sequence: p.sequence,
-                            crashes: self.crashes,
-                        };
-                        self.torn_writes.push(receipt.clone());
-                        self.receipts.push(receipt);
+                    if let Some(tear) = apply_torn_sectors(&mut node.history, p, &mut at_idx, rng) {
+                        torn_receipts.push((p.site, p.at, p.len, p.sequence, tear));
                     }
                 }
+                let mut chosen = node.history[at_idx].clone();
+                chosen.truncated = false;
                 node.history.clear();
                 node.history.push(chosen);
+                for (site, at, len, sequence, tear) in torn_receipts {
+                    let receipt = SimFsReceipt {
+                        mount: self.mount_id,
+                        site,
+                        op: "write",
+                        inode: id,
+                        path: String::new(),
+                        at,
+                        len,
+                        landed: at,
+                        fault: None,
+                        outcome: SimFsOutcome::Torn(tear),
+                        sequence,
+                        crashes: self.crashes,
+                    };
+                    self.torn_writes.push(receipt.clone());
+                    self.receipts.push(receipt);
+                }
             }
         }
 
@@ -334,6 +340,19 @@ impl SimFsImage {
                 from = to;
             }
         }
+        // Populate paths on torn-write receipts under the post-cut directory view.
+        let torn_paths: Vec<String> = self
+            .torn_writes
+            .iter()
+            .map(|r| self.node_path(r.inode))
+            .collect();
+        let receipt_start = self.receipts.len().saturating_sub(torn_paths.len());
+        for (i, path) in torn_paths.into_iter().enumerate() {
+            self.torn_writes[i].path = path.clone();
+            if let Some(r) = self.receipts.get_mut(receipt_start + i) {
+                r.path = path;
+            }
+        }
         self.crashes += 1;
         self.reported_damaged.clear();
     }
@@ -364,55 +383,70 @@ impl SimFsImage {
     }
 }
 
-/// Apply 4096 B torn-sector cut to `image` for a pending durable write `p`.
+/// Apply 4096 B torn-sector cut to `history` for an unacknowledged pending durable write `p`.
 fn apply_torn_sectors(
-    image: &mut SimSectorImage,
+    history: &mut [SimInodeVersion],
     p: &SimPendingWrite,
+    at_idx: &mut usize,
     rng: &mut SplitMix64,
 ) -> Option<SimFsTear> {
     if p.len == 0 {
         return None;
     }
+    let mut j = history.len() - 1;
+    while j > 0 && history[j].sequence != p.sequence {
+        j -= 1;
+    }
+    if j == 0 {
+        return None;
+    }
+    *at_idx = (*at_idx).min(j - 1);
+
     let start_sector = p.at / SIM_SECTOR_BYTES;
     let end_byte = p.at.saturating_add(p.len);
     let end_sector = (end_byte - 1) / SIM_SECTOR_BYTES;
     let mut candidates = Vec::new();
     let mut kept = Vec::new();
 
-    for sector in start_sector..=end_sector {
-        let s_start = (sector * SIM_SECTOR_BYTES).max(p.at);
-        let s_end = ((sector + 1) * SIM_SECTOR_BYTES).min(end_byte);
-        let s_len = s_end - s_start;
-        let rel = (s_start - p.at) as usize;
-        let old_slice = if rel < p.old_bytes.len() {
-            &p.old_bytes[rel..(rel + s_len as usize).min(p.old_bytes.len())]
-        } else {
-            &[]
-        };
-        let cur_slice = image.read(s_start, s_len as usize, true);
-        let differs = cur_slice.len() != old_slice.len()
-            || cur_slice.as_slice() != old_slice
-            || s_end > p.old_size;
-        if !differs {
-            continue;
-        }
-        candidates.push((s_start, s_len));
-        if rng.choose(2) == 1 {
-            kept.push((s_start, s_len));
-        } else {
-            // Revert this 4096 B sector slice back to its pre-write bytes.
-            let mut revert = vec![0u8; s_len as usize];
-            revert[..old_slice.len()].copy_from_slice(old_slice);
-            image.write_both(s_start, &revert);
+    {
+        let before = &history[j - 1].image;
+        let after = &history[j].image;
+        for sector in start_sector..=end_sector {
+            let s_start = (sector * SIM_SECTOR_BYTES).max(p.at);
+            let s_end = ((sector + 1) * SIM_SECTOR_BYTES)
+                .min(end_byte)
+                .min(after.size(false));
+            if s_end <= s_start {
+                continue;
+            }
+            let s_len = s_end - s_start;
+            let before_slice = before.read(s_start, s_len as usize, false);
+            let after_slice = after.read(s_start, s_len as usize, false);
+            let differs = s_end > before.size(false) || after_slice != before_slice;
+            if !differs {
+                continue;
+            }
+            candidates.push((s_start, s_len));
+            if rng.choose(2) == 1 {
+                kept.push((s_start, s_len));
+            }
         }
     }
     if candidates.is_empty() {
         return None;
     }
-    // If no sector past old_size was kept, restore pre-write EOF.
-    let max_kept_end = kept.iter().map(|&(a, l)| a + l).max().unwrap_or(0);
-    if max_kept_end <= p.old_size && image.presented_size > p.old_size {
-        image.truncate(p.old_size);
+    let source = history[j].image.clone();
+    let base = &mut history[*at_idx].image;
+    let split = source.is_damaged();
+    for &(s_start, s_len) in &kept {
+        let intended = source.read(s_start, s_len as usize, false);
+        if split {
+            let presented = source.read(s_start, s_len as usize, true);
+            base.write_intended_only(s_start, &intended);
+            base.write_presented_only(s_start, &presented);
+        } else {
+            base.write_both(s_start, &intended);
+        }
     }
     Some(SimFsTear { candidates, kept })
 }
