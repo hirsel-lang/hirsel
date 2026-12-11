@@ -20,13 +20,14 @@
 //! exits once that changed. A request that panics fails alone: its client is
 //! answered 101, and the server forgets every working set, since what the
 //! request was deriving may be half made. The server keeps a share of its
-//! memory limit ([`memo::Budget`]): before and after each request it evicts
-//! least recently used working sets until it fits the retained share
-//! (`host.compiler.resident.budget`), and during a request whenever it passes the pressure
-//! share, never the request's own set, so an edit loop on a working set
-//! larger than the share still finds its previous request's derivations and
-//! link. The server returns its free pages to the system after a second
-//! without requests and exits after the idle exit interval without any.
+//! memory limit ([`memo::Budget`]): before and after each request it settles
+//! pack mappings, releases build-only materialisation caches, and evicts
+//! least recently used working sets (then sheds oversized single-set tiers)
+//! until it fits the retained share (`host.compiler.resident.budget`), while
+//! keeping the active set's bounded incremental link (`remembered_links`).
+//! During a request it relieves memory whenever it passes the pressure share.
+//! After `collect_after` without requests it sheds heavy build caches, settles
+//! packs, and returns free pages to the system, and exits after `idle_exit`.
 //!
 //! A `run` request's program runs in the client, under the client's
 //! terminal and signals; the server keeps the program's scratch directory
@@ -858,16 +859,19 @@ fn serve_requests(
         if let Some(Outcome::Launch(launch)) = outcome {
             launched.push((stream, launch.keep));
         }
-        let mut sets = memo::sets();
-        if panicked {
-            // The request fails alone; what it was deriving is dropped.
-            sets.forget();
-        } else {
-            sets.settle();
-            memo::trim_links(budget.remembered_links);
+        {
+            let mut sets = memo::sets();
+            if panicked {
+                // The request fails alone; what it was deriving is dropped.
+                sets.forget();
+            } else {
+                sets.settle();
+                memo::trim_links(budget.remembered_links);
+            }
         }
-        sets.fit(budget.retain);
-        drop(sets);
+        memo::settle_packs();
+        memo::release_unused_pages();
+        memo::sets().fit(budget.retain);
         let watched = watch.end();
         held = watched.held;
         if watched.stopped {
@@ -909,7 +913,10 @@ fn accept(
             return Ok(None);
         }
         if !collected && elapsed >= budget.collect_after {
+            memo::sets().shed_idle();
+            memo::settle_packs();
             memo::release_unused_pages();
+            memo::sets().fit(budget.retain);
             collected = true;
         }
         let collect = (!collected).then(|| budget.collect_after.saturating_sub(elapsed));

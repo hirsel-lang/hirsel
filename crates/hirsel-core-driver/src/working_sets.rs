@@ -1,15 +1,15 @@
 //! Exact derivations can be shared between resident working sets. Each set
 //! owns the entries its last two requests used: after a request its older
-//! entries are released (an edit's stale derivations), and under memory
-//! pressure whole sets are released, least recently used first, except the
-//! set being served. An entry stays while any set owns it.
+//! entries and build-only materialisation caches are released, and under
+//! memory pressure whole sets are released least recently used first before
+//! shedding the remaining set's heavy build and frontend memo tiers. An entry
+//! stays while any set owns it.
 //!
 //! The memory a server keeps is a share of the process's memory limit
-//! ([`Budget`]): before a request it evicts the sets beside the request's
-//! own down to the retained share, so the set served before it is no longer
-//! spared, and during a request it evicts them whenever its resident memory
-//! passes the pressure share, so a request never builds its working set on
-//! top of another's.
+//! ([`Budget`]): before and after a request it evicts other sets and sheds
+//! oversized single-set tiers down to the retained share (keeping the active
+//! set's bounded incremental link state), and during a request it relieves
+//! memory whenever resident bytes pass the pressure share.
 //!
 //! A workspace session ([`share_workspace`]) runs its members' requests at
 //! once and shares the exact derivations between them, each made once while
@@ -113,22 +113,29 @@ impl Drop for DevRequest {
         sets().settle();
         // No request reads a store pack now: the next one faults back what
         // it reads.
-        crate::code_store::settle_packs();
-        crate::store::packs::settle::settle_packs();
+        settle_packs();
         release_unused_pages();
     }
 }
 
-/// The published Place recipe now owns the assembly inputs. Do not carry the
-/// frontend's instance bodies and type closures into emission as well. Keep
-/// the check, recipe and link state that the next edit can reuse.
-pub(crate) fn finish_dev_materialisation() {
-    if building_dev() {
+/// Between requests, when no request is reading store packs: return every
+/// mapped pack's resident pages, unmap unlinked packs, and drop clean pack
+/// page cache.
+pub fn settle_packs() {
+    crate::code_store::settle_packs();
+    crate::store::packs::settle::settle_packs();
+}
+
+/// The published recipe or emitted objects now own the assembly inputs. Do not
+/// carry the frontend's instance bodies and type closures into emission,
+/// linking, or idle retention. Keep the check, recipe and link state that the
+/// next edit can reuse.
+pub fn finish_materialisation() {
+    if retaining() {
         let (id, _) = current();
-        MATERIALISED.release(&|owner, _| owner == id);
-        TYPE_CLOSURES.release(&|owner, _| owner == id);
-        release_unused_pages();
+        release_tier(ShedTier::Materialisation, &|owner, _| owner == id);
     }
+    release_unused_pages();
 }
 
 /// Release Cranelift compilation scratch, drop mapped pack resident pages and
@@ -275,9 +282,10 @@ pub fn serve_under(pressure: u64) {
 }
 
 /// During a request: evict the sets beside the request's once resident
-/// memory passes the pressure line. Every 64th new entry looks, holding no
-/// memo's lock; a look that finds the sets busy (another worker evicting)
-/// leaves them to it.
+/// memory passes the pressure line, and if the single active set alone
+/// exceeds it, shed its pure build/materialisation memo tiers. Every 64th
+/// new entry looks, holding no memo's lock; a look that finds the sets busy
+/// (another worker evicting) leaves them to it.
 fn relieve() {
     if probing() {
         return;
@@ -293,7 +301,18 @@ fn relieve() {
     let Ok(mut sets) = SETS.try_lock() else {
         return;
     };
-    sets.fit(pressure);
+    sets.fit_pressure(pressure);
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ShedTier {
+    /// Decoded IR bodies and interned type closures (`MATERIALISED`, `TYPE_CLOSURES`).
+    Materialisation,
+    /// Heavy build/object/image/debug caches rebuilt on demand from the store.
+    HeavyBuild,
+    /// Frontend parse/resolve/recipe/pack caches; `RESIDENT` incremental link
+    /// stays bounded separately by [`trim_links`].
+    FrontendAndRecipes,
 }
 
 impl WorkingSets {
@@ -331,14 +350,24 @@ impl WorkingSets {
         REQUEST.store(self.requests, Ordering::Relaxed);
     }
 
-    /// After the served set's request: release what it last used before its
-    /// previous request, the derivations of inputs it no longer has.
+    /// After the served set's request: release build-only materialisation
+    /// caches (`MATERIALISED`, `TYPE_CLOSURES`) and what the set last used
+    /// before its previous request, the derivations of inputs it no longer has.
     pub fn settle(&mut self) {
         let (id, _) = current();
+        release_tier(ShedTier::Materialisation, &|owner, _| owner == id);
         if let Some(set) = self.age.iter().find(|set| set.id == id) {
             let before = set.previous;
             release(&|owner, request| owner == id && request < before);
         }
+    }
+
+    /// When a resident server goes idle past `collect_after`: drop build-only
+    /// materialisation and heavy build/object/image/debug memos across all
+    /// sets while keeping lightweight frontend/recipe/link state for the next edit.
+    pub fn shed_idle(&mut self) {
+        release_tier(ShedTier::Materialisation, &|_, _| true);
+        release_tier(ShedTier::HeavyBuild, &|_, _| true);
     }
 
     /// Release every set, as after a request that panicked: what it was
@@ -348,73 +377,84 @@ impl WorkingSets {
         release(&|_, _| true);
     }
 
-    /// Evict the least recently used sets while over budget, but never the
-    /// set being served or just served: its next request is the likeliest,
-    /// and the budget bounds the sets kept beside it, not the one in use.
+    /// Evict the least recently used sets while over budget, leaving at most
+    /// the set being served or just served.
     fn trim(&mut self, mut over_budget: impl FnMut() -> bool, mut evict: impl FnMut(SetId)) {
         while self.age.len() > 1 && over_budget() {
             evict(self.age.pop_front().unwrap().id);
         }
     }
 
-    /// Evict other sets until the resident memory fits `max_memory`.
+    /// Evict other sets first, then shed the single remaining set's memos in
+    /// `tiers` order while `over_budget()` remains true. The set entry and its
+    /// separately bounded incremental link (`RESIDENT`) stay so the next
+    /// request can still patch incrementally.
+    fn trim_with_tiers(
+        &mut self,
+        mut over_budget: impl FnMut() -> bool,
+        mut evict: impl FnMut(SetId),
+        mut shed_tier: impl FnMut(SetId, ShedTier),
+        tiers: &[ShedTier],
+    ) {
+        self.trim(&mut over_budget, &mut evict);
+        if let Some(sole) = self.age.front().map(|set| set.id) {
+            for &tier in tiers {
+                if !over_budget() {
+                    break;
+                }
+                shed_tier(sole, tier);
+            }
+        }
+    }
+
+    /// Evict other sets until the resident memory fits `max_memory`; if the
+    /// sole remaining set alone still exceeds `max_memory`, shed its memo
+    /// tiers from heaviest build caches down to frontend/recipe caches so a
+    /// single oversized set cannot stay pinned past its budget.
     pub fn fit(&mut self, max_memory: u64) {
-        if self.age.len() <= 1 || hirsel_host_tools::resident_bytes() <= max_memory {
+        self.fit_tiers(
+            max_memory,
+            &[
+                ShedTier::Materialisation,
+                ShedTier::HeavyBuild,
+                ShedTier::FrontendAndRecipes,
+            ],
+        );
+    }
+
+    /// Mid-request pressure relief: evict other sets first, then shed only
+    /// pure build/materialisation memo tiers of the active set without
+    /// dropping in-flight working memos or open pack handles.
+    fn fit_pressure(&mut self, max_memory: u64) {
+        self.fit_tiers(
+            max_memory,
+            &[ShedTier::Materialisation, ShedTier::HeavyBuild],
+        );
+    }
+
+    fn fit_tiers(&mut self, max_memory: u64, tiers: &[ShedTier]) {
+        if self.age.is_empty() || hirsel_host_tools::resident_bytes() <= max_memory {
             return;
         }
         release_unused_pages();
-        self.trim(
+        self.trim_with_tiers(
             || hirsel_host_tools::resident_bytes() > max_memory,
             |id| {
                 release(&|owner, _| owner == id);
                 release_unused_pages();
             },
-        )
+            |id, tier| {
+                release_tier(tier, &|owner, _| owner == id);
+                release_unused_pages();
+            },
+            tiers,
+        );
     }
 }
 
-// Link the mimalloc native library in the driver and its test harnesses when enabled.
-#[cfg(feature = "mimalloc")]
-use mimalloc as _;
-#[cfg(feature = "mimalloc")]
-unsafe extern "C" {
-    fn mi_collect(force: bool);
-    fn mi_option_set(option: libc::c_int, value: libc::c_long);
-}
-
-/// `mi_option_page_commit_on_demand` (mimalloc v3 `mimalloc.h`).
-#[cfg(feature = "mimalloc")]
-const PAGE_COMMIT_ON_DEMAND: libc::c_int = 40;
-
-/// Make the memory limit count what the process holds. Call it first in
-/// `main`, before any other thread starts.
-///
-/// The limit counts every writable page, touched or not (Linux
-/// `RLIMIT_DATA`). mimalloc commits a whole page, up to 4 MiB, when it opens
-/// one. Committing on demand keeps the count near resident memory: a release
-/// build of `platform_main` counted 1.99 GiB at 1.13 GiB resident before, and
-/// 1.60 GiB after. mimalloc reads its options before `main`, so this sets the
-/// option rather than its default. On Linux, freed memory also stops counting
-/// (`host::limit_region`).
-pub fn configure_allocator() {
-    #[cfg(feature = "mimalloc")]
-    // SAFETY: no other thread exists yet; setting an option does not allocate.
-    unsafe {
-        mi_option_set(PAGE_COMMIT_ON_DEMAND, 1)
-    };
-    #[cfg(feature = "mimalloc")]
-    crate::host::limit_region();
-}
-
-/// Return the allocator's free pages to the system, as an idle server does.
-pub fn release_unused_pages() {
-    #[cfg(feature = "mimalloc")]
-    // SAFETY: mimalloc can collect its unused pages at any time. The CLI
-    // uses it as its allocator, and this call takes no pointers.
-    unsafe {
-        mi_collect(true)
-    };
-}
+#[path = "working_sets/allocator.rs"]
+mod allocator;
+pub use allocator::{configure_allocator, release_unused_pages};
 
 struct Value<V> {
     value: V,
@@ -891,92 +931,44 @@ fn release_link_batch(drop: &dyn Fn(SetId, u64) -> bool) {
     crate::code_store::PACKS.release(drop);
 }
 
+fn release_tier(tier: ShedTier, drop: &dyn Fn(SetId, u64) -> bool) {
+    match tier {
+        ShedTier::Materialisation => {
+            MATERIALISED.release(drop);
+            TYPE_CLOSURES.release(drop);
+        }
+        ShedTier::HeavyBuild => {
+            COMPOSED_IMAGES.release(drop);
+            OBJECT_RECORDS.release(drop);
+            DEBUG_POSITIONS.release(drop);
+            RUNTIME_SOURCES.release(drop);
+            REFERENCED.release(drop);
+            PREPARED_COVERAGE.release(drop);
+        }
+        ShedTier::FrontendAndRecipes => {
+            RECIPE_REACH.0.release(drop);
+            REPLAY_WALKS.0.release(drop);
+            RELEASE_TABLES.0.release(drop);
+            PUBLISHED_PACKS.release(drop);
+            CONSTANTS.release(drop);
+            SOURCE_HASHES.release(drop);
+            SOURCE_LAYOUTS.release(drop);
+            PARSED.release(drop);
+            RESOLVED.release(drop);
+            crate::code_store::PACKS.release(drop);
+            crate::source_delta::STATE.0.release(drop);
+        }
+    }
+}
+
 /// Drop, from every memo, the ownerships `drop` names.
 fn release(drop: &dyn Fn(SetId, u64) -> bool) {
-    MATERIALISED.release(drop);
-    TYPE_CLOSURES.release(drop);
-    RECIPE_REACH.0.release(drop);
-    REPLAY_WALKS.0.release(drop);
-    RELEASE_TABLES.0.release(drop);
-    PUBLISHED_PACKS.release(drop);
-    PREPARED_COVERAGE.release(drop);
-    COMPOSED_IMAGES.release(drop);
-    REFERENCED.release(drop);
-    CONSTANTS.release(drop);
-    OBJECT_RECORDS.release(drop);
-    DEBUG_POSITIONS.release(drop);
-    RUNTIME_SOURCES.release(drop);
-    SOURCE_HASHES.release(drop);
-    SOURCE_LAYOUTS.release(drop);
-    PARSED.release(drop);
-    RESOLVED.release(drop);
+    release_tier(ShedTier::Materialisation, drop);
+    release_tier(ShedTier::HeavyBuild, drop);
+    release_tier(ShedTier::FrontendAndRecipes, drop);
     crate::resident_link::RESIDENT.0.release(drop);
-    crate::code_store::PACKS.release(drop);
-    crate::source_delta::STATE.0.release(drop);
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::cell::RefCell;
-
-    /// Bug law: a memory cap below this process's footprint evicts every set
-    /// but the one just served. Red where the host measure reads 0 (on a Mac,
-    /// a `/proc/self/statm` read: the cap never evicted).
-    #[test]
-    fn a_cap_below_the_process_footprint_keeps_only_the_served_set() {
-        let mut sets = WorkingSets::default();
-        let input = |name: &str| Input::Package(PathBuf::from(name), None);
-        sets.touch(input("A"));
-        let served = sets.touch(input("B"));
-        sets.fit(1);
-        let kept: Vec<SetId> = sets.age.iter().map(|set| set.id).collect();
-        assert_eq!(kept, [served]);
-    }
-
-    #[test]
-    fn pressure_evicts_whole_working_sets_in_lru_order() {
-        let mut sets = WorkingSets::default();
-        let input = |name: &str| Input::Package(PathBuf::from(name), None);
-        let a = sets.touch(input("A"));
-        let b = sets.touch(input("B"));
-        assert_eq!(sets.touch(input("A")), a);
-        assert_eq!(sets.touch(input("B")), b);
-        let c = sets.touch(input("C"));
-        assert_eq!(sets.touch(input("A")), a);
-
-        let parses: Memo<u32, &str> = Memo::new();
-        let links: Memo<u32, &str> = Memo::new();
-        {
-            let mut parses = parses.entries.lock().unwrap();
-            parses.insert(1, Value::new("A and B", (a, 0)));
-            parses.get_mut(&1).unwrap().touch((b, 0));
-            parses.insert(2, Value::new("B only", (b, 0)));
-            parses.insert(3, Value::new("C only", (c, 0)));
-        }
-        {
-            let mut links = links.entries.lock().unwrap();
-            links.insert(4, Value::new("B link", (b, 0)));
-            links.insert(5, Value::new("A link", (a, 0)));
-        }
-
-        sets.trim(|| false, |_| panic!("evicted under budget"));
-        // Always over budget: every set goes but A, the one just served.
-        let evictions = RefCell::new(Vec::new());
-        sets.trim(
-            || true,
-            |id| {
-                evictions.borrow_mut().push(id);
-                parses.release(&|owner, _| owner == id);
-                links.release(&|owner, _| owner == id);
-            },
-        );
-        assert_eq!(evictions.into_inner(), [b, c]);
-        let parses = parses.entries.lock().unwrap();
-        assert_eq!(parses.len(), 1);
-        assert_eq!(parses[&1].value, "A and B");
-        let links = links.entries.lock().unwrap();
-        assert_eq!(links.len(), 1);
-        assert_eq!(links[&5].value, "A link");
-    }
-}
+#[path = "working_sets/tests.rs"]
+mod tests;

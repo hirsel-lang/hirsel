@@ -380,6 +380,7 @@ impl Publication {
         counters: crate::reach::ReachCounters,
         library: Option<&Path>,
     ) -> Result<BuildProduct, NativeStop> {
+        crate::working_sets::finish_materialisation();
         let std = self.std_side(options, library)?;
         self.assemble_over(options, counters, std, library)
     }
@@ -395,6 +396,7 @@ impl Publication {
         library: Option<&Path>,
         cached: impl FnOnce(ContentHash, ContentHash) -> Result<Option<T>, NativeStop>,
     ) -> Result<Result<T, BuildProduct>, NativeStop> {
+        crate::working_sets::finish_materialisation();
         let std = self.std_side(options, library)?;
         let (launched, _) = self.launch(options)?;
         let setup = dedicated_setup(

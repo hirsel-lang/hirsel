@@ -326,7 +326,7 @@ impl StagedObjects {
             pool.materialized = Default::default();
             pool.keys = Default::default();
         }
-        crate::working_sets::release_unused_pages();
+        crate::working_sets::finish_materialisation();
         Ok(())
     }
 }

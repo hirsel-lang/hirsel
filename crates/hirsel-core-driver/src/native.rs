@@ -597,7 +597,7 @@ impl CheckProduct {
         // pack buffers before linking loads object bytes into memory.
         let counters = reached.finish();
         let _ = crate::store::commit_all();
-        crate::working_sets::release_unused_pages();
+        crate::working_sets::finish_materialisation();
         let draft = reached.reach.as_mut().and_then(|reach| reach.draft.take());
         let item_refs: Vec<&DefPath> = item_paths.iter().collect();
         let (same_files, source_rows, sources, staged_reach) = {

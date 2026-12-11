@@ -740,7 +740,7 @@ fn check_two_file_app(
 }
 
 /// Incremental recipe walk + durable-store release-table reuse across dev edits.
-/// Law: with `finish_dev_materialisation()` clearing decoded bodies and closures
+/// Law: with `finish_materialisation()` clearing decoded bodies and closures
 /// between requests, warm edits reuse unchanged instances and release units while
 /// producing the exact same reached closure and published Place recipe root as a
 /// completely cold driver and cold store — including across body edits, generic
@@ -841,7 +841,7 @@ fn main() -> Result[(), ()] {
         let warm_root = place.root();
         drop(place);
         drop(reached);
-        crate::working_sets::finish_dev_materialisation();
+        crate::working_sets::finish_materialisation();
         drop(dev);
 
         assert_eq!(warm_instances, cold_instances, "{label}: instances");
@@ -886,7 +886,7 @@ fn main() -> Result[(), ()] {
         )
         .unwrap();
         assert_eq!(admitted.root(), cold_root);
-        crate::working_sets::finish_dev_materialisation();
+        crate::working_sets::finish_materialisation();
         drop(dev);
     }
 
@@ -897,7 +897,7 @@ fn main() -> Result[(), ()] {
             check_two_file_app(main_refused, helper_base, warm_dir.path(), &mut driver);
         let reached = bad.reachable_recipe(&entry, &warm_options).unwrap();
         assert!(!reached.accepted(), "broken edit must be refused");
-        crate::working_sets::finish_dev_materialisation();
+        crate::working_sets::finish_materialisation();
         drop(dev);
     }
     {
@@ -912,7 +912,7 @@ fn main() -> Result[(), ()] {
             .unwrap();
         assert_eq!(reached.require().unwrap(), cold_instances.as_slice());
         assert_eq!(place.root(), cold_root, "recovery root");
-        crate::working_sets::finish_dev_materialisation();
+        crate::working_sets::finish_materialisation();
         drop(dev);
     }
 }
