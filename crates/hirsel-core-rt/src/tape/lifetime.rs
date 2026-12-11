@@ -108,6 +108,7 @@ impl Tape {
                     frames: 0,
                     written_frames: 0,
                     stopped: None,
+                    provider_blobs: (std::collections::HashSet::new(), 0),
                 };
                 recorder.close(0).map_err(OpenError::Io)?;
                 let live = Live {
@@ -145,6 +146,8 @@ impl Tape {
                     source,
                     mut index,
                     streams,
+                    skipped_streams,
+                    blobs,
                     stored,
                     origin,
                     unit: alone,
@@ -166,6 +169,8 @@ impl Tape {
                         stream,
                         unit,
                         streams,
+                        skipped_streams,
+                        blobs,
                         alone: alone.is_some(),
                         spawns: 0,
                     })),

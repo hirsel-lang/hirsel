@@ -100,12 +100,19 @@ impl ConnCore {
 impl UnitCtx {
     /// Publish the item whose send took its reservation's place, then serve
     /// the sends that waited behind the reservation.
-    pub(super) fn place(c: &ConnCore, s: &mut Slow, before: u64, mut item: Outgoing, bytes: u64) {
+    pub(super) fn place(
+        c: &ConnCore,
+        s: &mut Slow,
+        before: u64,
+        mut item: Outgoing,
+        bytes: u64,
+    ) -> u64 {
         if let Outgoing::Ledger(v) = &mut item {
             Self::pay_into_room(c, v);
         }
-        Self::publish_item(c, before, item, bytes);
+        let seq = Self::publish_item(c, before, item, bytes);
         Self::serve(c, s);
+        seq
     }
 
     /// Reserve room for one item of at most `bytes` content bytes (at most

@@ -56,7 +56,7 @@ impl UnitCtx {
                 Self::publish_item(c, w, item, bytes);
                 Sent::Accepted
             }
-            Err(_) => self.issue_slow(c, item, bytes, false),
+            Err(_) => self.issue_slow(c, item, bytes, false, &mut 0),
         };
         if !matches!(sent, Sent::Accepted) {
             return false;

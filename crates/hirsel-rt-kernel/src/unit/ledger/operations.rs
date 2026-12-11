@@ -709,10 +709,20 @@ impl UnitCtx {
                 self.end_take(e);
                 (Took::HelperEnd, ident)
             }
+            #[cfg(not(feature = "record"))]
             Body::Settlement(id, Settle::Accepted(cs)) => {
                 for c in cs {
                     repay(c.to, c.amount);
                 }
+                (Took::Accepted(id), id as usize)
+            }
+            #[cfg(feature = "record")]
+            Body::Settlement(id, Settle::Accepted(accepted)) => {
+                let (cs, send_seq) = *accepted;
+                for c in cs {
+                    repay(c.to, c.amount);
+                }
+                info.send_seq = send_seq;
                 (Took::Accepted(id), id as usize)
             }
             Body::Settlement(id, Settle::Closed(v)) => {

@@ -258,6 +258,8 @@ pub struct CrossSend {
     /// The rows that hold for the value, when its connection's are guarded.
     pub rows: Option<Vec<[u64; 4]>>,
     pub sockets: Option<CrossingSockets>,
+    #[cfg(feature = "record")]
+    pub sender_stream: u32,
     #[cfg(feature = "unit-check")]
     pub tag: u64,
 }
@@ -268,6 +270,8 @@ impl CrossSend {
             value,
             rows: None,
             sockets: None,
+            #[cfg(feature = "record")]
+            sender_stream: 0,
             #[cfg(feature = "unit-check")]
             tag: 0,
         }

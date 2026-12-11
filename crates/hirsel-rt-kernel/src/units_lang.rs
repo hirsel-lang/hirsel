@@ -1,24 +1,12 @@
 //! Units and connections in the language (CONC-15, CONC-17): the entry points
 //! the emitters call for `conn.*` and `task.spawn_unit`, over the unit ledger.
 //!
-//! Each run of a task scheduler is one unit. Its ledger context (`LangUnit`)
-//! lives beside the scheduler; the unit's port readies the scheduler, which
-//! takes every arrival at a scheduler turn (`pump`) and wakes the tasks that
-//! wait on it. Helper units run on the unit pool beside their spawner.
-//!
-//! Byte accounting has one authority: the program's limits (`limit.rs`).
-//! A connection's or helper's charge is a `Held` admitted from the creating
-//! task's limit. A helper's end take splits its charge: the owner gets back
-//! the task record, the unused part of `n` and the unused cell, keeps
-//! `size(R)` and the result's content until the join, and holds each
-//! connection the helper left behind until that connection's last release.
-//! The ledger keeps the unit graph (ports, connection words, room balances,
-//! settlements, helper ends) and no books of its own: a language unit is
-//! unfunded, and every byte it moves is a `Held` or a block's own charge.
-//!
-//! An item's flat bytes occupy its reserved arrival slot. Sequence content
-//! (a `List` of plain elements or a `String`) occupies the room at length
-//! capacity. Clients move as handles. Sockets move with their registrations detached.
+//! Each task scheduler run is one unit (`LangUnit`). Its port readies the
+//! scheduler to `pump` arrivals and wake waiting tasks; helpers run on the
+//! unit pool. Byte accounting lives in `limit.rs` (`Held` charges); the ledger
+//! holds only the unit graph (ports, connection words, settlements, helper ends).
+//! Flat item bytes occupy their arrival slot; sequences occupy room capacity;
+//! clients move as handles and sockets detach their registrations.
 use crate::readiness::quiescence::{Member, RunView};
 use crate::tasks::layout::{Body, TaskLayout};
 use crate::{
@@ -120,10 +108,12 @@ pub struct LangUnit {
     /// run's `Secret`s an arriving one joins on replay.
     #[cfg(feature = "record")]
     files: *mut hirsel_rt_reactor::Sockets,
-    /// Replay: the own connection whose `LastRelease` was just admitted at
-    /// this pump, so `inbox_drop` knows whether `on_released` ran at record.
+    /// Replay: own connection whose `LastRelease` fired at this pump.
     #[cfg(feature = "record")]
     last_released: Option<usize>,
+    /// Replay: stand-in `Shared` addrs whose `SharedRelease` fired at this pump.
+    #[cfg(feature = "record")]
+    released_stand_ins: Vec<usize>,
     /// NET-20: the inboxes a shared receive watches.
     local: local::Local,
 }
@@ -194,6 +184,8 @@ impl LangUnit {
             files: ptr::null_mut(),
             #[cfg(feature = "record")]
             last_released: None,
+            #[cfg(feature = "record")]
+            released_stand_ins: Vec::new(),
             local: Default::default(),
         }
     }

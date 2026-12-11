@@ -80,7 +80,7 @@ impl super::LangUnit {
 #[cfg(feature = "record")]
 #[cold]
 #[inline(never)]
-pub(crate) unsafe fn take(u: &mut LangUnit, took: &Took, id: usize) {
+pub(crate) unsafe fn take(u: &mut LangUnit, took: &Took, id: usize, send_seq: u64) {
     let Some(group) = u.tape() else {
         return;
     };
@@ -98,19 +98,23 @@ pub(crate) unsafe fn take(u: &mut LangUnit, took: &Took, id: usize) {
             let sockets = t.value().item_sockets();
             // SAFETY: the inbox belongs to this unit, whose thread this is.
             let files = unsafe { inbox.guest_files().open() };
+            // SAFETY: this unit owns `inbox` and `t` is currently taken.
+            let (sender_stream, item_seq) = unsafe { inbox.slot_provenance(t.slot()) };
             Arrival::Item {
                 conn: id,
                 flat,
                 content,
                 files: files.cast(),
                 sockets,
+                sender_stream,
+                send_seq: item_seq,
             }
         }
         Took::Close => Arrival::Close(id),
         Took::SealAnswer => Arrival::SealAnswer(id),
-        Took::Accepted(s) => Arrival::Settlement(*s, 0),
-        Took::Closed(s) => Arrival::Settlement(*s, 1),
-        Took::Withdrawn(s) => Arrival::Settlement(*s, 2),
+        Took::Accepted(s) => Arrival::Settlement(*s, 0, send_seq),
+        Took::Closed(s) => Arrival::Settlement(*s, 1, 0),
+        Took::Withdrawn(s) => Arrival::Settlement(*s, 2, 0),
         // Its end take writes it, with the helper's outcome.
         Took::HelperEnd => return,
         Took::LastRelease => Arrival::LastRelease(id),

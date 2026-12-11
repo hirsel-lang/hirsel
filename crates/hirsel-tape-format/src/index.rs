@@ -1,10 +1,15 @@
-//! One sequential discovery pass, followed by positioned reads of each stream.
+//! One sequential discovery pass, followed by positioned reads of each stream
+//! and content-addressed reads of `BLOB_STREAM`.
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::blobs::{BLOB_CHUNK, BLOB_START, BlobEntry, BlobIndex, BlobKind, BlobSlice};
 use super::blocks::{
     check_digest, check_head, header_block, header_payload, read_block, sequence, stream,
 };
-use super::{Cursor, Decoder, END, Header, ReadError, Stop, TRUNCATED};
+use super::{
+    BLOB_STREAM, Cursor, Decoder, END, Header, OPAQUE, PAYLOAD_CHUNK, PRUNED, ReadError, Stop,
+    TRUNCATED,
+};
 
 #[derive(Clone, Copy)]
 struct Location {
@@ -12,22 +17,99 @@ struct Location {
     offset: u64,
 }
 
-struct Stream {
-    header: Location,
-    parent: Option<(u32, u64)>,
-    blocks: Vec<Location>,
-    flags: u8,
+/// Summary state of one indexed stream (recorded, opaque native helper, or pruned epoch).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum StreamState {
+    Recorded {
+        ended: bool,
+        truncated: bool,
+    },
+    Opaque {
+        parent: (u32, u64),
+        descriptor: Vec<u8>,
+    },
+    Pruned {
+        parent: (u32, u64),
+    },
+}
+
+enum Stream {
+    Recorded {
+        header: Location,
+        parent: Option<(u32, u64)>,
+        blocks: Vec<Location>,
+        flags: u8,
+    },
+    Opaque {
+        header: Location,
+        parent: (u32, u64),
+        descriptor: Vec<u8>,
+    },
+    Pruned {
+        header: Location,
+        parent: (u32, u64),
+    },
+}
+
+impl Stream {
+    fn header(&self) -> Location {
+        match self {
+            Self::Recorded { header, .. }
+            | Self::Opaque { header, .. }
+            | Self::Pruned { header, .. } => *header,
+        }
+    }
+
+    fn parent(&self) -> Option<(u32, u64)> {
+        match self {
+            Self::Recorded { parent, .. } => *parent,
+            Self::Opaque { parent, .. } | Self::Pruned { parent, .. } => Some(*parent),
+        }
+    }
+
+    fn is_ended(&self) -> bool {
+        match self {
+            Self::Recorded { flags, .. } => *flags == END,
+            Self::Opaque { .. } | Self::Pruned { .. } => true,
+        }
+    }
+
+    fn state(&self) -> StreamState {
+        match self {
+            Self::Recorded { flags, .. } => StreamState::Recorded {
+                ended: *flags == END,
+                truncated: *flags == TRUNCATED,
+            },
+            Self::Opaque {
+                parent, descriptor, ..
+            } => StreamState::Opaque {
+                parent: *parent,
+                descriptor: descriptor.clone(),
+            },
+            Self::Pruned { parent, .. } => StreamState::Pruned { parent: *parent },
+        }
+    }
+}
+
+struct OpenBlob {
+    digest: [u8; 32],
+    kind: BlobKind,
+    total_len: u64,
+    received: u64,
+    chunks: Vec<BlobSlice>,
+    last_block: u64,
 }
 
 pub struct Index {
     tape_id: [u8; 16],
     streams: BTreeMap<u32, Stream>,
     children: BTreeMap<(u32, u64), u32>,
+    blobs: BTreeMap<[u8; 32], BlobEntry>,
     partial: bool,
 }
 
 impl Index {
-    /// Check every block in file order before exposing any stream.
+    /// Check every block in file order before exposing any stream or blob.
     pub fn open<E>(
         mut read: impl FnMut(u64, &mut [u8]) -> Result<usize, E>,
     ) -> Result<(Self, Header), ReadError<E>> {
@@ -43,11 +125,12 @@ impl Index {
             tape_id: header.tape_id,
             streams: BTreeMap::new(),
             children: BTreeMap::new(),
+            blobs: BTreeMap::new(),
             partial: false,
         };
         index.streams.insert(
             0,
-            Stream {
+            Stream::Recorded {
                 header: Location {
                     number: 0,
                     offset: 0,
@@ -57,12 +140,17 @@ impl Index {
                 flags: 0,
             },
         );
+        let mut blob_next_seq = 0u64;
+        let mut blob_truncated = false;
+        let mut open_blob: Option<OpenBlob> = None;
+
         for number in 1.. {
             let location = Location { number, offset };
+            let root_ended = index.streams[&0].is_ended();
             match read_block(&mut bytes, number, &mut |buf| next(&mut offset, buf)) {
                 Ok(()) => {}
                 Err(ReadError::Format(Stop::Missing)) => break,
-                Err(ReadError::Format(Stop::Truncated)) if index.streams[&0].flags != END => {
+                Err(ReadError::Format(Stop::Truncated)) if !root_ended => {
                     index.partial = true;
                     break;
                 }
@@ -73,19 +161,46 @@ impl Index {
             }
             check_head(&bytes, number)?;
             check_digest(&bytes, &index.tape_id, number)?;
-            if index.streams[&0].flags == END {
+            if root_ended {
                 return Err(Stop::Damaged(number).into());
             }
             let (id, seq, flags) = (stream(&bytes), sequence(&bytes), bytes[0]);
             let damaged = Stop::Damaged(number);
-            if let Some(stream) = index.streams.get_mut(&id) {
-                if stream.flags != 0 || seq != stream.blocks.len() as u64 + 1 {
+            if id == BLOB_STREAM {
+                if blob_truncated || seq != blob_next_seq || !matches!(flags, 0 | TRUNCATED) {
                     return Err(damaged.into());
                 }
-                stream.blocks.push(location);
-                stream.flags = flags;
+                blob_next_seq += 1;
+                if flags == TRUNCATED {
+                    blob_truncated = true;
+                    index.partial = true;
+                    open_blob = None;
+                    continue;
+                }
+                index
+                    .scan_blob_block(location, seq, header_payload(&bytes), &mut open_blob)
+                    .map_err(|()| damaged)?;
+                continue;
+            }
+            if let Some(stream) = index.streams.get_mut(&id) {
+                let Stream::Recorded {
+                    blocks,
+                    flags: stream_flags,
+                    ..
+                } = stream
+                else {
+                    return Err(damaged.into());
+                };
+                if *stream_flags != 0
+                    || !matches!(flags, 0 | END | TRUNCATED)
+                    || seq != blocks.len() as u64 + 1
+                {
+                    return Err(damaged.into());
+                }
+                blocks.push(location);
+                *stream_flags = flags;
             } else {
-                if seq != 0 || flags != 0 {
+                if seq != 0 {
                     return Err(damaged.into());
                 }
                 let mut c = Cursor::new(header_payload(&bytes));
@@ -93,19 +208,148 @@ impl Index {
                 if parent.0 == id || index.children.insert(parent, id).is_some() {
                     return Err(damaged.into());
                 }
-                index.streams.insert(
-                    id,
-                    Stream {
+                let entry = match flags {
+                    0 => Stream::Recorded {
                         header: location,
                         parent: Some(parent),
                         blocks: Vec::new(),
                         flags: 0,
                     },
-                );
+                    OPAQUE => {
+                        let descriptor = c.bytes().map_err(|_| damaged)?;
+                        if descriptor.first() != Some(&hirsel_core_ids::CODE_IDENTITY_VERSION)
+                            || !c.done()
+                        {
+                            return Err(damaged.into());
+                        }
+                        Stream::Opaque {
+                            header: location,
+                            parent,
+                            descriptor: descriptor.to_vec(),
+                        }
+                    }
+                    PRUNED => {
+                        if !c.done() {
+                            return Err(damaged.into());
+                        }
+                        Stream::Pruned {
+                            header: location,
+                            parent,
+                        }
+                    }
+                    _ => return Err(damaged.into()),
+                };
+                index.streams.insert(id, entry);
             }
+        }
+        if let Some(ob) = open_blob {
+            if index.streams[&0].is_ended() {
+                return Err(Stop::Damaged(ob.last_block).into());
+            }
+            index.partial = true;
         }
         index.check_parents()?;
         Ok((index, header))
+    }
+
+    fn scan_blob_block(
+        &mut self,
+        location: Location,
+        block_seq: u64,
+        payload: &[u8],
+        open: &mut Option<OpenBlob>,
+    ) -> Result<(), ()> {
+        let mut c = Cursor::new(payload);
+        while !c.done() {
+            match c.u8().map_err(|_| ())? {
+                BLOB_START => {
+                    if open.is_some() {
+                        return Err(());
+                    }
+                    let digest: [u8; 32] = c.fixed().map_err(|_| ())?;
+                    let kind = BlobKind::read(c.u8().map_err(|_| ())?).map_err(|_| ())?;
+                    let total_len = c.varint().map_err(|_| ())?;
+                    if self.blobs.contains_key(&digest) {
+                        return Err(());
+                    }
+                    let chunk_len = c.varint().map_err(|_| ())?;
+                    let chunk_usize = usize::try_from(chunk_len).map_err(|_| ())?;
+                    if chunk_usize > PAYLOAD_CHUNK
+                        || chunk_len > total_len
+                        || (total_len == 0) != (chunk_len == 0)
+                    {
+                        return Err(());
+                    }
+                    let payload_offset = u32::try_from(c.at).map_err(|_| ())?;
+                    c.take(chunk_usize).map_err(|_| ())?;
+                    let chunks = if chunk_usize == 0 {
+                        Vec::new()
+                    } else {
+                        vec![BlobSlice {
+                            block_number: location.number,
+                            block_offset: location.offset,
+                            block_seq,
+                            payload_offset,
+                            len: chunk_usize as u32,
+                        }]
+                    };
+                    if chunk_len == total_len {
+                        self.blobs.insert(
+                            digest,
+                            BlobEntry {
+                                kind,
+                                total_len,
+                                chunks,
+                            },
+                        );
+                    } else {
+                        *open = Some(OpenBlob {
+                            digest,
+                            kind,
+                            total_len,
+                            received: chunk_len,
+                            chunks,
+                            last_block: location.number,
+                        });
+                    }
+                }
+                BLOB_CHUNK => {
+                    let Some(ob) = open.as_mut() else {
+                        return Err(());
+                    };
+                    let chunk_len = c.varint().map_err(|_| ())?;
+                    let chunk_usize = usize::try_from(chunk_len).map_err(|_| ())?;
+                    let remaining = ob.total_len - ob.received;
+                    if chunk_usize == 0 || chunk_usize > PAYLOAD_CHUNK || chunk_len > remaining {
+                        return Err(());
+                    }
+                    let payload_offset = u32::try_from(c.at).map_err(|_| ())?;
+                    c.take(chunk_usize).map_err(|_| ())?;
+                    ob.chunks.push(BlobSlice {
+                        block_number: location.number,
+                        block_offset: location.offset,
+                        block_seq,
+                        payload_offset,
+                        len: chunk_usize as u32,
+                    });
+                    ob.received += chunk_len;
+                    ob.last_block = location.number;
+                    if ob.received == ob.total_len {
+                        let done = open.take().expect("open blob");
+                        self.blobs.insert(
+                            done.digest,
+                            BlobEntry {
+                                kind: done.kind,
+                                total_len: done.total_len,
+                                chunks: done.chunks,
+                            },
+                        );
+                    }
+                }
+                _ => return Err(()),
+            }
+        }
+        Ok(())
     }
 
     fn check_parents(&self) -> Result<(), Stop> {
@@ -115,13 +359,13 @@ impl Index {
             let mut positions = BTreeMap::new();
             let mut chain = Vec::new();
             let mut next = id;
-            while let Some(parent) = self.streams.get(&next).and_then(|s| s.parent) {
+            while let Some(parent) = self.streams.get(&next).and_then(Stream::parent) {
                 if checked.contains(&next) {
                     break;
                 }
                 if let Some(first) = positions.insert(next, chain.len()) {
                     let smallest = chain[first..].iter().min().unwrap();
-                    let block = self.streams[smallest].header.number;
+                    let block = self.streams[smallest].header().number;
                     damaged = Some(damaged.map_or(block, |earliest: u64| earliest.min(block)));
                     break;
                 }
@@ -133,15 +377,43 @@ impl Index {
         damaged.map_or(Ok(()), |block| Err(Stop::Damaged(block)))
     }
 
-    /// All streams ended and their parents are present.
+    /// All streams ended (or are complete opaque/pruned tombstones) and their parents are present.
     pub fn is_complete(&self) -> bool {
         !self.partial
             && self.streams.values().all(|stream| {
-                stream.flags == END
+                stream.is_ended()
                     && stream
-                        .parent
+                        .parent()
                         .is_none_or(|(id, _)| self.streams.contains_key(&id))
             })
+    }
+
+    /// The state of an indexed stream (`Recorded`, `Opaque`, or `Pruned`).
+    pub fn stream_state(&self, id: u32) -> Option<StreamState> {
+        self.streams.get(&id).map(Stream::state)
+    }
+
+    /// Indexed blobs in `BLOB_STREAM`, keyed by SHA-256 digest.
+    pub fn blobs(&self) -> &BTreeMap<[u8; 32], BlobEntry> {
+        &self.blobs
+    }
+
+    /// Snapshot the blob index metadata for shared read access during replay.
+    pub fn blob_index(&self) -> BlobIndex {
+        BlobIndex {
+            tape_id: self.tape_id,
+            partial: self.partial,
+            blobs: self.blobs.clone(),
+        }
+    }
+
+    /// Read and verify one blob from `BLOB_STREAM` by SHA-256 digest.
+    pub fn read_blob<E>(
+        &self,
+        digest: &[u8; 32],
+        read: impl FnMut(u64, &mut [u8]) -> Result<usize, E>,
+    ) -> Result<(BlobKind, Vec<u8>), ReadError<E>> {
+        self.blob_index().read_blob(digest, read)
     }
 
     /// Walk the parent's children by numeric spawn index, visiting each parent first.
@@ -151,7 +423,7 @@ impl Index {
             .iter()
             .rev()
             .filter_map(|(&id, stream)| {
-                let (parent, _) = stream.parent?;
+                let (parent, _) = stream.parent()?;
                 (!self.streams.contains_key(&parent)).then(|| (id, format!("?.{id}")))
             })
             .collect();
@@ -169,14 +441,25 @@ impl Index {
     }
 
     pub fn take(&mut self, id: u32) -> Option<StreamBlocks> {
-        let stream = self.streams.remove(&id)?;
+        if !matches!(self.streams.get(&id), Some(Stream::Recorded { .. })) {
+            return None;
+        }
+        let Some(Stream::Recorded {
+            header,
+            blocks,
+            flags,
+            ..
+        }) = self.streams.remove(&id)
+        else {
+            return None;
+        };
         Some(StreamBlocks {
             tape_id: self.tape_id,
             id,
-            header: stream.header,
-            blocks: stream.blocks.into_iter(),
+            header,
+            blocks: blocks.into_iter(),
             seq: 0,
-            end: stream.flags == END,
+            end: flags == END,
             partial: self.partial,
             bytes: Vec::new(),
         })

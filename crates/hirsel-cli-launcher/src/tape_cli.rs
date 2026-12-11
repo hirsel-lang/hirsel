@@ -63,7 +63,10 @@ pub(crate) fn run_route(
 }
 enum Record<'a> {
     Header(&'a Header),
+    Blob([u8; 32], format::BlobKind, u64),
     Stream(u32, &'a str),
+    Opaque(Vec<u8>),
+    Pruned,
     Entry(format::Entry),
     Frame(u64, Frame),
     Truncated,
@@ -115,9 +118,23 @@ fn inspect(path: &Path, mut emit: impl FnMut(Record<'_>) -> io::Result<()>) -> i
     };
     let (mut index, h) = Index::open(read_at).map_err(block_error)?;
     emit(Record::Header(&h))?;
+    for (digest, entry) in index.blobs() {
+        emit(Record::Blob(*digest, entry.kind, entry.total_len))?;
+    }
     let paths: Vec<_> = index.paths().collect();
     for (id, path) in paths {
         emit(Record::Stream(id, &path))?;
+        match index.stream_state(id) {
+            Some(format::StreamState::Opaque { descriptor, .. }) => {
+                emit(Record::Opaque(descriptor))?;
+                continue;
+            }
+            Some(format::StreamState::Pruned { .. }) => {
+                emit(Record::Pruned)?;
+                continue;
+            }
+            Some(format::StreamState::Recorded { .. }) | None => {}
+        }
         let mut blocks = index.take(id).expect("indexed stream");
         let mut decoder = blocks.decoder(read_at).map_err(block_error)?;
         if let Some(entry) = decoder.take_entry() {
@@ -195,7 +212,23 @@ fn write_text(writer: &mut impl Write, record: Record) -> io::Result<()> {
                 )?;
             }
         }
+        Record::Blob(digest, kind, bytes) => writeln!(
+            writer,
+            "BLOB sha256:{} kind={kind:?} bytes={bytes}",
+            hirsel_core_ids::hex::encode(&digest)
+        )?,
         Record::Stream(_, path) => writeln!(writer, "{path}")?,
+        Record::Opaque(descriptor) => {
+            let text = descriptor
+                .strip_prefix(&[hirsel_core_ids::CODE_IDENTITY_VERSION])
+                .unwrap_or(&descriptor);
+            writeln!(
+                writer,
+                "OPAQUE descriptor={}",
+                String::from_utf8_lossy(text)
+            )?;
+        }
+        Record::Pruned => writeln!(writer, "PRUNED")?,
         Record::Entry(entry) => writeln!(writer, "ENTRY {:?}", entry.body())?,
         Record::Truncated => writeln!(writer, "TRUNCATED")?,
         Record::Frame(at, frame) => {
@@ -242,10 +275,21 @@ fn write_text(writer: &mut impl Write, record: Record) -> io::Result<()> {
                     op,
                     object,
                     args,
-                } => writeln!(
-                    writer,
-                    "ISSUE task={task} op={op} object={object} args={args:?}"
-                )?,
+                    send_target,
+                } => {
+                    if let Some(target) = send_target {
+                        writeln!(
+                            writer,
+                            "ISSUE task={task} op={op} object={object} args={args:?} target=({}, {})",
+                            target.inbox_stream, target.conn_ordinal
+                        )?;
+                    } else {
+                        writeln!(
+                            writer,
+                            "ISSUE task={task} op={op} object={object} args={args:?}"
+                        )?;
+                    }
+                }
                 Frame::Done { gap, task, out } => writeln!(
                     writer,
                     "DONE gap={gap} task={task} status={:?} value={} written={:?} payload={:?}",
@@ -257,11 +301,27 @@ fn write_text(writer: &mut impl Write, record: Record) -> io::Result<()> {
                     object,
                     args,
                     out,
-                } => writeln!(
-                    writer,
-                    "OP task={task} op={op} object={object} args={args:?} status={:?} value={} written={:?} payload={:?}",
-                    out.status, out.value, out.written, out.payload
-                )?,
+                } => {
+                    if let Some(send) = out.send {
+                        writeln!(
+                            writer,
+                            "OP task={task} op={op} object={object} args={args:?} status={:?} value={} send=({}, {}, {}) written={:?} payload={:?}",
+                            out.status,
+                            out.value,
+                            send.inbox_stream,
+                            send.conn_ordinal,
+                            send.send_seq,
+                            out.written,
+                            out.payload
+                        )?;
+                    } else {
+                        writeln!(
+                            writer,
+                            "OP task={task} op={op} object={object} args={args:?} status={:?} value={} written={:?} payload={:?}",
+                            out.status, out.value, out.written, out.payload
+                        )?;
+                    }
+                }
                 Frame::Repeat { count } => {
                     writeln!(writer, "REPEAT count={count}")?;
                 }
@@ -399,6 +459,91 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(!missing.exists());
         assert!(dir_entries(&fail_dir).is_empty());
+    }
+
+    #[test]
+    fn tape_inspect_renders_blobs_opaque_and_pruned() {
+        let tape_id = [0x44u8; 16];
+        let revision = [0x55u8; 32];
+        let header = Header {
+            kind: format::TapeKind::Call,
+            tape_id,
+            identity: b"app@1/main/entry".to_vec(),
+            revision,
+            charge_policy: 1,
+            limit: 4096,
+            bound: 1024,
+            chooser: format::Chooser::Fifo,
+            arg: Vec::new(),
+        };
+        let mut bytes = format::block(&tape_id, 0, 0, &header.encode(revision).unwrap());
+        let body = format::encode_shared_payload(8, &[], &[8, 42, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let digest = format::blob_digest(format::BlobKind::SharedPayload, &body);
+        for (seq, payload) in
+            format::encode_blob_payloads(digest, format::BlobKind::SharedPayload, &body)
+                .into_iter()
+                .enumerate()
+        {
+            bytes.extend(format::stream_block(
+                &tape_id,
+                0,
+                format::BLOB_STREAM,
+                seq as u64,
+                &payload,
+            ));
+        }
+        // Opaque stream 1 (parent 0, spawn 0, descriptor "\x03app@1/main/native").
+        let mut opaque_payload = Vec::new();
+        opaque_payload.extend_from_slice(&0u32.to_le_bytes());
+        opaque_payload.extend_from_slice(&0u64.to_le_bytes());
+        let mut desc = vec![hirsel_core_ids::CODE_IDENTITY_VERSION];
+        desc.extend_from_slice(b"app@1/main/native");
+        format::put_varint(&mut opaque_payload, desc.len() as u64);
+        opaque_payload.extend_from_slice(&desc);
+        bytes.extend(format::stream_block(
+            &tape_id,
+            format::OPAQUE,
+            1,
+            0,
+            &opaque_payload,
+        ));
+        // Pruned stream 2 (parent 0, spawn 1).
+        let mut pruned_payload = Vec::new();
+        pruned_payload.extend_from_slice(&0u32.to_le_bytes());
+        pruned_payload.extend_from_slice(&1u64.to_le_bytes());
+        bytes.extend(format::stream_block(
+            &tape_id,
+            format::PRUNED,
+            2,
+            0,
+            &pruned_payload,
+        ));
+        let mut enc = format::Encoder::default();
+        let (frame, _) = enc
+            .frame(&Frame::End {
+                gap: 0,
+                ending: format::Ending::returned(&[]),
+            })
+            .unwrap();
+        bytes.extend(format::block(&tape_id, format::END, 1, &frame));
+
+        let root = tempfile::tempdir().unwrap();
+        let tape = root.path().join("blobs.tape");
+        std::fs::write(&tape, bytes).unwrap();
+        let dest = root.path().join("inspect.txt");
+        inspect_to(&tape, &dest).unwrap();
+        let text = std::fs::read_to_string(&dest).unwrap();
+        let expected_blob = format!(
+            "BLOB sha256:{} kind=SharedPayload bytes={}",
+            hirsel_core_ids::hex::encode(&digest),
+            body.len()
+        );
+        assert!(text.contains(&expected_blob), "missing blob line:\n{text}");
+        assert!(
+            text.contains("root.0\nOPAQUE descriptor=app@1/main/native\n"),
+            "missing opaque:\n{text}"
+        );
+        assert!(text.contains("root.1\nPRUNED\n"), "missing pruned:\n{text}");
     }
 
     struct FailingReader {

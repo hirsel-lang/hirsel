@@ -50,6 +50,15 @@ pub(super) unsafe fn spawn(
 }
 
 impl LangUnit {
+    pub(crate) fn take_released_stand_in(&mut self, addr: usize) -> bool {
+        if let Some(i) = self.released_stand_ins.iter().position(|&k| k == addr) {
+            self.released_stand_ins.swap_remove(i);
+            true
+        } else {
+            false
+        }
+    }
+
     /// A replaying unit's next frame is a `TAKE` at a scheduler pump, due
     /// now: its tasks' waits for other units are not outside waits, since the
     /// pump takes it. Its tasks' replay boundaries let them run on to their
@@ -150,8 +159,13 @@ pub(crate) unsafe fn take_one(u: &mut LangUnit, directory: Option<&tasks::Contin
             unsafe { crate::shared::clean(u, tasks::current_context(), node as *mut u8) };
             return true;
         }
-        Some(Due::ReleaseSurvivor { payer, bytes }) => {
+        Some(Due::ReleaseSurvivor {
+            payer,
+            bytes,
+            shared_stand_ins,
+        }) => {
             payer.settle_at_unit(bytes);
+            u.released_stand_ins.extend(shared_stand_ins);
             return true;
         }
         Some(Due::Settlement { id, outcome }) => {

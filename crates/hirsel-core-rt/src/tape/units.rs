@@ -6,7 +6,7 @@ use format::{TakeBody, TakePoint};
 use hirsel_core_layout::cross::{CAPABILITY, CLIENT, MEDIA, SECRET, SHARED, SOCKET};
 use hirsel_rt_kernel::Context;
 use hirsel_rt_kernel::recording::group::Group;
-use hirsel_rt_kernel::recording::units::Arrival;
+use hirsel_rt_kernel::recording::units::{Arrival, SendItem};
 use hirsel_rt_kernel::unit::cross::Cross;
 use hirsel_rt_kernel::unit::sockets::CrossingSockets;
 use item_grants::Granted;
@@ -15,7 +15,15 @@ use std::collections::HashMap;
 pub(crate) mod crossing;
 pub(crate) mod item_grants;
 pub(crate) mod replay;
+mod shared;
 pub(crate) mod verdicts;
+
+pub(crate) use shared::shared_new;
+pub(super) use shared::{
+    HomedReplayNode, SharedSink, StandInNode, UNNAMED_NODE, arrive, encode_shared_snapshot,
+    ensure_shared_blob, shared_dir_mounts, shared_sender_snapshot,
+};
+use shared::{arrive_flattened_ordinal, nodes};
 
 /// One unit's take-point count and the ordinals of its unit objects.
 #[derive(Default)]
@@ -64,6 +72,12 @@ pub(super) struct Takes {
     /// Replay: arrived socket carriers `(key, origin)` pending installation in
     /// the unit's `files.tcp_routes`.
     pub(super) arrived_sockets: Vec<(u64, hirsel_rt_host::net::TcpOrigin)>,
+    /// Replay: homed `Shared` nodes created in this unit (`shared.new`), kept
+    /// per-unit so replay never touches global `NODES`.
+    pub(super) homed_nodes: HashMap<usize, HomedReplayNode>,
+    /// Replay: stand-in `Shared` nodes arrived in this unit, kept per-unit
+    /// so parallel replay threads never race or alias freed node addresses.
+    pub(super) stand_in_nodes: HashMap<usize, StandInNode>,
 }
 
 /// What every unit of the run knows of a connection made while recording: the
@@ -86,98 +100,6 @@ struct Conn {
 }
 
 static CONNS: Mutex<Option<HashMap<usize, Conn>>> = Mutex::new(None);
-
-/// What every unit of the run knows of a `Shared` node made while recording:
-/// its home stream and its ordinal there, and its payload's layout. Keyed by
-/// the node's address; a newer node at the same address replaces the entry.
-struct Node {
-    stream: u32,
-    ordinal: u64,
-    bytes: u64,
-    owners: Vec<[u64; 4]>,
-    stand_in: bool,
-}
-
-static NODES: Mutex<Option<HashMap<usize, Node>>> = Mutex::new(None);
-
-fn nodes<R>(f: impl FnOnce(&mut HashMap<usize, Node>) -> R) -> R {
-    f(NODES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_or_insert_with(HashMap::new))
-}
-
-/// `shared.new`: the node's ordinal in its home stream, and its payload's
-/// layout for the snapshots that carry it out.
-#[unsafe(export_name = "hirsel_rt_recording_shared_new")]
-pub(crate) fn shared_new(group: Option<Group>, node: usize, payload: &Cross) {
-    noting(group, |live| {
-        let ordinal = live.unit_object();
-        live.takes.nodes.insert(node, ordinal);
-        let entry = Node {
-            stream: stream(live),
-            ordinal,
-            bytes: payload.bytes,
-            owners: payload.owners().to_vec(),
-            stand_in: false,
-        };
-        nodes(|n| n.insert(node, entry));
-    });
-}
-
-/// Register a replay stand-in `Shared` node: its arriving ordinal in this
-/// stream, and its home `(stream, home_ordinal)` and payload layout.
-pub(super) fn shared_stand_in(
-    live: &mut Live,
-    node: usize,
-    ordinal: u64,
-    home_stream: u32,
-    home_ordinal: u64,
-    bytes: u64,
-    owners: Vec<[u64; 4]>,
-) {
-    live.takes.nodes.insert(node, ordinal);
-    let entry = Node {
-        stream: home_stream,
-        ordinal: home_ordinal,
-        bytes,
-        owners,
-        stand_in: true,
-    };
-    nodes(|n| n.insert(node, entry));
-}
-
-/// Look up a `Shared` node's payload layout by its `(home_stream, home_ordinal)`.
-pub(super) fn find_node_layout(
-    home_stream: u32,
-    home_ordinal: u64,
-) -> Option<(u64, Vec<[u64; 4]>)> {
-    nodes(|n| {
-        n.values()
-            .find(|e| e.stream == home_stream && e.ordinal == home_ordinal)
-            .map(|e| (e.bytes, e.owners.clone()))
-    })
-}
-
-/// A node's payload layout: its flat bytes and owner rows.
-pub(super) fn node_layout(node: u64) -> Option<(u64, Vec<[u64; 4]>)> {
-    nodes(|n| n.get(&(node as usize)).map(|e| (e.bytes, e.owners.clone())))
-}
-
-/// A `Shared` snapshot up to its payload, which the value writer appends:
-/// kind 1, the holder's ordinal here, the home stream and the node's ordinal
-/// there.
-pub(super) fn shared_snapshot(node: u64, ordinal: u64) -> Result<Vec<u8>, &'static str> {
-    let (stream, of) =
-        nodes(|n| n.get(&(node as usize)).map(|e| (e.stream, e.ordinal))).ok_or(UNNAMED_NODE)?;
-    let mut out = vec![1];
-    put_varint(&mut out, ordinal);
-    out.extend_from_slice(&stream.to_le_bytes());
-    put_varint(&mut out, of);
-    Ok(out)
-}
-
-pub(super) const UNNAMED_NODE: &str = "a Shared node the recording did not name";
 
 fn conns<R>(f: impl FnOnce(&mut HashMap<usize, Conn>) -> R) -> R {
     f(CONNS
@@ -237,11 +159,20 @@ impl Live {
         self.schedule.last = position;
     }
 
-    fn unit_op(&mut self, task: u64, op: u8, object: u64, args: Args, value: u64) {
+    fn unit_op(
+        &mut self,
+        task: u64,
+        op: u8,
+        object: u64,
+        args: Args,
+        value: u64,
+        send: Option<format::SendMeta>,
+    ) {
         self.unit_commit(task);
         let out = Out {
             status: Status::Ok,
             value,
+            send,
             ..Out::default()
         };
         let frame = Frame::Op {
@@ -487,15 +418,20 @@ pub(crate) unsafe fn send_item(
     conn: usize,
     item: *const u8,
     sockets: Option<&CrossingSockets>,
-) -> Option<Result<(u64, Vec<u8>), &'static str>> {
+) -> Option<Result<SendItem, &'static str>> {
     // SAFETY: by the contract.
     let grants = unsafe { item_grants(context, (*context).host_files.open(), conn, item, None) };
     let grants = &grants[..];
     noting(group, |live| {
-        let Some(&ordinal) = live.takes.clients.get(&client) else {
+        let Some(&client_ordinal) = live.takes.clients.get(&client) else {
             return Err(UNNAMED);
         };
-        let layout = layout(conn).ok_or(UNNAMED)?;
+        let (inbox_stream, conn_ordinal, layout) = conns(|c| {
+            c.get(&conn)
+                .map(|e| (e.stream, e.ordinal, (e.bytes, e.owners.clone())))
+        })
+        .ok_or(UNNAMED)?;
+        let replaying = live.replaying();
         // The canonical form leaves out each snapshot's ordinal; a returned
         // item names the sender's own clients.
         let mut handle = |kind, word: u64| match kind {
@@ -507,10 +443,15 @@ pub(crate) unsafe fn send_item(
                     .copied()
                     .unwrap_or(0),
             ),
-            SHARED => shared_snapshot(
-                word,
-                live.takes.nodes.get(&(word as usize)).copied().unwrap_or(0),
-            ),
+            SHARED => {
+                let ord = live.takes.nodes.get(&(word as usize)).copied().unwrap_or(0);
+                let mut sink = if replaying {
+                    SharedSink::Replay(live)
+                } else {
+                    SharedSink::Live { live, handle: None }
+                };
+                shared_sender_snapshot(word, ord, grants, &mut sink)
+            }
             CAPABILITY | SECRET => item_grants::sent(grants, kind, word),
             // SAFETY: the caller pins and owns the sending item.
             MEDIA => unsafe { hirsel_rt_host::media::snapshot(word, None) },
@@ -518,7 +459,12 @@ pub(crate) unsafe fn send_item(
             _ => Err(CAPABILITY_ITEM),
         };
         // SAFETY: by the contract.
-        unsafe { item_value(&layout, item, None, &mut handle) }.map(|v| (ordinal, v))
+        unsafe { item_value(&layout, item, None, &mut handle) }.map(|value| SendItem {
+            client_ordinal,
+            inbox_stream,
+            conn_ordinal,
+            value,
+        })
     })
 }
 
@@ -606,73 +552,49 @@ unsafe fn item_value(
 
 const CAPABILITY_ITEM: &str = "an item holds a handle whose snapshot this build does not write";
 
-/// A handle that arrives in a value, an item, a helper's entry or its result,
-/// as the receiving unit's snapshot: a client or `Shared` holder takes a new
-/// ordinal at its take, a capability its grant's, designated in
-/// `designations` once the value is written, and a `Secret` a new ordinal
-/// with its designation unchanged, a TCP socket or listener a new ordinal,
-/// which its attach in the unit at cell `at` names (`sockets` carries it).
-#[allow(clippy::too_many_arguments)]
-pub(super) fn arrive(
-    live: &mut Live,
-    at: usize,
-    generation: u32,
-    grants: &[Granted],
-    designations: &mut Vec<item_grants::Designation>,
-    sockets: Option<&CrossingSockets>,
-    kind: u64,
-    word: u64,
-) -> Result<Vec<u8>, &'static str> {
-    match kind {
-        CLIENT => {
-            let o = live.unit_object();
-            live.takes.clients.insert(word as usize, o);
-            client_snapshot(word, o)
-        }
-        SHARED => {
-            let o = live.unit_object();
-            live.takes.nodes.insert(word as usize, o);
-            shared_snapshot(word, o)
-        }
-        CAPABILITY | SECRET => {
-            item_grants::arrived(live, generation, grants, kind, word, designations)
-        }
-        MEDIA => {
-            let ordinal = live.unit_object();
-            // SAFETY: the arriving value transfers exclusive ownership.
-            unsafe { hirsel_rt_host::media::snapshot(word, Some(ordinal)) }
-        }
-        SOCKET => crossing::arrived(live, at, generation, sockets, word),
-        _ => Err(CAPABILITY_ITEM),
-    }
-}
-
 /// A send, or why it is not recorded: `CONN_SEND` or `CONN_TRY_SEND` as an
-/// `OP` with its outcome, or a waiting `CONN_SEND`'s `ISSUE` (`waiting` its id).
+/// `OP` with its `(outcome, send_seq)`, or a waiting `CONN_SEND`'s `ISSUE` (`waiting` its id).
 #[unsafe(export_name = "hirsel_rt_recording_send")]
 pub(crate) fn send(
     group: Option<Group>,
     op: u8,
-    item: Result<(u64, Vec<u8>), &'static str>,
-    outcome: Option<u64>,
+    item: Result<SendItem, &'static str>,
+    outcome: Option<(u64, u64)>,
     waiting: Option<u32>,
 ) {
     let mut mounts = Vec::new();
     recording(group, |live| {
-        let (object, value) = match item {
+        let SendItem {
+            client_ordinal: object,
+            inbox_stream,
+            conn_ordinal,
+            value,
+        } = match item {
             Ok(item) => item,
             Err(why) => return live.cut(why),
         };
         let canonical = format::Value::decode(&value)
             .map(|v| {
                 mounts = v.dir_mounts();
+                mounts.extend(shared_dir_mounts(&v.shared_digests()));
                 v.canonical()
             })
             .unwrap_or_default();
         let args = Args::of_parts(&[&canonical]);
         let task = group.map_or(0, |g| g.task);
-        if let Some(value) = outcome {
-            live.unit_op(task, op, object, args, value);
+        if let Some((status_value, send_seq)) = outcome {
+            live.unit_op(
+                task,
+                op,
+                object,
+                args,
+                status_value,
+                Some(format::SendMeta {
+                    inbox_stream,
+                    conn_ordinal,
+                    send_seq,
+                }),
+            );
             return;
         }
         let Some(id) = waiting else { return };
@@ -682,6 +604,10 @@ pub(crate) fn send(
             op,
             object,
             args,
+            send_target: Some(format::SendTarget {
+                inbox_stream,
+                conn_ordinal,
+            }),
         };
         let Some(rec) = live.side.record() else {
             return;
@@ -700,12 +626,21 @@ pub(crate) fn spawn(group: Option<Group>, key: usize, helper_stream: u32, args: 
         let Some(args) = args else {
             return live.cut("a spawn whose helper's entry is not recorded");
         };
-        mounts = super::helper::spawn_mounts(args);
+        let (direct_mounts, digests) = super::helper::spawn_mounts_and_digests(args);
+        mounts = direct_mounts;
+        mounts.extend(shared_dir_mounts(&digests));
         let args = Args::of_parts(&[args]);
         let ordinal = live.unit_object();
         live.takes.helpers.insert(key, ordinal);
         let task = group.map_or(0, |g| g.task);
-        live.unit_op(task, op::UNIT_SPAWN, 0, args, u64::from(helper_stream));
+        live.unit_op(
+            task,
+            op::UNIT_SPAWN,
+            0,
+            args,
+            u64::from(helper_stream),
+            None,
+        );
     });
     dir_grants::mounts::crossed(group, &mounts);
 }
@@ -716,7 +651,14 @@ pub(crate) fn cancel(group: Option<Group>, key: usize) {
     recording(group, |live| {
         if let Some(&ordinal) = live.takes.helpers.get(&key) {
             let task = group.map_or(0, |g| g.task);
-            live.unit_op(task, op::UNIT_CANCEL, ordinal, Args::Literal(Vec::new()), 0);
+            live.unit_op(
+                task,
+                op::UNIT_CANCEL,
+                ordinal,
+                Args::Literal(Vec::new()),
+                0,
+                None,
+            );
         }
     });
 }
@@ -780,6 +722,8 @@ pub(crate) unsafe fn take(group: Option<Group>, pump: bool, arrival: Arrival<'_>
                 content,
                 files,
                 sockets,
+                sender_stream,
+                send_seq,
             } => {
                 let registry = registry_of(files);
                 let generation = group.map_or(0, |g| g.generation);
@@ -794,6 +738,7 @@ pub(crate) unsafe fn take(group: Option<Group>, pump: bool, arrival: Arrival<'_>
                             grants,
                             &mut designations,
                             sockets,
+                            None,
                             kind,
                             word,
                         )
@@ -819,7 +764,12 @@ pub(crate) unsafe fn take(group: Option<Group>, pump: bool, arrival: Arrival<'_>
                 let Ok(value) = format::Value::decode(&value) else {
                     return live.cut(UNDECODED);
                 };
-                TakeBody::encode(&format::Arrival::Item(ordinal, value))
+                TakeBody::encode(&format::Arrival::Item(
+                    ordinal,
+                    sender_stream,
+                    send_seq,
+                    value,
+                ))
             }
             Arrival::Close(conn) | Arrival::SealAnswer(conn) => {
                 let Some(ordinal) = ordinal(conn) else {
@@ -831,13 +781,13 @@ pub(crate) unsafe fn take(group: Option<Group>, pump: bool, arrival: Arrival<'_>
                     format::Arrival::SealAnswer(ordinal)
                 })
             }
-            Arrival::Settlement(id, outcome) => {
+            Arrival::Settlement(id, outcome, send_seq) => {
                 let Some((position, closed)) = live.takes.sends.remove(&id) else {
                     return;
                 };
                 value = closed;
                 let settlement = match outcome {
-                    0 => format::Settlement::Accepted,
+                    0 => format::Settlement::Accepted(send_seq),
                     1 => match format::Value::decode(&value) {
                         Ok(value) => format::Settlement::Closed(value),
                         Err(_) => return live.cut(UNDECODED),
@@ -876,7 +826,7 @@ pub(crate) unsafe fn take(group: Option<Group>, pump: bool, arrival: Arrival<'_>
                     let mut ordinals = Vec::with_capacity(end.handles.len());
                     let at = cell_at(group);
                     for &(kind, word) in &end.handles {
-                        let snapshot = match arrive(
+                        let ordinal = match arrive_flattened_ordinal(
                             live,
                             at,
                             generation,
@@ -886,13 +836,9 @@ pub(crate) unsafe fn take(group: Option<Group>, pump: bool, arrival: Arrival<'_>
                             kind,
                             word,
                         ) {
-                            Ok(snapshot) => snapshot,
+                            Ok(ordinal) => ordinal,
                             Err(why) => return live.cut(why),
                         };
-                        // A returning Clock can already have an ordinal here.
-                        let ordinal = format::Cursor::new(&snapshot[1..])
-                            .varint()
-                            .expect("an arrived snapshot's ordinal");
                         ordinals.push(ordinal);
                     }
                     let written = format::Value::decode(written).expect("a written result");

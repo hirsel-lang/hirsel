@@ -31,6 +31,8 @@ pub(super) struct Run {
     chooser: format::Chooser,
     origin: (Inner, Vec<u8>),
     streams: BTreeMap<u32, String>,
+    skipped_streams: std::collections::BTreeSet<u32>,
+    blobs: std::sync::Arc<blobs::BlobStore>,
     alone: bool,
 }
 
@@ -41,6 +43,8 @@ impl Run {
             chooser: replay.stored.chooser,
             origin: replay.origin.clone(),
             streams: replay.streams.clone(),
+            skipped_streams: replay.skipped_streams.clone(),
+            blobs: std::sync::Arc::clone(&replay.blobs),
             alone: replay.unit.is_some(),
         }
     }
@@ -164,12 +168,16 @@ unsafe fn open(
         stream,
         provider: cell.provider,
         generation,
+        blobs: &run.blobs,
+        // SAFETY: `context` is the root's live context for this run.
+        run_config: unsafe { (*context).run },
     };
     let mut word = |kind: u64, c: &mut format::Cursor<'_>| arrived(&mut live, at, kind, c);
     let span = (x.at as usize, x.len as usize);
     let data = match packed(body.value.bytes(), flat, span, &owners[1..], &mut word) {
         Ok(data) => data,
         Err(Unpacked::Layout) => return Err(at_zero(Fault::Corrupt)),
+        Err(Unpacked::Fault(fault)) => return Err(at_zero(fault)),
         Err(Unpacked::MissingCode) => {
             let fault = Fault::Diverged(Divergence {
                 at: 0,
@@ -193,6 +201,8 @@ unsafe fn open(
         stream,
         unit,
         streams: run.streams.clone(),
+        skipped_streams: run.skipped_streams.clone(),
+        blobs: std::sync::Arc::clone(&run.blobs),
         alone: run.alone,
         spawns: 0,
     }));
@@ -274,7 +284,10 @@ impl ReplayInput {
         let (chosen, _) = self.chosen()?;
         let mut streams = Vec::new();
         for (&stream, unit) in &self.streams {
-            if stream == 0 || self.unit.is_some() && stream != chosen {
+            if stream == 0
+                || self.skipped_streams.contains(&stream)
+                || self.unit.is_some() && stream != chosen
+            {
                 continue;
             }
             let blocks = self.index.take(stream).expect("an indexed stream");

@@ -375,7 +375,10 @@ impl super::Body {
                     }
                 )
             }
+            #[cfg(not(feature = "record"))]
             Body::Settlement(_, Settle::Accepted(cs)) => amounts(cs),
+            #[cfg(feature = "record")]
+            Body::Settlement(_, Settle::Accepted(accepted)) => amounts(&accepted.0),
             Body::Settlement(_, Settle::Closed(v) | Settle::Withdrawn(v)) => {
                 format!("{} bytes", v.bytes())
             }

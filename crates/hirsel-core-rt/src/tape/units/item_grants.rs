@@ -58,6 +58,9 @@ pub(in crate::tape) enum CrossGrant {
     VirtualClock(clock_grants::Home),
     /// Tag 14: a Dir of a served mount, by its name there.
     ServedDir(dir_grants::Dir),
+    /// Tag 15: a marker capability (`Foreign` or `Telemetry`) identified by
+    /// entry requirement slot index.
+    Marker { kind: GrantKind, slot_index: u64 },
 }
 
 impl CrossGrant {
@@ -180,6 +183,24 @@ unsafe fn grant(
         }
         // SAFETY: idx < run.capabilities_len.
         let entry = unsafe { &*run.capabilities.add(idx) };
+        if let Some(kind @ (GrantKind::Foreign | GrantKind::Telemetry)) =
+            GrantKind::from_tag(entry.kind)
+        {
+            let mut slot_index = 0u64;
+            for i in 0..idx {
+                // SAFETY: i < idx < run.capabilities_len.
+                if unsafe { (*run.capabilities.add(i)).kind } == entry.kind {
+                    slot_index += 1;
+                }
+            }
+            return Ok(Grant {
+                grant: CrossGrant::Marker { kind, slot_index },
+                inner: None,
+                exec: None,
+                replay_net: None,
+                dir_read_only: false,
+            });
+        }
         if entry.provider.is_null() {
             return Err(UNGRANTED);
         }
@@ -252,6 +273,7 @@ unsafe fn grant(
         .flatten();
     let grant = match live.grants.get(&o).cloned() {
         Some(grant @ CrossGrant::Homed { .. }) => grant,
+        Some(grant @ CrossGrant::Marker { .. }) => grant,
         Some(grant @ CrossGrant::ServedDir(dir)) => {
             if live.side.mode() == Mode::Record
                 && inner.is_none_or(|source| {
@@ -431,6 +453,12 @@ fn snapshot(ordinal: u64, held: &Held) -> Vec<u8> {
                 }
                 .put(&mut out);
             }
+            CrossGrant::Marker { kind, slot_index } => {
+                out.push(format::MARKER_CAPABILITY);
+                put_varint(&mut out, ordinal);
+                out.push(*kind as u8);
+                put_varint(&mut out, *slot_index);
+            }
             CrossGrant::Granted { kind, stored } => granted(&mut out, ordinal, *kind, stored),
             CrossGrant::Cred { stored, .. } => {
                 granted(&mut out, ordinal, GrantKind::Cred, stored);
@@ -531,6 +559,10 @@ pub(in crate::tape) fn arrived(
             ordinal
         };
         return Ok(snapshot(ordinal as u64, held));
+    }
+    if matches!(g.grant, CrossGrant::Marker { .. }) {
+        let ordinal = live.unit_object();
+        return Ok(snapshot(ordinal, held));
     }
     live.objects.push(Object {
         inner: g.inner,

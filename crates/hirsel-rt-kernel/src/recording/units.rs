@@ -9,7 +9,20 @@ use crate::{
 };
 use hirsel_rt_reactor::Sockets;
 
+/// A prepared send item: its client ordinal, destination inbox `(inbox_stream, conn_ordinal)`,
+/// and the item's wire value bytes.
+pub struct SendItem {
+    pub client_ordinal: u64,
+    pub inbox_stream: u32,
+    pub conn_ordinal: u64,
+    pub value: Vec<u8>,
+}
+
 unsafe extern "Rust" {
+    /// The running unit's stream number (0 for root or no tape).
+    #[link_name = "hirsel_rt_recording_current_stream"]
+    pub safe fn current_stream() -> u32;
+
     /// `shared.new`: the node's ordinal in its home stream, and its payload's
     /// layout for the snapshots that carry it out.
     #[link_name = "hirsel_rt_recording_shared_new"]
@@ -48,13 +61,13 @@ unsafe extern "Rust" {
     pub safe fn conn_freed(conn: usize);
 
     /// A send, or why it is not recorded: `CONN_SEND` or `CONN_TRY_SEND` as an
-    /// `OP` with its outcome, or a waiting `CONN_SEND`'s `ISSUE` (`waiting` its id).
+    /// `OP` with its `(outcome, send_seq)`, or a waiting `CONN_SEND`'s `ISSUE` (`waiting` its id).
     #[link_name = "hirsel_rt_recording_send"]
     pub safe fn send(
         group: Option<Group>,
         op: u8,
-        item: Result<(u64, Vec<u8>), &'static str>,
-        outcome: Option<u64>,
+        item: Result<SendItem, &'static str>,
+        outcome: Option<(u64, u64)>,
         waiting: Option<u32>,
     );
 
@@ -63,10 +76,10 @@ unsafe extern "Rust" {
     pub safe fn cancel(group: Option<Group>, key: usize);
 
     /// A send's item as a value, from the sender's live item; with the client's
-    /// ordinal, or why the send is not recorded. Its capability words resolve
-    /// through `context`, the sending unit's own: a context without host files
-    /// (a model unit) resolves none, and a capability word left unresolved cuts
-    /// the send.
+    /// ordinal and target inbox, or why the send is not recorded. Its capability
+    /// words resolve through `context`, the sending unit's own: a context without
+    /// host files (a model unit) resolves none, and a capability word left
+    /// unresolved cuts the send.
     /// # Safety
     /// `item` is the client's connection's initialized item; `context` is live.
     #[link_name = "hirsel_rt_recording_send_item"]
@@ -77,7 +90,7 @@ unsafe extern "Rust" {
         conn: usize,
         item: *const u8,
         sockets: Option<&CrossingSockets>,
-    ) -> Option<Result<(u64, Vec<u8>), &'static str>>;
+    ) -> Option<Result<SendItem, &'static str>>;
 
     /// One `TAKE`, at a scheduler pump or the in-operation point last reached.
     /// # Safety
@@ -144,11 +157,13 @@ pub enum Arrival<'a> {
         files: *mut Sockets,
         /// The item's sockets in transit.
         sockets: Option<&'a CrossingSockets>,
+        sender_stream: u32,
+        send_seq: u64,
     },
     Close(usize),
     SealAnswer(usize),
-    /// A waiting send's settlement: 0 `Accepted`, 1 `Closed`, 2 `Withdrawn`.
-    Settlement(u32, u8),
+    /// A waiting send's settlement: 0 `Accepted` (with `send_seq`), 1 `Closed`, 2 `Withdrawn`.
+    Settlement(u32, u8, u64),
     HelperEnd {
         key: usize,
         outcome: &'a Result<EndTake, &'static str>,
@@ -173,7 +188,7 @@ pub enum Arrival<'a> {
 
 /// A replaying unit's operations, checked against its own stream.
 pub mod replay {
-    use super::{Due, Group, ReplayedSend, Sockets};
+    use super::{Due, Group, ReplayedSend, SendItem, Sockets};
 
     unsafe extern "Rust" {
         /// A replayed `UNIT_SPAWN` with its arguments, or why this build does not
@@ -214,7 +229,7 @@ pub mod replay {
         pub safe fn send(
             group: Option<Group>,
             op: u8,
-            item: Result<(u64, Vec<u8>), &'static str>,
+            item: Result<SendItem, &'static str>,
         ) -> Option<ReplayedSend>;
 
         /// End the replay at what this build does not replay of a take.
@@ -305,10 +320,14 @@ pub enum Due {
     Notice { conn: usize, notice: Notice },
     /// A `Shared` node homed in this unit, by its address, to clean now.
     SharedRelease(usize),
-    /// A kept survivor charge from an ended helper, to refund now.
+    /// A kept survivor charge from an ended helper, to refund now. For a
+    /// `Shared` survivor, `shared_stand_ins` holds any stand-in node addresses
+    /// in this unit matching `(home_stream, home_ordinal)` so nested `Shared`
+    /// releases replay their exact take points.
     ReleaseSurvivor {
         payer: crate::funding::Payer,
         bytes: u64,
+        shared_stand_ins: Vec<usize>,
     },
     /// A waiting send's recorded settlement: its synthetic id and outcome.
     Settlement { id: u32, outcome: SettlementOutcome },

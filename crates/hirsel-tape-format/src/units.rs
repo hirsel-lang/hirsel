@@ -1,8 +1,15 @@
 //! The format-14 bodies carried by helper headers, TAKE and helper END.
-use super::{Corrupt, Cursor, EndKind, PAYLOAD_CHUNK, put_payload, put_varint};
+use super::{Corrupt, Cursor, EndKind, put_varint};
+
+#[path = "units_entry.rs"]
+mod entry;
+pub use entry::{Entry, EntryBody, HelperEnding};
+pub(super) use entry::{carrier, put_carrier};
 
 /// Capability snapshot carrying a home stream and object ordinal.
 pub const HOMED_CAPABILITY: u8 = 13;
+/// Capability snapshot carrying an entry marker (`Foreign` or `Telemetry`) and slot index.
+pub const MARKER_CAPABILITY: u8 = 15;
 const CLOCK_KIND: u8 = 2;
 
 /// The stream and ordinal assigned to a virtual Clock at construction.
@@ -58,7 +65,8 @@ impl TakePoint {
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum Arrival<'a> {
-    Item(u64, Value<'a>),
+    /// Inbox ordinal, sender stream, per-(sender, inbox) FIFO send sequence, and value.
+    Item(u64, u32, u64, Value<'a>),
     Close(u64),
     SealAnswer(u64),
     Settlement(u64, Settlement<'a>),
@@ -118,7 +126,8 @@ pub enum Taken<'a> {
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum Settlement<'a> {
-    Accepted,
+    /// Accepted waiting send with its assigned per-(sender, inbox) FIFO sequence.
+    Accepted(u64),
     Closed(Value<'a>),
     Withdrawn,
 }
@@ -321,9 +330,14 @@ impl<'a> Value<'a> {
         self.0
     }
 
-    /// The served Dir mounts held by this value, in part order.
+    /// The served Dir mounts held directly by this value, in part order.
     pub fn dir_mounts(&self) -> Vec<super::DirMount> {
         dir_mounts(self.0, true)
+    }
+
+    /// The `BLOB_STREAM` SHA-256 digests referenced by `Shared` snapshots in this value.
+    pub fn shared_digests(&self) -> Vec<[u8; 32]> {
+        shared_digests(self.0, true)
     }
 
     pub fn canonical(&self) -> Vec<u8> {
@@ -333,10 +347,14 @@ impl<'a> Value<'a> {
         scan_value(
             &mut c,
             true,
-            |ordinal_start, ordinal_end| {
-                canonical.extend_from_slice(&self.0[start..ordinal_start]);
-                start = ordinal_end;
+            |span| {
+                let (s, e) = match span {
+                    OrdinalSpan::Replace(s, e) | OrdinalSpan::Strip(s, e) => (s, e),
+                };
+                canonical.extend_from_slice(&self.0[start..s]);
+                start = e;
             },
+            |_| {},
             |_| {},
         )
         .ok()
@@ -345,9 +363,10 @@ impl<'a> Value<'a> {
         canonical
     }
 
-    /// This value with its snapshot ordinals, in the order they are written,
-    /// replaced by `ordinals`: the receiving unit's form of a value whose
-    /// sender wrote ordinal 0 in each.
+    /// This value with its snapshot ordinals (including nested `Shared`
+    /// receiver ordinals), in the order they are written, replaced by
+    /// `ordinals`: the receiving unit's form of a value whose sender wrote
+    /// ordinal 0 in each.
     pub fn with_ordinals(&self, ordinals: &[u64]) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.0.len());
         let mut start = 0;
@@ -355,11 +374,14 @@ impl<'a> Value<'a> {
         scan_value(
             &mut Cursor::new(self.0),
             true,
-            |ordinal_start, ordinal_end| {
-                out.extend_from_slice(&self.0[start..ordinal_start]);
-                put_varint(&mut out, *next.next().expect("an ordinal per snapshot"));
-                start = ordinal_end;
+            |span| {
+                if let OrdinalSpan::Replace(s, e) = span {
+                    out.extend_from_slice(&self.0[start..s]);
+                    put_varint(&mut out, *next.next().expect("an ordinal per snapshot"));
+                    start = e;
+                }
             },
+            |_| {},
             |_| {},
         )
         .ok()
@@ -370,7 +392,7 @@ impl<'a> Value<'a> {
 }
 
 /// A crossed value without receiver-assigned snapshot ordinals.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CanonicalValue<'a>(&'a [u8]);
 
 impl<'a> CanonicalValue<'a> {
@@ -385,6 +407,18 @@ impl<'a> CanonicalValue<'a> {
     pub fn dir_mounts(&self) -> Vec<super::DirMount> {
         dir_mounts(self.0, false)
     }
+
+    /// The `BLOB_STREAM` SHA-256 digests referenced by `Shared` snapshots in this value.
+    pub fn shared_digests(&self) -> Vec<[u8; 32]> {
+        shared_digests(self.0, false)
+    }
+}
+
+enum OrdinalSpan {
+    /// Stripped by `canonical()`, replaced by `with_ordinals()`.
+    Replace(usize, usize),
+    /// Stripped by `canonical()`, preserved verbatim by `with_ordinals()`.
+    Strip(usize, usize),
 }
 
 fn dir_mounts(bytes: &[u8], with_ordinals: bool) -> Vec<super::DirMount> {
@@ -392,43 +426,49 @@ fn dir_mounts(bytes: &[u8], with_ordinals: bool) -> Vec<super::DirMount> {
     scan_value(
         &mut Cursor::new(bytes),
         with_ordinals,
-        |_, _| {},
+        |_| {},
         |mount| mounts.push(mount),
+        |_| {},
     )
     .expect("a checked value");
     mounts
 }
 
+fn shared_digests(bytes: &[u8], with_ordinals: bool) -> Vec<[u8; 32]> {
+    let mut digests = Vec::new();
+    scan_value(
+        &mut Cursor::new(bytes),
+        with_ordinals,
+        |_| {},
+        |_| {},
+        |digest| digests.push(digest),
+    )
+    .expect("a checked value");
+    digests
+}
+
 fn read_canonical_value<'a>(c: &mut Cursor<'a>) -> Result<CanonicalValue<'a>, Corrupt> {
     let start = c.at;
-    scan_value(c, false, |_, _| {}, |_| {})?;
+    scan_value(c, false, |_| {}, |_| {}, |_| {})?;
     Ok(CanonicalValue(&c.bytes[start..c.at]))
 }
 
 fn read_value<'a>(c: &mut Cursor<'a>) -> Result<Value<'a>, Corrupt> {
     let start = c.at;
-    scan_value(c, true, |_, _| {}, |_| {})?;
+    scan_value(c, true, |_| {}, |_| {}, |_| {})?;
     Ok(Value(&c.bytes[start..c.at]))
 }
 
 fn scan_value(
     c: &mut Cursor<'_>,
     with_ordinals: bool,
-    mut skip_ordinal: impl FnMut(usize, usize),
+    mut on_ordinal: impl FnMut(OrdinalSpan),
     mut mount: impl FnMut(super::DirMount),
+    mut digest: impl FnMut([u8; 32]),
 ) -> Result<(), Corrupt> {
     c.bytes()?;
-    let mut left = c.varint()?;
-    let mut parents = Vec::new();
-    loop {
-        if left == 0 {
-            let Some(parent) = parents.pop() else {
-                return Ok(());
-            };
-            left = parent;
-            continue;
-        }
-        left -= 1;
+    let left = c.varint()?;
+    for _ in 0..left {
         match c.u8()? {
             0 => {
                 c.bytes()?;
@@ -443,23 +483,34 @@ fn scan_value(
                 if with_ordinals {
                     let ordinal = c.at;
                     c.varint()?;
-                    skip_ordinal(ordinal, c.at);
+                    on_ordinal(OrdinalSpan::Replace(ordinal, c.at));
                 }
                 if kind == super::SERVED_DIR_CAPABILITY {
                     mount(super::ServedDirGrant::read(c)?.dir.mount);
                     continue;
                 }
-                if snapshot(c, kind)? {
-                    c.bytes()?;
-                    if left != 0 {
-                        parents.push(left);
+                if kind == 1 {
+                    origin(c)?;
+                    let d: [u8; 32] = c.fixed()?;
+                    digest(d);
+                    if with_ordinals {
+                        let count_start = c.at;
+                        let nested = c.varint()?;
+                        on_ordinal(OrdinalSpan::Strip(count_start, c.at));
+                        for _ in 0..nested {
+                            let ord_start = c.at;
+                            c.varint()?;
+                            on_ordinal(OrdinalSpan::Replace(ord_start, c.at));
+                        }
                     }
-                    left = c.varint()?;
+                    continue;
                 }
+                snapshot(c, kind)?;
             }
             _ => return Err(Corrupt),
         }
     }
+    Ok(())
 }
 
 fn tag(c: &mut Cursor<'_>, max: u8) -> Result<u8, Corrupt> {
@@ -496,8 +547,7 @@ fn grant(c: &mut Cursor<'_>) -> Result<super::GrantKind, Corrupt> {
     super::grant::crosses(kind).then_some(kind).ok_or(Corrupt)
 }
 
-/// Returns true when a Shared snapshot continues with a value.
-fn snapshot(c: &mut Cursor<'_>, kind: u8) -> Result<bool, Corrupt> {
+fn snapshot(c: &mut Cursor<'_>, kind: u8) -> Result<(), Corrupt> {
     match kind {
         0 => {
             origin(c)?;
@@ -508,10 +558,6 @@ fn snapshot(c: &mut Cursor<'_>, kind: u8) -> Result<bool, Corrupt> {
                     c.varint()?;
                 }
             }
-        }
-        1 => {
-            origin(c)?;
-            return Ok(true);
         }
         2 => {
             let accepted = tag(c, 1)? == 1;
@@ -595,9 +641,16 @@ fn snapshot(c: &mut Cursor<'_>, kind: u8) -> Result<bool, Corrupt> {
         HOMED_CAPABILITY => {
             ClockHome::read(c)?;
         }
+        MARKER_CAPABILITY => {
+            match super::GrantKind::from_tag(c.u8()?) {
+                Some(super::GrantKind::Foreign | super::GrantKind::Telemetry) => {}
+                _ => return Err(Corrupt),
+            }
+            c.varint()?;
+        }
         _ => return Err(Corrupt),
     }
-    Ok(false)
+    Ok(())
 }
 
 fn credit(c: &mut Cursor<'_>) -> Result<Credit, Corrupt> {
@@ -649,13 +702,13 @@ fn outcome<'a, V>(
 
 fn read_arrival<'a>(c: &mut Cursor<'a>) -> Result<Arrival<'a>, Corrupt> {
     Ok(match c.u8()? {
-        0 => Arrival::Item(c.varint()?, read_value(c)?),
+        0 => Arrival::Item(c.varint()?, c.u32()?, c.varint()?, read_value(c)?),
         1 => Arrival::Close(c.varint()?),
         2 => Arrival::SealAnswer(c.varint()?),
         3 => Arrival::Settlement(
             c.varint()?,
             match c.u8()? {
-                0 => Settlement::Accepted,
+                0 => Settlement::Accepted(c.varint()?),
                 1 => Settlement::Closed(read_value(c)?),
                 2 => Settlement::Withdrawn,
                 _ => return Err(Corrupt),
@@ -725,9 +778,11 @@ impl TakeBody {
     pub fn encode(arrival: &Arrival<'_>) -> Self {
         let mut out = Vec::new();
         match arrival {
-            Arrival::Item(ordinal, value) => {
+            Arrival::Item(ordinal, sender_stream, send_seq, value) => {
                 out.push(0);
                 put_varint(&mut out, *ordinal);
+                out.extend_from_slice(&sender_stream.to_le_bytes());
+                put_varint(&mut out, *send_seq);
                 out.extend_from_slice(value.bytes());
             }
             Arrival::Close(ordinal) | Arrival::SealAnswer(ordinal) => {
@@ -742,7 +797,10 @@ impl TakeBody {
                 out.push(3);
                 put_varint(&mut out, *position);
                 match settlement {
-                    Settlement::Accepted => out.push(0),
+                    Settlement::Accepted(send_seq) => {
+                        out.push(0);
+                        put_varint(&mut out, *send_seq);
+                    }
                     Settlement::Closed(value) => {
                         out.push(1);
                         out.extend_from_slice(value.bytes());
@@ -844,154 +902,4 @@ impl TakeBody {
     pub fn bytes(&self) -> &[u8] {
         &self.0
     }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct HelperEnding {
-    kind: EndKind,
-    /// The outcome, then the unused step grant and the unit's charge, each
-    /// as a varint.
-    body: Vec<u8>,
-}
-
-impl HelperEnding {
-    /// The `END` of a helper whose outcome is `outcome`, whose step grant
-    /// has `residual` unused (MEM-30; 0 for an unbounded helper) and whose
-    /// limit holds `charge` bytes before its owner takes its survivors over.
-    pub fn encode(
-        outcome: &HelperOutcome<'_, CanonicalValue<'_>>,
-        residual: u64,
-        charge: u64,
-    ) -> Self {
-        let mut body = Vec::new();
-        outcome.put(&mut body, |v| v.bytes());
-        put_varint(&mut body, residual);
-        put_varint(&mut body, charge);
-        Self {
-            kind: outcome.kind(),
-            body,
-        }
-    }
-
-    pub fn decode(kind: EndKind, body: Vec<u8>) -> Result<Self, Corrupt> {
-        decode(&body, |c| {
-            let outcome = outcome(c, kind, read_canonical_value)?;
-            c.varint()?;
-            c.varint()?;
-            Ok(outcome)
-        })?;
-        Ok(Self { kind, body })
-    }
-
-    /// The helper's unused step grant.
-    pub fn residual(&self) -> u64 {
-        self.accounts().0
-    }
-
-    /// The bytes the helper's limit held at its end, before its owner took
-    /// its survivors over.
-    pub fn charge(&self) -> u64 {
-        self.accounts().1
-    }
-
-    fn accounts(&self) -> (u64, u64) {
-        decode(&self.body, |c| {
-            outcome(c, self.kind, read_canonical_value)?;
-            Ok((c.varint()?, c.varint()?))
-        })
-        .ok()
-        .expect("a checked helper END")
-    }
-
-    pub fn kind(&self) -> EndKind {
-        self.kind
-    }
-
-    pub fn body(&self) -> &[u8] {
-        &self.body
-    }
-
-    pub fn outcome(&self) -> HelperOutcome<'_, CanonicalValue<'_>> {
-        decode(&self.body, |c| {
-            let outcome = outcome(c, self.kind, read_canonical_value)?;
-            c.varint()?;
-            c.varint()?;
-            Ok(outcome)
-        })
-        .ok()
-        .expect("a checked helper END")
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Entry {
-    pub parent: u32,
-    pub spawn: u64,
-    body: Vec<u8>,
-}
-
-#[derive(Debug, Eq, PartialEq)]
-pub struct EntryBody<'a> {
-    pub descriptor: &'a [u8],
-    pub n: u64,
-    pub bound: Option<u64>,
-    pub value: Value<'a>,
-}
-
-fn read_entry<'a>(c: &mut Cursor<'a>) -> Result<EntryBody<'a>, Corrupt> {
-    let descriptor = c.bytes()?;
-    if descriptor.first() != Some(&hirsel_core_ids::CODE_IDENTITY_VERSION) {
-        return Err(Corrupt);
-    }
-    let n = c.u64()?;
-    let bound = if tag(c, 1)? == 1 {
-        Some(c.u64()?)
-    } else {
-        None
-    };
-    Ok(EntryBody {
-        descriptor,
-        n,
-        bound,
-        value: read_value(c)?,
-    })
-}
-
-impl Entry {
-    pub fn decode(parent: u32, spawn: u64, body: Vec<u8>) -> Result<Self, Corrupt> {
-        decode(&body, read_entry)?;
-        Ok(Self {
-            parent,
-            spawn,
-            body,
-        })
-    }
-
-    pub fn body(&self) -> EntryBody<'_> {
-        decode(&self.body, read_entry)
-            .ok()
-            .expect("a checked helper entry")
-    }
-
-    pub fn encode(&self, out: &mut Vec<u8>) -> Vec<&[u8]> {
-        out.extend_from_slice(&self.parent.to_le_bytes());
-        out.extend_from_slice(&self.spawn.to_le_bytes());
-        let mut rest = Vec::new();
-        put_carrier(out, &self.body, &mut rest);
-        rest
-    }
-}
-
-pub(super) fn put_carrier<'a>(out: &mut Vec<u8>, body: &'a [u8], rest: &mut Vec<&'a [u8]>) {
-    put_varint(out, body.len() as u64);
-    put_payload(out, body, rest);
-}
-
-pub(super) fn carrier<'a>(c: &mut Cursor<'a>) -> Result<(usize, &'a [u8]), Corrupt> {
-    let total = usize::try_from(c.varint()?).map_err(|_| Corrupt)?;
-    let first = c.bytes()?;
-    if first.is_empty() || first.len() > total.min(PAYLOAD_CHUNK) {
-        return Err(Corrupt);
-    }
-    Ok((total, first))
 }

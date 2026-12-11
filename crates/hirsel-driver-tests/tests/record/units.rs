@@ -8,6 +8,7 @@ mod imports;
 mod kinds;
 mod refunds;
 mod roots;
+mod shared_blobs;
 mod sockets;
 mod steps;
 mod variants;

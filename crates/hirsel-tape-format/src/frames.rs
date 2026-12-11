@@ -82,6 +82,17 @@ impl Encoder {
         rest: &mut Vec<&'f [u8]>,
     ) -> Result<(), Corrupt> {
         let done_op = match f {
+            Frame::Issue {
+                op, send_target, ..
+            } => {
+                let is_send = *op == op::CONN_SEND;
+                if send_target.is_some() != is_send
+                    || send_target.is_some_and(|t| t.conn_ordinal == 0)
+                {
+                    return Err(Corrupt);
+                }
+                0
+            }
             Frame::Done { task, out: o, .. } => {
                 let op = *self.issued.get(task).ok_or(Corrupt)?;
                 o.encodable(op)?;
@@ -117,12 +128,17 @@ impl Encoder {
                 op,
                 object,
                 args,
+                send_target,
             } => {
                 out.push(F_ISSUE);
                 self.task(out, start, *task);
                 out.push(*op);
                 put_varint(out, *object);
                 args.encode(out);
+                if let Some(target) = send_target {
+                    out.extend_from_slice(&target.inbox_stream.to_le_bytes());
+                    put_varint(out, target.conn_ordinal);
+                }
                 self.issued.insert(*task, *op);
                 if *op == op::CONN_SEND {
                     self.positions.insert(self.position, *task);
@@ -475,10 +491,21 @@ impl Decoder {
                     {
                         return Err(Corrupt);
                     }
-                    if op == op::CONN_SEND {
+                    let send_target = if op == op::CONN_SEND {
+                        let inbox_stream = c.u32()?;
+                        let conn_ordinal = c.varint()?;
+                        if conn_ordinal == 0 {
+                            return Err(Corrupt);
+                        }
                         self.positions
                             .insert(self.position.checked_add(1).ok_or(Corrupt)?, task);
-                    }
+                        Some(SendTarget {
+                            inbox_stream,
+                            conn_ordinal,
+                        })
+                    } else {
+                        None
+                    };
                     if self.issued.insert(task, op).is_some() {
                         return Err(Corrupt);
                     }
@@ -487,6 +514,7 @@ impl Decoder {
                         op,
                         object,
                         args,
+                        send_target,
                     }
                 }
                 F_DONE => {

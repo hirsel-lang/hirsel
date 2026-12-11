@@ -9,16 +9,17 @@ use std::convert::Infallible;
 const ID: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 
 fn root_header() -> Vec<u8> {
-    // The published example, including the published check.
-    [
-        b"\x00HTB\0\0\0\0\0\0\0\0\0\0\0\0\x4b\0\0\0\x22\0\x01".as_slice(),
-        &ID,
-        &[0; 37],
-        b"\0\0\x01\0\0\0\0\0",
-        &[0; 11],
-        b"\x24\xce\x81\xc7\x20\xca\x68\x74",
-    ]
-    .concat()
+    // Format 35 root block 0.
+    sealed(
+        [
+            b"\x00HTB\0\0\0\0\0\0\0\0\0\0\0\0\x4b\0\0\0\x23\0\x01".as_slice(),
+            &ID,
+            &[0; 37],
+            b"\0\0\x01\0\0\0\0\0",
+            &[0; 11],
+        ]
+        .concat(),
+    )
 }
 
 const EXAMPLE_END: &[u8] = b"\x02HTB\0\0\0\0\x01\0\0\0\0\0\0\0\x1d\0\0\0\x4e\0\0\x0b\x0b\x09\0\0\x30\0\0\0\0\0\0\0\x1f\0\0\x0a\0\0\0\x04\0\0\0\0\0\x85\x94\xa8\x3f\xe2\x16\x57\x95";
@@ -282,7 +283,7 @@ fn take_cases() {
         assert_eq!(Encoder::default().frame(&decoded[0]), Ok((bytes, vec![])));
     }
     let mut decoder = Decoder::default();
-    let item = take(1, &[0, 7, 1, 0x42, 0]);
+    let item = take(1, &[0, 7, 3, 0, 0, 0, 9, 1, 0x42, 0]);
     let decoded = decoder.block(&item, false).unwrap();
     let [
         Frame::Take {
@@ -294,16 +295,16 @@ fn take_cases() {
     else {
         panic!("{decoded:?}")
     };
-    let Arrival::Item(7, val) = body.arrival() else {
+    let Arrival::Item(7, 3, 9, val) = body.arrival() else {
         panic!("{body:?}")
     };
     assert_eq!(val.bytes(), &[1, 0x42, 0]);
 
-    let issue = [0x11, 7, 165, 2, 0];
+    let issue = [0x11, 7, 165, 2, 0, 3, 0, 0, 0, 4];
     let returned = [1, 0x42, 0];
     for (settled, expected) in [
         (&[3, 1, 2][..], Settlement::Withdrawn),
-        (&[3, 1, 0][..], Settlement::Accepted),
+        (&[3, 1, 0, 5][..], Settlement::Accepted(5)),
         (
             &[3, 1, 1, 1, 0x42, 0],
             Settlement::Closed(Value::decode(&returned).unwrap()),
@@ -325,9 +326,16 @@ fn take_cases() {
         Decoder::default().block(&take(1, &[3, 1, 2]), false),
         Err(Corrupt)
     );
-    // An `Accepted` settlement carries nothing after its outcome.
+    // An `Accepted` settlement carries `send_seq` and nothing after it.
     assert_eq!(
-        Decoder::default().block(&[issue.as_slice(), &take(1, &[3, 1, 0, 0])].concat(), false),
+        Decoder::default().block(&[issue.as_slice(), &take(1, &[3, 1, 0])].concat(), false),
+        Err(Corrupt)
+    );
+    assert_eq!(
+        Decoder::default().block(
+            &[issue.as_slice(), &take(1, &[3, 1, 0, 5, 0])].concat(),
+            false
+        ),
         Err(Corrupt)
     );
 
@@ -335,7 +343,7 @@ fn take_cases() {
         &b"\x0b"[..],
         // A shared take's bytes are never empty.
         b"\x0a\x03\x07\0\0",
-        b"\0\x07\0\x01\x01\x0d\0",
+        b"\0\x07\0\0\0\0\0\0\x01\x01\x0d\0",
         b"\x04\0\0\0\0\0\x01\x08\0\0\0\0\0\0\0\0\0",
         // Cause kind 9 is past Stack.
         b"\x04\x03\x01\x01\x09\0\0\0\0\0\0\0\0\0",
@@ -349,19 +357,19 @@ fn take_cases() {
         Decoder::default().block(&take(2, &[8]), false),
         Err(Corrupt)
     );
-    let mut listener = vec![0, 7, 0, 1, 1, 3, 1, 1];
+    let mut listener = vec![0, 7, 0, 0, 0, 0, 0, 0, 1, 1, 3, 1, 1];
     listener.extend([0; 19]);
     // A malformed direction inside a continued value corrupts just its stream.
     let first = [
-        vec![14, 0, 0, listener.len() as u8, 7],
-        listener[..7].to_vec(),
+        vec![14, 0, 0, listener.len() as u8, 12],
+        listener[..12].to_vec(),
     ]
     .concat();
-    let mut continuation = vec![9, 1, listener[7]];
+    let mut continuation = vec![9, 1, listener[12]];
     let mut decoder = Decoder::default();
     assert_eq!(decoder.block(&first, false), Ok(vec![]));
     assert_eq!(decoder.block(&continuation, false), Ok(vec![]));
-    continuation = [vec![9, 19], listener[8..].to_vec()].concat();
+    continuation = [vec![9, 19], listener[13..].to_vec()].concat();
     assert_eq!(decoder.block(&continuation, false), Err(Corrupt));
 
     // Each survivor names its stream before its ordinal, so one kept from a
@@ -412,15 +420,18 @@ fn take_cases() {
 }
 
 fn unit_ops() {
-    for (op, object, args, value) in [
-        (164, 0, &[1][..], 3),
-        (165, 2, &[2], 1),
-        (166, 3, &[3], 2),
-        (167, 4, &[], 0),
+    for (op, object, args, value, send_tail) in [
+        (164, 0, &[1][..], 3, &[][..]),
+        (165, 2, &[2], 0, &[5, 0, 0, 0, 4, 7]),
+        (165, 2, &[2], 1, &[5, 0, 0, 0, 4, 0]),
+        (166, 3, &[3], 2, &[5, 0, 0, 0, 4, 0]),
+        (167, 4, &[], 0, &[]),
     ] {
         let mut wire = vec![0x13, 0, op, object, args.len() as u8];
         wire.extend(args);
+        let status = wire.len();
         wire.extend([0, value]);
+        wire.extend(send_tail);
         let frames = Decoder::default().block(&wire, false).unwrap();
         let [
             Frame::Op {
@@ -438,19 +449,22 @@ fn unit_ops() {
             (op, u64::from(object), Status::Ok, u64::from(value))
         );
         assert_eq!(Encoder::default().frame(&frames[0]).unwrap().0, wire);
-        let status = wire.len() - 2;
         wire[status] = 2;
         assert_eq!(Decoder::default().block(&wire, false), Err(Corrupt));
     }
 
     for wire in [
-        [0x13, 0, 164, 1, 0, 0, 3],
-        [0x13, 0, 164, 0, 0, 0, 0],
-        [0x13, 0, 165, 1, 0, 0, 2],
-        [0x13, 0, 166, 1, 0, 0, 3],
-        [0x13, 0, 167, 1, 0, 0, 1],
+        &[0x13, 0, 164, 1, 0, 0, 3][..],
+        &[0x13, 0, 164, 0, 0, 0, 0],
+        &[0x13, 0, 165, 1, 0, 0, 2, 0, 0, 0, 0, 1, 0],
+        &[0x13, 0, 166, 1, 0, 0, 3, 0, 0, 0, 0, 1, 0],
+        // conn_ordinal 0 is rejected.
+        &[0x13, 0, 165, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+        // Non-zero send_seq when value != 0 is rejected.
+        &[0x13, 0, 165, 1, 0, 0, 1, 0, 0, 0, 0, 1, 1],
+        &[0x13, 0, 167, 1, 0, 0, 1],
     ] {
-        assert_eq!(Decoder::default().block(&wire, false), Err(Corrupt));
+        assert_eq!(Decoder::default().block(wire, false), Err(Corrupt));
     }
 }
 
@@ -765,7 +779,7 @@ fn header_kinds_and_choosers(published: &[u8]) {
 }
 
 #[test]
-fn format_34_bytes_rl6() {
+fn format_35_bytes_rl6() {
     let root = root_header();
     let source = [root.clone(), EXAMPLE_END.to_vec()].concat();
     let (mut index, header) = Index::open(read(&source)).unwrap();
@@ -809,7 +823,7 @@ fn format_34_bytes_rl6() {
     root_end_kinds();
     header_kinds_and_choosers(&root[BLOCK_HEAD..root.len() - 8]);
 
-    for version in [20, 21, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33] {
+    for version in [20, 21, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34] {
         let mut old = root[..root.len() - 8].to_vec();
         old[20] = version;
         assert!(matches!(

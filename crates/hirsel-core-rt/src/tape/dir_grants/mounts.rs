@@ -193,6 +193,7 @@ pub(in crate::tape) fn crossed(
                                     op: PORT_NEXT,
                                     object: ordinal as u64,
                                     args: args.clone(),
+                                    send_target: None,
                                 };
                                 live.schedule.last = live.schedule.events;
                                 live.schedule.events += 1;

@@ -503,7 +503,10 @@ pub struct Names {
 }
 
 pub(crate) enum Settle {
+    #[cfg(not(feature = "record"))]
     Accepted(Vec<Credit>),
+    #[cfg(feature = "record")]
+    Accepted(Box<(Vec<Credit>, u64)>),
     Closed(Value),
     Withdrawn(Value),
 }
@@ -653,6 +656,8 @@ impl ArrivalRef {
             },
             #[cfg(feature = "record")]
             connection: None,
+            #[cfg(feature = "record")]
+            send_seq: 0,
         }
     }
 }
@@ -705,6 +710,9 @@ pub struct TakeInfo {
     /// Keep a notice's connection named until the recorder observes the take.
     #[cfg(feature = "record")]
     connection: Option<Arc<ConnCore>>,
+    /// For `Took::Accepted`: the per-(sender, inbox) FIFO send sequence assigned when served.
+    #[cfg(feature = "record")]
+    pub(crate) send_seq: u64,
 }
 
 #[cfg(feature = "unit-check")]

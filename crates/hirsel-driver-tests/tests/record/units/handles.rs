@@ -132,10 +132,10 @@ fn rl9_net_crosses_in_an_item_and_an_entry() {
         assert_eq!(
             takes,
             [
-                [vec![0, g + 2], net(g + 4, &granted)].concat(),
-                [vec![0, g + 2], net(g + 5, &narrowed)].concat(),
-                [vec![0, g + 2], net(g + 7, &empty)].concat(),
-                [vec![0, g + 2], net(g + 8, &empty)].concat(),
+                [vec![0, g + 2, 0, 0, 0, 0, 0], net(g + 4, &granted)].concat(),
+                [vec![0, g + 2, 0, 0, 0, 0, 1], net(g + 5, &narrowed)].concat(),
+                [vec![0, g + 2, 0, 0, 0, 0, 2], net(g + 7, &empty)].concat(),
+                [vec![0, g + 2, 0, 0, 0, 0, 3], net(g + 8, &empty)].concat(),
             ],
             "{backend:?}: takes"
         );
@@ -320,8 +320,8 @@ fn rl9_env_and_cred_cross_in_an_item_and_an_entry() {
         assert_eq!(
             takes,
             [
-                [vec![0, g + 1], value(g + 3, 7, &env)].concat(),
-                [vec![0, g + 4], value(g + 6, 14, &cred)].concat(),
+                [vec![0, g + 1, 0, 0, 0, 0, 0], value(g + 3, 7, &env)].concat(),
+                [vec![0, g + 4, 0, 0, 0, 0, 0], value(g + 6, 14, &cred)].concat(),
             ],
             "{backend:?}: takes"
         );
@@ -455,7 +455,7 @@ fn rl9_result_crosses_with_its_handles() {
             vec![0, 0, 0],
         ]
         .concat();
-        let item = [vec![0, g + 1, 8, 5], vec![0; 7], vec![0]].concat();
+        let item = [vec![0, g + 1, 0, 0, 0, 0, 0, 8, 5], vec![0; 7], vec![0]].concat();
         assert_eq!(takes, [end, item], "{backend:?}: root takes");
         let ending = streams[1]
             .1
@@ -547,18 +547,42 @@ fn rl9_nested_shared_crosses() {
         assert_eq!(items.len(), 1, "{backend:?}: item takes {items:?}");
         let body = &items[0];
         assert_eq!(body[1], g + 3, "{backend:?}: the node's inbox");
+        assert_eq!(
+            &body[2..7],
+            &[0, 0, 0, 0, 0],
+            "{backend:?}: sender_stream=0, send_seq=0"
+        );
         // Past the plain bytes (each length and ordinal here is below 128,
         // one varint byte).
-        let parts = &body[3 + usize::from(body[2])..];
-        let shared = [
-            vec![1, 1, 1, g + 5, 0, 0, 0, 0, g + 2, 8],
-            vec![0; 8],
-            vec![1, 1, 1, g + 6, 0, 0, 0, 0, g + 1, 8, 42],
-            vec![0; 7],
-            vec![0],
-        ]
-        .concat();
-        assert_eq!(parts, shared, "{backend:?}: node parts");
+        let parts = &body[8 + usize::from(body[7])..];
+        // Format 35: part_count=1, handle=1, Shared=1, outer_ord=g+5,
+        // home_stream=0, home_ord=g+2, outer_digest(32), nested_count=1, nested_ord=g+6.
+        assert_eq!(parts.len(), 9 + 32 + 2, "{backend:?}: node parts len");
+        assert_eq!(
+            &parts[..9],
+            &[1, 1, 1, g + 5, 0, 0, 0, 0, g + 2],
+            "{backend:?}: outer snapshot head"
+        );
+        let outer_digest: [u8; 32] = parts[9..41].try_into().unwrap();
+        assert_eq!(&parts[41..], &[1, g + 6], "{backend:?}: nested_ords");
+        // Both outer and inner SharedPayload blobs live in BLOB_STREAM.
+        let file = std::fs::File::open(&path).unwrap();
+        let read_at = |at: u64, buf: &mut [u8]| std::os::unix::fs::FileExt::read_at(&file, buf, at);
+        let (index, _) = hirsel_tape_format::Index::open(read_at).unwrap();
+        let inner_payload =
+            hirsel_tape_format::encode_shared_payload(8, &[], &[8, 42, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let inner_digest = hirsel_tape_format::blob_digest(
+            hirsel_tape_format::BlobKind::SharedPayload,
+            &inner_payload,
+        );
+        assert_eq!(index.blobs().len(), 2, "{backend:?}: outer + inner blobs");
+        let (k_inner, b_inner) = index.read_blob(&inner_digest, read_at).unwrap();
+        assert_eq!(k_inner, hirsel_tape_format::BlobKind::SharedPayload);
+        assert_eq!(b_inner, inner_payload);
+        let (k_outer, b_outer) = index.read_blob(&outer_digest, read_at).unwrap();
+        assert_eq!(k_outer, hirsel_tape_format::BlobKind::SharedPayload);
+        let decoded_outer = hirsel_tape_format::SharedPayload::decode(&b_outer).unwrap();
+        assert_eq!(decoded_outer.value.shared_digests(), vec![inner_digest]);
     }
 }
 
@@ -615,7 +639,7 @@ fn rl9_array_elements_cross() {
             })
             .collect();
         let array = [
-            vec![0, g + 1, 16],
+            vec![0, g + 1, 0, 0, 0, 0, 0, 16],
             vec![0; 16],
             vec![2, 1, 5, g + 3, 3, 0, 1, 5, g + 4, 3, 0],
         ]
@@ -691,7 +715,7 @@ fn rl9_list_elements_cross() {
             })
             .collect();
         let list = [
-            vec![0, g + 1, 24],
+            vec![0, g + 1, 0, 0, 0, 0, 0, 24],
             vec![0; 24],
             vec![3, 0, 16],
             vec![0; 16],
@@ -798,7 +822,7 @@ fn rl9_secret_crosses_with_its_designation() {
             .count() as u8;
         assert_eq!(
             items(root),
-            [[vec![0, g + 1], value(g + 3, 0)].concat()],
+            [[vec![0, g + 1, 0, 0, 0, 0, 0], value(g + 3, 0)].concat()],
             "{backend:?}: root item"
         );
         let entry = streams[1].0.as_ref().expect("a helper entry");
@@ -809,7 +833,7 @@ fn rl9_secret_crosses_with_its_designation() {
         );
         assert_eq!(
             items(&streams[1].1),
-            [[vec![0, 2], value(4, 1)].concat()],
+            [[vec![0, 2, 1, 0, 0, 0, 0], value(4, 1)].concat()],
             "{backend:?}: helper item"
         );
     }

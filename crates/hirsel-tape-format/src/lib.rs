@@ -10,6 +10,7 @@
 hirsel_guard::install!();
 
 mod arguments;
+mod blobs;
 mod blocks;
 mod exec;
 mod observations;
@@ -27,6 +28,10 @@ mod payload;
 mod port;
 mod served_call;
 mod served_dir;
+pub use blobs::{
+    BLOB_CHUNK, BLOB_START, BlobEntry, BlobIndex, BlobKind, BlobSlice, SharedPayload, blob_digest,
+    encode_blob_payloads, encode_shared_payload,
+};
 pub use port::PortCall;
 pub use served_call::{CallAction, CallObservation, CallResult};
 pub use served_dir::{DirMount, DirName, SERVED_DIR_CAPABILITY, ServedDir, ServedDirGrant};
@@ -42,25 +47,31 @@ pub use blocks::{
 };
 pub use exec::exec_snapshot_rules;
 pub use frames::{Decoder, Encoder};
-pub use index::{Index, StreamBlocks};
+pub use index::{Index, StreamBlocks, StreamState};
 pub use payload::{carries_payload, tls_accept_payload, tls_connect_payload, tls_hello_payload};
 pub use units::{
     Arrival, CanonicalValue, Cause, CauseDetail, ClockHome, Credit, Entry, EntryBody,
-    HOMED_CAPABILITY, HelperEnding, HelperOutcome, Sent, Settlement, Survivor, SurvivorKind,
-    SurvivorName, TakeBody, TakePoint, Taken, Value,
+    HOMED_CAPABILITY, HelperEnding, HelperOutcome, MARKER_CAPABILITY, Sent, Settlement, Survivor,
+    SurvivorKind, SurvivorName, TakeBody, TakePoint, Taken, Value,
 };
 
 use std::hash::Hasher;
 use twox_hash::XxHash3_64;
 
-pub const FORMAT: u16 = 34;
+pub const FORMAT: u16 = 35;
 pub const MAGIC: [u8; 3] = *b"HTB";
+/// Reserved stream ID for the single-file content-addressed blob table.
+pub const BLOB_STREAM: u32 = u32::MAX;
 /// The tape's last block.
 pub const END: u8 = 2;
 /// Block flag: the recording was cut here (its writer could not keep up).
 /// The block has an empty payload and ends the recording; a reader stops
 /// with `Stop::Truncated`.
 pub const TRUNCATED: u8 = 4;
+/// Block flag: single-block header for a native-reaching opaque helper unit.
+pub const OPAQUE: u8 = 8;
+/// Block flag: single-block 40-byte tombstone for a pruned finished child unit.
+pub const PRUNED: u8 = 16;
 /// The most payload a reader buffers before delivering (section 5.2).
 pub const MAX_LEN: usize = 1 << 20;
 /// A writer closes its block once this much payload is buffered.
@@ -438,6 +449,22 @@ impl Status {
     }
 }
 
+/// Destination inbox of a `CONN_SEND` `ISSUE` (format 35 provenance).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SendTarget {
+    pub inbox_stream: u32,
+    pub conn_ordinal: u64,
+}
+
+/// Destination inbox and per-sender FIFO sequence of an immediate `CONN_SEND`
+/// or `CONN_TRY_SEND` `OP` (format 35 provenance).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SendMeta {
+    pub inbox_stream: u32,
+    pub conn_ordinal: u64,
+    pub send_seq: u64,
+}
+
 /// An outcome as the tape stores it. `value` is stored as given: the recorder
 /// passes a clock reading as its zig-zag delta and a new handle as its ordinal.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -448,6 +475,8 @@ pub struct Out {
     pub written: Option<u64>,
     /// Delivered bytes, directory records, metadata, socket or TLS data.
     pub payload: Vec<u8>,
+    /// Present exactly on immediate `CONN_SEND` and `CONN_TRY_SEND` outcomes.
+    pub send: Option<SendMeta>,
 }
 impl Out {
     /// The frame bytes, then the payload chunks its DATA frames continue with.
@@ -461,6 +490,11 @@ impl Out {
         if let Some(written) = self.written {
             put_varint(out, written);
         }
+        if let Some(send) = self.send {
+            out.extend_from_slice(&send.inbox_stream.to_le_bytes());
+            put_varint(out, send.conn_ordinal);
+            put_varint(out, send.send_seq);
+        }
         if op == op::PORT_NEXT || payload::slot_op(op) {
             units::put_carrier(out, &self.payload, rest);
         } else if carries_payload(op) {
@@ -473,7 +507,11 @@ impl Out {
     /// dropped) or missing where it does (it would be invented).
     fn encodable(&self, op: u8) -> Result<(), Corrupt> {
         let keeps_payload = self.payload.is_empty() || op == op::PORT_NEXT || carries_payload(op);
-        if keeps_payload && self.written.is_some() == has_written(op, self.status) {
+        let is_send = matches!(op, op::CONN_SEND | op::CONN_TRY_SEND);
+        if keeps_payload
+            && self.written.is_some() == has_written(op, self.status)
+            && self.send.is_some() == is_send
+        {
             Ok(())
         } else {
             Err(Corrupt)
@@ -484,12 +522,20 @@ impl Out {
     pub fn check(&self, op: u8) -> Result<(), Corrupt> {
         use Status::{Error, Ok as Done};
         let (status, value) = (self.status, self.value);
-        if self.written.is_some() != has_written(op, status) {
+        let is_send = matches!(op, op::CONN_SEND | op::CONN_TRY_SEND);
+        if self.written.is_some() != has_written(op, status) || self.send.is_some() != is_send {
+            return Err(Corrupt);
+        }
+        if let Some(send) = self.send
+            && (send.conn_ordinal == 0 || (value != 0 && send.send_seq != 0))
+        {
             return Err(Corrupt);
         }
         let lit_max = match op {
-            op::UNIT_SPAWN if value == 0 => return Err(Corrupt),
-            op::UNIT_SPAWN => u64::from(u32::MAX),
+            op::UNIT_SPAWN if value == 0 || value >= u64::from(BLOB_STREAM) => {
+                return Err(Corrupt);
+            }
+            op::UNIT_SPAWN => u64::from(BLOB_STREAM - 1),
             op::CONN_SEND => 1,
             op::CONN_TRY_SEND => 2,
             op::UNIT_CANCEL => 0,
@@ -548,11 +594,21 @@ impl Out {
             _ => return Err(Corrupt),
         };
         let written = has_written(op, status).then(|| c.varint()).transpose()?;
+        let send = matches!(op, op::CONN_SEND | op::CONN_TRY_SEND)
+            .then(|| -> Result<SendMeta, Corrupt> {
+                Ok(SendMeta {
+                    inbox_stream: c.u32()?,
+                    conn_ordinal: c.varint()?,
+                    send_seq: c.varint()?,
+                })
+            })
+            .transpose()?;
         let mut out = Self {
             status,
             value,
             written,
             payload: vec![],
+            send,
         };
         out.check(op)?;
         let carried = (op == op::PORT_NEXT || payload::slot_op(op))
@@ -682,6 +738,8 @@ pub enum Frame {
         op: u8,
         object: u64,
         args: Args,
+        /// Present iff `op == op::CONN_SEND`.
+        send_target: Option<SendTarget>,
     },
     Done {
         gap: u64,

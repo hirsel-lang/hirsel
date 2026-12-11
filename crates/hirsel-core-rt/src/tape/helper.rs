@@ -13,11 +13,11 @@ use super::{
     lifetime::{Seal, finish},
     *,
 };
-use hirsel_core_layout::cross::{
-    CAPABILITY, CLIENT, ELEMENT, FUNCTION, MEDIA, OTHER, PADDING, SECRET, SEQ, SHARED, SOCKET,
-    elements, held_guards, inside, live, width_mask,
-};
+use hirsel_core_layout::cross::{CAPABILITY, CLIENT, FUNCTION, MEDIA, SECRET, SHARED, SOCKET};
 use hirsel_rt_host::host_file;
+
+#[path = "helper_value.rs"]
+mod value_codec;
 use hirsel_rt_kernel::unit::spawn::SpawnEntry;
 use hirsel_rt_kernel::{
     cause::{CANCELLED, CAPACITY, Cause, FAIL},
@@ -25,9 +25,18 @@ use hirsel_rt_kernel::{
     unit::cross::Cross,
 };
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+pub(super) use value_codec::{capability_words, value, walk_shared_nested_handles};
 
 /// Stream numbers: unique in the process, so in each recording's file.
 static NEXT_STREAM: AtomicU32 = AtomicU32::new(1);
+
+fn next_stream() -> u32 {
+    let s = NEXT_STREAM.fetch_add(1, Relaxed);
+    if s == 0 || s == format::BLOB_STREAM {
+        hirsel_rt_kernel::run_stop::stop_static(b"TapeSlots");
+    }
+    s
+}
 
 /// A helper's recording: its tape group, and its own designation of each
 /// capability word its entry holds. A helper whose stream is cut at its
@@ -42,6 +51,7 @@ pub(crate) struct Helper {
     spawn_args: Option<Vec<u8>>,
     grants: Vec<units::item_grants::Designation>,
     sources: Vec<(u64, Box<Provider>, u64)>,
+    blobs: Option<writer::BlobHandle>,
 }
 
 impl Helper {
@@ -54,6 +64,7 @@ impl Helper {
             spawn_args: None,
             grants: vec![],
             sources: vec![],
+            blobs: None,
         }
     }
 
@@ -118,9 +129,7 @@ impl Helper {
     ) -> Result<EndTake, &'static str> {
         let mut handles = Vec::new();
         let mut grants = Vec::new();
-        let written = if failed {
-            Ok(None)
-        } else {
+        if !failed {
             let r = Cross {
                 bytes,
                 owners: owners.as_ptr(),
@@ -140,13 +149,60 @@ impl Helper {
                     )
                 };
             }
+        }
+        let mut locked = self.group.map(|g| (g, g.cell().lock()));
+        let written = if failed {
+            Ok(None)
+        } else {
+            let r = Cross {
+                bytes,
+                owners: owners.as_ptr(),
+                count: owners.len() as u64,
+                at: 0,
+                len: bytes,
+            };
+            let mut live_opt = locked
+                .as_mut()
+                .and_then(|(g, s)| (s.generation == g.generation).then(|| s.live.as_mut()))
+                .flatten();
             // The END leaves out the ordinals. The owner's take gives each
             // handle its ordinal there.
             let mut handle = |kind, word: u64| {
                 handles.push((kind, word));
                 match kind {
                     CLIENT => units::client_snapshot(word, 0),
-                    SHARED => units::shared_snapshot(word, 0),
+                    SHARED => {
+                        let (hs, ho, digest) = match live_opt.as_deref_mut() {
+                            Some(live) if live.side.mode() == Mode::Replay => {
+                                let mut sink = units::SharedSink::Replay(live);
+                                units::ensure_shared_blob(word, &grants, &mut sink)?
+                            }
+                            Some(live) => {
+                                let mut sink = units::SharedSink::Live { live, handle: None };
+                                units::ensure_shared_blob(word, &grants, &mut sink)?
+                            }
+                            None => {
+                                let mut sink = units::SharedSink::Handle(self.blobs.as_ref());
+                                units::ensure_shared_blob(word, &grants, &mut sink)?
+                            }
+                        };
+                        let mut nested_count = 0usize;
+                        // SAFETY: a live holder pins its node and nested handles.
+                        unsafe {
+                            walk_shared_nested_handles(word, &mut |nk, nw| {
+                                handles.push((nk, nw));
+                                nested_count += 1;
+                                Ok(())
+                            })?;
+                        }
+                        Ok(units::encode_shared_snapshot(
+                            0,
+                            hs,
+                            ho,
+                            &digest,
+                            &vec![0u64; nested_count],
+                        ))
+                    }
                     // SAFETY: the initialized result uniquely holds this media word.
                     MEDIA => unsafe { hirsel_rt_host::media::snapshot(word, None) },
                     SOCKET => units::crossing::sent(sockets, word, Some(0)),
@@ -185,10 +241,9 @@ impl Helper {
             grants,
             sockets: sockets.cloned(),
         };
-        let Some(group) = self.group else {
+        let Some((group, mut state)) = locked else {
             return body.map(|(ending, written)| take(ending, written));
         };
-        let mut state = group.cell().lock();
         if state.generation != group.generation {
             return body.map(|(ending, written)| take(ending, written));
         }
@@ -410,6 +465,10 @@ unsafe fn spawn(
     from.spawns += 1;
     let tape_id = from.tape_id;
     let parent_stream = from.stream;
+    let parent_blobs = match &from.sink {
+        Some(Sink::Writer(stream)) => Some(stream.blob_handle(tape_id)),
+        _ => None,
+    };
     let stream = match &from.sink {
         Some(Sink::Writer(stream)) => Ok(stream.helper(index)),
         _ => Err((
@@ -446,6 +505,7 @@ unsafe fn spawn(
                 &granted,
                 &mut grants,
                 sockets,
+                parent_blobs.as_ref(),
                 kind,
                 word,
             )
@@ -465,9 +525,10 @@ unsafe fn spawn(
             return Some(Box::new(cut(cell, &resolved)));
         }
     };
+    let helper_blobs = Some(stream.blob_handle(tape_id));
     let mut recorder = Recorder {
         sink: Some(Sink::Writer(stream)),
-        stream: NEXT_STREAM.fetch_add(1, Relaxed),
+        stream: next_stream(),
         spawns: 0,
         tape_id,
         encoder: Encoder::default(),
@@ -478,6 +539,7 @@ unsafe fn spawn(
         frames: 0,
         written_frames: 0,
         stopped: None,
+        provider_blobs: (std::collections::HashSet::new(), 0),
     };
     let stream_number = recorder.stream;
     let entry = Entry::decode(parent_stream, index, body).expect("a well-formed entry");
@@ -502,6 +564,7 @@ unsafe fn spawn(
         spawn_args: Some(spawn_args),
         grants,
         sources: vec![],
+        blobs: helper_blobs,
     }))
 }
 
@@ -521,13 +584,12 @@ fn unit_spawn_args(entry: &Entry) -> Vec<u8> {
     clippy::expect_used,
     reason = "spawn arguments were checked when recorded"
 )]
-pub(super) fn spawn_mounts(args: &[u8]) -> Vec<format::DirMount> {
+pub(super) fn spawn_mounts_and_digests(args: &[u8]) -> (Vec<format::DirMount>, Vec<[u8; 32]>) {
     let mut c = Cursor::new(args);
     c.bytes().expect("checked spawn descriptor");
     c.u64().expect("checked spawn size");
-    format::CanonicalValue::decode(&args[c.at..])
-        .expect("checked spawn value")
-        .dir_mounts()
+    let val = format::CanonicalValue::decode(&args[c.at..]).expect("checked spawn value");
+    (val.dir_mounts(), val.shared_digests())
 }
 
 /// A replayed spawn's `UNIT_SPAWN` arguments, as a recorded spawn writes
@@ -561,6 +623,12 @@ unsafe fn replay_args(
         // SAFETY: as above; no cell is locked here.
         unsafe { units::item_grants::resolve(context, &(*files).registry, &words) }
     };
+    let group = hirsel_rt_kernel::tasks::running::current_group();
+    let mut locked = group.map(|g| (g, g.cell().lock()));
+    let mut live_opt = locked
+        .as_mut()
+        .and_then(|(g, s)| (s.generation == g.generation).then(|| s.live.as_mut()))
+        .flatten();
     // SAFETY: forwarded.
     let body = unsafe {
         entry(
@@ -572,13 +640,20 @@ unsafe fn replay_args(
             &mut |kind, word| match kind {
                 CAPABILITY | SECRET => units::item_grants::sent(&granted, kind, word),
                 CLIENT => units::client_snapshot(word, 0),
-                SHARED => units::shared_snapshot(word, 0),
+                SHARED => match live_opt.as_deref_mut() {
+                    Some(live) => {
+                        let mut sink = units::SharedSink::Replay(live);
+                        units::shared_sender_snapshot(word, 0, &granted, &mut sink)
+                    }
+                    None => Err(units::UNNAMED_NODE),
+                },
                 SOCKET => units::crossing::sent(sockets, word, Some(0)),
                 MEDIA => hirsel_rt_host::media::snapshot(word, None),
                 _ => Err(HANDLE),
             },
         )
     }?;
+    drop(locked);
     Ok(unit_spawn_args(
         &Entry::decode(0, 0, body).expect("a well-formed entry"),
     ))
@@ -591,6 +666,9 @@ fn cut(cell: &'static Cell, resolved: &[(u64, *const Provider, u64)]) -> Helper 
     let sources = resolved
         .iter()
         .filter_map(|&(word, provider, handle)| {
+            if provider.is_null() {
+                return None;
+            }
             // SAFETY: a resolved provider points at a live Provider.
             let provider = unsafe { &*provider };
             if !dispatch::owns(provider) {
@@ -602,10 +680,11 @@ fn cut(cell: &'static Cell, resolved: &[(u64, *const Provider, u64)]) -> Helper 
         .collect();
     Helper {
         group: None,
-        stream: NEXT_STREAM.fetch_add(1, Relaxed),
+        stream: next_stream(),
         spawn_args: None,
         grants: vec![],
         sources,
+        blobs: None,
     }
 }
 
@@ -657,219 +736,10 @@ unsafe fn entry(
 }
 
 const HANDLE: &str = "the value holds a handle whose snapshot this build does not write";
-
-/// The capability and `Secret` words of a value by row kind, in the order it
-/// holds them, nested ones included: what `item_grants::resolve` reads
-/// before any cell is locked.
-/// # Safety
-/// As for `value`.
-pub(super) unsafe fn capability_words(
-    base: *const u8,
-    x: &Cross,
-    content: Option<*const u8>,
-) -> Vec<(u64, u64)> {
-    let mut words = Vec::new();
-    let mut collect = |kind, word| {
-        if matches!(kind, CAPABILITY | SECRET) {
-            words.push((kind, word));
-        }
-        Ok(Vec::new())
-    };
-    // SAFETY: forwarded. A value that cannot be written is cut where it is
-    // written, so its error here is not this walk's.
-    let _ = unsafe { value(base, x, content, &mut collect) };
-    words
-}
 const NO_IDENTITY: &str = "the entry's function has no code identity (a closure)";
 const NO_ENTRY: &str = "the entry's function has no row in the link's spawn table";
 const OTHER_ENTRY: &str =
     "the link's spawn table row for the entry's function differs from the spawn's";
-
-/// A value that crosses units: its plain bytes with padding and owner words zeroed,
-/// then a part per owner in ascending offset order, each sequence's part
-/// followed by the parts of its elements' owner words, element by element. A
-/// packed value (an item in a connection) passes `content`, its sequences'
-/// elements one after another in owner-row order; otherwise each sequence
-/// word points at them.
-#[expect(clippy::unwrap_used, reason = "a held word is 8 bytes")]
-pub(super) unsafe fn value(
-    base: *const u8,
-    x: &Cross,
-    content: Option<*const u8>,
-    handle: &mut dyn FnMut(u64, u64) -> Result<Vec<u8>, &'static str>,
-) -> Result<Vec<u8>, &'static str> {
-    let mut plain = Vec::new();
-    let bytes = x.len as usize;
-    // SAFETY: the span contains the live fields described by the rows. The
-    // copy initializes any padding before exposing it as bytes.
-    unsafe {
-        append(&mut plain, bytes, |to| {
-            copy_flat(base, to, x.at, bytes, x.owners())
-        });
-    }
-    let read = |at: u64| {
-        // SAFETY: an owner row names initialized words of the value.
-        unsafe { base.add(at as usize).cast::<u64>().read_unaligned() }
-    };
-    let tag = |at: u64, width: u64| {
-        let mut word = [0u8; 8];
-        // SAFETY: a guard names the initialized tag word of a variant in the value.
-        unsafe {
-            std::ptr::copy_nonoverlapping(base.add(at as usize), word.as_mut_ptr(), width as usize)
-        };
-        u64::from_le_bytes(word)
-    };
-    // Each owner row with the element rows that follow it, a variant's rows
-    // only for its case.
-    let rows = live(x.owners(), &tag);
-    let mut owners = Vec::new();
-    let mut i = 0;
-    while i < rows.len() {
-        let inner = elements(&rows[i + 1..]);
-        if rows[i][1] != PADDING {
-            owners.push((rows[i], inner));
-        }
-        i += 1 + inner.len();
-    }
-    let mut packed = BTreeMap::new();
-    if let Some(content) = content {
-        let mut at = 0usize;
-        for &([offset, kind, element, _], _) in &owners {
-            if kind == SEQ {
-                // SAFETY: the packed content holds each sequence's elements in row order.
-                packed.insert(offset, unsafe { content.add(at) });
-                at += (read(offset + 8) * element) as usize;
-            }
-        }
-    }
-    owners.sort_by_key(|o| o.0[0]);
-    let mut parts = Vec::new();
-    let mut count = 0u64;
-    for &([at, kind, element, _], inner) in &owners {
-        let words = if kind == SEQ { 3 } else { 1 };
-        let start = (at - x.at) as usize;
-        plain[start..start + 8 * words].fill(0);
-        count += 1;
-        match kind {
-            SEQ => {
-                let len = read(at + 8);
-                let bytes = (len * element) as usize;
-                parts.push(0);
-                put_varint(&mut parts, bytes as u64);
-                if bytes == 0 {
-                    continue;
-                }
-                let from = packed.get(&at).copied().unwrap_or(read(at) as *const u8);
-                let start = parts.len();
-                // SAFETY: the carrier or packed content names these live
-                // elements. The copy initializes their padding.
-                unsafe {
-                    append(&mut parts, bytes, |to| {
-                        copy_elements(from, to, bytes, element as usize, inner)
-                    });
-                }
-                if inner.is_empty() {
-                    continue;
-                }
-                // Each element's owner words zeroed, then their parts.
-                let elements = &mut parts[start..];
-                let inner: Vec<_> = inner
-                    .iter()
-                    .map(|&[offset, kind, low, count]| [offset, kind & !ELEMENT, low, count])
-                    .collect();
-                let mut tail = Vec::new();
-                for e in 0..len as usize {
-                    let base = e * element as usize;
-                    let mut words = live(&inner, &|at, width| {
-                        let at = base + at as usize;
-                        let mut word = [0u8; 8];
-                        word[..width as usize].copy_from_slice(&elements[at..at + width as usize]);
-                        u64::from_le_bytes(word)
-                    });
-                    words.sort_by_key(|o| o[0]);
-                    for [offset, kind, ..] in words {
-                        if kind == PADDING {
-                            continue;
-                        }
-                        let at = base + offset as usize;
-                        let held = &mut elements[at..at + 8];
-                        let word = u64::from_le_bytes((&*held).try_into().unwrap());
-                        held.fill(0);
-                        word_part(kind, word, &mut tail, handle)?;
-                        count += 1;
-                    }
-                }
-                parts.extend_from_slice(&tail);
-            }
-            SHARED => {
-                // The snapshot's head, then the payload as a value: a holder
-                // points at the node's count, and the payload follows it.
-                let node = read(at);
-                parts.push(1);
-                parts.extend(handle(kind, node)?);
-                let (bytes, rows) = units::node_layout(node).ok_or(units::UNNAMED_NODE)?;
-                let payload = Cross {
-                    bytes,
-                    owners: rows.as_ptr(),
-                    count: rows.len() as u64,
-                    at: 0,
-                    len: bytes,
-                };
-                // SAFETY: a live holder pins its node, whose payload is a
-                // live value laid out as its owner rows say.
-                parts.extend(unsafe { value((node + 8) as *const u8, &payload, None, handle) }?);
-            }
-            _ => word_part(kind, read(at), &mut parts, handle)?,
-        }
-    }
-    // A variant laid out in an owner word's niche (a `Shared` holder's null)
-    // keeps its case: a word whose zero would name another case is written
-    // as the first value past the niche (recording.md, "Values").
-    for guard in held_guards(x.owners(), &tag) {
-        let width = ((guard[1] >> 8) & 0xff) as usize;
-        let Some(start) = guard[0].checked_sub(x.at).map(|s| s as usize) else {
-            continue;
-        };
-        if guard[1] & OTHER == 0 || start + width > plain.len() {
-            continue;
-        }
-        let mut word = [0u8; 8];
-        word[..width].copy_from_slice(&plain[start..start + width]);
-        if inside(&guard, u64::from_le_bytes(word)) {
-            let past = guard[2].wrapping_add(guard[3]) & width_mask(&guard);
-            plain[start..start + width].copy_from_slice(&past.to_le_bytes()[..width]);
-        }
-    }
-    let mut out = Vec::with_capacity(plain.len() + parts.len() + 20);
-    put_varint(&mut out, plain.len() as u64);
-    out.extend_from_slice(&plain);
-    put_varint(&mut out, count);
-    out.extend_from_slice(&parts);
-    Ok(out)
-}
-
-/// The part of one owner word: a handle's snapshot or a function's identity.
-fn word_part(
-    kind: u64,
-    word: u64,
-    parts: &mut Vec<u8>,
-    handle: &mut dyn FnMut(u64, u64) -> Result<Vec<u8>, &'static str>,
-) -> Result<(), &'static str> {
-    match kind {
-        CAPABILITY | CLIENT | MEDIA | SECRET | SOCKET => {
-            parts.push(1);
-            parts.extend(handle(kind, word)?);
-        }
-        FUNCTION => {
-            let identity = run::identities::identity_of(word).ok_or(NO_IDENTITY)?;
-            parts.push(2);
-            put_varint(parts, identity.len() as u64);
-            parts.extend_from_slice(identity);
-        }
-        _ => return Err(HANDLE),
-    }
-    Ok(())
-}
 
 /// A cause as a helper `END` writes it: its kind, site and detail.
 fn wire_cause(cause: &Cause) -> format::Cause<'_> {
@@ -899,5 +769,3 @@ fn wire_cause(cause: &Cause) -> format::Cause<'_> {
 }
 
 use hirsel_rt_kernel::unit::sockets::CrossingSockets;
-
-use hirsel_rt_kernel::unit::packing::{append, copy_elements, copy_flat};

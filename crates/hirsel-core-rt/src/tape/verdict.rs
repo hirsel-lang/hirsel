@@ -42,6 +42,7 @@ impl std::fmt::Display for FrameEvidence<'_> {
                 op,
                 object,
                 args,
+                ..
             } => {
                 write!(
                     f,

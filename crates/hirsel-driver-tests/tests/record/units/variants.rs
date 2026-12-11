@@ -90,10 +90,15 @@ fn rl9_variant_capabilities_cross() {
             .collect();
         let some = [vec![1], vec![0; 15]].concat();
         let expected = [
-            [vec![0, g + 1, 16], some.clone(), vec![1, 1, 5, g + 3, 3, 0]].concat(),
-            [vec![0, g + 1, 16, 0], vec![0; 15], vec![0]].concat(),
             [
-                vec![0, g + 4, 24],
+                vec![0, g + 1, 0, 0, 0, 0, 0, 16],
+                some.clone(),
+                vec![1, 1, 5, g + 3, 3, 0],
+            ]
+            .concat(),
+            [vec![0, g + 1, 0, 0, 0, 0, 1, 16, 0], vec![0; 15], vec![0]].concat(),
+            [
+                vec![0, g + 4, 0, 0, 0, 0, 0, 24],
                 vec![0; 24],
                 vec![2, 0, 16],
                 some,
@@ -101,7 +106,7 @@ fn rl9_variant_capabilities_cross() {
             ]
             .concat(),
             [
-                vec![0, g + 7, 16],
+                vec![0, g + 7, 0, 0, 0, 0, 0, 16],
                 vec![0; 8],
                 vec![7, 0, 0, 0, 0x61, 0, 0, 0],
                 vec![1, 1, 5, g + 9, 3, 0],
@@ -332,7 +337,7 @@ fn rl9_key_objects_cross_as_snapshots() {
         };
         let mut items = root.iter().enumerate().filter_map(|(pos, f)| match f {
             Frame::Take { body, .. } => match body.arrival() {
-                Arrival::Item(_, value) => Some((pos + 1, value)),
+                Arrival::Item(_, _, _, value) => Some((pos + 1, value)),
                 _ => None,
             },
             _ => None,

@@ -199,9 +199,12 @@ fn rl9(frames: &[Frame], conn: u8, sent: &[u64]) {
     let taken: Vec<_> = frames
         .iter()
         .filter_map(|f| match f {
-            Frame::Take { body, .. } if body.bytes()[..2] == [ITEM, conn] => {
-                Some(body.bytes()[2..].to_vec())
-            }
+            Frame::Take { body, .. } => match body.arrival() {
+                format::Arrival::Item(inbox, _, _, value) if inbox == u64::from(conn) => {
+                    Some(value.bytes().to_vec())
+                }
+                _ => None,
+            },
             _ => None,
         })
         .collect();

@@ -22,7 +22,7 @@
 //! `flush` waits until every queued block is written. Replay calls it before
 //! opening a recording, and a recording launch calls it before the process
 //! reports and exits.
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{SyncSender, sync_channel};
@@ -46,6 +46,118 @@ fn bound() -> usize {
 /// unmap a fresh block buffer per block.
 const SPARE: usize = 64;
 
+/// Content-addressed blob stream state for one tape file (`BLOB_STREAM = u32::MAX`).
+/// Lock hierarchy: always acquired BEFORE `QUEUE`, never while holding `QUEUE`.
+struct BlobWriter {
+    written: HashSet<[u8; 32]>,
+    next_seq: u64,
+    cut: bool,
+}
+
+/// Handle to emit deduplicated `BLOB_STREAM` blocks into one recording file.
+#[derive(Clone)]
+pub(crate) struct BlobHandle {
+    file: Arc<File>,
+    tape_id: [u8; 16],
+}
+
+impl BlobHandle {
+    pub(crate) fn tape_id(&self) -> [u8; 16] {
+        self.tape_id
+    }
+
+    /// Ensure `(digest, kind, body)` is queued in `BLOB_STREAM` before any
+    /// referencing unit block. Returns `true` on write or O(1) dedup hit;
+    /// returns `false` if the queue bound or file limit truncated `BLOB_STREAM`.
+    pub(crate) fn push(
+        &self,
+        digest: [u8; 32],
+        kind: super::format::BlobKind,
+        body: &[u8],
+    ) -> bool {
+        let mut blobs = self.file.blobs.lock().unwrap_or_else(|e| e.into_inner());
+        if blobs.cut {
+            return false;
+        }
+        if blobs.written.contains(&digest) {
+            return true;
+        }
+        let payloads = super::format::encode_blob_payloads(digest, kind, body);
+        let mut sealed = Vec::with_capacity(payloads.len());
+        let mut total_bytes = 0usize;
+        for (i, payload) in payloads.into_iter().enumerate() {
+            let mut buf = spare();
+            buf.clear();
+            buf.resize(super::format::BLOCK_HEAD, 0);
+            buf.extend_from_slice(&payload);
+            super::format::seal(
+                &self.tape_id,
+                0,
+                super::format::BLOB_STREAM,
+                blobs.next_seq + i as u64,
+                &mut buf,
+            );
+            total_bytes += buf.len();
+            sealed.push(buf);
+        }
+        let mut q = lock(&QUEUE);
+        let over_queue = q.bytes + total_bytes > bound();
+        let reserved = !over_queue && self.file.reserve_blob(total_bytes);
+        if !reserved {
+            blobs.cut = true;
+            if over_queue {
+                let mut marker =
+                    Vec::with_capacity(super::format::BLOCK_HEAD + super::format::BLOCK_CHECK);
+                marker.resize(super::format::BLOCK_HEAD, 0);
+                super::format::seal(
+                    &self.tape_id,
+                    super::format::TRUNCATED,
+                    super::format::BLOB_STREAM,
+                    blobs.next_seq,
+                    &mut marker,
+                );
+                if self.file.reserve_blob(marker.len()) {
+                    enqueue(
+                        q,
+                        Block {
+                            file: self.file.clone(),
+                            stream: None,
+                            bytes: marker,
+                            frames: 0,
+                            committed: None,
+                        },
+                    );
+                }
+            }
+            return false;
+        }
+        let count = sealed.len() as u64;
+        for block in sealed {
+            q.bytes += block.len();
+            q.jobs.push_back(Block {
+                file: self.file.clone(),
+                stream: None,
+                bytes: block,
+                frames: 0,
+                committed: None,
+            });
+        }
+        let wake_start = !q.started;
+        let wake_sleeping = q.sleeping;
+        if wake_sleeping && !wake_start {
+            q.sleeping = false;
+            WORK.notify_one();
+        }
+        drop(q);
+        if wake_start {
+            start();
+        }
+        blobs.next_seq += count;
+        blobs.written.insert(digest);
+        true
+    }
+}
+
 /// One recording's file, written only by the writer thread.
 struct File {
     fd: OwnedFd,
@@ -54,6 +166,26 @@ struct File {
     /// Only debug launches have a file limit. The queue lock orders every
     /// reservation, including stream headers, END and emergency markers.
     budget: Option<Budget>,
+    blobs: Mutex<BlobWriter>,
+}
+
+impl File {
+    /// Called under QUEUE.
+    fn reserve_blob(&self, bytes: usize) -> bool {
+        let Some(budget) = &self.budget else {
+            return true;
+        };
+        if budget.exhausted.load(Relaxed) {
+            return false;
+        }
+        if let Some(left) = budget.remaining.load(Relaxed).checked_sub(bytes as u64) {
+            budget.remaining.store(left, Relaxed);
+            true
+        } else {
+            budget.exhausted.store(true, Relaxed);
+            false
+        }
+    }
 }
 
 struct Budget {
@@ -83,9 +215,20 @@ impl Stream {
                     remaining: AtomicU64::new(remaining),
                     exhausted: AtomicBool::new(false),
                 }),
+                blobs: Mutex::new(BlobWriter {
+                    written: HashSet::new(),
+                    next_seq: 0,
+                    cut: false,
+                }),
             }),
             Vec::new(),
         )
+    }
+    pub(crate) fn blob_handle(&self, tape_id: [u8; 16]) -> BlobHandle {
+        BlobHandle {
+            file: self.file.clone(),
+            tape_id,
+        }
     }
     fn of(file: Arc<File>, path: Vec<u64>) -> Arc<Self> {
         Arc::new(Self {
@@ -171,7 +314,8 @@ pub(crate) fn unit_name(path: &[u64]) -> String {
 }
 
 struct Block {
-    stream: Arc<Stream>,
+    file: Arc<File>,
+    stream: Option<Arc<Stream>>,
     bytes: Vec<u8>,
     frames: u64,
     committed: Option<SyncSender<()>>,
@@ -226,7 +370,8 @@ pub(crate) fn push(stream: &Arc<Stream>, block: Vec<u8>, frames: u64, seq: u64, 
     enqueue(
         q,
         Block {
-            stream: stream.clone(),
+            file: stream.file.clone(),
+            stream: Some(stream.clone()),
             bytes: block,
             frames,
             committed: None,
@@ -244,7 +389,8 @@ pub(crate) fn mark(stream: &Arc<Stream>, marker: Vec<u8>) {
     enqueue(
         q,
         Block {
-            stream: stream.clone(),
+            file: stream.file.clone(),
+            stream: Some(stream.clone()),
             bytes: marker,
             frames: stream.queued.load(Relaxed),
             committed: None,
@@ -269,7 +415,8 @@ pub(super) fn panic_position(stream: &Arc<Stream>, id: &[u8; 16], number: u32) -
     enqueue(
         q,
         Block {
-            stream: stream.clone(),
+            file: stream.file.clone(),
+            stream: Some(stream.clone()),
             bytes: marker,
             frames,
             committed: Some(committed),
@@ -350,11 +497,11 @@ fn run() {
 /// (or as few as it takes), then recycle their buffers. Returns their bytes.
 fn write_run(batch: &mut VecDeque<Block>) -> usize {
     const MAX_IOV: usize = 64;
-    let file = batch[0].stream.file.clone();
+    let file = batch[0].file.clone();
     let n = batch
         .iter()
         .take(MAX_IOV)
-        .take_while(|block| Arc::ptr_eq(&block.stream.file, &file))
+        .take_while(|block| Arc::ptr_eq(&block.file, &file))
         .count();
     let run: Vec<_> = batch.drain(..n).collect();
     let total = run.iter().map(|block| block.bytes.len()).sum();
@@ -371,16 +518,18 @@ fn write_run(batch: &mut VecDeque<Block>) -> usize {
         },
     };
     for block in &run[..written] {
-        block.stream.written.store(block.frames, Relaxed);
+        if let Some(stream) = &block.stream {
+            stream.written.store(block.frames, Relaxed);
+        }
         if let Some(receipt) = &block.committed {
             let _ = receipt.send(());
         }
     }
     if let Some(error) = *failed {
         for block in &run[written..] {
-            block
-                .stream
-                .cut(block.stream.written.load(Relaxed), Cut::Io(error));
+            if let Some(stream) = &block.stream {
+                stream.cut(stream.written.load(Relaxed), Cut::Io(error));
+            }
         }
     }
     drop(failed);

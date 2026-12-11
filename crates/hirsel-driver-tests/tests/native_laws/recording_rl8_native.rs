@@ -118,15 +118,22 @@ fn rl8_words(vs: &[u8]) -> Vec<Vec<u8>> {
     vs.iter().map(|&v| rl8_word(v)).collect()
 }
 
-/// The `Shared[u64]` item holding 42, as a value: 8 plain bytes (the holder
-/// word zeroed), one part: a handle (1), a `Shared` snapshot (1), the
+/// The `Shared[u64]` item holding 42, as a format 35 value: 8 plain bytes (the
+/// holder word zeroed), one part: a handle (1), a `Shared` snapshot (1), the
 /// receiver's ordinal when `ordinal` is given, home stream 0 and the node's
-/// ordinal there, then the payload: 8 plain bytes and no parts.
+/// ordinal there, the 32-byte `BLOB_STREAM` SHA-256 digest of its payload, and
+/// `nested_count = 0` when `ordinal` is given.
 fn rl8_shared_item(ordinal: Option<u8>, node: u8) -> Vec<u8> {
+    let payload = hirsel_tape_format::encode_shared_payload(8, &[], &rl8_word(42));
+    let digest =
+        hirsel_tape_format::blob_digest(hirsel_tape_format::BlobKind::SharedPayload, &payload);
     let mut v = vec![8, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1];
     v.extend(ordinal);
     v.extend([0, 0, 0, 0, node]);
-    v.extend(rl8_word(42));
+    v.extend_from_slice(&digest);
+    if ordinal.is_some() {
+        v.push(0);
+    }
     v
 }
 
@@ -308,7 +315,7 @@ fn rl8_cases() -> Vec<Rl8Case> {
             sent: (|g| vec![rl8_shared_item(None, g as u8 + 1)], 2),
             item: Some(|g| {
                 let g = g as u8;
-                let mut body = vec![RL8_ITEM, g + 2];
+                let mut body = vec![RL8_ITEM, g + 2, 0, 0, 0, 0, 0];
                 body.extend(rl8_shared_item(Some(g + 4), g + 1));
                 body
             }),
@@ -342,7 +349,7 @@ fn rl8_cases() -> Vec<Rl8Case> {
             sent: (|g| vec![rl8_held_item(None, g as u8 + 1)], 2),
             item: Some(|g| {
                 let g = g as u8;
-                let mut body = vec![RL8_ITEM, g + 2];
+                let mut body = vec![RL8_ITEM, g + 2, 0, 0, 0, 0, 0];
                 body.extend(rl8_held_item(Some(g + 4), g + 1));
                 body
             }),
@@ -449,7 +456,7 @@ fn rl8_take_positions_natively() {
                         // answer's, or a last release's connection in its
                         // making stream (0).
                         let conn = match body.arrival() {
-                            Arrival::Item(inbox, _) | Arrival::SealAnswer(inbox) => inbox,
+                            Arrival::Item(inbox, ..) | Arrival::SealAnswer(inbox) => inbox,
                             Arrival::LastRelease(0, conn, ..) => conn,
                             Arrival::SharedRelease(0, node) => node,
                             a => panic!("{at}: {a:?}"),
@@ -484,7 +491,9 @@ fn rl8_take_positions_natively() {
                 .iter()
                 .filter_map(|f| match f {
                     Frame::Take { body, .. } => match body.arrival() {
-                        Arrival::Item(inbox, value) if inbox == conn => Some(value.canonical()),
+                        Arrival::Item(inbox, _, _, value) if inbox == conn => {
+                            Some(value.canonical())
+                        }
                         _ => None,
                     },
                     _ => None,

@@ -7,9 +7,22 @@ pub(crate) struct UnitArrival(Took, usize);
 
 impl UnitArrival {
     #[inline(always)]
-    unsafe fn admit(unit: &mut LangUnit, took: Took, id: usize) -> Self {
+    unsafe fn admit(
+        unit: &mut LangUnit,
+        took: Took,
+        id: usize,
+        #[cfg(feature = "record")] send_seq: u64,
+    ) -> Self {
         // SAFETY: callers hold the unit commit and have just taken the arrival.
-        unsafe { units_lang::takes::take(unit, &took, id) };
+        unsafe {
+            units_lang::takes::take(
+                unit,
+                &took,
+                id,
+                #[cfg(feature = "record")]
+                send_seq,
+            )
+        };
         Self(took, id)
     }
 
@@ -18,10 +31,18 @@ impl UnitArrival {
     }
 
     /// Apply the takes through a last-release notice under the owner's commit.
-    pub(crate) unsafe fn released(unit: &mut LangUnit, (took, id, _info): LedgerTake, wake: bool) {
+    pub(crate) unsafe fn released(unit: &mut LangUnit, (took, id, info): LedgerTake, wake: bool) {
+        #[cfg(not(feature = "record"))]
+        let _ = info;
         // SAFETY: the owner pins every handle reached by this release.
         unsafe {
-            let arrival = Self::admit(unit, took, id);
+            let arrival = Self::admit(
+                unit,
+                took,
+                id,
+                #[cfg(feature = "record")]
+                info.send_seq,
+            );
             units_lang::on_take(unit, arrival, wake, None);
         }
     }
@@ -33,7 +54,15 @@ impl UnitArrival {
             return None;
         }
         // SAFETY: the caller owns the receiver and its commit.
-        Some(unsafe { Self::admit(unit, Took::Item, std::ptr::from_ref(conn).addr()) })
+        Some(unsafe {
+            Self::admit(
+                unit,
+                Took::Item,
+                std::ptr::from_ref(conn).addr(),
+                #[cfg(feature = "record")]
+                0,
+            )
+        })
     }
 }
 
@@ -59,9 +88,17 @@ pub(crate) unsafe fn pump_unit(
     loop {
         #[cfg(feature = "record")]
         let took_replay = unsafe { units_lang::replay::take_one(u, directory) };
-        while let Some((took, id, _info)) = u.ctx.take() {
+        while let Some((took, id, info)) = u.ctx.take() {
+            #[cfg(not(feature = "record"))]
+            let _ = info;
             unsafe {
-                let arrival = UnitArrival::admit(u, took, id);
+                let arrival = UnitArrival::admit(
+                    u,
+                    took,
+                    id,
+                    #[cfg(feature = "record")]
+                    info.send_seq,
+                );
                 units_lang::on_take(u, arrival, wake_inboxes, directory);
             }
         }

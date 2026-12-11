@@ -14,6 +14,7 @@
 //! A process slot table holds tape state (section 8). Ending or dropping a tape advances
 //! its cell's generation. Every handle from that tape then fails before issue.
 mod arguments;
+mod blobs;
 pub(crate) mod clock_grants;
 mod close_replay;
 pub(crate) mod dir_calls;
@@ -182,6 +183,8 @@ struct Recorder {
     written_frames: u64,
     /// Set once: the stream writes nothing after it.
     stopped: Option<Stopped>,
+    /// Blob deduplication state used only for in-memory `Sink::Provider` tests.
+    provider_blobs: (std::collections::HashSet<[u8; 32]>, u64),
 }
 
 /// Launcher replay abort hook: ends the replay process immediately at the first
@@ -213,6 +216,10 @@ struct Replayer {
     /// Every stream the tape's index holds, by number, with its unit name:
     /// a replayed `UNIT_SPAWN` delivery names one of them.
     streams: BTreeMap<u32, String>,
+    /// Opaque and pruned streams skipped on replay.
+    skipped_streams: std::collections::BTreeSet<u32>,
+    /// Shared content-addressed blob reader for `BLOB_STREAM`.
+    blobs: std::sync::Arc<blobs::BlobStore>,
     /// Replay of this stream alone (`--unit`): no check for other streams.
     alone: bool,
     /// The `UNIT_SPAWN`s replayed so far, numbering the next one's index.
@@ -378,6 +385,9 @@ struct ReplayInput {
     index: Index,
     /// Every indexed stream's unit name, by stream number.
     streams: BTreeMap<u32, String>,
+    /// Opaque and pruned stream numbers (never started on replay).
+    skipped_streams: std::collections::BTreeSet<u32>,
+    blobs: std::sync::Arc<blobs::BlobStore>,
     stored: Header,
     origin: (Inner, Vec<u8>),
     /// The one unit `--unit` replays, by name; None replays the root with
@@ -400,13 +410,27 @@ impl ReplayInput {
                 return Err(OpenError::Unreadable(Fault::stopped(s, 0)));
             }
         };
-        let streams = index.paths().collect();
+        let streams: BTreeMap<u32, String> = index.paths().collect();
+        let skipped_streams = streams
+            .keys()
+            .copied()
+            .filter(|&id| {
+                matches!(
+                    index.stream_state(id),
+                    Some(format::StreamState::Opaque { .. } | format::StreamState::Pruned { .. })
+                )
+            })
+            .collect();
+        let origin = (dir, name.to_vec());
+        let blobs = blobs::BlobStore::new(index.blob_index(), origin.clone());
         Ok(Self {
             source,
             index,
             streams,
+            skipped_streams,
+            blobs,
             stored,
-            origin: (dir, name.to_vec()),
+            origin,
             unit: None,
         })
     }

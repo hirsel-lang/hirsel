@@ -204,6 +204,7 @@ pub(super) unsafe fn issue_in(cell: &Cell, r: &mut Request, token: u64) -> Step 
         op: r.operation,
         object: ordinal as u64,
         args,
+        send_target: None,
     };
     if step.kind == STEP_PENDING {
         if let Some(rec) = live.side.record() {
@@ -245,6 +246,7 @@ pub(super) unsafe fn issue_in(cell: &Cell, r: &mut Request, token: u64) -> Step 
             op: PORT_NEXT,
             object,
             args: Args::Literal(vec![1]),
+            send_target: None,
         };
         if let Some(rec) = live.side.record() {
             let _ = rec.frame(&frame);
@@ -259,6 +261,7 @@ pub(super) unsafe fn issue_in(cell: &Cell, r: &mut Request, token: u64) -> Step 
         op,
         object,
         args,
+        ..
     } = own
     else {
         unreachable!()
@@ -321,6 +324,7 @@ unsafe fn replay(
             op,
             object,
             args: stored,
+            ..
         } => {
             if *t != task {
                 Some(Mismatch::Schedule)

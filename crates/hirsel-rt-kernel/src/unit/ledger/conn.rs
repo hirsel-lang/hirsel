@@ -1,15 +1,9 @@
 //! Connections between units: an inbox owned by one unit, client handles
-//! held by any, and a bounded room that pays for the items in flight.
+//! held by any, and a bounded room that pays for items in flight.
 //!
-//! The connection word packs the room's byte balance, the slots in use and two
-//! flags. A send accepted at issue is one update of the word, one publish to
-//! the owner's port, and a wake only if the owner is parked; a ready receiver
-//! takes the item with no lock and frees its slot and bytes with one
-//! subtraction. Up to 22 slots, the word records exactly which ones are in
-//! use. Larger connections keep the count in the word and use a free list.
-//! The connection lock is taken only on the slow paths: a send that has to
-//! wait, the service of waiting sends, a withdrawal, the seal, the last client
-//! and the cleaning's end.
+//! The connection word packs room balance, slot bitmap/count (bitmap up to 22
+//! slots, free list above), and flags. Fast sends update the word and publish
+//! lock-free; the slow lock covers waiting sends, withdrawal, seal, and cleanup.
 use super::{
     Account, Arrival, ArrivalRef, Body, Cap, Credit, CrossRoom, LedgerTake, Settle, UnitCtx, Value,
     repay,
@@ -133,6 +127,12 @@ struct ExtraSlots {
     free: Option<Mutex<FreeArrivals>>,
 }
 
+#[cfg(feature = "record")]
+struct RecordConnMeta {
+    next_seq: Mutex<std::collections::HashMap<u32, u64>>,
+    slots: Box<[UnsafeCell<(u32, u64)>]>,
+}
+
 pub struct ConnCore {
     guest_payer: Cell<Option<Payer>>,
     receive_waiters: UnsafeCell<crate::tasks::wait_queue::WaitQueue>,
@@ -148,6 +148,8 @@ pub struct ConnCore {
     side: UnsafeCell<Side>,
     #[cfg(feature = "sim-world")]
     sim_id: crate::sim_hooks::SimObjectId,
+    #[cfg(feature = "record")]
+    record_meta: Box<RecordConnMeta>,
     #[cfg(feature = "unit-check")]
     pub(crate) label: String,
 }
@@ -342,6 +344,36 @@ impl ConnCore {
     // charges refund their payer directly. The occupancy word is final.
     fn retained_after_clean(&self) -> u64 {
         self.header() + (self.room.bytes() - Room::used(&self.hot.word))
+    }
+
+    /// The `(sender_stream, send_seq)` recorded for the item currently in `slot`.
+    /// # Safety
+    /// Only the owning unit may call this while `slot` is taken and before `release_item`.
+    #[cfg(feature = "record")]
+    pub unsafe fn slot_provenance(&self, slot: u32) -> (u32, u64) {
+        // SAFETY: written exclusively by the sender before publish; read exclusively
+        // by the owning receiver before release_item.
+        unsafe { *self.record_meta.slots[slot as usize].get() }
+    }
+
+    #[cfg(feature = "record")]
+    fn record_publish(&self, slot: u32, sender_stream: u32) -> u64 {
+        let seq = {
+            let mut map = self
+                .record_meta
+                .next_seq
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let next = map.entry(sender_stream).or_insert(0);
+            let seq = *next;
+            *next += 1;
+            seq
+        };
+        // SAFETY: the caller owns `slot` exclusively until publication.
+        unsafe {
+            *self.record_meta.slots[slot as usize].get() = (sender_stream, seq);
+        }
+        seq
     }
 
     /// The header a cleaned connection retains, and all it retains.
@@ -599,6 +631,11 @@ impl UnitCtx {
             }),
             #[cfg(feature = "sim-world")]
             sim_id: crate::sim_hooks::alloc_object_id().unwrap_or_default(),
+            #[cfg(feature = "record")]
+            record_meta: Box::new(RecordConnMeta {
+                next_seq: Mutex::new(std::collections::HashMap::new()),
+                slots: (0..cap).map(|_| UnsafeCell::new((0, 0))).collect(),
+            }),
             #[cfg(feature = "unit-check")]
             label,
         });
@@ -615,8 +652,17 @@ impl UnitCtx {
         }
     }
 
-    fn publish_item(c: &ConnCore, before: u64, item: Outgoing, bytes: u64) {
+    pub(super) fn publish_item(c: &ConnCore, before: u64, item: Outgoing, bytes: u64) -> u64 {
         let (index, node) = c.arrival_slot(before);
+        #[cfg(feature = "record")]
+        let sender_stream = match &item {
+            Outgoing::Ledger(_) => 0,
+            Outgoing::Cross(source) => source.sender_stream,
+        };
+        #[cfg(feature = "record")]
+        let send_seq = c.record_publish(index, sender_stream);
+        #[cfg(not(feature = "record"))]
+        let send_seq = 0;
         let v = match item {
             Outgoing::Ledger(v) => v,
             // SAFETY: admission owns this slot. The sender pins the source
@@ -649,6 +695,7 @@ impl UnitCtx {
             String::new()
         );
         c.owner.publish(a);
+        send_seq
     }
 
     /// Issue a send (`blocking`) or a try-send.
@@ -677,7 +724,7 @@ impl UnitCtx {
                 Sent::Accepted
             }
             Err(w) if w & SEALED != 0 => Sent::Closed(v),
-            Err(_) => self.issue_slow(c, Outgoing::Ledger(v), bytes, blocking),
+            Err(_) => self.issue_slow(c, Outgoing::Ledger(v), bytes, blocking, &mut 0),
         };
         #[cfg(feature = "sim-world")]
         crate::sim_hooks::on_crossing(crate::sim_hooks::CrossingPoint::after(
@@ -697,22 +744,46 @@ impl UnitCtx {
         blocking: bool,
         unit: impl FnOnce() -> &'a mut UnitCtx,
     ) -> Sent {
+        let mut seq = 0u64;
+        // SAFETY: forwarded to `send_cross_seq`.
+        unsafe { Self::send_cross_seq(c, source, bytes, blocking, &mut seq, unit) }
+    }
+
+    /// Like `send_cross`, additionally returning the per-`(sender_stream, conn)`
+    /// FIFO `send_seq` assigned on immediate acceptance (0 otherwise).
+    /// # Safety
+    /// Same as `send_cross`.
+    pub unsafe fn send_cross_seq<'a>(
+        c: &ConnCore,
+        source: crate::unit::packing::CrossSend,
+        bytes: u64,
+        blocking: bool,
+        seq_out: &mut u64,
+        unit: impl FnOnce() -> &'a mut UnitCtx,
+    ) -> Sent {
         if bytes > c.room.bytes() {
             return Sent::Bounds;
         }
         let item = Outgoing::Cross(source);
         match c.room.admit_fast(&c.hot.word, bytes) {
             Ok(w) => {
-                Self::publish_item(c, w, item, bytes);
+                *seq_out = Self::publish_item(c, w, item, bytes);
                 Sent::Accepted
             }
             Err(w) if w & SEALED != 0 => Sent::Closed(item.rejected()),
-            Err(_) => unit().issue_slow(c, item, bytes, blocking),
+            Err(_) => unit().issue_slow(c, item, bytes, blocking, seq_out),
         }
     }
 
     #[cold]
-    fn issue_slow(&mut self, c: &ConnCore, mut item: Outgoing, bytes: u64, blocking: bool) -> Sent {
+    fn issue_slow(
+        &mut self,
+        c: &ConnCore,
+        mut item: Outgoing,
+        bytes: u64,
+        blocking: bool,
+        seq_out: &mut u64,
+    ) -> Sent {
         let mut s = c.slow.lock().unwrap_or_else(PoisonError::into_inner);
         let mut w = c.hot.word.load(Ordering::Acquire);
         loop {
@@ -722,7 +793,7 @@ impl UnitCtx {
             if w & WAITERS != 0
                 && let Some(before) = c.claim(&mut s, &self.port, bytes)
             {
-                Self::place(c, &mut s, before, item, bytes);
+                *seq_out = Self::place(c, &mut s, before, item, bytes);
                 return Sent::Accepted;
             }
             if w & WAITERS == 0
@@ -738,7 +809,7 @@ impl UnitCtx {
                         if let Outgoing::Ledger(v) = &mut item {
                             Self::pay_into_room(c, v);
                         }
-                        Self::publish_item(c, w, item, bytes);
+                        *seq_out = Self::publish_item(c, w, item, bytes);
                         return Sent::Accepted;
                     }
                     Err(x) => {
@@ -826,10 +897,16 @@ impl UnitCtx {
                     .collect(),
                 Outgoing::Cross(_) => Vec::new(),
             };
-            Self::publish_item(c, w, wt.item, bytes);
+            let send_seq = Self::publish_item(c, w, wt.item, bytes);
+            #[cfg(not(feature = "record"))]
+            let _ = send_seq;
+            #[cfg(not(feature = "record"))]
+            let accepted = Settle::Accepted(credits);
+            #[cfg(feature = "record")]
+            let accepted = Settle::Accepted(Box::new((credits, send_seq)));
             let a = named!(
                 wt.sender,
-                ArrivalRef::boxed(Body::Settlement(wt.id, Settle::Accepted(credits))),
+                ArrivalRef::boxed(Body::Settlement(wt.id, accepted)),
                 format!("conn:{}", c.label),
                 format!("settlement:{}:Accepted", wt.label)
             );

@@ -10,6 +10,44 @@ impl Recorder {
         self.sink.is_some() && self.stopped.is_none()
     }
 
+    /// Emit one content-addressed blob into `BLOB_STREAM` before any referencing
+    /// unit block. Returns `false` if the blob stream was truncated/failed.
+    pub(super) fn push_blob(
+        &mut self,
+        digest: [u8; 32],
+        kind: format::BlobKind,
+        body: &[u8],
+    ) -> bool {
+        if !self.recording() {
+            return false;
+        }
+        match &self.sink {
+            Some(Sink::Writer(stream)) => stream.blob_handle(self.tape_id).push(digest, kind, body),
+            Some(Sink::Provider(f)) => {
+                if self.provider_blobs.0.contains(&digest) {
+                    return true;
+                }
+                let payloads = format::encode_blob_payloads(digest, kind, body);
+                for payload in payloads {
+                    let seq = self.provider_blobs.1;
+                    self.provider_blobs.1 += 1;
+                    let block =
+                        format::stream_block(&self.tape_id, 0, format::BLOB_STREAM, seq, &payload);
+                    if let Err(error) = f.write(&block) {
+                        self.stop(Stopped::Failed {
+                            frame: self.written_frames,
+                            error,
+                        });
+                        return false;
+                    }
+                }
+                self.provider_blobs.0.insert(digest);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Stop the stream for `why`. A failure outranks a cut, so the run
     /// reports it; the first failure stays.
     pub(super) fn stop(&mut self, why: Stopped) {

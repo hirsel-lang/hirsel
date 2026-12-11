@@ -275,6 +275,7 @@ fn issue_done(opcode: u8, out: Out) -> Vec<Frame> {
             op: opcode,
             object: 1,
             args: Args::of(b"slot"),
+            send_target: None,
         },
         Frame::Done {
             gap: 0,

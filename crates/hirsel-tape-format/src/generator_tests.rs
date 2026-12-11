@@ -226,12 +226,23 @@ fn out_for(opcode: u8, size: usize, entropy: &[u8]) -> Out {
     {
         written = size as u64;
     }
+    let mut send = None;
     if opcode == op::UNIT_SPAWN {
-        value = size as u64 % u64::from(u32::MAX) + 1;
+        value = size as u64 % u64::from(BLOB_STREAM - 1) + 1;
     } else if opcode == op::CONN_SEND {
         value = size as u64 % 2;
+        send = Some(SendMeta {
+            inbox_stream: size as u32 % 5,
+            conn_ordinal: 1 + size as u64 % 7,
+            send_seq: if value == 0 { size as u64 } else { 0 },
+        });
     } else if opcode == op::CONN_TRY_SEND {
         value = size as u64 % 3;
+        send = Some(SendMeta {
+            inbox_stream: size as u32 % 5,
+            conn_ordinal: 1 + size as u64 % 7,
+            send_seq: if value == 0 { size as u64 } else { 0 },
+        });
     } else if opcode == op::UNIT_CANCEL {
         value = 0;
     } else if matches!(
@@ -250,6 +261,7 @@ fn out_for(opcode: u8, size: usize, entropy: &[u8]) -> Out {
         value,
         written: has_written(opcode, Status::Ok).then_some(written),
         payload,
+        send,
         ..Out::default()
     }
 }
@@ -295,6 +307,10 @@ fn op_case(opcode: u8, size: usize, entropy: &[u8]) -> Vec<Vec<Frame>> {
                 op: opcode,
                 object,
                 args,
+                send_target: Some(SendTarget {
+                    inbox_stream: size as u32 % 5,
+                    conn_ordinal: 1 + size as u64 % 7,
+                }),
             },
             Frame::Take {
                 gap: 0,
@@ -310,6 +326,7 @@ fn op_case(opcode: u8, size: usize, entropy: &[u8]) -> Vec<Vec<Frame>> {
                 op: opcode,
                 object,
                 args,
+                send_target: None,
             },
             Frame::Done { gap: 0, task, out },
         ]);
@@ -447,6 +464,7 @@ fn generated_opcodes_and_payload_boundaries_round_trip() {
                     op: opcode,
                     object,
                     args: args.clone(),
+                    send_target: None,
                 };
                 assert_eq!(
                     roundtrip(&[issue], false, false),

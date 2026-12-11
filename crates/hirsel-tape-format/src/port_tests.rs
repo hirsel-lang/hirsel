@@ -27,10 +27,10 @@ fn cancelled_port_next_leaves_the_following_call_on_its_own_wait() {
             Frame::Issue { task: 7, op: op::PORT_NEXT, object: 2, .. },
             Frame::Cancel { task: 4, gap: 0 },
             Frame::Done { task: 4, gap: 0, out: Out {
-                status: Status::Aborted, value: 0, written: Some(0), payload: absent,
+                status: Status::Aborted, value: 0, written: Some(0), payload: absent, ..
             }},
             Frame::Done { task: 7, gap: 0, out: Out {
-                status: Status::Ok, value: 0, written: Some(1), payload,
+                status: Status::Ok, value: 0, written: Some(1), payload, ..
             }},
         ] if absent.is_empty() && *payload == call
     ));

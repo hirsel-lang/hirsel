@@ -444,7 +444,7 @@ fn u5_waiting_sends_and_settlements_replay() {
                     .position(|f| match f {
                         Frame::Take { body, .. } => matches!(
                             body.arrival(),
-                            Arrival::Settlement(p, Settlement::Accepted) if p == u64::from(issue)
+                            Arrival::Settlement(p, Settlement::Accepted(_)) if p == u64::from(issue)
                         ),
                         _ => false,
                     })
@@ -456,8 +456,8 @@ fn u5_waiting_sends_and_settlements_replay() {
                 .unwrap()
                 .1
                 .tape_id;
-                // Settlement body: len 3, tag 3, issue position, outcome 0.
-                let pattern = [3u8, 3, issue, 0];
+                // Settlement body: len 4, tag 3, issue position, outcome 0, send_seq.
+                let pattern = [4u8, 3, issue, 0];
                 let wrong = u4_patched(&tape, &tape_id, 0, |payload| {
                     let Some(i) = payload.windows(4).position(|w| w == pattern) else {
                         return false;

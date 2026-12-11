@@ -29,6 +29,11 @@ impl Taken {
     pub fn value(&self) -> &Value {
         &self.value
     }
+
+    #[cfg(feature = "record")]
+    pub fn slot(&self) -> u32 {
+        self.slot
+    }
 }
 
 #[derive(Default)]

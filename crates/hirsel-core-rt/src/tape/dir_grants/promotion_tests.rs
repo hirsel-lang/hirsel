@@ -183,9 +183,14 @@ fn promoted_waits(modes: &[Mode], rename: bool) -> Vec<Frame> {
                 let client = home.with(|live| live.unit_object()).unwrap();
                 let mut value = vec![0, 1, 1, format::SERVED_DIR_CAPABILITY, 0];
                 grant.put(&mut value);
-                let item = Ok((client, value));
+                let item = Ok(hirsel_rt_kernel::recording::units::SendItem {
+                    client_ordinal: client,
+                    inbox_stream: 0,
+                    conn_ordinal: 1,
+                    value,
+                });
                 if mode == Mode::Record {
-                    units::send(Some(home), CONN_TRY_SEND, item, Some(1), None);
+                    units::send(Some(home), CONN_TRY_SEND, item, Some((1, 0)), None);
                 } else {
                     assert!(matches!(
                         units::replay::send(Some(home), CONN_TRY_SEND, item),

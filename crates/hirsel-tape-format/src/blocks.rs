@@ -1,7 +1,7 @@
 //! Checked blocks and the tape header in block zero.
 use super::{
-    BLOCK_CHECK, BLOCK_HEAD, Corrupt, Cursor, END, FORMAT, GrantKind, MAGIC, MAX_LEN, TRUNCATED,
-    put_bytes, put_varint, xxh3,
+    BLOCK_CHECK, BLOCK_HEAD, Corrupt, Cursor, END, FORMAT, GrantKind, MAGIC, MAX_LEN, OPAQUE,
+    PRUNED, TRUNCATED, put_bytes, put_varint, xxh3,
 };
 use hirsel_core_ids::ContentHash;
 use hirsel_core_net::{
@@ -661,7 +661,10 @@ impl Blocks {
         }
         read_block(&mut self.bytes, self.seq, &mut read)?;
         check_head(&self.bytes, self.seq)?;
-        if stream(&self.bytes) != 0 || sequence(&self.bytes) != self.seq {
+        if matches!(self.bytes[0], OPAQUE | PRUNED)
+            || stream(&self.bytes) != 0
+            || sequence(&self.bytes) != self.seq
+        {
             return Err(Stop::Damaged(self.seq).into());
         }
         check_digest(&self.bytes, &self.tape_id, self.seq)?;
@@ -773,7 +776,7 @@ pub(super) fn read_block<E>(
 pub(super) fn check_head(bytes: &[u8], seq: u64) -> Result<(), Stop> {
     let flags = bytes[0];
     if bytes[1..4] != MAGIC
-        || !matches!(flags, 0 | END | TRUNCATED)
+        || !matches!(flags, 0 | END | TRUNCATED | OPAQUE | PRUNED)
         || (flags == TRUNCATED && bytes.len() != BLOCK_HEAD + BLOCK_CHECK)
     {
         return Err(Stop::Damaged(seq));

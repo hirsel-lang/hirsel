@@ -5,15 +5,16 @@
 use super::super::{verdict::IssueEvidence, *};
 use super::{Group, point};
 use format::{Arrival, HelperOutcome};
-use hirsel_core_layout::cross::{ELEMENT, PADDING, SEQ, elements, live, sequences};
 use hirsel_rt_kernel::recording::units::{Due, DueCause, Notice, SettlementOutcome};
 
 mod arrive;
 mod crossings;
+mod pack;
 #[cfg(test)]
 pub(crate) use crossings::send;
 pub(crate) mod shared;
 pub(in crate::tape) use arrive::{Receiver, set_across, word as arrived};
+pub(in crate::tape) use pack::{Unpacked, packed, packed_body};
 
 impl Live {
     pub(in crate::tape) fn replaying(&self) -> bool {
@@ -69,7 +70,14 @@ impl Live {
         clippy::unreachable,
         reason = "a replaying run holds its replayer and the peeked frame"
     )]
-    pub(super) fn checked(&mut self, task: u64, op: u8, object: u64, args: &Args) -> Option<u64> {
+    pub(super) fn checked(
+        &mut self,
+        task: u64,
+        op: u8,
+        object: u64,
+        args: &Args,
+        expected_target: Option<format::SendTarget>,
+    ) -> Option<u64> {
         self.unit_commit(task);
         let rep = self.side.replay()?;
         let observed = IssueEvidence {
@@ -94,6 +102,7 @@ impl Live {
                 op: o,
                 object: b,
                 args: stored,
+                out,
                 ..
             } => {
                 if *t != task {
@@ -101,6 +110,13 @@ impl Live {
                 } else if *o != op {
                     Some(Mismatch::Op)
                 } else if *b != object {
+                    Some(Mismatch::Object)
+                } else if expected_target.is_some()
+                    && out.send.map(|s| format::SendTarget {
+                        inbox_stream: s.inbox_stream,
+                        conn_ordinal: s.conn_ordinal,
+                    }) != expected_target
+                {
                     Some(Mismatch::Object)
                 } else if stored.operands() != args.operands() {
                     Some(Mismatch::Arg)
@@ -126,7 +142,14 @@ impl Live {
     /// A replayed waiting send's `ISSUE`, checked as `checked` checks an `OP`:
     /// consumes 1 event (the issue commit, matching recording) and returns the
     /// `ISSUE`'s 1-based frame position, or None once the replay has ended.
-    fn checked_issue(&mut self, task: u64, op: u8, object: u64, args: &Args) -> Option<u64> {
+    fn checked_issue(
+        &mut self,
+        task: u64,
+        op: u8,
+        object: u64,
+        args: &Args,
+        expected_target: Option<format::SendTarget>,
+    ) -> Option<u64> {
         self.unit_commit(task);
         let rep = self.side.replay()?;
         let observed = IssueEvidence {
@@ -151,12 +174,15 @@ impl Live {
                 op: o,
                 object: b,
                 args: stored,
+                send_target,
             } => {
                 if *t != task {
                     Some(Mismatch::Schedule)
                 } else if *o != op {
                     Some(Mismatch::Op)
                 } else if *b != object {
+                    Some(Mismatch::Object)
+                } else if expected_target.is_some() && *send_target != expected_target {
                     Some(Mismatch::Object)
                 } else if stored.operands() != args.operands() {
                     Some(Mismatch::Arg)
@@ -186,7 +212,7 @@ pub(crate) fn cancel(group: Option<Group>, key: usize) {
         };
         let task = group.map_or(0, |g| g.task);
         let args = Args::Literal(Vec::new());
-        live.checked(task, op::UNIT_CANCEL, ordinal, &args);
+        live.checked(task, op::UNIT_CANCEL, ordinal, &args, None);
     });
 }
 
@@ -322,11 +348,21 @@ pub(in crate::tape) fn due(
 ) -> Option<Due> {
     let group = group.filter(|group| group.due_before_turn())?;
     replaying(Some(group), |live| {
+        let blobs = std::sync::Arc::clone(&live.side.replay_ref()?.blobs);
+        let ctx = hirsel_rt_kernel::tasks::current_context();
+        // SAFETY: `current_context()` is null or points to the unit's live task context.
+        let run_config = if ctx.is_null() {
+            ptr::null()
+        } else {
+            unsafe { (*ctx).run }
+        };
         let into = Receiver {
             registry,
             stream: super::stream(live),
             provider: group.cell().provider,
             generation: group.generation,
+            blobs: &blobs,
+            run_config,
         };
         if !take_at(live, pump) {
             return None;
@@ -378,7 +414,7 @@ pub(in crate::tape) fn due(
                 (ordinal, value, residual, run_grants, survivors)
             }
             Arrival::Cancel => return Some(Due::Cancel),
-            Arrival::Item(ordinal, value) => {
+            Arrival::Item(ordinal, _, _, value) => {
                 let value = value.bytes().to_vec();
                 return own_conn(live, &frame, ordinal, |live, conn| {
                     let (bytes, owners) = super::layout(conn).unwrap_or_default();
@@ -392,6 +428,10 @@ pub(in crate::tape) fn due(
                         Ok(flat) => Some(Due::Item { conn, flat }),
                         Err(Unpacked::Unsupported(why)) => {
                             live.refuse_replay(why);
+                            None
+                        }
+                        Err(Unpacked::Fault(fault)) => {
+                            live.stop_replay(fault);
                             None
                         }
                         Err(error @ (Unpacked::Layout | Unpacked::MissingCode)) => {
@@ -430,7 +470,11 @@ pub(in crate::tape) fn due(
                 if let Some((payer, bytes)) = live.takes.survivors.remove(&name)
                     && header.checked_add(unused).is_some_and(|r| r <= bytes)
                 {
-                    return Some(Due::ReleaseSurvivor { payer, bytes });
+                    return Some(Due::ReleaseSurvivor {
+                        payer,
+                        bytes,
+                        shared_stand_ins: Vec::new(),
+                    });
                 }
                 let rep = live.side.replay()?;
                 let fault = rep.compared(
@@ -443,17 +487,14 @@ pub(in crate::tape) fn due(
             }
             Arrival::SharedRelease(stream, ordinal) => {
                 if stream == super::stream(live) {
-                    let node = super::nodes(|n| {
-                        let key = n
-                            .iter()
-                            .find(|(_, e)| e.stream == own && e.ordinal == ordinal && !e.stand_in)
-                            .map(|(&k, _)| k);
-                        if let Some(key) = key {
-                            n.remove(&key);
-                        }
-                        key
-                    });
+                    let node = live
+                        .takes
+                        .homed_nodes
+                        .iter()
+                        .find(|(_, e)| e.stream == own && e.ordinal == ordinal)
+                        .map(|(&k, _)| k);
                     if let Some(node) = node {
+                        live.takes.homed_nodes.remove(&node);
                         live.takes.nodes.remove(&node);
                         return Some(Due::SharedRelease(node));
                     }
@@ -472,7 +513,22 @@ pub(in crate::tape) fn due(
                     ordinal,
                 };
                 if let Some((payer, bytes)) = live.takes.survivors.remove(&name) {
-                    return Some(Due::ReleaseSurvivor { payer, bytes });
+                    let shared_stand_ins: Vec<usize> = live
+                        .takes
+                        .stand_in_nodes
+                        .iter()
+                        .filter(|(_, e)| e.home_stream == stream && e.home_ordinal == ordinal)
+                        .map(|(&k, _)| k)
+                        .collect();
+                    for k in &shared_stand_ins {
+                        live.takes.stand_in_nodes.remove(k);
+                        live.takes.nodes.remove(k);
+                    }
+                    return Some(Due::ReleaseSurvivor {
+                        payer,
+                        bytes,
+                        shared_stand_ins,
+                    });
                 }
                 let rep = live.side.replay()?;
                 let fault = rep.compared(
@@ -495,7 +551,7 @@ pub(in crate::tape) fn due(
                     return None;
                 };
                 let outcome = match settlement {
-                    format::Settlement::Accepted => SettlementOutcome::Accepted,
+                    format::Settlement::Accepted(_) => SettlementOutcome::Accepted,
                     format::Settlement::Closed(returned) => {
                         if returned.canonical() != sent_canonical {
                             let rep = live.side.replay()?;
@@ -566,6 +622,10 @@ pub(in crate::tape) fn due(
             }
             (_, Err(Unpacked::Unsupported(why))) => {
                 live.refuse_replay(why);
+                None
+            }
+            (_, Err(Unpacked::Fault(fault))) => {
+                live.stop_replay(fault);
                 None
             }
             (key, outcome) => {
@@ -796,152 +856,4 @@ pub(crate) fn refund_mismatch(group: Group, frame: &Frame, why: &'static str) {
         let fault = rep.compared(Mismatch::Take, frame, format_args!("{why}"));
         live.stop_replay(fault);
     });
-}
-
-pub(in crate::tape) enum Unpacked {
-    /// The value does not have the receiving type's layout.
-    Layout,
-    MissingCode,
-    Unsupported(&'static str),
-}
-
-impl Unpacked {
-    fn observed(self, layout: &str) -> &str {
-        match self {
-            Self::MissingCode => "a function descriptor the replaying build does not have",
-            _ => layout,
-        }
-    }
-}
-
-impl From<format::Corrupt> for Unpacked {
-    fn from(_: format::Corrupt) -> Self {
-        Unpacked::Layout
-    }
-}
-
-/// A value's wire form (`helper::value`) packed into `flat` as a crossing
-/// packs it: its `len` plain bytes at `at`, each owner row of `owners` (offsets in
-/// `flat`) filled, then each list's elements in owner-row order. A list's
-/// length is written in its row; every other owner word is what `word` reads
-/// from its part, given the row's kind.
-pub(in crate::tape) fn packed(
-    value: &[u8],
-    flat: Vec<u8>,
-    span: (usize, usize),
-    owners: &[[u64; 4]],
-    word: &mut dyn FnMut(u64, &mut format::Cursor<'_>) -> Result<u64, Unpacked>,
-) -> Result<Vec<u8>, Unpacked> {
-    let mut c = format::Cursor::new(value);
-    let plain = c.bytes()?;
-    let parts = c.varint()?;
-    let out = packed_body(plain, parts, &mut c, flat, span, owners, word)?;
-    if !c.done() {
-        return Err(Unpacked::Layout);
-    }
-    Ok(out)
-}
-
-/// Unpack a value whose `plain` bytes and `parts` count have already been read
-/// from `c`, leaving `c` positioned immediately after this value's last part.
-pub(in crate::tape) fn packed_body(
-    plain: &[u8],
-    parts: u64,
-    c: &mut format::Cursor<'_>,
-    mut flat: Vec<u8>,
-    (at, len): (usize, usize),
-    owners: &[[u64; 4]],
-    word: &mut dyn FnMut(u64, &mut format::Cursor<'_>) -> Result<u64, Unpacked>,
-) -> Result<Vec<u8>, Unpacked> {
-    if plain.len() != len {
-        return Err(Unpacked::Layout);
-    }
-    flat.get_mut(at..at + len)
-        .ok_or(Unpacked::Layout)?
-        .copy_from_slice(plain);
-    let rows = live(owners, &|at, width| {
-        let mut word = [0u8; 8];
-        let at = at as usize;
-        if let Some(tag) = flat.get(at..at + width as usize) {
-            word[..tag.len()].copy_from_slice(tag);
-        }
-        u64::from_le_bytes(word)
-    });
-    let mut held = Vec::new();
-    let mut i = 0;
-    while i < rows.len() {
-        let inner = elements(&rows[i + 1..]);
-        if rows[i][1] != PADDING {
-            held.push((rows[i], inner));
-        }
-        i += 1 + inner.len();
-    }
-    held.sort_by_key(|o| o.0[0]);
-    let mut remaining = parts;
-    let mut lists = BTreeMap::new();
-    for ([at, kind, element, _], inner) in held {
-        remaining = remaining.checked_sub(1).ok_or(Unpacked::Layout)?;
-        if kind != SEQ {
-            let w = word(kind, c)?;
-            let at = at as usize;
-            flat.get_mut(at..at + 8)
-                .ok_or(Unpacked::Layout)?
-                .copy_from_slice(&w.to_le_bytes());
-            continue;
-        }
-        if c.u8() != Ok(0) {
-            return Err(Unpacked::Layout);
-        }
-        let raw_elements = c.bytes().map_err(|_| Unpacked::Layout)?;
-        let len = (raw_elements.len() as u64)
-            .checked_div(element)
-            .filter(|len| len * element == raw_elements.len() as u64)
-            .ok_or(Unpacked::Layout)?;
-        let at = at as usize;
-        flat.get_mut(at + 8..at + 16)
-            .ok_or(Unpacked::Layout)?
-            .copy_from_slice(&len.to_le_bytes());
-        let mut elements = raw_elements.to_vec();
-        if len > 0 && !inner.is_empty() {
-            let stripped: Vec<_> = inner
-                .iter()
-                .map(|&[offset, kind, low, count]| [offset, kind & !ELEMENT, low, count])
-                .collect();
-            let stride = element as usize;
-            for e in 0..len as usize {
-                let base = e * stride;
-                let mut words = live(&stripped, &|at, width| {
-                    let at = base + at as usize;
-                    let mut word = [0u8; 8];
-                    if let Some(tag) = elements.get(at..at + width as usize) {
-                        word[..tag.len()].copy_from_slice(tag);
-                    }
-                    u64::from_le_bytes(word)
-                });
-                words.sort_by_key(|o| o[0]);
-                for [offset, kind, ..] in words {
-                    if kind == PADDING {
-                        continue;
-                    }
-                    remaining = remaining.checked_sub(1).ok_or(Unpacked::Layout)?;
-                    let w = word(kind, c)?;
-                    let slot = base + offset as usize;
-                    elements
-                        .get_mut(slot..slot + 8)
-                        .ok_or(Unpacked::Layout)?
-                        .copy_from_slice(&w.to_le_bytes());
-                }
-            }
-        }
-        lists.insert(at as u64, elements);
-    }
-    if remaining != 0 {
-        return Err(Unpacked::Layout);
-    }
-    for (row, _) in sequences(&rows) {
-        if let Some(elements) = lists.get(&row[0]) {
-            flat.extend_from_slice(elements);
-        }
-    }
-    Ok(flat)
 }

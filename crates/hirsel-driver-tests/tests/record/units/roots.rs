@@ -268,7 +268,7 @@ fn rl9_sent_items_match_their_takes() {
                 .iter()
                 .filter_map(|f| match f {
                     Frame::Take { body, .. } => match body.arrival() {
-                        Arrival::Item(inbox, value) => Some((inbox, value.canonical())),
+                        Arrival::Item(inbox, _, _, value) => Some((inbox, value.canonical())),
                         _ => None,
                     },
                     _ => None,
@@ -310,7 +310,7 @@ fn rl9_sent_items_match_their_takes() {
         // The root numbers `back` at its take.
         let back_snapshot = streams[0].1.iter().find_map(|f| match f {
             Frame::Take { body, .. } => match body.arrival() {
-                Arrival::Item(_, value) => Some(value.bytes().to_vec()),
+                Arrival::Item(_, _, _, value) => Some(value.bytes().to_vec()),
                 _ => None,
             },
             _ => None,
@@ -448,10 +448,20 @@ fn rl9_shared_crosses_into_a_helper() {
             .iter()
             .filter(|f| matches!(f, Frame::Grant { .. }))
             .count() as u8;
+        let payload_42 =
+            hirsel_tape_format::encode_shared_payload(8, &[], &[8, 42, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let digest_42 = hirsel_tape_format::blob_digest(
+            hirsel_tape_format::BlobKind::SharedPayload,
+            &payload_42,
+        );
         let value = |ordinal: Option<u8>| {
             let mut v = vec![8, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1];
             v.extend(ordinal);
-            v.extend([0, 0, 0, 0, g + 1, 8, 42, 0, 0, 0, 0, 0, 0, 0, 0]);
+            v.extend([0, 0, 0, 0, g + 1]);
+            v.extend_from_slice(&digest_42);
+            if ordinal.is_some() {
+                v.push(0); // nested_count = 0
+            }
             v
         };
 
@@ -687,11 +697,17 @@ fn rl9_shared_survives_its_helper() {
                 .collect()
         };
         assert_eq!(takes(&streams[1].1), [], "{backend:?}: helper takes");
+        let payload_42 =
+            hirsel_tape_format::encode_shared_payload(8, &[], &[8, 42, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let digest_42 = hirsel_tape_format::blob_digest(
+            hirsel_tape_format::BlobKind::SharedPayload,
+            &payload_42,
+        );
         let item = [
-            vec![0, g + 1, 8],
+            vec![0, g + 1, 1, 0, 0, 0, 0, 8],
             vec![0; 8],
-            vec![1, 1, 1, g + 4, 1, 0, 0, 0, 2, 8, 42],
-            vec![0; 7],
+            vec![1, 1, 1, g + 4, 1, 0, 0, 0, 2],
+            digest_42.to_vec(),
             vec![0],
         ]
         .concat();
@@ -787,14 +803,14 @@ fn rl9_waiting_send_is_accepted() {
             if let Frame::Take { body, .. } = f {
                 match body.arrival() {
                     Arrival::Settlement(..) => settlements.push(body.bytes().to_vec()),
-                    Arrival::Item(inbox, v) => items.push((inbox, v.bytes().to_vec())),
+                    Arrival::Item(inbox, _, _, v) => items.push((inbox, v.bytes().to_vec())),
                     _ => {}
                 }
             }
         }
         assert_eq!(
             settlements,
-            [vec![3, position as u8, 0]],
+            [vec![3, position as u8, 0, 1]],
             "{backend:?}: settlement"
         );
         let word = |v: u8| [vec![8, v], vec![0; 7], vec![0]].concat();
@@ -916,7 +932,7 @@ fn rl9_capability_crosses_in_an_item() {
             .count() as u8;
         assert_eq!(
             takes(&frames),
-            [[vec![0, g + 1], item(g + 3)].concat()],
+            [[vec![0, g + 1, 0, 0, 0, 0, 0], item(g + 3)].concat()],
             "{backend:?}: home take"
         );
         assert_eq!(draws(&frames), [u64::from(g + 3)], "{backend:?}: home draw");
@@ -938,7 +954,7 @@ fn rl9_capability_crosses_in_an_item() {
         let helper = &streams[1].1;
         assert_eq!(
             takes(helper),
-            [[vec![0, 2], item(4)].concat()],
+            [[vec![0, 2, 0, 0, 0, 0, 0], item(4)].concat()],
             "{backend:?}: helper take"
         );
         assert_eq!(draws(helper), [4], "{backend:?}: helper draw");

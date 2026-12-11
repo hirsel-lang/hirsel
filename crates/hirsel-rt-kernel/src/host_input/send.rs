@@ -61,26 +61,36 @@ impl ConnectionSend<'_> {
         let mut source = CrossSend::new(self.value);
         source.rows = self.rows.clone();
         source.sockets = self.sockets.clone();
+        #[cfg(feature = "record")]
+        {
+            source.sender_stream = crate::recording::units::current_stream();
+        }
+        let mut send_seq = 0u64;
         let sent = unsafe {
-            UnitCtx::send_cross(client, source, self.charge, self.wait, || {
-                &mut (*tasks::lang_unit_for(task)).ctx
-            })
+            UnitCtx::send_cross_seq(
+                client,
+                source,
+                self.charge,
+                self.wait,
+                &mut send_seq,
+                || &mut (*tasks::lang_unit_for(task)).ctx,
+            )
         };
         match sent {
             Sent::Accepted => {
                 #[cfg(feature = "record")]
-                note.note(Some(0), None);
+                note.note(Some((0, send_seq)), None);
                 SendAdmission::Accepted
             }
             Sent::Bounds => SendAdmission::Bounds,
             Sent::Closed(_) => {
                 #[cfg(feature = "record")]
-                note.note(Some(if self.wait { 1 } else { 2 }), None);
+                note.note(Some((if self.wait { 1 } else { 2 }, 0)), None);
                 SendAdmission::Closed
             }
             Sent::Full(_) => {
                 #[cfg(feature = "record")]
-                note.note(Some(1), None);
+                note.note(Some((1, 0)), None);
                 SendAdmission::Full
             }
             Sent::Waiting(id) => {
@@ -106,7 +116,7 @@ pub(crate) fn withdraw_send(unit: &mut LangUnit, client: &ConnCore, id: u32) -> 
 struct SendNote {
     group: Option<crate::recording::group::Group>,
     op: u8,
-    item: Option<Result<(u64, Vec<u8>), &'static str>>,
+    item: Option<Result<crate::recording::units::SendItem, &'static str>>,
     value: *const u8,
     client: *mut ClientH,
 }
@@ -179,7 +189,7 @@ impl SendNote {
     }
 
     /// An outcome at once as an `OP`, or a wait as an `ISSUE`.
-    fn note(&mut self, outcome: Option<u64>, waiting: Option<u32>) {
+    fn note(&mut self, outcome: Option<(u64, u64)>, waiting: Option<u32>) {
         if let Some(item) = self.item.take() {
             crate::recording::units::send(self.group, self.op, item, outcome, waiting);
         }

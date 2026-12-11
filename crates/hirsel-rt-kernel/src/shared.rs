@@ -78,6 +78,15 @@ fn round8(n: u64) -> u64 {
     n.div_ceil(8) * 8
 }
 
+/// Greatest power-of-two factor of `stride`, clamped to `1..=16`.
+/// Any element alignment is a power of two <= 16 that divides its stride,
+/// whereas non-power-of-two strides (e.g. 3 or 6 bytes) would panic in
+/// `Layout::from_size_align` if used directly as alignment.
+#[cfg(feature = "record")]
+fn seq_align(stride: u64) -> usize {
+    (stride & stride.wrapping_neg()).clamp(1, 16) as usize
+}
+
 unsafe fn word(at: *const u8) -> u64 {
     // SAFETY: the caller reads an initialized word of a live value.
     unsafe { at.cast::<u64>().read_unaligned() }
@@ -190,8 +199,9 @@ pub unsafe extern "C" fn hirsel_core_shared_release(context: *mut Context, node:
             u.reach();
             if u.ctx.parking {
                 crate::units_lang::pump(u);
+                let cleaned_at_record = u.take_released_stand_in(node.addr());
                 if (*header(node)).home.is_null() {
-                    clean_stand_in(node);
+                    clean_stand_in(Some((u, context)), node, cleaned_at_record);
                 }
                 return;
             }
@@ -240,8 +250,9 @@ pub(crate) unsafe fn release(unit: &mut LangUnit, context: *mut Context, node: *
         #[cfg(feature = "record")]
         if unit.ctx.parking {
             crate::units_lang::pump(unit);
+            let cleaned_at_record = unit.take_released_stand_in(node.addr());
             if (*header(node)).home.is_null() {
-                clean_stand_in(node);
+                clean_stand_in(Some((unit, context)), node, cleaned_at_record);
             }
             return;
         }
@@ -379,6 +390,23 @@ fn header(node: *mut u8) -> *mut Header {
     node.wrapping_sub(COUNT).cast()
 }
 
+/// The interned payload owners table of a live `Shared` node (homed or replay
+/// stand-in).
+/// # Safety
+/// `node` is a live `Shared` holder pointer.
+#[cfg(feature = "record")]
+pub unsafe fn node_owners<'a>(node: *const u8) -> &'a [[u64; 4]] {
+    // SAFETY: a live holder pins its Header and interned `'static` owners table.
+    unsafe {
+        let hdr = &*header(node.cast_mut());
+        if hdr.rows == 0 {
+            &[]
+        } else {
+            std::slice::from_raw_parts(hdr.owners, hdr.rows as usize)
+        }
+    }
+}
+
 /// Allocate an uncharged replay stand-in `Shared` node from a packed payload
 /// (`bytes` flat bytes followed by each live `SEQ`'s element bytes in row order).
 /// # Safety
@@ -422,7 +450,7 @@ pub unsafe fn replay_stand_in(flat: &[u8], bytes: usize, owners: &[[u64; 4]]) ->
                 slot.add(16).cast::<u64>().write_unaligned(0);
                 continue;
             }
-            let align = o[2].clamp(1, 16) as usize;
+            let align = seq_align(o[2]);
             let seq_layout = Layout::from_size_align(n, align).expect("stand-in seq layout");
             let buf = alloc(seq_layout);
             if buf.is_null() {
@@ -446,16 +474,22 @@ pub(crate) unsafe fn drop_stand_in(node: *mut u8) {
     // SAFETY: by the contract.
     unsafe {
         if !node.is_null() && (*header(node)).home.is_null() {
-            clean_stand_in(node);
+            clean_stand_in(None, node, false);
         }
     }
 }
 
 /// Decrement and free an uncharged replay stand-in `Shared` node without
-/// touching unit limits or take points.
+/// touching unit limits. When `cleaned_at_record` is true (this unit's
+/// `SharedRelease` survivor take just fired for `node`), nested `SHARED`
+/// fields are released through `release` to replay their exact take points.
 #[cfg(feature = "record")]
 #[expect(clippy::expect_used, reason = "a stand-in layout fits isize")]
-unsafe fn clean_stand_in(node: *mut u8) {
+unsafe fn clean_stand_in(
+    mut live: Option<(&mut LangUnit, *mut Context)>,
+    node: *mut u8,
+    cleaned_at_record: bool,
+) {
     use std::alloc::{Layout, dealloc};
     // SAFETY: `node` is a stand-in (`home.is_null()`), exclusively owned once `last`.
     unsafe {
@@ -482,7 +516,7 @@ unsafe fn clean_stand_in(node: *mut u8) {
                     let cap = word(at.add(16));
                     let n = (cap * o[2]) as usize;
                     if n != 0 {
-                        let align = o[2].clamp(1, 16) as usize;
+                        let align = seq_align(o[2]);
                         let seq_layout =
                             Layout::from_size_align(n, align).expect("stand-in seq layout");
                         dealloc(word(at) as *mut u8, seq_layout);
@@ -490,8 +524,12 @@ unsafe fn clean_stand_in(node: *mut u8) {
                 }
                 SHARED => {
                     let inner = word(payload.add(o[0] as usize)) as *mut u8;
-                    if !inner.is_null() && (*header(inner)).home.is_null() {
-                        clean_stand_in(inner);
+                    if !inner.is_null() {
+                        if cleaned_at_record && let Some((ref mut unit, ctx)) = live {
+                            release(unit, ctx, inner);
+                        } else if (*header(inner)).home.is_null() {
+                            clean_stand_in(None, inner, false);
+                        }
                     }
                 }
                 _ => {}
@@ -507,3 +545,48 @@ unsafe fn clean_stand_in(node: *mut u8) {
 use crate::unit::ledger::{Port, PortRef};
 
 use crate::unit::packing::{copy_flat, live_rows};
+
+#[cfg(all(test, feature = "record"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replay_stand_in_handles_non_power_of_two_strides() {
+        // Test element strides 1, 2, 3, 4, 6, 8, 12, 16, 24 — specifically
+        // covering non-power-of-two strides (3, 6, 12, 24) that previously
+        // panicked in `Layout::from_size_align` inside `replay_stand_in` and
+        // `clean_stand_in`.
+        for stride in [1u64, 2, 3, 4, 6, 8, 12, 16, 24] {
+            let count = 5u64;
+            let payload_bytes = 24usize;
+            let elem_bytes = (count * stride) as usize;
+            let mut flat = vec![0u8; payload_bytes + elem_bytes];
+            // SEQ carrier at offset 0: [ptr: u64, len: u64, cap: u64].
+            flat[8..16].copy_from_slice(&count.to_le_bytes());
+            for (i, b) in flat[payload_bytes..].iter_mut().enumerate() {
+                *b = ((i * 37 + stride as usize) & 0xff) as u8;
+            }
+            let owners = [[0u64, SEQ, stride, stride]];
+            // SAFETY: `flat` matches `payload_bytes` + `count * stride` for `owners`.
+            unsafe {
+                let node = replay_stand_in(&flat, payload_bytes, &owners);
+                assert!(!node.is_null());
+                let payload = node.add(8);
+                let buf_ptr = word(payload) as *const u8;
+                let got_len = word(payload.add(8));
+                let got_cap = word(payload.add(16));
+                assert_eq!((got_len, got_cap), (count, count), "stride={stride}");
+                assert!(!buf_ptr.is_null(), "stride={stride}");
+                assert_eq!(
+                    buf_ptr as usize % seq_align(stride),
+                    0,
+                    "alignment for stride={stride}"
+                );
+                let got = std::slice::from_raw_parts(buf_ptr, elem_bytes);
+                assert_eq!(got, &flat[payload_bytes..], "bytes for stride={stride}");
+                assert_eq!(node_owners(node), &owners);
+                clean_stand_in(None, node, false);
+            }
+        }
+    }
+}
