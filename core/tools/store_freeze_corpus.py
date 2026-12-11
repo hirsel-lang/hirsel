@@ -136,6 +136,12 @@ def zstd1_frames(dir_files):
     for name, raw in dir_files:
         if not name.startswith('p-'):
             continue
+        if len(raw) < 72:
+            raise ValueError(f'{name}: truncated pack header')
+        # Only Tiered PAGE/BLOB packs can contain Zstd1 frames. The checkpoint
+        # index shares the metadata pack class and contains hashed extents.
+        if raw[30] not in (3, 4):
+            continue
         at = 72
         while at + 16 <= len(raw):
             kind, flags, size = struct.unpack_from('<HHI', raw, at)

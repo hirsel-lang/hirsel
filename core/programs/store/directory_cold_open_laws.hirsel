@@ -117,6 +117,53 @@ fn directory_cold_open_read_scaling(tasks: Tasks, c: Clock, r: Random) -> Result
 }
 
 @test
+fn directory_reopen_uses_tree_lookup(
+    d: Dir,
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+) -> Result[(), Error] waits {
+    let dir = disk_test_directory(d)
+    let options = csim_publication_options()
+    let mut db = open_funded(tasks, dir, c, r, options)?
+    let rows = cold_open_fixture(mut db, 64)?
+    close(take db)?
+    let mut db = open_funded(tasks, dir, c, r, options)?
+    {
+        let heads = pages.holder_heads(db.holders)
+        let bank = view heads[0u64].bank
+        if head_directory.allocated(bank) != 0 || head_directory.is_indexed(bank) {
+            fail("reopen must fall back to tree lookup without allocating a row hash bank")
+        }
+    }
+    let edited = run(
+        mut db,
+        Some(10000000),
+        rows,
+        fn(mut tx, table) -> Result[bool, Error] {
+            let prior = fetch(tx, table, 60)?
+            let _ = delete(mut tx, table, 60)?
+            put(mut tx, table, 200, cold_open_value(200))?
+            Ok(
+                prior == Some(cold_open_value(60))
+                    && fetch(tx, table, 200)? == Some(cold_open_value(200)),
+            )
+        },
+    )?
+    match take edited {
+        Committed(done) if done.value => (),
+        Aborted(Undone(value: take problem, ..)) => return Error(take problem),
+        _ => fail("reopened writer lookup lost a row"),
+    }
+    let rd = reader(db)?
+    let head = snapshot(db)
+    if get(rd, head, rows, 60)? != None || get(rd, head, rows, 200)? != Some(cold_open_value(200)) {
+        fail("reopened writer published a wrong row")
+    }
+    close(take db)
+}
+
+@test
 fn directory_cold_open_scoped_dependent_lookup(
     d: Dir,
     tasks: Tasks,
@@ -287,18 +334,21 @@ fn directory_checkpoint_index_authenticates_selected_path(d: Dir) -> Result[(), 
         list.fill(mut wire, 16, 0u8)
         list.put_word_le(mut wire, i)
         let digest = std.sha256.hash(list.slice(wire, start, list.len(wire)))
-        list.push(mut frames, manifest.CheckpointFrame(
-            place: page_layout.LocatedFrame(
-                stamp: 1 + 2 * i,
-                pack: 1,
-                offset: start,
-                logical: 8,
-                wire: 8,
-                checksum: i,
+        list.push(
+            mut frames,
+            manifest.CheckpointFrame(
+                place: page_layout.LocatedFrame(
+                    stamp: 1 + 2 * i,
+                    pack: 1,
+                    offset: start,
+                    logical: 8,
+                    wire: 8,
+                    checksum: i,
+                ),
+                class: 1,
+                digest,
             ),
-            class: 1,
-            digest,
-        ))
+        )
     }
     let mut index: Bytes = list.new()
     let root = failure_result_from_rep(manifest.encode_checkpoint_index(frames, mut index))?
@@ -307,17 +357,30 @@ fn directory_checkpoint_index_authenticates_selected_path(d: Dir) -> Result[(), 
     let mut file = host.open(dir, "index", Read) ?=> Io
     for i in [0u64, 31u64, 32u64, 1023u64, 1024u64] {
         let frame = frames[i]
-        let Some(found) = failure_result_from_rep(manifest.find_checkpoint_frame(
-            mut file, "index", root, frame.place.stamp,
+        let Some(
+            found,
+        ) = failure_result_from_rep(manifest.find_checkpoint_frame(
+            mut file,
+            "index",
+            root,
+            frame.place.stamp,
         ))? else {
             fail("checkpoint index lost a frame")
         }
-        let frame_bytes = failure_result_from_rep(manifest.read_checkpoint_frame(dir, found, frame.place, 1))?
+        let frame_bytes = failure_result_from_rep(manifest.read_checkpoint_frame(
+            dir,
+            found,
+            frame.place,
+            1,
+        ))?
         if found != frame || list.word_le(frame_bytes, 16) != i {
             fail("checkpoint index returned a different frame")
         }
         let absent = failure_result_from_rep(manifest.find_checkpoint_frame(
-            mut file, "index", root, frame.place.stamp + 1,
+            mut file,
+            "index",
+            root,
+            frame.place.stamp + 1,
         ))?
         if absent != None {
             fail("checkpoint index confused an absent stamp with a neighbor")
@@ -326,8 +389,13 @@ fn directory_checkpoint_index_authenticates_selected_path(d: Dir) -> Result[(), 
     // A changed leaf outside the lookup path must not affect its sibling.
     l66_flip_byte(dir, "index", 1)?
     let far = frames[1024u64]
-    let Some(found) = failure_result_from_rep(manifest.find_checkpoint_frame(
-        mut file, "index", root, far.place.stamp,
+    let Some(
+        found,
+    ) = failure_result_from_rep(manifest.find_checkpoint_frame(
+        mut file,
+        "index",
+        root,
+        far.place.stamp,
     ))? else {
         fail("unrelated index corruption hid a frame")
     }
@@ -373,8 +441,13 @@ fn directory_checkpoint_publishes_frame_index(
         failure_result_from_rep(manifest.check_checkpoint_root(dir, store_key_to_rep(id), index))?
         let path = failure_result_from_rep(manifest.paged_pack_path(index.pack))?
         let mut file = host.open(dir, path, Read) ?=> Io
-        let Some(frame) = failure_result_from_rep(manifest.find_checkpoint_frame(
-            mut file, path, index.node, place.stamp,
+        let Some(
+            frame,
+        ) = failure_result_from_rep(manifest.find_checkpoint_frame(
+            mut file,
+            path,
+            index.node,
+            place.stamp,
         ))? else {
             fail("published index lost a live leaf")
         }
@@ -391,7 +464,10 @@ fn directory_checkpoint_publishes_frame_index(
 
 @test
 fn directory_checkpoint_catalog_lookup(
-    d: Dir, tasks: Tasks, c: Clock, r: Random,
+    d: Dir,
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
 ) -> Result[(), Error] waits {
     let dir = disk_test_directory(d)
     let mut db = open_funded(tasks, dir, c, r, csim_publication_options())?
@@ -401,8 +477,15 @@ fn directory_checkpoint_catalog_lookup(
     let ptr = record.branches[0u64].roots.catalog
     let mut snap = snapshot(db)
     snap.roots.catalog = pages.new_page_tree(Unprefixed, record.inline)
-    snap.roots.catalog.checkpoint = Some(arc.new(pages.DirectoryTree(
-        store: store_key_to_rep(owner), index, next_stamp: record.next_stamp, root: ptr,
+    snap
+        .roots
+        .catalog
+        .checkpoint = Some(arc
+        .new(pages.DirectoryTree(
+        store: store_key_to_rep(owner),
+        index,
+        next_stamp: record.next_stamp,
+        root: ptr,
     )))
     if !has_table(snap, "rows")? || has_table(snap, "missing")? {
         fail("indexed catalog lookup lost its presence or absence result")
@@ -412,21 +495,32 @@ fn directory_checkpoint_catalog_lookup(
         fail("indexed catalog resolved the wrong table")
     }
     snap.roots.collections = pages.new_page_tree(CollectionMap, record.inline)
-    snap.roots.collections.checkpoint = Some(arc.new(pages.DirectoryTree(
-        store: store_key_to_rep(owner), index, next_stamp: record.next_stamp,
+    snap
+        .roots
+        .collections
+        .checkpoint = Some(arc
+        .new(pages.DirectoryTree(
+        store: store_key_to_rep(owner),
+        index,
+        next_stamp: record.next_stamp,
         root: record.branches[0u64].roots.collections,
     )))
     let rd = reader(db)?
     if get(rd, snap, table, 62)? != Some(cold_open_value(62)) || get(rd, snap, table, 64)? != None {
         fail("indexed collection lost its presence or absence result")
     }
-    let looked = look_scoped(rd, snap, Some(10000000), scoped fn(tx: Tx) -> Result[bool, Error] {
-        let Some(first) = fetch(tx, table, 1)? else {
-            return Ok(false)
-        }
-        let other: u64 = int.widen(first[8u64]) - 9
-        Ok(fetch(tx, table, other)? == Some(cold_open_value(62)))
-    })?
+    let looked = look_scoped(
+        rd,
+        snap,
+        Some(10000000),
+        scoped fn(tx: Tx) -> Result[bool, Error] {
+            let Some(first) = fetch(tx, table, 1)? else {
+                return Ok(false)
+            }
+            let other: u64 = int.widen(first[8u64]) - 9
+            Ok(fetch(tx, table, other)? == Some(cold_open_value(62)))
+        },
+    )?
     let Seen(take result) = take looked else {
         fail("indexed read exhausted its attempt")
     }
@@ -442,7 +536,11 @@ fn directory_checkpoint_catalog_lookup(
         }
         let mut n = 0u64
         while let Some((key, take value)) = next(rd, mut cursor)? forever {
-            let want = if reverse { 52 - n } else { 7 + n }
+            let want = if reverse {
+                52 - n
+            } else {
+                7 + n
+            }
             if key != want || value != cold_open_value(want) {
                 fail("indexed cursor lost ordering or bounds")
             }
@@ -453,12 +551,22 @@ fn directory_checkpoint_catalog_lookup(
         }
         let mut count = 0u64
         let visit = scoped fn(row: RowView[u64, Bytes]) -> Result[Visit, Error] {
-            let want = if reverse { 52 - count } else { 7 + count }
+            let want = if reverse {
+                52 - count
+            } else {
+                7 + count
+            }
             if row_key(row)? != want || row_bytes(row)? != cold_open_value(want) {
                 return Error(Missing("indexed visitor row"))
             }
             count += 1
-            Ok(if count == 18 { Stop } else { Continue })
+            Ok(
+                if count == 18 {
+                    Stop
+                } else {
+                    Continue
+                },
+            )
         }
         let outcome = if reverse {
             visit_scan_reverse(rd, snap, table, Included(7), Excluded(53), visit)?
@@ -471,14 +579,26 @@ fn directory_checkpoint_catalog_lookup(
         }
     }
     let original = pages.share_roots(pages.holder_heads(db.holders)[0u64].roots)
-    pages.replace_head(mut db.holders, 0, pages.share_roots(snap.roots), snap.head, option.unwrap(snap.clock), 0, 0)
-    let ran = run_scoped(mut db, Some(10000000), scoped fn(mut tx: Tx) -> Result[bool, Error] {
-        let Some(first) = fetch(tx, table, 1)? else {
-            return Ok(false)
-        }
-        let other: u64 = int.widen(first[8u64]) - 9
-        Ok(fetch(tx, table, other)? == Some(cold_open_value(62)))
-    })?
+    pages.replace_head(
+        mut db.holders,
+        0,
+        pages.share_roots(snap.roots),
+        snap.head,
+        option.unwrap(snap.clock),
+        0,
+        0,
+    )
+    let ran = run_scoped(
+        mut db,
+        Some(10000000),
+        scoped fn(mut tx: Tx) -> Result[bool, Error] {
+            let Some(first) = fetch(tx, table, 1)? else {
+                return Ok(false)
+            }
+            let other: u64 = int.widen(first[8u64]) - 9
+            Ok(fetch(tx, table, other)? == Some(cold_open_value(62)))
+        },
+    )?
     pages.replace_head(mut db.holders, 0, take original, snap.head, option.unwrap(snap.clock), 0, 0)
     match take ran {
         Committed(done) if done.value => (),
@@ -503,7 +623,10 @@ fn directory_checkpoint_catalog_lookup(
 
 @test
 fn directory_reopen_bounds_journal_debt(
-    d: Dir, tasks: Tasks, c: Clock, r: Random,
+    d: Dir,
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
 ) -> Result[(), Error] waits {
     let dir = disk_test_directory(d)
     let mut options = csim_publication_options()
@@ -517,9 +640,14 @@ fn directory_reopen_bounds_journal_debt(
     options.create = false
     for key in 0u64 .. 12 {
         let mut db = open_funded(tasks, dir, c, r, options)?
-        let result = run(mut db, None, (copy_env(rows), key), fn(mut tx, env) -> Result[(), Error] {
-            put(mut tx, env.0, env.1, cold_open_value(env.1))
-        })?
+        let result = run(
+            mut db,
+            None,
+            (copy_env(rows), key),
+            fn(mut tx, env) -> Result[(), Error] {
+                put(mut tx, env.0, env.1, cold_open_value(env.1))
+            },
+        )?
         let Committed(done) = result else {
             fail("journal debt fixture refused its write")
         }

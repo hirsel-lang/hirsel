@@ -246,7 +246,7 @@ def python_gates(out, reads, root):
          ["//tools/decoder-fuzz:fixtures.py", "core/std/tests/json.hirsel", "core/std/tests/jwt.hirsel",
           "core/programs/store/store_format14_laws.hirsel",
           "core/programs/store/store_corpus_format25.hirsel", "core/programs/store/corpus/format-25/directory/MANIFEST.a",
-          "core/programs/store/corpus/format-25/directory/p-8"]
+          "core/programs/store/corpus/format-25/directory/p-11"]
          + ["core/tests/decoder-corpus/{}.json".format(stem)
             for stem in ("json", "jwt", "quic-tls", "qpack", "store-format25")]),
         ("test-decoder-fuzz", "tools/tests/test_decoder_fuzz.py",
