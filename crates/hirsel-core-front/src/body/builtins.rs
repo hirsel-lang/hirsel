@@ -69,6 +69,8 @@ fn builtin_arity(module: &str, name: &str) -> Option<(usize, usize)> {
         ("list", "set_word_le" | "set_word_be" | "slice" | "swap" | "copy_from_slice") => (1, 3),
         ("list", "copy_within" | "fill_slice") => (1, 4),
         ("list" | "inline", "prefetch") | ("order", "compare") => (1, 2),
+        ("inline", "as_list") => (2, 1),
+        ("inline", "from_bytes") => (1, 1),
         ("inline", "word_le" | "word_be") => (2, 2),
         ("inline", "set_word_le" | "set_word_be") => (2, 3),
         ("inline", "swap") => (1, 3),
@@ -229,6 +231,15 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             let big_endian = name == "set_word_be";
             self.list_set_word(vals[0]?, vals[1]?, vals[2]?, types[0], big_endian, n)?;
             return Some(None);
+        }
+        if module == ["inline"] && name == "as_list" {
+            let TyKind::Array(_, count) = *self.t.kind(types[0]) else {
+                return None;
+            };
+            return Some(self.inline_as_list(count, vals[0], result, n));
+        }
+        if module == ["inline"] && name == "from_bytes" {
+            return Some(self.inline_from_bytes(types[0], vals[0]?, result, n));
         }
         if module == ["inline"] && matches!(name, "set_word_le" | "set_word_be") {
             let big_endian = name == "set_word_be";

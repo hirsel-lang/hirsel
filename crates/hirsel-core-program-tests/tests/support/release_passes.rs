@@ -113,6 +113,19 @@ fn check_result_case_reachability(
     }
 }
 
+#[test]
+fn inline_list() {
+    let source = include_str!("../../../../core/front/cases/body/inline-list.hirsel");
+    let (program, names) = hirsel_core_program_tests::SourceProgram::lower(source, None);
+    let cases: Vec<_> = source
+        .lines()
+        .filter_map(|line| line.strip_prefix("// expect: run "))
+        .map(|run| front_case(&program, &names, run))
+        .collect();
+    assert_eq!(cases.len(), 14);
+    agree_cases(&program, &cases, false);
+}
+
 /// The release passes (MEM-30 step contexts, then returnable waits, in the
 /// order `release_native.rs` and `std_release.rs` run them) preserve every
 /// front run case. The oracle is the evaluator on the untransformed module.

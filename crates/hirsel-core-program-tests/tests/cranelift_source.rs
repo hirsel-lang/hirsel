@@ -11,6 +11,23 @@ fn every_front_end_run_case_matches_evaluator() {
 }
 
 #[test]
+fn inline_list() {
+    let source = include_str!("../../../core/front/cases/body/inline-list.hirsel");
+    let (program, names) = hirsel_core_program_tests::SourceProgram::lower(source, None);
+    let runs = front_runs(&program, &names, source);
+    assert_eq!(runs.len(), 14);
+    execute_reports_checked(
+        &program,
+        &runs,
+        false,
+        1_000_000,
+        None,
+        None,
+        NativeCheck::Exact,
+    );
+}
+
+#[test]
 fn lazy_failure_expressions() {
     let source = include_str!("../../../core/front/cases/body/lazy-failure-expressions.hirsel");
     let (program, names) = hirsel_core_program_tests::SourceProgram::lower(source, None);

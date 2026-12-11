@@ -60,3 +60,22 @@ read it serves, for example for the children of a heap node before descending.
 `list.any` stops at the first match and returns `false` for an empty list.
 `list.all` stops at the first nonmatch and returns `true` for an empty list.
 All seven helpers accept non-plain elements and pass them to callbacks by view.
+
+A fixed-size plain array can use the same search routines without copying its
+storage. The list view borrows the array for the duration of the search.
+
+```hirsel
+fn find() -> Result[u64, u64] {
+    let sorted: Inline[u64, 4] = [2, 4, 8, 16]
+    list.binary_search(inline.as_list(sorted), 8u64)
+}
+```
+
+Use `inline.from_bytes` to copy a byte list into fixed-size storage. The result
+is `None` when the source has a different length.
+
+```hirsel
+fn fixed_bytes(bytes_in: Bytes) -> Option[Inline[u8, 4]] noalloc {
+    inline.from_bytes(bytes_in)
+}
+```

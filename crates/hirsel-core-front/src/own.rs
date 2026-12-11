@@ -129,6 +129,8 @@ pub(crate) enum Hold {
 pub(crate) struct Freeze {
     pub place: Place,
     pub hold: Hold,
+    /// The borrow reads the addressed storage of a plain aggregate.
+    pub storage: bool,
     /// The construct that froze it: an operation crossing the hold cites it (PROG-7).
     pub site: hirsel_core_syntax::NodeId,
 }

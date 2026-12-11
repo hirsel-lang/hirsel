@@ -312,6 +312,14 @@ Outcome: failure, primary cause `Fail("assert")` at 2:3.
   length, and `string.slice` also when `lo` or `hi` falls inside a scalar. A slice's
   capacity is its length; `string.as_bytes` reports its `String`'s capacity, 0 for static
   storage. No view grants spare capacity.
+- **Inline list views and byte copies.** `inline.as_list(a)` borrows every
+  element of `Inline[T, N]` as a `View[List[T]] in a`. It preserves element
+  type, order and length, including arrays with no elements and elements with
+  zero storage. The view's capacity equals its length. The array and element
+  type must be plain. The call borrows the array without copying or allocating.
+  `inline.from_bytes(b)` returns
+  `Some(a)` with a copy of the bytes if the input length equals the length of
+  the requested `Inline[u8, N]`, and `None` otherwise. It is also `noalloc`.
 - **Bulk overwrite.** `list.copy_from_slice(mut dst, at, src)` copies all elements of
   the source List or List view over existing elements starting at `at`. The Inline
   counterpart `inline.copy_from_slice(mut dst, at, src, count)` takes the first

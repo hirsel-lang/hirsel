@@ -51,6 +51,14 @@ pub(super) fn agree(module: &Module, f: FuncId, args: &[u64], call: &str) -> Opt
 }
 
 #[test]
+fn inline_list() {
+    for name in ["inline-list.hirsel", "inline-list-refused.hirsel"] {
+        let failures = super::run_case(&super::root().join("cases/body").join(name));
+        assert!(failures.is_empty(), "{name}: {failures:#?}");
+    }
+}
+
+#[test]
 fn zst_list_and_literal_capacity() {
     let fixture = super::root().join("cases/body/list-zst-literal-capacity.hirsel");
     let failures = super::run_case(&fixture);

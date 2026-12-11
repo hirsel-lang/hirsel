@@ -1,6 +1,7 @@
 //! Immutable facts of scoped values, independent of their emitted representation.
 //! Field nodes retain provenance through projection/overwrite; joins share their inputs.
 use super::*;
+mod scope;
 
 pub(super) type Fact = u32;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -11,7 +12,7 @@ pub(super) enum Component {
 }
 #[derive(Clone, Copy)]
 enum Root {
-    Place(Place),
+    Place(Place, bool),
     Region(crate::types::Root),
     Temporary(NodeId),
     Owner(ValueId),
@@ -182,8 +183,9 @@ impl Anchors {
             (Root::Region(a), Root::Region(b)) => a == b,
             (Root::Temporary(a), Root::Temporary(b)) => a == b,
             (Root::Owner(a), Root::Owner(b)) => a == b,
-            (Root::Place(a), Root::Place(b)) => {
-                a.slot == b.slot
+            (Root::Place(a, x), Root::Place(b, y)) => {
+                x == y
+                    && a.slot == b.slot
                     && a.len == b.len
                     && steps[a.start as usize..(a.start + a.len) as usize]
                         .iter()
@@ -215,7 +217,7 @@ impl Anchors {
             (Root::Region(a), Root::Region(b)) => a == b,
             (Root::Temporary(a), Root::Temporary(b)) => a == b,
             (Root::Owner(a), Root::Owner(b)) => a == b,
-            (Root::Place(a), Root::Place(b)) => {
+            (Root::Place(a, _), Root::Place(b, _)) => {
                 a.slot == b.slot
                     && a.len >= b.len
                     && steps[a.start as usize..(a.start + b.len) as usize]
@@ -449,7 +451,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         self.anchors.collect(self.anchors.last, &mut roots);
         let escapes = roots.iter().any(|root| {
             matches!(root,
-            Root::Place(place) if self.scope_slots[scope..].contains(&place.slot))
+            Root::Place(place, _) if self.scope_slots[scope..].contains(&place.slot))
         });
         self.anchors.left = roots;
         if escapes {
@@ -473,7 +475,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             .binders;
         let escapes = roots.iter().any(|root| match root {
             Root::Owner(_) | Root::Temporary(_) => true,
-            Root::Place(place) => {
+            Root::Place(place, _) => {
                 let b = &binders[place.slot as usize];
                 !self.fd.anchors.iter().any(|&i| {
                     let p = &self.fd.params[i as usize];
@@ -587,25 +589,15 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             .expect("declared slot")
             .anchors = fact;
     }
-    /// The first slot declared since `scope_slots[scope]` that `fact` reaches as a
-    /// place root.
-    pub(super) fn local_place_anchor(&mut self, fact: Fact, scope: usize) -> Option<u32> {
-        let mut roots = std::mem::take(&mut self.anchors.left);
-        roots.clear();
-        self.anchors.collect(fact, &mut roots);
-        // As at a block's close, only a slot whose cleanup drops something.
-        let local = roots.iter().find_map(|root| match root {
-            Root::Place(place) if self.scope_slots[scope..].contains(&place.slot) => {
-                let v = self.var(place.slot);
-                (matches!(v.avail, Avail::Live | Avail::Maybe)
-                    && !self.copies(v.ty)
-                    && v.lent.len == 0)
-                    .then_some(place.slot)
-            }
-            _ => None,
-        });
-        self.anchors.left = roots;
-        local
+    /// An anchored aggregate may borrow its address even when it copies as a value.
+    pub(super) fn anchor_storage(&self, ty: TyId) -> bool {
+        matches!(
+            crate::layout::carried_shape(&self.p.decls, &self.t, ty),
+            Some(crate::layout::CarriedShape::Address)
+        )
+    }
+    pub(super) fn plain_anchor_storage(&mut self, ty: TyId) -> bool {
+        self.anchor_storage(ty) && self.type_kind(ty) == Kind::Plain
     }
     pub(super) fn retain_anchor_owners(&mut self, fact: Fact) {
         if fact == 0 {
@@ -694,7 +686,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         }
         // `mut p` lends the place `p`: a result anchored to it reads `p` and keeps
         // every anchor and region root `p` already has (OWN-20).
-        let n = if self.kind(n) == NodeKind::Unary && self.token_text(n) == "mut" {
+        let n = if self.kind(n) == NodeKind::Unary && matches!(self.token_text(n), "mut" | "view") {
             self.kids(n)[0]
         } else {
             n
@@ -719,15 +711,18 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         }
     }
     pub(super) fn anchor_root(&mut self, place: Place) -> Fact {
+        self.storage_root(place, false)
+    }
+    fn storage_root(&mut self, place: Place, storage: bool) -> Fact {
         // A place of a `mut` pattern binding is a place of its scrutinee (OWN-15).
         let loans = self.var(place.slot).lent;
         if loans.len == 0 {
-            return self.anchors.node(Node::Root(Root::Place(place)));
+            return self.anchors.node(Node::Root(Root::Place(place, storage)));
         }
         let mut fact = 0;
         for i in loans.start..loans.start + loans.len {
             let source = self.unalias(place, self.patterns.loans[i as usize].0);
-            let root = self.anchor_root(source);
+            let root = self.storage_root(source, storage);
             fact = self.anchors.union(fact, root);
         }
         fact
@@ -740,13 +735,14 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         self.vars[slot as usize].as_mut().unwrap().mut_anchor = true;
     }
     pub(super) fn anchor_read(&mut self, at: At) -> Fact {
-        if matches!(
-            self.type_kind(self.var(at.place.slot).ty),
-            Kind::Scoped | Kind::Region
-        ) {
+        let base = self.var(at.place.slot).ty;
+        let storage = self.plain_anchor_storage(at.ty);
+        if matches!(self.type_kind(base), Kind::Scoped | Kind::Region)
+            && (!storage || at.shared || self.is_view(base))
+        {
             self.anchor_place(at)
         } else {
-            self.anchor_root(at.place)
+            self.storage_root(at.place, storage)
         }
     }
     pub(super) fn freeze_anchors(&mut self, fact: Fact, depth: u32, site: NodeId) {
@@ -754,8 +750,27 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         roots.clear();
         self.anchors.collect(fact, &mut roots);
         for &root in &roots {
-            if let Root::Place(place) = root {
-                self.freeze(place, Hold::View(Extent::Block(depth)), site);
+            if let Root::Place(place, storage) = root {
+                self.freeze_storage(place, Hold::View(Extent::Block(depth)), site, storage);
+            }
+        }
+        self.anchors.left = roots;
+    }
+    /// A view argument can itself be a view. Keep the addressed owner frozen
+    /// even if the argument's binding ends before the new result.
+    pub(super) fn keep_storage_anchors(&mut self, fact: Fact, site: NodeId) {
+        let hold = Hold::View(Extent::Temp);
+        let mut roots = std::mem::take(&mut self.anchors.left);
+        roots.clear();
+        self.anchors.collect(fact, &mut roots);
+        for &root in &roots {
+            if let Root::Place(place, true) = root
+                && !self
+                    .freezes
+                    .iter()
+                    .any(|f| f.storage && f.hold == hold && f.place == place)
+            {
+                self.freeze_storage(place, hold, site, true);
             }
         }
         self.anchors.left = roots;

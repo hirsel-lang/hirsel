@@ -234,8 +234,10 @@ const BUILTIN_SEMANTICS: &[(&str, Definitions)] = &[
     (
         "inline",
         &[
+            ("as_list", 1),
             ("copy_from_slice", 2),
             ("copy_within", 2),
+            ("from_bytes", 1),
             ("lanes", 1),
             ("prefetch", 1),
             ("set_lanes", 1),

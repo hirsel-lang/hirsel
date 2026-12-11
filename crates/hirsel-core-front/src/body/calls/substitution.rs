@@ -77,6 +77,64 @@ pub(super) fn contained(
 }
 
 impl Cx<'_, '_, '_> {
+    /// An argument of type `at` for a parameter of type `pt` (LANG-11).
+    pub(in crate::body) fn arg_ty(
+        &mut self,
+        pt: TyId,
+        at: TyId,
+        e: NodeId,
+        found: &mut [Option<TyId>],
+    ) {
+        self.arg_ty_rooted(pt, at, e, found, &[])
+    }
+    pub(in crate::body) fn arg_ty_rooted(
+        &mut self,
+        pt: TyId,
+        at: TyId,
+        e: NodeId,
+        found: &mut [Option<TyId>],
+        roots: &[Option<TyId>],
+    ) {
+        match self.known_rooted(pt, found, roots) {
+            Some(t) => {
+                let view = self.type_kind(t) == Kind::Region;
+                self.coerce(
+                    at,
+                    Want {
+                        view,
+                        ..Want::new(t)
+                    },
+                    e,
+                );
+            }
+            None => {
+                if !self.unify_rooted(pt, at, found, roots) {
+                    let before = self.partial_rooted(pt, found, roots);
+                    self.refuse_argument(e, pt, at, before, sequence_forms::DETERMINED_TWICE);
+                }
+            }
+        }
+    }
+
+    fn call_substitution(
+        &self,
+        ty: TyId,
+        found: &[Option<TyId>],
+        roots: &[Option<TyId>],
+    ) -> (Option<(TyId, Option<TyId>)>, CallSubstitution) {
+        let ([arg], []) = (found, roots) else {
+            return (None, CallSubstitution::default());
+        };
+        let key = (ty, *arg);
+        let result = self
+            .t
+            .call_substitution
+            .filter(|(old, _)| *old == key)
+            .map(|(_, result)| result)
+            .unwrap_or_default();
+        (Some(key), result)
+    }
+
     /// `pt` with the type arguments found so far, a hole for each one still open.
     pub(in crate::body) fn partial(&mut self, pt: TyId, s: &[Option<TyId>]) -> TyId {
         self.partial_rooted(pt, s, &[])

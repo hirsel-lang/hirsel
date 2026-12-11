@@ -179,7 +179,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             return;
         }
         if let Some(e) = value
-            && let Some(s) = self.local_place_anchor(reach, self.frames[i].slots)
+            && let Some(s) = self.local_place_anchor(reach, self.frames[i].slots, t)
         {
             let name = self.slot_name(s);
             let cause = Cause {

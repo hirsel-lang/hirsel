@@ -266,7 +266,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         p: Place,
         act: Act,
         site: Span,
-        skip: impl Fn(usize, Hold) -> bool,
+        skip: impl Fn(usize, Freeze) -> bool,
     ) -> bool {
         crate::cost_scope!("phase", "ownership state");
         if matches!(act, Act::Write) {
@@ -277,7 +277,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         }
         for i in (0..self.freezes.len()).rev() {
             let f = self.freezes[i];
-            if skip(i, f.hold) {
+            if skip(i, f) {
                 continue;
             }
             if overlap(&self.steps, f.place, p)
@@ -387,7 +387,15 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
     }
     /// Freeze `place` for `hold`, by the construct at `site`.
     pub(super) fn freeze(&mut self, place: Place, hold: Hold, site: NodeId) {
-        self.refreeze(Freeze { place, hold, site });
+        self.freeze_storage(place, hold, site, false);
+    }
+    pub(super) fn freeze_storage(&mut self, place: Place, hold: Hold, site: NodeId, storage: bool) {
+        self.refreeze(Freeze {
+            place,
+            hold,
+            site,
+            storage,
+        });
     }
     pub(super) fn refreeze(&mut self, f: Freeze) {
         crate::cost_scope!("phase", "ownership state");
@@ -706,6 +714,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             }
         }
     }
+
     /// Use place `at` at `n` (OWN-5 to OWN-14); its type.
     pub(super) fn use_place(&mut self, at: At, how: Use, n: NodeId) {
         crate::cost_scope!("phase", "ownership state");
@@ -781,7 +790,8 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             Use::View(hold) => {
                 self.need_live(s, n);
                 if self.check_read_holds(at.place, matches!(hold, Hold::CallView(..)), n) {
-                    self.freeze(at.place, hold, n);
+                    let storage = self.plain_anchor_storage(at.ty);
+                    self.freeze_storage(at.place, hold, n, storage);
                 }
             }
             Use::Mut(hold) => {
@@ -803,7 +813,8 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 }
                 self.need_live(s, n);
                 if self.check_holds(at.place, Act::Write, n) {
-                    self.freeze(at.place, hold, n);
+                    let storage = self.plain_anchor_storage(at.ty);
+                    self.freeze_storage(at.place, hold, n, storage);
                 }
             }
         }
@@ -1519,35 +1530,6 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 Some(result)
             }
         }
-    }
-    /// Close a block: its let-bound views end, then its live owners are dropped, which
-    /// a remaining freeze forbids (OWN-10, at the block's closing `}`).
-    /// Close block `n` whose value has type `value`. A temporary in its tail ends at its
-    /// exit, before its owners are cleaned, unless the value reaches it (LANG-6, OWN-8):
-    /// a value of a scoped type may hold a view, so its temporaries stay.
-    pub(super) fn close_scope(&mut self, start: usize, freezes: usize, n: NodeId, value: TyId) {
-        let d = self.depth;
-        let tail = self.type_kind(value) != Kind::Scoped;
-        self.unfreeze(freezes, |h| {
-            let ends = h == Hold::View(Extent::Block(d))
-                || h == Hold::Lent(d)
-                || tail && h == Hold::View(Extent::Temp);
-            (!ends).then_some(h)
-        });
-        if !self.dead {
-            for i in start..self.scope_slots.len() {
-                let s = self.scope_slots[i];
-                let v = self.var(s);
-                // A `mut` pattern binding owns nothing, so nothing is dropped with it.
-                if matches!(v.avail, Avail::Live | Avail::Maybe)
-                    && !self.copies(v.ty)
-                    && v.lent.len == 0
-                {
-                    self.check_holds_at(Place::whole(s), Act::Write, self.close_brace(n));
-                }
-            }
-        }
-        self.scope_slots.truncate(start);
     }
 }
 

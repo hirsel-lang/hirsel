@@ -309,7 +309,17 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         }
         let ((matched, synthesised), clean, waiting) = self.probe(|probe| {
             let mut value = None;
-            if probe.argument_rooted(mode, pt, 0, i, e, &mut trial, &mut value, roots) {
+            if probe.argument_rooted(
+                mode,
+                pt,
+                0,
+                i,
+                e,
+                &mut trial,
+                &mut value,
+                roots,
+                g.anchors.contains(&(i as u32)),
+            ) {
                 (true, None)
             } else {
                 let (ty, _) = probe.open_argument(e, g, i, want, &trial, roots);

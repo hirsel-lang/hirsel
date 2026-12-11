@@ -288,6 +288,8 @@ operations! {
     ("list", "fill_slice", Lane::Value, "A", "core-perf-primitives-1606", false),
     ("list", "fill_within", Lane::Value, "A", "tigerstyle-n3-6254", false),
     ("list", "copy_within", Lane::Value, "A", "core-perf-primitives-1606", false),
+    ("inline", "as_list", Lane::Value, "A", "g140-wave2-m3", false),
+    ("inline", "from_bytes", Lane::Value, "A", "g140-wave2-m3", false),
     ("inline", "swap", Lane::Value, "A", "std-kernels-6153", false),
     ("inline", "copy_within", Lane::Value, "A", "core-perf-primitives-1606", false),
     ("list", "prefetch", Lane::Value, "A", "ds-prefetch-2519", false),

@@ -500,7 +500,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             } else {
                 mode
             };
-            if !self.argument_rooted(
+            if !self.argument(
                 mode,
                 pt,
                 call,
@@ -508,7 +508,6 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 arg,
                 &mut scratch.found,
                 &mut scratch.vals[i],
-                &[],
             ) {
                 let expected = self.partial(pt, &scratch.found);
                 let want = Want {

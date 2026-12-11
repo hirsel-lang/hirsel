@@ -344,6 +344,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let prior_refusals = self.out.refusals.len();
         let mut inferred: Option<inference::ArgumentInference> = None;
         for (i, &a) in args.iter().enumerate() {
+            let anchored = g.anchors.contains(&(i as u32));
             let a_mode = g.params[i].mode;
             let a = self.step_argument(a, a_mode);
             let a_mode = if a_mode == Mode::Steps {
@@ -382,8 +383,9 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 found,
                 &mut vals[i],
                 roots,
+                anchored,
             ) {
-                if g.anchors.contains(&(i as u32)) {
+                if anchored {
                     let fact = self.anchor_argument(e);
                     if fact != 0 {
                         self.anchors.expressions.insert(e, fact);
@@ -495,7 +497,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                         );
                         // Inference fixed the target; a type check alone does not
                         // turn an eight-byte code word into its scoped carrier.
-                        if self.plain_view(at, inferred) {
+                        if !anchored && self.plain_view(at, inferred) {
                             v = self.read_plain_view(inferred, v, e);
                         }
                         if self.plain_callable_fit(inferred, t) {
@@ -506,7 +508,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                     v
                 }
             };
-            if g.anchors.contains(&(i as u32)) {
+            if anchored {
                 let fact = self.anchor_argument(e);
                 if fact != 0 {
                     self.anchors.expressions.insert(e, fact);
@@ -542,6 +544,21 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                     );
                 }
                 None => {}
+            }
+        }
+        if flags & crate::FN_CORE_INLINE_AS_LIST != 0
+            && let [Some(array), element] = found.as_mut_slice()
+            && let TyKind::Array(item, _) = *self.t.kind(*array)
+        {
+            if element.is_some_and(|ty| ty != item) {
+                self.refuse(
+                    "LANG-11",
+                    n,
+                    "the list and inline array must have the same element type",
+                );
+            } else {
+                *element = Some(item);
+                self.determined(f, found, checked, n, n);
             }
         }
         let mut undetermined = open_type_parameters(g, found).next().is_some();
@@ -664,6 +681,9 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 fact = self.anchors.union(fact, argument);
             }
             if fact != 0 {
+                if self.anchor_storage(result) {
+                    self.keep_storage_anchors(fact, n);
+                }
                 self.anchors.expressions.insert(n, fact);
             }
         }
@@ -684,7 +704,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         found: &mut [Option<TyId>],
         val: &mut Option<ValueId>,
     ) -> bool {
-        self.argument_rooted(mode, pt, call, i, e, found, val, &[])
+        self.argument_rooted(mode, pt, call, i, e, found, val, &[], false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -698,6 +718,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         found: &mut [Option<TyId>],
         val: &mut Option<ValueId>,
         roots: &[Option<TyId>],
+        anchored: bool,
     ) -> bool {
         let unary = (self.kind(e) == NodeKind::Unary).then(|| self.token_text(e));
         match mode {
@@ -848,7 +869,10 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                         .is_some();
                 let ty = at.ty;
                 self.flow_expression(e, ty);
-                if (projected && (self.is_view(ty) || !self.copies(ty)))
+                // An anchored result may carry this aggregate's address past the call.
+                let lend = anchored && mode == Mode::View && self.anchor_storage(ty);
+                if lend
+                    || (projected && (self.is_view(ty) || !self.copies(ty)))
                     || (at.place.len > 0
                         && self.is_view(ty)
                         && kind(
@@ -898,7 +922,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                     }
                     _ => ty,
                 };
-                if mode == Mode::View && t != ty && self.copies(t) {
+                if mode == Mode::View && t != ty && self.copies(t) && !lend {
                     *val = self.read_plain_view(t, *val, e);
                 }
                 self.arg_ty_rooted(pt, t, e, found, roots);
@@ -925,58 +949,6 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             _ => false,
         }
     }
-    /// An argument of type `at` for a parameter of type `pt` (LANG-11).
-    pub(super) fn arg_ty(&mut self, pt: TyId, at: TyId, e: NodeId, found: &mut [Option<TyId>]) {
-        self.arg_ty_rooted(pt, at, e, found, &[])
-    }
-    pub(super) fn arg_ty_rooted(
-        &mut self,
-        pt: TyId,
-        at: TyId,
-        e: NodeId,
-        found: &mut [Option<TyId>],
-        roots: &[Option<TyId>],
-    ) {
-        match self.known_rooted(pt, found, roots) {
-            Some(t) => {
-                let view = self.type_kind(t) == Kind::Region;
-                self.coerce(
-                    at,
-                    Want {
-                        view,
-                        ..Want::new(t)
-                    },
-                    e,
-                );
-            }
-            None => {
-                if !self.unify_rooted(pt, at, found, roots) {
-                    let before = self.partial_rooted(pt, found, roots);
-                    self.refuse_argument(e, pt, at, before, sequence_forms::DETERMINED_TWICE);
-                }
-            }
-        }
-    }
-
-    fn call_substitution(
-        &self,
-        ty: TyId,
-        found: &[Option<TyId>],
-        roots: &[Option<TyId>],
-    ) -> (Option<(TyId, Option<TyId>)>, CallSubstitution) {
-        let ([arg], []) = (found, roots) else {
-            return (None, CallSubstitution::default());
-        };
-        let key = (ty, *arg);
-        let result = self
-            .t
-            .call_substitution
-            .filter(|(old, _)| *old == key)
-            .map(|(_, result)| result)
-            .unwrap_or_default();
-        (Some(key), result)
-    }
-
     /// Find type arguments from one argument type; false when one is found twice
     /// differently (LANG-11). A mismatch elsewhere is the argument's own refusal.
     /// LANG-12: a type argument that lacks a bound its parameter declares is refused at
@@ -1046,9 +1018,22 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             }
             if missing == 0
                 && !matches!(self.t.kind(t), TyKind::Array(..))
-                && (path.is_core("inline.copy_from_slice") || path.is_core("inline.swap"))
+                && (path.is_core("inline.copy_from_slice")
+                    || path.is_core("inline.swap")
+                    || (i == 0 && path.is_core("inline.as_list")))
             {
                 self.refuse("LANG-11", n, "the operation requires Inline[T, N]");
+                return;
+            }
+            if missing == 0
+                && path.is_core("inline.from_bytes")
+                && self.inline_byte_count(t).is_none()
+            {
+                self.refuse(
+                    "LANG-11",
+                    n,
+                    "inline.from_bytes requires an Inline[u8, N] result payload",
+                );
                 return;
             }
             if missing != 0 {

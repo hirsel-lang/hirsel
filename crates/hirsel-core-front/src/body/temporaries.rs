@@ -100,7 +100,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             p,
             Act::Read,
             site,
-            |_, hold| matches!(hold, Hold::CallMut(c, i) if i != u32::MAX && calls.contains(&c)),
+            |_, freeze| matches!(freeze.hold, Hold::CallMut(c, i) if i != u32::MAX && calls.contains(&c)),
         );
         self.scalar_calls = calls;
         ok
