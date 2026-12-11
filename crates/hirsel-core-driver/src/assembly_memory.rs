@@ -35,7 +35,7 @@ impl Probe {
         let samples = SAMPLES.with_borrow(Clone::clone);
         #[cfg(any(test, feature = "native-test-fixtures"))]
         let enabled = stderr || samples.is_some();
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "native-test-fixtures")))]
         let enabled = stderr;
         enabled.then_some(Self {
             stderr,

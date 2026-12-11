@@ -10,6 +10,11 @@ use std::cell::RefCell;
 pub struct Trace {
     pub scanned: usize,
     pub parts: Vec<(ContentHash, ContentHash, Option<ContentHash>)>,
+    pub installed_reads: u64,
+    pub matched: BTreeMap<Identity, ContentHash>,
+    pub mismatch: Option<Identity>,
+    change_site: Option<Identity>,
+    require_installed: bool,
 }
 
 thread_local! {
@@ -17,9 +22,74 @@ thread_local! {
 }
 
 pub fn capture<R>(run: impl FnOnce() -> R) -> (R, Trace) {
-    TRACE.set(Some(Trace::default()));
+    collect(Trace::default(), run)
+}
+
+/// Require the installed side before any request-side std lowering is attempted.
+/// The negative control moves one real std site just before owner comparison.
+pub fn capture_installed<R>(change_site: Option<Identity>, run: impl FnOnce() -> R) -> (R, Trace) {
+    collect(
+        Trace {
+            change_site,
+            require_installed: true,
+            ..Trace::default()
+        },
+        run,
+    )
+}
+
+fn collect<R>(trace: Trace, run: impl FnOnce() -> R) -> (R, Trace) {
+    TRACE.set(Some(trace));
     let result = run();
     (result, TRACE.take().expect("active std selection trace"))
+}
+
+pub const INSTALLED_REFUSED: &str = "the installed std side did not match the selected recipe";
+
+pub(super) fn before_fallback() -> Result<(), NativeStop> {
+    if TRACE.with_borrow(|trace| trace.as_ref().is_some_and(|trace| trace.require_installed)) {
+        return Err(NativeStop::Entry(INSTALLED_REFUSED.into()));
+    }
+    Ok(())
+}
+
+pub(super) fn observe_owner(
+    identity: &Identity,
+    unit: &Unit,
+    installed: ContentHash,
+) -> io::Result<ContentHash> {
+    TRACE.with_borrow_mut(|trace| {
+        let Some(trace) = trace.as_mut() else {
+            return unit.owner();
+        };
+        let candidate = if trace.change_site.as_ref() == Some(identity) {
+            let mut annex = unit.annex().clone();
+            let site = annex
+                .0
+                .iter_mut()
+                .flatten()
+                .flat_map(|f| {
+                    f.instructions
+                        .iter_mut()
+                        .chain(&mut f.terminators)
+                        .flatten()
+                })
+                .next()
+                .expect("the selected std caller has a source site");
+            site.line += 1;
+            let mut changed = unit.clone();
+            changed.code.annex.hash = annex.hash();
+            changed.owner()?
+        } else {
+            unit.owner()?
+        };
+        if candidate == installed {
+            trace.matched.insert(identity.clone(), installed);
+        } else {
+            trace.mismatch = Some(identity.clone());
+        }
+        Ok(candidate)
+    })
 }
 
 pub(super) fn scanned() {
@@ -30,9 +100,10 @@ pub(super) fn scanned() {
     });
 }
 
-pub(super) fn selected(objects: &[ObjectProduct]) {
+pub(super) fn selected(objects: &[ObjectProduct], installed_reads: u64) {
     TRACE.with_borrow_mut(|trace| {
         if let Some(trace) = trace {
+            trace.installed_reads += installed_reads;
             trace.parts.extend(objects.iter().map(|object| {
                 let bytes = object.read();
                 let debug = object

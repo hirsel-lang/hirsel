@@ -119,6 +119,9 @@ impl SourcePositions<'_> {
         item: &DefPath,
         start: u32,
     ) -> Option<(Arc<str>, u32, u32)> {
+        if !has_local_site(item) {
+            return None;
+        }
         let (index, line, column) = self.item_position(item, start)?;
         Some((Arc::clone(&self.files[index].0), line, column))
     }
@@ -146,6 +149,12 @@ impl SourcePositions<'_> {
     }
 }
 
+// Core definitions read their caller's site even in an installed image
+// whose source map contains the entire library.
+fn has_local_site(item: &DefPath) -> bool {
+    !item.package_is("core", "1")
+}
+
 /// The items a failure anchor in `module` names, outside core@1 (whose anchors
 /// a native unit never emits): the items whose first sites a run needs.
 pub fn anchored_items(module: &crate::Module) -> Vec<DefPath> {
@@ -171,7 +180,7 @@ pub(crate) fn named_items<'a>(
     items
         .iter()
         .zip(named)
-        .filter(|(item, named)| *named && !item.package_is("core", "1"))
+        .filter(|(item, named)| *named && has_local_site(item))
         .map(|(item, _)| item.clone())
         .collect()
 }
@@ -330,7 +339,7 @@ pub fn release_site_symbol(item: &DefPath, ordinal: u32, partition: Option<u64>)
 /// evaluator read it from the callee's identity, never from its body, so a caller,
 /// a library and an application agree without a stored fact.
 pub fn inherits_site(instance: &crate::InstanceKey) -> bool {
-    instance.definition.package_is("core", "1") || instance.definition.0.name.contains('$')
+    !has_local_site(&instance.definition) || instance.definition.0.name.contains('$')
 }
 
 #[cfg(test)]

@@ -15,7 +15,9 @@ pub mod release {
     };
 }
 pub mod std_release {
-    pub use super::super::std_release::adjacency_laws::capture;
+    pub use super::super::std_release::adjacency_laws::{
+        INSTALLED_REFUSED, capture, capture_installed,
+    };
     pub use super::super::std_release::{PREBUILT, StdSide};
 }
 pub mod slab {

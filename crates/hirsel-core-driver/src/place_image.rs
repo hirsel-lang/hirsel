@@ -539,8 +539,12 @@ fn assemble_place_closure(
             source.clear_pack_cache();
         }
         drop(body_source);
+        drop(phase);
+        let phase = crate::meter::trace::span("Place std selection and lowering");
         let std = std_side(&units, entry, library, &options, files)?;
         counters.std_lowered = std.lowered;
+        drop(phase);
+        let phase = crate::meter::trace::span("Place bind program sites");
         entered.sort();
         entered.dedup();
         units.retain(|identity, _| {
@@ -571,6 +575,7 @@ fn assemble_place_closure(
                 &prepare_plan,
             ),
         )?;
+        drop(phase);
         let emitted = release::release_objects(
             units,
             entry,
@@ -580,6 +585,7 @@ fn assemble_place_closure(
             &store,
             false,
         )?;
+        let phase = crate::meter::trace::span("Place collect program sites");
         let mut ranges = Vec::with_capacity(emitted.objects.len());
         let mut keys = Vec::with_capacity(emitted.objects.len());
         let mut compiled = 0usize;

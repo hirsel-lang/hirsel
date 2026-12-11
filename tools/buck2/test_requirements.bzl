@@ -78,9 +78,11 @@ GATE_TEST_CASES = {
     },
 }
 
-# Each scheduler campaign spawns one process per seed. Give each full
-# campaign its own action so they can run concurrently on the pool.
+# Give these laws their own action on the pool.
 POOL_TEST_CASES = {
+    "hirsel-driver-tests-test-native_laws": [
+        "native::tests::installed_packed_std_owners_match_recipe",
+    ],
     "hirsel-core-rt-unittest": ["units::check::tests::" + case for case in [
         "busy_slot_deadline",
         "conn_flat_slot_reuse",

@@ -153,6 +153,16 @@ pub fn assemble_place_image(
 ) -> Result<crate::BuildProduct, NativeStop> {
     publication.assemble_place_image_with(options, Default::default(), None, Some(library))
 }
+pub fn runtime_serving_recipe(
+    release: &crate::code_admission::RuntimeRelease,
+) -> &hirsel_mod::ServingRecipe {
+    &release
+        .closure
+        .place
+        .as_ref()
+        .expect("admitted Place")
+        .recipe
+}
 pub fn header_has_body(header: &crate::Header) -> bool {
     header.has_body
 }

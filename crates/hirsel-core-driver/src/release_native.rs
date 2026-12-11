@@ -132,6 +132,7 @@ fn emit_release_image(
     memory: Option<(crate::assembly_memory::Probe, u64)>,
     spool: &super::object_product::Spool,
 ) -> Result<(ReleaseUnit, Parts, Vec<Held>), NativeStop> {
+    let phase = crate::meter::trace::span("release plan program partitions");
     joined.external_call_sites = !options.foreign_grants.is_empty();
     joined.law_observation = options.recording;
     joined.track_pack_owners = options.output_kind != hirsel_core_layout::OutputKind::Executable;
@@ -346,6 +347,8 @@ fn emit_release_image(
     } else {
         load_parts(store, spool, unit, false)?
     };
+    drop(phase);
+    let _phase = crate::meter::trace::span("release generate program partitions");
     let (record, held) = match cached {
         Some(hit) => hit,
         None => {
@@ -528,6 +531,7 @@ pub(super) fn release_objects(
     store: &Store,
     closed_executable: bool,
 ) -> Result<Emitted, NativeStop> {
+    let phase = crate::meter::trace::span("release program preparation and emission");
     let spool = super::object_product::Spool::new(store);
     let selection = codegen
         .filter(|_| options.coverage.is_none() && !DevDiag::LlvmPrintedOracle.is_set())
@@ -573,6 +577,8 @@ pub(super) fn release_objects(
         }
     };
     let mut emitted = emitted(entry, store, unit, parts, held);
+    drop(phase);
+    let _phase = crate::meter::trace::span("release std object collection");
     let linked = std.objects(&emitted.objects, options, (store, &spool))?;
     emitted.objects.extend(linked);
     Ok(emitted)
@@ -588,6 +594,7 @@ fn prepare_release_unit(
     closed_executable: bool,
     spool: &super::object_product::Spool,
 ) -> Result<(ReleaseUnit, Parts, Vec<Held>), NativeStop> {
+    let phase = crate::meter::trace::span("release bind and specialize program");
     let memory = crate::assembly_memory::Probe::enabled()
         .map(|probe| (probe, units.values().map(|unit| unit.code.body.len).sum()));
     let reached = units.keys().cloned().collect::<Vec<_>>();
@@ -640,6 +647,7 @@ fn prepare_release_unit(
         .coverage
         .is_some()
         .then(|| std::sync::Arc::new(rebound));
+    drop(phase);
     emit_release_image(
         entry,
         &reached,

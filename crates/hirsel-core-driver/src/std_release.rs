@@ -226,6 +226,8 @@ pub(crate) fn std_side(
     if let Some(side) = prebuilt_side(units, library, kin, rows, options)? {
         return Ok(side);
     }
+    #[cfg(any(test, feature = "native-test-fixtures"))]
+    adjacency_laws::before_fallback()?;
     let (roots, reached) = if options.output_kind == hirsel_core_layout::OutputKind::Module {
         select::module_side(units, entry)
     } else {
@@ -316,16 +318,33 @@ fn prebuilt_side(
         }
         return Ok(None);
     };
+    let mut matched = 0;
+    let mut matched_specialized = 0;
+    let specialized_library = |identity: &Identity| {
+        self::library(&identity.definition)
+            && !(identity.closures.is_empty() && identity.dictionaries.is_empty())
+    };
     for (identity, owner) in &record.units {
-        if let Some(unit) = units.get(identity)
-            && (unit.owner()? != *owner
-                || options
-                    .coverage
-                    .as_ref()
-                    .is_some_and(|scope| scope.contains(&identity.definition.0.package)))
+        let Some(unit) = units.get(identity) else {
+            continue;
+        };
+        #[cfg(not(any(test, feature = "native-test-fixtures")))]
+        let candidate = unit.owner()?;
+        #[cfg(any(test, feature = "native-test-fixtures"))]
+        let candidate = adjacency_laws::observe_owner(identity, unit, *owner)?;
+        if candidate != *owner {
+            crate::meter::trace::count("std owner mismatch", 1);
+            return Ok(None);
+        }
+        if options
+            .coverage
+            .as_ref()
+            .is_some_and(|scope| scope.contains(&identity.definition.0.package))
         {
             return Ok(None);
         }
+        matched += 1;
+        matched_specialized += u64::from(specialized_library(identity));
     }
     for (file, digest) in record_files(&record) {
         if crate::source_delta::file_digest(rows, file).is_some_and(|row| row != digest) {
@@ -341,6 +360,11 @@ fn prebuilt_side(
         .zip(&record.exports)
         .filter_map(|(blob, exports)| (!exports.is_disjoint(&symbols)).then_some(blob))
         .collect();
+    crate::meter::trace::count("installed std owners matched", matched);
+    crate::meter::trace::count(
+        "specialized library owners outside installed std",
+        units.keys().filter(|id| specialized_library(id)).count() as u64 - matched_specialized,
+    );
     side(&store, key, record, 0).map(Some)
 }
 
@@ -540,6 +564,7 @@ impl StdSide {
             ))
         };
         let mut linked = BTreeMap::new();
+        let mut installed_reads = 0;
         let mut private_names = None;
         while !next.is_empty() {
             let mut named = Vec::new();
@@ -553,6 +578,7 @@ impl StdSide {
                 };
                 match object {
                     Some((bare, object, adjacency)) => {
+                        installed_reads += u64::from(parts.prebuilt);
                         let referenced = match adjacency {
                             Some(adjacency) => adjacency.referenced,
                             None => {
@@ -621,7 +647,8 @@ impl StdSide {
         }
         let products: Vec<_> = linked.into_values().collect();
         #[cfg(any(test, feature = "native-test-fixtures"))]
-        adjacency_laws::selected(&products);
+        adjacency_laws::selected(&products, installed_reads);
+        crate::meter::trace::count("installed std object reads", installed_reads);
         Ok(products)
     }
 

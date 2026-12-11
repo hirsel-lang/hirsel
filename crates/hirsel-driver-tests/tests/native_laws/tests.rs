@@ -36,6 +36,7 @@ include!("prebuild_native.rs");
 include!("image_unit_native.rs");
 include!("std_release_native.rs");
 include!("reach_native.rs");
+include!("installed_packed_std_native.rs");
 include!("link_input_native.rs");
 include!("link_closure_native.rs");
 include!("recording_build_native.rs");

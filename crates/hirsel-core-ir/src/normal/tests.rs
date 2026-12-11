@@ -607,9 +607,7 @@ fn source_position_changes_only_the_matching_annex() {
 
 /// A memoized unit's annex is read back by `Annex::decode`, so every annex
 /// the writer emits must decode against its own body. A decision whose
-/// anchor resolves to no site (its item is not in the build's source map, as
-/// for a std unit of a copied install) is no coverage site: the writer drops
-/// it rather than storing a decision the reader refuses.
+/// anchor resolves to no local site is dropped before decoding.
 #[test]
 fn every_written_annex_decodes_with_or_without_its_sources() {
     let mut module = checked(
@@ -628,8 +626,8 @@ fn every_written_annex_decodes_with_or_without_its_sources() {
             }
         ",
     );
-    let root = DefPath::from_full("app@1/main/pick").unwrap();
-    module.items = vec![root.clone()];
+    let app = "app@1/main/pick";
+    module.items = vec![DefPath::from_full(app).unwrap()];
     let block = &mut module.functions[0].body.as_mut().unwrap().blocks[0];
     block.anchor = Some(Anchor {
         item: ItemId(0),
@@ -638,24 +636,19 @@ fn every_written_annex_decodes_with_or_without_its_sources() {
     });
     block.decision = true;
     wf::module(&module).unwrap();
-    let bound = SourceMap {
-        points: Default::default(),
-        files: vec![crate::source::SourceFile {
-            path: "main.hirsel".into(),
-            digest: hirsel_core_ids::ContentHash([0; 32]),
-            text: "if a".into(),
-        }],
-        items: [(
-            root,
-            crate::source::ItemSource {
-                file: 0,
-                file_offset: 0,
-            },
-        )]
-        .into(),
-    };
-    for (sources, decided) in [(bound, true), (SourceMap::default(), false)] {
-        let sources = sources.positions();
+    for (item, bound, decided) in [
+        (app, false, false),
+        (app, true, true),
+        ("core@1/core/pick", true, false),
+        ("std@1/pick/pick", true, true),
+    ] {
+        module.items[0] = DefPath::from_full(item).unwrap();
+        let map = if bound {
+            crate::source::module_sources(&module)
+        } else {
+            SourceMap::default()
+        };
+        let sources = map.positions();
         let (body, written) = encode_with_annex(&module, FuncId(0), &sources);
         let (_, retained) = retain(&module, FuncId(0));
         let decoded = round_trip(&body);
@@ -672,6 +665,7 @@ fn every_written_annex_decodes_with_or_without_its_sources() {
             .expect("the writer's annex decodes against its body");
             let function = read.0[0].as_ref().unwrap();
             assert_eq!(function.decisions[0], decided, "a decision needs a site");
+            assert_eq!(function.terminators[0].is_some(), decided);
         }
     }
 }
