@@ -2781,6 +2781,137 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
     assert(readCalls >= 1, `overridden MemoryStorage must use durable read path, got ${readCalls}`);
     await h2.client.close();
   };
+  tests.zero_alloc_scratch_buffer_isolation=async()=>{
+    // W2-7 (S4) mandatory soundness gate: reused scratch buffers in CallWriter, Inbox, OrderedDispatch,
+    // PublicationDriver, and kernel admission must never alias or mutate any retained reply, observer Fate,
+    // outbound socket frame, caller argument buffer, or pending() snapshot across many subsequent turns.
+    const storage = new runtime.MemoryStorage();
+    const time = new Time();
+    const server = new Server(codec, storage);
+    server.windowCalls = 32;
+    const rawOutbound = [];
+    const seenServerArgs = [];
+    const wrappedSocket = (url, protocols) => {
+      const s = server.socket(url, protocols);
+      const origSend = s.send;
+      s.send = data => {
+        assert(data instanceof Uint8Array || data instanceof ArrayBuffer);
+        const view = data instanceof Uint8Array ? data : new Uint8Array(data);
+        // Retain the exact buffer object passed to the injected socket alongside an independent copy.
+        rawOutbound.push({retained: view, snapshot: view.slice()});
+        return origSend(data);
+      };
+      return s;
+    };
+    server.onCall = (f, s) => {
+      const tag = f.arg[0];
+      seenServerArgs.push(f.arg.slice());
+      // Exercise 0-byte, small (<= 16 bytes), and large (> 16 bytes) reply payloads.
+      const len = tag % 3 === 0 ? 0 : tag % 3 === 1 ? 8 : 37;
+      const payload = new Uint8Array(len);
+      for (let k = 0; k < len; k++) payload[k] = (tag * 13 + k * 7) & 0xff;
+      server.answer(s, f.stream, f.p, {tag: 'Returned', value: payload});
+    };
+    // Omit `frame` and `onPublication` so Phase 1 exercises the native CallWriter/Inbox/zero-observer fast path.
+    const client = await runtime.Client.open({
+      url: 'ws://scripted', storage, wants: [want], kinds: ['transact'],
+      socket: wrappedSocket, clock: time, credential: async () => credential,
+    });
+    clients.push(client);
+    await client.whenReady();
+    server.check();
+
+    // Phase 1: zero-observer fast path across 48 calls (pipelined and serial) with immediate arg mutation.
+    const retainedReplies = [];
+    const expectedPayloads = [];
+    const sharedArg = new Uint8Array(12);
+    for (let round = 0; round < 3; round++) {
+      const pending = [];
+      for (let j = 0; j < 16; j++) {
+        const id = round * 16 + j;
+        sharedArg.fill(id & 0xff);
+        const p = client.call(want, sharedArg, x => x);
+        // Immediately clobber the caller's argument buffer before the async send pump runs.
+        sharedArg.fill(0xee);
+        pending.push({id, p});
+      }
+      // Inspect pending('arguments') while calls are in flight: deferred intentBytes must materialize as 16 bytes.
+      const inFlight = client.pending('arguments');
+      assert(inFlight.length > 0);
+      for (const row of inFlight) {
+        assert.equal(row.intent.byteLength, 16, 'pending() must materialize 16-byte intent');
+        assert.notEqual(row.arguments[0], 0xee, 'pending() arguments must be isolated from caller mutation');
+      }
+      const outcomes = await Promise.all(pending.map(x => x.p));
+      for (let j = 0; j < outcomes.length; j++) {
+        const id = pending[j].id, outcome = outcomes[j];
+        assert.equal(outcome.tag, 'Returned');
+        const len = id % 3 === 0 ? 0 : id % 3 === 1 ? 8 : 37;
+        const expected = new Uint8Array(len);
+        for (let k = 0; k < len; k++) expected[k] = (id * 13 + k * 7) & 0xff;
+        assert.deepEqual(outcome.value, expected, `reply ${id} must match expected payload`);
+        retainedReplies.push(outcome.value);
+        expectedPayloads.push(expected);
+      }
+    }
+    // Every retained reply across all 48 calls must remain intact and backed by its own distinct ArrayBuffer.
+    const buffers = new Set();
+    for (let i = 0; i < retainedReplies.length; i++) {
+      assert.deepEqual(retainedReplies[i], expectedPayloads[i], `retained reply ${i} was mutated by later frames`);
+      assert(!buffers.has(retainedReplies[i].buffer), `retained reply ${i} aliased another reply's ArrayBuffer`);
+      buffers.add(retainedReplies[i].buffer);
+    }
+    // Detach/transfer a 0-byte reply and a non-empty reply, and mutate another in place; subsequent calls stay intact.
+    structuredClone(retainedReplies[0], {transfer: [retainedReplies[0].buffer]});
+    structuredClone(retainedReplies[1], {transfer: [retainedReplies[1].buffer]});
+    retainedReplies[2][0] ^= 0xff;
+
+    // Phase 2: attach an observer and send 24 more calls; verify observer Fates and returned replies never alias/mutate.
+    const observedFates = [];
+    const unobserve = client.observe(unit => {
+      if (unit.tag === 'Batch') {
+        for (const fate of unit.fates) observedFates.push({fate, expected: fate.outcome.value.slice()});
+      }
+    });
+    const phase2Replies = [];
+    for (let i = 48; i < 72; i++) {
+      sharedArg.fill(i & 0xff);
+      const outcome = await client.call(want, sharedArg, x => x);
+      sharedArg.fill(0xdd);
+      assert.equal(outcome.tag, 'Returned');
+      const len = i % 3 === 0 ? 0 : i % 3 === 1 ? 8 : 37;
+      const expected = new Uint8Array(len);
+      for (let k = 0; k < len; k++) expected[k] = (i * 13 + k * 7) & 0xff;
+      assert.deepEqual(outcome.value, expected);
+      phase2Replies.push({buf: outcome.value, expected});
+    }
+    unobserve();
+    for (let i = 0; i < phase2Replies.length; i++) {
+      assert.deepEqual(phase2Replies[i].buf, phase2Replies[i].expected, `phase2 reply ${i} mutated`);
+      assert(!buffers.has(phase2Replies[i].buf.buffer), `phase2 reply ${i} aliased an earlier buffer`);
+      buffers.add(phase2Replies[i].buf.buffer);
+    }
+    assert.equal(observedFates.length, 24);
+    for (let i = 0; i < observedFates.length; i++) {
+      assert.deepEqual(observedFates[i].fate.outcome.value, observedFates[i].expected, `observer fate ${i} mutated`);
+    }
+    // Earlier retained replies (except the ones we explicitly detached/mutated) are still untouched.
+    for (let i = 3; i < retainedReplies.length; i++) {
+      assert.deepEqual(retainedReplies[i], expectedPayloads[i], `earlier retained reply ${i} mutated after phase 2`);
+    }
+    // Every outbound frame retained by the injected socket matches its original bytes (no CallWriter scratch overwrite).
+    assert(rawOutbound.length > 20, `expected >20 outbound frames, got ${rawOutbound.length}`);
+    for (let i = 0; i < rawOutbound.length; i++) {
+      assert.deepEqual(rawOutbound[i].retained, rawOutbound[i].snapshot, `outbound frame ${i} overwritten by scratch buffer`);
+    }
+    // Server saw the original caller args for all 72 calls, never 0xee/0xdd.
+    assert.equal(seenServerArgs.length, 72);
+    for (let i = 0; i < 72; i++) {
+      assert.deepEqual(seenServerArgs[i], new Uint8Array(12).fill(i & 0xff), `server saw mutated args for call ${i}`);
+    }
+    server.check();
+    await client.close();
+  };
   tests.browser_lock_lifetime_and_strict_commit=async()=>{
     const originalNavigator=Object.getOwnPropertyDescriptor(globalThis,'navigator');
     const originalIndexedDB=Object.getOwnPropertyDescriptor(globalThis,'indexedDB');

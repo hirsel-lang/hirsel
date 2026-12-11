@@ -135,10 +135,16 @@ export class TypedCall {
         this.want = row.entry;
         this.args = row.arguments;
         this.order = row.order;
-        this.answer = Object.assign((/**
+        const answer = (/**
+         * @type {PendingCall<Outcome<R>> & {intent: bigint; domainError: () => boolean}}
+         */
+        ((/**
          * @type {Promise<Outcome<R>>}
          */
-        (new Promise((ok, fail) => { this.accept = ok; this.reject = fail; }))), { intent, domainError: domainStatus(this.decoded) });
+        (new Promise((ok, fail) => { this.accept = ok; this.reject = fail; })))));
+        answer.intent = intent;
+        answer.domainError = domainStatus(this.decoded);
+        this.answer = answer;
     }
     /**
      * @param {Uint8Array} bytes
@@ -171,7 +177,14 @@ export class TypedCall {
      */
     resolve(outcome) {
         try {
-            this.accept(outcome.tag === 'Returned' ? { tag: 'Returned', value: this.read(outcome.value) } : outcome);
+            if (outcome.tag === 'Returned') {
+                const value = this.read(outcome.value);
+                this.bytes = undefined;
+                this.accept({ tag: 'Returned', value });
+            }
+            else {
+                this.accept(outcome);
+            }
         }
         catch (error) {
             this.reject(error);
@@ -284,6 +297,46 @@ export const callSize = (/**
  * @param {number} frameMax
  */
 (call, frameMax) => unrecovered(call.want) ? localItemBytes(call.args, frameMax) : callItemBytes(call.args, frameMax));
+/**
+ * @param {WindowWant} out
+ * @param {PendingLanes} pending
+ * @param {ReadonlyMap<number, Lane>} lanes
+ * @param {ReadonlyMap<bigint, QueuedCall>} local
+ * @param {{readonly size: number; [Symbol.iterator](): IterableIterator<QueuedCall>}} queue
+ * @returns {WindowWant}
+ */
+export function callDemandInto(out, pending, lanes, local, queue) {
+    let calls = pending.wireCalls, bytes = pending.wireBytes, head = 0;
+    if (pending.unsent)
+        for (const lane of lanes.values()) {
+            const row = lane.record.pending;
+            if (row && !row.http && !row.inflight) {
+                head = callItemBytes(row.args, pending.frameMax);
+                break;
+            }
+        }
+    if (local.size)
+        for (const call of local.values()) {
+            calls++;
+            bytes += localItemBytes(call.args, pending.frameMax);
+        }
+    if (queue.size)
+        for (const call of queue) {
+            if (calls >= callsMax)
+                break;
+            if (call.http)
+                continue;
+            calls++;
+            const size = callSize(call, pending.frameMax);
+            bytes += size;
+            if (head === 0)
+                head = size;
+        }
+    out.calls = Math.min(calls, callsMax);
+    out.byte_count = BigInt(bytes);
+    out.head_bytes = head;
+    return out;
+}
 /**
  * @param {PendingLanes} pending
  * @param {Iterable<Lane>} lanes

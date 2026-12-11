@@ -29,7 +29,11 @@ const some = (/**
  * @returns {Option<T>}
  */
 (value) => ({ tag: 'Some', value }));
-const zero = { bytes: 0n, work: 0n };
+/**
+ * @type {IntentPhase}
+ */
+const queuedPhase = { tag: 'Queued' };
+const deferredIntent = new Uint8Array(0);
 const maxU64 = 0xffffffffffffffffn;
 const add = (/**
  * @param {Budget} a
@@ -50,6 +54,16 @@ const valid = (/**
  * @param {Budget} budget
  */
 (budget) => budget.bytes >= 0n && budget.bytes <= maxU64 && budget.work >= 0n && budget.work <= maxU64);
+/**
+ * @param {bigint} intent
+ * @returns {Uint8Array}
+ */
+function encodeIntentId(intent) {
+    const bytes = new Uint8Array(16), view = new DataView(bytes.buffer);
+    view.setBigUint64(0, intent >> 64n);
+    view.setBigUint64(8, intent & maxU64);
+    return bytes;
+}
 /**
  * @typedef {{ slotIndex?: number; readonly unit: Publication; readonly cost: Budget; readonly fates?: readonly {intent: bigint}[] }} Head
  */
@@ -79,9 +93,17 @@ class PendingTable {
      */
     get size() { return this.rows.length; }
     /**
-     * @returns {PendingIntent[]}
+     * @returns {Array<readonly [IntentKey, PendingIntent]>}
      */
-    snapshot() { return Array.from(this.slots.values(), slot => this.rows[slot]); }
+    snapshotEntries() {
+        /**
+         * @type {Array<readonly [IntentKey, PendingIntent]>}
+         */
+        const out = [];
+        for (let i = 0; i < this.rows.length; i++)
+            out.push([this.keys[i], this.rows[i]]);
+        return out;
+    }
     /**
      * @param {IntentKey} key
      * @returns {PendingIntent | undefined}
@@ -148,10 +170,10 @@ export function initialState(bindings, capabilities, wants = [], identity = { pl
     return { bindings, identity, capabilities, phase: initialPhase, queue: (/**
          * @type {Fifo<Head>}
          */
-        (new Fifo())), held: new Map(), charged: zero,
+        (new Fifo())), held: new Map(), charged: { bytes: 0n, work: 0n },
         page: 0n, operation: 0n, operations: new Map(), ended: false,
         order: 0n, wants, findWant: indexWants(wants), demand: { calls: 0, byte_count: 0n, head_bytes: 0 },
-        handles: new Map(), nextWire: 0, pending: new PendingTable(), pendingBytes: 0n, stored: zero, bounds, streams: [] };
+        handles: new Map(), nextWire: 0, pending: new PendingTable(), pendingBytes: 0n, stored: { bytes: 0n, work: 0n }, bounds, streams: [] };
 }
 /**
  * @typedef {| StepInput
@@ -336,16 +358,15 @@ function finish(state, operation, completed) {
 }
 /**
  * @param {Frame} frame
- * @returns {Budget}
+ * @returns {number}
  */
-export function frameCost(frame) {
-    let work = 0;
+function frameCostBytes(frame) {
     if (frame.tag === 'Batch') {
         const [, , , groups, done, local, ordered, credit] = frame.values;
-        work = done.length + local.length + ordered.length;
         if (groups.length === 0 && local.length === 0) {
             let bytes = credit.tag === 'Some' ? 72 : 44;
-            for (const { outcome } of done) {
+            for (let i = 0; i < done.length; i++) {
+                const outcome = done[i].outcome;
                 if (outcome.tag !== 'Returned') {
                     bytes = 0;
                     break;
@@ -353,7 +374,8 @@ export function frameCost(frame) {
                 bytes += 32 + outcome.value.byteLength;
             }
             if (bytes !== 0)
-                for (const { result } of ordered) {
+                for (let i = 0; i < ordered.length; i++) {
+                    const result = ordered[i].result;
                     if (result.tag === 'Settled' || result.value.tag !== 'Returned') {
                         bytes = 0;
                         break;
@@ -361,19 +383,33 @@ export function frameCost(frame) {
                     bytes += 44 + result.value.value.byteLength;
                 }
             if (bytes !== 0)
-                return { bytes: BigInt(bytes), work: BigInt(work) };
+                return bytes;
         }
-        for (const group of groups) {
+    }
+    return Frame.encode(frame).byteLength;
+}
+/**
+ * @param {Frame} frame
+ * @returns {number}
+ */
+function frameCostWork(frame) {
+    if (frame.tag === 'Batch') {
+        const [, , , groups, done, local, ordered] = frame.values;
+        let work = done.length + local.length + ordered.length;
+        for (let i = 0; i < groups.length; i++) {
+            const group = groups[i];
             work += 1 + group.values[2].length;
             if (group.tag === 'Delta')
                 work += group.values[3].length;
         }
+        return work;
     }
-    else if (frame.tag === 'Reset') {
-        work = frame.values[3].length + frame.values[4].length + frame.values[5].length;
-    }
-    else if (frame.tag === 'Live') {
-        for (const part of frame.value) {
+    if (frame.tag === 'Reset')
+        return frame.values[3].length + frame.values[4].length + frame.values[5].length;
+    if (frame.tag === 'Live') {
+        let work = 0;
+        for (let i = 0; i < frame.value.length; i++) {
+            const part = frame.value[i];
             if (part.tag === 'Waiting') {
                 work += 1;
                 continue;
@@ -381,8 +417,16 @@ export function frameCost(frame) {
             const update = part.tag === 'Complete' ? part.values[2] : part.values[1];
             work += 1 + update.joined.length + update.states.length + update.msgs.length + update.left.length;
         }
+        return work;
     }
-    return { bytes: BigInt(Frame.encode(frame).byteLength), work: BigInt(work) };
+    return 0;
+}
+/**
+ * @param {Frame} frame
+ * @returns {Budget}
+ */
+export function frameCost(frame) {
+    return { bytes: BigInt(frameCostBytes(frame)), work: BigInt(frameCostWork(frame)) };
 }
 /**
  * @param {KernelState} state
@@ -390,7 +434,11 @@ export function frameCost(frame) {
  * @returns {boolean}
  */
 export function frameFits(state, frame) {
-    return !!state.open && !state.ended && fits(frameCost(frame), subtract(state.open.hard, state.open.reserve));
+    if (!state.open || state.ended)
+        return false;
+    const { hard, reserve } = state.open;
+    return BigInt(frameCostBytes(frame)) <= hard.bytes - reserve.bytes &&
+        BigInt(frameCostWork(frame)) <= hard.work - reserve.work;
 }
 /**
  * @param {KernelState} state
@@ -424,7 +472,7 @@ function intentKey(intent) {
 const intentBytes = (/**
  * @param {PendingIntent} entry
  */
-(entry) => BigInt(entry.intent.byteLength + entry.entry.identity.byteLength + entry.arguments.byteLength));
+(entry) => BigInt((entry.intent.byteLength || 16) + entry.entry.identity.byteLength + entry.arguments.byteLength));
 // A stored intent belongs to a queue; any other call names none.
 const isStored = (/**
  * @param {PendingIntent} entry
@@ -435,12 +483,111 @@ const isStored = (/**
  * @param {boolean} includeArguments
  */
 export function pendingIntents(state, includeArguments) {
-    const intents = state.pending.snapshot().sort((a, b) => a.order < b.order ? -1 : a.order === b.order ? 0 : 1);
-    return intents.map(({ arguments: bytes, ...record }) => {
-        const safe = { intent: record.intent.slice(), queue: record.queue.slice(), order: record.order,
+    const intents = state.pending.snapshotEntries().sort(([, a], [, b]) => a.order < b.order ? -1 : a.order === b.order ? 1 : 0);
+    return intents.map(([key, { arguments: bytes, ...record }]) => {
+        const id = record.intent.byteLength === 16 ? record.intent.slice()
+            : typeof key === 'bigint' ? encodeIntentId(key) : record.intent.slice();
+        const safe = { intent: id, queue: record.queue.slice(), order: record.order,
             entry: copyWant(record.entry), phase: structuredClone(record.phase) };
         return includeArguments ? { ...safe, arguments: bytes.slice() } : safe;
     });
+}
+// Direct zero-AST call admission for non-tapped live clients. Preserves exact kernel checks and argument isolation.
+/**
+ * @param {KernelState} state
+ * @param {bigint} key
+ * @param {Want} entry
+ * @param {boolean} copyEntry
+ * @param {Uint8Array} args
+ * @param {Uint8Array} queue
+ * @returns {PendingIntent | 'Malformed' | 'Capacity'}
+ */
+export function admitCallDirect(state, key, entry, copyEntry, args, queue) {
+    if (state.order === maxU64 || (queue.byteLength !== 0 && queue.byteLength !== 16) ||
+        !state.open || state.ended || state.pending.get(key))
+        return 'Malformed';
+    const argLen = BigInt(args.byteLength);
+    if (queue.byteLength !== 0) {
+        const nextBytes = state.stored.bytes + argLen, nextWork = state.stored.work + 1n;
+        if (nextBytes > state.bounds.bytes || nextWork > state.bounds.work)
+            return 'Capacity';
+        state.stored.bytes = nextBytes;
+        state.stored.work = nextWork;
+    }
+    else {
+        const { hard, reserve } = state.open;
+        const bytes = state.pendingBytes + 16n + BigInt(entry.identity.byteLength) + argLen;
+        const count = BigInt(state.pending.size + 1) - state.stored.work;
+        if (bytes > hard.bytes - reserve.bytes || count > hard.work - reserve.work)
+            return 'Capacity';
+        state.pendingBytes = bytes;
+    }
+    const order = ++state.order;
+    // Isolate caller-supplied argument bytes at admission so later caller mutation cannot affect stored/sent bytes.
+    /**
+     * @type {PendingIntent}
+     */
+    const row = { intent: deferredIntent, queue, entry: copyEntry ? copyWant(entry) : entry,
+        arguments: new Uint8Array(args), order, phase: queuedPhase };
+    state.pending.add(key, row);
+    return row;
+}
+/**
+ * @param {KernelState} state
+ * @param {bigint} intent
+ * @param {bigint} position
+ * @returns {void}
+ */
+export function setSentPhase(state, intent, position) {
+    const row = state.pending.get(intent);
+    if (!row)
+        return;
+    if (row.phase.tag === 'Sent')
+        row.phase.value = position;
+    else
+        row.phase = { tag: 'Sent', value: position };
+}
+// Fast-path Offer+Pull+Release for steady-state non-tapped reply batches when the queue is empty and within budget.
+/**
+ * @param {KernelState} state
+ * @param {Frame | undefined} frame
+ * @param {readonly {readonly fate: {readonly intent: bigint}}[]} deliveries
+ * @param {boolean} withObservers
+ * @returns {true | Budget | undefined}
+ */
+export function publishBatchDirect(state, frame, deliveries, withObservers) {
+    if (!state.open || state.ended || state.queue.size !== 0)
+        return undefined;
+    const costBytes = frame ? BigInt(frameCostBytes(frame)) : 0n;
+    const costWork = frame ? BigInt(frameCostWork(frame)) : BigInt(deliveries.length);
+    const { hard, reserve } = state.open;
+    const capBytes = hard.bytes - reserve.bytes, capWork = hard.work - reserve.work;
+    if (costBytes > capBytes || costWork > capWork)
+        return undefined;
+    if (state.charged.bytes + costBytes > capBytes || state.charged.work + costWork > capWork)
+        return undefined;
+    if (state.page === maxU64)
+        throw new RangeError('Page IDs exhausted');
+    state.page++;
+    for (let i = 0; i < deliveries.length; i++) {
+        const key = deliveries[i].fate.intent;
+        if (state.pending.get(key)?.phase.tag !== 'Retained')
+            forget(state, key);
+    }
+    if (!withObservers)
+        return true;
+    state.charged.bytes += costBytes;
+    state.charged.work += costWork;
+    return { bytes: costBytes, work: costWork };
+}
+/**
+ * @param {KernelState} state
+ * @param {Budget} cost
+ * @returns {void}
+ */
+export function releaseBatchDirect(state, cost) {
+    state.charged.bytes -= cost.bytes;
+    state.charged.work -= cost.work;
 }
 // `bounded` is false for an intent restored from storage: it was accepted when it was submitted.
 /**
@@ -459,7 +606,8 @@ function enqueueIntent(state, intent, bounded, key = intentKey(intent.intent)) {
         if (bounded && !fits(stored, state.bounds)) {
             return result(state, [], [], none, some({ tag: 'Capacity', value: { required: stored, hard: state.bounds, owed: [] } }));
         }
-        state.stored = stored;
+        state.stored.bytes = stored.bytes;
+        state.stored.work = stored.work;
     }
     else {
         const { hard, reserve } = state.open;
@@ -486,8 +634,10 @@ function forget(state, key) {
     const intent = state.pending.remove(key);
     if (!intent)
         return;
-    if (isStored(intent))
-        state.stored = subtract(state.stored, { bytes: BigInt(intent.arguments.byteLength), work: 1n });
+    if (isStored(intent)) {
+        state.stored.bytes -= BigInt(intent.arguments.byteLength);
+        state.stored.work -= 1n;
+    }
     else
         state.pendingBytes -= intentBytes(intent);
 }
@@ -637,7 +787,8 @@ export function step(state, input, callKey) {
             else {
                 state.pending.clear();
                 state.pendingBytes = 0n;
-                state.stored = zero;
+                state.stored.bytes = 0n;
+                state.stored.work = 0n;
             }
             return result(state);
         }

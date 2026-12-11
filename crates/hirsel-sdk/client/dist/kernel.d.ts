@@ -24,7 +24,7 @@ declare class PendingTable {
     private readonly rows;
     private readonly keys;
     get size(): number;
-    snapshot(): PendingIntent[];
+    snapshotEntries(): Array<readonly [IntentKey, PendingIntent]>;
     get(key: IntentKey): PendingIntent | undefined;
     add(key: IntentKey, row: PendingIntent): void;
     remove(key: IntentKey): PendingIntent | undefined;
@@ -117,19 +117,27 @@ export interface Transition extends StepOutput {
 export declare function frameCost(frame: Frame): Budget;
 export declare function frameFits(state: KernelState, frame: Frame): boolean;
 export declare function pendingIntents(state: KernelState, includeArguments: boolean): ({
-    intent: Uint8Array<ArrayBuffer>;
+    intent: Uint8Array<ArrayBufferLike>;
     queue: Uint8Array<ArrayBuffer>;
     order: bigint;
     entry: Want;
     phase: IntentPhase;
 } | {
     arguments: Uint8Array<ArrayBuffer>;
-    intent: Uint8Array<ArrayBuffer>;
+    intent: Uint8Array<ArrayBufferLike>;
     queue: Uint8Array<ArrayBuffer>;
     order: bigint;
     entry: Want;
     phase: IntentPhase;
 })[];
+export declare function admitCallDirect(state: KernelState, key: bigint, entry: Want, copyEntry: boolean, args: Uint8Array, queue: Uint8Array): PendingIntent | 'Malformed' | 'Capacity';
+export declare function setSentPhase(state: KernelState, intent: bigint, position: bigint): void;
+export declare function publishBatchDirect(state: KernelState, frame: Frame | undefined, deliveries: readonly {
+    readonly fate: {
+        readonly intent: bigint;
+    };
+}[], withObservers: boolean): true | Budget | undefined;
+export declare function releaseBatchDirect(state: KernelState, cost: Budget): void;
 export declare function openRefusal(capabilities: KernelState['capabilities'], { required, hard, reserve }: Open): EndReason | undefined;
 /** Advance the owned session in place. Effects and publications outlive the step. */
 export declare function step(state: KernelState, input: KernelEvent, callKey?: bigint): Transition;

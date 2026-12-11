@@ -97,7 +97,7 @@ class QueueItem {
  * @typedef {{ readonly edits: QueueEdits; readonly restore: PendingIntent[]; readonly fates: Fate[] }} Adopted
  */
 /**
- * @typedef {{ readonly storage: Storage; readonly scope: InstallationScope; readonly clock: Clock; readonly ageMs: number; caller(): Caller | null; bindingFor(want: Want): Binding | undefined; returnedError?: (want: Want, bytes: Uint8Array) => boolean; locked<T>(fn: () => T | Promise<T>): T | Promise<T>; patch(streams: StreamEdits, queue: QueueEdits): true | Promise<boolean>; admitMemory(records: readonly Stored[], slots: (MemorySlot | undefined)[]): true | undefined; reduce(event: KernelEvent): Transition; record(delivery: {fate: Fate; call?: Waiter}): void; withdrawn(): void; enqueue(fn: () => void | Promise<void>): Promise<void>; enqueueVoid(fn: () => void | Promise<void>): void; expired(item: Item): Promise<void>; timeout(call: QueuedCall): Promise<void>; pump(): void; leaseLost(): Promise<void> }} Host
+ * @typedef {{ readonly storage: Storage; readonly scope: InstallationScope; readonly clock: Clock; readonly ageMs: number; caller(): Caller | null; bindingFor(want: Want): Binding | undefined; returnedError?: (want: Want, bytes: Uint8Array) => boolean; locked<T>(fn: () => T | Promise<T>): T | Promise<T>; patch(streams: StreamEdits, queue: QueueEdits): true | Promise<boolean>; admitMemory(records: readonly Stored[], slots: (MemorySlot | undefined)[], count?: number): true | undefined; admitMemoryLocked(records: readonly Stored[], slots: (MemorySlot | undefined)[], count: number): true | undefined; noteSent?(intent: bigint, position: bigint): void; reduce(event: KernelEvent): Transition; record(delivery: {fate: Fate; call?: Waiter}): void; recordOrdered(call: Waiter, intent: bigint, outcome: Outcome<Uint8Array>, deliveryVersion: bigint): void; withdrawn(): void; enqueue(fn: () => void | Promise<void>): Promise<void>; enqueueVoid(fn: () => void | Promise<void>): void; expired(item: Item): Promise<void>; timeout(call: QueuedCall): Promise<void>; pump(): void; leaseLost(): Promise<void> }} Host
  */
 const silent = () => { };
 /**
@@ -157,6 +157,22 @@ export class Queues {
      * @type {Map<bigint, Item>}
      */
     (new Map()));
+    /**
+     * @type {Item[]}
+     */
+    scratchActive = [];
+    /**
+     * @type {Stored[]}
+     */
+    scratchRecords = [];
+    /**
+     * @type {(MemorySlot | undefined)[]}
+     */
+    scratchSlots = [];
+    /**
+     * @type {(Item[]) | undefined}
+     */
+    spareItems;
     /**
      * @type {({queue: Queue; items: Item[]; receipt: Promise<void>}) | undefined}
      */
@@ -224,7 +240,12 @@ export class Queues {
          * @type {Stored}
          */
         const record = { queue: queue.token, key, order, intent: call.intent, caller: this.host.caller(), want: call.want,
-            args: call.args, at: Math.max(0, Math.floor(this.host.clock.now())), ...(deadlineMs !== undefined && { deadlineMs }) };
+            args: call.args, at: Math.max(0, Math.floor(this.host.clock.now())) };
+        if (deadlineMs !== undefined)
+            ((/**
+             * @type {{deadlineMs?: number}}
+             */
+            (record))).deadlineMs = deadlineMs;
         const item = new QueueItem(record, queue, call, false);
         call.queueItem = item;
         queue.records++;
@@ -241,10 +262,9 @@ export class Queues {
             this.submitting.items.push(item);
             return this.submitting.receipt;
         }
-        /**
-         * @type {Item[]}
-         */
-        const items = [item];
+        const items = this.spareItems ?? [];
+        this.spareItems = undefined;
+        items[0] = item;
         const receipt = this.host.enqueue(() => this.store(queue, items));
         this.submitting = { queue, items, receipt };
         return receipt;
@@ -257,72 +277,53 @@ export class Queues {
     /**
      * @param {Queue} queue
      * @param {Item[]} items
-     * @returns {void | Promise<void>}
+     * @param {boolean} ok
+     * @returns {void}
      */
-    store(queue, items) {
-        if (this.submitting?.items === items)
-            this.sealSubmissions();
-        let anyLive = false;
+    finishStore(queue, items, ok) {
+        if (!ok)
+            throw new ClientError('Fenced');
+        for (let i = 0; i < items.length; i++) {
+            const item = items[i];
+            if (!item.withdrawn) {
+                item.durable = true;
+                this.schedule(item);
+            }
+        }
+        const head = queue.items.first;
+        if (head && this.waiting(head))
+            this.host.pump();
+    }
+    /**
+     * @param {Item[]} items
+     * @param {unknown} error
+     * @returns {never}
+     */
+    failStore(items, error) {
         for (let i = 0; i < items.length; i++)
-            if (!items[i].withdrawn) {
-                anyLive = true;
-                break;
+            if (!items[i].durable)
+                this.detach(items[i], error);
+        throw error;
+    }
+    /**
+     * @param {Item[]} items
+     * @returns {true | Promise<boolean>}
+     */
+    writeItems(items) {
+        const active = this.scratchActive, records = this.scratchRecords, slots = this.scratchSlots;
+        let count = 0;
+        for (let i = 0; i < items.length; i++) {
+            const item = items[i];
+            if (!item.withdrawn) {
+                active[count] = item;
+                records[count] = item.record;
+                slots[count] = undefined;
+                count++;
             }
-        if (!anyLive)
-            return;
-        const finish = (/**
-         * @param {boolean} ok
-         * @returns {void}
-         */
-        (ok) => {
-            if (!ok)
-                throw new ClientError('Fenced');
-            for (let i = 0; i < items.length; i++) {
-                const item = items[i];
-                if (!item.withdrawn) {
-                    item.durable = true;
-                    this.schedule(item);
-                }
-            }
-            const head = queue.items.first;
-            if (head && this.waiting(head))
-                this.host.pump();
-        });
-        const fail = (/**
-         * @param {unknown} error
-         * @returns {never}
-         */
-        (error) => {
-            for (let i = 0; i < items.length; i++)
-                if (!items[i].durable)
-                    this.detach(items[i], error);
-            throw error;
-        });
-        const write = (/**
-         * @returns {true | Promise<boolean>}
-         */
-        () => {
-            /**
-             * @type {Item[]}
-             */
-            const active = [];
-            /**
-             * @type {Stored[]}
-             */
-            const records = [];
-            for (let i = 0; i < items.length; i++) {
-                const item = items[i];
-                if (!item.withdrawn) {
-                    active.push(item);
-                    records.push(item.record);
-                }
-            }
-            const slots = (/**
-             * @type {(MemorySlot | undefined)[]}
-             */
-            (new Array(active.length)));
-            if (this.host.admitMemory(records, slots) === true) {
-                for (let i = 0; i < active.length; i++)
+        }
+        try {
+            if (this.host.admitMemory(records, slots, count) === true) {
+                for (let i = 0; i < count; i++)
                     active[i].memorySlot = slots[i];
                 return true;
             }
@@ -330,27 +331,81 @@ export class Queues {
              * @type {Record<string, Stored>}
              */
             const writes = Object.create(null);
-            for (let i = 0; i < active.length; i++)
+            for (let i = 0; i < count; i++)
                 writes[active[i].key] = records[i];
             return this.host.patch({}, writes);
-        });
+        }
+        finally {
+            active.length = records.length = slots.length = 0;
+        }
+    }
+    /**
+     * @param {Queue} queue
+     * @param {Item[]} items
+     * @returns {void | Promise<void>}
+     */
+    store(queue, items) {
+        if (this.submitting?.items === items)
+            this.sealSubmissions();
+        let count = 0;
+        const active = this.scratchActive, records = this.scratchRecords, slots = this.scratchSlots;
+        for (let i = 0; i < items.length; i++) {
+            const item = items[i];
+            if (!item.withdrawn) {
+                active[count] = item;
+                records[count] = item.record;
+                slots[count] = undefined;
+                count++;
+            }
+        }
+        if (count === 0) {
+            items.length = 0;
+            this.spareItems = items;
+            return;
+        }
+        if (queue.lease) {
+            let admitted = false;
+            try {
+                if (this.host.admitMemoryLocked(records, slots, count) === true) {
+                    for (let i = 0; i < count; i++)
+                        active[i].memorySlot = slots[i];
+                    admitted = true;
+                }
+            }
+            catch (error) {
+                active.length = records.length = slots.length = 0;
+                this.failStore(items, error);
+            }
+            finally {
+                active.length = records.length = slots.length = 0;
+            }
+            if (admitted) {
+                this.finishStore(queue, items, true);
+                items.length = 0;
+                this.spareItems = items;
+                return;
+            }
+        }
+        else {
+            active.length = records.length = slots.length = 0;
+        }
         try {
-            const committed = this.host.locked(() => queue.lease ? write() : this.lease(queue).then(lease => {
+            const committed = this.host.locked(() => queue.lease ? this.writeItems(items) : this.lease(queue).then(lease => {
                 queue.lease = lease;
-                return write();
+                return this.writeItems(items);
             }));
             if (committed === true) {
-                finish(true);
+                this.finishStore(queue, items, true);
                 return;
             }
             if (committed === false) {
-                finish(false);
+                this.finishStore(queue, items, false);
                 return;
             }
-            return committed.then(finish, fail);
+            return committed.then(ok => this.finishStore(queue, items, ok), error => this.failStore(items, error));
         }
         catch (error) {
-            fail(error);
+            this.failStore(items, error);
         }
     }
     /**
@@ -479,13 +534,29 @@ export class Queues {
      * @param {readonly Item[]} items
      * @returns {void}
      */
-    dispatched(items) {
-        this.host.reduce({ tag: 'IntentPhases', updates: items.flatMap(({ record }) => record.position === undefined ? [] : [{ intent: record.intent, phase: { tag: (/**
-                         * @type {const}
-                         */
-                        ('Sent')), value: record.position } }]) });
-        for (const item of items)
-            this.schedule(item);
+    dispatched(items, count = items.length) {
+        const noteSent = this.host.noteSent;
+        if (noteSent) {
+            for (let i = 0; i < count; i++) {
+                const item = items[i], { record } = item;
+                if (record.position !== undefined)
+                    noteSent(record.intent, record.position);
+                this.schedule(item);
+            }
+            return;
+        }
+        /**
+         * @type {Array<{intent: bigint; phase: IntentPhase}>}
+         */
+        const updates = [];
+        for (let i = 0; i < count; i++) {
+            const { record } = items[i];
+            if (record.position !== undefined)
+                updates.push({ intent: record.intent, phase: { tag: 'Sent', value: record.position } });
+        }
+        this.host.reduce({ tag: 'IntentPhases', updates });
+        for (let i = 0; i < count; i++)
+            this.schedule(items[i]);
     }
     // Attaches a recovered lane to the intent its position is bound to.
     /**
@@ -813,16 +884,18 @@ export class Queues {
      * @param {readonly Item[]} items
      * @returns {void}
      */
-    present(items) {
-        const updates = [];
-        for (const { record } of items)
+    present(items, count = items.length) {
+        /**
+         * @type {Array<{intent: bigint; phase: IntentPhase}> | undefined}
+         */
+        let updates;
+        for (let i = 0; i < count; i++) {
+            const { record } = items[i];
             if (record.retained) {
-                updates.push({ intent: record.intent, phase: { tag: (/**
-                         * @type {const}
-                         */
-                        ('Retained')), value: fateOutcome(record.retained) } });
+                (updates ??= []).push({ intent: record.intent, phase: { tag: 'Retained', value: fateOutcome(record.retained) } });
             }
-        if (updates.length)
+        }
+        if (updates)
             this.host.reduce({ tag: 'IntentPhases', updates });
     }
     /**
@@ -869,7 +942,7 @@ export class Queues {
      * @returns {void}
      */
     publish(item, outcome, deliveryVersion) {
-        this.host.record({ call: item.call, fate: { intent: item.record.intent, outcome, deliveryVersion } });
+        this.host.recordOrdered(item.call, item.record.intent, outcome, deliveryVersion);
     }
     // Settles intents that hold no stream position, in one write, and publishes their Fates.
     /**

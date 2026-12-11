@@ -10,7 +10,7 @@ import { defaultClock } from './browser.js';
 /**
  * @import {Caller, Installation, InstallationRows, Lease, MemoryLedger, MemorySlot, QueueEdits, Stored, StreamEdits, StreamId, StreamRecord} from './persistence.js'
  */
-import { fresh, runMemoryInstallation, maxU64, randomGeneration } from './persistence.js';
+import { fresh, runMemoryInstallation, tryMemoryLock, unlockMemoryLock, maxU64, randomGeneration } from './persistence.js';
 import { Subscriptions } from './subscriptions.js';
 import { Snapshots } from './snapshots.js';
 import { eventCallback } from './event.js';
@@ -22,7 +22,7 @@ import { credential } from './state.js';
 /**
  * @import {KernelEvent, KernelState, SessionAction, Transition} from './kernel.js'
  */
-import { pendingIntents, step } from './kernel.js';
+import { pendingIntents, setSentPhase, step } from './kernel.js';
 /**
  * @import {Completion as DriverCompletion, DriverRequest, PendingIntent, StepEffect} from './protocol/step.js'
  */
@@ -36,6 +36,10 @@ import { Inbox } from './inbox.js';
  * @import {Done, Frame, Want, WindowWant} from './protocol/frame.js'
  */
 import { Frame as protocolFrame } from './protocol/frame.js';
+/**
+ * @import {OrderedFrameScratch} from './credit.js'
+ */
+import { CallWriter } from './credit.js';
 /**
  * @import {Binding, Completion, FindBinding, Lane, Leased, QueuedCall} from './lanes.js'
  */
@@ -54,9 +58,6 @@ import { credentialUsable, HttpAuthority, ReleaseObserver } from './delivery.js'
 // The checked JavaScript build has no abstract members, so `Client` overrides these bodies.
 const completed = Promise.resolve();
 const silent = () => { };
-/**
- * @typedef {{ readonly fn: () => void | Promise<void>; readonly resolve?: () => void; readonly reject?: (error: unknown) => void }} WorkTask
- */
 /**
  * @returns {never}
  */
@@ -148,10 +149,23 @@ export class Session {
     (new Map()));
     nextLocal = 0n;
     inbox = new Inbox();
+    callWriter = new CallWriter();
     /**
-     * @type {WorkTask[]}
+     * @type {boolean}
      */
-    workQueue = [];
+    plainReduce;
+    /**
+     * @type {Array<(() => void | Promise<void>) | undefined>}
+     */
+    workFns = [];
+    /**
+     * @type {Array<(() => void) | undefined>}
+     */
+    workResolves = [];
+    /**
+     * @type {Array<((error: unknown) => void) | undefined>}
+     */
+    workRejects = [];
     workHead = 0;
     workRunning = false;
     workScheduled = false;
@@ -273,6 +287,7 @@ export class Session {
         this.discardedStorage = options.storage.discarded;
         this.frameCodec = options.frame ?? protocolFrame;
         const nativeCodec = this.frameCodec === protocolFrame;
+        this.plainReduce = this.reduce === Session.prototype.reduce;
         // The kernel copies the request at admission. MemoryStorage can preserve
         // that copy while the request bytes and want stay inside the client.
         this.recovery = new RecoveryDriver(options.storage, { installation: state.installation, generation: state.generation }, () => this.run({ tag: 'Stop', state: 'Fenced', outcome: 'LocallyUnknown' }), nativeCodec && options.returnedError === undefined);
@@ -284,8 +299,11 @@ export class Session {
         this.queues = new Queues({ storage: options.storage, scope: { installation: state.installation, generation: state.generation },
             clock: this.clock, ageMs: settings.queueAgeMs, caller: () => this.caller, bindingFor, returnedError: options.returnedError,
             locked: fn => this.installationLock(fn), patch: (streams, queue) => this.patchStorage(streams, queue),
-            admitMemory: (records, slots) => this.admitMemory(records, slots),
+            admitMemory: (records, slots, count) => this.admitMemory(records, slots, count),
+            admitMemoryLocked: (records, slots, count) => this.admitMemoryLocked(records, slots, count),
+            noteSent: this.plainReduce ? (intent, position) => setSentPhase(this.kernel, intent, position) : undefined,
             reduce: event => this.reduce(event), record: delivery => this.publications.record(delivery),
+            recordOrdered: (call, intent, outcome, version) => this.publications.recordOrdered(call, intent, outcome, version),
             withdrawn: () => this.intentsChanged(),
             enqueue: fn => this.enqueue(fn), enqueueVoid: fn => this.enqueueVoid(fn),
             pump: () => this.schedulePump(), expired: item => this.expire(item),
@@ -304,10 +322,14 @@ export class Session {
             clock: () => this.clock.now(), deadline: () => this.settings.deadlineMs,
             current: () => this.phase.tag === 'Ready' && this.socket !== undefined,
             transact: fn => this.installation(fn), rows: fn => this.installationRows(fn),
-            ledger: fn => this.installationLedger(fn), shareRequest: () => this.recovery.shareRequest,
+            acquireLedger: () => this.acquireMemoryLedger(), releaseLedger: () => this.releaseMemoryLedger(),
+            shareRequest: () => this.recovery.shareRequest,
             save: state => this.writeStorage(state),
             patch: (records, intents) => this.patchStorage(records, intents),
-            send: frame => this.writeFrame(frame, this.phase.epoch), pump: () => this.schedulePump(),
+            send: frame => this.writeFrame(frame, this.phase.epoch),
+            sendOrdered: this.plainReduce && nativeCodec
+                ? (scratch, count, cursorCount) => this.sendOrdered(scratch, count, cursorCount) : undefined,
+            pump: () => this.schedulePump(),
             retry: (ms, fn) => this.clock.set(fn, ms), fail: () => this.incompatible(1008),
         }, nativeCodec);
         this.httpAuthority = new HttpAuthority(() => this.state, () => credential(this.phase), options.credential !== undefined, (cause, retried) => this.run({ tag: retried ? 'Unbound' : 'CredentialLost', cause }), work => this.enqueue(work));
@@ -315,10 +337,12 @@ export class Session {
         this.kernel = opened;
         this.subscriptions = this.makeSubscriptions();
         this.publications = new PublicationDriver(this.subscriptions, {
+            plainReduce: this.plainReduce,
             phase: () => this.phase, state: () => this.kernel,
             owed: () => owedRecoveries(this.lanes.values(), this.kernel.scope),
             run: event => this.run(event),
             reduce: input => this.reduce(input),
+            publishVersion: (epoch, version) => this.publishVersion(epoch, version),
             inspectOutcomes: (done, local) => inspectOutcomes(this.streams, this.local, done, local),
             collectAnswers: (rows, version, seen, out) => collectAnswers(this.streams, rows, version, seen, out, true),
             complete: done => this.completeCalls(done),
@@ -388,7 +412,9 @@ export class Session {
          * @type {Promise<void>}
          */
         (new Promise((resolve, reject) => {
-            this.workQueue.push({ fn, resolve, reject });
+            this.workFns.push(fn);
+            this.workResolves.push(resolve);
+            this.workRejects.push(reject);
         })));
         void next.catch(silent);
         this.scheduleWork();
@@ -401,7 +427,9 @@ export class Session {
     enqueueVoid(fn) {
         this.inbox.seal();
         this.queues.sealSubmissions();
-        this.workQueue.push({ fn });
+        this.workFns.push(fn);
+        this.workResolves.push(undefined);
+        this.workRejects.push(undefined);
         this.scheduleWork();
     }
     /**
@@ -418,16 +446,16 @@ export class Session {
      */
     () => {
         this.workRunning = false;
-        if (this.workHead < this.workQueue.length)
+        if (this.workHead < this.workFns.length)
             this.drainWork();
     });
     /**
-     * @param {WorkTask} task
+     * @param {((error: unknown) => void) | undefined} reject
      * @param {unknown} error
      * @returns {boolean}
      */
-    failTask(task, error) {
-        task.reject?.(error);
+    failTask(reject, error) {
+        reject?.(error);
         if (error instanceof ClientError)
             return false;
         const stopped = this.unavailable(error);
@@ -445,40 +473,39 @@ export class Session {
         if (this.workRunning)
             return;
         this.workRunning = true;
-        while (this.workHead < this.workQueue.length) {
-            const task = this.workQueue[this.workHead];
-            this.workQueue[this.workHead++] = (/**
-             * @type {WorkTask}
+        const fns = this.workFns, resolves = this.workResolves, rejects = this.workRejects;
+        while (this.workHead < fns.length) {
+            const i = this.workHead++;
+            const fn = (/**
+             * @type {() => void | Promise<void>}
              */
-            ((/**
-             * @type {unknown}
-             */
-            (undefined))));
-            if (this.workHead === this.workQueue.length)
-                this.workQueue.length = this.workHead = 0;
+            (fns[i])), resolve = resolves[i], reject = rejects[i];
+            fns[i] = resolves[i] = rejects[i] = undefined;
+            if (this.workHead === fns.length)
+                fns.length = resolves.length = rejects.length = this.workHead = 0;
             /**
              * @type {void | Promise<void>}
              */
             let result;
             try {
-                result = task.fn();
+                result = fn();
             }
             catch (error) {
-                if (this.failTask(task, error))
+                if (this.failTask(reject, error))
                     return;
                 continue;
             }
             if (result instanceof Promise) {
                 result.then(() => {
-                    task.resolve?.();
+                    resolve?.();
                     this.resumeWork();
                 }, error => {
-                    if (!this.failTask(task, error))
+                    if (!this.failTask(reject, error))
                         this.resumeWork();
                 });
                 return;
             }
-            task.resolve?.();
+            resolve?.();
         }
         this.workRunning = false;
     });
@@ -583,32 +610,98 @@ export class Session {
         });
     }
     /**
-     * @template T
-     * @param {(ledger: MemoryLedger) => T | Promise<T>} fn
-     * @returns {{value: T | undefined | Promise<T | undefined>} | undefined}
+     * @returns {MemoryLedger | Promise<undefined> | undefined}
      */
-    installationLedger(fn) {
-        let used = false;
-        const owned = this.options.storage[runMemoryInstallation]?.(() => {
-            const ledger = this.recovery.currentLedger(this.lanes, this.caller);
-            if (ledger === undefined)
-                return undefined;
-            used = true;
-            return ledger ? fn(ledger) : this.installationFenced();
-        });
-        return used ? owned : undefined;
+    acquireMemoryLedger() {
+        const storage = this.options.storage;
+        if (!storage[tryMemoryLock]?.())
+            return undefined;
+        const ledger = this.recovery.currentLedger(this.lanes, this.caller);
+        if (ledger === undefined) {
+            (/**
+             * @type {() => void}
+             */
+            (storage[unlockMemoryLock]))();
+            return undefined;
+        }
+        if (ledger === false) {
+            return this.installationFenced().finally(() => (/**
+             * @type {() => void}
+             */
+            (storage[unlockMemoryLock]))());
+        }
+        return ledger;
+    }
+    /**
+     * @returns {void}
+     */
+    releaseMemoryLedger() {
+        (/**
+         * @type {() => void}
+         */
+        (this.options.storage[unlockMemoryLock]))();
     }
     /**
      * @param {readonly Stored[]} records
      * @param {(MemorySlot | undefined)[]} slots
+     * @param {number} [count]
      * @returns {true | undefined}
      */
-    admitMemory(records, slots) {
+    admitMemory(records, slots, count) {
         const ledger = this.recovery.ledger();
         if (!ledger)
             return;
-        ledger.admit(records, slots, this.recovery.shareRequest);
+        ledger.admit(records, slots, this.recovery.shareRequest, count);
         return true;
+    }
+    /**
+     * @param {readonly Stored[]} records
+     * @param {(MemorySlot | undefined)[]} slots
+     * @param {number} count
+     * @returns {true | undefined}
+     */
+    admitMemoryLocked(records, slots, count) {
+        const storage = this.options.storage;
+        if (!storage[tryMemoryLock]?.())
+            return undefined;
+        try {
+            const ledger = this.recovery.ledger();
+            if (!ledger)
+                return undefined;
+            ledger.admit(records, slots, this.recovery.shareRequest, count);
+            return true;
+        }
+        finally {
+            (/**
+             * @type {() => void}
+             */
+            (storage[unlockMemoryLock]))();
+        }
+    }
+    /**
+     * @param {number} epoch
+     * @param {bigint} version
+     * @returns {void}
+     */
+    publishVersion(epoch, version) {
+        if (!this.plainReduce) {
+            this.reduce({ tag: 'Phase', event: { tag: 'PublishedVersion', epoch, version } });
+            return;
+        }
+        const phase = this.kernel.phase;
+        if (phase.epoch !== epoch || phase.tag !== 'Ready')
+            return;
+        phase.version = version;
+        const domain = this.kernel.positionDomain;
+        if (domain) {
+            const bookmark = this.kernel.bookmark;
+            if (bookmark && bookmark.store === domain.store && bookmark.branch === domain.branch) {
+                bookmark.version = version;
+            }
+            else {
+                this.kernel.bookmark = { store: domain.store, branch: domain.branch, version };
+            }
+        }
     }
     /**
      * @returns {Promise<undefined>}
@@ -702,12 +795,60 @@ export class Session {
      */
     request(request) { return this.effect(request).operation; }
     /**
-     * @param {Frame} _frame
-     * @param {number} _epoch
-     * @param {bigint} [_operation]
+     * @param {Uint8Array} bytes
+     * @param {number} epoch
      * @returns {void}
      */
-    writeFrame(_frame, _epoch, _operation) { absent(); }
+    writeRaw(bytes, epoch) {
+        if (!this.socket || this.phase.epoch !== epoch)
+            return;
+        if (this.kernel.operation === maxU64)
+            throw new RangeError('Driver operation IDs exhausted');
+        this.kernel.operation++;
+        // WebSocket.send snapshots before returning. An injected socket may retain its argument.
+        try {
+            this.socket.send(this.options.socket ? bytes.slice() : bytes);
+        }
+        catch {
+            void this.run({ tag: 'Transient', epoch });
+        }
+    }
+    /**
+     * @param {OrderedFrameScratch} scratch
+     * @param {number} count
+     * @param {number} cursorCount
+     * @returns {void}
+     */
+    sendOrdered(scratch, count, cursorCount) {
+        this.writeRaw(this.callWriter.encodeOrdered(scratch, count, cursorCount), this.phase.epoch);
+    }
+    /**
+     * @param {Frame} frame
+     * @param {number} epoch
+     * @param {bigint} [operation]
+     * @returns {void}
+     */
+    writeFrame(frame, epoch, operation) {
+        if (!this.socket || this.phase.epoch !== epoch)
+            return;
+        operation ??= this.request({ tag: 'Send', value: frame });
+        try {
+            const codec = this.frameCodec;
+            if (codec === protocolFrame && (frame.tag === 'Call' || frame.tag === 'Window')) {
+                const bytes = frame.tag === 'Call' ? this.callWriter.encode(...frame.values)
+                    : this.callWriter.encodeWindow(frame.values[0], frame.values[1].calls, frame.values[1].byte_count, frame.values[1].head_bytes, frame.values[2], frame.values[3], frame.values[4]);
+                // WebSocket.send snapshots before returning. An injected socket may retain its argument.
+                this.socket.send(this.options.socket ? bytes.slice() : bytes);
+            }
+            else
+                this.socket.send(codec.encode(frame));
+            void this.complete(operation, { tag: 'Done' });
+        }
+        catch {
+            void this.complete(operation, { tag: 'Failed', value: 'transport send failed' });
+            void this.run({ tag: 'Transient', epoch });
+        }
+    }
     /**
      * @param {Installation} state
      * @returns {Promise<void>}

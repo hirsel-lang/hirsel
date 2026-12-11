@@ -19,12 +19,18 @@ export function indexWants(wants: readonly Want[]) {
     slots.push(slot);
   }
   // Different entries can have the same argument and result types.
-  return (want: Want) => argumentsByFingerprint.get(want.args_fp)?.get(want.result_fp)?.find(slot => {
-    const entry = wants[slot];
-    return equal(entry.identity, want.identity) && (entry.recovery.tag === 'None'
-      ? want.recovery.tag === 'None'
-      : want.recovery.tag === 'Some' && entry.recovery.value.tag === want.recovery.value.tag);
-  });
+  return (want: Want): number | undefined => {
+    const slots = argumentsByFingerprint.get(want.args_fp)?.get(want.result_fp);
+    if (!slots) return undefined;
+    for (let i = 0; i < slots.length; i++) {
+      const slot = slots[i], entry = wants[slot];
+      if (equal(entry.identity, want.identity) && (entry.recovery.tag === 'None'
+        ? want.recovery.tag === 'None'
+        : want.recovery.tag === 'Some' && entry.recovery.value.tag === want.recovery.value.tag)) {
+        return slot;
+      }
+    }
+  };
 }
 
 export type FindWant = ReturnType<typeof indexWants>;

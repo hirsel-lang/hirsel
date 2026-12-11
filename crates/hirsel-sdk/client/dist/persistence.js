@@ -51,24 +51,26 @@ export const RECOVERY_VERSION = 8;
  * @typedef {{ readonly queue: bigint; readonly key: string; readonly order: bigint; readonly intent: bigint; caller: Caller | null; readonly want: Want; readonly args: Uint8Array; readonly at: number; readonly deadlineMs?: number; position?: bigint; sent?: true; delivery?: OwedDelivery; retained?: {readonly outcome: RetainedOutcome; readonly deliveryVersion?: bigint}; readonly epoch: number; live: boolean }} MemorySlot
  */
 /**
- * @typedef {{ readonly stream: string; readonly slot: MemorySlot; readonly position: bigint; readonly once: boolean; readonly allocate: boolean }} MemoryIssueEntry
+ * @typedef {{ stream: string; slot: MemorySlot; position: bigint; once: boolean; allocate: boolean }} MemoryIssueEntry
  */
 /**
- * @typedef {{ readonly slot: MemorySlot; readonly delivery: OwedDelivery; readonly retained?: {readonly outcome: RetainedOutcome; readonly deliveryVersion?: bigint} }} MemorySettleEntry
+ * @typedef {{ slot: MemorySlot; delivery: OwedDelivery; retained?: {readonly outcome: RetainedOutcome; readonly deliveryVersion?: bigint} }} MemorySettleEntry
  */
 /**
- * @typedef {{ readonly caller: Caller | null; stream(name: string): Readonly<StreamRecord> | undefined; nextDeliveryUnit(lastGroup: number): bigint; slot(queue: bigint, order: bigint, cached?: MemorySlot): MemorySlot | undefined; admit(records: readonly Stored[], slots: (MemorySlot | undefined)[], shareRequest: boolean): void; commitIssue(entries: readonly MemoryIssueEntry[]): void; commitSettle(entries: readonly MemorySettleEntry[], settled: ReadonlyArray<readonly [string, bigint]>,
-    shareRequest: boolean, retiring?: string): void; commitReceipt(slots: readonly MemorySlot[]): void }} MemoryLedger
+ * @typedef {{ readonly caller: Caller | null; stream(name: string): Readonly<StreamRecord> | undefined; nextDeliveryUnit(lastGroup: number): bigint; slot(queue: bigint, order: bigint, cached?: MemorySlot): MemorySlot | undefined; admit(records: readonly Stored[], slots: (MemorySlot | undefined)[], shareRequest: boolean, count?: number): void; commitIssue(entries: readonly MemoryIssueEntry[], count?: number): void; commitSettle(entries: readonly MemorySettleEntry[], settledStreams: readonly string[], settledPositions: readonly bigint[],
+    shareRequest: boolean, retiring?: string, entryCount?: number, settledCount?: number): void; commitReceipt(slots: readonly MemorySlot[], count?: number): void }} MemoryLedger
  */
 // The installation shell, directory, stream records and pending records are mutable working
 // state between read and write. Nested caller, want, args, http and stream id are immutable once stored.
 // Hold the installation lease across a read/modify/write sequence.
 export const runMemoryInstallation = Symbol('runMemoryInstallation');
+export const tryMemoryLock = Symbol('tryMemoryLock');
+export const unlockMemoryLock = Symbol('unlockMemoryLock');
 export const patchMemory = Symbol('patchMemory');
 export const readInstallationRows = Symbol('readInstallationRows');
 export const memoryLedger = Symbol('memoryLedger');
 /**
- * @typedef {{ [patchMemory]?(scope: InstallationScope, streams: StreamEdits, queue: QueueEdits, shareRequest: boolean): boolean | undefined; [runMemoryInstallation]?<T>(work: () => T | Promise<T>): {value: T | Promise<T>} | undefined; [readInstallationRows]?(scope: InstallationScope): InstallationRows | undefined | Promise<InstallationRows | undefined>; [memoryLedger]?(scope: InstallationScope): MemoryLedger | undefined; readonly version: number; readonly durability?: 'crash'; readonly discarded?: number; lock(name: string, wait: boolean): Promise<Lease | null>; read(): Promise<Installation | null>; write(state: Installation): Promise<void>; patch(scope: InstallationScope, streams: StreamEdits, queue: QueueEdits): Promise<boolean>; image(key: string): Promise<Uint8Array | null>; putImage(key: string, snapshot: Uint8Array, bytesMax: number): Promise<void>; clearImages(): Promise<void> }} Storage
+ * @typedef {{ [patchMemory]?(scope: InstallationScope, streams: StreamEdits, queue: QueueEdits, shareRequest: boolean): boolean | undefined; [runMemoryInstallation]?<T>(work: () => T | Promise<T>): {value: T | Promise<T>} | undefined; [tryMemoryLock]?(): boolean; [unlockMemoryLock]?(): void; [readInstallationRows]?(scope: InstallationScope): InstallationRows | undefined | Promise<InstallationRows | undefined>; [memoryLedger]?(scope: InstallationScope): MemoryLedger | undefined; readonly version: number; readonly durability?: 'crash'; readonly discarded?: number; lock(name: string, wait: boolean): Promise<Lease | null>; read(): Promise<Installation | null>; write(state: Installation): Promise<void>; patch(scope: InstallationScope, streams: StreamEdits, queue: QueueEdits): Promise<boolean>; image(key: string): Promise<Uint8Array | null>; putImage(key: string, snapshot: Uint8Array, bytesMax: number): Promise<void>; clearImages(): Promise<void> }} Storage
  */
 /**
  * @typedef {{ readonly slot: number; readonly key: Uint8Array; readonly value: Uint8Array }} SnapshotRow

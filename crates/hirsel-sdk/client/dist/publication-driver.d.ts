@@ -18,11 +18,13 @@ interface Delivery {
     readonly call?: Waiter;
 }
 interface Session {
+    readonly plainReduce: boolean;
     phase(): Phase;
     state(): KernelState;
     owed(): RecoveryIdentity[];
     run(event: Event): Promise<void>;
     reduce(event: KernelEvent): Transition;
+    publishVersion(epoch: number, version: bigint): void;
     inspectOutcomes(done: readonly Done[], local: readonly LocalDone[]): ReadonlyMap<bigint, number> | undefined;
     collectAnswers(rows: readonly Done[], version: bigint, seen: Set<Lane>, out: Completion[]): void;
     complete(done: readonly Completion[]): Promise<void>;
@@ -42,9 +44,15 @@ export declare class PublicationDriver {
     private readonly session;
     private readonly observers;
     private deliveries?;
+    private readonly scratchDeliveries;
+    private readonly deliveryPool;
+    private deliveryPoolUsed;
     private readonly completions;
     private readonly batchEnds;
     private readonly seen;
+    private adjacentEpoch;
+    private pendingVersion?;
+    private pendingFrame?;
     private version?;
     private terminal;
     private cleared;
@@ -58,6 +66,10 @@ export declare class PublicationDriver {
     invalidate(): void;
     private capacity;
     rawCapacity(bytes: bigint, epoch: number): Promise<void>;
+    private clearScratchDeliveries;
+    private readonly commitAdjacentBatch;
+    private readonly publishAdjacentUnit;
+    private finishAdjacent;
     receiveAdjacent(frames: readonly BatchFrame[], epoch: number): void | Promise<void>;
     private receiveAdjacentNotReady;
     private receiveAdjacentFallback;
@@ -66,6 +78,7 @@ export declare class PublicationDriver {
     receive(frame: Update, epoch: number): Promise<void>;
     recovered(items: readonly Item[]): boolean;
     record(delivery: Delivery): void;
+    recordOrdered(call: Waiter, intent: bigint, outcome: Outcome<Uint8Array>, deliveryVersion: bigint): void;
     reject(call: Waiter, error: unknown): void;
     private localOutcomes;
     private takeDeliveries;

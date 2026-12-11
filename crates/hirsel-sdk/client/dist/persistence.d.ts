@@ -120,16 +120,16 @@ export interface MemorySlot {
     live: boolean;
 }
 export interface MemoryIssueEntry {
-    readonly stream: string;
-    readonly slot: MemorySlot;
-    readonly position: bigint;
-    readonly once: boolean;
-    readonly allocate: boolean;
+    stream: string;
+    slot: MemorySlot;
+    position: bigint;
+    once: boolean;
+    allocate: boolean;
 }
 export interface MemorySettleEntry {
-    readonly slot: MemorySlot;
-    readonly delivery: OwedDelivery;
-    readonly retained?: {
+    slot: MemorySlot;
+    delivery: OwedDelivery;
+    retained?: {
         readonly outcome: RetainedOutcome;
         readonly deliveryVersion?: bigint;
     };
@@ -139,12 +139,14 @@ export interface MemoryLedger {
     stream(name: string): Readonly<StreamRecord> | undefined;
     nextDeliveryUnit(lastGroup: number): bigint;
     slot(queue: bigint, order: bigint, cached?: MemorySlot): MemorySlot | undefined;
-    admit(records: readonly Stored[], slots: (MemorySlot | undefined)[], shareRequest: boolean): void;
-    commitIssue(entries: readonly MemoryIssueEntry[]): void;
-    commitSettle(entries: readonly MemorySettleEntry[], settled: ReadonlyArray<readonly [string, bigint]>, shareRequest: boolean, retiring?: string): void;
-    commitReceipt(slots: readonly MemorySlot[]): void;
+    admit(records: readonly Stored[], slots: (MemorySlot | undefined)[], shareRequest: boolean, count?: number): void;
+    commitIssue(entries: readonly MemoryIssueEntry[], count?: number): void;
+    commitSettle(entries: readonly MemorySettleEntry[], settledStreams: readonly string[], settledPositions: readonly bigint[], shareRequest: boolean, retiring?: string, entryCount?: number, settledCount?: number): void;
+    commitReceipt(slots: readonly MemorySlot[], count?: number): void;
 }
 export declare const runMemoryInstallation: unique symbol;
+export declare const tryMemoryLock: unique symbol;
+export declare const unlockMemoryLock: unique symbol;
 export declare const patchMemory: unique symbol;
 export declare const readInstallationRows: unique symbol;
 export declare const memoryLedger: unique symbol;
@@ -153,6 +155,8 @@ export interface Storage {
     [runMemoryInstallation]?<T>(work: () => T | Promise<T>): {
         value: T | Promise<T>;
     } | undefined;
+    [tryMemoryLock]?(): boolean;
+    [unlockMemoryLock]?(): void;
     [readInstallationRows]?(scope: InstallationScope): InstallationRows | undefined | Promise<InstallationRows | undefined>;
     [memoryLedger]?(scope: InstallationScope): MemoryLedger | undefined;
     readonly version: number;

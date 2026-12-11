@@ -39,11 +39,11 @@ import { canReconnect, credential, current, laneOwed, ownsHttp, stableMs } from 
 /**
  * @import {SessionAction} from './kernel.js'
  */
-import { Frame as protocolFrame, initialState, openRefusal } from './kernel.js';
+import { admitCallDirect, Frame as protocolFrame, initialState, openRefusal } from './kernel.js';
 /**
  * @import {IntentPhase, Open} from './protocol/step.js'
  */
-import { callHeader, CallWriter, SendWindow } from './credit.js';
+import { callHeader, SendWindow } from './credit.js';
 import { LinkProbe } from './round-trip.js';
 import { subprotocol } from './protocol/frame.js';
 // Offered after `subprotocol`. A Place on another wire revision selects it, then sends Close 4405.
@@ -62,7 +62,7 @@ function base64url(bytes) {
     return btoa(binary).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '');
 }
 /**
- * @import {CallItem, Done, Frame, LocalItem, Refusal, Want} from './protocol/frame.js'
+ * @import {CallItem, Done, Frame, LocalItem, Refusal, Want, WindowWant} from './protocol/frame.js'
  */
 /**
  * @import {Outcome} from './outcome.js'
@@ -70,7 +70,7 @@ function base64url(bytes) {
 /**
  * @import {Binding, Completion, Lane, QueuedCall, Waiter} from './lanes.js'
  */
-import { callStarts, callDemand, deadlineRefused, expired, indexBindings, owner, pendingFor, loadLanes, mintStream, needsRemint, watchWaiter, readInstallation, recoverLanes, rejectLaneCall, settledRecord, collectAnswers, CallSelection, TypedCall } from './lanes.js';
+import { callStarts, callDemand, callDemandInto, deadlineRefused, expired, indexBindings, owner, pendingFor, loadLanes, mintStream, needsRemint, watchWaiter, readInstallation, recoverLanes, rejectLaneCall, settledRecord, collectAnswers, CallSelection, TypedCall } from './lanes.js';
 import { Session } from './session.js';
 /**
  * @import {HttpAttempt, HttpReply} from './delivery.js'
@@ -110,7 +110,10 @@ function refused(intent, error) {
  */
 export class Client extends Session {
     selection = new CallSelection();
-    callWriter = new CallWriter();
+    /**
+     * @type {WindowWant}
+     */
+    scratchWant = { calls: 0, byte_count: 0n, head_bytes: 0 };
     /**
      * @param {Options} options
      * @returns {Promise<Client>}
@@ -424,7 +427,7 @@ export class Client extends Session {
         });
         const probe = this.probe = new LinkProbe(this.clock, this.frameCodec, bytes => socket.send(bytes));
         let open = true;
-        socket.onmessage = event => { if (open && current(this.phase, { epoch }) && !probe.receive(event.data))
+        socket.onmessage = event => { if (open && this.phase.epoch === epoch && !probe.receive(event.data))
             receive(event); };
         socket.onclose = ({ code }) => {
             open = false;
@@ -669,7 +672,7 @@ export class Client extends Session {
      * @returns {PendingCall<Outcome<R>>}
      */
     queueCall(want, args, decode, options, http) {
-        const { signal, queue: key = '' } = options ?? {};
+        const signal = options?.signal, key = options?.queue ?? '';
         const intent = this.intentPrefix | ++this.nextIntent;
         const binding = http ? undefined : this.bindingFor(want);
         // A transact call is a stored intent: it is accepted with or without a transport.
@@ -698,27 +701,44 @@ export class Client extends Session {
              */
             (refused))(intent, new ClientError('InvalidDeadline'));
         const entry = binding ? this.wants[binding.slot] : want;
-        const wire = stored ? deadlineMs : deadlineMs ?? this.settings.deadlineMs;
-        const host = this.reduce({ tag: 'Host', value: { tag: 'Call', values: [intentBytes(intent), entry, args,
-                    wire === undefined ? { tag: 'None' } : { tag: 'Some', value: wire }, stored ? this.queues.tokenBytes(key) : emptyBytes] } }, intent);
-        if (host.refusal.tag === 'Some') {
-            const code = host.refusal.value.tag === 'Capacity' ? 'CallQueueFull' : host.refusal.value.tag;
-            return (/**
-             * @type {typeof refused<R>}
-             */
-            (refused))(intent, new ClientError(code));
-        }
-        const admitted = (/**
-         * @type {import("./kernel.js").PendingIntent}
+        const queueBytes = stored ? this.queues.tokenBytes(key) : emptyBytes;
+        /**
+         * @type {import('./protocol/step.js').PendingIntent}
          */
-        (host.state.pending.get(intent)));
+        let admitted;
+        if (this.plainReduce) {
+            const direct = admitCallDirect(this.kernel, intent, entry, !binding, args, queueBytes);
+            if (typeof direct === 'string')
+                return (/**
+                 * @type {typeof refused<R>}
+                 */
+                (refused))(intent, new ClientError(direct === 'Capacity' ? 'CallQueueFull' : direct));
+            admitted = direct;
+        }
+        else {
+            const wire = stored ? deadlineMs : deadlineMs ?? this.settings.deadlineMs;
+            const host = this.reduce({ tag: 'Host', value: { tag: 'Call', values: [intentBytes(intent), entry, args,
+                        wire === undefined ? { tag: 'None' } : { tag: 'Some', value: wire }, queueBytes] } }, intent);
+            if (host.refusal.tag === 'Some')
+                return (/**
+                 * @type {typeof refused<R>}
+                 */
+                (refused))(intent, new ClientError(host.refusal.value.tag === 'Capacity' ? 'CallQueueFull' : host.refusal.value.tag));
+            admitted = (/**
+             * @type {import("./kernel.js").PendingIntent}
+             */
+            (host.state.pending.get(intent)));
+        }
         const call = new TypedCall(intent, admitted, binding, http, decode);
         const answer = call.answer;
         this.inbox.seal();
         if (stored) {
-            const receipt = this.queues.submit(call, key, host.state.order, deadlineMs, signal);
+            ((/**
+             * @type {{stored?: Promise<void>}}
+             */
+            (answer))).stored = this.queues.submit(call, key, admitted.order, deadlineMs, signal);
             this.intentsChanged();
-            return Object.assign(answer, { stored: receipt });
+            return answer;
         }
         if (signal || deadlineMs !== undefined)
             watchWaiter(this.clock, this.queues.deadlines, call, signal, deadlineMs, reason => { void this.enqueue(() => this.drop(call, reason)).catch(() => { }); });
@@ -803,6 +823,10 @@ export class Client extends Session {
      * @param {boolean} reporting
      */
     (reporting) => this.ordered.cursors(64, !reporting));
+    fillWindowCursors = (/**
+     * @param {boolean} reporting
+     */
+    (reporting) => this.ordered.fillCursors(64, !reporting));
     /**
      * @param {bigint} wireEpoch
      * @param {number} head
@@ -836,22 +860,39 @@ export class Client extends Session {
         if (this.phase.tag !== 'Ready' || !this.window)
             return;
         const { epoch } = this.phase, window = this.window;
-        const finish = (/**
-         * @returns {void | Promise<void>}
-         */
-        () => {
-            if (this.calls.size === 0 && this.pendingLanes.candidates.size === 0 && !this.hasExpiredLane()) {
-                if (!current(this.phase, { epoch }))
-                    return;
-                const update = window.request(this.callDemand(), this.windowCursors);
-                if (update)
-                    this.writeFrame(update, epoch);
-                return;
-            }
+        if (this.queues.deadlines.due(this.clock.now()))
+            return this.queues.sweep().then(() => this.pumpAfterSweep(epoch, window));
+        return this.pumpAfterSweep(epoch, window);
+    }
+    /**
+     * @param {number} epoch
+     * @param {SendWindow} window
+     * @returns {void | Promise<void>}
+     */
+    pumpAfterSweep(epoch, window) {
+        const done = this.ordered.pump(window);
+        return done instanceof Promise ? done.then(() => this.pumpFinish(epoch, window)) : this.pumpFinish(epoch, window);
+    }
+    /**
+     * @param {number} epoch
+     * @param {SendWindow} window
+     * @returns {void | Promise<void>}
+     */
+    pumpFinish(epoch, window) {
+        if (this.calls.size !== 0 || this.pendingLanes.candidates.size !== 0 || this.hasExpiredLane())
             return this.pumpLegacy(epoch, window);
-        });
-        const ordered = () => { const done = this.ordered.pump(window); return done instanceof Promise ? done.then(finish) : finish(); };
-        return this.queues.deadlines.due(this.clock.now()) ? this.queues.sweep().then(ordered) : ordered();
+        if (this.phase.epoch !== epoch)
+            return;
+        if (this.plainReduce && this.frameCodec === protocolFrame) {
+            const want = this.ordered.demandInto(callDemandInto(this.scratchWant, this.pendingLanes, this.lanes, this.local, this.calls), window);
+            const cursors = window.planWindow(want, this.fillWindowCursors);
+            if (cursors >= 0)
+                this.writeRaw(this.callWriter.encodeWindow(window.epoch, want.calls, want.byte_count, want.head_bytes, window.nextSend, window.spentByteCount, this.ordered.cursorBuffer, cursors), epoch);
+            return;
+        }
+        const update = window.request(this.callDemand(), this.windowCursors);
+        if (update)
+            this.writeFrame(update, epoch);
     }
     /**
      * @returns {boolean}
@@ -1713,37 +1754,11 @@ export class Client extends Session {
      * @param {Frame} frame
      * @param {number} epoch
      * @param {bigint} [operation]
-     * @returns {void}
-     */
-    writeFrame(frame, epoch, operation) {
-        if (!this.socket || !current(this.phase, { epoch }))
-            return;
-        operation ??= this.request({ tag: 'Send', value: frame });
-        try {
-            const codec = this.frameCodec;
-            if (frame.tag === 'Call' && codec === protocolFrame) {
-                const bytes = this.callWriter.encode(...frame.values);
-                // WebSocket.send snapshots before returning. An injected socket may retain its argument.
-                this.socket.send(this.options.socket ? bytes.slice() : bytes);
-            }
-            else
-                this.socket.send(codec.encode(frame));
-            void this.complete(operation, { tag: 'Done' });
-        }
-        catch {
-            void this.complete(operation, { tag: 'Failed', value: 'transport send failed' });
-            void this.run({ tag: 'Transient', epoch });
-        }
-    }
-    /**
-     * @param {Frame} frame
-     * @param {number} epoch
-     * @param {bigint} [operation]
      * @returns {Promise<void>}
      */
     async send(frame, epoch, operation) {
         await this.installation(async () => {
-            if (current(this.phase, { epoch }))
+            if (this.phase.epoch === epoch)
                 this.writeFrame(frame, epoch, operation);
         });
     }

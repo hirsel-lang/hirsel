@@ -1,4 +1,4 @@
-import { memoryLedger, patchMemory, readInstallationRows, runMemoryInstallation, type Installation, type InstallationRows, type InstallationScope, type Lease, type MemoryLedger, type QueueEdits, type Storage, type StreamEdits } from './persistence.js';
+import { memoryLedger, patchMemory, readInstallationRows, runMemoryInstallation, tryMemoryLock, unlockMemoryLock, type Installation, type InstallationRows, type InstallationScope, type Lease, type MemoryLedger, type QueueEdits, type Storage, type StreamEdits } from './persistence.js';
 export declare class MemoryStorage implements Storage {
     readonly version = 8;
     private installation;
@@ -16,6 +16,8 @@ export declare class MemoryStorage implements Storage {
     private readonly ledgerApi;
     constructor();
     private unoverridden;
+    [tryMemoryLock](): boolean;
+    [unlockMemoryLock](): void;
     [runMemoryInstallation]<T>(work: () => T | Promise<T>): {
         value: T | Promise<T>;
     } | undefined;

@@ -30,7 +30,7 @@ import { type HttpReply } from './delivery.js';
 export type { HttpReply } from './delivery.js';
 export declare class Client extends Session implements EventTransport {
     private readonly selection;
-    private readonly callWriter;
+    private readonly scratchWant;
     static open(options: Options): Promise<Client>;
     private restore;
     /** Resolves once the stored installation, queues and retained failures are loaded. It never waits for a connection. */
@@ -70,8 +70,11 @@ export declare class Client extends Session implements EventTransport {
     protected expire(item: Item): Promise<void>;
     private callDemand;
     private readonly windowCursors;
+    private readonly fillWindowCursors;
     private refuseWindow;
     private pump;
+    private pumpAfterSweep;
+    private pumpFinish;
     private hasExpiredLane;
     private pumpLegacy;
     protected schedulePump(): void;
@@ -104,7 +107,6 @@ export declare class Client extends Session implements EventTransport {
     room<S, M, V, Slots extends object, Keys extends Record<keyof Slots, unknown>>(want: Want, args: Uint8Array, handlers: RoomHandlers<S, M>, decode: SubscriptionCodec<V, Slots, Keys>, live: RoomCodec<S, M>): LiveRoom<S, M, V, Slots, Keys>;
     protected roomFrame(frame: Frame): void;
     protected subscribeAll(): Promise<void>;
-    protected writeFrame(frame: Frame, epoch: number, operation?: bigint): void;
     protected send(frame: Frame, epoch: number, operation?: bigint): Promise<void>;
     close(): Promise<void>;
 }

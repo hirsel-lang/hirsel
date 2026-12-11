@@ -50,12 +50,15 @@ interface Host {
     returnedError?: (want: Want, bytes: Uint8Array) => boolean;
     locked<T>(fn: () => T | Promise<T>): T | Promise<T>;
     patch(streams: StreamEdits, queue: QueueEdits): true | Promise<boolean>;
-    admitMemory(records: readonly Stored[], slots: (MemorySlot | undefined)[]): true | undefined;
+    admitMemory(records: readonly Stored[], slots: (MemorySlot | undefined)[], count?: number): true | undefined;
+    admitMemoryLocked(records: readonly Stored[], slots: (MemorySlot | undefined)[], count: number): true | undefined;
+    noteSent?(intent: bigint, position: bigint): void;
     reduce(event: KernelEvent): Transition;
     record(delivery: {
         fate: Fate;
         call?: Waiter;
     }): void;
+    recordOrdered(call: Waiter, intent: bigint, outcome: Outcome<Uint8Array>, deliveryVersion: bigint): void;
     withdrawn(): void;
     enqueue(fn: () => void | Promise<void>): Promise<void>;
     enqueueVoid(fn: () => void | Promise<void>): void;
@@ -70,6 +73,10 @@ export declare class Queues {
     private readonly held;
     private readonly byKey;
     private readonly byIntent;
+    private readonly scratchActive;
+    private readonly scratchRecords;
+    private readonly scratchSlots;
+    private spareItems?;
     private submitting?;
     readonly deadlines: Deadlines;
     constructor(host: Host);
@@ -78,12 +85,15 @@ export declare class Queues {
     tokenBytes(key: string): Uint8Array;
     submit(call: QueuedCall, key: string, order: bigint, deadlineMs: number | undefined, signal: AbortSignal | undefined): Promise<void>;
     sealSubmissions(): void;
+    private finishStore;
+    private failStore;
+    private writeItems;
     private store;
     private lease;
     private watch;
     adopt(state: Installation, leased: ReadonlySet<string>): Promise<Adopted>;
     private pendingIntent;
-    dispatched(items: readonly Item[]): void;
+    dispatched(items: readonly Item[], count?: number): void;
     attach(lane: Lane): boolean;
     waitingCalls(calls?: Fifo<QueuedCall>): QueuedCall[];
     item(call: QueuedCall | Waiter | undefined): Item | undefined;
@@ -108,7 +118,7 @@ export declare class Queues {
         readonly outcome: RetainedOutcome;
         readonly deliveryVersion?: bigint;
     } | null | undefined;
-    present(items: readonly Item[]): void;
+    present(items: readonly Item[], count?: number): void;
     applySettlement(item: Item, edits: QueueEdits): void;
     applyMemorySettlement(item: Item, retained: Stored['retained']): void;
     private returnedError;

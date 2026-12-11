@@ -91,6 +91,10 @@ export declare function recoverLanes(state: Installation, leased: readonly Lease
 };
 export declare const unrecovered: (w: Want) => boolean;
 export declare const callSize: (call: QueuedCall, frameMax: number) => number;
+export declare function callDemandInto(out: WindowWant, pending: PendingLanes, lanes: ReadonlyMap<number, Lane>, local: ReadonlyMap<bigint, QueuedCall>, queue: {
+    readonly size: number;
+    [Symbol.iterator](): IterableIterator<QueuedCall>;
+}): WindowWant;
 export declare function callDemand(pending: PendingLanes, lanes: Iterable<Lane>, local: Iterable<QueuedCall>, queue: Iterable<QueuedCall>): WindowWant;
 export declare class CallSelection {
     readonly ready: Lane[];

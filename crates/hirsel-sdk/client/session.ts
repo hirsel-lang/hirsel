@@ -1,20 +1,21 @@
 import {OrderedDispatch} from './ordered.js';
 import {ClientError, connectionError, type BoundSettings, type Options, type State} from './client-api.js';
 import {defaultClock, type Clock, type Socket} from './browser.js';
-import {fresh, runMemoryInstallation, maxU64, randomGeneration, type Caller, type Installation, type InstallationRows,
+import {fresh, runMemoryInstallation, tryMemoryLock, unlockMemoryLock, maxU64, randomGeneration, type Caller, type Installation, type InstallationRows,
   type Lease, type MemoryLedger, type MemorySlot, type QueueEdits, type Stored, type StreamEdits, type StreamId, type StreamRecord} from './persistence.js';
 import {Subscriptions} from './subscriptions.js';
 import {Snapshots} from './snapshots.js';
 import {eventCallback} from './event.js';
 import {PublicationDriver} from './publication-driver.js';
 import {credential, type Event, type Phase} from './state.js';
-import {pendingIntents, step, type KernelEvent, type KernelState, type SessionAction, type Transition} from './kernel.js';
+import {pendingIntents, setSentPhase, step, type KernelEvent, type KernelState, type SessionAction, type Transition} from './kernel.js';
 import type {Completion as DriverCompletion, DriverRequest, PendingIntent, StepEffect} from './protocol/step.js';
 import type {Codec} from './protocol/codec.js';
 import {RecoveryDriver} from './recovery-driver.js';
 import {Fifo} from './fifo.js';
 import {Inbox} from './inbox.js';
 import {Frame as protocolFrame, type Done, type Frame, type Want, type WindowWant} from './protocol/frame.js';
+import {CallWriter, type OrderedFrameScratch} from './credit.js';
 import {LeasedStreams, PendingLanes, owedRecoveries, collectAnswers, inspectOutcomes,
   KeyedTime, type Binding, type Completion, type FindBinding, type Lane, type Leased, type QueuedCall} from './lanes.js';
 import {Queues, type Item} from './queues.js';
@@ -27,11 +28,6 @@ import type {Outcome} from './outcome.js';
 // The checked JavaScript build has no abstract members, so `Client` overrides these bodies.
 const completed = Promise.resolve();
 const silent = () => {};
-interface WorkTask {
-  readonly fn: () => void | Promise<void>;
-  readonly resolve?: () => void;
-  readonly reject?: (error: unknown) => void;
-}
 function absent(): never { throw new Error('Session member not provided'); }
 
 export abstract class Session {
@@ -60,7 +56,11 @@ export abstract class Session {
   protected local = new Map<bigint, QueuedCall>();
   protected nextLocal = 0n;
   protected readonly inbox = new Inbox();
-  private readonly workQueue: WorkTask[] = [];
+  protected readonly callWriter = new CallWriter();
+  protected readonly plainReduce: boolean;
+  private readonly workFns: Array<(() => void | Promise<void>) | undefined> = [];
+  private readonly workResolves: Array<(() => void) | undefined> = [];
+  private readonly workRejects: Array<((error: unknown) => void) | undefined> = [];
   private workHead = 0;
   private workRunning = false;
   private workScheduled = false;
@@ -105,6 +105,7 @@ export abstract class Session {
     this.discardedStorage = options.storage.discarded;
     this.frameCodec = options.frame ?? protocolFrame;
     const nativeCodec = this.frameCodec === protocolFrame;
+    this.plainReduce = this.reduce === Session.prototype.reduce;
     // The kernel copies the request at admission. MemoryStorage can preserve
     // that copy while the request bytes and want stay inside the client.
     this.recovery = new RecoveryDriver(options.storage, {installation: state.installation, generation: state.generation},
@@ -116,8 +117,11 @@ export abstract class Session {
     this.queues = new Queues({storage: options.storage, scope: {installation: state.installation, generation: state.generation},
       clock: this.clock, ageMs: settings.queueAgeMs, caller: () => this.caller, bindingFor, returnedError: options.returnedError,
       locked: fn => this.installationLock(fn), patch: (streams, queue) => this.patchStorage(streams, queue),
-      admitMemory: (records, slots) => this.admitMemory(records, slots),
+      admitMemory: (records, slots, count) => this.admitMemory(records, slots, count),
+      admitMemoryLocked: (records, slots, count) => this.admitMemoryLocked(records, slots, count),
+      noteSent: this.plainReduce ? (intent, position) => setSentPhase(this.kernel, intent, position) : undefined,
       reduce: event => this.reduce(event), record: delivery => this.publications.record(delivery),
+      recordOrdered: (call, intent, outcome, version) => this.publications.recordOrdered(call, intent, outcome, version),
       withdrawn: () => this.intentsChanged(),
       enqueue: fn => this.enqueue(fn), enqueueVoid: fn => this.enqueueVoid(fn),
       pump: () => this.schedulePump(), expired: item => this.expire(item),
@@ -136,10 +140,14 @@ export abstract class Session {
       clock: () => this.clock.now(), deadline: () => this.settings.deadlineMs,
       current: () => this.phase.tag === 'Ready' && this.socket !== undefined,
       transact: fn => this.installation(fn), rows: fn => this.installationRows(fn),
-      ledger: fn => this.installationLedger(fn), shareRequest: () => this.recovery.shareRequest,
+      acquireLedger: () => this.acquireMemoryLedger(), releaseLedger: () => this.releaseMemoryLedger(),
+      shareRequest: () => this.recovery.shareRequest,
       save: state => this.writeStorage(state),
       patch: (records, intents) => this.patchStorage(records, intents),
-      send: frame => this.writeFrame(frame, this.phase.epoch), pump: () => this.schedulePump(),
+      send: frame => this.writeFrame(frame, this.phase.epoch),
+      sendOrdered: this.plainReduce && nativeCodec
+        ? (scratch, count, cursorCount) => this.sendOrdered(scratch, count, cursorCount) : undefined,
+      pump: () => this.schedulePump(),
       retry: (ms, fn) => this.clock.set(fn, ms), fail: () => this.incompatible(1008),
     }, nativeCodec);
     this.httpAuthority = new HttpAuthority(() => this.state, () => credential(this.phase), options.credential !== undefined,
@@ -150,10 +158,12 @@ export abstract class Session {
     this.kernel = opened;
     this.subscriptions = this.makeSubscriptions();
     this.publications = new PublicationDriver(this.subscriptions, {
+      plainReduce: this.plainReduce,
       phase: () => this.phase, state: () => this.kernel,
       owed: () => owedRecoveries(this.lanes.values(), this.kernel.scope),
       run: event => this.run(event),
       reduce: input => this.reduce(input),
+      publishVersion: (epoch, version) => this.publishVersion(epoch, version),
       inspectOutcomes: (done, local) => inspectOutcomes(this.streams, this.local, done, local),
       collectAnswers: (rows, version, seen, out) => collectAnswers(this.streams, rows, version, seen, out, true),
       complete: done => this.completeCalls(done),
@@ -192,7 +202,9 @@ export abstract class Session {
     this.inbox.seal();
     this.queues.sealSubmissions();
     const next = new Promise<void>((resolve, reject) => {
-      this.workQueue.push({fn, resolve, reject});
+      this.workFns.push(fn);
+      this.workResolves.push(resolve);
+      this.workRejects.push(reject);
     });
     void next.catch(silent);
     this.scheduleWork();
@@ -201,7 +213,9 @@ export abstract class Session {
   protected enqueueVoid(fn: () => void | Promise<void>): void {
     this.inbox.seal();
     this.queues.sealSubmissions();
-    this.workQueue.push({fn});
+    this.workFns.push(fn);
+    this.workResolves.push(undefined);
+    this.workRejects.push(undefined);
     this.scheduleWork();
   }
   private scheduleWork(): void {
@@ -212,10 +226,10 @@ export abstract class Session {
   }
   private readonly resumeWork = (): void => {
     this.workRunning = false;
-    if (this.workHead < this.workQueue.length) this.drainWork();
+    if (this.workHead < this.workFns.length) this.drainWork();
   };
-  private failTask(task: WorkTask, error: unknown): boolean {
-    task.reject?.(error);
+  private failTask(reject: ((error: unknown) => void) | undefined, error: unknown): boolean {
+    reject?.(error);
     if (error instanceof ClientError) return false;
     const stopped = this.unavailable(error);
     if (stopped instanceof Promise) {
@@ -228,27 +242,29 @@ export abstract class Session {
     this.workScheduled = false;
     if (this.workRunning) return;
     this.workRunning = true;
-    while (this.workHead < this.workQueue.length) {
-      const task = this.workQueue[this.workHead];
-      this.workQueue[this.workHead++] = undefined as unknown as WorkTask;
-      if (this.workHead === this.workQueue.length) this.workQueue.length = this.workHead = 0;
+    const fns = this.workFns, resolves = this.workResolves, rejects = this.workRejects;
+    while (this.workHead < fns.length) {
+      const i = this.workHead++;
+      const fn = fns[i]!, resolve = resolves[i], reject = rejects[i];
+      fns[i] = resolves[i] = rejects[i] = undefined;
+      if (this.workHead === fns.length) fns.length = resolves.length = rejects.length = this.workHead = 0;
       let result: void | Promise<void>;
       try {
-        result = task.fn();
+        result = fn();
       } catch (error) {
-        if (this.failTask(task, error)) return;
+        if (this.failTask(reject, error)) return;
         continue;
       }
       if (result instanceof Promise) {
         result.then(() => {
-          task.resolve?.();
+          resolve?.();
           this.resumeWork();
         }, error => {
-          if (!this.failTask(task, error)) this.resumeWork();
+          if (!this.failTask(reject, error)) this.resumeWork();
         });
         return;
       }
-      task.resolve?.();
+      resolve?.();
     }
     this.workRunning = false;
   };
@@ -308,21 +324,57 @@ export abstract class Session {
       return rows ? fn(rows) : this.installationFenced();
     });
   }
-  private installationLedger<T>(fn: (ledger: MemoryLedger) => T | Promise<T>): {value: T | undefined | Promise<T | undefined>} | undefined {
-    let used = false;
-    const owned = this.options.storage[runMemoryInstallation]?.<T | undefined>(() => {
-      const ledger = this.recovery.currentLedger(this.lanes, this.caller);
-      if (ledger === undefined) return undefined;
-      used = true;
-      return ledger ? fn(ledger) : this.installationFenced();
-    });
-    return used ? owned : undefined;
+  private acquireMemoryLedger(): MemoryLedger | Promise<undefined> | undefined {
+    const storage = this.options.storage;
+    if (!storage[tryMemoryLock]?.()) return undefined;
+    const ledger = this.recovery.currentLedger(this.lanes, this.caller);
+    if (ledger === undefined) {
+      storage[unlockMemoryLock]!();
+      return undefined;
+    }
+    if (ledger === false) {
+      return this.installationFenced().finally(() => storage[unlockMemoryLock]!());
+    }
+    return ledger;
   }
-  protected admitMemory(records: readonly Stored[], slots: (MemorySlot | undefined)[]): true | undefined {
+  private releaseMemoryLedger(): void {
+    this.options.storage[unlockMemoryLock]!();
+  }
+  protected admitMemory(records: readonly Stored[], slots: (MemorySlot | undefined)[], count?: number): true | undefined {
     const ledger = this.recovery.ledger();
     if (!ledger) return;
-    ledger.admit(records, slots, this.recovery.shareRequest);
+    ledger.admit(records, slots, this.recovery.shareRequest, count);
     return true;
+  }
+  protected admitMemoryLocked(records: readonly Stored[], slots: (MemorySlot | undefined)[], count: number): true | undefined {
+    const storage = this.options.storage;
+    if (!storage[tryMemoryLock]?.()) return undefined;
+    try {
+      const ledger = this.recovery.ledger();
+      if (!ledger) return undefined;
+      ledger.admit(records, slots, this.recovery.shareRequest, count);
+      return true;
+    } finally {
+      storage[unlockMemoryLock]!();
+    }
+  }
+  private publishVersion(epoch: number, version: bigint): void {
+    if (!this.plainReduce) {
+      this.reduce({tag: 'Phase', event: {tag: 'PublishedVersion', epoch, version}});
+      return;
+    }
+    const phase = this.kernel.phase;
+    if (phase.epoch !== epoch || phase.tag !== 'Ready') return;
+    phase.version = version;
+    const domain = this.kernel.positionDomain;
+    if (domain) {
+      const bookmark = this.kernel.bookmark;
+      if (bookmark && bookmark.store === domain.store && bookmark.branch === domain.branch) {
+        bookmark.version = version;
+      } else {
+        this.kernel.bookmark = {store: domain.store, branch: domain.branch, version};
+      }
+    }
   }
   private async installationFenced(): Promise<undefined> {
     await this.run({tag: 'Stop', state: 'Fenced', outcome: 'LocallyUnknown'});
@@ -372,7 +424,35 @@ export abstract class Session {
   }
   protected request(request: DriverRequest): bigint { return this.effect(request).operation; }
 
-  protected writeFrame(_frame: Frame, _epoch: number, _operation?: bigint): void { absent(); }
+  protected writeRaw(bytes: Uint8Array, epoch: number): void {
+    if (!this.socket || this.phase.epoch !== epoch) return;
+    if (this.kernel.operation === maxU64) throw new RangeError('Driver operation IDs exhausted');
+    this.kernel.operation++;
+    // WebSocket.send snapshots before returning. An injected socket may retain its argument.
+    try { this.socket.send(this.options.socket ? bytes.slice() : bytes); }
+    catch { void this.run({tag: 'Transient', epoch}); }
+  }
+  protected sendOrdered(scratch: OrderedFrameScratch, count: number, cursorCount: number): void {
+    this.writeRaw(this.callWriter.encodeOrdered(scratch, count, cursorCount), this.phase.epoch);
+  }
+  protected writeFrame(frame: Frame, epoch: number, operation?: bigint): void {
+    if (!this.socket || this.phase.epoch !== epoch) return;
+    operation ??= this.request({tag: 'Send', value: frame});
+    try {
+      const codec = this.frameCodec;
+      if (codec === protocolFrame && (frame.tag === 'Call' || frame.tag === 'Window')) {
+        const bytes = frame.tag === 'Call' ? this.callWriter.encode(...frame.values)
+          : this.callWriter.encodeWindow(frame.values[0], frame.values[1].calls, frame.values[1].byte_count,
+            frame.values[1].head_bytes, frame.values[2], frame.values[3], frame.values[4]);
+        // WebSocket.send snapshots before returning. An injected socket may retain its argument.
+        this.socket.send(this.options.socket ? bytes.slice() : bytes);
+      } else this.socket.send(codec.encode(frame));
+      void this.complete(operation, {tag: 'Done'});
+    } catch {
+      void this.complete(operation, {tag: 'Failed', value: 'transport send failed'});
+      void this.run({tag: 'Transient', epoch});
+    }
+  }
   protected async writeStorage(state: Installation): Promise<void> {
     await this.recovery.commit({state, lease: this.kernel.lease ?? 0n,
       streams: this.recovery.streams(this.lanes.values(), state.streams, this.caller),

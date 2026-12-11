@@ -1,8 +1,9 @@
 import {copyWant} from './bindings.js';
 import {admitImage, intact, matchesRecords, matchesScope, maxU64, memoryLedger, patchMemory, queueKey, readInstallationRows,
-  RECOVERY_VERSION, runMemoryInstallation, sameCaller, type Caller, type ImageIndex, type Installation, type InstallationRows,
-  type InstallationScope, type Lease, type MemoryIssueEntry, type MemoryLedger, type MemorySettleEntry, type MemorySlot,
-  type QueueEdits, type RetainedOutcome, type Storage, type Stored, type StreamEdits, type StreamRecord} from './persistence.js';
+  RECOVERY_VERSION, runMemoryInstallation, sameCaller, tryMemoryLock, unlockMemoryLock, type Caller, type ImageIndex,
+  type Installation, type InstallationRows, type InstallationScope, type Lease, type MemoryIssueEntry, type MemoryLedger,
+  type MemorySettleEntry, type MemorySlot, type QueueEdits, type RetainedOutcome, type Storage, type Stored,
+  type StreamEdits, type StreamRecord} from './persistence.js';
 
 const released = Promise.resolve();
 interface LockCell { queue?: Array<() => void> }
@@ -196,15 +197,26 @@ export class MemoryStorage implements Storage {
         if (cached && cached.live && cached.epoch === this.ledgerEpoch) return cached;
         return this.findSlot(queue, order);
       },
-      admit: (records, slots, shareRequest) => this.admitSlots(records, slots, shareRequest),
-      commitIssue: entries => this.applyIssue(entries),
-      commitSettle: (entries, settled, shareRequest, retiring) => this.applySettle(entries, settled, shareRequest, retiring),
-      commitReceipt: slots => this.applyReceipt(slots),
+      admit: (records, slots, shareRequest, count = records.length) => this.admitSlots(records, slots, shareRequest, count),
+      commitIssue: (entries, count = entries.length) => this.applyIssue(entries, count),
+      commitSettle: (entries, settledStreams, settledPositions, shareRequest, retiring, entryCount = entries.length, settledCount = settledStreams.length) =>
+        this.applySettle(entries, settledStreams, settledPositions, shareRequest, retiring, entryCount, settledCount),
+      commitReceipt: (slots, count = slots.length) => this.applyReceipt(slots, count),
     };
   }
 
   private unoverridden(): boolean {
     return this.lock === memoryLock && this.read === memoryRead && this.write === memoryWrite && this.patch === memoryPatch;
+  }
+
+  [tryMemoryLock](): boolean {
+    if (this.lock !== memoryLock || this.locks.has('install')) return false;
+    this.locks.set('install', this.fastCell);
+    return true;
+  }
+
+  [unlockMemoryLock](): void {
+    unlock(this.locks, 'install', this.fastCell);
   }
 
   [runMemoryInstallation]<T>(work: () => T | Promise<T>): {value: T | Promise<T>} | undefined {
@@ -418,11 +430,11 @@ export class MemoryStorage implements Storage {
       want: ownBuffers ? row.want : copyWant(row.want),
       args: ownBuffers ? row.args : new Uint8Array(row.args),
       at: row.at,
-      ...(row.deadlineMs !== undefined && {deadlineMs: row.deadlineMs}),
-      ...(row.position !== undefined && {position: row.position}),
-      ...(row.sent !== undefined && {sent: row.sent}),
-      ...(row.delivery !== undefined && {delivery: row.delivery}),
-      ...(row.retained !== undefined && {retained: row.retained}),
+      deadlineMs: row.deadlineMs,
+      position: row.position,
+      sent: row.sent,
+      delivery: row.delivery,
+      retained: row.retained,
       ledger, index: -1, epoch: this.ledgerEpoch, live: true,
     };
     ledger.insert(slot);
@@ -454,15 +466,15 @@ export class MemoryStorage implements Storage {
     } else this.extraQueue?.delete(key);
   }
 
-  private admitSlots(records: readonly Stored[], slots: (MemorySlot | undefined)[], shareRequest: boolean): void {
-    for (let i = 0; i < records.length; i++) {
+  private admitSlots(records: readonly Stored[], slots: (MemorySlot | undefined)[], shareRequest: boolean, count: number): void {
+    for (let i = 0; i < count; i++) {
       slots[i] = this.putSlot(records[i], shareRequest);
     }
   }
 
-  private applyIssue(entries: readonly MemoryIssueEntry[]): void {
+  private applyIssue(entries: readonly MemoryIssueEntry[], count: number): void {
     const streams = this.installation!.streams;
-    for (let i = 0; i < entries.length; i++) {
+    for (let i = 0; i < count; i++) {
       const {stream, slot, position, once, allocate} = entries[i];
       const owned = streams[stream]!;
       owned.sent = true;
@@ -474,14 +486,14 @@ export class MemoryStorage implements Storage {
     }
   }
 
-  private applySettle(entries: readonly MemorySettleEntry[], settled: ReadonlyArray<readonly [string, bigint]>,
-    shareRequest: boolean, retiring?: string): void {
+  private applySettle(entries: readonly MemorySettleEntry[], settledStreams: readonly string[], settledPositions: readonly bigint[],
+    shareRequest: boolean, retiring: string | undefined, entryCount: number, settledCount: number): void {
     const streams = this.installation!.streams;
     if (retiring !== undefined) streams[retiring]!.retired = true;
-    for (let i = 0; i < settled.length; i++) {
-      streams[settled[i][0]]!.ordered!.settled = settled[i][1];
+    for (let i = 0; i < settledCount; i++) {
+      streams[settledStreams[i]]!.ordered!.settled = settledPositions[i];
     }
-    for (let i = 0; i < entries.length; i++) {
+    for (let i = 0; i < entryCount; i++) {
       const {slot, delivery, retained} = entries[i];
       if (retained) {
         const copiedDelivery = copyOutcome(delivery.outcome);
@@ -497,8 +509,8 @@ export class MemoryStorage implements Storage {
     }
   }
 
-  private applyReceipt(slots: readonly MemorySlot[]): void {
-    for (let i = 0; i < slots.length; i++) {
+  private applyReceipt(slots: readonly MemorySlot[], count: number): void {
+    for (let i = 0; i < count; i++) {
       const slot = slots[i] as OwnedSlot;
       if (slot.delivery) this.dropDelivery();
       if (slot.retained) slot.delivery = undefined;

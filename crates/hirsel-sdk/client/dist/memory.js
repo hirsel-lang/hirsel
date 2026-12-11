@@ -2,7 +2,7 @@ import { copyWant } from './bindings.js';
 /**
  * @import {Caller, ImageIndex, Installation, InstallationRows, InstallationScope, Lease, MemoryIssueEntry, MemoryLedger, MemorySettleEntry, MemorySlot, QueueEdits, RetainedOutcome, Storage, Stored, StreamEdits, StreamRecord} from './persistence.js'
  */
-import { admitImage, intact, matchesRecords, matchesScope, maxU64, memoryLedger, patchMemory, queueKey, readInstallationRows, RECOVERY_VERSION, runMemoryInstallation, sameCaller } from './persistence.js';
+import { admitImage, intact, matchesRecords, matchesScope, maxU64, memoryLedger, patchMemory, queueKey, readInstallationRows, RECOVERY_VERSION, runMemoryInstallation, sameCaller, tryMemoryLock, unlockMemoryLock } from './persistence.js';
 const released = Promise.resolve();
 /**
  * @typedef {{ queue?: Array<() => void> }} LockCell
@@ -332,10 +332,10 @@ export class MemoryStorage {
                     return cached;
                 return this.findSlot(queue, order);
             },
-            admit: (records, slots, shareRequest) => this.admitSlots(records, slots, shareRequest),
-            commitIssue: entries => this.applyIssue(entries),
-            commitSettle: (entries, settled, shareRequest, retiring) => this.applySettle(entries, settled, shareRequest, retiring),
-            commitReceipt: slots => this.applyReceipt(slots),
+            admit: (records, slots, shareRequest, count = records.length) => this.admitSlots(records, slots, shareRequest, count),
+            commitIssue: (entries, count = entries.length) => this.applyIssue(entries, count),
+            commitSettle: (entries, settledStreams, settledPositions, shareRequest, retiring, entryCount = entries.length, settledCount = settledStreams.length) => this.applySettle(entries, settledStreams, settledPositions, shareRequest, retiring, entryCount, settledCount),
+            commitReceipt: (slots, count = slots.length) => this.applyReceipt(slots, count),
         };
     }
     /**
@@ -343,6 +343,21 @@ export class MemoryStorage {
      */
     unoverridden() {
         return this.lock === memoryLock && this.read === memoryRead && this.write === memoryWrite && this.patch === memoryPatch;
+    }
+    /**
+     * @returns {boolean}
+     */
+    [tryMemoryLock]() {
+        if (this.lock !== memoryLock || this.locks.has('install'))
+            return false;
+        this.locks.set('install', this.fastCell);
+        return true;
+    }
+    /**
+     * @returns {void}
+     */
+    [unlockMemoryLock]() {
+        unlock(this.locks, 'install', this.fastCell);
     }
     /**
      * @template T
@@ -675,11 +690,11 @@ export class MemoryStorage {
             want: ownBuffers ? row.want : copyWant(row.want),
             args: ownBuffers ? row.args : new Uint8Array(row.args),
             at: row.at,
-            ...(row.deadlineMs !== undefined && { deadlineMs: row.deadlineMs }),
-            ...(row.position !== undefined && { position: row.position }),
-            ...(row.sent !== undefined && { sent: row.sent }),
-            ...(row.delivery !== undefined && { delivery: row.delivery }),
-            ...(row.retained !== undefined && { retained: row.retained }),
+            deadlineMs: row.deadlineMs,
+            position: row.position,
+            sent: row.sent,
+            delivery: row.delivery,
+            retained: row.retained,
             ledger, index: -1, epoch: this.ledgerEpoch, live: true,
         };
         ledger.insert(slot);
@@ -731,23 +746,25 @@ export class MemoryStorage {
      * @param {readonly Stored[]} records
      * @param {(MemorySlot | undefined)[]} slots
      * @param {boolean} shareRequest
+     * @param {number} count
      * @returns {void}
      */
-    admitSlots(records, slots, shareRequest) {
-        for (let i = 0; i < records.length; i++) {
+    admitSlots(records, slots, shareRequest, count) {
+        for (let i = 0; i < count; i++) {
             slots[i] = this.putSlot(records[i], shareRequest);
         }
     }
     /**
      * @param {readonly MemoryIssueEntry[]} entries
+     * @param {number} count
      * @returns {void}
      */
-    applyIssue(entries) {
+    applyIssue(entries, count) {
         const streams = (/**
          * @type {Installation}
          */
         (this.installation)).streams;
-        for (let i = 0; i < entries.length; i++) {
+        for (let i = 0; i < count; i++) {
             const { stream, slot, position, once, allocate } = entries[i];
             const owned = (/**
              * @type {StreamRecord}
@@ -768,12 +785,15 @@ export class MemoryStorage {
     }
     /**
      * @param {readonly MemorySettleEntry[]} entries
-     * @param {ReadonlyArray<readonly [string, bigint]>} settled
+     * @param {readonly string[]} settledStreams
+     * @param {readonly bigint[]} settledPositions
      * @param {boolean} shareRequest
-     * @param {string} [retiring]
+     * @param {string | undefined} retiring
+     * @param {number} entryCount
+     * @param {number} settledCount
      * @returns {void}
      */
-    applySettle(entries, settled, shareRequest, retiring) {
+    applySettle(entries, settledStreams, settledPositions, shareRequest, retiring, entryCount, settledCount) {
         const streams = (/**
          * @type {Installation}
          */
@@ -783,16 +803,16 @@ export class MemoryStorage {
              * @type {StreamRecord}
              */
             (streams[retiring])).retired = true;
-        for (let i = 0; i < settled.length; i++) {
+        for (let i = 0; i < settledCount; i++) {
             (/**
              * @type {import("./persistence.js").QueueHeader}
              */
             ((/**
              * @type {StreamRecord}
              */
-            (streams[settled[i][0]])).ordered)).settled = settled[i][1];
+            (streams[settledStreams[i]])).ordered)).settled = settledPositions[i];
         }
-        for (let i = 0; i < entries.length; i++) {
+        for (let i = 0; i < entryCount; i++) {
             const { slot, delivery, retained } = entries[i];
             if (retained) {
                 const copiedDelivery = copyOutcome(delivery.outcome);
@@ -810,10 +830,11 @@ export class MemoryStorage {
     }
     /**
      * @param {readonly MemorySlot[]} slots
+     * @param {number} count
      * @returns {void}
      */
-    applyReceipt(slots) {
-        for (let i = 0; i < slots.length; i++) {
+    applyReceipt(slots, count) {
+        for (let i = 0; i < count; i++) {
             const slot = (/**
              * @type {OwnedSlot}
              */

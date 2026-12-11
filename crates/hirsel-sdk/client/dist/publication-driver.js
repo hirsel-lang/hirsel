@@ -11,7 +11,7 @@ import { eventCallback } from './event.js';
 /**
  * @import {KernelEvent, KernelState, Transition} from './kernel.js'
  */
-import { frameFits } from './kernel.js';
+import { frameFits, publishBatchDirect, releaseBatchDirect } from './kernel.js';
 /**
  * @import {Completion, Lane, Waiter} from './lanes.js'
  */
@@ -57,7 +57,8 @@ export function intentBytes(intent) {
  * @returns {CodecFate}
  */
 function codecFate({ intent, deliveryVersion, outcome, localRefusal }, state) {
-    return { intent: state.pending.get(intent)?.intent ?? intentBytes(intent), outcome: outcome.tag === 'LocallyUnknown' ? { tag: 'LocallyUnknown' }
+    const stored = state.pending.get(intent)?.intent;
+    return { intent: stored && stored.byteLength === 16 ? stored : intentBytes(intent), outcome: outcome.tag === 'LocallyUnknown' ? { tag: 'LocallyUnknown' }
             : deliveryVersion !== undefined ? { tag: 'Runner', values: [outcome, deliveryVersion] }
                 : { tag: 'LocalRefusal', value: localRefusal ?? outcome.tag } };
 }
@@ -65,7 +66,7 @@ function codecFate({ intent, deliveryVersion, outcome, localRefusal }, state) {
  * @typedef {{ readonly fate: Fate; readonly call?: Waiter }} Delivery
  */
 /**
- * @typedef {{ phase(): Phase; state(): KernelState; owed(): RecoveryIdentity[]; run(event: Event): Promise<void>; reduce(event: KernelEvent): Transition; inspectOutcomes(done: readonly Done[], local: readonly LocalDone[]): ReadonlyMap<bigint, number> | undefined; collectAnswers(rows: readonly Done[], version: bigint, seen: Set<Lane>, out: Completion[]): void; complete(done: readonly Completion[]): Promise<void>; outcomes(rows: readonly Done[], version: bigint): Promise<void>; adjacent(frames: readonly BatchFrame[], publish: (frame: BatchFrame) => boolean | Promise<boolean>): boolean | undefined | Promise<boolean | undefined>; handoff(publish: () => boolean): boolean | Promise<boolean>; ordered(rows: readonly QueueReply[], version: bigint): Promise<boolean>; finishLocal(id: bigint, outcome: Outcome<Uint8Array>, version?: bigint): Promise<void>; incompatible(code: number, epoch: number): Promise<void>; resubscribe(): Promise<void>; applyCredit(grant: CallCredit): void; pump(): void; published(subs: readonly Sub[]): void }} Session
+ * @typedef {{ readonly plainReduce: boolean; phase(): Phase; state(): KernelState; owed(): RecoveryIdentity[]; run(event: Event): Promise<void>; reduce(event: KernelEvent): Transition; publishVersion(epoch: number, version: bigint): void; inspectOutcomes(done: readonly Done[], local: readonly LocalDone[]): ReadonlyMap<bigint, number> | undefined; collectAnswers(rows: readonly Done[], version: bigint, seen: Set<Lane>, out: Completion[]): void; complete(done: readonly Completion[]): Promise<void>; outcomes(rows: readonly Done[], version: bigint): Promise<void>; adjacent(frames: readonly BatchFrame[], publish: (frame: BatchFrame) => boolean | Promise<boolean>): boolean | undefined | Promise<boolean | undefined>; handoff(publish: () => boolean): boolean | Promise<boolean>; ordered(rows: readonly QueueReply[], version: bigint): Promise<boolean>; finishLocal(id: bigint, outcome: Outcome<Uint8Array>, version?: bigint): Promise<void>; incompatible(code: number, epoch: number): Promise<void>; resubscribe(): Promise<void>; applyCredit(grant: CallCredit): void; pump(): void; published(subs: readonly Sub[]): void }} Session
  */
 export class PublicationDriver {
     subscriptions;
@@ -79,6 +80,15 @@ export class PublicationDriver {
      */
     deliveries;
     /**
+     * @type {Delivery[]}
+     */
+    scratchDeliveries = [];
+    /**
+     * @type {Array<{fate: {intent: bigint; outcome: Outcome<Uint8Array>; deliveryVersion: bigint}; call: Waiter}>}
+     */
+    deliveryPool = [];
+    deliveryPoolUsed = 0;
+    /**
      * @type {Completion[]}
      */
     completions = [];
@@ -90,6 +100,15 @@ export class PublicationDriver {
      * @type {Set<Lane>}
      */
     (new Set()));
+    adjacentEpoch = 0;
+    /**
+     * @type {(bigint) | undefined}
+     */
+    pendingVersion;
+    /**
+     * @type {(BatchFrame) | undefined}
+     */
+    pendingFrame;
     /**
      * @type {(bigint) | undefined}
      */
@@ -235,72 +254,137 @@ export class PublicationDriver {
         await this.session.incompatible(1009, epoch);
     }
     /**
+     * @returns {void}
+     */
+    clearScratchDeliveries() {
+        this.scratchDeliveries.length = 0;
+        for (let i = 0; i < this.deliveryPoolUsed; i++) {
+            const slot = this.deliveryPool[i];
+            slot.call = (/**
+             * @type {Waiter}
+             */
+            ((/**
+             * @type {unknown}
+             */
+            (undefined))));
+            slot.fate.outcome = (/**
+             * @type {Outcome<Uint8Array>}
+             */
+            ((/**
+             * @type {unknown}
+             */
+            (undefined))));
+        }
+        this.deliveryPoolUsed = 0;
+    }
+    commitAdjacentBatch = (/**
+     * @returns {boolean}
+     */
+    () => {
+        return this.publishBatch(this.pendingVersion, emptyContent, emptyEvents, this.scratchDeliveries, this.pendingFrame);
+    });
+    publishAdjacentUnit = (/**
+     * @param {BatchFrame} frame
+     * @returns {boolean | Promise<boolean>}
+     */
+    (frame) => {
+        const epoch = this.adjacentEpoch;
+        const version = frame.values[0];
+        if (this.session.phase().epoch !== epoch) {
+            this.clearScratchDeliveries();
+            return false;
+        }
+        const credit = frame.values[7];
+        if (credit.tag === 'Some')
+            this.session.applyCredit(credit.value);
+        this.session.publishVersion(epoch, version);
+        this.version = version;
+        this.pendingVersion = version;
+        this.pendingFrame = frame;
+        const done = this.session.handoff(this.commitAdjacentBatch);
+        if (done instanceof Promise) {
+            return done.finally(() => {
+                this.clearScratchDeliveries();
+                this.pendingFrame = undefined;
+            });
+        }
+        this.clearScratchDeliveries();
+        this.pendingFrame = undefined;
+        return done;
+    });
+    /**
+     * @param {readonly BatchFrame[]} frames
+     * @param {number} count
+     * @param {bigint} prior
+     * @param {number} epoch
+     * @param {boolean | undefined} ok
+     * @returns {void | Promise<void>}
+     */
+    finishAdjacent(frames, count, prior, epoch, ok) {
+        this.deliveries = undefined;
+        this.clearScratchDeliveries();
+        this.pendingFrame = undefined;
+        if (ok === undefined)
+            return this.receiveAdjacentFallback(frames, count, prior, epoch);
+        if (!ok)
+            return this.session.incompatible(1008, epoch);
+        if (count < frames.length) {
+            if (frames[count].values[0] < prior)
+                return this.session.incompatible(1008, epoch);
+            return this.capacity(frames[count], epoch);
+        }
+        this.subscriptions.flushRooms();
+        this.session.pump();
+    }
+    /**
      * @param {readonly BatchFrame[]} frames
      * @param {number} epoch
      * @returns {void | Promise<void>}
      */
     receiveAdjacent(frames, epoch) {
-        if (!current(this.session.phase(), { epoch }) || frames.length === 0)
-            return;
         const phase = this.session.phase();
+        if (phase.epoch !== epoch || frames.length === 0)
+            return;
         if (phase.tag !== 'Ready')
             return this.receiveAdjacentNotReady(frames, epoch);
         if (frames[0].values[6].length) {
             let count = 0, prior = phase.version;
-            for (const frame of frames) {
-                if (frame.values[0] < prior || !frameFits(this.session.state(), frame))
+            const state = this.session.state();
+            for (let i = 0; i < frames.length; i++) {
+                const frame = frames[i];
+                if (frame.values[0] < prior || !frameFits(state, frame))
                     break;
                 prior = frame.values[0];
                 count++;
             }
-            const finish = (/**
-             * @param {boolean | undefined} ok
-             * @returns {void | Promise<void>}
-             */
-            (ok) => {
-                this.deliveries = undefined;
-                if (ok === undefined)
-                    return this.receiveAdjacentFallback(frames, count, prior, epoch);
-                if (!ok)
-                    return this.session.incompatible(1008, epoch);
-                if (count < frames.length) {
-                    if (frames[count].values[0] < prior)
-                        return this.session.incompatible(1008, epoch);
-                    return this.capacity(frames[count], epoch);
-                }
-                this.subscriptions.flushRooms();
-                this.session.pump();
-            });
             if (count) {
-                this.deliveries = [];
+                this.adjacentEpoch = epoch;
+                this.clearScratchDeliveries();
+                this.deliveries = this.scratchDeliveries;
                 /**
                  * @type {boolean | undefined | Promise<boolean | undefined>}
                  */
                 let ok;
                 try {
-                    ok = this.session.adjacent(count === frames.length ? frames : frames.slice(0, count), frame => {
-                        const own = this.takeDeliveries();
-                        this.deliveries = [];
-                        const version = frame.values[0];
-                        if (!current(this.session.phase(), { epoch }))
-                            return false;
-                        const credit = frame.values[7];
-                        if (credit.tag === 'Some')
-                            this.session.applyCredit(credit.value);
-                        this.session.reduce({ tag: 'Phase', event: { tag: 'PublishedVersion', epoch, version } });
-                        this.version = version;
-                        return this.session.handoff(() => this.publishBatch(version, [], [], own, frame));
-                    });
+                    ok = this.session.adjacent(count === frames.length ? frames : frames.slice(0, count), this.publishAdjacentUnit);
                 }
                 catch (error) {
                     this.deliveries = undefined;
+                    this.clearScratchDeliveries();
+                    this.pendingFrame = undefined;
                     throw error;
                 }
-                if (ok instanceof Promise)
-                    return ok.then(finish, error => { this.deliveries = undefined; throw error; });
-                return finish(ok);
+                if (ok instanceof Promise) {
+                    return ok.then(res => this.finishAdjacent(frames, count, prior, epoch, res), error => {
+                        this.deliveries = undefined;
+                        this.clearScratchDeliveries();
+                        this.pendingFrame = undefined;
+                        throw error;
+                    });
+                }
+                return this.finishAdjacent(frames, count, prior, epoch, ok);
             }
-            return finish(true);
+            return this.finishAdjacent(frames, count, prior, epoch, true);
         }
         return this.receiveAdjacentLegacy(frames, phase, epoch);
     }
@@ -580,6 +664,37 @@ export class PublicationDriver {
     }
     /**
      * @param {Waiter} call
+     * @param {bigint} intent
+     * @param {Outcome<Uint8Array>} outcome
+     * @param {bigint} deliveryVersion
+     * @returns {void}
+     */
+    recordOrdered(call, intent, outcome, deliveryVersion) {
+        // Only pool Delivery/Fate wrappers when strictly inside the non-tapped, zero-observer adjacent turn.
+        if (this.deliveries === this.scratchDeliveries && this.session.plainReduce && this.observers.size === 0) {
+            /**
+             * @type {{fate: {intent: bigint; outcome: Outcome<Uint8Array>; deliveryVersion: bigint}; call: Waiter}}
+             */
+            let slot;
+            if (this.deliveryPoolUsed < this.deliveryPool.length) {
+                slot = this.deliveryPool[this.deliveryPoolUsed++];
+                slot.call = call;
+                slot.fate.intent = intent;
+                slot.fate.outcome = outcome;
+                slot.fate.deliveryVersion = deliveryVersion;
+            }
+            else {
+                slot = { call, fate: { intent, outcome, deliveryVersion } };
+                this.deliveryPool.push(slot);
+                this.deliveryPoolUsed++;
+            }
+            this.scratchDeliveries.push(slot);
+            return;
+        }
+        this.record({ call, fate: { intent, outcome, deliveryVersion } });
+    }
+    /**
+     * @param {Waiter} call
      * @param {unknown} error
      * @returns {void}
      */
@@ -621,7 +736,41 @@ export class PublicationDriver {
      * @returns {boolean}
      */
     publishBatch(version, content, events, deliveries, frame, groups) {
-        const visible = this.emit({ tag: 'Batch', ...(version !== undefined && { version }), content, events, fates: deliveries.map(row => row.fate) }, frame, groups);
+        if (this.session.plainReduce && content.length === 0 && events.length === 0) {
+            const hasObservers = this.observers.size > 0;
+            const direct = publishBatchDirect(this.session.state(), frame, deliveries, hasObservers);
+            if (direct === true) {
+                this.deliver(deliveries);
+                return true;
+            }
+            if (direct !== undefined) {
+                const fates = (/**
+                 * @type {Fate[]}
+                 */
+                (new Array(deliveries.length)));
+                for (let i = 0; i < deliveries.length; i++)
+                    fates[i] = deliveries[i].fate;
+                /**
+                 * @type {Publication}
+                 */
+                const unit = version !== undefined
+                    ? { tag: 'Batch', version, content, events, fates }
+                    : { tag: 'Batch', content, events, fates };
+                try {
+                    for (const listen of [...this.observers])
+                        eventCallback(() => listen(unit));
+                }
+                finally {
+                    releaseBatchDirect(this.session.state(), direct);
+                }
+                this.deliver(deliveries);
+                return true;
+            }
+        }
+        const fates = deliveries === this.scratchDeliveries && this.deliveryPoolUsed > 0
+            ? deliveries.map(({ fate }) => ({ intent: fate.intent, outcome: fate.outcome, deliveryVersion: fate.deliveryVersion }))
+            : deliveries.map(row => row.fate);
+        const visible = this.emit({ tag: 'Batch', ...(version !== undefined && { version }), content, events, fates }, frame, groups);
         if (visible)
             this.deliver(deliveries);
         return visible;
@@ -631,7 +780,17 @@ export class PublicationDriver {
      * @returns {void}
      */
     deliver(deliveries) {
-        for (const { fate, call } of deliveries)
+        for (let i = 0; i < deliveries.length; i++) {
+            const { fate, call } = deliveries[i];
             call?.resolve(fate.outcome);
+        }
     }
 }
+/**
+ * @type {Extract<Publication, {tag: 'Batch'}>['content']}
+ */
+const emptyContent = [];
+/**
+ * @type {Extract<Publication, {tag: 'Batch'}>['events']}
+ */
+const emptyEvents = [];

@@ -1,10 +1,25 @@
 /**
- * @import {CallCredit, CallStart, Frame, SettledCursor, WindowWant} from './protocol/frame.js'
+ * @import {CallCredit, CallStart, Frame, SettledCursor, Want, WindowWant} from './protocol/frame.js'
  */
 /**
  * @import {Clock} from './browser.js'
  */
 import { afterTurn } from './browser.js';
+// Runner entry keys join identity and both fingerprints with one recovery byte.
+/**
+ * @param {Want} want
+ * @returns {Uint8Array}
+ */
+export function entryKey(want) {
+    const end = want.identity.length, key = new Uint8Array(end + 17);
+    key.set(want.identity);
+    const view = new DataView(key.buffer);
+    view.setBigUint64(end, want.args_fp, true);
+    view.setBigUint64(end + 8, want.result_fp, true);
+    key[end + 16] = want.recovery.tag === 'None' ? 0 :
+        want.recovery.value.tag === 'Recovered' ? 1 : want.recovery.value.tag === 'Unrecovered' ? 2 : 3;
+    return key;
+}
 export const callsMax = 256;
 const pipelineBatch = 8;
 export const callHeader = 12;
@@ -20,7 +35,9 @@ export function startCost(length, header, frameMax) {
     const capacity = frameMax - callHeader - header;
     if (capacity < 0)
         return Infinity;
-    const pieces = Math.ceil(Math.max(0, length - capacity) / (frameMax - pieceHeader));
+    if (length <= capacity)
+        return header + length;
+    const pieces = Math.ceil((length - capacity) / (frameMax - pieceHeader));
     return header + length + pieces * pieceHeader;
 }
 export const callItemBytes = (/**
@@ -43,26 +60,82 @@ export function startHeader(start) {
         default: return 52 + start.values[1].key.length + trace;
     }
 }
+// Reusable flat scratch arrays for encoding an unchunked ordered Call frame without CallStart AST objects.
+export class OrderedFrameScratch {
+    /**
+     * @type {bigint[]}
+     */
+    handles = [];
+    /**
+     * @type {bigint[]}
+     */
+    epochs = [];
+    /**
+     * @type {Uint8Array[]}
+     */
+    keys = [];
+    /**
+     * @type {bigint[]}
+     */
+    positions = [];
+    /**
+     * @type {number[]}
+     */
+    slots = [];
+    /**
+     * @type {number[]}
+     */
+    deadlines = [];
+    /**
+     * @type {Uint8Array[]}
+     */
+    args = [];
+    /**
+     * @type {boolean[]}
+     */
+    onces = [];
+    /**
+     * @type {SettledCursor[]}
+     */
+    cursors = [];
+    /**
+     * @returns {void}
+     */
+    clearRefs() { this.keys.length = this.args.length = 0; }
+}
 // The socket snapshots each frame before this writer reuses the buffer.
 export class CallWriter {
     bytes = new Uint8Array(0);
     view = new DataView(this.bytes.buffer);
+    /**
+     * @param {number} size
+     * @returns {void}
+     */
+    ensure(size) {
+        if (this.bytes.length < size) {
+            const capacity = Math.max(size, this.bytes.length * 2, 256);
+            this.bytes = new Uint8Array(capacity);
+            this.view = new DataView(this.bytes.buffer);
+        }
+    }
     /**
      * @param {readonly CallStart[]} starts
      * @param {readonly SettledCursor[]} cursors
      * @returns {Uint8Array}
      */
     encode(starts, cursors) {
-        const size = starts.reduce((n, start) => n + startHeader(start) + start.values[1].arg.length, callHeader + 24 * cursors.length);
-        if (this.bytes.length < size) {
-            this.bytes = new Uint8Array(size);
-            this.view = new DataView(this.bytes.buffer);
+        let size = callHeader + 24 * cursors.length;
+        for (let i = 0; i < starts.length; i++) {
+            const start = starts[i];
+            size += startHeader(start) + start.values[1].arg.length;
         }
+        this.ensure(size);
         const { bytes, view } = this;
         view.setUint32(0, 1, true);
         view.setUint32(4, starts.length, true);
         let at = 8;
-        for (const start of starts) {
+        for (let i = 0; i < starts.length; i++) {
+            const start = starts[i];
             const [length, item] = start.values;
             view.setUint32(at + 4, length, true);
             switch (start.tag) {
@@ -108,7 +181,85 @@ export class CallWriter {
         }
         view.setUint32(at, cursors.length, true);
         at += 4;
-        for (const cursor of cursors) {
+        for (let i = 0; i < cursors.length; i++) {
+            const cursor = cursors[i];
+            view.setBigUint64(at, cursor.handle, true);
+            view.setBigUint64(at + 8, cursor.epoch, true);
+            view.setBigUint64(at + 16, cursor.through, true);
+            at += 24;
+        }
+        return size === bytes.length ? bytes : bytes.subarray(0, size);
+    }
+    /**
+     * @param {OrderedFrameScratch} scratch
+     * @param {number} count
+     * @param {number} cursorCount
+     * @returns {Uint8Array}
+     */
+    encodeOrdered(scratch, count, cursorCount) {
+        const { handles, epochs, keys, positions, slots, deadlines, args, onces, cursors } = scratch;
+        let size = callHeader + 24 * cursorCount;
+        for (let i = 0; i < count; i++)
+            size += 52 + keys[i].length + args[i].length;
+        this.ensure(size);
+        const { bytes, view } = this;
+        view.setUint32(0, 1, true);
+        view.setUint32(4, count, true);
+        let at = 8;
+        for (let i = 0; i < count; i++) {
+            const key = keys[i], arg = args[i];
+            view.setUint32(at, onces[i] ? 3 : 2, true);
+            view.setUint32(at + 4, arg.length, true);
+            view.setBigUint64(at + 8, handles[i], true);
+            view.setBigUint64(at + 16, epochs[i], true);
+            view.setUint32(at + 24, key.length, true);
+            bytes.set(key, at + 28);
+            at += 28 + key.length;
+            view.setBigUint64(at, positions[i], true);
+            view.setUint32(at + 8, slots[i], true);
+            view.setUint32(at + 12, deadlines[i], true);
+            view.setUint32(at + 16, arg.length, true);
+            bytes.set(arg, at + 20);
+            at += 20 + arg.length;
+            view.setUint32(at, 0, true);
+            at += 4;
+        }
+        view.setUint32(at, cursorCount, true);
+        at += 4;
+        for (let i = 0; i < cursorCount; i++) {
+            const cursor = cursors[i];
+            view.setBigUint64(at, cursor.handle, true);
+            view.setBigUint64(at + 8, cursor.epoch, true);
+            view.setBigUint64(at + 16, cursor.through, true);
+            at += 24;
+        }
+        return size === bytes.length ? bytes : bytes.subarray(0, size);
+    }
+    /**
+     * @param {bigint} epoch
+     * @param {number} calls
+     * @param {bigint} byteCount
+     * @param {number} headBytes
+     * @param {bigint} spentCalls
+     * @param {bigint} spentBytes
+     * @param {readonly SettledCursor[]} cursors
+     * @returns {Uint8Array}
+     */
+    encodeWindow(epoch, calls, byteCount, headBytes, spentCalls, spentBytes, cursors, cursorCount = cursors.length) {
+        const size = 48 + 24 * cursorCount;
+        this.ensure(size);
+        const { bytes, view } = this;
+        view.setUint32(0, 12, true);
+        view.setBigUint64(4, epoch, true);
+        view.setUint32(12, calls, true);
+        view.setBigUint64(16, byteCount, true);
+        view.setUint32(24, headBytes, true);
+        view.setBigUint64(28, spentCalls, true);
+        view.setBigUint64(36, spentBytes, true);
+        view.setUint32(44, cursorCount, true);
+        let at = 48;
+        for (let i = 0; i < cursorCount; i++) {
+            const cursor = cursors[i];
             view.setBigUint64(at, cursor.handle, true);
             view.setBigUint64(at + 8, cursor.epoch, true);
             view.setBigUint64(at + 16, cursor.through, true);
@@ -119,14 +270,44 @@ export class CallWriter {
 }
 export class SendWindow {
     epoch;
-    grant;
     frameMax;
     itemMax;
     argumentMax;
-    want;
     smallCallFrame = false;
     spentCalls = 0n;
     spentBytes = 0n;
+    /**
+     * @type {bigint}
+     */
+    grantCalls;
+    /**
+     * @type {bigint}
+     */
+    grantBytes;
+    /**
+     * @type {number}
+     */
+    shareCalls;
+    /**
+     * @type {bigint}
+     */
+    shareBytes;
+    /**
+     * @type {boolean}
+     */
+    hasWant;
+    /**
+     * @type {number}
+     */
+    wantCalls;
+    /**
+     * @type {bigint}
+     */
+    wantBytes;
+    /**
+     * @type {number}
+     */
+    wantHead;
     /**
      * @param {bigint} epoch
      * @param {CallCredit} grant
@@ -137,11 +318,17 @@ export class SendWindow {
      */
     constructor(epoch, grant, frameMax, itemMax, argumentMax, want) {
         this.epoch = epoch;
-        this.grant = grant;
         this.frameMax = frameMax;
         this.itemMax = itemMax;
         this.argumentMax = argumentMax;
-        this.want = want;
+        this.grantCalls = grant.calls;
+        this.grantBytes = grant.byte_count;
+        this.shareCalls = grant.share_calls;
+        this.shareBytes = grant.share_bytes;
+        this.hasWant = want !== undefined;
+        this.wantCalls = want?.calls ?? 0;
+        this.wantBytes = want?.byte_count ?? 0n;
+        this.wantHead = want?.head_bytes ?? 0;
     }
     /**
      * @param {bigint} epoch
@@ -149,31 +336,59 @@ export class SendWindow {
      * @returns {boolean}
      */
     apply(epoch, grant) {
-        if (epoch !== this.epoch || grant.calls < this.grant.calls || grant.byte_count < this.grant.byte_count)
+        if (epoch !== this.epoch || grant.calls < this.grantCalls || grant.byte_count < this.grantBytes)
             return false;
-        const grew = grant.calls > this.grant.calls || grant.byte_count > this.grant.byte_count;
-        this.grant = grant;
-        const calls = grant.calls - this.spentCalls, bytes = grant.byte_count - this.spentBytes;
-        const head = this.want?.head_bytes ?? 0;
+        const grew = grant.calls > this.grantCalls || grant.byte_count > this.grantBytes;
+        this.grantCalls = grant.calls;
+        this.grantBytes = grant.byte_count;
+        this.shareCalls = grant.share_calls;
+        this.shareBytes = grant.share_bytes;
+        const calls = this.grantCalls - this.spentCalls, bytes = this.grantBytes - this.spentBytes;
+        const head = this.hasWant ? this.wantHead : 0;
         // Both dimensions need room before the pump can spend a new grant. A
         // smaller item on another queue can fit before the reported head does.
         // A share withdrawal may still require a forfeit without grant growth.
         return (grew && head > 0 && calls > 0n && bytes >= 32n) ||
-            calls > Math.max(grant.share_calls, head ? 1 : 0) || (bytes > grant.share_bytes && bytes > head);
+            calls > Math.max(this.shareCalls, head ? 1 : 0) || (bytes > this.shareBytes && bytes > head);
     }
     /**
      * @returns {bigint}
      */
     get nextSend() { return this.spentCalls; }
     /**
+     * @returns {bigint}
+     */
+    get spentByteCount() { return this.spentBytes; }
+    /**
+     * @returns {bigint}
+     */
+    get availableCalls() { return this.grantCalls - this.spentCalls; }
+    /**
+     * @returns {bigint}
+     */
+    get availableBytes() { return this.grantBytes - this.spentBytes; }
+    /**
      * @returns {void}
      */
-    refused() { this.want = undefined; }
+    refused() { this.hasWant = false; }
     /**
      * @returns {{calls: bigint; bytes: bigint}}
      */
     available() {
-        return { calls: this.grant.calls - this.spentCalls, bytes: this.grant.byte_count - this.spentBytes };
+        return { calls: this.grantCalls - this.spentCalls, bytes: this.grantBytes - this.spentBytes };
+    }
+    /**
+     * @param {number} count
+     * @param {number} cost
+     * @returns {void}
+     */
+    spendOrdered(count, cost) {
+        if (BigInt(count) > this.grantCalls - this.spentCalls || BigInt(cost) > this.grantBytes - this.spentBytes) {
+            throw new RangeError('Call credit exceeded');
+        }
+        this.spentCalls += BigInt(count);
+        this.spentBytes += BigInt(cost);
+        this.smallCallFrame = count < pipelineBatch;
     }
     /**
      * @param {CallStart[]} starts
@@ -192,8 +407,8 @@ export class SendWindow {
             cost += price;
             physical += header + length;
         }
-        const room = this.available();
-        if (BigInt(starts.length) > room.calls || BigInt(cost) > room.bytes ||
+        const availCalls = this.grantCalls - this.spentCalls, availBytes = this.grantBytes - this.spentBytes;
+        if (BigInt(starts.length) > availCalls || BigInt(cost) > availBytes ||
             (physical > this.frameMax && starts.length !== 1))
             throw new RangeError('Call credit exceeded');
         const id = this.spentCalls;
@@ -236,25 +451,53 @@ export class SendWindow {
     }
     /**
      * @param {WindowWant} want
+     * @param {(reporting: boolean) => number} fillCursors
+     * @returns {number}
+     */
+    planWindow(want, fillCursors) {
+        const changed = !this.hasWant || want.calls !== this.wantCalls || want.byte_count !== this.wantBytes || want.head_bytes !== this.wantHead;
+        const availCalls = this.grantCalls - this.spentCalls, availBytes = this.grantBytes - this.spentBytes;
+        const keepCalls = BigInt(Math.max(want.head_bytes ? 1 : 0, this.shareCalls));
+        const head = BigInt(want.head_bytes);
+        const keepBytes = head > this.shareBytes ? head : this.shareBytes;
+        const calls = availCalls > keepCalls ? availCalls - keepCalls : 0n;
+        const bytes = availBytes > keepBytes ? availBytes - keepBytes : 0n;
+        const reporting = changed || calls !== 0n || bytes !== 0n;
+        const cursorCount = fillCursors(reporting);
+        if (!reporting && cursorCount === 0)
+            return -1;
+        this.spentCalls += calls;
+        this.spentBytes += bytes;
+        this.hasWant = true;
+        this.wantCalls = want.calls;
+        this.wantBytes = want.byte_count;
+        this.wantHead = want.head_bytes;
+        return cursorCount;
+    }
+    /**
+     * @param {WindowWant} want
      * @param {(reporting: boolean) => SettledCursor[]} cursors
      * @returns {Extract<Frame, {tag: 'Window'}> | undefined}
      */
     request(want, cursors) {
-        const changed = want.calls !== this.want?.calls || want.byte_count !== this.want?.byte_count || want.head_bytes !== this.want?.head_bytes;
-        const room = this.available();
+        const changed = !this.hasWant || want.calls !== this.wantCalls || want.byte_count !== this.wantBytes || want.head_bytes !== this.wantHead;
+        const availCalls = this.grantCalls - this.spentCalls, availBytes = this.grantBytes - this.spentBytes;
         // Keep the advertised idle floor and any partial grant for the waiting head.
-        const keepCalls = BigInt(Math.max(want.head_bytes ? 1 : 0, this.grant.share_calls));
+        const keepCalls = BigInt(Math.max(want.head_bytes ? 1 : 0, this.shareCalls));
         const head = BigInt(want.head_bytes);
-        const keepBytes = head > this.grant.share_bytes ? head : this.grant.share_bytes;
-        const calls = room.calls > keepCalls ? room.calls - keepCalls : 0n;
-        const bytes = room.bytes > keepBytes ? room.bytes - keepBytes : 0n;
+        const keepBytes = head > this.shareBytes ? head : this.shareBytes;
+        const calls = availCalls > keepCalls ? availCalls - keepCalls : 0n;
+        const bytes = availBytes > keepBytes ? availBytes - keepBytes : 0n;
         const reporting = changed || calls !== 0n || bytes !== 0n;
         const settled = cursors(reporting);
         if (!reporting && !settled.length)
             return;
         this.spentCalls += calls;
         this.spentBytes += bytes;
-        this.want = want;
-        return { tag: 'Window', values: [this.epoch, want, this.spentCalls, this.spentBytes, settled] };
+        this.hasWant = true;
+        this.wantCalls = want.calls;
+        this.wantBytes = want.byte_count;
+        this.wantHead = want.head_bytes;
+        return { tag: 'Window', values: [this.epoch, { calls: want.calls, byte_count: want.byte_count, head_bytes: want.head_bytes }, this.spentCalls, this.spentBytes, settled] };
     }
 }

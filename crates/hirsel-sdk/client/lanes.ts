@@ -49,8 +49,10 @@ export class TypedCall<R> implements QueuedCall {
     this.want = row.entry;
     this.args = row.arguments;
     this.order = row.order;
-    this.answer = Object.assign(new Promise<Outcome<R>>((ok, fail) => { this.accept = ok; this.reject = fail; }),
-      {intent, domainError: domainStatus(this.decoded)});
+    const answer = new Promise<Outcome<R>>((ok, fail) => { this.accept = ok; this.reject = fail; }) as PendingCall<Outcome<R>> & {intent: bigint; domainError: () => boolean};
+    answer.intent = intent;
+    answer.domainError = domainStatus(this.decoded);
+    this.answer = answer;
   }
   private read(bytes: Uint8Array): R {
     if (this.bytes !== bytes) { this.decoded.value = this.decode(bytes); this.bytes = bytes; }
@@ -59,8 +61,15 @@ export class TypedCall<R> implements QueuedCall {
   validate(bytes: Uint8Array): void { if (!this.http) this.read(bytes); }
   failed(bytes: Uint8Array): boolean { return domainError(this.read(bytes)); }
   resolve(outcome: Outcome<Uint8Array>): void {
-    try { this.accept(outcome.tag === 'Returned' ? {tag: 'Returned', value: this.read(outcome.value)} : outcome); }
-    catch (error) { this.reject(error); }
+    try {
+      if (outcome.tag === 'Returned') {
+        const value = this.read(outcome.value);
+        this.bytes = undefined;
+        this.accept({tag: 'Returned', value});
+      } else {
+        this.accept(outcome);
+      }
+    } catch (error) { this.reject(error); }
   }
 }
 
@@ -122,6 +131,27 @@ export function recoverLanes(state: Installation, leased: readonly Leased[], bin
 // A call sent once as a LocalItem: an unrecovered entry, participating or not (RUNNER-SPEC H5, H6).
 export const unrecovered = (w: Want) => w.recovery.tag === 'Some' && w.recovery.value.tag !== 'Recovered';
 export const callSize = (call: QueuedCall, frameMax: number) => unrecovered(call.want) ? localItemBytes(call.args, frameMax) : callItemBytes(call.args, frameMax);
+
+export function callDemandInto(out: WindowWant, pending: PendingLanes, lanes: ReadonlyMap<number, Lane>, local: ReadonlyMap<bigint, QueuedCall>, queue: {readonly size: number; [Symbol.iterator](): IterableIterator<QueuedCall>}): WindowWant {
+  let calls = pending.wireCalls, bytes = pending.wireBytes, head = 0;
+  if (pending.unsent) for (const lane of lanes.values()) {
+    const row = lane.record.pending;
+    if (row && !row.http && !row.inflight) { head = callItemBytes(row.args, pending.frameMax); break; }
+  }
+  if (local.size) for (const call of local.values()) { calls++; bytes += localItemBytes(call.args, pending.frameMax); }
+  if (queue.size) for (const call of queue) {
+    if (calls >= callsMax) break;
+    if (call.http) continue;
+    calls++;
+    const size = callSize(call, pending.frameMax);
+    bytes += size;
+    if (head === 0) head = size;
+  }
+  out.calls = Math.min(calls, callsMax);
+  out.byte_count = BigInt(bytes);
+  out.head_bytes = head;
+  return out;
+}
 
 export function callDemand(pending: PendingLanes, lanes: Iterable<Lane>, local: Iterable<QueuedCall>, queue: Iterable<QueuedCall>): WindowWant {
   let calls = pending.wireCalls, bytes = pending.wireBytes, head = 0;

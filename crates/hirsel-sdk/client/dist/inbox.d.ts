@@ -14,6 +14,7 @@ export declare class Inbox {
     private tail?;
     private buffered;
     private endedAttempt?;
+    private activePool?;
     seal(): void;
     receiver(attempt: number, codec: Codec<Frame>, limit: bigint, receive: Receive): ({ data }: {
         data: unknown;
