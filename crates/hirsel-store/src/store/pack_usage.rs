@@ -13,7 +13,7 @@ impl Packs {
             };
             usage.packs += 1;
             usage.allocated_bytes += file.metadata()?.blocks() * 512;
-            let Some(pack) = Pack::open(&file, &path, &self.key)? else {
+            let Ok(pack) = Pack::open(&file, &path, &self.key)? else {
                 continue;
             };
             for at in 0..pack.rows() {

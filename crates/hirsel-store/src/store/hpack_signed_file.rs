@@ -1,6 +1,7 @@
+use super::read::check_head;
 use super::{
-    File, HEAD, Pack, SIGNED_SECTIONS, TAIL, TAIL_CHECK, TAIL_FIELDS, Verifier, head, index_start,
-    io, valid_index_range,
+    File, HEAD, Pack, Refusal, SIGNED_SECTIONS, TAIL, TAIL_CHECK, TAIL_FIELDS, Verifier,
+    index_start, io, valid_index_range,
 };
 
 /// A signed pack on disk. Keep its authenticated index and read each payload
@@ -19,13 +20,11 @@ impl SignedFile {
     ) -> io::Result<Self> {
         use std::os::unix::fs::FileExt;
 
-        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid signed package index");
+        let invalid = || io::Error::from(Refusal::Integrity);
         let len = file.metadata()?.len();
         let mut header = [0; HEAD];
         file.read_exact_at(&mut header, 0)?;
-        if header.as_slice() != head(SIGNED_SECTIONS, 0) {
-            return Err(invalid());
-        }
+        check_head(&header, SIGNED_SECTIONS, 0)?;
         let mut tail = [0; TAIL];
         file.read_exact_at(&mut tail, len.checked_sub(TAIL as u64).ok_or_else(invalid)?)?;
         let start = index_start(&tail).ok_or_else(invalid)?;
@@ -45,7 +44,7 @@ impl SignedFile {
         if bytes.len() != size || bytes.get(size - TAIL..) != Some(&tail[..]) {
             return Err(invalid());
         }
-        let index = Pack::signed_index(bytes, len, signers).ok_or_else(invalid)?;
+        let index = Pack::signed_index(bytes, len, signers).map_err(|_| invalid())?;
         Ok(Self { file, index })
     }
 

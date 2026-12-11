@@ -340,7 +340,7 @@ impl Packs {
             for (stamp, _) in inputs {
                 let path = self.path(generation, stamp);
                 let pack = match hpack::open(&path) {
-                    Ok(file) => Pack::open(&file, &path, &self.key)?,
+                    Ok(file) => Pack::open(&file, &path, &self.key)?.ok(),
                     Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
                     Err(error) => return Err(error),
                 };

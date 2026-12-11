@@ -27,7 +27,7 @@
 //! merges or flips away is not held on disk by this one. A verdict lives
 //! while its file is linked: when the table doubles past its last sweep, the
 //! verdicts whose path no longer names the same file are dropped.
-use super::Key;
+use super::{Key, Refusal};
 use rustc_hash::FxHashMap;
 use std::fs::Metadata;
 use std::os::unix::fs::MetadataExt;
@@ -74,8 +74,7 @@ struct Verdict {
     file: FileId,
     /// Held, so no other key takes its address while the verdict lives.
     _key: Key,
-    /// The checked index, or `None` when the pack was refused.
-    index: Option<Index>,
+    index: Result<Index, Refusal>,
 }
 
 #[derive(Default)]
@@ -88,15 +87,15 @@ struct Table {
 static VERIFIED: LazyLock<Mutex<Table>> = LazyLock::new(Default::default);
 
 /// This process's verdict on `file` at `path` under `key`, if it has checked
-/// that same file under that same key: its index, or `None` if refused.
-pub(super) fn reuse(path: &Path, file: FileId, key: &Key) -> Option<Option<Index>> {
+/// that same file under that same key: its index or refusal.
+pub(super) fn reuse(path: &Path, file: FileId, key: &Key) -> Option<Result<Index, Refusal>> {
     let table = VERIFIED.lock().unwrap();
     let verdict = table.by_file.get(&(file.dev, file.ino, key.address()))?;
     (verdict.file == file && verdict.path == path).then(|| verdict.index.clone())
 }
 
 /// Record the verdict of checking `file` at `path` whole under `key`.
-pub(super) fn remember(path: &Path, file: FileId, key: &Key, index: Option<Index>) {
+pub(super) fn remember(path: &Path, file: FileId, key: &Key, index: Result<Index, Refusal>) {
     let mut table = VERIFIED.lock().unwrap();
     table.by_file.insert(
         (file.dev, file.ino, key.address()),

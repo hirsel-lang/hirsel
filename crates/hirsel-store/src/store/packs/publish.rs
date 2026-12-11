@@ -55,7 +55,7 @@ impl Packs {
             super::super::commit_work::write_pack(&mut file, &self.key, entries)?;
             hirsel_host_tools::drop_page_cache(&file);
             if map {
-                pack = Pack::open(&file, &staged, &self.key)?;
+                pack = Pack::open(&file, &staged, &self.key)?.ok();
             }
             let allocated = std::os::unix::fs::MetadataExt::blocks(&file.metadata()?) * 512;
             let target = self.path(generation, stamp);

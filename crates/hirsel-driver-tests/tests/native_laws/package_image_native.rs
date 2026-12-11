@@ -375,7 +375,7 @@ fn package_l50_only_trusted_checkers_supply_package_images() {
     for file in std::fs::read_dir(law.path("damaged/m/p")).unwrap() {
         let path = file.unwrap().path();
         let mut bytes = std::fs::read(&path).unwrap();
-        let Some(pack) = crate::store::hpack::Pack::signed(
+        let Ok(pack) = crate::store::hpack::Pack::signed(
             bytes.clone(),
             &[crate::store::hpack::Verifier::Ed25519(&public)],
         ) else {

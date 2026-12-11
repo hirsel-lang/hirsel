@@ -325,7 +325,7 @@ impl Packs {
     fn open(&self, generation: u64, stamp: &str) -> io::Result<Option<Pack>> {
         let path = self.path(generation, stamp);
         match hpack::open(&path) {
-            Ok(file) => Pack::open(&file, &path, &self.key),
+            Ok(file) => Ok(Pack::open(&file, &path, &self.key)?.ok()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error),
         }

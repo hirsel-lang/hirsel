@@ -19,7 +19,7 @@ fn sections(bytes: &[u8]) -> [usize; 5] {
 /// The range of each authenticator in the pack `bytes`, in `AUTH` order.
 pub fn authenticators(bytes: &[u8]) -> Vec<std::ops::Range<usize>> {
     let [.., auth_at, tail_at] = sections(bytes);
-    super::authenticators(&bytes[auth_at..tail_at])
+    super::auth::authenticators(&bytes[auth_at..tail_at])
         .unwrap()
         .iter()
         .map(|entry| {
@@ -120,6 +120,47 @@ fn reseal(bytes: &mut Vec<u8>, auth: impl FnOnce(&[u8; 32]) -> io::Result<Vec<u8
 }
 
 #[test]
+fn local_pack_reopens_with_the_same_untrusted_format_refusal() {
+    let key = Key::of(&[17; 32]);
+    let mut head = *b"HIRSELPK\0\0\0\0\0\0\0\0\x04\0\0\0\0\0\0\0";
+    for (word, refusal) in [
+        (0u8, Refusal::UntrustedInvalidFormat { found: 0 }),
+        (1, Refusal::UntrustedOlderFormat { found: 1 }),
+        (3, Refusal::UntrustedNewerFormat { found: 3 }),
+    ] {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        head[8] = word;
+        file.write_all(&head).unwrap();
+        let path = file.path();
+        let checks = verified::tests::index_checks(path);
+        for _ in 0..2 {
+            assert_eq!(
+                Pack::open(file.as_file(), path, &key).unwrap().err(),
+                Some(refusal)
+            );
+        }
+        assert_eq!(verified::tests::index_checks(path), checks + 1);
+    }
+}
+
+#[test]
+fn signed_file_reports_untrusted_format_words_from_the_header() {
+    let mut file = tempfile::tempfile().unwrap();
+    file.write_all(b"HIRSELPK\x01\0\0\0\0\0\0\0\x05\0\0\0\0\0\0\0")
+        .unwrap();
+    let refusal = SignedFile::open(file, &[], 0, &[0; 32]).err().unwrap();
+    assert_eq!(refusal.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(
+        refusal.get_ref().unwrap().downcast_ref::<Refusal>(),
+        Some(&Refusal::UntrustedOlderFormat { found: 1 })
+    );
+    assert_eq!(
+        refusal.to_string(),
+        "untrusted older .hpack format word 1 (expected 2)"
+    );
+}
+
+#[test]
 fn depot_readers_refuse_noncanonical_origin_ids() {
     use hirsel_core_net::key_wrap;
 
@@ -158,11 +199,11 @@ fn depot_readers_refuse_noncanonical_origin_ids() {
         let index = bytes[rows_at..].to_vec();
         let len = bytes.len() as u64;
         [
-            Pack::signed(bytes, &[verifier]).is_some(),
-            Pack::signed_index(index, len, &[verifier]).is_some(),
+            Pack::signed(bytes, &[verifier]).err(),
+            Pack::signed_index(index, len, &[verifier]).err(),
         ]
     };
-    assert_eq!(readers(canonical.clone()), [true, true]);
+    assert_eq!(readers(canonical.clone()), [None, None]);
 
     for (case, origins) in [
         ("descending IDs", [LOCAL, [2; 32], [1; 32]]),
@@ -172,14 +213,21 @@ fn depot_readers_refuse_noncanonical_origin_ids() {
         let mut bytes = canonical.clone();
         bytes[orig_at..orig_at + 96].copy_from_slice(origins.as_flattened());
         reseal(&mut bytes, |root| Seal::Signed(&cosigns).auth(root));
-        assert_eq!(readers(bytes), [false, false], "accepted {case}");
+        assert_eq!(
+            readers(bytes),
+            [
+                Some(Refusal::Integrity),
+                Some(Refusal::UnrecognizedSignedIndex)
+            ],
+            "{case}"
+        );
     }
 }
 
 /// A depot pack co-signed by two Ed25519 keys verifies for a reader that
 /// requires exactly those two keys, and is refused when either signature
 /// has a flipped bit, when the reader requires only one of the keys, when
-/// its head names format 1 (signed again over the new root), and when it
+/// its head names another format (signed again over the new root), and when it
 /// also carries an ML-DSA-87 entry, a tag no reader checks before G-23.
 /// Oracle: plan §2.1 (every signature verifies; FORMAT 1 and the reserved
 /// tag are refused).
@@ -216,20 +264,37 @@ fn a_cosigned_pack_verifies_and_a_bad_signature_format_tag_or_outcome_refuses_it
         bytes: b"payload".as_slice(),
     };
     write_sealed(&mut bytes, Seal::Signed(&cosigns), vec![put]).unwrap();
-    let verifies =
-        |bytes: &[u8], signers: &[Verifier<'_>]| Pack::signed(bytes.to_vec(), signers).is_some();
-    assert!(verifies(&bytes, &both), "the co-signed pack verifies");
+    let [rows_at, ..] = sections(&bytes);
+    let read = |bytes: &[u8], signers: &[Verifier<'_>]| Pack::signed(bytes.to_vec(), signers);
+    let read_index = |bytes: &[u8], signers: &[Verifier<'_>]| {
+        Pack::signed_index(bytes[rows_at..].to_vec(), bytes.len() as u64, signers)
+    };
+    assert!(read(&bytes, &both).is_ok(), "the co-signed pack verifies");
+    assert!(read_index(&bytes, &both).is_ok());
+    assert_eq!(read(&bytes, &both[..1]).err(), Some(Refusal::Integrity));
+    assert_eq!(
+        read_index(&bytes, &both[..1]).err(),
+        Some(Refusal::Integrity)
+    );
+    for (head_word, refusal) in [
+        ([1, 0, 0, 0], Refusal::UntrustedOlderFormat { found: 1 }),
+        ([3, 0, 0, 0], Refusal::UntrustedNewerFormat { found: 3 }),
+    ] {
+        let mut foreign = bytes.clone();
+        foreign[8..12].copy_from_slice(&head_word);
+        reseal(&mut foreign, |root| Seal::Signed(&cosigns).auth(root));
+        assert_eq!(read(&foreign, &both).err(), Some(refusal));
+        assert_eq!(
+            read_index(&foreign, &both).err(),
+            Some(Refusal::UnrecognizedSignedIndex)
+        );
+    }
     let mut refused = Vec::new();
     for (at, range) in authenticators(&bytes).into_iter().enumerate() {
         let mut flipped = bytes.clone();
         flipped[range.start] ^= 1;
         refused.push((format!("signature {at} flipped"), flipped, &both[..]));
     }
-    refused.push(("one key required".into(), bytes.clone(), &both[..1]));
-    let mut format_1 = bytes.clone();
-    format_1[8..12].copy_from_slice(&1u32.to_le_bytes());
-    reseal(&mut format_1, |root| Seal::Signed(&cosigns).auth(root));
-    refused.push(("format 1".into(), format_1, &both[..]));
     let mut reserved = bytes.clone();
     reseal(&mut reserved, |root| {
         let message = signed_message(root);
@@ -241,7 +306,7 @@ fn a_cosigned_pack_verifies_and_a_bad_signature_format_tag_or_outcome_refuses_it
     });
     refused.push(("an ML-DSA-87 entry".into(), reserved, &both[..]));
     let accepted: Vec<_> = (refused.iter())
-        .filter(|(_, bytes, signers)| verifies(bytes, signers))
+        .filter(|(_, bytes, signers)| read(bytes, signers).is_ok())
         .map(|(case, ..)| case)
         .collect();
     assert!(accepted.is_empty(), "accepted: {accepted:?}");
@@ -262,7 +327,7 @@ fn a_cosigned_pack_verifies_and_a_bad_signature_format_tag_or_outcome_refuses_it
     };
     write_sealed(&mut verdict, Seal::Signed(&cosigns), vec![put]).unwrap();
     let outcome = |bytes: &[u8]| {
-        let pack = Pack::signed(bytes.to_vec(), &both)?;
+        let pack = Pack::signed(bytes.to_vec(), &both).ok()?;
         Some(pack.entry(0)?.as_ref().to_vec())
     };
     assert_eq!(outcome(&verdict), Some(signed.clone()));

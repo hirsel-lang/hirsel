@@ -75,8 +75,10 @@ fn snapshot(root: &Path, key: Option<&Key>) -> io::Result<BTreeMap<Keyed, hpack:
         for path in paths.into_iter().rev() {
             let file = hpack::open(&path)?;
             let pack = Pack::open(&file, &path, key)?
-                .filter(Pack::well_formed)
-                .ok_or_else(|| invalid(&path, "invalid pack index or authenticator"))?;
+                .map_err(|refusal| invalid(&path, &refusal.to_string()))?;
+            if !pack.well_formed() {
+                return Err(invalid(&path, "invalid pack index"));
+            }
             for at in 0..pack.rows() {
                 let row = pack.row(at);
                 let (revision, payload) = pack

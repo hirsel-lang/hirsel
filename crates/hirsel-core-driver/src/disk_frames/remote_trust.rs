@@ -753,7 +753,7 @@ fn signed_test_verdicts_require_the_original_tester() {
     for file in std::fs::read_dir(root.join("depot/m/p")).unwrap() {
         let path = file.unwrap().path();
         let original = std::fs::read(&path).unwrap();
-        let Some(pack) = Pack::signed(original.clone(), &[Verifier::Ed25519(&second_key.public)])
+        let Ok(pack) = Pack::signed(original.clone(), &[Verifier::Ed25519(&second_key.public)])
         else {
             continue;
         };
@@ -834,7 +834,7 @@ fn signed_test_verdicts_require_the_original_tester() {
     let mut records = Vec::new();
     for file in std::fs::read_dir(root.join("depot/m/p")).unwrap() {
         let bytes = std::fs::read(file.unwrap().path()).unwrap();
-        let Some(pack) = Pack::signed(bytes, &[Verifier::Ed25519(&second_key.public)]) else {
+        let Ok(pack) = Pack::signed(bytes, &[Verifier::Ed25519(&second_key.public)]) else {
             continue;
         };
         for at in 0..pack.rows() {

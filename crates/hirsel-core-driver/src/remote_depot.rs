@@ -470,20 +470,25 @@ fn file_put(dir: &Path, path: &str, bytes: &[u8], condition: Condition<'_>) -> i
 pub(super) type Listing = ([u8; 32], u64, u64);
 
 /// The packs `builder`'s catalog `bytes` lists, when `builder` signed it.
-pub(super) fn read_catalog(bytes: Vec<u8>, builder: &Builder) -> Option<Vec<Listing>> {
+pub(super) fn read_catalog(
+    bytes: Vec<u8>,
+    builder: &Builder,
+) -> Result<Vec<Listing>, hpack::Refusal> {
     let catalog = Pack::signed(bytes, &[hpack::Verifier::Ed25519(&builder.public)])?;
     let word = |bytes: &[u8], at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
     (0..catalog.rows())
         .map(|at| {
             let row = catalog.row(at);
-            let entry = catalog.entry(at)?;
+            let entry = catalog.entry(at).ok_or(hpack::Refusal::Integrity)?;
             let entry = entry.as_ref();
             if row.kind != kind::DEPOT || catalog.origin(at) != hpack::LOCAL || entry.len() != 16 {
-                return None;
+                return Err(hpack::Refusal::Integrity);
             }
             let len = word(entry, 0);
             let start = word(entry, 8);
-            hpack::valid_index_range(start, len).then_some((row.name, len, start))
+            hpack::valid_index_range(start, len)
+                .then_some((row.name, len, start))
+                .ok_or(hpack::Refusal::Integrity)
         })
         .collect()
 }
@@ -883,7 +888,7 @@ pub(super) fn catalog(
         Some(store) => store.entry(kind::DEPOT, name)?.and_then(|entry| {
             let len = usize::from(u16::from_le_bytes(entry.get(..2)?.try_into().ok()?));
             let etag = std::str::from_utf8(entry.get(2..2 + len)?).ok()?.to_owned();
-            let packs = read_catalog(entry.get(2 + len..)?.to_vec(), builder)?;
+            let packs = read_catalog(entry.get(2 + len..)?.to_vec(), builder).ok()?;
             Some((etag, packs))
         }),
         None => None,
@@ -893,7 +898,7 @@ pub(super) fn catalog(
     let response = remote.endpoint.get(&path, remote.policy.work_bytes, tag);
     match response {
         Got::Body(bytes, etag) => {
-            if let Some(packs) = read_catalog(bytes.clone(), builder) {
+            if let Ok(packs) = read_catalog(bytes.clone(), builder) {
                 if remote.persist_cache
                     && let Some(store) = &store
                     && let Some(etag) = &etag
@@ -944,7 +949,8 @@ fn index(
 ) -> io::Result<Option<Pack>> {
     let kept_store = keep.map(|keep| keep.clone().origin(builder.id));
     let opened = |index: Vec<u8>| {
-        let pack = Pack::signed_index(index, len, &[hpack::Verifier::Ed25519(&builder.public)])?;
+        let pack =
+            Pack::signed_index(index, len, &[hpack::Verifier::Ed25519(&builder.public)]).ok()?;
         valid_entries(&pack).then_some(pack)
     };
     if let Some(store) = &kept_store

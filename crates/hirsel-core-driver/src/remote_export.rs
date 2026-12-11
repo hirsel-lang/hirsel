@@ -69,8 +69,7 @@ pub fn export(
         if bytes.len() as u64 > remote.policy.work_bytes {
             return Err("catalog exceeds work_bytes".into());
         }
-        let listings =
-            depot::read_catalog(bytes.clone(), builder).ok_or("invalid signed catalog")?;
+        let listings = depot::read_catalog(bytes.clone(), builder)?;
         for listing in listings {
             let path = source.join(depot::pack_path(root, listing.0));
             let file = match depot::open_file(&path) {
@@ -187,8 +186,7 @@ fn merge_small(
                 let pack = hpack::Pack::signed(
                     fs::read(path)?,
                     &[hpack::Verifier::Ed25519(&signer.builder.public)],
-                )
-                .ok_or_else(|| io::Error::other("invalid signed pack"))?;
+                )?;
                 if !depot::valid_entries(&pack) {
                     return Err(io::Error::other("invalid travel kind in depot pack"));
                 }
