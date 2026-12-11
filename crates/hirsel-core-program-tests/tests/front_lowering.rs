@@ -831,5 +831,77 @@ fn run(xs: IndexedSpan[Article], i: u64) -> u64 {
     );
 }
 
+#[test]
+fn match_arm_slice_then_take_runs_checked() {
+    let (program, names) = SourceProgram::lower(
+        r#"
+type Board {
+    id: String,
+    slug: String,
+    tag: Bytes,
+    raw: Bytes,
+}
+
+fn build(hit: bool, nested: bool, take board_id: String, take raw: Bytes) -> Board {
+    let base_slug = string.from("alpha")
+    let opt: Option[u64] = if hit { Some(1u64) } else { None }
+    let inner: Option[u64] = if nested { Some(2u64) } else { None }
+    let final_slug = match opt {
+        None => take base_slug,
+        Some(_) => {
+            let mut suff = string.from(base_slug)
+            string.push(mut suff, "-")
+            match inner {
+                Some(_) => string.push(mut suff, string.slice(board_id, 4u64, 10u64)),
+                None => string.push(mut suff, string.slice(board_id, 0u64, 4u64)),
+            }
+            take suff
+        },
+    }
+    let tag = match inner {
+        Some(_) => {
+            let mut b: Bytes = list.new()
+            list.append(mut b, list.slice(raw, 1u64, 4u64))
+            take b
+        },
+        None => clone(raw),
+    }
+    Board(id: take board_id, slug: take final_slug, tag: take tag, raw: take raw)
+}
+
+fn check(hit: u64, nested: u64) -> u64 {
+    let b = build(hit != 0u64, nested != 0u64, string.from("brd_0123456789abcdef"), b"abcdef")
+    let slug_ok = if hit == 0u64 {
+        b.slug == "alpha"
+    } else if nested != 0u64 {
+        b.slug == "alpha-012345"
+    } else {
+        b.slug == "alpha-brd_"
+    }
+    let tag_ok = if nested != 0u64 {
+        list.len(b.tag) == 3u64 && b.tag[0] == 98u8 && b.tag[2] == 100u8
+    } else {
+        list.len(b.tag) == 6u64 && b.tag[0] == 97u8
+    }
+    if slug_ok && tag_ok && b.id == "brd_0123456789abcdef" && list.len(b.raw) == 6u64 {
+        1u64
+    } else {
+        0u64
+    }
+}
+"#,
+        None,
+    );
+    for (hit, nested) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+        let report = hirsel_core_eval::run(&program, names["check"], &[hit, nested], 1_000_000);
+        assert_eq!(
+            report.outcome,
+            hirsel_core_eval::Outcome::Returned(vec![1]),
+            "hit={hit} nested={nested}"
+        );
+        assert_eq!(report.used, 0, "hit={hit} nested={nested}");
+    }
+}
+
 #[path = "support/posted_register.rs"]
 mod posted_register;

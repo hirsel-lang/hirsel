@@ -45,27 +45,6 @@ theorem dropShadow_sub (P : Prog) (s : AState) (q t : Pl) (own : List Pl) :
   · exact Bits.or_mono _ _ b
   · exact ⟨id, id⟩
 
-/-- The current binding of the join overlaps the place being dropped. -/
-def BoundTo (P : Prog) (σ : Store) (t q : Pl) : Prop :=
-  ∃ v y, P.paramOf t = some v ∧ σ.bind v = some y ∧ overlap (y.app t.path) q = true
-
-theorem mayBind_of_bound {P : Prog} {σ : Store} {s : AState} {q t : Pl}
-    (h : Abs P σ s) (ht : BoundTo P σ t q) : mayBind P s q t = true := by
-  obtain ⟨v, y, hpar, hb, hov⟩ := ht
-  apply List.all_eq_true.mpr
-  intro i _
-  cases hc : P.cells[i]? with
-  | none => rfl
-  | some c =>
-    cases c with
-    | pair => rfl
-    | bind q' t' p g =>
-      by_cases he : q' = q ∧ t' = t
-      · obtain ⟨rfl, rfl⟩ := he
-        obtain ⟨b, hcur⟩ := cur_exists P σ i
-        simp [Bits.anyD_of_d (h.bound i q' t' p g v y hc hpar hb hov b hcur)]
-      · by_cases hq : q' = q <;> simp_all
-
 /-- `Act::Drop`'s `bound`: the drop goes through a join that has a bind state for `r`. -/
 def isBound (P : Prog) (own : List Pl) (routed : Bool) (r : Pl) : Bool :=
   routed && P.cells.any fun c =>
@@ -222,7 +201,7 @@ overlapping the join the drop goes through, itself dropped. -/
 structure Dropped (P : Prog) (σ : Store) (own : List Pl) (y : Pl) (s : AState) : Prop where
   self : DCur P σ s y
   hung : ∀ d, Hangs P σ.loan (P.lent y) d →
-    DCur P σ s d ∧ ∀ t, t ∈ P.shadow d → DCur P σ s t
+    DCur P σ s d ∧ ∀ t, t ∈ P.shadow d → BoundTo P σ t d → DCur P σ s t
   shadow : ∀ t, t ∈ P.shadow y → BoundTo P σ t y →
     DCur P σ s t ∨ (∃ o, o ∈ own ∧ overlap o t = true ∧ DCur P σ s o) ∨
       ∃ u, u ∈ P.tracked ∧ P.finer y t u = true ∧ DCur P σ s u
@@ -230,7 +209,7 @@ structure Dropped (P : Prog) (σ : Store) (own : List Pl) (y : Pl) (s : AState) 
 theorem Dropped.mono {P : Prog} {σ : Store} {own : List Pl} {y : Pl} {s s' : AState}
     (hs : Sub P s s') (h : Dropped P σ own y s) : Dropped P σ own y s' where
   self := h.self.mono hs
-  hung := fun d hd => ⟨(h.hung d hd).1.mono hs, fun t ht => ((h.hung d hd).2 t ht).mono hs⟩
+  hung := fun d hd => ⟨(h.hung d hd).1.mono hs, fun t ht hb => ((h.hung d hd).2 t ht hb).mono hs⟩
   shadow := fun t ht hb => by
     rcases h.shadow t ht hb with hd | ⟨o, ho, hot, hd⟩ | ⟨u, hu, hf, hd⟩
     · exact Or.inl (hd.mono hs)
@@ -356,7 +335,7 @@ theorem dropName_spec {P : Prog} {σ : Store} {s : AState} {own : List Pl}
         fun s1 hs1 => dropPlace_dcur (h0.grow hs1) u false
     refine ⟨(dropPlace_dcur h y strong).mono hsub, fun d hd => ?_, fun t ht hb => ?_⟩
     · obtain ⟨h1, h2⟩ := invalidate_dcur hwf hA (fun _ hb => hb) hd
-      exact ⟨h1.mono hsub, fun t ht => (h2 t ht).mono hsub⟩
+      exact ⟨h1.mono hsub, fun t ht hb => (h2 t ht hb).mono hsub⟩
     · by_cases hov : (own.any fun o => overlap o t) = true
       · obtain ⟨o, ho, hot⟩ := List.any_eq_true.mp hov
         exact Or.inr (Or.inl ⟨o, ho, hot, ((hown o ho).mono (dropPlace_sub ..)).mono hsub⟩)
@@ -398,7 +377,7 @@ theorem dropName_spec {P : Prog} {σ : Store} {s : AState} {own : List Pl}
     refine ⟨((boundSt_dcur hwf h hy hrj).mono (invalidate_sub ..)).mono hsub,
       fun d hd => ?_, fun t ht _ => ?_⟩
     · obtain ⟨h1, h2⟩ := invalidate_dcur hwf hB (fun _ hb => hb) hd
-      exact ⟨h1.mono hsub, fun t ht => (h2 t ht).mono hsub⟩
+      exact ⟨h1.mono hsub, fun t ht hb => (h2 t ht hb).mono hsub⟩
     · by_cases hov : (own.any fun o => overlap o t) = true
       · obtain ⟨o, ho, hot⟩ := List.any_eq_true.mp hov
         exact Or.inr (Or.inl ⟨o, ho, hot, ((hown o ho).mono hsb).mono hsub⟩)

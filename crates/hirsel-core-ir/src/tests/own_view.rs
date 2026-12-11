@@ -247,3 +247,86 @@ b3(v8: ptr(place t1)):
     );
     wf::module(&load("rewritten", &body("  copy a2, a1, whole move\n"))).unwrap();
 }
+
+/// Invalidating a borrowed view must not mark a join `*v` dropped on a path
+/// where `*v` is bound only to an unrelated place (not the invalidated view),
+/// while still refusing a use where `*v` may be the invalidated view.
+#[test]
+pub(super) fn invalidate_respects_join_binding() {
+    let body = |use_in_b4: &str, use_in_b5: &str| {
+        format!(
+            r#"core v1
+type t0 = resource "p@0/m/R" drop f1 {{ id: u64 }}
+sig g0 = (bool, borrow mut(place t0)) -> (u64)
+sig g1 = (borrow mut(node t0)) -> ()
+sig g2 = (&view t0) -> () dest view t0 in (0)
+sig g3 = () -> () dest t0
+inst n0 = p@0/m/f [] []
+inst n1 = p@0/m/R [] []
+inst n2 = p@0/m/borrow [] []
+inst n3 = p@0/m/mk [] []
+fn f0 = n0 g0 {{
+  slot s0 = t0
+  slot s1 = t0
+  slot s2 = t0
+  slot s3 = bool
+  addr a0 = s0 : t0
+  addr a1 = v1 : t0
+  addr a2 = s1 : t0
+  addr a3 = s2 : t0
+  addr a4 = v4 : t0
+  addr a5 = s3 : bool
+b0(v0: bool, v1: ptr(place t0)):
+  v2: u64 = const 0
+  live s0
+  address a0
+  address a1
+  copy a0, a1, whole move
+  live s1
+  address a2
+  call f2 g2 (&a2, &a0)
+  live s2
+  address a3
+  call f3 g3 (&a3)
+  live s3
+  address a5
+  branch v0, b1, b2
+b1:
+  v6: bool = const true
+  store a5, v6
+  v3: ptr(place t0) = pointer a2
+  jump b3(v3)
+b2:
+  v7: bool = const false
+  store a5, v7
+  v5: ptr(place t0) = pointer a3
+  jump b3(v5)
+b3(v4: ptr(place t0)):
+  address a4
+  v8: bool = read a5
+  branch v8, b4, b5
+b4:
+{use_in_b4}  drop a2 t0
+  return v2
+b5:
+  drop a0 t0
+{use_in_b5}  return v2
+}}
+fn f1 = n1 g1 extern
+fn f2 = n2 g2 extern
+fn f3 = n3 g3 extern
+"#
+        )
+    };
+    let ok = load(
+        "invalidate_unbound_join",
+        &body("", "  copy a1, a4, whole move\n"),
+    );
+    wf::module(&ok).expect("invalidating s1 must not drop *v4 when flag proves *v4 is s2");
+    let bad = load(
+        "invalidate_bound_join",
+        &body("  drop a0 t0\n  copy a1, a4, whole move\n", ""),
+    );
+    let err = wf::module(&bad).unwrap_err();
+    assert!(err.contains("*v4 is used where it may be dropped"), "{err}");
+}

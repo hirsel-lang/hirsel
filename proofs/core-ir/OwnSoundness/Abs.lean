@@ -241,18 +241,40 @@ theorem mark_dcur {P : Prog} {σ : Store} {s : AState} {Q : List Pl} {q : Pl} (s
   · simp only [Bool.false_eq_true, ite_false, Bits.or_d, Bits.drops_d, hh, Bool.or_true]
   · simp only [ite_true, Bits.drops_d, hh]
 
+/-- The current binding of the join overlaps the place being dropped or invalidated. -/
+def BoundTo (P : Prog) (σ : Store) (t q : Pl) : Prop :=
+  ∃ v y, P.paramOf t = some v ∧ σ.bind v = some y ∧ overlap (y.app t.path) q = true
+
+theorem mayBind_of_bound {P : Prog} {σ : Store} {s : AState} {q t : Pl}
+    (h : Abs P σ s) (ht : BoundTo P σ t q) : mayBind P s q t = true := by
+  obtain ⟨v, y, hpar, hb, hov⟩ := ht
+  apply List.all_eq_true.mpr
+  intro i _
+  cases hc : P.cells[i]? with
+  | none => rfl
+  | some c =>
+    cases c with
+    | pair => rfl
+    | bind q' t' p g =>
+      by_cases he : q' = q ∧ t' = t
+      · obtain ⟨rfl, rfl⟩ := he
+        obtain ⟨b, hcur⟩ := cur_exists P σ i
+        simp [Bits.anyD_of_d (h.bound i q' t' p g v y hc hpar hb hov b hcur)]
+      · by_cases hq : q' = q <;> simp_all
+
 theorem invalidate_sub (P : Prog) (s : AState) (seed : Borrow → Bool) :
     Sub P s (invalidate P s seed) := mark_sub ..
 
-/-- `invalidate` marks every view left dangling, and every join place that may be one. -/
+/-- `invalidate` marks every view left dangling, and every join place that may be bound to one. -/
 theorem invalidate_dcur {P : Prog} {σ : Store} {s : AState} {seed seed' : Borrow → Bool}
     {d : Pl} (hwf : P.wf = true) (h : Abs P σ s) (hs : ∀ b, seed b = true → seed' b = true)
     (hh : Hangs P σ.loan seed d) :
     DCur P σ (invalidate P s seed') d ∧
-      ∀ t, t ∈ P.shadow d → DCur P σ (invalidate P s seed') t := by
+      ∀ t, t ∈ P.shadow d → BoundTo P σ t d → DCur P σ (invalidate P s seed') t := by
   have hr : d ∈ reach P s.lend seed' := hangs_reach hwf h.loan hs hh
-  refine ⟨mark_dcur false h (List.mem_append_left _ hr), fun t ht => ?_⟩
-  exact mark_dcur false h (List.mem_append_right _ (List.mem_flatMap.mpr ⟨d, hr, ht⟩))
+  refine ⟨mark_dcur false h (List.mem_append_left _ hr), fun t ht hb => ?_⟩
+  exact mark_dcur false h (List.mem_append_right _ (List.mem_flatMap.mpr
+    ⟨d, hr, List.mem_filter.mpr ⟨ht, mayBind_of_bound h hb⟩⟩))
 
 theorem dropPlace_sub (P : Prog) (s : AState) (q : Pl) (strong : Bool) :
     Sub P s (dropPlace P s q strong) :=
@@ -291,7 +313,7 @@ theorem Abs.hung {P : Prog} {σ σ' : Store} {s s' : AState} {seed : Borrow → 
       ∃ t', t' ∈ P.tracked ∧ t'.root = t.root ∧ inside (y.app t'.path) p = true ∧
         DCur P σ s' t')
     (hd : ∀ d, Hangs P σ.loan seed d →
-      DCur P σ s' d ∧ ∀ t, t ∈ P.shadow d → DCur P σ s' t) : Abs P σ' s' := by
+      DCur P σ s' d ∧ ∀ t, t ∈ P.shadow d → BoundTo P σ t d → DCur P σ s' t) : Abs P σ' s' := by
   have hg := h.grow hs
   have hfl := hh.flag
   refine ⟨fun x b hx hc => hg.half x b hx (hc.congr hfl), fun p hp => ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
@@ -319,10 +341,11 @@ theorem Abs.hung {P : Prog} {σ σ' : Store} {s s' : AState} {seed : Borrow → 
       exact ⟨t', ht', hr, hin', hdc.congr hfl⟩
     · by_cases hdg : Dangles P σ.loan seed p
       · obtain ⟨d, hd1, _, hdin⟩ := hdg
+        have hov : overlap (y.app t.path) d = true := overlap_of_inside hin hdin
         have hsh : t ∈ P.shadow d :=
           mem_shadow.mpr ⟨ht, y.app t.path,
-            mem_expand.mpr ⟨v, hpar, y, (h.binds v y hb).1, rfl⟩, overlap_of_inside hin hdin⟩
-        exact ⟨t, ht, rfl, hin, ((hd d hd1).2 t hsh).congr hfl⟩
+            mem_expand.mpr ⟨v, hpar, y, (h.binds v y hb).1, rfl⟩, hov⟩
+        exact ⟨t, ht, rfl, hin, ((hd d hd1).2 t hsh ⟨v, y, hpar, hb, hov⟩).congr hfl⟩
       · rw [hh.kept p hkp hdg] at hp
         obtain ⟨t', ht', hr, hin', hdc⟩ := hg.join t v y p hpar hb ht hin hp
         exact ⟨t', ht', hr, hin', hdc.congr hfl⟩

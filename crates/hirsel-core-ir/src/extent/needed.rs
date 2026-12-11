@@ -348,10 +348,7 @@ pub(super) fn preserve_fills(
                     }
                 };
                 for kept in &sig.anchors {
-                    let KeptFrom::Place(j) = kept.from else {
-                        continue;
-                    };
-                    if let Some(src) = param_arg(j) {
+                    if let Some(src) = param_arg(kept.from.parameter()) {
                         mark_arg(src, escapes, &mut fill_slot);
                     }
                     let target = match kept.into {

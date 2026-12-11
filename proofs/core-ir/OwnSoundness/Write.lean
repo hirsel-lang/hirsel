@@ -501,7 +501,7 @@ theorem dead_sound {P : Prog} {σ σ1 : Store} {s : AState} {slot : Nat} (hwf : 
           mem_expand.mpr ⟨v, hpar, y', (h.binds v y' hbv).1, rfl⟩,
           overlap_of_inside hin' hin⟩⟩))⟩
     · obtain ⟨h1, h2⟩ := invalidate_dcur hwf h (fun _ hb => hb) hd
-      exact ⟨h1.mono hsub, fun t ht => (h2 t ht).mono hsub⟩
+      exact ⟨h1.mono hsub, fun t ht hb => (h2 t ht hb).mono hsub⟩
   refine Abs.revived (fun _ => False) hb rfl rfl rfl (fun _ _ => rfl) (fun _ _ hh => hh)
     (fun _ _ _ _ _ hd => hd) (fun _ _ => rfl) (fun _ _ hR => hR.elim)
     (fun _ _ _ _ hR => hR.elim) (fun k hk hl => ?_) (fun _ hs => hs)

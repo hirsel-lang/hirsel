@@ -452,9 +452,11 @@ impl Own<'_> {
         let mut next = 0;
         while let Some(&q) = seen.get(next) {
             self.mark(now, q, |s| dropped(s, true), false);
-            // A join that may be the view dangles with it.
+            // A join that may currently be bound to the view dangles with it.
             for &t in &self.shadow[q] {
-                self.mark(now, t, |s| dropped(s, true), false);
+                if self.may_bind(now, q, t) {
+                    self.mark(now, t, |s| dropped(s, true), false);
+                }
             }
             self.enqueue(now, &self.lent[q], seen);
             next += 1;

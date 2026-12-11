@@ -363,3 +363,186 @@ fn relay(c: bool, take spare: Refusal, mut out: List[Event]) {
 "#;
     lower_and_check(source);
 }
+
+#[test]
+fn slice_in_match_arm_then_take_repro() {
+    let source = r#"
+type Err =
+    Invalid(String)
+    | Storage
+
+type Args {
+    id: String,
+    session_cookie: String,
+    name: String,
+    slug: Option[String],
+}
+
+type CreateArgs {
+    id: String,
+    slug: String,
+    name: String,
+    creator_user_id: String,
+    creator_label: String,
+    jwks_json: String,
+}
+
+type Board {
+    id: String,
+    slug: String,
+    name: String,
+}
+
+fn trim_view(s: String) -> View[String] in s {
+    string.slice(s, 0u64, string.byte_len(s))
+}
+
+fn verify(take cookie: String) -> Result[(String, bool), Err] {
+    Ok((take cookie, false))
+}
+
+fn check_can(user_id: String) -> Result[(), Err] {
+    if string.byte_len(user_id) == 0u64 {
+        return Error(Storage)
+    }
+    Ok(())
+}
+
+fn clean_line(take raw: String) -> Option[String] {
+    Some(take raw)
+}
+
+fn resolve_user(user_id: String) -> Result[(String, bool), Err] {
+    Ok((string.from(user_id), false))
+}
+
+fn valid_hex_id(s: String) -> bool {
+    string.byte_len(s) >= 10u64
+}
+
+fn valid_slug(s: String) -> bool {
+    string.byte_len(s) > 0u64
+}
+
+fn slugify(raw: String) -> String {
+    string.from(raw)
+}
+
+fn fetch(key: String) -> Result[Option[String], String] {
+    if string.byte_len(key) == 0u64 {
+        return Error(string.from("empty"))
+    }
+    Ok(Some(string.from("hit")))
+}
+
+fn child_issuer() -> Result[String, Err] {
+    Ok(string.from("iss"))
+}
+
+fn create_board(take args: CreateArgs, take issuer: String) -> Result[Board, Err] {
+    let _ = string.byte_len(issuer)
+    let CreateArgs(
+        id: take id,
+        slug: take slug,
+        name: take name,
+        creator_user_id: _,
+        creator_label: _,
+        jwks_json: _,
+    ) = take args
+    Ok(Board(id: take id, slug: take slug, name: take name))
+}
+
+fn upsert(id: String, slug: String, name: String) -> Result[(), Err] {
+    let _ = string.byte_len(id) + string.byte_len(slug) + string.byte_len(name)
+    Ok(())
+}
+
+fn session_create_board_entry(take a: Args) -> Result[Board, Err] {
+    let Args(
+        id: take board_id,
+        session_cookie: take cookie,
+        name: take raw_name,
+        slug: take slug_opt,
+    ) = take a
+    let (take user_id, _) = verify(take cookie)?
+    let _ = check_can(string.from(user_id))?
+    let Some(take clean_name) = clean_line(take raw_name) else {
+        return Error(Invalid(string.from("invalid board name")))
+    }
+    if string.byte_len(clean_name) == 0u64 {
+        return Error(Invalid(string.from("board name is required")))
+    }
+    let (take creator_label, _) = resolve_user(string.from(user_id))?
+    if !valid_hex_id(board_id) {
+        return Error(Invalid(string.from("invalid board ID")))
+    }
+    let base_slug = match take slug_opt {
+        Some(take s) if string.byte_len(trim_view(s)) > 0u64 => {
+            let trimmed = string.from(trim_view(s))
+            if !valid_slug(trimmed) {
+                return Error(Invalid(string.from("invalid board slug")))
+            }
+            take trimmed
+        },
+        _ => slugify(string.from(clean_name)),
+    }
+    let final_slug = match fetch(string.from(base_slug)) ?=> |_| Storage {
+        None => take base_slug,
+        Some(_) => {
+            let mut suff = string.from(base_slug)
+            string.push(mut suff, "-")
+            string.push(mut suff, string.slice(board_id, 4u64, 10u64))
+            take suff
+        },
+    }
+    let jwks_json = match fetch(string.from("jwks")) ?=> |_| Storage {
+        Some(take j) => take j,
+        None => string.from("{\"keys\":[]}"),
+    }
+    let child_issuer = child_issuer()?
+    let board = create_board(
+        CreateArgs(
+            id: take board_id,
+            slug: take final_slug,
+            name: take clean_name,
+            creator_user_id: take user_id,
+            creator_label: take creator_label,
+            jwks_json: take jwks_json,
+        ),
+        take child_issuer,
+    )?
+    let _ = upsert(string.from(board.id), string.from(board.slug), string.from(board.name))?
+    Ok(take board)
+}
+
+fn reversed_arms_and_nested_slice_then_take(
+    choice: Option[u64],
+    nested: Option[u64],
+    take board_id: String,
+    take raw: Bytes,
+) -> (String, String, Bytes, Bytes) {
+    let base = string.from("base")
+    let label = match choice {
+        Some(_) => {
+            let mut s = string.from(base)
+            match nested {
+                Some(_) => string.push(mut s, string.slice(board_id, 4u64, 10u64)),
+                None => string.push(mut s, string.slice(board_id, 0u64, 4u64)),
+            }
+            take s
+        },
+        None => take base,
+    }
+    let copied_bytes = match nested {
+        None => clone(raw),
+        Some(_) => {
+            let mut b: Bytes = list.new()
+            list.append(mut b, list.slice(raw, 1u64, 4u64))
+            take b
+        },
+    }
+    (take board_id, take label, take raw, take copied_bytes)
+}
+"#;
+    lower_and_check(source);
+}

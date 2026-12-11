@@ -539,11 +539,18 @@ def mark (P : Prog) (s : AState) (Q : List Pl) (f : Bits → Bits) (strong : Boo
         else s.bits x
       | none => s.bits x }
 
-/-- `own.rs` `invalidate`: each dest reached, and each join place that may be it, may be
-dropped. -/
+/-- Every pairing must allow the join to be bound to the place on this path. -/
+def mayBind (P : Prog) (s : AState) (q t : Pl) : Bool :=
+  (List.range P.cells.length).all fun i =>
+    match P.cells[i]? with
+    | some (.bind q' t' _ _) => !(q' == q && t' == t) || (s.bits i).anyD
+    | _ => true
+
+/-- `own.rs` `invalidate`: each dest reached, and each join place that may be bound to it,
+may be dropped. -/
 def invalidate (P : Prog) (s : AState) (seed : Borrow → Bool) : AState :=
   let R := reach P s.lend seed
-  mark P s (R ++ R.flatMap P.shadow) Bits.drops false
+  mark P s (R ++ R.flatMap fun d => (P.shadow d).filter (mayBind P s d)) Bits.drops false
 
 /-- `own.rs` `drop`. -/
 def dropPlace (P : Prog) (s : AState) (q : Pl) (strong : Bool) : AState :=
@@ -594,13 +601,6 @@ def Prog.own (P : Prog) (a : Nat) : List Pl :=
   match P.jname a with
   | some r => if !r.cut && P.tracked.contains r then [r] else []
   | none => []
-
-/-- Every pairing must allow the join to be bound to the dropped place on this path. -/
-def mayBind (P : Prog) (s : AState) (q t : Pl) : Bool :=
-  (List.range P.cells.length).all fun i =>
-    match P.cells[i]? with
-    | some (.bind q' t' _ _) => !(q' == q && t' == t) || (s.bits i).anyD
-    | _ => true
 
 /-- `own_flow.rs` `drop_shadows`'s `finer`: join place `u` is a finer place of `t`'s join,
 and from every place the join may point at where `t` reaches `q`, `u` lies whole over

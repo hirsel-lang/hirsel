@@ -433,6 +433,11 @@ pub(super) const TESTS: &[(&str, &str, fn())] = &[
         own_view::a_drop_through_a_join_reads_what_the_join_is_bound_to,
     ),
     (
+        "own_view",
+        "invalidate_respects_join_binding",
+        own_view::invalidate_respects_join_binding,
+    ),
+    (
         "own_windows",
         "mutable_call_compares_byte_windows_of_one_record",
         own_windows::mutable_call_compares_byte_windows_of_one_record,

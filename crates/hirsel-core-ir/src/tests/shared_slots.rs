@@ -250,3 +250,155 @@ b0(v0: ptr(place t1)):
         );
     }
 }
+
+/// Bug (Figments G-145, `session_create_board_entry`): an anchored view call
+/// (`dest view t0 in (0)`, e.g. `string.slice(board_id, 4, 10)`) writes into a
+/// temporary slot in one arm of a `match`, while the other arm writes into a
+/// slot joined into `*v`. `share_slots` must keep the anchored call's destination
+/// apart from the join arm so dropping the anchor later never invalidates `*v`.
+#[test]
+fn shared_slots_keep_anchored_call_dest_apart_from_join_arm() {
+    let mut m = load(
+        "anchored_dest_join",
+        r#"core v1
+type t0 = resource "p@0/m/R" drop f1 { id: u64 }
+sig g0 = (bool, &take t0) -> () dest t0
+sig g1 = (borrow mut(node t0)) -> ()
+sig g2 = (&view t0) -> () dest view t0 in (0)
+sig g3 = () -> () dest t0
+inst n0 = p@0/m/f [] []
+inst n1 = p@0/m/R [] []
+inst n2 = p@0/m/slice [] []
+inst n3 = p@0/m/mk [] []
+fn f0 = n0 g0 {
+  slot s0 = t0
+  slot s1 = t0
+  slot s2 = t0
+  slot s3 = t0
+  addr a0 = v0 : t0
+  addr a1 = v2 : t0
+  addr a2 = s0 : t0
+  addr a3 = s1 : t0
+  addr a4 = s2 : t0
+  addr a5 = s3 : t0
+  addr a6 = v5 : t0
+b0(v0: ptr(place t0), v1: bool, v2: ptr(place t0)):
+  live s0
+  address a1
+  address a2
+  copy a2, a1, whole move
+  branch v1, b1, b2
+b1:
+  live s1
+  address a3
+  call f2 g2 (&a3, &a2)
+  dead s1
+  live s3
+  address a5
+  call f3 g3 (&a5)
+  v3: ptr(place t0) = pointer a5
+  jump b3(v3)
+b2:
+  live s2
+  address a4
+  call f3 g3 (&a4)
+  v4: ptr(place t0) = pointer a4
+  jump b3(v4)
+b3(v5: ptr(place t0)):
+  drop a2 t0
+  dead s0
+  address a0
+  address a6
+  copy a0, a6, whole move
+  return
+}
+fn f1 = n1 g1 extern
+fn f2 = n2 g2 extern
+fn f3 = n3 g3 extern
+"#,
+    );
+    wf::module(&m).expect("unshared body is well formed");
+    let before = m.functions[0].body.as_ref().unwrap().slots.len();
+    crate::extent::share_slots(m.functions[0].body.as_mut().unwrap(), &m.signatures);
+    let body = m.functions[0].body.as_ref().unwrap();
+    assert_eq!(
+        body.slots.len(),
+        before,
+        "anchored call dest s1 must not merge with join arm s2"
+    );
+    wf::module(&m).expect("sharing keeps anchored call dest apart from join arm");
+}
+
+/// Law: a region-anchored call (`keep (result from region 0)`) in one arm of a
+/// branch must not share its destination slot with an unrelated slot in the other
+/// arm that survives `region_close`.
+#[test]
+fn shared_slots_keep_region_anchored_call_dest_apart() {
+    let mut m = load(
+        "region_anchored_dest_join",
+        r#"core v1
+type t0 = scoped "View" { data: view seq u8 }
+pointee p0 = token region
+sig g0 = (bool) -> ()
+sig g1 = (borrow view p0) -> () dest t0 keep (result from region 0)
+inst n0 = p@0/m/f [] []
+inst n1 = p@0/m/reg_view [] []
+fn f0 = n0 g0 {
+  slot s0 = t0
+  slot s1 = t0
+  slot s2 = t0
+  slot s3 = t0
+  addr a0 = s0 : t0
+  addr a1 = s1 : t0
+  addr a2 = s2 : t0
+  addr a3 = v4 : t0
+  addr a4 = s3 : t0
+b0(v0: bool):
+  v1: ptr p0 = region_open
+  branch v0, b1, b2
+b1:
+  live s0
+  address a0
+  call f1 g1 (&a0, v1)
+  dead s0
+  live s2
+  address a2
+  carrier a2 empty
+  v2: ptr(place t0) = pointer a2
+  jump b3(v2)
+b2:
+  live s1
+  address a1
+  carrier a1 empty
+  v3: ptr(place t0) = pointer a1
+  jump b3(v3)
+b3(v4: ptr(place t0)):
+  region_close v1
+  live s3
+  address a3
+  address a4
+  copy a4, a3, whole
+  dead s3
+  return
+}
+fn f1 = n1 g1 extern
+"#,
+    );
+    wf::module(&m).expect("unshared body is well formed");
+    let before = m.functions[0].body.as_ref().unwrap().slots.len();
+    crate::extent::share_slots(m.functions[0].body.as_mut().unwrap(), &m.signatures);
+    let body = m.functions[0].body.as_ref().unwrap();
+    assert_eq!(
+        body.addresses[0].base,
+        AddressBase::Slot(SlotId(0)),
+        "region-anchored dest s0 keeps its own home"
+    );
+    assert_ne!(
+        body.addresses[0].base,
+        body.addresses[1].base,
+        "region-anchored dest s0 must not merge with join arm s1 (slots: {} -> {})",
+        before,
+        body.slots.len()
+    );
+    wf::module(&m).expect("sharing keeps region-anchored call dest apart from join arm");
+}

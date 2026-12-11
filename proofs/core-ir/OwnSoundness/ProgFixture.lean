@@ -8286,6 +8286,172 @@ set_option maxRecDepth 100000 in
 theorem «a_drop_through_a_join_reads_what_the_join_is_bound_to».«rewritten».accepted : Accepted «a_drop_through_a_join_reads_what_the_join_is_bound_to».«rewritten» :=
   ⟨«a_drop_through_a_join_reads_what_the_join_is_bound_to».«rewritten».start, by decide +kernel⟩
 
+/-- `invalidate_respects_join_binding/invalidate_unbound_join`: accepted. -/
+def «invalidate_respects_join_binding».«invalidate_unbound_join» : Prog where
+  slots := 4
+  roots := 6
+  views := [false, false]
+  joins := [4]
+  under := fun
+    | 0 => [⟨4, [], false⟩]
+    | 1 => [⟨5, [], false⟩]
+    | 4 => [⟨1, [], false⟩, ⟨2, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨5, [], false⟩]
+    | 2 => [⟨1, [], false⟩]
+    | 3 => [⟨2, [], false⟩]
+    | 4 => [⟨1, [], false⟩, ⟨2, [], false⟩]
+    | 5 => [⟨3, [], false⟩]
+    | _ => []
+  base := fun
+    | 1 => some (1, ⟨[], false⟩)
+    | 4 => some (4, ⟨[], false⟩)
+    | _ => none
+  sole := fun _ => false
+  tracked := [⟨5, [], false⟩, ⟨1, [], false⟩, ⟨0, [], false⟩, ⟨2, [], false⟩, ⟨6, [], false⟩]
+  cells := [.pair ⟨5, [], false⟩ none,
+    .pair ⟨1, [], false⟩ none,
+    .pair ⟨0, [], false⟩ none,
+    .pair ⟨2, [], false⟩ none,
+    .pair ⟨6, [], false⟩ none,
+    .pair ⟨1, [], false⟩ (some 3),
+    .bind ⟨1, [], false⟩ ⟨6, [], false⟩ 1 none,
+    .bind ⟨1, [], false⟩ ⟨6, [], false⟩ 5 (some 3),
+    .bind ⟨2, [], false⟩ ⟨6, [], false⟩ 3 none]
+  borrows := [⟨[⟨1, [], false⟩], [⟨0, [], false⟩]⟩]
+  reads := [3]
+  blocks := [
+    ⟨[
+      ⟨[.begin 0], none, false⟩,
+      ⟨[.use 1, .drop 1, .write 0], none, false⟩,
+      ⟨[.begin 1], none, false⟩,
+      ⟨[.write 2, .use 0, .lend 0], none, false⟩,
+      ⟨[.begin 2], none, false⟩,
+      ⟨[.write 3], none, false⟩,
+      ⟨[.begin 3, .flag 3 none], none, false⟩,
+    ], .other [] [⟨1, [], []⟩, ⟨2, [], []⟩]⟩,
+    ⟨[
+      ⟨[.write 5, .flag 3 (some true)], none, false⟩,
+    ], .other [] [⟨3, [(4, .at ⟨1, [], false⟩)], []⟩]⟩,
+    ⟨[
+      ⟨[.write 5, .flag 3 (some false)], none, false⟩,
+    ], .other [] [⟨3, [(4, .at ⟨2, [], false⟩)], []⟩]⟩,
+    ⟨[
+      ⟨[.use 5, .fresh 0], none, false⟩,
+    ], .flagBranch 0 ⟨4, [], []⟩ ⟨5, [], []⟩⟩,
+    ⟨[
+      ⟨[.drop 2], none, true⟩,
+    ], .other [] []⟩,
+    ⟨[
+      ⟨[.drop 0], none, true⟩,
+      ⟨[.use 4, .drop 4, .write 1], none, false⟩,
+    ], .other [] []⟩,
+  ]
+  owned := []
+  nulls := []
+
+/-- `solve`'s block start states. -/
+def «invalidate_respects_join_binding».«invalidate_unbound_join».start : Nat → Option AState := table «invalidate_respects_join_binding».«invalidate_unbound_join» [
+    some ⟨[3, 3, 3, 3, 3, 3, 3, 3, 3], [false], [true], [false, false, false, false, false], [], []⟩,
+    some ⟨[12, 3, 3, 3, 3, 3, 3, 3, 3], [true], [true], [false, false, false, false, false], [], []⟩,
+    some ⟨[12, 3, 3, 3, 3, 3, 3, 3, 3], [true], [true], [false, false, false, false, false], [], []⟩,
+    some ⟨[12, 3, 3, 3, 3, 3, 15, 6, 15], [true], [true], [false, false, false, false, false], [], []⟩,
+    some ⟨[12, 3, 3, 3, 3, 1, 15, 4, 15], [true], [false], [false, false, false, false, false], [], []⟩,
+    some ⟨[12, 3, 3, 3, 3, 2, 15, 2, 15], [true], [false], [false, false, false, false, false], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «invalidate_respects_join_binding».«invalidate_unbound_join».accepted : Accepted «invalidate_respects_join_binding».«invalidate_unbound_join» :=
+  ⟨«invalidate_respects_join_binding».«invalidate_unbound_join».start, by decide +kernel⟩
+
+/-- `invalidate_respects_join_binding/invalidate_bound_join`: refused at `b4`, faulting [.useAfterDrop, .danglingView]. -/
+def «invalidate_respects_join_binding».«invalidate_bound_join» : Prog where
+  slots := 4
+  roots := 6
+  views := [false, false]
+  joins := [4]
+  under := fun
+    | 0 => [⟨4, [], false⟩]
+    | 1 => [⟨5, [], false⟩]
+    | 4 => [⟨1, [], false⟩, ⟨2, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨5, [], false⟩]
+    | 2 => [⟨1, [], false⟩]
+    | 3 => [⟨2, [], false⟩]
+    | 4 => [⟨1, [], false⟩, ⟨2, [], false⟩]
+    | 5 => [⟨3, [], false⟩]
+    | _ => []
+  base := fun
+    | 1 => some (1, ⟨[], false⟩)
+    | 4 => some (4, ⟨[], false⟩)
+    | _ => none
+  sole := fun _ => false
+  tracked := [⟨5, [], false⟩, ⟨0, [], false⟩, ⟨1, [], false⟩, ⟨2, [], false⟩, ⟨6, [], false⟩]
+  cells := [.pair ⟨5, [], false⟩ none,
+    .pair ⟨0, [], false⟩ none,
+    .pair ⟨1, [], false⟩ none,
+    .pair ⟨2, [], false⟩ none,
+    .pair ⟨6, [], false⟩ none,
+    .pair ⟨0, [], false⟩ (some 3),
+    .pair ⟨1, [], false⟩ (some 3),
+    .bind ⟨1, [], false⟩ ⟨6, [], false⟩ 2 none,
+    .bind ⟨1, [], false⟩ ⟨6, [], false⟩ 6 (some 3),
+    .bind ⟨2, [], false⟩ ⟨6, [], false⟩ 3 none]
+  borrows := [⟨[⟨1, [], false⟩], [⟨0, [], false⟩]⟩]
+  reads := [3]
+  blocks := [
+    ⟨[
+      ⟨[.begin 0], none, false⟩,
+      ⟨[.use 1, .drop 1, .write 0], none, false⟩,
+      ⟨[.begin 1], none, false⟩,
+      ⟨[.write 2, .use 0, .lend 0], none, false⟩,
+      ⟨[.begin 2], none, false⟩,
+      ⟨[.write 3], none, false⟩,
+      ⟨[.begin 3, .flag 3 none], none, false⟩,
+    ], .other [] [⟨1, [], []⟩, ⟨2, [], []⟩]⟩,
+    ⟨[
+      ⟨[.write 5, .flag 3 (some true)], none, false⟩,
+    ], .other [] [⟨3, [(4, .at ⟨1, [], false⟩)], []⟩]⟩,
+    ⟨[
+      ⟨[.write 5, .flag 3 (some false)], none, false⟩,
+    ], .other [] [⟨3, [(4, .at ⟨2, [], false⟩)], []⟩]⟩,
+    ⟨[
+      ⟨[.use 5, .fresh 0], none, false⟩,
+    ], .flagBranch 0 ⟨4, [], []⟩ ⟨5, [], []⟩⟩,
+    ⟨[
+      ⟨[.drop 0], none, true⟩,
+      ⟨[.use 4, .drop 4, .write 1], none, false⟩,
+      ⟨[.drop 2], none, true⟩,
+    ], .other [] []⟩,
+    ⟨[
+      ⟨[.drop 0], none, true⟩,
+    ], .other [] []⟩,
+  ]
+  owned := []
+  nulls := []
+
+/-- `solve`'s block start states. -/
+def «invalidate_respects_join_binding».«invalidate_bound_join».start : Nat → Option AState := table «invalidate_respects_join_binding».«invalidate_bound_join» [
+    some ⟨[3, 3, 3, 3, 3, 3, 3, 3, 3, 3], [false], [true], [false, false, false, false, false], [], []⟩,
+    some ⟨[12, 3, 3, 3, 3, 3, 3, 3, 3, 3], [true], [true], [false, false, false, false, false], [], []⟩,
+    some ⟨[12, 3, 3, 3, 3, 3, 3, 3, 3, 3], [true], [true], [false, false, false, false, false], [], []⟩,
+    some ⟨[12, 3, 3, 3, 3, 3, 3, 15, 6, 15], [true], [true], [false, false, false, false, false], [], []⟩,
+    some ⟨[12, 3, 3, 3, 3, 1, 1, 15, 4, 15], [true], [false], [false, false, false, false, false], [], []⟩,
+    some ⟨[12, 3, 3, 3, 3, 2, 2, 15, 2, 15], [true], [false], [false, false, false, false, false], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «invalidate_respects_join_binding».«invalidate_bound_join».refused : refuses «invalidate_respects_join_binding».«invalidate_bound_join» «invalidate_respects_join_binding».«invalidate_bound_join».start 4 = true := by
+  decide +kernel
+
+set_option maxRecDepth 100000 in
+theorem «invalidate_respects_join_binding».«invalidate_bound_join».rejected : ¬ Accepted «invalidate_respects_join_binding».«invalidate_bound_join» :=
+  rejected_of_faults (ks := [.useAfterDrop, .danglingView]) (fuel := 40) (by decide +kernel)
+
 /-- `a_rows_borrow_words_are_proven_apart_where_they_are_filled/ro_overlap`: accepted. -/
 def «a_rows_borrow_words_are_proven_apart_where_they_are_filled».«ro_overlap» : Prog where
   slots := 2
@@ -8869,6 +9035,9 @@ theorem verdicts :
     ¬ Accepted «a_drop_through_a_join_follows_the_flag_of_the_join_moved_into_it».«kept» ∧
     refuses «a_drop_through_a_join_reads_what_the_join_is_bound_to».«bound» «a_drop_through_a_join_reads_what_the_join_is_bound_to».«bound».start 3 = true ∧
     Accepted «a_drop_through_a_join_reads_what_the_join_is_bound_to».«rewritten» ∧
+    Accepted «invalidate_respects_join_binding».«invalidate_unbound_join» ∧
+    refuses «invalidate_respects_join_binding».«invalidate_bound_join» «invalidate_respects_join_binding».«invalidate_bound_join».start 4 = true ∧
+    ¬ Accepted «invalidate_respects_join_binding».«invalidate_bound_join» ∧
     Accepted «a_rows_borrow_words_are_proven_apart_where_they_are_filled».«ro_overlap» ∧
     Accepted «a_rows_borrow_words_are_proven_apart_where_they_are_filled».«mut_one_hop_apart» ∧
     Accepted «a_mut_argument_cannot_overlap_a_view_in_another_arguments_row».«slice_apart» ∧
@@ -9079,6 +9248,9 @@ theorem verdicts :
     «a_drop_through_a_join_follows_the_flag_of_the_join_moved_into_it».«kept».rejected,
     «a_drop_through_a_join_reads_what_the_join_is_bound_to».«bound».refused,
     «a_drop_through_a_join_reads_what_the_join_is_bound_to».«rewritten».accepted,
+    «invalidate_respects_join_binding».«invalidate_unbound_join».accepted,
+    «invalidate_respects_join_binding».«invalidate_bound_join».refused,
+    «invalidate_respects_join_binding».«invalidate_bound_join».rejected,
     «a_rows_borrow_words_are_proven_apart_where_they_are_filled».«ro_overlap».accepted,
     «a_rows_borrow_words_are_proven_apart_where_they_are_filled».«mut_one_hop_apart».accepted,
     «a_mut_argument_cannot_overlap_a_view_in_another_arguments_row».«slice_apart».accepted,
