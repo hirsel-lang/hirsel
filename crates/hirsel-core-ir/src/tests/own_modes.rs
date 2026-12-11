@@ -398,3 +398,194 @@ b0(v0: ptr(place t0)):
         Err(Some(RefusalKind::WriteThroughShared))
     );
 }
+
+#[test]
+fn view_capture_respects_holder_barrier_without_weakening_view_storage() {
+    // Reading a box holder word out of a `view ptr` capture (as inlined `cell.with`
+    // and `cell.replace` do) crosses a holder barrier, so mutating or lending the
+    // box payload is permitted while mutating the captured cell's own holder word
+    // or a captured carrier's storage remains refused.
+    let cell_via_read = r#"core v1
+type t0 = own "Leaf" { n: u64 }
+type t1 = own "Cell" { node: box t0 }
+pointee p0 = place t1
+pointee p1 = node box t0
+pointee p2 = place t0
+type t2 = scoped "Env" { cell: view ptr p0 }
+sig g0 = (&view t2) -> ()
+sig g1 = (borrow mut p2) -> ()
+inst n0 = app@1/main/f [] []
+inst n1 = app@1/main/bump [] []
+fn f0 = n0 g0 {
+  addr a0 = v0 field 0 : ptr p0
+  addr a1 = v1 field 0 : ptr p1
+  addr a2 = v2 : t0
+  addr a3 = v3 field 0 : u64
+b0(v0: ptr(place t2)):
+  address a0
+  v1: ptr p0 = read a0
+  address a1
+  v2: ptr p1 = read a1
+  address a2
+  v3: ptr p2 = pointer a2
+  address a3
+  v4: u64 = const 7
+  store a3, v4
+  call f1 g1 (v3)
+  return
+}
+fn f1 = n1 g1 extern
+"#;
+    assert_eq!(own_refusal(cell_via_read), Ok(()));
+
+    let cell_via_deref = r#"core v1
+type t0 = own "Leaf" { n: u64 }
+type t1 = own "Cell" { node: box t0 }
+pointee p0 = place t1
+type t2 = scoped "Env" { cell: view ptr p0 }
+sig g0 = (&view t2) -> ()
+inst n0 = app@1/main/f [] []
+fn f0 = n0 g0 {
+  addr a0 = v0 field 0 : ptr p0
+  addr a1 = v1 field 0 deref field 0 : u64
+b0(v0: ptr(place t2)):
+  address a0
+  v1: ptr p0 = read a0
+  address a1
+  v2: u64 = const 9
+  store a1, v2
+  return
+}
+"#;
+    assert_eq!(own_refusal(cell_via_deref), Ok(()));
+
+    let overwrite_cell_holder_word = r#"core v1
+type t0 = own "Leaf" { n: u64 }
+type t1 = own "Cell" { node: box t0 }
+pointee p0 = place t1
+pointee p1 = node box t0
+type t2 = scoped "Env" { cell: view ptr p0 }
+sig g0 = (&view t2) -> ()
+inst n0 = app@1/main/f [] []
+fn f0 = n0 g0 {
+  addr a0 = v0 field 0 : ptr p0
+  addr a1 = v1 field 0 : ptr p1
+b0(v0: ptr(place t2)):
+  address a0
+  v1: ptr p0 = read a0
+  v2: ptr p1 = const 0x0
+  address a1
+  store a1, v2
+  return
+}
+"#;
+    assert_eq!(
+        own_refusal(overwrite_cell_holder_word),
+        Err(Some(RefusalKind::WriteThroughShared))
+    );
+
+    let spilled_capture_write = r#"core v1
+type t0 = own "List" { xs: seq u64 }
+pointee p0 = place t0
+type t1 = scoped "Env" { xs: view ptr p0 }
+sig g0 = (&view t1) -> ()
+inst n0 = app@1/main/f [] []
+fn f0 = n0 g0 {
+  slot s0 = ptr p0
+  slot s1 = ptr p0
+  addr a0 = v0 field 0 : ptr p0
+  addr a1 = s0 : ptr p0
+  addr a2 = s1 : ptr p0
+  addr a3 = v2 field 0 seq len : u64
+  addr a4 = v2 field 0 deref index v3 : u64
+b0(v0: ptr(place t1)):
+  live s0
+  live s1
+  address a0
+  v1: ptr p0 = read a0
+  address a1
+  store a1, v1
+  address a2
+  copy a2, a1, whole
+  v2: ptr p0 = read a2
+  v3: u64 = const 0
+  address a3
+  v4: u64 = read a3
+  v5: bool = lt v3, v4
+  branch v5, b1, b2
+b1:
+  address a4
+  v6: u64 = const 1
+  store a4, v6
+  dead s1
+  dead s0
+  return
+b2:
+  dead s1
+  dead s0
+  return
+}
+"#;
+    assert_eq!(
+        own_refusal(spilled_capture_write),
+        Err(Some(RefusalKind::WriteThroughShared))
+    );
+
+    let copied_capture_word_mut_call = r#"core v1
+type t0 = own "Item" { n: u64 }
+pointee p0 = place t0
+type t1 = scoped "Env" { item: view ptr p0 }
+sig g0 = (&view t1) -> ()
+sig g1 = (borrow mut p0) -> ()
+inst n0 = app@1/main/f [] []
+inst n1 = app@1/main/sink [] []
+fn f0 = n0 g0 {
+  slot s0 = ptr p0
+  addr a0 = v0 field 0 : ptr p0
+  addr a1 = s0 : ptr p0
+b0(v0: ptr(place t1)):
+  live s0
+  address a0
+  address a1
+  copy a1, a0, whole
+  v1: ptr p0 = read a1
+  call f1 g1 (v1)
+  dead s0
+  return
+}
+fn f1 = n1 g1 extern
+"#;
+    assert_eq!(
+        own_refusal(copied_capture_word_mut_call),
+        Err(Some(RefusalKind::WriteThroughShared))
+    );
+
+    let lent_view_pointer_write = r#"core v1
+type t0 = scoped "View" { p: ptr p0 }
+pointee p0 = place u64
+sig g0 = (&view t0, u64) -> ()
+inst n0 = app@1/main/f [] []
+fn f0 = n0 g0 {
+  slot s0 = t0
+  addr a0 = v0 : t0
+  addr a1 = s0 : t0
+  addr a2 = s0 field 0 : ptr p0
+  addr a3 = v2 : u64
+b0(v0: ptr(place t0), v1: u64):
+  live s0
+  address a0
+  address a1
+  copy a1, a0, whole lend
+  address a2
+  v2: ptr p0 = read a2
+  address a3
+  store a3, v1
+  dead s0
+  return
+}
+"#;
+    assert_eq!(
+        own_refusal(lent_view_pointer_write),
+        Err(Some(RefusalKind::WriteThroughShared))
+    );
+}

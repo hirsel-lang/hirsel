@@ -58,6 +58,45 @@ fn observed() -> u64 {
 }
 
 #[test]
+fn scoped_closure_capturing_cell_lowers_checked() {
+    let (program, names) = SourceProgram::lower(
+        r#"
+fn run_callback(f: scoped fn(u64) -> ()) {
+    f(10)
+    f(32)
+}
+
+fn observed() -> u64 {
+    let items: core.Cell[List[u64]] = cell.new(list.new())
+    let slot: core.Cell[Option[List[u64]]] = cell.new(Some(list.new()))
+    run_callback(scoped fn(n: u64) -> () {
+        cell.with(items, n, fn(mut xs: List[u64], take x: u64) {
+            list.push(mut xs, x)
+        })
+        match cell.replace(slot, None) {
+            Some(take xs) => {
+                cell.with(items, list.len(xs), fn(mut all: List[u64], take extra: u64) {
+                    list.push(mut all, extra)
+                })
+            },
+            None => (),
+        }
+    })
+    let final_items = cell.into_inner(take items)
+    final_items[0] + final_items[1] + final_items[2]
+}
+"#,
+        None,
+    );
+    let report = hirsel_core_eval::run(&program, names["observed"], &[], 1_000_000);
+    assert_eq!(
+        report.outcome,
+        hirsel_core_eval::Outcome::Returned(vec![42])
+    );
+    assert_eq!(report.used, 0);
+}
+
+#[test]
 fn every_front_run_case_lowers_checked() {
     let repo = hirsel_core_program_tests::repo();
     let paths = front_run_paths();

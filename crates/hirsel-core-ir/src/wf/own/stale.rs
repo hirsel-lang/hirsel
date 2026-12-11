@@ -196,13 +196,7 @@ impl Stale {
             requirements: Vec::new(),
             shared_places: Vec::new(),
             lends: Vec::new(),
-            view: Vec::new(),
         };
-        scratch.reserve(&mut ctx.view, nv)?;
-        ctx.view.resize(nv, false);
-        for (k, v) in entry.iter().enumerate() {
-            ctx.view[v.index()] = own.views.get(k).copied().unwrap_or(false);
-        }
         scratch.reserve(&mut ctx.read_of, nv)?;
         ctx.read_of.resize(nv, NONE);
         // The borrows: what a `pointer`, a pointer word read or a block parameter gives.
@@ -394,10 +388,17 @@ impl Stale {
             crate::wf::permission::shared_places(m, b, ats, modes, entry, &own.views, scratch)?;
         // Each borrow's places, and each word's or copy's: what kills reach.
         let mut vals: ByRoot<Id> = ByRoot::new();
-        let mut shared = Vec::new();
-        scratch.reserve(&mut shared, nv)?;
-        shared.resize(nv, false);
         let read_only = capture_words::read_only(m, b, ats, modes, l, scratch)?;
+        let shared = capture_words::shared_pointers(
+            m,
+            b,
+            ats,
+            modes,
+            l,
+            &shared_places,
+            &read_only,
+            scratch,
+        )?;
         let mut out = Vec::new();
         for v in 0..nv {
             if !matches!(b.values[v], Ty::Ptr(_)) {
@@ -406,9 +407,8 @@ impl Stale {
             scratch.check()?;
             out.clear();
             for o in &l.vals[v] {
-                ctx.resolve(o, 3, &mut out, &mut shared[v]);
+                ctx.resolve(o, 3, &mut out);
             }
-            shared[v] |= read_only.get(v).copied().unwrap_or(false);
             if borrow[v] {
                 for o in out.drain(..) {
                     vals.push(o, Id::Val(v as u32), scratch)?;
@@ -552,7 +552,8 @@ impl Stale {
             if written[a] || dropped[a] {
                 x.view_carrier = shared_places[a] == crate::wf::permission::Permission::ViewCarrier;
                 x.shared = shared_places[a] == crate::wf::permission::Permission::Frozen
-                    || modes.base[a].is_some_and(|v| shared[v.index()]);
+                    || (!ats[a].access.barrier
+                        && modes.base[a].is_some_and(|v| shared.get(v.index()) == Some(&true)));
                 x.shared_writes(
                     m,
                     b.addresses[a].ty,

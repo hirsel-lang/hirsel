@@ -115,8 +115,6 @@ pub(super) struct Sources<'a> {
     pub(super) stores: Vec<(usize, usize)>,
     /// Each `lend` copy: (to, from).
     pub(super) lends: Vec<(usize, usize)>,
-    /// Per value: whether it is a `view` parameter's pointer.
-    pub(super) view: Vec<bool>,
 }
 
 impl Sources<'_> {
@@ -124,11 +122,8 @@ impl Sources<'_> {
         projection::address(self.l, &self.projected, a)
     }
 
-    /// The places `o` may be, into `out`; `shared` when `o` was loaded out of a
-    /// scoped word in a `view` parameter's place or a `lend` copy of one. A
-    /// holder word's payload is not:
-    /// the view freezes the handle's own bytes, not what its box words own.
-    pub(super) fn resolve(&self, o: &Pl, depth: u8, out: &mut Vec<Pl>, shared: &mut bool) {
+    /// The places `o` may be, into `out`.
+    pub(super) fn resolve(&self, o: &Pl, depth: u8, out: &mut Vec<Pl>) {
         if !out.contains(o) {
             out.push(o.clone());
         }
@@ -147,24 +142,10 @@ impl Sources<'_> {
             return;
         };
         let words = &self.l.addrs[w as usize];
-        let mut sink = Vec::new();
-        for p in words {
-            if depth > 0 {
-                self.resolve(p, depth - 1, &mut sink, shared);
-            } else if !sink.contains(p) {
-                sink.push(p.clone());
-            }
-        }
-        // The word lies in a `view` parameter's place, directly or as a `lend`
-        // copy of it.
-        *shared |= sink.iter().any(|p| {
-            p.root
-                .checked_sub(self.slots)
-                .is_some_and(|r| self.view.get(r).copied().unwrap_or(false))
-        });
         if depth == 0 {
             return;
         }
+        let mut sink = Vec::new();
         for &(a, v) in &self.stores {
             let meets = self
                 .addr(a)
@@ -175,7 +156,7 @@ impl Sources<'_> {
             }
             for s in self.l.vals.get(v).into_iter().flatten() {
                 sink.clear();
-                self.resolve(s, depth - 1, &mut sink, shared);
+                self.resolve(s, depth - 1, &mut sink);
                 for r in &sink {
                     let p = extend(r, &o.steps, o.cut);
                     if !out.contains(&p) {

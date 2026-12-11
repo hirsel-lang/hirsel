@@ -389,9 +389,8 @@ pub(super) fn holds<'a>(
     scratch.reserve(&mut holds, ctx.stores.len() + ctx.lends.len())?;
     for &(a, v) in &ctx.stores {
         out.clear();
-        let mut sink = false;
         for o in l.vals.get(v).into_iter().flatten() {
-            ctx.resolve(o, 3, &mut out, &mut sink);
+            ctx.resolve(o, 3, &mut out);
         }
         if let Some(tokens) = regions.by_value.get(&v) {
             for &token in tokens {
