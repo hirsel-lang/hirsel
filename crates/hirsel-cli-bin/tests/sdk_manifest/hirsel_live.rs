@@ -248,6 +248,7 @@ pub fn main(args: Args, clock: Clock, random: Random, tasks: Tasks, net: Net, ou
         "live.hirsel",
     ]));
     assert!(gen_manifest.contains("name: \"local/place_sdk\""));
+    assert!(gen_manifest.contains("min_hirsel: \"0.5.0\""));
     assert!(gen_manifest.contains("(\"place.hirsel\", \"place\")"));
     assert!(gen_manifest.contains("(\"live.hirsel\", \"live\")"));
     assert!(!gen_manifest.contains("store"));
