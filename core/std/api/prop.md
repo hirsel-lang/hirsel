@@ -345,7 +345,7 @@ pub type CausalityConfig {
     label: Option[fn(String) -> u64]
 }
 pub fn causality_config(seed: u64) -> CausalityConfig
-pub type CutSample { cut: u64, hits: u64, trials: u64, rejected: u64 }
+pub type CutSample { cut: u64, hits: u64, completed: u64, requested: u64, rejected: u64 }
 pub type CausalDraw {
     draw_index: u64,
     value: u64,
@@ -380,11 +380,17 @@ pub fn format_causality(summary: CausalityReport, mut out: String)
 
 `draw_resumed` replays `prefix` verbatim through `g` and continues past it using a
 fresh deterministic stream derived from `(tail_seed, trial)`. `causality_tasks`
-evaluates `P(anomaly | prefix K)` over a coarse grid of cut lengths `K` in draw
-order (never wall time), bisects the smallest `K` with `P = 1`
-(`point_of_no_return`) and the largest `K` with `P = 0` (`last_zero`), refines
-positive-jump intervals inside the causal window, and ranks draws by descending
-probability jump (`delta_bps`). Set `CausalityConfig.label` to classify returned
+samples the failure rate over a coarse grid of cut lengths in draw order.
+The curve shows matching failures (`hits`), completed and requested trials,
+and rejected generation attempts. Only complete samples can nominate
+`point_of_no_return` (all hits) or `last_zero` (zero hits). The search estimates
+these boundaries by bisection. At the full tape, the verified replay supplies
+all requested hits because there are no tail draws to sample.
+
+The analysis refines positive jumps in the causal window and ranks draws by
+descending change in the observed failure rate (`delta_bps`). The ranked
+draws report completed trials as the rate denominator. Set
+`CausalityConfig.label` to classify returned
 error strings by anomaly class so fresh tails match the same failure class rather
 than the full trace. `shrink_causal_tasks` freezes the prefix at
 `point_of_no_return`, isolates essential draws via counterfactual single-draw
