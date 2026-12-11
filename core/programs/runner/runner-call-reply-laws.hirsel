@@ -840,3 +840,214 @@ fn call_reply_bounds(
         Error(())
     }
 }
+
+fn queue_burst_count(
+    take frame: Frame,
+    first: u64,
+    payload: Bytes,
+    frame_max: u64,
+) -> Result[u64, String] {
+    let codec: std.codec.Codec[Frame] = std.codec.of()
+    let mut encoded: Bytes = list.new()
+    result.unwrap(std.codec.encode(codec, mut encoded, frame))
+    assert(list.len(encoded) <= frame_max)
+    let Batch(_, _, _, _, _, _, take replies) = take frame else {
+        return Error("the writer failed to return numbered replies")
+    }
+    let mut next = first
+    for take reply in replies {
+        let QueueReply(position, send_id, handle, result: take answer, ..) = take reply
+        assert(position == next && send_id == next && handle == 11u64)
+        let Decided(Returned(raw)) = answer else {
+            return Error("the writer changed a numbered reply")
+        }
+        assert(raw == payload)
+        next += 1u64
+    }
+    assert(next > first)
+    Ok(next - first)
+}
+
+// Drive the ordered session writer and Place credit return with every reply ready before
+// the first poll. One Sent must free exactly the sends carried by that frame.
+fn queue_writer_burst(
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    sink: Telemetry,
+    depth: u64,
+    frame_max: u64,
+    payload: Bytes,
+) -> Result[(u64, u64), String] waits {
+    let mut rig = w3c_rig(tasks, clock, random, sink)
+    let name = store.StreamKey(caller: group_caller(rig), id: w3c_stream(rig, 0u32))
+    let binding = store.queue_binding([1u8; 16], [2u8; 16])
+    let QueueReady(
+        take owner,
+        _,
+        _,
+    ) = result
+        .unwrap(store.resume_queue(
+        mut rig.head.db,
+        name,
+        binding,
+        1u64,
+        7u64,
+        None,
+        None,
+        true,
+    )) else {
+        return Error("could not open the queue")
+    }
+    let (
+        release,
+        returned,
+    ): (Sender[CreditRelease], Receiver[CreditRelease]) = channel.new(2u64 * depth)
+    let (to, _events): (Sender[ServeInput], Receiver[ServeInput]) = channel.new(8u64)
+    let mut config = wire_defaults(1048576u64, std.http_origin.native_origin())
+    config.socket.max_frame = frame_max
+    rig
+        .owner
+        .origin = wire_service_generation(config, clock, tasks, string.new(), arc.new(list.new()))
+    let mut shared = law_wire_shared(tasks, clock, config, 1u64, to)
+    let reply_max = 64u64 + list.len(payload)
+    let amount = CreditAmount(calls: depth, byte_count: 40u64 * depth)
+    shared.ledger = place_credit(amount, depth, WIRE_SESSION_CEILING, WIRE_SESSION_CEILING)
+    let epoch = credit_join(
+        mut shared.ledger,
+        b"caller",
+        WindowWant(calls: int.narrow(depth), byte_count: amount.byte_count, head_bytes: 40u32),
+        one_reply_bound(reply_max),
+    )
+    let credit = new_credit_update()
+    let (wake, wakes): (Sender[WireEvent], Receiver[WireEvent]) = channel.new(2u64 * depth)
+    seat_store(
+        mut shared.owners,
+        epoch,
+        CreditOwner(state: latest.handle(credit), wake: wire_port(take wake)),
+    )
+    let _ = credit_publish_raises(mut shared.ledger, shared.owners, false)
+    let _ = result.unwrap(channel.try_receive(wakes))
+    rig.work.state.retained.announced = Some(latest.read(credit))
+    rig.work.state.retained.window = Some(take credit)
+    let mut wire = wire_ordered(epoch)
+    let digest = store.request_digest(b"entry", b"args")
+    for pos in 0u64 .. depth {
+        let QueueRun(
+            take reservation,
+        ) = result
+            .unwrap(store.admit_queue(
+            mut rig.head.db,
+            owner,
+            pos,
+            digest,
+            b"entry",
+            reply_max,
+        )) else {
+            return Error("queue position was not admitted")
+        }
+        let Committed(
+            receipt,
+        ) = result
+            .unwrap(store.conclude(
+            mut rig.head.db,
+            store.untried(take reservation),
+            result.unwrap(encode_runner_reply(Returned(clone(payload)))),
+            Resident,
+        )) else {
+            return Error("queue position was not decided")
+        }
+        result.unwrap(store.durable(mut rig.head.db, receipt.ticket))
+        assert(credit_arrived(
+            mut shared.ledger,
+            epoch,
+            CreditAmount(calls: 1u64, byte_count: 40u64),
+        ))
+        let CreditParts(
+            owner: take writer,
+            ..,
+        ) = credit_parts(release, epoch, pos, 40u64, int.narrow(reply_max), Some(digest))
+        let identity = QueueIdentity(owner: clone(owner), local: false, position: pos)
+        map.insert(mut wire.port.outstanding, pos, (clone(identity), true))
+        map.insert(mut wire.port.live, take identity, LiveQueueSend(digest, count: 1u64))
+        map.insert(mut wire.handles, pos, 11u64)
+        deque.push_back(
+            mut wire.staged,
+            QueueStaged(
+                position: Numbered(result.unwrap(store.queue_issue(rig.head.db, owner, pos))),
+                version: store.main_commit_version(rig.head.db),
+                payload: clone(receipt.reply),
+                credit: take writer,
+            ),
+        )
+    }
+    rig.work.state.retained.ordered = Some(box.new(take wire))
+    let mut head_returns: List[CreditRelease] = list.with_capacity(depth)
+    for _ in 0u64 .. depth {
+        list.push(mut head_returns, result.unwrap(channel.try_receive(returned)))
+    }
+    shared_released(mut shared, take head_returns)
+    assert(credit_available(shared.ledger, epoch) == NO_CREDIT)
+    let mut seen = 0u64
+    let mut batches = 0u64
+    let mut grants = 0u64
+    while seen < depth {
+        let rows = queue_burst_count(queue_law_writer(mut rig), seen, payload, frame_max)?
+        batches += 1u64
+        seen += rows
+        if let Error(Empty) = channel.try_receive(returned) {} else {
+            return Error("the writer released credit before Sent")
+        }
+        wire_sent(mut rig.owner, mut rig.work)
+        let mut writer_returns: List[CreditRelease] = list.with_capacity(rows)
+        while let Ok(take item) = channel.try_receive(returned) {
+            list.push(mut writer_returns, take item)
+        }
+        assert(list.len(writer_returns) == rows)
+        shared_released(mut shared, take writer_returns)
+        let _ = result.unwrap(channel.try_receive(wakes))
+        if let Error(Empty) = channel.try_receive(wakes) {} else {
+            return Error("one writer drain published several credit updates")
+        }
+        let Some(
+            Credit(got_epoch, grant),
+        ) = result.unwrap(wire_step(mut rig.owner, mut rig.work, WPoll(true))) else {
+            return Error("a client with spent credit did not get its grant back")
+        }
+        assert(
+            got_epoch == epoch
+                && grant.calls == depth + seen
+                && grant.byte_count == 40u64 * (depth + seen),
+        )
+        grants += 1u64
+    }
+    assert(credit_available(shared.ledger, epoch) == amount && map.len(shared.settling) == 0u64)
+    let WireShared(relay: take relay, ..) = take shared
+    let _ = task.cancel_join(take relay)
+    w3c_close(take rig)
+    Ok((batches, grants))
+}
+
+@test
+fn queue_writer_coalesces_replies_and_credit(
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    sink: Telemetry,
+) -> Result[(), String] waits {
+    let (
+        batches,
+        grants,
+    ) = queue_writer_burst(tasks, clock, random, sink, 40u64, 262144u64, b"accepted")?
+    if batches != 1u64 || grants != 1u64 {
+        return Error("40 ready replies used \(batches) Batch and \(grants) Credit frames")
+    }
+    assert(
+        queue_writer_burst(tasks, clock, random, sink, 1u64, 262144u64, b"accepted")?
+            == (1u64, 1u64),
+    )
+    let mut large: Bytes = list.with_capacity(4000u64)
+    list.fill(mut large, 4000u64, b'a')
+    assert(queue_writer_burst(tasks, clock, random, sink, 40u64, 65536u64, large)? == (3u64, 3u64))
+    Ok(())
+}

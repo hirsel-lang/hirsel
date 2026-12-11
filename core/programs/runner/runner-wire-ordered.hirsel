@@ -4,8 +4,8 @@ type WireOrdered: send {
     handles: Map[u64, u64],
     staged: Deque[QueueStaged],
     checking: Option[Receiver[List[QueueHandoff]]],
-    writing: Option[QueueWriting],
-    revoked: Option[QueueWriting],
+    writing: List[QueueWriting],
+    revoked: Deque[QueueWriting],
     retry_at: Option[u64],
 }
 
@@ -16,8 +16,8 @@ fn wire_ordered(epoch: u64) -> WireOrdered {
         handles: map.new(),
         staged: deque.new(),
         checking: None,
-        writing: None,
-        revoked: None,
+        writing: list.new(),
+        revoked: deque.new(),
         retry_at: None,
     )
 }
@@ -30,8 +30,13 @@ fn wire_end_argument[G: send](
     let ArgumentFailure(route: take route, credit: take credit) = take failure
     let id = credit.sequence
     match take route {
-        PartialStream(stream, p) => wire_funded_refusal(mut s, mut work, stream, p, Deadline, Some(take credit)),
-        PartialLocal(local) => wire_funded_local(mut s, mut work, local, Refused(Deadline), Some(take credit)),
+        PartialStream(
+            stream,
+            p,
+        ) => wire_funded_refusal(mut s, mut work, stream, p, Deadline, Some(take credit)),
+        PartialLocal(
+            local,
+        ) => wire_funded_local(mut s, mut work, local, Refused(Deadline), Some(take credit)),
         PartialQueue(handle, take identity, _) => {
             if option.is_none(work.state.retained.ordered) {
                 work.state.retained.ordered = Some(box.new(wire_ordered(credit.epoch)))
@@ -47,12 +52,15 @@ fn wire_end_argument[G: send](
                 }
                 map.insert(mut wire.port.outstanding, id, (take identity, false))
                 map.insert(mut wire.handles, id, handle)
-                deque.push_back(mut wire.staged, QueueStaged(
-                    position: take position,
-                    version: s.seat.last,
-                    payload: result.unwrap(encode_runner_reply(Refused(Deadline))),
-                    credit: take credit,
-                ))
+                deque.push_back(
+                    mut wire.staged,
+                    QueueStaged(
+                        position: take position,
+                        version: s.seat.last,
+                        payload: result.unwrap(encode_runner_reply(Refused(Deadline))),
+                        credit: take credit,
+                    ),
+                )
                 wire.retry_at = Some(host.mono_ns(s.origin.clock))
             }
             Ok(())
@@ -216,13 +224,7 @@ fn wire_post_ordered[G: send](
     }
 }
 
-fn ordered_wire_frame(wire: WireOrdered, unit: QueueWriting, base: u64) -> Result[Frame, u16] {
-    let QueueValue(row) = view unit else {
-        let QueueRevoked(id, _) = view unit else {
-            return Error(1011u16)
-        }
-        return Ok(Revoked(id))
-    }
+fn ordered_wire_reply(wire: WireOrdered, row: QueueStaged) -> Result[QueueReply, u16] {
     let id = row.credit.sequence
     let Some(handle) = map.get(wire.handles, id) else {
         return Error(1011u16)
@@ -243,26 +245,84 @@ fn ordered_wire_frame(wire: WireOrdered, unit: QueueWriting, base: u64) -> Resul
             }
         },
     }
-    let reply = QueueReply(
+    Ok(QueueReply(
         send_id: id,
         handle,
         epoch: store.queue_owner_epoch(identity.owner),
         position: identity.position,
         result: take result,
-    )
-    Ok(Batch(
-        order.max(base, row.version),
-        Holder,
-        0u64,
-        list.new(),
-        list.new(),
-        list.new(),
-        [take reply],
     ))
 }
 
-// Called only for a writable socket after pending Reset and content. Check one
-// physical unit with the Head. Sent retires its identity and the writer half.
+fn ordered_wire_batch(
+    mut wire: WireOrdered,
+    take checked: List[QueueHandoff],
+    base: u64,
+    maximum: u64,
+) -> Result[Option[Frame], u16] {
+    let mut replies: List[QueueReply] = list.with_capacity(list.len(checked))
+    let mut writing: List[QueueWriting] = list.with_capacity(list.len(checked))
+    let mut version = base
+    for take unit in checked {
+        match take unit {
+            WriteQueueUnit(QueueValue(take row)) => {
+                version = order.max(version, row.version)
+                list.push(mut replies, ordered_wire_reply(wire, row)?)
+                list.push(mut writing, QueueValue(take row))
+            },
+            WriteQueueUnit(take retired) => deque.push_back(mut wire.revoked, take retired),
+            AwaitQueuePrefix(take row) => deque.push_back(mut wire.staged, take row),
+            BeginQueueReset => return Error(1011u16),
+        }
+    }
+    if list.len(replies) == 0u64 {
+        return Ok(None)
+    }
+    let frame = Batch(version, Holder, 0u64, list.new(), list.new(), list.new(), take replies)
+    if wire_output_size(frame) > maximum {
+        return Error(1009u16)
+    }
+    wire.writing = take writing
+    Ok(Some(take frame))
+}
+
+fn ordered_reply_position(port: QueueSendPort, row: QueueStaged) -> u64 noalloc {
+    let (identity, _) = option.unwrap(map.get(port.outstanding, row.credit.sequence))
+    identity.position
+}
+
+fn take_ordered_rows(mut wire: WireOrdered, maximum: u64) -> List[QueueStaged] {
+    let count = order.min(deque.len(wire.staged), CREDIT_RETURN_BATCH)
+    let mut rows: List[QueueStaged] = list.with_capacity(count)
+    let mut room = int.saturating_sub(maximum, BATCH_HEADER_BYTES)
+    for _ in 0u64 .. count {
+        let size = {
+            let row = option.unwrap(deque.front(wire.staged))
+            QUEUE_REPLY_HEADER_BYTES
+                + match row.position {
+                    AlreadySettled(..) => bytes[u64],
+                    _ => list.len(row.payload),
+                }
+        }
+        if size > room && list.len(rows) != 0u64 {
+            break
+        }
+        room = int.saturating_sub(room, size)
+        list.push(mut rows, option.unwrap(deque.pop_front(mut wire.staged)))
+    }
+    // Ready receivers can be visited in any order. Head issues a queue's durable prefix in order.
+    let port = view wire.port
+    list.sort_stable(
+        mut rows,
+        scoped fn(a: QueueStaged, b: QueueStaged) -> Order {
+            order.compare(ordered_reply_position(port, a), ordered_reply_position(port, b))
+        },
+    )
+    take rows
+}
+
+// Poll only while writable. Authorize the rows of one frame together at Head,
+// then keep every writer credit until Front reports Sent.
 fn wire_ordered_output[G: send](
     s: WireSession[G],
     mut work: WireWork,
@@ -280,13 +340,8 @@ fn wire_ordered_handoff[G: send](
     if map.len(wire.port.outstanding) == 0u64 {
         return Ok(None)
     }
-    if option.is_some(wire.writing) {
+    if list.len(wire.writing) != 0u64 {
         return Ok(None)
-    }
-    if let Some(take revoked) = replace(mut wire.revoked, None) {
-        let frame = ordered_wire_frame(wire, revoked, s.seat.last)?
-        wire.writing = Some(take revoked)
-        return Ok(Some(take frame))
     }
     let now = host.mono_ns(s.origin.clock)
     wire.retry_at = Some(std.clock.deadline_after_ms(now, 10u64))
@@ -297,22 +352,25 @@ fn wire_ordered_handoff[G: send](
                 return Ok(None)
             },
             Error(_) => return Error(1013u16),
-            Ok(take received) => {
-                let mut units = take received
-                if list.len(units) != 1u64 {
-                    return Error(1011u16)
-                }
-                match option.unwrap(list.pop(mut units)) {
-                    WriteQueueUnit(take unit) => {
-                        let frame = ordered_wire_frame(wire, unit, s.seat.last)?
-                        wire.writing = Some(take unit)
-                        return Ok(Some(take frame))
-                    },
-                    AwaitQueuePrefix(take row) => deque.push_back(mut wire.staged, take row),
-                    BeginQueueReset => return Error(1011u16),
+            Ok(take checked) => {
+                let ready = ordered_wire_batch(
+                    mut wire,
+                    take checked,
+                    s.seat.last,
+                    s.origin.frame_max,
+                )?
+                if option.is_some(ready) {
+                    return Ok(take ready)
                 }
             },
         }
+    }
+    if let Some(take revoked) = deque.pop_front(mut wire.revoked) {
+        let QueueRevoked(id, _) = view revoked else {
+            return Error(1011u16)
+        }
+        wire.writing = [take revoked]
+        return Ok(Some(Revoked(id)))
     }
     let mut taken: List[u64] = list.new()
     for (id, reply) in wire.replies {
@@ -328,7 +386,8 @@ fn wire_ordered_handoff[G: send](
     for id in taken {
         let _ = map.remove(mut wire.replies, id)
     }
-    let Some(take row) = deque.pop_front(mut wire.staged) else {
+    let rows = take_ordered_rows(mut wire, s.origin.frame_max)
+    if list.len(rows) == 0u64 {
         return Ok(None)
     }
     let LifecycleHead(head) = view s.head else {
@@ -339,7 +398,7 @@ fn wire_ordered_handoff[G: send](
         .new(QueueWriteRequest(
         wake: Some(wire_me(s)),
         reset: false,
-        rows: [take row],
+        rows: take rows,
         writer: take to,
     )))
     match channel.try_send(head, take cmd) {
@@ -349,7 +408,9 @@ fn wire_ordered_handoff[G: send](
         Error(Full(CheckQueueWrite(take request))) => {
             let QueueWriteRequest(rows: take bounced, ..) = box.unbox(take request)
             let mut rows = take bounced
-            deque.push_front(mut wire.staged, option.unwrap(list.pop(mut rows)))
+            while let Some(take row) = list.pop(mut rows) {
+                deque.push_front(mut wire.staged, take row)
+            }
         },
         _ => return Error(1013u16),
     }
@@ -440,7 +501,9 @@ fn wire_resume_queue[G: send](
     )
     let (to, answer): (Sender[store.QueueResume], Receiver[store.QueueResume]) = channel.new(1u64)
     let watch = match map.get(work.state.retained.queue_handles, claim.stream) {
-        Some((_, owner, current)) if store.queue_owner_epoch(owner) == claim.epoch => latest.handle(current),
+        Some(
+            (_, owner, current),
+        ) if store.queue_owner_epoch(owner) == claim.epoch => latest.handle(current),
         _ => latest.new(arc.new(true)),
     }
     let request = wire_queue_claim(
@@ -489,7 +552,11 @@ fn wire_install_queue(
                     id
                 },
             }
-            map.insert(mut work.state.retained.queue_handles, stream, (handle, take owner, take watch))
+            map.insert(
+                mut work.state.retained.queue_handles,
+                stream,
+                (handle, take owner, take watch),
+            )
             Owned(handle, c, q)
         },
         QueueFenced => OwnershipLost,
