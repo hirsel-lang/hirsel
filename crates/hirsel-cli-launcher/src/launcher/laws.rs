@@ -101,8 +101,8 @@ fn images(dir: &Path, scripts: &[&str]) -> Scripts {
         .enumerate()
         .map(|(i, body)| {
             let path = dir.join(format!("image-{i}"));
-            fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            let script = format!("#!/bin/sh\n{body}\n");
+            hirsel_core_driver::executable::write(&path, script.as_bytes(), 0o755).unwrap();
             path
         })
         .collect();

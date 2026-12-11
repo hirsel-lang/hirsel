@@ -110,12 +110,13 @@ print("connected prepare endpoint")
         Request::Start(start)
     };
     let describing = role(Role::Describe(attempt(1)));
-    rig.ask(seated(1, Mode::Describe(attempt(1))));
+    rig.launcher.handle(seated(1, Mode::Describe(attempt(1))));
     let events = rig.until(|e| ended(e, &describing));
     answer_before_end(&events, describing, b"described".to_vec());
     let previewing = role(Role::Preview(attempt(2)));
     let old = b"old entries".to_vec();
-    rig.ask(seated(2, Mode::Preview(attempt(2), old.clone())));
+    rig.launcher
+        .handle(seated(2, Mode::Preview(attempt(2), old.clone())));
     let events = rig.until(|e| ended(e, &previewing));
     answer_before_end(&events, previewing, old);
     let preparing = role(Role::Prepare(attempt(3)));
@@ -130,12 +131,11 @@ print("connected prepare endpoint")
     let mut bytes = Vec::new();
     write_frame(&mut bytes, &command).unwrap();
     fs::write(work.join("row-command"), bytes).unwrap();
-    rig.ask(seated(
-        3,
-        Mode::Prepare(attempt(3), "export-1".into(), vec![0xf0]),
-    ));
+    let prepare = Mode::Prepare(attempt(3), "export-1".into(), vec![0xf0]);
+    rig.launcher.handle(seated(3, prepare));
     rig.until(|events| events.contains(&Event::Placed(preparing.clone(), ready.clone())));
-    rig.ask(Request::Command(preparing.clone(), command));
+    rig.launcher
+        .handle(Request::Command(preparing.clone(), command));
     let events = rig.until(|e| ended(e, &preparing));
     assert!(events.contains(&Event::Placed(preparing.clone(), completed)));
     let lines = held("prepare");
@@ -177,7 +177,7 @@ print("connected prepare endpoint")
         launch.args = vec!["app".into()];
         Request::Start(launch)
     };
-    rig.ask(forwarding(4, install));
+    rig.launcher.handle(forwarding(4, install));
     rig.until(|events| ended(events, &role(Role::Install(1))));
     assert_eq!(
         held("install"),
@@ -226,7 +226,7 @@ print("connected prepare endpoint")
         want
     };
     assert!(!work.join("retention-install").exists());
-    rig.ask(forwarding(
+    rig.launcher.handle(forwarding(
         4,
         Mode::Install(
             2,
@@ -290,7 +290,7 @@ print("connected prepare endpoint")
             [Event::InstalledHubBindings(child, table.to_vec())]
         );
     }
-    rig.ask(Request::Kill(serving(1)));
+    rig.launcher.handle(Request::Kill(serving(1)));
     rig.until(|e| ended(e, &serving(1)));
 }
 

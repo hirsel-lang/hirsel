@@ -283,8 +283,10 @@ fn children_inherit_only_their_allowlist() {
         check(&format!("application {n}"), seen, wanted);
         if binds {
             let bases = String::from_utf8(fs::read(workdir.join("bases")).unwrap()).unwrap();
+            // A Place backed by a local Store keeps its XDG bases outside the Store.
+            let scratch = rig.launcher.scratch_of(&group());
             let own = ["config", "cache", "data", "state"]
-                .map(|dir| format!("{}/.xdg/{dir}", workdir.display()));
+                .map(|dir| format!("{}/.xdg/{dir}", scratch.display()));
             assert_eq!(
                 bases.lines().collect::<Vec<_>>(),
                 own,

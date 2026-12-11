@@ -372,11 +372,10 @@ fn run_bounded(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
     fn script(root: &Path, body: &str) -> std::path::PathBuf {
         let path = root.join("describe-child");
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let script = format!("#!/bin/sh\n{body}\n");
+        hirsel_core_driver::executable::write(&path, script.as_bytes(), 0o700).unwrap();
         path
     }
 
@@ -463,10 +462,11 @@ mod tests {
             other => panic!("{other:?}"),
         }
         let child = script(root.path(), "printf 'more than twenty bytes of output'");
-        assert!(matches!(
-            describe_child(&child, 1, Duration::from_secs(1)),
-            Err(DescribeError::ResponseTooLarge)
-        ));
+        let result = describe_child(&child, 1, Duration::from_secs(1));
+        assert!(
+            matches!(result, Err(DescribeError::ResponseTooLarge)),
+            "{result:?}"
+        );
     }
 }
 
