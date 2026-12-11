@@ -39,6 +39,17 @@ returns `Ok(true)` once all `count` bytes arrive, `Ok(false)` if the stream ends
 before `count` bytes, or `Error(NetError)` on failure or timeout. `Ok(false)`
 and `Error` leave `out` at its entry length.
 
+## Host TCP defaults
+
+The native host sets `TCP_NODELAY` on every ordinary TCP `connect` and `accept`
+(and `SO_REUSEADDR` on IPv4 listeners / `IPV6_V6ONLY` on IPv6 sockets). On the
+TLS server accept path only, after handshake, it also sets `TCP_NOTSENT_LOWAT`
+to 16 KiB (16,384 bytes); plain TCP sockets and TLS client connections do not
+set `TCP_NOTSENT_LOWAT`. Treat these as native implementation defaults rather
+than portable caller rights ([NET-1](../../../docs/spec/net.md#net-1-socket-operation-declarations));
+UDP options and single-socket group ownership are specified separately in
+[NET-16](../../../docs/spec/net.md#net-16-udp-groups).
+
 ## Name lookup
 
 `std.net.lookup(n: Net, mut out: List[Ip], name: String, until: Until) -> Result[(), LookupError] waits`

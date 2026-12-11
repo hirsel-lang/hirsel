@@ -68,6 +68,16 @@ endpoint. The queries borrow the resource and return `Result[Addr, NetError]`.
 They `waits` because a served Net can supply the answer. A native TCP query
 reads the socket's address without waiting for network I/O.
 
+**Host TCP defaults.** These are native host implementation defaults, not portable
+caller-settable options. On every ordinary TCP `connect` and `accept`, the native host
+enables `TCP_NODELAY` (and sets `SO_REUSEADDR` on IPv4 listeners and `IPV6_V6ONLY` on
+IPv6 listeners and connects). On the TLS server accept path only, after the handshake
+completes, the native host also sets `TCP_NOTSENT_LOWAT` to 16 KiB (16,384 bytes) so
+unsent kernel buffers do not build ahead of urgent writes; it does **not** set
+`TCP_NOTSENT_LOWAT` on plain TCP sockets or TLS client connections. That path asymmetry
+is a current host default pending a typed `TcpOptions` surface. UDP sockets have their
+own options and single-socket group ownership ([NET-16](#net-16-udp-groups)).
+
 ### NET-7: Owned connections
 
 `net.split(take s: Socket) -> (ReadHalf, WriteHalf)` consumes the socket and

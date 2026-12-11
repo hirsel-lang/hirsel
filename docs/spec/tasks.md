@@ -617,8 +617,10 @@ action in one unit becomes visible in another.
 
 Replay refuses a unit that crosses a `Schedule`, `Sealer`, `Opener`, `HeaderMask`,
 `UdpSocket`, a foreign `Shared` holder whose payload holds owners, a `Secret` derived
-or unwrapped in another unit, a capability of virtual construction, or a `Net`, `Env`,
-`Exec` or `Cred` capability in a helper's entry, result or item. See
+or unwrapped in another unit, a capability of virtual construction (including a
+virtual-provider `Net`), or an `Env`, `Exec` or `Cred` capability in a helper's entry,
+result or item. A granted or narrowed `Net` crosses with its recorded rules installed
+under the receiving unit's arrival ordinal. See
 [What this build replays](../recording.md#replay-of-a-run-with-helpers). A test of units
 asserts only what holds for every count of inputs the unit can take at each point.
 

@@ -304,7 +304,14 @@ own rules. A waiting operation may observe cancellation. Tasks share nothing:
 channels carry values between tasks. To isolate work into a separate **unit** (no shared
 mutable memory, charging transferred `List`/`String` bytes to the helper's limit), use
 `task.spawn_unit` with `cross` payload and result types. Use `Shared[T]` to share immutable
-values between units.
+values between units:
+
+| Crossing type | Behaviour across units |
+| --- | --- |
+| `Bytes`, `String`, `List[T: cross]` | Copied and charged to the receiving unit |
+| `Shared[Bytes]` / `Shared[T]` | Live zero-copy holder; payload stays charged to its home unit ([replay note](recording.md#replay-of-a-run-with-helpers)) |
+| Whole native plain TCP `Socket` / `Listener` | Movable across units |
+| `ReadHalf` / `WriteHalf`, TLS, or virtual-provider sockets | Refused with `UnitSocket` ([FAIL-15](spec/failure.md#fail-15-run-stops)) |
 
 ```hirsel
 fn unit_len(take xs: List[u64]) -> u64 { list.len(xs) }

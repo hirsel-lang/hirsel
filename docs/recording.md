@@ -44,12 +44,16 @@ own failure. It is read and
 removed like `HIRSEL_RECORD`, works with recording on or off, and is under the same-observation
 rule below. A build without recording contains none of it.
 
-A program whose entry reaches a foreign function has no recording build
-([foreign code cannot be recorded](spec/foreign.md#ffi-8-a-program-that-reaches-foreign-code-is-never-recorded-replayed-or-reused)).
-Recording and replay commands refuse it before building, reading a tape or running native
-code: `hirsel tape replay` exits 2 with a refusal message, `hirsel test --replay` fails each
-foreign-reaching test alone, and `hirsel test --laws` runs those tests in the ordinary
-build and reports them as unobserved.
+A program whose entry reaches a **native** foreign function has no recording build
+([native foreign code cannot be recorded](spec/foreign.md#ffi-8-a-program-that-reaches-foreign-code-is-never-recorded-replayed-or-reused)).
+Checked native reach includes unexecuted paths. Recording and replay commands refuse a
+native-foreign-reaching program before building, reading a tape or running native code:
+`hirsel tape replay` exits 2 with a refusal message, `hirsel test --replay` fails each
+native-foreign-reaching test alone, and `hirsel test --laws` runs those tests in the ordinary
+build and reports them as unobserved. A program whose only foreign calls are to contained
+WebAssembly modules has a recording build and re-executes those modules during replay
+([FFI-14](spec/foreign.md#ffi-14-determinism-traps-and-replay)), though a contained `@test`
+taking a `Foreign` grant still cannot reuse a passing verdict across runs.
 
 `--release`, `--backend` and `--target` select the engine, optimisation and target of a
 recording build as they do for any other build.
@@ -1310,8 +1314,8 @@ What this build does not replay yet stops the replay with
 `replay: refused: WHY` and exit 2 for the whole replay, as a refusal at open does: an entry, result or item holding a `Schedule`, a
 `Sealer`, an `Opener`, a `HeaderMask`, a `UdpSocket`, a foreign `Shared` holder whose payload holds owners, or a `Secret` derived or unwrapped in another unit (its
 designation does not say whether the program held its parent's bytes); and an entry, result or item holding a capability of
-virtual construction or a `Net`, `Env`, `Exec` or `Cred` capability, whose rules the
-root's startup holds by its own ordinals. An arriving granted capability replays as its tag 5 snapshot, numbered where it arrives and granted on the receiving unit's own cell with the kind and stored bytes the snapshot carries, so its operations are checked against that unit's stream. An arriving `Secret` replays as its designation and
+virtual construction (including a virtual-provider `Net`) or an `Env`, `Exec` or `Cred` capability, whose rules the
+root's startup holds by its own ordinals. A granted or narrowed `Net` capability replays: its tag 5 snapshot carries its recorded rules and installs them under the receiving unit's arrival ordinal. Any other arriving granted capability replays as its tag 5 snapshot, numbered where it arrives and granted on the receiving unit's own cell with the kind and stored bytes the snapshot carries, so its operations are checked against that unit's stream. An arriving `Secret` replays as its designation and
 policy with no bytes behind it, as one holder with no charge: its charges stay with the
 unit that paid them, and only that unit's refund takes return them. An arriving `KeyShare`
 replays as its snapshot, numbered where it arrives, with no key and no charge: its

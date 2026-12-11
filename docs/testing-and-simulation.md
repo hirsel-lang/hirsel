@@ -73,7 +73,9 @@ fn power_cut(take d: Dir, take server: Task[std.sim.fs.Fs], seed: u64) -> std.si
 }
 ```
 
-Re-running a failing test with the same seed on the same build repeats the disk cut, task interleaving, and failure site step for step.
+Re-running a failing test with the same seed on the same build repeats the disk cut, task interleaving, and failure site step for step **within a single unit**.
+
+`--sim` determinism is currently **per-Unit**: tasks inside one unit share the seeded `std.sim` world and virtual clock, whereas cross-unit arrival order across `task.spawn_unit` is free until the simulated unit scheduler lands. A test that spawns multiple units must assert only what holds for every legal arrival order and count of inputs each unit can take at each point ([CONC-15](spec/tasks.md#conc-15-units)).
 
 ## Record and replay (`hirsel run --record`, `hirsel tape replay`)
 

@@ -41,3 +41,13 @@ If the host holds another stage, inspect the current operation with `hirsel op g
 ## Check the live release
 
 Open your HTTPS hostname in a browser. For this test deployment, run `hirsel dev token` in the original `notes` directory and paste the short-lived token into the sign-in form. Save a note and verify it appears in a second signed-in tab. For each later release, regenerate the bindings and review a new plan. See the [launch specification](spec/launch.md) for admission, Store preparation and cutovers.
+
+## Upgrade and connection-continuity guarantees
+
+Hirsel separates three distinct upgrade boundaries. None promises arbitrary root-process migration or cross-kernel live socket continuity:
+
+| Tier | What survives | What resets or closes | Spec |
+| --- | --- | --- | --- |
+| **1. Listener custody (parent / launcher)** | The parent keeps the public listening socket and its kernel backlog open across child swaps (`LISTEN_FDS` / ingress hand-off). | Established connections belong to the child that accepted them and end when that child stops. | [Launch](spec/launch.md#the-dev-supervisor) |
+| **2. Resident transport owner (`Loader`)** | A resident process or unit keeps established sockets and memory open while swapping typed guest logic via `code.checked` + `code.activate`. A failed check leaves the active generation serving. | Only the replaced guest generation is retired once no call references it. | [Packing](spec/packing.md#pack-14-typed-loader-and-code-slots) |
+| **3. Packed Runner switch & Fleet tenure** | Quiet Runner sessions whose `Wants` match the candidate rebind in place. | Other packed sessions finish granted jobs then close with WebSocket `1012` to reconnect. A Fleet tenure change resets `PlaceSessionStream` sessions bound to the old tenure. | [Packing](spec/packing.md#pack-15-resident-switch) · [Fleet](spec/fleet.md#flt-6-place-data-transport) |

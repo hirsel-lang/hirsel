@@ -7,6 +7,7 @@
 - [Installation and troubleshooting](FAQ.md) covers Linux, macOS and Ubuntu on WSL2.
 - [Primer](PRIMER.md) introduces the language and development loop.
 - [Cookbook](COOKBOOK.md) shows how to build with capabilities, tests and Store.
+- [Porting from Rust](PORTING-FROM-RUST.md) maps common Rust concurrency, serialization, and numeric patterns to Hirsel.
 - [Building and running](building.md) covers the toolchain and its commands.
 - [Offline documentation](spec/cli.md#offline-documentation) shows how to search, read and export the signed docs bundled with an installation.
 - [HCFG](spec/hcfg.md) specifies the configuration language and `hirsel.hcfg` manifests.

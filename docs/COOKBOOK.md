@@ -608,6 +608,79 @@ fn fan_out_and_unit(tasks: Tasks) -> Result[(), ()] waits {
 
 For the channel fan-out recipe, list `Tasks` in `tests`'s `grants` in `hirsel.hcfg`, then run `hirsel test`.
 
+### What crosses between units
+
+Values sent through `conn.send` or moved into `task.spawn_unit` follow one transfer table:
+
+| Type | Transfer across units | Notes |
+| --- | --- | --- |
+| `Bytes`, `String`, `List[T: cross]` | Copied, charged to the receiving unit's limit | Independent storage in each unit ([CONC-15](spec/tasks.md#conc-15-units)) |
+| `Shared[Bytes]` / `Shared[T]` | Live zero-copy holder; payload stays charged to its home unit | Replaying a foreign `Shared` whose payload owns heap storage (such as `Bytes`) is currently refused ([recording](recording.md#replay-of-a-run-with-helpers)) |
+| Whole native plain TCP `Socket` / `Listener` | Movable across units | Split after transfer inside the receiving unit |
+| `ReadHalf` / `WriteHalf`, TLS sockets, virtual-provider sockets/listeners | Refused with `UnitSocket` | Run stop ([FAIL-15](spec/failure.md#fail-15-run-stops)) |
+
+### Transport-owner unit handing plain TCP sockets to workers
+
+Accept connections in one unit and forward each whole plain TCP `Socket` over a `conn` to a worker unit. An `Inbox` stays in the unit that creates it while `Client` is `cross`, so the worker creates its `Inbox[Socket]` and sends its `Client[Socket]` back to the transport owner:
+
+```hirsel
+fn socket_worker(take reply: Client[Client[Socket]]) -> u64 waits {
+  let (tx, inbox): (Client[Socket], Inbox[Socket]) = result.unwrap(conn.new(8, bytes 0))
+  let _ = conn.send(reply, take tx)
+  drop(take reply)
+  let mut handled: u64 = 0
+  while let Ok(take s) = conn.receive(inbox) {
+    let (r, _w) = net.split(take s)
+    let mut read = take r
+    let mut buf: Bytes = list.with_capacity(256)
+    let _ = host.recv_bounded(mut read, mut buf, 256, Never)
+    handled += 1
+  }
+  handled
+}
+
+fn accept_and_hand_off(
+  tasks: Tasks,
+  mut listener: Listener,
+  count: u64,
+) -> Result[u64, NetError] waits {
+  let (boot_tx, boot_rx): (Client[Client[Socket]], Inbox[Client[Socket]]) =
+    result.unwrap(conn.new(1, bytes 0))
+  let worker = result.unwrap(task.spawn_unit(tasks, bytes 65536, take boot_tx, socket_worker))
+  let worker_tx = result.unwrap(conn.receive(boot_rx))
+  for _ in 0u64 .. count {
+    let (take s, _peer) = host.accept(mut listener, Never)?
+    let _ = conn.send(worker_tx, take s)
+  }
+  drop(take worker_tx)
+  Ok(result.unwrap(task.join(take worker)))
+}
+```
+
+### Zero-copy `Shared[Bytes]` fan-out to N units
+
+Wrap an immutable buffer once in `Shared[Bytes]` and send cloned holders to multiple units without copying the payload:
+
+```hirsel
+fn byte_len_unit(take buf: Shared[Bytes]) -> u64 {
+  list.len(buf)
+}
+
+fn fan_out_bytes(tasks: Tasks, take payload: Bytes, workers: u64) -> u64 waits {
+  let shared_buf: Shared[Bytes] = shared.new(take payload)
+  let mut handles: List[Task[u64]] = list.new()
+  for _ in 0u64 .. workers {
+    let h = result.unwrap(task.spawn_unit(tasks, bytes 4096, shared.share(shared_buf), byte_len_unit))
+    list.push(mut handles, take h)
+  }
+  let mut total: u64 = 0
+  for take h in handles {
+    total += result.unwrap(task.join(take h))
+  }
+  total
+}
+```
+
 ### Pass a synchronous function to a waiting callback
 
 Declare `waits` on the callback type if implementations may wait. A synchronous
@@ -1254,3 +1327,95 @@ When a test fails, `hirsel test` prints a `repro:` line under the row, one comma
 that test alone at its seed with the same settings. `hirsel test --failed` reruns what failed
 last time, and `hirsel test --list` prints the selection without running it
 ([test selection](spec/cli.md#test-selection-and-scheduling)).
+
+## 10. Single-task reactor with `SharedReceive`
+
+A single task can multiplex many stream sockets and a cross-unit `Inbox` without spawning a task per socket by combining `SharedReceive` ([NET-20](spec/net.md#net-20-shared-receives)), credit-gated reads (`std.net.shared_add_credit` / `std.net.shared_credit`), keyed writes (`host.shared_add_writer` / `host.shared_send` / `host.shared_writable`), and `host.shared_watch`.
+
+To give one class of connections priority without violating `NET-20`'s fairness rule inside a single set, put hot and bulk sockets in two `SharedReceive` sets sharing one wake channel, and drain the hot set first on every wake — `host.shared_take` returns `Error(TimedOut)` immediately when nothing is ready:
+
+```hirsel
+const NOTE_HOT: u64 = 1
+const NOTE_BULK: u64 = 2
+
+fn reactor_step(
+  rx: Receiver[u64],
+  mut hot: SharedReceive,
+  mut bulk: SharedReceive,
+  inbox: Inbox[Bytes],
+  until: Until,
+) -> Result[u64, NetError] waits {
+  // Wait for one wake note (or deadline). Cancellation is checked first,
+  // then any queued note before timer expiry (CONC-12).
+  let _ = channel.receive_until(rx, until)
+
+  let mut processed: u64 = 0
+  let mut buf: Bytes = list.with_capacity(4096)
+
+  // 1. Drain hot sockets first (bounded per wake so bulk is never starved).
+  for _ in 0u64 .. 16 {
+    list.clear(mut buf)
+    match host.shared_take(mut hot, mut buf) {
+      Ok((key, n)) => {
+        if n > 0 {
+          let _ = host.shared_send(mut hot, key, buf, b"")
+          let _ = std.net.shared_credit(mut hot, key, 4096)
+        }
+        processed += 1
+      },
+      Error(TimedOut) => break,
+      Error(e) => return Error(e),
+    }
+  }
+
+  // 2. Drain bulk sockets and flush writable wakes.
+  for _ in 0u64 .. 8 {
+    list.clear(mut buf)
+    match host.shared_take(mut bulk, mut buf) {
+      Ok((key, n)) => {
+        if n > 0 {
+          let _ = std.net.shared_credit(mut bulk, key, 4096)
+        }
+        processed += 1
+      },
+      Error(TimedOut) => break,
+      Error(e) => return Error(e),
+    }
+  }
+  while let Ok((_key, _committed)) = host.shared_writable(mut hot) {
+    processed += 1
+  }
+
+  // 3. Poll watched cross-unit inbox without blocking.
+  while let Ok(_msg) = conn.try_receive(inbox) {
+    processed += 1
+  }
+  Ok(processed)
+}
+
+fn setup_reactor(
+  take hot_sock: Socket,
+  take bulk_sock: Socket,
+  inbox: Inbox[Bytes],
+) -> Result[(Receiver[u64], SharedReceive, SharedReceive), NetError] {
+  let (tx, rx): (Sender[u64], Receiver[u64]) = channel.new(4)
+  let mut hot = host.shared_receive(channel.sender(tx), NOTE_HOT)?
+  let mut bulk = host.shared_receive(take tx, NOTE_BULK)?
+
+  let (hot_r, hot_w) = net.split(take hot_sock)
+  std.net.shared_add_credit(mut hot, take hot_r, 1, 4096)?
+  host.shared_add_writer(mut hot, take hot_w, 1)?
+  host.shared_watch(mut hot, inbox, 100)?
+
+  let (bulk_r, _bulk_w) = net.split(take bulk_sock)
+  std.net.shared_add_credit(mut bulk, take bulk_r, 2, 4096)?
+
+  Ok((take rx, take hot, take bulk))
+}
+```
+
+Three semantics to keep in mind when replacing a `select!` loop:
+
+- **Zero read credit withholds EOF:** a credit-controlled member at credit `0` offers neither data nor end-of-stream until `std.net.shared_credit` grants a positive allowance ([NET-20](spec/net.md#net-20-shared-receives)).
+- **Queued items beat timers:** `channel.receive_until` and `conn.receive_until` check task cancellation first, then deliver a queued item before reporting `TimedOut` ([CONC-12](spec/tasks.md#conc-12-channels), [CONC-17](spec/tasks.md#conc-17-connections)).
+- **Readiness is not NIC order:** `host.shared_take` delivers pieces of one socket in stream order, and across sockets in provider availability order, not hardware NIC arrival order.
