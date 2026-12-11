@@ -34,6 +34,15 @@ pub(super) fn provider_source(op: HostOp) -> String {
         .iter()
         .map(|p| ty(p.value().expect("a host op takes word params")))
         .collect::<Vec<_>>();
+    // `t1` is the plain out slot; it holds the largest `PlainMut` the row asks for.
+    let plain = sig
+        .params
+        .iter()
+        .filter_map(|p| match p.value() {
+            Some(RtTy::Ptr(RtPtr::PlainMut(bytes))) => Some(bytes),
+            _ => None,
+        })
+        .fold(64, u64::max);
     let results = sig.results.iter().map(|&t| ty(t)).collect::<Vec<_>>();
     // The signature states each pointer's mode as the operation does, and a
     // returned pointer owned.
@@ -94,7 +103,8 @@ pub(super) fn provider_source(op: HostOp) -> String {
         format!("return {returned}")
     };
     format!(
-        "core v1\ntype t0 = own \"Bytes\" {{ data: seq u8 }}\ntype t1 = own \"Buf\" {{ data: array 64 u8 }}\ntype t2 = own \"BytesList\" {{ items: seq t0 }}\ntype t3 = own \"Secrets\" {{ items: seq secret }}\ntype t4 = scoped \"Flow\" {{ x: u64 }}\ntype t5 = own \"Sockets\" {{ items: seq socket }}\nstatic d0 = align 1 hex 00\nsig g0 = ({}) -> ({})\ninst n0 = tests@0/provider/{} [] []\nfn f0 = n0 g0 {{\nb0({}):\n {}\n {}\n}}\n",
+        "core v1\ntype t0 = own \"Bytes\" {{ data: seq u8 }}\ntype t1 = own \"Buf\" {{ data: array {} u8 }}\ntype t2 = own \"BytesList\" {{ items: seq t0 }}\ntype t3 = own \"Secrets\" {{ items: seq secret }}\ntype t4 = scoped \"Flow\" {{ x: u64 }}\ntype t5 = own \"Sockets\" {{ items: seq socket }}\nstatic d0 = align 1 hex 00\nsig g0 = ({}) -> ({})\ninst n0 = tests@0/provider/{} [] []\nfn f0 = n0 g0 {{\nb0({}):\n {}\n {}\n}}\n",
+        plain,
         modes.join(", "),
         owned.join(", "),
         op.name(),
