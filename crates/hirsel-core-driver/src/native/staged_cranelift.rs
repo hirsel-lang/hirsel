@@ -309,6 +309,21 @@ impl CheckProduct {
             .write()
             .unwrap_or_else(|poison| poison.into_inner());
         let pool = &mut *pool;
+        if !pool
+            .stores
+            .iter()
+            .any(|existing| existing.same_entries(&store))
+        {
+            pool.stores.push(store);
+        }
+        if let Some(lib) = library_store
+            && !pool
+                .stores
+                .iter()
+                .any(|existing| existing.same_entries(lib))
+        {
+            pool.stores.push(lib.clone());
+        }
         let pre_rows: Vec<u32> = objects
             .into_iter()
             .map(|object| {
@@ -325,6 +340,7 @@ impl CheckProduct {
                     object.key,
                     bare.address,
                     bare.check,
+                    library,
                 );
                 let next = u32::try_from(pool.preemitted.len())
                     .expect("fewer than 2^32 pre-emitted objects");

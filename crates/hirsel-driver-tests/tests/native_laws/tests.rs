@@ -33,6 +33,7 @@ include!("record_native.rs");
 include!("source_sites_native.rs");
 include!("facts_native.rs");
 include!("object_key_native.rs");
+include!("staged_object_native.rs");
 include!("instance_record_native.rs");
 include!("prebuild_native.rs");
 include!("image_unit_native.rs");

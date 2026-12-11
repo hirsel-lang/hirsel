@@ -235,6 +235,16 @@ impl ObjectProduct {
             .ok_or(std::io::ErrorKind::NotFound)?;
         store.write_blob(*debug, bytes)
     }
+    /// [`Self::put_stored`] for each stored cleanup definition blob this object
+    /// imports; returns the number of definition blobs overwritten.
+    #[doc(hidden)]
+    pub fn put_stored_definitions(&self, bytes: &[u8]) -> std::io::Result<usize> {
+        let store = self.store.as_ref().ok_or(std::io::ErrorKind::NotFound)?;
+        for &(_, blob) in &self.definitions {
+            store.write_blob(blob, bytes)?;
+        }
+        Ok(self.definitions.len())
+    }
 }
 
 #[cfg(feature = "native-test-fixtures")]

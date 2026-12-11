@@ -230,12 +230,16 @@ impl BundleWriter {
     }
 }
 
-/// The instances of `objects` whose stored bytes or stored debug rows fail
-/// their check, read without keeping them: a staged link reads both (the rows
-/// on every link that is not a slab script) only once the instances can no
-/// longer be rebuilt. An object this build holds or compiled is not read.
+/// The instances of `objects` whose stored bytes, stored debug rows, or stored
+/// cleanup definitions fail their check, read without keeping them: a staged
+/// link reads all three (the rows on every link that is not a slab script) only
+/// once the instances can no longer be rebuilt. An object this build holds or
+/// compiled is not read.
 pub(crate) fn refused_objects(objects: &[ObjectProduct]) -> io::Result<Vec<Identity>> {
     let mut refused = Vec::new();
+    let mut stores: Vec<&crate::Store> = Vec::new();
+    let mut checked_defs: rustc_hash::FxHashMap<(usize, hirsel_core_ids::ContentHash, u64), bool> =
+        rustc_hash::FxHashMap::default();
     for object in objects {
         if object.compiled || object.bytes.is_some() || object.range.is_some() {
             continue;
@@ -247,6 +251,46 @@ pub(crate) fn refused_objects(objects: &[ObjectProduct]) -> io::Result<Vec<Ident
             _ => true,
         };
         if !rows_check || object.link_bytes()?.is_none() {
+            refused.push(object.instance.clone());
+            continue;
+        }
+        if object.definitions.is_empty() {
+            continue;
+        }
+        let Some(store) = &object.store else {
+            refused.push(object.instance.clone());
+            continue;
+        };
+        let store_slot = match stores.iter().position(|s| s.same_entries(store)) {
+            Some(slot) => slot,
+            None => {
+                stores.push(store);
+                stores.len() - 1
+            }
+        };
+        let mut defs_ok = true;
+        for &(_, bare) in &object.definitions {
+            let key = (store_slot, bare.address, bare.check);
+            let present = if let Some(&present) = checked_defs.get(&key) {
+                present
+            } else {
+                let present = if crate::working_sets::get_link_blob(bare).is_some() {
+                    true
+                } else if let Some(entry) = store.get_blob(bare)? {
+                    let _ = crate::working_sets::insert_link_blob(bare, entry.as_ref());
+                    true
+                } else {
+                    false
+                };
+                checked_defs.insert(key, present);
+                present
+            };
+            if !present {
+                defs_ok = false;
+                break;
+            }
+        }
+        if !defs_ok {
             refused.push(object.instance.clone());
         }
     }
