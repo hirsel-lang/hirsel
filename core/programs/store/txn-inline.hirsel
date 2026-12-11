@@ -9,6 +9,7 @@ pub type InlineDraft {
 pub type StreamPages =
     InlineStreams(page_layout.InlinePlan, format.DataOrder)
     | MaterializedStreams(Arc[page_layout.Page])
+    | DeferredStreams
 
 pub fn reserve_stream_pages(
     mut tree: pages.PageTree,
@@ -17,6 +18,7 @@ pub fn reserve_stream_pages(
     match streams {
         InlineStreams(mut plan, _) => reserve_inline_tree(mut tree, mut plan),
         MaterializedStreams(_) => Ok(()),
+        DeferredStreams => Ok(()),
     }
 }
 
@@ -30,6 +32,27 @@ pub fn install_stream_pages(
         MaterializedStreams(root) => {
             tree.root = arc.share(root)
         },
+        DeferredStreams => (),
+    }
+}
+
+pub fn plan_stream_pages(
+    base_streams: pages.PageTree,
+    rows: pages.DataRows,
+    order: format.DataOrder,
+    first_stamp: u64,
+    mut next: u64,
+) -> Result[StreamPages, types.Failure] {
+    let mut streams = page_layout.inline_plan(0)
+    let mut charge_bytes = 0u64
+    if inline_rows(base_streams, rows, order, mut streams, mut charge_bytes) {
+        pages.page_result(page_layout.stamp_inline_plan(mut streams, mut next))?
+        Ok(InlineStreams(take streams, clone(order)))
+    } else {
+        let mut tree = pages.share_page_tree(base_streams)
+        materialize_stream_rows(mut tree, rows, order, first_stamp, mut next)?
+        pages.canonical_tree(mut tree)?
+        Ok(MaterializedStreams(arc.share(tree.root)))
     }
 }
 
@@ -186,6 +209,8 @@ fn plan_inline_draft(
     base: pages.Roots,
     attempt: Option[core.Cell[pager.TieredTouchSet]],
     mut next: u64,
+    defer_streams: bool,
+    stream_copy_bound: u64,
 ) -> Result[Option[InlineDraft], types.Failure] {
     if let Some(_) = prepared.roots {
         return Ok(None)
@@ -194,7 +219,6 @@ fn plan_inline_draft(
         return Ok(None)
     }
     let mut data = page_layout.inline_plan(0)
-    let mut streams = page_layout.inline_plan(0)
     let mut charge_bytes = 0u64
     if !inline_rows(base.collections, prepared.ops, prepared.order, mut data, mut charge_bytes) {
         return Ok(None)
@@ -205,31 +229,38 @@ fn plan_inline_draft(
         }
     }
     pages.page_result(page_layout.stamp_inline_plan(mut data, mut next))?
-    // A first reply can create caller and quota rows. Their tree can change shape
-    // while the account edits still preserve every collection key and slot.
-    let data_charge = charge_bytes
-    let prepared_streams = if inline_rows(
-        base.streams,
-        prepared.stream_ops,
-        prepared.stream_order,
-        mut streams,
-        mut charge_bytes,
-    ) {
-        pages.page_result(page_layout.stamp_inline_plan(mut streams, mut next))?
-        InlineStreams(take streams, clone(prepared.stream_order))
+    let prepared_streams = if defer_streams {
+        charge_bytes = int.saturating_add(charge_bytes, stream_copy_bound)
+        DeferredStreams
     } else {
-        streams = page_layout.inline_plan(0)
-        charge_bytes = data_charge
-        let mut tree = pages.share_page_tree(base.streams)
-        materialize_stream_rows(
-            mut tree,
+        let stream_order = types.capacity(pages.data_order(prepared.stream_ops))?
+        let mut streams = page_layout.inline_plan(0)
+        // A first reply can create caller and quota rows. Their tree can change shape
+        // while the account edits still preserve every collection key and slot.
+        let data_charge = charge_bytes
+        if inline_rows(
+            base.streams,
             prepared.stream_ops,
-            prepared.stream_order,
-            prepared.first_stamp,
-            mut next,
-        )?
-        pages.canonical_tree(mut tree)?
-        MaterializedStreams(arc.share(tree.root))
+            stream_order,
+            mut streams,
+            mut charge_bytes,
+        ) {
+            pages.page_result(page_layout.stamp_inline_plan(mut streams, mut next))?
+            InlineStreams(take streams, take stream_order)
+        } else {
+            streams = page_layout.inline_plan(0)
+            charge_bytes = data_charge
+            let mut tree = pages.share_page_tree(base.streams)
+            materialize_stream_rows(
+                mut tree,
+                prepared.stream_ops,
+                stream_order,
+                prepared.first_stamp,
+                mut next,
+            )?
+            pages.canonical_tree(mut tree)?
+            MaterializedStreams(arc.share(tree.root))
+        }
     }
     types.capacity(
         bound bytes charge_bytes {

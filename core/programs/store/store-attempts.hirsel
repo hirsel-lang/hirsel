@@ -686,6 +686,145 @@ fn metered_draft_with(
     Ok(draft_call_with(db, complete, ci, plan, grant.steps, attempt, pins, body))
 }
 
+fn draft_ordered_with(
+    db: Db,
+    stream: Bytes,
+    p: u64,
+    digest: RequestDigest,
+    entry: Bytes,
+    bound: u64,
+    window: txn.WindowGrant,
+    ci: CallInfo,
+    plan: Plan,
+    remaining_steps: u64,
+    body: scoped[view] fn(mut BodyDraft, WriteIndexes) -> Result[Bytes, Bytes],
+) -> DraftedCall {
+    let no_pins: Map[pager.TieredCacheKey, Arc[format.TieredFrame]] = map.new()
+    let perform: scoped[view] fn() -> Result[
+        CallDraft,
+        Capacity,
+    ] = scoped fn() -> Result[CallDraft, Capacity] {
+        let keep: Option[fn(ServeReply) -> bool] = Some(keep_terminal_reply)
+        let draft = bound bytes plan.n_e {
+            let issued: core.Cell[u64] = cell.new(0)
+            let mut staged = draft_with(
+                tx_start(db),
+                pages.holder_bases(db.holders),
+                db.accounting.tiered,
+                indexes.index_registry(db.indexes),
+                pages.holder_heads(db.holders)[0].roots,
+                pages.holder_heads(db.holders)[0].bank,
+                ci,
+                keep,
+                None,
+                issued,
+                None,
+                no_pins,
+                scoped fn(mut draft: BodyDraft, writes: WriteIndexes) -> Result[Bytes, ServeReply] {
+                    draft.sink = plan_sink(plan)
+                    stage_ordered_reply(
+                        mut draft,
+                        writes,
+                        stream,
+                        p,
+                        digest,
+                        entry,
+                        bound,
+                        window,
+                        plan.reply_max,
+                        body,
+                    )
+                },
+            )
+            let result = if let Prepared(_, mut prepared) = staged {
+                prepare_writer_pages(
+                    db,
+                    pages.holder_heads(db.holders)[0].roots,
+                    issued,
+                    None,
+                    no_pins,
+                    mut prepared,
+                )
+            } else {
+                Ok(())
+            }
+            if let Error(take failure) = take result {
+                staged = match take failure {
+                    Full(problem) => RolledBack(Refused(problem)),
+                    take problem => DraftFault(take problem),
+                }
+            }
+            CallDraft(finished: take staged, issued: take issued)
+        }
+        let mut pending = (take draft)?
+        let result = if let Prepared(_, mut prepared) = pending.finished {
+            frame_draft(
+                db,
+                pages.holder_heads(db.holders)[0].roots.collections,
+                ci,
+                false,
+                mut prepared,
+            )
+        } else {
+            Ok(())
+        }
+        if let Error(problem) = result {
+            pending
+                .finished = RolledBack(Aborted(Undone(
+                value: StoreFailure(Full(Allocation(problem))),
+                ticket: None,
+            )))
+        }
+        Ok(take pending)
+    }
+    let (take caught, unused) = run_attempt_steps(Some(remaining_steps), perform)
+    let mut next_id = pages.holder_next_node(db.holders)
+    let staged: Stage[Bytes, ServeReply] = match take caught {
+        Error(problem) => Over(Refused(Allocation(problem))),
+        Ok(Error(take causes)) => match manifest.raised_capacity(causes) {
+            Some(problem) => Over(Refused(Allocation(problem))),
+            None => Over(Failed(Raised(take causes))),
+        },
+        Ok(Ok(Error(limit))) => Over(Stopped(OutOfTime(steps: plan.s_e, site: limit.site))),
+        Ok(Ok(Ok(Error(problem)))) => Over(Refused(Allocation(problem))),
+        Ok(Ok(Ok(Ok(take draft)))) => {
+            let CallDraft(finished: take result, issued: take issued) = take draft
+            let high = cell.into_inner(take issued)
+            if high > next_id {
+                next_id = high
+            }
+            txn.finish_stage(
+                CallInfo(id: ci.id, at: ci.at, seed: ci.seed, trace: None),
+                take result,
+                list.new(),
+            )
+        },
+    }
+    DraftedCall(stage: take staged, next_id: next_id, remaining_steps: unused)
+}
+
+fn metered_draft_ordered(
+    db: Db,
+    stream: Bytes,
+    p: u64,
+    digest: RequestDigest,
+    entry: Bytes,
+    bound: u64,
+    window: txn.WindowGrant,
+    ci: CallInfo,
+    plan: Plan,
+    grant: CallReserve,
+    body: scoped[view] fn(mut BodyDraft, WriteIndexes) -> Result[Bytes, Bytes],
+) -> Result[DraftedCall, DraftRefusal] {
+    let admitted = bound bytes grant.retained {
+        ()
+    }
+    if let Error(problem) = admitted {
+        return Error(AdmissionBytes(problem))
+    }
+    Ok(draft_ordered_with(db, stream, p, digest, entry, bound, window, ci, plan, grant.steps, body))
+}
+
 /// Run a main-branch transaction with a caller-borrowed body.
 pub fn run_scoped[R, A](
     mut db: Db,

@@ -1,0 +1,425 @@
+// G-137 Wave 3 W3-2: TurnBatch mid-turn duplicate, owner-rotation, and
+// simulated-disk crash/power-cut laws (L3, L33, L86).
+
+@test
+fn ordered_turn_batch_duplicate_and_rotation(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), u64] waits {
+    let dir = disk_test_directory(d)
+    let mut opts = journal_crash_options()
+    opts.pack_bytes = 1048576
+    let mut db = result.unwrap(open_funded(tasks, dir, c, r, opts))
+    if !manage_journal_groups(mut db) {
+        return Error(1)
+    }
+    let birth = keyed_time(db)
+    let a_name = law_stream_name(b"tb-rot-a", birth)
+    let bind_a = queue_binding([9u8; 16], [1u8; 16])
+    let key = b"tb-rot-key"
+    let d0 = request_digest(key, b"p0")
+    let d1 = request_digest(key, b"p1")
+    let d2 = request_digest(key, b"p2")
+    let wrong = request_digest(key, b"wrong")
+    let plan = Plan(n_e: 131072, s_e: 1u64 << 24, reply_max: 64, trace: None)
+    let QueueReady(
+        a_ep1,
+        None,
+        None,
+    ) = result.unwrap(resume_queue(mut db, a_name, bind_a, 1, 1, None, None, true)) else {
+        return Error(2)
+    }
+    // Single TurnBatch turn: commit p=0 and p=1, then immediately replay p=0 (mid-turn
+    // QueueDuplicate reading deferred stream!), p=1 with wrong digest (QueueMismatch),
+    // and p=3 (QueueGap).
+    let _ = result.unwrap(begin_turn_batch(mut db))
+    let r0 = result
+        .unwrap(serve_ordered_in_turn(
+        mut db,
+        a_ep1,
+        0,
+        d0,
+        key,
+        64,
+        plan,
+        scoped fn(mut _draft: BodyDraft, _writes: WriteIndexes) -> Result[Bytes, Bytes] {
+            Ok(clone(b"r0"))
+        },
+    ))
+    let TurnCommitted(rec0, _) = take r0 else {
+        return Error(3)
+    }
+    if rec0.reply != b"r0" {
+        return Error(4)
+    }
+    let iss0 = queue_issue_committed(clone(a_ep1), 0, rec0.ticket)
+    if result.unwrap(queue_issued(mut db, clone(iss0))) {
+        return Error(5)
+    }
+    let r1 = result
+        .unwrap(serve_ordered_in_turn(
+        mut db,
+        a_ep1,
+        1,
+        d1,
+        key,
+        64,
+        plan,
+        scoped fn(mut _draft: BodyDraft, _writes: WriteIndexes) -> Result[Bytes, Bytes] {
+            Ok(clone(b"r1"))
+        },
+    ))
+    let TurnCommitted(rec1, _) = take r1 else {
+        return Error(6)
+    }
+    let iss1 = queue_issue_committed(clone(a_ep1), 1, rec1.ticket)
+    if result.unwrap(queue_issued(mut db, clone(iss1))) {
+        return Error(7)
+    }
+    // Mid-turn duplicate of p=0 (must flush deferred streams and return exact reply "r0").
+    match result
+        .unwrap(serve_ordered_in_turn(
+        mut db,
+        a_ep1,
+        0,
+        d0,
+        key,
+        64,
+        plan,
+        scoped fn(mut _draft: BodyDraft, _writes: WriteIndexes) -> Result[Bytes, Bytes] {
+            Ok(clone(b"never"))
+        },
+    )) {
+        TurnDuplicate(0u8, raw) if raw == b"r0" => (),
+        _ => return Error(8),
+    }
+    if turn_batch_active(db) {
+        return Error(9)
+    }
+    // Mid-turn mismatch & gap.
+    if let TurnMismatch = result
+        .unwrap(serve_ordered_in_turn(
+        mut db,
+        a_ep1,
+        1,
+        wrong,
+        key,
+        64,
+        plan,
+        scoped fn(mut _draft: BodyDraft, _writes: WriteIndexes) -> Result[Bytes, Bytes] {
+            Ok(clone(b"never"))
+        },
+    )) {} else {
+        return Error(10)
+    }
+    if let TurnGap(
+        Some(1u64),
+    ) = result
+        .unwrap(serve_ordered_in_turn(
+        mut db,
+        a_ep1,
+        3,
+        d2,
+        key,
+        64,
+        plan,
+        scoped fn(mut _draft: BodyDraft, _writes: WriteIndexes) -> Result[Bytes, Bytes] {
+            Ok(clone(b"never"))
+        },
+    )) {} else {
+        return Error(11)
+    }
+    result.unwrap(flush_turn_batch(mut db))
+    let _ = result.unwrap(submit_journal_group(mut db, true))
+    result.unwrap(durable(mut db, rec1.ticket))
+    if !result.unwrap(queue_issued(mut db, iss0)) || !result.unwrap(queue_issued(mut db, iss1)) {
+        return Error(16)
+    }
+    // Rotate owner epoch (cursor advances to 0) and verify old owner gets TurnLost
+    // while new owner sees TurnSettled(0) and commits p=2 in TurnBatch.
+    let QueueReady(
+        a_ep2,
+        Some(0u64),
+        Some(1u64),
+    ) = result
+        .unwrap(resume_queue(mut db, a_name, bind_a, 2, 2, Some(0u64), Some(1u64), false)) else {
+        return Error(12)
+    }
+    let _ = result.unwrap(begin_turn_batch(mut db))
+    if let TurnLost = result
+        .unwrap(serve_ordered_in_turn(
+        mut db,
+        a_ep1,
+        2,
+        d2,
+        key,
+        64,
+        plan,
+        scoped fn(mut _draft: BodyDraft, _writes: WriteIndexes) -> Result[Bytes, Bytes] {
+            Ok(clone(b"never"))
+        },
+    )) {} else {
+        return Error(13)
+    }
+    if let TurnSettled(
+        0u64,
+    ) = result
+        .unwrap(serve_ordered_in_turn(
+        mut db,
+        a_ep2,
+        0,
+        d0,
+        key,
+        64,
+        plan,
+        scoped fn(mut _draft: BodyDraft, _writes: WriteIndexes) -> Result[Bytes, Bytes] {
+            Ok(clone(b"never"))
+        },
+    )) {} else {
+        return Error(14)
+    }
+    let r2 = result
+        .unwrap(serve_ordered_in_turn(
+        mut db,
+        a_ep2,
+        2,
+        d2,
+        key,
+        64,
+        plan,
+        scoped fn(mut _draft: BodyDraft, _writes: WriteIndexes) -> Result[Bytes, Bytes] {
+            Ok(clone(b"r2"))
+        },
+    ))
+    let TurnCommitted(rec2, _) = take r2 else {
+        return Error(15)
+    }
+    result.unwrap(flush_turn_batch(mut db))
+    let _ = result.unwrap(submit_journal_group(mut db, true))
+    result.unwrap(durable(mut db, rec2.ticket))
+    result.unwrap(close(take db))
+    Ok(())
+}
+
+// W3-2 crash-sim law: multi-call TurnBatch commits under small group_bytes,
+// power cuts (std.sim.fs.crash), abrupt drops, and reopen prefix verification (L3/L86).
+fn csim_turn_batch_seed(tasks: Tasks, seed: u64) -> Result[(), String] waits {
+    let (c, _hand) = provide.clock(2000u64, 2000u64)
+    let r = provide.random(seed)
+    let mut opts = journal_crash_options()
+    opts.group_bytes = if seed % 2u64 == 0u64 {
+        1024u32
+    } else {
+        4096u32
+    }
+    opts.checkpoint_bytes = 8192u64
+    opts.pack_bytes = 1048576u64
+    let (
+        clean,
+        clean_server,
+    ) = sim_disk_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(seed), CSIM_ROOM)
+    host.mkdir(clean, "s") ?=> |_| "tb crash sim: mkdir"
+    host.sync_dir(clean) ?=> |_| "tb crash sim: sync_dir"
+    let rows = {
+        let setup_dir = host.open_dir(clean, "s") ?=> |_| "tb crash sim: open_dir"
+        let mut db = open_funded(tasks, setup_dir, c, r, clone(opts))
+            ?=> |_| "tb crash sim: setup open"
+        let mut d = declare(db, Migrate) ?=> |_| "tb crash sim: declare"
+        let decl = declare_table_with(mut d, "rows", std.codec.key_u64(), std.codec.of_u64())
+            ?=> |_| "tb crash sim: declare_table"
+        let tbl = finish(mut d, take decl) ?=> |_| "tb crash sim: finish"
+        let _ = seal(mut db, take d) ?=> |_| "tb crash sim: seal"
+        close(take db) ?=> |_| "tb crash sim: setup close"
+        take tbl
+    }
+    let mut image = sim_disk_unmount(take clean, take clean_server)
+    let mut expected_vals: List[u64] = list.new()
+    list.push(mut expected_vals, 0u64)
+    let mut durable_floor = 0u64
+    let mut next_epoch = 1u64
+    let mut next_p = 0u64
+    let mut acked: Option[u64] = None
+    let plan = Plan(n_e: 131072u64, s_e: 1u64 << 24, reply_max: 64u64, trace: None)
+    let entry: Bytes = clone(b"tb-crash/step")
+    let q_binding = queue_binding([5u8; 16], [15u8; 16])
+    let mut birth = 0u64
+    let mut open_opts = take opts
+    open_opts.create = false
+    for round in 0u64 .. 5u64 {
+        let (
+            root,
+            server,
+        ) = sim_disk_mount(
+            tasks,
+            c,
+            take image,
+            std.sim.world.plan(seed + round * 31u64 + 1u64),
+            CSIM_ROOM,
+        )
+        let sdir = host.open_dir(root, "s") ?=> |_| "tb crash sim: reopen dir"
+        let mut db = open_funded(tasks, sdir, c, r, clone(open_opts))
+            ?=> |_| "tb crash sim: reopen db"
+        if !manage_journal_groups(mut db) {
+            return Error("tb crash sim: manage_journal_groups")
+        }
+        if round == 0u64 {
+            birth = keyed_time(db)
+        } else {
+            let rd = reader(db) ?=> |_| "tb crash sim: reader"
+            let got = match get(rd, snapshot(db), rows, 1u64) ?=> |_| "tb crash sim: get" {
+                Some(v) => v,
+                None => 0u64,
+            }
+            let mut found = list.len(expected_vals)
+            for idx in 0u64 .. list.len(expected_vals) {
+                if expected_vals[idx] == got {
+                    found = idx
+                }
+            }
+            if found == list.len(expected_vals) {
+                return Error("tb crash sim: recovered value not in committed history")
+            }
+            if found < durable_floor {
+                return Error("tb crash sim: lost acknowledged durable commit")
+            }
+            list.truncate(mut expected_vals, found + 1u64)
+            durable_floor = found
+            next_p = got
+            acked = if got >= 2u64 {
+                Some(got - 2u64)
+            } else {
+                None
+            }
+        }
+        let q_name = law_stream_name(b"tb-crash-caller", birth)
+        let q_owner = match resume_queue(
+            mut db,
+            take q_name,
+            q_binding,
+            next_epoch,
+            next_epoch,
+            acked,
+            if next_p == 0u64 {
+                None
+            } else {
+                Some(next_p - 1u64)
+            },
+            round == 0u64,
+        )
+            ?=> |_| "tb crash sim: resume_queue" {
+            QueueReady(owner, _, _) => owner,
+            _ => return Error("tb crash sim: expected QueueReady"),
+        }
+        next_epoch += 1u64
+        let held = snapshot(db)
+        let held_val = match get(reader(db) ?=> |_| "tb crash sim: rd", held, rows, 1u64)
+            ?=> |_| "tb crash sim: held get" {
+            Some(v) => v,
+            None => 0u64,
+        }
+        let batch_n = 4u64 + ((seed + round) % 6u64)
+        let _ = begin_turn_batch(mut db) ?=> |_| "tb crash sim: begin_turn_batch"
+        let mut last_tk: Option[Ticket] = None
+        let mut issues: List[QueueIssue] = list.with_capacity(batch_n)
+        for step_i in 0u64 .. batch_n {
+            let p = next_p
+            let next_val = p + 1u64
+            let dig = request_digest(entry, types.key_word(p))
+            if p >= 4u64 && step_i % 2u64 == 0u64 {
+                let _ = queue_cursor(mut db, q_owner, Some(p - 3u64)) ?=> |_| "tb crash sim: cursor"
+            }
+            match serve_ordered_in_turn(
+                mut db,
+                q_owner,
+                p,
+                dig,
+                entry,
+                64u64,
+                plan,
+                scoped fn(mut draft: BodyDraft, writes: WriteIndexes) -> Result[Bytes, Bytes] {
+                    apply_body(
+                        mut draft,
+                        writes,
+                        scoped fn(mut tx: Tx) -> Result[Bytes, Bytes] {
+                            if let Error(_) = put(mut tx, rows, 1u64, next_val) {
+                                return Error(b"put")
+                            }
+                            Ok(types.key_word(next_val))
+                        },
+                    )
+                },
+            ) {
+                Ok(TurnCommitted(rec, _)) => {
+                    let iss = queue_issue_committed(clone(q_owner), p, rec.ticket)
+                    list.push(mut issues, take iss)
+                    last_tk = Some(rec.ticket)
+                    next_p = next_val
+                    list.push(mut expected_vals, next_val)
+                },
+                _ => return Error("tb crash sim: expected TurnCommitted"),
+            }
+        }
+        flush_turn_batch(mut db) ?=> |_| "tb crash sim: flush_turn_batch"
+        // Held pre-turn snapshot must stay isolated.
+        let held_after = match get(reader(db) ?=> |_| "tb crash sim: rd2", held, rows, 1u64)
+            ?=> |_| "tb crash sim: held get2" {
+            Some(v) => v,
+            None => 0u64,
+        }
+        if held_after != held_val {
+            return Error("tb crash sim: held snapshot mutated across TurnBatch")
+        }
+        if (seed + round) % 2u64 == 0u64 {
+            let _ = submit_journal_group(mut db, true) ?=> |_| "tb crash sim: submit"
+            if let Some(tk) = last_tk {
+                durable(mut db, tk) ?=> |_| "tb crash sim: durable"
+                durable_floor = list.len(expected_vals) - 1u64
+                for iss in issues {
+                    let _ = queue_issued(mut db, iss) ?=> |_| "tb crash sim: issued"
+                }
+            }
+        }
+        // Drop db abruptly without close, then cut power on alternating rounds.
+        drop(take db)
+        let mut crashed = sim_disk_unmount(take root, take server)
+        if round % 2u64 == 1u64 {
+            let mut cut_plan = std.sim.world.plan(seed + round * 97u64 + 7u64)
+            std.sim.fs.crash(mut crashed, mut cut_plan)
+        }
+        image = take crashed
+    }
+    // Final clean reopen and close verification.
+    let (
+        final_root,
+        final_server,
+    ) = sim_disk_mount(tasks, c, take image, std.sim.world.plan(seed + 999u64), CSIM_ROOM)
+    let fdir = host.open_dir(final_root, "s") ?=> |_| "tb crash sim: final dir"
+    let fdb = open_funded(tasks, fdir, c, r, open_opts) ?=> |_| "tb crash sim: final open"
+    let got = match get(reader(fdb) ?=> |_| "tb crash sim: frd", snapshot(fdb), rows, 1u64)
+        ?=> |_| "tb crash sim: fget" {
+        Some(v) => v,
+        None => 0u64,
+    }
+    let mut ok_final = false
+    for idx in durable_floor .. list.len(expected_vals) {
+        if expected_vals[idx] == got {
+            ok_final = true
+        }
+    }
+    if !ok_final {
+        return Error("tb crash sim: final recovered state violates L3 durable floor")
+    }
+    close(take fdb) ?=> |_| "tb crash sim: final close"
+    let _ = sim_disk_unmount(take final_root, take final_server)
+    Ok(())
+}
+
+@test
+fn test_store_crash_sim_turn_batch(tasks: Tasks) -> Result[(), String] waits {
+    for seed in 1u64 ..= 12u64 {
+        csim_turn_batch_seed(tasks, seed)?
+    }
+    Ok(())
+}

@@ -346,8 +346,8 @@ pub type Prepared {
     base_stamp: u64,
     frame_tail: u64,
     stream_ops: pages.DataRows,
-    stream_order: format.DataOrder,
     window_commit: Option[WindowCommit],
+    deferred_streams: bool,
     keyed: Option[format.KeyedDraft],
     first_stamp: u64,
     inline_plan: Option[InlineDraft],
@@ -468,10 +468,6 @@ fn seal_prepared[Event: inert + shareable + send](
         Error(problem) => return Error(Allocation(problem)),
     }
     let pages.DataOps(rows: take stream_rows, ..) = take stream_ops
-    let stream_order = match pages.data_order(stream_rows) {
-        Ok(take sorted) => take sorted,
-        Error(problem) => return Error(Allocation(problem)),
-    }
     let tiered_total = if tiered {
         Some(tiered_bytes)
     } else {
@@ -499,8 +495,8 @@ fn seal_prepared[Event: inert + shareable + send](
         base_stamp: pages.tree_stamp(base.collections),
         frame_tail: frame_tail,
         stream_ops: take stream_rows,
-        stream_order: take stream_order,
         window_commit: take window_commit,
+        deferred_streams: false,
         keyed: take keyed,
         first_stamp: first_stamp,
         inline_plan: None,
@@ -522,6 +518,7 @@ pub type Ran[R, A, Info, Event] {
     order: format.DataOrder,
     replies: pages.DataRows,
     window_commit: Option[WindowCommit],
+    deferred_streams: bool,
     stream_callers: List[Bytes],
     keyed: Option[format.KeyedDraft],
     first_stamp: u64,
@@ -581,6 +578,7 @@ pub fn finish_stage[R, A, Info, Event, Outcome, Failure](
         order: take order,
         stream_ops: take stream_edits,
         window_commit: take window_commit,
+        deferred_streams: deferred_streams,
         keyed: take keyed,
         first_stamp: first_stamp,
         inline_plan: take inline_plan,
@@ -606,6 +604,7 @@ pub fn finish_stage[R, A, Info, Event, Outcome, Failure](
         order: take order,
         replies: take stream_edits,
         window_commit: take window_commit,
+        deferred_streams: deferred_streams,
         stream_callers: list.new(),
         keyed: take keyed,
         first_stamp: first_stamp,
@@ -635,6 +634,8 @@ pub fn prepare_metered_pages(
     attempt: Option[core.Cell[pager.TieredTouchSet]],
     pins: Map[pager.TieredCacheKey, Arc[format.TieredFrame]],
     mut prepared: Prepared,
+    defer_streams: bool,
+    stream_copy_bound: u64,
 ) -> Result[(), types.Failure] {
     if pages.data_row_count(prepared.ops) == 0 && pages.data_row_count(prepared.stream_ops) == 0 {
         if let None = prepared.keyed {
@@ -644,13 +645,28 @@ pub fn prepare_metered_pages(
     let first = prepared.first_stamp
     let mut draw = first
     let memory_only = option.is_some(attempt)
+    let defer = defer_streams
+        && option.is_some(prepared.window_commit)
+        && option.is_none(prepared.roots)
+        && option.is_none(prepared.keyed)
     let can_inline = !pages.draft_has_chunks(prepared.ops)
         && match attempt {
             Some(record) => !pager.tiered_stopped(record),
             None => true,
         }
     if can_inline {
-        prepared.inline_plan = plan_inline_draft(prepared, base, attempt, mut draw)?
+        prepared
+            .inline_plan = plan_inline_draft(
+            prepared,
+            base,
+            attempt,
+            mut draw,
+            defer,
+            stream_copy_bound,
+        )?
+        if option.is_some(prepared.inline_plan) && defer {
+            prepared.deferred_streams = true
+        }
     }
     if let None = prepared.inline_plan {
         let mut roots = match replace(mut prepared.roots, None) {
@@ -665,13 +681,18 @@ pub fn prepare_metered_pages(
             first,
             mut draw,
         )?
-        materialize_stream_rows(
-            mut roots.streams,
-            prepared.stream_ops,
-            prepared.stream_order,
-            first,
-            mut draw,
-        )?
+        if defer {
+            prepared.deferred_streams = true
+        } else {
+            let stream_order = types.capacity(pages.data_order(prepared.stream_ops))?
+            materialize_stream_rows(
+                mut roots.streams,
+                prepared.stream_ops,
+                stream_order,
+                first,
+                mut draw,
+            )?
+        }
         if let Some(record) = attempt {
             if let Some(
                 take tiered_plan,
@@ -691,7 +712,11 @@ pub fn prepare_metered_pages(
         if let Some(keyed) = prepared.keyed {
             pages.materialize_keyed_edits(mut roots, keyed.edits, first, mut draw)?
         }
-        pages.canonical_roots(mut roots)?
+        if defer {
+            pages.canonical_tree(mut roots.collections)?
+        } else {
+            pages.canonical_roots(mut roots)?
+        }
         prepared.roots = Some(take roots)
     }
     let drawn = draw - 1

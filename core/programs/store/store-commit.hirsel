@@ -111,14 +111,20 @@ fn prepare_draft_directory[R, A](mut db: Db, i: u64, mut draft: Ran[R, A]) -> Re
                 txn.reserve_inline_tree(mut tree, mut plan.data)
             },
         )))?
-        failure_result_from_rep(types
-            .capacity(pages.edit_head_streams(
-            mut db.holders,
-            i,
-            scoped fn(mut tree: pages.PageTree) -> Result[(), Capacity] {
-                txn.reserve_stream_pages(mut tree, mut plan.streams)
-            },
-        )))?
+        let deferred = match view plan.streams {
+            DeferredStreams => true,
+            _ => false,
+        }
+        if !deferred {
+            failure_result_from_rep(types
+                .capacity(pages.edit_head_streams(
+                mut db.holders,
+                i,
+                scoped fn(mut tree: pages.PageTree) -> Result[(), Capacity] {
+                    txn.reserve_stream_pages(mut tree, mut plan.streams)
+                },
+            )))?
+        }
     }
     Ok(())
 }
@@ -138,7 +144,8 @@ fn prepare_run_commit[R, A](
     }
     let mut draft = take ran
     let branch_id = pages.holder_heads(db.holders)[i].id
-    if option.is_some(branch_follower_slot(db.followers, branch_id)) {
+    let batch_follow = db.turn_batch.active && i == 0u64
+    if !batch_follow && option.is_some(branch_follower_slot(db.followers, branch_id)) {
         match candidate_for_admission(mut db, i, mut draft) {
             Ok(()) => (),
             Error(Full(problem)) => return Ok(OverLimit(take draft, problem)),
@@ -155,6 +162,13 @@ fn prepare_run_commit[R, A](
             Ok(()) => (),
             Error(Full(problem)) => return Ok(OverLimit(take draft, problem)),
             Error(take problem) => return Error(take problem),
+        }
+        if db.turn_batch.active && draft.deferred_streams {
+            if let Error(
+                problem,
+            ) = reserve_turn_stream_edits(mut db.turn_batch, pages.data_row_count(draft.replies)) {
+                return Ok(OverLimit(take draft, Allocation(problem)))
+            }
         }
     }
     if let Some(roots) = draft.roots {
@@ -196,7 +210,9 @@ fn prepare_run_commit[R, A](
             Error(take problem) => return Error(take problem),
         }
     }
-    if directory_journal(db) || option.is_none(branch_follower_slot(db.followers, branch_id)) {
+    if batch_follow
+        || directory_journal(db)
+        || option.is_none(branch_follower_slot(db.followers, branch_id)) {
         return Ok(Ready(take draft, NoSnapshot))
     }
     let drafted_publication = {
@@ -261,18 +277,25 @@ fn commit_prepared[R, A](
                 txn.install_inline_tree(mut tree, mut plan.data, ready.edits, ready.order)
             },
         )
-        pages.edit_head_streams(
-            mut db.holders,
-            i,
-            scoped fn(mut tree: pages.PageTree) {
-                txn.install_stream_pages(mut tree, mut plan.streams, ready.replies)
-            },
-        )
+        let deferred = match view plan.streams {
+            DeferredStreams => true,
+            _ => false,
+        }
+        if !deferred {
+            pages.edit_head_streams(
+                mut db.holders,
+                i,
+                scoped fn(mut tree: pages.PageTree) {
+                    txn.install_stream_pages(mut tree, mut plan.streams, ready.replies)
+                },
+            )
+        }
     }
     let txn.Ran(
         value: take value,
         roots: take roots,
         replies: take replies,
+        deferred_streams: deferred_streams,
         directory: take directory,
         live: live_bytes,
         tiered: tiered,
@@ -309,7 +332,9 @@ fn commit_prepared[R, A](
         }
         pages.commit_roots(mut db.holders, i, take candidate, take bank, old_bytes, count_bytes)
     }
-    if had_general_stream_ops && map.len(db.call_streams.queues) != 0u64 {
+    if deferred_streams {
+        coalesce_turn_stream_edits(mut db.turn_batch, take replies)
+    } else if had_general_stream_ops && map.len(db.call_streams.queues) != 0u64 {
         refresh_live_queues_after_stream_ops(mut db, replies)
     }
     db.accounting.resident = live_bytes
@@ -321,7 +346,11 @@ fn commit_prepared[R, A](
     if exact {
         db.accounting.settled = db.accounting.changes
     }
-    record_commit_follower(mut db, take publication)
+    if db.turn_batch.active && i == 0u64 && db.turn_batch.has_followers {
+        db.turn_batch.follower_dirty = true
+    } else {
+        record_commit_follower(mut db, take publication)
+    }
     let sent_sequence = if !is_disk(db) {
         db.accounting.changes
     } else {
@@ -432,13 +461,18 @@ fn settle_draft[R, A](
         return Ok(Ready(take ran, NoSnapshot))
     }
     let mut ran = take ran
+    let staged_bytes = if db.turn_batch.active && db.turn_batch.dir_journal {
+        db.turn_batch.staged_bytes
+    } else {
+        0u64
+    }
     if is_disk(db) {
         compress_draft_frame(mut db, mut ran)
         let refusal = match ran.frame {
             Some(
                 raw,
             ) => txn.journal_refusal(
-                queue_accounting(disk_state(db)).uncovered,
+                queue_accounting(disk_state(db)).uncovered + staged_bytes,
                 format.frame_length(raw),
                 txn.available_journal(
                     disk_state(db).options.journal_limit,
@@ -451,8 +485,50 @@ fn settle_draft[R, A](
             return Ok(OverLimit(take ran, Journal(overflow)))
         }
     }
+    if db.turn_batch.active {
+        let detached = match view ran.frame {
+            Some(Detached(_)) => true,
+            _ => false,
+        }
+        let needs_room = match view ran.frame {
+            Some(raw) if is_disk(db) => {
+                let size = format.frame_length(raw)
+                queue_accounting(disk_state(db)).inflight + staged_bytes > db.limits.frame - size
+            },
+            _ => false,
+        }
+        let needs_ap15 = over_bound(db, ran) && retaining(db)
+        let flush_tight = ran.deferred_streams
+            && list.len(db.turn_batch.stream_edits) != 0u64
+            && {
+                let need = int.saturating_add(
+                    4096u64 + db.turn_batch.stream_copy_bound,
+                    (list.len(db.turn_batch.stream_edits) + pages.data_row_count(ran.replies))
+                        * 256u64,
+                )
+                result.is_err(
+                    bound bytes need {
+                        ()
+                    },
+                )
+            }
+        if detached || needs_room || needs_ap15 || flush_tight {
+            let keep_draft = match view ran.frame {
+                Some(InGroup(n)) => n,
+                _ => 0u64,
+            }
+            flush_turn_batch_inner(mut db, keep_draft, false)?
+            match resolve_deferred_streams(mut db, mut ran) {
+                Ok(()) => (),
+                Error(Full(problem)) => return Ok(OverLimit(take ran, problem)),
+                Error(take problem) => return Error(take problem),
+            }
+        }
+    }
     if !over_bound(db, ran) || !retaining(db) {
-        wait_for_frame_room(mut db, ran.frame)?
+        if !db.turn_batch.active {
+            wait_for_frame_room(mut db, ran.frame)?
+        }
         return prepare_run_commit(mut db, i, take ran)
     }
     let mut settled = take ran
@@ -639,4 +715,14 @@ fn append_transaction_at_with[R, A](
         },
     }
     take outcome
+}
+
+fn publish_row[V](id: u32, registered: Readers[V], c: Change) -> Result[Option[Bytes], Error] {
+    failure_result_from_rep(txn.publish_row(
+        id,
+        registered.codec,
+        registered.current,
+        registered.older,
+        c.value,
+    ))
 }

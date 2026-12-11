@@ -173,6 +173,7 @@ fn inline_meter_arm(c: Clock, held: bool, neighbours: u64) -> Result[(), Error] 
                     MaterializedStreams(
                         _,
                     ) => return Error(Missing("established reply lost its inline plan")),
+                    DeferredStreams => return Error(Missing("unexpected deferred streams")),
                 }
             ),
         None => return Error(Missing("transfer materialized replacement trees")),
@@ -538,6 +539,7 @@ fn multi_edit_stream_step(
         Some(plan) => match plan.streams {
             InlineStreams(..) => true,
             MaterializedStreams(_) => false,
+            DeferredStreams => false,
         },
         None => false,
     }
@@ -549,6 +551,7 @@ fn multi_edit_stream_step(
         Some(plan) => match plan.streams {
             InlineStreams(streams, ..) => page_layout.inline_shadow_pages(streams),
             MaterializedStreams(_) => 0u64,
+            DeferredStreams => 0u64,
         },
         None => 0u64,
     }
@@ -1079,5 +1082,582 @@ fn test_multi_edit_stream_inline_plan_and_replay_equivalence(c: Clock) -> Result
     if stress_inline_hits < 60u64 || stress_fallbacks == 0u64 {
         return Error(Missing("stress loop did not exercise both inline hits and fallbacks"))
     }
+    Ok(())
+}
+
+// ---- W3-2: TurnBatch vs per-call install equivalence & fault injection -----
+
+type TbCallKind =
+    TbTransfer(u64, u64, Bytes)
+    | TbKept(Bytes)
+    | TbReplyMax
+    | TbOutOfBytes
+    | TbOutOfSteps
+
+type TbCallSpec {
+    q: u64,
+    p: u64,
+    ack: Option[u64],
+    entry: Bytes,
+    reply_max: u64,
+    n_e: u64,
+    s_e: u64,
+    kind: TbCallKind
+}
+
+type TbOutcome =
+    TbCommitted(Bytes, u64)
+    | TbKeptOut(Bytes, u64)
+    | TbFailedOut(String, Bytes, u64)
+    | TbDupOut(u8, Bytes)
+    | TbSettledOut(u64)
+    | TbGapOut(Option[u64])
+    | TbNoRoomOut
+    | TbBusyOut
+    | TbLostOut
+    | TbMismatchOut
+
+fn tb_stop_tag(stop: Stop) -> String {
+    match stop {
+        OutOfBytes(_) => "oob",
+        OutOfSteps(_) => "oos",
+        ReplyMax(..) => "rmax",
+        Raised(_) => "raised",
+        Conflict(_) => "conflict",
+    }
+}
+
+fn tb_run_body(
+    mut draft: BodyDraft,
+    writes: WriteIndexes,
+    tbl: Table[u64, u64],
+    kind: TbCallKind,
+) -> Result[Bytes, Bytes] {
+    apply_body(
+        mut draft,
+        writes,
+        scoped fn(mut tx: Tx) -> Result[Bytes, Bytes] {
+            match kind {
+                TbTransfer(from_id, to_id, payload) => {
+                    let a = match fetch(tx, tbl, from_id) {
+                        Ok(Some(v)) => v,
+                        _ => return Error(b"from"),
+                    }
+                    let b = match fetch(tx, tbl, to_id) {
+                        Ok(Some(v)) => v,
+                        _ => return Error(b"to"),
+                    }
+                    if let Error(_) = put(mut tx, tbl, from_id, a - 1u64) {
+                        return Error(b"put-from")
+                    }
+                    if let Error(_) = put(mut tx, tbl, to_id, b + 1u64) {
+                        return Error(b"put-to")
+                    }
+                    Ok(clone(payload))
+                },
+                TbKept(err_bytes) => Error(clone(err_bytes)),
+                TbReplyMax => {
+                    let mut huge: Bytes = list.new()
+                    list.fill(mut huge, 256u64, 0x5Au8)
+                    Ok(take huge)
+                },
+                TbOutOfBytes => {
+                    let mut sink: List[Bytes] = list.new()
+                    for _ in 0u64 .. 32u64 {
+                        let mut chunk: Bytes = list.new()
+                        list.fill(mut chunk, 4096u64, 0x11u8)
+                        list.push(mut sink, take chunk)
+                    }
+                    Ok(b"ok")
+                },
+                TbOutOfSteps => {
+                    let mut acc = 0u64
+                    for i in 0u64 .. 200000u64 {
+                        acc = int.wrapping_add(acc, i)
+                    }
+                    Ok(types.key_word(acc))
+                },
+            }
+        },
+    )
+}
+
+fn tb_run_single(
+    mut db: Db,
+    tbl: Table[u64, u64],
+    owner: QueueOwner,
+    spec: TbCallSpec,
+) -> Result[(TbOutcome, Option[Ticket], Option[QueueIssue]), Error] waits {
+    let digest = request_digest(spec.entry, types.key_word(spec.p))
+    let plan = Plan(n_e: spec.n_e, s_e: spec.s_e, reply_max: spec.reply_max, trace: None)
+    match admit_queue(mut db, owner, spec.p, digest, spec.entry, spec.reply_max)? {
+        QueueRun(take complete) => {
+            let served = match serve_draft_scoped(
+                mut db,
+                take complete,
+                plan,
+                scoped fn(mut draft: BodyDraft, writes: WriteIndexes) -> Result[Bytes, Bytes] {
+                    tb_run_body(mut draft, writes, tbl, spec.kind)
+                },
+            ) {
+                Ok(take s) => take s,
+                Error(Before(take e, _)) => return Error(take e),
+                Error(After(take e)) => return Error(take e),
+            }
+            match take served {
+                Committed(Receipt(ticket, reply: take rep)) => {
+                    let v = main_commit_version(db)
+                    let iss = queue_issue(db, owner, spec.p)?
+                    Ok((TbCommitted(take rep, v), Some(ticket), Some(take iss)))
+                },
+                Kept(Receipt(ticket, reply: take rep)) => {
+                    let v = main_commit_version(db)
+                    let iss = queue_issue(db, owner, spec.p)?
+                    Ok((TbKeptOut(take rep, v), Some(ticket), Some(take iss)))
+                },
+                Failed(take pending, stop) => {
+                    let tag = tb_stop_tag(stop)
+                    let mut reply_raw: Bytes = clone(b"fail:")
+                    list.append(mut reply_raw, string.as_bytes(tag))
+                    match conclude(mut db, take pending, clone(reply_raw), Resident) {
+                        Ok(Committed(Receipt(ticket, reply: take rep))) => {
+                            let v = main_commit_version(db)
+                            let iss = queue_issue(db, owner, spec.p)?
+                            Ok((TbFailedOut(take tag, take rep, v), Some(ticket), Some(take iss)))
+                        },
+                        Ok(_) => Error(Missing("tb single conclude did not commit")),
+                        Error(Before(take e, _)) => Error(take e),
+                        Error(After(take e)) => Error(take e),
+                    }
+                },
+                NoRoom(_, _) => {
+                    let name = option
+                        .unwrap(optional_stream_key_from_rep(format.parse_stream_key(owner.stream)))
+                    release_stream_admit(mut db, name, spec.p)?
+                    Ok((TbNoRoomOut, None, None))
+                },
+                Parked(_) => Error(Missing("tb single unexpected park")),
+            }
+        },
+        QueueDuplicate(kind, take raw) => Ok((TbDupOut(kind, take raw), None, None)),
+        QueueSettled(c) => Ok((TbSettledOut(c), None, None)),
+        QueueGap(q) => Ok((TbGapOut(q), None, None)),
+        QueueBusy => Ok((TbBusyOut, None, None)),
+        QueueLost => Ok((TbLostOut, None, None)),
+        QueueMismatch => Ok((TbMismatchOut, None, None)),
+        QueueJoined => Error(Missing("tb single unexpected join")),
+    }
+}
+
+fn tb_run_batched(
+    mut db: Db,
+    tbl: Table[u64, u64],
+    owner: QueueOwner,
+    spec: TbCallSpec,
+) -> Result[(TbOutcome, Option[Ticket], Option[QueueIssue]), Error] waits {
+    let digest = request_digest(spec.entry, types.key_word(spec.p))
+    let plan = Plan(n_e: spec.n_e, s_e: spec.s_e, reply_max: spec.reply_max, trace: None)
+    let res = match serve_ordered_in_turn(
+        mut db,
+        owner,
+        spec.p,
+        digest,
+        spec.entry,
+        spec.reply_max,
+        plan,
+        scoped fn(mut draft: BodyDraft, writes: WriteIndexes) -> Result[Bytes, Bytes] {
+            tb_run_body(mut draft, writes, tbl, spec.kind)
+        },
+    ) {
+        Ok(take r) => take r,
+        Error(Before(take e, _)) => return Error(take e),
+        Error(After(take e)) => return Error(take e),
+    }
+    match take res {
+        TurnCommitted(Receipt(ticket, reply: take rep), v) => {
+            let iss = queue_issue_committed(clone(owner), spec.p, ticket)
+            Ok((TbCommitted(take rep, v), Some(ticket), Some(take iss)))
+        },
+        TurnKept(Receipt(ticket, reply: take rep), v) => {
+            let iss = queue_issue_committed(clone(owner), spec.p, ticket)
+            Ok((TbKeptOut(take rep, v), Some(ticket), Some(take iss)))
+        },
+        TurnFailed(take pending, stop) => {
+            let tag = tb_stop_tag(stop)
+            let mut reply_raw: Bytes = clone(b"fail:")
+            list.append(mut reply_raw, string.as_bytes(tag))
+            match conclude(mut db, take pending, clone(reply_raw), Resident) {
+                Ok(Committed(Receipt(ticket, reply: take rep))) => {
+                    let v = main_commit_version(db)
+                    let iss = queue_issue(db, owner, spec.p)?
+                    Ok((TbFailedOut(take tag, take rep, v), Some(ticket), Some(take iss)))
+                },
+                Ok(_) => Error(Missing("tb batched conclude did not commit")),
+                Error(Before(take e, _)) => Error(take e),
+                Error(After(take e)) => Error(take e),
+            }
+        },
+        TurnNoRoom(_) => Ok((TbNoRoomOut, None, None)),
+        TurnDuplicate(kind, take raw) => Ok((TbDupOut(kind, take raw), None, None)),
+        TurnSettled(c) => Ok((TbSettledOut(c), None, None)),
+        TurnGap(q) => Ok((TbGapOut(q), None, None)),
+        TurnBusy => Ok((TbBusyOut, None, None)),
+        TurnLost => Ok((TbLostOut, None, None)),
+        TurnMismatch => Ok((TbMismatchOut, None, None)),
+        TurnJoined | TurnParked(_) => Error(Missing("tb batched unexpected join/park")),
+    }
+}
+
+fn tb_outcomes_equal(a: TbOutcome, b: TbOutcome) -> bool {
+    match (view a, view b) {
+        (TbCommitted(ra, va), TbCommitted(rb, vb)) => ra == rb && va == vb,
+        (TbKeptOut(ra, va), TbKeptOut(rb, vb)) => ra == rb && va == vb,
+        (TbFailedOut(ta, ra, va), TbFailedOut(tb, rb, vb)) => ta == tb && ra == rb && va == vb,
+        (TbDupOut(ka, ra), TbDupOut(kb, rb)) => ka == kb && ra == rb,
+        (TbSettledOut(ca), TbSettledOut(cb)) => ca == cb,
+        (TbGapOut(qa), TbGapOut(qb)) => qa == qb,
+        (TbNoRoomOut, TbNoRoomOut) => true,
+        (TbBusyOut, TbBusyOut) => true,
+        (TbLostOut, TbLostOut) => true,
+        (TbMismatchOut, TbMismatchOut) => true,
+        _ => false,
+    }
+}
+
+fn tb_read_account(
+    db: Db,
+    snap: Snapshot,
+    tbl: Table[u64, u64],
+    id: u64,
+) -> Result[u64, Error] waits {
+    let r = reader(db)?
+    match get(r, snap, tbl, id)? {
+        Some(v) => Ok(v),
+        None => Error(Missing("tb missing account")),
+    }
+}
+
+fn tb_check_turn_parity(
+    dir_a: Dir,
+    dir_b: Dir,
+    mut db_a: Db,
+    mut db_b: Db,
+    tbl: Table[u64, u64],
+    feed_a: Latest[Snapshot],
+    feed_b: Latest[Snapshot],
+    last_a: Option[Ticket],
+    last_b: Option[Ticket],
+    check_journal_bytes: bool,
+) -> Result[(), Error] waits {
+    if turn_batch_active(db_b) {
+        return Error(Missing("tb: turn_batch still active after flush"))
+    }
+    let _ = submit_journal_group(mut db_a, true)?
+    let _ = submit_journal_group(mut db_b, true)?
+    if let Some(tk) = last_a {
+        durable(mut db_a, tk)?
+    }
+    if let Some(tk) = last_b {
+        durable(mut db_b, tk)?
+    }
+    if check_journal_bytes && file_seq(db_a) == file_seq(db_b) {
+        let jpath = failure_result_from_rep(manifest.journal_path(file_seq(db_a), ""))?
+        let end_a = file_end(db_a)
+        let end_b = file_end(db_b)
+        if end_a != end_b {
+            return Error(Missing("tb: journal file_end diverged"))
+        }
+        let wal_a = failure_result_from_rep(manifest.disk_read_file(dir_a, jpath, end_a + 64u64))?
+        let wal_b = failure_result_from_rep(manifest.disk_read_file(dir_b, jpath, end_b + 64u64))?
+        if list.slice(wal_a, 0u64, end_a) != list.slice(wal_b, 0u64, end_b) {
+            return Error(Missing(
+                "tb: Format-25 journal bytes diverged between per-call and TurnBatch",
+            ))
+        }
+    }
+    let waist_a = logical_waist_state(mut db_a)?
+    let waist_b = logical_waist_state(mut db_b)?
+    if waist_a.digest != waist_b.digest
+        || waist_a.total_rows != waist_b.total_rows
+        || waist_a.branch_count != waist_b.branch_count
+        || waist_a.reserved_collections != waist_b.reserved_collections
+        || waist_a.main_version != waist_b.main_version {
+        return Error(Missing("tb: logical_waist_state diverged"))
+    }
+    let streams_a = pages.holder_heads(db_a.holders)[0u64].roots.streams.root
+    let streams_b = pages.holder_heads(db_b.holders)[0u64].roots.streams.root
+    if !failure_result_from_rep(pages.page_result(page_layout.canonical(streams_b)))? {
+        return Error(Missing("tb: TurnBatch streams root is not canonical"))
+    }
+    let (_, charge_b) = page_layout.totals(streams_b)
+    if db_b.call_streams.place_bytes != charge_b {
+        return Error(Missing("tb: TurnBatch place_bytes drifted from streams tree totals"))
+    }
+    if !streams_rows_equal(streams_a, streams_b) {
+        return Error(Missing("tb: streams tree rows diverged"))
+    }
+    let snap_a = snapshot(db_a)
+    let snap_b = snapshot(db_b)
+    let follow_a = latest.read(feed_a)
+    let follow_b = latest.read(feed_b)
+    if version(snap_a) != version(snap_b)
+        || version(follow_a) != version(snap_a)
+        || version(follow_b) != version(snap_b) {
+        return Error(Missing("tb: snapshot or follower version diverged"))
+    }
+    for id in 1u64 ..= 8u64 {
+        let va = tb_read_account(db_a, follow_a, tbl, id)?
+        let vb = tb_read_account(db_b, follow_b, tbl, id)?
+        if va != vb {
+            return Error(Missing("tb: follower account value diverged"))
+        }
+    }
+    Ok(())
+}
+
+fn tb_run_equivalence_phase(
+    d: Dir,
+    tasks: Tasks,
+    group_bytes: u32,
+    checkpoint_bytes: u64,
+    turns: u64,
+    seed: u64,
+    check_journal_bytes: bool,
+) -> Result[(), Error] waits {
+    let dir_a = disk_test_directory(d)
+    let dir_b = disk_test_directory(d)
+    let (clock_a, _hand_a) = provide.clock(1000u64, 1000u64)
+    let (clock_b, _hand_b) = provide.clock(1000u64, 1000u64)
+    let mut opts = journal_crash_options()
+    opts.group_bytes = group_bytes
+    opts.checkpoint_bytes = checkpoint_bytes
+    opts.pack_bytes = 1048576u64
+    let mut db_a = open_funded(tasks, dir_a, clock_a, provide.random(seed), clone(opts))?
+    let mut db_b = open_funded(tasks, dir_b, clock_b, provide.random(seed), take opts)?
+    if !manage_journal_groups(mut db_a) || !manage_journal_groups(mut db_b) {
+        return Error(Missing("tb: manage_journal_groups"))
+    }
+    let mut da = declare(db_a, Migrate)?
+    let ta_decl = declare_table_with(mut da, "accounts", std.codec.key_u64(), std.codec.of_u64())?
+    let tbl = finish(mut da, take ta_decl)?
+    let _ = seal(mut db_a, take da)?
+    let mut db_decl = declare(db_b, Migrate)?
+    let tb_decl = declare_table_with(
+        mut db_decl,
+        "accounts",
+        std.codec.key_u64(),
+        std.codec.of_u64(),
+    )?
+    let _ = finish(mut db_decl, take tb_decl)?
+    let _ = seal(mut db_b, take db_decl)?
+    let seed_a = run(
+        mut db_a,
+        None,
+        copy_env(tbl),
+        fn(mut tx, t) -> Result[(), Error] {
+            for id in 1u64 ..= 8u64 {
+                put(mut tx, t, id, 100000u64)?
+            }
+            Ok(())
+        },
+    )?
+    let seed_b = run(
+        mut db_b,
+        None,
+        copy_env(tbl),
+        fn(mut tx, t) -> Result[(), Error] {
+            for id in 1u64 ..= 8u64 {
+                put(mut tx, t, id, 100000u64)?
+            }
+            Ok(())
+        },
+    )?
+    if let (Committed(_), Committed(_)) = (seed_a, seed_b) {} else {
+        return Error(Missing("tb: seed accounts"))
+    }
+    let main_a = main_branch(db_a)
+    let main_b = main_branch(db_b)
+    let feed_a = follow(mut db_a, main_a)?
+    let feed_b = follow(mut db_b, main_b)?
+    let birth = keyed_time(db_a)
+    let mut queues_a: List[QueueOwner] = list.new()
+    let mut queues_b: List[QueueOwner] = list.new()
+    let mut next_p: Inline[u64, 4] = [0u64, 0u64, 0u64, 0u64]
+    let mut acked_p: Inline[u64, 4] = [0u64, 0u64, 0u64, 0u64]
+    for qi in 0u64 .. 4u64 {
+        let name = StreamKey(
+            caller: Caller(issuer: 1u8, subject: clone(b"tb-caller")),
+            id: StreamId(t: birth, n: qi + 1u64),
+        )
+        let binding = queue_binding([int.truncate(qi + 1u64); 16], [int.truncate(qi + 11u64); 16])
+        let QueueReady(
+            qa,
+            None,
+            None,
+        ) = resume_queue(mut db_a, clone(name), binding, 1u64, qi + 1u64, None, None, true)? else {
+            return Error(Missing("tb: open queue a"))
+        }
+        let QueueReady(
+            qb,
+            None,
+            None,
+        ) = resume_queue(mut db_b, take name, binding, 1u64, qi + 1u64, None, None, true)? else {
+            return Error(Missing("tb: open queue b"))
+        }
+        list.push(mut queues_a, take qa)
+        list.push(mut queues_b, take qb)
+    }
+    let mut rng = seed ^ 0x9E3779B97F4A7C15u64
+    let short_entry: Bytes = clone(b"tb/transfer")
+    let small_ok: Bytes = clone(b"\x01\x02\x03\x04")
+    let app_err: Bytes = clone(b"app-err")
+    for turn_idx in 0u64 .. turns {
+        rng = int.wrapping_add(
+            int.wrapping_mul(rng, 6364136223846793005u64),
+            1442695040888963407u64,
+        )
+        let batch_n = 2u64 + ((rng >> 16u64) % 15u64)
+        let convoy = (rng >> 24u64) % 3u64 == 0u64
+        let convoy_q = (rng >> 28u64) % 4u64
+        let mut specs: List[TbCallSpec] = list.with_capacity(batch_n)
+        for ci in 0u64 .. batch_n {
+            rng = int.wrapping_add(
+                int.wrapping_mul(rng, 6364136223846793005u64),
+                1442695040888963407u64,
+            )
+            let q = if convoy {
+                convoy_q
+            } else {
+                (rng >> 16u64) % 4u64
+            }
+            let mode = (rng >> 24u64) % 24u64
+            // Periodically inject a mid-turn duplicate of an already-committed position.
+            let is_dup = mode == 0u64 && next_p[q] > acked_p[q] + 1u64
+            let p = if is_dup {
+                next_p[q] - 1u64
+            } else {
+                let cur = next_p[q]
+                next_p[q] = cur + 1u64
+                cur
+            }
+            let ack = if !is_dup && next_p[q] >= 12u64 && next_p[q] - 10u64 > acked_p[q] {
+                let target = next_p[q] - 10u64
+                acked_p[q] = target
+                Some(target)
+            } else {
+                None
+            }
+            let from_id = 1u64 + ((rng >> 32u64) % 4u64)
+            let to_id = 5u64 + ((rng >> 40u64) % 4u64)
+            let (kind, n_e, s_e, rmax) = if is_dup {
+                (TbTransfer(from_id, to_id, clone(small_ok)), 262144u64, 1u64 << 24, 64u64)
+            } else if mode == 1u64 {
+                (TbKept(clone(app_err)), 262144u64, 1u64 << 24, 64u64)
+            } else if mode == 2u64 && ci + 1u64 == batch_n / 2u64 + 1u64 {
+                (TbReplyMax, 262144u64, 1u64 << 24, 32u64)
+            } else if mode == 3u64 && ci + 1u64 == batch_n / 2u64 + 1u64 {
+                (TbOutOfBytes, 49152u64, 1u64 << 24, 64u64)
+            } else if mode == 4u64 && ci + 1u64 == batch_n / 2u64 + 1u64 {
+                (TbOutOfSteps, 262144u64, 8192u64, 64u64)
+            } else {
+                (TbTransfer(from_id, to_id, clone(small_ok)), 262144u64, 1u64 << 24, 64u64)
+            }
+            list.push(
+                mut specs,
+                TbCallSpec(
+                    q,
+                    p,
+                    ack,
+                    entry: clone(short_entry),
+                    reply_max: rmax,
+                    n_e,
+                    s_e,
+                    kind: take kind,
+                ),
+            )
+        }
+        // Hold pre-turn snapshot on Store B to verify strict snapshot isolation.
+        let pre_snap_b = snapshot(db_b)
+        let pre_v = version(pre_snap_b)
+        let pre_a1 = tb_read_account(db_b, pre_snap_b, tbl, 1u64)?
+        let mut outs_a: List[TbOutcome] = list.with_capacity(batch_n)
+        let mut issues_a: List[QueueIssue] = list.with_capacity(batch_n)
+        let mut last_a: Option[Ticket] = None
+        for spec in specs {
+            if let Some(c) = spec.ack {
+                let _ = queue_cursor(mut db_a, queues_a[spec.q], Some(c))?
+            }
+            let (take out, tk, take iss) = tb_run_single(mut db_a, tbl, queues_a[spec.q], spec)?
+            list.push(mut outs_a, take out)
+            if option.is_some(tk) {
+                last_a = tk
+            }
+            if let Some(take i) = take iss {
+                list.push(mut issues_a, take i)
+            }
+        }
+        let mut outs_b: List[TbOutcome] = list.with_capacity(batch_n)
+        let mut issues_b: List[QueueIssue] = list.with_capacity(batch_n)
+        let mut last_b: Option[Ticket] = None
+        let _ = begin_turn_batch(mut db_b)?
+        for spec in specs {
+            if let Some(c) = spec.ack {
+                let _ = queue_cursor(mut db_b, queues_b[spec.q], Some(c))?
+            }
+            let (take out, tk, take iss) = tb_run_batched(mut db_b, tbl, queues_b[spec.q], spec)?
+            list.push(mut outs_b, take out)
+            if option.is_some(tk) {
+                last_b = tk
+            }
+            if let Some(take i) = take iss {
+                list.push(mut issues_b, take i)
+            }
+        }
+        flush_turn_batch(mut db_b)?
+        // Held pre-turn snapshot must remain completely untouched.
+        if version(pre_snap_b) != pre_v || tb_read_account(db_b, pre_snap_b, tbl, 1u64)? != pre_a1 {
+            return Error(Missing("tb: held pre-turn snapshot mutated"))
+        }
+        for ci in 0u64 .. batch_n {
+            if !tb_outcomes_equal(outs_a[ci], outs_b[ci]) {
+                return Error(Missing("tb: outcome diverged at turn \(turn_idx) item \(ci)"))
+            }
+        }
+        tb_check_turn_parity(
+            dir_a,
+            dir_b,
+            mut db_a,
+            mut db_b,
+            tbl,
+            feed_a,
+            feed_b,
+            last_a,
+            last_b,
+            check_journal_bytes,
+        )?
+        for iss in issues_a {
+            if !queue_issued(mut db_a, iss)? {
+                return Error(Missing("tb: queue_issued a failed after durable"))
+            }
+        }
+        for iss in issues_b {
+            if !queue_issued(mut db_b, iss)? {
+                return Error(Missing("tb: queue_issued b failed after durable"))
+            }
+        }
+    }
+    close(take db_a)?
+    close(take db_b)?
+    Ok(())
+}
+
+@test
+fn test_turn_batch_single_call_equivalence(d: Dir, tasks: Tasks) -> Result[(), Error] waits {
+    // Phase 1: 30 randomized multi-call turns (~250+ calls) with large group_bytes,
+    // asserting exact Format-25 journal byte equality, reply/waist/stream/follower parity.
+    tb_run_equivalence_phase(d, tasks, 131072u32, 1048576u64, 30u64, 0x30681u64, true)?
+    // Phase 2: Tight group_bytes (2048 B) + tight checkpoint_bytes (4096 B) forcing
+    // mid-turn GroupHead prefix-full seals, TEND-6 high-water flushes, and mid-turn aborts.
+    tb_run_equivalence_phase(d, tasks, 2048u32, 4096u64, 16u64, 0x30682u64, false)?
     Ok(())
 }
