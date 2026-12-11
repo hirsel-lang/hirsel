@@ -291,19 +291,22 @@ impl Program<'_> {
         let mut anchors = vec![];
         for &a in &anchor_nodes {
             let root = self.root_ty(at, a);
-            match self.types.kind(root) {
-                TyKind::Region(Root::Parameter(i)) => anchors.push(*i),
-                TyKind::Region(Root::Generic(_)) => {}
-                // An invocation parameter of a returned callable is not captured by this function.
-                TyKind::Region(Root::CallableParameter { .. }) => continue,
-                _ => self.refusals.push(refusal(
+            let spelling = &item.tree.node(a).origin.tokens;
+            if spelling.end != spelling.start + 1 || root == ERROR {
+                self.refusals.push(refusal(
                     "OWN-20",
                     self.site(at, a),
                     format!(
                         "anchor `{}` is not a view or `mut` parameter",
                         path_text(item, a)
                     ),
-                )),
+                ));
+            }
+            match self.types.kind(root) {
+                TyKind::Region(Root::Parameter(i)) => anchors.push(*i),
+                // An invocation parameter of a returned callable is not captured by this function.
+                TyKind::Region(Root::CallableParameter { .. }) => continue,
+                _ => {}
             }
             written_roots.push(root);
         }
