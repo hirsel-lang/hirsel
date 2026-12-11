@@ -463,3 +463,168 @@ int main(void) {{ assert(hirsel_core_run(wire_config(),entry)==0); return 0; }}
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn p3_tcp_options_native_cranelift_and_llvm() {
+    let source = r#"
+fn p3_native(n: Net, c: Clock) -> u64 waits {
+    let _ = c
+    let listener_opts = TcpOptions(
+        nodelay: false,
+        quick_ack: false,
+        keepalive: Some(TcpKeepalive(idle_s: 30, interval_s: 5, count: 3)),
+        user_timeout_ms: 5000,
+        notsent_lowat: 16384,
+        recv_bytes: 0,
+        send_bytes: 0,
+        busy_poll_us: 0,
+        stamps: None,
+    )
+    let (listener0, local_addr) = result.unwrap(
+        host.listen_with(n, Addr(ip: V4(127, 0, 0, 1), port: 0), 16, listener_opts),
+    )
+    let mut listener = listener0
+
+    // Law 1: default connect_with yields nodelay == true, notsent_lowat == 0.
+    let client = result.unwrap(host.connect_with(n, local_addr, net.tcp_defaults(), Never))
+    let (server0, _peer) = result.unwrap(host.accept(mut listener, Never))
+    let mut server = server0
+    let ceff = result.unwrap(net.tcp_options(client))
+    if !ceff.nodelay || ceff.notsent_lowat != 0 { return 1 }
+
+    // Listener options propagate to accepted server socket and read back accurately.
+    let seff = result.unwrap(net.tcp_options(server))
+    if seff.nodelay || seff.notsent_lowat != 16384 { return 2 }
+    match seff.keepalive {
+        Some(ka) => {
+            if ka.idle_s != 30 || ka.interval_s != 5 || ka.count != 3 { return 3 }
+        },
+        None => return 4,
+    }
+
+    // Live updates via tcp_set_option + tcp_quick_ack on ReadHalf.
+    let Ok(()) = host.tcp_set_option(mut server, Nodelay(true)) else { return 5 }
+    let Ok(()) = host.tcp_set_option(mut server, NotsentLowat(8192)) else { return 6 }
+    let Ok(()) = host.tcp_set_option(mut server, Keepalive(None)) else { return 7 }
+    let seff2 = result.unwrap(net.tcp_options(server))
+    if !seff2.nodelay || seff2.notsent_lowat != 8192 { return 8 }
+    match seff2.keepalive {
+        Some(_) => return 9,
+        None => (),
+    }
+    let (sr0, sw) = net.split(take server)
+    let mut sr = sr0
+    if seff2.quick_ack_supported {
+        let Ok(()) = host.tcp_quick_ack(mut sr) else { return 10 }
+    }
+    let _ = take sr
+    let _ = take sw
+    let _ = take client
+
+    // Law 2: default host.net.busy_poll_us = 0 refuses busy_poll_us > 0 with Exhausted.
+    let busy_opts = TcpOptions(
+        nodelay: true,
+        quick_ack: false,
+        keepalive: None,
+        user_timeout_ms: 0,
+        notsent_lowat: 0,
+        recv_bytes: 0,
+        send_bytes: 0,
+        busy_poll_us: 10,
+        stamps: None,
+    )
+    let busy_refused = match host.connect_with(n, local_addr, busy_opts, Never) {
+        Error(Exhausted) => true,
+        _ => false,
+    }
+    if !busy_refused { return 11 }
+
+    // Law 3: SocketCeiling refuses tuned options with Denied, allows defaults, and never widens.
+    let mut strict_rules: List[Rule] = list.new()
+    list.push(
+        mut strict_rules,
+        Rule(dir: Connect, prefix: V4(127, 0, 0, 1), bits: 32, ports: (1, 65535), reach: Any),
+    )
+    list.push(
+        mut strict_rules,
+        SocketCeiling(
+            max_recv_bytes: 0,
+            max_send_bytes: 0,
+            max_busy_poll_us: 0,
+            allow_tcp_tuning: false,
+            allow_sw_stamps: false,
+            allow_hw_stamps: false,
+        ),
+    )
+    let strict = result.unwrap(net.narrow(n, strict_rules))
+    let mut child_rules: List[Rule] = list.new()
+    list.push(
+        mut child_rules,
+        Rule(dir: Connect, prefix: V4(127, 0, 0, 1), bits: 32, ports: (1, 65535), reach: Any),
+    )
+    let strict_child = result.unwrap(net.narrow(strict, child_rules))
+    let denied = match host.connect_with(strict_child, local_addr, listener_opts, Never) {
+        Error(Denied) => true,
+        _ => false,
+    }
+    if !denied { return 12 }
+    let Ok(def_sock) = host.connect_with(strict_child, local_addr, net.tcp_defaults(), Never) else {
+        return 13
+    }
+    let Ok((acc_sock, _)) = host.accept(mut listener, Never) else { return 14 }
+    let _ = take def_sock
+    let _ = take acc_sock
+    let _ = take listener
+    42
+}
+"#;
+    let (program, names) = SourceProgram::lower(source, None);
+    wf::module(&program).unwrap();
+    let symbol = program
+        .identity(program.functions[names["p3_native"].index()].instance)
+        .symbol();
+    for backend in [Backend::Cranelift, Backend::Llvm] {
+        let engine = Engine {
+            program: &program,
+            backend,
+        };
+        let scratch = NativeArtifacts::new();
+        fs::write(
+            scratch.path().join("input.o"),
+            engine.object(false, false, false),
+        )
+        .unwrap();
+        let caller = format!(
+            r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <assert.h>
+#include "hirsel_core_rt.h"
+{binding}
+{sites}
+typedef struct {{ uint64_t value; uint8_t status; }} WireResult;
+extern WireResult {symbol}(HirselCoreContext *, uint64_t, uint64_t, uint64_t);
+static uint8_t entry(HirselCoreContext *ctx, const HirselCoreProcessConfig *cfg, HirselCoreMainResult *out) {{
+    (void)cfg; (void)out;
+    WireResult r = {symbol}(ctx, 1, 2, 0);
+    if (r.status != 0 || r.value != 42) {{
+        fprintf(stderr, "p3_native failed: status=%d value=%llu\n", r.status, (unsigned long long)r.value);
+        return 1;
+    }}
+    return 0;
+}}
+int main(void) {{ assert(hirsel_core_run(wire_config(), entry) == 0); return 0; }}
+"#,
+            binding = hirsel_core_program_tests::wire_socket::BINDINGS,
+            sites = program.site_bindings(),
+        );
+        let executable = link_program(&scratch, &caller);
+        let output = std::process::Command::new(executable).output().unwrap();
+        assert!(
+            output.status.success(),
+            "backend={backend:?}\n{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}

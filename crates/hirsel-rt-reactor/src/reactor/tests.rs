@@ -682,6 +682,9 @@ fn reactor_plan_single_source_and_memlock_fallback() {
 #[path = "timer_tests.rs"]
 mod timer_tests;
 
+#[path = "tcp_tests.rs"]
+mod tcp_tests;
+
 #[cfg(target_os = "linux")]
 #[path = "unit_tag_tests.rs"]
 mod unit_tag_tests;

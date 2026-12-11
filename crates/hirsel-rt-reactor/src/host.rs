@@ -11,6 +11,7 @@ pub(crate) use darwin as udp;
 pub(crate) use linux as udp;
 
 pub(crate) use hirsel_core_net::prepare_pipe_write;
+pub(crate) use udp::tcp_queue_bytes;
 
 pub(crate) fn checked(result: i32) -> std::io::Result<i32> {
     if result < 0 {

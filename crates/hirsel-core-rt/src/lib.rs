@@ -135,8 +135,6 @@ mod net_tests;
 mod sleep_subms_tests;
 #[cfg(test)]
 mod tcp_info_tests;
-#[cfg(test)]
-mod tcp_options_tests;
 
 #[cfg(test)]
 mod retry_tests;

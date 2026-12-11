@@ -5,6 +5,10 @@ use super::*;
 #[path = "tls_accept_tests.rs"]
 mod accept_tests;
 
+#[cfg(test)]
+#[path = "tcp_options_tests.rs"]
+mod tcp_options_tests;
+
 /// `TLS_CONNECT`'s name, trust, ALPN list and, for `connect_presenting`, its
 /// chain and key designation and policy; `TLS_ACCEPT`'s chain, key
 /// designation and policy, and ALPN list. Other operations add nothing.

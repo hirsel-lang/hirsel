@@ -119,12 +119,15 @@ fn inherited_address(listener: &TcpListener) -> Result<Address, i32> {
 }
 
 pub(crate) unsafe fn adopt_listener(request: *mut Request, fd: OwnedFd) -> Step {
-    // SAFETY: only the OS LISTEN issue callback supplies a live request here.
+    use crate::host::tcp_options::{
+        TcpOptionError, request_tcp_options, verify_inherited_listener,
+    };
+    // SAFETY: only the OS LISTEN/LISTEN_WITH issue callback supplies a live request here.
     let request = unsafe { &mut *request };
     let n = unsafe { &mut *request.path.cast_mut().cast::<NetworkRequest>() };
     let listener = TcpListener::from(fd);
-    let adopted = (|| {
-        let address = inherited_address(&listener)?;
+    let adopted = (|| -> Result<u64, TcpOptionError> {
+        let address = inherited_address(&listener).map_err(TcpOptionError::Errno)?;
         if !unsafe {
             crate::net::permits_address(
                 request.handle,
@@ -132,12 +135,24 @@ pub(crate) unsafe fn adopt_listener(request: *mut Request, fd: OwnedFd) -> Step 
                 hirsel_core_net::AddressDirection::Listen,
             )
         } {
-            return Err(libc::EACCES);
+            return Err(TcpOptionError::Errno(libc::EACCES));
         }
+        let opts = unsafe { request_tcp_options(request) }?;
+        let charge = verify_inherited_listener(listener.as_raw_fd(), &opts)?;
         listener
             .set_nonblocking(true)
-            .map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))?;
-        let value = unsafe { register_socket(n, listener.into()) }?;
+            .map_err(|e| TcpOptionError::Errno(e.raw_os_error().unwrap_or(libc::EIO)))?;
+        let value =
+            unsafe { register_socket(n, listener.into()) }.map_err(TcpOptionError::Errno)?;
+        unsafe {
+            (*n.sockets).set_tcp_state(
+                value,
+                hirsel_rt_reactor::TcpSocketState {
+                    options: opts,
+                    charge: Some(charge),
+                },
+            );
+        }
         n.address = address;
         Ok(value)
     })();
@@ -146,7 +161,7 @@ pub(crate) unsafe fn adopt_listener(request: *mut Request, fd: OwnedFd) -> Step 
             value,
             ..Outcome::default()
         },
-        Err(code) => error(code),
+        Err(err) => err.into_outcome(),
     };
     Step {
         outcome,

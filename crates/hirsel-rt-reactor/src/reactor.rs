@@ -27,7 +27,8 @@ pub(crate) use kqueue as sys;
 mod plan;
 mod tls_settings;
 pub use plan::{
-    Choice, Fallback, ReactorPlan, UdpBackend, UdpSettings, slot_pollers, slot_readiness_pollers,
+    Choice, Fallback, ReactorPlan, TcpSettings, UdpBackend, UdpSettings, busy_poll_us,
+    slot_pollers, slot_readiness_pollers, tcp_settings,
 };
 use plan::{NetworkSettings, TurnPlan};
 pub use tls_settings::{TlsSettingFailure, TlsSettings, TlsSettingsError};
@@ -659,12 +660,10 @@ struct Record {
     /// Whether sends to its peer go zero-copy, once a send has asked.
     #[cfg(target_os = "linux")]
     zero_copy: Option<bool>,
-    /// The pool slot whose poller holds its registration (0 when private).
     home: usize,
-    /// Its read half belongs to a shared receive.
     shared: Option<shared::Member>,
-    /// Its write half is lent to a shared receive's holder.
     lent: Option<shared::Writer>,
+    tcp: Option<crate::TcpSocketState>,
 }
 struct Slot {
     generation: u32,
@@ -802,6 +801,7 @@ impl Sockets {
             home: 0,
             shared: None,
             lent: None,
+            tcp: None,
         })?;
         Some(key | direction)
     }
@@ -951,6 +951,7 @@ mod dispatch;
 use dispatch::Edges;
 mod shared;
 pub use shared::{SharedSent, SharedTaken};
+mod tcp;
 mod tcp_info;
 
 impl Sockets {
@@ -995,6 +996,5 @@ impl Drop for Sockets {
         }
     }
 }
-
 #[cfg(test)]
 mod tests;

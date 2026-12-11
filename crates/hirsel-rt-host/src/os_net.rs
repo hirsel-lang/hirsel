@@ -1,6 +1,7 @@
 //! Linux try-first socket attempts. Go's SO_ERROR + getpeername sequence rejects
 //! spurious writable connect events; combined interests live in core-net.
 mod addr;
+use crate::host::tcp_options;
 mod tls_client;
 mod tls_server;
 use addr::{address, decoded, query_address};
@@ -232,63 +233,6 @@ pub unsafe fn adopt_socket(
     }
 }
 
-fn options(fd: i32, family: u8, listener: bool, accepted: bool) -> Result<(), i32> {
-    let one = 1i32;
-    for (level, name) in [
-        (libc::IPPROTO_TCP, libc::TCP_NODELAY),
-        (
-            if family == 1 {
-                libc::IPPROTO_IPV6
-            } else {
-                libc::SOL_SOCKET
-            },
-            if family == 1 {
-                libc::IPV6_V6ONLY
-            } else {
-                libc::SO_REUSEADDR
-            },
-        ),
-    ] {
-        if (level == libc::SOL_SOCKET && !listener) || (accepted && level != libc::IPPROTO_TCP) {
-            continue;
-        }
-        // SAFETY: borrowed descriptor and initialized scalar socket option.
-        retry(|| unsafe {
-            libc::setsockopt(
-                fd,
-                level,
-                name,
-                (&one as *const i32).cast(),
-                size_of::<i32>() as u32,
-            ) as isize
-        })?;
-    }
-    if family == 1 && listener {
-        retry(|| unsafe {
-            libc::setsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_REUSEADDR,
-                (&one as *const i32).cast(),
-                4,
-            ) as isize
-        })?;
-    }
-    Ok(())
-}
-unsafe fn socket(n: &mut NetworkRequest, listener: bool) -> Result<u64, i32> {
-    unsafe {
-        let domain = if n.address.family == 0 {
-            libc::AF_INET
-        } else {
-            libc::AF_INET6
-        };
-        let fd = retry(|| hirsel_rt_kernel::host::sys::socket(domain, libc::SOCK_STREAM))? as i32;
-        let owned = OwnedFd::from_raw_fd(fd);
-        options(fd, n.address.family, listener, false)?;
-        register_socket(n, owned)
-    }
-}
 #[cfg(feature = "unit-check")]
 thread_local! { pub static ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
@@ -349,23 +293,33 @@ unsafe fn attempt(request: &mut Request, n: &mut NetworkRequest, first: bool) ->
     #[cfg(feature = "unit-check")]
     ATTEMPTS.set(ATTEMPTS.get() + 1);
     unsafe {
-        let write = matches!(request.operation, CONNECT | SEND_PAIR | SEND_SECRET | SCRAM);
+        let write = matches!(
+            request.operation,
+            CONNECT | CONNECT_WITH | SEND_PAIR | SEND_SECRET | SCRAM
+        );
         let sockets = &mut *n.sockets;
         let key = n.connecting.unwrap_or(request.handle);
-        if !first && request.operation != LISTEN {
+        if !first && !matches!(request.operation, LISTEN | LISTEN_WITH) {
             sockets.disarm(key, write);
         }
         if first && matches!(request.operation, SEND_PAIR | SEND_SECRET | SCRAM) {
             sockets.resume_send(key);
         }
         let result = match request.operation {
+            TCP_SET_OPTION | TCP_QUICK_ACK | TCP_OPTIONS => {
+                return Some(tcp_options::step_tcp_option_op(request, sockets));
+            }
             LOCAL_ADDR | PEER_ADDR => {
                 query_address(sockets.fd(key), request.operation, &mut n.address)
             }
-            LISTEN => {
-                let key = match socket(n, true) {
+            LISTEN | LISTEN_WITH => {
+                let opts = match tcp_options::request_tcp_options(request) {
+                    Ok(opts) => opts,
+                    Err(e) => return Some(e.into_outcome()),
+                };
+                let key = match tcp_options::open_tcp_socket(n, opts, true) {
                     Ok(k) => k,
-                    Err(e) => return Some(error(e)),
+                    Err(e) => return Some(e.into_outcome()),
                 };
                 (*n.sockets).mark_own_listener(key);
                 let fd = (*n.sockets).fd(key);
@@ -406,7 +360,7 @@ unsafe fn attempt(request: &mut Request, n: &mut NetworkRequest, first: bool) ->
                     result => result,
                 }
             }
-            CONNECT => {
+            CONNECT | CONNECT_WITH => {
                 if first && n.public {
                     // NET-18 part 2: a public-only connect to an address the
                     // host holds, or whose holdings cannot be read, is refused
@@ -431,9 +385,13 @@ unsafe fn attempt(request: &mut Request, n: &mut NetworkRequest, first: bool) ->
                     ) {
                         return Some(step.outcome);
                     }
-                    let key = match socket(n, false) {
+                    let opts = match tcp_options::request_tcp_options(request) {
+                        Ok(opts) => opts,
+                        Err(e) => return Some(e.into_outcome()),
+                    };
+                    let key = match tcp_options::open_tcp_socket(n, opts, false) {
                         Ok(k) => k,
-                        Err(e) => return Some(error(e)),
+                        Err(e) => return Some(e.into_outcome()),
                     };
                     n.connecting = Some(key);
                     let (a, len) = address(n.address);
@@ -489,6 +447,9 @@ unsafe fn attempt(request: &mut Request, n: &mut NetworkRequest, first: bool) ->
                 }
             }
             ACCEPT => {
+                let opts = sockets
+                    .tcp_options(key)
+                    .unwrap_or_else(hirsel_core_net::tcp_options::TcpOptions::defaults);
                 let mut retries = 0;
                 loop {
                     let mut peer = zeroed();
@@ -505,21 +466,31 @@ unsafe fn attempt(request: &mut Request, n: &mut NetworkRequest, first: bool) ->
                         Err(outcome) => return Some(outcome),
                     };
                     n.address = decoded(&mut peer);
-                    #[cfg(feature = "unit-check")]
-                    let fault = NODELAY_FAULTS.with_borrow_mut(|queue| queue.pop_front());
-                    #[cfg(not(feature = "unit-check"))]
-                    let fault: Option<i32> = None;
-                    let set = match fault {
-                        Some(code) => Err(code),
-                        None => options(accepted.as_raw_fd(), n.address.family, false, true),
+                    let charge = match tcp_options::reserve_tcp_charge(&opts) {
+                        Ok(charge) => charge,
+                        Err(err) => {
+                            drop(accepted);
+                            return Some(err.into_outcome());
+                        }
                     };
-                    match set {
+                    match tcp_options::apply_tcp_options(
+                        accepted.as_raw_fd(),
+                        &opts,
+                        tcp_options::TcpRole::Accept,
+                    ) {
                         Ok(()) => {
                             #[cfg(hirsel_fault_laws)]
                             let wire_connection = crate::wire_law::accepted(&accepted);
                             let value = sockets.insert(accepted).unwrap_or_else(|| {
                                 hirsel_rt_kernel::run_stop::stop_static(b"HostHandles")
                             });
+                            sockets.set_tcp_state(
+                                value,
+                                hirsel_rt_reactor::TcpSocketState {
+                                    options: opts,
+                                    charge: Some(charge),
+                                },
+                            );
                             #[cfg(hirsel_fault_laws)]
                             if let Some(id) = wire_connection {
                                 *sockets.wire_write(value) = Some((id, 0));
@@ -529,10 +500,20 @@ unsafe fn attempt(request: &mut Request, n: &mut NetworkRequest, first: bool) ->
                                 ..Outcome::default()
                             });
                         }
-                        // A socket option failure belongs to this one connection, never to
-                        // the listener: drop the descriptor and take the next queued peer.
-                        Err(e) => {
+                        Err(
+                            err @ (tcp_options::TcpOptionError::Exhausted
+                            | tcp_options::TcpOptionError::Unsupported
+                            | tcp_options::TcpOptionError::Invalid),
+                        ) => {
                             drop(accepted);
+                            drop(charge);
+                            return Some(err.into_outcome());
+                        }
+                        // A per-peer socket option failure belongs to this one connection,
+                        // never to the listener: drop descriptor + charge and take the next peer.
+                        Err(tcp_options::TcpOptionError::Errno(e)) => {
+                            drop(accepted);
+                            drop(charge);
                             if let Some(outcome) = absorb_accept_failure(&mut retries, e) {
                                 return Some(outcome);
                             }
@@ -757,7 +738,7 @@ unsafe fn attempt(request: &mut Request, n: &mut NetworkRequest, first: bool) ->
 }
 unsafe fn finish(request: &Request, n: &mut NetworkRequest, mut outcome: Outcome) -> Step {
     unsafe {
-        if request.operation == CONNECT && outcome.error.tag != 0 {
+        if matches!(request.operation, CONNECT | CONNECT_WITH) && outcome.error.tag != 0 {
             if let Some(key) = n.connecting.take() {
                 (*n.sockets).release(key);
             }
@@ -820,7 +801,10 @@ pub unsafe fn step(request: *mut Request, token: u64, first: bool) -> Step {
             due.host()
         };
         let key = n.connecting.unwrap_or(request.handle);
-        let write = matches!(request.operation, CONNECT | SEND_PAIR | SEND_SECRET | SCRAM);
+        let write = matches!(
+            request.operation,
+            CONNECT | CONNECT_WITH | SEND_PAIR | SEND_SECRET | SCRAM
+        );
         if let Err(e) = (*n.sockets).arm(key, write, token) {
             return finish(request, n, error(e.raw_os_error().unwrap_or(libc::EIO)));
         }
@@ -850,7 +834,10 @@ pub unsafe fn abort(request: *mut Request, token: u64, reason: u8) -> Outcome {
         let key = n.connecting.unwrap_or(r.handle);
         (*n.sockets).disarm(
             key,
-            matches!(r.operation, CONNECT | SEND_PAIR | SEND_SECRET | SCRAM),
+            matches!(
+                r.operation,
+                CONNECT | CONNECT_WITH | SEND_PAIR | SEND_SECRET | SCRAM
+            ),
         );
         if matches!(r.operation, SEND_PAIR | SEND_SECRET | SCRAM) {
             // A peer that stopped reading must not hold the abandoned bytes,

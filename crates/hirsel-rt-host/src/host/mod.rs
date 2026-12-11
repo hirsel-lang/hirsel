@@ -52,6 +52,7 @@ pub(crate) mod link_rights;
 #[cfg(target_os = "linux")]
 pub mod linux;
 pub mod resolver;
+pub(crate) mod tcp_options;
 pub mod trust;
 #[cfg(target_os = "linux")]
 pub use linux::file::register_file_buffers;

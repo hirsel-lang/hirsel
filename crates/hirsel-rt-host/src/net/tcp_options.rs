@@ -141,11 +141,14 @@ pub unsafe extern "C" fn hirsel_core_host_connect_with(
             if recording_active(Some(&provider)) {
                 return other_code(RECORDING_UNSUPPORTED);
             }
-            return other_code(OPTION_UNSUPPORTED);
+            if !crate::os::is_os_provider(&provider) {
+                return other_code(OPTION_UNSUPPORTED);
+            }
         }
-        open_with_served(
+        open_with_provider(
             context,
             CONNECT_WITH,
+            served,
             n,
             family,
             hi,
@@ -208,11 +211,14 @@ pub unsafe extern "C" fn hirsel_core_host_listen_with(
             if recording_active(Some(&provider)) {
                 return fail(other_code(RECORDING_UNSUPPORTED));
             }
-            return fail(other_code(OPTION_UNSUPPORTED));
+            if !crate::os::is_os_provider(&provider) {
+                return fail(other_code(OPTION_UNSUPPORTED));
+            }
         }
-        open_with_served(
+        open_with_provider(
             context,
             LISTEN_WITH,
+            served,
             n,
             family,
             hi,
@@ -230,9 +236,10 @@ pub unsafe extern "C" fn hirsel_core_host_listen_with(
 }
 
 #[allow(clippy::too_many_arguments)]
-unsafe fn open_with_served(
+unsafe fn open_with_provider(
     context: *mut Context,
     op: u8,
+    served: bool,
     n: u64,
     family: u8,
     hi: u64,
@@ -291,11 +298,12 @@ unsafe fn open_with_served(
         };
         let provider = hirsel_core_capability_provider(context, n);
         let mut issue = |cand_port| {
-            request.mode = u8::from(op == LISTEN_WITH && address.port == 0 && cand_port != 0);
+            request.mode =
+                u8::from(served && op == LISTEN_WITH && address.port == 0 && cand_port != 0);
             req.network.address.port = cand_port;
             hirsel_core_host(context, provider, &mut request)
         };
-        let outcome = if op == LISTEN_WITH && port == 0 {
+        let outcome = if served && op == LISTEN_WITH && port == 0 {
             let handle = hirsel_core_capability_handle(context, n);
             let mut outcome = DENIED;
             let mut attempted = false;
@@ -315,7 +323,7 @@ unsafe fn open_with_served(
             &*provider,
             &req.network,
             &outcome,
-            true,
+            served,
             request.handle,
         );
         if outcome.status == 0 && outcome.error == IoError::OK {
@@ -334,6 +342,20 @@ unsafe fn open_with_served(
             );
         }
         AddressOutcome::new(outcome, req.network.address)
+    }
+}
+
+unsafe fn non_served_recording_provider(context: *mut Context, key: u64) -> Option<Provider> {
+    unsafe {
+        let files = host_file::files(context);
+        if let Some(route) = (*files).tcp_routes.get(&(key & !3)) {
+            return Some(route.provider);
+        }
+        #[cfg(feature = "record")]
+        if let Some(tape) = (*files).net_tape {
+            return Some(tape.provider);
+        }
+        (!(*context).run.is_null()).then(|| *(*(*context).run).provider)
     }
 }
 
@@ -445,10 +467,30 @@ pub unsafe extern "C" fn hirsel_core_host_tcp_set_option(
             )
             .0;
         }
-        if recording_active(None) {
+        let candidate = non_served_recording_provider(context, key);
+        if recording_active(candidate.as_ref()) {
             return other_code(RECORDING_UNSUPPORTED);
         }
-        other_code(OPTION_UNSUPPORTED)
+        let Some(provider) = candidate.filter(crate::os::is_os_provider) else {
+            return other_code(OPTION_UNSUPPORTED);
+        };
+        served_socket_op(
+            context,
+            provider,
+            TCP_SET_OPTION,
+            key,
+            empty_buffer(),
+            0,
+            0,
+            0,
+            0,
+            (kind, a0, a1, a2),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            site,
+        )
+        .0
     }
 }
 
@@ -491,10 +533,30 @@ pub unsafe extern "C" fn hirsel_core_host_tcp_quick_ack(
             )
             .0;
         }
-        if recording_active(None) {
+        let candidate = non_served_recording_provider(context, key);
+        if recording_active(candidate.as_ref()) {
             return other_code(RECORDING_UNSUPPORTED);
         }
-        other_code(OPTION_UNSUPPORTED)
+        let Some(provider) = candidate.filter(crate::os::is_os_provider) else {
+            return other_code(OPTION_UNSUPPORTED);
+        };
+        served_socket_op(
+            context,
+            provider,
+            TCP_QUICK_ACK,
+            key,
+            empty_buffer(),
+            0,
+            0,
+            0,
+            0,
+            (0, 0, 0, 0),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            site,
+        )
+        .0
     }
 }
 
@@ -531,10 +593,30 @@ pub unsafe extern "C" fn hirsel_core_net_tcp_options(
             )
             .0;
         }
-        if recording_active(None) {
+        let candidate = non_served_recording_provider(context, key);
+        if recording_active(candidate.as_ref()) {
             return other_code(RECORDING_UNSUPPORTED);
         }
-        other_code(OPTION_UNSUPPORTED)
+        let Some(provider) = candidate.filter(crate::os::is_os_provider) else {
+            return other_code(OPTION_UNSUPPORTED);
+        };
+        served_socket_op(
+            context,
+            provider,
+            TCP_OPTIONS,
+            key,
+            empty_buffer(),
+            0,
+            0,
+            0,
+            0,
+            (0, 0, 0, 0),
+            out,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            site,
+        )
+        .0
     }
 }
 

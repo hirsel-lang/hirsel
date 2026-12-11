@@ -133,3 +133,34 @@ pub(crate) unsafe fn receive(fd: RawFd, messages: &mut [Message]) -> i32 {
         )
     }
 }
+
+/// Default receive and send buffer bytes of a native TCP socket on Linux:
+/// `net.ipv4.tcp_rmem[1]` and `net.ipv4.tcp_wmem[1]`, falling back to probing
+/// a fresh `SOCK_STREAM` socket's `SO_RCVBUF` / `SO_SNDBUF`.
+pub(crate) fn tcp_queue_bytes() -> io::Result<(u64, u64)> {
+    let default_of = |name: &str| -> Option<u64> {
+        let text = std::fs::read_to_string(format!("/proc/sys/net/ipv4/{name}")).ok()?;
+        text.split_ascii_whitespace().nth(1)?.parse::<u64>().ok()
+    };
+    if let (Some(recv), Some(send)) = (default_of("tcp_rmem"), default_of("tcp_wmem"))
+        && recv.saturating_add(send) != 0
+    {
+        return Ok((recv, send));
+    }
+    probed_tcp_queue_bytes()
+}
+
+fn probed_tcp_queue_bytes() -> io::Result<(u64, u64)> {
+    // SAFETY: plain socket syscall returning a fresh owned descriptor.
+    let fd = super::checked(unsafe {
+        libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0)
+    })?;
+    // SAFETY: `fd` was just returned by `socket` and nothing else owns it.
+    let socket = unsafe { OwnedFd::from_raw_fd(fd) };
+    let recv = super::get_option(&socket, libc::SOL_SOCKET, libc::SO_RCVBUF)?;
+    let send = super::get_option(&socket, libc::SOL_SOCKET, libc::SO_SNDBUF)?;
+    if recv <= 0 || send <= 0 {
+        return Err(io::Error::from_raw_os_error(libc::ENOBUFS));
+    }
+    Ok((recv as u64, send as u64))
+}

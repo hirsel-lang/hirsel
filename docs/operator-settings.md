@@ -1028,6 +1028,12 @@ Net binds this `u32` when creating the reactor. The io_uring per-ring reap limit
 
 Net binds this `PollOrder` when creating the reactor. Rotating starts with a waiting direct reader when both kinds of source are present. RotatingGroupsFirst starts with the groups. Both alternate groups and direct readers and rotate runnable groups. Any other case refuses decoding.
 
+<a id="host-net-busy-poll-us"></a>
+
+## `host.net.busy_poll_us`
+
+Net binds this `u32` when creating the reactor. Defaults to 0 microseconds. Accepts 0 through 50,000; values above 50,000 refuse startup. Any socket request with `busy_poll_us` above this ceiling returns Exhausted.
+
 <a id="host-udp-kernel-bytes"></a>
 
 ## `host.udp.kernel_bytes`
@@ -1051,6 +1057,12 @@ The native host binds this `bool` when opening ingress rules. Defaults to false.
 ## `host.udp.group_measure`
 
 The native host binds this `bool` when creating the reactor. Defaults to false. True enables group queue counters and capture-to-delivery timing. Invalid booleans refuse decoding.
+
+<a id="host-tcp-kernel-bytes"></a>
+
+## `host.tcp.kernel_bytes`
+
+The native host binds this `u64` at the first native TCP open. Defaults to 134,217,728 bytes (128 MiB) per native host process. Each native TCP socket and accepted connection reserves its nominal kernel buffers from the shared allowance. Zero disables native TCP opens. An unfunded reservation returns Exhausted before creating a descriptor.
 
 <a id="host-net-send-messages"></a>
 

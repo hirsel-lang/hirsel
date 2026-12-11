@@ -12,6 +12,7 @@ const MAX_PAYLOAD_ROOM: u32 = crate::udp::FULL_SLOT_BYTES - crate::udp::HEADER_B
 const COMPLETIONS: u32 = 128;
 const IMDS_TTL_S: u32 = 21_600;
 const UDP_KERNEL_BYTES: u64 = 64 * 1024 * 1024;
+const TCP_KERNEL_BYTES: u64 = 128 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UdpBackend {
@@ -46,6 +47,17 @@ impl UdpSettings {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TcpSettings {
+    pub kernel_bytes: u64,
+}
+
+impl TcpSettings {
+    const DEFAULT: Self = Self {
+        kernel_bytes: TCP_KERNEL_BYTES,
+    };
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct TurnPlan {
     pub(super) udp_batch: u32,
     pub(super) udp_bytes: u32,
@@ -69,6 +81,8 @@ pub(super) struct NetworkSettings {
     imds_ttl_s: u32,
     pub(super) tls: Option<host_v1::TlsSettings>,
     pub(super) udp: UdpSettings,
+    pub(super) tcp: TcpSettings,
+    pub(super) busy_poll_us: u32,
     pub(super) backend: UdpBackend,
 }
 
@@ -87,6 +101,10 @@ impl PartialEq for NetworkSettings {
             && self.completions == other.completions
             && self.imds_ttl_s == other.imds_ttl_s
             && tls(self.tls.as_ref()) == tls(other.tls.as_ref())
+            && self.udp == other.udp
+            && self.tcp == other.tcp
+            && self.busy_poll_us == other.busy_poll_us
+            && self.backend == other.backend
     }
 }
 
@@ -143,6 +161,8 @@ impl NetworkSettings {
         imds_ttl_s: IMDS_TTL_S,
         tls: None,
         udp: UdpSettings::DEFAULT,
+        tcp: TcpSettings::DEFAULT,
+        busy_poll_us: 0,
         backend: UdpBackend::Auto,
     };
 
@@ -184,11 +204,18 @@ impl NetworkSettings {
                         udp.group_measure.unwrap_or(false),
                     )
                 });
+        let tcp = settings
+            .tcp
+            .map_or(TcpSettings::DEFAULT, |tcp| TcpSettings {
+                kernel_bytes: tcp.kernel_bytes.unwrap_or(TCP_KERNEL_BYTES),
+            });
         let Some(net) = settings.net else {
             return Ok(Self {
                 imds_ttl_s,
                 tls,
                 udp,
+                tcp,
+                busy_poll_us: 0,
                 backend,
                 turn: TurnPlan {
                     group_measure,
@@ -197,10 +224,18 @@ impl NetworkSettings {
                 ..Self::DEFAULT
             });
         };
+        let busy_poll_us = check(
+            "host.net.busy_poll_us",
+            net.busy_poll_us.unwrap_or(0),
+            0,
+            hirsel_core_net::tcp_options::MAX_BUSY_POLL_US,
+        )?;
         Ok(Self {
             imds_ttl_s,
             tls,
             udp,
+            tcp,
+            busy_poll_us,
             backend,
             turn: TurnPlan {
                 group_measure,
@@ -394,6 +429,16 @@ impl SlotPollers {
     pub fn choice(&self) -> Choice {
         self.choice
     }
+}
+
+/// Read the process's typed TCP policy before opening native sockets.
+pub fn tcp_settings() -> io::Result<TcpSettings> {
+    NetworkSettings::configured().map(|settings| settings.tcp)
+}
+
+/// Read the process's configured `host.net.busy_poll_us` ceiling (default 0).
+pub fn busy_poll_us() -> io::Result<u32> {
+    NetworkSettings::configured().map(|settings| settings.busy_poll_us)
 }
 
 /// Make the process's slot pollers, one per worker slot; the first takes the

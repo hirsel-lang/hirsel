@@ -305,6 +305,11 @@ def network_reference():
             "ingress_measure": "when opening ingress rules",
         }.get(name, "when creating the reactor")
         add("The native host", f"host.udp.{name}", kind, boundary, prose)
+    for prose, name, kind in fields(schema, "TcpSettings"):
+        boundary = {
+            "kernel_bytes": "at the first native TCP open",
+        }.get(name, "when creating the reactor")
+        add("The native host", f"host.tcp.{name}", kind, boundary, prose)
     for key, prose, kind in widths:
         add("Net", key, kind, "when building the native artifact", prose)
     for prose, name, kind in fields(schema, "TlsSettings"):

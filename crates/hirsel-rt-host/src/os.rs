@@ -711,7 +711,7 @@ pub unsafe extern "C" fn issue(state: *mut u8, request: *mut Request, token: u64
             if let Some(bind_resolver) = operations.bind_resolver {
                 bind_resolver(request, &(*state.cast::<OsProvider>()).resolver);
             }
-            let inherited = if (*request).operation == LISTEN {
+            let inherited = if matches!((*request).operation, LISTEN | LISTEN_WITH) {
                 (*state.cast::<OsProvider>())
                     .inherited_listener
                     .lock()

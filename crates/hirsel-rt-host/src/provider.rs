@@ -160,14 +160,16 @@ unsafe fn sweep_issue(provider: &Provider, request: &Request) -> Option<Step> {
         CRED_FETCH => crate::cred::sweep_error(),
         // The OS checks public-only destinations against its live addresses.
         // That provider probes after this check, in its first connect attempt.
-        CONNECT if std::ptr::fn_addr_eq(provider.issue, crate::os::ISSUE) => return None,
+        CONNECT | CONNECT_WITH if std::ptr::fn_addr_eq(provider.issue, crate::os::ISSUE) => {
+            return None;
+        }
         op if net_operation(op) || unix_operation(op) || udp_operation(op) => {
             crate::os_net::error(libc::EIO).error
         }
         // Clock/random and virtual bookkeeping have no typed I/O error.
         _ => return None,
     };
-    let attempt_key = if matches!(operation, LISTEN | UDP_BIND | UDP_BIND_GROUP) {
+    let attempt_key = if matches!(operation, LISTEN | LISTEN_WITH | UDP_BIND | UDP_BIND_GROUP) {
         request.path.addr()
     } else {
         std::ptr::from_ref(request).addr()
