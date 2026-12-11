@@ -1,0 +1,1610 @@
+// Track 2 (A1 + R7, Sam Gavel Ruling 3/6 = A):
+// Advisory table-only `store.split_points`, pure-Hirsel ordered parallel
+// map/fold over L92 `SharedCapture` + L93 `visit_scan`, and Probe P2 Tiered
+// concurrent N-way scan + writer pin-room isolation laws.
+
+type SplitRow: codec + shareable + send + key {
+    tag: u64,
+    payload: Bytes
+}
+
+fn split_row_value(i: u64, blob: bool) -> SplitRow {
+    let len = if blob {
+        1536u64
+    } else {
+        48u64
+    }
+    let mut payload: Bytes = list.with_capacity(len)
+    let fill: u8 = int.truncate((i * 37 + 11) & 255)
+    list.fill(mut payload, len, fill)
+    if len >= 4 {
+        payload[0u64] = int.truncate((i * 19 + 5) & 255)
+        payload[len - 1] = int.truncate((i * 29 + 3) & 255)
+    }
+    SplitRow(tag: i % 11, payload: take payload)
+}
+
+fn split_str_key(i: u64) -> String {
+    let mut out = string.from("tenant/prefix/item-")
+    if i < 10 {
+        string.push(mut out, "000")
+    } else if i < 100 {
+        string.push(mut out, "00")
+    } else if i < 1000 {
+        string.push(mut out, "0")
+    }
+    string.push_u64(mut out, i)
+    take out
+}
+
+fn split_check_pivots_str(
+    pivots: List[String],
+    lo: Bound[String],
+    hi: Bound[String],
+    max_parts: u32,
+) {
+    if list.len(pivots) >= int.widen(max_parts) {
+        fail("split_points: returned more than max_parts - 1 pivots")
+    }
+    if list.len(pivots) >= int.widen(SPLIT_POINTS_MAX_PARTS) {
+        fail("split_points: exceeded SPLIT_POINTS_MAX_PARTS cap")
+    }
+    let mut total_bytes = 0u64
+    for i in 0 .. list.len(pivots) {
+        let p = view pivots[i]
+        match lo {
+            Unbounded => (),
+            Included(ref_lo) => if p <= ref_lo {
+                fail("split_points: pivot not strictly above Included lo")
+            },
+            Excluded(ref_lo) => if p <= ref_lo {
+                fail("split_points: pivot not strictly above Excluded lo")
+            },
+        }
+        match hi {
+            Unbounded => (),
+            Included(ref_hi) => if p > ref_hi {
+                fail("split_points: pivot exceeds Included hi")
+            },
+            Excluded(ref_hi) => if p >= ref_hi {
+                fail("split_points: pivot not strictly below Excluded hi")
+            },
+        }
+        if i > 0 && pivots[i - 1] >= p {
+            fail("split_points: pivots are not strictly increasing")
+        }
+        total_bytes += list.len(string.as_bytes(p))
+    }
+    if total_bytes > SPLIT_POINTS_MAX_BYTES {
+        fail("split_points: total encoded pivot bytes exceeded cap")
+    }
+}
+
+type CrossBoundStr: cross = CbStrNone | CbStrInc(String) | CbStrExc(String)
+
+fn to_cross_str(b: Bound[String]) -> CrossBoundStr {
+    match b {
+        Unbounded => CbStrNone,
+        Included(s) => CbStrInc(clone(s)),
+        Excluded(s) => CbStrExc(clone(s)),
+    }
+}
+
+fn from_cross_str(take b: CrossBoundStr) -> Bound[String] {
+    match take b {
+        CbStrNone => Unbounded,
+        CbStrInc(take s) => Included(take s),
+        CbStrExc(take s) => Excluded(take s),
+    }
+}
+
+type CrossBoundU64: cross = CbU64None | CbU64Inc(u64) | CbU64Exc(u64)
+
+fn to_cross_u64(b: Bound[u64]) -> CrossBoundU64 {
+    match b {
+        Unbounded => CbU64None,
+        Included(v) => CbU64Inc(v),
+        Excluded(v) => CbU64Exc(v),
+    }
+}
+
+fn from_cross_u64(b: CrossBoundU64) -> Bound[u64] {
+    match b {
+        CbU64None => Unbounded,
+        CbU64Inc(v) => Included(v),
+        CbU64Exc(v) => Excluded(v),
+    }
+}
+
+fn split_push_u64_le(mut out: Bytes, v: u64) {
+    for shift in 0u64 .. 8u64 {
+        list.push(mut out, int.truncate((v >> (shift * 8)) & 255))
+    }
+}
+
+fn encode_visit_row(mut out: Bytes, key: String, tag: u64, payload_len: u64) {
+    let kb = string.as_bytes(key)
+    split_push_u64_le(mut out, list.len(kb))
+    list.append(mut out, kb)
+    split_push_u64_le(mut out, tag)
+    split_push_u64_le(mut out, payload_len)
+}
+
+type SplitVisitPartReq: cross {
+    cap: SharedCapture,
+    table_name: String,
+    lo: CrossBoundStr,
+    hi: CrossBoundStr,
+    reverse: bool
+}
+
+fn split_visit_part_worker(take req: SplitVisitPartReq) -> Result[Bytes, Error] waits {
+    let SplitVisitPartReq(
+        cap: take cap,
+        table_name: take name,
+        lo: take lo,
+        hi: take hi,
+        reverse,
+    ) = take req
+    let ro = shared_read_only(cap)?
+    let r = read_only_reader(ro, 0)?
+    let s = read_only_snapshot(ro)
+    let codec: std.codec.Codec[SplitRow] = std.codec.of()
+    let t = read_only_table(ro, take name, std.codec.key_string(), codec)?
+    let mut out: Bytes = list.new()
+    let cb = scoped fn(row: RowView[String, SplitRow]) -> Result[Visit, Error] {
+        let k = row_key(row)?
+        let v = row_decode(row)?
+        encode_visit_row(mut out, k, v.tag, list.len(v.payload))
+        Ok(Continue)
+    }
+    let b_lo = from_cross_str(take lo)
+    let b_hi = from_cross_str(take hi)
+    let inner = if reverse {
+        visit_scan_reverse(r, s, t, b_lo, b_hi, cb)?
+    } else {
+        visit_scan(r, s, t, b_lo, b_hi, cb)?
+    }
+    inner?
+    Ok(take out)
+}
+
+fn split_build_intervals[K: inert](
+    lo: Bound[K],
+    hi: Bound[K],
+    pivots: List[K],
+) -> List[(Bound[K], Bound[K])] {
+    let mut parts: List[(Bound[K], Bound[K])] = list.with_capacity(list.len(pivots) + 1)
+    let mut cur_lo = clone(lo)
+    for p in pivots {
+        list.push(mut parts, (take cur_lo, Excluded(clone(p))))
+        cur_lo = Included(clone(p))
+    }
+    list.push(mut parts, (take cur_lo, clone(hi)))
+    take parts
+}
+
+fn split_verify_shared_visit_coverage(
+    tasks: Tasks,
+    cap: SharedCapture,
+    r: Reader,
+    s: Snapshot,
+    t: Table[String, SplitRow],
+    lo: Bound[String],
+    hi: Bound[String],
+    max_parts: u32,
+    expect_non_empty_pivots: bool,
+) -> Result[List[String], Error] waits {
+    let pivots = split_points(r, s, t, clone(lo), clone(hi), max_parts)?
+    split_check_pivots_str(pivots, clone(lo), clone(hi), max_parts)
+    if expect_non_empty_pivots && list.len(pivots) == 0 {
+        fail("split_points: expected at least one pivot on multi-leaf range")
+    }
+    // Serial ground truth via L93 visit_scan (forward and reverse).
+    let mut serial: Bytes = list.new()
+    let serial_res = visit_scan(
+        r,
+        s,
+        t,
+        clone(lo),
+        clone(hi),
+        scoped fn(row: RowView[String, SplitRow]) -> Result[Visit, Error] {
+            let k = row_key(row)?
+            let v = row_decode(row)?
+            encode_visit_row(mut serial, k, v.tag, list.len(v.payload))
+            Ok(Continue)
+        },
+    )?
+    serial_res?
+    let mut serial_rev: Bytes = list.new()
+    let serial_rev_res = visit_scan_reverse(
+        r,
+        s,
+        t,
+        clone(lo),
+        clone(hi),
+        scoped fn(row: RowView[String, SplitRow]) -> Result[Visit, Error] {
+            let k = row_key(row)?
+            let v = row_decode(row)?
+            encode_visit_row(mut serial_rev, k, v.tag, list.len(v.payload))
+            Ok(Continue)
+        },
+    )?
+    serial_rev_res?
+
+    // Multi-unit parallel fan-out over SharedCapture (L92) + visit_scan (L93).
+    let intervals = split_build_intervals(lo, hi, clone(pivots))
+    let mut handles: List[Task[Result[Bytes, Error]]] = list.with_capacity(list.len(intervals))
+    for (p_lo, p_hi) in intervals {
+        let h = result
+            .unwrap(task.spawn_unit(
+            tasks,
+            bytes (4 * history.MIB),
+            SplitVisitPartReq(
+                cap: share_capture(cap),
+                table_name: string.from("items"),
+                lo: to_cross_str(p_lo),
+                hi: to_cross_str(p_hi),
+                reverse: false,
+            ),
+            split_visit_part_worker,
+        ))
+        list.push(mut handles, take h)
+    }
+    let mut merged: Bytes = list.new()
+    for take h in take handles {
+        let part_rows = result.unwrap(task.join(take h))?
+        list.append(mut merged, part_rows)
+    }
+    if merged != serial {
+        fail("split_points: multi-unit SharedCapture visit_scan partition union != serial scan")
+    }
+
+    // Reverse scan over reversed intervals must equal reversed serial.
+    let mut rev_handles: List[Task[Result[Bytes, Error]]] = list.with_capacity(list.len(intervals))
+    let n_parts = list.len(intervals)
+    for i in 0 .. n_parts {
+        let idx = n_parts - 1 - i
+        let (p_lo, p_hi) = view intervals[idx]
+        let h = result
+            .unwrap(task.spawn_unit(
+            tasks,
+            bytes (4 * history.MIB),
+            SplitVisitPartReq(
+                cap: share_capture(cap),
+                table_name: string.from("items"),
+                lo: to_cross_str(p_lo),
+                hi: to_cross_str(p_hi),
+                reverse: true,
+            ),
+            split_visit_part_worker,
+        ))
+        list.push(mut rev_handles, take h)
+    }
+    let mut rev_merged: Bytes = list.new()
+    for take h in take rev_handles {
+        let part_rows = result.unwrap(task.join(take h))?
+        list.append(mut rev_merged, part_rows)
+    }
+    if rev_merged != serial_rev {
+        fail("split_points: reverse multi-unit visit_scan partition union != reversed serial scan")
+    }
+    Ok(take pivots)
+}
+
+/// bug: `split_points` emits non-monotonic, out-of-range, or separator-truncated pivots that drop or duplicate rows across `Db`, `ReadOnly`, `Follower`, and `SharedCapture` units.
+/// oracle: the union of `[lo, p0), [p0, p1), ..., [pk, hi]` visited across L92 `SharedCapture` units via L93 `visit_scan` (forward and reverse) equals serial `visit_scan` row-for-row, and all four snapshot sources emit identical canonical pivots for the same cut.
+@test
+fn test_split_points_coverage_monotonicity_and_shared_visit(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let dir = disk_test_directory(d)
+    let mut settings = default_settings()
+    settings.resident_limit = Some(32 * history.MIB)
+    settings.journal_limit = Some(64 * history.MIB)
+    settings.checkpoint_bytes = Some(16 * history.MIB)
+    let options = result.unwrap(bind_settings(Directory, 2147483648u64, settings))
+    let row_codec: std.codec.Codec[SplitRow] = std.codec.of()
+
+    let mut db = open_funded(tasks, dir, c, r, clone(options))?
+    let _ = law_table(mut db, "items", std.codec.key_string(), row_codec)?
+    let t_db = table(mut db, "items", std.codec.key_string(), row_codec)?
+
+    // Populate 600 rows (~60+ KiB + >1 KiB BLOBs) to guarantee many leaves and branch levels.
+    for batch in 0u64 .. 6u64 {
+        let start = batch * 100
+        let Committed(
+            _,
+        ) = run(
+            mut db,
+            None,
+            (copy_env(t_db), start),
+            fn(mut tx: Tx, env: (Table[String, SplitRow], u64)) -> Result[(), Error] {
+                for off in 0u64 .. 100u64 {
+                    let i = env.1 + off
+                    put(mut tx, env.0, split_str_key(i), split_row_value(i, i % 17 == 0))?
+                }
+                Ok(())
+            },
+        )? else {
+            fail("split_points: fixture puts failed")
+        }
+    }
+    // Delete every 13th row so leaves have realistic holes and deletions.
+    let Committed(
+        done_del,
+    ) = run(
+        mut db,
+        None,
+        copy_env(t_db),
+        fn(mut tx: Tx, tbl: Table[String, SplitRow]) -> Result[(), Error] {
+            for i in 0u64 .. 600u64 {
+                if i % 13 == 0 {
+                    let _ = delete(mut tx, tbl, split_str_key(i))?
+                }
+            }
+            Ok(())
+        },
+    )? else {
+        fail("split_points: fixture deletes failed")
+    }
+    durable(mut db, done_del.ticket)?
+    let cut = checkpoint(mut db)?
+    durable(mut db, cut)?
+
+    // 1. Db snapshot pivots.
+    let r_db = reader(db)?
+    let s_db = snapshot(db)
+    let db_pivots_8 = split_points(r_db, s_db, t_db, Unbounded, Unbounded, 8u32)?
+    split_check_pivots_str(db_pivots_8, Unbounded, Unbounded, 8u32)
+    if list.len(db_pivots_8) == 0 {
+        fail("split_points: expected multi-leaf pivots on 600-row Db table")
+    }
+
+    // 2. ReadOnly snapshot pivots.
+    let ro_plain = open_read_only(dir, c, read_only_opening(dir)?)?
+    let r_ro = read_only_reader(ro_plain, 0)?
+    let s_ro = read_only_snapshot(ro_plain)
+    let t_ro = read_only_table(ro_plain, "items", std.codec.key_string(), row_codec)?
+    let ro_pivots_8 = split_points(r_ro, s_ro, t_ro, Unbounded, Unbounded, 8u32)?
+    if ro_pivots_8 != db_pivots_8 {
+        fail("split_points: ReadOnly pivots differ from Db pivots on same cut")
+    }
+
+    // 3. Follower snapshot + follower_share pivots.
+    let fplan = result.unwrap(follower_plan_funded(Directory, clone(options)))
+    let service = bucket_law_start_followers(tasks, fplan, 1, "split_points follower")
+    let owner = follower_owner(service)?
+    let slot = follower_slot(owner, fplan)?
+    let mut ids = followers()
+    let f = follower(mut ids, take slot, log_authority(dir), c, None)?
+    let f_main = option.unwrap(follower_branch(f, "main"))
+    let r_f = follower_reader(f, 0)?
+    let s_f = snapshot_follower(f, f_main)?
+    let f_pivots_8 = split_points(r_f, s_f, t_db, Unbounded, Unbounded, 8u32)?
+    if f_pivots_8 != db_pivots_8 {
+        fail("split_points: Follower pivots differ from Db pivots on same cut")
+    }
+    let cap_f = follower_share(f, f_main)?
+    drop(take r_f)
+    drop(take f)
+    close_follower_service(take service)?
+
+    // 4. SharedCapture (open_shared AND follower_share) + multi-unit L93 visit_scan coverage!
+    let cap_open = open_shared(dir, c, read_only_opening(dir)?)?
+    for cap in [share_capture(cap_open), share_capture(cap_f)] {
+        let ro_s = shared_read_only(share_capture(cap))?
+        let r_s = read_only_reader(ro_s, 0)?
+        let s_s = read_only_snapshot(ro_s)
+        let t_s = read_only_table(ro_s, "items", std.codec.key_string(), row_codec)?
+        let p_full = split_verify_shared_visit_coverage(
+            tasks,
+            share_capture(cap),
+            r_s,
+            s_s,
+            t_s,
+            Unbounded,
+            Unbounded,
+            8u32,
+            true,
+        )?
+        if p_full != db_pivots_8 {
+            fail("split_points: SharedCapture pivots differ from Db pivots on same cut")
+        }
+        // Bounded subranges covering all four Bound combinations + high max_parts cap.
+        let _ = split_verify_shared_visit_coverage(
+            tasks,
+            share_capture(cap),
+            r_s,
+            s_s,
+            t_s,
+            Included(split_str_key(50)),
+            Included(split_str_key(520)),
+            6u32,
+            true,
+        )?
+        let _ = split_verify_shared_visit_coverage(
+            tasks,
+            share_capture(cap),
+            r_s,
+            s_s,
+            t_s,
+            Excluded(split_str_key(80)),
+            Excluded(split_str_key(490)),
+            4u32,
+            true,
+        )?
+        let _ = split_verify_shared_visit_coverage(
+            tasks,
+            share_capture(cap),
+            r_s,
+            s_s,
+            t_s,
+            Included(split_str_key(10)),
+            Excluded(split_str_key(599)),
+            2000u32,
+            true,
+        )?
+        let _ = split_verify_shared_visit_coverage(
+            tasks,
+            share_capture(cap),
+            r_s,
+            s_s,
+            t_s,
+            Excluded(split_str_key(100)),
+            Included(split_str_key(300)),
+            2u32,
+            true,
+        )?
+    }
+
+    drop(take cap_open)
+    drop(take cap_f)
+    drop(take r_db)
+    drop(take r_ro)
+    close(take db)
+}
+
+type SplitProxyArg: send {
+    inbox: Receiver[pager.PagerCommand],
+    store: StoreId,
+    opened: u64,
+    grant_bytes: u64
+}
+
+fn split_deadline_proxy(take arg: SplitProxyArg) waits {
+    let SplitProxyArg(inbox: take inbox, store, opened, grant_bytes) = take arg
+    // Unbounded: serves until inbox closes.
+    loop forever {
+        let Ok((take message, _)) = channel.receive(inbox) else {
+            return ()
+        }
+        match take message {
+            PagerPoint(_, take answer) => {
+                let _ = channel.try_send(answer, Error(Remote(Retriable(Deadline))))
+            },
+            PagerReserve(_, take answer) => {
+                let grant = arc
+                    .new(pager.TieredReaderGrant(
+                    store: store_key_to_rep(store),
+                    opened: opened,
+                    pin_bytes: grant_bytes,
+                ))
+                let _ = channel.try_send(answer, Ok(take grant))
+            },
+            _ => (),
+        }
+    }
+}
+
+/// bug: `split_points` errors on degenerate ranges (`max_parts <= 1`, empty, single-leaf) OR masks real failures (`Foreign`, `Stale`, `Corrupt`, `Deadline`, `Full`) as `Ok([])`.
+/// oracle: degenerate inputs degrade cleanly to `Ok([])`, while real authorization, catalog, corruption, deadline, and capacity errors always propagate verbatim.
+@test
+fn test_split_points_advisory_degradation_and_error_propagation(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let dir = disk_test_directory(d)
+    let mut settings = default_settings()
+    settings.resident_limit = Some(32 * history.MIB)
+    settings.journal_limit = Some(64 * history.MIB)
+    settings.checkpoint_bytes = Some(16 * history.MIB)
+    let options = result.unwrap(bind_settings(Directory, 2147483648u64, settings))
+
+    let mut db = open_funded(tasks, dir, c, r, clone(options))?
+    let _ = law_table(mut db, "empty_tbl", std.codec.key_u64(), std.codec.of_u64())?
+    let s_before = snapshot(db)
+    let mut schema = declare(db, Migrate)?
+    let d_empty = declare_table(mut schema, "empty_tbl", std.codec.key_u64(), std.codec.of_u64())?
+    let empty_t = finish(mut schema, take d_empty)?
+    let d_nums = declare_table(mut schema, "nums", std.codec.key_u64(), std.codec.of_bytes())?
+    let nums = finish(mut schema, take d_nums)?
+    let _ = seal(mut db, take schema)?
+
+    // Single-leaf population (3 rows).
+    let Committed(
+        _,
+    ) = run(
+        mut db,
+        None,
+        copy_env(nums),
+        fn(mut tx: Tx, t: Table[u64, Bytes]) -> Result[(), Error] {
+            put(mut tx, t, 10, b"a")?
+            put(mut tx, t, 20, b"b")?
+            put(mut tx, t, 30, b"c")
+        },
+    )? else {
+        fail("split_points degradation: single-leaf puts failed")
+    }
+    let s_one_leaf = snapshot(db)
+    let r_db = reader(db)?
+
+    // Advisory degradation on empty table, max_parts <= 1, inverted range, single-row, single-leaf.
+    if list.len(split_points(r_db, s_one_leaf, empty_t, Unbounded, Unbounded, 8u32)?) != 0 {
+        fail("split_points: empty table must degrade to []")
+    }
+    if list.len(split_points(r_db, s_one_leaf, nums, Unbounded, Unbounded, 0u32)?) != 0 {
+        fail("split_points: max_parts == 0 must degrade to []")
+    }
+    if list.len(split_points(r_db, s_one_leaf, nums, Unbounded, Unbounded, 1u32)?) != 0 {
+        fail("split_points: max_parts == 1 must degrade to []")
+    }
+    if list.len(split_points(r_db, s_one_leaf, nums, Unbounded, Unbounded, 8u32)?) != 0 {
+        fail("split_points: single-leaf table must degrade to []")
+    }
+    if list.len(split_points(r_db, s_one_leaf, nums, Included(30u64), Included(10u64), 8u32)?)
+        != 0 {
+        fail("split_points: inverted range must degrade to []")
+    }
+    if list.len(split_points(r_db, s_one_leaf, nums, Excluded(20u64), Excluded(20u64), 8u32)?)
+        != 0 {
+        fail("split_points: empty excluded range must degrade to []")
+    }
+    if list.len(split_points(r_db, s_one_leaf, nums, Included(20u64), Included(20u64), 8u32)?)
+        != 0 {
+        fail("split_points: single-row range must degrade to []")
+    }
+
+    // Grow nums to multi-leaf, then verify single-leaf subrange inside multi-leaf table still degrades to [].
+    let Committed(
+        done_grow,
+    ) = run(
+        mut db,
+        None,
+        copy_env(nums),
+        fn(mut tx: Tx, t: Table[u64, Bytes]) -> Result[(), Error] {
+            let mut pad: Bytes = list.with_capacity(200)
+            list.fill(mut pad, 200, 9u8)
+            for k in 0u64 .. 400u64 {
+                put(mut tx, t, k, clone(pad))?
+            }
+            Ok(())
+        },
+    )? else {
+        fail("split_points degradation: multi-leaf puts failed")
+    }
+    durable(mut db, done_grow.ticket)?
+    let cut = checkpoint(mut db)?
+    durable(mut db, cut)?
+    let s_multi = snapshot(db)
+    if list.len(split_points(r_db, s_multi, nums, Unbounded, Unbounded, 0u32)?) != 0 {
+        fail("split_points: max_parts == 0 on multi-leaf must degrade to []")
+    }
+    if list.len(split_points(r_db, s_multi, nums, Unbounded, Unbounded, 1u32)?) != 0 {
+        fail("split_points: max_parts == 1 on multi-leaf must degrade to []")
+    }
+    if list.len(split_points(r_db, s_multi, nums, Included(0u64), Included(1u64), 8u32)?) != 0 {
+        fail("split_points: 2-row single-leaf subrange must degrade to []")
+    }
+
+    // Real error 1: Stale table handle (even when max_parts <= 1!).
+    match split_points(r_db, s_before, nums, Unbounded, Unbounded, 1u32) {
+        Error(Stale(id)) if id == nums.id => (),
+        _ => fail("split_points: Stale table was not propagated"),
+    }
+
+    // Real error 2: Foreign (cross-SharedCapture and cross-Db Reader/Snapshot/Table), even when max_parts <= 1!
+    let cap = open_shared(dir, c, read_only_opening(dir)?)?
+    let ro_s = shared_read_only(cap)?
+    let r_s = read_only_reader(ro_s, 0)?
+    let s_s = read_only_snapshot(ro_s)
+    match split_points(r_db, s_s, nums, Unbounded, Unbounded, 1u32) {
+        Error(Foreign) => (),
+        _ => fail("split_points: Foreign Reader(Db) vs Snapshot(SharedCapture) not propagated"),
+    }
+    match split_points(r_s, s_multi, nums, Unbounded, Unbounded, 4u32) {
+        Error(Foreign) => (),
+        _ => fail("split_points: Foreign Reader(SharedCapture) vs Snapshot(Db) not propagated"),
+    }
+    let mut other_db = test_db(c, 16 * history.MIB)
+    let _ = law_table(mut other_db, "nums", std.codec.key_u64(), std.codec.of_bytes())?
+    let other_t = table(mut other_db, "nums", std.codec.key_u64(), std.codec.of_bytes())?
+    match split_points(r_db, s_multi, other_t, Unbounded, Unbounded, 1u32) {
+        Error(Foreign) => (),
+        _ => fail("split_points: Foreign Table from another store not propagated"),
+    }
+    drop(take other_db)
+    drop(take r_s)
+    drop(take r_db)
+    close(take db)?
+
+    // Real error 3: Full(Allocation) under tight byte bound.
+    let ro_alloc = open_read_only(dir, c, read_only_opening(dir)?)?
+    let r_alloc = read_only_reader(ro_alloc, 0)?
+    let s_alloc = read_only_snapshot(ro_alloc)
+    let t_alloc = read_only_table(ro_alloc, "nums", std.codec.key_u64(), std.codec.of_bytes())?
+    let tight = bound bytes 64 {
+        split_points(r_alloc, s_alloc, t_alloc, Unbounded, Unbounded, 64u32)
+    }
+    match take tight {
+        Error(Capacity(..)) => (),
+        Ok(Error(Full(Allocation(_)))) => (),
+        _ => fail("split_points: tight byte limit must propagate allocation failure"),
+    }
+    drop(take r_alloc)
+
+    // Real errors 4, 5, 6: Tiered Deadline, Missing("pin_bytes")/Full(Cache), and Corrupt!
+    let tdir = disk_test_directory(d)
+    let floor = 200135528u64
+    let mut tdb = open_funded(
+        tasks,
+        tdir,
+        c,
+        r,
+        l70_source_plan(l70_open_options(floor)?, 260 + 800 * 512),
+    )?
+    let _ = law_table(mut tdb, "cold", std.codec.key_u64(), std.codec.of_bytes())?
+    let cold_t = table(mut tdb, "cold", std.codec.key_u64(), std.codec.of_bytes())?
+    let Committed(
+        done_cold,
+    ) = run(
+        mut tdb,
+        None,
+        copy_env(cold_t),
+        fn(mut tx: Tx, t: Table[u64, Bytes]) -> Result[(), Error] {
+            let mut body: Bytes = list.with_capacity(256)
+            list.fill(mut body, 256, 7u8)
+            for k in 0u64 .. 800u64 {
+                put(mut tx, t, k, clone(body))?
+            }
+            Ok(())
+        },
+    )? else {
+        fail("split_points errors: cold fixture puts failed")
+    }
+    durable(mut tdb, done_cold.ticket)?
+    // Capture a Reader BEFORE Tiered promotion (0 pin_bytes) to test Missing("pin_bytes") inside split_points.
+    let r_zero_pin = reader(tdb)?
+    set_residency(mut tdb, cold_t.id, Tiered(compress: true))?
+    let cold_cut = checkpoint(mut tdb)?
+    durable(mut tdb, cold_cut)?
+    let s_cold = snapshot(tdb)
+
+    // 4a. Zero-pin Reader created before Tiered promotion must propagate Missing("pin_bytes").
+    match split_points(r_zero_pin, s_cold, cold_t, Unbounded, Unbounded, 4u32) {
+        Error(Missing("pin_bytes")) => (),
+        _ => fail("split_points: zero-pin Tiered reader must propagate Missing(\"pin_bytes\")"),
+    }
+    drop(take r_zero_pin)
+
+    // 4b. Deadline error via proxy pager returning Remote(Retriable(Deadline)).
+    let (dl_port, dl_inbox, _) = pager.pager_channel(1)
+    let dl_task = task.spawn(
+        tasks,
+        bytes 1048576,
+        SplitProxyArg(
+            inbox: take dl_inbox,
+            store: tdb.store,
+            opened: open_number(tdb),
+            grant_bytes: READER_PIN_MIN,
+        ),
+        split_deadline_proxy,
+    )
+    let r_dl = open_reader(tdb.store, open_number(tdb), Some(take dl_port), READER_PIN_MIN)?
+    match split_points(r_dl, s_cold, cold_t, Unbounded, Unbounded, 4u32) {
+        Error(Remote(Retriable(Deadline))) => (),
+        _ => fail("split_points: Tiered pager Deadline must propagate verbatim"),
+    }
+    drop(take r_dl)
+    let _ = task.join(take dl_task)
+
+    // 4c. Full(Cache) via Reader whose granted pin partition is smaller than one Cold page frame.
+    let (tiny_port, tiny_inbox, _) = pager.pager_channel(1)
+    let tiny_task = task.spawn(
+        tasks,
+        bytes 1048576,
+        SplitProxyArg(
+            inbox: take tiny_inbox,
+            store: tdb.store,
+            opened: open_number(tdb),
+            grant_bytes: 64u64,
+        ),
+        split_deadline_proxy,
+    )
+    let r_tiny_pin = open_reader(tdb.store, open_number(tdb), Some(take tiny_port), READER_PIN_MIN)?
+    match split_points(r_tiny_pin, s_cold, cold_t, Unbounded, Unbounded, 4u32) {
+        Error(Full(Cache(_))) => (),
+        _ => fail("split_points: insufficient Reader pin_bytes must propagate Full(Cache)"),
+    }
+    drop(take r_tiny_pin)
+    let _ = task.join(take tiny_task)
+
+    // 4c. Corrupt Cold pack on disk -> must propagate Corrupt(...) through ReadOnly direct reader!
+    let mut tiered_packs: List[u64] = list.new()
+    {
+        let mut inv = std.omap.range(
+            manifest.pack_locations(disk_state(tdb).packs).packs.values,
+            Unbounded,
+            Unbounded,
+        )
+        while let Some((seq, listed)) = std.omap.next(mut inv) forever {
+            if listed.class >= 3 {
+                list.push(mut tiered_packs, seq)
+            }
+        }
+    }
+    close(take tdb)?
+    let ro_cold = open_read_only(tdir, c, read_only_opening_at(tdir, floor)?)?
+    let r_corrupt = read_only_reader(ro_cold, READER_PIN_MIN)?
+    let s_ro_cold = read_only_snapshot(ro_cold)
+    let t_ro_cold = read_only_table(ro_cold, "cold", std.codec.key_u64(), std.codec.of_bytes())?
+    if list.len(tiered_packs) == 0 {
+        fail("split_points errors: expected at least one Tiered pack to corrupt")
+    }
+    for seq in tiered_packs {
+        let pack_path = failure_result_from_rep(manifest.paged_pack_path(seq))?
+        let mut raw = failure_result_from_rep(manifest.disk_read_file(
+            tdir,
+            clone(pack_path),
+            16 * history.MIB,
+        ))?
+        let total = list.len(raw)
+        if total > 72 {
+            for pos in 72u64 .. total {
+                if pos % 64 == 0 {
+                    raw[pos] = raw[pos] ^ 255u8
+                }
+            }
+            failure_result_from_rep(manifest.disk_write_synced(tdir, take pack_path, raw))?
+        }
+    }
+    match split_points(r_corrupt, s_ro_cold, t_ro_cold, Unbounded, Unbounded, 4u32) {
+        Error(Corrupt(_)) => (),
+        _ => fail("split_points: corrupted Cold pack must propagate Corrupt(...)"),
+    }
+    drop(take r_corrupt)
+    Ok(())
+}
+
+type SplitTieredUnitReq: cross {
+    cap: SharedCapture,
+    lo: CrossBoundU64,
+    hi: CrossBoundU64
+}
+
+fn split_tiered_scan_worker(take req: SplitTieredUnitReq) -> Result[Bytes, Error] waits {
+    let SplitTieredUnitReq(cap: take cap, lo, hi) = take req
+    let ro = shared_read_only(cap)?
+    let r = read_only_reader(ro, READER_PIN_MIN)?
+    let s = read_only_snapshot(ro)
+    let t = read_only_table(ro, "trows", std.codec.key_u64(), std.codec.of_u64())?
+    let mut rows = scan(r, s, t, from_cross_u64(lo), from_cross_u64(hi))?
+    let mut out: Bytes = list.new()
+    while let Some((k, v)) = next(r, mut rows)? forever {
+        split_push_u64_le(mut out, k)
+        split_push_u64_le(mut out, v)
+    }
+    Ok(take out)
+}
+
+/// bug: `split_points` on Tiered tables ignores replay overlays, breaks on Cold `SharedCapture` units, or fails to cover all rows across `Db`, `ReadOnly`, `Follower`, and `SharedCapture`.
+/// oracle: partitioning a Tiered table (Cold base + journal replay overlay inserts/overwrites/deletes) via `split_points` and scanning each interval across `SharedCapture` units matches the serial Tiered `scan` identically, and pivots update cleanly across cuts.
+@test
+fn test_split_points_tiered_and_overlay_coverage(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let dir = disk_test_directory(d)
+    let floor = 200135528u64
+    let mut overrides = default_settings()
+    overrides.resident_limit = Some(floor)
+    let options = bind_settings(Directory, 2147483648u64, overrides)
+        ?=> |_| Missing("tiered split sizing")
+    let mut db = open_funded(tasks, dir, c, r, l70_source_plan(clone(options), 1024 + 2500 * 256))?
+    let _ = law_table(mut db, "trows", std.codec.key_u64(), std.codec.of_u64())?
+    let t = table(mut db, "trows", std.codec.key_u64(), std.codec.of_u64())?
+
+    // Write 2,000 rows and seal into Cold Tiered packs.
+    let Committed(
+        done1,
+    ) = run(
+        mut db,
+        Some(20000000),
+        copy_env(t),
+        fn(mut tx: Tx, tbl: Table[u64, u64]) -> Result[(), Error] {
+            for k in 0u64 .. 2000u64 {
+                put(mut tx, tbl, k * 2, k * 10)?
+            }
+            Ok(())
+        },
+    )? else {
+        fail("split_points tiered: initial puts failed")
+    }
+    durable(mut db, done1.ticket)?
+    set_residency(mut db, t.id, Tiered(compress: true))?
+    let cut1 = checkpoint(mut db)?
+    durable(mut db, cut1)?
+
+    // At the sealed cut (before uncheckpointed overlay), Db and ReadOnly share identical Cold trees.
+    let r_cut = reader(db)?
+    let s_cut = snapshot(db)
+    let cut_pivots = split_points(r_cut, s_cut, t, Unbounded, Unbounded, 8u32)?
+    if list.len(cut_pivots) == 0 || list.len(cut_pivots) >= 8 {
+        fail("split_points tiered: expected 1..7 pivots on sealed 2000-row Cold Tiered table")
+    }
+    let ro_cut = open_read_only(dir, c, read_only_opening_at(dir, floor)?)?
+    let r_ro_cut = read_only_reader(ro_cut, READER_PIN_MIN)?
+    let s_ro_cut = read_only_snapshot(ro_cut)
+    let t_ro_cut = read_only_table(ro_cut, "trows", std.codec.key_u64(), std.codec.of_u64())?
+    if split_points(r_ro_cut, s_ro_cut, t_ro_cut, Unbounded, Unbounded, 8u32)? != cut_pivots {
+        fail("split_points tiered: ReadOnly pivots differ from Db pivots at sealed cut")
+    }
+    drop(take r_ro_cut)
+    drop(take r_cut)
+
+    // Add journal replay overlay (inserts at odd keys, overwrites, deletes) WITHOUT checkpointing yet.
+    let Committed(
+        done2,
+    ) = run(
+        mut db,
+        Some(20000000),
+        copy_env(t),
+        fn(mut tx: Tx, tbl: Table[u64, u64]) -> Result[(), Error] {
+            for k in 0u64 .. 200u64 {
+                put(mut tx, tbl, k * 2 + 1, k * 100 + 1)?
+                put(mut tx, tbl, k * 10, 999999u64)?
+                if k % 5 == 0 {
+                    let _ = delete(mut tx, tbl, k * 4)?
+                }
+            }
+            Ok(())
+        },
+    )? else {
+        fail("split_points tiered: overlay puts failed")
+    }
+    durable(mut db, done2.ticket)?
+
+    // Serial ground truth on Db (live Hot+Cold tree with all post-cut edits).
+    let r_db = reader(db)?
+    let s_db = snapshot(db)
+    let mut serial: Bytes = list.new()
+    let mut ser_cur = scan(r_db, s_db, t, Unbounded, Unbounded)?
+    while let Some((k, v)) = next(r_db, mut ser_cur)? forever {
+        split_push_u64_le(mut serial, k)
+        split_push_u64_le(mut serial, v)
+    }
+
+    // Db split_points on live Hot+Cold Tiered table must partition Db scan identically to serial.
+    let db_pivots = split_points(r_db, s_db, t, Unbounded, Unbounded, 8u32)?
+    if list.len(db_pivots) == 0 || list.len(db_pivots) >= 8 {
+        fail("split_points tiered: expected 1..7 pivots on 2000-row Cold Tiered table")
+    }
+    for i in 1 .. list.len(db_pivots) {
+        if db_pivots[i - 1] >= db_pivots[i] {
+            fail("split_points tiered: pivots not strictly increasing")
+        }
+    }
+    let db_intervals: List[
+        (Bound[u64], Bound[u64]),
+    ] = split_build_intervals(Unbounded, Unbounded, clone(db_pivots))
+    let mut db_merged: Bytes = list.new()
+    for (p_lo, p_hi) in db_intervals {
+        let mut pcur = scan(r_db, s_db, t, clone(p_lo), clone(p_hi))?
+        while let Some((k, v)) = next(r_db, mut pcur)? forever {
+            split_push_u64_le(mut db_merged, k)
+            split_push_u64_le(mut db_merged, v)
+        }
+    }
+    if db_merged != serial {
+        fail("split_points tiered: Db partitioned scan != serial scan")
+    }
+
+    // Follower on Tiered Directory sees Cold cut1 base + ReplayOverlay: pivots match cut1 base
+    // and scanning its partitions merges the overlay identically to serial!
+    let fplan = result
+        .unwrap(follower_plan_funded(Directory, l70_source_plan(clone(options), 1024 + 2500 * 256)))
+    let service = bucket_law_start_followers(tasks, fplan, 1, "split_points tiered follower")
+    let owner = follower_owner(service)?
+    let slot = follower_slot(owner, fplan)?
+    let mut ids = followers()
+    let f = follower(mut ids, take slot, log_authority(dir), c, None)?
+    let f_main = option.unwrap(follower_branch(f, "main"))
+    let r_f = follower_reader(f, READER_PIN_MIN)?
+    let s_f = snapshot_follower(f, f_main)?
+    let f_pivots = split_points(r_f, s_f, t, Unbounded, Unbounded, 8u32)?
+    if f_pivots != cut_pivots {
+        fail("split_points tiered: Follower base pivots differ from sealed cut1 pivots")
+    }
+    let f_intervals: List[
+        (Bound[u64], Bound[u64]),
+    ] = split_build_intervals(Unbounded, Unbounded, clone(f_pivots))
+    let mut f_merged: Bytes = list.new()
+    for (p_lo, p_hi) in f_intervals {
+        let mut pcur = scan(r_f, s_f, t, clone(p_lo), clone(p_hi))?
+        while let Some((k, v)) = next(r_f, mut pcur)? forever {
+            split_push_u64_le(mut f_merged, k)
+            split_push_u64_le(mut f_merged, v)
+        }
+    }
+    if f_merged != serial {
+        fail("split_points tiered: Follower partitioned scan with overlay != serial scan")
+    }
+    drop(take r_f)
+    drop(take f)
+    close_follower_service(take service)?
+    drop(take r_db)
+    close(take db)?
+
+    // Tiered SharedCapture (open_shared) sees the same Cold cut1 base + ReplayOverlay!
+    let cap = open_shared(dir, c, read_only_opening_at(dir, floor)?)?
+    let ro_s = shared_read_only(share_capture(cap))?
+    let r_s = read_only_reader(ro_s, READER_PIN_MIN)?
+    let s_s = read_only_snapshot(ro_s)
+    let t_s = read_only_table(ro_s, "trows", std.codec.key_u64(), std.codec.of_u64())?
+    let shared_pivots = split_points(r_s, s_s, t_s, Unbounded, Unbounded, 8u32)?
+    if shared_pivots != f_pivots {
+        fail("split_points tiered: SharedCapture base pivots differ from Follower pivots")
+    }
+    let intervals: List[
+        (Bound[u64], Bound[u64]),
+    ] = split_build_intervals(Unbounded, Unbounded, clone(shared_pivots))
+    let mut handles: List[Task[Result[Bytes, Error]]] = list.with_capacity(list.len(intervals))
+    for (p_lo, p_hi) in intervals {
+        let h = result
+            .unwrap(task.spawn_unit(
+            tasks,
+            bytes (16 * history.MIB),
+            SplitTieredUnitReq(
+                cap: share_capture(cap),
+                lo: to_cross_u64(p_lo),
+                hi: to_cross_u64(p_hi),
+            ),
+            split_tiered_scan_worker,
+        ))
+        list.push(mut handles, take h)
+    }
+    let mut merged: Bytes = list.new()
+    for take h in take handles {
+        let part = result.unwrap(task.join(take h))?
+        list.append(mut merged, part)
+    }
+    if merged != serial {
+        fail("split_points tiered: multi-unit SharedCapture scan union != serial scan with overlay")
+    }
+    // Large max_parts degrades cleanly via deterministic SPLIT_POINTS_MAX_PLAN_PAGES without failing.
+    let capped = split_points(r_s, s_s, t_s, Unbounded, Unbounded, 500u32)?
+    if list.len(capped) == 0 || list.len(capped) >= 500 {
+        fail("split_points tiered: capped high max_parts should return bounded non-empty pivots")
+    }
+    drop(take r_s)
+    drop(take cap)
+    Ok(())
+}
+
+// ============================================================================
+// Pure-Hirsel ordered parallel map/fold over split_points + SharedCapture + visit_scan
+// (Explicit `ways: u32`, deterministic windowing, ordinal-ordered serial merge,
+// 100% normal Hirsel step/byte charging; handoff shape for future `hirsel.ai/query`).
+// ============================================================================
+
+type MapFoldChunkReq: cross {
+    cap: SharedCapture,
+    table_name: String,
+    lo: CrossBoundU64,
+    hi: CrossBoundU64,
+    error_at_key: Option[u64]
+}
+
+type MapFoldItem: cross + key {
+    key: u64,
+    mapped: u64
+}
+
+type MapFoldPartResult: cross =
+    PartItems(List[MapFoldItem])
+    | PartLogicalErr(List[MapFoldItem], u64)
+
+fn map_fold_worker(take req: MapFoldChunkReq) -> Result[MapFoldPartResult, Error] waits {
+    let MapFoldChunkReq(
+        cap: take cap,
+        table_name: take name,
+        lo,
+        hi,
+        error_at_key: err_key,
+    ) = take req
+    let ro = shared_read_only(cap)?
+    let r = read_only_reader(ro, 0)?
+    let s = read_only_snapshot(ro)
+    let t = read_only_table(ro, take name, std.codec.key_u64(), std.codec.of_u64())?
+    let mut items: List[MapFoldItem] = list.new()
+    let visited: Result[
+        (),
+        u64,
+    ] = visit_scan(
+        r,
+        s,
+        t,
+        from_cross_u64(lo),
+        from_cross_u64(hi),
+        scoped fn(row: RowView[u64, u64]) -> Result[Visit, u64] {
+            let k = result.unwrap(row_key(row))
+            let v = result.unwrap(row_decode(row))
+            if err_key == Some(k) {
+                return Error(k)
+            }
+            // Pure row-local map (keeps only compact owned contribution).
+            let mapped = v * 3 + (k % 97)
+            list.push(mut items, MapFoldItem(key: k, mapped: mapped))
+            Ok(Continue)
+        },
+    )?
+    match visited {
+        Ok(()) => Ok(PartItems(take items)),
+        Error(bad_key) => Ok(PartLogicalErr(take items, bad_key)),
+    }
+}
+
+type OrderedFoldOutcome: key {
+    acc: u64,
+    rows: u64,
+    first_error: Option[u64],
+    stopped_early: bool
+}
+
+fn ordered_parallel_map_fold(
+    tasks: Tasks,
+    cap: SharedCapture,
+    table_name: String,
+    lo: Bound[u64],
+    hi: Bound[u64],
+    ways: u32,
+    stop_after: Option[u64],
+    error_at_keys: List[u64],
+) -> Result[OrderedFoldOutcome, Error] waits {
+    let effective_ways: u32 = if ways <= 1u32 {
+        1u32
+    } else {
+        ways
+    }
+    let ro = shared_read_only(share_capture(cap))?
+    let r = read_only_reader(ro, 0)?
+    let s = read_only_snapshot(ro)
+    let t = read_only_table(ro, clone(table_name), std.codec.key_u64(), std.codec.of_u64())?
+    let pivots = split_points(r, s, t, clone(lo), clone(hi), effective_ways)?
+    let intervals = split_build_intervals(lo, hi, take pivots)
+    drop(take r)
+
+    // Non-commutative left fold in strict ordinal & key order, launched in deterministic
+    // windows of `effective_ways`. Every window runs to completion (no async cancel race),
+    // and all executed work is charged through normal Hirsel step/byte accounting.
+    let mut acc = 17u64
+    let mut rows = 0u64
+    let total_parts = list.len(intervals)
+    let mut next_part = 0u64
+    let stride: u64 = int.widen(effective_ways)
+    while next_part < total_parts limit total_parts {
+        let win_end = order.min(next_part + stride, total_parts)
+        let mut results: List[MapFoldPartResult] = list.with_capacity(win_end - next_part)
+        if effective_ways == 1u32 {
+            let (p_lo, p_hi) = view intervals[next_part]
+            let err_for_part = split_first_err_in_interval(error_at_keys, clone(p_lo), clone(p_hi))
+            let res = map_fold_worker(MapFoldChunkReq(
+                cap: share_capture(cap),
+                table_name: clone(table_name),
+                lo: to_cross_u64(p_lo),
+                hi: to_cross_u64(p_hi),
+                error_at_key: err_for_part,
+            ))?
+            list.push(mut results, take res)
+        } else {
+            let mut handles: List[
+                Task[Result[MapFoldPartResult, Error]],
+            ] = list.with_capacity(win_end - next_part)
+            for idx in next_part .. win_end {
+                let (p_lo, p_hi) = view intervals[idx]
+                let err_for_part = split_first_err_in_interval(
+                    error_at_keys,
+                    clone(p_lo),
+                    clone(p_hi),
+                )
+                let h = result
+                    .unwrap(task.spawn_unit(
+                    tasks,
+                    bytes (4 * history.MIB),
+                    MapFoldChunkReq(
+                        cap: share_capture(cap),
+                        table_name: clone(table_name),
+                        lo: to_cross_u64(p_lo),
+                        hi: to_cross_u64(p_hi),
+                        error_at_key: err_for_part,
+                    ),
+                    map_fold_worker,
+                ))
+                list.push(mut handles, take h)
+            }
+            for take h in take handles {
+                list.push(mut results, result.unwrap(task.join(take h))?)
+            }
+        }
+        // Merge window results strictly in ordinal order (DuckDB BATCH_INDEX_ORDERED).
+        for take part_res in take results {
+            let (items, maybe_err): (List[MapFoldItem], Option[u64]) = match take part_res {
+                PartItems(take xs) => (take xs, None),
+                PartLogicalErr(take xs, e) => (take xs, Some(e)),
+            }
+            for item in items {
+                // Non-commutative fold step: any reordering breaks equality!
+                acc = int.wrapping_add(int.wrapping_mul(acc, 131u64), item.mapped ^ item.key)
+                rows += 1
+                if stop_after == Some(rows) {
+                    return Ok(OrderedFoldOutcome(
+                        acc: acc,
+                        rows: rows,
+                        first_error: None,
+                        stopped_early: true,
+                    ))
+                }
+            }
+            if let Some(err_k) = maybe_err {
+                return Ok(OrderedFoldOutcome(
+                    acc: acc,
+                    rows: rows,
+                    first_error: Some(err_k),
+                    stopped_early: false,
+                ))
+            }
+        }
+        next_part = win_end
+    }
+    Ok(OrderedFoldOutcome(acc: acc, rows: rows, first_error: None, stopped_early: false))
+}
+
+fn split_first_err_in_interval(err_keys: List[u64], lo: Bound[u64], hi: Bound[u64]) -> Option[u64] {
+    let mut best: Option[u64] = None
+    for k in err_keys {
+        let above_lo = match lo {
+            Unbounded => true,
+            Included(a) => k >= a,
+            Excluded(a) => k > a,
+        }
+        let below_hi = match hi {
+            Unbounded => true,
+            Included(b) => k <= b,
+            Excluded(b) => k < b,
+        }
+        if above_lo && below_hi {
+            best = match best {
+                None => Some(k),
+                Some(prev) => Some(order.min(prev, k)),
+            }
+        }
+    }
+    best
+}
+
+/// bug: ordered parallel map/fold reorders non-commutative fold state, reports a later worker's error instead of the first logical error in key order, mismatches `ways = 1` on early Stop, or bypasses normal step charging.
+/// oracle: `ways = 4` matches `ways = 1` and serial `visit_scan` identically on a non-commutative fold, first-error-wins, and early Stop, and fails cleanly under an insufficient `bound steps` budget.
+@test
+fn test_ordered_parallel_map_fold_pure_hirsel(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let dir = disk_test_directory(d)
+    let mut settings = default_settings()
+    settings.resident_limit = Some(32 * history.MIB)
+    settings.journal_limit = Some(64 * history.MIB)
+    settings.checkpoint_bytes = Some(16 * history.MIB)
+    let options = result.unwrap(bind_settings(Directory, 2147483648u64, settings))
+
+    let mut db = open_funded(tasks, dir, c, r, clone(options))?
+    let _ = law_table(mut db, "metrics", std.codec.key_u64(), std.codec.of_u64())?
+    let t = table(mut db, "metrics", std.codec.key_u64(), std.codec.of_u64())?
+    let Committed(
+        done,
+    ) = run(
+        mut db,
+        None,
+        copy_env(t),
+        fn(mut tx: Tx, tbl: Table[u64, u64]) -> Result[(), Error] {
+            for k in 0u64 .. 1600u64 {
+                put(mut tx, tbl, k, (k * 7 + 13) % 10000)?
+            }
+            Ok(())
+        },
+    )? else {
+        fail("ordered map/fold: fixture puts failed")
+    }
+    durable(mut db, done.ticket)?
+    let cut = checkpoint(mut db)?
+    durable(mut db, cut)?
+    close(take db)?
+
+    let cap = open_shared(dir, c, read_only_opening(dir)?)?
+
+    // 1. Full non-commutative fold: ways=1 == ways=4 == ways=8.
+    let o1 = ordered_parallel_map_fold(
+        tasks,
+        share_capture(cap),
+        string.from("metrics"),
+        Unbounded,
+        Unbounded,
+        1u32,
+        None,
+        list.new(),
+    )?
+    let o4 = ordered_parallel_map_fold(
+        tasks,
+        share_capture(cap),
+        string.from("metrics"),
+        Unbounded,
+        Unbounded,
+        4u32,
+        None,
+        list.new(),
+    )?
+    let o8 = ordered_parallel_map_fold(
+        tasks,
+        share_capture(cap),
+        string.from("metrics"),
+        Unbounded,
+        Unbounded,
+        8u32,
+        None,
+        list.new(),
+    )?
+    if o1.rows != 1600u64 || o4 != o1 || o8 != o1 {
+        fail("ordered map/fold: ways=4 or ways=8 diverged from ways=1 on non-commutative fold")
+    }
+
+    // 2. First-logical-error-wins across multiple failing partitions (keys 350 and 1250).
+    let mut errs: List[u64] = list.with_capacity(2)
+    list.push(mut errs, 1250u64)
+    list.push(mut errs, 350u64)
+    let e1 = ordered_parallel_map_fold(
+        tasks,
+        share_capture(cap),
+        string.from("metrics"),
+        Unbounded,
+        Unbounded,
+        1u32,
+        None,
+        clone(errs),
+    )?
+    let e4 = ordered_parallel_map_fold(
+        tasks,
+        share_capture(cap),
+        string.from("metrics"),
+        Unbounded,
+        Unbounded,
+        4u32,
+        None,
+        clone(errs),
+    )?
+    if e1.first_error != Some(350u64) || e4 != e1 {
+        fail("ordered map/fold: first-error-wins mismatch between ways=4 and ways=1")
+    }
+
+    // 3. Early Stop at exact 500th row in key order.
+    let s1 = ordered_parallel_map_fold(
+        tasks,
+        share_capture(cap),
+        string.from("metrics"),
+        Unbounded,
+        Unbounded,
+        1u32,
+        Some(500u64),
+        list.new(),
+    )?
+    let s4 = ordered_parallel_map_fold(
+        tasks,
+        share_capture(cap),
+        string.from("metrics"),
+        Unbounded,
+        Unbounded,
+        4u32,
+        Some(500u64),
+        list.new(),
+    )?
+    if !s1.stopped_early || s1.rows != 500u64 || s4 != s1 {
+        fail("ordered map/fold: early Stop prefix mismatch between ways=4 and ways=1")
+    }
+
+    // 4. Normal Hirsel step charging applies (no magic bypass): tiny step bound stops cleanly.
+    let underfunded = bound steps 500 {
+        ordered_parallel_map_fold(
+            tasks,
+            share_capture(cap),
+            string.from("metrics"),
+            Unbounded,
+            Unbounded,
+            4u32,
+            None,
+            list.new(),
+        )
+    }
+    if let Ok(_) = underfunded {
+        fail("ordered map/fold: tiny step budget must not succeed")
+    }
+    drop(take cap)
+    Ok(())
+}
+
+// ============================================================================
+// Probe P2: Tiered pin-room impact on concurrent writes under N-way parallel scans
+// ============================================================================
+
+type P2ScanTaskArg: send {
+    reader: Reader,
+    snap: Snapshot,
+    tbl: Table[u64, Bytes],
+    lo: Bound[u64],
+    hi: Bound[u64]
+}
+
+fn p2_db_scan_task(take arg: P2ScanTaskArg) -> Result[u64, Error] waits {
+    let P2ScanTaskArg(reader: take r, snap: s, tbl: t, lo: take lo, hi: take hi) = take arg
+    let mut cur = scan(r, s, t, lo, hi)?
+    let mut seen = 0u64
+    let mut prev: Option[u64] = None
+    while let Some((k, v)) = next(r, mut cur)? forever {
+        if let Some(p) = prev {
+            if k <= p {
+                fail("Probe P2: out-of-order key in concurrent Tiered partition scan")
+            }
+        }
+        if list.len(v) != 128 {
+            fail("Probe P2: corrupted payload length in concurrent Tiered scan")
+        }
+        prev = Some(k)
+        seen += 1
+    }
+    drop(take r)
+    Ok(seen)
+}
+
+type P2SharedScanReq: cross {
+    cap: SharedCapture,
+    lo: CrossBoundU64,
+    hi: CrossBoundU64
+}
+
+fn p2_shared_scan_unit(take req: P2SharedScanReq) -> Result[u64, Error] waits {
+    let P2SharedScanReq(cap: take cap, lo, hi) = take req
+    let ro = shared_read_only(cap)?
+    let r = read_only_reader(ro, READER_PIN_MIN)?
+    let s = read_only_snapshot(ro)
+    let t = read_only_table(ro, "p2_rows", std.codec.key_u64(), std.codec.of_bytes())?
+    let mut cur = scan(r, s, t, from_cross_u64(lo), from_cross_u64(hi))?
+    let mut seen = 0u64
+    while let Some((_, v)) = next(r, mut cur)? forever {
+        if list.len(v) != 128 {
+            fail("Probe P2: corrupted payload length in SharedCapture Tiered scan")
+        }
+        seen += 1
+    }
+    drop(take r)
+    Ok(seen)
+}
+
+/// bug: N-way parallel Tiered scans exhaust the serving Place's writer pin room, starve concurrent Cold writes, fail to bound Reader grants at `cache_bytes - writer_pin_bytes`, or leak Reader pin grants on drop.
+/// oracle: (A) Serving `Db` Readers are strictly capped by shared reader room (`Full(Cache)` once full) while writer pin room remains intact and every concurrent Cold write commits without starvation; dropping Readers immediately restores room. (B) Multi-unit `SharedCapture` N-way Tiered scans reserve zero bytes from the serving pager and cause zero writer starvation.
+@test
+fn test_probe_p2_tiered_concurrent_nway_scans_and_writer_pin_room(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let dir = disk_test_directory(d)
+    let floor = 200135528u64
+    let row_count = 1600u64
+    let mut db = open_funded(
+        tasks,
+        dir,
+        c,
+        r,
+        l70_source_plan(l70_open_options(floor)?, 260 + row_count * 512),
+    )?
+    let _ = law_table(mut db, "p2_rows", std.codec.key_u64(), std.codec.of_bytes())?
+    let tbl = table(mut db, "p2_rows", std.codec.key_u64(), std.codec.of_bytes())?
+    let Committed(
+        done_seed,
+    ) = run(
+        mut db,
+        None,
+        (copy_env(tbl), row_count),
+        fn(mut tx: Tx, env: (Table[u64, Bytes], u64)) -> Result[(), Error] {
+            let mut val: Bytes = list.with_capacity(128)
+            list.fill(mut val, 128, 42u8)
+            for k in 0u64 .. env.1 {
+                put(mut tx, env.0, k, clone(val))?
+            }
+            Ok(())
+        },
+    )? else {
+        fail("Probe P2: seed puts failed")
+    }
+    durable(mut db, done_seed.ticket)?
+    set_residency(mut db, tbl.id, Tiered(compress: true))?
+    let cut = checkpoint(mut db)?
+    durable(mut db, cut)?
+    close(take db)?
+
+    // Reopen at Tiered floor so all leaves are Cold and cache/writer/reader partitions are active.
+    let mut db = open_funded(tasks, dir, c, r, l70_open_options(floor)?)?
+    let s_cold = snapshot(db)
+
+    // Probe A: Acquire maximum admitted concurrent `Db` Readers up to the shared reader pin ceiling.
+    // `l70_open_options(floor)` has finite shared reader room (`cache_bytes - writer_pin_bytes`),
+    // so admitting Readers until `Full(Cache)` proves pin-room cap enforcement!
+    let mut admitted_readers: List[Reader] = list.new()
+    let mut hit_cache_cap = false
+    for _ in 0u64 .. 64u64 {
+        match reader(db) {
+            Ok(take rdr) => list.push(mut admitted_readers, take rdr),
+            Error(Full(Cache(_))) => {
+                hit_cache_cap = true
+                break
+            },
+            Error(take other) => return Error(take other),
+        }
+    }
+    let max_ways = list.len(admitted_readers)
+    if !hit_cache_cap || max_ways < 2 {
+        fail("Probe P2: expected >= 2 admitted Db Readers and deterministic Full(Cache) ceiling")
+    }
+
+    // Plan split_points using the first admitted Reader for N = max_ways partitions.
+    let ways_u32: u32 = int.truncate(max_ways)
+    let pivots = split_points(admitted_readers[0u64], s_cold, tbl, Unbounded, Unbounded, ways_u32)?
+    if list.len(pivots) == 0 {
+        fail("Probe P2: expected multi-leaf pivots on 1600-row Cold Tiered table")
+    }
+    let intervals: List[
+        (Bound[u64], Bound[u64]),
+    ] = split_build_intervals(Unbounded, Unbounded, take pivots)
+    let active_ways = order.min(list.len(intervals), max_ways)
+
+    // Launch all active_ways concurrent Tiered scan tasks (saturating shared Reader pin room!)
+    // while concurrently committing 32 Cold updates on `db`!
+    let mut scan_handles: List[Task[Result[u64, Error]]] = list.with_capacity(active_ways)
+    let mut kept_readers: List[Reader] = list.new()
+    let mut idx = 0u64
+    for take rdr in take admitted_readers {
+        if idx < active_ways {
+            let (p_lo, p_hi) = view intervals[idx]
+            let h = task.spawn(
+                tasks,
+                bytes (4 * history.MIB),
+                P2ScanTaskArg(
+                    reader: take rdr,
+                    snap: clone(s_cold),
+                    tbl: clone(tbl),
+                    lo: clone(p_lo),
+                    hi: clone(p_hi),
+                ),
+                p2_db_scan_task,
+            )
+            list.push(mut scan_handles, take h)
+        } else {
+            list.push(mut kept_readers, take rdr)
+        }
+        idx += 1
+    }
+
+    // Concurrent Cold writes on the serving Place while N-way scans saturate reader pin room.
+    for w in 0u64 .. 32u64 {
+        let target_key = (w * 47) % row_count
+        let Committed(
+            _,
+        ) = run(
+            mut db,
+            Some(10000000),
+            (copy_env(tbl), target_key, w),
+            fn(mut tx: Tx, env: (Table[u64, Bytes], u64, u64)) -> Result[(), Error] {
+                let mut val: Bytes = list.with_capacity(128)
+                list.fill(mut val, 128, int.truncate((env.2 + 100) & 255))
+                let _ = fetch(tx, env.0, env.1)?
+                put(mut tx, env.0, env.1, take val)
+            },
+        )? else {
+            fail("Probe P2: concurrent Cold write starved or failed under saturated Reader pins")
+        }
+    }
+
+    let mut total_scanned = 0u64
+    for take h in take scan_handles {
+        total_scanned += result.unwrap(task.join(take h))?
+    }
+    if active_ways == list.len(intervals) && total_scanned != row_count {
+        fail("Probe P2: concurrent N-way Db Tiered scan missed or duplicated rows")
+    }
+    drop(take kept_readers)
+
+    // After all Readers drop, reader pin room must mechanically recover immediately.
+    let recovered_reader = reader(db)?
+    drop(take recovered_reader)
+
+    // Probe B: Multi-unit SharedCapture N-way Tiered scans run concurrently with serving Db writes
+    // and reserve ZERO bytes from `db`'s pager!
+    let cap = open_shared(dir, c, read_only_opening_at(dir, floor)?)?
+    let ro_s = shared_read_only(share_capture(cap))?
+    let r_plan = read_only_reader(ro_s, READER_PIN_MIN)?
+    let s_plan = read_only_snapshot(ro_s)
+    let t_plan = read_only_table(ro_s, "p2_rows", std.codec.key_u64(), std.codec.of_bytes())?
+    let shared_pivots = split_points(r_plan, s_plan, t_plan, Unbounded, Unbounded, 8u32)?
+    drop(take r_plan)
+    let shared_intervals: List[
+        (Bound[u64], Bound[u64]),
+    ] = split_build_intervals(Unbounded, Unbounded, take shared_pivots)
+    let mut unit_handles: List[
+        Task[Result[u64, Error]],
+    ] = list.with_capacity(list.len(shared_intervals))
+    for (p_lo, p_hi) in shared_intervals {
+        let h = result
+            .unwrap(task.spawn_unit(
+            tasks,
+            bytes (16 * history.MIB),
+            P2SharedScanReq(
+                cap: share_capture(cap),
+                lo: to_cross_u64(p_lo),
+                hi: to_cross_u64(p_hi),
+            ),
+            p2_shared_scan_unit,
+        ))
+        list.push(mut unit_handles, take h)
+    }
+
+    // While 8-way SharedCapture Tiered scan Units run, Db still admits ALL max_ways local Readers
+    // (0 bytes stolen from Db's pager) AND commits concurrent Cold writes cleanly!
+    let mut check_readers: List[Reader] = list.with_capacity(max_ways)
+    for _ in 0u64 .. max_ways {
+        list.push(mut check_readers, reader(db)?)
+    }
+    drop(take check_readers)
+    for w in 0u64 .. 16u64 {
+        let target_key = (w * 73 + 5) % row_count
+        let Committed(
+            _,
+        ) = run(
+            mut db,
+            Some(10000000),
+            (copy_env(tbl), target_key, w),
+            fn(mut tx: Tx, env: (Table[u64, Bytes], u64, u64)) -> Result[(), Error] {
+                let mut val: Bytes = list.with_capacity(128)
+                list.fill(mut val, 128, int.truncate((env.2 + 200) & 255))
+                put(mut tx, env.0, env.1, take val)
+            },
+        )? else {
+            fail("Probe P2: Db Cold write failed during concurrent SharedCapture N-way scan")
+        }
+    }
+    let mut shared_total = 0u64
+    for take h in take unit_handles {
+        shared_total += result.unwrap(task.join(take h))?
+    }
+    if shared_total != row_count {
+        fail("Probe P2: concurrent SharedCapture N-way Tiered scan row count mismatch")
+    }
+    drop(take cap)
+    close(take db)
+}

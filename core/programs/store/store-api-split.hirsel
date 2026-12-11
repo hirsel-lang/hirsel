@@ -1,0 +1,436 @@
+// STORE-SPEC §13.4: Advisory table-only `split_points` for parallel scans.
+// Returns at most `max_parts - 1` strictly increasing, canonical primary keys
+// strictly inside `(lo, hi)`. Works over `Db`, `ReadOnly`, `Follower`, and
+// `SharedCapture` snapshots (both Memory and Tiered residencies).
+// Degrades cleanly to `Ok([])` on trivial/unsplittable inputs or planning caps,
+// never persists across cuts, and always propagates real errors.
+
+pub const SPLIT_POINTS_MAX_PARTS: u32 = 1024
+
+pub const SPLIT_POINTS_MAX_BYTES: u64 = 262144
+
+pub const SPLIT_POINTS_MAX_PLAN_PAGES: u64 = 256
+
+/// Advisory table-only split points in `(lo, hi)` for parallel range scans.
+/// Returns at most `max_parts - 1` strictly increasing canonical primary keys;
+/// each pivot is exclusive on its left partition and inclusive on its right.
+pub fn split_points[K, V](
+    r: Reader,
+    s: Snapshot,
+    t: Table[K, V],
+    lo: Bound[K],
+    hi: Bound[K],
+    max_parts: u32,
+) -> Result[List[K], Error] waits {
+    check_snapshot_table_read(r, s, t.store, t.id, t.catalog_key, t.catalog_page)?
+    let low = lower_bytes(t.id, typed_bound(t.key, lo)?, false)?
+    let high = lower_bytes(t.id, typed_bound(t.key, hi)?, true)?
+    if max_parts <= 1u32 || high <= low {
+        return Ok(list.new())
+    }
+    let raw_pivots = collect_raw_split_points(r, s, t.id, low, high, max_parts)?
+    decode_split_keys(t.key, take raw_pivots)
+}
+
+fn decode_split_keys[K](
+    codec: std.codec.Key[K],
+    take raw_pivots: List[Bytes],
+) -> Result[List[K], Error] {
+    disk_allocation(
+        scoped fn() -> Result[List[K], Error] {
+            let mut out: List[K] = list.with_capacity(list.len(raw_pivots))
+            for raw in raw_pivots {
+                let decoded = std.codec.decode_key(codec, raw) ?=> Decode
+                list.push(mut out, take decoded)
+            }
+            Ok(take out)
+        },
+    )
+}
+
+fn split_quantile(from: u64, span: u64, parts: u64, index: u64) -> u64 noalloc {
+    from + (span / parts) * index + ((span % parts) * index) / parts
+}
+
+fn split_effective_parts(max_parts: u32, span: u64) -> u64 noalloc {
+    let capped: u64 = order.min(int.widen(max_parts), int.widen(SPLIT_POINTS_MAX_PARTS))
+    order.min(capped, span)
+}
+
+fn split_key_in_interior(
+    cand: Bytes,
+    low_suffix: Bytes,
+    high_same_col: bool,
+    high_suffix: Bytes,
+) -> bool noalloc {
+    cand > low_suffix && (!high_same_col || cand < high_suffix)
+}
+
+fn split_try_accept(
+    mut out: List[Bytes],
+    mut used_bytes: u64,
+    take cand: Bytes,
+    low_suffix: Bytes,
+    high_same_col: bool,
+    high_suffix: Bytes,
+) -> bool {
+    if !split_key_in_interior(cand, low_suffix, high_same_col, high_suffix) {
+        return true
+    }
+    let n = list.len(out)
+    if n > 0 && out[n - 1] >= cand {
+        return true
+    }
+    let cand_len = list.len(cand)
+    if used_bytes + cand_len > SPLIT_POINTS_MAX_BYTES {
+        return false
+    }
+    used_bytes += cand_len
+    list.push(mut out, take cand)
+    true
+}
+
+fn collect_raw_split_points(
+    r: Reader,
+    s: Snapshot,
+    collection: u32,
+    low: Bytes,
+    high: Bytes,
+    max_parts: u32,
+) -> Result[List[Bytes], Error] waits {
+    let id = failure_result_from_rep(catalog.prefix(collection))?
+    let tree = view s.roots.collections
+    if let Some(inventory) = view tree.paging {
+        if let Some((edge, descriptor)) = page_layout.collection_slot(tree.root, id) {
+            let fields = pages.collection_descriptor(descriptor)
+            if fields.residency == ResidentTiered {
+                return split_points_tiered(r, s, inventory, edge, id, low, high, max_parts)
+            }
+        }
+    }
+    if let Some(shared) = view s.shared {
+        return disk_allocation(
+            scoped fn() -> Result[List[Bytes], Error] {
+                split_points_shared(shared, collection, id, low, high, max_parts)
+            },
+        )
+    }
+    disk_allocation(
+        scoped fn() -> Result[List[Bytes], Error] {
+            split_points_resident(tree, id, low, high, max_parts)
+        },
+    )
+}
+
+fn split_points_resident(
+    tree: pages.PageTree,
+    id: Bytes,
+    low: Bytes,
+    high: Bytes,
+    max_parts: u32,
+) -> Result[List[Bytes], Error] {
+    let Some((root, descriptor)) = page_layout.collection_entry(tree.root, id) else {
+        return Ok(list.new())
+    }
+    if page_layout.level(page_layout.image_of(root)) == 0u8 {
+        return Ok(list.new())
+    }
+    let total = pages.collection_descriptor(descriptor).rows
+    let from = pages.collection_rank(root, id, low, total)
+    let until = pages.collection_rank(root, id, high, total)
+    if until <= from + 1 {
+        return Ok(list.new())
+    }
+    let span = until - from
+    let parts = split_effective_parts(max_parts, span)
+    if parts <= 1 {
+        return Ok(list.new())
+    }
+    let low_suffix = list.slice(low, 4, list.len(low))
+    let high_same_col = list.slice(high, 0, 4) == id
+    let high_suffix = list.slice(high, 4, list.len(high))
+    let mut out: List[Bytes] = list.with_capacity(parts - 1)
+    let mut used_bytes = 0u64
+    for i in 1u64 .. parts {
+        let q = split_quantile(from, span, parts, i)
+        let Some((leaf, start_rank)) = page_layout.leaf_at_rank_with_start(root, q) else {
+            break
+        }
+        let target_leaf = if start_rank > from {
+            Some(leaf)
+        } else {
+            let next_rank = start_rank + page_layout.page_rows(leaf)
+            if next_rank < until {
+                match page_layout.leaf_at_rank_with_start(root, next_rank) {
+                    Some((next_leaf, _)) => Some(next_leaf),
+                    None => None,
+                }
+            } else {
+                None
+            }
+        }
+        let Some(chosen) = target_leaf else {
+            continue
+        }
+        let mut key: Bytes = list.new()
+        if !page_layout.key_at(mut key, page_layout.image_of(chosen), 0u64) {
+            continue
+        }
+        if !split_try_accept(
+            mut out,
+            mut used_bytes,
+            take key,
+            low_suffix,
+            high_same_col,
+            high_suffix,
+        ) {
+            break
+        }
+    }
+    Ok(take out)
+}
+
+fn split_points_shared(
+    shared: capture.SharedState,
+    collection: u32,
+    id: Bytes,
+    low: Bytes,
+    high: Bytes,
+    max_parts: u32,
+) -> Result[List[Bytes], Error] {
+    let Some(
+        (from, until),
+    ) = failure_result_from_rep(capture.shared_collection_bounds_ranks(
+        shared,
+        collection,
+        low,
+        high,
+    ))? else {
+        return Ok(list.new())
+    }
+    if until <= from + 1 {
+        return Ok(list.new())
+    }
+    let span = until - from
+    let parts = split_effective_parts(max_parts, span)
+    if parts <= 1 {
+        return Ok(list.new())
+    }
+    let low_suffix = list.slice(low, 4, list.len(low))
+    let high_same_col = list.slice(high, 0, 4) == id
+    let high_suffix = list.slice(high, 4, list.len(high))
+    let mut out: List[Bytes] = list.with_capacity(parts - 1)
+    let mut used_bytes = 0u64
+    for i in 1u64 .. parts {
+        let q = split_quantile(from, span, parts, i)
+        let Some(
+            (take key, start_rank, leaf_rows),
+        ) = failure_result_from_rep(capture.shared_leaf_key_at_rank(shared, collection, q))? else {
+            break
+        }
+        let chosen_key: Option[Bytes] = if start_rank > from {
+            Some(take key)
+        } else {
+            let next_rank = start_rank + leaf_rows
+            if next_rank < until {
+                match failure_result_from_rep(capture.shared_leaf_key_at_rank(
+                    shared,
+                    collection,
+                    next_rank,
+                ))? {
+                    Some((take next_key, _, _)) => Some(take next_key),
+                    None => None,
+                }
+            } else {
+                None
+            }
+        }
+        let Some(take cand) = take chosen_key else {
+            continue
+        }
+        if !split_try_accept(
+            mut out,
+            mut used_bytes,
+            take cand,
+            low_suffix,
+            high_same_col,
+            high_suffix,
+        ) {
+            break
+        }
+    }
+    Ok(take out)
+}
+
+fn split_points_tiered(
+    r: Reader,
+    s: Snapshot,
+    inventory: pages.TieredReadInventory,
+    edge: page_layout.Slot,
+    id: Bytes,
+    low: Bytes,
+    high: Bytes,
+    max_parts: u32,
+) -> Result[List[Bytes], Error] waits {
+    let (take source, take witness, take grant, root) = snapshot_pager(r, s, inventory)?
+    let mut pins = read.take_reader_pins(r.inner, root, grant.pin_bytes, 0)
+    let result = split_points_tiered_pinned(
+        source,
+        witness,
+        grant,
+        root,
+        mut pins,
+        edge,
+        id,
+        low,
+        high,
+        max_parts,
+    )
+    read.keep_reader_pins(r.inner, take pins)
+    take result
+}
+
+fn split_points_tiered_pinned(
+    source: pager.TieredPageSource,
+    witness: Option[read.ColdWitness],
+    grant: Arc[pager.TieredReaderGrant],
+    root: pager.TieredPinRoot,
+    mut pins: pager.TieredPins,
+    edge: page_layout.Slot,
+    id: Bytes,
+    low: Bytes,
+    high: Bytes,
+    max_parts: u32,
+) -> Result[List[Bytes], Error] waits {
+    let start = list.slice(low, 4, list.len(low))
+    let high_same_col = list.slice(high, 0, 4) == id
+    let end = list.slice(high, 4, list.len(high))
+    let upper: Option[View[Bytes]] = if high_same_col {
+        Some(end)
+    } else {
+        None
+    }
+
+    // Step 1: Resolve root shape and endpoint base ranks. Real errors propagate verbatim.
+    let (
+        base_rows,
+        root_level,
+        from,
+        until,
+    ) = failure_result_from_rep(read.retry_tiered_read_pinned(
+        source,
+        witness,
+        grant,
+        root,
+        mut pins,
+        start,
+        upper,
+        TieredPoint,
+        scoped fn(
+            attempt: core.Cell[pager.TieredTouchSet],
+            visible: Map[pager.TieredCacheKey, Arc[format.TieredFrame]],
+        ) -> Result[(u64, u8, u64, u64), types.Failure] {
+            let (rows, lvl) = pager.tiered_root_info(attempt, visible, edge)?
+            if lvl == 0u8 || rows <= 1 {
+                return Ok((rows, lvl, 0u64, rows))
+            }
+            let lo_rank = if low == id {
+                0u64
+            } else {
+                pager.tiered_page_rank(attempt, visible, edge, None, start)?
+            }
+            let hi_rank = if !high_same_col {
+                rows
+            } else {
+                pager.tiered_seek(attempt, SeekUpper)
+                pager.tiered_page_rank(attempt, visible, edge, None, end)?
+            }
+            Ok((rows, lvl, lo_rank, hi_rank))
+        },
+    ))?
+
+    if root_level == 0u8 || base_rows <= 1 || until <= from + 1 {
+        return Ok(list.new())
+    }
+    let span = until - from
+    let parts = split_effective_parts(max_parts, span)
+    if parts <= 1 {
+        return Ok(list.new())
+    }
+
+    // Step 2: Resolve bounded quantile leaves under deterministic page/byte allowances.
+    let mut out: List[Bytes] = disk_allocation(
+        scoped fn() -> Result[List[Bytes], Error] {
+            Ok(list.with_capacity(parts - 1))
+        },
+    )?
+    let mut used_bytes = 0u64
+    let mut plan_pages = 0u64
+    let empty_seek: Bytes = list.new()
+    for i in 1u64 .. parts {
+        if plan_pages >= SPLIT_POINTS_MAX_PLAN_PAGES {
+            break
+        }
+        let q = split_quantile(from, span, parts, i)
+        let first_probe = failure_result_from_rep(read.retry_tiered_read_pinned(
+            source,
+            witness,
+            grant,
+            root,
+            mut pins,
+            empty_seek,
+            None,
+            TieredPoint,
+            scoped fn(
+                attempt: core.Cell[pager.TieredTouchSet],
+                visible: Map[pager.TieredCacheKey, Arc[format.TieredFrame]],
+            ) -> Result[Option[(Bytes, u64, u64, u64)], types.Failure] {
+                pager.tiered_leaf_key_at_rank(attempt, visible, edge, None, q, 0u64)
+            },
+        ))?
+        let Some((take key, start_rank, leaf_rows, visited)) = take first_probe else {
+            break
+        }
+        plan_pages += visited
+        let chosen_key: Option[Bytes] = if start_rank > from {
+            Some(take key)
+        } else {
+            let next_rank = start_rank + leaf_rows
+            if next_rank < until && plan_pages < SPLIT_POINTS_MAX_PLAN_PAGES {
+                let next_probe = failure_result_from_rep(read.retry_tiered_read_pinned(
+                    source,
+                    witness,
+                    grant,
+                    root,
+                    mut pins,
+                    empty_seek,
+                    None,
+                    TieredPoint,
+                    scoped fn(
+                        attempt: core.Cell[pager.TieredTouchSet],
+                        visible: Map[pager.TieredCacheKey, Arc[format.TieredFrame]],
+                    ) -> Result[Option[(Bytes, u64, u64, u64)], types.Failure] {
+                        pager.tiered_leaf_key_at_rank(attempt, visible, edge, None, next_rank, 0u64)
+                    },
+                ))?
+                match take next_probe {
+                    Some((take next_key, _, _, next_visited)) => {
+                        plan_pages += next_visited
+                        Some(take next_key)
+                    },
+                    None => None,
+                }
+            } else {
+                None
+            }
+        }
+        let Some(take cand) = take chosen_key else {
+            continue
+        }
+        failure_result_from_rep(types.capacity(list.try_reserve(mut out, 1)))?
+        if !split_try_accept(mut out, mut used_bytes, take cand, start, high_same_col, end) {
+            break
+        }
+    }
+    Ok(take out)
+}
