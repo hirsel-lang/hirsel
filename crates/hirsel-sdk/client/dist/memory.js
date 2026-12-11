@@ -1,8 +1,8 @@
 import { copyWant } from './bindings.js';
 /**
- * @import {Installation, InstallationScope, ImageIndex, Lease, QueueEdits, Storage, Stored, StreamEdits} from './persistence.js'
+ * @import {Installation, InstallationRows, InstallationScope, ImageIndex, Lease, QueueEdits, RetainedOutcome, Storage, Stored, StreamEdits} from './persistence.js'
  */
-import { admitImage, matchesRecords, matchesScope, patchMemory, RECOVERY_VERSION, runMemoryInstallation } from './persistence.js';
+import { admitImage, installationRows, intact, matchesRecords, matchesScope, maxU64, nextDeliveryUnit, patchMemory, readInstallationRows, RECOVERY_VERSION, runMemoryInstallation } from './persistence.js';
 const released = Promise.resolve();
 /**
  * @typedef {{ queue?: Array<() => void> }} LockCell
@@ -65,14 +65,28 @@ class MemoryLease {
     }
 }
 /**
+ * @template {RetainedOutcome} T
+ * @param {T} outcome
+ * @returns {T}
+ */
+function copyOutcome(outcome) {
+    if (outcome.tag === 'Returned')
+        return { ...outcome, value: new Uint8Array(outcome.value) };
+    return structuredClone(outcome);
+}
+/**
  * @param {Stored | null} row
  * @returns {Stored | null}
  */
 function copyStored(row) {
-    return row && { ...row, want: copyWant(row.want), args: new Uint8Array(row.args),
+    if (!row)
+        return null;
+    const { delivery, retained } = row;
+    const owed = delivery && { ...delivery, outcome: copyOutcome(delivery.outcome) };
+    return { ...row, want: copyWant(row.want), args: new Uint8Array(row.args),
         caller: row.caller && { ...row.caller, subject: new Uint8Array(row.caller.subject) },
-        ...(row.delivery && { delivery: structuredClone(row.delivery) }),
-        ...(row.retained && { retained: structuredClone(row.retained) }) };
+        ...(owed && { delivery: owed }), ...(retained && { retained: { ...retained,
+                outcome: owed && retained.outcome === delivery?.outcome ? owed.outcome : copyOutcome(retained.outcome) } }) };
 }
 /**
  * @implements {Storage}
@@ -96,6 +110,12 @@ export class MemoryStorage {
      */
     index = { seq: 0, entries: {} };
     /**
+     * @type {(InstallationRows) | undefined}
+     */
+    rows;
+    deliveryCount = 0;
+    deliveryNext = 0n;
+    /**
      * @type {LockCell}
      */
     fastCell = {};
@@ -105,7 +125,7 @@ export class MemoryStorage {
      * @returns {Promise<T> | undefined}
      */
     [runMemoryInstallation](work) {
-        if (this.lock !== MemoryStorage.prototype.lock || this.locks.has('install'))
+        if (this.lock !== memoryLock || this.locks.has('install'))
             return;
         this.locks.set('install', this.fastCell);
         return this.runOwned(work);
@@ -153,7 +173,34 @@ export class MemoryStorage {
      * @returns {Promise<void>}
      */
     async write(state) {
-        this.installation = structuredClone(state);
+        const snapshot = structuredClone(state);
+        this.installation = snapshot;
+        this.rows = undefined;
+    }
+    /**
+     * @param {InstallationScope} scope
+     * @returns {InstallationRows | undefined}
+     */
+    [readInstallationRows](scope) {
+        const state = this.installation;
+        if (this.lock !== memoryLock || this.read !== memoryRead || this.write !== memoryWrite || this.patch !== memoryPatch ||
+            !state || !matchesScope(state, scope))
+            return;
+        if (!this.rows) {
+            if (!intact(state))
+                return;
+            this.deliveryCount = 0;
+            this.deliveryNext = 0n;
+            for (const row of Object.values(state.queue))
+                if (row.delivery) {
+                    this.deliveryCount++;
+                    if (row.delivery.unit >= this.deliveryNext)
+                        this.deliveryNext = row.delivery.unit + 1n;
+                }
+            this.rows = installationRows(state, lastGroup => this.deliveryNext + BigInt(lastGroup) <= maxU64
+                ? this.deliveryNext : nextDeliveryUnit(state.queue));
+        }
+        return this.rows;
     }
     /**
      * @param {InstallationScope} scope
@@ -162,6 +209,7 @@ export class MemoryStorage {
      * @returns {Promise<boolean>}
      */
     async patch(scope, streams, queue) {
+        this.rows = undefined;
         return this.commitPatch(scope, streams, queue);
     }
     /**
@@ -214,6 +262,8 @@ export class MemoryStorage {
                 const owned = state.streams[name];
                 const previous = owned.pending;
                 Object.assign(owned, record);
+                if (record.caller === null && (record.next !== 0n || record.pending))
+                    this.rows = undefined;
                 if (record.pending)
                     owned.pending = previous && previous.intent === record.pending.intent
                         && previous.queue === record.pending.queue && previous.http === record.pending.http
@@ -224,19 +274,34 @@ export class MemoryStorage {
                     Reflect.deleteProperty(owned, 'id');
             }
         if (first !== undefined) {
-            if (value)
-                state.queue[first] = value;
-            else
-                delete state.queue[first];
-            for (const key in rest) {
-                const row = rest[key];
-                if (row)
-                    state.queue[key] = row;
-                else
-                    delete state.queue[key];
-            }
+            this.setRow(state.queue, first, value);
+            for (const key in rest)
+                this.setRow(state.queue, key, rest[key]);
         }
         return true;
+    }
+    /**
+     * @param {Installation['queue']} queue
+     * @param {string} key
+     * @param {Stored | null} row
+     * @returns {void}
+     */
+    setRow(queue, key, row) {
+        if (this.rows) {
+            if (queue[key]?.delivery)
+                this.deliveryCount--;
+            if (row?.delivery) {
+                this.deliveryCount++;
+                if (row.delivery.unit >= this.deliveryNext)
+                    this.deliveryNext = row.delivery.unit + 1n;
+            }
+            if (!this.deliveryCount)
+                this.deliveryNext = 0n;
+        }
+        if (row)
+            queue[key] = row;
+        else
+            delete queue[key];
     }
     /**
      * @param {string} key
@@ -267,3 +332,6 @@ export class MemoryStorage {
     }
 }
 const memoryPatch = MemoryStorage.prototype.patch;
+const memoryRead = MemoryStorage.prototype.read;
+const memoryWrite = MemoryStorage.prototype.write;
+const memoryLock = MemoryStorage.prototype.lock;

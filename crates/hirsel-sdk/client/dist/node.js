@@ -5,7 +5,7 @@ import { constants } from 'node:fs';
 import { open, mkdir, readdir, readFile, rename, rm, rmdir, stat, unlink, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { admitImage, applyPatch, applyQueue, CorruptState, decodeState, encodeEdits, encodePatch, encodeState, matchesRecords, matchesScope, RECOVERY_VERSION, } from './persistence.js';
+import { admitImage, applyPatch, applyQueue, CorruptState, decodeState, encodeEdits, encodePatch, encodeState, installationRows, intact, matchesRecords, matchesScope, readInstallationRows, RECOVERY_VERSION, } from './persistence.js';
 const magic = 0x48535731; // HSW1
 const headerBytes = 16;
 const compactAfterRecords = 128;
@@ -84,6 +84,18 @@ export class NodeStorage {
     async read() {
         const journal = await this.load();
         return journal && structuredClone(journal.state);
+    }
+    async [readInstallationRows](scope) {
+        if (this.read !== nodeRead)
+            return;
+        const journal = await this.load().catch(error => {
+            if (error instanceof CorruptState)
+                return null;
+            throw error;
+        });
+        const state = journal?.state;
+        if (state && matchesScope(state, scope) && intact(state))
+            return installationRows(state);
     }
     async load() {
         const stamp = await stat(this.walPath, { bigint: true }).catch(missing);
@@ -238,6 +250,7 @@ export class NodeStorage {
         }
     }
 }
+const nodeRead = NodeStorage.prototype.read;
 function missing(error) {
     if (error.code === 'ENOENT')
         return null;

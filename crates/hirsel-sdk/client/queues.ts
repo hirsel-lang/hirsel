@@ -3,7 +3,7 @@ import {Deadlines} from './deadlines.js';
 import type {Clock} from './browser.js';
 import {ClientError} from './client-api.js';
 import type {KernelEvent, Transition} from './kernel.js';
-import {deadlineRefused, type Binding, type Lane, type QueuedCall, type Waiter} from './lanes.js';
+import {deadlineRefused, unrecovered, type Binding, type Lane, type QueuedCall, type Waiter} from './lanes.js';
 import type {Outcome} from './outcome.js';
 import {queueKey, queueLock, randomGeneration, sameCaller, type Caller, type Installation, type InstallationScope,
   type Lease, type QueueEdits, type RetainedOutcome, type Storage, type Stored, type StreamEdits} from './persistence.js';
@@ -81,11 +81,14 @@ export class Queues {
 
   owned(): Iterable<Queue> { return this.held; }
 
-  // Pending queues with durable submissions.
+  // A numbered queue can pipeline its durable submissions. A once-only head
+  // serializes the queue until its Fate is published.
   get width(): number {
-    if (!this.held.size) return 0;
     let active = 0;
-    for (const queue of this.held) if (queue.items.first?.durable) active++;
+    for (const {items} of this.held) {
+      const head = items.first;
+      if (head?.durable) active += unrecovered(head.record.want) ? 1 : items.size;
+    }
     return active;
   }
 

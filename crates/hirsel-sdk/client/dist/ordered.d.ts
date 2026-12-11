@@ -1,6 +1,6 @@
 import type { BatchFrame } from './image.js';
 import { type SendWindow } from './credit.js';
-import { type Caller, type Installation, type Stored, type StreamRecord } from './persistence.js';
+import { type Caller, type Installation, type InstallationRows, type Stored, type StreamRecord } from './persistence.js';
 import type { Item, Queues } from './queues.js';
 import type { Frame, QueueLimits, QueueReply, SettledCursor, StoreId, WindowWant } from './protocol/frame.js';
 type Ready = Extract<Frame, {
@@ -18,13 +18,14 @@ interface Host {
     current(): boolean;
     gone(slot: number): boolean;
     transact<T>(fn: (state: Installation) => Promise<T>): Promise<T | undefined>;
+    rows<T>(fn: (state: InstallationRows) => T | Promise<T>): Promise<T | undefined>;
     save(state: Installation): Promise<void>;
     patch(records: Record<string, StreamRecord>, intents: Record<string, Stored | null>): true | Promise<boolean>;
     send(frame: Frame): void;
     pump(): void;
     retry(ms: number, fn: () => void): void;
     fail(): Promise<void>;
-    fence(state: Installation): Promise<void>;
+    fence(): Promise<void>;
     capacity(stream: string, p: bigint, request: bigint, reply: bigint): void;
     recovered(items: readonly Item[]): boolean;
     resubscribe(): Promise<void>;
@@ -36,6 +37,7 @@ export declare class OrderedDispatch {
     private limits?;
     private readonly owners;
     private readonly sends;
+    private sentBytes;
     private claiming?;
     private opening;
     private staged;
@@ -55,6 +57,7 @@ export declare class OrderedDispatch {
     private retire;
     adjacent(frames: readonly BatchFrame[], publish: (frame: BatchFrame) => Promise<boolean>): Promise<boolean | undefined>;
     answers(rows: readonly QueueReply[], version: bigint): Promise<boolean>;
+    private forgetSend;
     private settle;
     handoff(publish: () => boolean): Promise<boolean>;
     private receipt;

@@ -5,8 +5,9 @@ import {open, mkdir, readdir, readFile, rename, rm, rmdir, stat, unlink, writeFi
 import {join, resolve} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
 import {
-  admitImage, applyPatch, applyQueue, CorruptState, decodeState, encodeEdits, encodePatch, encodeState, matchesRecords, matchesScope,
-  RECOVERY_VERSION, type ImageIndex, type Installation, type InstallationScope, type Lease, type QueueEdits, type Storage, type StreamEdits,
+  admitImage, applyPatch, applyQueue, CorruptState, decodeState, encodeEdits, encodePatch, encodeState, installationRows, intact,
+  matchesRecords, matchesScope, readInstallationRows, RECOVERY_VERSION, type ImageIndex, type Installation, type InstallationRows,
+  type InstallationScope, type Lease, type QueueEdits, type Storage, type StreamEdits,
 } from './persistence.js';
 
 const magic = 0x48535731; // HSW1
@@ -88,6 +89,16 @@ export class NodeStorage implements Storage {
   async read(): Promise<Installation | null> {
     const journal = await this.load();
     return journal && structuredClone(journal.state);
+  }
+
+  async [readInstallationRows](scope: InstallationScope): Promise<InstallationRows | undefined> {
+    if (this.read !== nodeRead) return;
+    const journal = await this.load().catch(error => {
+      if (error instanceof CorruptState) return null;
+      throw error;
+    });
+    const state = journal?.state;
+    if (state && matchesScope(state, scope) && intact(state)) return installationRows(state);
   }
 
   private async load(): Promise<Journal | null> {
@@ -224,6 +235,8 @@ export class NodeStorage implements Storage {
     try { await directory.sync(); } finally { await directory.close(); }
   }
 }
+
+const nodeRead = NodeStorage.prototype.read;
 
 function missing(error: NodeJS.ErrnoException): null {
   if (error.code === 'ENOENT') return null;

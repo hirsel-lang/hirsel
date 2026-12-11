@@ -93,11 +93,19 @@ export interface Lease {
 export type InstallationScope = Pick<Installation, 'installation' | 'generation'>;
 export type StreamEdits = Readonly<Record<string, StreamRecord>>;
 export type QueueEdits = Readonly<Record<string, Stored | null>>;
+export interface InstallationRows {
+    readonly caller: Caller | null;
+    stream(name: string): Readonly<StreamRecord> | undefined;
+    intent(key: string): Stored | undefined;
+    nextDeliveryUnit(lastGroup: number): bigint;
+}
 export declare const runMemoryInstallation: unique symbol;
 export declare const patchMemory: unique symbol;
+export declare const readInstallationRows: unique symbol;
 export interface Storage {
     [patchMemory]?(scope: InstallationScope, streams: StreamEdits, queue: QueueEdits): boolean | undefined;
     [runMemoryInstallation]?<T>(work: () => T | Promise<T>): Promise<T> | undefined;
+    [readInstallationRows]?(scope: InstallationScope): InstallationRows | undefined | Promise<InstallationRows | undefined>;
     readonly version: number;
     readonly durability?: 'crash';
     readonly discarded?: number;
@@ -147,6 +155,8 @@ export declare class CorruptState extends Error {
 }
 export declare function randomGeneration(): bigint;
 export declare function intact(s: Installation): boolean;
+export declare function nextDeliveryUnit(queue: Installation['queue']): bigint;
+export declare function installationRows(state: Installation, next?: (_lastGroup: number) => bigint): InstallationRows;
 export declare function encodeState(value: Installation | StatePatch | StreamRecord | Stored): string;
 export declare function decodeState(text: string): Installation;
 export declare function decodeStored(text: string, key: string): Stored;

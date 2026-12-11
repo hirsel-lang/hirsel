@@ -90,6 +90,8 @@ export declare abstract class Session {
     protected intentsChanged(): void;
     protected unavailable(error: unknown): Promise<void>;
     protected installation<T>(fn: (state: Installation) => Promise<T>): Promise<T | undefined>;
+    private installationRows;
+    private installationFenced;
     protected installationLock<T>(fn: () => T | Promise<T>): Promise<T>;
     private waitForInstallation;
     /** Every kernel input passes through here. The Tap build overrides it; this build has no other seam. */

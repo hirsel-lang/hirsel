@@ -290,6 +290,7 @@ export async function realRecoveryLaws(runtime, compiler, executable, sdk, only)
         const sent = [], held = [], fates = [], complete = Promise.withResolvers();
         let withholding = true;
         const a = await h.client('ledger-' + ledger, {
+          memory: queue === undefined,
           socket: observedSocket(Frame, frame => {
             if (frame.tag === 'Call') for (const row of frame.values[0]) {
               assert.equal(row.tag, 'NumberedStart');
@@ -312,7 +313,20 @@ export async function realRecoveryLaws(runtime, compiler, executable, sdk, only)
         for (const unit of held) unit.deliver();
         assert.deepEqual(await within(Promise.all(calls), '40 ordered host answers'), calls.map((_, i) => returned(i)));
         assert.deepEqual(fates.slice(atSubmission).map(fate => fate.intent), calls.map(call => call.intent));
-        await a.client.close();
+        if (queue) {
+          const clone = globalThis.structuredClone;
+          let clones = 0;
+          try {
+            globalThis.structuredClone = value => { clones++; return clone(value); };
+            assert.deepEqual(await a.append(400, {queue}), returned(0));
+            await a.client.close();
+            assert.equal(clones, 0, 'a steady-state NodeStorage exchange does not clone the installation');
+          } finally { globalThis.structuredClone = clone; }
+        } else await a.client.close();
+        const installation = await a.storage.read();
+        assert.deepEqual(installation.queue, {}, 'published intents have durable delivery receipts');
+        const [stream] = Object.values(installation.streams).filter(record => record.ordered);
+        assert.equal(stream.ordered.settled, queue ? 40n : 39n);
       }
     },
     async form_pending_reopen(h) {

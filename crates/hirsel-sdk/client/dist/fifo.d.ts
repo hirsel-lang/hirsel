@@ -7,9 +7,11 @@ export declare class Fifo<T extends Slotted> {
     private span;
     private count;
     get first(): T | undefined;
+    get size(): number;
     add(item: T): void;
     delete(item: T): boolean;
     clear(): void;
     appendTo(out: T[]): void;
     [Symbol.iterator](): IterableIterator<T>;
+    after(previous?: T): IterableIterator<T>;
 }

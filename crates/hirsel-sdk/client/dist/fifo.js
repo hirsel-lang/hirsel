@@ -17,6 +17,10 @@ export class Fifo {
      */
     get first() { return this.slots[this.head]; }
     /**
+     * @returns {number}
+     */
+    get size() { return this.count; }
+    /**
      * @param {T} item
      * @returns {void}
      */
@@ -81,8 +85,16 @@ export class Fifo {
     /**
      * @returns {IterableIterator<T>}
      */
-    *[Symbol.iterator]() {
-        for (let offset = 0; offset < this.span; offset++) {
+    [Symbol.iterator]() { return this.after(); }
+    /**
+     * @param {T} [previous]
+     * @returns {IterableIterator<T>}
+     */
+    *after(previous) {
+        const index = previous?.slotIndex;
+        const start = index !== undefined && this.slots[index] === previous
+            ? (index - this.head + this.slots.length) % this.slots.length + 1 : 0;
+        for (let offset = start; offset < this.span; offset++) {
             const row = this.slots[(this.head + offset) % this.slots.length];
             if (row)
                 yield row;

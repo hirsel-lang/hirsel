@@ -10,7 +10,7 @@ import { ClientError } from './client-api.js';
 /**
  * @import {Binding, Lane, QueuedCall, Waiter} from './lanes.js'
  */
-import { deadlineRefused } from './lanes.js';
+import { deadlineRefused, unrecovered } from './lanes.js';
 /**
  * @import {Outcome} from './outcome.js'
  */
@@ -120,17 +120,18 @@ export class Queues {
      * @returns {Iterable<Queue>}
      */
     owned() { return this.held; }
-    // Pending queues with durable submissions.
+    // A numbered queue can pipeline its durable submissions. A once-only head
+    // serializes the queue until its Fate is published.
     /**
      * @returns {number}
      */
     get width() {
-        if (!this.held.size)
-            return 0;
         let active = 0;
-        for (const queue of this.held)
-            if (queue.items.first?.durable)
-                active++;
+        for (const { items } of this.held) {
+            const head = items.first;
+            if (head?.durable)
+                active += unrecovered(head.record.want) ? 1 : items.size;
+        }
         return active;
     }
     // The token of the queue the host names `key`, minted at its first intent.

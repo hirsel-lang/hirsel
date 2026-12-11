@@ -1,4 +1,4 @@
-import { type Installation, type InstallationScope, type Lease, type QueueEdits, type Storage, type StreamEdits } from './persistence.js';
+import { readInstallationRows, type Installation, type InstallationRows, type InstallationScope, type Lease, type QueueEdits, type Storage, type StreamEdits } from './persistence.js';
 export declare class NodeStorage implements Storage {
     readonly version = 8;
     readonly durability: "crash";
@@ -9,6 +9,7 @@ export declare class NodeStorage implements Storage {
     constructor(directory: string);
     lock(name: string, wait: boolean): Promise<Lease | null>;
     read(): Promise<Installation | null>;
+    [readInstallationRows](scope: InstallationScope): Promise<InstallationRows | undefined>;
     private load;
     write(state: Installation): Promise<void>;
     patch(scope: InstallationScope, streams: StreamEdits, queue: QueueEdits): Promise<boolean>;

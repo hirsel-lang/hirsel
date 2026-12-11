@@ -8,7 +8,7 @@ import { ClientError, connectionError } from './client-api.js';
  */
 import { defaultClock } from './browser.js';
 /**
- * @import {Caller, Installation, Lease, QueueEdits, StreamEdits, StreamId, StreamRecord} from './persistence.js'
+ * @import {Caller, Installation, InstallationRows, Lease, QueueEdits, StreamEdits, StreamId, StreamRecord} from './persistence.js'
  */
 import { fresh, runMemoryInstallation, maxU64, randomGeneration } from './persistence.js';
 import { Subscriptions } from './subscriptions.js';
@@ -271,8 +271,8 @@ export class Session {
             timeout: call => this.drop(call, {}),
             leaseLost: () => this.apply({ tag: 'LeaseLost', value: this.kernel.lease ?? 0n }) });
         this.ordered = new OrderedDispatch({
-            fence: async (state) => {
-                await this.writeStorage(fresh(state.installation));
+            fence: async () => {
+                await this.writeStorage(fresh(this.installationId));
                 await this.snapshots.clear();
                 await this.run({ tag: 'Stop', state: 'Fenced', outcome: 'LocallyUnknown' });
             },
@@ -282,7 +282,7 @@ export class Session {
             queues: this.queues, caller: () => this.caller, now: () => this.keyed.now(),
             clock: () => this.clock.now(), deadline: () => this.settings.deadlineMs,
             current: () => this.phase.tag === 'Ready' && this.socket !== undefined,
-            transact: fn => this.installation(fn), save: state => this.writeStorage(state),
+            transact: fn => this.installation(fn), rows: fn => this.installationRows(fn), save: state => this.writeStorage(state),
             patch: (records, intents) => this.patchStorage(records, intents),
             send: frame => this.writeFrame(frame, this.phase.epoch), pump: () => this.schedulePump(),
             retry: (ms, fn) => this.clock.set(fn, ms), fail: () => this.incompatible(1008),
@@ -444,12 +444,31 @@ export class Session {
     async installation(fn) {
         return this.installationLock(async () => {
             const state = await this.recovery.current([...this.lanes.values()].map(lane => lane.stream), this.caller);
-            if (!state) {
-                await this.run({ tag: 'Stop', state: 'Fenced', outcome: 'LocallyUnknown' });
-                return;
-            }
-            return fn(state);
+            return state ? fn(state) : this.installationFenced();
         });
+    }
+    /**
+     * @template T
+     * @param {(rows: InstallationRows) => T | Promise<T>} fn
+     * @returns {Promise<T | undefined>}
+     */
+    installationRows(fn) {
+        return (/**
+         * @type {typeof this.installationLock<T | undefined>}
+         */
+        (this.installationLock))(() => {
+            const rows = this.recovery.currentRows(this.lanes, this.caller);
+            if (rows instanceof Promise)
+                return rows.then(current => current ? fn(current) : this.installationFenced());
+            return rows ? fn(rows) : this.installationFenced();
+        });
+    }
+    /**
+     * @returns {Promise<undefined>}
+     */
+    async installationFenced() {
+        await this.run({ tag: 'Stop', state: 'Fenced', outcome: 'LocallyUnknown' });
+        return undefined;
     }
     /**
      * @template T

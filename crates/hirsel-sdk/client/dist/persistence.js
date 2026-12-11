@@ -44,13 +44,17 @@ export const RECOVERY_VERSION = 8;
 /**
  * @typedef {Readonly<Record<string, Stored | null>>} QueueEdits
  */
+/**
+ * @typedef {{ readonly caller: Caller | null; stream(name: string): Readonly<StreamRecord> | undefined; intent(key: string): Stored | undefined; nextDeliveryUnit(lastGroup: number): bigint }} InstallationRows
+ */
 // The installation shell, directory, stream records and pending records are mutable working
 // state between read and write. Nested caller, want, args, http and stream id are immutable once stored.
 // Hold the installation lease across a read/modify/write sequence.
 export const runMemoryInstallation = Symbol('runMemoryInstallation');
 export const patchMemory = Symbol('patchMemory');
+export const readInstallationRows = Symbol('readInstallationRows');
 /**
- * @typedef {{ [patchMemory]?(scope: InstallationScope, streams: StreamEdits, queue: QueueEdits): boolean | undefined; [runMemoryInstallation]?<T>(work: () => T | Promise<T>): Promise<T> | undefined; readonly version: number; readonly durability?: 'crash'; readonly discarded?: number; lock(name: string, wait: boolean): Promise<Lease | null>; read(): Promise<Installation | null>; write(state: Installation): Promise<void>; patch(scope: InstallationScope, streams: StreamEdits, queue: QueueEdits): Promise<boolean>; image(key: string): Promise<Uint8Array | null>; putImage(key: string, snapshot: Uint8Array, bytesMax: number): Promise<void>; clearImages(): Promise<void> }} Storage
+ * @typedef {{ [patchMemory]?(scope: InstallationScope, streams: StreamEdits, queue: QueueEdits): boolean | undefined; [runMemoryInstallation]?<T>(work: () => T | Promise<T>): Promise<T> | undefined; [readInstallationRows]?(scope: InstallationScope): InstallationRows | undefined | Promise<InstallationRows | undefined>; readonly version: number; readonly durability?: 'crash'; readonly discarded?: number; lock(name: string, wait: boolean): Promise<Lease | null>; read(): Promise<Installation | null>; write(state: Installation): Promise<void>; patch(scope: InstallationScope, streams: StreamEdits, queue: QueueEdits): Promise<boolean>; image(key: string): Promise<Uint8Array | null>; putImage(key: string, snapshot: Uint8Array, bytesMax: number): Promise<void>; clearImages(): Promise<void> }} Storage
  */
 /**
  * @typedef {{ readonly slot: number; readonly key: Uint8Array; readonly value: Uint8Array }} SnapshotRow
@@ -304,6 +308,27 @@ export function intact(s) {
             return false;
     }
     return true;
+}
+/**
+ * @param {Installation['queue']} queue
+ * @returns {bigint}
+ */
+export function nextDeliveryUnit(queue) {
+    let next = 0n;
+    for (const row of Object.values(queue))
+        if (row.delivery && row.delivery.unit >= next)
+            next = row.delivery.unit + 1n;
+    return next;
+}
+/**
+ * @param {Installation} state
+ * @returns {InstallationRows}
+ */
+export function installationRows(state, next = (/**
+ * @param {number} _lastGroup
+ */
+(_lastGroup) => nextDeliveryUnit(state.queue))) {
+    return { caller: state.caller, stream: name => state.streams[name], intent: key => state.queue[key], nextDeliveryUnit: next };
 }
 /**
  * @param {Installation | StatePatch | StreamRecord | Stored} value

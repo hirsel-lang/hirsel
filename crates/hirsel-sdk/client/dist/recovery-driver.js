@@ -1,7 +1,7 @@
 /**
- * @import {Installation, InstallationScope, Lease, QueueEdits, Storage, StreamEdits} from './persistence.js'
+ * @import {Installation, InstallationRows, InstallationScope, Lease, QueueEdits, Storage, StreamEdits} from './persistence.js'
  */
-import { CorruptState, fresh, intact, patchMemory, sameCaller, } from './persistence.js';
+import { CorruptState, fresh, installationRows, intact, patchMemory, readInstallationRows, sameCaller, } from './persistence.js';
 /**
  * @import {Caller} from './protocol/frame.js'
  */
@@ -32,6 +32,42 @@ export class RecoveryDriver {
      */
     acquire(wait) {
         return this.storage.lock('install', wait);
+    }
+    /**
+     * @param {ReadonlyMap<number, Lane>} lanes
+     * @param {Caller | null} caller
+     * @returns {InstallationRows | undefined | Promise<InstallationRows | undefined>}
+     */
+    currentRows(lanes, caller) {
+        const rows = this.storage[readInstallationRows]?.(this.scope);
+        if (rows instanceof Promise)
+            return rows.then(rows => rows ? this.checkRows(rows, lanes, caller) : this.readRows(lanes, caller));
+        if (rows)
+            return this.checkRows(rows, lanes, caller);
+        return this.readRows(lanes, caller);
+    }
+    /**
+     * @param {InstallationRows} rows
+     * @param {ReadonlyMap<number, Lane>} lanes
+     * @param {Caller | null} caller
+     * @returns {InstallationRows | undefined}
+     */
+    checkRows(rows, lanes, caller) {
+        for (const { stream } of lanes.values()) {
+            const record = rows.stream(stream);
+            if (!record || !sameCaller(record.caller, caller))
+                return;
+        }
+        return rows;
+    }
+    /**
+     * @param {ReadonlyMap<number, Lane>} lanes
+     * @param {Caller | null} caller
+     * @returns {Promise<InstallationRows | undefined>}
+     */
+    async readRows(lanes, caller) {
+        const state = await this.current([...lanes.values()].map(lane => lane.stream), caller);
+        return state && installationRows(state);
     }
     /**
      * @param {Iterable<string>} streams

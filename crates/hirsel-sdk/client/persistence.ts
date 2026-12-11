@@ -55,14 +55,24 @@ export type InstallationScope = Pick<Installation, 'installation' | 'generation'
 export type StreamEdits = Readonly<Record<string, StreamRecord>>;
 // A stored intent to write, or null to delete it.
 export type QueueEdits = Readonly<Record<string, Stored | null>>;
+// Borrowed only under the installation lease. Ordered dispatch reads these
+// rows and commits changes through patch; it never exposes or modifies them.
+export interface InstallationRows {
+  readonly caller: Caller | null;
+  stream(name: string): Readonly<StreamRecord> | undefined;
+  intent(key: string): Stored | undefined;
+  nextDeliveryUnit(lastGroup: number): bigint;
+}
 // The installation shell, directory, stream records and pending records are mutable working
 // state between read and write. Nested caller, want, args, http and stream id are immutable once stored.
 // Hold the installation lease across a read/modify/write sequence.
 export const runMemoryInstallation = Symbol('runMemoryInstallation');
 export const patchMemory = Symbol('patchMemory');
+export const readInstallationRows = Symbol('readInstallationRows');
 export interface Storage {
   [patchMemory]?(scope: InstallationScope, streams: StreamEdits, queue: QueueEdits): boolean | undefined;
   [runMemoryInstallation]?<T>(work: () => T | Promise<T>): Promise<T> | undefined;
+  [readInstallationRows]?(scope: InstallationScope): InstallationRows | undefined | Promise<InstallationRows | undefined>;
   // The recovery format this driver stores: the installation state, the stored intents and the
   // image snapshots of that version. A client refuses a driver of any other version at open.
   readonly version: number;
@@ -207,6 +217,16 @@ export function intact(s: Installation): boolean {
     if (caller === null ? next !== 0n || !!pending : !validCaller(caller)) return false;
   }
   return true;
+}
+
+export function nextDeliveryUnit(queue: Installation['queue']): bigint {
+  let next = 0n;
+  for (const row of Object.values(queue)) if (row.delivery && row.delivery.unit >= next) next = row.delivery.unit + 1n;
+  return next;
+}
+
+export function installationRows(state: Installation, next = (_lastGroup: number) => nextDeliveryUnit(state.queue)): InstallationRows {
+  return {caller: state.caller, stream: name => state.streams[name], intent: key => state.queue[key], nextDeliveryUnit: next};
 }
 
 export function encodeState(value: Installation | StatePatch | StreamRecord | Stored): string {

@@ -1,6 +1,6 @@
 import {
-  CorruptState, fresh, intact, patchMemory, sameCaller,
-  type Installation, type InstallationScope, type Lease, type QueueEdits, type Storage, type StreamEdits,
+  CorruptState, fresh, installationRows, intact, patchMemory, readInstallationRows, sameCaller,
+  type Installation, type InstallationRows, type InstallationScope, type Lease, type QueueEdits, type Storage, type StreamEdits,
 } from './persistence.js';
 import type {Caller} from './protocol/frame.js';
 import {intentBytes} from './publication-driver.js';
@@ -13,6 +13,26 @@ export class RecoveryDriver {
 
   acquire(wait: boolean): Promise<Lease | null> {
     return this.storage.lock('install', wait);
+  }
+
+  currentRows(lanes: ReadonlyMap<number, Lane>, caller: Caller | null): InstallationRows | undefined | Promise<InstallationRows | undefined> {
+    const rows = this.storage[readInstallationRows]?.(this.scope);
+    if (rows instanceof Promise) return rows.then(rows => rows ? this.checkRows(rows, lanes, caller) : this.readRows(lanes, caller));
+    if (rows) return this.checkRows(rows, lanes, caller);
+    return this.readRows(lanes, caller);
+  }
+
+  private checkRows(rows: InstallationRows, lanes: ReadonlyMap<number, Lane>, caller: Caller | null): InstallationRows | undefined {
+    for (const {stream} of lanes.values()) {
+      const record = rows.stream(stream);
+      if (!record || !sameCaller(record.caller, caller)) return;
+    }
+    return rows;
+  }
+
+  private async readRows(lanes: ReadonlyMap<number, Lane>, caller: Caller | null): Promise<InstallationRows | undefined> {
+    const state = await this.current([...lanes.values()].map(lane => lane.stream), caller);
+    return state && installationRows(state);
   }
 
   async current(streams: Iterable<string>, caller: Caller | null): Promise<Installation | undefined> {
