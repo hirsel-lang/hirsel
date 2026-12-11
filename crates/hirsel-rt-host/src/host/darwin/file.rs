@@ -1,4 +1,6 @@
 //! File operations on Darwin: plain syscalls; there is no file ring.
+#[cfg(hirsel_fault_laws)]
+use super::super::disk_fault::{self, Operation};
 use std::{
     io,
     os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
@@ -52,6 +54,8 @@ fn write_offered(fd: RawFd, bytes: &[u8], offset: Option<i64>, room: bool) -> io
     {
         len = room.clamp(1, len);
     }
+    #[cfg(hirsel_fault_laws)]
+    let fault = disk_fault::file(fd, Operation::Write, offset, len, false);
     // SAFETY: fd and bytes remain live through the syscall.
     let result = unsafe {
         let data = bytes.as_ptr().cast();
@@ -60,6 +64,8 @@ fn write_offered(fd: RawFd, bytes: &[u8], offset: Option<i64>, room: bool) -> io
             None => libc::write(fd, data, len),
         }
     };
+    #[cfg(hirsel_fault_laws)]
+    disk_fault::raw(fault, result as i64);
     checked(result).map(|result| result as usize)
 }
 
@@ -201,6 +207,17 @@ pub fn sync(fd: RawFd, directory: bool, _ring: bool) -> io::Result<()> {
 
 /// Write the vector `iov` at `at`, returning the bytes written.
 pub(crate) fn zero_part(fd: RawFd, iov: &[libc::iovec], at: i64, _ring: bool) -> io::Result<usize> {
+    #[cfg(hirsel_fault_laws)]
+    let fault = disk_fault::file(
+        fd,
+        Operation::Writev,
+        Some(at),
+        iov.iter().map(|v| v.iov_len).sum(),
+        false,
+    );
     // SAFETY: fd and the initialized vector are live throughout pwritev.
-    checked(unsafe { libc::pwritev(fd, iov.as_ptr(), iov.len() as i32, at) }).map(|n| n as usize)
+    let result = unsafe { libc::pwritev(fd, iov.as_ptr(), iov.len() as i32, at) };
+    #[cfg(hirsel_fault_laws)]
+    disk_fault::raw(fault, result as i64);
+    checked(result).map(|n| n as usize)
 }

@@ -120,6 +120,24 @@ impl OsProcess {
             };
             let preparing = place.preparing();
             options.check(preparing, ops.directories_len)?;
+            #[cfg(hirsel_fault_laws)]
+            if let Some(fd) = options.fault_disk {
+                if OUTPUT_ONLY
+                    || preparing
+                    || options.installing()
+                    || options.describe_mode
+                    || options.wake
+                    || options.dev_store
+                    || !ops.exec_ops.is_null()
+                    || ops.directories_len != 1
+                    || !args
+                        .first()
+                        .is_some_and(|mode| matches!(mode.as_slice(), b"serve" | b"pressure"))
+                {
+                    return Err(io::Error::from_raw_os_error(libc::EINVAL).into());
+                }
+                crate::host::disk_fault::start(fd)?;
+            }
             let isolated_store = place.isolated_store().map(Path::to_owned);
             let dry_run = place.store_op();
             let installing = options.installing();

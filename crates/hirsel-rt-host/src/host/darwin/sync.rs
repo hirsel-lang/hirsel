@@ -4,6 +4,8 @@
 //! to flush it, and `F_BARRIERFSYNC` only orders writes. The Darwin libSystem
 //! allowlist leaves out `fsync` and `fdatasync`, so a path that reaches either
 //! does not link.
+#[cfg(hirsel_fault_laws)]
+use super::super::disk_fault::{self, Operation};
 use crate::provider::{MODE_DIRECT, MODE_DURABLE};
 use hirsel_rt_kernel::provider::{IoError, Outcome};
 use std::{
@@ -20,8 +22,13 @@ pub(crate) const DURABLE_WRITE: i32 = 0;
 /// system that refuses `F_FULLFSYNC` answers its errno to the program.
 #[inline(always)]
 fn full_sync(fd: RawFd) -> i32 {
+    #[cfg(hirsel_fault_laws)]
+    let fault = disk_fault::file(fd, Operation::FullSync, None, 0, false);
     // SAFETY: the caller holds the descriptor open across the call.
-    unsafe { libc::fcntl(fd, libc::F_FULLFSYNC) }
+    let result = unsafe { libc::fcntl(fd, libc::F_FULLFSYNC) };
+    #[cfg(hirsel_fault_laws)]
+    disk_fault::raw(fault, i64::from(result));
+    result
 }
 
 /// Make a file's contents, and the metadata needed to read them back,

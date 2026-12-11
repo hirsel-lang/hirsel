@@ -390,7 +390,7 @@ def hirsel_test(name, crate, crate_root, srcs, features, deps, manifest_dir, pac
     _rust(
         native.rust_binary,
         name = harness,
-        incoming_transition = "root//tools/buck2:fault_law_test_transition" if package_name in ["hirsel-cli", "hirsel-cli-launcher", "hirsel-cli-package"] and name.endswith("-unittest") else "root//tools/buck2:test_tool_transition",
+        incoming_transition = "root//tools/buck2:fault_law_test_transition" if package_name in ["hirsel-cli", "hirsel-cli-launcher", "hirsel-cli-package", "hirsel-test-platform"] and name.endswith("-unittest") else "root//tools/buck2:test_tool_transition",
         crate = crate,
         crate_root = crate_root,
         srcs = srcs,

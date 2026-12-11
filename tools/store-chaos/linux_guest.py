@@ -1,6 +1,7 @@
 """JSON-lines worker, run as root inside the disposable Linux guest or private mount namespace."""
 import base64
 from contextlib import ExitStack
+from dataclasses import asdict
 import errno
 import gzip
 import json
@@ -14,6 +15,7 @@ import subprocess
 import sys
 import time
 
+import fault_disk as disk
 from linux_devices import Volume, run
 
 HERE = Path(__file__).resolve().parent
@@ -28,6 +30,7 @@ class Guest:
     def __init__(self):
         self.stack = ExitStack()
         self.writer = None
+        self.controller = None
 
     def setup(self, fs, fault):
         self.fault = fault
@@ -52,11 +55,20 @@ class Guest:
         settings.write_text(f'host_v1.Network(udp: Some(UdpSettings(backend: Some({backend}))))')
         env = dict(os.environ, HIRSEL_NETWORK_SETTINGS=str(settings))
         cmd = [str(FIXTURE), 'serve']
-        if fault.startswith('space-'):
-            run('cc', '-shared', '-O2', '-fPIC', HERE / 'fill.c', '-ldl', '-o', self.vol.root / 'fill.so')
-            site = 'journal-pwrite' if fault == 'space-journal' and fs == 'xfs' else fault[6:]
-            env.update(LD_PRELOAD=str(self.vol.root / 'fill.so'), CHAOS_FILL_SITE=site,
-                       CHAOS_FILL_PATH=str(self.vol.mount / 'fill'), CHAOS_ARM=str(self.vol.root / 'armed'))
+        rules = {'space-journal': disk.JOURNAL_POSITIONED if fs == 'xfs' else disk.JOURNAL_WRITE,
+                 'space-pack': disk.PACK_WRITE, 'space-manifest': disk.MANIFEST_WRITE,
+                 'space-rename': disk.RENAME_SLOT, 'ring': disk.RING_JOURNAL}
+        self.controller = None
+        pass_fds = ()
+        if fault in rules:
+            def fill(event):
+                return disk.fill_volume(self.vol.mount, self.vol.store, event,
+                                        leave=4096 if fault == 'ring' else 0)
+
+            self.controller = self.stack.enter_context(disk.Controller(
+                FIXTURE, self.vol.store, rules[fault], ordinal=1, deferred=True, fill=fill))
+            cmd.insert(1, self.controller.argument())
+            pass_fds = (self.controller.peer.fileno(),)
         if fault != 'ring':
             cmd = ['strace', '-D', '-f', '-yy', '-s', '128', '-o', self.trace, '-e',
                    'trace=openat,openat2,close,pwrite64,pwritev,pwritev2,write,fsync,fdatasync,renameat,renameat2',
@@ -65,10 +77,14 @@ class Guest:
             from ring import Ring
             self.ring = Ring(self.vol.root, self.stack)
         self.writer = subprocess.Popen(cmd, cwd=self.vol.store, stdin=subprocess.PIPE,
-                                       stdout=subprocess.PIPE, stderr=sys.stderr, env=env)
+                                       stdout=subprocess.PIPE, stderr=sys.stderr, env=env, pass_fds=pass_fds)
         self.stack.callback(self.stop)
+        if self.controller:
+            self.controller.start()
         if self.writer.stdout.readline() != b'READY\n':
             raise RuntimeError('fixture failed to open')
+        if fault == 'ring':
+            self.ring.start(self.writer.pid)
         return dict(base=int(init.split()[1]), kernel=platform.release())
 
     def stop(self):
@@ -105,7 +121,8 @@ class Guest:
         return '' if ambiguous else ''.join(rows)
 
     def arm(self):
-        (self.vol.root / 'armed').touch()
+        if self.controller:
+            self.controller.arm()
         if self.fault == 'log-writes':
             self.vol.mark('ack-floor')
         if self.fault == 'flakey-drop':
@@ -117,27 +134,12 @@ class Guest:
         if self.fault == 'damage-D6':
             # Let op 2's 10 ms END cadence flush so op 3 starts a fresh END window.
             time.sleep(0.05)
-        if self.fault == 'ring':
-            self.ring.start(self.writer.pid)
-            # Fill to 4 KiB granularity and leave one block free so the next
-            # extending io_uring write either short-writes or hits -ENOSPC.
-            file = self.vol.mount / 'fill'
-            with file.open('wb', buffering=0) as f:
-                for chunk in (65536, 16384, 4096):
-                    while True:
-                        try:
-                            f.write(bytes(chunk))
-                        except OSError as exc:
-                            if exc.errno != errno.ENOSPC:
-                                raise
-                            break
-                os.fsync(f.fileno())
-                os.ftruncate(f.fileno(), max(0, f.tell() - 4096))
-                os.fsync(f.fileno())
         return {}
 
     def cold(self):
         self.stop()
+        if self.controller:
+            self.controller.finish()
         if self.fault == 'log-writes':
             return dict(cases=self.vol.finish_log())
         if self.fault.startswith('flakey'):
@@ -157,16 +159,36 @@ class Guest:
 
     def witness(self):
         if self.fault == 'ring':
-            return self.ring.witness()
-        patterns = {'space-journal': r'(?:pwritev2?|pwrite64)\(.*?/j-\d+>',
-                    'space-pack': r'(?:pwrite64|write|fsync|fdatasync)\(.*?/p-\d+[^>]*>',
-                    'space-manifest': r'(?:pwrite64|write|fsync|fdatasync)\(.*?/MANIFEST\.tmp>',
-                    'space-rename': r'renameat2?\(.*"MANIFEST\.tmp".*"MANIFEST\.[ab]"',
-                    'flakey-eio': r'(?:fsync|fdatasync|pwrite64|pwritev2?|write)\('}
-        pattern = patterns[self.fault]
-        err = 'EIO' if self.fault == 'flakey-eio' else 'ENOSPC'
-        return [s for s in self.trace.read_text().splitlines()
-                if re.search(pattern, s) and re.search(r'= -1 ' + err + r'\b', s)]
+            native = self.ring.witness()
+        else:
+            patterns = {'space-journal': r'(?:pwritev2?|pwrite64)\(.*?/j-\d+>',
+                        'space-pack': r'(?:pwrite64|pwritev2?|write|fsync|fdatasync)\(.*?/p-\d+[^>]*>',
+                        'space-manifest': r'(?:pwrite64|pwritev2?|write|fsync|fdatasync)\(.*?/MANIFEST\.tmp>',
+                        'space-rename': r'renameat2?\(.*"MANIFEST\.tmp".*"MANIFEST\.[ab]"',
+                        'flakey-eio': r'(?:fsync|fdatasync|pwrite64|pwritev2?|write)\('}
+            pattern = patterns[self.fault]
+            err = 'EIO' if self.fault == 'flakey-eio' else 'ENOSPC'
+            native = [s for s in self.trace.read_text().splitlines()
+                      if re.search(pattern, s) and re.search(r'= -1 ' + err + r'\b', s)]
+        if not self.controller or not native:
+            return native
+        hold = self.controller.selected
+        # The independent trace must witness space exhaustion after the held
+        # call. The journal may exhaust a later segment after its rollover.
+        after = [e for e in self.controller.events if e.phase == disk.AFTER and
+                 e.sequence > hold.sequence and e.role == hold.role and
+                 (e.name == hold.name or hold.role == disk.JOURNAL)]
+        exhausted = [e for e in after if e.errno == errno.ENOSPC]
+        if self.fault == 'ring':
+            native = [entry for entry in native if any(e.name == entry['file'] for e in exhausted)]
+        else:
+            native = [line for line in native if any(
+                (f'/{e.name}>' in line or f'"{e.name}"' in line) for e in exhausted)]
+        if not native:
+            return []
+        return [dict(kernel=native, fill=self.controller.filler, hold=asdict(hold),
+                     completed=[asdict(e) for e in after if e.errno == errno.ENOSPC or
+                                e.short_write() or e.key() == hold.key()])]
 
     def dust(self, kind):
         self.stop()

@@ -188,6 +188,8 @@ pub(super) struct LaunchOptions<'a> {
     pub(super) dev_store: bool,
     pub(super) dev_install: bool,
     #[cfg(hirsel_fault_laws)]
+    pub(super) fault_disk: Option<i32>,
+    #[cfg(hirsel_fault_laws)]
     pub(super) fault_install: Option<u64>,
     pub(super) install_predecessor: Option<[u8; 32]>,
     pub(super) idle_ms: Option<u64>,
@@ -298,6 +300,8 @@ pub(super) unsafe fn parse<'a, const OUTPUT_ONLY: bool>(
     let mut dev_install = false;
     #[cfg(hirsel_fault_laws)]
     let mut fault_install = None;
+    #[cfg(hirsel_fault_laws)]
+    let mut fault_disk = None;
     let mut install_predecessor = None;
     let mut idle_ms = None;
     let mut store_id = None;
@@ -326,6 +330,20 @@ pub(super) unsafe fn parse<'a, const OUTPUT_ONLY: bool>(
     let mut compiler_assignments = Vec::new();
     let mut exec_approvals = Vec::new();
     for argument in argv {
+        #[cfg(hirsel_fault_laws)]
+        if let Some(fd) = argument.strip_prefix(hirsel_test_platform::fault::disk::FLAG.as_bytes())
+        {
+            let fd = std::str::from_utf8(fd)
+                .ok()
+                .and_then(|fd| fd.parse::<i32>().ok())
+                .filter(|fd| *fd >= hirsel_test_platform::fault::disk::MIN_FD)
+                .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
+            if prefix != 0 || fault_disk.replace(fd).is_some() {
+                return Err(io::Error::from_raw_os_error(libc::EINVAL).into());
+            }
+            prefix += 1;
+            continue;
+        }
         #[cfg(hirsel_fault_laws)]
         if let Some(attempt) =
             argument.strip_prefix(hirsel_test_platform::fault::INSTALL_FLAG.as_bytes())
@@ -605,6 +623,8 @@ pub(super) unsafe fn parse<'a, const OUTPUT_ONLY: bool>(
         dev_install,
         #[cfg(hirsel_fault_laws)]
         fault_install,
+        #[cfg(hirsel_fault_laws)]
+        fault_disk,
         install_predecessor,
         idle_ms,
         store_id,

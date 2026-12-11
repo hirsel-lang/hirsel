@@ -1,6 +1,8 @@
 //! Confined opens on Linux: `openat2` with `RESOLVE_BENEATH` resolves every
 //! component beneath the granted directory, symlinks included. There is no
 //! weaker fallback; a host without openat2 refuses with ENOSYS.
+#[cfg(hirsel_fault_laws)]
+use super::super::disk_fault;
 use std::{
     ffi::CStr,
     io,
@@ -127,7 +129,10 @@ pub(crate) fn rename_at(
     exclusive: bool,
 ) -> io::Result<()> {
     let flags = if exclusive { libc::RENAME_NOREPLACE } else { 0 };
-    if hirsel_rt_kernel::units::uses_file_ring() {
+    let ring = hirsel_rt_kernel::units::uses_file_ring();
+    #[cfg(hirsel_fault_laws)]
+    let fault = disk_fault::rename(from, from_name, to, to_name, ring);
+    if ring {
         let entry = io_uring::opcode::RenameAt::new(
             io_uring::types::Fd(from),
             from_name.as_ptr(),
@@ -137,7 +142,10 @@ pub(crate) fn rename_at(
         .flags(flags)
         .build();
         // SAFETY: the caller holds both parents, and both names live through the CQE.
-        return unsafe { hirsel_rt_kernel::units::file_request(entry) }.map(drop);
+        let result = unsafe { hirsel_rt_kernel::units::file_request(entry) };
+        #[cfg(hirsel_fault_laws)]
+        disk_fault::cqe(fault, &result);
+        return result.map(drop);
     }
     // SAFETY: pinned parents and NUL-terminated leaves.
     let rc = unsafe {
@@ -150,6 +158,8 @@ pub(crate) fn rename_at(
             flags,
         )
     };
+    #[cfg(hirsel_fault_laws)]
+    disk_fault::raw(fault, rc as i64);
     checked(rc as libc::c_int).map(drop)
 }
 

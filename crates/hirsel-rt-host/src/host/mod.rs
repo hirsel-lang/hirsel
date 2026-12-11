@@ -153,3 +153,6 @@ pub fn mapping_perms(addr: usize) -> Option<String> {
         None
     }
 }
+
+#[cfg(all(hirsel_fault_laws, any(target_os = "linux", target_os = "macos")))]
+pub(crate) mod disk_fault;

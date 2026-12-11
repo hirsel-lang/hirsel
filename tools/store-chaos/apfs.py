@@ -2,6 +2,7 @@
 
 import argparse
 from contextlib import contextmanager
+from dataclasses import asdict
 import errno
 import hashlib
 import json
@@ -15,6 +16,7 @@ import sys
 import tempfile
 import time
 
+import fault_disk as disk
 from history import History, require
 
 SLOTS = ('MANIFEST.a', 'MANIFEST.b')
@@ -193,13 +195,56 @@ def scratch_image(root, case):
             release_image(image)
 
 
-def fixture(image, witness, store, mode, data=b'', **settings):
-    env = os.environ | {'DYLD_INSERT_LIBRARIES': str(witness), 'CHAOS_STORE': str(store),
-                        'CHAOS_CUT': '', 'CHAOS_FILL': ''} | settings
-    proc = subprocess.run([image, mode], input=data, cwd=store, capture_output=True, env=env)
-    err = proc.stderr.decode(errors='replace')
-    events = [line.removeprefix('APFS ') for line in err.splitlines() if line.startswith('APFS ')]
-    return proc.returncode, proc.stdout.decode(), events, err
+def fixture(image, store, mode, data=b'', *, cut=None, pressure=False):
+    if mode in ('init', 'dump'):
+        proc = subprocess.run([image, mode], input=data, cwd=store, capture_output=True)
+        return proc.returncode, proc.stdout.decode(), [], proc.stderr.decode(errors='replace'), []
+    rule, ordinal = disk.OBSERVE, 0
+    if cut:
+        number, phase = cut.split('-')
+        rule, ordinal = (disk.CUT_BEFORE if phase == 'before' else disk.CUT_AFTER), int(number)
+    elif pressure:
+        rule, ordinal = disk.MANIFEST_WRITE, 1
+    with disk.Controller(image, store, rule, ordinal, fill=lambda event:
+                         disk.fill_volume(store.parent, store, event, apfs=True)) as controller:
+        with subprocess.Popen([image, controller.argument(), mode], cwd=store, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              pass_fds=(controller.peer.fileno(),)) as proc:
+            controller.start()
+            try:
+                out, err = proc.communicate(data, timeout=300)
+            except subprocess.TimeoutExpired:
+                if proc.poll() is None:
+                    name = command('ps', '-o', 'comm=', '-p', str(proc.pid)).decode().strip()
+                    require(Path(name).name == image.name, f'unexpected fixture PID {proc.pid}: {name}')
+                    proc.kill()
+                proc.communicate()
+                raise
+        controller.finish()
+        events = []
+        synced_manifest = None
+        for event in controller.events:
+            if event.operation == disk.RENAME and event.phase == disk.BEFORE:
+                require(synced_manifest == event.inode, f'manifest rename lacks its F_FULLFSYNC: {event}')
+                synced_manifest = None
+            if event.action == disk.HOLD:
+                fill = controller.filler
+                events.append(f"FILL {fill['bytes']} {fill['errno']} {fill['rounds']} {fill['available']}")
+            if event.phase == disk.AFTER:
+                if event.operation == disk.FULL_SYNC:
+                    kind = 'directory' if event.role == disk.ROOT else 'file'
+                    events.append(f'FULLFSYNC {event.name} {kind} {event.result} {event.errno}')
+                    if event.role == disk.MANIFEST and event.result == 0:
+                        synced_manifest = event.inode
+                elif event.operation == disk.RENAME:
+                    events.append(f'RENAME {event.ordinal} {event.name} {event.result} {event.errno}')
+                elif event.operation in (disk.WRITE, disk.WRITEV) and event.role == disk.MANIFEST:
+                    events.append(f'WRITE {event.name} {event.result} {event.errno}')
+            if event.action == disk.EXIT:
+                phase = 'before' if event.phase == disk.BEFORE else 'after'
+                events.append(f'CUT {event.ordinal} {phase} {event.name}')
+        return (proc.returncode, out.decode(), events, err.decode(errors='replace'),
+                [asdict(event) for event in controller.events])
 
 
 class PressureNotEstablished(Exception):
@@ -214,7 +259,7 @@ def pressure_admitted(events):
 
 
 def expect_exit(reply, status):
-    rc, out, _, err = reply
+    rc, out, _, err, _ = reply
     require(rc == status, f'fixture exit {rc}, expected {status}\n{out}\n{err}')
 
 
@@ -287,17 +332,18 @@ def record_ack(history, op, reply):
     return journal
 
 
-def recovery_case(executable, witness, root, case, op):
+def recovery_case(executable, root, case, op):
     with scratch_image(root, case) as (volume, remount):
         store = volume / 'store'
         store.mkdir()
-        reply = fixture(executable, witness, store, 'init')
+        reply = fixture(executable, store, 'init')
         expect_exit(reply, 0)
         base = reply[1].split()
         require(len(base) == 2 and base[0] == 'BASE', f'incorrect initial response: {reply[1]}')
         history = History(root / 'history.ndjson', int(base[1]))
         journal_syncs = []
         traces = []
+        disk_receipts = []
         last = manifests(store)
         initial = last
         for offset in range(2 if case == 'mirrored' else 1):
@@ -305,21 +351,22 @@ def recovery_case(executable, witness, root, case, op):
             # that then checkpoints, encounters ENOSPC, or exits at the cut.
             first = op + offset * 14
             history.invoke(first)
-            reply = fixture(executable, witness, store, 'serve', bytes([first]))
+            reply = fixture(executable, store, 'serve', bytes([first]))
             expect_exit(reply, 0)
             journal_syncs.append(record_ack(history, first, reply))
+            disk_receipts.append(reply[4])
             second = first + 3
             history.invoke(second)
             cut = case if case in CUTS else None
             pressure = case == 'enospc'
             filler = volume / 'fill'
-            reply = fixture(executable, witness, store, 'pressure' if pressure else 'serve',
-                            bytes([second, 0]), CHAOS_CUT=cut or '',
-                            CHAOS_FILL=str(filler) if pressure else '')
+            reply = fixture(executable, store, 'pressure' if pressure else 'serve',
+                            bytes([second, 0]), cut=cut, pressure=pressure)
             if pressure and pressure_admitted(reply[2]):
                 raise PressureNotEstablished(reply[2])
             expect_exit(reply, 4 if pressure else 86 if cut else 0)
             journal_syncs.append(record_ack(history, second, reply))
+            disk_receipts.append(reply[4])
             status = [line for line in reply[1].splitlines() if not line.startswith(('FRAME ', 'ACK '))]
 
             if pressure:
@@ -350,53 +397,48 @@ def recovery_case(executable, witness, root, case, op):
             require(cold == current, f'manifest state changed across remount: {current} -> {cold}')
             check_cut(last, cold, cut)
 
-        dump = fixture(executable, witness, store, 'dump')
+        dump = fixture(executable, store, 'dump')
         expect_exit(dump, 0)
         oracle = history.verify(dump[1])
         expected = 4 if case == 'mirrored' else 2
         require(oracle['acked'] == oracle['recovered'] == expected, f'incomplete recovery: {oracle}')
         return dict(case=case, initial=initial, cold=cold, native=traces,
-                    journal_syncs=journal_syncs, **oracle)
+                    journal_syncs=journal_syncs, disk_receipts=disk_receipts, **oracle)
 
 
 def run(executable, output, mode, shard):
     minutes = MINUTES[mode][shard]
     output.mkdir()
-    with tempfile.TemporaryDirectory(prefix='hirsel-apfs-') as scratch:
-        scratch = Path(scratch).resolve()
-        witness = scratch / 'apfs_witness.dylib'
-        command('xcrun', 'clang', '-arch', 'arm64', '-Wall', '-Wextra', '-Werror', '-dynamiclib',
-                Path(__file__).with_name('apfs_witness.c'), '-o', witness)
-        command('codesign', '--force', '--sign', '-', executable)
-        command('codesign', '--verify', '--strict', executable)
-        started = time.monotonic()
-        cycles = 0
-        with (output / 'cases.ndjson').open('x') as receipts:
-            while True:
-                for case in CASES:
-                    for image in range(1, PRESSURE_IMAGES + 1):
-                        # Preserve a failed cell so recursive cleanup cannot cross a live mount.
-                        root = Path(tempfile.mkdtemp(prefix='hirsel-apfs-case-')).resolve()
-                        try:
-                            row = recovery_case(executable, witness, root, case,
-                                                1 + (shard * 73 + cycles * 11) % 234)
-                        except PressureNotEstablished as missed:
-                            print(f'APFS cycle {cycles} {case}: pressure not established in image '
-                                  f'{image}: {missed}', flush=True)
-                            row = None
-                        shutil.rmtree(root)
-                        if row is not None:
-                            break
-                    require(row is not None, f'APFS pressure not established in {PRESSURE_IMAGES} images')
-                    print(json.dumps(dict(cycle=cycles, images=image, **row)), file=receipts, flush=True)
-                cycles += 1
-                elapsed = time.monotonic() - started
-                print(f'APFS cycle {cycles}: {len(CASES)} cases passed, {elapsed:.1f} seconds elapsed',
-                      flush=True)
-                if elapsed >= minutes * 60:
-                    break
-        (output / 'completed.json').write_text(json.dumps(dict(mode=mode, shard=shard, cycles=cycles,
-                                                                elapsed=elapsed)) + '\n')
+    command('codesign', '--force', '--sign', '-', executable)
+    command('codesign', '--verify', '--strict', executable)
+    started = time.monotonic()
+    cycles = 0
+    with (output / 'cases.ndjson').open('x') as receipts:
+        while True:
+            for case in CASES:
+                for image in range(1, PRESSURE_IMAGES + 1):
+                    # Preserve a failed cell so recursive cleanup cannot cross a live mount.
+                    root = Path(tempfile.mkdtemp(prefix='hirsel-apfs-case-')).resolve()
+                    try:
+                        row = recovery_case(executable, root, case,
+                                            1 + (shard * 73 + cycles * 11) % 234)
+                    except PressureNotEstablished as missed:
+                        print(f'APFS cycle {cycles} {case}: pressure not established in image '
+                              f'{image}: {missed}', flush=True)
+                        row = None
+                    shutil.rmtree(root)
+                    if row is not None:
+                        break
+                require(row is not None, f'APFS pressure not established in {PRESSURE_IMAGES} images')
+                print(json.dumps(dict(cycle=cycles, images=image, **row)), file=receipts, flush=True)
+            cycles += 1
+            elapsed = time.monotonic() - started
+            print(f'APFS cycle {cycles}: {len(CASES)} cases passed, {elapsed:.1f} seconds elapsed',
+                  flush=True)
+            if elapsed >= minutes * 60:
+                break
+    (output / 'completed.json').write_text(json.dumps(dict(mode=mode, shard=shard, cycles=cycles,
+                                                            elapsed=elapsed)) + '\n')
 
 
 def aggregate(root, mode, attempt):

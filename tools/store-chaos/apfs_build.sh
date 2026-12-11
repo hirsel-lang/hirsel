@@ -4,7 +4,7 @@ set -euo pipefail
 
 output=$1
 driver=//:hirsel-cli-bin-hirsel
-runtime='//:hirsel-core-rt-archives[aarch64-apple-darwin]'
+runtime='//:core-disk-fault-runtime-archives[aarch64-apple-darwin]'
 kit=//tools/buck2/native-toolchain:kit
 outputs=$(.buck2/bin/buck2 build -j4 --show-json-output "$driver" "$runtime" "$kit")
 path_for() { jq -er --arg target "root$1" '.[$target]' <<< "$outputs"; }

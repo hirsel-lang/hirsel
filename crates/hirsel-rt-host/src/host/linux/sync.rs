@@ -1,6 +1,8 @@
 //! Durable writes on Linux: `fdatasync` for files, `fsync` for directories,
 //! `O_DSYNC` for writes durable on return and `O_DIRECT` for direct segments
 //! (STORE-SPEC §3.3b).
+#[cfg(hirsel_fault_laws)]
+use super::super::disk_fault::{self, Operation};
 use super::stat::statx_fd;
 use crate::{os::metadata::file_stat, provider::DIRECT_ALIGNMENT};
 use hirsel_rt_kernel::provider::Outcome;
@@ -17,16 +19,26 @@ pub(crate) const DURABLE_WRITE: i32 = libc::O_DSYNC;
 /// thread for the caller to read before anything else runs.
 #[inline(always)]
 pub(crate) fn sync_data(fd: RawFd) -> i32 {
+    #[cfg(hirsel_fault_laws)]
+    let fault = disk_fault::file(fd, Operation::DataSync, None, 0, false);
     // SAFETY: the caller holds the descriptor open across the call.
-    unsafe { libc::fdatasync(fd) }
+    let result = unsafe { libc::fdatasync(fd) };
+    #[cfg(hirsel_fault_laws)]
+    disk_fault::raw(fault, i64::from(result));
+    result
 }
 
 /// Make a directory's entry updates durable, with the same contract as
 /// [`sync_data`].
 #[inline(always)]
 pub(crate) fn sync_directory(fd: RawFd) -> i32 {
+    #[cfg(hirsel_fault_laws)]
+    let fault = disk_fault::file(fd, Operation::DirSync, None, 0, false);
     // SAFETY: the caller holds the descriptor open across the call.
-    unsafe { libc::fsync(fd) }
+    let result = unsafe { libc::fsync(fd) };
+    #[cfg(hirsel_fault_laws)]
+    disk_fault::raw(fault, i64::from(result));
+    result
 }
 
 /// Finish a write on a handle opened in `mode`. `O_DSYNC` already made each

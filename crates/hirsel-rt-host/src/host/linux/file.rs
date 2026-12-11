@@ -1,5 +1,7 @@
 //! File I/O on Linux. A tied issuer waits on its own file ring. Pool units
 //! park while their worker continues to issue and reap other requests.
+#[cfg(hirsel_fault_laws)]
+use super::super::disk_fault::{self, Operation};
 use hirsel_rt_reactor::{FileRequest, file_ring::FileRing};
 use std::cell::Cell;
 #[cfg(feature = "unit-check")]
@@ -113,9 +115,11 @@ pub fn write_part(
     _room: bool,
 ) -> io::Result<usize> {
     if ring {
-        return with_ring(|issuer| {
-            let len = bytes.len().min(i32::MAX as usize & !(align as usize - 1));
-            let bytes = &bytes[..len];
+        let len = bytes.len().min(i32::MAX as usize & !(align as usize - 1));
+        let bytes = &bytes[..len];
+        #[cfg(hirsel_fault_laws)]
+        let fault = disk_fault::file(fd, Operation::Write, offset, len, true);
+        let result = with_ring(|issuer| {
             if align == crate::provider::DIRECT_ALIGNMENT
                 && let Some(pair) = hirsel_rt_kernel::host::file_buffers::registration(bytes)
             {
@@ -134,8 +138,11 @@ pub fn write_part(
             }
             #[cfg(feature = "unit-check")]
             RING_WRITES.set(RING_WRITES.get() + 1);
-            Ok(count as usize)
+            Ok(count)
         });
+        #[cfg(hirsel_fault_laws)]
+        disk_fault::cqe(fault, &result);
+        return result.map(|count| count as usize);
     }
     write_syscall(fd, bytes, offset)
 }
@@ -149,6 +156,8 @@ pub(crate) fn takes_room(_: RawFd) -> bool {
 pub(crate) fn write_syscall(fd: RawFd, bytes: &[u8], offset: Option<i64>) -> io::Result<usize> {
     #[cfg(feature = "unit-check")]
     SYSCALL_WRITES.fetch_add(1, Ordering::Relaxed);
+    #[cfg(hirsel_fault_laws)]
+    let fault = disk_fault::file(fd, Operation::Write, offset, bytes.len(), false);
     // SAFETY: fd and bytes remain live through the syscall.
     let result = unsafe {
         let data = bytes.as_ptr().cast();
@@ -157,6 +166,8 @@ pub(crate) fn write_syscall(fd: RawFd, bytes: &[u8], offset: Option<i64>) -> io:
             None => libc::write(fd, data, bytes.len()),
         }
     };
+    #[cfg(hirsel_fault_laws)]
+    disk_fault::raw(fault, result as i64);
     checked(result).map(|result| result as usize)
 }
 
@@ -225,10 +236,24 @@ pub fn sync(fd: RawFd, directory: bool, ring: bool) -> io::Result<()> {
         let entry = io_uring::opcode::Fsync::new(io_uring::types::Fd(fd))
             .flags(flags)
             .build();
+        #[cfg(hirsel_fault_laws)]
+        let fault = disk_fault::file(
+            fd,
+            if directory {
+                Operation::DirSync
+            } else {
+                Operation::DataSync
+            },
+            None,
+            0,
+            true,
+        );
         // SAFETY: the issuing unit stays parked, with fd held by the
         // provider, until the call's CQE.
-        unsafe { hirsel_rt_kernel::units::file_request(entry) }?;
-        return Ok(());
+        let result = unsafe { hirsel_rt_kernel::units::file_request(entry) };
+        #[cfg(hirsel_fault_laws)]
+        disk_fault::cqe(fault, &result);
+        return result.map(drop);
     }
     let rc = if directory {
         super::sync::sync_directory(fd)
@@ -245,10 +270,32 @@ pub(crate) fn zero_part(fd: RawFd, iov: &[libc::iovec], at: i64, ring: bool) -> 
             io_uring::opcode::Writev::new(io_uring::types::Fd(fd), iov.as_ptr(), iov.len() as u32)
                 .offset(at as u64)
                 .build();
+        #[cfg(hirsel_fault_laws)]
+        let fault = disk_fault::file(
+            fd,
+            Operation::Writev,
+            Some(at),
+            iov.iter().map(|v| v.iov_len).sum(),
+            true,
+        );
         // SAFETY: the provider holds fd and the caller pins the iovecs and
         // what they name until the call's CQE.
-        return with_ring(|issuer| unsafe { request(issuer, entry) }).map(|n| n as usize);
+        let result = with_ring(|issuer| unsafe { request(issuer, entry) });
+        #[cfg(hirsel_fault_laws)]
+        disk_fault::cqe(fault, &result);
+        return result.map(|n| n as usize);
     }
+    #[cfg(hirsel_fault_laws)]
+    let fault = disk_fault::file(
+        fd,
+        Operation::Writev,
+        Some(at),
+        iov.iter().map(|v| v.iov_len).sum(),
+        false,
+    );
     // SAFETY: fd and the initialized vector are live throughout pwritev.
-    checked(unsafe { libc::pwritev(fd, iov.as_ptr(), iov.len() as i32, at) }).map(|n| n as usize)
+    let result = unsafe { libc::pwritev(fd, iov.as_ptr(), iov.len() as i32, at) };
+    #[cfg(hirsel_fault_laws)]
+    disk_fault::raw(fault, result as i64);
+    checked(result).map(|n| n as usize)
 }

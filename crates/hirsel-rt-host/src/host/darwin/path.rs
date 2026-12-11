@@ -3,6 +3,8 @@
 //! symlink on the way. The kernel refuses an escape with `ENOTCAPABLE`, which
 //! the seam reports as `EXDEV`, the error Linux's `RESOLVE_BENEATH` gives, so
 //! an escape is `Denied` on both hosts.
+#[cfg(hirsel_fault_laws)]
+use super::super::disk_fault;
 use std::{
     ffi::CStr,
     io,
@@ -122,9 +124,11 @@ pub(crate) fn rename_at(
     to_name: &CStr,
     exclusive: bool,
 ) -> io::Result<()> {
-    if exclusive {
+    #[cfg(hirsel_fault_laws)]
+    let fault = disk_fault::rename(from, from_name, to, to_name, false);
+    let result = if exclusive {
         // SAFETY: pinned parents and NUL-terminated leaves.
-        return checked(unsafe {
+        unsafe {
             libc::renameatx_np(
                 from,
                 from_name.as_ptr(),
@@ -132,10 +136,14 @@ pub(crate) fn rename_at(
                 to_name.as_ptr(),
                 libc::RENAME_EXCL,
             )
-        });
-    }
-    // SAFETY: pinned parents and NUL-terminated leaves.
-    checked(unsafe { libc::renameat(from, from_name.as_ptr(), to, to_name.as_ptr()) })
+        }
+    } else {
+        // SAFETY: pinned parents and NUL-terminated leaves.
+        unsafe { libc::renameat(from, from_name.as_ptr(), to, to_name.as_ptr()) }
+    };
+    #[cfg(hirsel_fault_laws)]
+    disk_fault::raw(fault, i64::from(result));
+    checked(result)
 }
 
 /// `mkdirat` of one component in its parent.

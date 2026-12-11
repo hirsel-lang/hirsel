@@ -7,6 +7,7 @@ use std::os::unix::process::CommandExt;
 use std::process::Command;
 use std::time::Duration;
 
+pub mod disk;
 mod durability;
 pub use durability::{Barrier, Identity};
 
