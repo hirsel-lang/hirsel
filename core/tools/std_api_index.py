@@ -41,7 +41,7 @@ DOMAINS = {
         "verify_hash verify_rsa x509_build x509_key"
     ),
     "Tasks, processes, and Places": (
-        "channel clock code exec flow foreign guest latest launch_grant log places process "
+        "channel clock code exec flow foreign guest latest launch_grant log places posted process "
         "rand runtime schedule task telemetry trace"
     ),
     "Simulation and testing": "bench check model prop provide refuse sim",

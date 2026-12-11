@@ -30,10 +30,10 @@ scoped values, builders and task handles. The check reads declarations and captu
 plain types, except those that hold a raw foreign handle; a tuple or array whose element
 types are `cross`; `String`;
 `List[T]` when `T` is plain and `cross`; `Client[T]` ([CONC-17](#conc-17-connections));
-`Shared[T]` ([CONC-15](#conc-15-units));
+`Shared[T]`, `Publisher[T]` and `Reader[T]` ([CONC-15](#conc-15-units));
 `Socket` and `Listener`; the capability types; `Args`, `Child`, `Unique`, `Site` and
 `StaticFn`; and plain `fn`s. An own or resource record is `cross` when it declares the bound
-and each field type is `cross`, and so is a nominal variant type when it declares the bound
+and each field type is `cross` (including `posted.Posted[T]`), and so is a nominal variant type when it declares the bound
 and each field type of each case is `cross`. Nothing else is: not owning closures, `Arc`, `Box`, `Map`, `Causes`, `Sender`, `Receiver`,
 `Latest`, `Inbox`, `HostFile`, `ReadHalf` or `WriteHalf`.
 
@@ -339,7 +339,7 @@ count tests. The last release refunds the creating limit under
 ### CONC-12: No shared mutable state
 
 v1 has no mutable value reachable from two tasks, except a `Latest` root (CONC-13), which
-holds an `Arc`: no mutable statics, no cell reachable from two tasks (a `Cell`,
+holds an `Arc`, and across units a `Posted` register root (CONC-15), which holds a `Shared`: no mutable statics, no cell reachable from two tasks (a `Cell`,
 [MEM-29](memory.md#mem-29-append-only-logs-and-task-local-cells), is never `send`), no mutexes, no atomics, and no write through
 the view an `Arc` gives ([OWN-12](ownership.md#own-12-assignment)). `arc.with_unique`
 writes an `Arc` payload only while its count is 1, when no other task reaches it
@@ -391,7 +391,8 @@ the root, or what `new` did. No operation hands out a view of the root, so a `pu
 never changes what a reader holds: a version lives while any share of it does, and its
 last release, in whichever task, frees it and refunds it to the limit that created it
 (CONC-11). Cleaning the last handle releases the root's share and refunds the root; a
-task's cleanup cleans the handles it owns, as it cleans every resource.
+task's cleanup cleans the handles it owns, as it cleans every resource. Across units, the
+sibling over `Shared[T]` is the `posted` register ([CONC-15](#conc-15-units)).
 
 ```hirsel
 type Config: shareable + send { routes: List[String] }
@@ -500,14 +501,16 @@ fn run() -> Result[u64, Wire] waits {
 
 ### CONC-15: Units
 
-A **unit** is a set of tasks that shares no mutable memory with any other unit. The run's
+A **unit** is a set of tasks that shares no mutable memory with any other unit, except through
+a `posted` register (`Publisher[T]` / `Reader[T]`), whose sole mutable root holds one
+`Shared[T]` holder and exposes no view of its storage. The run's
 entry task is the root of the first unit, and `task.spawn` and `task.try_spawn` add the child
 to the spawner's unit, so a program that never calls `task.spawn_unit` is one unit. A value
 reaches another unit only as the `x` of a `spawn_unit`, as a helper's result at its join, or
 as an item of a connection ([CONC-17](#conc-17-connections)), and each of these has a
 `cross` type ([CONC-2](#conc-2-the-send-bound)). A plain value is copied. A `List` or
 `String` crosses as a copy of its content: its old storage is refunded where it was charged,
-and the copy is charged where it arrives. A client, socket, listener, `Secret` or `Shared`
+and the copy is charged where it arrives. A client, `Publisher`, `Reader`, socket, listener, `Secret` or `Shared`
 holder moves as a handle. A value of a variant type crosses as its case: the fields of the
 case it holds move as a record's fields do, and nothing of another case moves or is charged.
 The **content charge** of a value is the sum, over the lists and strings it holds, of
@@ -537,8 +540,8 @@ helper, waits for its end with cancellation shielded, and drops its result or ca
 `join` returns or that cleaning ends, all of the task charge has been refunded to the limit
 that admitted it, except the charges for the result's content, any delivered causes, and
 each connection the helper made that is still open (CONC-17), each `Secret` designation
-it made that is still held ([TLS-5](tls.md#tls-5-secrets)), each `Shared` node it made
-that another unit still holds, and each `UdpSocket` pool and group queue it paid for that
+it made that is still held ([TLS-5](tls.md#tls-5-secrets)), each `Shared` node or `Posted`
+root it made that another unit still holds, and each `UdpSocket` pool and group queue it paid for that
 has not yet retired ([NET-16](net.md#net-16-udp-sockets-and-batches)). The last covers a
 socket whatever route its handle left by, and one whose drop has started a retirement that
 is still pending at the join. These charges are refunded when their owners are cleaned; a
@@ -562,11 +565,35 @@ charges from the task charge, as for a connection still open, and the last drop 
 them to the owner. Reading a payload and sharing or dropping a holder that is not the last
 are not events.
 
+A **`posted` register** (`Publisher[T]` and `Reader[T]`, for `T: shareable + cross`) holds one
+current `Shared[T]` holder and a monotonic `u64` version counter starting at `1`.
+`posted.new(take first)` admits a 64-byte root (`charge.posted()`,
+[MEM-24](budgets.md#mem-24-logical-charges)) from the current limit and returns its unique
+affine `Publisher[T]` and first `Reader[T]`; a refusal raises `Capacity` leaving `first`
+untouched. Both handles are mechanical `cross` resources, neither `shareable` nor region data,
+so neither can be placed inside `Shared[T]`, `Arc[T]` or `posted.Posted[T]`.
+`posted.reader(r)` clones a `Reader[T]`, admits nothing and cannot fail; a handle count past
+`2^64 − 1` stops the run with `PostedHandles`. `posted.publish(p, take v) -> u64` atomically
+installs `v`, increments the version (`PostedVersions` past `2^64 − 1`), releases the
+superseded `Shared[T]` holder directly in `publish` (refunding at the drop when in home), and
+returns the new version. `posted.read_if_newer(r, since) -> Option[posted.Posted[T]]` returns
+`None` (a poll) when the current version is at most `since`, and otherwise
+`Some(posted.Posted(version, value))` holding a new `Shared[T]` share; `posted.read(r)` is
+defined as `posted.read_if_newer(r, 0)` unwrapped. None of `reader`, `publish`, `read` or
+`read_if_newer` waits, admits or cancels, and all `posted` operations participate in a single
+sequentially consistent order across registers with no view handed out of the root's storage.
+Dropping `Publisher[T]` leaves the final snapshot readable until every `Reader[T]` is dropped.
+The creating unit is the root's **home**: the 64-byte root stays charged to its home limit (or
+is handed over to the owner when a helper home ends while any handle lives elsewhere) until
+the last handle drops, which releases the current `Shared[T]` holder and refunds the root to
+home.
+
 A unit's **entry** is its function `f`, its argument `x`, its root limit `n` and its root
 step bound or the absence of one; the first unit's entry is `main` with its grants, the run's
 root limit and the launch metadata ([launch](launch.md)). A unit's **inputs** are what
 reaches it from outside: the items and close of each inbox it holds and the outcome of each
-`conn.send` it issues (CONC-17), the end of each helper it owns, a cancellation request for
+`conn.send` it issues (CONC-17), the version and snapshot observed by each `posted.read` or
+`posted.read_if_newer`, the end of each helper it owns, a cancellation request for
 its root, refunds sent to its limits by other units, and its providers' results. Two units
 with the same entry that receive the same inputs in the same order behave the same. The order
 in which inputs from different senders reach a unit is free. How many workers run the

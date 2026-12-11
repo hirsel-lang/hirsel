@@ -80,6 +80,18 @@ typedef struct { void *node; uint64_t available; } HirselCoreSharedNew;
 HirselCoreSharedNew hirsel_core_shared_new(HirselCoreContext *, const void *x, const void *cross, uint64_t charge);
 void *hirsel_core_shared_share(void *node);
 void hirsel_core_shared_release(HirselCoreContext *, void *node);
+/* CONC-15 Posted registers: one 64-byte root holding one Shared[T] holder and
+   a monotonic version counter. Split affine Publisher and cloneable Reader. */
+typedef struct HirselCorePostedRoot HirselCorePostedRoot;
+typedef struct { HirselCorePostedRoot *publisher, *reader; uint64_t available; } HirselCorePostedNew;
+typedef struct { uint64_t version; void *node; } HirselCorePostedSnapshot;
+HirselCorePostedNew hirsel_core_posted_new(HirselCoreContext *, void *first);
+HirselCorePostedRoot *hirsel_core_posted_reader(HirselCorePostedRoot *);
+uint64_t hirsel_core_posted_publish(HirselCoreContext *, HirselCorePostedRoot *, void *node);
+HirselCorePostedSnapshot hirsel_core_posted_read(HirselCorePostedRoot *);
+HirselCorePostedSnapshot hirsel_core_posted_read_if_newer(HirselCorePostedRoot *, uint64_t since);
+void hirsel_core_posted_publisher_drop(HirselCoreContext *, HirselCorePostedRoot *);
+void hirsel_core_posted_reader_drop(HirselCoreContext *, HirselCorePostedRoot *);
 /* Scheduler events include REFUND (foreign refund or hand-over), CHECK_CANCEL
    (no request) and CAPACITY (requested, available). Only Full, Empty, no-request
    check, failed Arc unwrap and Capacity count as polls. */

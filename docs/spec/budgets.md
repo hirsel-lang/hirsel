@@ -182,6 +182,7 @@ is the most any build charges for the allocation (MEM-28):
 | channel | capacity × item size + 64 |
 | connection ([CONC-17](tasks.md#conc-17-connections)) | 64 + capacity × item size + its room, up to `2^22 − 1` slots and `2^40 − 1` bytes of room |
 | `Latest` root | 32 |
+| `Posted` root ([CONC-15](tasks.md#conc-15-units)) | 64 |
 | `Shared` node ([CONC-15](tasks.md#conc-15-units)) | the payload's size + 40, rounded up to 8; the buffers the payload holds keep their own charges |
 | `log.new` | its cell's node: 24, the `List[E]` carrier; its entries as `List[E]` storage |
 | `cell.new` node | `T`'s size, rounded up to 8, as a `Box[T]` node; the blocks `T` holds keep their own charges |
@@ -210,9 +211,9 @@ Creating a resource admits its cause cell, and can therefore be refused; then
 nothing was admitted, so nothing is refunded, and the literal's fields come back in its
 error ([T1.2](ownership.md#own-26-the-transition-table)). This holds unless
 it is **mechanical**: its cleanup can never add a cause. These mechanical resources have no cause cell: `Sender`, `Receiver`, `Task`,
-`Latest`, `Client`, `Inbox`, `Flow`, `HostFile` and the four socket resources described in
+`Latest`, `Publisher`, `Reader`, `Client`, `Inbox`, `Flow`, `HostFile` and the four socket resources described in
 [Net](net.md). The channel and task handles close a channel or end a child. A `Latest`
-handle releases its root. If cleaning a queued item or result raises a cause, the
+handle or `Posted` handle releases its root. If cleaning a queued item or result raises a cause, the
 value's finalizer owns that cause. A `Flow` discards its entries and refunds every
 charge during cleanup. Its stages run no user cleanup ([CONC-14](tasks.md#conc-14-flows)).
 `HostFile` closes the host file and ignores the outcome. `Proc`, `UnixListener`
@@ -225,7 +226,7 @@ reserves all their room from the server's port at once, or fails with `Capacity`
 issued none. A narrowed `Exec` or `Unix` rule's storage is the logical size that
 [EXEC-2](exec.md#exec-2-launch-profiles-and-narrowing) and
 [NET-12](net.md#net-12-unix-rules) define. Other resources admit their
-cells. `channel.sender` and `latest.handle` admit nothing.
+cells. `channel.sender`, `latest.handle` and `posted.reader` admit nothing.
 
 Sizes are logical, never an engine's: scalars are their widths, `bool` 1, `char` 4, `()` 0; a
 record or tuple is the sum of its fields; a variant type, plain or own, is 8 plus its largest
@@ -384,6 +385,7 @@ pub fn task(result: u64, limit: u64) -> Option[u64]                    // 256 + 
 pub fn block(fields: u64, grant: u64) -> Option[u64]                   // a resource value's block: fields + 32 + grant
 pub fn port(item: u64, capacity: u64) -> Option[u64]                   // a flow port
 pub fn latest() -> Option[u64]                                       // a Latest root
+pub fn posted() -> Option[u64]                                       // a Posted register root
 ```
 
 A price is then the recipe applied to the type: `charge.channel(bytes[Ack], 3 * g + 3)`,

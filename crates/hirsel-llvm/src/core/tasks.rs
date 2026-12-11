@@ -849,6 +849,25 @@ impl FunctionEmitter<'_> {
                 &[],
                 &[ptr(CONTEXT), p(&args[0]), p(&args[1])],
             ),
+            RtOp::PostedNew { .. } => self.native_call(
+                hirsel_core_posted_new,
+                &[P, P, U],
+                &[ptr(CONTEXT), p(&args[0])],
+            ),
+            RtOp::PostedReader => self.native_call(hirsel_core_posted_reader, &[P], &[p(&args[0])]),
+            RtOp::PostedPublish { .. } => self.native_call(
+                hirsel_core_posted_publish,
+                &[U],
+                &[ptr(CONTEXT), p(&args[0]), p(&args[1])],
+            ),
+            RtOp::PostedRead { .. } => {
+                self.native_call(hirsel_core_posted_read, &[U, P], &[p(&args[0])])
+            }
+            RtOp::PostedReadIfNewer { .. } => self.native_call(
+                hirsel_core_posted_read_if_newer,
+                &[U, P],
+                &[p(&args[0]), u(&args[1])],
+            ),
             RtOp::TryReceive { .. } => {
                 self.native_call(hirsel_core_try_receive, &[K], &[p(&args[0]), p(&args[1])])
             }

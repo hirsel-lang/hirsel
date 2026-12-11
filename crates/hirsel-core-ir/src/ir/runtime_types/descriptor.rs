@@ -102,6 +102,8 @@ impl RtOp {
         let latest = tok(Handle::Latest);
         let client = tok(Handle::Client);
         let inbox = tok(Handle::Inbox);
+        let posted_publisher = tok(Handle::PostedPublisher);
+        let posted_reader = tok(Handle::PostedReader);
         let causes = tok(Handle::Causes);
         let held = tok(Handle::Held);
         let flow = tok(Handle::Flow);
@@ -182,6 +184,27 @@ impl RtOp {
                     RtParam::own(RtTy::Ptr(RtPtr::LatestArcNode(item))),
                 ],
                 vec![],
+            ),
+            // The root takes the Shared only when admitted; a refusal leaves it the caller's.
+            RtOp::PostedNew { item } => (
+                vec![w(RtTy::Ptr(RtPtr::SharedNode(item)))],
+                vec![posted_publisher, posted_reader, u64_],
+            ),
+            RtOp::PostedReader => (vec![w(posted_reader)], vec![posted_reader]),
+            RtOp::PostedPublish { item } => (
+                vec![
+                    w(posted_publisher),
+                    RtParam::own(RtTy::Ptr(RtPtr::SharedNode(item))),
+                ],
+                vec![u64_],
+            ),
+            RtOp::PostedRead { item } => (
+                vec![w(posted_reader)],
+                vec![u64_, RtTy::Ptr(RtPtr::SharedNode(item))],
+            ),
+            RtOp::PostedReadIfNewer { item } => (
+                vec![w(posted_reader), w(u64_)],
+                vec![u64_, RtTy::Ptr(RtPtr::SharedNode(item))],
             ),
             RtOp::SharedNew { item } => (
                 vec![take(item), w(u64_)],

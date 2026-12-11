@@ -97,6 +97,11 @@ impl Node {
             | RtOp::ConnReceiveUntil { .. }
             | RtOp::LatestPublish { .. }
             | RtOp::LatestRead { .. }
+            | RtOp::PostedNew { .. }
+            | RtOp::PostedReader
+            | RtOp::PostedPublish { .. }
+            | RtOp::PostedRead { .. }
+            | RtOp::PostedReadIfNewer { .. }
             | RtOp::SharedNew { .. }
             | RtOp::SharedShare { .. }
             | RtOp::SharedRelease { .. }

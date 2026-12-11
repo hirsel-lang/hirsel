@@ -504,6 +504,59 @@ impl Machine<'_> {
                 self.share_counted(root, Counted::Arc);
                 vec![root]
             }
+            RtOp::PostedNew { item } => match self.admit(cur, charge::POSTED_ROOT) {
+                Err(room) => vec![0, 0, room],
+                Ok(()) => {
+                    let owner = self.host.sched.tasks[self.host.sched.current].unit;
+                    self.host.posteds.push(PostedReg {
+                        item: TypeRef(item.0),
+                        owner,
+                        version: 1,
+                        current: a[0],
+                        handles: 2,
+                        limit: Some(cur.clone()),
+                    });
+                    let h = POSTED_BASE + 2 * (self.host.posteds.len() as u64 - 1);
+                    vec![h, h + 1, 0]
+                }
+            },
+            RtOp::PostedReader => {
+                let p = &mut self.host.posteds[((a[0] - POSTED_BASE) / 2) as usize];
+                p.handles = p.handles.checked_add(1).unwrap_or_else(|| {
+                    std::panic::resume_unwind(Box::new(RunStop("PostedHandles")))
+                });
+                vec![a[0]]
+            }
+            RtOp::PostedPublish { .. } => {
+                let i = ((a[0] - POSTED_BASE) / 2) as usize;
+                let p = &mut self.host.posteds[i];
+                p.version = p.version.checked_add(1).unwrap_or_else(|| {
+                    std::panic::resume_unwind(Box::new(RunStop("PostedVersions")))
+                });
+                let version = p.version;
+                let item = p.item;
+                let old = std::mem::replace(&mut p.current, a[1]);
+                self.clean(t, cleanup::CleanupWork::release(old, item, true))?;
+                vec![version]
+            }
+            RtOp::PostedRead { .. } => {
+                let p = &self.host.posteds[((a[0] - POSTED_BASE) / 2) as usize];
+                let (version, node) = (p.version, p.current);
+                let count = self.load(node, 8) + 1;
+                self.store(node, 8, count);
+                vec![version, node]
+            }
+            RtOp::PostedReadIfNewer { .. } => {
+                let p = &self.host.posteds[((a[0] - POSTED_BASE) / 2) as usize];
+                if p.version <= a[1] {
+                    vec![0, 0]
+                } else {
+                    let (version, node) = (p.version, p.current);
+                    let count = self.load(node, 8) + 1;
+                    self.store(node, 8, count);
+                    vec![version, node]
+                }
+            }
             RtOp::TryReceive { .. } => {
                 let i = ((a[0] - CHAN_BASE) / 2) as usize;
                 let status = if self.take(i, a[1]) {
@@ -698,6 +751,10 @@ impl Machine<'_> {
                 t.shield -= 1;
                 false
             }
+            Handle::PostedPublisher | Handle::PostedReader => {
+                self.posted_drop(t, self.load(at, 8));
+                false
+            }
             Handle::Latest => {
                 let i = (self.load(at, 8) - LATEST_BASE) as usize;
                 self.host.latests[i].handles -= 1;
@@ -743,6 +800,36 @@ impl Machine<'_> {
             }
             _ => unreachable!("{h:?} is a core handle"),
         }
+    }
+
+    pub(super) fn posted_drop(&mut self, t: &mut Task, handle: u64) {
+        let i = ((handle - POSTED_BASE) / 2) as usize;
+        self.host.posteds[i].handles -= 1;
+        if self.host.posteds[i].handles != 0 {
+            return;
+        }
+        let p = &mut self.host.posteds[i];
+        let (item, owner, current, limit) = (p.item, p.owner, p.current, p.limit.take().unwrap());
+        let _ = self.clean(t, cleanup::CleanupWork::release(current, item, true));
+        self.notify(owner, conn::UnitNotice::Refund(limit, charge::POSTED_ROOT));
+        if self.unit_dest(owner) == self.host.sched.tasks[self.host.sched.current].unit {
+            self.take_unit_notices();
+        }
+    }
+
+    pub(super) fn posted_drop_detached(&mut self, handle: u64) {
+        let i = ((handle - POSTED_BASE) / 2) as usize;
+        self.host.posteds[i].handles -= 1;
+        if self.host.posteds[i].handles != 0 {
+            return;
+        }
+        let p = &mut self.host.posteds[i];
+        let (owner, current, limit) = (p.owner, p.current, p.limit.take().unwrap());
+        let count = self.load(current, 8);
+        if count > 1 {
+            self.store(current, 8, count - 1);
+        }
+        self.notify(owner, conn::UnitNotice::Refund(limit, charge::POSTED_ROOT));
     }
 
     pub(super) fn socket_drop(&mut self, key: u64) {

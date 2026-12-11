@@ -57,6 +57,7 @@ pub mod object_abi;
 pub mod outcome;
 #[cfg(any(feature = "unit-check", feature = "charge-observation"))]
 pub mod peak;
+pub mod posted;
 pub mod process;
 #[cfg(feature = "prof")]
 pub mod prof;

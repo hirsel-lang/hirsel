@@ -25,6 +25,9 @@ pub const CONNECTION_MAX_ROOM: u64 = (1 << 40) - 1;
 /// A `Latest` root's bookkeeping: its `Arc` holder, handle count, identity and
 /// the holder's drop (CONC-13), exactly the record the engine keeps.
 pub const LATEST_ROOT: u64 = 32;
+/// A `Posted` cross-unit published register root (CONC-15): one 64-byte cache line
+/// holding the version, current `Shared[T]` holder, handle count and home port.
+pub const POSTED_ROOT: u64 = 64;
 /// A `Shared` node's bookkeeping beside its payload (CONC-15): the atomic
 /// count, the home Unit's port, the payload's owners table and its length,
 /// and the node's own charge, so whichever Unit drops the last holder can

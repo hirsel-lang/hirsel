@@ -861,6 +861,48 @@ impl Function<'_, '_, '_> {
                 )?;
                 0
             }
+            RtOp::PostedNew { .. } => {
+                let values = self.c_call(
+                    hirsel_core_posted_new,
+                    &[P, P],
+                    &[P, P, U],
+                    &[self.context, args[0]],
+                )?;
+                outputs[0] = values[0];
+                outputs[1] = values[1];
+                outputs[2] = values[2];
+                3
+            }
+            RtOp::PostedReader => {
+                outputs[0] = self.c_call(hirsel_core_posted_reader, &[P], &[P], &[args[0]])?[0];
+                1
+            }
+            RtOp::PostedPublish { .. } => {
+                outputs[0] = self.c_call(
+                    hirsel_core_posted_publish,
+                    &[P, P, P],
+                    &[U],
+                    &[self.context, args[0], args[1]],
+                )?[0];
+                1
+            }
+            RtOp::PostedRead { .. } => {
+                let values = self.c_call(hirsel_core_posted_read, &[P], &[U, P], &[args[0]])?;
+                outputs[0] = values[0];
+                outputs[1] = values[1];
+                2
+            }
+            RtOp::PostedReadIfNewer { .. } => {
+                let values = self.c_call(
+                    hirsel_core_posted_read_if_newer,
+                    &[P, U],
+                    &[U, P],
+                    &[args[0], args[1]],
+                )?;
+                outputs[0] = values[0];
+                outputs[1] = values[1];
+                2
+            }
             RtOp::TryReceive { .. } => {
                 outputs[0] =
                     self.c_call(hirsel_core_try_receive, &[P, P], &[K], &[args[0], args[1]])?[0];

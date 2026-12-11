@@ -237,6 +237,7 @@ const TASK_BASE: u64 = 0x20_0000;
 const CHAN_BASE: u64 = 0x30_0000;
 /// Handle of `Latest` root `i` (CONC-13).
 const LATEST_BASE: u64 = 0x40_0000;
+use conn::{Latest, POSTED_BASE, PostedReg};
 /// Word 0 of an `own fn` environment whose captures are row `t`: the model's
 /// name for that row's fixed descriptor.
 const ENV_BASE: u64 = 0x70_0000;
@@ -442,16 +443,6 @@ struct Child {
     steps: Option<(u64, u64)>,
 }
 
-/// A `Latest[T]` root: the current `Arc[T]` node, admitted at `LATEST_ROOT`.
-struct Latest {
-    id: u64,
-    /// `Arc[T]`, whose drop releases the root's share at the last handle.
-    item: TypeRef,
-    root: u64,
-    handles: u64,
-    limit: Option<Limit>,
-}
-
 type FieldSteps = (bool, Box<[Box<[(u64, At)]>]>);
 
 #[derive(Clone, Copy)]
@@ -610,6 +601,7 @@ struct WorldHost<'m> {
     chans: Vec<Chan>,
     conns: Vec<Conn>,
     latests: Vec<Latest>,
+    posteds: Vec<PostedReg>,
     task_stack_peak: usize,
     task_call_depth: usize,
 }

@@ -139,6 +139,10 @@ impl RtOp {
             | RtOp::LatestNew { item }
             | RtOp::LatestPublish { item }
             | RtOp::LatestRead { item }
+            | RtOp::PostedNew { item }
+            | RtOp::PostedPublish { item }
+            | RtOp::PostedRead { item }
+            | RtOp::PostedReadIfNewer { item }
             | RtOp::SharedNew { item }
             | RtOp::SharedShare { item }
             | RtOp::SharedRelease { item } => rewrite(item),
@@ -157,6 +161,7 @@ impl RtOp {
             | RtOp::ChannelSender
             | RtOp::ConnClient
             | RtOp::LatestHandle
+            | RtOp::PostedReader
             | RtOp::DestId
             | RtOp::CompareBytes
             | RtOp::MapHashBytes

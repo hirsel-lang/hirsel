@@ -101,6 +101,7 @@ pub(crate) fn assert_no_ambient_input(p: &Program<'_>) {
             | Kernel::LatestHandle
             | Kernel::LatestPublish
             | Kernel::LatestRead
+            | Kernel::Posted(_)
             | Kernel::SharedNew
             | Kernel::SharedShare
             | Kernel::ChannelDepth

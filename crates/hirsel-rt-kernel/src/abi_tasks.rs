@@ -94,6 +94,11 @@ pub use crate::latest::{
     hirsel_core_latest_drop, hirsel_core_latest_handle, hirsel_core_latest_new,
     hirsel_core_latest_publish, hirsel_core_latest_read,
 };
+pub use crate::posted::{
+    PostedNew, PostedRoot, PostedSnapshot, hirsel_core_posted_new, hirsel_core_posted_publish,
+    hirsel_core_posted_publisher_drop, hirsel_core_posted_read, hirsel_core_posted_read_if_newer,
+    hirsel_core_posted_reader, hirsel_core_posted_reader_drop,
+};
 pub use crate::shared::{
     hirsel_core_shared_new, hirsel_core_shared_release, hirsel_core_shared_share,
 };

@@ -460,6 +460,8 @@ pub fn present(handle: Handle, packet_fixture: bool) -> bool {
         | Handle::Latest
         | Handle::Client
         | Handle::Inbox
+        | Handle::PostedPublisher
+        | Handle::PostedReader
         | Handle::Capability
         | Handle::HostFile
         | Handle::Socket

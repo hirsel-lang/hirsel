@@ -371,6 +371,16 @@ const BUILTIN_SEMANTICS: &[(&str, Definitions)] = &[
     ("option", &[("unwrap", 1)]),
     ("order", &[("compare", 1)]),
     (
+        "posted",
+        &[
+            ("new", 1),
+            ("publish", 1),
+            ("read", 1),
+            ("read_if_newer", 1),
+            ("reader", 1),
+        ],
+    ),
+    (
         "rc",
         &[
             ("new", 2),

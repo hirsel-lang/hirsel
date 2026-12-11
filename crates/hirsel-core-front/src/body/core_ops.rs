@@ -20,6 +20,7 @@ mod media;
 mod net_addr;
 mod net_denials;
 mod net_error;
+mod posted;
 mod provide;
 mod scram;
 mod secret_kdf;
@@ -93,6 +94,7 @@ pub(crate) enum Kernel {
     LatestHandle,
     LatestPublish,
     LatestRead,
+    Posted(posted::PostedOp),
     SharedNew,
     SharedShare,
     ChannelSender,
@@ -339,36 +341,9 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                     self.runtime_row(RtOp::LatestHandle, &[Arg::Value(handle)], n)?;
                 self.runtime_carrier(result, handle, n)
             }
-            Kernel::LatestPublish => {
-                let Some(arc_decl) = self.p.core_decl("Arc") else {
-                    self.gap(n, "latest.publish without the prelude's Arc is not built");
-                    return None;
-                };
-                let holder = self.t.mk(TyKind::Adt(arc_decl, vec![types[0]]));
-                let id = self.runtime_type(holder, n)?;
-                let handle = self.runtime_handle(vals[0]?, n);
-                // The root takes the published Arc's node: its holder is moved out.
-                let node = self.runtime_take_handle(vals[1]?, n);
-                self.runtime_row(
-                    RtOp::LatestPublish { item: id },
-                    &[Arg::Value(handle), Arg::Value(node)],
-                    n,
-                )?;
-                self.consume(vals[1], n);
-                None
-            }
-            Kernel::LatestRead => {
-                let Some(arc_decl) = self.p.core_decl("Arc") else {
-                    self.gap(n, "latest.read without the prelude's Arc is not built");
-                    return None;
-                };
-                let holder = self.t.mk(TyKind::Adt(arc_decl, vec![types[0]]));
-                let id = self.runtime_type(holder, n)?;
-                let handle = self.runtime_handle(vals[0]?, n);
-                let [node, ..] =
-                    self.runtime_row(RtOp::LatestRead { item: id }, &[Arg::Value(handle)], n)?;
-                self.runtime_carrier(result, node, n)
-            }
+            Kernel::LatestPublish => self.runtime_latest_publish(types[0], vals[0]?, vals[1], n),
+            Kernel::LatestRead => self.runtime_latest_read(types[0], vals[0]?, result, n),
+            Kernel::Posted(op) => self.runtime_posted(op, types, vals, result, n),
             Kernel::Send | Kernel::TrySend => {
                 self.runtime_send(kernel, types[0], vals[0]?, vals[1], result, n)
             }

@@ -45,6 +45,12 @@ pub const OTHER: u64 = 32;
 pub const PADDING: u64 = 64;
 /// An owned media key object, written as snapshot tag 8 through 12.
 pub const MEDIA: u64 = 128;
+/// A `Posted` register's unique `Publisher[T]` handle word (CONC-15).
+/// Non-flag tag avoiding `ELEMENT(8) | CASE(16) | OTHER(32) | PADDING(64)`.
+pub const POSTED_PUBLISHER: u64 = 129;
+/// A `Posted` register's `Reader[T]` handle word (CONC-15).
+/// Non-flag tag avoiding `ELEMENT(8) | CASE(16) | OTHER(32) | PADDING(64)`.
+pub const POSTED_READER: u64 = 130;
 
 /// Owner and padding rows of a value of row `ty`. Owner rows are in field order
 /// as `[offset, kind, element bytes, element logical size]`. Each `SEQ` row is
@@ -257,6 +263,8 @@ fn held(shapes: &[Row], recipes: &[RecipeRow], ty: &FieldTy, at: u64, out: &mut 
             );
         }
         FieldTy::Handle(Handle::Client) => out.push([at, CLIENT, 0, 0]),
+        FieldTy::Handle(Handle::PostedPublisher) => out.push([at, POSTED_PUBLISHER, 0, 0]),
+        FieldTy::Handle(Handle::PostedReader) => out.push([at, POSTED_READER, 0, 0]),
         FieldTy::Handle(Handle::Socket) => out.push([at, SOCKET, 0, 0]),
         FieldTy::Handle(Handle::Capability) => out.push([at, CAPABILITY, 0, 0]),
         FieldTy::Handle(Handle::Secret) => out.push([at, SECRET, 0, 0]),
@@ -283,5 +291,52 @@ pub fn entry_span(shapes: &[Row], recipes: &[RecipeRow], ty: TypeRef) -> [u64; 2
             field_size(shapes, recipes, &fields[1].ty).0,
         ],
         _ => [0, 0],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Carried, Field, Repr, Shape, compute, show::Presentation};
+    use std::sync::Arc;
+
+    #[test]
+    fn posted_cross_tags_are_non_flag_and_emitted_in_owners() {
+        assert_eq!(crate::charge::POSTED_ROOT, 64);
+        assert_eq!(POSTED_PUBLISHER, 129);
+        assert_eq!(POSTED_READER, 130);
+        let flags = ELEMENT | CASE | OTHER | PADDING;
+        assert_eq!(POSTED_PUBLISHER & flags, 0);
+        assert_eq!(POSTED_READER & flags, 0);
+        let pair = Arc::new(Shape {
+            name: "PostedPair".into(),
+            presentation: Presentation::default(),
+            repr: Repr::Own,
+            carried: Carried::Address,
+            body: Body::Record(vec![
+                Field {
+                    name: "pub".into(),
+                    ty: FieldTy::Handle(Handle::PostedPublisher),
+                },
+                Field {
+                    name: "rdr".into(),
+                    ty: FieldTy::Handle(Handle::PostedReader),
+                },
+            ]),
+            finalizer: None,
+            clone: None,
+            codec: None,
+            key_codec: None,
+            grant: 0,
+            send: true,
+            held: None,
+        });
+        let shapes = vec![pair];
+        let recipes = compute(&shapes).unwrap();
+        let rows = owners(&shapes, &recipes, TypeRef(0));
+        assert_eq!(
+            rows,
+            vec![[0, POSTED_PUBLISHER, 0, 0], [8, POSTED_READER, 0, 0]]
+        );
     }
 }

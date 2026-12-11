@@ -344,6 +344,10 @@ pub enum Handle {
     Client,
     /// A connection's inbox (CONC-17): dropping it seals the connection.
     Inbox,
+    /// A `Posted` register's unique writer handle (CONC-15): affine, cross.
+    PostedPublisher,
+    /// A `Posted` register's reader handle (CONC-15): cross, cloned by `posted.reader`.
+    PostedReader,
     /// A capability (`Dir`, `Tasks`, ...).
     Capability,
     /// A delivered cause chain (`Causes`, CONC-6): cleaning it refunds its used cells.

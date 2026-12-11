@@ -808,6 +808,24 @@ impl Glue<'_, '_, '_> {
                 let handle = self.load(at, 0);
                 self.call(hirsel_core_client_drop, &[P, P], &[], &[self.ctx, handle])?;
             }
+            FieldTy::Handle(hirsel_core_layout::Handle::PostedPublisher) => {
+                let handle = self.load(at, 0);
+                self.call(
+                    hirsel_core_posted_publisher_drop,
+                    &[P, P],
+                    &[],
+                    &[self.ctx, handle],
+                )?;
+            }
+            FieldTy::Handle(hirsel_core_layout::Handle::PostedReader) => {
+                let handle = self.load(at, 0);
+                self.call(
+                    hirsel_core_posted_reader_drop,
+                    &[P, P],
+                    &[],
+                    &[self.ctx, handle],
+                )?;
+            }
             // CONC-17: the drop seals and waits shielded in place, so it
             // cannot fail.
             FieldTy::Handle(hirsel_core_layout::Handle::Inbox) => {

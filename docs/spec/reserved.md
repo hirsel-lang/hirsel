@@ -25,7 +25,7 @@ separate authority-bearing types, excluded from shareable/stabledata; mutex payl
 contain no authority-bearing handles/grants, access is a scoped exclusive callback with no
 authority, a failed callback permanently hides/releases its payload, and safe atomics are
 sequentially consistent." *v1:* MEM-15, CONC-11, CONC-12, CONC-13; mutexes are later, and
-atomics are not planned: publication is `Latest`, whose operations are sequentially
+atomics are not planned: publication is `Latest` (in-unit) and `posted` (cross-unit), whose operations are sequentially
 consistent events that hand out no view, and counting needs nothing shared. No later shared mutable type may hand out a view of storage that another handle can
 write, move or free while the view lives ([OWN-8](ownership.md#own-8-views)), through a
 non-locking `get_mut`-style accessor or any other.

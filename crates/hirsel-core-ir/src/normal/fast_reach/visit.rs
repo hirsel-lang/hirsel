@@ -209,6 +209,10 @@ impl FastReachState<'_, '_> {
             | RtOp::LatestNew { item }
             | RtOp::LatestPublish { item }
             | RtOp::LatestRead { item }
+            | RtOp::PostedNew { item }
+            | RtOp::PostedPublish { item }
+            | RtOp::PostedRead { item }
+            | RtOp::PostedReadIfNewer { item }
             | RtOp::ConnNew { item }
             | RtOp::ConnSend { item }
             | RtOp::ConnTrySend { item }
@@ -346,6 +350,7 @@ impl FastReachState<'_, '_> {
             | RtOp::ChannelDepth
             | RtOp::ChannelSender
             | RtOp::LatestHandle
+            | RtOp::PostedReader
             | RtOp::ConnClient
             | RtOp::SecretShare
             | RtOp::DestId

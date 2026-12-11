@@ -830,3 +830,6 @@ fn run(xs: IndexedSpan[Article], i: u64) -> u64 {
             .any(|c| matches!(c.callee, Callee::Runtime(RtOp::LocatorElement { .. })))
     );
 }
+
+#[path = "support/posted_register.rs"]
+mod posted_register;

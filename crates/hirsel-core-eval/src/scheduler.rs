@@ -586,6 +586,7 @@ impl<'m> Machine<'m> {
             chans: Vec::new(),
             conns: Vec::new(),
             latests: Vec::new(),
+            posteds: Vec::new(),
             task_stack_peak: 0,
             task_call_depth: 0,
         };
@@ -653,6 +654,7 @@ impl<'m> Machine<'m> {
                 chans: Vec::new(),
                 conns: Vec::new(),
                 latests: Vec::new(),
+                posteds: Vec::new(),
                 task_stack_peak: 0,
                 task_call_depth: 0,
             },

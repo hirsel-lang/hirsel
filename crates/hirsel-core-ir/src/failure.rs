@@ -42,6 +42,8 @@ pub fn field_drop_can_fail(ty: &FieldTy, row: &mut impl FnMut(TypeId)) -> bool {
             | Handle::Latest
             | Handle::Client
             | Handle::Inbox
+            | Handle::PostedPublisher
+            | Handle::PostedReader
             | Handle::Capability
             | Handle::Causes
             | Handle::HostFile

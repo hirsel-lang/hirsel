@@ -13,6 +13,10 @@ pub enum Role {
     Latest,
     Client,
     Inbox,
+    /// `Publisher[T]` (CONC-15): affine writer handle to a `Posted` register.
+    Publisher,
+    /// `Reader[T]` (CONC-15): cloneable reader handle to a `Posted` register.
+    Reader,
     List,
     /// `Columns[T]` (MEM-24): List's rows and charge, stored by column.
     Columns,
@@ -100,6 +104,8 @@ impl Role {
             "Latest" => Role::Latest,
             "Client" => Role::Client,
             "Inbox" => Role::Inbox,
+            "Publisher" => Role::Publisher,
+            "Reader" => Role::Reader,
             "List" => Role::List,
             "Columns" => Role::Columns,
             "String" => Role::String,
@@ -177,6 +183,8 @@ impl Role {
             | Role::Latest
             | Role::Client
             | Role::Inbox
+            | Role::Publisher
+            | Role::Reader
             | Role::Flow
             | Role::Code
             | Role::Held
@@ -238,6 +246,8 @@ impl Role {
             | Role::Latest
             | Role::Client
             | Role::Inbox
+            | Role::Publisher
+            | Role::Reader
             | Role::Flow
             | Role::Code
             | Role::Held
@@ -257,6 +267,8 @@ impl Role {
             Self::Latest => Handle::Latest,
             Self::Client => Handle::Client,
             Self::Inbox => Handle::Inbox,
+            Self::Publisher => Handle::PostedPublisher,
+            Self::Reader => Handle::PostedReader,
             Self::HostFile => Handle::HostFile,
             Self::Socket => Handle::Socket,
             Self::Flow => Handle::Flow,
@@ -315,7 +327,9 @@ pub(crate) fn nominal_bounds(
             | Role::Code
             | Role::CodeSlot,
         ) => SEND,
-        Some(Role::Client | Role::Secret | Role::Media) => SEND | CROSS,
+        Some(Role::Client | Role::Publisher | Role::Reader | Role::Secret | Role::Media) => {
+            SEND | CROSS
+        }
         Some(Role::Socket) => match decl.path.0.name.as_str() {
             "Socket" | "Listener" | "UdpSocket" => SEND | CROSS,
             _ => SEND,

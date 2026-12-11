@@ -1,7 +1,7 @@
 use super::*;
 use hirsel_core_layout::charge::{
     CAUSE_CELL, CHANNEL_BASE, COUNTED_EXTRA, FLOW_PORT_BASE, FLOW_SLOT_EXTRA, LATEST_ROOT,
-    MAP_ENTRY_EXTRA, ROUND_MASK, SHARED_NODE, TASK_RECORD,
+    MAP_ENTRY_EXTRA, POSTED_ROOT, ROUND_MASK, SHARED_NODE, TASK_RECORD,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -16,6 +16,7 @@ pub(super) enum Price {
     Block,
     Port,
     Latest,
+    Posted,
 }
 
 impl Cx<'_, '_, '_> {
@@ -90,6 +91,7 @@ impl Cx<'_, '_, '_> {
                 (checked(self, ArithOp::Add, fixed, args[1]?), false)
             }
             Price::Latest => (self.konst(word, LATEST_ROOT, n)?, false),
+            Price::Posted => (self.konst(word, POSTED_ROOT, n)?, false),
         };
         let value = if round {
             let extra = self.konst(word, ROUND_MASK, n)?;

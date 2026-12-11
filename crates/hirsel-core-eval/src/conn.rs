@@ -4,10 +4,33 @@
 //! connection arrivals in order and applies them at that unit's scheduler
 //! turns and at the waits and empty receives that take arrivals natively.
 use super::*;
-use hirsel_core_layout::cross::{self, CLIENT, SEQ, SOCKET};
+use hirsel_core_layout::cross::{self, CLIENT, POSTED_PUBLISHER, POSTED_READER, SEQ, SOCKET};
 
 /// Client of connection `i` is `CONN_BASE + 2i`, its inbox `CONN_BASE + 2i + 1`.
 pub(super) const CONN_BASE: u64 = 0x80_0000;
+/// Publisher of `Posted` register `i` is `POSTED_BASE + 2i`, its reader `POSTED_BASE + 2i + 1`.
+pub(super) const POSTED_BASE: u64 = 0x90_0000;
+
+/// A `Latest[T]` root: the current `Arc[T]` node, admitted at `LATEST_ROOT`.
+pub(super) struct Latest {
+    pub(super) id: u64,
+    /// `Arc[T]`, whose drop releases the root's share at the last handle.
+    pub(super) item: TypeRef,
+    pub(super) root: u64,
+    pub(super) handles: u64,
+    pub(super) limit: Option<Limit>,
+}
+
+/// A `Posted` register root (CONC-15): the current `Shared[T]` node and version,
+/// admitted at `POSTED_ROOT` (64 B).
+pub(super) struct PostedReg {
+    pub(super) item: TypeRef,
+    pub(super) owner: usize,
+    pub(super) version: u64,
+    pub(super) current: u64,
+    pub(super) handles: u64,
+    pub(super) limit: Option<Limit>,
+}
 
 pub(super) struct Conn {
     item: TypeRef,
@@ -239,12 +262,16 @@ impl Machine<'_> {
             word[..width as usize].copy_from_slice(&item.bytes[at..at + width as usize]);
             u64::from_le_bytes(word)
         });
-        for o in owners.iter().filter(|o| matches!(o[1], CLIENT | SOCKET)) {
+        for o in owners
+            .iter()
+            .filter(|o| matches!(o[1], CLIENT | SOCKET | POSTED_PUBLISHER | POSTED_READER))
+        {
             let at = o[0] as usize;
             let key = u64::from_le_bytes(item.bytes[at..at + 8].try_into().unwrap());
             match o[1] {
                 CLIENT => self.client_drop(key),
                 SOCKET => self.socket_drop(key),
+                POSTED_PUBLISHER | POSTED_READER => self.posted_drop_detached(key),
                 _ => unreachable!(),
             }
         }

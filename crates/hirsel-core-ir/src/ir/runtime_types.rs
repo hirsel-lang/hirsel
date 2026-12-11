@@ -262,6 +262,25 @@ pub enum RtOp {
     LatestRead {
         item: TypeId,
     },
+    /// `posted.new` (CONC-15): `(first_shared_node) -> (publisher, reader, available)`;
+    /// admits `POSTED_ROOT` (64 B) and takes `first` only on success; null publisher is `Capacity`.
+    PostedNew {
+        item: TypeId,
+    },
+    /// `posted.reader` (CONC-15): one more reader handle to the same root.
+    PostedReader,
+    /// `posted.publish` (CONC-15): installs a `Shared[T]` node and returns the new version (`u64`).
+    PostedPublish {
+        item: TypeId,
+    },
+    /// `posted.read` (CONC-15): returns `(version, shared_node)` for the current snapshot.
+    PostedRead {
+        item: TypeId,
+    },
+    /// `posted.read_if_newer` (CONC-15): returns `(version, shared_node)`, or `(0, null)` when `current <= since`.
+    PostedReadIfNewer {
+        item: TypeId,
+    },
     /// `shared.new` (CONC-15): `(x, charge) -> (node, available)`; the runtime
     /// admits `charge` and moves `x` into a new node. A null node is `Capacity`,
     /// with `x` still in its place.

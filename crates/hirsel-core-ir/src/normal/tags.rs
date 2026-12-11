@@ -70,6 +70,8 @@ tags!(Handle {
     12 => Secret,
     13 => Media,
     16 => Held,
+    17 => PostedPublisher,
+    18 => PostedReader,
 });
 
 tags!(Repr {
@@ -618,6 +620,11 @@ tags!(RtOp {
     178 => WriterFieldScalar { row, case, field, scalar },
     179 => WriterFieldValue { row, case, field, input },
     180 => WriterFinishRecord { row, case },
+    181 => PostedNew { item },
+    182 => PostedReader,
+    183 => PostedPublish { item },
+    184 => PostedRead { item },
+    185 => PostedReadIfNewer { item },
 });
 
 tags!(Wait {

@@ -562,6 +562,11 @@ fn refused_operation(op: RtOp, allow_scopes: bool) -> Option<&'static str> {
         | RtOp::LatestHandle
         | RtOp::LatestPublish { .. }
         | RtOp::LatestRead { .. }
+        | RtOp::PostedNew { .. }
+        | RtOp::PostedReader
+        | RtOp::PostedPublish { .. }
+        | RtOp::PostedRead { .. }
+        | RtOp::PostedReadIfNewer { .. }
         | RtOp::ConnNew { .. }
         | RtOp::ConnClient
         | RtOp::ConnSend { .. }

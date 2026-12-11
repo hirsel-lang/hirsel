@@ -7,6 +7,8 @@ pub(super) const HANDLE_NAMES: &[(&str, Handle)] = &[
     ("latest", Handle::Latest),
     ("client", Handle::Client),
     ("inbox", Handle::Inbox),
+    ("posted_publisher", Handle::PostedPublisher),
+    ("posted_reader", Handle::PostedReader),
     ("cap", Handle::Capability),
     ("causes", Handle::Causes),
     ("hostfile", Handle::HostFile),
