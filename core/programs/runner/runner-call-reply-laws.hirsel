@@ -1051,3 +1051,170 @@ fn queue_writer_coalesces_replies_and_credit(
     assert(queue_writer_burst(tasks, clock, random, sink, 40u64, 65536u64, large)? == (3u64, 3u64))
     Ok(())
 }
+
+fn cursor_backpressure_call(
+    mut rig: W3cRig,
+    release: Sender[CreditRelease],
+    p: u64,
+    take cursors: List[SettledCursor],
+) -> Result[(), String] {
+    let key: Bytes = match view rig.owner.seat.handshake {
+        Open(entries, ..) => clone(entries[0u64].0),
+        _ => return Error("session is not open"),
+    }
+    let arg = w3c_arg(int.narrow(p))
+    deque.push_back(
+        mut rig.work.state.requests.call_credits,
+        credit_parts(
+            release,
+            1u64,
+            p,
+            QUEUE_ITEM_HEADER_BYTES + 4u64 + list.len(key),
+            DEFAULT_REPLY_MAX,
+            Some(store.request_digest(key, arg)),
+        ),
+    )
+    let call = NumberedStart(
+        4u32,
+        QueueCallItem(
+            handle: 1u64,
+            epoch: 1u64,
+            key: take key,
+            position: p,
+            slot: 0u32,
+            deadline_ms: 30000u32,
+            arg: take arg,
+            trace: None,
+        ),
+    )
+    let at = host.mono_ns(rig.owner.origin.clock)
+    let _ = wire_step(mut rig.owner, mut rig.work, WClient(Call([take call], take cursors), at))
+        ?=> |code| "Call closed with \(code)"
+    let plan = wire_service_allocate(
+        mut rig.owner,
+        rig.head.r,
+        wire_key_catalog(rig.head.r),
+        PlanCall,
+    )
+        ?=> |code| "Call planning closed with \(code)"
+    wire_apply_plan(mut rig.owner, mut rig.work, take plan) ?=> |code| "Call closed with \(code)"
+    Ok(())
+}
+
+fn cursor_backpressure_window(mut rig: W3cRig, through: u64) -> Result[(), String] {
+    let window = Window(
+        1u64,
+        WindowWant(calls: 2u32, byte_count: 4096u64, head_bytes: 0u32),
+        0u64,
+        0u64,
+        [SettledCursor(handle: 1u64, epoch: 1u64, through)],
+    )
+    let at = host.mono_ns(rig.owner.origin.clock)
+    let _ = wire_step(mut rig.owner, mut rig.work, WClient(take window, at))
+        ?=> |code| "Window closed with \(code)"
+    Ok(())
+}
+
+fn cursor_backpressure_drain(mut rig: W3cRig) waits {
+    while let Ok(take input) = channel.try_receive(rig.requests) {
+        ordered_law_command(mut rig, take input)
+    }
+}
+
+fn cursor_backpressure_replies(mut rig: W3cRig, first: u64) -> Result[(), String] waits {
+    cursor_backpressure_drain(mut rig)
+    for _ in 0u64 .. 2u64 {
+        let _ = result.unwrap(channel.receive(rig.inbox))
+    }
+    let _ = wire_step(mut rig.owner, mut rig.work, WPoll(true))
+        ?=> |code| "reply authorization closed with \(code)"
+    cursor_backpressure_drain(mut rig)
+    let Some(
+        Batch(_, _, _, _, _, _, replies),
+    ) = wire_step(mut rig.owner, mut rig.work, WPoll(true))
+        ?=> |code| "reply drain closed with \(code)" else {
+        return Error("numbered replies did not reach the writer")
+    }
+    assert(list.len(replies) == 2u64)
+    for i in 0u64 .. 2u64 {
+        let reply = view replies[i]
+        assert(reply.send_id == first + i && reply.position == first + i && reply.handle == 1u64)
+        if let Decided(Returned(_)) = reply.result {} else {
+            return Error("a numbered call did not complete")
+        }
+    }
+    wire_sent(mut rig.owner, mut rig.work)
+    while let Ok(_) = channel.try_receive(rig.inbox) {}
+    Ok(())
+}
+
+@test
+fn ordered_cursor_and_calls_wait_for_full_head(
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    sink: Telemetry,
+) -> Result[(), String] waits {
+    let mut rig = w3c_rig(tasks, clock, random, sink)
+    let stream = w3c_stream(rig, 0u32)
+    let owner = ordered_law_claim(mut rig, stream, 1u64)
+    wire_install_queue(
+        mut rig.work,
+        stream,
+        1u64,
+        latest.new(arc.new(true)),
+        QueueReady(clone(owner), None, None),
+    )
+    let _ = replace(mut rig.work.state.retained.queue_ready, None)
+    let publishing = ordered_law_publisher(mut rig, tasks)
+    let (release, _returned): (Sender[CreditRelease], Receiver[CreditRelease]) = channel.new(8u64)
+    cursor_backpressure_call(mut rig, release, 0u64, [])?
+    cursor_backpressure_call(mut rig, release, 1u64, [])?
+    if let PostTaken = wire_post(mut rig.work, wire_me(rig.owner)) {} else {
+        return Error("initial calls were not posted")
+    }
+    cursor_backpressure_replies(mut rig, 0u64)?
+
+    {
+        let LifecycleHead(head) = view rig.owner.head else {
+            return Error("missing Head inbox")
+        }
+        for _ in 0u64 .. 5u64 {
+            result.unwrap(channel.try_send(head, HeadWake))
+        }
+    }
+    cursor_backpressure_call(
+        mut rig,
+        release,
+        2u64,
+        [SettledCursor(handle: 1u64, epoch: 1u64, through: 0u64)],
+    )?
+    cursor_backpressure_call(mut rig, release, 3u64, [])?
+    cursor_backpressure_window(mut rig, 1u64)?
+    if let PostHeld = wire_post(mut rig.work, wire_me(rig.owner)) {} else {
+        return Error("the full Head inbox did not hold the calls")
+    }
+    cursor_backpressure_drain(mut rig)
+    if let PostTaken = wire_post(mut rig.work, wire_me(rig.owner)) {} else {
+        return Error("held calls were not posted")
+    }
+    let QueueCursor(take reports) = result.unwrap(channel.try_receive(rig.requests)) else {
+        return Error("the calls overtook their settlement")
+    }
+    assert(list.len(reports) == 1u64 && reports[0u64].settled == Some(1u64))
+    ordered_law_command(mut rig, QueueCursor(take reports))
+    cursor_backpressure_replies(mut rig, 2u64)?
+    assert(!result.unwrap(store.queue_cursor(mut rig.head.db, owner, Some(0u64))))
+
+    cursor_backpressure_window(mut rig, 3u64)?
+    if let PostTaken = wire_post(mut rig.work, wire_me(rig.owner)) {} else {
+        return Error("the standalone Window cursor did not post")
+    }
+    cursor_backpressure_drain(mut rig)
+    assert(option.is_none(result.unwrap(wire_step(mut rig.owner, mut rig.work, WPoll(true)))))
+    assert(!result.unwrap(store.queue_cursor(mut rig.head.db, owner, Some(2u64))))
+    assert(result.unwrap(store.queue_cursor(mut rig.head.db, owner, Some(3u64))))
+    ordered_law_finish(mut rig, take publishing)
+    w3c_close(take rig)
+    Ok(())
+}

@@ -764,6 +764,74 @@ fn wire_allocate_job[C: send](
     AllocatedState(service: take session, status: status, ready)
 }
 
+type HeadOffer = Posted | InboxFull(Requests) | InboxClosed
+
+fn try_head(head: WireHead, take batch: Requests) -> HeadOffer {
+    match head {
+        LifecycleHead(to) => match channel.try_send(to, RunRequests(take batch)) {
+            Ok(()) => Posted,
+            Error(Full(RunRequests(take back))) => InboxFull(take back),
+            Error(Full(_)) => fail("runner: the head inbox returned another input"),
+            Error(Closed(_)) => InboxClosed,
+        },
+        ReaderHead(_) => InboxClosed,
+    }
+}
+
+// What a full head inbox leaves of a session's requests.
+type HeadPost = PostTaken | PostHeld | PostLost
+
+// The session never waits to post to Head. Head's completions come back to this task.
+// A full inbox leaves the coalesced cursors or credit-backed call batch with the row.
+fn wire_post(mut work: WireWork, me: WirePort) -> HeadPost {
+    if list.len(work.state.requests.posts) == 0u64
+        && list.len(work.state.retained.queue_cursors) == 0u64
+        && option.is_none(work.state.retained.queue_claim) {
+        return PostTaken
+    }
+    let PostedHead(lease) = view work.state.retained.head else {
+        fail("runner: missing head lease")
+    }
+    let LifecycleHead(to) = view lease.head else {
+        return PostLost
+    }
+    if let Some(take claim) = replace(mut work.state.retained.queue_claim, None) {
+        match channel.try_send(to, ClaimOrderedQueue(take claim)) {
+            Ok(()) => (),
+            Error(Full(ClaimOrderedQueue(take back))) => {
+                work.state.retained.queue_claim = Some(take back)
+                return PostHeld
+            },
+            Error(_) => return PostLost,
+        }
+    }
+    if list.len(work.state.retained.queue_cursors) != 0u64 {
+        let cursors = replace(mut work.state.retained.queue_cursors, list.new())
+        match channel.try_send(to, QueueCursor(take cursors)) {
+            Ok(()) => (),
+            Error(Full(QueueCursor(take back))) => {
+                work.state.retained.queue_cursors = take back
+                return PostHeld
+            },
+            Error(_) => return PostLost,
+        }
+    }
+    if list.len(work.state.requests.posts) == 0u64 {
+        return PostTaken
+    }
+    let posts = replace(mut work.state.requests.posts, list.new())
+    let batch = Requests(to: Some(copy_port(me)), items: take posts)
+    match try_head(lease.head, take batch) {
+        Posted => PostTaken,
+        InboxFull(take back) => {
+            let Requests(items: take kept, ..) = take back
+            work.state.requests.posts = take kept
+            PostHeld
+        },
+        InboxClosed => PostLost,
+    }
+}
+
 fn wire_preflight(
     prefix: u64,
     have: u64,
@@ -937,7 +1005,7 @@ fn hold_argument(mut arg: Bytes, length: u32) -> Result[(), u16] {
 
 fn argument_route(
     start: CallStart,
-    handles: Map[StreamId, (u64, store.QueueOwner, Latest[bool])],
+    handles: Map[StreamId, WireQueueHandle],
 ) -> Result[ArgumentRoute, u16] {
     let (requested, epoch, position, once) = match view start {
         StreamStart(_, value) => return Ok(PartialStream(value.stream, value.p)),
@@ -945,7 +1013,7 @@ fn argument_route(
         NumberedStart(_, value) => (value.handle, value.epoch, value.position, false),
         OnceStart(_, value) => (value.handle, value.epoch, value.position, true),
     }
-    for (_, (handle, owner, watch)) in handles {
+    for (_, WireQueueHandle(handle, owner, watch, ..)) in handles {
         if handle == requested && store.queue_owner_epoch(owner) == epoch {
             return Ok(PartialQueue(
                 handle,
@@ -1020,7 +1088,7 @@ fn start_assembly(
 // The ledger has charged the complete starts. Retain only incomplete arguments,
 // leaving complete successors free to reach H1's gap queue in this turn.
 fn assemble_starts(
-    handles: Map[StreamId, (u64, store.QueueOwner, Latest[bool])],
+    handles: Map[StreamId, WireQueueHandle],
     mut pending: Map[u64, HeldArgument],
     maximum: u64,
     argument_max: u64,
@@ -1137,7 +1205,7 @@ fn shared_message[C: send](
     epoch: u64,
     mut arguments: Map[u64, HeldArgument],
     mut draining: Map[u64, (u32, u32)],
-    handles: Map[StreamId, (u64, store.QueueOwner, Latest[bool])],
+    handles: Map[StreamId, WireQueueHandle],
     item_max: u64,
 ) -> Result[Option[WirePacket], std.wsock.Error] {
     let end = if option.is_some(separate) {

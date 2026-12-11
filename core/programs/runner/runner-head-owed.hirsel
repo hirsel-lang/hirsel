@@ -411,6 +411,7 @@ pub opaque type QueueClaim: send {
     allocated: Option[u64],
     genesis: bool,
     placement: Option[store.QueuePlacement],
+    cursors: List[QueueCursorRequest],
     watch: Latest[bool],
     wake: WirePort,
     live: Latest[HeadLife],
@@ -432,7 +433,7 @@ fn wire_queue_claim[G: send](
     take placement: Option[store.QueuePlacement],
     watch: Latest[bool],
     take to: Sender[store.QueueResume],
-) -> Result[HeadInput, u16] {
+) -> Result[Box[QueueClaim], u16] {
     let Open(caller: caller, ..) = view s.seat.handshake else {
         return Error(1008u16)
     }
@@ -441,7 +442,7 @@ fn wire_queue_claim[G: send](
         return Error(1013u16)
     }
     let seed = owner_seed(lease) ?=> |_| 1013u16
-    Ok(ClaimOrderedQueue(box
+    Ok(box
         .new(QueueClaim(
         name: store.StreamKey(caller: clone(caller), id: stream),
         binding,
@@ -450,13 +451,14 @@ fn wire_queue_claim[G: send](
         allocated,
         genesis,
         placement: take placement,
+        cursors: replace(mut work.state.retained.queue_cursors, list.new()),
         watch: latest.handle(watch),
         wake: wire_me(s),
         live: latest.handle(lease.live),
         identity: latest.handle(lease.identity),
         seed: take seed,
         to: take to,
-    ))))
+    )))
 }
 
 type LiveQueueClaim: send {
@@ -495,6 +497,7 @@ fn claim_ordered_queue[G: send, H: shareable + inert + send](
     closed: bool,
 ) -> Result[(), store.Error] waits {
     let mut claim = take request
+    accept_queue_cursors(mut hd.db, replace(mut claim.cursors, list.new()))?
     reclaim_queue_claims(mut hd.db, mut hd.ports.queue_claims, None)?
     if !latest.read(claim.live).active {
         // try_send-drop-ok: claim reply belongs to the departed session
@@ -535,7 +538,13 @@ fn claim_ordered_queue[G: send, H: shareable + inert + send](
         map.insert(
             mut hd.ports.queue_claims,
             take key,
-            LiveQueueClaim(owner: clone(owner), live: latest.handle(claim.live), session: id, watch: latest.handle(claim.watch), wake: copy_port(claim.wake)),
+            LiveQueueClaim(
+                owner: clone(owner),
+                live: latest.handle(claim.live),
+                session: id,
+                watch: latest.handle(claim.watch),
+                wake: copy_port(claim.wake),
+            ),
         )
     }
     // try_send-drop-ok: each resume has a fresh reply slot; lease cleanup runs on departure
@@ -689,4 +698,34 @@ fn wire_queue_cursor[G: send](
         identity: latest.handle(lease.identity),
         to: take to,
     ))
+}
+
+fn accept_queue_cursors(
+    mut db: store.Db,
+    take requests: List[QueueCursorRequest],
+) -> Result[(), store.Error] {
+    for take request in requests {
+        let QueueCursorRequest(
+            owner: take owner,
+            settled,
+            live: take live,
+            identity: take identity,
+            caller: take caller,
+            to: take to,
+        ) = take request
+        let accepted = latest.read(live).active
+            && store.queue_session_matches(db, owner, caller, latest.read(identity).number)?
+            && store.queue_cursor(mut db, owner, settled)?
+        match take to {
+            CursorAnswer(take answer) => {
+                // try_send-drop-ok: each cursor update has one reply slot
+                let _ = channel.try_send(answer, accepted)
+            },
+            CursorGuard(take valid, take wake) => if !accepted {
+                latest.publish(valid, arc.new(false))
+                let _ = port_try(wake, wire_event(ServeRouse))
+            },
+        }
+    }
+    Ok(())
 }
