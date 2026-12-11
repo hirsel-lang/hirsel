@@ -105,7 +105,7 @@ pub struct Program {
     pub objects: Vec<Vec<u8>>,
     /// The bodies a library program lends ([`Lend::Lend`]), as bitcode.
     pub lent: Vec<u8>,
-    /// A library program's parts ([`Lend::Lend`]), in part order, none
+    /// A library program's parts ([`Lend::Defer`] or [`Lend::Lend`]), in part order, none
     /// generated: a program over the library generates the parts it links
     /// ([`generate_parts`]).
     pub deferred: Vec<Deferred>,
@@ -120,6 +120,8 @@ pub enum Lend<'a> {
     /// The program is over a library that lent these bodies: its inliner may
     /// copy one into a caller; each call it keeps reaches the library's part.
     Borrow(&'a [u8]),
+    /// Stage the parts for separate generation while retaining weak definitions.
+    Defer,
     /// The program is a library: [`Program::lent`] gets each body of at most
     /// `limit` instructions, under the name its part's object defines once
     /// each local definition's name has [`LENT_NAMESPACE`] after it, and
@@ -496,6 +498,51 @@ fn lower_program_units(
 #[cfg(test)]
 mod tests {
     use crate::core;
+
+    #[test]
+    fn deferred_parts_keep_spawn_entries_and_share_callable_descriptors() {
+        let ir = r#"
+@"task$spawn_entry" = weak constant ptr @task
+@"entry$static" = weak_odr constant { i64 } {
+    i64 sub (i64 ptrtoint (ptr @entry to i64), i64 ptrtoint (ptr @"entry$static" to i64))
+}
+define internal void @task() { ret void }
+define ptr @entry(i1 %spawn) {
+    %descriptor = select i1 %spawn, ptr @"task$spawn_entry", ptr @"entry$static"
+    ret ptr %descriptor
+}
+"#;
+        let target = hirsel_core_layout::Target::X86_64Linux;
+        let program = super::emit_program_parts(
+            &[super::Unit::Text(ir)],
+            &["entry".into()],
+            target,
+            1,
+            &mut super::Unheld,
+            super::Lend::Defer,
+        )
+        .unwrap();
+        assert!(program.objects.is_empty());
+        assert!(program.lent.is_empty());
+        let parts: Vec<_> = program
+            .deferred
+            .iter()
+            .map(|part| part.code.as_slice())
+            .collect();
+        let objects = super::generate_parts(&parts, target, 1).unwrap();
+        let names: Vec<_> = objects
+            .iter()
+            .flat_map(|object| core::native_names(object).unwrap().defined)
+            .collect();
+        assert!(names.iter().any(|name| name == b"task$spawn_entry"));
+        assert!(names.iter().any(|name| name == b"entry$static"));
+        assert!(objects.iter().all(|object| {
+            !core::strong_definitions(object)
+                .unwrap()
+                .iter()
+                .any(|name| name == b"entry$static")
+        }));
+    }
 
     #[test]
     fn a_parked_return_supplies_registers_without_reading_its_destination() {

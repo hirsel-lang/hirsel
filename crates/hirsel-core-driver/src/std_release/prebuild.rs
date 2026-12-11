@@ -18,21 +18,26 @@ impl PrebuiltStd {
     pub fn lower(self, consumer_llvm: Option<&Path>) -> Result<(), NativeStop> {
         let llvm = crate::tool_inputs::release_std_llvm(consumer_llvm)?;
         use hirsel_core_ids::CodegenProfile::{Size, Speed};
-        let generators =
-            [(Speed, false), (Size, false), (Speed, true)].map(|(codegen, pack)| Generator {
-                codegen,
-                compiler: self.compiler,
-                target: &self.target,
-                observe_charge: false,
-                recording: false,
-                track_pack_owners: pack,
-                pack_module: pack,
-                capture: false,
-            });
+        let variants: &[_] = if self.units.dependencies.is_some() {
+            &[(Speed, true)]
+        } else {
+            &[(Speed, false), (Size, false), (Speed, true)]
+        };
+        let generators = variants.iter().map(|&(codegen, pack)| Generator {
+            codegen,
+            compiler: self.compiler,
+            target: &self.target,
+            observe_charge: false,
+            recording: false,
+            track_pack_owners: pack,
+            pack_module: pack,
+            capture: false,
+        });
         let SideUnits {
             roots: requested,
             units,
             files,
+            dependencies,
         } = self.units;
         let owners = units
             .iter()
@@ -43,9 +48,16 @@ impl PrebuiltStd {
         // The variants the store does not hold yet; a prebuilt side is taken whole.
         let mut generating = Vec::new();
         let mut records = Vec::new();
-        for generator in &generators {
+        for generator in generators {
             let kin = generator.kin(llvm)?;
-            let key = side_key(kin, true, &requested, &owners, &named)?;
+            let key = side_key(
+                kin,
+                true,
+                &requested,
+                &owners,
+                &named,
+                dependencies.as_deref(),
+            )?;
             if let Some(record) = load_record(store, key, kin)?
                 && whole(store, key, &record)?
             {
@@ -56,7 +68,12 @@ impl PrebuiltStd {
             records.push((
                 kin,
                 key,
-                StdRecord::new(true, requested.clone(), owners.clone()),
+                StdRecord::new(
+                    true,
+                    requested.clone(),
+                    owners.clone(),
+                    dependencies.clone(),
+                ),
             ));
         }
         drop(named);
@@ -93,10 +110,17 @@ impl PrebuiltStd {
                             })
                             .collect();
                         let prepared = prepare(module.roots, reached, &files, store, false, false)?;
+                        let lends = dependencies.is_none()
+                            || prepared
+                                .kept
+                                .roots
+                                .iter()
+                                .all(|root| library(&root.definition));
                         let generated = generating
                             .iter()
                             .map(|generator| {
-                                let emitted = emit_module(generator, &prepared, index, store)?;
+                                let emitted =
+                                    emit_module(generator, &prepared, index, store, lends)?;
                                 generate_module(
                                     generator.codegen,
                                     target,
@@ -138,7 +162,12 @@ impl PrebuiltStd {
 }
 
 impl StdRecord {
-    fn new(prebuilt: bool, requested: Vec<Identity>, units: Vec<(Identity, ContentHash)>) -> Self {
+    fn new(
+        prebuilt: bool,
+        requested: Vec<Identity>,
+        units: Vec<(Identity, ContentHash)>,
+        dependencies: Option<Vec<Vec<u32>>>,
+    ) -> Self {
         StdRecord {
             schema: STD_SCHEMA,
             prebuilt,
@@ -150,6 +179,7 @@ impl StdRecord {
             exports: Vec::new(),
             parts: Vec::new(),
             lent: Vec::new(),
+            dependencies,
         }
     }
 
@@ -195,13 +225,21 @@ pub(super) fn lower<U: LowerUnit>(
         roots: requested,
         units,
         files,
+        dependencies,
     } = side;
     let owners = units
         .iter()
         .map(|(identity, unit)| Ok((identity.clone(), unit.owner()?)))
         .collect::<io::Result<Vec<_>>>()?;
     let named: Vec<_> = files.iter().map(|row| (&*row.path, row.digest)).collect();
-    let key = side_key(kin, false, &requested, &owners, &named)?;
+    let key = side_key(
+        kin,
+        false,
+        &requested,
+        &owners,
+        &named,
+        dependencies.as_deref(),
+    )?;
     let store = cache.side(key);
     if let Some(record) = load_record(&store, key, kin)?
         && whole(&store, key, &record)?
@@ -216,7 +254,7 @@ pub(super) fn lower<U: LowerUnit>(
     {
         return Ok((store, key, record, 0));
     }
-    let mut record = StdRecord::new(false, requested, owners);
+    let mut record = StdRecord::new(false, requested, owners, dependencies);
     let prepared = prepare(
         record.requested.clone(),
         units,
@@ -225,7 +263,7 @@ pub(super) fn lower<U: LowerUnit>(
         options.recording,
         options.capture,
     )?;
-    let emitted = emit_module(options, &prepared, 0, &store)?;
+    let emitted = emit_module(options, &prepared, 0, &store, true)?;
     let mut parts = Vec::with_capacity(emitted.parts.len());
     for (i, (part, code)) in emitted.parts.into_iter().enumerate() {
         store.put_keyed_blob(code_name(key, i)?, &code.read()?)?;
@@ -380,6 +418,7 @@ fn emit_module(
     prepared: &Prepared,
     index: usize,
     store: &Store,
+    lends: bool,
 ) -> Result<Emitted, NativeStop> {
     let emit = |message: String| NativeStop::Emit {
         definition: prepared.first.definition.clone(),
@@ -404,16 +443,23 @@ fn emit_module(
         failure: None,
         spool: crate::native::object_product::Spool::new(store),
     };
+    let scope = namespace(index);
+    // Outlined partitions own their spawn entries and other weak definitions.
+    let lend = if lends {
+        hirsel_llvm_lazy::Lend::Lend {
+            limit: LEND_LIMIT,
+            namespace: &scope,
+        }
+    } else {
+        hirsel_llvm_lazy::Lend::Defer
+    };
     let program = lowered
         .emit(
             options.codegen,
             &prepared.kept.exports,
             hirsel_guard::jobs() as u32,
             &mut deferred,
-            hirsel_llvm_lazy::Lend::Lend {
-                limit: LEND_LIMIT,
-                namespace: &namespace(index),
-            },
+            lend,
         )
         .map_err(emit)?;
     if let Some(error) = deferred.failure {

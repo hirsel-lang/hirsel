@@ -142,6 +142,11 @@ impl crate::code_admission::RuntimeRelease {
         crate::working_sets::release_unused_pages();
         drop(phase);
         let library = installed_std_library(options.compiler);
+        let packed_libraries = if options.backend == Backend::Llvm {
+            packed_libraries(&options.target, &self.recipe().prepared)
+        } else {
+            Vec::new()
+        };
         assemble_place_closure(
             self.root(),
             &self.recipe().toolchain,
@@ -156,7 +161,7 @@ impl crate::code_admission::RuntimeRelease {
             None,
             Some(body_source),
             precomputed_facts,
-            library.as_deref(),
+            (library.as_deref(), &packed_libraries),
         )
     }
 }

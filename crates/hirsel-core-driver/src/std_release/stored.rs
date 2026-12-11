@@ -105,6 +105,13 @@ pub(super) fn load_record(
     let sound = record.schema == STD_SCHEMA
         && !record.parts.is_empty()
         && record.lent.len() == record.exports.len()
+        && record.dependencies.as_ref().is_none_or(|rows| {
+            record.prebuilt
+                && rows.len() == record.units.len()
+                && rows
+                    .iter()
+                    .all(|children| children.iter().all(|&child| (child as usize) < rows.len()))
+        })
         && record
             .parts
             .iter()
@@ -115,6 +122,7 @@ pub(super) fn load_record(
             &record.requested,
             &record.units,
             &record_files(&record),
+            record.dependencies.as_deref(),
         )? == key;
     Ok(sound.then_some(record))
 }
@@ -204,7 +212,7 @@ impl<'a> Generator<'a> {
             ),
         )?;
         if self.pack_module {
-            kin = crate::native::key("hirsel.core-std-kin.v2", &(kin, "hirsel.pack-module.v1"))?;
+            kin = crate::native::key("hirsel.core-std-kin.v2", &(kin, hirsel_mod::abi()))?;
         }
         // A capture build appends its tag; any other kin is as it was.
         if self.capture {
@@ -231,10 +239,11 @@ pub(super) fn side_key(
     roots: &[Identity],
     units: &[(Identity, ContentHash)],
     files: &[(&str, ContentHash)],
+    dependencies: Option<&[Vec<u32>]>,
 ) -> io::Result<ContentHash> {
     crate::native::key(
-        "hirsel.core-std-side.v4",
-        &(kin, prebuilt, roots, units, files),
+        "hirsel.core-std-side.v5",
+        &(kin, prebuilt, roots, units, files, dependencies),
     )
 }
 

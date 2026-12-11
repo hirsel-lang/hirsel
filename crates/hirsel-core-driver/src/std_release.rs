@@ -52,6 +52,8 @@ use std::borrow::Cow;
 mod deferred;
 #[path = "std_release/finish.rs"]
 mod finish;
+#[cfg(any(test, feature = "native-test-fixtures"))]
+pub(super) use adjacency_laws::residual_roots;
 use finish::finish;
 #[path = "std_release/held.rs"]
 mod held;
@@ -68,7 +70,7 @@ use stored::{
     code_name, load_record, named_rows, part_name, read_prebuilt_object, record_files, whole,
 };
 
-const STD_SCHEMA: u32 = 16;
+const STD_SCHEMA: u32 = 17;
 
 /// The largest body, in LLVM instructions after the std's optimiser, the std
 /// lends a program's inliner. LLVM's inline cost decides each call site; this
@@ -111,6 +113,9 @@ struct StdRecord {
     parts: Vec<StdPart>,
     /// One checked bitcode frame per module, in the order of its exports.
     lent: Vec<Bare>,
+    /// Direct dependencies in the installed packed closure, indexed by `units`.
+    /// The ordinary std product has no packed library closure.
+    dependencies: Option<Vec<Vec<u32>>>,
 }
 
 /// One part of a release std: its definition's symbol (empty for a unit
@@ -145,6 +150,7 @@ struct SideUnits<U> {
     units: BTreeMap<Identity, U>,
     /// The source rows of the files the units' sites name.
     files: Vec<SourceRow>,
+    dependencies: Option<Vec<Vec<u32>>>,
 }
 
 trait LowerUnit: Clone {
@@ -221,7 +227,7 @@ pub(crate) fn std_side(
             .any(|i| self::library(&i.definition) && scope.contains(&i.definition.0.package))
     });
     if covered {
-        return Ok(empty(side_key(kin, false, &[], &[], &[])?));
+        return Ok(empty(side_key(kin, false, &[], &[], &[], None)?));
     }
     if let Some(side) = prebuilt_side(units, library, kin, rows, options)? {
         return Ok(side);
@@ -234,7 +240,7 @@ pub(crate) fn std_side(
         select::program_side(units, entry)
     };
     if roots.is_empty() {
-        return Ok(empty(side_key(kin, false, &[], &[], &[])?));
+        return Ok(empty(side_key(kin, false, &[], &[], &[], None)?));
     }
     let units: BTreeMap<_, _> = reached
         .into_iter()
@@ -252,6 +258,7 @@ pub(crate) fn std_side(
             rows,
         )?,
         units,
+        dependencies: None,
     };
     let (shared, remote) = (Store::cas(&options.cas)?, remote::for_build(options));
     let (store, key, record, lowered) = lower(&generator, kin, side_units, &shared, remote)?;
@@ -305,6 +312,43 @@ fn prebuilt_side(
     rows: &[SourceRow],
     options: &NativeOptions,
 ) -> Result<Option<StdSide>, NativeStop> {
+    prebuilt_side_with(units, library, kin, rows, options, None)
+}
+
+/// A registered profile may replace the std side for a packed Place.
+pub(super) fn packed_library_side(
+    units: &BTreeMap<Identity, Unit>,
+    libraries: &[std::path::PathBuf],
+    rows: &[SourceRow],
+    options: &NativeOptions,
+    entered: &[Identity],
+) -> Result<Option<StdSide>, NativeStop> {
+    #[cfg(any(test, feature = "native-test-fixtures"))]
+    if adjacency_laws::std_only() {
+        return Ok(None);
+    }
+    if libraries.is_empty() || options.coverage.is_some() || !options.foreign_grants.is_empty() {
+        return Ok(None);
+    }
+    let kin = Generator::of(options).kin(crate::tool_inputs::llvm_library()?)?;
+    for library in libraries {
+        if let Some(side) =
+            prebuilt_side_with(units, Some(library), kin, rows, options, Some(entered))?
+        {
+            return Ok(Some(side));
+        }
+    }
+    Ok(None)
+}
+
+fn prebuilt_side_with(
+    units: &BTreeMap<Identity, Unit>,
+    library: Option<&Path>,
+    kin: ContentHash,
+    rows: &[SourceRow],
+    options: &NativeOptions,
+    entered: Option<&[Identity]>,
+) -> Result<Option<StdSide>, NativeStop> {
     let Some(path) = library
         .map(|root| root.join(PREBUILT))
         .filter(|path| path.is_dir())
@@ -318,6 +362,12 @@ fn prebuilt_side(
         }
         return Ok(None);
     };
+    match (entered, &record.dependencies) {
+        (Some(entered), Some(dependencies))
+            if packed_closure_matches(&record, dependencies, units, entered) => {}
+        (None, None) => {}
+        _ => return Ok(None),
+    }
     let mut matched = 0;
     let mut matched_specialized = 0;
     let specialized_library = |identity: &Identity| {
@@ -354,18 +404,78 @@ fn prebuilt_side(
     // A program imports bodies only from modules defining a root in its
     // checked closure. Calls left uninlined resolve to the shipped objects.
     let symbols: BTreeSet<_> = units.keys().map(Identity::symbol).collect();
+    // Keep the new fixed partitions out of the optimizer's lending module.
+    // Their calls resolve through the same exported symbols as outlined std calls.
+    let std_exports = record.dependencies.is_some().then(|| {
+        record
+            .roots
+            .iter()
+            .filter(|root| self::library(&root.definition))
+            .map(Identity::symbol)
+            .collect::<BTreeSet<_>>()
+    });
     record.lent = record
         .lent
         .into_iter()
         .zip(&record.exports)
-        .filter_map(|(blob, exports)| (!exports.is_disjoint(&symbols)).then_some(blob))
+        .filter_map(|(blob, exports)| {
+            let lends_std = std_exports
+                .as_ref()
+                .is_none_or(|std| !exports.is_disjoint(std));
+            (lends_std && !exports.is_disjoint(&symbols)).then_some(blob)
+        })
         .collect();
+    if record.dependencies.is_some() {
+        let selected = record.roots.iter().filter(|root| units.contains_key(*root));
+        #[cfg(any(test, feature = "native-test-fixtures"))]
+        adjacency_laws::packed_roots(selected.clone());
+        crate::meter::trace::count(
+            "installed packed library roots selected",
+            selected.count() as u64,
+        );
+    }
     crate::meter::trace::count("installed std owners matched", matched);
     crate::meter::trace::count(
         "specialized library owners outside installed std",
         units.keys().filter(|id| specialized_library(id)).count() as u64 - matched_specialized,
     );
     side(&store, key, record, 0).map(Some)
+}
+
+/// Any emitted or lent definition selected by the Place must use the exact
+/// installed owner of every callee, including private bodies and imports
+/// supplied by another partition in this same record.
+fn packed_closure_matches(
+    record: &StdRecord,
+    dependencies: &[Vec<u32>],
+    units: &BTreeMap<Identity, Unit>,
+    entered: &[Identity],
+) -> bool {
+    let mut pending = Vec::new();
+    for root in record.roots.iter().filter(|root| units.contains_key(*root)) {
+        if entered.binary_search(root).is_ok() {
+            return false;
+        }
+        let Ok(at) = record.units.binary_search_by(|(id, _)| id.cmp(root)) else {
+            return false;
+        };
+        pending.push(at);
+    }
+    if pending.is_empty() {
+        return false;
+    }
+    let mut seen = vec![false; record.units.len()];
+    while let Some(at) = pending.pop() {
+        if std::mem::replace(&mut seen[at], true) {
+            continue;
+        }
+        let (identity, _) = &record.units[at];
+        if !units.contains_key(identity) || entered.binary_search(identity).is_ok() {
+            return false;
+        }
+        pending.extend(dependencies[at].iter().map(|&child| child as usize));
+    }
+    true
 }
 
 pub use stored::PREBUILT;
@@ -394,10 +504,29 @@ impl CheckProduct {
     ) -> Result<PrebuiltStd, NativeStop> {
         let build = hirsel_core_layout::Target::from_triple(target)
             .ok_or_else(|| NativeStop::Entry(format!("`target` names no target {target}")))?;
-        let (units, modules) = self.image_side(build, roots, &store)?;
+        let (units, modules) = self.image_side(build, roots, &store, false)?;
         Ok(PrebuiltStd {
             compiler: self.compiler,
             target: target.to_owned(),
+            store,
+            units,
+            modules,
+        })
+    }
+
+    pub(crate) fn prebuilt_packed_library(
+        &self,
+        target: hirsel_core_layout::Target,
+        directory: &Path,
+    ) -> Result<PrebuiltStd, NativeStop> {
+        let roots = self.fixed_library_roots(|id| {
+            matches!(id.name.as_str(), "core" | "std" | "runner" | "store") && id.version == "1"
+        })?;
+        let store = Store::cas_artifact(&directory.join(PREBUILT))?;
+        let (units, modules) = self.image_side(target, roots, &store, true)?;
+        Ok(PrebuiltStd {
+            compiler: self.compiler,
+            target: target.triple().to_owned(),
             store,
             units,
             modules,
@@ -443,6 +572,7 @@ fn side(
         parts: StdParts {
             key,
             prebuilt: record.prebuilt,
+            packed_library: record.dependencies.is_some(),
             instance: Some(instance),
             store: Some(store.clone()),
             exports: record.exports,
@@ -457,6 +587,7 @@ pub(crate) struct StdParts {
     /// The std's key, which each part's names derive from.
     key: ContentHash,
     prebuilt: bool,
+    packed_library: bool,
     /// The root each part's object is recorded under.
     instance: Option<Identity>,
     /// The shared cache holding each part's bitcode, and its object once
@@ -649,6 +780,9 @@ impl StdSide {
         #[cfg(any(test, feature = "native-test-fixtures"))]
         adjacency_laws::selected(&products, installed_reads);
         crate::meter::trace::count("installed std object reads", installed_reads);
+        if parts.packed_library {
+            crate::meter::trace::count("installed packed library object reads", installed_reads);
+        }
         Ok(products)
     }
 

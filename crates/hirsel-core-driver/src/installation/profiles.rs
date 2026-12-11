@@ -109,7 +109,8 @@ impl Installed {
                 checked.resources.first(),
             ))
         })?;
-        let mut library = PreparedLibrary::new(compiler.0, image.identity, triple);
+        let image_id = image.identity;
+        let mut library = PreparedLibrary::new(compiler.0, image_id, triple);
         let mut resolver = hirsel_core_materialize::Resolver::default();
         let mut verified = BTreeSet::new();
         let definitions: Vec<_> = image.directory()?.definitions.keys().cloned().collect();
@@ -198,16 +199,56 @@ impl Installed {
             }
         }
         let record = library.publish(&root)?;
+        drop((library, walked, resolver));
+        // A packed dependency partition needs the ELF per-symbol object cuts.
+        let packed_partitions = match target {
+            Target::X86_64Linux => true,
+            Target::Aarch64Linux
+            | Target::Aarch64Darwin
+            | Target::Aarch64Ios
+            | Target::Aarch64IosSim => false,
+        };
+        if packed_partitions
+            && roots
+                .iter()
+                .any(|id| id.major == 1 && matches!(id.name.as_str(), "runner" | "store"))
+        {
+            let llvm = hirsel_llvm_lazy::llvm_library().map_err(io::Error::other)?;
+            let consumer = root
+                .join("lib")
+                .join(llvm.file_name().expect("LLVM library filename"));
+            let side = checked
+                .prebuild_batch(&image)
+                .prebuilt_packed_library(target, &root.join(&directory))
+                .map_err(io::Error::other)?;
+            drop((checked, image));
+            side.lower(Some(&consumer)).map_err(io::Error::other)?;
+        }
         installed.registration.select(
             triple,
             PreparedSelection {
-                image: image.identity,
+                image: image_id,
                 record,
                 directory,
             },
         );
         installed.registration.write(&root)?;
         Ok(record)
+    }
+
+    pub(crate) fn packed_library_directories(
+        &self,
+        target: &str,
+        prepared: &[ContentHash],
+    ) -> Vec<PathBuf> {
+        self.registration
+            .prepared
+            .get(target)
+            .into_iter()
+            .flatten()
+            .filter(|row| prepared.binary_search(&row.record).is_ok())
+            .map(|row| self.root.join(&row.directory))
+            .collect()
     }
 }
 

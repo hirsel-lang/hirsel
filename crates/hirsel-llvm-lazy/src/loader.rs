@@ -679,6 +679,7 @@ fn emit(
         match lend {
             crate::Lend::None => (&[][..], 0, "", None, None),
             crate::Lend::Borrow(lent) => (lent, 0, "", None, None),
+            crate::Lend::Defer => (&[][..], 0, "", None, Some(defer_part)),
             crate::Lend::Lend { limit, namespace } => {
                 (&[], limit, namespace, Some(lend_bodies), Some(defer_part))
             }

@@ -8,6 +8,7 @@ struct Row {
     identity: Identity,
     children: Result<Vec<Identity>, InstanceStop>,
     held: bool,
+    place_boundary: bool,
     unit: Option<StagedStdUnit>,
     weight: usize,
 }
@@ -18,6 +19,7 @@ impl CheckProduct {
         target: Target,
         plain: Vec<Identity>,
         store: &Store,
+        packed_library: bool,
     ) -> Result<(SideUnits<StagedStdUnit>, Vec<ModuleRoots>), NativeStop> {
         let spool = super::super::object_product::Spool::new(store);
         let image = self.image.as_ref().expect("prebuild of an image");
@@ -54,6 +56,7 @@ impl CheckProduct {
                         identity: id.clone(),
                         children: children.clone(),
                         held: false,
+                        place_boundary: false,
                         unit: None,
                         weight: 0,
                     };
@@ -62,6 +65,16 @@ impl CheckProduct {
                         let prepared = (|| -> io::Result<_> {
                             let ir = instance.transient_ir()?;
                             row.held = held::root(&ir, instance.function);
+                            row.place_boundary = packed_library
+                                && (ir
+                                    .functions
+                                    .iter()
+                                    .any(|f| f.pack_export && f.body.is_some())
+                                    || crate::placement::runner_member(
+                                        &id.definition,
+                                        "prepare_preflight",
+                                        true,
+                                    ));
                             row.weight = ir
                                 .functions
                                 .iter()
@@ -90,7 +103,10 @@ impl CheckProduct {
             }
             // Incomplete or unsupported walks have no fixed code. A program
             // that actually reaches one checks its own full closure.
-            if walk.is_ok() && !rows[index[&root]].held {
+            if let Ok(reached) = walk
+                && !rows[index[&root]].held
+                && (!packed_library || reached.iter().all(|id| !rows[index[id]].place_boundary))
+            {
                 roots.push(root);
             }
         }
@@ -103,12 +119,35 @@ impl CheckProduct {
                 row.unit.take().map(|unit| (id.clone(), unit))
             })
             .collect();
+        let dependencies = packed_library.then(|| {
+            let ordinals: BTreeMap<_, _> = units
+                .keys()
+                .enumerate()
+                .map(|(i, id)| (id, u32::try_from(i).expect("bounded release instances")))
+                .collect();
+            units
+                .keys()
+                .map(|id| {
+                    let mut children: Vec<_> = rows[index[id]]
+                        .children
+                        .as_ref()
+                        .expect("completed root walk")
+                        .iter()
+                        .map(|child| ordinals[child])
+                        .collect();
+                    children.sort_unstable();
+                    children.dedup();
+                    children
+                })
+                .collect()
+        });
         let files = named_rows(units.values().flat_map(|u| &u.files), &files)?;
         Ok((
             SideUnits {
                 roots,
                 units,
                 files,
+                dependencies,
             },
             modules,
         ))

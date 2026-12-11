@@ -1157,13 +1157,13 @@ extern "C" int hirsel_llvm_emit_parts(LLVMModuleRef module, LLVMTargetMachineRef
     bool whole = !unsplittable(m, /*shared=*/true).empty();
     if (!whole && tm.getTargetTriple().isOSBinFormatMachO())
         macho_part_layout(m, tm.getTargetFeatureString());
-    if (lend) {
-        // A library that lends its bodies defines no placeholder (`weak`):
-        // the program's link defines over it, and a lent copy of its contents
-        // would fold. Every other constant the link keeps one of is lent.
+    if (lend || code) {
+        // Deferred library parts share ODR constants across modules. Lending
+        // also drops weak placeholders so borrowed bodies cannot fold their
+        // contents. An outlined library keeps its weak definitions.
         for (GlobalVariable &g : m.globals()) {
             if (g.isDeclaration() || !g.isConstant() || g.hasSection() || g.hasComdat()) continue;
-            if (g.hasWeakAnyLinkage()) {
+            if (lend && g.hasWeakAnyLinkage()) {
                 g.setInitializer(nullptr);
                 g.setLinkage(GlobalValue::ExternalLinkage);
             } else if (g.hasWeakODRLinkage()) {
@@ -1171,6 +1171,8 @@ extern "C" int hirsel_llvm_emit_parts(LLVMModuleRef module, LLVMTargetMachineRef
                 g.setVisibility(GlobalValue::HiddenVisibility);
             }
         }
+    }
+    if (lend) {
         // A library whose target alone has no split (AArch64) is lent from
         // and generated whole: its local functions become hidden globals, as
         // its parts' are, so the names the lent bodies call are the names the

@@ -292,6 +292,11 @@ impl VerifiedRelease {
         let root = self.root();
         let toolchain = self.recipe().toolchain.clone();
         let files = self.recipe().sources.clone();
+        let packed_libraries = if options.backend == Backend::Llvm {
+            packed_libraries(&options.target, &self.recipe().prepared)
+        } else {
+            Vec::new()
+        };
         let body_source = (published.is_some() || retained.is_some()).then(|| Arc::clone(&source));
         drop(self);
         assemble_place_closure(
@@ -308,7 +313,7 @@ impl VerifiedRelease {
             retained,
             body_source,
             None,
-            library,
+            (library, &packed_libraries),
         )
     }
 }
@@ -328,7 +333,7 @@ fn assemble_place_closure(
     mut retained: Option<&mut PlaceLink>,
     body_source: Option<Arc<crate::code_admission::BodySource>>,
     precomputed_facts: Option<BTreeMap<Identity, Arc<place_members::Facts>>>,
-    library: Option<&Path>,
+    (library, packed_libraries): (Option<&Path>, &[PathBuf]),
 ) -> Result<BuildProduct, NativeStop> {
     let memory = crate::assembly_memory::Probe::enabled();
     let schema = Some(serving_recipe.schema);
@@ -489,6 +494,7 @@ fn assemble_place_closure(
         ordered.sort_by_key(|(_, unit)| unit.code.pack);
         let mut units: BTreeMap<Identity, Unit> = BTreeMap::new();
         let mut entered = vec![
+            entry.clone(),
             placement.activation.identity.clone(),
             server_adapter_id,
             install.clone(),
@@ -533,15 +539,26 @@ fn assemble_place_closure(
         drop(body_source);
         drop(phase);
         let phase = crate::meter::trace::span("Place std selection and lowering");
-        let std = std_side(&units, entry, library, &options, files)?;
+        entered.sort();
+        entered.dedup();
+        let std = match crate::native::std_release::packed_library_side(
+            &units,
+            packed_libraries,
+            files,
+            &options,
+            &entered,
+        )? {
+            Some(side) => side,
+            None => std_side(&units, entry, library, &options, files)?,
+        };
         counters.std_lowered = std.lowered;
         drop(phase);
         let phase = crate::meter::trace::span("Place bind program sites");
-        entered.sort();
-        entered.dedup();
         units.retain(|identity, _| {
             identity == entry || entered.contains(identity) || !std.roots.contains(identity)
         });
+        #[cfg(any(test, feature = "native-test-fixtures"))]
+        crate::native::std_release::residual_roots(units.keys());
         crate::working_sets::release_unused_pages();
         let Bindings {
             sources,
@@ -947,6 +964,19 @@ fn installed_std_library(compiler: hirsel_core_ids::CompilerIdentity) -> Option<
         .product(compiler, "std")
         .ok()?
         .map(|image| image.store_root())
+}
+
+fn packed_libraries(target: &str, prepared: &[ContentHash]) -> Vec<PathBuf> {
+    if prepared.is_empty() {
+        return Vec::new();
+    }
+    hirsel_host_tools::compiler_executable()
+        .and_then(|path| crate::installation::Installed::discover(&path))
+        .ok()
+        .flatten()
+        .map_or_else(Vec::new, |install| {
+            install.packed_library_directories(target, prepared)
+        })
 }
 
 pub use hirsel_core_eval::PlaceProgram as EvaluatorPlace;

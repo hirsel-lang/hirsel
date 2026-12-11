@@ -12,9 +12,12 @@ pub struct Trace {
     pub parts: Vec<(ContentHash, ContentHash, Option<ContentHash>)>,
     pub installed_reads: u64,
     pub matched: BTreeMap<Identity, ContentHash>,
+    pub packed_roots: BTreeSet<Identity>,
+    pub residual_roots: BTreeSet<Identity>,
     pub mismatch: Option<Identity>,
     change_site: Option<Identity>,
     require_installed: bool,
+    std_only: bool,
 }
 
 thread_local! {
@@ -36,6 +39,21 @@ pub fn capture_installed<R>(change_site: Option<Identity>, run: impl FnOnce() ->
         },
         run,
     )
+}
+
+pub fn capture_std_only<R>(run: impl FnOnce() -> R) -> (R, Trace) {
+    collect(
+        Trace {
+            std_only: true,
+            require_installed: true,
+            ..Trace::default()
+        },
+        run,
+    )
+}
+
+pub(super) fn std_only() -> bool {
+    TRACE.with_borrow(|trace| trace.as_ref().is_some_and(|trace| trace.std_only))
 }
 
 fn collect<R>(trace: Trace, run: impl FnOnce() -> R) -> (R, Trace) {
@@ -112,6 +130,22 @@ pub(super) fn selected(objects: &[ObjectProduct], installed_reads: u64) {
                     .map(|range| ContentHash::of_bytes(&encode(&range.debug().unwrap()).unwrap()));
                 (object.key, ContentHash::of_bytes(&bytes), debug)
             }));
+        }
+    });
+}
+
+pub(super) fn packed_roots<'a>(roots: impl Iterator<Item = &'a Identity>) {
+    TRACE.with_borrow_mut(|trace| {
+        if let Some(trace) = trace {
+            trace.packed_roots.extend(roots.cloned());
+        }
+    });
+}
+
+pub(in crate::native) fn residual_roots<'a>(roots: impl Iterator<Item = &'a Identity>) {
+    TRACE.with_borrow_mut(|trace| {
+        if let Some(trace) = trace {
+            trace.residual_roots.extend(roots.cloned());
         }
     });
 }
@@ -250,6 +284,7 @@ fn std_adjacency_preserves_reach_after_a_provider_changes() {
             parts: StdParts {
                 key,
                 prebuilt,
+                packed_library: false,
                 instance: Some(root.clone()),
                 store: Some(store.side(key)),
                 exports: vec![BTreeSet::from(["entry".into()])],
