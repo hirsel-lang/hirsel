@@ -17,10 +17,44 @@ fn plain_reader(id: StoreId, opened: u64) -> Result[Reader, Error] {
 }
 
 fn wrap_reader(take inner: read.ReaderState) -> Result[Reader, Error] {
-    match Reader(inner: take inner, retiring: None, app: false, domain: 0) {
+    match Reader(inner: take inner, hydrated: None, retiring: None, app: false, domain: 0) {
         Ok(take opened_reader) => Ok(take opened_reader),
         Error((problem, _)) => Error(Full(Allocation(problem))),
     }
+}
+
+fn resolve_reader_tree(r: Reader, tree: pages.PageTree) -> pages.PageTree {
+    if let Some(_) = view tree.checkpoint {
+        if let Some(slot) = view r.hydrated {
+            let ready_map = latest.read(slot)
+            if let Some(ready) = map.get(ready_map, pages.tree_stamp(tree)) {
+                let empty_collection = match tree.empty_collection {
+                    Some(empty) => Some(arc.share(empty)),
+                    None => None,
+                }
+                return pages.PageTree(
+                    checkpoint: None,
+                    root: arc.share(ready),
+                    inline: tree.inline,
+                    empty_collection: take empty_collection,
+                    replay: clone(tree.replay),
+                    paging: clone(tree.paging),
+                )
+            }
+        }
+    }
+    pages.share_page_tree(tree)
+}
+
+fn hydrate_reader_tree(r: Reader, s: Snapshot) -> Result[pages.PageTree, Error] waits {
+    let resolved = resolve_reader_tree(r, s.roots.collections)
+    if option.is_some(resolved.checkpoint) {
+        return failure_result_from_rep(manifest.hydrate_page_tree(
+            snapshot_checkpoint_dir(s)?,
+            resolved,
+        ))
+    }
+    Ok(take resolved)
 }
 
 fn snapshot_pager(
@@ -143,6 +177,7 @@ pub fn table_identity[K, V](t: Table[K, V]) -> (StoreId, u32) {
 // `domain`: the overlay domain of the open it reads (G-124), 0 outside an overlay.
 pub opaque resource type Reader: send {
     inner: read.ReaderState,
+    hydrated: Option[Latest[Map[u64, Arc[page_layout.Page]]]],
     retiring: Option[Sender[()]],
     app: bool,
     domain: u64
@@ -166,6 +201,7 @@ pub fn reader(db: Db) -> Result[Reader, Error] waits {
         pager.reader_pins(db.pager),
     )?
     if let Some(disk) = view db.disk {
+        r.hydrated = Some(latest.handle(disk.hydrated_holders))
         if let Some(leases) = view disk.leases {
             read.witness_holder(mut r.inner, db.clock, leases.floor, object_sender(disk))
         }
@@ -295,12 +331,7 @@ pub fn open_span_changes(
     let hydrated_collections: Option[
         pages.PageTree,
     ] = if option.is_some(s.roots.collections.checkpoint) {
-        Some(
-            failure_result_from_rep(manifest.hydrate_page_tree(
-                snapshot_checkpoint_dir(s)?,
-                s.roots.collections,
-            ))?,
-        )
+        Some(hydrate_reader_tree(r, s)?)
     } else {
         None
     }
@@ -419,14 +450,7 @@ fn span_part(r: Reader, s: Snapshot, lo: Bytes, hi: Bytes) -> Result[List[Change
         }
         return Ok(take out)
     }
-    let ready_tree = if option.is_some(s.roots.collections.checkpoint) {
-        failure_result_from_rep(manifest.hydrate_page_tree(
-            snapshot_checkpoint_dir(s)?,
-            s.roots.collections,
-        ))?
-    } else {
-        pages.share_page_tree(s.roots.collections)
-    }
+    let ready_tree = hydrate_reader_tree(r, s)?
     let mut cursor = byte_cursor(
         ready_tree,
         Included(failure_result_from_rep(types.copied(lo))?),
@@ -494,7 +518,7 @@ fn count_span(
     low: Bytes,
     high: Bytes,
 ) -> Result[u64, Error] waits {
-    let tree = view s.roots.collections
+    let tree = resolve_reader_tree(r, s.roots.collections)
     if let Some(backing) = view tree.checkpoint {
         if high <= low {
             return Ok(0u64)
@@ -584,7 +608,7 @@ fn open_scan[K, V](
     check_snapshot_table_read(r, s, t.store, t.id, t.catalog_key, t.catalog_page)?
     let low = lower_bytes(t.id, typed_bound(t.key, lo)?, false)?
     let high = lower_bytes(t.id, typed_bound(t.key, hi)?, true)?
-    open_snapshot_rows(s, r.app, t.id, take low, take high, reverse, table_decoder(t))
+    open_snapshot_rows(r, s, r.app, t.id, take low, take high, reverse, table_decoder(t))
 }
 
 pub fn scan[K, V](
@@ -617,7 +641,7 @@ pub fn find[J, K, V, P](
     check_snapshot_index_read(r, s, ix.store, ix.id, ix.catalog_key, ix.catalog_page, ix.public)?
     let low = index_bound(ix.id, ix.key, lo, false)?
     let high = index_bound(ix.id, ix.key, hi, true)?
-    open_snapshot_rows(s, r.app, ix.id, take low, take high, false, index_decoder(ix))
+    open_snapshot_rows(r, s, r.app, ix.id, take low, take high, false, index_decoder(ix))
 }
 
 fn snapshot_scan_step[K, V](
@@ -658,7 +682,8 @@ fn decode_snapshot_next[K, V](
     key: Bytes,
     raw: Bytes,
 ) -> Result[(K, V), Error] waits {
-    if let Some(_) = view s.roots.collections.checkpoint {
+    let tree = resolve_reader_tree(r, s.roots.collections)
+    if let Some(_) = view tree.checkpoint {
         let (take k, take owner) = failure_result_from_rep(read.decode_row_key(decoder, key, raw))?
         if let Some(primary) = view owner {
             let value = snapshot_point(
@@ -679,7 +704,7 @@ fn decode_snapshot_next[K, V](
     failure_result_from_rep(read.decode_snapshot_next(
         r.inner,
         s.lease,
-        s.roots.collections,
+        tree,
         s.open,
         s.branch,
         decoder,
@@ -692,6 +717,29 @@ fn decode_snapshot_next[K, V](
 pub fn next[K, V](r: Reader, mut rows: Rows[K, V]) -> Result[Option[(K, V)], Error] waits {
     if !check_rows_next_pre(r, rows.capture, rows.raw)? {
         return Ok(None)
+    }
+    if option.is_some(rows.capture.roots.collections.checkpoint)
+        && option.is_none(rows.raw.checkpoint) {
+        let resolved = resolve_reader_tree(r, rows.capture.roots.collections)
+        if option.is_none(resolved.checkpoint) {
+            rows.capture.roots.collections = take resolved
+            let (
+                take cursor,
+                done,
+            ) = failure_result_from_rep(read.open_snapshot_rows(
+                rows.capture.roots.collections,
+                rows.raw.source,
+                rows.decoder.table,
+                rows.raw.low,
+                rows.raw.high,
+                rows.raw.reverse,
+            ))?
+            rows.raw.cursor = take cursor
+            rows.raw.done = done
+            if done {
+                return Ok(None)
+            }
+        }
     }
     if let Some(tree) = view rows.capture.roots.collections.checkpoint {
         let d = snapshot_checkpoint_dir(rows.capture)?
@@ -1737,15 +1785,12 @@ fn snapshot_point[R](
     logical: Bytes,
     decode_row: scoped[view] fn(Option[View[Bytes]]) -> Result[R, Error],
 ) -> Result[R, Error] waits {
-    if let Some(tree) = view s.roots.collections.checkpoint {
-        if list.len(logical) >= 4
-            && page_layout.count(page_layout.image_of(s.roots.collections.root)) != 0 {
+    let resolved = resolve_reader_tree(r, s.roots.collections)
+    if let Some(tree) = view resolved.checkpoint {
+        if list.len(logical) >= 4 && page_layout.count(page_layout.image_of(resolved.root)) != 0 {
             let Some(
                 (edge, descriptor),
-            ) = page_layout.collection_slot(
-                s.roots.collections.root,
-                list.slice(logical, 0, 4),
-            ) else {
+            ) = page_layout.collection_slot(resolved.root, list.slice(logical, 0, 4)) else {
                 return decode_row(None)
             }
             let fields = pages.collection_descriptor(descriptor)
@@ -1828,7 +1873,7 @@ fn snapshot_point[R](
         return failure_result_from_rep(read.shared_snapshot_point(
             r.inner,
             s.lease,
-            s.roots.collections,
+            resolved,
             shared,
             s.open,
             s.branch,
@@ -1841,7 +1886,7 @@ fn snapshot_point[R](
     failure_result_from_rep(read.snapshot_point(
         r.inner,
         s.lease,
-        s.roots.collections,
+        resolved,
         s.open,
         s.branch,
         logical,
@@ -1852,6 +1897,7 @@ fn snapshot_point[R](
 }
 
 fn open_snapshot_rows[K, V](
+    r: Reader,
     s: Snapshot,
     app: bool,
     source: u32,
@@ -1860,10 +1906,12 @@ fn open_snapshot_rows[K, V](
     reverse: bool,
     take decoder: RowDecoder[K, V],
 ) -> Result[Rows[K, V], Error] {
+    let mut resolved = clone(s)
+    resolved.roots.collections = resolve_reader_tree(r, resolved.roots.collections)
     let (
         take capture,
         take raw,
-    ) = open_snapshot_rows_raw(s, app, source, decoder.table, take low, take high, reverse)?
+    ) = open_snapshot_rows_raw(resolved, app, source, decoder.table, take low, take high, reverse)?
     Ok(Rows(capture: take capture, raw: take raw, decoder: take decoder))
 }
 

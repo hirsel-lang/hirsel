@@ -520,6 +520,7 @@ fn directory_checkpoint_catalog_lookup(
         next_stamp: record.next_stamp,
         root: ptr,
         cache: None,
+        lease: None,
     )))
     if !has_table(snap, "rows")? || has_table(snap, "missing")? {
         fail("indexed catalog lookup lost its presence or absence result")
@@ -539,6 +540,7 @@ fn directory_checkpoint_catalog_lookup(
         next_stamp: record.next_stamp,
         root: record.branches[0u64].roots.collections,
         cache: None,
+        lease: None,
     )))
     let rd = reader(db)?
     if get(rd, snap, table, 62)? != Some(cold_open_value(62)) || get(rd, snap, table, 64)? != None {
@@ -1667,4 +1669,78 @@ fn directory_default_checkpoint_bytes_capped_at_2_mib(
         fail("default 128 MiB journal_high_water=\(journal_high_water(db)) exceeded 2 MiB")
     }
     close(take db)
+}
+
+@test
+fn directory_cold_open_held_and_followed_snapshots_survive_pack_retirement(
+    d: Dir,
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+) -> Result[(), Error] waits {
+    let dir = disk_test_directory(d)
+    let mut options = csim_publication_options()
+    let mut db = open_funded(tasks, dir, c, r, options)?
+    let rows = cold_open_fixture(mut db, 128)?
+    let (_, before_manifest) = read_page_manifest_file(dir)?
+    let old_index_pack = option.unwrap(before_manifest.checkpoint).pack
+    let old_index_name = failure_result_from_rep(manifest.paged_pack_path(old_index_pack))?
+    close(take db)?
+    options.create = false
+    let mut reopened = open_funded(tasks, dir, c, r, options)?
+    if !has_lazy_checkpoint(reopened) {
+        fail("reopened store did not stay lazy before taking snapshots")
+    }
+    let held = snapshot(reopened)
+    let main_b = main_branch(reopened)
+    let feed = follow(mut reopened, main_b)?
+    let followed_snap = latest.read(feed)
+    let rd = reader(reopened)?
+    if get(rd, held, rows, 0)? != Some(cold_open_value(0))
+        || get(rd, followed_snap, rows, 127)? != Some(cold_open_value(127)) {
+        fail("lazy snapshots read wrong rows before cut")
+    }
+    // Mutate and run two cuts so the old checkpoint index pack is retired and unlinked.
+    for edit_key in [0u64, 1u64] {
+        let written = run(
+            mut reopened,
+            Some(10000000),
+            (copy_env(rows), copy_env(edit_key)),
+            fn(mut tx, env) -> Result[(), Error] {
+                put(mut tx, env.0, env.1, cold_open_value(env.1 + 1000))?
+                Ok(())
+            },
+        )?
+        let Committed(_) = written else {
+            fail("mutation after lazy open refused")
+        }
+        let _ = checkpoint(mut reopened)?
+    }
+    match host.stat(dir, old_index_name) {
+        Error(NotFound) => (),
+        _ => fail("old checkpoint index pack \(old_index_name) was not retired and unlinked"),
+    }
+    // Both pre-cut lazy snapshots (held and followed) must still read their captured rows.
+    if get(rd, held, rows, 0)? != Some(cold_open_value(0))
+        || get(rd, held, rows, 127)? != Some(cold_open_value(127))
+        || get(rd, followed_snap, rows, 0)? != Some(cold_open_value(0))
+        || get(rd, followed_snap, rows, 127)? != Some(cold_open_value(127)) {
+        fail("pre-cut lazy snapshot lost its rows after checkpoint pack retirement")
+    }
+    let mut iter = scan(rd, held, rows, Included(0u64), Included(3u64))?
+    let mut seen = 0u64
+    while let Some((k, v)) = next(rd, mut iter)? limit 8 {
+        if v != cold_open_value(k) {
+            fail("scan through pre-cut lazy snapshot returned wrong value")
+        }
+        seen += 1
+    }
+    if seen != 4 {
+        fail("scan through pre-cut lazy snapshot saw \(seen) rows, expected 4")
+    }
+    let fresh = latest.read(feed)
+    if get(rd, fresh, rows, 0)? != Some(cold_open_value(1000)) {
+        fail("follower feed did not advance to the committed row")
+    }
+    close(take reopened)
 }
