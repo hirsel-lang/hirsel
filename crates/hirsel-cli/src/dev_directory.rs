@@ -264,7 +264,7 @@ impl Directory {
         wsl_storage::reject_destination(&stores_path, "Store")?;
         let stores = crate::launcher::private_dir(stores_path)?;
         let selected = current(&stores)?;
-        let (store, store_dir) = if let Some(supplied) = supplied {
+        let (store, store_dir, retire_below) = if let Some(supplied) = supplied {
             let supplied = resolve(&std::path::absolute(supplied)?)?;
             check_overlap(&supplied, &compiler)?;
             check_overlap(&supplied, &root)?;
@@ -285,7 +285,7 @@ impl Directory {
                     format!("{} is a dev-owned store generation", supplied.display()).into(),
                 );
             }
-            (supplied, dir)
+            (supplied, dir, selected)
         } else if let Some(number) = selected.filter(|_| !fresh) {
             let path = stores.join(number.to_string());
             let dir = open_dir(&path)?;
@@ -293,7 +293,7 @@ impl Directory {
             if !owned(&dir, &path)? {
                 return Err(format!("{} is not a dev-owned store", path.display()).into());
             }
-            (path, dir)
+            (path, dir, Some(number))
         } else {
             wsl_storage::reject_opened(&stores, "Store parent", &open_dir(&stores)?)?;
             let (number, path) = next_directory(&stores)?;
@@ -304,7 +304,7 @@ impl Directory {
                 &stores.join("current"),
                 format!("{number}\n").as_bytes(),
             )?;
-            (path, dir)
+            (path, dir, Some(number))
         };
         if let Some(sources) = sources {
             for source in sources {
@@ -347,14 +347,14 @@ impl Directory {
         if let Ok(locator) = directory.load() {
             directory.sweep_orphan_generations(&locator.generations());
         }
-        if !fresh && let (Some(sources), Some(selected)) = (sources, selected) {
+        if let (Some(sources), Some(cutoff)) = (sources, retire_below) {
             for entry in fs::read_dir(&stores)? {
                 let entry = entry?;
                 if entry
                     .file_name()
                     .to_str()
                     .and_then(decimal)
-                    .is_some_and(|n| n < selected)
+                    .is_some_and(|n| n < cutoff)
                 {
                     let path = entry.path();
                     if !sources
@@ -817,6 +817,56 @@ mod tests {
         assert!(kept_present, "kept Generation must stay on disk");
         assert!(pruned_ok, "superseded generations must be pruned");
         assert!(fresh_swept, "fresh reopen should sweep abandoned gen/*");
+    }
+
+    #[test]
+    fn fresh_open_with_sources_retires_prior_generations() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let server = root.join("server");
+        fs::create_dir(&server).unwrap();
+        let runtime = hirsel_host_tools::runtime_directory("hirsel-dev").unwrap();
+
+        let first = Directory::open(&server, None, false, Some(&[])).unwrap();
+        let store1 = first.store.clone();
+        let (dev1, ino1) = id(&first.store_dir).unwrap();
+        let lock1 = runtime.join(format!("{dev1}-{ino1}.lock"));
+        drop(first);
+
+        let second = Directory::open(&server, None, true, Some(&[])).unwrap();
+        let store2 = second.store.clone();
+        let (dev2, ino2) = id(&second.store_dir).unwrap();
+        let lock2 = runtime.join(format!("{dev2}-{ino2}.lock"));
+        let store1_gone = !store1.exists();
+        let lock1_gone = !lock1.exists();
+        drop(second);
+
+        let third = Directory::open(&server, None, true, Some(&[])).unwrap();
+        let (dev3, ino3) = id(&third.store_dir).unwrap();
+        let lock3 = runtime.join(format!("{dev3}-{ino3}.lock"));
+        let store2_gone = !store2.exists();
+        let lock2_gone = !lock2.exists();
+        drop(third);
+
+        let _ = fs::remove_file(&lock1);
+        let _ = fs::remove_file(&lock2);
+        let _ = fs::remove_file(&lock3);
+        assert!(
+            store1_gone,
+            "--fresh should retire prior store generation 1"
+        );
+        assert!(
+            lock1_gone,
+            "--fresh should unlink prior store 1 supervisor lock"
+        );
+        assert!(
+            store2_gone,
+            "second --fresh should retire prior store generation 2"
+        );
+        assert!(
+            lock2_gone,
+            "second --fresh should unlink prior store 2 supervisor lock"
+        );
     }
 }
 

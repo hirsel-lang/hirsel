@@ -761,23 +761,28 @@ fn package_dev_s1_store_ownership() {
     let mut original = fixture.dev("original", &[]);
     original.wait_for(PUBLIC);
     original.stop();
+    let lock_dir = |p: &Path| {
+        let f = File::open(p).unwrap();
+        // SAFETY: descriptor points to this test's store directory.
+        assert_eq!(
+            unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        f
+    };
     let store = fixture.store();
-    let lock = File::open(&store).unwrap();
+    let lock = lock_dir(&store);
     let inode = lock.metadata().unwrap().ino();
-    // SAFETY: this descriptor points to this test's store lock.
-    assert_eq!(
-        unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
-        0
-    );
     let mut fresh = fixture.dev("fresh", &["--fresh"]);
     fresh.wait_for(PUBLIC);
     fresh.stop();
+    let stores = store.parent().unwrap();
+    let new_store = stores.join("2");
+    let lock2 = lock_dir(&new_store);
     let mut second_fresh = fixture.dev("fresh-again", &["--fresh"]);
     second_fresh.wait_for(PUBLIC);
     second_fresh.stop();
-
-    let stores = store.parent().unwrap();
-    let new_store = stores.join("2");
+    drop(lock2);
     fs::rename(&new_store, stores.join("4")).unwrap();
     fs::rename(stores.join("3"), stores.join("5")).unwrap();
     fixture.law.write(

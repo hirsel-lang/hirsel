@@ -609,3 +609,176 @@ fn place_http_fallback_dir_serves_assets_precedence_and_readonly(
     let _ = quiet(reports)
     Ok(())
 }
+
+type FallbackBurstJob: send {
+    n: Net,
+    clock: Clock,
+    addr: Addr,
+    path: String,
+    expected_body: Bytes,
+    ready: Sender[()],
+    release: Receiver[()],
+}
+
+fn run_fallback_burst_client(take job: FallbackBurstJob) -> Result[(), String] waits {
+    let FallbackBurstJob(
+        n,
+        clock,
+        addr,
+        path: take path,
+        expected_body: take expected_body,
+        ready: take ready,
+        release: take release,
+    ) = take job
+    let until = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 5000u64))
+    let Ok(take socket) = host.connect(n, addr, until) else {
+        let _ = channel.try_send(ready, ())
+        return Error("connect failed")
+    }
+    let (take read_half, take write_half) = net.split(take socket)
+    let mut input = take read_half
+    let mut output = take write_half
+    let mut req = string.from("GET ")
+    string.push(mut req, path)
+    string.push(mut req, " HTTP/1.1\r\nHost: view.local\r\n\r\n")
+    let raw_req = string.into_bytes(take req)
+    if result.unwrap(host.send_pair(mut output, raw_req, b"", until)) != list.len(raw_req) {
+        let _ = channel.try_send(ready, ())
+        return Error("short request write")
+    }
+    let mut received: Bytes = list.with_capacity(4096u64)
+    let mut header_end = 0u64
+    let mut ok = false
+    loop {
+        let available = list.capacity(received) - list.len(received)
+        if available == 0u64 {
+            break
+        }
+        let got = match host.recv_bounded(mut input, mut received, available, until) {
+            Ok(count) => count,
+            Error(_) => break,
+        }
+        if got == 0u64 {
+            break
+        }
+        if header_end == 0u64 {
+            let len = list.len(received)
+            if len >= 4u64 {
+                for i in 0u64 .. len - 3u64 {
+                    if received[i] == b'\r'
+                        && received[i + 1u64] == b'\n'
+                        && received[i + 2u64] == b'\r'
+                        && received[i + 3u64] == b'\n' {
+                        header_end = i + 4u64
+                        break
+                    }
+                }
+            }
+        }
+        if header_end != 0u64 {
+            if !bytes_contains(list.slice(received, 0u64, header_end), b"HTTP/1.1 200") {
+                break
+            }
+            if list.len(received) - header_end >= list.len(expected_body) {
+                ok = list.slice(received, header_end, header_end + list.len(expected_body))
+                    == expected_body
+                break
+            }
+        }
+    }
+    // Hold the keep-alive socket open until all peers finish, matching browser tab bursts.
+    let _ = channel.try_send(ready, ())
+    let _ = channel.receive_until(release, until)
+    if !ok {
+        let head_len = order.min(list.len(received), 64u64)
+        let mut head: Bytes = list.with_capacity(head_len)
+        list.append(mut head, list.slice(received, 0u64, head_len))
+        let preview = match string.from_utf8(take head) {
+            Ok(take text) => take text,
+            Error(_) => string.from("<non-utf8>"),
+        }
+        return Error("expected 200 with asset body, got: \(preview)")
+    }
+    Ok(())
+}
+
+/// bug: `runner.fallback_http` capped `sockets_max`/`http_max`/`conns_max`/`ip_sockets_max` at 8,
+/// causing 5+ simultaneous browser tabs fetching static assets (`studio.js`, `studio.css`) over
+/// HTTP/1.1 keep-alive from loopback to hit spurious HTTP 503 refusals.
+/// oracle: 12 concurrent keep-alive static-asset requests through `runner.fallback_http` all
+/// return `200 OK` with exact bodies and zero `503`s.
+@test
+fn place_http_fallback_concurrent_asset_burst_returns_200(
+    d: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    n: Net,
+    trace_sink: Telemetry,
+) -> Result[(), ()] waits {
+    result.unwrap(host.mkdir(d, "dist"))
+    let js_body = b"export const studio = 'ready';\n"
+    let css_body = b".studio { display: grid; }\n"
+    fallback_dir_write(d, "dist/studio.js", js_body)
+    fallback_dir_write(d, "dist/studio.css", css_body)
+    let (report, reports): (Sender[u64], Receiver[u64]) = channel.new(16u64)
+    let (err, _) = provide.stderr(bytes 0, None)
+    let mut config = probe_settings(clock, random, tasks, n, report, true, trace_sink)
+    config.publisher_bytes = Some(8388608u64)
+    config.http = Some(runner.fallback_http(d, "dist", Some(fallback_dir_law_handler), err))
+    let wired = result.unwrap(fixture.start(take config, 5000u64))
+    let address = option.unwrap(fixture.status(wired).addr)
+    let burst = 12u64
+    let (ready_tx, ready_rx): (Sender[()], Receiver[()]) = channel.new(burst)
+    let mut releases: List[Sender[()]] = list.with_capacity(burst)
+    let mut clients: List[Task[Result[(), String]]] = list.with_capacity(burst)
+    for i in 0u64 .. burst {
+        let (rel_tx, rel_rx): (Sender[()], Receiver[()]) = channel.new(1u64)
+        let (path, expected) = if i % 2u64 == 0u64 {
+            (string.from("/studio.js"), clone(js_body))
+        } else {
+            (string.from("/studio.css"), clone(css_body))
+        }
+        let job = FallbackBurstJob(
+            n,
+            clock,
+            addr: address,
+            path: take path,
+            expected_body: take expected,
+            ready: channel.sender(ready_tx),
+            release: take rel_rx,
+        )
+        list.push(mut releases, take rel_tx)
+        list.push(
+            mut clients,
+            task.spawn(tasks, bytes 262144u64, take job, run_fallback_burst_client),
+        )
+    }
+    let until = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 5000u64))
+    for _ in 0u64 .. burst {
+        let _ = channel.receive_until(ready_rx, until)
+    }
+    for rel in releases {
+        let _ = channel.try_send(rel, ())
+    }
+    let mut failures = 0u64
+    let mut first_err = string.new()
+    while list.len(clients) > 0u64 {
+        let client_task = option.unwrap(list.pop(mut clients))
+        match result.unwrap(task.join(take client_task)) {
+            Ok(()) => (),
+            Error(msg) => {
+                if failures == 0u64 {
+                    first_err = string.from(msg)
+                }
+                failures += 1u64
+            },
+        }
+    }
+    let _ = result.unwrap(fixture.end(take wired, 5000u64))
+    let _ = quiet(reports)
+    if failures != 0u64 {
+        fail("fallback burst had \(failures) failed requests (first: \(first_err))")
+    }
+    Ok(())
+}

@@ -155,7 +155,18 @@ impl LocalBucketProcess {
         }
         let trimmed = line.trim();
         let Some(rest) = trimmed.strip_prefix("READY ") else {
-            return Err(format!("local_bucket startup failed: {trimmed}").into());
+            if trimmed.contains("NewStore(") {
+                return Err(format!(
+                    "local_bucket startup failed for {}: {trimmed}; run `hirsel dev --fresh` or choose a new `--store` directory",
+                    bucket_dir.display()
+                )
+                .into());
+            }
+            return Err(format!(
+                "local_bucket startup failed for {}: {trimmed}",
+                bucket_dir.display()
+            )
+            .into());
         };
         let Some((port_s, ep)) = rest.split_once(' ') else {
             return Err(format!("malformed READY line from local_bucket: {trimmed}").into());
