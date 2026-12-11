@@ -566,20 +566,22 @@ pub(super) fn homed_slot_needs_storage_live(module: &Module, body: &Body, homed:
                         .enumerate()
                     {
                         let Arg::Address(a) = *arg else { continue };
-                        match k.checked_sub(dest).map(|k| sig.params.get(k + skip)) {
-                            None
-                            | Some(Some(Param::Address {
-                                loan: Loan::Mut, ..
-                            })) => {
-                                if let Some(c) = whole_cand[a.index()] {
-                                    cur[c] = 0;
-                                }
-                            }
-                            _ => {
-                                if check && uses_bad(cur, a) {
-                                    return true;
-                                }
-                            }
+                        // As in `wf::own`: the dest is a result write; every
+                        // other place argument, a `mut` loan included, is a use
+                        // first, and a `mut` loan then rewrites the place.
+                        let param = k.checked_sub(dest).map(|k| sig.params.get(k + skip));
+                        if param.is_some() && check && uses_bad(cur, a) {
+                            return true;
+                        }
+                        if matches!(
+                            param,
+                            None | Some(Some(Param::Address {
+                                loan: Loan::Mut,
+                                ..
+                            }))
+                        ) && let Some(c) = whole_cand[a.index()]
+                        {
+                            cur[c] = 0;
                         }
                     }
                 }

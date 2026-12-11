@@ -669,6 +669,72 @@ b2:
     assert_eq!(plan.err(), Some(Refusal::LiveAddress));
 }
 
+/// Regression for `f28640` (`hirsel.ai/s3@1/s3/lane_loop`, `b98: a296:
+/// parameter 1.12 is used where it may be dropped`): each trip of a receive
+/// loop begins the message slot with `StorageLive`, receives into it through
+/// a `mut` loan and moves the message out. `wf::own` checks a `mut` loan as a
+/// use of the place, so the homed slot needs the deleted `StorageLive` and
+/// returnable lowering refuses the body. Without the back edge it is homed.
+#[test]
+fn homed_receive_loop_moving_its_message_out_refuses_cleanly() {
+    let source = |back: &str| {
+        format!(
+            r#"core v1
+type t0 = own "Msg" {{ a: u64, b: u64 }}
+sig g0 = (borrow view(token receiver), bool) -> ()
+sig g1 = (borrow view(token receiver), &mut t0) -> (bool)
+inst n0 = p@0/m/drain [] []
+fn f0 = n0 g0 {{
+  slot s0 = t0
+  slot s1 = t0
+  addr a0 = s0 : t0
+  addr a1 = s1 : t0
+b0(v0: ptr(token receiver), v1: bool):
+  jump b1
+b1:
+  live s0
+  address a0
+  v2: bool = call rt.receive[t0] g1 (v0, &a0)
+  live s1
+  address a1
+  copy a1, a0, whole move
+  drop a1 t0
+  dead s1
+  dead s0
+  branch v1, {back}, b2
+b2:
+  return
+}}
+"#
+        )
+    };
+    let shape_of = |back: &str| {
+        let module = crate::text::parse(&source(back)).unwrap();
+        crate::wf::module(&module).unwrap();
+        let recipes = hirsel_core_layout::compute(&module.types).unwrap();
+        let body = module.functions[0].body.as_ref().unwrap();
+        let no = [false];
+        let transfers = BTreeSet::new();
+        let calling = sites::Calling {
+            ok: &no,
+            owned: &no,
+            transfers: &transfers,
+        };
+        let waits = sites::sites_of(body, calling, true);
+        shape::shape(
+            &module,
+            &recipes,
+            body,
+            &module.signatures[0],
+            waits,
+            &BTreeMap::new(),
+        )
+        .err()
+    };
+    assert_eq!(shape_of("b2"), None);
+    assert_eq!(shape_of("b1"), Some(Refusal::LiveAddress));
+}
+
 /// Regression for `f26275`: passing a loop-local composite slot to `rt.send`
 /// (which takes the item by `Loan::Take` without retaining its address) must
 /// not mark the slot as escaping into the returnable frame record when it is
