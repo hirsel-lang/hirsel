@@ -146,9 +146,18 @@ pub(super) fn write(
     linked_sites: bool,
 ) -> Result<Tables> {
     let mut requirements = Vec::new();
-    for p in plan.parameters {
-        requirements.extend_from_slice(&u64::from(p.kind() as u8).to_le_bytes());
-        requirements.extend_from_slice(&p.requirement_index().to_le_bytes());
+    for (i, p) in plan.parameters.iter().enumerate() {
+        if plan.slot_is_sim_net(i, p.kind()) || plan.slot_is_sim_fs(i, p.kind()) {
+            // Virtual world-level Net/Dir grants are bound inside the adapter; keep
+            // the requirement slot count aligned without requiring host Net rules or openat2.
+            requirements.extend_from_slice(
+                &u64::from(hirsel_core_ids::launch::GrantKind::Args as u8).to_le_bytes(),
+            );
+            requirements.extend_from_slice(&0u64.to_le_bytes());
+        } else {
+            requirements.extend_from_slice(&u64::from(p.kind() as u8).to_le_bytes());
+            requirements.extend_from_slice(&p.requirement_index().to_le_bytes());
+        }
     }
     let parameters = bytes(object, None, requirements, 8)?;
     let loader_pools: Vec<&str> = hirsel_core_net::bound_loader_pools(plan.parameters).collect();

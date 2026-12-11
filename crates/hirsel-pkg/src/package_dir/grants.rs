@@ -194,6 +194,12 @@ impl Grants {
         } else if value == "SimDir" {
             self.directories
                 .push(hirsel_core_ids::launch::SIM_DIR_SLOT.to_owned());
+        } else if value == "SimFs" {
+            self.sim_providers.fs = Some(crate::grant::SimFs);
+            self.directories
+                .push(hirsel_core_ids::launch::SIM_FS_SLOT.to_owned());
+        } else if value == "SimNet" {
+            self.sim_providers.net = Some(crate::grant::SimNet);
         } else if value == "SimTelemetry" {
             self.sim_providers.telemetry = Some(crate::grant::SimTelemetry);
         } else if value == "Env" {
@@ -220,7 +226,9 @@ impl Grants {
         for (kind, present) in [
             (
                 Kind::Net,
-                !self.net_rules.is_empty() || !self.unix_roots.is_empty(),
+                !self.net_rules.is_empty()
+                    || !self.unix_roots.is_empty()
+                    || self.sim_providers.net.is_some(),
             ),
             (Kind::Env, self.env.is_some()),
             (Kind::Clock, self.sim_providers.clock.is_some()),

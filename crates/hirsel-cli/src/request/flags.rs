@@ -9,6 +9,7 @@ use hirsel_test_runner::test_run::Engine;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
+pub(super) mod sim;
 
 #[derive(Default)]
 pub(super) struct CompilerFlags {
@@ -43,6 +44,7 @@ pub(super) struct CompilerFlags {
     pub(super) corpus_path: Option<PathBuf>,
     pub(super) test_seeds: Option<u64>,
     pub(super) test_seed: Option<u64>,
+    pub(super) sim_flags: sim::SimCliFlags,
     pub(super) backend: Option<Backend>,
     pub(super) release: bool,
     pub(super) opt_goal: Option<hirsel_core_ids::CodegenProfile>,
@@ -224,6 +226,13 @@ impl CompilerFlags {
                     flags.test_seed =
                         Some(value.parse::<u64>().map_err(|_| "--seed expects a u64")?);
                 }
+                opt @ (Opt::SimSkew(_)
+                | Opt::SimStrategy(_)
+                | Opt::SimMinimize
+                | Opt::NoSimMinimize
+                | Opt::SimReplay(_)
+                | Opt::AllowBuildDrift
+                | Opt::AllowHostGrants) => flags.sim_flags.handle(opt)?,
                 Opt::ExpectVerdict(value) => flags.expect_verdict = Some(value),
                 Opt::Diagnose => flags.diagnose = true,
                 Opt::Install(value) => flags.install_root = Some(PathBuf::from(value)),
@@ -957,40 +966,3 @@ fn root_budget_edit(
 
 #[cfg(test)]
 mod tests;
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn publish_product(
-    compiler: hirsel_core_ids::CompilerIdentity,
-    root: &std::path::Path,
-    std: bool,
-    target: &str,
-    runtime: Option<PathBuf>,
-    mut additional_runtimes: BTreeMap<Flavour, PathBuf>,
-    link_kit: Option<&std::path::Path>,
-    exec_helper: Option<&std::path::Path>,
-    consumer_compiler: Option<&std::path::Path>,
-    consumer_llvm: Option<&std::path::Path>,
-    meter: &mut hirsel_core_driver::Meter,
-) -> std::io::Result<hirsel_core_driver::PackageProduct> {
-    if let Some(path) = runtime {
-        additional_runtimes.insert(Flavour::PLAIN, path);
-    }
-    let runtimes = additional_runtimes
-        .iter()
-        .map(|(flavour, path)| (*flavour, (path.as_path(), target)))
-        .collect();
-    let consumer = hirsel_core_driver::installation::InstallConsumer {
-        compiler: consumer_compiler,
-        llvm: consumer_llvm,
-    };
-    hirsel_core_driver::installation::publish_product(
-        compiler,
-        root,
-        std,
-        runtimes,
-        link_kit,
-        exec_helper,
-        consumer,
-        meter,
-    )
-}

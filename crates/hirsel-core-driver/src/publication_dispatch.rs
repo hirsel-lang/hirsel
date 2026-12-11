@@ -220,6 +220,7 @@ fn module_options(
         env_patterns: None,
         entry_providers: Vec::new(),
         sim_providers: hirsel_pkg::grant::SimProviders::default(),
+        sim_config: None,
         logical_charge_report: None,
         sizing: None,
         test_sweep: None,

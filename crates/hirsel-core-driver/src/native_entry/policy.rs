@@ -56,6 +56,7 @@ pub fn policy(options: &NativeOptions) -> Policy<'_> {
         workers: _,
         law_timing: _,
         sim_providers: _,
+        sim_config: _,
         // Not link-plan inputs of the entry. A caller that reads one keys it
         // beside the policy (the test pass key, `request_record::native_tuple`).
         instance_limit: _,

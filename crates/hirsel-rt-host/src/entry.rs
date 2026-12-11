@@ -27,7 +27,7 @@ pub use foreign::{hirsel_core_os_run_foreign_with_sources, hirsel_core_os_run_fo
 #[path = "entry_output.rs"]
 mod output;
 #[path = "entry_scope.rs"]
-mod scope;
+pub(crate) mod scope;
 pub(crate) use scope::Scope;
 use scope::run_with_sources_and_probe;
 pub use scope::{host_sources, launch_host};

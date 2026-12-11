@@ -95,6 +95,13 @@ fn forwarded(option: &Opt) -> bool {
         | Opt::Sim
         | Opt::SimSeed(_)
         | Opt::SimSeeds(_)
+        | Opt::SimSkew(_)
+        | Opt::SimStrategy(_)
+        | Opt::SimMinimize
+        | Opt::NoSimMinimize
+        | Opt::SimReplay(_)
+        | Opt::AllowBuildDrift
+        | Opt::AllowHostGrants
         | Opt::SeedBase(_)
         | Opt::Release
         | Opt::DebugLines(_)

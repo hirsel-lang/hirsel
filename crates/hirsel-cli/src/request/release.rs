@@ -9,7 +9,81 @@ use hirsel_core_driver::{
     native::recipe_build::{PlaceLink, PlacePublication, Publication},
 };
 use hirsel_core_ids::ContentHash;
+use std::collections::BTreeMap;
 use std::time::Duration;
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resolve_product(
+    compiler: hirsel_core_ids::CompilerIdentity,
+    store: &Path,
+    install_root: Option<&Path>,
+    std: bool,
+    target: &str,
+    runtime: Option<PathBuf>,
+    additional_runtimes: BTreeMap<hirsel_core_driver::installation::Flavour, PathBuf>,
+    link_kit: Option<&Path>,
+    exec_helper: Option<&Path>,
+    consumer_compiler: Option<&Path>,
+    consumer_llvm: Option<&Path>,
+    meter: &mut Meter,
+) -> std::io::Result<hirsel_core_driver::PackageProduct> {
+    if let Some(root) = install_root {
+        publish_product(
+            compiler,
+            root,
+            std,
+            target,
+            runtime,
+            additional_runtimes,
+            link_kit,
+            exec_helper,
+            consumer_compiler,
+            consumer_llvm,
+            meter,
+        )
+    } else if std {
+        hirsel_core_driver::PackageProduct::bundled_std(compiler, store, meter)
+    } else {
+        hirsel_core_driver::PackageProduct::bundled(compiler, store, meter)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn publish_product(
+    compiler: hirsel_core_ids::CompilerIdentity,
+    root: &Path,
+    std: bool,
+    target: &str,
+    runtime: Option<PathBuf>,
+    mut additional_runtimes: BTreeMap<hirsel_core_driver::installation::Flavour, PathBuf>,
+    link_kit: Option<&Path>,
+    exec_helper: Option<&Path>,
+    consumer_compiler: Option<&Path>,
+    consumer_llvm: Option<&Path>,
+    meter: &mut Meter,
+) -> std::io::Result<hirsel_core_driver::PackageProduct> {
+    if let Some(path) = runtime {
+        additional_runtimes.insert(hirsel_core_driver::installation::Flavour::PLAIN, path);
+    }
+    let runtimes = additional_runtimes
+        .iter()
+        .map(|(flavour, path)| (*flavour, (path.as_path(), target)))
+        .collect();
+    let consumer = hirsel_core_driver::installation::InstallConsumer {
+        compiler: consumer_compiler,
+        llvm: consumer_llvm,
+    };
+    hirsel_core_driver::installation::publish_product(
+        compiler,
+        root,
+        std,
+        runtimes,
+        link_kit,
+        exec_helper,
+        consumer,
+        meter,
+    )
+}
 
 pub(super) fn dev_dedicated_reason(
     product: &CheckProduct,

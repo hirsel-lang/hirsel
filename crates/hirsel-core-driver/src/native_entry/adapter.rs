@@ -64,6 +64,8 @@ pub(super) fn emit(
             let sim_telemetry = kind == GrantKind::Telemetry
                 && (provider.is_some_and(|p| p.is_sim_telemetry())
                     || plan.entry_providers.is_empty() && plan.sim_providers.telemetry.is_some());
+            let sim_net = plan.slot_is_sim_net(i, kind);
+            let sim_fs = plan.slot_is_sim_fs(i, kind);
             let arg = if let Some(clock) = sim_clock {
                 let mono = f.constant(clock.start_mono_ns);
                 let wall = f.constant(clock.start_wall_ms);
@@ -76,6 +78,10 @@ pub(super) fn emit(
                 // once the process's records take Sim stamps.
                 let host = f.load(I64, grants, (i * 8) as i32);
                 f.value_call("hirsel_core_entry_sim_telemetry", I64, &[params[0], host])?
+            } else if sim_net {
+                f.value_call("hirsel_core_entry_sim_net", I64, &[params[0]])?
+            } else if sim_fs {
+                f.value_call("hirsel_core_entry_sim_fs", I64, &[params[0]])?
             } else {
                 f.load(I64, grants, (i * 8) as i32)
             };

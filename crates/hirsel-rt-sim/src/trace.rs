@@ -7,7 +7,7 @@ use crate::{
 };
 use hirsel_core_ids::ContentHash;
 use hirsel_rt_kernel::sim_hooks::{CrossingPoint, SimObjectId, SimUnitId};
-use std::fmt;
+use std::{collections::BTreeMap, fmt};
 
 /// Choice kind recorded in a verbose `SimDecision` trace entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,6 +32,8 @@ pub struct SimDecision {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SimTraceRecorder {
     decisions: Vec<u16>,
+    sparse_overrides: BTreeMap<u64, u16>,
+    skew_events: BTreeMap<u64, u64>,
     events: Vec<SimDecision>,
     record_events: bool,
     last_unit: Option<SimUnitId>,
@@ -43,6 +45,8 @@ impl SimTraceRecorder {
     pub fn compact() -> Self {
         Self {
             decisions: Vec::new(),
+            sparse_overrides: BTreeMap::new(),
+            skew_events: BTreeMap::new(),
             events: Vec::new(),
             record_events: false,
             last_unit: None,
@@ -54,6 +58,8 @@ impl SimTraceRecorder {
     pub fn verbose() -> Self {
         Self {
             decisions: Vec::new(),
+            sparse_overrides: BTreeMap::new(),
+            skew_events: BTreeMap::new(),
             events: Vec::new(),
             record_events: true,
             last_unit: None,
@@ -65,12 +71,17 @@ impl SimTraceRecorder {
         &mut self,
         step: u64,
         chosen_index: usize,
+        greedy_index: usize,
         eligible_count: usize,
         chosen_move: SimMove,
         delta_ns: u64,
     ) {
+        let decision_cursor = self.decisions.len() as u64;
         let idx = u16::try_from(chosen_index).unwrap_or(u16::MAX);
         self.decisions.push(idx);
+        if eligible_count > 1 && chosen_index != greedy_index {
+            self.sparse_overrides.insert(decision_cursor, idx);
+        }
         if let SimMove::RunUnit(u) = chosen_move {
             if self.last_unit.is_some_and(|prev| prev != u) {
                 self.preemptions += 1;
@@ -96,8 +107,12 @@ impl SimTraceRecorder {
         remaining_count: usize,
         at_world_ns: u64,
     ) {
+        let decision_cursor = self.decisions.len() as u64;
         let idx = u16::try_from(chosen_index).unwrap_or(u16::MAX);
         self.decisions.push(idx);
+        if remaining_count > 1 && chosen_index != 0 {
+            self.sparse_overrides.insert(decision_cursor, idx);
+        }
         if self.record_events {
             self.events.push(SimDecision {
                 step,
@@ -109,8 +124,23 @@ impl SimTraceRecorder {
         }
     }
 
+    /// Record a non-zero crossing-point clock skew draw at `crossing_step`.
+    pub fn record_skew(&mut self, crossing_step: u64, delta_ns: u64) {
+        if delta_ns > 0 {
+            self.skew_events.insert(crossing_step, delta_ns);
+        }
+    }
+
     pub fn decisions(&self) -> &[u16] {
         &self.decisions
+    }
+
+    pub fn sparse_overrides(&self) -> &BTreeMap<u64, u16> {
+        &self.sparse_overrides
+    }
+
+    pub fn skew_events(&self) -> &BTreeMap<u64, u64> {
+        &self.skew_events
     }
 
     pub fn events(&self) -> &[SimDecision] {
@@ -124,6 +154,11 @@ impl SimTraceRecorder {
     /// Convert recorded decisions into a dense replay `SimScript`.
     pub fn to_script(&self) -> SimScript {
         SimScript::dense(self.decisions.clone())
+    }
+
+    /// Convert recorded non-greedy decisions into a sparse replay `SimScript`.
+    pub fn to_sparse_script(&self) -> SimScript {
+        SimScript::sparse(self.sparse_overrides.clone())
     }
 
     /// Compute a deterministic BLAKE3 digest of the recorded decision sequence

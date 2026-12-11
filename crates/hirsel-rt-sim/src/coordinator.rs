@@ -115,6 +115,9 @@ pub struct SimCoordinator {
     pub crossing_log: Vec<CrossingRecord>,
     /// Optional compact decision recorder for replay & S4 schedule minimization.
     pub recorder: Option<SimTraceRecorder>,
+    /// Optional explicit crossing-point skew map (`crossing_step -> delta_ns`) for
+    /// minimized `--sim-replay` runs; absent crossing steps use `0ns`.
+    explicit_skew: Option<BTreeMap<u64, u64>>,
     /// Pending crossing-point clock skew accumulated since the previous recorded decision.
     pending_delta_ns: u64,
     /// Fast `UnitKey` -> `SimUnitId` lookup (never iterated for scheduling order).
@@ -160,6 +163,7 @@ impl SimCoordinator {
             world: SimWorld::new(root_seed),
             crossing_log: Vec::new(),
             recorder: None,
+            explicit_skew: None,
             pending_delta_ns: 0,
             key_to_unit: HashMap::new(),
             unit_to_key: BTreeMap::new(),
@@ -235,6 +239,12 @@ impl SimCoordinator {
         } else {
             SimTraceRecorder::compact()
         });
+    }
+
+    /// Install an explicit crossing-point clock-skew override map (`crossing_step -> delta_ns`).
+    /// When installed, crossing steps absent from `skew_overrides` receive `0ns` skew.
+    pub fn set_explicit_skew(&mut self, skew_overrides: BTreeMap<u64, u64>) {
+        self.explicit_skew = Some(skew_overrides);
     }
 
     pub fn alloc_unit_id(&mut self) -> SimUnitId {
@@ -504,10 +514,21 @@ impl SimCoordinator {
             last_crossing: self.last_crossing,
             overdue_lanes: &overdue,
         };
+        let greedy_ix = self
+            .last_unit
+            .and_then(|u| eligible.iter().position(|&m| m == SimMove::RunUnit(u)))
+            .unwrap_or(0);
         let (ix, chosen) = self.chooser.pick(&ctx)?;
         let delta_ns = std::mem::take(&mut self.pending_delta_ns);
         if let Some(recorder) = self.recorder.as_mut() {
-            recorder.record(self.step_count, ix, eligible.len(), chosen, delta_ns);
+            recorder.record(
+                self.step_count,
+                ix,
+                greedy_ix,
+                eligible.len(),
+                chosen,
+                delta_ns,
+            );
         }
         Some(chosen)
     }
@@ -593,8 +614,17 @@ impl SimCoordinator {
         if self.live_unit_count() <= 1 || self.profile.skew_mode == SkewMode::Off {
             return None;
         }
-        let delta_ns = self.world.clock.draw_skew_delta_ns(self.profile.skew_mode);
+        let delta_ns = if let Some(explicit) = &self.explicit_skew {
+            explicit.get(&self.step_count).copied().unwrap_or(0)
+        } else {
+            self.world.clock.draw_skew_delta_ns(self.profile.skew_mode)
+        };
         self.pending_delta_ns = self.pending_delta_ns.saturating_add(delta_ns);
+        if let Some(recorder) = self.recorder.as_mut()
+            && delta_ns > 0
+        {
+            recorder.record_skew(self.step_count, delta_ns);
+        }
         if delta_ns == 0 {
             return None;
         }

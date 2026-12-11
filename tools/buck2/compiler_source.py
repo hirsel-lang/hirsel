@@ -50,6 +50,10 @@ def lists(reads, root: pathlib.Path) -> tuple[list[str], list[str], list[str]]:
 def closure(root: pathlib.Path, start: str, nodes: dict, packages: dict, members) -> list[str]:
     """The workspace crates `start` compiles from, as compiler_source::closure
     finds them, as repository paths."""
+    by_dir = {
+        pathlib.Path(packages[m]["manifest_path"]).parent.resolve(): m
+        for m in members
+    }
     seen, pending = set(), [start]
     while pending:
         member = pending.pop()
@@ -58,6 +62,13 @@ def closure(root: pathlib.Path, start: str, nodes: dict, packages: dict, members
         seen.add(member)
         pending.extend(dep["pkg"] for dep in nodes[member]["deps"]
                        if dep["pkg"] in members and any(k["kind"] in (None, "build") for k in dep["dep_kinds"]))
+        # Match compiler_source.rs, which walks every normal/build path dependency
+        # declared in Cargo.toml, including optional feature-gated workspace crates.
+        for dep in packages[member].get("dependencies", ()):
+            if dep.get("kind") in (None, "build") and dep.get("path"):
+                target = by_dir.get(pathlib.Path(dep["path"]).resolve())
+                if target is not None:
+                    pending.append(target)
     return sorted(str(pathlib.Path(packages[m]["manifest_path"]).parent.relative_to(root)) for m in seen)
 
 

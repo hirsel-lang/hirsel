@@ -271,7 +271,7 @@ fn stage_one(
             .stage_link_only_llvm(test, &options, batch)
             .map(|build| Staged(Artifact::Llvm(Box::new(build))));
     }
-    let TestLaunch::Run(_, executable, _, _) = TestProduct(product).test_launch(
+    let TestLaunch::Run(_, executable, _, _, _) = TestProduct(product).test_launch(
         test,
         &options,
         &Runner::Native,

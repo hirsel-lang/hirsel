@@ -213,8 +213,10 @@ pub fn test_options(options: &NativeOptions) -> impl Serialize + '_ {
         default_place_root: _,
         entry_providers: _,
         // The test runner binds a test's Sim providers into its grant mask and
-        // its entry providers, which the policy keys.
+        // its entry providers, which the policy keys. `sim_config` keys `--sim`
+        // mode, skew, strategy, replay, and host-grant opt-out directly below.
         sim_providers: _,
+        sim_config,
         // The launch digest covers these: `native::environment` and the
         // toolchain image and link recipe.
         compiler: _,
@@ -253,6 +255,7 @@ pub fn test_options(options: &NativeOptions) -> impl Serialize + '_ {
             module_exports,
             sizing,
             platform.as_ref().map(|pack| pack.root),
+            sim_config.as_ref().map(|c| c.cache_key_tuple()),
         ),
     )
 }

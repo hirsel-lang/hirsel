@@ -61,6 +61,8 @@ impl EntryProvider {
     pub const SIM_RANDOM: &'static str = "SimRandom";
     pub const SIM_TELEMETRY: &'static str = "SimTelemetry";
     pub const SIM_DIR: &'static str = "SimDir";
+    pub const SIM_NET: &'static str = "SimNet";
+    pub const SIM_FS: &'static str = "SimFs";
 
     pub fn sim_clock(clock: hirsel_pkg::grant::SimClock) -> Self {
         let mut parameters = Vec::with_capacity(16);
@@ -89,6 +91,20 @@ impl EntryProvider {
     pub fn sim_dir() -> Self {
         Self::Sim {
             name: Self::SIM_DIR.into(),
+            parameters: Vec::new(),
+        }
+    }
+
+    pub fn sim_net() -> Self {
+        Self::Sim {
+            name: Self::SIM_NET.into(),
+            parameters: Vec::new(),
+        }
+    }
+
+    pub fn sim_fs() -> Self {
+        Self::Sim {
+            name: Self::SIM_FS.into(),
             parameters: Vec::new(),
         }
     }
@@ -124,6 +140,20 @@ impl EntryProvider {
         matches!(
             self,
             Self::Sim { name, parameters } if name == Self::SIM_DIR && parameters.is_empty()
+        )
+    }
+
+    pub fn is_sim_net(&self) -> bool {
+        matches!(
+            self,
+            Self::Sim { name, parameters } if name == Self::SIM_NET && parameters.is_empty()
+        )
+    }
+
+    pub fn is_sim_fs(&self) -> bool {
+        matches!(
+            self,
+            Self::Sim { name, parameters } if name == Self::SIM_FS && parameters.is_empty()
         )
     }
 }
@@ -200,8 +230,10 @@ pub struct NativeOptions {
     pub env_patterns: Option<hirsel_core_net::EnvPatterns>,
     /// One provider binding per entry parameter (empty outside a test).
     pub entry_providers: Vec<EntryProvider>,
-    /// Deterministic test-entry provider bindings (`SimClock`, `SimRandom`, `SimTelemetry`).
+    /// Deterministic test-entry provider bindings (`SimClock`, `SimRandom`, `SimTelemetry`, `SimNet`, `SimFs`).
     pub sim_providers: hirsel_pkg::grant::SimProviders,
+    /// Cross-Unit `--sim` execution configuration (skew, strategy, minimization, replay, host-grant opt-out).
+    pub sim_config: Option<hirsel_core_ids::sim_token::SimRunConfig>,
     /// Diagnostic build: exact root reservation peak, unsuitable for timing samples.
     pub logical_charge_report: Option<PathBuf>,
     /// The refusal mode of this test request. Only admission adds emitted probes.
@@ -262,7 +294,9 @@ impl NativeOptions {
         self.loader_pools.clone_from(&grants.loader_pools);
         self.exec_grants.clone_from(&grants.exec);
         self.env_patterns.clone_from(&grants.env);
+        let sim_world = self.sim_providers.sim_world || grants.sim_providers.sim_world;
         self.sim_providers = grants.sim_providers;
+        self.sim_providers.sim_world = sim_world;
     }
 
     /// The content store whose link slots keep this build's image; none for
@@ -367,6 +401,7 @@ impl NativeOptions {
             env_patterns: None,
             entry_providers: vec![],
             sim_providers: hirsel_pkg::grant::SimProviders::default(),
+            sim_config: None,
             logical_charge_report: None,
             sizing: None,
             test_sweep: None,
@@ -552,6 +587,9 @@ pub fn environment(options: &NativeOptions, runtime: ContentHash) -> io::Result<
     }
     if options.capture {
         environment.extend(encode(&hirsel_core_ir::capture::KEY_TAG)?);
+    }
+    if options.sim_providers.sim_world {
+        environment.extend(encode(&"hirsel.sim-world.v1")?);
     }
     if options.output_kind == OutputKind::Module {
         environment.extend(encode(&"hirsel.pack-module.v1")?);

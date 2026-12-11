@@ -113,7 +113,8 @@ fn run_compiler_request(
         test_sim,
         corpus_path,
         test_seeds,
-        test_seed,
+        mut test_seed,
+        sim_flags,
         backend,
         release,
         opt_goal,
@@ -133,7 +134,7 @@ fn run_compiler_request(
         mut target,
         cc,
         mut recording_build,
-        mut additional_runtimes,
+        additional_runtimes,
         mut record_path,
         replay_view,
         replay_tape,
@@ -153,6 +154,7 @@ fn run_compiler_request(
     } = flags;
     let diagnostic_paths = DiagnosticPaths::from_env(json)?;
     let test_coverage = coverage.on();
+    let test_sim = sim_flags.validate(test_sim, &mut test_seed, test_seeds, seed_base)?;
     let (test_sim, seed_base) = test_command::rounds(test_sim, test_seed, test_seeds, seed_base)?;
     let (archive, dependency) =
         packages::input_paths(dir.as_deref(), command, inspection.is_some())?;
@@ -355,6 +357,19 @@ fn run_compiler_request(
             runtime = installed.runtime(&target, flavour);
         }
     }
+    let sim_eligible = test_command
+        && test_sim
+        && !(needs_recording
+            || charge_observation
+            || test_sweep.is_some()
+            || corpus_path.is_some());
+    let (sim_world, sim_runtime_override) = flags::sim::resolve_sim_world(
+        &sim_flags,
+        &grants.sim_providers,
+        sim_eligible,
+        explicit_runtime,
+        &mut runtime,
+    )?;
     if command == "env" {
         environment::report(
             compiler,
@@ -401,6 +416,7 @@ fn run_compiler_request(
             NativeOptions::development(compiler, target.clone(), archive, link, output, store);
         if needs_runtime
             && !explicit_runtime
+            && !sim_runtime_override
             && let Some(installed) = &installed
         {
             options.registered_runtime_digest =
@@ -462,25 +478,20 @@ fn run_compiler_request(
                 .ok_or("core image cache miss; rebuild the image")?;
             (image, false)
         } else {
-            let package = if let Some(root) = &install_root {
-                flags::publish_product(
-                    compiler,
-                    root,
-                    command == "std-product",
-                    &target,
-                    runtime,
-                    additional_runtimes,
-                    link_kit.as_deref(),
-                    exec_helper.as_deref(),
-                    consumer_compiler.as_deref(),
-                    llvm.as_deref(),
-                    &mut meter,
-                )?
-            } else if command == "std-product" {
-                hirsel_core_driver::PackageProduct::bundled_std(compiler, &store, &mut meter)?
-            } else {
-                hirsel_core_driver::PackageProduct::bundled(compiler, &store, &mut meter)?
-            };
+            let package = release::resolve_product(
+                compiler,
+                &store,
+                install_root.as_deref(),
+                command == "std-product",
+                &target,
+                runtime,
+                additional_runtimes,
+                link_kit.as_deref(),
+                exec_helper.as_deref(),
+                consumer_compiler.as_deref(),
+                llvm.as_deref(),
+                &mut meter,
+            )?;
             (package.image, package.rebuilt)
         };
         if command == "std-product" && explicit_target && install_root.is_none() {
@@ -654,6 +665,7 @@ fn run_compiler_request(
             options.stack_reserve = stack_reserve.unwrap_or(options.stack_reserve);
             options.workers = workers;
             options.apply_grants(&grants);
+            flags::sim::apply_sim_world(&mut options, sim_world, &sim_flags);
             if !test_command {
                 options.bind_exec()?;
             }
@@ -668,27 +680,20 @@ fn run_compiler_request(
         None
     };
     let variant = (source_core, source_std, core_product.is_some());
-    let recordable = dir_rebind.is_empty()
-        && sizing_check.is_none()
-        && command != "image"
-        && !(archive.is_some() || pack_check || output_kind == OutputKind::Module)
-        && !test_command
-        && (!recipe_command || dev.is_some())
-        && grants.foreign.is_empty()
-        && inspection.is_none()
-        && !foreign_replay
-        && !(charge_observation || fix.is_some());
-    // Dev also compares the candidate key with the serving image when the
-    // build is ineligible for request records.
-    let request_key = match &mut prepared {
-        Some(Ok(options)) if dev.is_some() || recordable => {
-            hirsel_core_driver::request_record::Request::new(command, variant, Some(options)).ok()
-        }
-        None if recordable => Some(hirsel_core_driver::request_record::Request::new(
-            command, variant, None,
-        )?),
-        _ => None,
-    };
+    let recordable = output::is_recordable(
+        dir_rebind.is_empty(),
+        sizing_check.is_none(),
+        command,
+        archive.is_some() || pack_check || output_kind == OutputKind::Module,
+        test_command,
+        !recipe_command || dev.is_some(),
+        grants.foreign.is_empty(),
+        inspection.is_none(),
+        foreign_replay,
+        charge_observation || fix.is_some(),
+    );
+    let request_key =
+        output::build_request_key(command, variant, recordable, dev.is_some(), &mut prepared)?;
     let record = request_key
         .as_ref()
         .filter(|_| recordable && !launch::repairing_damaged_body());
@@ -1014,24 +1019,16 @@ fn run_compiler_request(
         } else {
             product.build_objects(entry, reached, options)
         };
-        match assembled.inspect_err(|_| bundle.clear()) {
-            Ok(native) => {
-                bundle.finish(
-                    bundle.stage(product.as_ref(), entry, options),
-                    Some(&native),
-                )?;
-                Some(native)
-            }
-            Err(hirsel_core_driver::NativeStop::Output { product, error }) => {
-                stopped = Some(hirsel_core_driver::executable::output_stop(&error));
-                undelivered = Some(*product);
-                None
-            }
-            Err(e) => {
-                stopped = Some(launch::handle_native_stop(&e, &mut module_unsupported)?);
-                None
-            }
-        }
+        output::finish_assembled(
+            assembled,
+            &bundle,
+            product.as_ref(),
+            entry,
+            options,
+            &mut module_unsupported,
+            &mut stopped,
+            &mut undelivered,
+        )?
     } else {
         None
     };
@@ -1040,7 +1037,7 @@ fn run_compiler_request(
         reach.as_ref(),
         accepted,
         json,
-        image.map(|image| image.identity.to_string()),
+        image.map(|i| i.identity.to_string()),
         native,
         module_unsupported,
         fix.as_deref(),

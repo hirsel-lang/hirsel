@@ -2,10 +2,10 @@
 //! stop can end that process without ending another test's run.
 use crate::property_corpus;
 use hirsel_core_driver::code_store::CodeStore;
-use hirsel_core_driver::native::{EntryDecl, EntryProvider};
+use hirsel_core_driver::native::EntryDecl;
 use hirsel_core_driver::{CheckProduct, NativeOptions, NativeStop};
 use hirsel_core_ids::DefPath;
-use hirsel_core_ids::launch::{SIM_DIR_SLOT, TestSweep};
+use hirsel_core_ids::launch::TestSweep;
 use hirsel_core_net::TEST_SIM_SEED as SEED_ENV;
 
 mod build_grant;
@@ -22,6 +22,8 @@ mod rebind_dir;
 mod replay;
 mod selection;
 pub mod session;
+mod sim_boundary;
+pub mod sim_minimize;
 mod slots;
 mod snapshot;
 mod streams;
@@ -38,6 +40,7 @@ pub use rebind_dir::{DirRebindings, DirRequests, ReboundTestDirs};
 pub use selection::{instances, recorded_instances, select_tests};
 pub use session::Prepare;
 pub use session::TestSession;
+pub use sim_minimize::SimFailureInfo;
 use slots::InheritedSlots;
 pub use snapshot::Snapshot;
 use std::io;
@@ -184,6 +187,10 @@ impl Runner {
             coverage::ENV,
             SEED_ENV,
             hirsel_core_ids::launch::TEST_SCHEDULE_ENV,
+            hirsel_core_ids::launch::TEST_SIM_SKEW_ENV,
+            hirsel_core_ids::launch::TEST_SIM_STRATEGY_ENV,
+            hirsel_core_ids::launch::TEST_SIM_CAPTURE_ENV,
+            hirsel_core_ids::launch::TEST_SIM_SCRIPT_ENV,
             hirsel_core_ids::launch::TEST_MANIFEST_GRANTS_ENV,
             hirsel_core_ids::launch::TEST_ADMISSION_REPORT_ENV,
             hirsel_core_ids::launch::TEST_ADMISSION_ORDINAL_ENV,
@@ -217,6 +224,8 @@ pub struct TestOutcome {
     pub(crate) tape: Option<Tape>,
     pub(crate) sweep_failure: Option<launch::sweep::Failure>,
     pub(crate) outcome_record: Option<Vec<u8>>,
+    pub sim: Option<SimFailureInfo>,
+    pub host_nondeterministic: bool,
 }
 
 impl TestOutcome {
@@ -266,84 +275,7 @@ impl Source {
     }
 }
 
-/// PROG-4: of its run's grants a test is granted only those its parameters
-/// take, so a test without parameters is granted nothing and a grant one
-/// test needs never reaches another test's launch. A `Places` parameter is
-/// granted a class of the run's own `places` harness (launch.md "Launcher
-/// services"); no configuration grants one.
-pub(crate) fn grant_parameters(decl: &EntryDecl, options: &mut NativeOptions) {
-    let kind = hirsel_pkg::grant::kind_of_type;
-    let named = |name: &str| hirsel_pkg::grant::kind(name).unwrap();
-    let mut taken = 0u64;
-    let mut directories = 0;
-    let mut exec = 0;
-    let mut loaders = 0;
-    for parameter in &decl.parameters {
-        if let Some(kind) = kind(&parameter.ty) {
-            taken |= 1 << kind;
-            directories += usize::from(kind == named("Dir"));
-            exec += usize::from(kind == named("Exec"));
-            loaders += usize::from(kind == named("Loader"));
-        }
-    }
-    options.grant_mask &= taken;
-    options.grant_mask |= taken & ((1 << named("Places")) | (1 << named("Seed")));
-    options.directories.truncate(directories);
-    options.limit_entry_grants(exec, loaders);
-    if taken & (1 << named("Net")) == 0 {
-        options.net_rules.clear();
-        options.unix_roots.clear();
-    }
-    if taken & (1 << named("Env")) == 0 {
-        options.env_patterns = None;
-    }
-    let mut bound = 0; // a Sim provider binds, and is granted, only for a kind the test takes
-    let mut bind = |kind: &str| {
-        let bit = taken & (1 << named(kind));
-        bound |= bit;
-        bit != 0
-    };
-    let sim = &mut options.sim_providers;
-    sim.clock = sim.clock.filter(|_| bind("Clock"));
-    sim.random = sim.random.filter(|_| bind("Random"));
-    sim.telemetry = sim.telemetry.filter(|_| bind("Telemetry"));
-    options.grant_mask |= bound;
-    let takes_named = |ty, name: &str| {
-        decl.parameters
-            .iter()
-            .any(|p| kind(&p.ty) == Some(named(ty)) && p.name == name)
-    };
-    options
-        .secret_grants
-        .retain(|grant| takes_named("Secret", grant.parameter()));
-    options
-        .cred_grants
-        .retain(|grant| takes_named("Cred", grant.parameter()));
-    options.foreign_grants.retain(|interface| {
-        decl.parameters
-            .iter()
-            .any(|param| param.foreign_interface() == Some(interface))
-    });
-    // One binding slot per parameter: Sim for a configured SimClock, SimRandom or
-    // SimTelemetry kind and for a Dir granted a SimDir slot, else host-bound.
-    let sim = options.sim_providers;
-    let mut directories = options.directories.iter();
-    let mut provider =
-        |parameter: &hirsel_core_ir::normal::EntryParameter| match kind(&parameter.ty)? {
-            k if k == named("Clock") => sim.clock.map(EntryProvider::sim_clock),
-            k if k == named("Random") => sim.random.map(|_| EntryProvider::sim_random()),
-            k if k == named("Telemetry") => sim.telemetry.map(|_| EntryProvider::sim_telemetry()),
-            k if k == named("Dir") => {
-                (directories.next()?.as_str() == SIM_DIR_SLOT).then(EntryProvider::sim_dir)
-            }
-            _ => None,
-        };
-    options.entry_providers = decl
-        .parameters
-        .iter()
-        .map(|parameter| provider(parameter).unwrap_or(EntryProvider::Host))
-        .collect();
-}
+pub(crate) use sim_boundary::grant_parameters;
 
 pub fn affinity_jobs() -> io::Result<NonZeroUsize> {
     hirsel_host_tools::available_cpus()
@@ -440,6 +372,7 @@ struct StagedLaunch {
     schedule: bool,
     collection: Option<candidate::Collection>,
     timeout: Option<Duration>,
+    host_nondeterministic: bool,
 }
 
 impl StagedLaunch {
@@ -461,6 +394,7 @@ impl StagedLaunch {
             self.schedule,
             self.collection,
             self.timeout,
+            self.host_nondeterministic,
         )
     }
 }
@@ -488,9 +422,11 @@ fn finish_test_launch(
     schedule: bool,
     collection: Option<candidate::Collection>,
     timeout: Option<Duration>,
+    host_nondeterministic: bool,
 ) -> Result<TestLaunch, NativeStop> {
     let executable = std::fs::canonicalize(&built.executable)?;
     let mut command = runner.test_command(&executable)?;
+    let sim_meta = sim_minimize::configure_sim_command(&mut command, options, &built.identity)?;
     if options.manifest_test_grants {
         command.env(hirsel_core_ids::launch::TEST_MANIFEST_GRANTS_ENV, "1");
     }
@@ -527,6 +463,18 @@ fn finish_test_launch(
         LaunchSpec::new(&command, slots, observe, timeout).with_image(executable.clone());
     spec.collection = collection;
     spec.test_sweep = options.test_sweep;
+    let sim_ctx = sim_meta.map(
+        |(build_digest_short, enable_minimize, explicit_replay_token)| {
+            Box::new(sim_minimize::SimLaunchContext {
+                spec: spec.clone_for_sim(),
+                build_digest_short,
+                root_seed: seed.unwrap_or(0),
+                enable_minimize,
+                explicit_replay_token,
+                host_nondeterministic,
+            })
+        },
+    );
     let execution = execution.map(|mut execution| {
         execution.collect_candidate(test, seed);
         execution.basis = options
@@ -536,7 +484,7 @@ fn finish_test_launch(
             .unwrap_or_default();
         execution
     });
-    Ok(TestLaunch::Run(spec, executable, plan, execution))
+    Ok(TestLaunch::Run(spec, executable, plan, execution, sim_ctx))
 }
 
 enum TestLaunch {
@@ -548,6 +496,7 @@ enum TestLaunch {
         PathBuf,
         Option<identity::InstancePlan>,
         Option<cache::Execution>,
+        Option<Box<sim_minimize::SimLaunchContext>>,
     ),
 }
 
@@ -557,6 +506,7 @@ struct CheckedLaunch<'a> {
     options: NativeOptions,
     reached: hirsel_core_driver::Reachable<'a>,
     foreign_laws: bool,
+    host_nondeterministic: bool,
 }
 
 impl CheckedLaunch<'_> {
@@ -730,6 +680,7 @@ impl<'product> TestProduct<'product> {
             mut reached,
             isa,
             foreign_laws: foreign,
+            host_nondeterministic,
             ..
         } = checked;
         let slots = InheritedSlots::for_launch(&mut options, rebindings);
@@ -758,6 +709,7 @@ impl<'product> TestProduct<'product> {
                 schedule,
                 collection,
                 timeout,
+                host_nondeterministic,
             })));
         }
         let built = if recipe {
@@ -770,8 +722,22 @@ impl<'product> TestProduct<'product> {
             coverage::write_map(self.0, test, options, map);
         }
         finish_test_launch(
-            test, options, runner, built, slots, plan, execution, isa, key, sites, foreign, seed,
-            schedule, collection, timeout,
+            test,
+            options,
+            runner,
+            built,
+            slots,
+            plan,
+            execution,
+            isa,
+            key,
+            sites,
+            foreign,
+            seed,
+            schedule,
+            collection,
+            timeout,
+            host_nondeterministic,
         )
         .map(PreparedTestLaunch::Ready)
     }
@@ -793,6 +759,7 @@ impl<'product> TestProduct<'product> {
             .as_ref()
             .map_err(|error| NativeStop::Entry(error.clone()))?;
         let mut options = self.granted(test, options);
+        let boundary = sim_boundary::apply_sim_world_grants(decl, &mut options)?;
         if let Some(remote) = &options.remote {
             options.remote = Some(std::sync::Arc::new(remote.test_build()));
         }
@@ -814,6 +781,7 @@ impl<'product> TestProduct<'product> {
             }
         };
         let mut reached = reach(&options)?;
+        sim_boundary::check_sim_foreign(self.0, decl, &reached, &options)?;
         let foreign_laws =
             recorded.is_some() && reached.native_foreign_functions(self.0).next().is_some();
         if foreign_laws {
@@ -832,6 +800,7 @@ impl<'product> TestProduct<'product> {
             options,
             reached,
             foreign_laws,
+            host_nondeterministic: boundary.host_nondeterministic,
         })
     }
 
@@ -992,6 +961,8 @@ fn cached_outcome(test: &DefPath, (output, laws, coverage, wall_time): cache::Pa
         tape: None,
         sweep_failure: None,
         outcome_record: None,
+        sim: None,
+        host_nondeterministic: false,
     }
 }
 

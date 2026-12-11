@@ -86,19 +86,19 @@ pub struct LaunchSpec {
     pub(super) sweep_jobs: usize,
     #[serde(default)]
     pub(super) memory_budget: u64,
-    program: OsString,
-    args: Vec<OsString>,
+    pub(super) program: OsString,
+    pub(super) args: Vec<OsString>,
     /// Set (Some) or removed (None) over the runner's own environment.
-    env: Vec<(OsString, Option<OsString>)>,
-    slots: InheritedSlots,
-    image: Option<PathBuf>,
+    pub(super) env: Vec<(OsString, Option<OsString>)>,
+    pub(super) slots: InheritedSlots,
+    pub(super) image: Option<PathBuf>,
     /// The law sites the run's summary is read against, when it is observed.
-    laws: Option<Sites>,
+    pub(super) laws: Option<Sites>,
     /// The site map of a coverage build (the inner None: the build has none).
-    coverage: Option<Option<Fragment>>,
+    pub(super) coverage: Option<Option<Fragment>>,
     /// A run reaching foreign code reports no law rows (FFI-8).
-    foreign: bool,
-    timeout: Option<Duration>,
+    pub(super) foreign: bool,
+    pub(super) timeout: Option<Duration>,
 }
 
 /// A test run as its runner collected it.
@@ -136,6 +136,8 @@ impl Ran {
             tape: None,
             sweep_failure: self.sweep_failure,
             outcome_record: self.outcome_record,
+            sim: None,
+            host_nondeterministic: false,
         }
     }
 }

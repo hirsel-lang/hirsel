@@ -181,7 +181,9 @@ impl Request<'_> {
         let test_cache = test_cache.expect("the request resolves the pass store");
         // Exported tests must run without the store's slab host. The
         // property corpus reads the raising site's native source section.
-        options.standalone |= corpus_path.is_some() || temporary_output.is_none() && !test_explain;
+        options.standalone |= options.sim_providers.sim_world
+            || corpus_path.is_some()
+            || temporary_output.is_none() && !test_explain;
         let compiler = options.compiler;
         // Failures are recorded per package directory.
         let mut scope =
@@ -508,6 +510,12 @@ pub(super) fn repro(invocation: &Invocation<Opt>) -> Repro {
                     | Opt::Sim
                     | Opt::SimSeed(_)
                     | Opt::SimSeeds(_)
+                    | Opt::SimSkew(_)
+                    | Opt::SimStrategy(_)
+                    | Opt::SimMinimize
+                    | Opt::NoSimMinimize
+                    | Opt::SimReplay(_)
+                    | Opt::AllowBuildDrift
                     | Opt::SeedBase(_)
                     | Opt::TestJobs(_)
                     | Opt::FailFast

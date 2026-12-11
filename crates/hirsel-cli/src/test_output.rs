@@ -71,7 +71,12 @@ impl Reporter for Output {
             return;
         };
         if passed {
-            println!("pass {source} {label}{corpus_note}{laws_note} ({wall_ms:.3} ms)");
+            let host_note = if outcome.host_nondeterministic {
+                " [host-nondeterministic]"
+            } else {
+                ""
+            };
+            println!("pass {source} {label}{corpus_note}{laws_note}{host_note} ({wall_ms:.3} ms)");
             return;
         }
         if let (Some(recorded), Some(detail)) = (&outcome.recorded, outcome.nondeterminism()) {
@@ -124,6 +129,33 @@ impl Reporter for Output {
                     .collect::<Vec<_>>()
                     .join(" | "),
             );
+        }
+        if let Some(sim) = &outcome.sim {
+            println!(
+                "FAILED {} [sim seed 0x{:016x} profile={} skew={}]",
+                outcome.definition, sim.root_seed, sim.strategy, sim.skew_mode
+            );
+            println!("  reason: {reason} ({wall_ms:.3} ms)");
+            if sim.minimized {
+                println!(
+                    "  minimized: {} -> {} preemptions ({} overrides, {} skews)",
+                    sim.original_preemptions,
+                    sim.minimized_preemptions,
+                    sim.override_count,
+                    sim.skew_count
+                );
+            }
+            if !sim.interleaving.is_empty() {
+                println!("  interleaving:");
+                for line in &sim.interleaving {
+                    println!("    {line}");
+                }
+            }
+            for line in String::from_utf8_lossy(&outcome.output.stdout).lines() {
+                println!("  stdout: {line}");
+            }
+            println!("  repro: {repro}");
+            return;
         }
         println!("fail {source} {label}{corpus_note}{laws_note}: {reason} ({wall_ms:.3} ms)");
         for line in String::from_utf8_lossy(&outcome.output.stdout).lines() {

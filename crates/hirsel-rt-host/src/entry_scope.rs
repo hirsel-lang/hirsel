@@ -454,6 +454,36 @@ pub(super) unsafe fn run_with_sources_and_probe<'a, const OUTPUT_ONLY: bool>(
     }
 }
 
+/// Run one sourced OS process setup inside an already-entered `launch_sim_with` worker.
+#[cfg(feature = "sim-world")]
+pub(crate) unsafe fn run_sourced_for_sim<'a>(
+    input: &'a OsConfig,
+    parameter_names: *const View,
+    sources: *const hirsel_rt_kernel::abi_sites::SourceTable,
+    entry: hirsel_rt_kernel::process::Entry,
+    launch_metadata: fn(&str, u64, bool) -> Metadata,
+    run: impl FnOnce(&Config, hirsel_rt_kernel::process::Entry) -> u8,
+) -> u8 {
+    // SAFETY: the caller pins all OS configuration, parameter names, and source tables.
+    unsafe {
+        input.init_wake_phases();
+        let operations = input.directory_ops.as_ref();
+        run_with_sources_and_probe::<false>(
+            input,
+            parameter_names,
+            sources,
+            entry,
+            |os, handle| match operations {
+                Some(operations) => (operations.probe)(os, handle),
+                None => Err(io::Error::from(io::ErrorKind::Unsupported)),
+            },
+            launch_metadata,
+            |views| launch_options::parse::<false>(views, input),
+            run,
+        )
+    }
+}
+
 /// The callback and its state are installed together by the OS launcher.
 /// # Safety
 /// `run` is null or points to a live `Config`. When its `describe_output` is this launcher's, its

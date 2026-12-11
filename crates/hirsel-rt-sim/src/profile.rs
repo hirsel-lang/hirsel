@@ -62,12 +62,55 @@ pub enum SimStrategy {
     AdversarialDelay,
 }
 
+impl SimStrategy {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pct { depth: 2 } => "pct2",
+            Self::Pct { depth: 3 } => "pct3",
+            Self::Pct { depth: 4 } => "pct4",
+            Self::Pct { .. } => "pct",
+            Self::Uniform => "uniform",
+            Self::AdversarialDelay => "adversarial",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "pct" | "pct3" => Some(Self::Pct { depth: 3 }),
+            "pct2" => Some(Self::Pct { depth: 2 }),
+            "pct4" => Some(Self::Pct { depth: 4 }),
+            "uniform" => Some(Self::Uniform),
+            "adversarial" => Some(Self::AdversarialDelay),
+            _ => None,
+        }
+    }
+}
+
 /// Crossing-point clock skew profile for multi-Unit runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SkewMode {
     Off,
     Bounded,
     Adversarial,
+}
+
+impl SkewMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Bounded => "bounded",
+            Self::Adversarial => "adversarial",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "off" => Some(Self::Off),
+            "bounded" => Some(Self::Bounded),
+            "adversarial" => Some(Self::Adversarial),
+            _ => None,
+        }
+    }
 }
 
 /// Swarm-selected simulation profile derived deterministically from `root_seed`.
@@ -81,19 +124,30 @@ pub struct SimProfile {
 impl SimProfile {
     /// Deterministically derive a swarm profile from `root_seed`.
     pub fn from_seed(root_seed: u64) -> Self {
+        Self::from_seed_with_overrides(root_seed, None, None)
+    }
+
+    /// Derive a swarm profile from `root_seed`, applying any explicit CLI overrides.
+    pub fn from_seed_with_overrides(
+        root_seed: u64,
+        strategy_override: Option<SimStrategy>,
+        skew_override: Option<SkewMode>,
+    ) -> Self {
         let mut rng = derive_stream(DOMAIN_PROFILE, &[&root_seed.to_le_bytes()]);
-        let strategy = match rng.choose(100) {
+        let default_strategy = match rng.choose(100) {
             0..50 => SimStrategy::Pct {
                 depth: (2 + rng.choose(3)) as u8,
             },
             50..80 => SimStrategy::Uniform,
             _ => SimStrategy::AdversarialDelay,
         };
-        let skew_mode = match rng.choose(100) {
+        let default_skew = match rng.choose(100) {
             0..25 => SkewMode::Off,
             25..80 => SkewMode::Bounded,
             _ => SkewMode::Adversarial,
         };
+        let strategy = strategy_override.unwrap_or(default_strategy);
+        let skew_mode = skew_override.unwrap_or(default_skew);
         let max_arrival_deferral = match strategy {
             SimStrategy::AdversarialDelay => 32 + rng.choose(65) as u32,
             SimStrategy::Pct { .. } | SimStrategy::Uniform => 4 + rng.choose(13) as u32,

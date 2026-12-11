@@ -5,10 +5,80 @@ use hirsel_core_driver::installation::{Flavour, Observation};
 use hirsel_core_ids::launch::TestSweep;
 use hirsel_core_layout::OutputKind;
 
+use hirsel_core_driver::request_record::Request as RecordRequest;
 use hirsel_core_driver::{Backend, BuildProduct};
 use serde::Serialize;
 
 pub(super) mod fix;
+
+pub(super) fn build_request_key(
+    command: &str,
+    variant: (bool, bool, bool),
+    recordable: bool,
+    is_dev: bool,
+    prepared: &mut Option<Result<hirsel_core_driver::NativeOptions, Box<dyn std::error::Error>>>,
+) -> Result<Option<RecordRequest>, Box<dyn std::error::Error>> {
+    Ok(match prepared {
+        Some(Ok(options)) if is_dev || recordable => {
+            RecordRequest::new(command, variant, Some(options)).ok()
+        }
+        None if recordable => Some(RecordRequest::new(command, variant, None)?),
+        _ => None,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn finish_assembled(
+    assembled: Result<BuildProduct, hirsel_core_driver::NativeStop>,
+    bundle: &super::debug_bundle::Beside,
+    product: &hirsel_core_driver::CheckProduct,
+    entry: &hirsel_core_ids::DefPath,
+    options: &hirsel_core_driver::NativeOptions,
+    module_unsupported: &mut Option<String>,
+    stopped: &mut Option<String>,
+    undelivered: &mut Option<BuildProduct>,
+) -> Result<Option<BuildProduct>, Box<dyn std::error::Error>> {
+    match assembled.inspect_err(|_| bundle.clear()) {
+        Ok(native) => {
+            bundle.finish(bundle.stage(product, entry, options), Some(&native))?;
+            Ok(Some(native))
+        }
+        Err(hirsel_core_driver::NativeStop::Output { product, error }) => {
+            *stopped = Some(hirsel_core_driver::executable::output_stop(&error));
+            *undelivered = Some(*product);
+            Ok(None)
+        }
+        Err(e) => {
+            *stopped = Some(super::launch::handle_native_stop(&e, module_unsupported)?);
+            Ok(None)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn is_recordable(
+    dir_rebind_empty: bool,
+    sizing_check_none: bool,
+    command: &str,
+    archive_or_pack_or_module: bool,
+    test_command: bool,
+    recipe_or_dev_ok: bool,
+    foreign_empty: bool,
+    inspection_none: bool,
+    foreign_replay: bool,
+    charge_or_fix: bool,
+) -> bool {
+    dir_rebind_empty
+        && sizing_check_none
+        && command != "image"
+        && !archive_or_pack_or_module
+        && !test_command
+        && recipe_or_dev_ok
+        && foreign_empty
+        && inspection_none
+        && !foreign_replay
+        && !charge_or_fix
+}
 
 #[derive(Serialize)]
 pub(super) struct Output<'a> {

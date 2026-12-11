@@ -26,7 +26,19 @@ pub struct SimRandom;
 )]
 pub struct SimTelemetry;
 
-/// Deterministic test-entry provider bindings (CA-verification V4).
+/// Deterministic world-level simulated `Net` (TCP/UDP/DNS/TLS) bound under `--sim` (P1 §2.2).
+#[derive(
+    Clone, Copy, Debug, Default, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub struct SimNet;
+
+/// Deterministic world-level in-memory `Dir` (`WorldSimFs`) bound under `--sim` (P1 §2.2).
+#[derive(
+    Clone, Copy, Debug, Default, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub struct SimFs;
+
+/// Deterministic test-entry provider bindings (CA-verification V4 & P1 Cross-Unit DST).
 #[derive(
     Clone, Copy, Debug, Default, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize,
 )]
@@ -34,11 +46,22 @@ pub struct SimProviders {
     pub clock: Option<SimClock>,
     pub random: Option<SimRandom>,
     pub telemetry: Option<SimTelemetry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net: Option<SimNet>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fs: Option<SimFs>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sim_world: bool,
 }
 
 impl SimProviders {
     pub const fn is_empty(&self) -> bool {
-        self.clock.is_none() && self.random.is_none() && self.telemetry.is_none()
+        self.clock.is_none()
+            && self.random.is_none()
+            && self.telemetry.is_none()
+            && self.net.is_none()
+            && self.fs.is_none()
+            && !self.sim_world
     }
 }
 

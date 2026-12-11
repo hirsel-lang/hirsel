@@ -67,6 +67,7 @@ TEST_FILES_ENV = {
         "HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic",
         "HIRSEL_CORE_RT_RECORD_ARCHIVE": "//:core-driver-record-runtime-pic",
         "HIRSEL_CORE_RT_SCRIPTED_ARCHIVE": "//:core-scripted-runtime-pic",
+        "HIRSEL_CORE_RT_SIM_ARCHIVE": "//:core-driver-sim-world-runtime-pic",
         "HIRSEL_DEV_TEST_DRIVER": "//:hirsel-cli-bin-hirsel",
         "HIRSEL_REQUEST_TEST_HARNESS": "//:hirsel-cli-unittest-harness",
     },
@@ -251,7 +252,7 @@ TEST_DATA = {
     "hirsel-core-program-tests-test-wasm_differential": ["core/core/**"],
     "hirsel-pkg-unittest": ["crates/hirsel-reviewed-corpus/fixtures/archive.json"],
     "hirsel-pkg-registry-unittest": ["crates/hirsel-reviewed-corpus/fixtures/registry.json"],
-    "hirsel-test-runner-unittest": ["core/core/**", "core/std/**", "core/front/cases/rules/FAIL-17-stack.hirsel"],
+    "hirsel-test-runner-unittest": ["core/core/**", "core/std/**", "core/front/cases/rules/FAIL-17-stack.hirsel", "core/programs/wasm_laws/**", "core/programs/ffi_laws/**"],
     "hirsel-core-driver-unittest": [
         "core/programs/hirsel.lock", "core/programs/toolchain-packages.hcfg",
         "core/programs/**/hirsel.hcfg", "core/programs/**/*.hirsel",

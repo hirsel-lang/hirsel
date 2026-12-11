@@ -62,6 +62,13 @@ impl Units {
                 if let Some((session, _)) = &mut report.coverage {
                     laws_note.push_str(&session.run(index, &test, seed, passed, &outcome.coverage));
                 }
+                let mut repro = repro;
+                if let Some(sim) = &outcome.sim
+                    && let Some(token) = &sim.token
+                {
+                    let base = self.repro.line(&test, None, several.then_some(engine));
+                    repro = format!("{base} --sim-replay {token}");
+                }
                 if !json {
                     self.reporter.outcome(
                         &outcome,
@@ -75,6 +82,12 @@ impl Units {
                     );
                 }
                 let mut row = serde_json::json!({"definition":test.to_string(),"passed":passed,"source":source,"status":outcome.output.status.code(),"stdout":String::from_utf8_lossy(&outcome.output.stdout),"timed_out":outcome.timed_out,"wall_ms":wall_ms,"original_wall_ms":original_wall_ms});
+                if outcome.host_nondeterministic {
+                    row["verdict"] = "host-nondeterministic".into();
+                }
+                if let Some(sim) = &outcome.sim {
+                    row["sim"] = serde_json::json!(sim);
+                }
                 if !passed {
                     row["failure"] = failure::of_outcome(&outcome);
                     row["repro"] = repro.into();

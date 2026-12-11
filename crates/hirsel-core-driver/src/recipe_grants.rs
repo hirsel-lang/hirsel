@@ -93,6 +93,7 @@ pub(super) fn directory_grant(slot: &str) -> String {
     match read_only_dir_path(slot) {
         Some(path) => format!("ReadOnlyDir={path}"),
         None if slot == hirsel_core_ids::launch::SIM_DIR_SLOT => "SimDir".to_owned(),
+        None if slot == hirsel_core_ids::launch::SIM_FS_SLOT => "SimFs".to_owned(),
         None => format!("Dir={}", dir_display(slot)),
     }
 }
@@ -222,6 +223,9 @@ pub(crate) fn refuse_unmatched_grants(
                         _ if dir == hirsel_core_ids::launch::SIM_DIR_SLOT => {
                             "--grant SimDir".to_owned()
                         }
+                        _ if dir == hirsel_core_ids::launch::SIM_FS_SLOT => {
+                            "--grant SimFs".to_owned()
+                        }
                         Some(_) => format!("--grant {:?}", directory_grant(dir)),
                         None => format!("--dir {:?}", dir_display(dir)),
                     }
@@ -265,6 +269,14 @@ pub(crate) fn refuse_unmatched_grants(
             (options.sim_providers.telemetry.is_some()
                 && counts[GrantKind::Telemetry as usize] == 0)
                 .then(|| "--grant SimTelemetry".to_owned())
+        })
+        .or_else(|| {
+            (options.sim_providers.net.is_some() && counts[GrantKind::Net as usize] == 0)
+                .then(|| "--grant SimNet".to_owned())
+        })
+        .or_else(|| {
+            (options.sim_providers.fs.is_some() && counts[GrantKind::Dir as usize] == 0)
+                .then(|| "--grant SimFs".to_owned())
         })
         .or_else(|| {
             options

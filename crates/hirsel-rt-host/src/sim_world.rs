@@ -84,6 +84,36 @@ pub fn bind_sim_world(
     grants.set_sim_world(world)
 }
 
+/// Run sourced OS process setup on the calling simulated worker (`launch_sim_with`, `w = 1`).
+///
+/// # Safety
+/// `input`, `parameter_names`, and `sources` remain pinned for the duration of the run.
+pub unsafe fn run_sourced_sim(
+    input: &crate::entry::OsConfig,
+    parameter_names: *const hirsel_rt_kernel::process::View,
+    sources: *const hirsel_rt_kernel::abi_sites::SourceTable,
+    entry: hirsel_rt_kernel::process::Entry,
+    omit_digest: bool,
+    run: impl FnOnce(&hirsel_rt_kernel::process::Config, hirsel_rt_kernel::process::Entry) -> u8,
+) -> u8 {
+    let launch_metadata = if omit_digest {
+        hirsel_core_ids::launch::Metadata::source
+    } else {
+        hirsel_rt_kernel::host::native_metadata
+    };
+    // SAFETY: forwarded caller contract.
+    unsafe {
+        crate::entry::scope::run_sourced_for_sim(
+            input,
+            parameter_names,
+            sources,
+            entry,
+            launch_metadata,
+            run,
+        )
+    }
+}
+
 /// Construct the host-side `Provider` vtable backed by `SimWorld::{net, udp}`.
 pub fn net_provider() -> Provider {
     Provider {

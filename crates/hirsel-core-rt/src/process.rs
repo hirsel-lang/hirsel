@@ -632,6 +632,7 @@ unsafe fn run_prepared_config(
         let meter_output = std::env::var_os("HIRSEL_TEST_METER_OUT");
         #[cfg(feature = "testing")]
         let fixed_keys = fixed_keys || meter_output.is_some();
+        let fixed_keys = fixed_keys || hirsel_rt_kernel::sim_hooks::is_active();
         let key = if fixed_keys {
             Ok([0; 16])
         } else {

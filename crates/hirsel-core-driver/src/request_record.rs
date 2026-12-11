@@ -169,6 +169,7 @@ pub(crate) fn native_tuple(options: &NativeOptions) -> io::Result<Vec<u8>> {
         logical_charge_report: _,
         // Test requests never enter the request record.
         test_sweep: _,
+        sim_config: _,
         entry_providers: _,
         observed,
         // The link key incorporates any remote builders whose objects it

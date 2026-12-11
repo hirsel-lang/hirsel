@@ -66,6 +66,13 @@ pub(super) fn live_reason_without_reach(
     if options.test_sweep.is_some() {
         return Some("refusal sweep");
     }
+    if options
+        .sim_config
+        .as_ref()
+        .is_some_and(|cfg| cfg.replay.is_some())
+    {
+        return Some("sim replay");
+    }
     if options.replay.is_some()
         || options.logical_charge_report.is_some()
         || options.recording && !recorded
@@ -88,7 +95,10 @@ pub(super) fn live_reason_without_reach(
             "Clock" if provider.and_then(EntryProvider::as_sim_clock).is_some() => (),
             "Random" if provider.is_some_and(EntryProvider::is_sim_random) => (),
             "Telemetry" if provider.is_some_and(EntryProvider::is_sim_telemetry) => (),
-            "Dir" if provider.is_some_and(EntryProvider::is_sim_dir) => (),
+            "Net" if provider.is_some_and(EntryProvider::is_sim_net) => (),
+            "Dir"
+                if provider.is_some_and(EntryProvider::is_sim_dir)
+                    || provider.is_some_and(EntryProvider::is_sim_fs) => {}
             "Stdout" | "Stderr" if granted(options, kind) => {
                 return Some("host output stream");
             }
@@ -347,11 +357,17 @@ impl CheckedLaunch<'_> {
         let (decl, options, reached) = (self.decl, &self.options, &self.reached);
         let mut live =
             live_reason(product, decl, reached, options, runner, recorded).map(str::to_owned);
-        let (leaves, outside) = if explain || live.is_none() {
+        let (leaves, mut outside) = if explain || live.is_none() {
             retained_test_closure(product, reached)?
         } else {
             (Vec::new(), None)
         };
+        if options.sim_providers.sim_world && outside.as_deref() == Some("helper unit") {
+            outside = None;
+        }
+        if self.host_nondeterministic && live.is_none() {
+            live = Some("host-nondeterministic".into());
+        }
         live = live.or(outside);
         if live.is_none() && self.isa.is_none() {
             live = Some("unsupported native CPU".into());
@@ -682,6 +698,7 @@ fn uses_both(c: Clock, r: Random, _t: Tasks) -> Result[(), ()] {
             }),
             random: Some(SimRandom),
             telemetry: None,
+            ..SimProviders::default()
         };
         let (both_plan, both_providers) = plan_for("uses_both", &both);
         assert_eq!(

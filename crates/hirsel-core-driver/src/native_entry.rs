@@ -276,13 +276,21 @@ pub fn launch_plan(
                     })?
             };
             let provider = options.entry_providers.get(slot);
+            let sim_net = kind == GrantKind::Net
+                && (provider.is_some_and(|p| p.is_sim_net())
+                    || options.entry_providers.is_empty() && options.sim_providers.net.is_some());
+            let sim_fs = kind == GrantKind::Dir
+                && (provider.is_some_and(|p| p.is_sim_fs())
+                    || options.entry_providers.is_empty() && options.sim_providers.fs.is_some());
             let sim_bound = kind == GrantKind::Clock
                 && (provider.and_then(|p| p.as_sim_clock()).is_some()
                     || options.entry_providers.is_empty() && options.sim_providers.clock.is_some())
                 || kind == GrantKind::Random
                     && (provider.is_some_and(|p| p.is_sim_random())
                         || options.entry_providers.is_empty()
-                            && options.sim_providers.random.is_some());
+                            && options.sim_providers.random.is_some())
+                || sim_net
+                || sim_fs;
             let index = if sim_bound {
                 0
             } else {
@@ -292,7 +300,11 @@ pub fn launch_plan(
             };
             let binding = match kind {
                 GrantKind::Dir => {
-                    LaunchBinding::Dir(options.directories.get(index as usize).cloned())
+                    if sim_fs {
+                        LaunchBinding::Dir(None)
+                    } else {
+                        LaunchBinding::Dir(options.directories.get(index as usize).cloned())
+                    }
                 }
                 GrantKind::Secret => {
                     let grant = options
@@ -514,8 +526,38 @@ impl<'a> Plan<'a> {
         self.place || self.activation.is_some()
     }
 
+    pub(super) fn sim_world(&self) -> bool {
+        self.sim_providers.sim_world
+    }
+
+    pub(super) fn slot_is_sim_net(
+        &self,
+        slot: usize,
+        kind: hirsel_core_ids::launch::GrantKind,
+    ) -> bool {
+        kind == hirsel_core_ids::launch::GrantKind::Net
+            && (self
+                .entry_providers
+                .get(slot)
+                .is_some_and(|p| p.is_sim_net())
+                || self.entry_providers.is_empty() && self.sim_providers.net.is_some())
+    }
+
+    pub(super) fn slot_is_sim_fs(
+        &self,
+        slot: usize,
+        kind: hirsel_core_ids::launch::GrantKind,
+    ) -> bool {
+        kind == hirsel_core_ids::launch::GrantKind::Dir
+            && (self
+                .entry_providers
+                .get(slot)
+                .is_some_and(|p| p.is_sim_fs())
+                || self.entry_providers.is_empty() && self.sim_providers.fs.is_some())
+    }
+
     pub(crate) fn runs_in_atom_executable(&self) -> bool {
-        self.contained.is_empty() && !self.coverage && !self.is_place()
+        self.contained.is_empty() && !self.coverage && !self.is_place() && !self.sim_world()
     }
 
     /// Whether the program runs in a slab host (Gavel CS-3, part 1): nothing it
@@ -528,6 +570,7 @@ impl<'a> Plan<'a> {
             && !self.coverage
             && !self.place
             && self.activation.is_none()
+            && !self.sim_world()
     }
 
     pub fn with_foreign(

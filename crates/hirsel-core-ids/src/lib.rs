@@ -35,6 +35,7 @@ pub mod published;
 pub mod relocate;
 pub mod replay_output;
 pub mod setting;
+pub mod sim_token;
 pub mod work_steps;
 
 #[cfg(test)]

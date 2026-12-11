@@ -75,15 +75,40 @@ impl ClosedTestDriver {
         self.run_exact(law, &law.request_args(args, "packages"))
     }
 
+    /// Run `hirsel test` without forcing a plain `--runtime`, so `HIRSEL_CORE_RT_SIM_ARCHIVE`
+    /// is auto-discovered for cross-Unit `--sim` / `--sim-replay` runs.
+    pub fn run_sim(&self, law: &PackageLaw, args: &[&str]) -> (Option<i32>, String, String) {
+        let mut full: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+        full.extend([
+            "--package-store".into(),
+            law.path("packages").to_str().unwrap().into(),
+        ]);
+        if !args.contains(&"--recipe") && !args.contains(&"--libraries") {
+            full.extend(["--libraries".into(), law.libraries.to_str().unwrap().into()]);
+        }
+        self.run_exact(law, &full)
+    }
+
     /// Run `args` as given, with no fixture settings added.
     pub fn run_exact(&self, law: &PackageLaw, args: &[String]) -> (Option<i32>, String, String) {
-        let output = Command::new(&self.0)
+        let mut command = Command::new(&self.0);
+        command
             .args(args)
             .current_dir(law.dir.path())
             .env("XDG_CACHE_HOME", law.path("cache"))
-            .env_remove("LD_LIBRARY_PATH")
-            .output()
-            .unwrap();
+            .env_remove("LD_LIBRARY_PATH");
+        if let Some(sim_rt) = std::env::var_os("HIRSEL_CORE_RT_SIM_ARCHIVE") {
+            let path = PathBuf::from(&sim_rt);
+            let abs = if path.is_absolute() {
+                path
+            } else {
+                workspace().join(path)
+            };
+            if let Ok(canonical) = std::fs::canonicalize(&abs) {
+                command.env("HIRSEL_CORE_RT_SIM_ARCHIVE", canonical);
+            }
+        }
+        let output = command.output().unwrap();
         (
             output.status.code(),
             String::from_utf8_lossy(&output.stdout).into_owned(),

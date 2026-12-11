@@ -109,7 +109,13 @@ pub(super) fn emit(
     let directories = f.address(data.directories);
     let requirements = f.address(data.parameters);
     let limit = f.constant(plan.root_limit);
-    let grant_mask = hirsel_core_net::derived_grant_mask(plan.parameters);
+    let mut grant_mask = hirsel_core_net::derived_grant_mask(plan.parameters);
+    let has_host_net = plan.parameters.iter().enumerate().any(|(i, p)| {
+        p.kind() == hirsel_core_ids::launch::GrantKind::Net && !plan.slot_is_sim_net(i, p.kind())
+    });
+    if !has_host_net {
+        grant_mask &= !hirsel_core_ids::launch::GrantKind::Net.bit();
+    }
     let mask = f.constant(grant_mask);
     let directories_count = hirsel_core_net::bound_directories(plan.parameters).count();
     let directories_len = f.constant(directories_count as u64);
@@ -306,6 +312,23 @@ pub(super) fn emit(
                 &[config, names, sources, entry, identity, revision, build],
             )?,
         }
+    } else if plan.sim_world() {
+        let omit_digest = f.b.ins().iconst(I8, i64::from(plan.launch_digest_unused));
+        let waits = f.b.ins().iconst(I8, i64::from(foreign_waits));
+        let has_foreign = f.b.ins().iconst(I8, i64::from(!plan.foreign.is_empty()));
+        f.value_call(
+            "hirsel_core_os_run_sim_world",
+            I8,
+            &[
+                config,
+                names,
+                sources,
+                entry,
+                omit_digest,
+                waits,
+                has_foreign,
+            ],
+        )?
     } else if !plan.foreign.is_empty() {
         let waits = f.b.ins().iconst(I8, i64::from(foreign_waits));
         let runner = if uses.spawns_units {

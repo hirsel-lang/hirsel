@@ -732,6 +732,43 @@ fn intra_unit_task_seeds_are_domain_separated_per_unit() {
     assert!(observed.contains(&(SimUnitId(1), Some(expected_u1))));
 }
 
+#[test]
+fn sparse_override_and_explicit_skew_replay_reproduces_trace_digest() {
+    let _guard = SIM_POOL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let seed = 0x5A17_9540_0001_u64;
+    let profile = SimProfile::from_seed_with_overrides(
+        seed,
+        Some(SimStrategy::Pct { depth: 3 }),
+        Some(SkewMode::Adversarial),
+    );
+    let mut coord = SimCoordinator::with_profile(seed, profile);
+    coord.enable_recording(true);
+    let first = launch_sim_with(coord, 1, 256 * 1024, &|| {
+        run_root_fn(256 * 1024, shared_producer_root)
+    })
+    .expect("first adversarial run");
+    assert_eq!(first.outcome, SimRunOutcome::Exited(0));
+    let first_rec = first.coordinator.recorder.as_ref().expect("recorder");
+    let first_digest = first_rec.trace_digest(&first.coordinator.crossing_log);
+    let sparse_script = first_rec.to_sparse_script();
+    let skew_events = first_rec.skew_events().clone();
+
+    let mut replay_coord = SimCoordinator::with_script(seed, profile, sparse_script);
+    replay_coord.set_explicit_skew(skew_events);
+    replay_coord.enable_recording(true);
+    let replayed = launch_sim_with(replay_coord, 1, 256 * 1024, &|| {
+        run_root_fn(256 * 1024, shared_producer_root)
+    })
+    .expect("sparse replay run");
+    assert_eq!(replayed.outcome, first.outcome);
+    let replayed_rec = replayed.coordinator.recorder.as_ref().expect("recorder");
+    assert_eq!(
+        replayed_rec.trace_digest(&replayed.coordinator.crossing_log),
+        first_digest
+    );
+    assert_eq!(replayed_rec.events().len(), first_rec.events().len());
+}
+
 // ---------------------------------------------------------------------------
 // Minimal host-link stubs for `hirsel-rt-sim` unit tests (keeps `hirsel-rt-sim`
 // independent of `hirsel-rt-host` / `hirsel-core-rt`).

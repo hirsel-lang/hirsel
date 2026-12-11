@@ -98,7 +98,11 @@ enum Phase {
     Start(Result<NativeOptions, NativeStop>),
     Cached(TestOutcome),
     Staged(Box<super::StagedLaunch>),
-    Run(Option<Result<Pending, Tape>>, Option<Execution>),
+    Run(
+        Option<Result<Pending, Tape>>,
+        Option<Execution>,
+        Option<Box<super::sim_minimize::SimLaunchContext>>,
+    ),
     Record(Recording),
     Replay(Recording, TestOutcome),
     Saved {
@@ -191,7 +195,6 @@ impl Unit {
             .transpose()
             .map_err(|error| NativeStop::Input(io::Error::other(error)))?;
         let done = |outcome| Ok(Err((outcome, Source::Executed)));
-        let seed = self.seed;
         let phase = std::mem::replace(&mut self.phase, Phase::Done);
         match (phase, ran) {
             (Phase::Cached(outcome), None) => Ok(Err((outcome, Source::Cached))),
@@ -208,7 +211,7 @@ impl Unit {
                 if let Some(tape) = cx.replay_tape {
                     let spec = super::TestProduct(product)
                         .replay_kept(test, &options, tape, cx.runner, cx.timeout)?;
-                    self.phase = Phase::Run(None, None);
+                    self.phase = Phase::Run(None, None, None);
                     return Ok(Ok(spec));
                 }
                 if cx.replay {
@@ -264,7 +267,22 @@ impl Unit {
                 )?;
                 self.start_launch(cx, launch)
             }
-            (Phase::Run(tape, execution), Some(mut outcome)) => {
+            (Phase::Run(tape, execution, sim_ctx), Some(mut outcome)) => {
+                if let Some(sim_ctx) = sim_ctx {
+                    outcome.host_nondeterministic = sim_ctx.host_nondeterministic;
+                    if !outcome.passed() {
+                        outcome.sim = super::sim_minimize::capture_and_minimize(
+                            test,
+                            &sim_ctx.spec,
+                            &outcome,
+                            &sim_ctx.build_digest_short,
+                            sim_ctx.root_seed,
+                            sim_ctx.enable_minimize,
+                            sim_ctx.explicit_replay_token.as_deref(),
+                            super::sim_minimize::DEFAULT_MINIMIZE_BUDGET,
+                        );
+                    }
+                }
                 if let Some(execution) = execution {
                     execution.publish(&mut outcome, cx.laws)?;
                 }
@@ -363,11 +381,11 @@ impl Unit {
     fn start_launch(&mut self, cx: &Context<'_>, launch: TestLaunch) -> Result<Next, NativeStop> {
         match launch {
             TestLaunch::Cached(outcome) => Ok(Err((outcome, Source::Cached))),
-            TestLaunch::Run(mut spec, _, plan, execution) => {
+            TestLaunch::Run(mut spec, _, plan, execution, sim_ctx) => {
                 let tape = cx
                     .debug
                     .map(|report| report.start(&mut spec, plan.as_ref(), self.seed));
-                self.phase = Phase::Run(tape, execution);
+                self.phase = Phase::Run(tape, execution, sim_ctx);
                 Ok(Ok(spec))
             }
         }
@@ -423,6 +441,8 @@ fn evaluate(
         tape: None,
         sweep_failure: None,
         outcome_record: run.outcome_record,
+        sim: None,
+        host_nondeterministic: false,
     })
 }
 
@@ -434,7 +454,7 @@ fn corpus_launch(
     seed: Option<u64>,
     input: &str,
 ) -> Result<(LaunchSpec, PathBuf), NativeStop> {
-    let TestLaunch::Run(mut spec, executable, _, _) = super::TestProduct(product).test_launch(
+    let TestLaunch::Run(mut spec, executable, _, _, _) = super::TestProduct(product).test_launch(
         test,
         options,
         cx.runner,

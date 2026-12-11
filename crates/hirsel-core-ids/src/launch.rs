@@ -128,6 +128,14 @@ impl GrantKind {
 
 /// Presence selects the test runner's versioned fair dispatch of closed units.
 pub const TEST_SCHEDULE_ENV: &str = "HIRSEL_TEST_SCHEDULE_V1";
+/// Crossing-point clock skew mode (`off` | `bounded` | `adversarial`) for `--sim`.
+pub const TEST_SIM_SKEW_ENV: &str = "HIRSEL_TEST_SIM_SKEW";
+/// Scheduler strategy override (`pct` | `pct2` | `pct3` | `pct4` | `uniform` | `adversarial`).
+pub const TEST_SIM_STRATEGY_ENV: &str = "HIRSEL_TEST_SIM_STRATEGY";
+/// Output path for the `--sim` capture pass trace file used by the 2-phase minimizer.
+pub const TEST_SIM_CAPTURE_ENV: &str = "HIRSEL_TEST_SIM_CAPTURE";
+/// Base32-encoded `SimScriptPayload` for deterministic `--sim-replay` and minimization.
+pub const TEST_SIM_SCRIPT_ENV: &str = "HIRSEL_TEST_SIM_SCRIPT";
 /// Private diagnostic context for native tests configured in hirsel.hcfg.
 pub const TEST_MANIFEST_GRANTS_ENV: &str = "HIRSEL_TEST_MANIFEST_GRANTS";
 pub const TEST_ADMISSION_REPORT_ENV: &str = "HIRSEL_TEST_ADMISSION_REPORT_V1";
@@ -169,6 +177,9 @@ pub const READ_ONLY_DIR_PREFIX: &str = "\0ro:";
 /// fresh empty root the run creates in its working directory, whose provider lists
 /// entries in name order and reports fixed metadata. It names no host path.
 pub const SIM_DIR_SLOT: &str = "\0sim-dir";
+/// A directory slot bound to a `--sim` test entry's `WorldSimFs` in-memory mount
+/// (P1 §2.2). Zero host filesystem I/O or tempdirs.
+pub const SIM_FS_SLOT: &str = "\0sim-fs";
 
 pub fn read_only_dir_slot(path: &str) -> Result<String, &'static str> {
     if path.is_empty() || path.contains('\0') {
@@ -275,6 +286,7 @@ pub fn dir_display(slot: &str) -> std::borrow::Cow<'_, str> {
     match xdg_slot(slot.as_bytes()) {
         Some(Ok(xdg)) => xdg.to_string().into(),
         _ if slot == SIM_DIR_SLOT => "SimDir".into(),
+        _ if slot == SIM_FS_SLOT => "SimFs".into(),
         _ => slot.into(),
     }
 }
