@@ -730,7 +730,7 @@ impl Heap {
         let state = Local(heap);
         // SAFETY: this heap owns its queues. A matching head can hand out
         // a free slot and may stay linked when full until the list next moves.
-        // Direct classes are below a native page, so they always fit a slab.
+        // Direct classes cover word-aligned payloads up to 16 KiB and always fit a slab.
         unsafe {
             if let Some(page) = state.head(class)
                 && (*page.as_ref().class.get()).align == class.align

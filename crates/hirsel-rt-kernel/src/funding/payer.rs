@@ -1,13 +1,5 @@
 use super::*;
 impl Payer {
-    pub(super) fn inbox(self) -> NonNull<Inbox> {
-        if self.domain().compact() {
-            NonNull::from(&self.domain().inbox)
-        } else {
-            unsafe { (*self.links()).live.inbox }
-        }
-    }
-
     /// Use the slot that paid for the spawn, even after a handover.
     /// # Safety
     /// The running Unit owns this payer and the spawn reservation pins it.
@@ -206,12 +198,17 @@ impl Payer {
     #[cfg(feature = "record")]
     pub fn settle_counted(self, bytes: u64) {
         let d = self.domain();
-        let local = BOUND
-            .get()
-            .is_some_and(|binding| binding.domain == self.slot().domain)
-            || d.owner == crate::unit::funding_owner();
+        let (bound_domain, unit_key, current_task) = crate::worker_tls::settle_snapshot();
+        let local = bound_domain == self.slot().domain.as_ptr().cast()
+            || d.owner == crate::unit::funding_owner_from_key(crate::unit::UnitKey(unit_key));
         if local && d.handles.get() != 0 {
-            self.settle(bytes);
+            let running = if current_task.is_null() {
+                0
+            } else {
+                // SAFETY: the executing worker pins its RunningTask through this settle.
+                unsafe { (*current_task.cast::<crate::tasks::running::RunningTask>()).id }
+            };
+            self.settle_local(bytes, running);
         } else {
             self.remote_refund_counted(bytes);
         }
@@ -220,12 +217,17 @@ impl Payer {
     #[inline]
     pub fn settle(self, bytes: u64) {
         let d = self.domain();
-        let local = BOUND
-            .get()
-            .is_some_and(|binding| binding.domain == self.slot().domain)
-            || d.owner == crate::unit::funding_owner();
+        let (bound_domain, unit_key, current_task) = crate::worker_tls::settle_snapshot();
+        let local = bound_domain == self.slot().domain.as_ptr().cast()
+            || d.owner == crate::unit::funding_owner_from_key(crate::unit::UnitKey(unit_key));
         if local && d.handles.get() != 0 {
-            self.settle_local(bytes, crate::tasks::running::current_id());
+            let running = if current_task.is_null() {
+                0
+            } else {
+                // SAFETY: the executing worker pins its RunningTask through this settle.
+                unsafe { (*current_task.cast::<crate::tasks::running::RunningTask>()).id }
+            };
+            self.settle_local(bytes, running);
         } else {
             self.remote_refund(bytes);
         }

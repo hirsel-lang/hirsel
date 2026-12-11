@@ -29,10 +29,7 @@ pub fn attach_net(
     sockets: *mut hirsel_rt_reactor::Sockets,
     poller: Arc<hirsel_rt_reactor::Poller>,
 ) {
-    let mut task = crate::tasks::current_task();
-    if task.is_null() {
-        task = CALLBACK_TASK.get();
-    }
+    let task = crate::worker_tls::active_or_callback_task().cast::<Task>();
     if task.is_null() {
         alone_waiter().set_thread_poller(Some(poller));
     } else {

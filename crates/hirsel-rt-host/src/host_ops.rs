@@ -138,8 +138,8 @@ pub unsafe extern "C" fn hirsel_core_stream_size(
             Terminal::Fixed(size) => size,
             Terminal::Live => {
                 let mut request = request(TERM_SIZE, kind, site, carrier(ptr::null_mut()));
-                let provider = hirsel_core_capability_provider(context, handle);
-                request.handle = hirsel_core_capability_handle(context, handle);
+                let (provider, resolved) = capability_provider_and_handle(context, handle);
+                request.handle = resolved;
                 let outcome = drive(context, provider, &mut request, None);
                 if outcome.error.tag != 0 {
                     0
@@ -172,8 +172,8 @@ pub unsafe extern "C" fn hirsel_core_host_clock(
     // SAFETY: the checked clock row supplies its capability and request.
     unsafe {
         let mut request = request(op, mode, site, carrier(operand));
-        let provider = hirsel_core_capability_provider(context, handle);
-        request.handle = hirsel_core_capability_handle(context, handle);
+        let (provider, resolved) = capability_provider_and_handle(context, handle);
+        request.handle = resolved;
         crate::provider::clock(context, provider, &mut request)
     }
 }

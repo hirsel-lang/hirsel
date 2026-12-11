@@ -6,8 +6,9 @@ pub use std::sync::atomic as atomics;
 pub mod cross;
 pub mod files;
 
+#[cfg(feature = "sim-world")]
+use std::cell::Cell;
 use std::{
-    cell::Cell,
     ptr,
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -15,8 +16,6 @@ use std::{
 static UNTIED: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
-    static CURRENT: Cell<*mut ()> = const { Cell::new(ptr::null_mut()) };
-    static KEY: Cell<UnitKey> = const { Cell::new(UnitKey::NONE) };
     static THREAD: u64 = next_tied_owner();
 }
 
@@ -41,9 +40,9 @@ pub fn mode_address() -> usize {
 }
 
 /// Resolve the worker's binding after each migration.
-#[inline(never)]
+#[inline(always)]
 pub fn current() -> *mut () {
-    CURRENT.get()
+    crate::worker_tls::unit()
 }
 
 /// # Safety
@@ -51,8 +50,7 @@ pub fn current() -> *mut () {
 /// It changes the binding only on the worker stack around a switch.
 #[inline(always)]
 pub unsafe fn bind(unit: *mut (), key: UnitKey) {
-    CURRENT.set(unit);
-    KEY.set(key);
+    crate::worker_tls::bind_unit_here(unit, key.0);
 }
 
 // The network tag reserves its upper bits for the Unit slot. This leaves
@@ -64,6 +62,15 @@ fn next_tied_owner() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(TIED_OWNER);
     NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
         .unwrap_or_else(|_| crate::run_stop::stop_static(b"FundingOwners"))
+}
+
+/// Resolve funding owner from an already-fetched `UnitKey` snapshot without a second TLS read.
+#[inline(always)]
+pub(crate) fn funding_owner_from_key(key: UnitKey) -> u64 {
+    if untied() && key != UnitKey::NONE {
+        return (u64::from(key.slot()) + 1) << 32 | u64::from(key.generation());
+    }
+    THREAD.with(|owner| *owner)
 }
 
 /// A domain follows its Unit across workers, including while posted refunds
@@ -104,9 +111,9 @@ impl UnitKey {
     }
 }
 
-#[inline(never)]
+#[inline(always)]
 pub fn current_key() -> UnitKey {
-    KEY.get()
+    UnitKey(crate::worker_tls::unit_key())
 }
 
 /// Wake operations installed once, before the first pool becomes visible.

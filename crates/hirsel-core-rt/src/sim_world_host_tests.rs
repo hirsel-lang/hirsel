@@ -167,6 +167,9 @@ fn stub_fs_request(_: *mut Request, _: u64) -> Step {
 fn stub_fs_abort(_: *mut Request, _: u64, _: u8) -> Outcome {
     Outcome::default()
 }
+fn stub_net_control(_: &str, _: &str) -> Result<bool, IoError> {
+    Ok(false)
+}
 
 static TEST_HOOKS: SimHooks = SimHooks {
     on_crossing: stub_crossing,
@@ -211,6 +214,7 @@ static TEST_HOOKS: SimHooks = SimHooks {
     net_release: stub_net_release,
     net_detach: stub_net_detach,
     net_attach: stub_net_attach,
+    net_control: stub_net_control,
     udp_create: stub_udp_create,
     udp_local_addr: stub_udp_addr,
     udp_send: stub_udp_send,

@@ -75,7 +75,7 @@ pub fn add_timer(p: &Pool, ix: usize, at: u64, u: &Unit) {
             .store(ix.try_into().expect("worker index"), Ordering::Release);
         slot.publish_minimum(&entries);
     }
-    if WORKER_IX.get() != ix {
+    if crate::worker_tls::worker_ix() != ix {
         wake_slot(p, ix);
     }
 }
@@ -104,14 +104,20 @@ pub fn clear_timer(p: &Pool, u: &Unit) {
 }
 
 /// A live timer pins this occupant until the claim clears the registration.
-#[expect(clippy::expect_used, reason = "a timer names a live Unit")]
+#[inline(always)]
 pub fn fire_timers(p: &Pool, ix: usize) {
+    fire_timers_at(p, ix, None);
+}
+
+/// Like [`fire_timers`], reusing an already-sampled monotonic timestamp when supplied.
+#[expect(clippy::expect_used, reason = "a timer names a live Unit")]
+pub fn fire_timers_at(p: &Pool, ix: usize, sample: Option<u64>) {
     let slot = &p.slots[ix];
     let next = slot.next_timer.load(Ordering::SeqCst);
     if next == u64::MAX {
         return;
     }
-    let now = now();
+    let now = sample.unwrap_or_else(turn_now);
     if next > now {
         return;
     }

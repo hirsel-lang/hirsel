@@ -109,7 +109,7 @@ pub const POLLS_PER_TURN: u32 = 64;
 /// dispatcher still polls at every turn before timers, and idle still waits
 /// in the poll. Tokio's current-thread `event_interval` default.
 pub const LIVE_PROBE_INTERVAL: u32 = 61;
-crate::moved_tls! { pub(crate) static CALLBACK_TASK: *mut Task = ptr::null_mut(); }
+pub(crate) use running::CALLBACK_TASK;
 
 pub fn private_flow_step<R>(run: impl FnOnce() -> R) -> R {
     struct Restore(*mut crate::tasks::running::RunningTask);
@@ -503,7 +503,7 @@ impl Scheduler {
     unsafe fn take_timers(&mut self) {
         if self.timers.deadline().is_some() {
             // SAFETY: the scheduler owns the timer heap during this turn.
-            unsafe { self.take_timers_at(TimerSample::now()) };
+            unsafe { self.take_timers_at(TimerSample::from_turn()) };
         }
     }
 
@@ -916,7 +916,7 @@ impl Drop for CallbackTask {
     }
 }
 pub fn has_provider_task() -> bool {
-    !crate::tasks::current_task().is_null() || !CALLBACK_TASK.get().is_null()
+    !crate::worker_tls::active_or_callback_task().is_null()
 }
 pub mod net_hooks;
 pub use net_hooks::*;

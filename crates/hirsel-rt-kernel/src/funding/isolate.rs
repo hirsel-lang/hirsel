@@ -13,10 +13,9 @@ impl Payer {
     #[inline(never)]
     fn finish_reserved(self, charge: u64) {
         let d = self.domain();
-        let local = super::BOUND
-            .get()
-            .is_some_and(|binding| binding.domain == self.slot().domain)
-            || d.owner == crate::unit::funding_owner();
+        let (bound_domain, unit_key, _) = crate::worker_tls::settle_snapshot();
+        let local = bound_domain == self.slot().domain.as_ptr().cast()
+            || d.owner == crate::unit::funding_owner_from_key(crate::unit::UnitKey(unit_key));
         if local && d.handles.get() != 0 {
             self.finish_reserved_local(charge);
         } else {

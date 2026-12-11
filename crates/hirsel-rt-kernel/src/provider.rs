@@ -240,11 +240,6 @@ pub mod port;
 /// # Safety
 /// The running task pins its context through commit.
 pub unsafe fn cancel_pending(context: *mut crate::Context) -> bool {
-    let task = crate::tasks::current_task();
-    let issuer = if task.is_null() {
-        crate::tasks::CALLBACK_TASK.get()
-    } else {
-        task
-    };
+    let issuer = crate::worker_tls::active_or_callback_task().cast();
     unsafe { crate::tasks::cancel_pending_for(context, issuer) }
 }

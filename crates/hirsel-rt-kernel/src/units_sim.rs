@@ -8,8 +8,7 @@
 //! - `spin_peer` disabled,
 //! - and full cooperative preemption at every crossing point and step slice.
 use super::{
-    After, Dispatch, Job, LIVE, PARKED, Pool, QUEUED, RUNNING, TURN, Unit, UnitPin, WORKER_IX,
-    WorkerTurn,
+    After, Dispatch, Job, LIVE, PARKED, Pool, QUEUED, RUNNING, Unit, UnitPin, WorkerTurn,
     directory::create_unit,
     install_pool,
     launch::{Installation, new_pool, reserve_pool},
@@ -75,7 +74,8 @@ enum TurnOutcome {
 /// True when the current thread is currently executing inside a simulated Unit turn.
 #[inline(always)]
 pub fn in_sim_turn() -> bool {
-    !TURN.get().is_null() && super::on_unit()
+    let (_, unit, turn) = crate::worker_tls::unit_turn_snapshot();
+    !turn.is_null() && crate::unit::untied() && !unit.is_null()
 }
 
 /// Mark the pool Unit at `key` ready (`PARKED -> QUEUED` or `RUNNING -> NOTIFIED`).
@@ -179,11 +179,11 @@ pub fn launch_sim(
     let _installation = Installation;
     LIVE.store(k, Ordering::SeqCst);
 
-    let prev_worker = WORKER_IX.replace(0);
+    let prev_worker = crate::worker_tls::replace_worker_ix_here(0);
     struct WorkerReset(usize);
     impl Drop for WorkerReset {
         fn drop(&mut self) {
-            WORKER_IX.set(self.0);
+            crate::worker_tls::set_worker_ix_here(self.0);
         }
     }
     let _worker_reset = WorkerReset(prev_worker);
@@ -229,11 +229,11 @@ pub fn launch_sim_jobs(
     let _installation = Installation;
     LIVE.store(k, Ordering::SeqCst);
 
-    let prev_worker = WORKER_IX.replace(0);
+    let prev_worker = crate::worker_tls::replace_worker_ix_here(0);
     struct WorkerReset(usize);
     impl Drop for WorkerReset {
         fn drop(&mut self) {
-            WORKER_IX.set(self.0);
+            crate::worker_tls::set_worker_ix_here(self.0);
         }
     }
     let _worker_reset = WorkerReset(prev_worker);
@@ -385,7 +385,7 @@ unsafe fn run_sim_unit(p: &Pool, up: UnitPointer<Unit>, host: &mut *mut u8) -> T
             after: Cell::new(After::Run),
             slice_start: Cell::new(None),
         };
-        TURN.set_here(&raw const turn);
+        crate::worker_tls::set_turn_here((&raw const turn).cast());
         (*stack.saved_fault()).restore();
         u.sanitizer
             .switch_in(turn.host, *stack.saved_sp(), stack.sanitizer_bounds());
@@ -405,7 +405,7 @@ unsafe fn run_sim_unit(p: &Pool, up: UnitPointer<Unit>, host: &mut *mut u8) -> T
             call.abandon(p);
         }
         crate::unit::bind(ptr::null_mut(), UnitKey::NONE);
-        TURN.set_here(ptr::null());
+        crate::worker_tls::set_turn_here(ptr::null());
         u.execution().exit_on_foreign_stop();
         if matches!(after, After::Done(_) | After::Vacate(_)) {
             u.sanitizer.clear();

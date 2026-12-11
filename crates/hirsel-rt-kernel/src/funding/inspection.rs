@@ -32,8 +32,7 @@ impl Funding {
         }
         rows.push(format!(
             "active={:?} reap={:?} remote={:?}",
-            BOUND
-                .get()
+            Binding::from_raw(crate::worker_tls::bound())
                 .filter(|binding| std::ptr::eq(binding.domain.as_ptr(), d))
                 .map(|binding| unsafe { binding.inbox.as_ref().debug_state() }),
             d.expanded()

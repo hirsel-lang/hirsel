@@ -69,9 +69,8 @@ impl ChildRecord {
 unsafe fn task_handover(context: *mut Context) {
     // SAFETY: child's remaining funding forwards to its live spawner without a value walk.
     unsafe {
-        (*context)
-            .current
-            .handover(crate::tasks::running::current_id());
+        let running = (*context).running_id();
+        (*context).current.handover(running);
     }
 }
 /// Rebind task custody without making foreign refunds visible. Only the

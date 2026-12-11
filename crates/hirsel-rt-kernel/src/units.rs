@@ -65,7 +65,7 @@ use report::{
 };
 #[path = "units_timers.rs"]
 pub mod timers;
-use timers::{Deadlines, add_timer, clear_timer, fire_timers};
+use timers::{Deadlines, add_timer, clear_timer, fire_timers, fire_timers_at};
 #[path = "units_sync.rs"]
 pub(crate) mod sync;
 use crate::unit::Mutex;
@@ -182,8 +182,6 @@ pub struct WorkerTurn {
     slice_start: Cell<Option<u64>>,
 }
 
-crate::moved_tls! { static TURN: *const WorkerTurn = ptr::null(); }
-
 /// Owned only by a Unit that opens a heap, waits outside a scheduler, changes
 /// its diagnostic descriptor, or enables creation timing.
 #[derive(Default)]
@@ -260,7 +258,7 @@ impl Unit {
     /// resolves it again, since a different worker may resume the Unit.
     pub fn active_turn(&self) -> &WorkerTurn {
         // SAFETY: run_unit pins the binding through its host-side switch.
-        unsafe { &*TURN.get() }
+        unsafe { &*crate::worker_tls::turn().cast() }
     }
     /// The port ahead of this record names the occupant and holds its phase.
     fn wake(&self) -> &crate::readiness::SchedulerWake {
@@ -339,18 +337,15 @@ fn unit_ref(id: u32) -> Option<UnitPin> {
     installed_pool()?.units.get(id)
 }
 
-thread_local! {
-    static WORKER_IX: Cell<usize> = const { Cell::new(usize::MAX) };
-}
 /// The unit running on this worker. Never inlined: a unit resumes on any
 /// worker, so no caller may keep this thread's slot address across a park.
 #[inline(always)]
 pub(crate) fn cur() -> *mut Unit {
     crate::unit::current().cast()
 }
-#[inline(never)]
+#[inline(always)]
 fn worker_ix() -> usize {
-    WORKER_IX.get()
+    crate::worker_tls::worker_ix()
 }
 use crate::unit::work::{Queue, UnitPointer, WorkQueues};
 
@@ -427,6 +422,21 @@ pub fn now() -> u64 {
     sync::monotonic_ns()
 }
 
+/// Internal runtime turn clock read: honors `unit-check` model-checker clock
+/// points and `sim-world` virtual clocks, and otherwise reuses the active
+/// worker turn's bounded monotonic clock cache.
+#[inline(always)]
+pub(super) fn turn_now() -> u64 {
+    #[cfg(feature = "unit-check")]
+    {
+        now()
+    }
+    #[cfg(not(feature = "unit-check"))]
+    {
+        crate::tasks::clock::turn_monotonic_ns()
+    }
+}
+
 /// Start a turn of `u` on a stock stack.
 /// # Safety
 /// `u` is dequeued by worker `ix` and no turn of it is on a stack.
@@ -491,18 +501,20 @@ pub fn park(deadline: Option<u64>) {
 }
 
 fn park_unit(deadline: Option<u64>) {
+    let (_, unit_ptr, turn_ptr) = crate::worker_tls::unit_turn_snapshot();
     // SAFETY: called on the unit's own stack while it runs.
-    let u = unsafe { &*cur() };
+    let u = unsafe { &*unit_ptr.cast::<Unit>() };
+    let turn = unsafe { &*turn_ptr.cast::<WorkerTurn>() };
     u.note_park();
     // PACK-18: a Unit's first wait on its stack draws on a budget. Past it
     // the Unit's own execution stops by name; no other Unit is refused.
-    if !u.active_turn().stackful.get() {
+    if !turn.stackful.get() {
         let ended = u.execution().is_ended();
         if !pool().memory.admit_stackful(ended) {
             crate::run_stop::record(crate::run_stop::Stop::from_static(b"StackfulUnits"));
             return;
         }
-        u.active_turn().stackful.set(true);
+        turn.stackful.set(true);
     }
     leave(u, After::Wait(deadline));
 }
@@ -620,32 +632,45 @@ pub fn maybe_yield() {
 
 fn yield_unit_if_needed() {
     let p = pool();
-    let ix = worker_ix();
+    let (ix, unit_ptr, turn_ptr) = crate::worker_tls::unit_turn_snapshot();
     let Some(private) = p.work.private(ix) else {
         requeue_detached();
         return;
     };
-    if p.work.queued(Ordering::Relaxed) == 0 && private.load(Ordering::Relaxed).is_null() {
+    let has_private = !private.load(Ordering::Relaxed).is_null();
+    if p.work.queued(Ordering::Relaxed) == 0 && !has_private {
         return;
     }
-    let t = now();
+    let mut t = turn_now();
     // Past the grace, a woken unit goes where an idle or searching worker
     // can take it. With none, it stays first in line for this worker.
     let free = p.nsleep.load(Ordering::SeqCst) + p.searching.load(Ordering::SeqCst) > 0;
-    if free
-        && let Some(preferred) =
-            p.work
+    if free && has_private {
+        let mut shared = p
+            .work
+            .share_private_from(ix, t.saturating_sub(LIFO_GRACE_NS), |up| {
+                preferred_worker(&p, up)
+            });
+        // If a cached turn sample has not yet crossed the 3 us grace, sample
+        // the real clock so a woken unit is never held past LIFO_GRACE_NS.
+        if shared.is_none() {
+            t = now();
+            shared = p
+                .work
                 .share_private_from(ix, t.saturating_sub(LIFO_GRACE_NS), |up| {
                     preferred_worker(&p, up)
-                })
-    {
-        notify_worker(&p, 0, preferred);
+                });
+        }
+        if let Some(preferred) = shared {
+            notify_worker(&p, 0, preferred);
+        }
     }
     // SAFETY: called on the unit's own stack while it runs.
-    let u = unsafe { &*cur() };
+    let u = unsafe { &*unit_ptr.cast::<Unit>() };
+    let turn = unsafe { &*turn_ptr.cast::<WorkerTurn>() };
     // A turn that started without competition did not claim a timed slice.
     // If work has arrived since then, yield at this checkpoint.
-    if u.active_turn()
+    if turn
         .slice_start
         .get()
         .is_some_and(|start| t.saturating_sub(start) < SLICE_NS)
@@ -653,7 +678,7 @@ fn yield_unit_if_needed() {
         return;
     }
     // A queued Unit holds its stack: past the budget it runs on instead.
-    if !u.active_turn().stackful.get() {
+    if !turn.stackful.get() {
         if !p.memory.admit_stackful(false) {
             // This sender cannot leave its stack. A private helper would be
             // inaccessible to another worker until the sender next parks.
@@ -664,7 +689,7 @@ fn yield_unit_if_needed() {
             notify_worker(&p, 0, preferred);
             return;
         }
-        u.active_turn().stackful.set(true);
+        turn.stackful.set(true);
     }
     bump(S_YIELDS);
     leave(u, After::Yield);
@@ -720,16 +745,16 @@ fn wake_id(id: u32) {
 /// The running unit and the slot its registrations go to, for the slot
 /// pollers' tags: this thread's slot.
 pub fn here() -> Option<hirsel_rt_reactor::Here> {
-    let u = cur();
-    if u.is_null() {
+    let (slot, unit_ptr, _) = crate::worker_tls::unit_turn_snapshot();
+    if unit_ptr.is_null() {
         return None;
     }
     // This callback runs before the registry can add a descriptor.
     pool().net_used.store(true, Ordering::Relaxed);
     Some(hirsel_rt_reactor::Here {
         // SAFETY: a live unit record.
-        unit: unsafe { (*u).id() },
-        slot: WORKER_IX.get(),
+        unit: unsafe { (*unit_ptr.cast::<Unit>()).id() },
+        slot,
     })
 }
 
@@ -741,14 +766,13 @@ fn enqueue(p: &Pool, u: &Unit) {
     }
     #[cfg(feature = "testing")]
     observe::queued(u);
-    let ix = worker_ix();
-    let sender = cur();
-    let turn = (ix < p.w && !sender.is_null()).then(now);
+    let (ix, sender, turn_ptr) = crate::worker_tls::unit_turn_snapshot();
+    let turn = (ix < p.w && !sender.is_null()).then(turn_now);
     if let Some(at) = turn {
         // A local publication starts competition. Give the sender its normal
         // bounded slice so a following guest wait can park it in this turn.
         // SAFETY: only this worker executes the bound sender.
-        let start = unsafe { &(*sender).active_turn().slice_start };
+        let start = unsafe { &(*turn_ptr.cast::<WorkerTurn>()).slice_start };
         if start.get().is_none() {
             start.set(Some(at));
         }
@@ -777,7 +801,8 @@ fn enqueue(p: &Pool, u: &Unit) {
 /// True when this thread is a slot thread running a pool unit, which can
 /// park on a `Reply`.
 pub fn in_unit() -> bool {
-    !cur().is_null() && worker_ix() < pool().w
+    let (ix, unit_ptr, _) = crate::worker_tls::unit_turn_snapshot();
+    !unit_ptr.is_null() && ix < pool().w
 }
 
 #[path = "units_poll.rs"]
@@ -855,7 +880,6 @@ unsafe fn run_unit(p: &Pool, ix: usize, up: UnitPointer<Unit>, host: &mut *mut u
         }
         // Any park this entry ends is over: its deadline no longer applies.
         clear_timer(p, u);
-        crate::unit::bind(up.0.cast_mut().cast(), u.key());
         // The worker's host stack does not move threads.
         let stop_fd = u
             .installed_extensions()
@@ -863,15 +887,22 @@ unsafe fn run_unit(p: &Pool, ix: usize, up: UnitPointer<Unit>, host: &mut *mut u
             .unwrap_or(2);
         let prev_fd = crate::process::set_stop_fd_here(stop_fd);
         let timed = has_poll_sources(p, ix) || work_waiting(p, ix);
+        let slice_start = timed.then(now);
         let turn = WorkerTurn {
             host,
             saved_sp: stack.saved_sp(),
             job: Cell::new(job),
             stackful: Cell::new(stackful),
             after: Cell::new(After::Run),
-            slice_start: Cell::new(timed.then(now)),
+            slice_start: Cell::new(slice_start),
         };
-        TURN.set_here(&raw const turn);
+        crate::worker_tls::enter_unit_turn_here(
+            up.0.cast_mut().cast(),
+            u.key().0,
+            (&raw const turn).cast(),
+            slice_start,
+            !cfg!(feature = "unit-check"),
+        );
         (*stack.saved_fault()).restore();
         u.sanitizer
             .switch_in(turn.host, *stack.saved_sp(), stack.sanitizer_bounds());
@@ -890,8 +921,7 @@ unsafe fn run_unit(p: &Pool, ix: usize, up: UnitPointer<Unit>, host: &mut *mut u
         {
             call.abandon(p);
         }
-        crate::unit::bind(std::ptr::null_mut(), UnitKey::NONE);
-        TURN.set_here(ptr::null());
+        crate::worker_tls::clear_unit_turn_here();
         u.execution().exit_on_foreign_stop();
         if matches!(after, After::Done(_) | After::Vacate(_)) {
             // The terminal switch of this turn returned to the host stack:
@@ -948,6 +978,7 @@ unsafe fn run_unit(p: &Pool, ix: usize, up: UnitPointer<Unit>, host: &mut *mut u
         // Between units the slot's own thread takes its readiness and fires
         // its timers: nobody else waits in its poller.
         check_slot(p, ix);
+        crate::worker_tls::leave_turn_clock_here();
     }
 }
 

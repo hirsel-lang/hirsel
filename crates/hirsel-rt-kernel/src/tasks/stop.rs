@@ -438,7 +438,7 @@ impl Scheduler {
         };
         let stack_due = (!self.warm.is_null()).then(|| {
             trim_due.unwrap_or_else(|| {
-                super::clock::monotonic_ns()
+                super::clock::turn_monotonic_ns()
                     .saturating_add(crate::task_heap::RELEASE_DELAY_MS as u64 * 1_000_000)
             })
         });
@@ -448,11 +448,16 @@ impl Scheduler {
         };
         let park_deadline = Some(deadline.map_or(release, |at| at.min(release)));
         crate::units::park(park_deadline);
+        let wake_now = super::clock::turn_monotonic_ns();
         if trim_due.is_some() {
             // SAFETY: caller grants exclusive custody of root and its heap.
-            unsafe { finish_park_trim(root) };
+            unsafe {
+                if let Some(heap) = (*(*root).running.context).existing_heap() {
+                    heap.finish_park_trim_at(wake_now);
+                }
+            }
         }
-        if stack_due.is_some_and(super::clock::HostDeadline::expired) {
+        if stack_due.is_some_and(|at| super::clock::HostDeadline::expired_at(at, wake_now)) {
             self.cool_warm();
         }
     }

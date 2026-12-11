@@ -744,7 +744,7 @@ pub unsafe fn resource_new(
         private_bytes: 0,
         free_unused: free_unused_resource,
         grant: Some(payer.prepaid(grant)),
-        creator: crate::tasks::running::current_id(),
+        creator: context.running_id(),
         previous: None,
         previous_resource: ptr::null_mut(),
         holder: std::mem::MaybeUninit::uninit(),
@@ -776,17 +776,16 @@ pub unsafe fn resource_new(
 /// task's exclusive context. Beginning a finalizer never admits or allocates.
 pub unsafe fn finalizer_begin(context: &mut Context, pointer: std::ptr::NonNull<u8>) {
     // SAFETY: the emitter supplies the live resource's uniquely owned metadata.
-    let resource = unsafe { &mut *block::resource(pointer) };
+    let resource_ptr = unsafe { block::resource(pointer) };
+    let resource = unsafe { &mut *resource_ptr };
     resource.previous_resource = context.active_resource;
     #[expect(clippy::unwrap_used, reason = "a resource holds its grant")]
     let grant = resource.grant.take().unwrap();
     resource.previous = Some(context.swap_funding(grant));
     // SAFETY: the state stays alive through finalizer_end and field cleanup.
-    context.active_resource = unsafe { block::resource(pointer) };
-    context
-        .current
-        .task_owner(crate::tasks::running::current_id());
-    context.current.bind();
+    context.active_resource = resource_ptr;
+    let running = context.running_id();
+    context.current.task_owner_and_bind(running);
     context.finalizing += 1;
 }
 

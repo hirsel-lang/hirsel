@@ -458,7 +458,7 @@ fn idle_search(p: &Pool, ix: usize) -> Option<UnitPointer<Unit>> {
 
 /// Run slot `ix` on this thread until the pool stops.
 fn run_slot(p: &Pool, ix: usize) {
-    WORKER_IX.set(ix);
+    crate::worker_tls::set_worker_ix_here(ix);
     let mut host: *mut u8 = std::ptr::null_mut();
     // A wake handed this worker the search role (already counted).
     let mut handed = false;

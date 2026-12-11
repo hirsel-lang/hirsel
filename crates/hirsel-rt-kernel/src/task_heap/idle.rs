@@ -114,6 +114,24 @@ impl Heap {
         }
     }
 
+    /// Complete a deferred park-time trim against an already-sampled monotonic timestamp.
+    ///
+    /// # Safety
+    /// The caller has exclusive context custody. The heap is open.
+    #[inline]
+    pub unsafe fn finish_park_trim_at(&self, now: u64) {
+        if let Some(due) = self.deferred_trim_due.get() {
+            // SAFETY: caller has exclusive custody of the open heap.
+            unsafe {
+                if crate::tasks::clock::HostDeadline::expired_at(due, now) {
+                    self.trim();
+                } else {
+                    self.cancel_deferred_trim();
+                }
+            }
+        }
+    }
+
     #[cold]
     #[inline(never)]
     unsafe fn park_trim_slow(&self) -> Option<u64> {
@@ -134,7 +152,7 @@ impl Heap {
                     })
                     .is_ok()
             {
-                let due = crate::tasks::clock::monotonic_ns()
+                let due = crate::tasks::clock::turn_monotonic_ns()
                     .saturating_add(RELEASE_DELAY_MS as u64 * 1_000_000);
                 self.deferred_trim.set(bytes);
                 self.deferred_trim_due.set(Some(due));

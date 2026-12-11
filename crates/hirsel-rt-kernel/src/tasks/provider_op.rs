@@ -474,11 +474,9 @@ unsafe fn operation<const OS_CALLBACKS: bool, const RETURNABLE: bool>(
 ) -> Option<crate::provider::Outcome> {
     // SAFETY: provider contract; request pinned by the caller through delivery.
     unsafe {
-        CALLBACK_TASK.set(task);
-        unsafe { crate::tasks::running::bind(ptr::null_mut()) };
+        crate::worker_tls::enter_callback_task(task.cast());
         let wait = provider_callback!(token, Wait, provider.wait::<OS_CALLBACKS>(request, token));
-        unsafe { crate::tasks::running::bind(task.cast()) };
-        CALLBACK_TASK.set(ptr::null_mut());
+        crate::worker_tls::leave_callback_task(task.cast());
         if wait.kind != WAIT_READY {
             let start = Start::Entry(Some(wait));
             return off_fast_path::<RETURNABLE>(

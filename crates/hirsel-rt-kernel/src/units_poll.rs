@@ -164,18 +164,27 @@ pub fn park_slot(p: &Pool, ix: usize) -> bool {
         sleepers == p.w
     };
     let nt = p.slots[ix].next_timer.load(Ordering::SeqCst);
-    let purge_at = (last && (p.memory.has_retained() || crate::task_heap::has_retaining()))
-        .then(|| now().saturating_add(p.plan.idle_release_ms * 1_000_000));
+    let wants_purge = last && (p.memory.has_retained() || crate::task_heap::has_retaining());
+    let before_poll_ns = (wants_purge || nt != u64::MAX).then(now);
+    let purge_at = wants_purge.then(|| {
+        before_poll_ns
+            .unwrap_or_else(now)
+            .saturating_add(p.plan.idle_release_ms * 1_000_000)
+    });
     let deadline = purge_at.map_or(nt, |at| at.min(nt));
-    let timeout = (deadline != u64::MAX).then(|| deadline.saturating_sub(now()));
+    let timeout =
+        (deadline != u64::MAX).then(|| deadline.saturating_sub(before_poll_ns.unwrap_or_else(now)));
     let polled = poll_slot(p, ix, timeout);
+    let has_timer = p.slots[ix].next_timer.load(Ordering::SeqCst) != u64::MAX;
+    let check_purge = polled.events == 0 && purge_at.is_some();
+    let wake_now = (check_purge || has_timer).then(now);
     // A notifier that already removed the slot gave it the search role.
     let mut idle = p
         .idle
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let purge = polled.events == 0
-        && purge_at.is_some_and(|at| now() >= at)
+    let purge = check_purge
+        && purge_at.is_some_and(|at| wake_now.unwrap_or_else(now) >= at)
         && idle.len() == p.w
         && p.work.queued(Ordering::SeqCst) == 0;
     if let Some(at) = idle.iter().position(|&w| w == ix) {
@@ -191,7 +200,7 @@ pub fn park_slot(p: &Pool, ix: usize) -> bool {
     if polled.published > 1 {
         notify_worker(p, usize::from(!handed), polled.preferred);
     }
-    fire_timers(p, ix);
+    fire_timers_at(p, ix, wake_now);
     handed
 }
 
@@ -200,22 +209,27 @@ pub fn park_slot(p: &Pool, ix: usize) -> bool {
 /// syscall; epoll is asked every `POLL_EVERY_NS` once sockets exist), then
 /// fire the slot's due timers.
 pub fn check_slot(p: &Pool, ix: usize) {
+    let mut sampled = None;
     let due = if p.pollers.choice().reactor().completes_files() {
         p.slots[ix].poller.due()
     } else {
         p.slots[ix].poller.readiness_sends_due()
             || p.slots[ix].poller.udp_due()
-            || p.net_used.load(Ordering::Relaxed)
-                && now().saturating_sub(p.slots[ix].last_poll.load(Ordering::Relaxed))
+            || (p.net_used.load(Ordering::Relaxed) && {
+                let t = turn_now();
+                sampled = Some(t);
+                t.saturating_sub(p.slots[ix].last_poll.load(Ordering::Relaxed))
                     > super::POLL_EVERY_NS
+            })
     };
     if due {
         let polled = poll_slot(p, ix, Some(0));
         if polled.published > 0 {
             notify_worker(p, 0, polled.preferred);
         }
+        sampled = None;
     }
-    fire_timers(p, ix);
+    fire_timers_at(p, ix, sampled);
 }
 
 pub fn push_arrival(u: &Unit, id: u64, flags: Ready) {
@@ -274,12 +288,13 @@ pub(super) fn has_ready() -> bool {
 /// the slot this unit runs on, so each scheduler turn takes it here first
 /// rather than going dry, parking and resuming for readiness already there.
 pub(super) fn take_ready(each: &mut dyn FnMut(u64, Ready)) {
-    let (p, ix) = (pool(), worker_ix());
+    let p = pool();
+    let (ix, unit_ptr, _) = crate::worker_tls::unit_turn_snapshot();
     if ix < p.w {
         check_slot(&p, ix);
     }
     // SAFETY: called by the running unit's scheduler.
-    let u = unsafe { &*cur() };
+    let u = unsafe { &*unit_ptr.cast::<Unit>() };
     let Some(ext) = u.installed_extensions() else {
         return;
     };

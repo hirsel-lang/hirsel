@@ -35,6 +35,8 @@ use std::{
 };
 
 mod drain;
+use drain::Binding;
+pub use drain::{check_unbound, preserve_binding};
 #[cfg(feature = "unit-check")]
 mod inspection;
 
@@ -368,34 +370,6 @@ struct Domain {
     inbox: Inbox,
     first: UnsafeCell<Slot>,
 }
-#[derive(Clone, Copy)]
-struct Binding {
-    domain: NonNull<Domain>,
-    inbox: NonNull<Inbox>,
-}
-
-crate::moved_tls! { static BOUND: Option<Binding> = None; }
-
-/// # Safety
-/// The suspended dispatch owner must keep its funding domain pinned across the callback.
-pub unsafe fn preserve_binding<R>(run: impl FnOnce() -> R) -> R {
-    struct Restore(Option<Binding>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            Funding::unbind();
-            BOUND.set(self.0);
-        }
-    }
-    // The saved binding keeps its existing pin until it is restored.
-    let _restore = Restore(BOUND.take());
-    run()
-}
-#[inline(always)]
-pub fn check_unbound() {
-    if BOUND.get_here().is_some() {
-        crate::run_stop::raise(crate::run_stop::Stop::from_static(b"UntiedParkBound"));
-    }
-}
 /// One pointer to a stable task-table slot. The slot's outstanding bytes keep
 /// both it and its table alive. No per-block reference count or allocation.
 #[repr(transparent)]
@@ -436,43 +410,6 @@ impl Funding {
             (*self.payer.get().slot().domain.as_ptr()).owner = 0;
         }
         self.bind();
-    }
-    #[inline(always)]
-    pub fn bind(&self) {
-        let payer = self.payer.get().canonical();
-        let domain = payer.slot().domain;
-        // SAFETY: the live record pins its inbox through this dispatch binding.
-        let inbox = payer.inbox();
-        let previous = BOUND.get();
-        if previous.is_some_and(|old| old.inbox == inbox) {
-            return;
-        }
-        // Pin until unbind, including while a hand-over moves the last record.
-        unsafe { inbox.as_ref().retain() };
-        BOUND.set(Some(Binding { domain, inbox }));
-        if let Some(old) = previous {
-            // SAFETY: the old binding held the inbox pin until this replacement.
-            unsafe { old.inbox.as_ref().release(old.domain.as_ref()) };
-        }
-    }
-    pub fn unbind() {
-        if let Some(binding) = BOUND.take() {
-            // SAFETY: the task that owns this binding remains pinned until unbind.
-            unsafe { binding.inbox.as_ref().release(binding.domain.as_ref()) };
-        }
-    }
-    /// Whether `drain` would fold anything for this thread's owner: its bound
-    /// inbox or the mailbox, or else the domain's word.
-    #[inline(always)]
-    pub fn pending(&self) -> bool {
-        let domain = self.payer.get().slot().domain;
-        // SAFETY: the current Funding and dispatch binding pin their state.
-        unsafe {
-            match BOUND.get().filter(|binding| binding.domain == domain) {
-                Some(binding) => domain.as_ref().bound_pending(binding.inbox.as_ref()),
-                None => domain.as_ref().pending.load(Ordering::Acquire),
-            }
-        }
     }
 
     pub fn fast(&self) -> *mut LimitRecord {
@@ -558,28 +495,6 @@ impl Funding {
         }
         payer.forest().record(payer).live.owner
     }
-    pub fn task_owner(&self, owner: u64) {
-        let payer = self.payer.get().canonical();
-        if payer.domain().compact() && payer.domain().inbox.owner() == owner {
-            return;
-        }
-        let old = payer.forest().record(payer).live;
-        if old.owner != owner {
-            let domain = payer.domain();
-            // SAFETY: Funding methods run on the owner Unit.
-            let remote = unsafe { &mut *domain.remote() };
-            remote.reap(domain);
-            let inbox = remote.inbox(owner);
-            // SAFETY: the replacing live record takes over this inbox pin.
-            unsafe { inbox.as_ref().retain() };
-            let live = &mut payer.forest().record_mut(payer).live;
-            live.owner = owner;
-            live.inbox = inbox;
-            // SAFETY: the map retains the previous inbox until the next reap.
-            unsafe { old.inbox.as_ref().release(domain) };
-            remote.relink(payer.0, old.inbox);
-        }
-    }
 
     /// The receiving limit and its task at the current hand-over position.
     fn handover_destination(&self) -> (Payer, u64) {
@@ -594,14 +509,17 @@ impl Funding {
     /// # Safety
     /// This child reservation remains open and its owner closes it exactly once.
     pub unsafe fn end(&self) {
-        let (_, owner) = self.handover_destination();
-        if owner != crate::tasks::running::current_id() {
-            #[cfg(feature = "record")]
+        let running = crate::tasks::running::current_id();
+        let (_, mut owner) = self.handover_destination();
+        #[cfg(feature = "record")]
+        if owner != running {
             self.payer.get().domain().operations.before_commit();
         }
-        crate::cell::withdraw_limit(self.payer.get().address());
-        let (_, owner) = self.handover_destination();
-        if owner == crate::tasks::running::current_id() {
+        let withdrew = crate::cell::withdraw_limit(self.payer.get().address());
+        if withdrew || cfg!(feature = "record") {
+            owner = self.handover_destination().1;
+        }
+        if owner == running {
             self.merge_with_parent();
         } else {
             // A mailbox drain inside an operation: a take-point position.
@@ -616,22 +534,32 @@ impl Funding {
     /// later refunds immediately. Only the recipient completes the ranked union
     /// and applies the unused reservation, at its next event.
     pub fn handover(&mut self, creator: u64) {
+        #[cfg(feature = "record")]
         let active = self.owner();
-        let (_, owner) = self.handover_destination();
+        let (_, mut owner) = self.handover_destination();
+        #[cfg(feature = "record")]
         if owner != active || creator != active {
-            #[cfg(feature = "record")]
             self.payer.get().domain().operations.before_commit();
         }
         #[cfg(feature = "record")]
         crate::recording::group::Group::reach(crate::tasks::running::current_group());
-        self.drain();
+        let drained = self.pending();
+        if drained {
+            self.drain_notified();
+        } else {
+            #[cfg(feature = "record")]
+            self.drain();
+        }
         let child = self.payer.get();
-        crate::cell::withdraw_limit(child.address());
-        let live = child.forest().record(child).live;
-        let (_, owner) = self.handover_destination();
-        if owner != live.owner {
+        let withdrew = crate::cell::withdraw_limit(child.address());
+        if drained || withdrew || cfg!(feature = "record") {
+            owner = self.handover_destination().1;
+        }
+        // SAFETY: `handover` closes a child scope, which always belongs to an expanded domain.
+        let live_owner = unsafe { (*child.links_expanded()).live.owner };
+        if owner != live_owner {
             self.transfer();
-        } else if creator != live.owner {
+        } else if creator != live_owner {
             let unused = unsafe { (*child.local()).available };
             child.domain().operations.record_refund(owner, unused);
             self.exit();
@@ -798,13 +726,14 @@ impl Funding {
         let parent_parent = parent_record.parent;
         let parent_owner = parent_record.live.owner;
         let parent_rank = parent_record.rank;
+        let running = crate::tasks::running::current_id();
         if child_parent.is_some()
             || child_rank != 0
             || child_refs != 1
             || child_outstanding == 0
             || parent_parent.is_some()
-            || child_owner != crate::tasks::running::current_id()
-            || parent_owner != crate::tasks::running::current_id()
+            || child_owner != running
+            || parent_owner != running
         {
             return false;
         }
@@ -929,7 +858,9 @@ impl Drop for Funding {
             }
             return;
         }
-        if BOUND.get().is_some_and(|binding| binding.domain == domain) {
+        if Binding::from_raw(crate::worker_tls::bound())
+            .is_some_and(|binding| binding.domain == domain)
+        {
             Self::unbind();
         }
         let guard = d
