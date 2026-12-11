@@ -371,8 +371,19 @@ type OwnerAdmission: send =
     | Accepted(SessionId, Receiver[()])
     | Closing(CloseCause)
 
+type SessionHead: send =
+    LocalSessionHead(Sender[HeadInput])
+    | CrossSessionHead(core.Client[ServeToHead])
+
+fn copy_session_head(head: SessionHead) -> SessionHead {
+    match head {
+        LocalSessionHead(to) => LocalSessionHead(channel.sender(to)),
+        CrossSessionHead(to) => CrossSessionHead(conn.client(to)),
+    }
+}
+
 type SessionOwners {
-    head: Sender[HeadInput],
+    head: SessionHead,
     admissions: SeatTable[u64, OwnerAdmission],
     reasons: Map[u64, CloseCause],
     limits: Sender[AdmissionAsk],
@@ -420,9 +431,7 @@ type AdmissionPlan: key + shareable + send {
     task_charge: u64,
 }
 
-type AdmissionPlanRefusal =
-    AdmissionSetting(StartError)
-    | AdmissionCapacity(Capacity)
+type AdmissionPlanRefusal = AdmissionSetting(StartError) | AdmissionCapacity(Capacity)
 
 fn admission_error_at_host(take reason: AdmissionPlanRefusal) -> StartError {
     match take reason {
@@ -454,7 +463,11 @@ fn admission_quote(
         return Error(AdmissionSetting(Missing("place.admission.pending")))
     }
     if pending > live {
-        return Error(AdmissionSetting(Exceeds(Bound(name: "place.admission.pending", value: pending, limit: live))))
+        return Error(AdmissionSetting(Exceeds(Bound(
+            name: "place.admission.pending",
+            value: pending,
+            limit: live,
+        ))))
     }
     let arrival = option.unwrap_or(
         configured.arrival,
@@ -662,7 +675,25 @@ fn new_session_owners(
     telemetry: Option[Telemetry],
 ) -> SessionOwners {
     SessionOwners(
-        head: channel.sender(head),
+        head: LocalSessionHead(channel.sender(head)),
+        admissions: seat_table(),
+        reasons: map.new(),
+        limits: channel.sender(limits),
+        tasks,
+        telemetry,
+        retiring: map.new(),
+        capacity: seat_table(),
+    )
+}
+
+fn new_cross_session_owners(
+    head: core.Client[ServeToHead],
+    limits: Sender[AdmissionAsk],
+    tasks: Tasks,
+    telemetry: Option[Telemetry],
+) -> SessionOwners {
+    SessionOwners(
+        head: CrossSessionHead(conn.client(head)),
         admissions: seat_table(),
         reasons: map.new(),
         limits: channel.sender(limits),
@@ -740,12 +771,26 @@ fn start_session_open(
         let _ = channel.try_send(waiting, Unavailable)
         return
     }
-    let request = SessionOpen(
-        owner,
-        opening: Some((take caller, channel.sender(supervisor))),
-        decision: Unavailable,
-    )
-    if let Error(_) = channel.try_send(state.head, OpenSession(box.new(take request))) {
+    let sent = match state.head {
+        LocalSessionHead(head_to) => {
+            let request = SessionOpen(
+                owner,
+                opening: Some((take caller, channel.sender(supervisor))),
+                decision: Unavailable,
+            )
+            match channel.try_send(head_to, OpenSession(box.new(take request))) {
+                Ok(()) => true,
+                Error(_) => false,
+            }
+        },
+        CrossSessionHead(
+            head_to,
+        ) => match conn.try_send(head_to, CrossOpenSession(owner, take caller)) {
+            Ok(()) => true,
+            Error(_) => false,
+        },
+    }
+    if !sent {
         // try_send-drop-ok: requester-owned reply; failure means it gave up
         let _ = channel.try_send(waiting, Unavailable)
         return
@@ -760,8 +805,21 @@ fn send_session_close(
     owner: u64,
     supervisor: Sender[ServeInput],
 ) waits {
-    let close = SessionClose(id, cause: reason, owner, supervisor: channel.sender(supervisor))
-    let _ = channel.send(state.head, CloseSession(box.new(take close)))
+    match state.head {
+        LocalSessionHead(head_to) => {
+            let close = SessionClose(
+                id,
+                cause: reason,
+                owner,
+                supervisor: channel.sender(supervisor),
+            )
+            let _ = channel.send(head_to, CloseSession(box.new(take close)))
+        },
+        CrossSessionHead(head_to) => {
+            // try_send-drop-ok: Serve->Head never blocks; session retirement also runs when Serve disconnects
+            let _ = conn.try_send(head_to, CrossCloseSession(owner, id, reason))
+        },
+    }
 }
 
 fn finish_session_open(
@@ -828,7 +886,7 @@ fn finish_session_owner(
                     owner,
                     supervisor: channel.sender(supervisor),
                 )
-                let job = (take work, channel.sender(state.head), take request)
+                let job = (take work, copy_session_head(state.head), take request)
                 let task_handle = task.spawn(
                     state.tasks,
                     bytes 512u64,
@@ -852,10 +910,21 @@ fn copy_session_work(work: SessionWork) -> SessionWork {
     SessionWork(id: work.id, active: channel.sender(work.active))
 }
 
-fn finish_session_work(take job: (Receiver[()], Sender[HeadInput], SessionClose)) waits {
+fn finish_session_work(take job: (Receiver[()], SessionHead, SessionClose)) waits {
     let (take work, take head, take request) = take job
     let _ = channel.receive(work)
-    let _ = channel.send(head, CloseSession(box.new(take request)))
+    match take head {
+        LocalSessionHead(head_to) => {
+            let _ = channel.send(head_to, CloseSession(box.new(take request)))
+        },
+        CrossSessionHead(head_to) => {
+            // try_send-drop-ok: Serve->Head never blocks; session retirement also runs when Serve disconnects
+            let _ = conn.try_send(
+                head_to,
+                CrossCloseSession(request.owner, request.id, request.cause),
+            )
+        },
+    }
 }
 
 fn session_closed(mut state: SessionOwners, owner: u64) waits {
@@ -1390,6 +1459,7 @@ type LifeEvent: send =
     | StoreAttention(store.Attention, UpkeepCounts)
     | Published(PublisherPost)
     | ServePrepared
+    | CrossServePrepared(Option[Addr])
     | StoreAccepted(Sender[()], bool)
     // STORE-SPEC §12.9: the head's Store asks for, or gave back, a phase's room.
     | WorkspaceAsked(store.WorkspaceAsk)

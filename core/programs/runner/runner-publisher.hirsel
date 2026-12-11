@@ -195,6 +195,7 @@ fn run_publisher[G: send, H: shareable + inert + send, T, E: send](
         take List[Owe],
         u64,
         Option[u64],
+        mut CrossPubBatch,
     ),
     release: fn(
         mut T,
@@ -205,11 +206,13 @@ fn run_publisher[G: send, H: shareable + inert + send, T, E: send](
         mut RoundRegister,
         take E,
         u64,
+        mut CrossPubBatch,
     ) -> u64 waits,
     take generations: Option[PublisherGenerations[G, H]],
     take waker: Option[ClockWaker],
 ) waits {
     let mut mode = take selected
+    let mut cross_serve: Option[core.Client[HeadToServe]] = None
     let mut reader: Option[Box[ReaderPublisher]] = None
     let current = match take base {
         FollowerAt(take first, take state) => {
@@ -257,6 +260,7 @@ fn run_publisher[G: send, H: shareable + inert + send, T, E: send](
         let e = match take got {
             Command(take cmd) => take cmd,
             EventReleased(take boxed) => {
+                let mut cross_batch = new_cross_pub_batch(cross_serve)
                 at = release(
                     mut mode,
                     mut b,
@@ -266,10 +270,13 @@ fn run_publisher[G: send, H: shareable + inert + send, T, E: send](
                     mut rounds,
                     take boxed,
                     staging,
+                    mut cross_batch,
                 )
+                flush_cross_pub_batch(mut cross_batch)
                 continue
             },
         }
+        let mut cross_batch = new_cross_pub_batch(cross_serve)
         let mut owes = owes_new()
         let mut queued: List[QueueDelivery] = list.new()
         let mut reader_round: Option[(store.CheckpointTuple, Fenced)] = None
@@ -440,6 +447,10 @@ fn run_publisher[G: send, H: shareable + inert + send, T, E: send](
                     }
                     // G2 step 3: every fence of the round, then R, before anything is offered.
                     stage_room_grants(b.subs, mut joined, version)
+                    collect_cross_room_grants(joined, mut cross_batch)
+                    collect_cross_fences(joined, fenced, version, mut cross_batch)
+                    cross_batch.version = Some(version)
+                    cross_batch.round = Some(version)
                     fence_round(mut joined, take fenced, version, mut rounds)
                     wake_room_grants(mut joined)
                 }
@@ -451,6 +462,25 @@ fn run_publisher[G: send, H: shareable + inert + send, T, E: send](
                 // try_send-drop-ok: requester-owned reply; failure means it gave up
                 let _ = channel.try_send(to, latest.handle(rounds.round))
             },
+            SetCrossServe(take to_serve) => {
+                cross_serve = Some(take to_serve)
+                staged = take previous
+                continue
+            },
+            CrossTaken(who, completes) => {
+                if let Some(idx) = joiner(joined, who) {
+                    if let Some(root) = joined[idx].taken {
+                        latest.publish(root, arc.new(Taken(n: completes)))
+                    }
+                }
+            },
+            CrossProgress(who, drained) => {
+                if let Some(idx) = joiner(joined, who) {
+                    if let JoinedDrain(root, _) = joined[idx].signals {
+                        latest.publish(root, arc.new(drained))
+                    }
+                }
+            },
             Joined(take j) => {
                 let Join(
                     to: take to,
@@ -458,12 +488,35 @@ fn run_publisher[G: send, H: shareable + inert + send, T, E: send](
                     mark: take mark,
                     closed: take closed,
                     identity: take id,
-                    fence: take fence,
-                    progress: take progress,
-                    taken: take taken,
+                    fence: take raw_fence,
+                    progress: take raw_progress,
+                    taken: take raw_taken,
                     first: take first,
                     http_credit: take http_credit,
                 ) = take j
+                let cross_join: Option[(u64, core.Client[HeadToServe])] = match view to {
+                    CrossPort(row_id, client) => Some((row_id, conn.client(client))),
+                    _ => None,
+                }
+                let fence = match (take raw_fence, view cross_join) {
+                    (Some(take f), _) => Some(take f),
+                    (
+                        None,
+                        Some(_),
+                    ) => Some(latest
+                        .new(arc.new(std.http.ReleaseFence(prior: 0u64, latest: 0u64)))),
+                    (None, None) => None,
+                }
+                let taken = match (take raw_taken, view cross_join) {
+                    (Some(take t), _) => Some(take t),
+                    (None, Some(_)) => Some(latest.new(arc.new(Taken(n: 0u64)))),
+                    (None, None) => None,
+                }
+                let progress = match (take raw_progress, view cross_join) {
+                    (Some(take p), _) => Some(take p),
+                    (None, Some(_)) => Some(DrainFlag(latest.new(arc.new(false)), arc.new(false))),
+                    (None, None) => None,
+                }
                 let joined_plan: Option[u64] = match first {
                     Some(f) => f.plan,
                     None => None,
@@ -506,11 +559,15 @@ fn run_publisher[G: send, H: shareable + inert + send, T, E: send](
                                 signals: take signals,
                             ),
                         )
-                        // try_send-drop-ok: `told` is this Join's own fresh cap-1 channel and this is its only send
-                        let _ = channel.try_send(
-                            told,
-                            Admit(who: minted, round: latest.handle(rounds.round)),
-                        )
+                        if let Some((row_id, take client)) = take cross_join {
+                            let _ = conn.send(client, CrossPubAdmit(row_id, minted, at))
+                        } else {
+                            // try_send-drop-ok: `told` is this Join's own fresh cap-1 channel and this is its only send
+                            let _ = channel.try_send(
+                                told,
+                                Admit(who: minted, round: latest.handle(rounds.round)),
+                            )
+                        }
                         // v2.22: the Subscribe that made the owner join, at this base (G3).
                         if let Some(take f) = take first {
                             let JoinSubscribe(
@@ -538,11 +595,15 @@ fn run_publisher[G: send, H: shareable + inert + send, T, E: send](
                         }
                     },
                     Error(_) => {
-                        // try_send-drop-ok: `told` is this Join's own fresh cap-1 channel and this is its only send
-                        let _ = channel.try_send(
-                            told,
-                            Admit(who: 0u64, round: latest.handle(rounds.round)),
-                        )
+                        if let Some((row_id, take client)) = take cross_join {
+                            let _ = conn.send(client, CrossPubAdmit(row_id, 0u64, at))
+                        } else {
+                            // try_send-drop-ok: `told` is this Join's own fresh cap-1 channel and this is its only send
+                            let _ = channel.try_send(
+                                told,
+                                Admit(who: 0u64, round: latest.handle(rounds.round)),
+                            )
+                        }
                     },
                 }
                 if let Some(sender) = wake {
@@ -609,6 +670,9 @@ fn run_publisher[G: send, H: shareable + inert + send, T, E: send](
                 retired_now = true
             }
             if let Some((_, take fenced)) = take reader_round {
+                collect_cross_fences(joined, fenced, at, mut cross_batch)
+                cross_batch.version = Some(at)
+                cross_batch.round = Some(at)
                 fence_round(mut joined, take fenced, at, mut rounds)
                 latest.publish(tracked.published, arc.new(tracked.checkpoint))
             }
@@ -622,10 +686,25 @@ fn run_publisher[G: send, H: shareable + inert + send, T, E: send](
                             / 1000000u64
                         for i in 0 .. list.len(joined) {
                             if joined[i].who == who {
-                                let _ = offer_joined(
-                                    mut joined[i],
-                                    update_delivery(at, None, list.new(), false, Some(age)),
-                                )
+                                if let Some(row_id) = cross_port_row(joined[i].to) {
+                                    push_cross_delivery(
+                                        mut cross_batch,
+                                        row_id,
+                                        Update(
+                                            version: at,
+                                            content: None,
+                                            outcomes: list.new(),
+                                            exact: false,
+                                            reader_age: Some(age),
+                                            slot: None,
+                                        ),
+                                    )
+                                } else {
+                                    let _ = offer_joined(
+                                        mut joined[i],
+                                        update_delivery(at, None, list.new(), false, Some(age)),
+                                    )
+                                }
                                 break
                             }
                         }
@@ -634,6 +713,7 @@ fn run_publisher[G: send, H: shareable + inert + send, T, E: send](
             }
         }
         stage_room_grants(b.subs, mut joined, at)
+        collect_cross_room_grants(joined, mut cross_batch)
         wake_room_grants(mut joined)
         let reader_age = match reader {
             Some(
@@ -643,9 +723,19 @@ fn run_publisher[G: send, H: shareable + inert + send, T, E: send](
             ),
             None => None,
         }
-        settle_round(mut mode, mut b, mut joined, mut waiting, owe_rows(take owes), at, reader_age)
+        settle_round(
+            mut mode,
+            mut b,
+            mut joined,
+            mut waiting,
+            owe_rows(take owes),
+            at,
+            reader_age,
+            mut cross_batch,
+        )
         tell_relay(mut relay, at)
-        queue_publish(mut queued, at)
+        queue_publish_cross(mut queued, at, mut cross_batch)
+        flush_cross_pub_batch(mut cross_batch)
     }
 }
 
@@ -717,6 +807,7 @@ fn publish_event_boundary[G: send, H: shareable + inert + send](
     mut rounds: RoundRegister,
     take boxed: Box[EventBoundary],
     staging: u64,
+    mut cross_batch: CrossPubBatch,
 ) -> u64 waits {
     let EventBoundary(
         image: take committed,
@@ -731,6 +822,10 @@ fn publish_event_boundary[G: send, H: shareable + inert + send](
     let mut owes = round(mut b, mut fenced)
     let exact = apply_event_audience(topics, mut b.subs, mut owes, joined, take tail, at, staging)
     stage_room_grants(b.subs, mut joined, at)
+    collect_cross_room_grants(joined, mut cross_batch)
+    collect_cross_fences(joined, fenced, at, mut cross_batch)
+    cross_batch.version = Some(at)
+    cross_batch.round = Some(at)
     fence_round(mut joined, take fenced, at, mut rounds)
     wake_room_grants(mut joined)
     sweep_retiring(mut b.subs, mut joined, mut topics, event_forget)
@@ -742,7 +837,7 @@ fn publish_event_boundary[G: send, H: shareable + inert + send](
     }
     let mut owed = owe_rows(take owes)
     http_project_owes(mut b, mut owed)
-    settle_retiring(
+    settle_retiring_cross(
         mut b.subs,
         mut joined,
         mut waiting,
@@ -754,9 +849,10 @@ fn publish_event_boundary[G: send, H: shareable + inert + send](
             event_forget(mut topics, all, who)
         },
         None,
+        mut cross_batch,
     )
     tell_relay(mut relay, at)
-    queue_publish(mut queued, at)
+    queue_publish_cross(mut queued, at, mut cross_batch)
     at
 }
 
@@ -1115,6 +1211,33 @@ fn settle_retiring[A](
     leaving: scoped fn(Subscriptions, u64),
     reader_age: Option[u64],
 ) {
+    let mut empty = new_cross_pub_batch(None)
+    settle_retiring_cross(
+        mut subs,
+        mut joined,
+        mut waiting,
+        take owes,
+        at,
+        audience,
+        exact,
+        leaving,
+        reader_age,
+        mut empty,
+    )
+}
+
+fn settle_retiring_cross[A](
+    mut subs: Subscriptions,
+    mut joined: List[Joiner],
+    mut waiting: List[Replies],
+    take owes: List[Owe],
+    at: u64,
+    audience: A,
+    exact: fn(A, u64) -> bool,
+    leaving: scoped fn(Subscriptions, u64),
+    reader_age: Option[u64],
+    mut cross: CrossPubBatch,
+) {
     let mut contents = take owes
     // There is one entry per owner. The joined list walks increasing owner numbers.
     list.sort(
@@ -1209,10 +1332,27 @@ fn settle_retiring[A](
         } else {
             None
         }
-        match offer_joined(
-            mut joined[i],
-            update_delivery(at, take content, take rows, indivisible, reader_age),
-        ) {
+        let offered = if let Some(row_id) = cross_port_row(joined[i].to) {
+            push_cross_delivery(
+                mut cross,
+                row_id,
+                Update(
+                    version: at,
+                    content: take content,
+                    outcomes: take rows,
+                    exact: indivisible,
+                    reader_age,
+                    slot: None,
+                ),
+            )
+            Took
+        } else {
+            offer_joined(
+                mut joined[i],
+                update_delivery(at, take content, take rows, indivisible, reader_age),
+            )
+        }
+        match take offered {
             Took => {
                 if terminal {
                     leaving(subs, who)
@@ -1273,10 +1413,40 @@ fn settle_retiring[A](
                 list.push(mut waiting, Replies(recipient: take recipient, rows: take rows))
                 continue
             }
-            offer_joined(
-                mut joined[joined_at],
-                update_delivery(at, None, take rows, false, reader_age),
+            if let Some(row_id) = cross_port_row(joined[joined_at].to) {
+                push_cross_delivery(
+                    mut cross,
+                    row_id,
+                    Update(
+                        version: at,
+                        content: None,
+                        outcomes: take rows,
+                        exact: false,
+                        reader_age,
+                        slot: None,
+                    ),
+                )
+                Took
+            } else {
+                offer_joined(
+                    mut joined[joined_at],
+                    update_delivery(at, None, take rows, false, reader_age),
+                )
+            }
+        } else if let Some(row_id) = cross_port_row(recipient.to) {
+            push_cross_delivery(
+                mut cross,
+                row_id,
+                Update(
+                    version: at,
+                    content: None,
+                    outcomes: take rows,
+                    exact: false,
+                    reader_age,
+                    slot: None,
+                ),
             )
+            Took
         } else {
             offer(recipient.to, update_delivery(at, None, take rows, false, reader_age))
         }

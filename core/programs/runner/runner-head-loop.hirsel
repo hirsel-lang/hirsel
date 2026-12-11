@@ -38,6 +38,10 @@ pub type HeadInput: send =
     | CheckQueueWrite(Box[QueueWriteRequest])
     | ClaimOrderedQueue(Box[QueueClaim])
     | QueueCursor(List[QueueCursorRequest])
+    | CrossHeadQueueCursors(Box[CrossHeadCursorBatch])
+    | CrossHeadClaimQueue(Box[CrossHeadClaimRequest])
+    | CrossHeadCheckQueueWrite(Box[CrossHeadCheckRequest])
+    | CrossHeadOwnerLeft(u64)
     | BackupCommand(Box[BackupCommand])
     | ForkCaptureFence(Sender[store.StoreId])
     | SettleForkCommand(store.StoreId, Sender[Result[store.ForkObservation, store.DeployError]])
@@ -258,7 +262,16 @@ fn head_until_wait[G: send, H: shareable + inert + send, A: send](
         // admits) still holds unhanded records, so the seal runs while anything is unreleased.
         if state.clocked && !state.flight && unreleased(head) {
             let open = option.is_some(head.last)
-            if seal_open(mut head)? {
+            let mut sealed = seal_open(mut head)?
+            if !sealed && open && list.len(head.held) == 0u64 {
+                // Cross-Unit Log->Root connections (`returned` vs `acks`/`synced`) are
+                // independently ordered; with no held group in flight, `returned` is already sent.
+                if store.submit_journal_group(mut head.db, true)? {
+                    close_group(mut head)?
+                    sealed = true
+                }
+            }
+            if sealed {
                 state.closed_group = state.closed_group || open
             }
             state.flight = true
@@ -475,6 +488,23 @@ fn head_until_wait[G: send, H: shareable + inert + send, A: send](
                 check_queue_write(mut head.db, box.unbox(take request))?
                 continue
             },
+            Some(CrossHeadClaimQueue(take claim)) => {
+                let closed = state.closed || state.resuming || option.is_some(state.pause)
+                claim_cross_ordered_queue(mut head, box.unbox(take claim), closed)?
+                continue
+            },
+            Some(CrossHeadQueueCursors(take batch)) => {
+                accept_cross_queue_cursors(mut head, box.unbox(take batch))?
+                continue
+            },
+            Some(CrossHeadCheckQueueWrite(take req)) => {
+                check_cross_queue_write(mut head, box.unbox(take req))?
+                continue
+            },
+            Some(CrossHeadOwnerLeft(row_id)) => {
+                reclaim_cross_row_queues(mut head.ports, row_id)
+                continue
+            },
             Some(HoldReaderCapture(take accepted_hold)) => {
                 let ReaderHoldAdmission(request: take request) = box.unbox(take accepted_hold)
                 let _ = store.request_reader_hold(mut head.db, request)
@@ -494,7 +524,7 @@ fn head_until_wait[G: send, H: shareable + inert + send, A: send](
                 continue
             },
             Some(OwnerLeft(owner)) => {
-                reclaim_queue_claims(mut head.db, mut head.ports.queue_claims, Some(owner))?
+                reclaim_queue_claims_with_ports(mut head.db, mut head.ports, Some(owner))?
                 forget_port(mut head.ports, owner)
                 refresh_waiting(mut head, false)
                 continue
@@ -937,7 +967,13 @@ fn head_until_wait[G: send, H: shareable + inert + send, A: send](
             // The write's completion: the one release point (H3).
             Some(SyncWake) => {
                 state.flight = false
+                let held_before = list.len(head.held)
                 release_held(mut head, false)?;
+                if state.clocked && held_before != 0u64 && list.len(head.held) == held_before {
+                    // Cross-Unit `synced` can arrive before `acks` (`DirJournaled`); await the
+                    // already-sent ack so `state.flight` cannot re-arm with no second wake.
+                    release_held(mut head, true)?;
+                }
                 continue
             },
             Some(ParkWake) => {
@@ -1119,6 +1155,18 @@ fn run_requests_turn_item[G: send, H: shareable + inert + send](
         fail("runner: expected ordered request")
     }
     let mut req = take raw
+    if let Ordered(mut route) = req.origin {
+        if let Some(meta) = route.cross {
+            match map.get(head.ports.cross_queues, meta.queue_id) {
+                Some((rid, owner)) if rid == meta.row_id => {
+                    route.owner = clone(owner)
+                },
+                _ => {
+                    route.decision = RetireSend
+                },
+            }
+        }
+    }
     see_anonymous(mut head.anonymous, req.caller)
     if list.len(head.waiting) != 0u64 {
         refresh_waiting(mut head, true)

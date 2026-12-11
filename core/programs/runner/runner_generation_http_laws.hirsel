@@ -544,6 +544,8 @@ fn http_switch_law(
         mailbox_to: None,
         drain: take drain,
         released: release_watermark(),
+        posted_watermark: None,
+        pub_posted: None,
         head_to: channel.sender(head_to),
         cut: result.unwrap(cut_activity()),
         triggering: None,
@@ -626,28 +628,21 @@ fn http_switch_law(
     let serving = task.spawn(
         tasks,
         bytes 41943040u64,
-        ServePlace(
+        HttpSwitchServe(
             listener: take place_front,
             config: clone(config),
             window: operator.Window(calls: 16u64, byte_count: 65536u64, reclaim_ns: 1000000000u64),
             tasks,
             clock: c,
             random: r,
-            telemetry: None,
-            wire: None,
             grants: None,
             max_sessions: 4u64,
-            proxies: list.new(),
-            target: string.new(),
             publisher: take publisher_post,
             registration: take sessions_registry,
             handle: old_handle,
-            digest: arc.new(list.new()),
             n_place: n_place,
             rooms,
-            admission: no_place_admission(),
             head: channel.sender(head_to),
-            replace_front: false,
             orders: latest.handle(orders),
             fronts: take serve_fronts,
             inbox: take serve_inbox,
@@ -655,17 +650,11 @@ fn http_switch_law(
             events: take serve_events_to,
             drain: take serve_drain,
             status: result.unwrap(status_root()),
-            idle: None,
-            first_write: None,
-            report: None,
             pool: Some(take pool_to),
             http: Some(take serving_http),
-            members: None,
-            measure_charge: false,
-            links: None,
             released: latest.new(arc.new(0u64)),
         ),
-        run_serve_place,
+        run_http_switch_serve,
     )
     if let Ok(ServePrepared) = channel.receive(serve_events) {} else {
         fail("the serving task did not prepare")
@@ -1532,4 +1521,201 @@ fn switch_closes_sessions_whose_want_changed(
     trace_sink: Telemetry,
 ) -> Result[(), String] waits {
     regen_law_run(tasks, trace_sink, ChangedWant)
+}
+
+// Test-only harness for in-process app-HTTP generation-switch unit laws.
+type HttpSwitchServe[G: send, H: shareable + inert + send, A: send]: send {
+    listener: PlaceFront,
+    config: WireConfig,
+    window: operator.Window,
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    grants: Option[CallGrant[G]],
+    max_sessions: u64,
+    publisher: PublisherPost,
+    registration: Registry[G, H],
+    handle: u64,
+    n_place: u64,
+    rooms: RoomPlan,
+    head: Sender[HeadInput],
+    orders: Latest[PlaceOrder],
+    fronts: Receiver[Box[PlaceFront]],
+    inbox: Receiver[ServeInput],
+    to: Sender[ServeInput],
+    events: Sender[LifeEvent],
+    drain: Latest[Option[DrainWindow]],
+    status: Latest[Status],
+    pool: Option[Sender[SessionPool[WireSession[G]]]],
+    http: Option[ServeHttp[G, H, A]],
+    released: Latest[u64],
+}
+
+fn run_http_switch_serve[G: send, H: shareable + inert + send, A: send](
+    take seed: HttpSwitchServe[G, H, A],
+) -> () waits {
+    let events = channel.sender(seed.events)
+    let HttpSwitchServe(
+        listener: take listener,
+        config: config,
+        window,
+        tasks,
+        clock,
+        random,
+        grants: take session_grants,
+        max_sessions: limit,
+        publisher: take pub_to,
+        registration: take registered,
+        handle,
+        n_place,
+        rooms,
+        head: take head_to,
+        orders: take orders,
+        fronts: take fronts,
+        inbox: take inbox,
+        to: take to,
+        events: take ev,
+        drain: take drain,
+        status: take status,
+        pool: take announce,
+        http: take app_http,
+        released: take released,
+    ) = take seed
+    let origin = wire_service_generation(config, clock, tasks, string.new(), arc.new(list.new()))
+    let mut app_tasks: Option[PlaceHttpTasks[G, H, A]] = match take app_http {
+        Some(
+            take routes,
+        ) => match start_place_http(
+            take routes,
+            registered,
+            origin.launch.release,
+            handle,
+            None,
+            None,
+            head_to,
+            to,
+            pub_to,
+            clock,
+            tasks,
+            random,
+            copy_call_grants(session_grants),
+        ) {
+            Ok(take running) => Some(take running),
+            Error(take problem) => {
+                let _ = channel.send(events, ServeEnded(Error(take problem)))
+                return
+            },
+        },
+        None => None,
+    }
+    let events_enabled = has_event_entries(registered)
+    let make: scoped[view] fn(
+        bool,
+    ) -> Service[WireSession[G]] = fn(ingress: bool) -> Service[WireSession[G]] {
+        let mut service = wire_service_in_generation(
+            random,
+            None,
+            copy_call_grants(session_grants),
+            LifecycleHead(channel.sender(head_to)),
+            config.budget,
+            arc.share(origin),
+        )
+        service.context.seat.ingress = ingress
+        if events_enabled {
+            enable_event_wire(mut service)
+        }
+        take service
+    }
+    let resume: scoped[view] fn(
+        mut WireRow[WireSession[G]],
+        take Option[ParkedWireService[G]],
+    ) = fn(mut row: WireRow[WireSession[G]], take parked_service: Option[ParkedWireService[G]]) {
+        let Some(
+            ParkedWireService(seat: take wire_seat, calls: take calls),
+        ) = take parked_service else {
+            return
+        }
+        let context: WireSession[
+            G,
+        ] = WireSession(
+            room_link: None,
+            wire: None,
+            grants: copy_call_grants(session_grants),
+            head: LifecycleHead(channel.sender(head_to)),
+            origin: arc.share(origin),
+            budget: config.budget,
+            me: Some(copy_port(row.turn.turn_route.to)),
+            publisher: Some(share_post(row.turn.turn_route.pub_to)),
+            seat: take wire_seat,
+            calls: resume_wire_calls(take calls),
+        )
+        row.service = Some(box.new(wire_service_callbacks(take context, events_enabled, None)))
+    }
+    let transport = ServeTransport(
+        listener: take listener,
+        config: clone(config),
+        window,
+        tasks,
+        clock,
+        limit,
+        room_owner_bytes: rooms.owner_bytes,
+        bind_owner_bytes: 0u64,
+        proxies: list.new(),
+        publisher: take pub_to,
+        inbox: take inbox,
+        to: take to,
+        only: None,
+    )
+    let front_holds: scoped fn(
+        take FrontStep,
+    ) -> bool waits = fn(take asked: FrontStep) -> bool waits {
+        step_place_http(mut app_tasks, take asked)
+    }
+    let served = serve_rows(
+        take transport,
+        Some(ServeDrain(
+            events: take ev,
+            head: channel.sender(head_to),
+            replace_front: false,
+            orders: take orders,
+            fronts: take fronts,
+            window: take drain,
+            status: take status,
+            idle: None,
+            first_write: None,
+            report: None,
+            wake_phase: None,
+            measure_charge: false,
+            links: None,
+            released: take released,
+        )),
+        make,
+        wire_allocator(take registered, n_place),
+        None,
+        take announce,
+        arc.share(origin.launch.release),
+        wire_park_service,
+        resume,
+        front_holds,
+        false,
+    )
+    let ended: Result[u64, StartError] = if let Some(take running_app) = take app_tasks {
+        match finish_place_http(take running_app, clock) {
+            Ok(()) => match take served {
+                Ok(count) => Ok(count),
+                Error(Allocation(cap)) => Error(hosting_shortage(cap)),
+                Error(Network(problem)) => Error(Listen(problem)),
+                _ => Error(Missing("socket")),
+            },
+            Error(take problem) => Error(take problem),
+        }
+    } else {
+        match take served {
+            Ok(count) => Ok(count),
+            Error(Allocation(cap)) => Error(hosting_shortage(cap)),
+            Error(Network(problem)) => Error(Listen(problem)),
+            _ => Error(Missing("socket")),
+        }
+    }
+    let _ = channel.send(events, ServeEnded(take ended))
 }

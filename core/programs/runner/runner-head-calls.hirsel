@@ -655,11 +655,15 @@ fn publish_release[G: send, H: shareable + inert + send](
     mut hd: Head[G, H],
     take release: Release,
 ) waits {
-    let version = release.version
+    let mut ready = take release
+    let version = ready.version
     if let Some(at) = version {
-        watermark_released(hd, at)
+        watermark_released(mut hd, at)
     }
-    if let Error(_) = send_input(hd.out, Released(take release)) {
+    if list.len(ready.owed.queued) != 0u64 {
+        let _ = pre_issue_queue_deliveries(mut hd.db, mut hd.ports, mut ready.owed.queued)
+    }
+    if let Error(_) = send_input(hd.out, Released(take ready)) {
         hd.cut = true
     } else if let Some(at) = version {
         hint_released(hd, at)
@@ -671,8 +675,15 @@ fn send_front_watermark(front: Sender[Bytes], generation: u64, version: u64) wai
 }
 
 // One producer for both consumers: the link writers read the watermark, and the Front
-// is told it.
-fn watermark_released[G: send, H: shareable + inert + send](hd: Head[G, H], version: u64) waits {
+// is told it. Under W3-1 cross-Unit Serve, Head publishes `Posted[ReleaseWatermark]`
+// strictly AFTER `DirJournaled` and BEFORE `Released` reaches Publisher/Serve (L61).
+fn watermark_released[G: send, H: shareable + inert + send](
+    mut hd: Head[G, H],
+    version: u64,
+) waits {
+    if let Some(mut posted_w) = hd.ports.posted_watermark {
+        watermark_publish_version(mut posted_w, version)
+    }
     if let Some(released) = hd.ports.released {
         latest.publish(released, arc.new(version))
     }
@@ -839,6 +850,18 @@ fn head_arrival[G: send, H: shareable + inert + send](
             refresh_waiting(mut hd, true)
             if latest.read(q.live).active {
                 let mut req = take q
+                if let Ordered(mut route) = req.origin {
+                    if let Some(meta) = route.cross {
+                        match map.get(hd.ports.cross_queues, meta.queue_id) {
+                            Some((rid, owner)) if rid == meta.row_id => {
+                                route.owner = clone(owner)
+                            },
+                            _ => {
+                                route.decision = RetireSend
+                            },
+                        }
+                    }
+                }
                 let owner = owner_number(mut hd, req.identity, mut req.seed)
                 if !latest.read(req.live).active {
                     return Ok(())
@@ -854,7 +877,22 @@ fn head_arrival[G: send, H: shareable + inert + send](
                 }
             }
         },
-        LocalRequested(take q) => execute_local(mut hd, take q, to, closed || hold)?,
+        LocalRequested(take q) => {
+            let mut req = take q
+            if let Ordered(mut route) = req.origin {
+                if let Some(meta) = route.cross {
+                    match map.get(hd.ports.cross_queues, meta.queue_id) {
+                        Some((rid, owner)) if rid == meta.row_id => {
+                            route.owner = clone(owner)
+                        },
+                        _ => {
+                            route.decision = RetireSend
+                        },
+                    }
+                }
+            }
+            execute_local(mut hd, take req, to, closed || hold)?
+        },
     }
     Ok(())
 }
@@ -1058,30 +1096,13 @@ fn stage_queue_worker[G: send, H: shareable + inert + send](
     store.record_wait_call(hd.db, version, ticket, flight.dispatched)
     flight_complete(mut hd.ports.recorder, flight, deadline, true, false)
     if list.len(hd.waiting) == 0u64 {
-        let QueueRecipient(
-            wake: take wake,
-            owner: take owner,
-            writer: take writer,
-            to: take to,
-            ..,
-        ) = take first
-        let issue = store.queue_issue_committed(take owner, p, ticket)
         let raw = match take value {
             EncodedOutcome(take payload) => take payload,
             Immediate(outcome) => result.unwrap(encode_runner_reply(outcome)),
         }
         list.push(
             mut hd.group,
-            LocalReply(OrderedAnswer(QueueDelivery(
-                wake: take wake,
-                to: take to,
-                row: QueueStaged(
-                    position: Numbered(take issue),
-                    version: 0u64,
-                    payload: take raw,
-                    credit: take writer,
-                ),
-            ))),
+            LocalReply(OrderedAnswer(ordered_delivery_committed(take first, p, ticket, take raw))),
         )
         hd.last = Some(ticket)
         return Ok(())
@@ -1169,6 +1190,7 @@ fn ordered_delivery_committed(
         owner: take owner,
         writer: take writer,
         to: take to,
+        cross: take cross,
         ..,
     ) = take recipient
     let issue = store.queue_issue_committed(take owner, p, ticket)
@@ -1181,6 +1203,7 @@ fn ordered_delivery_committed(
             payload: take raw,
             credit: take writer,
         ),
+        cross: take cross,
     )
 }
 

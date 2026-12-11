@@ -1,0 +1,1271 @@
+// W3-1: Cross-Unit Serve split (`Root` ↔ `Serve` ↔ `Front`, plus `Log`).
+//
+// Posted registers (Format 36 single-reader safe):
+//   - `ReleaseWatermark`: written ONLY by `Head` strictly AFTER `DirJournaled` and BEFORE
+//     `ReleasedBatch`; read ONLY by ONE `posted.Reader[ReleaseWatermark]` in `Serve`.
+//   - `ServeLifecycle`: written ONLY by `serve_place_loop`; read ONLY by ONE
+//     `posted.Reader[ServeLifecycle]` in `Serve`.
+//   - `PubRoundState`: written ONLY by `Publisher` (`RoundRegister`); read ONLY by ONE
+//     `posted.Reader[PubRoundState]` in `Serve`.
+
+// ---- 1. Posted registers ----
+
+pub type ReleaseWatermark: shareable + cross {
+    durable_version: u64,
+    generation: u64,
+    owner_fence_epoch: u64,
+    halted: bool,
+}
+
+pub type ServeLifecycle: shareable + cross {
+    stage: u64,
+    closed: bool,
+    retire: bool,
+    parks: bool,
+    drain_admission: u64,
+    drain_deadline: u64,
+    phase: u8,
+}
+
+pub type PubRoundState: shareable + cross {
+    round: u64,
+    halted: bool,
+}
+
+// Fail-closed wrapper around `Head`'s affine `posted.Publisher[ReleaseWatermark]`.
+// Unless disarmed on clean normal shutdown, dropping it (error, poison, trap) publishes
+// `halted = true` so `Serve` immediately stops releasing replies.
+resource type WatermarkPublisher: send {
+    pub_handle: core.Publisher[ReleaseWatermark],
+    halted_sentinel: Shared[ReleaseWatermark],
+    durable_version: u64,
+    generation: u64,
+    owner_fence_epoch: u64,
+    halted: bool,
+    armed: bool,
+} drop(w) {
+    if w.armed && !w.halted {
+        let _ = posted.publish(w.pub_handle, shared.share(w.halted_sentinel))
+    }
+}
+
+fn new_watermark_register(
+    generation: u64,
+) -> Result[(WatermarkPublisher, core.Reader[ReleaseWatermark]), Capacity] {
+    let initial = ReleaseWatermark(
+        durable_version: 0u64,
+        generation,
+        owner_fence_epoch: 0u64,
+        halted: false,
+    )
+    let halted_sentinel = shared
+        .new(ReleaseWatermark(
+        durable_version: 0u64,
+        generation,
+        owner_fence_epoch: 0u64,
+        halted: true,
+    ))
+    let (take pub_handle, take reader) = posted.new(shared.new(initial))
+    let wrapped = WatermarkPublisher(
+        pub_handle: take pub_handle,
+        halted_sentinel: take halted_sentinel,
+        durable_version: 0u64,
+        generation,
+        owner_fence_epoch: 0u64,
+        halted: false,
+        armed: true,
+    )
+        ?=> |(cap, _)| cap
+    Ok((take wrapped, take reader))
+}
+
+fn watermark_publish_version(mut w: WatermarkPublisher, version: u64) {
+    if version < w.durable_version && w.durable_version != 0u64 {
+        return
+    }
+    w.durable_version = order.max(w.durable_version, version)
+    let next = ReleaseWatermark(
+        durable_version: w.durable_version,
+        generation: w.generation,
+        owner_fence_epoch: w.owner_fence_epoch,
+        halted: w.halted,
+    )
+    let _ = posted.publish(w.pub_handle, shared.new(next))
+}
+
+fn watermark_bump_fence(mut w: WatermarkPublisher) -> u64 {
+    w.owner_fence_epoch += 1u64
+    let next = ReleaseWatermark(
+        durable_version: w.durable_version,
+        generation: w.generation,
+        owner_fence_epoch: w.owner_fence_epoch,
+        halted: w.halted,
+    )
+    let _ = posted.publish(w.pub_handle, shared.new(next))
+    w.owner_fence_epoch
+}
+
+fn watermark_halt(mut w: WatermarkPublisher) {
+    if !w.halted {
+        w.halted = true
+        let next = ReleaseWatermark(
+            durable_version: w.durable_version,
+            generation: w.generation,
+            owner_fence_epoch: w.owner_fence_epoch,
+            halted: true,
+        )
+        let _ = posted.publish(w.pub_handle, shared.new(next))
+    }
+}
+
+fn watermark_disarm(take w: WatermarkPublisher) {
+    let mut held = take w
+    held.armed = false
+    let WatermarkPublisher(
+        pub_handle: _,
+        halted_sentinel: _,
+        durable_version: _,
+        generation: _,
+        owner_fence_epoch: _,
+        halted: _,
+        armed: _,
+    ) = take held
+}
+
+fn new_lifecycle_register() -> (core.Publisher[ServeLifecycle], core.Reader[ServeLifecycle]) {
+    let initial = ServeLifecycle(
+        stage: 0u64,
+        closed: false,
+        retire: false,
+        parks: false,
+        drain_admission: 0u64,
+        drain_deadline: 0u64,
+        phase: 0u8,
+    )
+    posted.new(shared.new(initial))
+}
+
+fn publish_serve_lifecycle(
+    pub_handle: core.Publisher[ServeLifecycle],
+    orders: PlaceOrder,
+    window: Option[DrainWindow],
+    phase: Phase,
+) {
+    let (drain_admission, drain_deadline) = match window {
+        Some(DrainWindow(admission, deadline)) => (admission, deadline),
+        None => (0u64, 0u64),
+    }
+    let tag: u8 = match phase {
+        Starting(_) => 0u8,
+        Ready => 1u8,
+        Paused => 2u8,
+        Draining => 3u8,
+    }
+    let next = ServeLifecycle(
+        stage: orders.stage,
+        closed: orders.closed,
+        retire: orders.retire,
+        parks: orders.parks,
+        drain_admission,
+        drain_deadline,
+        phase: tag,
+    )
+    let _ = posted.publish(pub_handle, shared.new(next))
+}
+
+fn new_pub_round_register() -> (core.Publisher[PubRoundState], core.Reader[PubRoundState]) {
+    posted.new(shared.new(PubRoundState(round: 0u64, halted: false)))
+}
+
+// ---- 2. Cross-Unit channel sizing & budget accounting ----
+
+const SERVE_TO_HEAD_CAP: u64 = 65u64
+
+const SERVE_TO_PUB_CAP: u64 = 64u64
+
+const SERVE_CONTROL_CAP: u64 = 16u64
+
+const SERVE_CONTROL_BYTES: u64 = 65536u64
+
+const SERVE_HEAD_INGRESS_BYTES: u64 = 131072u64
+
+const SERVE_PUB_RELAY_BYTES: u64 = 16384u64
+
+const SERVE_LIFE_RELAY_BYTES: u64 = 16384u64
+
+const SERVE_IN_UNIT_RELAY_BYTES: u64 = 16384u64
+
+const SERVE_WATCH_BRIDGE_BYTES: u64 = 4096u64
+
+fn serve_to_head_bytes(max_frame: u64, n_pool: u64) -> u64 noalloc {
+    order.min(4194304u64, order.max(65536u64, order.max(4u64 * max_frame, n_pool / 8u64)))
+}
+
+fn serve_to_pub_bytes(max_frame: u64) -> u64 noalloc {
+    order.min(1048576u64, order.max(65536u64, 4u64 * max_frame))
+}
+
+fn head_to_serve_bytes(max_frame: u64, n_pool: u64) -> u64 noalloc {
+    order.min(4194304u64, order.max(65536u64, order.max(4u64 * max_frame, n_pool / 8u64)))
+}
+
+// Logical bytes charged in Root for the cross-Unit bridges, Posted registers,
+// Serve-to-Head/Pub/Root inboxes, and `task.spawn_unit` envelope.
+fn serve_unit_root_overhead(c: WireConfig) -> Result[u64, Capacity] {
+    let max_frame = c.socket.max_frame
+    let b_s2h = serve_to_head_bytes(max_frame, c.n_pool)
+    let b_s2p = serve_to_pub_bytes(max_frame)
+    let posted_roots = 3u64 * option.unwrap(charge.posted()) + 3u64 * 128u64
+    let conns = add_place_bytes(add_place_bytes(b_s2h, b_s2p)?, SERVE_CONTROL_BYTES + 4096u64)?
+    let relays = charged_task(SERVE_HEAD_INGRESS_BYTES)
+        + charged_task(SERVE_PUB_RELAY_BYTES)
+        + charged_task(SERVE_LIFE_RELAY_BYTES)
+        + charged_task(4096u64)
+    let unit_record = option.unwrap(charge.task(bytes[ServeUnitExit], 0u64))
+    add_place_bytes(add_place_bytes(posted_roots, conns)?, add_place_bytes(relays, unit_record)?)
+}
+
+// Logical bytes added inside `serve_unit_grant` beyond `wire_total + place_front_bytes`:
+// serve-side registration (`n_place`), `HeadToServe` + `ServeControl` inboxes, and
+// internal relay tasks.
+fn serve_unit_grant_extra(c: WireConfig, n_place: u64) -> Result[u64, Capacity] {
+    let max_frame = c.socket.max_frame
+    let b_h2s = head_to_serve_bytes(max_frame, c.n_pool)
+    let inboxes = add_place_bytes(b_h2s, SERVE_CONTROL_BYTES)?
+    let relays = 2u64 * charged_task(SERVE_IN_UNIT_RELAY_BYTES)
+        + charged_task(SERVE_WATCH_BRIDGE_BYTES)
+        + charged_task(4096u64)
+        + 32768u64
+    add_place_bytes(add_place_bytes(n_place, inboxes)?, relays)
+}
+
+// ---- 3. Cross-Unit config & message protocol ----
+
+type CrossSocketConfig: cross {
+    max_frame: u64,
+    upgrade_ms: u64,
+    hello_ms: u64,
+    pending_max: u64,
+    close_ms: u64,
+    assembly_ms: u64,
+    idle_ms: u64,
+    origins_codec: Bytes,
+}
+
+type CrossWireConfig: cross {
+    n_pool: u64,
+    n_granted: u64,
+    max_subs: u64,
+    socket: CrossSocketConfig,
+    budget: u64,
+    n_service: u64,
+    n_relay: u64,
+    room_policy: RoomPolicy,
+    local_members: u64,
+}
+
+fn to_cross_wire_config(c: WireConfig) -> CrossWireConfig {
+    let (take origins, require_origin) = std.http_origin.origin_policy_parts(c.socket.origin)
+    let codec: std.codec.Codec[(List[String], bool)] = std.codec.of()
+    let mut encoded: Bytes = list.new()
+    result.unwrap(std.codec.encode(codec, mut encoded, (take origins, require_origin)))
+    CrossWireConfig(
+        n_pool: c.n_pool,
+        n_granted: c.n_granted,
+        max_subs: c.max_subs,
+        socket: CrossSocketConfig(
+            max_frame: c.socket.max_frame,
+            upgrade_ms: c.socket.upgrade_ms,
+            hello_ms: c.socket.hello_ms,
+            pending_max: c.socket.pending_max,
+            close_ms: c.socket.close_ms,
+            assembly_ms: c.socket.assembly_ms,
+            idle_ms: c.socket.idle_ms,
+            origins_codec: take encoded,
+        ),
+        budget: c.budget,
+        n_service: c.n_service,
+        n_relay: c.n_relay,
+        room_policy: c.room_policy,
+        local_members: c.local_members,
+    )
+}
+
+fn from_cross_wire_config(c: CrossWireConfig) -> WireConfig {
+    let codec: std.codec.Codec[(List[String], bool)] = std.codec.of()
+    let (
+        take origins,
+        require_origin,
+    ) = result.unwrap(std.codec.decode(codec, c.socket.origins_codec))
+    let origin = result.unwrap(std.http_origin.origin_policy(take origins, require_origin))
+    WireConfig(
+        n_pool: c.n_pool,
+        n_granted: c.n_granted,
+        max_subs: c.max_subs,
+        socket: std.wsock.Config(
+            max_frame: c.socket.max_frame,
+            upgrade_ms: c.socket.upgrade_ms,
+            hello_ms: c.socket.hello_ms,
+            pending_max: c.socket.pending_max,
+            close_ms: c.socket.close_ms,
+            assembly_ms: c.socket.assembly_ms,
+            idle_ms: c.socket.idle_ms,
+            origin: take origin,
+        ),
+        budget: c.budget,
+        n_service: c.n_service,
+        n_relay: c.n_relay,
+        room_policy: c.room_policy,
+        local_members: c.local_members,
+    )
+}
+
+type CrossRoomEnvelope: cross {
+    members: u32,
+    live_bytes: u32,
+    blocks: u64,
+    ring_bytes: u64,
+    owners: u64,
+    owner_tokens: u64,
+    relay_tokens: u64,
+    per_sub: u64,
+    owner_bytes: u64,
+    grant_publisher_bytes: u64,
+    relay_floor: u64,
+    roster_floor: u64,
+    decode_max: u64,
+    message_max: u64,
+}
+
+type CrossRoomPlan: cross {
+    owner_bytes: u64,
+    relay_bytes: u64,
+    live_limit: u64,
+    min_frame: u64,
+    input_frame: u64,
+    envelope: Option[CrossRoomEnvelope],
+    message: u64,
+    roster: u64,
+    per_sub: u64,
+    decode: u64,
+    has_hooks: bool,
+    head_entry: u64,
+    head_granted: Option[u64],
+    session_hooks: bool,
+}
+
+fn to_cross_room_plan(r: RoomPlan) -> CrossRoomPlan {
+    let env = match r.envelope {
+        Some(
+            e,
+        ) => Some(CrossRoomEnvelope(
+            members: e.members,
+            live_bytes: e.live_bytes,
+            blocks: e.blocks,
+            ring_bytes: e.ring_bytes,
+            owners: e.owners,
+            owner_tokens: e.owner_tokens,
+            relay_tokens: e.relay_tokens,
+            per_sub: e.per_sub,
+            owner_bytes: e.owner_bytes,
+            grant_publisher_bytes: e.grant_publisher_bytes,
+            relay_floor: e.relay_floor,
+            roster_floor: e.roster_floor,
+            decode_max: e.decode_max,
+            message_max: e.message_max,
+        )),
+        None => None,
+    }
+    CrossRoomPlan(
+        owner_bytes: r.owner_bytes,
+        relay_bytes: r.relay_bytes,
+        live_limit: r.live_limit,
+        min_frame: r.min_frame,
+        input_frame: r.input_frame,
+        envelope: env,
+        message: r.message,
+        roster: r.roster,
+        per_sub: r.per_sub,
+        decode: r.decode,
+        has_hooks: option.is_some(r.hooks),
+        head_entry: r.head_entry,
+        head_granted: r.head_granted,
+        session_hooks: r.session_hooks,
+    )
+}
+
+fn from_cross_room_plan(r: CrossRoomPlan) -> RoomPlan {
+    let env = match r.envelope {
+        Some(
+            e,
+        ) => Some(RoomEnvelope(
+            members: e.members,
+            live_bytes: e.live_bytes,
+            blocks: e.blocks,
+            ring_bytes: e.ring_bytes,
+            owners: e.owners,
+            owner_tokens: e.owner_tokens,
+            relay_tokens: e.relay_tokens,
+            per_sub: e.per_sub,
+            owner_bytes: e.owner_bytes,
+            grant_publisher_bytes: e.grant_publisher_bytes,
+            relay_floor: e.relay_floor,
+            roster_floor: e.roster_floor,
+            decode_max: e.decode_max,
+            message_max: e.message_max,
+        )),
+        None => None,
+    }
+    RoomPlan(
+        owner_bytes: r.owner_bytes,
+        relay_bytes: r.relay_bytes,
+        live_limit: r.live_limit,
+        min_frame: r.min_frame,
+        input_frame: r.input_frame,
+        envelope: env,
+        message: r.message,
+        roster: r.roster,
+        per_sub: r.per_sub,
+        decode: r.decode,
+        hooks: if r.has_hooks {
+            Some(room_hooks)
+        } else {
+            None
+        },
+        head_entry: r.head_entry,
+        head_granted: r.head_granted,
+        session_hooks: r.session_hooks,
+    )
+}
+
+// ---- Codec payloads crossing Serve <-> Root ----
+
+// Pre-issuance tags evaluated by Head at `release_held` (eliminates +4 hops on steady state).
+const CROSS_PRE_ISSUED: u8 = 0u8
+
+const CROSS_PRE_REVOKED: u8 = 1u8
+
+const CROSS_PRE_AWAIT_PREFIX: u8 = 2u8
+
+// Queue output position kind tags.
+const CROSS_QPOS_NUMBERED: u8 = 0u8
+
+const CROSS_QPOS_UNNUMBERED: u8 = 1u8
+
+const CROSS_QPOS_STATUS: u8 = 2u8
+
+const CROSS_QPOS_SETTLED: u8 = 3u8
+
+const CROSS_QPOS_INVALID: u8 = 4u8
+
+type CrossOrderedMeta: codec + send {
+    queue_id: u64,
+    send_id: u64,
+    local: bool,
+    position: u64,
+    reply_max: u32,
+    refusal: Option[Refusal],
+}
+
+type CrossRequestItem: codec + send {
+    send_id: u64,
+    dispatch_ns: u64,
+    caller: Caller,
+    stream: Bytes,
+    stream_id: StreamId,
+    p: u64,
+    key: Bytes,
+    ordinal: Option[u16],
+    arg: Bytes,
+    digest: Bytes,
+    deadline: u64,
+    ordered: Option[CrossOrderedMeta],
+    activation: Option[u64],
+}
+
+type CrossLocalItem: codec + send {
+    send_id: u64,
+    dispatch_ns: u64,
+    id: u64,
+    deadline: u64,
+    caller: Caller,
+    key: Bytes,
+    ordinal: Option[u16],
+    arg: Bytes,
+    ordered: Option[CrossOrderedMeta],
+    activation: Option[u64],
+}
+
+type CrossHeadItem: codec + send = CrossStreamReq(CrossRequestItem) | CrossLocalReq(CrossLocalItem)
+
+type CrossQueueCursorItem: codec + send {
+    queue_id: u64,
+    settled: Option[u64],
+    caller: Caller,
+}
+
+type CrossPlacementItemCodec: codec + send {
+    argument_fits: bool,
+    request_bytes: u64,
+    slot_reply_max: u64,
+}
+
+type CrossQueueClaimPayload: codec + send {
+    caller: Caller,
+    stream: StreamId,
+    binding: store.format.QueueBinding,
+    epoch: u64,
+    settled: Option[u64],
+    allocated: Option[u64],
+    genesis: bool,
+    request_max: u64,
+    reply_max: u64,
+    items: List[CrossPlacementItemCodec],
+    cursors: List[CrossQueueCursorItem],
+}
+
+type CrossQueueCheckItem: codec + send {
+    send_id: u64,
+    queue_id: u64,
+    kind: u8,
+    position: u64,
+}
+
+type CrossQueueHandoffVerdict: codec + send {
+    send_id: u64,
+    status: u8,
+}
+
+type CrossReadOverPayload: codec + send {
+    limit: u64,
+    actual: u64,
+}
+
+type CrossTerminalPayload: codec + send {
+    sub: u32,
+    generation: u64,
+    version: u64,
+    outcome: Outcome,
+    over: Option[CrossReadOverPayload],
+}
+
+type CrossOwedGroupPayload: codec + send {
+    sub: u32,
+    complete: bool,
+    payload: Bytes,
+}
+
+type CrossGenPair: codec + send {
+    sub: u32,
+    generation: u64,
+}
+
+type CrossOweContentPayload: codec + send {
+    generations: List[CrossGenPair],
+    rows: List[SubRow],
+    groups: List[CrossOwedGroupPayload],
+    ended: List[CrossTerminalPayload],
+    group_bytes: u64,
+    frame_limit: u64,
+}
+
+type CrossOweResetPayload: codec + send {
+    reasons: u8,
+    over: Option[CrossReadOverPayload],
+    reader_age_ms: Option[u64],
+}
+
+type CrossOweBodyPayload: codec + send =
+    CrossContent(CrossOweContentPayload)
+    | CrossReset(CrossOweResetPayload)
+
+type CrossOwePayload: codec + send {
+    session: u64,
+    version: u64,
+    body: CrossOweBodyPayload,
+}
+
+type CrossDeliveryOutcomePayload: codec + send = CrossImmediate(Outcome) | CrossEncoded(Bytes)
+
+type CrossDeliveryRowPayload: codec + send =
+    CrossStreamDone(Bytes, u64, CrossDeliveryOutcomePayload, u64)
+    | CrossLocalDone(u64, CrossDeliveryOutcomePayload, u64)
+
+type CrossOwnerDeliveryPayload: codec + send {
+    row_id: u64,
+    version: u64,
+    content: Option[CrossOwePayload],
+    outcomes: List[CrossDeliveryRowPayload],
+    exact: bool,
+    reader_age: Option[u64],
+}
+
+type CrossQueueReplyPayload: codec + send {
+    row_id: u64,
+    send_id: u64,
+    queue_id: u64,
+    kind: u8,
+    position: u64,
+    settled_cursor: u64,
+    version: u64,
+    payload: Bytes,
+    pre_status: u8,
+    pre_fence_epoch: u64,
+}
+
+type CrossRoomGrantEntry: codec + send {
+    sub: u32,
+    instance: u64,
+    grant: Grant,
+    member_epoch: u32,
+    publish_epoch: u32,
+}
+
+type CrossRoomGrantUpdatePayload: codec + send {
+    row_id: u64,
+    round: u64,
+    slots: List[Option[CrossRoomGrantEntry]],
+}
+
+type CrossReleasedPayload: codec + send {
+    room_grants: List[CrossRoomGrantUpdatePayload],
+    ordered: List[CrossQueueReplyPayload],
+    deliveries: List[CrossOwnerDeliveryPayload],
+    wake_rows: List[u64],
+}
+
+type CrossRoomMeta: codec + send {
+    ledger: u64,
+    frame_limit: u64,
+    json_keys: bool,
+}
+
+type CrossSubInputPayload: codec + send {
+    required: Option[store.Position],
+    room_members: Option[u64],
+    room_meta: Option[CrossRoomMeta],
+    key: Bytes,
+    arg: Bytes,
+    caller: Caller,
+}
+
+type CrossJoinFirstPayload: codec + send {
+    sub: u32,
+    generation: u64,
+    input: CrossSubInputPayload,
+    plan: Option[u64],
+}
+
+type CrossBindAnswerPayload: codec + send =
+    CrossBindOk(Caller, Option[u64], Option[Bytes], Option[StreamTimePayload])
+    | CrossBindErr(BindRefusal)
+
+type StreamTimePayload: codec + send {
+    queue_max: u64,
+    queue_bytes: u64,
+    now_ms: u64,
+    retention_ms: u64,
+    stream_max: u64,
+    caller_max: u64,
+    position: store.Position,
+}
+
+// ---- Cross-Unit channel message enums (`: cross`) ----
+
+type ServeToHead: cross =
+    CrossRunBatch(u64, Bytes)
+    | CrossQueueCursors(u64, Bytes)
+    | CrossClaimQueue(u64, Bytes)
+    | CrossCheckQueueWrite(u64, u64, bool, Bytes)
+    | CrossOwnerLeft(u64)
+    | CrossRetireCaller(Caller)
+    | CrossOpenSession(u64, Caller)
+    | CrossCloseSession(u64, SessionId, CloseCause)
+    | CrossReadStreamTime(u64, Option[store.Position])
+    | CrossReadStreamLatest(u64, u64, Caller, StreamId)
+    | CrossHoldReaderCapture(Bytes)
+    | CrossBindAsk(u64, u64, Option[Bytes], Caller, bool, Option[store.Position])
+    | CrossWatchProbeAsk(u64, Bytes)
+    | CrossGrantedCallAsk(u64, u64, u64, Caller, Bytes, Bytes, StreamId, u64, u64)
+
+type CrossPubIn: cross =
+    CrossPubJoin(u64, Option[Bytes])
+    | CrossPubSubscribed(u64, u32, u64, Bytes)
+    | CrossPubUnsubscribed(u64, u32)
+    | CrossPubLeft(u64)
+    | CrossPubDrained
+    | CrossPubReaderSync(u64, u64)
+    | CrossPubTaken(u64, u64)
+    | CrossPubProgress(u64, bool)
+
+type HeadToServe: cross =
+    ReleasedBatch(Option[u64], Option[u64], u64, List[(u64, u64)], Bytes)
+    | CrossPubAdmit(u64, u64, u64)
+    | CrossQueueClaimed(u64, StreamId, u64, u64, store.QueueResume)
+    | CrossQueueFenced(u64, u64, u64)
+    | CrossCursorRejected(u64)
+    | CrossQueueChecked(u64, u64, Bytes)
+    | CrossStreamTimeReply(u64, Bytes)
+    | CrossStreamLatestReply(u64, u64, StreamId, Option[(u64, store.RequestDigest)])
+    | CrossSessionDecided(u64, SessionDecision)
+    | CrossSessionClosed(u64)
+    | CrossBindAnswered(u64, u64, Bytes)
+    | CrossWatchProbeAnswered(u64, u8)
+    | CrossGrantedCallDone(u64, u64, u64, Bytes)
+
+type ServeControl: cross =
+    CtrlWake
+    | CtrlCheckIdle
+    | CtrlResumeAccept
+    | CtrlReplacementFront(Socket)
+    | CtrlStatusSnapshot(Shared[StatusImage])
+    | CtrlStopWorkers
+    | CtrlMeasureServe
+    | CtrlAppRoutes(Bytes)
+
+type ServeLifeEvent: cross =
+    LifePrepared(Option[Addr])
+    | LifeIdle(bool)
+    | LifeIdleChecked(Result[(), AwakeWhy])
+    | LifeFrontTaken
+    | LifeWorkersStopped
+    | LifeFirstWrite(u64)
+    | LifeMeasureServe(u64, Inline[u64, 5], u64, bool)
+    | LifeServeEnded(ServeUnitExit)
+
+type ServeFrontAttach: cross =
+    ServeConnected(Socket, u64)
+    | ServeBindNetwork(Net, Addr)
+    | ServeLocalFront(FrontSource)
+
+type ServeReady: cross =
+    ServeStarted(
+        core.Client[HeadToServe],
+        core.Client[ServeControl],
+        Option[core.Client[Bytes]],
+        Option[Addr],
+    )
+    | ServeStartListenError(NetError)
+    | ServeStartCapacity(u64, u64)
+    | ServeStartMissing(String)
+
+type ServeUnitExit: cross =
+    ServeUnitOk(u64)
+    | ServeUnitListenError(NetError)
+    | ServeUnitCapacity(u64, u64)
+    | ServeUnitMissing(String)
+
+type ServeUnitStart[G: send, H: shareable + inert + send]: cross {
+    place: StaticFn[fn(mut Registry[G, H]) -> Result[(), RegisterError]],
+    n_place: u64,
+    attach: ServeFrontAttach,
+    wire_config: CrossWireConfig,
+    window: operator.Window,
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    telemetry: Option[Telemetry],
+    limit: u64,
+    app_sockets: u64,
+    sockets_max: u64,
+    shared_routes: Option[(u64, u64)],
+    proxies: List[std.net.Prefix],
+    target: String,
+    digest: Bytes,
+    handle: u64,
+    rooms: CrossRoomPlan,
+    admission: PlaceAdmission,
+    bind_owner_bytes: u64,
+    has_wire_bind: bool,
+    has_call_grants: bool,
+    has_watch_probes: bool,
+    replace_front: bool,
+    routes_to_readers: bool,
+    store_id: (u64, u64),
+    idle: Option[u64],
+    has_first_write: bool,
+    report: Option[Stderr],
+    links: Option[Args],
+    initial_status: Shared[StatusImage],
+    released_reader: core.Reader[ReleaseWatermark],
+    lifecycle_reader: core.Reader[ServeLifecycle],
+    pub_round_reader: core.Reader[PubRoundState],
+    to_head: core.Client[ServeToHead],
+    to_pub: core.Client[CrossPubIn],
+    to_root: core.Client[ServeLifeEvent],
+    app_to_root: Option[core.Client[Bytes]],
+    ready: core.Client[ServeReady],
+}
+
+// ---- 4. Cross-Unit handle types used inside Serve Unit ----
+
+// Passed in `WireHead::CrossHead` inside Serve Unit.
+type CrossHeadPort: send {
+    row_id: u64,
+    to_head: core.Client[ServeToHead],
+    to_pub: core.Client[CrossPubIn],
+    has_wire_bind: bool,
+    has_call_grants: bool,
+    watch_bridge: Option[Sender[std.stream_watch.Probe]],
+}
+
+fn copy_cross_head_port(p: CrossHeadPort) -> CrossHeadPort {
+    CrossHeadPort(
+        row_id: p.row_id,
+        to_head: conn.client(p.to_head),
+        to_pub: conn.client(p.to_pub),
+        has_wire_bind: p.has_wire_bind,
+        has_call_grants: p.has_call_grants,
+        watch_bridge: match p.watch_bridge {
+            Some(to) => Some(channel.sender(to)),
+            None => None,
+        },
+    )
+}
+
+// ---- 5. Codec helpers ----
+
+fn encode_stream_time_payload(t: StreamTime) -> Bytes {
+    let codec: std.codec.Codec[StreamTimePayload] = std.codec.of()
+    let mut out: Bytes = list.new()
+    result
+        .unwrap(std.codec.encode(
+        codec,
+        mut out,
+        StreamTimePayload(
+            queue_max: t.queue_limits.0,
+            queue_bytes: t.queue_limits.1,
+            now_ms: t.now_ms,
+            retention_ms: t.retention_ms,
+            stream_max: t.stream_max,
+            caller_max: t.caller_max,
+            position: t.position,
+        ),
+    ))
+    take out
+}
+
+fn decode_stream_time_payload(raw: Bytes) -> Option[StreamTime] {
+    let codec: std.codec.Codec[StreamTimePayload] = std.codec.of()
+    let Ok(p) = std.codec.decode(codec, raw) else {
+        return None
+    }
+    Some(StreamTime(
+        queue_limits: (p.queue_max, p.queue_bytes),
+        now_ms: p.now_ms,
+        retention_ms: p.retention_ms,
+        stream_max: p.stream_max,
+        caller_max: p.caller_max,
+        position: p.position,
+    ))
+}
+
+fn encode_cross_owe(take o: Owe) -> CrossOwePayload {
+    let Owe(session, version, body: take body) = take o
+    let encoded_body: CrossOweBodyPayload = match take body {
+        Content(take c) => {
+            let OweContent(
+                generations: take generations,
+                rows: take rows,
+                groups: take groups,
+                ended: take ended,
+                group_bytes,
+                frame_limit,
+            ) = take c
+            let mut out_gens: List[CrossGenPair] = list.with_capacity(list.len(generations))
+            for (sub, generation) in generations {
+                list.push(mut out_gens, CrossGenPair(sub, generation))
+            }
+            let mut out_groups: List[CrossOwedGroupPayload] = list.with_capacity(list.len(groups))
+            for take g in groups {
+                let OwedGroup(sub, complete, payload: take p) = take g
+                list.push(mut out_groups, CrossOwedGroupPayload(sub, complete, payload: clone(p)))
+            }
+            let mut out_ended: List[CrossTerminalPayload] = list.with_capacity(list.len(ended))
+            for take t in ended {
+                let TerminalUpdate(sub, generation, version: tv, outcome: take oc, over) = take t
+                let over_p = match over {
+                    Some(ReadOver(limit, actual)) => Some(CrossReadOverPayload(limit, actual)),
+                    None => None,
+                }
+                list.push(
+                    mut out_ended,
+                    CrossTerminalPayload(
+                        sub,
+                        generation,
+                        version: tv,
+                        outcome: take oc,
+                        over: over_p,
+                    ),
+                )
+            }
+            CrossContent(CrossOweContentPayload(
+                generations: take out_gens,
+                rows: take rows,
+                groups: take out_groups,
+                ended: take out_ended,
+                group_bytes,
+                frame_limit,
+            ))
+        },
+        Reset(OweReset(reasons, over, reader_age_ms)) => {
+            let over_p = match over {
+                Some(ReadOver(limit, actual)) => Some(CrossReadOverPayload(limit, actual)),
+                None => None,
+            }
+            CrossReset(CrossOweResetPayload(reasons, over: over_p, reader_age_ms))
+        },
+    }
+    CrossOwePayload(session, version, body: take encoded_body)
+}
+
+fn decode_cross_owe(take o: CrossOwePayload) -> Owe {
+    let CrossOwePayload(session, version, body: take body) = take o
+    let decoded_body: OweBody = match take body {
+        CrossContent(take c) => {
+            let CrossOweContentPayload(
+                generations: take generations,
+                rows: take rows,
+                groups: take groups,
+                ended: take ended,
+                group_bytes,
+                frame_limit,
+            ) = take c
+            let mut out_gens: List[(u32, u64)] = list.with_capacity(list.len(generations))
+            for gp in generations {
+                list.push(mut out_gens, (gp.sub, gp.generation))
+            }
+            let mut out_groups: List[OwedGroup] = list.with_capacity(list.len(groups))
+            for take g in groups {
+                let CrossOwedGroupPayload(sub, complete, payload: take p) = take g
+                list.push(mut out_groups, OwedGroup(sub, complete, payload: arc.new(take p)))
+            }
+            let mut out_ended: List[TerminalUpdate] = list.with_capacity(list.len(ended))
+            for take t in ended {
+                let CrossTerminalPayload(
+                    sub,
+                    generation,
+                    version: tv,
+                    outcome: take oc,
+                    over,
+                ) = take t
+                let over_r = match over {
+                    Some(CrossReadOverPayload(limit, actual)) => Some(ReadOver(limit, actual)),
+                    None => None,
+                }
+                list.push(
+                    mut out_ended,
+                    TerminalUpdate(sub, generation, version: tv, outcome: take oc, over: over_r),
+                )
+            }
+            Content(OweContent(
+                generations: take out_gens,
+                rows: take rows,
+                groups: take out_groups,
+                ended: take out_ended,
+                group_bytes,
+                frame_limit,
+            ))
+        },
+        CrossReset(CrossOweResetPayload(reasons, over, reader_age_ms)) => {
+            let over_r = match over {
+                Some(CrossReadOverPayload(limit, actual)) => Some(ReadOver(limit, actual)),
+                None => None,
+            }
+            Reset(OweReset(reasons, over: over_r, reader_age_ms))
+        },
+    }
+    Owe(session, version, body: take decoded_body)
+}
+
+fn encode_cross_delivery_row(take row: DeliveryRow) -> CrossDeliveryRowPayload {
+    match take row {
+        DeliveryRow(stream: take stream, p, outcome: take oc, ..) => {
+            let encoded = match take oc {
+                Immediate(take v) => CrossImmediate(take v),
+                EncodedOutcome(take b) => CrossEncoded(take b),
+            }
+            CrossStreamDone(take stream, p, take encoded, 0u64)
+        },
+        LocalDelivery(id, take oc, ..) => {
+            let encoded = match take oc {
+                Immediate(take v) => CrossImmediate(take v),
+                EncodedOutcome(take b) => CrossEncoded(take b),
+            }
+            CrossLocalDone(id, take encoded, 0u64)
+        },
+    }
+}
+
+fn decode_cross_delivery_row(take row: CrossDeliveryRowPayload) -> DeliveryRow {
+    match take row {
+        CrossStreamDone(take stream, p, take oc, _) => {
+            let decoded = match take oc {
+                CrossImmediate(take v) => Immediate(take v),
+                CrossEncoded(take b) => EncodedOutcome(take b),
+            }
+            DeliveryRow(stream: take stream, p, outcome: take decoded, credit: None)
+        },
+        CrossLocalDone(id, take oc, _) => {
+            let decoded = match take oc {
+                CrossImmediate(take v) => Immediate(take v),
+                CrossEncoded(take b) => EncodedOutcome(take b),
+            }
+            LocalDelivery(id, take decoded, None)
+        },
+    }
+}
+
+fn encode_cross_released_payload(take p: CrossReleasedPayload) -> Bytes {
+    let codec: std.codec.Codec[CrossReleasedPayload] = std.codec.of()
+    let mut raw: Bytes = list.new()
+    result.unwrap(std.codec.encode(codec, mut raw, take p))
+    take raw
+}
+
+fn decode_cross_released_payload(raw: Bytes) -> Option[CrossReleasedPayload] {
+    let codec: std.codec.Codec[CrossReleasedPayload] = std.codec.of()
+    match std.codec.decode(codec, raw) {
+        Ok(take decoded) => Some(take decoded),
+        Error(_) => None,
+    }
+}
+
+fn encode_cross_sub_input(take input: SubscriptionInput, room_members: Option[u64]) -> Bytes {
+    let SubscriptionInput(
+        required: take req,
+        room: take room,
+        key: take key,
+        arg: take arg,
+        caller: take caller,
+        ..,
+    ) = take input
+    let required_pos = match take req {
+        Some(take boxed) => Some(box.unbox(take boxed)),
+        None => None,
+    }
+    let room_meta = match take room {
+        Some(
+            lease,
+        ) => Some(CrossRoomMeta(
+            ledger: lease.ledger,
+            frame_limit: lease.frame_limit,
+            json_keys: lease.json_keys,
+        )),
+        None => None,
+    }
+    let payload = CrossSubInputPayload(
+        required: required_pos,
+        room_members,
+        room_meta,
+        key: clone(key),
+        arg: take arg,
+        caller: clone(caller),
+    )
+    let codec: std.codec.Codec[CrossSubInputPayload] = std.codec.of()
+    let mut raw: Bytes = list.new()
+    result.unwrap(std.codec.encode(codec, mut raw, take payload))
+    take raw
+}
+
+fn decode_cross_sub_input(raw: Bytes) -> Option[(SubscriptionInput, Option[u64])] {
+    let codec: std.codec.Codec[CrossSubInputPayload] = std.codec.of()
+    let Ok(
+        CrossSubInputPayload(
+            required,
+            room_members,
+            room_meta,
+            key: take key,
+            arg: take arg,
+            caller: take caller,
+        ),
+    ) = std.codec.decode(codec, raw) else {
+        return None
+    }
+    let req = match required {
+        Some(pos) => Some(box.new(pos)),
+        None => None,
+    }
+    let room = match room_meta {
+        Some(
+            CrossRoomMeta(ledger, frame_limit, json_keys),
+        ) => Some(SubscriptionLease(debit: arc.new(0u64), ledger, frame_limit, json_keys)),
+        None => None,
+    }
+    let grants = match room_members {
+        Some(
+            members,
+        ) => Some(RoomGrants(
+            members,
+            root: latest.new(arc.new(empty_room_grants(members))),
+            hooks: room_hooks,
+        )),
+        None => None,
+    }
+    Some((
+        SubscriptionInput(
+            required: take req,
+            grants: take grants,
+            room: take room,
+            key: arc.new(take key),
+            arg: take arg,
+            caller: arc.new(take caller),
+        ),
+        room_members,
+    ))
+}
+
+fn encode_cross_join_first(take first: JoinSubscribe, room_members: Option[u64]) -> Bytes {
+    let JoinSubscribe(sub, generation, input: take input, plan) = take first
+    let SubscriptionInput(
+        required: take req,
+        room: take room,
+        key: take key,
+        arg: take arg,
+        caller: take caller,
+        ..,
+    ) = take input
+    let required_pos = match take req {
+        Some(take boxed) => Some(box.unbox(take boxed)),
+        None => None,
+    }
+    let room_meta = match take room {
+        Some(
+            lease,
+        ) => Some(CrossRoomMeta(
+            ledger: lease.ledger,
+            frame_limit: lease.frame_limit,
+            json_keys: lease.json_keys,
+        )),
+        None => None,
+    }
+    let payload = CrossJoinFirstPayload(
+        sub,
+        generation,
+        input: CrossSubInputPayload(
+            required: required_pos,
+            room_members,
+            room_meta,
+            key: clone(key),
+            arg: take arg,
+            caller: clone(caller),
+        ),
+        plan,
+    )
+    let codec: std.codec.Codec[CrossJoinFirstPayload] = std.codec.of()
+    let mut raw: Bytes = list.new()
+    result.unwrap(std.codec.encode(codec, mut raw, take payload))
+    take raw
+}
+
+fn decode_cross_join_first(raw: Bytes) -> Option[JoinSubscribe] {
+    let codec: std.codec.Codec[CrossJoinFirstPayload] = std.codec.of()
+    let Ok(
+        CrossJoinFirstPayload(
+            sub,
+            generation,
+            input: CrossSubInputPayload(
+                required,
+                room_members,
+                room_meta,
+                key: take key,
+                arg: take arg,
+                caller: take caller,
+            ),
+            plan,
+        ),
+    ) = std.codec.decode(codec, raw) else {
+        return None
+    }
+    let req = match required {
+        Some(pos) => Some(box.new(pos)),
+        None => None,
+    }
+    let room = match room_meta {
+        Some(
+            CrossRoomMeta(ledger, frame_limit, json_keys),
+        ) => Some(SubscriptionLease(debit: arc.new(0u64), ledger, frame_limit, json_keys)),
+        None => None,
+    }
+    let grants = match room_members {
+        Some(
+            members,
+        ) => Some(RoomGrants(
+            members,
+            root: latest.new(arc.new(empty_room_grants(members))),
+            hooks: room_hooks,
+        )),
+        None => None,
+    }
+    Some(JoinSubscribe(
+        sub,
+        generation,
+        input: SubscriptionInput(
+            required: take req,
+            grants: take grants,
+            room: take room,
+            key: arc.new(take key),
+            arg: take arg,
+            caller: arc.new(take caller),
+        ),
+        plan,
+    ))
+}
+
+// ---- 6. Head-side eager PreIssued evaluation (at release_held, after DirJournaled) ----
+
+type CrossQueueDeliveryMeta: send {
+    row_id: u64,
+    send_id: u64,
+    queue_id: u64,
+    position: u64,
+    pre_status: Option[u8],
+    pre_fence_epoch: u64,
+}
+
+fn pre_issue_queue_deliveries(
+    mut db: store.Db,
+    mut ports: HeadPorts,
+    mut queued: List[QueueDelivery],
+) -> Result[(), store.Error] {
+    let fence_epoch = match view ports.posted_watermark {
+        Some(w) => w.owner_fence_epoch,
+        None => 0u64,
+    }
+    let mut i = 0u64
+    while i < list.len(queued) {
+        if let Some(meta) = queued[i].cross {
+            let row_id = meta.row_id
+            let send_id = meta.send_id
+            let status: store.QueueIssueStatus = match view queued[i].row.position {
+                Numbered(issue) => {
+                    let s = store.queue_issue_status(mut db, issue)?
+                    if s != OwnerLost {
+                        map.insert(mut ports.cross_issues, (row_id, send_id), clone(issue))
+                    }
+                    s
+                },
+                CrossNumbered(_, _) => NotYetIssued,
+                InvalidQueueSend => OwnerLost,
+                Unnumbered(owner, _)
+                    | QueueStatus(owner, _)
+                    | AlreadySettled(owner, _, _) => if store.queue_owner_active(db, owner)? {
+                    Issued
+                } else {
+                    OwnerLost
+                },
+            }
+            let tag = match status {
+                Issued => CROSS_PRE_ISSUED,
+                OwnerLost => CROSS_PRE_REVOKED,
+                NotYetIssued => CROSS_PRE_AWAIT_PREFIX,
+            }
+            if let Some(mut m) = queued[i].cross {
+                m.pre_status = Some(tag)
+                m.pre_fence_epoch = fence_epoch
+            }
+        }
+        i += 1u64
+    }
+    Ok(())
+}

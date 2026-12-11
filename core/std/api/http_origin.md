@@ -3,7 +3,8 @@
 Build `OriginPolicy` with `origin_policy(take origins, require_origin)`. An
 entry that cannot be parsed as a serialized origin returns `InvalidOrigin`
 with its zero-based index. `native_origin()` supplies an empty allowlist and
-permits a missing Origin.
+permits a missing Origin. `origin_policy_parts(policy)` extracts a plain copy
+of the serialized allowlist and `require_origin` flag for cross-Unit handoff.
 
 `origin_allowed` tests a single field value or its absence against the
 [upgrade rules](../../../docs/spec/http.md#websocket-origin-policy). HTTP/1

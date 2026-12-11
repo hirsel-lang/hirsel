@@ -1,0 +1,1379 @@
+// W3-1: Cross-Unit wire helpers and Serve row/service entrypoints.
+
+fn wire_post_cross(mut work: WireWork) -> HeadPost {
+    if list.len(work.state.requests.cross_posts) == 0u64
+        && list.len(work.state.retained.cross_queue_cursors) == 0u64
+        && option.is_none(work.state.retained.cross_queue_claim) {
+        return PostTaken
+    }
+    let Some(port) = view work.state.retained.cross_head else {
+        return PostLost
+    }
+    if let Some(take claim) = replace(mut work.state.retained.cross_queue_claim, None) {
+        let codec: std.codec.Codec[CrossQueueClaimPayload] = std.codec.of()
+        let mut raw: Bytes = list.new()
+        result.unwrap(std.codec.encode(codec, mut raw, box.unbox(take claim)))
+        match conn.try_send(port.to_head, CrossClaimQueue(port.row_id, take raw)) {
+            Ok(()) => (),
+            Error(Full(CrossClaimQueue(_, take back))) => {
+                let decoded = result.unwrap(std.codec.decode(codec, back))
+                work.state.retained.cross_queue_claim = Some(box.new(take decoded))
+                return PostHeld
+            },
+            Error(_) => return PostLost,
+        }
+    }
+    if list.len(work.state.retained.cross_queue_cursors) != 0u64 {
+        let cursors = replace(mut work.state.retained.cross_queue_cursors, list.new())
+        let codec: std.codec.Codec[List[CrossQueueCursorItem]] = std.codec.of()
+        let mut raw: Bytes = list.new()
+        result.unwrap(std.codec.encode(codec, mut raw, take cursors))
+        match conn.try_send(port.to_head, CrossQueueCursors(port.row_id, take raw)) {
+            Ok(()) => (),
+            Error(Full(CrossQueueCursors(_, take back))) => {
+                work
+                    .state
+                    .retained
+                    .cross_queue_cursors = result.unwrap(std.codec.decode(codec, back))
+                return PostHeld
+            },
+            Error(_) => return PostLost,
+        }
+    }
+    if list.len(work.state.requests.cross_posts) == 0u64 {
+        return PostTaken
+    }
+    let posts = replace(mut work.state.requests.cross_posts, list.new())
+    let codec: std.codec.Codec[List[CrossHeadItem]] = std.codec.of()
+    let mut raw: Bytes = list.new()
+    result.unwrap(std.codec.encode(codec, mut raw, take posts))
+    match conn.try_send(port.to_head, CrossRunBatch(port.row_id, take raw)) {
+        Ok(()) => PostTaken,
+        Error(Full(CrossRunBatch(_, take back))) => {
+            work.state.requests.cross_posts = result.unwrap(std.codec.decode(codec, back))
+            PostHeld
+        },
+        Error(_) => PostLost,
+    }
+}
+
+fn serve_rows_cross[C: send, S: send](
+    take seed: ServeTransport,
+    take lifecycle: Option[ServeDrain],
+    make: scoped[view] fn(bool) -> Service[C],
+    take allocate: own[send] fn(mut C, take ServiceAllocation) -> Result[ServicePlan, u16],
+    take sessions: Option[SessionOwners],
+    take announce: Option[Sender[SessionPool[C]]],
+    take initial_deployment: Arc[Bytes],
+    park_service: scoped[view] fn(mut WireRow[C]) -> S,
+    resume_service: scoped[view] fn(mut WireRow[C], take S),
+    // PublishFront runs when the sessions take an activated generation, before any row
+    // renews. Answers whether the app HTTP front still holds the replaced generation.
+    front_holds: scoped fn(take FrontStep) -> bool waits,
+    one_read: bool,
+    take cross_init: Option[ServeCrossState],
+) -> Result[u64, std.wsock.Error] waits {
+    let hooked = option.is_some(sessions)
+    let config: WireConfig = clone(seed.config)
+    let window = seed.window
+    let tasks = seed.tasks
+    let time = seed.clock
+    let limit = seed.limit
+    let proxies: List[std.net.Prefix] = clone(seed.proxies)
+    let pub_to = share_post(seed.publisher)
+    let to = channel.sender(seed.to)
+    // The §3.1 ledger, the encoder and the Registry's allocator, shared by every row.
+    let mut shared = wire_shared(
+        tasks,
+        config,
+        time,
+        config.n_pool,
+        limit,
+        window,
+        to,
+        take allocate,
+    )?
+    let (
+        regenerate_to,
+        regenerated,
+    ): (Sender[SessionAllocator[C]], Receiver[SessionAllocator[C]]) = channel.new(1u64)
+    if let Some(take leave) = take announce {
+        let _ = channel.try_send( // try_send-drop-ok: cap 1, announced once
+            leave,
+            SessionPool(to: take regenerate_to, wake: channel.sender(to)),
+        )
+    }
+    let mut owners: SeatTable[u64, SessionTask[C, S]] = seat_table()
+    let mut prepared_service: Option[(Box[Service[C]], Option[WireRetirement])] = None
+    let mut deployment = take initial_deployment
+    let step_ops = scoped fn(
+        front_fence: FrontFence,
+        take op: ServeRowOp,
+        mut due: ServeDeadlines,
+        mut wall_due: ServeDeadlines,
+        mut effects: Deque[ServeInput],
+        mut ready: Deque[u64],
+    ) -> Result[ServeRowReply, std.wsock.Error] waits {
+        match take op {
+            ReserveOwnerPositions => {
+                owners.reserved = true
+                map.reserve(mut owners.positions, limit)
+                Ok(RowDone)
+            },
+            ReserveOwnerRows => {
+                owners.rows = list.with_capacity(limit)
+                Ok(RowDone)
+            },
+            OwnersCount => Ok(RowCount(list.len(owners.rows))),
+            HasOwner(id) => Ok(RowFlag(option.is_some(seat_position(owners, id)))),
+            HasOpening(id) => Ok(RowFlag(
+                match seat_value(owners, id) {
+                    Some(SessionTask(opening: Some(_), ..)) => true,
+                    Some(SessionTask(link: Some(_), ..)) => true,
+                    _ => false,
+                },
+            )),
+            PassingHeld => Ok(RowFlag(passing_held(owners))),
+            StepReady(id) => {
+                step_ready_row(
+                    mut owners,
+                    mut shared,
+                    id,
+                    window,
+                    time,
+                    tasks,
+                    pub_to,
+                    to,
+                    config.socket,
+                    limit,
+                    park_service,
+                    resume_service,
+                    mut due,
+                    mut wall_due,
+                    mut effects,
+                    mut ready,
+                )
+                Ok(RowDone)
+            },
+            DrainTell(retiring) => {
+                // The installed workers stop at the cut, before the sessions are told.
+                let _ = front_holds(CloseFront)
+                let mut closing_ids: List[u64] = list.new()
+                seat_walk(
+                    owners,
+                    scoped fn(id: u64, owner_task: SessionTask[C, S]) {
+                        if !owner_task.seated {
+                            list.push(mut closing_ids, id)
+                        } else if retiring {
+                            deque.push_back(mut effects, RowNudge(id, Retire))
+                        } else {
+                            deque.push_back(mut effects, RowNudge(id, Drain))
+                        }
+                    },
+                )
+                Ok(RowIds(take closing_ids))
+            },
+            RemoveOwner(id) => Ok(RowRemoved(remove_wire_owner(mut owners, id))),
+            MeasureStatus => {
+                let mut quiet = map.len(shared.settling) == 0u64
+                for (_, owner_slot) in owners.rows {
+                    if let Some(Parked(row, _)) = owner_slot.row {
+                        quiet = quiet
+                            && row.transport.hello_seen
+                            && !row.transport.busy
+                            && !row.transport.closing
+                            && row.transport.idle
+                            && option.is_none(row.turn.activity)
+                            && option.is_none(row.work.activity)
+                        continue
+                    }
+                    quiet = false
+                }
+                Ok(RowMeasured(list.len(owners.rows), quiet))
+            },
+            RetryTable(activation) => {
+                if shared.front_activation == Some(activation) {
+                    shared.front_activation = None
+                }
+                Ok(RowDone)
+            },
+            RegenerateRows => if let Some(
+                (generation, retired, take activated_deployment),
+            ) = shared_regenerate(mut shared, regenerated) {
+                if option.is_some(replace(mut shared.front_activation, None))
+                    && !queue_front_output(front_fence.responses, DigestExpire) {
+                    let lost: std.wsock.Error = Network(Reset)
+                    return Error(lost)
+                }
+                let mut holding: Map[u64, ()] = map.new()
+                if front_holds(PublishFront) {
+                    map.insert(mut holding, APP_HTTP_HOLDER, ())
+                }
+                seat_walk(
+                    owners,
+                    scoped fn(id: u64, owner_task: SessionTask[C, S]) {
+                        if owner_task.seated {
+                            map.insert(mut holding, id, ())
+                            deque.push_back(mut effects, RowNudge(id, Renew(generation)))
+                        }
+                    },
+                )
+                deployment = take activated_deployment
+                Ok(RowRegenerated(Some((retired, take holding))))
+            } else {
+                Ok(RowRegenerated(None))
+            },
+            FrontHolds => Ok(RowFlag(front_holds(CheckFront))),
+            FrontGrant(take watch) => {
+                let _ = front_holds(WatchFrontGrant(take watch))
+                Ok(RowDone)
+            },
+            FrontOpened => {
+                let _ = front_holds(OpenFront)
+                Ok(RowDone)
+            },
+            FrontStop => {
+                let _ = front_holds(CloseFront)
+                Ok(RowDone)
+            },
+            WakeSeated(nudge, include_unseated) => {
+                seat_walk(
+                    owners,
+                    scoped fn(id: u64, owner_task: SessionTask[C, S]) {
+                        if owner_task.seated {
+                            deque.push_back(mut effects, RowNudge(id, nudge))
+                        } else if include_unseated {
+                            deque.push_back(mut effects, RowEnded(id, 0u64))
+                        }
+                    },
+                )
+                Ok(RowDone)
+            },
+            SeatRow(id, closing_now) => {
+                seat_wire_row(
+                    mut owners,
+                    mut shared,
+                    id,
+                    front_fence,
+                    closing_now,
+                    hooked,
+                    one_read,
+                    lifecycle,
+                    pub_to,
+                    config,
+                    window,
+                    time,
+                    tasks,
+                    to,
+                    mut due,
+                    mut effects,
+                    mut ready,
+                )
+                Ok(RowDone)
+            },
+            DeliverEvent(id, take arrived) => {
+                deliver_row_event(mut owners, mut ready, id, box.unbox(take arrived))
+                Ok(RowDone)
+            },
+            DeliverNudge(id, nudge) => {
+                deliver_row_event(mut owners, mut ready, id, wire_event(nudge_event(nudge)))
+                Ok(RowDone)
+            },
+            ReleaseCredits(take batch) => {
+                shared_released(mut shared, take batch)
+                Ok(RowDone)
+            },
+            OpeningChunk(id, front, take part) => {
+                if let Some(i) = seat_position(owners, id) {
+                    if let Some(mut pending) = owners.rows[i].1.opening {
+                        let port = FrontPort(
+                            session: front,
+                            output: channel.sender(front_fence.responses),
+                            generation: 0u64,
+                        )
+                        if let OpenFailed = opening_chunk(
+                            mut pending.handshake,
+                            part,
+                            port,
+                            front_fence.row_bytes,
+                            config.socket,
+                            proxies,
+                            lifecycle,
+                            deployment,
+                            time,
+                        ) {
+                            deque.push_back(mut effects, RowEnded(id, 0u64))
+                        }
+                    }
+                }
+                Ok(RowDone)
+            },
+            OpeningWritten(id, front, count) => {
+                if let Some(i) = seat_position(owners, id) {
+                    if let Some(mut pending) = owners.rows[i].1.opening {
+                        let port = FrontPort(
+                            session: front,
+                            output: channel.sender(front_fence.responses),
+                            generation: 0u64,
+                        )
+                        match opening_written(
+                            mut pending.handshake,
+                            count,
+                            port,
+                            front_fence.row_bytes,
+                            time,
+                        ) {
+                            Opened => deque.push_back(mut effects, Seat(id)),
+                            OpenFailed => deque.push_back(mut effects, RowEnded(id, 0u64)),
+                            AwaitMore => (),
+                        }
+                    }
+                }
+                Ok(RowDone)
+            },
+            FrontMessage(id, take whole, take digests) => {
+                deliver_front_message(
+                    mut owners,
+                    mut shared,
+                    mut ready,
+                    id,
+                    take whole,
+                    take digests,
+                )
+                Ok(RowDone)
+            },
+            FrontControl(id, kind, take payload) => {
+                deliver_front_control(
+                    mut owners,
+                    mut ready,
+                    id,
+                    kind,
+                    take payload,
+                    time,
+                    config.socket.idle_ms,
+                )
+                Ok(RowDone)
+            },
+            FrontGuardProbe(id) => {
+                deliver_front_guard_probe(mut owners, id, time, tasks)
+                Ok(RowDone)
+            },
+            FrontClosed(id, why, close_code) => {
+                front_closed_wire_row(owners, id, why, close_code, mut effects)
+                Ok(RowDone)
+            },
+            PrepareService(ingress) => {
+                let made = bound bytes config.n_service {
+                    make(ingress)
+                }
+                match take made {
+                    Ok(take instance) => {
+                        let mut opening_service = take instance
+                        let retirement = replace(mut opening_service.retirement, None)
+                        prepared_service = Some((box.new(take opening_service), take retirement))
+                        Ok(RowFlag(true))
+                    },
+                    Error(_) => Ok(RowFlag(false)),
+                }
+            },
+            DropPreparedService => {
+                prepared_service = None
+                Ok(RowDone)
+            },
+            StoreOpeningWeb(id, front, brief, take exchange, take wire_slot, until) => {
+                let (
+                    take boxed,
+                    take retirement,
+                ) = option.unwrap(replace(mut prepared_service, None))
+                let opening = begin_wire_opening(
+                    box.unbox(take exchange),
+                    take wire_slot,
+                    take boxed,
+                    front_fence,
+                    until,
+                    time,
+                )?
+                let has_opening = option.is_some(opening)
+                seat_store(
+                    mut owners,
+                    id,
+                    SessionTask(
+                        front: Some(front),
+                        opening: take opening,
+                        link: None,
+                        retirement: take retirement,
+                        row: None,
+                        seated: false,
+                        scheduled: false,
+                        passing: brief,
+                    ),
+                )
+                Ok(RowFlag(has_opening))
+            },
+            StoreOpeningDial(id, front, brief, take exchange, take wire_slot, until) => {
+                let (
+                    take boxed,
+                    take retirement,
+                ) = option.unwrap(replace(mut prepared_service, None))
+                let FrontLocalExchange(
+                    stream: take stream,
+                    credential: take offered,
+                    ..,
+                ) = box.unbox(take exchange)
+                deque.push_back(mut effects, Seat(id))
+                let opening = Some(box
+                    .new(OpeningSeat(
+                    handshake: WireOpening(
+                        socket: take stream,
+                        pending: take wire_slot,
+                        source: std.net.LOCALHOST_V4,
+                        credential: std.wsock.dial_credential(take offered),
+                        until,
+                        state: LocalOpening,
+                    ),
+                    service: take boxed,
+                )))
+                seat_store(
+                    mut owners,
+                    id,
+                    SessionTask(
+                        front: Some(front),
+                        opening: take opening,
+                        link: None,
+                        retirement: take retirement,
+                        row: None,
+                        seated: false,
+                        scheduled: false,
+                        passing: brief,
+                    ),
+                )
+                Ok(RowDone)
+            },
+            StoreOpeningLink(id, take wire_slot, take out) => {
+                let (
+                    take boxed,
+                    take retirement,
+                ) = option.unwrap(replace(mut prepared_service, None))
+                seat_store(
+                    mut owners,
+                    id,
+                    SessionTask(
+                        front: None,
+                        opening: None,
+                        link: Some(box
+                            .new(LinkSeat(
+                            pending: take wire_slot,
+                            service: take boxed,
+                            out: take out,
+                        ))),
+                        retirement: take retirement,
+                        row: None,
+                        seated: false,
+                        scheduled: false,
+                        passing: false,
+                    ),
+                )
+                Ok(RowDone)
+            },
+            SeatLink(id, take credential, closing_now) => {
+                seat_link_row(
+                    mut owners,
+                    mut shared,
+                    id,
+                    take credential,
+                    closing_now,
+                    hooked,
+                    one_read,
+                    lifecycle,
+                    pub_to,
+                    config,
+                    window,
+                    time,
+                    tasks,
+                    to,
+                    mut due,
+                    mut effects,
+                    mut ready,
+                )
+                Ok(RowDone)
+            },
+            AttachRowCross(id, take wm, take row_fence) => {
+                if let Some(i) = seat_position(owners, id) {
+                    match owners.rows[i].1.row {
+                        Some(Resident(mut row)) => {
+                            row.work.state.retained.cross_watermark = Some(take wm)
+                            row.work.state.retained.fence = Some(take row_fence)
+                        },
+                        Some(Parked(mut row, _)) => {
+                            row.work.retained.cross_watermark = Some(take wm)
+                            row.work.retained.fence = Some(take row_fence)
+                        },
+                        None => (),
+                    }
+                }
+                Ok(RowDone)
+            },
+            ApplyCrossRoomGrants(id, round, take slots) => {
+                if let Some(i) = seat_position(owners, id) {
+                    let rooms_opt: Option[Latest[RoomGrantSet]] = match owners.rows[i].1.row {
+                        Some(Resident(row)) => match view row.work.state.retained.rooms {
+                            Some(rm) => Some(latest.handle(rm.grants)),
+                            None => None,
+                        },
+                        Some(Parked(row, _)) => match view row.work.retained.rooms {
+                            Some(rm) => Some(latest.handle(rm.grants)),
+                            None => None,
+                        },
+                        None => None,
+                    }
+                    if let Some(root) = rooms_opt {
+                        let prev = latest.read(root)
+                        let mut next_slots: List[
+                            Option[RoomGrant],
+                        ] = list.with_capacity(list.len(slots))
+                        for entry in slots {
+                            match entry {
+                                Some(
+                                    CrossRoomGrantEntry(
+                                        sub,
+                                        instance,
+                                        grant,
+                                        member_epoch,
+                                        publish_epoch,
+                                    ),
+                                ) => list.push(
+                                    mut next_slots,
+                                    Some(RoomGrant(
+                                        sub,
+                                        instance,
+                                        grant,
+                                        member_epoch,
+                                        publish_epoch,
+                                    )),
+                                ),
+                                None => list.push(mut next_slots, None),
+                            }
+                        }
+                        let mut prior_slots: List[
+                            Option[RoomGrant],
+                        ] = list.with_capacity(list.len(prev.latest))
+                        for p in prev.latest {
+                            list.push(mut prior_slots, p)
+                        }
+                        latest.publish(
+                            root,
+                            arc
+                                .new(RoomGrantSet(
+                                prior: take prior_slots,
+                                latest: take next_slots,
+                                round,
+                                seq: prev.seq + 1u64,
+                            )),
+                        )
+                    }
+                }
+                Ok(RowDone)
+            },
+            WakeHeldPostRows => {
+                for i in 0 .. list.len(owners.rows) {
+                    let id = owners.rows[i].0
+                    let held = match owners.rows[i].1.row {
+                        Some(Resident(row)) => option.is_some(row.transport.post_retry),
+                        Some(Parked(row, _)) => option.is_some(row.transport.post_retry),
+                        None => false,
+                    }
+                    if held {
+                        deliver_row_event(mut owners, mut ready, id, wire_event(HeadRetry))
+                    }
+                }
+                Ok(RowDone)
+            },
+        }
+    }
+    serve_rows_loop(
+        take seed,
+        lifecycle,
+        take sessions,
+        link_window(hooked || one_read),
+        take cross_init,
+        step_ops,
+    )
+}
+
+pub fn serve_wire[C: send](
+    take listener: Listener,
+    tasks: Tasks,
+    clock: Clock,
+    to_publisher: PublisherPost,
+    c: WireConfig,
+    max_sessions: u64,
+    take proxies: List[std.net.Prefix],
+    bind_term: u64,
+    make: scoped[view] fn() -> Service[C],
+    take allocate: own[send] fn(mut C, take ServiceAllocation) -> Result[ServicePlan, u16],
+) -> Result[(), std.wsock.Error] waits {
+    serve_wire_until(
+        take listener,
+        HostSockets,
+        tasks,
+        clock,
+        to_publisher,
+        c,
+        operator.call_window(operator.defaults()),
+        max_sessions,
+        take proxies,
+        bind_term,
+        make,
+        take allocate,
+        None,
+        None,
+    )
+}
+
+/// The sockets a listener accepts: the host's, or those of a provided Net, which no
+/// shared receive takes (NET-20).
+pub type WireSockets: send = HostSockets | ProvidedSockets
+
+/// What a task that calls `serve_wire` for `sessions` sessions must fund. Pass
+/// `bytes[Service[C]]` for the supplied service's context type.
+pub fn serve_wire_bytes(
+    c: WireConfig,
+    service_bytes: u64,
+    sessions: u64,
+    bind_term: u64,
+) -> Result[u64, Capacity] {
+    let serving = room_serving_bytes(
+        c,
+        service_bytes,
+        None,
+        sessions,
+        no_rooms(),
+        None,
+        bind_term,
+        true,
+    )?
+    add_place_bytes(serving, wire_front_bytes(sessions, c.socket.max_frame)?)
+}
+
+/// Serves `sessions` sessions to their end and returns. A `probe` sender is handed the
+/// serve pool's charge probe once the pool is reserved (`place_charge_serve`).
+pub fn serve_wire_sessions[C: send](
+    take listener: Listener,
+    sockets: WireSockets,
+    tasks: Tasks,
+    clock: Clock,
+    to_publisher: PublisherPost,
+    c: WireConfig,
+    sessions: u64,
+    bind_term: u64,
+    make: scoped[view] fn() -> Service[C],
+    take allocate: own[send] fn(mut C, take ServiceAllocation) -> Result[ServicePlan, u16],
+    take probe: Option[Sender[PlaceChargeProbe]],
+) -> Result[(), std.wsock.Error] waits {
+    serve_wire_until(
+        take listener,
+        sockets,
+        tasks,
+        clock,
+        to_publisher,
+        c,
+        operator.call_window(operator.defaults()),
+        sessions,
+        list.new(),
+        bind_term,
+        make,
+        take allocate,
+        Some(sessions),
+        take probe,
+    )
+}
+
+fn serve_wire_until[C: send](
+    take listener: Listener,
+    sockets: WireSockets,
+    tasks: Tasks,
+    clock: Clock,
+    to_publisher: PublisherPost,
+    c: WireConfig,
+    window: operator.Window,
+    max_sessions: u64,
+    take proxies: List[std.net.Prefix],
+    bind_term: u64,
+    make: scoped[view] fn() -> Service[C],
+    take allocate: own[send] fn(mut C, take ServiceAllocation) -> Result[ServicePlan, u16],
+    only: Option[u64],
+    take probe: Option[Sender[PlaceChargeProbe]],
+) -> Result[(), std.wsock.Error] waits {
+    if max_sessions == 0u64 || max_sessions > WIRE_OWNER_LIMIT || !wire_configuration(c) {
+        return Error(Configuration)
+    }
+    if let Some(shortage) = wire_credit_budget(c, c.n_pool, max_sessions, window) {
+        return Error(Allocation(window_budget_capacity(shortage)))
+    }
+    // The caller supplies an allocator that already owns its Registry.
+    let required = match room_serving_bytes(
+        c,
+        bytes[Service[C]],
+        None,
+        max_sessions,
+        no_rooms(),
+        None,
+        bind_term,
+        true,
+    ) {
+        Ok(total) => total,
+        Error(cap) => return Error(Allocation(cap))
+    }
+    let source: FrontSource = match sockets {
+        HostSockets => BoundListener(take listener),
+        ProvidedSockets => ProvidedBound(take listener),
+    }
+    let (
+        take intake,
+        take _ingress,
+    ) = start_wire_front(take source, max_sessions, c, tasks, clock)
+        ?=> |problem| match problem {
+            Full(short) => Allocation(start_room(short)),
+            _ => Configuration,
+        }
+    let served: Result[Result[(), std.wsock.Error], Capacity] = bound bytes required {
+        let (
+            to,
+            inbox,
+        ): (
+            Sender[ServeInput],
+            Receiver[ServeInput],
+        ) = channel.new(serve_inbox_capacity(max_sessions))
+        if let Some(announce) = take probe {
+            let _ = channel.try_send( // try_send-drop-ok: requester-owned reply
+                announce,
+                PlaceChargeProbe(
+                    serve: channel.sender(to),
+                    publisher: share_post(to_publisher),
+                    front: None,
+                ),
+            )
+        }
+        let transport = ServeTransport(
+            listener: take intake,
+            config: clone(c),
+            window,
+            tasks: tasks,
+            clock: clock,
+            limit: max_sessions,
+            room_owner_bytes: 0u64,
+            bind_owner_bytes: bind_term,
+            proxies: take proxies,
+            publisher: share_post(to_publisher),
+            inbox: take inbox,
+            to: take to,
+            only: only,
+        )
+        let build: scoped[view] fn(bool) -> Service[C] = fn(_private_edge: bool) -> Service[C] {
+            make()
+        }
+        match serve_sockets(take transport, None, build, take allocate, None, None) {
+            Ok(_) => Ok(()),
+            Error(problem) => Error(problem)
+        }
+    }
+    match take served {
+        Ok(take ended) => take ended,
+        Error(cap) => Error(Allocation(cap))
+    }
+}
+
+fn front_admission_idle(
+    heads: u64,
+    active: u64,
+    inbox: Receiver[ServeInput],
+    mut deferred: Option[ServeInput],
+) -> bool {
+    if let Ok(take queued) = channel.try_receive(inbox) {
+        deferred = Some(take queued)
+    }
+    heads == 0u64 && active == 0u64 && option.is_none(deferred)
+}
+
+// The service's finish at the row's end, in its own bounded isolate; a finish that fails
+// leaves nothing for the publisher.
+fn wire_owner_finish[C: send](take service: Box[Service[C]], pub_to: PublisherPost, limit: u64) {
+    let ran = bound bytes limit {
+        let (to, from): (Sender[Box[Service[C]]], Receiver[Box[Service[C]]]) = channel.new(1u64)
+        let _ = channel.try_send(to, take service) // try_send-drop-ok: fresh cap-1, only send
+        isolate(
+            scoped fn() -> Option[PubIn] {
+                match channel.try_receive(from) {
+                    Ok(take owned) => {
+                        let mut last = take owned
+                        let finishing = last.finish
+                        finishing(mut last.context)
+                    },
+                    _ => None
+                }
+            },
+        )
+    }
+    if let Ok(Ok(Ok(Some(take left)))) = take ran {
+        let _ = try_input(pub_to, take left)
+    }
+}
+
+// §3 "Repair": the publisher's Updates already queued behind this one are taken in the same
+// run, in inbox order, and staged by one delivery job, so an owner whose staging falls behind
+// the publisher's rounds takes its backlog at once instead of one job per round.
+fn wire_take_updates[C: send](mut st: WireRow[C], mut updates: List[Update]) {
+    let wakes = wire_take_queued(
+        mut st.transport.mail,
+        mut st.transport.run,
+        SESSION_OUTPUT_C,
+        mut updates,
+        mut st.turn.deferred.held,
+    )
+    if wakes != 0u64 {
+        let _ = wire_owner_step(mut st, WDrained)
+    }
+}
+
+// Takes queued Updates into `updates` until it holds `capacity`, the mail is empty, or an
+// event of another kind comes; that event is kept in `held` and handled next. Each take
+// counts toward the drain wake as any take does; returns the wakes due.
+fn wire_take_queued(
+    mut mail: Deque[WireEvent],
+    mut run: u64,
+    capacity: u64,
+    mut updates: List[Update],
+    mut held: Option[Box[WireEvent]],
+) -> u64 {
+    let mut wakes = 0u64
+    while list.len(updates) < capacity {
+        let Some(take e) = wire_take_mail(mut mail) else {
+            return wakes
+        }
+        if wire_taken(mut run, capacity) {
+            wakes += 1u64
+        }
+        match take e {
+            WireEvent(
+                e: FromRunner(Notice(e: Updated(take more))),
+            ) => list.push(mut updates, take more),
+            take other => {
+                held = Some(box.new(take other));
+                return wakes
+            },
+        }
+    }
+    wakes
+}
+
+// Hands one unit to the transport after its release check (§3); the handoff is its
+// acceptance, and its Sent, Dropped or end is the owner's next event. An Event frame
+// hands the Front only its public first octet, and a link only its gate.
+fn wire_owner_write[C: send](mut st: WireRow[C], take u: WireUnit) waits {
+    let WireUnit(frame: take frame, check: take check, write_ack: write_ack) = take u
+    st.transport.busy = true
+    if let Some(c) = check {
+        if !release_load(c.round, c.fence, c.version) {
+            st.turn.output.done = Some(box.new(wire_event(Dropped)));
+            return
+        }
+    }
+    let report = if write_ack {
+        replace(mut st.turn.output.first_write, None)
+    } else {
+        None
+    }
+    let dep = match check {
+        Some(c) => c.version,
+        None => 0u64,
+    }
+    match event_write_instances(mut st.work.state.writes.sending) {
+        Some(take stamps) => {
+            let linked = row_linked(st.transport.port)
+            if !linked && (list.len(frame) < 2u64 || frame[0u64] != 130u8) {
+                fail("runner: event is not a binary message")
+            }
+            st
+                .turn
+                .output
+                .unit = Some(EventOctet(
+                box
+                    .new(EventFrame(
+                    packet: take frame,
+                    instances: take stamps,
+                    check: option.unwrap(take check),
+                )),
+                take report,
+            ))
+            let octet = if linked {
+                None
+            } else {
+                Some(b"\x82")
+            }
+            wire_hand_unit(mut st, take octet, true, dep)
+        },
+        None => {
+            st.turn.output.unit = Some(Whole(take report))
+            wire_hand_unit(mut st, Some(take frame), true, dep)
+        },
+    }
+}
+
+// At most one inbox capacity of uninterrupted takes between publisher wakes.
+fn wire_taken(mut run: u64, capacity: u64) -> bool noalloc {
+    run += 1u64
+    if run == capacity {
+        run = 0u64;
+        true
+    } else {
+        false
+    }
+}
+
+fn wire_finish_owner[C: send](mut service: Service[C], pub_to: PublisherPost) {
+    if let Some(take left) = (service.finish)(mut service.context) {
+        let _ = try_input(pub_to, take left)
+    }
+}
+
+fn wire_post_local[G: send](
+    mut s: WireSession[G],
+    mut work: WireWork,
+    id: u64,
+    take caller: Caller,
+    take key: Bytes,
+    ordinal: Option[u16],
+    take arg: Bytes,
+    deadline: u64,
+    dispatch_ns: u64,
+) -> Result[(), u16] {
+    if map.contains(s.calls.local_inflight, id) {
+        return Error(1008u16)
+    }
+    if wire_admission_closed(work, s.origin.clock) {
+        return wire_local_reply(mut s, mut work, id, Refused(Overloaded))
+    }
+    if let CrossHead(_) = s.head {
+        let (take owner_credit, take head_credit) = wire_split_credit(mut work)
+        let send_id = match view head_credit {
+            Some(c) => c.sequence,
+            None => id,
+        }
+        if let Some(take hc) = take head_credit {
+            map.insert(mut s.calls.local_head_credits, id, take hc)
+        }
+        map.insert(mut s.calls.local_inflight, id, take owner_credit)
+        list.push(
+            mut work.state.requests.cross_posts,
+            CrossLocalReq(CrossLocalItem(
+                send_id,
+                dispatch_ns,
+                id,
+                deadline,
+                caller: take caller,
+                key: take key,
+                ordinal,
+                arg: take arg,
+                ordered: None,
+                activation: None,
+            )),
+        )
+        return Ok(())
+    }
+    wire_require_head(mut work.state.retained.head, s.head) ?=> |_| 1013u16
+    let (take owner_credit, take head_credit) = wire_split_credit(mut work)
+    let (take made, live, identity) = match work.state.retained.head {
+        PostedHead(
+            lease,
+        ) => (owner_seed(lease), latest.handle(lease.live), latest.handle(lease.identity)),
+        _ => fail("runner: missing head lease"),
+    }
+    let seed = made ?=> |_| 1013u16
+    let req = LocalRequest(
+        dispatch_ns,
+        id,
+        clock: s.origin.clock,
+        deadline: deadline,
+        origin: Wire(take head_credit),
+        caller: take caller,
+        key: take key,
+        ordinal,
+        arg: take arg,
+        lease: live,
+        identity,
+        seed: take seed,
+        activation: None,
+    )
+    map.insert(mut s.calls.local_inflight, id, take owner_credit)
+    list.push(mut work.state.requests.posts, LocalRequested(take req))
+    Ok(())
+}
+
+pub fn wire_service[G: send](
+    random: Random,
+    take session_wire: Option[BindGrant[G]],
+    head: Sender[HeadInput],
+    clock: Clock,
+    tasks: Tasks,
+    config: WireConfig,
+    a: Args,
+) -> Service[WireSession[G]] {
+    wire_service_with_head(
+        random,
+        take session_wire,
+        None,
+        LifecycleHead(channel.sender(head)),
+        clock,
+        tasks,
+        config,
+        launch_target(a),
+        arc.new(launch_deployment()),
+    )
+}
+
+fn wire_service_with_head[G: send](
+    random: Random,
+    take session_wire: Option[BindGrant[G]],
+    take grants: Option[CallGrant[G]],
+    take head: WireHead,
+    clock: Clock,
+    tasks: Tasks,
+    config: WireConfig,
+    take target: String,
+    take digest: Arc[Bytes],
+) -> Service[WireSession[G]] {
+    wire_service_in_generation(
+        random,
+        take session_wire,
+        take grants,
+        take head,
+        config.budget,
+        wire_service_generation(config, clock, tasks, take target, take digest),
+    )
+}
+
+fn wire_service_generation(
+    config: WireConfig,
+    clock: Clock,
+    tasks: Tasks,
+    take target: String,
+    take digest: Arc[Bytes],
+) -> Arc[WireServiceGeneration] {
+    arc
+        .new(WireServiceGeneration(
+        drained: arc.new(true),
+        quiet: arc.new(false),
+        retired_join: arc.new(RetiredJoin),
+        frame_max: config.socket.max_frame,
+        max_subs: config.max_subs,
+        n_granted: config.n_granted,
+        quota_fixed: wire_fixed_pool_bytes(config) - config.budget + config.n_granted,
+        launch: arc.new(WireLaunch(target: take target, release: take digest)),
+        clock,
+        tasks,
+    ))
+}
+
+fn wire_service_in_generation[G: send](
+    random: Random,
+    take session_wire: Option[BindGrant[G]],
+    take grants: Option[CallGrant[G]],
+    take head: WireHead,
+    budget: u64,
+    take origin: Arc[WireServiceGeneration],
+) -> Service[WireSession[G]] {
+    let anonymous = arc.new(
+        match head {
+            ReaderHead(_) => store.Caller(issuer: 1u8, subject: list.new()),
+            LifecycleHead(_) | CrossHead(_) => option.unwrap(anonymous_caller(random)),
+        },
+    )
+    let retirement = wire_retirement(head, anonymous)
+    let wire_seat: WireServiceSeat = WireServiceSeat(
+        ingress: false,
+        anonymous: take anonymous,
+        n_place: 0u64,
+        place_generation: 0u64,
+        launch: arc.share(origin.launch),
+        handshake: AwaitHello(None),
+        reply_bounds: list.new(),
+        last: 0u64,
+        generation: 0u64,
+        joined: None,
+        joining: None,
+        join_lease: None,
+        subscription_room: NoQuota,
+        sub_generation: 0u64,
+        subs: list.new(),
+        pub_subs: list.new(),
+        reset_seen: false,
+        holding: false,
+        leaving: list.new(),
+        deferred_subs: list.new(),
+        next_sub: 0u64,
+        progress: None,
+        taken: None,
+        completes: 0u64,
+    )
+    let context = WireSession(
+        room_link: None,
+        wire: take session_wire,
+        grants: take grants,
+        head: take head,
+        origin: take origin,
+        budget,
+        me: None,
+        publisher: None,
+        seat: take wire_seat,
+        calls: wire_call_state(),
+    )
+    wire_service_callbacks(take context, false, take retirement)
+}
+
+fn wire_service_callbacks[G: send](
+    take context: WireSession[G],
+    events: bool,
+    take retirement: Option[WireRetirement],
+) -> Service[WireSession[G]] {
+    let service_step: fn(
+        mut WireSession[G],
+        mut WireWork,
+        take ServiceInput,
+    ) -> Result[Option[Frame], u16] = if events {
+        wire_event_step
+    } else {
+        wire_step
+    }
+    Service(
+        context: take context,
+        step: service_step,
+        ready: wire_can_read,
+        finish: wire_finish,
+        check: wire_check_live,
+        retirement: take retirement,
+        flush_subscriptions: wire_flush_subscriptions,
+    )
+}
+
+fn wire_park_service[G: send](mut row: WireRow[WireSession[G]]) -> Option[ParkedWireService[G]] {
+    let Some(take active) = replace(mut row.service, None) else {
+        return None
+    }
+    let Service(context: take context, ..) = box.unbox(take active)
+    let WireSession(seat: take stored, calls: take active_calls, ..) = take context
+    let mut wire_seat = take stored
+    let mut calls = take active_calls
+    if map.len(calls.held) == 0u64 {
+        calls.held = map.new()
+    }
+    if map.len(calls.local_inflight) == 0u64 {
+        calls.local_inflight = map.new()
+    }
+    if map.len(calls.stream_head_credits) == 0u64 {
+        calls.stream_head_credits = map.new()
+    }
+    if map.len(calls.local_head_credits) == 0u64 {
+        calls.local_head_credits = map.new()
+    }
+    let pending = if list.len(calls.launches) != 0u64
+        || list.len(calls.pending) != 0u64
+        || map.len(calls.held) != 0u64
+        || map.len(calls.local_inflight) != 0u64
+        || map.len(calls.stream_head_credits) != 0u64
+        || map.len(calls.local_head_credits) != 0u64
+        || calls.refusals != 0u64 {
+        Some(box.new(take calls))
+    } else {
+        None
+    }
+    if list.len(wire_seat.leaving) == 0u64 {
+        wire_seat.leaving = list.new()
+    }
+    if list.len(wire_seat.deferred_subs) == 0u64 {
+        wire_seat.deferred_subs = list.new()
+    }
+    if list.len(wire_seat.subs) == 0u64 {
+        wire_seat.subs = list.new()
+    }
+    if list.len(wire_seat.pub_subs) == 0u64 {
+        wire_seat.pub_subs = list.new()
+    }
+    match wire_seat.subscription_room {
+        PlainQuota(mut quota) => subscription_refunds(mut quota),
+        EventQuota(mut quota) => if let Some(mut live_quota) = quota.room {
+            subscription_refunds(mut live_quota)
+        },
+        NoQuota => (),
+    }
+    Some(ParkedWireService(seat: take wire_seat, calls: take pending))
+}
+
+fn wire_begin_hello[G: send](
+    s: WireSession[G],
+    mut work: WireWork,
+    take credential: Option[Bytes],
+) -> Result[(), u16] {
+    let to = match s.me {
+        Some(to) => copy_port(to),
+        None => return Error(1008u16)
+    }
+    if let CrossHead(port) = view s.head {
+        let attributed = if s.seat.ingress {
+            store.Caller(issuer: 0u8, subject: b"edge ingress")
+        } else {
+            clone(s.seat.anonymous)
+        }
+        let req_id = work.state.retained.cross_next_req_id
+        work.state.retained.cross_next_req_id += 1u64
+        work.state.retained.cross_bind_req_id = req_id
+        if let Error(
+            _,
+        ) = conn.try_send(
+            port.to_head,
+            CrossBindAsk(
+                port.row_id,
+                req_id,
+                take credential,
+                take attributed,
+                s.seat.ingress,
+                work.state.opening.hello_bookmark,
+            ),
+        ) {
+            return Error(1013u16)
+        }
+        return Ok(())
+    }
+    let reader = match s.head {
+        ReaderHead(head) => {
+            let Binding(wants) = view s.seat.handshake else {
+                return Error(1008u16)
+            }
+            let Some(want) = work.state.opening.hello_want else {
+                return Error(1008u16)
+            }
+            let Some(deadline) = work.state.opening.hello_deadline else {
+                return Error(1008u16)
+            }
+            let requested: List[Want] = clone(wants)
+            let original = Hello(take requested, want, work.state.opening.hello_bookmark)
+            let auth: Bytes = match credential {
+                Some(value) => clone(value),
+                None => list.new(),
+            }
+            Some(box
+                .new(ReaderHello(
+                head: copy_reader_wire_head(head),
+                original: take original,
+                authorization: take auth,
+                deadline,
+            )))
+        },
+        LifecycleHead(_) | CrossHead(_) => None,
+    }
+    let binding = if s.seat.ingress {
+        None
+    } else {
+        bind_ask(s.wire, take credential)
+    }
+    let allowance = match binding {
+        Some(ask) => hello_bytes(ask.allowance),
+        None => 4096u64,
+    }
+    let attributed = if s.seat.ingress {
+        store.Caller(issuer: 0u8, subject: b"edge ingress")
+    } else {
+        clone(s.seat.anonymous)
+    }
+    let funded = match reader {
+        Some(opening) => allowance + reader_relay_funding(opening.head.config.max_frame),
+        None => allowance,
+    }
+    let holder = match s.head {
+        LifecycleHead(holder_to) => Some(channel.sender(holder_to)),
+        ReaderHead(_) | CrossHead(_) => None,
+    }
+    let job = WireHello(
+        binding: take binding,
+        anonymous: take attributed,
+        tasks: s.origin.tasks,
+        to: take to,
+        head: take holder,
+        bookmark: work.state.opening.hello_bookmark,
+        reader: take reader,
+    )
+    let run: fn(take WireHello[G]) -> () waits = wire_bind_hello
+    let h = task.spawn(s.origin.tasks, bytes funded, take job, run)
+    work.spawned.asking = Some(take h)
+    Ok(())
+}
+
+// Embedded hosts and socket fixtures supply their launch target directly.
+pub fn wire_target_service[G: send](
+    random: Random,
+    take session_wire: Option[BindGrant[G]],
+    take grants: Option[CallGrant[G]],
+    head: Sender[HeadInput],
+    clock: Clock,
+    tasks: Tasks,
+    config: WireConfig,
+    take target: String,
+) -> Service[WireSession[G]] {
+    wire_service_with_head(
+        random,
+        take session_wire,
+        take grants,
+        LifecycleHead(channel.sender(head)),
+        clock,
+        tasks,
+        config,
+        take target,
+        arc.new(launch_deployment()),
+    )
+}
+
+// The place's one Registry, built once under `bytes n_place` and owned by the allocation
+// pool's step for every session the pool serves (§3 "One Registry").
+pub fn wire_place_allocator[G: send, H: shareable + inert + send](
+    place: StaticFn[fn(mut Registry[G, H]) -> Result[(), RegisterError]],
+    n_place: u64,
+) -> Result[
+    own[send] fn(mut WireSession[G], take ServiceAllocation) -> Result[ServicePlan, u16],
+    RegisterError,
+] {
+    Ok(wire_allocator(placed(place, n_place)?, n_place))
+}
+
+fn wire_allocator[G: send, H: shareable + inert + send](
+    take r: Registry[G, H],
+    n_place: u64,
+) -> own[send] fn(mut WireSession[G], take ServiceAllocation) -> Result[ServicePlan, u16] {
+    wire_allocator_at(take r, n_place, 0u64, None)
+}
+
+// The allocator of one generation. A Hello binds the session to it. A session
+// bound by another generation holds that generation's entries, so its next
+// request closes it with 1012 and the client says Hello again.
+fn wire_allocator_at[G: send, H: shareable + inert + send](
+    take r: Registry[G, H],
+    n_place: u64,
+    generation: u64,
+    take launch: Option[Arc[WireLaunch]],
+) -> own[send] fn(mut WireSession[G], take ServiceAllocation) -> Result[ServicePlan, u16] {
+    if has_event_entries(r) {
+        return allocate_event_wire(take r, n_place, generation, take launch)
+    }
+    let keys = wire_key_catalog(r)
+    fn(mut s: WireSession[G], take allocation: ServiceAllocation) -> Result[ServicePlan, u16] {
+        wire_bind_generation(mut s, r, allocation, n_place, generation, launch)?
+        wire_service_allocate(mut s, r, keys, take allocation)
+    }
+}
+
+resource type WireJoinLease: send {
+    register: Latest[Taken],
+    retired: Arc[Taken],
+    publisher: PublisherPost
+} drop(lease) {
+    latest.publish(lease.register, arc.share(lease.retired))
+    let _ = try_input(lease.publisher, Drained)
+}

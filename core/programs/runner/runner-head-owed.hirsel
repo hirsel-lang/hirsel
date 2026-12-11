@@ -50,7 +50,13 @@ type HeadPorts: send {
     // The active Front output channel, its Place generation and whether reader hints are enabled.
     front: Option[(Sender[Bytes], u64, bool)],
     // The release watermark a managed head publishes for the serve's link writers.
-    released: Option[Latest[u64]]
+    released: Option[Latest[u64]],
+    // W3-1 cross-Unit Posted[ReleaseWatermark] publisher (written strictly after DirJournaled).
+    posted_watermark: Option[WatermarkPublisher],
+    // W3-1 cross-Unit queue ownership & pre-issued QueueIssue correlation tables.
+    next_queue_id: u64,
+    cross_queues: Map[u64, (u64, store.QueueOwner)],
+    cross_issues: Map[(u64, u64), store.QueueIssue],
 }
 
 fn head_ports() -> HeadPorts {
@@ -64,6 +70,10 @@ fn head_ports() -> HeadPorts {
         known: map.new(),
         front: None,
         released: None,
+        posted_watermark: None,
+        next_queue_id: 1u64,
+        cross_queues: map.new(),
+        cross_issues: map.new(),
     )
 }
 
@@ -200,6 +210,7 @@ type RelayDone: send {
 // funded send through staging, handoff and any bounce of its content.
 type QueueOutputPosition: send =
     Numbered(store.QueueIssue)
+    | CrossNumbered(u64, u64)
     | Unnumbered(store.QueueOwner, u64)
     | QueueStatus(store.QueueOwner, u64)
     | AlreadySettled(store.QueueOwner, u64, u64)
@@ -273,7 +284,7 @@ fn queue_writer_handoff(
 ) -> Result[QueueHandoff, store.Error] {
     let status: store.QueueIssueStatus = match view row.position {
         Numbered(issue) => store.queue_issue_status(mut db, issue)?,
-        InvalidQueueSend => OwnerLost,
+        CrossNumbered(_, _) | InvalidQueueSend => OwnerLost,
         Unnumbered(owner, _)
             | QueueStatus(owner, _)
             | AlreadySettled(owner, _, _) => if store.queue_owner_active(db, owner)? {
@@ -310,13 +321,15 @@ type QueueRecipient: send {
     position: u64,
     head: CreditPart,
     writer: CreditPart,
-    to: Sender[QueueStaged]
+    to: Sender[QueueStaged],
+    cross: Option[CrossQueueDeliveryMeta],
 }
 
 type QueueDelivery: send {
     wake: Option[WirePort],
     to: Sender[QueueStaged],
-    row: QueueStaged
+    row: QueueStaged,
+    cross: Option[CrossQueueDeliveryMeta],
 }
 
 fn queue_origin(
@@ -339,6 +352,7 @@ fn queue_origin(
         head: take head,
         writer: take writer,
         to: take to,
+        cross: None,
     ))
 }
 
@@ -359,6 +373,7 @@ fn ordered_queue_bytes(take recipient: QueueRecipient, take raw: Bytes) -> CallA
         position,
         writer: take writer,
         to: take to,
+        cross: take cross,
         ..,
     ) = take recipient
     let selected = match take decision {
@@ -377,14 +392,29 @@ fn ordered_queue_bytes(take recipient: QueueRecipient, take raw: Bytes) -> CallA
             payload: take raw,
             credit: take writer,
         ),
+        cross: take cross,
     ))
 }
 
 fn queue_publish(mut queued: List[QueueDelivery], version: u64) {
+    let mut empty = new_cross_pub_batch(None)
+    queue_publish_cross(mut queued, version, mut empty)
+}
+
+fn queue_publish_cross(mut queued: List[QueueDelivery], version: u64, mut cross: CrossPubBatch) {
     for take answer in replace(mut queued, list.new()) {
-        let QueueDelivery(wake: take wake, to: take to, row: take staged) = take answer
+        let QueueDelivery(
+            wake: take wake,
+            to: take to,
+            row: take staged,
+            cross: take cross_meta,
+        ) = take answer
         let mut row = take staged
         row.version = version
+        if let Some(meta) = cross_meta {
+            push_cross_ordered(mut cross, meta, take row, version)
+            continue
+        }
         // try_send-drop-ok: each funded send owns one publication slot; closure is departure
         let _ = channel.try_send(to, take row)
         queue_wake(wake)
@@ -463,6 +493,41 @@ type LiveQueueClaim: send {
     owner: store.QueueOwner,
     live: Latest[HeadLife],
     session: u64,
+    cross: Option[(u64, u64, core.Client[HeadToServe])],
+}
+
+fn reclaim_queue_claims_with_ports(
+    mut db: store.Db,
+    mut ports: HeadPorts,
+    ended: Option[u64],
+) -> Result[(), store.Error] {
+    let mut departed: List[Bytes] = list.new()
+    for (name, claim) in ports.queue_claims {
+        if ended == Some(claim.session)
+            || !latest.read(claim.live).active
+            || !store.queue_owner_active(db, claim.owner)? {
+            list.push(mut departed, clone(name))
+        }
+    }
+    if list.len(departed) == 0u64 {
+        return Ok(())
+    }
+    let fence_epoch = match ports.posted_watermark {
+        Some(mut w) => watermark_bump_fence(mut w),
+        None => 0u64,
+    }
+    for name in departed {
+        let retired = option.unwrap(map.remove(mut ports.queue_claims, name))
+        latest.publish(retired.watch, arc.new(false))
+        let _ = port_try(retired.wake, wire_event(CreditWake))
+        if let Some((row_id, queue_id, to_serve)) = view retired.cross {
+            let _ = map.remove(mut ports.cross_queues, queue_id)
+            // wake-only: Posted[ReleaseWatermark] already published the bumped owner_fence_epoch
+            let _ = conn.try_send(to_serve, CrossQueueFenced(row_id, queue_id, fence_epoch))
+        }
+        store.depart_queue(mut db, retired.owner)
+    }
+    Ok(())
 }
 
 fn reclaim_queue_claims(
@@ -487,6 +552,249 @@ fn reclaim_queue_claims(
     Ok(())
 }
 
+fn reclaim_cross_row_queues(mut ports: HeadPorts, row_id: u64) {
+    let mut stale_queues: List[u64] = list.new()
+    for (qid, (rid, _)) in ports.cross_queues {
+        if rid == row_id {
+            list.push(mut stale_queues, qid)
+        }
+    }
+    for qid in stale_queues {
+        let _ = map.remove(mut ports.cross_queues, qid)
+    }
+    let mut stale_issues: List[(u64, u64)] = list.new()
+    for (k, _) in ports.cross_issues {
+        if k.0 == row_id {
+            list.push(mut stale_issues, k)
+        }
+    }
+    for k in stale_issues {
+        let _ = map.remove(mut ports.cross_issues, k)
+    }
+}
+
+fn accept_cross_queue_cursors[G: send, H: shareable + inert + send](
+    mut hd: Head[G, H],
+    take batch: CrossHeadCursorBatch,
+) -> Result[(), store.Error] waits {
+    let CrossHeadCursorBatch(
+        row_id,
+        cursors: take cursors,
+        live: take live,
+        identity: take identity,
+        to_serve: take to_serve,
+    ) = take batch
+    let active = latest.read(live).active
+    let session = latest.read(identity).number
+    for take item in cursors {
+        let CrossQueueCursorItem(queue_id, settled, caller: take caller) = take item
+        let accepted = match map.get(hd.ports.cross_queues, queue_id) {
+            Some((rid, owner)) if rid == row_id && active => {
+                store.queue_session_matches(hd.db, owner, caller, session)?
+                    && store.queue_cursor(mut hd.db, owner, settled)?
+            },
+            _ => false,
+        }
+        if !accepted {
+            // try_send-drop-ok: rejection closes the stale cross-Unit row if HeadToServe has room; otherwise Head already rejected the cursor
+            let _ = conn.try_send(to_serve, CrossCursorRejected(row_id))
+            return Ok(())
+        }
+    }
+    Ok(())
+}
+
+fn claim_cross_ordered_queue[G: send, H: shareable + inert + send](
+    mut hd: Head[G, H],
+    take req: CrossHeadClaimRequest,
+    closed: bool,
+) -> Result[(), store.Error] waits {
+    let CrossHeadClaimRequest(
+        row_id,
+        claim: take claim,
+        live: take live,
+        identity: take identity,
+        seed: take seed,
+        to_serve: take to_serve,
+    ) = take req
+    let CrossQueueClaimPayload(
+        caller: take caller,
+        stream,
+        binding,
+        epoch,
+        settled,
+        allocated,
+        genesis,
+        request_max,
+        reply_max,
+        items: take raw_items,
+        cursors: take cursors,
+    ) = take claim
+    if list.len(cursors) != 0u64 {
+        accept_cross_queue_cursors(
+            mut hd,
+            CrossHeadCursorBatch(
+                row_id,
+                cursors: take cursors,
+                live: latest.handle(live),
+                identity: latest.handle(identity),
+                to_serve: conn.client(to_serve),
+            ),
+        )?
+    }
+    reclaim_queue_claims_with_ports(mut hd.db, mut hd.ports, None)?
+    if !latest.read(live).active {
+        // try_send-drop-ok: row lease is already inactive; reply is best-effort
+        let _ = conn.try_send(to_serve, CrossQueueClaimed(row_id, stream, epoch, 0u64, QueueFenced))
+        return Ok(())
+    }
+    let mut seed_opt = take seed
+    let id = owner_number(mut hd, identity, mut seed_opt)
+    see_anonymous(mut hd.anonymous, caller)
+    let mut placement_items: List[store.PlacementItem] = list.with_capacity(list.len(raw_items))
+    for item in raw_items {
+        list.push(
+            mut placement_items,
+            store.PlacementItem(
+                argument_fits: item.argument_fits,
+                request_bytes: item.request_bytes,
+                slot_reply_max: item.slot_reply_max,
+            ),
+        )
+    }
+    let placement = Some(store.QueuePlacement(request_max, reply_max, items: take placement_items))
+    let name = store.StreamKey(caller: clone(caller), id: stream)
+    let before = store.main_commit_version(hd.db)
+    let ready: store.QueueResume = if closed {
+        QueueFull
+    } else {
+        close_group(mut hd)?
+        store.resume_placed_queue(
+            mut hd.db,
+            clone(name),
+            binding,
+            epoch,
+            id,
+            settled,
+            allocated,
+            genesis,
+            take placement,
+        )?
+    }
+    if store.main_commit_version(hd.db) != before {
+        release_held(mut hd, false)?
+        upkeep_release(mut hd)?
+    }
+    let mut queue_id = 0u64
+    if let QueueReady(owner, _, _) = view ready {
+        let key = result.unwrap(store.stream_key_bytes(name))
+        let mut fenced_previous = false
+        if let Some(take previous) = map.remove(mut hd.ports.queue_claims, key) {
+            if previous.owner != owner {
+                fenced_previous = true
+                latest.publish(previous.watch, arc.new(false))
+                let _ = port_try(previous.wake, wire_event(CreditWake))
+                let fence_epoch = match hd.ports.posted_watermark {
+                    Some(mut w) => watermark_bump_fence(mut w),
+                    None => 0u64,
+                }
+                if let Some((prev_row, prev_qid, prev_serve)) = view previous.cross {
+                    let _ = map.remove(mut hd.ports.cross_queues, prev_qid)
+                    // wake-only: Posted[ReleaseWatermark] already published the bumped owner_fence_epoch
+                    let _ = conn.try_send(
+                        prev_serve,
+                        CrossQueueFenced(prev_row, prev_qid, fence_epoch),
+                    )
+                }
+            } else if let Some((_, existing_qid, _)) = view previous.cross {
+                queue_id = existing_qid
+            }
+        }
+        if queue_id == 0u64 {
+            queue_id = hd.ports.next_queue_id
+            hd.ports.next_queue_id += 1u64
+        }
+        if fenced_previous {
+            // Ensure Serve observes the updated fence epoch before any reply on the new owner.
+            if let Some(mut w) = hd.ports.posted_watermark {
+                watermark_publish_version(mut w, store.main_commit_version(hd.db))
+            }
+        }
+        map.insert(mut hd.ports.cross_queues, queue_id, (row_id, clone(owner)))
+        let watch = latest.new(arc.new(true))
+        map.insert(
+            mut hd.ports.queue_claims,
+            take key,
+            LiveQueueClaim(
+                owner: clone(owner),
+                live: latest.handle(live),
+                session: id,
+                watch: take watch,
+                wake: CrossPort(row_id, conn.client(to_serve)),
+                cross: Some((row_id, queue_id, conn.client(to_serve))),
+            ),
+        )
+    }
+    let _ = conn.send(to_serve, CrossQueueClaimed(row_id, stream, epoch, queue_id, take ready))
+    Ok(())
+}
+
+fn check_cross_queue_write[G: send, H: shareable + inert + send](
+    mut hd: Head[G, H],
+    take req: CrossHeadCheckRequest,
+) -> Result[(), store.Error] waits {
+    let CrossHeadCheckRequest(
+        row_id,
+        check_id,
+        reset: _,
+        items: take items,
+        to_serve: take to_serve,
+    ) = take req
+    let mut verdicts: List[CrossQueueHandoffVerdict] = list.with_capacity(list.len(items))
+    for item in items {
+        let status: store.QueueIssueStatus = match item.kind {
+            0u8 => match map.get(hd.ports.cross_issues, (row_id, item.send_id)) {
+                Some(issue) => store.queue_issue_status(mut hd.db, issue)?,
+                None => match map.get(hd.ports.cross_queues, item.queue_id) {
+                    Some(
+                        (rid, owner),
+                    ) if rid == row_id => match store.queue_issue(hd.db, owner, item.position) {
+                        Ok(issue) => store.queue_issue_status(mut hd.db, issue)?,
+                        Error(_) => OwnerLost,
+                    },
+                    _ => OwnerLost,
+                },
+            },
+            4u8 => OwnerLost,
+            _ => match map.get(hd.ports.cross_queues, item.queue_id) {
+                Some((rid, owner)) if rid == row_id => if store.queue_owner_active(hd.db, owner)? {
+                    Issued
+                } else {
+                    OwnerLost
+                },
+                _ => OwnerLost,
+            },
+        }
+        let tag = match status {
+            Issued => {
+                let _ = map.remove(mut hd.ports.cross_issues, (row_id, item.send_id))
+                CROSS_PRE_ISSUED
+            },
+            OwnerLost => {
+                let _ = map.remove(mut hd.ports.cross_issues, (row_id, item.send_id))
+                CROSS_PRE_REVOKED
+            },
+            NotYetIssued => CROSS_PRE_AWAIT_PREFIX,
+        }
+        list.push(mut verdicts, CrossQueueHandoffVerdict(send_id: item.send_id, status: tag))
+    }
+    let codec: std.codec.Codec[List[CrossQueueHandoffVerdict]] = std.codec.of()
+    let mut raw: Bytes = list.new()
+    result.unwrap(std.codec.encode(codec, mut raw, take verdicts))
+    let _ = conn.send(to_serve, CrossQueueChecked(row_id, check_id, take raw))
+    Ok(())
+}
+
 fn claim_ordered_queue[G: send, H: shareable + inert + send](
     mut hd: Head[G, H],
     take request: QueueClaim,
@@ -494,7 +802,7 @@ fn claim_ordered_queue[G: send, H: shareable + inert + send](
 ) -> Result[(), store.Error] waits {
     let mut claim = take request
     accept_queue_cursors(mut hd.db, replace(mut claim.cursors, list.new()))?
-    reclaim_queue_claims(mut hd.db, mut hd.ports.queue_claims, None)?
+    reclaim_queue_claims_with_ports(mut hd.db, mut hd.ports, None)?
     if !latest.read(claim.live).active {
         // try_send-drop-ok: claim reply belongs to the departed session
         let _ = channel.try_send(claim.to, QueueFenced)
@@ -529,6 +837,17 @@ fn claim_ordered_queue[G: send, H: shareable + inert + send](
             if previous.owner != owner {
                 latest.publish(previous.watch, arc.new(false))
                 let _ = port_try(previous.wake, wire_event(CreditWake))
+                if let Some(mut w) = hd.ports.posted_watermark {
+                    let fence_epoch = watermark_bump_fence(mut w)
+                    if let Some((prev_row, prev_qid, prev_serve)) = view previous.cross {
+                        let _ = map.remove(mut hd.ports.cross_queues, prev_qid)
+                        // wake-only: Posted[ReleaseWatermark] already published the bumped owner_fence_epoch
+                        let _ = conn.try_send(
+                            prev_serve,
+                            CrossQueueFenced(prev_row, prev_qid, fence_epoch),
+                        )
+                    }
+                }
             }
         }
         map.insert(
@@ -540,6 +859,7 @@ fn claim_ordered_queue[G: send, H: shareable + inert + send](
                 session: id,
                 watch: latest.handle(claim.watch),
                 wake: copy_port(claim.wake),
+                cross: None,
             ),
         )
     }

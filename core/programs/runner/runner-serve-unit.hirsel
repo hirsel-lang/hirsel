@@ -1,0 +1,1391 @@
+// W3-1: Serve Unit engine, single-reader Posted state, and Publisher cross-Unit coalescing.
+
+// ---- 8. Serve-side single-reader Posted state & relays ----
+
+// Held strictly by ONE owner (`serve_rows_loop`) inside Serve Unit.
+// Obeys Format 36 single-reader caveat: NEVER cloned; `link_writer` reads `local_released`.
+type ServeCrossState {
+    released_reader: core.Reader[ReleaseWatermark],
+    last_released_ver: u64,
+    cached_watermark: ReleaseWatermark,
+    lifecycle_reader: core.Reader[ServeLifecycle],
+    last_lifecycle_ver: u64,
+    pub_round_reader: core.Reader[PubRoundState],
+    last_pub_round_ver: u64,
+    local_watermark: Latest[ReleaseWatermark],
+    local_released: Latest[u64],
+    local_orders: Latest[PlaceOrder],
+    local_drain: Latest[Option[DrainWindow]],
+    local_status: Latest[Status],
+    local_rounds: Latest[RoundAt],
+    row_fences: Map[u64, Latest[Fence]],
+    who_to_row: Map[u64, u64],
+    row_room_grants: Map[u64, Latest[RoomGrantSet]],
+    last_front_watermark: u64,
+    bound_addr: Option[Addr],
+    has_local_front: bool,
+    drain_sent_to_front: bool,
+    idle_parked_gen: Option[u64],
+    routes_to_readers: bool,
+    store_id: store.StoreId,
+    watch_bridge: Option[Sender[std.stream_watch.Probe]],
+    watch_answers: Option[Sender[(u64, u8)]],
+    to_head: core.Client[ServeToHead],
+    to_pub: core.Client[CrossPubIn],
+    to_root: core.Client[ServeLifeEvent],
+}
+
+fn new_serve_cross_state(
+    take released_reader: core.Reader[ReleaseWatermark],
+    take lifecycle_reader: core.Reader[ServeLifecycle],
+    take pub_round_reader: core.Reader[PubRoundState],
+    take initial_status: Shared[StatusImage],
+    bound_addr: Option[Addr],
+    has_local_front: bool,
+    routes_to_readers: bool,
+    store_id: (u64, u64),
+    take watch_bridge: Option[Sender[std.stream_watch.Probe]],
+    take watch_answers: Option[Sender[(u64, u8)]],
+    take to_head: core.Client[ServeToHead],
+    take to_pub: core.Client[CrossPubIn],
+    take to_root: core.Client[ServeLifeEvent],
+) -> ServeCrossState {
+    let first_w = posted.read(released_reader)
+    let cached_watermark = ReleaseWatermark(
+        durable_version: first_w.value.durable_version,
+        generation: first_w.value.generation,
+        owner_fence_epoch: first_w.value.owner_fence_epoch,
+        halted: first_w.value.halted,
+    )
+    let last_released_ver = first_w.version
+    let _ = take first_w
+    let first_l = posted.read(lifecycle_reader)
+    let init_orders = PlaceOrder(
+        stage: first_l.value.stage,
+        closed: first_l.value.closed,
+        finish: false,
+        retire: first_l.value.retire,
+        parks: first_l.value.parks,
+    )
+    let init_drain: Option[DrainWindow] = if first_l.value.drain_deadline != 0u64 {
+        Some(DrainWindow(
+            admission: first_l.value.drain_admission,
+            deadline: first_l.value.drain_deadline,
+        ))
+    } else {
+        None
+    }
+    let last_lifecycle_ver = first_l.version
+    let _ = take first_l
+    let first_p = posted.read(pub_round_reader)
+    let init_round = if first_p.value.halted {
+        ROUND_HALTED
+    } else {
+        first_p.value.round
+    }
+    let last_pub_round_ver = first_p.version
+    let _ = take first_p
+    ServeCrossState(
+        released_reader: take released_reader,
+        last_released_ver,
+        cached_watermark,
+        lifecycle_reader: take lifecycle_reader,
+        last_lifecycle_ver,
+        pub_round_reader: take pub_round_reader,
+        last_pub_round_ver,
+        local_watermark: latest.new(arc.new(cached_watermark)),
+        local_released: latest.new(arc.new(cached_watermark.durable_version)),
+        local_orders: latest.new(arc.new(init_orders)),
+        local_drain: latest.new(arc.new(init_drain)),
+        local_status: latest.new(arc.new(status_of_image(take initial_status))),
+        local_rounds: latest.new(arc.new(std.http.ReleaseRound(at: init_round))),
+        row_fences: map.new(),
+        who_to_row: map.new(),
+        row_room_grants: map.new(),
+        last_front_watermark: 0u64,
+        bound_addr,
+        has_local_front,
+        drain_sent_to_front: false,
+        idle_parked_gen: None,
+        routes_to_readers,
+        store_id: store.StoreId(hi: store_id.0, lo: store_id.1),
+        watch_bridge: take watch_bridge,
+        watch_answers: take watch_answers,
+        to_head: take to_head,
+        to_pub: take to_pub,
+        to_root: take to_root,
+    )
+}
+
+// Polls all three single-reader Posted registers in Serve Unit (0 alloc, 0 refund when unchanged).
+fn sync_serve_posted_init(mut cross: ServeCrossState) {
+    if let Some(got) = posted.read_if_newer(cross.released_reader, cross.last_released_ver) {
+        let next = ReleaseWatermark(
+            durable_version: got.value.durable_version,
+            generation: got.value.generation,
+            owner_fence_epoch: got.value.owner_fence_epoch,
+            halted: got.value.halted,
+        )
+        cross.last_released_ver = got.version
+        let prev_v = cross.cached_watermark.durable_version
+        cross.cached_watermark = next
+        let _ = take got
+        latest.publish(cross.local_watermark, arc.new(next))
+        if next.durable_version > prev_v {
+            latest.publish(cross.local_released, arc.new(next.durable_version))
+        }
+        if next.halted {
+            latest.publish(cross.local_rounds, arc.new(std.http.ReleaseRound(at: ROUND_HALTED)))
+        }
+    }
+    if let Some(got) = posted.read_if_newer(cross.lifecycle_reader, cross.last_lifecycle_ver) {
+        let next_orders = PlaceOrder(
+            stage: got.value.stage,
+            closed: got.value.closed,
+            finish: false,
+            retire: got.value.retire,
+            parks: got.value.parks,
+        )
+        let next_drain: Option[DrainWindow] = if got.value.drain_deadline != 0u64 {
+            Some(DrainWindow(
+                admission: got.value.drain_admission,
+                deadline: got.value.drain_deadline,
+            ))
+        } else {
+            None
+        }
+        cross.last_lifecycle_ver = got.version
+        let _ = take got
+        latest.publish(cross.local_orders, arc.new(next_orders))
+        latest.publish(cross.local_drain, arc.new(next_drain))
+    }
+    if let Some(got) = posted.read_if_newer(cross.pub_round_reader, cross.last_pub_round_ver) {
+        let halted = got.value.halted
+        let at = got.value.round
+        cross.last_pub_round_ver = got.version
+        let _ = take got
+        if halted || at == ROUND_HALTED {
+            latest.publish(cross.local_rounds, arc.new(std.http.ReleaseRound(at: ROUND_HALTED)))
+        }
+    }
+}
+
+// Polls Posted registers and emits coalesced `DrainAccept` / `Watermark` / `Advanced` to Front.
+fn sync_serve_posted_front(mut cross: ServeCrossState, fence: FrontFence) waits {
+    sync_serve_posted_init(mut cross)
+    if !cross.drain_sent_to_front && cross.has_local_front {
+        if let Some(window) = drain_window(latest.read(cross.local_drain)) {
+            let _ = queue_front_output(
+                fence.responses,
+                DrainAccept(fence.generation, window.admission),
+            )
+            cross.drain_sent_to_front = true
+        }
+    }
+    if !cross.cached_watermark.halted
+        && cross.cached_watermark.durable_version > cross.last_front_watermark {
+        let v = cross.cached_watermark.durable_version
+        let gen = if cross.cached_watermark.generation != 0u64 {
+            cross.cached_watermark.generation
+        } else {
+            fence.generation
+        }
+        let _ = queue_front_output(fence.responses, Watermark(gen, v))
+        if cross.routes_to_readers {
+            let at = store.Position(store: cross.store_id, branch: 0u32, version: v)
+            if let Ok(Some(take frame)) = bound bytes 512u64 {
+                encode_front_output(Advanced(at))
+            } {
+                // wake-only: an Advanced hint becomes Observe; tail_run observes the head on its poll deadline anyway
+                let _ = channel.try_send(fence.responses, take frame)
+            }
+        }
+        cross.last_front_watermark = v
+    }
+}
+
+// Relay tasks inside Serve Unit so `serve_rows_loop` has ONE unified wait (ServeInput).
+fn run_head_to_serve_relay(take args: (Inbox[HeadToServe], Sender[ServeInput])) waits {
+    let (take from_head, take serve_to) = take args
+    while let Ok(take msg) = conn.receive(from_head) {
+        if let Error(_) = channel.send(serve_to, CrossHeadMsg(box.new(take msg))) {
+            return
+        }
+    }
+    let _ = channel.send(serve_to, CrossHeadClosed)
+}
+
+fn run_root_to_serve_relay(take args: (Inbox[ServeControl], Sender[ServeInput])) waits {
+    let (take from_root, take serve_to) = take args
+    while let Ok(take ctrl) = conn.receive(from_root) {
+        if let Error(_) = channel.send(serve_to, CrossControlMsg(box.new(take ctrl))) {
+            return
+        }
+    }
+    let _ = channel.send(serve_to, ServeRetire)
+}
+
+// Local 4 KiB bridge inside Serve Unit forwarding `std.stream_watch.Probe` across `ServeToHead`.
+type ServeWatchBridgeJob: send {
+    inbox: Receiver[std.stream_watch.Probe],
+    to_head: core.Client[ServeToHead],
+    answers: Receiver[(u64, u8)],
+}
+
+fn run_serve_watch_bridge(take job: ServeWatchBridgeJob) waits {
+    let ServeWatchBridgeJob(
+        inbox: take inbox,
+        to_head: take to_head,
+        answers: take answers,
+    ) = take job
+    let mut pending: Map[u64, Sender[bool]] = map.new()
+    let mut next_id = 1u64
+    loop {
+        while let Ok((pid, verdict)) = channel.try_receive(answers) {
+            if let Some(take reply) = map.remove(mut pending, pid) {
+                match verdict {
+                    0u8 => {
+                        // try_send-drop-ok: probe requester owns cap-1 reply slot
+                        let _ = channel.try_send(reply, true)
+                    },
+                    1u8 => {
+                        // try_send-drop-ok: probe requester owns cap-1 reply slot
+                        let _ = channel.try_send(reply, false)
+                    },
+                    _ => (),
+                }
+            }
+        }
+        match channel.receive(inbox) {
+            Ok(std.stream_watch.Probe(key: take key, reply: take reply)) => {
+                let pid = next_id
+                next_id += 1u64
+                map.insert(mut pending, pid, take reply)
+                if let Error(_) = conn.try_send(to_head, CrossWatchProbeAsk(pid, clone(key))) {
+                    let _ = map.remove(mut pending, pid)
+                }
+            },
+            Error(_) => return,
+        }
+    }
+}
+
+// ---- 9. Publisher cross-Unit batch coalescing & codecs ----
+
+type CrossPubBatch: send {
+    to_serve: Option[core.Client[HeadToServe]],
+    version: Option[u64],
+    round: Option[u64],
+    owner_fence_epoch: u64,
+    fenced_sessions: List[(u64, u64)],
+    room_grants: List[CrossRoomGrantUpdatePayload],
+    ordered: List[CrossQueueReplyPayload],
+    deliveries: List[CrossOwnerDeliveryPayload],
+    delivery_index: Map[u64, u64],
+}
+
+fn new_cross_pub_batch(to_serve: Option[core.Client[HeadToServe]]) -> CrossPubBatch {
+    let client = match view to_serve {
+        Some(c) => Some(conn.client(c)),
+        None => None,
+    }
+    CrossPubBatch(
+        to_serve: take client,
+        version: None,
+        round: None,
+        owner_fence_epoch: 0u64,
+        fenced_sessions: list.new(),
+        room_grants: list.new(),
+        ordered: list.new(),
+        deliveries: list.new(),
+        delivery_index: map.new(),
+    )
+}
+
+fn collect_cross_fences(joined: List[Joiner], fenced: Fenced, at: u64, mut batch: CrossPubBatch) {
+    if option.is_none(batch.to_serve) {
+        return
+    }
+    for i in 0 .. list.len(joined) {
+        if map.contains(fenced.sessions, joined[i].who) {
+            if let Some(row_id) = cross_port_row(joined[i].to) {
+                list.push(mut batch.fenced_sessions, (row_id, at))
+            }
+        }
+    }
+}
+
+fn collect_cross_room_grants(joined: List[Joiner], mut batch: CrossPubBatch) {
+    if option.is_none(batch.to_serve) {
+        return
+    }
+    for i in 0 .. list.len(joined) {
+        let Some(row_id) = cross_port_row(joined[i].to) else {
+            continue
+        }
+        let Some(grants) = view joined[i].grants else {
+            continue
+        }
+        if !grants.wake {
+            continue
+        }
+        let mut slots: List[
+            Option[CrossRoomGrantEntry],
+        ] = list.with_capacity(list.len(grants.current.latest))
+        for g in grants.current.latest {
+            match g {
+                Some(
+                    RoomGrant(sub, instance, grant, member_epoch, publish_epoch),
+                ) => list.push(
+                    mut slots,
+                    Some(CrossRoomGrantEntry(sub, instance, grant, member_epoch, publish_epoch)),
+                ),
+                None => list.push(mut slots, None),
+            }
+        }
+        list.push(
+            mut batch.room_grants,
+            CrossRoomGrantUpdatePayload(row_id, round: grants.current.round, slots: take slots),
+        )
+    }
+}
+
+fn push_cross_delivery(mut batch: CrossPubBatch, row_id: u64, take update: Update) {
+    if option.is_none(batch.to_serve) {
+        return
+    }
+    let Update(
+        version,
+        content: take content,
+        outcomes: take outcomes,
+        exact,
+        reader_age,
+        ..,
+    ) = take update
+    let mut encoded_outcomes: List[CrossDeliveryRowPayload] = list.with_capacity(list.len(outcomes))
+    for take row in outcomes {
+        list.push(mut encoded_outcomes, encode_cross_delivery_row(take row))
+    }
+    let encoded_content = match take content {
+        Some(take o) => Some(encode_cross_owe(take o)),
+        None => None,
+    }
+    if let Some(idx) = map.get(batch.delivery_index, row_id) {
+        if let Some(take c) = take encoded_content {
+            batch.deliveries[idx].content = Some(take c)
+            batch.deliveries[idx].exact = batch.deliveries[idx].exact || exact
+        }
+        for take oc in encoded_outcomes {
+            list.push(mut batch.deliveries[idx].outcomes, take oc)
+        }
+        if version > batch.deliveries[idx].version {
+            batch.deliveries[idx].version = version
+        }
+        if option.is_some(reader_age) {
+            batch.deliveries[idx].reader_age = reader_age
+        }
+        return
+    }
+    let idx = list.len(batch.deliveries)
+    map.insert(mut batch.delivery_index, row_id, idx)
+    list.push(
+        mut batch.deliveries,
+        CrossOwnerDeliveryPayload(
+            row_id,
+            version,
+            content: take encoded_content,
+            outcomes: take encoded_outcomes,
+            exact,
+            reader_age,
+        ),
+    )
+}
+
+fn push_cross_ordered(
+    mut batch: CrossPubBatch,
+    meta: CrossQueueDeliveryMeta,
+    take row: QueueStaged,
+    version: u64,
+) {
+    if option.is_none(batch.to_serve) {
+        return
+    }
+    let QueueStaged(position: take pos, payload: take payload, ..) = take row
+    let (kind, settled_cursor): (u8, u64) = match take pos {
+        Numbered(_) => (CROSS_QPOS_NUMBERED, 0u64),
+        CrossNumbered(_, _) => (CROSS_QPOS_NUMBERED, 0u64),
+        Unnumbered(_, _) => (CROSS_QPOS_UNNUMBERED, 0u64),
+        QueueStatus(_, _) => (CROSS_QPOS_STATUS, 0u64),
+        AlreadySettled(_, _, sc) => (CROSS_QPOS_SETTLED, sc),
+        InvalidQueueSend => (CROSS_QPOS_INVALID, 0u64),
+    }
+    let pre_status = match meta.pre_status {
+        Some(code) => code,
+        None => 255u8,
+    }
+    list.push(
+        mut batch.ordered,
+        CrossQueueReplyPayload(
+            row_id: meta.row_id,
+            send_id: meta.send_id,
+            queue_id: meta.queue_id,
+            kind,
+            position: meta.position,
+            settled_cursor,
+            version,
+            payload: take payload,
+            pre_status,
+            pre_fence_epoch: meta.pre_fence_epoch,
+        ),
+    )
+}
+
+fn flush_cross_pub_batch(mut batch: CrossPubBatch) waits {
+    let Some(to_serve) = view batch.to_serve else {
+        return
+    }
+    let has_body = list.len(batch.room_grants) != 0u64
+        || list.len(batch.ordered) != 0u64
+        || list.len(batch.deliveries) != 0u64
+    let has_meta = option.is_some(batch.version)
+        || option.is_some(batch.round)
+        || list.len(batch.fenced_sessions) != 0u64
+    if !has_body && !has_meta {
+        return
+    }
+    let payload: Bytes = if has_body {
+        encode_cross_released_payload(CrossReleasedPayload(
+            room_grants: replace(mut batch.room_grants, list.new()),
+            ordered: replace(mut batch.ordered, list.new()),
+            deliveries: replace(mut batch.deliveries, list.new()),
+            wake_rows: list.new(),
+        ))
+    } else {
+        list.new()
+    }
+    let fenced = replace(mut batch.fenced_sessions, list.new())
+    let _ = conn.send(
+        to_serve,
+        ReleasedBatch(
+            batch.version,
+            batch.round,
+            batch.owner_fence_epoch,
+            take fenced,
+            take payload,
+        ),
+    )
+    batch.version = None
+    batch.round = None
+    map.clear(mut batch.delivery_index)
+}
+
+fn encode_pub_in_to_cross(take input: PubIn) -> Option[CrossPubIn] {
+    match take input {
+        Joined(Join(to: take to, first: take first, ..)) => {
+            let row_id = wire_port_row_id(to)
+            let first_raw = match take first {
+                Some(take f) => {
+                    let members = match view f.input.grants {
+                        Some(g) => Some(g.members),
+                        None => None,
+                    }
+                    Some(encode_cross_join_first(take f, members))
+                },
+                None => None,
+            }
+            Some(CrossPubJoin(row_id, take first_raw))
+        },
+        WireSubscribed(who, sub, generation, take sub_in) => {
+            let members = match view sub_in.grants {
+                Some(g) => Some(g.members),
+                None => None,
+            }
+            Some(CrossPubSubscribed(
+                who,
+                sub,
+                generation,
+                encode_cross_sub_input(take sub_in, members),
+            ))
+        },
+        Subscribed(who, sub, take caller, take key, take arg) => {
+            let sub_in = SubscriptionInput(
+                required: None,
+                grants: None,
+                room: None,
+                key: arc.new(take key),
+                arg: take arg,
+                caller: arc.new(take caller),
+            )
+            Some(CrossPubSubscribed(who, sub, 0u64, encode_cross_sub_input(take sub_in, None)))
+        },
+        Unsubscribed(who, sub) => Some(CrossPubUnsubscribed(who, sub)),
+        Left(who) => Some(CrossPubLeft(who)),
+        Drained => Some(CrossPubDrained),
+        ReaderSync(who, target_v) => Some(CrossPubReaderSync(who, target_v)),
+        CrossTaken(who, completes) => Some(CrossPubTaken(who, completes)),
+        CrossProgress(who, drained) => Some(CrossPubProgress(who, drained)),
+        _ => None,
+    }
+}
+
+fn decode_cross_owner_delivery(take d: CrossOwnerDeliveryPayload) -> Update {
+    let CrossOwnerDeliveryPayload(
+        version,
+        content: take content,
+        outcomes: take outcomes,
+        exact,
+        reader_age,
+        ..,
+    ) = take d
+    let decoded_content = match take content {
+        Some(take c) => Some(decode_cross_owe(take c)),
+        None => None,
+    }
+    let mut decoded_outcomes: List[DeliveryRow] = list.with_capacity(list.len(outcomes))
+    for take row in outcomes {
+        list.push(mut decoded_outcomes, decode_cross_delivery_row(take row))
+    }
+    Update(
+        version,
+        content: take decoded_content,
+        outcomes: take decoded_outcomes,
+        exact,
+        reader_age,
+        slot: None,
+    )
+}
+
+fn decode_cross_bind_answer(
+    raw: Bytes,
+    watch_bridge: Option[Sender[std.stream_watch.Probe]],
+) -> (Result[LiveBinding, BindRefusal], Option[StreamTime]) {
+    let codec: std.codec.Codec[CrossBindAnswerPayload] = std.codec.of()
+    let Ok(take ans) = std.codec.decode(codec, raw) else {
+        return (Error(Unavailable), None)
+    }
+    match take ans {
+        CrossBindOk(take caller, expires_at_ms, take watch_key, sample) => {
+            let guard = match (take watch_key, view watch_bridge) {
+                (
+                    Some(take key),
+                    Some(bridge),
+                ) => Some(std.stream_watch.release_guard(channel.sender(bridge), take key)),
+                _ => None,
+            }
+            let st = match sample {
+                Some(
+                    p,
+                ) => Some(StreamTime(
+                    queue_limits: (p.queue_max, p.queue_bytes),
+                    now_ms: p.now_ms,
+                    retention_ms: p.retention_ms,
+                    stream_max: p.stream_max,
+                    caller_max: p.caller_max,
+                    position: p.position,
+                )),
+                None => None,
+            }
+            (
+                Ok(LiveBinding(
+                    binding: BoundCaller(caller: take caller, expires_at_ms),
+                    guard: take guard,
+                )),
+                st,
+            )
+        },
+        CrossBindErr(take refusal) => (Error(take refusal), None),
+    }
+}
+
+// ---- 10. Root-side relay handles & Serve Unit / in-Root runners ----
+
+type ServeHandle = UnitServe(Task[ServeUnitExit]) | LocalServe(Task[()])
+
+fn join_serve_handle(take handle: ServeHandle) waits {
+    match take handle {
+        UnitServe(take h) => {
+            let _ = task.join(take h)
+        },
+        LocalServe(take h) => {
+            let _ = task.join(take h)
+        },
+    }
+}
+
+fn cancel_join_serve_handle(take handle: ServeHandle) waits {
+    match take handle {
+        UnitServe(take h) => {
+            let _ = task.cancel_join(take h)
+        },
+        LocalServe(take h) => {
+            let _ = task.cancel_join(take h)
+        },
+    }
+}
+
+type RootServeRelays {
+    head_ingress: Task[()],
+    pub_relay: Task[()],
+    life_relay: Task[()],
+    to_serve: core.Client[HeadToServe],
+    serve_ctrl: core.Client[ServeControl],
+    measure_ask: Sender[Sender[ServeChargeSample]],
+    workers_ask: Sender[Sender[()]],
+}
+
+fn stop_root_serve_relays(take relays: RootServeRelays) waits {
+    let RootServeRelays(
+        head_ingress: take head_ingress,
+        pub_relay: take pub_relay,
+        life_relay: take life_relay,
+        ..,
+    ) = take relays
+    let _ = task.cancel_join(take head_ingress)
+    let _ = task.cancel_join(take pub_relay)
+    let _ = task.cancel_join(take life_relay)
+}
+
+fn serve_unit_exit_to_result(take exit: ServeUnitExit) -> Result[u64, StartError] {
+    match take exit {
+        ServeUnitOk(count) => Ok(count),
+        ServeUnitListenError(problem) => Error(Listen(problem)),
+        ServeUnitCapacity(
+            requested,
+            available,
+        ) => Error(hosting_shortage(Capacity(requested, available))),
+        ServeUnitMissing(take label) => Error(Missing(take label)),
+    }
+}
+
+fn forward_serve_first_write(take args: (Receiver[u64], core.Client[ServeLifeEvent])) waits {
+    let (take from, take to_root) = take args
+    if let Ok(at) = channel.receive(from) {
+        // try_send-drop-ok: one-shot first-write telemetry event
+        let _ = conn.try_send(to_root, LifeFirstWrite(at))
+    }
+}
+
+// Unified Serve engine: runs identically inside the spawned Serve Unit (`run_serve_unit`)
+// and inside Root when non-`cross` hooks (`app_http`, `members`, `probe`) are supplied
+// (`run_serve_in_root`). Always speaks the exact same cross-Unit `conn` + `Posted` protocol.
+fn run_serve_core[G: send, H: shareable + inert + send, A: send](
+    take start: ServeUnitStart[G, H],
+    take registration: Registry[G, H],
+    take app_http: Option[ServeHttp[G, H, A]],
+    take members: Option[LocalMembers[G, H]],
+    take probe: Option[Sender[PlaceChargeProbe]],
+    take head_for_http: Option[Sender[HeadInput]],
+    take pub_for_http: Option[PublisherPost],
+    take grants_for_http: Option[CallGrant[G]],
+    take pool_announce: Option[Sender[SessionPool[WireSession[G]]]],
+) -> ServeUnitExit waits {
+    let ServeUnitStart(
+        n_place,
+        attach: take attach,
+        wire_config: take cross_wire_config,
+        window,
+        tasks,
+        clock,
+        random,
+        telemetry,
+        limit,
+        app_sockets,
+        sockets_max,
+        shared_routes,
+        proxies: take proxies,
+        target: take target,
+        digest: take digest_bytes,
+        handle,
+        rooms: take cross_rooms,
+        admission,
+        bind_owner_bytes,
+        has_wire_bind,
+        has_call_grants,
+        has_watch_probes,
+        replace_front,
+        routes_to_readers,
+        store_id,
+        idle,
+        has_first_write,
+        report,
+        links,
+        initial_status: take initial_status,
+        released_reader: take released_reader,
+        lifecycle_reader: take lifecycle_reader,
+        pub_round_reader: take pub_round_reader,
+        to_head: take to_head,
+        to_pub: take to_pub,
+        to_root: take to_root,
+        ready: take ready_reply,
+        ..,
+    ) = take start
+    let config: WireConfig = from_cross_wire_config(take cross_wire_config)
+    let rooms: RoomPlan = from_cross_room_plan(take cross_rooms)
+    let h2s_bytes = head_to_serve_bytes(config.socket.max_frame, config.n_pool)
+    let h2s_made: Result[
+        (core.Client[HeadToServe], Inbox[HeadToServe]),
+        Capacity,
+    ] = conn.new(65u64, bytes h2s_bytes)
+    let Ok((take h2s_client, take h2s_inbox)) = take h2s_made else {
+        // try_send-drop-ok: fresh cap-1 ready reply slot; this is its only send
+        let _ = conn.try_send(ready_reply, ServeStartCapacity(h2s_bytes, 0u64))
+        return ServeUnitCapacity(h2s_bytes, 0u64)
+    }
+    let ctrl_made: Result[
+        (core.Client[ServeControl], Inbox[ServeControl]),
+        Capacity,
+    ] = conn.new(SERVE_CONTROL_CAP, bytes SERVE_CONTROL_BYTES)
+    let Ok((take ctrl_client, take ctrl_inbox)) = take ctrl_made else {
+        // try_send-drop-ok: fresh cap-1 ready reply slot; this is its only send
+        let _ = conn.try_send(ready_reply, ServeStartCapacity(SERVE_CONTROL_BYTES, 0u64))
+        return ServeUnitCapacity(SERVE_CONTROL_BYTES, 0u64)
+    }
+    let probed = option.is_some(probe)
+    let mut front_owner: Option[LocalHttpFront] = None
+    let mut attached_sessions: Option[FrontTasks] = None
+    let mut app_front_opt: Option[http_front.Front] = None
+    let mut front_ctrl_opt: Option[FrontControl] = None
+    let mut bound_addr: Option[Addr] = None
+    let listener: PlaceFront = match take attach {
+        ServeConnected(take attached_socket, front_generation) => {
+            let funding = match place_front_funding(limit, app_sockets, config.socket.max_frame) {
+                Ok(f) => f,
+                Error(cap) => {
+                    // try_send-drop-ok: fresh cap-1 ready reply slot; this is its only send
+                    let _ = conn.try_send(
+                        ready_reply,
+                        ServeStartCapacity(cap.requested, cap.available),
+                    )
+                    return ServeUnitCapacity(cap.requested, cap.available)
+                },
+            }
+            match start_place_front(
+                Connected(take attached_socket),
+                tasks,
+                front_generation,
+                sockets_max,
+                funding,
+                shared_routes,
+            ) {
+                Ok((take intake, take owners, take app_front)) => {
+                    attached_sessions = Some(take owners)
+                    app_front_opt = take app_front
+                    take intake
+                },
+                Error(take problem) => {
+                    return report_serve_start_error(take ready_reply, take problem)
+                },
+            }
+        },
+        ServeBindNetwork(network, at) => {
+            let Ok(
+                (take addr_to, take addressed),
+            ): Result[
+                (core.Client[Result[Addr, NetError]], Inbox[Result[Addr, NetError]]),
+                Capacity,
+            ] = conn.new(1u64, bytes 0u64) else {
+                // try_send-drop-ok: fresh cap-1 ready reply slot; this is its only send
+                let _ = conn.try_send(ready_reply, ServeStartMissing("Front start answer"))
+                return ServeUnitMissing("Front start answer")
+            }
+            let started = if probed {
+                match start_probed_shared_front(
+                    BindAddress(network, at, take addr_to),
+                    limit,
+                    config,
+                    tasks,
+                    clock,
+                    shared_routes,
+                ) {
+                    Ok(
+                        (take i, take o, take a, take c),
+                    ) => Ok((take i, take o, take a, Some(take c))),
+                    Error(take e) => Error(take e),
+                }
+            } else {
+                match start_shared_front(
+                    BindAddress(network, at, take addr_to),
+                    limit,
+                    config,
+                    tasks,
+                    clock,
+                    shared_routes,
+                ) {
+                    Ok((take i, take o, take a)) => Ok((take i, take o, take a, None)),
+                    Error(take e) => Error(take e),
+                }
+            }
+            match take started {
+                Ok((take intake, take owner, take app_front, take ctrl)) => {
+                    match conn.receive(addressed) {
+                        Ok(Ok(addr)) => {
+                            bound_addr = Some(addr)
+                            front_owner = Some(take owner)
+                            app_front_opt = take app_front
+                            front_ctrl_opt = take ctrl
+                            take intake
+                        },
+                        take refused => {
+                            let _ = take owner
+                            match take refused {
+                                Ok(Error(err)) => {
+                                    // try_send-drop-ok: fresh cap-1 ready reply slot; this is its only send
+                                    let _ = conn.try_send(ready_reply, ServeStartListenError(err))
+                                    return ServeUnitListenError(err)
+                                },
+                                _ => {
+                                    // try_send-drop-ok: fresh cap-1 ready reply slot; this is its only send
+                                    let _ = conn.try_send(
+                                        ready_reply,
+                                        ServeStartMissing("Front Unit"),
+                                    )
+                                    return ServeUnitMissing("Front Unit")
+                                },
+                            }
+                        },
+                    }
+                },
+                Error(take problem) => {
+                    if let Ok(Error(bind_err)) = conn.try_receive(addressed) {
+                        // try_send-drop-ok: fresh cap-1 ready reply slot; this is its only send
+                        let _ = conn.try_send(ready_reply, ServeStartListenError(bind_err))
+                        return ServeUnitListenError(bind_err)
+                    }
+                    return report_serve_start_error(take ready_reply, take problem)
+                },
+            }
+        },
+        ServeLocalFront(take source) => {
+            let started = if probed {
+                match start_probed_shared_front(
+                    take source,
+                    limit,
+                    config,
+                    tasks,
+                    clock,
+                    shared_routes,
+                ) {
+                    Ok(
+                        (take i, take o, take a, take c),
+                    ) => Ok((take i, take o, take a, Some(take c))),
+                    Error(take e) => Error(take e),
+                }
+            } else {
+                match start_shared_front(take source, limit, config, tasks, clock, shared_routes) {
+                    Ok((take i, take o, take a)) => Ok((take i, take o, take a, None)),
+                    Error(take e) => Error(take e),
+                }
+            }
+            match take started {
+                Ok((take intake, take owner, take app_front, take ctrl)) => {
+                    front_owner = Some(take owner)
+                    app_front_opt = take app_front
+                    front_ctrl_opt = take ctrl
+                    take intake
+                },
+                Error(take problem) => {
+                    return report_serve_start_error(take ready_reply, take problem)
+                },
+            }
+        },
+    }
+    let serve_slots = session_inbox_capacity(limit, admission.wire)
+    let (
+        serve_to,
+        inbox_serve,
+    ): (Sender[ServeInput], Receiver[ServeInput]) = channel.new(serve_slots)
+    let (
+        take watch_bridge_tx,
+        take watch_ans_tx,
+        take watch_task,
+    ): (
+        Option[Sender[std.stream_watch.Probe]],
+        Option[Sender[(u64, u8)]],
+        Option[Task[()]],
+    ) = if has_watch_probes {
+        let (
+            w_tx,
+            w_rx,
+        ): (Sender[std.stream_watch.Probe], Receiver[std.stream_watch.Probe]) = channel.new(16u64)
+        let (a_tx, a_rx): (Sender[(u64, u8)], Receiver[(u64, u8)]) = channel.new(16u64)
+        let wjob = ServeWatchBridgeJob(
+            inbox: take w_rx,
+            to_head: conn.client(to_head),
+            answers: take a_rx,
+        )
+        let t = task.spawn(tasks, bytes SERVE_WATCH_BRIDGE_BYTES, take wjob, run_serve_watch_bridge)
+        (Some(take w_tx), Some(take a_tx), Some(take t))
+    } else {
+        (None, None, None)
+    }
+    let cross_state = new_serve_cross_state(
+        take released_reader,
+        take lifecycle_reader,
+        take pub_round_reader,
+        take initial_status,
+        bound_addr,
+        option.is_some(front_owner),
+        routes_to_readers,
+        store_id,
+        match view watch_bridge_tx {
+            Some(tx) => Some(channel.sender(tx)),
+            None => None,
+        },
+        take watch_ans_tx,
+        conn.client(to_head),
+        conn.client(to_pub),
+        conn.client(to_root),
+    )
+    let cross_pub: PublisherPost = CrossPubPost(
+        conn.client(to_pub),
+        latest.handle(cross_state.local_rounds),
+    )
+    let h2s_relay = task.spawn(
+        tasks,
+        bytes SERVE_IN_UNIT_RELAY_BYTES,
+        (take h2s_inbox, channel.sender(serve_to)),
+        run_head_to_serve_relay,
+    )
+    let ctrl_relay = task.spawn(
+        tasks,
+        bytes SERVE_IN_UNIT_RELAY_BYTES,
+        (take ctrl_inbox, channel.sender(serve_to)),
+        run_root_to_serve_relay,
+    )
+    let (
+        take first_write_tx,
+        take fw_task,
+    ): (Option[Sender[u64]], Option[Task[()]]) = if has_first_write {
+        let (fw_tx, fw_rx): (Sender[u64], Receiver[u64]) = channel.new(1u64)
+        let t = task.spawn(
+            tasks,
+            bytes 4096u64,
+            (take fw_rx, conn.client(to_root)),
+            forward_serve_first_write,
+        )
+        (Some(take fw_tx), Some(take t))
+    } else {
+        (None, None)
+    }
+    if let Some(take announce_probe) = take probe {
+        // try_send-drop-ok: requester-owned probe slot
+        let _ = channel.try_send(
+            announce_probe,
+            PlaceChargeProbe(
+                serve: channel.sender(serve_to),
+                publisher: match view pub_for_http {
+                    Some(p) => share_post(p),
+                    None => share_post(cross_pub),
+                },
+                front: replace(mut front_ctrl_opt, None),
+            ),
+        )
+    }
+    // Handshake: send `ServeStarted` back to Root before waiting on `LifePrepared`.
+    if let Error(
+        _,
+    ) = conn.send(ready_reply, ServeStarted(take h2s_client, take ctrl_client, None, bound_addr)) {
+        let _ = task.cancel_join(take h2s_relay)
+        let _ = task.cancel_join(take ctrl_relay)
+        if let Some(take t) = take watch_task {
+            let _ = task.cancel_join(take t)
+        }
+        if let Some(take t) = take fw_task {
+            let _ = task.cancel_join(take t)
+        }
+        if let Some(take old) = take attached_sessions {
+            finish_front_sessions(take old)
+        }
+        return ServeUnitMissing("Serve start handshake")
+    }
+    let (take sessions, take http_admission, take limiter) = match admission.plan {
+        Some(plan) if admission.wire => {
+            let (take limits, take owner) = start_admission_owner(tasks, clock, plan, telemetry)
+            let tracked = new_cross_session_owners(conn.client(to_head), limits, tasks, telemetry)
+            let http = if admission.http {
+                Some(SharedAdmission(take limits, plan.live))
+            } else {
+                None
+            }
+            (Some(take tracked), take http, Some(take owner))
+        },
+        Some(plan) => (None, Some(OwnAdmission(plan)), None),
+        None => (None, None, None),
+    }
+    let origin = wire_service_generation(
+        config,
+        clock,
+        tasks,
+        take target,
+        arc.new(take digest_bytes),
+    )
+    let mut app_tasks: Option[
+        PlaceHttpTasks[G, H, A],
+    ] = match (take app_http, take head_for_http, view pub_for_http) {
+        (Some(take routes), Some(take h_to), Some(p_to)) => {
+            let mut prepared = take routes
+            prepared.front = take app_front_opt
+            match start_place_http(
+                take prepared,
+                registration,
+                origin.launch.release,
+                handle,
+                take http_admission,
+                telemetry,
+                h_to,
+                serve_to,
+                share_post(p_to),
+                clock,
+                tasks,
+                random,
+                take grants_for_http,
+            ) {
+                Ok(take running) => Some(take running),
+                Error(take problem) => {
+                    let _ = task.cancel_join(take h2s_relay)
+                    let _ = task.cancel_join(take ctrl_relay)
+                    if let Some(take t) = take watch_task {
+                        let _ = task.cancel_join(take t)
+                    }
+                    if let Some(take t) = take fw_task {
+                        let _ = task.cancel_join(take t)
+                    }
+                    if let Some(take driver) = take limiter {
+                        let _ = task.cancel_join(take driver)
+                    }
+                    if let Some(take old) = take attached_sessions {
+                        finish_front_sessions(take old)
+                    }
+                    let exit = start_error_to_serve_exit(take problem)
+                    // try_send-drop-ok: Serve exit closes to_root if full
+                    let _ = conn.try_send(to_root, LifeServeEnded(clone_serve_unit_exit(exit)))
+                    return take exit
+                },
+            }
+        },
+        _ => None,
+    }
+    let relay_pub = match view members {
+        Some(_) => match view pub_for_http {
+            Some(p) => share_post(p),
+            None => share_post(cross_pub),
+        },
+        None => share_post(cross_pub),
+    }
+    let relay = match start_room_relay(rooms, config, limit, relay_pub, tasks, random, telemetry) {
+        Ok(take r) => take r,
+        Error(take problem) => {
+            let _ = task.cancel_join(take h2s_relay)
+            let _ = task.cancel_join(take ctrl_relay)
+            if let Some(take t) = take watch_task {
+                let _ = task.cancel_join(take t)
+            }
+            if let Some(take t) = take fw_task {
+                let _ = task.cancel_join(take t)
+            }
+            if let Some(take running_app) = take app_tasks {
+                let _ = finish_place_http(take running_app, clock)
+            }
+            if let Some(take driver) = take limiter {
+                let _ = task.cancel_join(take driver)
+            }
+            if let Some(take old) = take attached_sessions {
+                finish_front_sessions(take old)
+            }
+            let exit = start_error_to_serve_exit(take problem)
+            // try_send-drop-ok: Serve exit closes to_root if full
+            let _ = conn.try_send(to_root, LifeServeEnded(clone_serve_unit_exit(exit)))
+            return take exit
+        },
+    }
+    if let Some((ports, _)) = relay {
+        if let Some(take local_m) = take members {
+            let pub_m = match view pub_for_http {
+                Some(p) => share_post(p),
+                None => share_post(cross_pub),
+            }
+            grant_local_members(Some(take local_m), registration, ports, pub_m, config)
+        }
+    }
+    let events_enabled = has_event_entries(registration)
+    let make_cross_port: scoped[view] fn() -> CrossHeadPort = fn() -> CrossHeadPort {
+        CrossHeadPort(
+            row_id: 0u64,
+            to_head: conn.client(to_head),
+            to_pub: conn.client(to_pub),
+            has_wire_bind,
+            has_call_grants,
+            watch_bridge: match view watch_bridge_tx {
+                Some(tx) => Some(channel.sender(tx)),
+                None => None,
+            },
+        )
+    }
+    let make: scoped[view] fn(
+        bool,
+    ) -> Service[WireSession[G]] = fn(ingress: bool) -> Service[WireSession[G]] {
+        let no_bind: Option[BindGrant[G]] = None
+        let no_grants: Option[CallGrant[G]] = None
+        let mut service = wire_service_in_generation(
+            random,
+            take no_bind,
+            take no_grants,
+            CrossHead(make_cross_port()),
+            config.budget,
+            arc.share(origin),
+        )
+        service.context.seat.ingress = ingress
+        if events_enabled {
+            enable_event_wire(mut service)
+        }
+        if let Some((ports, _)) = relay {
+            service.context.room_link = Some(copy_room_link(ports))
+        }
+        take service
+    }
+    let resume: scoped[view] fn(
+        mut WireRow[WireSession[G]],
+        take Option[ParkedWireService[G]],
+    ) = fn(mut row: WireRow[WireSession[G]], take parked_service: Option[ParkedWireService[G]]) {
+        let Some(
+            ParkedWireService(seat: take wire_seat, calls: take calls),
+        ) = take parked_service else {
+            return
+        }
+        let configured_room_link = match relay {
+            Some((ports, _)) => Some(copy_room_link(ports)),
+            None => None,
+        }
+        let mut port = make_cross_port()
+        port.row_id = row.transport.id
+        let context: WireSession[
+            G,
+        ] = WireSession(
+            room_link: take configured_room_link,
+            wire: None,
+            grants: None,
+            head: CrossHead(take port),
+            origin: arc.share(origin),
+            budget: config.budget,
+            me: Some(copy_port(row.turn.turn_route.to)),
+            publisher: Some(share_post(row.turn.turn_route.pub_to)),
+            seat: take wire_seat,
+            calls: resume_wire_calls(take calls),
+        )
+        row.service = Some(box.new(wire_service_callbacks(take context, events_enabled, None)))
+    }
+    let (
+        dummy_events_to,
+        _dummy_events_rx,
+    ): (Sender[LifeEvent], Receiver[LifeEvent]) = channel.new(1u64)
+    let (
+        dummy_head_to,
+        _dummy_head_rx,
+    ): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(1u64)
+    let (
+        _dummy_fronts_to,
+        dummy_fronts_rx,
+    ): (Sender[Box[PlaceFront]], Receiver[Box[PlaceFront]]) = channel.new(1u64)
+    let transport = ServeTransport(
+        listener: take listener,
+        config: clone(config),
+        window,
+        tasks,
+        clock,
+        limit,
+        room_owner_bytes: rooms.owner_bytes,
+        bind_owner_bytes,
+        proxies: take proxies,
+        publisher: share_post(cross_pub),
+        inbox: take inbox_serve,
+        to: channel.sender(serve_to),
+        only: None,
+    )
+    let wake_phase = match telemetry {
+        Some(sink) => Some(ServeWakePhase(sink, note: note_wake_phase)),
+        None => None,
+    }
+    let front_holds: scoped fn(
+        take FrontStep,
+    ) -> bool waits = fn(take asked: FrontStep) -> bool waits {
+        step_place_http(mut app_tasks, take asked)
+    }
+    let serve_drain = ServeDrain(
+        events: take dummy_events_to,
+        head: take dummy_head_to,
+        replace_front,
+        orders: latest.handle(cross_state.local_orders),
+        fronts: take dummy_fronts_rx,
+        window: latest.handle(cross_state.local_drain),
+        status: latest.handle(cross_state.local_status),
+        idle: if option.is_none(app_tasks) {
+            idle
+        } else {
+            None
+        },
+        first_write: take first_write_tx,
+        report,
+        wake_phase,
+        measure_charge: probed,
+        links,
+        released: latest.handle(cross_state.local_released),
+    )
+    let served = serve_rows_cross(
+        take transport,
+        Some(take serve_drain),
+        make,
+        wire_allocator(take registration, n_place),
+        take sessions,
+        take pool_announce,
+        arc.share(origin.launch.release),
+        wire_park_service,
+        resume,
+        front_holds,
+        false,
+        Some(take cross_state),
+    )
+    let _ = task.cancel_join(take h2s_relay)
+    let _ = task.cancel_join(take ctrl_relay)
+    if let Some(take t) = take watch_task {
+        let _ = task.cancel_join(take t)
+    }
+    if let Some(take t) = take fw_task {
+        let _ = task.cancel_join(take t)
+    }
+    if let Some((_, take relay_task)) = take relay {
+        let _ = task.cancel_join(take relay_task)
+    }
+    let mut exit_result: Option[ServeUnitExit] = None
+    if let Some(take running_app) = take app_tasks {
+        if let Error(take problem) = finish_place_http(take running_app, clock) {
+            exit_result = Some(start_error_to_serve_exit(take problem))
+        }
+    }
+    if let Some(take driver) = take limiter {
+        let _ = task.join(take driver)
+    }
+    if let Some(take old) = take attached_sessions {
+        finish_front_sessions(take old)
+    }
+    // Dropping `front_owner` cancels & joins the Front Unit (2-level Root -> Serve -> Front cascade).
+    let _ = take front_owner
+    let final_exit = match take exit_result {
+        Some(take e) => take e,
+        None => match take served {
+            Ok(count) => ServeUnitOk(count),
+            Error(Allocation(cap)) => ServeUnitCapacity(cap.requested, cap.available),
+            Error(Network(problem)) => ServeUnitListenError(problem),
+            _ => ServeUnitMissing("socket"),
+        },
+    }
+    // try_send-drop-ok: Serve Unit exit also closes to_root, causing RootLifeRelay to emit ServeEnded
+    let _ = conn.try_send(to_root, LifeServeEnded(clone_serve_unit_exit(final_exit)))
+    take final_exit
+}
+
+fn clone_serve_unit_exit(e: ServeUnitExit) -> ServeUnitExit {
+    match e {
+        ServeUnitOk(c) => ServeUnitOk(c),
+        ServeUnitListenError(err) => ServeUnitListenError(err),
+        ServeUnitCapacity(req, avail) => ServeUnitCapacity(req, avail),
+        ServeUnitMissing(label) => ServeUnitMissing(string.from(label)),
+    }
+}
+
+fn start_error_to_serve_exit(take problem: StartError) -> ServeUnitExit {
+    match take problem {
+        Listen(err) => ServeUnitListenError(err),
+        Full(short) => {
+            let cap = start_room(short)
+            ServeUnitCapacity(cap.requested, cap.available)
+        },
+        Missing(take label) => ServeUnitMissing(take label),
+        _ => ServeUnitMissing("serve start"),
+    }
+}
+
+fn report_serve_start_error(
+    take ready: core.Client[ServeReady],
+    take problem: StartError,
+) -> ServeUnitExit {
+    match take problem {
+        Listen(err) => {
+            // try_send-drop-ok: fresh cap-1 ready reply slot; this is its only send
+            let _ = conn.try_send(ready, ServeStartListenError(err))
+            ServeUnitListenError(err)
+        },
+        Full(short) => {
+            let cap = start_room(short)
+            // try_send-drop-ok: fresh cap-1 ready reply slot; this is its only send
+            let _ = conn.try_send(ready, ServeStartCapacity(cap.requested, cap.available))
+            ServeUnitCapacity(cap.requested, cap.available)
+        },
+        Missing(take label) => {
+            // try_send-drop-ok: fresh cap-1 ready reply slot; this is its only send
+            let _ = conn.try_send(ready, ServeStartMissing(string.from(label)))
+            ServeUnitMissing(take label)
+        },
+        _ => {
+            // try_send-drop-ok: fresh cap-1 ready reply slot; this is its only send
+            let _ = conn.try_send(ready, ServeStartMissing("serve start"))
+            ServeUnitMissing("serve start")
+        },
+    }
+}
+
+// Entry point for the dedicated Serve Unit (`task.spawn_unit`).
+fn run_serve_unit[G: send, H: shareable + inert + send](
+    take start: ServeUnitStart[G, H],
+) -> ServeUnitExit waits {
+    let reg = match placed(start.place, start.n_place) {
+        Ok(take r) => take r,
+        Error(_) => {
+            // try_send-drop-ok: fresh cap-1 ready reply slot; this is its only send
+            let _ = conn.try_send(start.ready, ServeStartMissing("Serve registration"))
+            return ServeUnitMissing("Serve registration")
+        },
+    }
+    let no_http: Option[ServeHttp[G, H, ()]] = None
+    run_serve_core(take start, take reg, take no_http, None, None, None, None, None, None)
+}
+
+// In-Root fallback using the EXACT SAME `run_serve_core` & cross-Unit protocol when
+// non-`cross` hooks (`app_http`, `members`, `probe`) are supplied.
+type ServeInRootJob[G: send, H: shareable + inert + send, A: send]: send {
+    start: ServeUnitStart[G, H],
+    registration: Registry[G, H],
+    app_http: Option[ServeHttp[G, H, A]],
+    members: Option[LocalMembers[G, H]],
+    probe: Option[Sender[PlaceChargeProbe]],
+    head_for_http: Option[Sender[HeadInput]],
+    pub_for_http: Option[PublisherPost],
+    grants_for_http: Option[CallGrant[G]],
+    pool_announce: Option[Sender[SessionPool[WireSession[G]]]],
+}
+
+fn run_serve_in_root[G: send, H: shareable + inert + send, A: send](
+    take job: ServeInRootJob[G, H, A],
+) waits {
+    let ServeInRootJob(
+        start: take start,
+        registration: take registration,
+        app_http: take app_http,
+        members: take members,
+        probe: take probe,
+        head_for_http: take head_for_http,
+        pub_for_http: take pub_for_http,
+        grants_for_http: take grants_for_http,
+        pool_announce: take pool_announce,
+    ) = take job
+    let _ = run_serve_core(
+        take start,
+        take registration,
+        take app_http,
+        take members,
+        take probe,
+        take head_for_http,
+        take pub_for_http,
+        take grants_for_http,
+        take pool_announce,
+    )
+}

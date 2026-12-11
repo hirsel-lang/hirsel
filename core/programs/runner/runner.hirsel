@@ -564,6 +564,9 @@ pub opaque type PubIn: send =
     | MeasurePublisher(Sender[(u64, u64, u64)])
     | ReaderReleased(Box[ReaderRelease])
     | ReaderSync(u64, u64)
+    | CrossTaken(u64, u64)
+    | CrossProgress(u64, bool)
+    | SetCrossServe(core.Client[HeadToServe])
 
 // v2.19 (§3 "The release check"): `latest` is the newest commit that hit a read set of the
 // session, and `prior` the value `latest` had before it.
@@ -598,17 +601,39 @@ resource type RoundRegister: send {
     round: Latest[RoundAt],
     halted: Arc[RoundAt],
     current: Arc[RoundAt],
-    spares: List[Arc[RoundAt]]
+    spares: List[Arc[RoundAt]],
+    pub_posted: Option[core.Publisher[PubRoundState]],
+    pub_halted: Option[Shared[PubRoundState]],
 } drop(rounds) {
     latest.publish(rounds.round, arc.share(rounds.halted))
+    if let Some(p) = view rounds.pub_posted {
+        if let Some(h) = view rounds.pub_halted {
+            let _ = posted.publish(p, shared.share(h))
+        }
+    }
 }
 
 // `Halt`: the publisher stops on the head's word, and R stays where it is.
 fn round_disarm(take rounds: RoundRegister) {
-    let RoundRegister(round: _, halted: _, current: _, spares: _) = take rounds
+    let RoundRegister(
+        round: _,
+        halted: _,
+        current: _,
+        spares: _,
+        pub_posted: _,
+        pub_halted: _,
+    ) = take rounds
 }
 
 pub fn mailbox(n: u64, mode: PublicationMode) -> Result[Mailbox, Capacity] {
+    mailbox_with_posted(n, mode, None)
+}
+
+fn mailbox_with_posted(
+    n: u64,
+    mode: PublicationMode,
+    take pub_posted: Option[core.Publisher[PubRoundState]],
+) -> Result[Mailbox, Capacity] {
     let (to, from): (PublisherPost, PublisherInbox) = publisher_channel(n, mode)
     let first = arc.new(std.http.ReleaseRound(at: 0u64))
     let register = latest.new(arc.share(first))
@@ -616,11 +641,18 @@ pub fn mailbox(n: u64, mode: PublicationMode) -> Result[Mailbox, Capacity] {
     let next = arc.new(std.http.ReleaseRound(at: 0u64))
     let mut spares: List[Arc[RoundAt]] = list.new()
     list.push(mut spares, take next)
+    let pub_halted = if option.is_some(pub_posted) {
+        Some(shared.new(PubRoundState(round: ROUND_HALTED, halted: true)))
+    } else {
+        None
+    }
     let rounds = RoundRegister(
         round: take register,
         halted: take halted,
         current: take first,
         spares: take spares,
+        pub_posted: take pub_posted,
+        pub_halted: take pub_halted,
     )
         ?=> |(c, _)| c
     Ok(Mailbox(to: take to, from: take from, rounds: take rounds))
@@ -725,6 +757,9 @@ fn round_advance(mut rounds: RoundRegister, at: u64, live: u64) -> bool {
     let fresh = list.set(mut rounds.spares, index, take kept)
     let _ = replace(mut rounds.current, take fresh)
     latest.publish(rounds.round, arc.share(rounds.current))
+    if let Some(p) = rounds.pub_posted {
+        let _ = posted.publish(p, shared.new(PubRoundState(round: at, halted: at == ROUND_HALTED)))
+    }
     true
 }
 
@@ -1322,6 +1357,10 @@ resource type HeadLease: send {
                 // wake-only: the lease publishes dead to live first; note_port sweeps ports whose
                 // live is inactive and next_waiting skips inactive requests
                 let _ = channel.try_send(to, OwnerLeft(latest.read(lease.identity).number))
+            },
+            CrossHead(port) => {
+                // wake-only: Head sweeps inactive row leases on departure and disconnect
+                let _ = conn.try_send(port.to_head, CrossOwnerLeft(port.row_id))
             },
             ReaderHead(_) => (),
         }

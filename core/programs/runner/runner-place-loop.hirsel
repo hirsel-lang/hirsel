@@ -21,11 +21,9 @@ type PlaceLoopSeed {
     connected: Option[Socket],
     routes_to_readers: bool,
     hosting: Option[HostControl],
-    // The Place's orders and payload slots for its children (RUNNER-SPEC invariant A).
+    // The Place's orders and cross-Unit ServeLifecycle Posted register (RUNNER-SPEC invariant A).
     orders: Latest[PlaceOrder],
-    hint_to: Sender[(Sender[Bytes], u64, bool)],
-    front_to: Sender[Box[PlaceFront]],
-    serve_to: Sender[ServeInput],
+    lifecycle_pub: core.Publisher[ServeLifecycle],
     drain: Latest[Option[DrainWindow]],
     app_sockets: u64,
     app_drain_ms: u64,
@@ -34,7 +32,6 @@ type PlaceLoopSeed {
     shared_routes: Option[(u64, u64)],
     cut: Latest[CutStatus],
     heading: Option[Task[()]],
-    probe: Option[Sender[PlaceChargeProbe]],
 }
 
 // RUNNER-SPEC invariant A: the Place loop never blocks on a child inbox. It raises the order
@@ -56,206 +53,93 @@ fn wake_head(head_to: Sender[HeadInput]) {
     let _ = channel.try_send(head_to, HeadWake)
 }
 
-fn wake_serve(serve_to: Sender[ServeInput]) {
-    // wake-only: serve loop already checks order/drain/stop/close state on its next turn.
-    let _ = channel.try_send(serve_to, ServeWake)
-}
-
-// The newest replacement front waits here until the serving loop takes the one before it.
-fn offer_front(
-    front_to: Sender[Box[PlaceFront]],
-    mut pending: Option[Box[PlaceFront]],
-    serve_to: Sender[ServeInput],
+fn sync_serve_lifecycle(
+    lifecycle_pub: core.Publisher[ServeLifecycle],
+    orders: Latest[PlaceOrder],
+    drain: Latest[Option[DrainWindow]],
+    phase: Phase,
 ) {
-    let Some(take front) = replace(mut pending, None) else {
-        return
-    }
-    match channel.try_send(front_to, take front) {
-        Ok(()) => wake_serve(serve_to),
-        Error(Full(take kept)) => {
-            pending = Some(take kept)
-        },
-        // The serving loop has ended; its front ends with it.
-        Error(Closed(_)) => (),
+    publish_serve_lifecycle(
+        lifecycle_pub,
+        latest.read(orders),
+        drain_window(latest.read(drain)),
+        phase,
+    )
+}
+
+fn wake_serve_ctrl(relays: Option[RootServeRelays]) {
+    if let Some(r) = view relays {
+        // wake-only: Posted[ServeLifecycle] already holds the updated orders/drain state
+        let _ = conn.try_send(r.serve_ctrl, CtrlWake)
     }
 }
 
-fn serve_place_publish(
-    take pub_to: PublisherPost,
+fn resume_serve_accept(relays: Option[RootServeRelays]) {
+    if let Some(r) = view relays {
+        // try_send-drop-ok: place loop never blocks on a child inbox; cap 16 reserves control room
+        let _ = conn.try_send(r.serve_ctrl, CtrlResumeAccept)
+    }
+}
+
+fn send_serve_status(relays: Option[RootServeRelays], current: Status) {
+    if let Some(r) = view relays {
+        if let Ok(take img) = status_image(current) {
+            // wake-only: status snapshot is coalescing; newer transitions overwrite older ones
+            let _ = conn.try_send(r.serve_ctrl, CtrlStatusSnapshot(take img))
+        }
+    }
+}
+
+fn build_serve_attach(
     mut connected: Option[Socket],
     mut listening: Option[PlaceListen],
     net: Option[Net],
     limit: u64,
     app_sockets: u64,
-    sockets_max: u64,
     front_generation: u64,
     wire_config: WireConfig,
-    tasks: Tasks,
-    clock: Clock,
-    shared_routes: Option[(u64, u64)],
-    orders: Latest[PlaceOrder],
-    head_to: Sender[HeadInput],
-    status: Latest[Status],
-    watch: Option[Sender[Phase]],
-    observer: Option[StatusObserver],
-    mut current: Status,
-    mut attached_sessions: Option[FrontTasks],
-    mut front_owner: Option[LocalHttpFront],
-    mut pending_app_front: Option[http_front.Front],
-    mut ready: Option[(PlaceFront, PublisherPost)],
-    mut start_failure: Option[StartError],
-    probed: bool,
-    mut front_control: Option[FrontControl],
-) -> Result[(), StartError] waits {
+) -> Result[Option[ServeFrontAttach], StartError] {
     if let Some(take attached) = replace(mut connected, None) {
-        let funding = place_front_funding(limit, app_sockets, wire_config.socket.max_frame)
-            ?=> hosting_shortage
-        match start_place_front(
-            Connected(take attached),
-            tasks,
-            front_generation,
-            sockets_max,
-            funding,
-            shared_routes,
-        ) {
-            Ok((take intake, take owners, take app_front)) => {
-                attached_sessions = Some(take owners)
-                pending_app_front = take app_front
-                ready = Some((take intake, take pub_to))
-            },
-            Error(take problem) => {
-                start_failure = Some(take problem)
-                order_head(orders, head_to, false, true, false)
-            },
-        }
-        return Ok(())
+        return Ok(Some(ServeConnected(take attached, front_generation)))
     }
-    let made: Result[
-        (core.Client[Result[Addr, NetError]], Inbox[Result[Addr, NetError]]),
-        Capacity,
-    ] = conn.new(1u64, bytes 0u64)
-    let Ok((take address_to, take addressed)) = take made else {
-        start_failure = Some(Missing("Front start answer"))
-        order_head(orders, head_to, false, true, false)
-        return Ok(())
-    }
-    let (source, binds): (FrontSource, bool) = match replace(mut listening, None) {
+    match replace(mut listening, None) {
         Some(Configured(Network(at))) => {
             let Some(network) = net else {
                 return Error(Listen(Denied))
             }
-            (BindAddress(network, at, take address_to), true)
+            Ok(Some(ServeBindNetwork(network, at)))
         },
         Some(
             Configured(Local(take dialing)),
-        ) => (
-            LocalOpens(
-                front_opening_window(limit + 1u64 + app_sockets),
-                local_socket(wire_config.socket),
-                take dialing,
-            ),
-            false,
-        ),
+        ) => Ok(Some(ServeLocalFront(LocalOpens(
+            front_opening_window(limit + 1u64 + app_sockets),
+            local_socket(wire_config.socket),
+            take dialing,
+        )))),
         Some(
             Embedded(open_dials),
-        ) => (
-            EmbeddedOpens(
-                front_opening_window(limit + 1u64 + app_sockets),
-                local_socket(wire_config.socket),
-                open_dials,
-            ),
-            false,
-        ),
-        _ => {
-            order_head(orders, head_to, false, true, false)
-            return Ok(())
-        },
+        ) => Ok(Some(ServeLocalFront(EmbeddedOpens(
+            front_opening_window(limit + 1u64 + app_sockets),
+            local_socket(wire_config.socket),
+            open_dials,
+        )))),
+        Some(Attached) => Ok(None),
+        None => Ok(None),
     }
-    let started_front: Result[
-        (PlaceFront, LocalHttpFront, Option[http_front.Front], Option[FrontControl]),
-        StartError,
-    ] = if probed {
-        match start_probed_shared_front(
-            take source,
-            limit,
-            wire_config,
-            tasks,
-            clock,
-            shared_routes,
-        ) {
-            Ok(
-                (take intake, take owner, take app_front, take ctrl),
-            ) => Ok((take intake, take owner, take app_front, Some(take ctrl))),
-            Error(take problem) => Error(take problem),
-        }
-    } else {
-        match start_shared_front(take source, limit, wire_config, tasks, clock, shared_routes) {
-            Ok(
-                (take intake, take owner, take app_front),
-            ) => Ok((take intake, take owner, take app_front, None)),
-            Error(take problem) => Error(take problem),
-        }
-    }
-    match take started_front {
-        Ok((take intake, take owner, take app_front, take ctrl)) => {
-            if binds {
-                match conn.receive(addressed) {
-                    Ok(Ok(address)) => {
-                        current.addr = Some(address)
-                        publish_phase(
-                            status,
-                            watch,
-                            observer,
-                            mut current,
-                            Starting(Listening(address)),
-                        )?
-                    },
-                    take refused => {
-                        start_failure = Some(
-                            match take refused {
-                                Ok(Error(problem)) => Listen(problem),
-                                _ => Missing("Front Unit"),
-                            },
-                        )
-                        order_head(orders, head_to, false, true, false)
-                        return Ok(())
-                    },
-                }
-            }
-            front_owner = Some(take owner)
-            front_control = take ctrl
-            pending_app_front = take app_front
-            ready = Some((take intake, take pub_to))
-        },
-        Error(take problem) => {
-            start_failure = Some(
-                if binds {
-                    match conn.try_receive(addressed) {
-                        Ok(Error(bind_error)) => Listen(bind_error),
-                        _ => take problem,
-                    }
-                } else {
-                    take problem
-                },
-            )
-            order_head(orders, head_to, false, true, false)
-        },
-    }
-    Ok(())
 }
 
 fn serve_place_loop(
     take seed: PlaceLoopSeed,
     on_ready: scoped fn(u64),
     start_serving: scoped fn(
-        take PlaceFront,
+        take ServeFrontAttach,
         take PublisherPost,
-        take Option[http_front.Front],
         take String,
         take Bytes,
+        (u64, u64),
+        take Shared[StatusImage],
         bool,
-        bool,
-    ) -> Task[()],
+    ) -> Result[(ServeHandle, RootServeRelays, Option[Addr]), StartError] waits,
     start_staging: scoped fn(take Box[StageRequest]) -> Option[Task[()]],
 ) -> Result[Ended, StartError] waits {
     let PlaceLoopSeed(
@@ -281,9 +165,7 @@ fn serve_place_loop(
         routes_to_readers,
         hosting: take initial_hosting,
         orders: take orders,
-        hint_to: take hint_to,
-        front_to: take front_to,
-        serve_to: take serve_to,
+        lifecycle_pub: take lifecycle_pub,
         drain: take drain,
         app_sockets,
         app_drain_ms,
@@ -292,23 +174,15 @@ fn serve_place_loop(
         shared_routes,
         cut: take cut,
         heading: take initial_heading,
-        probe: take probe,
     ) = take seed
     let mut current = take initial_current
     let mut hosting = take initial_hosting
     let mut connected = take initial_connected
     let mut heading = take initial_heading
-    let mut serving: Option[Task[()]] = None
+    let mut serving: Option[ServeHandle] = None
+    let mut serve_relays: Option[RootServeRelays] = None
     let mut drain_waiter: Option[Task[()]] = None
-    let mut ready: Option[(PlaceFront, PublisherPost)] = None
-    let mut charge_probe = take probe
-    let mut front_control: Option[FrontControl] = None
-    let mut hint_front: Option[(Sender[Bytes], u64, bool)] = None
-    let mut pending_front: Option[Box[PlaceFront]] = None
-    let mut local_intake: Option[Sender[Bytes]] = None
-    let mut _front_owner: Option[LocalHttpFront] = None
-    let mut _attached_sessions: Option[FrontTasks] = None
-    let mut pending_app_front: Option[http_front.Front] = None
+    let mut ready_pub: Option[PublisherPost] = None
     let mut listening = Some(take listen)
     let mut staging: Option[Task[()]] = None
     let mut phase: PlacePhase = OpeningPlace
@@ -327,6 +201,7 @@ fn serve_place_loop(
     let mut head_idle = false
     let mut serve_idle = false
     let mut deferred_stop_ready = false
+    sync_serve_lifecycle(lifecycle_pub, orders, drain, current.phase)
     loop {
         if place_online(phase)
             && !place_stopping(phase)
@@ -348,7 +223,8 @@ fn serve_place_loop(
                 if let Some(window) = drain_window(latest.read(drain)) {
                     if host.mono_ns(clock) >= window.deadline {
                         phase = ExpiredPlace(was_online)
-                        wake_serve(serve_to)
+                        sync_serve_lifecycle(lifecycle_pub, orders, drain, current.phase)
+                        wake_serve_ctrl(serve_relays)
                     }
                 }
             }
@@ -361,6 +237,9 @@ fn serve_place_loop(
                     _ => false
                 }
             ) {
+            if let Some(take relays) = replace(mut serve_relays, None) {
+                stop_root_serve_relays(take relays)
+            }
             if let Some(take handle) = replace(mut heading, None) {
                 let mut active_head = take handle
                 task.cancel(mut active_head)
@@ -379,6 +258,9 @@ fn serve_place_loop(
             if option.is_none(heading)
                 && option.is_none(serving)
                 && (!place_retiring(finishing) || serve_done != None) {
+                if let Some(take relays) = replace(mut serve_relays, None) {
+                    stop_root_serve_relays(take relays)
+                }
                 if let Some(take problem) = replace(mut start_failure, None) {
                     return Error(take problem)
                 }
@@ -428,37 +310,57 @@ fn serve_place_loop(
         let received_event = match take next {
             Some(take received_event) => take received_event,
             None => {
-                if let Some((take listener, take pub_to)) = replace(mut ready, None) {
-                    let measure_charge = option.is_some(charge_probe)
-                    if let Some(take announce_probe) = replace(mut charge_probe, None) {
-                        // try_send-drop-ok: requester-owned probe reply, taken once; failure means
-                        // it gave up
-                        let _ = channel.try_send(
-                            announce_probe,
-                            PlaceChargeProbe(
-                                serve: channel.sender(serve_to),
-                                publisher: share_post(pub_to),
-                                front: replace(mut front_control, None),
-                            ),
-                        )
+                if let Some(take pub_to) = replace(mut ready_pub, None) {
+                    match build_serve_attach(
+                        mut connected,
+                        mut listening,
+                        net,
+                        limit,
+                        app_sockets,
+                        front_generation,
+                        wire_config,
+                    ) {
+                        Ok(Some(take attach)) => {
+                            sync_serve_lifecycle(lifecycle_pub, orders, drain, current.phase)
+                            let img = status_image(current)?
+                            let store_pair = current.store_id
+                            match start_serving(
+                                take attach,
+                                take pub_to,
+                                string.from(current.target),
+                                clone(current.digest),
+                                store_pair,
+                                take img,
+                                replace_front,
+                            ) {
+                                Ok((take handle, take relays, bound_addr)) => {
+                                    if let Some(address) = bound_addr {
+                                        current.addr = Some(address)
+                                        publish_phase(
+                                            status,
+                                            watch,
+                                            observer,
+                                            mut current,
+                                            Starting(Listening(address)),
+                                        )?
+                                    }
+                                    serving = Some(take handle)
+                                    serve_relays = Some(take relays)
+                                    send_serve_status(serve_relays, current)
+                                },
+                                Error(take problem) => {
+                                    start_failure = Some(take problem)
+                                    order_head(orders, head_to, false, true, false)
+                                },
+                            }
+                        },
+                        Ok(None) => {
+                            order_head(orders, head_to, false, true, false)
+                        },
+                        Error(take problem) => {
+                            return Error(take problem)
+                        },
                     }
-                    if option.is_some(_front_owner) {
-                        local_intake = Some(channel.sender(listener.fence.responses))
-                    }
-                    hint_front = Some((
-                        channel.sender(listener.fence.responses),
-                        listener.fence.generation,
-                        routes_to_readers,
-                    ))
-                    serving = Some(start_serving(
-                        take listener,
-                        take pub_to,
-                        replace(mut pending_app_front, None),
-                        string.from(current.target),
-                        clone(current.digest),
-                        replace_front,
-                        measure_charge,
-                    ))
                 }
                 match channel.receive(inbox) {
                     Ok(take incoming_event) => take incoming_event,
@@ -503,16 +405,6 @@ fn serve_place_loop(
                     stop_config
                 }
                 drain_waiter = Some(start_drain(bounds, started, clock, tasks, to, drain)?)
-                if was_online {
-                    if let Some(output) = local_intake {
-                        if let Some(window) = drain_window(latest.read(drain)) {
-                            let _ = queue_front_output(
-                                output,
-                                DrainAccept(front_generation, window.admission),
-                            )
-                        }
-                    }
-                }
                 if let Some(app_to) = app_stop {
                     // try_send-drop-ok: the app's stop slot holds one deadline, and a Place starts
                     // its drain once
@@ -528,18 +420,21 @@ fn serve_place_loop(
                 idle_state = IdleWaiting
                 // The drain window is published: the head ends its write pause, and a head
                 // still starting stops, on its next turn.
-                let close = idle_stop || awaiting_store || option.is_some(replace(mut ready, None))
+                let close = idle_stop
+                    || awaiting_store
+                    || option.is_some(replace(mut ready_pub, None))
                 awaiting_store = false
                 if idle_stop {
                     raise_park(orders)
                 }
                 order_head(orders, head_to, false, close, false)
+                sync_serve_lifecycle(lifecycle_pub, orders, drain, current.phase)
+                send_serve_status(serve_relays, current)
+                // Always wake Serve on drain so Serve emits `DrainAccept` to Front promptly.
+                wake_serve_ctrl(serve_relays)
                 // No step between the idle vote and here waits on a child, so the voter's
                 // permit always comes back.
                 let _ = take hold_head
-                if !was_online {
-                    wake_serve(serve_to)
-                }
             },
             Recovered => if place_stopping(phase) {
                 order_head(orders, head_to, false, true, false)
@@ -587,85 +482,64 @@ fn serve_place_loop(
                     }
                 }
                 publish_store(status, observer, mut current, take seen, counts)?
+                send_serve_status(serve_relays, current)
             },
             Published(take pub_to) => if place_stopping(phase) {
                 order_head(orders, head_to, false, true, false)
             } else {
-                serve_place_publish(
-                    take pub_to,
-                    mut connected,
-                    mut listening,
-                    net,
-                    limit,
-                    app_sockets,
-                    sockets_max,
-                    front_generation,
-                    wire_config,
-                    tasks,
-                    clock,
-                    shared_routes,
-                    orders,
-                    head_to,
-                    status,
-                    watch,
-                    observer,
-                    mut current,
-                    mut _attached_sessions,
-                    mut _front_owner,
-                    mut pending_app_front,
-                    mut ready,
-                    mut start_failure,
-                    option.is_some(charge_probe),
-                    mut front_control,
-                )?
-            },
-            ServePrepared if !place_stopping(phase) => {
-                if let Some(take hint) = replace(mut hint_front, None) {
-                    // The slot holds the one start hint a head ever takes; only a head that
-                    // has ended leaves it unread.
-                    if let Error(Full(_)) = channel.try_send(hint_to, take hint) {
-                        return Error(Missing("front hint slot"))
-                    }
-                }
-                publish_ready(status, watch, observer, mut current, head_to)?
-                on_ready(wire_config.socket.max_frame)
-                phase = match phase {
-                    DeferredStop(_) => DeferredStop(true),
-                    _ => OnlinePlace
-                }
-                // One step starts both: the head's last startup wait and the serving loop.
-                order_head(orders, head_to, true, false, false)
-                wake_serve(serve_to)
-                if let Some(take done) = replace(mut accept_answer, None) {
-                    // try_send-drop-ok: fresh cap-1 slot; this is its only send
-                    let _ = channel.try_send(done, ())
-                }
+                ready_pub = Some(take pub_to)
             },
             ServePrepared => {
-                wake_serve(serve_to)
-                order_head(orders, head_to, false, true, false)
+                if !place_stopping(phase) {
+                    publish_ready(status, watch, observer, mut current, head_to)?
+                    on_ready(wire_config.socket.max_frame)
+                    phase = match phase {
+                        DeferredStop(_) => DeferredStop(true),
+                        _ => OnlinePlace
+                    }
+                    order_head(orders, head_to, true, false, false)
+                    sync_serve_lifecycle(lifecycle_pub, orders, drain, current.phase)
+                    send_serve_status(serve_relays, current)
+                    wake_serve_ctrl(serve_relays)
+                    if let Some(take done) = replace(mut accept_answer, None) {
+                        // try_send-drop-ok: fresh cap-1 slot; this is its only send
+                        let _ = channel.try_send(done, ())
+                    }
+                } else {
+                    sync_serve_lifecycle(lifecycle_pub, orders, drain, current.phase)
+                    wake_serve_ctrl(serve_relays)
+                    order_head(orders, head_to, false, true, false)
+                }
+            },
+            CrossServePrepared(_bound) => {
+                if !place_stopping(phase) {
+                    publish_ready(status, watch, observer, mut current, head_to)?
+                    on_ready(wire_config.socket.max_frame)
+                    phase = match phase {
+                        DeferredStop(_) => DeferredStop(true),
+                        _ => OnlinePlace
+                    }
+                    order_head(orders, head_to, true, false, false)
+                    sync_serve_lifecycle(lifecycle_pub, orders, drain, current.phase)
+                    send_serve_status(serve_relays, current)
+                    wake_serve_ctrl(serve_relays)
+                    if let Some(take done) = replace(mut accept_answer, None) {
+                        // try_send-drop-ok: fresh cap-1 slot; this is its only send
+                        let _ = channel.try_send(done, ())
+                    }
+                } else {
+                    sync_serve_lifecycle(lifecycle_pub, orders, drain, current.phase)
+                    wake_serve_ctrl(serve_relays)
+                    order_head(orders, head_to, false, true, false)
+                }
             },
             ReplacementFront(take socket) => if replace_front && !place_stopping(phase) {
-                if let Some(take old) = replace(mut _attached_sessions, None) {
-                    finish_front_sessions(take old)
+                if let Some(r) = view serve_relays {
+                    // try_send-drop-ok: place loop never blocks on a child inbox; at most one replacement front in flight
+                    let _ = conn.try_send(r.serve_ctrl, CtrlReplacementFront(take socket))
                 }
-                let funding = place_front_funding(limit, 0u64, wire_config.socket.max_frame)
-                    ?=> hosting_shortage
-                let (
-                    take front,
-                    take owners,
-                ) = start_front_sessions(
-                    Connected(take socket),
-                    tasks,
-                    front_generation,
-                    sockets_max,
-                    funding,
-                )?
-                _attached_sessions = Some(take owners)
-                pending_front = Some(box.new(take front))
-                offer_front(front_to, mut pending_front, serve_to)
             },
-            FrontTaken => offer_front(front_to, mut pending_front, serve_to),
+            FrontTaken => (),
             StoreAccepted(take done, reattach) => if awaiting_store {
                 replace_front = reattach && routes_to_readers && option.is_none(shared_routes)
                 awaiting_store = false
@@ -707,22 +581,27 @@ fn serve_place_loop(
             },
             AdmissionClose => {
                 if let Some(_) = serving {
-                    order_head(orders, head_to, false, true, false);
-                    wake_serve(serve_to)
+                    order_head(orders, head_to, false, true, false)
+                    sync_serve_lifecycle(lifecycle_pub, orders, drain, current.phase)
+                    wake_serve_ctrl(serve_relays)
                 }
             },
             DrainExpired => {
                 if !latest.read(cut).started {
                     phase = ExpiredPlace(place_online(phase))
-                    wake_serve(serve_to)
+                    sync_serve_lifecycle(lifecycle_pub, orders, drain, current.phase)
+                    wake_serve_ctrl(serve_relays)
                 }
             },
             IdleDeadline(at) => if !place_stopping(phase) && !place_retiring(finishing) {
                 if let IdleArmed(due, _) = idle_state {
                     if at == due {
-                        idle_state = match channel.try_send(serve_to, CheckServeIdle) {
-                            Ok(()) => CheckingServe(Some(due)),
-                            Error(_) => IdleWaiting,
+                        idle_state = match view serve_relays {
+                            Some(r) => match conn.try_send(r.serve_ctrl, CtrlCheckIdle) {
+                                Ok(()) => CheckingServe(Some(due)),
+                                Error(_) => IdleWaiting,
+                            },
+                            None => IdleWaiting,
                         }
                     }
                 }
@@ -730,17 +609,29 @@ fn serve_place_loop(
             HeadIdle(value) => {
                 head_idle = value
                 if !value {
+                    if let CheckingHead(..) = idle_state {
+                        resume_serve_accept(serve_relays)
+                    }
                     invalidate_idle(mut idle_state)
                 }
             },
-            ForkReaderActive => invalidate_idle(mut idle_state),
+            ForkReaderActive => {
+                if let CheckingHead(..) = idle_state {
+                    resume_serve_accept(serve_relays)
+                }
+                invalidate_idle(mut idle_state)
+            },
             ServeIdle(value) => {
                 serve_idle = value
                 if !value {
+                    if let CheckingHead(..) = idle_state {
+                        resume_serve_accept(serve_relays)
+                    }
                     invalidate_idle(mut idle_state)
                 }
             },
             ServeIdleChecked(take held) => {
+                let mut accepted_vote = false
                 if !place_stopping(phase) && !place_retiring(finishing) && head_idle {
                     if let CheckingServe(Some(due)) = idle_state {
                         match take held {
@@ -749,10 +640,19 @@ fn serve_place_loop(
                             ) => if let Ok(()) = channel.try_send(head_to, CheckHeadIdle) {
                                 idle_state = CheckingHead(Some(due), take permit)
                                 continue
+                            } else {
+                                accepted_vote = true
                             },
                             Error(why) => report_awake(hosting, why),
                         }
+                    } else if let Ok(_) = view held {
+                        accepted_vote = true
                     }
+                } else if let Ok(_) = view held {
+                    accepted_vote = true
+                }
+                if accepted_vote {
+                    resume_serve_accept(serve_relays)
                 }
                 idle_state = IdleWaiting
             },
@@ -761,6 +661,9 @@ fn serve_place_loop(
                     if let CheckingHead(Some(_), _) = idle_state {
                         report_awake(hosting, why)
                     }
+                }
+                if let CheckingHead(..) = idle_state {
+                    resume_serve_accept(serve_relays)
                 }
                 idle_state = IdleWaiting
             },
@@ -771,6 +674,8 @@ fn serve_place_loop(
             // root only: the watch's six slots carry the four steps, Ready and Draining.
             WritesPaused => if !place_stopping(phase) {
                 publish_phase(status, None, observer, mut current, Paused)?
+                sync_serve_lifecycle(lifecycle_pub, orders, drain, current.phase)
+                send_serve_status(serve_relays, current)
             },
             WritesResumed => match phase {
                 DeferredStop(was_online) => {
@@ -783,7 +688,11 @@ fn serve_place_loop(
                 },
                 DrainingPlace(_) => (),
                 ExpiredPlace(_) => (),
-                _ => publish_phase(status, None, observer, mut current, Ready)?,
+                _ => {
+                    publish_phase(status, None, observer, mut current, Ready)?
+                    sync_serve_lifecycle(lifecycle_pub, orders, drain, current.phase)
+                    send_serve_status(serve_relays, current)
+                },
             },
             RetirePlace => {
                 finishing = match finishing {
@@ -793,10 +702,11 @@ fn serve_place_loop(
                 }
                 idle_state = IdleWaiting
                 raise_order(orders, false, false, false, true)
+                sync_serve_lifecycle(lifecycle_pub, orders, drain, current.phase)
                 if option.is_none(serving) && serve_done == None {
                     serve_done = Some(0u64)
                 }
-                wake_serve(serve_to)
+                wake_serve_ctrl(serve_relays)
             },
             HeadEnded(take ending) => {
                 if let Some(take handle) = replace(mut heading, None) {
@@ -809,12 +719,18 @@ fn serve_place_loop(
                     Error(take problem) => {
                         if let Some((take actual, take origin)) = open_deposed(problem) {
                             depose(mut serving, replace(mut hosting, None), actual, origin)
+                            if let Some(take relays) = replace(mut serve_relays, None) {
+                                stop_root_serve_relays(take relays)
+                            }
                             return Ok(Deposed(take actual, take origin))
                         }
                         if place_online(phase) {
                             // A failed head cannot settle calls or participate in a drain.
                             if let Some(take handle) = replace(mut serving, None) {
-                                let _ = task.cancel_join(take handle)
+                                cancel_join_serve_handle(take handle)
+                            }
+                            if let Some(take relays) = replace(mut serve_relays, None) {
+                                stop_root_serve_relays(take relays)
                             }
                             return Error(take problem)
                         }
@@ -832,7 +748,10 @@ fn serve_place_loop(
             },
             ServeEnded(take ending) => {
                 if let Some(take handle) = replace(mut serving, None) {
-                    let _ = task.join(take handle)
+                    join_serve_handle(take handle)
+                }
+                if let Some(take relays) = replace(mut serve_relays, None) {
+                    stop_root_serve_relays(take relays)
                 }
                 match take ending {
                     Ok(count) => {

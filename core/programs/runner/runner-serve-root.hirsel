@@ -1,0 +1,1015 @@
+// W3-1: Root-side cross-Unit bridges (`serve_head_ingress`, `serve_pub_relay`, `serve_life_relay`).
+
+// ---- 7. Root-side bridges (serve_head_ingress, serve_pub_relay, serve_life_relay) ----
+
+type RootRowLease: send {
+    row_id: u64,
+    live: Latest[HeadLife],
+    identity: Latest[OwnerNumber],
+    seed: Option[Arc[OwnerNumber]],
+}
+
+type RootHeadIngressJob[G: send, H: shareable + inert + send]: send {
+    from_serve: Inbox[ServeToHead],
+    head_to: Sender[HeadInput],
+    to_serve: core.Client[HeadToServe],
+    bind_grant: Option[BindGrant[G]],
+    call_grant: Option[CallGrant[G]],
+    registration: Option[Registry[G, H]],
+    tasks: Tasks,
+    clock: Clock,
+}
+
+fn root_row_lease(
+    mut rows: Map[u64, RootRowLease],
+    row_id: u64,
+) -> (Latest[HeadLife], Latest[OwnerNumber], Option[Arc[OwnerNumber]]) {
+    if let Some(take found) = map.remove(mut rows, row_id) {
+        let mut entry = take found
+        let live = latest.handle(entry.live)
+        let identity = latest.handle(entry.identity)
+        let seed = if latest.read(entry.identity).number == 0u64 {
+            match replace(mut entry.seed, None) {
+                Some(take s) => Some(take s),
+                None => Some(arc.new(OwnerNumber(number: 0u64))),
+            }
+        } else {
+            None
+        }
+        map.insert(mut rows, row_id, take entry)
+        return (take live, take identity, take seed)
+    }
+    let live = latest.new(arc.new(HeadLife(active: true)))
+    let identity = latest.new(arc.new(OwnerNumber(number: 0u64)))
+    let live_h = latest.handle(live)
+    let id_h = latest.handle(identity)
+    map.insert(
+        mut rows,
+        row_id,
+        RootRowLease(row_id, live: take live, identity: take identity, seed: None),
+    )
+    (take live_h, take id_h, Some(arc.new(OwnerNumber(number: 0u64))))
+}
+
+fn prune_root_helpers(mut helpers: List[Task[()]]) {
+    let mut keep: List[Task[()]] = list.new()
+    while let Some(take h) = list.pop(mut helpers) {
+        if let Error(take still_running) = task.try_join(take h) {
+            list.push(mut keep, take still_running)
+        }
+    }
+    while let Some(take h) = list.pop(mut keep) {
+        list.push(mut helpers, take h)
+    }
+}
+
+fn root_head_ingress[G: send, H: shareable + inert + send](
+    take job: RootHeadIngressJob[G, H],
+) waits {
+    let RootHeadIngressJob(
+        from_serve: take from_serve,
+        head_to: take head_to,
+        to_serve: take to_serve,
+        bind_grant: take bind_grant,
+        call_grant: take call_grant,
+        registration: take registration,
+        tasks,
+        clock,
+    ) = take job
+    let mut rows: Map[u64, RootRowLease] = map.new()
+    let mut dummy_credit_to: Option[Sender[CreditRelease]] = None
+    let mut helpers: List[Task[()]] = list.new()
+    loop {
+        prune_root_helpers(mut helpers)
+        let Ok(take first) = conn.receive(from_serve) else {
+            break
+        }
+        if !handle_serve_to_head(
+            take first,
+            mut rows,
+            mut dummy_credit_to,
+            mut helpers,
+            head_to,
+            to_serve,
+            bind_grant,
+            call_grant,
+            registration,
+            tasks,
+            clock,
+        ) {
+            break
+        }
+        // Tight non-blocking drain per wake so batched calls reach Head without extra wakes.
+        while let Ok(take more) = conn.try_receive(from_serve) {
+            if !handle_serve_to_head(
+                take more,
+                mut rows,
+                mut dummy_credit_to,
+                mut helpers,
+                head_to,
+                to_serve,
+                bind_grant,
+                call_grant,
+                registration,
+                tasks,
+                clock,
+            ) {
+                while let Some(take h) = list.pop(mut helpers) {
+                    let _ = task.cancel_join(take h)
+                }
+                return
+            }
+        }
+    }
+    while let Some(take h) = list.pop(mut helpers) {
+        let _ = task.cancel_join(take h)
+    }
+    // Retire all row leases when Serve Unit disconnects.
+    for (_, entry) in rows {
+        latest.publish(entry.live, arc.new(HeadLife(active: false)))
+        let owner = latest.read(entry.identity).number
+        if owner != 0u64 {
+            // wake-only: live is already published false; Head sweeps inactive owners on arrival
+            let _ = channel.try_send(head_to, OwnerLeft(owner))
+        }
+    }
+}
+
+fn root_dummy_credit(
+    mut credit_to: Option[Sender[CreditRelease]],
+    send_id: u64,
+    reply_max: u32,
+) -> CreditPart {
+    let sender = match view credit_to {
+        Some(to) => channel.sender(to),
+        None => {
+            let (to, _rx): (Sender[CreditRelease], Receiver[CreditRelease]) = channel.new(1u64)
+            let s = channel.sender(to)
+            credit_to = Some(take to)
+            take s
+        },
+    }
+    result
+        .unwrap(CreditPart(
+        to: take sender,
+        epoch: 0u64,
+        sequence: send_id,
+        byte_count: 0u32,
+        reply_max,
+    ))
+}
+
+fn handle_serve_to_head[G: send, H: shareable + inert + send](
+    take msg: ServeToHead,
+    mut rows: Map[u64, RootRowLease],
+    mut dummy_credit_to: Option[Sender[CreditRelease]],
+    mut helpers: List[Task[()]],
+    head_to: Sender[HeadInput],
+    to_serve: core.Client[HeadToServe],
+    bind_grant: Option[BindGrant[G]],
+    call_grant: Option[CallGrant[G]],
+    registration: Option[Registry[G, H]],
+    tasks: Tasks,
+    clock: Clock,
+) -> bool waits {
+    match take msg {
+        CrossRunBatch(row_id, take payload) => {
+            let codec: std.codec.Codec[List[CrossHeadItem]] = std.codec.of()
+            let Ok(take decoded) = std.codec.decode(codec, payload) else {
+                return true
+            }
+            if list.len(decoded) == 0u64 {
+                return true
+            }
+            let mut items: List[HeadIn] = list.with_capacity(list.len(decoded))
+            for take item in decoded {
+                let (take live, take identity, take seed) = root_row_lease(mut rows, row_id)
+                match take item {
+                    CrossStreamReq(take req) => {
+                        let CrossRequestItem(
+                            send_id,
+                            dispatch_ns,
+                            caller: take caller,
+                            stream: take stream,
+                            stream_id,
+                            p,
+                            key: take key,
+                            ordinal,
+                            arg: take arg,
+                            digest: take digest_bytes,
+                            deadline,
+                            ordered: take ordered,
+                            activation,
+                        ) = take req
+                        let Some(digest) = store.read_request_digest(digest_bytes, 0u64) else {
+                            continue
+                        }
+                        let origin: Origin = match take ordered {
+                            Some(
+                                CrossOrderedMeta(
+                                    queue_id,
+                                    send_id: q_send_id,
+                                    local,
+                                    position,
+                                    reply_max: q_reply_max,
+                                    refusal: take refusal,
+                                ),
+                            ) => {
+                                let (
+                                    dummy_to,
+                                    _dummy_rx,
+                                ): (Sender[QueueStaged], Receiver[QueueStaged]) = channel.new(1u64)
+                                Ordered(QueueRecipient(
+                                    wake: None,
+                                    refusal: take refusal,
+                                    owner: store.queue_owner_placeholder(),
+                                    local,
+                                    decision: AwaitQueueDecision,
+                                    session: None,
+                                    digest: Some(digest),
+                                    position,
+                                    head: root_dummy_credit(
+                                        mut dummy_credit_to,
+                                        q_send_id,
+                                        q_reply_max,
+                                    ),
+                                    writer: root_dummy_credit(
+                                        mut dummy_credit_to,
+                                        q_send_id,
+                                        q_reply_max,
+                                    ),
+                                    to: take dummy_to,
+                                    cross: Some(CrossQueueDeliveryMeta(
+                                        row_id,
+                                        send_id: q_send_id,
+                                        queue_id,
+                                        position,
+                                        pre_status: None,
+                                        pre_fence_epoch: 0u64,
+                                    )),
+                                ))
+                            },
+                            None => Wire(None),
+                        }
+                        list.push(
+                            mut items,
+                            Requested(Request(
+                                flight: flight_dispatched(Some(dispatch_ns)),
+                                caller: take caller,
+                                stream: take stream,
+                                stream_id,
+                                p,
+                                key: take key,
+                                ordinal,
+                                arg: take arg,
+                                digest,
+                                deadline,
+                                live: take live,
+                                identity: take identity,
+                                seed: take seed,
+                                origin: take origin,
+                                claim: None,
+                                activation,
+                            )),
+                        )
+                    },
+                    CrossLocalReq(take req) => {
+                        let CrossLocalItem(
+                            send_id,
+                            dispatch_ns,
+                            id,
+                            deadline,
+                            caller: take caller,
+                            key: take key,
+                            ordinal,
+                            arg: take arg,
+                            ordered: take ordered,
+                            activation,
+                        ) = take req
+                        let origin: Origin = match take ordered {
+                            Some(
+                                CrossOrderedMeta(
+                                    queue_id,
+                                    send_id: q_send_id,
+                                    local,
+                                    position,
+                                    reply_max: q_reply_max,
+                                    refusal: take refusal,
+                                ),
+                            ) => {
+                                let (
+                                    dummy_to,
+                                    _dummy_rx,
+                                ): (Sender[QueueStaged], Receiver[QueueStaged]) = channel.new(1u64)
+                                Ordered(QueueRecipient(
+                                    wake: None,
+                                    refusal: take refusal,
+                                    owner: store.queue_owner_placeholder(),
+                                    local,
+                                    decision: AwaitQueueDecision,
+                                    session: None,
+                                    digest: Some(store.request_digest(key, arg)),
+                                    position,
+                                    head: root_dummy_credit(
+                                        mut dummy_credit_to,
+                                        q_send_id,
+                                        q_reply_max,
+                                    ),
+                                    writer: root_dummy_credit(
+                                        mut dummy_credit_to,
+                                        q_send_id,
+                                        q_reply_max,
+                                    ),
+                                    to: take dummy_to,
+                                    cross: Some(CrossQueueDeliveryMeta(
+                                        row_id,
+                                        send_id: q_send_id,
+                                        queue_id,
+                                        position,
+                                        pre_status: None,
+                                        pre_fence_epoch: 0u64,
+                                    )),
+                                ))
+                            },
+                            None => Wire(None),
+                        }
+                        list.push(
+                            mut items,
+                            LocalRequested(LocalRequest(
+                                dispatch_ns,
+                                id,
+                                clock,
+                                deadline,
+                                origin: take origin,
+                                caller: take caller,
+                                key: take key,
+                                ordinal,
+                                arg: take arg,
+                                lease: take live,
+                                identity: take identity,
+                                seed: take seed,
+                                activation,
+                            )),
+                        )
+                    },
+                }
+            }
+            let batch = Requests(
+                to: Some(CrossPort(row_id, conn.client(to_serve))),
+                items: take items,
+            )
+            if let Error(_) = channel.send(head_to, RunRequests(take batch)) {
+                return false
+            }
+        },
+        CrossQueueCursors(row_id, take payload) => {
+            let codec: std.codec.Codec[List[CrossQueueCursorItem]] = std.codec.of()
+            let Ok(take cursors) = std.codec.decode(codec, payload) else {
+                return true
+            }
+            let (take live, take identity, _) = root_row_lease(mut rows, row_id)
+            if let Error(
+                _,
+            ) = channel.send(
+                head_to,
+                CrossHeadQueueCursors(box
+                    .new(CrossHeadCursorBatch(
+                    row_id,
+                    cursors: take cursors,
+                    live: take live,
+                    identity: take identity,
+                    to_serve: conn.client(to_serve),
+                ))),
+            ) {
+                return false
+            }
+        },
+        CrossClaimQueue(row_id, take payload) => {
+            let codec: std.codec.Codec[CrossQueueClaimPayload] = std.codec.of()
+            let Ok(take claim) = std.codec.decode(codec, payload) else {
+                return true
+            }
+            let (take live, take identity, take seed) = root_row_lease(mut rows, row_id)
+            if let Error(
+                _,
+            ) = channel.send(
+                head_to,
+                CrossHeadClaimQueue(box
+                    .new(CrossHeadClaimRequest(
+                    row_id,
+                    claim: take claim,
+                    live: take live,
+                    identity: take identity,
+                    seed: take seed,
+                    to_serve: conn.client(to_serve),
+                ))),
+            ) {
+                return false
+            }
+        },
+        CrossCheckQueueWrite(row_id, check_id, reset, take payload) => {
+            let codec: std.codec.Codec[List[CrossQueueCheckItem]] = std.codec.of()
+            let Ok(take items) = std.codec.decode(codec, payload) else {
+                return true
+            }
+            if let Error(
+                _,
+            ) = channel.send(
+                head_to,
+                CrossHeadCheckQueueWrite(box
+                    .new(CrossHeadCheckRequest(
+                    row_id,
+                    check_id,
+                    reset,
+                    items: take items,
+                    to_serve: conn.client(to_serve),
+                ))),
+            ) {
+                return false
+            }
+        },
+        CrossOwnerLeft(row_id) => {
+            if let Some(take entry) = map.remove(mut rows, row_id) {
+                latest.publish(entry.live, arc.new(HeadLife(active: false)))
+                let owner = latest.read(entry.identity).number
+                if owner != 0u64 {
+                    if let Error(_) = channel.send(head_to, OwnerLeft(owner)) {
+                        return false
+                    }
+                }
+            }
+            if let Error(_) = channel.send(head_to, CrossHeadOwnerLeft(row_id)) {
+                return false
+            }
+        },
+        CrossRetireCaller(take caller) => {
+            if let Error(_) = channel.send(head_to, RetireCaller(take caller)) {
+                return false
+            }
+        },
+        CrossOpenSession(row_id, take caller) => {
+            let (
+                reply_to,
+                reply_from,
+            ): (Sender[ServeInput], Receiver[ServeInput]) = channel.new(1u64)
+            let req = SessionOpen(
+                owner: row_id,
+                opening: Some((take caller, take reply_to)),
+                decision: Unavailable,
+            )
+            if let Error(_) = channel.send(head_to, OpenSession(box.new(take req))) {
+                return false
+            }
+            let reply_serve = conn.client(to_serve)
+            if let Ok(
+                take h,
+            ) = task.try_spawn(
+                tasks,
+                bytes 4096u64,
+                (row_id, take reply_from, take reply_serve),
+                fn(take args: (u64, Receiver[ServeInput], core.Client[HeadToServe])) waits {
+                    let (rid, take rx, take out) = take args
+                    let decision = match channel.receive(rx) {
+                        Ok(SessionDecided(take decided)) => box.unbox(take decided).decision,
+                        _ => Unavailable,
+                    }
+                    let _ = conn.send(out, CrossSessionDecided(rid, decision))
+                },
+            ) {
+                list.push(mut helpers, take h)
+            } else {
+                let _ = conn.send(to_serve, CrossSessionDecided(row_id, Unavailable))
+            }
+        },
+        CrossCloseSession(row_id, session_id, cause) => {
+            let (
+                reply_to,
+                reply_from,
+            ): (Sender[ServeInput], Receiver[ServeInput]) = channel.new(1u64)
+            let req = SessionClose(owner: row_id, id: session_id, cause, supervisor: take reply_to)
+            if let Error(_) = channel.send(head_to, CloseSession(box.new(take req))) {
+                return false
+            }
+            let reply_serve = conn.client(to_serve)
+            if let Ok(
+                take h,
+            ) = task.try_spawn(
+                tasks,
+                bytes 4096u64,
+                (row_id, take reply_from, take reply_serve),
+                fn(take args: (u64, Receiver[ServeInput], core.Client[HeadToServe])) waits {
+                    let (rid, take rx, take out) = take args
+                    let _ = channel.receive(rx)
+                    let _ = conn.send(out, CrossSessionClosed(rid))
+                },
+            ) {
+                list.push(mut helpers, take h)
+            } else {
+                let _ = conn.send(to_serve, CrossSessionClosed(row_id))
+            }
+        },
+        CrossReadStreamTime(row_id, bookmark) => {
+            let (to, from): (Sender[StreamTime], Receiver[StreamTime]) = channel.new(1u64)
+            if let Error(_) = channel.send(head_to, ReadStreamTime(take to, bookmark)) {
+                return false
+            }
+            let reply_serve = conn.client(to_serve)
+            if let Ok(
+                take h,
+            ) = task.try_spawn(
+                tasks,
+                bytes 4096u64,
+                (row_id, take from, take reply_serve),
+                fn(take args: (u64, Receiver[StreamTime], core.Client[HeadToServe])) waits {
+                    let (rid, take rx, take out) = take args
+                    if let Ok(t) = channel.receive(rx) {
+                        let _ = conn.send(
+                            out,
+                            CrossStreamTimeReply(rid, encode_stream_time_payload(t)),
+                        )
+                    }
+                },
+            ) {
+                list.push(mut helpers, take h)
+            }
+        },
+        CrossReadStreamLatest(row_id, req_id, take caller, stream) => {
+            let (
+                to,
+                from,
+            ): (
+                Sender[Option[(u64, store.RequestDigest)]],
+                Receiver[Option[(u64, store.RequestDigest)]],
+            ) = channel.new(1u64)
+            let ask = LatestAsk(name: store.StreamKey(caller: take caller, id: stream), to: take to)
+            if let Error(_) = channel.send(head_to, ReadStreamLatest(take ask)) {
+                return false
+            }
+            let reply_serve = conn.client(to_serve)
+            if let Ok(
+                take h,
+            ) = task.try_spawn(
+                tasks,
+                bytes 4096u64,
+                (row_id, req_id, stream, take from, take reply_serve),
+                fn(
+                    take args: (
+                        u64,
+                        u64,
+                        StreamId,
+                        Receiver[Option[(u64, store.RequestDigest)]],
+                        core.Client[HeadToServe],
+                    ),
+                ) waits {
+                    let (rid, qid, sid, take rx, take out) = take args
+                    let answer = match channel.receive(rx) {
+                        Ok(take found) => take found,
+                        Error(_) => None,
+                    }
+                    let _ = conn.send(out, CrossStreamLatestReply(rid, qid, sid, take answer))
+                },
+            ) {
+                list.push(mut helpers, take h)
+            } else {
+                let _ = conn.send(to_serve, CrossStreamLatestReply(row_id, req_id, stream, None))
+            }
+        },
+        CrossHoldReaderCapture(take payload) => {
+            let codec: std.codec.Codec[store.ReaderHoldRequest] = std.codec.of()
+            if let Ok(take req) = std.codec.decode(codec, payload) {
+                // try_send-drop-ok: tail_release resends the hold
+                let _ = channel.try_send(
+                    head_to,
+                    HoldReaderCapture(box.new(ReaderHoldAdmission(request: take req))),
+                )
+            }
+        },
+        CrossBindAsk(row_id, req_id, take credential, take anonymous, ingress, bookmark) => {
+            let binding = if ingress {
+                None
+            } else {
+                bind_ask(bind_grant, take credential)
+            }
+            let allowance = match binding {
+                Some(ask) => hello_bytes(ask.allowance),
+                None => 8192u64,
+            }
+            let job = RootBindJob(
+                row_id,
+                req_id,
+                binding: take binding,
+                anonymous: take anonymous,
+                tasks,
+                head_to: channel.sender(head_to),
+                bookmark,
+                to_serve: conn.client(to_serve),
+            )
+            let run: fn(take RootBindJob[G]) -> () waits = run_root_bind_job
+            if let Ok(take h) = task.try_spawn(tasks, bytes allowance, take job, run) {
+                list.push(mut helpers, take h)
+            } else {
+                let codec: std.codec.Codec[CrossBindAnswerPayload] = std.codec.of()
+                let mut raw: Bytes = list.new()
+                result.unwrap(std.codec.encode(codec, mut raw, CrossBindErr(Unavailable)))
+                let _ = conn.send(to_serve, CrossBindAnswered(row_id, req_id, take raw))
+            }
+        },
+        CrossWatchProbeAsk(probe_id, take key) => {
+            let probes = match bind_grant {
+                Some(b) => copy_probes(b.probes),
+                None => None,
+            }
+            let reply_serve = conn.client(to_serve)
+            if let Ok(
+                take h,
+            ) = task.try_spawn(
+                tasks,
+                bytes 4096u64,
+                (probe_id, take key, take probes, take reply_serve),
+                fn(
+                    take args: (
+                        u64,
+                        Bytes,
+                        Option[Sender[std.stream_watch.Probe]],
+                        core.Client[HeadToServe],
+                    ),
+                ) waits {
+                    let (pid, take k, take service, take out) = take args
+                    let verdict: u8 = match take service {
+                        Some(take to) => {
+                            let (r_to, r_from): (Sender[bool], Receiver[bool]) = channel.new(1u64)
+                            if let Ok(
+                                (),
+                            ) = channel.send(
+                                to,
+                                std.stream_watch.Probe(key: arc.new(take k), reply: take r_to),
+                            ) {
+                                match channel.receive(r_from) {
+                                    Ok(true) => 0u8,
+                                    Ok(false) => 1u8,
+                                    _ => 2u8,
+                                }
+                            } else {
+                                2u8
+                            }
+                        },
+                        None => 2u8,
+                    }
+                    let _ = conn.send(out, CrossWatchProbeAnswered(pid, verdict))
+                },
+            ) {
+                list.push(mut helpers, take h)
+            } else {
+                let _ = conn.send(to_serve, CrossWatchProbeAnswered(probe_id, 2u8))
+            }
+        },
+        CrossGrantedCallAsk(
+            row_id,
+            req_id,
+            generation,
+            take caller,
+            take key,
+            take arg,
+            stream,
+            p,
+            deadline_ns,
+        ) => {
+            let grant = copy_call_grants(call_grant)
+            let launch: Option[GrantedLaunch[G]] = match view registration {
+                Some(r) => match registered_ordinal(r, key) {
+                    Some(ord) => match ordinal_adapter(r, Some(ord)) {
+                        Some(Granted(make_launch)) => Some(make_launch()),
+                        _ => None,
+                    },
+                    None => None,
+                },
+                None => None,
+            }
+            let call_budget = match view launch {
+                Some(
+                    prepared,
+                ) => int.saturating_add(
+                    int.saturating_add(prepared.allowance, GRANTED_WATCH_BYTES),
+                    8192u64,
+                ),
+                None => 8192u64,
+            }
+            let to_serve_copy = conn.client(to_serve)
+            let job = RootGrantedCallJob(
+                row_id,
+                req_id,
+                generation,
+                caller: take caller,
+                arg: take arg,
+                stream,
+                p,
+                deadline_ns,
+                grant: take grant,
+                launch: take launch,
+                tasks,
+                clock,
+                to_serve: take to_serve_copy,
+            )
+            let run: fn(take RootGrantedCallJob[G]) -> () waits = run_root_granted_call
+            if let Ok(take h) = task.try_spawn(tasks, bytes call_budget, take job, run) {
+                list.push(mut helpers, take h)
+            } else {
+                let codec: std.codec.Codec[Outcome] = std.codec.of()
+                let mut raw: Bytes = list.new()
+                result
+                    .unwrap(std.codec.encode(
+                    codec,
+                    mut raw,
+                    Refused(Budget(Room(requested: call_budget, available: 0u64))),
+                ))
+                let _ = conn.send(
+                    to_serve,
+                    CrossGrantedCallDone(row_id, req_id, generation, take raw),
+                )
+            }
+        },
+    }
+    true
+}
+
+type RootBindJob[G: send]: send {
+    row_id: u64,
+    req_id: u64,
+    binding: Option[BindAsk[G]],
+    anonymous: Caller,
+    tasks: Tasks,
+    head_to: Sender[HeadInput],
+    bookmark: Option[store.Position],
+    to_serve: core.Client[HeadToServe],
+}
+
+fn run_root_bind_job[G: send](take job: RootBindJob[G]) waits {
+    let RootBindJob(
+        row_id,
+        req_id,
+        binding: take binding,
+        anonymous: take anonymous,
+        tasks,
+        head_to: take head_to,
+        bookmark,
+        to_serve: take to_serve,
+    ) = take job
+    let identity: Result[LiveBinding, BindRefusal] = match take binding {
+        Some(take ask) => match prepare_binding(take ask, take anonymous) {
+            Ok((take bind_job, allowance)) => bound_caller(tasks, take bind_job, allowance),
+            Error(_) => Error(Unavailable),
+        },
+        None => Ok(anonymous_binding(take anonymous)),
+    }
+    let answer: CrossBindAnswerPayload = match take identity {
+        Ok(
+            LiveBinding(
+                binding: BoundCaller(caller: take caller, expires_at_ms),
+                guard: take guard,
+            ),
+        ) => {
+            let sample = match stream_time(head_to, bookmark) {
+                Some(
+                    t,
+                ) => Some(StreamTimePayload(
+                    queue_max: t.queue_limits.0,
+                    queue_bytes: t.queue_limits.1,
+                    now_ms: t.now_ms,
+                    retention_ms: t.retention_ms,
+                    stream_max: t.stream_max,
+                    caller_max: t.caller_max,
+                    position: t.position,
+                )),
+                None => None,
+            }
+            let watch_key = match take guard {
+                Some(take g) => std.stream_watch.guard_first_key(take g),
+                None => None,
+            }
+            CrossBindOk(take caller, expires_at_ms, take watch_key, sample)
+        },
+        Error(take refusal) => CrossBindErr(take refusal),
+    }
+    let codec: std.codec.Codec[CrossBindAnswerPayload] = std.codec.of()
+    let mut raw: Bytes = list.new()
+    result.unwrap(std.codec.encode(codec, mut raw, take answer))
+    let _ = conn.send(to_serve, CrossBindAnswered(row_id, req_id, take raw))
+}
+
+type RootGrantedCallJob[G: send]: send {
+    row_id: u64,
+    req_id: u64,
+    generation: u64,
+    caller: Caller,
+    arg: Bytes,
+    stream: StreamId,
+    p: u64,
+    deadline_ns: u64,
+    grant: Option[CallGrant[G]],
+    launch: Option[GrantedLaunch[G]],
+    tasks: Tasks,
+    clock: Clock,
+    to_serve: core.Client[HeadToServe],
+}
+
+fn run_root_granted_call[G: send](take job: RootGrantedCallJob[G]) waits {
+    let RootGrantedCallJob(
+        row_id,
+        req_id,
+        generation,
+        caller: take caller,
+        arg: take arg,
+        stream,
+        p,
+        deadline_ns,
+        grant: take grant,
+        launch: take launch,
+        tasks,
+        clock,
+        to_serve: take to_serve,
+    ) = take job
+    let outcome: Outcome = match (take grant, take launch) {
+        (Some(take call_grant), Some(take prepared)) => {
+            let (reply_to, reply_from): (Sender[WireEvent], Receiver[WireEvent]) = channel.new(1u64)
+            let named = wire_stream(clone(caller), stream)
+            let report = WireGrantReport(
+                tick: Tick(stream: take named, p, generation),
+                to: wire_port(take reply_to),
+                clock,
+                deadline: deadline_ns,
+            )
+            match (prepared.go)(
+                tasks,
+                FromCall(call_mint_of(call_grant)),
+                take caller,
+                take arg,
+                Some(WireGrant(take report)),
+            ) {
+                Ok(take handle) => {
+                    let got = match channel.receive_until(reply_from, At(clock, deadline_ns)) {
+                        Ok(WireEvent(e: GrantedDone(_, take out))) => take out,
+                        _ => Abandoned,
+                    }
+                    let _ = task.cancel_join(take handle)
+                    take got
+                },
+                Error(cap) => Refused(Budget(capacity_room(cap))),
+            }
+        },
+        (None, _) => Refused(NotAllowed),
+        (_, None) => Failed(Gone),
+    }
+    let codec: std.codec.Codec[Outcome] = std.codec.of()
+    let mut raw: Bytes = list.new()
+    result.unwrap(std.codec.encode(codec, mut raw, take outcome))
+    let _ = conn.send(to_serve, CrossGrantedCallDone(row_id, req_id, generation, take raw))
+}
+
+// Head-internal cross-Unit requests forwarded by `serve_head_ingress`.
+type CrossHeadCursorBatch: send {
+    row_id: u64,
+    cursors: List[CrossQueueCursorItem],
+    live: Latest[HeadLife],
+    identity: Latest[OwnerNumber],
+    to_serve: core.Client[HeadToServe],
+}
+
+type CrossHeadClaimRequest: send {
+    row_id: u64,
+    claim: CrossQueueClaimPayload,
+    live: Latest[HeadLife],
+    identity: Latest[OwnerNumber],
+    seed: Option[Arc[OwnerNumber]],
+    to_serve: core.Client[HeadToServe],
+}
+
+type CrossHeadCheckRequest: send {
+    row_id: u64,
+    check_id: u64,
+    reset: bool,
+    items: List[CrossQueueCheckItem],
+    to_serve: core.Client[HeadToServe],
+}
+
+// 16 KiB relay task in Root bridging `Inbox[CrossPubIn]` -> `PublisherPost`.
+type RootPubRelayJob: send {
+    from_serve: Inbox[CrossPubIn],
+    pub_to: PublisherPost,
+    to_serve: core.Client[HeadToServe],
+}
+
+fn run_root_pub_relay(take job: RootPubRelayJob) waits {
+    let RootPubRelayJob(
+        from_serve: take from_serve,
+        pub_to: take pub_to,
+        to_serve: take to_serve,
+    ) = take job
+    while let Ok(take msg) = conn.receive(from_serve) {
+        let forwarded: Option[PubIn] = match take msg {
+            CrossPubJoin(row_id, take first_raw) => {
+                let first = match take first_raw {
+                    Some(raw) => decode_cross_join_first(raw),
+                    None => None,
+                }
+                let (admit_to, _admit_from): (Sender[Admit], Receiver[Admit]) = channel.new(1u64)
+                Some(Joined(Join(
+                    to: CrossPort(row_id, conn.client(to_serve)),
+                    told: take admit_to,
+                    mark: None,
+                    closed: None,
+                    identity: None,
+                    fence: None,
+                    progress: None,
+                    taken: None,
+                    first: take first,
+                    http_credit: None,
+                )))
+            },
+            CrossPubSubscribed(
+                who,
+                sub,
+                generation,
+                take payload,
+            ) => match decode_cross_sub_input(payload) {
+                Some((take input, _)) => Some(WireSubscribed(who, sub, generation, take input)),
+                None => None,
+            },
+            CrossPubUnsubscribed(who, sub) => Some(Unsubscribed(who, sub)),
+            CrossPubLeft(who) => Some(Left(who)),
+            CrossPubDrained => Some(Drained),
+            CrossPubReaderSync(who, target_v) => Some(ReaderSync(who, target_v)),
+            CrossPubTaken(who, completes) => Some(CrossTaken(who, completes)),
+            CrossPubProgress(who, drained) => Some(CrossProgress(who, drained)),
+        }
+        if let Some(take pub_msg) = take forwarded {
+            if let Error(_) = send_input(pub_to, take pub_msg) {
+                return
+            }
+        }
+    }
+}
+
+// 16 KiB relay task in Root bridging `Inbox[ServeLifeEvent]` -> `serve_place_loop`.
+type RootLifeRelayJob: send {
+    from_serve: Inbox[ServeLifeEvent],
+    events: Sender[LifeEvent],
+    first_write: Option[Sender[u64]],
+    measure_reply: Receiver[Sender[ServeChargeSample]],
+    workers_reply: Receiver[Sender[()]],
+}
+
+fn run_root_life_relay(take job: RootLifeRelayJob) waits {
+    let RootLifeRelayJob(
+        from_serve: take from_serve,
+        events: take events,
+        first_write: take first_write,
+        measure_reply: take measure_reply,
+        workers_reply: take workers_reply,
+    ) = take job
+    let mut sent_end = false
+    while let Ok(take ev) = conn.receive(from_serve) {
+        match take ev {
+            LifePrepared(bound_addr) => {
+                let _ = channel.send(events, CrossServePrepared(bound_addr))
+            },
+            LifeIdle(value) => {
+                let _ = channel.send(events, ServeIdle(value))
+            },
+            LifeIdleChecked(Ok(())) => {
+                let (release, _parked): (Sender[()], Receiver[()]) = channel.new(1u64)
+                let _ = channel.send(events, ServeIdleChecked(Ok(take release)))
+            },
+            LifeIdleChecked(Error(why)) => {
+                let _ = channel.send(events, ServeIdleChecked(Error(why)))
+            },
+            LifeFrontTaken => {
+                let _ = channel.send(events, FrontTaken)
+            },
+            LifeWorkersStopped => {
+                if let Ok(take reply) = channel.try_receive(workers_reply) {
+                    // try_send-drop-ok: requester-owned cap-1 reply slot; failure means requester gave up
+                    let _ = channel.try_send(reply, ())
+                }
+            },
+            LifeFirstWrite(at) => {
+                if let Some(to) = view first_write {
+                    // try_send-drop-ok: one-shot first-write observer slot
+                    let _ = channel.try_send(to, at)
+                }
+            },
+            LifeMeasureServe(free, tables, seats, quiet) => {
+                if let Ok(take reply) = channel.try_receive(measure_reply) {
+                    // try_send-drop-ok: requester-owned cap-1 reply slot; failure means requester gave up
+                    let _ = channel.try_send(reply, (free, tables, seats, quiet))
+                }
+            },
+            LifeServeEnded(take exit) => {
+                sent_end = true
+                let _ = channel.send(events, ServeEnded(serve_unit_exit_to_result(take exit)))
+            },
+        }
+    }
+    if !sent_end {
+        let _ = channel.send(events, ServeEnded(Error(Missing("Serve Unit"))))
+    }
+}

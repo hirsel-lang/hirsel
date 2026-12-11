@@ -221,6 +221,9 @@ type ManagedHead[G: send, H: shareable + inert + send, S: send, A: send]: send {
     drain: Latest[Option[DrainWindow]],
     // The release watermark the head publishes for the serve's link writers.
     released: Latest[u64],
+    // W3-1 cross-Unit Posted[ReleaseWatermark] and Posted[PubRoundState] publishers.
+    posted_watermark: Option[WatermarkPublisher],
+    pub_posted: Option[core.Publisher[PubRoundState]],
     head_to: Sender[HeadInput],
     cut: CutActivity,
     triggering: Option[TriggerConfig],
@@ -238,6 +241,7 @@ type ManagedHeadPorts[G: send, H: shareable + inert + send, A: send] {
     recorder: Option[FlightRecorder],
     mailbox_to: Option[(Clock, Sender[HostOut])],
     generations: Option[Generations[G, H, A]],
+    posted_watermark: Option[WatermarkPublisher],
 }
 
 fn head_ended[G: send, H: shareable + inert + send, S: send, A: send](
@@ -249,7 +253,12 @@ fn head_ended[G: send, H: shareable + inert + send, S: send, A: send](
         G,
         H,
         A,
-    ] = ManagedHeadPorts(recorder: None, mailbox_to: None, generations: None)
+    ] = ManagedHeadPorts(
+        recorder: None,
+        mailbox_to: None,
+        generations: None,
+        posted_watermark: None,
+    )
     let ended: Result[Option[u64], StartError] = match open_managed_head(take job, mut ports) {
         Error(take problem) => Error(take problem),
         Ok(None) => Ok(None),
@@ -274,12 +283,19 @@ fn head_ended[G: send, H: shareable + inert + send, S: send, A: send](
                 recorder: take recorder,
                 mailbox_to: take mailbox_to,
                 generations: take starting,
+                posted_watermark: take posted_w,
             ) = take ports
             let mut generations = take starting
             let mut head = take hd
             head.ports.recorder = take recorder
-            latest.publish(released, arc.new(store.main_commit_version(head.db)))
+            let initial_v = store.main_commit_version(head.db)
+            latest.publish(released, arc.new(initial_v))
             head.ports.released = Some(released)
+            if let Some(take w) = take posted_w {
+                let mut pw = take w
+                watermark_publish_version(mut pw, initial_v)
+                head.ports.posted_watermark = Some(take pw)
+            }
             if let Some(take ports) = replace(mut generations, None) {
                 let mut binding = take ports
                 binding.http = take http
@@ -549,6 +565,8 @@ fn open_managed_head[G: send, H: shareable + inert + send, S: send, A: send](
         to: take to,
         mailbox_to: take mailbox_to,
         drain: take drain,
+        posted_watermark: take posted_w,
+        pub_posted: take pub_posted,
         head_to: take head_to,
         cut: take cut,
         triggering: take triggering,
@@ -564,6 +582,7 @@ fn open_managed_head[G: send, H: shareable + inert + send, S: send, A: send](
     ports.recorder = take recorder
     ports.mailbox_to = take mailbox_to
     ports.generations = take generations
+    ports.posted_watermark = take posted_w
     match backing.source {
         Seat(..) if !fields.seated => return Error(NoSeat),
         Seat(..) => (),
@@ -848,7 +867,7 @@ fn open_managed_head[G: send, H: shareable + inert + send, S: send, A: send](
             return Error(Open(Store(take problem)))
         },
     }
-    let mail = match mailbox(PUBLISHER_INBOX, publication_mode(reg)) {
+    let mail = match mailbox_with_posted(PUBLISHER_INBOX, publication_mode(reg), take pub_posted) {
         Ok(take mail) => take mail,
         Error(cap) => {
             stop_grants(take running_grants);
@@ -1250,8 +1269,11 @@ fn finish_head[G: send, H: shareable + inert + send](
         out: take last_word,
         cut: cut,
         trigger_drive: take drive,
+        ports: take head_ports_end0,
         ..,
     ) = take head
+    let mut head_ports_end = take head_ports_end0
+    let mut posted_w = replace(mut head_ports_end.posted_watermark, None)
     let tables = match take drive {
         Some(take scheduled) => Some(stop_triggers(take scheduled)),
         None => take drained_tables,
@@ -1267,11 +1289,17 @@ fn finish_head[G: send, H: shareable + inert + send](
         Ok(_) => (),
         Error(Io(Closed)) if cut => (),
         Error(take problem) => {
+            if let Some(mut w) = posted_w {
+                watermark_halt(mut w)
+            }
             let _ = close_store(take kept);
             return Error(Store(take problem))
         },
     }
     if stopped {
+        if let Some(mut w) = posted_w {
+            watermark_halt(mut w)
+        }
         let _ = close_store(take kept)
         return Error(PublisherStopped)
     }
@@ -1279,11 +1307,17 @@ fn finish_head[G: send, H: shareable + inert + send](
         Some(trigger_tables) => match next_trigger_due(kept, trigger_tables) {
             Ok(found) => found,
             Error(take problem) => {
+                if let Some(mut w) = posted_w {
+                    watermark_halt(mut w)
+                }
                 let _ = close_store(take kept);
                 return Error(Store(take problem))
             },
         },
         None => None,
+    }
+    if let Some(take w) = replace(mut posted_w, None) {
+        watermark_disarm(take w)
     }
     if parks {
         park_store(take kept)?

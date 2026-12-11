@@ -226,6 +226,7 @@ pub type ServiceInput: send =
     | WReaderLegLost(u16)
     | WReaderLegFailed(ReaderLegError)
     | WReaderResetNow
+    | WCrossAdmit(u64, Latest[RoundAt])
 
 pub type Service[C: send]: send {
     context: C,
@@ -267,6 +268,7 @@ pub opaque type WirePort: send =
     OwnInbox(Sender[WireEvent])
     | RowInbox(u64, Sender[ServeInput])
     | NotedInbox(Sender[WireEvent], Sender[u64], u64)
+    | CrossPort(u64, core.Client[HeadToServe])
 
 pub fn wire_port(take to: Sender[WireEvent]) -> WirePort noalloc {
     OwnInbox(take to)
@@ -277,6 +279,22 @@ pub fn copy_port(port: WirePort) -> WirePort {
         OwnInbox(to) => OwnInbox(channel.sender(to)),
         RowInbox(id, to) => RowInbox(id, channel.sender(to)),
         NotedInbox(to, note, value) => NotedInbox(channel.sender(to), channel.sender(note), value),
+        CrossPort(row_id, to) => CrossPort(row_id, conn.client(to)),
+    }
+}
+
+fn cross_port_row(port: WirePort) -> Option[u64] noalloc {
+    match port {
+        CrossPort(row_id, _) => Some(row_id),
+        _ => None,
+    }
+}
+
+fn wire_port_row_id(port: WirePort) -> u64 noalloc {
+    match port {
+        RowInbox(id, _) => id,
+        CrossPort(id, _) => id,
+        _ => 0u64,
     }
 }
 
@@ -360,6 +378,7 @@ fn port_try(port: WirePort, take sent: WireEvent) -> Result[(), SendError[WireEv
             let _ = channel.try_send(note, value)
             take sent_event
         },
+        CrossPort(_, _) => Ok(()),
     }
 }
 
@@ -378,6 +397,7 @@ fn port_send(port: WirePort, take sent: WireEvent) -> Result[(), Closed[WireEven
             let _ = channel.try_send(note, value)
             take sent_event
         },
+        CrossPort(_, _) => Ok(()),
     }
 }
 
@@ -414,6 +434,13 @@ type WireInput: send =
     | GrantedDone(Tick, Outcome)
     | LatestRead(Option[Frame])
     | QueueClaimed(StreamId, u64, Latest[bool], Option[store.QueueResume])
+    | CrossQueueClaimedEv(StreamId, u64, u64, store.QueueResume)
+    | CrossQueueReplyEv(Box[CrossQueueReplyPayload])
+    | CrossQueueCheckedEv(u64, Bytes)
+    | CrossQueueFencedEv(u64)
+    | CrossCursorRejectedEv
+    | CrossPubAdmittedEv(u64, Latest[RoundAt])
+    | CrossGrantedDoneEv(u64, Outcome)
     | JoinReady
     | HeadRetry
     | Decided(Option[SessionDecision])
@@ -763,6 +790,7 @@ fn try_head(head: WireHead, take batch: Requests) -> HeadOffer {
             Error(Full(_)) => fail("runner: the head inbox returned another input"),
             Error(Closed(_)) => InboxClosed,
         },
+        CrossHead(_) => InboxClosed,
         ReaderHead(_) => InboxClosed,
     }
 }
@@ -773,6 +801,9 @@ type HeadPost = PostTaken | PostHeld | PostLost
 // The session never waits to post to Head. Head's completions come back to this task.
 // A full inbox leaves the coalesced cursors or credit-backed call batch with the row.
 fn wire_post(mut work: WireWork, me: WirePort) -> HeadPost {
+    if option.is_some(work.state.retained.cross_head) {
+        return wire_post_cross(mut work)
+    }
     if list.len(work.state.requests.posts) == 0u64
         && list.len(work.state.retained.queue_cursors) == 0u64
         && option.is_none(work.state.retained.queue_claim) {
@@ -825,7 +856,9 @@ fn wire_post(mut work: WireWork, me: WirePort) -> HeadPost {
 // blocks wire_ordered_output behind DuePost.
 fn wire_queue_retry_due(work: WireWork) -> Option[u64] noalloc {
     if list.len(work.state.retained.queue_cursors) != 0u64
-        || option.is_some(work.state.retained.queue_claim) {
+        || option.is_some(work.state.retained.queue_claim)
+        || list.len(work.state.retained.cross_queue_cursors) != 0u64
+        || option.is_some(work.state.retained.cross_queue_claim) {
         return None
     }
     match work.state.retained.ordered {

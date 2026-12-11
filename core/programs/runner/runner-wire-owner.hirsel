@@ -600,6 +600,65 @@ fn wire_row_turn[C: send](
                 }
                 None
             },
+            CrossQueueClaimedEv(stream, epoch, queue_id, take claim) => {
+                row.work.state.reading = false
+                if row.transport.closing {
+                    continue
+                }
+                wire_install_cross_queue(mut row.work, stream, epoch, queue_id, take claim)
+                None
+            },
+            CrossQueueReplyEv(take reply) => {
+                if row.transport.closing {
+                    continue
+                }
+                wire_cross_queue_reply(mut row.work, box.unbox(take reply))
+                None
+            },
+            CrossQueueCheckedEv(check_id, take raw) => {
+                if row.transport.closing {
+                    continue
+                }
+                match wire_cross_queue_checked(mut row.work, check_id, raw) {
+                    Ok(take f) => take f,
+                    Error(code) => {
+                        wire_owner_refuse(mut row, code)
+                        None
+                    },
+                }
+            },
+            CrossQueueFencedEv(queue_id) => {
+                wire_cross_queue_fenced(mut row.work, queue_id)
+                None
+            },
+            CrossCursorRejectedEv => {
+                if let Some(valid) = row.work.state.retained.cursor_valid {
+                    latest.publish(valid, arc.new(false))
+                }
+                None
+            },
+            CrossPubAdmittedEv(who, take round) => {
+                let _ = wire_owner_step(mut row, WCrossAdmit(who, take round))
+                None
+            },
+            CrossGrantedDoneEv(req_id, take outcome) => {
+                if row.transport.closing {
+                    continue
+                }
+                if let Some(
+                    take tick,
+                ) = map.remove(mut row.work.state.retained.cross_granted_reqs, req_id) {
+                    match wire_owner_step(mut row, WGrantedDone(take tick, take outcome)) {
+                        Ok(take f) => take f,
+                        Error(code) => {
+                            wire_owner_refuse(mut row, code);
+                            None
+                        },
+                    }
+                } else {
+                    None
+                }
+            },
             LatestRead(take answer) => {
                 let _ = replace(mut row.turn.requests.running.reading, None)
                 row.work.state.reading = false
@@ -1144,30 +1203,6 @@ fn wire_service_ready[C: send](st: WireRow[C]) -> bool noalloc {
     }
 }
 
-// The service's finish at the row's end, in its own bounded isolate; a finish that fails
-// leaves nothing for the publisher.
-fn wire_owner_finish[C: send](take service: Box[Service[C]], pub_to: PublisherPost, limit: u64) {
-    let ran = bound bytes limit {
-        let (to, from): (Sender[Box[Service[C]]], Receiver[Box[Service[C]]]) = channel.new(1u64)
-        let _ = channel.try_send(to, take service) // try_send-drop-ok: fresh cap-1, only send
-        isolate(
-            scoped fn() -> Option[PubIn] {
-                match channel.try_receive(from) {
-                    Ok(take owned) => {
-                        let mut last = take owned
-                        let finishing = last.finish
-                        finishing(mut last.context)
-                    },
-                    _ => None
-                }
-            },
-        )
-    }
-    if let Ok(Ok(Ok(Some(take left)))) = take ran {
-        let _ = try_input(pub_to, take left)
-    }
-}
-
 // A service allocation in its bounded isolate. One that fails takes the service, and the
 // session closes 1011 as after a failed step (None).
 fn wire_owner_allocate[C: send](
@@ -1678,53 +1713,6 @@ fn wire_owner_runner[C: send](
     take next
 }
 
-// §3 "Repair": the publisher's Updates already queued behind this one are taken in the same
-// run, in inbox order, and staged by one delivery job, so an owner whose staging falls behind
-// the publisher's rounds takes its backlog at once instead of one job per round.
-fn wire_take_updates[C: send](mut st: WireRow[C], mut updates: List[Update]) {
-    let wakes = wire_take_queued(
-        mut st.transport.mail,
-        mut st.transport.run,
-        SESSION_OUTPUT_C,
-        mut updates,
-        mut st.turn.deferred.held,
-    )
-    if wakes != 0u64 {
-        let _ = wire_owner_step(mut st, WDrained)
-    }
-}
-
-// Takes queued Updates into `updates` until it holds `capacity`, the mail is empty, or an
-// event of another kind comes; that event is kept in `held` and handled next. Each take
-// counts toward the drain wake as any take does; returns the wakes due.
-fn wire_take_queued(
-    mut mail: Deque[WireEvent],
-    mut run: u64,
-    capacity: u64,
-    mut updates: List[Update],
-    mut held: Option[Box[WireEvent]],
-) -> u64 {
-    let mut wakes = 0u64
-    while list.len(updates) < capacity {
-        let Some(take e) = wire_take_mail(mut mail) else {
-            return wakes
-        }
-        if wire_taken(mut run, capacity) {
-            wakes += 1u64
-        }
-        match take e {
-            WireEvent(
-                e: FromRunner(Notice(e: Updated(take more))),
-            ) => list.push(mut updates, take more),
-            take other => {
-                held = Some(box.new(take other));
-                return wakes
-            },
-        }
-    }
-    wakes
-}
-
 // Installs the Hello binding's result and joins the session to the ledger.
 fn wire_owner_hello[C: send](
     mut st: WireRow[C],
@@ -2141,74 +2129,4 @@ fn wire_owner_send[C: send](
         }
     }
     Go(None)
-}
-
-// Hands one unit to the transport after its release check (§3); the handoff is its
-// acceptance, and its Sent, Dropped or end is the owner's next event. An Event frame
-// hands the Front only its public first octet, and a link only its gate.
-fn wire_owner_write[C: send](mut st: WireRow[C], take u: WireUnit) waits {
-    let WireUnit(frame: take frame, check: take check, write_ack: write_ack) = take u
-    st.transport.busy = true
-    if let Some(c) = check {
-        if !release_load(c.round, c.fence, c.version) {
-            st.turn.output.done = Some(box.new(wire_event(Dropped)));
-            return
-        }
-    }
-    let report = if write_ack {
-        replace(mut st.turn.output.first_write, None)
-    } else {
-        None
-    }
-    let dep = match check {
-        Some(c) => c.version,
-        None => 0u64,
-    }
-    match event_write_instances(mut st.work.state.writes.sending) {
-        Some(take stamps) => {
-            let linked = row_linked(st.transport.port)
-            if !linked && (list.len(frame) < 2u64 || frame[0u64] != 130u8) {
-                fail("runner: event is not a binary message")
-            }
-            st
-                .turn
-                .output
-                .unit = Some(EventOctet(
-                box
-                    .new(EventFrame(
-                    packet: take frame,
-                    instances: take stamps,
-                    check: option.unwrap(take check),
-                )),
-                take report,
-            ))
-            let octet = if linked {
-                None
-            } else {
-                Some(b"\x82")
-            }
-            wire_hand_unit(mut st, take octet, true, dep)
-        },
-        None => {
-            st.turn.output.unit = Some(Whole(take report))
-            wire_hand_unit(mut st, Some(take frame), true, dep)
-        },
-    }
-}
-
-// At most one inbox capacity of uninterrupted takes between publisher wakes.
-fn wire_taken(mut run: u64, capacity: u64) -> bool noalloc {
-    run += 1u64
-    if run == capacity {
-        run = 0u64;
-        true
-    } else {
-        false
-    }
-}
-
-fn wire_finish_owner[C: send](mut service: Service[C], pub_to: PublisherPost) {
-    if let Some(take left) = (service.finish)(mut service.context) {
-        let _ = try_input(pub_to, take left)
-    }
 }
