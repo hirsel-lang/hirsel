@@ -1,9 +1,23 @@
+#include <version>
+#ifdef __GLIBC__
+#if !__GLIBC_PREREQ(2, 30)
+#undef _GLIBCXX_USE_PTHREAD_COND_CLOCKWAIT
+#undef _GLIBCXX_USE_PTHREAD_MUTEX_CLOCKLOCK
+#undef _GLIBCXX_USE_PTHREAD_RWLOCK_CLOCKLOCK
+#endif
+#endif
+
 #include "core_passes.h"
 #include "aggregate_phi.h"
 #include "failure_edges.h"
 
 #include <llvm-c/Support.h>
 #include <llvm-c/Target.h>
+#include <llvm/ADT/SCCIterator.h>
+#include <llvm/IR/Dominators.h>
+#include <llvm/IR/IRBuilder.h>
+#include <llvm/IR/IntrinsicInst.h>
+#include <llvm/IR/Module.h>
 #include <llvm/Support/CommandLine.h>
 
 extern "C" {
@@ -122,7 +136,50 @@ extern "C" LLVMErrorRef hirsel_llvm_run_standalone_release(
         nullptr, 0, nullptr, nullptr);
 }
 
+// A pointer phi at a join uses each incoming address on its own edge. A
+// destination constructed in just one arm can therefore begin in that arm,
+// even if a call through the joined pointer can retain a view until return.
+// Leave its end at function exit. A begin inside a cycle could invalidate
+// bytes reached through a pointer carried from the previous iteration.
+static void begin_conditional_slots(llvm::Function &f) {
+    using namespace llvm;
+    SmallVector<AllocaInst *, 8> slots;
+    for (Instruction &i : f.getEntryBlock()) {
+        auto *slot = dyn_cast<AllocaInst>(&i);
+        if (!slot || !slot->isStaticAlloca() || !slot->getAllocatedType()->isArrayTy() ||
+            slot->isUsedWithInAlloca() || slot->isSwiftError()) continue;
+        if (any_of(slot->users(), [](User *u) { return isa<PHINode>(u); }) &&
+            none_of(slot->users(), [](User *u) { return isa<LifetimeIntrinsic>(u); }))
+            slots.push_back(slot);
+    }
+    if (slots.empty()) return;
+    DominatorTree dom(f);
+    SmallPtrSet<BasicBlock *, 16> cyclic;
+    for (auto it = scc_begin(&f); !it.isAtEnd(); ++it)
+        if (it.hasCycle()) cyclic.insert(it->begin(), it->end());
+    BasicBlock *entry = &f.getEntryBlock();
+    for (AllocaInst *slot : slots) {
+        BasicBlock *start = nullptr;
+        for (Use &u : slot->uses()) {
+            auto *inst = dyn_cast<Instruction>(u.getUser());
+            if (!inst) { start = entry; break; }
+            auto *phi = dyn_cast<PHINode>(inst);
+            auto *bb = phi ? phi->getIncomingBlock(u) : inst->getParent();
+            if (!dom.isReachableFromEntry(bb)) continue;
+            start = start ? dom.findNearestCommonDominator(start, bb) : bb;
+            if (start == entry) break;
+        }
+        while (start && start != entry && cyclic.contains(start))
+            start = dom.getNode(start)->getIDom()->getBlock();
+        if (start && start != entry && !start->isEHPad() && start->getFirstInsertionPt() != start->end())
+            IRBuilder<>(&*start->getFirstInsertionPt()).CreateLifetimeStart(slot);
+    }
+}
+
 extern "C" void hirsel_llvm_prepare_codegen(LLVMModuleRef module, int profile, uint64_t frame_limit) {
+    if (profile != HIRSEL_CODEGEN_DEV)
+        for (llvm::Function &f : *llvm::unwrap(module))
+            if (!f.isDeclaration()) begin_conditional_slots(f);
     if (profile == HIRSEL_CODEGEN_SPEED) hirsel_llvm_align_release_functions(module);
     if (profile == HIRSEL_CODEGEN_DEV) hirsel_llvm_promote_development_slots(module);
 #ifdef HIRSEL_PROFILE_FRAME_POINTERS

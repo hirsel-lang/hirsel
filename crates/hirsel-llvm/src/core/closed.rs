@@ -50,9 +50,11 @@ impl FunctionEmitter<'_> {
                 let size = place_size(self.module, self.recipes, self.body.addresses[a.index()].ty);
                 let (a, b) = (self.address(a), self.address(b));
                 let tmp = self.temp(Type::bytes(size));
+                self.intrinsic_void("llvm.lifetime.start.p0", &[ptr(tmp.clone())]);
                 self.copy_bytes(&tmp, &a, size);
                 self.copy_bytes(&a, &b, size);
                 self.copy_bytes(&b, &tmp, size);
+                self.intrinsic_void("llvm.lifetime.end.p0", &[ptr(tmp)]);
             }
             _ => unreachable!("not a closed instruction"),
         }
