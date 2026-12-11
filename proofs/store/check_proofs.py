@@ -58,22 +58,26 @@ BOUNDS = {
     "retention": {
         "NKeys": "2", "MaxStamp": "3", "MaxPack": "3", "MaxCrash": "1",
         "WithExport": "FALSE", "WithFork": "FALSE", "WithBuild": "FALSE", "WithTail": "FALSE",
+        "WithInPlace": "FALSE",
     },
     # The fork row and its lineage cells (review 3177 F3). One key and no crash
     # keep it tractable; the crash interleavings are the retention bound's.
     "retention_fork": {
         "NKeys": "1", "MaxStamp": "3", "MaxPack": "3", "MaxCrash": "0",
         "WithExport": "FALSE", "WithFork": "TRUE", "WithBuild": "FALSE", "WithTail": "FALSE",
+        "WithInPlace": "FALSE",
     },
     "retention_export": {
         "NKeys": "2", "MaxStamp": "3", "MaxPack": "3", "MaxCrash": "1",
         "WithExport": "TRUE", "WithFork": "FALSE", "WithBuild": "FALSE", "WithTail": "FALSE",
+        "WithInPlace": "FALSE",
     },
     # The hot Tiered build pin (STORE-SPEC v2.169 as amended by v2.171): one key of
     # the built collection plus the untouched collection U.
     "retention_build": {
         "NKeys": "1", "MaxStamp": "4", "MaxPack": "3", "MaxCrash": "1",
         "WithExport": "FALSE", "WithFork": "FALSE", "WithBuild": "TRUE", "WithTail": "FALSE",
+        "WithInPlace": "FALSE",
     },
     # A projector image as a capture's tail base (STORE-SPEC v2.177): a Memory
     # primary reading the image after demotion, the image released, expiry, reclaim
@@ -81,7 +85,18 @@ BOUNDS = {
     "retention_tail": {
         "NKeys": "1", "MaxStamp": "3", "MaxPack": "2", "MaxCrash": "1",
         "WithExport": "FALSE", "WithFork": "FALSE", "WithBuild": "FALSE",
-        "WithTail": "TRUE",
+        "WithTail": "TRUE", "WithInPlace": "FALSE",
+    },
+    # Lane H: Tiered Hot in-place edits beside Snapshots, cuts, compaction and crashes.
+    "retention_inplace": {
+        "NKeys": "1", "MaxStamp": "4", "MaxPack": "2", "MaxCrash": "1",
+        "WithExport": "FALSE", "WithFork": "FALSE", "WithBuild": "FALSE",
+        "WithTail": "FALSE", "WithInPlace": "TRUE",
+    },
+    "retention_inplace_tend": {
+        "NKeys": "1", "MaxStamp": "4", "MaxPack": "2", "MaxCrash": "1",
+        "WithExport": "FALSE", "WithFork": "FALSE", "WithBuild": "FALSE",
+        "WithTail": "FALSE", "WithInPlace": "TRUE",
     },
     "catchup": {
         "Vals": '{"a", "b", "c"}', "MaxWrites": "4", "MaxDemote": "2", "MaxCrash": "1",
@@ -124,7 +139,8 @@ BOUNDS["horizon_retire3"] = {**BOUNDS["horizon"], "MaxCuts": "2", "Revisions": "
 INVARIANTS = {
     "StoreRetention": ["RetainReachable", "SnapReadable", "ImageComplete", "AckedDurable",
                        "IdleReachesNoFrame", "ProbeClaim", "Progress", "CellsListed", "IdleProgress",
-                       "ListedKept", "LiveCoversCells"],
+                       "ListedKept", "LiveCoversCells", "HotSnapStable", "HotHeadExact",
+                       "HotStampFunctional", "HotTendPinned"],
     "StoreDirectReplay": ["StampDisjoint", "CounterCovers"],
     "StoreBucketFollower": ["HeadComplete", "ProtectedClosure", "WholeCapture", "AckSelected", "NoExpiredValue",
                             "NoFalseReclaim", "MissingVerdict"],
@@ -158,6 +174,8 @@ BASELINES = [
     ("retention-v2164-build", "StoreRetention", "v2164", "retention_build", False),
     ("retention-v2164-tail", "StoreRetention", "v2164", "retention_tail", False),
     ("retention-tend", "StoreRetention", "tend", "tend", False),
+    ("retention-inplace", "StoreRetention", "v2164", "retention_inplace", False),
+    ("retention-inplace-tend", "StoreRetention", "tend", "retention_inplace_tend", False),
     ("catchup-v2161", "StoreCatchUp", "v2161", "catchup", False),
     ("janitor", "StoreJanitor", None, "janitor", False),
     ("stream", "StoreStreamPark", "lease_head", "stream", False),
@@ -201,7 +219,7 @@ COVER_MODULE = {"direct_replay": "StoreDirectReplay", "direct": "StoreDirectPack
                 "horizon_shorten": "StoreHorizon", "horizon_retire": "StoreHorizon"}
 UNRULED = ("direct_replay", "direct", "follower_capture", "bucket_follower", "horizon", "horizon_shorten", "horizon_retire")
 # The rules a witness runs under; v2164 for the rest.
-COVER_RULES = {"tend": "tend", "park": "lease_head"}
+COVER_RULES = {"tend": "tend", "retention_inplace_tend": "tend", "park": "lease_head"}
 COVERS = [
     ("NoRetainedRead", "bucket_follower"), ("NoPresentReclaim", "bucket_follower"),
     ("NoLostReplyRace", "bucket_follower"), ("NoLateCAS", "bucket_follower"),
@@ -225,6 +243,8 @@ COVERS = [
     ("NoOrphanDropped", "retention_build"),
     ("NoTailRetire", "retention_tail"), ("NoTailReclaim", "retention_tail"),
     ("NoTendWrite", "tend"), ("NoTendRetire", "tend"), ("NoTendRebase", "tend"),
+    ("NoHotInPlace", "retention_inplace"), ("NoHotCowOnSnap", "retention_inplace"),
+    ("NoHotInPlaceThenCut", "retention_inplace"), ("NoHotCowOnTend", "retention_inplace_tend"),
     # Park (§12.11.16, proposed): a woken Place acks a frame, a rival claims a parked Place, a wake is
     # refused, a wake starts stalled and settles the row under (a), rule (b) drops a dead claim's row on
     # a parked Place, a park record meets a later incarnation, a refused wake's service was fenced, a
@@ -384,7 +404,7 @@ def trace_tlc(path, mutant, tmp, rows=None, reject=None):
     consts = {"NKeys": "1", "MaxStamp": "2", "MaxPack": str(max(1, packs)),
               "MaxCrash": str(sum(r["kind"] == "reopen" for r in rows)),
               "WithExport": "FALSE", "WithFork": "FALSE", "WithBuild": "FALSE",
-              "WithTail": "FALSE", "Track": "FALSE",
+              "WithTail": "FALSE", "WithInPlace": "FALSE", "Track": "FALSE",
               "Rules": '"v2164"', "Mutant": f'"{mutant}"'}
     cfg = Path(tmp) / f"{tag}.cfg"
     cfg.write_text("SPECIFICATION TraceSpec\nCONSTANTS\n" +

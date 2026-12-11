@@ -51,15 +51,20 @@
  * pin of main), a Snapshot whose primary may be Memory while it carries the image
  * as a tail base, lease expiry, and the projector releasing the image while the
  * capture can still read it.
+ * WithInPlace adds Lane H (AP10 for Tiered Hot pages): Hot pages live in a mutable
+ * Arc pool (`hot.pages`). A uniquely owned Tiered Hot page mutates in place and
+ * restamps (`WriteInPlace`), while a Hot page shared with a live Snapshot or a
+ * tended cut pin (`stg.from`), or any Cold page, copies on write (`Write`).
  * Mutant names one seeded one-rule bug, or "none". README.md lists them.
  *)
 EXTENDS Naturals, Sequences, FiniteSets, TLC
 
 CONSTANTS NKeys, MaxStamp, MaxPack, MaxCrash, Rules, Mutant, WithExport, WithFork,
-          WithBuild, WithTail, Track
+          WithBuild, WithTail, WithInPlace, Track
 
 ASSUME Rules \in {"v2157", "v2157_restart", "count3157", "v2164", "tend"}
 ASSUME Rules = "tend" => ~WithBuild
+ASSUME WithInPlace => ~WithBuild
 
 \* The current text's rules: "tend" reads every rule as "v2164" does.
 V2164 == Rules \in {"v2164", "tend"}
@@ -68,15 +73,21 @@ Tended == Rules = "tend"
 Keys == 1..NKeys
 Packs == 1..MaxPack
 Stamps == 1..MaxStamp
+HotIds == 1..(3 * NKeys)
 
 \* One record shape for every reference, so TLC compares them freely.
 \* k = "C": a Cold frame at PACK_INDEX row i of pack p, with stamp s.
-\* k = "H": a Hot page with stamp s (no location yet; T2 emits it).
+\* k = "H": a Hot page with stamp s (when WithInPlace, p is its Arc slot id in hot.pages;
+\*          otherwise p = 0; T2 emits it).
 \* k = "M": a Memory page, or no row; never a class-3/4 frame.
 Cold(p, i, s) == [k |-> "C", p |-> p, i |-> i, s |-> s]
 Hot(s) == [k |-> "H", p |-> 0, i |-> 0, s |-> s]
+HotAt(id, s) == [k |-> "H", p |-> id, i |-> 0, s |-> s]
 Mem == [k |-> "M", p |-> 0, i |-> 0, s |-> 0]
 MemRefs == [x \in Keys |-> Mem]
+FreeHot == [stamp |-> 0, val |-> 0]
+ZeroVals == [x \in Keys |-> 0]
+NoHot == [on |-> FALSE]
 
 NoRoot == [on |-> FALSE, refs |-> MemRefs, w |-> 0]
 NoFork == [on |-> FALSE, w |-> 0, res |-> "M", refs |-> MemRefs]
@@ -115,10 +126,31 @@ VARIABLES
     ev,         \* tags of what the last cut did: every tag when Track (the cover runs),
                 \* else only "idleNoRetire" (IdleProgress), so baselines add no states
     stg,        \* "tend" only, writer memory: a planned cut not yet published
+    hot,        \* WithInPlace only: mutable Hot Arc pool, pack values, logical head/snap/stg values
     crashes
 
 vars == <<head, gen, packRows, files, nextPack, nextStamp, cursor, snap, export, bld,
-          acked, pending, fault, rewind, ev, stg, crashes>>
+          acked, pending, fault, rewind, ev, stg, hot, crashes>>
+
+HotReach(hRefs, sOn, sRefs, gOn, gFrom) ==
+    {hRefs[x].p : x \in {k \in Keys : hRefs[k].k = "H"}}
+    \cup (IF sOn THEN {sRefs[x].p : x \in {k \in Keys : sRefs[k].k = "H"}} ELSE {})
+    \cup (IF gOn THEN {gFrom[x].p : x \in {k \in Keys : gFrom[k].k = "H"}} ELSE {})
+
+NormHot(pgs, hRefs, sOn, sRefs, gOn, gFrom) ==
+    LET live == HotReach(hRefs, sOn, sRefs, gOn, gFrom)
+    IN [id \in HotIds |-> IF id \in live THEN pgs[id] ELSE FreeHot]
+
+HotShared(id) ==
+    \/ (Mutant # "inplace_ignores_snap" /\ snap.on
+        /\ \E k \in Keys : snap.refs[k].k = "H" /\ snap.refs[k].p = id)
+    \/ (Mutant # "inplace_ignores_tend" /\ stg.on
+        /\ \E k \in Keys : stg.from[k].k = "H" /\ stg.from[k].p = id)
+
+RefStamp(r) == IF WithInPlace /\ r.k = "H" /\ r.p # 0 THEN hot.pages[r.p].stamp ELSE r.s
+RefVal(r) == IF r.k = "H" THEN hot.pages[r.p].val
+             ELSE IF r.k = "C" THEN hot.packVals[r.p][r.i]
+             ELSE 0
 
 -----------------------------------------------------------------------------
 \* Holder roots of a generation (§13.6 "The probe": participating roots).
@@ -146,7 +178,10 @@ IsIdleGen(g) == g.hres # "T" /\ ~g.pin.on /\ ~(g.fork.on /\ g.fork.res = "T")
 
 -----------------------------------------------------------------------------
 InitFor(res) ==
-    /\ head = [res |-> res, refs |-> IF res = "M" THEN MemRefs ELSE [x \in Keys |-> Hot(x)],
+    /\ head = [res |-> res,
+               refs |-> IF res = "M" THEN MemRefs
+                        ELSE IF WithInPlace THEN [x \in Keys |-> HotAt(x, x)]
+                        ELSE [x \in Keys |-> Hot(x)],
                u |-> IF WithBuild THEN Hot(NKeys + 1) ELSE Mem]
     /\ gen = [hres |-> res, hrefs |-> MemRefs, hu |-> Mem, pin |-> NoRoot, queue |-> {},
               fork |-> NoFork, build |-> NoRoot, img |-> NoRoot, cells |-> {},
@@ -165,6 +200,17 @@ InitFor(res) ==
     /\ rewind = "none"
     /\ ev = {}
     /\ stg = NoStg
+    /\ hot = IF WithInPlace
+             THEN [pages |-> [id \in HotIds |-> IF res = "T" /\ id \in Keys
+                                                THEN [stamp |-> id, val |-> id]
+                                                ELSE FreeHot],
+                   packVals |-> [p \in Packs |-> <<>>],
+                   headVals |-> IF res = "T" THEN [x \in Keys |-> x] ELSE ZeroVals,
+                   snapVals |-> ZeroVals,
+                   stgVals |-> ZeroVals,
+                   stampVals |-> [s \in Stamps |-> IF res = "T" /\ s \in Keys THEN s ELSE 0],
+                   edited |-> {}]
+             ELSE NoHot
     /\ crashes = 0
 
 Init == InitFor("T")
@@ -174,12 +220,66 @@ Init == InitFor("T")
 
 \* A hot Migrate holds `mut db` from staging to publish (§13.10a "Why not chunked
 \* publishing commits"), so no commit, Snapshot or pin runs during a build.
+\* When WithInPlace, Write(x) is the COW path (Cold page or shared Hot page);
+\* WriteInPlace(x) mutates a uniquely owned Hot page in place (AP10).
 Write(x) ==
     /\ head.res = "T" /\ ~bld.on /\ (stg.on => stg.head.res = head.res)
     /\ nextStamp <= MaxStamp
-    /\ head' = [head EXCEPT !.refs[x] = Hot(nextStamp)]
+    /\ IF WithInPlace
+       THEN /\ (head.refs[x].k # "H" \/ HotShared(head.refs[x].p))
+            /\ LET free == {id \in HotIds : hot.pages[id].stamp = 0}
+                   nid == MinOf(free)
+                   newRefs == [head.refs EXCEPT ![x] = HotAt(nid, nextStamp)]
+                   gFrom == IF stg.on THEN stg.from ELSE MemRefs
+                   old == head.refs[x]
+                   snapCow == old.k = "H" /\ snap.on
+                              /\ \E k \in Keys : snap.refs[k].k = "H" /\ snap.refs[k].p = old.p
+                   tendCow == old.k = "H" /\ stg.on
+                              /\ \E k \in Keys : stg.from[k].k = "H" /\ stg.from[k].p = old.p
+                   cowTags == (IF snapCow THEN {"hotCowSnap"} ELSE {})
+                              \cup (IF tendCow THEN {"hotCowTend"} ELSE {})
+               IN /\ free # {}
+                  /\ head' = [head EXCEPT !.refs = newRefs]
+                  /\ hot' = [hot EXCEPT
+                                !.pages = NormHot([hot.pages EXCEPT ![nid] = [stamp |-> nextStamp, val |-> nextStamp]],
+                                                  newRefs, snap.on, snap.refs, stg.on, gFrom),
+                                !.headVals[x] = nextStamp,
+                                !.stampVals[nextStamp] = nextStamp]
+                  /\ ev' = IF Track THEN cowTags ELSE {}
+       ELSE /\ head' = [head EXCEPT !.refs[x] = Hot(nextStamp)]
+            /\ hot' = hot
+            /\ ev' = {}
     /\ nextStamp' = nextStamp + 1
-    /\ rewind' = "none" /\ ev' = {}
+    /\ rewind' = "none"
+    /\ UNCHANGED <<gen, packRows, files, nextPack, cursor, snap, export, bld, acked, pending, fault, stg, crashes>>
+
+\* Lane H: Tiered Hot in-place edit (AP10). Mutates a uniquely owned Hot page
+\* in place and restamps it. Mutant inplace_edits_cold tries to mutate a Cold
+\* pack frame in place; mutant inplace_keeps_stamp skips restamping; mutants
+\* inplace_ignores_snap and inplace_ignores_tend skip sharing checks in HotShared.
+WriteInPlace(x) ==
+    /\ WithInPlace /\ head.res = "T" /\ ~bld.on /\ (stg.on => stg.head.res = head.res)
+    /\ nextStamp <= MaxStamp
+    /\ IF Mutant = "inplace_edits_cold" /\ head.refs[x].k = "C"
+       THEN LET r == head.refs[x] IN
+            /\ hot' = [hot EXCEPT !.packVals[r.p][r.i] = nextStamp,
+                                  !.headVals[x] = nextStamp]
+            /\ head' = head
+            /\ ev' = {}
+       ELSE /\ head.refs[x].k = "H" /\ ~HotShared(head.refs[x].p)
+            /\ LET id == head.refs[x].p
+                   newStamp == IF Mutant = "inplace_keeps_stamp"
+                               THEN hot.pages[id].stamp ELSE nextStamp
+               IN /\ hot' = [hot EXCEPT
+                                !.pages[id] = [stamp |-> newStamp, val |-> nextStamp],
+                                !.headVals[x] = nextStamp,
+                                !.stampVals[newStamp] = IF Mutant = "inplace_keeps_stamp"
+                                                        THEN @ ELSE nextStamp,
+                                !.edited = @ \cup {newStamp}]
+                  /\ head' = [head EXCEPT !.refs[x] = HotAt(id, newStamp)]
+                  /\ ev' = IF Track THEN {"hotInPlace"} ELSE {}
+    /\ nextStamp' = nextStamp + 1
+    /\ rewind' = "none"
     /\ UNCHANGED <<gen, packRows, files, nextPack, cursor, snap, export, bld, acked, pending, fault, stg, crashes>>
 
 \* §13.5 holder leases: a Snapshot that reaches Cold slots leases its generation;
@@ -197,12 +297,20 @@ Capture ==
            protect == head.res = "T" \/ (Mutant # "tail_lease_ignored" /\ \E x \in Keys : base[x].k = "C")
        IN snap' = [on |-> TRUE, refs |-> head.refs, leased |-> IF protect THEN gen.listed ELSE {},
                    w |-> nextStamp, prim |-> head.res, base |-> base, expired |-> FALSE]
+    /\ hot' = IF WithInPlace
+              THEN [hot EXCEPT !.snapVals = [x \in Keys |-> RefVal(head.refs[x])]]
+              ELSE hot
     /\ rewind' = "none" /\ ev' = {}
     /\ UNCHANGED <<head, gen, packRows, files, nextPack, nextStamp, cursor, export, bld, acked, pending, fault, stg, crashes>>
 
 DropSnap ==
     /\ snap.on
     /\ snap' = [snap EXCEPT !.on = FALSE, !.leased = {}]
+    /\ hot' = IF WithInPlace
+              THEN [hot EXCEPT !.pages = NormHot(hot.pages, head.refs, FALSE, MemRefs, stg.on,
+                                                 IF stg.on THEN stg.from ELSE MemRefs),
+                               !.snapVals = ZeroVals]
+              ELSE hot
     /\ rewind' = "none" /\ ev' = {}
     /\ UNCHANGED <<head, gen, packRows, files, nextPack, nextStamp, cursor, export, bld, acked, pending, fault, stg, crashes>>
 
@@ -213,7 +321,7 @@ Expire ==
     /\ WithTail /\ snap.on /\ ~snap.expired
     /\ snap' = [snap EXCEPT !.leased = {}, !.expired = TRUE]
     /\ rewind' = "none" /\ ev' = {}
-    /\ UNCHANGED <<head, gen, packRows, files, nextPack, nextStamp, cursor, export, bld, acked, pending, fault, stg, crashes>>
+    /\ UNCHANGED <<head, gen, packRows, files, nextPack, nextStamp, cursor, export, bld, acked, pending, fault, stg, hot, crashes>>
 
 \* Mutant ack_before_publish: `pin` answers before its cut publishes (§1.9 says the
 \* ticket is the cut's generation).
@@ -223,7 +331,7 @@ RequestPin ==
     /\ pending' = TRUE
     /\ acked' = acked \cup {"s"}
     /\ rewind' = "none" /\ ev' = {}
-    /\ UNCHANGED <<head, gen, packRows, files, nextPack, nextStamp, cursor, snap, export, bld, fault, stg, crashes>>
+    /\ UNCHANGED <<head, gen, packRows, files, nextPack, nextStamp, cursor, snap, export, bld, fault, stg, hot, crashes>>
 
 -----------------------------------------------------------------------------
 \* The cut. op is the holder change H; sel is a pack newly chosen for a
@@ -363,14 +471,14 @@ Cut(op, sel, dr, pg) ==
         lookup == {hRefs0[x] : x \in Keys} \cup qPart
                   \cup (IF forkOn THEN {forkRefs0[x] : x \in Keys} ELSE {})
                   \cup (IF imgOn THEN {imgRefs0[x] : x \in Keys} ELSE {})
-        Found(s) == {r \in lookup : r.k \in {"C", "H"} /\ r.s = s}
+        Found(s) == {r \in lookup : r.k \in {"C", "H"} /\ RefStamp(r) = s}
         \* A PagePtr carries (pack, offset, len, checksum, stamp), never a PACK_INDEX row
         \* (§11 "Pages", AP20). So "behind the cursor" is decided by the cursor's offset,
         \* which only a reading probe knows (`known`).
         Behind(r) == cur0[r.p].on /\ r.i <= cur0[r.p].known
         Promote(r) ==
             IF r.k = "M" THEN r
-            ELSE IF Found(r.s) # {} THEN CHOOSE f \in Found(r.s) : TRUE
+            ELSE IF Found(RefStamp(r)) # {} THEN CHOOSE f \in Found(RefStamp(r)) : TRUE
             ELSE IF r.k = "H" THEN r
             ELSE IF r.p \in gen.listed /\ (Mutant = "inplace_behind_cursor" \/ ~Behind(r)) THEN r
             ELSE Hot(r.s)                         \* copied with its stamp (into the fresh pack)
@@ -384,11 +492,11 @@ Cut(op, sel, dr, pg) ==
                   \cup (IF pinOn THEN {pinRefs1[x] : x \in Keys} ELSE {})
                   \cup (IF forkOn THEN {forkRefs0[x] : x \in Keys} ELSE {})
                   \cup (IF imgOn THEN {imgRefs0[x] : x \in Keys} ELSE {})
-        emitStamps == {r.s : r \in {y \in roots1 : y.k = "H"}}
+        emitStamps == {RefStamp(r) : r \in {y \in roots1 : y.k = "H"}}
         emitSeq == Sorted(emitStamps)
         fresh == nextPack
         EmitIdx(s) == CHOOSE j \in 1..Len(emitSeq) : emitSeq[j] = s
-        Seal(r) == IF r.k = "H" THEN Cold(fresh, EmitIdx(r.s), r.s) ELSE r
+        Seal(r) == IF r.k = "H" THEN Cold(fresh, EmitIdx(RefStamp(r)), RefStamp(r)) ELSE r
         hRefs2 == [x \in Keys |-> Seal(hRefs0[x])]
         pinRefs2 == [x \in Keys |-> Seal(pinRefs1[x])]
         forkRefs2 == [x \in Keys |-> Seal(forkRefs0[x])]
@@ -516,6 +624,9 @@ Cut(op, sel, dr, pg) ==
                 \cup (IF snap.on /\ ~snap.expired /\ snap.prim = "M" /\ ~imgOn
                          /\ \E x \in Keys : snap.base[x].k = "C" /\ snap.base[x].p \in retired
                       THEN {"tailRetire"} ELSE {})
+                \* Lane H: an in-place-edited Hot page is emitted by a cut.
+                \cup (IF WithInPlace /\ (emitStamps \cap hot.edited # {})
+                      THEN {"hotInPlaceCut"} ELSE {})
        IN
         /\ (needFresh => nextPack <= MaxPack)
         /\ (v2164Idle => sel = 0)
@@ -538,12 +649,39 @@ Cut(op, sel, dr, pg) ==
                              [] op = "unpin" -> acked \ {"s"}
                              [] OTHER -> acked
                pendingOut == IF op = "pin" THEN FALSE ELSE pending
-           IN IF Tended
-              THEN /\ stg' = [on |-> TRUE, gen |-> genOut, head |-> headOut, from |-> head.refs,
-                              cursor |-> cur2, acked |-> ackedOut, pending |-> pendingOut]
-                   /\ UNCHANGED <<gen, head, cursor, acked, pending>>
-              ELSE /\ gen' = genOut /\ head' = headOut /\ cursor' = cur2
-                   /\ acked' = ackedOut /\ pending' = pendingOut /\ stg' = stg
+               EmitVal(s) ==
+                   IF \E r \in roots1 : r.k = "H" /\ r.p # 0 /\ hot.pages[r.p].stamp = s
+                   THEN LET r == CHOOSE y \in roots1 : y.k = "H" /\ y.p # 0 /\ hot.pages[y.p].stamp = s
+                        IN hot.pages[r.p].val
+                   ELSE IF s >= nextStamp THEN s
+                   ELSE hot.stampVals[s]
+               freshVals == [j \in 1..Len(emitSeq) |-> EmitVal(emitSeq[j])]
+                            \o (IF matched THEN <<hot.packVals[loc.p][loc.i]>> ELSE <<>>)
+               stampValsOut == [s \in Stamps |->
+                                   IF op = "toTiered" /\ s >= nextStamp /\ s < nextStamp + NKeys
+                                   THEN s ELSE hot.stampVals[s]]
+               headValsOut == CASE op = "toMemory" -> ZeroVals
+                                [] op = "toTiered" -> [x \in Keys |-> nextStamp + x - 1]
+                                [] OTHER -> hot.headVals
+           IN /\ IF Tended
+                 THEN /\ stg' = [on |-> TRUE, gen |-> genOut, head |-> headOut, from |-> head.refs,
+                                 cursor |-> cur2, acked |-> ackedOut, pending |-> pendingOut]
+                      /\ UNCHANGED <<gen, head, cursor, acked, pending>>
+                      /\ hot' = IF WithInPlace
+                                THEN [hot EXCEPT
+                                        !.packVals = IF needFresh THEN [@ EXCEPT ![fresh] = freshVals] ELSE @,
+                                        !.stgVals = hot.headVals,
+                                        !.stampVals = stampValsOut]
+                                ELSE hot
+                 ELSE /\ gen' = genOut /\ head' = headOut /\ cursor' = cur2
+                      /\ acked' = ackedOut /\ pending' = pendingOut /\ stg' = stg
+                      /\ hot' = IF WithInPlace
+                                THEN [hot EXCEPT
+                                        !.pages = NormHot(hot.pages, headOut.refs, snap.on, snap.refs, FALSE, MemRefs),
+                                        !.packVals = IF needFresh THEN [@ EXCEPT ![fresh] = freshVals] ELSE @,
+                                        !.headVals = headValsOut,
+                                        !.stampVals = stampValsOut]
+                                ELSE hot
         \* After a build cut the build continues from the pin's tree as published.
         /\ bld' = CASE op = "build" -> [bld EXCEPT !.work = buildRefs3]
                    [] op = "graft" -> NoBuild
@@ -562,11 +700,21 @@ Cut(op, sel, dr, pg) ==
 \* its newer ref; every other key takes the cut's.
 TendPublish ==
     /\ stg.on
-    /\ gen' = stg.gen
-    /\ head' = [stg.head EXCEPT !.refs = [x \in Keys |-> IF head.refs[x] # stg.from[x]
-                                                         THEN head.refs[x] ELSE stg.head.refs[x]]]
-    /\ cursor' = stg.cursor /\ acked' = stg.acked /\ pending' = stg.pending
-    /\ stg' = NoStg
+    /\ LET rebased == [x \in Keys |-> IF head.refs[x] # stg.from[x]
+                                      THEN head.refs[x] ELSE stg.head.refs[x]]
+       IN /\ gen' = stg.gen
+          /\ head' = [stg.head EXCEPT !.refs = rebased]
+          /\ cursor' = stg.cursor /\ acked' = stg.acked /\ pending' = stg.pending
+          /\ stg' = NoStg
+          /\ hot' = IF WithInPlace
+                    THEN [hot EXCEPT
+                            !.pages = NormHot(hot.pages, rebased, snap.on, snap.refs, FALSE, MemRefs),
+                            !.headVals = IF stg.head.res = "M" THEN ZeroVals
+                                         ELSE IF head.res = "M"
+                                              THEN [x \in Keys |-> hot.packVals[stg.head.refs[x].p][stg.head.refs[x].i]]
+                                              ELSE hot.headVals,
+                            !.stgVals = ZeroVals]
+                    ELSE hot
     /\ rewind' = "none" /\ ev' = {}
     /\ UNCHANGED <<packRows, files, nextPack, nextStamp, snap, export, bld, fault, crashes>>
 -----------------------------------------------------------------------------
@@ -576,7 +724,7 @@ BeginBuild ==
     /\ WithBuild /\ ~bld.on /\ head.res = "T"
     /\ bld' = [on |-> TRUE, work |-> MemRefs, stage |-> head.u]
     /\ rewind' = "none" /\ ev' = {}
-    /\ UNCHANGED <<head, gen, packRows, files, nextPack, nextStamp, cursor, snap, export, acked, pending, fault, stg, crashes>>
+    /\ UNCHANGED <<head, gen, packRows, files, nextPack, nextStamp, cursor, snap, export, acked, pending, fault, stg, hot, crashes>>
 
 \* A build step writes target row x as a Hot page with a writer stamp (one stamp
 \* authority, v2.171), copying on write over the pin's tree.
@@ -585,7 +733,7 @@ BuildWrite(x) ==
     /\ bld' = [bld EXCEPT !.work[x] = Hot(nextStamp)]
     /\ nextStamp' = nextStamp + 1
     /\ rewind' = "none" /\ ev' = {}
-    /\ UNCHANGED <<head, gen, packRows, files, nextPack, cursor, snap, export, acked, pending, fault, stg, crashes>>
+    /\ UNCHANGED <<head, gen, packRows, files, nextPack, cursor, snap, export, acked, pending, fault, stg, hot, crashes>>
 
 \* The working map leaves a pin frame out: a chain's intermediate collection or a
 \* scratch run that the next pin and the graft do not name.
@@ -593,7 +741,7 @@ BuildDrop(x) ==
     /\ bld.on /\ bld.work[x] # Mem
     /\ bld' = [bld EXCEPT !.work[x] = Mem]
     /\ rewind' = "none" /\ ev' = {}
-    /\ UNCHANGED <<head, gen, packRows, files, nextPack, nextStamp, cursor, snap, export, acked, pending, fault, stg, crashes>>
+    /\ UNCHANGED <<head, gen, packRows, files, nextPack, nextStamp, cursor, snap, export, acked, pending, fault, stg, hot, crashes>>
 
 \* Every error return forgets the build and publishes nothing; a listed build pin
 \* is now an orphan (§13.10a "Refusals").
@@ -601,7 +749,7 @@ BuildAbort ==
     /\ bld.on
     /\ bld' = NoBuild
     /\ rewind' = "none" /\ ev' = {}
-    /\ UNCHANGED <<head, gen, packRows, files, nextPack, nextStamp, cursor, snap, export, acked, pending, fault, stg, crashes>>
+    /\ UNCHANGED <<head, gen, packRows, files, nextPack, nextStamp, cursor, snap, export, acked, pending, fault, stg, hot, crashes>>
 
 -----------------------------------------------------------------------------
 \* AP16 Remove: delete a delisted pack's file once no lease names it. Under "tend"
@@ -621,7 +769,7 @@ RemoveFile(p) ==
     /\ ev' = IF Track /\ snap.on /\ snap.expired /\ snap.prim = "M" /\ ~gen.img.on
                 /\ \E x \in Keys : snap.base[x].k = "C" /\ snap.base[x].p = p
              THEN {"tailReclaim"} ELSE {}
-    /\ UNCHANGED <<head, gen, packRows, nextPack, nextStamp, cursor, snap, export, bld, acked, pending, fault, stg, crashes>>
+    /\ UNCHANGED <<head, gen, packRows, nextPack, nextStamp, cursor, snap, export, bld, acked, pending, fault, stg, hot, crashes>>
 
 \* §13.10a (v2.157, D-ZL-2): the export lease names every listed class-3/4 pack.
 BeginExport ==
@@ -631,20 +779,20 @@ BeginExport ==
                     ELSE gen.listed
        IN export' = [on |-> TRUE, lease |-> lease, listed |-> gen.listed, copied |-> FALSE, image |-> {}]
     /\ rewind' = "none" /\ ev' = {}
-    /\ UNCHANGED <<head, gen, packRows, files, nextPack, nextStamp, cursor, snap, bld, acked, pending, fault, stg, crashes>>
+    /\ UNCHANGED <<head, gen, packRows, files, nextPack, nextStamp, cursor, snap, bld, acked, pending, fault, stg, hot, crashes>>
 
 \* The copy task copies each leased pack byte for byte while the store serves.
 CopyDone ==
     /\ export.on /\ ~export.copied
     /\ export' = [export EXCEPT !.copied = TRUE, !.image = export.lease \cap files]
     /\ rewind' = "none" /\ ev' = {}
-    /\ UNCHANGED <<head, gen, packRows, files, nextPack, nextStamp, cursor, snap, bld, acked, pending, fault, stg, crashes>>
+    /\ UNCHANGED <<head, gen, packRows, files, nextPack, nextStamp, cursor, snap, bld, acked, pending, fault, stg, hot, crashes>>
 
 ReleaseExport ==
     /\ export.on /\ export.copied
     /\ export' = [on |-> FALSE, lease |-> {}, listed |-> {}, copied |-> FALSE, image |-> {}]
     /\ rewind' = "none" /\ ev' = {}
-    /\ UNCHANGED <<head, gen, packRows, files, nextPack, nextStamp, cursor, snap, bld, acked, pending, fault, stg, crashes>>
+    /\ UNCHANGED <<head, gen, packRows, files, nextPack, nextStamp, cursor, snap, bld, acked, pending, fault, stg, hot, crashes>>
 
 \* Crash and reopen: writer memory is lost (cursors, Snapshots and their leases,
 \* the export attempt, a hot build; a listed build pin is an orphan). Open removes
@@ -662,10 +810,16 @@ Crash ==
     /\ files' = files \cap gen.listed
     /\ rewind' = "none" /\ ev' = {}
     /\ stg' = NoStg
+    /\ hot' = IF WithInPlace
+              THEN [hot EXCEPT
+                      !.pages = NormHot(hot.pages, head.refs, FALSE, MemRefs, FALSE, MemRefs),
+                      !.snapVals = ZeroVals,
+                      !.stgVals = ZeroVals]
+              ELSE hot
     /\ UNCHANGED <<head, gen, packRows, nextPack, nextStamp, acked, fault>>
 
 Next ==
-    \/ \E x \in Keys : Write(x)
+    \/ \E x \in Keys : Write(x) \/ WriteInPlace(x)
     \/ Capture
     \/ DropSnap
     \/ Expire
@@ -761,6 +915,37 @@ LiveCoversCells ==
 \* progress and lists a class-3/4 pack retires at least one, selected or not.
 IdleProgress == ~V2164 \/ "idleNoRetire" \notin ev
 
+\* Lane H (AP6, AP10, TEND-5): Tiered Hot in-place edit safety invariants.
+\* Every live Snapshot reads the exact values captured when it was taken.
+HotSnapStable ==
+    ~WithInPlace \/ ~snap.on \/
+    \A x \in Keys :
+        /\ (snap.refs[x].k = "H" => hot.pages[snap.refs[x].p].val = hot.snapVals[x])
+        /\ ((~snap.expired /\ snap.refs[x].k = "C") =>
+                hot.packVals[snap.refs[x].p][snap.refs[x].i] = hot.snapVals[x])
+
+\* Main's Tiered head always reads the latest committed value for every key.
+HotHeadExact ==
+    ~WithInPlace \/ head.res # "T" \/
+    \A x \in Keys : RefVal(head.refs[x]) = hot.headVals[x]
+
+\* Every live Hot page and every emitted pack frame agrees on the one value
+\* bound to its stamp (AP6).
+HotStampFunctional ==
+    ~WithInPlace \/
+    /\ \A id \in HotIds :
+        hot.pages[id].stamp # 0 => hot.pages[id].val = hot.stampVals[hot.pages[id].stamp]
+    /\ \A p \in Packs : \A j \in 1..Len(packRows[p]) :
+        hot.packVals[p][j] = hot.stampVals[packRows[p][j]]
+
+\* Under "tend", every Hot page pinned in stg.from keeps its pin-time value and stamp.
+HotTendPinned ==
+    ~WithInPlace \/ ~stg.on \/
+    \A x \in Keys :
+        stg.from[x].k = "H" =>
+            /\ hot.pages[stg.from[x].p].val = hot.stgVals[x]
+            /\ hot.pages[stg.from[x].p].stamp = stg.from[x].s
+
 -----------------------------------------------------------------------------
 \* Reachability witnesses. check_proofs.py requires TLC to violate each one: a
 \* violation is a trace in which the behaviour happens, so the fold is not vacuous.
@@ -780,5 +965,9 @@ NoGraftLeavesPinFrame == "graftLeavesPinFrame" \notin ev \* the graft leaves a p
 NoOrphanDropped     == "orphanDropped" \notin ev     \* a holder-free cut drops an orphan build pin
 NoTailRetire        == "tailRetire" \notin ev        \* an image-only pack a live capture reaches retires
 NoTailReclaim       == "tailReclaim" \notin ev       \* ... and its file goes after the capture expires
+NoHotInPlace        == "hotInPlace" \notin ev        \* Lane H: uniquely owned Tiered Hot page edited in place
+NoHotCowOnSnap      == "hotCowSnap" \notin ev        \* Lane H: Snapshot-shared Tiered Hot page copied on write
+NoHotInPlaceThenCut == "hotInPlaceCut" \notin ev     \* Lane H: in-place-edited Hot page emitted by a cut
+NoHotCowOnTend      == "hotCowTend" \notin ev        \* Lane H: tend-pinned Tiered Hot page copied on write
 
 =============================================================================

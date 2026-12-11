@@ -1,0 +1,390 @@
+// Lane H (AP6, AP10): Tiered Hot in-place edits.
+//
+// 1. Unshared Tiered Hot repeated updates (and single-row inserts that fit the
+//    leaf) mutate in place with 0 shadow page copies and exact `db.accounting.tiered`.
+// 2. Holding an older `Snapshot`, a `fork`, or a `SharedCapture` preserves exact
+//    snapshot isolation (COW whenever refcount > 1) and returns to 0-copy in-place
+//    edits once the share drops.
+// 3. Rollback, step-stop, cancelled draft, journal-only crash reopen, and cut +
+//    reopen preserve exact durability with zero torn or corrupt pages.
+
+fn tiered_inplace_open(
+    tasks: Tasks,
+    d: Dir,
+    c: Clock,
+    r: Random,
+) -> Result[(Db, Table[u64, u64]), Error] waits {
+    let floor = 200135528u64
+    let mut db = open_funded(tasks, d, c, r, l70_open_options(floor)?)?
+    let _ = law_table(mut db, "hot_rows", std.codec.key_u64(), std.codec.of_u64())?
+    let rows = table(mut db, "hot_rows", std.codec.key_u64(), std.codec.of_u64())?
+    let seed = clone(rows)
+    let Committed(
+        _,
+    ) = run(
+        mut db,
+        None,
+        copy_env(seed),
+        fn(mut tx: Tx, tbl: Table[u64, u64]) -> Result[(), Error] {
+            for k in 1u64 ..= 8u64 {
+                put(mut tx, tbl, k, k * 10)?
+            }
+            Ok(())
+        },
+    )? else {
+        fail("lane-h: seed rows did not commit")
+    }
+    set_residency(mut db, rows.id, Tiered(compress: true))?
+    // Warm the Tiered leaf from Cold to Hot so subsequent commits target Hot pages.
+    let warm = clone(rows)
+    let Committed(
+        _,
+    ) = run(
+        mut db,
+        Some(1000000u64),
+        copy_env(warm),
+        fn(mut tx: Tx, tbl: Table[u64, u64]) -> Result[(), Error] {
+            put(mut tx, tbl, 1u64, 100u64)
+        },
+    )? else {
+        fail("lane-h: warmup put did not commit")
+    }
+    Ok((take db, rows))
+}
+
+fn tiered_inplace_read(
+    db: Db,
+    s: Snapshot,
+    rows: Table[u64, u64],
+    key: u64,
+) -> Result[Option[u64], Error] waits {
+    let r = reader(db)?
+    get(r, s, rows, key)
+}
+
+fn tiered_stage_put(
+    mut db: Db,
+    rows: Table[u64, u64],
+    key: u64,
+    val: u64,
+) -> Result[(Ran[(), Error], u64), Error] {
+    let wall = host.wall_ms(db.clock)
+    let keep: Option[fn(Error) -> bool] = None
+    let attempt = pager.call_attempt(true, pager.pin_partition(db.pager), 0)
+    let tbl = clone(rows)
+    let staged = stage(
+        mut db,
+        0,
+        wall,
+        Some(1000000u64),
+        keep,
+        attempt,
+        map.new(),
+        scoped fn(mut tx: Tx) -> Result[(), Error] {
+            put(mut tx, tbl, key, val)
+        },
+    )
+    let touched = match attempt {
+        Some(a) => tiered_attempt_state(a).touched_bytes,
+        None => 0u64,
+    }
+    match take staged {
+        Ran(take draft) => Ok((take draft, touched)),
+        _ => fail("lane-h: expected staged Ran draft on Hot Tiered page"),
+    }
+}
+
+fn tiered_commit_inline_put(
+    mut db: Db,
+    rows: Table[u64, u64],
+    key: u64,
+    val: u64,
+    expected_shadows: u64,
+) -> Result[(Ticket, u64), Error] waits {
+    journal_poll(mut db)?
+    healthy(db)?
+    let (take draft, touched) = tiered_stage_put(mut db, rows, key, val)?
+    if let None = draft.inline_plan {
+        fail("lane-h: Hot Tiered put was not planned inline")
+    }
+    if touched == 0 {
+        fail("lane-h: Hot Tiered inline plan must charge attempt touched_bytes")
+    }
+    wait_for_frame_room(mut db, draft.frame)?
+    let Ready(take ready, take publication) = prepare_run_commit(mut db, 0, take draft)? else {
+        fail("lane-h: prepare_run_commit refused Hot Tiered inline put")
+    }
+    let shadows = match ready.inline_plan {
+        Some(plan) => page_layout.inline_shadow_pages(plan.data),
+        None => fail("lane-h: Hot Tiered inline put materialized replacement trees"),
+    }
+    if shadows != expected_shadows {
+        let mut msg = string.from("lane-h: unexpected shadow page count: got ")
+        string.push_u64(mut msg, shadows)
+        string.push(mut msg, ", want ")
+        string.push_u64(mut msg, expected_shadows)
+        fail(take msg)
+    }
+    let room = match ready.frame {
+        Some(raw) => match reserve_entry_room(db, format.frame_length(raw)) {
+            Ok(take entry) => take entry,
+            Error(_) => fail("lane-h: entry room reservation failed"),
+        },
+        None => None,
+    }
+    seal_commit_prefix(mut db, ready.frame)?
+    let (take outcome, take frame) = commit_prepared(mut db, 0, take ready, take publication)
+    handoff(mut db, take frame, take room)?
+    relieve_journal(mut db)?
+    let Committed(done) = take outcome else {
+        fail("lane-h: Hot Tiered inline put did not commit")
+    }
+    Ok((done.ticket, touched))
+}
+
+@test
+fn test_tiered_hot_inplace_updates_avoid_page_copies(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let (take db0, rows) = tiered_inplace_open(tasks, d, c, r)?
+    let mut db = take db0
+    let base_tiered = db.accounting.tiered
+    // 10 repeated unshared same-width updates must mutate in place with 0 shadow copies
+    // and constant `db.accounting.tiered`.
+    for step in 1u64 ..= 10u64 {
+        let (ticket, _) = tiered_commit_inline_put(mut db, rows, 1u64, 100u64 + step, 0u64)?
+        let _ = ticket
+        if db.accounting.tiered != base_tiered {
+            fail("lane-h: same-width Tiered Hot overwrite drifted db.accounting.tiered")
+        }
+    }
+    if tiered_inplace_read(db, snapshot(db), rows, 1u64)? != Some(110u64) {
+        fail("lane-h: repeated in-place Tiered Hot updates lost final value")
+    }
+    // Single-row insert into the unshared Hot Tiered leaf also mutates in place (0 shadows)
+    // because `head_directory` does not index Tiered collections, and updates `db.accounting.tiered`.
+    let expected_row_charge = page_layout.row_charge(12u64, 10u64)
+    let _ = tiered_commit_inline_put(mut db, rows, 9u64, 900u64, 0u64)?
+    if db.accounting.tiered != base_tiered + expected_row_charge {
+        fail("lane-h: Tiered Hot inline insert did not update db.accounting.tiered exactly")
+    }
+    if tiered_inplace_read(db, snapshot(db), rows, 9u64)? != Some(900u64) {
+        fail("lane-h: Tiered Hot inline insert not readable")
+    }
+    // Tiny pin partition must still enforce AttemptPinLimit on Tiered Hot inline edits.
+    let tiny = pager.call_attempt(true, 16u64, 0)
+    let wall = host.wall_ms(db.clock)
+    let keep: Option[fn(Error) -> bool] = None
+    let tbl = clone(rows)
+    let _ = stage(
+        mut db,
+        0,
+        wall,
+        Some(1000000u64),
+        keep,
+        tiny,
+        map.new(),
+        scoped fn(mut tx: Tx) -> Result[(), Error] {
+            put(mut tx, tbl, 1u64, 111u64)
+        },
+    )
+    let Some(cell_tiny) = tiny else {
+        fail("lane-h: missing tiny attempt")
+    }
+    if let Some(AttemptPinLimit(_)) = tiered_attempt_state(cell_tiny).stopped {} else {
+        fail("lane-h: Tiered Hot inline edit bypassed AttemptPinLimit")
+    }
+    close(take db)
+}
+
+@test
+fn test_tiered_hot_inplace_snapshot_and_shared_capture_force_cow(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let (take db0, rows) = tiered_inplace_open(tasks, d, c, r)?
+    let mut db = take db0
+    // Hold an older Snapshot: refcount > 1 must force COW (2 shadow pages: map leaf + table leaf).
+    {
+        let snap_before = snapshot(db)
+        let _ = tiered_commit_inline_put(mut db, rows, 1u64, 200u64, 2u64)?
+        if tiered_inplace_read(db, snap_before, rows, 1u64)? != Some(100u64) {
+            fail("lane-h: held Snapshot observed mutated Hot Tiered value")
+        }
+        if tiered_inplace_read(db, snapshot(db), rows, 1u64)? != Some(200u64) {
+            fail("lane-h: writer head did not advance after COW")
+        }
+    }
+    // Once `snap_before` drops, the writer regains uniqueness and mutates in place (0 shadows).
+    let (ticket_300, _) = tiered_commit_inline_put(mut db, rows, 1u64, 300u64, 0u64)?
+    durable(mut db, ticket_300)?
+    if tiered_inplace_read(db, snapshot(db), rows, 1u64)? != Some(300u64) {
+        fail("lane-h: post-drop in-place update failed")
+    }
+
+    // Publish value 300 via checkpoint and take a SharedCapture while the writer stays open,
+    // then warm back to Hot (400) and advance writer in place (500, 0 shadows).
+    let cut = checkpoint(mut db)?
+    durable(mut db, cut)?
+    let shared_opening = read_only_opening(d)?
+    let cap = open_shared(d, c, shared_opening)?
+    let warm_shared = clone(rows)
+    let Committed(
+        _,
+    ) = run(
+        mut db,
+        Some(1000000u64),
+        copy_env(warm_shared),
+        fn(mut tx: Tx, tbl: Table[u64, u64]) -> Result[(), Error] {
+            put(mut tx, tbl, 1u64, 400u64)
+        },
+    )? else {
+        fail("lane-h: post-checkpoint warm put 400 did not commit")
+    }
+    let _ = tiered_commit_inline_put(mut db, rows, 1u64, 500u64, 0u64)?
+    let ro = shared_read_only(cap)?
+    let ro_reader = read_only_reader(ro, READER_PIN_MIN)?
+    let ro_snap = read_only_snapshot(ro)
+    let ro_rows = read_only_table(ro, "hot_rows", std.codec.key_u64(), std.codec.of_u64())?
+    if get(ro_reader, ro_snap, ro_rows, 1u64)? != Some(300u64) {
+        fail("lane-h: SharedCapture did not preserve pre-edit Tiered value 300")
+    }
+    if tiered_inplace_read(db, snapshot(db), rows, 1u64)? != Some(500u64) {
+        fail("lane-h: writer did not advance cleanly to 500 alongside SharedCapture")
+    }
+
+    // Fork forces COW and conservative Tiered accounting.
+    let before_fork_tiered = db.accounting.tiered
+    let side_base = snapshot(db)
+    let (branch, _) = fork(mut db, "side", side_base)?
+    let _ = tiered_commit_inline_put(mut db, rows, 1u64, 600u64, 2u64)?
+    if tiered_inplace_read(db, snapshot_of(db, branch)?, rows, 1u64)? != Some(500u64) {
+        fail("lane-h: fork branch saw main's write")
+    }
+    if tiered_inplace_read(db, snapshot(db), rows, 1u64)? != Some(600u64) {
+        fail("lane-h: main head did not see 600 after fork COW")
+    }
+    let expected_row_charge = page_layout.row_charge(12u64, 10u64)
+    if db.accounting.tiered != before_fork_tiered + expected_row_charge {
+        fail("lane-h: conservative Tiered accounting under fork missed retained overwrite charge")
+    }
+    close(take db)
+}
+
+@test
+fn test_tiered_hot_inplace_crash_reopen_rollback_and_cancel(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let floor = 200135528u64
+    let (take db0, rows) = tiered_inplace_open(tasks, d, c, r)?
+    let mut db = take db0
+    let _ = tiered_commit_inline_put(mut db, rows, 1u64, 10u64, 0u64)?
+    let _ = tiered_commit_inline_put(mut db, rows, 1u64, 20u64, 0u64)?
+    let (ticket_30, _) = tiered_commit_inline_put(mut db, rows, 1u64, 30u64, 0u64)?
+    durable(mut db, ticket_30)?
+    let tiered_at_30 = db.accounting.tiered
+
+    // 1. Aborted transaction rolls back cleanly.
+    let abort_tbl = clone(rows)
+    let Aborted(
+        _,
+    ) = run(
+        mut db,
+        Some(1000000u64),
+        copy_env(abort_tbl),
+        fn(mut tx: Tx, tbl: Table[u64, u64]) -> Result[(), Error] {
+            put(mut tx, tbl, 1u64, 999u64)?;
+            Error(Foreign)
+        },
+    )? else {
+        fail("lane-h: expected Aborted outcome")
+    }
+    if tiered_inplace_read(db, snapshot(db), rows, 1u64)? != Some(30u64)
+        || db.accounting.tiered != tiered_at_30 {
+        fail("lane-h: aborted Tiered write leaked into head")
+    }
+
+    // 2. Step-stopped transaction leaves head untouched.
+    let stop_tbl = clone(rows)
+    let Stopped(
+        _,
+    ) = run(
+        mut db,
+        Some(1u64),
+        copy_env(stop_tbl),
+        fn(mut tx: Tx, tbl: Table[u64, u64]) -> Result[(), Error] {
+            put(mut tx, tbl, 1u64, 888u64)
+        },
+    )? else {
+        fail("lane-h: expected Stopped outcome on 1-step budget")
+    }
+    if tiered_inplace_read(db, snapshot(db), rows, 1u64)? != Some(30u64) {
+        fail("lane-h: step-stopped Tiered write leaked into head")
+    }
+
+    // 3. Staged + prepared inline draft that is cancelled/dropped before commit leaves head untouched.
+    {
+        let (take cancelled, _) = tiered_stage_put(mut db, rows, 1u64, 777u64)?
+        let Ready(take ready, _) = prepare_run_commit(mut db, 0, take cancelled)? else {
+            fail("lane-h: prepare_run_commit failed for cancel test")
+        }
+        let _ = take ready
+    }
+    if tiered_inplace_read(db, snapshot(db), rows, 1u64)? != Some(30u64) {
+        fail("lane-h: cancelled inline draft mutated head")
+    }
+
+    // 4. Commit durable in-place overwrite + insert, close WITHOUT cut, and reopen (journal replay).
+    let _ = tiered_commit_inline_put(mut db, rows, 1u64, 40u64, 0u64)?
+    let (ticket_99, _) = tiered_commit_inline_put(mut db, rows, 99u64, 990u64, 0u64)?
+    durable(mut db, ticket_99)?
+    let tiered_before_reopen = db.accounting.tiered
+    close(take db)?
+
+    let mut reopened = open_funded(tasks, d, c, r, l70_open_options(floor)?)?
+    let rows2 = table(mut reopened, "hot_rows", std.codec.key_u64(), std.codec.of_u64())?
+    if tiered_inplace_read(reopened, snapshot(reopened), rows2, 1u64)? != Some(40u64)
+        || tiered_inplace_read(reopened, snapshot(reopened), rows2, 99u64)? != Some(990u64)
+        || tiered_inplace_read(reopened, snapshot(reopened), rows2, 8u64)? != Some(80u64) {
+        fail("lane-h: journal-only reopen lost in-place Tiered Hot commits")
+    }
+    if reopened.accounting.tiered != tiered_before_reopen {
+        fail("lane-h: journal-only reopen drifted db.accounting.tiered")
+    }
+
+    // 5. Fold the replay overlay and warm back to Hot, then verify in-place edits + cut + reopen
+    //    (verifies replay-overlay guard and AP6 restamping on T2 pack emission).
+    let warm2 = clone(rows2)
+    let Committed(
+        _,
+    ) = run(
+        mut reopened,
+        Some(1000000u64),
+        copy_env(warm2),
+        fn(mut tx: Tx, tbl: Table[u64, u64]) -> Result[(), Error] {
+            put(mut tx, tbl, 1u64, 50u64)
+        },
+    )? else {
+        fail("lane-h: post-reopen fold+warm put did not commit")
+    }
+    let (ticket_60, _) = tiered_commit_inline_put(mut reopened, rows2, 1u64, 60u64, 0u64)?
+    durable(mut reopened, ticket_60)?
+    let _ = cut_install(mut reopened, NoHolderChange)?
+    close(take reopened)?
+
+    let mut reopened2 = open_funded(tasks, d, c, r, l70_open_options(floor)?)?
+    let rows3 = table(mut reopened2, "hot_rows", std.codec.key_u64(), std.codec.of_u64())?
+    if tiered_inplace_read(reopened2, snapshot(reopened2), rows3, 1u64)? != Some(60u64)
+        || tiered_inplace_read(reopened2, snapshot(reopened2), rows3, 99u64)? != Some(990u64) {
+        fail("lane-h: post-cut reopen lost restamped in-place Tiered Hot edits")
+    }
+    close(take reopened2)
+}

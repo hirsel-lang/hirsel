@@ -56,6 +56,73 @@ pub fn settled_tiered_bytes(
     Ok(charged)
 }
 
+/// Settle `db.accounting.tiered` for a commit applied through `InlinePlan`
+/// without materializing replacement collection trees.
+pub fn settled_inline_tiered_bytes(
+    total: u64,
+    retained: bool,
+    base: pages.PageTree,
+    plan: page_layout.InlinePlan,
+    operations: pages.DataRows,
+) -> Result[u64, types.Failure] {
+    if retained {
+        let order = types.capacity(pages.data_order(operations))?
+        let mut charged = total
+        for slot in 0 .. pages.data_row_count(operations) {
+            let op = pager.ordered_row(operations, order, slot)
+            let id = list.slice(op.key, 0, 4)
+            let Some(before) = page_layout.lookup(base.root, id) else {
+                continue
+            }
+            if pages.collection_descriptor(before).residency != ResidentTiered {
+                continue
+            }
+            if let Some(raw) = view op.value {
+                charged = pager.replay_charge(
+                    "MANIFEST",
+                    charged,
+                    0,
+                    entry(op.key, format.staged_bytes(raw)),
+                )?
+            }
+        }
+        return Ok(charged)
+    }
+    let mut charged = total
+    let mut failure: Option[types.Failure] = None
+    let _ = page_layout.inline_visit_collection_roots(
+        base.root,
+        plan,
+        scoped fn(
+            _kid: Arc[page_layout.Page],
+            descriptor: View[Bytes],
+            child_plan: page_layout.InlinePlan,
+        ) -> bool {
+            if pages.collection_descriptor(descriptor).residency != ResidentTiered {
+                return true
+            }
+            let (old_charge, new_charge) = page_layout.inline_plan_rows_delta(child_plan)
+            if old_charge == new_charge {
+                return true
+            }
+            match pager.replay_charge("MANIFEST", charged, old_charge, new_charge) {
+                Ok(n) => {
+                    charged = n
+                    true
+                },
+                Error(take problem) => {
+                    failure = Some(take problem)
+                    false
+                },
+            }
+        },
+    )
+    if let Some(take problem) = take failure {
+        return Error(take problem)
+    }
+    Ok(charged)
+}
+
 fn materialize_stream_rows(
     mut tree: pages.PageTree,
     operations: pages.DataRows,
@@ -282,6 +349,7 @@ pub type Prepared {
     keyed: Option[format.KeyedDraft],
     first_stamp: u64,
     inline_plan: Option[InlineDraft],
+    admits_data: bool,
     can_skip: bool,
     skipped: bool
 }
@@ -404,6 +472,17 @@ fn seal_prepared[Event: inert + shareable + send](
     } else {
         None
     }
+    let mut admits_data = false
+    for slot in 0 .. pages.data_row_count(rows) {
+        let edit = pages.data_row(rows, slot)
+        if let Some(_) = edit.value {
+            if tiered && pager.tiered_data_key(base.collections, edit.key) {
+                continue
+            }
+            admits_data = true
+            break
+        }
+    }
     Ok(Prepared(
         roots: take roots,
         tiered: tiered_total,
@@ -418,6 +497,7 @@ fn seal_prepared[Event: inert + shareable + send](
         keyed: take keyed,
         first_stamp: first_stamp,
         inline_plan: None,
+        admits_data: admits_data,
         can_skip: returned_ok && !saw_info,
         skipped: false,
     ))
@@ -494,6 +574,7 @@ pub fn finish_stage[R, A, Info, Event, Outcome, Failure](
         keyed: take keyed,
         first_stamp: first_stamp,
         inline_plan: take inline_plan,
+        admits_data: admits_data,
         skipped: skipped,
         ..,
     ) = take prepared
@@ -507,21 +588,7 @@ pub fn finish_stage[R, A, Info, Event, Outcome, Failure](
         None => None,
     }
     let keyed_writes = option.is_some(keyed)
-    let mut admits_rows = stream_edits.count_word != 0 || keyed_writes
-    if !admits_rows {
-        for slot in 0 .. pages.data_row_count(operations) {
-            let edit = pages.data_row(operations, slot)
-            if let Some(_) = edit.value {
-                if let Some(held) = view roots {
-                    if tiered != None && pager.tiered_data_key(held.collections, edit.key) {
-                        continue
-                    }
-                }
-                admits_rows = true;
-                break
-            }
-        }
-    }
+    let admits_rows = stream_edits.count_word != 0 || keyed_writes || admits_data
     Ran(Ran(
         value: take outcome,
         roots: take roots,
@@ -565,8 +632,13 @@ pub fn prepare_metered_pages(
     let first = prepared.first_stamp
     let mut draw = first
     let memory_only = option.is_some(attempt)
-    if !memory_only && !pages.draft_has_chunks(prepared.ops) {
-        prepared.inline_plan = plan_inline_draft(prepared, base, mut draw)?
+    let can_inline = !pages.draft_has_chunks(prepared.ops)
+        && match attempt {
+            Some(record) => !pager.tiered_stopped(record),
+            None => true,
+        }
+    if can_inline {
+        prepared.inline_plan = plan_inline_draft(prepared, base, attempt, mut draw)?
     }
     if let None = prepared.inline_plan {
         let mut roots = match replace(mut prepared.roots, None) {

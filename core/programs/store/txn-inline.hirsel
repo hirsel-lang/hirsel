@@ -46,6 +46,9 @@ fn inline_rows(
     for i in 0 .. count {
         let slot = pager.ordered_slot(order, i)
         let row = pages.data_row(rows, slot)
+        if option.is_some(row.trim) {
+            return false
+        }
         let Some(raw) = view row.value else {
             return false
         }
@@ -58,12 +61,22 @@ fn inline_rows(
         if i == end {
             end = i + 1
             if collection_map {
-                // A carried location came from a resident Table or Index descriptor
-                // on this base. Other rows still resolve the descriptor here.
+                // A carried location came from a resident Memory Table or Index descriptor
+                // on this base. Other rows (including Tiered Hot collections) resolve here.
                 if slot >= 2 || rows.paths[slot] == None {
-                    let kind = pages.collection_kind(tree, collection)
-                    if kind != Some(TableCollection) && kind != Some(IndexCollection) {
+                    let Some(descriptor) = pages.collection_by_key(tree, collection) else {
                         return false
+                    }
+                    if descriptor.kind != TableCollection && descriptor.kind != IndexCollection {
+                        return false
+                    }
+                    if descriptor.residency == ResidentTiered {
+                        if let Some(overlays) = view tree.replay {
+                            let id: u32 = list.word_be(collection, 0)
+                            if option.is_some(std.omap.get(overlays.collections, id)) {
+                                return false
+                            }
+                        }
                     }
                 }
                 while end < count limit count {
@@ -105,9 +118,67 @@ fn inline_rows(
     true
 }
 
+fn touch_inline_tiered_pages(
+    root: Arc[page_layout.Page],
+    plan: page_layout.InlinePlan,
+    attempt: core.Cell[pager.TieredTouchSet],
+) -> bool {
+    page_layout.inline_visit_collection_roots(
+        root,
+        plan,
+        scoped fn(
+            kid: Arc[page_layout.Page],
+            descriptor: View[Bytes],
+            child_plan: page_layout.InlinePlan,
+        ) -> bool {
+            if pages.collection_descriptor(descriptor).residency != ResidentTiered {
+                return true
+            }
+            page_layout.inline_visit_hot_pages(
+                kid,
+                child_plan,
+                scoped fn(page: Arc[page_layout.Page]) -> bool {
+                    let image = page_layout.image_of(page)
+                    let id = page_layout.stamp(image)
+                    id == 0
+                        || pager.tiered_touch(
+                            attempt,
+                            id,
+                            list.len(page_layout.payload(image)),
+                            None,
+                        )
+                },
+            )
+        },
+    )
+}
+
+/// Whether the inline plan inserts a key into a Memory collection (which requires
+/// updating the head directory bank). Tiered collections are not indexed in the bank.
+pub fn inline_needs_directory_update(
+    root: Arc[page_layout.Page],
+    plan: page_layout.InlinePlan,
+) -> bool {
+    !page_layout.inline_visit_collection_roots(
+        root,
+        plan,
+        scoped fn(
+            _kid: Arc[page_layout.Page],
+            descriptor: View[Bytes],
+            child_plan: page_layout.InlinePlan,
+        ) -> bool {
+            if pages.collection_descriptor(descriptor).residency == ResidentTiered {
+                return true
+            }
+            page_layout.inline_preserves_slots(child_plan)
+        },
+    )
+}
+
 fn plan_inline_draft(
     prepared: Prepared,
     base: pages.Roots,
+    attempt: Option[core.Cell[pager.TieredTouchSet]],
     mut next: u64,
 ) -> Result[Option[InlineDraft], types.Failure] {
     if let Some(_) = prepared.roots {
@@ -121,6 +192,11 @@ fn plan_inline_draft(
     let mut charge_bytes = 0u64
     if !inline_rows(base.collections, prepared.ops, prepared.order, mut data, mut charge_bytes) {
         return Ok(None)
+    }
+    if let Some(record) = attempt {
+        if !touch_inline_tiered_pages(base.collections.root, data, record) {
+            return Ok(None)
+        }
     }
     pages.page_result(page_layout.stamp_inline_plan(mut data, mut next))?
     // A first reply can create caller and quota rows. Their tree can change shape
