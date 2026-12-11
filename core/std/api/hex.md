@@ -13,6 +13,16 @@ fn digest_hex(digest: Inline[u8, 32]) -> String {
 }
 ```
 
+`hex.encode(mut out, b)` appends the same lowercase digits to a String and
+leaves it unchanged on a Capacity refusal. Pinned packages that predate
+templates can use this entry point.
+
+```hirsel
+fn append_hex(mut out: String, data: Bytes) {
+    std.hex.encode(mut out, data)
+}
+```
+
 `hex.encode_byte` returns the two ASCII digits of one byte without allocation.
 Pass `true` for wire formats that require upper-case digits.
 `hex.digit` returns the value 0 through 15 for one ASCII digit in either case
