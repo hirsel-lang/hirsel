@@ -95,15 +95,12 @@ impl Options {
             build_root: None,
             net: false,
             arguments: {
-                let mut args = invocation.arguments.clone();
+                let args = invocation.arguments.clone();
                 if let Some(plan) = desired {
-                    for pair in plan.registration.args.chunks_exact(2) {
-                        if !args.windows(2).any(|existing| existing == pair) {
-                            args.extend_from_slice(pair);
-                        }
-                    }
+                    merge_registration_args(args, &plan.registration.args)
+                } else {
+                    args
                 }
-                args
             },
             store: None,
             fresh: false,
@@ -285,5 +282,66 @@ impl Options {
                 .map_err(|_| "dev build arguments must be UTF-8".into())
         })
         .collect()
+    }
+}
+
+/// Append declared registration arguments (such as repeatable `--origin` pairs and
+/// boolean flags) without dropping odd arguments or duplicating existing flag pairs.
+fn merge_registration_args(mut args: Vec<String>, registration: &[String]) -> Vec<String> {
+    let mut i = 0;
+    while i < registration.len() {
+        if i + 1 < registration.len()
+            && registration[i].starts_with("--")
+            && !registration[i + 1].starts_with("--")
+        {
+            let pair = &registration[i..i + 2];
+            if !args.windows(2).any(|existing| existing == pair) {
+                args.extend_from_slice(pair);
+            }
+            i += 2;
+        } else {
+            if !args.iter().any(|existing| existing == &registration[i]) {
+                args.push(registration[i].clone());
+            }
+            i += 1;
+        }
+    }
+    args
+}
+
+#[cfg(test)]
+mod tests {
+    use super::merge_registration_args;
+
+    #[test]
+    fn merge_registration_args_preserves_repeatable_origins_and_odd_flags() {
+        let cli = vec![
+            "--origin".into(),
+            "http://127.0.0.1:8481".into(),
+            "--origin".into(),
+            "https://stage.example.test:5181".into(),
+        ];
+        let registration = vec![
+            "--verbose".into(),
+            "--origin".into(),
+            "https://stage.example.test:5181".into(),
+            "--origin".into(),
+            "{origin}".into(),
+            "--trace".into(),
+        ];
+        let merged = merge_registration_args(cli, &registration);
+        assert_eq!(
+            merged,
+            vec![
+                "--origin",
+                "http://127.0.0.1:8481",
+                "--origin",
+                "https://stage.example.test:5181",
+                "--verbose",
+                "--origin",
+                "{origin}",
+                "--trace",
+            ]
+        );
     }
 }
