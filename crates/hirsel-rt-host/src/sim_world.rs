@@ -187,6 +187,17 @@ unsafe extern "C" fn sim_net_issue(_state: *mut u8, request: *mut Request, token
         if udp_operation(req.operation) {
             return crate::udp_net::step(request, token);
         }
+        if unix_operation(req.operation) {
+            if req.operation == UNIX_CONNECT {
+                let unix = &*req.path.cast::<crate::unix_net::UnixRequest<'_>>();
+                return match sim_hooks::net_control(unix.root, unix.path) {
+                    Ok(true) => failed(IoError { tag: 2, code: 0 }),
+                    Ok(false) => failed(IoError { tag: 1, code: 0 }),
+                    Err(err) => failed(err),
+                };
+            }
+            return done(crate::os_net::error(libc::EOPNOTSUPP));
+        }
         if req.operation == RESOLVE {
             let resolve = &mut *req.path.cast_mut().cast::<crate::resolve::ResolveRequest>();
             let Some(ref name) = resolve.name else {

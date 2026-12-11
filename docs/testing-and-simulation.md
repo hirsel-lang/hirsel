@@ -50,16 +50,55 @@ A property test that rejects every input or a model check whose `Bounds` truncat
 
 A closed model search fails if a required `sometimes` witness never fires. See the [law table](https://github.com/hirsel-lang/hirsel/blob/main/docs/laws.md) for the verdict ordering and tripwire reach reported by `hirsel test --laws`.
 
-## Deterministic simulation (`std.sim`)
+## Deterministic simulation (`hirsel test --sim`, `std.sim`)
 
-Because capabilities are plain parameters, swapping host `Dir`, `Net`, `Clock`, and `Random` for virtual implementations in [`std.sim`](/docs/std/sim/) runs the same production code under a seeded fault injector:
+Because capabilities are plain parameters, swapping host `Dir`, `Net`, `Clock`, `Random`, and `Telemetry` for virtual implementations runs the same production code under a deterministic, seeded fault injector across both single-Unit and multi-Unit programs.
 
-- `std.sim.world.new` creates a seeded world and a virtual clock. `std.sim.world.plan` creates a seeded fault plan.
-- `std.sim.fs` mounts an in-memory disk image and injects seeded power cuts (`std.sim.fs.crash`), torn tails, and at-rest corruption.
-- `std.sim.udp` and `std.sim.net` simulate packet loss, duplication, reordering, and network partitions across Hirsel's HTTP/2, DTLS, RTP, and QUIC suites.
-- `s3.sim` and `local_bucket` emulate S3 conditional PUTs (`If-Match` and `If-None-Match`) so you can test `objects@1` Bucket Stores and Fleet moves without cloud credentials.
+### Cross-Unit DST (`hirsel test --sim`)
 
-After mounting a simulated disk, use a helper like this to apply a seeded power cut and recover from the returned image.
+Running `hirsel test --sim` links the test-only `sim-world` runtime (production builds link none of it and pay zero overhead) and runs the entire test — including every Unit spawned via `task.spawn_unit` — cooperatively on **one simulated worker (`w = 1`)** owned by `SimCoordinator`:
+
+- **Crossing-point scheduling:** `SimCoordinator` intercepts every cross-Unit boundary (`spawn_unit`, `join`/`try_join`/`cancel`/`end`, `conn` send/receive/drop, `Shared` last-release refunds, `Posted` publish/read/release, world-provider ops, and deterministic `StepSlice` preemption) and holds cross-Unit arrivals in per-lane FIFO queues (`InFlightArrivals`), systematically exploring arrival visibility lag while preserving per-connection FIFO ([CONC-15](spec/tasks.md#conc-15-units), [CONC-17](spec/tasks.md#conc-17-connections)).
+- **World-level simulated providers:** Under `--sim`, entry `Clock`, `Net` (TCP and UDP), `Dir`, `Random`, and `Telemetry` capabilities automatically bind to world-level host providers (`WorldSimClock`, `WorldSimNet`, `WorldSimUdp`, `WorldSimFs`, `SimRandom`, `SimTelemetry`). Whole plain simulated TCP sockets, listeners, and UDP sockets cross Units cleanly with zero `UnitSocket` stops and zero host filesystem or socket syscalls.
+- **Whole-world virtual time & seeded clock skew:** Virtual time (`T_world`) advances only at whole-world quiescence across all Units, timers, and in-flight network/UDP/FS events, with Fisher–Yates seeded tie-breaking for simultaneous events. Multi-Unit runs also inject monotonic crossing-point jitter and rare preemption stalls (`SkewMode`), preserving causal monotonicity across shared clocks while exposing non-quiescent deadline races.
+
+```sh
+hirsel test --sim --seeds 64
+hirsel test --sim --seed 42 --sim-strategy pct3 --sim-skew bounded
+hirsel test --sim --sim-replay hsim1:<build_digest_short>:<root_seed_hex>:<skew_mode>:<overrides>
+```
+
+Key `--sim` flags:
+
+| Flag | Purpose |
+| --- | --- |
+| `--sim` | Run under single-worker `SimCoordinator` with `WorldSim*` entry providers and `HIRSEL_TEST_SIM_SEED` |
+| `--seed S`, `--seeds N`, `--seed-base K` | Select an exact root seed or sweep `N` seeds starting at `K` (default `0`) |
+| `--sim-strategy pct\|pct2\|pct3\|pct4\|uniform\|adversarial` | Override the seed's swarm-selected cross-Unit scheduling strategy (`PCT-d`, uniform, or adversarial arrival delay) |
+| `--sim-skew off\|bounded\|adversarial` | Override the crossing-point clock skew mode |
+| `--sim-minimize` / `--no-sim-minimize` | Toggle two-phase failure schedule minimization (default on): shrinks failing traces to a minimal preemption count and emits a copy-pasteable `hsim1:...` replay token |
+| `--sim-replay TOKEN` | Deterministically replay a minimized `hsim1:...` schedule token and report its interleaving trace |
+| `--allow-build-drift` | With `--sim-replay`, permit replaying a token from a different build digest for diagnostics |
+| `--allow-host-grants` | Admit raw host grants under `--sim`, downgrading the test verdict to `host-nondeterministic` and bypassing the test cache |
+
+### Fail-closed `--sim` boundaries
+
+Three fail-closed guards keep `--sim` runs honest and reproducible:
+
+1. **`SimForeign`:** Any `@test` whose checked reach includes native `Foreign` code (`FFI-8`) is refused under `--sim`. Wasmtime-contained `Foreign` modules (`FFI-10` to `FFI-16`) preserve determinism and remain admitted.
+2. **`SimHostGrant`:** Requesting raw host capabilities (`HostClock`, `HostNet`, `HostDir`, `HostRandom`, `Exec`) fails closed under `--sim` unless explicitly opted into `--allow-host-grants` (which marks the run `host-nondeterministic` and never caches its pass).
+3. **`SimDeadlock`:** If whole-world quiescence is reached with live parked Units and zero pending timers, in-flight arrivals, or world-provider events, the run stops immediately with `SimDeadlock` (exit 102) and prints every live Unit's park state, blocked objects, `T_world`, and reproducing seed instead of waiting for `--test-timeout`.
+
+### Stdlib simulation control plane (`std.sim`)
+
+[`std.sim`](/docs/std/sim/) drives both multi-Unit `WorldSim*` capabilities (under `hirsel test --sim`) and legacy single-Unit `provide.*` in-memory mocks:
+
+- **`std.sim.net` & `std.sim.udp`:** `cut`, `restore`, `connect_as`, `black_hole`, `abort`, `restore_at`, `udp.link`, and `udp.restore` dispatch directly to `WorldSimNet`/`WorldSimUdp` when `n: Net` is a world-level simulated handle (recording each mutation as a crossing point) and continue to control `provide.net` server tasks identically in single-Unit tests. `std.sim.net.configure` and `std.sim.net.set_allowances` adjust `WorldSimNet` latency/buffer physics and simulated host socket allowances.
+- **`std.sim.fs`:** `crash_dir`, `power_cut_dir`, `rot_dir`, `torn_writes_dir`, `name_changes_dir`, and `receipts_dir` inject crash cuts, durable-only 4096-byte torn-sector power cuts, and bit rot directly on a `WorldSimFs` `Dir` capability across Units. Single-Unit tests can also mount an explicit `std.sim.fs.Fs` image with `provide.dir` / `std.sim.fs.mount` and call `std.sim.fs.crash` / `power_cut`.
+- **`std.sim.world`:** `set_skew`, `set_clock_drift`, `set_clock_pause`, and `set_clock_step` configure `SimCoordinator` skew and `WorldSimClock` drift/pauses/steps under `--sim`; `new`, `clocks`, `drifting`, `pause_at`, `step_at`, `drive`, `plan`, and `swarm` continue to support custom virtual clock trees and seeded fault plans.
+- **`s3.sim` and `local_bucket`:** emulate S3 conditional PUTs (`If-Match` and `If-None-Match`) so you can test `objects@1` Bucket Stores and Fleet moves without cloud credentials.
+
+After mounting a single-Unit `std.sim.fs` disk, use a helper like this to apply a seeded power cut and recover from the returned image.
 
 ```hirsel
 // Unmounts the simulated disk and cuts power: only synced writes, and a
@@ -73,9 +112,7 @@ fn power_cut(take d: Dir, take server: Task[std.sim.fs.Fs], seed: u64) -> std.si
 }
 ```
 
-Re-running a failing test with the same seed on the same build repeats the disk cut, task interleaving, and failure site step for step **within a single unit**.
-
-`--sim` determinism is currently **per-Unit**: tasks inside one unit share the seeded `std.sim` world and virtual clock, whereas cross-unit arrival order across `task.spawn_unit` is free until the simulated unit scheduler lands. A test that spawns multiple units must assert only what holds for every legal arrival order and count of inputs each unit can take at each point ([CONC-15](spec/tasks.md#conc-15-units)).
+Re-running a failing test with the same `--seed` or `--sim-replay hsim1:...` token on the same build repeats the cross-Unit crossing-point schedule, disk cut, virtual timestamps, and failure site bit for bit, independent of `-j` parallelism or host CPU count.
 
 ## Record and replay (`hirsel run --record`, `hirsel tape replay`)
 

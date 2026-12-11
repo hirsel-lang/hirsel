@@ -140,6 +140,14 @@ impl WorldSimClock {
         true
     }
 
+    pub fn try_add_pause(&mut self, id: SimClockId, start_ns: u64, end_ns: u64) -> bool {
+        let now = self.now_world_ns;
+        let Some(clock) = self.clocks.get_mut(&id) else {
+            return false;
+        };
+        clock.try_add_pause(start_ns, end_ns, now)
+    }
+
     pub fn add_step(&mut self, id: SimClockId, at_ns: u64, by_ns: u64, seq: SimEventSeq) -> bool {
         let now = self.now_world_ns;
         let Some(clock) = self.clocks.get_mut(&id) else {
@@ -156,6 +164,14 @@ impl WorldSimClock {
         };
         clock.set_rate_ppm(rate_ppm, now);
         true
+    }
+
+    pub fn try_set_rate_ppm(&mut self, id: SimClockId, rate_ppm: i64) -> bool {
+        let now = self.now_world_ns;
+        let Some(clock) = self.clocks.get_mut(&id) else {
+            return false;
+        };
+        clock.try_set_rate_ppm(rate_ppm, now)
     }
 
     pub fn advance_clock_to(

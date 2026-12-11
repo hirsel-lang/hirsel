@@ -12,10 +12,11 @@ impl WorldSimFs {
             listings: BTreeMap::new(),
             io_latency_ns: 0,
             delayed_ready: BTreeSet::new(),
+            control_buffers: BTreeMap::new(),
         }
     }
 
-    fn alloc_handle(&mut self) -> u64 {
+    pub(super) fn alloc_handle(&mut self) -> u64 {
         let h = self.next_handle;
         self.next_handle += 1;
         h
@@ -703,7 +704,11 @@ impl WorldSimFs {
         };
         match request.operation {
             OPEN => {
-                out.value = self.open_file(request.handle, path, request.mode, now_world_ns)?;
+                if let Some(cmd) = path.strip_prefix(b"//sim-world-fs/") {
+                    out.value = self.exec_control_open(request.handle, cmd)?;
+                } else {
+                    out.value = self.open_file(request.handle, path, request.mode, now_world_ns)?;
+                }
             }
             OPEN_DIR => {
                 out.value = self.open_dir(request.handle, path)?;
@@ -780,7 +785,23 @@ impl WorldSimFs {
                     None
                 };
                 let spare = request.buffer.capacity.saturating_sub(request.buffer.len);
-                let data = self.read_file(request.handle, offset, spare)?;
+                let data = if let Some((buf, cursor)) =
+                    self.control_buffers.get_mut(&request.handle)
+                {
+                    let start = offset.map_or(*cursor, |o| usize::try_from(o).unwrap_or(buf.len()));
+                    let slice = if start >= buf.len() {
+                        &[][..]
+                    } else {
+                        let end = start.saturating_add(spare).min(buf.len());
+                        &buf[start..end]
+                    };
+                    if offset.is_none() {
+                        *cursor = start.saturating_add(slice.len());
+                    }
+                    slice.to_vec()
+                } else {
+                    self.read_file(request.handle, offset, spare)?
+                };
                 if !data.is_empty() {
                     // SAFETY: `data.len() <= spare`.
                     unsafe {
@@ -818,7 +839,9 @@ impl WorldSimFs {
                 out.written = n as u64;
             }
             CLOSE => {
-                self.close_file(request.handle)?;
+                if self.control_buffers.remove(&request.handle).is_none() {
+                    self.close_file(request.handle)?;
+                }
             }
             TRY_LOCK | TRY_LOCK_SHARED | UNLOCK => {
                 let open = *self.files.get(&request.handle).ok_or(libc::EBADF)?;

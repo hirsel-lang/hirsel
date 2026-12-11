@@ -125,3 +125,22 @@ Send `Unmount` and issue a directory operation to wake the port. The server
 returns its image before applying that operation. Old handles see a sealed
 port. Other nodes and their clocks keep running. Apply `crash` to the returned
 image before mounting it again to simulate power loss.
+
+## Cross-Unit simulated world (`hirsel test --sim`)
+
+When `d` is a world-level simulated `Dir` bound by `hirsel test --sim`,
+these operations control its `WorldSimFs` mount directly across Units and
+record each mutation as a crossing point:
+
+- `crash_dir(d)` applies a seeded crash cut to the mount backing `d`.
+- `power_cut_dir(d)` rolls back all unsynced file and directory changes strictly
+  to their last `host.sync` / `host.sync_dir` barriers while applying 4096-byte
+  torn-sector cuts to pending durable writes.
+- `rot_dir(d)` flips one seeded bit of a durable file byte and returns whether
+  any durable named file byte existed.
+- `torn_writes_dir(d, mut out)` appends `Torn` receipts from the last crash or
+  power cut.
+- `receipts_dir(d, mut out)` appends every diagnostic `Receipt` recorded on the
+  mount.
+- `name_changes_dir(d)` returns the pending `NameChange` records reached by the
+  last `crash_dir`.

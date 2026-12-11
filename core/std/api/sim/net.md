@@ -64,3 +64,17 @@ fn lose_requests(n: Net, server: Socket) -> Result[(), NetError] waits {
     std.sim.net.black_hole(n, net.peer_addr(server)?, net.local_addr(server)?)
 }
 ```
+
+## Cross-Unit simulated world (`hirsel test --sim`)
+
+When `n` is a world-level simulated `Net` bound by `hirsel test --sim`,
+`cut`, `restore`, `connect_as`, `black_hole`, `abort`, and `restore_at`
+dispatch directly to `WorldSimNet` and record each mutation as a crossing
+point. Whole plain TCP sockets and listeners on that `Net` cross Units cleanly
+without triggering `UnitSocket`.
+
+`configure(n, config)` updates `WorldSimNet`'s buffer, fragment, and one-way
+latency settings on `n`. `set_allowances(n, allowances)` updates simulated
+host TCP/UDP kernel buffer limits, `SO_BUSY_POLL` cap, hardware timestamp
+availability, and `OsProfile` (`LinuxProfile` or `DarwinProfile`). Both return
+`Error(Denied)` on non-world providers.

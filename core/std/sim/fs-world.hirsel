@@ -1,0 +1,271 @@
+// World-level simulated filesystem (`WorldSimFs`) control-plane operations
+// for `Dir` handles bound under `hirsel test --sim`.
+
+fn world_fs_read_all(d: Dir, path: String, mode: OpenMode) -> Result[String, IoError] waits {
+    let mut f = host.open(d, path, mode)?
+    let mut raw: Bytes = list.with_capacity(256)
+    let mut chunk: Bytes = list.with_capacity(256)
+    loop {
+        list.clear(mut chunk)
+        let got = host.read(mut f, mut chunk)?
+        if got == 0 {
+            break
+        }
+        list.append(mut raw, chunk)
+    }
+    host.close(take f)?
+    match string.from_utf8(take raw) {
+        Ok(take text) => Ok(take text),
+        Error(_) => Error(Other(22)),
+    }
+}
+
+fn decode_hex_bytes(text: String) -> Option[Bytes] {
+    let mut out: Bytes = list.new()
+    if !hex.decode(mut out, string.as_bytes(text)) {
+        return None
+    }
+    Some(take out)
+}
+
+fn decode_hex_string(text: String) -> Option[String] {
+    let Some(take raw) = decode_hex_bytes(text) else {
+        return None
+    }
+    match string.from_utf8(take raw) {
+        Ok(take s) => Some(take s),
+        Error(_) => None,
+    }
+}
+
+fn parse_extents(text: String) -> Option[List[(u64, u64)]] {
+    let mut out: List[(u64, u64)] = list.new()
+    if text == "-" {
+        return Some(take out)
+    }
+    let mut at = 0u64
+    while let Some((item, next)) = string.next_split(text, at, ",") {
+        let Some((off_s, rest)) = string.next_split(item, 0, ":") else {
+            return None
+        }
+        let Some((len_s, _)) = string.next_split(item, rest, ":") else {
+            return None
+        }
+        let (Ok(off), Ok(len)) = (int.parse_uint(off_s, 10), int.parse_uint(len_s, 10)) else {
+            return None
+        }
+        list.push(mut out, (off, len))
+        at = next
+    }
+    Some(take out)
+}
+
+fn parse_receipt_line(line: String) -> Option[sim.world.Receipt] {
+    let mut parts: List[String] = list.with_capacity(13)
+    let mut at = 0u64
+    while let Some((word, next)) = string.next_split(line, at, " ") {
+        list.push(mut parts, string.from(word))
+        at = next
+    }
+    if list.len(parts) != 13 {
+        return None
+    }
+    let Ok(mount) = int.parse_uint(parts[0], 10) else {
+        return None
+    }
+    let Ok(site) = int.parse_uint(parts[1], 10) else {
+        return None
+    }
+    let Some(take op) = decode_hex_string(parts[2]) else {
+        return None
+    }
+    let Ok(node) = int.parse_uint(parts[3], 10) else {
+        return None
+    }
+    let path = if parts[4] == "-" {
+        string.new()
+    } else {
+        let Some(take decoded) = decode_hex_string(parts[4]) else {
+            return None
+        }
+        take decoded
+    }
+    let Ok(at_off) = int.parse_uint(parts[5], 10) else {
+        return None
+    }
+    let Ok(len) = int.parse_uint(parts[6], 10) else {
+        return None
+    }
+    let Ok(landed) = int.parse_uint(parts[7], 10) else {
+        return None
+    }
+    let Ok(fault_code) = int.parse_uint(parts[8], 10) else {
+        return None
+    }
+    let fault: Option[sim.world.Fault] = match fault_code {
+        0 => None,
+        1 => Some(Eio),
+        2 => Some(SyncUnknown),
+        3 => Some(Corrupt),
+        4 => Some(Misdirect),
+        5 => Some(LostWrite),
+        6 => Some(Rot),
+        _ => return None,
+    }
+    let Ok(outcome_code) = int.parse_uint(parts[9], 10) else {
+        return None
+    }
+    let outcome: sim.world.Outcome = match outcome_code {
+        0 => Refused,
+        1 => Barrier(false),
+        2 => Barrier(true),
+        3 => Acknowledged,
+        4 => DamagedRead,
+        5 => Persisted,
+        6 => {
+            let Some((cands_s, rest)) = string.next_split(parts[10], 0, "|") else {
+                return None
+            }
+            let Some((kept_s, _)) = string.next_split(parts[10], rest, "|") else {
+                return None
+            }
+            let (
+                Some(take candidates),
+                Some(take kept),
+            ) = (parse_extents(string.from(cands_s)), parse_extents(string.from(kept_s))) else {
+                return None
+            }
+            Torn(sim.world.Tear(candidates: take candidates, kept: take kept))
+        },
+        7 => Rotted,
+        _ => return None,
+    }
+    let Ok(sequence) = int.parse_uint(parts[11], 10) else {
+        return None
+    }
+    let Ok(crashes) = int.parse_uint(parts[12], 10) else {
+        return None
+    }
+    Some(sim.world.Receipt(
+        mount,
+        site,
+        op: take op,
+        node,
+        path: take path,
+        at: at_off,
+        len,
+        landed,
+        fault,
+        outcome: take outcome,
+        sequence,
+        crashes,
+    ))
+}
+
+fn append_receipts_from_text(
+    text: String,
+    mut out: List[sim.world.Receipt],
+) -> Result[(), IoError] {
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_split(text, at, "\n") {
+        at = next
+        if string.byte_len(line) == 0 {
+            continue
+        }
+        let Some(take receipt) = parse_receipt_line(string.from(line)) else {
+            return Error(Other(22))
+        }
+        list.push(mut out, take receipt)
+    }
+    Ok(())
+}
+
+/// Triggers a seeded crash cut on the world-level simulated filesystem mount
+/// backing `d` under `hirsel test --sim`, recording a crossing point.
+pub fn crash_dir(d: Dir) -> Result[(), IoError] waits {
+    let _ = world_fs_read_all(d, string.from("//sim-world-fs/crash"), ReadWrite)?
+    Ok(())
+}
+
+/// Triggers a hard durable-only power cut (with 4096-byte torn-sector cuts for
+/// pending durable writes) on the world-level simulated mount backing `d`
+/// under `hirsel test --sim`, recording a crossing point.
+pub fn power_cut_dir(d: Dir) -> Result[(), IoError] waits {
+    let _ = world_fs_read_all(d, string.from("//sim-world-fs/power_cut"), ReadWrite)?
+    Ok(())
+}
+
+/// Flips one seeded bit in a durable file byte on the world-level simulated
+/// mount backing `d` under `hirsel test --sim`. Returns whether any durable
+/// named file byte existed to rot.
+pub fn rot_dir(d: Dir) -> Result[bool, IoError] waits {
+    let reply = world_fs_read_all(d, string.from("//sim-world-fs/rot"), ReadWrite)?
+    Ok(reply == "1")
+}
+
+/// Appends one `Torn` receipt per pending durable write the last `crash_dir`
+/// or `power_cut_dir` tore on the world-level simulated mount backing `d`.
+pub fn torn_writes_dir(d: Dir, mut out: List[sim.world.Receipt]) -> Result[(), IoError] waits {
+    let text = world_fs_read_all(d, string.from("//sim-world-fs/torn_writes"), Read)?
+    append_receipts_from_text(text, mut out)
+}
+
+/// Appends every diagnostic receipt recorded on the world-level simulated
+/// mount backing `d` under `hirsel test --sim`.
+pub fn receipts_dir(d: Dir, mut out: List[sim.world.Receipt]) -> Result[(), IoError] waits {
+    let text = world_fs_read_all(d, string.from("//sim-world-fs/receipts"), Read)?
+    append_receipts_from_text(text, mut out)
+}
+
+/// Returns the pending name changes reached by the last `crash_dir` on the
+/// world-level simulated mount backing `d`, in operation order.
+pub fn name_changes_dir(d: Dir) -> Result[List[NameChange], IoError] waits {
+    let text = world_fs_read_all(d, string.from("//sim-world-fs/name_changes"), Read)?
+    let mut out: List[NameChange] = list.new()
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_split(text, at, "\n") {
+        at = next
+        if string.byte_len(line) == 0 {
+            continue
+        }
+        let mut parts: List[String] = list.with_capacity(4)
+        let mut p = 0u64
+        while let Some((word, p_next)) = string.next_split(line, p, " ") {
+            list.push(mut parts, string.from(word))
+            p = p_next
+        }
+        if list.len(parts) != 4 {
+            return Error(Other(22))
+        }
+        let Ok(sequence) = int.parse_uint(parts[0], 10) else {
+            return Error(Other(22))
+        }
+        let from_name: Option[Bytes] = if parts[1] == "-" {
+            None
+        } else if parts[1] == "empty" {
+            Some(list.new())
+        } else {
+            let Some(take raw) = decode_hex_bytes(parts[1]) else {
+                return Error(Other(22))
+            }
+            Some(take raw)
+        }
+        let to_name: Option[Bytes] = if parts[2] == "-" {
+            None
+        } else if parts[2] == "empty" {
+            Some(list.new())
+        } else {
+            let Some(take raw) = decode_hex_bytes(parts[2]) else {
+                return Error(Other(22))
+            }
+            Some(take raw)
+        }
+        let kept = match parts[3] {
+            "0" => false,
+            "1" => true,
+            _ => return Error(Other(22)),
+        }
+        list.push(mut out, NameChange(sequence, from: take from_name, to: take to_name, kept))
+    }
+    Ok(take out)
+}

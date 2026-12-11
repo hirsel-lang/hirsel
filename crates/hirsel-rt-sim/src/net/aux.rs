@@ -1,6 +1,102 @@
 use super::*;
 
 impl WorldSimNet {
+    /// Locate the unique simulated TCP stream endpoint with `local_addr == from` and `peer_addr == to`.
+    pub fn find_connection_direction(
+        &self,
+        from: SocketAddr,
+        to: SocketAddr,
+    ) -> Option<SimSocketId> {
+        let mut found: Option<SimSocketId> = None;
+        for (&id, ep) in &self.sockets {
+            if let SimTcpEndpoint::Stream(s) = ep
+                && s.local_addr == from
+                && s.peer_addr == to
+            {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(id);
+            }
+        }
+        found
+    }
+
+    /// Black-hole sends and graceful FIN in the direction `from -> to` on one unique TCP connection.
+    pub fn black_hole(&mut self, from: SocketAddr, to: SocketAddr) -> bool {
+        let Some(id) = self.find_connection_direction(from, to) else {
+            return false;
+        };
+        if let Some(SimTcpEndpoint::Stream(s)) = self.sockets.get_mut(&id) {
+            if !s.write_closed {
+                s.black_holed = true;
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Reset both directions of the unique TCP connection `(from, to)` and wake all waiters on both ends.
+    pub fn abort_connection(
+        &mut self,
+        from: SocketAddr,
+        to: SocketAddr,
+    ) -> Option<Vec<SimNetWake>> {
+        let id = self.find_connection_direction(from, to)?;
+        let peer_id = match self.sockets.get(&id) {
+            Some(SimTcpEndpoint::Stream(s)) => s.peer,
+            _ => return None,
+        };
+        let mut wakes = Vec::new();
+        for target_id in [id, peer_id] {
+            if let Some(SimTcpEndpoint::Stream(s)) = self.sockets.get_mut(&target_id) {
+                s.reset = true;
+                match s.owner {
+                    SimNetOwner::InTransit | SimNetOwner::Detached => {
+                        s.pending_edge =
+                            s.pending_edge.union(Ready::READABLE).union(Ready::WRITABLE);
+                    }
+                    SimNetOwner::Unit(u) => {
+                        for w in s.ready_waiters.drain(..) {
+                            wakes.push(SimNetWake {
+                                unit: w.unit.or(Some(u)),
+                                token: w.token,
+                                shared_tag: s.shared_tag,
+                                edge: Ready::READABLE,
+                            });
+                        }
+                        for w in s.recv_waiters.drain(..) {
+                            wakes.push(SimNetWake {
+                                unit: w.unit.or(Some(u)),
+                                token: w.token,
+                                shared_tag: s.shared_tag,
+                                edge: Ready::READABLE,
+                            });
+                        }
+                        for w in s.send_waiters.drain(..) {
+                            wakes.push(SimNetWake {
+                                unit: w.unit.or(Some(u)),
+                                token: w.token,
+                                shared_tag: s.shared_tag,
+                                edge: Ready::WRITABLE,
+                            });
+                        }
+                        if let Some(tag) = s.shared_tag {
+                            wakes.push(SimNetWake {
+                                unit: Some(u),
+                                token: 0,
+                                shared_tag: Some(tag),
+                                edge: Ready::READABLE.union(Ready::WRITABLE),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        Some(wakes)
+    }
+
     /// Mark `id` as `InTransit` while it crosses a Unit boundary (`CrossedSocket::SimWorld`).
     pub fn detach_for_crossing(&mut self, id: SimSocketId) -> bool {
         let Some(ep) = self.sockets.get_mut(&id) else {

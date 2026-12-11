@@ -284,6 +284,303 @@ pub(super) fn hook_net_attach(id: SimObjectId, local_key: u64) -> Ready {
     edge
 }
 
+fn parse_u64_words(text: &str) -> Option<Vec<u64>> {
+    let mut out = Vec::new();
+    for part in text.split(' ') {
+        if part.is_empty() {
+            return None;
+        }
+        out.push(part.parse::<u64>().ok()?);
+    }
+    Some(out)
+}
+
+fn parse_ip_at(words: &[u64], at: usize) -> Option<std::net::IpAddr> {
+    if words.len() < at + 3 {
+        return None;
+    }
+    match words[at] {
+        4 if words[at + 1] <= u64::from(u32::MAX) && words[at + 2] == 0 => Some(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::from(words[at + 1] as u32)),
+        ),
+        6 => {
+            let bits = (u128::from(words[at + 1]) << 64) | u128::from(words[at + 2]);
+            Some(std::net::IpAddr::V6(std::net::Ipv6Addr::from(bits)))
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn hook_net_control(root: &str, path: &str) -> Result<bool, IoError> {
+    match path {
+        "sim-net-link" => {
+            let Some(words) = parse_u64_words(root) else {
+                return Ok(false);
+            };
+            if words.len() < 7 {
+                return Ok(false);
+            }
+            let (Some(from), Some(to)) = (parse_ip_at(&words, 1), parse_ip_at(&words, 4)) else {
+                return Ok(false);
+            };
+            let (applied, wakes) = with_active(|state| match words[0] {
+                0 if words.len() == 7 => (true, state.coordinator.world.net.restore(from, to)),
+                1 if words.len() == 7 => (
+                    true,
+                    state
+                        .coordinator
+                        .world
+                        .net
+                        .cut(from, to, crate::net::SimPartition::Stall),
+                ),
+                2 if words.len() == 7 => (
+                    true,
+                    state
+                        .coordinator
+                        .world
+                        .net
+                        .cut(from, to, crate::net::SimPartition::Break),
+                ),
+                3 if words.len() == 7 => {
+                    state.coordinator.world.net.set_source_ip(Some(from));
+                    (true, Vec::new())
+                }
+                4 if words.len() == 9 && words[7] <= 65535 && words[8] <= 65535 => {
+                    let ok = state.coordinator.world.net.black_hole(
+                        SocketAddr::new(from, words[7] as u16),
+                        SocketAddr::new(to, words[8] as u16),
+                    );
+                    (ok, Vec::new())
+                }
+                5 if words.len() == 9 && words[7] <= 65535 && words[8] <= 65535 => {
+                    match state.coordinator.world.net.abort_connection(
+                        SocketAddr::new(from, words[7] as u16),
+                        SocketAddr::new(to, words[8] as u16),
+                    ) {
+                        Some(wakes) => (true, wakes),
+                        None => (false, Vec::new()),
+                    }
+                }
+                _ => (false, Vec::new()),
+            });
+            if !wakes.is_empty() {
+                apply_net_wakes(wakes);
+            }
+            if applied {
+                hook_on_crossing(CrossingPoint::after(
+                    CrossingKind::WorldProviderOp(WorldProviderKind::Net, SimObjectId(0)),
+                    None,
+                ));
+            }
+            Ok(applied)
+        }
+        "sim-udp-link" => {
+            const UDP_PPM: u64 = 1_000_000;
+            let Some(words) = parse_u64_words(root) else {
+                return Ok(false);
+            };
+            if words.len() < 7 {
+                return Ok(false);
+            }
+            let (Some(from), Some(to)) = (parse_ip_at(&words, 1), parse_ip_at(&words, 4)) else {
+                return Ok(false);
+            };
+            let applied = with_active(|state| match words[0] {
+                0 if words.len() == 7 => {
+                    state.coordinator.world.udp.restore_link(from, to);
+                    true
+                }
+                1 if words.len() == 7 => {
+                    state
+                        .coordinator
+                        .world
+                        .udp
+                        .set_link(from, to, crate::udp::SimUdpLink::Cut);
+                    true
+                }
+                2 if words.len() == 13 => {
+                    let loss = words[7];
+                    let delay_ns = words[8];
+                    let jitter_ns = words[9];
+                    let reorder = words[10];
+                    let reorder_ns = words[11];
+                    let duplicate = words[12];
+                    if loss > UDP_PPM
+                        || reorder > UDP_PPM
+                        || duplicate > UDP_PPM
+                        || jitter_ns == u64::MAX
+                    {
+                        return false;
+                    }
+                    state.coordinator.world.udp.set_link(
+                        from,
+                        to,
+                        crate::udp::SimUdpLink::Impaired(crate::udp::SimUdpImpairment {
+                            loss,
+                            delay_ns,
+                            jitter_ns,
+                            reorder,
+                            reorder_ns,
+                            duplicate,
+                        }),
+                    );
+                    true
+                }
+                _ => false,
+            });
+            if applied {
+                hook_on_crossing(CrossingPoint::after(
+                    CrossingKind::WorldProviderOp(WorldProviderKind::Udp, SimObjectId(0)),
+                    None,
+                ));
+            }
+            Ok(applied)
+        }
+        "sim-world-ctrl" => {
+            let parts: Vec<&str> = root.split(' ').collect();
+            let (applied, crossing_kind) = with_active(|state| match parts.as_slice() {
+                ["net-config", q, f, lat] => {
+                    let (Ok(queue_bytes), Ok(fragment_bytes), Ok(latency_ns)) =
+                        (q.parse::<u64>(), f.parse::<u64>(), lat.parse::<u64>())
+                    else {
+                        return (false, None);
+                    };
+                    if queue_bytes == 0 || fragment_bytes == 0 {
+                        return (false, None);
+                    }
+                    let mut cfg = state.coordinator.world.net.config();
+                    cfg.queue_bytes = queue_bytes;
+                    cfg.fragment_bytes = fragment_bytes;
+                    cfg.latency_ns = latency_ns;
+                    state.coordinator.world.net.set_config(cfg);
+                    (
+                        true,
+                        Some(CrossingKind::WorldProviderOp(
+                            WorldProviderKind::Net,
+                            SimObjectId(0),
+                        )),
+                    )
+                }
+                ["net-allowances", tcp, udp, busy, hw, os] => {
+                    let (
+                        Ok(tcp_kernel_bytes),
+                        Ok(udp_kernel_bytes),
+                        Ok(busy_poll_us),
+                        Ok(hw_flag),
+                        Ok(os_flag),
+                    ) = (
+                        tcp.parse::<u64>(),
+                        udp.parse::<u64>(),
+                        busy.parse::<u32>(),
+                        hw.parse::<u8>(),
+                        os.parse::<u8>(),
+                    )
+                    else {
+                        return (false, None);
+                    };
+                    let os_profile = match os_flag {
+                        0 => crate::allowances::SimOsProfile::Linux,
+                        1 => crate::allowances::SimOsProfile::Darwin,
+                        _ => return (false, None),
+                    };
+                    state.coordinator.world.allowances.tcp_kernel_bytes = tcp_kernel_bytes;
+                    state.coordinator.world.allowances.udp_kernel_bytes = udp_kernel_bytes;
+                    state.coordinator.world.allowances.busy_poll_us = busy_poll_us;
+                    state.coordinator.world.allowances.hw_timestamps = hw_flag != 0;
+                    state.coordinator.world.allowances.os_profile = os_profile;
+                    (
+                        true,
+                        Some(CrossingKind::WorldProviderOp(
+                            WorldProviderKind::Net,
+                            SimObjectId(0),
+                        )),
+                    )
+                }
+                ["skew", mode] => {
+                    let skew_mode = match *mode {
+                        "0" | "off" => crate::profile::SkewMode::Off,
+                        "1" | "bounded" => crate::profile::SkewMode::Bounded,
+                        "2" | "adversarial" => crate::profile::SkewMode::Adversarial,
+                        _ => return (false, None),
+                    };
+                    state.coordinator.profile.skew_mode = skew_mode;
+                    (
+                        true,
+                        Some(CrossingKind::WorldProviderOp(
+                            WorldProviderKind::Clock,
+                            SimObjectId(0),
+                        )),
+                    )
+                }
+                ["clock-drift", cid, rate] => {
+                    let (Ok(clock_id), Ok(rate_ppm)) = (cid.parse::<u64>(), rate.parse::<i64>())
+                    else {
+                        return (false, None);
+                    };
+                    let ok = state
+                        .coordinator
+                        .world
+                        .clock
+                        .try_set_rate_ppm(SimClockId(clock_id), rate_ppm);
+                    (
+                        ok,
+                        ok.then_some(CrossingKind::WorldProviderOp(
+                            WorldProviderKind::Clock,
+                            SimObjectId(clock_id),
+                        )),
+                    )
+                }
+                ["clock-pause", cid, start, end] => {
+                    let (Ok(clock_id), Ok(start_ns), Ok(end_ns)) =
+                        (cid.parse::<u64>(), start.parse::<u64>(), end.parse::<u64>())
+                    else {
+                        return (false, None);
+                    };
+                    let ok = state.coordinator.world.clock.try_add_pause(
+                        SimClockId(clock_id),
+                        start_ns,
+                        end_ns,
+                    );
+                    (
+                        ok,
+                        ok.then_some(CrossingKind::WorldProviderOp(
+                            WorldProviderKind::Clock,
+                            SimObjectId(clock_id),
+                        )),
+                    )
+                }
+                ["clock-step", cid, at, by] => {
+                    let (Ok(clock_id), Ok(at_ns), Ok(by_ns)) =
+                        (cid.parse::<u64>(), at.parse::<u64>(), by.parse::<u64>())
+                    else {
+                        return (false, None);
+                    };
+                    let seq = state.coordinator.alloc_event_seq();
+                    let ok = state.coordinator.world.clock.add_step(
+                        SimClockId(clock_id),
+                        at_ns,
+                        by_ns,
+                        seq,
+                    );
+                    (
+                        ok,
+                        ok.then_some(CrossingKind::WorldProviderOp(
+                            WorldProviderKind::Clock,
+                            SimObjectId(clock_id),
+                        )),
+                    )
+                }
+                _ => (false, None),
+            });
+            if applied && let Some(kind) = crossing_kind {
+                hook_on_crossing(CrossingPoint::after(kind, None));
+            }
+            Ok(applied)
+        }
+        _ => Ok(false),
+    }
+}
+
 pub(super) fn hook_udp_create(
     opts: SimUdpCreateOpts,
 ) -> Result<(Vec<SimObjectId>, SimNetAddr), IoError> {

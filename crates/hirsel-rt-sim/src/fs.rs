@@ -401,6 +401,7 @@ pub struct SimFsImage {
     temp_counter: u64,
 }
 
+mod control;
 mod image;
 mod ops;
 
@@ -449,4 +450,6 @@ pub struct WorldSimFs {
     pub io_latency_ns: u64,
     /// Pending latency completions (`token -> ready`).
     delayed_ready: BTreeSet<u64>,
+    /// Synthetic read-only control-plane response buffers (`//sim-world-fs/*`).
+    control_buffers: BTreeMap<u64, (Vec<u8>, usize)>,
 }

@@ -642,6 +642,19 @@ The untied engine uses `k + root_limit/288`, with `k` initial units, as a sizing
 This clause fixes no order between the actions of different units, and does not say when an
 action in one unit becomes visible in another.
 
+**Deterministic cross-unit simulation (`hirsel test --sim`).** Because units share no mutable
+memory outside linearizable crossing primitives (`spawn_unit`, `join`/`try_join`/`cancel`/end,
+`conn`, `Shared` last-release refunds, `Posted` publish/read/release, and world-level simulated
+providers), `hirsel test --sim` executes all units cooperatively on a single simulated worker
+(`SimCoordinator`), yielding at every crossing point and interleaving held cross-unit arrival
+lanes under a seeded scheduler (`PCT-d`, uniform, or adversarial delay) with monotonic
+crossing-point clock skew. For any closed test reaching no native `Foreign` code and using only
+simulated capabilities, every multi-core execution permitted by this clause is reachable by the
+single-worker simulator and every simulated execution is permitted by this clause, while
+whole-world quiescence with live parked units stops immediately with `SimDeadlock`. Failing runs capture and minimize their crossing-point
+schedule into a deterministic `hsim1:...` replay token. See
+[Testing and simulation](../testing-and-simulation.md#cross-unit-dst-hirsel-test---sim).
+
 Replay refuses a unit that crosses a `Schedule`, `Sealer`, `Opener`, `HeaderMask`,
 `UdpSocket`, a foreign `Shared` holder whose payload holds owners, a `Secret` derived
 or unwrapped in another unit, a capability of virtual construction (including a
@@ -718,7 +731,11 @@ is a cancellation point. `conn.try_receive(i) -> Result[T, InboxPoll]`, where `I
 Empty | Closed | Capacity(Capacity)`, decides as `receive` does, but never waits and is not
 a cancellation point: it returns `Empty` where `receive` would wait. This clause does not say
 when an item accepted from another unit, or the cleaning of the last client in another unit,
-is seen by the inbox's unit.
+is seen by the inbox's unit. Under `hirsel test --sim`, cross-unit connection arrivals
+(`ConnToOwner`), waiting-send settlements (`ConnSettleToSender`), and final charge refunds
+(`ConnLastRelease`) are held in per-connection FIFO lanes and interleaved by the seeded
+crossing-point scheduler, preserving this clause's per-connection FIFO order while exploring
+arbitrary legal arrival delays across independent connections and senders.
 
 `conn.receive_until(i: Inbox[T], until: Until) -> Result[T, InboxPoll] waits`
 checks unshielded cancellation, the front item, closure, then the deadline.

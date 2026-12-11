@@ -209,3 +209,14 @@ Use `new_feedback` to collect `pick_observed` draws outside `campaign`,
 site, slot, arity, word, outcome)` stream, and `script_draw_index` to map a
 provider's slot onto its `script_gen` choice-tape draw index for resampled
 causality reporting.
+
+## Cross-Unit simulated world (`hirsel test --sim`)
+
+Under `hirsel test --sim`, `set_skew(n, mode)` switches `SimCoordinator`'s
+crossing-point clock skew profile (`SkewOff`, `SkewBounded`, or
+`SkewAdversarial`) through a world-level simulated `Net` handle.
+`set_clock_drift(n, clock_index, rate_ppm)`,
+`set_clock_pause(n, clock_index, start_ns, end_ns)`, and
+`set_clock_step(n, clock_index, at_ns, by_ns)` configure drift, disjoint freeze
+intervals, and scheduled forward steps on `WorldSimClock` clock `clock_index`
+(`0` is the primary entry clock), recording each mutation as a crossing point.

@@ -724,3 +724,107 @@ fn world_sim_fs_multi_unit_durability_torn_sector_power_cut_faults_and_zero_host
         WorldSimNet::new(0),
     );
 }
+
+#[test]
+fn s5_control_plane_dispatches_net_udp_clock_and_records_crossing_points() {
+    let _guard = SIM_POOL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let coord = SimCoordinator::with_profile(
+        0x5555,
+        SimProfile {
+            strategy: SimStrategy::Uniform,
+            skew_mode: SkewMode::Off,
+            max_arrival_deferral: 8,
+        },
+    );
+    let session = crate::SimSession::enter(coord);
+
+    // 1. WorldSimNet partition cut/restore + connect_as + black_hole + abort via sim-net-link.
+    let lo_u32 = u32::from(Ipv4Addr::LOCALHOST);
+    assert_eq!(
+        sim_hooks::net_control(&format!("1 4 {lo_u32} 0 4 {lo_u32} 0"), "sim-net-link"),
+        Ok(true)
+    );
+    assert_eq!(
+        with_active_world(|w| w.net.disrupted(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        )),
+        Some(Some(SimPartition::Stall))
+    );
+    assert_eq!(
+        sim_hooks::net_control(&format!("0 4 {lo_u32} 0 4 {lo_u32} 0"), "sim-net-link"),
+        Ok(true)
+    );
+    assert_eq!(
+        with_active_world(|w| w.net.disrupted(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        )),
+        Some(None)
+    );
+
+    // 2. WorldSimUdp link Cut + Impaired validation + restore via sim-udp-link.
+    assert_eq!(
+        sim_hooks::net_control(&format!("1 4 {lo_u32} 0 4 {lo_u32} 0"), "sim-udp-link"),
+        Ok(true)
+    );
+    assert_eq!(
+        sim_hooks::net_control(
+            &format!("2 4 {lo_u32} 0 4 {lo_u32} 0 1000001 0 0 0 0 0"),
+            "sim-udp-link"
+        ),
+        Ok(false),
+        "UDP loss > 1_000_000 ppm must be refused"
+    );
+    assert_eq!(
+        sim_hooks::net_control(
+            &format!("2 4 {lo_u32} 0 4 {lo_u32} 0 500000 1000 0 0 0 0"),
+            "sim-udp-link"
+        ),
+        Ok(true)
+    );
+    assert_eq!(
+        sim_hooks::net_control(&format!("0 4 {lo_u32} 0 4 {lo_u32} 0"), "sim-udp-link"),
+        Ok(true)
+    );
+
+    // 3. World control channel: net-config, net-allowances, skew, clock-drift/pause/step.
+    assert_eq!(
+        sim_hooks::net_control("net-config 16384 4096 250000", "sim-world-ctrl"),
+        Ok(true)
+    );
+    assert_eq!(
+        sim_hooks::net_control("net-allowances 4096 2048 25 1 0", "sim-world-ctrl"),
+        Ok(true)
+    );
+    assert_eq!(sim_hooks::net_control("skew 2", "sim-world-ctrl"), Ok(true));
+    assert_eq!(
+        sim_hooks::net_control("clock-drift 0 500", "sim-world-ctrl"),
+        Ok(true)
+    );
+    assert_eq!(
+        sim_hooks::net_control("clock-pause 0 1000 2000", "sim-world-ctrl"),
+        Ok(true)
+    );
+    assert_eq!(
+        sim_hooks::net_control("clock-step 0 1500 500", "sim-world-ctrl"),
+        Ok(true)
+    );
+    // Overlapping pause must return Ok(false) without panicking.
+    assert_eq!(
+        sim_hooks::net_control("clock-pause 0 1500 2500", "sim-world-ctrl"),
+        Ok(false)
+    );
+
+    let (coord, _) = session.finish();
+    assert_eq!(coord.world.net.config().latency_ns, 250_000);
+    assert_eq!(coord.world.allowances.tcp_kernel_bytes, 4096);
+    assert_eq!(coord.world.allowances.busy_poll_us, 25);
+    assert!(coord.world.allowances.hw_timestamps);
+    assert_eq!(coord.profile.skew_mode, SkewMode::Adversarial);
+    assert!(
+        coord.crossing_log.len() >= 11,
+        "every applied control mutation must record a crossing point, got {}",
+        coord.crossing_log.len()
+    );
+}

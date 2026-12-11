@@ -195,6 +195,14 @@ pub fn net_attach(id: SimObjectId, local_key: u64) -> Ready {
 }
 
 #[inline(always)]
+pub fn net_control(root: &str, path: &str) -> Result<bool, IoError> {
+    match current_hooks() {
+        Some(hooks) => (hooks.net_control)(root, path),
+        None => Err(IoError { tag: 1, code: 0 }),
+    }
+}
+
+#[inline(always)]
 pub fn udp_create(opts: SimUdpCreateOpts) -> Result<(Vec<SimObjectId>, SimNetAddr), IoError> {
     match current_hooks() {
         Some(hooks) => (hooks.udp_create)(opts),

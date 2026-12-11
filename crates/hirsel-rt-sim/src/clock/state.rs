@@ -310,12 +310,18 @@ impl SimClockState {
 
     /// Evaluate `mono_i(T_world)` using the piecewise-linear awake formula + steps + manual floor.
     pub fn mono_at(&self, t_world: u64) -> u64 {
+        if !self.auto_advance {
+            return self.manual_mono_floor;
+        }
         let awake = awake_ns(self.start_world_ns, &self.pauses, t_world);
         self.reading_at(t_world, awake).max(self.manual_mono_floor)
     }
 
     /// Evaluate `boot_i(T_world)` using total elapsed `(T_world - T_0)` + steps + manual floor.
     pub fn boot_at(&self, t_world: u64) -> u64 {
+        if !self.auto_advance {
+            return self.manual_boot_floor.max(self.manual_mono_floor);
+        }
         let total = t_world.saturating_sub(self.start_world_ns);
         let mono = self.mono_at(t_world);
         self.reading_at(t_world, total)
@@ -392,6 +398,26 @@ impl SimClockState {
             .min()
     }
 
+    /// Checked non-panicking version of `add_pause` for the stdlib control plane.
+    pub fn try_add_pause(&mut self, start_ns: u64, end_ns: u64, now_world_ns: u64) -> bool {
+        if start_ns >= end_ns || start_ns < now_world_ns {
+            return false;
+        }
+        let mut insert_at = 0usize;
+        for p in &self.pauses {
+            if p.start_ns >= end_ns {
+                break;
+            }
+            if p.end_ns > start_ns {
+                return false;
+            }
+            insert_at += 1;
+        }
+        self.pauses
+            .insert(insert_at, ClockPause { start_ns, end_ns });
+        true
+    }
+
     /// Insert a nonempty disjoint pause `[start_ns, end_ns)` in sorted order.
     pub fn add_pause(&mut self, start_ns: u64, end_ns: u64, now_world_ns: u64) {
         assert!(start_ns < end_ns, "clock pause must have start_ns < end_ns");
@@ -429,6 +455,15 @@ impl SimClockState {
         if applied {
             self.sync_to(now_world_ns);
         }
+    }
+
+    /// Checked non-panicking version of `set_rate_ppm` for the stdlib control plane.
+    pub fn try_set_rate_ppm(&mut self, rate_ppm: i64, now_world_ns: u64) -> bool {
+        if !(-MAX_RATE_PPM..=MAX_RATE_PPM).contains(&rate_ppm) {
+            return false;
+        }
+        self.set_rate_ppm(rate_ppm, now_world_ns);
+        true
     }
 
     /// Set drift rate `rate_ppm` in `(-1_000_000, 1_000_000)`.

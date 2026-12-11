@@ -146,9 +146,9 @@ mod providers;
 #[cfg(feature = "sim-world")]
 pub use providers::{
     SimNetAddr, SimUdpCreateOpts, SimUdpRxDesc, SimUdpTxDesc, fs_abort, fs_request, net_abort,
-    net_accept, net_attach, net_connect, net_detach, net_listen, net_local_addr, net_peer_addr,
-    net_recv, net_recv_ready, net_release, net_resolve, net_send, udp_abort, udp_attach,
-    udp_create, udp_detach, udp_local_addr, udp_recv, udp_release, udp_send,
+    net_accept, net_attach, net_connect, net_control, net_detach, net_listen, net_local_addr,
+    net_peer_addr, net_recv, net_recv_ready, net_release, net_resolve, net_send, udp_abort,
+    udp_attach, udp_create, udp_detach, udp_local_addr, udp_recv, udp_release, udp_send,
 };
 
 #[cfg(feature = "sim-world")]
@@ -233,6 +233,7 @@ mod active {
         pub net_release: fn(SimObjectId, u8),
         pub net_detach: fn(SimObjectId),
         pub net_attach: fn(SimObjectId, u64) -> Ready,
+        pub net_control: fn(&str, &str) -> Result<bool, IoError>,
         // Slice S3: WorldSimUdp hooks
         pub udp_create: fn(SimUdpCreateOpts) -> Result<(Vec<SimObjectId>, SimNetAddr), IoError>,
         pub udp_local_addr: fn(SimObjectId) -> Result<SimNetAddr, IoError>,

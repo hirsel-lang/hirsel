@@ -605,3 +605,313 @@ fn native_call(f: Foreign[laws.Laws]) -> Result[(), ()] {
         "expected SimForeign refusal: {nf_out}\n{nf_err}"
     );
 }
+
+#[test]
+fn sim_world_s5_stdlib_control_plane_across_units() {
+    let law = PackageLaw::new();
+    let driver = hirsel_native_fixtures::ClosedTestDriver::install(&law);
+    law.manifest(
+        "s5_app",
+        "local/s5_app",
+        "1.0.0",
+        r#"
+            sources: [("main.hirsel", "main")],
+            dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],
+        "#,
+    );
+    law.write(
+        "s5_app/main.hirsel",
+        r#"
+type TcpJob: cross {
+    sock: Socket,
+    clock: Clock,
+    done: Client[u64]
+}
+
+fn tcp_peer_unit(take job: TcpJob) -> u64 waits {
+    let TcpJob(sock: take sock, clock, done) = take job
+    let (take r_half, take w_half) = net.split(take sock)
+    let mut r = take r_half
+    let _ = take w_half
+    let mut buf: Bytes = list.with_capacity(16)
+    let now = host.mono_ns(clock)
+    // First recv must time out while the link is stalled.
+    let stalled_out = match host.recv_bounded(mut r, mut buf, 4, At(clock, now + 5_000_000)) {
+        Error(TimedOut) => true,
+        _ => false,
+    }
+    assert(stalled_out)
+    // Signal root to restore the link, then receive the 4 bytes cleanly.
+    result.unwrap(conn.send(done, 1u64))
+    let got = result.unwrap(host.recv_bounded(mut r, mut buf, 4, At(clock, now + 50_000_000)))
+    assert(got == 4u64)
+    assert(buf == b"ping")
+    let _ = take r
+    got
+}
+
+type UdpJob: cross {
+    sock: UdpSocket,
+    clock: Clock,
+    done: Client[u64]
+}
+
+fn udp_peer_unit(take job: UdpJob) -> u64 waits {
+    let UdpJob(sock: take sock, clock, done) = take job
+    let mut s = take sock
+    let mut data: Bytes = list.with_capacity(64)
+    let mut packets: List[UdpPacket] = list.with_capacity(4)
+    let now = host.mono_ns(clock)
+    // First datagram was cut: recv times out at +2ms.
+    let cut_timed_out = match host.udp_recv(mut s, mut data, mut packets, At(clock, now + 2_000_000)) {
+        Error(TimedOut) => true,
+        _ => false,
+    }
+    assert(cut_timed_out)
+    result.unwrap(conn.send(done, 1u64))
+    let got = result.unwrap(host.udp_recv(mut s, mut data, mut packets, At(clock, now + 20_000_000)))
+    assert(got == 1u64)
+    assert(data == b"ok")
+    let _ = take s
+    got
+}
+
+@test
+fn net_and_udp_control_across_units(tasks: Tasks, c: Clock, n: Net) -> Result[(), ()] waits {
+    let ip = net.LOCALHOST_V4
+    // Configure WorldSimNet latency & allowances through std.sim.net.
+    result.unwrap(std.sim.net.configure(
+        n,
+        std.sim.net.Config(queue_bytes: 65536, fragment_bytes: 65536, latency_ns: 1_000_000),
+    ))
+    result.unwrap(std.sim.net.set_allowances(
+        n,
+        std.sim.net.Allowances(
+            tcp_kernel_bytes: 65536,
+            udp_kernel_bytes: 65536,
+            busy_poll_us: 50u32,
+            hw_timestamps: true,
+            os_profile: std.sim.net.LinuxProfile,
+        ),
+    ))
+
+    // Cross-Unit TCP socket handoff (Law 2: zero UnitSocket) + Stall cut + restore.
+    let (take listener, addr) = result.unwrap(host.listen(n, net.localhost(0), 4))
+    let mut l = take listener
+    let (take client_r, take client_w) = net.split(result.unwrap(host.connect(n, addr, Never)))
+    let _ = take client_r
+    let mut client = take client_w
+    let (take server_sock, _) = result.unwrap(host.accept(mut l, Never))
+
+    result.unwrap(std.sim.net.cut(n, ip, ip, std.sim.net.Stall))
+    let (tx, rx): (Client[u64], Inbox[u64]) = result.unwrap(conn.new(2, bytes 0))
+    let child = result.unwrap(task.spawn_unit(
+        tasks,
+        bytes 65536,
+        TcpJob(sock: take server_sock, clock: c, done: conn.client(tx)),
+        tcp_peer_unit,
+    ))
+    let _ = result.unwrap(conn.receive(rx))
+    result.unwrap(std.sim.net.restore(n, ip, ip))
+    assert(result.unwrap(host.send_pair(mut client, b"ping", b"", At(c, host.mono_ns(c) + 50_000_000))) == 4u64)
+    assert(result.unwrap(task.join(take child)) == 4u64)
+
+    // Connection-level abort resets both ends.
+    let c2 = result.unwrap(host.connect(n, addr, Never))
+    let (take s2_sock, c2_addr) = result.unwrap(host.accept(mut l, Never))
+    let (take s2_r, take s2_w) = net.split(take s2_sock)
+    let mut s2 = take s2_r
+    let _ = take s2_w
+    result.unwrap(std.sim.net.abort(n, c2_addr, addr))
+    let mut tmp: Bytes = list.with_capacity(8)
+    let is_reset = match host.recv_bounded(mut s2, mut tmp, 4, At(c, host.mono_ns(c) + 60_000_000)) {
+        Error(Reset) => true,
+        _ => false,
+    }
+    assert(is_reset)
+    let _ = take s2
+    let _ = take c2
+    let _ = take client
+    let _ = take l
+
+    // Cross-Unit UDP handoff + std.sim.udp.link(Cut) + std.sim.udp.restore.
+    let opts = UdpOptions(slots: 16, slot_bytes: 1536, recv_bytes: 0, send_bytes: 0)
+    let (take recv_udp, udp_addr) = result.unwrap(host.udp_bind(n, net.localhost(0), opts))
+    let (take send_udp_h, _) = result.unwrap(host.udp_bind(n, net.localhost(0), opts))
+    let mut send_udp = take send_udp_h
+    result.unwrap(std.sim.udp.link(n, ip, ip, std.sim.udp.Cut))
+    let (utx, urx): (Client[u64], Inbox[u64]) = result.unwrap(conn.new(2, bytes 0))
+    let uchild = result.unwrap(task.spawn_unit(
+        tasks,
+        bytes 65536,
+        UdpJob(sock: take recv_udp, clock: c, done: conn.client(utx)),
+        udp_peer_unit,
+    ))
+    let mut pkt_data: Bytes = list.with_capacity(4)
+    list.append(mut pkt_data, b"no")
+    let mut txs: List[UdpTx] = list.with_capacity(1)
+    list.push(mut txs, UdpTx(to: udp_addr, at: 0, len: 2, ecn: 0, dscp: 0))
+    assert(result.unwrap(host.udp_send(mut send_udp, pkt_data, txs, Never)) == 1u64)
+    let _ = result.unwrap(conn.receive(urx))
+    result.unwrap(std.sim.udp.restore(n, ip, ip))
+    let mut ok_data: Bytes = list.with_capacity(4)
+    list.append(mut ok_data, b"ok")
+    assert(result.unwrap(host.udp_send(mut send_udp, ok_data, txs, Never)) == 1u64)
+    assert(result.unwrap(task.join(take uchild)) == 1u64)
+    let _ = take send_udp
+    Ok(())
+}
+
+fn fs_writer_unit(take d: Dir) -> u64 waits {
+    let mut f = result.unwrap(host.open(d, "unsynced.txt", CreateNew))
+    result.unwrap(host.write(mut f, b"ephemeral"))
+    result.unwrap(host.close(take f))
+    1u64
+}
+
+@test
+fn fs_control_across_units(tasks: Tasks, d: Dir) -> Result[(), ()] waits {
+    let mut f = result.unwrap(host.open(d, "synced.txt", CreateNew))
+    result.unwrap(host.write(mut f, b"durable"))
+    result.unwrap(host.sync(mut f))
+    result.unwrap(host.close(take f))
+    result.unwrap(host.sync_dir(d))
+
+    let child = result.unwrap(task.spawn_unit(tasks, bytes 65536, d, fs_writer_unit))
+    assert(result.unwrap(task.join(take child)) == 1u64)
+
+    // Hard power cut keeps synced.txt and drops unsynced.txt.
+    result.unwrap(std.sim.fs.power_cut_dir(d))
+    let mut rf = result.unwrap(host.open(d, "synced.txt", Read))
+    let mut got: Bytes = list.with_capacity(16)
+    let _ = result.unwrap(host.read(mut rf, mut got))
+    result.unwrap(host.close(take rf))
+    assert(got == b"durable")
+    let missing = match host.open(d, "unsynced.txt", Read) {
+        Error(NotFound) => true,
+        _ => false,
+    }
+    assert(missing)
+
+    // Inject durable bit rot and read back structured receipts via receipts_dir.
+    assert(result.unwrap(std.sim.fs.rot_dir(d)))
+    let mut receipts: List[std.sim.world.Receipt] = list.new()
+    result.unwrap(std.sim.fs.receipts_dir(d, mut receipts))
+    assert(list.len(receipts) >= 1u64)
+    let mut saw_rot = false
+    for r in receipts {
+        if let Some(std.sim.world.Rot) = r.fault {
+            saw_rot = true
+        }
+    }
+    assert(saw_rot)
+
+    // Also verify torn_writes_dir and name_changes_dir query cleanly after crash_dir.
+    let mut tmp = result.unwrap(host.open(d, "temp.txt", CreateNew))
+    result.unwrap(host.close(take tmp))
+    result.unwrap(std.sim.fs.crash_dir(d))
+    let mut torn: List[std.sim.world.Receipt] = list.new()
+    result.unwrap(std.sim.fs.torn_writes_dir(d, mut torn))
+    let _changes = result.unwrap(std.sim.fs.name_changes_dir(d))
+    Ok(())
+}
+
+type ClockJob: cross {
+    clock: Clock,
+    rx: Client[u64]
+}
+
+fn clock_peer_unit(take job: ClockJob) -> u64 waits {
+    let ClockJob(clock, rx) = take job
+    host.sleep_until(clock, 10_000_000)
+    let t = host.mono_ns(clock)
+    result.unwrap(conn.send(rx, t))
+    t
+}
+
+@test
+fn clock_and_skew_control_across_units(tasks: Tasks, c: Clock, n: Net) -> Result[(), ()] waits {
+    result.unwrap(std.sim.world.set_skew(n, std.sim.world.SkewOff))
+    result.unwrap(std.sim.world.set_clock_step(n, 0, 1_000_000, 5_000_000))
+    result.unwrap(std.sim.world.set_clock_drift(n, 0, 500))
+    let (tx, rx): (Client[u64], Inbox[u64]) = result.unwrap(conn.new(2, bytes 0))
+    let child = result.unwrap(task.spawn_unit(
+        tasks,
+        bytes 65536,
+        ClockJob(clock: c, rx: conn.client(tx)),
+        clock_peer_unit,
+    ))
+    let peer_t = result.unwrap(conn.receive(rx))
+    let root_t = host.mono_ns(c)
+    assert(peer_t >= 10_000_000)
+    assert(root_t >= peer_t)
+    let _ = result.unwrap(task.join(take child))
+
+    // Enable bounded skew and verify causal monotonicity still holds across Units.
+    result.unwrap(std.sim.world.set_skew(n, std.sim.world.SkewBounded))
+    let t1 = host.mono_ns(c)
+    let (tx2, rx2): (Client[u64], Inbox[u64]) = result.unwrap(conn.new(2, bytes 0))
+    let child2 = result.unwrap(task.spawn_unit(
+        tasks,
+        bytes 65536,
+        ClockJob(clock: c, rx: conn.client(tx2)),
+        clock_peer_unit,
+    ))
+    let t2 = result.unwrap(conn.receive(rx2))
+    assert(t2 >= t1)
+    let _ = result.unwrap(task.join(take child2))
+    Ok(())
+}
+
+type DriveArg: send {
+    clocks: std.sim.world.Clocks,
+    tasks: Tasks
+}
+
+fn drive_legacy(take d: DriveArg) waits {
+    let DriveArg(clocks: take cs, tasks) = take d
+    std.sim.world.drive(take cs, tasks)
+}
+
+@test
+fn legacy_single_unit_clocks_stay_intact(tasks: Tasks) -> Result[(), ()] waits {
+    let (take made, c0) = std.sim.world.new(7, 100, 0)
+    let mut w = take made
+    let mut cs = std.sim.world.clocks(mut w)
+    let (idx, c1) = std.sim.world.drifting(mut cs, 100, 0, 500000)
+    std.sim.world.step_at(mut cs, idx, 1000, 200)
+    let driver = task.spawn(tasks, bytes 65536, DriveArg(clocks: take cs, tasks), drive_legacy)
+    host.sleep_until(c0, 1100)
+    assert(host.mono_ns(c0) == 1100)
+    assert(host.mono_ns(c1) == 1800)
+    result.unwrap(task.join(take driver))
+    Ok(())
+}
+"#,
+    );
+
+    let (status, stdout, stderr) = driver.run_sim(
+        &law,
+        &[
+            "test",
+            "s5_app",
+            "--set",
+            "tests.root_limit=16777216",
+            "--grant",
+            "Tasks",
+            "--sim",
+            "--seed",
+            "0",
+            "--sim-skew",
+            "off",
+            "--json",
+        ],
+    );
+    assert_eq!(status, Some(0), "{stdout}\n{stderr}");
+    let envelope: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let rows = envelope["result"]["tests"].as_array().unwrap();
+    assert_eq!(rows.len(), 4, "expected all 4 S5 tests to run: {stdout}");
+    for row in rows {
+        assert_eq!(row["passed"], true, "S5 test failed: {row}");
+    }
+}

@@ -532,6 +532,7 @@ static SIM_HOOKS_TABLE: SimHooks = SimHooks {
     net_release: hook_net_release,
     net_detach: hook_net_detach,
     net_attach: hook_net_attach,
+    net_control: hook_net_control,
     udp_create: hook_udp_create,
     udp_local_addr: hook_udp_local_addr,
     udp_send: hook_udp_send,

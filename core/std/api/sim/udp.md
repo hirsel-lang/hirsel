@@ -65,3 +65,7 @@ one-way cut is one call.
 the impairment loss rule, original datagrams queued after a later send,
 and duplicate copies queued at the receiver. Observation consumes no plan
 draws.
+
+When `n` is a world-level simulated `Net` bound by `hirsel test --sim`,
+`link` and `restore` dispatch directly to `WorldSimUdp` (recording each link
+change as a crossing point), and UDP sockets cross Units cleanly.
