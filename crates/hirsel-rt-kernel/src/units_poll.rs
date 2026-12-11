@@ -11,7 +11,10 @@ thread_local! {
 /// Wake a sleeping worker unless the workers already searching cover the
 /// queued units. A handed worker counts as searching before the OS runs it,
 /// so a burst wakes several workers at once instead of one wake at a time.
-pub(super) fn notify_worker(p: &Pool, reserved: usize) {
+/// When `preferred` is parked, route the wake to it first; otherwise prefer
+/// a parked worker with work in its own local queue, then the most recently
+/// parked worker.
+pub(super) fn notify_worker(p: &Pool, reserved: usize, preferred: Option<usize>) {
     let covered = |p: &Pool| {
         let s = p.searching.load(Ordering::SeqCst) + reserved;
         p.work.queued(Ordering::SeqCst) <= s
@@ -25,14 +28,31 @@ pub(super) fn notify_worker(p: &Pool, reserved: usize) {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !covered(p) {
-            hand_search(p, idle);
+            hand_search(p, idle, preferred);
         }
     }
 }
 
-/// Wake the most recently parked worker, if any, with the search role.
-fn hand_search(p: &Pool, mut idle: crate::unit::MutexGuard<'_, Vec<usize>>) -> bool {
-    let Some(w) = idle.pop() else { return false };
+/// Wake a parked worker with the search role: `preferred` first if it is
+/// parked, then the most recently parked worker with work in its own local
+/// queue, otherwise the most recently parked worker.
+fn hand_search(
+    p: &Pool,
+    mut idle: crate::unit::MutexGuard<'_, Vec<usize>>,
+    preferred: Option<usize>,
+) -> bool {
+    let pos = preferred
+        .and_then(|target| idle.iter().position(|&w| w == target))
+        .or_else(|| {
+            idle.iter()
+                .rposition(|&w| p.work.local_queued(w, Ordering::Relaxed) > 0)
+        });
+    let Some(w) = (match pos {
+        Some(at) => Some(idle.remove(at)),
+        None => idle.pop(),
+    }) else {
+        return false;
+    };
     p.nsleep.fetch_sub(1, Ordering::SeqCst);
     // The woken worker searches on this count.
     p.searching.fetch_add(1, Ordering::SeqCst);
@@ -57,6 +77,7 @@ pub fn wake_slot(p: &Pool, ix: usize) {
 struct SlotPoll {
     published: usize,
     events: usize,
+    preferred: Option<usize>,
 }
 
 fn poll_slot(p: &Pool, ix: usize, timeout_ns: Option<u64>) -> SlotPoll {
@@ -80,6 +101,7 @@ fn poll_slot_into(p: &Pool, ix: usize, timeout_ns: Option<u64>, evs: &mut [Event
                 return SlotPoll {
                     published: 0,
                     events: 0,
+                    preferred: None,
                 };
             }
         }
@@ -98,6 +120,7 @@ fn poll_slot_into(p: &Pool, ix: usize, timeout_ns: Option<u64>, evs: &mut [Event
         slot.poller.finish_readiness_turn(evs, n)
     };
     let mut published = 0;
+    let mut preferred = None;
     // A wake carries nothing; epoll's eventfd is edge-triggered and never read.
     for e in evs.iter().take(n).filter(|e| e.token() != WAKE_TAG) {
         bump(S_GPOLL_EVENTS);
@@ -111,6 +134,7 @@ fn poll_slot_into(p: &Pool, ix: usize, timeout_ns: Option<u64>, evs: &mut [Event
                 observe::queued(&u);
                 // Put arrivals on this slot's queue in event order.
                 p.work.push(Some(ix), UnitPointer(&*u));
+                preferred = u.last_worker(p.w);
                 published += 1;
             }
         }
@@ -118,6 +142,7 @@ fn poll_slot_into(p: &Pool, ix: usize, timeout_ns: Option<u64>, evs: &mut [Event
     SlotPoll {
         published,
         events: n,
+        preferred,
     }
 }
 
@@ -164,7 +189,7 @@ pub fn park_slot(p: &Pool, ix: usize) -> bool {
     let handed = p.handed[ix].swap(false, Ordering::AcqRel);
     // This slot can take one arrival. A handed slot already counts as searching.
     if polled.published > 1 {
-        notify_worker(p, usize::from(!handed));
+        notify_worker(p, usize::from(!handed), polled.preferred);
     }
     fire_timers(p, ix);
     handed
@@ -184,8 +209,11 @@ pub fn check_slot(p: &Pool, ix: usize) {
                 && now().saturating_sub(p.slots[ix].last_poll.load(Ordering::Relaxed))
                     > super::POLL_EVERY_NS
     };
-    if due && poll_slot(p, ix, Some(0)).published > 0 {
-        notify_worker(p, 0);
+    if due {
+        let polled = poll_slot(p, ix, Some(0));
+        if polled.published > 0 {
+            notify_worker(p, 0, polled.preferred);
+        }
     }
     fire_timers(p, ix);
 }

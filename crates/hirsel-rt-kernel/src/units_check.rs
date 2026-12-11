@@ -1006,47 +1006,7 @@ pub fn run_one(case: &Case, seed: u64, out: &str, exiting: fn(i32)) -> ! {
         create_unit(id, execution);
     }
     // Names for the trace.
-    fn addr<T>(x: &T) -> usize {
-        x as *const T as usize
-    }
-    let mut n = |addr: usize, s: String| {
-        st.names.insert(addr, s);
-    };
-    n(addr(p.work.checked_count()), "queued".into());
-    n(addr(&p.searching), "searching".into());
-    n(addr(&p.nsleep), "nsleep".into());
-    n(addr(&super::LIVE), "live".into());
-    n(addr(&p.stop), "stop".into());
-    n(addr(p.work.injector()), "injector".into());
-    n(addr(&p.idle), "idle list".into());
-    for ix in 0..w {
-        n(addr(p.work.lifo(ix)), format!("private slot {ix}"));
-        n(addr(p.work.lifo_at(ix)), format!("lifo_at {ix}"));
-        n(addr(p.work.lifo_runs(ix)), format!("lifo_runs {ix}"));
-        n(addr(p.work.local(ix)), format!("local queue {ix}"));
-        n(addr(&p.handed[ix]), format!("handed {ix}"));
-        n(addr(&p.slots[ix].timers), format!("slot {ix} timers"));
-        n(addr(&p.slots[ix].next_timer), format!("slot {ix} timer"));
-        n(addr(&p.slots[ix].last_poll), format!("slot {ix} last_poll"));
-    }
-    for id in 0..case.units {
-        let u = unit_raw(id).unwrap();
-        n(addr(u.state()), format!("unit {id} state"));
-        n(addr(&u.extensions().pending), format!("unit {id} xpending"));
-        n(
-            addr(&u.extensions().arrivals),
-            format!("unit {id} arrivals"),
-        );
-        n(addr(&u.wake().inside), format!("unit {id} inside"));
-    }
-    for (i, f) in FLAG.iter().enumerate() {
-        n(addr(f), format!("flag {i}"));
-    }
-    // Statistics counters and the untied switch are not protocol state.
-    st.quiet
-        .push((addr(&USTATS), addr(&USTATS) + size_of_val(&USTATS)));
-    let mode = crate::unit::mode_address();
-    st.quiet.push((mode, mode + 1));
+    seam::name_pool(&mut st, &p, w, case.units);
     let nthreads = w + case.producers.len();
     for i in 0..nthreads {
         let (name, producer) = if i < w {

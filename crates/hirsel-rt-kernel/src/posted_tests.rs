@@ -408,7 +408,7 @@ unsafe extern "C" fn concurrent_reader_helper(c: *mut Context, out: *mut u8, inp
                 assert!(s.version >= last_ver);
                 hirsel_core_shared_release(c, s.node);
                 hirsel_core_posted_reader_drop(c, extra);
-                crate::units::maybe_yield();
+                crate::tasks::checkpoint();
             }
             if CONCURRENT_DONE.load(Ordering::Acquire) && iter >= 64 {
                 break;
@@ -552,7 +552,7 @@ unsafe extern "C" fn sc_helper(c: *mut Context, _out: *mut u8, input: *mut u8) -
             let next_val = make_shared_u64(c, round + 1);
             SC_HELPER_READY.store(round, Ordering::Release);
             while SC_START_PHASE.load(Ordering::Acquire) < round {
-                crate::units::maybe_yield();
+                crate::tasks::checkpoint();
                 std::hint::spin_loop();
             }
             let ver = hirsel_core_posted_publish(c, sc.pub_r2, next_val);
@@ -609,7 +609,7 @@ fn posted_cross_register_seqcst_never_both_none() {
             for round in 1..=SC_ROUNDS {
                 let next_val = make_shared_u64(c, round + 1);
                 while SC_HELPER_READY.load(Ordering::Acquire) < round {
-                    crate::units::maybe_yield();
+                    crate::tasks::checkpoint();
                     std::thread::yield_now();
                 }
                 SC_START_PHASE.store(round, Ordering::Release);
@@ -623,7 +623,7 @@ fn posted_cross_register_seqcst_never_both_none() {
                 }
 
                 while SC_HELPER_DONE.load(Ordering::Acquire) < round {
-                    crate::units::maybe_yield();
+                    crate::tasks::checkpoint();
                     std::thread::yield_now();
                 }
                 let helper_none = SC_HELPER_NONE.load(Ordering::Relaxed);

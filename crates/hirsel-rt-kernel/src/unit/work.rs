@@ -29,6 +29,9 @@ pub enum Queue {
 
 pub struct WorkQueues<T> {
     locals: Vec<Mutex<VecDeque<UnitPointer<T>>>>,
+    /// Approximate count of units queued on each worker's local queue, used as
+    /// a lock-free hint when selecting which parked worker to wake.
+    local_queued: Vec<AtomicUsize>,
     lifo: Vec<AtomicPtr<T>>,
     /// When the private slot's unit arrived there.
     lifo_at: Vec<AtomicU64>,
@@ -49,6 +52,7 @@ impl<T> WorkQueues<T> {
     pub fn new(workers: usize) -> Self {
         Self {
             locals: (0..workers).map(|_| Mutex::new(VecDeque::new())).collect(),
+            local_queued: (0..workers).map(|_| AtomicUsize::new(0)).collect(),
             lifo: (0..workers)
                 .map(|_| AtomicPtr::new(ptr::null_mut()))
                 .collect(),
@@ -62,18 +66,23 @@ impl<T> WorkQueues<T> {
     pub fn queued(&self, order: Ordering) -> usize {
         self.queued.load(order)
     }
+    pub fn local_queued(&self, ix: usize, order: Ordering) -> usize {
+        self.local_queued[ix].load(order)
+    }
     pub fn private(&self, ix: usize) -> Option<&AtomicPtr<T>> {
         self.lifo.get(ix)
     }
 
     /// Queue `unit` from worker `ix`. A unit sending on its turn (`turn` is
-    /// the time it sends) fills the private slot and wakes no one.
+    /// the time it sends) fills the private slot and wakes no one; a displaced
+    /// or non-turn unit routes to its `target` worker queue when known.
     pub fn enqueue(
         &self,
         ix: usize,
         turn: Option<u64>,
         unit: UnitPointer<T>,
-        notify: impl FnOnce(),
+        target: impl Fn(UnitPointer<T>) -> Option<usize>,
+        notify: impl FnOnce(Option<usize>),
     ) {
         if ix < self.locals.len()
             && let Some(at) = turn
@@ -82,33 +91,54 @@ impl<T> WorkQueues<T> {
             self.lifo[ix].store(unit.0.cast_mut(), Ordering::Relaxed);
             self.lifo_at[ix].store(at, Ordering::Relaxed);
             if !prev.is_null() {
-                self.push(Some(ix), UnitPointer(prev));
-                notify();
+                let displaced = UnitPointer(prev);
+                let preferred = target(displaced);
+                self.push(preferred.or(Some(ix)), displaced);
+                notify(preferred);
             }
             return;
         }
-        self.push((ix < self.locals.len()).then_some(ix), unit);
-        notify();
+        let preferred = target(unit);
+        self.push(
+            preferred.or_else(|| (ix < self.locals.len()).then_some(ix)),
+            unit,
+        );
+        notify(preferred);
     }
     /// The owning worker cannot finish its turn. Let a searcher claim the
-    /// task it would otherwise run from its private slot.
-    pub fn share_private(&self, ix: usize) {
+    /// task it would otherwise run from its private slot, returning the
+    /// shared unit's preferred worker when a unit was shared.
+    pub fn share_private(
+        &self,
+        ix: usize,
+        target: impl FnOnce(UnitPointer<T>) -> Option<usize>,
+    ) -> Option<Option<usize>> {
         let private = self.lifo[ix].swap(ptr::null_mut(), Ordering::Relaxed);
         if !private.is_null() {
-            self.push(Some(ix), UnitPointer(private));
+            let unit = UnitPointer(private);
+            let preferred = target(unit);
+            self.push(preferred.or(Some(ix)), unit);
+            Some(preferred)
+        } else {
+            None
         }
     }
     /// Share the private slot's unit if it arrived at or before `cutoff`, and
-    /// say whether it did. Its sender kept its turn past the slot's grace, so
-    /// a searcher takes the unit rather than wait for the sender's slice.
-    pub fn share_private_from(&self, ix: usize, cutoff: u64) -> bool {
+    /// return its preferred worker if it did. Its sender kept its turn past
+    /// the slot's grace, so a searcher takes the unit rather than wait for
+    /// the sender's slice.
+    pub fn share_private_from(
+        &self,
+        ix: usize,
+        cutoff: u64,
+        target: impl FnOnce(UnitPointer<T>) -> Option<usize>,
+    ) -> Option<Option<usize>> {
         if self.lifo[ix].load(Ordering::Relaxed).is_null()
             || self.lifo_at[ix].load(Ordering::Relaxed) > cutoff
         {
-            return false;
+            return None;
         }
-        self.share_private(ix);
-        true
+        self.share_private(ix, target)
     }
     pub fn push(&self, local: Option<usize>, unit: UnitPointer<T>) {
         let queue = local.map_or(&self.injector, |ix| &self.locals[ix]);
@@ -116,6 +146,9 @@ impl<T> WorkQueues<T> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push_back(unit);
+        if let Some(ix) = local {
+            self.local_queued[ix].fetch_add(1, Ordering::Relaxed);
+        }
         self.queued.fetch_add(1, Ordering::SeqCst);
     }
     #[inline]
@@ -135,12 +168,14 @@ impl<T> WorkQueues<T> {
             if next == ix {
                 next = (next + 1) % workers;
             }
-            let unit = self.locals[next]
+            let stolen_from = next;
+            let unit = self.locals[stolen_from]
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .pop_front();
             next = (next + 1) % workers;
             if unit.is_some() {
+                self.local_queued[stolen_from].fetch_sub(1, Ordering::Relaxed);
                 NEXT_SIBLING.set(next);
                 return unit;
             }
@@ -152,7 +187,8 @@ impl<T> WorkQueues<T> {
         &self,
         ix: usize,
         fire_timers: impl FnOnce(),
-        notify: impl FnOnce(),
+        target: impl Fn(UnitPointer<T>) -> Option<usize>,
+        notify: impl FnOnce(Option<usize>),
         count: impl Fn(Queue),
         #[cfg(feature = "testing")] found: impl Fn(Queue),
     ) -> Option<UnitPointer<T>> {
@@ -176,9 +212,10 @@ impl<T> WorkQueues<T> {
                 self.queued.fetch_sub(1, Ordering::SeqCst);
                 // This unit may itself compute without bound, and no other
                 // worker reaches this worker's private slot.
-                if !self.lifo[ix].load(Ordering::Relaxed).is_null() {
-                    self.share_private(ix);
-                    notify();
+                if !self.lifo[ix].load(Ordering::Relaxed).is_null()
+                    && let Some(preferred) = self.share_private(ix, &target)
+                {
+                    notify(preferred);
                 }
                 if matches!(from, Queue::Stolen) {
                     count(Queue::Stolen);
@@ -211,8 +248,10 @@ impl<T> WorkQueues<T> {
                 found(Queue::Private);
                 return Some(UnitPointer(l));
             }
-            self.push(Some(ix), UnitPointer(l));
-            notify();
+            let unit = UnitPointer(l);
+            let preferred = target(unit);
+            self.push(preferred.or(Some(ix)), unit);
+            notify(preferred);
         }
         self.lifo_runs[ix].store(0, Ordering::Relaxed);
         if self.queued.load(Ordering::SeqCst) == 0 {
@@ -230,6 +269,7 @@ impl<T> WorkQueues<T> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .pop_front()
         {
+            self.local_queued[ix].fetch_sub(1, Ordering::Relaxed);
             #[cfg(feature = "testing")]
             found(Queue::Local);
             return taken(u);
@@ -244,6 +284,7 @@ impl<T> WorkQueues<T> {
             if let Ok(mut q) = self.locals[v].try_lock() {
                 if let Some(u) = q.pop_back() {
                     drop(q);
+                    self.local_queued[v].fetch_sub(1, Ordering::Relaxed);
                     count(Queue::Stolen);
                     #[cfg(feature = "testing")]
                     found(Queue::Stolen);
@@ -259,6 +300,9 @@ impl<T> WorkQueues<T> {
 impl<T> WorkQueues<T> {
     pub fn checked_count(&self) -> &AtomicUsize {
         &self.queued
+    }
+    pub fn checked_local_queued(&self, ix: usize) -> &AtomicUsize {
+        &self.local_queued[ix]
     }
     pub fn local(&self, ix: usize) -> &Mutex<VecDeque<UnitPointer<T>>> {
         &self.locals[ix]
@@ -299,7 +343,8 @@ mod tests {
                     .find(
                         0,
                         || {},
-                        || {},
+                        |_| None,
+                        |_| {},
                         |_| {},
                         #[cfg(feature = "testing")]
                         |_| {},

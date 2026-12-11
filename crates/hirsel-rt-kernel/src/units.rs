@@ -135,9 +135,11 @@ pub(crate) fn spin() -> bool {
 // whole slice while a worker is free (Go steals a running P's runnext only
 // from an idle P). With every worker busy it stays in the slot.
 //
-// Idle workers: a searcher watches the queued count for a few microseconds,
-// then parks on its own handle. A wake hands one parked worker the searching
-// role, so a burst of newly runnable units wakes one worker at a time.
+// Idle workers: at most one idle worker stays in `idle_search` watching the
+// queued count for a few microseconds before parking on its own handle; other
+// idle workers park immediately. A wake routes first to the woken unit's last
+// worker when that worker is parked or searching, otherwise to any idle worker
+// with the searching role.
 use crate::unit::atomics::AtomicPtr;
 use crate::unit::atomics::{AtomicBool, AtomicU32, AtomicUsize};
 use std::cell::UnsafeCell;
@@ -556,6 +558,23 @@ impl Unit {
         // SAFETY: every Unit is the header record of its port allocation.
         unsafe { UnitPin::port_of(self) }.key()
     }
+
+    pub(super) fn last_worker(&self, workers: usize) -> Option<usize> {
+        let ix = self.wake().last_worker.load(Ordering::Relaxed);
+        (ix != NONE && (ix as usize) < workers).then_some(ix as usize)
+    }
+
+    fn record_worker(&self, ix: usize) {
+        let ix = ix as u32;
+        if self.wake().last_worker.load(Ordering::Relaxed) != ix {
+            self.wake().last_worker.store(ix, Ordering::Relaxed);
+        }
+    }
+}
+
+fn preferred_worker(p: &Pool, up: UnitPointer<Unit>) -> Option<usize> {
+    // SAFETY: `up` is a live queued Unit pointer held by the caller before push.
+    unsafe { &*up.0 }.last_worker(p.w)
 }
 
 fn work_waiting(p: &Pool, ix: usize) -> bool {
@@ -614,10 +633,13 @@ fn yield_unit_if_needed() {
     // can take it. With none, it stays first in line for this worker.
     let free = p.nsleep.load(Ordering::SeqCst) + p.searching.load(Ordering::SeqCst) > 0;
     if free
-        && p.work
-            .share_private_from(ix, t.saturating_sub(LIFO_GRACE_NS))
+        && let Some(preferred) =
+            p.work
+                .share_private_from(ix, t.saturating_sub(LIFO_GRACE_NS), |up| {
+                    preferred_worker(&p, up)
+                })
     {
-        notify_worker(&p, 0);
+        notify_worker(&p, 0, preferred);
     }
     // SAFETY: called on the unit's own stack while it runs.
     let u = unsafe { &*cur() };
@@ -635,8 +657,11 @@ fn yield_unit_if_needed() {
         if !p.memory.admit_stackful(false) {
             // This sender cannot leave its stack. A private helper would be
             // inaccessible to another worker until the sender next parks.
-            p.work.share_private(ix);
-            notify_worker(&p, 0);
+            let preferred = p
+                .work
+                .share_private(ix, |up| preferred_worker(&p, up))
+                .flatten();
+            notify_worker(&p, 0, preferred);
             return;
         }
         u.active_turn().stackful.set(true);
@@ -728,11 +753,17 @@ fn enqueue(p: &Pool, u: &Unit) {
             start.set(Some(at));
         }
     }
-    p.work.enqueue(ix, turn, UnitPointer(u), || {
-        if turn.is_none() {
-            notify_worker(p, 0);
-        }
-    });
+    p.work.enqueue(
+        ix,
+        turn,
+        UnitPointer(u),
+        |up| preferred_worker(p, up),
+        |preferred| {
+            if turn.is_none() {
+                notify_worker(p, 0, preferred);
+            }
+        },
+    );
 }
 
 // ================================================================ off slot
@@ -759,7 +790,8 @@ fn find(p: &Pool, ix: usize) -> Option<UnitPointer<Unit>> {
     p.work.find(
         ix,
         || fire_timers(p, ix),
-        || notify_worker(p, 0),
+        |up| preferred_worker(p, up),
+        |preferred| notify_worker(p, 0, preferred),
         |queue| match queue {
             Queue::Private => bump_host(S_LIFO),
             Queue::Stolen => bump_host(S_STEALS),
@@ -783,8 +815,8 @@ unsafe fn run_unit(p: &Pool, ix: usize, up: UnitPointer<Unit>, host: &mut *mut u
         let u = &*up.0;
         // We already claimed our next Unit. Wake a parked searcher for any
         // remaining stealable work before this guest can itself block.
-        if p.work.queued(Ordering::Relaxed) != 0 {
-            notify_worker(p, 0);
+        if p.work.queued(Ordering::SeqCst) != 0 {
+            notify_worker(p, 0, None);
         }
         // A parked Unit can resume on another worker. Bind its stop domain on
         // this host stack for the turn, including any dispatch-time failure.
@@ -801,6 +833,7 @@ unsafe fn run_unit(p: &Pool, ix: usize, up: UnitPointer<Unit>, host: &mut *mut u
             eprintln!("untied: law 1 violated: unit {} entered twice", u.id());
             std::process::abort();
         }
+        u.record_worker(ix);
         let (stack, job, stackful) = match u.take_dispatch() {
             Dispatch::Suspended(stack) => (stack, None, true),
             dispatch => match start_turn(p, ix, u) {
@@ -925,75 +958,6 @@ unsafe fn retire(p: &Pool, up: UnitPointer<Unit>) {
     }
 }
 
-fn pool_done(p: &Pool) -> bool {
-    crate::run_stop::is_ended()
-        || (p.stop.load(Ordering::SeqCst) && p.work.queued(Ordering::SeqCst) == 0)
-}
-
-#[inline(always)]
-fn idle_search(p: &Pool, ix: usize) -> Option<UnitPointer<Unit>> {
-    let t0 = now();
-    let mut i = 0u32;
-    loop {
-        if p.work.queued(Ordering::SeqCst) > 0
-            && let Some(u) = find(p, ix)
-        {
-            return Some(u);
-        }
-        i = i.wrapping_add(1);
-        if i % 64 == 0 {
-            if now() - t0 > p.spin_ns
-                || p.stop.load(Ordering::Relaxed)
-                || crate::run_stop::is_ended()
-            {
-                return None;
-            }
-            check_slot(p, ix);
-        }
-        std::hint::spin_loop();
-    }
-}
-
-/// Run slot `ix` on this thread until the pool stops.
-fn run_slot(p: &Pool, ix: usize) {
-    WORKER_IX.set(ix);
-    let mut host: *mut u8 = std::ptr::null_mut();
-    // A wake handed this worker the search role (already counted).
-    let mut handed = false;
-    loop {
-        if !crate::run_stop::is_ended()
-            && !handed
-            && let Some(u) = find(p, ix)
-        {
-            // SAFETY: a dequeued unit.
-            unsafe { run_unit(p, ix, u, &mut host) };
-            continue;
-        }
-        if pool_done(p) {
-            if handed {
-                p.searching.fetch_sub(1, Ordering::SeqCst);
-            }
-            break;
-        }
-        // Search: at most half the workers at once. A searcher watches the
-        // queued count without taking queue locks, and checks its own slot.
-        let got = if std::mem::take(&mut handed)
-            || 2 * p.searching.fetch_add(1, Ordering::SeqCst) < p.w
-        {
-            idle_search(p, ix)
-        } else {
-            None
-        };
-        p.searching.fetch_sub(1, Ordering::SeqCst);
-        if let Some(u) = got {
-            // SAFETY: a dequeued unit.
-            unsafe { run_unit(p, ix, u, &mut host) };
-            continue;
-        }
-        if pool_done(p) {
-            break;
-        }
-        crate::code::worker_park();
-        handed = park_slot(p, ix);
-    }
-}
+#[cfg(test)]
+#[path = "units_tests.rs"]
+mod tests;

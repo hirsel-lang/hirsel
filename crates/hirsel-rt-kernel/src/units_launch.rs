@@ -427,6 +427,87 @@ pub(super) fn new_pool(
     })
 }
 
+fn pool_done(p: &Pool) -> bool {
+    crate::run_stop::is_ended()
+        || (p.stop.load(Ordering::SeqCst) && p.work.queued(Ordering::SeqCst) == 0)
+}
+
+#[inline(always)]
+fn idle_search(p: &Pool, ix: usize) -> Option<UnitPointer<Unit>> {
+    let t0 = now();
+    let mut i = 0u32;
+    loop {
+        if p.work.queued(Ordering::SeqCst) > 0
+            && let Some(u) = find(p, ix)
+        {
+            return Some(u);
+        }
+        i = i.wrapping_add(1);
+        if i % 64 == 0 {
+            if now() - t0 > p.spin_ns
+                || p.stop.load(Ordering::Relaxed)
+                || crate::run_stop::is_ended()
+            {
+                return None;
+            }
+            check_slot(p, ix);
+        }
+        std::hint::spin_loop();
+    }
+}
+
+/// Run slot `ix` on this thread until the pool stops.
+fn run_slot(p: &Pool, ix: usize) {
+    WORKER_IX.set(ix);
+    let mut host: *mut u8 = std::ptr::null_mut();
+    // A wake handed this worker the search role (already counted).
+    let mut handed = false;
+    loop {
+        if !crate::run_stop::is_ended()
+            && let Some(u) = find(p, ix)
+        {
+            if std::mem::take(&mut handed) {
+                p.searching.fetch_sub(1, Ordering::SeqCst);
+            }
+            // SAFETY: a dequeued unit.
+            unsafe { run_unit(p, ix, u, &mut host) };
+            continue;
+        }
+        if pool_done(p) {
+            if handed {
+                p.searching.fetch_sub(1, Ordering::SeqCst);
+            }
+            break;
+        }
+        // Release any handed search slot once nothing is immediately runnable:
+        // at most one worker stays in `idle_search` while the pool is idle.
+        if std::mem::take(&mut handed) {
+            p.searching.fetch_sub(1, Ordering::SeqCst);
+        }
+        let got = if p.spin_ns > 0
+            && p.searching
+                .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        {
+            let got = idle_search(p, ix);
+            p.searching.fetch_sub(1, Ordering::SeqCst);
+            got
+        } else {
+            None
+        };
+        if let Some(u) = got {
+            // SAFETY: a dequeued unit.
+            unsafe { run_unit(p, ix, u, &mut host) };
+            continue;
+        }
+        if pool_done(p) {
+            break;
+        }
+        crate::code::worker_park();
+        handed = park_slot(p, ix);
+    }
+}
+
 pub(super) fn worker_main(p: &Pool, ix: usize) {
     #[cfg(feature = "prof")]
     let _worker_profile = crate::prof::Worker::enter();

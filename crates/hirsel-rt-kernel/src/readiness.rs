@@ -27,6 +27,8 @@ pub struct SchedulerWake {
     /// The kind of dispatch its Unit's claim owner left (units_directory.rs).
     /// Only that owner reads or writes it, so it is not a checked atomic.
     pub(crate) dispatch: std::sync::atomic::AtomicU8,
+    /// The worker slot that last ran the Unit behind this port, or `NONE`.
+    pub(crate) last_worker: crate::unit::atomics::AtomicU32,
     /// One-based waiter routing slot while registered in `WAITERS`, or 0.
     slot: AtomicU32,
     /// Null until a provider token, an outside job, a thread waiter or its
@@ -37,6 +39,8 @@ pub struct SchedulerWake {
     /// One strong count of a scheduler's run, or null.
     run: std::sync::atomic::AtomicPtr<RunView>,
 }
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<SchedulerWake>() == 40);
 const UNBOUND: u8 = 0;
 const BINDING: u8 = 1;
 const DIRECT: u8 = 2;
@@ -114,6 +118,7 @@ impl SchedulerWake {
             phase: crate::unit::atomics::AtomicU8::new(0),
             inside: crate::unit::atomics::AtomicBool::new(false),
             dispatch: std::sync::atomic::AtomicU8::new(0),
+            last_worker: crate::unit::atomics::AtomicU32::new(crate::unit::NONE),
             slot: AtomicU32::new(0),
             queue: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
             unit: std::sync::atomic::AtomicU64::new(crate::unit::UnitKey::NONE.0),
