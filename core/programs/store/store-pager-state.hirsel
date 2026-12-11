@@ -3,6 +3,7 @@ pub opaque type PagerState {
     pager_writer: Option[PagerPort],
     park_notices: Option[Receiver[()]],
     parked: ParkQueue,
+    stats: ParkStats,
     writer_pin_bytes: u64,
     // §13.4: what each `reader` on this open reserves from the shared side.
     reader_pin_bytes: u64
@@ -14,9 +15,28 @@ pub fn pager_state(writer_pin_bytes: u64, reader_pin_bytes: u64) -> PagerState {
         pager_writer: None,
         park_notices: None,
         parked: empty_park_queue(),
+        stats: empty_park_stats(),
         writer_pin_bytes: writer_pin_bytes,
         reader_pin_bytes: reader_pin_bytes,
     )
+}
+
+pub fn park_stats(state: PagerState) -> ParkStats noalloc {
+    state.stats
+}
+
+pub fn note_park(mut state: PagerState) noalloc {
+    state.stats.parks = int.saturating_add(state.stats.parks, 1)
+}
+
+pub fn note_hold(mut state: PagerState, attempts: bool, crowded: bool, no_room: bool) noalloc {
+    if attempts {
+        state.stats.hold_attempts = int.saturating_add(state.stats.hold_attempts, 1)
+    } else if crowded {
+        state.stats.hold_crowded = int.saturating_add(state.stats.hold_crowded, 1)
+    } else if no_room {
+        state.stats.hold_no_room = int.saturating_add(state.stats.hold_no_room, 1)
+    }
 }
 
 pub fn pager_requests(state: PagerState) -> View[Option[PagerPort]] in state {
@@ -74,9 +94,18 @@ pub fn clear_parked(mut state: PagerState) {
     state.parked = empty_park_queue()
 }
 
-pub fn revoke_parked(mut state: PagerState, root: TieredPinRoot) {
-    for k in 0 .. list.len(state.parked.entries) {
-        revoke_entry(mut state.parked, k, root)
+pub fn revoke_parked(
+    mut state: PagerState,
+    current_root: scoped[view] fn(u32) -> Option[TieredPinRoot],
+) {
+    let n = list.len(state.parked.entries)
+    state.stats.revokes = int.saturating_add(state.stats.revokes, n)
+    for k in 0 .. n {
+        let root = match current_root(state.parked.entries[k].pins.root.branch) {
+            Some(take current) => take current,
+            None => clone(state.parked.entries[k].pins.root),
+        }
+        revoke_entry(mut state.parked, k, take root)
     }
 }
 
@@ -229,7 +258,10 @@ fn install_parked(
     state.parked.entries[k].stamps = take touched
 }
 
-pub fn poll_parked(mut state: PagerState, root: TieredPinRoot) -> Result[List[u64], types.Failure] {
+pub fn poll_parked(
+    mut state: PagerState,
+    current_root: scoped[view] fn(u32) -> Option[TieredPinRoot],
+) -> Result[List[u64], types.Failure] {
     let drained = match state.parked.drain {
         Some(receiver) => match channel.try_receive(receiver) {
             Error(Empty) => false,
@@ -245,9 +277,16 @@ pub fn poll_parked(mut state: PagerState, root: TieredPinRoot) -> Result[List[u6
         if state.parked.entries[k].ready {
             continue
         }
+        let expected = current_root(state.parked.entries[k].pins.root.branch)
+        let Some(take root) = take expected else {
+            // The parked call's branch was deleted; wake it so resume reports Missing("branch").
+            let stale = clone(state.parked.entries[k].pins.root)
+            revoke_entry(mut state.parked, k, take stale)
+            continue
+        }
         // A head move: a delivery at the old root would install nothing.
         if state.parked.entries[k].pins.root != root {
-            revoke_entry(mut state.parked, k, root)
+            revoke_entry(mut state.parked, k, take root)
             continue
         }
         let arrived: Option[
@@ -262,7 +301,7 @@ pub fn poll_parked(mut state: PagerState, root: TieredPinRoot) -> Result[List[u6
         }
         if let Some(take answer) = arrived {
             state.parked.entries[k].answer = None
-            install_parked(mut state, k, root, take answer)
+            install_parked(mut state, k, take root, take answer)
             state.parked.entries[k].ready = true
         }
     }
@@ -275,6 +314,78 @@ pub fn poll_parked(mut state: PagerState, root: TieredPinRoot) -> Result[List[u6
         }
     }
     Ok(take ready)
+}
+
+// Advances the unified park queue by one blocking delivery step when a caller
+// settles an inline `run` synchronously, without requiring `park_notices`.
+pub fn wait_parked_flight(
+    mut state: PagerState,
+    current_root: scoped[view] fn(u32) -> Option[TieredPinRoot],
+) -> Result[(), types.Failure] waits {
+    if let Some(take rx) = replace(mut state.parked.drain, None) {
+        let _ = channel.receive(rx)
+        send_parked_demand(mut state)
+        return Ok(())
+    }
+    let n = list.len(state.parked.entries)
+    for k in 0 .. n {
+        if let Some(take rx) = replace(mut state.parked.entries[k].answer, None) {
+            let arrived: Result[TieredPointDelivery, types.Failure] = match channel.receive(rx) {
+                Ok(take answer) => take answer,
+                Error(_) => Error(Io(Closed)),
+            }
+            match current_root(state.parked.entries[k].pins.root.branch) {
+                Some(take root) => if state.parked.entries[k].pins.root == root {
+                    install_parked(mut state, k, take root, take arrived)
+                    state.parked.entries[k].ready = true
+                } else {
+                    revoke_entry(mut state.parked, k, take root)
+                },
+                None => {
+                    let stale = clone(state.parked.entries[k].pins.root)
+                    revoke_entry(mut state.parked, k, take stale)
+                },
+            }
+            send_parked_demand(mut state)
+            return Ok(())
+        }
+    }
+    if let Some(k) = first_unsent(state.parked) {
+        let demand = option.unwrap(replace(mut state.parked.entries[k].demand, None))
+        let made = manifest.disk_allocation(
+            fn() -> Result[
+                (
+                    Sender[Result[TieredPointDelivery, types.Failure]],
+                    Receiver[Result[TieredPointDelivery, types.Failure]],
+                ),
+                types.Failure,
+            ] {
+                Ok(channel.new(1))
+            },
+        )
+        let (take answer, take delivered) = match take made {
+            Ok(take ends) => take ends,
+            Error(take problem) => {
+                state.parked.entries[k].failed = Some(take problem)
+                state.parked.entries[k].ready = true
+                return Ok(())
+            },
+        }
+        let sent = match state.pager_writer {
+            Some(writer) => send_pager(writer, PagerPoint(take demand, take answer)),
+            None => Error(Closed(PagerPoint(take demand, take answer))),
+        }
+        match take sent {
+            Ok(()) => {
+                state.parked.entries[k].answer = Some(take delivered)
+            },
+            Error(_) => {
+                state.parked.entries[k].failed = Some(Io(Closed))
+                state.parked.entries[k].ready = true
+            },
+        }
+    }
+    Ok(())
 }
 
 pub opaque type DiskPagerState {

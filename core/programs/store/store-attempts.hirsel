@@ -4,25 +4,41 @@
 // Abort and rerun (§13.3): each attempt runs the body at the head with a
 // fresh attempt record over the call's pin map. A latched miss is delivered
 // into the map and the body reruns; any other latch decides the call.
-fn staged_until_decided[R, A](
+type InlineStage[R, A] = InlineDecided(Stage[R, A]) | InlineParked(ParkedRun)
+
+// Unified abort-and-rerun driver for inline writes (§13.3, §13.3a, Summit-H1):
+// attempts 1 and 2 park in `Db.parked` via `handle_call_miss` just like `serve`;
+// attempt 3+, crowding, or lack of park room enter held mode as the progress
+// backstop, preserving cumulative `steps` accounting across retries and parking.
+fn drive_inline[R, A](
     mut db: Db,
+    b: Branch,
     i: u64,
-    wall: u64,
+    at: u64,
     steps: Option[u64],
+    remaining_steps: Option[u64],
     keep_reply: Option[fn(A) -> bool],
     force_frame: bool,
+    take carry: txn.CallRun,
     body: scoped[view] fn(mut BodyDraft, WriteIndexes) -> Result[R, A],
-) -> Result[Stage[R, A], Error] waits {
-    let mut remaining = steps
-    let mut pins = pager.empty_tiered_pins(call_pin_root(db, i), pager.pin_partition(db.pager))
-    let mut pending: Option[(format.TieredTarget, types.Failure)] = None
-    // Unbounded: reruns the attempt after pinning each missed page.
+) -> Result[InlineStage[R, A], Error] waits {
+    let mut call = take carry
+    let mut remaining = remaining_steps
+    let mut revoked = false
+    // Unbounded: reruns the attempt after pinning each missed page or fold.
     loop forever {
-        txn.refresh_call_pins(mut pins, mut pending, call_pin_root(db, i))
+        let head_at = pages.holder_heads(db.holders)[i].at
+        let call_at = if at < head_at {
+            head_at
+        } else {
+            at
+        }
+        txn.refresh_call_pins(mut call.pins, mut call.pending, call_pin_root(db, i))
+        call.attempts += 1
         let attempt = pager.call_attempt(
             call_captures_tiered(db, i),
             pager.pin_partition(db.pager),
-            pager.tiered_window(pins),
+            pager.tiered_window(call.pins),
         )
         let (
             take staged,
@@ -30,29 +46,33 @@ fn staged_until_decided[R, A](
         ) = stage_with(
             mut db,
             i,
-            wall,
+            call_at,
             remaining,
             keep_reply,
             force_frame,
             attempt,
-            pins.frames,
+            call.pins.frames,
             body,
         )
         let Some(state) = pager.call_attempt_finish(take attempt) else {
-            return Ok(take staged)
+            return Ok(InlineDecided(take staged))
         }
         match state.stopped {
             None => {
                 if let Over(Stopped(limit)) = staged {
-                    return Ok(Over(Stopped(OutOfTime(
+                    return Ok(InlineDecided(Over(Stopped(OutOfTime(
                         steps: option.unwrap(steps),
                         site: limit.site,
-                    ))))
+                    )))))
                 }
-                return Ok(take staged)
+                return Ok(InlineDecided(take staged))
             },
-            Some(AttemptPinLimit(problem)) => return Ok(Over(Refused(Cache(problem)))),
-            Some(AttemptAllocation(problem)) => return Ok(Over(Refused(Allocation(problem)))),
+            Some(
+                AttemptPinLimit(problem),
+            ) => return Ok(InlineDecided(Over(Refused(Cache(problem))))),
+            Some(
+                AttemptAllocation(problem),
+            ) => return Ok(InlineDecided(Over(Refused(Allocation(problem))))),
             _ => (),
         }
         let offered = option.unwrap(remaining)
@@ -63,30 +83,202 @@ fn staged_until_decided[R, A](
                 Over(Stopped(limit)) => limit.site,
                 _ => core.unknown_site(),
             }
-            return Ok(Over(Stopped(OutOfTime(steps: option.unwrap(steps), site: site))))
+            return Ok(InlineDecided(Over(Stopped(OutOfTime(
+                steps: option.unwrap(steps),
+                site: site,
+            )))))
         }
         match state.stopped {
             // A write into a replay overlay waits for the fold cut, then reruns
-            // at the head it publishes (§13.3). A corrupt fold is the store
-            // error path; a refused one refuses the call with its cause.
+            // at the head it publishes (§13.3); fold does not count as an attempt.
             Some(AttemptFold(_)) => match cut_install(mut db, NoHolderChange) {
-                Ok(_) => (),
-                Error(Full(problem)) => return Ok(Over(Refused(problem))),
+                Ok(_) => {
+                    call.attempts -= 1
+                },
+                Error(Full(problem)) => return Ok(InlineDecided(Over(Refused(problem)))),
                 Error(take problem) => return Error(take problem),
             },
-            Some(AttemptMiss(_)) => {
-                // An inline call is held from its first miss (§13.3a "Inline calls").
-                revoke_parked(mut db)
-                deliver_call_miss(
-                    db,
-                    pages.holder_heads(db.holders)[i].roots.collections,
-                    pages.holder_bases(db.holders),
-                    state,
-                    mut pins,
-                    mut pending,
-                )?
+            Some(
+                AttemptMiss(_),
+            ) => match handle_call_miss(mut db, i, take state, take call, mut revoked)? {
+                MissRetried(take retry) => {
+                    call = take retry
+                },
+                MissParked(
+                    id,
+                ) => return Ok(InlineParked(ParkedRun(
+                    id: id,
+                    branch: b,
+                    steps: steps,
+                    remaining: remaining,
+                    at: call_at,
+                    force_frame: force_frame,
+                ))),
             },
             _ => fail("store: expected a retryable attempt"),
+        }
+    }
+}
+
+fn resume_inline_stage[R, A](
+    mut db: Db,
+    take p: ParkedRun,
+    keep_reply: Option[fn(A) -> bool],
+    body: scoped[view] fn(mut BodyDraft, WriteIndexes) -> Result[R, A],
+) -> Result[InlineStage[R, A], Error] waits {
+    let Some(k) = pager.park_slot(pager.park_queue(db.pager), p.id) else {
+        return Error(Missing("parked"))
+    }
+    if let Error(take problem) = journal_poll(mut db) {
+        let _ = pager.remove_parked(mut db.pager, k)
+        return Error(take problem)
+    }
+    if let Error(take problem) = healthy(db) {
+        let _ = pager.remove_parked(mut db.pager, k)
+        return Error(take problem)
+    }
+    if !pager.park_queue(db.pager).entries[k].ready {
+        return Ok(InlineParked(take p))
+    }
+    let pager.ParkEntry(
+        attempts: attempts,
+        pins: take pins,
+        pending: take pending,
+        failed: take failed,
+        crowded: crowded,
+        ..,
+    ) = pager.remove_parked(mut db.pager, k)
+    if let Some(take problem) = take failed {
+        return Error(failure_from_rep(take problem))
+    }
+    let ParkedRun(
+        id: id,
+        branch: b,
+        steps: steps,
+        remaining: remaining,
+        at: at,
+        force_frame: force_frame,
+    ) = take p
+    let i = branch_index(db, b)?
+    let carry = txn.CallRun(
+        id: Some(id),
+        attempts: attempts,
+        pins: take pins,
+        pending: take pending,
+        crowded: crowded,
+    )
+    drive_inline(mut db, b, i, at, steps, remaining, keep_reply, force_frame, take carry, body)
+}
+
+fn start_run_draft_on[R, A](
+    mut db: Db,
+    b: Branch,
+    steps: Option[u64],
+    keep_reply: Option[fn(A) -> bool],
+    body: scoped[view] fn(mut BodyDraft, WriteIndexes) -> Result[R, A],
+) -> Result[RunStep[R, A], Error] waits {
+    journal_poll(mut db)?
+    healthy(db)?
+    let i = branch_index(db, b)?
+    if let None = steps {
+        if call_captures_tiered(db, i) {
+            return Error(Missing("steps"))
+        }
+    }
+    let wall = host.wall_ms(db.clock)
+    let first = txn.CallRun(
+        id: None,
+        attempts: 0,
+        pins: pager.empty_tiered_pins(call_pin_root(db, i), pager.pin_partition(db.pager)),
+        pending: None,
+        crowded: false,
+    )
+    let stage = drive_inline(mut db, b, i, wall, steps, steps, keep_reply, false, take first, body)?
+    settle_inline_stage(mut db, i, take stage)
+}
+
+fn resume_inline_draft[R, A](
+    mut db: Db,
+    take p: ParkedRun,
+    keep_reply: Option[fn(A) -> bool],
+    body: scoped[view] fn(mut BodyDraft, WriteIndexes) -> Result[R, A],
+) -> Result[RunStep[R, A], Error] waits {
+    let b = p.branch
+    let stage = resume_inline_stage(mut db, take p, keep_reply, body)?
+    match take stage {
+        InlineParked(take parked) => Ok(RunParked(take parked)),
+        InlineDecided(take decided) => {
+            let i = branch_index(db, b)?
+            settle_inline_stage(mut db, i, InlineDecided(take decided))
+        },
+    }
+}
+
+fn settle_inline_stage[R, A](
+    mut db: Db,
+    i: u64,
+    take stage: InlineStage[R, A],
+) -> Result[RunStep[R, A], Error] waits {
+    let staged = match take stage {
+        InlineParked(take parked) => return Ok(RunParked(take parked)),
+        InlineDecided(take decided) => take decided,
+    }
+    let outcome: Outcome[R, A] = match take staged {
+        Over(take o) => take o,
+        Ran(take ran) => settle_admit(mut db, i, take ran)?,
+        DraftError(take problem) => return Error(take problem),
+        Latched => fail("store: a decided stage is latched"),
+        DriftStop(take name, take seen) => {
+            trip_drift(mut db, i, take seen)?
+            Failed(Drift(take name))
+        },
+    }
+    if let Committed(Done(info: Some(_), ..)) = outcome {
+        relieve_journal(mut db)?
+    }
+    Ok(Decided(take outcome))
+}
+
+// Synchronous convenience driver used by `run` / `run_on` / `run_with_reply` /
+// `run_draft*`: drives the exact same `drive_inline` + `Db.parked` path and
+// waits for its own parked id until decided.
+fn staged_until_decided[R, A](
+    mut db: Db,
+    i: u64,
+    wall: u64,
+    steps: Option[u64],
+    keep_reply: Option[fn(A) -> bool],
+    force_frame: bool,
+    body: scoped[view] fn(mut BodyDraft, WriteIndexes) -> Result[R, A],
+) -> Result[Stage[R, A], Error] waits {
+    let b = Branch(store: db.store, id: pages.holder_heads(db.holders)[i].id)
+    let first = txn.CallRun(
+        id: None,
+        attempts: 0,
+        pins: pager.empty_tiered_pins(call_pin_root(db, i), pager.pin_partition(db.pager)),
+        pending: None,
+        crowded: false,
+    )
+    let mut step = drive_inline(
+        mut db,
+        b,
+        i,
+        wall,
+        steps,
+        steps,
+        keep_reply,
+        force_frame,
+        take first,
+        body,
+    )?
+    // Unbounded: settles each parked round through `Db.parked` until decided.
+    loop forever {
+        match take step {
+            InlineDecided(take decided) => return Ok(take decided),
+            InlineParked(take parked) => {
+                wait_for_parked_id(mut db, parked.id)?
+                step = resume_inline_stage(mut db, take parked, keep_reply, body)?
+            },
         }
     }
 }

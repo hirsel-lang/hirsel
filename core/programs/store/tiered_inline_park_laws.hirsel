@@ -1,0 +1,1152 @@
+// Summit-H1 and Probe P1 laws:
+// 1. Inline writes (`run`, `run_on`, `run_with_reply`, `run_draft`, `run_draft_scoped`
+//    and their `*_parkable` / `resume_run*` entry points) take the exact same §13.3a
+//    park/resume path as `serve`, preserving cumulative `steps` accounting (`e649f880`),
+//    branch isolation, and zero head-of-line blocking of unrelated hot writes while a
+//    cold inline write is parked.
+// 2. Probe P1 measures miss rounds per cold write and hold-mode triggers (`attempts`,
+//    `crowded`, `no_room`) on the unified park path post-`5f5909d4` (doorbell pager).
+
+fn h1_settle_run[E: inert, R, A](
+    mut db: Db,
+    take first: RunStep[R, A],
+    env: E,
+    body: fn(mut Tx, E) -> Result[R, A],
+) -> Result[Outcome[R, A], Error] waits {
+    let mut step = take first
+    for _ in 0u64 .. 32 {
+        let p = match take step {
+            Decided(take outcome) => return Ok(take outcome),
+            RunParked(take p) => take p,
+        }
+        let ready = poll_parked(mut db)?
+        if list.contains(ready, parked_run_id(p)) {
+            step = resume_run(mut db, take p, copy_env(env), body)?
+        } else {
+            let woke = match pager.park_notices(db.pager) {
+                Some(notices) => channel.receive(notices),
+                None => fail("H1: fixture keeps park notices"),
+            }
+            if let Error(_) = woke {
+                fail("H1: pager posts a notice after each writer answer")
+            }
+            step = RunParked(take p)
+        }
+    }
+    fail("H1: parked inline run did not settle within its resumes")
+}
+
+/// bug: an inline `run` enters held mode on its first Cold miss and revokes every
+/// already-parked call, discarding arrived deliveries instead of sharing the park path.
+/// oracle: `P`'s delivery arrived before the read-only inline `run`; under Summit-H1,
+/// `run` parks on miss 1 without revoking `P`, so `P` resumes and commits immediately
+/// using its delivered pins.
+fn h1_inline_run_preserves_parked_call(
+    mut db: Db,
+    handles: (Table[u64, u32], Table[u64, u32]),
+) -> Result[(), Error] waits {
+    let plan = Plan(n_e: 1048576, s_e: 1048576, reply_max: 16, trace: None)
+    let p_stream = law_stream_bytes(types.key_word(501), keyed_time(db))
+    let Admitted(
+        take p_first,
+    ) = admit_law_stream(mut db, p_stream, 0, request_digest(p_stream, p_stream))? else {
+        fail("H1: P is admitted")
+    }
+    let Ok(
+        Parked(take p),
+    ) = serve(mut db, take p_first, plan, copy_env(handles), l63_parking_body) else {
+        fail("H1: P's first miss parks it")
+    }
+    let woke = match pager.park_notices(db.pager) {
+        Some(notices) => channel.receive(notices),
+        None => fail("H1: fixture keeps park notices"),
+    }
+    if let Error(_) = woke {
+        fail("H1: pager answers P's demand")
+    }
+    let before = version(snapshot(db))
+    let stats_before = park_probe_stats(db)
+    let Committed(
+        read,
+    ) = run(
+        mut db,
+        Some(100000),
+        copy_env(handles.0),
+        fn(mut tx: Tx, rows: Table[u64, u32]) -> Result[Option[u32], Error] {
+            fetch(tx, rows, 5u64)
+        },
+    )? else {
+        fail("H1: inline read commits via unified park path")
+    }
+    let stats_after = park_probe_stats(db)
+    if stats_after.parks <= stats_before.parks
+        || stats_after.hold_attempts != stats_before.hold_attempts
+        || stats_after.revokes != stats_before.revokes {
+        fail("H1: inline run must park on miss 1 with zero hold/revoke triggers")
+    }
+    if read.value != Some(50) || version(snapshot(db)) != before {
+        fail("H1: inline read returns row 5 without moving the head")
+    }
+    let ready = poll_parked(mut db)?
+    if !list.contains(ready, park_id(p)) {
+        fail("H1: P's delivery must remain ready after inline run")
+    }
+    let Ok(
+        Committed(receipt),
+    ) = resume_parked(mut db, take p, copy_env(handles), l63_parking_body) else {
+        fail("H1: inline run revoked P instead of taking the park path")
+    }
+    if receipt.reply != types.key_word((before + 1) * 1000) {
+        fail("H1: P commits once at the current head")
+    }
+    Ok(())
+}
+
+@test
+fn test_h1_inline_run_does_not_revoke_parked_served_call(
+    d: Dir,
+    c: Clock,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    l63_call_fixture(d, c, tasks, h1_inline_run_preserves_parked_call)
+}
+
+// Prepares a single-leaf Cold `rows` pack on an in-memory `Db` and returns the
+// encoded pack bytes, inventory, and installed Cold pack ref so the caller can
+// attach a simulated Bucket doorbell pager with deterministic S3 Hold gates.
+fn h1_prepare_bucket_cold_pack(
+    mut db: Db,
+    collection: u32,
+    pack_seq: u64,
+) -> Result[(Bytes, pages.HistoryRef, pages.PagePack), Error] {
+    let id = failure_result_from_rep(catalog.prefix(collection))?
+    let mut tree = pages.share_page_tree(pages.holder_heads(db.holders)[0u64].roots.collections)
+    let (take raw, inventory, place, take leaf, take descriptor) = {
+        let Some((here, before)) = page_layout.collection_entry(tree.root, id) else {
+            fail("H1 bucket: fixture has no collection")
+        }
+        let image = page_layout.image_of(here)
+        let mut draft = failure_result_from_rep(pager.begin_tiered_pack(
+            store_key_to_rep(db.store),
+            pack_seq,
+            3,
+            4096,
+        ))?
+        let frame = manifest.PackFrame(
+            stamp: page_layout.stamp(image),
+            size: page_layout.sealed_size(image),
+            body: PageBody(arc.share(here)),
+        )
+        let mut suffix: Bytes = list.new()
+        assert(page_layout.key_at(mut suffix, image, 0))
+        let first_key = failure_result_from_rep(catalog.logical_key(collection, suffix))?
+        let Some(
+            place,
+        ) = failure_result_from_rep(pager.add_tiered_pack_frame(
+            mut draft,
+            frame,
+            collection,
+            first_key,
+            scoped fn(stamp: u64) -> page_layout.LocatedFrame {
+                fail("H1 bucket: fixture leaf has no owning edge")
+            },
+        ))? else {
+            fail("H1 bucket: fixture PAGE did not fit")
+        }
+        let (take raw, inventory) = failure_result_from_rep(pager.finish_tiered_pack(take draft))?
+        let kind = before[52u64]
+        let descriptor = failure_result_from_rep(pages.rooted_collection_record(
+            here,
+            kind,
+            ResidentTiered,
+            true,
+        ))?
+        (take raw, inventory, place, arc.share(here), take descriptor)
+    }
+    let object_ref = history.history_new_ref(pack_seq, 1, raw)
+    let mut draw = failure_result_from_rep(catalog.stamp_after(pages.holder_next_node(db.holders)))?
+    let first = draw
+    failure_result_from_rep(pages
+        .page_result(page_layout.insert(
+        mut tree.root,
+        id,
+        descriptor,
+        Some(take leaf),
+        tree.inline,
+        first,
+        mut draw,
+    )))?
+    failure_result_from_rep(pages
+        .page_result(page_layout.install_tiered_root(
+        mut tree.root,
+        id,
+        ColdPage(page_layout.page_place(place)),
+        mut draw,
+    )))?
+    let mut ids = pack_seq * 8
+    let blank: std.omap.OMap[u64, pages.TieredPagerPack] = std.omap.new()
+    let (
+        take packs,
+        _,
+    ) = std.omap.insert(
+        mut ids,
+        blank,
+        pack_seq,
+        pages.TieredPagerPack(
+            inventory: inventory,
+            object: Some(pages.own_pack_ref(store_key_to_rep(db.store), object_ref)),
+        ),
+    )
+    tree
+        .paging = Some(arc
+        .new(pages.TieredReadInventory(
+        checkpoint: None,
+        directory: None,
+        packs: take packs,
+        generation: 1,
+        next_stamp: draw,
+    )))
+    pages.set_head_collection(mut db.holders, 0u64, take tree)
+    pages.set_next_node(mut db.holders, draw - 1)
+    Ok((take raw, object_ref, inventory))
+}
+
+fn h1_inline_cold_write_body(
+    mut tx: Tx,
+    env: (Table[u64, u32], Table[u64, u32]),
+) -> Result[u64, Error] {
+    let Some(row) = fetch(tx, env.0, 3u64)? else {
+        fail("H1: Cold row 3 must exist")
+    }
+    let mark = match fetch(tx, env.1, 7u64)? {
+        Some(m) => m,
+        None => 0u32,
+    }
+    put(mut tx, env.1, 8u64, row + mark)?
+    Ok(info(mut tx).id.version * 1000 + int.widen(mark))
+}
+
+fn h1_spend_before_cold_fetch(
+    mut tx: Tx,
+    env: (Table[u64, u32], Table[u64, u32]),
+) -> Result[u64, Error] {
+    for _ in 0u64 .. 30000 {}
+    h1_inline_cold_write_body(mut tx, env)
+}
+
+/// bug: a Cold inline `run` stalls the Head while its S3 pack GET is in flight, blocking
+/// unrelated Hot writes (`run`, `run_on`, `run_with_reply`, `serve`), or loses cumulative
+/// `steps` grant accounting across parking and head moves.
+/// oracle: a deterministic `s3.sim.Hold` blocks the Cold pack GET until a `"release"` PUT;
+/// all Hot writes commit while the Hold is still active, then releasing it lets the parked
+/// inline write resume at the moved head with exact residual steps and commit once.
+@test
+fn test_h1_inline_park_zero_hol_and_cumulative_steps(
+    c: Clock,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let mut db = test_db(c, 2147483648)
+    let (
+        rows,
+        marks,
+    ) = law_pair(
+        mut db,
+        "rows",
+        std.codec.key_u64(),
+        std.codec.of_u32(),
+        "marks",
+        std.codec.key_u64(),
+        std.codec.of_u32(),
+    )?
+    let Committed(
+        _,
+    ) = run(
+        mut db,
+        None,
+        copy_env(rows),
+        fn(mut tx: Tx, handle: Table[u64, u32]) -> Result[(), Error] {
+            put(mut tx, handle, 1u64, 10u32)?
+            put(mut tx, handle, 3u64, 30u32)?
+            put(mut tx, handle, 5u64, 50u32)
+        },
+    )? else {
+        fail("H1 HOL: fixture rows commit")
+    }
+    let (take pack_raw, object_ref, _) = h1_prepare_bucket_cold_pack(mut db, rows.id, 8)?
+    let cold_key = history.history_key("p-", object_ref)
+    let mut spec = s3.bucket.spec(30641)
+    list.push(
+        mut spec.holds,
+        s3.sim.Hold(
+            method: "GET",
+            key: clone(cold_key),
+            from: 1,
+            count: 1,
+            until: Requested("PUT", "release", 1),
+            then: Apply,
+        ),
+    )
+    let model = s3.bucket.start(tasks, c, take spec)
+    let mut client = bucket_law_client_lanes(model, tasks, "s3.test", 802, true, 4)?
+    let (
+        take stored,
+        _,
+    ) = s3.store(
+        mut client,
+        clone(cold_key),
+        take pack_raw,
+        s3.deadline_after_ms(client, BUCKET_LAW_OP_MS),
+    )
+    let _ = stored ?=> |problem| Remote(problem)
+    let _ = pager.replace_writer_pin_bytes(mut db.pager, 1048576)
+    let funding = pager.TieredPagerFunding(
+        queue_slots: DEFAULT_PAGER_QUEUE,
+        cache_bytes: 32 * 1048576,
+        writer_pin_bytes: pager.pin_partition(db.pager),
+        pager_task_bytes: 8388608,
+        cut_pins: false,
+    )
+    let link = failure_result_from_rep(object_writer.start_tiered_pager_link(
+        tasks,
+        store_key_to_rep(db.store),
+        open_number(db),
+        PagerBucket(s3.opener(client), s3.opener(client), model.time, BUCKET_LAW_OP_MS, None),
+        Own,
+        None,
+        funding,
+    ))?
+    let worker = attach_tiered_pager(mut db, take link)
+    let handles = (copy_env(rows), copy_env(marks))
+
+    // 1. Start a Cold inline write while S3 GET is HELD: it must park immediately.
+    let total_steps = 1048576u64
+    let discarded_before = accounts(db).rerun_steps
+    let RunParked(
+        take parked_cold,
+    ) = run_parkable(
+        mut db,
+        Some(total_steps),
+        copy_env(handles),
+        h1_inline_cold_write_body,
+    )? else {
+        fail("H1 HOL: Cold inline run must park on first miss")
+    }
+    let spent_first = accounts(db).rerun_steps - discarded_before
+    if spent_first == 0
+        || spent_first >= total_steps
+        || parked_cold.remaining != Some(total_steps - spent_first) {
+        fail("H1 HOL: parked inline run must preserve exact residual steps")
+    }
+    // Resuming before the S3 Hold releases returns RunParked unchanged.
+    let RunParked(
+        take still_parked,
+    ) = resume_run(mut db, take parked_cold, copy_env(handles), h1_inline_cold_write_body)? else {
+        fail("H1 HOL: unready parked inline run must stay parked")
+    }
+    // 2. While the Cold S3 GET is STILL HELD, unrelated Hot writes commit with zero HOL!
+    let Committed(
+        _,
+    ) = run(
+        mut db,
+        Some(100000),
+        copy_env(marks),
+        fn(mut tx: Tx, m: Table[u64, u32]) -> Result[(), Error] {
+            put(mut tx, m, 7u64, 70u32)
+        },
+    )? else {
+        fail("H1 HOL: Hot run must commit while Cold inline write is parked")
+    }
+    let Committed(_) = run_with_reply(
+        mut db,
+        Some(100000),
+        fn(_: u32) -> bool {
+            true
+        },
+        copy_env(marks),
+        fn(mut tx: Tx, m: Table[u64, u32]) -> Result[(), u32] {
+            result.unwrap(put(mut tx, m, 9u64, 90u32))
+            Ok(())
+        },
+    )? else {
+        fail("H1 HOL: Hot run_with_reply must commit while Cold inline write is parked")
+    }
+    let moved = version(snapshot(db))
+    // 3. Release the S3 Hold so the parked inline write can finish at the moved head.
+    let (
+        take released,
+        _,
+    ) = s3.store(mut client, "release", list.new(), s3.deadline_after_ms(client, BUCKET_LAW_OP_MS))
+    let _ = released ?=> |problem| Remote(problem)
+    let Committed(
+        done,
+    ) = h1_settle_run(
+        mut db,
+        RunParked(take still_parked),
+        copy_env(handles),
+        h1_inline_cold_write_body,
+    )? else {
+        fail("H1 HOL: parked inline write must commit after release")
+    }
+    if done.value != (moved + 1) * 1000 + 70 || version(snapshot(db)) != moved + 1 {
+        fail("H1 HOL: resumed inline write must decide at the moved head and commit once")
+    }
+    if l63_mark(mut db, marks, 8)? != Some(100) || l63_mark(mut db, marks, 9)? != Some(90) {
+        fail("H1 HOL: both Hot writes and resumed Cold write must be visible")
+    }
+
+    // 4. Cumulative step grant across parking and a concurrent writer (matches e649f880).
+    let tight = 55000u64
+    let RunParked(
+        take tight_parked,
+    ) = run_parkable(mut db, Some(tight), copy_env(handles), h1_spend_before_cold_fetch)? else {
+        fail("H1 steps: first attempt fits and must park on Cold fetch")
+    }
+    let Committed(
+        _,
+    ) = run(
+        mut db,
+        Some(100000),
+        copy_env(marks),
+        fn(mut tx: Tx, m: Table[u64, u32]) -> Result[(), Error] {
+            put(mut tx, m, 7u64, 71u32)
+        },
+    )? else {
+        fail("H1 steps: concurrent Hot write commits")
+    }
+    let before_tight = version(snapshot(db))
+    let Stopped(
+        OutOfTime(steps: reported, ..),
+    ) = h1_settle_run(
+        mut db,
+        RunParked(take tight_parked),
+        copy_env(handles),
+        h1_spend_before_cold_fetch,
+    )? else {
+        fail("H1 steps: resuming with a fresh step allowance would commit this call")
+    }
+    if reported != tight || version(snapshot(db)) != before_tight {
+        fail("H1 steps: parked inline run must report its original grant and publish nothing")
+    }
+
+    clear_parked(mut db)
+    pager.close_requests(mut db.pager)
+    let _ = result.unwrap(task.join(take worker))
+    drop(take client)
+    let _ = s3.bucket.finish(take model)
+    Ok(())
+}
+
+/// bug: `run_on` on a non-main branch is spuriously revoked by main commits or fails on
+/// branch delete; `run_with_reply` / `run_draft` / `run_draft_scoped` / `cancel_parked_run`
+/// diverge from served park semantics.
+/// oracle: literal expected values per branch, abort reply keeping vs rollback, and empty
+/// `Db.parked` after cancel or branch deletion.
+fn h1_variants_parity(
+    mut db: Db,
+    handles: (Table[u64, u32], Table[u64, u32]),
+) -> Result[(), Error] waits {
+    let rows = copy_env(handles.0)
+    let marks = copy_env(handles.1)
+    // 1. `run_on_parkable` on a forked branch `b` stays insulated from Hot commits on main.
+    let base_snap = snapshot(db)
+    let (branch_b, _) = fork(mut db, "feature", base_snap)?
+    let RunParked(
+        take parked_b,
+    ) = run_on_parkable(
+        mut db,
+        branch_b,
+        Some(1048576),
+        (copy_env(rows), copy_env(marks)),
+        fn(mut tx: Tx, env: (Table[u64, u32], Table[u64, u32])) -> Result[u32, Error] {
+            let Some(v) = fetch(tx, env.0, 3u64)? else {
+                fail("H1 branch: row 3 exists")
+            }
+            put(mut tx, env.1, 20u64, v + 5)?
+            Ok(v + 5)
+        },
+    )? else {
+        fail("H1 branch: Cold run_on must park")
+    }
+    // Wait until branch_b's delivery arrives, then commit a Hot write on main before polling!
+    let woke = match pager.park_notices(db.pager) {
+        Some(notices) => channel.receive(notices),
+        None => fail("H1 branch: fixture keeps park notices"),
+    }
+    if let Error(_) = woke {
+        fail("H1 branch: pager answered branch_b demand")
+    }
+    let Committed(
+        _,
+    ) = run(
+        mut db,
+        Some(100000),
+        copy_env(marks),
+        fn(mut tx: Tx, m: Table[u64, u32]) -> Result[(), Error] {
+            put(mut tx, m, 21u64, 210u32)
+        },
+    )? else {
+        fail("H1 branch: Hot write on main commits while branch_b call is parked")
+    }
+    let ready = poll_parked(mut db)?
+    if !list.contains(ready, parked_run_id(parked_b)) {
+        fail("H1 branch: branch_b delivery must become ready")
+    }
+    // Because main's commit did not change branch_b's pin root, branch_b's delivered pins
+    // were installed (not revoked!) and resume commits immediately without re-parking!
+    let Decided(
+        Committed(branch_done),
+    ) = resume_run(
+        mut db,
+        take parked_b,
+        (copy_env(rows), copy_env(marks)),
+        fn(mut tx: Tx, env: (Table[u64, u32], Table[u64, u32])) -> Result[u32, Error] {
+            let Some(v) = fetch(tx, env.0, 3u64)? else {
+                fail("H1 branch: row 3 exists on resume")
+            }
+            put(mut tx, env.1, 20u64, v + 5)?
+            Ok(v + 5)
+        },
+    )? else {
+        fail("H1 branch: main commit must not revoke parked run_on on another branch")
+    }
+    if branch_done.value != 35u32 || l63_mark(mut db, marks, 20)? != None {
+        fail("H1 branch: branch_b commit stays isolated from main")
+    }
+    let branch_reader = reader(db)?
+    if get(branch_reader, snapshot_of(db, branch_b)?, marks, 20u64)? != Some(35u32) {
+        fail("H1 branch: branch_b holds its committed write")
+    }
+    drop(take branch_reader)
+
+    // 2. Deleting a branch while a `run_on` is parked on it fails cleanly with Missing("branch").
+    let gone_snap = snapshot(db)
+    let (branch_gone, _) = fork(mut db, "ephemeral", gone_snap)?
+    let RunParked(
+        take parked_gone,
+    ) = run_on_parkable(
+        mut db,
+        branch_gone,
+        Some(1048576),
+        copy_env(rows),
+        fn(mut tx: Tx, r: Table[u64, u32]) -> Result[Option[u32], Error] {
+            fetch(tx, r, 3u64)
+        },
+    )? else {
+        fail("H1 deleted branch: Cold run_on parks")
+    }
+    let _ = delete_branch(mut db, branch_gone)?
+    let ready_gone = poll_parked(mut db)?
+    if !list.contains(ready_gone, parked_run_id(parked_gone)) {
+        fail("H1 deleted branch: poll wakes call parked on deleted branch")
+    }
+    match resume_run(
+        mut db,
+        take parked_gone,
+        copy_env(rows),
+        fn(mut tx: Tx, r: Table[u64, u32]) -> Result[Option[u32], Error] {
+            fetch(tx, r, 3u64)
+        },
+    ) {
+        Error(Missing("branch")) => (),
+        _ => fail("H1 deleted branch: resume must report Missing(branch)"),
+    }
+
+    // 3. `run_with_reply_parkable` + `resume_run_with_reply` (keep_reply = true & false).
+    let keep_true = fn(code: u32) -> bool {
+        code == 77u32
+    }
+    let abort_body = fn(mut tx: Tx, env: (Table[u64, u32], Table[u64, u32])) -> Result[(), u32] {
+        let Ok(Some(v)) = fetch(tx, env.0, 5u64) else {
+            return Error(0u32)
+        }
+        let _ = put(mut tx, env.1, 30u64, v)
+        Error(77u32)
+    }
+    let RunParked(
+        take parked_reply,
+    ) = run_with_reply_parkable(
+        mut db,
+        Some(1048576),
+        keep_true,
+        (copy_env(rows), copy_env(marks)),
+        abort_body,
+    )? else {
+        fail("H1 reply: run_with_reply_parkable must park on Cold miss")
+    }
+    let mut reply_step: RunStep[(), u32] = RunParked(take parked_reply)
+    for _ in 0u64 .. 16 {
+        let p = match take reply_step {
+            Decided(take outcome) => {
+                let Aborted(Undone(value: 77u32, ticket: None)) = outcome else {
+                    fail("H1 reply: aborted run_with_reply must return its abort value")
+                }
+                reply_step = Decided(Aborted(Undone(value: 77u32, ticket: None)))
+                break
+            },
+            RunParked(take p) => take p,
+        }
+        let ready_r = poll_parked(mut db)?
+        if list.contains(ready_r, parked_run_id(p)) {
+            reply_step = resume_run_with_reply(
+                mut db,
+                take p,
+                keep_true,
+                (copy_env(rows), copy_env(marks)),
+                abort_body,
+            )?
+        } else {
+            let Some(notices) = pager.park_notices(db.pager) else {
+                fail("H1 reply: park notices")
+            }
+            let _ = result.unwrap(channel.receive(notices))
+            reply_step = RunParked(take p)
+        }
+    }
+    if l63_mark(mut db, marks, 30)? != None {
+        fail("H1 reply: aborted run_with_reply must roll back its staged write")
+    }
+
+    // 4. `run_draft_parkable` / `run_draft_scoped_parkable` / `cancel_parked_run`.
+    let RunParked(
+        take parked_draft,
+    ) = run_draft_scoped_parkable(
+        mut db,
+        Some(1048576),
+        scoped fn(mut draft: BodyDraft, writes: WriteIndexes) -> Result[Option[u32], Error] {
+            apply_body(
+                mut draft,
+                writes,
+                scoped fn(mut tx: Tx) -> Result[Option[u32], Error] {
+                    fetch(tx, rows, 1u64)
+                },
+            )
+        },
+    )? else {
+        fail("H1 draft: run_draft_scoped_parkable must park on Cold miss")
+    }
+    let before_cancel = version(snapshot(db))
+    cancel_parked_run(mut db, take parked_draft)
+    if version(snapshot(db)) != before_cancel || list.len(pager.park_queue(db.pager).entries) != 0 {
+        fail("H1 cancel: cancel_parked_run commits nothing and empties Db.parked")
+    }
+
+    let RunParked(
+        take draft_go,
+    ) = run_draft_parkable(
+        mut db,
+        Some(1048576),
+        copy_env(rows),
+        fn(
+            mut draft: BodyDraft,
+            writes: WriteIndexes,
+            r: Table[u64, u32],
+        ) -> Result[Option[u32], Error] {
+            apply_body(
+                mut draft,
+                writes,
+                scoped fn(mut tx: Tx) -> Result[Option[u32], Error] {
+                    fetch(tx, r, 1u64)
+                },
+            )
+        },
+    )? else {
+        fail("H1 draft: run_draft_parkable must park on Cold miss")
+    }
+    let mut draft_step: RunStep[Option[u32], Error] = RunParked(take draft_go)
+    for _ in 0u64 .. 16 {
+        let p = match take draft_step {
+            Decided(Committed(done)) => {
+                if done.value != Some(10u32) {
+                    fail("H1 draft: resumed run_draft_parkable read wrong value")
+                }
+                draft_step = Decided(Committed(done))
+                break
+            },
+            Decided(_) => fail("H1 draft: expected Committed"),
+            RunParked(take p) => take p,
+        }
+        let ready_d = poll_parked(mut db)?
+        if list.contains(ready_d, parked_run_id(p)) {
+            draft_step = resume_run_draft(
+                mut db,
+                take p,
+                copy_env(rows),
+                fn(
+                    mut draft: BodyDraft,
+                    writes: WriteIndexes,
+                    r: Table[u64, u32],
+                ) -> Result[Option[u32], Error] {
+                    apply_body(
+                        mut draft,
+                        writes,
+                        scoped fn(mut tx: Tx) -> Result[Option[u32], Error] {
+                            fetch(tx, r, 1u64)
+                        },
+                    )
+                },
+            )?
+        } else {
+            let Some(notices) = pager.park_notices(db.pager) else {
+                fail("H1 draft: park notices")
+            }
+            let _ = result.unwrap(channel.receive(notices))
+            draft_step = RunParked(take p)
+        }
+    }
+    if list.len(pager.park_queue(db.pager).entries) != 0 {
+        fail("H1 variants: Db.parked must end empty")
+    }
+    Ok(())
+}
+
+@test
+fn test_h1_inline_run_on_with_reply_and_draft_park_parity(
+    d: Dir,
+    c: Clock,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    l63_call_fixture(d, c, tasks, h1_variants_parity)
+}
+
+// ---------------------------------------------------------------------------
+// Probe P1: post-5f5909d4 miss rounds per cold write and hold-mode triggers
+// ---------------------------------------------------------------------------
+
+type ProbeP1Measurement {
+    tree_level: u64,
+    miss_rounds: u64,
+    parks: u64,
+    hold_attempts: u64,
+    hold_crowded: u64,
+    hold_no_room: u64,
+    revokes: u64
+}
+
+fn p1_make_value(seed: u64) -> Bytes {
+    let mut v: Bytes = list.with_capacity(256)
+    list.fill(mut v, 256, int.truncate((seed * 17 + 3) & 255))
+    take v
+}
+
+// Builds a Cold Tiered table of `row_count` 256-byte rows and returns its directory.
+// ~300 rows => level 1 (height 2); ~3,000 rows => level 2 (height 3).
+fn p1_seed_cold_table(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    floor: u64,
+    row_count: u64,
+) -> Result[(), Error] waits {
+    let mut db = open_funded(tasks, d, c, r, l70_open_options(floor)?)?
+    let _ = law_table(mut db, "p1_rows", std.codec.key_u64(), std.codec.of_bytes())?
+    let rows = table(mut db, "p1_rows", std.codec.key_u64(), std.codec.of_bytes())?
+    let mut start = 0u64
+    while start < row_count limit row_count {
+        let end = order.min(row_count, start + 500)
+        let Committed(
+            _,
+        ) = run(
+            mut db,
+            None,
+            (copy_env(rows), start, end),
+            fn(mut tx: Tx, env: (Table[u64, Bytes], u64, u64)) -> Result[(), Error] {
+                for k in env.1 .. env.2 {
+                    put(mut tx, env.0, k, p1_make_value(k))?
+                }
+                Ok(())
+            },
+        )? else {
+            fail("Probe P1: seed batch did not commit")
+        }
+        start = end
+    }
+    cold_table(take db, rows.id)
+}
+
+fn p1_measure_reopened[E: inert](
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    floor: u64,
+    env: E,
+    body: fn(mut Tx, Table[u64, Bytes], E) -> Result[(), Error],
+) -> Result[ProbeP1Measurement, Error] waits {
+    let mut db = open_funded(tasks, d, c, r, l70_open_options(floor)?)?
+    let rows = table(mut db, "p1_rows", std.codec.key_u64(), std.codec.of_bytes())?
+    let reruns_before = accounts(db).rerun_attempts
+    let stats_before = park_probe_stats(db)
+    let Committed(
+        _,
+    ) = run(
+        mut db,
+        Some(100000000),
+        (copy_env(rows), copy_env(env), body),
+        fn(
+            mut tx: Tx,
+            arg: (Table[u64, Bytes], E, fn(mut Tx, Table[u64, Bytes], E) -> Result[(), Error]),
+        ) -> Result[(), Error] {
+            (arg.2)(mut tx, arg.0, arg.1)
+        },
+    )? else {
+        fail("Probe P1: cold write did not commit")
+    }
+    let level: u64 = match page_layout.collection_slot(
+        pages.holder_heads(db.holders)[0].roots.collections.root,
+        failure_result_from_rep(catalog.prefix(rows.id))?,
+    ) {
+        Some((HotPage(page), _)) => int.widen(page_layout.level(page_layout.image_of(page))),
+        _ => fail("Probe P1: edited collection root must be Hot"),
+    }
+    let reruns = accounts(db).rerun_attempts - reruns_before
+    let stats_after = park_probe_stats(db)
+    close(take db)?
+    Ok(ProbeP1Measurement(
+        tree_level: level,
+        miss_rounds: reruns,
+        parks: stats_after.parks - stats_before.parks,
+        hold_attempts: stats_after.hold_attempts - stats_before.hold_attempts,
+        hold_crowded: stats_after.hold_crowded - stats_before.hold_crowded,
+        hold_no_room: stats_after.hold_no_room - stats_before.hold_no_room,
+        revokes: stats_after.revokes - stats_before.revokes,
+    ))
+}
+
+/// Probe P1 (post-5f5909d4): measures miss rounds per cold write and hold-mode triggers
+/// across height-2 (`level == 1`) and height-3 (`level >= 2`) Cold Tiered tables on the
+/// unified park path:
+/// - Arm 1: single-key Cold blind `put` (level 1 and level >= 2)
+/// - Arm 2: single-key Cold RMW `fetch` + `put` (level 1 and level >= 2)
+/// - Arm 3: two-key `fetch_many` RMW vs two-key sequential `fetch` RMW (level >= 2)
+/// - Arm 4: 16-key scattered Cold batch `put` (level >= 2)
+/// - Arm 5: crowding hold-mode trigger (`hold_crowded >= 1`)
+/// Oracle: `point_walk` ALREADY descends the full key path from Cold root to leaf in 1
+/// demand, so single-key Cold writes and `fetch_many` RMWs on height-3 trees complete in
+/// 2 miss rounds (2 parks, 0 hold triggers) without depth-driven attempt-3 holds; only
+/// sequential multi-key body misses (3+ distinct rounds) or partition crowding trigger
+/// hold mode.
+@test
+fn test_probe_p1_cold_write_miss_rounds_and_hold_triggers(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let floor = 200135528u64
+
+    // Height-2 fixture (`level == 1`, 300 x 256B rows).
+    let d_h2_put = disk_test_directory(d)
+    p1_seed_cold_table(d_h2_put, c, r, tasks, floor, 300)?
+    let m_h2_put = p1_measure_reopened(
+        d_h2_put,
+        c,
+        r,
+        tasks,
+        floor,
+        150u64,
+        fn(mut tx: Tx, t: Table[u64, Bytes], key: u64) -> Result[(), Error] {
+            put(mut tx, t, key, p1_make_value(key + 1))
+        },
+    )?
+
+    let d_h2_rmw = disk_test_directory(d)
+    p1_seed_cold_table(d_h2_rmw, c, r, tasks, floor, 300)?
+    let m_h2_rmw = p1_measure_reopened(
+        d_h2_rmw,
+        c,
+        r,
+        tasks,
+        floor,
+        150u64,
+        fn(mut tx: Tx, t: Table[u64, Bytes], key: u64) -> Result[(), Error] {
+            let _ = fetch(tx, t, key)?
+            put(mut tx, t, key, p1_make_value(key + 1))
+        },
+    )?
+
+    // Height-3 fixture (`level >= 2`, 3000 x 256B rows: root -> branch -> leaf).
+    let d_h3_put = disk_test_directory(d)
+    p1_seed_cold_table(d_h3_put, c, r, tasks, floor, 3000)?
+    let m_h3_put = p1_measure_reopened(
+        d_h3_put,
+        c,
+        r,
+        tasks,
+        floor,
+        1500u64,
+        fn(mut tx: Tx, t: Table[u64, Bytes], key: u64) -> Result[(), Error] {
+            put(mut tx, t, key, p1_make_value(key + 1))
+        },
+    )?
+
+    let d_h3_rmw = disk_test_directory(d)
+    p1_seed_cold_table(d_h3_rmw, c, r, tasks, floor, 3000)?
+    let m_h3_rmw = p1_measure_reopened(
+        d_h3_rmw,
+        c,
+        r,
+        tasks,
+        floor,
+        1500u64,
+        fn(mut tx: Tx, t: Table[u64, Bytes], key: u64) -> Result[(), Error] {
+            let _ = fetch(tx, t, key)?
+            put(mut tx, t, key, p1_make_value(key + 1))
+        },
+    )?
+
+    // Two-key RMW on height-3: `fetch_many` (batched) vs sequential `fetch` (unbatched).
+    let d_h3_many = disk_test_directory(d)
+    p1_seed_cold_table(d_h3_many, c, r, tasks, floor, 3000)?
+    let m_h3_many = p1_measure_reopened(
+        d_h3_many,
+        c,
+        r,
+        tasks,
+        floor,
+        (200u64, 2700u64),
+        fn(mut tx: Tx, t: Table[u64, Bytes], pair: (u64, u64)) -> Result[(), Error] {
+            let mut ks: List[u64] = list.new()
+            list.push(mut ks, pair.0)
+            list.push(mut ks, pair.1)
+            let _ = fetch_many(tx, t, ks)?
+            put(mut tx, t, pair.0, p1_make_value(pair.0 + 1))?
+            put(mut tx, t, pair.1, p1_make_value(pair.1 + 1))
+        },
+    )?
+
+    let d_h3_seq2 = disk_test_directory(d)
+    p1_seed_cold_table(d_h3_seq2, c, r, tasks, floor, 3000)?
+    let m_h3_seq2 = p1_measure_reopened(
+        d_h3_seq2,
+        c,
+        r,
+        tasks,
+        floor,
+        (200u64, 2700u64),
+        fn(mut tx: Tx, t: Table[u64, Bytes], pair: (u64, u64)) -> Result[(), Error] {
+            let _ = fetch(tx, t, pair.0)?
+            let _ = fetch(tx, t, pair.1)?
+            put(mut tx, t, pair.0, p1_make_value(pair.0 + 1))?
+            put(mut tx, t, pair.1, p1_make_value(pair.1 + 1))
+        },
+    )?
+
+    // 16-key scattered blind batch `put` on height-3.
+    let d_h3_batch = disk_test_directory(d)
+    p1_seed_cold_table(d_h3_batch, c, r, tasks, floor, 3000)?
+    let m_h3_batch = p1_measure_reopened(
+        d_h3_batch,
+        c,
+        r,
+        tasks,
+        floor,
+        16u64,
+        fn(mut tx: Tx, t: Table[u64, Bytes], count: u64) -> Result[(), Error] {
+            for i in 0 .. count {
+                let k = i * 180 + 7
+                put(mut tx, t, k, p1_make_value(k + 1))?
+            }
+            Ok(())
+        },
+    )?
+
+    // Arm 5: crowding hold-mode trigger when two concurrent parked inline writes exceed
+    // `writer_pin_bytes` together while each fits alone.
+    let d_crowd = disk_test_directory(d)
+    p1_seed_cold_table(d_crowd, c, r, tasks, floor, 3000)?
+    let mut db_crowd = open_funded(tasks, d_crowd, c, r, l70_open_options(floor)?)?
+    let rows_c = table(mut db_crowd, "p1_rows", std.codec.key_u64(), std.codec.of_bytes())?
+    let saved_partition = pager.pin_partition(db_crowd.pager)
+    let crowd_before = park_probe_stats(db_crowd)
+    let RunParked(
+        take c1,
+    ) = run_parkable(
+        mut db_crowd,
+        Some(10000000),
+        (copy_env(rows_c), 100u64),
+        fn(mut tx: Tx, env: (Table[u64, Bytes], u64)) -> Result[Option[Bytes], Error] {
+            fetch(tx, env.0, env.1)
+        },
+    )? else {
+        fail("Probe P1 crowd: first cold read must park")
+    }
+    // Wait until c1's delivery is installed, then tighten writer_pin_bytes to c1's
+    // retained bytes + 1024 so c1 fits alone, c2 fits alone, but c1 + c2 crowds c2!
+    let mut c1_ready = false
+    for _ in 0u64 .. 16 {
+        let ready = poll_parked(mut db_crowd)?
+        if list.contains(ready, parked_run_id(c1)) {
+            c1_ready = true
+            break
+        }
+        let Some(notices) = pager.park_notices(db_crowd.pager) else {
+            fail("Probe P1 crowd: park notices for c1")
+        }
+        let _ = result.unwrap(channel.receive(notices))
+    }
+    if !c1_ready {
+        fail("Probe P1 crowd: c1 delivery did not arrive")
+    }
+    let c1_retained = pager.park_queue(db_crowd.pager).entries[0u64].pins.retained
+    let _ = pager.replace_writer_pin_bytes(mut db_crowd.pager, c1_retained + 1024)
+    let RunParked(
+        take c2,
+    ) = run_parkable(
+        mut db_crowd,
+        Some(10000000),
+        (copy_env(rows_c), 2800u64),
+        fn(mut tx: Tx, env: (Table[u64, Bytes], u64)) -> Result[Option[Bytes], Error] {
+            fetch(tx, env.0, env.1)
+        },
+    )? else {
+        fail("Probe P1 crowd: second cold read must park")
+    }
+    // Wait until both deliveries are polled (c2 should become crowded beside c1's pins).
+    let mut c2_ready = false
+    for _ in 0u64 .. 16 {
+        let ready = poll_parked(mut db_crowd)?
+        if list.contains(ready, parked_run_id(c2)) {
+            c2_ready = true
+            break
+        }
+        let Some(notices) = pager.park_notices(db_crowd.pager) else {
+            fail("Probe P1 crowd: park notices")
+        }
+        let _ = result.unwrap(channel.receive(notices))
+    }
+    if !c2_ready {
+        fail("Probe P1 crowd: c2 delivery did not arrive")
+    }
+    let Committed(
+        _,
+    ) = h1_settle_run(
+        mut db_crowd,
+        RunParked(take c2),
+        (copy_env(rows_c), 2800u64),
+        fn(mut tx: Tx, env: (Table[u64, Bytes], u64)) -> Result[Option[Bytes], Error] {
+            fetch(tx, env.0, env.1)
+        },
+    )? else {
+        fail("Probe P1 crowd: c2 must commit via hold backstop")
+    }
+    let Committed(
+        _,
+    ) = h1_settle_run(
+        mut db_crowd,
+        RunParked(take c1),
+        (copy_env(rows_c), 100u64),
+        fn(mut tx: Tx, env: (Table[u64, Bytes], u64)) -> Result[Option[Bytes], Error] {
+            fetch(tx, env.0, env.1)
+        },
+    )? else {
+        fail("Probe P1 crowd: c1 must commit after c2")
+    }
+    let crowd_after = park_probe_stats(db_crowd)
+    let _ = pager.replace_writer_pin_bytes(mut db_crowd.pager, saved_partition)
+    close(take db_crowd)?
+
+    // Check tree heights and exact Probe P1 invariants!
+    if m_h2_put.tree_level != 1 || m_h2_rmw.tree_level != 1 {
+        fail("Probe P1: expected height-2 (level == 1) fixture")
+    }
+    if m_h3_put.tree_level < 2
+        || m_h3_rmw.tree_level < 2
+        || m_h3_many.tree_level < 2
+        || m_h3_seq2.tree_level < 2
+        || m_h3_batch.tree_level < 2 {
+        fail("Probe P1: expected height-3 (level >= 2) fixture")
+    }
+    // Single-key Cold writes (both blind put and fetch+put) on BOTH level 1 and level >= 2:
+    // `point_walk` already descends root -> branch -> leaf in 1 round, and siblings batch in
+    // round 2, so miss_rounds == 2, parks == 2, and hold_attempts == 0!
+    if m_h2_put.miss_rounds != 2
+        || m_h2_put.parks != 2
+        || m_h2_put.hold_attempts != 0
+        || m_h2_rmw.miss_rounds != 2
+        || m_h2_rmw.parks != 2
+        || m_h2_rmw.hold_attempts != 0 {
+        fail("Probe P1: height-2 single-key cold writes should finish in 2 parks with 0 holds")
+    }
+    if m_h3_put.miss_rounds != 2
+        || m_h3_put.parks != 2
+        || m_h3_put.hold_attempts != 0
+        || m_h3_rmw.miss_rounds != 2
+        || m_h3_rmw.parks != 2
+        || m_h3_rmw.hold_attempts != 0 {
+        let mut msg = string.from("Probe P1 h3 unexpected: put=(")
+        string.push_u64(mut msg, m_h3_put.tree_level)
+        string.push(mut msg, ",r=")
+        string.push_u64(mut msg, m_h3_put.miss_rounds)
+        string.push(mut msg, ",p=")
+        string.push_u64(mut msg, m_h3_put.parks)
+        string.push(mut msg, ",ha=")
+        string.push_u64(mut msg, m_h3_put.hold_attempts)
+        string.push(mut msg, ") rmw=(r=")
+        string.push_u64(mut msg, m_h3_rmw.miss_rounds)
+        string.push(mut msg, ",p=")
+        string.push_u64(mut msg, m_h3_rmw.parks)
+        string.push(mut msg, ",ha=")
+        string.push_u64(mut msg, m_h3_rmw.hold_attempts)
+        string.push(mut msg, ") many=(r=")
+        string.push_u64(mut msg, m_h3_many.miss_rounds)
+        string.push(mut msg, ",p=")
+        string.push_u64(mut msg, m_h3_many.parks)
+        string.push(mut msg, ",ha=")
+        string.push_u64(mut msg, m_h3_many.hold_attempts)
+        string.push(mut msg, ") seq2=(r=")
+        string.push_u64(mut msg, m_h3_seq2.miss_rounds)
+        string.push(mut msg, ",p=")
+        string.push_u64(mut msg, m_h3_seq2.parks)
+        string.push(mut msg, ",ha=")
+        string.push_u64(mut msg, m_h3_seq2.hold_attempts)
+        string.push(mut msg, ") batch=(r=")
+        string.push_u64(mut msg, m_h3_batch.miss_rounds)
+        string.push(mut msg, ",p=")
+        string.push_u64(mut msg, m_h3_batch.parks)
+        string.push(mut msg, ",ha=")
+        string.push_u64(mut msg, m_h3_batch.hold_attempts)
+        string.push(mut msg, ")")
+        fail(take msg)
+    }
+    // Two-key `fetch_many` RMW on height-3 finishes in 2 parks and 0 holds; unbatched
+    // sequential 2-key `fetch` RMW takes 3 miss rounds (2 parks + 1 attempt-3 hold).
+    if m_h3_many.miss_rounds != 2 || m_h3_many.parks != 2 || m_h3_many.hold_attempts != 0 {
+        let mut msg = string.from("Probe P1 many unexpected: r=")
+        string.push_u64(mut msg, m_h3_many.miss_rounds)
+        string.push(mut msg, ",p=")
+        string.push_u64(mut msg, m_h3_many.parks)
+        string.push(mut msg, ",ha=")
+        string.push_u64(mut msg, m_h3_many.hold_attempts)
+        fail(take msg)
+    }
+    if m_h3_seq2.miss_rounds != 3 || m_h3_seq2.parks != 2 || m_h3_seq2.hold_attempts != 1 {
+        let mut msg = string.from("Probe P1 seq2 unexpected: r=")
+        string.push_u64(mut msg, m_h3_seq2.miss_rounds)
+        string.push(mut msg, ",p=")
+        string.push_u64(mut msg, m_h3_seq2.parks)
+        string.push(mut msg, ",ha=")
+        string.push_u64(mut msg, m_h3_seq2.hold_attempts)
+        fail(take msg)
+    }
+    // 16-key scattered blind batch put on height-3 (level == 2): matches L63(k)
+    // (1 + level = 3 miss rounds: 2 parks + 1 attempt-3 hold backstop).
+    if m_h3_batch.tree_level != 2
+        || m_h3_batch.miss_rounds != 3
+        || m_h3_batch.parks != 2
+        || m_h3_batch.hold_attempts != 1 {
+        let mut msg = string.from("Probe P1 batch unexpected: l=")
+        string.push_u64(mut msg, m_h3_batch.tree_level)
+        string.push(mut msg, ",r=")
+        string.push_u64(mut msg, m_h3_batch.miss_rounds)
+        string.push(mut msg, ",p=")
+        string.push_u64(mut msg, m_h3_batch.parks)
+        string.push(mut msg, ",ha=")
+        string.push_u64(mut msg, m_h3_batch.hold_attempts)
+        fail(take msg)
+    }
+    if crowd_after.hold_crowded <= crowd_before.hold_crowded {
+        fail("Probe P1 crowd: tight partition did not trigger hold_crowded")
+    }
+    Ok(())
+}

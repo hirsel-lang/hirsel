@@ -27,10 +27,68 @@ fn clear_parked(mut db: Db) {
     pager.clear_parked(mut db.pager)
 }
 
+pub opaque type ParkedRun {
+    id: u64,
+    branch: Branch,
+    steps: Option[u64],
+    remaining: Option[u64],
+    // The call's start, raised to the last attempt's branch time (§13.3).
+    at: u64,
+    force_frame: bool
+}
+
+pub type RunStep[R, A] = Decided(Outcome[R, A]) | RunParked(ParkedRun)
+
+pub fn parked_run_id(p: ParkedRun) -> u64 {
+    p.id
+}
+
+pub fn cancel_parked_run(mut db: Db, take p: ParkedRun) {
+    pager.cancel_parked(mut db.pager, p.id)
+}
+
+fn park_probe_stats(db: Db) -> pager.ParkStats {
+    pager.park_stats(db.pager)
+}
+
+fn branch_slot_in(holders: pages.HolderTable, id: u32) -> Result[u64, u64] {
+    if id == 0 {
+        return Ok(0)
+    }
+    list.binary_search_by(
+        pages.holder_heads(holders),
+        scoped fn(h: pages.Head) -> Order {
+            order.compare(h.id, id)
+        },
+    )
+}
+
+fn branch_pin_root_in(
+    opened: u64,
+    holders: pages.HolderTable,
+    branch_id: u32,
+) -> Option[pager.TieredPinRoot] {
+    let Ok(i) = branch_slot_in(holders, branch_id) else {
+        return None
+    }
+    Some(capture_pin_root(
+        opened,
+        pages.holder_heads(holders)[i].id,
+        pages.holder_heads(holders)[i].roots.collections,
+        pages.holder_bases(holders),
+    ))
+}
+
 // Entering held mode revokes every parked call.
 fn revoke_parked(mut db: Db) {
-    let root = call_pin_root(db, 0)
-    pager.revoke_parked(mut db.pager, root)
+    let opened = open_number(db)
+    let holders = view db.holders
+    pager.revoke_parked(
+        mut db.pager,
+        scoped fn(branch_id: u32) -> Option[pager.TieredPinRoot] {
+            branch_pin_root_in(opened, holders, branch_id)
+        },
+    )
 }
 
 // Sends the first unsent demand in id order when no writer demand is in
@@ -42,8 +100,186 @@ fn send_parked_demand(mut db: Db) {
 // One level-triggered scan in id order (§13.3a "Polling"). It returns the
 // ready ids in id order.
 pub fn poll_parked(mut db: Db) -> Result[List[u64], Error] {
-    let root = call_pin_root(db, 0)
-    failure_result_from_rep(pager.poll_parked(mut db.pager, root))
+    let opened = open_number(db)
+    let holders = view db.holders
+    failure_result_from_rep(pager.poll_parked(
+        mut db.pager,
+        scoped fn(branch_id: u32) -> Option[pager.TieredPinRoot] {
+            branch_pin_root_in(opened, holders, branch_id)
+        },
+    ))
+}
+
+// Waits for one in-flight writer delivery on `Db.parked` without requiring
+// `park_notices`, so synchronous `run` / `run_on` / `run_with_reply` settle
+// through the same queue even after a caller has taken `park_notices`.
+fn wait_for_parked_id(mut db: Db, id: u64) -> Result[(), Error] waits {
+    // Unbounded: waits until this queued call's demand completes or fails.
+    loop forever {
+        let ready = poll_parked(mut db)?
+        if list.contains(ready, id) {
+            return Ok(())
+        }
+        let opened = open_number(db)
+        let holders = view db.holders
+        failure_result_from_rep(pager.wait_parked_flight(
+            mut db.pager,
+            scoped fn(branch_id: u32) -> Option[pager.TieredPinRoot] {
+                branch_pin_root_in(opened, holders, branch_id)
+            },
+        ))?
+    }
+}
+
+pub fn run_parkable[E: inert, R, A](
+    mut db: Db,
+    steps: Option[u64],
+    env: E,
+    body: fn(mut Tx, E) -> Result[R, A],
+) -> Result[RunStep[R, A], Error] waits {
+    let b = main_branch(db)
+    run_on_parkable(mut db, b, steps, env, body)
+}
+
+pub fn run_on_parkable[E: inert, R, A](
+    mut db: Db,
+    b: Branch,
+    steps: Option[u64],
+    env: E,
+    body: fn(mut Tx, E) -> Result[R, A],
+) -> Result[RunStep[R, A], Error] waits {
+    start_run_draft_on(
+        mut db,
+        b,
+        steps,
+        None,
+        scoped fn(mut draft: BodyDraft, writes: WriteIndexes) -> Result[R, A] {
+            apply_body(
+                mut draft,
+                writes,
+                scoped fn(mut tx: Tx) -> Result[R, A] {
+                    body(mut tx, env)
+                },
+            )
+        },
+    )
+}
+
+pub fn run_with_reply_parkable[E: inert, R, A](
+    mut db: Db,
+    steps: Option[u64],
+    keep_reply: fn(A) -> bool,
+    env: E,
+    body: fn(mut Tx, E) -> Result[R, A],
+) -> Result[RunStep[R, A], Error] waits {
+    let b = main_branch(db)
+    start_run_draft_on(
+        mut db,
+        b,
+        steps,
+        Some(keep_reply),
+        scoped fn(mut draft: BodyDraft, writes: WriteIndexes) -> Result[R, A] {
+            apply_body(
+                mut draft,
+                writes,
+                scoped fn(mut tx: Tx) -> Result[R, A] {
+                    body(mut tx, env)
+                },
+            )
+        },
+    )
+}
+
+pub fn run_draft_parkable[E: inert, R, A](
+    mut db: Db,
+    steps: Option[u64],
+    env: E,
+    body: fn(mut BodyDraft, WriteIndexes, E) -> Result[R, A],
+) -> Result[RunStep[R, A], Error] waits {
+    run_draft_scoped_parkable(
+        mut db,
+        steps,
+        scoped fn(mut draft: BodyDraft, writes: WriteIndexes) -> Result[R, A] {
+            body(mut draft, writes, env)
+        },
+    )
+}
+
+pub fn run_draft_scoped_parkable[R, A](
+    mut db: Db,
+    steps: Option[u64],
+    body: scoped[view] fn(mut BodyDraft, WriteIndexes) -> Result[R, A],
+) -> Result[RunStep[R, A], Error] waits {
+    let b = main_branch(db)
+    start_run_draft_on(mut db, b, steps, None, body)
+}
+
+pub fn resume_run[E: inert, R, A](
+    mut db: Db,
+    take p: ParkedRun,
+    env: E,
+    body: fn(mut Tx, E) -> Result[R, A],
+) -> Result[RunStep[R, A], Error] waits {
+    resume_inline_draft(
+        mut db,
+        take p,
+        None,
+        scoped fn(mut draft: BodyDraft, writes: WriteIndexes) -> Result[R, A] {
+            apply_body(
+                mut draft,
+                writes,
+                scoped fn(mut tx: Tx) -> Result[R, A] {
+                    body(mut tx, env)
+                },
+            )
+        },
+    )
+}
+
+pub fn resume_run_with_reply[E: inert, R, A](
+    mut db: Db,
+    take p: ParkedRun,
+    keep_reply: fn(A) -> bool,
+    env: E,
+    body: fn(mut Tx, E) -> Result[R, A],
+) -> Result[RunStep[R, A], Error] waits {
+    resume_inline_draft(
+        mut db,
+        take p,
+        Some(keep_reply),
+        scoped fn(mut draft: BodyDraft, writes: WriteIndexes) -> Result[R, A] {
+            apply_body(
+                mut draft,
+                writes,
+                scoped fn(mut tx: Tx) -> Result[R, A] {
+                    body(mut tx, env)
+                },
+            )
+        },
+    )
+}
+
+pub fn resume_run_draft[E: inert, R, A](
+    mut db: Db,
+    take p: ParkedRun,
+    env: E,
+    body: fn(mut BodyDraft, WriteIndexes, E) -> Result[R, A],
+) -> Result[RunStep[R, A], Error] waits {
+    resume_run_draft_scoped(
+        mut db,
+        take p,
+        scoped fn(mut draft: BodyDraft, writes: WriteIndexes) -> Result[R, A] {
+            body(mut draft, writes, env)
+        },
+    )
+}
+
+pub fn resume_run_draft_scoped[R, A](
+    mut db: Db,
+    take p: ParkedRun,
+    body: scoped[view] fn(mut BodyDraft, WriteIndexes) -> Result[R, A],
+) -> Result[RunStep[R, A], Error] waits {
+    resume_inline_draft(mut db, take p, None, body)
 }
 
 // Removes a parked call: its delivery is detached and its pins released.
@@ -218,7 +454,7 @@ fn resume_with(
     drive_served(mut db, take complete, plan, grant, at, take carry, body)
 }
 
-fn call_page_source(db: Db, source: u64) -> Result[pager.TieredPageSource, Error] {
+fn call_page_source_on(db: Db, i: u64, source: u64) -> Result[pager.TieredPageSource, Error] {
     let pager_link: Option[View[pager.PagerPort]] = match pager.pager_requests(db.pager) {
         Some(requests) => Some(view requests),
         None => None,
@@ -226,10 +462,89 @@ fn call_page_source(db: Db, source: u64) -> Result[pager.TieredPageSource, Error
     capture_page_source(
         pager_link,
         None,
-        pages.holder_heads(db.holders)[0].roots.collections,
+        pages.holder_heads(db.holders)[i].roots.collections,
         pages.holder_bases(db.holders),
         source,
     )
+}
+
+fn call_page_source(db: Db, source: u64) -> Result[pager.TieredPageSource, Error] {
+    call_page_source_on(db, 0, source)
+}
+
+type MissDecision = MissRetried(txn.CallRun) | MissParked(u64)
+
+// Unified §13.3a cold-miss handler shared by served writes (`serve*`) and
+// inline writes (`run`, `run_on`, `run_with_reply`, `run_draft*`): attempts 1
+// and 2 park in `Db.parked`; attempt 3+, crowding, or lack of park room enter
+// held mode, revoking parked entries and delivering inline.
+fn handle_call_miss(
+    mut db: Db,
+    i: u64,
+    take state: pager.TieredTouchSet,
+    take carry: txn.CallRun,
+    mut revoked: bool,
+) -> Result[MissDecision, Error] waits {
+    let mut call = take carry
+    let source = call_page_source_on(db, i, state.miss_source)?
+    let root = call_pin_root(db, i)
+    let room = pager.reserve_parked(mut db.pager)
+    if call.attempts >= 3 || call.crowded || !room {
+        pager.note_hold(mut db.pager, call.attempts >= 3, call.crowded, !room)
+        if !revoked {
+            revoke_parked(mut db)
+            call.pins.partition = pager.pin_partition(db.pager)
+            revoked = true
+        }
+        let SeekKey(sought) = view state.seek else {
+            fail("store: a call's miss has no seek key")
+        }
+        failure_result_from_rep(object_writer.serve_tiered_miss(
+            source,
+            root,
+            state,
+            sought,
+            TieredPoint,
+            None,
+            mut call.pins,
+            mut call.pending,
+        ))?
+        return Ok(MissRetried(take call))
+    }
+    let demand = {
+        let SeekKey(sought) = view state.seek else {
+            fail("store: a call's miss has no seek key")
+        }
+        failure_result_from_rep(pager.tiered_miss_demand(
+            source,
+            state,
+            sought,
+            TieredPoint,
+            None,
+            mut call.pending,
+        ))?
+    }
+    let pager.TieredTouchSet(stamps: take stamps, ..) = take state
+    let txn.CallRun(
+        id: kept,
+        attempts: attempts,
+        pins: take pins,
+        pending: take pending,
+        crowded: crowded,
+    ) = take call
+    pager.note_park(mut db.pager)
+    let id = pager.enqueue_parked(
+        mut db.pager,
+        kept,
+        attempts,
+        take pins,
+        take stamps,
+        take demand,
+        take pending,
+        crowded,
+    )
+    send_parked_demand(mut db)
+    Ok(MissParked(id))
 }
 
 // Abort and rerun for serve (§13.3, §13.3a): each attempt drafts at the head
@@ -351,64 +666,11 @@ fn retry_served_attempt(
             Error(Full(problem)) => problem,
             Error(take problem) => return Error(Before(take problem, None)),
         },
-        Some(AttemptMiss(_)) => {
-            let source = serve_before(call_page_source(db, state.miss_source))?
-            let root = call_pin_root(db, 0)
-            let room = pager.reserve_parked(mut db.pager)
-            if call.attempts >= 3 || call.crowded || !room {
-                if !revoked {
-                    revoke_parked(mut db)
-                    call.pins.partition = pager.pin_partition(db.pager)
-                    revoked = true
-                }
-                let SeekKey(sought) = view state.seek else {
-                    fail("store: a call's miss has no seek key")
-                }
-                serve_before(failure_result_from_rep(object_writer.serve_tiered_miss(
-                    source,
-                    root,
-                    state,
-                    sought,
-                    TieredPoint,
-                    None,
-                    mut call.pins,
-                    mut call.pending,
-                )))?
-                return Ok(RetryNow(take call))
-            }
-            let demand = {
-                let SeekKey(sought) = view state.seek else {
-                    fail("store: a call's miss has no seek key")
-                }
-                serve_before(failure_result_from_rep(pager.tiered_miss_demand(
-                    source,
-                    state,
-                    sought,
-                    TieredPoint,
-                    None,
-                    mut call.pending,
-                )))?
-            }
-            let pager.TieredTouchSet(stamps: take stamps, ..) = take state
-            let txn.CallRun(
-                id: kept,
-                attempts: attempts,
-                pins: take pins,
-                pending: take pending,
-                crowded: crowded,
-            ) = take call
-            let id = pager.enqueue_parked(
-                mut db.pager,
-                kept,
-                attempts,
-                take pins,
-                take stamps,
-                take demand,
-                take pending,
-                crowded,
-            )
-            send_parked_demand(mut db)
-            return Ok(ParkAt(id))
+        Some(
+            AttemptMiss(_),
+        ) => match serve_before(handle_call_miss(mut db, 0, take state, take call, mut revoked))? {
+            MissRetried(take retry) => return Ok(RetryNow(take retry)),
+            MissParked(id) => return Ok(ParkAt(id)),
         },
     }
     Ok(DecideAttempt(Ok(DraftedCall(
