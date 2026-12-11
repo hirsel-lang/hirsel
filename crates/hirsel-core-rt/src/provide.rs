@@ -466,22 +466,7 @@ unsafe extern "C" fn wait(state: *mut u8, request: *mut Request, token: u64) -> 
         (Cell::Clock(clock), SLEEP_UNTIL_WALL) => {
             clock::wait_sleep(state, clock, request, token, true)
         }
-        (Cell::Clock(c), CLOCK_IDLE) => {
-            let mut clock = lock(c);
-            if !live(state, request.handle) {
-                return Wait::default();
-            }
-            if let Some(i) = clock.idle.iter().position(|&(t, _, _)| t == token) {
-                if clock.idle[i].1 {
-                    clock.idle.remove(i);
-                    return Wait::default();
-                }
-            } else {
-                clock.idle.push((token, false, request.mode == IDLE_ARMED));
-                register(&IDLE, token, state);
-            }
-            park()
-        }
+        (Cell::Clock(c), CLOCK_IDLE) => clock::wait_idle(state, c, request, token),
         (Cell::Process(process), STOPPED) => {
             let mut process = lock(process);
             if process.stopped || !live(state, request.handle) {
@@ -537,23 +522,7 @@ unsafe extern "C" fn issue(state: *mut u8, request: *mut Request, token: u64) ->
     let handle = request.handle;
     match (cell, request.operation) {
         (Cell::Clock(clock), MONO_NS | BOOT_NS | WALL_MS | CLOCK_IDLE) => {
-            // A withdrawn cell's reads fail under the lock its withdrawal holds.
-            let clock = lock(clock);
-            if !live(state, handle) {
-                return done(WITHDRAWN);
-            }
-            match request.operation {
-                MONO_NS => outcome.value = clock.mono,
-                BOOT_NS => outcome.value = clock.boot,
-                WALL_MS => outcome.value = clock.wall,
-                // The earliest deadline a task still waits on, if any.
-                _ => {
-                    if let Some(at) = clock.next_deadline() {
-                        outcome.value = at;
-                        outcome.written = 1;
-                    }
-                }
-            }
+            return done(clock::issue_read(state, clock, request, token));
         }
         (Cell::Random(random), RANDOM) => {
             let mut random = lock(random);

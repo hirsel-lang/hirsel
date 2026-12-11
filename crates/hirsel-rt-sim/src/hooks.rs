@@ -2,10 +2,12 @@
 //! and the single-worker `units::sim::launch_sim` execution loop.
 use crate::{
     arrivals::ArrivalLaneKey,
-    coordinator::{ParkReason, SimCoordinator, SimMove},
+    clock::{DueEvent, ImmediateWake, SimClockConfig, WallTimerEntry, WokenIdleWaiter},
+    coordinator::{QuiescenceStep, SimCoordinator, SimMove},
     trace::SimDeadlock,
 };
 use hirsel_rt_kernel::{
+    readiness::{Readies, hirsel_core_ready},
     run_stop::{RunEnd, Stop},
     sim_hooks::{
         CrossingKind, CrossingPoint, SimArrival, SimClockId, SimEventSeq, SimHooks, SimHooksGuard,
@@ -33,6 +35,8 @@ pub struct SimHookCounters {
     pub stop_notified: u64,
     pub arrivals_intercepted: u64,
     pub arrivals_delivered: u64,
+    pub quiescence_advances: u64,
+    pub skew_events_fired: u64,
 }
 
 /// Terminal outcome of a `launch_sim` / `launch_sim_jobs` run.
@@ -76,9 +80,120 @@ fn with_active<R>(f: impl FnOnce(&mut ActiveState) -> R) -> R {
     })
 }
 
+fn apply_due_events(t_world: u64, due: Vec<DueEvent>) {
+    for ev in due {
+        match ev {
+            DueEvent::ClockStep { .. } => {}
+            DueEvent::ClockTimer { token, unit, .. } => {
+                if token != 0 {
+                    hirsel_core_ready(token);
+                }
+                if let Some(unit) = unit {
+                    wake_sim_unit_key(unit);
+                }
+            }
+            DueEvent::ChannelTimer {
+                readies,
+                token,
+                unit,
+                ..
+            } => {
+                readies.push(token);
+                if let Some(unit) = unit {
+                    wake_sim_unit_key(unit);
+                }
+            }
+            DueEvent::WorldProvider(ev) => {
+                let target = ev.target_unit;
+                (ev.payload)(t_world);
+                if let Some(unit) = target {
+                    wake_sim_unit_key(unit);
+                }
+            }
+        }
+    }
+}
+
+fn apply_wall_timers(due: Vec<WallTimerEntry>) {
+    for ev in due {
+        if ev.token != 0 {
+            hirsel_core_ready(ev.token);
+        }
+        if let Some(unit) = ev.unit {
+            wake_sim_unit_key(unit);
+        }
+    }
+}
+
+fn apply_woken_idle(woken: Vec<WokenIdleWaiter>) {
+    for waiter in woken {
+        if waiter.token != 0 {
+            hirsel_core_ready(waiter.token);
+        }
+        if let Some(unit) = waiter.unit {
+            wake_sim_unit_key(unit);
+        }
+    }
+}
+
+fn apply_immediate_wakes(wakes: Vec<ImmediateWake>) {
+    for wake in wakes {
+        if let Some(payload) = wake.payload {
+            payload();
+        }
+        if wake.token != 0 {
+            hirsel_core_ready(wake.token);
+        }
+        if let Some(unit) = wake.target_unit {
+            wake_sim_unit_key(unit);
+        }
+    }
+}
+
+fn wake_sim_unit_key(unit: SimUnitId) {
+    let key = with_active(|state| {
+        if state.coordinator.is_unit_parked(unit) {
+            state.coordinator.wake_unit(unit);
+        }
+        state.coordinator.unit_key_for(unit)
+    });
+    if let Some(key) = key {
+        mark_unit_queued(key);
+    }
+}
+
 fn hook_on_crossing(point: CrossingPoint) {
-    let should_yield = with_active(|state| {
+    let skew_target = with_active(|state| {
         state.coordinator.record_crossing(point);
+        if matches!(point.kind, CrossingKind::UnitEnd(_)) {
+            return None;
+        }
+        state.coordinator.draw_crossing_skew_target()
+    });
+
+    if let Some(target_t) = skew_target {
+        // Eagerly fire every crossed timer/world event at `T_e <= target_t` in
+        // ascending timestamp order (with seeded Fisher-Yates tie-breaks per
+        // equal timestamp) before yielding — never silently skip past `T_e` (§3.3).
+        loop {
+            let next = with_active(|state| {
+                let res = state.coordinator.pop_next_crossed_events(target_t);
+                if let Some((_, ref due)) = res {
+                    state.counters.skew_events_fired += due.len() as u64;
+                }
+                res
+            });
+            match next {
+                Some((t_e, due)) => apply_due_events(t_e, due),
+                None => break,
+            }
+        }
+        with_active(|state| {
+            state.coordinator.advance_world_time_only(target_t);
+        });
+    }
+
+    let should_yield = with_active(|state| {
         !matches!(point.kind, CrossingKind::UnitEnd(_))
             && state.coordinator.has_other_eligible_moves()
     });
@@ -145,6 +260,159 @@ fn hook_object_id(addr: usize) -> SimObjectId {
 
 fn hook_unregister_object(addr: usize) {
     with_active(|state| state.coordinator.unregister_object_addr(addr));
+}
+
+fn hook_clock_create(start_mono_ns: u64, start_wall_ms: u64, auto_advance: bool) -> SimClockId {
+    with_active(|state| {
+        state.coordinator.create_clock(SimClockConfig {
+            start_mono_ns,
+            start_wall_ms,
+            rate_ppm: 0,
+            auto_advance,
+        })
+    })
+}
+
+fn hook_clock_mono_ns(clock: SimClockId) -> u64 {
+    with_active(|state| state.coordinator.world.clock.mono_ns(clock).unwrap_or(0))
+}
+
+fn hook_clock_boot_ns(clock: SimClockId) -> u64 {
+    with_active(|state| state.coordinator.world.clock.boot_ns(clock).unwrap_or(0))
+}
+
+fn hook_clock_wall_ms(clock: SimClockId) -> u64 {
+    with_active(|state| state.coordinator.world.clock.wall_ms(clock).unwrap_or(0))
+}
+
+fn hook_clock_advance_to(clock: SimClockId, mono_ns: u64, boot_ns: Option<u64>) {
+    let (now, due) = with_active(|state| {
+        let now = state.coordinator.now_world_ns;
+        let due = state
+            .coordinator
+            .world
+            .clock
+            .advance_clock_to(clock, mono_ns, boot_ns);
+        for ev in &due {
+            if let Some(u) = ev.target_unit() {
+                let _ = state.coordinator.wake_unit(u);
+            }
+        }
+        (now, due)
+    });
+    apply_due_events(now, due);
+}
+
+fn hook_clock_set_wall(clock: SimClockId, wall_ms: u64) {
+    let due = with_active(|state| {
+        let due = state.coordinator.world.clock.set_wall_ms(clock, wall_ms);
+        for ev in &due {
+            if let Some(u) = ev.unit {
+                let _ = state.coordinator.wake_unit(u);
+            }
+        }
+        due
+    });
+    apply_wall_timers(due);
+}
+
+fn hook_clock_wait_sleep(clock: SimClockId, deadline: u64, token: u64, wall: bool) -> bool {
+    with_active(|state| {
+        let seq = state.coordinator.alloc_event_seq();
+        let unit = state.coordinator.current_unit;
+        if wall {
+            state
+                .coordinator
+                .world
+                .clock
+                .register_wall_timer(clock, deadline, seq, token, unit)
+        } else {
+            state
+                .coordinator
+                .world
+                .clock
+                .register_monotonic_timer(clock, deadline, seq, token, unit, false)
+        }
+    })
+}
+
+fn hook_clock_arm_channel(
+    clock: SimClockId,
+    deadline_ns: u64,
+    observed: bool,
+    readies: &Readies,
+    token: u64,
+) -> Option<(u64, u64)> {
+    let res = with_active(|state| {
+        let seq = state.coordinator.alloc_event_seq();
+        let unit = state.coordinator.current_unit;
+        state.coordinator.world.clock.register_channel_timer(
+            clock,
+            deadline_ns,
+            seq,
+            observed,
+            readies,
+            token,
+            unit,
+        )
+    });
+    let (key, passed) = res?;
+    if passed {
+        readies.push(token);
+    }
+    Some(key)
+}
+
+fn hook_clock_wait_idle(clock: SimClockId, token: u64, armed_only: bool) -> bool {
+    with_active(|state| {
+        let seq = state.coordinator.alloc_event_seq();
+        let unit = state.coordinator.current_unit;
+        state
+            .coordinator
+            .world
+            .clock
+            .register_idle_waiter(clock, token, armed_only, unit, seq)
+    })
+}
+
+fn hook_clock_take_idle_answer(clock: SimClockId, token: u64) -> Option<u64> {
+    with_active(|state| state.coordinator.world.clock.take_idle_answer(clock, token))
+}
+
+fn hook_clock_cancel_wait(clock: SimClockId, token: u64) {
+    with_active(|state| state.coordinator.world.clock.cancel_wait(clock, token));
+}
+
+fn hook_clock_withdraw(clock: SimClockId) {
+    let (now, due) = with_active(|state| {
+        let now = state.coordinator.now_world_ns;
+        let due = state.coordinator.world.clock.withdraw_clock(clock);
+        for ev in &due {
+            if let Some(u) = ev.target_unit() {
+                let _ = state.coordinator.wake_unit(u);
+            }
+        }
+        (now, due)
+    });
+    apply_due_events(now, due);
+}
+
+fn hook_clock_bind_telemetry(clock: SimClockId) {
+    with_active(|state| {
+        state
+            .coordinator
+            .world
+            .clock
+            .bind_telemetry_clock_if_unset(clock);
+    });
+}
+
+fn hook_bind_sim_telemetry() {
+    with_active(|state| state.coordinator.world.clock.bind_telemetry());
+}
+
+fn hook_sim_telemetry_stamp() -> Option<u64> {
+    with_active(|state| state.coordinator.world.clock.telemetry_stamp())
 }
 
 fn hook_pool_park(deadline: Option<u64>) {
@@ -216,6 +484,21 @@ static SIM_HOOKS_TABLE: SimHooks = SimHooks {
     register_object: hook_register_object,
     object_id: hook_object_id,
     unregister_object: hook_unregister_object,
+    clock_create: hook_clock_create,
+    clock_mono_ns: hook_clock_mono_ns,
+    clock_boot_ns: hook_clock_boot_ns,
+    clock_wall_ms: hook_clock_wall_ms,
+    clock_advance_to: hook_clock_advance_to,
+    clock_set_wall: hook_clock_set_wall,
+    clock_wait_sleep: hook_clock_wait_sleep,
+    clock_arm_channel: hook_clock_arm_channel,
+    clock_wait_idle: hook_clock_wait_idle,
+    clock_take_idle_answer: hook_clock_take_idle_answer,
+    clock_cancel_wait: hook_clock_cancel_wait,
+    clock_withdraw: hook_clock_withdraw,
+    clock_bind_telemetry: hook_clock_bind_telemetry,
+    bind_sim_telemetry: hook_bind_sim_telemetry,
+    sim_telemetry_stamp: hook_sim_telemetry_stamp,
 };
 
 static SIM_POOL_HOOKS_TABLE: PoolHooks = PoolHooks::for_sim(SimPoolHooks {
@@ -321,18 +604,16 @@ impl SimDriver for SessionDriver {
     }
 
     fn on_unit_parked(&mut self, key: UnitKey, deadline: Option<u64>) {
-        with_active(|state| {
+        let already_due = with_active(|state| {
             if let Some(id) = state.coordinator.unit_id_for_key(key) {
-                let reason = match deadline {
-                    Some(deadline_ns) => ParkReason::ClockTimer {
-                        clock: SimClockId(0),
-                        deadline_ns,
-                    },
-                    None => ParkReason::LedgerWait,
-                };
-                state.coordinator.park_unit(id, reason);
+                !state.coordinator.park_unit_with_deadline(id, deadline)
+            } else {
+                false
             }
         });
+        if already_due {
+            mark_unit_queued(key);
+        }
     }
 
     fn on_unit_finished(&mut self, key: UnitKey) {
@@ -347,8 +628,12 @@ impl SimDriver for SessionDriver {
         enum Action {
             Run(UnitKey, SimUnitId),
             Deliver(ArrivalLaneKey, Option<SimArrival>),
+            Immediate(Vec<ImmediateWake>),
+            WokeIdle(Vec<WokenIdleWaiter>),
+            AdvancedWorld(u64, Vec<DueEvent>),
+            AdvancedWall(Vec<WallTimerEntry>),
+            CheckPhase4,
             Done,
-            Deadlock(String),
         }
 
         let action = with_active(|state| match state.coordinator.pick_next_move() {
@@ -371,13 +656,27 @@ impl SimDriver for SessionDriver {
                 Action::Deliver(lane, payload)
             }
             None => {
-                if state.coordinator.has_live_units() {
-                    let dl = state.coordinator.build_deadlock();
-                    let text = dl.to_string();
-                    state.deadlock = Some(dl);
-                    Action::Deadlock(text)
-                } else {
-                    Action::Done
+                if !state.coordinator.world.immediate_wakes_empty() {
+                    let wakes = state.coordinator.world.clock.drain_immediate_wakes();
+                    return Action::Immediate(wakes);
+                }
+                if !state.coordinator.has_live_units() {
+                    return Action::Done;
+                }
+                match state.coordinator.advance_quiescent() {
+                    QuiescenceStep::WokeIdle(woken) => {
+                        state.counters.quiescence_advances += 1;
+                        Action::WokeIdle(woken)
+                    }
+                    QuiescenceStep::AdvancedWorld { to_world_ns, due } => {
+                        state.counters.quiescence_advances += 1;
+                        Action::AdvancedWorld(to_world_ns, due)
+                    }
+                    QuiescenceStep::AdvancedWall { due, .. } => {
+                        state.counters.quiescence_advances += 1;
+                        Action::AdvancedWall(due)
+                    }
+                    QuiescenceStep::CheckLegacyServersOrDeadlock => Action::CheckPhase4,
                 }
             }
         });
@@ -385,7 +684,42 @@ impl SimDriver for SessionDriver {
         match action {
             Action::Run(key, sim_id) => SimNext::Run(key, sim_id),
             Action::Done => SimNext::Done,
-            Action::Deadlock(text) => SimNext::Deadlock(text),
+            Action::Immediate(wakes) => {
+                apply_immediate_wakes(wakes);
+                SimNext::Delivered
+            }
+            Action::WokeIdle(woken) => {
+                apply_woken_idle(woken);
+                SimNext::Delivered
+            }
+            Action::AdvancedWorld(to_world_ns, due) => {
+                apply_due_events(to_world_ns, due);
+                SimNext::Delivered
+            }
+            Action::AdvancedWall(due) => {
+                apply_wall_timers(due);
+                SimNext::Delivered
+            }
+            Action::CheckPhase4 => {
+                // Phase 4: wake any parked legacy single-Unit `provide.next` server with `None`.
+                let woke_legacy =
+                    hirsel_rt_kernel::cell::quiesce(hirsel_rt_kernel::cell::Scope::All);
+                if woke_legacy {
+                    return SimNext::Delivered;
+                }
+                with_active(|state| {
+                    if !state.coordinator.is_quiescent() {
+                        SimNext::Delivered
+                    } else if state.coordinator.has_live_units() {
+                        let dl = state.coordinator.build_deadlock();
+                        let text = dl.to_string();
+                        state.deadlock = Some(dl);
+                        SimNext::Deadlock(text)
+                    } else {
+                        SimNext::Done
+                    }
+                })
+            }
             Action::Deliver(lane, payload) => {
                 // RefCell borrow is dropped BEFORE delivering into target port so
                 // `publish_direct -> wake_key -> hook_wake_unit` can safely borrow ACTIVE.
@@ -485,7 +819,9 @@ mod tests {
     use hirsel_rt_kernel::{
         sim_hooks::{
             self, CrossingPhase, alloc_clock_id, alloc_event_seq, alloc_object_id, alloc_unit_id,
-            now_world_ns, on_register_publish, on_register_read, on_step_slice,
+            bind_sim_telemetry, clock_bind_telemetry, clock_create, clock_mono_ns, now_world_ns,
+            on_register_last_release, on_register_new, on_register_publish, on_register_read,
+            on_step_slice, sim_telemetry_stamp,
         },
         unit::{sim_park_receiver, sim_spin_peer, wake_key},
         units::{hooks::has_xready, hooks::take_xready, maybe_yield, park},
@@ -507,12 +843,24 @@ mod tests {
         assert_eq!(alloc_event_seq(), Some(SimEventSeq(0)));
         assert_eq!(now_world_ns(), Some(0));
 
-        // P2 register hooks & StepSlice record deterministically.
-        let reg = SimObjectId(7);
-        on_register_publish(reg);
+        // P2 register hooks (Fable finding #6 completeness) & StepSlice record deterministically.
+        let reg = on_register_new(0xfeed_0000);
+        assert_eq!(reg, SimObjectId(1));
+        on_register_publish(reg, CrossingPhase::Before);
+        on_register_publish(reg, CrossingPhase::After);
         on_register_read(reg, CrossingPhase::Before);
         on_register_read(reg, CrossingPhase::After);
+        on_register_last_release(reg, CrossingPhase::Before);
+        on_register_last_release(reg, CrossingPhase::After);
         on_step_slice();
+
+        // Scoped SimWorld telemetry clock binding.
+        bind_sim_telemetry();
+        assert_eq!(sim_telemetry_stamp(), Some(0));
+        let c1 = clock_create(777_000, 1_700_000_000_000, true);
+        assert_eq!(clock_mono_ns(c1), 777_000);
+        clock_bind_telemetry(c1);
+        assert_eq!(sim_telemetry_stamp(), Some(777_000));
 
         // PoolHooks park / maybe_yield / has_xready / take_xready intercept cleanly.
         park(Some(5_000));
@@ -540,30 +888,50 @@ mod tests {
         let (coord, counters) = session.finish();
         assert!(!sim_hooks::is_active());
         assert_eq!(alloc_unit_id(), None);
+        assert_eq!(sim_telemetry_stamp(), None);
 
         assert_eq!(counters.park_deadlines, vec![Some(5_000), None]);
         assert_eq!(counters.yield_count, 1);
         assert_eq!(counters.woken_keys, vec![key]);
-        assert_eq!(coord.crossing_log.len(), 5);
+        assert_eq!(coord.crossing_log.len(), 8);
         assert_eq!(
             coord.crossing_log[0].point,
-            CrossingPoint::after(CrossingKind::RegisterPublish(reg), Some(reg))
+            CrossingPoint::before(CrossingKind::RegisterPublish(reg), Some(reg))
         );
         assert_eq!(
             coord.crossing_log[1].point,
-            CrossingPoint::before(CrossingKind::RegisterRead(reg), Some(reg))
+            CrossingPoint::after(CrossingKind::RegisterPublish(reg), Some(reg))
         );
         assert_eq!(
             coord.crossing_log[2].point,
-            CrossingPoint::after(CrossingKind::RegisterRead(reg), Some(reg))
+            CrossingPoint::before(CrossingKind::RegisterRead(reg), Some(reg))
         );
         assert_eq!(
             coord.crossing_log[3].point,
-            CrossingPoint::after(CrossingKind::StepSlice, None)
+            CrossingPoint::after(CrossingKind::RegisterRead(reg), Some(reg))
         );
         assert_eq!(
             coord.crossing_log[4].point,
+            CrossingPoint::before(CrossingKind::RegisterLastRelease(reg), Some(reg))
+        );
+        assert_eq!(
+            coord.crossing_log[5].point,
+            CrossingPoint::after(CrossingKind::RegisterLastRelease(reg), Some(reg))
+        );
+        assert_eq!(
+            coord.crossing_log[6].point,
             CrossingPoint::after(CrossingKind::StepSlice, None)
         );
+        assert_eq!(
+            coord.crossing_log[7].point,
+            CrossingPoint::after(CrossingKind::StepSlice, None)
+        );
+
+        // Second SimSession has completely isolated SimWorld telemetry state (zero global leak).
+        let session2 = SimSession::enter(SimCoordinator::new(0x2b));
+        assert_eq!(sim_telemetry_stamp(), None);
+        bind_sim_telemetry();
+        assert_eq!(sim_telemetry_stamp(), Some(0));
+        let _ = session2.finish();
     }
 }

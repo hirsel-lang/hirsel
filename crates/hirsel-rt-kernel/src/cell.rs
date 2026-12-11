@@ -9,6 +9,8 @@ pub enum Scope {
     Run(usize),
     /// The one wait of an operation with no scheduler.
     Token(u64),
+    /// Every parked wait in the active simulated world (Phase 4 legacy server fallback).
+    All,
 }
 
 impl Scope {
@@ -16,6 +18,7 @@ impl Scope {
         match self {
             Scope::Run(r) => r == run,
             Scope::Token(t) => t == token,
+            Scope::All => true,
         }
     }
 }

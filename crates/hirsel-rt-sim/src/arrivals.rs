@@ -134,6 +134,7 @@ mod tests {
             owner: SimUnitId(1),
         };
         let posted_refund = ArrivalLaneKey::PostedRefund {
+            reg: SimObjectId(9),
             from: SimUnitId(1),
             home: SimUnitId(0),
         };

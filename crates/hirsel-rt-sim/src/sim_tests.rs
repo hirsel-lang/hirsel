@@ -28,15 +28,15 @@ use std::{
 };
 
 // `hirsel-rt-kernel` allows one installed untied pool per process at a time.
-static SIM_POOL_LOCK: Mutex<()> = Mutex::new(());
+pub(super) static SIM_POOL_LOCK: Mutex<()> = Mutex::new(());
 
-const CROSS_CLIENT: u64 = 1;
+pub(super) const CROSS_CLIENT: u64 = 1;
 const CROSS_SHARED: u64 = 3;
 
 const CLIENT_OWNER: [[u64; 4]; 1] = [[0, CROSS_CLIENT, 0, 0]];
 const SHARED_OWNER: [[u64; 4]; 1] = [[0, CROSS_SHARED, 0, 0]];
 
-fn cross_plain(bytes: u64) -> Cross {
+pub(super) fn cross_plain(bytes: u64) -> Cross {
     Cross {
         bytes,
         owners: ptr::null(),
@@ -46,7 +46,7 @@ fn cross_plain(bytes: u64) -> Cross {
     }
 }
 
-fn cross_client() -> Cross {
+pub(super) fn cross_client() -> Cross {
     Cross {
         bytes: 8,
         owners: CLIENT_OWNER.as_ptr(),
@@ -66,7 +66,7 @@ fn cross_shared() -> Cross {
     }
 }
 
-fn value_layout(bytes: usize) -> ValueLayout {
+pub(super) fn value_layout(bytes: usize) -> ValueLayout {
     ValueLayout {
         bytes,
         align: 8,
@@ -75,7 +75,7 @@ fn value_layout(bytes: usize) -> ValueLayout {
     }
 }
 
-fn run_root_fn(root_limit: u64, body: tasks::layout::Body) -> u8 {
+pub(super) fn run_root_fn(root_limit: u64, body: tasks::layout::Body) -> u8 {
     let mut ctx = context::new(root_limit);
     causes::task_start(&mut ctx).expect("start root causes");
     let mut arg = 0u64;

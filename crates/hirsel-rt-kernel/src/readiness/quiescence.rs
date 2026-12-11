@@ -148,6 +148,18 @@ impl Quiet {
     /// member that has work never counts itself out, so no other member can
     /// be last while it runs on.
     pub fn decide(&self, view: &RunView, conn: bool, posted: &SchedulerWake) -> Decision {
+        #[cfg(feature = "sim-world")]
+        if crate::sim_hooks::is_active() {
+            // Under `--sim`, whole-world quiescence is decided centrally by
+            // `SimCoordinator::advance_quiescent()` after all Units and
+            // in-flight arrivals settle. Individual Units simply park instead
+            // of invoking per-Unit `cell::quiesce` or premature `Deadlock`.
+            return if posted.has_pending() {
+                Decision::Run
+            } else {
+                Decision::Park
+            };
+        }
         if conn {
             view.conn.fetch_add(1, SeqCst);
         }

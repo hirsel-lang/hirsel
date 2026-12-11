@@ -9,13 +9,22 @@ use hirsel_core_ids::ContentHash;
 use hirsel_rt_kernel::sim_hooks::{CrossingPoint, SimObjectId, SimUnitId};
 use std::fmt;
 
-/// One scheduling decision taken by `SimCoordinator`.
+/// Choice kind recorded in a verbose `SimDecision` trace entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordedChoice {
+    /// Cross-Unit move chosen from the canonical sorted `eligible_moves` list.
+    Move(SimMove),
+    /// Seeded Fisher-Yates tie-break choice among simultaneous events at `at_world_ns`.
+    TieBreak { at_world_ns: u64 },
+}
+
+/// One scheduling or simultaneous-event tie-break decision taken by `SimCoordinator`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SimDecision {
     pub step: u64,
     pub chosen_index: u16,
     pub eligible_count: u16,
-    pub chosen_move: SimMove,
+    pub choice: RecordedChoice,
     pub delta_ns: u64,
 }
 
@@ -73,8 +82,29 @@ impl SimTraceRecorder {
                 step,
                 chosen_index: idx,
                 eligible_count: u16::try_from(eligible_count).unwrap_or(u16::MAX),
-                chosen_move,
+                choice: RecordedChoice::Move(chosen_move),
                 delta_ns,
+            });
+        }
+    }
+
+    /// Record one seeded Fisher-Yates swap choice for simultaneous events at `at_world_ns`.
+    pub fn record_tie_break(
+        &mut self,
+        step: u64,
+        chosen_index: usize,
+        remaining_count: usize,
+        at_world_ns: u64,
+    ) {
+        let idx = u16::try_from(chosen_index).unwrap_or(u16::MAX);
+        self.decisions.push(idx);
+        if self.record_events {
+            self.events.push(SimDecision {
+                step,
+                chosen_index: idx,
+                eligible_count: u16::try_from(remaining_count).unwrap_or(u16::MAX),
+                choice: RecordedChoice::TieBreak { at_world_ns },
+                delta_ns: 0,
             });
         }
     }
@@ -140,6 +170,7 @@ fn encode_crossing_kind(kind: hirsel_rt_kernel::sim_hooks::CrossingKind) -> (u8,
         CrossingKind::SharedLastRelease(o) => (15, o.0),
         CrossingKind::WorldProviderOp(k, o) => (16 + k as u8, o.0),
         CrossingKind::StepSlice => (32, 0),
+        CrossingKind::RegisterLastRelease(o) => (33, o.0),
     }
 }
 

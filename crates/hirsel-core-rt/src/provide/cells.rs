@@ -246,8 +246,13 @@ impl Cells {
         table.next += 1;
         let generation = table.next;
         if let Cell::Clock(clock) = &cell {
-            lock(clock).id = hirsel_rt_kernel::sim_hooks::SimClockId(table.next_clock_id);
-            table.next_clock_id += 1;
+            let mut c = lock(clock);
+            if hirsel_rt_kernel::sim_hooks::is_active() {
+                c.id = hirsel_rt_kernel::sim_hooks::clock_create(c.mono, c.wall, c.auto_advance);
+            } else {
+                c.id = hirsel_rt_kernel::sim_hooks::SimClockId(table.next_clock_id);
+                table.next_clock_id += 1;
+            }
         }
         let address = match table.free[kind].pop() {
             Some(address) => {
@@ -318,8 +323,14 @@ impl Cells {
             root
         } else {
             if let Cell::Clock(clock) = &cell {
-                lock(clock).id = hirsel_rt_kernel::sim_hooks::SimClockId(table.next_clock_id);
-                table.next_clock_id += 1;
+                let mut c = lock(clock);
+                if hirsel_rt_kernel::sim_hooks::is_active() {
+                    c.id =
+                        hirsel_rt_kernel::sim_hooks::clock_create(c.mono, c.wall, c.auto_advance);
+                } else {
+                    c.id = hirsel_rt_kernel::sim_hooks::SimClockId(table.next_clock_id);
+                    table.next_clock_id += 1;
+                }
             }
             table.next
         };
@@ -410,10 +421,14 @@ impl Cells {
         // SAFETY: the table owns the slot until teardown.
         let slot = unsafe { slot(address as *mut u8) };
         let mut tokens = Vec::new();
+        let mut withdrawn_sim_clock = None;
         match &slot.cell {
             Cell::Clock(clock) => {
                 let mut clock = lock(clock);
                 slot.generation.store(0, Ordering::Relaxed);
+                if hirsel_rt_kernel::sim_hooks::is_active() {
+                    withdrawn_sim_clock = Some(clock.id);
+                }
                 tokens.extend(clock.timers.iter().map(|&(_, _, t)| t));
                 tokens.extend(clock.wall_timers.iter().map(|&(_, t)| t));
                 tokens.extend(clock.idle.iter().map(|&(t, _, _)| t));
@@ -443,15 +458,20 @@ impl Cells {
                 drop(retired);
             }
         }
+        if let Some(clock_id) = withdrawn_sim_clock {
+            hirsel_rt_kernel::sim_hooks::clock_withdraw(clock_id);
+        }
         lock(&IDLE).retain(|_, (cell, _)| *cell != address);
         lock(&SERVERS).retain(|_, (cell, _)| *cell != address);
         lock(&quiet::AUTO_TIMERS).retain(|_, (cell, _)| *cell != address);
-        let _ = clock::SIM_TELEMETRY_CLOCK.compare_exchange(
-            address,
-            0,
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        );
+        if !hirsel_rt_kernel::sim_hooks::is_active() {
+            let _ = clock::SIM_TELEMETRY_CLOCK.compare_exchange(
+                address,
+                0,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+        }
         let charged = {
             let mut table = lock(&self.0);
             if let Some(words) = table.words.remove(&address) {
@@ -623,14 +643,16 @@ fn forget_cells(cells: &mut Cells) {
     lock(&IDLE).retain(|_, (cell, _)| !states.contains(cell));
     lock(&SERVERS).retain(|_, (cell, _)| !states.contains(cell));
     lock(&quiet::AUTO_TIMERS).retain(|_, (cell, _)| !states.contains(cell));
-    let sim_clock = clock::SIM_TELEMETRY_CLOCK.load(Ordering::Relaxed);
-    if states.contains(&sim_clock) {
-        let _ = clock::SIM_TELEMETRY_CLOCK.compare_exchange(
-            sim_clock,
-            0,
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        );
+    if !hirsel_rt_kernel::sim_hooks::is_active() {
+        let sim_clock = clock::SIM_TELEMETRY_CLOCK.load(Ordering::Relaxed);
+        if states.contains(&sim_clock) {
+            let _ = clock::SIM_TELEMETRY_CLOCK.compare_exchange(
+                sim_clock,
+                0,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+        }
     }
     let mut dropped = 0;
     lock(&BY_LIMIT).retain(|_, entries| {

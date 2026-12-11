@@ -162,6 +162,39 @@ fn wake_auto_clocks(scope: Scope) -> Vec<Wake> {
 /// call. Every mark is made before the first ready is pushed, since a ready
 /// lets another unit of the run run on. Returns whether it readied one.
 pub(super) fn wake_quiescent(scope: Scope) -> bool {
+    if hirsel_rt_kernel::sim_hooks::is_active() {
+        // Under `--sim`, Phases 1-3 (`clock.idle`, monotonic timers, wall timers)
+        // are owned centrally by `SimCoordinator::advance_quiescent()`. Phase 4
+        // calls `cell::quiesce(Scope::All)` to wake parked legacy `provide.next`
+        // servers with `None`.
+        let servers: Vec<(u64, usize)> = lock(&SERVERS)
+            .iter()
+            .filter(|&(&token, &(_, run))| scope.has(token, run))
+            .map(|(&token, &(cell, _))| (token, cell))
+            .collect();
+        let tokens: Vec<u64> = servers
+            .into_iter()
+            .filter_map(|(token, state)| {
+                // SAFETY: a parked `next` pins its run and so its port.
+                let Cell::Port(port) = (unsafe { cell(state as *mut u8) }) else {
+                    return None;
+                };
+                let mut port = lock(port);
+                if port.queued().is_some() {
+                    return None;
+                }
+                let entry = port.servers.iter_mut().find(|(t, _)| *t == token)?;
+                if entry.1 {
+                    return None;
+                }
+                entry.1 = true;
+                Some(token)
+            })
+            .collect();
+        let any = !tokens.is_empty();
+        ready_all(tokens);
+        return any;
+    }
     let mut idle = lock(&IDLE);
     let woken: Vec<(u64, usize)> = idle
         .iter()
@@ -237,6 +270,12 @@ pub(super) fn forget_wait(cell: &Cell, token: u64) {
     match cell {
         Cell::Clock(clock) => {
             let mut clock = lock(clock);
+            if hirsel_rt_kernel::sim_hooks::is_active() {
+                let clock_id = clock.id;
+                drop(clock);
+                hirsel_rt_kernel::sim_hooks::clock_cancel_wait(clock_id, token);
+                return;
+            }
             clock.timers.retain(|&(_, _, t)| t != token);
             clock.wall_timers.retain(|&(_, t)| t != token);
             clock.idle.retain(|&(t, _, _)| t != token);

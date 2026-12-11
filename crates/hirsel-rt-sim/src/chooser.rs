@@ -275,6 +275,7 @@ impl SimChooser {
                             | CrossingKind::ConnTrySend(_)
                             | CrossingKind::UnitCancel(_)
                             | CrossingKind::RegisterPublish(_)
+                            | CrossingKind::RegisterLastRelease(_)
                             | CrossingKind::SharedLastRelease(_)
                             | CrossingKind::SpawnUnit(_)
                             | CrossingKind::ConnInboxDrop(_)
@@ -300,6 +301,42 @@ impl SimChooser {
             ChooserState::Script { .. } => {
                 // Handled above.
                 Some((0, moves[0]))
+            }
+        }
+    }
+
+    /// Choose a seeded tie-break index in `0..len` for simultaneous-event
+    /// Fisher-Yates permutations (§3.2). Replays verbatim under `SimScript`.
+    pub fn pick_tie_break(&mut self, len: usize) -> usize {
+        if len <= 1 {
+            return 0;
+        }
+        match &mut self.state {
+            ChooserState::Pct {
+                rng, decision_step, ..
+            } => {
+                *decision_step += 1;
+                rng.choose(len)
+            }
+            ChooserState::Uniform { rng } | ChooserState::AdversarialDelay { rng } => {
+                rng.choose(len)
+            }
+            ChooserState::Script {
+                script,
+                cursor,
+                fallback_rng,
+            } => {
+                let step = *cursor;
+                *cursor += 1;
+                match script {
+                    SimScript::Dense(decisions) => decisions.get(step as usize).map_or_else(
+                        || fallback_rng.choose(len),
+                        |&ix| (ix as usize).min(len - 1),
+                    ),
+                    SimScript::Sparse { overrides } => overrides
+                        .get(&step)
+                        .map_or(0, |&ix| (ix as usize).min(len - 1)),
+                }
             }
         }
     }

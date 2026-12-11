@@ -13,8 +13,13 @@ pub fn bind_sim(stamp: fn() -> u64) {
     let _ = STAMP.set(stamp);
 }
 
-/// Every stamp's source: a bound `SimTelemetry`'s, else the host clock.
+/// Every stamp's source: a `SimWorld`-scoped sim clock when active, else a bound
+/// `SimTelemetry`'s, else the host clock.
 pub(super) fn now() -> u64 {
+    #[cfg(feature = "sim-world")]
+    if let Some(stamp) = crate::sim_hooks::sim_telemetry_stamp() {
+        return stamp;
+    }
     STAMP
         .get()
         .map_or_else(crate::tasks::clock::monotonic_ns, |stamp| stamp())

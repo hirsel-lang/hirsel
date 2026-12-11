@@ -10,6 +10,9 @@ hirsel_guard::install!();
 
 pub mod arrivals;
 pub mod chooser;
+pub mod clock;
+#[cfg(test)]
+mod clock_tests;
 pub mod coordinator;
 pub mod hooks;
 pub mod profile;
@@ -19,8 +22,13 @@ pub mod trace;
 
 pub use arrivals::{ArrivalLaneKey, HeldArrival, InFlightArrivals};
 pub use chooser::{ChoiceContext, SimChooser, SimScript};
+pub use clock::{
+    ClockIdleWaiter, ClockPause, ClockStep, ClockTimerEntry, DueEvent, EventDomain, ImmediateWake,
+    MAX_RATE_PPM, PPM, ScheduledWorldEvent, SimClockConfig, SimClockState, SimWorld,
+    WallTimerEntry, WokenIdleWaiter, WorldEventKey, WorldSimClock,
+};
 pub use coordinator::{
-    CrossingRecord, ParkReason, SimCoordinator, SimMove, SimUnitEntry, UnitSimState,
+    CrossingRecord, ParkReason, QuiescenceStep, SimCoordinator, SimMove, SimUnitEntry, UnitSimState,
 };
 pub use hirsel_rt_kernel::sim_hooks::{
     CrossingKind, CrossingPhase, CrossingPoint, SimClockId, SimEventSeq, SimObjectId, SimUnitId,
@@ -34,4 +42,4 @@ pub use profile::{
     DOMAIN_CLOCK_SKEW, DOMAIN_FS, DOMAIN_NET, DOMAIN_PROFILE, DOMAIN_UDP, DOMAIN_UNIT_SCHED,
     DOMAIN_UNIT_TASKS, SimProfile, SimStrategy, SkewMode, derive_seed, derive_stream,
 };
-pub use trace::{SimDeadlock, SimDeadlockUnit, SimDecision, SimTraceRecorder};
+pub use trace::{RecordedChoice, SimDeadlock, SimDeadlockUnit, SimDecision, SimTraceRecorder};

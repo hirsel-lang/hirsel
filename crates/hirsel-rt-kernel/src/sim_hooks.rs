@@ -68,7 +68,11 @@ pub enum ArrivalLaneKey {
     /// Connection `LastRelease` charge refund to owner.
     ConnLastRelease { conn: SimObjectId, owner: SimUnitId },
     /// P2 forward slot: cross-Unit `Posted[T]` last-release refund to home.
-    PostedRefund { from: SimUnitId, home: SimUnitId },
+    PostedRefund {
+        reg: SimObjectId,
+        from: SimUnitId,
+        home: SimUnitId,
+    },
 }
 
 impl ArrivalLaneKey {
@@ -103,6 +107,8 @@ pub enum CrossingKind {
     RegisterPublish(SimObjectId),
     /// P2 published register read boundary.
     RegisterRead(SimObjectId),
+    /// P2 published register last-handle release boundary.
+    RegisterLastRelease(SimObjectId),
     SharedLastRelease(SimObjectId),
     WorldProviderOp(WorldProviderKind, SimObjectId),
     /// Deterministic step-slice preemption preventing CPU-bound starvation.
@@ -183,6 +189,22 @@ mod active {
         pub register_object: fn(usize) -> SimObjectId,
         pub object_id: fn(usize) -> SimObjectId,
         pub unregister_object: fn(usize),
+        pub clock_create: fn(u64, u64, bool) -> SimClockId,
+        pub clock_mono_ns: fn(SimClockId) -> u64,
+        pub clock_boot_ns: fn(SimClockId) -> u64,
+        pub clock_wall_ms: fn(SimClockId) -> u64,
+        pub clock_advance_to: fn(SimClockId, u64, Option<u64>),
+        pub clock_set_wall: fn(SimClockId, u64),
+        pub clock_wait_sleep: fn(SimClockId, u64, u64, bool) -> bool,
+        pub clock_arm_channel:
+            fn(SimClockId, u64, bool, &crate::readiness::Readies, u64) -> Option<(u64, u64)>,
+        pub clock_wait_idle: fn(SimClockId, u64, bool) -> bool,
+        pub clock_take_idle_answer: fn(SimClockId, u64) -> Option<u64>,
+        pub clock_cancel_wait: fn(SimClockId, u64),
+        pub clock_withdraw: fn(SimClockId),
+        pub clock_bind_telemetry: fn(SimClockId),
+        pub bind_sim_telemetry: fn(),
+        pub sim_telemetry_stamp: fn() -> Option<u64>,
     }
 
     thread_local! {
@@ -219,17 +241,32 @@ mod active {
     }
 
     #[inline(always)]
-    pub fn on_register_publish(reg_id: SimObjectId) {
-        on_crossing(CrossingPoint::after(
-            CrossingKind::RegisterPublish(reg_id),
-            Some(reg_id),
-        ));
+    pub fn on_register_new(root_addr: usize) -> SimObjectId {
+        register_object(root_addr).unwrap_or_default()
+    }
+
+    #[inline(always)]
+    pub fn on_register_publish(reg_id: SimObjectId, phase: CrossingPhase) {
+        on_crossing(CrossingPoint {
+            kind: CrossingKind::RegisterPublish(reg_id),
+            object: Some(reg_id),
+            phase,
+        });
     }
 
     #[inline(always)]
     pub fn on_register_read(reg_id: SimObjectId, phase: CrossingPhase) {
         on_crossing(CrossingPoint {
             kind: CrossingKind::RegisterRead(reg_id),
+            object: Some(reg_id),
+            phase,
+        });
+    }
+
+    #[inline(always)]
+    pub fn on_register_last_release(reg_id: SimObjectId, phase: CrossingPhase) {
+        on_crossing(CrossingPoint {
+            kind: CrossingKind::RegisterLastRelease(reg_id),
             object: Some(reg_id),
             phase,
         });
@@ -313,14 +350,129 @@ mod active {
             (hooks.unregister_object)(addr);
         }
     }
+
+    #[inline(always)]
+    pub fn clock_create(start_mono_ns: u64, start_wall_ms: u64, auto_advance: bool) -> SimClockId {
+        SIM_HOOKS.get().map_or(SimClockId(0), |hooks| {
+            (hooks.clock_create)(start_mono_ns, start_wall_ms, auto_advance)
+        })
+    }
+
+    #[inline(always)]
+    pub fn clock_mono_ns(clock: SimClockId) -> u64 {
+        SIM_HOOKS
+            .get()
+            .map_or(0, |hooks| (hooks.clock_mono_ns)(clock))
+    }
+
+    #[inline(always)]
+    pub fn clock_boot_ns(clock: SimClockId) -> u64 {
+        SIM_HOOKS
+            .get()
+            .map_or(0, |hooks| (hooks.clock_boot_ns)(clock))
+    }
+
+    #[inline(always)]
+    pub fn clock_wall_ms(clock: SimClockId) -> u64 {
+        SIM_HOOKS
+            .get()
+            .map_or(0, |hooks| (hooks.clock_wall_ms)(clock))
+    }
+
+    #[inline(always)]
+    pub fn clock_advance_to(clock: SimClockId, mono_ns: u64, boot_ns: Option<u64>) {
+        if let Some(hooks) = SIM_HOOKS.get() {
+            (hooks.clock_advance_to)(clock, mono_ns, boot_ns);
+        }
+    }
+
+    #[inline(always)]
+    pub fn clock_set_wall(clock: SimClockId, wall_ms: u64) {
+        if let Some(hooks) = SIM_HOOKS.get() {
+            (hooks.clock_set_wall)(clock, wall_ms);
+        }
+    }
+
+    #[inline(always)]
+    pub fn clock_wait_sleep(clock: SimClockId, deadline: u64, token: u64, wall: bool) -> bool {
+        SIM_HOOKS
+            .get()
+            .is_some_and(|hooks| (hooks.clock_wait_sleep)(clock, deadline, token, wall))
+    }
+
+    #[inline(always)]
+    pub fn clock_arm_channel(
+        clock: SimClockId,
+        deadline_ns: u64,
+        observed: bool,
+        readies: &crate::readiness::Readies,
+        token: u64,
+    ) -> Option<(u64, u64)> {
+        SIM_HOOKS.get().and_then(|hooks| {
+            (hooks.clock_arm_channel)(clock, deadline_ns, observed, readies, token)
+        })
+    }
+
+    #[inline(always)]
+    pub fn clock_wait_idle(clock: SimClockId, token: u64, armed_only: bool) -> bool {
+        SIM_HOOKS
+            .get()
+            .is_some_and(|hooks| (hooks.clock_wait_idle)(clock, token, armed_only))
+    }
+
+    #[inline(always)]
+    pub fn clock_take_idle_answer(clock: SimClockId, token: u64) -> Option<u64> {
+        SIM_HOOKS
+            .get()
+            .and_then(|hooks| (hooks.clock_take_idle_answer)(clock, token))
+    }
+
+    #[inline(always)]
+    pub fn clock_cancel_wait(clock: SimClockId, token: u64) {
+        if let Some(hooks) = SIM_HOOKS.get() {
+            (hooks.clock_cancel_wait)(clock, token);
+        }
+    }
+
+    #[inline(always)]
+    pub fn clock_withdraw(clock: SimClockId) {
+        if let Some(hooks) = SIM_HOOKS.get() {
+            (hooks.clock_withdraw)(clock);
+        }
+    }
+
+    #[inline(always)]
+    pub fn clock_bind_telemetry(clock: SimClockId) {
+        if let Some(hooks) = SIM_HOOKS.get() {
+            (hooks.clock_bind_telemetry)(clock);
+        }
+    }
+
+    #[inline(always)]
+    pub fn bind_sim_telemetry() {
+        if let Some(hooks) = SIM_HOOKS.get() {
+            (hooks.bind_sim_telemetry)();
+        }
+    }
+
+    #[inline(always)]
+    pub fn sim_telemetry_stamp() -> Option<u64> {
+        SIM_HOOKS
+            .get()
+            .and_then(|hooks| (hooks.sim_telemetry_stamp)())
+    }
 }
 
 #[cfg(feature = "sim-world")]
 pub use active::{
     SimArrival, SimHooks, SimHooksGuard, alloc_clock_id, alloc_event_seq, alloc_object_id,
-    alloc_unit_id, current_unit_id, enqueue_arrival, install_sim_hooks, intra_unit_task_seed,
-    is_active, now_world_ns, object_id, on_crossing, on_register_publish, on_register_read,
-    on_step_slice, on_unit_spawned, register_object, unit_id_for_key, unregister_object,
+    alloc_unit_id, bind_sim_telemetry, clock_advance_to, clock_arm_channel, clock_bind_telemetry,
+    clock_boot_ns, clock_cancel_wait, clock_create, clock_mono_ns, clock_set_wall,
+    clock_take_idle_answer, clock_wait_idle, clock_wait_sleep, clock_wall_ms, clock_withdraw,
+    current_unit_id, enqueue_arrival, install_sim_hooks, intra_unit_task_seed, is_active,
+    now_world_ns, object_id, on_crossing, on_register_last_release, on_register_new,
+    on_register_publish, on_register_read, on_step_slice, on_unit_spawned, register_object,
+    sim_telemetry_stamp, unit_id_for_key, unregister_object,
 };
 
 #[cfg(not(feature = "sim-world"))]
@@ -335,11 +487,21 @@ pub fn on_crossing(_point: CrossingPoint) {}
 
 #[cfg(not(feature = "sim-world"))]
 #[inline(always)]
-pub fn on_register_publish(_reg_id: SimObjectId) {}
+pub const fn on_register_new(_root_addr: usize) -> SimObjectId {
+    SimObjectId(0)
+}
+
+#[cfg(not(feature = "sim-world"))]
+#[inline(always)]
+pub fn on_register_publish(_reg_id: SimObjectId, _phase: CrossingPhase) {}
 
 #[cfg(not(feature = "sim-world"))]
 #[inline(always)]
 pub fn on_register_read(_reg_id: SimObjectId, _phase: CrossingPhase) {}
+
+#[cfg(not(feature = "sim-world"))]
+#[inline(always)]
+pub fn on_register_last_release(_reg_id: SimObjectId, _phase: CrossingPhase) {}
 
 #[cfg(not(feature = "sim-world"))]
 #[inline(always)]
@@ -403,6 +565,99 @@ pub const fn object_id(_addr: usize) -> Option<SimObjectId> {
 #[inline(always)]
 pub fn unregister_object(_addr: usize) {}
 
+#[cfg(not(feature = "sim-world"))]
+#[inline(always)]
+pub const fn clock_create(
+    _start_mono_ns: u64,
+    _start_wall_ms: u64,
+    _auto_advance: bool,
+) -> SimClockId {
+    SimClockId(0)
+}
+
+#[cfg(not(feature = "sim-world"))]
+#[inline(always)]
+pub const fn clock_mono_ns(_clock: SimClockId) -> u64 {
+    0
+}
+
+#[cfg(not(feature = "sim-world"))]
+#[inline(always)]
+pub const fn clock_boot_ns(_clock: SimClockId) -> u64 {
+    0
+}
+
+#[cfg(not(feature = "sim-world"))]
+#[inline(always)]
+pub const fn clock_wall_ms(_clock: SimClockId) -> u64 {
+    0
+}
+
+#[cfg(not(feature = "sim-world"))]
+#[inline(always)]
+pub fn clock_advance_to(_clock: SimClockId, _mono_ns: u64, _boot_ns: Option<u64>) {}
+
+#[cfg(not(feature = "sim-world"))]
+#[inline(always)]
+pub fn clock_set_wall(_clock: SimClockId, _wall_ms: u64) {}
+
+#[cfg(not(feature = "sim-world"))]
+#[inline(always)]
+pub const fn clock_wait_sleep(
+    _clock: SimClockId,
+    _deadline: u64,
+    _token: u64,
+    _wall: bool,
+) -> bool {
+    false
+}
+
+#[cfg(not(feature = "sim-world"))]
+#[inline(always)]
+pub const fn clock_arm_channel(
+    _clock: SimClockId,
+    _deadline_ns: u64,
+    _observed: bool,
+    _readies: &crate::readiness::Readies,
+    _token: u64,
+) -> Option<(u64, u64)> {
+    None
+}
+
+#[cfg(not(feature = "sim-world"))]
+#[inline(always)]
+pub const fn clock_wait_idle(_clock: SimClockId, _token: u64, _armed_only: bool) -> bool {
+    false
+}
+
+#[cfg(not(feature = "sim-world"))]
+#[inline(always)]
+pub const fn clock_take_idle_answer(_clock: SimClockId, _token: u64) -> Option<u64> {
+    None
+}
+
+#[cfg(not(feature = "sim-world"))]
+#[inline(always)]
+pub fn clock_cancel_wait(_clock: SimClockId, _token: u64) {}
+
+#[cfg(not(feature = "sim-world"))]
+#[inline(always)]
+pub fn clock_withdraw(_clock: SimClockId) {}
+
+#[cfg(not(feature = "sim-world"))]
+#[inline(always)]
+pub fn clock_bind_telemetry(_clock: SimClockId) {}
+
+#[cfg(not(feature = "sim-world"))]
+#[inline(always)]
+pub fn bind_sim_telemetry() {}
+
+#[cfg(not(feature = "sim-world"))]
+#[inline(always)]
+pub const fn sim_telemetry_stamp() -> Option<u64> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -415,10 +670,15 @@ mod tests {
         assert_eq!(alloc_clock_id(), None);
         assert_eq!(alloc_event_seq(), None);
         assert_eq!(now_world_ns(), None);
-        on_register_publish(SimObjectId(1));
+        assert_eq!(on_register_new(0x1000), SimObjectId(0));
+        on_register_publish(SimObjectId(1), CrossingPhase::Before);
+        on_register_publish(SimObjectId(1), CrossingPhase::After);
         on_register_read(SimObjectId(1), CrossingPhase::Before);
         on_register_read(SimObjectId(1), CrossingPhase::After);
+        on_register_last_release(SimObjectId(1), CrossingPhase::Before);
+        on_register_last_release(SimObjectId(1), CrossingPhase::After);
         on_step_slice();
+        assert_eq!(sim_telemetry_stamp(), None);
     }
 
     #[test]

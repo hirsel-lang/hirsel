@@ -1,6 +1,10 @@
 /// Scheduler timestamps use the maximal deadline when the host clock refuses a sample.
 #[inline(never)]
 pub fn monotonic_ns() -> u64 {
+    #[cfg(feature = "sim-world")]
+    if let Some(now) = crate::sim_hooks::now_world_ns() {
+        return now;
+    }
     crate::host::clock::monotonic_ns().unwrap_or(u64::MAX)
 }
 

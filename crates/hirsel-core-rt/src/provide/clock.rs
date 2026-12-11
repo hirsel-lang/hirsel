@@ -23,6 +23,12 @@ unsafe fn retire_deadline(provider: &Provider, token: u64) {
             unreachable!("a Clock designates a clock cell");
         };
         let mut clock = lock(clock);
+        if hirsel_rt_kernel::sim_hooks::is_active() {
+            let clock_id = clock.id;
+            drop(clock);
+            hirsel_rt_kernel::sim_hooks::clock_cancel_wait(clock_id, token);
+            return;
+        }
         clock.timers.retain(|&(_, _, t)| t != token);
         drop(clock);
         lock(&quiet::AUTO_TIMERS).remove(&token);
@@ -46,12 +52,26 @@ pub(super) fn wait_sleep(
 ) -> Wait {
     let at = deadline(request);
     let mut clock = lock(clock);
+    if !live(state, request.handle) {
+        return Wait::default();
+    }
+    if hirsel_rt_kernel::sim_hooks::is_active() {
+        let clock_id = clock.id;
+        drop(clock);
+        if hirsel_rt_kernel::sim_hooks::clock_wait_sleep(clock_id, at, token, wall) {
+            return Wait::default();
+        }
+        return Wait {
+            kind: WAIT_PARK,
+            deadline_ns: 0,
+        };
+    }
     let reached = if wall {
         at <= clock.wall
     } else {
         at <= clock.mono
     };
-    if reached || !live(state, request.handle) {
+    if reached {
         return Wait::default();
     }
     let auto = clock.auto_advance;
@@ -71,6 +91,82 @@ pub(super) fn wait_sleep(
         kind: WAIT_PARK,
         deadline_ns: 0,
     }
+}
+
+pub(super) fn wait_idle(
+    state: *mut u8,
+    clock: &Mutex<ClockCell>,
+    request: &Request,
+    token: u64,
+) -> Wait {
+    let mut clock = lock(clock);
+    if !live(state, request.handle) {
+        return Wait::default();
+    }
+    if hirsel_rt_kernel::sim_hooks::is_active() {
+        let clock_id = clock.id;
+        drop(clock);
+        if hirsel_rt_kernel::sim_hooks::clock_wait_idle(clock_id, token, request.mode == IDLE_ARMED)
+        {
+            return Wait::default();
+        }
+        return park();
+    }
+    if let Some(i) = clock.idle.iter().position(|&(t, _, _)| t == token) {
+        if clock.idle[i].1 {
+            clock.idle.remove(i);
+            return Wait::default();
+        }
+    } else {
+        clock.idle.push((token, false, request.mode == IDLE_ARMED));
+        register(&IDLE, token, state);
+    }
+    park()
+}
+
+pub(super) fn issue_read(
+    state: *mut u8,
+    clock: &Mutex<ClockCell>,
+    request: &Request,
+    token: u64,
+) -> Outcome {
+    let mut outcome = Outcome::default();
+    // A withdrawn cell's reads fail under the lock its withdrawal holds.
+    let clock = lock(clock);
+    if !live(state, request.handle) {
+        return WITHDRAWN;
+    }
+    if hirsel_rt_kernel::sim_hooks::is_active() {
+        let clock_id = clock.id;
+        drop(clock);
+        match request.operation {
+            MONO_NS => outcome.value = hirsel_rt_kernel::sim_hooks::clock_mono_ns(clock_id),
+            BOOT_NS => outcome.value = hirsel_rt_kernel::sim_hooks::clock_boot_ns(clock_id),
+            WALL_MS => outcome.value = hirsel_rt_kernel::sim_hooks::clock_wall_ms(clock_id),
+            _ => {
+                if let Some(at) =
+                    hirsel_rt_kernel::sim_hooks::clock_take_idle_answer(clock_id, token)
+                {
+                    outcome.value = at;
+                    outcome.written = 1;
+                }
+            }
+        }
+    } else {
+        match request.operation {
+            MONO_NS => outcome.value = clock.mono,
+            BOOT_NS => outcome.value = clock.boot,
+            WALL_MS => outcome.value = clock.wall,
+            // The earliest deadline a task still waits on, if any.
+            _ => {
+                if let Some(at) = clock.next_deadline() {
+                    outcome.value = at;
+                    outcome.written = 1;
+                }
+            }
+        }
+    }
+    outcome
 }
 
 /// The clock and deadline from the served call's adapter (NOTES 35).
@@ -164,12 +260,20 @@ pub unsafe extern "C" fn hirsel_core_entry_sim_clock(
         }))
     });
     // The first SimClock entry cell stamps a SimTelemetry sink.
-    let _ = SIM_TELEMETRY_CLOCK.compare_exchange(
-        0,
-        provider.0.state as usize,
-        std::sync::atomic::Ordering::Relaxed,
-        std::sync::atomic::Ordering::Relaxed,
-    );
+    if hirsel_rt_kernel::sim_hooks::is_active() {
+        // SAFETY: `add_entry` placed a pinned `Cell::Clock` slot.
+        if let Cell::Clock(clock) = unsafe { cell(provider.0.state) } {
+            let clock_id = lock(clock).id;
+            hirsel_rt_kernel::sim_hooks::clock_bind_telemetry(clock_id);
+        }
+    } else {
+        let _ = SIM_TELEMETRY_CLOCK.compare_exchange(
+            0,
+            provider.0.state as usize,
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
     let grants = cells.designate(files, provider, None);
     #[cfg(feature = "record")]
     {
@@ -188,6 +292,9 @@ pub(super) static SIM_TELEMETRY_CLOCK: std::sync::atomic::AtomicUsize =
 /// A `SimTelemetry` stamp: the bound SimClock's monotonic reading, or 0 for a test
 /// that takes no SimClock. Never the host clock.
 fn sim_telemetry_stamp() -> u64 {
+    if hirsel_rt_kernel::sim_hooks::is_active() {
+        return hirsel_rt_kernel::sim_hooks::sim_telemetry_stamp().unwrap_or(0);
+    }
     let state = SIM_TELEMETRY_CLOCK.load(std::sync::atomic::Ordering::Relaxed);
     if state == 0 {
         return 0;
@@ -212,7 +319,11 @@ pub unsafe extern "C" fn hirsel_core_entry_sim_telemetry(
     _context: *mut Context,
     granted: u64,
 ) -> u64 {
-    hirsel_rt_kernel::telemetry::bind_sim(sim_telemetry_stamp);
+    if hirsel_rt_kernel::sim_hooks::is_active() {
+        hirsel_rt_kernel::sim_hooks::bind_sim_telemetry();
+    } else {
+        hirsel_rt_kernel::telemetry::bind_sim(sim_telemetry_stamp);
+    }
     granted
 }
 
@@ -356,7 +467,39 @@ unsafe fn channel_clock_arm(
 ) -> Option<channel_clock::Arm> {
     // SAFETY: the provided capability pins the clock slot through the wait.
     let mut clock = unsafe { lock(&*clock_cell(this)) };
-    let passed = at <= clock.mono || !live(this.1, this.2);
+    if !live(this.1, this.2) {
+        if !observed {
+            return None;
+        }
+        let sequence = match clock.try_next_registration() {
+            Ok(sequence) => sequence,
+            Err(stop) => {
+                drop(clock);
+                hirsel_rt_kernel::run_stop::raise(stop)
+            }
+        };
+        let key = (at, sequence);
+        readies.push(token);
+        return Some(channel_clock::Arm::new(
+            this.0,
+            key,
+            token,
+            channel_clock_retire,
+        ));
+    }
+    if hirsel_rt_kernel::sim_hooks::is_active() {
+        let clock_id = clock.id;
+        drop(clock);
+        let key =
+            hirsel_rt_kernel::sim_hooks::clock_arm_channel(clock_id, at, observed, readies, token)?;
+        return Some(channel_clock::Arm::new(
+            this.0,
+            key,
+            token,
+            channel_clock_retire,
+        ));
+    }
+    let passed = at <= clock.mono;
     if passed && !observed {
         return None;
     }
@@ -395,6 +538,12 @@ unsafe fn channel_clock_retire(
     readies: &hirsel_rt_kernel::readiness::Readies,
 ) {
     let clock = unsafe { &*cell.cast::<Mutex<ClockCell>>() };
+    if hirsel_rt_kernel::sim_hooks::is_active() {
+        let clock_id = lock(clock).id;
+        hirsel_rt_kernel::sim_hooks::clock_cancel_wait(clock_id, token);
+        readies.withdraw(token);
+        return;
+    }
     lock(clock).channel_timers.retire(key, readies, token);
     lock(&quiet::AUTO_TIMERS).remove(&token);
 }
@@ -456,6 +605,12 @@ unsafe fn advance(
         // SAFETY: forwarded.
         return unsafe { withdrawn(context, site) };
     }
+    if hirsel_rt_kernel::sim_hooks::is_active() {
+        let clock_id = clock.id;
+        drop(clock);
+        hirsel_rt_kernel::sim_hooks::clock_advance_to(clock_id, mono, boot);
+        return Outcome::default();
+    }
     let before = clock.mono;
     clock.mono = clock.mono.max(mono);
     clock.boot = match boot {
@@ -516,6 +671,12 @@ pub unsafe extern "C" fn hirsel_core_clock_set_wall(
             drop(clock);
             // SAFETY: forwarded.
             return unsafe { withdrawn(context, site) };
+        }
+        if hirsel_rt_kernel::sim_hooks::is_active() {
+            let clock_id = clock.id;
+            drop(clock);
+            hirsel_rt_kernel::sim_hooks::clock_set_wall(clock_id, wall);
+            return Outcome::default();
         }
         clock.wall = wall;
         clock.wall_timers.retain(|&(at, token)| {
