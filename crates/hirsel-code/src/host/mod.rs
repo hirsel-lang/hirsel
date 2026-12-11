@@ -1,4 +1,5 @@
 //! How this host reserves, protects, writes and publishes code pages.
+pub(crate) mod backing;
 #[cfg(target_os = "ios")]
 mod ios;
 #[cfg(target_os = "linux")]

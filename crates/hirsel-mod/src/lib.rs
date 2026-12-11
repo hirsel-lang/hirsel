@@ -22,7 +22,9 @@ mod read;
 mod rows;
 pub mod slab;
 mod write;
-pub use assemble::{Assembly, Refused, Source, Verified, assemble, named};
+pub use assemble::{
+    Assembly, FileAssembly, Refused, Source, Verified, VerifiedFile, assemble, assemble_file, named,
+};
 pub use geometry::{BLOCK, Block, Density, File, Geometry, Part, SectionId};
 pub use write::{Dirty, ModuleFile, TextBand, WriteState, Written};
 

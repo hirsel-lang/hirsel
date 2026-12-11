@@ -2,11 +2,12 @@
 //! claims, and [`assemble`] reads and checks only the blocks a verified base of
 //! the same pool does not already hold.
 
-use crate::geometry::{DIGEST, File, block_digest, composed, front_lengths, read_front};
+use crate::geometry::{DIGEST, File, SectionId, block_digest, composed, front_lengths, read_front};
 use crate::{HEADER, Header, Malformed};
 use hirsel_core_ids::ContentHash;
 use std::collections::HashMap;
 use std::io;
+use std::os::unix::fs::FileExt;
 
 /// Where a module's bytes are read from: a file at offsets, or bytes in memory.
 pub trait Source {
@@ -217,6 +218,212 @@ pub fn assemble(
     Ok(Assembly {
         module: Verified {
             bytes,
+            digest: expected,
+        },
+        read,
+        reused,
+    })
+}
+
+/// A module's verified file bytes held in a private backing file rather than in
+/// anonymous heap memory. Only [`assemble_file`] makes one, so a `VerifiedFile`
+/// is the proof that a later [`assemble_file`] may keep its unchanged blocks
+/// without reading them from the caller's source again.
+pub struct VerifiedFile {
+    file: std::fs::File,
+    len: usize,
+    digest: ContentHash,
+}
+
+impl VerifiedFile {
+    pub fn file(&self) -> &std::fs::File {
+        &self.file
+    }
+    pub fn len(&self) -> usize {
+        self.len
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    pub fn digest(&self) -> ContentHash {
+        self.digest
+    }
+}
+
+impl std::fmt::Debug for VerifiedFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VerifiedFile")
+            .field("digest", &self.digest)
+            .field("len", &self.len)
+            .finish()
+    }
+}
+
+/// What [`assemble_file`] did.
+#[derive(Debug)]
+pub struct FileAssembly {
+    pub module: VerifiedFile,
+    /// The blocks read from the source and hashed.
+    pub read: usize,
+    /// The blocks kept from the base file.
+    pub reused: usize,
+}
+
+const STREAM_CHUNK_BYTES: usize = 4 << 20;
+const SPARSE_PAGE_BYTES: usize = 4096;
+
+fn read_held_blocks(
+    file: &std::fs::File,
+) -> io::Result<HashMap<(SectionId, u32), (u64, u32, [u8; DIGEST])>> {
+    let mut head = vec![0u8; HEADER];
+    file.read_exact_at(&mut head, 0)?;
+    let (geometry_len, _) = front_lengths(&head);
+    head.resize(HEADER + geometry_len, 0);
+    file.read_exact_at(&mut head[HEADER..], HEADER as u64)?;
+    let (_, held) = read_front(&head).expect("a verified module has a well-formed front");
+    let mut table = vec![0u8; DIGEST * held.blocks];
+    file.read_exact_at(&mut table, held.front as u64)?;
+    Ok(held
+        .blocks()
+        .zip(table.chunks_exact(DIGEST))
+        .map(|((id, index, offset, len), digest)| {
+            let digest: [u8; DIGEST] = digest.try_into().unwrap();
+            ((id, index), (offset, len, digest))
+        })
+        .collect())
+}
+
+fn zero_range_at(file: &std::fs::File, start: usize, end: usize) -> io::Result<()> {
+    if start >= end {
+        return Ok(());
+    }
+    let zeros = [0u8; SPARSE_PAGE_BYTES];
+    let mut at = start;
+    while at < end {
+        let step = (end - at).min(zeros.len());
+        file.write_all_at(&zeros[..step], at as u64)?;
+        at += step;
+    }
+    Ok(())
+}
+
+/// Write `buf` at `offset` into a freshly created sparse file, skipping all-zero
+/// 4 KiB pages so edit-density slack consumes neither disk blocks nor page cache.
+fn write_sparse_at(file: &std::fs::File, buf: &[u8], offset: u64) -> io::Result<()> {
+    let mut at = 0usize;
+    while at < buf.len() {
+        let page_end = (at + SPARSE_PAGE_BYTES).min(buf.len());
+        if buf[at..page_end].iter().all(|&b| b == 0) {
+            at = page_end;
+            continue;
+        }
+        let run_start = at;
+        at = page_end;
+        while at < buf.len() {
+            let next_end = (at + SPARSE_PAGE_BYTES).min(buf.len());
+            if buf[at..next_end].iter().all(|&b| b == 0) {
+                break;
+            }
+            at = next_end;
+        }
+        file.write_all_at(&buf[run_start..at], offset + run_start as u64)?;
+    }
+    Ok(())
+}
+
+/// Stream the module `expected` names from `source` into `base` (when given) or
+/// a fresh backing file created by `create`.
+///
+/// The head and block table must compose to `expected` before any block is read
+/// or any file is created. Unchanged blocks whose `(section, index, offset, len,
+/// digest)` match `base` remain untouched in `base`'s file; every other block is
+/// read in bounded chunks, verified against its table entry, and written to the
+/// backing file. A refusal consumes `base`.
+pub fn assemble_file(
+    source: &(impl Source + ?Sized),
+    expected: ContentHash,
+    base: Option<VerifiedFile>,
+    create: impl FnOnce() -> io::Result<std::fs::File>,
+) -> Result<FileAssembly, Refused> {
+    let front = Front::read(source)?;
+    if composed(&front.bytes, &front.table) != expected {
+        return Err(Refused::Digest);
+    }
+    let file = front.file;
+    let (held, target, fresh) = match base {
+        Some(base) if base.digest == expected && base.len == file.len => {
+            return Ok(FileAssembly {
+                module: base,
+                read: 0,
+                reused: file.blocks,
+            });
+        }
+        Some(base) => (read_held_blocks(&base.file)?, base.file, false),
+        None => (HashMap::new(), create()?, true),
+    };
+    target.set_len(file.len as u64)?;
+    target.write_all_at(&front.bytes, 0)?;
+    target.write_all_at(&front.table, file.front as u64)?;
+    let table_end = file.front + front.table.len();
+    if !fresh {
+        zero_range_at(&target, table_end, file.sections[0].0)?;
+    }
+    let blocks: Vec<_> = file
+        .blocks()
+        .zip(front.table.chunks_exact(DIGEST))
+        .collect();
+    let kept = |&((id, index, offset, len), digest): &((_, u32, u64, u32), &[u8])| {
+        held.get(&(id, index))
+            .is_some_and(|held| (held.0, held.1, &held.2[..]) == (offset, len, digest))
+    };
+    let (mut read, mut reused) = (0, 0);
+    let mut buf = Vec::new();
+    let mut at = 0;
+    while at < blocks.len() {
+        if kept(&blocks[at]) {
+            reused += 1;
+            at += 1;
+            continue;
+        }
+        let run = blocks[at..].iter().take_while(|block| !kept(block)).count();
+        let mut cursor = at;
+        let run_end = at + run;
+        while cursor < run_end {
+            let from = blocks[cursor].0.2 as usize;
+            let mut step = 1usize;
+            while cursor + step < run_end {
+                let next = blocks[cursor + step].0;
+                let end = next.2 as usize + next.3 as usize;
+                if end - from > STREAM_CHUNK_BYTES {
+                    break;
+                }
+                step += 1;
+            }
+            let last = blocks[cursor + step - 1].0;
+            let to = last.2 as usize + last.3 as usize;
+            buf.resize(to - from, 0);
+            source.read_at(&mut buf, from as u64)?;
+            for &((id, index, offset, len), digest) in &blocks[cursor..cursor + step] {
+                let rel = offset as usize - from;
+                let block = &buf[rel..rel + len as usize];
+                if block_digest(id, index, offset, block).0 != digest {
+                    return Err(Refused::Digest);
+                }
+            }
+            if fresh {
+                write_sparse_at(&target, &buf, from as u64)?;
+            } else {
+                target.write_all_at(&buf, from as u64)?;
+            }
+            read += step;
+            cursor += step;
+        }
+        at = run_end;
+    }
+    Ok(FileAssembly {
+        module: VerifiedFile {
+            file: target,
+            len: file.len,
             digest: expected,
         },
         read,

@@ -1,9 +1,12 @@
 //! Laws of block admission: a module is assembled from a verified base plus the
 //! blocks it does not hold, and no byte the assembly did not check is returned.
 use super::image;
-use crate::{BLOCK, Density, Image, Refused, Source, Verified, assemble, named};
+use crate::{
+    BLOCK, Density, Image, Refused, Source, Verified, VerifiedFile, assemble, assemble_file, named,
+};
 use std::cell::Cell;
 use std::io;
+use std::os::unix::fs::FileExt;
 
 /// Bytes that count what is read from them.
 struct Counted<'a> {
@@ -139,4 +142,126 @@ fn another_digest_reads_no_block() {
     );
     let file = crate::Module::parse(&after).unwrap().geometry().file();
     assert_eq!(source.read.get(), (file.front + 32 * file.blocks) as u64);
+}
+
+fn temp_backing() -> io::Result<std::fs::File> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let path = std::env::temp_dir().join(format!(
+        "hirsel-mod-assemble-test-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)?;
+    let _ = std::fs::remove_file(&path);
+    Ok(file)
+}
+
+fn read_all(verified: &VerifiedFile) -> Vec<u8> {
+    let mut out = vec![0u8; verified.len()];
+    verified.file().read_exact_at(&mut out, 0).unwrap();
+    out
+}
+
+fn verified_file(bytes: &[u8]) -> VerifiedFile {
+    let (_, digest) = named(bytes).unwrap();
+    let cold = assemble_file(bytes, digest, None, temp_backing).unwrap();
+    assert_eq!(cold.reused, 0);
+    assert_eq!(read_all(&cold.module), bytes);
+    cold.module
+}
+
+#[test]
+fn assemble_file_edit_reads_only_changed_blocks_and_matches_bytes() {
+    let before = sized(8).encode();
+    let after = edited(8);
+    let (_, digest) = named(&after[..]).unwrap();
+    let source = Counted {
+        bytes: &after,
+        read: Cell::new(0),
+    };
+    let assembly =
+        assemble_file(&source, digest, Some(verified_file(&before)), temp_backing).unwrap();
+    assert_eq!(read_all(&assembly.module), after);
+    assert_eq!(assembly.module.digest(), crate::digest(&after));
+    assert_eq!(assembly.read, 1);
+    let file = crate::Module::parse(&after).unwrap().geometry().file();
+    assert_eq!(assembly.reused, file.blocks - 1);
+    let front_and_table = (file.front + 32 * file.blocks) as u64;
+    assert_eq!(source.read.get(), front_and_table + BLOCK as u64);
+}
+
+#[test]
+fn assemble_file_refuses_tampered_changed_block_and_preserves_unchanged_base() {
+    let before = sized(8).encode();
+    let after = edited(8);
+    let (_, digest) = named(&after[..]).unwrap();
+    let text = crate::Module::parse(&after)
+        .unwrap()
+        .geometry()
+        .file()
+        .sections[0]
+        .0;
+
+    let mut tampered_changed = after.clone();
+    tampered_changed[text + 2 * BLOCK + 6] ^= 1;
+    assert_eq!(
+        assemble_file(
+            &tampered_changed[..],
+            digest,
+            Some(verified_file(&before)),
+            temp_backing
+        )
+        .err(),
+        Some(Refused::Digest)
+    );
+
+    let mut tampered_unchanged = after.clone();
+    tampered_unchanged[text + 3] = 0xcc;
+    let assembly = assemble_file(
+        &tampered_unchanged[..],
+        digest,
+        Some(verified_file(&before)),
+        temp_backing,
+    )
+    .unwrap();
+    assert_eq!(read_all(&assembly.module), after);
+}
+
+#[test]
+fn assemble_file_overwrites_nonzero_block_with_zeros_on_edit() {
+    let before = sized(8).encode();
+    let mut zeroed_img = sized(8);
+    zeroed_img.text[2 * BLOCK..3 * BLOCK].fill(0);
+    let after = zeroed_img.encode();
+    let (_, digest) = named(&after[..]).unwrap();
+    let assembly = assemble_file(
+        &after[..],
+        digest,
+        Some(verified_file(&before)),
+        temp_backing,
+    )
+    .unwrap();
+    assert_eq!(assembly.read, 1);
+    assert_eq!(read_all(&assembly.module), after);
+}
+
+#[test]
+fn assemble_file_writes_zero_pages_sparsely() {
+    use std::os::unix::fs::MetadataExt;
+    let mut img = sized(64);
+    img.text.fill(0);
+    img.text[0] = 0xc3;
+    let bytes = img.encode();
+    let base = verified_file(&bytes);
+    let allocated = base.file().metadata().unwrap().blocks() * 512;
+    assert!(
+        allocated < (bytes.len() as u64) / 2,
+        "expected sparse backing file: allocated={allocated} bytes, logical={}",
+        bytes.len()
+    );
 }

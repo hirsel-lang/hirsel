@@ -243,11 +243,11 @@ struct Slab {
     /// digest. A generation owns the directory, so its last pin makes the next
     /// install of that digest cold.
     places: HashMap<ContentHash, serving::Place>,
-    /// The verified file bytes of the last edit-density serving install, while
+    /// The verified file backing of the last edit-density serving install, while
     /// its image is live and unquarantined: the base whose unchanged blocks the
-    /// next install takes without reading them. One per pool; retirement and
-    /// quarantine of its digest drop it.
-    base: Option<hirsel_mod::Verified>,
+    /// next install keeps without reading them again or pinning anonymous heap.
+    /// One per pool; retirement and quarantine of its digest drop it.
+    base: Option<hirsel_mod::VerifiedFile>,
 }
 
 struct Shared {

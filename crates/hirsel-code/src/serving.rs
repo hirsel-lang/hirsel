@@ -1,8 +1,13 @@
 //! Installation authority kept by the launcher that owns a serving pool.
+use super::host::backing;
 use super::{Bindings, Config, ContentHash, Installed, Loader, Refusal};
 
 use hirsel_mod::{Module, ServingRecipe};
 use std::sync::{Arc, Weak};
+
+#[cfg(test)]
+#[path = "tests/serving.rs"]
+mod tests;
 
 /// A live serving installation's checked directory, as `install_place` built it.
 pub(crate) struct Place {
@@ -209,25 +214,63 @@ impl ServingInstaller {
             });
             (base.filter(|_| pin.is_some()), pin)
         };
-        let assembly =
-            hirsel_mod::assemble(source, assembly_digest, base).map_err(
-                |refused| match refused {
-                    hirsel_mod::Refused::Digest => Refusal::NotAdmitted,
-                    hirsel_mod::Refused::Malformed(malformed) => Refusal::Malformed(malformed),
-                    hirsel_mod::Refused::Read(kind) => Refusal::Read(kind),
-                },
-            )?;
+        let map_refused = |refused| match refused {
+            hirsel_mod::Refused::Digest => Refusal::NotAdmitted,
+            hirsel_mod::Refused::Malformed(malformed) => Refusal::Malformed(malformed),
+            hirsel_mod::Refused::Read(kind) => Refusal::Read(kind),
+        };
+        let mut create_failed = false;
+        let assembled = hirsel_mod::assemble_file(source, assembly_digest, base, || {
+            backing::create_file().map_err(|err| {
+                create_failed = true;
+                err
+            })
+        });
+        let assembly = match assembled {
+            Ok(assembly) => assembly,
+            Err(hirsel_mod::Refused::Read(_)) if create_failed => {
+                // Restricted environments without a writable temporary directory still
+                // admit modules, without retaining heap bytes in `slab.base`.
+                let assembly =
+                    hirsel_mod::assemble(source, assembly_digest, None).map_err(map_refused)?;
+                drop(pin);
+                return self.place(recipe, assembly.module.bytes(), assembly_digest);
+            }
+            Err(refused) => return Err(map_refused(refused)),
+        };
         drop(pin);
-        let installation = self.place(recipe, assembly.module.bytes(), assembly_digest);
+        let mapped = backing::MappedFile::map(assembly.module.file(), assembly.module.len())
+            .map_err(|err| Refusal::Read(err.kind()))?;
+        let edit = hirsel_mod::Header::read(mapped.as_bytes())
+            .is_ok_and(|header| header.density == hirsel_mod::Density::Edit);
+        let installation = self.place(recipe, mapped.as_bytes(), assembly_digest);
+        drop(mapped);
+        backing::advise_cold(assembly.module.file());
         // The bytes are verified whatever the recipe checks said; a later take
         // uses them only while this digest's image is live.
-        let edit = hirsel_mod::Header::read(assembly.module.bytes())
-            .is_ok_and(|header| header.density == hirsel_mod::Density::Edit);
         let mut slab = self.loader.0.slab.lock().unwrap();
         if edit && !slab.quarantined.contains(&assembly_digest) {
             slab.base = Some(assembly.module);
         }
         installation
+    }
+
+    #[cfg(test)]
+    pub(crate) fn base_meta(&self) -> Option<(ContentHash, usize, Option<bool>)> {
+        self.loader
+            .0
+            .slab
+            .lock()
+            .unwrap()
+            .base
+            .as_ref()
+            .map(|base| {
+                (
+                    base.digest(),
+                    base.len(),
+                    backing::has_mapped_inode(base.file()),
+                )
+            })
     }
 
     fn place(

@@ -16,9 +16,13 @@ use std::time::Instant;
 /// The room `place` gave one install. Dropped before the install keeps it, it takes
 /// the room back, and a cohort the install opened never existed.
 struct Room<'a> {
+    shared: &'a Shared,
     slab: &'a mut Slab,
     /// Where the window's free space started before this install.
     before: Option<(usize, usize)>,
+    /// Writable `(text_offset, text_owned, data_offset, data_len)` mutated by this
+    /// install; restored to traps/zeros if dropped before `kept`.
+    written: Option<(usize, usize, usize, usize)>,
     cohort: u64,
     /// Whether this install opened the cohort.
     leads: bool,
@@ -29,6 +33,17 @@ impl Drop for Room<'_> {
     fn drop(&mut self) {
         if self.kept {
             return;
+        }
+        if let Some((at, owned, words, data_len)) = self.written {
+            self.shared.trap(at, at + owned);
+            if data_len > 0 {
+                let d = self.shared.data(words);
+                // SAFETY: `place` gave this install exclusive access to `[d, d + data_len)`
+                // inside the writable data window, and the slab lock is still held.
+                host::write(&mut || unsafe {
+                    std::ptr::write_bytes(d as *mut u8, 0, data_len);
+                });
+            }
         }
         let start = if self.leads {
             self.slab.open = None;
@@ -151,12 +166,14 @@ impl Loader {
         {
             return Err(Refusal::Unsupported);
         }
-        let (mut text, mut data) = (module.text().to_vec(), module.data().to_vec());
-        let bytes = (text.len() + data.len()) as u64;
+        let src_text = module.text();
+        let src_data = module.data();
+        let logical = src_text.len();
+        let data_len = src_data.len();
+        let bytes = (logical + data_len) as u64;
         if slab.installed + bytes > config.installed_bytes {
             return Err(Refusal::Capacity);
         }
-        let logical = text.len();
         #[cfg(target_arch = "aarch64")]
         let owned = logical.next_multiple_of(4);
         #[cfg(target_arch = "x86_64")]
@@ -167,53 +184,74 @@ impl Loader {
             .map(|window| (window.text.0, window.data.0));
         let opened = slab.open;
         let (at, words, cohort) = shared
-            .place(slab, (owned, aligns.0), (data.len(), aligns.1))
+            .place(slab, (owned, aligns.0), (data_len, aligns.1))
             .ok_or(Refusal::Capacity)?;
         let mut room = Room {
+            shared,
             before,
+            written: None,
             cohort,
             leads: slab.open != opened,
             kept: false,
             slab,
         };
         let (t, d) = (shared.text(at), shared.data(words));
-        for &(row, address) in &slots {
-            let at = 8 * row as usize;
-            data[at..at + 8].copy_from_slice(&(address as u64).to_le_bytes());
-        }
-        fixup::apply(
-            TARGET.arch(),
-            (&mut text, t as u64),
-            (&mut data, d as u64),
-            module.text_fixups(),
-            module.data_fixups(),
-        )
-        .map_err(Refusal::Fixup)?;
+        let writer_text = (shared.writer + at) as *mut u8;
+        let data_ptr = d as *mut u8;
+        room.written = Some((at, owned, words, data_len));
+        // SAFETY: `place` gave this install exclusive writable ranges in the text writer
+        // window and the Access::Write data window, disjoint from `module` and each other.
+        let mut fixup_result = Ok(());
+        host::write(&mut || unsafe {
+            if logical > 0 {
+                std::ptr::copy_nonoverlapping(src_text.as_ptr(), writer_text, logical);
+            }
+            if owned > logical {
+                std::ptr::write_bytes(writer_text.add(logical), 0, owned - logical);
+            }
+            if data_len > 0 {
+                std::ptr::copy_nonoverlapping(src_data.as_ptr(), data_ptr, data_len);
+            }
+            let text_dst = std::slice::from_raw_parts_mut(writer_text, logical);
+            let data_dst = std::slice::from_raw_parts_mut(data_ptr, data_len);
+            for &(row, address) in &slots {
+                let slot_off = 8 * row as usize;
+                data_dst[slot_off..slot_off + 8].copy_from_slice(&(address as u64).to_le_bytes());
+            }
+            fixup_result = fixup::apply(
+                TARGET.arch(),
+                (text_dst, t as u64),
+                (data_dst, d as u64),
+                module.text_fixups(),
+                module.data_fixups(),
+            );
+        });
+        fixup_result.map_err(Refusal::Fixup)?;
         // The data owner exists before any entry is published (PACK-9.7): an image
         // whose sites or literals a cause can outlive never installs without one.
         let literals = module.literals();
         let cause_data = match config.cause_data {
-            Some(ops) if !module.sites().is_empty() || !literals.is_empty() => Some(
-                (ops.create)(&data[literals.clone()], module.sites()).ok_or(Refusal::Capacity)?,
-            ),
+            Some(ops) if !module.sites().is_empty() || !literals.is_empty() => {
+                // SAFETY: `data_ptr..data_ptr + data_len` is Access::Write and exclusively ours.
+                let data_view = unsafe { std::slice::from_raw_parts(data_ptr, data_len) };
+                Some(
+                    (ops.create)(&data_view[literals.clone()], module.sites())
+                        .ok_or(Refusal::Capacity)?,
+                )
+            }
             _ => None,
         };
         if let Some(handle) = cause_data {
             if let Some(row) = cause_owner_row.filter(|row| slots.iter().any(|s| s.0 == *row)) {
-                let at = 8 * row as usize;
-                data[at..at + 8].copy_from_slice(&(handle.slot_addr as u64).to_le_bytes());
+                let slot_off = 8 * row as usize;
+                // SAFETY: `data_ptr..data_ptr + data_len` is exclusively ours in the open window.
+                host::write(&mut || unsafe {
+                    let data_dst = std::slice::from_raw_parts_mut(data_ptr, data_len);
+                    data_dst[slot_off..slot_off + 8]
+                        .copy_from_slice(&(handle.slot_addr as u64).to_le_bytes());
+                });
             }
         }
-        text.resize(owned, 0);
-        // SAFETY: `place` gave this image these writable ranges and nothing else holds them.
-        host::write(&mut || unsafe {
-            std::ptr::copy_nonoverlapping(
-                text.as_ptr(),
-                (shared.writer + at) as *mut u8,
-                text.len(),
-            );
-            std::ptr::copy_nonoverlapping(data.as_ptr(), d as *mut u8, data.len());
-        });
         let data_range = match cause_data {
             Some(handle) if handle.ro_literals_len != 0 => {
                 (words + literals.start, handle.ro_literals_len)
@@ -243,7 +281,7 @@ impl Loader {
                 digest,
                 cohort: Some(cohort),
                 text: (at, logical),
-                owned: text.len(),
+                owned,
                 data: data_range,
                 bytes,
                 retired: false,
