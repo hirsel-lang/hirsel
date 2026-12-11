@@ -127,8 +127,7 @@ fn expires(_id: u32, note: Note) -> Option[u64] {
 }
 
 pub fn schema(mut d: store.Declare) -> Result[Notes, store.Error] {
-    let value: std.codec.Codec[Note] = std.codec.of()
-    let mut notes = store.declare_table(mut d, "notes", std.codec.key_u32(), value)?
+    let mut notes: store.TableDecl[u32, Note] = store.declare_table(mut d, "notes")?
     store.expire_rows(mut d, mut notes, code.describe(expires))?
     store.finish(mut d, take notes)
 }

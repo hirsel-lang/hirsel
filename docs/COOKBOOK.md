@@ -410,7 +410,7 @@ fn store_table_and_index(clock: Clock, random: Random) -> Result[(), store.Error
   let mut db = store.memory(clock, random, opts)?
 
   let mut d = store.declare(db, Migrate)?
-  let mut td = store.declare_table(mut d, "accounts", std.codec.key_u64(), account_codec())?
+  let mut td = store.declare_table_with(mut d, "accounts", std.codec.key_u64(), account_codec())?
   let by_tier = store.index(mut d, mut td, "by_tier", Many, code.describe(account_tiers), std.codec.key_u64())?
   let accounts = store.finish(mut d, take td)?
   let _ = store.seal(mut db, take d)?
@@ -504,8 +504,7 @@ fn account_v1(mut _reads: store.Lookup, _env: (), take old: AccountV1) -> Result
 
 fn declare_accounts(mut d: store.Declare) -> Result[store.Table[u64, Account], store.Error] {
     store.evolve(mut d, "accounts", store.read_list(0, list.new()), (), code.describe(account_v1))?
-    let value: std.codec.Codec[Account] = std.codec.of()
-    let accounts = store.declare_table(mut d, "accounts", std.codec.key_u64(), value)?
+    let accounts: store.TableDecl[u64, Account] = store.declare_table(mut d, "accounts")?
     store.finish(mut d, take accounts)
 }
 ```
@@ -538,7 +537,7 @@ fn declare_owners(mut d: store.Declare, grants: store.Table[u64, Grant], orgs: s
     list.push(mut read, store.reads_table(orgs))
     store.seed_from(mut d, "owners-from-grants", grants, filled, store.read_list(1, read),
         Owners(owners: take owners, orgs: clone(orgs)), code.describe(owner_of))?
-    let table = store.declare_table(mut d, "owners", std.codec.key_string(), std.codec.of_u64())?
+    let table: store.TableDecl[String, u64] = store.declare_table(mut d, "owners")?
     store.finish(mut d, take table)
 }
 ```
@@ -991,9 +990,7 @@ pub opaque scoped type OnDoc[Op] { id: DocId }
 pub opaque scoped type InSpace[Op] { id: SpaceId }
 
 fn table[K: codec + key, V: codec](mut d: store.Declare, name: String) -> Result[store.Table[K, V], store.Error] {
-    let kc: std.codec.Key[K] = std.codec.key_of()
-    let value: std.codec.Codec[V] = std.codec.of()
-    let def = store.declare_table(mut d, name, take kc, take value)?
+    let def: store.TableDecl[K, V] = store.declare_table(mut d, name)?
     store.finish(mut d, take def)
 }
 

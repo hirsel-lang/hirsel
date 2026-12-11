@@ -166,7 +166,7 @@ The fork reseals the selected data under a new Store identity. The child has its
 Store resolves schema changes by comparing each table's append-only stored schema list against the candidate declaration:
 
 - **Compatible changes (zero rewrite):** Adding a field with a literal default (`bonus: u64 = 7`), appending a new enum variant last, or marking a retired field with `removed NAME: TYPE` appends a new schema number. Old rows keep their stored bytes and decode on read.
-- **Drops and renames:** Declare `store.former(mut d, "sessions")?` to drop a table and its rows, or `store.renamed(mut d, "accounts", "customers")?` above `declare_table(..., "customers", ...)` to keep rows under the new name. Both are idempotent once applied.
+- **Drops and renames:** Declare `store.former(mut d, "sessions")?` to drop a table and its rows, or `store.renamed(mut d, "accounts", "customers")?` above `declare_table(mut d, "customers")` to keep rows under the new name. Both are idempotent once applied.
 - **Rewrites and rekeys:** Use `store.evolve` with a `was` kept type to transform rows through a chain of typed hops, `store.compact` to normalize older schema numbers into one incarnation, or `store.former_table` + `store.seed_from_former` to backfill a rekeyed table.
 - **Offline rehearsal gate:** Run `hirsel store rehearse DIR --release EXE` (or `--snapshot FILE` from `hirsel store snapshot`) before deploying. It prints every `resolve`, `drop`, `rename` or `refuse` (`SE101`–`SE304`) with exact remedies, plus a `rollback:` verdict stating whether the previous release can still open the Store after activation.
 

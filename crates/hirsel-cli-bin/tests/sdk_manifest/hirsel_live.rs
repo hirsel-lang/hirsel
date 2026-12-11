@@ -40,10 +40,10 @@ pub type Handles: shareable + send {
 }
 
 pub fn schema(mut declaration: store.Declare) -> Result[Handles, store.Error] {
-    let ranked_decl = store.declare_table(mut declaration, "ranked", (std.codec.key_of() : std.codec.Key[(u32, std.codec.Desc[String])]), (std.codec.of() : std.codec.Codec[Item]))?
+    let ranked_decl: store.TableDecl[(u32, std.codec.Desc[String]), Item] = store.declare_table(mut declaration, "ranked")?
     let ranked = store.finish(mut declaration, take ranked_decl)?
     let counter = store.declare_cell(mut declaration, "counter", (std.codec.of() : std.codec.Codec[u64]))?
-    let notes_decl = store.declare_table(mut declaration, "notes", std.codec.key_u32(), (std.codec.of() : std.codec.Codec[Option[String]]))?
+    let notes_decl: store.TableDecl[u32, Option[String]] = store.declare_table(mut declaration, "notes")?
     let notes = store.finish(mut declaration, take notes_decl)?
     Ok(Handles(ranked: take ranked, counter: take counter, notes: take notes))
 }

@@ -50,10 +50,12 @@ runs it in one of three modes:
   catalog, with `Open`'s checks. The handles are read-only and carry no extractors.
 
 There is no describe mode. A describe launch runs `Migrate` on an empty memory store
-and reads the catalog it built. `declare_table(mut d, name, key, value)` returns a
-`TableDecl`. `index`, `covering` and `covering_row` add indexes to it, and
-`finish(mut d, take t)` seals it and returns the `Table`. A `TableDecl` that has not
-been sealed cannot be read or written, so a table without its indexes cannot exist.
+and reads the catalog it built. `declare_table(mut d, name)` returns a
+`TableDecl[K, V]` using `std.codec.key_of` and `std.codec.of` at those types.
+`declare_table_with(mut d, name, key, value)` accepts explicit codecs.
+`index`, `covering` and `covering_row` add indexes to the declaration.
+`finish(mut d, take t)` seals it and returns the `Table`. A `TableDecl` must be
+sealed before it can be read or written.
 Keys are written with `std.codec.key_of[K]()` ([codec.md](codec.md)), which covers
 `Desc[T]` for descending components.
 

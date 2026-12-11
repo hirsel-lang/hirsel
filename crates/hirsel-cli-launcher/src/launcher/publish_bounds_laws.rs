@@ -571,7 +571,7 @@ fn open_publish_assembly_refuses_pack7_violation() {
             "}\n",
             "fn schema(mut d: store.Declare) -> Result[Handles, store.Error] {\n",
             "    let codec: std.codec.Codec[u64] = std.codec.of()\n",
-            "    let declaration = store.declare_table(mut d, \"items\", std.codec.key_u64(), codec)?\n",
+            "    let declaration = store.declare_table_with(mut d, \"items\", std.codec.key_u64(), codec)?\n",
             "    Ok(Handles(table: store.finish(mut d, take declaration)?))\n",
             "}\n",
             "fn serve(_a: Args, _c: Clock, _r: Random) -> Result[(), Exit] {\n",

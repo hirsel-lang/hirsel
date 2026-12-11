@@ -228,7 +228,8 @@ pub type IndexKind: key + shareable + send = Many | Unique
 pub type Mode = Migrate | Open | Follower
 pub opaque type Declare                          // not send: the mode, the captured base, the staged catalog, the index registry being built, the names declared
 pub opaque type TableDecl[K, V]                  // not send: a table being declared; unusable for reads and writes until `finish`
-pub fn declare_table[K, V](mut d: Declare, name: String, take key: std.codec.Key[K], take value: std.codec.Codec[V]) -> Result[TableDecl[K, V], Error]
+pub fn declare_table[K: key, V: codec](mut d: Declare, name: String) -> Result[TableDecl[K, V], Error]
+pub fn declare_table_with[K, V](mut d: Declare, name: String, take key: std.codec.Key[K], take value: std.codec.Codec[V]) -> Result[TableDecl[K, V], Error]
 pub fn declare_seq_table[V](mut d: Declare, name: String, take value: std.codec.Codec[V]) -> Result[TableDecl[u64, V], Error]
 pub fn finish_seq[V](mut d: Declare, take t: TableDecl[u64, V]) -> Result[SeqTable[V], Error]
 pub fn seq_table_identity[V](t: SeqTable[V]) -> (StoreId, u32)
