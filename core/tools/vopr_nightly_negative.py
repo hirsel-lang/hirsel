@@ -9,7 +9,7 @@ import struct
 import subprocess
 
 from sim_campaign import CANARY, SEED, staged_libraries
-from store_crash_tests import compile_damage
+from store_crash_tests import compile_damage, run_fixture
 
 
 STORE_CONTROLS = {
@@ -60,10 +60,10 @@ def w2_control(args):
         args.work / "w2", "disk", "cranelift",
     )
     env = dict(os.environ)
-    clean = run([executable, "genesis", "0"], env=env, cwd=args.work)
+    clean = run_fixture([executable, "genesis", "0"], launch=run, env=env, cwd=args.work)
     if clean.returncode or not clean.stdout.startswith("cuts "):
         return clean, False
-    result = run([executable, "genesis", "false-ack"], env=env, cwd=args.work)
+    result = run_fixture([executable, "genesis", "false-ack"], launch=run, env=env, cwd=args.work)
     return result, (result.returncode == 33 and result.stderr.endswith(
         "W2 false ack: no durable creation, requiring new\nstore phase read: status 33\n"))
 

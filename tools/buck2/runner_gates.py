@@ -17,7 +17,7 @@ RUNNER_BASE_DATA = (
     '"core/programs/platform/hirsel.hcfg", "core/programs/store-crash/hirsel.hcfg", "core/programs/jwtbind/hirsel.hcfg", '
     '"core/tools/std_native.py", "core/tools/contract_exec.py", "core/tools/std_contracts.py", "tools/loopback_peer.py", '
     '"core/tools/store_tests.py", "core/tools/runner_count.c", "core/tools/store_crash_tests.py", '
-    '"core/tools/runner_crash.c", "core/tools/case_progress.py"]'
+    '"core/tools/runner_crash.c", "core/tools/fault_fixture.h", "core/tools/case_progress.py"]'
 )
 RUNNER_R0_DATA = RUNNER_BASE_DATA + ' + ["core/programs/runner/frame-vectors.json", "core/tools/runner_mark.c", "core/tools/store_crash.c"]'
 RUNNER_PLACES_ENV = {

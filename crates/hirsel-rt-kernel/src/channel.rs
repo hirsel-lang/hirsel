@@ -260,6 +260,16 @@ pub unsafe extern "C" fn hirsel_core_send(
     value: *mut u8,
     site: u64,
 ) -> Transfer {
+    #[cfg(all(hirsel_fault_laws, feature = "testing"))]
+    // SAFETY: this operation pins its live arguments through the point.
+    unsafe {
+        crate::fault_fixture::hit(
+            crate::fault_fixture::Point::BeforeChannelSend,
+            context,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
     // SAFETY: sender and pending input are pinned by the suspended caller.
     unsafe {
         loop {
@@ -352,6 +362,16 @@ pub unsafe extern "C" fn hirsel_core_receive(
     destination: *mut u8,
     site: u64,
 ) -> Transfer {
+    #[cfg(all(hirsel_fault_laws, feature = "testing"))]
+    // SAFETY: this operation pins its live arguments through the point.
+    unsafe {
+        crate::fault_fixture::hit(
+            crate::fault_fixture::Point::BeforeChannelReceive,
+            context,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
     // SAFETY: forwarded.
     unsafe { receive::<false>(context, ptr::null_mut(), channel, destination, site) }
 }

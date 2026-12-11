@@ -15,7 +15,7 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from std_native import ROOT
-from store_crash_tests import checked, compile_damage, count_cuts, entry_grants
+from store_crash_tests import checked, compile_damage, count_cuts, entry_grants, run_fixture
 from store_freeze_corpus import current_format
 from store_r6 import manifest_exists
 from store_tests import inputs
@@ -84,7 +84,7 @@ def build_scenario(args, source, build, store):
         command.append('--release')
     if args.cc:
         command += ['--cc', str(args.cc.resolve())]
-    built = checked(command, engine=args.engine, case=f'{args.name}:build-{build.name}')
+    built = checked(command, engine=args.engine, case=f'{args.name}:build-{build.name}', fixture=False)
     report = json.loads(built.stdout)['result'] or {}
     if not report.get('accepted') or not report.get('native', {}).get('linked'):
         raise RuntimeError(built.stdout)
@@ -185,7 +185,7 @@ def run_capture(args):
             case_id = f'{kind}-{scenario}-cut{cut}'
             dump_dir = stage / case_id
             run_env = dict(env, HIRSEL_W2_DUMP_DIR=str(dump_dir))
-            ran = subprocess.run(
+            ran = run_fixture(
                 [str(exe), scenario, str(cut)],
                 env=run_env, capture_output=True, text=True, timeout=300,
             )
@@ -255,7 +255,7 @@ def run_reopen(args):
         sample = next((c for c in cases if manifest_exists(saved / c['id'] / 'fs')), None)
         if sample is not None:
             run_env = dict(env, HIRSEL_W2_LOAD_DIR=str(saved / sample['id']))
-            ran = subprocess.run(
+            ran = run_fixture(
                 [str(bins[sample['kind']]), sample['scenario'], 'count'],
                 env=run_env, capture_output=True, text=True, timeout=300,
             )
@@ -281,7 +281,7 @@ def run_reopen(args):
             run_env = dict(env, HIRSEL_W2_LOAD_DIR=str(case_dir))
             exe = bins[case['kind']]
             try:
-                ran = subprocess.run(
+                ran = run_fixture(
                     [str(exe), case['scenario'], 'count'],
                     env=run_env, capture_output=True, text=True, timeout=300,
                 )

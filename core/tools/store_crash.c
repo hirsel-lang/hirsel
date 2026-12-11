@@ -1,8 +1,6 @@
 /* Compiled store crash tests. Durable state belongs to the existing Rust W2
  * FileSystem; this shim adapts the published provider ABI and runs three phases. */
-#include "hirsel_core_rt_host.h"
-#include "hirsel_core_rt_tasks.h"
-#include "hirsel_core_rt_sites.h"
+#include "fault_fixture.h"
 #include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -76,67 +74,42 @@ static struct {
     HirselCoreTask *worker;
     HirselCoreHostOutcome out[64];
 } parked;
-extern HirselCoreSpawn __real_hirsel_core_spawn(HirselCoreContext*,uint64_t,uint64_t,void*,HirselCoreTaskBody,HirselCoreTaskLayout,uint64_t);
-HirselCoreSpawn __wrap_hirsel_core_spawn(HirselCoreContext *ctx,uint64_t tasks,uint64_t bytes,void *input,HirselCoreTaskBody body,HirselCoreTaskLayout layout,uint64_t site) {
-    HirselCoreSpawn result=__real_hirsel_core_spawn(ctx,tasks,bytes,input,body,layout,site);
-    if(cancellation.enabled && cancellation.phase==1 && ctx==cancellation.root && !cancellation.owner) cancellation.owner=result.task;
-    return result;
-}
-typedef struct { HirselCoreTask *task; uint64_t requested, available; uint8_t status; } SpawnUnit;
-typedef struct SpawnEntry SpawnEntry;
-extern SpawnUnit __real_hirsel_core_spawn_unit(HirselCoreContext*,uint64_t,uint64_t,void*,const SpawnEntry*,uint64_t);
-SpawnUnit __wrap_hirsel_core_spawn_unit(HirselCoreContext *ctx,uint64_t tasks,uint64_t bytes,void *input,const SpawnEntry *entry,uint64_t site) {
-    SpawnUnit result=__real_hirsel_core_spawn_unit(ctx,tasks,bytes,input,entry,site);
-    if(parked.enabled && parked.phase==1 && result.task) {
-        if(parked.worker) abort();
-        parked.worker=result.task;
+static void task_point(uint8_t point,HirselCoreContext *ctx,HirselCoreTask *task,uint8_t detail) {
+    switch(point) {
+    case FAULT_TASK_SPAWNED:
+        if(cancellation.enabled && cancellation.phase==1 && ctx==cancellation.root && !cancellation.owner)
+            cancellation.owner=task;
+        break;
+    case FAULT_HELPER_SPAWNED:
+        if(parked.enabled && parked.phase==1) {
+            if(parked.worker) abort();
+            parked.worker=task;
+        }
+        break;
+    case FAULT_AFTER_CONN_SEND:
+        if(window.enabled && window.phase==1 && ctx==cancellation.root && window.issuing) {
+            window.issuing=0;
+            if(detail) window.issued++;
+        }
+        break;
+    case FAULT_BEFORE_JOIN:
+        cancel_wait(ctx);
+        if(parked.worker==task) parked.worker=NULL;
+        break;
+    case FAULT_BEFORE_HOST_OP:
+        /* Clock/random and witness output are not cancellable waits. */
+        if(detail!=10 && detail!=11 && detail!=12 && detail!=13 && detail!=18) cancel_wait(ctx);
+        break;
+    case FAULT_BEFORE_CHANNEL_SEND:
+    case FAULT_BEFORE_CHANNEL_RECEIVE:
+    case FAULT_BEFORE_HOST_RENAME:
+    case FAULT_BEFORE_HOST_AT:
+    case FAULT_BEFORE_HOST_STAT:
+        cancel_wait(ctx);
+        break;
+    default:
+        abort();
     }
-    return result;
-}
-extern HirselCoreHostOutcome __real_hirsel_core_host_op(HirselCoreContext*,uint8_t,uint64_t,HirselCoreBuffer*,uint8_t,uint64_t);
-HirselCoreHostOutcome __wrap_hirsel_core_host_op(HirselCoreContext *ctx,uint8_t op,uint64_t handle,HirselCoreBuffer *data,uint8_t mode,uint64_t site) {
-    /* Clock/random and witness output are not cancellable waits. */
-    if(op!=10 && op!=11 && op!=12 && op!=13 && op!=18) cancel_wait(ctx);
-    return __real_hirsel_core_host_op(ctx,op,handle,data,mode,site);
-}
-extern HirselCoreHostOutcome __real_hirsel_core_host_rename(HirselCoreContext*,uint64_t,HirselCoreBuffer*,HirselCoreBuffer*,uint64_t);
-HirselCoreHostOutcome __wrap_hirsel_core_host_rename(HirselCoreContext *ctx,uint64_t handle,HirselCoreBuffer *from,HirselCoreBuffer *to,uint64_t site) {
-    cancel_wait(ctx); return __real_hirsel_core_host_rename(ctx,handle,from,to,site);
-}
-extern HirselCoreHostOutcome __real_hirsel_core_host_at(HirselCoreContext*,uint8_t,uint64_t,uint64_t,HirselCoreBuffer*,uint64_t);
-HirselCoreHostOutcome __wrap_hirsel_core_host_at(HirselCoreContext *ctx,uint8_t op,uint64_t handle,uint64_t at,HirselCoreBuffer *data,uint64_t site) {
-    cancel_wait(ctx);
-    return __real_hirsel_core_host_at(ctx,op,handle,at,data,site);
-}
-extern HirselCoreStatOutcome __real_hirsel_core_host_stat(HirselCoreContext*,uint8_t,uint64_t,HirselCoreBuffer*,uint8_t,uint64_t);
-HirselCoreStatOutcome __wrap_hirsel_core_host_stat(HirselCoreContext *ctx,uint8_t op,uint64_t handle,HirselCoreBuffer *data,uint8_t mode,uint64_t site) {
-    cancel_wait(ctx);
-    return __real_hirsel_core_host_stat(ctx,op,handle,data,mode,site);
-}
-extern HirselCoreTransfer __real_hirsel_core_send(HirselCoreContext*,HirselCoreChannel*,void*,uint64_t);
-HirselCoreTransfer __wrap_hirsel_core_send(HirselCoreContext *ctx,HirselCoreChannel *channel,void *value,uint64_t site) {
-    cancel_wait(ctx);
-    return __real_hirsel_core_send(ctx,channel,value,site);
-}
-typedef struct { uint8_t outcome,status; } ConnSend;
-extern ConnSend __real_hirsel_core_conn_send(HirselCoreContext*,void*,void*,uint64_t,bool);
-ConnSend __wrap_hirsel_core_conn_send(HirselCoreContext *ctx,void *client,void *value,uint64_t site,bool wait) {
-    ConnSend sent=__real_hirsel_core_conn_send(ctx,client,value,site,wait);
-    if(window.enabled && window.phase==1 && ctx==cancellation.root && window.issuing) {
-        window.issuing=0;
-        if(!sent.status && !sent.outcome) window.issued++;
-    }
-    return sent;
-}
-extern HirselCoreTransfer __real_hirsel_core_receive(HirselCoreContext*,HirselCoreChannel*,void*,uint64_t);
-HirselCoreTransfer __wrap_hirsel_core_receive(HirselCoreContext *ctx,HirselCoreChannel *channel,void *value,uint64_t site) {
-    cancel_wait(ctx); return __real_hirsel_core_receive(ctx,channel,value,site);
-}
-extern HirselCoreJoin __real_hirsel_core_join(HirselCoreContext*,HirselCoreTask*,void*,uint64_t);
-HirselCoreJoin __wrap_hirsel_core_join(HirselCoreContext *ctx,HirselCoreTask *task,void *result,uint64_t site) {
-    cancel_wait(ctx);
-    if(parked.worker==task) parked.worker=NULL;
-    return __real_hirsel_core_join(ctx,task,result,site);
 }
 static uint8_t cancellation_entry(HirselCoreContext *ctx,const HirselCoreProcessConfig *config,HirselCoreMainResult *result) {
     cancellation.root=ctx;
@@ -602,13 +575,9 @@ static uint8_t run_crash(const HirselCoreOsConfig *input,HirselCoreEntry entry,i
     return run_crash_once(input,entry,units,scenario,raw_cut,0,1,2,UINT64_MAX);
 }
 
-uint8_t __wrap_hirsel_core_os_run_with_sources(const HirselCoreOsConfig *input,
-    const HirselCoreView *names,const HirselCoreSourceTable *sources,HirselCoreEntry entry) {
-    (void)names; (void)sources;
-    return run_crash(input,entry,0);
-}
-uint8_t __wrap_hirsel_core_os_run_with_units(const HirselCoreOsConfig *input,
-    const HirselCoreView *names,const HirselCoreSourceTable *sources,HirselCoreEntry entry,bool omit_digest) {
-    (void)names; (void)sources; (void)omit_digest;
-    return run_crash(input,entry,1);
+uint8_t hirsel_fault_law_fixture_start(const HirselCoreOsConfig *input,
+    const HirselCoreSourceTable *sources,HirselCoreEntry entry,bool units) {
+    (void)sources;
+    if(!hirsel_fault_law_task_points(task_point)) abort();
+    return run_crash(input,entry,units);
 }

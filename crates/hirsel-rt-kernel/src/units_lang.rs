@@ -300,7 +300,7 @@ pub unsafe fn unit() -> &'static mut LangUnit {
 pub type InboxH = ConnCore;
 
 pub mod client;
-pub use client::ClientH;
+pub use client::{ClientH, hirsel_core_conn_send};
 
 #[repr(C)]
 pub struct ConnNew {
@@ -405,23 +405,6 @@ pub struct SendOutcome {
     pub outcome: u8,
     /// 1: the task failed (`Cancelled` at the wait, or `Bounds`), x still its.
     pub status: u8,
-}
-
-/// `conn.send` (`wait`) and `conn.try_send`.
-/// # Safety
-/// A live client borrow and an initialized item of the connection's layout.
-#[unsafe(no_mangle)]
-#[expect(clippy::unreachable, reason = "a stackful send never parks")]
-pub unsafe extern "C" fn hirsel_core_conn_send(
-    context: *mut Context,
-    client: *mut ClientH,
-    value: *mut u8,
-    site: u64,
-    wait: bool,
-) -> SendOutcome {
-    // SAFETY: by the contract; the stackful form never parks returning.
-    unsafe { conn_send::<false>(context, client, value, site, wait, false) }
-        .unwrap_or_else(|| unreachable!())
 }
 
 /// The returnable form of `conn.send` (`RtOp::Returnable`): `word` is the
@@ -813,6 +796,9 @@ pub unsafe extern "C" fn hirsel_core_spawn_unit(
         if let Some(args) = replayed {
             u.ctx.wait_add();
             replay::spawn(u, k, hctx, terms, args, (input, x.owners()));
+            #[cfg(all(hirsel_fault_laws, feature = "testing"))]
+            // SAFETY: this operation pins its live arguments through the point.
+            crate::fault_fixture::hit(crate::fault_fixture::Point::HelperSpawned, context, task, 0);
             return SpawnUnit {
                 task,
                 requested: 0,
@@ -851,6 +837,9 @@ pub unsafe extern "C" fn hirsel_core_spawn_unit(
             unit_pins,
         );
         crate::units::spawn_language_job(job);
+        #[cfg(all(hirsel_fault_laws, feature = "testing"))]
+        // SAFETY: this operation pins its live arguments through the point.
+        crate::fault_fixture::hit(crate::fault_fixture::Point::HelperSpawned, context, task, 0);
         SpawnUnit {
             task,
             requested: 0,

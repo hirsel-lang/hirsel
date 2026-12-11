@@ -1,4 +1,5 @@
-use super::{Arc, Client, ConnCore};
+use super::{Arc, Client, ConnCore, SendOutcome, conn_send};
+use crate::Context;
 
 /// Opaque guest send capability. Serving uses the counted channel address.
 /// Recording gives each cloned capability an identity for its own CLOSE frame.
@@ -47,4 +48,32 @@ impl ClientH {
             Client(unsafe { Arc::from_raw(handle.cast()) })
         }
     }
+}
+
+/// `conn.send` (`wait`) and `conn.try_send`.
+/// # Safety
+/// A live client borrow and an initialized item of the connection's layout.
+#[unsafe(no_mangle)]
+#[expect(clippy::unreachable, reason = "a stackful send never parks")]
+pub unsafe extern "C" fn hirsel_core_conn_send(
+    context: *mut Context,
+    client: *mut ClientH,
+    value: *mut u8,
+    site: u64,
+    wait: bool,
+) -> SendOutcome {
+    // SAFETY: by the contract; the stackful form never parks returning.
+    let sent = unsafe { conn_send::<false>(context, client, value, site, wait, false) }
+        .unwrap_or_else(|| unreachable!());
+    #[cfg(all(hirsel_fault_laws, feature = "testing"))]
+    // SAFETY: this operation pins its live arguments through the point.
+    unsafe {
+        crate::fault_fixture::hit(
+            crate::fault_fixture::Point::AfterConnSend,
+            context,
+            std::ptr::null_mut(),
+            u8::from(sent.status == 0 && sent.outcome == 0),
+        )
+    };
+    sent
 }

@@ -924,3 +924,39 @@ pub(super) fn note_image_slot_selected(launch: &Metadata) {
         hirsel_rt_kernel::wake_phases::record_phase(None, "image_slot_selected");
     }
 }
+
+/// A test process's replacement for an OS launch's `hirsel_core_run`.
+#[cfg(feature = "testing")]
+type Launch = unsafe extern "C" fn(*const super::Config, super::Entry) -> u8;
+#[cfg(feature = "testing")]
+static LAUNCH: std::sync::OnceLock<Launch> = std::sync::OnceLock::new();
+
+/// Route a test process's OS launches (an ordinary run without a checked
+/// foreign interface, and a recording) through `launch`, which receives the
+/// launch's Config and entry and runs them itself, with its own providers,
+/// observers or chooser, through `hirsel_core_run`. A C test object registers
+/// it from a constructor: `--wrap=hirsel_core_run` cannot reach these calls,
+/// which the runtime archive resolves internally. Set once; a second call
+/// returns false.
+#[cfg(feature = "testing")]
+#[unsafe(no_mangle)]
+pub extern "C" fn hirsel_core_test_set_launch(launch: Launch) -> bool {
+    LAUNCH.set(launch).is_ok()
+}
+
+/// An OS launch's run: the registered test launch, else `run`.
+/// # Safety
+/// As hirsel_core_run.
+pub unsafe fn launch_with(
+    config: &super::Config,
+    entry: super::Entry,
+    run: unsafe fn(&super::Config, super::Entry) -> u8,
+) -> u8 {
+    #[cfg(feature = "testing")]
+    if let Some(launch) = LAUNCH.get() {
+        // SAFETY: the launch takes this call's pinned Config and entry.
+        return unsafe { launch(config, entry) };
+    }
+    // SAFETY: forwarded caller contract.
+    unsafe { run(config, entry) }
+}

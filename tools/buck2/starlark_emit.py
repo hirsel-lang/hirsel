@@ -316,7 +316,7 @@ def emit_core_and_tool_script_gates(out: list[str], std_schema_vectors: str, emi
         '"core/tools/store_tests.py", "core/tools/std_native.py", "core/tools/contract_exec.py", '
         '"core/tools/std_contracts.py", "tools/loopback_peer.py", "core/tools/case_progress.py"]'
     )
-    store_crash_data = store_common_data + ' + ["core/tools/store_crash_tests.py", "core/tools/store_crash.c"]'
+    store_crash_data = store_common_data + ' + ["core/tools/store_crash_tests.py", "core/tools/store_crash.c", "core/tools/fault_fixture.h"]'
     # Native package resolution captures every member's sources and Foreign files.
     store_s1_data = Raw(store_common_data + ' + glob(["core/programs/**/hirsel.hcfg", '
                         '"core/programs/**/*.hirsel", "core/programs/ffi_laws/*.a", "core/programs/wasm_laws/*.wasm", '

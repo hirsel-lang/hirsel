@@ -10,7 +10,6 @@ import os
 from pathlib import Path
 import re
 import shutil
-import subprocess
 import sys
 import tempfile
 import time
@@ -21,6 +20,7 @@ from store_crash_tests import (
     SECTOR_KINDS,
     SECTOR_SEEDS,
     build_crash,
+    run_fixture,
     count_cuts,
 )
 from store_tests import crash_inputs
@@ -147,7 +147,7 @@ def run_one_workload(task):
     scenario = workload_name(seq)
     env = dict(os.environ)
     trace_env = dict(env, HIRSEL_W2_TRACE_CUTS='1')
-    ran = subprocess.run([executable, scenario, 'count'], env=trace_env,
+    ran = run_fixture([executable, scenario, 'count'], env=trace_env,
                          capture_output=True, text=True, timeout=300)
     match = re.fullmatch(r'cuts ([0-9]+)\n', ran.stdout)
     if ran.returncode != 0 or match is None or int(match[1]) == 0:
@@ -162,7 +162,7 @@ def run_one_workload(task):
     failures = []
     clean_cuts = 0
     for cut in range(count + 1):
-        res = subprocess.run([executable, scenario, str(cut)], env=env,
+        res = run_fixture([executable, scenario, str(cut)], env=env,
                              capture_output=True, text=True, timeout=300)
         clean_cuts += 1
         if res.returncode != 0:
@@ -178,7 +178,7 @@ def run_one_workload(task):
         ]
         for seed in range(damage_seeds):
             for cut, kind in cuts:
-                res = subprocess.run([executable, scenario, str(cut), '0', str(seed)], env=env,
+                res = run_fixture([executable, scenario, str(cut), '0', str(seed)], env=env,
                                      capture_output=True, text=True, timeout=300)
                 sector_cuts += 1
                 if res.returncode != 0:

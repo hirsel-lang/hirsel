@@ -31,6 +31,8 @@ pub mod data_decode;
 pub mod entry;
 pub mod execution;
 pub mod extent;
+#[cfg(all(hirsel_fault_laws, feature = "testing"))]
+pub mod fault_fixture;
 pub mod fiber;
 pub mod foreign;
 pub mod frame_list;

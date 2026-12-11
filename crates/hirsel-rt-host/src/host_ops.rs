@@ -174,6 +174,16 @@ pub unsafe extern "C" fn hirsel_core_host_op(
     mode: u8,
     site: u64,
 ) -> Outcome {
+    #[cfg(all(hirsel_fault_laws, feature = "testing"))]
+    // SAFETY: this operation pins its live arguments through the point.
+    unsafe {
+        hirsel_rt_kernel::fault_fixture::hit(
+            hirsel_rt_kernel::fault_fixture::Point::BeforeHostOp,
+            context,
+            std::ptr::null_mut(),
+            op,
+        )
+    };
     // SAFETY: the checked row provides the live operand.
     unsafe { host_op(context, op, handle, operand, mode, site, None) }
 }
@@ -287,6 +297,16 @@ pub unsafe extern "C" fn hirsel_core_host_stat(
     mode: u8,
     site: u64,
 ) -> StatOutcome {
+    #[cfg(all(hirsel_fault_laws, feature = "testing"))]
+    // SAFETY: this operation pins its live arguments through the point.
+    unsafe {
+        hirsel_rt_kernel::fault_fixture::hit(
+            hirsel_rt_kernel::fault_fixture::Point::BeforeHostStat,
+            context,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
     let mut inode = [0; 8];
     // SAFETY: the checked stat row supplies the live operand; the extra carrier is pinned.
     let outcome = unsafe { host_op(context, op, handle, operand, mode, site, Some(&mut inode)) };
@@ -309,6 +329,16 @@ pub unsafe extern "C" fn hirsel_core_host_at(
     operand: *mut Buffer,
     site: u64,
 ) -> Outcome {
+    #[cfg(all(hirsel_fault_laws, feature = "testing"))]
+    // SAFETY: this operation pins its live arguments through the point.
+    unsafe {
+        hirsel_rt_kernel::fault_fixture::hit(
+            hirsel_rt_kernel::fault_fixture::Point::BeforeHostAt,
+            context,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
     let offset = at.to_le_bytes();
     // SAFETY: the checked row pins the carrier and the offset through delivery.
     unsafe {
@@ -413,6 +443,16 @@ pub unsafe extern "C" fn hirsel_core_host_rename(
     to: *mut Buffer,
     site: u64,
 ) -> Outcome {
+    #[cfg(all(hirsel_fault_laws, feature = "testing"))]
+    // SAFETY: this operation pins its live arguments through the point.
+    unsafe {
+        hirsel_rt_kernel::fault_fixture::hit(
+            hirsel_rt_kernel::fault_fixture::Point::BeforeHostRename,
+            context,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
     unsafe { host_rename(context, RENAME, handle, from, to, site) }
 }
 

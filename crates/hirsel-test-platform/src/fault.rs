@@ -12,6 +12,8 @@ mod durability;
 #[path = "host/wire_fault.rs"]
 mod wire;
 pub use durability::{Barrier, Identity};
+mod fixture;
+pub use fixture::{FIXTURE_FLAG, Fixture};
 pub use wire::Wire;
 
 const VERSION: [u8; 4] = *b"HFL1";
@@ -36,6 +38,7 @@ pub enum Point {
     WireAccept = 11,
     WireOutcome = 12,
     ResolverLookup = 13,
+    RuntimeStartup = 14,
 }
 
 impl Point {
@@ -54,6 +57,7 @@ impl Point {
             11 => Self::WireAccept,
             12 => Self::WireOutcome,
             13 => Self::ResolverLookup,
+            14 => Self::RuntimeStartup,
             _ => return Err(invalid()),
         })
     }
@@ -65,6 +69,7 @@ impl Point {
             Self::PackageLock => Role::PackageLock,
             Self::WireAccept | Self::WireOutcome => Role::Wire,
             Self::ResolverLookup => Role::Resolver,
+            Self::RuntimeStartup => Role::Runtime,
             _ => Role::Distribution,
         }
     }
@@ -79,6 +84,7 @@ pub enum Role {
     PackageLock = 4,
     Wire = 5,
     Resolver = 6,
+    Runtime = 7,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -98,6 +104,7 @@ pub enum Action {
     BrokenPipe = 12,
     ResolveFixture = 13,
     ResolverOffline = 14,
+    StartFixture = 15,
 }
 
 impl Action {
@@ -122,6 +129,7 @@ impl Action {
             (WireOutcome, 12) => Self::BrokenPipe,
             (ResolverLookup, 13) => Self::ResolveFixture,
             (ResolverLookup, 14) => Self::ResolverOffline,
+            (RuntimeStartup, 15) => Self::StartFixture,
             _ => return Err(invalid()),
         })
     }
@@ -134,7 +142,8 @@ impl Action {
             | Self::OmitDirectorySync
             | Self::SmallSendBuffer
             | Self::ResolveFixture
-            | Self::ResolverOffline => {
+            | Self::ResolverOffline
+            | Self::StartFixture => {
                 return Err(invalid());
             }
             Self::Exit => std::process::exit(121),
@@ -210,7 +219,7 @@ impl Plan {
         let point = Point::decode(point)?;
         if matches!(
             point,
-            Point::PackageLock | Point::WireAccept | Point::ResolverLookup
+            Point::PackageLock | Point::WireAccept | Point::ResolverLookup | Point::RuntimeStartup
         ) && occurrence != 1
         {
             return Err(invalid());

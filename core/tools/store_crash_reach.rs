@@ -198,6 +198,7 @@ impl Bridge {
             eprintln!("w2-eio {phase} {} reached {name} {role}", self.calls);
             return None;
         }
+        eprintln!("w2-eio-receipt {phase} {} {name} {role}", self.calls);
         Some(Outcome {
             error: Error { tag: 5, code: 5 },
             ..Outcome::default()

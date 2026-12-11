@@ -7,6 +7,8 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import socket
+import struct
 import subprocess
 import tempfile
 from case_progress import run_case
@@ -32,11 +34,42 @@ SECTOR_SEEDS = range(5)
 NIGHTLY_SEEDS = 4
 
 
-def checked(command, env=None, *, engine, case=None):
-    result = run_case(case or ' '.join(command[1:]), engine, command, capture_output=True, text=True, env=env)
+def run_fixture(command, *, launch=subprocess.run, **options):
+    executable, *operands = command
+    operands = [os.fsencode(operand) for operand in operands]
+    if len(operands) > 4 or any(not 1 <= len(operand) < 128 or b'\0' in operand for operand in operands):
+        raise ValueError(f'invalid fault fixture operands: {operands!r}')
+    plan = struct.pack('<4sQBBH', b'HFL1', int.from_bytes(os.urandom(8), 'little') or 1, 14, 15, 1)
+    payload = bytes([len(operands)]) + b''.join(bytes([len(operand)]) + operand for operand in operands)
+    controller, subject = socket.socketpair()
+    with controller, subject:
+        controller.sendall(plan + payload)
+        controller.shutdown(socket.SHUT_WR)
+        fd = subject.fileno()
+        result = launch([str(executable), f'--hirsel-fault-fixture={fd}'], pass_fds=(fd,), **options)
+        subject.close()
+        with controller.makefile('rb') as receipts:
+            if receipts.read(20) != b'\x00\x01\x07' + plan:
+                raise RuntimeError(f'{command!r}: fault fixture did not acknowledge its launch plan')
+        return result
+
+
+def checked(command, env=None, *, engine, case=None, fixture=True):
+    label = case or ' '.join(command[1:])
+
+    def launch(argv, **options):
+        return run_case(label, engine, argv, **options)
+
+    options = dict(capture_output=True, text=True, env=env)
+    result = run_fixture(command, launch=launch, **options) if fixture else launch(command, **options)
     if result.returncode:
         raise RuntimeError(f'{shlex.join(map(str, command))} exited {result.returncode}\n{result.stdout}\n{result.stderr}')
     return result
+
+
+def expected_refusal(command, env, engine):
+    return run_fixture(command, launch=lambda argv, **opts: run_case(' '.join(command[1:]), engine, argv, **opts),
+                       capture_output=True, text=True, env=env)
 
 
 def cut_range(total, shard):
@@ -67,7 +100,7 @@ def run_cuts(executable, engine, env=None, scenarios=SCENARIOS, receipts=False, 
                 raise RuntimeError(f'{scenario} cut {cut}: receipt {got}, uncut trace {want}')
         if receipts and count in cuts:
             beyond = [str(executable), scenario, str(count + 1)]
-            ran = run_case(' '.join(beyond[1:]), engine, beyond, capture_output=True, text=True, env=env)
+            ran = expected_refusal(beyond, env, engine)
             if ran.returncode != 120 or f'W2 cut {count + 1} was not reached' not in ran.stderr:
                 raise RuntimeError(f'{scenario} cut {count + 1} past the end passed: {ran.returncode}\n{ran.stderr}')
             rows += eio_cases(executable, scenario, trace, engine, env)
@@ -103,14 +136,17 @@ def eio_cases(executable, scenario, trace, engine, env):
     failures = []
     for case in cases:
         try:
-            checked([str(executable), scenario, 'eio:' + case], env, engine=engine)
+            injected = checked([str(executable), scenario, 'eio:' + case], env, engine=engine)
+            got = re.findall(r'^w2-eio-receipt (.+)$', injected.stderr, re.M)
+            if got != [case.replace(':', ' ', 3)]:
+                raise RuntimeError(f'{scenario} EIO {case}: receipt {got}')
         except RuntimeError as error:
             failures.append(str(error))
     if failures:
         raise RuntimeError(f'{scenario}: {len(failures)}/{len(cases)} EIO cases failed\n' + '\n'.join(failures))
     beyond = f'write:{len(write) + 1}:open:MANIFEST.a'
     never = [str(executable), scenario, 'eio:' + beyond]
-    ran = run_case(' '.join(never[1:]), engine, never, capture_output=True, text=True, env=env)
+    ran = expected_refusal(never, env, engine)
     if ran.returncode != 120 or f'injected EIO {beyond} was not reached' not in ran.stderr:
         raise RuntimeError(f'{scenario}: an unreached EIO passed: {ran.returncode}\n{ran.stderr}')
     print(f'{engine} crash {scenario}: {len(cases)}/{len(cases)} EIO cases passed', flush=True)
@@ -187,21 +223,18 @@ def build_crash(root, compiler, runtime, cc, manifest, work, engine, entry, envi
                 limit=CRASH_LIMIT, *, output=None):
     build = work / (engine + '-crash' + ('' if limit == CRASH_LIMIT else f'-{limit}'))
     build.mkdir()
-    if cc is None:
-        prefix = Path(os.environ.get('LLVM_SYS_231_PREFIX', root / 'tools/buck2/toolchains/llvm-files'))
-        cc = prefix / 'bin/hirsel-clang'
-    wrapper = build / 'cc'
-    wrapper.write_text('#!/bin/sh\nexec ' + shlex.quote(str(cc.resolve())) + ' "$@" '
-                       + shlex.quote(str(root / 'core/tools' / adapter)) + ' '
-                       + ' -I'
-                       + shlex.quote(str(root / 'crates/hirsel-core-rt/include'))
-                       + ' -Wl,--wrap=hirsel_core_os_run_with_sources -Wl,--wrap=hirsel_core_os_run_with_units'
-                       + ('\n' if adapter == 'runner_crash.c' else
-                          ' -Wl,--wrap=hirsel_core_spawn -Wl,--wrap=hirsel_core_spawn_unit -Wl,--wrap=hirsel_core_host_op'
-                          ' -Wl,--wrap=hirsel_core_host_at -Wl,--wrap=hirsel_core_host_stat'
-                          ' -Wl,--wrap=hirsel_core_host_rename -Wl,--wrap=hirsel_core_send -Wl,--wrap=hirsel_core_conn_send'
-                          ' -Wl,--wrap=hirsel_core_receive -Wl,--wrap=hirsel_core_join\n'))
-    wrapper.chmod(0o755)
+    prefix = Path(os.environ.get('LLVM_SYS_231_PREFIX', root / 'tools/buck2/toolchains/llvm-files')).resolve()
+    cc = (cc or (prefix / 'bin/hirsel-clang')).resolve()
+    support = build / 'fixture.o'
+    headers = root / 'crates/hirsel-core-rt/include'
+    checked([str(cc), '-c', '-fPIC', '-ffunction-sections', '-fdata-sections', '-I', str(headers),
+             str(root / 'core/tools' / adapter), '-o', str(support)], environment,
+            engine=engine, case=f'{entry}:provider', fixture=False)
+    (build / 'runtime.a').symlink_to(runtime.resolve())
+    link_env = dict(os.environ if environment is None else environment)
+    link_env['LD_LIBRARY_PATH'] = f"{prefix / 'lib'}:{link_env.get('LD_LIBRARY_PATH', '')}"
+    subprocess.run([prefix / 'bin/llvm-ar', '-M'], cwd=build, env=link_env, text=True, check=True,
+                   input='CREATE law.a\nADDLIB runtime.a\nADDMOD fixture.o\nSAVE\nEND\n')
     executable = build / 'store' if output is None else output.resolve()
     package = ['--inputs', str(manifest), '--entry', entry]
     if entry.startswith('hirsel.ai/store_crash@1/runner_crash/'):
@@ -210,12 +243,12 @@ def build_crash(root, compiler, runtime, cc, manifest, work, engine, entry, envi
         package = place_fixture(build / 'fixture', json.loads(manifest.read_text()), entry)
     command = [str(compiler.resolve()), 'build', *package, '--source-core', '--source-std',
                '--backend',
-               'llvm' if engine == 'llvm-release' else engine, '--runtime', str(runtime.resolve()),
-               '--cc', str(wrapper), '--store', str(build / 'objects'), '--set', f'build.root_limit={limit}',
+               'llvm' if engine == 'llvm-release' else engine, '--runtime', str(build / 'law.a'),
+               '--cc', str(cc), '--store', str(build / 'objects'), '--set', f'build.root_limit={limit}',
                *entry_grants(manifest, entry, build), '-o', str(executable), '--json']
     if engine == 'llvm-release' or (engine == 'llvm' and adapter == 'runner_crash.c'):
         command.append('--release')
-    result = checked(command, environment, engine=engine, case=f'{entry}:build')
+    result = checked(command, environment, engine=engine, case=f'{entry}:build', fixture=False)
     report = json.loads(result.stdout)['result'] or {}
     if not report.get('accepted') or not report.get('native', {}).get('linked'):
         raise RuntimeError(result.stdout)
@@ -256,7 +289,7 @@ def run_damage(executable, scenario, cuts, seeds, env):
         for cut in cuts:
             command = [str(executable), scenario, str(cut), '0', str(seed)]
             try:
-                ran = subprocess.run(command, env=env, capture_output=True, text=True, timeout=300)
+                ran = run_fixture(command, env=env, capture_output=True, text=True, timeout=300)
             except subprocess.TimeoutExpired:
                 print(f'{shlex.join(command)} timed out', flush=True)
                 failed += 1
@@ -282,7 +315,7 @@ def sector_images(executable, scenarios, engine, env):
         for seed in SECTOR_SEEDS:
             for cut, kind in cuts:
                 command = [str(executable), scenario, str(cut), '0', str(seed)]
-                ran = subprocess.run(command, env=env, capture_output=True, text=True, timeout=300)
+                ran = run_fixture(command, env=env, capture_output=True, text=True, timeout=300)
                 if ran.returncode:
                     print(f'{shlex.join(command)} exited {ran.returncode}\n{ran.stdout}{ran.stderr}', flush=True)
                     failed += 1
@@ -312,7 +345,7 @@ def tail_subsets(executable, scenario, engine, env):
     wide = {'fresh': 0, 'acked': 0}
     runs = 0
     for cut, first in writes:
-        probe = subprocess.run([str(executable), scenario, str(cut), '0', '0'], env=env, capture_output=True,
+        probe = run_fixture([str(executable), scenario, str(cut), '0', '0'], env=env, capture_output=True,
                                text=True, timeout=300)
         counts = re.findall(r'^w2-candidates ([0-9]+)$', probe.stderr, re.M)
         if probe.returncode or len(counts) != 1 or not 1 <= int(counts[0]) <= TAIL_MAX_SECTORS:
@@ -325,7 +358,7 @@ def tail_subsets(executable, scenario, engine, env):
             wide['fresh' if first == 72 else 'acked'] += 1
         for mask in range(1 << sectors):
             command = [str(executable), scenario, str(cut), '0', str(SECTOR_SUBSET | mask)]
-            ran = subprocess.run(command, env=env, capture_output=True, text=True, timeout=300)
+            ran = run_fixture(command, env=env, capture_output=True, text=True, timeout=300)
             runs += 1
             if ran.returncode:
                 print(f'{shlex.join(command)} exited {ran.returncode}\n{ran.stdout}{ran.stderr}', flush=True)

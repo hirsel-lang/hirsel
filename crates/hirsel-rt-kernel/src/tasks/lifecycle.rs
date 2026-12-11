@@ -143,6 +143,14 @@ pub unsafe extern "C" fn hirsel_core_spawn(
         if let Some(stack) = stack {
             (*stock).recycle(stack);
         }
+        #[cfg(all(hirsel_fault_laws, feature = "testing"))]
+        // SAFETY: this operation pins its live arguments through the point.
+        crate::fault_fixture::hit(
+            crate::fault_fixture::Point::TaskSpawned,
+            context,
+            spawn.task,
+            0,
+        );
         spawn
     }
 }
@@ -260,6 +268,11 @@ pub unsafe extern "C" fn hirsel_core_join(
     result: *mut u8,
     site: u64,
 ) -> Join {
+    #[cfg(all(hirsel_fault_laws, feature = "testing"))]
+    // SAFETY: this operation pins its live arguments through the point.
+    unsafe {
+        crate::fault_fixture::hit(crate::fault_fixture::Point::BeforeJoin, context, task, 0)
+    };
     // SAFETY: by the contract; the stackful form never parks returning.
     unsafe { join::<false>(context, task, result, site, false) }.unwrap_or_else(|| unreachable!())
 }

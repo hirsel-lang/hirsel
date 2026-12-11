@@ -1,8 +1,7 @@
 /* W2 owns the filesystem in this parent. Server and client run in separate
  * processes; provider calls cross a local socketpair. A W2 cut exits only the
  * server, without cleanup. The next server sees W2's restarted durable image. */
-#include "hirsel_core_rt_host.h"
-#include "hirsel_core_rt_sites.h"
+#include "fault_fixture.h"
 #include <errno.h>
 #include <poll.h>
 #include <pthread.h>
@@ -268,8 +267,9 @@ static int phase(void *state,const HirselCoreOsConfig *input,const HirselCoreSou
     }
     return 0;
 }
-uint8_t __wrap_hirsel_core_os_run_with_sources(const HirselCoreOsConfig *input,const HirselCoreView *names,const HirselCoreSourceTable *sources,HirselCoreEntry entry) {
-    (void)names;if(input->args_len!=2 || input->parameters_len>16) return 120;
+uint8_t hirsel_fault_law_fixture_start(const HirselCoreOsConfig *input,
+    const HirselCoreSourceTable *sources,HirselCoreEntry entry,bool units) {
+    use_units=units;if(input->args_len!=2 || input->parameters_len>16) return 120;
     char scenario[64]={0},cut_text[32]={0};
     if(input->args[0].len>=sizeof scenario || input->args[1].len>=sizeof cut_text) return 120;
     memcpy(scenario,input->args[0].data,input->args[0].len);memcpy(cut_text,input->args[1].data,input->args[1].len);
@@ -295,9 +295,4 @@ uint8_t __wrap_hirsel_core_os_run_with_sources(const HirselCoreOsConfig *input,c
     }
     if(!status) printf("cuts %llu\n",(unsigned long long)store_crash_events(state));
     store_crash_free(state);return status;
-}
-uint8_t __wrap_hirsel_core_os_run_with_units(const HirselCoreOsConfig *input,const HirselCoreView *names,const HirselCoreSourceTable *sources,HirselCoreEntry entry,bool omit_digest) {
-    (void)omit_digest;
-    use_units=1;
-    return __wrap_hirsel_core_os_run_with_sources(input,names,sources,entry);
 }

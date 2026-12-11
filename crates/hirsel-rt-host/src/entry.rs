@@ -4,6 +4,9 @@
 use crate::host_file;
 #[path = "entry_config.rs"]
 mod config;
+#[cfg(all(hirsel_fault_laws, feature = "testing"))]
+#[path = "entry_fixture.rs"]
+mod fixture;
 pub use config::{
     LoaderGrants, OsConfig, SocketActivation, hirsel_core_entry_grant,
     hirsel_core_entry_grants_present,
@@ -167,41 +170,9 @@ unsafe extern "C" {
     fn hirsel_core_run(config: *const Config, entry: Entry) -> u8;
 }
 
-/// A test process's replacement for an OS launch's `hirsel_core_run`.
 #[cfg(feature = "testing")]
-type Launch = unsafe extern "C" fn(*const Config, Entry) -> u8;
-#[cfg(feature = "testing")]
-static LAUNCH: std::sync::OnceLock<Launch> = std::sync::OnceLock::new();
-
-/// Route a test process's OS launches (an ordinary run without a checked
-/// foreign interface, and a recording) through `launch`, which receives the
-/// launch's Config and entry and runs them itself, with its own providers,
-/// observers or chooser, through `hirsel_core_run`. A C test object registers
-/// it from a constructor: `--wrap=hirsel_core_run` cannot reach these calls,
-/// which the runtime archive resolves internally. Set once; a second call
-/// returns false.
-#[cfg(feature = "testing")]
-#[unsafe(no_mangle)]
-pub extern "C" fn hirsel_core_test_set_launch(launch: Launch) -> bool {
-    LAUNCH.set(launch).is_ok()
-}
-
-/// An OS launch's run: the registered test launch, else `run`.
-/// # Safety
-/// As hirsel_core_run.
-pub unsafe fn launch_with(
-    config: &Config,
-    entry: Entry,
-    run: unsafe fn(&Config, Entry) -> u8,
-) -> u8 {
-    #[cfg(feature = "testing")]
-    if let Some(launch) = LAUNCH.get() {
-        // SAFETY: the launch takes this call's pinned Config and entry.
-        return unsafe { launch(config, entry) };
-    }
-    // SAFETY: forwarded caller contract.
-    unsafe { run(config, entry) }
-}
+pub use launch_options::hirsel_core_test_set_launch;
+pub use launch_options::launch_with;
 
 /// An OS launch's run: the registered test launch, else `hirsel_core_run`.
 /// # Safety
@@ -885,6 +856,11 @@ unsafe fn run_os_with_sources<const UNITS: bool>(
     launch_metadata: fn(&str, u64, bool) -> Metadata,
     run: impl Fn(&Config, hirsel_rt_kernel::process::Entry) -> u8 + Sync,
 ) -> u8 {
+    #[cfg(all(hirsel_fault_laws, feature = "testing"))]
+    // SAFETY: this entry borrows the launcher-owned configuration.
+    if let Some(status) = unsafe { fixture::start(input, sources, entry, UNITS) } {
+        return status;
+    }
     #[cfg(feature = "prof")]
     let _profile = hirsel_rt_kernel::prof::Run::start();
     // SAFETY: input borrows the OS configuration pinned by the launcher.
