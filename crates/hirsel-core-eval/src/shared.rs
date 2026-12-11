@@ -874,6 +874,16 @@ impl Machine<'_> {
                 }
                 vec![0, 0, 0, 0]
             }
+            HostOp::SharedTakeStamped => {
+                let none = hirsel_core_net::tcp_options::RxStampAbi::encode(None);
+                self.store(a[2], 8, none.words[0]);
+                self.store(a[2] + 8, 8, none.words[1]);
+                err_errno(u64::from(hirsel_core_net::tcp_options::OPTION_UNSUPPORTED))
+            }
+            HostOp::SharedSendStamped | HostOp::SharedTxStamp | HostOp::SharedInfo => {
+                err_errno(u64::from(hirsel_core_net::tcp_options::OPTION_UNSUPPORTED))
+            }
+            HostOp::SharedTxStampsDropped => vec![0, 0, 0, 0],
             _ => unreachable!("a shared receive operation"),
         }
     }

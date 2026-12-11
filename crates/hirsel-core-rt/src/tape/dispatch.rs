@@ -51,6 +51,22 @@ pub(crate) fn owns(provider: &Provider) -> bool {
     ptr::fn_addr_eq(provider.issue, ISSUE)
 }
 
+/// True iff the running task belongs to a live recording or replaying tape unit
+/// (false for unrecorded runs and `Side::Opaque` units).
+#[unsafe(export_name = "hirsel_rt_recording_active")]
+pub(crate) fn active() -> bool {
+    tasks::current_group()
+        .and_then(|group| group.owner::<Cell>().map(|cell| (cell, group.generation)))
+        .is_some_and(|(cell, generation)| {
+            let state = cell.lock();
+            state.generation == generation
+                && state
+                    .live
+                    .as_ref()
+                    .is_some_and(|live| live.recording() || live.replaying())
+        })
+}
+
 /// The source of a substituted capability, present only during recording.
 #[unsafe(export_name = "hirsel_rt_recording_source")]
 pub(crate) fn source(provider: &Provider, handle: u64) -> Option<(Provider, u64)> {

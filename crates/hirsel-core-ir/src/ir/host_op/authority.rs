@@ -66,14 +66,24 @@ impl HostOp {
             | Self::SecretKeyShare
             | Self::Hse1Seal => &[GrantKind::Random],
             Self::Connect
+            | Self::ConnectWith
             | Self::Listen
+            | Self::ListenWith
+            | Self::TcpSetOption
+            | Self::TcpQuickAck
+            | Self::TcpOptions
+            | Self::TcpInfo
+            | Self::ReadInfo
+            | Self::WriteInfo
             | Self::Accept
             | Self::LocalAddr
             | Self::PeerAddr
             | Self::RecvBounded
+            | Self::RecvStamped
             | Self::RecvReady
             | Self::SendPair
             | Self::NetNarrow
+            | Self::NetNarrowCeiling
             | Self::NetPermitsConnect
             | Self::NetSplit
             | Self::TlsConnect
@@ -86,9 +96,14 @@ impl HostOp {
             | Self::SharedAdd
             | Self::SharedRemove
             | Self::SharedTake
+            | Self::SharedTakeStamped
             | Self::SharedAddWriter
             | Self::SharedRemoveWriter
             | Self::SharedSend
+            | Self::SharedSendStamped
+            | Self::SharedTxStamp
+            | Self::SharedTxStampsDropped
+            | Self::SharedInfo
             | Self::SharedCommit
             | Self::SharedWritable
             | Self::SharedWatch

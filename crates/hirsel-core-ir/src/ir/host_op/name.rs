@@ -257,6 +257,21 @@ impl HostOp {
             HostOp::StderrTerminal => "stderr_is_terminal",
             HostOp::StdoutSize => "stdout_size",
             HostOp::StderrSize => "stderr_size",
+            HostOp::ConnectWith => "host_connect_with",
+            HostOp::ListenWith => "host_listen_with",
+            HostOp::TcpSetOption => "host_tcp_set_option",
+            HostOp::TcpQuickAck => "host_tcp_quick_ack",
+            HostOp::TcpOptions => "net_tcp_options",
+            HostOp::TcpInfo => "net_info",
+            HostOp::ReadInfo => "net_read_info",
+            HostOp::WriteInfo => "net_write_info",
+            HostOp::RecvStamped => "host_recv_stamped",
+            HostOp::SharedTakeStamped => "host_shared_take_stamped",
+            HostOp::SharedSendStamped => "host_shared_send_stamped",
+            HostOp::SharedTxStamp => "host_shared_tx_stamp",
+            HostOp::SharedTxStampsDropped => "host_shared_tx_stamps_dropped",
+            HostOp::SharedInfo => "host_shared_info",
+            HostOp::NetNarrowCeiling => "net_narrow_ceiling",
         }
     }
 }

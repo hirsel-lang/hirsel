@@ -90,22 +90,14 @@ use scheduler::{
 pub use serving::PlaceProgram;
 #[cfg(unix)]
 pub use serving::ServingInput;
-use world::{
-    CALL_BASE, CELL_BASE, CLOSED, DENIED, DIR_BASE, DatagramState, DirKey, Due, EXISTS, EvalSecret,
-    EvalSlot, FILE_BASE, HANDLE_ROOM, HOST_BYTES, LISTING_HANDLE, NET_DATAGRAM_BIND,
-    NET_DATAGRAM_CONNECT, NET_DATAGRAM_OPEN, NET_DATAGRAM_RECV, NET_DATAGRAM_SEND,
-    NET_DATAGRAM_SEND_TO, NET_HELLO, NET_LOCAL_ADDR, NET_PEER_ADDR, NET_PRESENT, NET_READY,
-    NET_RELEASED, NET_SERVE, NET_UNIX_ACCEPT, NET_UNIX_CONNECT, NET_UNIX_LISTEN, NET_VERIFY,
-    NOT_FOUND, Node, OTHER, PORT_DATAGRAM, PORT_GRANT, PORT_HANDLE, PORT_KEYS, PORT_PIPE_READ,
-    PORT_PIPE_WRITE, PORT_PROC, PORT_SOCKET, PORT_UNIX_LISTENER, PORT_UNIX_SOCKET, PortCall,
-    PortHandle, PortState, Queued, SCRAM_BASE, SERVED_BASE, VirtualCell, Vocab, World, is_notice,
-};
+use world::{CLOSED, *};
 
 pub use map::run_map_hash;
 #[cfg(feature = "map-observation")]
 pub use map::run_map_observed;
 
 mod net;
+mod tcp_options;
 pub use net::{Network, run_network_into};
 #[cfg(test)]
 mod net_tests;

@@ -169,7 +169,8 @@ impl Machine<'_> {
                 | HostOp::SharedWatch
                 | HostOp::SharedReserve
                 | HostOp::SharedForget
-        ) {
+        ) && !tcp_options::is_tcp_p3_nonwaiting_op(op)
+        {
             self.check_cancel(t)?;
         }
         Ok(match op {
@@ -183,6 +184,15 @@ impl Machine<'_> {
             | HostOp::SendPair => {
                 return self.network_host(t, op, a);
             }
+            HostOp::ConnectWith
+            | HostOp::ListenWith
+            | HostOp::TcpSetOption
+            | HostOp::TcpQuickAck
+            | HostOp::TcpOptions
+            | HostOp::TcpInfo
+            | HostOp::ReadInfo
+            | HostOp::WriteInfo
+            | HostOp::RecvStamped => return self.tcp_p3_host(t, op, a),
             HostOp::TlsConnect
             | HostOp::TlsConnectPresenting
             | HostOp::TlsHello
@@ -446,6 +456,7 @@ impl Machine<'_> {
             | HostOp::SharedAdd
             | HostOp::SharedRemove
             | HostOp::SharedTake
+            | HostOp::SharedTakeStamped
             | HostOp::SharedAddWriter
             | HostOp::SharedRemoveWriter
             | HostOp::SharedWatch
@@ -454,8 +465,12 @@ impl Machine<'_> {
             | HostOp::SharedCredit
             | HostOp::SharedForget
             | HostOp::SharedSend
+            | HostOp::SharedSendStamped
             | HostOp::SharedCommit
-            | HostOp::SharedWritable => self.shared_host(op, a),
+            | HostOp::SharedWritable
+            | HostOp::SharedTxStamp
+            | HostOp::SharedTxStampsDropped
+            | HostOp::SharedInfo => self.shared_host(op, a),
             HostOp::NetDenials => {
                 let provider = self.host.world.port_grants.get(&a[0]).copied();
                 let (count, last) = self
@@ -497,15 +512,16 @@ impl Machine<'_> {
                 });
                 self.narrow_add(a[0], rule.map(hirsel_core_net::GrantRule::Address))
             }
+            HostOp::NetNarrowCeiling => self.net_narrow_ceiling(a),
             HostOp::NetPermitsConnect => ok(u64::from(self.net_permits_connect(a)), 0),
             HostOp::NetNarrowBegin => {
                 let narrowing = &mut self.host.world.narrowing;
                 let key = narrowing.last_key_value().map_or(1, |(&key, _)| key + 1);
-                narrowing.insert(key, (a[0], Vec::new(), false));
+                narrowing.insert(key, (a[0], Vec::new(), Vec::new(), false));
                 ok(key, 0)
             }
             HostOp::NetNarrowEnd => {
-                let (parent, rules, invalid) = self
+                let (parent, rules, ceilings, invalid) = self
                     .host
                     .world
                     .narrowing
@@ -514,7 +530,7 @@ impl Machine<'_> {
                 if invalid {
                     error(1)
                 } else {
-                    self.narrow_net(t, parent, &rules)
+                    self.narrow_net(t, parent, &rules, &ceilings)
                 }
             }
             HostOp::StdinRead => {

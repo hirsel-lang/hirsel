@@ -20,6 +20,7 @@ impl HostOp {
                     | HostOp::NetNarrowTls
                     | HostOp::NetNarrowResolve
                     | HostOp::NetNarrowUnix
+                    | HostOp::NetNarrowCeiling
                     | HostOp::SecretSeal
                     | HostOp::SecretNarrow
                     | HostOp::SecretHmac
@@ -95,9 +96,13 @@ impl HostOp {
                     | HostOp::SharedAdd
                     | HostOp::SharedRemove
                     | HostOp::SharedTake
+                    | HostOp::SharedTakeStamped
                     | HostOp::SharedAddWriter
                     | HostOp::SharedRemoveWriter
                     | HostOp::SharedSend
+                    | HostOp::SharedSendStamped
+                    | HostOp::SharedTxStamp
+                    | HostOp::SharedTxStampsDropped
                     | HostOp::SharedCommit
                     | HostOp::SharedWritable
                     | HostOp::SharedWatch

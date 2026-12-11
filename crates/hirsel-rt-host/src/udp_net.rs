@@ -751,10 +751,9 @@ unsafe fn create(
         };
         #[cfg(not(feature = "record"))]
         let rules_id = handle;
-        if rules_id == 0 {
+        let Some(rules_id) = crate::net::udp_rules_id(rules_id, recv_bytes, send_bytes) else {
             return fail(DENIED);
-        }
-        let rules_id = std::ptr::from_ref(Rules::from_handle(rules_id)) as u64;
+        };
         let measure_ingress = match hirsel_rt_reactor::udp_settings() {
             Ok(settings) => settings.ingress_measure,
             Err(problem) => return fail(transport(problem)),

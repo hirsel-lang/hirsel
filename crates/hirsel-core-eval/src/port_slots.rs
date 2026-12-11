@@ -33,6 +33,7 @@ impl World {
                 return true;
             }
             self.network.grants.remove(key);
+            self.network.ceilings.remove(key);
             self.exec_grants.remove(key);
             false
         });
@@ -151,8 +152,10 @@ impl World {
             | HostOp::StdoutSize
             | HostOp::StderrSize
             | HostOp::Connect
+            | HostOp::ConnectWith
             | HostOp::NetPermitsConnect
             | HostOp::Listen
+            | HostOp::ListenWith
             | HostOp::Resolve
             | HostOp::NetNarrowBegin
             | HostOp::NetDenials
@@ -176,6 +179,13 @@ impl World {
             | HostOp::RecvBounded
             | HostOp::RecvReady
             | HostOp::SendPair
+            | HostOp::TcpSetOption
+            | HostOp::TcpQuickAck
+            | HostOp::TcpOptions
+            | HostOp::TcpInfo
+            | HostOp::ReadInfo
+            | HostOp::WriteInfo
+            | HostOp::RecvStamped
             | HostOp::NetSplit
             | HostOp::NetJoin
             | HostOp::TlsHello
@@ -207,11 +217,11 @@ impl Machine<'_> {
     /// wait for its answer. A cancellation that takes effect before the
     /// answer settles the call and fails Cancelled. `live` is whether the
     /// call names one of the port's live objects of its operation's kind.
-    pub(super) fn port_call(
+    pub(super) fn port_call<const N: usize>(
         &mut self,
         t: &Task,
         c: usize,
-        words: [u64; 9],
+        words: [u64; N],
         fields: Vec<Vec<u8>>,
         out: Option<u64>,
         live: bool,
@@ -224,11 +234,11 @@ impl Machine<'_> {
     /// before queueing; one reached while the call waits settles it TimedOut,
     /// and a later reply is Withdrawn.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn port_call_with(
+    pub(super) fn port_call_with<const N: usize>(
         &mut self,
         t: &Task,
         c: usize,
-        words: [u64; 9],
+        words: [u64; N],
         fields: Vec<Vec<u8>>,
         out: Option<u64>,
         live: bool,

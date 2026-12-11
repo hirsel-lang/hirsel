@@ -30,6 +30,8 @@ mod startup;
 mod stdin_secret;
 mod target_unsupported;
 mod task_control;
+mod tcp_options;
+mod tcp_options_codec;
 mod telemetry;
 mod tls_result;
 mod udp_runtime;
@@ -1674,20 +1676,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         )?;
         self.jump(join, &[], n);
         self.start(resolve_rule);
-        let is_resolve = self.runtime_compare(Ty::Scalar(Scalar::U32), tag, 2, n)?;
-        let resolve_ok = self.new_block(&[]);
-        let resolve_dead = self.new_block(&[]);
-        self.runtime_branch(is_resolve, resolve_ok, resolve_dead, n);
-        self.start(resolve_dead);
-        self.end(Terminator::Unreachable, Some(n));
-        self.start(resolve_ok);
-        let names = self.net_read_case(ty, at, 2, 0, n)?;
-        self.runtime_row(
-            RtOp::Host(HostOp::NetNarrowResolve),
-            &[Arg::Value(net), Arg::Value(names)],
-            n,
-        )?;
-        self.jump(join, &[], n);
+        self.runtime_narrow_ceiling_or_resolve(net, ty, at, tag, join, n)?;
         self.start(tls_rule);
         let names = self.net_read_case(ty, at, 1, 0, n)?;
         let (pair, ports) = self.net_case_field(ty, at, 1, 1, n)?;
@@ -2104,6 +2093,9 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             return self.runtime_udp(op, f, vals, result, n);
         }
         if let Some(lowered) = self.runtime_net_apart(op, vals, result, n) {
+            return lowered;
+        }
+        if let Some(lowered) = self.runtime_tcp_p3_dispatch(op, f, vals, result, n) {
             return lowered;
         }
         if matches!(

@@ -76,10 +76,54 @@ impl HostOp {
                 ],
                 outcome,
             ),
+            HostOp::ConnectWith => (
+                vec![
+                    v(u64_),
+                    v(u8_),
+                    v(u64_),
+                    v(u64_),
+                    v(u16_),
+                    v(RtTy::Ptr(RtPtr::PlainReadBytes)),
+                    v(u8_),
+                    v(u64_),
+                    v(u64_),
+                ],
+                outcome,
+            ),
+            HostOp::TcpSetOption => (vec![v(u64_), v(u8_), v(u32_), v(u32_), v(u32_)], outcome),
+            HostOp::TcpQuickAck | HostOp::SharedTxStampsDropped => (vec![v(u64_)], outcome),
+            HostOp::TcpOptions => (vec![v(u64_), v(RtTy::Ptr(RtPtr::PlainMut(48)))], outcome),
+            HostOp::TcpInfo | HostOp::ReadInfo | HostOp::WriteInfo => {
+                (vec![v(u64_), v(RtTy::Ptr(RtPtr::PlainMut(96)))], outcome)
+            }
+            HostOp::RecvStamped => (
+                vec![
+                    v(u64_),
+                    v(bytes),
+                    v(u64_),
+                    v(u8_),
+                    v(u64_),
+                    v(u64_),
+                    v(RtTy::Ptr(RtPtr::PlainMut(16))),
+                ],
+                outcome,
+            ),
+            HostOp::SharedTakeStamped => (
+                vec![v(u64_), v(bytes), v(RtTy::Ptr(RtPtr::PlainMut(16)))],
+                outcome,
+            ),
+            HostOp::SharedSendStamped => (vec![v(u64_), v(u64_), v(bytes), v(bytes)], outcome),
+            HostOp::SharedTxStamp => (vec![v(u64_), v(RtTy::Ptr(RtPtr::PlainMut(24)))], outcome),
+            HostOp::SharedInfo => (
+                vec![v(u64_), v(u64_), v(RtTy::Ptr(RtPtr::PlainMut(96)))],
+                outcome,
+            ),
+            HostOp::NetNarrowCeiling => (vec![v(u64_), v(u32_), v(u32_), v(u32_), v(u8_)], outcome),
             HostOp::NetPermitsConnect => {
                 (vec![v(u64_), v(u8_), v(u64_), v(u64_), v(u16_)], outcome)
             }
             HostOp::Listen
+            | HostOp::ListenWith
             | HostOp::Accept
             | HostOp::LocalAddr
             | HostOp::PeerAddr
@@ -600,10 +644,12 @@ impl HostOp {
         let v = RtParam::word;
         let mut args = vec![v(long)];
         match self {
-            Self::Listen | Self::UdpBind | Self::UdpBindGroup => {
+            Self::Listen | Self::ListenWith | Self::UdpBind | Self::UdpBindGroup => {
                 args.extend([v(byte), v(long), v(long), v(short)]);
                 if self == Self::Listen {
                     args.push(v(short));
+                } else if self == Self::ListenWith {
+                    args.extend([v(short), v(RtTy::Ptr(RtPtr::PlainReadBytes))]);
                 } else {
                     args.extend([v(word), v(word), v(word), v(word)]);
                     if self == Self::UdpBindGroup {

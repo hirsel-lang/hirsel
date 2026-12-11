@@ -204,6 +204,11 @@ impl Machine<'_> {
         let Some(options) = Options::new(slots, slot_bytes, recv_bytes, send_bytes) else {
             return Ok(error(op, 8, 22));
         };
+        if let Some(&ceiling) = self.host.world.network.ceilings.get(&a[0])
+            && !ceiling.permits_udp(recv_bytes, send_bytes, 0, None)
+        {
+            return Ok(error(op, 1, 0));
+        }
         let rules = UdpRules::new(
             self.host.world.network.grants[&a[0]]
                 .iter()

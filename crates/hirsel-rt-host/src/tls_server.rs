@@ -306,11 +306,11 @@ pub unsafe extern "C" fn hirsel_core_host_tls_hello(
             net::hirsel_core_socket_drop(context, key);
             return crate::provider::withdrawn(context, site);
         }
-        // Only a socket a TCP listener accepted, a host's or a served Net's,
-        // or its rejoined halves.
+        // Only a socket a TCP listener accepted, a host's or a served Net's, or its rejoined halves.
         let Some(&TcpRoute {
             provider,
             origin: TcpOrigin::Accepted(_),
+            ..
         }) = (*files).tcp_routes.get(&key)
         else {
             net::hirsel_core_socket_drop(context, key);
@@ -617,6 +617,7 @@ unsafe fn accept(
         let Some(&TcpRoute {
             provider,
             origin: TcpOrigin::Accepted(local),
+            ..
         }) = (*files).tcp_routes.get(&key)
         else {
             net::hirsel_core_socket_drop(context, key);
@@ -761,6 +762,7 @@ unsafe fn accept(
                 TcpRoute {
                     provider,
                     origin: TcpOrigin::Accepted(local),
+                    ceiling: None,
                 },
             );
             // An accepted stream has no channel binding (TLS-9).

@@ -286,19 +286,22 @@ impl Machine<'_> {
         let op = call.words[0];
         let answers = (tag == 1 && op != NET_RELEASED)
             || match op {
-                0 | 3 => tag == 9,
-                2 => tag == 10,
+                0 | NET_CONNECT_WITH | 3 => tag == 9,
+                2 | NET_LISTEN_WITH => tag == 10,
                 NET_LOCAL_ADDR | NET_PEER_ADDR => tag == 16,
                 1 | 4 | 5 | NET_HELLO => tag == 3,
                 6 | NET_PRESENT | NET_VERIFY => tag == 11,
                 NET_SERVE => tag == 19,
-                7 | NET_DATAGRAM_CONNECT | NET_DATAGRAM_SEND | NET_DATAGRAM_SEND_TO | NET_READY => {
-                    tag == 0
-                }
+                7 | NET_DATAGRAM_CONNECT | NET_DATAGRAM_SEND | NET_DATAGRAM_SEND_TO | NET_READY
+                | NET_TCP_SET_OPTION | NET_TCP_QUICK_ACK => tag == 0,
                 NET_UNIX_CONNECT | NET_UNIX_ACCEPT => tag == 12,
                 NET_UNIX_LISTEN => tag == 13,
                 NET_DATAGRAM_OPEN | NET_DATAGRAM_BIND => tag == 14,
                 NET_DATAGRAM_RECV => tag == 15,
+                NET_RECV_STAMPED => tag == 20,
+                NET_SEND_STAMPED => tag == 21,
+                NET_TCP_OPTIONS => tag == 22,
+                NET_TCP_INFO => tag == 23,
                 _ => false,
             };
         if !answers {
@@ -380,6 +383,34 @@ impl Machine<'_> {
                     _ => PORT_DATAGRAM,
                 };
                 ([w[0], 0, 0, 0, 0], Some(kind))
+            }
+            20 => {
+                if w[0] != call.staged.len() as u64 {
+                    return None;
+                }
+                let stamp_ok = match w[1] {
+                    0 => w[2] == 0 && w[3] == 0 && w[4] == 0,
+                    1 => w[2] <= 1 && w[3] <= 2,
+                    _ => false,
+                };
+                if !stamp_ok {
+                    return None;
+                }
+                ([w[0], 0, 0, 0, 0], None)
+            }
+            21 => {
+                if w[0] > call.words[2] + call.words[3] || w[1] > u64::from(u32::MAX) {
+                    return None;
+                }
+                ([w[0], 0, 0, w[1], 0], None)
+            }
+            22 => {
+                hirsel_core_net::tcp_options::TcpEffectiveOptionsAbi::from_wire(&call.staged)?;
+                ([0; 5], None)
+            }
+            23 => {
+                hirsel_core_net::tcp_options::TcpInfoAbi::from_wire(&call.staged)?;
+                ([0; 5], None)
             }
             _ => {
                 let v4 = w[1] == 0 && w[2] == 0 && w[3] <= u64::from(u32::MAX);
@@ -500,7 +531,7 @@ impl Machine<'_> {
             }
             *used += HANDLE_ROOM;
             let mut handle = PortHandle::new(kind);
-            handle.client_socket = vocab == Vocab::Net && op == 0;
+            handle.client_socket = vocab == Vocab::Net && matches!(op, 0 | NET_CONNECT_WITH);
             if vocab == Vocab::Net && op == 3 {
                 // A listener's recorded port is its bound address's.
                 let local = self
@@ -516,7 +547,11 @@ impl Machine<'_> {
                 let key = port_slots::next_socket_key(&mut self.host.world.next_port_key);
                 // A connected socket's peer is the dialed address; an
                 // accepted one's, the reply's.
-                let peer = if op == 0 { dialed } else { a[7] };
+                let peer = if matches!(op, 0 | NET_CONNECT_WITH) {
+                    dialed
+                } else {
+                    a[7]
+                };
                 self.host
                     .world
                     .port_keys
@@ -585,6 +620,33 @@ impl Machine<'_> {
         }
         let (calls, ..) = self.host.world.cells[c].port();
         let call = &calls[&id];
+        if let Some(out_raw) = call.out_raw
+            && answer[1] == 0
+        {
+            if (vocab, a[2]) == (Vocab::Net, 20) {
+                let stamp = if a[4] == 1 {
+                    Some(hirsel_core_net::tcp_options::RxStamp {
+                        domain: hirsel_core_net::tcp_options::TimestampDomain::from_tag(a[5] as u8)
+                            .expect("checked domain"),
+                        quality: hirsel_core_net::tcp_options::StampQuality::from_tag(a[6] as u8)
+                            .expect("checked quality"),
+                        ns: a[7],
+                    })
+                } else {
+                    None
+                };
+                let abi = hirsel_core_net::tcp_options::RxStampAbi::encode(stamp);
+                self.store(out_raw, 8, abi.words[0]);
+                self.store(out_raw + 8, 8, abi.words[1]);
+            } else if (vocab, op) == (Vocab::Net, NET_TCP_OPTIONS)
+                || (vocab, op) == (Vocab::Net, NET_TCP_INFO)
+            {
+                let staged = call.staged.clone();
+                self.put(out_raw, &staged);
+            }
+        }
+        let (calls, ..) = self.host.world.cells[c].port();
+        let call = &calls[&id];
         if let (Some(out), false) = (call.out, call.staged.is_empty())
             && !((vocab == Vocab::Exec
                 || (vocab, op) == (Vocab::Net, NET_DATAGRAM_RECV)
@@ -615,7 +677,7 @@ impl Machine<'_> {
             row[4..7].copy_from_slice(&pipes);
         }
         if vocab == Vocab::Net
-            && matches!(op, 2 | 3 | NET_LOCAL_ADDR | NET_PEER_ADDR)
+            && matches!(op, 2 | NET_LISTEN_WITH | 3 | NET_LOCAL_ADDR | NET_PEER_ADDR)
             && row[1] == 0
         {
             // A listener's bound address, an accepted socket's peer.

@@ -261,6 +261,7 @@ fn sim_world_run_grants_provider_vtables_and_crossed_socket_detach_attach() {
         TcpRoute {
             provider: net_p,
             origin: TcpOrigin::Listener(8080),
+            ceiling: None,
         },
     );
 
@@ -352,6 +353,7 @@ fn crossed_socket_keeps_unit_socket_stop_for_split_halves_and_cell_port_sockets(
             TcpRoute {
                 provider: cell_provider,
                 origin: TcpOrigin::Listener(9999),
+                ceiling: None,
             },
         );
         let _ = unsafe { unit_files_detach(files.handle(), &[key]) };

@@ -237,6 +237,22 @@ host_ops! {
     PLACE_LINK_ACCEPT = 228,
     /// HC-6: close one or both sides of a link (1 inbound, 2 outbound, 3 both).
     PLACE_LINK_CLOSE = 229,
+    /// P3 (NET-1a): symmetric TcpOptions, Clock-gated RX/TX timestamps, and portable TcpInfo.
+    CONNECT_WITH = 230,
+    LISTEN_WITH = 231,
+    TCP_SET_OPTION = 232,
+    TCP_QUICK_ACK = 233,
+    TCP_OPTIONS = 234,
+    TCP_INFO = 235,
+    READ_INFO = 236,
+    WRITE_INFO = 237,
+    RECV_STAMPED = 238,
+    SHARED_TAKE_STAMPED = 239,
+    SHARED_SEND_STAMPED = 240,
+    SHARED_TX_STAMP = 241,
+    SHARED_TX_STAMPS_DROPPED = 242,
+    SHARED_INFO = 243,
+    NET_NARROW_CEILING = 244,
 }
 
 // OpenMode's appended case numbers. Existing cases and tape records keep
@@ -285,12 +301,24 @@ pub fn net_operation(op: u8) -> bool {
             | SCRAM
             | RESOLVE
             | CRED_FETCH
+            | CONNECT_WITH
+            | LISTEN_WITH
+            | TCP_SET_OPTION
+            | TCP_QUICK_ACK
+            | TCP_OPTIONS
+            | TCP_INFO
+            | READ_INFO
+            | WRITE_INFO
+            | RECV_STAMPED
     )
 }
 
-/// `NetOp` ordinals (`core/core/provide.hirsel`) of `accept` and `accept_unix`.
+/// `NetOp` ordinals (`core/core/provide.hirsel`) of `accept`, `accept_unix`, and P3 option ops.
 pub const NET_OP_ACCEPT: u64 = 3;
 pub const NET_OP_UNIX_ACCEPT: u64 = 11;
+pub const NET_OP_CONNECT_WITH: u64 = 31;
+pub const NET_OP_LISTEN_WITH: u64 = 32;
+pub const NET_OP_TCP_SET_OPTION: u64 = 33;
 
 /// A Net call named by its provider operation code (a tape row) or, for a served Net,
 /// by its `NetOp` ordinal.
@@ -300,12 +328,19 @@ pub enum NetCall {
     Served(u64),
 }
 
-/// Whether a stream Net call may deliver `NetError::Exhausted` (wire `(13, 0)`): only the
-/// two accepts, natively and as a served Net's reply.
+/// Whether a stream Net call may deliver `NetError::Exhausted` (wire `(13, 0)`): the
+/// two accepts and P3 option-bearing TCP opens/mutations, natively and as a served Net's reply.
 pub fn delivers_exhausted(call: NetCall) -> bool {
     matches!(
         call,
-        NetCall::Host(ACCEPT | UNIX_ACCEPT) | NetCall::Served(NET_OP_ACCEPT | NET_OP_UNIX_ACCEPT)
+        NetCall::Host(ACCEPT | UNIX_ACCEPT | CONNECT_WITH | LISTEN_WITH | TCP_SET_OPTION)
+            | NetCall::Served(
+                NET_OP_ACCEPT
+                    | NET_OP_UNIX_ACCEPT
+                    | NET_OP_CONNECT_WITH
+                    | NET_OP_LISTEN_WITH
+                    | NET_OP_TCP_SET_OPTION
+            )
     )
 }
 

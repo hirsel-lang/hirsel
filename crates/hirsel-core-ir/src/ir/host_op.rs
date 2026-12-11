@@ -270,6 +270,21 @@ pub enum HostOp {
     DirWindowsBacked = hirsel_core_ids::host_op::DIR_WINDOWS_BACKED as isize,
     NetPermitsConnect = hirsel_core_ids::host_op::NET_PERMITS_CONNECT as isize,
     ClockIdleArmed = hirsel_core_ids::host_op::CLOCK_IDLE_ARMED as isize,
+    ConnectWith = hirsel_core_ids::host_op::CONNECT_WITH as isize,
+    ListenWith = hirsel_core_ids::host_op::LISTEN_WITH as isize,
+    TcpSetOption = hirsel_core_ids::host_op::TCP_SET_OPTION as isize,
+    TcpQuickAck = hirsel_core_ids::host_op::TCP_QUICK_ACK as isize,
+    TcpOptions = hirsel_core_ids::host_op::TCP_OPTIONS as isize,
+    TcpInfo = hirsel_core_ids::host_op::TCP_INFO as isize,
+    ReadInfo = hirsel_core_ids::host_op::READ_INFO as isize,
+    WriteInfo = hirsel_core_ids::host_op::WRITE_INFO as isize,
+    RecvStamped = hirsel_core_ids::host_op::RECV_STAMPED as isize,
+    SharedTakeStamped = hirsel_core_ids::host_op::SHARED_TAKE_STAMPED as isize,
+    SharedSendStamped = hirsel_core_ids::host_op::SHARED_SEND_STAMPED as isize,
+    SharedTxStamp = hirsel_core_ids::host_op::SHARED_TX_STAMP as isize,
+    SharedTxStampsDropped = hirsel_core_ids::host_op::SHARED_TX_STAMPS_DROPPED as isize,
+    SharedInfo = hirsel_core_ids::host_op::SHARED_INFO as isize,
+    NetNarrowCeiling = hirsel_core_ids::host_op::NET_NARROW_CEILING as isize,
 }
 
 mod authority;
@@ -287,6 +302,7 @@ impl HostOp {
             self,
             Self::NetDenials
                 | Self::Listen
+                | Self::ListenWith
                 | Self::Accept
                 | Self::LocalAddr
                 | Self::PeerAddr
@@ -541,6 +557,21 @@ impl HostOp {
         HostOp::ProvideNet,
         HostOp::ProvideExec,
         HostOp::ExecNarrow,
+        HostOp::ConnectWith,
+        HostOp::ListenWith,
+        HostOp::TcpSetOption,
+        HostOp::TcpQuickAck,
+        HostOp::TcpOptions,
+        HostOp::TcpInfo,
+        HostOp::ReadInfo,
+        HostOp::WriteInfo,
+        HostOp::RecvStamped,
+        HostOp::SharedTakeStamped,
+        HostOp::SharedSendStamped,
+        HostOp::SharedTxStamp,
+        HostOp::SharedTxStampsDropped,
+        HostOp::SharedInfo,
+        HostOp::NetNarrowCeiling,
     ];
     /// Stream selector of a terminal query's native adapter.
     pub const fn terminal_stream(self) -> Option<u8> {

@@ -10,15 +10,21 @@ pub(super) fn answers(vocab: Vocab, op: u64, reply: u64) -> bool {
         Vocab::Net => {
             (reply == R_FAILED && op != NET_RELEASED)
                 || match op {
-                    NET_CONNECT | NET_ACCEPT => reply == R_SOCKET,
-                    NET_LISTEN => reply == R_LISTENER,
+                    NET_CONNECT | NET_CONNECT_WITH | NET_ACCEPT => reply == R_SOCKET,
+                    NET_LISTEN | NET_LISTEN_WITH => reply == R_LISTENER,
                     NET_RESOLVE | NET_RECV | NET_SEND => reply == R_COUNT,
                     NET_HANDSHAKE | NET_PRESENT => reply == R_SECURED,
                     NET_HELLO => reply == R_COUNT,
                     NET_SERVE => reply == R_ACCEPTED,
                     NET_VERIFY => reply == R_SECURED,
-                    NET_SEND_SECRET | NET_READY => reply == R_DONE,
+                    NET_SEND_SECRET | NET_READY | NET_TCP_SET_OPTION | NET_TCP_QUICK_ACK => {
+                        reply == R_DONE
+                    }
                     NET_LOCAL_ADDR | NET_PEER_ADDR => reply == R_ADDRESS,
+                    NET_TCP_OPTIONS => reply == R_EFFECTIVE_OPTIONS,
+                    NET_TCP_INFO => reply == R_TRANSPORT_INFO,
+                    NET_RECV_STAMPED => reply == R_STAMPED_COUNT,
+                    NET_SEND_STAMPED => reply == R_SENT_STAMPED,
                     _ => false,
                 }
         }
@@ -135,7 +141,11 @@ pub(super) fn answer(
             if !(v4 || w[1] == 1) || w[4] > 0xffff {
                 return None;
             }
-            if tag == R_LISTENER && call.words[8] != 0 && w[1..5] != call.words[1..5] {
+            if tag == R_LISTENER
+                && op == NET_LISTEN
+                && call.words[8] != 0
+                && w[1..5] != call.words[1..5]
+            {
                 return None;
             }
             if tag != R_ADDRESS {
@@ -144,6 +154,33 @@ pub(super) fn answer(
                 }
                 out.value = w[0];
             }
+        }
+        R_STAMPED_COUNT if p.vocab == Vocab::Net => {
+            if w[0] != call.staged.len() as u64 {
+                return None;
+            }
+            let stamp_ok = match w[1] {
+                0 => w[2] == 0 && w[3] == 0 && w[4] == 0,
+                1 => w[2] <= 1 && w[3] <= 2,
+                _ => false,
+            };
+            if !stamp_ok {
+                return None;
+            }
+            out.value = w[0];
+        }
+        R_SENT_STAMPED if p.vocab == Vocab::Net => {
+            if w[0] > call.words[2] + call.words[3] || w[1] > u64::from(u32::MAX) {
+                return None;
+            }
+            out.value = w[0];
+            out.written = w[1];
+        }
+        R_EFFECTIVE_OPTIONS if p.vocab == Vocab::Net => {
+            hirsel_core_net::tcp_options::TcpEffectiveOptionsAbi::from_wire(&call.staged)?;
+        }
+        R_TRANSPORT_INFO if p.vocab == Vocab::Net => {
+            hirsel_core_net::tcp_options::TcpInfoAbi::from_wire(&call.staged)?;
         }
         R_SECURED => {
             // Some(i) names one of the offered protocols; None is (0, 0).

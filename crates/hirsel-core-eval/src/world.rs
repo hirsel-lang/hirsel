@@ -86,8 +86,16 @@ pub(super) struct World {
     pub(super) not_public: BTreeMap<Option<usize>, u64>,
     pub(super) missing_rule: BTreeMap<Option<usize>, (u64, [u64; 5])>,
     /// `net.narrow`'s list in progress, by builder: the parent Net, the rules
-    /// read so far, and whether one was invalid (NET-6).
-    pub(super) narrowing: BTreeMap<u64, (u64, Vec<hirsel_core_net::GrantRule>, bool)>,
+    /// and socket ceilings read so far, and whether one was invalid (NET-6, CAP-7).
+    pub(super) narrowing: BTreeMap<
+        u64,
+        (
+            u64,
+            Vec<hirsel_core_net::GrantRule>,
+            Vec<hirsel_core_net::tcp_options::SocketCeiling>,
+            bool,
+        ),
+    >,
     /// NET-18's `own_address` refusals per served Net's port.
     pub(super) own_address: BTreeMap<Option<usize>, u64>,
     pub(super) exec_grants: BTreeMap<u64, (usize, hirsel_core_net::exec::ExecRules)>,
@@ -123,6 +131,8 @@ pub(super) struct PortCall {
     pub(super) fields: Vec<Vec<u8>>,
     /// The caller's carrier that receives the staged reply bytes.
     pub(super) out: Option<u64>,
+    /// Fixed-size out-pointer slot for P3 `TcpOptions`/`TcpInfo`/`RecvStamped`.
+    pub(super) out_raw: Option<u64>,
     pub(super) staged: Vec<u8>,
     pub(super) taken: bool,
     pub(super) held: bool,
@@ -144,6 +154,7 @@ impl PortCall {
             words: row,
             fields: Vec::new(),
             out: None,
+            out_raw: None,
             staged: Vec::new(),
             taken: false,
             held: false,
@@ -225,6 +236,14 @@ pub(super) const NET_HELLO: u64 = 26;
 pub(super) const NET_SERVE: u64 = 27;
 pub(super) const NET_VERIFY: u64 = 28;
 pub(super) const NET_PRESENT: u64 = 30;
+pub(super) const NET_CONNECT_WITH: u64 = 31;
+pub(super) const NET_LISTEN_WITH: u64 = 32;
+pub(super) const NET_TCP_SET_OPTION: u64 = 33;
+pub(super) const NET_TCP_QUICK_ACK: u64 = 34;
+pub(super) const NET_TCP_OPTIONS: u64 = 35;
+pub(super) const NET_TCP_INFO: u64 = 36;
+pub(super) const NET_RECV_STAMPED: u64 = 37;
+pub(super) const NET_SEND_STAMPED: u64 = 38;
 pub(super) const PORT_SOCKET: u8 = 3;
 pub(super) const PORT_UNIX_SOCKET: u8 = 5;
 pub(super) const PORT_UNIX_LISTENER: u8 = 6;

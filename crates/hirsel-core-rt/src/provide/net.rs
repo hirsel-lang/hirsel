@@ -17,6 +17,8 @@ impl Port {
             request.operation,
             CONNECT
                 | LISTEN
+                | CONNECT_WITH
+                | LISTEN_WITH
                 | RESOLVE
                 | EXEC_SPAWN
                 | DATAGRAM_OPEN
@@ -183,6 +185,59 @@ impl Port {
                         accept.alpn.len as u64,
                     ]);
                 }
+            }
+            CONNECT_WITH => {
+                // SAFETY: CONNECT_WITH pins TcpOptionRequest in `path`.
+                let req = unsafe { &*request.path.cast::<hirsel_rt_host::net::TcpOptionRequest>() };
+                w[0] = NET_CONNECT_WITH;
+                w[1..5].copy_from_slice(&address);
+                w[5] = u64::from(n.public);
+                w[6..11].copy_from_slice(&req.options.net_op_words());
+            }
+            LISTEN_WITH => {
+                // SAFETY: LISTEN_WITH pins TcpOptionRequest in `path`.
+                let req = unsafe { &*request.path.cast::<hirsel_rt_host::net::TcpOptionRequest>() };
+                w[0] = NET_LISTEN_WITH;
+                w[1..5].copy_from_slice(&address);
+                w[5] = u64::from(n.backlog);
+                w[6..11].copy_from_slice(&req.options.net_op_words());
+            }
+            TCP_SET_OPTION => {
+                let id = self.socket(request.handle, Kind::Socket)?;
+                // SAFETY: TCP_SET_OPTION pins TcpOptionRequest in `path`.
+                let req = unsafe { &*request.path.cast::<hirsel_rt_host::net::TcpOptionRequest>() };
+                w[..6].copy_from_slice(&[
+                    NET_TCP_SET_OPTION,
+                    id,
+                    u64::from(req.update_kind),
+                    u64::from(req.update_a0),
+                    u64::from(req.update_a1),
+                    u64::from(req.update_a2),
+                ]);
+            }
+            TCP_QUICK_ACK => {
+                let id = self.socket(request.handle, Kind::Socket)?;
+                w[..2].copy_from_slice(&[NET_TCP_QUICK_ACK, id]);
+            }
+            TCP_OPTIONS => {
+                let id = self.socket(request.handle, Kind::Socket)?;
+                w[..3].copy_from_slice(&[
+                    NET_TCP_OPTIONS,
+                    id,
+                    hirsel_core_net::tcp_options::TCP_EFFECTIVE_OPTIONS_WIRE_BYTES as u64,
+                ]);
+            }
+            TCP_INFO | READ_INFO | WRITE_INFO => {
+                let id = self.socket(request.handle, Kind::Socket)?;
+                w[..3].copy_from_slice(&[
+                    NET_TCP_INFO,
+                    id,
+                    hirsel_core_net::tcp_options::TCP_INFO_WIRE_BYTES as u64,
+                ]);
+            }
+            RECV_STAMPED => {
+                let id = self.socket(request.handle, Kind::Socket)?;
+                w[..4].copy_from_slice(&[NET_RECV_STAMPED, id, spare, n.max_receive]);
             }
             _ => return None,
         }

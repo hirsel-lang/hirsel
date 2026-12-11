@@ -519,11 +519,37 @@ unsafe fn reply_live(
             }
         }
     }
+    if (p.vocab, tag) == (Vocab::Net, R_STAMPED_COUNT) {
+        // SAFETY: the unsettled RECV_STAMPED call pins its TcpOptionRequest.
+        unsafe {
+            let c = &p.calls[&id];
+            let req = &*(*c.request)
+                .path
+                .cast::<hirsel_rt_host::net::TcpOptionRequest>();
+            if !req.rx_stamp_out.is_null() {
+                let stamp = if w[1] == 1 {
+                    Some(hirsel_core_net::tcp_options::RxStamp {
+                        domain: hirsel_core_net::tcp_options::TimestampDomain::from_tag(w[2] as u8)
+                            .expect("checked domain"),
+                        quality: hirsel_core_net::tcp_options::StampQuality::from_tag(w[3] as u8)
+                            .expect("checked quality"),
+                        ns: w[4],
+                    })
+                } else {
+                    None
+                };
+                req.rx_stamp_out
+                    .write(hirsel_core_net::tcp_options::RxStampAbi::encode(stamp));
+            }
+        }
+    }
     let c = &p.calls[&id];
     if !profiled
         && !c.staged.is_empty()
         && !((p.vocab == Vocab::Exec
             || (p.vocab, c.words[0]) == (Vocab::Net, SERVED_DATAGRAM_RECV)
+            || (p.vocab, c.words[0]) == (Vocab::Net, NET_TCP_OPTIONS)
+            || (p.vocab, c.words[0]) == (Vocab::Net, NET_TCP_INFO)
             || (p.vocab, c.words[0]) == (Vocab::Dir, DirOp::Mkstemp.word()))
             && outcome.error != IoError::OK)
         && (p.vocab, c.words[0]) != (Vocab::Net, NET_VERIFY)
@@ -542,6 +568,21 @@ unsafe fn reply_live(
                 // Records become the caller's Ip elements; `answer` checked them.
                 let addresses = hirsel_core_net::ip_records(&c.staged).expect("checked records");
                 hirsel_rt_host::resolve::append(b, &addresses);
+            } else if (p.vocab, c.words[0]) == (Vocab::Net, NET_TCP_OPTIONS) {
+                let abi =
+                    hirsel_core_net::tcp_options::TcpEffectiveOptionsAbi::from_wire(&c.staged)
+                        .expect("checked effective options");
+                let req = &*(*c.request)
+                    .path
+                    .cast::<hirsel_rt_host::net::TcpOptionRequest>();
+                req.effective_out.write(abi);
+            } else if (p.vocab, c.words[0]) == (Vocab::Net, NET_TCP_INFO) {
+                let abi = hirsel_core_net::tcp_options::TcpInfoAbi::from_wire(&c.staged)
+                    .expect("checked tcp info");
+                let req = &*(*c.request)
+                    .path
+                    .cast::<hirsel_rt_host::net::TcpOptionRequest>();
+                req.info_out.write(abi);
             } else {
                 ptr::copy_nonoverlapping(c.staged.as_ptr(), b.data.add(b.len), c.staged.len());
                 b.len += c.staged.len();

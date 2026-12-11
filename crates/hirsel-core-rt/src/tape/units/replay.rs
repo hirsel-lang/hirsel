@@ -329,6 +329,7 @@ pub(in crate::tape) unsafe fn install_arrived_sockets(
                 hirsel_rt_host::net::TcpRoute {
                     provider: net_tape.provider,
                     origin,
+                    ceiling: None,
                 },
             );
         }

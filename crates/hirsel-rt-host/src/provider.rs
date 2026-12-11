@@ -434,8 +434,10 @@ unsafe fn admit<const RETURNABLE: bool>(
         {
             return Some(crate::provider::withdrawn(context, site));
         }
-        if matches!(operation, CONNECT | LISTEN | RESOLVE | EXEC_SPAWN)
-            && !crate::port::grant_live(&*provider, (*request).handle)
+        if matches!(
+            operation,
+            CONNECT | LISTEN | CONNECT_WITH | LISTEN_WITH | RESOLVE | EXEC_SPAWN
+        ) && !crate::port::grant_live(&*provider, (*request).handle)
         {
             return Some(crate::provider::withdrawn(context, site));
         }

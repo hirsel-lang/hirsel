@@ -58,4 +58,6 @@ pub const CLOSED: &[&str] = &[
     "provide.size_word",
     "provide.ip_half",
     "provide.tls_profile",
+    "provide.tcp_option_config",
+    "provide.tcp_option_update",
 ];

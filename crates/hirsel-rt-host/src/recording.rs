@@ -10,6 +10,11 @@ use hirsel_tape_format::{Frame, Sent, Taken};
 use std::sync::Arc;
 
 unsafe extern "Rust" {
+    /// True iff the running task belongs to a live recording or replaying tape unit
+    /// (false for unrecorded runs and `Side::Opaque` units).
+    #[link_name = "hirsel_rt_recording_active"]
+    pub safe fn active() -> bool;
+
     /// The source rules in Record or the inert snapshot (or its
     /// intersection) in Replay.
     #[link_name = "hirsel_rt_recording_net_rules"]

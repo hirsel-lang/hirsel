@@ -198,6 +198,15 @@ const NET_VERIFY: u64 = 28;
 /// `connect_presenting`'s client handshake: `Handshake`'s fields, then the
 /// chain; the key is never sent (TLS-1).
 const NET_PRESENT: u64 = 30;
+/// P3 (`NET-1a`) symmetric TCP options, timestamps, and transport telemetry.
+const NET_CONNECT_WITH: u64 = 31;
+const NET_LISTEN_WITH: u64 = 32;
+const NET_TCP_SET_OPTION: u64 = 33;
+const NET_TCP_QUICK_ACK: u64 = 34;
+const NET_TCP_OPTIONS: u64 = 35;
+const NET_TCP_INFO: u64 = 36;
+const NET_RECV_STAMPED: u64 = 37;
+const NET_SEND_STAMPED: u64 = 38;
 /// DirReply and StreamReply variants as `Reply[Op]` tags; NetReply shares
 /// Done, Failed and Count.
 use hirsel_core_ids::dir_port::reply::{
@@ -215,6 +224,10 @@ const R_PACKET: u64 = 15;
 const R_ADDRESS: u64 = 16;
 /// After UdpSockets (17) and UdpPackets (18).
 const R_ACCEPTED: u64 = 19;
+const R_STAMPED_COUNT: u64 = 20;
+const R_SENT_STAMPED: u64 = 21;
+const R_EFFECTIVE_OPTIONS: u64 = 22;
+const R_TRANSPORT_INFO: u64 = 23;
 
 /// A port caller's socket and listener keys: the registry's generation-0
 /// band with bit 33 set, so they never meet a registry key (generation 1 and
@@ -419,7 +432,11 @@ fn call_room(vocab: Vocab, words: &[u64; 11]) -> u64 {
     }
     match (vocab, words[0]) {
         (Vocab::Exec, exec::RECV) => words[2].min(words[3]),
-        (Vocab::Net, NET_RECV | NET_RESOLVE | NET_HELLO | SERVED_DATAGRAM_RECV) => words[2],
+        (
+            Vocab::Net,
+            NET_RECV | NET_RESOLVE | NET_HELLO | SERVED_DATAGRAM_RECV | NET_TCP_OPTIONS
+            | NET_TCP_INFO | NET_RECV_STAMPED,
+        ) => words[2],
         (Vocab::Net, udp::RECV | udp::TRY_RECV) => words[2],
         (Vocab::Net, 6 | NET_PRESENT | NET_SERVE | NET_VERIFY) => {
             hirsel_core_net::tls::negotiation::served_room(words)

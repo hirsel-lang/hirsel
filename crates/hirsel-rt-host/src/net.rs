@@ -18,11 +18,11 @@ use hirsel_core_net::{GrantRule, ResolveRule, RuleView, TlsRule, TlsTrust};
 use hirsel_rt_kernel::{Context, installed::Installed, provider::*};
 use std::ptr;
 
-#[repr(C)]
 #[derive(Default)]
 pub struct Rules {
     pub data: *const GrantRule,
     pub len: usize,
+    pub ceiling: Option<hirsel_core_net::tcp_options::SocketCeiling>,
 }
 impl Rules {
     /// # Safety
@@ -34,6 +34,10 @@ impl Rules {
             handle
         };
         unsafe { &*(ptr as *const Self) }
+    }
+
+    pub fn ceiling(&self) -> Option<hirsel_core_net::tcp_options::SocketCeiling> {
+        self.ceiling
     }
 
     /// # Safety
@@ -74,10 +78,18 @@ impl RulesStorage {
     }
 
     pub fn new(storage: impl IntoIterator<Item = GrantRule>) -> Self {
+        Self::with_ceiling(storage, None)
+    }
+
+    pub fn with_ceiling(
+        storage: impl IntoIterator<Item = GrantRule>,
+        ceiling: Option<hirsel_core_net::tcp_options::SocketCeiling>,
+    ) -> Self {
         let rows: Box<[_]> = storage.into_iter().collect();
         let view = Box::new(Rules {
             data: rows.as_ptr(),
             len: rows.len(),
+            ceiling,
         });
         Self {
             _rows: Some(Installed::new(rows)),
@@ -283,6 +295,7 @@ pub enum TcpOrigin {
 pub struct TcpRoute {
     pub provider: Provider,
     pub origin: TcpOrigin,
+    pub ceiling: Option<hirsel_core_net::tcp_options::SocketCeiling>,
 }
 /// # Safety
 /// Live run, typed Net grant, optional Clock designation and source site.
@@ -489,18 +502,20 @@ impl OwnedNet {
                 };
                 #[cfg(not(feature = "record"))]
                 let listener = handle;
-                let local = match (*files).tcp_routes.get(&listener) {
+                let (local, ceiling) = match (*files).tcp_routes.get(&listener) {
                     Some(TcpRoute {
                         origin: TcpOrigin::Listener(port),
+                        ceiling,
                         ..
-                    }) => *port,
-                    _ => 0,
+                    }) => (*port, *ceiling),
+                    _ => (0, None),
                 };
                 (*files).tcp_routes.insert(
                     outcome.value,
                     TcpRoute {
                         provider: (*this).provider,
                         origin: TcpOrigin::Accepted(local),
+                        ceiling,
                     },
                 );
             }
@@ -913,8 +928,10 @@ mod parts;
 mod release;
 pub use release::hirsel_core_socket_drop;
 pub(crate) mod shared;
+mod tcp_options;
 pub use parts::{hirsel_core_net_join, hirsel_core_net_split};
 pub use shared::*;
+pub use tcp_options::*;
 
 /// `trust` is 0 for a `Tls` rule's `SystemPin`, 1 for its `Sha256(digest)`,
 /// and 2 for a `TlsClient` rule, whose `digest` is its roots (TLS-9).
@@ -967,64 +984,6 @@ pub unsafe extern "C" fn hirsel_core_net_narrow_resolve(
         .ok()
         .and_then(ResolveRule::new);
     unsafe { narrow_add(builder, rule.map(GrantRule::Resolve)) }
-}
-
-/// `net.narrow`'s list in progress (NET-6): the parent Net, the rules read so
-/// far, and whether one was invalid. The emitted loop begins, adds each rule and
-/// ends with no other operation between, so a builder never outlives its call.
-pub(crate) struct Narrowing {
-    net: u64,
-    rules: Vec<GrantRule>,
-    invalid: bool,
-}
-
-/// # Safety
-/// Live run and typed Net grant.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_net_narrow_begin(
-    _context: *mut Context,
-    net: u64,
-    _site: u64,
-) -> Outcome {
-    let builder = Box::new(Narrowing {
-        net,
-        rules: Vec::new(),
-        invalid: false,
-    });
-    Outcome {
-        value: Box::into_raw(builder) as u64,
-        ..Outcome::default()
-    }
-}
-
-/// Adds one rule of the list; `None` is a rule that is not valid.
-///
-/// # Safety
-/// `builder` came from `hirsel_core_net_narrow_begin` and has not ended.
-pub(crate) unsafe fn narrow_add(builder: u64, rule: Option<GrantRule>) -> Outcome {
-    // SAFETY: forwarded caller contract.
-    let builder = unsafe { &mut *(builder as *mut Narrowing) };
-    match rule {
-        Some(rule) => builder.rules.push(rule),
-        None => builder.invalid = true,
-    }
-    Outcome::default()
-}
-
-/// # Safety
-/// Live run; `builder` came from `hirsel_core_net_narrow_begin` and has not ended.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_net_narrow_end(
-    context: *mut Context,
-    builder: u64,
-    site: u64,
-) -> Outcome {
-    // SAFETY: the emitted loop ends each builder exactly once.
-    let builder = unsafe { Box::from_raw(builder as *mut Narrowing) };
-    if builder.invalid {
-        return DENIED;
-    }
-    unsafe { narrow(context, builder.net, &builder.rules, site) }
 }
 
 pub(crate) use addr::{narrow, rule_view};

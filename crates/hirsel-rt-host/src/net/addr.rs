@@ -93,10 +93,13 @@ pub unsafe fn authorize(
         // SAFETY: the resolve adapter pins its request and the Net grant.
         return unsafe { !crate::resolve::authorize(provider, request) }.then_some(DENIED);
     }
-    if !matches!(request.operation, CONNECT | LISTEN) {
+    if !matches!(
+        request.operation,
+        CONNECT | LISTEN | CONNECT_WITH | LISTEN_WITH
+    ) {
         return None;
     }
-    // SAFETY: CONNECT and LISTEN carry the Net adapter's pinned extension.
+    // SAFETY: CONNECT/LISTEN/CONNECT_WITH/LISTEN_WITH carry the Net adapter's pinned extension.
     unsafe {
         #[cfg(feature = "record")]
         if hirsel_rt_kernel::recording::owns(provider) {
@@ -126,7 +129,7 @@ pub unsafe fn authorize(
 /// NET-18 part 2: mark a permitted CONNECT that only `Public` rules cover, so
 /// its provider refuses an address the host holds.
 unsafe fn mark_public(request: &Request, handle: u64, denial: Option<u8>) {
-    if request.operation != CONNECT || denial.is_some() {
+    if !matches!(request.operation, CONNECT | CONNECT_WITH) || denial.is_some() {
         return;
     }
     // SAFETY: network adapters pin the scalar address and the grant's Rules.
@@ -179,7 +182,7 @@ unsafe fn count_refusal(
     unsafe {
         let address = &(*request.path.cast::<NetworkRequest>()).address;
         let rules = Rules::from_handle(handle).as_slice();
-        let refusal = if request.operation == CONNECT
+        let refusal = if matches!(request.operation, CONNECT | CONNECT_WITH)
             && hirsel_core_net::not_public(
                 rules.iter().filter_map(GrantRule::as_address),
                 AddressDirection::Connect,
@@ -190,7 +193,7 @@ unsafe fn count_refusal(
             ) {
             Refusal::NotPublic
         } else {
-            let dir = if request.operation == CONNECT {
+            let dir = if matches!(request.operation, CONNECT | CONNECT_WITH) {
                 AddressDirection::Connect
             } else {
                 AddressDirection::Listen
@@ -266,7 +269,7 @@ unsafe fn request_denial(request: &Request, handle: u64) -> Option<u8> {
         let rules = Rules::from_handle(handle).as_slice();
         hirsel_core_net::address_denial(
             rules.iter().filter_map(GrantRule::as_address),
-            if request.operation == LISTEN {
+            if matches!(request.operation, LISTEN | LISTEN_WITH) {
                 AddressDirection::Listen
             } else {
                 AddressDirection::Connect
@@ -398,7 +401,10 @@ pub fn address_bytes(address: Address) -> [u8; 19] {
 /// adapter supplies.
 #[cfg(feature = "record")]
 pub unsafe fn denial(request: &Request) -> Option<u8> {
-    if matches!(request.operation, CONNECT | LISTEN) {
+    if matches!(
+        request.operation,
+        CONNECT | LISTEN | CONNECT_WITH | LISTEN_WITH
+    ) {
         // SAFETY: the network adapter supplies this operand for address operations.
         unsafe { (*request.path.cast::<NetworkRequest>()).denial }
     } else {
@@ -438,10 +444,12 @@ pub unsafe extern "C" fn hirsel_core_net_narrow(
 }
 
 /// NET-6: each parent rule intersected with every rule of the list.
+/// CAP-7: `SocketCeiling` is intersected monotonically; omitting it retains parent's ceiling.
 pub(crate) unsafe fn narrow(
     context: *mut Context,
     n: u64,
     list: &[GrantRule],
+    ceilings: &[hirsel_core_net::tcp_options::SocketCeiling],
     site: u64,
 ) -> Outcome {
     unsafe {
@@ -451,14 +459,18 @@ pub(crate) unsafe fn narrow(
         if !crate::port::grant_live(&provider, parent) {
             return crate::provider::withdrawn(context, site);
         }
-        let rules = Rules::from_handle(rule_view(&provider, parent)).as_slice();
+        let parent_rules = Rules::from_handle(rule_view(&provider, parent));
+        let rules = parent_rules.as_slice();
+        let ceiling =
+            hirsel_core_net::tcp_options::SocketCeiling::narrow(parent_rules.ceiling(), ceilings);
         let intersections: Vec<_> = rules
             .iter()
             .flat_map(|r| list.iter().filter_map(move |rule| r.intersect(rule)))
             .collect();
+        let ceiling_size = ceiling.map_or(0u64, |c| c.logical_size());
         let charge = intersections
             .iter()
-            .try_fold(0u64, |total, r| total.checked_add(r.logical_size()))
+            .try_fold(ceiling_size, |total, r| total.checked_add(r.logical_size()))
             .and_then(|n| n.checked_add(7))
             .map(|n| n & !7);
         let payer = (*context).current.payer();
@@ -473,7 +485,7 @@ pub(crate) unsafe fn narrow(
         }
         #[expect(clippy::unwrap_used, reason = "admit_run_owned refuses a None charge")]
         let charge = charge.unwrap();
-        let rules = RulesStorage::new(intersections);
+        let rules = RulesStorage::with_ceiling(intersections, ceiling);
         let handle = rules.handle();
         let files = host_file::files(context);
         (*files).registry.run_grants().net_grants.push(Grant {
@@ -612,11 +624,13 @@ pub(super) unsafe fn address_op(
             } else {
                 TcpOrigin::Listener(network.address.port)
             };
+            let ceiling = Rules::from_handle(rule_view(&*provider, request.handle)).ceiling();
             (*files).tcp_routes.insert(
                 outcome.value,
                 TcpRoute {
                     provider: *provider,
                     origin,
+                    ceiling,
                 },
             );
         }

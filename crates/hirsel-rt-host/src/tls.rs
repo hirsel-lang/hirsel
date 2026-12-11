@@ -396,6 +396,7 @@ unsafe fn connect(
                 TcpRoute {
                     provider,
                     origin: TcpOrigin::Connected(address),
+                    ceiling: None,
                 },
             );
             (*files).tls_writes.insert(
@@ -429,6 +430,7 @@ unsafe fn prepare(
         let Some(&TcpRoute {
             provider,
             origin: TcpOrigin::Connected(address),
+            ..
         }) = (*files).tcp_routes.get(&key)
         else {
             return Err(DENIED);

@@ -352,7 +352,7 @@ impl Machine<'_> {
         builder: u64,
         rule: Option<hirsel_core_net::GrantRule>,
     ) -> Vec<u64> {
-        let (_, rules, invalid) = self
+        let (_, rules, _, invalid) = self
             .host
             .world
             .narrowing
@@ -366,22 +366,29 @@ impl Machine<'_> {
     }
 
     /// NET-6: each parent rule intersected with every rule of the list.
+    /// CAP-7: `SocketCeiling` is intersected monotonically; omitting it retains parent's ceiling.
     pub(super) fn narrow_net(
         &mut self,
         t: &Task,
         parent: u64,
         rules: &[hirsel_core_net::GrantRule],
+        ceilings: &[hirsel_core_net::tcp_options::SocketCeiling],
     ) -> Vec<u64> {
         let grants = &self.host.world.network.grants;
+        let ceiling = hirsel_core_net::tcp_options::SocketCeiling::narrow(
+            self.host.world.network.ceilings.get(&parent).copied(),
+            ceilings,
+        );
         let intersections: Vec<_> = grants
             .get(&parent)
             .into_iter()
             .flatten()
             .flat_map(|r| rules.iter().filter_map(move |rule| r.intersect(rule)))
             .collect();
+        let ceiling_size = ceiling.map_or(0u64, |c| c.logical_size());
         let charge = intersections
             .iter()
-            .try_fold(0u64, |total, r| total.checked_add(r.logical_size()))
+            .try_fold(ceiling_size, |total, r| total.checked_add(r.logical_size()))
             .and_then(|n| n.checked_add(7))
             .map(|n| n & !7)
             .expect("host-sized rule storage");
@@ -403,6 +410,9 @@ impl Machine<'_> {
                 .expect("run-local handle counter")
         };
         self.host.world.network.grants.insert(key, intersections);
+        if let Some(ceiling) = ceiling {
+            self.host.world.network.ceilings.insert(key, ceiling);
+        }
         self.host.world.grant_charges.push((payer.clone(), charge));
         vec![key, 0, 0, 0]
     }

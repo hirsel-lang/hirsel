@@ -633,10 +633,7 @@ impl Machine<'_> {
                     _ if matches!(dir, Some(DirOp::Mkdtemp | DirOp::ReadAt | DirOp::Mkstemp)) => {
                         call.words[3]
                     }
-                    (
-                        Vocab::Net,
-                        1 | 4 | NET_HELLO | NET_DATAGRAM_RECV | udp::RECV | udp::TRY_RECV,
-                    ) => call.words[2],
+                    (Vocab::Net, op) if tcp_options::is_fill_room_op(op) => call.words[2],
                     (Vocab::Net, 6 | NET_PRESENT | NET_SERVE | NET_VERIFY) => {
                         hirsel_core_net::tls::negotiation::served_room(&call.words)
                     }
@@ -919,9 +916,10 @@ pub(super) fn port_reply_outcome(vocab: Vocab, op: u64, v: [u64; 5], inode: u64)
         (Vocab::Dir, op) if matches!(DirOp::from_word(op), Some(DirOp::Stat | DirOp::StatFile)) => {
             [&v[..], &[if v[1] == 0 { inode } else { 0 }]].concat()
         }
-        (Vocab::Net, 2 | 3 | 6 | NET_PRESENT | NET_VERIFY | NET_LOCAL_ADDR | NET_PEER_ADDR) => {
-            [&v[..4], &[0; 4]].concat()
-        }
+        (
+            Vocab::Net,
+            2 | 3 | 6 | NET_PRESENT | NET_VERIFY | NET_LOCAL_ADDR | NET_PEER_ADDR | NET_LISTEN_WITH,
+        ) => [&v[..4], &[0; 4]].concat(),
         (Vocab::Net, udp::BIND | udp::LOCAL) => [&v[..4], &[0; 4]].concat(),
         (Vocab::Exec, exec::SPAWN) => [&v[..4], &[0; 3]].concat(),
         _ => v[..4].to_vec(),

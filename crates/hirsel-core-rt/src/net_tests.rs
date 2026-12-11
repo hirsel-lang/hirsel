@@ -147,14 +147,9 @@ fn net_narrow_retains_charge_until_run_end_and_refuses_invalid_or_capacity() {
         File::create("/dev/null").unwrap().into(),
     );
     let provider = os.provider();
-    let rules = Rules {
-        data: &rule,
-        len: 1,
-    };
+    let rules = RulesStorage::new([rule]);
     let mut files = Files::default();
-    let n = files
-        .registry
-        .grant(provider, (&rules as *const Rules) as u64);
+    let n = files.registry.grant(provider, rules.handle());
     let mut context = context::new(40);
     context.host_files = files.handle().into();
     unsafe {

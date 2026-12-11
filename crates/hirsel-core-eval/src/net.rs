@@ -5,6 +5,8 @@ use hirsel_core_net::{AddressDirection, GrantRule};
 #[derive(Default)]
 pub struct Network {
     pub grants: BTreeMap<u64, Vec<hirsel_core_net::GrantRule>>,
+    pub ceilings: BTreeMap<u64, hirsel_core_net::tcp_options::SocketCeiling>,
+    pub socket_ceilings: BTreeMap<u64, hirsel_core_net::tcp_options::SocketCeiling>,
     pub sockets: hirsel_rt_reactor::Sockets,
 }
 /// Run with the network harness's configured authority and owned descriptors.
@@ -272,8 +274,9 @@ impl Machine<'_> {
                         }
                         return Ok(row);
                     }
+                    let ceiling = self.host.world.network.ceilings.get(&a[0]).copied();
                     if let Some(&c) = self.host.world.port_grants.get(&a[0]) {
-                        if op == HostOp::Listen && a[4] == 0 {
+                        let row = if op == HostOp::Listen && a[4] == 0 {
                             let candidates = hirsel_core_net::listen_ports(
                                 rules.iter().filter_map(GrantRule::as_address),
                                 a[1] as u8,
@@ -281,17 +284,30 @@ impl Machine<'_> {
                                 a[3],
                             );
                             let mut args = a.to_vec();
+                            let mut out = vec![0, 4, 0, 0, 0, 0, 0, 0];
                             for port in candidates.candidates(a[2] ^ a[3]) {
                                 args[4] = u64::from(port);
                                 let row =
                                     self.net_call(t, op, c, u64::from(port != 0), true, &args)?;
                                 if row[1] != 4 {
-                                    return Ok(row);
+                                    out = row;
+                                    break;
                                 }
                             }
-                            return Ok(vec![0, 4, 0, 0, 0, 0, 0, 0]);
+                            out
+                        } else {
+                            self.net_call(t, op, c, 0, true, a)?
+                        };
+                        if row[1] == 0
+                            && let Some(ceiling) = ceiling
+                        {
+                            self.host
+                                .world
+                                .network
+                                .socket_ceilings
+                                .insert(row[0] & !3, ceiling);
                         }
-                        return self.net_call(t, op, c, 0, true, a);
+                        return Ok(row);
                     }
                 }
             }
@@ -339,7 +355,19 @@ impl Machine<'_> {
                             return Ok(vec![0, 0, 0, 0]);
                         }
                     }
-                    return self.net_call(t, op, c, id, live, a);
+                    let row = self.net_call(t, op, c, id, live, a)?;
+                    if op == HostOp::Accept
+                        && row[1] == 0
+                        && let Some(&ceiling) =
+                            self.host.world.network.socket_ceilings.get(&(a[0] & !3))
+                    {
+                        self.host
+                            .world
+                            .network
+                            .socket_ceilings
+                            .insert(row[0] & !3, ceiling);
+                    }
+                    return Ok(row);
                 }
             }
             _ => unreachable!(),
