@@ -7,6 +7,11 @@ pub type CheckpointFrame: key {
     digest: Inline[u8, 32]
 }
 
+pub type CheckpointRecord: key {
+    frame: CheckpointFrame,
+    links: page_layout.CheckpointExtent
+}
+
 type CheckpointChild {
     last: u64,
     extent: page_layout.CheckpointExtent
@@ -16,7 +21,7 @@ const CHECKPOINT_FANOUT: u64 = 32
 
 const CHECKPOINT_BRANCH_WIDTH: u64 = 52
 
-const CHECKPOINT_LEAF_WIDTH: u64 = 73
+const CHECKPOINT_LEAF_WIDTH: u64 = 117
 
 fn checkpoint_digest(raw: Bytes, at: u64) -> Inline[u8, 32] noalloc {
     let mut digest: Inline[u8, 32] = [0; 32]
@@ -61,7 +66,7 @@ fn finish_checkpoint_node(raw: Bytes, start: u64) -> page_layout.CheckpointExten
 // Input is the live location index in stamp order, after the pack writer
 // has sealed the frames. A parent follows its children in the immutable file.
 pub fn encode_checkpoint_index(
-    frames: List[CheckpointFrame],
+    frames: List[CheckpointRecord],
     mut raw: Bytes,
 ) -> Result[page_layout.CheckpointExtent, types.Failure] {
     let mut children: List[CheckpointChild] = list.new()
@@ -73,7 +78,7 @@ pub fn encode_checkpoint_index(
         types.capacity(list.try_reserve(mut raw, 1 + count * CHECKPOINT_LEAF_WIDTH))?
         list.push(mut raw, 0u8)
         for i in from .. from + count {
-            let frame = frames[i]
+            let frame = frames[i].frame
             let place = frame.place
             if place.stamp <= last || place.pack == 0 || place.offset < 72 {
                 return Error(format.disk_fault("checkpoint index", start, Order))
@@ -87,6 +92,12 @@ pub fn encode_checkpoint_index(
             list.put_word_le(mut raw, place.checksum)
             list.push(mut raw, frame.class)
             for byte in frame.digest {
+                list.push(mut raw, byte)
+            }
+            let links = frames[i].links
+            list.put_word_le(mut raw, links.offset)
+            list.put_word_le(mut raw, links.width)
+            for byte in links.digest {
                 list.push(mut raw, byte)
             }
         }
@@ -193,12 +204,23 @@ fn read_checkpoint_node(
     Ok(CheckpointNode(raw: take raw, level, count, stride))
 }
 
-pub fn find_checkpoint_frame(
+fn checkpoint_record(raw: Bytes, at: u64) -> CheckpointRecord noalloc {
+    CheckpointRecord(
+        frame: checkpoint_frame(raw, at),
+        links: page_layout.CheckpointExtent(
+            offset: list.word_le(raw, at + 73),
+            width: list.word_le(raw, at + 81),
+            digest: checkpoint_digest(raw, at + 85),
+        ),
+    )
+}
+
+fn find_checkpoint_record(
     mut file: HostFile,
     path: String,
     root: page_layout.CheckpointExtent,
     stamp: u64,
-) -> Result[Option[CheckpointFrame], types.Failure] waits {
+) -> Result[Option[CheckpointRecord], types.Failure] waits {
     let mut end = disk_io(host.stat_file(mut file))?.size
     let mut extent = root
     let mut expected: Option[(u8, u64)] = None
@@ -223,7 +245,7 @@ pub fn find_checkpoint_frame(
         if node.level == 0 {
             return Ok(
                 if upper == stamp {
-                    Some(checkpoint_frame(node.raw, at))
+                    Some(checkpoint_record(node.raw, at))
                 } else {
                     None
                 },
@@ -232,6 +254,18 @@ pub fn find_checkpoint_frame(
         end = extent.offset
         extent = checkpoint_child(node.raw, at)
         expected = Some((node.level - 1, upper))
+    }
+}
+
+pub fn find_checkpoint_frame(
+    mut file: HostFile,
+    path: String,
+    root: page_layout.CheckpointExtent,
+    stamp: u64,
+) -> Result[Option[CheckpointFrame], types.Failure] waits {
+    match find_checkpoint_record(mut file, path, root, stamp)? {
+        Some(record) => Ok(Some(record.frame)),
+        None => Ok(None),
     }
 }
 
@@ -597,7 +631,9 @@ pub fn write_checkpoint_index(
     } else {
         None
     }
-    let mut frames: List[CheckpointFrame] = list.new()
+    let context = format.DiskContext(store: id, role: 3, seq)
+    let mut raw = types.capacity(format.disk_header_bytes(context, 0, 0, 2))?
+    let mut frames: List[CheckpointRecord] = list.new()
     let mut rows = std.omap.range(locations.frames.values, Unbounded, Unbounded)
     // Unbounded: consumes each located stamp of the selected generation once.
     while let Some((stamp, row)) = std.omap.next(mut rows) forever {
@@ -621,13 +657,12 @@ pub fn write_checkpoint_index(
             found
         }
         types.capacity(list.try_reserve(mut frames, 1))?
-        list.push(mut frames, frame)
+        let links = append_checkpoint_links(mut raw, stamp, row)?
+        list.push(mut frames, CheckpointRecord(frame, links))
     }
     if let Some(take file) = take prior {
         disk_io(host.close(take file))?
     }
-    let context = format.DiskContext(store: id, role: 3, seq)
-    let mut raw = types.capacity(format.disk_header_bytes(context, 0, 0, 2))?
     let node = encode_checkpoint_index(frames, mut raw)?
     let path = paged_pack_path(seq)?
     let temporary = types.capacity(disk_path("p-", seq, ".tmp"))?
@@ -651,8 +686,9 @@ fn scrub_index_node(
         let at = 1 + node.stride * i
         let upper: u64 = list.word_le(node.raw, at)
         if node.level == 0 {
-            let frame = checkpoint_frame(node.raw, at)
-            scrub_checkpoint_frame(d, frame)?
+            let record = checkpoint_record(node.raw, at)
+            let _ = checkpoint_location(mut file, path, record, extent.offset)?
+            scrub_checkpoint_frame(d, record.frame)?
         } else {
             scrub_index_node(
                 d,

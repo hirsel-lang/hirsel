@@ -1,0 +1,179 @@
+// The holder and list roots live in MANIFEST. Only page-to-page ownership is
+// stored here, so per-open pin serials can be assigned in manifest order.
+pub fn append_checkpoint_links(
+    mut wire: Bytes,
+    stamp: u64,
+    location: FrameLocation,
+) -> Result[page_layout.CheckpointExtent, types.Failure] {
+    let children = list.len(location.outgoing)
+    let mut parents = 0u64
+    for source in location.incoming {
+        if let PageSource(_) = source {
+            parents += 1
+        }
+    }
+    let edges = int.saturating_add(children, parents)
+    if edges > (4294967295u64 - 18) / 8 {
+        return Error(Limit(Ids))
+    }
+    let at = list.len(wire)
+    types.capacity(list.try_reserve(mut wire, 18 + 8 * edges))?
+    list.put_word_le(mut wire, stamp)
+    list.put_word_le(mut wire, location.image)
+    let child_count: u32 = int.narrow(children)
+    let parent_count: u32 = int.narrow(parents)
+    list.put_word_le(mut wire, child_count)
+    list.put_word_le(mut wire, parent_count)
+    for child in location.outgoing {
+        list.put_word_le(mut wire, child)
+    }
+    for source in location.incoming {
+        if let PageSource(parent) = source {
+            list.put_word_le(mut wire, parent)
+        }
+    }
+    Ok(finish_checkpoint_node(wire, at))
+}
+
+fn checkpoint_location(
+    mut file: HostFile,
+    path: String,
+    record: CheckpointRecord,
+    end: u64,
+) -> Result[FrameLocation, types.Failure] waits {
+    let links = record.links
+    let at = links.offset
+    let width: u64 = int.widen(links.width)
+    if width < 18 || at > end || width > end - at {
+        return Error(format.disk_fault(path, at, Malformed))
+    }
+    let wire = read_disk_bytes(mut file, path, at, width)?
+    if std.sha256.hash(wire) != links.digest {
+        return Error(format.disk_fault(path, at, Checksum))
+    }
+    let stamp: u64 = list.word_le(wire, 0)
+    let image: u16 = list.word_le(wire, 8)
+    let children: u32 = list.word_le(wire, 10)
+    let parents: u32 = list.word_le(wire, 14)
+    let count: u64 = int.widen(children)
+    let incoming_count: u64 = int.widen(parents)
+    if stamp != record.frame.place.stamp || width != 18 + 8 * (count + incoming_count) {
+        return Error(format.disk_fault(path, at, Malformed))
+    }
+    let mut outgoing: List[u64] = list.new()
+    let mut incoming: List[IncomingEdge] = list.new()
+    types.capacity(list.try_reserve(mut outgoing, count))?
+    types.capacity(list.try_reserve(mut incoming, incoming_count))?
+    for i in 0 .. count {
+        let child: u64 = list.word_le(wire, 18 + 8 * i)
+        if child == 0 || child == stamp {
+            return Error(format.disk_fault(path, at, Order))
+        }
+        list.push(mut outgoing, child)
+    }
+    for i in 0 .. incoming_count {
+        let parent: u64 = list.word_le(wire, 18 + 8 * (count + i))
+        if parent == 0 || parent == stamp {
+            return Error(format.disk_fault(path, at, Order))
+        }
+        list.push(mut incoming, PageSource(parent))
+    }
+    Ok(FrameLocation(
+        wire_digest: Some(record.frame.digest),
+        place: record.frame.place,
+        class: record.frame.class,
+        image,
+        outgoing: take outgoing,
+        incoming: take incoming,
+    ))
+}
+
+// Hydrate the AP16 records directly from the authenticated index. A frame's
+// bytes and decoded page are independent of its ownership record.
+fn checkpoint_locations_under(
+    mut file: HostFile,
+    path: String,
+    extent: page_layout.CheckpointExtent,
+    end: u64,
+    lower: u64,
+    expected: Option[(u8, u64)],
+    mut known: PageLocations,
+) -> Result[(), types.Failure] waits {
+    let node = read_checkpoint_node(mut file, path, extent, end, lower, expected)?
+    let mut previous = lower
+    for i in 0 .. node.count {
+        let at = 1 + node.stride * i
+        let upper: u64 = list.word_le(node.raw, at)
+        if node.level == 0 {
+            let record = checkpoint_record(node.raw, at)
+            let row = checkpoint_location(mut file, path, record, extent.offset)?
+            let place = row.place
+            let Some(pack) = disk_index_get(known.packs, place.pack) else {
+                return Error(format.disk_fault(path, extent.offset, Dangling(upper)))
+            }
+            if row.class != pack.class {
+                return Error(format.disk_fault(path, extent.offset, Malformed))
+            }
+            known.images = int.saturating_add(known.images, frame_charge(row))
+            types
+                .capacity(disk_index_put(
+                mut known.members,
+                (place.pack, upper),
+                (),
+                member_charge,
+            ))?
+            types.capacity(disk_index_put(mut known.frames, upper, take row, frame_edge_charge))?
+        } else {
+            checkpoint_locations_under(
+                mut file,
+                path,
+                checkpoint_child(node.raw, at),
+                extent.offset,
+                previous,
+                Some((node.level - 1, upper)),
+                mut known,
+            )?
+        }
+        previous = upper
+    }
+    Ok(())
+}
+
+pub fn checkpoint_pack_inventory(
+    current: PageManifest,
+    inventory: Map[u64, pages.PagePack],
+) -> Result[PageLocations, types.Failure] {
+    let mut known = new_page_locations()
+    known.checkpoint = current.checkpoint
+    known.pending = Some(arc.new(clone(current)))
+    for (seq, pack) in inventory {
+        types.capacity(disk_index_put(mut known.packs, seq, clone(pack), pack_edge_charge))?
+    }
+    Ok(take known)
+}
+
+// A cut prepares a private copy. On failure the installed cache still names
+// its checkpoint, and a retry starts from the same immutable ownership rows.
+pub fn load_checkpoint_locations(
+    d: Dir,
+    id: types.StoreKey,
+    base: PageLocations,
+) -> Result[PageLocations, types.Failure] waits {
+    let Some(current) = view base.pending else {
+        return Error(format.disk_fault("MANIFEST", 72, Malformed))
+    }
+    let root = option.unwrap(base.checkpoint)
+    let mut known = share_page_locations(base)
+    let path = paged_pack_path(root.pack)?
+    let mut file = open_checkpoint_index(d, id, root)?
+    let size = disk_io(host.stat_file(mut file))?.size
+    checkpoint_locations_under(mut file, path, root.node, size, 0, None, mut known)?
+    disk_io(host.close(take file))?
+    add_manifest_sources(mut known, current)?
+    known.pending = None
+    Ok(take known)
+}
+
+pub fn install_checkpoint_locations(mut state: PackDiskState, take known: PageLocations) {
+    state.locations = take known
+}
