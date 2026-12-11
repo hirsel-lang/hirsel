@@ -82,22 +82,40 @@ function session(caller) {
   return {
     calls, sent: sent.promise,
     socket() {
+      let claim;
       const emit = frame => queueMicrotask(() => socket.onmessage?.({data: Frame.encode(frame)}));
       const socket = {
         binaryType: '', onopen: null, onmessage: null, onclose: null, onerror: null,
         send(data) {
           const frame = Frame.decode(data);
           if (frame.tag === 'Hello') {
-            emit({tag: 'Welcome', values: [caller, 1n, grant, 262144, 0n, identity.digest,
+            emit({tag: 'Welcome', values: [caller, 1n, grant, 262144, 262144n, identity.digest,
               identity.target, identity.n_place, 14000000n, 5184000000n, {hi: 0n, lo: 0n}, 0, {item_bytes: 262132, positions: 64, retained_bytes: 262144n}]});
             want.forEach((_, i) => emit({tag: 'Placed', value: {tag: 'Ready', value: i}}));
+          } else if (frame.tag === 'Ping') {
+            emit({tag: 'Pong', value: frame.value});
           } else if (frame.tag === 'Window') {
             const [epoch, requested, usedCalls, usedBytes] = frame.values;
             emit({tag: 'Credit', values: [epoch, {...grant, calls: usedCalls + BigInt(requested.calls),
               byte_count: usedBytes + requested.byte_count}]});
+          } else if (frame.tag === 'QueueResume') {
+            const {stream, epoch, settled} = frame.value;
+            claim = {stream, epoch, handle: 1n};
+            emit({tag: 'QueueReady', values: [stream, epoch, {tag: 'Owned', values: [claim.handle, settled, settled]}]});
           } else if (frame.tag === 'Call') {
-            calls.push(...frame.values[0].map(start => start.values[1]));
-            sent.resolve();
+            try {
+              const [starts] = frame.values;
+              assert.equal(starts.length, 1);
+              assert.equal(starts[0].tag, 'NumberedStart');
+              const item = starts[0].values[1];
+              assert.ok(claim);
+              assert.equal(item.handle, claim.handle);
+              assert.equal(item.epoch, claim.epoch);
+              calls.push({...item, stream: claim.stream});
+              sent.resolve();
+            } catch (error) {
+              sent.reject(error);
+            }
           }
         },
         close() {},

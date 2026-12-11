@@ -79,11 +79,14 @@ await memoryStorageIsolation();
 type SentCall = {stream: {t: bigint; n: bigint}; p: bigint; args: Uint8Array};
 const grant = {calls: 0n, byte_count: 0n, share_calls: 16, share_bytes: 262144n};
 const welcome: Frame = {tag: 'Welcome', values: [
-  caller, 1n, grant, 262144, 0n, identity.digest, identity.target, identity.n_place, 14000000n, 5184000000n, {hi:0n, lo:0n}, 0,
+  caller, 1n, grant, 262144, 262144n, identity.digest, identity.target, identity.n_place, 14000000n, 5184000000n,
+  {hi:0n, lo:0n}, 0, {item_bytes: 262132, positions: 64, retained_bytes: 262144n},
 ]};
 function openSocket(captured?: SentCall[], onSend?: () => void): Socket {
   let version = 1n;
+  let nextSend = 0n;
   let credit = grant;
+  const claims = new Map<bigint, {stream: SentCall['stream']; epoch: bigint; next: bigint}>();
   const emit = (frame: Frame) => {
     const data = Frame.encode(frame);
     queueMicrotask(() => socket.onmessage?.({data}));
@@ -96,8 +99,19 @@ function openSocket(captured?: SentCall[], onSend?: () => void): Socket {
         assert.deepEqual(frame.values[0], want);
         emit(welcome);
         want.forEach((_, i) => emit({tag: 'Placed', value: {tag: 'Ready', value: i}}));
+      } else if (frame.tag === 'Ping') {
+        emit({tag: 'Pong', value: frame.value});
+      } else if (frame.tag === 'QueueResume') {
+        const {stream, epoch, settled, allocated, pending} = frame.value;
+        assert.deepEqual(settled, allocated);
+        assert.deepEqual(pending, []);
+        const handle = BigInt(claims.size + 1);
+        claims.set(handle, {stream, epoch, next: settled.tag === 'Some' ? settled.value + 1n : 0n});
+        emit({tag: 'QueueReady', values: [stream, epoch, {tag: 'Owned', values: [handle, settled, settled]}]});
       } else if (frame.tag === 'Window') {
         const [epoch, requested, usedCalls, usedBytes] = frame.values;
+        assert.ok(usedCalls >= nextSend);
+        nextSend = usedCalls;
         const calls = usedCalls + BigInt(requested.calls), bytes = usedBytes + requested.byte_count;
         if (calls > credit.calls || bytes > credit.byte_count) {
           credit = {...grant, calls: calls > credit.calls ? calls : credit.calls,
@@ -116,15 +130,31 @@ function openSocket(captured?: SentCall[], onSend?: () => void): Socket {
       } else {
         assert.equal(frame.tag, 'Call');
         onSend?.();
-        const [calls, local] = frame.values;
-        assert.equal(calls.length, 1);
-        assert.equal(local.length, 0);
-        const {stream, p, slot, arg: args} = calls[0];
-        assert.ok(slot === 0 || slot === 3);
-        if (captured) captured.push({stream, p, args: args.slice()});
-        else assert.deepEqual(args, new Uint8Array());
-        const reply = slot === 3 ? recoveredPayload : payload;
-        emit({tag: 'Batch', values: [version, {tag:'Holder'}, 0n, [], [{stream, p, outcome: {tag: 'Returned', value: reply}}], []]});
+        const [starts] = frame.values;
+        assert.equal(starts.length, 1);
+        const start = starts[0], send_id = nextSend++;
+        if (start.tag === 'StreamStart') {
+          const [length, {stream, p, slot, arg}] = start.values;
+          assert.equal(slot, 0);
+          assert.equal(length, 0);
+          assert.deepEqual(arg, new Uint8Array());
+          emit({tag: 'Batch', values: [version, {tag:'Holder'}, 0n, [], [{stream, p, outcome: {tag: 'Returned', value: payload}}], [], []]});
+          return;
+        }
+        if (start.tag !== 'NumberedStart') assert.fail(`unexpected call start: ${start.tag}`);
+        const [length, {handle, epoch, position, slot, arg}] = start.values;
+        const claim = claims.get(handle);
+        assert.ok(claim);
+        assert.equal(epoch, claim.epoch);
+        assert.equal(position, claim.next);
+        claim.next++;
+        assert.equal(slot, 3);
+        assert.equal(length, arg.length);
+        if (captured) captured.push({stream: claim.stream, p: position, args: arg.slice()});
+        else assert.deepEqual(arg, new Uint8Array());
+        emit({tag: 'Batch', values: [version, {tag:'Holder'}, 0n, [], [], [], [{
+          send_id, handle, epoch, position, result: {tag: 'Decided', value: {tag: 'Returned', value: recoveredPayload}},
+        }]]});
       }
     },
     close() {},
@@ -366,13 +396,15 @@ const roomSocket = (): Socket => {
       if (frame.tag === 'Hello') {
         emit(welcome);
         want.forEach((_, i) => emit({tag: 'Placed', value: {tag: 'Ready', value: i}}));
+      } else if (frame.tag === 'Ping') {
+        emit({tag: 'Pong', value: frame.value});
       } else if (frame.tag === 'Set' || frame.tag === 'Send' || frame.tag === 'Subscribe' || frame.tag === 'Unsubscribe') {
         sent.push(frame);
         if (frame.tag === 'Subscribe') {
           const [id, slot] = frame.values;
           assert.equal(slot, 2);
           emit({tag: 'SendCredit', value: 1n});
-          emit({tag: 'Batch', values: [1n, {tag:'Holder'}, 0n, [{tag: 'Complete', values: [id, codec.Value2.encode({tag: 'Join'}), []]}], [], []]});
+          emit({tag: 'Batch', values: [1n, {tag:'Holder'}, 0n, [{tag: 'Complete', values: [id, codec.Value2.encode({tag: 'Join'}), []]}], [], [], []]});
         }
       }
     },
@@ -542,7 +574,7 @@ try {
   // Spoke, this client's image carries the public count only: 1 + two admissions + its own
   // removal = 4, below the 5 it saw as Join. set() is stored, and written once Join returns.
   const regrant = (tag: 'Spoke' | 'Join', version: bigint) =>
-    deliver({tag: 'Batch', values: [version, {tag:'Holder'}, 0n, [{tag: 'Complete', values: [id, codec.Value2.encode({tag}), []]}], [], []]});
+    deliver({tag: 'Batch', values: [version, {tag:'Holder'}, 0n, [{tag: 'Complete', values: [id, codec.Value2.encode({tag}), []]}], [], [], []]});
   await deliver(live({sub: id, incarnation: b, revision: 4n, joined: [[3, other]]}));
   await deliver(live({sub: id, incarnation: b, revision: 5n, left: [3]}));
   await regrant('Spoke', 2n);
