@@ -39,13 +39,16 @@ fn f3 = n3 g1 extern
     );
     assert_ne!(origin(&m), Some(Origin::Function(FuncId(1))));
     m.functions[0].body.as_mut().unwrap().insts.remove(3);
-    let ptr_ty = match m.signatures[1].params[0] {
-        Param::Value(t) => t,
-        _ => unreachable!(),
+    let Param::Borrow {
+        pt,
+        loan: Loan::Mut,
+    } = m.signatures[1].params[0]
+    else {
+        panic!("expected a mutable pointer loan");
     };
     let b = m.functions[0].body.as_mut().unwrap();
     let v = ValueId(b.values.len() as u32);
-    b.values.push(ptr_ty);
+    b.values.push(Ty::Ptr(pt));
     b.insts.insert(
         3,
         Inst::Pointer {
