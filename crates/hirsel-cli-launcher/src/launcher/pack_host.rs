@@ -11,7 +11,7 @@
 //! was opened with is refused at Stage; the launcher replaces that Place cold.
 mod describe;
 mod notices;
-pub use describe::inspect_packed_place;
+pub use describe::{inspect_admitted_place, inspect_packed_place};
 use notices::Board;
 #[cfg(test)]
 use notices::NoticesStalled;

@@ -8,7 +8,8 @@ use super::code_publication;
 use super::objects::Records;
 use super::recovery::{self, Release};
 use super::session::{
-    Approvals, Attempt, CodePrefix, Failure, Grants, Green, PublishChild, PublishLimits, Summary,
+    Approvals, Attempt, CodePrefix, Failure, Grants, Green, Group, PublishChild, PublishLimits,
+    Summary,
 };
 use super::{Conn, Readiness};
 use hirsel_core_driver::code_admission::{
@@ -182,6 +183,7 @@ pub(super) enum Note {
         attempt: Attempt,
         recovered: Option<Vec<u8>>,
         hub_image: Option<open_publish::Image>,
+        description: Option<Vec<u8>>,
         key: [u8; 32],
         digest: Vec<u8>,
         fetch: u64,
@@ -231,9 +233,17 @@ pub(super) struct Worker {
     pub(super) shut: bool,
     pub(super) admitted: bool,
     need: NeedReader,
-    go: Option<mpsc::Sender<Option<CodePrefix>>>,
+    go: Option<mpsc::Sender<Order>>,
+    approval: Option<(Group, ContentHash, Approvals)>,
+    pub(super) held: bool,
+    pub(super) deadline: Instant,
     /// Set when the loop drops the attempt; a running compile is killed.
     cancel: Arc<AtomicBool>,
+}
+
+enum Order {
+    Assemble(Option<CodePrefix>, bool),
+    Resume(Attempt, PolicyDir, Instant),
 }
 
 impl Drop for Worker {
@@ -265,6 +275,7 @@ impl Worker {
         poll: &Readiness,
         id: u64,
         attempt: Attempt,
+        group: Group,
         source: Source,
         approvals: Approvals,
         policy_dir: PolicyDir,
@@ -274,6 +285,12 @@ impl Worker {
         let (ours, theirs) = UnixStream::pair()?;
         let (go, gone) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
+        let approval = match &source {
+            Source::Attested(root, _) | Source::Publication(root) => {
+                Some((group, *root, approvals.clone()))
+            }
+            _ => None,
+        };
         let (conn, attested, local) = match source {
             Source::Attested(root, recipe) => {
                 let mut conn = Conn::new(poll, ours)?;
@@ -365,11 +382,9 @@ impl Worker {
                     recovered,
                     green,
                     &approvals,
-                    hirsel_core_driver::exec_launch::PolicyDir {
-                        dir: policy_dir.0.as_ref().map(std::os::fd::AsFd::as_fd),
-                        display: &policy_dir.1,
-                    },
+                    policy_dir,
                     &gone,
+                    &cancelled,
                     hub,
                     deadline,
                     &tell,
@@ -390,14 +405,56 @@ impl Worker {
             admitted: false,
             need: NeedReader::default(),
             go: Some(go),
+            approval,
+            held: false,
+            deadline,
             cancel,
         })
     }
 
+    pub(super) fn hold(&mut self) -> bool {
+        self.held = self.admitted && self.approval.is_some() && self.go.is_some();
+        self.held
+    }
+
+    pub(super) fn matches_approval(
+        &self,
+        group: &Group,
+        root: ContentHash,
+        approvals: &Approvals,
+    ) -> bool {
+        self.held
+            && self
+                .approval
+                .as_ref()
+                .is_some_and(|(owner, recipe, approved)| {
+                    owner == group && *recipe == root && approved == approvals
+                })
+    }
+
+    pub(super) fn resume(
+        &mut self,
+        attempt: Attempt,
+        policy_dir: PolicyDir,
+        deadline: Instant,
+    ) -> bool {
+        if self.go.as_ref().is_none_or(|go| {
+            go.send(Order::Resume(attempt, policy_dir, deadline))
+                .is_err()
+        }) {
+            return false;
+        }
+        self.conn = None;
+        self.admitted = false;
+        self.held = false;
+        self.deadline = deadline;
+        true
+    }
+
     /// Let the worker assemble; with a code prefix, its answer waits on the publish.
-    pub(super) fn assemble(&mut self, prefix: Option<CodePrefix>) {
+    pub(super) fn assemble(&mut self, prefix: Option<CodePrefix>, describe: bool) {
         if let Some(go) = self.go.take() {
-            let _ = go.send(prefix);
+            let _ = go.send(Order::Assemble(prefix, describe));
         }
     }
 
@@ -717,237 +774,9 @@ fn store_source_recipe(
     Ok(ad.code.put(ObjectKind::Recipe, &bytes)?.hash)
 }
 
-fn nanos(since: Instant) -> u64 {
-    u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX)
-}
-
-/// One attempt, from its recipe to its assembly record. A `None` answer is a cancel.
-#[expect(clippy::too_many_arguments, reason = "one worker's whole input")]
-fn work(
-    ad: &Admission,
-    id: u64,
-    attempt: Attempt,
-    peer: UnixStream,
-    attested: Option<ContentHash>,
-    publication: Option<(ContentHash, UnixStream)>,
-    recovered: Option<recovery::Verified>,
-    green: Option<Green>,
-    approvals: &Approvals,
-    policy_dir: hirsel_core_driver::exec_launch::PolicyDir<'_>,
-    go: &mpsc::Receiver<Option<CodePrefix>>,
-    hub: Option<open_publish::Hub<'_>>,
-    deadline: Instant,
-    tell: &impl Fn(Note),
-) -> Option<Note> {
-    let fail = |why| Some(Note::Failed(id, attempt, why));
-    let start = Instant::now();
-    if start >= deadline {
-        return fail(Failure::Invalid(
-            "the admission deadline passed before verification".into(),
-        ));
-    }
-    if let Err(why) = assemble::recording_room(approvals) {
-        return fail(why);
-    }
-    let foreign: BTreeSet<String> = approvals.foreign.iter().cloned().collect();
-    let exec: BTreeSet<String> = approvals.exec.iter().cloned().collect();
-    let mut connection = ControlConnection::local(peer);
-    let published = publication.as_ref().map(|(root, _)| *root);
-    let restored = recovered.as_ref().map(|verified| &verified.release);
-    let admitted = std::thread::scope(|scope| {
-        let sender = publication.map(|(root, mut local)| {
-            scope.spawn(move || match restored {
-                Some(Release::Archived { profile, .. }) => {
-                    recovery::code::send(&mut local, Path::new(profile), root, &ad.limits, deadline)
-                }
-                _ => send_release_until(&mut local, &ad.code, root, &ad.limits, deadline),
-            })
-        });
-        let mut admitted = ad.store.admit_for_runtime(
-            &mut connection,
-            &ad.limits,
-            deadline,
-            &NativeSemantics,
-            approvals.recording,
-            Some(&foreign),
-            Some((&exec, policy_dir)),
-            attested,
-            restored.and_then(Release::retained_link),
-            &ad.passes,
-        );
-        match &admitted {
-            Err(AdmissionError::RecordingForeign(reason) | AdmissionError::Refused(reason)) => {
-                let _ = connection.refuse_before_need(reason, deadline);
-            }
-            Ok(_) if attested.is_some() => {
-                if let Err(error) = connection.finished(deadline) {
-                    admitted = Err(error);
-                }
-            }
-            _ => {}
-        }
-        drop(connection);
-        let sent = sender.map(|sender| sender.join());
-        match (admitted, sent) {
-            (Err(AdmissionError::Disconnected), Some(Ok(Err(error))))
-                if let Some(Release::Archived { recipe, .. }) = restored =>
-            {
-                let why = format!("Corrupt: {error}");
-                Err(Failure::CodeMissing(recipe.0.to_vec(), why))
-            }
-            // The sender found no recipe for R; the receiver only saw the exchange end.
-            (_, Some(Ok(Err(AdmissionError::Missing(hash))))) if Some(hash) == published => {
-                Err(Failure::MissingRecipe(hash.0.to_vec()))
-            }
-            (Err(error), _) => Err(exchange_failure(error)),
-            (Ok(_), Some(Err(_))) => Err(Failure::Invalid(
-                "admission exchange: publication sender failed".into(),
-            )),
-            (Ok(_), Some(Ok(Err(error)))) => Err(exchange_failure(error)),
-            (Ok(admitted), _) => Ok(admitted),
-        }
-    });
-    let mut admitted = match admitted {
-        Ok(admitted) => admitted,
-        Err(why) => return fail(why),
-    };
-    let fetch = nanos(start);
-    let recipe = admitted.release().recipe();
-    let root = admitted.release().root();
-    use hirsel_core_driver::native::recipe_build::ServingExecutor;
-    let options = NativeOptions::development(
-        ad.identity,
-        recipe.launch.target.clone(),
-        PathBuf::new(),
-        hirsel_core_driver::Link::Driver(PathBuf::new()),
-        PathBuf::new(),
-        PathBuf::new(),
-    );
-    let (plan, executor) = match admitted.release().serving_plan(&options) {
-        Ok(pair) => pair,
-        Err(why) => return fail(Failure::Invalid(crate::toolchain::diagnostic(&why))),
-    };
-    if let Err(why) = ad.protected.check_plan(&plan, policy_dir.display) {
-        return fail(Failure::Denied(why.to_string()));
-    }
-    let executor = match assemble::approved_executor(approvals, executor) {
-        Ok(executor) => executor,
-        Err(why) => return fail(why),
-    };
-    let summary = match summary(ad, admitted.release(), approvals.old.as_deref()) {
-        Ok(summary) => Summary {
-            dedicated: match executor {
-                ServingExecutor::Packed => None,
-                ServingExecutor::Dedicated(reason) => Some(reason.to_owned()),
-            },
-            gate: green,
-            ..summary
-        },
-        Err(why) => return fail(why),
-    };
-    // Both pinned and open child admissions carry the class's executor approval.
-    if (hub.is_some() || approvals.room.is_some())
-        && summary
-            .bindings
-            .iter()
-            .any(|binding| binding.kind == hirsel_core_ids::launch::GrantKind::ChildCall)
-    {
-        return fail(Failure::Denied(
-            "a child template cannot request ChildCall".into(),
-        ));
-    }
-    if hub.is_some()
-        && let Err(why) = open_publish::Hub::check(admitted.release(), &summary.bindings)
-    {
-        return fail(why);
-    }
-    let mut display = deploy_foreign_lines(recipe, root);
-    for audit in admitted.release().foreign_audits() {
-        match serde_json::to_string(audit) {
-            Ok(row) => {
-                display.push_str("FFI-3 ");
-                display.push_str(&row);
-                display.push('\n');
-            }
-            Err(error) => return fail(Failure::Invalid(error.to_string())),
-        }
-    }
-    display.push_str(&std::mem::take(&mut admitted.exec_lines));
-    if Instant::now() >= deadline {
-        return fail(Failure::Invalid(
-            "the admission deadline passed while describing the verified release".into(),
-        ));
-    }
-    let summary_allowance = summary.n_place;
-    tell(Note::Admitted {
-        id,
-        attempt,
-        root: root.0.to_vec(),
-        summary,
-        display,
-        hub_evidence: hub.as_ref().map(|hub| hub.evidence.clone()),
-    });
-    let prefix = match go.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-        Ok(prefix) if Instant::now() < deadline => prefix,
-        Err(mpsc::RecvTimeoutError::Disconnected) => return None,
-        _ => {
-            return fail(Failure::Invalid(
-                "the admission deadline passed while awaiting Assemble".into(),
-            ));
-        }
-    };
-    let build = Instant::now();
-    let publish = |record: &_| {
-        code_publication::publication(&ad.records, &ad.code, prefix.as_ref(), record, deadline)
-    };
-    match assemble(
-        ad,
-        admitted,
-        approvals.recording,
-        executor,
-        hub,
-        deadline,
-        recovered.as_ref(),
-        |record, hub_image| {
-            let recovered = recovered
-                .as_ref()
-                .map(|proof| {
-                    recovery::confirm(
-                        proof,
-                        record,
-                        &ad.records,
-                        &ad.state.join("code"),
-                        summary_allowance,
-                        deadline,
-                    )
-                    .map_err(|e| Failure::Denied(e.to_string()))
-                })
-                .transpose()?;
-            Ok(Note::Assembled {
-                id,
-                attempt,
-                recovered,
-                hub_image,
-                key: record.identity.0,
-                digest: record.digest.0.to_vec(),
-                fetch,
-                assembly: nanos(build),
-                publish: publish(record),
-            })
-        },
-    ) {
-        Ok(note) => {
-            tell(note.0);
-            drop(note.1);
-            ad.release_memory();
-            None
-        }
-        Err(why) => {
-            ad.release_memory();
-            fail(why)
-        }
-    }
-}
+#[path = "admit_work.rs"]
+mod worker;
+use worker::work;
 
 impl Admission {
     pub(super) fn recording_source(&self, assembly: &[u8]) -> Result<ContentHash, Failure> {

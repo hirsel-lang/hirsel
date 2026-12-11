@@ -3,6 +3,33 @@ use super::*;
 use std::io::{Read, Write};
 
 #[doc(hidden)]
+pub fn inspect_admitted_place(args: &[std::ffi::OsString]) -> i32 {
+    let result = (|| -> Result<_, Error> {
+        let [snapshot, root, digest, bytes] = args else {
+            return Err("expected a private Describe file and its assembly binding".into());
+        };
+        let hash = |hex: &std::ffi::OsStr| {
+            hirsel_core_driver::native::recipe_build::parse_root(hex.to_str().unwrap_or(""))
+        };
+        let (root, digest) = (hash(root)?, hash(digest)?);
+        let bound = bytes.to_str().unwrap_or("").parse::<u64>()?;
+        let mut input = Vec::new();
+        File::open(snapshot)?
+            .take(bound.saturating_add(1))
+            .read_to_end(&mut input)?;
+        if input.len() as u64 > bound {
+            return Err(io::Error::from_raw_os_error(libc::EFBIG).into());
+        }
+        Ok(
+            hirsel_core_driver::native::recipe_build::evaluate_packed_describe(
+                &input, root, digest,
+            )?,
+        )
+    })();
+    print_result(result, "--describe-admitted", "Describe")
+}
+
+#[doc(hidden)]
 pub fn inspect_packed_place(
     compiler: hirsel_core_ids::CompilerIdentity,
     args: &[std::ffi::OsString],
@@ -71,6 +98,14 @@ pub fn inspect_packed_place(
             preview,
         )
     };
+    print_result(result, flag, answer)
+}
+
+fn print_result(
+    result: Result<hirsel_core_driver::test_eval::Evaluated, Error>,
+    flag: &str,
+    answer: &str,
+) -> i32 {
     match result {
         Ok(result) => {
             let _ = hirsel_guard::output::stderr().write_all(&result.stderr);

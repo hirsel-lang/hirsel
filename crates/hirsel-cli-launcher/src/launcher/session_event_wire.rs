@@ -466,6 +466,9 @@ session_wire!(Event, "event tag", w, r;
     50 => PlacesCancelled(child, n) { child.put(w); w.u64(*n); }
         => Self::PlacesCancelled(Child::get(r)?, r.u64()?),
     53 => AssetsAccepted(a) { a.put(w); } => Self::AssetsAccepted(Attempt::get(r)?),
+    54 => DescribedAssembly(a, key, digest, fetch, assembly, description) {
+        a.put(w); w.bytes(key); w.bytes(digest); w.u64(*fetch); w.u64(*assembly); w.bytes(description);
+    } => Self::DescribedAssembly(Attempt::get(r)?, r.bytes()?, r.bytes()?, r.u64()?, r.u64()?, r.bytes()?),
     51 => TelemetryTailed(conn, outcome) { w.u64(*conn); outcome.put(w); }
         => Self::TelemetryTailed(r.u64()?, TailOutcome::get(r)?),
     52 => ForkLinkOffered(transfer, a, g, p, closure) {

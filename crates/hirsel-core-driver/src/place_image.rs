@@ -20,6 +20,7 @@ use runtime::launch_plan;
 pub use runtime::{read_packed_launch, read_serve_bindings, read_serve_services};
 #[path = "place_image/describe.rs"]
 mod describe;
+pub use describe::evaluate_packed_describe;
 #[path = "place_image/roots.rs"]
 mod roots;
 use roots::read_roots;

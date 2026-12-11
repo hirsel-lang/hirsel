@@ -663,11 +663,10 @@ fn launcher_assembly(fault_runtime: Option<&Path>) {
 
         let (mut session, _launcher) = start_launcher(&mut command(), &state);
         let group = super::laws::group();
-        let bound = exchange(
-            &mut session,
-            Request::Bind(group.clone(), "127.0.0.1:0".into()),
+        let bound = exchange(&mut session, Request::Bind(group.clone(), String::new()));
+        assert!(
+            matches!(bound, Event::Bound(owner, address) if owner == group && address.is_empty())
         );
-        assert!(matches!(bound, Event::Bound(owner, _) if owner == group));
 
         // The same recipe may assemble under its ordinary policy below, but a
         // scoped class cannot silently move a recording or process-only release.

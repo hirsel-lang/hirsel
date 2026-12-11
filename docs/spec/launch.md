@@ -2435,8 +2435,8 @@ The report of every terminal phase carries the preview as far as it was computed
 and an empty migration can assemble and cut over automatically. A Hub's `upgrade` cuts over
 or refuses, and never holds ("Published classes" below). A nonempty diff waits for a person's decision, before `Assemble`, because every
 child's authority, the preview child's included, comes from the group's approved bindings
-("Child modes"). The host releases the attempt and records the diff in the request's row,
-in one transaction, and the request's phase is `AwaitDecision(decision)` ("Holds and decisions"). The hold has no
+("Child modes"). The host records the diff in the request's row in one transaction.
+The request's phase is `AwaitDecision(decision)` ("Holds and decisions"). The hold has no
 attempt and no deadline, survives its connection and the host's restart, and ends at a
 `Decide` or when a later Begin of the group supersedes it (`Failed(Denied)`). A Decide must
 name exactly the held diff: an approval records it as the request's approved diff and
@@ -3787,8 +3787,13 @@ read it from the same serving record. Fleet's claim protocol is specified in
      The host records the green verdict in D's row and decides the approvals from it. OLD and NEW serve side by
      side through the cutover, so the two root limits together must fit the group's
      memory limit, or the host answers `Refused(Memory)`, which releases the attempt. A
-     nonempty grant diff the operator has not approved releases the attempt and holds the
-     request for a decision ("Deploy preview"). Nonempty
+     nonempty grant diff the operator has not approved holds the request for a decision
+     ("Deploy preview"). The host can issue `HoldAdmission(attempt)` for an admitted recipe
+     named by a publication or attested input. The launcher can retain its verified closure
+     in that admission slot up to the original deadline. An active admission can reclaim the slot.
+     `ApprovedPublication(root, previous)` uses the held closure when the root, group incarnation
+     and approval inputs match. The launcher rechecks current host policy. A mismatch refuses,
+     and an absent proof starts ordinary admission under the new attempt's deadline. Nonempty
      approval text waits for the operator to confirm exactly that text. An untrusted
      author's deploy is source only, without Foreign or `Exec` grants, and is refused
      before `Admit`. The host checks NEW's preview against the target and allowance, and records its identity digest.
@@ -3799,6 +3804,9 @@ read it from the same serving record. Fleet's claim protocol is specified in
      assembly name, the image digest and the fetch and assembly times in nanoseconds. The
      launcher then holds a reservation of the assembly for the attempt until the host
      releases it, which it does once the deploy's Preparing row is durable.
+     `AssembleDescribe` also runs a packed class template's grant-free Describe from the
+     held admitted closure in a bounded child. `DescribedAssembly` carries the resulting
+     Describe bound to that assembly's digest and Place allowance.
   `AdmissionFailed(attempt, failure)` (`Denied`, `Invalid`, `Unassembled`, `Uncompiled`,
   `Exhausted`, `Red(rows)`, `GateLost` or `CodeMissing`) ends an attempt at any step. `Release(attempt)` or a new session cancels a running attempt.
 - **Launch.** It starts a group's children: install (genesis and standalone install),

@@ -466,6 +466,23 @@ impl RuntimeRelease {
     pub fn root(&self) -> ContentHash {
         self.closure.root
     }
+
+    /// Recheck the host-side policy that may have changed while an operator
+    /// considered a decision on this release. The recipe and admitted closure
+    /// are still held by the original admission.
+    pub fn recheck_host_approvals(
+        &self,
+        compiler: CompilerIdentity,
+        recording: bool,
+        policy: crate::exec_launch::PolicyDir<'_>,
+    ) -> Result<String, AdmissionError> {
+        crate::foreign_archive::late_load::require_installed_p3(
+            compiler,
+            self.recipe(),
+            recording,
+        )?;
+        crate::exec_launch::approval_lines(self.recipe(), policy).map_err(AdmissionError::Refused)
+    }
 }
 
 impl AdmissionStore {

@@ -228,6 +228,10 @@ pub(super) struct Reservation<'a> {
 }
 
 impl Reservation<'_> {
+    pub(super) fn root(&self) -> ContentHash {
+        self.recipe.hash
+    }
+
     pub(super) fn staged_path(&self, key: ObjectKey) -> Option<PathBuf> {
         self.staging.as_ref().map(|staging| {
             let kind = match key.kind {

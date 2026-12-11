@@ -1,7 +1,7 @@
 //! The admission types of the session wire (docs/spec/launch.md "The launcher", "Publish
 //! and assemble"): what an `Admit` verifies, the host's approvals, the `Admitted` summary
 //! with the law gate's green verdict, and why an admission failed.
-use super::{Grants, Reader, Wire, Writer, malformed};
+use super::{Attempt, Grants, Reader, Wire, Writer, malformed};
 use hirsel_core_driver::native::recipe_grants::EntryBinding;
 use hirsel_core_ids::ContentHash;
 use hirsel_core_ids::launch::GrantKind;
@@ -19,6 +19,8 @@ pub enum Input {
     Recovered(Vec<u8>),
     HubSource(Vec<u8>, u64),
     RecordingOf(Vec<u8>),
+    /// Retry this publication after the operator approved the earlier attempt's summary.
+    ApprovedPublication(Vec<u8>, Attempt),
 }
 
 /// Resource bounds for one Source admission's build and law-gate children
@@ -194,6 +196,7 @@ impl Wire for Input {
             Self::Recovered(proof) => (3, proof),
             Self::HubSource(tree, _) => (4, tree),
             Self::RecordingOf(assembly) => (5, assembly),
+            Self::ApprovedPublication(root, _) => (6, root),
         };
         w.u32(tag);
         w.bytes(bytes);
@@ -201,6 +204,7 @@ impl Wire for Input {
             Self::Attested(_, recipe) => w.bytes(recipe),
             Self::Source(_, gate) => w.bool(*gate),
             Self::HubSource(_, image_bytes) => w.u64(*image_bytes),
+            Self::ApprovedPublication(_, previous) => previous.put(w),
             _ => {}
         }
     }
@@ -212,6 +216,7 @@ impl Wire for Input {
             3 => Self::Recovered(r.bytes()?),
             4 => Self::HubSource(r.bytes()?, r.u64()?),
             5 => Self::RecordingOf(r.bytes()?),
+            6 => Self::ApprovedPublication(r.bytes()?, Attempt::get(r)?),
             _ => return Err(malformed("admission input tag")),
         })
     }

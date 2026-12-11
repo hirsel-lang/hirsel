@@ -24,6 +24,9 @@ fn main() {
     hirsel_cli::enable_wake_phases_from_env();
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     if let Some((first, rest)) = args.split_first() {
+        if first == "--describe-admitted" {
+            std::process::exit(hirsel_cli::inspect_admitted_place(rest));
+        }
         if first == "--prepare" {
             let _generation = generation_lease().unwrap_or_else(|error| {
                 eprintln!("hirsel pack host: {error}");

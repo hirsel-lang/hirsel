@@ -906,6 +906,9 @@ fn session_admission() {
 #[path = "cutover_law.rs"]
 mod cutover_law;
 
+#[path = "admission_hold_law.rs"]
+mod admission_hold_law;
+
 /// Run `script` as the platform host with an operator listener and published bounds.
 fn hosted(rig: &mut Rig, script: &str) -> PathBuf {
     let work = rig.dir.path().to_owned();

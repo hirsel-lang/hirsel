@@ -409,6 +409,9 @@ pub enum Request {
     /// The Catalog's decision on fork transfer T for (attempt, generation): `None` starts
     /// the fork worker on its links; `Some` drops every socket of T and answers empty.
     ForkLinkDecision(u64, Attempt, u64, Option<String>),
+    /// Hold a verified publication while its operator decision is pending.
+    HoldAdmission(Attempt),
+    AssembleDescribe(Attempt, Option<CodePrefix>),
 }
 
 /// What the host says of a key under which no Place is live.
@@ -474,6 +477,7 @@ pub enum Event {
     Need(Attempt, Vec<ObjectKey>, bool),
     Admitted(Attempt, Vec<u8>, Summary, String),
     Assembled(Attempt, Vec<u8>, Vec<u8>, u64, u64),
+    DescribedAssembly(Attempt, Vec<u8>, Vec<u8>, u64, u64, Vec<u8>),
     AdmissionFailed(Attempt, Failure),
     CutoverResult(Child, Attempt, HostReply),
     RecoveredAssembly(Attempt, Vec<u8>, Vec<u8>, u64, u64, Vec<u8>),
@@ -936,6 +940,9 @@ session_wire!(Request, "request tag", w, r;
         w.u64(*g);
         w.option(reason, |w, why| w.bytes(why.as_bytes()));
     } => Self::ForkLinkDecision(r.u64()?, Attempt::get(r)?, r.u64()?, r.option(Reader::string)?),
+    47 => HoldAdmission(a) { a.put(w); } => Self::HoldAdmission(Attempt::get(r)?),
+    48 => AssembleDescribe(a, prefix) { a.put(w); w.option(prefix, |w, prefix| prefix.put(w)); }
+        => Self::AssembleDescribe(Attempt::get(r)?, r.option(CodePrefix::get)?),
 );
 
 #[path = "session_event_wire.rs"]

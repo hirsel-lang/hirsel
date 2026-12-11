@@ -78,7 +78,12 @@ pub(super) fn assemble<'a>(
     hub: Option<open_publish::Hub<'_>>,
     deadline: Instant,
     recovery: Option<&super::super::recovery::Verified>,
-    note: impl FnOnce(&AssemblyRecord, Option<open_publish::Image>) -> Result<Note, Failure>,
+    describe: Option<&AtomicBool>,
+    note: impl FnOnce(
+        &AssemblyRecord,
+        Option<open_publish::Image>,
+        Option<Vec<u8>>,
+    ) -> Result<Note, Failure>,
 ) -> Result<(Note, std::sync::MutexGuard<'a, ()>), Failure> {
     use super::super::objects::AssembledArtifact;
     use hirsel_core_driver::native::recipe_build::ServingExecutor;
@@ -92,7 +97,7 @@ pub(super) fn assemble<'a>(
             ));
         }
         let guard = ad.publish.lock().unwrap();
-        return Ok((note(record, None)?, guard));
+        return Ok((note(record, None, None)?, guard));
     }
 
     let within_deadline = || {
@@ -165,6 +170,23 @@ pub(super) fn assemble<'a>(
             .publish(&ad.code, verified.recipe_bytes())
             .map_err(|e| unassembled(&e))?;
     }
+    let describe_template = |image: &File, record: &AssemblyRecord| {
+        describe
+            .map(|cancel| {
+                describe_packed_template(
+                    &verified,
+                    &lease,
+                    record,
+                    image,
+                    &installed.libexec("pack_host"),
+                    staging.path(),
+                    cancel,
+                    deadline,
+                    ad.diagnostics_bytes as usize,
+                )
+            })
+            .transpose()
+    };
     let describe_hub = |image: &Path, packed, digest, decoded_bytes| {
         hub.as_ref()
             .map(|hub| {
@@ -201,9 +223,34 @@ pub(super) fn assemble<'a>(
             check(&record)?;
             let module_path = ad.records.module_path(record.identity);
             let hub_image = describe_hub(&module_path, true, record.digest, record.decoded_bytes)?;
+            let (description, guard) = if describe.is_some() {
+                // The descriptor survives collection. Let the launcher's loop
+                // collect or cancel while the inspector owns this file.
+                let mut module = File::open(&module_path).map_err(|why| unassembled(&why))?;
+                drop(guard);
+                let description = describe_template(&module, &record)?;
+                let guard = ad.publish.lock().unwrap_or_else(|e| e.into_inner());
+                within_deadline()?;
+                match ad.records.assembly(record.identity) {
+                    Ok(_) => (),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        let mut bytes = Vec::new();
+                        module
+                            .read_to_end(&mut bytes)
+                            .map_err(|why| unassembled(&why))?;
+                        ad.records
+                            .put_assembly(&record, AssembledArtifact::Packed(&bytes))
+                            .map_err(|why| unassembled(&why))?;
+                    }
+                    Err(error) => return Err(unassembled(&error)),
+                }
+                (description, guard)
+            } else {
+                (None, guard)
+            };
             within_deadline()?;
             drop(lease);
-            return Ok((note(&record, hub_image)?, guard));
+            return Ok((note(&record, hub_image, description)?, guard));
         }
         let mut module_native = native.clone();
         module_native.output = staging.path().join("module");
@@ -226,6 +273,13 @@ pub(super) fn assemble<'a>(
                 check(&record)?;
                 let hub_image =
                     describe_hub(&product.executable, true, record.digest, decoded_bytes)?;
+                let description = if describe.is_some() {
+                    let module =
+                        File::open(&product.executable).map_err(|why| unassembled(&why))?;
+                    describe_template(&module, &record)?
+                } else {
+                    None
+                };
                 let guard = ad.publish.lock().unwrap_or_else(|e| e.into_inner());
                 within_deadline()?;
                 ad.records
@@ -233,7 +287,7 @@ pub(super) fn assemble<'a>(
                     .map_err(|e| unassembled(&e))?;
                 within_deadline()?;
                 drop(lease);
-                return Ok((note(&record, hub_image)?, guard));
+                return Ok((note(&record, hub_image, description)?, guard));
             }
             Err(NativeStop::Module(_)) => {
                 return Err(Failure::Denied(
@@ -270,7 +324,7 @@ pub(super) fn assemble<'a>(
             record.digest,
             record.decoded_bytes,
         )?;
-        return Ok((note(&record, hub_image)?, guard));
+        return Ok((note(&record, hub_image, None)?, guard));
     }
     let library = if native.codegen.optimized() {
         installed
@@ -312,7 +366,7 @@ pub(super) fn assemble<'a>(
                 record.digest,
                 record.decoded_bytes,
             )?;
-            Ok((note(&record, hub_image)?, guard))
+            Ok((note(&record, hub_image, None)?, guard))
         }
         Err(product) => {
             let record = product
@@ -338,7 +392,100 @@ pub(super) fn assemble<'a>(
                 .map_err(|e| unassembled(&e))?;
             within_deadline()?;
             drop(lease);
-            Ok((note(&record, hub_image)?, guard))
+            Ok((note(&record, hub_image, None)?, guard))
         }
     }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "packed Describe inspection context"
+)]
+fn describe_packed_template(
+    release: &RuntimeRelease,
+    lease: &hirsel_core_driver::code_admission::ReleaseLease<'_>,
+    record: &AssemblyRecord,
+    module: &File,
+    pack_host: &Path,
+    scratch: &Path,
+    cancel: &AtomicBool,
+    deadline: Instant,
+    diagnostics_bytes: usize,
+) -> Result<Vec<u8>, Failure> {
+    let _phase = hirsel_meter::trace::span("admitted packed Describe");
+    let checkpoint = || {
+        if cancel.load(Ordering::Relaxed) {
+            Err(io::Error::other("describe was cancelled"))
+        } else if Instant::now() >= deadline {
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the admission deadline passed during Describe",
+            ))
+        } else {
+            Ok(())
+        }
+    };
+    let failed = |e: &dyn std::fmt::Display| Failure::Invalid(format!("template describe: {e}"));
+    let snapshot = tempfile::NamedTempFile::new_in(scratch).map_err(|why| failed(&why))?;
+    release
+        .write_packed_describe(
+            lease,
+            record,
+            module,
+            io::BufWriter::new(snapshot.as_file()),
+            checkpoint,
+        )
+        .map_err(|why| failed(&why))?;
+    let bytes = snapshot
+        .as_file()
+        .metadata()
+        .map_err(|why| failed(&why))?
+        .len();
+    let mut command = crate::child_env::command(pack_host, crate::child_env::Kind::Inspection);
+    command
+        .current_dir(scratch)
+        .arg("--describe-admitted")
+        .arg(snapshot.path())
+        .arg(record.recipe.to_string())
+        .arg(record.digest.to_string())
+        .arg(bytes.to_string());
+    let left = deadline.saturating_duration_since(Instant::now());
+    let limits = PublishLimits {
+        cpu_seconds: left.as_secs().saturating_add(1),
+        memory_bytes: hirsel_guard::DEFAULT_LIMIT,
+        wall_ms: u64::try_from(left.as_millis())
+            .unwrap_or(u64::MAX)
+            .saturating_add(1),
+    };
+    let n_place = release.recipe().launch.n_place;
+    // Tag, attempt, two 32-byte names, two timings and the byte count.
+    let answer_cap = n_place.min(super::super::session::MAX_FRAME as u64 - 112) as usize;
+    let got = bounded::run(
+        &mut command,
+        PublishChild::Describe,
+        limits,
+        cancel,
+        deadline,
+        Some(answer_cap),
+        diagnostics_bytes,
+        "describe template",
+    )
+    .ok_or_else(|| Failure::Invalid("describe was cancelled".into()))??;
+    if !got.status.success() || got.stdout.is_empty() {
+        let why = String::from_utf8_lossy(&got.stderr);
+        let mut detail = format!(
+            "template describe ended with {}: {}",
+            got.status,
+            why.trim_end()
+        );
+        bounded::truncate_diagnostic(&mut detail, diagnostics_bytes);
+        return Err(Failure::Invalid(detail));
+    }
+    let description = hirsel_sdk::Describe::read(&got.stdout).map_err(|why| failed(&why))?;
+    if description.digest != record.digest.0 || description.n_place != n_place {
+        return Err(Failure::Invalid(
+            "Describe names a different packed assembly or allowance".into(),
+        ));
+    }
+    Ok(got.stdout)
 }

@@ -22,6 +22,27 @@ fn packed_describe_uses_the_grant_free_entry_and_reaps_early_exit() {
     for item in ["hirsel-core-toolchain.json", "core-packages"] {
         symlink(install.join(item), home.join(item)).unwrap();
     }
+    const CHILD: &str = "HIRSEL_PACKED_DESCRIBE_LAW_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        // Admission resolves prepared libraries from its own executable.
+        let harness = home.join("hirsel");
+        fs::copy(std::env::current_exe().unwrap(), &harness).unwrap();
+        let output = Command::new(harness)
+            .args([
+                "--exact",
+                "describe::packed_law::packed_describe_uses_the_grant_free_entry_and_reaps_early_exit",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
     let pack_host = libexec.join("pack_host");
     fs::copy(helper, &pack_host).unwrap();
     let source = work.path().join("source");
@@ -113,6 +134,15 @@ fn packed_describe_uses_the_grant_free_entry_and_reaps_early_exit() {
                     .identity
                     .starts_with(b"\x03local%2Fhosted_open_place@1/main/answer(")
             );
+            describe_held_release(
+                work.path(),
+                &pack_host,
+                &code,
+                &module,
+                recipe,
+                decoded_limit,
+                &describe_bytes,
+            );
             let mut preview = Command::new(&pack_host);
             preview
                 .env_clear()
@@ -128,7 +158,13 @@ fn packed_describe_uses_the_grant_free_entry_and_reaps_early_exit() {
                 .stderr(Stdio::piped());
             let preview = run_bounded(preview, N_PLACE, Duration::from_secs(10)).unwrap();
             let mut reader = hirsel_sdk::Reader::new(&preview);
-            assert_eq!(reader.byte().unwrap(), 0, "expected a Preview success");
+            let tag = reader.byte().unwrap();
+            assert_eq!(
+                tag,
+                0,
+                "Preview refused: {:?}",
+                hirsel_sdk::place_error(&preview)
+            );
             let candidate = hirsel_sdk::Describe::read_from(&mut reader).unwrap();
             assert_eq!(candidate.digest, digest.0);
             assert_eq!(candidate.revision, description.revision);
@@ -159,8 +195,132 @@ fn packed_describe_uses_the_grant_free_entry_and_reaps_early_exit() {
     }
 }
 
+fn describe_held_release(
+    scratch: &Path,
+    pack_host: &Path,
+    code: &Path,
+    module: &Path,
+    root: hirsel_core_ids::ContentHash,
+    decoded_limit: u64,
+    standalone: &[u8],
+) {
+    use hirsel_core_driver::code_admission::{
+        AdmissionStore, ControlConnection, NativeSemantics, Verdicts, limits::control_limits,
+        send_release_until,
+    };
+    use hirsel_core_driver::code_store::CodeStore;
+    use std::{os::unix::net::UnixStream, time::Instant};
+
+    let staging = scratch.join("admitted");
+    let verifier = AdmissionStore::open(&staging, 1 << 30).unwrap();
+    let limits = control_limits();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let (mut client, server) = UnixStream::pair().unwrap();
+    let published = CodeStore::new(code);
+    let admitted = std::thread::scope(|scope| {
+        let sent =
+            scope.spawn(|| send_release_until(&mut client, &published, root, &limits, deadline));
+        let admitted = verifier
+            .admit_for_runtime(
+                &mut ControlConnection::local(server),
+                &limits,
+                deadline,
+                &NativeSemantics,
+                false,
+                None,
+                None,
+                Some(root),
+                None,
+                &Verdicts::new(hirsel_compiler_id::IDENTITY),
+            )
+            .unwrap();
+        sent.join().unwrap().unwrap();
+        admitted
+    });
+    let (release, lease) = admitted.into_parts();
+    let n_place = release.recipe().launch.n_place;
+    let module_bytes = fs::read(module).unwrap();
+    let record = hirsel_core_driver::AssemblyRecord::new_packed(
+        hirsel_core_ir::release_recipe::ObjectRef {
+            hash: root,
+            len: release.recipe_bytes().len() as u64,
+        },
+        hirsel_core_ids::ContentHash::default(),
+        decoded_limit,
+        &module_bytes,
+    );
+    let file = fs::File::open(module).unwrap();
+    let snapshot = tempfile::NamedTempFile::new_in(scratch).unwrap();
+    let mut refused =
+        hirsel_core_driver::AssemblyRecord::decode(record.identity, &record.encode()).unwrap();
+    refused.digest.0[0] ^= 1;
+    let mut bytes = Vec::new();
+    let error = release
+        .write_packed_describe(&lease, &refused, &file, &mut bytes, || Ok(()))
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("does not match the admitted release"),
+        "{error}"
+    );
+    assert!(bytes.is_empty());
+    let error = release
+        .write_packed_describe(&lease, &record, &file, &mut bytes, || {
+            Err(std::io::Error::other("cancelled Describe"))
+        })
+        .unwrap_err();
+    assert!(error.to_string().contains("cancelled Describe"), "{error}");
+    assert!(bytes.is_empty());
+
+    release
+        .write_packed_describe(
+            &lease,
+            &record,
+            &file,
+            std::io::BufWriter::new(snapshot.as_file()),
+            || Ok(()),
+        )
+        .unwrap();
+    drop((release, lease));
+    assert!(
+        fs::read_dir(staging.join("staging"))
+            .unwrap()
+            .next()
+            .is_none()
+    );
+    let inspect = |digest: hirsel_core_ids::ContentHash| {
+        let mut command = Command::new(pack_host);
+        command
+            .env_clear()
+            .arg("--describe-admitted")
+            .arg(snapshot.path())
+            .arg(root.to_string())
+            .arg(digest.to_string())
+            .arg(snapshot.as_file().metadata().unwrap().len().to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        run_bounded(command, n_place, Duration::from_secs(10))
+    };
+    let error = inspect(refused.digest).unwrap_err();
+    assert!(
+        error.to_string().contains("different packed assembly"),
+        "{error}"
+    );
+    let bytes = inspect(record.digest).unwrap();
+    let actual = hirsel_sdk::Describe::read(&bytes).unwrap();
+    let expected = hirsel_sdk::Describe::read(standalone).unwrap();
+    assert_eq!(actual.digest, record.digest.0);
+    assert_eq!(actual.n_place, n_place);
+    assert_eq!(actual.revision, expected.revision);
+    assert_eq!(actual.target, expected.target);
+    assert_eq!(actual.exported.len(), 1);
+    assert_eq!(actual.exported[0].identity, expected.exported[0].identity);
+}
+
 fn empty_preview_catalog() -> fs::File {
-    let mut snapshot = 24u64.to_le_bytes().to_vec(); // Store format word.
+    let mut snapshot = 25u64.to_le_bytes().to_vec(); // Store format word.
     snapshot.extend(hirsel_core_ids::launch::DESCRIBE_VERSION.to_le_bytes());
     snapshot.extend(1u32.to_le_bytes()); // Next table.
     snapshot.push(0); // Memory Store.

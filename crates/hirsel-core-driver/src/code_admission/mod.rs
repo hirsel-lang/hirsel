@@ -194,6 +194,10 @@ impl<'a, R> AdmittedRelease<'a, R> {
 pub struct ReleaseLease<'a>(Reservation<'a>);
 
 impl ReleaseLease<'_> {
+    pub(crate) fn root(&self) -> ContentHash {
+        self.0.root()
+    }
+
     /// The private files containing verified objects received in this attempt.
     pub fn staged_objects(&self) -> impl Iterator<Item = (ObjectKey, PathBuf)> + '_ {
         self.0

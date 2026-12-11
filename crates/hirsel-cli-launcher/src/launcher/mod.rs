@@ -94,8 +94,8 @@ use hirsel_core_ids::hex;
 use lifecycle::ObjectLifecycle;
 use ready::{READ, Readiness, ReadyEvent, Watch, pipe};
 use session::{
-    Approvals, Attempt, Child, Event, Failure, Group, HostCommand, HostReply, Input, Launch,
-    Refusal, Request, Role, Status, Wire,
+    Attempt, Child, Event, Failure, Group, HostCommand, HostReply, Launch, Refusal, Request, Role,
+    Status, Wire,
 };
 use spawn::RunningChild;
 use std::collections::{BTreeMap, BTreeSet};
@@ -606,6 +606,13 @@ impl<I: Images> Launcher<I> {
                 self.assets.cancel(attempt);
                 self.collection(Collection::Release(attempt));
             }
+            Request::HoldAdmission(attempt) => {
+                if let Some(admitting) = &mut self.admitting {
+                    admitting.hold(attempt);
+                }
+                self.assets.cancel(attempt);
+                self.collection(Collection::Release(attempt));
+            }
             Request::CollectBegin => {
                 if self.collection(Collection::Begin) {
                     self.assets.fence();
@@ -618,7 +625,8 @@ impl<I: Images> Launcher<I> {
             }
             Request::AdmitData(attempt, bytes) => self.admit_data(attempt, &bytes),
             Request::AdmitEnd(attempt) => self.admit_end(attempt),
-            Request::Assemble(attempt, prefix) => self.assemble(attempt, prefix),
+            Request::Assemble(attempt, prefix) => self.assemble(attempt, prefix, false),
+            Request::AssembleDescribe(attempt, prefix) => self.assemble(attempt, prefix, true),
             Request::CutoverAck(child, attempt) => self.settle_cut(Cut::Ack(&child, attempt)),
             Request::CollectAbort => {
                 self.collection(Collection::End);
@@ -690,66 +698,6 @@ impl<I: Images> Launcher<I> {
             Request::DevResult(id, child, why) => self.dev_result(id, child, why),
             Request::ForkLinkDecision(t, a, g, why) => self.fork_link_decision(t, a, g, why),
         }
-    }
-
-    fn admit(
-        &mut self,
-        group: Group,
-        attempt: Attempt,
-        input: Input,
-        approvals: Approvals,
-        deadline_ms: u64,
-    ) {
-        let policy_dir = match self.groups.policy_dir(&group.name) {
-            Ok(dir) => dir,
-            Err(why) => {
-                self.emit(admitting::invalid(attempt, why));
-                return;
-            }
-        };
-        let failed = match &mut self.admitting {
-            None => Some(admitting::invalid(
-                attempt,
-                "the launcher has no code store",
-            )),
-            Some(admitting) => admitting.admit(
-                &self.poll,
-                self.supervisor.group_admit_state(&group),
-                attempt,
-                input,
-                approvals,
-                policy_dir,
-                deadline_ms,
-            ),
-        };
-        self.session.extend(failed);
-    }
-
-    fn admit_data(&mut self, attempt: Attempt, bytes: &[u8]) {
-        let failed = match &mut self.admitting {
-            None => Some(admitting::invalid(
-                attempt,
-                "the launcher has no code store",
-            )),
-            Some(admitting) => admitting.data(attempt, bytes),
-        };
-        self.session.extend(failed);
-    }
-
-    fn admit_end(&mut self, attempt: Attempt) {
-        let failed = match &mut self.admitting {
-            None => Some(admitting::invalid(attempt, "unknown attempt")),
-            Some(admitting) => admitting.end(attempt),
-        };
-        self.session.extend(failed);
-    }
-
-    fn assemble(&mut self, attempt: Attempt, prefix: Option<session::CodePrefix>) {
-        let failed = match &mut self.admitting {
-            None => Some(admitting::invalid(attempt, "the attempt is not admitted")),
-            Some(admitting) => admitting.assemble(attempt, prefix),
-        };
-        self.session.extend(failed);
     }
 
     fn pump(&mut self) {

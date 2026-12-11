@@ -5,13 +5,14 @@ use super::admit::{self, Admission};
 use super::code_publication::Publish;
 use super::pipe;
 use super::ready::{READ, Readiness, Watch};
-use super::session::{self, Approvals, Attempt, CodePrefix, Event, Failure, Input};
+use super::session::{self, Approvals, Attempt, CodePrefix, Event, Failure, Group, Input};
 use super::supervision::GroupAdmitState;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Read};
 use std::os::fd::AsRawFd;
 use std::sync::{Arc, mpsc};
+use std::time::Instant;
 
 /// Concurrent admissions; a further `Admit` fails until one ends.
 const ADMISSIONS: usize = hirsel_config_schema::host_v1::LAUNCHER_ADMISSION_SLOTS as usize;
@@ -65,6 +66,18 @@ impl Admissions {
         self.workers.remove(&attempt);
     }
 
+    /// Keep a verified publication until its original deadline. An active
+    /// admission may evict the held worker to take its slot.
+    pub(super) fn hold(&mut self, attempt: Attempt) {
+        if self
+            .workers
+            .get_mut(&attempt)
+            .is_some_and(|worker| !worker.hold())
+        {
+            self.cancel(attempt);
+        }
+    }
+
     /// Cancel every worker: a new session ends the old one's admissions (§14.5).
     pub(super) fn clear(&mut self) {
         self.workers.clear();
@@ -80,6 +93,7 @@ impl Admissions {
         &mut self,
         poll: &Readiness,
         state: GroupAdmitState,
+        group: Group,
         attempt: Attempt,
         input: Input,
         approvals: Approvals,
@@ -95,6 +109,49 @@ impl Admissions {
         if let Some(why) = refusal {
             return Some(invalid(attempt, why));
         }
+        let Some(deadline) = admit::deadline_from_wall_ms(deadline_ms) else {
+            return Some(self.failed(attempt, "the admission deadline passed before Admit"));
+        };
+        let root = |r: &[u8]| {
+            <[u8; 32]>::try_from(r)
+                .ok()
+                .map(hirsel_core_ids::ContentHash)
+        };
+        let (input, policy_dir) = match input {
+            Input::ApprovedPublication(bytes, previous) => {
+                let Some(recipe) = root(&bytes) else {
+                    return Some(invalid(attempt, "the recipe root is not 32 bytes"));
+                };
+                if let Some(worker) = self.workers.get(&previous) {
+                    if !worker.matches_approval(&group, recipe, &approvals) {
+                        return Some(Event::AdmissionFailed(
+                            attempt,
+                            Failure::Denied(
+                                "the held admission has a different recipe or authority".into(),
+                            ),
+                        ));
+                    }
+                    let mut worker = self.workers.remove(&previous).expect("matched worker");
+                    if Instant::now() < worker.deadline {
+                        if !worker.resume(attempt, policy_dir, deadline) {
+                            return Some(invalid(attempt, "the held admission expired"));
+                        }
+                        self.workers.insert(attempt, worker);
+                        return None;
+                    }
+                }
+                (Input::Publication(bytes), policy_dir)
+            }
+            input => (input, policy_dir),
+        };
+        if self.workers.len() >= ADMISSIONS
+            && let Some(previous) = self
+                .workers
+                .iter()
+                .find_map(|(&it, worker)| worker.held.then_some(it))
+        {
+            self.cancel(previous);
+        }
         if self.workers.len() >= ADMISSIONS {
             return Some(
                 if matches!(input, Input::HubSource(..) | Input::RecordingOf(_)) {
@@ -104,15 +161,8 @@ impl Admissions {
                 },
             );
         }
-        let Some(deadline) = admit::deadline_from_wall_ms(deadline_ms) else {
-            return Some(self.failed(attempt, "the admission deadline passed before Admit"));
-        };
-        let root = |r: &[u8]| {
-            <[u8; 32]>::try_from(r)
-                .ok()
-                .map(hirsel_core_ids::ContentHash)
-        };
         let source = match input {
+            Input::ApprovedPublication(..) => unreachable!("approval was resolved"),
             Input::RecordingOf(assembly) => {
                 if !approvals.recording || approvals.old.as_ref() != Some(&assembly) {
                     return Some(invalid(
@@ -163,6 +213,7 @@ impl Admissions {
             poll,
             id,
             attempt,
+            group,
             source,
             approvals,
             policy_dir,
@@ -216,10 +267,11 @@ impl Admissions {
         &mut self,
         attempt: Attempt,
         prefix: Option<CodePrefix>,
+        describe: bool,
     ) -> Option<Event> {
         match self.workers.get_mut(&attempt) {
-            Some(worker) if worker.admitted => {
-                worker.assemble(prefix);
+            Some(worker) if worker.admitted && !worker.held => {
+                worker.assemble(prefix, describe);
                 None
             }
             _ => Some(self.failed(attempt, "the attempt is not admitted")),
@@ -242,9 +294,16 @@ impl Admissions {
                 | admit::Note::Assembled { id, attempt, .. }
                 | admit::Note::Failed(id, attempt, _) => (*id, *attempt),
             };
-            if self.workers.get(&attempt).is_none_or(|w| w.id != id) {
+            let attempt = if self.workers.get(&attempt).is_some_and(|w| w.id == id) {
+                attempt
+            } else if matches!(note, admit::Note::Failed(..))
+                && let Some((&current, _)) = self.workers.iter().find(|(_, w)| w.id == id)
+            {
+                // Expiry can race the resume order while the worker is ending.
+                current
+            } else {
                 continue;
-            }
+            };
             match note {
                 admit::Note::Admitted {
                     root,
@@ -266,6 +325,7 @@ impl Admissions {
                     assembly,
                     recovered,
                     hub_image,
+                    description,
                     publish,
                     ..
                 } => {
@@ -288,6 +348,15 @@ impl Admissions {
                             assembly,
                             proof,
                         )
+                    } else if let Some(description) = description {
+                        Event::DescribedAssembly(
+                            attempt,
+                            key.to_vec(),
+                            digest,
+                            fetch,
+                            assembly,
+                            description,
+                        )
                     } else {
                         Event::Assembled(attempt, key.to_vec(), digest, fetch, assembly)
                     };
@@ -297,8 +366,10 @@ impl Admissions {
                     }
                 }
                 admit::Note::Failed(_, _, why) => {
-                    self.workers.remove(&attempt);
-                    events.push(Event::AdmissionFailed(attempt, why));
+                    let worker = self.workers.remove(&attempt).expect("active worker");
+                    if !worker.held {
+                        events.push(Event::AdmissionFailed(attempt, why));
+                    }
                 }
             }
         }
@@ -346,5 +417,67 @@ impl<I: super::Images> super::Launcher<I> {
         admission.protected = self.supervisor.protected.clone();
         self.admitting = Some(Admissions::new(&self.poll, admission)?);
         Ok(())
+    }
+}
+
+impl<I: super::Images> super::Launcher<I> {
+    pub(super) fn admit(
+        &mut self,
+        group: Group,
+        attempt: Attempt,
+        input: Input,
+        approvals: Approvals,
+        deadline_ms: u64,
+    ) {
+        let policy_dir = match self.groups.policy_dir(&group.name) {
+            Ok(dir) => dir,
+            Err(why) => {
+                self.emit(invalid(attempt, why));
+                return;
+            }
+        };
+        let failed = match &mut self.admitting {
+            None => Some(invalid(attempt, "the launcher has no code store")),
+            Some(admitting) => admitting.admit(
+                &self.poll,
+                self.supervisor.group_admit_state(&group),
+                group,
+                attempt,
+                input,
+                approvals,
+                policy_dir,
+                deadline_ms,
+            ),
+        };
+        self.session.extend(failed);
+    }
+
+    pub(super) fn admit_data(&mut self, attempt: Attempt, bytes: &[u8]) {
+        let failed = match &mut self.admitting {
+            None => Some(invalid(attempt, "the launcher has no code store")),
+            Some(admitting) => admitting.data(attempt, bytes),
+        };
+        self.session.extend(failed);
+    }
+
+    pub(super) fn admit_end(&mut self, attempt: Attempt) {
+        let failed = match &mut self.admitting {
+            None => Some(invalid(attempt, "unknown attempt")),
+            Some(admitting) => admitting.end(attempt),
+        };
+        self.session.extend(failed);
+    }
+
+    pub(super) fn assemble(
+        &mut self,
+        attempt: Attempt,
+        prefix: Option<session::CodePrefix>,
+        describe: bool,
+    ) {
+        let failed = match &mut self.admitting {
+            None => Some(invalid(attempt, "the attempt is not admitted")),
+            Some(admitting) => admitting.assemble(attempt, prefix, describe),
+        };
+        self.session.extend(failed);
     }
 }
