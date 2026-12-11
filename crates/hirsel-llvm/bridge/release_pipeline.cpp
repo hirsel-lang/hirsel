@@ -7,6 +7,7 @@
 #endif
 #endif
 
+#include "aggregate_phi.h"
 #include "context_register.h"
 #include "counted_exit.h"
 #include "counter_range.h"
@@ -69,6 +70,7 @@
 using namespace llvm;
 
 extern "C" void hirsel_llvm_prepay_step_trees(void *module);
+extern "C" void hirsel_llvm_promote_step_window_only(void *module);
 extern "C" void hirsel_llvm_note_tail_change(LLVMValueRef function);
 extern "C" LLVMBool hirsel_llvm_defer_specialized_unroll(LLVMValueRef function);
 extern "C" LLVMBool hirsel_llvm_resume_deferred_unroll(LLVMValueRef function);
@@ -1146,16 +1148,180 @@ extern "C" void hirsel_llvm_align_release_functions(LLVMModuleRef module) {
 namespace {
 
 // A partition of a release unit too large to optimise whole
-// (`core::emit_release_unit`): its bodies take the large pipeline, and the
-// bodies it shares with the unit's other partitions stay hidden globals.
+// (`core::emit_release_unit`): its bodies take the bounded partition release
+// pipeline (full function-level release passes plus always-inline helpers
+// within `inlining::PARTITION_ALWAYS_LIMIT` and cross-partition imports,
+// without cross-function CGSCC inlining), and the bodies it shares with the
+// unit's other partitions stay hidden globals.
 constexpr StringLiteral PartitionMark = "hirsel.partition";
-// Keep every other call boundary: the inliner would expand this much IR past
-// the memory budget. Only the always-inline helpers the emitter admits for a
-// partition (`inlining::PARTITION_ALWAYS_LIMIT`) are copied into callers,
-// before these passes. Std calls use the side's objects. Forward whole
-// aggregate copies, then discard their dead writes and unused allocas.
-constexpr StringLiteral LargeFunctionPasses =
-    "sroa<modify-cfg>,early-cse,instcombine<no-verify-fixpoint>,simplifycfg,memcpyopt,dse,dce";
+
+// Run a FunctionPassManager one function at a time, clearing all cached
+// function analyses right after each function so peak RSS stays O(1 function)
+// instead of holding analyses for every function in a large partition.
+class PerFunctionPass : public PassInfoMixin<PerFunctionPass> {
+    FunctionPassManager passes;
+
+public:
+    explicit PerFunctionPass(FunctionPassManager passes) : passes(std::move(passes)) {}
+
+    PreservedAnalyses run(Module &m, ModuleAnalysisManager &modules) {
+        auto &functions = modules.getResult<FunctionAnalysisManagerModuleProxy>(m).getManager();
+        for (Function &f : m) {
+            if (f.isDeclaration()) continue;
+            passes.run(f, functions);
+            functions.clear(f, f.getName());
+        }
+        return PreservedAnalyses::none();
+    }
+};
+
+// Bounded per-function release pass runner for partitioned builds:
+// - Normal functions (<= 128 blocks, <= 2048 insts): full function-level O3
+//   passes including jump-threading and correlated-propagation.
+// - Large functions (<= 256 blocks, <= 4096 insts): full function-level O3
+//   (GVN, LICM, loop opts, vectorizers, unroll, DSE) without jump-threading,
+//   which goes quadratic on large generated CFGs.
+// - Huge generated functions (> 256 blocks or > 4096 insts): linear-time
+//   cleanup + loop-hoist passes so compile time and RSS stay bounded.
+// Clears FunctionAnalysisManager after every function so peak analysis RSS is
+// O(1 function).
+class PartitionFunctionPass : public PassInfoMixin<PartitionFunctionPass> {
+    static constexpr unsigned JumpThreadMaxBlocks = 128;
+    static constexpr unsigned JumpThreadMaxInsts = 2048;
+    static constexpr unsigned FullMaxBlocks = 256;
+    static constexpr unsigned FullMaxInsts = 4096;
+
+    FunctionPassManager full_threaded;
+    FunctionPassManager full_no_thread;
+    FunctionPassManager huge_linear;
+
+public:
+    PartitionFunctionPass(FunctionPassManager full_threaded, FunctionPassManager full_no_thread,
+                          FunctionPassManager huge_linear)
+        : full_threaded(std::move(full_threaded)), full_no_thread(std::move(full_no_thread)),
+          huge_linear(std::move(huge_linear)) {}
+
+    PreservedAnalyses run(Module &m, ModuleAnalysisManager &modules) {
+        auto &functions = modules.getResult<FunctionAnalysisManagerModuleProxy>(m).getManager();
+        for (Function &f : m) {
+            if (f.isDeclaration()) continue;
+            const unsigned blocks = f.size();
+            const unsigned insts = f.getInstructionCount();
+            if (blocks <= JumpThreadMaxBlocks && insts <= JumpThreadMaxInsts)
+                full_threaded.run(f, functions);
+            else if (blocks <= FullMaxBlocks && insts <= FullMaxInsts)
+                full_no_thread.run(f, functions);
+            else
+                huge_linear.run(f, functions);
+            functions.clear(f, f.getName());
+        }
+        return PreservedAnalyses::none();
+    }
+};
+
+// Only run early SROA ahead of PrepayStepTrees on functions that are recursive
+// or call a recursive function in this partition with a constant integer arg.
+bool hasPrepayCandidate(const Module &m) {
+    for (const Function &f : m) {
+        if (f.isDeclaration() || f.hasAvailableExternallyLinkage()) continue;
+        bool recursive = false, const_entry = false;
+        for (const Use &u : f.uses()) {
+            const auto *call = dyn_cast<CallInst>(u.getUser());
+            if (!call || !call->isCallee(&u)) continue;
+            if (call->getFunction() == &f)
+                recursive = true;
+            else if (any_of(call->args(), [](const Use &arg) { return isa<ConstantInt>(arg.get()); }))
+                const_entry = true;
+        }
+        if (recursive && const_entry) return true;
+    }
+    return false;
+}
+
+std::string releasePrimaryFunctionPasses(bool size) {
+    const auto growth = [size](const char *passes) { return size ? std::string() : std::string(passes); };
+    return "shared-frame-check,sroa<modify-cfg>,early-cse<memssa>,jump-threading,correlated-propagation,"
+           "jump-table-to-switch,simplifycfg<switch-range-to-icmp>,instcombine<no-verify-fixpoint>,"
+           "aggressive-instcombine,libcalls-shrinkwrap,tailcallelim,frame-check-hoist,"
+           "simplifycfg<switch-range-to-icmp>,reassociate,constraint-elimination,"
+           "loop-mssa(loop-instsimplify,loop-simplifycfg,licm<no-allowspeculation>,"
+                     "loop-rotate,licm<allowspeculation>" + growth(",priced-unswitch") + "),"
+           "simplifycfg<switch-range-to-icmp>,instcombine<no-verify-fixpoint>,counted-exit-split,bulk-copy-unroll-limit,"
+           "loop(loop-idiom,indvars,simple-loop-unswitch<trivial>," + growth("extra-unswitch,") + "loop-deletion" + growth(",full-unroll") + "),counter-range,"
+           "sroa<modify-cfg>," + growth("early-vector-combine,") + "mldst-motion,gvn,shared-tag-forward,sccp,bdce,instcombine<no-verify-fixpoint>,"
+           "dfa-jump-threading,jump-threading,correlated-propagation,adce,memcpyopt,dse,"
+           "loop-mssa(licm<allowspeculation>),"
+           "simplifycfg<switch-range-to-icmp;switch-to-arithmetic;hoist-common-insts;sink-common-insts>,"
+           "instcombine<no-verify-fixpoint>";
+}
+
+// Single-round function-level release pipeline for partitioned units: keeps all
+// high-ROI O3 scalar, loop, memory, and vectorization passes while skipping the
+// redundant duplicate rounds that full release only needs around CGSCC inlining
+// and the bitcode-round-tripping release tail.
+std::string releasePartitionFunctionPasses(bool size, bool jump_threading) {
+    const auto growth = [size](const char *passes) { return size ? std::string() : std::string(passes); };
+    const char *threading = jump_threading ? "jump-threading,correlated-propagation," : "";
+    return std::string("shared-frame-check,sroa<modify-cfg>,early-cse<memssa>,"
+           "jump-table-to-switch,simplifycfg<switch-range-to-icmp>,instcombine<no-verify-fixpoint>,") +
+           threading +
+           "aggressive-instcombine,libcalls-shrinkwrap,tailcallelim,frame-check-hoist,"
+           "reassociate,constraint-elimination,"
+           "loop-mssa(loop-instsimplify,loop-simplifycfg,licm<no-allowspeculation>,"
+                     "loop-rotate,licm<allowspeculation>" + growth(",priced-unswitch") + "),"
+           "simplifycfg<switch-range-to-icmp>,counted-exit-split,bulk-copy-unroll-limit,"
+           "loop(loop-idiom,indvars,simple-loop-unswitch<trivial>,loop-deletion" + growth(",full-unroll") + "),"
+           "counter-range<version>,sroa<modify-cfg>," + growth("early-vector-combine,") +
+           "mldst-motion,gvn,shared-tag-forward,sccp,bdce,instcombine<no-verify-fixpoint>,"
+           "adce,memcpyopt,dse,drop-unnecessary-assumes,float2int,lower-constant-intrinsics,"
+            + growth("masked-cell-unroll,inject-tli-mappings,loop-vectorize,") +
+           "drop-unnecessary-assumes<drop-deref>,infer-alignment,loop-load-elim,"
+           "simplifycfg<forward-switch-cond;switch-range-to-icmp;switch-to-arithmetic;"
+                       "switch-to-lookup;no-keep-loops;hoist-common-insts;sink-common-insts>,"
+            + growth("slp-vectorizer,vector-combine,loop-unroll<O3>,") +
+           "instcombine<no-verify-fixpoint>,loop-mssa(licm<allowspeculation>),alignment-from-assumptions,"
+           "loop-sink,instsimplify,div-rem-pairs,mergeicmps,expand-memcmp,"
+           "simplifycfg<switch-range-to-icmp;switch-to-arithmetic;"
+                       "hoist-loads-stores-with-cond-faulting;speculate-unpredictables>";
+}
+
+std::string releaseHugePartitionFunctionPasses() {
+    return "shared-frame-check,sroa<modify-cfg>,early-cse,"
+           "simplifycfg<switch-range-to-icmp;switch-to-arithmetic;hoist-common-insts;sink-common-insts>,"
+           "instcombine<no-verify-fixpoint>,tailcallelim,frame-check-hoist,"
+           "loop-mssa(licm<allowspeculation>,loop-rotate),loop(indvars,loop-deletion),"
+           "sccp,adce,dce,"
+           "simplifycfg<switch-range-to-icmp;switch-to-arithmetic>";
+}
+
+class PreparePartitionFunctionsPass : public PassInfoMixin<PreparePartitionFunctionsPass> {
+public:
+    PreservedAnalyses run(Module &m, ModuleAnalysisManager &) {
+        LLVMModuleRef raw = wrap(&m);
+        hirsel_llvm_promote_step_window_only(raw);
+        hirsel_scalarize_aggregate_phis(raw, wrap(&m.getContext()), 0);
+        return PreservedAnalyses::none();
+    }
+};
+
+std::string releaseLateFunctionPasses(bool size, bool defer_specialized_unroll) {
+    const auto growth = [size](const char *passes) { return size ? std::string() : std::string(passes); };
+    const char *unroll = defer_specialized_unroll ? "defer-specialized-unroll,loop-unroll<O3>,"
+                                                  : "loop-unroll<O3>,";
+    return "drop-unnecessary-assumes,float2int,lower-constant-intrinsics,"
+           "loop(loop-rotate<check-exit-count>,loop-deletion,loop-interchange)," + growth("masked-cell-unroll,") + "counter-range<version>,"
+            + growth("inject-tli-mappings,loop-vectorize,") + "drop-unnecessary-assumes<drop-deref>,"
+           "infer-alignment,loop-load-elim,instcombine<no-verify-fixpoint>,"
+           "simplifycfg<forward-switch-cond;switch-range-to-icmp;switch-to-arithmetic;"
+                       "switch-to-lookup;no-keep-loops;hoist-common-insts;sink-common-insts>,"
+            + growth("slp-vectorizer,vector-combine,") + "instcombine<no-verify-fixpoint>,"
+            + growth(unroll) +
+           "sroa<preserve-cfg;aggregate-to-vector>,instcombine<no-verify-fixpoint>,"
+           "loop-mssa(licm<allowspeculation>),alignment-from-assumptions,"
+           "loop-sink,instsimplify,div-rem-pairs,mergeicmps,expand-memcmp,tailcallelim,frame-check-hoist,"
+           "simplifycfg<switch-range-to-icmp;switch-to-arithmetic;"
+                       "hoist-loads-stores-with-cond-faulting;speculate-unpredictables>";
+}
 
 class VectorRemarks : public DiagnosticHandler {
     hirsel_llvm::SourceRemark report;
@@ -1256,24 +1422,57 @@ extern "C" LLVMBool hirsel_llvm_release_partition(LLVMModuleRef module) {
 }
 
 extern "C" LLVMErrorRef hirsel_llvm_optimize_release_partition(
-    LLVMModuleRef module, LLVMTargetMachineRef machine, hirsel_llvm::SourceRemark report, void *receiver) {
+    LLVMModuleRef raw_module, LLVMTargetMachineRef raw_machine, LLVMBool size,
+    LLVMBool prepay_steps, CounterRangeReport report, hirsel_llvm::SourceRemark source,
+    void *receiver) {
     using namespace hirsel_llvm;
-    limit_recursive_entry_inlining(*unwrap(module));
-    ReleasePipeline release(module, machine);
+    limit_recursive_entry_inlining(*unwrap(raw_module));
+    ReleasePipeline release(raw_module, raw_machine);
+    PassBuilder &builder = release.builder;
+    registerReleasePasses(builder, report, source, receiver);
+
     ModulePassManager pipeline;
-    // As the full pipeline does, specialize the home group, inline the
-    // always-inline helpers and share their entry frame checks. The helpers
-    // another partition defines come in `available_externally` for the
-    // inliner alone and leave after it, so each call it leaves reaches theirs.
     pipeline.addPass(GlobalDCEPass());
-    pipeline.addPass(createModuleToFunctionPassAdaptor(MapHomeGroupPass()));
+    if (prepay_steps && hasPrepayCandidate(*unwrap(raw_module))) {
+        FunctionPassManager early;
+        early.addPass(SROAPass(SROAOptions::ModifyCFG));
+        pipeline.addPass(PerFunctionPass(std::move(early)));
+        pipeline.addPass(PrepayStepTreesPass());
+    }
+    if (auto error = builder.parsePassPipeline(pipeline, "inferattrs"))
+        return wrap(std::move(error));
+    {
+        FunctionPassManager pre_inline;
+        pre_inline.addPass(MapHomeGroupPass());
+        pipeline.addPass(PerFunctionPass(std::move(pre_inline)));
+    }
+    // As the full pipeline does, specialize the home group, inline the
+    // always-inline helpers (within PARTITION_ALWAYS_LIMIT, including
+    // cross-partition imports) and drop imported definitions immediately so
+    // the function passes optimize only this partition's own definitions.
     pipeline.addPass(AlwaysInlinerPass());
     pipeline.addPass(EliminateAvailableExternallyPass());
-    pipeline.addPass(createModuleToFunctionPassAdaptor(SharedFrameCheckPass()));
-    if (auto error = release.builder.parsePassPipeline(pipeline,
-            ("function<eager-inv>(" + LargeFunctionPasses + "),globaldce").str()))
+    pipeline.addPass(PreparePartitionFunctionsPass());
+    if (auto error = builder.parsePassPipeline(pipeline, "rpo-function-attrs"))
         return wrap(std::move(error));
-    runRelease(release, pipeline, *unwrap(module), report, receiver, LargePartition);
+
+    FunctionPassManager full_threaded, full_no_thread, huge_linear;
+    if (auto error = builder.parsePassPipeline(
+            full_threaded, releasePartitionFunctionPasses(size, /*jump_threading=*/true)))
+        return wrap(std::move(error));
+    if (auto error = builder.parsePassPipeline(
+            full_no_thread, releasePartitionFunctionPasses(size, /*jump_threading=*/false)))
+        return wrap(std::move(error));
+    if (auto error = builder.parsePassPipeline(huge_linear, releaseHugePartitionFunctionPasses()))
+        return wrap(std::move(error));
+    pipeline.addPass(PartitionFunctionPass(
+        std::move(full_threaded), std::move(full_no_thread), std::move(huge_linear)));
+    // Keep partitions alias-free for per-part splitting (skip mergefunc).
+    if (auto error = builder.parsePassPipeline(pipeline,
+            "globaldce,constmerge,rel-lookup-table-converter"))
+        return wrap(std::move(error));
+
+    runRelease(release, pipeline, *unwrap(raw_module), source, receiver, LargePartition);
     return LLVMErrorSuccess;
 }
 
@@ -1321,23 +1520,9 @@ extern "C" LLVMErrorRef hirsel_llvm_optimize_release(
         "require<globals-aa>,function(invalidate<aa>),require<profile-summary>"))
         return wrap(std::move(error));
     inliner.addModulePass(std::move(inline_analyses));
-    const auto growth = [size](const char *passes) { return size ? std::string() : std::string(passes); };
     if (auto error = builder.parsePassPipeline(inliner.getPM(),
         "function-attrs<skip-non-recursive-function-attrs>,argpromotion,"
-        "function<eager-inv;no-rerun>("
-            "shared-frame-check,sroa<modify-cfg>,early-cse<memssa>,jump-threading,correlated-propagation,"
-            "jump-table-to-switch,simplifycfg<switch-range-to-icmp>,instcombine<no-verify-fixpoint>,"
-            "aggressive-instcombine,libcalls-shrinkwrap,tailcallelim,frame-check-hoist,"
-            "simplifycfg<switch-range-to-icmp>,reassociate,constraint-elimination,"
-            "loop-mssa(loop-instsimplify,loop-simplifycfg,licm<no-allowspeculation>,"
-                      "loop-rotate,licm<allowspeculation>" + growth(",priced-unswitch") + "),"
-            "simplifycfg<switch-range-to-icmp>,instcombine<no-verify-fixpoint>,counted-exit-split,bulk-copy-unroll-limit,"
-            "loop(loop-idiom,indvars,simple-loop-unswitch<trivial>," + growth("extra-unswitch,") + "loop-deletion" + growth(",full-unroll") + "),counter-range,"
-            "sroa<modify-cfg>," + growth("early-vector-combine,") + "mldst-motion,gvn,shared-tag-forward,sccp,bdce,instcombine<no-verify-fixpoint>,"
-            "dfa-jump-threading,jump-threading,correlated-propagation,adce,memcpyopt,dse,"
-            "loop-mssa(licm<allowspeculation>),"
-            "simplifycfg<switch-range-to-icmp;switch-to-arithmetic;hoist-common-insts;sink-common-insts>,"
-            "instcombine<no-verify-fixpoint>),"
+        "function<eager-inv;no-rerun>(" + releasePrimaryFunctionPasses(size) + "),"
         "function-attrs,function(require<should-not-run-function-passes>)"))
         return wrap(std::move(error));
     inliner.addLateModulePass(createModuleToFunctionPassAdaptor(
@@ -1347,20 +1532,7 @@ extern "C" LLVMErrorRef hirsel_llvm_optimize_release(
 
     if (auto error = builder.parsePassPipeline(pipeline,
         "deadargelim,globalopt,globaldce,rpo-function-attrs,recompute-globalsaa,"
-        "function<eager-inv>("
-            "drop-unnecessary-assumes,float2int,lower-constant-intrinsics,"
-            "loop(loop-rotate<check-exit-count>,loop-deletion,loop-interchange)," + growth("masked-cell-unroll,") + "counter-range<version>,"
-             + growth("inject-tli-mappings,loop-vectorize,") + "drop-unnecessary-assumes<drop-deref>,"
-            "infer-alignment,loop-load-elim,instcombine<no-verify-fixpoint>,"
-            "simplifycfg<forward-switch-cond;switch-range-to-icmp;switch-to-arithmetic;"
-                        "switch-to-lookup;no-keep-loops;hoist-common-insts;sink-common-insts>,"
-             + growth("slp-vectorizer,vector-combine,") + "instcombine<no-verify-fixpoint>,"
-             + growth("defer-specialized-unroll,loop-unroll<O3>,") +
-            "sroa<preserve-cfg;aggregate-to-vector>,instcombine<no-verify-fixpoint>,"
-            "loop-mssa(licm<allowspeculation>),alignment-from-assumptions,"
-            "loop-sink,instsimplify,div-rem-pairs,mergeicmps,expand-memcmp,tailcallelim,frame-check-hoist,"
-            "simplifycfg<switch-range-to-icmp;switch-to-arithmetic;"
-                        "hoist-loads-stores-with-cond-faulting;speculate-unpredictables>),"
+        "function<eager-inv>(" + releaseLateFunctionPasses(size, /*defer_specialized_unroll=*/true) + "),"
         "globaldce,constmerge,mergefunc,rel-lookup-table-converter"))
         return wrap(std::move(error));
 

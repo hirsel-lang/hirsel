@@ -80,7 +80,7 @@ pub(crate) fn llvm_vectorization_case() {
             let packed = dump
                 .lines()
                 .any(|line| line.contains(vector_op) && line.contains("%xmm"));
-            assert_eq!(packed, !partition, "{dump}");
+            assert!(packed, "partition={partition}: {dump}");
         }
 
         let debug = dir.path().join("source.o");
@@ -151,74 +151,70 @@ pub(crate) fn llvm_vectorization_case() {
         let pairwise = remarks(&annotate("app@1/main/pairwise"), 8);
         println!("vector: {vector_rows}");
         println!("dependent: {dependent_rows}");
-        if partition {
-            assert!(
-                vector.iter().any(|r| {
-                    r["kind"] == "llvm_pipeline"
-                        && r["outcome"] == "selected"
-                        && r["llvm"]["pipeline"] == "large_partition"
-                        && r["llvm"]["instance"] == "vector"
-                        && r["llvm"]["pass"].is_null()
-                }),
-                "{vector:?}"
-            );
-            assert!(!vector.iter().any(|r| r["kind"] == "llvm_vectorization"));
+        let expected_pipeline = if partition {
+            "large_partition"
         } else {
-            assert!(
-                vector.iter().any(|r| {
-                    r["kind"] == "llvm_pipeline"
-                        && r["outcome"] == "selected"
-                        && r["llvm"]["pipeline"] == "full_release"
-                        && r["llvm"]["instance"] == "vector"
-                        && r["llvm"]["pass"].is_null()
-                }),
-                "line 2 has no full_release pipeline remark: {vector:?}"
-            );
-            let passed = vector.iter().find(|r| {
-                r["kind"] == "llvm_vectorization"
-                    && r["outcome"] == "passed"
-                    && r["llvm"]["pass"] == "loop-vectorize"
-            });
-            let passed =
-                passed.unwrap_or_else(|| panic!("line 2 has no passed remark: {vector:?}"));
-            assert_eq!(passed["llvm"]["pipeline"], "full_release");
-            assert_eq!(passed["llvm"]["instance"], "vector");
-            assert_eq!(passed["llvm"]["vector_width"], 4);
-            assert!(
-                passed["llvm"]["interleave"]
-                    .as_u64()
-                    .is_some_and(|count| count > 0)
-            );
-            let missed = dependent.iter().find(|r| {
-                r["kind"] == "llvm_vectorization"
-                    && r["outcome"] == "missed"
-                    && r["llvm"]["pass"] == "loop-vectorize"
-            });
-            let missed =
-                missed.unwrap_or_else(|| panic!("line 5 has no missed remark: {dependent:?}"));
-            assert!(
-                missed["llvm"]["reason"]
+            "full_release"
+        };
+        assert!(
+            vector.iter().any(|r| {
+                r["kind"] == "llvm_pipeline"
+                    && r["outcome"] == "selected"
+                    && r["llvm"]["pipeline"] == expected_pipeline
+                    && r["llvm"]["instance"] == "vector"
+                    && r["llvm"]["pass"].is_null()
+            }),
+            "line 2 has no {expected_pipeline} pipeline remark: {vector:?}"
+        );
+        let passed = vector.iter().find(|r| {
+            r["kind"] == "llvm_vectorization"
+                && r["outcome"] == "passed"
+                && r["llvm"]["pass"] == "loop-vectorize"
+        });
+        let passed = passed.unwrap_or_else(|| {
+            panic!("line 2 has no passed remark ({expected_pipeline}): {vector:?}")
+        });
+        assert_eq!(passed["llvm"]["pipeline"], expected_pipeline);
+        assert_eq!(passed["llvm"]["instance"], "vector");
+        assert_eq!(passed["llvm"]["vector_width"], 4);
+        assert!(
+            passed["llvm"]["interleave"]
+                .as_u64()
+                .is_some_and(|count| count > 0)
+        );
+        let missed = dependent.iter().find(|r| {
+            r["kind"] == "llvm_vectorization"
+                && r["outcome"] == "missed"
+                && r["llvm"]["pass"] == "loop-vectorize"
+        });
+        let missed = missed.unwrap_or_else(|| {
+            panic!("line 5 has no missed remark ({expected_pipeline}): {dependent:?}")
+        });
+        assert_eq!(missed["llvm"]["pipeline"], expected_pipeline);
+        assert!(
+            missed["llvm"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("loop not vectorized"),
+            "{missed}"
+        );
+        assert!(
+            dependent.iter().any(|r| r["outcome"] == "analysis"
+                && r["llvm"]["pipeline"] == expected_pipeline
+                && r["llvm"]["reason"]
                     .as_str()
                     .unwrap()
-                    .contains("loop not vectorized"),
-                "{missed}"
-            );
-            assert!(
-                dependent.iter().any(|r| r["outcome"] == "analysis"
-                    && r["llvm"]["reason"]
-                        .as_str()
-                        .unwrap()
-                        .contains("unsafe dependent memory operations")),
-                "{dependent:?}"
-            );
-            assert!(
-                pairwise.iter().any(|r| {
-                    r["kind"] == "llvm_vectorization"
-                        && r["outcome"] == "passed"
-                        && r["llvm"]["pass"] == "slp-vectorizer"
-                }),
-                "{pairwise:?}"
-            );
-        }
+                    .contains("unsafe dependent memory operations")),
+            "{dependent:?}"
+        );
+        assert!(
+            pairwise.iter().any(|r| {
+                r["kind"] == "llvm_vectorization"
+                    && r["outcome"] == "passed"
+                    && r["llvm"]["pass"] == "slp-vectorizer"
+                    && r["llvm"]["pipeline"] == expected_pipeline
+            }),
+            "{pairwise:?}"
+        );
     }
 }

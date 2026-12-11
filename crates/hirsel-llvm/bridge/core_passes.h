@@ -22,8 +22,8 @@ LLVMErrorRef hirsel_llvm_run_release(LLVMModuleRef module, LLVMTargetMachineRef 
     void *receiver, const uint8_t *lent, size_t lent_len, HirselLlvmRunTail tail, void *tail_request);
 LLVMErrorRef hirsel_llvm_run_standalone_release(LLVMModuleRef module, LLVMTargetMachineRef machine);
 LLVMBool hirsel_llvm_release_partition(LLVMModuleRef module);
-LLVMErrorRef hirsel_llvm_optimize_release_partition(LLVMModuleRef module, LLVMTargetMachineRef machine,
-    HirselLlvmSourceRemark source, void *receiver);
+LLVMErrorRef hirsel_llvm_run_release_partition(LLVMModuleRef module, LLVMTargetMachineRef machine,
+    LLVMBool size, HirselLlvmCounterRangeReport report, HirselLlvmSourceRemark source, void *receiver);
 void hirsel_llvm_prepare_codegen(LLVMModuleRef module, int profile, uint64_t frame_limit);
 LLVMBool hirsel_llvm_emit_object(LLVMTargetMachineRef machine, LLVMModuleRef module,
     char **message, LLVMMemoryBufferRef *buffer);

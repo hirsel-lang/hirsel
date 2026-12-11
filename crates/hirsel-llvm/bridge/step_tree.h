@@ -213,8 +213,15 @@ struct Tree {
     return Ptr.Offset == WindowOffset && Ty->isIntegerTy(64);
   }
 
+  static bool isOwnedBody(const Function &F) {
+    if (F.isDeclaration() || F.hasAvailableExternallyLinkage()) return false;
+    if (F.hasLocalLinkage()) return true;
+    return F.getParent()->getNamedMetadata("hirsel.partition") &&
+           F.hasHiddenVisibility() && F.hasExactDefinition();
+  }
+
   std::optional<Word> run(Function &F, ArrayRef<Word> Args, unsigned Depth) {
-    if (F.isDeclaration() || !F.hasLocalLinkage() || F.isVarArg() ||
+    if (!isOwnedBody(F) || F.isVarArg() ||
         Depth == 64 || Args.size() != F.arg_size()) return {};
     Functions.insert(&F);
     Values V;
@@ -632,8 +639,12 @@ static void replace(CallInst &At, Tree &Proof, Cost Charge) {
            std::make_unique<ValueToValueMapTy>()};
     C.Prepaid = CloneFunction(&F, *C.PrepaidMap);
     C.Prepaid->setName(F.getName() + ".step_tree");
+    C.Prepaid->setLinkage(GlobalValue::InternalLinkage);
+    C.Prepaid->setVisibility(GlobalValue::DefaultVisibility);
     C.Checked = CloneFunction(&F, *C.CheckedMap);
     C.Checked->setName(F.getName() + ".step_tree.checked");
+    C.Checked->setLinkage(GlobalValue::InternalLinkage);
+    C.Checked->setVisibility(GlobalValue::DefaultVisibility);
     Copies.try_emplace(&F, std::move(C));
   }
   SmallVector<std::pair<CallInst *, CallInst *>, 16> Sites;
@@ -729,7 +740,7 @@ static void prepayStepTrees(llvm::Module &M) {
   if (!Refill || Refill->use_empty() || !M.getDataLayout().isLittleEndian()) return;
   SmallVector<CallInst *, 8> Roots;
   for (Function &F : M) {
-    if (!F.hasLocalLinkage() || F.isDeclaration()) continue;
+    if (!step_tree::Tree::isOwnedBody(F)) continue;
     bool Recursive = false;
     SmallVector<CallInst *, 4> Entries;
     for (Use &U : F.uses()) {

@@ -25,11 +25,16 @@ void hirsel_llvm_inline_snapshot_calls(void *module);
 LLVMErrorRef hirsel_llvm_optimize_release(LLVMModuleRef module, LLVMTargetMachineRef machine,
     LLVMBool size, LLVMBool prune, LLVMBool prepay_steps, HirselLlvmCounterRangeReport report,
     HirselLlvmSourceRemark source, void *receiver, const uint8_t *lent, size_t lent_len);
+LLVMErrorRef hirsel_llvm_optimize_release_partition(LLVMModuleRef module, LLVMTargetMachineRef machine,
+    LLVMBool size, LLVMBool prepay_steps, HirselLlvmCounterRangeReport report,
+    HirselLlvmSourceRemark source, void *receiver);
 LLVMErrorRef hirsel_llvm_specialize_release(LLVMModuleRef module, LLVMTargetMachineRef machine,
     LLVMBool has_lent);
 void hirsel_llvm_inline_recursive_leaves(void *module);
 void hirsel_llvm_guard_copy_loops(void *module, void *machine) noexcept;
 void hirsel_llvm_promote_step_window(void *module);
+void hirsel_llvm_promote_step_window_only(void *module);
+void hirsel_llvm_finish_partition_functions(void *module);
 LLVMErrorRef hirsel_llvm_drop_lent(LLVMModuleRef module, LLVMTargetMachineRef machine);
 LLVMErrorRef hirsel_llvm_cleanup_release(LLVMModuleRef module, LLVMTargetMachineRef machine, LLVMBool size);
 void hirsel_llvm_release_tail(LLVMModuleRef module, LLVMTargetMachineRef machine);
@@ -117,7 +122,7 @@ extern "C" LLVMErrorRef hirsel_llvm_run_release(LLVMModuleRef module, LLVMTarget
     if (lent_len)
         if (auto error = hirsel_llvm_drop_lent(module, machine)) return error;
 
-    hirsel_scalarize_aggregate_phis(module, context);
+    hirsel_scalarize_aggregate_phis(module, context, 1);
     if (auto error = hirsel_llvm_cleanup_release(module, machine, size)) return error;
     if (tail) tail(module, machine, tail_request);
     else hirsel_llvm_release_tail(module, machine);
@@ -128,6 +133,24 @@ extern "C" LLVMErrorRef hirsel_llvm_run_release(LLVMModuleRef module, LLVMTarget
     hirsel_cold_failure_edges(module, context);
     hirsel_llvm_share_cold_step_sync(module, machine, source, receiver);
     return hirsel_llvm_growth_arms_back(module, machine);
+}
+
+extern "C" LLVMErrorRef hirsel_llvm_run_release_partition(LLVMModuleRef module,
+    LLVMTargetMachineRef machine, LLVMBool size, HirselLlvmCounterRangeReport report,
+    HirselLlvmSourceRemark source, void *receiver) {
+    auto context = LLVMGetModuleContext(module);
+    const auto refill = LLVMGetNamedFunction(module, "hirsel_core_step_out");
+    if (auto error = hirsel_llvm_optimize_release_partition(module, machine, size,
+            refill && LLVMGetFirstUse(refill), report, source, receiver))
+        return error;
+
+    hirsel_llvm_guard_copy_loops(module, machine);
+    hirsel_llvm_finish_partition_functions(module);
+    hirsel_llvm_if_convert_guarded_checks(module);
+    hirsel_llvm_share_cold_sites(module);
+    hirsel_cold_failure_edges(module, context);
+    hirsel_llvm_share_cold_step_sync(module, machine, source, receiver);
+    return LLVMErrorSuccess;
 }
 
 extern "C" LLVMErrorRef hirsel_llvm_run_standalone_release(

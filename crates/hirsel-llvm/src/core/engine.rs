@@ -14,12 +14,13 @@ pub fn facts_enabled() -> bool {
 
 /// The size, in Core instructions, above which a release unit is lowered and
 /// optimised in partitions (`emit_release_unit`), each of about this many,
-/// with the large pipeline, which keeps call boundaries apart from small
-/// always-inline helpers (`inlining::PARTITION_ALWAYS_LIMIT`). A Core instruction
+/// with the bounded partition release pipeline: full function-level release
+/// passes and small always-inline helpers (`inlining::PARTITION_ALWAYS_LIMIT`),
+/// keeping other call boundaries out of the CGSCC inliner. A Core instruction
 /// lowers to 3.4 to 3.9 LLVM instructions (notes' 16 partitions), so a unit
 /// within the bound holds under about a million LLVM instructions, the most
 /// the full pipeline optimises in one module within the memory budget: its
-/// inliner and path-sensitive analyses can multiply a module that already
+/// inliner and whole-module analyses can multiply a module that already
 /// occupies hundreds of MiB. The developer partition switch sets another bound, so
 /// that a test runs a small unit partitioned. Drivers include it in the
 /// release unit's key, and the variable is on the driver's keyed environment

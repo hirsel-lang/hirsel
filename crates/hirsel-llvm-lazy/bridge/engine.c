@@ -608,7 +608,8 @@ static void emit_program(const HirselLlvmUnit *units, size_t count,
     // runs its code and inlines its lent bodies, and it is lowered once.
     if (profile == HIRSEL_CODEGEN_SIZE) hirsel_llvm_size_attributes(module);
     if (profile != HIRSEL_CODEGEN_DEV && !lend && partition) {
-        e = hirsel_llvm_optimize_release_partition(module, machine, source, receiver);
+        e = hirsel_llvm_run_release_partition(module, machine, profile == HIRSEL_CODEGEN_SIZE, report, source,
+                                              receiver);
     } else if (profile != HIRSEL_CODEGEN_DEV) {
         ReleaseTailRequest tail = { jobs, export_count ? find : NULL, keep, receiver };
         e = hirsel_llvm_run_release(module, machine, profile == HIRSEL_CODEGEN_SIZE, export_count != 0, report, source,

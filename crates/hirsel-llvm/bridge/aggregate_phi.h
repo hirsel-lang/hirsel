@@ -2,6 +2,7 @@
 #define HIRSEL_AGGREGATE_PHI_H
 
 #include <llvm-c/Core.h>
+#include <stddef.h>
 
 #ifdef __cplusplus
 extern "C"
@@ -12,7 +13,8 @@ void hirsel_llvm_note_tail_change(LLVMValueRef function);
 // value and its failure byte into one aggregate PHI; projection then hides the
 // constant status on each predecessor from ordinary branch simplification.
 static inline void hirsel_scalarize_aggregate_phis(LLVMModuleRef module,
-                                                  LLVMContextRef context) {
+                                                  LLVMContextRef context,
+                                                  int note_tail_change) {
   LLVMBuilderRef builder = LLVMCreateBuilderInContext(context);
   for (LLVMValueRef f = LLVMGetFirstFunction(module); f;
        f = LLVMGetNextFunction(f)) {
@@ -70,7 +72,7 @@ static inline void hirsel_scalarize_aggregate_phis(LLVMModuleRef module,
         phi = next;
       }
     }
-    if (changed) hirsel_llvm_note_tail_change(f);
+    if (changed && note_tail_change) hirsel_llvm_note_tail_change(f);
   }
   LLVMDisposeBuilder(builder);
 }

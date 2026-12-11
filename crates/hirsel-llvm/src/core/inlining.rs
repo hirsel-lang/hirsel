@@ -75,9 +75,10 @@ impl CallbackSites {
 }
 
 /// The most Core instructions of an always-inline body that a partitioned
-/// release unit still inlines. The large partition pipeline has no cost-based
-/// inliner and keeps every other call boundary within its memory budget; a
-/// larger always-inline body stays out of line there.
+/// release unit still inlines. The bounded partition release pipeline runs the
+/// full function-level release passes without the cost-based CGSCC inliner and
+/// keeps other call boundaries within its memory budget; a larger always-inline
+/// body stays out of line there.
 #[cfg(hirsel_lazy_core)]
 pub(super) const PARTITION_ALWAYS_LIMIT: usize = 96;
 

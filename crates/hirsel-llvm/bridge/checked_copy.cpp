@@ -278,7 +278,10 @@ extern "C" void hirsel_llvm_guard_copy_loops(void *Raw, void *Machine) noexcept 
     FunctionPassManager PM;
     PM.addPass(CheckedCopyPass(PB));
     for (Function &F : M)
-      if (!F.isDeclaration() && !F.hasAvailableExternallyLinkage()) PM.run(F, FAM);
+      if (!F.isDeclaration() && !F.hasAvailableExternallyLinkage()) {
+        PM.run(F, FAM);
+        FAM.clear(F, F.getName());
+      }
   });
 }
 
@@ -1283,12 +1286,11 @@ extern "C" void hirsel_llvm_promote_development_slots(void *ModuleRef) {
   }
 }
 
-extern "C" void hirsel_llvm_promote_step_window(void *ModuleRef) {
-  auto &M = *unwrap(static_cast<LLVMModuleRef>(ModuleRef));
-  inlineLoopHelpers(M);
+static void promoteStepWindowFunctions(Module &M, bool NoteTailChange) {
   for (Function &F : M) {
     if (F.isDeclaration() || F.hasAvailableExternallyLinkage()) continue;
-    if (hirsel_llvm::context_register::hoistReads(F)) hirsel_llvm_note_tail_change(wrap(&F));
+    if (hirsel_llvm::context_register::hoistReads(F) && NoteTailChange)
+      hirsel_llvm_note_tail_change(wrap(&F));
     // Context enters a C function as a marked formal and a private body
     // through the reserved register. The initial load must follow its SSA definition.
     auto *Formal = find_if(F.args(), [](const Argument &Arg) {
@@ -1362,8 +1364,18 @@ extern "C" void hirsel_llvm_promote_step_window(void *ModuleRef) {
     for (ReturnInst *R : Returns) { B.SetInsertPoint(R); Write(); }
     DominatorTree DT(F);
     PromoteMemToReg({Counter}, DT);
-    hirsel_llvm_note_tail_change(wrap(&F));
+    if (NoteTailChange) hirsel_llvm_note_tail_change(wrap(&F));
   }
+}
+
+extern "C" void hirsel_llvm_promote_step_window(void *ModuleRef) {
+  auto &M = *unwrap(static_cast<LLVMModuleRef>(ModuleRef));
+  inlineLoopHelpers(M);
+  promoteStepWindowFunctions(M, true);
+}
+
+extern "C" void hirsel_llvm_promote_step_window_only(void *ModuleRef) {
+  promoteStepWindowFunctions(*unwrap(static_cast<LLVMModuleRef>(ModuleRef)), false);
 }
 
 // Inline the constant-argument leaf of a directly recursive function. Only
@@ -1780,42 +1792,44 @@ static void shareColdStepSites(Module &M, FunctionAnalysisManager &FAM,
   auto *Step = M.getFunction("hirsel_core_step_out");
   if (!Step || !Step->isDeclaration()) return;
 
-  // Calls in module order: a use list's order depends on how each body was
-  // made, and a body restored from the release tail cache lists its uses in
-  // another order than one optimized in place.
-  SmallVector<CallInst *, 64> Calls;
-  for (Function &F : M)
+  // Visit functions in module order and clear per-function analyses right after
+  // each function so peak RSS stays O(1 function) in large partitions.
+  MapVector<uint64_t, SmallVector<StepSite, 8>> Groups;
+  for (Function &F : M) {
+    if (F.isDeclaration()) continue;
+    SmallVector<CallInst *, 8> Calls;
     for (BasicBlock &B : F)
       for (Instruction &I : B)
         if (auto *Call = dyn_cast<CallInst>(&I); Call && Call->getCalledOperand() == Step)
           Calls.push_back(Call);
-  MapVector<uint64_t, SmallVector<StepSite, 8>> Groups;
-  for (CallInst *Call : Calls) {
-    if (Call->getFunctionType() != Step->getFunctionType() ||
-        Call->getCallingConv() != CallingConv::C || Call->hasOperandBundles() ||
-        Call->isMustTailCall() || Call->isConvergent())
-      continue;
-    auto *Store = dyn_cast_or_null<StoreInst>(Call->getPrevNode());
-    auto *Load = dyn_cast_or_null<LoadInst>(Call->getNextNode());
-    if (!Store || !Load || !Store->isSimple() || !Load->isSimple() ||
-        !Load->getType()->isIntegerTy(64) ||
-        !Store->getValueOperand()->getType()->isIntegerTy(64) ||
-        Load->getPointerOperand() != Store->getPointerOperand() ||
-        Store->getAlign() < Align(8) || Load->getAlign() < Align(8))
-      continue;
-    auto *Address = dyn_cast<GetElementPtrInst>(Store->getPointerOperand());
-    if (!Address || Address->getPointerOperand() != Call->getArgOperand(0) ||
-        Address->getNumIndices() != 1 || !Address->getSourceElementType()->isIntegerTy(8))
-      continue;
-    auto &F = *Call->getFunction();
-    auto *B = Call->getParent();
-    if (!FAM.getResult<LoopAnalysis>(F).empty()) continue;
-    const auto &Freq = FAM.getResult<BlockFrequencyAnalysis>(F);
-    if (Freq.getBlockFreq(B).getFrequency() > Freq.getEntryFreq().getFrequency() / 100)
-      continue;
-    if (auto *Offset = dyn_cast<ConstantInt>(Address->getOperand(1));
-        Offset && Offset->getBitWidth() == 64)
-      Groups[Offset->getZExtValue()].push_back({Store, Call, Load});
+    if (Calls.empty()) continue;
+    for (CallInst *Call : Calls) {
+      if (Call->getFunctionType() != Step->getFunctionType() ||
+          Call->getCallingConv() != CallingConv::C || Call->hasOperandBundles() ||
+          Call->isMustTailCall() || Call->isConvergent())
+        continue;
+      auto *Store = dyn_cast_or_null<StoreInst>(Call->getPrevNode());
+      auto *Load = dyn_cast_or_null<LoadInst>(Call->getNextNode());
+      if (!Store || !Load || !Store->isSimple() || !Load->isSimple() ||
+          !Load->getType()->isIntegerTy(64) ||
+          !Store->getValueOperand()->getType()->isIntegerTy(64) ||
+          Load->getPointerOperand() != Store->getPointerOperand() ||
+          Store->getAlign() < Align(8) || Load->getAlign() < Align(8))
+        continue;
+      auto *Address = dyn_cast<GetElementPtrInst>(Store->getPointerOperand());
+      if (!Address || Address->getPointerOperand() != Call->getArgOperand(0) ||
+          Address->getNumIndices() != 1 || !Address->getSourceElementType()->isIntegerTy(8))
+        continue;
+      auto *B = Call->getParent();
+      if (!FAM.getResult<LoopAnalysis>(F).empty()) break;
+      const auto &Freq = FAM.getResult<BlockFrequencyAnalysis>(F);
+      if (Freq.getBlockFreq(B).getFrequency() > Freq.getEntryFreq().getFrequency() / 100)
+        continue;
+      if (auto *Offset = dyn_cast<ConstantInt>(Address->getOperand(1));
+          Offset && Offset->getBitWidth() == 64)
+        Groups[Offset->getZExtValue()].push_back({Store, Call, Load});
+    }
+    FAM.clear(F, F.getName());
   }
 
   for (auto &[Offset, Sites] : Groups) {
@@ -2044,4 +2058,16 @@ extern "C" void hirsel_llvm_release_tail(LLVMModuleRef Module, LLVMTargetMachine
   for (Function &F : *unwrap(Module))
     if (!F.isDeclaration()) Functions.emplace_back(&F, hirsel_llvm_take_tail_change(wrap(&F)));
   for (auto [F, Changed] : Functions) Tail.run(*F, Changed);
+}
+
+// Lightweight per-function lowering for partitioned builds without the
+// bitcode-round-tripping release tail.
+extern "C" void hirsel_llvm_finish_partition_functions(void *ModuleRef) {
+  auto &M = *unwrap(static_cast<LLVMModuleRef>(ModuleRef));
+  for (Function &F : M) {
+    if (F.isDeclaration()) continue;
+    hirsel_llvm_fixed_width_checks(wrap(&F));
+    lowerX86IndexStrides(F);
+    reuseStepFlags(F);
+  }
 }
