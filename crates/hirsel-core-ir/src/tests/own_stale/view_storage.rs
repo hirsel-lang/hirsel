@@ -80,7 +80,7 @@ pub(in crate::tests) fn a_lend_copy_of_a_view_is_shared_until_it_is_refilled() {
 }
 
 #[test]
-fn a_sealed_blob_data_word_cannot_recover_write_authority() {
+pub(in crate::tests) fn a_sealed_blob_data_word_cannot_recover_write_authority() {
     let source = |storage, base, edit| {
         format!(
             r#"core v1

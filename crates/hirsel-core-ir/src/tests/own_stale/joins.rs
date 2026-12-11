@@ -10,7 +10,7 @@ use super::*;
 /// must not poison the next iteration's direct-view arm, while genuinely stale
 /// uses on the slice arm (dropped before or after the join) stay refused.
 #[test]
-fn joined_slice_hold_in_loop_checks_only_the_active_arm() {
+pub(in crate::tests) fn joined_slice_hold_in_loop_checks_only_the_active_arm() {
     let body = |before_join_slice: &str, before_read: &str, after_read: &str| {
         format!(
             r#"core v1
@@ -89,7 +89,7 @@ b6:
 /// distinct slice slots of iteration-local owned buffers and reads the joined
 /// view through a derived field address before dropping both buffers.
 #[test]
-fn joined_two_slice_arms_in_loop_preserve_soundness() {
+pub(in crate::tests) fn joined_two_slice_arms_in_loop_preserve_soundness() {
     let body = |drop_before_read: &str, drop_after_read: &str| {
         format!(
             r#"core v1
@@ -179,7 +179,7 @@ b7:
 /// inside the join block, dropping the source afterward must still invalidate
 /// reads through that joined pointer.
 #[test]
-fn joined_pointer_armed_after_join_still_detects_stale_borrow() {
+pub(in crate::tests) fn joined_pointer_armed_after_join_still_detects_stale_borrow() {
     let source = r#"core v1
 type t0 = own "core@1/core/List[u8]" { items: seq u8 }
 pointee p0 = place t0
@@ -247,7 +247,7 @@ b5:
 /// as `borrow mut`, spilling and reloading it, or writing through a captured
 /// `seq` carrier all remain `WriteThroughShared`.
 #[test]
-fn view_capture_stops_at_box_holder_barrier_but_keeps_other_writes_refused() {
+pub(in crate::tests) fn view_capture_stops_at_box_holder_barrier_but_keeps_other_writes_refused() {
     let cell_ok = r#"core v1
 type t0 = own "Payload" { x: u64 }
 type t1 = own "Cell" { node: box t0 }

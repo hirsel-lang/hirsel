@@ -5829,6 +5829,268 @@ set_option maxRecDepth 100000 in
 theorem «a_region_block_dies_with_its_region».«open_region».accepted : Accepted «a_region_block_dies_with_its_region».«open_region» :=
   ⟨«a_region_block_dies_with_its_region».«open_region».start, by decide +kernel⟩
 
+/-- `joined_slice_hold_in_loop_checks_only_the_active_arm/valid_loop_join`: accepted. -/
+def «joined_slice_hold_in_loop_checks_only_the_active_arm».«valid_loop_join» : Prog where
+  slots := 2
+  roots := 3
+  views := [false]
+  joins := [6]
+  under := fun
+    | 0 => [⟨2, [], false⟩]
+    | 6 => [⟨1, [], false⟩, ⟨0, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨0, [(0, 0, 0), (2, 1, 0)], false⟩]
+    | 2 => [⟨1, [], false⟩]
+    | 3 => [⟨1, [], false⟩, ⟨0, [], false⟩]
+    | _ => []
+  base := fun
+    | 3 => some (6, ⟨[], false⟩)
+    | _ => none
+  sole := fun p => [⟨0, [], false⟩, ⟨1, [], false⟩].contains p
+  tracked := [⟨0, [], false⟩, ⟨3, [], false⟩]
+  cells := [.pair ⟨0, [], false⟩ none,
+    .pair ⟨3, [], false⟩ none,
+    .bind ⟨0, [], false⟩ ⟨3, [], false⟩ 0 none]
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+    ], .other [] [⟨1, [], []⟩]⟩,
+    ⟨[
+      ⟨[.begin 0], none, false⟩,
+      ⟨[.write 0], none, false⟩,
+    ], .other [] [⟨2, [], []⟩, ⟨4, [], []⟩]⟩,
+    ⟨[
+      ⟨[.use 1], none, false⟩,
+    ], .other [] [⟨3, [], []⟩, ⟨6, [], []⟩]⟩,
+    ⟨[
+      ⟨[.begin 1], none, false⟩,
+      ⟨[.use 0, .write 2], none, false⟩,
+    ], .other [] [⟨5, [(6, .at ⟨1, [], false⟩)], []⟩]⟩,
+    ⟨[
+    ], .other [] [⟨5, [(6, .at ⟨0, [], false⟩)], []⟩]⟩,
+    ⟨[
+      ⟨[.use 3], none, false⟩,
+      ⟨[.drop 0], none, true⟩,
+    ], .other [] [⟨1, [], []⟩]⟩,
+    ⟨[
+      ⟨[.drop 0], none, true⟩,
+    ], .other [] []⟩,
+  ]
+  owned := []
+  nulls := []
+
+/-- `solve`'s block start states. -/
+def «joined_slice_hold_in_loop_checks_only_the_active_arm».«valid_loop_join».start : Nat → Option AState := table «joined_slice_hold_in_loop_checks_only_the_active_arm».«valid_loop_join» [
+    some ⟨[3, 3, 3], [], [], [false, false], [], []⟩,
+    some ⟨[15, 15, 15], [], [], [false, false], [], []⟩,
+    some ⟨[3, 15, 15], [], [], [false, false], [], []⟩,
+    some ⟨[3, 15, 15], [], [], [false, false], [], []⟩,
+    some ⟨[3, 15, 15], [], [], [false, false], [], []⟩,
+    some ⟨[3, 3, 15], [], [], [false, false], [], []⟩,
+    some ⟨[3, 15, 15], [], [], [false, false], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «joined_slice_hold_in_loop_checks_only_the_active_arm».«valid_loop_join».accepted : Accepted «joined_slice_hold_in_loop_checks_only_the_active_arm».«valid_loop_join» :=
+  ⟨«joined_slice_hold_in_loop_checks_only_the_active_arm».«valid_loop_join».start, by decide +kernel⟩
+
+/-- `joined_slice_hold_in_loop_checks_only_the_active_arm/dropped_after_join`: refused at `b5`, faulting [.useAfterDrop, .danglingView]. -/
+def «joined_slice_hold_in_loop_checks_only_the_active_arm».«dropped_after_join» : Prog where
+  slots := 2
+  roots := 3
+  views := [false]
+  joins := [6]
+  under := fun
+    | 0 => [⟨2, [], false⟩]
+    | 6 => [⟨1, [], false⟩, ⟨0, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨0, [(0, 0, 0), (2, 1, 0)], false⟩]
+    | 2 => [⟨1, [], false⟩]
+    | 3 => [⟨1, [], false⟩, ⟨0, [], false⟩]
+    | _ => []
+  base := fun
+    | 3 => some (6, ⟨[], false⟩)
+    | _ => none
+  sole := fun p => [⟨0, [], false⟩, ⟨1, [], false⟩].contains p
+  tracked := [⟨0, [], false⟩, ⟨3, [], false⟩]
+  cells := [.pair ⟨0, [], false⟩ none,
+    .pair ⟨3, [], false⟩ none,
+    .bind ⟨0, [], false⟩ ⟨3, [], false⟩ 0 none]
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+    ], .other [] [⟨1, [], []⟩]⟩,
+    ⟨[
+      ⟨[.begin 0], none, false⟩,
+      ⟨[.write 0], none, false⟩,
+    ], .other [] [⟨2, [], []⟩, ⟨4, [], []⟩]⟩,
+    ⟨[
+      ⟨[.use 1], none, false⟩,
+    ], .other [] [⟨3, [], []⟩, ⟨6, [], []⟩]⟩,
+    ⟨[
+      ⟨[.begin 1], none, false⟩,
+      ⟨[.use 0, .write 2], none, false⟩,
+    ], .other [] [⟨5, [(6, .at ⟨1, [], false⟩)], []⟩]⟩,
+    ⟨[
+    ], .other [] [⟨5, [(6, .at ⟨0, [], false⟩)], []⟩]⟩,
+    ⟨[
+      ⟨[.drop 0], none, true⟩,
+      ⟨[.use 3], none, false⟩,
+    ], .other [] [⟨1, [], []⟩]⟩,
+    ⟨[
+      ⟨[.drop 0], none, true⟩,
+    ], .other [] []⟩,
+  ]
+  owned := []
+  nulls := []
+
+/-- `solve`'s block start states. -/
+def «joined_slice_hold_in_loop_checks_only_the_active_arm».«dropped_after_join».start : Nat → Option AState := table «joined_slice_hold_in_loop_checks_only_the_active_arm».«dropped_after_join» [
+    some ⟨[3, 3, 3], [], [], [false, false], [], []⟩,
+    some ⟨[15, 15, 15], [], [], [false, false], [], []⟩,
+    some ⟨[3, 15, 15], [], [], [false, false], [], []⟩,
+    some ⟨[3, 15, 15], [], [], [false, false], [], []⟩,
+    some ⟨[3, 15, 15], [], [], [false, false], [], []⟩,
+    some ⟨[3, 3, 15], [], [], [false, false], [], []⟩,
+    some ⟨[3, 15, 15], [], [], [false, false], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «joined_slice_hold_in_loop_checks_only_the_active_arm».«dropped_after_join».refused : refuses «joined_slice_hold_in_loop_checks_only_the_active_arm».«dropped_after_join» «joined_slice_hold_in_loop_checks_only_the_active_arm».«dropped_after_join».start 5 = true := by
+  decide +kernel
+
+set_option maxRecDepth 100000 in
+theorem «joined_slice_hold_in_loop_checks_only_the_active_arm».«dropped_after_join».rejected : ¬ Accepted «joined_slice_hold_in_loop_checks_only_the_active_arm».«dropped_after_join» :=
+  rejected_of_faults (ks := [.useAfterDrop, .danglingView]) (fuel := 40) (by decide +kernel)
+
+/-- `joined_two_slice_arms_in_loop_preserve_soundness/valid_two_slices`: accepted. -/
+def «joined_two_slice_arms_in_loop_preserve_soundness».«valid_two_slices» : Prog where
+  slots := 4
+  roots := 5
+  views := [false]
+  joins := [8]
+  under := fun
+    | 0 => [⟨4, [], false⟩]
+    | 8 => [⟨2, [], false⟩, ⟨3, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨1, [], false⟩]
+    | 2 => [⟨0, [(0, 0, 0), (2, 1, 0)], false⟩]
+    | 3 => [⟨1, [(0, 0, 0), (2, 1, 0)], false⟩]
+    | 4 => [⟨2, [], false⟩]
+    | 5 => [⟨3, [], false⟩]
+    | 6 => [⟨2, [], false⟩, ⟨3, [], false⟩]
+    | 7 => [⟨2, [(0, 0, 0), (2, 1, 0)], false⟩, ⟨3, [(0, 0, 0), (2, 1, 0)], false⟩]
+    | _ => []
+  base := fun
+    | 6 => some (8, ⟨[], false⟩)
+    | 7 => some (8, ⟨[(0, 0, 0), (2, 1, 0)], false⟩)
+    | _ => none
+  sole := fun p => [⟨0, [], false⟩, ⟨1, [], false⟩, ⟨2, [], false⟩, ⟨3, [], false⟩].contains p
+  tracked := [⟨1, [], false⟩, ⟨0, [], false⟩]
+  cells := [.pair ⟨1, [], false⟩ none,
+    .pair ⟨0, [], false⟩ none]
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+    ], .other [] [⟨1, [], []⟩]⟩,
+    ⟨[
+      ⟨[.begin 0], none, false⟩,
+      ⟨[.begin 1], none, false⟩,
+      ⟨[.write 0], none, false⟩,
+      ⟨[.write 1], none, false⟩,
+    ], .other [] [⟨2, [], []⟩, ⟨4, [], []⟩]⟩,
+    ⟨[
+      ⟨[.use 2], none, false⟩,
+    ], .other [] [⟨3, [], []⟩, ⟨7, [], []⟩]⟩,
+    ⟨[
+      ⟨[.begin 2], none, false⟩,
+      ⟨[.use 0, .write 4], none, false⟩,
+    ], .other [] [⟨6, [(8, .at ⟨2, [], false⟩)], []⟩]⟩,
+    ⟨[
+      ⟨[.use 3], none, false⟩,
+    ], .other [] [⟨5, [], []⟩, ⟨7, [], []⟩]⟩,
+    ⟨[
+      ⟨[.begin 3], none, false⟩,
+      ⟨[.use 1, .write 5], none, false⟩,
+    ], .other [] [⟨6, [(8, .at ⟨3, [], false⟩)], []⟩]⟩,
+    ⟨[
+      ⟨[.use 7], none, false⟩,
+      ⟨[.drop 1], none, true⟩,
+      ⟨[.drop 0], none, true⟩,
+    ], .other [] [⟨1, [], []⟩]⟩,
+    ⟨[
+      ⟨[.drop 1], none, true⟩,
+      ⟨[.drop 0], none, true⟩,
+    ], .other [] []⟩,
+  ]
+  owned := []
+  nulls := []
+
+/-- `solve`'s block start states. -/
+def «joined_two_slice_arms_in_loop_preserve_soundness».«valid_two_slices».start : Nat → Option AState := table «joined_two_slice_arms_in_loop_preserve_soundness».«valid_two_slices» [
+    some ⟨[3, 3], [], [], [false, false], [], []⟩,
+    some ⟨[15, 15], [], [], [false, false], [], []⟩,
+    some ⟨[3, 3], [], [], [false, false], [], []⟩,
+    some ⟨[3, 3], [], [], [false, false], [], []⟩,
+    some ⟨[3, 3], [], [], [false, false], [], []⟩,
+    some ⟨[3, 3], [], [], [false, false], [], []⟩,
+    some ⟨[3, 3], [], [], [false, false], [], []⟩,
+    some ⟨[3, 3], [], [], [false, false], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «joined_two_slice_arms_in_loop_preserve_soundness».«valid_two_slices».accepted : Accepted «joined_two_slice_arms_in_loop_preserve_soundness».«valid_two_slices» :=
+  ⟨«joined_two_slice_arms_in_loop_preserve_soundness».«valid_two_slices».start, by decide +kernel⟩
+
+/-- `view_capture_stops_at_box_holder_barrier_but_keeps_other_writes_refused/cell_in_view_closure`: accepted. -/
+def «view_capture_stops_at_box_holder_barrier_but_keeps_other_writes_refused».«cell_in_view_closure» : Prog where
+  slots := 0
+  roots := 2
+  views := [false, false]
+  joins := []
+  under := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨1, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨0, [(0, 0, 0)], false⟩]
+    | _ => []
+  base := fun
+    | 0 => some (0, ⟨[(0, 0, 0)], false⟩)
+    | _ => none
+  sole := fun _ => false
+  tracked := []
+  cells := []
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.use 0], none, false⟩,
+      ⟨[.use 2], none, false⟩,
+      ⟨[.write 4], none, false⟩,
+    ], .other [] []⟩,
+  ]
+  owned := []
+  nulls := []
+
+/-- `solve`'s block start states. -/
+def «view_capture_stops_at_box_holder_barrier_but_keeps_other_writes_refused».«cell_in_view_closure».start : Nat → Option AState := table «view_capture_stops_at_box_holder_barrier_but_keeps_other_writes_refused».«cell_in_view_closure» [
+    some ⟨[], [], [], [], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «view_capture_stops_at_box_holder_barrier_but_keeps_other_writes_refused».«cell_in_view_closure».accepted : Accepted «view_capture_stops_at_box_holder_barrier_but_keeps_other_writes_refused».«cell_in_view_closure» :=
+  ⟨«view_capture_stops_at_box_holder_barrier_but_keeps_other_writes_refused».«cell_in_view_closure».start, by decide +kernel⟩
+
 /-- `a_region_allocation_keeps_its_region_when_published/anchored`: accepted. -/
 def «a_region_allocation_keeps_its_region_when_published».«anchored» : Prog where
   slots := 1
@@ -6963,6 +7225,105 @@ set_option maxRecDepth 100000 in
 theorem «a_lend_copy_of_a_view_is_shared_until_it_is_refilled».«replaced_list».accepted : Accepted «a_lend_copy_of_a_view_is_shared_until_it_is_refilled».«replaced_list» :=
   ⟨«a_lend_copy_of_a_view_is_shared_until_it_is_refilled».«replaced_list».start, by decide +kernel⟩
 
+/-- `a_sealed_blob_data_word_cannot_recover_write_authority/frozen_read`: accepted. -/
+def «a_sealed_blob_data_word_cannot_recover_write_authority».«frozen_read» : Prog where
+  slots := 0
+  roots := 1
+  views := [false]
+  joins := []
+  under := fun
+    | 0 => [⟨0, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨0, [(0, 0, 0), (2, 0, 0)], false⟩]
+    | 1 => [⟨0, [(0, 0, 0), (2, 1, 0)], false⟩]
+    | 5 => [⟨0, [(0, 0, 0)], false⟩]
+    | _ => []
+  base := fun
+    | 0 => some (0, ⟨[(0, 0, 0), (2, 0, 0)], false⟩)
+    | 1 => some (0, ⟨[(0, 0, 0), (2, 1, 0)], false⟩)
+    | 5 => some (0, ⟨[(0, 0, 0)], false⟩)
+    | _ => none
+  sole := fun _ => false
+  tracked := []
+  cells := []
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.use 0], none, false⟩,
+      ⟨[.use 1], none, false⟩,
+    ], .other [] [⟨1, [], []⟩, ⟨2, [], []⟩]⟩,
+    ⟨[
+      ⟨[.use 2, .use 5], none, false⟩,
+    ], .other [] []⟩,
+    ⟨[
+    ], .other [] []⟩,
+  ]
+  owned := []
+  nulls := []
+
+/-- `solve`'s block start states. -/
+def «a_sealed_blob_data_word_cannot_recover_write_authority».«frozen_read».start : Nat → Option AState := table «a_sealed_blob_data_word_cannot_recover_write_authority».«frozen_read» [
+    some ⟨[], [], [], [], [], []⟩,
+    some ⟨[], [], [], [], [], []⟩,
+    some ⟨[], [], [], [], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «a_sealed_blob_data_word_cannot_recover_write_authority».«frozen_read».accepted : Accepted «a_sealed_blob_data_word_cannot_recover_write_authority».«frozen_read» :=
+  ⟨«a_sealed_blob_data_word_cannot_recover_write_authority».«frozen_read».start, by decide +kernel⟩
+
+/-- `a_sealed_blob_data_word_cannot_recover_write_authority/buffer_write`: accepted. -/
+def «a_sealed_blob_data_word_cannot_recover_write_authority».«buffer_write» : Prog where
+  slots := 0
+  roots := 1
+  views := [false]
+  joins := []
+  under := fun
+    | 0 => [⟨0, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨0, [(0, 0, 0), (2, 0, 0)], false⟩]
+    | 1 => [⟨0, [(0, 0, 0), (2, 1, 0)], false⟩]
+    | 5 => [⟨0, [(0, 0, 0)], false⟩]
+    | _ => []
+  base := fun
+    | 0 => some (0, ⟨[(0, 0, 0), (2, 0, 0)], false⟩)
+    | 1 => some (0, ⟨[(0, 0, 0), (2, 1, 0)], false⟩)
+    | 5 => some (0, ⟨[(0, 0, 0)], false⟩)
+    | _ => none
+  sole := fun _ => false
+  tracked := []
+  cells := []
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.use 0], none, false⟩,
+      ⟨[.use 1], none, false⟩,
+    ], .other [] [⟨1, [], []⟩, ⟨2, [], []⟩]⟩,
+    ⟨[
+      ⟨[.use 2, .use 5], none, false⟩,
+      ⟨[.write 2], none, false⟩,
+    ], .other [] []⟩,
+    ⟨[
+    ], .other [] []⟩,
+  ]
+  owned := []
+  nulls := []
+
+/-- `solve`'s block start states. -/
+def «a_sealed_blob_data_word_cannot_recover_write_authority».«buffer_write».start : Nat → Option AState := table «a_sealed_blob_data_word_cannot_recover_write_authority».«buffer_write» [
+    some ⟨[], [], [], [], [], []⟩,
+    some ⟨[], [], [], [], [], []⟩,
+    some ⟨[], [], [], [], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «a_sealed_blob_data_word_cannot_recover_write_authority».«buffer_write».accepted : Accepted «a_sealed_blob_data_word_cannot_recover_write_authority».«buffer_write» :=
+  ⟨«a_sealed_blob_data_word_cannot_recover_write_authority».«buffer_write».start, by decide +kernel⟩
+
 /-- `ownership_refuses_to_drop_a_copy_of_a_view_payload/view_payload_copy`: refused at `b1`: a view-derived place's drop. -/
 def «ownership_refuses_to_drop_a_copy_of_a_view_payload».«view_payload_copy» : Prog where
   slots := 2
@@ -7613,6 +7974,12 @@ theorem «a_drop_through_a_join_reads_what_the_join_is_bound_to».«rewritten».
 * `a_view_carrier_dies_with_its_block/write_closed_buffer`: refused by a check the model does not have: b1: a1: writes through a word that may hold a stale borrow
 * `a_freed_block_does_not_leave_in_a_view/freed_out`: refused by a check the model does not have: b1: leaves a view of a block given up in a place the caller keeps
 * `a_region_block_dies_with_its_region/closed_region`: refused by a check the model does not have: b1: a1: reads a word that may hold a stale borrow
+* `joined_slice_hold_in_loop_checks_only_the_active_arm/dropped_before_join`: refused by a check the model does not have: b5: a3: reads a word that may hold a stale borrow
+* `joined_two_slice_arms_in_loop_preserve_soundness/stale_first_slice`: refused by a check the model does not have: b6: a7: reads a word that may hold a stale borrow
+* `joined_pointer_armed_after_join_still_detects_stale_borrow/armed_after_join`: refused by a check the model does not have: b4: a5: reads a word that may hold a stale borrow
+* `view_capture_stops_at_box_holder_barrier_but_keeps_other_writes_refused/write_cell_header`: refused by a check the model does not have: b0: a1: writes through shared storage
+* `view_capture_stops_at_box_holder_barrier_but_keeps_other_writes_refused/spill_view_capture`: refused before the analysis has tables: v2: a mutable argument through a read-only capture
+* `view_capture_stops_at_box_holder_barrier_but_keeps_other_writes_refused/write_seq_element`: refused by a check the model does not have: b1: a3: writes through shared storage
 * `a_region_allocation_keeps_its_region_when_published/wrong_region`: refused by a check the model does not have: b1: leaves a region hold in a caller's place without its region anchor
 * `a_region_allocation_keeps_its_region_when_published/wrong_region_2`: refused by a check the model does not have: b1: leaves a region hold in a caller's place without its region anchor
 * `a_region_allocation_keeps_its_region_when_published/wrong_region_3`: refused by a check the model does not have: b1: leaves a region hold in a caller's place without its region anchor
@@ -7640,6 +8007,8 @@ theorem «a_drop_through_a_join_reads_what_the_join_is_bound_to».«rewritten».
 * `a_view_in_a_mut_place_is_not_written_through/mutable_place`: refused by a check the model does not have: b1: a1: writes through shared storage
 * `a_view_in_a_mut_place_is_not_written_through/mutable_place_2`: tracks no place, so the analysis checks nothing
 * `a_lend_copy_of_a_view_is_shared_until_it_is_refilled/lent_list`: refused by a check the model does not have: b1: a1: writes through shared storage
+* `a_sealed_blob_data_word_cannot_recover_write_authority/frozen_write`: refused by a check the model does not have: b1: a2: writes through shared storage
+* `a_sealed_blob_data_word_cannot_recover_write_authority/frozen_raw_write`: a2: a storage pointer is walked from its carrier
 * `mutable_call_compares_byte_windows_of_one_record/apart`: names byte windows; the model's places overlap by prefix only
 * `mutable_call_compares_byte_windows_of_one_record/shared`: refused before the analysis has tables: v2: a mut place overlaps argument 1
 * `mutable_call_compares_byte_windows_of_one_record/shared_2`: refused before the analysis has tables: v2: a mut place overlaps argument 1
@@ -7868,6 +8237,11 @@ theorem verdicts :
     Accepted «a_view_carrier_dies_with_its_block».«write_live_buffer» ∧
     Accepted «a_freed_block_does_not_leave_in_a_view».«leaked_out» ∧
     Accepted «a_region_block_dies_with_its_region».«open_region» ∧
+    Accepted «joined_slice_hold_in_loop_checks_only_the_active_arm».«valid_loop_join» ∧
+    refuses «joined_slice_hold_in_loop_checks_only_the_active_arm».«dropped_after_join» «joined_slice_hold_in_loop_checks_only_the_active_arm».«dropped_after_join».start 5 = true ∧
+    ¬ Accepted «joined_slice_hold_in_loop_checks_only_the_active_arm».«dropped_after_join» ∧
+    Accepted «joined_two_slice_arms_in_loop_preserve_soundness».«valid_two_slices» ∧
+    Accepted «view_capture_stops_at_box_holder_barrier_but_keeps_other_writes_refused».«cell_in_view_closure» ∧
     Accepted «a_region_allocation_keeps_its_region_when_published».«anchored» ∧
     Accepted «a_region_allocation_keeps_its_region_when_published».«replaced» ∧
     Accepted «a_region_allocation_keeps_its_region_when_published».«anchored_2» ∧
@@ -7896,6 +8270,8 @@ theorem verdicts :
     Accepted «forwarding_a_parameter_buffer_requires_its_region_witness».«actual_region» ∧
     Accepted «forwarding_a_parameter_buffer_requires_its_region_witness».«other_region» ∧
     Accepted «a_lend_copy_of_a_view_is_shared_until_it_is_refilled».«replaced_list» ∧
+    Accepted «a_sealed_blob_data_word_cannot_recover_write_authority».«frozen_read» ∧
+    Accepted «a_sealed_blob_data_word_cannot_recover_write_authority».«buffer_write» ∧
     refuses «ownership_refuses_to_drop_a_copy_of_a_view_payload».«view_payload_copy» «ownership_refuses_to_drop_a_copy_of_a_view_payload».«view_payload_copy».start 1 = true ∧
     refuses «ownership_refuses_to_drop_a_copy_of_a_view_payload».«view_payload_copy_2» «ownership_refuses_to_drop_a_copy_of_a_view_payload».«view_payload_copy_2».start 2 = true ∧
     refuses «ownership_refuses_to_drop_a_copy_of_a_view_payload».«view_payload_copy_3» «ownership_refuses_to_drop_a_copy_of_a_view_payload».«view_payload_copy_3».start 1 = true ∧
@@ -8060,6 +8436,11 @@ theorem verdicts :
     «a_view_carrier_dies_with_its_block».«write_live_buffer».accepted,
     «a_freed_block_does_not_leave_in_a_view».«leaked_out».accepted,
     «a_region_block_dies_with_its_region».«open_region».accepted,
+    «joined_slice_hold_in_loop_checks_only_the_active_arm».«valid_loop_join».accepted,
+    «joined_slice_hold_in_loop_checks_only_the_active_arm».«dropped_after_join».refused,
+    «joined_slice_hold_in_loop_checks_only_the_active_arm».«dropped_after_join».rejected,
+    «joined_two_slice_arms_in_loop_preserve_soundness».«valid_two_slices».accepted,
+    «view_capture_stops_at_box_holder_barrier_but_keeps_other_writes_refused».«cell_in_view_closure».accepted,
     «a_region_allocation_keeps_its_region_when_published».«anchored».accepted,
     «a_region_allocation_keeps_its_region_when_published».«replaced».accepted,
     «a_region_allocation_keeps_its_region_when_published».«anchored_2».accepted,
@@ -8088,6 +8469,8 @@ theorem verdicts :
     «forwarding_a_parameter_buffer_requires_its_region_witness».«actual_region».accepted,
     «forwarding_a_parameter_buffer_requires_its_region_witness».«other_region».accepted,
     «a_lend_copy_of_a_view_is_shared_until_it_is_refilled».«replaced_list».accepted,
+    «a_sealed_blob_data_word_cannot_recover_write_authority».«frozen_read».accepted,
+    «a_sealed_blob_data_word_cannot_recover_write_authority».«buffer_write».accepted,
     «ownership_refuses_to_drop_a_copy_of_a_view_payload».«view_payload_copy».refused,
     «ownership_refuses_to_drop_a_copy_of_a_view_payload».«view_payload_copy_2».refused,
     «ownership_refuses_to_drop_a_copy_of_a_view_payload».«view_payload_copy_3».refused,

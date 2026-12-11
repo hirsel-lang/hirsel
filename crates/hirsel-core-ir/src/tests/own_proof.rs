@@ -288,6 +288,26 @@ pub(super) const TESTS: &[(&str, &str, fn())] = &[
         own_stale::a_region_block_dies_with_its_region,
     ),
     (
+        "own_stale/joins",
+        "joined_slice_hold_in_loop_checks_only_the_active_arm",
+        own_stale::joins::joined_slice_hold_in_loop_checks_only_the_active_arm,
+    ),
+    (
+        "own_stale/joins",
+        "joined_two_slice_arms_in_loop_preserve_soundness",
+        own_stale::joins::joined_two_slice_arms_in_loop_preserve_soundness,
+    ),
+    (
+        "own_stale/joins",
+        "joined_pointer_armed_after_join_still_detects_stale_borrow",
+        own_stale::joins::joined_pointer_armed_after_join_still_detects_stale_borrow,
+    ),
+    (
+        "own_stale/joins",
+        "view_capture_stops_at_box_holder_barrier_but_keeps_other_writes_refused",
+        own_stale::joins::view_capture_stops_at_box_holder_barrier_but_keeps_other_writes_refused,
+    ),
+    (
         "own_stale/region",
         "a_region_allocation_keeps_its_region_when_published",
         own_stale::region::a_region_allocation_keeps_its_region_when_published,
@@ -368,6 +388,11 @@ pub(super) const TESTS: &[(&str, &str, fn())] = &[
         own_stale::view_storage::a_lend_copy_of_a_view_is_shared_until_it_is_refilled,
     ),
     (
+        "own_stale/view_storage",
+        "a_sealed_blob_data_word_cannot_recover_write_authority",
+        own_stale::view_storage::a_sealed_blob_data_word_cannot_recover_write_authority,
+    ),
+    (
         "own_view",
         "ownership_refuses_to_drop_a_copy_of_a_view_payload",
         own_view::ownership_refuses_to_drop_a_copy_of_a_view_payload,
@@ -426,6 +451,7 @@ const SOURCES: &[(&str, &str)] = &[
     ("own_ledger", include_str!("own_ledger.rs")),
     ("own_remade_join", include_str!("own_remade_join.rs")),
     ("own_stale", include_str!("own_stale.rs")),
+    ("own_stale/joins", include_str!("own_stale/joins.rs")),
     ("own_stale/region", include_str!("own_stale/region.rs")),
     (
         "own_stale/view_storage",

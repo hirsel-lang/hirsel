@@ -808,6 +808,6 @@ b2:
     );
 }
 
-mod joins;
+pub(super) mod joins;
 pub(super) mod region;
 pub(super) mod view_storage;
