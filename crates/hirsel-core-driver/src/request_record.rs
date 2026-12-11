@@ -691,6 +691,7 @@ impl Hit {
                         .fixes
                         .iter()
                         .map(|fix| Fix {
+                            verified: None,
                             applicability: fix.applicability,
                             signature: None,
                             edits: fix

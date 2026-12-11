@@ -3,6 +3,7 @@
 //! edit reaches a file only after its expected old text matched that file.
 use super::{Applicability, Diagnostic, Edit, Fix};
 use hirsel_envelope::Span;
+use hirsel_envelope::Verified;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
 
@@ -32,7 +33,7 @@ impl Admit {
 pub enum Reason {
     /// The run does not admit the fix's applicability.
     Applicability,
-    /// The diagnostic has several fixes; the applier never chooses between them.
+    /// The diagnostic has several fixes and no sole verified candidate.
     Candidates,
     /// An edit names a file the applier may not write.
     Unavailable,
@@ -126,62 +127,13 @@ impl Report {
     /// Decide whether a recheck introduced a diagnostic. Compare occurrences at
     /// the same source site, allowing surviving sites to move with the edits.
     pub fn regressed(&self, before: &[Diagnostic], after: &[Diagnostic]) -> bool {
-        let mut edits = BTreeMap::<&str, Vec<&Edit>>::new();
-        for applied in self
+        let edits = self
             .applied
             .iter()
             .rev()
-            .take_while(|row| row.round == self.rounds)
-        {
-            for edit in &applied.edits {
-                edits.entry(&edit.module).or_default().push(edit);
-            }
-        }
-        for edits in edits.values_mut() {
-            edits.sort_unstable_by_key(|edit| edit.span.start);
-        }
-        fn identity<'a>(
-            row: &'a Diagnostic,
-            site: Option<(&'a str, Span)>,
-        ) -> impl std::hash::Hash + Eq + 'a {
-            (
-                row.severity,
-                row.code,
-                &row.rule,
-                &row.declared,
-                &row.required,
-                &row.message,
-                site,
-            )
-        }
-        let mut prior = HashMap::<_, usize>::new();
-        for row in before {
-            let site = if let Some(site) = &row.primary {
-                let span = match edits.get(site.module.as_str()) {
-                    Some(edits) => match shifted(site.span, edits) {
-                        Some(span) => span,
-                        None => continue,
-                    },
-                    None => site.span,
-                };
-                Some((site.module.as_str(), span))
-            } else {
-                None
-            };
-            *prior.entry(identity(row, site)).or_default() += 1;
-        }
-        after.iter().any(|row| {
-            let site = row
-                .primary
-                .as_ref()
-                .map(|site| (site.module.as_str(), site.span));
-            let count = prior.entry(identity(row, site)).or_default();
-            if *count == 0 {
-                return true;
-            }
-            *count -= 1;
-            false
-        })
+            .take_while(|applied| applied.round == self.rounds)
+            .flat_map(|applied| &applied.edits);
+        introduced(before, after, edits).next().is_some()
     }
 
     /// Record the rollback of the last provisional round.
@@ -210,9 +162,8 @@ impl Report {
     }
 
     /// Apply the admitted fixes of one check's `diagnostics` and return the new
-    /// text of each file that changed. Each diagnostic offers at most its single
-    /// fix; a fix is applied whole or not at all. Once [`ROUNDS`] rounds applied
-    /// fixes, a round applies nothing and refuses what it would have applied.
+    /// text of each file that changed. Each diagnostic contributes at most one
+    /// whole fix. After [`ROUNDS`] apply rounds, refuse any remaining fixes.
     pub fn round<'t, K: Ord>(
         &mut self,
         diagnostics: &[Diagnostic],
@@ -221,21 +172,25 @@ impl Report {
     ) -> BTreeMap<K, Vec<u8>> {
         self.refused.clear();
         let mut rows = diagnostics.iter().collect::<Vec<_>>();
+        let deferred = |row: &Diagnostic| {
+            admit.maybe
+                && matches!(row.fixes.as_slice(), [fix] if fix.applicability == Applicability::Maybe
+                    && fix.verified.as_ref().is_some_and(|verdict| !verdict.clean()))
+        };
         rows.sort_by(|a, b| {
-            fn key(row: &Diagnostic) -> (&str, u32, u32, &str) {
-                let (module, start, end) = row
-                    .primary
-                    .as_ref()
-                    .map(|p| (p.module.as_str(), p.span.start, p.span.end))
-                    .unwrap_or(("", 0, 0));
-                (module, start, end, row.rule.as_deref().unwrap_or(""))
-            }
-            key(a).cmp(&key(b))
+            deferred(a)
+                .cmp(&deferred(b))
+                .then_with(|| compare_rows(a, b))
         });
         let round = self.rounds + 1;
         let mut accepted = BTreeMap::<K, (&'t [u8], Vec<&Edit>)>::new();
         let mut applied = Vec::new();
+        let mut applying_deferred = false;
         for row in rows {
+            if deferred(row) && !applied.is_empty() && !applying_deferred {
+                break;
+            }
+            applying_deferred = deferred(row);
             let primary_module = row
                 .primary
                 .as_ref()
@@ -247,10 +202,18 @@ impl Report {
                 .map(|p| p.span)
                 .unwrap_or(Span { start: 0, end: 0 });
             let rule = row.rule.clone().unwrap_or_default();
-            let refusal = match row.fixes.as_slice() {
+            let picked = match row.fixes.as_slice() {
                 [] => continue,
-                [fix] if !admit.admits(fix.applicability) => Some(Reason::Applicability),
-                [fix] => match resolve(fix, &locate) {
+                [fix] if admit.admits(fix.applicability) => Ok(fix),
+                [_] => Err(Reason::Applicability),
+                fixes => admit
+                    .maybe
+                    .then(|| sole_clean(fixes))
+                    .flatten()
+                    .ok_or(Reason::Candidates),
+            };
+            let refusal = match picked {
+                Ok(fix) => match resolve(fix, &locate) {
                     Err(reason) => Some(reason),
                     Ok(files) => {
                         let clashes = files.iter().any(|(file, edits)| {
@@ -286,7 +249,7 @@ impl Report {
                         }
                     }
                 },
-                _ => Some(Reason::Candidates),
+                Err(reason) => Some(reason),
             };
             if let Some(reason) = refusal {
                 self.refused.push(Refused {
@@ -310,6 +273,169 @@ impl Report {
                 (file, splice(text, &edits))
             })
             .collect()
+    }
+}
+
+/// A fully checked row of maybe fixes with exactly one clean candidate.
+pub fn sole_clean(fixes: &[Fix]) -> Option<&Fix> {
+    if fixes.len() < 2
+        || fixes
+            .iter()
+            .any(|fix| fix.applicability != Applicability::Maybe || fix.verified.is_none())
+    {
+        return None;
+    }
+    let mut clean = fixes
+        .iter()
+        .filter(|fix| fix.verified.as_ref().is_some_and(Verified::clean));
+    let first = clean.next()?;
+    clean.next().is_none().then_some(first)
+}
+
+fn row_key(row: &Diagnostic) -> (&str, u32, u32, &str) {
+    let (module, start, end) = row.primary.as_ref().map_or(("", 0, 0), |p| {
+        (p.module.as_str(), p.span.start, p.span.end)
+    });
+    (module, start, end, row.rule.as_deref().unwrap_or(""))
+}
+
+pub(crate) fn compare_rows(a: &Diagnostic, b: &Diagnostic) -> std::cmp::Ordering {
+    fn edits(fix: &Fix) -> impl Iterator<Item = (&str, u32, u32, &str, &str)> {
+        fix.edits.iter().map(|e| {
+            (
+                e.module.as_str(),
+                e.span.start,
+                e.span.end,
+                e.old.as_str(),
+                e.text.as_str(),
+            )
+        })
+    }
+    fn fixes(a: &Fix, b: &Fix) -> std::cmp::Ordering {
+        let applicability = |fix: &Fix| match fix.applicability {
+            Applicability::Safe => 0,
+            Applicability::Maybe => 1,
+            Applicability::Placeholder => 2,
+        };
+        applicability(a)
+            .cmp(&applicability(b))
+            .then_with(|| edits(a).cmp(edits(b)))
+    }
+    row_key(a)
+        .cmp(&row_key(b))
+        .then_with(|| {
+            (&a.message, &a.declared, &a.required).cmp(&(&b.message, &b.declared, &b.required))
+        })
+        .then_with(|| a.fixes.len().cmp(&b.fixes.len()))
+        .then_with(|| {
+            a.fixes
+                .iter()
+                .zip(&b.fixes)
+                .map(|(a, b)| fixes(a, b))
+                .find(|ordering| ordering.is_ne())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+}
+
+type Site<'a> = Option<(&'a str, Span)>;
+
+fn site(row: &Diagnostic) -> Site<'_> {
+    row.primary.as_ref().map(|p| (p.module.as_str(), p.span))
+}
+
+fn identity<'a>(row: &'a Diagnostic, site: Site<'a>) -> impl std::hash::Hash + Eq + 'a {
+    (
+        row.severity,
+        row.code,
+        &row.rule,
+        &row.declared,
+        &row.required,
+        &row.message,
+        site,
+    )
+}
+
+fn shifts<'a>(edits: impl IntoIterator<Item = &'a Edit>) -> BTreeMap<&'a str, Vec<&'a Edit>> {
+    let mut by_module = BTreeMap::<_, Vec<_>>::new();
+    for edit in edits {
+        by_module
+            .entry(edit.module.as_str())
+            .or_default()
+            .push(edit);
+    }
+    for edits in by_module.values_mut() {
+        edits.sort_unstable_by_key(|edit| (edit.span.start, edit.span.end));
+    }
+    by_module
+}
+
+fn shifted_site<'a>(row: &'a Diagnostic, edits: &BTreeMap<&str, Vec<&Edit>>) -> Option<Site<'a>> {
+    let Some((module, span)) = site(row) else {
+        return Some(None);
+    };
+    let span = match edits.get(module) {
+        Some(edits) => shifted(span, edits)?,
+        None => span,
+    };
+    Some(Some((module, span)))
+}
+
+/// Diagnostic occurrences in the recheck with no matching prior occurrence
+/// at the site carried forward through the edits.
+pub fn introduced<'a>(
+    before: &'a [Diagnostic],
+    after: &'a [Diagnostic],
+    edits: impl IntoIterator<Item = &'a Edit>,
+) -> impl Iterator<Item = &'a Diagnostic> + 'a {
+    introduced_at(before, after, &shifts(edits))
+}
+
+fn introduced_at<'a>(
+    before: &'a [Diagnostic],
+    after: &'a [Diagnostic],
+    edits: &BTreeMap<&str, Vec<&Edit>>,
+) -> impl Iterator<Item = &'a Diagnostic> + use<'a> {
+    let mut prior = HashMap::<_, usize>::new();
+    for row in before {
+        if let Some(site) = shifted_site(row, edits) {
+            *prior.entry(identity(row, site)).or_default() += 1;
+        }
+    }
+    after.iter().filter(move |row| {
+        let count = prior.entry(identity(row, site(row))).or_default();
+        if *count == 0 {
+            return true;
+        }
+        *count -= 1;
+        false
+    })
+}
+
+/// A replaced site (including a span strictly contained by an edit) has no
+/// shifted identity. Any diagnostic newly reported there is still introduced.
+pub fn verdict(
+    before: &[Diagnostic],
+    after: &[Diagnostic],
+    row: &Diagnostic,
+    fix: &Fix,
+) -> Verified {
+    let edits = shifts(&fix.edits);
+    let answered = shifted_site(row, &edits).is_none_or(|shifted| {
+        !after
+            .iter()
+            .any(|other| identity(row, shifted) == identity(other, site(other)))
+    });
+    let introduced = introduced_at(before, after, &edits)
+        .map(|row| hirsel_envelope::Introduced {
+            rule: row.rule.clone(),
+            message: row.message.clone(),
+            module: row.primary.as_ref().map(|site| site.module.clone()),
+            span: row.primary.as_ref().map(|site| site.span),
+        })
+        .collect();
+    Verified {
+        answered,
+        introduced,
     }
 }
 

@@ -69,6 +69,8 @@ impl CheckProduct {
             rechecked: vec![],
             root: ContentHash::default(),
             snapshot: ContentHash::default(),
+            check_store: None,
+            authority_report: AuthorityReport::None,
             environment: ContentHash::default(),
             foreign_inputs: BTreeMap::new(),
             foreign_headers: BTreeMap::new(),
@@ -153,6 +155,11 @@ impl CheckProduct {
 
 pub(super) enum CheckReuse<'a, 'cache> {
     Ordinary,
+    Probe {
+        store: crate::Store,
+        prepared: Option<ContentHash>,
+        parse: Option<&'a crate::parse_cache::ParseCache>,
+    },
     Publication(&'a mut crate::publication_proof::PinProofs),
     Sdk(&'a mut crate::sdk_place::Selection),
     Editor(
@@ -195,7 +202,7 @@ impl RejectedCheck {
         error: io::Error,
     ) -> io::Error {
         let product = product.into();
-        if product.accepted() {
+        if product.accepted() && product.authority_violations().is_empty() {
             error
         } else {
             io::Error::new(error.kind(), Self { product, error })
@@ -495,16 +502,16 @@ pub(super) fn finish_authority(
     }
     result.authority_cards = cards;
     if let Err(error) = reachability::authority::enforce(&result.authority, resolution_inputs) {
-        if report_authority == AuthorityReport::None {
-            return Err(RejectedCheck::with_product(result, error));
-        }
-        result.authority_refusal = Some(error.to_string());
         if let Some(violations) = error
             .get_ref()
             .and_then(|e| e.downcast_ref::<reachability::authority::AuthorityViolations>())
         {
             result.authority_violations = violations.0.clone();
         }
+        if report_authority == AuthorityReport::None {
+            return Err(RejectedCheck::with_product(result, error));
+        }
+        result.authority_refusal = Some(error.to_string());
     }
     Ok(result)
 }

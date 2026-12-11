@@ -45,6 +45,8 @@ pub fn serve<T>(run: impl FnOnce() -> T) -> T {
 
 #[path = "working_sets/link_batch.rs"]
 pub(crate) mod link_batch;
+mod probe;
+pub(crate) use probe::{probe, probing};
 
 pub(crate) use link_batch::{
     get_blob as get_link_blob, get_debug as get_link_debug, insert_blob as insert_link_blob,
@@ -277,6 +279,9 @@ pub fn serve_under(pressure: u64) {
 /// memo's lock; a look that finds the sets busy (another worker evicting)
 /// leaves them to it.
 fn relieve() {
+    if probing() {
+        return;
+    }
     static NEW: AtomicU32 = AtomicU32::new(0);
     if NEW.fetch_add(1, Ordering::Relaxed) % 64 != 0 {
         return;
@@ -599,12 +604,16 @@ impl<K: std::hash::Hash + Eq + Clone, V: Clone> Memo<K, V> {
         match entries.entry(key) {
             Entry::Occupied(mut entry) => {
                 let entry = entry.get_mut();
-                entry.value = value;
+                if !probing() {
+                    entry.value = value;
+                }
                 entry.touch(owner);
             }
             Entry::Vacant(entry) => {
                 entry.insert(Value::new(value, owner));
-                fit_cap(&mut entries, self.cap);
+                if !probing() {
+                    fit_cap(&mut entries, self.cap);
+                }
             }
         }
     }
@@ -837,6 +846,9 @@ pub(crate) fn source_hash(path: &Path, bytes: &bytes::Bytes) -> ContentHash {
         return prior.value.hash;
     }
     let hash = ContentHash::of_bytes(bytes);
+    if probing() {
+        return hash;
+    }
     entries.insert(
         path.to_owned(),
         Value::new(

@@ -104,10 +104,21 @@ impl Pending {
 }
 
 impl LocalParse {
-    pub(crate) fn attach(&mut self, symbols: &mut Symbols) -> Bound {
-        // File-local spellings are distinct and do not include the fixed
-        // symbols, so a moved binding can be applied once by its old ID.
-        // Keep no per-token relocation table between requests.
+    fn attach(&self, symbols: &mut Symbols) -> Bound {
+        let mut moved = rustc_hash::FxHashMap::default();
+        for (name, &prior) in self.names.iter().zip(&self.bindings) {
+            let id = symbols.intern(name);
+            if prior != id {
+                moved.insert(prior, id);
+            }
+        }
+        let mut syntax = Arc::clone(&self.syntax);
+        Self::move_tokens(&mut syntax, &moved);
+        Self::bound(syntax)
+    }
+
+    fn attach_cached(&mut self, symbols: &mut Symbols) -> Bound {
+        // File-local spellings are distinct and exclude fixed symbols.
         let mut moved = rustc_hash::FxHashMap::default();
         for (name, prior) in self.names.iter().zip(&mut self.bindings) {
             let id = symbols.intern(name);
@@ -116,15 +127,23 @@ impl LocalParse {
                 *prior = id;
             }
         }
+        Self::move_tokens(&mut self.syntax, &moved);
+        Self::bound(Arc::clone(&self.syntax))
+    }
+
+    fn move_tokens(syntax: &mut Arc<SyntaxFile>, moved: &rustc_hash::FxHashMap<Symbol, Symbol>) {
         if !moved.is_empty() {
-            for token in &mut Arc::make_mut(&mut self.syntax).tree.tokens {
+            for token in &mut Arc::make_mut(syntax).tree.tokens {
                 if let Some(&id) = moved.get(&token.symbol) {
                     token.symbol = id;
                 }
             }
         }
+    }
+
+    fn bound(syntax: Arc<SyntaxFile>) -> Bound {
         Bound {
-            syntax: Arc::clone(&self.syntax),
+            syntax,
             diagnostics: vec![],
             resource_refusal: None,
         }
@@ -177,6 +196,24 @@ impl ParseCache {
     }
 
     #[cfg(test)]
+    pub(crate) fn state(&self) -> impl PartialEq + std::fmt::Debug + use<> {
+        let entries = self
+            .parsed
+            .iter()
+            .map(|(key, revision)| {
+                (
+                    *key,
+                    revision.used,
+                    revision.bytes,
+                    Arc::as_ptr(&revision.parsed.syntax),
+                    revision.parsed.bindings.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        (self.clock, self.bytes, entries)
+    }
+
+    #[cfg(test)]
     fn parse(
         &mut self,
         symbols: &mut Symbols,
@@ -199,7 +236,7 @@ impl ParseCache {
         self.clock += 1;
         if let Some(revision) = self.parsed.get_mut(&key) {
             revision.used = self.clock;
-            return (revision.parsed.attach(symbols), false);
+            return (revision.parsed.attach_cached(symbols), false);
         }
         let (bound, parsed) = pending().bind(symbols, true);
         if let Some(parsed) = parsed {
@@ -227,6 +264,7 @@ impl ParseCache {
 pub(super) enum SourcesCache<'a> {
     Uncached,
     Session(&'a mut ParseCache),
+    Peek(&'a ParseCache),
     Dev(&'a mut ParseCache),
     Resident,
 }
@@ -236,6 +274,7 @@ impl SourcesCache<'_> {
         match self {
             Self::Uncached => false,
             Self::Session(cache) | Self::Dev(cache) => cache.parsed.contains_key(key),
+            Self::Peek(cache) => cache.parsed.contains_key(key),
             Self::Resident => crate::working_sets::parsed_file(key).is_some(),
         }
     }
@@ -278,10 +317,28 @@ impl Source<'_> {
                     pending.unwrap_or_else(|| self.parse())
                 })
             }
+            SourcesCache::Peek(cache) => {
+                if let Some(hit) = cache.parsed.get(&self.key.unwrap()) {
+                    return (hit.parsed.attach(symbols), false);
+                }
+                (
+                    pending
+                        .unwrap_or_else(|| self.parse())
+                        .bind(symbols, false)
+                        .0,
+                    true,
+                )
+            }
             SourcesCache::Resident => {
                 let key = self.key.unwrap();
                 if let Some(hit) = crate::working_sets::parsed_file(&key) {
-                    return (hit.lock().unwrap().attach(symbols), false);
+                    let mut hit = hit.lock().unwrap();
+                    let bound = if crate::working_sets::probing() {
+                        hit.attach(symbols)
+                    } else {
+                        hit.attach_cached(symbols)
+                    };
+                    return (bound, false);
                 }
                 let (bound, parsed) = pending.unwrap_or_else(|| self.parse()).bind(symbols, true);
                 if let Some(parsed) = parsed {

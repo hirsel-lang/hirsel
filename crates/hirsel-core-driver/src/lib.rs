@@ -150,6 +150,8 @@ pub struct CheckProduct {
     pub rechecked: Vec<DefPath>,
     pub root: ContentHash,
     pub snapshot: ContentHash,
+    check_store: Option<Store>,
+    authority_report: checked::AuthorityReport,
     pub(crate) environment: ContentHash,
     pub(crate) foreign_inputs:
         BTreeMap<PackageId, BTreeMap<Vec<String>, hirsel_core_resolve::ForeignModuleCapture>>,
@@ -199,9 +201,18 @@ impl Driver {
     ) -> io::Result<Checked> {
         use checked::CheckReuse;
         let mut pin_proof = None;
+        let mut probe = None;
         let (mut editor, mut dev, sdk) = match reuse {
             CheckReuse::Publication(output) => {
                 pin_proof = Some(output);
+                (None, None, None)
+            }
+            CheckReuse::Probe {
+                store,
+                prepared,
+                parse,
+            } => {
+                probe = Some((store, prepared, parse));
                 (None, None, None)
             }
             CheckReuse::Ordinary => (None, None, None),
@@ -212,15 +223,24 @@ impl Driver {
         let trace_work = meter.trace_build;
         request.inputs.normalise(request.manifest.as_deref());
         #[cfg(any(test, feature = "native-test-fixtures"))]
-        {
+        if probe.is_none() {
             self.layers.shape = None;
             self.layers.tables.clear();
         }
         let (sources, bytes_total) = checked::capture(&request, meter)?;
         let compiler = self.compiler.0;
         meter.finish("load/compiler identity");
-        let image = request.library.image();
-        let prepared_image = self.take_prepared_library(image.as_deref());
+        let image = request.library.image().map(|image| {
+            if probe.is_some() {
+                Arc::new(image.probe_reader())
+            } else {
+                image
+            }
+        });
+        let prepared_image = match &probe {
+            Some((_, prepared, _)) => *prepared,
+            None => self.take_prepared_library(image.as_deref()),
+        };
         let image_directory = image.as_ref().map(|i| i.directory()).transpose()?;
 
         if image_directory
@@ -260,7 +280,10 @@ impl Driver {
             return Ok(Checked::DevInputMatch(same));
         }
         let snapshot = checked::snapshot(&parts, &sources, |s| s.3)?;
-        let store = self.check_store(&request.store, produce)?;
+        let (store, peek) = match probe {
+            Some((store, _, parse)) => (store, parse),
+            None => (self.check_store(&request.store, produce)?, None),
+        };
         meter.finish("load/request identity and store");
         let record = record.map(|record| (record, record.key(snapshot)));
         if let Some((record, key)) = record {
@@ -303,7 +326,8 @@ impl Driver {
         for p in &request.inputs.packages {
             p.intern(&mut symbols);
         }
-        let resident_parse = working_sets::serving() && editor.is_none() && dev.is_none();
+        let resident_parse =
+            working_sets::serving() && editor.is_none() && dev.is_none() && peek.is_none();
         let parse = meter::trace::span("parse");
         use parse_cache::SourcesCache;
         let front_threads = if MEASURE { 1 } else { body_pool::workers() };
@@ -311,6 +335,8 @@ impl Driver {
             SourcesCache::Session(&mut cache.parse)
         } else if let Some((build, _)) = &mut dev {
             SourcesCache::Dev(&mut build.session.parse)
+        } else if let Some(cache) = peek {
+            SourcesCache::Peek(cache)
         } else if resident_parse {
             SourcesCache::Resident
         } else {
@@ -409,6 +435,8 @@ impl Driver {
         result.bytes = bytes_total;
         result.image = image.clone();
         result.prepared_image = prepared_image;
+        result.check_store = Some(store.clone());
+        result.authority_report = report_authority;
         if let Some(directory) = &image_directory {
             result
                 .diagnostics
@@ -562,7 +590,7 @@ impl Driver {
                 meter::count(meter::Count::DeclaredInstalls, 1);
             }
             #[cfg(any(test, feature = "native-test-fixtures"))]
-            {
+            if !working_sets::probing() {
                 self.layers.shape = Some(publication.shape);
                 self.layers.installed = installed.is_some();
             }
@@ -607,7 +635,7 @@ impl Driver {
             }
             result.collect_foreign_headers(&p);
             #[cfg(any(test, feature = "native-test-fixtures"))]
-            if self.layers.law {
+            if self.layers.law && !working_sets::probing() {
                 self.layers.tables = p.tables();
             }
             result.diagnostics.extend(p.refusals.iter().cloned());

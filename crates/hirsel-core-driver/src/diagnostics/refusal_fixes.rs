@@ -99,6 +99,7 @@ impl<'a> FixContext<'a> {
     pub(super) fn fix(&self, applicability: Applicability, mut edits: Vec<Edit>) -> Fix {
         edits.sort_by_key(|e| (e.span.start, e.span.end));
         Fix {
+            verified: None,
             applicability,
             edits,
             signature: None,

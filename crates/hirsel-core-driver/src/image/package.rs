@@ -34,6 +34,18 @@ pub(crate) struct Composition {
     layers: Vec<Layer>,
 }
 impl Composition {
+    pub(super) fn overlay_stores(&mut self) {
+        for layer in &mut self.layers {
+            layer.store = layer.store.overlay();
+        }
+    }
+
+    pub(super) fn probe_damaged(&self) -> bool {
+        self.layers
+            .iter()
+            .any(|layer| layer.store.overlay_damaged())
+    }
+
     /// The store and reader of the image that holds file `index`.
     pub fn file(&self, index: usize) -> Option<(&Store, &Arc<Reader>)> {
         let layer = self.layers.iter().find(|l| l.files.contains(&index))?;

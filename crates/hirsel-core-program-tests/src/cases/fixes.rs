@@ -3,8 +3,12 @@
 use crate::Checked;
 use hirsel_core_driver::diagnostics::apply::{self, Admit, Located, Reason, Report};
 use hirsel_core_driver::diagnostics::{Applicability, Diagnostic, Edit, Fix};
+
 use hirsel_core_ids::DefPath;
 use std::collections::BTreeMap;
+
+#[cfg(test)]
+mod verification;
 
 pub(super) fn matches_site(site: Option<&hirsel_core_driver::SourceSite>, at: &str) -> bool {
     let Some(s) = site else { return false };
@@ -399,81 +403,6 @@ pub(super) fn closure(
         }
     }
     stats
-}
-
-#[test]
-fn corpus_fix_closure() {
-    let cases = super::root().join("cases");
-    let paths = super::case_source::files(&cases).expect("cases dir");
-    let shared_store = tempfile::tempdir().unwrap();
-    let mut checked_cases = 0usize;
-    let mut refuse_directives = 0usize;
-    let mut total = ClosureStats::default();
-    let mut report = Vec::new();
-    for path in paths
-        .iter()
-        .filter(|path| !path.starts_with(cases.join("ffi")))
-    {
-        let source = std::fs::read_to_string(path).expect("case reads");
-        let directives = super::case_source::expectations(&source)
-            .filter(|e| e.starts_with("refuse "))
-            .count();
-        if directives == 0 {
-            continue;
-        }
-        checked_cases += 1;
-        refuse_directives += directives;
-        let checked = Checked::source_in_store(&source, None, shared_store.path());
-        let main = checked
-            .product
-            .index
-            .module(&hirsel_core_resolve::ModulePath {
-                package: crate::package("app"),
-                modules: vec!["main".into()],
-            });
-        let entry = main.and_then(|main| {
-            checked
-                .product
-                .index
-                .symbols
-                .find("main")
-                .and_then(|s| checked.product.index.definition(main, s))
-                .map(|d| checked.product.index.definition_path(d))
-        });
-        let checked = if entry.is_some() {
-            Checked::source_in_store(&source, entry.clone(), shared_store.path())
-        } else {
-            checked
-        };
-        let mut failures = Vec::new();
-        let stats = closure(&checked, &source, &entry, &mut failures);
-        total.safe += stats.safe;
-        total.maybe += stats.maybe;
-        total.placeholder += stats.placeholder;
-        for f in failures {
-            report.push(format!(
-                "{}: {f}",
-                path.strip_prefix(super::root()).unwrap_or(path).display()
-            ));
-        }
-    }
-    eprintln!(
-        "corpus_fix_closure: {checked_cases} files, {refuse_directives} refuse directives, {total:?}"
-    );
-    assert!(
-        checked_cases >= 400 && refuse_directives >= 950,
-        "expected >= 400 refuse corpus files and >= 950 directives, saw {checked_cases} files / {refuse_directives} directives"
-    );
-    assert!(
-        total.safe > 0 && total.maybe > 0 && total.placeholder > 0,
-        "expected safe, maybe, and placeholder fixes to be exercised, saw {total:?}"
-    );
-    assert!(
-        report.is_empty(),
-        "corpus fix-closure failures ({}):\n{}",
-        report.len(),
-        report.join("\n")
-    );
 }
 
 #[test]

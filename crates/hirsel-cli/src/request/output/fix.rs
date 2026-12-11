@@ -1,9 +1,10 @@
 //! `hirsel fix`: one run of the applier over a package's files
 //! (docs/spec/diagnostics.md, "Applying fixes"). Each round is a whole check
 //! request, so the recheck reads the files the round wrote.
-use hirsel_core_driver::checked::{Checked, RejectedCheck};
+use hirsel_core_driver::checked::Checked;
 use hirsel_core_driver::diagnostics::apply::{Admit, Reason, Report};
-use hirsel_core_driver::{Diagnostic, SourceFiles};
+use hirsel_core_driver::diagnostics::verify::{self, Budget, Pass};
+use hirsel_core_driver::{CheckRequest, Diagnostic, Driver, Meter, SourceFiles, working_sets};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::io;
@@ -12,6 +13,16 @@ use std::path::{Path, PathBuf};
 #[cfg(test)]
 mod tests;
 
+/// Keep the base check's content-keyed parses and resolutions available to
+/// the probes and subsequent rounds, even when the fix command runs locally.
+pub(in crate::request) fn warm_check(
+    driver: &mut Driver,
+    request: CheckRequest,
+    meter: &mut Meter,
+) -> io::Result<Checked> {
+    working_sets::serve(|| driver.check_recorded(request, meter, None))
+}
+
 pub(in crate::request) struct Run {
     pub(in crate::request) admit: Admit,
     pub(in crate::request) report: Report,
@@ -19,6 +30,7 @@ pub(in crate::request) struct Run {
     pub(in crate::request) again: bool,
     pending: Option<Pending>,
     reverted: bool,
+    terminal: Vec<Diagnostic>,
 }
 
 struct Pending {
@@ -64,6 +76,7 @@ impl Run {
             again: false,
             pending: None,
             reverted: false,
+            terminal: Vec::new(),
         }
     }
 
@@ -81,6 +94,7 @@ impl Run {
     ) -> io::Result<()> {
         self.again = false;
         if self.reverted {
+            self.terminal = rows;
             return Ok(());
         }
         if let Some(pending) = self.pending.take()
@@ -104,6 +118,7 @@ impl Run {
             before.map(|text| (path, text))
         });
         if changed.is_empty() {
+            self.terminal = rows;
             return Ok(());
         }
         let current = current.into_inner();
@@ -138,42 +153,72 @@ impl Run {
         Ok(())
     }
 
+    pub(in crate::request) fn capture(
+        &self,
+        request: &io::Result<CheckRequest>,
+    ) -> Option<CheckRequest> {
+        request.as_ref().ok().filter(|_| self.admit.maybe).cloned()
+    }
+
     /// Apply one round of `run`, when the request is a fix, to the files
     /// `checked` read and say whether it wrote any, in which case the request
     /// ends and the caller checks them again. The round that writes nothing
     /// prints the run's summary.
     pub(in crate::request) fn after(
-        run: Option<&mut Self>,
+        &mut self,
         checked: &std::io::Result<Checked>,
         sources: &SourceFiles,
         json: bool,
+        (driver, verification): (&mut Driver, Option<CheckRequest>),
     ) -> std::io::Result<bool> {
-        let Some(run) = run else {
+        let Some(product) = verify::product(checked) else {
             return Ok(false);
         };
-        let product = match checked {
-            Ok(Checked::Product(product, _)) => product,
-            Err(error) => match error
-                .get_ref()
-                .and_then(|cause| cause.downcast_ref::<RejectedCheck>())
-            {
-                Some(refusal) => &refusal.product,
-                None => return Ok(false),
-            },
-            _ => return Ok(false),
-        };
-        let mut rows = product.all_machine_diagnostics()?;
-        rows.extend(
-            product
-                .authority_violations()
-                .iter()
-                .map(|violation| violation.to_diagnostic()),
-        );
-        run.round(rows, |module| sources.disk_file(module))?;
-        if !run.again && !json {
-            run.print();
+        let mut rows = verify::rows(product)?;
+        if let Some(request) = verification {
+            driver.verify(
+                &request,
+                product,
+                &mut rows,
+                None,
+                &mut Budget {
+                    probes: 64,
+                    obsolete: &|| false,
+                    pass: Pass::All,
+                },
+            )?;
         }
-        Ok(run.again)
+        self.round(rows, |module| sources.disk_file(module))?;
+        if !self.again && !json {
+            self.print();
+        }
+        Ok(self.again)
+    }
+
+    pub(in crate::request) fn decorate(&self, diagnostics: &mut [Diagnostic]) {
+        for row in diagnostics {
+            if row.fixes.is_empty() {
+                continue;
+            }
+            if let Some(verified) = self.terminal.iter().find(|candidate| {
+                candidate.rule == row.rule
+                    && candidate.code == row.code
+                    && candidate.primary == row.primary
+                    && candidate.message == row.message
+                    && candidate.declared == row.declared
+                    && candidate.required == row.required
+                    && candidate.fixes.len() == row.fixes.len()
+                    && candidate
+                        .fixes
+                        .iter()
+                        .zip(&row.fixes)
+                        .all(|(a, b)| a.applicability == b.applicability && a.edits == b.edits)
+            }) {
+                for (fix, verified) in row.fixes.iter_mut().zip(&verified.fixes) {
+                    fix.verified = verified.verified.clone();
+                }
+            }
+        }
     }
 
     /// The terminal summary of the run.

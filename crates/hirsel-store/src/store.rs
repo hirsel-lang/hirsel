@@ -45,6 +45,8 @@ mod keyed;
 mod layer;
 pub use layer::LIBRARY_OBJECTS;
 pub mod packs;
+#[path = "store/read.rs"]
+mod read;
 #[path = "store/store_head.rs"]
 mod store_head;
 #[path = "store/store_io.rs"]
@@ -261,10 +263,11 @@ impl ArchiveWriter {
 #[derive(Clone)]
 pub struct Store {
     root: PathBuf,
-    /// A package check's request-local spool, which takes every entry in
-    /// place of packs.
+    /// Request-local writes for a package check or overlay.
     records: Option<Arc<check_records::Records>>,
-    /// The store's own packs (`Shared`); `None` with a spool.
+    /// Whether a spool miss reads through to the packs.
+    overlay: bool,
+    /// The store's own packs (`Shared`).
     own: Option<Arc<Shared>>,
     image: bool,
     /// The read-only layer reads try first (`layer`): the packs of an
@@ -463,6 +466,7 @@ impl Store {
                 .is_none()
                 .then(|| Shared::of(root.join(PACKS), trust)),
             records,
+            overlay: false,
             image: false,
             shipped: None,
             origin: hpack::LOCAL,
@@ -600,14 +604,17 @@ impl Store {
     /// record lock or handing the store to another process.
     pub fn commit(&self) -> io::Result<()> {
         match &self.own {
-            Some(own) => own.with(packs::Packs::commit),
-            None => Ok(()),
+            Some(own) if !self.overlay => own.with(packs::Packs::commit),
+            _ => Ok(()),
         }
     }
     /// Publish an image atomically, packing its index records and body heads
     /// apart from source text and IR. A cold interface or authority walk can
     /// then read ahead without pulling in the bodies those records describe.
     pub fn commit_image(&self, index: impl IntoIterator<Item = ContentHash>) -> io::Result<()> {
+        if self.overlay {
+            return Ok(());
+        }
         let own = self
             .own
             .as_ref()
@@ -620,41 +627,6 @@ impl Store {
                     || (kind == kind::RECORD && index.contains(&key))
             })
         })
-    }
-    /// The `kind` entry under `key` of this store's origin: the shipped
-    /// layer's, else its own.
-    pub fn entry(&self, kind: u8, key: ContentHash) -> io::Result<Option<Entry>> {
-        if let Some(records) = &self.records {
-            return Ok(records.read((kind, key.0))?.map(Entry::Pending));
-        }
-        // A shipped image writes its entries at the product's local origin.
-        // Only the user's side is namespaced by the image identity.
-        let mut entry = self.shipped_entry(kind, key)?;
-        if entry.is_none()
-            && let Some(own) = &self.own
-        {
-            entry = own.with(|packs| packs.get((kind, key.0), self.origin))?;
-        }
-        if entry.is_some() {
-            crate::meter::count(crate::meter::Count::FilesOpened, 1);
-        }
-        Ok(entry)
-    }
-    /// Whether the `kind` entry under `key` is present in memory or in any pack
-    /// index (without reading or checksumming its payload bytes).
-    pub fn has_entry(&self, kind: u8, key: ContentHash) -> io::Result<bool> {
-        if let Some(records) = &self.records {
-            return Ok(records.read((kind, key.0))?.is_some());
-        }
-        if let Some(shipped) = &self.shipped
-            && shipped.contains(kind, key)?
-        {
-            return Ok(true);
-        }
-        if let Some(own) = &self.own {
-            return own.with(|packs| packs.has_entry((kind, key.0), self.origin));
-        }
-        Ok(false)
     }
     /// Put `bytes` as the `of` entry under `key`, replacing any.
     pub fn put_entry(&self, of: u8, key: ContentHash, bytes: Arc<[u8]>) -> io::Result<()> {
@@ -861,6 +833,9 @@ impl Store {
     /// crash cannot leave the damaged body alive.
     pub fn remove_damaged(&self, key: ContentHash) -> io::Result<()> {
         if let Some(records) = &self.records {
+            if self.overlay {
+                return records.retire_head((kind::HEAD, key.0));
+            }
             records.remove((kind::HEAD, key.0));
         } else {
             self.put_entry_mutable(kind::HEAD, key, Arc::from(&[][..]))?;
@@ -916,21 +891,6 @@ impl Store {
     pub fn get_bounded(&self, key: ContentHash, payload_limit: u64) -> io::Result<Option<Vec<u8>>> {
         Ok(self
             .get_shared(key)?
-            .filter(|bytes| bytes.as_ref().len() as u64 <= payload_limit)
-            .map(|bytes| bytes.as_ref().to_vec()))
-    }
-    /// Read a mutable record under the current pack inventory. A pack that
-    /// this process still maps after another writer retired it cannot answer.
-    pub fn get_current_bounded(
-        &self,
-        key: ContentHash,
-        payload_limit: u64,
-    ) -> io::Result<Option<Vec<u8>>> {
-        let Some(own) = &self.own else {
-            return self.get_bounded(key, payload_limit);
-        };
-        Ok(own
-            .with(|packs| packs.get_current((kind::RECORD, key.0), self.origin))?
             .filter(|bytes| bytes.as_ref().len() as u64 <= payload_limit)
             .map(|bytes| bytes.as_ref().to_vec()))
     }

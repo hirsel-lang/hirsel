@@ -645,6 +645,25 @@ impl CoreImage {
             composition: self.composition.clone(),
         }
     }
+    /// Keep image body demands private as well. A damaged installed body
+    /// retires its head through the image store, including for a composed layer.
+    pub(crate) fn probe_reader(&self) -> Self {
+        let mut image = self.prebuild_reader();
+        image.store = self.store.overlay();
+        if let Some(composition) = &mut image.composition {
+            composition.overlay_stores();
+        }
+        image
+    }
+
+    pub(crate) fn probe_damaged(&self) -> bool {
+        self.store.overlay_damaged()
+            || self
+                .composition
+                .as_ref()
+                .is_some_and(Composition::probe_damaged)
+    }
+
     pub(crate) fn declarations(&self) -> io::Result<Arc<Library>> {
         let _image = crate::meter::ImageIndex::start(crate::meter::ImageIndexKind::Access);
         if let Some(rows) = self.declarations.get() {

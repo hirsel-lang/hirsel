@@ -158,6 +158,7 @@ impl CheckProduct {
             .take(MAX_FIXES)
             .map(|candidate| {
                 Ok(Fix {
+                    verified: None,
                     applicability: Applicability::Maybe,
                     signature: Some(self.candidate_signature(candidate.signature)?),
                     edits: vec![Edit {

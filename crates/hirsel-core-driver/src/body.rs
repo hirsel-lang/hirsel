@@ -607,22 +607,24 @@ fn body_record(
     let Some(head) = store.get_body_head(record)? else {
         return Ok(None);
     };
-    // An orphaned head whose IR entry is absent from every pack index can
-    // never load its IR: retire it now so check re-derives the body inline.
-    if !store.has_entry(crate::store::kind::IR, record)? {
+    // A real check repairs an orphaned head inline. A probe cannot supply
+    // a verdict from a damaged cache and leaves repair to the real check.
+    let present = store.has_entry(crate::store::kind::IR, record)?;
+    let valid = present
+        && (!verify_ir
+            || store
+                .get_body(record)?
+                .filter(|body| body.ir_hash == head.ir_hash)
+                .and_then(|body| decode_ir(body.ir()))
+                .is_some());
+    if !valid {
         store.remove_damaged(record)?;
-        return Ok(None);
-    }
-    if verify_ir {
-        let valid = store
-            .get_body(record)?
-            .filter(|body| body.ir_hash == head.ir_hash)
-            .and_then(|body| decode_ir(body.ir()))
-            .is_some();
-        if !valid {
-            store.remove_damaged(record)?;
-            return Ok(None);
+        if store.overlay_damaged() {
+            return Err(io::Error::other(DamagedBody::recoverable(format!(
+                "damaged body record {record} for {path}"
+            ))));
         }
+        return Ok(None);
     }
     let source = IrSource {
         store: store.clone(),

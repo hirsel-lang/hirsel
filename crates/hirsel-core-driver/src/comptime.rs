@@ -131,9 +131,18 @@ impl CheckProduct {
                 target_independent: false,
             };
         }
-        ACTIVE.with_borrow_mut(|active| active.push(key.clone()));
-        let done = self.evaluate(path, target);
-        ACTIVE.with_borrow_mut(|active| active.pop());
+        let done = {
+            struct Evaluating;
+            impl Drop for Evaluating {
+                fn drop(&mut self) {
+                    ACTIVE.with_borrow_mut(|active| active.pop());
+                }
+            }
+
+            ACTIVE.with_borrow_mut(|active| active.push(key.clone()));
+            let _evaluating = Evaluating;
+            self.evaluate(path, target)
+        };
         if matches!(&done.value, Err(Failure::Implementation(_)))
             || (done.address.is_none() && done.value.is_err())
         {

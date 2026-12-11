@@ -70,6 +70,18 @@ pub fn active() -> bool {
     ACTIVE.load(Ordering::Acquire)
 }
 
+/// Run a speculative check without observing its edited inputs.
+pub fn without<T>(run: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ACTIVE.store(self.0, Ordering::Release);
+        }
+    }
+    let _restore = Restore(ACTIVE.swap(false, Ordering::AcqRel));
+    run()
+}
+
 pub fn record(path: &Path, kind: Kind, stamp: impl FnOnce() -> Stamp) {
     send(path, kind, stamp, false);
 }

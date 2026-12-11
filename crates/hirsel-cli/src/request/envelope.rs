@@ -158,6 +158,7 @@ pub(super) fn emit_data_check(checked: &crate::data_check::Checked) -> i32 {
                         let site = make_site(fix.span);
                         let old = &checked.text[fix.span.start as usize..fix.span.end as usize];
                         d.fixes.push(Fix {
+                            verified: None,
                             applicability: Applicability::Maybe,
                             edits: vec![Edit {
                                 module: site.module,

@@ -10,6 +10,7 @@ pub use hirsel_envelope::{
 pub mod apply;
 mod call_fixes;
 mod name_candidates;
+pub mod verify;
 pub use name_candidates::spelling_distance;
 mod ownership_fixes;
 mod refusal_fixes;
@@ -216,7 +217,10 @@ impl CheckProduct {
         self.diagnostics_for(self.diagnostics.iter())
     }
     pub fn all_machine_diagnostics(&self) -> io::Result<Vec<Diagnostic>> {
-        let mut out = self.machine_diagnostics()?;
+        self.all_machine_diagnostics_with_fixes(true)
+    }
+    fn all_machine_diagnostics_with_fixes(&self, fixes: bool) -> io::Result<Vec<Diagnostic>> {
+        let mut out = self.diagnostic_rows(self.diagnostics.iter(), fixes)?;
         out.extend(self.machine_incomplete()?);
         out.extend(self.machine_resources()?);
         Ok(out)
@@ -296,9 +300,21 @@ impl CheckProduct {
         &self,
         rows: impl IntoIterator<Item = &'a Refusal>,
     ) -> io::Result<Vec<Diagnostic>> {
+        self.diagnostic_rows(rows, true)
+    }
+
+    fn diagnostic_rows<'a>(
+        &self,
+        rows: impl IntoIterator<Item = &'a Refusal>,
+        suggest: bool,
+    ) -> io::Result<Vec<Diagnostic>> {
         rows.into_iter()
             .map(|r| {
-                let (fixes, available_members) = self.suggestions(r)?;
+                let (fixes, available_members) = if suggest {
+                    self.suggestions(r)?
+                } else {
+                    (Vec::new(), Vec::new())
+                };
                 let mut diag = Diagnostic::error(
                     DiagnosticKind::Refusal,
                     RefusalCode::CheckRefused,
@@ -344,7 +360,9 @@ impl CheckProduct {
                     Some(RefusalDetail::MissingPattern { pattern, .. }) => vec![pattern.clone()],
                     _ => Vec::new(),
                 };
-                diag.rendered = Some(self.render_refusal(r)?);
+                if suggest {
+                    diag.rendered = Some(self.render_refusal(r)?);
+                }
                 Ok(diag)
             })
             .collect()
@@ -551,6 +569,7 @@ impl CheckProduct {
                 text: text.to_owned(),
             };
             return Ok(vec![Fix {
+                verified: None,
                 applicability: Applicability::Safe,
                 signature: None,
                 edits: vec![at(r.primary.span.start, "("), at(r.primary.span.end, ")")],
@@ -582,6 +601,7 @@ impl CheckProduct {
             return Ok(names
                 .iter()
                 .map(|name| Fix {
+                    verified: None,
                     applicability: Applicability::Maybe,
                     signature: None,
                     edits: vec![Edit {
@@ -641,6 +661,7 @@ impl CheckProduct {
         };
         let module = source_name(file.name.as_deref(), &self.index.module_path(file.module));
         Ok(vec![Fix {
+            verified: None,
             applicability,
             signature: None,
             edits: vec![Edit {

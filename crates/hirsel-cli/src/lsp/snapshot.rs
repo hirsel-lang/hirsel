@@ -1,4 +1,4 @@
-use super::code_actions::{self, Offer};
+use super::code_actions::{Offer, Verdicts};
 use super::completion::TypesAt;
 use super::diagnostics::{Diagnostic, InputOrigins};
 use super::documents::{Encoding, Position, Text};
@@ -38,6 +38,7 @@ pub(super) struct EditorSnapshot {
     pub(super) references: References,
     pub(super) hints: BTreeMap<PathBuf, Vec<Hint>>,
     pub(super) fixes: BTreeMap<PathBuf, Vec<Offer>>,
+    pub(super) verdicts: Verdicts,
     /// The schema each config document was read with in this generation.
     pub(super) configs: BTreeMap<PathBuf, super::config::ConfigSchema>,
     pub(super) member_sources: BTreeMap<PathBuf, BTreeSet<PathBuf>>,
@@ -108,6 +109,7 @@ impl EditorSnapshot {
             references: References::default(),
             hints: BTreeMap::new(),
             fixes: BTreeMap::new(),
+            verdicts: Verdicts::new(),
             configs: BTreeMap::new(),
             member_sources: BTreeMap::new(),
         }
@@ -257,7 +259,6 @@ impl EditorSnapshot {
                 context.files.insert(file.file, origin.path.clone());
             }
         }
-        code_actions::collect(product, origins, wanted, &self.immutable, &mut self.fixes);
         let graph = self.graphs.len();
         self.graphs.push(Graph {
             index: Arc::clone(&product.index),

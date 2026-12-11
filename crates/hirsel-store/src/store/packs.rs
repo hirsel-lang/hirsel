@@ -334,14 +334,19 @@ impl Packs {
     /// The entry `name` of `origin`, newest first (or highest local logical
     /// write revision for mutable entries); one found only in the previous
     /// generation is copied forward at the next commit.
-    fn lookup(&mut self, name: Name, origin: [u8; 32]) -> io::Result<Option<hpack::Bytes>> {
+    fn lookup(
+        &mut self,
+        name: Name,
+        origin: [u8; 32],
+        forward: bool,
+    ) -> io::Result<Option<hpack::Bytes>> {
         if !self.listed {
             self.list()?;
         }
         let Some((revision, generation, bytes)) = find_in_packs(&self.packs, name, origin) else {
             return Ok(None);
         };
-        if self.capacity.is_some() && Some(generation) != self.active {
+        if forward && self.capacity.is_some() && Some(generation) != self.active {
             self.forward.insert(
                 (name, origin),
                 Forwarded {
@@ -401,6 +406,15 @@ impl Packs {
     /// The entry `name` of `origin`, put or committed; a miss lists the
     /// packs again to find another process's commits.
     pub fn get(&mut self, name: Name, origin: [u8; 32]) -> io::Result<Option<Entry>> {
+        self.get_forwarding(name, origin, true)
+    }
+
+    pub(crate) fn get_forwarding(
+        &mut self,
+        name: Name,
+        origin: [u8; 32],
+        forward: bool,
+    ) -> io::Result<Option<Entry>> {
         let key = (name, origin);
         if let Some(bytes) = self
             .uncached
@@ -409,11 +423,11 @@ impl Packs {
         {
             return Ok(Some(Entry::Pending(bytes.clone())));
         }
-        if let Some(bytes) = self.lookup(name, origin)? {
+        if let Some(bytes) = self.lookup(name, origin, forward)? {
             return Ok(Some(Entry::Packed(bytes)));
         }
         self.list()?;
-        Ok(self.lookup(name, origin)?.map(Entry::Packed))
+        Ok(self.lookup(name, origin, forward)?.map(Entry::Packed))
     }
 
     /// Read `primary` paired with `companion` (such as a body's `HEAD` and
@@ -472,6 +486,7 @@ impl Packs {
         &mut self,
         name: Name,
         origin: [u8; 32],
+        forward: bool,
     ) -> io::Result<Option<Entry>> {
         let key = (name, origin);
         if let Some(bytes) = self
@@ -486,7 +501,7 @@ impl Packs {
         else {
             return Ok(None);
         };
-        if self.capacity.is_some() && Some(generation) != self.active {
+        if forward && self.capacity.is_some() && Some(generation) != self.active {
             self.forward.insert(
                 key,
                 Forwarded {

@@ -24,6 +24,25 @@ pub struct Cache {
     body_bytes: usize,
 }
 
+#[cfg(test)]
+impl Cache {
+    pub(crate) fn body_state(&self) -> impl PartialEq + std::fmt::Debug + use<> {
+        (
+            self.body_bytes,
+            self.bodies
+                .iter()
+                .map(|(key, value)| (key.clone(), Arc::clone(value)))
+                .collect::<BTreeMap<_, _>>(),
+        )
+    }
+}
+
+impl Cache {
+    pub fn parse_cache(&self) -> &ParseCache {
+        &self.parse
+    }
+}
+
 impl Default for Cache {
     fn default() -> Self {
         Self {

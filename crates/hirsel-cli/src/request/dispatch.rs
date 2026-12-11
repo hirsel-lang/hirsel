@@ -854,6 +854,7 @@ pub(in crate::request) fn run_compiler(
                         })
                     {
                         let mut env = error_to_envelope(name.into(), &[], error);
+                        run.decorate(&mut env.diagnostics);
                         env.set_result(
                             serde_json::json!({"check": {"accepted": false}, "fix": run.report}),
                         );

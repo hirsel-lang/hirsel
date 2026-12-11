@@ -74,10 +74,10 @@ impl<'a> Output<'a> {
         image: Option<String>,
         native: Option<BuildProduct>,
         module_unsupported: Option<String>,
-        fix: Option<&'a hirsel_core_driver::diagnostics::apply::Report>,
+        fix: Option<&'a fix::Run>,
         stopped: Option<String>,
     ) -> std::io::Result<Self> {
-        Ok(Self {
+        let mut output = Self {
             accepted,
             root: if json {
                 product.root.to_string()
@@ -106,7 +106,7 @@ impl<'a> Output<'a> {
             image,
             native,
             module_unsupported,
-            fix,
+            fix: fix.map(|run| &run.report),
             stopped: stopped.or_else(|| {
                 reach
                     .and_then(|r| r.instances.as_ref().err())
@@ -124,7 +124,11 @@ impl<'a> Output<'a> {
                 census: r.census(),
                 first_stops: &r.first_stops,
             }),
-        })
+        };
+        if json && let Some(run) = fix {
+            run.decorate(&mut output.diagnostics);
+        }
+        Ok(output)
     }
 }
 

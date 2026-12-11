@@ -938,6 +938,7 @@ fn root_budget_edit(
     let site =
         hirsel_core_driver::new_source_site(path.display().to_string(), edit.span, Some(&bytes));
     let fix = Fix {
+        verified: None,
         applicability: Applicability::Maybe,
         signature: None,
         edits: vec![Edit {

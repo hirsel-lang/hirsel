@@ -72,10 +72,33 @@ fn stdio_semantic_tokens_use_the_latest_text_during_a_syntax_refusal() {
 
 #[test]
 fn stdio_signature_help_and_deferred_fixes_follow_the_current_document() {
+    {
+        let mut state = super::super::State::default();
+        state.inputs.generation = 1;
+        state.snapshot = Some(super::super::EditorSnapshot::open_documents(
+            state.inputs.clone(),
+        ));
+        let mut stale = super::super::code_actions::Verdicts::new();
+        stale.insert(
+            super::super::code_actions::OfferId(0, 0, 0),
+            (
+                hirsel_envelope::Verified {
+                    answered: true,
+                    introduced: vec![],
+                },
+                true,
+            ),
+        );
+        state.invalidate();
+        state.publish_verdicts(1, stale);
+        assert!(state.snapshot.unwrap().verdicts.is_empty());
+    }
     let app = format!(
         "{P1_APP}fn combine(first: u64, second: u64) -> u64 {{ first + second }}\nfn call() -> u64 {{ combine(width(4u64), 5u64) }}\nfn empty() {{}}\nfn call_empty() {{ empty() }}\n"
     );
-    let lib = format!("{LIB_GOOD}\nfn edit(mut xs: List[u64]) {{ list.clear(xs) }}\n");
+    let lib = format!(
+        "{LIB_GOOD}\nfn edit(mut xs: List[u64]) {{ list.clear(xs) }}\npub const cart: bool = true\npub const carte: u64 = 4u64\n"
+    );
     let capabilities = json!({"textDocument": {
         "codeAction": {"dataSupport": true, "resolveSupport": {"properties": ["edit"]}},
         "signatureHelp": {"signatureInformation": {"parameterInformation": {"labelOffsetSupport": true}}},
@@ -149,13 +172,75 @@ fn stdio_signature_help_and_deferred_fixes_follow_the_current_document() {
         client.change(library, 2, json!([{"text": format!("{lib}\n")}]));
         client.request(6, "codeAction/resolve", action);
         assert_eq!(client.response(6)["error"]["code"], -32801);
+        let call = "fn candidate() -> u64 { dep.carth }";
+        let candidate = format!("{source}{call}\n");
+        let row = candidate.lines().count() - 1;
+        let params = json!({
+            "textDocument": {"uri": file_uri(app)},
+            "range": {"start": {"line": row, "character": 0}, "end": {"line": row, "character": call.len()}},
+            "context": {"diagnostics": [], "only": ["quickfix"]},
+        });
+        client.change(app, 3, json!([{"text": candidate}]));
+        client.request(20, "textDocument/codeAction", params.clone());
+        let reply = client.response(20);
+        let actions = reply["result"].as_array().unwrap();
+        assert_eq!(actions.len(), 2, "{reply}");
+        assert!(
+            actions
+                .iter()
+                .all(|action| action["data"].get("verified").is_none()),
+            "{reply}"
+        );
+        let early = actions[0].clone();
+        client.request(21, "codeAction/resolve", early.clone());
+        let before = client.response(21)["result"]["edit"].clone();
+        assert!(!before.is_null());
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        let after = loop {
+            client.request(22, "textDocument/codeAction", params.clone());
+            let reply = client.response(22);
+            if reply["result"][0]["data"].get("verified").is_some() {
+                break reply;
+            }
+            assert!(std::time::Instant::now() < deadline, "no verdict: {reply}");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert_eq!(after["result"][0]["isPreferred"], true, "{after}");
+        assert_eq!(after["result"][1]["isPreferred"], false, "{after}");
+        assert_eq!(
+            after["result"][1]["data"]["fix"], early["data"]["fix"],
+            "{after}"
+        );
+        client.request(23, "codeAction/resolve", early.clone());
+        assert_eq!(client.response(23)["result"]["edit"], before);
+
+        client.change(
+            app,
+            4,
+            json!([{"text": format!("{candidate}
+")}]),
+        );
+        client.request(24, "textDocument/codeAction", params);
+        let reply = client.response(24);
+        assert!(
+            reply["result"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|action| { action["data"].get("verified").is_none() }),
+            "{reply}"
+        );
+        client.request(25, "codeAction/resolve", early);
+        assert_eq!(client.response(25)["error"]["code"], -32801);
+
         let nested = "(".repeat(hirsel_core_syntax::PARSER_NESTING_LIMIT + 1);
         client.change(
             app,
-            3,
+            5,
             json!([{"text": format!("fn nested() {{ {nested}")}]),
         );
-        let published = client.diagnostics(app, Some(3));
+        let published = client.diagnostics(app, Some(5));
         let resource = entry(&published, "compiler_resource_refused");
         assert!(
             resource["codeDescription"]["href"]

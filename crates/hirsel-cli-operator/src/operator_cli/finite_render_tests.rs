@@ -169,6 +169,7 @@ fn a_missing_grant_names_the_manifest_edit_then_the_rerun() {
     reply.rerun = Some(request.rerun());
     let action = NextAction::Edit {
         fix: hirsel_envelope::Fix {
+            verified: None,
             applicability: hirsel_envelope::Applicability::Maybe,
             edits: vec![edit],
             signature: None,

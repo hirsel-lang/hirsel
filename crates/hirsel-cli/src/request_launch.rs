@@ -931,6 +931,7 @@ mod diagnostic_next_tests {
     #[test]
     fn diagnostic_next_actions_keep_distinct_shapes_and_executable_argv() {
         let safe = [Fix {
+            verified: None,
             applicability: Applicability::Safe,
             edits: vec![],
             signature: None,

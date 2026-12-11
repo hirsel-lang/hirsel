@@ -410,6 +410,7 @@ pub(crate) fn ceiling(
         text: edit.replacement,
     };
     Some(hirsel_envelope::Fix {
+        verified: None,
         applicability: hirsel_envelope::Applicability::Maybe,
         edits: vec![hirsel_cli_output::located_edit(&bytes, edit)],
         signature: None,

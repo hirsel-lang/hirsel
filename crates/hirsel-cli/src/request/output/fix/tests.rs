@@ -21,6 +21,7 @@ fn maybe_reverts_a_regressing_round_and_preserves_earlier_writes() {
         });
         if !edits.is_empty() {
             diag.fixes.push(Fix {
+                verified: None,
                 applicability: Applicability::Maybe,
                 edits,
                 signature: None,
@@ -54,39 +55,36 @@ fn maybe_reverts_a_regressing_round_and_preserves_earlier_writes() {
         maybe: true,
         placeholder: false,
     });
-    run.round(
-        vec![
-            row("LANG-7", 0, 3, vec![edit("a.hirsel", "old", "kept")]),
-            row("LANG-11", 4, 8, vec![]),
-        ],
-        |_| Some((&a, b"old tail")),
-    )
+    let mut bad = row("LANG-11", 4, 8, vec![edit("b.hirsel", "other", "broken")]);
+    bad.fixes[0].verified = Some(hirsel_envelope::Verified {
+        answered: false,
+        introduced: vec![],
+    });
+    let mut good = row("LANG-7", 0, 3, vec![edit("a.hirsel", "old", "kept")]);
+    good.fixes[0].verified = Some(hirsel_envelope::Verified {
+        answered: true,
+        introduced: vec![],
+    });
+    run.round(vec![bad.clone(), good], |module| match module {
+        "a.hirsel" => Some((&a, b"old tail")),
+        "b.hirsel" => Some((&b, b"other")),
+        _ => None,
+    })
     .unwrap();
     assert!(run.again);
     assert_eq!(std::fs::read(&a).unwrap(), b"kept tail");
+    assert_eq!(std::fs::read(&b).unwrap(), b"other");
+    assert!(run.report.refused.is_empty());
 
-    run.round(
-        vec![
-            row("LANG-11", 5, 9, vec![]),
-            row(
-                "LANG-7",
-                0,
-                4,
-                vec![
-                    edit("a.hirsel", "kept", "bad"),
-                    edit("b.hirsel", "other", "broken"),
-                ],
-            ),
-        ],
-        |module| match module {
-            "a.hirsel" => Some((&a, b"kept tail")),
-            "b.hirsel" => Some((&b, b"other")),
-            _ => None,
-        },
-    )
+    bad.primary.as_mut().unwrap().span = Span { start: 5, end: 9 };
+    run.round(vec![bad], |module| match module {
+        "a.hirsel" => Some((&a, b"kept tail")),
+        "b.hirsel" => Some((&b, b"other")),
+        _ => None,
+    })
     .unwrap();
     assert!(run.again);
-    assert_eq!(std::fs::read(&a).unwrap(), b"bad tail");
+    assert_eq!(std::fs::read(&a).unwrap(), b"kept tail");
     assert_eq!(std::fs::read(&b).unwrap(), b"broken");
 
     run.round(
@@ -165,7 +163,7 @@ fn f(c: std.codec.Codec[String], value: String, mut out: Bytes) {
             diagnostics.iter().any(|row| row["rule"] == "OWN-7"
                 && row["declared"] == declared
                 && row["required"] == required
-                && row["fixes"] == serde_json::json!([])),
+                && row.get("fixes").is_none()),
             "{stdout}"
         );
     }

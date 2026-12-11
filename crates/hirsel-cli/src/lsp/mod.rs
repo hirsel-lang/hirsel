@@ -100,17 +100,42 @@ impl Server {
                 if trace {
                     trace_generation(generation, "discarded", None);
                 }
-            } else {
-                let stats = snapshot.stats;
-                if let Err(error) = state.publish(snapshot) {
-                    eprintln!("hirsel lsp: {error}");
-                    state.stop();
-                    return;
-                }
-                if trace {
-                    trace_generation(generation, "published", Some(stats));
-                }
+                continue;
             }
+            let stats = snapshot.stats;
+            if let Err(error) = state.publish(snapshot) {
+                eprintln!("hirsel lsp: {error}");
+                state.stop();
+                return;
+            }
+            if trace {
+                trace_generation(generation, "published", Some(stats));
+            }
+            if session.proposals.is_empty() {
+                continue;
+            }
+            let (state, _) = self
+                .ready
+                .wait_timeout_while(state, std::time::Duration::from_millis(200), |state| {
+                    !state.obsolete(generation)
+                })
+                .unwrap();
+            if state.obsolete(generation) {
+                continue;
+            }
+            drop(state);
+            let trace_probes = hirsel_meter::trace::enabled();
+            if trace_probes {
+                hirsel_meter::trace::begin();
+            }
+            let verdicts = session.verify(|| self.state.lock().unwrap().obsolete(generation));
+            if trace_probes {
+                hirsel_meter::trace::finish();
+            }
+            self.state
+                .lock()
+                .unwrap()
+                .publish_verdicts(generation, verdicts);
         }
     }
 }
@@ -796,6 +821,15 @@ impl State {
     fn clear(&mut self, path: &Path, uri: &str) -> io::Result<()> {
         self.published.remove(path);
         self.send(&publication(uri, None, Vec::new()))
+    }
+
+    fn publish_verdicts(&mut self, generation: u64, verdicts: code_actions::Verdicts) {
+        if !self.obsolete(generation)
+            && let Some(snapshot) = &mut self.snapshot
+            && snapshot.inputs.generation == generation
+        {
+            snapshot.verdicts = verdicts;
+        }
     }
 
     fn publish(&mut self, snapshot: EditorSnapshot) -> io::Result<()> {

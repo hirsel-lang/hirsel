@@ -16,6 +16,19 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
+pub(super) fn select_sdk_entry(
+    selected: Option<hirsel_core_ids::DefPath>,
+    entry: &mut Option<hirsel_core_ids::DefPath>,
+    prepared: Option<&mut Result<super::NativeOptions, Box<dyn std::error::Error>>>,
+) {
+    if selected.is_some() {
+        *entry = selected;
+        if let Some(Ok(options)) = prepared {
+            options.apply_grants(&hirsel_pkg::package_dir::Grants::clock_only());
+        }
+    }
+}
+
 pub(super) fn foreign_prefix(
     resolution: &Resolution,
     path: &hirsel_core_ids::DefPath,

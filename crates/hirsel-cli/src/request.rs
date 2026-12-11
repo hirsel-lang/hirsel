@@ -22,6 +22,7 @@ pub(crate) use dispatch::watch_resident_scratch;
 mod lean;
 mod module;
 mod output;
+use output::fix::warm_check;
 use output::{Output, ReachableOutput, output_kind};
 mod packages;
 mod publication;
@@ -739,25 +740,24 @@ fn run_compiler_request(
             );
         }
         meter.trace_build = recipe_command && hirsel_meter::trace::enabled();
+        let verification = fix.as_deref().and_then(|run| run.capture(&request));
         let checked = request.and_then(|request| {
             if sdk_describe && let Some(package) = &package_owner {
                 let (checked, entry) = driver.check_for_sdk(request, package, &mut meter)?;
-                if let Some(entry) = entry {
-                    selected_entry = Some(entry);
-                    if let Some(Ok(options)) = &mut prepared {
-                        options.apply_grants(&hirsel_pkg::package_dir::Grants::clock_only());
-                    }
-                }
+                packages::select_sdk_entry(entry, &mut selected_entry, prepared.as_mut());
                 return Ok(checked);
             }
             match dev.as_deref_mut() {
                 Some(build) => {
                     driver.check_for_dev(request, &mut meter, build, request_key.as_ref(), record)
                 }
+                None if verification.is_some() => warm_check(&mut driver, request, &mut meter),
                 None => driver.check_recorded(request, &mut meter, record),
             }
         });
-        if output::fix::Run::after(fix.as_deref_mut(), &checked, &sources, json)? {
+        if let Some(run) = &mut fix
+            && run.after(&checked, &sources, json, (&mut driver, verification))?
+        {
             return Ok(Outcome::Exit(0));
         }
         let checked = output::check_result(checked, &sources, command, json)?;
@@ -1043,7 +1043,7 @@ fn run_compiler_request(
         image.map(|image| image.identity.to_string()),
         native,
         module_unsupported,
-        fix.as_deref().map(|run| &run.report),
+        fix.as_deref(),
         stopped,
     )?;
     output.size_for_check(&product, sizing_check, &target, root_limit);

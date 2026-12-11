@@ -213,7 +213,28 @@ pub fn shared_defs() -> Value {
             "properties": {
                 "applicability": { "enum": ["safe", "maybe", "placeholder"] },
                 "edits": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/Edit" } },
-                "signature": { "type": "string" }
+                "signature": { "type": "string" },
+                "verified": { "$ref": "#/$defs/Verified" }
+            }
+        },
+        "Verified": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["answered", "introduced"],
+            "properties": {
+                "answered": { "type": "boolean" },
+                "introduced": { "type": "array", "items": { "$ref": "#/$defs/Introduced" } }
+            }
+        },
+        "Introduced": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["rule", "message", "module", "span"],
+            "properties": {
+                "rule": { "type": ["string", "null"] },
+                "message": { "type": "string" },
+                "module": { "type": ["string", "null"] },
+                "span": { "anyOf": [{ "$ref": "#/$defs/Span" }, { "type": "null" }] }
             }
         },
         "Edit": {

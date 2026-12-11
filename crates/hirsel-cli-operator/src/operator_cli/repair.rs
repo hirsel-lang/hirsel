@@ -64,6 +64,7 @@ pub(super) fn unapproved(manifest: &Path, missing: super::Unapproved) -> Failure
         let edit = hirsel_core_driver::grant_insertion(&bytes, "program.grants", &missing.entry)?;
         Some(NextAction::Edit {
             fix: hirsel_envelope::Fix {
+                verified: None,
                 applicability: hirsel_envelope::Applicability::Maybe,
                 edits: vec![hirsel_envelope::Edit {
                     module: path.clone(),

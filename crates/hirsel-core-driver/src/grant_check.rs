@@ -298,6 +298,7 @@ pub(crate) fn manifest_fixes(product: &CheckProduct, r: &Refusal) -> Vec<Fix> {
     };
     grant_insertion(bytes, manifest_key, capability)
         .map(|edit| Fix {
+            verified: None,
             applicability: Applicability::Safe,
             signature: None,
             edits: vec![Edit {

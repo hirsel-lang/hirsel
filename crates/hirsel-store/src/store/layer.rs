@@ -42,7 +42,7 @@ impl Store {
         match &self.shipped {
             None => Ok(None),
             Some(Shipped::Product(store)) => {
-                store.with(|packs| packs.get((kind, key.0), hpack::LOCAL))
+                store.with(|packs| packs.get_forwarding((kind, key.0), hpack::LOCAL, !self.overlay))
             }
             Some(Shipped::Signed(pack, scope)) => Ok(pack
                 .get(kind, &key.0, &scope.0)?
@@ -78,7 +78,13 @@ impl Store {
             (None, None) => true,
             _ => false,
         };
-        self.origin == other.origin
+        let records = match (&self.records, &other.records) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        records
+            && self.origin == other.origin
             && same(&self.own, &other.own)
             && match (&self.shipped, &other.shipped) {
                 (Some(a), Some(b)) => a.same(b),

@@ -1,3 +1,4 @@
+use super::code_actions::{self, Proposals, Verdicts};
 use super::config::{self, ConfigSchema, Schemas};
 use super::diagnostics::{self, Diagnostic, InputOrigins, Origin};
 use super::documents::{Document, SourceOverlay, Text};
@@ -206,6 +207,7 @@ fn workspace_sources(
 pub(super) struct EditorSession {
     driver: Driver,
     cache: Cache,
+    pub(super) proposals: Vec<Proposals>,
     std_image: Option<Arc<CoreImage>>,
     watches: super::watch::WatchCache,
     scratch: BTreeMap<PathBuf, tempfile::TempDir>,
@@ -229,6 +231,7 @@ impl EditorSession {
         Self {
             driver: Driver::new(compiler),
             cache: Cache::default(),
+            proposals: Vec::new(),
             std_image: None,
             watches: super::watch::WatchCache::default(),
             scratch: BTreeMap::new(),
@@ -256,6 +259,7 @@ impl EditorSession {
             bool,
         ) -> Result<Resolution, Box<dyn std::error::Error>>,
     ) -> EditorSnapshot {
+        self.proposals.clear();
         let mut snapshot = EditorSnapshot::open_documents(inputs);
         let mut discovered = snapshot.seed_workspaces(&obsolete);
         let mut active_roots = BTreeSet::new();
@@ -720,6 +724,15 @@ impl EditorSession {
         Ok(product)
     }
 
+    pub(super) fn verify(&mut self, obsolete: impl Fn() -> bool) -> Verdicts {
+        code_actions::verify(
+            std::mem::take(&mut self.proposals),
+            &mut self.driver,
+            &self.cache,
+            obsolete,
+        )
+    }
+
     fn check_request(
         &mut self,
         mut request: CheckRequest,
@@ -773,9 +786,10 @@ impl EditorSession {
                 );
             }
         }
+        request.capture_sources()?;
         let product = self
             .driver
-            .check_for_editor(request, &mut self.cache, &mut check)?;
+            .check_for_editor(request.clone(), &mut self.cache, &mut check)?;
         let stats = check.stats(&self.cache);
         snapshot.stats.parse_hits += stats.parse_hits;
         snapshot.stats.parse_misses += stats.parse_misses;
@@ -794,6 +808,21 @@ impl EditorSession {
                 .values()
                 .map(|origin| (origin.path.clone(), origin.text.clone())),
         );
+        let graph = snapshot.graphs.len();
+        if code_actions::collect(
+            &product,
+            &origins,
+            wanted,
+            &snapshot.immutable,
+            &mut snapshot.fixes,
+            graph,
+        ) {
+            self.proposals.push(Proposals {
+                graph,
+                request,
+                product: Arc::clone(&product),
+            });
+        }
         snapshot.retain(&product, &check, &origins, wanted, project, sources);
         Ok(product)
     }

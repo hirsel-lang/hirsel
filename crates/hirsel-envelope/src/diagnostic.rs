@@ -314,6 +314,28 @@ pub struct Fix {
     pub edits: Vec<Edit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified: Option<Verified>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Verified {
+    pub answered: bool,
+    pub introduced: Vec<Introduced>,
+}
+
+impl Verified {
+    pub fn clean(&self) -> bool {
+        self.answered && self.introduced.is_empty()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Introduced {
+    pub rule: Option<String>,
+    pub message: String,
+    pub module: Option<String>,
+    pub span: Option<Span>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

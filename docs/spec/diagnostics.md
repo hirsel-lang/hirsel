@@ -67,6 +67,15 @@ fix whose edit lies in a source the request did not read is not reported.
 The terminal shows each edit's starting `file:line:column` and a short preview
 of the text it inserts, replaces or deletes.
 
+Only `hirsel fix` and the language server populate a fix's optional
+`verified` field. It holds `{ answered, introduced }` after rechecking the
+fix on its own. `answered` is true when the target diagnostic is absent at
+its site after accounting for the edit. If an edit strictly contains the
+target span, the old site has no counterpart. A diagnostic reported in its
+place still counts as introduced. Each introduced diagnostic has a `rule`,
+`message`, `module` and `span`. An absent verdict means the fix was not
+checked. A clean verdict answers the diagnostic and introduces none.
+
 Applicability is `safe`, `maybe` or `placeholder`. A fix is `safe` only when
 all three of these hold:
 
@@ -130,7 +139,7 @@ nothing of it, for one of these reasons:
 | Reason | The fix is refused when |
 | --- | --- |
 | `applicability` | The run does not admit its applicability. Only `safe` is admitted without a flag. |
-| `candidates` | Its diagnostic has more than one fix. The applier never chooses. |
+| `candidates` | Its diagnostic has several fixes and the run lacks a sole clean candidate. With `--maybe`, all fixes in the row must be `maybe` and all must have verdicts for the applier to pick the only clean one. The applier never guesses. |
 | `unavailable` | An edit names a file the applier may not write, such as a dependency's source. |
 | `stale` | The text at an edit's span is not the edit's `old`, or the file on disk is no longer the file the check read. |
 | `overlap` | An edit overlaps or starts where another edit of the same fix does, or overlaps a fix already taken in this round. |
@@ -139,7 +148,11 @@ nothing of it, for one of these reasons:
 
 A run of the applier proceeds in rounds. A round checks the sources, takes the
 diagnostics in order of module, span and rule, applies every fix it does not
-refuse, and writes each changed file once. The recheck compares diagnostics
+refuse, and writes each changed file once. With `--maybe`, candidate rows
+have priority in the recheck budget. A single `maybe` fix with a rejected
+verdict waits while other fixes can apply. Once only deferred fixes can apply,
+they go into one round together. Without `--maybe`, the applier skips
+candidate verification. The recheck compares diagnostics
 at their source sites, accounting for edits that shift those sites. If the
 recheck finds a new diagnostic, the run restores every file written by that
 round, reports its fixes as `regressed`, and checks the restored sources.
@@ -163,7 +176,11 @@ describes a fix the last check left unapplied.
 
 The language server offers every fix the applier resolves against the text the
 editor shows, including `maybe` and `placeholder` fixes, because a person
-chooses each one. It marks only a `safe` fix as preferred.
+chooses each one. When the editor is idle, the server rechecks `maybe` fixes
+against the current document generation. It sorts clean offers first and
+rejected offers last, and shows the verdict on the action. It marks a `safe`
+fix or the sole clean candidate of a fully checked `maybe` row as preferred
+when every edited document is open in the editor.
 
 ### PROG-8: No global order
 
