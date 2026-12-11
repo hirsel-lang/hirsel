@@ -13,31 +13,44 @@ fn ordered_budget_transfer(mut tx: Tx, env: (Table[u32, u64], u32, u32)) -> Resu
 
 @test
 fn ordered_depth_40_transfer_fits_attempt(c: Clock) -> Result[(), Error] waits {
+    ordered_transfer_budget(c, false)
+}
+
+@test
+fn ordered_sustained_depth_40_transfers_fit_attempt(c: Clock) -> Result[(), Error] waits {
+    ordered_transfer_budget(c, true)
+}
+
+@test
+fn ordered_branch_merge_transfer_fits_attempt(c: Clock) -> Result[(), Error] waits {
     let mut db = test_db(c, 1073741824)
     let _ = law_table(mut db, "accounts", std.codec.key_u32(), std.codec.of_u64())?
     let accounts = table(mut db, "accounts", std.codec.key_u32(), std.codec.of_u64())?
-    for batch in 0u32 .. 100 {
-        let Committed(
-            _,
-        ) = run(
-            mut db,
-            None,
-            (clone(accounts), batch * 1000),
-            fn(mut tx: Tx, env: (Table[u32, u64], u32)) -> Result[(), Error] {
-                for id in env.1 .. env.1 + 1000 {
-                    put(mut tx, env.0, id, 1000u64)?
-                }
-                Ok(())
-            },
-        )? else {
-            return Error(Missing("seed ordered accounts"))
-        }
+    let Committed(
+        _,
+    ) = run(
+        mut db,
+        None,
+        clone(accounts),
+        fn(mut tx: Tx, tbl: Table[u32, u64]) -> Result[(), Error] {
+            for id in 0u32 .. 100000u32 {
+                put(mut tx, tbl, id, 1000u64)?
+            }
+            Ok(())
+        },
+    )? else {
+        return Error(Missing("seed ordered accounts"))
     }
-
     let mut owners: List[QueueOwner] = list.new()
     let birth = keyed_time(db)
-    for client in 0u64 .. 32 {
-        let name = law_stream_name(types.key_word(client), birth)
+    let client_count = 190u64
+    for client in 0u64 .. client_count {
+        let mut subject: Bytes = list.with_capacity(16)
+        list.push(mut subject, int.truncate(client + 1))
+        for j in 1u64 .. 16u64 {
+            list.push(mut subject, int.truncate((client * 37 + j * 13) % 251))
+        }
+        let name = law_stream_name(subject, birth)
         let QueueReady(
             take owner,
             None,
@@ -56,13 +69,260 @@ fn ordered_depth_40_transfer_fits_attempt(c: Clock) -> Result[(), Error] waits {
         }
         list.push(mut owners, take owner)
     }
-    let entry = b"0123456789abcdef0123456789abcdef"
+    let short_entry: Bytes = clone(b"0123456789abcdef")
+    let long_entry: Bytes = clone(
+        b"local%2Fstore_bench_keynote2@1/main/transfer(mut store@1/store/Tx,local%2Fstore_bench_keynote2@1/main/Handles,store@1/store/Caller,take local%2Fstore_bench_keynote2@1/main/Transfer)->Result[(),local%2Fstore_bench_keynote2@1/main/TransferError]0123456789ABCDEF\x01",
+    )
     let plan = Plan(n_e: ORDERED_TRANSFER_BYTES, s_e: 1u64 << 30, reply_max: 8192, trace: None)
-    for p in 0u64 .. ORDERED_TRANSFER_DEPTH + 1 {
-        for client in 0u64 .. list.len(owners) {
+    let retained = DEFAULT_STREAM_WINDOW_COUNT
+    // Step 1: Seed even clients 0..186 (short_entry) and 4 trailing clients 186..190 (64 long_entry each).
+    for client in 0u64 .. client_count {
+        if client < 186u64 && client % 2u64 == 1u64 {
+            continue
+        }
+        let owner = view owners[client]
+        let count = if client >= 186u64 {
+            retained
+        } else {
+            20u64
+        }
+        let entry = if client >= 186u64 {
+            view long_entry
+        } else {
+            view short_entry
+        }
+        for p in 0u64 .. count {
+            let digest = request_digest(entry, types.key_word(p))
+            let QueueRun(
+                take complete,
+            ) = admit_queue(mut db, owner, p, digest, entry, plan.reply_max)? else {
+                return Error(Missing("admit fill transfer"))
+            }
+            let id: u32 = int.narrow(((p * client_count + client) * 7919) % 50000)
+            let answer = result
+                .unwrap(serve(
+                mut db,
+                take complete,
+                plan,
+                (clone(accounts), id, ordered_credit_account(id, true)),
+                ordered_budget_transfer,
+            ))
+            let Committed(receipt) = take answer else {
+                return Error(Missing("commit fill transfer"))
+            }
+            if receipt.reply != b"\x00\x00\x00\x00" {
+                return Error(Missing("fill reply"))
+            }
+            let issue = queue_issue(db, owner, p)?
+            if !queue_issued(mut db, issue)? {
+                return Error(Missing("issue fill outcome"))
+            }
+        }
+    }
+    // Step 2: Interleave odd clients inside the left level-1 branch so it packs ~65-70
+    // 1-byte-separator children (near 4 KiB) right beside the trailing branch.
+    for client in 1u64 .. 160u64 {
+        if client % 2u64 == 0u64 {
+            continue
+        }
+        let owner = view owners[client]
+        for p in 0u64 .. 22u64 {
+            let digest = request_digest(short_entry, types.key_word(p))
+            let QueueRun(
+                take complete,
+            ) = admit_queue(mut db, owner, p, digest, short_entry, plan.reply_max)? else {
+                return Error(Missing("admit expand transfer"))
+            }
+            let id: u32 = int.narrow(((p * client_count + client) * 7919) % 50000)
+            let answer = result
+                .unwrap(serve(
+                mut db,
+                take complete,
+                plan,
+                (clone(accounts), id, ordered_credit_account(id, true)),
+                ordered_budget_transfer,
+            ))
+            let Committed(receipt) = take answer else {
+                return Error(Missing("commit expand transfer"))
+            }
+            if receipt.reply != b"\x00\x00\x00\x00" {
+                return Error(Missing("expand reply"))
+            }
+            let issue = queue_issue(db, owner, p)?
+            if !queue_issued(mut db, issue)? {
+                return Error(Missing("issue expand outcome"))
+            }
+        }
+    }
+    let mut before_branches = 0u64
+    let mut dense_sibling = 0u64
+    {
+        let root = pages.holder_heads(db.holders)[0].roots.streams.root
+        let img = page_layout.image_of(root)
+        if page_layout.level(img) < 2u8 {
+            return Error(Missing("expected level-2 streams tree before trim"))
+        }
+        before_branches = page_layout.count(img)
+        if before_branches < 5u64 {
+            return Error(Missing("expected at least 5 level-1 branches before trim"))
+        }
+        for s in 0u64 .. before_branches {
+            let kid = option.unwrap(page_layout.child(root, s))
+            let children = page_layout.count(page_layout.image_of(kid))
+            if children > dense_sibling {
+                dense_sibling = children
+            }
+        }
+        if dense_sibling < 60u64 {
+            return Error(Missing("expected dense >=60-child level-1 branch before trim"))
+        }
+    }
+    for back in 0u64 .. 4u64 {
+        let client = client_count - 1 - back
+        let owner = view owners[client]
+        if !queue_cursor(mut db, owner, Some(retained - 1))? {
+            return Error(Missing("advance trailing cursor"))
+        }
+        let p = retained
+        let digest = request_digest(long_entry, types.key_word(p))
+        let QueueRun(
+            take complete,
+        ) = admit_queue(mut db, owner, p, digest, long_entry, plan.reply_max)? else {
+            return Error(Missing("admit trim transfer"))
+        }
+        let id: u32 = int.narrow((client * 7919) % 50000)
+        let answer = result
+            .unwrap(serve(
+            mut db,
+            take complete,
+            plan,
+            (clone(accounts), id, ordered_credit_account(id, true)),
+            ordered_budget_transfer,
+        ))
+        match take answer {
+            Committed(receipt) if receipt.reply == b"\x00\x00\x00\x00" => {
+                let issue = queue_issue(db, owner, p)?
+                if !queue_issued(mut db, issue)? {
+                    return Error(Missing("issue trim outcome"))
+                }
+            },
+            Failed(_, OutOfBytes(room)) | NoRoom(_, Allocation(room)) => {
+                let mut detail = string.from("branch merge OutOfBytes client ")
+                string.push_u64(mut detail, client)
+                string.push(mut detail, " requested ")
+                string.push_u64(mut detail, room.requested)
+                string.push(mut detail, " available ")
+                string.push_u64(mut detail, room.available)
+                return Error(Missing(take detail))
+            },
+            _ => return Error(Missing("commit trim transfer")),
+        }
+    }
+    let after_branches = {
+        let root = pages.holder_heads(db.holders)[0].roots.streams.root
+        page_layout.count(page_layout.image_of(root))
+    }
+    if after_branches >= before_branches {
+        return Error(Missing("expected trailing trim to merge level-1 branches"))
+    }
+    Ok(())
+}
+
+fn ordered_transfer_budget(c: Clock, sustained: bool) -> Result[(), Error] waits {
+    let mut db = test_db(c, 1073741824)
+    let _ = law_table(mut db, "accounts", std.codec.key_u32(), std.codec.of_u64())?
+    let accounts = table(mut db, "accounts", std.codec.key_u32(), std.codec.of_u64())?
+    let batch_size = if sustained {
+        100000u32
+    } else {
+        1000u32
+    }
+    for batch in 0u32 .. 100000 / batch_size {
+        let Committed(
+            _,
+        ) = run(
+            mut db,
+            None,
+            (clone(accounts), batch * batch_size, batch_size),
+            fn(mut tx: Tx, env: (Table[u32, u64], u32, u32)) -> Result[(), Error] {
+                for id in env.1 .. env.1 + env.2 {
+                    put(mut tx, env.0, id, 1000u64)?
+                }
+                Ok(())
+            },
+        )? else {
+            return Error(Missing("seed ordered accounts"))
+        }
+    }
+
+    let mut owners: List[QueueOwner] = list.new()
+    let birth = keyed_time(db)
+    for client in 0u64 .. 32 {
+        let name = if sustained {
+            let mut subject: Bytes = clone(types.key_word((client * 2297) % 65521))
+            list.put_word_be(mut subject, client * 3457)
+            law_stream_name(subject, birth)
+        } else {
+            law_stream_name(types.key_word(client), birth)
+        }
+        let QueueReady(
+            take owner,
+            None,
+            None,
+        ) = resume_queue(
+            mut db,
+            name,
+            queue_binding([1u8; 16], [2u8; 16]),
+            1,
+            client + 1,
+            None,
+            None,
+            true,
+        )? else {
+            return Error(Missing("open ordered queue"))
+        }
+        list.push(mut owners, take owner)
+    }
+    let entry: Bytes = if sustained {
+        clone(
+            b"local%2Fstore_bench_keynote2@1/main/transfer(mut store@1/store/Tx,local%2Fstore_bench_keynote2@1/main/Handles,store@1/store/Caller,take local%2Fstore_bench_keynote2@1/main/Transfer)->Result[(),local%2Fstore_bench_keynote2@1/main/TransferError]0123456789ABCDEF\x01",
+        )
+    } else {
+        clone(b"0123456789abcdef0123456789abcdef")
+    }
+    let plan = Plan(n_e: ORDERED_TRANSFER_BYTES, s_e: 1u64 << 30, reply_max: 8192, trace: None)
+    let turns = if sustained {
+        192u64
+    } else {
+        ORDERED_TRANSFER_DEPTH + 1
+    }
+    let retained = DEFAULT_STREAM_WINDOW_COUNT
+    for p in 0u64 .. turns {
+        for i in 0u64 .. list.len(owners) {
+            let client = if sustained {
+                (i * 13 + p * 7) % 32
+            } else {
+                i
+            }
             let owner = view owners[client]
-            if p == ORDERED_TRANSFER_DEPTH && !queue_cursor(mut db, owner, Some(p - 1))? {
-                return Error(Missing("acknowledge issued depth-40 window"))
+            if sustained {
+                if p >= retained {
+                    let through = if (p + client) % 9 == 0 {
+                        p - 1
+                    } else {
+                        p - retained
+                    }
+                    let acknowledged = option.unwrap(map.get(db.call_streams.queues, owner.stream))
+                        .acknowledged
+                    if txn.prefix_below(acknowledged, Some(through))
+                        && !queue_cursor(mut db, owner, Some(through))? {
+                        return Error(Missing("advance ordered cursor"))
+                    }
+                }
+            } else if p == ORDERED_TRANSFER_DEPTH {
+                if !queue_cursor(mut db, owner, Some(p - 1))? {
+                    return Error(Missing("acknowledge issued depth-40 window"))
+                }
             }
             let digest = request_digest(entry, types.key_word(p))
             let QueueRun(
@@ -70,13 +330,19 @@ fn ordered_depth_40_transfer_fits_attempt(c: Clock) -> Result[(), Error] waits {
             ) = admit_queue(mut db, owner, p, digest, entry, plan.reply_max)? else {
                 return Error(Missing("admit ordered transfer"))
             }
-            let id: u32 = int.narrow(client)
+            let id: u32 = int.narrow(
+                if sustained {
+                    ((p * 32 + client) * 7919) % 50000
+                } else {
+                    client
+                },
+            )
             let answer = result
                 .unwrap(serve(
                 mut db,
                 take complete,
                 plan,
-                (clone(accounts), id, 99999u32 - id),
+                (clone(accounts), id, ordered_credit_account(id, sustained)),
                 ordered_budget_transfer,
             ))
             match take answer {
@@ -103,11 +369,37 @@ fn ordered_depth_40_transfer_fits_attempt(c: Clock) -> Result[(), Error] waits {
     }
     let snap = snapshot(db)
     let read = reader(db)?
-    for id in 0u32 .. 32 {
-        if get(read, snap, accounts, id)? != Some(959u64)
-            || get(read, snap, accounts, 99999u32 - id)? != Some(1041u64) {
+    let checked = if sustained {
+        50000u64
+    } else {
+        32u64
+    }
+    for i in 0u64 .. checked {
+        let id: u32 = int.narrow(
+            if sustained {
+                (i * 7919) % 50000
+            } else {
+                i
+            },
+        )
+        let delta = if sustained {
+            (turns * 32 + 49999 - i) / 50000
+        } else {
+            turns
+        }
+        if get(read, snap, accounts, id)? != Some(1000u64 - delta)
+            || get(read, snap, accounts, ordered_credit_account(id, sustained))?
+                != Some(1000u64 + delta) {
             return Error(Missing("ordered transfer balances"))
         }
     }
     Ok(())
+}
+
+fn ordered_credit_account(debit: u32, sustained: bool) -> u32 {
+    if sustained {
+        50000u32 + (debit * 2833) % 50000
+    } else {
+        99999u32 - debit
+    }
 }
