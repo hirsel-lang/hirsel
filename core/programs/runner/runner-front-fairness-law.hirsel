@@ -663,3 +663,366 @@ fn front_h2_head_and_idle_clocks_reclaim_and_serve(tasks: Tasks) -> Result[(), S
     let _ = task.cancel_join(take place)
     Ok(())
 }
+
+type FrontJoinNetJob: send {
+    port: Served[NetOp],
+    sends: Sender[(u64, Bytes)],
+    caps: Receiver[(u64, u64)],
+}
+
+fn front_join_law_net(take job: FrontJoinNetJob) waits {
+    let FrontJoinNetJob(port: take served, sends: take sends, caps: take caps) = take job
+    let mut port = take served
+    let mut next_id = 0u64
+    let mut pending_caps: Deque[(u64, u64)] = deque.new()
+    while let Some(take call) = provide.next(mut port) {
+        while let Ok(item) = channel.try_receive(caps) {
+            deque.push_back(mut pending_caps, item)
+        }
+        match provide.net_op(call) {
+            Connect(addr: addr, ..) => {
+                next_id += 1u64
+                let _ = provide.reply(mut port, take call, provide.net_reply(Socket(next_id, addr)))
+            },
+            Send(socket: sock, prefix: prefix, tail: tail) => {
+                let mut data: Bytes = list.with_capacity(prefix + tail)
+                if prefix > 0u64 {
+                    provide.payload(call, 1u64, mut data)
+                }
+                if tail > 0u64 {
+                    let mut rest: Bytes = list.with_capacity(tail)
+                    provide.payload(call, 2u64, mut rest)
+                    list.append(mut data, rest)
+                }
+                let mut take_n = list.len(data)
+                if let Some((target, cap)) = deque.front(pending_caps) {
+                    if target == sock {
+                        let _ = deque.pop_front(mut pending_caps)
+                        take_n = order.min(take_n, cap)
+                    }
+                }
+                let written: Bytes = clone(list.slice(data, 0u64, take_n))
+                let _ = channel.send(sends, (sock, take written))
+                let _ = provide.reply(mut port, take call, provide.net_reply(Count(take_n)))
+            },
+            Released(..) => {
+                let _ = provide.reply(mut port, take call, provide.net_reply(Done))
+            },
+            _ => {
+                let _ = provide.reply(mut port, take call, provide.net_reply(Failed(Denied)))
+            },
+        }
+    }
+}
+
+fn front_join_drain_wakes(
+    mut group: FrontGroup,
+    noted: Receiver[u64],
+    out: Sender[FrontIn],
+    until: Until,
+) -> Result[(), String] waits {
+    let Ok(_) = channel.receive_until(noted, until) else {
+        return Error("timed out waiting for shared_writable wake")
+    }
+    if !front_shared_ready(mut group, Some(channel.sender(out))) {
+        return Error("front_shared_ready failed")
+    }
+    while let Ok(_) = channel.try_receive(noted) {
+        if !front_shared_ready(mut group, Some(channel.sender(out))) {
+            return Error("front_shared_ready follow-up failed")
+        }
+    }
+    Ok(())
+}
+
+/// bug: Front writer ordering loses FIFO order across interleaved sockets, holds a lone ready
+/// frame across turns, fails to join multiple frames already queued for the same socket in
+/// the same turn, or emits Sent/Written before a joined frame's final byte is committed.
+/// oracle: (1) a lone frame leaves immediately in the same turn with 1 Send and 1 Sent;
+/// (2) interleaved same-turn frames (`A: u1`, `B: v1`, `A: u2`, `A: u3`, `B: v2`) leave in
+/// strict FIFO order and join into 1 Send on A (`u1++u2++u3`) and 1 Send on B (`v1++v2`);
+/// (3) a partial commit of `len(u1)+2` bytes emits Sent only for `u1`, and the subsequent
+/// commit finishes `u2++u3` with zero duplication or loss; (4) WriteFrame + CloseFrame joins
+/// consecutive WriteFrames in FIFO order without reordering CloseFrame ahead of them.
+@test
+fn front_flat_writer_fifo_and_same_turn_join(
+    n: Net,
+    clock: Clock,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let until = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 5000u64))
+    let (network, take port) = provide.net(bytes 65536u64)
+    let (sends_tx, sends_rx): (Sender[(u64, Bytes)], Receiver[(u64, Bytes)]) = channel.new(32u64)
+    let (caps_tx, caps_rx): (Sender[(u64, u64)], Receiver[(u64, u64)]) = channel.new(16u64)
+    let net_task = task.spawn(
+        tasks,
+        bytes 1048576u64,
+        FrontJoinNetJob(port: take port, sends: take sends_tx, caps: take caps_rx),
+        front_join_law_net,
+    )
+    let (notes, noted): (Sender[u64], Receiver[u64]) = channel.new(16u64)
+    let shared = result.unwrap(host.shared_receive(notes, 0u64))
+    let (events, _inbox): (Sender[FrontEvent], Receiver[FrontEvent]) = channel.new(16u64)
+    let mut cfg = std.http.defaults()
+    cfg.sockets_max = 4u64
+    let mut group = result
+        .unwrap(new_front_group(
+        tasks,
+        clock,
+        take cfg,
+        GroupLimits(
+            generation: 1u64,
+            frame: 4096u64,
+            reader_bytes: 4096u64,
+            writer_bytes: 4096u64,
+            scratch: 0u64,
+        ),
+        result.unwrap(std.router.published_index(list.new())),
+        None,
+        Some(take shared),
+        take events,
+    ))
+    let (out, reports): (Sender[FrontIn], Receiver[FrontIn]) = channel.new(32u64)
+    let addr = std.net.localhost(80u16)
+    let (_, take w_a) = net.split(result.unwrap(host.connect(network, addr, until)))
+    let (_, take w_b) = net.split(result.unwrap(host.connect(network, addr, until)))
+    group.last_connection = 2u64
+    group.last_session = 2u64
+    let Some(slot_a) = front_writer_add_stream(mut group, 1u64, take w_a, None, None) else {
+        return Error("failed to register stream writer A")
+    }
+    let Some(slot_b) = front_writer_add_stream(mut group, 2u64, take w_b, None, None) else {
+        return Error("failed to register stream writer B")
+    }
+    map.insert(
+        mut group.connections,
+        1u64,
+        FrontConnection(session: Some(1u64), outstanding: 0u64, writer_slot: slot_a, relay: None),
+    )
+    map.insert(
+        mut group.connections,
+        2u64,
+        FrontConnection(session: Some(2u64), outstanding: 0u64, writer_slot: slot_b, relay: None),
+    )
+    map.insert(mut group.sessions, 1u64, 1u64)
+    map.insert(mut group.sessions, 2u64, 2u64)
+    let rel = FrontRelease(auth_end: None, guarded: false, starts_frame: true)
+
+    // 1. Lone frame on idle socket A leaves immediately in the same turn (no holding).
+    let lone = b"\x82\x02A0"
+    if !front_writer_order(mut group, 1u64, WriteUnit(1u64, rel, clone(lone), 1000u64)) {
+        return Error("failed to queue lone unit")
+    }
+    if !front_writer_pump(mut group, Some(channel.sender(out))) {
+        return Error("pump failed on lone unit")
+    }
+    let Ok((s_lone, b_lone)) = channel.receive_until(sends_rx, until) else {
+        return Error("lone unit was held instead of sent immediately")
+    }
+    if s_lone != 1u64 || b_lone != lone {
+        return Error("lone unit payload or socket mismatch")
+    }
+    front_join_drain_wakes(mut group, noted, out, until)?
+    let Ok(Sent(1u64)) = channel.try_receive(reports) else {
+        return Error("lone unit did not emit Sent(1)")
+    }
+    if group.active_writers != 0u64 {
+        return Error("lone unit left writer active after completion")
+    }
+
+    // 2. Interleaved same-turn frames across sockets A and B: strict FIFO + single joined Send per socket.
+    let u1 = b"\x82\x02A1"
+    let u2 = b"\x82\x02A2"
+    let u3 = b"\x82\x02A3"
+    let v1 = b"\x82\x02B1"
+    let v2 = b"\x82\x02B2"
+    if !front_writer_order(mut group, 1u64, WriteUnit(1u64, rel, clone(u1), 1000u64))
+        || !front_writer_order(mut group, 2u64, WriteUnit(2u64, rel, clone(v1), 1000u64))
+        || !front_writer_order(mut group, 1u64, WriteUnit(1u64, rel, clone(u2), 1000u64))
+        || !front_writer_order(mut group, 1u64, WriteUnit(1u64, rel, clone(u3), 1000u64))
+        || !front_writer_order(mut group, 2u64, WriteUnit(2u64, rel, clone(v2), 1000u64)) {
+        return Error("failed to queue interleaved same-turn units")
+    }
+    if !front_writer_pump(mut group, Some(channel.sender(out))) {
+        return Error("pump failed on interleaved same-turn units")
+    }
+    let mut got_a: Bytes = list.new()
+    let mut got_b: Bytes = list.new()
+    let mut sends_a = 0u64
+    let mut sends_b = 0u64
+    for _ in 0 .. 2u64 {
+        let Ok((sock, take bytes_sent)) = channel.receive_until(sends_rx, until) else {
+            return Error("expected 2 joined transport sends (one for A, one for B)")
+        }
+        if sock == 1u64 {
+            sends_a += 1u64
+            list.append(mut got_a, bytes_sent)
+        } else if sock == 2u64 {
+            sends_b += 1u64
+            list.append(mut got_b, bytes_sent)
+        } else {
+            return Error("unexpected socket id")
+        }
+    }
+    let mut expect_a: Bytes = clone(u1)
+    list.append(mut expect_a, u2)
+    list.append(mut expect_a, u3)
+    let mut expect_b: Bytes = clone(v1)
+    list.append(mut expect_b, v2)
+    if sends_a != 1u64 || got_a != expect_a {
+        return Error("socket A did not join same-turn frames in strict FIFO order in 1 Send")
+    }
+    if sends_b != 1u64 || got_b != expect_b {
+        return Error("socket B did not join same-turn frames in strict FIFO order in 1 Send")
+    }
+    while group.blocked_writers > 0u64 {
+        front_join_drain_wakes(mut group, noted, out, until)?
+    }
+    let mut sent_a = 0u64
+    let mut sent_b = 0u64
+    while let Ok(ev) = channel.try_receive(reports) {
+        match ev {
+            Sent(1u64) => {
+                sent_a += 1u64
+            },
+            Sent(2u64) => {
+                sent_b += 1u64
+            },
+            _ => return Error("unexpected report after interleaved join"),
+        }
+    }
+    if sent_a != 3u64 || sent_b != 2u64 || group.active_writers != 0u64 {
+        return Error("missing Sent receipts or leaked active_writers after interleaved join")
+    }
+
+    // 3. Partial commit across joined frames: Sent fires ONLY for completed frames, zero duplication.
+    let _ = channel.send(caps_tx, (1u64, list.len(u1) + 2u64))
+    if !front_writer_order(mut group, 1u64, WriteUnit(1u64, rel, clone(u1), 1000u64))
+        || !front_writer_order(mut group, 1u64, WriteUnit(1u64, rel, clone(u2), 1000u64))
+        || !front_writer_order(mut group, 1u64, WriteUnit(1u64, rel, clone(u3), 1000u64)) {
+        return Error("failed to queue partial-commit units")
+    }
+    if !front_writer_pump(mut group, Some(channel.sender(out))) {
+        return Error("pump failed on partial-commit units")
+    }
+    let Ok((1u64, take part1)) = channel.receive_until(sends_rx, until) else {
+        return Error("missing first partial Send")
+    }
+    front_join_drain_wakes(mut group, noted, out, until)?
+    let mut mid_sent = 0u64
+    while let Ok(ev) = channel.try_receive(reports) {
+        match ev {
+            Sent(1u64) => {
+                mid_sent += 1u64
+            },
+            _ => return Error("unexpected report during partial commit"),
+        }
+    }
+    if mid_sent != 1u64 {
+        return Error("partial commit emitted Sent before frame completion or missed u1")
+    }
+    if !front_writer_pump(mut group, Some(channel.sender(out))) {
+        return Error("second pump failed on partial-commit suffix")
+    }
+    let Ok((1u64, take part2)) = channel.receive_until(sends_rx, until) else {
+        return Error("missing second suffix Send")
+    }
+    front_join_drain_wakes(mut group, noted, out, until)?
+    let mut end_sent = 0u64
+    while let Ok(ev) = channel.try_receive(reports) {
+        match ev {
+            Sent(1u64) => {
+                end_sent += 1u64
+            },
+            _ => return Error("unexpected report after suffix commit"),
+        }
+    }
+    let mut joined_parts: Bytes = take part1
+    list.append(mut joined_parts, part2)
+    if end_sent != 2u64 || joined_parts != expect_a || group.active_writers != 0u64 {
+        return Error("partial-commit suffix duplicated/dropped bytes or miscounted Sent")
+    }
+
+    // 4. WriteFrame same-turn join respects CloseFrame barrier in strict FIFO order.
+    let p1 = b"\x82\x02F1"
+    let p2 = b"\x82\x02F2"
+    let close = front_close_frame(1000u16)
+    if !front_writer_order(mut group, 2u64, WriteFrame(2u64, clone(p1)))
+        || !front_writer_order(mut group, 2u64, WriteFrame(2u64, clone(p2)))
+        || !front_writer_order(mut group, 2u64, CloseFrame(clone(close), false)) {
+        return Error("failed to queue WriteFrame + CloseFrame sequence")
+    }
+    if !front_writer_pump(mut group, Some(channel.sender(out))) {
+        return Error("pump failed on WriteFrame + CloseFrame")
+    }
+    let Ok((2u64, take wf_bytes)) = channel.receive_until(sends_rx, until) else {
+        return Error("missing joined WriteFrame Send")
+    }
+    let mut expect_wf: Bytes = clone(p1)
+    list.append(mut expect_wf, p2)
+    if wf_bytes != expect_wf {
+        return Error("WriteFrame same-turn join did not send p1++p2 in 1 Send")
+    }
+    front_join_drain_wakes(mut group, noted, out, until)?
+    let Ok(Written(2u64, n1)) = channel.try_receive(reports) else {
+        return Error("missing first Written(2)")
+    }
+    let Ok(Written(2u64, n2)) = channel.try_receive(reports) else {
+        return Error("missing second Written(2)")
+    }
+    if n1 != list.len(p1) || n2 != list.len(p2) {
+        return Error("Written counts out of order or mismatched")
+    }
+    if !front_writer_pump(mut group, Some(channel.sender(out))) {
+        return Error("pump failed on CloseFrame after WriteFrame")
+    }
+    let Ok((2u64, take cl_bytes)) = channel.receive_until(sends_rx, until) else {
+        return Error("CloseFrame did not follow WriteFrames")
+    }
+    if cl_bytes != close {
+        return Error("CloseFrame bytes corrupted or reordered")
+    }
+    front_join_drain_wakes(mut group, noted, out, until)?
+    let _ = stop_front_client(mut group, 1u64)
+    let _ = stop_front_client(mut group, 2u64)
+    let _ = task.cancel_join(take net_task)
+
+    // 5. End-to-end loopback TCP FramedLaw: synchronous shared_send fast path + same-turn inbox burst.
+    let mut law = framed_law(n, clock, tasks)
+    let (s1, take r1_in, _w1) = framed_law_client(mut law, n)
+    let (s2, take r2_in, _w2) = framed_law_client(mut law, n)
+    let mut r1 = take r1_in
+    let mut r2 = take r2_in
+    framed_law_send(mut law, Unit(s1, rel, clone(u1)))
+    framed_law_send(mut law, Unit(s2, rel, clone(v1)))
+    framed_law_send(mut law, Unit(s1, rel, clone(u2)))
+    framed_law_send(mut law, Unit(s1, rel, clone(u3)))
+    framed_law_send(mut law, Unit(s2, rel, clone(v2)))
+    let mut tcp_s1 = 0u64
+    let mut tcp_s2 = 0u64
+    while tcp_s1 + tcp_s2 < 5u64 {
+        match row_law_receive_until(mut law, until) {
+            Some(Sent(who)) if who == s1 => {
+                tcp_s1 += 1u64
+            },
+            Some(Sent(who)) if who == s2 => {
+                tcp_s2 += 1u64
+            },
+            _ => return Error("missing or unexpected Sent on loopback TCP burst"),
+        }
+    }
+    if tcp_s1 != 3u64 || tcp_s2 != 2u64 {
+        return Error("loopback TCP burst Sent counts diverged")
+    }
+    let mut tcp_a: Bytes = list.with_capacity(list.len(expect_a))
+    let mut tcp_b: Bytes = list.with_capacity(list.len(expect_b))
+    if !read_exact(mut r1, mut tcp_a, list.len(expect_a), until) || tcp_a != expect_a {
+        return Error("loopback TCP socket 1 frames left out of FIFO order")
+    }
+    if !read_exact(mut r2, mut tcp_b, list.len(expect_b), until) || tcp_b != expect_b {
+        return Error("loopback TCP socket 2 frames left out of FIFO order")
+    }
+    let FramedLaw(group: take tcp_group, ..) = take law
+    let _ = task.cancel_join(take tcp_group)
+    Ok(())
+}

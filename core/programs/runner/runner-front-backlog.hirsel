@@ -164,3 +164,1012 @@ fn front_drain_outbound(mut group: FrontGroup, out: Sender[FrontIn]) -> bool {
     }
     true
 }
+
+fn front_writer_alloc_node(
+    mut group: FrontGroup,
+    take order_in: ClientWriteOrder,
+    next: u64,
+) -> u64 {
+    let node = FrontWriteNode(order: take order_in, next)
+    match list.pop(mut group.write_node_free) {
+        Some(idx) => {
+            group.write_nodes[idx] = Some(take node)
+            idx
+        },
+        None => {
+            let idx = list.len(group.write_nodes)
+            list.push(mut group.write_nodes, Some(take node))
+            idx
+        },
+    }
+}
+
+fn front_writer_recycle_node(mut group: FrontGroup, idx: u64) {
+    list.push(mut group.write_node_free, idx)
+    if list.len(group.write_node_free) == list.len(group.write_nodes)
+        && list.len(group.write_nodes) > FRONT_WRITE_NODE_TRIM {
+        group.write_nodes = list.new()
+        group.write_node_free = list.new()
+    }
+}
+
+fn front_writer_push_pending(
+    mut group: FrontGroup,
+    mut w: FrontConnWriter,
+    take order_in: ClientWriteOrder,
+) {
+    let idx = front_writer_alloc_node(mut group, take order_in, NO_WRITER_SLOT)
+    if w.pending_tail == NO_WRITER_SLOT {
+        w.pending_head = idx
+        w.pending_tail = idx
+    } else {
+        let prev = w.pending_tail
+        match group.write_nodes[prev] {
+            Some(mut tail_node) => {
+                tail_node.next = idx
+            },
+            None => {},
+        }
+        w.pending_tail = idx
+    }
+}
+
+fn front_writer_push_pending_front(
+    mut group: FrontGroup,
+    mut w: FrontConnWriter,
+    take order_in: ClientWriteOrder,
+) {
+    let idx = front_writer_alloc_node(mut group, take order_in, w.pending_head)
+    w.pending_head = idx
+    if w.pending_tail == NO_WRITER_SLOT {
+        w.pending_tail = idx
+    }
+}
+
+fn front_writer_pop_pending(
+    mut group: FrontGroup,
+    mut w: FrontConnWriter,
+) -> Option[ClientWriteOrder] {
+    let idx = w.pending_head
+    if idx == NO_WRITER_SLOT {
+        return None
+    }
+    let Some(
+        FrontWriteNode(order: take ord, next),
+    ) = replace(mut group.write_nodes[idx], None) else {
+        w.pending_head = NO_WRITER_SLOT
+        w.pending_tail = NO_WRITER_SLOT
+        return None
+    }
+    w.pending_head = next
+    if next == NO_WRITER_SLOT {
+        w.pending_tail = NO_WRITER_SLOT
+    }
+    front_writer_recycle_node(mut group, idx)
+    Some(take ord)
+}
+
+fn front_writer_clear_pending(mut group: FrontGroup, mut w: FrontConnWriter) {
+    let mut cur = w.pending_head
+    w.pending_head = NO_WRITER_SLOT
+    w.pending_tail = NO_WRITER_SLOT
+    while cur != NO_WRITER_SLOT {
+        match replace(mut group.write_nodes[cur], None) {
+            Some(FrontWriteNode(next, ..)) => {
+                let done = cur
+                cur = next
+                front_writer_recycle_node(mut group, done)
+            },
+            None => break,
+        }
+    }
+}
+
+fn front_writer_peek_joinable_unit(group: FrontGroup, head: u64, room: u64) -> Option[u64] noalloc {
+    if head == NO_WRITER_SLOT {
+        return None
+    }
+    match view group.write_nodes[head] {
+        Some(
+            FrontWriteNode(order: WriteUnit(_, release, data, _), ..),
+        ) if !release.guarded
+            && option.is_none(release.auth_end)
+            && list.len(data) <= room => Some(list.len(data)),
+        _ => None,
+    }
+}
+
+fn front_writer_peek_joinable_frame(
+    group: FrontGroup,
+    head: u64,
+    room: u64,
+) -> Option[u64] noalloc {
+    if head == NO_WRITER_SLOT {
+        return None
+    }
+    match view group.write_nodes[head] {
+        Some(
+            FrontWriteNode(order: WriteFrame(_, data), ..),
+        ) if list.len(data) <= room => Some(list.len(data)),
+        _ => None,
+    }
+}
+
+// Attempt one bounded write on `w.sink` for `prefix` + `tail`. Returns:
+//   Ok(Some(n)) => committed n > 0 bytes synchronously;
+//   Ok(None) => blocked (armed on SharedReceive, w.blocked is now true);
+//   Error(()) => terminal transport failure.
+fn front_writer_try_put_pair(
+    mut group: FrontGroup,
+    id: u64,
+    mut w: FrontConnWriter,
+    prefix: Bytes,
+    tail: Bytes,
+) -> Result[Option[u64], ()] {
+    match w.sink {
+        SharedStreamWrite(_) => {
+            let sent = match group.shared {
+                Some(mut shared) => host.shared_send(mut shared, h1_shared_key(id), prefix, tail),
+                None => Error(Denied),
+            }
+            match sent {
+                Ok(n) if n > 0u64 => Ok(Some(n)),
+                Ok(_) | Error(TimedOut) => {
+                    if !w.blocked {
+                        w.blocked = true
+                        group.blocked_writers += 1u64
+                    }
+                    Ok(None)
+                },
+                Error(_) => Error(()),
+            }
+        },
+        LocalClientWrite(client) => {
+            let total = list.len(prefix) + list.len(tail)
+            let count = order.min(total, std.wsock.LOCAL_CHUNK)
+            let mut item: Bytes = list.new()
+            if let Error(_) = list.try_reserve(mut item, count) {
+                return Error(())
+            }
+            let first = order.min(count, list.len(prefix))
+            list.append(mut item, list.slice(prefix, 0u64, first))
+            if count > first {
+                list.append(mut item, list.slice(tail, 0u64, count - first))
+            }
+            match conn.try_send(client, take item) {
+                Ok(()) => Ok(Some(count)),
+                Error(Closed(_)) => Error(()),
+                Error(Full(_)) => {
+                    let reserved = option.unwrap(charge.round(count))
+                    let armed = match group.shared {
+                        Some(
+                            mut shared,
+                        ) => host.shared_reserve(
+                            mut shared,
+                            client,
+                            reserved,
+                            id | FRONT_LOCAL_WRITE_BIT,
+                        ),
+                        None => Error(Denied),
+                    }
+                    match armed {
+                        Ok(()) => {
+                            if !w.blocked {
+                                w.blocked = true
+                                group.blocked_writers += 1u64
+                            }
+                            Ok(None)
+                        },
+                        Error(_) => Error(()),
+                    }
+                },
+            }
+        },
+        WriteLegPending(_) => Ok(None),
+    }
+}
+
+fn front_writer_try_put(
+    mut group: FrontGroup,
+    id: u64,
+    mut w: FrontConnWriter,
+    slice: Bytes,
+) -> Result[Option[u64], ()] {
+    front_writer_try_put_pair(mut group, id, mut w, slice, b"")
+}
+
+// Advance `act.current` by `n` committed bytes (from either synchronous try_put or a
+// served-Net writable wake). Returns Ok(true) to keep running, Ok(false) to close connection,
+// Error(()) if the Place link died.
+fn front_writer_advance(
+    mut group: FrontGroup,
+    mut w: FrontConnWriter,
+    mut act: Box[FrontWriteActive],
+    n: u64,
+    out: Option[Sender[FrontIn]],
+) -> Result[bool, ()] {
+    let Some(take task_now) = replace(mut act.current, None) else {
+        return Ok(true)
+    }
+    match take task_now {
+        TaskRaw(take data, at, deadline, take report, close_after, track_frames) => {
+            let wrote = order.min(n, list.len(data) - at)
+            if track_frames && wrote > 0u64 {
+                track_front_frames(mut w.seen, list.slice(data, at, list.len(data)), wrote)
+            }
+            if wrote > 0u64 {
+                if let Some(mut leg) = act.leg {
+                    leg.wrote = true
+                }
+            }
+            let next_at = at + wrote
+            if next_at < list.len(data) {
+                act
+                    .current = Some(TaskRaw(
+                    take data,
+                    next_at,
+                    deadline,
+                    take report,
+                    close_after,
+                    track_frames,
+                ))
+                return Ok(true)
+            }
+            if let ReportWritten(session, count) = take report {
+                let leg_port = match view act.leg {
+                    Some(leg) => Some(channel.sender(leg.port)),
+                    None => None,
+                }
+                if !front_writer_report_in(mut group, take leg_port, Written(session, count), out) {
+                    return Error(())
+                }
+            }
+            Ok(!close_after)
+        },
+        TaskRawBatch(take ends, take data, at, sent0, deadline, track_frames) => {
+            let wrote = order.min(n, list.len(data) - at)
+            if track_frames && wrote > 0u64 {
+                track_front_frames(mut w.seen, list.slice(data, at, list.len(data)), wrote)
+            }
+            if wrote > 0u64 {
+                if let Some(mut leg) = act.leg {
+                    leg.wrote = true
+                }
+            }
+            let next_at = at + wrote
+            let mut sent_idx = sent0
+            while sent_idx < list.len(ends) && next_at >= ends[sent_idx].0 {
+                let (_, session, offered) = ends[sent_idx]
+                let leg_port = match view act.leg {
+                    Some(leg) => Some(channel.sender(leg.port)),
+                    None => None,
+                }
+                if !front_writer_report_in(
+                    mut group,
+                    take leg_port,
+                    Written(session, offered),
+                    out,
+                ) {
+                    return Error(())
+                }
+                sent_idx += 1u64
+            }
+            if next_at < list.len(data) {
+                act
+                    .current = Some(TaskRawBatch(
+                    take ends,
+                    take data,
+                    next_at,
+                    sent_idx,
+                    deadline,
+                    track_frames,
+                ))
+            }
+            Ok(true)
+        },
+        TaskUnit(session, release, take data, at, deadline, close_ms, gstate) => {
+            let wrote = order.min(n, list.len(data) - at)
+            if wrote > 0u64 {
+                track_front_frames(mut w.seen, list.slice(data, at, list.len(data)), wrote)
+                if let Some(mut leg) = act.leg {
+                    leg.wrote = true
+                }
+            }
+            let next_at = at + wrote
+            if next_at < list.len(data) {
+                let next_guard = if release.guarded {
+                    GuardNeedProbe
+                } else {
+                    gstate
+                }
+                act
+                    .current = Some(TaskUnit(
+                    session,
+                    release,
+                    take data,
+                    next_at,
+                    deadline,
+                    close_ms,
+                    next_guard,
+                ))
+                return Ok(true)
+            }
+            let leg_port = match view act.leg {
+                Some(leg) => Some(channel.sender(leg.port)),
+                None => None,
+            }
+            if !front_writer_report_in(mut group, take leg_port, Sent(session), out) {
+                return Error(())
+            }
+            Ok(true)
+        },
+        TaskUnitBatch(take ends, take data, at, sent0, deadline) => {
+            let wrote = order.min(n, list.len(data) - at)
+            if wrote > 0u64 {
+                track_front_frames(mut w.seen, list.slice(data, at, list.len(data)), wrote)
+                if let Some(mut leg) = act.leg {
+                    leg.wrote = true
+                }
+            }
+            let next_at = at + wrote
+            let mut sent_idx = sent0
+            while sent_idx < list.len(ends) && next_at >= ends[sent_idx].0 {
+                let (_, session) = ends[sent_idx]
+                let leg_port = match view act.leg {
+                    Some(leg) => Some(channel.sender(leg.port)),
+                    None => None,
+                }
+                if !front_writer_report_in(mut group, take leg_port, Sent(session), out) {
+                    return Error(())
+                }
+                sent_idx += 1u64
+            }
+            if next_at < list.len(data) {
+                act.current = Some(TaskUnitBatch(take ends, take data, next_at, sent_idx, deadline))
+            }
+            Ok(true)
+        },
+        TaskClose(take data, at, deadline, last) => {
+            let wrote = order.min(n, list.len(data) - at)
+            let next_at = at + wrote
+            if next_at < list.len(data) {
+                act.current = Some(TaskClose(take data, next_at, deadline, last))
+                return Ok(true)
+            }
+            if last {
+                act.closed = true
+                front_writer_notify_leg_gone(mut group, act)
+                return Ok(false)
+            }
+            Ok(true)
+        },
+    }
+}
+
+// Coalesce additional already-queued same-turn compatible orders onto `act.current` in strict FIFO order.
+fn front_writer_coalesce_active(
+    mut group: FrontGroup,
+    mut w: FrontConnWriter,
+    mut act: Box[FrontWriteActive],
+) {
+    if w.blocked || !front_writer_is_stream(w.sink) || w.pending_head == NO_WRITER_SLOT {
+        return
+    }
+    match replace(mut act.current, None) {
+        Some(
+            TaskUnit(s0, rel0, take data0, at0, deadline, close_ms0, GuardNone),
+        ) if !rel0.guarded && option.is_none(rel0.auth_end) => {
+            let rem0 = list.len(data0) - at0
+            if rem0 < FRONT_JOIN_MAX_BYTES
+                && option
+                    .is_some(front_writer_peek_joinable_unit(
+                    group,
+                    w.pending_head,
+                    FRONT_JOIN_MAX_BYTES - rem0,
+                )) {
+                let mut buf: Bytes = list.with_capacity(rem0)
+                list.append(mut buf, list.slice(data0, at0, list.len(data0)))
+                let mut ends: List[(u64, u64)] = list.with_capacity(4u64)
+                list.push(mut ends, (list.len(buf), s0))
+                while list.len(buf) < FRONT_JOIN_MAX_BYTES
+                    && option
+                        .is_some(front_writer_peek_joinable_unit(
+                        group,
+                        w.pending_head,
+                        FRONT_JOIN_MAX_BYTES - list.len(buf),
+                    )) {
+                    if let Some(
+                        WriteUnit(sn, _, take datan, _),
+                    ) = front_writer_pop_pending(mut group, mut w) {
+                        list.append(mut buf, datan)
+                        list.push(mut ends, (list.len(buf), sn))
+                    } else {
+                        break
+                    }
+                }
+                act.current = Some(TaskUnitBatch(take ends, take buf, 0u64, 0u64, deadline))
+            } else {
+                act
+                    .current = Some(TaskUnit(
+                    s0,
+                    rel0,
+                    take data0,
+                    at0,
+                    deadline,
+                    close_ms0,
+                    GuardNone,
+                ))
+            }
+        },
+        Some(
+            TaskRaw(take data0, at0, deadline, ReportWritten(s0, off0), false, track_frames),
+        ) if front_http1_is_pass(act.encoding) => {
+            let rem0 = list.len(data0) - at0
+            if rem0 < FRONT_JOIN_MAX_BYTES
+                && option
+                    .is_some(front_writer_peek_joinable_frame(
+                    group,
+                    w.pending_head,
+                    FRONT_JOIN_MAX_BYTES - rem0,
+                )) {
+                let mut buf: Bytes = list.with_capacity(rem0)
+                list.append(mut buf, list.slice(data0, at0, list.len(data0)))
+                let mut ends: List[(u64, u64, u64)] = list.with_capacity(4u64)
+                list.push(mut ends, (list.len(buf), s0, off0))
+                while list.len(buf) < FRONT_JOIN_MAX_BYTES
+                    && option
+                        .is_some(front_writer_peek_joinable_frame(
+                        group,
+                        w.pending_head,
+                        FRONT_JOIN_MAX_BYTES - list.len(buf),
+                    )) {
+                    if let Some(
+                        WriteFrame(sn, take datan),
+                    ) = front_writer_pop_pending(mut group, mut w) {
+                        let offn = list.len(datan)
+                        list.append(mut buf, datan)
+                        list.push(mut ends, (list.len(buf), sn, offn))
+                    } else {
+                        break
+                    }
+                }
+                act
+                    .current = Some(TaskRawBatch(
+                    take ends,
+                    take buf,
+                    0u64,
+                    0u64,
+                    deadline,
+                    track_frames,
+                ))
+            } else {
+                act
+                    .current = Some(TaskRaw(
+                    take data0,
+                    at0,
+                    deadline,
+                    ReportWritten(s0, off0),
+                    false,
+                    track_frames,
+                ))
+            }
+        },
+        take other => {
+            act.current = take other
+        },
+    }
+}
+
+// Execute `front_writer_try_put` + `front_writer_advance` on the slice currently in `act.current`.
+// Returns `(keep_open, healthy, more_work)`.
+fn front_writer_step_put(
+    mut group: FrontGroup,
+    id: u64,
+    mut w: FrontConnWriter,
+    mut act: Box[FrontWriteActive],
+    out: Option[Sender[FrontIn]],
+) -> (bool, bool, bool) {
+    let put = match view act.current {
+        Some(
+            TaskRaw(data, at, ..),
+        ) => front_writer_try_put(mut group, id, mut w, list.slice(data, at, list.len(data))),
+        Some(
+            TaskRawBatch(_, data, at, ..),
+        ) => front_writer_try_put(mut group, id, mut w, list.slice(data, at, list.len(data))),
+        Some(
+            TaskUnit(_, _, data, at, ..),
+        ) => front_writer_try_put(mut group, id, mut w, list.slice(data, at, list.len(data))),
+        Some(
+            TaskUnitBatch(_, data, at, ..),
+        ) => front_writer_try_put(mut group, id, mut w, list.slice(data, at, list.len(data))),
+        Some(
+            TaskClose(data, at, ..),
+        ) => front_writer_try_put(mut group, id, mut w, list.slice(data, at, list.len(data))),
+        None => return (true, true, false),
+    }
+    match put {
+        Ok(Some(n)) => match front_writer_advance(mut group, mut w, mut act, n, out) {
+            Ok(
+                ok,
+            ) => (
+                ok,
+                true,
+                ok && (option.is_some(act.current) || w.pending_head != NO_WRITER_SLOT),
+            ),
+            Error(()) => (true, false, false),
+        },
+        Ok(None) => (true, true, false),
+        Error(()) => {
+            front_writer_notify_leg_gone(mut group, act)
+            (false, true, false)
+        },
+    }
+}
+
+// Zero-box fast path for an idle, unblocked writer with unguarded WriteUnit or pass-through WriteFrame.
+// Returns `Some((keep_open, healthy, more_work))` if handled, or `None` to fall back to `w.active`.
+fn front_writer_fast_turn(
+    mut group: FrontGroup,
+    id: u64,
+    mut w: FrontConnWriter,
+    out: Option[Sender[FrontIn]],
+) -> Option[(bool, bool, bool)] {
+    if option.is_some(w.active)
+        || w.blocked
+        || option.is_some(w.edge)
+        || group.cfg.write_ms == 0u64
+        || w.pending_head == NO_WRITER_SLOT {
+        return None
+    }
+    let kind: u8 = match view group.write_nodes[w.pending_head] {
+        Some(
+            FrontWriteNode(order: WriteUnit(_, rel, _, _), ..),
+        ) if !rel.guarded && option.is_none(rel.auth_end) => 1u8,
+        Some(FrontWriteNode(order: WriteFrame(_, _), ..)) => 2u8,
+        _ => return None,
+    }
+    if kind == 1u8 {
+        let Some(
+            WriteUnit(s0, rel0, take data0, close_ms0),
+        ) = front_writer_pop_pending(mut group, mut w) else {
+            return None
+        }
+        let len0 = list.len(data0)
+        let join1 = front_writer_is_stream(w.sink)
+            && len0 < FRONT_JOIN_MAX_BYTES
+            && option
+                .is_some(front_writer_peek_joinable_unit(
+                group,
+                w.pending_head,
+                FRONT_JOIN_MAX_BYTES - len0,
+            ))
+        if !join1 {
+            match front_writer_try_put_pair(mut group, id, mut w, data0, b"") {
+                Ok(Some(n)) if n == len0 => {
+                    track_front_frames(mut w.seen, data0, n)
+                    let ok_link = front_writer_report_in(mut group, None, Sent(s0), out)
+                    return Some((true, ok_link, ok_link && w.pending_head != NO_WRITER_SLOT))
+                },
+                Ok(Some(n)) => {
+                    track_front_frames(mut w.seen, data0, n)
+                    let deadline = std.clock.deadline_after_ms(
+                        host.mono_ns(group.clock),
+                        group.cfg.write_ms,
+                    )
+                    w
+                        .active = Some(front_writer_active_with(TaskUnit(
+                        s0,
+                        rel0,
+                        take data0,
+                        n,
+                        deadline,
+                        close_ms0,
+                        GuardNone,
+                    )))
+                    return Some((true, true, true))
+                },
+                Ok(None) => {
+                    let deadline = std.clock.deadline_after_ms(
+                        host.mono_ns(group.clock),
+                        group.cfg.write_ms,
+                    )
+                    w
+                        .active = Some(front_writer_active_with(TaskUnit(
+                        s0,
+                        rel0,
+                        take data0,
+                        0u64,
+                        deadline,
+                        close_ms0,
+                        GuardNone,
+                    )))
+                    return Some((true, true, false))
+                },
+                Error(()) => return Some((false, true, false)),
+            }
+        }
+        let Some(
+            WriteUnit(s1, rel1, take data1, close_ms1),
+        ) = front_writer_pop_pending(mut group, mut w) else {
+            return Some((false, true, false))
+        }
+        let len1 = list.len(data1)
+        let total2 = len0 + len1
+        let join3 = total2 < FRONT_JOIN_MAX_BYTES
+            && option
+                .is_some(front_writer_peek_joinable_unit(
+                group,
+                w.pending_head,
+                FRONT_JOIN_MAX_BYTES - total2,
+            ))
+        if !join3 && front_writer_is_stream(w.sink) {
+            match front_writer_try_put_pair(mut group, id, mut w, data0, data1) {
+                Ok(Some(n)) if n == total2 => {
+                    track_front_frames(mut w.seen, data0, len0)
+                    track_front_frames(mut w.seen, data1, len1)
+                    let ok_link = front_writer_report_in(mut group, None, Sent(s0), out)
+                        && front_writer_report_in(mut group, None, Sent(s1), out)
+                    return Some((true, ok_link, ok_link && w.pending_head != NO_WRITER_SLOT))
+                },
+                Ok(Some(n)) => {
+                    let deadline = std.clock.deadline_after_ms(
+                        host.mono_ns(group.clock),
+                        group.cfg.write_ms,
+                    )
+                    if n < len0 {
+                        track_front_frames(mut w.seen, data0, n)
+                        front_writer_push_pending_front(
+                            mut group,
+                            mut w,
+                            WriteUnit(s1, rel1, take data1, close_ms1),
+                        )
+                        w
+                            .active = Some(front_writer_active_with(TaskUnit(
+                            s0,
+                            rel0,
+                            take data0,
+                            n,
+                            deadline,
+                            close_ms0,
+                            GuardNone,
+                        )))
+                        return Some((true, true, true))
+                    }
+                    track_front_frames(mut w.seen, data0, len0)
+                    if !front_writer_report_in(mut group, None, Sent(s0), out) {
+                        return Some((true, false, false))
+                    }
+                    if n == len0 {
+                        front_writer_push_pending_front(
+                            mut group,
+                            mut w,
+                            WriteUnit(s1, rel1, take data1, close_ms1),
+                        )
+                    } else {
+                        track_front_frames(mut w.seen, data1, n - len0)
+                        w
+                            .active = Some(front_writer_active_with(TaskUnit(
+                            s1,
+                            rel1,
+                            take data1,
+                            n - len0,
+                            deadline,
+                            close_ms1,
+                            GuardNone,
+                        )))
+                    }
+                    return Some((true, true, true))
+                },
+                Ok(None) => {
+                    let deadline = std.clock.deadline_after_ms(
+                        host.mono_ns(group.clock),
+                        group.cfg.write_ms,
+                    )
+                    let mut buf: Bytes = list.with_capacity(total2)
+                    list.append(mut buf, data0)
+                    list.append(mut buf, data1)
+                    let mut ends: List[(u64, u64)] = list.with_capacity(2u64)
+                    list.push(mut ends, (len0, s0))
+                    list.push(mut ends, (total2, s1))
+                    w
+                        .active = Some(front_writer_active_with(TaskUnitBatch(
+                        take ends,
+                        take buf,
+                        0u64,
+                        0u64,
+                        deadline,
+                    )))
+                    return Some((true, true, false))
+                },
+                Error(()) => return Some((false, true, false)),
+            }
+        }
+        let mut buf = replace(mut group.write_buf, list.new())
+        list.clear(mut buf)
+        list.append(mut buf, data0)
+        list.append(mut buf, data1)
+        let mut ends: List[(u64, u64)] = list.with_capacity(4u64)
+        list.push(mut ends, (len0, s0))
+        list.push(mut ends, (total2, s1))
+        while list.len(buf) < FRONT_JOIN_MAX_BYTES
+            && option
+                .is_some(front_writer_peek_joinable_unit(
+                group,
+                w.pending_head,
+                FRONT_JOIN_MAX_BYTES - list.len(buf),
+            )) {
+            if let Some(
+                WriteUnit(sn, _, take datan, _),
+            ) = front_writer_pop_pending(mut group, mut w) {
+                list.append(mut buf, datan)
+                list.push(mut ends, (list.len(buf), sn))
+            } else {
+                break
+            }
+        }
+        let total = list.len(buf)
+        match front_writer_try_put_pair(mut group, id, mut w, buf, b"") {
+            Ok(Some(n)) if n == total => {
+                track_front_frames(mut w.seen, buf, n)
+                let mut ok_link = true
+                for (_, sess) in ends {
+                    if !front_writer_report_in(mut group, None, Sent(sess), out) {
+                        ok_link = false
+                        break
+                    }
+                }
+                group.write_buf = take buf
+                return Some((true, ok_link, ok_link && w.pending_head != NO_WRITER_SLOT))
+            },
+            Ok(Some(n)) => {
+                let deadline = std.clock.deadline_after_ms(
+                    host.mono_ns(group.clock),
+                    group.cfg.write_ms,
+                )
+                let mut act = front_writer_active_with(TaskUnitBatch(
+                    take ends,
+                    take buf,
+                    0u64,
+                    0u64,
+                    deadline,
+                ))
+                let res = front_writer_advance(mut group, mut w, mut act, n, out)
+                w.active = Some(take act)
+                match res {
+                    Ok(ok) => return Some((ok, true, ok)),
+                    Error(()) => return Some((true, false, false)),
+                }
+            },
+            Ok(None) => {
+                let deadline = std.clock.deadline_after_ms(
+                    host.mono_ns(group.clock),
+                    group.cfg.write_ms,
+                )
+                w
+                    .active = Some(front_writer_active_with(TaskUnitBatch(
+                    take ends,
+                    take buf,
+                    0u64,
+                    0u64,
+                    deadline,
+                )))
+                return Some((true, true, false))
+            },
+            Error(()) => {
+                group.write_buf = take buf
+                return Some((false, true, false))
+            },
+        }
+    }
+    // kind == 2u8: pass-through WriteFrame(s0, data0)
+    let Some(WriteFrame(s0, take data0)) = front_writer_pop_pending(mut group, mut w) else {
+        return None
+    }
+    w.started = true
+    let len0 = list.len(data0)
+    let join1 = front_writer_is_stream(w.sink)
+        && len0 < FRONT_JOIN_MAX_BYTES
+        && option
+            .is_some(front_writer_peek_joinable_frame(
+            group,
+            w.pending_head,
+            FRONT_JOIN_MAX_BYTES - len0,
+        ))
+    if !join1 {
+        match front_writer_try_put_pair(mut group, id, mut w, data0, b"") {
+            Ok(Some(n)) if n == len0 => {
+                let ok_link = front_writer_report_in(mut group, None, Written(s0, len0), out)
+                return Some((true, ok_link, ok_link && w.pending_head != NO_WRITER_SLOT))
+            },
+            Ok(Some(n)) => {
+                let deadline = std.clock.deadline_after_ms(
+                    host.mono_ns(group.clock),
+                    group.cfg.write_ms,
+                )
+                w
+                    .active = Some(front_writer_active_with(TaskRaw(
+                    take data0,
+                    n,
+                    deadline,
+                    ReportWritten(s0, len0),
+                    false,
+                    false,
+                )))
+                return Some((true, true, true))
+            },
+            Ok(None) => {
+                let deadline = std.clock.deadline_after_ms(
+                    host.mono_ns(group.clock),
+                    group.cfg.write_ms,
+                )
+                w
+                    .active = Some(front_writer_active_with(TaskRaw(
+                    take data0,
+                    0u64,
+                    deadline,
+                    ReportWritten(s0, len0),
+                    false,
+                    false,
+                )))
+                return Some((true, true, false))
+            },
+            Error(()) => return Some((false, true, false)),
+        }
+    }
+    let Some(WriteFrame(s1, take data1)) = front_writer_pop_pending(mut group, mut w) else {
+        return Some((false, true, false))
+    }
+    let len1 = list.len(data1)
+    let total2 = len0 + len1
+    let join3 = total2 < FRONT_JOIN_MAX_BYTES
+        && option
+            .is_some(front_writer_peek_joinable_frame(
+            group,
+            w.pending_head,
+            FRONT_JOIN_MAX_BYTES - total2,
+        ))
+    if !join3 && front_writer_is_stream(w.sink) {
+        match front_writer_try_put_pair(mut group, id, mut w, data0, data1) {
+            Ok(Some(n)) if n == total2 => {
+                let ok_link = front_writer_report_in(mut group, None, Written(s0, len0), out)
+                    && front_writer_report_in(mut group, None, Written(s1, len1), out)
+                return Some((true, ok_link, ok_link && w.pending_head != NO_WRITER_SLOT))
+            },
+            Ok(Some(n)) => {
+                let deadline = std.clock.deadline_after_ms(
+                    host.mono_ns(group.clock),
+                    group.cfg.write_ms,
+                )
+                if n < len0 {
+                    front_writer_push_pending_front(mut group, mut w, WriteFrame(s1, take data1))
+                    w
+                        .active = Some(front_writer_active_with(TaskRaw(
+                        take data0,
+                        n,
+                        deadline,
+                        ReportWritten(s0, len0),
+                        false,
+                        false,
+                    )))
+                    return Some((true, true, true))
+                }
+                if !front_writer_report_in(mut group, None, Written(s0, len0), out) {
+                    return Some((true, false, false))
+                }
+                if n == len0 {
+                    front_writer_push_pending_front(mut group, mut w, WriteFrame(s1, take data1))
+                } else {
+                    w
+                        .active = Some(front_writer_active_with(TaskRaw(
+                        take data1,
+                        n - len0,
+                        deadline,
+                        ReportWritten(s1, len1),
+                        false,
+                        false,
+                    )))
+                }
+                return Some((true, true, true))
+            },
+            Ok(None) => {
+                let deadline = std.clock.deadline_after_ms(
+                    host.mono_ns(group.clock),
+                    group.cfg.write_ms,
+                )
+                let mut buf: Bytes = list.with_capacity(total2)
+                list.append(mut buf, data0)
+                list.append(mut buf, data1)
+                let mut ends: List[(u64, u64, u64)] = list.with_capacity(2u64)
+                list.push(mut ends, (len0, s0, len0))
+                list.push(mut ends, (total2, s1, len1))
+                w
+                    .active = Some(front_writer_active_with(TaskRawBatch(
+                    take ends,
+                    take buf,
+                    0u64,
+                    0u64,
+                    deadline,
+                    false,
+                )))
+                return Some((true, true, false))
+            },
+            Error(()) => return Some((false, true, false)),
+        }
+    }
+    let mut buf = replace(mut group.write_buf, list.new())
+    list.clear(mut buf)
+    list.append(mut buf, data0)
+    list.append(mut buf, data1)
+    let mut ends: List[(u64, u64, u64)] = list.with_capacity(4u64)
+    list.push(mut ends, (len0, s0, len0))
+    list.push(mut ends, (total2, s1, len1))
+    while list.len(buf) < FRONT_JOIN_MAX_BYTES
+        && option
+            .is_some(front_writer_peek_joinable_frame(
+            group,
+            w.pending_head,
+            FRONT_JOIN_MAX_BYTES - list.len(buf),
+        )) {
+        if let Some(WriteFrame(sn, take datan)) = front_writer_pop_pending(mut group, mut w) {
+            let offn = list.len(datan)
+            list.append(mut buf, datan)
+            list.push(mut ends, (list.len(buf), sn, offn))
+        } else {
+            break
+        }
+    }
+    let total = list.len(buf)
+    match front_writer_try_put_pair(mut group, id, mut w, buf, b"") {
+        Ok(Some(n)) if n == total => {
+            let mut ok_link = true
+            for (_, sess, off) in ends {
+                if !front_writer_report_in(mut group, None, Written(sess, off), out) {
+                    ok_link = false
+                    break
+                }
+            }
+            group.write_buf = take buf
+            Some((true, ok_link, ok_link && w.pending_head != NO_WRITER_SLOT))
+        },
+        Ok(Some(n)) => {
+            let deadline = std.clock.deadline_after_ms(
+                host.mono_ns(group.clock),
+                group.cfg.write_ms,
+            )
+            let mut act = front_writer_active_with(TaskRawBatch(
+                take ends,
+                take buf,
+                0u64,
+                0u64,
+                deadline,
+                false,
+            ))
+            let res = front_writer_advance(mut group, mut w, mut act, n, out)
+            w.active = Some(take act)
+            match res {
+                Ok(ok) => Some((ok, true, ok)),
+                Error(()) => Some((true, false, false)),
+            }
+        },
+        Ok(None) => {
+            let deadline = std.clock.deadline_after_ms(
+                host.mono_ns(group.clock),
+                group.cfg.write_ms,
+            )
+            w
+                .active = Some(front_writer_active_with(TaskRawBatch(
+                take ends,
+                take buf,
+                0u64,
+                0u64,
+                deadline,
+                false,
+            )))
+            Some((true, true, false))
+        },
+        Error(()) => {
+            group.write_buf = take buf
+            Some((false, true, false))
+        },
+    }
+}
