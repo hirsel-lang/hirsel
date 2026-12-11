@@ -8,6 +8,15 @@ pub opaque type InlinePlan {
     first_row: Option[(u64, page_inline.Fit)],
     rest_rows: List[(u64, page_inline.Fit)],
     capacity: u64,
+    leaf_count: u16,
+    leaf_heap: u16,
+    leaf_first_orig: u16,
+    leaf_scanned_orig: u16,
+    leaf_first_byte: u16,
+    leaf_last_kept_byte: u16,
+    leaf_first_locked: bool,
+    prefix_ok: bool,
+    grew: bool,
     buffer: Option[Bytes],
     shadow: Option[Arc[Page]]
 }
@@ -21,18 +30,67 @@ pub fn inline_plan(slot: u64) -> InlinePlan noalloc {
         first_row: None,
         rest_rows: list.new(),
         capacity: 0,
+        leaf_count: 0u16,
+        leaf_heap: 0u16,
+        leaf_first_orig: 0u16,
+        leaf_scanned_orig: 0u16,
+        leaf_first_byte: 257u16,
+        leaf_last_kept_byte: 257u16,
+        leaf_first_locked: false,
+        prefix_ok: true,
+        grew: false,
         buffer: None,
         shadow: None,
     )
 }
 
-/// Plan an edit, optionally reusing the collection-relative descent from its fetch.
+fn key_byte_at_p(key: Bytes, p: u64) -> u16 noalloc {
+    if list.len(key) == p {
+        256u16
+    } else {
+        int.widen(key[p])
+    }
+}
+
+fn slot_byte_at_p(image: Image, slot: u64) -> u16 noalloc {
+    let raw = payload(image)
+    let at = entry_at(image, slot)
+    let suffix = u16_at(raw, at)
+    if suffix == 0 {
+        256u16
+    } else {
+        int.widen(raw[at + 2])
+    }
+}
+
+fn leaf_prefix_unchanged(n: u64, first_byte: u16, last_byte: u16) -> bool noalloc {
+    if n == 1 {
+        first_byte == 256u16
+    } else {
+        n > 1 && (first_byte == 256u16 || first_byte != last_byte)
+    }
+}
+
+/// Whether every planned leaf keeps its existing canonical common prefix (AP3).
+pub fn inline_plan_canonical(plan: InlinePlan) -> bool noalloc {
+    if !plan.prefix_ok {
+        return false
+    }
+    for node in plan.children {
+        if !inline_plan_canonical(node) {
+            return false
+        }
+    }
+    true
+}
+
+/// Plan an edit (put or delete), optionally reusing the collection-relative descent from its fetch.
 pub fn plan_inline_row(
     mut plan: InlinePlan,
     root: Arc[Page],
     collection: Bytes,
     key: Bytes,
-    data: Bytes,
+    data: Option[View[Bytes]],
     inline: u64,
     row: u64,
     batch: bool,
@@ -116,35 +174,145 @@ pub fn plan_inline_row(
         },
         AtRow(slot, hit) => (slot, hit),
     }
-    if root.loose || list.len(data) > inline {
+    if root.loose {
         return false
     }
-    let previous = if hit {
-        entry_at(image, slot)
+    let orig_n = count(image)
+    if orig_n == 0 {
+        return false
+    }
+    if option.is_none(plan.first_row) {
+        plan.leaf_count = int.truncate(orig_n)
+        plan.leaf_heap = int.truncate(u32_at(payload(image), 16))
+        plan.leaf_first_orig = 0u16
+        plan.leaf_scanned_orig = 0u16
+        plan.leaf_first_byte = slot_byte_at_p(image, 0u64)
+        plan.leaf_last_kept_byte = 257u16
+        plan.leaf_first_locked = false
+        plan.prefix_ok = true
+    }
+    let p = u16_at(payload(image), 4)
+    let mut cur_count: u64 = int.widen(plan.leaf_count)
+    let mut cur_heap: u64 = int.widen(plan.leaf_heap)
+    let mut first_orig: u64 = int.widen(plan.leaf_first_orig)
+    let mut scanned_orig: u64 = int.widen(plan.leaf_scanned_orig)
+    let prev_heap = cur_heap
+    let fit = match data {
+        Some(raw) => {
+            if list.len(raw) > inline {
+                return false
+            }
+            let previous = if hit {
+                entry_at(image, slot)
+            } else {
+                0u64
+            }
+            let Some(
+                planned,
+            ) = page_inline.leaf_fit(
+                image,
+                key,
+                raw,
+                slot,
+                hit,
+                previous,
+                sibling,
+                cur_count,
+                cur_heap,
+                TARGET,
+                PRIVATE_MAX,
+            ) else {
+                return false
+            }
+            if batch && !planned.rewrite {
+                return false
+            }
+            if !planned.rewrite {
+                if !planned.hit {
+                    cur_count += 1
+                }
+                cur_heap = planned.needed - 2 * cur_count
+            }
+            if !plan.leaf_first_locked {
+                if planned.slot == 0 && !planned.hit {
+                    plan.leaf_first_byte = key_byte_at_p(key, p)
+                }
+                plan.leaf_first_locked = true
+            }
+            if slot > scanned_orig {
+                plan.leaf_last_kept_byte = slot_byte_at_p(image, slot - 1)
+            }
+            plan.leaf_last_kept_byte = key_byte_at_p(key, p)
+            scanned_orig = if hit {
+                slot + 1
+            } else {
+                slot
+            }
+            planned
+        },
+        None => {
+            if batch || !hit {
+                return false
+            }
+            let Some(
+                planned,
+            ) = page_inline.leaf_delete_fit(
+                image,
+                slot,
+                entry_at(image, slot),
+                sibling,
+                cur_count,
+                cur_heap,
+                TARGET,
+                PRIVATE_MAX,
+            ) else {
+                return false
+            }
+            cur_count -= 1
+            cur_heap -= planned.old_size
+            if !plan.leaf_first_locked {
+                if slot == first_orig {
+                    first_orig += 1
+                    plan.leaf_first_byte = slot_byte_at_p(image, first_orig)
+                } else {
+                    plan.leaf_first_locked = true
+                }
+            }
+            if slot > scanned_orig {
+                plan.leaf_last_kept_byte = slot_byte_at_p(image, slot - 1)
+            }
+            scanned_orig = slot + 1
+            planned
+        },
+    }
+    plan.leaf_count = int.truncate(cur_count)
+    plan.leaf_heap = int.truncate(cur_heap)
+    plan.leaf_first_orig = int.truncate(first_orig)
+    plan.leaf_scanned_orig = int.truncate(scanned_orig)
+    let cur_last_byte = if scanned_orig < orig_n {
+        slot_byte_at_p(image, orig_n - 1)
     } else {
-        0u64
+        plan.leaf_last_kept_byte
     }
-    let Some(
-        fit,
-    ) = page_inline.leaf_fit(
-        image,
-        key,
-        data,
-        slot,
-        hit,
-        previous,
-        sibling,
-        TARGET,
-        PRIVATE_MAX,
-    ) else {
+    plan.prefix_ok = leaf_prefix_unchanged(cur_count, plan.leaf_first_byte, cur_last_byte)
+    // On a non-root leaf, any shrinking edit with a lengthened prefix could drop
+    // sealed_size below TARGET / 4 and trigger a rebalance/merge during replay.
+    if sibling && (fit.delete || (!fit.rewrite && cur_heap < prev_heap)) && !plan.prefix_ok {
         return false
     }
-    if batch && !fit.rewrite {
-        return false
-    }
-    if !fit.rewrite && fit.needed > plan.capacity {
-        plan.capacity = order.min(PRIVATE_MAX, order.max(2 * plan.capacity, fit.needed))
-        charge_bytes += option.unwrap(charge.seq(1, plan.capacity))
+    if !fit.rewrite && !fit.delete && fit.needed > plan.capacity {
+        let old_buf_charge = if plan.grew {
+            option.unwrap(charge.seq(1, plan.capacity))
+        } else {
+            0u64
+        }
+        plan
+            .capacity = order.min(
+            PRIVATE_MAX,
+            order.max(fit.needed, order.min(TARGET, 2 * plan.capacity)),
+        )
+        charge_bytes += option.unwrap(charge.seq(1, plan.capacity)) - old_buf_charge
+        plan.grew = true
     }
     if option.is_none(plan.first_row) {
         plan.first_row = Some((row, fit))
@@ -181,12 +349,12 @@ pub fn stamp_inline_plan(mut plan: InlinePlan, mut next: u64) -> Result[(), Erro
 /// Whether the plan preserves every existing row's key and slot.
 pub fn inline_preserves_slots(plan: InlinePlan) -> bool noalloc {
     if let Some(write) = plan.first_row {
-        if !write.1.hit {
+        if !write.1.hit || write.1.delete {
             return false
         }
     }
     for write in plan.rest_rows {
-        if !write.1.hit {
+        if !write.1.hit || write.1.delete {
             return false
         }
     }
@@ -365,37 +533,47 @@ pub fn apply_inline_plan(mut root: Arc[Page], mut plan: InlinePlan, source: Inli
                 page.image.raw = take raw
             }
             if let Some(write) = plan.first_row {
-                source(
-                    write.0,
-                    scoped fn(key: Bytes, data: Bytes) {
-                        page_inline.write(mut page.image.raw, key, data, write.1)
-                    },
-                )
-                if !write.1.rewrite {
-                    changed_totals(
-                        mut page,
-                        write.1.old_rows,
-                        write.1.old_charge,
-                        1,
-                        write.1.charge,
+                if write.1.delete {
+                    page_inline.delete_canonical(mut page.image.raw, write.1)
+                    changed_totals(mut page, write.1.old_rows, write.1.old_charge, 0, 0)
+                } else {
+                    source(
+                        write.0,
+                        scoped fn(key: Bytes, data: Bytes) {
+                            page_inline.write(mut page.image.raw, key, data, write.1)
+                        },
                     )
+                    if !write.1.rewrite {
+                        changed_totals(
+                            mut page,
+                            write.1.old_rows,
+                            write.1.old_charge,
+                            1,
+                            write.1.charge,
+                        )
+                    }
                 }
             }
             for write in plan.rest_rows {
-                source(
-                    write.0,
-                    scoped fn(key: Bytes, data: Bytes) {
-                        page_inline.write(mut page.image.raw, key, data, write.1)
-                    },
-                )
-                if !write.1.rewrite {
-                    changed_totals(
-                        mut page,
-                        write.1.old_rows,
-                        write.1.old_charge,
-                        1,
-                        write.1.charge,
+                if write.1.delete {
+                    page_inline.delete_canonical(mut page.image.raw, write.1)
+                    changed_totals(mut page, write.1.old_rows, write.1.old_charge, 0, 0)
+                } else {
+                    source(
+                        write.0,
+                        scoped fn(key: Bytes, data: Bytes) {
+                            page_inline.write(mut page.image.raw, key, data, write.1)
+                        },
                     )
+                    if !write.1.rewrite {
+                        changed_totals(
+                            mut page,
+                            write.1.old_rows,
+                            write.1.old_charge,
+                            1,
+                            write.1.charge,
+                        )
+                    }
                 }
             }
             for i in 0 .. list.len(plan.children) {

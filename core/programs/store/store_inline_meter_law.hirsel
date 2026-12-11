@@ -169,7 +169,7 @@ fn inline_meter_arm(c: Clock, held: bool, neighbours: u64) -> Result[(), Error] 
         Some(plan) => page_layout.inline_shadow_pages(plan.data)
             + (
                 match plan.streams {
-                    InlineStreams(streams) => page_layout.inline_shadow_pages(streams),
+                    InlineStreams(streams, _) => page_layout.inline_shadow_pages(streams),
                     MaterializedStreams(
                         _,
                     ) => return Error(Missing("established reply lost its inline plan")),
@@ -345,6 +345,739 @@ fn test_as_if_alone_page_edits(c: Clock) -> Result[(), Error] waits {
         || value_at(after, 1) != 49
         || value_at(after, 2) != 51 {
         return Error(Missing("subscriber transfer pair"))
+    }
+    Ok(())
+}
+
+// Page-by-page, byte-for-byte stream-tree image equality ignoring only the
+// 8-byte page stamps (raw[8..16] and branch child ptr.stamp).
+fn streams_tree_image_equal(a: Arc[page_layout.Page], b: Arc[page_layout.Page]) -> bool {
+    if page_layout.totals(a) != page_layout.totals(b) {
+        return false
+    }
+    let ia = page_layout.image_of(a)
+    let ib = page_layout.image_of(b)
+    let ra = page_layout.payload(ia)
+    let rb = page_layout.payload(ib)
+    if list.len(ra) != list.len(rb)
+        || page_layout.level(ia) != page_layout.level(ib)
+        || page_layout.count(ia) != page_layout.count(ib) {
+        return false
+    }
+    if page_layout.level(ia) == 0u8 {
+        return list.slice(ra, 0, 8) == list.slice(rb, 0, 8)
+            && list.slice(ra, 16, list.len(ra)) == list.slice(rb, 16, list.len(rb))
+    }
+    let p_lo: u16 = list.word_le(ra, 4)
+    let prefix: u64 = int.widen(p_lo)
+    if list.slice(ra, 0, 8) != list.slice(rb, 0, 8)
+        || list.slice(ra, 16, 24 + prefix) != list.slice(rb, 16, 24 + prefix) {
+        return false
+    }
+    for slot in 0u64 .. page_layout.count(ia) {
+        let Some(ea) = page_layout.entry(ia, slot) else {
+            return false
+        }
+        let Some(eb) = page_layout.entry(ib, slot) else {
+            return false
+        }
+        if ea.key != eb.key {
+            return false
+        }
+        match (view ea.cell, view eb.cell) {
+            (Child(ba), Child(bb)) => {
+                if ba.rows != bb.rows || ba.charge != bb.charge {
+                    return false
+                }
+            },
+            _ => return false,
+        }
+        let Some(ca) = page_layout.child(a, slot) else {
+            return false
+        }
+        let Some(cb) = page_layout.child(b, slot) else {
+            return false
+        }
+        if !streams_tree_image_equal(ca, cb) {
+            return false
+        }
+    }
+    true
+}
+
+fn streams_rows_equal(a: Arc[page_layout.Page], b: Arc[page_layout.Page]) -> bool {
+    if page_layout.totals(a) != page_layout.totals(b) {
+        return false
+    }
+    let mut ca = page_layout.cursor_open(a, None, true, false)
+    let mut cb = page_layout.cursor_open(b, None, true, false)
+    while let Some(ra) = page_layout.cursor_next(mut ca) forever {
+        // Unbounded: walks every row in the finite test stream tree.
+        let Some(rb) = page_layout.cursor_next(mut cb) else {
+            return false
+        }
+        if ra.key != rb.key || ra.value != rb.value {
+            return false
+        }
+    }
+    option.is_none(page_layout.cursor_next(mut cb))
+}
+
+fn deep_copy_page(page: Arc[page_layout.Page]) -> Arc[page_layout.Page] {
+    let img = page_layout.image_of(page)
+    let copied = page_layout.copy_with_stamp(page, page_layout.stamp(img))
+    if page_layout.level(img) == 0u8 {
+        return take copied
+    }
+    let mut kids: List[page_layout.Slot] = list.with_capacity(page_layout.count(img))
+    for slot in 0u64 .. page_layout.count(img) {
+        let kid = option.unwrap(page_layout.child(page, slot))
+        list.push(mut kids, HotPage(deep_copy_page(kid)))
+    }
+    result.unwrap(result.unwrap(page_layout.with_slots(copied, take kids, list.new())))
+}
+
+fn multi_edit_stream_step(
+    mut db: Db,
+    mut full_replay: pager.JournalReplay,
+    owner: QueueOwner,
+    p: u64,
+    entry_key: Bytes,
+    reply_bytes: Bytes,
+    from_id: u64,
+    to_id: u64,
+    hold_snap: bool,
+) -> Result[(bool, u64), Error] waits {
+    let digest = request_digest(entry_key, types.key_word(p))
+    let reply_max = order.max(64u64, list.len(reply_bytes))
+    let QueueRun(
+        take complete,
+    ) = admit_queue(mut db, owner, p, digest, entry_key, reply_max)? else {
+        return Error(Missing("admit multi-edit stream step"))
+    }
+    let held: Option[Snapshot] = if hold_snap {
+        Some(snapshot(db))
+    } else {
+        None
+    }
+    let mut base_state = failure_result_from_rep(types
+        .capacity(state_with_delta(db, NoHolderChange)))?
+    base_state.tips[0u64]
+        .roots
+        .streams
+        .root = deep_copy_page(base_state.tips[0u64].roots.streams.root)
+    let base_next = pages.holder_next_node(db.holders)
+    let mut step_replay = failure_result_from_rep(pager.journal_replay(
+        take base_state,
+        base_next,
+        limits_to_rep(db.limits),
+    ))?
+    let payload = clone(reply_bytes)
+    let DraftedCall(
+        stage: take decided,
+        next_id: high,
+        ..,
+    ) = draft_call(
+        db,
+        complete,
+        next_call_info(db),
+        Plan(n_e: 262144, s_e: 1u64 << 28, reply_max: reply_max, trace: None),
+        None,
+        map.new(),
+        scoped fn(mut tx: Tx) -> Result[Bytes, Bytes] {
+            let a = match txn.fetch_logical(
+                tx.inner,
+                result.unwrap(catalog.logical_key(1, types.key_word(from_id))),
+                point_event,
+            ) {
+                Ok(Some(raw)) => decode_word(raw),
+                _ => return Error(b"from"),
+            }
+            let b = match txn.fetch_logical(
+                tx.inner,
+                result.unwrap(catalog.logical_key(1, types.key_word(to_id))),
+                point_event,
+            ) {
+                Ok(Some(raw)) => decode_word(raw),
+                _ => return Error(b"to"),
+            }
+            match put_bytes(mut tx, 1, types.key_word(from_id), types.key_word(a - 1)) {
+                Ok(()) => (),
+                Error(_) => return Error(b"put-from"),
+            }
+            match put_bytes(mut tx, 1, types.key_word(to_id), types.key_word(b + 1)) {
+                Ok(()) => Ok(clone(payload)),
+                Error(_) => Error(b"put-to"),
+            }
+        },
+    )
+    let Ran(take raw_ran) = take decided else {
+        return Error(Missing("multi-edit stream step did not draft"))
+    }
+    let mut ran = take raw_ran
+    let wire = {
+        let base_colls = pages.holder_heads(db.holders)[0u64].roots.collections
+        failure_result_from_rep(types
+            .capacity(encode_staged(
+            ran.info,
+            Some(view base_colls),
+            None,
+            None,
+            mut ran.edits,
+            ran.order,
+            pages.NO_FRAME_TAIL,
+            ran.replies,
+            ran.keyed,
+            1,
+            72,
+            FRAME_LIMIT,
+        )))?
+    }
+    let commit = journal_decode_commit("inline-stream-law", list.slice(wire, 16, list.len(wire)))?
+    let inline_used = match ran.inline_plan {
+        Some(plan) => match plan.streams {
+            InlineStreams(..) => true,
+            MaterializedStreams(_) => false,
+        },
+        None => false,
+    }
+    pages.set_next_node(mut db.holders, high)
+    let Ready(take accepted, take publication) = prepare_run_commit(mut db, 0, take ran)? else {
+        return Error(Missing("multi-edit stream step prepare_run_commit"))
+    }
+    let stream_shadows = match accepted.inline_plan {
+        Some(plan) => match plan.streams {
+            InlineStreams(streams, ..) => page_layout.inline_shadow_pages(streams),
+            MaterializedStreams(_) => 0u64,
+        },
+        None => 0u64,
+    }
+    let (Committed(_), _) = commit_prepared(mut db, 0, take accepted, take publication) else {
+        return Error(Missing("multi-edit stream step commit"))
+    }
+    free_stream_reservation(mut db, complete.stream, p, Some(complete.reservation))
+    let issue = queue_issue(db, owner, p)?
+    if !queue_issued(mut db, issue)? {
+        return Error(Missing("multi-edit stream step issue"))
+    }
+    failure_result_from_rep(txn.journal_apply_commit(
+        "inline-stream-law",
+        mut step_replay,
+        clone(commit),
+    ))?
+    failure_result_from_rep(txn.journal_apply_commit(
+        "inline-stream-law",
+        mut full_replay,
+        take commit,
+    ))?
+    let live_root = pages.holder_heads(db.holders)[0u64].roots.streams.root
+    let step_root = step_replay.state.tips[0u64].roots.streams.root
+    let full_root = full_replay.state.tips[0u64].roots.streams.root
+    if !failure_result_from_rep(pages.page_result(page_layout.canonical(live_root)))?
+        || !failure_result_from_rep(pages.page_result(page_layout.canonical(step_root)))? {
+        return Error(Missing("multi-edit stream root is not canonical"))
+    }
+    let (_, live_charge) = page_layout.totals(live_root)
+    if db.call_streams.place_bytes != live_charge {
+        return Error(Missing("multi-edit stream place_bytes drifted from tree totals"))
+    }
+    if inline_used {
+        if !streams_tree_image_equal(live_root, step_root) {
+            return Error(Missing("inline multi-edit stream image diverges from journal replay"))
+        }
+        if !hold_snap && stream_shadows != 0u64 {
+            return Error(Missing("unheld inline stream edit copied shadow pages"))
+        }
+        if hold_snap && stream_shadows == 0u64 {
+            return Error(Missing("held snapshot inline stream edit missed shadow copy"))
+        }
+    } else if !streams_rows_equal(live_root, step_root) {
+        return Error(Missing("fallback stream rows diverge from step replay"))
+    }
+    if !streams_rows_equal(live_root, full_root) {
+        return Error(Missing("live stream rows diverge from cumulative journal replay"))
+    }
+    if let Some(old_snap) = held {
+        if value_at(old_snap, from_id) == value_at(snapshot(db), from_id) {
+            return Error(Missing("held snapshot observed mutated head"))
+        }
+    }
+    Ok((inline_used, stream_shadows))
+}
+
+@test
+fn test_multi_edit_stream_inline_plan_and_replay_equivalence(c: Clock) -> Result[(), Error] waits {
+    let mut db = raw_test_db(c, 16777216)
+    for id in 1u64 ..= 4u64 {
+        if !put_one(mut db, id, 50000) {
+            return Error(Missing("seed multi-edit stream accounts"))
+        }
+    }
+    let birth = keyed_time(db)
+    let q0_name = law_stream_name(b"inline-q0", birth)
+    let q1_name = law_stream_name(b"inline-q1", birth)
+    let QueueReady(
+        q0,
+        None,
+        None,
+    ) = resume_queue(
+        mut db,
+        q0_name,
+        queue_binding([1u8; 16], [11u8; 16]),
+        1,
+        1,
+        None,
+        None,
+        true,
+    )? else {
+        return Error(Missing("open q0"))
+    }
+    let QueueReady(
+        q1,
+        None,
+        None,
+    ) = resume_queue(
+        mut db,
+        q1_name,
+        queue_binding([2u8; 16], [22u8; 16]),
+        1,
+        2,
+        None,
+        None,
+        true,
+    )? else {
+        return Error(Missing("open q1"))
+    }
+    let mut init_state = failure_result_from_rep(types
+        .capacity(state_with_delta(db, NoHolderChange)))?
+    init_state.tips[0u64]
+        .roots
+        .streams
+        .root = deep_copy_page(init_state.tips[0u64].roots.streams.root)
+    let mut full_replay = failure_result_from_rep(pager.journal_replay(
+        take init_state,
+        pages.holder_next_node(db.holders),
+        limits_to_rep(db.limits),
+    ))?
+    let short_entry: Bytes = clone(b"entry-short-key-0123")
+    let small_reply: Bytes = clone(b"\x00\x00\x00\x00")
+    // Phase A: Same-leaf multi-edit commits (header overwrite + entry insert,
+    // then header overwrite + 1..2 trim deletes + entry insert).
+    for p in 0u64 .. 3u64 {
+        let _ = multi_edit_stream_step(
+            mut db,
+            mut full_replay,
+            q0,
+            p,
+            short_entry,
+            small_reply,
+            1,
+            2,
+            false,
+        )?
+    }
+    // Single-leaf 2-edit commit (header + insert), unheld -> MUST take inline path with 0 shadows.
+    let (
+        hit_2_unheld,
+        _,
+    ) = multi_edit_stream_step(
+        mut db,
+        mut full_replay,
+        q0,
+        3,
+        short_entry,
+        small_reply,
+        1,
+        2,
+        false,
+    )?
+    if !hit_2_unheld {
+        return Error(Missing("same-leaf 2-edit stream commit did not take inline path"))
+    }
+    // Single-leaf 2-edit commit while holding a snapshot -> MUST take inline path with shadow copy.
+    let (
+        hit_2_held,
+        _,
+    ) = multi_edit_stream_step(
+        mut db,
+        mut full_replay,
+        q0,
+        4,
+        short_entry,
+        small_reply,
+        1,
+        2,
+        true,
+    )?
+    if !hit_2_held {
+        return Error(Missing("held same-leaf 2-edit stream commit did not take inline path"))
+    }
+    // Single-leaf 3-edit commit (header overwrite + 1 trim delete + entry insert).
+    if !queue_cursor(mut db, q0, Some(0u64))? {
+        return Error(Missing("ack q0 p=0"))
+    }
+    let (
+        hit_3_same,
+        _,
+    ) = multi_edit_stream_step(
+        mut db,
+        mut full_replay,
+        q0,
+        5,
+        short_entry,
+        small_reply,
+        1,
+        2,
+        false,
+    )?
+    if !hit_3_same {
+        return Error(Missing("same-leaf 3-edit (delete+insert+header) did not take inline path"))
+    }
+    // Single-leaf 4-edit commit (header overwrite + 2 trim deletes + entry insert).
+    if !queue_cursor(mut db, q0, Some(2u64))? {
+        return Error(Missing("ack q0 p=1..=2"))
+    }
+    let (
+        hit_4_same,
+        _,
+    ) = multi_edit_stream_step(
+        mut db,
+        mut full_replay,
+        q0,
+        6,
+        short_entry,
+        small_reply,
+        1,
+        2,
+        false,
+    )?
+    if !hit_4_same {
+        return Error(Missing("same-leaf 4-edit (2 deletes+insert+header) did not take inline path"))
+    }
+    // Phase B: Grow streams tree to multi-leaf (level >= 1) and test steady-state
+    // multi-leaf commits (header + trim delete + entry insert), splits, merges, and
+    // prefix-extension boundaries (p = 255 -> 256).
+    let long_entry: Bytes = clone(
+        b"local%2Fstore_bench_keynote2@1/main/transfer(mut store@1/store/Tx,Handles,Caller,Transfer)->Result[(),TransferError]0123456789ABCDEF\x01",
+    )
+    let mut p0 = 7u64
+    let mut p1 = 0u64
+    let mut fallback_hits = 0u64
+    // Fill q0 and q1 until the streams tree has level >= 1 (multiple leaves).
+    for _ in 0u64 .. 40u64 {
+        let (
+            h0,
+            _,
+        ) = multi_edit_stream_step(
+            mut db,
+            mut full_replay,
+            q0,
+            p0,
+            long_entry,
+            small_reply,
+            1,
+            2,
+            false,
+        )?
+        if !h0 {
+            fallback_hits += 1
+        }
+        p0 += 1
+        let (
+            h1,
+            _,
+        ) = multi_edit_stream_step(
+            mut db,
+            mut full_replay,
+            q1,
+            p1,
+            long_entry,
+            small_reply,
+            3,
+            4,
+            false,
+        )?
+        if !h1 {
+            fallback_hits += 1
+        }
+        p1 += 1
+    }
+    if page_layout
+        .level(page_layout.image_of(pages.holder_heads(db.holders)[0u64].roots.streams.root))
+        == 0u8 {
+        return Error(Missing("expected multi-leaf streams tree in Phase B"))
+    }
+    if fallback_hits == 0u64 {
+        return Error(Missing("expected leaf split fallbacks while growing streams tree"))
+    }
+    // Run steady-state multi-leaf transfers with 1-by-1 trims AND verify high inline hit rate.
+    let mut multi_leaf_inline = 0u64
+    let mut multi_leaf_fallback = 0u64
+    let mut ack0 = 3u64
+    let mut ack1 = 0u64
+    for step in 0u64 .. 48u64 {
+        if !queue_cursor(mut db, q0, Some(ack0))? {
+            return Error(Missing("advance q0 cursor"))
+        }
+        ack0 += 1
+        let (
+            h0,
+            _,
+        ) = multi_edit_stream_step(
+            mut db,
+            mut full_replay,
+            q0,
+            p0,
+            long_entry,
+            small_reply,
+            1,
+            2,
+            step % 11 == 0,
+        )?
+        if h0 {
+            multi_leaf_inline += 1
+        } else {
+            multi_leaf_fallback += 1
+        }
+        p0 += 1
+        if !queue_cursor(mut db, q1, Some(ack1))? {
+            return Error(Missing("advance q1 cursor"))
+        }
+        ack1 += 1
+        let (
+            h1,
+            _,
+        ) = multi_edit_stream_step(
+            mut db,
+            mut full_replay,
+            q1,
+            p1,
+            long_entry,
+            small_reply,
+            3,
+            4,
+            false,
+        )?
+        if h1 {
+            multi_leaf_inline += 1
+        } else {
+            multi_leaf_fallback += 1
+        }
+        p1 += 1
+    }
+    // At least 70% of steady-state multi-leaf transfers must take the inline path,
+    // and split/merge boundary commits must still fall back cleanly.
+    if multi_leaf_inline * 10u64 < (multi_leaf_inline + multi_leaf_fallback) * 7u64 {
+        return Error(Missing("multi-leaf inline hit rate below 70%"))
+    }
+    if multi_leaf_fallback == 0u64 {
+        return Error(Missing("expected at least one split/merge fallback during steady state"))
+    }
+    // Phase C: Oversize (> 1024 B inline limit) stream reply MUST fall back cleanly.
+    let mut big_reply: Bytes = list.new()
+    list.fill(mut big_reply, 1200u64, 0x42u8)
+    let (
+        big_inline,
+        _,
+    ) = multi_edit_stream_step(
+        mut db,
+        mut full_replay,
+        q0,
+        p0,
+        short_entry,
+        big_reply,
+        1,
+        2,
+        false,
+    )?
+    if big_inline {
+        return Error(Missing("oversize (> 1024 B) stream reply must fall back"))
+    }
+    p0 += 1
+    // Phase D: Push q0 past p = 255 -> 256 boundary with trailing trims so prefix-extension
+    // (deleting p=255 leaving p=256.. in one leaf) is exercised and stays canonical.
+    while p0 <= 270u64 limit 280u64 {
+        if p0 >= 64u64 && p0 - 64u64 >= ack0 {
+            if !queue_cursor(mut db, q0, Some(p0 - 64u64))? {
+                return Error(Missing("advance q0 past 256 boundary"))
+            }
+            ack0 = p0 - 64u64 + 1
+        }
+        let _ = multi_edit_stream_step(
+            mut db,
+            mut full_replay,
+            q0,
+            p0,
+            long_entry,
+            small_reply,
+            1,
+            2,
+            false,
+        )?
+        p0 += 1
+    }
+    // Trim right across p = 255 -> 256 so slot 0 deletion triggers prefix extension.
+    if !queue_cursor(mut db, q0, Some(255u64))? {
+        return Error(Missing("ack q0 through 255"))
+    }
+    let _ = multi_edit_stream_step(
+        mut db,
+        mut full_replay,
+        q0,
+        p0,
+        long_entry,
+        small_reply,
+        1,
+        2,
+        false,
+    )?
+    // Phase E: Randomized multi-edit stress (resizing overwrites, same-width overwrites,
+    // inserts in same gap, boundary deletes, multi-leaf & same-leaf) against sequential
+    // page_layout.insert/remove + canonicalize (the exact journal_apply_streams oracle).
+    let mut tree = pages.new_page_tree(Unprefixed, 1024)
+    let mut ids = 1u64
+    let mut rng = 0x517cc1b727220a95u64
+    // Seed initial multi-leaf stream tree with 64 rows across several prefixes.
+    for i in 0u64 .. 64u64 {
+        let mut k: Bytes = list.with_capacity(12)
+        list.push(mut k, int.truncate(i / 16u64))
+        list.push(mut k, 0x10u8)
+        list.put_word_be(mut k, i * 4u64)
+        let mut v: Bytes = list.with_capacity(140)
+        list.fill(mut v, 140u64, int.truncate((i * 7u64) % 251u64))
+        failure_result_from_rep(pages.put_page_row(mut tree, k, v, 0, mut ids))?
+    }
+    failure_result_from_rep(pages.canonical_tree(mut tree))?
+    let mut stress_inline_hits = 0u64
+    let mut stress_fallbacks = 0u64
+    for round in 0u64 .. 160u64 {
+        let mut ops = pages.new_data_rows()
+        let mut used: List[Bytes] = list.new()
+        let op_count = 2u64 + (round % 4u64)
+        for _ in 0u64 .. op_count {
+            rng = int.wrapping_add(
+                int.wrapping_mul(rng, 6364136223846793005u64),
+                1442695040888963407u64,
+            )
+            let bucket = (rng >> 16u64) % 4u64
+            let slot_id = (rng >> 24u64) % 72u64
+            let mut k: Bytes = list.with_capacity(12)
+            list.push(mut k, int.truncate(bucket))
+            list.push(mut k, 0x10u8)
+            list.put_word_be(mut k, bucket * 64u64 + slot_id)
+            let mut dup = false
+            for prev in used {
+                if prev == k {
+                    dup = true
+                }
+            }
+            if dup {
+                continue
+            }
+            list.push(mut used, clone(k))
+            let mode = (rng >> 40u64) % 5u64
+            let staged: Option[format.StagedValue] = if mode == 0u64 {
+                None
+            } else {
+                // Mix same-width (140 B), shrinking (24 B), growing (220 B), and huge (1100 B).
+                let width = if mode == 1u64 {
+                    140u64
+                } else if mode == 2u64 {
+                    24u64
+                } else if mode == 3u64 {
+                    220u64
+                } else if (rng >> 48u64) % 16u64 == 0u64 {
+                    1100u64
+                } else {
+                    88u64
+                }
+                let mut v: Bytes = list.with_capacity(width)
+                list.fill(mut v, width, int.truncate((round + mode) % 251u64))
+                Some(pages.stage_value(take v, tree.inline))
+            }
+            pages.push_data_row(
+                mut ops,
+                format.DataOp(key: take k, value: take staged, trim: None, prior: None),
+            )
+        }
+        let order = failure_result_from_rep(types.capacity(pages.data_order(ops)))?
+        let mut oracle = pages.share_page_tree(tree)
+        oracle.root = deep_copy_page(oracle.root)
+        let mut oracle_ids = ids
+        for i in 0u64 .. pages.data_row_count(ops) {
+            let row = pager.ordered_row(ops, order, i)
+            match view row.value {
+                Some(
+                    raw,
+                ) => failure_result_from_rep(pages.put_page_row(
+                    mut oracle,
+                    row.key,
+                    format.staged_bytes(raw),
+                    0,
+                    mut oracle_ids,
+                ))?,
+                None => {
+                    let _ = failure_result_from_rep(pages.remove_page_row(
+                        mut oracle,
+                        row.key,
+                        0,
+                        mut oracle_ids,
+                    ))?
+                },
+            }
+        }
+        failure_result_from_rep(pages.canonical_tree(mut oracle))?
+        let mut plan = page_layout.inline_plan(0)
+        let mut charge_bytes = 0u64
+        let mut ok_inline = true
+        for i in 0u64 .. pages.data_row_count(ops) {
+            let row = pager.ordered_row(ops, order, i)
+            let val: Option[View[Bytes]] = match view row.value {
+                Some(raw) => Some(format.staged_bytes(raw)),
+                None => None,
+            }
+            if !page_layout.plan_inline_row(
+                mut plan,
+                tree.root,
+                b"",
+                row.key,
+                val,
+                tree.inline,
+                i,
+                false,
+                false,
+                None,
+                mut charge_bytes,
+            ) {
+                ok_inline = false
+                break
+            }
+        }
+        if ok_inline && !page_layout.inline_plan_canonical(plan) {
+            ok_inline = false
+        }
+        if ok_inline {
+            stress_inline_hits += 1
+            failure_result_from_rep(pages
+                .page_result(page_layout.stamp_inline_plan(mut plan, mut ids)))?
+            failure_result_from_rep(types.capacity(txn.reserve_inline_tree(mut tree, mut plan)))?
+            txn.install_inline_tree(mut tree, mut plan, ops, order)
+            if !failure_result_from_rep(pages.page_result(page_layout.canonical(tree.root)))? {
+                return Error(Missing("stress inline tree lost canonical form"))
+            }
+            if !streams_tree_image_equal(tree.root, oracle.root) {
+                return Error(Missing(
+                    "stress inline multi-edit image diverged from sequential replay at round \(round)",
+                ))
+            }
+        } else {
+            stress_fallbacks += 1
+            tree = take oracle
+            ids = oracle_ids
+        }
+    }
+    if stress_inline_hits < 60u64 || stress_fallbacks == 0u64 {
+        return Error(Missing("stress loop did not exercise both inline hits and fallbacks"))
     }
     Ok(())
 }

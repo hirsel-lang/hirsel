@@ -18,12 +18,13 @@ fn put32(mut raw: Bytes, at: u64, n: u64) noalloc {
     list.set_word_le(mut raw, at, word)
 }
 
-// What an inline write needs from its leaf. None sends the write to the
-// copying path; rewrite marks a same-width value written over in place.
+// What an inline write or delete needs from its leaf. None sends the edit to
+// the copying path; rewrite marks a same-width value written over in place.
 pub type Fit {
     slot: u64,
     hit: bool,
     rewrite: bool,
+    delete: bool,
     old_size: u64,
     old_rows: u64,
     old_charge: u64,
@@ -39,10 +40,18 @@ pub fn leaf_fit(
     hit: bool,
     previous_at: u64,
     has_sibling: bool,
+    cur_count: u64,
+    cur_heap: u64,
     target: u64,
     private_max: u64,
 ) -> Option[Fit] noalloc {
     let raw = page_layout.payload(image)
+    let orig_count = page_layout.count(image)
+    if orig_count == 0 {
+        return None
+    }
+    let orig_heap = u32_at(raw, 16)
+    let adjusted_slot = slot + cur_count - orig_count
     let value_width = list.len(data)
     if hit {
         let at = previous_at
@@ -53,24 +62,20 @@ pub fn leaf_fit(
         let previous = u16_at(raw, value + 1)
         if previous == value_width {
             return Some(Fit(
-                slot: slot,
+                slot: adjusted_slot,
                 hit: true,
                 rewrite: true,
+                delete: false,
                 old_size: 0,
                 old_rows: 0,
                 old_charge: 0,
                 charge: 0,
-                needed: value + 3,
+                needed: value + 3 + cur_heap - orig_heap,
             ))
-        }
-        if has_sibling
-            && value_width < previous
-            && list.len(raw) - previous + value_width < target / 4 {
-            return None
         }
         let p = u16_at(raw, 4)
         let key_width = list.len(key)
-        if key_width < p || page_layout.count(image) == 0 {
+        if key_width < p {
             return None
         }
         if list.compare_bytes(
@@ -86,16 +91,20 @@ pub fn leaf_fit(
             0u64
         }
         let old_size = value - at + 3 + previous
-        let total = page_layout.count(image)
         let suffix = key_width - p
-        let needed = u32_at(raw, 16) + 5 + suffix + value_width + 2 * total - old_size
-        if needed > private_max || !page_layout.legal(0, total, needed) {
+        let new_size = 5 + suffix + value_width
+        let needed = cur_heap + new_size - old_size + 2 * cur_count
+        if has_sibling && value_width < previous && needed < target / 4 {
+            return None
+        }
+        if needed > private_max || !page_layout.legal(0, cur_count, needed) {
             return None
         }
         return Some(Fit(
-            slot: slot,
+            slot: adjusted_slot,
             hit: true,
             rewrite: false,
+            delete: false,
             old_size: old_size,
             old_rows: 1u64,
             old_charge: page_layout.row_charge(key_width + domain_extra, previous),
@@ -106,7 +115,7 @@ pub fn leaf_fit(
     let p = u16_at(raw, 4)
     let key_width = list.len(key)
     // An empty leaf's first key takes the whole key as its prefix.
-    if key_width < p || page_layout.count(image) == 0 {
+    if key_width < p {
         return None
     }
     if list.compare_bytes(
@@ -121,22 +130,75 @@ pub fn leaf_fit(
     } else {
         0u64
     }
-    let total = page_layout.count(image) + 1
+    let total = cur_count + 1
     // The leaf is canonical, so its size after the write is its length with
     // the entry's new width in place of its old one.
     let suffix = key_width - p
-    let needed = u32_at(raw, 16) + 5 + suffix + value_width + 2 * total
+    let needed = cur_heap + 5 + suffix + value_width + 2 * total
     if needed > private_max || !page_layout.legal(0, total, needed) {
         return None
     }
     Some(Fit(
-        slot: slot,
+        slot: adjusted_slot,
         hit: false,
         rewrite: false,
+        delete: false,
         old_size: 0,
         old_rows: 0,
         old_charge: 0,
         charge: page_layout.row_charge(key_width + domain_extra, value_width),
+        needed: needed,
+    ))
+}
+
+pub fn leaf_delete_fit(
+    image: page_layout.Image,
+    slot: u64,
+    previous_at: u64,
+    has_sibling: bool,
+    cur_count: u64,
+    cur_heap: u64,
+    target: u64,
+    private_max: u64,
+) -> Option[Fit] noalloc {
+    let raw = page_layout.payload(image)
+    let orig_count = page_layout.count(image)
+    if orig_count == 0 || cur_count <= 1 {
+        return None
+    }
+    let at = previous_at
+    let suffix = u16_at(raw, at)
+    let value = at + 2 + suffix
+    if raw[value] != 0 {
+        return None
+    }
+    let previous = u16_at(raw, value + 1)
+    let old_size = value - at + 3 + previous
+    let total = cur_count - 1
+    let needed = cur_heap - old_size + 2 * total
+    if has_sibling && needed < target / 4 {
+        return None
+    }
+    if needed > private_max || !page_layout.legal(0, total, needed) {
+        return None
+    }
+    let p = u16_at(raw, 4)
+    let key_width = p + suffix
+    let domain_extra = if page_layout.key_domain(image) == Collection {
+        4u64
+    } else {
+        0u64
+    }
+    let adjusted_slot = slot + cur_count - orig_count
+    Some(Fit(
+        slot: adjusted_slot,
+        hit: true,
+        rewrite: false,
+        delete: true,
+        old_size: old_size,
+        old_rows: 1u64,
+        old_charge: page_layout.row_charge(key_width + domain_extra, previous),
+        charge: 0,
         needed: needed,
     ))
 }
@@ -267,6 +329,37 @@ pub fn write(mut raw: Bytes, key: Bytes, data: Bytes, fit: Fit) {
     raw[value] = 0
     put16(mut raw, value + 1, value_width)
     list.copy_from_slice(mut raw, value + 3, data)
+}
+
+/// Remove an inline entry from a canonical leaf, keeping the leaf canonical
+/// with zero dead space and entries packed in slot order.
+pub fn delete_canonical(mut raw: Bytes, fit: Fit) {
+    let n = u16_at(raw, 2)
+    let old_len = list.len(raw)
+    let heap = old_len - 2 * n
+    let slot = fit.slot
+    let old_size = fit.old_size
+    let at = u16_at(raw, heap + 2 * slot)
+    let tail = at + old_size
+    let new_heap = heap - old_size
+    let total = n - 1
+    if tail < heap {
+        list.copy_within(mut raw, tail, at, heap - tail)
+    }
+    if slot != 0 {
+        list.copy_within(mut raw, heap, new_heap, 2 * slot)
+    }
+    if slot + 1 < n {
+        list.copy_within(mut raw, heap + 2 * slot + 2, new_heap + 2 * slot, 2 * (n - slot - 1))
+    }
+    list.truncate(mut raw, fit.needed)
+    for i in slot .. total {
+        let field = new_heap + 2 * i
+        let offset = u16_at(raw, field)
+        put16(mut raw, field, offset - old_size)
+    }
+    put16(mut raw, 2, total)
+    put32(mut raw, 16, new_heap)
 }
 
 /// Borrow the common prefix and suffix at a valid leaf slot.
