@@ -90,13 +90,19 @@ pub(crate) fn recording_active(provider: Option<&Provider>) -> bool {
 
 /// # Safety
 /// `rules_id` is zero or a live `Rules` handle for this run.
-pub(crate) unsafe fn udp_rules_id(rules_id: u64, recv_bytes: u32, send_bytes: u32) -> Option<u64> {
+pub(crate) unsafe fn udp_rules_id(
+    rules_id: u64,
+    recv_bytes: u32,
+    send_bytes: u32,
+    busy_poll_us: u32,
+    stamps: Option<hirsel_core_net::tcp_options::TimestampConfig>,
+) -> Option<u64> {
     if rules_id == 0 {
         return None;
     }
     let rules_ref = unsafe { Rules::from_handle(rules_id) };
     if let Some(ceiling) = rules_ref.ceiling()
-        && !ceiling.permits_udp(recv_bytes, send_bytes, 0, None)
+        && !ceiling.permits_udp(recv_bytes, send_bytes, busy_poll_us, stamps)
     {
         return None;
     }

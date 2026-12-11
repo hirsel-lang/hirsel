@@ -3,6 +3,7 @@ use std::num::NonZeroU16;
 
 use hirsel_core_net::{
     AddressDirection, GrantRule, Ip,
+    tcp_options::{RxStamp, StampQuality, TimestampDomain, UdpOptionsAbi, encode_udp_stamps_flags},
     udp::{self, BindDenial, Options, Packet, SendRefusal, TxPacket, UdpRules},
 };
 
@@ -18,10 +19,18 @@ const SOCKETS: u64 = 17;
 const PACKETS: u64 = 18;
 
 const PORT_UDP: u8 = 11;
-// UdpTx, UdpPacket and UdpStaged share this variant layout. The two
-// u64 fields precede the Addr, followed by each variant's byte fields.
-const PACKET_SIZE: u64 = 48;
-const PACKET_ADDR: u64 = 24;
+// `UdpTx` keeps its 48-byte variant layout: tag at 0, two u64s at 8/16, Addr at 24, ecn/dscp at 44/45.
+const TX_SIZE: u64 = 48;
+const TX_ADDR: u64 = 24;
+const TX_FLAGS: u64 = TX_ADDR + Ip::SIZE as u64 + 2;
+// `UdpPacket` and `UdpStaged` share a 64-byte variant layout:
+// tag at 0, `stamp: Option[RxStamp]` (align 8, size 16) at 8, two u64s at 24/32,
+// `peer: Addr` (align 2, size 20) at 40, then byte fields at 60/61.
+const PACKET_SIZE: u64 = 64;
+const PACKET_STAMP: u64 = 8;
+const PACKET_W0: u64 = 24;
+const PACKET_W1: u64 = 32;
+const PACKET_ADDR: u64 = 40;
 const PACKET_FLAGS: u64 = PACKET_ADDR + Ip::SIZE as u64 + 2;
 
 pub(super) fn packet_charge(count: u64) -> u64 {
@@ -189,23 +198,34 @@ impl Machine<'_> {
             return Ok(error(op, 1, 0));
         };
         let group = if op == HostOp::UdpBindGroup {
-            let count = a[9] as u16;
-            let spare = self.load(a[11] + 16, 8) - self.load(a[11] + 8, 8);
-            if count < 2 || a[10] > 1 || spare < u64::from(count) {
+            let count = a[6] as u16;
+            let spare = self.load(a[8] + 16, 8) - self.load(a[8] + 8, 8);
+            if count < 2 || a[7] > 1 || spare < u64::from(count) {
                 return Ok(error(op, 1, 0));
             }
             NonZeroU16::new(count)
         } else {
             None
         };
-        let op_args = if open { &a[2..6] } else { &a[5..9] };
-        let [slots, slot_bytes, recv_bytes, send_bytes] =
-            std::array::from_fn(|i| op_args[i] as u32);
-        let Some(options) = Options::new(slots, slot_bytes, recv_bytes, send_bytes) else {
+        let opts_ptr = if open { a[2] } else { a[5] };
+        let abi = UdpOptionsAbi {
+            words: [
+                self.load(opts_ptr, 8),
+                self.load(opts_ptr + 8, 8),
+                self.load(opts_ptr + 16, 8),
+                self.load(opts_ptr + 24, 8),
+            ],
+        };
+        let Some((options, _stamp_clock)) = abi.decode() else {
             return Ok(error(op, 8, 22));
         };
         if let Some(&ceiling) = self.host.world.network.ceilings.get(&a[0])
-            && !ceiling.permits_udp(recv_bytes, send_bytes, 0, None)
+            && !ceiling.permits_udp(
+                options.recv_bytes(),
+                options.send_bytes(),
+                options.busy_poll_us(),
+                options.stamps(),
+            )
         {
             return Ok(error(op, 1, 0));
         }
@@ -251,12 +271,23 @@ impl Machine<'_> {
         });
         let mut words = [0; 11];
         if open {
-            words[..6].copy_from_slice(&[OPEN, a[1], a[2], a[3], a[4], a[5]]);
+            words[..8].copy_from_slice(&[
+                OPEN,
+                a[1],
+                options.slots() as u64,
+                options.slot_bytes() as u64,
+                u64::from(options.recv_bytes()),
+                u64::from(options.send_bytes()),
+                u64::from(options.busy_poll_us()),
+                u64::from(encode_udp_stamps_flags(options.stamps())),
+            ]);
         } else {
             words[0] = BIND;
-            words[1..9].copy_from_slice(&a[1..9]);
+            words[1..5].copy_from_slice(&a[1..5]);
+            words[5..8].copy_from_slice(&abi.net_op_words());
+            words[8] = 0;
             words[9] = count;
-            words[10] = group.map_or(0, |_| a[10]);
+            words[10] = group.map_or(0, |_| a[7]);
         }
         let candidates = if !open && addr.port() == 0 {
             config
@@ -280,7 +311,7 @@ impl Machine<'_> {
             let mut call = PortCall::new(t.k, words);
             call.udp = Some(Call::Create {
                 config: Arc::clone(&config),
-                output: group.map(|_| a[11]),
+                output: group.map(|_| a[8]),
             });
             row = self.port_request(t, port, call, true, &mut None, None);
             if !matches!(&row, Ok(row) if row[1] == 4) {
@@ -337,13 +368,13 @@ impl Machine<'_> {
                 let data = self.load(a[2], 8);
                 self.take_steps(t, udp::send_entry_steps(count))?;
                 let packets = (0..count).map(|i| {
-                    let at = data + i * PACKET_SIZE;
+                    let at = data + i * TX_SIZE;
                     TxPacket {
-                        to: self.udp_addr(at + PACKET_ADDR),
+                        to: self.udp_addr(at + TX_ADDR),
                         at: self.load(at + 8, 8),
                         len: self.load(at + 16, 8),
-                        ecn: self.load(at + PACKET_FLAGS, 1) as u8,
-                        dscp: self.load(at + PACKET_FLAGS + 1, 1) as u8,
+                        ecn: self.load(at + TX_FLAGS, 1) as u8,
+                        dscp: self.load(at + TX_FLAGS + 1, 1) as u8,
                     }
                 });
                 let byte_steps =
@@ -429,11 +460,26 @@ impl Machine<'_> {
         let records = (0..count)
             .map(|i| {
                 let at = data + i * PACKET_SIZE;
+                let ns = self.load(at + PACKET_STAMP, 8);
+                let dom_or_none = self.load(at + PACKET_STAMP + 8, 1) as u8;
+                let qual = self.load(at + PACKET_STAMP + 9, 1) as u8;
+                let stamp = if dom_or_none == 2 {
+                    None
+                } else {
+                    TimestampDomain::from_tag(dom_or_none)
+                        .zip(StampQuality::from_tag(qual))
+                        .map(|(domain, quality)| RxStamp {
+                            domain,
+                            quality,
+                            ns,
+                        })
+                };
                 Packet {
                     peer: self.udp_addr(at + PACKET_ADDR),
-                    len: self.load(at + 8, 8),
-                    appended: self.load(at + 16, 8),
+                    len: self.load(at + PACKET_W0, 8),
+                    appended: self.load(at + PACKET_W1, 8),
                     ecn: self.load(at + PACKET_FLAGS, 1) as u8,
+                    stamp,
                 }
             })
             .collect::<Vec<_>>();
@@ -658,8 +704,20 @@ impl Machine<'_> {
             }
             let entry = array + (len + count) * PACKET_SIZE;
             self.store(entry, 1, 0);
-            self.store(entry + 8, 8, at);
-            self.store(entry + 16, 8, packet.len);
+            match packet.stamp {
+                None => {
+                    self.store(entry + PACKET_STAMP, 8, 0);
+                    self.store(entry + PACKET_STAMP + 8, 1, 2);
+                    self.store(entry + PACKET_STAMP + 9, 1, 0);
+                }
+                Some(stamp) => {
+                    self.store(entry + PACKET_STAMP, 8, stamp.ns);
+                    self.store(entry + PACKET_STAMP + 8, 1, stamp.domain as u64);
+                    self.store(entry + PACKET_STAMP + 9, 1, stamp.quality as u64);
+                }
+            }
+            self.store(entry + PACKET_W0, 8, at);
+            self.store(entry + PACKET_W1, 8, packet.len);
             self.put(
                 entry + PACKET_ADDR,
                 &Ip::from(packet.peer.ip()).layout_bytes(),

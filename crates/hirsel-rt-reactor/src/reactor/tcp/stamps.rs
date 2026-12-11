@@ -6,17 +6,27 @@ use hirsel_core_net::tcp_options::{StampQuality, TimestampDomain, TxStage};
 use std::{io, mem::size_of, ptr};
 
 #[cfg(target_os = "linux")]
-const SO_TIMESTAMPING: i32 = 37;
+pub(crate) const SO_TIMESTAMPING: i32 = 37;
 #[cfg(target_os = "linux")]
-const SCM_TIMESTAMPING: i32 = 37;
+pub(crate) const SCM_TIMESTAMPING: i32 = 37;
 #[cfg(target_os = "linux")]
 const SOF_TIMESTAMPING_TX_HARDWARE: u32 = 1 << 0;
 #[cfg(target_os = "linux")]
 const SOF_TIMESTAMPING_TX_SOFTWARE: u32 = 1 << 1;
 #[cfg(target_os = "linux")]
+pub(crate) const SOF_TIMESTAMPING_RX_HARDWARE: u32 = 1 << 2;
+#[cfg(target_os = "linux")]
+pub(crate) const SOF_TIMESTAMPING_RX_SOFTWARE: u32 = 1 << 3;
+#[cfg(target_os = "linux")]
+pub(crate) const SOF_TIMESTAMPING_SOFTWARE: u32 = 1 << 4;
+#[cfg(target_os = "linux")]
+pub(crate) const SOF_TIMESTAMPING_RAW_HARDWARE: u32 = 1 << 6;
+#[cfg(target_os = "linux")]
 const SOF_TIMESTAMPING_TX_SCHED: u32 = 1 << 8;
 #[cfg(target_os = "linux")]
 const SOF_TIMESTAMPING_TX_ACK: u32 = 1 << 9;
+#[cfg(target_os = "linux")]
+pub(crate) const SOF_TIMESTAMPING_OPT_TSONLY: u32 = 1 << 11;
 
 #[cfg(target_os = "linux")]
 const SO_EE_ORIGIN_TIMESTAMPING: u8 = 4;
@@ -50,13 +60,22 @@ union ErrqCmsgBuf {
 
 #[cfg(target_os = "linux")]
 #[inline]
-fn timespec_to_ns(ts: libc::timespec) -> Option<u64> {
+pub(crate) fn timespec_to_ns(ts: libc::timespec) -> Option<u64> {
     if ts.tv_sec < 0 || ts.tv_nsec < 0 || (ts.tv_sec == 0 && ts.tv_nsec == 0) {
         return None;
     }
     (ts.tv_sec as u64)
         .checked_mul(1_000_000_000)?
         .checked_add(ts.tv_nsec as u64)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn parse_scm_timestamping_bytes(value: &[u8]) -> Option<[libc::timespec; 3]> {
+    if value.len() < size_of::<[libc::timespec; 3]>() {
+        return None;
+    }
+    // SAFETY: `value` has at least `size_of::<[libc::timespec; 3]>()` readable bytes.
+    Some(unsafe { ptr::read_unaligned(value.as_ptr().cast::<[libc::timespec; 3]>()) })
 }
 
 #[cfg(target_os = "linux")]

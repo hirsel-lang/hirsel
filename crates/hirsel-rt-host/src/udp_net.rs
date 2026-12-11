@@ -8,6 +8,7 @@ pub mod record;
 pub mod served;
 #[cfg(feature = "sim-world")]
 mod sim_world;
+mod stamps;
 #[cfg(all(feature = "sim-world", feature = "unit-check"))]
 pub use sim_world::insert_sim_world_udp_for_test;
 
@@ -304,61 +305,7 @@ impl Transfer {
     }
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct CoreAddr {
-    ip: hirsel_core_net::Ip,
-    port: u16,
-}
-
-impl From<CoreAddr> for SocketAddr {
-    fn from(address: CoreAddr) -> Self {
-        SocketAddr::new(address.ip.into(), address.port)
-    }
-}
-
-impl From<SocketAddr> for CoreAddr {
-    fn from(address: SocketAddr) -> Self {
-        Self {
-            ip: address.ip().into(),
-            port: address.port(),
-        }
-    }
-}
-
-// The packet types are single-case Core variants with aligned payloads.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct TxCarrier {
-    case: u8,
-    at: u64,
-    len: u64,
-    to: CoreAddr,
-    ecn: u8,
-    dscp: u8,
-}
-
-impl From<TxCarrier> for TxPacket {
-    fn from(packet: TxCarrier) -> Self {
-        Self {
-            to: packet.to.into(),
-            at: packet.at,
-            len: packet.len,
-            ecn: packet.ecn,
-            dscp: packet.dscp,
-        }
-    }
-}
-
-#[repr(C)]
-struct PacketCarrier {
-    case: u8,
-    at: u64,
-    len: u64,
-    peer: CoreAddr,
-    truncated: bool,
-    ecn: u8,
-}
+use stamps::{CoreAddr, PacketCarrier, TxCarrier};
 
 pub struct Operations {
     pub(crate) step: unsafe fn(*mut Request, u64) -> Step,
@@ -691,10 +638,7 @@ impl Call {
 
 struct Creation {
     endpoint: Address,
-    slots: u32,
-    slot_bytes: u32,
-    recv_bytes: u32,
-    send_bytes: u32,
+    options: hirsel_core_net::tcp_options::UdpOptionsAbi,
     group: Option<(NonZeroU16, Steer)>,
     output: *mut Buffer,
 }
@@ -708,15 +652,12 @@ unsafe fn create(
 ) -> AddressOutcome {
     let Creation {
         endpoint,
-        slots,
-        slot_bytes,
-        recv_bytes,
-        send_bytes,
+        options: opts_abi,
         group,
         output,
     } = create;
     let fail = |outcome| AddressOutcome::new(outcome, Address::default());
-    let Some(options) = Options::new(slots, slot_bytes, recv_bytes, send_bytes) else {
+    let Some((options, _stamp_clock)) = opts_abi.decode() else {
         return fail(error(libc::EINVAL));
     };
     if endpoint.family > 1 {
@@ -751,9 +692,18 @@ unsafe fn create(
         };
         #[cfg(not(feature = "record"))]
         let rules_id = handle;
-        let Some(rules_id) = crate::net::udp_rules_id(rules_id, recv_bytes, send_bytes) else {
+        let Some(rules_id) = crate::net::udp_rules_id(
+            rules_id,
+            options.recv_bytes(),
+            options.send_bytes(),
+            options.busy_poll_us(),
+            options.stamps(),
+        ) else {
             return fail(DENIED);
         };
+        if let Err(outcome) = stamps::check_recording_gate(served, &provider, options) {
+            return fail(outcome);
+        }
         let measure_ingress = match hirsel_rt_reactor::udp_settings() {
             Ok(settings) => settings.ingress_measure,
             Err(problem) => return fail(transport(problem)),

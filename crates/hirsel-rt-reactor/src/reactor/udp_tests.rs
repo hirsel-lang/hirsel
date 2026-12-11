@@ -370,3 +370,149 @@ fn udp_send_writes_dscp_above_ecn_per_packet() {
     }
     assert_eq!(classes, [46 << 2 | 1, 46 << 2 | 1, 1, 63 << 2 | 1]);
 }
+
+/// P3 S5 UDP symmetry: `SO_TIMESTAMPING` on Linux (`recvmmsg` cmsg) delivers `Software`/`Exact`
+/// for uncoalesced datagrams, `Software`/`Coalesced` for `UDP_GRO` trains, `Hardware`/`Unavailable`
+/// (zero fallback to `ts[0]`) on loopback, and `None` on unstamped sockets. Also verifies
+/// `member_queue` preserves `Option<RxStamp>` end to end.
+#[test]
+fn udp_receive_captures_rx_stamps_and_member_queue_preserves_stamp() {
+    use crate::udp::{
+        Captured, Options, ReceivePool, Socket, TurnBudget, TxPacket, Window, member_queue,
+    };
+    use hirsel_core_net::tcp_options::{
+        RxStamp, StampQuality, TimestampConfig, TimestampDomain, TimestampMask,
+    };
+
+    let loopback = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
+    let plain_opts = Options::new(2, 1_536, 0, 0).unwrap();
+    let sw_stamps = Some(TimestampConfig {
+        domain: TimestampDomain::Software,
+        mask: TimestampMask {
+            rx: true,
+            ..TimestampMask::default()
+        },
+    });
+    let sw_opts = Options::with_tuning(2, 65_792, 0, 0, 0, sw_stamps).unwrap();
+
+    let sender = Socket::open(false, plain_opts).unwrap();
+    sender.bind(loopback).unwrap();
+    let receiver = Socket::open(false, sw_opts).unwrap();
+    let to = receiver.bind(loopback).unwrap();
+
+    // 1. Single uncoalesced datagram -> Software + Exact + ns > 0.
+    let single = TxPacket {
+        to,
+        at: 0,
+        len: 32,
+        ecn: 0,
+        dscp: 0,
+    };
+    assert_eq!(
+        sender.send_window(&[0xab; 32], &[single]).unwrap(),
+        Window::Sent(1)
+    );
+    let mut pool = ReceivePool::new(sw_opts).unwrap();
+    let budget = TurnBudget::default();
+    assert_eq!(pool.read_arrived(&receiver, &budget, 1).unwrap(), 1);
+    let Some(Captured::Datagram { stamp, payload, .. }) = pool.front() else {
+        panic!("missing stamped datagram");
+    };
+    assert_eq!(payload, &[0xab; 32]);
+    let rx = stamp.expect("Software RX stamp must be populated");
+    assert_eq!(rx.domain, TimestampDomain::Software);
+    assert_eq!(rx.quality, StampQuality::Exact);
+    assert!(
+        rx.ns > 0,
+        "software RX stamp must be positive wall-clock ns"
+    );
+    pool.advance();
+
+    // 2. Linux UDP_GRO coalesced train -> Software + Coalesced + ns > 0.
+    #[cfg(target_os = "linux")]
+    {
+        let data = [[0x41; 1200], [0x42; 1200]].concat();
+        let train = [
+            TxPacket {
+                to,
+                at: 0,
+                len: 1200,
+                ecn: 1,
+                dscp: 0,
+            },
+            TxPacket {
+                to,
+                at: 1200,
+                len: 1200,
+                ecn: 1,
+                dscp: 0,
+            },
+        ];
+        assert_eq!(sender.send_window(&data, &train).unwrap(), Window::Sent(2));
+        let budget = TurnBudget::default();
+        assert_eq!(pool.read_arrived(&receiver, &budget, 1).unwrap(), 1);
+        for _ in 0..2 {
+            let Some(Captured::Datagram { stamp, .. }) = pool.front() else {
+                panic!("missing GRO segment");
+            };
+            let rx = stamp.expect("GRO segment must carry RX stamp");
+            assert_eq!(rx.domain, TimestampDomain::Software);
+            assert_eq!(rx.quality, StampQuality::Coalesced);
+            assert!(rx.ns > 0);
+            pool.advance();
+        }
+
+        // 3. Hardware RX on loopback -> Unavailable (never falls back to ts[0]!).
+        let hw_stamps = Some(TimestampConfig {
+            domain: TimestampDomain::Hardware,
+            mask: TimestampMask {
+                rx: true,
+                ..TimestampMask::default()
+            },
+        });
+        let hw_opts = Options::with_tuning(2, 1_536, 0, 0, 0, hw_stamps).unwrap();
+        let hw_recv = Socket::open(false, hw_opts).unwrap();
+        let hw_to = hw_recv.bind(loopback).unwrap();
+        let hw_tx = TxPacket {
+            to: hw_to,
+            at: 0,
+            len: 16,
+            ecn: 0,
+            dscp: 0,
+        };
+        assert_eq!(
+            sender.send_window(&[0xcd; 16], &[hw_tx]).unwrap(),
+            Window::Sent(1)
+        );
+        let mut hw_pool = ReceivePool::new(hw_opts).unwrap();
+        let budget = TurnBudget::default();
+        assert_eq!(hw_pool.read_arrived(&hw_recv, &budget, 1).unwrap(), 1);
+        let Some(Captured::Datagram { stamp, .. }) = hw_pool.front() else {
+            panic!("missing HW loopback datagram");
+        };
+        assert_eq!(
+            stamp,
+            Some(RxStamp {
+                domain: TimestampDomain::Hardware,
+                quality: StampQuality::Unavailable,
+                ns: 0,
+            })
+        );
+        hw_pool.advance();
+    }
+
+    // 4. Member queue preserves RxStamp across push_at / front.
+    let (mut prod, mut rdr) = member_queue(plain_opts).unwrap();
+    let expected = Some(RxStamp {
+        domain: TimestampDomain::Software,
+        quality: StampQuality::Exact,
+        ns: 1_700_000_000_123_456_789,
+    });
+    assert!(prod.push_at(to, 2, expected, 4, b"ping", 0));
+    let Some(Captured::Datagram { stamp, payload, .. }) = rdr.front() else {
+        panic!("missing member queue datagram");
+    };
+    assert_eq!(stamp, expected);
+    assert_eq!(payload, b"ping");
+    rdr.advance();
+}

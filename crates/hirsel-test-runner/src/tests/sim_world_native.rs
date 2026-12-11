@@ -735,7 +735,7 @@ fn net_and_udp_control_across_units(tasks: Tasks, c: Clock, n: Net) -> Result[()
     let _ = take l
 
     // Cross-Unit UDP handoff + std.sim.udp.link(Cut) + std.sim.udp.restore.
-    let opts = UdpOptions(slots: 16, slot_bytes: 1536, recv_bytes: 0, send_bytes: 0)
+    let opts = UdpOptions(slots: 16, slot_bytes: 1536, recv_bytes: 0, send_bytes: 0, busy_poll_us: 0, stamps: None)
     let (take recv_udp, udp_addr) = result.unwrap(host.udp_bind(n, net.localhost(0), opts))
     let (take send_udp_h, _) = result.unwrap(host.udp_bind(n, net.localhost(0), opts))
     let mut send_udp = take send_udp_h

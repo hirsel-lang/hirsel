@@ -385,3 +385,8 @@ pub mod wire_socket {
 pub mod wire_net_info {
     include!("../tests/support/wire_net_info.rs");
 }
+
+/// P3 S5 UDP symmetry (`UdpOptions` + `UdpPacket.stamp`) native loopback law.
+pub mod p3_udp_stamps {
+    include!("../tests/support/p3_udp_stamps.rs");
+}

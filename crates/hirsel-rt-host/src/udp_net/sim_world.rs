@@ -225,6 +225,7 @@ pub(super) unsafe fn step_sim_world(
                             }
                             let carrier = PacketCarrier {
                                 case: 0,
+                                stamp: super::stamps::OptionRxStampCarrier::NONE,
                                 peer: peer.into(),
                                 at: (base_offset + rec.offset) as u64,
                                 len: rec.len,

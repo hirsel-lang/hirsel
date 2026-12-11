@@ -1,5 +1,6 @@
 //! Provider-independent UDP values, grant rules and validation.
 
+use crate::tcp_options::{RxStamp, TimestampConfig, validate_udp_options};
 use std::{net::SocketAddr, num::NonZeroU16};
 
 mod rules;
@@ -18,22 +19,39 @@ pub struct Options {
     slot_bytes: u32,
     recv_bytes: u32,
     send_bytes: u32,
+    busy_poll_us: u32,
+    stamps: Option<TimestampConfig>,
 }
 
 impl Options {
     pub fn new(slots: u32, slot_bytes: u32, recv_bytes: u32, send_bytes: u32) -> Option<Self> {
-        (slots.is_power_of_two()
-            && slots <= 32_768
-            && (1_536..=FULL_SLOT_BYTES).contains(&slot_bytes)
-            && slot_bytes % 8 == 0
-            && recv_bytes <= i32::MAX as u32
-            && send_bytes <= i32::MAX as u32)
-            .then_some(Self {
-                slots,
-                slot_bytes,
-                recv_bytes,
-                send_bytes,
-            })
+        Self::with_tuning(slots, slot_bytes, recv_bytes, send_bytes, 0, None)
+    }
+
+    pub fn with_tuning(
+        slots: u32,
+        slot_bytes: u32,
+        recv_bytes: u32,
+        send_bytes: u32,
+        busy_poll_us: u32,
+        stamps: Option<TimestampConfig>,
+    ) -> Option<Self> {
+        validate_udp_options(
+            slots,
+            slot_bytes,
+            recv_bytes,
+            send_bytes,
+            busy_poll_us,
+            stamps,
+        )
+        .then_some(Self {
+            slots,
+            slot_bytes,
+            recv_bytes,
+            send_bytes,
+            busy_poll_us,
+            stamps,
+        })
     }
 
     pub fn slots(self) -> usize {
@@ -50,6 +68,20 @@ impl Options {
 
     pub fn send_bytes(self) -> u32 {
         self.send_bytes
+    }
+
+    pub fn busy_poll_us(self) -> u32 {
+        self.busy_poll_us
+    }
+
+    pub fn stamps(self) -> Option<TimestampConfig> {
+        self.stamps
+    }
+
+    /// True iff any P3 S5 extension (`busy_poll_us > 0` or `stamps.is_some()`) is requested.
+    /// Used by the `G-134` tape fail-closed gate so legacy UDP records/replays unchanged.
+    pub fn has_p3_options(self) -> bool {
+        self.busy_poll_us > 0 || self.stamps.is_some()
     }
 
     pub fn payload_room(self) -> usize {
@@ -136,6 +168,7 @@ pub struct Packet {
     pub len: u64,
     pub appended: u64,
     pub ecn: u8,
+    pub stamp: Option<RxStamp>,
 }
 
 pub fn valid_receive(

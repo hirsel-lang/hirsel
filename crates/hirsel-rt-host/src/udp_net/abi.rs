@@ -1,17 +1,15 @@
 use super::*;
+use hirsel_core_net::tcp_options::UdpOptionsAbi;
 
 /// # Safety
-/// Context and Net remain live through delivery.
+/// Context, Net, and `opts` remain live through delivery.
 #[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hirsel_core_host_udp_open(
     context: *mut Context,
     net: u64,
     v6: bool,
-    slots: u32,
-    slot_bytes: u32,
-    recv_bytes: u32,
-    send_bytes: u32,
+    opts: *const UdpOptionsAbi,
     site: u64,
 ) -> Outcome {
     let endpoint = Address {
@@ -24,10 +22,7 @@ pub unsafe extern "C" fn hirsel_core_host_udp_open(
             net,
             Creation {
                 endpoint,
-                slots,
-                slot_bytes,
-                recv_bytes,
-                send_bytes,
+                options: opts.read(),
                 group: None,
                 output: ptr::null_mut(),
             },
@@ -39,7 +34,7 @@ pub unsafe extern "C" fn hirsel_core_host_udp_open(
 }
 
 /// # Safety
-/// Context and Net remain live through delivery.
+/// Context, Net, and `opts` remain live through delivery.
 #[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hirsel_core_host_udp_bind(
@@ -49,10 +44,7 @@ pub unsafe extern "C" fn hirsel_core_host_udp_bind(
     hi: u64,
     lo: u64,
     port: u16,
-    slots: u32,
-    slot_bytes: u32,
-    recv_bytes: u32,
-    send_bytes: u32,
+    opts: *const UdpOptionsAbi,
     site: u64,
 ) -> AddressOutcome {
     let endpoint = Address {
@@ -67,10 +59,7 @@ pub unsafe extern "C" fn hirsel_core_host_udp_bind(
             net,
             Creation {
                 endpoint,
-                slots,
-                slot_bytes,
-                recv_bytes,
-                send_bytes,
+                options: opts.read(),
                 group: None,
                 output: ptr::null_mut(),
             },
@@ -81,7 +70,7 @@ pub unsafe extern "C" fn hirsel_core_host_udp_bind(
 }
 
 /// # Safety
-/// Context, Net, and the output list remain live through delivery.
+/// Context, Net, `opts`, and the output list remain live through delivery.
 #[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hirsel_core_host_udp_bind_group(
@@ -91,10 +80,7 @@ pub unsafe extern "C" fn hirsel_core_host_udp_bind_group(
     hi: u64,
     lo: u64,
     port: u16,
-    slots: u32,
-    slot_bytes: u32,
-    recv_bytes: u32,
-    send_bytes: u32,
+    opts: *const UdpOptionsAbi,
     members: u16,
     steer: u32,
     out: *mut Buffer,
@@ -118,10 +104,7 @@ pub unsafe extern "C" fn hirsel_core_host_udp_bind_group(
             net,
             Creation {
                 endpoint,
-                slots,
-                slot_bytes,
-                recv_bytes,
-                send_bytes,
+                options: opts.read(),
                 group: Some((members, steer)),
                 output: out,
             },

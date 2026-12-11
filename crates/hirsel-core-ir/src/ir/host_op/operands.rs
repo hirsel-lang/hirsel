@@ -132,7 +132,7 @@ impl HostOp {
             | HostOp::UdpLocalAddr
             | HostOp::NetDenials => op.address_descriptor(),
             HostOp::UdpOpen => (
-                vec![v(u64_), v(bool_), v(u32_), v(u32_), v(u32_), v(u32_)],
+                vec![v(u64_), v(bool_), v(RtTy::Ptr(RtPtr::PlainReadBytes))],
                 outcome,
             ),
             HostOp::UdpRecv | HostOp::UdpSend => (
@@ -651,7 +651,7 @@ impl HostOp {
                 } else if self == Self::ListenWith {
                     args.extend([v(short), v(RtTy::Ptr(RtPtr::PlainReadBytes))]);
                 } else {
-                    args.extend([v(word), v(word), v(word), v(word)]);
+                    args.push(v(RtTy::Ptr(RtPtr::PlainReadBytes)));
                     if self == Self::UdpBindGroup {
                         args.extend([v(short), v(word), v(RtTy::Ptr(RtPtr::CarrierOfSockets))]);
                     }

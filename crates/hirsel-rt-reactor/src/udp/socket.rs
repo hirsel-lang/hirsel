@@ -27,6 +27,8 @@ impl Socket {
             options.slot_bytes() == FULL_SLOT_BYTES as usize,
             options.recv_bytes(),
             options.send_bytes(),
+            options.busy_poll_us(),
+            options.stamps(),
         )?;
         Ok(Self {
             fd: Arc::new(fd),

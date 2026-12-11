@@ -263,6 +263,7 @@ pub unsafe fn replay(
                         len: u64::from_le_bytes(records.fixed()?),
                         appended: u64::from_le_bytes(records.fixed()?),
                         ecn: records.u8()?,
+                        stamp: None,
                     });
                 }
                 if !udp::valid_receive(

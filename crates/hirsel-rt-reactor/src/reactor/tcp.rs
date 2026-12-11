@@ -4,7 +4,7 @@ use crate::TcpSocketState;
 use hirsel_core_net::tcp_options::{RxStamp, TcpOptions, TimestampDomain};
 use std::os::fd::AsRawFd;
 
-pub(super) mod stamps;
+pub(crate) mod stamps;
 
 impl Sockets {
     /// Attach TCP option metadata and kernel buffer charge to a live native TCP descriptor.

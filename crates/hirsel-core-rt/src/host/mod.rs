@@ -114,4 +114,5 @@ mod tcp_stamps_tests;
 #[cfg(test)]
 mod udp_net {
     mod allowance_tests;
+    mod stamps_tests;
 }

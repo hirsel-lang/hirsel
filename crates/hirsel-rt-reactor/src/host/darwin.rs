@@ -1,6 +1,7 @@
 //! UDP on Darwin: no batched syscalls, so a batch is a loop of `sendmsg`/`recvmsg`
 //! that stops at the first refusal; no GSO or GRO; DF through `IP_DONTFRAG`;
 //! `SO_NOSIGPIPE` set at creation; addresses carry their length byte.
+use hirsel_core_net::tcp_options::{RxStamp, StampQuality, TimestampConfig, TimestampDomain};
 use std::{
     io,
     os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
@@ -32,7 +33,17 @@ pub(crate) fn socket(
     _coalesce: bool,
     recv_bytes: u32,
     send_bytes: u32,
+    busy_poll_us: u32,
+    stamps: Option<TimestampConfig>,
 ) -> io::Result<OwnedFd> {
+    if busy_poll_us > 0 {
+        return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
+    }
+    if let Some(cfg) = stamps
+        && (matches!(cfg.domain, TimestampDomain::Hardware) || cfg.mask.any_tx())
+    {
+        return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
+    }
     let family = if v6 { libc::AF_INET6 } else { libc::AF_INET };
     // SAFETY: socket has no caller memory operands and returns a fresh descriptor.
     let fd = super::checked(unsafe { libc::socket(family, libc::SOCK_DGRAM, libc::IPPROTO_UDP) })?;
@@ -53,11 +64,60 @@ pub(crate) fn socket(
     };
     set_buffer(libc::SO_RCVBUF, recv_bytes)?;
     set_buffer(libc::SO_SNDBUF, send_bytes)?;
+    if let Some(cfg) = stamps
+        && cfg.mask.rx
+    {
+        super::set_option(&fd, libc::SOL_SOCKET, libc::SO_TIMESTAMP, 1)?;
+    }
     if v6 {
         super::set_option(&fd, libc::IPPROTO_IPV6, libc::IPV6_V6ONLY, 1)?;
     }
     configure(&fd, v6, _coalesce)?;
     Ok(fd)
+}
+
+/// Extract a Darwin `SCM_TIMESTAMP` (`timeval` us -> ns) UDP SW RX stamp.
+pub(crate) fn extract_rx_stamp(
+    level: i32,
+    ty: i32,
+    value: &[u8],
+    domain: TimestampDomain,
+) -> Option<Option<u64>> {
+    if !matches!(domain, TimestampDomain::Software)
+        || level != libc::SOL_SOCKET
+        || ty != libc::SCM_TIMESTAMP
+        || value.len() < size_of::<libc::timeval>()
+    {
+        return None;
+    }
+    // SAFETY: `value` holds at least `size_of::<libc::timeval>()` readable bytes.
+    let tv = unsafe { std::ptr::read_unaligned(value.as_ptr().cast::<libc::timeval>()) };
+    if tv.tv_sec < 0 || tv.tv_usec < 0 || (tv.tv_sec == 0 && tv.tv_usec == 0) {
+        return Some(None);
+    }
+    let ns = (tv.tv_sec as u64)
+        .checked_mul(1_000_000_000)
+        .and_then(|s| s.checked_add((tv.tv_usec as u64).checked_mul(1_000)?));
+    Some(ns)
+}
+
+pub(crate) fn finalize_rx_stamp(
+    domain: TimestampDomain,
+    raw_ns: Option<Option<u64>>,
+    _coalesced: bool,
+) -> RxStamp {
+    match raw_ns.flatten() {
+        Some(ns) => RxStamp {
+            domain,
+            quality: StampQuality::Exact,
+            ns,
+        },
+        None => RxStamp {
+            domain,
+            quality: StampQuality::Unavailable,
+            ns: 0,
+        },
+    }
 }
 
 /// Apply close-on-exec, nonblocking, SO_NOSIGPIPE, ECN and DF to a UDP socket.

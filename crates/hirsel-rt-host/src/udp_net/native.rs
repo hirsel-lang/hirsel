@@ -81,7 +81,7 @@ impl KernelAllowance {
         }
     }
 
-    fn configured() -> io::Result<&'static Self> {
+    pub fn configured() -> io::Result<&'static Self> {
         static ALLOWANCE: OnceLock<Option<KernelAllowance>> = OnceLock::new();
         let bytes = hirsel_rt_reactor::udp_settings()?.kernel_bytes;
         ALLOWANCE
@@ -95,6 +95,10 @@ impl KernelAllowance {
             })
             .as_ref()
             .ok_or_else(|| io::Error::from_raw_os_error(libc::ENOBUFS))
+    }
+
+    pub fn available(&self) -> u64 {
+        self.left.load(Ordering::Relaxed)
     }
 
     pub fn reserve(&self, options: Options) -> Option<KernelCharge<'_>> {
@@ -144,6 +148,9 @@ impl Call {
             let keys = self
                 .group
                 .map_or(1, |(members, _)| 1 + u64::from(members.get()));
+            if let Err(outcome) = stamps::check_native_allowances(self.options) {
+                return outcome;
+            }
             let allowance = match KernelAllowance::configured() {
                 Ok(allowance) => allowance,
                 Err(problem) => return transport(problem),
@@ -160,7 +167,7 @@ impl Call {
             let v6 = self.endpoint.family == 1;
             let socket = match Socket::open(v6, self.options) {
                 Ok(socket) => socket,
-                Err(problem) => return transport(problem),
+                Err(problem) => return stamps::map_socket_error(problem),
             };
             if bind {
                 let mut addr = std::net::SocketAddr::from(self.endpoint);
@@ -316,6 +323,7 @@ impl Call {
                 Some(Captured::Datagram {
                     peer,
                     ecn,
+                    stamp,
                     length,
                     payload,
                     captured_at,
@@ -332,6 +340,7 @@ impl Call {
                     }
                     let packet = PacketCarrier {
                         case: 0,
+                        stamp: stamps::OptionRxStampCarrier::from_option(stamp),
                         peer: peer.into(),
                         at: bytes.len as u64,
                         len: length as u64,

@@ -458,7 +458,11 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         args.first().copied()
     }
 
-    fn new_u64_tuple_slot(&mut self, count: usize, n: NodeId) -> Option<(AddressId, ValueId)> {
+    pub(super) fn new_u64_tuple_slot(
+        &mut self,
+        count: usize,
+        n: NodeId,
+    ) -> Option<(AddressId, ValueId)> {
         let u64_ty = self.t.mk(TyKind::Scalar(Scalar::U64));
         let tuple_ty = self.t.mk(TyKind::Tuple(vec![u64_ty; count]));
         let id = self.runtime_type(tuple_ty, n)?;

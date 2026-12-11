@@ -127,6 +127,8 @@ pub struct Input {
     pub slot_bytes: u64,
     pub recv_bytes: u64,
     pub send_bytes: u64,
+    pub busy_poll_us: u64,
+    pub stamps_flags: u64,
     pub members: u64,
     pub steer: u64,
     pub room: u64,
@@ -156,6 +158,10 @@ pub unsafe fn inputs(r: &Request) -> Input {
             slot_bytes: call.options.slot_bytes() as u64,
             recv_bytes: u64::from(call.options.recv_bytes()),
             send_bytes: u64::from(call.options.send_bytes()),
+            busy_poll_us: u64::from(call.options.busy_poll_us()),
+            stamps_flags: u64::from(hirsel_core_net::tcp_options::encode_udp_stamps_flags(
+                call.options.stamps(),
+            )),
             members,
             steer,
             room: room as u64,
@@ -187,11 +193,22 @@ pub unsafe fn payload(r: &Request, field: u64) -> &[u8] {
 #[repr(C)]
 struct Staged {
     case: u8,
+    stamp: stamps::OptionRxStampCarrier,
     len: u64,
     appended: u64,
     peer: CoreAddr,
     ecn: u8,
 }
+
+const _: () = {
+    assert!(std::mem::size_of::<Staged>() == 64);
+    assert!(std::mem::align_of::<Staged>() == 8);
+    assert!(std::mem::offset_of!(Staged, stamp) == 8);
+    assert!(std::mem::offset_of!(Staged, len) == 24);
+    assert!(std::mem::offset_of!(Staged, appended) == 32);
+    assert!(std::mem::offset_of!(Staged, peer) == 40);
+    assert!(std::mem::offset_of!(Staged, ecn) == 60);
+};
 
 /// # Safety
 /// Unless `count` is 0, `records.data` points to at least `count` initialized `Staged` records.
@@ -204,6 +221,7 @@ pub unsafe fn stage(records: &Buffer, count: usize, out: &mut Vec<udp::Packet>) 
             len: record.len,
             appended: record.appended,
             ecn: record.ecn,
+            stamp: record.stamp.to_option(),
         }));
     }
 }
@@ -252,6 +270,7 @@ pub unsafe fn deliver_receive(r: &Request, records: &[udp::Packet], mut staged: 
             }
             let value = PacketCarrier {
                 case: 0,
+                stamp: stamps::OptionRxStampCarrier::from_option(packet.stamp),
                 peer: packet.peer.into(),
                 at: bytes.len as u64,
                 len: packet.len,

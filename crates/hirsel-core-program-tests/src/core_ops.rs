@@ -373,14 +373,16 @@ fn host_rows_preserve_handles_result_tags_and_mutated_carriers() {
 
 /// `host.udp_bind_group` fills a `List[UdpSocket]`, a carrier of socket handles, so its
 /// descriptor must admit one (it named a carrier of plain elements and refused every call).
-/// The constant `UdpOptions` lowers to a static one-case row read field by field.
+/// `UdpOptions` (now holding `Option[Stamps]`) lowers cleanly through the packed options ABI.
 #[test]
 fn udp_bind_group_lowers_its_socket_list_and_constant_options_well_formed() {
-    let source = r#"const opts: UdpOptions = UdpOptions(slots: 32, slot_bytes: 1536, recv_bytes: 0, send_bytes: 0)
+    let source = r#"fn opts() -> UdpOptions noalloc {
+        UdpOptions(slots: 32, slot_bytes: 1536, recv_bytes: 0, send_bytes: 0, busy_poll_us: 0, stamps: None)
+    }
 fn f(n: Net) -> u64 waits {
         let mut members: List[UdpSocket] = list.new();
         let at = Addr(ip: V4(127u8, 0u8, 0u8, 1u8), port: 4433u16);
-        let _ = host.udp_bind_group(n, at, opts, 2u16, Quic, mut members);
+        let _ = host.udp_bind_group(n, at, opts(), 2u16, Quic, mut members);
         list.len(members)
     }"#;
     let (index, modules) = canonical(source);

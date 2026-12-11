@@ -4,6 +4,7 @@ use super::{
     socket_error,
 };
 use crate::host::udp as host;
+use hirsel_core_net::tcp_options::{RxStamp, TimestampDomain};
 use std::{
     collections::VecDeque,
     io,
@@ -20,6 +21,7 @@ struct Record {
     slot: usize,
     peer: Option<SocketAddr>,
     ecn: u8,
+    stamp: Option<RxStamp>,
     length: usize,
     captured: usize,
     stride: Option<usize>,
@@ -39,6 +41,7 @@ pub enum Captured<'a> {
     Datagram {
         peer: SocketAddr,
         ecn: u8,
+        stamp: Option<RxStamp>,
         length: usize,
         payload: &'a [u8],
         captured_at: u64,
@@ -151,6 +154,11 @@ impl ReceivePool {
             checked(unsafe { host::receive(socket.as_fd().as_raw_fd(), &mut messages[..count]) })?
                 as usize;
         let captured_at = self.timestamp.map_or(0, |clock| clock());
+        let stamp_domain = self
+            .options
+            .stamps()
+            .filter(|cfg| cfg.mask.rx)
+            .map(|cfg| cfg.domain);
         for (i, message) in messages[..received].iter().enumerate() {
             let slot = self.free[free - 1 - i];
             let length = message.msg_len as usize;
@@ -163,8 +171,9 @@ impl ReceivePool {
                 // SAFETY: control space was initialized and the reported length fits it.
                 unsafe { std::slice::from_raw_parts(header.msg_control.cast::<u8>(), control_len) }
             });
-            let metadata = controls.and_then(|control| metadata(control, header.msg_flags));
-            let (stride, ecn) = metadata.unwrap_or((None, 0));
+            let metadata =
+                controls.and_then(|control| metadata(control, header.msg_flags, stamp_domain));
+            let (stride, ecn, stamp) = metadata.unwrap_or((None, 0, None));
             let peer = peer.filter(|&peer| {
                 metadata.is_some()
                     && ingress.is_none_or(|rules| {
@@ -183,6 +192,7 @@ impl ReceivePool {
                 slot,
                 peer,
                 ecn,
+                stamp,
                 length,
                 captured,
                 stride,
@@ -213,6 +223,7 @@ impl ReceivePool {
         Some(Captured::Datagram {
             peer,
             ecn: record.ecn,
+            stamp: record.stamp,
             length,
             payload,
             captured_at: record.captured_at,
@@ -230,12 +241,17 @@ impl ReceivePool {
     }
 }
 
-fn metadata(mut control: &[u8], flags: i32) -> Option<(Option<usize>, u8)> {
+fn metadata(
+    mut control: &[u8],
+    flags: i32,
+    stamp_domain: Option<TimestampDomain>,
+) -> Option<(Option<usize>, u8, Option<RxStamp>)> {
     if flags & libc::MSG_CTRUNC != 0 {
         return None;
     }
     let mut stride = None;
     let mut ecn = 0;
+    let mut raw_stamp: Option<Option<u64>> = None;
     let header_size = size_of::<libc::cmsghdr>().next_multiple_of(host::CMSG_ALIGN);
     while control.len() >= header_size {
         // SAFETY: the slice contains a complete C header and arbitrary integer bits are valid.
@@ -254,10 +270,18 @@ fn metadata(mut control: &[u8], flags: i32) -> Option<(Option<usize>, u8)> {
             (libc::IPPROTO_IPV6, libc::IPV6_TCLASS) => {
                 ecn = (i32::from_ne_bytes(value.try_into().ok()?) & 3) as u8;
             }
-            _ => {}
+            (level, ty) => {
+                if let Some(domain) = stamp_domain
+                    && let Some(parsed) = host::extract_rx_stamp(level, ty, value, domain)
+                {
+                    raw_stamp = Some(parsed);
+                }
+            }
         }
         let following = size.next_multiple_of(host::CMSG_ALIGN);
         control = control.get(following..).unwrap_or(&[]);
     }
-    Some((stride, ecn))
+    let stamp =
+        stamp_domain.map(|domain| host::finalize_rx_stamp(domain, raw_stamp, stride.is_some()));
+    Some((stride, ecn, stamp))
 }

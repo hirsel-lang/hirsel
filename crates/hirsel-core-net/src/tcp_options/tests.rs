@@ -364,4 +364,68 @@ fn abi_and_wire_codecs_roundtrip_and_reject_malformed_bytes() {
         decode_udp_stamps_flags(encode_udp_stamps_flags(Some(udp_st))),
         Some(Some(udp_st))
     );
+
+    // UdpOptionsAbi encode/decode roundtrip, malformed rejection, and net_op_words packing.
+    let tuned_udp =
+        crate::udp::Options::with_tuning(32, 1536, 262_144, 131_072, 50, Some(udp_st)).unwrap();
+    let udp_abi = UdpOptionsAbi::encode(tuned_udp, 0xfeed_face);
+    assert_eq!(udp_abi.decode(), Some((tuned_udp, 0xfeed_face)));
+    let [w0, w1, w2] = udp_abi.net_op_words();
+    assert_eq!(w0, 32 | (1536u64 << 32));
+    assert_eq!(w1, 262_144 | (131_072u64 << 32));
+    assert_eq!(
+        w2,
+        50 | (u64::from(encode_udp_stamps_flags(Some(udp_st))) << 32)
+    );
+    let mut bad_udp_abi = udp_abi;
+    bad_udp_abi.words[2] |= 1u64 << 63;
+    assert_eq!(bad_udp_abi.decode(), None);
+
+    // udp::Options::with_tuning + has_p3_options + SocketCeiling::permits_udp.
+    let default_udp = crate::udp::Options::new(32, 1536, 0, 0).unwrap();
+    assert!(!default_udp.has_p3_options());
+    assert!(tuned_udp.has_p3_options());
+    assert_eq!(tuned_udp.busy_poll_us(), 50);
+    assert_eq!(tuned_udp.stamps(), Some(udp_st));
+    assert!(
+        crate::udp::Options::with_tuning(
+            32,
+            1536,
+            0,
+            0,
+            0,
+            Some(TimestampConfig {
+                domain: TimestampDomain::Software,
+                mask: TimestampMask {
+                    tx_ack: true,
+                    ..TimestampMask::default()
+                },
+            }),
+        )
+        .is_none()
+    );
+
+    let ceil = SocketCeiling {
+        max_recv_bytes: 65_536,
+        max_send_bytes: 65_536,
+        max_busy_poll_us: 25,
+        allow_tcp_tuning: false,
+        allow_sw_stamps: true,
+        allow_hw_stamps: false,
+    };
+    let sw_rx = Some(TimestampConfig {
+        domain: TimestampDomain::Software,
+        mask: TimestampMask {
+            rx: true,
+            ..TimestampMask::default()
+        },
+    });
+    assert!(ceil.permits_udp(65_536, 65_536, 25, sw_rx));
+    assert!(!ceil.permits_udp(65_536, 65_536, 26, sw_rx));
+    assert!(!ceil.permits_udp(65_536, 65_536, 0, Some(udp_st)));
+    let no_sw = SocketCeiling {
+        allow_sw_stamps: false,
+        ..ceil
+    };
+    assert!(!no_sw.permits_udp(0, 0, 0, sw_rx));
 }

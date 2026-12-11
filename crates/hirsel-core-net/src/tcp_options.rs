@@ -13,6 +13,9 @@ pub const MAX_BUSY_POLL_US: u32 = 50_000;
 /// Number of `u64` words in `TcpOptionsAbi` (`[u64; 6]`, 48 bytes).
 pub const TCP_OPTIONS_ABI_WORDS: usize = 6;
 
+/// Number of `u64` words in `UdpOptionsAbi` (`[u64; 4]`, 32 bytes).
+pub const UDP_OPTIONS_ABI_WORDS: usize = 4;
+
 /// Number of `u64` words in `TcpEffectiveOptionsAbi` (`[u64; 6]`, 48 bytes).
 pub const TCP_EFFECTIVE_OPTIONS_ABI_WORDS: usize = 6;
 /// Fixed wire size (in bytes) of a staged `TcpEffectiveOptions` payload for `provide.fill`.
@@ -580,6 +583,78 @@ pub const fn decode_udp_stamps_flags(flags: u32) -> Option<Option<TimestampConfi
         return None;
     };
     Some(Some(TimestampConfig { domain, mask }))
+}
+
+/// Flat 4-word (`32`-byte) `#[repr(C)]` ABI block for `UdpOptions` (input to `UdpOpen`/`UdpBind`/`UdpBindGroup`).
+///
+/// Words `0..3` match `provide.net_op` `UdpBind` words `5..8` verbatim:
+/// - `words[0] = slots | (slot_bytes << 32)`
+/// - `words[1] = recv_bytes | (send_bytes << 32)`
+/// - `words[2] = busy_poll_us | (encode_udp_stamps_flags(stamps) << 32)`
+/// - `words[3] = stamp_clock` (the `Stamps.clock` capability word, or `0` when `stamps == None`)
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct UdpOptionsAbi {
+    pub words: [u64; UDP_OPTIONS_ABI_WORDS],
+}
+
+impl UdpOptionsAbi {
+    pub fn encode(opts: crate::udp::Options, clock: u64) -> Self {
+        Self::encode_raw(
+            opts.slots() as u32,
+            opts.slot_bytes() as u32,
+            opts.recv_bytes(),
+            opts.send_bytes(),
+            opts.busy_poll_us(),
+            opts.stamps(),
+            clock,
+        )
+    }
+
+    pub const fn encode_raw(
+        slots: u32,
+        slot_bytes: u32,
+        recv_bytes: u32,
+        send_bytes: u32,
+        busy_poll_us: u32,
+        stamps: Option<TimestampConfig>,
+        clock: u64,
+    ) -> Self {
+        let stamps_flags = encode_udp_stamps_flags(stamps);
+        let clock_word = if stamps.is_some() { clock } else { 0 };
+        Self {
+            words: [
+                (slots as u64) | ((slot_bytes as u64) << 32),
+                (recv_bytes as u64) | ((send_bytes as u64) << 32),
+                (busy_poll_us as u64) | ((stamps_flags as u64) << 32),
+                clock_word,
+            ],
+        }
+    }
+
+    pub fn decode(&self) -> Option<(crate::udp::Options, u64)> {
+        let slots = self.words[0] as u32;
+        let slot_bytes = (self.words[0] >> 32) as u32;
+        let recv_bytes = self.words[1] as u32;
+        let send_bytes = (self.words[1] >> 32) as u32;
+        let busy_poll_us = self.words[2] as u32;
+        let stamps_flags = (self.words[2] >> 32) as u32;
+        let stamps = decode_udp_stamps_flags(stamps_flags)?;
+        let opts = crate::udp::Options::with_tuning(
+            slots,
+            slot_bytes,
+            recv_bytes,
+            send_bytes,
+            busy_poll_us,
+            stamps,
+        )?;
+        let clock = if stamps.is_some() { self.words[3] } else { 0 };
+        Some((opts, clock))
+    }
+
+    pub const fn net_op_words(&self) -> [u64; 3] {
+        [self.words[0], self.words[1], self.words[2]]
+    }
 }
 
 /// Flat 6-word (`48`-byte) `#[repr(C)]` ABI block for `TcpOptions` (input to `ConnectWith`/`ListenWith`).

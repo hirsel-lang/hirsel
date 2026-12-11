@@ -166,6 +166,7 @@ impl Intake {
             Captured::Datagram {
                 peer,
                 ecn,
+                stamp,
                 length,
                 payload,
                 captured_at,
@@ -176,7 +177,7 @@ impl Intake {
                 }
                 let discarded = match &mut queues[usize::from(index)] {
                     Some(queue) => {
-                        if queue.push_at(peer, ecn, length, payload, captured_at) {
+                        if queue.push_at(peer, ecn, stamp, length, payload, captured_at) {
                             if let Some(token) = queue.notify() {
                                 (group.ready)(token.get());
                             }

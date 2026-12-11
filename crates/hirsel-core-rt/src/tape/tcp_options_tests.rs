@@ -283,3 +283,198 @@ fn p3_s1_law6_g134_recording_defaults_pass_and_tuned_ops_fail_closed() {
         tape.end(&Ending::returned(&[])).unwrap();
     }
 }
+
+#[test]
+fn p3_s5_g134_udp_recording_defaults_pass_and_p3_options_fail_closed() {
+    use hirsel_core_net::tcp_options::{
+        TimestampConfig, TimestampDomain, TimestampMask, UdpOptionsAbi,
+    };
+    use hirsel_rt_host::udp_net::abi::{
+        hirsel_core_host_udp_bind, hirsel_core_host_udp_bind_group, hirsel_core_host_udp_open,
+    };
+    use hirsel_rt_kernel::provider::Buffer;
+
+    static UDP_ISSUED: AtomicUsize = AtomicUsize::new(0);
+    unsafe extern "C" fn scripted_udp_issue(_: *mut u8, request: *mut Request, _: u64) -> Step {
+        let request = unsafe { &*request };
+        match request.operation {
+            UDP_OPEN | UDP_BIND => {
+                let n = UDP_ISSUED.fetch_add(1, Ordering::Relaxed) as u64;
+                Step {
+                    outcome: Outcome {
+                        value: 100 + n,
+                        ..Outcome::default()
+                    },
+                    ..Step::default()
+                }
+            }
+            op => panic!("G-134 violation: unexpected UDP op {op} reached host provider"),
+        }
+    }
+
+    UDP_ISSUED.store(0, Ordering::Relaxed);
+    let mut store = Store::default();
+    let rules = RulesStorage::new([
+        hirsel_core_net::GrantRule::parse("UdpBind 127.0.0.0/8 0-65535").unwrap(),
+        hirsel_core_net::GrantRule::parse("UdpSend 127.0.0.0/8 0-65535").unwrap(),
+    ]);
+    let scripted = Provider {
+        state: ptr::null_mut(),
+        wait: hirsel_rt_host::provider::immediate::wait,
+        issue: scripted_udp_issue,
+        resume: hirsel_rt_host::provider::immediate::resume,
+        abort: hirsel_rt_host::provider::immediate::abort,
+        deliver: hirsel_rt_host::provider::deliver,
+    };
+
+    let def_udp = UdpOptionsAbi::encode_raw(1, 1536, 0, 0, 0, None, 0);
+    let busy_udp = UdpOptionsAbi::encode_raw(1, 1536, 0, 0, 25, None, 0);
+    let stamped_udp = UdpOptionsAbi::encode_raw(
+        1,
+        1536,
+        0,
+        0,
+        0,
+        Some(TimestampConfig {
+            domain: TimestampDomain::Software,
+            mask: TimestampMask {
+                rx: true,
+                ..TimestampMask::default()
+            },
+        }),
+        7,
+    );
+
+    // Phase 1: Record mode.
+    {
+        let host = Counted::new(Some(scripted));
+        let h = header(REVISION);
+        let (tape, _) = unsafe {
+            Tape::open(
+                REVISION,
+                store.dir(),
+                b"p3_s5_udp_g134",
+                Mode::Record,
+                &h,
+                &expect(),
+            )
+        }
+        .unwrap();
+        let (provider, handle) = tape
+            .on_tape(BareGrant::Net, (host.provider(), rules.handle()))
+            .unwrap();
+        let mut files = host_file::Files::default();
+        let mut context = context::new(1 << 20);
+        context.host_files = files.handle().into();
+        files.net_tape = Some(SocketTape::new(provider, handle));
+        let n = files.registry.grant(provider, handle);
+
+        unsafe {
+            // Legacy default UDP (busy_poll_us == 0 && stamps == None) records unchanged.
+            let opened = hirsel_core_host_udp_open(&mut context, n, false, &def_udp, 1);
+            assert_eq!(opened.error, IoError::OK);
+            let bound =
+                hirsel_core_host_udp_bind(&mut context, n, 0, 0, 0x7f000001, 4433, &def_udp, 1);
+            assert_eq!(bound.error, IoError::OK);
+            let calls_after_defaults = host.calls.get();
+            assert_eq!(UDP_ISSUED.load(Ordering::Relaxed), 2);
+
+            // P3 UDP options (busy_poll_us > 0 or stamps: Some(_)) fail closed before host I/O.
+            assert_eq!(
+                hirsel_core_host_udp_open(&mut context, n, false, &busy_udp, 1).error,
+                EXPECTED_REC_UNSUPPORTED
+            );
+            assert_eq!(
+                hirsel_core_host_udp_open(&mut context, n, false, &stamped_udp, 1).error,
+                EXPECTED_REC_UNSUPPORTED
+            );
+            assert_eq!(
+                hirsel_core_host_udp_bind(&mut context, n, 0, 0, 0x7f000001, 4434, &busy_udp, 1)
+                    .error,
+                EXPECTED_REC_UNSUPPORTED
+            );
+            assert_eq!(
+                hirsel_core_host_udp_bind(&mut context, n, 0, 0, 0x7f000001, 4435, &stamped_udp, 1)
+                    .error,
+                EXPECTED_REC_UNSUPPORTED
+            );
+            let mut group_slots = [0u64; 2];
+            let mut group_buf = Buffer {
+                data: group_slots.as_mut_ptr().cast(),
+                len: 0,
+                capacity: 2,
+            };
+            assert_eq!(
+                hirsel_core_host_udp_bind_group(
+                    &mut context,
+                    n,
+                    0,
+                    0,
+                    0x7f000001,
+                    4436,
+                    &stamped_udp,
+                    2,
+                    0,
+                    &mut group_buf,
+                    1,
+                )
+                .error,
+                EXPECTED_REC_UNSUPPORTED
+            );
+
+            // Zero host calls were made for any refused P3 UDP op.
+            assert_eq!(UDP_ISSUED.load(Ordering::Relaxed), 2);
+            assert_eq!(host.calls.get(), calls_after_defaults);
+        }
+        tape.end(&Ending::returned(&[])).unwrap();
+    }
+
+    // Phase 2: Replay mode verifies default UDP replays cleanly while P3 UDP still fails closed.
+    {
+        let host = Counted::new(None);
+        let h = header(REVISION);
+        let (tape, _) = unsafe {
+            Tape::open(
+                REVISION,
+                store.dir(),
+                b"p3_s5_udp_g134",
+                Mode::Replay,
+                &h,
+                &expect(),
+            )
+        }
+        .unwrap();
+        let (provider, handle) = tape
+            .on_tape(BareGrant::Net, (host.provider(), rules.handle()))
+            .unwrap();
+        tape.bind_replay_net_rules(handle, rules.handle());
+        let mut files = host_file::Files::default();
+        let mut context = context::new(1 << 20);
+        context.host_files = files.handle().into();
+        files.net_tape = Some(SocketTape::new(provider, handle));
+        let n = files.registry.grant(provider, handle);
+
+        unsafe {
+            assert_eq!(
+                hirsel_core_host_udp_open(&mut context, n, false, &def_udp, 1).error,
+                IoError::OK
+            );
+            assert_eq!(
+                hirsel_core_host_udp_bind(&mut context, n, 0, 0, 0x7f000001, 4433, &def_udp, 1)
+                    .error,
+                IoError::OK
+            );
+            assert_eq!(
+                hirsel_core_host_udp_open(&mut context, n, false, &busy_udp, 1).error,
+                EXPECTED_REC_UNSUPPORTED
+            );
+            assert_eq!(
+                hirsel_core_host_udp_bind(&mut context, n, 0, 0, 0x7f000001, 4434, &stamped_udp, 1)
+                    .error,
+                EXPECTED_REC_UNSUPPORTED
+            );
+            assert_eq!(host.calls.get(), 0);
+        }
+        tape.end(&Ending::returned(&[])).unwrap();
+    }
+}

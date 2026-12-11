@@ -888,3 +888,71 @@ int main(void) {{ assert(hirsel_core_run(wire_config(), entry) == 0); return 0; 
         );
     }
 }
+
+#[test]
+fn p3_udp_stamps_native_cranelift_and_llvm() {
+    let (program, names) =
+        SourceProgram::lower(hirsel_core_program_tests::p3_udp_stamps::SOURCE, None);
+    wf::module(&program).unwrap();
+    let symbol = program
+        .identity(program.functions[names["p3_udp_native"].index()].instance)
+        .symbol();
+    for backend in [Backend::Cranelift, Backend::Llvm] {
+        let engine = Engine {
+            program: &program,
+            backend,
+        };
+        let scratch = NativeArtifacts::new();
+        fs::write(
+            scratch.path().join("input.o"),
+            engine.object(false, false, false),
+        )
+        .unwrap();
+        let caller = format!(
+            r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <assert.h>
+#include "hirsel_core_rt.h"
+#include "hirsel_core_rt_host.h"
+static HirselCoreOsProcess *udp_process;
+static void udp_free(void) {{ hirsel_core_os_process_free(udp_process); }}
+static const HirselCoreProcessConfig *udp_config(void) {{
+    if (!udp_process) {{
+        HirselCoreNetRule rules[] = {{
+            {{.dir=6,.family=0,.lo=0x7f000000,.bits=8,.first=0,.last=65535}},
+            {{.dir=7,.family=0,.lo=0x7f000000,.bits=8,.first=0,.last=65535}}
+        }};
+        HirselCoreOsConfig cfg={{.root_limit=1048576,.grant_mask=6,.stdout_fd=1,.stderr_fd=2,.net_rules=rules,.net_rules_len=2,.target={{(const uint8_t*)"udp-s5",6}}}};
+        HirselCoreOpenProcess p=hirsel_core_os_process_new(&cfg);
+        assert(p.process); udp_process=p.process; atexit(udp_free);
+    }}
+    return hirsel_core_os_process_config(udp_process);
+}}
+{sites}
+typedef struct {{ uint64_t value; uint8_t status; }} WireResult;
+extern WireResult {symbol}(HirselCoreContext *, uint64_t, uint64_t, uint64_t);
+static uint8_t entry(HirselCoreContext *ctx, const HirselCoreProcessConfig *cfg, HirselCoreMainResult *out) {{
+    (void)cfg; (void)out;
+    WireResult r = {symbol}(ctx, 1, 2, 0);
+    if (r.status != 0 || r.value != 88) {{
+        fprintf(stderr, "p3_udp_native failed: status=%d value=%llu\n", r.status, (unsigned long long)r.value);
+        return 1;
+    }}
+    return 0;
+}}
+int main(void) {{ assert(hirsel_core_run(udp_config(), entry) == 0); return 0; }}
+"#,
+            sites = program.site_bindings(),
+        );
+        let executable = link_program(&scratch, &caller);
+        let output = std::process::Command::new(executable).output().unwrap();
+        assert!(
+            output.status.success(),
+            "backend={backend:?}\n{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}

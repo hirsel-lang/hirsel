@@ -260,9 +260,6 @@ fn stub_fs_request(_: *mut Request, _: u64) -> Step {
 fn stub_fs_abort(_: *mut Request, _: u64, _: u8) -> Outcome {
     Outcome::default()
 }
-fn stub_net_control(_: &str, _: &str) -> Result<bool, IoError> {
-    Ok(false)
-}
 
 static TEST_HOOKS: SimHooks = SimHooks {
     on_crossing: stub_crossing,

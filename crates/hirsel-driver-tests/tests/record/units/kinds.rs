@@ -240,7 +240,7 @@ fn u5_capabilities_replay_where_they_arrive() {
 
 const SERVED_UDP_HELPER: &str = r#"
 fn open(take net: Net) -> bool waits {
-    match host.udp_open(net, false, UdpOptions(slots: 1, slot_bytes: 1536, recv_bytes: 0, send_bytes: 0)) {
+    match host.udp_open(net, false, UdpOptions(slots: 1, slot_bytes: 1536, recv_bytes: 0, send_bytes: 0, busy_poll_us: 0, stamps: None)) {
         Ok(take socket) => {
             drop(take socket)
             true

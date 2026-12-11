@@ -947,7 +947,7 @@ mod dispatch;
 use dispatch::Edges;
 mod shared;
 pub use shared::{SharedSent, SharedSentStamped, SharedTaken};
-mod tcp;
+pub(crate) mod tcp;
 mod tcp_info;
 
 impl Sockets {

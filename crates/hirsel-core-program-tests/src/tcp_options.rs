@@ -223,7 +223,14 @@ fn roundtrip(tasks: Tasks) -> bool waits {
     let denied_udp = match host.udp_open(
         strict_child,
         false,
-        UdpOptions(slots: 1, slot_bytes: 1536, recv_bytes: 4096, send_bytes: 0),
+        UdpOptions(
+            slots: 1,
+            slot_bytes: 1536,
+            recv_bytes: 4096,
+            send_bytes: 0,
+            busy_poll_us: 0,
+            stamps: None,
+        ),
     ) {
         Error(Denied) => true,
         _ => false,
@@ -265,6 +272,200 @@ fn roundtrip(tasks: Tasks) -> bool waits {
     if n != 2u64 || buf != b"hi" { return false }
     match stamp {
         Some(s) => s.domain == Software && s.quality == Coalesced && s.ns == 987654321u64,
+        None => false,
+    }
+}
+"#;
+    let (module, functions) = crate::SourceProgram::lower(source, None);
+    let run = eval::run(&module, functions["roundtrip"], &[1], 1 << 20);
+    assert_eq!(run.outcome, eval::Outcome::Returned(vec![1]));
+}
+
+#[test]
+fn p3_s5_udp_options_stamps_and_ceiling_roundtrip_eval() {
+    let source = r#"
+fn server(take port: Served[NetOp]) -> bool waits {
+    let mut server = take port
+    let mut handled: u64 = 0
+    while handled < 3 {
+        let Some(call) = provide.next(mut server) else {
+            return false
+        }
+        let mut call = take call
+        match provide.net_op(call) {
+            Released(id: _, part: _) => {
+                let _ = provide.reply(mut server, take call, provide.net_reply(Done))
+            },
+            UdpBind(
+                addr,
+                slots: 4,
+                slot_bytes: 1536,
+                recv_bytes: 0,
+                send_bytes: 0,
+                busy_poll_us: 25,
+                stamps: Some(TimestampConfig(domain: Software, mask: TimestampMask(rx: true, ..))),
+                members: 1,
+                steer: Hash,
+            ) => {
+                let _ = provide.reply(
+                    mut server,
+                    take call,
+                    provide.net_reply(UdpSockets(first: 11u64, count: 1u16, addr)),
+                )
+                handled = handled + 1
+            },
+            UdpOpen(
+                v6: false,
+                slots: 64,
+                slot_bytes: 1536,
+                recv_bytes: 0,
+                send_bytes: 0,
+                busy_poll_us: 0,
+                stamps: None,
+            ) => {
+                let _ = provide.reply(
+                    mut server,
+                    take call,
+                    provide.net_reply(UdpSockets(
+                        first: 12u64,
+                        count: 1u16,
+                        addr: Addr(ip: V4(0u8, 0u8, 0u8, 0u8), port: 0u16),
+                    )),
+                )
+                handled = handled + 1
+            },
+            UdpRecv(socket: 11, room: _, entries: _) => {
+                assert(provide.fill(mut server, mut call, b"hi") == 2)
+                let mut staged: List[UdpStaged] = list.with_capacity(1)
+                let stamp = RxStamp(domain: Software, quality: Exact, ns: 123456789u64)
+                list.push(
+                    mut staged,
+                    UdpStaged(
+                        peer: Addr(ip: V4(127u8, 0u8, 0u8, 1u8), port: 4000u16),
+                        len: 2,
+                        appended: 2,
+                        ecn: 1,
+                        stamp: Some(stamp),
+                    ),
+                )
+                assert(provide.fill_packets(mut server, mut call, take staged) == 1)
+                let _ = provide.reply(mut server, take call, provide.net_reply(UdpPackets(count: 1)))
+                handled = handled + 1
+            },
+            _ => {
+                let _ = provide.reply(mut server, take call, provide.net_reply(Failed(Refused)))
+                return false
+            },
+        }
+    }
+    true
+}
+
+fn roundtrip(tasks: Tasks) -> bool waits {
+    let (root, port) = provide.net(bytes 4096)
+    let (clock, _hand) = provide.clock(0, 0)
+    let srv = task.spawn(tasks, bytes 65536, take port, server)
+    let addr = Addr(ip: V4(127u8, 0u8, 0u8, 1u8), port: 5000u16)
+
+    // 1. tx_ack: true on UdpOptions refused with Other(22) before issue.
+    let bad_tx_ack = UdpOptions(
+        slots: 4,
+        slot_bytes: 1536,
+        recv_bytes: 0,
+        send_bytes: 0,
+        busy_poll_us: 0,
+        stamps: Some(Stamps(
+            clock: clock,
+            domain: Software,
+            mask: TimestampMask(rx: false, tx_sched: false, tx_sw: false, tx_hw: false, tx_ack: true),
+        )),
+    )
+    let tx_ack_refused = match host.udp_open(root, false, bad_tx_ack) {
+        Error(Other(22)) => true,
+        _ => false,
+    }
+    if !tx_ack_refused { return false }
+
+    // 2. SocketCeiling enforces max_busy_poll_us, allow_sw_stamps, allow_hw_stamps for UDP.
+    let mut rules: List[Rule] = list.new()
+    list.push(
+        mut rules,
+        Rule(dir: UdpBind, prefix: V4(127u8, 0u8, 0u8, 1u8), bits: 32u8, ports: (1u16, 65535u16), reach: Any),
+    )
+    list.push(
+        mut rules,
+        SocketCeiling(
+            max_recv_bytes: 0,
+            max_send_bytes: 0,
+            max_busy_poll_us: 10,
+            allow_tcp_tuning: false,
+            allow_sw_stamps: false,
+            allow_hw_stamps: false,
+        ),
+    )
+    let strict = result.unwrap(net.narrow(root, rules))
+    let sw_opts = UdpOptions(
+        slots: 4,
+        slot_bytes: 1536,
+        recv_bytes: 0,
+        send_bytes: 0,
+        busy_poll_us: 0,
+        stamps: Some(Stamps(
+            clock: clock,
+            domain: Software,
+            mask: TimestampMask(rx: true, tx_sched: false, tx_sw: false, tx_hw: false, tx_ack: false),
+        )),
+    )
+    let denied_sw = match host.udp_bind(strict, addr, sw_opts) {
+        Error(Denied) => true,
+        _ => false,
+    }
+    if !denied_sw { return false }
+    let busy_opts = UdpOptions(
+        slots: 4,
+        slot_bytes: 1536,
+        recv_bytes: 0,
+        send_bytes: 0,
+        busy_poll_us: 25,
+        stamps: None,
+    )
+    let denied_busy = match host.udp_bind(strict, addr, busy_opts) {
+        Error(Denied) => true,
+        _ => false,
+    }
+    if !denied_busy { return false }
+
+    // 3. Unrestricted root: udp_bind with busy_poll_us + Stamps, udp_open with net.udp_defaults(),
+    //    and udp_recv delivering UdpPacket.stamp == Some(RxStamp(Software, Exact, 123456789)).
+    let full_opts = UdpOptions(
+        slots: 4,
+        slot_bytes: 1536,
+        recv_bytes: 0,
+        send_bytes: 0,
+        busy_poll_us: 25,
+        stamps: Some(Stamps(
+            clock: clock,
+            domain: Software,
+            mask: TimestampMask(rx: true, tx_sched: false, tx_sw: false, tx_hw: false, tx_ack: false),
+        )),
+    )
+    let Ok((take recv_sock, _)) = host.udp_bind(root, addr, full_opts) else { return false }
+    let mut recv_sock = take recv_sock
+    let Ok(take open_sock) = host.udp_open(root, false, net.udp_defaults()) else { return false }
+    let _ = take open_sock
+    let mut data: Bytes = list.with_capacity(16)
+    let mut packets: List[UdpPacket] = list.with_capacity(1)
+    let Ok(1) = host.udp_recv(mut recv_sock, mut data, mut packets, Never) else { return false }
+    let _ = take recv_sock
+    let _ = take _hand
+    if !result.unwrap(task.join(take srv)) { return false }
+    if data != b"hi" || list.len(packets) != 1 { return false }
+    let UdpPacket(peer, at, len, truncated, ecn, stamp) = packets[0]
+    if peer.port != 4000u16 || at != 0 || len != 2 || truncated || ecn != 1 {
+        return false
+    }
+    match stamp {
+        Some(s) => s.domain == Software && s.quality == Exact && s.ns == 123456789u64,
         None => false,
     }
 }

@@ -19,7 +19,7 @@ pub(super) fn operation(op: u64) -> bool {
 }
 
 pub(super) fn packet_charge(count: usize) -> u64 {
-    48 * count as u64
+    64 * count as u64
 }
 
 impl Port {
@@ -30,13 +30,15 @@ impl Port {
         let mut words = [0; 11];
         match r.operation {
             UDP_OPEN => {
-                words[..6].copy_from_slice(&[
+                words[..8].copy_from_slice(&[
                     OPEN,
                     u64::from(a.family),
                     input.slots,
                     input.slot_bytes,
                     input.recv_bytes,
                     input.send_bytes,
+                    input.busy_poll_us,
+                    input.stamps_flags,
                 ]);
             }
             UDP_BIND | UDP_BIND_GROUP => {
@@ -46,10 +48,10 @@ impl Port {
                     a.hi,
                     a.lo,
                     u64::from(a.port),
-                    input.slots,
-                    input.slot_bytes,
-                    input.recv_bytes,
-                    input.send_bytes,
+                    input.slots | (input.slot_bytes << 32),
+                    input.recv_bytes | (input.send_bytes << 32),
+                    input.busy_poll_us | (input.stamps_flags << 32),
+                    0,
                     input.members,
                     input.steer,
                 ];

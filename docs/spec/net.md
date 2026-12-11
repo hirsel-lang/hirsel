@@ -1084,9 +1084,11 @@ a replay and a served Net make the same checks.
 ```hirsel core
 pub opaque resource type UdpSocket
 pub type Steer = Hash | Quic
-pub type UdpOptions = UdpOptions(slots: u32, slot_bytes: u32, recv_bytes: u32, send_bytes: u32)
-pub type UdpPacket = UdpPacket(peer: Addr, at: u64, len: u64, truncated: bool, ecn: u8)
+pub type UdpOptions = UdpOptions(slots: u32, slot_bytes: u32, recv_bytes: u32, send_bytes: u32, busy_poll_us: u32, stamps: Option[Stamps])
+pub type UdpPacket = UdpPacket(peer: Addr, at: u64, len: u64, truncated: bool, ecn: u8, stamp: Option[RxStamp])
 pub type UdpTx = UdpTx(to: Addr, at: u64, len: u64, ecn: u8, dscp: u8)
+
+pub fn udp_defaults() -> UdpOptions noalloc
 
 pub fn udp_open(n: Net, v6: bool, opts: UdpOptions) -> Result[UdpSocket, NetError] waits
 pub fn udp_bind(n: Net, a: Addr, opts: UdpOptions) -> Result[(UdpSocket, Addr), NetError] waits
@@ -1653,9 +1655,9 @@ each UDP direction, as served Unix does (NET-14); intersecting it with a concret
 the concrete rule. Its port receives these calls in addition to NET-14's:
 
 ```hirsel core
-pub type UdpNetOp = UdpOpen(v6: bool, slots: u32, slot_bytes: u32, recv_bytes: u32, send_bytes: u32) | UdpBind(addr: Addr, slots: u32, slot_bytes: u32, recv_bytes: u32, send_bytes: u32, members: u16, steer: Steer) | UdpRecv(socket: u64, room: u64, entries: u64) | UdpSend(socket: u64, data: u64, pkts: u64) | UdpLocal(socket: u64) | UdpTryRecv(socket: u64, room: u64, entries: u64)
+pub type UdpNetOp = UdpOpen(v6: bool, slots: u32, slot_bytes: u32, recv_bytes: u32, send_bytes: u32, busy_poll_us: u32, stamps: Option[TimestampConfig]) | UdpBind(addr: Addr, slots: u32, slot_bytes: u32, recv_bytes: u32, send_bytes: u32, busy_poll_us: u32, stamps: Option[TimestampConfig], members: u16, steer: Steer) | UdpRecv(socket: u64, room: u64, entries: u64) | UdpSend(socket: u64, data: u64, pkts: u64) | UdpLocal(socket: u64) | UdpTryRecv(socket: u64, room: u64, entries: u64)
 pub type UdpNetReply = UdpSockets(first: u64, count: u16, addr: Addr) | UdpPackets(count: u64)
-pub type UdpStaged = UdpStaged(peer: Addr, len: u64, appended: u64, ecn: u8)
+pub type UdpStaged = UdpStaged(peer: Addr, len: u64, appended: u64, ecn: u8, stamp: Option[RxStamp])
 pub fn fill_packets(mut s: Served[NetOp], mut c: Call[NetOp], take p: List[UdpStaged]) -> u64
 ```
 
@@ -1672,7 +1674,7 @@ A `UdpBind` with `members` 1 is `udp_bind`. A served receive stages two things a
 - **packet records** with `provide.fill_packets`, at most `entries`.
 
 `provide.fill_packets` stages at most `entries` records and returns how many it took. Each
-staged record takes 48 bytes of the **port's room** `n`, the one payer of every byte a server
+staged record takes 64 bytes of the **port's room** `n`, the one payer of every byte a server
 keeps ([MEM-24](budgets.md#mem-24-logical-charges), Charge parity), as staged payload bytes
 already do. It never takes them from the server's current limit. When the room cannot hold
 every record the call would stage, `fill_packets` stages none and raises `Capacity` in the
@@ -1686,7 +1688,7 @@ the room exactly once, when the call settles, whichever way it settles:
 - the seal of the port, for every call still staged.
 
 The settlement takes the staging with it, so no later path can return the same bytes. With
-one spare entry, 48 bytes free in the room and none in the server's current limit, the
+one spare entry, 64 bytes free in the room and none in the server's current limit, the
 record is staged. With 0 bytes free in the room and plenty in the current limit, the server
 raises `Capacity`. The caller derives each `at` itself from the
 running total of `appended`. So a receive with room 0 and one entry can still return the

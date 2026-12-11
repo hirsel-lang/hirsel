@@ -1,5 +1,11 @@
 //! UDP on Linux: batched `sendmmsg`/`recvmmsg`, GSO (`UDP_SEGMENT`) and GRO
 //! (`UDP_GRO`), and path-MTU probing that sets DF without trusting the cache.
+use crate::reactor::tcp::stamps::{
+    SCM_TIMESTAMPING, SO_TIMESTAMPING, SOF_TIMESTAMPING_OPT_TSONLY, SOF_TIMESTAMPING_RAW_HARDWARE,
+    SOF_TIMESTAMPING_RX_HARDWARE, SOF_TIMESTAMPING_RX_SOFTWARE, SOF_TIMESTAMPING_SOFTWARE,
+    parse_scm_timestamping_bytes, timespec_to_ns,
+};
+use hirsel_core_net::tcp_options::{RxStamp, StampQuality, TimestampConfig, TimestampDomain};
 use std::{
     io,
     os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
@@ -28,6 +34,8 @@ pub(crate) fn socket(
     coalesce: bool,
     recv_bytes: u32,
     send_bytes: u32,
+    busy_poll_us: u32,
+    stamps: Option<TimestampConfig>,
 ) -> io::Result<OwnedFd> {
     let family = if v6 { libc::AF_INET6 } else { libc::AF_INET };
     // SAFETY: socket has no caller memory operands and returns a fresh descriptor.
@@ -55,11 +63,84 @@ pub(crate) fn socket(
     };
     set_buffer(libc::SO_RCVBUF, recv_bytes)?;
     set_buffer(libc::SO_SNDBUF, send_bytes)?;
+    if busy_poll_us > 0 {
+        let value =
+            i32::try_from(busy_poll_us).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+        if let Err(err) = super::set_option(&fd, libc::SOL_SOCKET, libc::SO_BUSY_POLL, value) {
+            if err.raw_os_error() == Some(libc::EPERM) {
+                return Err(io::Error::from_raw_os_error(libc::ENOBUFS));
+            }
+            return Err(err);
+        }
+        let actual = super::get_option(&fd, libc::SOL_SOCKET, libc::SO_BUSY_POLL)
+            .map_err(|_| io::Error::from_raw_os_error(libc::ENOBUFS))?;
+        if actual < 0 || (actual as u32) < busy_poll_us {
+            return Err(io::Error::from_raw_os_error(libc::ENOBUFS));
+        }
+    }
+    if let Some(cfg) = stamps {
+        let mut flags = SOF_TIMESTAMPING_SOFTWARE;
+        if matches!(cfg.domain, TimestampDomain::Hardware) {
+            flags |= SOF_TIMESTAMPING_RAW_HARDWARE;
+        }
+        if cfg.mask.rx {
+            flags |= match cfg.domain {
+                TimestampDomain::Software => SOF_TIMESTAMPING_RX_SOFTWARE,
+                TimestampDomain::Hardware => SOF_TIMESTAMPING_RX_HARDWARE,
+            };
+        }
+        if cfg.mask.any_tx() {
+            flags |= SOF_TIMESTAMPING_OPT_TSONLY;
+        }
+        super::set_option(&fd, libc::SOL_SOCKET, SO_TIMESTAMPING, flags as i32)?;
+    }
     if v6 {
         super::set_option(&fd, libc::IPPROTO_IPV6, libc::IPV6_V6ONLY, 1)?;
     }
     configure(&fd, v6, coalesce)?;
     Ok(fd)
+}
+
+/// Extract a domain-pure Linux `SCM_TIMESTAMPING` UDP RX stamp (`Software -> ts[0]`,
+/// `Hardware -> ts[2]` with no silent SW fallback).
+pub(crate) fn extract_rx_stamp(
+    level: i32,
+    ty: i32,
+    value: &[u8],
+    domain: TimestampDomain,
+) -> Option<Option<u64>> {
+    if level != libc::SOL_SOCKET || ty != SCM_TIMESTAMPING {
+        return None;
+    }
+    let ts = parse_scm_timestamping_bytes(value)?;
+    let selected = match domain {
+        TimestampDomain::Software => ts[0],
+        TimestampDomain::Hardware => ts[2],
+    };
+    Some(timespec_to_ns(selected))
+}
+
+pub(crate) fn finalize_rx_stamp(
+    domain: TimestampDomain,
+    raw_ns: Option<Option<u64>>,
+    coalesced: bool,
+) -> RxStamp {
+    match raw_ns.flatten() {
+        Some(ns) => RxStamp {
+            domain,
+            quality: if coalesced {
+                StampQuality::Coalesced
+            } else {
+                StampQuality::Exact
+            },
+            ns,
+        },
+        None => RxStamp {
+            domain,
+            quality: StampQuality::Unavailable,
+            ns: 0,
+        },
+    }
 }
 
 /// Apply ECN, DF, optional GRO, close-on-exec and nonblocking mode to a UDP socket.

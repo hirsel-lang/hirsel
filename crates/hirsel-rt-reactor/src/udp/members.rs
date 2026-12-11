@@ -1,4 +1,5 @@
 use super::{Captured, HEADER_BYTES, Options};
+use hirsel_core_net::tcp_options::RxStamp;
 use std::{
     cell::UnsafeCell,
     io,
@@ -18,6 +19,7 @@ struct Header {
     length: usize,
     appended: usize,
     ecn: u8,
+    stamp: Option<RxStamp>,
     captured_at: u64,
 }
 
@@ -76,13 +78,14 @@ pub fn member_queue(options: Options) -> io::Result<(MemberProducer, MemberReade
 impl MemberProducer {
     /// Publish one datagram into a free slot. A full queue keeps its existing prefix.
     pub fn push(&mut self, peer: SocketAddr, ecn: u8, length: usize, payload: &[u8]) -> bool {
-        self.push_at(peer, ecn, length, payload, 0)
+        self.push_at(peer, ecn, None, length, payload, 0)
     }
 
     pub(crate) fn push_at(
         &mut self,
         peer: SocketAddr,
         ecn: u8,
+        stamp: Option<RxStamp>,
         length: usize,
         payload: &[u8],
         captured_at: u64,
@@ -102,6 +105,7 @@ impl MemberProducer {
                 length,
                 appended: payload.len(),
                 ecn,
+                stamp,
                 captured_at,
             });
             std::ptr::copy_nonoverlapping(payload.as_ptr(), slot.add(HEADER_BYTES), payload.len());
@@ -138,6 +142,7 @@ impl MemberReader {
         Some(Captured::Datagram {
             peer: header.peer,
             ecn: header.ecn,
+            stamp: header.stamp,
             length: header.length,
             payload,
             captured_at: header.captured_at,
