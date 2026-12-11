@@ -916,6 +916,8 @@ mod tests {
 
     #[test]
     fn ingress_loss_formats_exit_status_and_sigkill_reasons() {
+        use std::io::Write;
+
         let exited = format_ingress_loss(
             4242,
             "process exited",
@@ -950,7 +952,11 @@ mod tests {
         // Live child exiting with status 75 is detected and reaped cleanly via `Ingress::turn`.
         let dir = tempfile::tempdir().unwrap();
         let helper = dir.path().join("exit75.sh");
-        fs::write(&helper, "#!/bin/sh\nexit 75\n").unwrap();
+        fs::write(
+            &helper,
+            format!("#!/bin/sh\nread -r _ <&{CONTROL_FD} || exit 1\nexit 75\n"),
+        )
+        .unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -967,7 +973,8 @@ mod tests {
         );
         let mut notices = Vec::new();
         assert!(!ingress.turn(&poll, &[], &mut notices).unwrap());
-        assert!(ingress.running.is_some());
+        let running = ingress.running.as_mut().expect("ingress child must start");
+        running.control.stream.write_all(b"exit\n").unwrap();
         let mut events = [ReadyEvent::EMPTY; 8];
         let mut lost = false;
         for _ in 0..10 {
