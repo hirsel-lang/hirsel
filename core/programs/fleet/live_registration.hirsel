@@ -158,7 +158,7 @@ pub const REGISTRATION_FRAME: u64 = 1048576u64
 
 fn receive_registration(
     mut c: Control,
-    d: Deliveries,
+    mut d: Deliveries,
     mut db: store.Db,
     node: u64,
     incarnation: u64,
@@ -175,31 +175,66 @@ fn receive_registration(
     let Ok(take row) = std.codec.decode(co, raw) else {
         return Ok(0)
     }
-    accept_registration(mut db, c.tables, d, node, incarnation, row)?
+    accept_registration(mut c, mut d, mut db, node, incarnation, row)?
     Ok(size)
 }
 
 fn accept_registration(
+    mut c: Control,
+    mut d: Deliveries,
     mut db: store.Db,
-    tables: ControlTables,
-    d: Deliveries,
     node: u64,
     incarnation: u64,
     row: platform.operator.RegistrationRow,
 ) -> Result[(), MoveError] waits {
     if let (GroupRegistration(child), Some(seat)) = (view row.at, view row.class_seat) {
         if seat.binding.child == child {
-            record_class_seat(mut db, tables, d, node, incarnation, seat)?
+            let active = record_class_seat(mut db, c.tables, d, node, incarnation, seat)?
+            if active && incarnation > seat.binding.incarnation {
+                if let Some(RegisteredGroup(group_incarnation, Some(parent))) = view row.facts {
+                    if group_incarnation == seat.binding.group_incarnation
+                        && parent.hub == seat.binding.hub
+                        && parent.param == seat.binding.param {
+                        renew_class_order(mut c, mut d, mut db, seat.binding, incarnation)?
+                    }
+                }
+            }
         }
     }
-    register_host(mut db, tables, node, incarnation, row)
+    register_host(mut db, c.tables, node, incarnation, row)
+}
+
+// Registration supplies the same class seat over the new authenticated Catalog link.
+// Reload a cold Place only when its acknowledged order actually needs renewal.
+fn renew_class_order(
+    mut c: Control,
+    mut d: Deliveries,
+    mut db: store.Db,
+    binding: platform.operator.ClassSeatBinding,
+    incarnation: u64,
+) -> Result[(), MoveError] waits {
+    let reader = store.reader(db) ?=> |_| Storage
+    let snap = store.snapshot(db)
+    let Some(row) = store.get(reader, snap, d.tables.orders, binding.place) ?=> |_| Storage else {
+        return Ok(())
+    }
+    if row.order.group != binding.child
+        || row.order.node != binding.catalog
+        || row.order.incarnation >= incarnation
+        || row.outcome != Some(Taken)
+        || !(host_requested_place(c, db, binding.place)?)
+        || !(load_place(mut c, mut d, db, binding.place)?) {
+        return Ok(())
+    }
+    let _ = resign_order(mut d, mut c, mut db, row, incarnation)?
+    Ok(())
 }
 
 // A founder has no link to itself. Consume a due registration before advancing
 // its inventory, and acknowledge only after the same writes as a linked host.
 fn founder_registration(
     mut d: Deliveries,
-    c: Control,
+    mut c: Control,
     mut db: store.Db,
     net: Net,
     clock: Clock,
@@ -209,13 +244,15 @@ fn founder_registration(
         return Ok(())
     }
     if let Some((seq, row)) = due {
-        accept_registration(mut db, c.tables, d, c.me, incarnation, row)?
+        let node = c.me
+        accept_registration(mut c, mut d, mut db, node, incarnation, row)?
         let _ = local_catalog(clock, net, RegistrationDoneAsk(seq))
     } else if let Ok(
         RegistrationAnswer(next),
     ) = local_catalog(clock, net, RegistrationAsk(clone(d.registration_cursor))) {
         if let Some(row) = next {
-            accept_registration(mut db, c.tables, d, c.me, incarnation, row)?
+            let node = c.me
+            accept_registration(mut c, mut d, mut db, node, incarnation, row)?
             d.registration_cursor = Some(clone(row.at))
         } else {
             d.registration_cursor = None
@@ -235,22 +272,22 @@ fn record_class_seat(
     node: u64,
     incarnation: u64,
     seat: platform.operator.SignedClassSeat,
-) -> Result[(), MoveError] waits {
+) -> Result[bool, MoveError] waits {
     let binding = view seat.binding
     if binding.place == 0
         || binding.catalog != node
         || binding.incarnation > incarnation
         || binding.group_incarnation == 0
         || binding.revision == 0 {
-        return Ok(())
+        return Ok(false)
     }
     let snap = store.snapshot(db)
     let reader = store.reader(db) ?=> |_| Storage
     let Some(public) = store.get(reader, snap, d.tables.catalog_keys, node) ?=> |_| Storage else {
-        return Ok(())
+        return Ok(false)
     }
     if !ed25519.verify(public, platform.operator.class_seat_message(binding), seat.signature) {
-        return Ok(())
+        return Ok(false)
     }
     // The Place's scope never changes, so its signed Order names the one this controller holds.
     // A founded fork holds P under the restored order instead, which binds the same seat.
@@ -271,7 +308,7 @@ fn record_class_seat(
                 order_message(original),
                 seat.assignment_signature,
             ) {
-                return Ok(())
+                return Ok(false)
             }
             SeatOrder(take original)
         },
@@ -288,11 +325,11 @@ fn record_class_seat(
                     platform.operator.restored_fork_order_message(body),
                     seat.assignment_signature,
                 ) {
-                return Ok(())
+                return Ok(false)
             }
             SeatForkOrder(clone(body))
         },
-        (None, None) => return Ok(()),
+        (None, None) => return Ok(false),
     }
     let requested = match view seat.retirement {
         Some(
@@ -311,7 +348,7 @@ fn record_class_seat(
             store.copy_env(authority),
             requested,
         ),
-        fn(mut tx, e) -> Result[(), store.Error] {
+        fn(mut tx, e) -> Result[bool, store.Error] {
             let next = view e.2.binding
             let p = next.place
             let removal = store.fetch(tx, e.0.removals, p)?
@@ -327,15 +364,15 @@ fn record_class_seat(
                     || prior.child != next.child
                     || prior.group_incarnation != next.group_incarnation
                     || prior.revision > next.revision {
-                    return Ok(())
+                    return Ok(false)
                 }
                 if prior.revision == next.revision {
                     if prior != next {
-                        return Ok(())
+                        return Ok(false)
                     }
                 } else {
                     if removing || owed {
-                        return Ok(())
+                        return Ok(false)
                     }
                     store.put(mut tx, e.0.class_seats, p, clone(e.2))?
                 }
@@ -351,21 +388,22 @@ fn record_class_seat(
                     },
                 }
                 if removing || !current {
-                    return Ok(())
+                    return Ok(false)
                 }
                 store.put(mut tx, e.0.class_seats, p, clone(e.2))?
             }
             if e.4 {
                 if let Some(record) = view removal {
                     if option.is_some(record.retained) || record.phase == Removed {
-                        return ack_class_removal(mut tx, e.0, p)
+                        ack_class_removal(mut tx, e.0, p)?
+                        return Ok(false)
                     }
                 }
                 if !owed {
                     store.put(mut tx, e.0.class_removal_requests, p, clone(e.2))?
                 }
             }
-            Ok(())
+            Ok(!removing && !owed && !e.4)
         },
     )
         ?=> |_| Storage
@@ -373,7 +411,7 @@ fn record_class_seat(
         return Error(Storage)
     }
     let _ = store.durable(mut db, done.ticket) ?=> |_| Storage
-    Ok(())
+    Ok(done.value)
 }
 
 // Accepted requests survive restart. The removal row, once committed, keeps
