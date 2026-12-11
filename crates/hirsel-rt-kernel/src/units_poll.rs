@@ -200,6 +200,35 @@ pub fn push_arrival(u: &Unit, id: u64, flags: Ready) {
     ext.pending.store(true, Ordering::Release);
 }
 
+/// Push simulated socket edge readiness (`SharedReceive` or transferred socket replay)
+/// into the Unit identified by `key` (P1 Cross-Unit DST Slice S3).
+#[cfg(feature = "sim-world")]
+pub fn push_unit_arrival_by_key(key: crate::unit::UnitKey, id: u64, flags: Ready) -> bool {
+    if let Some(u) = unit_ref(key.slot())
+        && u.key() == key
+    {
+        push_arrival(&u, id, flags);
+        return true;
+    }
+    false
+}
+
+/// Push simulated socket edge readiness directly into the currently running Unit's
+/// `SocketArrivals` queue (used by `CrossedSocket::SimWorld::attach`).
+#[cfg(feature = "sim-world")]
+pub fn push_current_unit_arrival(id: u64, flags: Ready) -> bool {
+    if !untied() {
+        return false;
+    }
+    let u = cur();
+    if u.is_null() {
+        return false;
+    }
+    // SAFETY: `cur()` is the active Unit running on this worker thread.
+    push_arrival(unsafe { &*u }, id, flags);
+    true
+}
+
 /// Whether another slot has already queued socket readiness for the running
 /// unit. An internal wait (`Reply::wait`, `run_beside`) may have consumed the
 /// unit's wake bit without draining its arrivals, so the scheduler checks this

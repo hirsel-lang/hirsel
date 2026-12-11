@@ -114,6 +114,8 @@ mod timed_park_tests;
 mod pq_exchange_tests;
 #[cfg(test)]
 mod schedule_tests;
+#[cfg(test)]
+mod sim_world_host_tests;
 
 #[cfg(test)]
 mod entry_tests;

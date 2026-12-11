@@ -124,7 +124,11 @@ impl<T> LazyMap<T> {
     pub fn is_empty(&self) -> bool {
         self.0.as_ref().is_none_or(|resources| resources.is_empty())
     }
-    pub(super) fn len(&self) -> usize {
+    #[cfg(feature = "unit-check")]
+    pub fn contains_key_pub(&self, key: &u64) -> bool {
+        self.contains_key(key)
+    }
+    pub fn len(&self) -> usize {
         self.0.as_ref().map_or(0, |resources| resources.len())
     }
     pub(crate) fn contains_key(&self, key: &u64) -> bool {
@@ -140,5 +144,59 @@ impl<T> LazyMap<T> {
     }
     pub(crate) fn clear(&mut self) {
         self.0 = None;
+    }
+    #[cfg(feature = "sim-world")]
+    pub(crate) fn drain_values(&mut self) -> Vec<T> {
+        self.0.take().map_or_else(Vec::new, |mut map| {
+            let mut out = Vec::with_capacity(map.len());
+            while let Some((_, v)) = map.pop_first() {
+                out.push(v);
+            }
+            out
+        })
+    }
+}
+
+impl super::RunGrants {
+    #[cfg(feature = "sim-world")]
+    pub fn set_sim_world(
+        &self,
+        world: std::sync::Arc<dyn std::any::Any + Send + Sync>,
+    ) -> Result<(), std::sync::Arc<dyn std::any::Any + Send + Sync>> {
+        self.sim_world.set(world)
+    }
+
+    #[cfg(feature = "sim-world")]
+    pub fn sim_world(&self) -> Option<&std::sync::Arc<dyn std::any::Any + Send + Sync>> {
+        self.sim_world.get()
+    }
+
+    #[cfg(feature = "unit-check")]
+    pub fn hand_over_for_test(
+        &self,
+        payer: hirsel_rt_kernel::funding::Payer,
+    ) -> hirsel_rt_kernel::funding::charge::HandedOver {
+        self.hand_over(payer)
+    }
+}
+
+#[cfg(feature = "unit-check")]
+impl super::Files {
+    pub fn insert_tls_write_for_test(&mut self, key: u64) {
+        self.tls_writes
+            .insert(key, crate::secret::TlsWrite::new(None, Default::default()));
+    }
+
+    pub fn with_tls(settings: hirsel_rt_reactor::TlsSettings) -> Self {
+        let run = super::RunGrants::default();
+        assert!(
+            run.tls
+                .set(Box::new(crate::os_tls::Cache::for_test(settings)))
+                .is_ok()
+        );
+        Self::with_registry(super::Registry {
+            run: std::sync::Arc::new(run),
+            ..super::Registry::default()
+        })
     }
 }

@@ -142,11 +142,25 @@ impl CrossingPoint {
 }
 
 #[cfg(feature = "sim-world")]
+mod providers;
+#[cfg(feature = "sim-world")]
+pub use providers::{
+    SimNetAddr, SimUdpCreateOpts, SimUdpRxDesc, SimUdpTxDesc, fs_abort, fs_request, net_abort,
+    net_accept, net_attach, net_connect, net_detach, net_listen, net_local_addr, net_peer_addr,
+    net_recv, net_recv_ready, net_release, net_resolve, net_send, udp_abort, udp_attach,
+    udp_create, udp_detach, udp_local_addr, udp_recv, udp_release, udp_send,
+};
+
+#[cfg(feature = "sim-world")]
 mod active {
     use super::*;
-    use crate::unit::{
-        UnitKey,
-        ledger::{ArrivalRef, PortRef},
+    use crate::{
+        provider::{IoError, Outcome, Request, Step},
+        unit::{
+            UnitKey,
+            ledger::{ArrivalRef, PortRef},
+        },
+        units::Ready,
     };
     use std::cell::Cell;
 
@@ -205,6 +219,38 @@ mod active {
         pub clock_bind_telemetry: fn(SimClockId),
         pub bind_sim_telemetry: fn(),
         pub sim_telemetry_stamp: fn() -> Option<u64>,
+        // Slice S3: WorldSimNet hooks
+        pub net_listen: fn(SimNetAddr, u16) -> Result<(SimObjectId, SimNetAddr), IoError>,
+        pub net_connect: fn(SimNetAddr, bool) -> Result<(SimObjectId, SimNetAddr), IoError>,
+        pub net_accept: fn(SimObjectId, u64) -> Result<Option<(SimObjectId, SimNetAddr)>, IoError>,
+        pub net_recv_ready: fn(SimObjectId, u64) -> Result<bool, IoError>,
+        pub net_recv: fn(SimObjectId, &mut [u8], u64) -> Result<Option<usize>, IoError>,
+        pub net_send: fn(SimObjectId, &[u8], &[u8], u64) -> Result<Option<usize>, IoError>,
+        pub net_local_addr: fn(SimObjectId) -> Result<SimNetAddr, IoError>,
+        pub net_peer_addr: fn(SimObjectId) -> Result<SimNetAddr, IoError>,
+        pub net_resolve: fn(&str, usize) -> Result<Vec<SimNetAddr>, IoError>,
+        pub net_abort: fn(SimObjectId, u64),
+        pub net_release: fn(SimObjectId, u8),
+        pub net_detach: fn(SimObjectId),
+        pub net_attach: fn(SimObjectId, u64) -> Ready,
+        // Slice S3: WorldSimUdp hooks
+        pub udp_create: fn(SimUdpCreateOpts) -> Result<(Vec<SimObjectId>, SimNetAddr), IoError>,
+        pub udp_local_addr: fn(SimObjectId) -> Result<SimNetAddr, IoError>,
+        pub udp_send: fn(SimObjectId, &[u8], &[SimUdpTxDesc]) -> Result<usize, IoError>,
+        pub udp_recv: fn(
+            SimObjectId,
+            &mut [u8],
+            usize,
+            bool,
+            u64,
+        ) -> Result<Option<(usize, Vec<SimUdpRxDesc>)>, IoError>,
+        pub udp_abort: fn(SimObjectId, u64),
+        pub udp_release: fn(SimObjectId),
+        pub udp_detach: fn(SimObjectId),
+        pub udp_attach: fn(SimObjectId),
+        // Slice S3: WorldSimFs hooks
+        pub fs_request: fn(*mut Request, u64) -> Step,
+        pub fs_abort: fn(*mut Request, u64, u8) -> Outcome,
     }
 
     thread_local! {
@@ -226,6 +272,11 @@ mod active {
     pub fn install_sim_hooks(hooks: &'static SimHooks) -> SimHooksGuard {
         let previous = SIM_HOOKS.replace(Some(hooks));
         SimHooksGuard { previous }
+    }
+
+    #[inline(always)]
+    pub(super) fn current_hooks() -> Option<&'static SimHooks> {
+        SIM_HOOKS.get()
     }
 
     #[inline(always)]

@@ -2,29 +2,36 @@
 //! and the single-worker `units::sim::launch_sim` execution loop.
 use crate::{
     arrivals::ArrivalLaneKey,
-    clock::{DueEvent, ImmediateWake, SimClockConfig, WallTimerEntry, WokenIdleWaiter},
+    clock::{
+        DueEvent, EventDomain, ImmediateWake, SimClockConfig, WallTimerEntry, WokenIdleWaiter,
+    },
     coordinator::{QuiescenceStep, SimCoordinator, SimMove},
+    net::{SimNetOwner, SimNetWake, SimSocketId},
     trace::SimDeadlock,
+    udp::{SimUdpSteer, SimUdpWake},
 };
 use hirsel_rt_kernel::{
+    provider::{IoError, Outcome, Request, Step},
     readiness::{Readies, hirsel_core_ready},
     run_stop::{RunEnd, Stop},
     sim_hooks::{
         CrossingKind, CrossingPoint, SimArrival, SimClockId, SimEventSeq, SimHooks, SimHooksGuard,
-        SimObjectId, SimUnitId, install_sim_hooks,
+        SimNetAddr, SimObjectId, SimUdpCreateOpts, SimUdpRxDesc, SimUdpTxDesc, SimUnitId,
+        WorldProviderKind, install_sim_hooks,
     },
     unit::{SimWakeGuard, UnitKey, Wake, install_sim_wake},
     units::{
         PoolHooks, Ready, SimPoolHooks, SimPoolHooksGuard,
         directory::Job,
         install_sim_pool_hooks,
+        poll::push_unit_arrival_by_key,
         sim::{
             self as kernel_sim, SimDriver, SimLaunchOutcome, SimNext, mark_unit_queued,
             park_current_turn, wake_unit_phase, yield_current_unit,
         },
     },
 };
-use std::{cell::RefCell, collections::VecDeque};
+use std::{cell::RefCell, collections::VecDeque, net::SocketAddr};
 
 /// Observed hook invocations recorded on the active `SimSession`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -411,6 +418,19 @@ fn hook_bind_sim_telemetry() {
     with_active(|state| state.coordinator.world.clock.bind_telemetry());
 }
 
+/// Borrow the active thread-local `SimWorld` inside a live `SimSession` / `launch_sim` run.
+/// Returns `None` if no `SimSession` is active on the current thread.
+pub fn with_active_world<R>(f: impl FnOnce(&mut crate::clock::SimWorld) -> R) -> Option<R> {
+    ACTIVE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let state = slot.as_mut()?;
+        Some(f(&mut state.coordinator.world))
+    })
+}
+
+mod providers;
+use providers::*;
+
 fn hook_sim_telemetry_stamp() -> Option<u64> {
     with_active(|state| state.coordinator.world.clock.telemetry_stamp())
 }
@@ -499,6 +519,29 @@ static SIM_HOOKS_TABLE: SimHooks = SimHooks {
     clock_bind_telemetry: hook_clock_bind_telemetry,
     bind_sim_telemetry: hook_bind_sim_telemetry,
     sim_telemetry_stamp: hook_sim_telemetry_stamp,
+    net_listen: hook_net_listen,
+    net_connect: hook_net_connect,
+    net_accept: hook_net_accept,
+    net_recv_ready: hook_net_recv_ready,
+    net_recv: hook_net_recv,
+    net_send: hook_net_send,
+    net_local_addr: hook_net_local_addr,
+    net_peer_addr: hook_net_peer_addr,
+    net_resolve: hook_net_resolve,
+    net_abort: hook_net_abort,
+    net_release: hook_net_release,
+    net_detach: hook_net_detach,
+    net_attach: hook_net_attach,
+    udp_create: hook_udp_create,
+    udp_local_addr: hook_udp_local_addr,
+    udp_send: hook_udp_send,
+    udp_recv: hook_udp_recv,
+    udp_abort: hook_udp_abort,
+    udp_release: hook_udp_release,
+    udp_detach: hook_udp_detach,
+    udp_attach: hook_udp_attach,
+    fs_request: hook_fs_request,
+    fs_abort: hook_fs_abort,
 };
 
 static SIM_POOL_HOOKS_TABLE: PoolHooks = PoolHooks::for_sim(SimPoolHooks {

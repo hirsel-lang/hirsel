@@ -57,6 +57,17 @@ pub unsafe extern "C" fn hirsel_core_socket_drop(context: *mut Context, key: u64
         if key & 3 == 2 {
             (*files).tls_writes.remove(&(key & !3));
         }
+        #[cfg(feature = "sim-world")]
+        if let Some(&sim_id) = (*files).sim_sockets.get(&(key & !3)) {
+            let part = (key & 3) as u8;
+            hirsel_rt_kernel::sim_hooks::net_release(sim_id, part);
+            if part == 0 {
+                (*files).sim_sockets.remove(&(key & !3));
+                (*files).tcp_routes.remove(&(key & !3));
+                (*files).tls_sessions.remove(&(key & !3));
+            }
+            return;
+        }
         #[cfg(feature = "record")]
         let source = match (*files).net_tape {
             Some(tape) => tape.source(key),

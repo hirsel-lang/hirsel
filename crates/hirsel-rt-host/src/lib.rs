@@ -42,6 +42,8 @@ pub mod sha1;
 pub mod sha256;
 pub mod sha512;
 pub mod signature;
+#[cfg(feature = "sim-world")]
+pub mod sim_world;
 pub mod stdin;
 pub mod stdin_secret;
 pub mod stop_signals;

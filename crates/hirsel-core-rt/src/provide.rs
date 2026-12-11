@@ -945,5 +945,17 @@ fn refused(requested: u64, available: u64) -> Outcome {
 }
 
 #[cfg(test)]
+pub(crate) fn dummy_cell_provider() -> Provider {
+    Provider {
+        state: ptr::null_mut(),
+        wait,
+        issue,
+        resume,
+        abort,
+        deliver,
+    }
+}
+
+#[cfg(test)]
 #[path = "provide_tests.rs"]
 mod tests;

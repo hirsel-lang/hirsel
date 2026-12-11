@@ -573,16 +573,24 @@ impl WorldSimClock {
 
 /// World-level simulated host state owned per simulated run (§2.2).
 ///
-/// Slice S2 populates `clock`; Slice S3 extends `SimWorld` with `net`, `udp`, `fs`,
-/// and `allowances` without changing `SimCoordinator`'s quiescence contract.
+/// Owns `clock`, `net`, `udp`, `fs`, and `allowances` with per-`SimWorld`
+/// lifetime and zero process-wide mutable globals.
 pub struct SimWorld {
     pub clock: WorldSimClock,
+    pub net: crate::net::WorldSimNet,
+    pub udp: crate::udp::WorldSimUdp,
+    pub fs: crate::fs::WorldSimFs,
+    pub allowances: crate::allowances::SimAllowances,
 }
 
 impl SimWorld {
     pub fn new(root_seed: u64) -> Self {
         Self {
             clock: WorldSimClock::new(root_seed),
+            net: crate::net::WorldSimNet::new(root_seed),
+            udp: crate::udp::WorldSimUdp::new(root_seed),
+            fs: crate::fs::WorldSimFs::new(root_seed),
+            allowances: crate::allowances::SimAllowances::default(),
         }
     }
 

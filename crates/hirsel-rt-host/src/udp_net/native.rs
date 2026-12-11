@@ -294,6 +294,12 @@ impl Call {
                 #[cfg(feature = "record")]
                 #[expect(clippy::unreachable, reason = "replayed sockets have no kernel socket")]
                 Carrier::Replayed { .. } => unreachable!(),
+                #[cfg(feature = "sim-world")]
+                #[expect(
+                    clippy::unreachable,
+                    reason = "WorldSimUdp sockets never enter native receive"
+                )]
+                Carrier::SimWorld(_) => unreachable!(),
             };
             match captured {
                 Some(Captured::Discarded) if budget.dispatch(0) => {
@@ -367,6 +373,12 @@ impl Call {
                             reason = "replayed sockets have no kernel socket"
                         )]
                         Carrier::Replayed { .. } => unreachable!(),
+                        #[cfg(feature = "sim-world")]
+                        #[expect(
+                            clippy::unreachable,
+                            reason = "WorldSimUdp sockets never enter native receive"
+                        )]
+                        Carrier::SimWorld(_) => unreachable!(),
                     }
                 }
                 None if n == 0 => {
@@ -386,5 +398,36 @@ impl Call {
         } else {
             Received::Batch(n)
         })
+    }
+}
+
+impl From<crate::net::Address> for SocketAddr {
+    fn from(address: crate::net::Address) -> Self {
+        let ip = if address.family == 0 {
+            std::net::IpAddr::V4(std::net::Ipv4Addr::from(address.lo as u32))
+        } else {
+            std::net::IpAddr::V6(std::net::Ipv6Addr::from(
+                u128::from(address.hi) << 64 | u128::from(address.lo),
+            ))
+        };
+        SocketAddr::new(ip, address.port)
+    }
+}
+
+impl From<SocketAddr> for crate::net::Address {
+    fn from(address: SocketAddr) -> Self {
+        let (family, hi, lo) = match address.ip() {
+            std::net::IpAddr::V4(ip) => (0, 0, u64::from(u32::from(ip))),
+            std::net::IpAddr::V6(ip) => {
+                let n = u128::from(ip);
+                (1, (n >> 64) as u64, n as u64)
+            }
+        };
+        Self {
+            family,
+            hi,
+            lo,
+            port: address.port(),
+        }
     }
 }

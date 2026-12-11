@@ -8,18 +8,25 @@
 #[cfg(test)]
 hirsel_guard::install!();
 
+pub mod allowances;
 pub mod arrivals;
 pub mod chooser;
 pub mod clock;
 #[cfg(test)]
 mod clock_tests;
 pub mod coordinator;
+pub mod fs;
 pub mod hooks;
+pub mod net;
 pub mod profile;
 #[cfg(test)]
 mod sim_tests;
 pub mod trace;
+pub mod udp;
+#[cfg(test)]
+mod world_providers_tests;
 
+pub use allowances::{SimAllowances, SimOsProfile};
 pub use arrivals::{ArrivalLaneKey, HeldArrival, InFlightArrivals};
 pub use chooser::{ChoiceContext, SimChooser, SimScript};
 pub use clock::{
@@ -30,16 +37,32 @@ pub use clock::{
 pub use coordinator::{
     CrossingRecord, ParkReason, QuiescenceStep, SimCoordinator, SimMove, SimUnitEntry, UnitSimState,
 };
+pub use fs::{
+    SIM_SECTOR_BYTES, SimFsFault, SimFsImage, SimFsIoEvent, SimFsOutcome, SimFsReceipt,
+    SimFsScheduledOp, SimFsTear, SimFsWriteFaults, SimInode, SimInodeVersion, SimMountId,
+    SimNameChange, SimPendingWrite, SimSectorImage, WorldSimFs,
+};
 pub use hirsel_rt_kernel::sim_hooks::{
-    CrossingKind, CrossingPhase, CrossingPoint, SimClockId, SimEventSeq, SimObjectId, SimUnitId,
-    WorldProviderKind,
+    CrossingKind, CrossingPhase, CrossingPoint, SimClockId, SimEventSeq, SimNetAddr, SimObjectId,
+    SimUdpCreateOpts, SimUdpRxDesc, SimUdpTxDesc, SimUnitId, WorldProviderKind,
 };
 pub use hooks::{
     SimHookCounters, SimRunOutcome, SimRunResult, SimSession, launch_sim, launch_sim_jobs,
-    launch_sim_with,
+    launch_sim_with, with_active_world,
+};
+pub use net::{
+    NET_ERR_DENIED, NET_ERR_EXHAUSTED, NET_ERR_IN_USE, NET_ERR_REFUSED, NET_ERR_RESET,
+    NET_ERR_TIMED_OUT, SimFlight, SimNetConfig, SimNetOwner, SimNetWaiter, SimNetWake,
+    SimPartition, SimSocketId, SimTcpEndpoint, SimTcpListener, SimTcpOptions, SimTcpStream,
+    SimTlsFailure, SimTlsHandshake, SimTlsHello, WorldSimNet,
 };
 pub use profile::{
     DOMAIN_CLOCK_SKEW, DOMAIN_FS, DOMAIN_NET, DOMAIN_PROFILE, DOMAIN_UDP, DOMAIN_UNIT_SCHED,
     DOMAIN_UNIT_TASKS, SimProfile, SimStrategy, SkewMode, derive_seed, derive_stream,
 };
 pub use trace::{RecordedChoice, SimDeadlock, SimDeadlockUnit, SimDecision, SimTraceRecorder};
+pub use udp::{
+    SimUdpBinding, SimUdpCapture, SimUdpCaptureRecord, SimUdpConfig, SimUdpDatagram,
+    SimUdpEndpoint, SimUdpFlight, SimUdpFlightItem, SimUdpImpairment, SimUdpLink, SimUdpLinkStats,
+    SimUdpLoss, SimUdpOwner, SimUdpSteer, SimUdpWake, WorldSimUdp, steer_member,
+};

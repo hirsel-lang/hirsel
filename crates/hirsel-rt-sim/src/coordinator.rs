@@ -201,6 +201,21 @@ impl SimCoordinator {
         payload: impl FnOnce(u64) + Send + 'static,
     ) -> SimEventSeq {
         let seq = self.alloc_event_seq();
+        self.schedule_world_event_with_seq(at_world_ns, domain, object, seq, target_unit, payload);
+        seq
+    }
+
+    /// Schedule a world-provider event using a pre-allocated `SimEventSeq` so provider
+    /// flight maps (`WorldSimNet::flights`, `WorldSimUdp::flights`) share the exact event key.
+    pub fn schedule_world_event_with_seq(
+        &mut self,
+        at_world_ns: u64,
+        domain: EventDomain,
+        object: SimObjectId,
+        seq: SimEventSeq,
+        target_unit: Option<SimUnitId>,
+        payload: impl FnOnce(u64) + Send + 'static,
+    ) {
         self.world.clock.schedule_world_event(ScheduledWorldEvent {
             at_world_ns,
             key: WorldEventKey {
@@ -211,7 +226,6 @@ impl SimCoordinator {
             target_unit,
             payload: Box::new(payload),
         });
-        seq
     }
 
     /// Enable decision recording (`verbose = true` keeps full `SimDecision` metadata).

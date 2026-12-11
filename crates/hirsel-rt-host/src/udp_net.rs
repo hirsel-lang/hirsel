@@ -6,6 +6,10 @@ pub mod native;
 #[cfg(feature = "record")]
 pub mod record;
 pub mod served;
+#[cfg(feature = "sim-world")]
+mod sim_world;
+#[cfg(all(feature = "sim-world", feature = "unit-check"))]
+pub use sim_world::insert_sim_world_udp_for_test;
 
 use crate::{
     entry::{hirsel_core_capability_handle, hirsel_core_capability_provider},
@@ -141,6 +145,8 @@ enum Carrier {
     Standalone(Standalone),
     Member(UdpMember),
     Served(served::Socket),
+    #[cfg(feature = "sim-world")]
+    SimWorld(crate::sim_world::SimUdpHandle),
     #[cfg(feature = "record")]
     Replayed {
         _pool: Arc<SocketCharge>,
@@ -167,6 +173,12 @@ impl Resource {
             Carrier::Member(member) => member.socket(),
             #[expect(clippy::unreachable, reason = "served sockets have no kernel socket")]
             Carrier::Served(_) => unreachable!("served operations do not use kernel sockets"),
+            #[cfg(feature = "sim-world")]
+            #[expect(
+                clippy::unreachable,
+                reason = "sim-world sockets have no kernel socket"
+            )]
+            Carrier::SimWorld(_) => unreachable!("sim-world operations do not use kernel sockets"),
             #[cfg(feature = "record")]
             #[expect(clippy::unreachable, reason = "replayed sockets have no kernel socket")]
             Carrier::Replayed { .. } => {
@@ -253,6 +265,10 @@ impl Transfer {
     pub(crate) fn detach(files: &mut Files, key: u64) -> Self {
         #[expect(clippy::unwrap_used, reason = "a transfer detaches a live socket")]
         let resource = files.udp_sockets.remove(&key).unwrap();
+        #[cfg(feature = "sim-world")]
+        if let Carrier::SimWorld(ref handle) = resource.carrier {
+            hirsel_rt_kernel::sim_hooks::udp_detach(handle.id);
+        }
         let watch = if let Carrier::Standalone(socket) = &resource.carrier {
             Some(
                 files
@@ -271,6 +287,10 @@ impl Transfer {
     }
 
     pub(crate) fn attach(mut self, files: &mut Files) -> u64 {
+        #[cfg(feature = "sim-world")]
+        if let Carrier::SimWorld(ref handle) = self.resource.carrier {
+            hirsel_rt_kernel::sim_hooks::udp_attach(handle.id);
+        }
         if let Carrier::Standalone(socket) = &mut self.resource.carrier {
             #[expect(clippy::unwrap_used, reason = "detach kept a standalone's watch")]
             let watch = self.watch.take().unwrap();
@@ -281,37 +301,6 @@ impl Transfer {
         }
         files.udp_sockets.insert(self.key, self.resource);
         self.key
-    }
-}
-
-impl From<Address> for SocketAddr {
-    fn from(address: Address) -> Self {
-        let ip = if address.family == 0 {
-            IpAddr::V4(Ipv4Addr::from(address.lo as u32))
-        } else {
-            IpAddr::V6(Ipv6Addr::from(
-                u128::from(address.hi) << 64 | u128::from(address.lo),
-            ))
-        };
-        SocketAddr::new(ip, address.port)
-    }
-}
-
-impl From<SocketAddr> for Address {
-    fn from(address: SocketAddr) -> Self {
-        let (family, hi, lo) = match address.ip() {
-            IpAddr::V4(ip) => (0, 0, u64::from(u32::from(ip))),
-            IpAddr::V6(ip) => {
-                let n = u128::from(ip);
-                (1, (n >> 64) as u64, n as u64)
-            }
-        };
-        Self {
-            family,
-            hi,
-            lo,
-            port: address.port(),
-        }
     }
 }
 
@@ -480,6 +469,10 @@ pub(crate) unsafe fn step(request: *mut Request, token: u64) -> Step {
         let call = &mut *request.path.cast_mut().cast::<Call>();
         match request.operation {
             UDP_OPEN | UDP_BIND | UDP_BIND_GROUP => {
+                #[cfg(feature = "sim-world")]
+                if crate::sim_world::owns_net(&call.provider) {
+                    return complete(call.create_sim_world(request.operation != UDP_OPEN));
+                }
                 return complete(call.create(request.operation != UDP_OPEN));
             }
             _ => {}
@@ -487,6 +480,11 @@ pub(crate) unsafe fn step(request: *mut Request, token: u64) -> Step {
         let files = &mut *call.files;
         #[expect(clippy::unwrap_used, reason = "the call's key names a live socket")]
         let resource = files.udp_sockets.get_mut(&call.key).unwrap();
+        #[cfg(feature = "sim-world")]
+        if let Carrier::SimWorld(ref handle) = resource.carrier {
+            let sim_id = handle.id;
+            return sim_world::step_sim_world(request, call, resource, sim_id, token);
+        }
         if request.operation == UDP_LOCAL_ADDR {
             return complete(match resource.socket().local_addr() {
                 Ok(value) => {
@@ -617,6 +615,9 @@ pub(crate) unsafe fn step(request: *mut Request, token: u64) -> Step {
                 Carrier::Member(_) => {}
                 #[expect(clippy::unreachable, reason = "served sockets have no kernel socket")]
                 Carrier::Served(_) => unreachable!(),
+                #[cfg(feature = "sim-world")]
+                #[expect(clippy::unreachable, reason = "sim-world sockets handled above")]
+                Carrier::SimWorld(_) => unreachable!(),
                 #[cfg(feature = "record")]
                 #[expect(clippy::unreachable, reason = "replayed sockets have no kernel socket")]
                 Carrier::Replayed { .. } => unreachable!(),
@@ -645,6 +646,10 @@ pub(crate) unsafe fn abort(request: *mut Request, token: u64, reason: u8) -> Out
             );
             if let Carrier::Standalone(socket) = &resource.carrier {
                 files.sockets.disarm(socket.readiness, sending);
+            }
+            #[cfg(feature = "sim-world")]
+            if let Carrier::SimWorld(handle) = &resource.carrier {
+                hirsel_rt_kernel::sim_hooks::udp_abort(handle.id, token);
             }
         }
         if call.progress != 0 {
@@ -731,7 +736,11 @@ unsafe fn create(
         let taped = hirsel_rt_kernel::recording::owns(&provider);
         #[cfg(not(feature = "record"))]
         let taped = false;
-        if !served && !taped && !crate::os::owns(&provider) {
+        #[cfg(feature = "sim-world")]
+        let sim_world = crate::sim_world::owns_net(&provider);
+        #[cfg(not(feature = "sim-world"))]
+        let sim_world = false;
+        if !served && !taped && !sim_world && !crate::os::owns(&provider) {
             return fail(DENIED);
         }
         #[cfg(feature = "record")]

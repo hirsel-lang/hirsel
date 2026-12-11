@@ -289,6 +289,9 @@ pub struct RunGrants {
     /// the run: its operations read them as a recorded Net reads its source's.
     #[cfg(feature = "record")]
     pub unit_net_rules: Mutex<Vec<crate::net::RulesStorage>>,
+    /// Per-run `SimWorld` reference pinned across all Units under `--sim` (P1 §2.2).
+    #[cfg(feature = "sim-world")]
+    pub sim_world: OnceLock<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 impl RunGrants {
@@ -366,6 +369,11 @@ pub struct Files {
     pub(crate) tls_writes: LazyMap<crate::secret::TlsWrite>,
     /// TLS-9: each live `Hello`, keyed by its socket's key.
     pub tls_hellos: LazyMap<Box<crate::tls_server::Hello>>,
+    /// Unit-local `WorldSimNet` socket/listener keys -> world-unique `SimObjectId`.
+    #[cfg(feature = "sim-world")]
+    pub sim_sockets: LazyMap<hirsel_rt_kernel::sim_hooks::SimObjectId>,
+    #[cfg(feature = "sim-world")]
+    pub(crate) next_sim_socket: u64,
     pub registry: Registry,
 }
 impl Registry {
@@ -687,20 +695,6 @@ impl Files {
         handle.cast()
     }
 
-    #[cfg(feature = "unit-check")]
-    pub fn with_tls(settings: hirsel_rt_reactor::TlsSettings) -> Self {
-        let run = RunGrants::default();
-        assert!(
-            run.tls
-                .set(Box::new(crate::os_tls::Cache::for_test(settings)))
-                .is_ok()
-        );
-        Self::with_registry(Registry {
-            run: Arc::new(run),
-            ..Registry::default()
-        })
-    }
-
     pub(crate) fn with_registry(registry: Registry) -> Self {
         Self {
             sockets: Default::default(),
@@ -713,6 +707,10 @@ impl Files {
             tls_sessions: Default::default(),
             tls_writes: Default::default(),
             tls_hellos: Default::default(),
+            #[cfg(feature = "sim-world")]
+            sim_sockets: LazyMap::default(),
+            #[cfg(feature = "sim-world")]
+            next_sim_socket: 0,
             #[cfg(feature = "record")]
             net_tape: None,
             #[cfg(feature = "record")]
@@ -729,8 +727,13 @@ impl Files {
 
     /// Host resources still owned by the guest before forced run teardown.
     pub fn owned_handles(&self) -> usize {
+        #[cfg(feature = "sim-world")]
+        let sim_sockets = self.sim_sockets.len();
+        #[cfg(not(feature = "sim-world"))]
+        let sim_sockets = 0;
         self.registry.owned_count()
             + self.sockets.len()
+            + sim_sockets
             + self.compiler_inputs.len()
             + self.udp_sockets.len()
             + self.datagrams.len()
@@ -747,6 +750,12 @@ impl Files {
     pub unsafe fn close_all(&mut self, context: *mut Context) {
         self.compiler_inputs.clear();
         self.sockets = hirsel_rt_reactor::Sockets::default();
+        #[cfg(feature = "sim-world")]
+        {
+            for sim_id in self.sim_sockets.drain_values() {
+                hirsel_rt_kernel::sim_hooks::net_release(sim_id, 0);
+            }
+        }
         self.udp_sockets.clear();
         self.tls_sessions.clear();
         self.tls_hellos.clear();

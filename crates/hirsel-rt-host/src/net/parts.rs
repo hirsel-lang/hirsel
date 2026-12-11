@@ -22,6 +22,14 @@ pub unsafe extern "C" fn hirsel_core_net_split(
             };
         }
         let files = host_file::files(context);
+        #[cfg(feature = "sim-world")]
+        if (*files).sim_sockets.contains_key(&key) {
+            return Outcome {
+                value: key | 1,
+                written: key | 2,
+                ..Outcome::default()
+            };
+        }
         #[cfg(feature = "record")]
         let (read, write) = if let Some(tape) = (*files).net_tape {
             crate::recording::socket_parts(&tape.provider, tape.handle(key), 0b110);
@@ -100,6 +108,13 @@ pub unsafe extern "C" fn hirsel_core_net_join(
             })
         {
             return refused();
+        }
+        #[cfg(feature = "sim-world")]
+        if (*files).sim_sockets.contains_key(&key) {
+            return Outcome {
+                value: key,
+                ..Outcome::default()
+            };
         }
         #[cfg(feature = "record")]
         let source = match (*files).net_tape {

@@ -2,16 +2,21 @@ use super::TcpRoute;
 use crate::host_file;
 
 /// Owns a socket or listener while it is in transit.
-pub(crate) struct CrossedSocket {
-    carrier: Option<hirsel_rt_reactor::SocketTransfer>,
-    udp: Option<crate::udp_net::Transfer>,
-    route: Option<TcpRoute>,
-    /// A `Hello`'s record moves with its socket (TLS-9: `Hello` is `send`).
-    hello: Option<Box<crate::tls_server::Hello>>,
-    /// A recording unit's socket: its object there and its snapshot
-    /// (docs/recording.md, "Sockets that cross").
-    #[cfg(feature = "record")]
-    taped: Option<Box<crate::recording::Departed>>,
+pub(crate) enum CrossedSocket {
+    Native {
+        carrier: Option<hirsel_rt_reactor::SocketTransfer>,
+        udp: Option<crate::udp_net::Transfer>,
+        route: Option<TcpRoute>,
+        /// A `Hello`'s record moves with its socket (TLS-9: `Hello` is `send`).
+        hello: Option<Box<crate::tls_server::Hello>>,
+        /// A recording unit's socket: its object there and its snapshot
+        /// (docs/recording.md, "Sockets that cross").
+        #[cfg(feature = "record")]
+        taped: Option<Box<crate::recording::Departed>>,
+    },
+    /// A `WorldSimNet` whole plain TCP socket or listener in transit across Units (P1 §2.2).
+    #[cfg(feature = "sim-world")]
+    SimWorld(crate::sim_world::SimSocketTransfer),
 }
 
 // SAFETY: the provider descriptor moves as opaque data and is used only
@@ -40,7 +45,7 @@ impl CrossedSocket {
 
     pub(crate) fn detach(files: &mut host_file::Files, key: u64) -> Self {
         if crate::udp_net::is_socket(key) {
-            return Self {
+            return Self::Native {
                 carrier: None,
                 udp: Some(crate::udp_net::Transfer::detach(files, key)),
                 route: None,
@@ -48,6 +53,15 @@ impl CrossedSocket {
                 #[cfg(feature = "record")]
                 taped: None,
             };
+        }
+        #[cfg(feature = "sim-world")]
+        if let Some(sim_id) = files.sim_sockets.remove(&key) {
+            hirsel_rt_kernel::sim_hooks::net_detach(sim_id);
+            return Self::SimWorld(crate::sim_world::SimSocketTransfer {
+                id: sim_id,
+                route: files.tcp_routes.remove(&key),
+                hello: files.tls_hellos.remove(&key),
+            });
         }
         // A recording unit's carrier names its object; the reactor key is
         // that object's source. A replaying unit holds no reactor socket.
@@ -84,7 +98,7 @@ impl CrossedSocket {
                 .detach(key)
                 .unwrap_or_else(|_| hirsel_rt_kernel::run_stop::stop_static(b"HostPoll")),
         );
-        Self {
+        Self::Native {
             carrier,
             udp: None,
             route: files.tcp_routes.remove(&key),
@@ -94,84 +108,98 @@ impl CrossedSocket {
         }
     }
 
-    pub(crate) fn attach(mut self, files: &mut host_file::Files) -> u64 {
-        if let Some(udp) = self.udp.take() {
-            return udp.attach(files);
-        }
-        #[cfg(feature = "record")]
-        let key = match self.carrier.take() {
-            Some(carrier) => {
-                let reactor = files
-                    .sockets
-                    .attach(carrier)
-                    .unwrap_or_else(|_| hirsel_rt_kernel::run_stop::stop_static(b"HostPoll"));
-                self.carrier_in(files, reactor)
+    pub(crate) fn attach(self, files: &mut host_file::Files) -> u64 {
+        match self {
+            #[cfg(feature = "sim-world")]
+            Self::SimWorld(transfer) => {
+                let key = crate::sim_world::alloc_sim_net_key(files);
+                files.sim_sockets.insert(key, transfer.id);
+                if let Some(route) = transfer.route {
+                    files.tcp_routes.insert(key, route);
+                }
+                if let Some(hello) = transfer.hello {
+                    files.tls_hellos.insert(key, hello);
+                }
+                let edge = hirsel_rt_kernel::sim_hooks::net_attach(transfer.id, key);
+                if !edge.is_empty() {
+                    let _ = hirsel_rt_kernel::units::poll::push_current_unit_arrival(key, edge);
+                }
+                key
             }
-            #[expect(
-                clippy::expect_used,
-                reason = "detach tapes every carrierless TCP socket"
-            )]
-            None => self
-                .taped
-                .as_ref()
-                .expect("a replaying socket keeps its departed record")
-                .key(),
-        };
-        #[cfg(not(feature = "record"))]
-        #[expect(
-            clippy::unwrap_used,
-            reason = "detach gives every TCP socket a carrier"
-        )]
-        let key = files
-            .sockets
-            .attach(self.carrier.take().unwrap())
-            .unwrap_or_else(|_| hirsel_rt_kernel::run_stop::stop_static(b"HostPoll"));
-        if let Some(route) = self.route.take() {
-            files.tcp_routes.insert(key, route);
+            Self::Native {
+                mut carrier,
+                mut udp,
+                mut route,
+                mut hello,
+                #[cfg(feature = "record")]
+                taped,
+            } => {
+                if let Some(udp) = udp.take() {
+                    return udp.attach(files);
+                }
+                #[cfg(feature = "record")]
+                let key = match carrier.take() {
+                    Some(carrier) => {
+                        let reactor = files.sockets.attach(carrier).unwrap_or_else(|_| {
+                            hirsel_rt_kernel::run_stop::stop_static(b"HostPoll")
+                        });
+                        carrier_in(files, reactor, &mut route, taped.as_deref())
+                    }
+                    #[expect(
+                        clippy::expect_used,
+                        reason = "detach tapes every carrierless TCP socket"
+                    )]
+                    None => taped
+                        .as_ref()
+                        .expect("a replaying socket keeps its departed record")
+                        .key(),
+                };
+                #[cfg(not(feature = "record"))]
+                #[expect(
+                    clippy::unwrap_used,
+                    reason = "detach gives every TCP socket a carrier"
+                )]
+                let key = files
+                    .sockets
+                    .attach(carrier.take().unwrap())
+                    .unwrap_or_else(|_| hirsel_rt_kernel::run_stop::stop_static(b"HostPoll"));
+                if let Some(route) = route.take() {
+                    files.tcp_routes.insert(key, route);
+                }
+                if let Some(hello) = hello.take() {
+                    files.tls_hellos.insert(key, hello);
+                }
+                key
+            }
         }
-        if let Some(hello) = self.hello.take() {
-            files.tls_hellos.insert(key, hello);
-        }
-        key
     }
 }
 
 #[cfg(feature = "record")]
-impl CrossedSocket {
-    /// The carrier of reactor key `reactor` in the attaching unit: in a
-    /// recording unit, the object its take named or its own on its way back,
-    /// whose route then goes through the unit's tape; elsewhere the reactor
-    /// key, routed to the socket's source.
-    fn carrier_in(&mut self, files: &host_file::Files, reactor: u64) -> u64 {
-        let source = self
-            .taped
-            .as_ref()
-            .and_then(|d| d.source())
-            .or(self.route.map(|r| r.provider));
-        let Some(tape) = files.net_tape else {
-            if let (Some(route), Some(source)) = (self.route.as_mut(), source) {
-                route.provider = source;
-            }
-            return reactor;
-        };
-        // A listener a unit without a recording sends has no source to name.
-        let source =
-            source.unwrap_or_else(|| hirsel_rt_kernel::run_stop::stop_static(b"UnitRecording"));
-        match crate::recording::settle(
-            &tape.provider,
-            tape.handle(0),
-            self.taped.as_deref(),
-            source,
-            reactor,
-        ) {
-            Some(carrier) => {
-                if let Some(route) = self.route.as_mut() {
-                    route.provider = tape.provider;
-                }
-                carrier
-            }
-            None => reactor,
+fn carrier_in(
+    files: &host_file::Files,
+    reactor: u64,
+    route: &mut Option<TcpRoute>,
+    taped: Option<&crate::recording::Departed>,
+) -> u64 {
+    let source = taped.and_then(|d| d.source()).or(route.map(|r| r.provider));
+    let Some(tape) = files.net_tape else {
+        if let (Some(route), Some(source)) = (route.as_mut(), source) {
+            route.provider = source;
         }
+        return reactor;
+    };
+    // A listener a unit without a recording sends has no source to name.
+    let source =
+        source.unwrap_or_else(|| hirsel_rt_kernel::run_stop::stop_static(b"UnitRecording"));
+    match crate::recording::settle(&tape.provider, tape.handle(0), taped, source, reactor) {
+        Some(carrier) => {
+            if let Some(route) = route.as_mut() {
+                route.provider = tape.provider;
+            }
+            carrier
+        }
+        None => reactor,
     }
 }
 
@@ -209,7 +237,11 @@ impl SocketCrossing {
         };
         sockets
             .iter_mut()
-            .filter_map(|s| s.taped.as_deref_mut())
+            .filter_map(|s| match s {
+                CrossedSocket::Native { taped, .. } => taped.as_deref_mut(),
+                #[cfg(feature = "sim-world")]
+                CrossedSocket::SimWorld(_) => None,
+            })
             .find(|d| d.key() == key)
     }
 
