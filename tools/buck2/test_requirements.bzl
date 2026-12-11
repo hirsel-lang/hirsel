@@ -59,8 +59,11 @@ FILE_RING_TEST_CASES = {
     ],
 }
 
-# The io_uring iowait law measures a scratch systemd user scope's io.pressure.
+# These laws create delegated systemd user scopes or measure their io.pressure.
 USER_SCOPE_TEST_CASES = {
+    "hirsel-cli-package-unittest": [
+        "registry_publish::laws::local_git::publish_local_git_proves_the_exact_closure_and_cold_install_needs_no_git",
+    ],
     "hirsel-core-rt-test-compiler_input": ["library_input_queue_custody_and_hcl2"],
     "hirsel-rt-reactor-unittest": ["reactor::tests::iowait_tests::an_idle_reactor_blocked_in_a_cq_wait_is_not_iowait"],
 }

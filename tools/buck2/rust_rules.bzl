@@ -533,6 +533,8 @@ def hirsel_test(name, crate, crate_root, srcs, features, deps, manifest_dir, pac
             environment["HIRSEL_TEST_OWNS_NETNS"] = "1"
         if requirement == "file-ring":
             environment["HIRSEL_TEST_REQUIRE_FILE_RING"] = "1"
+        if requirement == "user-scope":
+            environment["HIRSEL_TEST_DELEGATED_CGROUP"] = "1"
         host_targets.append(":" + target)
         if requirement == "openat2":
             openat2_targets.append(":" + target)

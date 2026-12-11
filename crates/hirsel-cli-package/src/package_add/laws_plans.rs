@@ -15,7 +15,7 @@ fn package_update_refuses_invalid_prior_locks() {
     for (bytes, diagnostic) in [
         (
             "version = 1\n[[package]]\nid = \"local/app@1\"\n",
-            "run `hirsel lock` to regenerate",
+            "hirsel.lock uses the retired TOML format. Delete hirsel.lock and run `hirsel lock`.",
         ),
         ("pkg_v1.Lock(packages: 0)\n", "hirsel.lock:1:"),
     ] {

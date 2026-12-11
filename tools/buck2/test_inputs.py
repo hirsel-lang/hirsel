@@ -86,6 +86,7 @@ TEST_FILES_ENV = {
     "hirsel-cli-test-native_roots": {"HIRSEL_DEV_TEST_DRIVER": "//:hirsel-cli-bin-hirsel"},
     "hirsel-cli-test-cli_dx": {"HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic"},
     "hirsel-cli-package-unittest": {
+        "HIRSEL_PLACE_TEST_INSTALL": "//:place-test-install",
         "HIRSEL_DEV_TEST_DRIVER": "//:hirsel-cli-bin-hirsel",
         "HIRSEL_REQUEST_TEST_HARNESS": "//:hirsel-cli-unittest-harness",
         "HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic",
