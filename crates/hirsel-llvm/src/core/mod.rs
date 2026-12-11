@@ -992,14 +992,7 @@ fn emit_prepared(
                 );
             }
             if private {
-                e.public_wrapper(
-                    &name,
-                    sig,
-                    role_facts,
-                    facts,
-                    function_debug.and_then(|d| d.wrapper),
-                    has_status,
-                );
+                e.emit_public_wrapper(&mut foreign, &name, sig, role_facts, function_debug);
             }
         }
     }

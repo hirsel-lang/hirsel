@@ -4524,8 +4524,8 @@ fn metered(s: u64, n: u64, cap: u64) -> u64 {
         ));
     }
 }
-
 #[path = "support/borrowed_byte_arguments.rs"]
 mod borrowed_byte_arguments;
 include!("support/llvm_simd.rs");
 include!("support/borrowed_byte_arguments_llvm.rs");
+include!("support/work_steps_parity.rs");

@@ -227,7 +227,6 @@ impl FunctionEmitter<'_> {
                 | RtOp::CloneLocator { .. }
                 | RtOp::TextCopyIn { .. }
                 | RtOp::DataDecode { .. }
-                | RtOp::WorkSteps
                 | RtOp::ChannelNew { .. }
                 | RtOp::Send { .. }
                 | RtOp::Receive { .. }
@@ -268,6 +267,10 @@ impl FunctionEmitter<'_> {
                 self.put(at_result, &at);
                 return Ok(());
             }
+        }
+        if op == RtOp::WorkSteps {
+            self.work_steps(&args[0], &args[1], &args[2], site.fail);
+            return Ok(());
         }
         let values = match op {
             RtOp::Flow(op) => self.native_call(
@@ -321,11 +324,7 @@ impl FunctionEmitter<'_> {
                     u(&at),
                 ],
             ),
-            RtOp::WorkSteps => self.native_call(
-                hirsel_core_work_steps,
-                &[K],
-                &[ptr(CONTEXT), u(&args[0]), u(&args[1]), u(&args[2]), u(&at)],
-            ),
+            RtOp::WorkSteps => unreachable!("handled inline before dispatch"),
             RtOp::StepLeave => {
                 self.leave(hirsel_core_step_leave);
                 Vec::new()
@@ -447,27 +446,24 @@ impl FunctionEmitter<'_> {
                 hirsel_core_map_strong_bytes,
                 &[ptr(CONTEXT), p(&args[0]), u(&args[1])],
             ),
-            RtOp::MapStrongStart => self.native_call(
-                hirsel_core_map_strong_start,
-                &[],
-                &[ptr(CONTEXT), p(&args[0])],
-            ),
-            RtOp::MapHashStart => self.native_call(
-                hirsel_core_map_hash_start,
-                &[],
-                &[ptr(CONTEXT), p(&args[0])],
-            ),
-            RtOp::MapHashAddWord => self.native_call(
-                hirsel_core_map_hash_add_word,
-                &[],
-                &[p(&args[0]), u(&args[1])],
-            ),
+            RtOp::MapStrongStart => {
+                self.map_hash_start(&args[0], memory_layout::CONTEXT_MAP_STRONG_KEY);
+                Vec::new()
+            }
+            RtOp::MapHashStart => {
+                self.map_hash_start(&args[0], memory_layout::CONTEXT_MAP_HASH_KEY);
+                Vec::new()
+            }
+            RtOp::MapHashAddWord => {
+                self.map_hash_add_word(&args[0], &args[1]);
+                Vec::new()
+            }
             RtOp::MapHashAddBytes => self.native_call(
                 hirsel_core_map_hash_add_bytes,
                 &[],
                 &[p(&args[0]), p(&args[1]), u(&args[2])],
             ),
-            RtOp::MapHashFinish => self.map_hash(hirsel_core_map_hash_finish, &[p(&args[0])]),
+            RtOp::MapHashFinish => vec![self.map_hash_finish(&args[0])],
             RtOp::Xxh3Short => {
                 self.native_call(hirsel_core_xxh3_short, &[U], &[p(&args[0]), u(&args[1])])
             }

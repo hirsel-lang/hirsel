@@ -127,7 +127,20 @@ pub(super) fn definition(
         _ if batch_steps
             && called_in_loop
             && body.insts.len() <= 96
-            && matches!(sig.results.as_slice(), [hirsel_core_ir::Result_::Value(Ty::Scalar(Scalar::Bool | Scalar::U8 | Scalar::I8))])
+            && matches!(
+                sig.results.as_slice(),
+                [hirsel_core_ir::Result_::Value(Ty::Scalar(
+                    Scalar::Bool
+                        | Scalar::U8
+                        | Scalar::I8
+                        | Scalar::U16
+                        | Scalar::I16
+                        | Scalar::U32
+                        | Scalar::I32
+                        | Scalar::U64
+                        | Scalar::I64
+                ))]
+            )
             && sig.params.iter().any(|p| matches!(p, Param::Address { loan: Loan::View, .. }))
             && empty::loop_free(body) =>
         {

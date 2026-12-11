@@ -164,6 +164,16 @@ pub(crate) fn llvm_vectorization_case() {
             );
             assert!(!vector.iter().any(|r| r["kind"] == "llvm_vectorization"));
         } else {
+            assert!(
+                vector.iter().any(|r| {
+                    r["kind"] == "llvm_pipeline"
+                        && r["outcome"] == "selected"
+                        && r["llvm"]["pipeline"] == "full_release"
+                        && r["llvm"]["instance"] == "vector"
+                        && r["llvm"]["pass"].is_null()
+                }),
+                "line 2 has no full_release pipeline remark: {vector:?}"
+            );
             let passed = vector.iter().find(|r| {
                 r["kind"] == "llvm_vectorization"
                     && r["outcome"] == "passed"

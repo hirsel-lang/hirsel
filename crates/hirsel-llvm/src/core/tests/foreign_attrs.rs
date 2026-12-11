@@ -88,3 +88,98 @@ b0(v0: ptr(place t0)):
     assert!(definition.1.iter().any(|param| param.contains("readonly")));
     assert_eq!(declaration, definition);
 }
+
+#[test]
+fn release_partition_imports_always_inline_with_steps_and_leaf_calls() {
+    let module = text::parse(
+        "core v1
+sig g0 = (u64) -> (u64)
+sig g1 = (u64, u64, u64) -> ()
+inst n0 = tests@0/partition_import/leaf0 [] []
+inst n1 = tests@0/partition_import/step_helper0 [] []
+inst n2 = tests@0/partition_import/work_helper0 [] []
+inst n3 = tests@0/partition_import/caller0 [] []
+fn f0 = n0 g0 {
+b0(v0: u64):
+  v1: u64 = const 1
+  v2: u64 = wrapping_add v0, v1
+  return v2
+}
+fn f1 = n1 g0 {
+b0(v0: u64):
+  step
+  v1: u64 = call f0 g0 (v0)
+  return v1
+}
+fn f2 = n2 g0 {
+b0(v0: u64):
+  v1: u64 = const 9
+  v2: u64 = const 5
+  v3: u64 = const 0
+  call rt.work_steps g1 (v1, v2, v3)
+  v4: u64 = wrapping_add v0, v1
+  return v4
+}
+fn f3 = n3 g0 {
+b0(v0: u64):
+  v1: u64 = call f1 g0 (v0)
+  v2: u64 = call f2 g0 (v1)
+  return v2
+}
+",
+    )
+    .unwrap();
+    wf::module(&module).unwrap();
+    let facts = hirsel_core_ir::roles::Facts::new(&module);
+    let symbols = module.link_symbols();
+    let step_helper = symbols[1].clone();
+    let work_helper = symbols[2].clone();
+    let caller = symbols[3].clone();
+    let Ok(partitions) = hirsel_llvm_lazy::lower_release(
+        module,
+        &hirsel_core_ids::PackageId {
+            name: "tests".into(),
+            version: "0".into(),
+        },
+        &facts,
+        Target::X86_64Linux,
+        false,
+        true,
+        1,
+        1,
+        tempfile::tempfile,
+        &|partition: hirsel_llvm_lazy::ReleasePartition<'_>| partition.print(),
+    ) else {
+        panic!("the unit lowers");
+    };
+
+    let caller_ir = partitions
+        .iter()
+        .find(|ir| ir.contains("define hidden") && ir.contains(&format!("@{caller}")))
+        .expect("caller partition defines caller");
+    assert!(
+        caller_ir
+            .lines()
+            .any(|line| line.starts_with("define available_externally ")
+                && line.contains(&format!("@{step_helper}"))),
+        "caller partition should import Inline::Always helper with Inst::Step and leaf call:\n{caller_ir}"
+    );
+    assert!(
+        caller_ir
+            .lines()
+            .any(|line| line.starts_with("define available_externally ")
+                && line.contains(&format!("@{work_helper}"))),
+        "caller partition should import Inline::Always helper with RtOp::WorkSteps:\n{caller_ir}"
+    );
+    assert!(
+        caller_ir.contains("icmp sgt i64")
+            && caller_ir.contains(", 65536")
+            && caller_ir.contains("@hirsel_core_work_steps("),
+        "RtOp::WorkSteps should emit inline fast path and cold slow path:\n{caller_ir}"
+    );
+    assert!(
+        !caller_ir.contains(&format!("define weak_odr {{ i64, i8 }} @{step_helper}("))
+            && !caller_ir.contains(&format!("define weak_odr {{ i64, i8 }} @{work_helper}(")),
+        "imported helpers must not emit duplicate weak_odr public wrappers:\n{caller_ir}"
+    );
+}

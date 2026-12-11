@@ -82,4 +82,39 @@ impl FunctionEmitter<'_> {
         self.return_values(&[]);
         self.sink.end_function();
     }
+
+    /// Emit the public wrapper for an owned body, or record a hidden foreign
+    /// declaration when the body was only imported (`available_externally`).
+    pub(in crate::core) fn emit_public_wrapper(
+        &mut self,
+        foreign: &mut Foreign,
+        name: &str,
+        sig: &Signature,
+        roles: Option<&hirsel_core_ir::roles::Facts>,
+        debug: Option<&sites::DebugFunction>,
+    ) {
+        let imported = self
+            .function
+            .and_then(|f| self.analyses.unwrap().imported.get(f.index()))
+            .copied()
+            .unwrap_or(false);
+        if imported {
+            let layouts = &self.analyses.unwrap().call_layouts;
+            let public = Return::for_signature(self.abi.target, sig, layouts, true);
+            let (params, _) =
+                public.parameters(sig, layouts, self.facts, |p| self.place_layout(p).0);
+            let mut attrs = FnAttrs::public_wrapper(self.level, None);
+            attrs.linkage = Linkage::Hidden;
+            foreign.insert(name.to_owned(), (public.signature(params), attrs));
+        } else {
+            self.public_wrapper(
+                name,
+                sig,
+                roles,
+                self.facts,
+                debug.and_then(|d| d.wrapper),
+                self.has_status,
+            );
+        }
+    }
 }

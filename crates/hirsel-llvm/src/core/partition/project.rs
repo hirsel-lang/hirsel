@@ -405,14 +405,17 @@ impl Projection {
 }
 
 /// The bodies a partition imports for its always-inliner, in the order its
-/// members first call them: each call-free always-inline body another
-/// partition defines that its members call directly. Each is lowered
+/// members first call them: each always-inline body another partition defines
+/// that its members call directly and whose calls are only direct or runtime
+/// leaf calls (excluding task/transfer entry generators). Imported bodies may
+/// contain `Inst::Step`, preserving exact per-partition release sites and step
+/// charges without duplicating or dropping steps. Each is lowered
 /// `available_externally` ([`Linkage::AvailableExternally`]) beside the
 /// members, so a call into another partition inlines as one within it does,
 /// and the defining partition's body serves every call the inliner leaves.
-/// A call-free body names no other body, so an import imports nothing, and
-/// it holds nothing a partition defines once for the unit: no descriptor,
-/// level variant, step dispatch or pack export.
+/// An import holds nothing a partition defines once for the unit: no
+/// descriptor, level variant, step dispatch or pack export, and is not
+/// transitively expanded into further imports.
 fn imports(
     module: &Module,
     analyses: &Analyses,
@@ -453,12 +456,15 @@ fn imports(
                 continue;
             }
             let callee_body = sealed.read(callee, &mut bytes)?;
-            if callee_body.calls.is_empty()
-                && !callee_body
-                    .insts
-                    .iter()
-                    .any(|inst| matches!(inst, Inst::Step { .. }))
-            {
+            let leaf_calls = callee_body.calls.iter().all(|call| match call.callee {
+                Callee::Direct(target) => target != callee,
+                Callee::Runtime(op) => !matches!(
+                    op,
+                    RtOp::Spawn { .. } | RtOp::SpawnUnit { .. } | RtOp::Transfer { .. }
+                ),
+                Callee::Indirect(_) | Callee::Closure(_) | Callee::PackExport(_) => false,
+            });
+            if leaf_calls {
                 imports.push(callee);
             }
         }

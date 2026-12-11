@@ -1215,6 +1215,24 @@ public:
     }
 };
 
+void reportPipelineSelected(const Module &module, hirsel_llvm::SourceRemark report,
+                            void *receiver, hirsel_llvm::ReleaseVariant variant) {
+    using namespace hirsel_llvm;
+    if (!report) return;
+    const HirselLlvmRemarkDetails details{nullptr, 0, variant, NoVectorizer, 0, 0};
+    for (const auto &function : module) {
+        const auto *scope = function.getSubprogram();
+        if (!scope) continue;
+        for (const auto &instruction : instructions(function)) {
+            const auto &loc = instruction.getDebugLoc();
+            if (!loc || !loc.getLine()) continue;
+            remark(report, receiver, PipelineSelected, scope->getName(), function.getName(),
+                   loc->getFilename(), loc.getLine(), &details);
+            break;
+        }
+    }
+}
+
 void runRelease(ReleasePipeline &release, ModulePassManager &pipeline, Module &module,
                 hirsel_llvm::SourceRemark report, void *receiver, hirsel_llvm::ReleaseVariant variant) {
     if (!report) {
@@ -1226,6 +1244,7 @@ void runRelease(ReleasePipeline &release, ModulePassManager &pipeline, Module &m
     context.setDiagnosticHandler(std::make_unique<VectorRemarks>(report, receiver, variant, previous.get()));
     auto restore = scope_exit([&] { context.setDiagnosticHandler(std::move(previous)); });
     release.run(pipeline, "release");
+    reportPipelineSelected(module, report, receiver, variant);
 }
 
 } // namespace
@@ -1255,23 +1274,6 @@ extern "C" LLVMErrorRef hirsel_llvm_optimize_release_partition(
             ("function<eager-inv>(" + LargeFunctionPasses + "),globaldce").str()))
         return wrap(std::move(error));
     runRelease(release, pipeline, *unwrap(module), report, receiver, LargePartition);
-
-    // This pipeline has no vectorizer. Bind its selection to the first
-    // surviving source instruction in each function that took it.
-    if (report) {
-        const HirselLlvmRemarkDetails details{nullptr, 0, LargePartition, NoVectorizer, 0, 0};
-        for (const auto &function : *unwrap(module)) {
-            const auto *scope = function.getSubprogram();
-            if (!scope) continue;
-            for (const auto &instruction : instructions(function)) {
-                const auto &loc = instruction.getDebugLoc();
-                if (!loc || !loc.getLine()) continue;
-                remark(report, receiver, PipelineSelected, scope->getName(), function.getName(),
-                       loc->getFilename(), loc.getLine(), &details);
-                break;
-            }
-        }
-    }
     return LLVMErrorSuccess;
 }
 

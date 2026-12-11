@@ -63,6 +63,60 @@ impl FunctionEmitter<'_> {
         self.bin(Binary::Xor, &Type::I64, &left, &right)
     }
 
+    /// Inline `RtOp::MapHashStart` / `RtOp::MapStrongStart` matching
+    /// `hirsel_core_layout::map_hash::PreparedKey::state`.
+    pub(super) fn map_hash_start(&mut self, state: &Value, key: usize) {
+        let key_memory = Memory {
+            invariant: self.facts,
+            ..Memory::aligned(8)
+        };
+        for offset in [0, 8, 16, 24] {
+            let src = self.field_pointer(&CONTEXT, key + offset);
+            let lane = self.load_with(&Type::I64, &src, &key_memory);
+            let dst = self.offset(state, offset as i128);
+            self.store(&Type::I64, &lane, &dst, 8);
+        }
+        let len_at = self.offset(state, 32);
+        self.store(&Type::I64, &int(0), &len_at, 8);
+    }
+
+    /// Inline `RtOp::MapHashAddWord` matching `hirsel_core_layout::map_hash::State::word`.
+    pub(super) fn map_hash_add_word(&mut self, state: &Value, word: &Value) {
+        let ptrs = [0, 8, 16, 24, 32].map(|offset| self.offset(state, offset));
+        let mut lanes = [0, 1, 2, 3].map(|i| self.load(&Type::I64, &ptrs[i], 8));
+        let len = self.load(&Type::I64, &ptrs[4], 8);
+        lanes[3] = self.bin(Binary::Xor, &Type::I64, &lanes[3], word);
+        self.sip_round(&mut lanes);
+        lanes[0] = self.bin(Binary::Xor, &Type::I64, &lanes[0], word);
+        let next_len = self.bin(Binary::Add, &Type::I64, &len, &int(8));
+        for i in 0..4 {
+            self.store(&Type::I64, &lanes[i], &ptrs[i], 8);
+        }
+        self.store(&Type::I64, &next_len, &ptrs[4], 8);
+    }
+
+    /// Inline `RtOp::MapHashFinish` matching `hirsel_core_layout::map_hash::State::finish`.
+    pub(super) fn map_hash_finish(&mut self, state: &Value) -> Value {
+        let mut lanes = [0, 8, 16, 24].map(|offset| {
+            let at = self.offset(state, offset);
+            self.load(&Type::I64, &at, 8)
+        });
+        let len_at = self.offset(state, 32);
+        let len = self.load(&Type::I64, &len_at, 8);
+        let final_word = self.bin(Binary::Shl, &Type::I64, &len, &int(56));
+        lanes[3] = self.bin(Binary::Xor, &Type::I64, &lanes[3], &final_word);
+        self.sip_round(&mut lanes);
+        lanes[0] = self.bin(Binary::Xor, &Type::I64, &lanes[0], &final_word);
+        lanes[2] = self.bin(Binary::Xor, &Type::I64, &lanes[2], &int(0xff));
+        for _ in 0..3 {
+            self.sip_round(&mut lanes);
+        }
+        let [v0, v1, v2, v3] = lanes;
+        let left = self.bin(Binary::Xor, &Type::I64, &v0, &v1);
+        let right = self.bin(Binary::Xor, &Type::I64, &v2, &v3);
+        self.bin(Binary::Xor, &Type::I64, &left, &right)
+    }
+
     fn map_fast_salt(&mut self, index: usize) -> Value {
         let at = self.field_pointer(&CONTEXT, memory_layout::CONTEXT_MAP_FAST_SALT + index * 8);
         let memory = Memory {
