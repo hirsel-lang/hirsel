@@ -73,6 +73,7 @@ pub(crate) fn assert_no_ambient_input(p: &Program<'_>) {
             | Kernel::StringShorten
             | Kernel::StringList(_)
             | Kernel::Unique
+            | Kernel::FailCauses
             | Kernel::NewOwner(_)
             | Kernel::Share(_)
             | Kernel::TryUnwrap(_)
