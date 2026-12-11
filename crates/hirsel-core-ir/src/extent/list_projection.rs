@@ -16,6 +16,15 @@ fn header(
     let AddressBase::Address(carrier) = a.base else {
         return None;
     };
+    let (base, ty) = carrier_root(b, aliases, carrier)?;
+    Some((carrier, base, ty))
+}
+
+fn carrier_root(
+    b: &Body,
+    aliases: &HashMap<ValueId, (ValueId, PlaceTy)>,
+    carrier: AddressId,
+) -> Option<(ValueId, PlaceTy)> {
     let row = &b.addresses[carrier.index()];
     let AddressBase::Value(mut header) = row.base else {
         return None;
@@ -29,7 +38,7 @@ fn header(
     {
         header = base;
     }
-    Some((carrier, header, row.ty))
+    Some((header, row.ty))
 }
 
 /// Instructions between the guard and the address may compute names, but
@@ -53,7 +62,7 @@ pub(super) fn elements(b: &Body) -> HashMap<AddressId, AddressId> {
         .pools
         .steps
         .iter()
-        .any(|step| *step == Step::Seq(SeqWord::Data))
+        .any(|step| *step == Step::Seq(SeqWord::Len))
     {
         return elements;
     }
@@ -137,12 +146,23 @@ pub(super) fn elements(b: &Body) -> HashMap<AddressId, AddressId> {
                     }
                 }
                 Inst::Address { address, .. } => {
+                    if evaluations[address.index()] != 1 {
+                        continue;
+                    }
                     let place = &b.addresses[address.index()];
-                    if let Some((pointer, row)) = data
-                        && place.base == AddressBase::Value(pointer)
-                        && place.steps.get(&b.pools.steps) == Some(&[Step::Index(*index)][..])
-                        && evaluations[address.index()] == 1
-                    {
+                    let row = match (place.base, place.steps.get(&b.pools.steps)) {
+                        (AddressBase::Address(row), Some([Step::Deref, Step::Index(at)]))
+                            if at == index
+                                && carrier_root(b, &aliases, row) == Some((source, carrier)) =>
+                        {
+                            Some(row)
+                        }
+                        (AddressBase::Value(base), Some([Step::Index(at)])) if at == index => {
+                            data.and_then(|(pointer, row)| (pointer == base).then_some(row))
+                        }
+                        _ => None,
+                    };
+                    if let Some(row) = row {
                         elements.insert(address, row);
                     }
                 }
