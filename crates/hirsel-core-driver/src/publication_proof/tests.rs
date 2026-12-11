@@ -181,10 +181,14 @@ fn publication_library_evidence_uses_checked_bodies_and_submitted_source_on_cach
     };
     let cold = check(false);
     assert!(!cold.product.rechecked.is_empty());
-    let mut warm = check(true);
+    let warm = check(true);
+    assert!(warm.product.rechecked.is_empty());
+    let gate_product = Arc::downgrade(&warm.product);
+    let mut warm = warm.into_evidence();
+    assert!(gate_product.upgrade().is_none());
+    let cold = cold.into_evidence();
     assert_eq!(cold.pins, warm.pins);
     assert_eq!(cold.graph.digest().unwrap(), warm.graph.digest().unwrap());
-    assert!(warm.product.rechecked.is_empty());
 
     let key = |name| {
         expected

@@ -184,9 +184,10 @@ fn publication_serving_receipt_is_identical_after_checked_body_reuse() {
             );
             v
         };
+        let gate = variant(true).into_evidence();
         let (published, receipt) = variant(false)
             .publish(
-                &variant(true),
+                &gate,
                 &public,
                 &options,
                 &CodeStore::new(dir.join("receipt-code")),

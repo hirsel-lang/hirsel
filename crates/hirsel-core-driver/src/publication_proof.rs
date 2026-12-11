@@ -24,6 +24,12 @@ pub(super) type PinProofs = BTreeMap<PackageId, Proof>;
 /// declarations and bodies. A cached top-level verdict cannot construct this type.
 pub struct Variant {
     product: Arc<CheckProduct>,
+    evidence: VariantEvidence,
+}
+
+/// The receipt inputs of a checked variant, independent of its compiler product.
+pub struct VariantEvidence {
+    compiler: hirsel_core_ids::CompilerIdentity,
     entry: DefPath,
     tree: Hash,
     tests: bool,
@@ -262,12 +268,15 @@ impl Driver {
             pins.insert((id.to_string(), root), proof);
         }
         Ok(Variant {
+            evidence: VariantEvidence {
+                compiler: product.compiler,
+                entry,
+                tree: tree.tree(),
+                tests,
+                graph,
+                pins,
+            },
             product,
-            entry,
-            tree: tree.tree(),
-            tests,
-            graph,
-            pins,
         })
     }
 }
@@ -277,23 +286,29 @@ impl Variant {
         &self.product
     }
 
+    /// Keep a gate's receipt inputs and release its checked declarations and bodies.
+    pub fn into_evidence(self) -> VariantEvidence {
+        self.evidence
+    }
+
     /// Publish *this* product: neither a customer recipe nor a receipt from another
     /// source of the same recipe may supply the template hash.
     pub fn publish(
         &self,
-        gate: &Self,
+        gate: &VariantEvidence,
         tree: &Submission<'_>,
         options: &NativeOptions,
         code: &crate::code_store::CodeStore,
         n_place: u64,
         approved: &[[u8; 32]],
     ) -> io::Result<(ContentHash, RootEvidence)> {
-        if self.tests
+        let production = &self.evidence;
+        if production.tests
             || !gate.tests
-            || self.tree != tree.tree()
-            || self.tree != gate.tree
-            || self.entry != gate.entry
-            || self.product.compiler != gate.product.compiler
+            || production.tree != tree.tree()
+            || production.tree != gate.tree
+            || production.entry != gate.entry
+            || self.product.compiler != gate.compiler
             || self.product.compiler != options.compiler
             || options.observed.is_none()
         {
@@ -308,11 +323,11 @@ impl Variant {
                 "a child template cannot request ChildCall",
             ));
         }
-        let rows = self.pin_rows(gate, approved)?;
-        let reached = self.product.reachable_recipe(&self.entry, options)?;
+        let rows = production.pin_rows(gate, approved)?;
+        let reached = self.product.reachable_recipe(&production.entry, options)?;
         let (root, recipe) = self
             .product
-            .publish_recipe(&self.entry, &reached, options, code, n_place)
+            .publish_recipe(&production.entry, &reached, options, code, n_place)
             .map_err(io::Error::other)?;
         if !recipe.serve().is_some_and(|export| {
             matches!(
@@ -326,9 +341,9 @@ impl Variant {
         }
         let options_hash = Sha256::digest(crate::request_record::native_tuple(options)?).into();
         let inputs = Inputs::from_build(
-            self.tree,
+            production.tree,
             tree.lock(),
-            &self.graph,
+            &production.graph,
             &gate.graph,
             &options.target,
             options_hash,
@@ -343,6 +358,9 @@ impl Variant {
         evidence.encode().map_err(io::Error::other)?;
         Ok((root, evidence))
     }
+}
+
+impl VariantEvidence {
     fn pin_rows(&self, gate: &Self, approved: &[[u8; 32]]) -> io::Result<Vec<PinRow>> {
         use std::fmt::Write as _;
         let mut failures = String::new();
