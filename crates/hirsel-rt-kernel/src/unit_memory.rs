@@ -116,7 +116,14 @@ impl Memory {
             launch: OnceLock::new(),
             retention: Mutex::new(Retention::new(stats)),
             spares: (0..plan.workers)
-                .map(|_| Ok(Mutex::new(Some(UnitStack::try_new(plan.unit_stack_bytes)?))))
+                .map(|ix| {
+                    let stack = if ix == 0 {
+                        Some(UnitStack::try_new(plan.unit_stack_bytes)?)
+                    } else {
+                        None
+                    };
+                    Ok(Mutex::new(stack))
+                })
                 .collect::<Result<_, crate::run_stop::Stop>>()?,
             turn_stacks: AtomicUsize::new(0),
             stackful: AtomicUsize::new(0),
@@ -299,6 +306,44 @@ impl Memory {
             .map_or_else(|| UnitStack::try_new(self.plan.unit_stack_bytes), Ok)?;
         self.turn_stacks.fetch_add(1, Ordering::Relaxed);
         Ok(stack)
+    }
+
+    /// Pre-map worker `ix`'s spare turn stack when a lazy worker starts so its
+    /// first wake maps no turn stack.
+    pub(super) fn ensure_spare(&self, ix: usize) {
+        let Some(spare) = self.spares.get(ix) else {
+            return;
+        };
+        if spare
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+        {
+            return;
+        }
+        if let Ok(stack) = UnitStack::try_new(self.plan.unit_stack_bytes) {
+            let mut slot = spare
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if slot.is_none() {
+                *slot = Some(stack);
+            } else {
+                drop(slot);
+                self.put_unit_stack(stack);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn allocated_spare_count(&self) -> usize {
+        self.spares
+            .iter()
+            .filter(|s| {
+                s.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_some()
+            })
+            .count()
     }
 
     /// A turn kept worker `ix`'s spare across its park. Map the replacement

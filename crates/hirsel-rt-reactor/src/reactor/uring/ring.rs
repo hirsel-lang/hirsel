@@ -15,7 +15,10 @@ use std::{
     io, mem,
     os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
     ptr,
-    sync::atomic::{AtomicU32, Ordering},
+    sync::{
+        OnceLock,
+        atomic::{AtomicU32, Ordering},
+    },
 };
 
 // Values from include/uapi/linux/io_uring.h. NO_IOWAIT is upstream commit
@@ -112,6 +115,40 @@ struct Probe {
     resv2: [u32; 3],
     ops: [ProbeOp; PROBE_OPS],
 }
+
+/// Process-wide cache of supported `io_uring` opcodes from `IORING_REGISTER_PROBE`.
+#[derive(Clone, Copy)]
+struct OpSupport {
+    last_op: u8,
+    bits: [u64; PROBE_OPS / 64],
+}
+
+impl OpSupport {
+    fn from_probe(probe: &Probe) -> Self {
+        let mut bits = [0u64; PROBE_OPS / 64];
+        for op in 0..=probe.last_op {
+            if probe.ops[op as usize].flags & OP_SUPPORTED != 0 {
+                bits[(op as usize) / 64] |= 1u64 << ((op as usize) % 64);
+            }
+        }
+        Self {
+            last_op: probe.last_op,
+            bits,
+        }
+    }
+
+    fn supports_all(self, ops: &[u8]) -> bool {
+        ops.iter().all(|&op| {
+            op <= self.last_op
+                && (self.bits[(op as usize) / 64] & (1u64 << ((op as usize) % 64))) != 0
+        })
+    }
+}
+
+static PROBED_OPS: OnceLock<OpSupport> = OnceLock::new();
+
+#[cfg(test)]
+static PROBE_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 #[repr(C)]
 #[derive(Default)]
@@ -482,8 +519,10 @@ impl Ring {
             .map(drop)
     }
 
-    /// Whether the kernel supports every opcode in `ops`.
-    pub(in crate::reactor) fn supports(&self, ops: &[u8]) -> io::Result<bool> {
+    fn probe_ops(&self) -> io::Result<OpSupport> {
+        if let Some(&cached) = PROBED_OPS.get() {
+            return Ok(cached);
+        }
         let mut probe = Probe {
             last_op: 0,
             ops_len: 0,
@@ -492,9 +531,22 @@ impl Ring {
             ops: [ProbeOp::default(); PROBE_OPS],
         };
         self.register(REGISTER_PROBE, (&raw mut probe).cast(), PROBE_OPS as u32)?;
-        Ok(ops
-            .iter()
-            .all(|&op| op <= probe.last_op && probe.ops[op as usize].flags & OP_SUPPORTED != 0))
+        #[cfg(test)]
+        PROBE_CALLS.fetch_add(1, Ordering::Relaxed);
+        let support = OpSupport::from_probe(&probe);
+        let _ = PROBED_OPS.set(support);
+        Ok(support)
+    }
+
+    #[cfg(test)]
+    pub(in crate::reactor) fn probe_call_count() -> usize {
+        PROBE_CALLS.load(Ordering::Relaxed)
+    }
+
+    /// Whether the kernel supports every opcode in `ops`. Probed once per
+    /// process via `IORING_REGISTER_PROBE` and cached in `PROBED_OPS`.
+    pub(in crate::reactor) fn supports(&self, ops: &[u8]) -> io::Result<bool> {
+        Ok(self.probe_ops()?.supports_all(ops))
     }
 
     /// Cap the ring's io-wq at `bounded` and `unbounded` workers.

@@ -142,6 +142,9 @@ impl Poller {
         if zero_copy && !ring.zc {
             return None;
         }
+        // Open the secondary completion ring lazily before locking `tx` so
+        // lock order (`completion_init -> watched -> tx -> sq`) is preserved.
+        ring.ensure_completion().ok()?;
         let mut table = ring.tx();
         let index = match table
             .idle
@@ -289,7 +292,8 @@ impl TxSlot {
         if send_id >= SEND_ID_LIMIT {
             return Err(io::Error::from_raw_os_error(libc::ENOSPC));
         }
-        let zero_copy = prefer_zc && ring.zc && ring.completion.reserve_send();
+        let completion = ring.completion().expect("tx slot opened completion ring");
+        let zero_copy = prefer_zc && ring.zc && completion.reserve_send();
         table.next_send = send_id;
         let offset = range.start as u32;
         table.sends.insert(
@@ -320,8 +324,7 @@ impl TxSlot {
                 .flags(libc::MSG_NOSIGNAL)
                 .build()
         };
-        ring.completion
-            .push(send.user_data(send_id), Some(watch.fd.clone()));
+        completion.push(send.user_data(send_id), Some(watch.fd.clone()));
         drop(table);
         drop(watched);
         self.submitted = true;
@@ -353,13 +356,16 @@ impl TxSlot {
             // A queued cancel targets this send even if its answer is reaped
             // and another send on the same slot is queued before the cancel enters.
             let id = entry.send_id;
-            if ring.completion.withdraw(id) {
+            let completion = ring
+                .completion()
+                .expect("outstanding send requires completion ring");
+            if completion.withdraw(id) {
                 drop(table);
                 ring.tx_complete(id, -libc::ECANCELED, 0);
                 return;
             }
             entry.cancel_queued = true;
-            ring.completion.push(
+            completion.push(
                 io_uring::opcode::AsyncCancel::new(entry.send_id)
                     .build()
                     .user_data(super::REMOVED),
@@ -405,7 +411,10 @@ impl Uring {
     }
 
     fn register(&self, index: u32, bytes: &mut [u8]) -> bool {
-        if !self.completion.sparse {
+        let Some(completion) = self.completion() else {
+            return false;
+        };
+        if !completion.sparse {
             return false;
         }
         let iov = libc::iovec {
@@ -414,16 +423,19 @@ impl Uring {
         };
         // SAFETY: the bytes stay alive and in place until unregistered or
         // leaked with the ring (Table::drop).
-        unsafe { self.completion.ring.update_buffer(index, iov) }.is_ok()
+        unsafe { completion.ring.update_buffer(index, iov) }.is_ok()
     }
 
     fn unregister(&self, index: u32) {
+        let Some(completion) = self.completion() else {
+            return;
+        };
         let iov = libc::iovec {
             iov_base: std::ptr::null_mut(),
             iov_len: 0,
         };
         // SAFETY: an empty entry names no memory.
-        let _ = unsafe { self.completion.ring.update_buffer(index, iov) };
+        let _ = unsafe { completion.ring.update_buffer(index, iov) };
     }
 
     /// An entry neither held nor busy keeps its bytes for the next send.
@@ -494,9 +506,12 @@ impl Uring {
         } else {
             table.sends.get(&user_data)?.clone()
         };
+        let completion = self
+            .completion()
+            .expect("tx completion requires completion ring");
         let entry = &mut table.entries[index as usize];
         if notif {
-            self.completion.release_send(1);
+            completion.release_send(1);
             entry.notifs -= 1;
             let copied = result as u32 & ZC_COPIED != 0;
             let (held, tag, busy) = (entry.held, entry.tag, entry.busy());
@@ -508,7 +523,7 @@ impl Uring {
             return held.then_some(tag);
         }
         if zero_copy {
-            self.completion.release_send(1 + usize::from(!more));
+            completion.release_send(1 + usize::from(!more));
         }
         if zero_copy && !more {
             // No notification follows a send that failed before taking data.
@@ -559,7 +574,7 @@ impl Uring {
                         range,
                     },
                 );
-                self.completion.push(send.user_data(send_id), Some(socket));
+                completion.push(send.user_data(send_id), Some(socket));
                 return None;
             }
         }
@@ -580,6 +595,9 @@ impl Drop for Uring {
         {
             std::process::abort();
         }
+        let Some(completion) = self.completion() else {
+            return;
+        };
         // With the last poller gone no producer or CQ reader remains. A
         // detached ordinary SEND may still be blocked on an unread socket.
         let pending: Vec<_> = self
@@ -592,10 +610,10 @@ impl Drop for Uring {
             return;
         }
         for id in pending {
-            if self.completion.withdraw(id) {
+            if completion.withdraw(id) {
                 self.tx_complete(id, -libc::ECANCELED, 0);
             } else {
-                self.completion.push(
+                completion.push(
                     io_uring::opcode::AsyncCancel::new(id)
                         .build()
                         .user_data(super::REMOVED),
@@ -604,14 +622,13 @@ impl Drop for Uring {
             }
         }
         while self.tx().sends.values().any(|flight| !flight.zero_copy) {
-            if self.completion.check_dropped().is_err() {
+            if completion.check_dropped().is_err() {
                 std::process::abort();
             }
             // SAFETY: exclusive teardown is the last CQ reader.
-            if let Some(cqe) = unsafe { self.completion.ring.next() } {
+            if let Some(cqe) = unsafe { completion.ring.next() } {
                 self.tx_complete(cqe.user_data(), cqe.result(), cqe.flags());
-            } else if self
-                .completion
+            } else if completion
                 .wait_for_result()
                 .is_err_and(|error| error.kind() != io::ErrorKind::Interrupted)
             {
@@ -671,9 +688,9 @@ mod tests {
                 };
                 if matches!(end, CancelBeforeSubmit) {
                     slot.cancel();
-                    assert!(!ring.completion.withdraw(id));
+                    assert!(!ring.completion().unwrap().withdraw(id));
                 } else {
-                    assert!(ring.completion.withdraw(id));
+                    assert!(ring.completion().unwrap().withdraw(id));
                     if matches!(end, CancelAfterSubmit | LateAfterDrop) {
                         slot.cancel();
                     }
@@ -753,7 +770,7 @@ mod tests {
             let index = slot.index as usize;
             let id = ring.tx().entries[index].send_id;
             // Stand in for the kernel consuming the zero-copy send.
-            assert!(ring.completion.withdraw(id));
+            assert!(ring.completion().unwrap().withdraw(id));
             if cancel {
                 slot.cancel();
             }
@@ -770,8 +787,8 @@ mod tests {
                 let copy = ring.tx().entries[index].send_id;
                 assert_ne!(copy, id, "{case}");
                 // The copy is queued once, for the kernel to consume.
-                assert!(ring.completion.withdraw(copy), "{case}");
-                assert!(!ring.completion.withdraw(copy), "{case}");
+                assert!(ring.completion().unwrap().withdraw(copy), "{case}");
+                assert!(!ring.completion().unwrap().withdraw(copy), "{case}");
                 assert_eq!(slot.state(), TxState::Sending, "{case}");
                 if notif && early {
                     assert_eq!(ring.tx_complete(id, 0, NOTIF), Some(tag));

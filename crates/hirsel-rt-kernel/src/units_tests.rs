@@ -63,11 +63,11 @@ fn wait_for(timeout: Duration, mut cond: impl FnMut() -> bool, what: &str) {
     }
 }
 
-fn wait_all_parked(p: &Pool, workers: usize) {
+fn wait_all_parked(p: &Pool, _workers: usize) {
     wait_for(
         Duration::from_secs(5),
         || {
-            p.nsleep.load(Ordering::SeqCst) == workers
+            p.nsleep.load(Ordering::SeqCst) == p.spawned_workers()
                 && p.searching.load(Ordering::SeqCst) == 0
                 && p.work.queued(Ordering::SeqCst) == 0
         },
@@ -671,6 +671,119 @@ fn native_metadata_stays_lazy_and_offloads_digest_to_memory_thread() {
                 assert_eq!(clone.digest(), digest);
                 0
             });
+        },
+    );
+}
+
+/// Focused law 1 (9548b): a single-Unit program that never spawns helper Units
+/// starts and exits with only 1 spawned worker, 1 opened slot poller, 1
+/// allocated spare UnitStack, and zero Completion rings opened.
+#[test]
+fn single_unit_program_uses_one_worker_and_no_completion_ring() {
+    in_fresh_pool_process(
+        "single_unit_program_uses_one_worker_and_no_completion_ring",
+        || {
+            let status = launch::launch(1, 8, 64 << 20, 2, &|| {
+                let p = pool();
+                assert_eq!(p.w, 8);
+                assert_eq!(
+                    p.spawned_workers(),
+                    1,
+                    "single-Unit program must spawn only worker 0"
+                );
+                assert_eq!(
+                    p.pollers.opened_count(),
+                    1,
+                    "single-Unit program must open only slot 0 poller"
+                );
+                assert!(
+                    !p.pollers.any_completion_ring_open(),
+                    "single-Unit program without SEND_ZC must open zero Completion rings"
+                );
+                assert_eq!(
+                    p.memory.allocated_spare_count(),
+                    0,
+                    "worker 0 took its sole pre-mapped UnitStack and slots 1..w stay unallocated"
+                );
+                0
+            });
+            assert_eq!(status, 0);
+        },
+    );
+}
+
+/// Focused law 2 (9548b): spawning multiple concurrent Units scales workers
+/// lazily from 1 up to `w` with zero lost wakes and clean shutdown/join.
+#[test]
+fn concurrent_units_scale_workers_lazily_up_to_w_with_clean_shutdown() {
+    in_fresh_pool_process(
+        "concurrent_units_scale_workers_lazily_up_to_w_with_clean_shutdown",
+        || {
+            for workers in [2usize, 4, 8] {
+                let status = launch::launch(1, workers, 64 << 20, 2, &|| {
+                    let p = pool();
+                    assert_eq!(p.spawned_workers(), 1);
+                    assert_eq!(p.pollers.opened_count(), 1);
+
+                    let active = Arc::new(StdUsize::new(0));
+                    let release = Arc::new(StdBool::new(false));
+                    let done = Arc::new(StdUsize::new(0));
+                    let root_key = crate::unit::current_key();
+
+                    for _ in 0..workers - 1 {
+                        let active = Arc::clone(&active);
+                        let release = Arc::clone(&release);
+                        let done = Arc::clone(&done);
+                        must_spawn(one_turn(move || {
+                            active.fetch_add(1, Ordering::AcqRel);
+                            while !release.load(Ordering::Acquire) {
+                                std::hint::spin_loop();
+                            }
+                            done.fetch_add(1, Ordering::AcqRel);
+                        }));
+                    }
+
+                    // Wake root from outside once all w - 1 helpers occupy
+                    // distinct workers, forcing worker w to scale up as well.
+                    let driver = {
+                        let active = Arc::clone(&active);
+                        let release = Arc::clone(&release);
+                        std::thread::spawn(move || {
+                            wait_for(
+                                Duration::from_secs(5),
+                                || active.load(Ordering::Acquire) == workers - 1,
+                                "w - 1 helpers concurrently active",
+                            );
+                            wake_unit(root_key);
+                            wait_for(
+                                Duration::from_secs(5),
+                                || active.load(Ordering::Acquire) == workers,
+                                "all w workers concurrently active",
+                            );
+                            release.store(true, Ordering::Release);
+                        })
+                    };
+
+                    while active.load(Ordering::Acquire) < workers - 1 {
+                        park(None);
+                    }
+                    active.fetch_add(1, Ordering::AcqRel);
+                    while !release.load(Ordering::Acquire) {
+                        std::hint::spin_loop();
+                    }
+                    driver.join().unwrap();
+                    wait_for(
+                        Duration::from_secs(5),
+                        || done.load(Ordering::Acquire) == workers - 1,
+                        "all helpers completed",
+                    );
+                    assert_eq!(p.spawned_workers(), workers);
+                    assert_eq!(p.pollers.opened_count(), workers);
+                    assert!(!p.pollers.any_completion_ring_open());
+                    0
+                });
+                assert_eq!(status, 0);
+            }
         },
     );
 }

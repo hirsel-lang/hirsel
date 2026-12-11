@@ -7,7 +7,7 @@ use std::{
 
 pub(super) fn current_file_poller() -> Option<std::sync::Arc<hirsel_rt_reactor::Poller>> {
     (in_unit() && pool().pollers.choice().reactor().completes_files())
-        .then(|| pool().slots[worker_ix()].poller.clone())
+        .then(|| pool().slots[worker_ix()].poller().clone())
 }
 
 pub fn file_poller() -> Option<std::sync::Arc<hirsel_rt_reactor::Poller>> {
@@ -55,7 +55,11 @@ pub(super) unsafe fn file_request_pool(
     // SAFETY: `cur` is the running unit. It cannot leave the slot before
     // queuing the entry or leave this frame before its one completion.
     let request = hirsel_rt_reactor::FileRequest::new(entry, (&raw const answer).cast(), complete);
-    assert!(unsafe { p.slots[worker_ix()].poller.submit_file(&raw const request) });
+    assert!(unsafe {
+        p.slots[worker_ix()]
+            .poller()
+            .submit_file(&raw const request)
+    });
     answer.reply.wait();
     let result = answer.result.load(Ordering::Relaxed);
     if result < 0 {

@@ -38,6 +38,7 @@ pub use host_calls::{HostCall, off_slot, off_slot_charged};
 pub mod launch;
 #[path = "units_ledger.rs"]
 pub mod ledger;
+#[cfg(feature = "unit-check")]
 use launch::worker_main;
 pub use launch::{
     HELPER_DEFAULT_MAX_WORKERS, HostPool, UNTIED_WORKERS_ENV, capped_default_workers,
@@ -366,6 +367,8 @@ pub struct Pool {
     nsleep: AtomicUsize,
     /// Per worker: whether a wake handed it the search role.
     handed: Vec<AtomicBool>,
+    /// Lazy worker lifecycle and live worker count (`1..=w`).
+    pub(super) workers: launch::WorkerSpawner,
     /// Per worker slot: its poller, which only the slot's thread waits in.
     slots: Vec<Slot>,
     /// A socket registry has registered in the slot pollers.
@@ -388,11 +391,7 @@ pub struct Pool {
 /// busy or parked arming thread. A worker parked in its own poller is woken
 /// by its readiness, its timers and the pool's wakes alike.
 struct Slot {
-    poller: Arc<hirsel_rt_reactor::Poller>,
-    /// The poller's readiness set, waited on directly when it is not an
-    /// io_uring ring, and that set's wake.
-    handle: hirsel_rt_reactor::ready::Handle,
-    waker: Option<hirsel_rt_reactor::ready::Waker>,
+    io: OnceLock<launch::SlotIo>,
     /// Live park deadlines on this slot as (deadline, unit id): at most one
     /// per unit.
     timers: Mutex<Deadlines>,
@@ -400,18 +399,6 @@ struct Slot {
     next_timer: AtomicU64,
     /// epoll: when the slot's thread last polled without blocking.
     last_poll: AtomicU64,
-}
-impl Slot {
-    fn new(poller: Arc<hirsel_rt_reactor::Poller>) -> Self {
-        Slot {
-            handle: poller.handle(),
-            waker: poller.waker(),
-            poller,
-            timers: Mutex::new(Deadlines::default()),
-            next_timer: AtomicU64::new(u64::MAX),
-            last_poll: AtomicU64::new(0),
-        }
-    }
 }
 /// Units admitted and not yet ended. The initial units count from the
 /// start; any later unit is admitted with `admit`. Reaching zero is the
@@ -645,9 +632,10 @@ fn yield_unit_if_needed() {
         return;
     }
     let mut t = turn_now();
-    // Past the grace, a woken unit goes where an idle or searching worker
-    // can take it. With none, it stays first in line for this worker.
-    let free = p.nsleep.load(Ordering::SeqCst) + p.searching.load(Ordering::SeqCst) > 0;
+    // Past the grace, a woken unit goes where an idle, searching, or unspawned
+    // worker can take it. With none, it stays first in line for this worker.
+    let free = p.nsleep.load(Ordering::SeqCst) + p.searching.load(Ordering::SeqCst) > 0
+        || p.workers.has_unspawned(p.w);
     if free && has_private {
         let mut shared = p
             .work
@@ -667,6 +655,9 @@ fn yield_unit_if_needed() {
         if let Some(preferred) = shared {
             notify_worker(&p, 0, preferred);
         }
+    }
+    if free && p.work.queued(Ordering::Relaxed) > 0 {
+        notify_worker(&p, 0, None);
     }
     // SAFETY: called on the unit's own stack while it runs.
     let u = unsafe { &*unit_ptr.cast::<Unit>() };

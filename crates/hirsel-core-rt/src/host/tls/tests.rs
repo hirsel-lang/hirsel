@@ -77,8 +77,8 @@ impl Run {
             assert!(!os.process.is_null());
             let run = hirsel_core_os_process_config(os.process);
             let mut files = Box::new(files);
-            // Initialize the per-run reactor before measuring descriptor counts.
-            files.sockets.poller().unwrap();
+            // Initialize the per-run reactor and lazy completion ring before counting fds.
+            drop(files.sockets.poller().unwrap().tx_slot(1));
             let mut context = Box::new(context::new(1 << 20));
             context.host_files = files.handle().into();
             context.run = run;

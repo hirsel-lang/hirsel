@@ -257,3 +257,17 @@ pub(super) fn name_pool(st: &mut super::State, p: &super::super::Pool, w: usize,
     let mode = crate::unit::mode_address();
     st.quiet.push((mode, mode + 1));
 }
+
+pub(super) fn kslots(pollers: &hirsel_rt_reactor::SlotPollers) -> Vec<super::KSlot> {
+    pollers
+        .init_all()
+        .unwrap()
+        .into_iter()
+        .map(|p| super::KSlot {
+            handle: p.handle(),
+            waker: p.waker().expect("the checker's slots use epoll pollers"),
+            wake: false,
+            edges: std::collections::VecDeque::new(),
+        })
+        .collect()
+}

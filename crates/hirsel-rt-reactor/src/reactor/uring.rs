@@ -9,7 +9,7 @@ use std::{
     collections::VecDeque,
     io,
     os::fd::{AsRawFd, OwnedFd},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 mod completion;
 mod file;
@@ -24,6 +24,11 @@ use watch::{REMOVE, Watches};
 
 /// A one-shot file operation for a slot's completion ring.
 pub type FileEntry = io_uring::squeue::Entry;
+
+#[cfg(test)]
+pub(super) fn ring_probe_call_count() -> usize {
+    Ring::probe_call_count()
+}
 
 /// Post a `WAKE` completion to the ring `fd` without a source ring
 /// (`IORING_REGISTER_SEND_MSG_RING`, 6.13). The kernel posts it into the
@@ -46,6 +51,10 @@ pub(super) fn msg_ring_wake(fd: i32) -> io::Result<()> {
         Ok(())
     }
 }
+
+/// Set once the process has verified blind `IORING_REGISTER_SEND_MSG_RING`
+/// posts a `WAKE` completion on this kernel.
+static MSG_RING_PROBED: OnceLock<()> = OnceLock::new();
 
 /// An io_uring ring with one multishot poll per watched descriptor, set up
 /// `COOP_TASKRUN | TASKRUN_FLAG`.
@@ -72,7 +81,11 @@ pub(super) struct Uring {
     pub(super) tx: Mutex<transmit::Table>,
     /// The kernel runs SEND_ZC.
     pub(super) zc: bool,
-    pub(super) completion: Completion,
+    /// Secondary completion ring for TCP `SEND`/`SEND_ZC`, opened lazily on
+    /// first transmit-slot use so non-network binaries open half as many rings.
+    completion: OnceLock<Completion>,
+    /// Serializes lazy `completion` creation (lock before `watched`/`tx`/`sq`).
+    completion_init: Mutex<()>,
     /// One-shot file ops sharing `self.ring` directly (no `eventfd` bounce).
     /// Lock before `sq`.
     pub(super) files: FileQueue,
@@ -215,13 +228,7 @@ impl Uring {
             return Err(unsupported());
         }
         let zc = ring.supports(&[opcode::SendZc::CODE])?;
-        let completion = Completion::open(plan, zc)?;
         let files = FileQueue::new(plan.sq_entries)?;
-        // A send notification can arrive while the owner waits on the
-        // readiness ring. Signal an eventfd when the CQ advances so a pending
-        // notification remains visible until the readiness ring takes it.
-        let completion_event = super::sys::eventfd()?;
-        completion.ring.notify_via(completion_event.as_raw_fd())?;
         let uring = Uring {
             plan,
             ring,
@@ -230,20 +237,53 @@ impl Uring {
             watched: Mutex::default(),
             tx: Mutex::default(),
             zc,
-            completion,
+            completion: OnceLock::new(),
+            completion_init: Mutex::new(()),
             files,
             #[cfg(test)]
             refuse_submit: std::sync::atomic::AtomicBool::new(false),
         };
-        // Every wake is a blind MSG_RING: it must post its completion.
-        msg_ring_wake(uring.ring.as_raw_fd())?;
-        // SAFETY: no poller exists yet; this is the only completion reader.
-        let woken = unsafe { uring.ring.next() }.is_some_and(|cqe| cqe.user_data() == WAKE);
-        if !woken {
-            return Err(unsupported());
+        if MSG_RING_PROBED.get().is_none() {
+            // Every wake is a blind MSG_RING: verify once per process that it
+            // posts its completion on this kernel.
+            msg_ring_wake(uring.ring.as_raw_fd())?;
+            // SAFETY: no poller exists yet; this is the only completion reader.
+            let woken = unsafe { uring.ring.next() }.is_some_and(|cqe| cqe.user_data() == WAKE);
+            if !woken {
+                return Err(unsupported());
+            }
+            let _ = MSG_RING_PROBED.set(());
         }
-        uring.add(COMPLETION_READY, Arc::new(completion_event))?;
         Ok(uring)
+    }
+
+    pub(super) fn completion(&self) -> Option<&Completion> {
+        self.completion.get()
+    }
+
+    /// Open the transmit completion ring and wire its `eventfd` into this
+    /// readiness ring on first transmit-slot use. Must be called without
+    /// holding `watched`, `tx`, or `sq`.
+    pub(super) fn ensure_completion(&self) -> io::Result<&Completion> {
+        if let Some(completion) = self.completion.get() {
+            return Ok(completion);
+        }
+        let _init = self
+            .completion_init
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(completion) = self.completion.get() {
+            return Ok(completion);
+        }
+        let completion = Completion::open(self.plan, self.zc)?;
+        // A send notification can arrive while the owner waits on the
+        // readiness ring. Signal an eventfd when the CQ advances so a pending
+        // notification remains visible until the readiness ring takes it.
+        let completion_event = super::sys::eventfd()?;
+        completion.ring.notify_via(completion_event.as_raw_fd())?;
+        self.add(COMPLETION_READY, Arc::new(completion_event))?;
+        let _ = self.completion.set(completion);
+        Ok(self.completion.get().expect("completion ring initialized"))
     }
 
     fn refused_submit(&self) -> bool {
@@ -272,17 +312,20 @@ impl Uring {
     }
 
     pub(super) fn due(&self) -> bool {
-        queue_due(&self.ring, &self.sq) || self.watches().due() || self.completion.due()
+        queue_due(&self.ring, &self.sq)
+            || self.watches().due()
+            || self.completion.get().is_some_and(Completion::due)
     }
 
     pub(super) fn enter(&self, timeout_ns: Option<u64>) {
         let refused = self.refused_submit();
-        self.completion.enter(refused);
-        let timeout_ns = if self.completion.due() {
-            Some(0)
+        let completion_due = if let Some(completion) = self.completion.get() {
+            completion.enter(refused);
+            completion.due()
         } else {
-            timeout_ns
+            false
         };
+        let timeout_ns = if completion_due { Some(0) } else { timeout_ns };
         let result = enter_queue(&self.ring, &self.sq, timeout_ns, refused);
         if result.is_err_and(|error| error.raw_os_error() == Some(libc::EBADR)) {
             self.recover_watches();
@@ -293,12 +336,17 @@ impl Uring {
     /// None blocks until a completion.
     pub(super) fn wait(&self, out: &mut [Event], timeout_ns: Option<u64>) -> io::Result<usize> {
         let dropped = self.ring.dropped();
-        self.completion.check_dropped()?;
+        let completion = self.completion.get();
+        if let Some(completion) = completion {
+            completion.check_dropped()?;
+        }
         self.files.check_dropped(dropped)?;
         let limit = self.plan.completions as usize;
         let mut remaining = limit;
         let mut completion_left = limit;
-        let n = self.completion.reap(self, out, &mut completion_left);
+        let n = completion.map_or(0, |completion| {
+            completion.reap(self, out, &mut completion_left)
+        });
         let mut completed_files = CompletedFiles::new();
         let mut watches = self.watches();
         watches.recover_if_dropped(dropped);
@@ -329,9 +377,14 @@ impl Uring {
             return Ok(n);
         }
         let dropped = self.ring.dropped();
-        self.completion.check_dropped()?;
+        let completion = self.completion.get();
+        if let Some(completion) = completion {
+            completion.check_dropped()?;
+        }
         self.files.check_dropped(dropped)?;
-        let n = self.completion.reap(self, out, &mut completion_left);
+        let n = completion.map_or(0, |completion| {
+            completion.reap(self, out, &mut completion_left)
+        });
         let mut watches = self.watches();
         watches.recover_if_dropped(dropped);
         self.fail_receives_if_dropped(dropped);

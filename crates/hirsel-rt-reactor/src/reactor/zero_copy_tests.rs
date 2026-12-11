@@ -126,7 +126,9 @@ fn overflow_burst(no_pins: bool) {
     const FILES: usize = 1024;
     let ring = Uring::open().unwrap();
     assert!(ring.zc, "the kernel runs SEND_ZC");
-    // Lowered once the ring exists: only the sends' pins are refused.
+    // Open the lazy completion ring before dropping RLIMIT_MEMLOCK to 0 so
+    // only the sends' pins are refused.
+    ring.ensure_completion().unwrap();
     let no_pins = no_pins.then(NoPins::new);
     let poller = Poller::from_uring(ring);
     let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -180,7 +182,7 @@ fn overflow_burst(no_pins: bool) {
     for _ in 0..=(2 * SENDS + FILES) / Uring::ENTRIES as usize {
         ring.enter(Some(0));
     }
-    let completion = &ring.completion.ring;
+    let completion = &ring.completion().unwrap().ring;
     assert!(completion.overflowed(), "the burst overflowed the CQ");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while ring.busy_tx_slots() != 0 || calls.iter().any(|c| c.load(Ordering::Acquire) == 0) {

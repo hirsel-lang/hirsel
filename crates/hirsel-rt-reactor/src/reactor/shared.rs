@@ -498,7 +498,7 @@ impl Sockets {
             let mut arrival = arrivals.queue().pop_front()?;
             let (poller, owner) = match &self.shared {
                 Some(shared) => (
-                    &shared.slots.pollers[arrival.home],
+                    shared.slots.slot_ref(arrival.home),
                     (shared.slots.here)().is_some_and(|here| here.slot == arrival.home),
                 ),
                 None => (self.poller.as_ref().unwrap(), true),

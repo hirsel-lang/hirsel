@@ -208,18 +208,20 @@ fn cross_home_release(make: fn() -> io::Result<Arc<Poller>>) -> (bool, bool, boo
         HERE.get()
     }
     let at = |slot| HERE.set(Some(Here { unit: 1, slot }));
-    let pollers = vec![make().unwrap(), make().unwrap()];
-    let choice = match pollers[0].reactor() {
+    let first = make().unwrap();
+    let second = make().unwrap();
+    let choice = match first.reactor() {
         #[cfg(target_os = "linux")]
         Reactor::IoUring => Choice::IoUring,
         _ => Choice::Readiness(Fallback::Planned),
     };
-    let pollers = share(pollers, choice, here).unwrap();
+    let pollers = share(2, Some(first), ReactorPlan::DEFAULT, choice, here).unwrap();
+    let _ = pollers.pollers[1].set(second);
     pollers.publish();
     let mut sockets = Sockets::default();
     let mut woken = Vec::new();
     let turn = |sockets: &mut Sockets, woken: &mut Vec<u64>| {
-        if let Some(events) = pollers[0].poll(Some(20_000_000)).unwrap() {
+        if let Some(events) = pollers.slot_ref(0).poll(Some(20_000_000)).unwrap() {
             sockets.dispatch_polled(events, |token| woken.push(token));
         }
     };
@@ -655,7 +657,11 @@ fn reactor_plan_single_source_and_memlock_fallback() {
         Err(error) => panic!("host offers io_uring but refused the derived ring: {error}"),
     };
     assert_eq!(ring.ring.cq_entries(), 128);
-    assert_eq!(ring.completion.ring.cq_entries(), 64);
+    assert!(
+        ring.completion().is_none(),
+        "completion ring must open lazily"
+    );
+    assert_eq!(ring.ensure_completion().unwrap().ring.cq_entries(), 64);
     assert_eq!(ring.plan.poll_batch, 64);
     let poller = Poller::from_uring(ring);
     let mut events = vec![crate::ready::Event::EMPTY; 2 * config.poll_batch as usize];
@@ -701,4 +707,79 @@ fn write_half_shutdown_does_not_close_read_owner() {
     assert_eq!(sockets.len(), 1);
     sockets.release(r);
     assert!(sockets.is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn uring_probe_is_cached_once_and_completion_ring_opens_lazily() {
+    let first = match Uring::open() {
+        Ok(ring) => ring,
+        Err(error) if !kernel_offers_io_uring() => {
+            eprintln!("io_uring unavailable: {error}");
+            return;
+        }
+        Err(error) => panic!("host offers io_uring but refused ring: {error}"),
+    };
+    let probes_after_first = super::uring::ring_probe_call_count();
+    assert_eq!(
+        probes_after_first, 1,
+        "IORING_REGISTER_PROBE must run at most once per process"
+    );
+    assert!(
+        first.completion().is_none(),
+        "fresh Uring must not eagerly open Completion ring"
+    );
+    let second = Uring::open().unwrap();
+    let third = Uring::open().unwrap();
+    assert_eq!(
+        super::uring::ring_probe_call_count(),
+        probes_after_first,
+        "subsequent rings must reuse cached IORING_REGISTER_PROBE"
+    );
+    assert!(second.completion().is_none());
+    assert!(third.completion().is_none());
+
+    // Readiness polling alone keeps the secondary Completion ring unopened.
+    let poller = Poller::from_uring(first);
+    assert!(!poller.has_completion_ring());
+    let (socket, _peer) = UnixStream::pair().unwrap();
+    poller.add(&Arc::new(socket.into()), 11, true).unwrap();
+    let mut events = [crate::ready::Event::EMPTY; 8];
+    let _ = poller.wait_slot(&mut events, Some(0)).unwrap();
+    assert!(
+        !poller.has_completion_ring(),
+        "readiness poll must not open Completion ring"
+    );
+
+    // First transmit slot lazily opens the Completion ring.
+    let slot = poller.tx_slot(16);
+    if slot.is_some() {
+        assert!(
+            poller.has_completion_ring(),
+            "first tx_slot must lazily open Completion ring"
+        );
+    }
+    drop((slot, second, third));
+}
+
+#[test]
+fn slot_pollers_opens_only_slot_zero_until_needed() {
+    let readiness = super::slot_readiness_pollers(8, || None).unwrap();
+    assert_eq!(readiness.len(), 8);
+    assert_eq!(readiness.opened_count(), 1);
+    assert!(readiness.get(0).is_some());
+    assert!(readiness.get(1).is_none());
+    assert!(!readiness.any_completion_ring_open());
+
+    let slot3 = readiness.get_or_init(3).unwrap();
+    assert_eq!(readiness.opened_count(), 2);
+    assert!(Arc::ptr_eq(&slot3, readiness.get(3).unwrap()));
+    assert!(readiness.get(2).is_none());
+
+    let live = super::slot_pollers(8, ReactorPlan::DEFAULT, || None).unwrap();
+    assert_eq!(live.len(), 8);
+    assert_eq!(live.opened_count(), 1);
+    assert!(live.get(0).is_some());
+    assert!(live.get(1).is_none());
+    assert!(!live.any_completion_ring_open());
 }

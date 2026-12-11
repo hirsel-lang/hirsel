@@ -958,15 +958,7 @@ pub fn run_one(case: &Case, seed: u64, out: &str, exiting: fn(i32)) -> ! {
         quiet: Vec::new(),
         kernel: Kernel {
             wake_writes: 0,
-            slots: pollers
-                .iter()
-                .map(|p| KSlot {
-                    handle: p.handle(),
-                    waker: p.waker().expect("the checker's slots use epoll pollers"),
-                    wake: false,
-                    edges: VecDeque::new(),
-                })
-                .collect(),
+            slots: seam::kslots(&pollers),
         },
         quiet_from: None,
         bound: env("HIRSEL_CHECK_BOUND", 100_000),

@@ -572,7 +572,8 @@ pub struct Here {
 /// own events wherever it runs. A shared tag is the unit in the top 24 bits,
 /// the low 16 bits of the slot generation, then the slot index.
 pub struct SlotPollers {
-    pollers: Vec<Arc<Poller>>,
+    pollers: Vec<OnceLock<Arc<Poller>>>,
+    plan: ReactorPlan,
     choice: Choice,
     here: fn() -> Option<Here>,
 }
@@ -597,24 +598,24 @@ impl SlotPollers {
         }
     }
 }
-
-impl std::ops::Deref for SlotPollers {
-    type Target = [Arc<Poller>];
-    fn deref(&self) -> &Self::Target {
-        &self.pollers
-    }
-}
 /// Bits of a shared tag below the unit.
 pub const SHARED_UNIT_SHIFT: u32 = 40;
 /// Unit field reserved for poller-owned events.
 pub const RESERVED_UNIT: u32 = (1 << (64 - SHARED_UNIT_SHIFT)) - 1;
 fn share(
-    pollers: Vec<Arc<Poller>>,
+    workers: usize,
+    first: Option<Arc<Poller>>,
+    plan: ReactorPlan,
     choice: Choice,
     here: fn() -> Option<Here>,
 ) -> io::Result<Arc<SlotPollers>> {
+    let pollers: Vec<OnceLock<Arc<Poller>>> = (0..workers).map(|_| OnceLock::new()).collect();
+    if let Some(first) = first {
+        let _ = pollers[0].set(first);
+    }
     Ok(Arc::new(SlotPollers {
         pollers,
+        plan,
         choice,
         here,
     }))
@@ -700,7 +701,7 @@ impl Sockets {
             if let Some(slots) = slots
                 && let Some(here) = (slots.here)()
             {
-                self.poller = Some(slots.pollers[here.slot].clone());
+                self.poller = Some(slots.slot_ref(here.slot).clone());
                 self.shared = Some(Shared {
                     unit: here.unit,
                     slots,
@@ -731,7 +732,7 @@ impl Sockets {
     fn home(&self, home: usize) -> (&Arc<Poller>, bool) {
         match &self.shared {
             Some(shared) => (
-                &shared.slots.pollers[home],
+                shared.slots.slot_ref(home),
                 (shared.slots.here)().is_some_and(|here| here.slot == home),
             ),
             None => (self.poller.as_ref().unwrap(), true),

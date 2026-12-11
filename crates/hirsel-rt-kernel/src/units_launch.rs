@@ -240,6 +240,217 @@ pub fn launch_executions(
     with_workers(plan, pollers, roots, spin_ns, || ())
 }
 
+pub(super) struct SlotIo {
+    pub(super) poller: Arc<hirsel_rt_reactor::Poller>,
+    pub(super) handle: hirsel_rt_reactor::ready::Handle,
+    pub(super) waker: Option<hirsel_rt_reactor::ready::Waker>,
+}
+
+impl Slot {
+    pub(super) fn new(poller: Option<Arc<hirsel_rt_reactor::Poller>>) -> Self {
+        let io = OnceLock::new();
+        if let Some(poller) = poller {
+            let _ = io.set(SlotIo {
+                handle: poller.handle(),
+                waker: poller.waker(),
+                poller,
+            });
+        }
+        Slot {
+            io,
+            timers: Mutex::new(Deadlines::default()),
+            next_timer: AtomicU64::new(u64::MAX),
+            last_poll: AtomicU64::new(0),
+        }
+    }
+
+    pub(super) fn init_poller(&self, poller: Arc<hirsel_rt_reactor::Poller>) {
+        let _ = self.io.set(SlotIo {
+            handle: poller.handle(),
+            waker: poller.waker(),
+            poller,
+        });
+    }
+
+    #[expect(
+        clippy::expect_used,
+        reason = "a live worker slot initializes its poller before running or parking"
+    )]
+    pub(super) fn io(&self) -> &SlotIo {
+        self.io.get().expect("worker slot poller initialized")
+    }
+
+    pub(super) fn poller(&self) -> &Arc<hirsel_rt_reactor::Poller> {
+        &self.io().poller
+    }
+}
+
+struct SpawnState {
+    next: usize,
+    closing: bool,
+    handles: Vec<std::thread::JoinHandle<()>>,
+}
+
+/// Manages lazy worker spawn (`1..w`) and clean join of only spawned workers.
+pub(super) struct WorkerSpawner {
+    active: std::sync::atomic::AtomicUsize,
+    state: std::sync::Mutex<SpawnState>,
+}
+
+impl WorkerSpawner {
+    fn external(w: usize) -> Self {
+        Self {
+            active: std::sync::atomic::AtomicUsize::new(w),
+            state: std::sync::Mutex::new(SpawnState {
+                next: w,
+                closing: true,
+                handles: Vec::new(),
+            }),
+        }
+    }
+
+    fn lazy(w: usize) -> Self {
+        let initial = w.min(1);
+        Self {
+            active: std::sync::atomic::AtomicUsize::new(initial),
+            state: std::sync::Mutex::new(SpawnState {
+                next: initial,
+                closing: false,
+                handles: Vec::new(),
+            }),
+        }
+    }
+
+    pub(super) fn live_count(&self) -> usize {
+        self.active.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn has_unspawned(&self, target: usize) -> bool {
+        self.active.load(Ordering::Acquire) < target
+    }
+
+    fn push_initial(&self, handle: std::thread::JoinHandle<()>) {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .handles
+            .push(handle);
+    }
+
+    /// Lazily spawn the next worker (`1..p.w`) when queued work exceeds active
+    /// searchers and no idle worker was available to wake.
+    pub(super) fn maybe_spawn(&self, p: &Pool, reserved: usize) -> bool {
+        let Some(pool_arc) = installed_pool().filter(|installed| ptr::eq(&**installed, p)) else {
+            return false;
+        };
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.closing
+            || state.next >= p.w
+            || p.stop.load(Ordering::SeqCst)
+            || crate::run_stop::is_ended()
+        {
+            return false;
+        }
+        let s = p.searching.load(Ordering::SeqCst) + reserved;
+        if p.work.queued(Ordering::SeqCst) <= s {
+            return false;
+        }
+        let ix = state.next;
+        self.active.fetch_add(1, Ordering::SeqCst);
+        p.searching.fetch_add(1, Ordering::SeqCst);
+        match std::thread::Builder::new()
+            .name(format!("hirsel-w{ix}"))
+            .stack_size(p.plan.worker_stack_bytes)
+            .spawn(move || lazy_worker_main(pool_arc, ix))
+        {
+            Ok(handle) => {
+                state.next = ix + 1;
+                state.handles.push(handle);
+                true
+            }
+            Err(_) => {
+                p.searching.fetch_sub(1, Ordering::SeqCst);
+                self.active.fetch_sub(1, Ordering::SeqCst);
+                false
+            }
+        }
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "join every spawned worker before resuming the first worker panic"
+    )]
+    fn join_all(&self) {
+        let mut panic: Option<Box<dyn std::any::Any + Send>> = None;
+        loop {
+            let handles = {
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if state.handles.is_empty() {
+                    state.closing = true;
+                    break;
+                }
+                std::mem::take(&mut state.handles)
+            };
+            for handle in handles {
+                if let Err(err) = handle.join()
+                    && panic.is_none()
+                {
+                    panic = Some(err);
+                }
+            }
+        }
+        if let Some(err) = panic
+            && !std::thread::panicking()
+        {
+            std::panic::resume_unwind(err);
+        }
+    }
+}
+
+impl Pool {
+    /// Number of worker threads currently spawned in this pool (`1..=w`).
+    pub fn spawned_workers(&self) -> usize {
+        self.workers.live_count()
+    }
+}
+
+fn abort_lazy_worker(p: &Pool) {
+    p.workers.active.fetch_sub(1, Ordering::SeqCst);
+    p.searching.fetch_sub(1, Ordering::SeqCst);
+    if p.work.queued(Ordering::SeqCst) > 0 {
+        notify_worker(p, 0, None);
+    }
+}
+
+fn lazy_worker_main(p: Arc<Pool>, ix: usize) {
+    let Ok(alternate) = crate::fiber::Alternate::install() else {
+        abort_lazy_worker(&p);
+        return;
+    };
+    let Ok(poller) = p.pollers.get_or_init(ix) else {
+        abort_lazy_worker(&p);
+        return;
+    };
+    p.slots[ix].init_poller(poller);
+    p.memory.ensure_spare(ix);
+    worker_main_with(&p, ix, true);
+    drop(alternate);
+}
+
+struct JoinWorkers<'a>(&'a Pool);
+
+impl Drop for JoinWorkers<'_> {
+    fn drop(&mut self) {
+        self.0.workers.join_all();
+    }
+}
+
 fn with_workers<R>(
     plan: UntiedPlan,
     pollers: Arc<hirsel_rt_reactor::SlotPollers>,
@@ -250,7 +461,10 @@ fn with_workers<R>(
     crate::fiber::arm_embedded().map_err(|e| crate::run_stop::Stop::from(e).name().to_owned())?;
     let (k, w) = (plan.initial_units, plan.workers);
     assert_eq!(roots.len(), k);
-    install_pool(new_pool(plan, pollers, spin_ns)?)?;
+    if w == 0 {
+        return Err("workers (0 requested): at least one worker required".into());
+    }
+    install_pool(new_pool_with(plan, pollers, spin_ns, true)?)?;
     let _installation = Installation;
     LIVE.store(k, Ordering::SeqCst);
     let p = pool();
@@ -258,31 +472,20 @@ fn with_workers<R>(
         .memory
         .start(p.plan.memory_stack_bytes)
         .map_err(|error| format!("untied memory thread: {error}"))?;
-    let start = (std::sync::Mutex::new(None), std::sync::Condvar::new());
-    let p = &*p;
-    let output = std::thread::scope(|scope| {
-        let prepare = || crate::fiber::Alternate::install().map_err(|s| s.name().to_owned());
-        let work = |ix, _alternate| worker_main(p, ix);
-        start_workers(
-            scope,
-            w,
-            p.plan.worker_stack_bytes,
-            prepare,
-            work,
-            &start,
-            || {
-                // SAFETY: every required worker and the memory thread have started.
-                unsafe { crate::unit::enable_pool() };
-                if crate::wake_phases::enabled() {
-                    crate::wake_phases::record_phase(None, "pool_adopted");
-                }
-                for (i, execution) in roots.iter().enumerate() {
-                    create_unit(i as u32, execution);
-                }
-            },
-        )
+    let output = {
+        let _join = JoinWorkers(&p);
+        start_initial_worker(&p, || {
+            // SAFETY: worker 0 and the memory thread have started.
+            unsafe { crate::unit::enable_pool() };
+            if crate::wake_phases::enabled() {
+                crate::wake_phases::record_phase(None, "pool_adopted");
+            }
+            for (i, execution) in roots.iter().enumerate() {
+                create_unit(i as u32, execution);
+            }
+        })
         .map(|()| body())
-    })
+    }
     .map_err(|error| format!("workers ({w} requested): {error}"))?;
     p.helpers.shutdown();
     drop(memory_thread);
@@ -290,7 +493,7 @@ fn with_workers<R>(
     #[cfg(feature = "record")]
     crate::recording::flush();
     if xstats_enabled() {
-        report::print(p);
+        report::print(&p);
     }
     if crate::wake_phases::enabled() {
         crate::wake_phases::flush_all();
@@ -300,10 +503,69 @@ fn with_workers<R>(
 
 type StartGate = (std::sync::Mutex<Option<bool>>, std::sync::Condvar);
 
+/// Release waiting startup worker(s), to work only if the start succeeded.
+struct Release<'a>(&'a StartGate, bool);
+
+impl Drop for Release<'_> {
+    fn drop(&mut self) {
+        let (ready, changed) = self.0;
+        *ready
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(self.1);
+        changed.notify_all();
+    }
+}
+
+/// Start worker `0` synchronously and hold it until `adopt` finishes. Workers
+/// `1..w` spawn lazily on demand when concurrent work exceeds active searchers.
+fn start_initial_worker(p: &Arc<Pool>, adopt: impl FnOnce()) -> Result<(), String> {
+    let start: Arc<StartGate> = Arc::new((std::sync::Mutex::new(None), std::sync::Condvar::new()));
+    let mut release = Release(&start, false);
+    let (started, reported) = std::sync::mpsc::channel();
+    let worker_pool = Arc::clone(p);
+    let worker_start = Arc::clone(&start);
+    let handle = std::thread::Builder::new()
+        .name("hirsel-w0".into())
+        .stack_size(p.plan.worker_stack_bytes)
+        .spawn(move || {
+            let prepared = crate::fiber::Alternate::install().map_err(|s| s.name().to_owned());
+            let _ = started.send(prepared.as_ref().map(|_| ()).map_err(Clone::clone));
+            drop(started);
+            let (ready, changed) = &*worker_start;
+            let go = changed
+                .wait_while(
+                    ready
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                    |go| go.is_none(),
+                )
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .unwrap_or(false);
+            if go && let Ok(alternate) = prepared {
+                worker_main_with(&worker_pool, 0, true);
+                drop(alternate);
+            }
+        })
+        .map_err(|error| error.to_string())?;
+    p.workers.push_initial(handle);
+    match reported.recv() {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => return Err(error),
+        Err(_) => return Err("1 of 1 workers stopped before starting".into()),
+    }
+    // Count worker 0 as searching before `adopt` queues initial roots so a
+    // single-root launch does not eagerly spawn worker 1.
+    p.searching.fetch_add(1, Ordering::SeqCst);
+    adopt();
+    release.1 = true;
+    Ok(())
+}
+
 /// Spawn `w` workers in `scope`. Each runs `prepare` and reports; `adopt`
 /// runs only once all `w` reported success, and no worker runs `work` before
 /// `adopt` returns. A worker that fails or panics before it reports fails the
 /// start, and every worker is released on every exit path.
+#[cfg(test)]
 fn start_workers<'scope, P>(
     scope: &'scope std::thread::Scope<'scope, '_>,
     w: usize,
@@ -313,17 +575,6 @@ fn start_workers<'scope, P>(
     start: &'scope StartGate,
     adopt: impl FnOnce(),
 ) -> Result<(), String> {
-    /// Release every waiting worker, to work only if the start succeeded.
-    struct Release<'a>(&'a StartGate, bool);
-    impl Drop for Release<'_> {
-        fn drop(&mut self) {
-            let (ready, changed) = self.0;
-            *ready
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(self.1);
-            changed.notify_all();
-        }
-    }
     let mut release = Release(start, false);
     let (ready, changed) = start;
     let (started, workers) = std::sync::mpsc::channel();
@@ -443,9 +694,26 @@ pub(super) fn new_pool(
     pollers: Arc<hirsel_rt_reactor::SlotPollers>,
     spin_ns: u64,
 ) -> Result<Pool, String> {
+    new_pool_with(plan, pollers, spin_ns, false)
+}
+
+fn new_pool_with(
+    plan: UntiedPlan,
+    pollers: Arc<hirsel_rt_reactor::SlotPollers>,
+    spin_ns: u64,
+    lazy_workers: bool,
+) -> Result<Pool, String> {
     let w = plan.workers;
     let generation =
         u32::try_from(NEXT_GENERATION.load(Ordering::Acquire)).map_err(|_| "UnitIdSpace")?;
+    let slots = (0..pollers.len())
+        .map(|ix| Slot::new(pollers.get(ix).cloned()))
+        .collect();
+    let workers = if lazy_workers {
+        WorkerSpawner::lazy(w)
+    } else {
+        WorkerSpawner::external(w)
+    };
     Ok(Pool {
         w,
         work: WorkQueues::new(w),
@@ -462,7 +730,8 @@ pub(super) fn new_pool(
         idle: Mutex::new(Vec::with_capacity(w)),
         nsleep: AtomicUsize::new(0),
         handed: (0..w).map(|_| AtomicBool::new(false)).collect(),
-        slots: pollers.iter().cloned().map(Slot::new).collect(),
+        workers,
+        slots,
         pollers,
         net_used: AtomicBool::new(false),
         stop: AtomicBool::new(false),
@@ -500,11 +769,12 @@ fn idle_search(p: &Pool, ix: usize) -> Option<UnitPointer<Unit>> {
 }
 
 /// Run slot `ix` on this thread until the pool stops.
-fn run_slot(p: &Pool, ix: usize) {
+fn run_slot(p: &Pool, ix: usize, initially_handed: bool) {
     crate::worker_tls::set_worker_ix_here(ix);
     let mut host: *mut u8 = std::ptr::null_mut();
-    // A wake handed this worker the search role (already counted).
-    let mut handed = false;
+    // A wake or lazy spawn handed this worker the search role (already counted).
+    let mut handed = initially_handed;
+    let mut arena_warmed = false;
     loop {
         if !crate::run_stop::is_ended()
             && let Some(u) = find(p, ix)
@@ -526,6 +796,13 @@ fn run_slot(p: &Pool, ix: usize) {
         // at most one worker stays in `idle_search` while the pool is idle.
         if std::mem::take(&mut handed) {
             p.searching.fetch_sub(1, Ordering::SeqCst);
+        }
+        // Warm this worker's glibc arena once when it first goes idle so
+        // steady-state wakes make no mapping calls, without paying 1 MiB
+        // arena churn before `main()` or on short-lived single-turn CLIs.
+        if !arena_warmed {
+            arena_warmed = true;
+            memory::warm_arena();
         }
         let got = if p.spin_ns > 0
             && p.searching
@@ -551,12 +828,16 @@ fn run_slot(p: &Pool, ix: usize) {
     }
 }
 
+#[cfg(feature = "unit-check")]
 pub(super) fn worker_main(p: &Pool, ix: usize) {
+    worker_main_with(p, ix, false);
+}
+
+fn worker_main_with(p: &Pool, ix: usize, initially_handed: bool) {
     #[cfg(feature = "prof")]
     let _worker_profile = crate::prof::Worker::enter();
-    memory::warm_arena();
-    run_slot(p, ix);
-    if p.slots[ix].poller.drain_files().is_err() {
+    run_slot(p, ix, initially_handed);
+    if p.slots[ix].poller().drain_files().is_err() {
         std::process::abort();
     }
     report::flush_worker();

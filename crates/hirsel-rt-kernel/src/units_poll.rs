@@ -27,9 +27,12 @@ pub(super) fn notify_worker(p: &Pool, reserved: usize, preferred: Option<usize>)
             .idle
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !covered(p) {
-            hand_search(p, idle, preferred);
+        if covered(p) || hand_search(p, idle, preferred) {
+            return;
         }
+    }
+    if p.workers.has_unspawned(p.w) && !covered(p) {
+        p.workers.maybe_spawn(p, reserved);
     }
 }
 
@@ -66,9 +69,10 @@ fn hand_search(
 /// at once: a MSG_RING completion on io_uring, the set's own wake otherwise.
 pub fn wake_slot(p: &Pool, ix: usize) {
     bump(S_OS_WAKES);
-    match p.slots[ix].waker {
+    let io = p.slots[ix].io();
+    match io.waker {
         Some(waker) => sync::wake(waker),
-        None => p.slots[ix].poller.wake(),
+        None => io.poller.wake(),
     }
 }
 
@@ -89,12 +93,13 @@ fn poll_slot(p: &Pool, ix: usize, timeout_ns: Option<u64>) -> SlotPoll {
 
 fn poll_slot_into(p: &Pool, ix: usize, timeout_ns: Option<u64>, evs: &mut [Event]) -> SlotPoll {
     let slot = &p.slots[ix];
+    let io = slot.io();
     bump(S_GPOLLS);
     if timeout_ns != Some(0) {
         bump(S_GPOLL_BLOCKS);
     }
     let n = if p.pollers.choice().reactor().completes_files() {
-        match slot.poller.wait_slot(evs, timeout_ns) {
+        match io.poller.wait_slot(evs, timeout_ns) {
             Ok(n) => n,
             Err(_) => {
                 crate::run_stop::record(crate::run_stop::Stop::from_static(b"HostPoll"));
@@ -106,18 +111,18 @@ fn poll_slot_into(p: &Pool, ix: usize, timeout_ns: Option<u64>, evs: &mut [Event
             }
         }
     } else {
-        let timeout_ns = if slot.poller.udp_due() || slot.poller.readiness_sends_due() {
+        let timeout_ns = if io.poller.udp_due() || io.poller.readiness_sends_due() {
             Some(0)
         } else {
             timeout_ns
         };
         let n = sync::wait(
-            slot.handle,
+            io.handle,
             &mut evs[..p.plan.reactor.poll_batch as usize],
             timeout_ns,
         );
         slot.last_poll.store(now(), Ordering::Relaxed);
-        slot.poller.finish_readiness_turn(evs, n)
+        io.poller.finish_readiness_turn(evs, n)
     };
     let mut published = 0;
     let mut preferred = None;
@@ -161,7 +166,7 @@ pub fn park_slot(p: &Pool, ix: usize) -> bool {
             return false;
         }
         idle.push(ix);
-        sleepers == p.w
+        sleepers == p.workers.live_count()
     };
     let nt = p.slots[ix].next_timer.load(Ordering::SeqCst);
     let wants_purge = last && (p.memory.has_retained() || crate::task_heap::has_retaining());
@@ -185,7 +190,7 @@ pub fn park_slot(p: &Pool, ix: usize) -> bool {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let purge = check_purge
         && purge_at.is_some_and(|at| wake_now.unwrap_or_else(now) >= at)
-        && idle.len() == p.w
+        && idle.len() == p.workers.live_count()
         && p.work.queued(Ordering::SeqCst) == 0;
     if let Some(at) = idle.iter().position(|&w| w == ix) {
         idle.swap_remove(at);
@@ -210,11 +215,12 @@ pub fn park_slot(p: &Pool, ix: usize) -> bool {
 /// fire the slot's due timers.
 pub fn check_slot(p: &Pool, ix: usize) {
     let mut sampled = None;
+    let poller = p.slots[ix].poller();
     let due = if p.pollers.choice().reactor().completes_files() {
-        p.slots[ix].poller.due()
+        poller.due()
     } else {
-        p.slots[ix].poller.readiness_sends_due()
-            || p.slots[ix].poller.udp_due()
+        poller.readiness_sends_due()
+            || poller.udp_due()
             || (p.net_used.load(Ordering::Relaxed) && {
                 let t = turn_now();
                 sampled = Some(t);

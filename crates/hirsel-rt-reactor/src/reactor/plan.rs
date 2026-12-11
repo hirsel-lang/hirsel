@@ -465,10 +465,82 @@ impl std::fmt::Display for Choice {
     }
 }
 
+impl Poller {
+    /// Whether this poller has opened its secondary `io_uring` transmit
+    /// completion ring (`Completion`).
+    pub fn has_completion_ring(&self) -> bool {
+        match &self.backend {
+            #[cfg(target_os = "linux")]
+            super::Backend::Uring(ring) => ring.completion().is_some(),
+            _ => false,
+        }
+    }
+}
+
 impl SlotPollers {
     /// Which reactor these pollers are, and why when it is not io_uring.
     pub fn choice(&self) -> Choice {
         self.choice
+    }
+
+    pub fn len(&self) -> usize {
+        self.pollers.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pollers.is_empty()
+    }
+
+    /// Borrow slot `ix`'s poller if it has already been opened.
+    pub fn get(&self, ix: usize) -> Option<&Arc<Poller>> {
+        self.pollers.get(ix)?.get()
+    }
+
+    pub(super) fn slot_ref(&self, ix: usize) -> &Arc<Poller> {
+        self.pollers[ix]
+            .get()
+            .expect("slot poller initialized before use")
+    }
+
+    /// Open slot `ix`'s poller lazily on first use, or return the existing one.
+    pub fn get_or_init(&self, ix: usize) -> io::Result<Arc<Poller>> {
+        if let Some(poller) = self.pollers[ix].get() {
+            return Ok(poller.clone());
+        }
+        let poller = open_slot_poller(self.choice, self.plan)?;
+        let _ = self.pollers[ix].set(poller);
+        Ok(self.slot_ref(ix).clone())
+    }
+
+    /// Open every slot poller up front (used by the deterministic interleaving checker).
+    pub fn init_all(&self) -> io::Result<Vec<Arc<Poller>>> {
+        (0..self.pollers.len())
+            .map(|ix| self.get_or_init(ix))
+            .collect()
+    }
+
+    /// How many worker slots have opened a poller so far.
+    pub fn opened_count(&self) -> usize {
+        self.pollers
+            .iter()
+            .filter(|slot| slot.get().is_some())
+            .count()
+    }
+
+    /// Whether any opened slot poller has opened its secondary `Completion` ring.
+    pub fn any_completion_ring_open(&self) -> bool {
+        self.pollers
+            .iter()
+            .filter_map(OnceLock::get)
+            .any(|poller| poller.has_completion_ring())
+    }
+}
+
+fn open_slot_poller(choice: Choice, plan: ReactorPlan) -> io::Result<Arc<Poller>> {
+    match choice {
+        #[cfg(target_os = "linux")]
+        Choice::IoUring => Poller::new_uring_with(plan),
+        Choice::Readiness(_) => Poller::new_readiness_with(plan),
     }
 }
 
@@ -487,9 +559,11 @@ pub fn timestamp_settings() -> io::Result<TimestampSettings> {
     NetworkSettings::configured().map(|settings| settings.timestamps)
 }
 
-/// Make the process's slot pollers, one per worker slot; the first takes the
-/// probe's ring. `here` names the calling unit and slot, or None outside one
-/// (such a registry keeps a private poller).
+/// Make the process's slot pollers, one slot per worker; only slot `0` opens
+/// immediately (taking the probe's ring), and slots `1..workers` open lazily
+/// via [`SlotPollers::get_or_init`] when additional workers spawn. `here`
+/// names the calling unit and slot, or None outside one (such a registry keeps
+/// a private poller).
 pub fn slot_pollers(
     workers: usize,
     plan: ReactorPlan,
@@ -499,17 +573,10 @@ pub fn slot_pollers(
     let choice = plan
         .readiness
         .map_or(reactor_with(plan)?, Choice::Readiness);
-    share(
-        (0..workers)
-            .map(|_| match choice {
-                #[cfg(target_os = "linux")]
-                Choice::IoUring => Poller::new_uring_with(plan),
-                Choice::Readiness(_) => Poller::new_readiness_with(plan),
-            })
-            .collect::<io::Result<_>>()?,
-        choice,
-        here,
-    )
+    let first = (workers > 0)
+        .then(|| open_slot_poller(choice, plan))
+        .transpose()?;
+    share(workers, first, plan, choice, here)
 }
 /// The interleaving checker models readiness calls, so its pool's slots use
 /// readiness pollers (epoll, kqueue) whichever reactor the process chose.
@@ -518,11 +585,9 @@ pub fn slot_readiness_pollers(
     here: fn() -> Option<Here>,
 ) -> io::Result<Arc<super::SlotPollers>> {
     let plan = ReactorPlan::readiness(Fallback::Planned);
-    share(
-        (0..workers)
-            .map(|_| Poller::new_readiness_with(plan))
-            .collect::<io::Result<_>>()?,
-        Choice::Readiness(Fallback::Planned),
-        here,
-    )
+    let choice = Choice::Readiness(Fallback::Planned);
+    let first = (workers > 0)
+        .then(|| Poller::new_readiness_with(plan))
+        .transpose()?;
+    share(workers, first, plan, choice, here)
 }
