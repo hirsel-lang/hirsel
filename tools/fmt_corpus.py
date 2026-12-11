@@ -11,7 +11,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().with_name('buck2')))
-import fmt
+import ci_gates
 
 
 SUFFIXES = ('.hirsel', '.hcfg')
@@ -27,7 +27,7 @@ GENERATED = {
 
 
 def git(*args, data=None):
-    return subprocess.check_output(['git', '--no-replace-objects', *args], cwd=fmt.ROOT, input=data)
+    return subprocess.check_output(['git', '--no-replace-objects', *args], cwd=ci_gates.ROOT, input=data)
 
 
 def tracked_corpus(revision):
@@ -65,7 +65,7 @@ def committed_bytes(paths):
 
 
 def original_byte_reason(path, data):
-    if match := fmt.FIXTURE_EXPECTATION.search(data.decode(errors='replace')):
+    if match := ci_gates.FIXTURE_EXPECTATION.search(data.decode(errors='replace')):
         return match.string[match.start():].strip().splitlines()[0]
     return None
 
@@ -111,15 +111,15 @@ def audit_printed(formatter, printer, mode, files):
 
 def audit_rows(formatter, paths, blobs, printer=None):
     manifests = [path for path in paths if Path(path).name == 'hirsel.hcfg']
-    foreign = fmt.declared_foreign_sources(manifests, lambda path: fmt.hcfg.projected(
-        fmt.ROOT / path, projections=fmt.hcfg.projection_path(fmt.ROOT), input_bytes=blobs[path]))
+    foreign = ci_gates.declared_foreign_sources(manifests, lambda path: ci_gates.hcfg.projected(
+        ci_gates.ROOT / path, projections=ci_gates.hcfg.projection_path(ci_gates.ROOT), input_bytes=blobs[path]))
     rows = {}
     batches = defaultdict(dict)
     with tempfile.TemporaryDirectory(prefix='hirsel-format-corpus-') as scratch:
         for index, (path, oid) in enumerate(sorted(paths.items())):
             data = blobs[path]
             original = original_byte_reason(path, data)
-            mode = fmt.case_mode(path, foreign)
+            mode = ci_gates.case_mode(path, foreign)
             rows[path] = {'path': path, 'mode': mode, 'blob': oid.decode()}
             if original:
                 rows[path]['original_byte_reason'] = original

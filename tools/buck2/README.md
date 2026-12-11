@@ -97,40 +97,34 @@ runtime fingerprint. The patch alone does not remove previously cached results.
 
 ## Formatting before a commit
 
-`prepare.py` writes `.buck2/config-projections.json`. The formatter uses
-worktree manifest bytes and the hook uses the exact bytes in the Git index.
-Run `python3 tools/buck2/project_config.py` to refresh both after a manifest
-edit. The refresh command can run before the build graph has been generated.
+Local checks include committed changes since the merge base with `origin/main`,
+staged and unstaged edits, and untracked files.
 
-`python3 tools/buck2/fmt.py` only formats: it runs the pinned rustfmt on the
-changed first-party Rust files (every crate with `--full-tree`) and
-`sync.py --if-stale`. `--check` is the local pre-land gate, under 15 s: it
-checks changed Rust files and runs the source, hygiene, boundary, workflow,
-CI reach, runner, editor corpus and case checks. It builds the compiler for the
-launch or operator settings reference or the std operation index only when the
-change edits their sources directly (`LAUNCH_SETTINGS_PATHS`,
-`operator_inputs()`, `COMPILER_METADATA_PATHS`). `--check --heavy` adds the
-Buck stages: the Apple target checks (Darwin workspace tests and both iOS embed
-targets, from the locked Cargo graph in the executor), the Darwin import law,
-the static-PIE openat2 suite and the release archives, and gates the settings
-reference and std metadata on every Buck input of the compiler.
-`--check --full-tree` checks every crate and runs the heavy stages; hosted
-Linux CI runs it.
-The formatter checks changed `.hirsel` sources under the core
-library, front-end case and program roots (`SOURCE_ROOTS`) with the candidate's
-`hirsel-core-syntax` formatter, and never rewrites them. Refusal and gap fixtures
-(an `// expect: refuse|gap|resource` comment) are input bytes and excluded. The
-selection includes branch commits since the merge-base with `origin/main`, staged
-and unstaged changes and untracked files. A Rust-only change needs no
-formatter build.
-The same command checks the core sources and spec fences with the editor
-parser via `editors/tree-sitter-hirsel/check-local`.
+- `python3 tools/buck2/fmt.py --check` checks changed first-party Rust files
+  with the pinned rustfmt. Omit `--check` to rewrite them. Build graph changes,
+  `--sync` and `--full-tree` also refresh generated build inputs.
+- `python3 tools/buck2/lint.py` runs source checks selected by the change.
+  Prepare the editor parsers with `editors/tree-sitter-hirsel/check-local --prepare`
+  before checking Hirsel, HCFG or spec changes in a fresh parser cache.
+- `python3 tools/buck2/ci_gates.py --changed` runs the affected Buck checks.
+  Use `--cases`, `--compiler-metadata`, `--settings`, `--ci-reach` or `--heavy`
+  to select a gate directly. The cases gate checks Hirsel and HCFG formatting
+  without rewriting the files. It skips coordinate-bearing fixtures marked
+  `// expect: refuse|gap|resource`.
+
+Hosted Linux CI runs all three commands with `--full-tree`. The Buck gates
+include the Apple checks, Darwin archive import law, static-PIE openat2 suite
+and release archive builds in that mode.
+
+`prepare.py` writes `.buck2/config-projections.json`. The source checks read the
+worktree manifest bytes and the hook reads the exact bytes in the Git index.
+Run `python3 tools/buck2/project_config.py` to refresh both after a manifest edit.
 
 ## Landing on main
 
 Build the affected targets, run their focused tests, and run
-`python3 tools/buck2/fmt.py --check` before committing. From the clean
-worktree, set `HIRSEL_BRIEFS` to the operations checkout and run
+`python3 tools/buck2/fmt.py --check` and `python3 tools/buck2/lint.py` before
+committing. From the clean worktree, set `HIRSEL_BRIEFS` to the operations checkout and run
 `bash "$HIRSEL_BRIEFS/tools/land-main.sh"`. The helper serializes fetch, clean
 rebase, and push. The 30-minute main
 sentinel checks the current HEAD for cross-package regressions and alerts
@@ -265,7 +259,7 @@ export CARGO_BUILD_JOBS=4 HIRSEL_JOBS=4 RUST_TEST_THREADS=4
 .buck2/bin/buck2 test //:core-driver-native-openat2   # bodies that need the host's openat2, on this host
 python3 tools/buck2/sync.py --if-stale            # the generated build files, after any edit or rebase
 tools/affected                                    # every target the change can affect
-python3 tools/buck2/fmt.py                       # format before pushing
+python3 tools/buck2/fmt.py                       # format changed Rust
 ```
 
 Builds use Buck2's default isolation dir, `v2`: never pass
@@ -700,7 +694,7 @@ those kits fall back to `board_peer_build`.
 No `BUCK` or `.bzl` file or generator names a `pool_<cpu>_<kb>` budget: sync.py
 declares budgets from this file, so a refresh that drops a row would leave a
 literal name pointing at nothing. Ask with `special_budget(<request>)`,
-`default_budget()` or the compile and test tables; `fmt.py --check`
+`default_budget()` or the compile and test tables; `lint.py`
 (`tools/check_pool_budgets.py`) refuses a literal budget or an undeclared
 special request.
 

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Audit test files against generated Buck targets and the other repo runners.
 
-Run tools/buck2/sync.py --if-stale before invoking this directly. The land
-formatter already synchronizes Buck before calling check(). Use --execution
+This check reads the generated BUCK files. Refresh them with tools/buck2/fmt.py --sync.
+Use --execution
 with retained Buck event logs to check fresh ignored-body evidence for HEAD.
 """
 import argparse

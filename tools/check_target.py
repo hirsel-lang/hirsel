@@ -254,14 +254,15 @@ def check(root, staged=False, paths=None):
     changed sources and the HOST_FILES entries among them; None checks every source."""
     ok = True
     try:
-        files = sources(root, staged)
+        files = (snapshot(root, ':0' if staged else None,
+                          [path for path in paths if path.startswith(CRATES) and path.endswith('.rs')])
+                 if paths is not None else sources(root, staged))
     except OSError as error:
         print(f'check_target: {error}', file=sys.stderr)
         return False
     listed = set(HOST_FILES)
     if paths is not None:
         paths = set(paths)
-        files = {path: data for path, data in files.items() if path in paths}
         listed &= paths
     host = set()
     for path, data in sorted(files.items()):

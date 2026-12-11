@@ -1,60 +1,27 @@
 #!/usr/bin/env python3
-"""Changed corpus cases share the formatter gate without sweeping old debt. The local check leaves
-heavy Buck stages to `--heavy`/`--full-tree`, where each check that builds the compiler or runs
-the driver runs whenever the change touches what it reads; write mode only formats."""
-import contextlib
-import importlib.util
+"""Exercise the formatting, lint and Buck gate entry points."""
+
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 import io
 import json
 import os
-import re
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import tempfile
-import time
-import unittest
 from types import SimpleNamespace
+import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
-SPEC = importlib.util.spec_from_file_location('buck2_fmt', ROOT / 'tools/buck2/fmt.py')
-fmt = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(fmt)
-
-# The tree checks fmt imports from tools/ read the real checkout's sources and baselines, which a
-# fixture tree lacks; each passes here. Derived from fmt's imports, so a new check is covered.
-SOURCE_CHECKS = {name: lambda *args, **kwargs: True for name, value in vars(fmt).items()
-                 if name.startswith('check_') and callable(value) and value.__module__ != fmt.__name__}
-
-# What the fixture's Buck claims each gated target reads. The law below asks that a change to any
-# of them, or to the build graph or a file the check script reads, runs that target's check.
-BUCK_INPUTS = {
-    'root//:core-driver-static-pie-openat2': ['crates/hirsel-core-rt/src/runtime.rs', 'core/programs/store/cache.hirsel',
-                                              'crates/hirsel-config-schema/src/launch.rs'],
-    'root//:hirsel-cli-bin-hirsel': ['crates/hirsel-core-rt/src/runtime.rs', 'crates/hirsel-cli/src/args.rs',
-                                     'crates/hirsel-config-schema/src/launch.rs'],
-    'root//:hirsel-config-schema': ['crates/hirsel-config-schema/src/launch.rs'],
-    'root//:hirsel-core-rt-archives-darwin-import-law': [
-        'crates/hirsel-core-rt/src/lib.rs', 'crates/hirsel-rt-host/src/lib.rs',
-        'crates/hirsel-core-layout/src/show/abort.c', 'tools/buck2/runtime_parts.py',
-        'tools/native-toolchain/darwin/libSystem.symbols',
-        'tools/buck2/native-toolchain/darwin_import_law.py',
-    ],
-}
-GATED = ('static-PIE openat2 suite', 'launch settings reference', 'API signatures')
-# The stages that build or test Buck targets, which the local `--check` never runs on a Rust edit.
-HEAVY = ('apple check', 'darwin import law', 'openat2 suite', 'release archives', 'settings reference',
-         'compiler metadata')
+sys.path[:0] = [str(ROOT / 'tools/buck2'), str(ROOT / 'tools')]
+import ci_gates
+import fmt
+import lint
+from gate_paths import Changes
 
 
 class Fixture(unittest.TestCase):
-    """A checkout whose Buck, compiler, formatters and check scripts are fakes that print their
-    names and exit with the status their FIXTURE_* variable names."""
-
-    receipts = False
-
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -63,8 +30,10 @@ class Fixture(unittest.TestCase):
         self.git('config', 'user.name', 'test')
         self.git('config', 'user.email', 'test@example.invalid')
         self.write('.gitignore', '.buck2/\n')
+        self.write('Cargo.toml', '[workspace]\nmembers = ["crates/*"]\n[workspace.package]\nedition = "2024"\n')
+        self.write('crates/example/Cargo.toml', '[package]\nname = "example"\nedition = "2021"\n')
+        self.write('crates/example/src/lib.rs', 'fn old() {}\n')
         self.write('src/lib.rs', '')
-        self.write('Cargo.toml', '[workspace.package]\nedition = "2024"\n')
         self.write('core/front/cases/case.hirsel', 'fn f() -> u64 {\n    1\n}\n')
         self.write('core/front/cases/deleted.hirsel', 'fn f() {}\n')
         self.write('core/front/cases/legacy.hirsel', 'fn old() {}\n')
@@ -83,7 +52,7 @@ sys.exit(status)
 ''')
         fake.chmod(0o755)
         formatter = str(Path(os.environ.get('HIRSEL_TEST_CASE_FORMATTER', str(fake))).resolve())
-        self.formatter_log = self.root / 'formatter-invocations.jsonl'
+        self.formatter_log = self.root / '.buck2/formatter-invocations.jsonl'
         wrapper = self.write('.buck2/bin/case-formatter', f'''#!/usr/bin/env python3
 import json, os, sys
 with open({str(self.formatter_log)!r}, 'a') as log:
@@ -93,31 +62,21 @@ os.execv({formatter!r}, [{formatter!r}, *sys.argv[1:]])
         wrapper.chmod(0o755)
         compiler = self.write('.buck2/bin/hirsel', '#!/bin/sh\nexit 0\n')
         compiler.chmod(0o755)
-        buck = self.write('.buck2/bin/buck2', '''#!/usr/bin/env python3
+        self.buck_log = self.root / '.buck2/buck.jsonl'
+        buck = self.write('.buck2/bin/buck2', f'''#!/usr/bin/env python3
 import json, os, sys
-if sys.argv[1:4] == ['uquery', '--json', 'inputs(deps(%s))']:
- print(json.dumps({target: INPUTS.get(target, []) for target in sys.argv[4:]}))
-elif sys.argv[1] == 'uquery':
- print(json.dumps({'root//:test': {'crate_root': 'src/lib.rs', 'edition': '2024'}}))
-elif sys.argv[1:] == ['test', 'root//:hirsel-core-rt-archives-darwin-import-law']:
- print('Darwin archive import law')
- sys.exit(int(os.environ.get('FIXTURE_IMPORT_STATUS', '0')))
-elif sys.argv[1] == 'build' and sys.argv[-1] == 'root//:native-host-release-archives':
- print('release archives build')
-else:
- assert sys.argv[1:] == ['test', '-j4', 'root//:core-driver-static-pie-openat2'] or sys.argv[1] == 'build', sys.argv
- if sys.argv[1] == 'test':
-  print('static-PIE openat2 suite', flush=True)
-  if pause := os.environ.get('FIXTURE_OPENAT2_PAUSE'):
-   import time
-   time.sleep(float(pause))
-   open(os.environ['FIXTURE_OPENAT2_FINISHED'], 'w').close()
-  sys.exit(int(os.environ.get('FIXTURE_OPENAT2_STATUS', '0')))
- target = sys.argv[-1]
- executables = {'root//:hirsel-core-syntax-bin-hirsel-core-syntax': FORMATTER,
-                'root//:hirsel-cli-bin-hirsel': COMPILER}
- print(json.dumps({target: executables[target]}))
-'''.replace('INPUTS', repr(BUCK_INPUTS)).replace('FORMATTER', repr(str(wrapper))).replace('COMPILER', repr(str(compiler))))
+with open({str(self.buck_log)!r}, 'a') as log:
+    log.write(json.dumps(sys.argv[1:]) + '\\n')
+if '--show-json-output' in sys.argv:
+    artifacts = {{'{ci_gates.SYNTAX}': {str(wrapper)!r}, '{ci_gates.COMPILER}': {str(compiler)!r},
+                  '{ci_gates.RUNTIME_PIC}': 'fixture-runtime.a'}}
+    target = sys.argv[-1]
+    print(json.dumps({{target: artifacts[target]}}))
+elif sys.argv[-1] == '{ci_gates.DARWIN_IMPORT_LAW}':
+    sys.exit(int(os.environ.get('FIXTURE_DARWIN_STATUS', '0')))
+''')
+        buck.chmod(0o755)
+        self.write(fmt.RUSTFMT, '#!/bin/sh\nexit 0\n').chmod(0o755)
         self.write('tools/buck2/sync.py', '')
         # The fixture's notice record: NOTICES.md and NOTICES-aarch64.md are renders of the
         # inventory beside them, as tools/toolchain-dist/notices.py --check states the law.
@@ -137,27 +96,9 @@ if stale:
           file=sys.stderr)
     sys.exit(2)
 ''')
-        self.write('tools/check_doc_refs.py', '')
-        self.write('tools/check_env_vars.py', '')
-        self.write('tools/check_unreachable_rationale.py', '')
-        self.write('tools/doc_gate.py', '')
-        self.write('core/tools/settings_reference.py', '''import os, sys
-
-def operator_inputs():
-    return ['docs/operator-settings.md']
-
-if __name__ == '__main__':
-    assert '--check' in sys.argv and 'operator' not in sys.argv
-    if 'launch' in sys.argv:
-        print('launch settings reference')
-        sys.exit(int(os.environ.get('FIXTURE_LAUNCH_STATUS', '0')))
-''')
-        self.write('editors/tree-sitter-hirsel/check-local', '''import os, sys
-if status := os.environ.get('FIXTURE_PARSER_STATUS'):
-    print('parser corpus', sys.argv[1:])
-    sys.exit(int(status))
-''')
         self.write('core/std/API-INDEX.md', 'current')
+        self.write('core/tools/settings_reference.py', 'import sys\nassert "--check" in sys.argv\n')
+        self.write('editors/tree-sitter-hirsel/check-local', 'import sys\nassert "--check-only" in sys.argv\n')
         self.write('core/tools/check_std_api_recipes.py', '''import os, sys
 print('API signatures')
 sys.exit(int(os.environ.get('FIXTURE_RECIPES_STATUS', '0')))
@@ -170,25 +111,16 @@ subprocess.run([os.environ['HIRSEL']], check=True)
 index = Path(__file__).resolve().parents[1] / 'std/API-INDEX.md'
 sys.exit(index.read_text() != 'current')
 ''')
-        rustfmt = self.write('.buck2/bin/rustfmt', '#!/bin/sh\nexit 0\n')
-        buck.chmod(0o755)
-        rustfmt.chmod(0o755)
         self.git('add', '.')
         self.git('commit', '-qm', 'base')
-        self.base = self.git('rev-parse', 'HEAD').strip()
-        self.git('update-ref', 'refs/remotes/origin/main', self.base)
-        self.preflights = dict(SOURCE_CHECKS,
-                               apple_check=SimpleNamespace(rust_changed=lambda: True, command=lambda: ['true']))
-        receipts = tempfile.TemporaryDirectory()
-        self.addCleanup(receipts.cleanup)
-        actives = [patch.multiple(fmt, **self.preflights),
-                   patch.multiple(fmt, ROOT=self.root, BUCK2=buck, RUSTFMT=rustfmt, RECEIPTS=receipts.name)]
-        if not self.receipts:
-            # These cases vary a fake check's status, which no receipt keys on, between runs of one tree.
-            actives.append(patch.object(fmt.Receipts, 'passed', return_value=False))
-        for active in actives:
-            active.start()
-            self.addCleanup(active.stop)
+        self.git('update-ref', 'refs/remotes/origin/main', 'HEAD')
+        patches = ExitStack()
+        self.addCleanup(patches.close)
+        for module in (fmt, lint, ci_gates):
+            patches.enter_context(patch.object(module, 'ROOT', self.root))
+        patches.enter_context(patch.object(ci_gates, 'BUCK2', buck))
+        patches.enter_context(patch.dict(sys.modules, {'settings_reference': SimpleNamespace(
+            DECLARATIONS=(), operator_inputs=lambda: ['docs/operator-settings.md'])}))
 
     def git(self, *args):
         return subprocess.check_output(['git', *args], cwd=self.root, text=True)
@@ -199,241 +131,45 @@ sys.exit(index.read_text() != 'current')
         file.write_text(text)
         return file
 
-    def run_fmt_result(self, *args):
+    def run_result(self, main, *args):
         output = io.StringIO()
-        read, write = os.pipe()
-        duplicate = os.dup(1)
-        try:
-            os.dup2(write, 1)
-            with patch.object(sys, 'argv', ['fmt.py', *args]), contextlib.redirect_stdout(output):
-                status = fmt.main()
-        finally:
-            os.dup2(duplicate, 1)
-            os.close(duplicate)
-            os.close(write)
-        chunks = []
-        while chunk := os.read(read, 65536):
-            chunks.append(chunk)
-        os.close(read)
-        return status, output.getvalue() + b''.join(chunks).decode(errors='replace')
+        run = subprocess.run
 
-    def run_fmt(self, *args):
-        return self.run_fmt_result(*args)[0]
+        def capture(command, **kwargs):
+            if any(key in kwargs for key in ('stdout', 'stderr', 'capture_output')):
+                return run(command, **kwargs)
+            done = run(command, capture_output=True, **kwargs)
+            output.write(os.fsdecode(done.stdout))
+            output.write(os.fsdecode(done.stderr))
+            return done
 
-    @staticmethod
-    def ran(output):
-        """The stages a run started, by the verdict line each prints."""
-        return {match[1] for match in re.finditer(r'^fmt: (.+?): (?:pass|fail) in ', output, re.MULTILINE)}
+        with redirect_stdout(output), redirect_stderr(output), patch('subprocess.run', side_effect=capture):
+            status = main(args)
+        return status, output.getvalue()
+
+    def run_ci_result(self, *args):
+        return self.run_result(ci_gates.main, *args)
+
+    def run_ci(self, *args):
+        return ci_gates.main(args)
 
     def formatter_invocations(self):
-        if not self.formatter_log.exists():
-            return []
-        return [json.loads(line) for line in self.formatter_log.read_text().splitlines()]
+        return self.log_rows(self.formatter_log)
 
     def formatter_invocations_with(self, path):
         return [args for args in self.formatter_invocations() if path in args]
 
+    def log_rows(self, path):
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
 
 class ChangedCases(Fixture):
-    def test_documentation_runs_doc_checks_without_compiler_or_driver_checks(self):
-        self.write('tools/check_doc_refs.py', 'print("doc references")\n')
-        self.git('add', '.')
-        self.git('commit', '-qm', 'checks')
-        self.git('update-ref', 'refs/remotes/origin/main', 'HEAD')
-        self.write('docs/INSTALL.md', 'Updated installation instructions\n')
-        self.write('tools/buck2/toolchains/README.md', 'Updated toolchain documentation\n')
-        self.git('add', '.')
-        with patch.dict(os.environ, {'FIXTURE_PARSER_STATUS': '7'}):
-            status, output = self.run_fmt_result('--check')
-        self.assertEqual(status, 0)
-        self.assertIn('doc references', output)
-        self.assertNotIn('workflows', self.ran(output), output)
-        for check in GATED + ('Darwin archive import law', 'parser corpus'):
-            self.assertNotIn(check, output)
-
-    def test_workflow_lint_runs_when_docs_and_workflow_inputs_change(self):
-        self.write('docs/INSTALL.md', 'Updated installation instructions\n')
-        for path in ('.github/workflows/linux-ci.yml', '.github/actions/setup/action.yml',
-                     '.github/actionlint.yaml', 'tools/check_workflows.py', 'tools/buck2/fmt.py',
-                     'tools/toolchain-dist/linux-release-setup.sh', 'tools/toolchain-dist/canary'):
-            with self.subTest(path=path):
-                changed = self.write(path, 'changed\n')
-                try:
-                    status, output = self.run_fmt_result('--check')
-                finally:
-                    changed.unlink()
-                self.assertEqual(status, 0, output)
-                self.assertIn('workflows', self.ran(output), output)
-
-    def test_ci_reach_runs_on_what_defines_the_test_universe_and_its_lanes(self):
-        for path, runs in (('.github/workflows/linux-ci.yml', True), ('tools/ci/reach.toml', True),
-                           ('crates/hirsel-cli/Cargo.toml', True), ('crates/hirsel-cli/tests/new.rs', True),
-                           ('src/lib.rs', False), ('docs/INSTALL.md', False)):
-            with self.subTest(path=path):
-                self.write(path, 'changed\n')
-                try:
-                    status, output = self.run_fmt_result('--check')
-                finally:
-                    self.git('reset', '-q', '--hard')
-                    self.git('clean', '-qfd')
-                self.assertEqual(status, 0, output)
-                self.assertEqual('ci reach' in self.ran(output), runs, output)
-
-    def test_editor_and_corpus_changes_propagate_parser_failure(self):
-        # The local check parses only the changed corpus files; a grammar change parses them all.
-        for path in ('editors/tree-sitter-hirsel/grammar.js', 'core/front/cases/new.hirsel',
-                     'docs/spec/syntax.md', 'docs/PRIMER.md', 'core/programs/new/hirsel.hcfg'):
-            with self.subTest(path=path):
-                changed = self.write(path, 'changed\n')
-                try:
-                    with patch.dict(os.environ, {'FIXTURE_PARSER_STATUS': '7'}):
-                        status, output = self.run_fmt_result('--check')
-                    self.assertEqual(status, 7, output)
-                    selected = [] if path.startswith('editors/') else ['--paths', path]
-                    self.assertIn(f'parser corpus {selected!r}', output)
-                finally:
-                    changed.unlink()
-        (self.root / 'core/front/cases/deleted.hirsel').unlink()
-        with patch.dict(os.environ, {'FIXTURE_PARSER_STATUS': '7'}):
-            self.assertEqual(self.run_fmt('--check'), 7)
-
-    def test_full_run_runs_every_gated_check(self):
-        with patch.dict(os.environ, {'FIXTURE_PARSER_STATUS': '0'}):
-            status, output = self.run_fmt_result('--check', '--full-tree')
-        self.assertEqual(status, 0, output)
-        self.assertIn('workflows', self.ran(output), output)
-        self.assertEqual(self.formatter_invocations(), [[
-            '--check', 'core/front/cases/case.hirsel', 'core/front/cases/deleted.hirsel',
-            'core/front/cases/legacy.hirsel',
-        ]])
-        for check in GATED + ('Darwin archive import law', 'parser corpus'):
-            self.assertIn(check, output)
-
-    def test_change_to_what_a_gated_check_reads_runs_it_and_its_red_fails(self):
-        # The bug: a gate narrower than what its check reads lets that check's violation land.
-        # `--heavy` follows every Buck input; the local check follows only direct edits to the
-        # settings and std metadata sources and never runs the openat2 suite.
-        reds = {'static-PIE openat2 suite': 'FIXTURE_OPENAT2_STATUS',
-                'launch settings reference': 'FIXTURE_LAUNCH_STATUS', 'API signatures': 'FIXTURE_RECIPES_STATUS'}
-        launch, api = {'launch settings reference'}, {'API signatures'}
-        cases = [  # path, gated under --heavy, gated by the local --check
-            ('crates/hirsel-core-rt/src/runtime.rs', {'static-PIE openat2 suite', 'API signatures'}, set()),
-            ('core/programs/store/cache.hirsel', {'static-PIE openat2 suite'}, set()),
-            ('crates/hirsel-cli/src/args.rs', api, set()),
-            ('crates/hirsel-config-schema/src/launch.rs', set(GATED), set()),
-            ('crates/hirsel-cli/src/request/dispatch.rs', launch, launch),
-            ('docs/launch-settings.md', launch, launch),
-            ('core/std/api/file.md', api, api),
-            ('core/core/int.hirsel', api, api),
-            ('core/std/tests/case.hirsel', api, set()),
-            ('crates/hirsel-core-rt/BUCK', set(GATED), set()),
-            ('tools/buck2/pins.json', set(GATED), set()),
-            ('crates/hirsel-core-rt/rules.bzl', set(GATED), set()),
-        ]
-        for path, heavy, local in cases:
-            for args, gated in ((('--check', '--heavy'), heavy), (('--check',), local)):
-                for check in GATED:
-                    with self.subTest(path=path, args=args, check=check):
-                        environment = dict.fromkeys(reds.values(), '0')
-                        environment[reds[check]] = '7'
-                        self.write(path, {'core/core/int.hirsel': 'pub fn f(x: u64) -> u64\n',
-                                          'core/std/tests/case.hirsel': 'fn f() {}\n',
-                                          'core/programs/store/cache.hirsel': 'fn f() {}\n'}.get(path, 'changed\n'))
-                        try:
-                            with patch.dict(os.environ, environment):
-                                status, output = self.run_fmt_result(*args)
-                        finally:
-                            self.git('reset', '-q', '--hard')
-                            self.git('clean', '-qfd')
-                        self.assertEqual((status != 0, check in output), (check in gated, check in gated), output)
-
-    def test_local_check_leaves_heavy_stages_to_heavy_and_full_tree(self):
-        # The bug: a Rust edit made the local pre-land check build Apple, Darwin, openat2, release
-        # and compiler targets, minutes past its budget, for checks hosted CI already runs.
-        for path in ('crates/hirsel-config-schema/src/launch.rs', 'crates/hirsel-core-rt/src/lib.rs',
-                     'crates/hirsel-pack/src/lib.rs'):
-            self.write(path, 'fn changed() {}\n')
-        status, output = self.run_fmt_result('--check')
-        self.assertEqual(status, 0, output)
-        self.assertIn('rustfmt', self.ran(output))
-        self.assertEqual(self.ran(output) & set(HEAVY), set(), output)
-        for args in (('--check', '--heavy'), ('--check', '--full-tree')):
-            with self.subTest(args=args):
-                status, output = self.run_fmt_result(*args)
-                self.assertEqual(status, 0, output)
-                self.assertLessEqual(set(HEAVY), self.ran(output), output)
-                for check in (*GATED, 'Darwin archive import law', 'release archives build'):
-                    self.assertIn(check, output)
-
-    def test_write_mode_only_formats(self):
-        self.write('crates/hirsel-config-schema/src/launch.rs', 'fn changed() {}\n')
-        self.write('docs/launch-settings.md', 'changed\n')
-        self.write('core/front/cases/case.hirsel', 'fn f(){1}')
-        for args in ((), ('--full-tree',)):
-            with self.subTest(args=args):
-                status, output = self.run_fmt_result(*args)
-                self.assertEqual(status, 0, output)
-                self.assertEqual(self.ran(output), {'rustfmt', 'build inputs'}, output)
-                self.assertEqual(self.formatter_invocations(), [])
-        with self.assertRaises(SystemExit):
-            with contextlib.redirect_stderr(io.StringIO()):
-                self.run_fmt('--heavy')
-
-    def test_archive_inputs_run_darwin_import_law_and_propagate_its_failure(self):
-        paths = (*BUCK_INPUTS['root//:hirsel-core-rt-archives-darwin-import-law'],
-                 'Cargo.lock', 'tools/buck2/runtime_archives.bzl', 'tools/buck2/distribution_gates.py',
-                 'tools/native-toolchain/apple-targets.json', 'tools/toolchain-dist/product.hcfg',
-                 'third-party/fixups/aws-lc-sys/fixups.toml')
-        for path in paths:
-            with self.subTest(path=path):
-                changed = self.write(path, 'changed\n')
-                try:
-                    with patch.dict(os.environ, {'FIXTURE_IMPORT_STATUS': '9'}):
-                        status, output = self.run_fmt_result('--check', '--heavy')
-                    self.assertEqual(status, 9, output)
-                    self.assertIn('Darwin archive import law', output)
-                finally:
-                    changed.unlink()
-
-    def test_unrelated_sources_skip_darwin_import_law(self):
-        for path in ('crates/hirsel-cli/src/args.rs', 'bench/store-transfer/costs.c',
-                     'tools/buck2/native-toolchain/apple_sysroot.c', 'tools/native-toolchain/wasm32/sha.cpp'):
-            with self.subTest(path=path):
-                changed = self.write(path, 'changed\n')
-                try:
-                    with patch.dict(os.environ, {'FIXTURE_IMPORT_STATUS': '9'}):
-                        status, output = self.run_fmt_result('--check', '--heavy')
-                    self.assertEqual(status, 0, output)
-                    self.assertNotIn('Darwin archive import law', output)
-                    if path == 'crates/hirsel-cli/src/args.rs':
-                        self.assertIn('API signatures', output)
-                finally:
-                    changed.unlink()
-
-    def test_moving_a_file_out_of_the_runtime_src_glob_runs_darwin_import_law(self):
-        path = 'crates/hirsel-core-rt/src/old/module.rs'
-        self.write(path, 'fn f() {}\n')
-        self.git('add', path)
-        self.git('commit', '-qm', 'runtime module')
-        self.git('update-ref', 'refs/remotes/origin/main', 'HEAD')
-        self.git('mv', path, 'unrelated.rs')
-        with patch.dict(os.environ, {'FIXTURE_IMPORT_STATUS': '9'}):
-            status, output = self.run_fmt_result('--check', '--heavy')
-        self.assertEqual(status, 9, output)
-        self.assertIn('Darwin archive import law', output)
-
-    def test_direct_darwin_import_law_runs_without_changed_paths(self):
-        with patch.dict(os.environ, {'FIXTURE_IMPORT_STATUS': '9'}):
-            status, output = self.run_fmt_result('--darwin-import-law')
-        self.assertEqual((status, sorted(output.splitlines())), (9, ['Darwin archive import law', 'fmt: fail']))
-
     def test_noncanonical_changed_case_fails_the_check_and_is_never_rewritten(self):
         case = self.write('core/front/cases/case.hirsel', 'fn f(){1}')
         before = case.read_bytes()
-        for args, expected in [([], 0), (['--check'], 1)]:
-            with self.subTest(args=args):
-                self.assertEqual(self.run_fmt(*args), expected)
-                self.assertEqual(case.read_bytes(), before, 'case diagnostics must not move')
+        self.assertEqual(fmt.main([]), 0)
+        self.assertEqual(self.run_ci('--cases'), 1)
+        self.assertEqual(case.read_bytes(), before, 'case diagnostics must not move')
 
     def test_changed_canonical_case_does_not_check_unchanged_noncanonical_neighbor(self):
         legacy = self.write('core/front/cases/legacy.hirsel', 'fn old(){1}')
@@ -441,10 +177,10 @@ class ChangedCases(Fixture):
         self.git('commit', '-qm', 'unchanged canonical debt')
         self.git('update-ref', 'refs/remotes/origin/main', 'HEAD')
         self.write('core/front/cases/case.hirsel', 'fn g() -> u64 {\n    1\n}\n')
-        self.assertEqual(self.run_fmt('--check'), 0)
+        self.assertEqual(self.run_ci('--cases'), 0)
         self.assertEqual(self.formatter_invocations(), [['--check', 'core/front/cases/case.hirsel']])
         self.assertEqual(legacy.read_text(), 'fn old(){1}')
-        status, output = self.run_fmt_result('--check', '--full-tree')
+        status, output = self.run_ci_result('--full-tree', '--cases')
         self.assertEqual(status, 1, output)
         self.assertIn('core/front/cases/legacy.hirsel', output)
         self.assertEqual(legacy.read_text(), 'fn old(){1}')
@@ -464,17 +200,17 @@ class ChangedCases(Fixture):
         for file in ['core/front/cases/reports/old.hirsel', 'stdlib/std@1/string.hir',
                      'native-tests/library/format-fixture.hirsel']:
             self.write(file, 'fn old(){1}')
-        self.assertEqual(list(fmt.case_modes(True)), [
+        self.assertEqual(list(ci_gates.case_modes(Changes(self.root).paths)), [
             'core/front/cases/branch.hirsel', 'core/front/cases/case.hirsel',
             'core/front/cases/staged.hirsel', 'core/front/cases/untracked.hirsel'])
 
     def test_no_changed_cases_do_not_build_a_formatter(self):
-        self.assertEqual(self.run_fmt('--check'), 0)
+        self.assertEqual(self.run_ci('--cases'), 0)
         self.assertEqual(self.formatter_invocations(), [])
 
     def test_stale_std_index_fails_without_changing_it(self):
         index = self.write('core/std/API-INDEX.md', 'stale')
-        self.assertEqual(self.run_fmt('--check'), 1)
+        self.assertEqual(self.run_ci('--changed'), 1)
         self.assertEqual(index.read_text(), 'stale')
 
     def test_compiler_metadata_isolates_xdg_config_home_and_preserves_cache_env(self):
@@ -518,8 +254,8 @@ if __name__ == '__main__':
             'HIRSEL_CACHE_DIR': cache_dir,
         }
         with patch.dict(os.environ, env):
-            self.assertEqual(fmt.check_compiler_metadata(), 0)
-            self.assertEqual(fmt.check_settings_reference(launch=True, operator=False), 0)
+            self.assertEqual(ci_gates.check_compiler_metadata(), 0)
+            self.assertEqual(ci_gates.check_settings_reference(launch=True, operator=False), 0)
         records = [json.loads(line) for line in observed.read_text().splitlines()]
         self.assertEqual([r['script'] for r in records],
                          ['std_api_index.py', 'check_std_api_recipes.py', 'settings_reference.py'])
@@ -535,18 +271,18 @@ if __name__ == '__main__':
                      '// expect: gap OWN-1 at 2:7\nfn f(){}\n']:
             with self.subTest(text=text):
                 path = self.write('core/front/cases/case.hirsel', text)
-                self.assertEqual(self.run_fmt('--check'), 0)
+                self.assertEqual(self.run_ci('--cases'), 0)
                 self.assertEqual(path.read_text(), text)
 
     def test_unmarked_syntax_error_is_refused_without_modification(self):
         path = self.write('core/std/broken.hirsel', 'fn broken(')
-        self.assertEqual(self.run_fmt('--check'), 1)
+        self.assertEqual(self.run_ci('--cases'), 1)
         self.assertEqual(path.read_text(), 'fn broken(')
 
     def test_modified_program_source_is_reported(self):
         path = 'core/programs/store/cache.hirsel'
         self.write(path, 'fn f(){1}')
-        status, output = self.run_fmt_result('--check')
+        status, output = self.run_ci_result('--cases')
         self.assertEqual(status, 1)
         self.assertIn(path, output)
         self.assertTrue(any('--signatures' not in args for args in self.formatter_invocations_with(path)))
@@ -554,7 +290,7 @@ if __name__ == '__main__':
     def test_modified_program_refusal_fixture_is_skipped(self):
         path = 'core/programs/store/refusal.hirsel'
         self.write(path, '// expect: refuse LANG-5 at 2:7\nfn f(\n')
-        status, _output = self.run_fmt_result('--check')
+        status, _output = self.run_ci_result('--cases')
         self.assertEqual(status, 0)
         self.assertEqual(self.formatter_invocations_with(path), [])
 
@@ -574,19 +310,19 @@ if __name__ == '__main__':
             'sources': [('native.hirsel', 'native')],
             'foreign': {'case': 'Some', 'fields': [[('native', {})]]},
         }}
-        key = fmt.hcfg.projection_key('--auto', manifest.read_bytes())
-        self.write(fmt.hcfg.PROJECTIONS, json.dumps({
+        key = ci_gates.hcfg.projection_key('--auto', manifest.read_bytes())
+        self.write(ci_gates.hcfg.PROJECTIONS, json.dumps({
             key: {'status': 0, 'stdout': json.dumps(projection), 'stderr': ''},
         }))
         self.write(path, 'pub fn f(x: u64) -> u64\n')
-        status, output = self.run_fmt_result('--check')
+        status, output = self.run_ci_result('--cases')
         self.assertEqual(status, 0, output)
         self.assertEqual(self.formatter_invocations_with(path), [['--check', '--foreign', path]])
 
         if 'HIRSEL_TEST_CASE_FORMATTER' in os.environ:
             # This is canonical and legal in Signatures, but Foreign forbids function bodies.
             self.write(path, 'pub fn f(x: u64) -> u64 {\n    x\n}\n')
-            self.assertEqual(self.run_fmt('--check'), 1)
+            self.assertEqual(self.run_ci('--cases'), 1)
 
     def test_all_modes_are_dispatched_from_their_actual_file_roles(self):
         cases = {
@@ -599,8 +335,8 @@ if __name__ == '__main__':
         }
         for path, (_, source) in cases.items():
             self.write(path, source)
-        self.assertEqual(fmt.case_modes(True), {path: mode for path, (mode, _) in cases.items()})
-        status, output = self.run_fmt_result('--check')
+        self.assertEqual(ci_gates.case_modes(Changes(self.root).paths), {path: mode for path, (mode, _) in cases.items()})
+        status, output = self.run_ci_result('--cases')
         self.assertEqual(status, 0, output)
         expected = [
             ['--check', '--signatures', 'core/core/int.hirsel'],
@@ -614,25 +350,152 @@ class NoticeRecords(Fixture):
     """The default check owns the notice records: a stale `NOTICES.md`, or a record a shipped-file
     change left behind, fails it without the packaging gate's whole-toolchain build."""
 
+    def setUp(self):
+        super().setUp()
+        for module, result in ((lint.check_doc_refs, ()), (lint.doc_gate, ()), (lint.check_spec_narration, True)):
+            substitute = patch.object(module, 'check', return_value=result)
+            substitute.start()
+            self.addCleanup(substitute.stop)
+
     STALE = ('# Distribution notices\n\n| `hirsel` | the compiler |\n'
              '| `libexec/hirsel/store_open` | the sealed store restore and repair helper |\n')
 
     def test_a_stale_record_fails_the_default_check(self):
         self.write('NOTICES.md', self.STALE)
-        status, output = self.run_fmt_result('--check')
+        status, output = self.run_result(lint.main)
         self.assertEqual(status, 1, output)
         self.assertIn('notices: NOTICES.md is stale', output)
 
     def test_a_changed_inventory_requires_every_host_record(self):
         self.write('tools/toolchain-dist/inventory.txt', self.STALE)
-        status, output = self.run_fmt_result('--check')
+        status, output = self.run_result(lint.main)
         self.assertEqual(status, 1, output)
         self.assertIn('notices: NOTICES.md, NOTICES-aarch64.md is stale', output)
 
     def test_a_fresh_record_passes(self):
-        status, output = self.run_fmt_result('--check')
+        self.write('tools/toolchain-dist/inventory.txt', (self.root / 'NOTICES.md').read_text() + '\n')
+        for path in ('NOTICES.md', 'NOTICES-aarch64.md'):
+            self.write(path, (self.root / 'tools/toolchain-dist/inventory.txt').read_text())
+        status, output = self.run_result(lint.main)
         self.assertEqual(status, 0, output)
-        self.assertIn('notices: pass', output)
+        self.assertIn('lint: notices: pass', output)
+
+
+class GateSelection(Fixture):
+    def setUp(self):
+        super().setUp()
+        self.source_calls = []
+        checks = (
+            lint.check_boundaries, lint.check_bug_classes, lint.check_env_vars,
+            lint.check_pool_budgets, lint.check_repo_hygiene, lint.check_spec_narration,
+            lint.check_target, lint.check_test_runners, lint.check_unreachable_rationale,
+            lint.check_workflows,
+        )
+        patches = ExitStack()
+        self.addCleanup(patches.close)
+        for module in checks:
+            patches.enter_context(patch.object(module, 'check', self.record(module.__name__, True)))
+        patches.enter_context(patch.object(lint.check_file_lengths, 'check_changed', self.record('lengths', True)))
+        for module in (lint.check_doc_refs, lint.doc_gate):
+            patches.enter_context(patch.object(module, 'check', self.record(module.__name__, ())))
+
+    def record(self, name, result):
+        def check(*args, **kwargs):
+            self.source_calls.append(name)
+            return result
+        return check
+
+    def test_fmt_and_lint_use_no_buck_in_any_mode(self):
+        self.write('crates/example/src/lib.rs', 'fn new() {}\n')
+        run = subprocess.run
+        with patch('subprocess.run', wraps=run) as commands:
+            for args in ([], ['--check'], ['--sync'], ['--full-tree'], ['--check', '--full-tree']):
+                self.assertEqual(fmt.main(args), 0)
+            for args in ([], ['--full-tree']):
+                self.assertEqual(lint.main(args), 0)
+        self.assertFalse(any(Path(call.args[0][0]).name == 'buck2' for call in commands.call_args_list))
+        self.assertEqual(self.log_rows(self.buck_log), [])
+
+    def test_rust_workflow_and_notices_use_independent_paths(self):
+        path = self.write('crates/example/src/lib.rs', 'fn new() {}\n')
+        status, output = self.run_result(lint.main)
+        self.assertEqual(status, 0, output)
+        self.assertIn('check_target', self.source_calls)
+        self.assertNotIn('check_workflows', self.source_calls)
+        self.assertNotIn('lint: notices', output)
+        self.assertNotIn('check_test_runners', self.source_calls)
+
+        self.git('checkout', '--', str(path))
+        self.source_calls.clear()
+        self.write('.github/workflows/test.yml', 'name: test\n')
+        status, output = self.run_result(lint.main)
+        self.assertEqual(status, 0, output)
+        self.assertIn('check_workflows', self.source_calls)
+        self.assertNotIn('check_target', self.source_calls)
+        self.assertNotIn('lint: notices', output)
+
+    def test_sync_runs_only_for_a_build_input_or_explicit_sync(self):
+        script = self.root / 'tools/buck2/sync.py'
+        path = self.write('docs/design.md', 'Design notes\n')
+        run = subprocess.run
+        with patch('subprocess.run', wraps=run) as commands:
+            self.assertEqual(fmt.main(['--check']), 0)
+            self.assertFalse(any(str(script) in call.args[0] for call in commands.call_args_list))
+            path.unlink()
+            self.write('crates/example/Cargo.toml', '[package]\nname = "example"\nedition = "2024"\n')
+            self.assertEqual(fmt.main(['--check']), 0)
+        self.assertIn([sys.executable, str(script), '--if-stale'], [call.args[0] for call in commands.call_args_list])
+
+    def test_editor_checks_only_changed_corpus_paths(self):
+        for file in ('core/front/cases/new.hirsel', 'docs/spec/syntax.md', 'deploy/example.hcfg',
+                     'editors/tree-sitter-hirsel/grammar.js'):
+            path = self.write(file, 'changed\n')
+            with self.subTest(path=file), patch.object(lint, 'script', return_value=False) as script:
+                self.assertEqual(lint.main([]), 1)
+                args = [] if file.startswith('editors/') else ['--paths', './' + file]
+                script.assert_called_once_with('editors/tree-sitter-hirsel/check-local', '--check-only', *args)
+            path.unlink()
+
+    def test_ci_reach_queries_only_when_the_test_universe_changes(self):
+        use_query = lambda root: subprocess.run([str(ci_gates.BUCK2), 'uquery', 'tests(root//:)'], cwd=root).returncode == 0
+        paths = ('docs/design.md', '.github/workflows/test.yml', 'tools/ci/reach.toml',
+                 'crates/example/Cargo.toml', 'crates/example/src/new.rs')
+        with patch.object(ci_gates, 'check_ci_reach', side_effect=use_query):
+            for file in paths:
+                path = self.root / file
+                previous = path.read_text() if path.exists() else None
+                with self.subTest(path=file):
+                    self.write(file, (previous or '') + '# changed\n')
+                    self.buck_log.unlink(missing_ok=True)
+                    self.assertEqual(self.run_ci('--changed'), 0)
+                    self.assertEqual(self.log_rows(self.buck_log),
+                                     [] if file == 'docs/design.md' else [['uquery', 'tests(root//:)']])
+                if previous is None:
+                    path.unlink()
+                else:
+                    self.write(file, previous)
+
+    def test_full_ci_runs_every_gate_and_builds_the_compiler_once(self):
+        self.write('docs/operator-settings.md', 'Settings\n')
+        with patch.object(ci_gates, 'check_ci_reach', return_value=True) as reach:
+            status, output = self.run_ci_result('--full-tree')
+        self.assertEqual(status, 0, output)
+        reach.assert_called_once_with(self.root)
+        self.assertEqual(self.log_rows(self.buck_log), [
+            ['build', '--keep-going', '--materializations', 'none', 'root//:apple-check'],
+            ['test', ci_gates.DARWIN_IMPORT_LAW],
+            ['test', '-j4', ci_gates.OPENAT2_SUITE],
+            ['build', '--target-platforms', '//tools/buck2:release', '--materializations', 'none',
+             'root//:native-host-release-archives'],
+            ['build', '--show-json-output', ci_gates.COMPILER],
+            ['build', '--show-json-output', ci_gates.RUNTIME_PIC],
+            ['build', '--show-json-output', ci_gates.SYNTAX],
+        ])
+
+    def test_explicit_heavy_gate_propagates_buck_failure(self):
+        with patch.dict(os.environ, {'FIXTURE_DARWIN_STATUS': '7'}):
+            self.assertEqual(self.run_ci('--heavy'), 7)
+        self.assertEqual(self.log_rows(self.buck_log)[-1], ['test', ci_gates.DARWIN_IMPORT_LAW])
 
 
 class CorpusInventory(Fixture):
@@ -651,7 +514,7 @@ class CorpusInventory(Fixture):
         source.write_text('worktree bytes')
         self.write('untracked.hirsel', 'untracked bytes')
 
-        with patch.object(fmt_corpus, 'fmt', fmt):
+        with patch.object(fmt_corpus, 'ci_gates', ci_gates):
             sha, paths = fmt_corpus.tracked_corpus(candidate)
             self.assertEqual(sha, candidate)
             self.assertEqual(set(paths), {
@@ -659,117 +522,6 @@ class CorpusInventory(Fixture):
                 'core/front/cases/legacy.hirsel', unusual,
             })
             self.assertEqual(fmt_corpus.committed_bytes(paths)[unusual], original)
-
-
-class StagesAndReceipts(Fixture):
-    """A passing stage is not rerun for the exact inputs and tools it passed with; a failure or a
-    stopped stage is never remembered; a budget stops the running stage and names what never ran."""
-
-    receipts = True
-    OPENAT2 = 'static-PIE openat2 suite'
-
-    def test_a_pass_is_reused_only_for_the_same_inputs_and_tools(self):
-        self.write('crates/hirsel-core-rt/src/runtime.rs', 'fn one() {}\n')
-        status, output = self.run_fmt_result('--check', '--heavy')
-        self.assertEqual(status, 0, output)
-        self.assertIn(self.OPENAT2, output)
-        # Preparing a second checkout changes the shared executable's link metadata.
-        os.link(fmt.BUCK2, self.root / '.buck2/other-checkout-tool')
-        status, output = self.run_fmt_result('--check', '--heavy')
-        self.assertEqual(status, 0, output)
-        self.assertNotIn(self.OPENAT2, output)
-        self.assertIn('openat2 suite: passed before', output)
-        # Another worktree of the same tree, in another lane's scratch, shares the receipt.
-        other = Path(self.temp.name + '-other')
-        shutil.copytree(self.root, other, symlinks=True)
-        self.addCleanup(shutil.rmtree, other)
-        with patch.multiple(fmt, ROOT=other, BUCK2=other / '.buck2/bin/buck2', RUSTFMT=other / '.buck2/bin/rustfmt'), \
-                patch.dict(os.environ, {'TMPDIR': str(other)}):
-            status, output = self.run_fmt_result('--check', '--heavy')
-        self.assertEqual(status, 0, output)
-        self.assertIn('openat2 suite: passed before', output)
-        for change in (lambda: self.write('crates/hirsel-core-rt/src/runtime.rs', 'fn two() {}\n'),
-                       lambda: self.write('.buckconfig.local', '[hirsel]\nremote_properties = worker-2\n'),
-                       lambda: self.write('BUCK', '# regenerated build file\n'),
-                       lambda: fmt.BUCK2.chmod(0o754),
-                       lambda: fmt.BUCK2.write_text(fmt.BUCK2.read_text() + '\n# changed executable\n')):
-            change()
-            status, output = self.run_fmt_result('--check', '--heavy')
-            self.assertEqual(status, 0, output)
-            self.assertIn(self.OPENAT2, output)
-
-    def test_incomplete_if_a_tool_link_changes_during_the_stage(self):
-        self.write('crates/hirsel-core-rt/src/runtime.rs', 'fn one() {}\n')
-        tool = fmt.BUCK2.with_name('fixture-buck2')
-        fmt.BUCK2.rename(tool)
-        fmt.BUCK2.symlink_to(tool.name)
-        call = fmt.call
-
-        def change_link_after_test(command, *args, **kwargs):
-            result = call(command, *args, **kwargs)
-            if command[-1] == fmt.OPENAT2_SUITE and 'test' in command:
-                fmt.BUCK2.unlink()
-                fmt.BUCK2.symlink_to(tool)
-            return result
-
-        with patch.object(fmt, 'call', change_link_after_test):
-            status, output = self.run_fmt_result('--check', '--heavy')
-        self.assertEqual(status, fmt.INCOMPLETE, output)
-        self.assertIn('openat2 suite: inputs changed during the check', output)
-
-    def test_budget_stops_an_in_process_check(self):
-        def stalled(_root):
-            time.sleep(10)
-            self.fail('the stage ran past its budget')
-
-        with patch.object(fmt, 'check_file_lengths', stalled):
-            status, output = self.run_fmt_result('--check', '--budget', '1')
-        self.assertEqual(status, fmt.INCOMPLETE, output)
-        self.assertIn('exhausted during file lengths', output)
-
-    def test_source_checks_run_together_and_report_every_red_with_its_output(self):
-        def red(name):
-            def check(_root):
-                print(f'{name} violation')
-                return False
-            return check
-
-        with patch.object(fmt, 'check_boundaries', red('boundaries')), \
-                patch.object(fmt, 'check_runners', red('runners')):
-            status, output = self.run_fmt_result('--check')
-        self.assertEqual(status, 1, output)
-        lines = output.splitlines()
-        for name in ('boundaries', 'runners'):
-            verdict = next(at for at, line in enumerate(lines) if line.startswith(f'fmt: {name}: fail in '))
-            self.assertEqual(lines[verdict - 1], f'{name} violation', output)
-        self.assertIn('fmt: target: pass in ', output)
-        self.assertNotIn('every stage passed', output)
-
-    def test_a_failure_is_never_remembered(self):
-        self.write('crates/hirsel-core-rt/src/runtime.rs', 'fn one() {}\n')
-        with patch.dict(os.environ, {'FIXTURE_OPENAT2_STATUS': '7'}):
-            self.assertEqual(self.run_fmt('--check', '--heavy'), 7)
-        with patch.dict(os.environ, {'FIXTURE_OPENAT2_STATUS': '7'}):
-            status, output = self.run_fmt_result('--check', '--heavy')
-        self.assertEqual(status, 7, output)
-        self.assertIn(self.OPENAT2, output)
-
-    def test_the_budget_stops_the_running_stage_and_remembers_nothing(self):
-        self.write('crates/hirsel-core-rt/src/runtime.rs', 'fn one() {}\n')
-        finished = self.root / 'openat2-finished'
-        environment = {'FIXTURE_OPENAT2_PAUSE': '30', 'FIXTURE_OPENAT2_FINISHED': str(finished)}
-        began = time.monotonic()
-        with patch.dict(os.environ, environment):
-            status, output = self.run_fmt_result('--check', '--heavy', '--budget', '3')
-        self.assertLess(time.monotonic() - began, 20)
-        self.assertEqual(status, fmt.INCOMPLETE, output)
-        self.assertRegex(output, r'exhausted during openat2 suite .*not run: release archives, settings reference')
-        self.assertIn('fmt: incomplete', output.splitlines())
-        time.sleep(1)
-        self.assertFalse(finished.exists(), 'the stopped stage kept running')
-        status, output = self.run_fmt_result('--check', '--heavy')
-        self.assertEqual(status, 0, output)
-        self.assertIn(self.OPENAT2, output)
 
 
 if __name__ == '__main__':

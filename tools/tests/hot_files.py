@@ -2,7 +2,6 @@
 """Independent registrations preserve additions and removals in real Git merges and rebases."""
 from pathlib import Path
 import os
-import json
 from types import SimpleNamespace
 from unittest.mock import patch
 import runpy
@@ -14,6 +13,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools/buck2'))
+import fmt
 import merging
 
 CHECK = runpy.run_path(str(ROOT / 'tools/check-hot-files'))['check']
@@ -104,25 +104,15 @@ class HotFiles(unittest.TestCase):
         self.registry.write_text('mod zed;\nmod alpha;\n')
         for name in ['zed', 'alpha']:
             self.registry.with_name(name + '.rs').write_text('#[test]\nfn passes() {}\n')
-        namespace = runpy.run_path(str(ROOT / 'tools/buck2/fmt.py'))
-        fmt = namespace['main']
-        query = {'example': {'crate_root': 'crates/example/tests/it/main.rs', 'edition': '2024'}}
-
-        commands = []
-
-        def finished(command, *args, **kwargs):
-            commands.append(command)
-            if command[:1] == ['git']:
-                return SimpleNamespace(stdout=b'', returncode=0)
-            stdout = json.dumps(query) if 'uquery' in command else ''
-            return SimpleNamespace(stdout=stdout, returncode=0)
-
-        # Write mode only formats, so no tree check reads this fixture checkout.
-        with patch.dict(fmt.__globals__, ROOT=self.root, call=finished), \
-                patch.object(sys, 'argv', ['fmt.py', '--full-tree']), \
-                patch('subprocess.run', side_effect=finished):
-            self.assertEqual(fmt(), 0)
+        (self.root / 'Cargo.toml').write_text(
+            '[workspace]\nmembers = ["crates/*"]\n[workspace.package]\nedition = "2024"\n')
+        (self.root / 'crates/example/Cargo.toml').write_text(
+            '[package]\nname = "example"\nedition = "2021"\n')
+        with patch.object(fmt, 'ROOT', self.root), patch('subprocess.run', return_value=SimpleNamespace(returncode=0)) as run:
+            self.assertEqual(fmt.main(['--full-tree']), 0)
+        commands = [call.args[0] for call in run.call_args_list]
         [command] = [command for command in commands if Path(command[0]).name == 'rustfmt']
+        self.assertEqual(command[1:3], ['--edition', '2021'])
         self.assertIn('crates/example/tests/it/zed.rs', command)
         self.assertIn('crates/example/tests/it/alpha.rs', command)
         self.assertNotIn('crates/example/tests/it/modules.rs', command)

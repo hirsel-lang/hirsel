@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Census: every Buck test target reaches a hosted lane that runs on landed code, or says why not.
 
-    tools/check_ci_reach.py      check the census (run by `fmt.py --check` after `build inputs`)
+    tools/check_ci_reach.py      check the census (run by `ci_gates.py --ci-reach`)
 
 Lanes land by pushing to main, so a gate that runs only on `pull_request` never sees landed code.
 This reads the `full-tests` universe with one `buck2 uquery` and the workflow text under

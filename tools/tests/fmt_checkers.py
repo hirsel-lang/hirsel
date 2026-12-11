@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Negative-case unit tests for fmt.py checkers and the sanitizer runner."""
+"""Negative-case unit tests for source lint checkers and the sanitizer runner."""
 
 import contextlib
 import importlib.util

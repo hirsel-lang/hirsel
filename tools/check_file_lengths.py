@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check the lengths of the sources a change touches, or maintain the caps of existing long files.
 
-The pre-commit hook checks the index against HEAD; `fmt.py --check` checks the final tree (worktree
+The pre-commit hook checks the index against HEAD; `lint.py` checks the final tree (worktree
 and untracked files) against the merge base with origin/main, never each commit on the way. A cap's
 tightness is checked only for the paths the change touches, so a stale entry elsewhere never fails
 an unrelated change.
@@ -213,11 +213,14 @@ def check_staged(root):
     return check_transition(root, 'HEAD', ':0', paths, renames(root, '--cached')) and check_ratchet(root, ':0', paths)
 
 
-def check_changed(root):
+def check_changed(root, *, full_tree=False):
     """Check the final tree against the merge base with origin/main."""
     base = git(root, 'merge-base', 'HEAD', 'origin/main').decode().strip()
     paths = git_paths(root, 'diff', '--no-renames', '--name-only', '-z', base)
     paths += git_paths(root, 'ls-files', '--others', '--exclude-standard', '-z')
+    if full_tree:
+        paths = sorted(set(paths + git_paths(root, 'ls-files', '-z')) |
+                       parse_ratchet((root / RATCHET).read_bytes()).keys())
     return check_transition(root, base, None, paths, renames(root, base)) and check_ratchet(root, None, paths)
 
 

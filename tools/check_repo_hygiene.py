@@ -108,11 +108,14 @@ def check_file_sizes(root, tracked=None):
     return errors
 
 
-def check_forbidden_strings(root):
+def check_forbidden_strings(root, paths=None):
     """Report the first private reference in each matching tracked text file."""
     cmd = ['git', 'grep', '-l', '-z', '-I', '-i', '-F']
     for literal in FORBIDDEN_LITERALS:
         cmd.extend(('-e', literal))
+    if paths is not None:
+        cmd.insert(1, '--literal-pathspecs')
+        cmd.extend(('--untracked', '--', *paths))
     result = subprocess.run(cmd, cwd=root, capture_output=True)
     if result.returncode == 1:
         return []
@@ -185,13 +188,19 @@ def _unpaired_states(tree):
                 yield node.lineno
 
 
-def check_scratch_xdg(root):
+def check_scratch_xdg(root, paths=None):
     """Fail if a tracked Python file gives a run a private store key but the shared pack cache.
 
     A pack cache authenticates its entries with the store key in XDG_STATE_HOME, so a private key
     over the shared XDG_CACHE_HOME fails every entry's Mac and pushes other runs' entries out.
     Set both together, through core/tools/scratch_xdg.py, or pass the caller's state through."""
-    result = subprocess.run(['git', 'grep', '-l', '-z', '-F', STATE, '--', '*.py'], cwd=root, capture_output=True)
+    cmd = ['git', 'grep', '-l', '-z', '-F', STATE, '--', '*.py']
+    if paths is not None:
+        sources = [path for path in paths if path.endswith('.py')]
+        if not sources:
+            return []
+        cmd = ['git', '--literal-pathspecs', 'grep', '-l', '-z', '-F', '--untracked', STATE, '--', *sources]
+    result = subprocess.run(cmd, cwd=root, capture_output=True)
     if result.returncode == 1:
         return []
     if result.returncode != 0:
@@ -205,13 +214,13 @@ def check_scratch_xdg(root):
     return errors
 
 
-def check(root):
+def check(root, paths=None):
     root = Path(root)
     errors = []
-    errors.extend(check_file_sizes(root))
-    errors.extend(check_forbidden_strings(root))
+    errors.extend(check_file_sizes(root, paths))
+    errors.extend(check_forbidden_strings(root, paths))
     errors.extend(check_notice_sources(root))
-    errors.extend(check_scratch_xdg(root))
+    errors.extend(check_scratch_xdg(root, paths))
     for error in errors:
         print(f'repo hygiene: {error}', file=sys.stderr)
     return not errors

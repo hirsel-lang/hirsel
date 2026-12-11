@@ -846,7 +846,7 @@ Each step of the split:
 - updates `hirsel.hcfg`;
 - runs its laws, O1 and its O4 control;
 - runs the placement gate and the root surface gate (§9.2);
-- passes `python3 tools/buck2/fmt.py --check`.
+- passes `python3 tools/buck2/lint.py`.
 
 **v3.1 placement.** Each step's "Move" and "Stays" lists below are the file-level summary. The declaration-level owners are §3.5's, and where they differ §3.5 wins. Every step is landable alone in order: no landing references a declaration that a later step moves, and the computed placement needs no temporary root adapter. The steps name the declarations whose placement resolves the dependencies in §3.5.
 

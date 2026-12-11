@@ -166,7 +166,8 @@ def python_gates(out, reads, root):
     out.append("\n" + call("suite", name="test-board-freshness",
                            tests=[":" + name for name, _, _ in freshness_owners.values()]))
     out.append("\n" + call("hirsel_script_test", name="test-fmt", script="tools/tests/fmt.py", host=True,
-                           data=["//tools/buck2:fmt.py", "tools/fmt_corpus.py"],
+                           data=["//tools/buck2:" + file for file in ("fmt.py", "lint.py", "ci_gates.py", "gate_paths.py")]
+                                + ["tools/fmt_corpus.py"],
                            files_env={"HIRSEL_TEST_CASE_FORMATTER": "//:hirsel-core-syntax-bin-hirsel-core-syntax"}))
     # Runs the driver against a loopback TLS proxy whose CA openssl creates on the host.
     out.append("\n" + call("hirsel_script_test", name="test-upgrade-read", script="tools/tests/upgrade_read.py",
@@ -407,7 +408,8 @@ def python_gates(out, reads, root):
         ("test-store-ace", "core/tools/test_store_ace.py", vopr),
         ("test-board-build-diagnostics", "tools/tests/test_board_build_diagnostics.py", awfy_fixtures),
         ("test-hot-files", "tools/tests/hot_files.py",
-         [".gitattributes", "tools/check-hot-files", "//tools/buck2:merging.py", "//tools/buck2:fmt.py"]),
+         [".gitattributes", "tools/check-hot-files", "//tools/buck2:merging.py", "//tools/buck2:fmt.py",
+          "//tools/buck2:gate_paths.py"]),
         ("bench-awfy-measure", "bench/awfy/test_measure.py", awfy_fixtures),
         ("bench-awfy-receipt", "bench/awfy/test_receipt.py", awfy_fixtures),
         ("bench-awfy-weekly", "bench/awfy/test_weekly.py", awfy_fixtures),
