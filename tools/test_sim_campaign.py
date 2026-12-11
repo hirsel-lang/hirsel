@@ -30,6 +30,54 @@ def ledger(directory):
 
 
 class SimCampaignTest(unittest.TestCase):
+    def test_seed_reports_provider_prefixes_and_only_complete_causal_boundaries(self):
+        samples = (" [cut=0 hits=0 completed=1/8 rejected=8]"
+                   " [cut=3 hits=1 completed=1/8 rejected=8]"
+                   " [cut=7 hits=8 completed=8/8 rejected=0]")
+        report = ("prop-causality case=3 tape_len=7\n"
+                  "empirical boundaries: last_zero=0 point_of_no_return={cut}\n"
+                  "curve (draw_order):" + samples + "\nranked_draws:\ncausal_chain:\n"
+                  "  draw=3 provider=0 site=20 slot=1 op=ack outcome=2/4\n"
+                  "  draw=5 provider=1 site=10 slot=0 op=deliver outcome=3/4\n"
+                  "  draw=2 provider=0 site=0 slot=0 op=tape.choice outcome=0/0\n"
+                  "essential_draws=[3]\nminimal_replay=AQMHAQQBCAEMAA==")
+        for cut, escaped, expected in ((3, True, None), (7, False, 7)):
+            with self.subTest(cut=cut), tempfile.TemporaryDirectory() as scratch:
+                root = Path(scratch)
+                details = report.format(cut=cut)
+                if escaped:
+                    details = details.replace("\n", r"\n")
+                binary = law(root, "red", """test "$HIRSEL_TEST_SIM_SEED" != 49 && exit 0
+cat >&2 <<'END'
+Fail("prop: falsified: sim seed 49; reproduce: prop.replay(cfg, \"AQMHAQQBCAEMAA==\"); after 4 cases, 2 shrinks: Script(1, [[4, 8], [12]]); law: observed failure")
+""" + details + "\nEND\nexit 1")
+                results = root / "batch.jsonl"
+                ran = subprocess.run([SCRIPT, "batch", "one", manifest(root, ["red"], seeds=1),
+                                      "--first-seed", "49", "--results", results, "--jobs", "1"],
+                                     cwd=root, capture_output=True, text=True)
+                self.assertEqual(ran.returncode, 1, ran.stderr)
+                row = json.loads(results.read_text())
+                self.assertEqual(row["script"]["provider_prefixes"], [[4, 8], [12]])
+                self.assertEqual(row["script"]["draw_words"], 3)
+                self.assertEqual(row["script"]["tail_seed"], 1)
+                self.assertIn("LAW_SIM_REPLAY=AQMHAQQBCAEMAA==", row["replay"])
+                self.assertIn("HIRSEL_TEST_SIM_SEED=49", row["replay"])
+                causal = row["causality"]
+                self.assertEqual((causal["case"], causal["tape_len"]), (3, 7))
+                self.assertEqual(causal["empirical_boundaries"],
+                                 {"last_zero": None, "point_of_no_return": expected})
+                self.assertEqual(causal["curve"], [
+                    {"cut": 0, "hits": 0, "completed": 1, "requested": 8, "rejected": 8},
+                    {"cut": 3, "hits": 1, "completed": 1, "requested": 8, "rejected": 8},
+                    {"cut": 7, "hits": 8, "completed": 8, "requested": 8, "rejected": 0},
+                ])
+                self.assertEqual(causal["draws"], [
+                    {"draw_index": 3, "provider": 0, "site": 20, "slot": 1, "operation": "ack"},
+                    {"draw_index": 5, "provider": 1, "site": 10, "slot": 0, "operation": "deliver"},
+                ])
+                direct = subprocess.check_output([SCRIPT, "run", binary, "49", "50"], text=True)
+                self.assertEqual(json.loads(direct)["replay"], row["replay"])
+
     def test_seed_keeps_case_coverage_and_raw_witnesses(self):
         with tempfile.TemporaryDirectory() as scratch:
             binary = law(Path(scratch), "observed", r'''

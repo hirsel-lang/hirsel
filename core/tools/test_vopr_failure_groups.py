@@ -70,6 +70,21 @@ class PreparationReport(unittest.TestCase):
 
 
 class FailureGroups(unittest.TestCase):
+    def test_group_keeps_causal_sample_counts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            run = Path(directory)
+            report = {"case": 3, "tape_len": 1,
+                      "empirical_boundaries": {"last_zero": None, "point_of_no_return": 1},
+                      "curve": [
+                          {"cut": 0, "hits": 1, "completed": 1, "requested": 8, "rejected": 8},
+                          {"cut": 1, "hits": 8, "completed": 8, "requested": 8, "rejected": 0},
+                      ]}
+            row = {**red("causal failure"), "causality": report}
+            with gzip.open(run / "batch.jsonl.gz", "wt") as stream:
+                print(json.dumps(row), file=stream)
+            self.assertEqual(publish(run), 0)
+            self.assertEqual(json.loads((run / "failure-groups.jsonl").read_text())["causality"], report)
+
     def test_nightly_requires_two_canary_results_in_every_batch(self):
         with tempfile.TemporaryDirectory() as directory:
             run = Path(directory)
