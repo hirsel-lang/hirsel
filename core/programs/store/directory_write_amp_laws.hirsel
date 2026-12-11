@@ -1,6 +1,5 @@
 fn write_amp_payload(seed: u64, width: u64) -> Bytes {
-    let mut out: Bytes = list.with_capacity(width)
-    list.fill(mut out, width, int.truncate((seed * 37 + 13) % 251))
+    let mut out = write_amp_incompressible(seed, width)
     if width >= 8 {
         list.set_word_le(mut out, 0, seed)
     }
@@ -401,4 +400,339 @@ fn directory_backpressure_honors_active_scrub_lease(
         fail("superseded leased packs were never retired after scrub lease ended")
     }
     close(take db)
+}
+
+fn write_amp_due_key(k: u64, v: Bytes) -> Result[List[u64], Capacity] {
+    let mut keys: List[u64] = list.with_capacity(1)
+    let due: u64 = if list.len(v) >= 8 {
+        list.word_le(v, 0)
+    } else {
+        k
+    }
+    list.push(mut keys, due)
+    Ok(take keys)
+}
+
+// Structured payload resembling Lash / Runner trigger & log rows (header words +
+// structured repeated fields with per-row variation).
+fn write_amp_structured_row(due: u64, seed: u64, width: u64) -> Bytes {
+    let mut out: Bytes = list.with_capacity(width)
+    list.put_word_le(mut out, due)
+    list.put_word_le(mut out, seed)
+    let template =
+        b"{\"kind\":\"trigger.pending\",\"origin\":\"lash-primary\",\"state\":\"armed\",\"attempt\":0,\"path\":\"core/runner/triggers\",\"schema\":\"v1\"}"
+    let tlen = list.len(template)
+    while list.len(out) < width limit width {
+        let idx = list.len(out) - 16
+        let b = template[idx % tlen]
+        list.push(mut out, b)
+    }
+    take out
+}
+
+// High-entropy incompressible payload (splitmix64 stream).
+fn write_amp_incompressible(seed: u64, width: u64) -> Bytes {
+    let mut out: Bytes = list.with_capacity(width)
+    let mut x = seed ^ 0x9E3779B97F4A7C15u64
+    while list.len(out) < width limit width {
+        x = int.wrapping_add(x, 0x9E3779B97F4A7C15u64)
+        let mut z = x
+        z = int.wrapping_mul(z ^ (z >> 30), 0xBF58476D1CE4E5B9u64)
+        z = int.wrapping_mul(z ^ (z >> 27), 0x94D049BB133111EBu64)
+        z = z ^ (z >> 31)
+        for shift in 0u64 .. 8 {
+            if list.len(out) < width {
+                list.push(mut out, int.truncate(z >> (shift * 8)))
+            }
+        }
+    }
+    take out
+}
+
+fn write_amp_index_schema(
+    mut db: Db,
+    mode: Mode,
+) -> Result[(Table[u64, Bytes], Index[u64, u64, Bytes, ()], Table[u64, Bytes]), Error] waits {
+    let mut d = declare(db, mode)?
+    let mut pending_decl = declare_table_with(
+        mut d,
+        "pending",
+        std.codec.key_u64(),
+        std.codec.of_bytes(),
+    )?
+    let due = index(mut d, mut pending_decl, "due", Many, write_amp_due_key, std.codec.key_u64())?
+    let pending = finish(mut d, take pending_decl)?
+    let mut log_decl = declare_table_with(mut d, "log", std.codec.key_u64(), std.codec.of_bytes())?
+    let log_tbl = finish(mut d, take log_decl)?
+    let _ = seal(mut db, take d)?
+    Ok((pending, take due, log_tbl))
+}
+
+// Lane 30667 / 5533 S&R-2: Format-25-compatible journal Zstd1 compression
+// (`0x0014` COMMIT_ZSTD1, MUST=1, role 2) must shrink realistic multi-op commits
+// (~1.2 KB / ~2.1 KB with `pending#due` index updates) and 3,000-op bulk
+// compaction deletes while keeping `< 128 B` and incompressible commits raw
+// (`0x0011`), preserving exact crash-reopen, AP21 lazy cold-open, scrub, and
+// index equivalence without bumping DISK_FORMAT past 25.
+@test
+fn directory_journal_zstd1_write_amp_and_recovery(
+    d: Dir,
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+) -> Result[(), Error] waits {
+    if disk_format_word() != 25 {
+        fail("DISK_FORMAT must stay 25")
+    }
+    let dir = disk_test_directory(d)
+    let mut options = csim_publication_options()
+    options.pack_bytes = 262144
+    options.checkpoint_bytes = 2097152
+    options.journal_limit = 16777216 + 2097152
+    options.resident_limit = 16777216
+    let mut db = open_funded(tasks, dir, c, r, options)?
+    let (pending, _due_ix, log_tbl) = write_amp_index_schema(mut db, Migrate)?
+
+    // Seed 3,000 log rows and checkpoint so we start from a real AP21 indexed checkpoint.
+    for batch in 0u64 .. 30 {
+        let base_k = batch * 100
+        let ran = run(
+            mut db,
+            None,
+            (copy_env(log_tbl), base_k),
+            fn(mut tx, env) -> Result[(), Error] {
+                for j in 0u64 .. 100 {
+                    let k = env.1 + j
+                    put(mut tx, env.0, k, write_amp_structured_row(k, k, 48))?
+                }
+                Ok(())
+            },
+        )?
+        let Committed(done) = ran else {
+            fail("seed batch refused")
+        }
+        durable(mut db, done.ticket)?
+    }
+    let _ = checkpoint(mut db)?
+
+    // 1. Tiny commit (< 128 B logical): must remain raw 0x0011 without expansion.
+    let tiny_start = file_end(db)
+    let tiny_ran = run(
+        mut db,
+        None,
+        copy_env(log_tbl),
+        fn(mut tx, tbl) -> Result[(), Error] {
+            put(mut tx, tbl, 900001u64, b"tiny")
+        },
+    )?
+    let Committed(tiny_done) = tiny_ran else {
+        fail("tiny commit refused")
+    }
+    durable(mut db, tiny_done.ticket)?
+    let tiny_bytes = file_end(db) - tiny_start
+    if tiny_bytes > 96 {
+        fail("tiny <128B commit unexpectedly grew to \(tiny_bytes) B")
+    }
+
+    // 2. Realistic ~1.2 KB and ~2.1 KB multi-op commits with `pending#due` index updates.
+    let multi_start = file_end(db)
+    for round in 0u64 .. 10 {
+        let ran = run(
+            mut db,
+            None,
+            (copy_env(pending), copy_env(log_tbl), round),
+            fn(mut tx, env) -> Result[(), Error] {
+                let r_i = env.2
+                // ~1.2 KB or ~2.1 KB multi-op commit touching primary table + `pending#due` index.
+                let width = if r_i % 2 == 0 {
+                    280u64
+                } else {
+                    490u64
+                }
+                for slot in 0u64 .. 4 {
+                    let key = r_i * 4 + slot
+                    let due = 1700000000000u64 + key * 1000u64
+                    put(mut tx, env.0, key, write_amp_structured_row(due, key, width))?
+                }
+                if r_i > 0 {
+                    // Reschedule an earlier pending row (old index DEL + new index PUT + row PUT).
+                    let old_k = (r_i - 1) * 4
+                    let new_due = 1700000999000u64 + r_i * 1000u64
+                    put(
+                        mut tx,
+                        env.0,
+                        old_k,
+                        write_amp_structured_row(new_due, old_k + 500, width),
+                    )?
+                }
+                Ok(())
+            },
+        )?
+        let Committed(done) = ran else {
+            fail("multi-op index commit refused")
+        }
+        durable(mut db, done.ticket)?
+    }
+    let multi_bytes = file_end(db) - multi_start
+
+    // 3. 3,000-op bulk compaction delete (~75 KB raw DEL ops).
+    let bulk_start = file_end(db)
+    let bulk_ran = run(
+        mut db,
+        None,
+        copy_env(log_tbl),
+        fn(mut tx, tbl) -> Result[(), Error] {
+            for k in 0u64 .. 3000 {
+                let _ = delete(mut tx, tbl, k)?
+            }
+            Ok(())
+        },
+    )?
+    let Committed(bulk_done) = bulk_ran else {
+        fail("3000-op bulk delete refused")
+    }
+    durable(mut db, bulk_done.ticket)?
+    let bulk_bytes = file_end(db) - bulk_start
+
+    // 4. High-entropy incompressible 1,024 B commit: must not expand past raw size.
+    let raw_incomp = write_amp_incompressible(424242u64, 1024)
+    let incomp_start = file_end(db)
+    let incomp_ran = run(
+        mut db,
+        None,
+        (copy_env(log_tbl), copy_env(raw_incomp)),
+        fn(mut tx, env) -> Result[(), Error] {
+            put(mut tx, env.0, 900002u64, env.1)
+        },
+    )?
+    let Committed(incomp_done) = incomp_ran else {
+        fail("incompressible commit refused")
+    }
+    durable(mut db, incomp_done.ticket)?
+    let incomp_bytes = file_end(db) - incomp_start
+    if incomp_bytes > 1120 {
+        fail("incompressible commit expanded to \(incomp_bytes) B")
+    }
+
+    // Verify real compression yield:
+    // Raw multi-op 10 commits ~= 21,500 B; compressed must be < 8,000 B (>2.5x).
+    // Raw 3,000-op DEL commit ~= 75,042 B; compressed must be < 16,000 B (>4.5x).
+    if multi_bytes >= 8000 || bulk_bytes >= 16000 {
+        fail(
+            "journal compression did not reduce write amp: multi_10=\(multi_bytes) B (want <8000 B), bulk_3000_del=\(bulk_bytes) B (want <16000 B), tiny=\(tiny_bytes) B, incomp=\(incomp_bytes) B",
+        )
+    }
+
+    // Close WITHOUT checkpointing so the compressed journal tail must be replayed on reopen!
+    close(take db)?
+
+    // Offline scrub must validate the live compressed journal segment cleanly.
+    scrub_directory(dir, c)?
+
+    // Reopen (exercises AP21 indexed lazy cold-open over non-empty compressed journal tail!).
+    options.create = false
+    let mut reopened = open_funded(tasks, dir, c, r, options)?
+    let (re_pending, re_due, re_log) = write_amp_index_schema(mut reopened, Open)?
+    trust_store(mut reopened)?
+    trust_indexes(mut reopened)?
+
+    let rd = reader(reopened)?
+    let snap = snapshot(reopened)
+    // All 3,000 bulk-deleted keys must be absent.
+    for k in [0u64, 1u64, 1499u64, 2999u64] {
+        if get(rd, snap, re_log, k)? != None {
+            fail("bulk-deleted key \(k) resurrected after compressed journal replay")
+        }
+    }
+    // Tiny and incompressible rows must match byte-for-byte.
+    if get(rd, snap, re_log, 900001u64)? != Some(b"tiny") {
+        fail("tiny row corrupted after compressed journal replay")
+    }
+    if get(rd, snap, re_log, 900002u64)? != Some(raw_incomp) {
+        fail("incompressible row corrupted after compressed journal replay")
+    }
+    // Pending rows and `pending#due` index entries must match exact rescheduled state.
+    let seen = look(
+        rd,
+        snap,
+        None,
+        (copy_env(re_pending), copy_env(re_due)),
+        fn(tx, env) -> Result[u64, Error] {
+            let mut due_count = 0u64
+            let mut cur = entries(tx, env.1, Unbounded, Unbounded)?
+            while let Some((due_t, pk, _)) = next_entry(mut cur)? forever {
+                let Some(row) = fetch(tx, env.0, pk)? else {
+                    fail("pending#due references missing primary key \(pk)")
+                }
+                let row_due: u64 = list.word_le(row, 0)
+                if row_due != due_t {
+                    fail("pending#due timestamp mismatch for key \(pk)")
+                }
+                due_count += 1
+            }
+            Ok(due_count)
+        },
+    )?
+    let Seen(Seen(value: Ok(due_count), ..)) = seen else {
+        fail("pending#due index verification look failed")
+    }
+    if due_count != 40 {
+        fail("expected 40 pending#due entries after compressed journal replay, got \(due_count)")
+    }
+    close(take reopened)
+}
+
+// Verify 0x0014 COMMIT_ZSTD1 envelope guards:
+// - non-role-2 files refuse 0x0014 as Corrupt(Kind)
+// - flags != 1 (including flags = 3) refuse 0x0014 as Corrupt(Flags)
+// - Zstd1 zip-bomb / malformed header is refused as Corrupt(Malformed) before allocating output
+@test
+fn directory_journal_zstd1_envelope_refusals() -> Result[(), Error] {
+    let store = types.StoreKey(hi: 0x1234u64, lo: 0x5678u64)
+    let j_ctx = format.DiskContext(store, role: 2, seq: 1)
+    let p_ctx = format.DiskContext(store, role: 3, seq: 1)
+    let mut pad: Bytes = list.with_capacity(72)
+    list.fill(mut pad, 72, 0u8)
+    let empty: Bytes = list.new()
+
+    // 1. 0x0014 in non-role-2 (pack) -> Corrupt(Kind).
+    let mut wrong_role = clone(pad)
+    list.append(
+        mut wrong_role,
+        result.unwrap(format.disk_seal(p_ctx, 72, format.COMMIT_ZSTD1_KIND, 1, empty)),
+    )
+    match manifest.disk_read_frame("p-1", p_ctx, wrong_role, 72, 0) {
+        Error(Corrupt(types.FaultRep(why: Kind(0x0014), ..))) => (),
+        _ => fail("0x0014 in role 3 was not refused as Corrupt(Kind)"),
+    }
+
+    // 2. 0x0014 with flags != 1 (0, 2, 3) -> Corrupt(Flags).
+    for bad_fl in [0u16, 2u16, 3u16] {
+        let mut raw = clone(pad)
+        list.append(
+            mut raw,
+            result.unwrap(format.disk_seal(j_ctx, 72, format.COMMIT_ZSTD1_KIND, bad_fl, empty)),
+        )
+        match manifest.disk_read_frame("j-1", j_ctx, raw, 72, 0) {
+            Error(Corrupt(types.FaultRep(why: Flags, ..))) => (),
+            _ => fail("0x0014 with flags=\(bad_fl) was not refused as Corrupt(Flags)"),
+        }
+    }
+
+    // 3. Zip-bomb (declared 1 MiB content in tiny wire) refused before allocation as Malformed.
+    let bomb = zstd1_bomb(0xA0u8, false, false, Some(1048576))
+    let mut slot = manifest.zstd_slot()
+    let checked = bound bytes 4096 {
+        failure_result_from_rep(manifest.decode_commit_zstd1(
+            "j-1",
+            72,
+            mut slot,
+            bomb,
+            page_layout.ZSTD1_LOGICAL_MAX,
+        ))
+    }
+    let Ok(Error(Corrupt(Fault(offset: 72, why: Malformed, ..)))) = checked else {
+        fail("0x0014 zip bomb was not refused as Malformed before allocation")
+    }
+    Ok(())
 }

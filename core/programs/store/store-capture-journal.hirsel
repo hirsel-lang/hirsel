@@ -63,18 +63,21 @@ fn capture_read_frame(
     limits: types.LimitsRep,
     at: u64,
     keep: CapturePayload,
+    mut zstd: manifest.ZstdSlot,
 ) -> Result[format.JournalFrame, types.Failure] waits {
     let head = capture_prefix(mut file, path, mut source, at, 16)?
     let frame = manifest.disk_read_frame_head(path, head, at)?
     if frame.size > source.end - at - 16 {
         return Error(format.disk_fault(path, at, Truncated))
     }
+    let compressed = frame.kind == format.COMMIT_ZSTD1_KIND
+    if compressed && frame.size > manifest.ZSTD1_WIRE_MAX {
+        return Error(format.disk_fault(path, at, Malformed))
+    }
     let oversized = frame.kind == 0x0011 && frame.size > types.transaction_limit(limits)
-    let retained = !oversized
-        && (
-            (keep == KeepCommit && frame.kind == 0x0011)
-                || (keep == KeepEvents && format.journal_event_kind(frame.kind))
-        )
+    let want_event = (keep == KeepCommit && format.is_commit_kind(frame.kind))
+        || (keep == KeepEvents && format.journal_event_kind(frame.kind))
+    let retained = !oversized && (compressed || want_event)
     let mut payload = manifest.disk_read_buffer(
         if retained {
             frame.size
@@ -98,6 +101,15 @@ fn capture_read_frame(
         return Error(format.disk_fault(path, at, Checksum))
     }
     manifest.disk_check_frame_kind(path, ctx, frame.kind, frame.flags, at, 0)?
+    if compressed {
+        let tx_limit = types.transaction_limit(limits)
+        if want_event {
+            let decoded = manifest.decode_commit_zstd1(path, at, mut zstd, payload, tx_limit)?
+            return Ok(format.JournalFrame(end: end, kind: 0x0011, payload: Some(take decoded)))
+        }
+        let _ = manifest.admit_commit_zstd1(path, at, payload, tx_limit)?
+        return Ok(format.JournalFrame(end: end, kind: 0x0011, payload: None))
+    }
     Ok(format.JournalFrame(
         end: end,
         kind: frame.kind,
@@ -139,6 +151,7 @@ pub fn capture_scan_frames[S](
     )?
     let mut at = 72u64
     let mut frames = 0u64
+    let mut zstd = manifest.zstd_slot()
     while at < end limit end {
         let frame = match capture_read_frame(
             mut file,
@@ -148,6 +161,7 @@ pub fn capture_scan_frames[S](
             limits,
             at,
             keep,
+            mut zstd,
         ) {
             Ok(take good) => take good,
             Error(Corrupt(take fault)) => {

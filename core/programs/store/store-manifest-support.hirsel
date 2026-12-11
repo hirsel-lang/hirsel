@@ -303,6 +303,99 @@ pub fn zstd_slot() -> ZstdSlot {
     ZstdSlot(decoder: None)
 }
 
+pub type JournalZstdEncoder: send {
+    encoder: Option[std.zstd.Encoder],
+    out: Bytes
+}
+
+pub fn journal_zstd_encoder() -> JournalZstdEncoder {
+    JournalZstdEncoder(encoder: None, out: list.new())
+}
+
+fn commit_zstd1_profile() -> std.zstd.Profile noalloc {
+    std.zstd.Profile(
+        level: option.unwrap(std.zstd.checked_level(1)),
+        window_log: ZSTD1_WINDOW_LOG,
+        checksum: false,
+    )
+}
+
+// Compresses a COMMIT payload (>= 128 B and <= ZSTD1_LOGICAL_MAX) into one
+// single-segment Zstd1 frame in `zstd.out` iff `wire < logical` (and
+// `wire <= ZSTD1_WIRE_MAX`). Soft-falls back to false on Capacity.
+pub fn try_compress_commit_zstd1(mut zstd: JournalZstdEncoder, logical: Bytes) -> bool {
+    let len = list.len(logical)
+    if len < format.COMMIT_ZSTD1_MIN_BYTES || len > page_layout.ZSTD1_LOGICAL_MAX {
+        return false
+    }
+    let limit = order.min(len - 1, ZSTD1_WIRE_MAX)
+    let minimum: u64 = int.widen(page_layout.ZSTD1_WIRE_MIN)
+    if limit < minimum {
+        return false
+    }
+    list.clear(mut zstd.out)
+    if let Error(_) = list.try_reserve(mut zstd.out, limit) {
+        return false
+    }
+    let mut encoder = match replace(mut zstd.encoder, None) {
+        Some(take built) => take built,
+        None => match std.zstd.try_encoder(commit_zstd1_profile(), page_layout.ZSTD1_LOGICAL_MAX) {
+            Ok(take built) => take built,
+            Error(_) => return false,
+        },
+    }
+    let fit = std.zstd.encode_bounded(mut encoder, mut zstd.out, logical, limit)
+    zstd.encoder = Some(take encoder)
+    match fit {
+        Over => {
+            list.clear(mut zstd.out)
+            false
+        },
+        Fit => list.len(zstd.out) >= minimum && list.len(zstd.out) < len,
+    }
+}
+
+// Validates a 0x0014 COMMIT_ZSTD1 wire payload header without decoding or
+// allocating output, returning the declared logical payload length.
+pub fn admit_commit_zstd1(
+    file: String,
+    at: u64,
+    wire: Bytes,
+    max_logical: u64,
+) -> Result[u64, types.Failure] {
+    let minimum: u64 = int.widen(page_layout.ZSTD1_WIRE_MIN)
+    if list.len(wire) < minimum || list.len(wire) > ZSTD1_WIRE_MAX {
+        return Error(format.disk_fault(file, at, Malformed))
+    }
+    let Ok(info) = std.zstd.frame_info(wire) else {
+        return Error(format.disk_fault(file, at, Malformed))
+    }
+    let Some(logical) = info.content_size else {
+        return Error(format.disk_fault(file, at, Malformed))
+    }
+    if logical == 0
+        || logical > page_layout.ZSTD1_LOGICAL_MAX
+        || logical > max_logical
+        || list.len(wire) >= logical {
+        return Error(format.disk_fault(file, at, Malformed))
+    }
+    admit_zstd1(wire, logical) ?=> |why| format.disk_fault(file, at, why)
+    Ok(logical)
+}
+
+pub fn decode_commit_zstd1(
+    file: String,
+    at: u64,
+    mut slot: ZstdSlot,
+    wire: Bytes,
+    max_logical: u64,
+) -> Result[Bytes, types.Failure] {
+    let logical = admit_commit_zstd1(file, at, wire, max_logical)?
+    let mut out: Bytes = list.new()
+    decode_zstd1(file, at, mut slot, wire, logical, mut out)?
+    Ok(take out)
+}
+
 pub fn zstd1_decoder_bytes() -> u64 noalloc {
     std.zstd.decoder_bytes(ZSTD1_WINDOW_LOG, page_layout.ZSTD1_LOGICAL_MAX, ZSTD1_WIRE_MAX)
 }
@@ -574,6 +667,7 @@ pub fn disk_kind_limit(kind: u16) -> Option[u64] noalloc {
         0x0011 => Some(16777280),
         0x0012 => Some(8),
         0x0013 => Some(281),
+        0x0014 => Some(16777280),
         0x0021 => Some(8384),
         0x0022 => Some(16711688),
         0x0023 => Some(format.PACK_INDEX_LIMIT),
@@ -695,7 +789,7 @@ pub fn disk_check_frame_kind(
         || kind == format.ERASE_GATE_KIND
         || kind == 0x00E0
         || (kind >= 0x0100 && kind <= 0x0105)
-        || ((kind == 0x0011 || kind == 0x0013) && ctx.role != 2)
+        || ((kind == 0x0011 || kind == format.COMMIT_ZSTD1_KIND || kind == 0x0013) && ctx.role != 2)
         || (kind == 0x0012 && ctx.role != 4)
         || ((kind >= 0x0021 && kind <= 0x0023) && ctx.role != 3)
         || (kind == 0x0031 && ctx.role != 1) {
@@ -703,6 +797,7 @@ pub fn disk_check_frame_kind(
     }
     if (
         kind == 0x0013
+            || kind == format.COMMIT_ZSTD1_KIND
             || kind == 0x0023
             || kind == format.GENERATION_HEAD_KIND
             || kind == format.SWAP_RECEIPT_KIND
@@ -1382,8 +1477,22 @@ pub fn journal_read_frame(
     context: format.DiskContext,
     offset: u64,
 ) -> Result[format.JournalFrame, types.Failure] waits {
+    let mut zstd = zstd_slot()
+    journal_read_frame_zstd(mut input, path, context, offset, mut zstd)
+}
+
+pub fn journal_read_frame_zstd(
+    mut input: format.JournalInput,
+    path: String,
+    context: format.DiskContext,
+    offset: u64,
+    mut zstd: ZstdSlot,
+) -> Result[format.JournalFrame, types.Failure] waits {
     let head = journal_prefix(mut input, path, offset, 16)?
     let frame = disk_read_frame_head(path, head, offset)?
+    if frame.kind == format.COMMIT_ZSTD1_KIND && frame.size > ZSTD1_WIRE_MAX {
+        return Error(format.disk_fault(path, offset, Malformed))
+    }
     let keep = format.journal_event_kind(frame.kind)
     let payload = disk_stream_payload(
         mut input,
@@ -1399,6 +1508,20 @@ pub fn journal_read_frame(
         },
     )?
     disk_check_frame_kind(path, context, frame.kind, frame.flags, offset, 0)?
+    if frame.kind == format.COMMIT_ZSTD1_KIND {
+        let decoded = decode_commit_zstd1(
+            path,
+            offset,
+            mut zstd,
+            payload,
+            page_layout.ZSTD1_LOGICAL_MAX,
+        )?
+        return Ok(format.JournalFrame(
+            end: offset + 16 + frame.size,
+            kind: 0x0011,
+            payload: Some(take decoded),
+        ))
+    }
     let event_payload: Option[Bytes] = if keep {
         Some(take payload)
     } else {

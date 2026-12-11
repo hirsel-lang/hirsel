@@ -41,6 +41,7 @@ All integers are little-endian unless marked BE. "str" means a u16 length follow
 | 0x0011 | COMMIT | Journal | 1 | 16,777,280 (AP1a, AP4a) |
 | 0x0012 | END | Journal end file | 1 | 8 |
 | 0x0013 | FORK | Journal | 1 | 281 (AP19) |
+| 0x0014 | COMMIT_ZSTD1 | Journal | 1 | 16,777,280 (single-segment Zstd1 frame of a `0x0011` COMMIT payload, `1 ≤ logical ≤ 131,072`, `wire < logical`, `wire ≤ 117,964`, `flags = 1`; §2.7 Format-25 kind) |
 | 0x0021 | PAGE | Data, inventory and Tiered data packs | 1 | 8,384 (AP3) |
 | 0x0022 | BLOB | Blob and Tiered blob packs | 1 | 16,711,688 (AP8) |
 | 0x0023 | PACK_INDEX | Tiered packs | 1 | 1 MiB minus the 16-byte envelope (§13.1) |
