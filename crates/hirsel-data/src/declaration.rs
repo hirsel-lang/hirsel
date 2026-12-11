@@ -265,12 +265,16 @@ impl<'a, D: Copy> Lower<'a, '_, D> {
                 if case.kind() != NodeKind::Variant || !seen.insert(case.token()) {
                     return Err(case.error("unsupported or duplicate data case"));
                 }
-                let fields = if case.kids().next().is_some_and(|f| f.token().is_some()) {
+                let fields = if case
+                    .kids()
+                    .find(|f| f.kind() == NodeKind::Payload)
+                    .is_some_and(|f| f.token().is_some())
+                {
                     Fields::Labelled(self.fields(owner, case, &params, depth + 1, false)?)
                 } else {
                     Fields::Positional(
                         case.kids()
-                            .filter(|f| f.kind() != NodeKind::Was)
+                            .filter(|f| f.kind() == NodeKind::Payload)
                             .map(|f| {
                                 self.shape(owner, f.kids().next().unwrap(), &params, depth + 1)
                             })
@@ -297,13 +301,16 @@ impl<'a, D: Copy> Lower<'a, '_, D> {
         let mut fields = Vec::new();
         let mut seen = BTreeSet::new();
         // A SEM-10 `was` alias names stored data only; a data value has none.
-        for field in node.kids().filter(|f| f.kind() != NodeKind::Was) {
+        for field in node
+            .kids()
+            .filter(|f| !matches!(f.kind(), NodeKind::Was | NodeKind::WireName))
+        {
             if !matches!(field.kind(), NodeKind::Field | NodeKind::Payload)
                 || !seen.insert(field.token())
             {
                 return Err(field.error("unsupported or duplicate data field"));
             }
-            let mut kids = field.kids();
+            let mut kids = field.kids().filter(|n| n.kind() != NodeKind::WireName);
             let shape = self.shape(owner, kids.next().unwrap(), params, depth)?;
             let default = match kids.find(|n| n.kind() != NodeKind::Was) {
                 None => None,

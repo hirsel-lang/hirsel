@@ -452,6 +452,7 @@ impl<const BORROWED: bool> Parser<'_, BORROWED> {
                     return self.expected(sym::RBRACE);
                 }
                 let fs = self.pos;
+                let wire = self.wire_name()?;
                 let removed = self.at(sym::REMOVED) && self.word(1) != sym::COLON;
                 if removed {
                     self.bump();
@@ -459,7 +460,9 @@ impl<const BORROWED: bool> Parser<'_, BORROWED> {
                 let n = self.member_name()?;
                 self.expect(sym::COLON)?;
                 let t = self.ty()?;
-                let mut children: Nodes = smallvec![t];
+                let mut children: Nodes = smallvec![];
+                children.extend(wire);
+                children.push(t);
                 self.was(&mut children, true)?;
                 if self.eat(sym::EQ) {
                     children.push(self.field_default()?);
@@ -478,6 +481,8 @@ impl<const BORROWED: bool> Parser<'_, BORROWED> {
             }
             c.push(self.node(st, NodeKind::Fields, None, &fields)?);
         } else if self.eat(sym::EQ) {
+            let untagged = self.json_untagged()?;
+            c.extend(untagged);
             let st = self.pos;
             if self.at(sym::PIPE) {
                 return self.fail(
@@ -487,7 +492,9 @@ impl<const BORROWED: bool> Parser<'_, BORROWED> {
             }
             // LANG-9: a single bare name aliases; payload parentheses, | or an earlier
             // name makes a variant.
-            if (self.at(sym::REMOVED) && self.token(1).kind == TokenKind::Ident)
+            if untagged.is_some()
+                || self.at(sym::AT)
+                || (self.at(sym::REMOVED) && self.token(1).kind == TokenKind::Ident)
                 || (self.token(0).kind == TokenKind::Ident
                     && (self.word(1) == sym::PIPE
                         || (self.word(1) == sym::LPAREN && !self.token(1).line_before)
@@ -510,60 +517,6 @@ impl<const BORROWED: bool> Parser<'_, BORROWED> {
         }
 
         self.node(s, kind, Some(name), &c)
-    }
-    fn variant(&mut self) -> Parsed<NodeId> {
-        let s = self.pos;
-        let removed = self.at(sym::REMOVED) && self.token(1).kind == TokenKind::Ident;
-        if removed {
-            self.bump();
-        }
-        let n = self.name()?;
-        let mut c: Nodes = smallvec![];
-        let mut labelled = None;
-        if self.continuing() && self.eat(sym::LPAREN) {
-            c = self.list(sym::RPAREN, |p| {
-                let st = p.pos;
-                let label = if p.member_label() {
-                    let n = p.member_name()?;
-                    p.expect(sym::COLON)?;
-                    Some(n)
-                } else {
-                    None
-                };
-                if labelled.is_some_and(|old| old != label.is_some()) {
-                    p.diagnostics.push(
-                        Diagnostic::error("LANG-9", p.token(0).span, "mixed payload labels")
-                            .with_comparison(
-                                if label.is_some() {
-                                    "labelled payload"
-                                } else {
-                                    "positional payload"
-                                },
-                                if labelled == Some(true) {
-                                    "labelled payload"
-                                } else {
-                                    "positional payload"
-                                },
-                            ),
-                    );
-                    return Err(());
-                }
-                labelled = Some(label.is_some());
-                let ty = p.ty()?;
-                p.node(st, NodeKind::Payload, label, &[ty])
-            })?;
-        }
-        self.was(&mut c, false)?;
-        self.node(
-            s,
-            if removed {
-                NodeKind::RemovedVariant
-            } else {
-                NodeKind::Variant
-            },
-            Some(n),
-            &c,
-        )
     }
     fn generics(&mut self) -> Parsed<NodeId> {
         let s = self.pos;

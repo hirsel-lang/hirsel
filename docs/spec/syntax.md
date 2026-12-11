@@ -280,14 +280,15 @@ member-name = name | keyword ;   (* LANG-2 *)
 fields      = "{", [ field, { entry-sep, field }, [ entry-sep ] ], "}" ;
 via         = "via", type, "(", "to", ":", name, ",", "from", ":", name, ")" ;
 former      = "was", name, { ".", name } ;
-field       = member-name, ":", type, { was-field }, [ "=", scalar ]
+field       = [ wire ], member-name, ":", type, { was-field }, [ "=", scalar ]
             | "removed", member-name, ":", type, { was-field } ;
+wire        = "@", "wire", "(", string, ")" ;
 was-field   = "was", member-name ;
 was         = "was", name ;
-type-rhs    = variant, "|", variant, { "|", variant }
-            | name, "(", list(payload), ")"
+type-rhs    = [ json-untagged ], variant, { "|", variant }
             | type ;
-variant     = [ "removed" ], name, [ "(", list(payload), ")" ], { was } ;
+json-untagged = "@", "json", "(", "untagged", ")" ;
+variant     = ( [ wire ] | "removed" ), name, [ "(", list(payload), ")" ], { was } ;
 payload     = [ member-name, ":" ], type ;
 drop        = "drop", "(", name, ")", [ "noalloc" ], block ;
 
@@ -411,7 +412,10 @@ operator. Constructors, variants and calls share call
 syntax and are told apart by name resolution; braces after a condition begin a block,
 because records are built with parentheses. On the right of a type definition, two or more
 `|`-separated variants or one name followed by `(` or by `was` and a name on its line declare
-variants; anything else is an alias. A `let` without `=` declares an uninitialized slot and must have a name pattern and
+variants. The `@json(untagged)` prefix or a first variant with `@wire` also selects a sum
+declaration. External JSON reads `@wire` on live fields and tagged variants of structural
+codec types. `@json(untagged)` requires a structural codec sum. These attributes leave
+the binary codec schema and value bytes unchanged. A `let` without `=` declares an uninitialized slot and must have a name pattern and
 a type ([OWN-5](ownership.md#own-5-availability)); `let x` alone is refused here, at
 `let`. A `let else` initializer and an `if`, `while`
 or `match` subject cannot end in an unparenthesized block. `for` patterns, `let` patterns

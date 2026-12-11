@@ -1,6 +1,27 @@
 use super::*;
 
 #[test]
+fn json_attributes_keep_their_arguments_and_entries() {
+    let source = r#"type Row: codec { @wire("field name") field:u8 }
+type Sum: codec = @json(untagged) Number(u64) | Text(String)
+type Tag: codec = @wire("single") Single(u8) | Other
+"#;
+    let text = formatted(source, ParseMode::Source);
+    assert!(text.contains(r#"@wire("field name") field: u8"#), "{text}");
+    assert!(text.contains("@json(untagged)"), "{text}");
+    assert!(text.contains(r#"@wire("single") Single(u8)"#), "{text}");
+    for invalid in [
+        r#"type Row: codec { @wire(true) value: u8 }"#,
+        r#"type Sum: codec = @json(other) X(u8) | Y(String)"#,
+    ] {
+        assert!(
+            !parse(invalid, ParseMode::Source).diagnostics.is_empty(),
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
 fn explicit_generic_calls_keep_index_and_colon_roles() {
     let text = formatted(
         "fn f(){p.f :: [ List[u8], u16, ](x)[0]; fs[i](x); G(x: f::[u8](1)); \"\\(f::[u8](1):x)\"}",

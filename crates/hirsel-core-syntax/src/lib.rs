@@ -134,6 +134,8 @@ pub enum NodeKind {
     PackageVisibility,
     Opaque,
     Attribute,
+    WireName,
+    JsonUntagged,
     Generics,
     Generic,
     RegionGeneric,

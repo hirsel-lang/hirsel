@@ -52,8 +52,9 @@ pub(super) fn delimiters(tree: &Tree, id: NodeId) -> Option<Delimiters> {
             if tree.tokens[open as usize].kind != TokenKind::LParen {
                 return None;
             }
-            let payloads = children.partition_point(|&id| tree.node(id).kind != Was);
-            (open, close, &children[..payloads], true)
+            let first = children.partition_point(|&id| tree.node(id).kind == WireName);
+            let payloads = children[first..].partition_point(|&id| tree.node(id).kind == Payload);
+            (open, close, &children[first..first + payloads], true)
         }
         Block | Fields | Group | GroupType | Unit | UnitType | UnitPattern | RepeatArray
         | Ascription => (range.start, range.end - 1, children, false),

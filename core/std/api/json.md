@@ -37,7 +37,57 @@ precision and writes negative zero as `0`. Duplicate decoded keys and invalid
 numbers return `Error`; a prefix may remain in `out`. Parse input with `parse`
 before canonicalizing it.
 
+## Compact builder
+
+Use `builder()`, `begin_object`, `begin_array` and their matching end calls to
+append a compact JSON value. `builder_key` sets up an object member and
+`builder_string` writes an escaped string value. `builder_raw` checks that
+its input contains one complete JSON value before appending it verbatim.
+A raw parse error leaves the builder ready for another value at the same
+position. `finish_builder` takes the builder and returns the finished String.
+Missing values, mismatched close calls, and incomplete documents raise Fail.
+`quote` returns the escaped JSON string literal on its own.
+
+```hirsel
+fn wrap_raw(raw_value: String) -> Result[String, std.json.Error] {
+    let mut b = std.json.builder()
+    std.json.begin_object(mut b)
+    std.json.builder_key(mut b, "content")
+    std.json.builder_raw(mut b, raw_value)?
+    std.json.end_object(mut b)
+    Ok(std.json.finish_builder(take b))
+}
+```
+
 ## JSON for codec types
+
+`json.interop_with(policy, CamelCase)` prepares external names with a lower
+initial and converts single underscores before lower-case letters to word
+boundaries. `json.interop(policy)` uses declared names. An explicit
+`@wire("externalName")` on a live codec field or tagged variant takes
+precedence in both external formats. Preparation refuses colliding names.
+Decode errors and JSON Schema use the same external names as the writer.
+
+An external format for a codec sum declared with `= @json(untagged)` selects
+one variant from the input's JSON kind. A unit case is null, a one-field case
+uses the field directly, and a multi-field case uses a tuple array. The
+prepared table refuses overlapping kinds and cycles that inspect the same
+input position. For example, two numeric cases overlap even when their
+integer ranges differ. Strict `json.typed()` uses the declared names and
+tags. Binary value bytes, schema bytes, and codec fingerprints exclude the
+JSON annotations.
+
+```hirsel
+type RequestId: codec = @json(untagged) IntId(i64) | StrId(String)
+type Request: codec {
+    request_id: RequestId,
+    @wire("_meta") metadata: Option[String],
+}
+fn request_format() -> Result[std.json.Format[Request], std.json.TypedError] {
+    std.json.interop_with(RejectUnknown, CamelCase)
+}
+```
+
 
 Use `json.typed()` with a result type of `Result[json.Format[T], json.TypedError]`
 to prepare a format once. T must have a codec. Preparation refuses options

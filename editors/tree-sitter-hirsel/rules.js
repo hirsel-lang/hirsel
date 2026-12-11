@@ -161,23 +161,26 @@ module.exports = (name, entry, data = false) => grammar({
     _member_name: $ => choice($.identifier, alias(choice(...keywords, 'bound'), $.identifier)),
     grant: $ => seq('grant', 'bytes', $.integer_literal),
     fields: $ => seq('{', separated($.field_definition, choice(',', $._entry_newline)), '}'),
+    wire_name: $ => seq('@', 'wire', '(', $.string_literal, ')'),
+    json_untagged: _ => seq('@', 'json', '(', 'untagged', ')'),
     field_definition: $ => seq(
-      optional('removed'), field('name', choice($._member_name, alias('removed', $.identifier))),
+      optional(choice('removed', $.wire_name)), field('name', choice($._member_name, alias('removed', $.identifier))),
       ':', field('type', $.type),
       repeat(alias($._field_earlier_name, $.earlier_name)),
       optional(seq('=', field('default', choice($._scalar, alias('None', $.identifier))))),
     ),
     variants: $ => choice(
+      seq($.json_untagged, $.variant, repeat(seq('|', $.variant))),
       seq($.variant, repeat1(seq('|', $.variant))),
       alias($._single_variant, $.variant),
     ),
     _single_variant: $ => choice(
       seq(field('name', $.identifier), $.payload, repeat($.earlier_name)),
       seq(field('name', $.identifier), repeat1($.earlier_name)),
-      seq('removed', field('name', $.identifier), optional($.payload), repeat($.earlier_name)),
+      seq(choice('removed', $.wire_name), field('name', $.identifier), optional($.payload), repeat($.earlier_name)),
     ),
     variant: $ => seq(
-      optional('removed'), field('name', $.identifier), optional($.payload), repeat($.earlier_name),
+      optional(choice('removed', $.wire_name)), field('name', $.identifier), optional($.payload), repeat($.earlier_name),
     ),
     payload: $ => seq('(', optional(choice(
       nonempty(alias($._positional_payload, $.payload_field)),

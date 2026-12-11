@@ -8,7 +8,7 @@ reference](../../docs/spec/core.md) and [std operation index](API-INDEX.md).
 
 | Domain | Core | Std |
 |---|---|---|
-| Text and numbers | `char`, `core_decimal`, `core_ryu`, `float`, `int`, `string`, `text` | `char`, `float`, `std.format`, `std.ident`, `int`, `string`, `std.time`, `std.utf8` |
+| Text and numbers | `char`, `core_decimal`, `core_ryu`, `float`, `int`, `string`, `text` | `char`, `float`, `std.format`, `std.ident`, `int`, `std.show`, `string`, `std.time`, `std.utf8` |
 | Collections and memory | `arc`, `box`, `bytebuf`, `cell`, `charge`, `columns`, `deque`, `dest`, `heap`, `indexed`, `inline`, `list`, `map`, `option`, `order`, `rc`, `result`, `seq`, `shared`, `simd`, `span`, `unique`, `writer` | `arc`, `std.arena`, `std.bitset`, `std.bufio`, `list`, `map`, `std.omap`, `order`, `std.pool`, `result`, `std.set`, `std.tally` |
 | Data formats and compression |  | `std.base64`, `std.bits`, `std.codec`, `std.codec_mismatch`, `std.codec_sink`, `std.codec_source`, `std.codec_storage`, `std.codec_walk`, `std.cursor`, `std.data`, `std.flate`, `std.hex`, `std.json`, `std.json_scan`, `std.json_schema`, `std.zstd` |
 | Files and configuration | `args`, `env`, `stderr`, `stdin`, `stdout` | `std.config`, `std.dir`, `std.file`, `std.io`, `std.path`, `std.path_pattern` |

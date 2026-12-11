@@ -98,6 +98,11 @@ fn schema_references(plan: json.JsonPlan, root: u64) -> Bytes {
             Record(fields) => for field in fields {
                 schema_count(plan, field.shape, mut shared)
             },
+            Untagged(table) => for child in json.untagged_children(table) {
+                if let Some(id) = child {
+                    schema_count(plan, id, mut shared)
+                }
+            },
             Sum(variants) => for variant in variants {
                 for field in variant.fields {
                     schema_count(plan, field, mut shared)
@@ -240,6 +245,31 @@ fn schema_shape(plan: json.JsonPlan, id: u64, mut w: SchemaWriter) {
                 string.push(mut w.text, "]")
             }
         },
+        Untagged(table) => {
+            let path = string.byte_len(w.path)
+            string.push(mut w.path, "/oneOf")
+            let mut i = 0u64
+            for child in json.untagged_children(table) {
+                if let Some(shape) = child {
+                    string.push(
+                        mut w.text,
+                        if i == 0 {
+                            "\"oneOf\":["
+                        } else {
+                            ","
+                        },
+                    )
+                    schema_child(plan, shape, schema_index(i), mut w)
+                    i += 1
+                }
+            }
+            string.truncate(mut w.path, path)
+            if i == 0 {
+                schema_impossible(mut w)
+            } else {
+                string.push_char(mut w.text, ']')
+            }
+        },
         Via(_) => fail("prepared JSON form has no via layer"),
     }
 }
@@ -267,7 +297,7 @@ fn schema_record(plan: json.JsonPlan, id: u64, fields: List[json.Field], mut w: 
         if let Optional(_) = plan.shapes[plan.facts[field.shape].form] {
             continue
         }
-        if let Some(_) = codec.schema_default(plan.description, id, field.name) {
+        if let Some(_) = json.field_default(plan, id, field) {
             continue
         }
         if !first {
@@ -476,6 +506,11 @@ pub fn length_bound(plan: json.JsonPlan) -> Option[LengthBound] {
                 )
                 header = order.max(header, int.checked_add(10u64, child)?)
             },
+            Untagged(table) => for child in json.untagged_children(table) {
+                if let Some(shape) = child {
+                    header = order.max(header, zero_text(plan, shape, mut zero)?)
+                }
+            },
             Sum(variants) => for variant in variants {
                 if !variant.live {
                     continue
@@ -534,6 +569,14 @@ pub fn prepare(
     take description: codec.Schema,
     profile: json.Profile,
 ) -> Result[json.JsonPlan, json.TypedError] {
+    prepare_with(take description, profile, Declared)
+}
+
+pkg fn prepare_with(
+    take description: codec.Schema,
+    profile: json.Profile,
+    naming: json.Naming,
+) -> Result[json.JsonPlan, json.TypedError] {
     let count = codec.schema_definitions(description)
     let mut shapes: List[json.Shape] = list.with_capacity(count)
     let mut pending: List[u64] = list.new()
@@ -552,10 +595,22 @@ pub fn prepare(
     )?
     while let Some(node) = list.pop(mut pending) {
         let d = codec.schema_definition(description, node)
-        let shape = compile_definition(d, mut shapes, mut seen, mut pending)?
+        let shape = compile_definition(
+            description,
+            node,
+            profile,
+            naming,
+            d,
+            mut shapes,
+            mut seen,
+            mut pending,
+        )?
         let _ = list.set(mut shapes, node, take shape)
     }
     let facts = shape_facts(shapes)?
+    if external_shape(profile) {
+        prepare_untagged(facts, mut shapes)?
+    }
     Ok(json.JsonPlan(
         description: take description,
         root,
@@ -624,6 +679,10 @@ fn schema_name(b: Bytes, mut pos: u64) -> Result[String, json.TypedError] {
 }
 
 fn compile_definition(
+    description: codec.Schema,
+    def: u64,
+    profile: json.Profile,
+    naming: json.Naming,
     b: Bytes,
     mut shapes: List[json.Shape],
     mut seen: Bytes,
@@ -635,6 +694,7 @@ fn compile_definition(
     }
     let n = codec.schema_word(b, pos)
     pos += 4
+    let mut renamed = false
     if b[0] == 0 {
         let mut fields: List[json.Field] = list.new()
         for _ in 0 .. n {
@@ -643,14 +703,34 @@ fn compile_definition(
             let name = schema_name(b, mut pos)?
             if live {
                 let shape = compile_shape(b, mut pos, mut shapes, mut seen, mut pending)?
-                list.push(mut fields, json.Field(name: take name, shape))
+                if let Some(take wire) = external_name(description, def, profile, naming, name) {
+                    renamed = true
+                    list.push(
+                        mut fields,
+                        json.Field(name: take wire, shape, source_name: Some(take name)),
+                    )
+                } else {
+                    list.push(mut fields, json.Field(name: take name, shape, source_name: None))
+                }
             } else {
                 pos = codec.schema_next(b, pos)
             }
         }
+        if renamed {
+            let mut names: set.Set[String] = set.new()
+            for field in fields {
+                check_name(field.name, mut names)?
+            }
+        }
         return Ok(Record(take fields))
     }
-    let mut variants: List[json.Variant] = list.with_capacity(n)
+    let untagged = external_shape(profile) && codec.schema_json_untagged(description, def)
+    let mut children: List[Option[u64]] = list.new()
+    if untagged {
+        list.reserve(mut children, n + 6)
+        list.fill(mut children, 6, None)
+    }
+    let mut variants: List[json.Variant] = list.new()
     for _ in 0 .. n {
         let live = b[pos] == 0
         pos += 1
@@ -666,9 +746,245 @@ fn compile_definition(
                 pos = codec.schema_next(b, pos)
             }
         }
-        list.push(mut variants, json.Variant(name: take name, fields: take fields, live))
+        if untagged {
+            let child = if !live {
+                None
+            } else if width == 1 {
+                Some(fields[0])
+            } else {
+                let id = list.len(shapes)
+                if width == 0 {
+                    list.push(mut shapes, Atom(0))
+                } else {
+                    list.push(mut shapes, Tuple(take fields))
+                }
+                Some(id)
+            }
+            list.push(mut children, child)
+        } else {
+            let wire = if live {
+                external_name(description, def, profile, naming, name)
+            } else {
+                None
+            }
+            renamed = renamed || option.is_some(wire)
+            let label = match take wire {
+                Some(take label) => take label,
+                None => take name,
+            }
+            list.push(mut variants, json.Variant(name: take label, fields: take fields, live))
+        }
     }
-    Ok(Sum(take variants))
+    if untagged {
+        Ok(Untagged(take children))
+    } else {
+        if renamed {
+            let mut names: set.Set[String] = set.new()
+            for variant in variants {
+                if variant.live {
+                    check_name(variant.name, mut names)?
+                }
+            }
+        }
+        Ok(Sum(take variants))
+    }
+}
+
+// Declared field and variant names are ASCII. Preserve leading, trailing and
+// consecutive underscores. Convert a single separator before a lower-case letter.
+fn external_name(
+    description: codec.Schema,
+    def: u64,
+    profile: json.Profile,
+    naming: json.Naming,
+    name: String,
+) -> Option[String] {
+    if !external_shape(profile) {
+        return None
+    }
+    if let Some(wire) = codec.schema_wire_name(description, def, name) {
+        return if wire == name {
+            None
+        } else {
+            Some(string.from(wire))
+        }
+    }
+    if naming != CamelCase {
+        return None
+    }
+    let raw = string.as_bytes(name)
+    let mut i = 0u64
+    let mut out = string.with_capacity(list.len(raw))
+    while i < list.len(raw) {
+        let mut b = raw[i]
+        if i == 0 && b >= b'A' && b <= b'Z' {
+            b += 32
+        }
+        if b == b'_' && i != 0 && raw[i - 1] != b'_' && i + 1 < list.len(raw) {
+            let next = raw[i + 1]
+            if next >= b'a' && next <= b'z' {
+                b = next - 32
+                i += 1
+            }
+        }
+        string.push_char(mut out, option.unwrap(char.from_u32(int.widen(b))))
+        i += 1
+    }
+    if out == name {
+        None
+    } else {
+        Some(take out)
+    }
+}
+
+fn check_name(name: String, mut names: set.Set[String]) -> Result[(), json.TypedError] {
+    if !set.insert(mut names, string.from(name)) {
+        return Error(Schema(19, DuplicateWireName))
+    }
+    Ok(())
+}
+
+fn prepare_untagged(
+    facts: List[json.ShapeFact],
+    mut shapes: List[json.Shape],
+) -> Result[(), json.TypedError] {
+    if !has_untagged(shapes) {
+        return Ok(())
+    }
+    let mut masks: Bytes = list.new()
+    list.fill(mut masks, list.len(shapes), 0)
+    for id in 0 .. list.len(shapes) {
+        if let Some(prepared) = prepared_dispatch(shapes, facts, id, mut masks)? {
+            let _ = list.set(mut shapes, id, take prepared)
+        }
+    }
+    for shape in shapes {
+        if let Optional(child) = shape {
+            if let Untagged(table) = shapes[facts[child].form] {
+                if option.is_some(table[0]) {
+                    return Error(Schema(16, NullableOption))
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn prepared_dispatch(
+    shapes: List[json.Shape],
+    facts: List[json.ShapeFact],
+    id: u64,
+    mut masks: Bytes,
+) -> Result[Option[json.Shape], json.TypedError] {
+    if let Untagged(table) = shapes[id] {
+        let tags = dispatch(shapes, facts, json.untagged_children(table), mut masks)?
+        let mut prepared = clone(table)
+        for k in 0u64 .. 6 {
+            if tags[k] != 0 {
+                prepared[k] = Some(tags[k] - 1)
+            }
+        }
+        Ok(Some(Untagged(take prepared)))
+    } else {
+        Ok(None)
+    }
+}
+
+fn has_untagged(shapes: List[json.Shape]) -> bool noalloc {
+    for shape in shapes {
+        if let Untagged(_) = shape {
+            return true
+        }
+    }
+    false
+}
+
+fn dispatch(
+    shapes: List[json.Shape],
+    facts: List[json.ShapeFact],
+    children: List[Option[u64]],
+    mut masks: Bytes,
+) -> Result[Inline[u64, 6], json.TypedError] noalloc {
+    let mut table: Inline[u64, 6] = [0; 6]
+    for tag in 0 .. list.len(children) {
+        if let Some(child) = children[tag] {
+            let mask = kinds(shapes, facts, child, mut masks)?
+            for kind in 0u64 .. 6 {
+                if (mask & (1u8 << int.truncate(kind))) != 0 {
+                    if table[kind] != 0 {
+                        return Error(Schema(19, AmbiguousUntagged))
+                    }
+                    table[kind] = tag + 1
+                }
+            }
+        }
+    }
+    Ok(table)
+}
+
+// Along an untagged or optional edge the decoder may keep the same input
+// position. Remember visiting nodes to refuse cycles on those edges.
+fn kinds(
+    shapes: List[json.Shape],
+    facts: List[json.ShapeFact],
+    id: u64,
+    mut masks: Bytes,
+) -> Result[u8, json.TypedError] noalloc {
+    let id = facts[id].form
+    let prev = masks[id]
+    if prev == 128 {
+        return Error(Schema(19, RecursiveUntagged))
+    }
+    if prev != 0 {
+        return Ok(prev & 63)
+    }
+    masks[id] = 128
+    let mask: u8 = match shapes[id] {
+        Atom(0) => 1,
+        Atom(1) => 2,
+        Atom(2) | Atom(13) => 8,
+        Atom(20) => 0,
+        Atom(_) => 4,
+        Array(child) => if let Atom(3) = shapes[child] {
+            8
+        } else {
+            16
+        },
+        Pairs(key, _) => if let Atom(13) = shapes[key] {
+            32
+        } else {
+            16
+        },
+        Optional(child) => 1 | kinds(shapes, facts, child, mut masks)?,
+        Outcome(_, _) | Record(_) => 32,
+        Tuple(_) => 16,
+        Sum(variants) => {
+            let mut result = 0u8
+            for variant in variants {
+                if variant.live {
+                    result |= if list.len(variant.fields) == 0 {
+                        8u8
+                    } else {
+                        32u8
+                    }
+                }
+            }
+            result
+        },
+        Untagged(slots) => {
+            let table = dispatch(shapes, facts, json.untagged_children(slots), mut masks)?
+            let mut result = 0u8
+            for k in 0u64 .. 6 {
+                if table[k] != 0 {
+                    result |= 1u8 << int.truncate(k)
+                }
+            }
+            result
+        },
+        Via(_) => fail("prepared JSON form has no via layer"),
+    }
+    masks[id] = 64 | mask
+    Ok(mask)
 }
 
 // Tuples, records and via types can follow a required child without consuming

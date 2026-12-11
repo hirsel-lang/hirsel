@@ -293,7 +293,7 @@ impl<'a> Schema<'a> {
                     .children(variant)
                     .iter()
                     .copied()
-                    .filter(|&child| self.kind(child) != NodeKind::Was)
+                    .filter(|&child| self.kind(child) == NodeKind::Payload)
                     .collect();
                 if payloads.is_empty() {
                     ExternalVariant::Unit(variant_name)
