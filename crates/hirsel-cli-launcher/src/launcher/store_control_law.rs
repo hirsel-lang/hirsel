@@ -77,7 +77,7 @@ cat aborted
                     horizon: Vec::new(),
                     recipe: Some([0x22; 32]),
                     opening_recipe: Some([0x11; 32]),
-                    opening_generation: [0; 32],
+                    opening_generation: [0x33; 32],
                 },
             ),
             recording: None,
@@ -100,11 +100,12 @@ cat aborted
                 .any(|e| matches!(e, Event::Placed(c, HostReply::Opened(_)) if c == &control))
         });
         let input = fs::read_to_string(work.join("control-input")).unwrap();
-        // Two Some(byte-list) fields, in candidate-then-installed order.
+        // Two Some(byte-list) fields in candidate-then-installed order, then opening_generation.
         assert!(input.ends_with(&format!(
-            "0100000020000000{}0100000020000000{}",
+            "0100000020000000{}0100000020000000{}{}",
             "22".repeat(32),
             "11".repeat(32),
+            "33".repeat(32),
         )));
         let waiting = TcpStream::connect(addr).unwrap();
         rig.ask(Request::SelectServing(control.clone(), 1));

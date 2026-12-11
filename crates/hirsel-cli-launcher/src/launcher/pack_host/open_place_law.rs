@@ -437,7 +437,7 @@ fn packed_open_place_serves(backend: &str, optimize: bool) {
             order(
                 &mut host,
                 runtime,
-                Order::Start(Box::new(start)),
+                Order::Start(Box::new(start.clone())),
                 &[
                     control.as_raw_fd(),
                     front.as_raw_fd(),
@@ -480,6 +480,11 @@ fn packed_open_place_serves(backend: &str, optimize: bool) {
             assert_eq!(notice(&mut launcher), Notice::Drain(child.clone()));
             write_message(&mut life, &HostCommand::Drain.encode(), &[]).unwrap();
             assert_eq!(notice(&mut launcher), Notice::Ended(child, Status::Code(0)));
+            if backend == "cranelift" {
+                attested_generation_law::check_attested_generation(
+                    &mut host, runtime, &mut launcher, start, work.path(),
+                );
+            }
         })
         .unwrap();
     })
@@ -489,7 +494,7 @@ fn packed_open_place_serves(backend: &str, optimize: bool) {
 pub(super) fn status_route(front: &mut UnixStream) -> u64 {
     let (routes, _) = read_message(front).unwrap();
     let mut routes = Reader::new(&routes);
-    assert_eq!(routes.u32().unwrap(), 0);
+    assert_eq!(routes.u32().unwrap(), 23); // Routes.
     let mut status_route = None;
     for key in 0..routes.u32().unwrap() {
         let (method, path) = (routes.string().unwrap(), routes.string().unwrap());
@@ -612,3 +617,6 @@ fn listed(code: &Path, root: ContentHash) -> hirsel_core_ir::release_recipe::Obj
             .len(),
     }
 }
+
+#[path = "attested_generation_law.rs"]
+mod attested_generation_law;

@@ -886,3 +886,411 @@ fn serving_bucket_cutover_under_horizon(
     let _ = task.cancel_join(take server)
     Ok(())
 }
+
+@test
+fn serving_open_and_restore_attested_generation_laws(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), store.Error] waits {
+    let n = 1048576u64
+    let gen_a: Inline[u8, 32] = [0x73u8; 32]
+    let gen_b: Inline[u8, 32] = [0x74u8; 32]
+    let gen_zero: Inline[u8, 32] = [0u8; 32]
+    let opts = store.writer_opening(Directory, 268435456, store.default_settings())
+    let fields_for = scoped fn(generation: Inline[u8, 32]) -> ServingFields {
+        let mut f = standalone_fields(launch_env())
+        if generation != [0u8; 32] {
+            f
+                .retention = sim_release_bytes(
+                std.codec.of(),
+                RetentionDelivery(policies: list.new(), recipe: None, generation),
+            )
+        }
+        take f
+    }
+
+    // A prepared Directory activation carries a generation through backup and restore.
+    let dir_nz = triggers.law_directory(d)
+    let mut db = store.open(tasks, dir_nz, c, r, clone(opts))?
+    let mut migrated = false
+    let _ = result
+        .unwrap(head_prepare_for(
+        mut db,
+        Install(fate.none()),
+        true,
+        placed(code.describe(fate_law_r1), n),
+        code.describe(trigger_law_schema),
+        n,
+        tasks,
+        None,
+        fields_for(gen_a),
+        None,
+        mut migrated,
+    ))
+    let v = activation_version(db)?
+    let rec = option.unwrap(release_record(db, v)?)
+    let id_nz = store.identity(db)
+    assert(migrated && restored_release(db)?.generation == gen_a)
+    for sel in [Current(v), Reopen] {
+        let mut m = false
+        let _ = result
+            .unwrap(head_prepare_for(
+            mut db,
+            sel,
+            true,
+            placed(code.describe(fate_law_r1), n),
+            code.describe(trigger_law_schema),
+            n,
+            tasks,
+            None,
+            fields_for(gen_a),
+            None,
+            mut m,
+        ))
+        assert(!m)
+    }
+    for wrong in [gen_b, gen_zero] {
+        let mut m = false
+        let Error(
+            Store(Changed("restore generation")),
+        ) = head_prepare_for(
+            mut db,
+            Current(v),
+            true,
+            placed(code.describe(fate_law_r1), n),
+            code.describe(trigger_law_schema),
+            n,
+            tasks,
+            None,
+            fields_for(wrong),
+            None,
+            mut m,
+        ) else {
+            fail("serving open accepted a mismatched launch generation")
+        }
+        assert(!m)
+    }
+    let check_control = scoped fn(
+        dir: Dir,
+        id: store.StoreId,
+        ver: u64,
+        binding: Bytes,
+        gen: Inline[u8, 32],
+        expected: Inline[u8, 32],
+    ) waits {
+        let selected = StoreControl(
+            activation: ver,
+            store_id: (id.hi, id.lo),
+            binding: clone(binding),
+            allowance: 268435456,
+            n_place: n,
+            witness: None,
+            claim: b"",
+            horizon: list.new(),
+            recipe: None,
+            opening_recipe: None,
+            opening_generation: gen,
+        )
+        let (
+            control,
+            to,
+            from,
+        ) = control_law_start(tasks, disk_backing(dir), d, c, r, selected, false)
+        let reply = result.unwrap(channel.receive(from))
+        if gen == expected {
+            let PlaceOpened(ready) = reply else {
+                fail("StoreControl refused matching opening_generation")
+            }
+            assert(ready.version == ver && (ready.store_hi, ready.store_lo) == selected.store_id)
+        } else {
+            let PlaceRefused("ReleaseMismatch") = reply else {
+                fail("StoreControl accepted mismatched opening_generation")
+            }
+        }
+        let _ = take to
+        result.unwrap(result.unwrap(task.join(take control)))
+    }
+    let backup_nz = triggers.law_directory(d)
+    let job_nz = result.unwrap(store.begin_backup(mut db, backup_nz, backup_law_attempt(11)))
+    let _ = result.unwrap(store.export_copy(take job_nz))
+    store.release_export(mut db, backup_law_attempt(11))
+    store.close(take db)?
+    for generation in [gen_b, gen_zero, gen_a] {
+        check_control(dir_nz, id_nz, v, rec.binding, generation, gen_a)
+    }
+
+    let plan_dir = triggers.law_directory(d)
+    let mut attempt_nz: Inline[u8, 16] = [0u8; 16]
+    let raw_attempt = backup_law_attempt(11)
+    for i in 0u64 .. 16 {
+        attempt_nz[i] = raw_attempt[i]
+    }
+    let DirectoryForkAnswer(
+        outcome: ForkSelected(plan_nz),
+        ..,
+    ) = run_directory_fork(
+        backup_nz,
+        plan_dir,
+        c,
+        r,
+        tasks,
+        DirectoryForkJob(
+            generation: 1,
+            resident: 268435456,
+            capture: 268435456,
+            reseal: 268435456,
+            step: SelectFork(id_nz, Latest, attempt_nz),
+        ),
+    ) else {
+        fail("SelectFork did not resolve nonzero-generation backup")
+    }
+    assert(plan_nz.point.generation == gen_a)
+    let mut bad_gen_plan = clone(plan_nz)
+    bad_gen_plan.point.generation = gen_b
+    let DirectoryForkAnswer(
+        outcome: PinnedForkRefusal(_, UnheldGeneration),
+        ..,
+    ) = run_directory_fork(
+        backup_nz,
+        triggers.law_directory(d),
+        c,
+        r,
+        tasks,
+        DirectoryForkJob(
+            generation: 1,
+            resident: 268435456,
+            capture: 268435456,
+            reseal: 268435456,
+            step: FoundFork(bad_gen_plan),
+        ),
+    ) else {
+        fail("FoundFork with wrong generation did not refuse UnheldGeneration")
+    }
+    let mut bad_bind_plan = clone(plan_nz)
+    bad_bind_plan.point.binding = [0x99u8; 32]
+    let DirectoryForkAnswer(
+        outcome: PinnedForkRefusal(_, UnheldBinding),
+        ..,
+    ) = run_directory_fork(
+        backup_nz,
+        triggers.law_directory(d),
+        c,
+        r,
+        tasks,
+        DirectoryForkJob(
+            generation: 1,
+            resident: 268435456,
+            capture: 268435456,
+            reseal: 268435456,
+            step: FoundFork(bad_bind_plan),
+        ),
+    ) else {
+        fail("FoundFork with wrong binding did not refuse UnheldBinding")
+    }
+    let child_nz = triggers.law_directory(d)
+    let DirectoryForkAnswer(
+        outcome: ForkVerified(verified_nz, _),
+        ..,
+    ) = run_directory_fork(
+        backup_nz,
+        child_nz,
+        c,
+        r,
+        tasks,
+        DirectoryForkJob(
+            generation: 1,
+            resident: 268435456,
+            capture: 268435456,
+            reseal: 268435456,
+            step: FoundFork(plan_nz),
+        ),
+    ) else {
+        fail("FoundFork did not verify nonzero-generation child")
+    }
+    assert(verified_nz.point.generation == gen_a)
+    let mut reopened_child = store.open(tasks, child_nz, c, r, clone(opts))?
+    let mut child_m = false
+    let _ = result
+        .unwrap(head_prepare_for(
+        mut reopened_child,
+        Current(v),
+        true,
+        placed(code.describe(fate_law_r1), n),
+        code.describe(trigger_law_schema),
+        n,
+        tasks,
+        None,
+        fields_for(gen_a),
+        None,
+        mut child_m,
+    ))
+    let Error(
+        Store(Changed("restore generation")),
+    ) = head_prepare_for(
+        mut reopened_child,
+        Current(v),
+        true,
+        placed(code.describe(fate_law_r1), n),
+        code.describe(trigger_law_schema),
+        n,
+        tasks,
+        None,
+        fields_for(gen_zero),
+        None,
+        mut child_m,
+    ) else {
+        fail("restored child accepted assetless serving open")
+    }
+    store.close(take reopened_child)?
+
+    // The assetless generation is also an exact match.
+    let dir_z = triggers.law_directory(d)
+    let mut db_z = store.open(tasks, dir_z, c, r, clone(opts))?
+    let mut mz = false
+    let _ = result
+        .unwrap(head_prepare_for(
+        mut db_z,
+        Install(fate.none()),
+        true,
+        placed(code.describe(fate_law_r1), n),
+        code.describe(trigger_law_schema),
+        n,
+        tasks,
+        None,
+        fields_for(gen_zero),
+        None,
+        mut mz,
+    ))
+    let vz = activation_version(db_z)?
+    let rec_z = option.unwrap(release_record(db_z, vz)?)
+    let id_z = store.identity(db_z)
+    assert(restored_release(db_z)?.generation == gen_zero)
+    let _ = result
+        .unwrap(head_prepare_for(
+        mut db_z,
+        Current(vz),
+        true,
+        placed(code.describe(fate_law_r1), n),
+        code.describe(trigger_law_schema),
+        n,
+        tasks,
+        None,
+        fields_for(gen_zero),
+        None,
+        mut mz,
+    ))
+    let Error(
+        Store(Changed("restore generation")),
+    ) = head_prepare_for(
+        mut db_z,
+        Current(vz),
+        true,
+        placed(code.describe(fate_law_r1), n),
+        code.describe(trigger_law_schema),
+        n,
+        tasks,
+        None,
+        fields_for(gen_a),
+        None,
+        mut mz,
+    ) else {
+        fail("assetless store accepted nonzero serving generation")
+    }
+    store.close(take db_z)?
+    for generation in [gen_a, gen_zero] {
+        check_control(dir_z, id_z, vz, rec_z.binding, generation, gen_zero)
+    }
+
+    // A mismatched Bucket open leaves the HORIZON head unchanged.
+    let s = s3.bucket.start(tasks, c, s3.bucket.spec(20u64))
+    let mut bdb = fate_bucket_open(s, tasks, r, "s3.test", true)?
+    let mut b_fields = standalone_fields(launch_env())
+    let p1 = retention_law_policy(r, 1, 9)
+    let b_recipe = trigger_scan_law_bytes(32, 11u8)
+    b_fields
+        .retention = sim_release_bytes(
+        std.codec.of(),
+        RetentionDelivery(policies: [clone(p1)], recipe: Some(clone(b_recipe)), generation: gen_a),
+    )
+    let mut bm = false
+    let _ = result
+        .unwrap(head_prepare_for(
+        mut bdb,
+        Install(fate.none()),
+        true,
+        placed(code.describe(fate_law_r1), n),
+        code.describe(trigger_law_schema),
+        n,
+        tasks,
+        None,
+        b_fields,
+        None,
+        mut bm,
+    ))
+    let bv = activation_version(bdb)?
+    let brec = option.unwrap(release_record(bdb, bv)?)
+    let bid = store.identity(bdb)
+    let btick = store.checkpoint(mut bdb)?
+    store.durable(mut bdb, btick)?
+    store.close(take bdb)?
+    let mut reading = fate_bucket_client(s.endpoint, s.time, tasks, r, "s3.test")?
+    let mut head_before: Bytes = list.with_capacity(store.history.HISTORY_HEAD_ROOM)
+    let due = s3.deadline_after_ms(reading, 30000)
+    let _ = result.unwrap(store.history.history_fetch_head(mut reading, mut head_before, due))
+    let mut bad_open = fate_bucket_options(false)
+    bad_open.expect = Some(bid)
+    bad_open.activation = Some(bv)
+    serve_open_retention(
+        mut bad_open,
+        clone(brec.binding),
+        sim_release_bytes(
+            std.codec.of(),
+            RetentionDelivery(
+                policies: [clone(p1)],
+                recipe: Some(clone(b_recipe)),
+                generation: gen_b,
+            ),
+        ),
+    )?
+    let bad_auth = store.object_authority(
+        fate_bucket_client(s.endpoint, s.time, tasks, r, "s3.test")?,
+        "bucket",
+        30000,
+    )
+    let Error(
+        store.Refusal(error: Changed("restore generation"), ..),
+    ) = store.open_authority(tasks, take bad_auth, s.time, r, bad_open) else {
+        fail("Bucket HORIZON open accepted mismatched generation")
+    }
+    let mut head_after: Bytes = list.with_capacity(store.history.HISTORY_HEAD_ROOM)
+    let due = s3.deadline_after_ms(reading, 30000)
+    let _ = result.unwrap(store.history.history_fetch_head(mut reading, mut head_after, due))
+    assert(head_after == head_before)
+    let mut ok_open = fate_bucket_options(false)
+    ok_open.expect = Some(bid)
+    ok_open.activation = Some(bv)
+    serve_open_retention(
+        mut ok_open,
+        clone(brec.binding),
+        sim_release_bytes(
+            std.codec.of(),
+            RetentionDelivery(
+                policies: [clone(p1)],
+                recipe: Some(clone(b_recipe)),
+                generation: gen_a,
+            ),
+        ),
+    )?
+    let ok_auth = store.object_authority(
+        fate_bucket_client(s.endpoint, s.time, tasks, r, "s3.test")?,
+        "bucket",
+        30000,
+    )
+    let ok_db = store.open_authority(tasks, take ok_auth, s.time, r, ok_open)
+        ?=> |store.Refusal(error: take problem, ..)| take problem
+    store.close(take ok_db)?
+
+    Ok(())
+}
