@@ -1,4 +1,4 @@
-use super::{COMPLETION_READY, FILE_READY, INTEREST, Uring, WAKE};
+use super::{COMPLETION_READY, INTEREST, Uring, WAKE};
 use crate::ready::{Event, Ready};
 use io_uring::{cqueue, opcode, squeue, types};
 use std::{
@@ -11,7 +11,7 @@ use std::{
 pub(super) const REMOVE: u64 = 1 << 62;
 
 fn is_ring_event(tag: u64) -> bool {
-    matches!(tag, COMPLETION_READY | FILE_READY)
+    tag == COMPLETION_READY
 }
 
 pub(in crate::reactor) struct Watch {
@@ -46,7 +46,7 @@ impl Watches {
 
     fn id(&mut self, tag: u64) -> io::Result<u64> {
         let id = self.next + 1;
-        if id == REMOVE {
+        if id == super::recv::RECV {
             return Err(io::Error::from_raw_os_error(libc::ENOSPC));
         }
         self.next = id;

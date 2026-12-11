@@ -1,10 +1,9 @@
 //! The io_uring backend of a [`Poller`](super::Poller): one ring per owner,
 //! its mailbox, and the multishot polls of its watched descriptors.
 use super::{
-    Backend, PollEvents, Poller, REGISTER_SEND_MSG_RING, ReactorPlan, Turn, WAKE, sys::INTEREST,
-    transmit,
+    Backend, COMPLETION_READY, PollEvents, Poller, REGISTER_SEND_MSG_RING, REMOVED, ReactorPlan,
+    Turn, WAKE, sys::INTEREST, transmit,
 };
-use super::{COMPLETION_READY, FILE_READY};
 use crate::ready::{Event, Ready};
 use std::{
     collections::VecDeque,
@@ -14,11 +13,12 @@ use std::{
 };
 mod completion;
 mod file;
-pub use file::{FileBuffer, FileBuffers, FileRequest, FileRing};
+pub use file::{FileBuffer, FileBuffers, FileIssuer, FileRequest, FileRing};
 pub(super) mod recv;
 mod ring;
 mod watch;
 use completion::Completion;
+use file::{CompletedFiles, FILE, FileQueue};
 use ring::Ring;
 use watch::{REMOVE, Watches};
 
@@ -73,7 +73,9 @@ pub(super) struct Uring {
     /// The kernel runs SEND_ZC.
     pub(super) zc: bool,
     pub(super) completion: Completion,
-    files: std::sync::OnceLock<FileRing>,
+    /// One-shot file ops sharing `self.ring` directly (no `eventfd` bounce).
+    /// Lock before `sq`.
+    pub(super) files: FileQueue,
     #[cfg(test)]
     pub(super) refuse_submit: std::sync::atomic::AtomicBool,
 }
@@ -196,6 +198,7 @@ impl Uring {
         use io_uring::opcode;
         let unsupported = || io::Error::from(io::ErrorKind::Unsupported);
         let ring = Ring::new(plan.sq_entries, plan.readiness_cq, true)?;
+        ring.iowq_max_workers(plan.iowq_bounded, plan.iowq_unbounded)?;
         if !ring.supports(&[
             opcode::Send::CODE,
             opcode::AsyncCancel::CODE,
@@ -213,6 +216,7 @@ impl Uring {
         }
         let zc = ring.supports(&[opcode::SendZc::CODE])?;
         let completion = Completion::open(plan, zc)?;
+        let files = FileQueue::new(plan.sq_entries)?;
         // A send notification can arrive while the owner waits on the
         // readiness ring. Signal an eventfd when the CQ advances so a pending
         // notification remains visible until the readiness ring takes it.
@@ -227,7 +231,7 @@ impl Uring {
             tx: Mutex::default(),
             zc,
             completion,
-            files: std::sync::OnceLock::new(),
+            files,
             #[cfg(test)]
             refuse_submit: std::sync::atomic::AtomicBool::new(false),
         };
@@ -268,16 +272,13 @@ impl Uring {
     }
 
     pub(super) fn due(&self) -> bool {
-        queue_due(&self.ring, &self.sq)
-            || self.watches().due()
-            || self.completion.due()
-            || self.files.get().is_some_and(FileRing::due)
+        queue_due(&self.ring, &self.sq) || self.watches().due() || self.completion.due()
     }
 
     pub(super) fn enter(&self, timeout_ns: Option<u64>) {
         let refused = self.refused_submit();
         self.completion.enter(refused);
-        let timeout_ns = if self.completion.due() || self.files.get().is_some_and(FileRing::due) {
+        let timeout_ns = if self.completion.due() {
             Some(0)
         } else {
             timeout_ns
@@ -293,28 +294,30 @@ impl Uring {
     pub(super) fn wait(&self, out: &mut [Event], timeout_ns: Option<u64>) -> io::Result<usize> {
         let dropped = self.ring.dropped();
         self.completion.check_dropped()?;
+        self.files.check_dropped(dropped)?;
         let limit = self.plan.completions as usize;
         let mut remaining = limit;
         let mut completion_left = limit;
-        let files = self.files.get();
-        let completed_files = files.map_or(Ok(0), |files| files.drive(false))?;
         let n = self.completion.reap(self, out, &mut completion_left);
+        let mut completed_files = CompletedFiles::new();
         let mut watches = self.watches();
         watches.recover_if_dropped(dropped);
         self.fail_receives_if_dropped(dropped);
-        let n = n + self.reap(&mut watches, &mut out[n..], &mut remaining)?;
+        let n = n + self.reap(
+            &mut watches,
+            &mut out[n..],
+            &mut remaining,
+            &mut completed_files,
+        )?;
         let recovering = watches.submit_recovery(self)?;
         drop(watches);
+        completed_files.finish();
+        self.files.maybe_unregister(&self.ring)?;
         self.trim();
         // Kept transmit slots are freed by a later turn, so do not sleep
         // past their trim.
         let trim_ns = transmit::TRIM.as_nanos() as u64;
-        let timeout_ns = if n != 0
-            || completed_files != 0
-            || remaining < limit
-            || completion_left == 0
-            || recovering
-        {
+        let timeout_ns = if n != 0 || remaining < limit || completion_left == 0 || recovering {
             Some(0)
         } else if self.tx_kept() && timeout_ns.is_none_or(|ns| ns > trim_ns) {
             Some(trim_ns)
@@ -322,16 +325,79 @@ impl Uring {
             timeout_ns
         };
         self.enter(timeout_ns);
-        if let Some(files) = files {
-            files.drive(false)?;
-        }
         if n != 0 {
             return Ok(n);
         }
+        let dropped = self.ring.dropped();
+        self.completion.check_dropped()?;
+        self.files.check_dropped(dropped)?;
         let n = self.completion.reap(self, out, &mut completion_left);
-        let n = n + self.reap(&mut self.watches(), &mut out[n..], &mut remaining)?;
+        let mut watches = self.watches();
+        watches.recover_if_dropped(dropped);
+        self.fail_receives_if_dropped(dropped);
+        let n = n + self.reap(
+            &mut watches,
+            &mut out[n..],
+            &mut remaining,
+            &mut completed_files,
+        )?;
+        let _ = watches.submit_recovery(self)?;
+        drop(watches);
+        completed_files.finish();
+        self.files.maybe_unregister(&self.ring)?;
         self.trim();
         Ok(n)
+    }
+
+    pub(super) fn file_issuer(&self) -> FileIssuer<'_> {
+        FileIssuer::new(&self.ring, &self.files)
+    }
+
+    /// # Safety
+    /// The caller owns this slot and pins `request` and its operands until completion.
+    pub(super) unsafe fn submit_file(&self, request: &FileRequest) {
+        // SAFETY: caller upholds request pinning and single-completion contract.
+        unsafe { self.files.queue_to_mailbox(&self.sq, request) };
+    }
+
+    /// Drain all pending file callbacks and release registered file buffers.
+    pub(super) fn drain_files(&self) -> io::Result<()> {
+        let mut out = [Event::EMPTY; 32];
+        let mut completed_files = CompletedFiles::new();
+        while self.files.has_pending() {
+            let dropped = self.ring.dropped();
+            self.files.check_dropped(dropped)?;
+            let mut remaining = self.plan.completions as usize;
+            let mut watches = self.watches();
+            watches.recover_if_dropped(dropped);
+            self.fail_receives_if_dropped(dropped);
+            let _ = self.reap(&mut watches, &mut out, &mut remaining, &mut completed_files)?;
+            let _ = watches.submit_recovery(self)?;
+            drop(watches);
+            completed_files.finish();
+            if !self.files.has_pending() {
+                break;
+            }
+            let timeout = if remaining < self.plan.completions as usize {
+                Some(0)
+            } else {
+                None
+            };
+            match enter_queue(&self.ring, &self.sq, timeout, false) {
+                Ok(_) => {}
+                Err(e) if e.raw_os_error() == Some(libc::EBADR) => self.recover_watches(),
+                Err(e)
+                    if matches!(
+                        e.raw_os_error(),
+                        Some(libc::EINTR | libc::EBUSY | libc::EAGAIN)
+                    ) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        if self.files.has_registered() && self.ring.taskrun() {
+            let _ = enter_queue(&self.ring, &self.sq, Some(0), false);
+        }
+        self.files.unregister_all(&self.ring)
     }
 
     /// Translate posted completions into `(tag, flags)` events. A poll that
@@ -344,6 +410,7 @@ impl Uring {
         watches: &mut Watches,
         out: &mut [Event],
         remaining: &mut usize,
+        completed_files: &mut CompletedFiles,
     ) -> io::Result<usize> {
         let mut n = 0;
         while *remaining != 0 && n < out.len() {
@@ -355,8 +422,16 @@ impl Uring {
             let data = cqe.user_data();
             let (tag, flags) = match data {
                 WAKE => (WAKE, Ready::READABLE),
+                REMOVED => continue,
                 data if data & REMOVE != 0 => {
                     watches.removed(data & !REMOVE, cqe.result())?;
+                    continue;
+                }
+                data if data & FILE != 0 => {
+                    let node = self
+                        .files
+                        .complete_to_mailbox((data & !FILE) as usize, &self.sq);
+                    completed_files.push(node, cqe.result());
                     continue;
                 }
                 data if data & recv::RECV != 0 => {
@@ -370,7 +445,7 @@ impl Uring {
                     let Some(tag) = watches.polled(self, cqe)? else {
                         continue;
                     };
-                    if res <= 0 || matches!(tag, COMPLETION_READY | FILE_READY) {
+                    if res <= 0 || tag == COMPLETION_READY {
                         continue;
                     }
                     (tag, Ready::from_poll_mask(res as u32))
@@ -461,54 +536,33 @@ impl Poller {
 impl Poller {
     /// Drain all file callbacks on the worker before its issuer thread exits.
     pub fn drain_files(&self) -> io::Result<()> {
-        if let Backend::Uring(owner) = &self.backend
-            && let Some(files) = owner.files.get()
-        {
-            files.drain()?;
+        if let Backend::Uring(owner) = &self.backend {
+            let _turn = self.events.lock().unwrap_or_else(|e| e.into_inner());
+            owner.drain_files()?;
         }
         Ok(())
     }
 
-    /// Create the slot's file ring on its issuing worker. The readiness ring
-    /// watches its work eventfd while the worker sleeps.
+    /// Borrow the slot's file-buffer registration and write SQE builder on its
+    /// shared `Uring`.
     ///
     /// # Safety
-    /// Only the slot owner may initialize its file issuer.
-    pub unsafe fn file_ring(&self) -> io::Result<&FileRing> {
+    /// Only the slot owner may register buffers or issue file writes on this ring.
+    pub unsafe fn file_issuer(&self) -> io::Result<FileIssuer<'_>> {
         let Backend::Uring(owner) = &self.backend else {
             return Err(io::Error::from(io::ErrorKind::Unsupported));
         };
-        if let Some(files) = owner.files.get() {
-            return Ok(files);
-        }
-        let files = FileRing::with_workers(
-            owner.plan.sq_entries,
-            owner.plan.iowq_bounded,
-            owner.plan.iowq_unbounded,
-        )?;
-        let fd = files.work_event()?;
-        // Only the slot owner initializes its file issuer.
-        owner.add(FILE_READY, Arc::new(fd))?;
-        owner
-            .files
-            .set(files)
-            .map_err(|_| io::Error::from_raw_os_error(libc::EBUSY))?;
-        Ok(owner.files.get().unwrap())
+        Ok(owner.file_issuer())
     }
 
     /// # Safety
     /// The running slot pins the request and its operands until the callback.
     pub unsafe fn submit_file(&self, request: *const FileRequest) -> bool {
-        if !matches!(self.backend, Backend::Uring(_)) {
+        let Backend::Uring(owner) = &self.backend else {
             return false;
-        }
-        match unsafe { self.file_ring() } {
-            // SAFETY: the caller owns this slot and pins every operand.
-            Ok(files) => unsafe { files.queue(&*request) },
-            Err(e) => unsafe {
-                FileRequest::finish(request, -e.raw_os_error().unwrap_or(libc::EIO))
-            },
-        }
+        };
+        // SAFETY: the caller owns this slot and pins every operand until completion.
+        unsafe { owner.submit_file(&*request) };
         true
     }
 }

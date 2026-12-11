@@ -1,18 +1,27 @@
-//! File SQEs have one issuer. A unit lends its request to the issuer until
-//! its callback. Requests past the ring depth wait on their own parked stacks.
+//! File SQEs have one issuer. Pool slots submit directly onto their readiness
+//! `Uring` (zero `eventfd` bounce); tied threads own a standalone [`FileRing`].
+//! Requests past the ring depth wait on their own parked stacks.
 use super::ring::{Mapping, Ring};
 use io_uring::{opcode, squeue, types};
 use std::{
-    cell::{Cell, RefCell},
+    cell::Cell,
     io,
-    os::fd::{AsRawFd, OwnedFd, RawFd},
+    mem::MaybeUninit,
+    os::fd::RawFd,
     ptr,
     sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread::{self, ThreadId},
 };
+
+/// Completion `user_data` bit for one-shot file operations sharing `Uring.ring`.
+/// Distinct from `WAKE` (`u64::MAX`), `REMOVED` (`u64::MAX - 1`),
+/// `REMOVE` (`1 << 62`), `RECV` (`1 << 61`), and watch IDs (`1..RECV`).
+pub(super) const FILE: u64 = 1 << 63;
+
+const INLINE_COMPLETIONS: usize = 8;
 
 /// Two page-aligned, independently writable group buffers. Each issuer
 /// keeps the backing mappings alive while its kernel registration exists.
@@ -168,41 +177,344 @@ struct State {
     first: *const FileRequest,
     last: *const FileRequest,
     registered: Option<RegisteredBuffers>,
+    last_dropped: u32,
 }
 
-pub struct FileRing {
-    ring: Ring,
-    owner: ThreadId,
-    state: RefCell<State>,
-}
+// SAFETY: queued requests stay pinned on their callers' stacks until completion
+// on the ring's owner thread; access to `State` is serialized by `FileQueue`.
+unsafe impl Send for State {}
 
-// SAFETY: only the creating thread can borrow state or touch the SQ/CQ.
-// Other threads may observe readiness through the kernel ring flags.
-unsafe impl Sync for FileRing {}
-unsafe impl Send for FileRing {}
-
-impl FileRing {
-    pub fn new(depth: u32) -> io::Result<Self> {
-        Self::with_workers(depth, 2, 1)
+impl State {
+    fn in_flight(&self) -> bool {
+        self.free.len() != self.slots.len()
     }
 
-    pub(super) fn with_workers(depth: u32, bounded: u32, unbounded: u32) -> io::Result<Self> {
+    fn enqueue(&mut self, request: &FileRequest) {
+        let node = ptr::from_ref(request);
+        if self.last.is_null() {
+            self.first = node;
+        } else {
+            // SAFETY: a waiting request is still pinned and only the issuer links it.
+            unsafe { (*self.last).next.set(node) };
+        }
+        self.last = node;
+    }
+
+    fn publish_to_mailbox(&mut self, mailbox: &Mutex<super::Submissions>) {
+        if self.first.is_null() || self.free.is_empty() {
+            return;
+        }
+        let mut pending = mailbox.lock().unwrap_or_else(|e| e.into_inner());
+        while !self.first.is_null() {
+            let Some(slot) = self.free.pop() else {
+                break;
+            };
+            let node = self.first;
+            // SAFETY: queue pins the request until its callback.
+            let request = unsafe { &*node };
+            let entry = request.entry.clone().user_data(FILE | slot as u64);
+            self.slots[slot] = node;
+            self.first = request.next.replace(ptr::null());
+            if self.first.is_null() {
+                self.last = ptr::null();
+            }
+            pending
+                .entries
+                .push_back(super::Submission { entry, _fd: None });
+        }
+    }
+
+    fn publish_to_ring(&mut self, ring: &Ring) {
+        while !self.first.is_null() {
+            let Some(&slot) = self.free.last() else {
+                break;
+            };
+            // SAFETY: queue pins the request until its callback.
+            let request = unsafe { &*self.first };
+            let entry = request.entry.clone().user_data(slot as u64);
+            // SAFETY: only this issuer touches the SQ; the caller pins all operands.
+            if !unsafe { ring.push(&entry) } {
+                break;
+            }
+            self.free.pop();
+            self.slots[slot] = self.first;
+            self.first = request.next.replace(ptr::null());
+            if self.first.is_null() {
+                self.last = ptr::null();
+            }
+        }
+    }
+}
+
+/// Completed file requests collected during a reap turn so their callbacks run
+/// after releasing all reactor locks, without heap allocation on the hot path.
+pub(super) struct CompletedFiles {
+    inline: [MaybeUninit<(*const FileRequest, i32)>; INLINE_COMPLETIONS],
+    inline_len: usize,
+    overflow: Vec<(*const FileRequest, i32)>,
+}
+
+impl CompletedFiles {
+    pub(super) fn new() -> Self {
+        Self {
+            inline: [const { MaybeUninit::uninit() }; INLINE_COMPLETIONS],
+            inline_len: 0,
+            overflow: Vec::new(),
+        }
+    }
+
+    pub(super) fn push(&mut self, node: *const FileRequest, result: i32) {
+        if self.inline_len < INLINE_COMPLETIONS {
+            self.inline[self.inline_len].write((node, result));
+            self.inline_len += 1;
+        } else {
+            self.overflow.push((node, result));
+        }
+    }
+
+    pub(super) fn finish(&mut self) {
+        let inline_len = std::mem::replace(&mut self.inline_len, 0);
+        for slot in &mut self.inline[..inline_len] {
+            // SAFETY: `inline[..inline_len]` was initialized in `push`, and all
+            // reactor locks have been released before waking the request owner.
+            let (node, result) = unsafe { slot.assume_init() };
+            unsafe { FileRequest::finish(node, result) };
+        }
+        for (node, result) in self.overflow.drain(..) {
+            // SAFETY: as above.
+            unsafe { FileRequest::finish(node, result) };
+        }
+    }
+}
+
+/// Per-ring file-op slot table, SQ-full wait list, and fixed-buffer registration.
+pub(in crate::reactor) struct FileQueue {
+    state: Mutex<State>,
+    pending: AtomicUsize,
+    has_registered: AtomicBool,
+}
+
+impl FileQueue {
+    pub(super) fn new(depth: u32) -> io::Result<Self> {
         if depth == 0 || depth > 32768 {
             return Err(io::Error::from_raw_os_error(libc::EINVAL));
         }
-        let ring = Ring::file(depth)?;
-        ring.iowq_max_workers(bounded, unbounded)?;
         let slots = vec![ptr::null(); depth as usize].into_boxed_slice();
         Ok(Self {
-            ring,
-            owner: thread::current().id(),
-            state: RefCell::new(State {
+            state: Mutex::new(State {
                 free: (0..slots.len()).rev().collect(),
                 slots,
                 first: ptr::null(),
                 last: ptr::null(),
                 registered: None,
+                last_dropped: 0,
             }),
+            pending: AtomicUsize::new(0),
+            has_registered: AtomicBool::new(false),
+        })
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(in crate::reactor) fn has_pending(&self) -> bool {
+        self.pending.load(Ordering::Acquire) != 0
+    }
+
+    pub(in crate::reactor) fn has_registered(&self) -> bool {
+        self.has_registered.load(Ordering::Acquire)
+    }
+
+    pub(super) fn check_dropped(&self, dropped: u32) -> io::Result<()> {
+        if dropped == 0 {
+            return Ok(());
+        }
+        let mut state = self.state();
+        if state.last_dropped == dropped {
+            return Ok(());
+        }
+        state.last_dropped = dropped;
+        if state.in_flight() {
+            return Err(io::Error::from_raw_os_error(libc::ENOMEM));
+        }
+        Ok(())
+    }
+
+    /// # Safety
+    /// The caller pins `request`, its callback context, descriptor, and SQE
+    /// operands until completion. A request can be queued only once at a time.
+    pub(super) unsafe fn queue_to_mailbox(
+        &self,
+        mailbox: &Mutex<super::Submissions>,
+        request: &FileRequest,
+    ) {
+        let mut state = self.state();
+        self.pending.fetch_add(1, Ordering::Release);
+        state.enqueue(request);
+        state.publish_to_mailbox(mailbox);
+    }
+
+    pub(super) fn complete_to_mailbox(
+        &self,
+        slot: usize,
+        mailbox: &Mutex<super::Submissions>,
+    ) -> *const FileRequest {
+        let mut state = self.state();
+        let node = std::mem::replace(&mut state.slots[slot], ptr::null());
+        debug_assert!(!node.is_null(), "invalid or duplicate file slot {slot}");
+        state.free.push(slot);
+        self.pending.fetch_sub(1, Ordering::Release);
+        state.publish_to_mailbox(mailbox);
+        node
+    }
+
+    pub(super) fn maybe_unregister(&self, ring: &Ring) -> io::Result<()> {
+        if !self.has_registered() || self.has_pending() {
+            return Ok(());
+        }
+        let mut state = self.state();
+        if !state.in_flight()
+            && state.first.is_null()
+            && state
+                .registered
+                .as_ref()
+                .is_some_and(|b| !b.buffers.owned.load(Ordering::Acquire))
+        {
+            ring.unregister_file_buffers()?;
+            state.registered = None;
+            self.has_registered.store(false, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    pub(super) fn unregister_all(&self, ring: &Ring) -> io::Result<()> {
+        if !self.has_registered() {
+            return Ok(());
+        }
+        let mut state = self.state();
+        if state.registered.is_some() {
+            ring.unregister_file_buffers()?;
+            state.registered = None;
+            self.has_registered.store(false, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    fn write_entry(&self, fd: RawFd, bytes: &[u8], offset: u64) -> squeue::Entry {
+        let len = u32::try_from(bytes.len()).expect("file write exceeds SQE length");
+        if self.has_registered.load(Ordering::Acquire)
+            && let Some(registered) = &self.state().registered
+            && let Some((slot, end)) = registered.buffers.write_range(bytes)
+            && end <= registered.lengths[slot]
+        {
+            return opcode::WriteFixed::new(types::Fd(fd), bytes.as_ptr(), len, slot as u16)
+                .offset(offset)
+                .build();
+        }
+        opcode::Write::new(types::Fd(fd), bytes.as_ptr(), len)
+            .offset(offset)
+            .build()
+    }
+
+    fn register_prefixes(
+        &self,
+        ring: &Ring,
+        buffers: &FileBuffers,
+        mut lengths: [usize; 2],
+    ) -> io::Result<()> {
+        let mut state = self.state();
+        if let Some(current) = &state.registered {
+            if Arc::ptr_eq(&current.buffers, &buffers.0) {
+                for (requested, pinned) in lengths.iter_mut().zip(current.lengths) {
+                    *requested = (*requested).max(pinned);
+                }
+                if lengths == current.lengths {
+                    return Ok(());
+                }
+            }
+            // Queued and in-flight WRITE_FIXED entries still name the old slots.
+            if !state.first.is_null() || state.in_flight() {
+                return Err(io::Error::from_raw_os_error(libc::EBUSY));
+            }
+            ring.unregister_file_buffers()?;
+            state.registered = None;
+            self.has_registered.store(false, Ordering::Release);
+        }
+        let iov = std::array::from_fn::<_, 2, _>(|slot| libc::iovec {
+            iov_base: if lengths[slot] == 0 {
+                ptr::null_mut()
+            } else {
+                buffers.0.maps[slot].base().cast()
+            },
+            iov_len: lengths[slot],
+        });
+        // SAFETY: the issuer retains these mappings until replacement or close.
+        unsafe { ring.register_file_buffers(&iov) }?;
+        state.registered = Some(RegisteredBuffers {
+            buffers: buffers.0.clone(),
+            lengths,
+        });
+        self.has_registered.store(true, Ordering::Release);
+        Ok(())
+    }
+}
+
+/// Borrowed handle to a ring's fixed-buffer registration and write SQE builder
+/// (either a pool slot's shared `Uring` or a tied thread's [`FileRing`]).
+#[derive(Clone, Copy)]
+pub struct FileIssuer<'a> {
+    ring: &'a Ring,
+    files: &'a FileQueue,
+}
+
+impl<'a> FileIssuer<'a> {
+    pub(super) fn new(ring: &'a Ring, files: &'a FileQueue) -> Self {
+        Self { ring, files }
+    }
+
+    /// Choose `WRITE_FIXED` for a borrowed prefix (including a short-write
+    /// remainder) of either registered buffer, and `WRITE` for ordinary bytes.
+    pub fn write_entry(&self, fd: RawFd, bytes: &[u8], offset: u64) -> squeue::Entry {
+        self.files.write_entry(fd, bytes, offset)
+    }
+
+    /// Select this pair on the current issuer. Repeated writes use the same
+    /// registration. A migrating writer can select its pair on the new issuer.
+    pub fn register_buffers(&self, buffers: &FileBuffers) -> io::Result<()> {
+        self.files
+            .register_prefixes(self.ring, buffers, buffers.0.maps.each_ref().map(|m| m.len))
+    }
+
+    /// The Directory writer reserves two large mappings up front. Pin each
+    /// slot only through the last byte the issuer has been asked to write.
+    pub fn register_write(&self, buffers: &FileBuffers, bytes: &[u8]) -> io::Result<()> {
+        let (slot, end) = buffers
+            .0
+            .write_range(bytes)
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        let mut lengths = [0; 2];
+        lengths[slot] = end;
+        self.files.register_prefixes(self.ring, buffers, lengths)
+    }
+}
+
+/// Standalone file ring for a tied (non-pool) thread.
+pub struct FileRing {
+    ring: Ring,
+    owner: ThreadId,
+    files: FileQueue,
+}
+
+impl FileRing {
+    pub fn new(depth: u32) -> io::Result<Self> {
+        let files = FileQueue::new(depth)?;
+        let ring = Ring::file(depth)?;
+        ring.iowq_max_workers(2, 1)?;
+        Ok(Self {
+            ring,
+            owner: thread::current().id(),
+            files,
         })
     }
 
@@ -214,16 +526,13 @@ impl FileRing {
         );
     }
 
-    /// COOP_TASKRUN can leave the CQ empty while the issuer sleeps on the
-    /// readiness ring. Linux signals a registered eventfd as soon as file work
-    /// completes so the readiness wait returns and runs task work.
-    pub(super) fn work_event(&self) -> io::Result<OwnedFd> {
-        let fd = super::super::sys::eventfd()?;
-        self.ring.notify_via(fd.as_raw_fd())?;
-        Ok(fd)
+    pub fn issuer(&self) -> FileIssuer<'_> {
+        self.check_owner();
+        FileIssuer::new(&self.ring, &self.files)
     }
 
-    pub(super) fn due(&self) -> bool {
+    #[cfg(test)]
+    fn due(&self) -> bool {
         self.ring.sq_len() != 0
             || self.ring.cq_len() != 0
             || self.ring.taskrun()
@@ -236,37 +545,10 @@ impl FileRing {
     /// at a time. Its callback may neither unwind nor reenter this ring.
     pub unsafe fn queue(&self, request: &FileRequest) {
         self.check_owner();
-        let mut state = self.state.borrow_mut();
-        let node = ptr::from_ref(request);
-        if state.last.is_null() {
-            state.first = node;
-        } else {
-            // SAFETY: a waiting request is still pinned and only the issuer links it.
-            unsafe { (*state.last).next.set(node) };
-        }
-        state.last = node;
-        self.publish(&mut state);
-    }
-
-    fn publish(&self, state: &mut State) {
-        while !state.first.is_null() {
-            let Some(&slot) = state.free.last() else {
-                break;
-            };
-            // SAFETY: queue pins the request until its callback.
-            let request = unsafe { &*state.first };
-            let entry = request.entry.clone().user_data(slot as u64);
-            // SAFETY: only this issuer touches the SQ; the caller pins all operands.
-            if !unsafe { self.ring.push(&entry) } {
-                break;
-            }
-            state.free.pop();
-            state.slots[slot] = state.first;
-            state.first = request.next.replace(ptr::null());
-            if state.first.is_null() {
-                state.last = ptr::null();
-            }
-        }
+        let mut state = self.files.state();
+        self.files.pending.fetch_add(1, Ordering::Release);
+        state.enqueue(request);
+        state.publish_to_ring(&self.ring);
     }
 
     /// Run one nonblocking flush on an idle issuer. Newly flagged task work
@@ -286,27 +568,22 @@ impl FileRing {
         Ok(())
     }
 
-    /// Submit queued entries and dispatch CQEs in kernel order. A tied
-    /// caller can wait here. A pool worker waits on its readiness descriptor.
+    /// Submit queued entries and dispatch CQEs in kernel order.
     pub fn drive(&self, wait: bool) -> io::Result<usize> {
         self.check_owner();
-        let mut state = self.state.borrow_mut();
-        if state.free.len() == state.slots.len() {
+        if !self.files.has_pending() {
             self.flush_deferred()?;
-            if state
-                .registered
-                .as_ref()
-                .is_some_and(|b| !b.buffers.owned.load(Ordering::Acquire))
-            {
-                self.ring.unregister_file_buffers()?;
-                state.registered = None;
-            }
+            self.files.maybe_unregister(&self.ring)?;
             return Ok(0);
         }
         if self.ring.dropped() != 0 {
             return Err(io::Error::from_raw_os_error(libc::ENOMEM));
         }
-        if self.ring.cq_len() == 0 && (wait || self.due()) {
+        let ring_due = self.ring.sq_len() != 0
+            || self.ring.cq_len() != 0
+            || self.ring.taskrun()
+            || self.ring.overflowed();
+        if self.ring.cq_len() == 0 && (wait || ring_due) {
             match self.ring.submit(u32::from(wait), None) {
                 Ok(_) => {}
                 Err(e)
@@ -318,122 +595,61 @@ impl FileRing {
             }
         }
         let mut completed = 0;
-        // At most one slabful is dispatched per turn before sockets run.
-        // SAFETY: this issuer is the sole reader of the CQ.
-        while let Some(cqe) = unsafe { self.ring.next() } {
-            let slot = cqe.user_data() as usize;
-            let node = std::mem::replace(&mut state.slots[slot], ptr::null());
-            state.free.push(slot);
-            completed += 1;
-            // SAFETY: release the slot before the callback wakes its owner.
-            unsafe { FileRequest::finish(node, cqe.result()) };
+        let mut done = CompletedFiles::new();
+        {
+            let mut state = self.files.state();
+            // SAFETY: this issuer is the sole reader of the CQ.
+            while let Some(cqe) = unsafe { self.ring.next() } {
+                let slot = cqe.user_data() as usize;
+                let node = std::mem::replace(&mut state.slots[slot], ptr::null());
+                state.free.push(slot);
+                self.files.pending.fetch_sub(1, Ordering::Release);
+                completed += 1;
+                done.push(node, cqe.result());
+            }
+            state.publish_to_ring(&self.ring);
         }
-        self.publish(&mut state);
-        if state.free.len() == state.slots.len() {
+        done.finish();
+        if !self.files.has_pending() {
             self.flush_deferred()?;
         }
         Ok(completed)
     }
 
-    /// Choose WRITE_FIXED for a borrowed prefix (including a short-write
-    /// remainder) of either registered buffer, and WRITE for ordinary bytes.
+    /// Choose `WRITE_FIXED` for a borrowed prefix (including a short-write
+    /// remainder) of either registered buffer, and `WRITE` for ordinary bytes.
     pub fn write_entry(&self, fd: RawFd, bytes: &[u8], offset: u64) -> squeue::Entry {
-        self.check_owner();
-        let len = u32::try_from(bytes.len()).expect("file write exceeds SQE length");
-        if let Some(registered) = &self.state.borrow().registered
-            && let Some((slot, end)) = registered.buffers.write_range(bytes)
-            && end <= registered.lengths[slot]
-        {
-            return opcode::WriteFixed::new(types::Fd(fd), bytes.as_ptr(), len, slot as u16)
-                .offset(offset)
-                .build();
-        }
-        opcode::Write::new(types::Fd(fd), bytes.as_ptr(), len)
-            .offset(offset)
-            .build()
+        self.issuer().write_entry(fd, bytes, offset)
     }
 
-    /// Select this pair on the current issuer. Repeated writes use the same
-    /// registration. A migrating writer can select its pair on the new issuer.
+    /// Select this pair on the current issuer.
     pub fn register_buffers(&self, buffers: &FileBuffers) -> io::Result<()> {
-        self.register_prefixes(buffers, buffers.0.maps.each_ref().map(|m| m.len))
+        self.issuer().register_buffers(buffers)
     }
 
-    /// The Directory writer reserves two large mappings up front. Pin each
-    /// slot only through the last byte the issuer has been asked to write.
+    /// Pin each slot only through the last byte the issuer has been asked to write.
     pub fn register_write(&self, buffers: &FileBuffers, bytes: &[u8]) -> io::Result<()> {
-        let (slot, end) = buffers
-            .0
-            .write_range(bytes)
-            .ok_or(io::ErrorKind::InvalidInput)?;
-        let mut lengths = [0; 2];
-        lengths[slot] = end;
-        self.register_prefixes(buffers, lengths)
-    }
-
-    fn register_prefixes(&self, buffers: &FileBuffers, mut lengths: [usize; 2]) -> io::Result<()> {
-        self.check_owner();
-        let mut state = self.state.borrow_mut();
-        if let Some(current) = &state.registered {
-            if Arc::ptr_eq(&current.buffers, &buffers.0) {
-                for (requested, pinned) in lengths.iter_mut().zip(current.lengths) {
-                    *requested = (*requested).max(pinned);
-                }
-                if lengths == current.lengths {
-                    return Ok(());
-                }
-            }
-            // Queued and in-flight WRITE_FIXED entries still name the old slots.
-            if !state.first.is_null() || state.free.len() != state.slots.len() {
-                return Err(io::Error::from_raw_os_error(libc::EBUSY));
-            }
-            self.ring.unregister_file_buffers()?;
-            state.registered = None;
-        }
-        let iov = std::array::from_fn::<_, 2, _>(|slot| libc::iovec {
-            iov_base: if lengths[slot] == 0 {
-                ptr::null_mut()
-            } else {
-                buffers.0.maps[slot].base().cast()
-            },
-            iov_len: lengths[slot],
-        });
-        // SAFETY: the issuer retains these mappings until replacement or close.
-        unsafe { self.ring.register_file_buffers(&iov) }?;
-        state.registered = Some(RegisteredBuffers {
-            buffers: buffers.0.clone(),
-            lengths,
-        });
-        Ok(())
+        self.issuer().register_write(buffers, bytes)
     }
 
     pub fn drain(&self) -> io::Result<()> {
         self.check_owner();
-        while {
-            let state = self.state.borrow();
-            state.free.len() != state.slots.len()
-        } {
+        while self.files.has_pending() {
             self.drive(true)?;
         }
         self.flush_deferred()?;
-        let mut state = self.state.borrow_mut();
-        if state.registered.is_some() {
-            self.ring.unregister_file_buffers()?;
-            state.registered = None;
-        }
-        Ok(())
+        self.files.unregister_all(&self.ring)
     }
 }
 
 impl Drop for FileRing {
     fn drop(&mut self) {
-        let state = self.state.get_mut();
-        let result = if state.free.len() != state.slots.len() {
+        let result = if self.files.has_pending() {
             self.drain()
         } else if thread::current().id() == self.owner {
             self.flush_deferred()
+                .and_then(|()| self.files.unregister_all(&self.ring))
         } else {
-            // Pool workers drain on the issuing thread before handing off teardown.
             return;
         };
         if result.is_err() {
@@ -445,7 +661,7 @@ impl Drop for FileRing {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::fd::{BorrowedFd, IntoRawFd};
+    use std::os::fd::{AsRawFd, BorrowedFd, IntoRawFd};
     use std::os::unix::fs::OpenOptionsExt;
 
     fn overflowed_file_ring() -> FileRing {

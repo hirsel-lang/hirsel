@@ -2,7 +2,10 @@
 //! park while their worker continues to issue and reap other requests.
 #[cfg(hirsel_fault_laws)]
 use super::super::disk_fault::{self, Operation};
-use hirsel_rt_reactor::{FileRequest, file_ring::FileRing};
+use hirsel_rt_reactor::{
+    FileRequest,
+    file_ring::{FileIssuer, FileRing},
+};
 use std::cell::Cell;
 #[cfg(feature = "unit-check")]
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -32,17 +35,18 @@ fn copy_error(e: &io::Error) -> io::Error {
     )
 }
 
-pub fn with_ring<T>(f: impl FnOnce(&FileRing) -> io::Result<T>) -> io::Result<T> {
+pub fn with_ring<T>(f: impl FnOnce(FileIssuer<'_>) -> io::Result<T>) -> io::Result<T> {
     if hirsel_rt_kernel::unit::untied() {
         let poller = hirsel_rt_kernel::units::file_poller().ok_or(io::ErrorKind::Unsupported)?;
         // SAFETY: only the running pool unit can obtain its slot poller here.
-        return f(unsafe { poller.file_ring() }?);
+        return f(unsafe { poller.file_issuer() }?);
     }
     TIED.with(|r| {
         f(r.as_ref()
             .map_err(copy_error)?
             .as_ref()
-            .ok_or(io::ErrorKind::Unsupported)?)
+            .ok_or(io::ErrorKind::Unsupported)?
+            .issuer())
     })
 }
 
@@ -54,36 +58,43 @@ pub fn register_file_buffers(
     with_ring(|ring| ring.register_buffers(buffers))
 }
 
-unsafe fn request(ring: &FileRing, entry: io_uring::squeue::Entry) -> io::Result<i32> {
+unsafe fn submit(entry: io_uring::squeue::Entry) -> io::Result<i32> {
     if hirsel_rt_kernel::units::uses_file_ring() {
         // SAFETY: caller holds operands until completion on the unit's slot.
         return unsafe { hirsel_rt_kernel::units::file_request(entry) };
     }
-    unsafe fn finish(context: *const (), result: i32) {
-        // SAFETY: the issuer retains its stack cell until this callback.
-        unsafe {
-            (*context.cast::<Cell<Option<i32>>>()).set(Some(result));
+    TIED.with(|r| {
+        let ring = r
+            .as_ref()
+            .map_err(copy_error)?
+            .as_ref()
+            .ok_or(io::ErrorKind::Unsupported)?;
+        unsafe fn finish(context: *const (), result: i32) {
+            // SAFETY: the issuer retains its stack cell until this callback.
+            unsafe {
+                (*context.cast::<Cell<Option<i32>>>()).set(Some(result));
+            }
         }
-    }
-    let result = Cell::<Option<i32>>::new(None);
-    let pending = FileRequest::new(entry, (&raw const result).cast(), finish);
-    // SAFETY: the tied issuer waits on this thread with all operands pinned.
-    unsafe { ring.queue(&pending) };
-    let result = loop {
-        if let Some(result) = result.get() {
-            break result;
+        let result = Cell::<Option<i32>>::new(None);
+        let pending = FileRequest::new(entry, (&raw const result).cast(), finish);
+        // SAFETY: the tied issuer waits on this thread with all operands pinned.
+        unsafe { ring.queue(&pending) };
+        let result = loop {
+            if let Some(result) = result.get() {
+                break result;
+            }
+            // An enter failure is not the operation's CQE. Returning would let
+            // the caller release memory the kernel may still be using.
+            if ring.drive(true).is_err() {
+                std::process::abort();
+            }
+        };
+        if result < 0 {
+            Err(io::Error::from_raw_os_error(-result))
+        } else {
+            Ok(result)
         }
-        // An enter failure is not the operation's CQE. Returning would let
-        // the caller release memory the kernel may still be using.
-        if ring.drive(true).is_err() {
-            std::process::abort();
-        }
-    };
-    if result < 0 {
-        Err(io::Error::from_raw_os_error(-result))
-    } else {
-        Ok(result)
-    }
+    })
 }
 
 #[cfg(feature = "unit-check")]
@@ -131,7 +142,7 @@ pub fn write_part(
             #[cfg(feature = "unit-check")]
             let fixed = entry.get_opcode() == u32::from(io_uring::opcode::WriteFixed::CODE);
             // SAFETY: the provider pins fd and bytes until the CQE.
-            let count = unsafe { request(issuer, entry) }?;
+            let count = unsafe { submit(entry) }?;
             #[cfg(feature = "unit-check")]
             if fixed {
                 FIXED_WRITES.set(FIXED_WRITES.get() + 1);
@@ -173,11 +184,7 @@ pub(crate) fn write_syscall(fd: RawFd, bytes: &[u8], offset: Option<i64>) -> io:
 
 /// Close the sole owner of `fd`.
 pub(crate) fn close(fd: RawFd) -> io::Result<()> {
-    if let Some(poller) = hirsel_rt_kernel::units::file_poller()
-        // SAFETY: only the current slot owner has this poller. If setup fails
-        // before submission, the caller still owns the fd and closes it below.
-        && unsafe { poller.file_ring() }.is_ok()
-    {
+    if hirsel_rt_kernel::units::uses_file_ring() {
         let entry = io_uring::opcode::Close::new(io_uring::types::Fd(fd)).build();
         // SAFETY: the entry consumes the sole owned descriptor.
         unsafe { hirsel_rt_kernel::units::file_request(entry) }?;
@@ -280,7 +287,7 @@ pub(crate) fn zero_part(fd: RawFd, iov: &[libc::iovec], at: i64, ring: bool) -> 
         );
         // SAFETY: the provider holds fd and the caller pins the iovecs and
         // what they name until the call's CQE.
-        let result = with_ring(|issuer| unsafe { request(issuer, entry) });
+        let result = unsafe { submit(entry) };
         #[cfg(hirsel_fault_laws)]
         disk_fault::cqe(fault, &result);
         return result.map(|n| n as usize);

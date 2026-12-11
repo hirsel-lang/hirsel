@@ -45,7 +45,7 @@ pub use udp_group::UdpMember;
 pub use uring::{FileEntry, FileRequest};
 pub mod file_ring {
     #[cfg(target_os = "linux")]
-    pub use super::uring::{FileBuffer, FileBuffers, FileRing};
+    pub use super::uring::{FileBuffer, FileBuffers, FileIssuer, FileRing};
 }
 #[cfg(target_os = "linux")]
 use uring::{Uring, msg_ring_wake};
@@ -580,13 +580,12 @@ pub struct SlotPollers {
     choice: Choice,
     here: fn() -> Option<Here>,
 }
-/// The file ring's completion-descriptor tag; poller-owned tags (UDP groups)
-/// stay below it.
+/// The transmit completion ring's eventfd tag; poller-owned tags (UDP groups)
+/// stay below `TIMER`.
 const COMPLETION_READY: u64 = u64::MAX - 2;
-const FILE_READY: u64 = u64::MAX - 3;
 /// Epoll's per-poller one-shot deadline timerfd token.
 #[cfg(target_os = "linux")]
-pub(super) const TIMER: u64 = u64::MAX - 4;
+pub(super) const TIMER: u64 = u64::MAX - 3;
 static SHARED: Mutex<std::sync::Weak<SlotPollers>> = Mutex::new(std::sync::Weak::new());
 
 impl SlotPollers {

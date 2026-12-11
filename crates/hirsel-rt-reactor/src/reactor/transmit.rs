@@ -576,6 +576,10 @@ impl Uring {
 
 impl Drop for Uring {
     fn drop(&mut self) {
+        if (self.files.has_pending() || self.files.has_registered()) && self.drain_files().is_err()
+        {
+            std::process::abort();
+        }
         // With the last poller gone no producer or CQ reader remains. A
         // detached ordinary SEND may still be blocked on an unread socket.
         let pending: Vec<_> = self
