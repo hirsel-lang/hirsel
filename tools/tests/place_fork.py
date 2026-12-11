@@ -191,10 +191,11 @@ def place_fork_law(hirsel, work, backing, *, recorded=False):
             return http_json(f"{http}/{action}", method="POST",
                              headers={f"X-Item-{k}": v for k, v in headers.items()})
 
-        def service(reach):
+        def service(reach, *, wait=True):
             path = re.search(r"(/place/[^/]+)/hirsel$", reach["base"]).group(1)
             group = path.rsplit("/", 1)[-1]
-            wait_ready(addr, prefix=path, on_fail=lambda: diag(group))
+            if wait:
+                wait_ready(addr, prefix=path, on_fail=lambda: diag(group))
             return f"ws://{addr}{path}/hirsel", group
 
         def write(url, value):
@@ -331,12 +332,17 @@ def place_fork_law(hirsel, work, backing, *, recorded=False):
             assert all(role == "expiry" for role, *_ in fork_requests), [
                 r for r in fork_requests if r[0] != "expiry"
             ]
-        child, child_group = service(result)
+        child, child_group = service(result, wait=not is_bucket)
         assert parent_group != child_group
+        # The first Wire upgrade must wake the Bucket fork and read its inherited value.
+        # A readiness probe would issue its own arrivals before the upgrade.
+        try:
+            assert read(child) == "before"
+        except AssertionError as err:
+            raise AssertionError(f"{err}\n{diag(child_group)}") from err
         ids = [run_json(hirsel, env, "status", "--group", g, "--json")["result"]["store_id"]
                for g in (parent_group, child_group)]
         assert all(ids) and ids[0] != ids[1], ids
-        assert read(child) == "before"
         def reclaimed():
             current = usage()
             assert int(current["groups"]) == int(before["groups"]) + 1, current
