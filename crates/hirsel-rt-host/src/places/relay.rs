@@ -20,7 +20,7 @@ const CHUNK: usize = 1 << 16;
 pub(super) fn start(upstream: OwnedFd, pair: u64) -> std::io::Result<OwnedFd> {
     let upstream = UnixStream::from(upstream);
     upstream.set_nonblocking(false)?;
-    let (runner, ours) = UnixStream::pair()?;
+    let (runner, ours) = crate::host::inherited::hub_places_pair()?;
     runner.set_nonblocking(true)?;
     let (up_in, up_out) = (ours.try_clone()?, upstream.try_clone()?);
     std::thread::Builder::new()
