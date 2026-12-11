@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import {getEventListeners, once} from 'node:events';
+import {inspect} from 'node:util';
 import {cp, mkdir, mkdtemp, readFile, writeFile, rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -110,8 +111,8 @@ class Server {
           if(this.placed)for(const _ of f.values[0])this.emit(s,{tag:'Placed',value:{tag:'Ready',value:0}});
         } else if(f.tag==='QueueResume') {
           const {stream,epoch,settled,allocated}=f.value;
-          const name=streamKey(stream), persisted=this.storage.raw.streams[name];
-          assert.equal(persisted.ordered.epoch,epoch,'owner epoch committed before claim');
+          const name=streamKey(stream), persisted=this.storage.raw?.streams[name];
+          if(persisted)assert.equal(persisted.ordered.epoch,epoch,'owner epoch committed before claim');
           const claims=s.claims??=new Map();
           const handle=BigInt(claims.size+1);
           claims.set(handle,{stream,epoch});
@@ -138,11 +139,13 @@ class Server {
             const send_id=s.spentCalls, name=streamKey(claim.stream);
             this.spend(s,send_id,52+item.key.length+length);
             const value={...item,stream:claim.stream,p:item.position,id:item.position};
-            const tx=this.storage.raw.streams[name].ordered;
             if(start.tag==='NumberedStart'){
-              assert.ok(tx.allocated>=value.p,'allocated prefix is durable');
-              const stored=Object.values(this.storage.raw.queue).find(r=>r.queue===tx.token&&!r.retained&&r.position===value.p);
-              assert.deepEqual(stored?.args,item.arg,'immutable request persisted before send');
+              if(this.storage.raw){
+                const tx=this.storage.raw.streams[name].ordered;
+                assert.ok(tx.allocated>=value.p,'allocated prefix is durable');
+                const stored=Object.values(this.storage.raw.queue).find(r=>r.queue===tx.token&&!r.retained&&r.position===value.p);
+                assert.deepEqual(stored?.args,item.arg,'immutable request persisted before send');
+              }
               this.calls.push({frame:value,socket:s,send_id});
               this.onCall?.(value,s);
             } else {
@@ -154,10 +157,12 @@ class Server {
               const key=streamKey(item.stream)+':'+item.p;
               this.spend(s,key,48+item.arg.byteLength+(item.trace.tag==='Some'?25:0));
               this.calls.push({frame:item,socket:s});
-              const pending=this.storage.raw?.streams[streamKey(item.stream)]?.pending;
-              assert(pending,'a send requires a durable pending request');
-              assert.equal(pending.p,item.p);assert.deepEqual(pending.args,item.arg);
-              assert(pending.inflight,'commit_before_send: the send attempt must be durable');
+              if (this.storage.raw) {
+                const pending=this.storage.raw.streams[streamKey(item.stream)]?.pending;
+                assert(pending,'a send requires a durable pending request');
+                assert.equal(pending.p,item.p);assert.deepEqual(pending.args,item.arg);
+                assert(pending.inflight,'commit_before_send: the send attempt must be durable');
+              }
               this.onCall?.(item,s);
             }
             for (const item of local) {
@@ -2391,6 +2396,245 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
     committed.streams[key].next=2n;
     assert.deepEqual(await storage.read(),{...expected,streams:{[key]:{...runtime.emptyStream(),next:1n}}},
       'mutating a written object while a later write is aborted must keep the last commit');
+  };
+  tests.submissions_across_host_operation_never_share_receipt=async()=>{
+    // S3 condition 1: host operations seal submissions so calls on either side never share a receipt.
+    for (const makeStorage of [() => new runtime.MemoryStorage(), () => new Memory()]) {
+      const storage = makeStorage();
+      const order = [];
+      const h = await setup(storage, {prepare: server => {
+        server.onCall = (f, s) => {
+          order.push(f.arg[0]);
+          server.answer(s, f.stream, f.p, f.arg[0] === 99 ? refused('Overloaded') : returned(f.arg[0]));
+        };
+      }});
+      await ready(h);
+      // Warm the queue and create one retained intent so acknowledge() is a real host operation.
+      const failed = h.client.call(want, bytes(99), x => x);
+      assert.deepEqual(await failed, refused('Overloaded'));
+      await settle();
+
+      const a = h.client.call(want, bytes(1), x => x);
+      const b = h.client.call(want, bytes(2), x => x);
+      assert.equal(a.stored, b.stored, 'adjacent submissions on the same queue coalesce');
+
+      const ack = h.client.acknowledge(failed.intent);
+      const c = h.client.call(want, bytes(3), x => x);
+      assert.notEqual(c.stored, b.stored, 'submission after a host operation must not share the prior receipt');
+      await ack;
+      assert.deepEqual(await Promise.all([a, b, c]), [returned(1), returned(2), returned(3)]);
+      assert.deepEqual(order, [99, 1, 2, 3]);
+      h.server.check();
+      await h.client.close();
+    }
+    // Verify storage write boundaries explicitly on async storage with offline submissions.
+    const storage = new Memory();
+    const offline = await setup(storage, {prepare: server => { server.welcome = false; }});
+    const commits = [];
+    storage.afterWrite = state => commits.push(Object.values(state.queue).map(row => row.args[0]));
+    const first = offline.client.call(want, bytes(10), x => x);
+    const second = offline.client.call(want, bytes(11), x => x);
+    const boundary = offline.client.acknowledge(0n);
+    void boundary.catch(() => {});
+    const third = offline.client.call(want, bytes(12), x => x);
+    for (const answer of [first, second, third]) void answer.catch(() => {});
+    assert.equal(first.stored, second.stored);
+    assert.notEqual(third.stored, second.stored);
+    await Promise.all([first.stored, second.stored, third.stored]);
+    assert.deepEqual(commits, [[10, 11], [10, 11, 12]],
+      'submissions separated by an enqueued host operation commit in separate writes');
+    await offline.client.close();
+  };
+  tests.call_never_resolves_synchronously_inside_call=async()=>{
+    // S3 condition 3 + S2 conditions 1 & 2: a call() answer never resolves inside call(),
+    // even with synchronous MemoryStorage and a peer that answers synchronously inside send().
+    const compute = {...want, identity: bytes(2), recovery: {tag: 'None'}};
+    for (const makeStorage of [() => new runtime.MemoryStorage(), () => new Memory()]) {
+      const storage = makeStorage();
+      let inCall = false, publishedInCall = false, syncReply = false;
+      const sendSnapshots = [], publishSnapshots = [];
+      let client;
+      const time = new Time();
+      const server = new Server(codec, storage);
+      const baseSocket = server.socket;
+      const syncSocket = (url, protocols) => {
+        const s = baseSocket(url, protocols);
+        const origSend = s.send;
+        s.send = data => {
+          const frame = codec.decode(data);
+          if (syncReply && frame.tag === 'Call') {
+            for (const start of frame.values[0]) {
+              if (start.tag === 'NumberedStart') {
+                const [, item] = start.values;
+                sendSnapshots.push({position: item.position, arg: item.arg.slice(), read: storage.read()});
+              }
+            }
+          }
+          origSend(data);
+        };
+        return s;
+      };
+      const origEmit = server.emit.bind(server);
+      server.emit = (s, frame) => {
+        if (syncReply && frame.tag === 'Batch') {
+          const data = codec.encode(frame);
+          if (!s.closed) s.onmessage?.({data: data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength)});
+          for (const row of frame.values[6]) s.active.delete(row.send_id);
+          for (const row of frame.values[4]) s.active.delete(streamKey(row.stream) + ':' + row.p);
+          for (const row of frame.values[5]) s.active.delete('local:' + row.id);
+          server.allocate(s);
+          return;
+        }
+        origEmit(s, frame);
+      };
+      server.onCall = (f, s) => server.answer(s, f.stream, f.p, returned(f.arg[0]));
+      server.onLocal = (f, s) => server.emit(s, {tag: 'Batch', values: [1n, {tag: 'Holder'}, 0n, [], [], [{id: f.id, outcome: returned(f.arg[0])}], []]});
+      client = await runtime.Client.open({
+        url: 'ws://scripted', storage, frame: codec, wants: [want, compute], kinds: ['transact', 'compute'],
+        socket: syncSocket, clock: time, credential: async () => credential,
+        onPublication: unit => {
+          if (inCall) publishedInCall = true;
+          if (syncReply && unit.tag === 'Batch' && unit.fates.length) {
+            publishSnapshots.push({fates: unit.fates, read: storage.read()});
+          }
+        },
+      });
+      clients.push(client);
+      await client.whenReady();
+      // Warm queue lease and ordered claim so the next call takes the synchronous fast path.
+      assert.deepEqual(await client.call(want, bytes(1), x => x), returned(1));
+      await settle();
+
+      syncReply = true;
+      inCall = true;
+      const storedAnswer = client.call(want, bytes(42), x => x);
+      const storedState = inspect(storedAnswer);
+      const computeAnswer = client.call(compute, bytes(43), x => x);
+      const computeState = inspect(computeAnswer);
+      inCall = false;
+
+      assert.equal(publishedInCall, false, 'call() must never publish or resolve synchronously inside call()');
+      assert(storedState.includes('<pending>'), `stored call() must return pending promise, got ${storedState}`);
+      assert(computeState.includes('<pending>'), `compute call() must return pending promise, got ${computeState}`);
+      assert.deepEqual(await storedAnswer, returned(42));
+      assert.deepEqual(await computeAnswer, returned(43));
+      await settle();
+
+      // Verify S2 condition 1 (committed before send) and condition 2 (settled before publish) on real MemoryStorage.
+      if (storage instanceof runtime.MemoryStorage) {
+        assert.equal(sendSnapshots.length, 1);
+        const beforeSend = await sendSnapshots[0].read;
+        const [stream] = savedQueues(beforeSend);
+        const [row] = Object.values(beforeSend.queue);
+        assert.equal(stream.ordered.allocated, 1n, 'position allocated in storage before Send');
+        assert.equal(row.intent, storedAnswer.intent, 'intent recorded before Send');
+        assert.equal(row.position, 1n, 'intent position recorded before Send');
+        assert.deepEqual(row.args, bytes(42), 'intent arguments recorded before Send');
+
+        const batchPub = publishSnapshots.find(s => s.fates.some(f => f.intent === storedAnswer.intent));
+        assert(batchPub, 'expected publication for stored intent');
+        const atPublish = await batchPub.read;
+        const [settledStream] = savedQueues(atPublish);
+        const [settledRow] = Object.values(atPublish.queue);
+        assert.equal(settledStream.ordered.settled, 1n, 'Fate settled in storage before publication');
+        assert.deepEqual(settledRow.delivery?.outcome, returned(42), 'delivery recorded in storage before publication');
+
+        const afterReceipt = await storage.read();
+        assert.deepEqual(afterReceipt.queue, {}, 'slot cleared after receipt');
+      }
+      server.check();
+      await client.close();
+    }
+  };
+  tests.memory_storage_public_snapshot_isolation=async()=>{
+    // S2 condition 3 (snapshot isolation for public read/write/patch) & condition 4 (override bypass).
+    const storage = new runtime.MemoryStorage();
+    const streamName = '0'.repeat(31) + '1';
+    const orderKey = '0'.repeat(31) + '2' + '-' + '0'.repeat(16);
+    const subject = bytes(1, 2, 3, 4);
+    const args = bytes(10, 20);
+    const outcomeBytes = bytes(30, 40);
+    const streamRecord = {
+      id: {t: 0n, n: 1n}, caller: {issuer: 2, subject}, next: 0n, retired: false, minter: 2n, sent: true,
+      ordered: {token: 2n, epoch: 1n, genesis: false, history: {hi: 0n, lo: 0n}, branch: 0, allocated: 0n},
+    };
+    const storedRow = {
+      queue: 2n, key: '', order: 0n, intent: 7n, caller: {issuer: 2, subject}, want, args, at: 100, position: 0n,
+      delivery: {unit: 0n, index: 0, epoch: 1n, stream: streamName, outcome: {tag: 'Returned', value: outcomeBytes}},
+      retained: {outcome: {tag: 'Returned', value: outcomeBytes}, deliveryVersion: 5n},
+    };
+    await storage.write({
+      version: 8, installation: 2n, generation: 1n, caller: {issuer: 2, subject},
+      directory: [streamName], streams: {[streamName]: streamRecord}, queue: {},
+    });
+    assert.equal(await storage.patch({installation: 2n, generation: 1n}, {[streamName]: streamRecord}, {[orderKey]: storedRow}), true);
+    // Mutate every object and buffer passed into patch() after it returns.
+    streamRecord.ordered.allocated = 99n;
+    streamRecord.caller.subject[0] = 99;
+    args[0] = 99;
+    outcomeBytes[0] = 99;
+    storedRow.position = 88n;
+
+    const snap1 = await storage.read();
+    assert.equal(snap1.streams[streamName].ordered.allocated, 0n, 'mutating stream passed to patch() must not leak');
+    assert.deepEqual(snap1.streams[streamName].caller.subject, bytes(1, 2, 3, 4));
+    assert.equal(snap1.queue[orderKey].position, 0n, 'mutating row passed to patch() must not leak');
+    assert.deepEqual(snap1.queue[orderKey].args, bytes(10, 20));
+    assert.deepEqual(snap1.queue[orderKey].delivery.outcome.value, bytes(30, 40));
+    assert.deepEqual(snap1.queue[orderKey].retained.outcome.value, bytes(30, 40));
+
+    // Subsequent writes/patches must not mutate a previously read snapshot.
+    const nextStream = {...snap1.streams[streamName], ordered: {...snap1.streams[streamName].ordered, settled: 0n}};
+    assert.equal(await storage.patch({installation: 2n, generation: 1n}, {[streamName]: nextStream}, {[orderKey]: null}), true);
+    assert.equal(snap1.streams[streamName].ordered.settled, undefined, 'later patch must not mutate earlier read() snapshot');
+    assert.equal(snap1.queue[orderKey].position, 0n, 'deleting a row must not mutate earlier read() snapshot');
+
+    // Live MemoryStorage slot-ledger transitions must not mutate an earlier read() snapshot.
+    const liveStorage = new runtime.MemoryStorage();
+    let holdCall;
+    const h = await setup(liveStorage, {prepare: server => {
+      server.onCall = (f, s) => { holdCall = () => server.answer(s, f.stream, f.p, returned(f.arg[0])); };
+    }});
+    await ready(h);
+    const pending = h.client.call(want, bytes(55), x => x);
+    await settle();
+    const whileInFlight = await liveStorage.read();
+    const [inflightStream] = savedQueues(whileInFlight);
+    const [inflightRow] = Object.values(whileInFlight.queue);
+    assert.equal(inflightStream.ordered.allocated, 0n);
+    assert.equal(inflightStream.ordered.settled, undefined);
+    assert.equal(inflightRow.position, 0n);
+    assert.equal(inflightRow.delivery, undefined);
+    // Mutating the read copy must not corrupt the live slot ledger.
+    inflightStream.ordered.allocated = 777n;
+    inflightRow.position = 777n;
+    inflightRow.args[0] = 77;
+    holdCall();
+    assert.deepEqual(await pending, returned(55));
+    await settle();
+    // Previously held snapshot must be untouched by settle/receipt slot transitions.
+    assert.equal(inflightStream.ordered.settled, undefined, 'in-place settle must not mutate held read() stream');
+    assert.equal(inflightRow.delivery, undefined, 'in-place settle must not mutate held read() row');
+    assert.deepEqual((await liveStorage.read()).queue, {});
+    await h.client.close();
+
+    // S2 condition 4: overriding patch() or read() on a MemoryStorage subclass takes the durable path.
+    let patchCalls = 0, readCalls = 0;
+    class SubclassedMemory extends runtime.MemoryStorage {
+      async patch(scope, streams, queue) { patchCalls++; return super.patch(scope, streams, queue); }
+      async read() { readCalls++; return super.read(); }
+    }
+    const subStorage = new SubclassedMemory();
+    const h2 = await setup(subStorage, {prepare: server => {
+      server.onCall = (f, s) => server.answer(s, f.stream, f.p, returned(f.arg[0]));
+    }});
+    await ready(h2);
+    patchCalls = readCalls = 0;
+    assert.deepEqual(await h2.client.call(want, bytes(66), x => x), returned(66));
+    await settle();
+    assert(patchCalls >= 4, `overridden MemoryStorage must use durable patch path, got ${patchCalls}`);
+    assert(readCalls >= 1, `overridden MemoryStorage must use durable read path, got ${readCalls}`);
+    await h2.client.close();
   };
   tests.browser_lock_lifetime_and_strict_commit=async()=>{
     const originalNavigator=Object.getOwnPropertyDescriptor(globalThis,'navigator');

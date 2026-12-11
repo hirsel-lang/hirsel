@@ -4,7 +4,7 @@ import type { Clock } from './browser.js';
 import type { KernelEvent, Transition } from './kernel.js';
 import { type Binding, type Lane, type QueuedCall, type Waiter } from './lanes.js';
 import type { Outcome } from './outcome.js';
-import { type Caller, type Installation, type InstallationScope, type Lease, type QueueEdits, type RetainedOutcome, type Storage, type Stored, type StreamEdits } from './persistence.js';
+import { type Caller, type Installation, type InstallationScope, type Lease, type MemorySlot, type QueueEdits, type RetainedOutcome, type Storage, type Stored, type StreamEdits } from './persistence.js';
 import type { Want } from './protocol/frame.js';
 import type { PendingIntent } from './protocol/step.js';
 import type { Fate } from './publication.js';
@@ -19,6 +19,7 @@ export interface Item {
     withdrawn?: true;
     lane?: Lane;
     local?: bigint;
+    memorySlot?: MemorySlot;
 }
 export interface Queue {
     readonly token: bigint;
@@ -49,13 +50,15 @@ interface Host {
     returnedError?: (want: Want, bytes: Uint8Array) => boolean;
     locked<T>(fn: () => T | Promise<T>): T | Promise<T>;
     patch(streams: StreamEdits, queue: QueueEdits): true | Promise<boolean>;
+    admitMemory(records: readonly Stored[], slots: (MemorySlot | undefined)[]): true | undefined;
     reduce(event: KernelEvent): Transition;
     record(delivery: {
         fate: Fate;
         call?: Waiter;
     }): void;
     withdrawn(): void;
-    enqueue(fn: () => Promise<void>): Promise<void>;
+    enqueue(fn: () => void | Promise<void>): Promise<void>;
+    enqueueVoid(fn: () => void | Promise<void>): void;
     expired(item: Item): Promise<void>;
     timeout(call: QueuedCall): Promise<void>;
     pump(): void;
@@ -100,8 +103,14 @@ export declare class Queues {
     private withdraw;
     private forget;
     settle(edits: Record<string, Stored | null>, key: string | undefined, outcome: Outcome<Uint8Array> | RetainedOutcome, deliveryVersion?: bigint): Item | undefined;
+    settleItem(edits: Record<string, Stored | null>, item: Item | undefined, outcome: Outcome<Uint8Array> | RetainedOutcome, deliveryVersion?: bigint): Item | undefined;
+    retainedFailure(item: Item, outcome: Outcome<Uint8Array> | RetainedOutcome, deliveryVersion?: bigint): {
+        readonly outcome: RetainedOutcome;
+        readonly deliveryVersion?: bigint;
+    } | null | undefined;
     present(items: readonly Item[]): void;
     applySettlement(item: Item, edits: QueueEdits): void;
+    applyMemorySettlement(item: Item, retained: Stored['retained']): void;
     private returnedError;
     publish(item: Item, outcome: Outcome<Uint8Array>, deliveryVersion: bigint): void;
     finish(ended: ReadonlyArray<readonly [Item, Outcome<Uint8Array> | RetainedOutcome, bigint?]>): Promise<void>;

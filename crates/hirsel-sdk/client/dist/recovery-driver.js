@@ -1,7 +1,7 @@
 /**
- * @import {Installation, InstallationRows, InstallationScope, Lease, QueueEdits, Storage, StreamEdits} from './persistence.js'
+ * @import {Installation, InstallationRows, InstallationScope, Lease, MemoryLedger, QueueEdits, Storage, StreamEdits} from './persistence.js'
  */
-import { CorruptState, fresh, installationRows, intact, patchMemory, readInstallationRows, sameCaller, } from './persistence.js';
+import { CorruptState, fresh, installationRows, intact, memoryLedger, patchMemory, readInstallationRows, sameCaller, } from './persistence.js';
 /**
  * @import {Caller} from './protocol/frame.js'
  */
@@ -35,6 +35,28 @@ export class RecoveryDriver {
      */
     acquire(wait) {
         return this.storage.lock('install', wait);
+    }
+    /**
+     * @returns {MemoryLedger | undefined}
+     */
+    ledger() {
+        return this.storage[memoryLedger]?.(this.scope);
+    }
+    /**
+     * @param {ReadonlyMap<number, Lane>} lanes
+     * @param {Caller | null} caller
+     * @returns {MemoryLedger | false | undefined}
+     */
+    currentLedger(lanes, caller) {
+        const ledger = this.storage[memoryLedger]?.(this.scope);
+        if (!ledger)
+            return;
+        for (const { stream } of lanes.values()) {
+            const record = ledger.stream(stream);
+            if (!record || !sameCaller(record.caller, caller))
+                return false;
+        }
+        return ledger;
     }
     /**
      * @param {ReadonlyMap<number, Lane>} lanes

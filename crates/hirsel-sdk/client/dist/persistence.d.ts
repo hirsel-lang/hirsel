@@ -99,15 +99,62 @@ export interface InstallationRows {
     intent(key: string): Stored | undefined;
     nextDeliveryUnit(lastGroup: number): bigint;
 }
+export interface MemorySlot {
+    readonly queue: bigint;
+    readonly key: string;
+    readonly order: bigint;
+    readonly intent: bigint;
+    caller: Caller | null;
+    readonly want: Want;
+    readonly args: Uint8Array;
+    readonly at: number;
+    readonly deadlineMs?: number;
+    position?: bigint;
+    sent?: true;
+    delivery?: OwedDelivery;
+    retained?: {
+        readonly outcome: RetainedOutcome;
+        readonly deliveryVersion?: bigint;
+    };
+    readonly epoch: number;
+    live: boolean;
+}
+export interface MemoryIssueEntry {
+    readonly stream: string;
+    readonly slot: MemorySlot;
+    readonly position: bigint;
+    readonly once: boolean;
+    readonly allocate: boolean;
+}
+export interface MemorySettleEntry {
+    readonly slot: MemorySlot;
+    readonly delivery: OwedDelivery;
+    readonly retained?: {
+        readonly outcome: RetainedOutcome;
+        readonly deliveryVersion?: bigint;
+    };
+}
+export interface MemoryLedger {
+    readonly caller: Caller | null;
+    stream(name: string): Readonly<StreamRecord> | undefined;
+    nextDeliveryUnit(lastGroup: number): bigint;
+    slot(queue: bigint, order: bigint, cached?: MemorySlot): MemorySlot | undefined;
+    admit(records: readonly Stored[], slots: (MemorySlot | undefined)[], shareRequest: boolean): void;
+    commitIssue(entries: readonly MemoryIssueEntry[]): void;
+    commitSettle(entries: readonly MemorySettleEntry[], settled: ReadonlyArray<readonly [string, bigint]>, shareRequest: boolean, retiring?: string): void;
+    commitReceipt(slots: readonly MemorySlot[]): void;
+}
 export declare const runMemoryInstallation: unique symbol;
 export declare const patchMemory: unique symbol;
 export declare const readInstallationRows: unique symbol;
+export declare const memoryLedger: unique symbol;
 export interface Storage {
     [patchMemory]?(scope: InstallationScope, streams: StreamEdits, queue: QueueEdits, shareRequest: boolean): boolean | undefined;
     [runMemoryInstallation]?<T>(work: () => T | Promise<T>): {
         value: T | Promise<T>;
     } | undefined;
     [readInstallationRows]?(scope: InstallationScope): InstallationRows | undefined | Promise<InstallationRows | undefined>;
+    [memoryLedger]?(scope: InstallationScope): MemoryLedger | undefined;
     readonly version: number;
     readonly durability?: 'crash';
     readonly discarded?: number;

@@ -34,9 +34,7 @@ const neutralSubprotocol = 'hirsel';
 const bearerEntry = 'hirsel.bearer.';
 function base64url(bytes: Uint8Array): string {
   let binary = '';
-  for (let at = 0; at < bytes.length; at += 8192) {
-    binary += String.fromCharCode(...bytes.subarray(at, at + 8192));
-  }
+  for (let at = 0; at < bytes.length; at += 8192) binary += String.fromCharCode(...bytes.subarray(at, at + 8192));
   return btoa(binary).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '');
 }
 import type {CallItem, Done, Frame, LocalItem, Refusal, Want} from './protocol/frame.js';
@@ -148,14 +146,10 @@ export class Client extends Session implements EventTransport {
         case 'ClearSubscriptions': this.publications.invalidate(); break;
         case 'CloseSocket': {
           const socket = this.socket;
-          this.socket = undefined;
-          this.probe?.stop();
-          this.window = undefined;
-          this.ordered.close();
-          this.absent.clear();
-          this.nextLocal = 0n;
+          this.socket = this.window = undefined;
+          this.probe?.stop(); this.ordered.close(); this.absent.clear(); this.nextLocal = 0n;
           for (const [id, call] of this.local) {
-            if (!call.queue) void this.finishLocal(id, {tag: 'LocallyUnknown'});
+            if (!call.queueItem && !call.queue) void this.finishLocal(id, {tag: 'LocallyUnknown'});
             else { this.local.delete(id); this.queues.lost(call); }
           }
           for (const lane of this.lanes.values()) { lane.abort?.abort(); lane.abort = undefined; }
@@ -246,14 +240,14 @@ export class Client extends Session implements EventTransport {
     try { socket = (this.options.socket ?? openBrowserSocket)(this.options.url, offered); }
     catch { void this.apply({tag: 'Lost', values: [attempt, 1006]}); return; }
     this.socket = socket; socket.binaryType = 'arraybuffer';
-    socket.onopen = () => { void this.enqueue(() => {
+    socket.onopen = () => { this.enqueueVoid(() => {
       if (current(this.phase, {epoch})) this.reduce({tag: 'Demand', value: this.callDemand()});
       return this.complete(attempt, {tag: 'Done'});
     }); };
     const {hard, reserve} = this.kernel.open!;
     const receive = this.inbox.receiver(epoch, this.frameCodec, hard.bytes - reserve.bytes, {
-      schedule: drain => { void this.enqueue(drain).catch(() => {}); },
-      capacity: bytes => { void this.enqueue(() => this.publications.rawCapacity(bytes, epoch)).catch(() => {}); },
+      schedule: drain => { this.enqueueVoid(drain); },
+      capacity: bytes => { this.enqueueVoid(() => this.publications.rawCapacity(bytes, epoch)); },
       frame: frame => this.advance({tag: 'Received', values: [attempt, frame]}),
       invalid: () => this.incompatible(1007, epoch),
       settle: frames => this.publications.receiveAdjacent(frames, epoch),
@@ -272,7 +266,7 @@ export class Client extends Session implements EventTransport {
         this.reduce({tag: 'RetireInstances'});
         this.publications.invalidate();
       }
-      void this.enqueue(() => this.apply({tag: 'Lost', values: [attempt, code]}));
+      this.enqueueVoid(() => this.apply({tag: 'Lost', values: [attempt, code]}));
     };
     // The Close event distinguishes a peer Close from browser status 1006.
     socket.onerror = () => {};
@@ -502,22 +496,36 @@ export class Client extends Session implements EventTransport {
     } else {
       const call = this.queues.waitingCalls(this.calls).find(call => !call.http);
       call?.reject(new WindowRefused(head, max));
-      if (call?.queue) await this.queues.refuse(call, 'WindowRefused');
+      if (call?.queueItem || call?.queue) await this.queues.refuse(call, 'WindowRefused');
       else if (call) this.calls.delete(call);
     }
     this.schedulePump();
   }
-  private async pump(): Promise<void> {
+  private pump(): void | Promise<void> {
     if (this.phase.tag !== 'Ready' || !this.window) return;
     const {epoch} = this.phase, window = this.window;
-    if (this.queues.deadlines.due(this.clock.now())) await this.queues.sweep();
-    await this.ordered.pump(window);
+    const finish = (): void | Promise<void> => {
+      if (this.calls.size === 0 && this.pendingLanes.candidates.size === 0 && !this.hasExpiredLane()) {
+        if (!current(this.phase, {epoch})) return;
+        const update = window.request(this.callDemand(), this.windowCursors);
+        if (update) this.writeFrame(update, epoch);
+        return;
+      }
+      return this.pumpLegacy(epoch, window);
+    };
+    const ordered = () => { const done = this.ordered.pump(window); return done instanceof Promise ? done.then(finish) : finish(); };
+    return this.queues.deadlines.due(this.clock.now()) ? this.queues.sweep().then(ordered) : ordered();
+  }
+  private hasExpiredLane(): boolean {
+    for (const lane of this.lanes.values()) if (lane.call?.deadlineAt !== undefined && expired(lane.call, this.clock.now())) return true;
+    return false;
+  }
+  private async pumpLegacy(epoch: number, window: SendWindow): Promise<void> {
     const queued: QueuedCall[] = [];
     this.calls.appendTo(queued);
     for (const call of queued) {
-      if (call.deadlineAt !== undefined && expired(call, this.clock.now())) {
-        await this.drop(call, {});
-      } else if (call.binding && this.absent.has(call.binding.slot)) {
+      if (call.deadlineAt !== undefined && expired(call, this.clock.now())) await this.drop(call, {});
+      else if (call.binding && this.absent.has(call.binding.slot)) {
         this.calls.delete(call);
         this.publications.record({fate: {intent: call.intent, outcome: gone}, call});
       } else if (!call.http && call.args.length > window.argumentMax) {
@@ -528,10 +536,7 @@ export class Client extends Session implements EventTransport {
         if (!recovered) continue;
         this.calls.delete(call);
         if (recovered.call) this.publications.reject(call, new ClientError('AlreadySending'));
-        else {
-          recovered.call = call;
-          recovered.connectDenied = false;
-        }
+        else { recovered.call = call; recovered.connectDenied = false; }
       }
     }
     for (const lane of this.lanes.values()) {
@@ -544,7 +549,6 @@ export class Client extends Session implements EventTransport {
         queued.filter(call => call.slotIndex !== undefined), window, this.phase);
       if (!current(this.phase, {epoch})) return;
       if (take.length || ready.length) {
-        // A queue keeps its stream while it holds an intent, and no other call takes that stream.
         this.queues.selectLanes(take, this.lanes, free);
         const now = this.keyed.now(), age = this.keyed.retention / 2n - futureSlackMs - BigInt(this.settings.deadlineMs) - 1n;
         const send = async (state?: Installation) => {
@@ -553,12 +557,9 @@ export class Client extends Session implements EventTransport {
         };
         if (this.selection.needsDirectory(this.installationId, now, age)) await this.installation(send);
         else await this.installationLock(send);
-      } else if (local.length > 0) {
-        this.sendCallFrame(epoch, [], local);
-      }
+      } else if (local.length > 0) this.sendCallFrame(epoch, [], local);
     } finally { this.selection.clear(); }
     if (!current(this.phase, {epoch})) return;
-    // Spend existing credit first, then report the remaining demand and return excess.
     const update = window.request(this.callDemand(), this.windowCursors);
     if (update) this.writeFrame(update, epoch);
   }
@@ -567,10 +568,13 @@ export class Client extends Session implements EventTransport {
     this.pumpQueued = true;
     const queued = this.queues.width;
     if (queued > 1) afterTurn(this.enqueuePump);
-    else if (this.window) this.window.flush(this.kernel.pending.size - Number(this.kernel.stored.work) + queued, this.clock, this.enqueuePump);
-    else this.enqueuePump();
+    else if (this.window) {
+      const depth = this.kernel.pending.size - Number(this.kernel.stored.work) + queued;
+      const waiting = this.calls.size + this.pendingLanes.unsent + Math.max(0, queued - this.ordered.inFlight);
+      this.window.flush(depth === 1 && waiting === 0 ? 0 : depth, this.clock, this.enqueuePump);
+    } else this.enqueuePump();
   }
-  private readonly enqueuePump = () => { void this.enqueue(this.runPump); };
+  private readonly enqueuePump = () => { this.enqueueVoid(this.runPump); };
   private readonly runPump = () => { this.pumpQueued = false; return this.pump(); };
   private async dispatch(take: readonly QueuedCall[], free: readonly (Lane | undefined)[], ready: Lane[], state?: Installation): Promise<boolean | undefined> {
     if (this.phase.tag !== 'Ready') return;
@@ -877,7 +881,7 @@ export class Client extends Session implements EventTransport {
     const call = this.local.get(id);
     if (!call) return;
     this.local.delete(id);
-    if (call.queue) await this.queues.refuse(call, outcome.tag === 'Abandoned' || outcome.tag === 'InDoubt' ? {tag: 'LocallyUnknown'} : outcome, deliveryVersion);
+    if (call.queueItem || call.queue) await this.queues.refuse(call, outcome.tag === 'Abandoned' || outcome.tag === 'InDoubt' ? {tag: 'LocallyUnknown'} : outcome, deliveryVersion);
     else this.publications.record({call, fate: {intent: call.intent, outcome, ...(deliveryVersion !== undefined && {deliveryVersion})}});
   }
   private finish(lane: Lane, outcome: Outcome<Uint8Array>, deliveryVersion?: bigint, storedIntent = lane.record.pending?.intent): void {
@@ -901,10 +905,7 @@ export class Client extends Session implements EventTransport {
     await this.dropLane(lane);
   }
   private async dropLane(lane: Lane): Promise<void> {
-    this.lanes.delete(lane.id);
-    this.streams.delete(lane.stream);
-    this.pendingLanes.remove(lane);
-    this.queues.dropped(lane);
+    this.lanes.delete(lane.id); this.streams.delete(lane.stream); this.pendingLanes.remove(lane); this.queues.dropped(lane);
     if (lane.retry !== undefined) this.clock.clear(lane.retry);
     lane.abort?.abort();
     await lane.lease.release();

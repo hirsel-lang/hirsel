@@ -1,6 +1,7 @@
 import {
-  CorruptState, fresh, installationRows, intact, patchMemory, readInstallationRows, sameCaller,
-  type Installation, type InstallationRows, type InstallationScope, type Lease, type QueueEdits, type Storage, type StreamEdits,
+  CorruptState, fresh, installationRows, intact, memoryLedger, patchMemory, readInstallationRows, sameCaller,
+  type Installation, type InstallationRows, type InstallationScope, type Lease, type MemoryLedger, type QueueEdits,
+  type Storage, type StreamEdits,
 } from './persistence.js';
 import type {Caller} from './protocol/frame.js';
 import {intentBytes} from './publication-driver.js';
@@ -9,10 +10,24 @@ import type {Completion, DriverRequest, StepEffect, StreamState} from './protoco
 
 export class RecoveryDriver {
   constructor(private readonly storage: Storage, private readonly scope: InstallationScope,
-    private readonly fence: () => Promise<void>, private readonly shareRequest: boolean) {}
+    private readonly fence: () => Promise<void>, readonly shareRequest: boolean) {}
 
   acquire(wait: boolean): Promise<Lease | null> {
     return this.storage.lock('install', wait);
+  }
+
+  ledger(): MemoryLedger | undefined {
+    return this.storage[memoryLedger]?.(this.scope);
+  }
+
+  currentLedger(lanes: ReadonlyMap<number, Lane>, caller: Caller | null): MemoryLedger | false | undefined {
+    const ledger = this.storage[memoryLedger]?.(this.scope);
+    if (!ledger) return;
+    for (const {stream} of lanes.values()) {
+      const record = ledger.stream(stream);
+      if (!record || !sameCaller(record.caller, caller)) return false;
+    }
+    return ledger;
   }
 
   currentRows(lanes: ReadonlyMap<number, Lane>, caller: Caller | null): InstallationRows | undefined | Promise<InstallationRows | undefined> {

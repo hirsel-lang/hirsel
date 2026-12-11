@@ -6,13 +6,13 @@
  */
 import { Frame } from './protocol/frame.js';
 /**
- * @typedef {{attempt: number; data: unknown[]; bytes: bigint; drain(): Promise<void>}} Incoming
+ * @typedef {{attempt: number; data: unknown[]; bytes: bigint; drain(): void | Promise<void>}} Incoming
  */
 /**
  * @typedef {Extract<Frame, {tag: 'Batch'}>} Batch
  */
 /**
- * @typedef {{ schedule: (drain: () => Promise<void>) => void; frame: (frame: Frame) => Promise<void> | undefined; settle: (frames: readonly Batch[]) => Promise<void>; invalid: () => Promise<void>; capacity: (bytes: bigint) => void }} Receive
+ * @typedef {{ schedule: (drain: () => void | Promise<void>) => void; frame: (frame: Frame) => void | Promise<void>; settle: (frames: readonly Batch[]) => void | Promise<void>; invalid: () => void | Promise<void>; capacity: (bytes: bigint) => void }} Receive
  */
 /**
  * @param {Uint8Array} bytes
@@ -124,17 +124,30 @@ export class Inbox {
              * @type {Batch[]}
              */
             const adjacent = [];
-            const batch = { attempt, data, bytes: 0n, drain: async () => {
+            /**
+             * @type {Incoming}
+             */
+            const batch = { attempt, data, bytes: 0n, drain: () => {
                     if (this.tail === batch)
                         this.seal();
-                    try {
-                        if (this.endedAttempt !== attempt)
-                            await this.drain(data, adjacent, codec, receive);
-                    }
-                    finally {
+                    const finish = () => {
                         this.buffered -= batch.bytes;
                         data.length = adjacent.length = 0;
                         spare = batch;
+                    };
+                    if (this.endedAttempt === attempt) {
+                        finish();
+                        return;
+                    }
+                    try {
+                        const drained = this.drain(data, adjacent, codec, receive);
+                        if (drained instanceof Promise)
+                            return drained.finally(finish);
+                        finish();
+                    }
+                    catch (error) {
+                        finish();
+                        throw error;
                     }
                 } };
             return batch;
@@ -170,10 +183,10 @@ export class Inbox {
      * @param {Batch[]} adjacent
      * @param {Codec<Frame>} codec
      * @param {Receive} receive
-     * @returns {Promise<void>}
+     * @returns {void | Promise<void>}
      */
-    async drain(messages, adjacent, codec, receive) {
-        for (let i = 0; i < messages.length; i++) {
+    drain(messages, adjacent, codec, receive, start = 0) {
+        for (let i = start; i < messages.length; i++) {
             const message = messages[i];
             /**
              * @type {Frame}
@@ -186,10 +199,12 @@ export class Inbox {
                 frame = (codec === Frame ? decodeReplyBatch(bytes) ?? decodeCredit(bytes) : undefined) ?? codec.decode(bytes);
             }
             catch {
-                if (adjacent.length)
-                    await receive.settle(adjacent);
-                await receive.invalid();
-                return;
+                if (adjacent.length) {
+                    const settled = receive.settle(adjacent);
+                    if (settled instanceof Promise)
+                        return settled.then(() => receive.invalid());
+                }
+                return receive.invalid();
             }
             const ordered = frame.tag === 'Batch' && frame.values[6].length > 0;
             if (frame.tag === 'Batch' && !frame.values[3].length && !frame.values[5].length && (ordered
@@ -197,22 +212,38 @@ export class Inbox {
                     (result.value.tag === 'Returned' || result.value.tag === 'Failed'))
                 : frame.values[4].length > 0 && frame.values[4].every(({ outcome }) => outcome.tag === 'Returned' || outcome.tag === 'Failed'))) {
                 if (adjacent.length && ordered !== (adjacent[0].values[6].length > 0)) {
-                    await receive.settle(adjacent);
+                    const settled = receive.settle(adjacent);
+                    if (settled instanceof Promise) {
+                        return settled.then(() => {
+                            adjacent.length = 0;
+                            adjacent.push(frame);
+                            return this.drain(messages, adjacent, codec, receive, i + 1);
+                        });
+                    }
                     adjacent.length = 0;
                 }
                 adjacent.push(frame);
             }
             else {
                 if (adjacent.length) {
-                    await receive.settle(adjacent);
+                    const settled = receive.settle(adjacent);
+                    if (settled instanceof Promise) {
+                        return settled.then(() => {
+                            adjacent.length = 0;
+                            const handled = receive.frame(frame);
+                            return handled instanceof Promise
+                                ? handled.then(() => this.drain(messages, adjacent, codec, receive, i + 1))
+                                : this.drain(messages, adjacent, codec, receive, i + 1);
+                        });
+                    }
                     adjacent.length = 0;
                 }
                 const handled = receive.frame(frame);
-                if (handled)
-                    await handled;
+                if (handled instanceof Promise)
+                    return handled.then(() => this.drain(messages, adjacent, codec, receive, i + 1));
             }
         }
         if (adjacent.length)
-            await receive.settle(adjacent);
+            return receive.settle(adjacent);
     }
 }

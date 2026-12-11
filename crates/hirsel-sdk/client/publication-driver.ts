@@ -42,7 +42,7 @@ interface Session {
   collectAnswers(rows: readonly Done[], version: bigint, seen: Set<Lane>, out: Completion[]): void;
   complete(done: readonly Completion[]): Promise<void>;
   outcomes(rows: readonly Done[], version: bigint): Promise<void>;
-  adjacent(frames: readonly BatchFrame[], publish: (frame: BatchFrame) => boolean | Promise<boolean>): Promise<boolean | undefined>;
+  adjacent(frames: readonly BatchFrame[], publish: (frame: BatchFrame) => boolean | Promise<boolean>): boolean | undefined | Promise<boolean | undefined>;
   handoff(publish: () => boolean): boolean | Promise<boolean>;
   ordered(rows: readonly QueueReply[], version: bigint): Promise<boolean>;
   finishLocal(id: bigint, outcome: Outcome<Uint8Array>, version?: bigint): Promise<void>;
@@ -143,13 +143,10 @@ export class PublicationDriver {
     await this.session.incompatible(1009, epoch);
   }
 
-  async receiveAdjacent(frames: readonly BatchFrame[], epoch: number): Promise<void> {
+  receiveAdjacent(frames: readonly BatchFrame[], epoch: number): void | Promise<void> {
     if (!current(this.session.phase(), {epoch}) || frames.length === 0) return;
     const phase = this.session.phase();
-    if (phase.tag !== 'Ready') {
-      for (const frame of frames) await this.session.run({tag: 'Frame', frame, epoch});
-      return;
-    }
+    if (phase.tag !== 'Ready') return this.receiveAdjacentNotReady(frames, epoch);
     if (frames[0].values[6].length) {
       let count = 0, prior = phase.version;
       for (const frame of frames) {
@@ -157,11 +154,22 @@ export class PublicationDriver {
         prior = frame.values[0];
         count++;
       }
+      const finish = (ok: boolean | undefined): void | Promise<void> => {
+        this.deliveries = undefined;
+        if (ok === undefined) return this.receiveAdjacentFallback(frames, count, prior, epoch);
+        if (!ok) return this.session.incompatible(1008, epoch);
+        if (count < frames.length) {
+          if (frames[count].values[0] < prior) return this.session.incompatible(1008, epoch);
+          return this.capacity(frames[count], epoch);
+        }
+        this.subscriptions.flushRooms();
+        this.session.pump();
+      };
       if (count) {
         this.deliveries = [];
-        let ok: boolean | undefined;
+        let ok: boolean | undefined | Promise<boolean | undefined>;
         try {
-          ok = await this.session.adjacent(count === frames.length ? frames : frames.slice(0, count), frame => {
+          ok = this.session.adjacent(count === frames.length ? frames : frames.slice(0, count), frame => {
             const own = this.takeDeliveries();
             this.deliveries = [];
             const version = frame.values[0];
@@ -170,22 +178,36 @@ export class PublicationDriver {
             this.version = version;
             return this.session.handoff(() => this.publishBatch(version, [], [], own, frame));
           });
-        } finally { this.deliveries = undefined; }
-        if (ok === undefined) {
-          for (const frame of frames.slice(0, count)) {
-            if (!current(this.session.phase(), {epoch})) return;
-            await this.receive(frame, epoch);
-          }
-        } else if (!ok) { await this.session.incompatible(1008, epoch); return; }
+        } catch (error) {
+          this.deliveries = undefined;
+          throw error;
+        }
+        if (ok instanceof Promise) return ok.then(finish, error => { this.deliveries = undefined; throw error; });
+        return finish(ok);
       }
-      if (count < frames.length) {
-        if (frames[count].values[0] < prior) await this.session.incompatible(1008, epoch);
-        else await this.capacity(frames[count], epoch);
-      }
-      this.subscriptions.flushRooms();
-      this.session.pump();
-      return;
+      return finish(true);
     }
+    return this.receiveAdjacentLegacy(frames, phase, epoch);
+  }
+
+  private async receiveAdjacentNotReady(frames: readonly BatchFrame[], epoch: number): Promise<void> {
+    for (const frame of frames) await this.session.run({tag: 'Frame', frame, epoch});
+  }
+
+  private async receiveAdjacentFallback(frames: readonly BatchFrame[], count: number, prior: bigint, epoch: number): Promise<void> {
+    for (const frame of frames.slice(0, count)) {
+      if (!current(this.session.phase(), {epoch})) return;
+      await this.receive(frame, epoch);
+    }
+    if (count < frames.length) {
+      if (frames[count].values[0] < prior) await this.session.incompatible(1008, epoch);
+      else await this.capacity(frames[count], epoch);
+    }
+    this.subscriptions.flushRooms();
+    this.session.pump();
+  }
+
+  private async receiveAdjacentLegacy(frames: readonly BatchFrame[], phase: Extract<Phase, {tag: 'Ready'}>, epoch: number): Promise<void> {
     // One driver write can settle several units. Each owns its frame's version
     // before the write and is published in receive order after it completes.
     const complete = this.completions, ends = this.batchEnds, seen = this.seen;

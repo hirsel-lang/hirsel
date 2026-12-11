@@ -1,14 +1,21 @@
-import { patchMemory, readInstallationRows, runMemoryInstallation, type Installation, type InstallationRows, type InstallationScope, type Lease, type QueueEdits, type Storage, type StreamEdits } from './persistence.js';
+import { memoryLedger, patchMemory, readInstallationRows, runMemoryInstallation, type Installation, type InstallationRows, type InstallationScope, type Lease, type MemoryLedger, type QueueEdits, type Storage, type StreamEdits } from './persistence.js';
 export declare class MemoryStorage implements Storage {
     readonly version = 8;
     private installation;
     private readonly locks;
     private readonly images;
     private index;
+    private readonly ledgers;
+    private extraQueue?;
+    private ledgerEpoch;
+    private isIntact?;
     private rows?;
     private deliveryCount;
     private deliveryNext;
     private readonly fastCell;
+    private readonly ledgerApi;
+    constructor();
+    private unoverridden;
     [runMemoryInstallation]<T>(work: () => T | Promise<T>): {
         value: T | Promise<T>;
     } | undefined;
@@ -16,10 +23,24 @@ export declare class MemoryStorage implements Storage {
     read(): Promise<Installation | null>;
     write(state: Installation): Promise<void>;
     [readInstallationRows](scope: InstallationScope): InstallationRows | undefined;
+    [memoryLedger](scope: InstallationScope): MemoryLedger | undefined;
     patch(scope: InstallationScope, streams: StreamEdits, queue: QueueEdits): Promise<boolean>;
     [patchMemory](scope: InstallationScope, streams: StreamEdits, queue: QueueEdits, shareRequest: boolean): boolean | undefined;
     private commitPatch;
+    private clearLedgers;
+    private getLedger;
+    private findSlot;
+    private findByKey;
+    private noteDelivery;
+    private dropDelivery;
+    private scanNextDeliveryUnit;
+    private ownedCaller;
+    private putSlot;
     private setRow;
+    private admitSlots;
+    private applyIssue;
+    private applySettle;
+    private applyReceipt;
     image(key: string): Promise<Uint8Array | null>;
     putImage(key: string, snapshot: Uint8Array, bytesMax: number): Promise<void>;
     clearImages(): Promise<void>;

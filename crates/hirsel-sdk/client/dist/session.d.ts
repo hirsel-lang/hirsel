@@ -1,7 +1,7 @@
 import { OrderedDispatch } from './ordered.js';
 import { type BoundSettings, type Options, type State } from './client-api.js';
 import { type Clock, type Socket } from './browser.js';
-import { type Caller, type Installation, type Lease, type QueueEdits, type StreamEdits, type StreamRecord } from './persistence.js';
+import { type Caller, type Installation, type Lease, type MemorySlot, type QueueEdits, type Stored, type StreamEdits, type StreamRecord } from './persistence.js';
 import { Subscriptions } from './subscriptions.js';
 import { Snapshots } from './snapshots.js';
 import { PublicationDriver } from './publication-driver.js';
@@ -46,7 +46,10 @@ export declare abstract class Session {
     protected local: Map<bigint, QueuedCall>;
     protected nextLocal: bigint;
     protected readonly inbox: Inbox;
-    protected work: Promise<void>;
+    private readonly workQueue;
+    private workHead;
+    private workRunning;
+    private workScheduled;
     protected pumpQueued: boolean;
     protected readonly keyed: KeyedTime;
     protected timer?: unknown;
@@ -73,7 +76,12 @@ export declare abstract class Session {
     protected watchLease(lane: Lane, lease: Lease): void;
     whenReady(): Promise<void>;
     get roundTrip(): import('./round-trip.js').RoundTrip | undefined;
-    protected enqueue(fn: () => Promise<void>): Promise<void>;
+    protected enqueue(fn: () => void | Promise<void>): Promise<void>;
+    protected enqueueVoid(fn: () => void | Promise<void>): void;
+    private scheduleWork;
+    private readonly resumeWork;
+    private failTask;
+    private readonly drainWork;
     protected setState(state: State): void;
     /** The session Caller's intents, in every connection state. */
     pending(): Omit<PendingIntent, 'arguments'>[];
@@ -93,6 +101,8 @@ export declare abstract class Session {
     protected unavailable(error: unknown): Promise<void>;
     protected installation<T>(fn: (state: Installation) => Promise<T>): Promise<T | undefined>;
     private installationRows;
+    private installationLedger;
+    protected admitMemory(records: readonly Stored[], slots: (MemorySlot | undefined)[]): true | undefined;
     private installationFenced;
     protected installationLock<T>(fn: () => Promise<T>): Promise<T>;
     protected installationLock<T>(fn: () => T | Promise<T>): T | Promise<T>;
@@ -104,7 +114,7 @@ export declare abstract class Session {
     protected run(event: Event): Promise<void>;
     protected effect(request: DriverRequest): StepEffect;
     protected request(request: DriverRequest): bigint;
-    protected abstract writeFrame(frame: Frame, epoch: number, operation?: bigint): void;
+    protected writeFrame(_frame: Frame, _epoch: number, _operation?: bigint): void;
     protected writeStorage(state: Installation): Promise<void>;
     protected patchStorage(patch: StreamEdits, queue?: QueueEdits): true | Promise<boolean>;
     protected complete(operation: bigint, completion: DriverCompletion): Promise<void>;

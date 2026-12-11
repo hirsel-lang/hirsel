@@ -2,7 +2,7 @@ import {OrderedDispatch} from './ordered.js';
 import {ClientError, connectionError, type BoundSettings, type Options, type State} from './client-api.js';
 import {defaultClock, type Clock, type Socket} from './browser.js';
 import {fresh, runMemoryInstallation, maxU64, randomGeneration, type Caller, type Installation, type InstallationRows,
-  type Lease, type QueueEdits, type StreamEdits, type StreamId, type StreamRecord} from './persistence.js';
+  type Lease, type MemoryLedger, type MemorySlot, type QueueEdits, type Stored, type StreamEdits, type StreamId, type StreamRecord} from './persistence.js';
 import {Subscriptions} from './subscriptions.js';
 import {Snapshots} from './snapshots.js';
 import {eventCallback} from './event.js';
@@ -26,6 +26,12 @@ import type {Outcome} from './outcome.js';
 // live.ts adds the session's behaviour.
 // The checked JavaScript build has no abstract members, so `Client` overrides these bodies.
 const completed = Promise.resolve();
+const silent = () => {};
+interface WorkTask {
+  readonly fn: () => void | Promise<void>;
+  readonly resolve?: () => void;
+  readonly reject?: (error: unknown) => void;
+}
 function absent(): never { throw new Error('Session member not provided'); }
 
 export abstract class Session {
@@ -54,7 +60,10 @@ export abstract class Session {
   protected local = new Map<bigint, QueuedCall>();
   protected nextLocal = 0n;
   protected readonly inbox = new Inbox();
-  protected work: Promise<void> = Promise.resolve();
+  private readonly workQueue: WorkTask[] = [];
+  private workHead = 0;
+  private workRunning = false;
+  private workScheduled = false;
   protected pumpQueued = false;
   protected readonly keyed: KeyedTime;
   protected timer?: unknown;
@@ -75,10 +84,10 @@ export abstract class Session {
       write: frame => this.roomFrame(frame),
       clock: this.clock,
       roundTrip: () => this.roundTrip,
-    }, () => { void this.enqueue(() => this.subscribeAll()); }, handle => {
+    }, () => { this.enqueueVoid(() => this.subscribeAll()); }, handle => {
       const {effects} = this.reduce({tag: 'Host', value: {tag: 'Unsubscribe', value: handle}});
       for (const {operation, request} of effects) if (request.tag === 'Send') {
-        void this.enqueue(() => this.send(request.value, this.phase.epoch, operation));
+        this.enqueueVoid(() => this.send(request.value, this.phase.epoch, operation));
       }
     });
   }
@@ -107,9 +116,11 @@ export abstract class Session {
     this.queues = new Queues({storage: options.storage, scope: {installation: state.installation, generation: state.generation},
       clock: this.clock, ageMs: settings.queueAgeMs, caller: () => this.caller, bindingFor, returnedError: options.returnedError,
       locked: fn => this.installationLock(fn), patch: (streams, queue) => this.patchStorage(streams, queue),
+      admitMemory: (records, slots) => this.admitMemory(records, slots),
       reduce: event => this.reduce(event), record: delivery => this.publications.record(delivery),
       withdrawn: () => this.intentsChanged(),
-      enqueue: fn => this.enqueue(fn), pump: () => this.schedulePump(), expired: item => this.expire(item),
+      enqueue: fn => this.enqueue(fn), enqueueVoid: fn => this.enqueueVoid(fn),
+      pump: () => this.schedulePump(), expired: item => this.expire(item),
       timeout: call => this.drop(call, {}),
       leaseLost: () => this.apply({tag: 'LeaseLost', value: this.kernel.lease ?? 0n})});
     this.ordered = new OrderedDispatch({
@@ -124,7 +135,9 @@ export abstract class Session {
       queues: this.queues, caller: () => this.caller, now: () => this.keyed.now(),
       clock: () => this.clock.now(), deadline: () => this.settings.deadlineMs,
       current: () => this.phase.tag === 'Ready' && this.socket !== undefined,
-      transact: fn => this.installation(fn), rows: fn => this.installationRows(fn), save: state => this.writeStorage(state),
+      transact: fn => this.installation(fn), rows: fn => this.installationRows(fn),
+      ledger: fn => this.installationLedger(fn), shareRequest: () => this.recovery.shareRequest,
+      save: state => this.writeStorage(state),
       patch: (records, intents) => this.patchStorage(records, intents),
       send: frame => this.writeFrame(frame, this.phase.epoch), pump: () => this.schedulePump(),
       retry: (ms, fn) => this.clock.set(fn, ms), fail: () => this.incompatible(1008),
@@ -174,13 +187,70 @@ export abstract class Session {
   whenReady(): Promise<void> { return this.ready; }
   // The session's round trip; undefined until its first Pong. A new session starts a new estimate.
   get roundTrip(): import('./round-trip.js').RoundTrip | undefined { return this.probe?.estimate; }
-  protected enqueue(fn: () => Promise<void>): Promise<void> {
+  protected enqueue(fn: () => void | Promise<void>): Promise<void> {
     this.inbox.seal();
     this.queues.sealSubmissions();
-    const next = this.work.then(fn);
-    this.work = next.catch(error => error instanceof ClientError ? undefined : this.unavailable(error));
+    const next = new Promise<void>((resolve, reject) => {
+      this.workQueue.push({fn, resolve, reject});
+    });
+    void next.catch(silent);
+    this.scheduleWork();
     return next;
   }
+  protected enqueueVoid(fn: () => void | Promise<void>): void {
+    this.inbox.seal();
+    this.queues.sealSubmissions();
+    this.workQueue.push({fn});
+    this.scheduleWork();
+  }
+  private scheduleWork(): void {
+    if (!this.workRunning && !this.workScheduled) {
+      this.workScheduled = true;
+      queueMicrotask(this.drainWork);
+    }
+  }
+  private readonly resumeWork = (): void => {
+    this.workRunning = false;
+    if (this.workHead < this.workQueue.length) this.drainWork();
+  };
+  private failTask(task: WorkTask, error: unknown): boolean {
+    task.reject?.(error);
+    if (error instanceof ClientError) return false;
+    const stopped = this.unavailable(error);
+    if (stopped instanceof Promise) {
+      stopped.then(this.resumeWork, this.resumeWork);
+      return true;
+    }
+    return false;
+  }
+  private readonly drainWork = (): void => {
+    this.workScheduled = false;
+    if (this.workRunning) return;
+    this.workRunning = true;
+    while (this.workHead < this.workQueue.length) {
+      const task = this.workQueue[this.workHead];
+      this.workQueue[this.workHead++] = undefined as unknown as WorkTask;
+      if (this.workHead === this.workQueue.length) this.workQueue.length = this.workHead = 0;
+      let result: void | Promise<void>;
+      try {
+        result = task.fn();
+      } catch (error) {
+        if (this.failTask(task, error)) return;
+        continue;
+      }
+      if (result instanceof Promise) {
+        result.then(() => {
+          task.resolve?.();
+          this.resumeWork();
+        }, error => {
+          if (!this.failTask(task, error)) this.resumeWork();
+        });
+        return;
+      }
+      task.resolve?.();
+    }
+    this.workRunning = false;
+  };
   protected setState(state: State): void {
     this.state = state;
     this.httpAuthority.stateChanged(state);
@@ -237,6 +307,22 @@ export abstract class Session {
       return rows ? fn(rows) : this.installationFenced();
     });
   }
+  private installationLedger<T>(fn: (ledger: MemoryLedger) => T | Promise<T>): {value: T | undefined | Promise<T | undefined>} | undefined {
+    let used = false;
+    const owned = this.options.storage[runMemoryInstallation]?.<T | undefined>(() => {
+      const ledger = this.recovery.currentLedger(this.lanes, this.caller);
+      if (ledger === undefined) return undefined;
+      used = true;
+      return ledger ? fn(ledger) : this.installationFenced();
+    });
+    return used ? owned : undefined;
+  }
+  protected admitMemory(records: readonly Stored[], slots: (MemorySlot | undefined)[]): true | undefined {
+    const ledger = this.recovery.ledger();
+    if (!ledger) return;
+    ledger.admit(records, slots, this.recovery.shareRequest);
+    return true;
+  }
   private async installationFenced(): Promise<undefined> {
     await this.run({tag: 'Stop', state: 'Fenced', outcome: 'LocallyUnknown'});
     return undefined;
@@ -285,7 +371,7 @@ export abstract class Session {
   }
   protected request(request: DriverRequest): bigint { return this.effect(request).operation; }
 
-  protected abstract writeFrame(frame: Frame, epoch: number, operation?: bigint): void;
+  protected writeFrame(_frame: Frame, _epoch: number, _operation?: bigint): void { absent(); }
   protected async writeStorage(state: Installation): Promise<void> {
     await this.recovery.commit({state, lease: this.kernel.lease ?? 0n,
       streams: this.recovery.streams(this.lanes.values(), state.streams, this.caller),
@@ -307,7 +393,7 @@ export abstract class Session {
     }, ms);
   }
   protected post(event: Event): void {
-    void this.enqueue(() => this.run(event)).catch(() => {});
+    this.enqueueVoid(() => this.run(event));
   }
   protected effects(_scope: Phase, _actions: readonly SessionAction[]): Promise<void> { return absent(); }
   protected completeCalls(_done: readonly Completion[]): Promise<void> { return absent(); }

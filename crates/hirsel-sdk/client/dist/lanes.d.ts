@@ -32,6 +32,7 @@ export interface QueuedCall extends Waiter {
     alarmAt?: number;
     alarmIndex?: number;
     queue?: string;
+    queueItem?: import('./queues.js').Item;
     failed?: (bytes: Uint8Array) => boolean;
 }
 export declare class TypedCall<R> implements QueuedCall {

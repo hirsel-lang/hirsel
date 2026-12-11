@@ -21,9 +21,9 @@ export interface Binding { readonly slot: number; readonly kind: EntryKind }
 export type Leased = readonly [stream: string, lease: Lease, binding?: Binding];
 export interface QueuedCall extends Waiter {
   want: Want; args: Uint8Array; binding?: Binding; http?: HttpRequest;
-  // A stored intent: the key of its queue record, and whether a returned Result carries `Error`.
+  // A stored intent: its queue item, optional string key for legacy streams, and whether a returned Result carries `Error`.
   slotIndex?: number; alarmAt?: number; alarmIndex?: number;
-  queue?: string; failed?: (bytes: Uint8Array) => boolean;
+  queue?: string; queueItem?: import('./queues.js').Item; failed?: (bytes: Uint8Array) => boolean;
 }
 function domainError(value: unknown): boolean {
   return value !== null && typeof value === 'object' && 'tag' in value && value.tag === 'Error';
@@ -311,10 +311,13 @@ export function owner(lanes: LeasedStreams, row: Done): Lane | undefined {
   if (pending?.inflight && !pending.http && pending.p === row.p) return lane;
 }
 // A new call at the stream's next position. It is untouched while only this installation has held its key.
-export const pendingFor = (record: StreamRecord, call: QueuedCall, installation: bigint): Pending => ({
-  p: record.next, intent: call.intent, order: call.order, want: call.want, args: call.args, slot: call.binding?.slot ?? 0, inflight: false,
-  untouched: record.minter === installation, remintsLeft: 1, ...(call.http && {http: call.http}), ...(call.queue && {queue: call.queue}),
-});
+export const pendingFor = (record: StreamRecord, call: QueuedCall, installation: bigint): Pending => {
+  const queue = call.queueItem?.key ?? call.queue;
+  return {
+    p: record.next, intent: call.intent, order: call.order, want: call.want, args: call.args, slot: call.binding?.slot ?? 0, inflight: false,
+    untouched: record.minter === installation, remintsLeft: 1, ...(call.http && {http: call.http}), ...(queue && {queue}),
+  };
+};
 export function settledRecord({lane, advance, retire}: Completion): StreamRecord {
   const {id, caller, pending, next, retired, minter, sent} = lane.record, p = pending!.p;
   return {...(id && {id}), caller, minter, sent, next: advance && p !== maxU64 ? p + 1n : next,

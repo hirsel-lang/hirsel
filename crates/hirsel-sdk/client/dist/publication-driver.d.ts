@@ -27,7 +27,7 @@ interface Session {
     collectAnswers(rows: readonly Done[], version: bigint, seen: Set<Lane>, out: Completion[]): void;
     complete(done: readonly Completion[]): Promise<void>;
     outcomes(rows: readonly Done[], version: bigint): Promise<void>;
-    adjacent(frames: readonly BatchFrame[], publish: (frame: BatchFrame) => boolean | Promise<boolean>): Promise<boolean | undefined>;
+    adjacent(frames: readonly BatchFrame[], publish: (frame: BatchFrame) => boolean | Promise<boolean>): boolean | undefined | Promise<boolean | undefined>;
     handoff(publish: () => boolean): boolean | Promise<boolean>;
     ordered(rows: readonly QueueReply[], version: bigint): Promise<boolean>;
     finishLocal(id: bigint, outcome: Outcome<Uint8Array>, version?: bigint): Promise<void>;
@@ -57,7 +57,10 @@ export declare class PublicationDriver {
     invalidate(): void;
     private capacity;
     rawCapacity(bytes: bigint, epoch: number): Promise<void>;
-    receiveAdjacent(frames: readonly BatchFrame[], epoch: number): Promise<void>;
+    receiveAdjacent(frames: readonly BatchFrame[], epoch: number): void | Promise<void>;
+    private receiveAdjacentNotReady;
+    private receiveAdjacentFallback;
+    private receiveAdjacentLegacy;
     private publishAdjacent;
     receive(frame: Update, epoch: number): Promise<void>;
     recovered(items: readonly Item[]): boolean;

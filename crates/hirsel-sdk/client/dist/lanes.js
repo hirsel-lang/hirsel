@@ -49,7 +49,7 @@ import { laneAttempt } from './state.js';
  * @typedef {readonly [stream: string, lease: Lease, binding?: Binding]} Leased
  */
 /**
- * @typedef {Waiter & { want: Want; args: Uint8Array; binding?: Binding; http?: HttpRequest; slotIndex?: number; alarmAt?: number; alarmIndex?: number; queue?: string; failed?: (bytes: Uint8Array) => boolean }} QueuedCall
+ * @typedef {Waiter & { want: Want; args: Uint8Array; binding?: Binding; http?: HttpRequest; slotIndex?: number; alarmAt?: number; alarmIndex?: number; queue?: string; queueItem?: import('./queues.js').Item; failed?: (bytes: Uint8Array) => boolean }} QueuedCall
  */
 /**
  * @param {unknown} value
@@ -634,10 +634,13 @@ export const pendingFor = (/**
  * @param {bigint} installation
  * @returns {Pending}
  */
-(record, call, installation) => ({
-    p: record.next, intent: call.intent, order: call.order, want: call.want, args: call.args, slot: call.binding?.slot ?? 0, inflight: false,
-    untouched: record.minter === installation, remintsLeft: 1, ...(call.http && { http: call.http }), ...(call.queue && { queue: call.queue }),
-}));
+(record, call, installation) => {
+    const queue = call.queueItem?.key ?? call.queue;
+    return {
+        p: record.next, intent: call.intent, order: call.order, want: call.want, args: call.args, slot: call.binding?.slot ?? 0, inflight: false,
+        untouched: record.minter === installation, remintsLeft: 1, ...(call.http && { http: call.http }), ...(queue && { queue }),
+    };
+});
 /**
  * @param {Completion} arg0
  * @returns {StreamRecord}

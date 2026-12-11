@@ -15,7 +15,7 @@ import { deadlineRefused, unrecovered } from './lanes.js';
  * @import {Outcome} from './outcome.js'
  */
 /**
- * @import {Caller, Installation, InstallationScope, Lease, QueueEdits, RetainedOutcome, Storage, Stored, StreamEdits} from './persistence.js'
+ * @import {Caller, Installation, InstallationScope, Lease, MemorySlot, QueueEdits, RetainedOutcome, Storage, Stored, StreamEdits} from './persistence.js'
  */
 import { queueKey, queueLock, randomGeneration, sameCaller } from './persistence.js';
 /**
@@ -29,8 +29,64 @@ import { queueKey, queueLock, randomGeneration, sameCaller } from './persistence
  */
 import { intentBytes } from './publication-driver.js';
 /**
- * @typedef {{ record: Stored; readonly key: string; readonly queue: Queue; readonly call: QueuedCall; slotIndex?: number; inFlight?: bigint; durable: boolean; withdrawn?: true; lane?: Lane; local?: bigint }} Item
+ * @typedef {{ record: Stored; readonly key: string; readonly queue: Queue; readonly call: QueuedCall; slotIndex?: number; inFlight?: bigint; durable: boolean; withdrawn?: true; lane?: Lane; local?: bigint; memorySlot?: MemorySlot }} Item
  */
+/**
+ * @implements {Item}
+ */
+class QueueItem {
+    record;
+    queue;
+    call;
+    durable;
+    /**
+     * @type {(string) | undefined}
+     */
+    keyCache;
+    /**
+     * @type {(number) | undefined}
+     */
+    slotIndex;
+    /**
+     * @type {(bigint) | undefined}
+     */
+    inFlight;
+    /**
+     * @type {(true) | undefined}
+     */
+    withdrawn;
+    /**
+     * @type {(Lane) | undefined}
+     */
+    lane;
+    /**
+     * @type {(bigint) | undefined}
+     */
+    local;
+    /**
+     * @type {(MemorySlot) | undefined}
+     */
+    memorySlot;
+    /**
+     * @param {Stored} record
+     * @param {Queue} queue
+     * @param {QueuedCall} call
+     * @param {boolean} durable
+     * @param {string} [key]
+     */
+    constructor(record, queue, call, durable, key) {
+        this.record = record;
+        this.queue = queue;
+        this.call = call;
+        this.durable = durable;
+        if (key !== undefined)
+            this.keyCache = key;
+    }
+    /**
+     * @returns {string}
+     */
+    get key() { return this.keyCache ??= queueKey(this.record.queue, this.record.order); }
+}
 /**
  * @typedef {{ readonly token: bigint; stream?: string; bytes?: Uint8Array; lease?: Lease; readonly items: Fifo<Item>; records: number; ownKey?: string; lane?: Lane }} Queue
  */
@@ -41,7 +97,7 @@ import { intentBytes } from './publication-driver.js';
  * @typedef {{ readonly edits: QueueEdits; readonly restore: PendingIntent[]; readonly fates: Fate[] }} Adopted
  */
 /**
- * @typedef {{ readonly storage: Storage; readonly scope: InstallationScope; readonly clock: Clock; readonly ageMs: number; caller(): Caller | null; bindingFor(want: Want): Binding | undefined; returnedError?: (want: Want, bytes: Uint8Array) => boolean; locked<T>(fn: () => T | Promise<T>): T | Promise<T>; patch(streams: StreamEdits, queue: QueueEdits): true | Promise<boolean>; reduce(event: KernelEvent): Transition; record(delivery: {fate: Fate; call?: Waiter}): void; withdrawn(): void; enqueue(fn: () => Promise<void>): Promise<void>; expired(item: Item): Promise<void>; timeout(call: QueuedCall): Promise<void>; pump(): void; leaseLost(): Promise<void> }} Host
+ * @typedef {{ readonly storage: Storage; readonly scope: InstallationScope; readonly clock: Clock; readonly ageMs: number; caller(): Caller | null; bindingFor(want: Want): Binding | undefined; returnedError?: (want: Want, bytes: Uint8Array) => boolean; locked<T>(fn: () => T | Promise<T>): T | Promise<T>; patch(streams: StreamEdits, queue: QueueEdits): true | Promise<boolean>; admitMemory(records: readonly Stored[], slots: (MemorySlot | undefined)[]): true | undefined; reduce(event: KernelEvent): Transition; record(delivery: {fate: Fate; call?: Waiter}): void; withdrawn(): void; enqueue(fn: () => void | Promise<void>): Promise<void>; enqueueVoid(fn: () => void | Promise<void>): void; expired(item: Item): Promise<void>; timeout(call: QueuedCall): Promise<void>; pump(): void; leaseLost(): Promise<void> }} Host
  */
 const silent = () => { };
 /**
@@ -114,7 +170,7 @@ export class Queues {
      */
     constructor(host) {
         this.host = host;
-        this.deadlines = new Deadlines(host.clock, () => { void host.enqueue(() => this.sweep()).catch(silent); });
+        this.deadlines = new Deadlines(host.clock, () => { host.enqueueVoid(() => this.sweep()); });
     }
     /**
      * @returns {Iterable<Queue>}
@@ -169,17 +225,13 @@ export class Queues {
          */
         const record = { queue: queue.token, key, order, intent: call.intent, caller: this.host.caller(), want: call.want,
             args: call.args, at: Math.max(0, Math.floor(this.host.clock.now())), ...(deadlineMs !== undefined && { deadlineMs }) };
-        /**
-         * @type {Item}
-         */
-        const item = { record, key: queueKey(queue.token, order), queue, call, durable: false };
-        call.queue = item.key;
+        const item = new QueueItem(record, queue, call, false);
+        call.queueItem = item;
         queue.records++;
         queue.items.add(item);
-        this.byKey.set(item.key, item);
         this.byIntent.set(record.intent, item);
         if (signal) {
-            const abort = () => { void this.host.enqueue(() => this.withdraw(item, signal.reason)).catch(silent); };
+            const abort = () => { this.host.enqueueVoid(() => this.withdraw(item, signal.reason)); };
             signal.addEventListener('abort', abort, { once: true });
             const { resolve, reject } = call;
             call.resolve = outcome => { signal.removeEventListener('abort', abort); resolve.call(call, outcome); };
@@ -189,6 +241,9 @@ export class Queues {
             this.submitting.items.push(item);
             return this.submitting.receipt;
         }
+        /**
+         * @type {Item[]}
+         */
         const items = [item];
         const receipt = this.host.enqueue(() => this.store(queue, items));
         this.submitting = { queue, items, receipt };
@@ -202,44 +257,100 @@ export class Queues {
     /**
      * @param {Queue} queue
      * @param {Item[]} items
-     * @returns {Promise<void>}
+     * @returns {void | Promise<void>}
      */
-    async store(queue, items) {
+    store(queue, items) {
         if (this.submitting?.items === items)
             this.sealSubmissions();
-        if (items.every(item => item.withdrawn))
+        let anyLive = false;
+        for (let i = 0; i < items.length; i++)
+            if (!items[i].withdrawn) {
+                anyLive = true;
+                break;
+            }
+        if (!anyLive)
             return;
-        const write = () => {
+        const finish = (/**
+         * @param {boolean} ok
+         * @returns {void}
+         */
+        (ok) => {
+            if (!ok)
+                throw new ClientError('Fenced');
+            for (let i = 0; i < items.length; i++) {
+                const item = items[i];
+                if (!item.withdrawn) {
+                    item.durable = true;
+                    this.schedule(item);
+                }
+            }
+            const head = queue.items.first;
+            if (head && this.waiting(head))
+                this.host.pump();
+        });
+        const fail = (/**
+         * @param {unknown} error
+         * @returns {never}
+         */
+        (error) => {
+            for (let i = 0; i < items.length; i++)
+                if (!items[i].durable)
+                    this.detach(items[i], error);
+            throw error;
+        });
+        const write = (/**
+         * @returns {true | Promise<boolean>}
+         */
+        () => {
+            /**
+             * @type {Item[]}
+             */
+            const active = [];
+            /**
+             * @type {Stored[]}
+             */
+            const records = [];
+            for (let i = 0; i < items.length; i++) {
+                const item = items[i];
+                if (!item.withdrawn) {
+                    active.push(item);
+                    records.push(item.record);
+                }
+            }
+            const slots = (/**
+             * @type {(MemorySlot | undefined)[]}
+             */
+            (new Array(active.length)));
+            if (this.host.admitMemory(records, slots) === true) {
+                for (let i = 0; i < active.length; i++)
+                    active[i].memorySlot = slots[i];
+                return true;
+            }
             /**
              * @type {Record<string, Stored>}
              */
             const writes = Object.create(null);
-            for (const item of items)
-                if (!item.withdrawn)
-                    writes[item.key] = item.record;
+            for (let i = 0; i < active.length; i++)
+                writes[active[i].key] = records[i];
             return this.host.patch({}, writes);
-        };
+        });
         try {
             const committed = this.host.locked(() => queue.lease ? write() : this.lease(queue).then(lease => {
                 queue.lease = lease;
                 return write();
             }));
-            if (committed !== true && !await committed)
-                throw new ClientError('Fenced');
-            for (const item of items)
-                if (!item.withdrawn) {
-                    item.durable = true;
-                    this.schedule(item);
-                }
-            const head = queue.items.first;
-            if (head && this.waiting(head))
-                this.host.pump();
+            if (committed === true) {
+                finish(true);
+                return;
+            }
+            if (committed === false) {
+                finish(false);
+                return;
+            }
+            return committed.then(finish, fail);
         }
         catch (error) {
-            for (const item of items)
-                if (!item.durable)
-                    this.detach(item, error);
-            throw error;
+            fail(error);
         }
     }
     /**
@@ -262,7 +373,7 @@ export class Queues {
         void lease.lost.then(() => {
             if (this.held.has(queue) && queue.lease === lease) {
                 queue.lease = undefined;
-                void this.host.enqueue(() => this.host.leaseLost()).catch(silent);
+                this.host.enqueueVoid(() => this.host.leaseLost());
             }
         });
     }
@@ -336,10 +447,8 @@ export class Queues {
                  */
                 const call = { want: record.want, args: record.args, intent: record.intent, order: record.order,
                     binding, queue: key, resolve: silent, reject: silent };
-                /**
-                 * @type {Item}
-                 */
-                const item = { record, key, queue, call, durable: true };
+                const item = new QueueItem(record, queue, call, true, key);
+                call.queueItem = item;
                 queue.records++;
                 this.byKey.set(key, item);
                 this.byIntent.set(record.intent, item);
@@ -415,10 +524,10 @@ export class Queues {
      * @returns {Item | undefined}
      */
     item(call) {
-        const item = this.byKey.get(((/**
+        const item = ((/**
          * @type {QueuedCall | undefined}
          */
-        (call)))?.queue ?? '');
+        (call)))?.queueItem;
         return item?.call === call ? item : undefined;
     }
     /**
@@ -472,6 +581,7 @@ export class Queues {
         const item = this.item(call);
         if (item) {
             item.lane = item.queue.lane = lane;
+            this.byKey.set(item.key, item);
             this.schedule(item);
         }
     }
@@ -646,7 +756,8 @@ export class Queues {
         this.deadlines.remove(item.call);
         item.lane = undefined;
         if (remove) {
-            this.byKey.delete(item.key);
+            if (this.byKey.size)
+                this.byKey.delete(item.key);
             if (this.byIntent.delete(item.record.intent))
                 queue.records--;
         }
@@ -670,11 +781,33 @@ export class Queues {
      */
     settle(edits, key, outcome, deliveryVersion) {
         const item = key === undefined ? undefined : this.byKey.get(key);
-        if (!item || item.record.retained || outcome.tag === 'Abandoned' || outcome.tag === 'InDoubt')
+        return this.settleItem(edits, item, outcome, deliveryVersion);
+    }
+    /**
+     * @param {Record<string, Stored | null>} edits
+     * @param {Item | undefined} item
+     * @param {Outcome<Uint8Array> | RetainedOutcome} outcome
+     * @param {bigint} [deliveryVersion]
+     * @returns {Item | undefined}
+     */
+    settleItem(edits, item, outcome, deliveryVersion) {
+        const retained = item ? this.retainedFailure(item, outcome, deliveryVersion) : undefined;
+        if (!item || retained === undefined)
             return;
-        const success = outcome.tag === 'Returned' && !this.returnedError(item, outcome.value);
-        edits[item.key] = success ? null : { ...item.record, retained: { outcome, ...(deliveryVersion !== undefined && { deliveryVersion }) } };
+        edits[item.key] = retained === null ? null : { ...item.record, retained };
         return item;
+    }
+    /**
+     * @param {Item} item
+     * @param {Outcome<Uint8Array> | RetainedOutcome} outcome
+     * @param {bigint} [deliveryVersion]
+     * @returns {{readonly outcome: RetainedOutcome; readonly deliveryVersion?: bigint} | null | undefined}
+     */
+    retainedFailure(item, outcome, deliveryVersion) {
+        if (item.record.retained || outcome.tag === 'Abandoned' || outcome.tag === 'InDoubt')
+            return undefined;
+        const success = outcome.tag === 'Returned' && !this.returnedError(item, outcome.value);
+        return success ? null : { outcome, ...(deliveryVersion !== undefined && { deliveryVersion }) };
     }
     /**
      * @param {readonly Item[]} items
@@ -710,6 +843,18 @@ export class Queues {
         this.forget(item);
     }
     /**
+     * @param {Item} item
+     * @param {Stored['retained']} retained
+     * @returns {void}
+     */
+    applyMemorySettlement(item, retained) {
+        if (retained) {
+            this.host.reduce({ tag: 'IntentPhases', updates: [{ intent: item.record.intent, phase: { tag: 'Retained', value: fateOutcome(retained) } }] });
+        }
+        item.local = undefined;
+        this.forget(item);
+    }
+    /**
      * @param {Item} arg0
      * @param {Uint8Array} bytes
      * @returns {boolean}
@@ -736,7 +881,7 @@ export class Queues {
          * @type {Record<string, Stored | null>}
          */
         const edits = Object.create(null);
-        const settled = ended.filter(([item, outcome, version]) => this.settle(edits, item.key, outcome, version));
+        const settled = ended.filter(([item, outcome, version]) => this.settleItem(edits, item, outcome, version));
         if (settled.length === 0 || !await this.host.locked(() => this.host.patch({}, edits)))
             return;
         for (const [item, outcome, version] of settled) {
@@ -795,7 +940,7 @@ export class Queues {
         if (!item)
             return;
         item.local = undefined;
-        void this.host.enqueue(() => this.finish([[item, unknown]])).catch(silent);
+        this.host.enqueueVoid(() => this.finish([[item, unknown]]));
     }
     // Unbound intents take the Caller of the first Welcome in the write that records it.
     /**
@@ -807,14 +952,17 @@ export class Queues {
          * @type {Record<string, Stored>}
          */
         const edits = {};
+        /**
+         * @type {Array<[Item, Stored]>}
+         */
+        const updated = [];
         for (const item of this.byIntent.values())
-            if (item.record.caller === null)
-                edits[item.key] = { ...item.record, caller };
-        return { edits, applied: () => { for (const [key, record] of Object.entries(edits))
-                (/**
-                 * @type {Item}
-                 */
-                (this.byKey.get(key))).record = record; } };
+            if (item.record.caller === null) {
+                const record = edits[item.key] = { ...item.record, caller };
+                updated.push([item, record]);
+            }
+        return { edits, applied: () => { for (const [item, record] of updated)
+                item.record = record; } };
     }
     // One anonymous Caller replaced another: each waiting intent moves to the new Caller and
     // each dispatched, unsettled intent ends LocallyUnknown.
@@ -831,12 +979,19 @@ export class Queues {
          * @type {Item[]}
          */
         const ended = [];
+        /**
+         * @type {Array<[Item, Stored]>}
+         */
+        const updated = [];
         for (const item of this.byIntent.values()) {
-            if (item.record.retained || this.waiting(item) || !item.durable)
-                edits[item.key] = { ...item.record, caller };
+            if (item.record.retained || this.waiting(item) || !item.durable) {
+                const record = edits[item.key] = { ...item.record, caller };
+                updated.push([item, record]);
+            }
             else {
-                this.settle(edits, item.key, unknown);
-                edits[item.key] = { ...edits[item.key], caller };
+                this.settleItem(edits, item, unknown);
+                const record = edits[item.key] = { ...edits[item.key], caller };
+                updated.push([item, record]);
                 ended.push(item);
             }
         }
@@ -849,11 +1004,7 @@ export class Queues {
                     if (ordered)
                         this.host.record({ fate: { intent: item.record.intent, outcome: unknown }, call: item.call });
                 }
-                for (const [key, record] of Object.entries(edits)) {
-                    const item = (/**
-                     * @type {Item}
-                     */
-                    (this.byKey.get(key)));
+                for (const [item, record] of updated) {
                     item.record = item.record.retained ? { ...item.record, caller } : record;
                 }
             } };

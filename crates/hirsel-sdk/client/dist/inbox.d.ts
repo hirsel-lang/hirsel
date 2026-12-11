@@ -4,10 +4,10 @@ type Batch = Extract<Frame, {
     tag: 'Batch';
 }>;
 interface Receive {
-    schedule: (drain: () => Promise<void>) => void;
-    frame: (frame: Frame) => Promise<void> | undefined;
-    settle: (frames: readonly Batch[]) => Promise<void>;
-    invalid: () => Promise<void>;
+    schedule: (drain: () => void | Promise<void>) => void;
+    frame: (frame: Frame) => void | Promise<void>;
+    settle: (frames: readonly Batch[]) => void | Promise<void>;
+    invalid: () => void | Promise<void>;
     capacity: (bytes: bigint) => void;
 }
 export declare class Inbox {

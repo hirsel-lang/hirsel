@@ -8,7 +8,7 @@ import { ClientError, connectionError } from './client-api.js';
  */
 import { defaultClock } from './browser.js';
 /**
- * @import {Caller, Installation, InstallationRows, Lease, QueueEdits, StreamEdits, StreamId, StreamRecord} from './persistence.js'
+ * @import {Caller, Installation, InstallationRows, Lease, MemoryLedger, MemorySlot, QueueEdits, Stored, StreamEdits, StreamId, StreamRecord} from './persistence.js'
  */
 import { fresh, runMemoryInstallation, maxU64, randomGeneration } from './persistence.js';
 import { Subscriptions } from './subscriptions.js';
@@ -53,6 +53,10 @@ import { credentialUsable, HttpAuthority, ReleaseObserver } from './delivery.js'
 // live.ts adds the session's behaviour.
 // The checked JavaScript build has no abstract members, so `Client` overrides these bodies.
 const completed = Promise.resolve();
+const silent = () => { };
+/**
+ * @typedef {{ readonly fn: () => void | Promise<void>; readonly resolve?: () => void; readonly reject?: (error: unknown) => void }} WorkTask
+ */
 /**
  * @returns {never}
  */
@@ -145,9 +149,12 @@ export class Session {
     nextLocal = 0n;
     inbox = new Inbox();
     /**
-     * @type {Promise<void>}
+     * @type {WorkTask[]}
      */
-    work = Promise.resolve();
+    workQueue = [];
+    workHead = 0;
+    workRunning = false;
+    workScheduled = false;
     pumpQueued = false;
     /**
      * @type {KeyedTime}
@@ -198,11 +205,11 @@ export class Session {
             write: frame => this.roomFrame(frame),
             clock: this.clock,
             roundTrip: () => this.roundTrip,
-        }, () => { void this.enqueue(() => this.subscribeAll()); }, handle => {
+        }, () => { this.enqueueVoid(() => this.subscribeAll()); }, handle => {
             const { effects } = this.reduce({ tag: 'Host', value: { tag: 'Unsubscribe', value: handle } });
             for (const { operation, request } of effects)
                 if (request.tag === 'Send') {
-                    void this.enqueue(() => this.send(request.value, this.phase.epoch, operation));
+                    this.enqueueVoid(() => this.send(request.value, this.phase.epoch, operation));
                 }
         });
     }
@@ -277,9 +284,11 @@ export class Session {
         this.queues = new Queues({ storage: options.storage, scope: { installation: state.installation, generation: state.generation },
             clock: this.clock, ageMs: settings.queueAgeMs, caller: () => this.caller, bindingFor, returnedError: options.returnedError,
             locked: fn => this.installationLock(fn), patch: (streams, queue) => this.patchStorage(streams, queue),
+            admitMemory: (records, slots) => this.admitMemory(records, slots),
             reduce: event => this.reduce(event), record: delivery => this.publications.record(delivery),
             withdrawn: () => this.intentsChanged(),
-            enqueue: fn => this.enqueue(fn), pump: () => this.schedulePump(), expired: item => this.expire(item),
+            enqueue: fn => this.enqueue(fn), enqueueVoid: fn => this.enqueueVoid(fn),
+            pump: () => this.schedulePump(), expired: item => this.expire(item),
             timeout: call => this.drop(call, {}),
             leaseLost: () => this.apply({ tag: 'LeaseLost', value: this.kernel.lease ?? 0n }) });
         this.ordered = new OrderedDispatch({
@@ -294,7 +303,9 @@ export class Session {
             queues: this.queues, caller: () => this.caller, now: () => this.keyed.now(),
             clock: () => this.clock.now(), deadline: () => this.settings.deadlineMs,
             current: () => this.phase.tag === 'Ready' && this.socket !== undefined,
-            transact: fn => this.installation(fn), rows: fn => this.installationRows(fn), save: state => this.writeStorage(state),
+            transact: fn => this.installation(fn), rows: fn => this.installationRows(fn),
+            ledger: fn => this.installationLedger(fn), shareRequest: () => this.recovery.shareRequest,
+            save: state => this.writeStorage(state),
             patch: (records, intents) => this.patchStorage(records, intents),
             send: frame => this.writeFrame(frame, this.phase.epoch), pump: () => this.schedulePump(),
             retry: (ms, fn) => this.clock.set(fn, ms), fail: () => this.incompatible(1008),
@@ -365,16 +376,110 @@ export class Session {
      */
     get roundTrip() { return this.probe?.estimate; }
     /**
-     * @param {() => Promise<void>} fn
+     * @param {() => void | Promise<void>} fn
      * @returns {Promise<void>}
      */
     enqueue(fn) {
         this.inbox.seal();
         this.queues.sealSubmissions();
-        const next = this.work.then(fn);
-        this.work = next.catch(error => error instanceof ClientError ? undefined : this.unavailable(error));
+        const next = (/**
+         * @type {Promise<void>}
+         */
+        (new Promise((resolve, reject) => {
+            this.workQueue.push({ fn, resolve, reject });
+        })));
+        void next.catch(silent);
+        this.scheduleWork();
         return next;
     }
+    /**
+     * @param {() => void | Promise<void>} fn
+     * @returns {void}
+     */
+    enqueueVoid(fn) {
+        this.inbox.seal();
+        this.queues.sealSubmissions();
+        this.workQueue.push({ fn });
+        this.scheduleWork();
+    }
+    /**
+     * @returns {void}
+     */
+    scheduleWork() {
+        if (!this.workRunning && !this.workScheduled) {
+            this.workScheduled = true;
+            queueMicrotask(this.drainWork);
+        }
+    }
+    resumeWork = (/**
+     * @returns {void}
+     */
+    () => {
+        this.workRunning = false;
+        if (this.workHead < this.workQueue.length)
+            this.drainWork();
+    });
+    /**
+     * @param {WorkTask} task
+     * @param {unknown} error
+     * @returns {boolean}
+     */
+    failTask(task, error) {
+        task.reject?.(error);
+        if (error instanceof ClientError)
+            return false;
+        const stopped = this.unavailable(error);
+        if (stopped instanceof Promise) {
+            stopped.then(this.resumeWork, this.resumeWork);
+            return true;
+        }
+        return false;
+    }
+    drainWork = (/**
+     * @returns {void}
+     */
+    () => {
+        this.workScheduled = false;
+        if (this.workRunning)
+            return;
+        this.workRunning = true;
+        while (this.workHead < this.workQueue.length) {
+            const task = this.workQueue[this.workHead];
+            this.workQueue[this.workHead++] = (/**
+             * @type {WorkTask}
+             */
+            ((/**
+             * @type {unknown}
+             */
+            (undefined))));
+            if (this.workHead === this.workQueue.length)
+                this.workQueue.length = this.workHead = 0;
+            /**
+             * @type {void | Promise<void>}
+             */
+            let result;
+            try {
+                result = task.fn();
+            }
+            catch (error) {
+                if (this.failTask(task, error))
+                    return;
+                continue;
+            }
+            if (result instanceof Promise) {
+                result.then(() => {
+                    task.resolve?.();
+                    this.resumeWork();
+                }, error => {
+                    if (!this.failTask(task, error))
+                        this.resumeWork();
+                });
+                return;
+            }
+            task.resolve?.();
+        }
+        this.workRunning = false;
+    });
     /**
      * @param {State} state
      * @returns {void}
@@ -476,6 +581,34 @@ export class Session {
         });
     }
     /**
+     * @template T
+     * @param {(ledger: MemoryLedger) => T | Promise<T>} fn
+     * @returns {{value: T | undefined | Promise<T | undefined>} | undefined}
+     */
+    installationLedger(fn) {
+        let used = false;
+        const owned = this.options.storage[runMemoryInstallation]?.(() => {
+            const ledger = this.recovery.currentLedger(this.lanes, this.caller);
+            if (ledger === undefined)
+                return undefined;
+            used = true;
+            return ledger ? fn(ledger) : this.installationFenced();
+        });
+        return used ? owned : undefined;
+    }
+    /**
+     * @param {readonly Stored[]} records
+     * @param {(MemorySlot | undefined)[]} slots
+     * @returns {true | undefined}
+     */
+    admitMemory(records, slots) {
+        const ledger = this.recovery.ledger();
+        if (!ledger)
+            return;
+        ledger.admit(records, slots, this.recovery.shareRequest);
+        return true;
+    }
+    /**
      * @returns {Promise<undefined>}
      */
     async installationFenced() {
@@ -567,6 +700,13 @@ export class Session {
      */
     request(request) { return this.effect(request).operation; }
     /**
+     * @param {Frame} _frame
+     * @param {number} _epoch
+     * @param {bigint} [_operation]
+     * @returns {void}
+     */
+    writeFrame(_frame, _epoch, _operation) { absent(); }
+    /**
      * @param {Installation} state
      * @returns {Promise<void>}
      */
@@ -611,7 +751,7 @@ export class Session {
      * @returns {void}
      */
     post(event) {
-        void this.enqueue(() => this.run(event)).catch(() => { });
+        this.enqueueVoid(() => this.run(event));
     }
     /**
      * @param {Phase} _scope

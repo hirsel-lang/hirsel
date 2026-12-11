@@ -1,13 +1,13 @@
 import type {Codec} from './protocol/codec.js';
 import {Frame, type Done, type QueueReply} from './protocol/frame.js';
 
-type Incoming = {attempt: number; data: unknown[]; bytes: bigint; drain(): Promise<void>};
+type Incoming = {attempt: number; data: unknown[]; bytes: bigint; drain(): void | Promise<void>};
 type Batch = Extract<Frame, {tag: 'Batch'}>;
 interface Receive {
-  schedule: (drain: () => Promise<void>) => void;
-  frame: (frame: Frame) => Promise<void> | undefined;
-  settle: (frames: readonly Batch[]) => Promise<void>;
-  invalid: () => Promise<void>;
+  schedule: (drain: () => void | Promise<void>) => void;
+  frame: (frame: Frame) => void | Promise<void>;
+  settle: (frames: readonly Batch[]) => void | Promise<void>;
+  invalid: () => void | Promise<void>;
   capacity: (bytes: bigint) => void;
 }
 
@@ -66,14 +66,21 @@ export class Inbox {
     let spare: Incoming | undefined;
     const group = (): Incoming => {
       const data: unknown[] = [], adjacent: Batch[] = [];
-      const batch = {attempt, data, bytes: 0n, drain: async () => {
+      const batch: Incoming = {attempt, data, bytes: 0n, drain: () => {
         if (this.tail === batch) this.seal();
-        try {
-          if (this.endedAttempt !== attempt) await this.drain(data, adjacent, codec, receive);
-        } finally {
+        const finish = () => {
           this.buffered -= batch.bytes;
           data.length = adjacent.length = 0;
           spare = batch;
+        };
+        if (this.endedAttempt === attempt) { finish(); return; }
+        try {
+          const drained = this.drain(data, adjacent, codec, receive);
+          if (drained instanceof Promise) return drained.finally(finish);
+          finish();
+        } catch (error) {
+          finish();
+          throw error;
         }
       }};
       return batch;
@@ -104,8 +111,8 @@ export class Inbox {
     };
   }
 
-  private async drain(messages: unknown[], adjacent: Batch[], codec: Codec<Frame>, receive: Receive): Promise<void> {
-    for (let i = 0; i < messages.length; i++) {
+  private drain(messages: unknown[], adjacent: Batch[], codec: Codec<Frame>, receive: Receive, start = 0): void | Promise<void> {
+    for (let i = start; i < messages.length; i++) {
       const message = messages[i];
       let frame: Frame;
       try {
@@ -113,9 +120,11 @@ export class Inbox {
         const bytes = message instanceof Uint8Array ? message : new Uint8Array(message);
         frame = (codec === Frame ? decodeReplyBatch(bytes) ?? decodeCredit(bytes) : undefined) ?? codec.decode(bytes);
       } catch {
-        if (adjacent.length) await receive.settle(adjacent);
-        await receive.invalid();
-        return;
+        if (adjacent.length) {
+          const settled = receive.settle(adjacent);
+          if (settled instanceof Promise) return settled.then(() => receive.invalid());
+        }
+        return receive.invalid();
       }
       const ordered = frame.tag === 'Batch' && frame.values[6].length > 0;
       if (frame.tag === 'Batch' && !frame.values[3].length && !frame.values[5].length && (ordered
@@ -124,16 +133,35 @@ export class Inbox {
         : frame.values[4].length > 0 && frame.values[4].every(({outcome}) =>
           outcome.tag === 'Returned' || outcome.tag === 'Failed'))) {
         if (adjacent.length && ordered !== (adjacent[0].values[6].length > 0)) {
-          await receive.settle(adjacent);
+          const settled = receive.settle(adjacent);
+          if (settled instanceof Promise) {
+            return settled.then(() => {
+              adjacent.length = 0;
+              adjacent.push(frame);
+              return this.drain(messages, adjacent, codec, receive, i + 1);
+            });
+          }
           adjacent.length = 0;
         }
         adjacent.push(frame);
       } else {
-        if (adjacent.length) { await receive.settle(adjacent); adjacent.length = 0; }
+        if (adjacent.length) {
+          const settled = receive.settle(adjacent);
+          if (settled instanceof Promise) {
+            return settled.then(() => {
+              adjacent.length = 0;
+              const handled = receive.frame(frame);
+              return handled instanceof Promise
+                ? handled.then(() => this.drain(messages, adjacent, codec, receive, i + 1))
+                : this.drain(messages, adjacent, codec, receive, i + 1);
+            });
+          }
+          adjacent.length = 0;
+        }
         const handled = receive.frame(frame);
-        if (handled) await handled;
+        if (handled instanceof Promise) return handled.then(() => this.drain(messages, adjacent, codec, receive, i + 1));
       }
     }
-    if (adjacent.length) await receive.settle(adjacent);
+    if (adjacent.length) return receive.settle(adjacent);
   }
 }
