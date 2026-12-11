@@ -1,3 +1,6 @@
+#[path = "dev_exec_law.rs"]
+mod exec_law;
+
 use super::{
     Fixture, PUBLIC,
     diff_law::{dev_call_entry, dev_public_address, write_dev_diff_fixture},

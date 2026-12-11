@@ -426,6 +426,28 @@ fn network(net: &mut net::NetGrant, rule: N) -> Result<(), String> {
     Ok(())
 }
 
+/// Launch prefix words (`--hirsel-exec=...`) for the `Exec` grants declared in `program`.
+pub fn exec_arguments(program: Option<&cfg::Program>) -> Result<Vec<String>, String> {
+    let Some(grants) = program.and_then(|program| program.grants.as_ref()) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for grant in grants {
+        if let G::Exec { policy, profiles } = grant {
+            let request = net::exec::Request::new(policy.clone(), profiles.clone())?;
+            out.push(
+                crate::exec_binding::ExecBinding {
+                    request,
+                    policy: None,
+                    workdir: None,
+                }
+                .argument(),
+            );
+        }
+    }
+    Ok(out)
+}
+
 /// Resolve the Program's typed grants using the package loader's binding rules.
 pub fn decode(values: impl IntoIterator<Item = G>) -> Result<Grants, String> {
     let mut out = Grants::default();

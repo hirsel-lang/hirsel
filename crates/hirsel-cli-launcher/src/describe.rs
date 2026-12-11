@@ -71,7 +71,7 @@ pub(crate) fn describe_child(
     n_place: u64,
     timeout: Duration,
 ) -> Result<Vec<u8>, DescribeError> {
-    describe_child_at(executable, n_place, timeout, None)
+    describe_child_at(executable, n_place, timeout, None, &[])
 }
 
 pub fn describe_child_at(
@@ -79,6 +79,7 @@ pub fn describe_child_at(
     n_place: u64,
     timeout: Duration,
     workdir: Option<&Path>,
+    exec: &[String],
 ) -> Result<Vec<u8>, DescribeError> {
     if let Some(recipe) = packed_module_recipe(executable) {
         let abs = std::path::absolute(executable)?;
@@ -118,7 +119,7 @@ pub fn describe_child_at(
         };
         return describe_packed_module(&code, recipe, record.decoded_bytes, &abs, n_place, timeout);
     }
-    child(executable, n_place, timeout, None, workdir, &[])
+    child(executable, n_place, timeout, None, workdir, exec)
 }
 
 pub fn packed_module_recipe(path: &Path) -> Option<hirsel_core_ids::ContentHash> {
@@ -466,6 +467,27 @@ mod tests {
         assert!(
             matches!(result, Err(DescribeError::ResponseTooLarge)),
             "{result:?}"
+        );
+    }
+    #[test]
+    fn describe_child_at_forwards_exec_prefix_before_n_place_and_mode() {
+        let root = tempfile::tempdir().unwrap();
+        let child = script(root.path(), "printf '%s' \"$1|$2|$3|$4\"");
+        let exec = [
+            "--hirsel-exec=profiles.hcfg probe".into(),
+            "--hirsel-exec=other.hcfg helper".into(),
+        ];
+        let output = describe_child_at(
+            &child,
+            256,
+            Duration::from_secs(1),
+            Some(root.path()),
+            &exec,
+        )
+        .unwrap();
+        assert_eq!(
+            output,
+            b"--hirsel-exec=profiles.hcfg probe|--hirsel-exec=other.hcfg helper|--hirsel-n-place=256|--hirsel-describe"
         );
     }
 }

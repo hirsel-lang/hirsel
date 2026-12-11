@@ -29,6 +29,7 @@ pub fn services(plan: &hirsel_core_net::LaunchPlan) -> Services {
         resolver: super::resolver::from_grants(&plan.net_rules, plan.cred_grants().flatten()),
         compiler: designates_compiler(&plan.parameters),
         places: places(&plan.parameters, plan.uses_places_stream()),
+        exec: false,
     }
 }
 
@@ -147,8 +148,13 @@ pub(super) fn emit(
             resolver: ceiling,
             compiler: plan.designates_compiler(),
             places: places(plan.parameters, plan.uses_places_stream()),
+            exec: !plan.exec.is_empty(),
         };
-        if services.compiler || services.needs_places() || services.resolver.needed() {
+        if services.compiler
+            || services.needs_places()
+            || services.resolver.needed()
+            || services.exec
+        {
             serde_json::to_writer(&mut bytes, &services).map_err(error)?;
         }
     }

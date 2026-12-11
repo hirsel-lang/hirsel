@@ -2,7 +2,7 @@ use super::{Artifact, BTreeMap, BTreeSet, Image, ImageFile, Images, io};
 use std::{fs::File, path::Path};
 
 impl Image {
-    pub fn dev_executable(path: &Path, n_place: u64) -> io::Result<Self> {
+    pub fn dev_executable(path: &Path, n_place: u64, prefix: Vec<String>) -> io::Result<Self> {
         let mut file = File::open(path)?;
         let mut hash = hirsel_core_ids::sha256::Sha256Writer::default();
         io::copy(&mut file, &mut hash)?;
@@ -21,7 +21,7 @@ impl Image {
             n_place,
             place: true,
             recording: false,
-            prefix: Vec::new(),
+            prefix,
             edge: None,
             env: None,
         })

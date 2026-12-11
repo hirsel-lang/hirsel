@@ -351,7 +351,14 @@ impl Supervisor<'_> {
                         .build_root
                         .or(inputs.root_limit)
                         .unwrap_or(crate::launch_settings::DEV_PLACE_ROOT);
-                    self.candidate(number, &path, &program_args, root_limit, build)
+                    self.candidate(
+                        number,
+                        &path,
+                        &program_args,
+                        root_limit,
+                        build,
+                        self.options.exec_args(inputs),
+                    )
                 };
                 if stopped() {
                     return Ok(Cycle::Settled);

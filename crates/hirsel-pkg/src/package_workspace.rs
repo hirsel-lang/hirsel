@@ -959,9 +959,19 @@ impl Member {
 pub fn launch_settings(
     directory: &Path,
 ) -> Result<crate::package_manifest::ManifestLaunch, Box<dyn std::error::Error>> {
+    launch_settings_and_exec(directory).map(|(launch, _)| launch)
+}
+
+/// Read the launch choices and declared `[program]` Exec launch prefix words
+/// (`--hirsel-exec=...`) of the selected package without building it.
+pub fn launch_settings_and_exec(
+    directory: &Path,
+) -> Result<(crate::package_manifest::ManifestLaunch, Vec<String>), Box<dyn std::error::Error>> {
     let Some(workspace) = Workspace::discover(directory)? else {
-        return Ok(Default::default());
+        return Ok((Default::default(), Vec::new()));
     };
     let selected = workspace.selected()?;
-    Ok(workspace.members[selected].package.launch.clone())
+    let package = &workspace.members[selected].package;
+    let exec = crate::package_dir::grants::exec_arguments(package.program.as_ref())?;
+    Ok((package.launch.clone(), exec))
 }

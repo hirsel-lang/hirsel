@@ -62,6 +62,9 @@ pub struct Services {
     /// The run's `places` stream, present for link acceptance or Places grants.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub places: Option<PlacesService>,
+    /// Whether the image carries linked `Exec` bindings requiring `--hirsel-exec=` at launch.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exec: bool,
 }
 
 impl Services {

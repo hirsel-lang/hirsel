@@ -21,14 +21,21 @@ impl Image {
         options: &Options,
         number: u64,
         root_limit: u64,
+        exec: Vec<String>,
     ) -> Result<Self, Error> {
         let mut file = fs::File::open(path)?;
+        let exec = if hirsel_launch::read_services(&file).is_ok_and(|services| services.exec) {
+            exec
+        } else {
+            Vec::new()
+        };
         let (describe, identity) = if hirsel_launch::is_place(&file) {
             let response = crate::sdk_command::describe_at(
                 path,
                 options.n_place,
                 Duration::from_secs(10),
                 Some(&options.workdir),
+                &exec,
             )?;
             let (describe, identity) = Describe::read_with_identity(&response)?;
             (Some(Arc::new(describe)), identity)
@@ -53,6 +60,7 @@ impl Image {
             },
             describe,
             packed: None,
+            exec,
         })
     }
 
@@ -107,6 +115,7 @@ impl Image {
             },
             describe: None,
             packed: Some(packed),
+            exec: Vec::new(),
         })
     }
 
@@ -129,7 +138,10 @@ impl<'a> Supervisor<'a> {
         let path = self.directory.image(number);
         let file = fs::File::open(&path)?;
         if hirsel_launch::is_place(&file) || hirsel_launch::is_executable(&file) {
-            return Image::read(&path, self.options, number, root_limit);
+            let exec = sources(&self.options.server)
+                .map(|inputs| self.options.exec_args(&inputs))
+                .unwrap_or_else(|_| self.options.exec.clone());
+            return Image::read(&path, self.options, number, root_limit, exec);
         }
         let mut admission = self.admission.borrow_mut();
         Ok(Image::module(
@@ -190,6 +202,7 @@ impl<'a> Supervisor<'a> {
             Ok(crate::launcher::Image::dev_executable(
                 &path,
                 self.options.n_place,
+                image.exec.clone(),
             )?)
         }
     }
@@ -395,6 +408,7 @@ impl<'a> Supervisor<'a> {
         program_args: &[String],
         root_limit: u64,
         mut build: Option<ContentHash>,
+        exec: Vec<String>,
     ) -> Result<Image, Error> {
         let file = fs::File::open(path)?;
         let executable = hirsel_launch::is_executable(&file) || hirsel_launch::is_place(&file);
@@ -422,7 +436,7 @@ impl<'a> Supervisor<'a> {
                 }
             }
         }
-        let mut image = Image::read(path, self.options, number, root_limit)?;
+        let mut image = Image::read(path, self.options, number, root_limit, exec)?;
         image.reference.build = build;
         Ok(image)
     }

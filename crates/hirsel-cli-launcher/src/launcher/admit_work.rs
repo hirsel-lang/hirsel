@@ -240,6 +240,7 @@ pub(super) fn work(
                         record,
                         &ad.records,
                         &ad.state.join("code"),
+                        directory.0.as_ref().map(|_| directory.1.as_path()),
                         summary_allowance,
                         deadline,
                     )

@@ -7,6 +7,7 @@ pub(super) struct Sources {
     pub(super) protected: Vec<PathBuf>,
     pub(super) has_grants: bool,
     pub(super) root_limit: Option<u64>,
+    pub(super) exec: Vec<String>,
 }
 
 pub(super) fn sources(server: &Path) -> Result<Sources, Error> {
@@ -63,11 +64,18 @@ pub(super) fn sources(server: &Path) -> Result<Sources, Error> {
         .selected()
         .ok()
         .and_then(|id| workspace.members.get(id));
+    let exec = match selected {
+        Some(member) => {
+            hirsel_pkg::package_dir::grants::exec_arguments(member.package.program.as_ref())?
+        }
+        None => Vec::new(),
+    };
     Ok(Sources {
         files,
         protected,
         has_grants: selected.is_some_and(|m| m.package.program.is_some()),
         root_limit: selected.and_then(|m| m.package.launch.root_limit),
+        exec,
     })
 }
 

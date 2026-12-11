@@ -227,6 +227,7 @@ pub(super) fn confirm(
     record: &AssemblyRecord,
     records: &Records,
     code: &std::path::Path,
+    workdir: Option<&std::path::Path>,
     n_place: u64,
     deadline: Instant,
 ) -> io::Result<Vec<u8>> {
@@ -248,10 +249,19 @@ pub(super) fn confirm(
         .map_err(|e| io::Error::other(e.to_string()))?
     } else {
         records.open_image(record.digest)?;
-        crate::describe::describe_child(
+        let exec: Vec<String> = if record.recipe == ContentHash::default() {
+            Vec::new()
+        } else {
+            let recipe =
+                record.read_recipe(&hirsel_core_driver::code_store::CodeStore::new(code))?;
+            hirsel_core_driver::exec_launch::arguments(&recipe).collect()
+        };
+        crate::describe::describe_child_at(
             &records.image_path(record.digest),
             n_place,
             deadline.saturating_duration_since(Instant::now()),
+            workdir,
+            &exec,
         )
         .map_err(|e| io::Error::other(e.to_string()))?
     };

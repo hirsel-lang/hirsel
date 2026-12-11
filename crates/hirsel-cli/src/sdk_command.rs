@@ -20,6 +20,7 @@ pub struct Options {
     pub timeout: Duration,
     pub n_place: u64,
     pub build: Vec<String>,
+    pub exec: Vec<String>,
     ts_output: TsOutput,
 }
 impl Options {
@@ -95,8 +96,8 @@ impl Options {
                 .unwrap_or(settings::PLACE_TIMEOUT_MS),
         )?;
         let cli_place = settings.number(settings::PLACE_BYTES)?;
-        let manifest = if program.is_dir() {
-            hirsel_pkg::package_workspace::launch_settings(&program)?
+        let (manifest, exec) = if program.is_dir() {
+            hirsel_pkg::package_workspace::launch_settings_and_exec(&program)?
         } else {
             Default::default()
         };
@@ -125,6 +126,7 @@ impl Options {
             timeout,
             n_place,
             build,
+            exec,
             ts_output,
         })
     }
@@ -133,7 +135,7 @@ impl Options {
 /// The launcher owns timeout, kill/reap and response bounds. Generation has no
 /// output effects until the child and every schema/name have succeeded.
 pub fn run(options: Options) -> Result<i32, Error> {
-    run_with(options, describe)
+    run_with(options, describe_with_exec)
 }
 
 pub(crate) fn write_protocol(request: Request<Opt>) -> Result<(), Error> {
@@ -159,21 +161,21 @@ pub(crate) fn write_protocol(request: Request<Opt>) -> Result<(), Error> {
 }
 
 pub(crate) fn run_hirsel(options: Options) -> Result<i32, Error> {
-    launch_and_generate(options, describe, |description, out| {
+    launch_and_generate(options, describe_with_exec, |description, out| {
         let out = out.ok_or("sdk hirsel requires --output DIR")?;
         hirsel_sdk::write_hirsel(&description, &out)
     })
 }
 
 pub(crate) fn run_rust_remote(options: Options) -> Result<i32, Error> {
-    launch_and_generate(options, describe, |description, out| {
+    launch_and_generate(options, describe_with_exec, |description, out| {
         let out = out.ok_or("sdk rust-remote requires --output DIR")?;
         hirsel_sdk::write_rust_remote(&description, FRAME_SCHEMA, &out)
     })
 }
 
 pub(crate) fn run_swift_remote(options: Options) -> Result<i32, Error> {
-    launch_and_generate(options, describe, |description, out| {
+    launch_and_generate(options, describe_with_exec, |description, out| {
         let out = out.ok_or("sdk swift-remote requires --output DIR")?;
         hirsel_sdk::write_swift_remote(&description, FRAME_SCHEMA, &out)
     })
@@ -186,10 +188,19 @@ pub(crate) fn describe(
     n_place: u64,
     timeout: Duration,
 ) -> Result<Vec<u8>, Error> {
+    describe_with_exec(executable, n_place, timeout, &[])
+}
+
+pub(crate) fn describe_with_exec(
+    executable: &Path,
+    n_place: u64,
+    timeout: Duration,
+    exec: &[String],
+) -> Result<Vec<u8>, Error> {
     if let Some(response) = crate::request::launch::dev::served::describe(executable, n_place)? {
         return Ok(response);
     }
-    describe_at(executable, n_place, timeout, None)
+    describe_at(executable, n_place, timeout, None, exec)
 }
 
 pub(crate) fn describe_at(
@@ -197,8 +208,9 @@ pub(crate) fn describe_at(
     n_place: u64,
     timeout: Duration,
     workdir: Option<&Path>,
+    exec: &[String],
 ) -> Result<Vec<u8>, Error> {
-    match crate::describe::describe_child_at(executable, n_place, timeout, workdir) {
+    match crate::describe::describe_child_at(executable, n_place, timeout, workdir, exec) {
         Ok(bytes) => Ok(bytes),
         Err(crate::describe::DescribeError::PlaceError(bytes)) => {
             Err(hirsel_sdk::place_error(&bytes)?.into())
@@ -209,7 +221,7 @@ pub(crate) fn describe_at(
 
 fn run_with(
     options: Options,
-    describe: impl FnOnce(&Path, u64, Duration) -> Result<Vec<u8>, Error>,
+    describe: impl FnOnce(&Path, u64, Duration, &[String]) -> Result<Vec<u8>, Error>,
 ) -> Result<i32, Error> {
     let format = options.ts_output;
     launch_and_generate(options, describe, |description, out| {
@@ -227,7 +239,7 @@ fn run_with(
 
 fn launch_and_generate(
     options: Options,
-    describe: impl FnOnce(&Path, u64, Duration) -> Result<Vec<u8>, Error>,
+    describe: impl FnOnce(&Path, u64, Duration, &[String]) -> Result<Vec<u8>, Error>,
     generate: impl FnOnce(Describe, Option<PathBuf>) -> Result<(), Error>,
 ) -> Result<i32, Error> {
     let work = tempfile::tempdir()?;
@@ -270,7 +282,14 @@ fn launch_and_generate(
         }
         executable
     };
-    let response = describe(&executable, options.n_place, options.timeout)?;
+    let exec: &[String] = if options.program.is_file() {
+        &[]
+    } else if hirsel_launch::services(&executable).is_ok_and(|services| services.exec) {
+        &options.exec
+    } else {
+        &[]
+    };
+    let response = describe(&executable, options.n_place, options.timeout, exec)?;
     generate(Describe::read(&response)?, options.out)?;
     Ok(0)
 }
@@ -365,15 +384,46 @@ mod tests {
             timeout: Duration::from_secs(10),
             n_place: 7,
             build: vec![],
+            exec: vec!["--hirsel-exec=profiles.hcfg probe".into()],
             ts_output: TsOutput::Packaged,
         };
-        let error = run_with(options, |_, n_place, _| {
+        let error = run_with(options, |_, n_place, _, exec| {
             assert_eq!(n_place, 7);
+            assert!(exec.is_empty());
             Err("PlaceTimedOut".into())
         })
         .unwrap_err();
         assert_eq!(error.to_string(), "PlaceTimedOut");
         assert!(!output.exists());
+    }
+
+    #[test]
+    fn sdk_command_reads_program_exec_grants_from_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("app.hirsel"), "pub fn main() -> () {}\n").unwrap();
+        std::fs::write(
+            dir.path().join("hirsel.hcfg"),
+            r#"pkg_v1.Package(
+    name: "fixture.test/app",
+    version: "1.0.0",
+    min_hirsel: "0.5.0",
+    charge: ChargeV1,
+    sources: [("app.hirsel", "app")],
+    dependencies: [],
+    program: Some(Program(
+        module: Some("app"),
+        function: Some("main"),
+        grants: Some([Clock, Exec(policy: "profiles.hcfg", profiles: ["probe", "aux"])]),
+    )),
+)
+"#,
+        )
+        .unwrap();
+        let options = parse(&["sdk", "ts", dir.path().to_str().unwrap(), "-o", "out"]).unwrap();
+        assert_eq!(
+            options.exec,
+            vec!["--hirsel-exec=profiles.hcfg probe,aux".to_owned()]
+        );
     }
 
     #[test]
@@ -394,6 +444,7 @@ mod tests {
                 timeout,
                 n_place,
                 build: vec![],
+                exec: vec![],
                 ts_output: TsOutput::Packaged,
             };
             assert_eq!(run(options).unwrap_err().to_string(), expected);

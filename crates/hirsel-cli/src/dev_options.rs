@@ -12,6 +12,7 @@ pub(super) struct Options {
     pub(super) release_memory: Option<u64>,
     pub(super) retired_code_bytes: u64,
     net: bool,
+    pub(super) exec: Vec<String>,
     pub(super) arguments: Vec<String>,
     pub(super) store: Option<PathBuf>,
     pub(super) fresh: bool,
@@ -94,6 +95,7 @@ impl Options {
             build: Vec::new(),
             build_root: None,
             net: false,
+            exec: Vec::new(),
             arguments: {
                 let args = invocation.arguments.clone();
                 if let Some(plan) = desired {
@@ -152,6 +154,14 @@ impl Options {
                 }
                 Opt::Grant(value) => {
                     options.net |= value.starts_with("Net");
+                    if let Some(request) = value.strip_prefix("Exec=") {
+                        let request = hirsel_core_net::exec::Request::parse(request)?;
+                        options
+                            .exec
+                            .push(format!("--hirsel-exec={}", request.text()));
+                    } else if value == "Exec" {
+                        return Err(hirsel_core_net::exec::GRANT_SYNTAX.into());
+                    }
                     ("--grant", Some(value))
                 }
                 Opt::Dir(value) => ("--dir", Some(value)),
@@ -232,6 +242,10 @@ impl Options {
             build.extend(["--grant".into(), "Net=Listen 127.0.0.1/32 0-65535".into()]);
         }
         build
+    }
+
+    pub(super) fn exec_args(&self, inputs: &Sources) -> Vec<String> {
+        inputs.exec.iter().chain(&self.exec).cloned().collect()
     }
 
     pub(super) fn build_args(

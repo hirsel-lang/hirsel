@@ -119,6 +119,8 @@ struct Image {
     describe: Option<Arc<Describe>>,
     /// A Place that dev's pack host serves.
     packed: Option<Stageable>,
+    /// Launch `--hirsel-exec=` approval prefix words for dedicated executables.
+    exec: Vec<String>,
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -218,8 +220,10 @@ impl<'a> Supervisor<'a> {
             return self.open_catalogued(image, store, version);
         }
         let executable = self.directory.image(image.reference.number);
+        let mut args = image.exec.clone();
+        args.extend(self.options.arguments.iter().cloned());
         let mut child = launcher::start_plain(
-            launcher::plain(&executable, &self.options.arguments),
+            launcher::plain(&executable, &args),
             &self.options.workdir,
             &self.listener,
             self.options.timing,
@@ -628,7 +632,11 @@ impl<'a> Supervisor<'a> {
         } else {
             self.directory.image(candidate.reference.number)
         };
-        let image = crate::launcher::Image::dev_executable(&executable, self.options.n_place)?;
+        let image = crate::launcher::Image::dev_executable(
+            &executable,
+            self.options.n_place,
+            candidate.exec.clone(),
+        )?;
         self.ensure_place_launcher()?;
         self.stop_place()?;
         if stopped() {
