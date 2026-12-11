@@ -331,14 +331,45 @@ pub enum Executable {
     Unavailable(String),
 }
 
+/// Whether `Metadata::native` defers hashing the running image until the first
+/// digest read on this host OS.
+pub const DEFERRED_NATIVE_DIGEST: bool = cfg!(target_os = "linux");
+
 #[cfg(target_os = "linux")]
-type DeferredDigest = LazyLock<Executable, Box<dyn FnOnce() -> Executable + Send>>;
+type LazyExecutable = LazyLock<Executable, Box<dyn FnOnce() -> Executable + Send>>;
+
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+struct DeferredDigest {
+    digest: Arc<LazyExecutable>,
+    offload: Option<fn(Box<dyn FnOnce() + Send>)>,
+}
+
+#[cfg(target_os = "linux")]
+impl DeferredDigest {
+    fn executable(&self) -> &Executable {
+        if let Some(executable) = LazyLock::get(&self.digest) {
+            return executable;
+        }
+        if let Some(offload) = self.offload {
+            let digest = Arc::clone(&self.digest);
+            offload(Box::new(move || {
+                let _ = LazyLock::force(&digest);
+            }));
+        }
+        LazyLock::force(&self.digest)
+    }
+
+    fn is_resolved(&self) -> bool {
+        LazyLock::get(&self.digest).is_some()
+    }
+}
 
 #[derive(Clone)]
 enum Image {
     Ready(Executable),
     #[cfg(target_os = "linux")]
-    Deferred(Arc<DeferredDigest>),
+    Deferred(DeferredDigest),
 }
 
 impl Image {
@@ -346,7 +377,15 @@ impl Image {
         match self {
             Self::Ready(executable) => executable,
             #[cfg(target_os = "linux")]
-            Self::Deferred(digest) => LazyLock::force(digest),
+            Self::Deferred(deferred) => deferred.executable(),
+        }
+    }
+
+    fn is_resolved(&self) -> bool {
+        match self {
+            Self::Ready(_) => true,
+            #[cfg(target_os = "linux")]
+            Self::Deferred(deferred) => deferred.is_resolved(),
         }
     }
 }
@@ -424,11 +463,37 @@ impl Metadata {
         if let Ok(file) = &file
             && let Some(image) = MappedImage::new(file)
         {
-            let digest: DeferredDigest =
+            let digest: LazyExecutable =
                 LazyLock::new(Box::new(move || Executable::Digest(image.digest())));
-            return Self::with_image(Image::Deferred(Arc::new(digest)), target, n_place, describe);
+            return Self::with_image(
+                Image::Deferred(DeferredDigest {
+                    digest: Arc::new(digest),
+                    offload: None,
+                }),
+                target,
+                n_place,
+                describe,
+            );
         }
         Self::with_image(Image::Ready(read_digest(file)), target, n_place, describe)
+    }
+
+    /// Run the one-time deferred executable digest on a host-managed stack
+    /// (such as `hirsel-memory`) instead of the calling fiber or worker stack.
+    pub fn with_digest_offload(mut self, offload: fn(Box<dyn FnOnce() + Send>)) -> Self {
+        #[cfg(target_os = "linux")]
+        if let Image::Deferred(deferred) = &mut self.executable {
+            deferred.offload = Some(offload);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = offload;
+        self
+    }
+
+    /// True when the executable digest is already materialized without forcing
+    /// deferred hashing of `/proc/self/exe`.
+    pub fn digest_resolved(&self) -> bool {
+        self.executable.is_resolved()
     }
 
     pub fn artifact(path: &Path, target: &str, n_place: u64, describe: bool) -> Self {

@@ -422,3 +422,120 @@ fn parked_unit_deferred_trim_churn_stays_within_cap_and_releases_on_idle() {
         "global deferred trim counter leaked after churn"
     );
 }
+
+#[test]
+fn native_metadata_digest_is_lazy_and_resolves_from_guest_fiber_on_memory_thread() {
+    if hirsel_test_platform::process::run_isolated(
+        "units::memory::tests::native_metadata_digest_is_lazy_and_resolves_from_guest_fiber_on_memory_thread",
+    ) {
+        return;
+    }
+    use hirsel_rt_kernel::process::Config;
+    use hirsel_rt_kernel::units::memory::SharedMemory;
+    use std::io::Read as _;
+    use std::ptr;
+
+    unsafe extern "C" fn diagnostic(_: *mut u8, _: *const u8, _: usize) {
+        panic!("unexpected diagnostic during launch digest law");
+    }
+
+    let mut image = Vec::new();
+    hirsel_core_ids::launch::running_image()
+        .unwrap()
+        .read_to_end(&mut image)
+        .unwrap();
+    let expected = hirsel_rt_host::os_tls::sha256(&image);
+    run(plan(), || {
+        let memory = &super::super::pool().memory;
+        let launch = memory.native_metadata("x86_64-unknown-linux-gnu", 419, false);
+        assert_eq!(
+            launch.digest_resolved(),
+            !hirsel_core_ids::launch::DEFERRED_NATIVE_DIGEST,
+            "Memory::native_metadata must not force MappedImage::digest eagerly"
+        );
+        let second = memory.native_metadata("x86_64-unknown-linux-gnu", 419, false);
+        assert_eq!(
+            second.digest_resolved(),
+            !hirsel_core_ids::launch::DEFERRED_NATIVE_DIGEST
+        );
+
+        let config = Config {
+            root_limit: 4096,
+            args: ptr::null(),
+            args_len: 0,
+            grants: ptr::null(),
+            grants_len: 0,
+            provider: ptr::null(),
+            state: ptr::null_mut(),
+            diagnostic,
+            describe: None,
+            scheduler: hirsel_rt_kernel::tasks::SchedulerProvider::default(),
+            stop_fd: 2,
+            capabilities: ptr::null(),
+            capabilities_len: 0,
+            close_grants: None,
+            launch: &launch,
+            describe_output: None,
+        };
+        let mut ctx = context::new(4096);
+        ctx.run = &config;
+
+        // Non-digest launch words must leave the executable digest unhashed.
+        // SAFETY: `config`, `ctx`, and `launch` remain pinned through the reads.
+        unsafe {
+            assert_eq!(
+                hirsel_rt_host::entry::hirsel_core_launch_word(&ctx, 0, 0),
+                419
+            );
+            assert_eq!(
+                hirsel_rt_host::entry::hirsel_core_launch_word(&ctx, 5, 0),
+                0
+            );
+        }
+        assert_eq!(
+            launch.digest_resolved(),
+            !hirsel_core_ids::launch::DEFERRED_NATIVE_DIGEST
+        );
+
+        // Spawn a concurrent helper on the 1-worker pool to prove concurrent
+        // digest readers serialize cleanly on `hirsel-memory` without deadlocking.
+        let helper_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let helper_digest = std::sync::Arc::new(Mutex::new(Vec::<u8>::new()));
+        let helper_launch = second.clone();
+        let done_flag = helper_done.clone();
+        let digest_slot = helper_digest.clone();
+        let job = hirsel_rt_kernel::units::one_turn(move || {
+            *digest_slot.lock().unwrap() = helper_launch.digest().to_vec();
+            done_flag.store(true, Ordering::Release);
+        });
+        assert!(hirsel_rt_kernel::units::spawn_job(job).is_ok());
+
+        // First digest read runs from a guest fiber stack and offloads to `hirsel-memory`.
+        let stack = memory.take_task_stack().unwrap();
+        let mut from_fiber = Vec::new();
+        // SAFETY: the freshly taken task stack is ours; `ctx` stays pinned until `call` returns.
+        unsafe {
+            stack.call(|| {
+                let len = hirsel_rt_host::entry::hirsel_core_launch_word(&ctx, 1, 0);
+                assert_eq!(len, 32);
+                from_fiber.extend(
+                    (0..len)
+                        .map(|i| hirsel_rt_host::entry::hirsel_core_launch_word(&ctx, 2, i) as u8),
+                );
+            });
+        }
+        memory.put_task_stack(stack);
+
+        assert_eq!(from_fiber.as_slice(), expected.as_ref());
+        assert!(launch.digest_resolved());
+        assert!(second.digest_resolved());
+        assert_eq!(second.digest(), expected.as_ref());
+
+        let deadline = super::super::now() + 5_000_000_000;
+        while !helper_done.load(Ordering::Acquire) {
+            assert!(super::super::now() < deadline, "helper unit timed out");
+            super::super::park(Some(super::super::now() + 1_000_000));
+        }
+        assert_eq!(helper_digest.lock().unwrap().as_slice(), expected.as_ref());
+    });
+}

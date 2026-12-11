@@ -632,3 +632,45 @@ fn idle_search_caps_searchers_at_one() {
         }
     });
 }
+
+#[test]
+fn native_metadata_stays_lazy_and_offloads_digest_to_memory_thread() {
+    in_fresh_pool_process(
+        "native_metadata_stays_lazy_and_offloads_digest_to_memory_thread",
+        || {
+            run_pool_test(1, 0, &|| {
+                let memory = &pool().memory;
+                let launch = memory.native_metadata("x86_64-unknown-linux-gnu", 419, false);
+                assert_eq!(
+                    launch.digest_resolved(),
+                    !hirsel_core_ids::launch::DEFERRED_NATIVE_DIGEST,
+                    "Memory::native_metadata must not eagerly hash the running image"
+                );
+                let clone = memory.native_metadata("x86_64-unknown-linux-gnu", 419, false);
+                assert_eq!(
+                    clone.digest_resolved(),
+                    !hirsel_core_ids::launch::DEFERRED_NATIVE_DIGEST
+                );
+
+                let thread_name = Arc::new(std::sync::Mutex::new(None::<String>));
+                let observed = Arc::clone(&thread_name);
+                memory::offload_launch_digest(Box::new(move || {
+                    *observed.lock().unwrap() = std::thread::current().name().map(str::to_owned);
+                }));
+                assert_eq!(
+                    thread_name.lock().unwrap().as_deref(),
+                    Some("hirsel-memory"),
+                    "digest offload inside a pool unit must run on hirsel-memory"
+                );
+
+                // First digest read offloads hashing and caches across clones.
+                let digest = launch.digest();
+                assert_eq!(digest.len(), 32);
+                assert!(launch.digest_resolved());
+                assert!(clone.digest_resolved());
+                assert_eq!(clone.digest(), digest);
+                0
+            });
+        },
+    );
+}

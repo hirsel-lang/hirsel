@@ -241,3 +241,55 @@ fn serving_fields_decode_exactly_what_runner_reads() {
         assert!(Metadata::from_serving_fields(&bytes).is_none(), "{case}");
     }
 }
+
+#[test]
+fn native_metadata_digest_is_lazy_offloaded_once_and_cached_across_clones() {
+    use std::io::Read as _;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static OFFLOAD_CALLS: AtomicUsize = AtomicUsize::new(0);
+    fn count_offload(resolve: Box<dyn FnOnce() + Send>) {
+        OFFLOAD_CALLS.fetch_add(1, Ordering::AcqRel);
+        resolve();
+    }
+
+    let launch =
+        Metadata::native("x86_64-unknown-linux-gnu", 419, false).with_digest_offload(count_offload);
+    assert_eq!(
+        launch.digest_resolved(),
+        !DEFERRED_NATIVE_DIGEST,
+        "Metadata::native must keep MappedImage::digest lazy on Linux"
+    );
+    // Reading non-digest launch words must not trigger hashing.
+    assert_eq!(launch.word(0, 0), 419);
+    assert_eq!(launch.word(3, 0), "x86_64-unknown-linux-gnu".len() as u64);
+    assert_eq!(launch.word(5, 0), 0);
+    assert_eq!(launch.digest_resolved(), !DEFERRED_NATIVE_DIGEST);
+    assert_eq!(OFFLOAD_CALLS.load(Ordering::Acquire), 0);
+
+    let clone = launch.clone();
+    assert_eq!(clone.digest_resolved(), !DEFERRED_NATIVE_DIGEST);
+
+    let digest = launch.digest();
+    assert_eq!(digest.len(), 32);
+    assert!(launch.digest_resolved());
+    assert!(clone.digest_resolved());
+    assert_eq!(
+        OFFLOAD_CALLS.load(Ordering::Acquire),
+        usize::from(DEFERRED_NATIVE_DIGEST)
+    );
+
+    // Subsequent reads on either clone hit the cached LazyLock without offloading again.
+    assert_eq!(clone.digest(), digest);
+    assert_eq!(launch.word(1, 0), 32);
+    assert_eq!(launch.word(2, 0), u64::from(digest[0]));
+    assert_eq!(
+        OFFLOAD_CALLS.load(Ordering::Acquire),
+        usize::from(DEFERRED_NATIVE_DIGEST)
+    );
+
+    let mut image = Vec::new();
+    running_image().unwrap().read_to_end(&mut image).unwrap();
+    let expected = hash_bytes(&image);
+    assert_eq!(digest, &expected[..]);
+}

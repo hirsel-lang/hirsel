@@ -4,6 +4,25 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// A process's resolved cgroup v2 directory together with the cgroup2 mount
+/// point that roots its hierarchy.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Resolved {
+    pub mount_root: PathBuf,
+    pub directory: PathBuf,
+}
+
+impl Resolved {
+    /// Ancestor cgroup directories from [`Self::directory`] up to and including
+    /// [`Self::mount_root`], stopping at the cgroup2 mount root rather than
+    /// walking into `/sys/fs`, `/sys`, or `/`.
+    pub fn ancestors(&self) -> impl Iterator<Item = &Path> {
+        self.directory
+            .ancestors()
+            .take_while(|path| path.starts_with(&self.mount_root))
+    }
+}
+
 /// The directory of the cgroup a `/proc/<pid>/cgroup` text names, under the cgroup2 mount
 /// of a `/proc/self/mountinfo` text whose root holds it: the mount point joined with the
 /// cgroup path less that mount's root, so a relocated or namespaced mount resolves. With
@@ -11,6 +30,12 @@ use std::{
 /// membership or no cgroup2 mount is `Unsupported`; a membership outside every cgroup2
 /// mount's root is `NotFound`.
 pub fn resolve(mountinfo: &str, cgroup: &str) -> io::Result<PathBuf> {
+    resolve_mounted(mountinfo, cgroup).map(|resolved| resolved.directory)
+}
+
+/// Like [`resolve`], also returning the cgroup2 mount root so callers walking
+/// ancestor limits never probe directories outside the cgroup2 mount.
+pub fn resolve_mounted(mountinfo: &str, cgroup: &str) -> io::Result<Resolved> {
     let unsupported = |why| io::Error::new(io::ErrorKind::Unsupported, why);
     let path = cgroup
         .lines()
@@ -18,28 +43,49 @@ pub fn resolve(mountinfo: &str, cgroup: &str) -> io::Result<PathBuf> {
         .ok_or_else(|| unsupported("no cgroup v2 membership"))?;
     let path = Path::new(path);
     let mut mounts = 0;
-    let mut best: Option<(usize, PathBuf)> = None;
+    let mut best: Option<(usize, Resolved)> = None;
     for line in mountinfo.lines() {
         // id parent major:minor root point options [optional...] - fstype source super
-        let fields: Vec<&str> = line.split(' ').collect();
-        let Some(dash) = fields.iter().skip(6).position(|f| *f == "-") else {
+        let Some((before, after)) = line.split_once(" - ") else {
             continue;
         };
-        if fields.get(6 + dash + 1) != Some(&"cgroup2") {
+        if after.split(' ').next() != Some("cgroup2") {
+            continue;
+        }
+        let mut fields = before.split(' ');
+        let Some(root_field) = fields.nth(3) else {
+            continue;
+        };
+        let Some(point_field) = fields.next() else {
+            continue;
+        };
+        if fields.next().is_none() {
             continue;
         }
         mounts += 1;
-        let root = unescape(fields[3]);
+        let root = unescape(root_field);
         let Ok(within) = path.strip_prefix(&root) else {
             continue;
         };
         let depth = root.components().count();
         if best.as_ref().is_none_or(|(best, _)| depth > *best) {
-            best = Some((depth, unescape(fields[4]).join(within)));
+            let mount_root = unescape(point_field);
+            let directory = if within.as_os_str().is_empty() {
+                mount_root.clone()
+            } else {
+                mount_root.join(within)
+            };
+            best = Some((
+                depth,
+                Resolved {
+                    mount_root,
+                    directory,
+                },
+            ));
         }
     }
     match best {
-        Some((_, directory)) => Ok(directory),
+        Some((_, resolved)) => Ok(resolved),
         None if mounts == 0 => Err(unsupported("no cgroup2 mount")),
         None => Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -74,4 +120,82 @@ fn unescape(field: &str) -> PathBuf {
         }
     }
     PathBuf::from(std::ffi::OsString::from_vec(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ancestors_stop_at_cgroup_v2_mount_root() {
+        let mountinfo = "\
+22 1 0:21 / /sys rw,nosuid - sysfs sysfs rw
+28 22 0:26 / /sys/fs/cgroup rw,nosuid - cgroup2 cgroup2 rw,nsdelegate
+";
+        let resolved =
+            resolve_mounted(mountinfo, "0::/user.slice/user-1000.slice/session-1.scope").unwrap();
+        assert_eq!(resolved.mount_root, Path::new("/sys/fs/cgroup"));
+        assert_eq!(
+            resolved.directory,
+            Path::new("/sys/fs/cgroup/user.slice/user-1000.slice/session-1.scope")
+        );
+        let walked: Vec<&Path> = resolved.ancestors().collect();
+        assert_eq!(
+            walked,
+            vec![
+                Path::new("/sys/fs/cgroup/user.slice/user-1000.slice/session-1.scope"),
+                Path::new("/sys/fs/cgroup/user.slice/user-1000.slice"),
+                Path::new("/sys/fs/cgroup/user.slice"),
+                Path::new("/sys/fs/cgroup"),
+            ]
+        );
+        assert!(!walked.contains(&Path::new("/sys/fs")));
+        assert!(!walked.contains(&Path::new("/sys")));
+        assert!(!walked.contains(&Path::new("/")));
+    }
+
+    #[test]
+    fn root_cgroup_and_namespaced_mounts_resolve_within_mount_root() {
+        let mountinfo = "\
+28 22 0:26 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw
+29 22 0:26 /kubepods/pod1 /mnt/pod\\040cg rw - cgroup2 cgroup2 rw
+";
+        let root_cg = resolve_mounted(mountinfo, "0::/").unwrap();
+        assert_eq!(
+            root_cg.ancestors().collect::<Vec<_>>(),
+            vec![Path::new("/sys/fs/cgroup")]
+        );
+        let namespaced = resolve_mounted(mountinfo, "0::/kubepods/pod1/crio-abc").unwrap();
+        assert_eq!(namespaced.mount_root, Path::new("/mnt/pod cg"));
+        assert_eq!(namespaced.directory, Path::new("/mnt/pod cg/crio-abc"));
+        assert_eq!(
+            namespaced.ancestors().collect::<Vec<_>>(),
+            vec![Path::new("/mnt/pod cg/crio-abc"), Path::new("/mnt/pod cg")]
+        );
+        assert_eq!(
+            resolve(mountinfo, "0::/kubepods/pod1/crio-abc").unwrap(),
+            Path::new("/mnt/pod cg/crio-abc")
+        );
+    }
+
+    #[test]
+    fn missing_membership_or_mount_reports_expected_errors() {
+        let mountinfo = "28 22 0:26 /only/sub /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n";
+        assert_eq!(
+            resolve_mounted(mountinfo, "1:name=systemd:/a")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(
+            resolve_mounted("22 1 0:21 / /sys rw - sysfs sysfs rw\n", "0::/")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(
+            resolve_mounted(mountinfo, "0::/other").unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+    }
 }

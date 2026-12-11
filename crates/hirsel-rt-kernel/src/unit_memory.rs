@@ -635,10 +635,11 @@ impl SharedMemory for Memory {
     }
 
     fn native_metadata(&self, target: &str, n_place: u64, describe: bool) -> Metadata {
-        // All units have the same target and leading launch options. Resolve
-        // the lazy digest here so its file mapping is also released here.
-        // The memory thread resolves it once; later jobs find it set. No
-        // worker waits inside `get_or_init`.
+        // All units have the same target and leading launch options. Pin the
+        // image mapping once on the memory thread while keeping the digest
+        // lazy; the first digest reader offloads hashing and unmapping back to
+        // `hirsel-memory` so no worker or fiber stack hashes `/proc/self/exe`
+        // or waits inside `LazyLock`.
         if let Some(launch) = self.launch.get() {
             return launch.clone();
         }
@@ -653,12 +654,22 @@ impl SharedMemory for Memory {
             let launch = unsafe { &*cell.0 };
             launch
                 .get_or_init(|| {
-                    let launch = crate::host::native_metadata(&target, n_place, describe);
-                    let _ = launch.digest();
-                    launch
+                    crate::host::native_metadata(&target, n_place, describe)
+                        .with_digest_offload(offload_launch_digest)
                 })
                 .clone()
         })
+    }
+}
+
+pub(super) fn offload_launch_digest(resolve: Box<dyn FnOnce() + Send>) {
+    if super::untied()
+        && let Some(pool) = super::installed_pool()
+        && !pool.stop.load(Ordering::Acquire)
+    {
+        pool.memory.map(resolve);
+    } else {
+        resolve();
     }
 }
 
