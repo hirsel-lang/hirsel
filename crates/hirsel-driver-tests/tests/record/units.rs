@@ -2,6 +2,7 @@ mod capacity;
 mod clients;
 mod dirs;
 mod entries;
+mod epoch_prune;
 mod handles;
 mod helpers;
 mod imports;

@@ -611,7 +611,7 @@ commands! {
         Simple(NoOption), Namespace: HELP;
     "debug bundle", "debug bundle [package-dir] --out FILE [--entry DEFINITION] [--target TRIPLE]", "Write the debug bundle of an entry: its CoreIR, debug map and source.";
         Compiler(CompilerOption), One: PackageStore, Locked, Offline, Frozen, DebugOut, Entry, Target, Libraries, Store, HELP, Setting as Repeatable;
-    "tape", "tape <capture|export|inspect|replay|verify>", "Request, export, verify or replay recordings.";
+    "tape", "tape <capture|export|inspect|prune|replay|verify>", "Request, export, prune, verify or replay recordings.";
         Simple(NoOption), Namespace: HELP;
     "tape capture", "tape capture GROUP --for DURATION [--context NAME] [--json]", "Ask the selected host to record a group for the given duration.";
         [TapeCapture] TapeCapture(TapeCaptureOption), One: HELP, CaptureFor as Once, Context as Once, Json as Once;
@@ -619,6 +619,8 @@ commands! {
         [TapeExport] Tape(TapeOption), One: TapeOut, HostState, Json, HELP;
     "tape inspect", "tape inspect TAPE --include-credentials --out FILE [--json]", "Write credential-bearing frame details to a private file.";
         [TapeExport] Tape(TapeOption), One: IncludeCredentials, TapeOut, Json, HELP;
+    "tape prune", "tape prune TAPE --out FILE [--drop-unit UNIT]... [--keep-last-epochs N] [--json]", "Prune finished epoch units from a recording with transitive blob garbage collection.";
+        [TapePrune] Tape(TapeOption), One: TapeOut, TapeDropUnit as Repeatable, TapeKeepLastEpochs as Once, Json, HELP;
     "tape verify", "tape verify TAPE [--json]", "Verify block, blob and cross-unit history consistency of a recording.";
         [TapeVerify] Tape(TapeOption), One: Json, HELP;
     "inspect", "inspect [package-dir | ARCHIVE.hpkg | DEPENDENCY | --core | --std] [--interface [--module MODULE] [--filter TEXT] [--json] | --foreign-header MODULE | --foreign-abi MODULE | --dependents DEF [--transitive] | --unused [--library]]", "Inspect a package's declarations and dependencies. The default is --interface.";
@@ -734,5 +736,7 @@ pub use values::{catalog_id, operation_id, store_request_id, wait_duration};
 
 #[cfg(test)]
 hirsel_guard::install!();
+#[cfg(test)]
+mod tape_prune_tests;
 #[cfg(test)]
 mod tests;

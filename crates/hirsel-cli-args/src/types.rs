@@ -17,6 +17,7 @@ pub(crate) enum ReadContract {
     Operation,
     TapeCapture,
     TapeExport,
+    TapePrune,
     TapeVerify,
     Workloads,
     Node,

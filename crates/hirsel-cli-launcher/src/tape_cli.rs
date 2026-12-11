@@ -62,9 +62,25 @@ pub(crate) fn run_route(
     format::run_route(|buf| read(&mut file, buf)).map_err(replay_header_error)
 }
 
-/// Sorted unit paths for `Opaque` and `Pruned` streams recorded in `path`.
+/// Sorted unit paths for `Opaque` and `Pruned` streams recorded in `path`
+/// (supporting both raw `.tape` files and sealed `.htseal` tapes).
 pub fn skipped_units(path: &Path) -> io::Result<(Vec<String>, Vec<String>)> {
-    let file = File::open(path)?;
+    let mut magic = [0u8; 8];
+    let is_sealed = {
+        let mut f = File::open(path)?;
+        f.read_exact(&mut magic).is_ok() && &magic == b"HTSEAL1\0"
+    };
+    let _scratch;
+    let plain_path = if is_sealed {
+        let dir = tempfile::tempdir()?;
+        let (opened, _) = portable::open(path, dir.path())?;
+        _scratch = Some(dir);
+        opened
+    } else {
+        _scratch = None;
+        path.to_path_buf()
+    };
+    let file = File::open(&plain_path)?;
     let read_at = |offset, buf: &mut [u8]| loop {
         match file.read_at(buf, offset) {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
@@ -106,9 +122,13 @@ pub mod portable;
 #[path = "tape_telemetry.rs"]
 pub mod telemetry;
 
+#[path = "tape_prune.rs"]
+mod prune_cli;
+
 #[path = "tape_verify.rs"]
 mod verify_cli;
 
+pub use prune_cli::{PruneCliError, PruneOptions, prune_file};
 #[cfg(feature = "host-test-fixtures")]
 pub use verify_cli::minimal_valid_tape_for_test;
 pub use verify_cli::{VerifyCliError, verify_file, violation_json};

@@ -425,6 +425,102 @@ impl Index {
         }
     }
 
+    /// Raw `(block_number, byte_offset)` locations of every block belonging to
+    /// stream `id`, starting with its header block (`seq == 0`).
+    pub(crate) fn stream_locations(&self, id: u32) -> Option<Vec<(u64, u64)>> {
+        let stream = self.streams.get(&id)?;
+        let mut out = Vec::new();
+        let h = stream.header();
+        out.push((h.number, h.offset));
+        if let Stream::Recorded { blocks, .. } = stream {
+            out.reserve(blocks.len());
+            for loc in blocks {
+                out.push((loc.number, loc.offset));
+            }
+        }
+        Some(out)
+    }
+
+    /// Read and validate one raw wire block at `(number, offset)` without altering it.
+    pub(crate) fn read_raw_block<E>(
+        tape_id: &[u8; 16],
+        number: u64,
+        mut offset: u64,
+        mut read: impl FnMut(u64, &mut [u8]) -> Result<usize, E>,
+    ) -> Result<Vec<u8>, ReadError<E>> {
+        let mut bytes = Vec::new();
+        read_block(&mut bytes, number, &mut |buf| {
+            let n = read(offset, buf)?;
+            offset += n as u64;
+            Ok(n)
+        })?;
+        check_head(&bytes, number)?;
+        check_digest(&bytes, tape_id, number)?;
+        Ok(bytes)
+    }
+
+    /// Scan a standalone sequence of `BLOB_STREAM` blocks (`seq = 0, 1, ...`)
+    /// into a [`BlobIndex`], used by the bounded epoch flight recorder.
+    pub(crate) fn index_blob_stream<E>(
+        tape_id: [u8; 16],
+        mut read: impl FnMut(u64, &mut [u8]) -> Result<usize, E>,
+    ) -> Result<BlobIndex, ReadError<E>> {
+        let mut index = Self {
+            tape_id,
+            streams: BTreeMap::new(),
+            children: BTreeMap::new(),
+            blobs: BTreeMap::new(),
+            partial: false,
+            blob_truncated: false,
+        };
+        let mut offset = 0u64;
+        let mut next = |current: &mut u64, buf: &mut [u8]| {
+            let n = read(*current, buf)?;
+            *current += n as u64;
+            Ok(n)
+        };
+        let mut bytes = Vec::new();
+        let mut blob_next_seq = 0u64;
+        let mut open_blob: Option<OpenBlob> = None;
+        for number in 0u64.. {
+            let location = Location { number, offset };
+            match read_block(&mut bytes, number, &mut |buf| next(&mut offset, buf)) {
+                Ok(()) => {}
+                Err(ReadError::Format(Stop::Missing)) => break,
+                Err(ReadError::Format(Stop::Truncated)) => {
+                    index.partial = true;
+                    break;
+                }
+                Err(other) => return Err(other),
+            }
+            check_head(&bytes, number)?;
+            check_digest(&bytes, &tape_id, number)?;
+            let (id, seq, flags) = (stream(&bytes), sequence(&bytes), bytes[0]);
+            let damaged = Stop::Damaged(number);
+            if id != BLOB_STREAM
+                || index.blob_truncated
+                || seq != blob_next_seq
+                || !matches!(flags, 0 | TRUNCATED)
+            {
+                return Err(damaged.into());
+            }
+            blob_next_seq += 1;
+            if flags == TRUNCATED {
+                index.blob_truncated = true;
+                index.partial = true;
+                open_blob = None;
+                continue;
+            }
+            index
+                .scan_blob_block(location, seq, header_payload(&bytes), &mut open_blob)
+                .map_err(|()| damaged)?;
+        }
+        if open_blob.is_some() {
+            index.partial = true;
+        }
+        Ok(index.blob_index())
+    }
+
     /// Read and verify one blob from `BLOB_STREAM` by SHA-256 digest.
     pub fn read_blob<E>(
         &self,

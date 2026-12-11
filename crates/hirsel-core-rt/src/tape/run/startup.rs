@@ -288,7 +288,10 @@ unsafe fn prepare_root(
                 Ok(header) => header,
                 Err(error) => return recording_refused(run, error),
             };
-            Tape::open_with_limit(
+            let keep_epochs = run
+                .keep_epochs
+                .map(|k| (k, std::path::PathBuf::from(OsStr::from_bytes(&run.path))));
+            Tape::open_with_options(
                 run.revision,
                 TapeInput::Record {
                     dir,
@@ -297,6 +300,7 @@ unsafe fn prepare_root(
                 },
                 &expect,
                 run.file_limit,
+                keep_epochs,
             )
         };
         let (tape, startup) = match opened {

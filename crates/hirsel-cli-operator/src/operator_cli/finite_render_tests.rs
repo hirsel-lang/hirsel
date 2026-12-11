@@ -264,3 +264,97 @@ fn tape_verify_cli_emits_human_and_validated_json_envelopes() {
     hirsel_envelope::schema::validate_envelope(&env).unwrap();
     assert_eq!(env["exit"], 2);
 }
+
+#[test]
+fn tape_prune_cli_emits_human_and_validated_json_envelopes() {
+    let valid_bytes = crate::tape_cli::minimal_valid_tape_for_test();
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("ok.tape");
+    std::fs::write(&src, &valid_bytes).unwrap();
+
+    let run = |args: &[&str]| -> (i32, String, String) {
+        let cli::Action::Invoke(cli::Invocation::Tape(req)) =
+            cli::parse(args.iter().map(|s| (*s).to_owned())).unwrap()
+        else {
+            panic!("expected tape invocation for {args:?}");
+        };
+        let (res, cap) = hirsel_guard::output::capture(|| tape_export(req));
+        (
+            res.unwrap(),
+            String::from_utf8(cap.out).unwrap(),
+            String::from_utf8(cap.err).unwrap(),
+        )
+    };
+
+    // 1. Human output with --keep-last-epochs 2.
+    let out1 = dir.path().join("p1.tape");
+    let (code, out, err) = run(&[
+        "tape",
+        "prune",
+        src.to_str().unwrap(),
+        "--out",
+        out1.to_str().unwrap(),
+        "--keep-last-epochs",
+        "2",
+    ]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(
+        out.trim()
+            .contains("kept: 1, opaque: 0, pruned: 0, blobs: 0/0"),
+        "{out}"
+    );
+    assert!(err.is_empty(), "{err}");
+
+    // 2. JSON output validates against envelope schema.
+    let out2 = dir.path().join("p2.tape");
+    let (code, out, err) = run(&[
+        "tape",
+        "prune",
+        src.to_str().unwrap(),
+        "--out",
+        out2.to_str().unwrap(),
+        "--keep-last-epochs",
+        "2",
+        "--json",
+    ]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    let env: serde_json::Value = serde_json::from_str(&out).unwrap();
+    hirsel_envelope::schema::validate_envelope(&env).unwrap();
+    assert_eq!(env["command"], "tape prune");
+    assert_eq!(env["outcome"]["kind"], "Pruned");
+    assert_eq!(env["result"]["kept_recorded"], 1);
+    assert_eq!(env["result"]["pruned_total"], 0);
+
+    // 3. Refusal on --drop-unit root: exit 2 in human & JSON.
+    let out3 = dir.path().join("p3.tape");
+    let (code, _, err) = run(&[
+        "tape",
+        "prune",
+        src.to_str().unwrap(),
+        "--out",
+        out3.to_str().unwrap(),
+        "--drop-unit",
+        "root",
+    ]);
+    assert_eq!(code, 2, "{err}");
+    assert!(
+        err.contains("prune: refused: cannot prune root stream 0"),
+        "{err}"
+    );
+    assert!(!out3.exists());
+
+    let (code, out, _) = run(&[
+        "tape",
+        "prune",
+        src.to_str().unwrap(),
+        "--out",
+        out3.to_str().unwrap(),
+        "--drop-unit",
+        "root",
+        "--json",
+    ]);
+    assert_eq!(code, 2, "{out}");
+    let env: serde_json::Value = serde_json::from_str(&out).unwrap();
+    hirsel_envelope::schema::validate_envelope(&env).unwrap();
+    assert_eq!(env["exit"], 2);
+}

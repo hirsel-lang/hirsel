@@ -95,6 +95,7 @@ fn slice3_rejects_retired_commands_and_declares_their_replacements() {
         &["tape", "replay", ".", "--tape", "run.htape"],
         &["tape", "verify", "run.htape"],
         &["tape", "verify", "run.htape", "--json"],
+        &["tape", "prune", "run.htape", "--out", "pruned.htape"],
         &["explain", "primer"],
     ] {
         assert!(parse(args).is_ok(), "refused replacement {args:?}");

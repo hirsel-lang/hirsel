@@ -141,6 +141,8 @@ flags! {
     TestDebug ["--debug"] => "Keep determined failure tapes until hirsel cache gc --test-reports.";
     DebugReportBytes ["--debug-report-bytes"] "N" => "Retain at most N bytes of tapes in this debug report (default: 134217728; 0 retains none).";
     TapeOut ["--out"] "FILE" => "Create this private export file exclusively.";
+    TapeDropUnit ["--drop-unit"] "UNIT" => "Prune this finished unit stream (for example root.0). Repeat for more units.";
+    TapeKeepLastEpochs ["--keep-last-epochs"] "N" => "Keep only the last N finished direct child epochs of root and prune older ones.";
     CaptureFor ["--for"] "DURATION" => "Request recording for a positive duration in ms, s, m or h.";
     DebugOut ["--out"] "FILE" => "Write the debug bundle to this file.";
     After ["--after"] "POSITION" => "Resume after the reported position.";

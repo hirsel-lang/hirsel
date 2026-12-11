@@ -585,6 +585,8 @@ pub enum SdkOption {
 pub enum TapeOption {
     HostState(String),
     TapeOut(String),
+    TapeDropUnit(String),
+    TapeKeepLastEpochs(String),
     IncludeCredentials,
     Json,
 }

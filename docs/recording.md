@@ -1461,6 +1461,46 @@ Checks performed in one linear index/stream pass plus graph verification (`C1`â€
   `UnsupportedFormat`, printing `verify: refused: <reason>` on stderr (or invalid-input JSON
   envelope).
 
+### Bounded epoch-unit recordings
+
+Long-running programs structured as sequential or periodic child units ("epochs") can bound
+recording size both offline and live without breaking replay or offline consistency verification:
+
+- **`PRUNED` tombstones (`flags = 16`):** Any finished non-root child stream (`stream != 0`,
+  `stream != BLOB_STREAM`) may be replaced by a single 40-byte tombstone block (`flags = PRUNED`,
+  `seq = 0`, payload = `parent_stream: u32 | spawn_index: u64`). `Index::paths()` preserves
+  descendant naming (`root.k.0` under a pruned `root.k`), `Index::is_complete()` treats `Pruned`
+  as complete, and replay skips `Pruned` streams without emitting `Truncated at 0`, printing
+  `replay: sealed: n of m units; opaque: k; pruned: p` (and reporting `pruned` + `pruned_units`
+  in the JSON envelope). Standalone `hirsel tape replay --unit` on a pruned unit refuses with
+  exit `2` (`--unit names a pruned unit (not recorded)`).
+- **Offline pruning (`hirsel tape prune TAPE --out FILE [--drop-unit UNIT]... [--keep-last-epochs N] [--json]`):**
+  Replaces the selected finished child streams (`--drop-unit UNIT` and/or older finished direct
+  children of `root` outside the last `N` epochs via `--keep-last-epochs N`) with `PRUNED`
+  tombstones and performs transitive `BLOB_STREAM` garbage collection â€” walking every surviving
+  recorded stream (`Entry`, `TAKE`, `POST_PUBLISH`, `HelperEnd`) and following nested
+  `SharedPayload` references so dead blobs exclusive to pruned epochs are dropped while live
+  blobs still referenced by `root` or surviving siblings (even when allocated by a pruned epoch)
+  are retained and re-numbered `seq = 0, 1, ...`, ending with stream `0`'s `END` block last.
+  Accepts raw `.tape` and sealed `.htseal` inputs and stages output atomically without clobbering
+  `FILE`. Refuses to drop `root`, opaque streams, unknown units, or unfinished/truncated streams
+  (exit `2`).
+- **Live bounded flight recorder (`HIRSEL_RECORD_KEEP_EPOCHS=K`):** Read and removed from the
+  environment alongside `HIRSEL_RECORD` before any `Env` grant snapshot (invisible to the guest
+  per `CAP-9`; unset keeps all streams). When set to a nonnegative integer `K`, active streams
+  and root spool into a private staging directory beside `PATH` while finished child streams
+  enter a FIFO ring of capacity `K`. When finished child `#(K+1)` completes (`END`), finished
+  child `#1`'s spool file is unlinked immediately and recorded as a `(stream_id, parent,
+  spawn_index)` tombstone. On flush/exit, the writer runs transitive blob GC, assembles the final
+  single-file tape atomically onto `PATH`, and deletes the staging directory.
+- **Law P6-EPOCH:** For 16 sequential epoch units `root.0` .. `root.15` where `root.0` allocates
+  a 256 KiB `Shared[Bytes]` passed to `root.15` and another returned to `root`, both
+  `hirsel tape prune --keep-last-epochs 2` and live `HIRSEL_RECORD_KEEP_EPOCHS=2` produce tapes
+  that pass `hirsel tape verify` (`Consistent`, `sealed: 3`, `pruned: 14`), drop dead blobs from
+  `root.0` .. `root.13` while retaining live blobs referenced by `root` and `root.15`, seal full
+  replay with `replay: sealed: 3 of 17 units; opaque: 0; pruned: 14` (exit `0`), and seal
+  standalone `--unit root.15` (exit `0`).
+
 ### Unit stream format
 
 The reader admits the current format under the [replay admission rules](#replay).

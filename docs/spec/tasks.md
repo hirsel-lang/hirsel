@@ -656,7 +656,7 @@ schedule into a deterministic `hsim1:...` replay token. See
 [Testing and simulation](../testing-and-simulation.md#cross-unit-dst-hirsel-test---sim).
 
 Replay refuses a unit that crosses a `Schedule`, `Sealer`, `Opener`, `HeaderMask`,
-`UdpSocket`, a foreign `Shared` holder whose payload holds owners, a `Secret` derived
+`UdpSocket`, a `Secret` derived
 or unwrapped in another unit, a capability of virtual construction (including a
 virtual-provider `Net`), or an `Env`, `Exec` or `Cred` capability in a helper's entry,
 result or item. A granted or narrowed `Net` crosses with its recorded rules installed

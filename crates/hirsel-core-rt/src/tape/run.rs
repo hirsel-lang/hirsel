@@ -56,6 +56,7 @@ struct Run {
     stop: Option<u8>,
     record_truncated: Option<(u64, IoError)>,
     file_limit: Option<u64>,
+    keep_epochs: Option<usize>,
     untaped: Option<Config>,
     units: bool,
     grants: Vec<u64>,
@@ -657,6 +658,7 @@ pub(super) unsafe fn run_recording_config<const UNITS: bool>(
                     build,
                     None,
                     None,
+                    None,
                     unit.clone(),
                     UNITS,
                     None,
@@ -665,12 +667,14 @@ pub(super) unsafe fn run_recording_config<const UNITS: bool>(
         }
         let path = std::env::var_os("HIRSEL_RECORD");
         let id = std::env::var_os("HIRSEL_RECORD_ID");
+        let keep_epochs_raw = std::env::var_os("HIRSEL_RECORD_KEEP_EPOCHS");
         let file_limit = std::env::var("HIRSEL_DEBUG_TAPE_BYTES")
             .ok()
             .and_then(|value| value.parse::<u64>().ok());
         std::env::remove_var("HIRSEL_DEBUG_TAPE_BYTES");
         std::env::remove_var("HIRSEL_RECORD");
         std::env::remove_var("HIRSEL_RECORD_ID");
+        std::env::remove_var("HIRSEL_RECORD_KEEP_EPOCHS");
         let has_native_foreign = (*input).foreign_pins_len > 0 || foreign_waits;
         let Some(path) = path else {
             return if UNITS && has_native_foreign {
@@ -690,6 +694,17 @@ pub(super) unsafe fn run_recording_config<const UNITS: bool>(
         if !start::telemetry() {
             return NOT_STARTED;
         }
+        let keep_epochs = match keep_epochs_raw {
+            None => None,
+            Some(raw) => match raw.to_str().and_then(|s| s.parse::<usize>().ok()) {
+                Some(k) => Some(k),
+                None => {
+                    let msg = b"record: refused: invalid HIRSEL_RECORD_KEEP_EPOCHS\n";
+                    hirsel_rt_host::os::diagnostic((*input).stderr_fd, msg.as_ptr(), msg.len());
+                    return NOT_STARTED;
+                }
+            },
+        };
         let record_id = match id {
             None => None,
             Some(id) => match entry::prepare_hex(id.as_os_str().as_bytes()) {
@@ -716,6 +731,7 @@ pub(super) unsafe fn run_recording_config<const UNITS: bool>(
                     build,
                     record_id,
                     file_limit,
+                    keep_epochs,
                     None,
                     UNITS,
                     Some(foreign_state),
@@ -735,13 +751,14 @@ pub(super) unsafe fn run_recording_config<const UNITS: bool>(
                     build,
                     record_id,
                     file_limit,
+                    keep_epochs,
                     None,
                     UNITS,
                     None,
                 )
             })
         };
-        super::writer::flush();
+        super::writer::flush_and_finalize();
         report_truncation((*input).stderr_fd);
         status
     }
@@ -796,6 +813,7 @@ pub unsafe extern "C" fn hirsel_core_os_replay(
                 None,
                 None,
                 None,
+                None,
                 units,
                 None,
             )
@@ -816,6 +834,7 @@ unsafe fn run_taped(
     build: *const [u8; 32],
     record_id: Option<[u8; 16]>,
     file_limit: Option<u64>,
+    keep_epochs: Option<usize>,
     unit: Option<Vec<u8>>,
     units: bool,
     foreign: Option<&hirsel_rt_kernel::foreign::Run>,
@@ -848,6 +867,7 @@ unsafe fn run_taped(
             stop: None,
             record_truncated: None,
             file_limit,
+            keep_epochs,
             untaped: None,
             units,
             grants: vec![],

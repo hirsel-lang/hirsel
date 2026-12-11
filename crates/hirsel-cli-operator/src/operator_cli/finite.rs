@@ -160,6 +160,9 @@ pub fn tape_export(req: Request<cli::TapeOption>) -> i32 {
     if req.command.name == "tape verify" {
         return tape_verify(req);
     }
+    if req.command.name == "tape prune" {
+        return tape_prune(req);
+    }
     use cli::TapeOption as O;
     let json = req.options.contains(&O::Json);
     let mut env = Envelope::read(req.command.name);
@@ -271,6 +274,103 @@ fn tape_verify(req: Request<cli::TapeOption>) -> i32 {
                 env.render(true)
             } else {
                 hirsel_cli_output::eprintln!("verify: refused: {error}");
+                2
+            }
+        }
+    }
+}
+
+fn tape_prune(req: Request<cli::TapeOption>) -> i32 {
+    use cli::TapeOption as O;
+    let json = req.options.contains(&O::Json);
+    let mut env = Envelope::read(req.command.name);
+    env.contract = ContractMode::Execute;
+    let refuse_input = |env: &mut Envelope, field: &'static str, msg: &str| {
+        if json {
+            env.fail(Failure::input(field, msg));
+            env.render(true)
+        } else {
+            hirsel_cli_output::eprintln!("prune: refused: {msg}");
+            2
+        }
+    };
+    let Some(source) = req.positional else {
+        return refuse_input(&mut env, "tape", "select a tape file");
+    };
+    let outputs: Vec<&String> = req
+        .options
+        .iter()
+        .filter_map(|o| match o {
+            O::TapeOut(path) => Some(path),
+            _ => None,
+        })
+        .collect();
+    let [out] = outputs.as_slice() else {
+        return refuse_input(&mut env, "out", "supply exactly one --out FILE");
+    };
+    let mut drop_units = Vec::new();
+    let mut keep_last_epochs = None;
+    for option in &req.options {
+        match option {
+            O::TapeDropUnit(unit) => drop_units.push(unit.clone()),
+            O::TapeKeepLastEpochs(raw) => match raw.parse::<usize>() {
+                Ok(n) => keep_last_epochs = Some(n),
+                Err(_) => {
+                    return refuse_input(
+                        &mut env,
+                        "keep-last-epochs",
+                        "--keep-last-epochs requires a nonnegative integer",
+                    );
+                }
+            },
+            _ => {}
+        }
+    }
+    if drop_units.is_empty() && keep_last_epochs.is_none() {
+        return refuse_input(
+            &mut env,
+            "drop-unit",
+            "supply at least one --drop-unit UNIT or --keep-last-epochs N",
+        );
+    }
+    let options = crate::tape_cli::PruneOptions {
+        drop_units,
+        keep_last_epochs,
+    };
+    match crate::tape_cli::prune_file(source.as_ref(), out.as_ref(), &options) {
+        Ok(report) => {
+            if json {
+                env.set_result(json!({
+                    "file": out,
+                    "kept_recorded": report.kept_recorded,
+                    "opaque": report.opaque,
+                    "pruned_now": report.pruned_now,
+                    "pruned_total": report.pruned_total,
+                    "blobs_before": report.blobs_before,
+                    "blobs_kept": report.blobs_kept,
+                    "blobs_dropped": report.blobs_dropped,
+                    "dropped_units": report.dropped_units,
+                }));
+                env.set_outcome("Pruned", Effect::Committed);
+                env.render(true)
+            } else {
+                hirsel_cli_output::println!(
+                    "prune: wrote {out} (kept: {}, opaque: {}, pruned: {}, blobs: {}/{})",
+                    report.kept_recorded,
+                    report.opaque,
+                    report.pruned_total,
+                    report.blobs_kept,
+                    report.blobs_before,
+                );
+                0
+            }
+        }
+        Err(error) => {
+            if json {
+                env.fail(Failure::authority(Class::Invalid, error.to_string()));
+                env.render(true)
+            } else {
+                hirsel_cli_output::eprintln!("prune: refused: {error}");
                 2
             }
         }

@@ -37,6 +37,7 @@ pub use served_call::{CallAction, CallObservation, CallResult};
 pub use served_dir::{DirMount, DirName, SERVED_DIR_CAPABILITY, ServedDir, ServedDirGrant};
 #[cfg(test)]
 mod port_tests;
+pub mod prune;
 #[cfg(test)]
 mod slot_tests;
 mod units;

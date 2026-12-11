@@ -24,9 +24,12 @@
 //! reports and exits.
 use std::collections::{HashSet, VecDeque};
 use std::os::fd::{AsRawFd, OwnedFd};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+
+mod epoch_ring;
 
 use super::IoError;
 use hirsel_rt_kernel::recording::TAPE_COUNTS;
@@ -158,9 +161,16 @@ impl BlobHandle {
     }
 }
 
+/// Underlying storage for one recording's file: either a direct single-file
+/// append descriptor or a bounded epoch-ring spooler (`HIRSEL_RECORD_KEEP_EPOCHS`).
+enum Storage {
+    Direct(OwnedFd),
+    EpochRing(Mutex<epoch_ring::EpochRing>),
+}
+
 /// One recording's file, written only by the writer thread.
 struct File {
-    fd: OwnedFd,
+    storage: Storage,
     /// The first failed write, after which nothing more is written.
     failed: Mutex<Option<IoError>>,
     /// Only debug launches have a file limit. The queue lock orders every
@@ -168,6 +178,9 @@ struct File {
     budget: Option<Budget>,
     blobs: Mutex<BlobWriter>,
 }
+
+/// Active bounded epoch-ring recordings awaiting assembly on flush/exit.
+static ACTIVE_RINGS: Mutex<Vec<Arc<File>>> = Mutex::new(Vec::new());
 
 impl File {
     /// Called under QUEUE.
@@ -209,7 +222,7 @@ impl Stream {
     pub(crate) fn new(fd: OwnedFd, limit: Option<u64>) -> Arc<Self> {
         Self::of(
             Arc::new(File {
-                fd,
+                storage: Storage::Direct(fd),
                 failed: Mutex::new(None),
                 budget: limit.map(|remaining| Budget {
                     remaining: AtomicU64::new(remaining),
@@ -223,6 +236,30 @@ impl Stream {
             }),
             Vec::new(),
         )
+    }
+    /// The root stream of a bounded epoch-ring flight recording (`HIRSEL_RECORD_KEEP_EPOCHS=K`)
+    /// spooled in a private staging dir beside `final_path` and atomically assembled on flush/exit.
+    pub(crate) fn new_bounded(
+        final_path: PathBuf,
+        keep_epochs: usize,
+        limit: Option<u64>,
+    ) -> Result<Arc<Self>, IoError> {
+        let ring = epoch_ring::EpochRing::new(final_path, keep_epochs)?;
+        let file = Arc::new(File {
+            storage: Storage::EpochRing(Mutex::new(ring)),
+            failed: Mutex::new(None),
+            budget: limit.map(|remaining| Budget {
+                remaining: AtomicU64::new(remaining),
+                exhausted: AtomicBool::new(false),
+            }),
+            blobs: Mutex::new(BlobWriter {
+                written: HashSet::new(),
+                next_seq: 0,
+                cut: false,
+            }),
+        });
+        lock(&ACTIVE_RINGS).push(file.clone());
+        Ok(Self::of(file, Vec::new()))
     }
     pub(crate) fn blob_handle(&self, tape_id: [u8; 16]) -> BlobHandle {
         BlobHandle {
@@ -455,12 +492,61 @@ fn enqueue(mut q: MutexGuard<'static, Queue>, block: Block) {
     }
 }
 
-/// Wait until every queued block is written (or its file failed).
+/// Wait until every queued block is written (or its file failed), and assemble
+/// any bounded epoch-ring recording whose root stream has ended.
 #[unsafe(export_name = "hirsel_rt_recording_flush")]
 pub(crate) fn flush() {
+    drain_queue();
+    finalize_rings(false);
+}
+
+/// Wait until every queued block is written and atomically assemble every
+/// active bounded epoch-ring recording (even if stopped before root END).
+pub(crate) fn flush_and_finalize() {
+    drain_queue();
+    finalize_rings(true);
+}
+
+fn drain_queue() {
     let mut q = lock(&QUEUE);
     while !q.jobs.is_empty() || q.writing {
         q = IDLE.wait(q).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+fn finalize_rings(force_all: bool) {
+    let to_assemble = {
+        let mut rings = lock(&ACTIVE_RINGS);
+        let mut ready = Vec::new();
+        let mut keep = Vec::new();
+        for file in rings.drain(..) {
+            let should = if let Storage::EpochRing(ref ring) = file.storage {
+                let guard = ring.lock().unwrap_or_else(|e| e.into_inner());
+                !guard.is_assembled() && (force_all || guard.is_root_ended())
+            } else {
+                false
+            };
+            if should {
+                ready.push(file);
+            } else if let Storage::EpochRing(ref ring) = file.storage
+                && !ring
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_assembled()
+            {
+                keep.push(file);
+            }
+        }
+        *rings = keep;
+        ready
+    };
+    for file in to_assemble {
+        if let Storage::EpochRing(ref ring) = file.storage {
+            let mut guard = ring.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(err) = guard.assemble() {
+                cut(Vec::new(), 0, Cut::Io(err));
+            }
+        }
     }
 }
 
@@ -508,14 +594,23 @@ fn write_run(batch: &mut VecDeque<Block>) -> usize {
     let mut failed = lock_file(&file);
     let written = match *failed {
         Some(_) => 0,
-        None => match write_all(file.fd.as_raw_fd(), &run) {
-            Ok(()) => run.len(),
-            Err((written, error)) => {
-                *failed = Some(error);
-                TAPE_COUNTS[hirsel_rt_kernel::recording::C_WRITE_FAILED].fetch_add(1, Relaxed);
-                written
+        None => {
+            let write_res = match &file.storage {
+                Storage::Direct(fd) => write_all(fd.as_raw_fd(), &run),
+                Storage::EpochRing(ring) => ring
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .write_blocks(&run),
+            };
+            match write_res {
+                Ok(()) => run.len(),
+                Err((written, error)) => {
+                    *failed = Some(error);
+                    TAPE_COUNTS[hirsel_rt_kernel::recording::C_WRITE_FAILED].fetch_add(1, Relaxed);
+                    written
+                }
             }
-        },
+        }
     };
     for block in &run[..written] {
         if let Some(stream) = &block.stream {
