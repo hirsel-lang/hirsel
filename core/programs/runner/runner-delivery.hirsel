@@ -197,6 +197,44 @@ fn append_receipt_frame(
     )
 }
 
+fn wire_try_piggyback_credit[G: send](
+    mut s: WireSession[G],
+    mut work: WireWork,
+) -> Result[Option[Frame], u16] {
+    let can_piggyback = work.state.writes.piggyback_allowed
+        && list.len(work.state.writes.output) == 0u64
+        && option.is_some(work.state.retained.ordered)
+    let prev_announced = if can_piggyback {
+        match work.state.retained.announced {
+            Some(value) => Some(arc.share(value)),
+            None => None,
+        }
+    } else {
+        None
+    }
+    let Some(take credit) = wire_credit_frame(mut work) else {
+        return Ok(None)
+    }
+    if can_piggyback {
+        if let Credit(..) = view credit {
+            if let Some(take ordered_frame) = wire_ordered_output(s, mut work)? {
+                if let Batch(version, ..) = view ordered_frame {
+                    s.seat.last = version
+                }
+                if wire_output_size(ordered_frame) + 78u64 <= s.origin.frame_max {
+                    work.state.writes.piggyback = Some(box.new(take ordered_frame))
+                    return Ok(Some(take credit))
+                }
+                // Oversized ordered frame leaves first; keep Credit pending so
+                // wire.writing stays in lockstep with Sent.
+                work.state.retained.announced = take prev_announced
+                return Ok(Some(take ordered_frame))
+            }
+        }
+    }
+    Ok(Some(take credit))
+}
+
 fn pack_owner_frame[C: send](
     mut st: WireRow[C],
     take f: Frame,
@@ -205,6 +243,7 @@ fn pack_owner_frame[C: send](
 ) -> Result[Bytes, std.wsock.Error] {
     let groups = replace(mut st.work.state.writes.packing, list.new())
     let rows = replace(mut st.work.state.writes.encoded, list.new())
+    let piggyback = replace(mut st.work.state.writes.piggyback, None)
     // The reader leg, Event budget, binding and first-write observer
     // each require a completion or release check for a single frame.
     let collect = (list.len(rows) != 0u64 || grant)
@@ -217,6 +256,23 @@ fn pack_owner_frame[C: send](
         && option.is_none(st.work.state.writes.reader_relay)
         && option.is_none(st.work.state.writes.reader_named)
     let mut packet = shared_pack(st.turn.framing, take f, take groups, take rows)?
+    if let Some(take extra) = take piggyback {
+        let extra_frame = box.unbox(take extra)
+        let codec: std.codec.Codec[Frame] = std.codec.of()
+        match row_frame_parts(
+            st.turn.framing,
+            mut packet,
+            wire_output_size(extra_frame),
+            scoped fn(mut bytes_out: Bytes) -> Result[(), u16] {
+                std.codec.encode(codec, mut bytes_out, extra_frame) ?=> |_| 1011u16
+                Ok(())
+            },
+        ) {
+            Ok(()) => (),
+            Error(Allocation(_)) => return Error(Protocol(1013u16)),
+            Error(e) => return Error(e),
+        }
+    }
     if collect {
         append_front_receipts(
             st.turn.framing,

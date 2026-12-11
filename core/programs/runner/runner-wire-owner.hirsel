@@ -151,38 +151,31 @@ fn wire_row_open[C: send](
 // A whole message the Front decoded for this session: charged and decoded against the
 // ledger, then the row's next event. A Window message is taken by the ledger alone.
 fn wire_row_message[C: send](
-    mut st: ParkedWireRow[C],
+    mut transport: WireTransport,
+    retained: WireRetainedProgress,
+    take relay_to: Option[Sender[ReaderLegCommand]],
     mut shared: WireShared[C],
     payload: Bytes,
     separate: Option[Bytes],
 ) {
-    if st.transport.read_over {
+    if transport.read_over {
         return
     }
-    wire_row_heard(mut st, shared.clock, shared.limits.idle_ms)
-    let relay_to: Option[Sender[ReaderLegCommand]] = match st.work.activity {
-        Some(active) => match active.writes {
-            Some(writes) => match writes.reader_relay {
-                Some(relay) => Some(channel.sender(relay.to)),
-                None => None,
-            },
-            None => None,
-        },
-        None => None,
-    }
+    let now = host.mono_ns(shared.clock)
+    wire_row_heard_at(mut transport, now, shared.limits.idle_ms)
     if let Some(to_leg) = take relay_to {
-        st.transport.read_have = int.saturating_sub(st.transport.read_have, 1u64)
+        transport.read_have = int.saturating_sub(transport.read_have, 1u64)
         let coding: std.codec.Codec[Frame] = std.codec.of()
         let Ok(take next) = std.codec.decode(coding, payload) else {
-            wire_row_read_over(mut st, Protocol, 1007u16)
+            wire_transport_read_over(mut transport, Protocol, 1007u16)
             return
         }
         if let Error(_) = channel.try_send(to_leg, LegSend(take next)) {
-            wire_row_read_over(mut st, PeerLost, 1012u16)
+            wire_transport_read_over(mut transport, PeerLost, 1012u16)
         }
         return
     }
-    let epoch = match st.work.retained.window {
+    let epoch = match retained.window {
         Some(state) => latest.read(state).epoch,
         None => 0u64
     }
@@ -190,60 +183,64 @@ fn wire_row_message[C: send](
         mut shared,
         payload,
         separate,
-        host.mono_ns(shared.clock),
+        now,
         epoch,
-        mut st.transport.arguments,
-        mut st.transport.draining_arguments,
-        st.work.retained.queue_handles,
-        st.work.retained.item_max,
+        mut transport.arguments,
+        mut transport.draining_arguments,
+        retained.queue_handles,
+        retained.item_max,
     ) {
         Ok(Some(Decoded(take frame, at, take parts, take backing))) => {
-            st.transport.read_have = int.saturating_sub(st.transport.read_have, 1u64)
+            transport.read_have = int.saturating_sub(transport.read_have, 1u64)
             deque.push_back(
-                mut st.transport.mail,
+                mut transport.mail,
                 wire_event(Input(take frame, at, take parts, take backing)),
             )
         },
         Ok(
             Some(IncompleteEnded(take failure)),
-        ) => deque.push_back(mut st.transport.mail, wire_event(ArgumentEnded(take failure))),
+        ) => deque.push_back(mut transport.mail, wire_event(ArgumentEnded(take failure))),
         Ok(_) => {},
-        Error(Protocol(code)) => wire_row_read_over(mut st, Protocol, code),
-        Error(_) => wire_row_read_over(mut st, Protocol, 1013u16),
+        Error(Protocol(code)) => wire_transport_read_over(mut transport, Protocol, code),
+        Error(_) => wire_transport_read_over(mut transport, Protocol, 1013u16),
     }
 }
 
 // A Ping (9) or Pong (10) the Front decoded: either answers a probe, a Ping is answered.
-fn wire_row_signal[C: send](
-    mut st: ParkedWireRow[C],
+fn wire_row_signal(
+    mut transport: WireTransport,
     kind: u8,
     payload: Bytes,
     clock: Clock,
     idle_ms: u64,
 ) {
-    if st.transport.read_over {
+    if transport.read_over {
         return
     }
-    wire_row_heard(mut st, clock, idle_ms)
+    wire_row_heard_at(mut transport, host.mono_ns(clock), idle_ms)
     if kind == 9u8 {
-        st.transport.read_have = int.saturating_sub(st.transport.read_have, 1u64)
+        transport.read_have = int.saturating_sub(transport.read_have, 1u64)
         deque.push_back(
-            mut st.transport.mail,
+            mut transport.mail,
             wire_event(Control(10u8, wire_control_payload(payload))),
         )
     }
 }
 
-fn wire_row_heard[C: send](mut st: ParkedWireRow[C], clock: Clock, idle_ms: u64) {
-    st.transport.read_lent = int.saturating_sub(st.transport.read_lent, 1u64)
-    st.transport.probing = false
-    st.transport.heard_by = std.clock.deadline_after_ms(host.mono_ns(clock), idle_ms)
+fn wire_row_heard_at(mut transport: WireTransport, now: u64, idle_ms: u64) noalloc {
+    transport.read_lent = int.saturating_sub(transport.read_lent, 1u64)
+    transport.probing = false
+    transport.heard_by = std.clock.deadline_after_ms(now, idle_ms)
+}
+
+fn wire_transport_read_over(mut transport: WireTransport, why: CloseCause, code: u16) {
+    transport.read_over = true
+    deque.push_back(mut transport.mail, wire_event(ReadClosed(why, wire_close_control(code))))
 }
 
 // The read side ends: the row closes with `code`, and later messages are dropped.
 fn wire_row_read_over[C: send, W, T](mut st: WireRowWithWork[C, W, T], why: CloseCause, code: u16) {
-    st.transport.read_over = true
-    deque.push_back(mut st.transport.mail, wire_event(ReadClosed(why, wire_close_control(code))))
+    wire_transport_read_over(mut st.transport, why, code)
 }
 
 // Tells the Front of the read credit the row gained since it last waited.
@@ -300,13 +297,6 @@ fn wire_row_turn[C: send](
         }
         wire_owner_next(mut row)
         if row.transport.idle {
-            if deque.len(row.transport.mail) == 0u64 {
-                row.transport.mail = deque.new()
-            }
-            if list.len(row.turn.deferred.deferred) == 0u64 {
-                row.turn.deferred.deferred = list.new()
-            }
-            wire_release_empty_work(mut row.work, mut row.turn.requests.running)
             wire_row_credit(mut row)
             return Waiting
         }
@@ -862,6 +852,10 @@ fn wire_owner_job[C: send](
         wire_owner_requeue(mut st, take queued)
         return None
     }
+    let Some(take held_steps) = replace(mut st.turn.steps, None) else {
+        fail("runner: a session step began without the serve loop's channel")
+    }
+    let mut steps = take held_steps
     let queued = replace(mut st.turn.requests.queued, deque.new())
     let mut clients = 0u64
     for i in 0u64 .. deque.len(queued) {
@@ -869,22 +863,28 @@ fn wire_owner_job[C: send](
             clients += 1u64
         }
     }
-    let carried = wire_owner_carry(mut st)
-    let job = WireStepJob(
-        service: take service,
-        work: take carried,
-        queued: take queued,
-        input: take input,
-        check,
-        step: stepping,
-        flush,
-        flushed: st.turn.requests.flushed,
-        poll,
-        max_frame: st.turn.turn_route.c.max_frame,
-        budget: st.turn.turn_route.c.budget,
-    )
-    match wire_isolated_step(st.turn.steps, st.turn.turn_route.c.service_bytes, take job) {
-        Some(take after) => Some(wire_owner_stepped(mut st, take after)),
+    let carried = wire_owner_carry(mut st.work)
+    let mut slot = match replace(mut steps.spare_step, None) {
+        Some(take reused) => take reused,
+        None => box.new(wire_step_slot()),
+    }
+    slot.service = Some(take service)
+    slot.work = take carried
+    slot.queued = take queued
+    slot.input = take input
+    slot.check = check
+    slot.step = stepping
+    slot.flush = flush
+    slot.flushed = st.turn.requests.flushed
+    slot.poll = poll
+    slot.max_frame = st.turn.turn_route.c.max_frame
+    slot.budget = st.turn.turn_route.c.budget
+    let outcome = wire_isolated_step(steps, st.turn.turn_route.c.service_bytes, take slot)
+    st.turn.steps = Some(take steps)
+    match take outcome {
+        Some(
+            (take after, take spawned),
+        ) => Some(wire_owner_stepped(mut st, take after, take spawned)),
         None => {
             // The batch's frames went with the service: each frees its read credit.
             for _ in 0 .. clients {
@@ -896,67 +896,40 @@ fn wire_owner_job[C: send](
     }
 }
 
-// A step's service and work on their way into its isolate, and back out of it with the
-// tasks it spawned.
-type WireStepJob[C: send]: send {
-    service: Box[Service[C]],
-    work: WireProgress,
-    queued: Deque[WireQueued],
-    input: Option[ServiceInput],
-    check: bool,
-    step: bool,
-    flush: bool,
-    flushed: bool,
-    poll: Option[bool],
-    max_frame: u64,
-    budget: u64,
-}
-
-type WireStepped[C: send] {
-    service: Box[Service[C]],
-    work: WireWork,
-    checked: Option[u16],
-    answer: Result[Option[Frame], u16],
-    left: Option[ServiceInput],
-    ready: bool,
-    flushed: bool,
-    posts: List[PubIn],
-    // The queued client frames run, the service's ready after the last of them, the
-    // refusal that stopped them, and those not run.
-    served: u64,
-    served_ready: bool,
-    refused: Option[u16],
-    unrun: Deque[WireQueued],
-    fault: Option[std.wsock.Error],
-    polled: Option[Result[Option[Frame], u16]],
-}
-
 // The row takes a step's results: the service, the work, and each drained frame's read
 // credit and refusal as wire_owner_handled takes a single frame's.
-fn wire_owner_stepped[C: send](mut st: WireRow[C], take stepped: WireStepped[C]) -> WireJobDone {
-    let WireStepped(
-        service: take kept,
-        work: take after,
-        checked,
-        answer: take answer,
-        left: take left,
-        ready,
-        flushed,
-        posts: take posts,
-        served,
-        served_ready,
-        refused,
-        unrun: take unrun,
-        fault: take fault,
-        polled: take polled,
-    ) = take stepped
+fn wire_owner_stepped[C: send](
+    mut st: WireRow[C],
+    take held: Box[WireStepSlot[C]],
+    take spawned: Option[Box[WireTasks]],
+) -> WireJobDone {
+    let mut slot = take held
+    let kept = option.unwrap(replace(mut slot.service, None))
+    let after = replace(mut slot.work, wire_progress())
+    let checked = replace(mut slot.checked, None)
+    let answer = replace(mut slot.answer, Ok(None))
+    let left = replace(mut slot.input, None)
+    let ready = slot.ready
+    let flushed = slot.flushed
+    let posts = replace(mut slot.posts, list.new())
+    let served = slot.served
+    let served_ready = slot.served_ready
+    let refused = replace(mut slot.refused, None)
+    let unrun = replace(mut slot.unrun, deque.new())
+    let fault = replace(mut slot.fault, None)
+    let polled = replace(mut slot.polled, None)
+    if let Some(mut steps) = st.turn.steps {
+        steps.spare_step = Some(take slot)
+    }
     st.service = Some(take kept)
-    wire_owner_install(mut st, take after)
+    wire_owner_install(mut st, take after, take spawned)
     st.turn.requests.flushed = flushed
-    let mut owed = take posts
-    list.reverse(mut owed)
-    while let Some(take owed_input) = list.pop(mut owed) {
-        list.push(mut st.turn.requests.flush_posts, take owed_input)
+    if list.len(posts) != 0u64 {
+        let mut owed = take posts
+        list.reverse(mut owed)
+        while let Some(take owed_input) = list.pop(mut owed) {
+            list.push(mut st.turn.requests.flush_posts, take owed_input)
+        }
     }
     if served != 0u64 {
         st.transport.ready = true
@@ -973,66 +946,15 @@ fn wire_owner_stepped[C: send](mut st: WireRow[C], take stepped: WireStepped[C])
         }
     }
     st.transport.ready = ready
-    wire_owner_requeue(mut st, take unrun)
+    if deque.len(unrun) != 0u64 {
+        wire_owner_requeue(mut st, take unrun)
+    }
     if let Some(take e) = take fault {
         if option.is_none(st.turn.requests.write_fault) {
             st.turn.requests.write_fault = Some(take e)
         }
     }
     WireJobDone(checked, answer: take answer, left: take left, polled: take polled)
-}
-
-// Drained frames a step did not run go back to the front of the mail, in order.
-fn wire_owner_requeue[C: send](mut st: WireRow[C], take unrun: Deque[WireQueued]) {
-    let mut back = take unrun
-    while let Some(take q) = deque.pop_back(mut back) {
-        if let QClient(take f, at, take parts) = take q {
-            st.transport.run = int.saturating_sub(st.transport.run, 1u64)
-            deque.push_front(mut st.transport.mail, wire_event(Input(take f, at, take parts, None)))
-        }
-    }
-}
-
-// The step owns the session's work until the isolate returns. If the step fails, the
-// row has empty work for the close path.
-fn wire_owner_carry[C: send](mut st: WireRow[C]) -> WireProgress {
-    replace(mut st.work.state, wire_progress())
-}
-
-// The work a step gave back: the row takes the tasks it spawned and drops those of the
-// granted calls it let go.
-fn wire_owner_install[C: send](mut st: WireRow[C], take work: WireWork) {
-    st.work = take work
-    let WireTasks(
-        asking: take asking,
-        reading: take reading,
-        granted: take launched,
-    ) = replace(mut st.work.spawned, wire_tasks())
-    if option.is_some(asking) {
-        st.turn.requests.running.asking = take asking
-    }
-    if option.is_some(reading) {
-        st.turn.requests.running.reading = take reading
-    }
-    let mut fresh = take launched
-    let mut generations: List[u64] = list.new()
-    for (generation, _) in fresh {
-        list.push(mut generations, generation)
-    }
-    for i in 0 .. list.len(generations) {
-        if let Some(take job) = map.remove(mut fresh, generations[i]) {
-            map.insert(mut st.turn.requests.running.granted, generations[i], take job)
-        }
-    }
-    let mut gone: List[u64] = list.new()
-    for (generation, _) in st.turn.requests.running.granted {
-        if !map.contains(st.work.state.granted, generation) {
-            list.push(mut gone, generation)
-        }
-    }
-    for i in 0 .. list.len(gone) {
-        let _ = map.remove(mut st.turn.requests.running.granted, gone[i])
-    }
 }
 
 fn wire_step_ok(answer: Result[Option[Frame], u16]) -> bool noalloc {
@@ -1053,26 +975,22 @@ fn wire_step_flush[C: send](
     }
 }
 
-fn wire_step_job[C: send](take job: WireStepJob[C]) -> WireStepped[C] {
-    let WireStepJob(
-        service: take owned,
-        work: take carried,
-        queued: take queued,
-        input: take input,
-        check,
-        step: stepping,
-        flush: flush_open,
-        flushed: flushed_before,
-        poll,
-        max_frame,
-        budget,
-    ) = take job
-    let mut service = take owned
-    let mut work = wire_work_of(take carried)
-    let mut flush = flush_open
-    let mut flushed = flushed_before
+fn wire_step_job[C: send](
+    take held: Box[WireStepSlot[C]],
+) -> (Box[WireStepSlot[C]], Option[Box[WireTasks]]) {
+    let mut slot = take held
+    let mut service = option.unwrap(replace(mut slot.service, None))
+    let mut work = wire_work_of(replace(mut slot.work, wire_progress()))
+    let mut pending = replace(mut slot.queued, deque.new())
+    let input = replace(mut slot.input, None)
+    let check = slot.check
+    let stepping = slot.step
+    let mut flush = slot.flush
+    let mut flushed = slot.flushed
+    let poll = slot.poll
+    let max_frame = slot.max_frame
+    let budget = slot.budget
     let mut posts: List[PubIn] = list.new()
-    let mut pending = take queued
     let mut unrun: Deque[WireQueued] = deque.new()
     let mut served = 0u64
     let mut served_ready = true
@@ -1198,22 +1116,23 @@ fn wire_step_job[C: send](take job: WireStepJob[C]) -> WireStepped[C] {
         }
     }
     let ready = (service.ready)(service.context)
-    WireStepped(
-        service: take service,
-        work: take work,
-        checked,
-        answer: take answer,
-        left: take left,
-        ready,
-        flushed,
-        posts: take posts,
-        served,
-        served_ready,
-        refused,
-        unrun: take unrun,
-        fault: take fault,
-        polled: take polled,
-    )
+    let WireWork(state: take final_state, spawned: take spawned) = take work
+    slot.service = Some(take service)
+    slot.work = take final_state
+    slot.checked = checked
+    slot.answer = take answer
+    slot.input = take left
+    slot.ready = ready
+    slot.flushed = flushed
+    slot.posts = take posts
+    slot.served = served
+    slot.served_ready = served_ready
+    slot.refused = refused
+    slot.unrun = take unrun
+    slot.fault = take fault
+    slot.polled = take polled
+    let tasks = wire_take_spawned(take spawned)
+    (take slot, take tasks)
 }
 
 // Whether the service takes input now, as its last isolate found it. A service a failure
@@ -1297,10 +1216,19 @@ fn wire_owner_next[C: send](mut st: WireRow[C]) {
             }
         }
     }
+    let mut cached_now: Option[u64] = None
     while option.is_none(st.turn.output.done) {
         let due = wire_owner_due(mut st)
         if let Some((at, what)) = due {
-            if host.mono_ns(st.turn.turn_route.clock) >= at {
+            let now = match cached_now {
+                Some(ts) => ts,
+                None => {
+                    let ts = host.mono_ns(st.turn.turn_route.clock)
+                    cached_now = Some(ts)
+                    ts
+                },
+            }
+            if now >= at {
                 if let DueService(generation) = what {
                     return wire_owner_deadline(mut st, generation)
                 }
@@ -1399,8 +1327,10 @@ fn wire_owner_due[C: send](mut st: WireRow[C]) -> Option[(u64, WireDue)] {
         }
         return first
     }
-    for (id, arg) in st.transport.arguments {
-        first = wire_sooner(first, argument_due(arg), DueArgument(id))
+    if map.len(st.transport.arguments) != 0u64 {
+        for (id, arg) in st.transport.arguments {
+            first = wire_sooner(first, argument_due(arg), DueArgument(id))
+        }
     }
     if !st.transport.busy {
         if let Some(at) = wire_queue_retry_due(st.work) {
@@ -1882,17 +1812,33 @@ fn wire_owner_call[C: send](
         let Some(take service) = replace(mut st.service, None) else {
             return None
         }
-        let carried = wire_owner_carry(mut st)
-        let Some(
-            AppliedCall(service: take restored, work: take updated, status: take status, ready),
-        ) = shared_apply_call(
-            shared,
-            WireCallJob(service: take service, work: take carried, input: take pending),
-        ) else {
+        let Some(take held_steps) = replace(mut st.turn.steps, None) else {
+            fail("runner: a session call began without the serve loop's channel")
+        }
+        let mut steps = take held_steps
+        let carried = wire_owner_carry(mut st.work)
+        let mut slot = match replace(mut steps.spare_call, None) {
+            Some(take reused) => take reused,
+            None => box.new(wire_call_slot()),
+        }
+        slot.service = Some(take service)
+        slot.work = take carried
+        slot.input = Some(take pending)
+        let outcome = wire_isolated_call(steps, shared, take slot)
+        st.turn.steps = Some(take steps)
+        let Some((take done_slot, take spawned)) = take outcome else {
             wire_owner_fault(mut st)
             return None
         }
-        wire_owner_install(mut st, take updated)
+        let mut returned = take done_slot
+        let restored = option.unwrap(replace(mut returned.service, None))
+        let updated = replace(mut returned.work, wire_progress())
+        let status = replace(mut returned.status, Ok((None, deque.new())))
+        let ready = returned.ready
+        if let Some(mut live_steps) = st.turn.steps {
+            live_steps.spare_call = Some(take returned)
+        }
+        wire_owner_install(mut st, take updated, take spawned)
         st.service = Some(take restored)
         st.transport.ready = ready
         st.turn.requests.flushed = false
@@ -1990,6 +1936,17 @@ fn wire_owner_poll[C: send](
         let open = wire_ready(st.transport.busy)
             && !st.transport.write_closed
             && option.is_none(st.turn.output.control)
+        st
+            .work
+            .state
+            .writes
+            .piggyback_allowed = open
+            && !row_linked(st.transport.port)
+            && option.is_none(st.turn.output.first_write)
+            && option.is_none(st.transport.auth_end)
+            && !std.stream_watch.guarded(st.turn.binding.auth_guard)
+            && option.is_none(st.work.state.writes.reader_relay)
+            && option.is_none(st.work.state.writes.reader_named)
         match wire_owner_job(mut st, None, false, false, Some(open)) {
             Some(WireJobDone(polled: Some(Ok(Some(take f))), ..)) => {
                 frame = Some(take f)
@@ -2100,6 +2057,9 @@ fn wire_owner_send[C: send](
                 return Stop(Ok(()))
             }
         }
+    }
+    if st.transport.closing {
+        st.work.state.writes.piggyback = None
     }
     if st.transport.closing && !st.transport.close_armed {
         let own_close = match st.transport.close_at {

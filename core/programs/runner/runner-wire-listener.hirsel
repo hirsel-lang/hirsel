@@ -88,6 +88,10 @@ type OpeningSeat[C: send] {
     service: Box[Service[C]],
 }
 
+// Active sessions stay Resident across hot turns to avoid park/resume churn;
+// quiet idle sessions park down to compact ParkedWireRow + S storage.
+type SeatRow[C: send, S: send] = Parked(ParkedWireRow[C], S) | Resident(Box[WireRow[C]])
+
 type SessionTask[C: send, S: send] {
     // The Front session; None for a linked row, which the Front never sees.
     front: Option[u64],
@@ -95,7 +99,7 @@ type SessionTask[C: send, S: send] {
     // A link waiting for its opening record.
     link: Option[Box[LinkSeat[C]]],
     retirement: Option[WireRetirement],
-    row: Option[(ParkedWireRow[C], S)],
+    row: Option[SeatRow[C, S]],
     seated: bool,
     scheduled: bool,
     // A plain exchange, answered within its request deadline.
@@ -117,19 +121,21 @@ fn deliver_row_event[C: send, S: send](
     id: u64,
     take arrived: WireEvent,
 ) {
-    let mut holder = Some(take arrived)
-    let delivered = seat_change(
-        mut owners,
-        id,
-        scoped fn(mut cell: SessionTask[C, S]) -> bool {
-            if let Some((mut row, _)) = cell.row {
-                deque.push_back(mut row.transport.mail, option.unwrap(replace(mut holder, None)))
-                return !replace(mut cell.scheduled, true)
-            }
-            false
+    let Some(i) = seat_position(owners, id) else {
+        return
+    }
+    let delivered = match owners.rows[i].1.row {
+        Some(Parked(mut row, _)) => {
+            deque.push_back(mut row.transport.mail, take arrived)
+            true
         },
-    )
-    if delivered == Some(true) {
+        Some(Resident(mut row)) => {
+            deque.push_back(mut row.transport.mail, take arrived)
+            true
+        },
+        None => false,
+    }
+    if delivered && !replace(mut owners.rows[i].1.scheduled, true) {
         deque.push_back(mut ready, id)
     }
 }
@@ -1192,16 +1198,7 @@ fn serve_rows_loop(
             },
             LinkTraffic(id, take event) => match box.unbox(take event) {
                 LinkWritten => deque.push_back(mut effects, RowNudge(id, Written)),
-                LinkProbe => if serve_row_flag(
-                    step_ops(
-                        front_fence,
-                        HasOwner(id),
-                        mut due,
-                        mut wall_due,
-                        mut effects,
-                        mut ready,
-                    )?,
-                ) {
+                LinkProbe => {
                     let _ = step_ops(
                         front_fence,
                         FrontGuardProbe(id),
@@ -1211,19 +1208,7 @@ fn serve_rows_loop(
                         mut ready,
                     )?
                 },
-                LinkMessage(
-                    take whole,
-                    take digests,
-                ) => if serve_row_flag(
-                    step_ops(
-                        front_fence,
-                        HasOwner(id),
-                        mut due,
-                        mut wall_due,
-                        mut effects,
-                        mut ready,
-                    )?,
-                ) {
+                LinkMessage(take whole, take digests) => {
                     let _ = step_ops(
                         front_fence,
                         FrontMessage(id, take whole, Some(take digests)),
@@ -1579,7 +1564,7 @@ fn serve_rows[C: send, S: send](
             MeasureStatus => {
                 let mut quiet = map.len(shared.settling) == 0u64
                 for (_, owner_slot) in owners.rows {
-                    if let Some((row, _)) = owner_slot.row {
+                    if let Some(Parked(row, _)) = owner_slot.row {
                         quiet = quiet
                             && row.transport.hello_seen
                             && !row.transport.busy
@@ -1667,7 +1652,6 @@ fn serve_rows[C: send, S: send](
                     time,
                     tasks,
                     to,
-                    park_service,
                     mut due,
                     mut effects,
                     mut ready,
@@ -1735,64 +1719,30 @@ fn serve_rows[C: send, S: send](
                 Ok(RowDone)
             },
             FrontMessage(id, take whole, take digests) => {
-                let scheduled = seat_change(
+                deliver_front_message(
                     mut owners,
+                    mut shared,
+                    mut ready,
                     id,
-                    fn(mut cell: SessionTask[C, S]) -> bool {
-                        if let Some((mut row, _)) = cell.row {
-                            wire_row_message(mut row, mut shared, whole, digests)
-                            return !replace(mut cell.scheduled, true)
-                        }
-                        false
-                    },
+                    take whole,
+                    take digests,
                 )
-                if let Some(true) = scheduled {
-                    deque.push_back(mut ready, id)
-                }
                 Ok(RowDone)
             },
             FrontControl(id, kind, take payload) => {
-                let scheduled = seat_change(
+                deliver_front_control(
                     mut owners,
+                    mut ready,
                     id,
-                    fn(mut cell: SessionTask[C, S]) -> bool {
-                        if let Some((mut row, _)) = cell.row {
-                            wire_row_signal(mut row, kind, payload, time, config.socket.idle_ms)
-                            return !replace(mut cell.scheduled, true)
-                        }
-                        false
-                    },
+                    kind,
+                    take payload,
+                    time,
+                    config.socket.idle_ms,
                 )
-                if scheduled == Some(true) {
-                    deque.push_back(mut ready, id)
-                }
                 Ok(RowDone)
             },
             FrontGuardProbe(id) => {
-                let previous = seat_change(
-                    mut owners,
-                    id,
-                    fn(mut cell: SessionTask[C, S]) -> Option[Task[()]] {
-                        if let Some((mut row, _)) = cell.row {
-                            if let Some(mut binding) = row.turn.binding {
-                                return replace(mut binding.front_probe, None)
-                            }
-                        }
-                        None
-                    },
-                )
-                if let Some(Some(take checking)) = take previous {
-                    let _ = task.cancel_join(take checking)
-                }
-                let _ = seat_change(
-                    mut owners,
-                    id,
-                    fn(mut cell: SessionTask[C, S]) {
-                        if let Some((mut row, _)) = cell.row {
-                            wire_front_probe(mut row, time, tasks)
-                        }
-                    },
-                )
+                deliver_front_guard_probe(mut owners, id, time, tasks)
                 Ok(RowDone)
             },
             FrontClosed(id, why, close_code) => {
@@ -1928,7 +1878,6 @@ fn serve_rows[C: send, S: send](
                     time,
                     tasks,
                     to,
-                    park_service,
                     mut due,
                     mut effects,
                     mut ready,

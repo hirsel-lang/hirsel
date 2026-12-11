@@ -141,13 +141,413 @@ type WireRow[C: send] = WireRowWithWork[C, WireWork, WireTurn[C]]
 
 type ParkedWireRow[C: send] = WireRowWithWork[C, WireParkedWork, WireParkedTurn]
 
+fn wire_work_is_quiet(work: WireWork) -> bool noalloc {
+    let state = view work.state
+    let opening = view state.opening
+    if option.is_some(opening.hello_want)
+        || option.is_some(opening.hello_bookmark)
+        || option.is_some(opening.hello_deadline)
+        || option.is_some(opening.stream_time) {
+        return false
+    }
+    let req = view state.requests
+    if req.plan_call
+        || option.is_some(req.active_credit)
+        || deque.len(req.call_credits) != 0u64
+        || map.len(req.timers) != 0u64
+        || option.is_some(req.first_timer)
+        || list.len(req.posts) != 0u64
+        || state.reading
+        || map.len(state.granted) != 0u64 {
+        return false
+    }
+    let wr = view state.writes
+    if list.len(wr.output) != 0u64
+        || list.len(wr.sending) != 0u64
+        || option.is_some(wr.check)
+        || option.is_some(wr.sending_rows)
+        || option.is_some(wr.join)
+        || wr.sending_complete
+        || wr.sending_reader_reset
+        || option.is_some(wr.reader_relay)
+        || option.is_some(wr.reader_named)
+        || list.len(wr.encoded) != 0u64
+        || list.len(wr.packing) != 0u64
+        || option.is_some(wr.pong)
+        || option.is_some(wr.piggyback) {
+        return false
+    }
+    let ret = view state.retained
+    if option.is_some(ret.queue_ready)
+        || option.is_some(ret.queue_claim)
+        || list.len(ret.queue_cursors) != 0u64 {
+        return false
+    }
+    if let Some(wire) = view ret.ordered {
+        if queue_port_len(wire.port) != 0u64
+            || list.len(wire.writing) != 0u64
+            || option.is_some(wire.checking)
+            || deque.len(wire.staged) != 0u64
+            || deque.len(wire.revoked) != 0u64
+            || map.len(wire.replies) != 0u64 {
+            return false
+        }
+    }
+    true
+}
+
+// Reusable boxed step envelope: moves by pointer across the step channel and back out of
+// the bounded isolate without copying wide progress/frame structs.
+type WireStepSlot[C: send]: send {
+    service: Option[Box[Service[C]]],
+    work: WireProgress,
+    queued: Deque[WireQueued],
+    input: Option[ServiceInput],
+    check: bool,
+    step: bool,
+    flush: bool,
+    flushed: bool,
+    poll: Option[bool],
+    max_frame: u64,
+    budget: u64,
+    checked: Option[u16],
+    answer: Result[Option[Frame], u16],
+    ready: bool,
+    posts: List[PubIn],
+    served: u64,
+    served_ready: bool,
+    refused: Option[u16],
+    unrun: Deque[WireQueued],
+    fault: Option[std.wsock.Error],
+    polled: Option[Result[Option[Frame], u16]],
+}
+
+fn wire_step_slot[C: send]() -> WireStepSlot[C] {
+    WireStepSlot(
+        service: None,
+        work: wire_progress(),
+        queued: deque.new(),
+        input: None,
+        check: false,
+        step: false,
+        flush: false,
+        flushed: false,
+        poll: None,
+        max_frame: 0u64,
+        budget: 0u64,
+        checked: None,
+        answer: Ok(None),
+        ready: true,
+        posts: list.new(),
+        served: 0u64,
+        served_ready: true,
+        refused: None,
+        unrun: deque.new(),
+        fault: None,
+        polled: None,
+    )
+}
+
+fn wire_take_spawned(take spawned: WireTasks) -> Option[Box[WireTasks]] {
+    if option.is_some(spawned.asking)
+        || option.is_some(spawned.reading)
+        || map.len(spawned.granted) != 0u64 {
+        Some(box.new(take spawned))
+    } else {
+        None
+    }
+}
+
+// The step owns the session's progress until the isolate returns. If the step fails,
+// the row already holds fresh, empty progress for the close path.
+fn wire_owner_carry(mut work: WireWork) -> WireProgress {
+    replace(mut work.state, wire_progress())
+}
+
+// The work a step gave back: the row takes the tasks it spawned and drops those of the
+// granted calls it let go.
+fn wire_owner_install[C: send](
+    mut st: WireRow[C],
+    take state: WireProgress,
+    take spawned: Option[Box[WireTasks]],
+) {
+    st.work.state = take state
+    if let Some(take boxed_tasks) = take spawned {
+        let WireTasks(
+            asking: take asking,
+            reading: take reading,
+            granted: take launched,
+        ) = box.unbox(take boxed_tasks)
+        if option.is_some(asking) {
+            st.turn.requests.running.asking = take asking
+        }
+        if option.is_some(reading) {
+            st.turn.requests.running.reading = take reading
+        }
+        if map.len(launched) != 0u64 {
+            let mut fresh = take launched
+            let mut generations: List[u64] = list.new()
+            for (generation, _) in fresh {
+                list.push(mut generations, generation)
+            }
+            for i in 0 .. list.len(generations) {
+                if let Some(take job) = map.remove(mut fresh, generations[i]) {
+                    map.insert(mut st.turn.requests.running.granted, generations[i], take job)
+                }
+            }
+        }
+    }
+    if map.len(st.turn.requests.running.granted) != 0u64 {
+        let mut gone: List[u64] = list.new()
+        for (generation, _) in st.turn.requests.running.granted {
+            if !map.contains(st.work.state.granted, generation) {
+                list.push(mut gone, generation)
+            }
+        }
+        for i in 0 .. list.len(gone) {
+            let _ = map.remove(mut st.turn.requests.running.granted, gone[i])
+        }
+    }
+}
+
+// Drained frames a step did not run go back to the front of the mail, in order.
+fn wire_owner_requeue[C: send](mut st: WireRow[C], take unrun: Deque[WireQueued]) {
+    let mut back = take unrun
+    while let Some(take q) = deque.pop_back(mut back) {
+        if let QClient(take f, at, take parts) = take q {
+            st.transport.run = int.saturating_sub(st.transport.run, 1u64)
+            deque.push_front(mut st.transport.mail, wire_event(Input(take f, at, take parts, None)))
+        }
+    }
+}
+
+fn wire_parked_message[C: send](
+    mut row: ParkedWireRow[C],
+    mut shared: WireShared[C],
+    payload: Bytes,
+    separate: Option[Bytes],
+) {
+    let relay_to: Option[Sender[ReaderLegCommand]] = match row.work.activity {
+        Some(active) => match active.writes {
+            Some(writes) => match writes.reader_relay {
+                Some(relay) => Some(channel.sender(relay.to)),
+                None => None,
+            },
+            None => None,
+        },
+        None => None,
+    }
+    wire_row_message(
+        mut row.transport,
+        row.work.retained,
+        take relay_to,
+        mut shared,
+        payload,
+        separate,
+    )
+}
+
+fn wire_resident_message[C: send](
+    mut row: WireRow[C],
+    mut shared: WireShared[C],
+    payload: Bytes,
+    separate: Option[Bytes],
+) {
+    let relay_to: Option[Sender[ReaderLegCommand]] = match row.work.state.writes.reader_relay {
+        Some(relay) => Some(channel.sender(relay.to)),
+        None => None,
+    }
+    wire_row_message(
+        mut row.transport,
+        row.work.state.retained,
+        take relay_to,
+        mut shared,
+        payload,
+        separate,
+    )
+}
+
+fn wire_parked_front_probe[C: send](mut row: ParkedWireRow[C], time: Clock, tasks: Tasks) {
+    let port = copy_row_port(row.transport.port)
+    let auth_end = row.transport.auth_end
+    if let Some(mut binding) = row.turn.binding {
+        wire_front_probe(take port, auth_end, mut binding, time, tasks)
+    }
+}
+
+fn wire_resident_front_probe[C: send](mut row: WireRow[C], time: Clock, tasks: Tasks) {
+    let port = copy_row_port(row.transport.port)
+    let auth_end = row.transport.auth_end
+    wire_front_probe(take port, auth_end, mut row.turn.binding, time, tasks)
+}
+
+fn deliver_front_message[C: send, S: send](
+    mut owners: SeatTable[u64, SessionTask[C, S]],
+    mut shared: WireShared[C],
+    mut ready: Deque[u64],
+    id: u64,
+    take whole: Bytes,
+    take digests: Option[Bytes],
+) {
+    let Some(i) = seat_position(owners, id) else {
+        return
+    }
+    let delivered = match owners.rows[i].1.row {
+        Some(Parked(mut row, _)) => {
+            wire_parked_message(mut row, mut shared, whole, digests)
+            true
+        },
+        Some(Resident(mut row)) => {
+            wire_resident_message(mut row, mut shared, whole, digests)
+            true
+        },
+        None => false,
+    }
+    if delivered && !replace(mut owners.rows[i].1.scheduled, true) {
+        deque.push_back(mut ready, id)
+    }
+}
+
+fn deliver_front_control[C: send, S: send](
+    mut owners: SeatTable[u64, SessionTask[C, S]],
+    mut ready: Deque[u64],
+    id: u64,
+    kind: u8,
+    take payload: Bytes,
+    time: Clock,
+    idle_ms: u64,
+) {
+    let Some(i) = seat_position(owners, id) else {
+        return
+    }
+    let delivered = match owners.rows[i].1.row {
+        Some(Parked(mut row, _)) => {
+            wire_row_signal(mut row.transport, kind, payload, time, idle_ms)
+            true
+        },
+        Some(Resident(mut row)) => {
+            wire_row_signal(mut row.transport, kind, payload, time, idle_ms)
+            true
+        },
+        None => false,
+    }
+    if delivered && !replace(mut owners.rows[i].1.scheduled, true) {
+        deque.push_back(mut ready, id)
+    }
+}
+
+fn deliver_front_guard_probe[C: send, S: send](
+    mut owners: SeatTable[u64, SessionTask[C, S]],
+    id: u64,
+    time: Clock,
+    tasks: Tasks,
+) waits {
+    let Some(i) = seat_position(owners, id) else {
+        return
+    }
+    let previous: Option[Task[()]] = match owners.rows[i].1.row {
+        Some(Parked(mut row, _)) => match row.turn.binding {
+            Some(mut binding) => replace(mut binding.front_probe, None),
+            None => None,
+        },
+        Some(Resident(mut row)) => replace(mut row.turn.binding.front_probe, None),
+        None => None,
+    }
+    if let Some(take checking) = take previous {
+        let _ = task.cancel_join(take checking)
+    }
+    match owners.rows[i].1.row {
+        Some(Parked(mut row, _)) => wire_parked_front_probe(mut row, time, tasks),
+        Some(Resident(mut row)) => wire_resident_front_probe(mut row, time, tasks),
+        None => (),
+    }
+}
+
+fn wire_turn_is_quiet[C: send](turn: WireTurn[C]) -> bool noalloc {
+    let opening = view turn.opening
+    if option.is_some(opening.opening)
+        || option.is_some(opening.lease)
+        || option.is_some(opening.hello_at)
+        || option.is_some(opening.hello_refusal)
+        || opening.deciding {
+        return false
+    }
+    let req = view turn.requests
+    if option.is_some(req.running.asking)
+        || option.is_some(req.running.reading)
+        || map.len(req.running.granted) != 0u64
+        || deque.len(req.queued) != 0u64
+        || option.is_some(req.write_fault)
+        || list.len(req.flush_posts) != 0u64
+        || req.flush_open {
+        return false
+    }
+    let out = view turn.output
+    if option.is_some(out.first_write)
+        || option.is_some(out.done)
+        || option.is_some(out.unit)
+        || option.is_some(out.control)
+        || option.is_some(out.room_pass)
+        || option.is_some(out.credit_write) {
+        return false
+    }
+    let def = view turn.deferred
+    if option.is_some(def.held) || def.held_credit || list.len(def.deferred) != 0u64 {
+        return false
+    }
+    true
+}
+
+fn row_is_quiet[C: send](row: WireRow[C]) -> bool noalloc {
+    let t = view row.transport
+    t.hello_seen
+        && !t.busy
+        && !t.closing
+        && t.idle
+        && deque.len(t.mail) == 0u64
+        && map.len(t.arguments) == 0u64
+        && option.is_none(t.post_retry)
+        && option.is_none(t.credit_end)
+        && option.is_none(t.renewing)
+        && wire_turn_is_quiet(row.turn)
+        && wire_work_is_quiet(row.work)
+}
+
+fn wire_release_empty_work(mut work: WireWork, mut running: WireTasks) {
+    if map.len(running.granted) == 0u64 {
+        running.granted = map.new()
+    }
+    if map.len(work.state.granted) == 0u64 {
+        work.state.granted = map.new()
+    }
+    if map.len(work.state.requests.timers) == 0u64 {
+        work.state.requests.timers = map.new()
+    }
+    if list.len(work.state.writes.output) == 0u64 {
+        work.state.writes.output = list.new()
+    }
+    if deque.len(work.state.requests.call_credits) == 0u64 {
+        work.state.requests.call_credits = deque.new()
+    }
+}
+
 fn park_wire_row[C: send](take row: WireRow[C]) -> ParkedWireRow[C] {
     let WireRowWithWork(
-        transport: take transport,
+        transport: take held_transport,
         service: take service,
-        work: take work,
-        turn: take turn,
+        work: take held_work,
+        turn: take held_turn,
     ) = take row
+    let mut transport = take held_transport
+    let mut work = take held_work
+    let mut turn = take held_turn
+    if deque.len(transport.mail) == 0u64 {
+        transport.mail = deque.new()
+    }
+    if list.len(turn.deferred.deferred) == 0u64 {
+        turn.deferred.deferred = list.new()
+    }
+    wire_release_empty_work(mut work, mut turn.requests.running)
     WireRowWithWork(
         transport: take transport,
         service: take service,
@@ -380,58 +780,68 @@ fn step_ready_row[C: send, S: send](
     mut effects: Deque[ServeInput],
     mut ready: Deque[u64],
 ) waits {
-    let held = seat_change(
-        mut owners,
-        id,
-        scoped fn(mut owner_slot: SessionTask[C, S]) -> Option[(ParkedWireRow[C], S)] {
-            owner_slot.scheduled = false
-            replace(mut owner_slot.row, None)
-        },
-    )
-    let Some(Some((take seated_row, take saved_service))) = take held else {
+    let Some(i) = seat_position(owners, id) else {
         return
     }
-    let mut row = resume_wire_row(
-        take seated_row,
-        WireDispatch(
-            reclaim_ns: window.reclaim_ns,
-            c: arc.share(shared.limits),
-            clock: time,
-            tasks,
-            pub_to: share_post(pub_to),
-            to: row_port(id, to),
-        ),
-        socket_config,
-    )
-    resume_service(mut row, take saved_service)
-    let run = wire_row_slice(mut row, mut shared, mut effects, deque.len(ready) != 0u64)
+    owners.rows[i].1.scheduled = false
+    let Some(take held) = replace(mut owners.rows[i].1.row, None) else {
+        return
+    }
+    let mut boxed_row: Box[WireRow[C]] = match take held {
+        Resident(take live) => take live,
+        Parked(take seated_row, take saved_service) => {
+            let mut resumed = resume_wire_row(
+                take seated_row,
+                WireDispatch(
+                    reclaim_ns: window.reclaim_ns,
+                    c: arc.share(shared.limits),
+                    clock: time,
+                    tasks,
+                    pub_to: share_post(pub_to),
+                    to: row_port(id, to),
+                ),
+                socket_config,
+            )
+            resume_service(mut resumed, take saved_service)
+            box.new(take resumed)
+        },
+    }
+    let run = wire_row_slice(mut boxed_row, mut shared, mut effects, deque.len(ready) != 0u64)
     match run {
         Waiting | OtherRowReady => {
-            match wire_owner_due(mut row) {
+            match wire_owner_due(mut boxed_row) {
                 Some((at, _)) => deadline_set(mut due, id, at),
                 None => deadline_remove(mut due, id),
             }
-            match row.transport.auth_end {
+            match boxed_row.transport.auth_end {
                 Some(end) => {
                     if list.capacity(wall_due.heap) == 0u64 {
                         wall_due = serve_deadlines(limit)
                     }
                     deadline_set(mut wall_due, id, end)
                 },
-                None => deadline_remove(mut wall_due, id),
+                None => if list.len(wall_due.heap) != 0u64 {
+                    deadline_remove(mut wall_due, id)
+                },
             }
-            let parked_service = park_service(mut row)
-            let i = option.unwrap(seat_position(owners, id))
             if let OtherRowReady = run {
                 owners.rows[i].1.scheduled = true
                 deque.push_back(mut ready, id)
+                owners.rows[i].1.row = Some(Resident(take boxed_row))
+            } else if row_is_quiet(boxed_row) {
+                let mut row = box.unbox(take boxed_row)
+                let parked_service = park_service(mut row)
+                owners.rows[i].1.row = Some(Parked(park_wire_row(take row), take parked_service))
+            } else {
+                owners.rows[i].1.row = Some(Resident(take boxed_row))
             }
-            owners.rows[i].1.row = Some((park_wire_row(take row), take parked_service))
         },
         _ => {
             deadline_remove(mut due, id)
-            deadline_remove(mut wall_due, id)
-            let count = wire_row_end(take row)
+            if list.len(wall_due.heap) != 0u64 {
+                deadline_remove(mut wall_due, id)
+            }
+            let count = wire_row_end(box.unbox(take boxed_row))
             deque.push_back(mut effects, RowEnded(id, count))
         },
     }

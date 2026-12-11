@@ -450,8 +450,12 @@ type WireLoopLimits: shareable + send {
 }
 
 type WireStepChannel[C: send] {
-    to: Sender[WireStepJob[C]],
-    from: Receiver[WireStepJob[C]]
+    to: Sender[Box[WireStepSlot[C]]],
+    from: Receiver[Box[WireStepSlot[C]]],
+    call_to: Sender[Box[WireCallSlot[C]]],
+    call_from: Receiver[Box[WireCallSlot[C]]],
+    spare_step: Option[Box[WireStepSlot[C]]],
+    spare_call: Option[Box[WireCallSlot[C]]],
 }
 
 // What a Place's sessions share in its session task: the §3.1 ledger and the sessions it
@@ -660,29 +664,39 @@ type WireCallInput: send =
     BatchInput(Frame, u64, Deque[CreditParts])
     | BatchPlans(Deque[ServicePlan])
 
-type WireCallJob[C: send]: send {
-    service: Box[Service[C]],
+type WireCallSlot[C: send]: send {
+    service: Option[Box[Service[C]]],
     work: WireProgress,
-    input: WireCallInput,
-}
-
-type AppliedCall[C: send] {
-    service: Box[Service[C]],
-    work: WireWork,
+    input: Option[WireCallInput],
     status: Result[(Option[Frame], Deque[ServicePlan]), u16],
     ready: bool,
 }
 
+fn wire_call_slot[C: send]() -> WireCallSlot[C] {
+    WireCallSlot(
+        service: None,
+        work: wire_progress(),
+        input: None,
+        status: Ok((None, deque.new())),
+        ready: true,
+    )
+}
+
 fn wire_apply_call[C: send](
-    take job: WireCallJob[C],
+    take held: Box[WireCallSlot[C]],
     allocate: own[send] fn(mut C, take ServiceAllocation) -> Result[ServicePlan, u16],
-) -> AppliedCall[C] {
-    let WireCallJob(service: take initial, work: take carried, input: take input) = take job
-    let mut service = take initial
-    let mut work = wire_work_of(take carried)
-    let status = wire_apply_call_input(mut service, mut work, take input, allocate)
-    let ready = (service.ready)(service.context)
-    AppliedCall(service: take service, work: take work, status: take status, ready)
+) -> (Box[WireCallSlot[C]], Option[Box[WireTasks]]) {
+    let mut slot = take held
+    let mut service = option.unwrap(replace(mut slot.service, None))
+    let mut work = wire_work_of(replace(mut slot.work, wire_progress()))
+    let input = option.unwrap(replace(mut slot.input, None))
+    slot.status = wire_apply_call_input(mut service, mut work, take input, allocate)
+    slot.ready = (service.ready)(service.context)
+    let WireWork(state: take final_state, spawned: take spawned) = take work
+    slot.service = Some(take service)
+    slot.work = take final_state
+    let tasks = wire_take_spawned(take spawned)
+    (take slot, take tasks)
 }
 
 fn wire_apply_call_input[C: send](
@@ -1322,22 +1336,27 @@ fn shared_released[C: send](mut shared: WireShared[C], take filled: List[CreditR
     let mut batch = take filled
     let mut returned = false
     let mut refresh = false
+    let mut now: Option[u64] = None
     for release in batch {
         match release {
             CallReleased(released) => {
                 let item = (released.epoch, released.sequence)
                 if let Some(_) = map.remove(mut shared.settling, item) {
+                    let at = match now {
+                        Some(ts) => ts,
+                        None => {
+                            let ts = host.mono_ns(shared.clock)
+                            now = Some(ts)
+                            ts
+                        },
+                    }
                     credit_finished(
                         mut shared.ledger,
                         released.epoch,
                         CreditAmount(calls: 1u64, byte_count: int.widen(released.byte_count)),
                         int.widen(released.reply_max),
                     )
-                    credit_floor_finished(
-                        mut shared.ledger,
-                        released.epoch,
-                        host.mono_ns(shared.clock),
-                    )
+                    credit_floor_finished(mut shared.ledger, released.epoch, at)
                     returned = true
                 } else {
                     map.insert(mut shared.settling, item, ())
@@ -1388,22 +1407,21 @@ fn shared_pack(
     }
 }
 
-// The isolate takes ownership through the serve loop's one reusable slot.
+// The isolate takes ownership through the serve loop's one reusable boxed slot,
+// keeping per-session `bound bytes service_bytes` and `isolate` fault isolation without
+// copying wide structs across the channel or return boundary.
 fn wire_isolated_step[C: send](
-    step_channel: Option[WireStepChannel[C]],
+    steps: WireStepChannel[C],
     service_bytes: u64,
-    take job: WireStepJob[C],
-) -> Option[WireStepped[C]] {
-    let Some(steps) = step_channel else {
-        fail("runner: a session step began without the serve loop's channel")
-    }
+    take job: Box[WireStepSlot[C]],
+) -> Option[(Box[WireStepSlot[C]], Option[Box[WireTasks]])] {
     let ran = bound bytes service_bytes {
         if let Error(_) = channel.try_send(steps.to, take job) {
             fail("runner: the serve loop's step channel still holds a job")
         }
         let inbox = view steps.from
         isolate(
-            scoped fn() -> WireStepped[C] {
+            scoped fn() -> (Box[WireStepSlot[C]], Option[Box[WireTasks]]) {
                 wire_step_job(result.unwrap(channel.try_receive(inbox)))
             },
         )
@@ -1450,16 +1468,17 @@ fn shared_allocate[C: send](
     }
 }
 
-// A call's application in its bounded isolate, as shared_allocate: None when it failed and
-// took the service.
-fn shared_apply_call[C: send](
+// A call's application in its bounded isolate through the reusable boxed call slot:
+// None when it failed and took the service.
+fn wire_isolated_call[C: send](
+    steps: WireStepChannel[C],
     shared: WireShared[C],
-    take job: WireCallJob[C],
-) -> Option[AppliedCall[C]] {
+    take job: Box[WireCallSlot[C]],
+) -> Option[(Box[WireCallSlot[C]], Option[Box[WireTasks]])] {
     // Planning validates one item at a time. Its encoded bytes are still held;
     // the second copy in its admitted grant backs the typed check.
     let mut largest = 0u64
-    if let BatchInput(_, _, parts) = view job.input {
+    if let Some(BatchInput(_, _, parts)) = view job.input {
         for i in 0u64 .. deque.len(parts) {
             let item = option.unwrap(deque.get(parts, i))
             largest = order.max(largest, int.widen(item.owner.byte_count))
@@ -1467,24 +1486,22 @@ fn shared_apply_call[C: send](
     }
     let allowance = shared.service_bytes + int.saturating_sub(largest, shared.frame_max)
     let ran = bound bytes allowance {
-        let (
-            wire_slot,
-            held,
-        ): (Sender[WireCallJob[C]], Receiver[WireCallJob[C]]) = channel.new(1u64)
-        // try_send-drop-ok: fresh cap-1 slot; this is its only send
-        let _ = channel.try_send(wire_slot, take job)
+        if let Error(_) = channel.try_send(steps.call_to, take job) {
+            fail("runner: the serve loop's call channel still holds a job")
+        }
+        let inbox = view steps.call_from
         isolate(
-            scoped fn() -> Option[AppliedCall[C]] {
-                match channel.try_receive(held) {
-                    Ok(take next) => Some(wire_apply_call(take next, shared.allocate)),
-                    _ => None
-                }
+            scoped fn() -> (Box[WireCallSlot[C]], Option[Box[WireTasks]]) {
+                wire_apply_call(result.unwrap(channel.try_receive(inbox)), shared.allocate)
             },
         )
     }
     match take ran {
-        Ok(Ok(Ok(take completed))) => take completed,
-        _ => None
+        Ok(Ok(Ok(take completed))) => Some(take completed),
+        _ => {
+            let _ = channel.try_receive(steps.call_from)
+            None
+        },
     }
 }
 
@@ -1725,7 +1742,14 @@ fn wire_shared[C: send](
         wire_fixed_pool_bytes(c) + c.n_granted,
     )
     let initial = CreditAmount(calls: 0u64, byte_count: window.byte_count)
-    let (step_to, step_from): (Sender[WireStepJob[C]], Receiver[WireStepJob[C]]) = channel.new(1u64)
+    let (
+        step_to,
+        step_from,
+    ): (Sender[Box[WireStepSlot[C]]], Receiver[Box[WireStepSlot[C]]]) = channel.new(1u64)
+    let (
+        call_to,
+        call_from,
+    ): (Sender[Box[WireCallSlot[C]]], Receiver[Box[WireCallSlot[C]]]) = channel.new(1u64)
     let limits = arc
         .new(WireLoopLimits(
         max_frame: c.socket.max_frame,
@@ -1736,7 +1760,14 @@ fn wire_shared[C: send](
     ))
     Ok(WireShared(
         front_activation: None,
-        steps: Some(WireStepChannel(to: take step_to, from: take step_from)),
+        steps: Some(WireStepChannel(
+            to: take step_to,
+            from: take step_from,
+            call_to: take call_to,
+            call_from: take call_from,
+            spare_step: Some(box.new(wire_step_slot())),
+            spare_call: Some(box.new(wire_call_slot())),
+        )),
         limits: take limits,
         ledger: place_credit(initial, 0u64, backing, session_backing),
         owners: seat_table(),

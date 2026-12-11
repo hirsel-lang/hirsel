@@ -891,3 +891,488 @@ fn call_at_final_placed(tasks: Tasks) -> Result[(), ()] waits {
     }
     Ok(())
 }
+
+type IsolationLawState: send {
+    over_budget_bytes: u64,
+}
+
+fn isolation_law_step(
+    mut state: IsolationLawState,
+    mut work: WireWork,
+    take input: ServiceInput,
+) -> Result[Option[Frame], u16] {
+    match take input {
+        WClient(Ping(1u64), _) => fail("simulated session panic in wire_isolated_step"),
+        WClient(Ping(2u64), _) => {
+            let mut hog: Bytes = list.with_capacity(state.over_budget_bytes)
+            list.fill(mut hog, state.over_budget_bytes, 0x5au8)
+            Ok(Some(Pong(list.len(hog))))
+        },
+        WClient(Ping(nonce), _) => Ok(Some(Pong(nonce))),
+        WClient(Call(..), _) => {
+            work.state.requests.plan_call = true
+            Ok(None)
+        },
+        _ => Ok(None),
+    }
+}
+
+fn isolation_law_service(over_budget_bytes: u64) -> Box[Service[IsolationLawState]] {
+    box
+        .new(Service(
+        context: IsolationLawState(over_budget_bytes),
+        step: isolation_law_step,
+        ready: fn(_s: IsolationLawState) -> bool {
+            true
+        },
+        finish: fn(mut _s: IsolationLawState) -> Option[PubIn] {
+            None
+        },
+        check: fn(_s: IsolationLawState, _f: Frame, _parts: Deque[CreditParts]) -> Option[u16] {
+            None
+        },
+        retirement: None,
+        flush_subscriptions: fn(mut _s: IsolationLawState, mut _w: WireWork) -> List[PubIn] {
+            list.new()
+        },
+    ))
+}
+
+fn isolation_law_seat(
+    mut seats: SeatTable[u64, SessionTask[IsolationLawState, ()]],
+    mut shared: WireShared[IsolationLawState],
+    id: u64,
+    config: WireConfig,
+    window: operator.Window,
+    clock: Clock,
+    tasks: Tasks,
+    pub_to: PublisherPost,
+    to: Sender[ServeInput],
+    out: Sender[Bytes],
+    pool: std.wsock.PendingPool,
+    over_budget_bytes: u64,
+) {
+    let pending = option.unwrap(result.unwrap(std.wsock.acquire(pool)))
+    let mut row = result
+        .unwrap(wire_row_open(
+        WireOwner(
+            source: std.net.LOCALHOST_V4,
+            credential: None,
+            timers: std.wsock.timers(config.socket, host.mono_ns(clock)),
+            pending: take pending,
+            service: isolation_law_service(over_budget_bytes),
+            publisher: share_post(pub_to),
+            config: clone(config),
+            reclaim_ns: window.reclaim_ns,
+            clock,
+            tasks,
+            managed: None,
+            port: front_row_port(id, channel.sender(out), 0u64),
+            to: row_port(id, to),
+            read_window: SESSION_OUTPUT_C,
+        ),
+        id,
+        false,
+        mut shared,
+    ))
+    row.transport.hello_seen = true
+    row.turn.opening.hello_at = None
+    seat_store(
+        mut seats,
+        id,
+        SessionTask(
+            front: Some(id),
+            opening: None,
+            link: None,
+            retirement: None,
+            row: Some(Resident(box.new(take row))),
+            seated: true,
+            scheduled: false,
+            passing: false,
+        ),
+    )
+}
+
+fn isolation_law_decode_pong(raw: Bytes) -> Option[u64] {
+    if list.len(raw) < 2u64 || raw[0u64] != 0x82u8 {
+        return None
+    }
+    let payload_len: u64 = int.widen(raw[1u64])
+    if list.len(raw) != 2u64 + payload_len {
+        return None
+    }
+    let mut payload: Bytes = list.with_capacity(payload_len)
+    list.append(mut payload, list.slice(raw, 2u64, list.len(raw)))
+    let codec: std.codec.Codec[Frame] = std.codec.of()
+    match std.codec.decode(codec, payload) {
+        Ok(Pong(nonce)) => Some(nonce),
+        _ => None,
+    }
+}
+
+fn isolation_law_drain_ready(
+    mut seats: SeatTable[u64, SessionTask[IsolationLawState, ()]],
+    mut shared: WireShared[IsolationLawState],
+    window: operator.Window,
+    clock: Clock,
+    tasks: Tasks,
+    pub_to: PublisherPost,
+    to: Sender[ServeInput],
+    socket_config: std.wsock.Config,
+    limit: u64,
+    mut due: ServeDeadlines,
+    mut wall_due: ServeDeadlines,
+    mut effects: Deque[ServeInput],
+    mut ready: Deque[u64],
+) waits {
+    while let Some(id) = deque.pop_front(mut ready) {
+        step_ready_row(
+            mut seats,
+            mut shared,
+            id,
+            window,
+            clock,
+            tasks,
+            pub_to,
+            to,
+            socket_config,
+            limit,
+            scoped fn(mut _row: WireRow[IsolationLawState]) {
+                ()
+            },
+            scoped fn(mut _row: WireRow[IsolationLawState], take _saved: ()) {
+                ()
+            },
+            mut due,
+            mut wall_due,
+            mut effects,
+            mut ready,
+        )
+    }
+}
+
+// W2-2 bug law (SR-4b): a panicking session inside wire_isolated_step must drop ONLY
+// that session (closing 1011) and must never crash Serve, clog the shared step channel,
+// or disrupt a healthy peer session sharing the same WireShared.
+@test
+fn wire_isolated_step_panic_drops_only_faulting_session(
+    tasks: Tasks,
+    clock: Clock,
+) -> Result[(), String] waits {
+    let mut config = wire_defaults(8192u64, std.http_origin.native_origin())
+    config.socket.max_frame = 4096u64
+    config.n_pool = 2097152u64
+    let window = operator.call_window(operator.defaults())
+    let (to, _inbox): (Sender[ServeInput], Receiver[ServeInput]) = channel.new(32u64)
+    let (pub_to, _published) = publisher_channel(8u64, RowsOnly)
+    let allocate = fn(
+        mut _s: IsolationLawState,
+        take _plan: ServiceAllocation,
+    ) -> Result[ServicePlan, u16] {
+        Error(1011u16)
+    }
+    let mut shared = result
+        .unwrap(wire_shared(
+        tasks,
+        clone(config),
+        clock,
+        config.n_pool,
+        4u64,
+        window,
+        to,
+        take allocate,
+    ))
+    let pool = result.unwrap(std.wsock.pending(config.socket))
+    let (out, wire): (Sender[Bytes], Receiver[Bytes]) = channel.new(32u64)
+    let mut seats: SeatTable[u64, SessionTask[IsolationLawState, ()]] = seat_table()
+    isolation_law_seat(
+        mut seats,
+        mut shared,
+        1u64,
+        clone(config),
+        window,
+        clock,
+        tasks,
+        pub_to,
+        to,
+        out,
+        pool,
+        0u64,
+    )
+    isolation_law_seat(
+        mut seats,
+        mut shared,
+        2u64,
+        clone(config),
+        window,
+        clock,
+        tasks,
+        pub_to,
+        to,
+        out,
+        pool,
+        0u64,
+    )
+    let mut ready: Deque[u64] = deque.new()
+    let mut effects: Deque[ServeInput] = deque.new()
+    let mut due = serve_deadlines(4u64)
+    let mut wall_due = serve_deadlines(4u64)
+    deliver_row_event(
+        mut seats,
+        mut ready,
+        1u64,
+        wire_event(Input(Ping(1u64), 0u64, deque.new(), None)),
+    )
+    deliver_row_event(
+        mut seats,
+        mut ready,
+        2u64,
+        wire_event(Input(Ping(42u64), 0u64, deque.new(), None)),
+    )
+    isolation_law_drain_ready(
+        mut seats,
+        mut shared,
+        window,
+        clock,
+        tasks,
+        pub_to,
+        to,
+        config.socket,
+        4u64,
+        mut due,
+        mut wall_due,
+        mut effects,
+        mut ready,
+    )
+    let mut session1_closed_1011 = false
+    let mut session2_pong_42 = false
+    let mut session2_closed = false
+    while let Ok(raw) = channel.try_receive(wire) {
+        match option.unwrap(decode_front_output(raw)) {
+            Close(1u64, 1011u16) => {
+                session1_closed_1011 = true
+            },
+            Close(2u64, _) => {
+                session2_closed = true
+            },
+            Unit(2u64, _, data) => if isolation_law_decode_pong(data) == Some(42u64) {
+                session2_pong_42 = true
+            },
+            _ => (),
+        }
+    }
+    deliver_row_event(mut seats, mut ready, 2u64, wire_event(Sent))
+    deliver_row_event(
+        mut seats,
+        mut ready,
+        2u64,
+        wire_event(Input(Ping(99u64), 0u64, deque.new(), None)),
+    )
+    isolation_law_drain_ready(
+        mut seats,
+        mut shared,
+        window,
+        clock,
+        tasks,
+        pub_to,
+        to,
+        config.socket,
+        4u64,
+        mut due,
+        mut wall_due,
+        mut effects,
+        mut ready,
+    )
+    let mut session2_pong_99 = false
+    while let Ok(raw) = channel.try_receive(wire) {
+        match option.unwrap(decode_front_output(raw)) {
+            Close(2u64, _) => {
+                session2_closed = true
+            },
+            Unit(2u64, _, data) => if isolation_law_decode_pong(data) == Some(99u64) {
+                session2_pong_99 = true
+            },
+            _ => (),
+        }
+    }
+    let WireShared(relay: take active_relay, ..) = take shared
+    let _ = task.cancel_join(take active_relay)
+    if !session1_closed_1011 {
+        return Error("panicking session inside wire_isolated_step did not close 1011")
+    }
+    if session2_closed || !session2_pong_42 || !session2_pong_99 {
+        return Error("healthy peer session was disrupted by faulting session panic")
+    }
+    Ok(())
+}
+
+// W2-2 bug law (SR-4b): sessions exceeding `service_bytes` inside wire_isolated_step or
+// wire_isolated_call must be refused/closed cleanly (1011) without leaking bytes across
+// repeated faults and without affecting a healthy peer session.
+@test
+fn wire_isolated_step_over_budget_closes_without_leak_or_peer_impact(
+    tasks: Tasks,
+    clock: Clock,
+) -> Result[(), String] waits {
+    let mut config = wire_defaults(8192u64, std.http_origin.native_origin())
+    config.socket.max_frame = 4096u64
+    config.socket.pending_max = 16u64
+    config.n_pool = 2097152u64
+    let service_limit = wire_service_job_bytes(config)
+    let over_budget = service_limit * 2u64
+    let window = operator.call_window(operator.defaults())
+    let (to, _inbox): (Sender[ServeInput], Receiver[ServeInput]) = channel.new(32u64)
+    let (pub_to, _published) = publisher_channel(8u64, RowsOnly)
+    let allocate = fn(
+        mut s: IsolationLawState,
+        take plan: ServiceAllocation,
+    ) -> Result[ServicePlan, u16] {
+        if let PlanCall = plan {
+            let mut hog: Bytes = list.with_capacity(s.over_budget_bytes)
+            list.fill(mut hog, s.over_budget_bytes, 0x33u8)
+            return Error(1008u16)
+        }
+        Error(1011u16)
+    }
+    let mut shared = result
+        .unwrap(wire_shared(
+        tasks,
+        clone(config),
+        clock,
+        config.n_pool,
+        16u64,
+        window,
+        to,
+        take allocate,
+    ))
+    let pool = result.unwrap(std.wsock.pending(config.socket))
+    let (out, wire): (Sender[Bytes], Receiver[Bytes]) = channel.new(64u64)
+    let mut seats: SeatTable[u64, SessionTask[IsolationLawState, ()]] = seat_table()
+    isolation_law_seat(
+        mut seats,
+        mut shared,
+        2u64,
+        clone(config),
+        window,
+        clock,
+        tasks,
+        pub_to,
+        to,
+        out,
+        pool,
+        over_budget,
+    )
+    let mut ready: Deque[u64] = deque.new()
+    let mut effects: Deque[ServeInput] = deque.new()
+    let mut due = serve_deadlines(16u64)
+    let mut wall_due = serve_deadlines(16u64)
+    let mut baseline_free = 0u64
+    for round in 0u64 .. 6u64 {
+        let bad_id = 10u64 + round
+        isolation_law_seat(
+            mut seats,
+            mut shared,
+            bad_id,
+            clone(config),
+            window,
+            clock,
+            tasks,
+            pub_to,
+            to,
+            out,
+            pool,
+            over_budget,
+        )
+        let bad_frame: Frame = if round < 3u64 {
+            Ping(2u64)
+        } else {
+            Call(list.new(), list.new())
+        }
+        deliver_row_event(
+            mut seats,
+            mut ready,
+            bad_id,
+            wire_event(Input(take bad_frame, 0u64, deque.new(), None)),
+        )
+        let expected_nonce = 100u64 + round
+        deliver_row_event(
+            mut seats,
+            mut ready,
+            2u64,
+            wire_event(Input(Ping(expected_nonce), 0u64, deque.new(), None)),
+        )
+        isolation_law_drain_ready(
+            mut seats,
+            mut shared,
+            window,
+            clock,
+            tasks,
+            pub_to,
+            to,
+            config.socket,
+            16u64,
+            mut due,
+            mut wall_due,
+            mut effects,
+            mut ready,
+        )
+        deliver_row_event(mut seats, mut ready, bad_id, wire_event(FrontGone(PeerLost)))
+        deliver_row_event(mut seats, mut ready, 2u64, wire_event(Sent))
+        isolation_law_drain_ready(
+            mut seats,
+            mut shared,
+            window,
+            clock,
+            tasks,
+            pub_to,
+            to,
+            config.socket,
+            16u64,
+            mut due,
+            mut wall_due,
+            mut effects,
+            mut ready,
+        )
+        let _ = remove_wire_owner(mut seats, bad_id)
+        let mut bad_closed_1011 = false
+        let mut peer_replied = false
+        let mut peer_closed = false
+        while let Ok(raw) = channel.try_receive(wire) {
+            match option.unwrap(decode_front_output(raw)) {
+                Close(who, 1011u16) if who == bad_id => {
+                    bad_closed_1011 = true
+                },
+                Close(2u64, _) => {
+                    peer_closed = true
+                },
+                Unit(2u64, _, data) => if isolation_law_decode_pong(data) == Some(expected_nonce) {
+                    peer_replied = true
+                },
+                _ => (),
+            }
+        }
+        if !bad_closed_1011 {
+            let WireShared(relay: take active_relay, ..) = take shared
+            let _ = task.cancel_join(take active_relay)
+            return Error("over-budget session did not close 1011")
+        }
+        if peer_closed || !peer_replied {
+            let WireShared(relay: take active_relay, ..) = take shared
+            let _ = task.cancel_join(take active_relay)
+            return Error("healthy peer session failed after over-budget peer fault")
+        }
+        if round == 0u64 {
+            baseline_free = place_charge_free()
+        } else {
+            let leaked = int.saturating_sub(baseline_free, place_charge_free())
+            if leaked >= service_limit {
+                let WireShared(relay: take active_relay, ..) = take shared
+                let _ = task.cancel_join(take active_relay)
+                return Error("over-budget session leaked \(leaked) bytes across rounds")
+            }
+        }
+    }
+    let WireShared(relay: take active_relay, ..) = take shared
+    let _ = task.cancel_join(take active_relay)
+    Ok(())
+}
