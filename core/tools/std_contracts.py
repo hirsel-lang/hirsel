@@ -464,10 +464,10 @@ def authority_contract(compiler, runtime, libraries, scratch, run, cc, engine, p
     def policy(grants, ceiling):
         manifest.write_text(template.replace('dependencies: []',
             f'build: Some(Build(root_limit: Some(67108864))), program: Some(Program(module: Some("api"), function: Some("main"), '
-            f'grants: Some([{grants}]))), dependencies: [("dep", Path(package: "fixture.test/dep", major: 1, '
+            f'grants: {grants})), dependencies: [("dep", Path(package: "fixture.test/dep", major: 1, '
             f'path: "../dep", authority: [{ceiling}]))]'))
 
-    policy('Compiler', 'Compiler')
+    policy('Some([Compiler])', 'Compiler')
     launch = [str(compiler), 'run', *common, '--runtime', str(runtime), '--backend', engine]
     if profile == 'release':
         launch.append('--release')
@@ -476,13 +476,14 @@ def authority_contract(compiler, runtime, libraries, scratch, run, cc, engine, p
     allowed = run(launch, capture_output=True)
     if allowed.returncode:
         return f'Compiler ceiling refused granted launch: {allowed.stderr!r}'
-    policy('', 'Compiler')
+    # An explicit empty grant list is checked before launch.
+    policy('None', 'Compiler')
     missing = run(launch, capture_output=True)
     if (missing.returncode != 103 or missing.stderr.splitlines() != [
             b"not started: grant `Compiler` for parameter `admission` is not in the run's configuration; pass --grant Compiler",
             b'hirsel: main did not start, exit status 103']):
         return f'missing Compiler launch grant: {missing.returncode}, {missing.stderr!r}'
-    policy('Compiler', 'Exec')
+    policy('Some([Compiler])', 'Exec')
     denied = run([str(compiler), 'check', *common], capture_output=True)
     if (denied.returncode != 2 or b'dependencies.dep: fixture.test/dep@1 reaches Compiler' not in denied.stderr
             or b'CheckLibrary' not in denied.stderr):
