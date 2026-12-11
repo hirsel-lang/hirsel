@@ -48,7 +48,7 @@ pub fn hmac.sha1(key: Bytes, data: Bytes) -> Inline[u8, 20]
 ## Secret keys
 
 ```
-pub type MacError = Denied()
+pub type MacError: codec + cross = Denied()
 pub fn secret.hmac_sha1(s: Secret, data: Bytes) -> Result[Inline[u8, 20], MacError]
 pub fn secret.hmac_sha256(s: Secret, data: Bytes) -> Result[Inline[u8, 32], MacError]
 pub fn secret.hmac_sha384(s: Secret, data: Bytes) -> Result[Inline[u8, 48], MacError]
@@ -69,6 +69,8 @@ constant time and returns `Ok(false)` for a tag of the wrong length.
 The JWS operations enforce RFC 7518 §3.2. A key shorter than 32, 48 or 64 bytes for its
 algorithm gives `ShortKey`. `jws_hmac_sign` pads its inline result with zeros after
 the tag.
+
+The `MacError` codec writes only the denial tag.
 
 - **Authority.** A MAC with a secret's key is a signing oracle. Whoever can ask for tags
   over chosen data can forge what the key authenticates, wherever the tag is then sent.

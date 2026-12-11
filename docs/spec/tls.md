@@ -461,7 +461,7 @@ pub fn narrow(s: Secret, uses: String) -> Result[Secret, SecretError]
 pub fn share(s: Secret) -> Secret
 pub fn render(s: Secret) -> View[String] in s
 pub fn send_secret(mut w: WriteHalf, wire: Bytes, secrets: List[Secret], marks: List[u64], until: Until) -> Result[(), NetError] waits
-pub type SecretError = Invalid | Capacity(Capacity)
+pub type SecretError: codec + cross = Invalid | Capacity(Capacity)
 pub fn ticket_key(r: Random) -> Result[Secret, KeyError]
 pub fn ticket_seal(key: Secret, psk: Secret, scope: Bytes, metadata: Bytes, mut out: Bytes) -> Result[u64, KeyError]
 pub fn ticket_open(key: Secret, ticket: Bytes, scope: Bytes, mut metadata: Bytes) -> Result[Secret, KeyError]
@@ -474,6 +474,8 @@ pub fn public_key(key: Secret, alg: SignAlg, mut out: Bytes) -> Result[u64, KeyE
 pub type KeyError = Denied | Invalid | Tampered | Capacity(Capacity)
 pub type SignAlg = Ed25519 | P256 | Rs256 | MlDsa65
 ```
+
+The `SecretError` codec writes the error tag and the two byte counts for `Capacity`.
 
 **Uses.** A secret is opaque host material together with the typed set of uses it
 permits, its **policy**. A policy's text is its uses separated by single spaces, each at
