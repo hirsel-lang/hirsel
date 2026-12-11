@@ -329,7 +329,8 @@ fn image(
         .args(["--hirsel-replay-recording", "diagnose"])
         .arg(tape)
         .stdout(Stdio::null());
-    tape_cli::verdict::execute(&mut command, outputs, telemetry, false, env).map_err(Failure::io)
+    tape_cli::verdict::execute(&mut command, Some(tape), outputs, telemetry, false, env)
+        .map_err(Failure::io)
 }
 
 fn store(state: Option<PathBuf>) -> Result<PathBuf, Failure> {
@@ -477,5 +478,6 @@ fn recorded(
         .arg(tape)
         .stdout(Stdio::null());
     env.set_result(json!({"assembly":assembly.to_string()}));
-    tape_cli::verdict::execute(&mut command, outputs, telemetry, true, env).map_err(Failure::io)
+    tape_cli::verdict::execute(&mut command, Some(tape), outputs, telemetry, true, env)
+        .map_err(Failure::io)
 }

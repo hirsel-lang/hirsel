@@ -249,12 +249,21 @@ unsafe fn prepare_root(
                     return Err(refused(run, e));
                 }
                 crate::tape::helper_replay::start(context, streams, &shared, abort);
-                let failed = crate::tape::units::verdicts::conclude(run.stderr, None);
+                let failed = crate::tape::units::verdicts::conclude(
+                    run.stderr,
+                    crate::tape::units::verdicts::RootVerdict::Alone,
+                );
                 let status = i32::from(crate::tape::replay_delivery::outputs::finish(u8::from(
                     failed,
                 )));
                 crate::coverage::exiting(status);
                 libc::_exit(status);
+            }
+            if replay.unit.is_none() {
+                crate::tape::units::verdicts::register_skipped(
+                    std::mem::take(&mut replay.opaque_units),
+                    std::mem::take(&mut replay.pruned_units),
+                );
             }
             helpers = Some((streams, shared));
             Tape::open_with_startup(run.revision, TapeInput::Replay(replay), &expect)

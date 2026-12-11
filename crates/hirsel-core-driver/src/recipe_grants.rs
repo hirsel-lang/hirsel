@@ -343,6 +343,9 @@ pub(crate) fn refuse_ungranted_foreign(
     parameters: &[EntryParameter],
     options: &NativeOptions,
 ) -> Result<(), NativeStop> {
+    if options.replay.is_some() {
+        return Ok(());
+    }
     let mut lines: Vec<String> = Vec::new();
     for interface in parameters
         .iter()

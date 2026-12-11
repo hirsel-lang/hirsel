@@ -78,6 +78,8 @@ fn release_recipe_canonical_frame() {
                 len: 12,
             },
         ],
+        root_reaches_native: true,
+        opaque_spawns: vec![],
         prepared: vec![ContentHash([12; 32])],
         toolchain: vec![
             PackageId {
@@ -119,7 +121,7 @@ fn release_recipe_canonical_frame() {
         },
     };
     // Independent frame, including two-byte ULEB for the group's length.
-    let mut bytes = b"HIRRECIP\0\x0f\0".to_vec();
+    let mut bytes = b"HIRRECIP\0\x10\0".to_vec();
     let normal_form = bytes.len();
     bytes.extend_from_slice(&crate::normal::VERSION.to_le_bytes());
     bytes.extend_from_slice(b"\x01\x04main\0");
@@ -151,6 +153,8 @@ fn release_recipe_canonical_frame() {
         bytes.extend_from_slice(&[hash; 32]);
         bytes.push(size);
     }
+    bytes.push(1);
+    bytes.push(0);
     bytes.extend_from_slice(b"\x02\x06runner\x011\x05store\x011");
     bytes.push(1);
     bytes.extend_from_slice(&[12; 32]);

@@ -99,6 +99,7 @@ pub struct StagedObjectBuild {
     inputs: NativeInputs,
     link_archives: crate::foreign_archive::LinkArchives,
     foreign_modules: BTreeMap<String, hirsel_core_ir::release_recipe::ForeignLeaf>,
+    opaque_spawns: Vec<Identity>,
     address: ContentHash,
     place: (bool, Option<crate::native_entry::Activation>),
     reach: Option<Arc<hirsel_core_ir::law::Tripwires>>,
@@ -523,7 +524,8 @@ impl StagedObjectBuild {
         .with_place(self.place, &self.options)?
         .with_store_teardown(self.options.store_teardown, instances.iter())
         .with_reach(self.reach.as_deref())
-        .with_foreign(self.foreign_modules.values(), Some(&self.link_archives));
+        .with_foreign(self.foreign_modules.values(), Some(&self.link_archives))
+        .with_opaque_spawns(&self.opaque_spawns);
         drop(instances);
         let staged_reach = self.staged_reach.take();
         let record = |executable: ContentHash| -> io::Result<u64> {
@@ -592,6 +594,11 @@ impl CheckProduct {
         let (link_archives, foreign_modules) =
             self.preflight_foreign_link(&reached, entry, &options, &inputs)?;
         let instances = reached.require_native(self, entry, &options)?.to_vec();
+        let opaque_spawns = if options.recording || options.replay.is_some() {
+            reached.unit_opacity(self, entry)?.opaque_spawns
+        } else {
+            Vec::new()
+        };
         let address = reached.address(entry)?;
         let revisions = reached.revisions()?;
         let place = self.place(&instances, &reached, &options)?;
@@ -694,6 +701,7 @@ impl CheckProduct {
             inputs,
             link_archives,
             foreign_modules,
+            opaque_spawns,
             address,
             place,
             reach,
@@ -946,55 +954,4 @@ pub(super) fn emit_v4_instances<'v>(
     Ok(objects)
 }
 
-/// Emit or load the v4-keyed entry result cleanup object for a non-record
-/// development build.
-pub(super) fn emit_v4_cleanup(
-    entry: &DefPath,
-    module: &Module,
-    store: &Store,
-    env: &[u8],
-    options: &NativeOptions,
-) -> Result<ObjectProduct, NativeStop> {
-    let object_key = environment_key(
-        "hirsel.core-entry-cleanup.v4",
-        env,
-        &crate::body::ir_hash(module, &mut Vec::new())?,
-    )?;
-    let identity = cleanup_identity(module);
-    if let Some((bare, debug, definitions)) = crate::native_object::read_stored(store, object_key)?
-    {
-        Ok(
-            ObjectProduct::stored(identity, object_key, store, bare, debug)
-                .with_definitions(definitions),
-        )
-    } else {
-        let mut glue = glue::Stored::new(
-            store,
-            ContentHash::of_bytes(env),
-            options::optimized(options, &identity),
-        );
-        let object = emit_unit(
-            module,
-            || module.link_symbols(),
-            options,
-            object_key,
-            &identity,
-            &mut glue,
-        )
-        .map_err(|message| NativeStop::Emit {
-            definition: entry.clone(),
-            message,
-        })?;
-        let (bare, debug) = crate::native_object::publish_parts(
-            store,
-            object_key,
-            &object,
-            glue.definitions.clone(),
-        )?;
-        drop(object);
-        Ok(
-            ObjectProduct::stored_compiled(identity, object_key, store, bare, debug)
-                .with_definitions(glue.definitions),
-        )
-    }
-}
+pub(super) use cranelift::emit_v4_cleanup;

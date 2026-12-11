@@ -114,6 +114,12 @@ fn refused(run: &mut Run, error: OpenError) -> u8 {
         OpenError::Refused(Refusal::Damaged(block)) => format!("damaged block {block}"),
         OpenError::Refused(Refusal::HeaderTooLarge) => "header too large".to_owned(),
         OpenError::Refused(Refusal::NoUnit) => "--unit names no stream of the tape".to_owned(),
+        OpenError::Refused(Refusal::OpaqueUnit) => {
+            "--unit names an opaque unit (not recorded)".to_owned()
+        }
+        OpenError::Refused(Refusal::PrunedUnit) => {
+            "--unit names a pruned unit (not recorded)".to_owned()
+        }
         OpenError::Unreadable(Fault::Truncated(at)) => format!("truncated at {at}"),
         OpenError::Unreadable(Fault::Damaged(block)) => format!("damaged block {block}"),
         OpenError::Unreadable(Fault::Corrupt) => "corrupt".to_owned(),
@@ -615,36 +621,10 @@ unsafe extern "C" fn invoke(
     }
 }
 
-/// Startup entry for a recording build (`hirsel build --set build.recording=true` / `hirsel run --record`).
-/// Reads and removes `HIRSEL_RECORD` before any grant snapshot is taken.
-/// With HIRSEL_RECORD unset, forward to the ordinary runtime entry.
-/// # Safety
-/// The generated config, names, source tables, entry, 32-byte revision and
-/// 32-byte build digest stay pinned for the call. Identity is a NUL-terminated native string.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_os_run_recording(
-    input: *const OsConfig,
-    names: *const View,
-    sources: *const SourceTable,
-    entry: Entry,
-    identity: *const libc::c_char,
-    revision: *const [u8; 32],
-    build: *const [u8; 32],
-) -> u8 {
-    // SAFETY: the caller pins every startup operand for the call.
-    unsafe { run_recording::<false>(input, names, sources, entry, identity, revision, build) }
-}
+pub use start::{hirsel_core_os_run_recording, hirsel_core_os_run_recording_with_units};
 
-/// Recording entry for a program whose ordinary run can spawn helper units.
-/// `descriptors` is the link's descriptor index and `spawns` its spawn table
-/// ([`identities`]).
-///
-/// # Safety
-/// As hirsel_core_os_run_recording; `descriptors` and `spawns` are pinned for
-/// the process.
 #[allow(clippy::too_many_arguments)]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_os_run_recording_with_units(
+pub(super) unsafe fn run_recording_config<const UNITS: bool>(
     input: *const OsConfig,
     names: *const View,
     sources: *const SourceTable,
@@ -652,50 +632,7 @@ pub unsafe extern "C" fn hirsel_core_os_run_recording_with_units(
     identity: *const libc::c_char,
     revision: *const [u8; 32],
     build: *const [u8; 32],
-    descriptors: *const u64,
-    spawns: *const u64,
-) -> u8 {
-    // SAFETY: the caller pins every startup operand for the call.
-    unsafe {
-        identities::install(descriptors);
-        identities::install_spawns(spawns);
-        run_recording::<true>(input, names, sources, entry, identity, revision, build)
-    }
-}
-
-unsafe fn run_recording<const UNITS: bool>(
-    input: *const OsConfig,
-    names: *const View,
-    sources: *const SourceTable,
-    entry: Entry,
-    identity: *const libc::c_char,
-    revision: *const [u8; 32],
-    build: *const [u8; 32],
-) -> u8 {
-    let launch = |input| {
-        // SAFETY: the entry pins these operands for the entire recording.
-        unsafe {
-            run_recording_config::<UNITS>(input, names, sources, entry, identity, revision, build)
-        }
-    };
-    #[cfg(all(hirsel_fault_laws, feature = "testing"))]
-    // SAFETY: the launcher pins the configuration and entry operands through startup.
-    if let Some(status) =
-        unsafe { entry::fixture::start(input, names, sources, entry, UNITS, launch) }
-    {
-        return status;
-    }
-    launch(input)
-}
-
-unsafe fn run_recording_config<const UNITS: bool>(
-    input: *const OsConfig,
-    names: *const View,
-    sources: *const SourceTable,
-    entry: Entry,
-    identity: *const libc::c_char,
-    revision: *const [u8; 32],
-    build: *const [u8; 32],
+    foreign_waits: bool,
 ) -> u8 {
     // SAFETY: process startup is single-threaded before any task or grant snapshot.
     unsafe {
@@ -722,6 +659,7 @@ unsafe fn run_recording_config<const UNITS: bool>(
                     None,
                     unit.clone(),
                     UNITS,
+                    None,
                 )
             });
         }
@@ -733,8 +671,17 @@ unsafe fn run_recording_config<const UNITS: bool>(
         std::env::remove_var("HIRSEL_DEBUG_TAPE_BYTES");
         std::env::remove_var("HIRSEL_RECORD");
         std::env::remove_var("HIRSEL_RECORD_ID");
+        let has_native_foreign = (*input).foreign_pins_len > 0 || foreign_waits;
         let Some(path) = path else {
-            return if UNITS {
+            return if UNITS && has_native_foreign {
+                entry::hirsel_core_os_run_foreign_with_units(
+                    input,
+                    names,
+                    sources,
+                    entry,
+                    foreign_waits,
+                )
+            } else if UNITS {
                 entry::hirsel_core_os_run_with_units(input, names, sources, entry, false)
             } else {
                 entry::hirsel_core_os_run_with_sources(input, names, sources, entry)
@@ -755,23 +702,45 @@ unsafe fn run_recording_config<const UNITS: bool>(
         super::panic_trace::install();
         super::writer::start();
         // Each helper unit's recorder writes its own stream of this file.
-        let status = on_pool(UNITS, input, &|input| {
-            run_taped(
-                input,
-                names,
-                sources,
-                entry,
-                path.as_os_str().as_bytes().to_vec(),
-                0,
-                identity,
-                revision,
-                build,
-                record_id,
-                file_limit,
-                None,
-                UNITS,
-            )
-        });
+        let status = if UNITS && has_native_foreign {
+            start::on_pool_foreign(input, foreign_waits, &|input, foreign_state| {
+                run_taped(
+                    input,
+                    names,
+                    sources,
+                    entry,
+                    path.as_os_str().as_bytes().to_vec(),
+                    0,
+                    identity,
+                    revision,
+                    build,
+                    record_id,
+                    file_limit,
+                    None,
+                    UNITS,
+                    Some(foreign_state),
+                )
+            })
+        } else {
+            on_pool(UNITS, input, &|input| {
+                run_taped(
+                    input,
+                    names,
+                    sources,
+                    entry,
+                    path.as_os_str().as_bytes().to_vec(),
+                    0,
+                    identity,
+                    revision,
+                    build,
+                    record_id,
+                    file_limit,
+                    None,
+                    UNITS,
+                    None,
+                )
+            })
+        };
         super::writer::flush();
         report_truncation((*input).stderr_fd);
         status
@@ -828,6 +797,7 @@ pub unsafe extern "C" fn hirsel_core_os_replay(
                 None,
                 None,
                 units,
+                None,
             )
         })
     }
@@ -848,6 +818,7 @@ unsafe fn run_taped(
     file_limit: Option<u64>,
     unit: Option<Vec<u8>>,
     units: bool,
+    foreign: Option<&hirsel_rt_kernel::foreign::Run>,
 ) -> u8 {
     // SAFETY: every pointer is a borrowed generated startup operand.
     unsafe {
@@ -956,7 +927,11 @@ unsafe fn run_taped(
         config.close_grants = None;
         config.describe_output = Some(describe_run::emit_describe);
         let status = if mode == 0 {
-            process::launch_taped(&config, invoke)
+            if let Some(foreign_state) = foreign {
+                process::launch_taped_foreign(&config, invoke, foreign_state)
+            } else {
+                process::launch_taped(&config, invoke)
+            }
         } else {
             let (dir, name) = match tape_directory(&mut run.sink, &run.path) {
                 Ok(place) => place,

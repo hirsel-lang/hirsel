@@ -53,6 +53,8 @@ impl Fixture {
                 bodies: vec![],
                 foreign_modules: vec![],
                 foreign_archives: vec![],
+                root_reaches_native: false,
+                opaque_spawns: vec![],
                 toolchain: vec![],
                 prepared: vec![],
                 sources: Vec::new(),

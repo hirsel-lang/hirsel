@@ -109,6 +109,9 @@ impl Live {
         } else {
             TakePoint::Operation
         };
+        if self.opaque() {
+            return Some(observed);
+        }
         if self.side.mode() == Mode::Record {
             self.write_input(Frame::Observe {
                 gap: 0,

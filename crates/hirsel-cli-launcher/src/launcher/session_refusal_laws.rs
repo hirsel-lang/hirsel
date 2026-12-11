@@ -51,6 +51,8 @@ fn pre_a1_runner_child_is_refused_before_serving() {
         values: vec![],
         foreign_modules: vec![],
         foreign_archives: vec![],
+        root_reaches_native: false,
+        opaque_spawns: vec![],
         toolchain: vec![],
         prepared: vec![ContentHash([0xaa; 32])],
         launch: RecipeLaunch {

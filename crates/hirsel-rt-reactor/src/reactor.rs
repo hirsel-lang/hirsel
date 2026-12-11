@@ -1,13 +1,9 @@
 //! Readiness interests, adapted from Go runtime/netpoll_epoll.go.
-//! Slot generations identify sockets across poll and dispatch.
-//!
-//! Two kernel interfaces carry them, both persistently: epoll keeps one
-//! edge-triggered interest per descriptor, and io_uring one multishot poll
-//! per descriptor for every direction. A poller is owned: only its owner (a
-//! unit pool's worker slot, or a tied run's driver) submits to it and waits
-//! in it; other threads post to its mailbox and wake it ([`slot_pollers`]).
-//! One interface is chosen once per process ([`reactor`]); both turn a
-//! kernel turn into the same [`Event`]s, so dispatch is shared.
+//! Slot generations identify sockets across poll and dispatch. Two persistent
+//! kernel interfaces carry them: epoll (edge-triggered) and io_uring (multishot
+//! poll). Each poller is owned by a worker slot or tied-run driver; other threads
+//! post to its mailbox and wake it ([`slot_pollers`]). One interface is chosen
+//! once per process ([`reactor`]); both emit [`Event`]s for shared dispatch.
 use std::{
     io,
     mem::ManuallyDrop,
@@ -671,6 +667,7 @@ struct Slot {
 /// A carrier outside either registry. Kernel receive bytes stay on the socket.
 /// A fresh registration sees current readiness, including edges queued during transit.
 pub struct SocketTransfer(Record);
+mod socket_addr;
 
 /// O(1) host storage per live descriptor. No table is sized from the fd limit.
 #[derive(Default)]

@@ -264,12 +264,23 @@ struct Live {
     sockets: BTreeMap<usize, unit::sockets::Snapshot>,
 }
 
+/// Lightweight state for a native-reaching opaque helper unit (`FFI-8`, P6b):
+/// writes zero tape frames and installs no scheduler hooks, while still
+/// populating crossing metadata (`NODES`, `CONNS`, `BLOB_STREAM`) and allowing
+/// pure-Hirsel children spawned by the opaque unit to record normally.
+struct Opaque {
+    stream: u32,
+    spawns: u64,
+    writer_stream: Option<std::sync::Arc<writer::Stream>>,
+}
+
 /// The side of the tape this stream is on. A helper's stream is `Entering`
 /// while its entry's capabilities arrive, before its recorder or replayer.
 enum Side {
     Record(Box<Recorder>),
     Replay(Box<Replayer>),
     Entering(Mode),
+    Opaque(Box<Opaque>),
 }
 
 impl Side {
@@ -278,7 +289,12 @@ impl Side {
             Self::Record(_) => Mode::Record,
             Self::Replay(_) => Mode::Replay,
             Self::Entering(mode) => *mode,
+            Self::Opaque(_) => Mode::Record,
         }
+    }
+
+    fn is_opaque(&self) -> bool {
+        matches!(self, Self::Opaque(_))
     }
 
     fn record(&mut self) -> Option<&mut Recorder> {
@@ -397,6 +413,10 @@ struct ReplayInput {
     streams: BTreeMap<u32, String>,
     /// Opaque and pruned stream numbers (never started on replay).
     skipped_streams: std::collections::BTreeSet<u32>,
+    /// Opaque unit names in the tape, for partial replay verdicts.
+    opaque_units: Vec<String>,
+    /// Pruned unit names in the tape, for partial replay verdicts.
+    pruned_units: Vec<String>,
     blobs: std::sync::Arc<blobs::BlobStore>,
     stored: Header,
     origin: (Inner, Vec<u8>),
@@ -421,16 +441,22 @@ impl ReplayInput {
             }
         };
         let streams: BTreeMap<u32, String> = index.paths().collect();
-        let skipped_streams = streams
-            .keys()
-            .copied()
-            .filter(|&id| {
-                matches!(
-                    index.stream_state(id),
-                    Some(format::StreamState::Opaque { .. } | format::StreamState::Pruned { .. })
-                )
-            })
-            .collect();
+        let mut skipped_streams = std::collections::BTreeSet::new();
+        let mut opaque_units = Vec::new();
+        let mut pruned_units = Vec::new();
+        for (&id, unit) in &streams {
+            match index.stream_state(id) {
+                Some(format::StreamState::Opaque { .. }) => {
+                    skipped_streams.insert(id);
+                    opaque_units.push(unit.clone());
+                }
+                Some(format::StreamState::Pruned { .. }) => {
+                    skipped_streams.insert(id);
+                    pruned_units.push(unit.clone());
+                }
+                Some(format::StreamState::Recorded { .. }) | None => {}
+            }
+        }
         let origin = (dir, name.to_vec());
         let blobs = blobs::BlobStore::new(index.blob_index(), origin.clone());
         Ok(Self {
@@ -438,6 +464,8 @@ impl ReplayInput {
             index,
             streams,
             skipped_streams,
+            opaque_units,
+            pruned_units,
             blobs,
             stored,
             origin,
@@ -450,13 +478,22 @@ impl ReplayInput {
         let Some(unit) = &self.unit else {
             return Ok((0, String::from("root")));
         };
-        let found = self
+        let Some((&stream, name)) = self
             .streams
             .iter()
-            .find(|(_, name)| name.as_bytes() == unit.as_slice());
-        found
-            .map(|(&stream, name)| (stream, name.clone()))
-            .ok_or(OpenError::Refused(Refusal::NoUnit))
+            .find(|(_, name)| name.as_bytes() == unit.as_slice())
+        else {
+            return Err(OpenError::Refused(Refusal::NoUnit));
+        };
+        match self.index.stream_state(stream) {
+            Some(format::StreamState::Opaque { .. }) => {
+                Err(OpenError::Refused(Refusal::OpaqueUnit))
+            }
+            Some(format::StreamState::Pruned { .. }) => {
+                Err(OpenError::Refused(Refusal::PrunedUnit))
+            }
+            _ => Ok((stream, name.clone())),
+        }
     }
 }
 
@@ -555,7 +592,7 @@ impl Live {
             units::verdicts::ended(self.unit(), Some(line));
             units::verdicts::park();
         }
-        units::verdicts::conclude(abort.stderr, Some(line));
+        units::verdicts::conclude(abort.stderr, units::verdicts::RootVerdict::Failed(line));
         // SAFETY: the replay ends here.
         unsafe { libc::_exit(1) };
     }

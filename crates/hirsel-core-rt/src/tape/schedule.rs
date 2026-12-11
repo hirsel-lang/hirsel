@@ -129,7 +129,7 @@ impl Operations for Cell {
 
     fn record_retirement(&self, group: Group, stream: u32, pool: u64) {
         self.with(group.generation, |live| {
-            if live.side.mode() == Mode::Record {
+            if live.recording() {
                 live.fresh_takes();
                 live.write_input(Frame::Retired {
                     gap: 0,
@@ -205,7 +205,7 @@ impl Operations for Cell {
     }
     fn dispatch(&self, group: Group) {
         self.with(group.generation, |live| {
-            if live.side.mode() == Mode::Record {
+            if live.recording() {
                 let slice = std::mem::take(&mut live.schedule.sliced);
                 live.write_input(Frame::Turn {
                     gap: 0,
@@ -253,9 +253,7 @@ impl Operations for Cell {
     }
     fn wake(&self, group: Group, request: *mut Request, reason: format::WakeReason) {
         self.with(group.generation, |live| {
-            if live.side.mode() == Mode::Record
-                && live.waiting.remove(&(request as usize)).is_some()
-            {
+            if live.recording() && live.waiting.remove(&(request as usize)).is_some() {
                 live.write_input(Frame::Wake {
                     gap: 0,
                     task: group.task,
@@ -270,19 +268,22 @@ impl Operations for Cell {
     )]
     fn wake_local(&self, group: Group, reason: format::WakeReason) {
         self.with(group.generation, |live| {
-            if live.side.mode() == Mode::Record {
+            if live.recording() {
                 live.write_input(Frame::Wake {
                     gap: 0,
                     task: group.task,
                     reason,
                 });
-            } else if matches!(live.turn(), Turn::Wake { task, reason: expected, .. } if task == group.task && expected == reason) {
-                if let Some(rep) = live.side.replay() {
-                    rep.next().unwrap();
+            } else if live.replaying() {
+                if matches!(live.turn(), Turn::Wake { task, reason: expected, .. } if task == group.task && expected == reason)
+                {
+                    if let Some(rep) = live.side.replay() {
+                        rep.next().unwrap();
+                    }
+                    live.schedule.last = live.schedule.events;
+                } else {
+                    live.schedule_fault(None);
                 }
-                live.schedule.last = live.schedule.events;
-            } else {
-                live.schedule_fault(None);
             }
         });
     }
@@ -292,13 +293,15 @@ impl Operations for Cell {
             return true;
         }
         self.with(group.generation, |live| {
-            if live.side.mode() == Mode::Replay {
+            if live.replaying() {
                 return false;
             }
-            live.write_input(Frame::Cancel {
-                gap: 0,
-                task: group.task,
-            });
+            if live.recording() {
+                live.write_input(Frame::Cancel {
+                    gap: 0,
+                    task: group.task,
+                });
+            }
             true
         })
         .unwrap_or(true)
@@ -593,7 +596,7 @@ impl Live {
         reason = "a replaying run holds its replayer and the peeked frame"
     )]
     pub(super) fn commit(&mut self, task: u64, index: impl FnOnce() -> u64) {
-        if self.fault.is_some() {
+        if self.fault.is_some() || self.opaque() {
             return;
         }
         if self.schedule.chooser == format::Chooser::Commit && self.schedule.previous != Some(task)

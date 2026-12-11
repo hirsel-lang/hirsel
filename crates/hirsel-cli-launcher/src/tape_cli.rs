@@ -61,6 +61,28 @@ pub(crate) fn run_route(
     let mut file = File::open(path)?;
     format::run_route(|buf| read(&mut file, buf)).map_err(replay_header_error)
 }
+
+/// Sorted unit paths for `Opaque` and `Pruned` streams recorded in `path`.
+pub fn skipped_units(path: &Path) -> io::Result<(Vec<String>, Vec<String>)> {
+    let file = File::open(path)?;
+    let read_at = |offset, buf: &mut [u8]| loop {
+        match file.read_at(buf, offset) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            result => break result,
+        }
+    };
+    let (index, _) = Index::open(read_at).map_err(block_error)?;
+    let mut opaque = Vec::new();
+    let mut pruned = Vec::new();
+    for (id, name) in index.paths() {
+        match index.stream_state(id) {
+            Some(format::StreamState::Opaque { .. }) => opaque.push(name),
+            Some(format::StreamState::Pruned { .. }) => pruned.push(name),
+            Some(format::StreamState::Recorded { .. }) | None => {}
+        }
+    }
+    Ok((opaque, pruned))
+}
 enum Record<'a> {
     Header(&'a Header),
     Blob([u8; 32], format::BlobKind, u64),

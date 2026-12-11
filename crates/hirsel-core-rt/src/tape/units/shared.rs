@@ -1,7 +1,7 @@
 //! `Shared` node metadata and `BLOB_STREAM` payload emission for unit tapes.
 use super::super::*;
 use super::item_grants::{self, Granted};
-use super::{CAPABILITY_ITEM, UNDECODED, noting, stream};
+use super::{CAPABILITY_ITEM, UNDECODED, noting_metadata, stream};
 use hirsel_core_layout::cross::{CAPABILITY, SECRET, SHARED};
 use hirsel_rt_kernel::recording::group::Group;
 use hirsel_rt_kernel::unit::cross::Cross;
@@ -75,7 +75,7 @@ pub(super) fn node_layout(live: &Live, node: usize) -> Option<(u64, Vec<[u64; 4]
 /// layout for the snapshots that carry it out.
 #[unsafe(export_name = "hirsel_rt_recording_shared_new")]
 pub(crate) fn shared_new(group: Option<Group>, node: usize, payload: &Cross) {
-    noting(group, |live| {
+    noting_metadata(group, |live| {
         let ordinal = live.unit_object();
         live.takes.nodes.insert(node, ordinal);
         if live.replaying() {
@@ -132,6 +132,10 @@ impl SharedSink<'_> {
             } => h.push(digest, kind, body),
             Self::Live { live, handle: None } => match &mut live.side {
                 Side::Record(rec) => rec.push_blob(digest, kind, body),
+                Side::Opaque(op) => op
+                    .writer_stream
+                    .as_ref()
+                    .is_some_and(|s| s.blob_handle(live.tape_id).push(digest, kind, body)),
                 _ => false,
             },
             Self::Handle(Some(h)) => h.push(digest, kind, body),

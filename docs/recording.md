@@ -44,14 +44,20 @@ own failure. It is read and
 removed like `HIRSEL_RECORD`, works with recording on or off, and is under the same-observation
 rule below. A build without recording contains none of it.
 
-A program whose entry reaches a **native** foreign function has no recording build
+A program whose root unit reaches a **native** foreign function has no recording build
 ([native foreign code cannot be recorded](spec/foreign.md#ffi-8-a-program-that-reaches-foreign-code-is-never-recorded-replayed-or-reused)).
-Checked native reach includes unexecuted paths. Recording and replay commands refuse a
-native-foreign-reaching program before building, reading a tape or running native code:
-`hirsel tape replay` exits 2 with a refusal message, `hirsel test --replay` fails each
-native-foreign-reaching test alone, and `hirsel test --laws` runs those tests in the ordinary
-build and reports them as unobserved. A program whose only foreign calls are to contained
-WebAssembly modules has a recording build and re-executes those modules during replay
+Checked per-unit native reach is cut at `task.spawn_unit` boundaries and includes unexecuted
+paths, type hooks, and conservative signature matches for escaping callables. Recording and
+replay commands refuse a root-foreign-reaching program before building, reading a tape or
+running native code: `hirsel tape replay` exits 2 with a refusal message, `hirsel test --replay`
+fails each root-foreign-reaching test alone, and `hirsel test --laws` runs those tests in the
+ordinary build and reports them as unobserved. When only spawned helper units reach native
+foreign code, the recording build succeeds, marks those helper spawn entries opaque, emits
+one `OPAQUE` tombstone block per opaque helper stream, and replays all non-opaque units with
+an explicit partial verdict (`replay: sealed: n of m units; opaque: k`) without executing any
+native code on replay. A test that reaches native code in any unit still gets no reused pass.
+A program whose only foreign calls are to contained WebAssembly modules has a recording build
+and re-executes those modules during replay
 ([FFI-14](spec/foreign.md#ffi-14-determinism-traps-and-replay)), though a contained `@test`
 taking a `Foreign` grant still cannot reuse a passing verdict across runs.
 
@@ -1359,8 +1365,31 @@ position. The other units go on to their own ends. When every
 stream has ended, the replay writes one line for each stream whose verdict is not
 `Sealed`, ordered by spawn-index path, compared numerically (`root.2` before `root.10`):
 `replay: VERDICT at N in UNIT`. N counts frames in that
-stream after its entry. A replay whose streams are all `Sealed` writes nothing and exits
-0. Otherwise it exits 1.
+stream after its entry. A replay whose streams are all `Sealed` with no opaque or pruned
+units writes nothing and exits 0. Otherwise it exits 1 when any recorded unit did not seal.
+
+**Opaque helper units and partial verdicts.** A helper unit whose static closure reaches
+native foreign code ([FFI-8](spec/foreign.md#ffi-8-a-program-that-reaches-foreign-code-is-never-recorded-replayed-or-reused))
+runs live with `Side::Opaque`: it writes no frames, unwraps crossed capabilities to their live
+host sources, emits one single-block `OPAQUE` header (`flags = 8`, `seq = 0`, payload
+`parent: u32 | spawn_index: u64 | descriptor: bytes`), and still populates crossing metadata
+(`BLOB_STREAM` `Shared` payloads, connection identities, and socket snapshots) so every
+recorded neighbor captures everything the opaque unit emitted in full. If an opaque helper
+spawns a pure-Hirsel child unit, that child runs as a full recorded stream under the opaque
+unit's path (`root.0.0`). On replay, opaque and pruned streams are never started (zero native
+code runs), `UNIT_SPAWN` checks accept them without emitting `Truncated at 0`, and `--unit`
+naming an opaque or pruned unit refuses (`replay: refused: --unit names an opaque unit (not recorded)`
+or `--unit names a pruned unit (not recorded)`). Whenever a full replay includes at least one opaque or pruned unit,
+it appends a summary line to stderr after any per-unit failure lines:
+
+- `replay: sealed: n of m units; opaque: k` (when `pruned == 0`), or
+- `replay: sealed: n of m units; opaque: k; pruned: p` (when `pruned > 0`),
+
+exiting 0 when every recorded unit sealed (`n + k + p == m`) and 1 otherwise. In JSON output,
+a partial sealed replay reports `result.verdict = {"kind": "Sealed", "sealed": n, "total": m,
+"opaque": k, "pruned": p}` together with sorted `result.opaque_units` / `result.pruned_units`
+arrays; a failing partial replay keeps the first failure in `result.verdict` and reports the
+counts under `result.summary`.
 
 **Truncation.** Each stream is truncated alone. A writer queue that cannot take a stream's
 block truncates that stream there and no other, and a crash leaves each stream ending at

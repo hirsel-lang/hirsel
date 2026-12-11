@@ -757,6 +757,8 @@ fn attested_submission_filters_grants_and_new_group_requires_trusted_flag() {
         values: vec![],
         foreign_modules: vec![],
         foreign_archives: vec![],
+        root_reaches_native: false,
+        opaque_spawns: vec![],
         toolchain: vec![],
         prepared: vec![],
         launch: Launch {

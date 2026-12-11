@@ -347,15 +347,28 @@ pub unsafe extern "C" fn hirsel_core_test_run_last(config: *const Config, entry:
     script.install(|| unsafe { hirsel_core_run(config, entry) })
 }
 
-/// An OS launch for a recording run. A recording build reaches no native
-/// code (FFI-8) and contained code never waits (FFI-12), so the run carries
-/// the foreign state its contained calls use, with no helper pool.
-///
+/// An OS launch for a recording or replay run.
 /// # Safety
 /// As [`hirsel_core_run`].
 pub(crate) unsafe fn launch_taped(config: &Config, entry: Entry) -> u8 {
     // SAFETY: forwarded caller contract.
-    unsafe { hirsel_rt_host::entry::launch_with(config, entry, run_taped) }
+    unsafe { hirsel_rt_host::entry::launch_with(config, entry, |c, e| run_taped(c, e)) }
+}
+
+/// [`launch_taped`] with a pre-started foreign run (live recording with opaque helpers).
+/// # Safety
+/// As [`hirsel_core_run`]; `state` remains live through the run.
+pub(crate) unsafe fn launch_taped_foreign(
+    config: &Config,
+    entry: Entry,
+    state: &hirsel_rt_kernel::foreign::Run,
+) -> u8 {
+    // SAFETY: forwarded caller contract.
+    unsafe {
+        hirsel_rt_host::entry::launch_with(config, entry, |c, e| {
+            run_config(c, e, |ctx, main| Ok(enter_foreign(ctx, main, state)))
+        })
+    }
 }
 
 /// [`hirsel_core_run`] for a replayed run, as [`launch_taped`].

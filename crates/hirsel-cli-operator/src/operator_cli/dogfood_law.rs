@@ -31,6 +31,8 @@ fn offline_fixture(
         values: vec![],
         foreign_modules: vec![],
         foreign_archives: vec![],
+        root_reaches_native: false,
+        opaque_spawns: vec![],
         toolchain: vec![],
         prepared: vec![],
         launch: Launch {
@@ -275,6 +277,8 @@ fn deploy_already_at_single_and_mixed_stack() {
             values: vec![],
             foreign_modules: vec![],
             foreign_archives: vec![],
+            root_reaches_native: false,
+            opaque_spawns: vec![],
             toolchain: vec![],
             prepared: vec![],
             launch: Launch {

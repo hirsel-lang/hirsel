@@ -6,6 +6,7 @@ mod handles;
 mod helpers;
 mod imports;
 mod kinds;
+mod opaque_ffi;
 mod posted;
 mod refunds;
 mod roots;

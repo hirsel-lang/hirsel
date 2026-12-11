@@ -88,6 +88,8 @@ fn deploy_assets_end_to_end_dotfiles_decoupled_from_source_bytes_and_symlink_ref
         values: vec![],
         foreign_modules: vec![],
         foreign_archives: vec![],
+        root_reaches_native: false,
+        opaque_spawns: vec![],
         toolchain: vec![],
         prepared: vec![],
         launch: Launch {

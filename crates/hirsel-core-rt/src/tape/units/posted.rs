@@ -24,7 +24,7 @@ use super::super::*;
 use super::item_grants::{self, Granted};
 use super::replay::Receiver;
 use super::shared::{SharedSink, ensure_shared_blob, node_layout, shared_dir_mounts};
-use super::{CAPABILITY_ITEM, UNDECODED, cell_at, noting, recording, stream};
+use super::{CAPABILITY_ITEM, UNDECODED, cell_at, noting, noting_metadata, recording, stream};
 use format::{Arrival, CLOSE_FRAMES, PostedRead, PostedReadKind};
 use hirsel_core_layout::cross::{CAPABILITY, SECRET, SHARED};
 use hirsel_rt_kernel::Context;
@@ -117,7 +117,7 @@ fn lookup_root(live: &Live, root: usize) -> Option<(u32, u64, u64, Vec<[u64; 4]>
 /// and register `(home_stream, reg_ord, payload_layout)`. No frame emitted.
 #[unsafe(export_name = "hirsel_rt_recording_posted_new")]
 pub(crate) fn posted_new(group: Option<Group>, root: usize, first: usize) {
-    noting(group, |live| {
+    noting_metadata(group, |live| {
         let own = stream(live);
         let reg_ord = live.unit_object();
         let pub_ord = live.unit_object();
@@ -160,7 +160,7 @@ pub(crate) fn posted_new(group: Option<Group>, root: usize, first: usize) {
 /// `posted.reader(r)`: allocate local `rdr_ord` for `root`. No frame emitted.
 #[unsafe(export_name = "hirsel_rt_recording_posted_reader")]
 pub(crate) fn posted_reader(group: Option<Group>, root: usize) {
-    noting(group, |live| {
+    noting_metadata(group, |live| {
         let Some((home_stream, home_reg_ord, _, _)) = lookup_root(live, root) else {
             return;
         };

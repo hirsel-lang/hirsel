@@ -783,7 +783,7 @@ impl<'product> TestProduct<'product> {
         let mut reached = reach(&options)?;
         sim_boundary::check_sim_foreign(self.0, decl, &reached, &options)?;
         let foreign_laws =
-            recorded.is_some() && reached.native_foreign_functions(self.0).next().is_some();
+            recorded.is_some() && reached.unit_opacity(self.0, test)?.root_reaches_native();
         if foreign_laws {
             options.recording = false;
             if let Some(runtime) = recorded.flatten() {

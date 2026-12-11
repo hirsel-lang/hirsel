@@ -148,6 +148,8 @@ impl Tape {
                     mut index,
                     streams,
                     skipped_streams,
+                    opaque_units: _,
+                    pruned_units: _,
                     blobs,
                     stored,
                     origin,

@@ -950,13 +950,12 @@ pub extern "C" fn hirsel_core_test_set_launch(launch: Launch) -> bool {
 pub unsafe fn launch_with(
     config: &super::Config,
     entry: super::Entry,
-    run: unsafe fn(&super::Config, super::Entry) -> u8,
+    run: impl FnOnce(&super::Config, super::Entry) -> u8,
 ) -> u8 {
     #[cfg(feature = "testing")]
     if let Some(launch) = LAUNCH.get() {
         // SAFETY: the launch takes this call's pinned Config and entry.
         return unsafe { launch(config, entry) };
     }
-    // SAFETY: forwarded caller contract.
-    unsafe { run(config, entry) }
+    run(config, entry)
 }

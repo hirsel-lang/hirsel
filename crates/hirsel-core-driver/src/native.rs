@@ -586,6 +586,11 @@ impl CheckProduct {
             let instances = reached.require_native(self, entry, options)?;
             self.place(instances, reached, options)?
         };
+        let opaque_spawns = if options.recording || options.replay.is_some() {
+            reached.unit_opacity(self, entry)?.opaque_spawns
+        } else {
+            Vec::new()
+        };
         let revisions = reached.revisions();
         let foreign = std::mem::take(&mut reached.materialized.foreign);
         // Release materialized instance bodies, drafted reach tables and pending
@@ -720,7 +725,8 @@ impl CheckProduct {
         .with_place(place, options)?
         .with_store_teardown(options.store_teardown, instances.iter())
         .with_reach(self.reach(options)?.map(|sites| &**sites))
-        .with_foreign(foreign_modules.values(), Some(&link_archives));
+        .with_foreign(foreign_modules.values(), Some(&link_archives))
+        .with_opaque_spawns(&opaque_spawns);
         let module_exports: Vec<&crate::PackExportDecl> =
             if options.output_kind == OutputKind::Module {
                 options

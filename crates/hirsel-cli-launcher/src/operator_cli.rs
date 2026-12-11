@@ -355,6 +355,7 @@ pub fn replay(invocation: Request<CompilerOption>) -> Result<i32, Error> {
             env.set_result(json!({"assembly":assembly.to_string()}));
             return crate::tape_cli::verdict::execute(
                 &mut command,
+                Some(&tape),
                 outputs.as_ref(),
                 Some(&tape),
                 !diagnose,

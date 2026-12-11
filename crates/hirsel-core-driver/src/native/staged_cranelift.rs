@@ -223,6 +223,11 @@ impl CheckProduct {
             let instances = reached.require_native(self, entry, &options)?;
             self.place(instances, &reached, &options)?
         };
+        let opaque_spawns = if options.recording || options.replay.is_some() {
+            reached.unit_opacity(self, entry)?.opaque_spawns
+        } else {
+            Vec::new()
+        };
         let revisions = reached.revisions()?;
         let reach_tripwires = self.reach(&options)?.cloned();
         let foreign = std::mem::take(&mut reached.materialized.foreign);
@@ -349,6 +354,7 @@ impl CheckProduct {
             inputs,
             link_archives,
             foreign_modules,
+            opaque_spawns,
             address,
             place,
             reach: reach_tripwires,
@@ -358,5 +364,58 @@ impl CheckProduct {
             staged_reach,
             counters,
         }))
+    }
+}
+
+/// Emit or load the v4-keyed entry result cleanup object for a non-record
+/// development build.
+pub(in crate::native) fn emit_v4_cleanup(
+    entry: &DefPath,
+    module: &Module,
+    store: &Store,
+    env: &[u8],
+    options: &NativeOptions,
+) -> Result<ObjectProduct, NativeStop> {
+    let object_key = environment_key(
+        "hirsel.core-entry-cleanup.v4",
+        env,
+        &crate::body::ir_hash(module, &mut Vec::new())?,
+    )?;
+    let identity = cleanup_identity(module);
+    if let Some((bare, debug, definitions)) = crate::native_object::read_stored(store, object_key)?
+    {
+        Ok(
+            ObjectProduct::stored(identity, object_key, store, bare, debug)
+                .with_definitions(definitions),
+        )
+    } else {
+        let mut glue = glue::Stored::new(
+            store,
+            ContentHash::of_bytes(env),
+            options::optimized(options, &identity),
+        );
+        let object = emit_unit(
+            module,
+            || module.link_symbols(),
+            options,
+            object_key,
+            &identity,
+            &mut glue,
+        )
+        .map_err(|message| NativeStop::Emit {
+            definition: entry.clone(),
+            message,
+        })?;
+        let (bare, debug) = crate::native_object::publish_parts(
+            store,
+            object_key,
+            &object,
+            glue.definitions.clone(),
+        )?;
+        drop(object);
+        Ok(
+            ObjectProduct::stored_compiled(identity, object_key, store, bare, debug)
+                .with_definitions(glue.definitions),
+        )
     }
 }

@@ -329,7 +329,7 @@ impl Live {
     /// exit 1 if any was not `Sealed`.
     pub(super) fn conclude_sealed(&self) {
         if let Some(abort) = self.replay_abort
-            && units::verdicts::conclude(abort.stderr, None)
+            && units::verdicts::conclude(abort.stderr, units::verdicts::RootVerdict::Sealed)
         {
             // SAFETY: the replay ends here.
             unsafe { libc::_exit(1) };

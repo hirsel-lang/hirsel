@@ -133,6 +133,7 @@ fn check_describe_replay(units: bool) {
                     None,
                     None,
                     units,
+                    None,
                 );
                 seen.lock()
                     .unwrap()
@@ -253,6 +254,7 @@ fn compiler_library_input_refuses_record_and_replay_before_entry() {
             None,
             None,
             false,
+            None,
         )
     };
     // A complete tape lets replay reach grant admission independently of the

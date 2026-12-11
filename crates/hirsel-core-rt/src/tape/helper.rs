@@ -54,6 +54,9 @@ pub(crate) struct Helper {
     grants: Vec<units::item_grants::Designation>,
     sources: Vec<(u64, Box<Provider>, u64)>,
     blobs: Option<writer::BlobHandle>,
+    /// True for a native-reaching opaque helper (`Side::Opaque`): carries a
+    /// lightweight group for crossing metadata without taping its own ops.
+    opaque: bool,
 }
 
 impl Helper {
@@ -67,6 +70,7 @@ impl Helper {
             grants: vec![],
             sources: vec![],
             blobs: None,
+            opaque: false,
         }
     }
 
@@ -80,15 +84,15 @@ impl Helper {
     }
 
     /// The helper's taped sockets: carriers of its own stream's objects, as
-    /// the root's are of its stream's. None when its stream is cut.
+    /// the root's are of its stream's. None when its stream is cut or opaque.
     fn net_tape(&self) -> Option<hirsel_rt_host::net::SocketTape> {
-        self.group.map(|g| {
+        (!self.opaque).then_some(self.group).flatten().map(|g| {
             hirsel_rt_host::net::SocketTape::new(g.cell().provider, handle(g.generation, 0))
         })
     }
 
     fn secret_tape(&self) -> Option<hirsel_rt_host::secret::sink::MacTape> {
-        self.group.map(|g| {
+        (!self.opaque).then_some(self.group).flatten().map(|g| {
             hirsel_rt_host::secret::sink::MacTape::new(g.cell().provider, handle(g.generation, 0))
         })
     }
@@ -180,7 +184,10 @@ impl Helper {
                                 units::ensure_shared_blob(word, &grants, &mut sink)?
                             }
                             Some(live) => {
-                                let mut sink = units::SharedSink::Live { live, handle: None };
+                                let mut sink = units::SharedSink::Live {
+                                    live,
+                                    handle: self.blobs.as_ref(),
+                                };
                                 units::ensure_shared_blob(word, &grants, &mut sink)?
                             }
                             None => {
@@ -296,6 +303,11 @@ impl Helper {
                 units::verdicts::ended(&unit, None);
             }
             return out;
+        }
+        if live.opaque() {
+            drop(state);
+            let _ = finish(group.cell(), group.generation, Seal::Unsealed);
+            return body.map(|(ending, written)| take(ending, written));
         }
         let Some(rec) = live.side.record() else {
             return body.map(|(ending, written)| take(ending, written));
@@ -465,33 +477,146 @@ unsafe fn spawn(
     let parent = state
         .live
         .as_mut()
-        .filter(|live| current && matches!(live.side, Side::Record(_)));
+        .filter(|live| current && matches!(live.side, Side::Record(_) | Side::Opaque(_)));
     let Some(parent) = parent else {
         drop(fresh);
         super::FREE.with_borrow_mut(|f| f.push(cell));
         return None;
     };
-    let from = parent.side.record()?;
-    let index = from.spawns;
-    from.spawns += 1;
-    let tape_id = from.tape_id;
-    let parent_stream = from.stream;
-    let parent_blobs = match &from.sink {
-        Some(Sink::Writer(stream)) => Some(stream.blob_handle(tape_id)),
-        _ => None,
+    let parent_is_record = matches!(parent.side, Side::Record(_));
+    let tape_id = parent.tape_id;
+    let parent_chooser = parent.schedule.chooser();
+    let (index, parent_stream, parent_writer_stream) = match &mut parent.side {
+        Side::Record(from) => {
+            let index = from.spawns;
+            from.spawns += 1;
+            let ws = match &from.sink {
+                Some(Sink::Writer(s)) => Some(s.clone()),
+                _ => None,
+            };
+            (index, from.stream, ws)
+        }
+        Side::Opaque(from) => {
+            let index = from.spawns;
+            from.spawns += 1;
+            (index, from.stream, from.writer_stream.clone())
+        }
+        _ => unreachable!(),
     };
-    let stream = match &from.sink {
-        Some(Sink::Writer(stream)) => Ok(stream.helper(index)),
-        _ => Err((
+    let parent_blobs = parent_writer_stream
+        .as_ref()
+        .map(|stream| stream.blob_handle(tape_id));
+    let stream = match parent_writer_stream.as_ref() {
+        Some(stream) => Ok(stream.helper(index)),
+        None => Err((
             vec![index],
             "the recording is not written by the tape writer",
         )),
     };
+
+    // Check whether the spawned helper entry is statically marked opaque (FFI-8, P6b).
+    let opaque_identity = {
+        let owners = x.owners();
+        match owners.first() {
+            Some(&[f, FUNCTION, ..]) => {
+                // SAFETY: the input holds `f`'s code word at its row.
+                let code = unsafe { input.add(f as usize).cast::<u64>().read_unaligned() };
+                run::identities::identity_of(code).and_then(|identity| {
+                    let (row, flags) = run::identities::spawn_entry_with_flags(identity)?;
+                    (row.same(spawned) && flags & run::identities::SPAWN_OPAQUE != 0)
+                        .then_some(identity)
+                })
+            }
+            _ => None,
+        }
+    };
+
+    if let Some(identity) = opaque_identity {
+        let spawn_args = if parent_is_record {
+            // Compute the parent's `UNIT_SPAWN` canonical args (without assigning
+            // receiver ordinals or taping the opaque child's capabilities).
+            // SAFETY: forwarded; `granted` resolved all capability words before lock.
+            unsafe {
+                entry(
+                    context,
+                    n,
+                    steps,
+                    input,
+                    spawned,
+                    &mut |kind, word| match kind {
+                        CAPABILITY | SECRET => units::item_grants::sent(&granted, kind, word),
+                        CLIENT => units::client_snapshot(word, 0),
+                        SHARED => {
+                            let mut sink = units::SharedSink::Handle(parent_blobs.as_ref());
+                            units::shared_sender_snapshot(word, 0, &granted, &mut sink)
+                        }
+                        SOCKET => units::crossing::sent(sockets, word, Some(0)),
+                        MEDIA => hirsel_rt_host::media::snapshot(word, None),
+                        _ => Err(HANDLE),
+                    },
+                )
+            }
+            .ok()
+            .and_then(|body| Entry::decode(parent_stream, index, body).ok())
+            .map(|entry| unit_spawn_args(&entry))
+        } else {
+            None
+        };
+        drop(state);
+        let stream_number = next_stream();
+        let child_writer_stream = stream.ok();
+        let child_blobs = child_writer_stream.as_ref().map(|s| s.blob_handle(tape_id));
+        if let Some(child_stream) = &child_writer_stream {
+            let mut payload = Vec::with_capacity(12 + 8 + identity.len());
+            payload.extend_from_slice(&parent_stream.to_le_bytes());
+            payload.extend_from_slice(&index.to_le_bytes());
+            put_varint(&mut payload, identity.len() as u64);
+            payload.extend_from_slice(identity);
+            let block = format::stream_block(&tape_id, format::OPAQUE, stream_number, 0, &payload);
+            let _ = writer::push(child_stream, block, 0, 0, true);
+        }
+        let live = Live {
+            tape_id,
+            waiting: BTreeMap::new(),
+            pending: BTreeMap::new(),
+            schedule: schedule::Schedule::new(parent_chooser),
+            side: Side::Opaque(Box::new(Opaque {
+                stream: stream_number,
+                spawns: 0,
+                writer_stream: child_writer_stream,
+            })),
+            fault: None,
+            replay_abort: None,
+            objects: vec![],
+            replay_net_rules: BTreeMap::new(),
+            takes: units::Takes::default(),
+            exec_rules: BTreeMap::new(),
+            typed_resources: BTreeMap::new(),
+            udp_retirements: BTreeMap::new(),
+            clocks: BTreeMap::new(),
+            grants: BTreeMap::new(),
+            sockets: BTreeMap::new(),
+        };
+        fresh.generation = generation;
+        fresh.live = Some(live);
+        drop(fresh);
+        let sources = unwrap_sources(&resolved);
+        return Some(Box::new(Helper {
+            group: Some(Group::root(cell, generation)),
+            stream: stream_number,
+            spawn_args,
+            grants: vec![],
+            sources,
+            blobs: child_blobs,
+            opaque: true,
+        }));
+    }
+
     let mut live = Live {
         tape_id,
         waiting: BTreeMap::new(),
         pending: BTreeMap::new(),
-        schedule: schedule::Schedule::new(parent.schedule.chooser()),
+        schedule: schedule::Schedule::new(parent_chooser),
         side: Side::Entering(Mode::Record),
         fault: None,
         replay_abort: None,
@@ -577,6 +702,7 @@ unsafe fn spawn(
         grants,
         sources: vec![],
         blobs: helper_blobs,
+        opaque: false,
     }))
 }
 
@@ -673,11 +799,9 @@ unsafe fn replay_args(
     ))
 }
 
-/// A helper whose stream is cut at its entry: its cell goes back unused, and
-/// each capability word the recording substituted designates its source.
-fn cut(cell: &'static Cell, resolved: &[(u64, *const Provider, u64)]) -> Helper {
-    super::FREE.with_borrow_mut(|f| f.push(cell));
-    let sources = resolved
+/// Unwrap taped capabilities in `resolved` back to their live host sources.
+fn unwrap_sources(resolved: &[(u64, *const Provider, u64)]) -> Vec<(u64, Box<Provider>, u64)> {
+    resolved
         .iter()
         .filter_map(|&(word, provider, handle)| {
             if provider.is_null() {
@@ -691,14 +815,21 @@ fn cut(cell: &'static Cell, resolved: &[(u64, *const Provider, u64)]) -> Helper 
             let (source, at) = dispatch::source(provider, handle)?;
             Some((word, Box::new(source), at))
         })
-        .collect();
+        .collect()
+}
+
+/// A helper whose stream is cut at its entry: its cell goes back unused, and
+/// each capability word the recording substituted designates its source.
+fn cut(cell: &'static Cell, resolved: &[(u64, *const Provider, u64)]) -> Helper {
+    super::FREE.with_borrow_mut(|f| f.push(cell));
     Helper {
         group: None,
         stream: next_stream(),
         spawn_args: None,
         grants: vec![],
-        sources,
+        sources: unwrap_sources(resolved),
         blobs: None,
+        opaque: false,
     }
 }
 

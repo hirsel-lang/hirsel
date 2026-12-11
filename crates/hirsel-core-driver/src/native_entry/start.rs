@@ -290,6 +290,7 @@ pub(super) fn emit(
             Some((descriptors, spawns)) => {
                 let descriptors = f.address(descriptors);
                 let spawns = f.address(spawns);
+                let waits = f.b.ins().iconst(I8, i64::from(foreign_waits));
                 f.value_call(
                     "hirsel_core_os_run_recording_with_units",
                     I8,
@@ -303,6 +304,7 @@ pub(super) fn emit(
                         build,
                         descriptors,
                         spawns,
+                        waits,
                     ],
                 )?
             }

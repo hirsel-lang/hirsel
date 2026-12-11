@@ -63,6 +63,7 @@ impl CrossedSocket {
                 hello: files.tls_hellos.remove(&key),
             });
         }
+        let route = files.tcp_routes.remove(&key);
         // A recording unit's carrier names its object; the reactor key is
         // that object's source. A replaying unit holds no reactor socket.
         #[cfg(feature = "record")]
@@ -81,15 +82,14 @@ impl CrossedSocket {
                     None => hirsel_rt_kernel::run_stop::stop_static(b"HostPoll"),
                 }
             }
-            None => (
-                Some(
-                    files
-                        .sockets
-                        .detach(key)
-                        .unwrap_or_else(|_| hirsel_rt_kernel::run_stop::stop_static(b"HostPoll")),
-                ),
-                None,
-            ),
+            None => {
+                let transfer = files
+                    .sockets
+                    .detach(key)
+                    .unwrap_or_else(|_| hirsel_rt_kernel::run_stop::stop_static(b"HostPoll"));
+                let taped = opaque_departed(key, route, &transfer);
+                (Some(transfer), taped)
+            }
         };
         #[cfg(not(feature = "record"))]
         let carrier = Some(
@@ -101,7 +101,7 @@ impl CrossedSocket {
         Self::Native {
             carrier,
             udp: None,
-            route: files.tcp_routes.remove(&key),
+            route,
             hello: files.tls_hellos.remove(&key),
             #[cfg(feature = "record")]
             taped,
@@ -173,6 +173,50 @@ impl CrossedSocket {
             }
         }
     }
+}
+
+#[cfg(feature = "record")]
+fn opaque_departed(
+    key: u64,
+    route: Option<TcpRoute>,
+    carrier: &hirsel_rt_reactor::SocketTransfer,
+) -> Option<Box<crate::recording::Departed>> {
+    if hirsel_rt_kernel::tasks::running::current_group().is_none() {
+        return None;
+    }
+    let route = route?;
+    let snapshot = match route.origin {
+        super::TcpOrigin::Connected(addr) => hirsel_rt_kernel::unit::sockets::Snapshot::Stream {
+            accepted: false,
+            address: super::address_bytes(addr),
+            local: 0,
+            state: 0,
+        },
+        super::TcpOrigin::Accepted(local) => hirsel_rt_kernel::unit::sockets::Snapshot::Stream {
+            accepted: true,
+            address: carrier
+                .peer_addr()
+                .map(|addr| super::address_bytes(super::Address::from(addr)))
+                .unwrap_or([0; 19]),
+            local,
+            state: 0,
+        },
+        super::TcpOrigin::Listener(_) => hirsel_rt_kernel::unit::sockets::Snapshot::Listener {
+            address: carrier
+                .local_addr()
+                .map(|addr| super::address_bytes(super::Address::from(addr)))
+                .unwrap_or([0; 19]),
+        },
+    };
+    Some(Box::new(crate::recording::Departed {
+        key,
+        cell: 0,
+        generation: 0,
+        ordinal: 0,
+        source: Some(route.provider),
+        snapshot: Some(snapshot),
+        arrival: None,
+    }))
 }
 
 #[cfg(feature = "record")]

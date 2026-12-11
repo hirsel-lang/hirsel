@@ -8,15 +8,28 @@
 //! to the function.
 //!
 //! Beside it the entry hands the link's spawn table: a `u64` count, then per
-//! spawnable function its descriptor's address and the address of the static
+//! spawnable function its descriptor's address, the address of the static
 //! `SpawnEntry` for its `(X, R)` (the bridge, layout and both crossing
-//! descriptors a spawn of it passes), so a helper can be started from its
-//! entry identity alone.
+//! descriptors a spawn of it passes), and a `u64` flags word
+//! (`SPAWN_OPAQUE = 1`), so a helper can be started from its entry identity
+//! alone and classified as opaque before starting a recorder.
 use hirsel_rt_kernel::unit::spawn::SpawnEntry;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
+/// Spawn table flag bit 0: the spawned helper unit's static unit-local closure
+/// reaches native foreign code (`FFI-8` per-unit opacity, P6b).
+pub(crate) const SPAWN_OPAQUE: u64 = 1;
+
 static INDEX: AtomicPtr<u64> = AtomicPtr::new(std::ptr::null_mut());
 static SPAWNS: AtomicPtr<u64> = AtomicPtr::new(std::ptr::null_mut());
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SpawnRow {
+    descriptor: *const u64,
+    entry: *const SpawnEntry,
+    flags: u64,
+}
 
 /// Installs the entry's descriptor index for the run.
 ///
@@ -46,10 +59,9 @@ unsafe fn identity(d: *const u64) -> &'static [u8] {
     }
 }
 
-/// The spawn entry of the function whose identity is `identity`, or `None`
-/// when the link's spawn table has none: a function no spawn of the link can
-/// start, or a run with no table.
-pub(crate) fn spawn_entry(identity_bytes: &[u8]) -> Option<SpawnEntry> {
+/// The spawn entry and flags word of the function whose identity is
+/// `identity_bytes`, or `None` when the link's spawn table has none.
+pub(crate) fn spawn_entry_with_flags(identity_bytes: &[u8]) -> Option<(SpawnEntry, u64)> {
     let table = SPAWNS.load(Ordering::Acquire);
     if table.is_null() {
         return None;
@@ -58,18 +70,25 @@ pub(crate) fn spawn_entry(identity_bytes: &[u8]) -> Option<SpawnEntry> {
     unsafe { find(table, identity_bytes) }
 }
 
-/// [`spawn_entry`] in `table`.
+/// The spawn entry of the function whose identity is `identity`, or `None`
+/// when the link's spawn table has none: a function no spawn of the link can
+/// start, or a run with no table.
+pub(crate) fn spawn_entry(identity_bytes: &[u8]) -> Option<SpawnEntry> {
+    spawn_entry_with_flags(identity_bytes).map(|(entry, _)| entry)
+}
+
+/// [`spawn_entry_with_flags`] in `table`.
 ///
 /// # Safety
 /// `table` is a spawn table as above, live for the call.
-unsafe fn find(table: *const u64, identity_bytes: &[u8]) -> Option<SpawnEntry> {
+unsafe fn find(table: *const u64, identity_bytes: &[u8]) -> Option<(SpawnEntry, u64)> {
     // SAFETY: forwarded.
     unsafe {
         let count = table.read() as usize;
-        let rows = std::slice::from_raw_parts(table.add(1).cast::<[*const u64; 2]>(), count);
+        let rows = std::slice::from_raw_parts(table.add(1).cast::<SpawnRow>(), count);
         rows.iter()
-            .find(|&&[d, _]| identity(d) == identity_bytes)
-            .map(|&[_, entry]| entry.cast::<SpawnEntry>().read())
+            .find(|row| identity(row.descriptor) == identity_bytes)
+            .map(|row| (row.entry.read(), row.flags))
     }
 }
 
@@ -158,13 +177,19 @@ mod tests {
         };
         // `{code, length, revision}` then the identity bytes.
         let descriptor: [u64; 4] = [1, 8, 0, u64::from_le_bytes(*b"app/f()\0")];
-        let table: [u64; 3] = [1, descriptor.as_ptr() as u64, (&raw const row) as u64];
+        let table: [u64; 4] = [
+            1,
+            descriptor.as_ptr() as u64,
+            (&raw const row) as u64,
+            SPAWN_OPAQUE,
+        ];
         // SAFETY: a table of one live row.
         unsafe {
             assert!(find(table.as_ptr(), b"app/g()\0").is_none());
             assert!(find(table.as_ptr(), b"app/f").is_none());
-            let found = find(table.as_ptr(), b"app/f()\0").expect("its own row");
+            let (found, flags) = find(table.as_ptr(), b"app/f()\0").expect("its own row");
             assert!(found.same(&row));
+            assert_eq!(flags, SPAWN_OPAQUE);
         }
     }
 }

@@ -528,6 +528,7 @@ impl CompilerFlags {
             }
             flags.recording_build = settings.recording()?;
         }
+        flags.replay_view.tape = flags.replay_tape.as_deref().map(PathBuf::from);
         if replay_telemetry {
             flags.replay_view.telemetry = flags.replay_tape.as_deref().map(PathBuf::from);
         }

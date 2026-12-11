@@ -121,6 +121,8 @@ fn code_collection_keeps_reached_reserved_and_freshly_published_objects() {
         bodies,
         foreign_modules: vec![],
         foreign_archives: vec![],
+        root_reaches_native: false,
+        opaque_spawns: vec![],
         toolchain: vec![],
         prepared: vec![],
         sources: Vec::new(),

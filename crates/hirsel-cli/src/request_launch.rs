@@ -16,6 +16,7 @@ use hirsel_launch::guest_exit;
 
 #[derive(Default)]
 pub(super) struct ReplayView {
+    pub tape: Option<PathBuf>,
     pub output: Option<ReplayExport>,
     pub telemetry: Option<PathBuf>,
 }
@@ -453,6 +454,7 @@ pub(super) fn finish(
             guest.args(run_args).stdout(std::process::Stdio::null());
             crate::tape_cli::verdict::execute(
                 &mut guest,
+                replay_view.tape.as_deref(),
                 replay_view.output.as_ref(),
                 replay_view.telemetry.as_deref(),
                 false,

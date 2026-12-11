@@ -12,6 +12,10 @@ pub enum Refusal {
     HeaderTooLarge,
     /// `--unit` names no stream the tape holds.
     NoUnit,
+    /// `--unit` names an opaque unit that was not recorded.
+    OpaqueUnit,
+    /// `--unit` names a pruned unit that was removed from the tape.
+    PrunedUnit,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OpenError {

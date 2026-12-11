@@ -1,5 +1,6 @@
 //! A build walks the entry's closure and is refused by every diagnostic of its sources, as check is.
 pub mod authority;
+pub mod unit_opacity;
 use super::*;
 use crate::reach::Graph;
 use hirsel_core_ir::Identity;
@@ -144,6 +145,15 @@ impl Reachable<'_> {
             .filter(|function| !product.is_contained(function))
     }
 
+    /// Static per-unit native opacity analysis (FFI-8, P6b).
+    pub fn unit_opacity(
+        &self,
+        product: &CheckProduct,
+        entry: &DefPath,
+    ) -> Result<unit_opacity::UnitOpacity, NativeStop> {
+        unit_opacity::analyze(self, product, entry)
+    }
+
     pub fn recording_stop(
         &self,
         product: &CheckProduct,
@@ -152,13 +162,11 @@ impl Reachable<'_> {
         if !self.accepted() {
             return Ok(None);
         }
-        let Some(function) = self
-            .native_foreign_functions(product)
-            .min_by_key(|function| function.definition_identity())
-        else {
+        let opacity = self.unit_opacity(product, entry)?;
+        let Some(function) = opacity.root_native else {
             return Ok(None);
         };
-        let reason = recording_refusal(entry, function);
+        let reason = recording_refusal(entry, &function);
         // Reach records decide the refusal. Read the checked bodies for its
         // site only, so cached call sites never outlive the current source.
         let fresh = if self.reach.is_some()
@@ -171,7 +179,7 @@ impl Reachable<'_> {
             None
         };
         let reached = fresh.as_ref().unwrap_or(self);
-        let site = reached.foreign_site(product, function)?;
+        let site = reached.foreign_site(product, &function)?;
         Ok(Some(NativeStop::ForeignRecording { reason, site }))
     }
 
@@ -972,25 +980,5 @@ pub(crate) fn build_target(options: &NativeOptions) -> io::Result<hirsel_core_la
     })
 }
 
-/// FFI-8 for a recipe: its least native foreign function, if any.
-pub fn foreign_recording_refusal(
-    recipe: &hirsel_core_ir::release_recipe::Recipe,
-) -> Option<String> {
-    let native = recipe
-        .foreign_modules
-        .iter()
-        .filter(|leaf| leaf.wasm().is_none());
-    let functions = native.flat_map(|leaf| &leaf.functions);
-    let function = functions
-        .map(|f| &f.identity.definition)
-        .min_by_key(|path| path.definition_identity())?;
-    Some(recording_refusal(
-        &recipe.serve()?.identity.definition,
-        function,
-    ))
-}
-
-fn recording_refusal(entry: &DefPath, function: impl std::fmt::Display) -> String {
-    let entry = entry.to_string();
-    format!("FFI-8: a recording build cannot reach foreign code: {entry} reaches {function}")
-}
+pub use unit_opacity::foreign_recording_refusal;
+use unit_opacity::recording_refusal;

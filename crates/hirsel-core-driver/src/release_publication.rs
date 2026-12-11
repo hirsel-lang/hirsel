@@ -770,6 +770,7 @@ impl CheckProduct {
                 pair.pack = Some(pack_idx);
             }
         }
+        let opacity = reached.unit_opacity(self, &entry.definition)?;
         let recipe = Recipe {
             exports,
             groups: groups.into_values().collect(),
@@ -783,6 +784,8 @@ impl CheckProduct {
             values,
             foreign_modules: foreign.modules,
             foreign_archives: foreign.archives,
+            root_reaches_native: opacity.root_reaches_native(),
+            opaque_spawns: opacity.opaque_spawns,
             toolchain: toolchain.into_iter().collect(),
             prepared,
             launch,

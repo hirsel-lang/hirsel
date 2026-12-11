@@ -8,8 +8,11 @@ capability that only an entry grant makes. Arguments and results are fixed-width
 call-scoped loans of scalar lists and opaque handles that the run checks before every call.
 A call either runs on the host stack or, when declared `waits`, on a helper thread while its
 task is parked. An interface may pin its calls to one OS thread. An archive imports only
-the audited symbols of the system libraries its manifest row declares. A program that can
-reach native code has no recording, no replay and no reused test pass.
+the audited symbols of the system libraries its manifest row declares. A unit whose static
+closure reaches native code is never recorded or replayed (FFI-8): a native-reaching root
+has no recording build, while a recordable root may spawn native-reaching helper units that
+run as opaque units outside replay. A test that reaches native code in any unit has no
+reused test pass.
 
 FFI-1 to FFI-9 govern native archives. The [`sqlite` package](https://github.com/hirsel-lang/sqlite/blob/main/SPEC.md) is the
 acceptance consumer. FFI-10 to FFI-16 govern [contained foreign code](#contained-foreign-code).
@@ -27,8 +30,9 @@ Hirsel promises exactly three things about foreign code, and nothing else. First
 every foreign call the run checks on the Hirsel side the loans, handles and releases that
 FFI-5 and FFI-6 define, and it refuses a call that breaks them without entering native code.
 Second, a pinned archive is admitted only when its bytes are exactly the audited bytes
-(FFI-3). Third, a program that can reach native code is never recorded, replayed or given a
-reused test pass (FFI-8). The **native contract** is the callee's side of FFI-5 to FFI-7:
+(FFI-3). Third, native-reaching units are never recorded or replayed — a native-reaching
+root refuses recording builds, native-reaching helpers run as opaque units outside replay,
+and a test that reaches native code in any unit is never given a reused test pass (FFI-8). The **native contract** is the callee's side of FFI-5 to FFI-7:
 it does not keep a loaned pointer after it returns, it reads and writes only inside the
 ranges it is lent, it does not unwind, `longjmp` or otherwise transfer control across the
 call boundary, it is bounded and does not block when it is not `waits`, an issued `waits`
@@ -808,29 +812,50 @@ native time or memory bounded relies on its package's audited bounds. Hirsel cha
 
 ### FFI-8: A program that reaches foreign code is never recorded, replayed or reused
 
-An entry is **foreign-reaching** if its checked [PROG-10](programs.md#prog-10-code-addresses)
-closure contains a native foreign function. The closure includes indirect calls, retained
-descriptors and finalizers, even on paths the run never takes. Each refusal names the
-reached native function `G` with the least definition identity. Its site is the first
-call to `G` in source offset order in the least-identity instance that calls it.
-For a source-free recipe, the decision uses its native leaves and the site is the entry.
-`E` names the entry.
+Static opacity is computed **per unit**, cut at `task.spawn_unit` boundaries. A unit `U`'s
+local closure follows direct calls, same-unit `task.spawn`, flow stages, and type hooks
+(finalizers, clones, codecs) reachable from `U`'s entry without descending into functions
+passed solely as `task.spawn_unit` entries. A fixed point propagates native reach across
+units' escaping callables conservatively by canonical signature: if any escaping function
+value, closure, or retained descriptor reaches a native foreign function, every unit that
+invokes an indirect function or closure of a matching signature is marked opaque. Contained
+WebAssembly modules (FFI-14) are not native and do not mark a unit opaque.
+
+An entry is **root-foreign-reaching** when its root unit's static closure reaches a native
+foreign function. Each refusal names the reached native function `G` with the least
+definition identity. Its site is the first call to `G` in source offset order in the
+least-identity instance that calls it (or the conservative dynamic-callable call site when
+reached via an escaping signature). For a source-free recipe, the decision uses the recipe's
+`root_reaches_native` bit and native leaves, and the site is the entry. `E` names the entry.
+
+When the root unit does **not** reach native foreign code, a recording build is admitted even
+if helper units spawned via `task.spawn_unit` reach native foreign code. The build links the
+admitted native archives (FFI-3) and marks each native-reaching spawn entry as **opaque** in
+the link's spawn table. During live recording, an opaque helper runs its native code outside
+the recorder, emits one `OPAQUE` header block to the tape (no frames), and populates
+crossing metadata (`Shared` blobs, connection identities, and socket snapshots) so recorded
+neighbors record everything it emits in full. Replay never runs opaque helper units and
+emits an explicit partial verdict (`replay: sealed: n of m units; opaque: k`) rather than
+reporting an unqualified `Sealed`.
 
 | command | outcome |
 |---|---|
-| `hirsel build --set build.recording=true` and `hirsel run --record PATH` | the build is refused: `FFI-8: a recording build cannot reach foreign code: E reaches G` |
-| `hirsel tape replay app --tape PATH`, with or without `--diagnose` | exits 2, before reading the tape, with `replay: refused: FFI-8: a recording build cannot reach foreign code: E reaches G` |
-| `hirsel test --replay`: each selected foreign-reaching test | fails before its live recording half is built, with that test's line ending in `refused: FFI-8: a recording build cannot reach foreign code: E reaches G`. The other tests run as usual. |
-| A creation (`hirsel deploy DIR`) or deploy with serving-start capture enabled in the group settings and a foreign leaf in the recipe | `deploy` refuses it before it creates the recording directory or connects, exiting 2 with `FFI-8: a recording build cannot reach foreign code: E reaches G`. A subsequent deploy with capture enabled is refused at the recipe's admission, after admission step 1 and before any object is fetched, assembled, published, previewed or launched, as `Failed(Denied)` with `FFI-8: a recording build cannot reach foreign code: E reaches G`. The same check runs on every assembly with the recording runtime, and on a cached assembly record before it is used. |
-| `hirsel tape replay --state HOST_STATE --tape TAPE` | reads only the tape's routing header, resolves the recording ID through its pin to the assembly record, and checks that record's recipe. A recipe with a foreign leaf exits 2 with `replay: refused: FFI-8: …` before any record of the tape is read and before the image runs. |
-| `hirsel test`: a test that reaches native foreign code | gets no pass key. It neither looks up nor publishes a cached pass ([PROG-4](programs.md#prog-4-tests)). It always runs, and it is never reported as reused. |
+| `hirsel build --set build.recording=true` and `hirsel run --record PATH` when the root reaches native code | the build is refused: `FFI-8: a recording build cannot reach foreign code: E reaches G` |
+| `hirsel build --set build.recording=true` and `hirsel run --record PATH` when only helper units reach native code | the build succeeds, links the admitted archives (FFI-3), and records opaque helper streams as `OPAQUE` tombstones while recording all other units normally |
+| `hirsel tape replay app --tape PATH`, with or without `--diagnose`, when the root reaches native code | exits 2, before reading the tape, with `replay: refused: FFI-8: a recording build cannot reach foreign code: E reaches G` |
+| `hirsel tape replay app --tape PATH` when only helper units reach native code | replays all recorded units without starting any opaque helper (zero native calls on replay) and emits the partial verdict `replay: sealed: n of m units; opaque: k` |
+| `hirsel test --replay`: each selected root-foreign-reaching test | fails before its live recording half is built, with that test's line ending in `refused: FFI-8: a recording build cannot reach foreign code: E reaches G`. Tests whose root is recordable with opaque helpers record and replay with partial verdicts. The other tests run as usual. |
+| A creation (`hirsel deploy DIR`) or deploy with serving-start capture enabled in the group settings and `root_reaches_native` set in the recipe | `deploy` refuses it before it creates the recording directory or connects, exiting 2 with `FFI-8: a recording build cannot reach foreign code: E reaches G`. A subsequent deploy with capture enabled is refused at the recipe's admission, after admission step 1 and before any object is fetched, assembled, published, previewed or launched, as `Failed(Denied)` with `FFI-8: a recording build cannot reach foreign code: E reaches G`. The same check runs on every assembly with the recording runtime, and on a cached assembly record before it is used. |
+| `hirsel tape replay --state HOST_STATE --tape TAPE` | reads only the tape's routing header, resolves the recording ID through its pin to the assembly record, and checks that record's recipe. A recipe with `root_reaches_native` set exits 2 with `replay: refused: FFI-8: …` before any record of the tape is read and before the image runs. |
+| `hirsel test`: a test that reaches native foreign code in **any** unit (root or spawned helper) | gets no pass key. It neither looks up nor publishes a cached pass ([PROG-4](programs.md#prog-4-tests)). It always runs, and it is never reported as reused. |
 
-There is no recording form that leaves foreign calls out. A recording without a foreign call's
-result and its handle transitions could be replayed to `Sealed` while having changed what the
-run computed, so a recording build of a foreign-reaching program is refused outright. A test
-that reaches foreign code is not fixed by its program and configuration alone, because the
-native code may observe anything, so a pass is never reused. Archive pins do not make native
-results deterministic.
+A native-reaching unit is never recorded or replayed because native results and handle
+transitions are outside the replay point. Isolating native code in spawned helper units
+preserves exact replay for every non-opaque unit by capturing all values crossing into those
+units at their boundaries while clearly labeling the opaque units in the tape and verdict.
+A test that reaches native foreign code in any unit is not fixed by its program and
+configuration alone, because the native code may observe anything, so a pass is never
+reused. Archive pins do not make native results deterministic.
 
 ### FFI-9: Foreign code in addresses and revisions
 

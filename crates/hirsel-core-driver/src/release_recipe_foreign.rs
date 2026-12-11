@@ -272,9 +272,10 @@ impl CheckProduct {
         options: &NativeOptions,
         inputs: &crate::native::NativeInputs,
     ) -> Result<(LinkArchives, ForeignModules), NativeStop> {
-        // A recording build of native-reaching code is refused after this (FFI-8).
+        // A recording build whose root unit reaches native code is refused after this (FFI-8).
+        // When only spawned helper units reach native code, native archives MUST still link (P6b).
         if reached.materialized.foreign.is_empty()
-            || options.recording && reached.native_foreign_functions(self).next().is_some()
+            || options.recording && reached.unit_opacity(self, entry)?.root_reaches_native()
         {
             return Ok((LinkArchives::default(), BTreeMap::new()));
         }

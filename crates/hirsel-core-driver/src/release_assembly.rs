@@ -802,6 +802,7 @@ impl Publication {
         .with_store_teardown(options.store_teardown, self.addresses.keys())
         .with_release_sites(&release_sites, &release_debug_sites, &remarks)
         .with_foreign(&self.recipe.foreign_modules, Some(&self.link_archives))
+        .with_opaque_spawns(&self.recipe.opaque_spawns)
         .with_manifest(manifest);
         if let Some(probe) = &memory {
             probe.sample("link", 0, 0);

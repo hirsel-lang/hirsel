@@ -58,9 +58,15 @@ pub(super) fn descriptors(object: &mut ObjectModule, names: &[Vec<u8>]) -> Resul
     define(object, None, rows, 8, &pointers)
 }
 
-/// The link's spawn table: a `u64` count, then per row the descriptor's and
-/// its spawn entry's addresses (`tape/run/identities.rs`).
-pub(super) fn spawns(object: &mut ObjectModule, rows: &[(Vec<u8>, Vec<u8>)]) -> Result<DataId> {
+/// The link's spawn table: a `u64` count, then per row the descriptor's
+/// address, its spawn entry's address, and a `u64` flags word
+/// (`SPAWN_OPAQUE = 1`, `tape/run/identities.rs`).
+pub(super) fn spawns(
+    object: &mut ObjectModule,
+    rows: &[(Vec<u8>, Vec<u8>)],
+    opaque: &std::collections::BTreeSet<Vec<u8>>,
+) -> Result<DataId> {
+    const SPAWN_OPAQUE: u64 = 1;
     let mut bytes = (rows.len() as u64).to_le_bytes().to_vec();
     let mut pointers = Vec::with_capacity(2 * rows.len());
     for (descriptor, entry) in rows {
@@ -72,6 +78,12 @@ pub(super) fn spawns(object: &mut ObjectModule, rows: &[(Vec<u8>, Vec<u8>)]) -> 
             pointers.push((u32::try_from(bytes.len()).map_err(error)?, id));
             bytes.extend_from_slice(&0u64.to_le_bytes());
         }
+        let flags = if opaque.contains(descriptor) {
+            SPAWN_OPAQUE
+        } else {
+            0
+        };
+        bytes.extend_from_slice(&flags.to_le_bytes());
     }
     define(object, None, bytes, 8, &pointers)
 }

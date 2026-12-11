@@ -10,9 +10,9 @@ use crate::normal::{
 use hirsel_core_ids::launch::GrantKind;
 use hirsel_core_ids::{ContentHash, DefPath, ForeignThread, PackageId};
 
-const MAGIC: &[u8] = b"HIRRECIP\0\x0f\x00";
+const MAGIC: &[u8] = b"HIRRECIP\0\x10\x00";
 const NORMAL_FORM: u16 = crate::normal::VERSION;
-pub const HASH_DOMAIN: &str = "hirsel.release-recipe.v15";
+pub const HASH_DOMAIN: &str = "hirsel.release-recipe.v16";
 
 /// A source file an annex of the closure names, by its path, and the digest
 /// of its text. An annex site names only its file; the digest is the row's.
@@ -313,6 +313,12 @@ pub struct Recipe {
     pub foreign_modules: Vec<ForeignLeaf>,
     /// In strictly increasing order of raw SHA-256.
     pub foreign_archives: Vec<ObjectRef>,
+    /// Whether the serve root unit's own unit-local closure reaches a native
+    /// foreign function (FFI-8 per-unit static opacity).
+    pub root_reaches_native: bool,
+    /// Spawnable helper identities whose unit-local closure reaches a native
+    /// foreign function, in strictly increasing identity encoding order.
+    pub opaque_spawns: Vec<Identity>,
     /// The units' packages the installed toolchain supplied, in strictly
     /// increasing order: where each package came from, which its name never
     /// says. Only the toolchain's `runner@1` reads the place-only words.
@@ -561,6 +567,7 @@ impl Recipe {
             Some(b"HIRRECIP\0\x0c\x00") => "hirsel.release-recipe.v12",
             Some(b"HIRRECIP\0\x0d\x00") => "hirsel.release-recipe.v13",
             Some(b"HIRRECIP\0\x0e\x00") => "hirsel.release-recipe.v14",
+            Some(b"HIRRECIP\0\x0f\x00") => "hirsel.release-recipe.v15",
             _ => return false,
         };
         ContentHash::of_parts(domain, [bytes]) == root
@@ -628,6 +635,11 @@ impl Recipe {
         uleb(&mut bytes, self.foreign_archives.len() as u64);
         for archive in &self.foreign_archives {
             archive.encode(&mut bytes);
+        }
+        bytes.push(u8::from(self.root_reaches_native));
+        uleb(&mut bytes, self.opaque_spawns.len() as u64);
+        for spawn in &self.opaque_spawns {
+            bytes.extend_from_slice(&encode_identity(spawn));
         }
         uleb(&mut bytes, self.toolchain.len() as u64);
         for package in &self.toolchain {
@@ -797,6 +809,16 @@ impl Recipe {
             ordered(&mut prev, object.hash, "unordered foreign archives")?;
             Ok(object)
         })?;
+        let root_reaches_native = bool::read(&mut input)?;
+        let mut prev_opaque: Option<&[u8]> = None;
+        let count = input.count()?;
+        let opaque_spawns = input.read_vec(count, |input| {
+            let start = input.remaining();
+            let identity: Identity = Wire::read(input)?;
+            let frame = &start[..start.len() - input.remaining().len()];
+            ordered(&mut prev_opaque, frame, "unordered opaque spawns")?;
+            Ok(identity)
+        })?;
         let mut prev: Option<PackageId> = None;
         let count = input.count()?;
         let toolchain = input.read_vec(count, |input| {
@@ -918,6 +940,8 @@ impl Recipe {
             values,
             foreign_modules,
             foreign_archives,
+            root_reaches_native,
+            opaque_spawns,
             toolchain,
             prepared,
             launch: Launch {

@@ -69,6 +69,8 @@ fn exchange_streams_fixed_class_template_and_reports_missing_template() {
         }],
         foreign_modules: vec![],
         foreign_archives: vec![],
+        root_reaches_native: false,
+        opaque_spawns: vec![],
         toolchain: vec![],
         prepared: vec![],
         launch: Launch {
@@ -108,6 +110,8 @@ fn exchange_streams_fixed_class_template_and_reports_missing_template() {
         }],
         foreign_modules: vec![],
         foreign_archives: vec![],
+        root_reaches_native: false,
+        opaque_spawns: vec![],
         toolchain: vec![],
         prepared: vec![],
         launch: Launch {

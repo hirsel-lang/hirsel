@@ -216,7 +216,7 @@ fn replay_verdicts() -> ! {
             verdicts::park();
         });
     }
-    assert!(verdicts::conclude(2, None));
+    assert!(verdicts::conclude(2, verdicts::RootVerdict::Sealed));
     assert_eq!(pool().helpers.report().0, 0);
     std::process::exit(1)
 }

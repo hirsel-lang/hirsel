@@ -225,6 +225,10 @@ pub struct Plan<'a> {
     reach: Option<(Vec<String>, Vec<String>)>,
     replay: Option<&'a crate::native::ReplayPlan>,
     foreign: Vec<foreign::Function<'a>>,
+    /// Descriptor link symbols (`{symbol}$static`) of spawnable helper entries
+    /// whose unit-local closure reaches native foreign code (P6b `SPAWN_OPAQUE`).
+    #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    opaque_spawns: std::collections::BTreeSet<Vec<u8>>,
     /// Thread declarations (`0 = Any`, `1 = Own`, `2 = Initial`) of reached native
     /// foreign leaves, in ascending leaf order (FFI-2, FFI-7). Absent when empty.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -505,6 +509,7 @@ impl<'a> Plan<'a> {
             reach: None,
             replay: options.replay.as_ref(),
             foreign: vec![],
+            opaque_spawns: std::collections::BTreeSet::new(),
             foreign_pins: vec![],
             contained: vec![],
             exec,
@@ -580,6 +585,19 @@ impl<'a> Plan<'a> {
     ) -> Self {
         (self.foreign, self.foreign_pins, self.contained) =
             foreign::Function::collect(leaves, archives);
+        self
+    }
+
+    /// Marks spawnable helper identities whose unit-local closure reaches native
+    /// foreign code so their spawn-table rows carry `SPAWN_OPAQUE` (P6b).
+    pub(crate) fn with_opaque_spawns<'b>(
+        mut self,
+        spawns: impl IntoIterator<Item = &'b hirsel_core_ir::Identity>,
+    ) -> Self {
+        self.opaque_spawns = spawns
+            .into_iter()
+            .map(|id| format!("{}$static", id.symbol()).into_bytes())
+            .collect();
         self
     }
 
@@ -702,7 +720,7 @@ impl<'a> Plan<'a> {
                 .map_err(error)?;
             Some((
                 data::descriptors(&mut object, &link.names)?,
-                data::spawns(&mut object, &link.spawns)?,
+                data::spawns(&mut object, &link.spawns, &self.opaque_spawns)?,
             ))
         } else {
             None

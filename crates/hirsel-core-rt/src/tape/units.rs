@@ -45,42 +45,32 @@ pub(super) struct Takes {
     pub(super) local_clock_sources: BTreeMap<usize, Inner>,
     /// Client ordinal by handle address.
     pub(super) clients: HashMap<usize, u64>,
-    /// `Shared` ordinal by node address: its `shared.new`, or its latest
-    /// arrival in this unit.
+    /// `Shared` ordinal by node address (`shared.new` or latest arrival).
     pub(super) nodes: HashMap<usize, u64>,
-    /// Helper handle ordinal by the handle's key.
+    /// Helper handle ordinal by handle key.
     helpers: HashMap<usize, u64>,
-    /// Each waiting send: its `ISSUE` position and the item as a value.
+    /// Each waiting send: `(ISSUE position, canonical item)`.
     sends: HashMap<u32, (u64, Vec<u8>)>,
-    /// The unit's seals and unwraps so far: each designation's ordinal in
-    /// the unit's own order (recording.md, "Designations across units").
+    /// The unit's seals and unwraps so far (recording.md, "Designations across units").
     seals: u64,
     unwraps: u64,
-    /// The key object and registry entry charges the unit tracked so far.
+    /// Key object and registry entry charges tracked so far.
     made: u64,
-    /// Replay: helper-end survivors kept by this owner until their release
-    /// take (`LastRelease`, `SharedRelease` or `RETIRED`).
+    /// Replay: helper-end survivors kept until release (`LastRelease`, `SharedRelease`, `RETIRED`).
     pub(in super::super) survivors:
         BTreeMap<format::SurvivorName, (hirsel_rt_kernel::funding::Payer, u64)>,
-    /// Replay: the counted charges' cells the unit made or took over, each
-    /// released only at the `refund` take that names its charge, and the
-    /// rest at the unit's end (recording.md, "Charges released by a
-    /// run-wide count").
+    /// Replay: counted charge cells released at their `refund` take or unit end.
     pub(in super::super) counted:
         Vec<std::sync::Arc<hirsel_rt_kernel::funding::charge::ChargeCell>>,
-    /// Replay: waiting sends indexed by their `ISSUE` frame position, holding
-    /// `(synthetic_send_id, canonical_item)`.
+    /// Replay: waiting sends indexed by `ISSUE` position (`(synthetic_send_id, canonical_item)`).
     pub(super) replay_sends: HashMap<u64, (u32, Vec<u8>)>,
     /// Replay: next synthetic waiting-send id for `LangUnit::sends`.
     pub(super) next_replay_send: u32,
-    /// Replay: arrived socket carriers `(key, origin)` pending installation in
-    /// the unit's `files.tcp_routes`.
+    /// Replay: arrived socket carriers `(key, origin)` pending `files.tcp_routes` install.
     pub(super) arrived_sockets: Vec<(u64, hirsel_rt_host::net::TcpOrigin)>,
-    /// Replay: homed `Shared` nodes created in this unit (`shared.new`), kept
-    /// per-unit so replay never touches global `NODES`.
+    /// Replay: per-unit homed `Shared` nodes (`shared.new`); never touches global `NODES`.
     pub(super) homed_nodes: HashMap<usize, HomedReplayNode>,
-    /// Replay: stand-in `Shared` nodes arrived in this unit, kept per-unit
-    /// so parallel replay threads never race or alias freed node addresses.
+    /// Replay: per-unit stand-in `Shared` nodes (avoids parallel replay aliasing).
     pub(super) stand_in_nodes: HashMap<usize, StandInNode>,
     /// Live `Publisher[T]` ordinal by `(home_stream, home_reg_ord)`.
     pub(super) posted_publishers: HashMap<(u32, u64), u64>,
@@ -123,6 +113,10 @@ fn conns<R>(f: impl FnOnce(&mut HashMap<usize, Conn>) -> R) -> R {
 impl Live {
     pub(in crate::tape) fn recording(&self) -> bool {
         matches!(self.side, Side::Record(_)) && self.fault.is_none()
+    }
+
+    pub(in crate::tape) fn opaque(&self) -> bool {
+        self.side.is_opaque() && self.fault.is_none()
     }
 
     /// Start a new count when an event or another frame came since the last:
@@ -215,11 +209,22 @@ fn noting<R>(group: Option<Group>, f: impl FnOnce(&mut Live) -> R) -> Option<R> 
         .flatten()
 }
 
-/// The unit's stream number: its recorder's, or the stream its replay reads.
+/// What a unit's recording, replay, and opaque metadata all number:
+/// `Shared` nodes and connections whose snapshots a recorded neighbor reads
+/// (P6b Trap T5).
+fn noting_metadata<R>(group: Option<Group>, f: impl FnOnce(&mut Live) -> R) -> Option<R> {
+    group?
+        .with(|live| (live.recording() || live.replaying() || live.opaque()).then(|| f(live)))
+        .flatten()
+}
+
+/// The unit's stream number: its recorder's, its opaque stream's, or the
+/// stream its replay reads.
 pub(super) fn stream(live: &Live) -> u32 {
     match &live.side {
         Side::Record(r) => r.stream,
         Side::Replay(r) => r.stream,
+        Side::Opaque(o) => o.stream,
         Side::Entering(_) => 0,
     }
 }
@@ -280,7 +285,7 @@ pub(crate) fn conn_new(
     item: &Cross,
     (cap, room, logical): (u64, u64, u64),
 ) {
-    noting(group, |live| {
+    noting_metadata(group, |live| {
         let ordinal = live.unit_object();
         let entry = Conn {
             stream: stream(live),
@@ -698,6 +703,47 @@ pub(crate) unsafe fn take(group: Option<Group>, pump: bool, arrival: Arrival<'_>
             unsafe { &raw mut (*hirsel_rt_host::host_file::Files::from_handle(files)).registry }
         }
     };
+    let is_opaque = group.is_some_and(|g| g.with(|live| live.opaque()).unwrap_or(false));
+    if is_opaque {
+        match arrival {
+            Arrival::SharedRelease(node) => {
+                nodes(|n| n.remove(&node));
+            }
+            Arrival::Item {
+                conn,
+                flat,
+                content,
+                files,
+                ..
+            } if !files.is_null() => {
+                // SAFETY: by the contract; unwrap any taped capabilities arriving
+                // from a recorded neighbor to their live host sources so the
+                // opaque unit executes them without touching the neighbor's cell.
+                unsafe {
+                    let context = hirsel_rt_kernel::tasks::current_context();
+                    let words = item_words(conn, flat, Some(content));
+                    let registry =
+                        &mut (*hirsel_rt_host::host_file::Files::from_handle(files)).registry;
+                    for (kind, word) in words {
+                        if kind != CAPABILITY {
+                            continue;
+                        }
+                        let provider =
+                            hirsel_rt_host::entry::hirsel_core_capability_provider(context, word);
+                        if provider.is_null() || !dispatch::owns(&*provider) {
+                            continue;
+                        }
+                        let h = hirsel_rt_host::entry::hirsel_core_capability_handle(context, word);
+                        if let Some((source, at)) = dispatch::source(&*provider, h) {
+                            registry.designate_in_unit(word, &source, at);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
     let grants = match arrival {
         // SAFETY: by the contract; this unit's running task's context is
         // the run's.

@@ -92,6 +92,8 @@ impl MockHost {
             values: vec![],
             foreign_modules: vec![],
             foreign_archives: vec![],
+            root_reaches_native: false,
+            opaque_spawns: vec![],
             toolchain: vec![],
             prepared: (0..inputs)
                 .map(|i| {
