@@ -1,0 +1,204 @@
+pub type Visit: key = Continue | Stop
+
+pub opaque scoped type RowView[K, V] {
+    prefix: View[Bytes],
+    suffix: View[Bytes],
+    raw: View[Bytes],
+    scratch: View[core.Cell[Bytes]],
+    table: View[Table[K, V]]
+}
+
+pub fn row_key_parts[K, V](row: RowView[K, V]) -> (View[Bytes], View[Bytes]) in row noalloc {
+    (row.prefix, row.suffix)
+}
+
+pub fn row_key_into[K, V](row: RowView[K, V], mut out: Bytes) {
+    append_row_key(row.prefix, row.suffix, mut out)
+}
+
+fn append_row_key(prefix: Bytes, suffix: Bytes, mut out: Bytes) {
+    list.reserve(mut out, list.len(prefix) + list.len(suffix))
+    list.append(mut out, prefix)
+    list.append(mut out, suffix)
+}
+
+pub fn row_key[K, V](row: RowView[K, V]) -> Result[K, Error] {
+    // Hirsel gap: checked specialization rejects the inline scratch update through RowView.
+    row_key_from_parts(row.table.key, row.scratch, row.prefix, row.suffix)
+}
+
+fn row_key_from_parts[K](
+    codec: std.codec.Key[K],
+    scratch: core.Cell[Bytes],
+    prefix: Bytes,
+    suffix: Bytes,
+) -> Result[K, Error] {
+    if list.len(prefix) == 0 {
+        return Ok(std.codec.decode_key(codec, suffix) ?=> Decode)
+    }
+    let mut key = cell.replace(scratch, list.new())
+    list.clear(mut key)
+    append_row_key(prefix, suffix, mut key)
+    let result = std.codec.decode_key(codec, key)
+    let _ = cell.replace(scratch, take key)
+    Ok(result ?=> Decode)
+}
+
+pub fn row_bytes[K](row: RowView[K, Bytes]) -> Result[View[Bytes], Error] in row noalloc {
+    if current_row_writer(row.raw)? != row.table.readers.current {
+        return Error(Stale(row.table.id))
+    }
+    let mut at = 2u64
+    let payload = std.codec.take_bytes_view(row.raw, mut at) ?=> Decode
+    if at != list.len(row.raw) {
+        return Error(Decode(Trailing(at)))
+    }
+    Ok(payload)
+}
+
+pub fn row_current_payload[K, V](row: RowView[K, V]) -> Result[Option[View[Bytes]], Error] in row {
+    let writer = current_row_writer(row.raw)?
+    if writer == row.table.readers.current {
+        return Ok(Some(list.slice(row.raw, 2, list.len(row.raw))))
+    }
+    let slot: u64 = int.widen(writer)
+    if slot < list.len(row.table.readers.older) {
+        if let Some(_) = row.table.readers.older[slot] {
+            return Ok(None)
+        }
+    }
+    Error(Stale(row.table.id))
+}
+
+pub fn row_decode[K, V](row: RowView[K, V]) -> Result[V, Error] {
+    row_value(row.table.readers, row.table.id, row.raw)
+}
+
+pub fn visit_scan[K, V, E](
+    r: Reader,
+    s: Snapshot,
+    t: Table[K, V],
+    lo: Bound[K],
+    hi: Bound[K],
+    visit: scoped fn(RowView[K, V]) -> Result[Visit, E],
+) -> Result[Result[(), E], Error] {
+    visit_scan_ordered(r, s, t, lo, hi, false, visit)
+}
+
+pub fn visit_scan_reverse[K, V, E](
+    r: Reader,
+    s: Snapshot,
+    t: Table[K, V],
+    lo: Bound[K],
+    hi: Bound[K],
+    visit: scoped fn(RowView[K, V]) -> Result[Visit, E],
+) -> Result[Result[(), E], Error] {
+    visit_scan_ordered(r, s, t, lo, hi, true, visit)
+}
+
+fn visit_scan_ordered[K, V, E](
+    r: Reader,
+    s: Snapshot,
+    t: Table[K, V],
+    lo: Bound[K],
+    hi: Bound[K],
+    reverse: bool,
+    visit: scoped fn(RowView[K, V]) -> Result[Visit, E],
+) -> Result[Result[(), E], Error] {
+    check_capture_identity(r, s)?
+    check_snapshot_table_binding(r, s, t.store, t.id, t.catalog_key, t.catalog_page)?
+    check_visitor_residency(s.roots, t.id)?
+    let low = lower_bytes(t.id, typed_bound(t.key, lo)?, false)?
+    let high = lower_bytes(t.id, typed_bound(t.key, hi)?, true)?
+    let scratch: core.Cell[Bytes] = cell.new(list.with_capacity(page_layout.COLLECTION_KEY_MAX))
+    let result = failure_result_from_rep(read.visit_resident_rows(
+        s.roots.collections,
+        t.id,
+        low,
+        high,
+        reverse,
+        scoped fn(prefix: Bytes, suffix: Bytes, raw: Bytes) -> Result[bool, E] {
+            visit_row(t, scratch, prefix, suffix, raw, visit)
+        },
+    ))?
+    Ok(finish_visit(take result))
+}
+
+pub fn visit_range[K, V, E](
+    tx: Tx,
+    t: Table[K, V],
+    lo: Bound[K],
+    hi: Bound[K],
+    visit: scoped fn(RowView[K, V]) -> Result[Visit, E],
+) -> Result[Result[(), E], Error] {
+    visit_range_ordered(tx, t, lo, hi, false, visit)
+}
+
+pub fn visit_range_reverse[K, V, E](
+    tx: Tx,
+    t: Table[K, V],
+    lo: Bound[K],
+    hi: Bound[K],
+    visit: scoped fn(RowView[K, V]) -> Result[Visit, E],
+) -> Result[Result[(), E], Error] {
+    visit_range_ordered(tx, t, lo, hi, true, visit)
+}
+
+fn visit_range_ordered[K, V, E](
+    tx: Tx,
+    t: Table[K, V],
+    lo: Bound[K],
+    hi: Bound[K],
+    reverse: bool,
+    visit: scoped fn(RowView[K, V]) -> Result[Visit, E],
+) -> Result[Result[(), E], Error] {
+    check_table_read(tx, t)?
+    check_visitor_residency(txn.tx_roots(tx.inner), t.id)?
+    let low = lower_bytes(t.id, typed_bound(t.key, lo)?, false)?
+    let high = lower_bytes(t.id, typed_bound(t.key, hi)?, true)?
+    let scratch: core.Cell[Bytes] = cell.new(list.with_capacity(page_layout.COLLECTION_KEY_MAX))
+    let result = failure_result_from_rep(txn.visit_range_rows(
+        tx.inner,
+        t.id,
+        take low,
+        take high,
+        reverse,
+        fn(take start: Bytes, take end: Bytes) -> Read {
+            Span(take start, take end)
+        },
+        scoped fn(prefix: Bytes, suffix: Bytes, raw: Bytes) -> Result[bool, E] {
+            visit_row(t, scratch, prefix, suffix, raw, visit)
+        },
+    ))?
+    Ok(finish_visit(take result))
+}
+
+fn check_visitor_residency(roots: pages.Roots, id: u32) -> Result[(), Error] {
+    if failure_result_from_rep(catalog.tiered_source(roots, id))? {
+        return Error(Tiered(Scan))
+    }
+    Ok(())
+}
+
+fn visit_row[K, V, E](
+    t: Table[K, V],
+    scratch: core.Cell[Bytes],
+    prefix: Bytes,
+    suffix: Bytes,
+    raw: Bytes,
+    visit: scoped fn(RowView[K, V]) -> Result[Visit, E],
+) -> Result[bool, E] {
+    let row = RowView(
+        prefix: view prefix,
+        suffix: view suffix,
+        raw: view raw,
+        scratch: view scratch,
+        table: view t,
+    )
+    Ok(visit(row)? == Continue)
+}
+
+fn finish_visit[E](take result: Result[bool, E]) -> Result[(), E] {
+    let _ = result?
+    Ok(())
+}

@@ -8,20 +8,17 @@ fn cursor_law_rows(mut db: Db, t: Table[u64, u64], row_count: u64) -> Result[(),
         let charge = txn.entry(key, raw)
         list.push(mut rows, page_layout.Row(key: take key, value: take raw, charge: charge))
     }
+    install_cursor_law_rows(mut db, t.id, rows)
+}
+
+fn install_cursor_law_rows(mut db: Db, id: u32, rows: List[page_layout.Row]) -> Result[(), Error] {
     let first = pages.holder_next_node(db.holders) + 1
     let mut ids = first
     pages.edit_head_collection(
         mut db.holders,
         0,
         scoped fn(mut tree: pages.PageTree) -> Result[(), Error] {
-            failure_result_from_rep(catalog.bulk_collection(
-                mut tree,
-                t.id,
-                1,
-                rows,
-                first,
-                mut ids,
-            ))
+            failure_result_from_rep(catalog.bulk_collection(mut tree, id, 1, rows, first, mut ids))
         },
     )?
     pages.set_next_node(mut db.holders, ids - 1)
@@ -134,6 +131,544 @@ fn test_scan_cursor_parity(d: Dir, c: Clock, tasks: Tasks) -> Result[(), Error] 
     cursor_pages_model(s, t)?
     l62_tiered_scan_fixture(d, c, tasks, false, cursor_tiered_model)?
     scan_no_per_row_reseek(mut db, t)
+}
+
+@test
+fn test_scoped_leaf_visitor(c: Clock) -> Result[(), Error] waits {
+    let mut db = test_db(c, 1073741824)
+    let _ = law_table(mut db, "visitor", std.codec.key_u64(), std.codec.of_u64())?
+    let t = table(mut db, "visitor", std.codec.key_u64(), std.codec.of_u64())?
+    for row_count in [0u64, 1u64, 512u64] {
+        cursor_law_rows(mut db, t, row_count)?
+        let s = snapshot(db)
+        let r = law_reader(s)
+        for reverse in [false, true] {
+            let mut rows = if reverse {
+                scan_reverse(r, s, t, Unbounded, Unbounded)?
+            } else {
+                scan(r, s, t, Unbounded, Unbounded)?
+            }
+            let mut expected: List[(u64, u64)] = list.with_capacity(row_count)
+            // Unbounded: collect the copying scan's result for comparison.
+            while let Some(take row) = next(r, mut rows)? forever {
+                list.push(mut expected, take row)
+            }
+            let mut seen = 0u64
+            let outcome = {
+                let check = scoped fn(row: RowView[u64, u64]) -> Result[Visit, Error] {
+                    if seen >= list.len(expected)
+                        || (row_key(row)?, row_decode(row)?) != expected[seen] {
+                        fail("the visitor must match scan/next")
+                    }
+                    let (prefix, suffix) = row_key_parts(row)
+                    let mut joined: Bytes = clone(b"!")
+                    row_key_into(row, mut joined)
+                    let Some(payload) = row_current_payload(row)? else {
+                        fail("the current row must have a current payload")
+                    }
+                    if list.len(joined) != 9
+                        || list.len(prefix) + list.len(suffix) != 8
+                        || joined[0u64] != 33
+                        || list.word_be(joined, 1) != expected[seen].0
+                        || list.len(payload) != 8
+                        || list.word_le(payload, 0) != expected[seen].1 {
+                        fail("row views must expose the same key and payload as decoding")
+                    }
+                    seen += 1
+                    Ok(Continue)
+                }
+                if reverse {
+                    visit_scan_reverse(r, s, t, Unbounded, Unbounded, check)?
+                } else {
+                    visit_scan(r, s, t, Unbounded, Unbounded, check)?
+                }
+            }
+            outcome?
+            if seen != row_count {
+                fail("the visitor must exhaust the table")
+            }
+        }
+    }
+    let s = snapshot(db)
+    let r = law_reader(s)
+    let empty = visit_scan(r, s, t, Excluded(1000), Included(1000), visitor_must_refuse)?
+    empty?
+    let mut visits = 0u64
+    let stopped = visit_scan(
+        r,
+        s,
+        t,
+        Included(32),
+        Excluded(1000),
+        scoped fn(row: RowView[u64, u64]) -> Result[Visit, Error] {
+            if row_key(row)? != 32 + 2 * visits {
+                fail("visitor must begin at the inclusive bound")
+            }
+            visits += 1
+            Ok(Stop)
+        },
+    )?
+    stopped?
+    if visits != 1 {
+        fail("Stop must end the scan on its first row")
+    }
+    let rejected = visit_scan_reverse(
+        r,
+        s,
+        t,
+        Included(32),
+        Excluded(1000),
+        scoped fn(row: RowView[u64, u64]) -> Result[Visit, Error] {
+            if row_key(row)? != 1000 - 2 * visits {
+                fail("reverse visitor must start below the exclusive bound")
+            }
+            visits += 1
+            if visits == 100 {
+                Error(Missing("visitor"))
+            } else {
+                Ok(Continue)
+            }
+        },
+    )?
+    let Error(Missing(message)) = rejected else {
+        fail("the visitor error must stay in the inner result")
+    }
+    if message != "visitor" || visits != 100 || get(r, s, t, 998)? != Some(999) {
+        fail("the error must end the scan and leave the capture and reader reusable")
+    }
+    visitor_tx_spans(r, s, t)?
+    let Committed(Done(value: (), ..)) = run(mut db, None, t, visitor_tx_staged)? else {
+        fail("the transaction visitor must see staged rows")
+    }
+    Ok(())
+}
+
+fn visitor_tx_staged(mut tx: Tx, t: Table[u64, u64]) -> Result[(), Error] {
+    put(mut tx, t, 21, 22)?
+    let _ = delete(mut tx, t, 22)?
+    let mut count = 0u64
+    let visited = visit_range_reverse(
+        tx,
+        t,
+        Included(20),
+        Included(24),
+        scoped fn(row: RowView[u64, u64]) -> Result[Visit, Error] {
+            let expected: Inline[u64, 3] = [24, 21, 20]
+            if count >= 3 || row_key(row)? != expected[count] {
+                fail("the visitor must merge the staged insert and deletion")
+            }
+            count += 1
+            Ok(Continue)
+        },
+    )?
+    visited?
+    if count != 3 {
+        fail("the visitor must exhaust the staged range")
+    }
+    Ok(())
+}
+
+fn visitor_tx_spans(r: Reader, s: Snapshot, t: Table[u64, u64]) -> Result[(), Error] waits {
+    for reverse in [false, true] {
+        for limit in [1u64, 112u64, 491u64] {
+            let Seen(
+                Seen(value: Ok(count), reads: take visited, ..),
+            ) = look(r, s, None, (copy_env(t), reverse, limit), visitor_tx_walk)? else {
+                fail("the scoped transaction visitor must finish")
+            }
+            let Seen(
+                Seen(value: Ok(()), reads: take copied, ..),
+            ) = look(r, s, None, (copy_env(t), reverse, limit), visitor_tx_next)? else {
+                fail("the copying transaction range must finish")
+            }
+            if count != limit || list.len(visited) != list.len(copied) {
+                fail("visitor and copying ranges must record the same number of spans")
+            }
+            for i in 0 .. list.len(copied) {
+                let (Span(a, b), Span(c, d)) = (visited[i], copied[i]) else {
+                    fail("range reads must be spans")
+                }
+                if a != c || b != d {
+                    fail("a visitor must record exactly the spans of next_in")
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn visitor_tx_walk(tx: Tx, env: (Table[u64, u64], bool, u64)) -> Result[u64, Error] {
+    let (t, reverse, limit) = view env
+    let mut seen = 0u64
+    let outcome = {
+        let visit = scoped fn(row: RowView[u64, u64]) -> Result[Visit, u64] {
+            let key = if reverse {
+                1000 - 2 * seen
+            } else {
+                20 + 2 * seen
+            }
+            let Ok(actual_key) = row_key(row) else {
+                fail("transaction visitor must decode the key")
+            }
+            let Ok(actual_value) = row_decode(row) else {
+                fail("transaction visitor must decode the value")
+            }
+            if actual_key != key || actual_value != key + 1 {
+                fail("transaction visitor must match the bounded range")
+            }
+            seen += 1
+            if limit == 112 && seen == limit {
+                return Error(seen)
+            }
+            if limit == 1 {
+                Ok(Stop)
+            } else {
+                Ok(Continue)
+            }
+        }
+        if reverse {
+            visit_range_reverse(tx, t, Excluded(18), Included(1000), visit)?
+        } else {
+            visit_range(tx, t, Excluded(18), Included(1000), visit)?
+        }
+    }
+    if (limit == 112 && outcome != Error(112u64)) || (limit != 112 && outcome != Ok(())) {
+        fail("the transaction visitor must report its callback's outcome")
+    }
+    Ok(seen)
+}
+
+fn visitor_tx_next(tx: Tx, env: (Table[u64, u64], bool, u64)) -> Result[(), Error] {
+    let (t, reverse, limit) = view env
+    let mut rows = if reverse {
+        range_reverse(tx, t, Excluded(18), Included(1000))?
+    } else {
+        range(tx, t, Excluded(18), Included(1000))?
+    }
+    for _ in 0 .. limit {
+        if let None = next_in(tx, mut rows)? {
+            fail("the copying range ended before the visitor")
+        }
+    }
+    if limit == 491 {
+        if let Some(_) = next_in(tx, mut rows)? {
+            fail("the copying range must be exhausted")
+        }
+    }
+    Ok(())
+}
+
+@test
+fn test_scoped_leaf_visitor_zero_copy(c: Clock) -> Result[(), Error] waits {
+    let mut db = test_db(c, 1073741824)
+    let _ = law_table(mut db, "visitor-bytes", std.codec.key_bytes(), std.codec.of_bytes())?
+    let t = table(mut db, "visitor-bytes", std.codec.key_bytes(), std.codec.of_bytes())?
+    let mut rows: List[page_layout.Row] = list.with_capacity(50000)
+    for i in 0u64 .. 50000 {
+        let mut key: Bytes = list.new()
+        std.codec.encode_key(t.key, mut key, types.key_word(i))
+        let mut raw: Bytes = list.with_capacity(1030)
+        list.put_word_le(mut raw, t.readers.current)
+        list.put_word_le(mut raw, 1024u32)
+        list.fill(mut raw, 1024, 42u8)
+        let charge = txn.entry(key, raw)
+        list.push(mut rows, page_layout.Row(key: take key, value: take raw, charge: charge))
+    }
+    install_cursor_law_rows(mut db, t.id, rows)?
+    let s = snapshot(db)
+    let r = law_reader(s)
+    let low = Included(types.key_word(20000))
+    let high = Excluded(types.key_word(21000))
+    let bounded = bound bytes 8192 {
+        bound steps 109999 {
+            let mut seen = 0u64
+            let outcome = visit_scan(
+                r,
+                s,
+                t,
+                low,
+                high,
+                scoped fn(row: RowView[Bytes, Bytes]) -> Result[Visit, Error] {
+                    let payload = row_bytes(row)?
+                    if list.len(payload) != 1024 || payload[0u64] != 42 || payload[1023u64] != 42 {
+                        fail("the visitor must lend the complete Bytes payload")
+                    }
+                    seen += 1
+                    Ok(Continue)
+                },
+            )
+            (take outcome, seen)
+        }
+    }
+    let Ok(Ok((Ok(Ok(())), seen))) = bounded else {
+        fail("1,000 borrowed BLOB rows must fit L93's byte and step bounds")
+    }
+    if seen != 1000 {
+        fail("L93 must visit all 1,000 rows inside its bounds")
+    }
+    let opened = scan(r, s, t, low, high)?
+    let copied = bound steps 109999 {
+        let mut rows = take opened
+        let mut count = 0u64
+        // Unbounded: the copying scan has the same 1,000-row range.
+        while let Some(_) = result.unwrap(next(r, mut rows)) forever {
+            count += 1
+        }
+        count
+    }
+    if let Ok(_) = copied {
+        fail("L93's step bound must be below the copying scan on the same rows")
+    }
+    Ok(())
+}
+
+@test
+fn test_scoped_leaf_visitor_cleanup(c: Clock) -> Result[(), Error] waits {
+    let mut db = test_db(c, 1073741824)
+    let before = snapshot(db)
+    let _ = law_table(mut db, "visitor-cleanup", std.codec.key_u64(), std.codec.of_u64())?
+    let t = table(mut db, "visitor-cleanup", std.codec.key_u64(), std.codec.of_u64())?
+    cursor_law_rows(mut db, t, 512)?
+    let s = snapshot(db)
+    let r = law_reader(s)
+    let other = plain_reader(s.store, s.open + 1)?
+    let foreign = visit_scan(other, s, t, Unbounded, Unbounded, visitor_must_refuse)
+    let stale = visit_scan(r, before, t, Unbounded, Unbounded, visitor_must_refuse)
+    let (Error(Foreign), Error(Stale(id))) = (take foreign, take stale) else {
+        fail("invalid handles must return an outer error before visiting")
+    }
+    if id != t.id {
+        fail("Stale must name the visitor's table")
+    }
+    let scoped_cleanup = bound bytes 8192 {
+        let failed = isolate(
+            scoped fn() -> Result[Result[(), Error], Error] {
+                visit_scan(
+                    r,
+                    s,
+                    t,
+                    Unbounded,
+                    Unbounded,
+                    fn(_row: RowView[u64, u64]) -> Result[Visit, Error] {
+                        fail("visitor callback failure")
+                    },
+                )
+            },
+        )
+        let Ok(Error(causes)) = view failed else {
+            fail("callback failure must propagate through the visitor")
+        }
+        if !has_failure(causes, "visitor callback failure") {
+            fail("the visitor must preserve the callback's failure")
+        }
+        let timed = bound steps 10000 {
+            visit_scan(
+                r,
+                s,
+                t,
+                Unbounded,
+                Unbounded,
+                fn(row: RowView[u64, u64]) -> Result[Visit, Error] {
+                    let _ = row_key(row)?
+                    Ok(Continue)
+                },
+            )
+        }
+        if let Ok(_) = timed {
+            fail("the scan must propagate the enclosing step limit")
+        }
+        visit_scan(
+            r,
+            s,
+            t,
+            Unbounded,
+            Unbounded,
+            fn(row: RowView[u64, u64]) -> Result[Visit, Error] {
+                if row_key(row)? != 0 {
+                    fail("a failed scan must leave the capture reusable")
+                }
+                Ok(Stop)
+            },
+        )
+    }
+    let Ok(Ok(Ok(()))) = scoped_cleanup else {
+        fail("an interrupted scan must release its scratch and pins")
+    }
+    Ok(())
+}
+
+fn visitor_must_refuse[K, V](_row: RowView[K, V]) -> Result[Visit, Error] {
+    fail("invalid handles must be refused before the first visit")
+}
+
+@test
+fn test_scoped_leaf_visitor_tiered(d: Dir, c: Clock, tasks: Tasks) -> Result[(), Error] waits {
+    l62_tiered_scan_fixture(d, c, tasks, false, visitor_tiered_refusal)
+}
+
+fn visitor_tiered_refusal(db: Db, t: Table[u64, u32]) -> Result[(), Error] waits {
+    let r = reader(db)?
+    let s = snapshot(db)
+    let forward = visit_scan(r, s, t, Unbounded, Unbounded, visitor_must_refuse)
+    let backward = visit_scan_reverse(r, s, t, Unbounded, Unbounded, visitor_must_refuse)
+    let (Error(Tiered(Scan)), Error(Tiered(Scan))) = (take forward, take backward) else {
+        fail("a Tiered table must refuse both snapshot visitors before touching a leaf")
+    }
+    let Seen(
+        Seen(value: true, reads, ..),
+    ) = look(r, s, Some(100000), copy_env(t), visitor_tiered_tx_refusal)? else {
+        fail("a Tiered table must refuse both transaction visitors")
+    }
+    if list.len(reads) != 0 {
+        fail("a refused transaction visitor must record no reads")
+    }
+    Ok(())
+}
+
+fn visitor_tiered_tx_refusal(tx: Tx, t: Table[u64, u32]) -> bool {
+    let forward = visit_range(tx, t, Unbounded, Unbounded, visitor_must_refuse)
+    let backward = visit_range_reverse(tx, t, Unbounded, Unbounded, visitor_must_refuse)
+    if let (Error(Tiered(Scan)), Error(Tiered(Scan))) = (take forward, take backward) {
+        true
+    } else {
+        false
+    }
+}
+
+@test
+fn test_scoped_leaf_visitor_schema(c: Clock) -> Result[(), Error] waits {
+    let mut db = test_db(c, 1073741824)
+    let _ = law_table(mut db, "accounts", std.codec.key_u64(), old_codec())?
+    let old = table(mut db, "accounts", std.codec.key_u64(), old_codec())?
+    ev_put(mut db, old, 1, OldAccount(balance: 10))?
+    let t = table(mut db, "accounts", std.codec.key_u64(), new_codec())?
+    ev_put(mut db, t, 2, NewAccount(balance: 20, bonus: 30))?
+    let s = snapshot(db)
+    let r = law_reader(s)
+    let mut count = 0u64
+    let visited = visit_scan(
+        r,
+        s,
+        t,
+        Unbounded,
+        Unbounded,
+        scoped fn(row: RowView[u64, NewAccount]) -> Result[Visit, Error] {
+            let value = row_decode(row)?
+            let payload = row_current_payload(row)?
+            match row_key(row)? {
+                1 => {
+                    if option.is_some(payload) || value.balance != 10 || value.bonus != 7 {
+                        fail("an older schema must decode with its registered defaults")
+                    }
+                },
+                2 => {
+                    let Some(raw) = payload else {
+                        fail("the current schema must lend its payload")
+                    }
+                    if list.len(raw) != 16 || value.balance != 20 || value.bonus != 30 {
+                        fail("the current schema must lend and decode its current value")
+                    }
+                },
+                _ => fail("unexpected row in the schema fixture"),
+            }
+            count += 1
+            Ok(Continue)
+        },
+    )?
+    visited?
+    if count != 2 {
+        fail("the visitor must reach both schema versions")
+    }
+
+    let key = types.key_word(1)
+    let raw = b"\xff\xff"
+    let charge = txn.entry(key, raw)
+    let mut rows: List[page_layout.Row] = list.with_capacity(1)
+    list.push(mut rows, page_layout.Row(key: take key, value: clone(raw), charge: charge))
+    install_cursor_law_rows(mut db, t.id, rows)?
+    let refused = visit_scan(
+        r,
+        snapshot(db),
+        t,
+        Unbounded,
+        Unbounded,
+        fn(row: RowView[u64, NewAccount]) -> Result[Visit, Error] {
+            let _ = row_current_payload(row)?
+            fail("an unknown schema tag must be refused")
+        },
+    )?
+    let Error(Stale(id)) = refused else {
+        fail("the visitor must preserve a stale schema error from its callback")
+    }
+    if id != t.id {
+        fail("the stale schema error must name the table")
+    }
+    Ok(())
+}
+
+@test
+fn test_scoped_leaf_visitor_directory(
+    d: Dir,
+    c: Clock,
+    rng: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let child = disk_test_directory(d)
+    let mut db = open_funded(tasks, child, c, rng, visitor_directory_plan())?
+    let _ = law_table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    let t = table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    ev_put(mut db, t, 7u64, 70u64)?
+    visitor_directory_row(reader(db)?, snapshot(db), t)?
+    let _ = checkpoint(mut db)?
+    close(take db)?
+    let saved = open_read_only_funded(child, c, visitor_directory_plan())?
+    let rows = read_only_table(saved, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    visitor_directory_row(read_only_reader(saved, 0)?, read_only_snapshot(saved), rows)?
+    let plan = follower_law_plan(Directory, visitor_directory_plan())
+    let service = follower_law_service(tasks, plan, 1)?
+    {
+        let mut ids = followers()
+        let mirror = follower(
+            mut ids,
+            follower_slot(follower_owner(service)?, plan)?,
+            log_authority(child),
+            c,
+            None,
+        )?
+        visitor_directory_row(
+            follower_reader(mirror, 0)?,
+            snapshot_follower(mirror, follower_main(mirror))?,
+            rows,
+        )?
+    }
+    close_follower_service(take service)
+}
+
+fn visitor_directory_plan() -> OpenPlan {
+    result.unwrap(bind_settings(Directory, 2147483648u64, default_settings()))
+}
+
+fn visitor_directory_row(r: Reader, s: Snapshot, t: Table[u64, u64]) -> Result[(), Error] {
+    let mut count = 0u64
+    let visited = visit_scan(
+        r,
+        s,
+        t,
+        Unbounded,
+        Unbounded,
+        scoped fn(row: RowView[u64, u64]) -> Result[Visit, Error] {
+            if row_key(row)? != 7 || row_decode(row)? != 70 {
+                fail("the resident directory capture must lend its saved row")
+            }
+            count += 1
+            Ok(Continue)
+        },
+    )?
+    visited?
+    if count != 1 {
+        fail("the directory visitor must exhaust the capture")
+    }
+    Ok(())
 }
 
 @test
