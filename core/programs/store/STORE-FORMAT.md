@@ -115,7 +115,7 @@ The immutable index pack starts with a role-3, class-2 header. Its final extent 
 
    NotFound is ignored, and any other failure (including a directory-listing `IoError`) is `Io(e)`. The open starts with an empty carried set and with no deferred segment d (AP16).
 8. **Account.** Recover the exact logical account. Existing resident rows retain their grants under AP15 **Open**, including when their total exceeds the writer's new limit.
-9. **Rotate** under §3.4 step 8. Set `since` = 0 (AP15).
+9. **Rotate** under §3.4 step 8. Restore `since` from the byte length U of the recovered events (AP15).
 10. **Streams.** Recover stream state under §3.4 step 9.
 11. **Tasks.** Start the journal worker. AP16 assigns cuts to the writer.
 

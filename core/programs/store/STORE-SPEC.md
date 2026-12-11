@@ -570,6 +570,7 @@ pub type Read: shareable + send = Point(Bytes) | Span(Bytes, Bytes)   // data-tr
 pub type Bound[K] = Unbounded | Included(K) | Excluded(K)   // std.omap's names (D9); K need not be ordered
 
 pub fn run[E: inert, R, A](mut db: Db, steps: Option[u64], env: E, body: fn(mut Tx, E) -> Result[R, A]) -> Result[Outcome[R, A], Error] waits   // None: no step scope (AC1); §13.3: plain fn + inert env, and None is Missing("steps") on a retry-capable call
+pub fn run_scoped[R, A](mut db: Db, steps: Option[u64], body: scoped[view] fn(mut Tx) -> Result[R, A]) -> Result[Outcome[R, A], Error] waits
 pub fn run_on[E: inert, R, A](mut db: Db, b: Branch, steps: Option[u64], env: E, body: fn(mut Tx, E) -> Result[R, A]) -> Result[Outcome[R, A], Error] waits
 
 pub fn fetch[K, V](tx: Tx, t: Table[K, V], k: K) -> Result[Option[V], Error]       // a fresh value; F5
@@ -2531,10 +2532,10 @@ pub fn fetch_bytes[K, V](tx: Tx, t: Table[K, V], k: K) -> Result[Option[View[Byt
       1. If `checkpoint_bytes` > u64::MAX − F, return `Full(Journal(Capacity{requested: u64::MAX, available: J}))`.
       2. Otherwise the floor is `checkpoint_bytes` + F. If J is below it, return `Full(Journal(Capacity{requested: floor, available: J}))`. Equality passes.
     - **No refusal while due cuts publish, and its precondition (C-5).** Take an uninterrupted interval of one open that starts at U = 0, right after a published cut or at a fresh store. Every cut attempted in it publishes. Before each admission, U < H_w or no cut is due (TEND-6). A commit at U ≥ H_w first runs due cuts until U < H_w. If it stops because no cut is due, then `since` ≤ `checkpoint_bytes`, and every byte of U is after the last pin, so U = `since` ≤ `checkpoint_bytes`. Either way U ≤ max(H_w, `checkpoint_bytes`) ≤ J − F, so U + f ≤ J for every legal frame, and the frame is admitted. The proof covers nothing else. In particular it does not cover an interval that starts from a recovered U.
-    - **The attempt counter (C-5).** The writer keeps `since`, the bytes handed over since the last cut attempt. `since` is 0 at open, counted from that open's initial rotation (§3.4 step 8). Each handoff adds f to it. Every cut attempt resets it to 0, whether the cut publishes or is refused, even when the cut refuses before rotating. The attempt is the cut's pin quantum (TEND-5). A cut is due while none is in flight and `since` passes `checkpoint_bytes` (TEND-5). `tend`, backpressure (TEND-6) or a cut-made operation attempts it. U is reset only when a cut publishes. So after an open, U includes the recovered suffix while `since` starts at 0, and a recovered U close to J can refuse the next frame before any automatic attempt. Worked, with `checkpoint_bytes` = 4,096 and J = 16,781,392:
+    - **The attempt counter (C-5).** The writer keeps `since`, the bytes handed over since the last cut attempt. A Directory writer initializes `since` to the recovered uncovered event bytes U (§3.4 step 8). A Bucket writer starts it at 0. Each handoff adds f to it. Every cut attempt resets it to 0, whether the cut publishes or is refused, even when the cut refuses before rotating. The attempt is the cut's pin quantum (TEND-5). A cut is due while none is in flight and `since` passes `checkpoint_bytes` (TEND-5). `tend`, backpressure (TEND-6) or a cut-made operation attempts it. U is reset only when a cut publishes. A recovered U close to J can refuse the next frame at admission, before post-handoff backpressure runs. Worked, with `checkpoint_bytes` = 4,096 and J = 16,781,392:
       1. A 4,096-byte COMMIT makes U = `since` = 4,096. That does not pass 4,096, so no cut is attempted.
       2. A 16,777,296-byte COMMIT (two puts, see L50 (e)) makes U = 16,781,392 = J, admitted at equality. `since` passes 4,096, so a cut is attempted, and here it is refused.
-      3. The writer crashes after that frame's sync. Reopen recovers U = J and sets `since` = 0.
+      3. The writer crashes after that frame's sync. Directory reopen restores U = `since` = J.
       4. The next one-key delete (63 bytes) is refused with r = 16,781,455.
 
       The way out is `checkpoint` or any cut-made operation. Open itself needs no cut.
@@ -2901,7 +2902,7 @@ No state is left that a tended cut cannot run.
 
 **Backpressure.** The high-water mark is H_w = min(2 × `checkpoint_bytes`, J − F), where J is the journal limit and F the frame limit. Both terms are journal-floor terms (C-5), and H_w ≤ J − F, so H_w is always below the point where a frame is refused. Backpressure measures U, the uncovered journal, not `since`. U keeps growing while a cut is in flight; `since` restarts at the pin.
 - A commit that hands over a frame and leaves U ≥ H_w with a cut due or in flight runs that cut's quanta right after its own commit, with a yield after each. It stops when U < H_w, or when no cut is due or in flight. So every admission finds U < H_w or no cut owed, and a commit that writes no frame runs no cut (L91). Each publish lowers U by the prefix it covers. If U is still ≥ H_w after a publish, `since` > `checkpoint_bytes`, so the next cut is due and the commit runs it too. The commit is then admitted by the ordinary rules.
-- With U ≥ H_w and no cut due, the commit runs nothing. That happens after a recovered U at open (`since` starts at 0) or after a refused attempt (`since` reset). A refused cut is not retried before another `checkpoint_bytes` (C-5). The way out is `checkpoint`, any cut-made operation, or the next due cut.
+- With U ≥ H_w and no cut due, the commit runs nothing. That happens after a refused attempt resets `since`, or when a Bucket writer starts with a recovered U. A refused cut is not retried before another `checkpoint_bytes` (C-5). The way out is `checkpoint`, any cut-made operation, or the next due cut.
 - A frame that crosses the cap is still refused `Full(Journal(c))` (AP15).
 
 **Writes that wait.** While a cut is in flight, the following run the cut's remaining quanta themselves, each followed by a yield, until it publishes:
@@ -4962,6 +4963,7 @@ The map is filled as follows:
 
 ```hirsel signatures store/store
 pub fn run[E: inert, R, A](mut db: Db, steps: Option[u64], env: E, body: fn(mut Tx, E) -> Result[R, A]) -> Result[Outcome[R, A], Error] waits
+pub fn run_scoped[R, A](mut db: Db, steps: Option[u64], body: scoped[view] fn(mut Tx) -> Result[R, A]) -> Result[Outcome[R, A], Error] waits
 pub fn run_on[E: inert, R, A](mut db: Db, b: Branch, steps: Option[u64], env: E, body: fn(mut Tx, E) -> Result[R, A]) -> Result[Outcome[R, A], Error] waits
 pub fn look[E: inert, R](r: Reader, s: Snapshot, steps: Option[u64], env: E, body: fn(Tx, E) -> R) -> Result[Looked[R], Error] waits
 ```
