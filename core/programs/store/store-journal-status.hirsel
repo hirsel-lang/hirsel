@@ -12,6 +12,20 @@ type ObjectScrubReader: send {
     ) -> Result[(String, format.JournalInput, format.DiskContext, ScrubRead), Error] waits,
 }
 
+type RepairHooks {
+    filter_images: fn(List[RepairSource], types.StoreKey) -> List[RepairSource] waits,
+    read_pack_file: fn(
+        Dir,
+        BackupOpen,
+        String,
+        u64,
+    ) -> Result[Option[Bytes], manifest.BackupOpError] waits,
+    build_repair_copies: fn(
+        List[RepairSource],
+        types.StoreKey,
+    ) -> Result[List[pager.RepairCopy], Error] waits,
+}
+
 type ObjectBackendOps {
     segment_seq: fn(object_writer.ObjectWriterState) -> u64,
     segment_end: fn(object_writer.ObjectWriterState) -> u64,
@@ -98,14 +112,53 @@ type ObjectBackendOps {
     levels: fn(object_writer.ObjectWriterState) -> List[String],
     has_level: fn(object_writer.ObjectWriterState, String) -> bool,
     durable_at: fn(mut Db, Ticket, Level) -> Result[(), Error] waits,
-    scrub_reader: fn(DiskState) -> Option[ObjectScrubReader],
+    scrub_reader: fn(ObjectBackend) -> Option[ObjectScrubReader],
     teardown_check: fn(Db) -> Result[(), Error] waits,
     verify_teardown: fn(object_writer.ObjectWriterState),
 }
 
 type ObjectBackend {
     state: object_writer.ObjectWriterState,
+    scrub_reader: Option[(s3.Opener, pager.PackReach, u64)],
     ops: ObjectBackendOps
+}
+
+// Builds the lease step at the cut before `install_holder_delta`, retaining no
+// Roots on the lease (D-CU-1, 3177 F4).
+fn build_leased_step(db: Db, delta: HolderDelta) -> Option[transfer.LeaseStep] {
+    if !is_disk(db) || !transfer.leased(disk_state(db).transfer) {
+        return None
+    }
+    let ReplaceMain(main, _) = view delta else {
+        return None
+    }
+    if main.head == pages.holder_heads(db.holders)[0u64].head {
+        return None
+    }
+    let before = pages.holder_heads(db.holders)[0u64].roots
+    let after = view main.roots
+    transfer.build_leased_step(
+        disk_state(db).transfer,
+        before,
+        after,
+        main.head,
+        main.step_drift,
+        main.superseded,
+        main.step_rows,
+    )
+}
+
+fn record_leased_step(mut db: Db, take step: Option[transfer.LeaseStep]) {
+    let Some(take captured) = take step else {
+        return ()
+    }
+    write_disk(
+        mut db.disk,
+        take captured,
+        scoped fn(mut state: DiskState, take published: transfer.LeaseStep) {
+            transfer.record_step(mut state.transfer, take published)
+        },
+    )
 }
 
 fn dir_state(state: DiskState) -> View[journal.DirJournalState] in state {
@@ -645,7 +698,7 @@ fn open_directory(
     options: OpenPlan,
     cadence_spec: journal.JournalCadence,
 ) -> Result[Db, Error] waits {
-    open_directory_with_repair(tasks, d, c, r, options, cadence_spec, list.new(), true)
+    open_directory_with_repair(tasks, d, c, r, options, cadence_spec, list.new(), None, true)
 }
 
 fn open_directory_with_repair(
@@ -656,6 +709,7 @@ fn open_directory_with_repair(
     options: OpenPlan,
     cadence_spec: journal.JournalCadence,
     take repair_sources: List[RepairSource],
+    repair_hooks: Option[RepairHooks],
     allow_lazy: bool,
 ) -> Result[Db, Error] waits {
     if let Bucket(_) = options.authority {
@@ -669,8 +723,19 @@ fn open_directory_with_repair(
         options.group_bytes,
         optional_limits_to_rep(options.limits),
     ))?
-    let session = disk_session(d, c, r, options, repair_sources, allow_lazy)?
-    open_started(tasks, d, c, r, options, cadence_spec, take session, take repair_sources, None)
+    let session = disk_session(d, c, r, options, repair_sources, repair_hooks, allow_lazy)?
+    open_started(
+        tasks,
+        d,
+        c,
+        r,
+        options,
+        cadence_spec,
+        take session,
+        take repair_sources,
+        repair_hooks,
+        None,
+    )
 }
 
 fn check_open_journal_floor(options: OpenPlan, frame: u64) -> Result[(), Error] {
@@ -829,7 +894,7 @@ fn close_with(take db: Db, parks: bool, cut_directory: bool) -> Result[(), Error
         return failure_result_from_rep(journal.close_directory(take directory, take prior))
     }
     if let Some(take obj) = take object_backend {
-        let ObjectBackend(state: take writer, ops: ops) = take obj
+        let ObjectBackend(state: take writer, ops: ops, ..) = take obj
         return failure_result_from_rep((ops.close_worker)(take writer, take prior))
     }
     match take prior {

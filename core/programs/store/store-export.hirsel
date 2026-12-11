@@ -14,63 +14,21 @@ pub type ExportStamp: codec + send {
     end: u64
 }
 
-// Builds the lease step at the cut before `install_holder_delta`, retaining no
-// Roots on the lease (D-CU-1, 3177 F4).
-fn build_leased_step(db: Db, delta: HolderDelta) -> Option[transfer.LeaseStep] {
-    if !export_leased(db) {
-        return None
-    }
-    let ReplaceMain(main, _) = view delta else {
-        return None
-    }
-    if main.head == pages.holder_heads(db.holders)[0u64].head {
-        return None
-    }
-    let before = pages.holder_heads(db.holders)[0u64].roots
-    let after = view main.roots
-    Some(transfer.export_step(
-        before,
-        after,
-        main.head,
-        main.step_drift,
-        main.superseded,
-        main.step_rows,
-    ))
-}
-
-fn record_leased_step(mut db: Db, take step: Option[transfer.LeaseStep]) {
-    let Some(take captured) = take step else {
-        return ()
-    }
-    write_disk(
-        mut db.disk,
-        take captured,
-        scoped fn(mut state: DiskState, take published: transfer.LeaseStep) {
-            transfer.record_step(mut state.transfer, take published)
-        },
-    )
-}
-
 pub type Exported: send {
     dir: Dir,
     name: String,
     stamp: ExportStamp
 }
 
+type ExportCopySource: send =
+    CopyLog(Dir, Bytes)
+    | CopyObject(own[send] fn(Dir, types.StoreKey, u64, u64) -> Result[(), DeployError] waits)
+
 pub opaque type ExportCopy: send {
-    source: transfer.ExportSource,
+    source: ExportCopySource,
     into: transfer.ExportInto,
     stamp: ExportStamp,
     lease: Arc[manifest.ExportLease],
-    copy_object: Option[
-        fn(
-            transfer.ObjectExportCopy,
-            Dir,
-            types.StoreKey,
-            u64,
-            u64,
-        ) -> Result[(), DeployError] waits,
-    ],
 }
 
 pub type DeployError: send =
@@ -149,7 +107,7 @@ fn admit_directory_export(job: ExportCopy, allowance: u64) -> Result[(), DeployE
     let mut room = allowance
     restore_spend(mut room, 16384 + 4096)? // transfer window and job workspace
     restore_spend(mut room, int.saturating_mul(list.capacity(job.lease.packs), bytes[u64]))?
-    let ExportLog(from, raw) = view job.source else {
+    let CopyLog(from, raw) = view job.source else {
         return Error(UnsupportedResidency)
     }
     charge_export_stamp(job.stamp, mut room)?
@@ -191,7 +149,7 @@ pub fn export_copy(take job: ExportCopy) -> Result[Exported, DeployError] waits 
     }
     let raw_stamp = scratch_result(export_bytes(job.stamp))?
     match job.source {
-        ExportLog(
+        CopyLog(
             from,
             raw,
         ) => transfer_result(transfer.copy_log_export(
@@ -203,12 +161,9 @@ pub fn export_copy(take job: ExportCopy) -> Result[Exported, DeployError] waits 
             job.stamp.terminal,
             job.stamp.end,
         ))?,
-        ExportObject(plan) => {
-            let Some(run_copy) = job.copy_object else {
-                return Error(UnsupportedResidency)
-            }
+        CopyObject(run_copy) => {
             let id = types.StoreKey(hi: job.stamp.store_hi, lo: job.stamp.store_lo)
-            run_copy(plan, to, id, job.stamp.terminal, job.stamp.end)?
+            run_copy(to, id, job.stamp.terminal, job.stamp.end)?
         },
     }
     scratch_result(failure_result_from_rep(manifest.disk_write_synced(to, "EXPORT", raw_stamp)))?
@@ -391,11 +346,10 @@ fn begin_copy(
     )
     let lease = arc.new(take kept)
     let job = ExportCopy(
-        source: ExportLog(from, take raw),
+        source: CopyLog(from, take raw),
         into: take into,
         stamp: take stamp,
         lease: arc.share(lease),
-        copy_object: None,
     )
     write_disk(
         mut db.disk,
@@ -424,26 +378,21 @@ pub fn release_export(mut db: Db, attempt: Bytes) {
     }
 }
 
+type ExportTailRunner: send =
+    TailDir(Dir)
+    | TailObjectRun(
+        own[send] fn(Dir, types.StoreKey, u64, u64, u64, u64) -> Result[u64, DeployError] waits,
+    )
+
 // A catch-up round's journal tail (STORE-SPEC §3.5a "Catch-up"): OLD's bytes after the
 // previous round's end, through the head this round's barrier made durable.
 pub opaque type ExportTail: send {
     frame_batch: u64,
-    source: transfer.ExportTailSource,
+    source: ExportTailRunner,
     stamp: ExportStamp,
     terminal: u64,
     end: u64,
     steps: List[transfer.ExportStep],
-    copy_object: Option[
-        fn(
-            transfer.ObjectExportTail,
-            Dir,
-            types.StoreKey,
-            u64,
-            u64,
-            u64,
-            u64,
-        ) -> Result[u64, DeployError] waits,
-    ],
 }
 
 pub fn tail_head(tail: ExportTail) -> u64 {
@@ -565,12 +514,11 @@ pub fn advance_export(
     )
     Ok(Tail(ExportTail(
         frame_batch: disk_state(db).options.frame_batch,
-        source: TailLog(from),
+        source: TailDir(from),
         stamp: take stamp,
         terminal: lease.terminal,
         end: lease.end,
         steps: take steps,
-        copy_object: None,
     )))
 }
 
@@ -588,11 +536,10 @@ pub fn copy_export_tail(take tail: ExportTail, to: Dir) -> Result[u64, DeployErr
         terminal: terminal,
         end: end,
         steps: take steps,
-        copy_object: copy_object,
     ) = take tail
     let id = StoreId(hi: stamp.store_hi, lo: stamp.store_lo)
     let total = match take source {
-        TailLog(
+        TailDir(
             from,
         ) => transfer_result(transfer.copy_tail(
             from,
@@ -603,12 +550,9 @@ pub fn copy_export_tail(take tail: ExportTail, to: Dir) -> Result[u64, DeployErr
             stamp.terminal,
             stamp.end,
         ))?,
-        TailObject(take plan) => {
-            let Some(run_tail) = copy_object else {
-                return Error(UnsupportedResidency)
-            }
-            run_tail(plan, to, store_key_to_rep(id), terminal, end, stamp.terminal, stamp.end)?
-        },
+        TailObjectRun(
+            run_tail,
+        ) => run_tail(to, store_key_to_rep(id), terminal, end, stamp.terminal, stamp.end)?,
     }
     scratch_result(failure_result_from_rep(transfer.write_steps(
         to,

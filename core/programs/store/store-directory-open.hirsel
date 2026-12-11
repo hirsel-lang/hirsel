@@ -5,6 +5,7 @@ fn disk_start_selected(
     r: Random,
     options: OpenPlan,
     sources: List[RepairSource],
+    repair_hooks: Option[RepairHooks],
     take selected: Result[(StoreId, manifest.PageManifest, Option[manifest.ManifestMirror]), Error],
     evolution: Option[EvolutionOpen],
     allow_lazy: bool,
@@ -255,6 +256,29 @@ fn disk_start_selected(
                 }
             } else {
                 let (
+                    filtered_images,
+                    read_pack_file,
+                ): (
+                    List[RepairSource],
+                    Option[
+                        fn(
+                            Dir,
+                            BackupOpen,
+                            String,
+                            u64,
+                        ) -> Result[Option[Bytes], manifest.BackupOpError] waits,
+                    ],
+                ) = match repair_hooks {
+                    Some(
+                        hooks,
+                    ) if list.len(sources)
+                        != 0 => (
+                        (hooks.filter_images)(sources, store_key_to_rep(id)),
+                        Some(hooks.read_pack_file),
+                    ),
+                    _ => (list.new(), None),
+                }
+                let (
                     take validated,
                     take prefix,
                     take cleanup,
@@ -265,7 +289,8 @@ fn disk_start_selected(
                     take page_record,
                     c,
                     options.lock_poll_ns,
-                    repair_images(sources, store_key_to_rep(id)),
+                    filtered_images,
+                    read_pack_file,
                     mut repaired,
                     options.diagnostics,
                     allow_lazy && option.is_none(evolution),
@@ -556,7 +581,7 @@ fn selected_directory_lock(
 // Resolve the genesis-dependent journal and writer grants against the same
 // locked MANIFEST used by recovery. A failed bind cannot create a segment.
 pub fn open(tasks: Tasks, d: Dir, c: Clock, r: Random, input: Opening) -> Result[Db, Error] waits {
-    open_directory_settings(tasks, d, c, r, input, list.new(), None, true)
+    open_directory_settings(tasks, d, c, r, input, list.new(), None, None, true)
 }
 
 /// Open one Directory writer with a bounded local durable-wait capture.
@@ -568,7 +593,7 @@ pub fn open_wait_trace(
     input: Opening,
     take output: journal.WaitOutput,
 ) -> Result[Db, Error] waits {
-    open_directory_settings(tasks, d, c, r, input, list.new(), Some(take output), true)
+    open_directory_settings(tasks, d, c, r, input, list.new(), None, Some(take output), true)
 }
 
 /// `hirsel store repair DIR --from SRC --custody C` (STORE-SPEC §15.6): a repairing open of the
@@ -588,7 +613,17 @@ pub fn repair_open(
     input.settings.create = Some(false)
     let mut sources: List[RepairSource] = list.new()
     list.push(mut sources, Image(image, take grant))
-    let mut db = open_directory_settings(tasks, d, c, r, input, take sources, None, false)?
+    let mut db = open_directory_settings(
+        tasks,
+        d,
+        c,
+        r,
+        input,
+        take sources,
+        Some(repair_hooks()),
+        None,
+        false,
+    )?
     let status = repair_status(mut db)
     close(take db)?
     Ok(status)
@@ -601,6 +636,7 @@ fn open_directory_settings(
     r: Random,
     input: Opening,
     take sources: List[RepairSource],
+    repair_hooks: Option[RepairHooks],
     take trace: Option[journal.WaitOutput],
     allow_lazy: bool,
 ) -> Result[Db, Error] waits {
@@ -637,6 +673,7 @@ fn open_directory_settings(
         r,
         options,
         sources,
+        repair_hooks,
         take selected,
         input.evolution,
         allow_lazy,
@@ -651,6 +688,7 @@ fn open_directory_settings(
         journal.directory_cadence(options.bulk_bytes, options.small_groups, options.group_commits),
         take session,
         take sources,
+        repair_hooks,
         take trace,
     )
 }
@@ -734,6 +772,7 @@ fn disk_session(
     r: Random,
     options: OpenPlan,
     sources: List[RepairSource],
+    repair_hooks: Option[RepairHooks],
     allow_lazy: bool,
 ) -> Result[journal.DiskSession, Error] waits {
     require_writable_directory(d, "Store directory")?
@@ -744,6 +783,7 @@ fn disk_session(
         r,
         options,
         sources,
+        repair_hooks,
         select_page_manifest_file(d),
         None,
         allow_lazy,
@@ -760,6 +800,7 @@ fn open_started(
     cadence_spec: journal.JournalCadence,
     take session: journal.DiskSession,
     take repair_sources: List[RepairSource],
+    repair_hooks: Option[RepairHooks],
     take trace: Option[journal.WaitOutput],
 ) -> Result[Db, Error] waits {
     let journal.DiskSession(lock: take lock, startup: take startup) = take session
@@ -906,11 +947,11 @@ fn open_started(
     db
         .disk = Some(DiskState(
         leases: None,
-        scrub_reader: None,
         random: r,
         open: seq,
         options: take held_options,
         repair_sources: take repair_sources,
+        repair_hooks,
         transfer: transfer.new_state(),
         retention: journal.record_retention(cut_first),
         packs: take page_disk,
@@ -938,24 +979,33 @@ fn open_started(
     Ok(take db)
 }
 
-// §15.6 "A repairing open": the sealed backups among the plan's repair sources
-// whose verified manifest and pointer name this StoreId (§11.17 check 1), in
-// the plan's order.
-fn repair_images(sources: List[RepairSource], owner: types.StoreKey) -> List[RepairSource] waits {
-    let mut images: List[RepairSource] = list.new()
-    for source in sources {
-        let Image(image, grant) = source
-        if let Ok(
-            m,
-        ) = manifest.backup_read_manifest(image, grant.signer, grant.deployment, grant.tenant) {
-            if format.backup_pointer(m) == grant.expect
-                && m.store_hi == owner.hi
-                && m.store_lo == owner.lo {
-                list.push(mut images, Image(image, share_backup_open(grant)))
+// A crash may leave the origin-named reservation before the EXPORT rename.
+fn restore_pending_origin(d: Dir) -> Result[Option[manifest.RestoreOrigin], Error] waits {
+    let mut listing = failure_result_from_rep(manifest.disk_io(host.entries(d, None)))?
+    let mut raw: Bytes = list.with_capacity(4096)
+    // Unbounded: directory entry batches until the host reports none.
+    loop forever {
+        list.clear(mut raw)
+        if failure_result_from_rep(manifest.disk_io(host.next_entries(mut listing, mut raw)))?
+            == 0 {
+            return Ok(None)
+        }
+        let mut pos = 0u64
+        while pos < list.len(raw) limit list.len(raw) {
+            let size: u16 = list.word_le(raw, pos + 1)
+            let start = pos + 3
+            pos = start + int.widen(size)
+            if pos - start == 2u64 + (4u64 * manifest.RESTORE_ORIGIN_PAYLOAD + 2) / 3
+                && list.slice(raw, start, start + 2) == b"r-" {
+                let mut body: Bytes = list.new()
+                if std.base64.decode_url(mut body, list.slice(raw, start + 2, pos), false) {
+                    if let Some(saved) = manifest.restore_origin_from_payload(body) {
+                        return Ok(Some(saved))
+                    }
+                }
             }
         }
     }
-    take images
 }
 
 // The packs the open loaded from an image are in the damage set: one cut,

@@ -1,0 +1,500 @@
+// Multi-unit zero-copy verified capture types and read vtable (STORE-SPEC §11.19, L92).
+// Kept separate from `capture-shared.hirsel` so plain `Directory` read/write paths
+// do not statically pull `capture-shared.hirsel` unless `shared_read_only` is invoked.
+
+pub const SHARED_SLAB_TARGET: u64 = 4194304
+
+pub const SHARED_NONE: u32 = 4294967295
+
+type SlabNode: shareable + cross =
+    SlabLeaf(Shared[Bytes])
+    | SlabBranch(Inline[Option[Shared[SlabNode]], 16])
+
+type SharedSpan: shareable + cross {
+    slab: u32,
+    offset: u32,
+    len: u32
+}
+
+type SharedPageEntry: shareable + cross {
+    slab: u32,
+    offset: u32,
+    len: u32,
+    domain: u8,
+    kids_start: u32,
+    kids_len: u32,
+    blobs_start: u32,
+    blobs_len: u32,
+    rows: u64,
+    charge: u64
+}
+
+type SharedTieredPack: shareable + cross {
+    seq: u64,
+    class: u8,
+    frames: u32,
+    live: u64,
+    payload_bytes: u64,
+    index: u64
+}
+
+type SharedTieredOverlay: shareable + cross {
+    collection: u32,
+    entries_start: u32,
+    entries_len: u32,
+    trims_start: u32,
+    trims_len: u32,
+    has_cold_next: bool,
+    cold_next: u64,
+    has_floor: bool,
+    floor: u64,
+    ids: u64,
+    charged: u64
+}
+
+type SharedTieredEntry: shareable + cross {
+    key: SharedSpan,
+    base: u32,
+    kind: u8,
+    value: SharedSpan,
+    direct_stamp: u64,
+    direct_len: u64,
+    direct_checksum: u64,
+    direct_pack: u64,
+    direct_offset: u64,
+    direct_epoch: u64,
+    direct_pack_len: u64,
+    direct_digest: u64
+}
+
+type SharedTieredTrim: shareable + cross {
+    key: u64,
+    lo: u64,
+    hi: u64,
+    cold_charge: u64
+}
+
+type SharedBacking: shareable + cross {
+    capture_id: Unique,
+    store: types.StoreKey,
+    branch: u32,
+    version: u64,
+    watermark: u64,
+    resident_bytes: u64,
+    backing_bytes: u64,
+    directory: Option[Dir],
+    manifest_digest: Inline[u8, 32],
+    generation: u64,
+    next_stamp: u64,
+    has_tiered: bool,
+    collections_root: u32,
+    streams_root: u32,
+    catalog_root: u32,
+    keyed_roots: List[u32],
+    pages: List[SharedPageEntry],
+    kids: List[u32],
+    blobs: List[SharedSpan],
+    slabs: Option[Shared[SlabNode]],
+    slab_shift: u8,
+    tiered_packs: List[SharedTieredPack],
+    tiered_overlays: List[SharedTieredOverlay],
+    tiered_entries: List[SharedTieredEntry],
+    tiered_trims: List[SharedTieredTrim],
+    empty_bytes: Bytes
+}
+
+pub opaque type SharedState: shareable + send + cross {
+    backing: Shared[SharedBacking]
+}
+
+// Cursor over a page tree inside `SharedBacking`.
+type SharedCursorSlot: send {
+    page: u32,
+    next_slot: u64,
+    stop_slot: u64
+}
+
+pub opaque type SharedCursor: send {
+    path: List[SharedCursorSlot],
+    key_buffer: Bytes,
+    leading: Bytes,
+    has_prefix: bool,
+    reverse: bool,
+    stop: Option[Bytes],
+    last_leaf: bool
+}
+
+// Range walker over either an Unprefixed tree (catalog/streams) or CollectionMap.
+pub opaque type SharedRange: send {
+    listed: SharedCursor,
+    nested: bool,
+    active: List[SharedCursor],
+    collection: u32,
+    start: Option[Bytes],
+    stop: Option[Bytes],
+    inclusive: bool,
+    reverse: bool
+}
+
+pub fn share_state(state: SharedState) -> SharedState noalloc {
+    SharedState(backing: shared.share(state.backing))
+}
+
+pub fn shared_capture_id(state: SharedState) -> Unique noalloc {
+    state.backing.capture_id
+}
+
+pub fn shared_store(state: SharedState) -> types.StoreKey noalloc {
+    state.backing.store
+}
+
+pub fn shared_branch(state: SharedState) -> u32 noalloc {
+    state.backing.branch
+}
+
+pub fn shared_version(state: SharedState) -> u64 noalloc {
+    state.backing.version
+}
+
+pub fn shared_watermark(state: SharedState) -> u64 noalloc {
+    state.backing.watermark
+}
+
+pub fn shared_backing_bytes(state: SharedState) -> u64 noalloc {
+    state.backing.backing_bytes
+}
+
+pub fn shared_resident_bytes(state: SharedState) -> u64 noalloc {
+    state.backing.resident_bytes
+}
+
+pub fn shared_directory(state: SharedState) -> Option[Dir] noalloc {
+    state.backing.directory
+}
+
+pub fn shared_has_tiered(state: SharedState) -> bool noalloc {
+    state.backing.has_tiered
+}
+
+pub fn shared_collections_root(state: SharedState) -> u32 noalloc {
+    state.backing.collections_root
+}
+
+pub fn shared_catalog_root(state: SharedState) -> u32 noalloc {
+    state.backing.catalog_root
+}
+
+pub fn shared_streams_root(state: SharedState) -> u32 noalloc {
+    state.backing.streams_root
+}
+
+pub fn shared_cursor_leading(cursor: SharedCursor) -> View[Bytes] in cursor noalloc {
+    view cursor.leading
+}
+
+fn slab_bytes(node: Shared[SlabNode], idx: u64, shift: u8) -> View[Bytes] in node noalloc {
+    match node {
+        SlabLeaf(raw) => view raw,
+        SlabBranch(children) => {
+            let next_shift = shift - 4u8
+            let slot = (idx >> int.widen(next_shift)) & 15u64
+            let Some(child) = view children[slot] else {
+                fail("shared capture: missing slab node")
+            }
+            slab_bytes(child, idx, next_shift)
+        },
+    }
+}
+
+fn span_bytes(backing: SharedBacking, span: SharedSpan) -> View[Bytes] in backing noalloc {
+    if span.len == 0u32 || span.slab == SHARED_NONE {
+        return view backing.empty_bytes
+    }
+    let Some(root) = view backing.slabs else {
+        fail("shared capture: missing slab root")
+    }
+    let slab = slab_bytes(root, int.widen(span.slab), backing.slab_shift)
+    let start: u64 = int.widen(span.offset)
+    let end = start + int.widen(span.len)
+    list.slice(slab, start, end)
+}
+
+type SharedReadOps: shareable + send {
+    collection_is_tiered: fn(SharedState, Bytes) -> bool,
+    catalog_lookup_span: fn(SharedState, Bytes) -> Option[SharedSpan],
+    catalog_page: fn(SharedState) -> Result[Arc[Bytes], types.Failure],
+    catalog_readable: fn(SharedState, Bytes, Bytes, u32) -> Result[(), types.Failure],
+    catalog_index_readable: fn(SharedState, Bytes, Bytes, u32, bool) -> Result[(), types.Failure],
+    get_row_span: fn(SharedState, Bytes) -> Option[SharedSpan],
+    count_rows: fn(SharedState, u32, Bytes, Bytes) -> Result[u64, types.Failure],
+    collection_bounds_ranks: fn(
+        SharedState,
+        u32,
+        Bytes,
+        Bytes,
+    ) -> Result[Option[(u64, u64)], types.Failure],
+    leaf_key_at_rank: fn(SharedState, u32, u64) -> Result[Option[(Bytes, u64, u64)], types.Failure],
+    collection_cursor: fn(
+        SharedState,
+        u32,
+        Bytes,
+        Bytes,
+        bool,
+    ) -> Result[Option[SharedCursor], types.Failure],
+    cursor_step_row: fn(SharedState, mut SharedCursor) -> Option[(bool, SharedSpan, SharedSpan)],
+    cursor_step_leaf: fn(SharedState, mut SharedCursor) -> Option[(u32, u64, u64)],
+    open_range: fn(
+        SharedState,
+        u32,
+        bool,
+        Option[Bytes],
+        bool,
+        bool,
+        take Option[Bytes],
+    ) -> Result[SharedRange, types.Failure],
+    next_range: fn(
+        SharedState,
+        mut SharedRange,
+    ) -> Result[Option[(Bytes, Arc[Bytes])], types.Failure],
+    materialize_catalog_roots: fn(SharedState) -> Result[pages.Roots, types.Failure]
+}
+
+pub opaque type SharedReadHandle: shareable + send {
+    state: SharedState,
+    ops: Arc[SharedReadOps]
+}
+
+pub fn share_handle(handle: SharedReadHandle) -> SharedReadHandle noalloc {
+    SharedReadHandle(state: share_state(handle.state), ops: arc.share(handle.ops))
+}
+
+pub fn handle_state(handle: SharedReadHandle) -> View[SharedState] in handle noalloc {
+    view handle.state
+}
+
+pub fn handle_capture_id(handle: SharedReadHandle) -> Unique noalloc {
+    handle.state.backing.capture_id
+}
+
+pub fn handle_has_tiered(handle: SharedReadHandle) -> bool noalloc {
+    handle.state.backing.has_tiered
+}
+
+pub fn handle_collections_root(handle: SharedReadHandle) -> u32 noalloc {
+    handle.state.backing.collections_root
+}
+
+pub fn handle_catalog_root(handle: SharedReadHandle) -> u32 noalloc {
+    handle.state.backing.catalog_root
+}
+
+pub fn handle_collection_is_tiered(handle: SharedReadHandle, id_key: Bytes) -> bool {
+    let f = handle.ops.collection_is_tiered
+    f(handle.state, id_key)
+}
+
+pub fn handle_catalog_lookup(
+    handle: SharedReadHandle,
+    key: Bytes,
+) -> Option[View[Bytes]] in handle {
+    let f = handle.ops.catalog_lookup_span
+    match f(handle.state, key) {
+        Some(span) => Some(span_bytes(handle.state.backing, span)),
+        None => None,
+    }
+}
+
+pub fn handle_catalog_page(handle: SharedReadHandle) -> Result[Arc[Bytes], types.Failure] {
+    let f = handle.ops.catalog_page
+    f(handle.state)
+}
+
+pub fn handle_catalog_readable(
+    handle: SharedReadHandle,
+    key: Bytes,
+    page: Bytes,
+    id: u32,
+) -> Result[(), types.Failure] {
+    let f = handle.ops.catalog_readable
+    f(handle.state, key, page, id)
+}
+
+pub fn handle_catalog_index_readable(
+    handle: SharedReadHandle,
+    key: Bytes,
+    page: Bytes,
+    id: u32,
+    public: bool,
+) -> Result[(), types.Failure] {
+    let f = handle.ops.catalog_index_readable
+    f(handle.state, key, page, id, public)
+}
+
+pub fn handle_get_row(handle: SharedReadHandle, logical: Bytes) -> Option[View[Bytes]] in handle {
+    let f = handle.ops.get_row_span
+    match f(handle.state, logical) {
+        Some(span) => Some(span_bytes(handle.state.backing, span)),
+        None => None,
+    }
+}
+
+pub fn handle_count_rows(
+    handle: SharedReadHandle,
+    id: u32,
+    low: Bytes,
+    high: Bytes,
+) -> Result[u64, types.Failure] {
+    let f = handle.ops.count_rows
+    f(handle.state, id, low, high)
+}
+
+pub fn handle_collection_bounds_ranks(
+    handle: SharedReadHandle,
+    id: u32,
+    low: Bytes,
+    high: Bytes,
+) -> Result[Option[(u64, u64)], types.Failure] {
+    let f = handle.ops.collection_bounds_ranks
+    f(handle.state, id, low, high)
+}
+
+pub fn handle_leaf_key_at_rank(
+    handle: SharedReadHandle,
+    id: u32,
+    ordinal: u64,
+) -> Result[Option[(Bytes, u64, u64)], types.Failure] {
+    let f = handle.ops.leaf_key_at_rank
+    f(handle.state, id, ordinal)
+}
+
+pub fn handle_collection_cursor(
+    handle: SharedReadHandle,
+    id: u32,
+    low: Bytes,
+    high: Bytes,
+    reverse: bool,
+) -> Result[Option[SharedCursor], types.Failure] {
+    let f = handle.ops.collection_cursor
+    f(handle.state, id, low, high, reverse)
+}
+
+pub fn handle_cursor_read[T](
+    handle: SharedReadHandle,
+    mut cursor: SharedCursor,
+    visit: scoped[view] fn(Bytes, Bytes) -> T,
+) -> Option[T] {
+    let step = handle.ops.cursor_step_row
+    let Some((use_buf, key_span, val_span)) = step(handle.state, mut cursor) else {
+        return None
+    }
+    let value = span_bytes(handle.state.backing, val_span)
+    if use_buf {
+        Some(visit(cursor.key_buffer, value))
+    } else {
+        Some(visit(span_bytes(handle.state.backing, key_span), value))
+    }
+}
+
+fn u16_le_ops(raw: Bytes, at: u64) -> u64 noalloc {
+    let n: u16 = list.word_le(raw, at)
+    int.widen(n)
+}
+
+fn leaf_cell_value_ops(
+    backing: SharedBacking,
+    idx: u32,
+    cell: u64,
+) -> View[Bytes] in backing noalloc {
+    let entry = view backing.pages[int.widen(idx)]
+    let raw = span_bytes(
+        backing,
+        SharedSpan(slab: entry.slab, offset: entry.offset, len: entry.len),
+    )
+    if let Some(inline) = page_layout.raw_inline_value(raw, cell) {
+        return inline
+    }
+    let body = page_layout.raw_blob_body(raw, cell)
+    let span = backing.blobs[int.widen(entry.blobs_start) + int.widen(body)]
+    span_bytes(backing, span)
+}
+
+pub fn handle_visit_rows[E](
+    handle: SharedReadHandle,
+    id: u32,
+    low: Bytes,
+    high: Bytes,
+    reverse: bool,
+    visit: scoped fn(Bytes, Bytes, Bytes) -> Result[bool, E],
+) -> Result[Result[bool, E], types.Failure] {
+    let Some(take opened) = handle_collection_cursor(handle, id, low, high, reverse)? else {
+        return Ok(Ok(true))
+    }
+    let backing = view handle.state.backing
+    let mut cursor = take opened
+    let step_leaf = handle.ops.cursor_step_leaf
+    // Unbounded: each iteration consumes one leaf.
+    while let Some((page_idx, first, stop)) = step_leaf(handle.state, mut cursor) forever {
+        let rev = cursor.reverse
+        let entry = view backing.pages[int.widen(page_idx)]
+        let raw = span_bytes(
+            backing,
+            SharedSpan(slab: entry.slab, offset: entry.offset, len: entry.len),
+        )
+        let prefix = list.slice(
+            raw,
+            page_layout.HEADER,
+            page_layout.HEADER + page_layout.raw_prefix_len(raw),
+        )
+        let offsets = page_layout.raw_slots_offset(raw)
+        let remaining = if rev {
+            first - stop + 1
+        } else {
+            stop - first
+        }
+        for offset in 0 .. remaining {
+            let slot = if rev {
+                first - offset
+            } else {
+                first + offset
+            }
+            let at = u16_le_ops(raw, offsets + 2 * slot)
+            let cell = at + 2 + u16_le_ops(raw, at)
+            let suffix = list.slice(raw, at + 2, cell)
+            let value = leaf_cell_value_ops(backing, page_idx, cell)
+            match visit(prefix, suffix, value) {
+                Ok(true) => {},
+                Ok(false) => return Ok(Ok(false)),
+                Error(take e) => return Ok(Error(take e)),
+            }
+        }
+    }
+    Ok(Ok(true))
+}
+
+pub fn handle_open_range(
+    handle: SharedReadHandle,
+    root: u32,
+    nested: bool,
+    start: Option[Bytes],
+    inclusive: bool,
+    reverse: bool,
+    take stop: Option[Bytes],
+) -> Result[SharedRange, types.Failure] {
+    let f = handle.ops.open_range
+    f(handle.state, root, nested, start, inclusive, reverse, take stop)
+}
+
+pub fn handle_next_range(
+    handle: SharedReadHandle,
+    mut rows: SharedRange,
+) -> Result[Option[(Bytes, Arc[Bytes])], types.Failure] {
+    let f = handle.ops.next_range
+    f(handle.state, mut rows)
+}
+
+pub fn handle_materialize_catalog_roots(
+    handle: SharedReadHandle,
+) -> Result[pages.Roots, types.Failure] {
+    let f = handle.ops.materialize_catalog_roots
+    f(handle.state)
+}

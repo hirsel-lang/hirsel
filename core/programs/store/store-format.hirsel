@@ -807,7 +807,21 @@ pub fn round8(n: u64) -> u64 noalloc {
     ((n + 7) / 8) * 8
 }
 
-type InputSource = LocalInput(HostFile) | ObjectInput(s3.Opener, u64, u64, std.check.Xxh3, u64)
+type ObjectRefillFn = fn(
+    s3.Opener,
+    u64,
+    u64,
+    mut std.check.Xxh3,
+    mut u64,
+    String,
+    u64,
+    u64,
+    mut Bytes,
+) -> Result[u64, types.Failure] waits
+
+type InputSource =
+    LocalInput(HostFile)
+    | ObjectInput(s3.Opener, u64, u64, std.check.Xxh3, u64, ObjectRefillFn)
 
 pub opaque type JournalInput {
     source: InputSource,
@@ -1036,6 +1050,42 @@ pub fn open_journal_input(
     ))
 }
 
+fn object_scrub_refill(
+    reader: s3.Opener,
+    op_ms: u64,
+    expected: u64,
+    mut digest: std.check.Xxh3,
+    mut consumed: u64,
+    path: String,
+    base: u64,
+    size: u64,
+    mut chunk: Bytes,
+) -> Result[u64, types.Failure] waits {
+    if base != consumed || base >= size {
+        return Error(disk_fault(path, base, Order))
+    }
+    let hi = base + order.min(list.capacity(chunk), size - base)
+    let req = s3.GetRange(
+        key: string.from(path),
+        lo: base,
+        hi,
+        buffer: replace(mut chunk, list.new()),
+        deadline: s3.opener_deadline_ms(reader, op_ms),
+    )
+    let (take got, take raw) = s3.read_range(reader, take req)
+    chunk = take raw
+    let meta = (take got) ?=> Remote
+    if meta.size != size || list.len(chunk) != hi - base {
+        return Error(disk_fault(path, base, Truncated))
+    }
+    std.check.add(mut digest, chunk, 0, hi - base)
+    consumed = hi
+    if hi == size && std.check.finish(digest) != expected {
+        return Error(disk_fault(path, 0, Checksum))
+    }
+    Ok(hi - base)
+}
+
 pub fn object_scrub_input(
     take reader: s3.Opener,
     op_ms: u64,
@@ -1044,7 +1094,7 @@ pub fn object_scrub_input(
     take chunk: Bytes,
 ) -> JournalInput {
     JournalInput(
-        source: ObjectInput(take reader, op_ms, digest, std.check.start(), 0),
+        source: ObjectInput(take reader, op_ms, digest, std.check.start(), 0, object_scrub_refill),
         size,
         base: 0,
         aligned: false,
@@ -1082,7 +1132,7 @@ pub fn with_journal_file[T](
 ) -> T waits {
     match input.source {
         LocalInput(mut file) => read(mut file),
-        ObjectInput(_, _, _, _, _) => fail("local journal file required"),
+        ObjectInput(_, _, _, _, _, _) => fail("local journal file required"),
     }
 }
 
@@ -1136,31 +1186,24 @@ pub fn refill_journal_chunk(
     let size = input.size
     let count = match input.source {
         LocalInput(mut file) => host.read_at(mut file, base, mut input.chunk) ?=> Io,
-        ObjectInput(reader, op_ms, expected, mut digest, mut consumed) => {
-            if base != consumed || base >= size {
-                return Error(disk_fault(path, base, Order))
-            }
-            let hi = base + order.min(list.capacity(input.chunk), size - base)
-            let req = s3.GetRange(
-                key: string.from(path),
-                lo: base,
-                hi,
-                buffer: replace(mut input.chunk, list.new()),
-                deadline: s3.opener_deadline_ms(reader, op_ms),
-            )
-            let (take got, take raw) = s3.read_range(reader, take req)
-            input.chunk = take raw
-            let meta = (take got) ?=> Remote
-            if meta.size != size || list.len(input.chunk) != hi - base {
-                return Error(disk_fault(path, base, Truncated))
-            }
-            std.check.add(mut digest, input.chunk, 0, hi - base)
-            consumed = hi
-            if hi == size && std.check.finish(digest) != expected {
-                return Error(disk_fault(path, 0, Checksum))
-            }
-            hi - base
-        },
+        ObjectInput(
+            reader,
+            op_ms,
+            expected,
+            mut digest,
+            mut consumed,
+            refill,
+        ) => refill(
+            reader,
+            op_ms,
+            expected,
+            mut digest,
+            mut consumed,
+            path,
+            base,
+            size,
+            mut input.chunk,
+        )?,
     }
     if count <= offset - base {
         return Error(disk_fault(path, offset, Truncated))
