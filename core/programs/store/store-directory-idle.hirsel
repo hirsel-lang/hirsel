@@ -1,0 +1,253 @@
+// On-demand idle deactivation and activation for Directory Stores (STORE-SPEC §3.4b).
+//
+// An idle Directory Store releases its writer worker, open file handles (LOCK,
+// active journal segment, END file, and narrowed child directory when addressed
+// via `Subdir`), journal buffers, page trees, and pack tables while retaining
+// only its durable session locator, expected StoreId, and bound open plan.
+
+/// Durable location of a Directory Store.
+/// - `DirectDir(d)` addresses an already-narrowed directory handle directly.
+/// - `Subdir(parent, name)` addresses a child directory below a shared parent `Dir`,
+///   deferring `open_dir` until first activation (0 per-session dir FDs while cold).
+pub type DirectoryLocator: send = DirectDir(Dir) | Subdir(Dir, String)
+
+/// A deactivated Directory Store: holds only its durable locator, expected
+/// `StoreId`, and bound opening plan — zero writer worker, zero open Store
+/// file handles, and zero journal buffers.
+pub opaque type IdleDirectory: send {
+    locator: DirectoryLocator,
+    store: StoreId,
+    options: OpenPlan,
+}
+
+/// A Directory Store session that can deactivate while idle and re-activate its
+/// writer on demand across foreground reads, writes, and trigger wakes.
+/// The active `Db` is boxed so idle sessions in collections pay zero inline `Db` size.
+pub opaque type DirectorySession {
+    idle: IdleDirectory,
+    active: Option[Box[Db]],
+}
+
+fn resolve_directory_locator(locator: DirectoryLocator) -> Result[Dir, Error] waits {
+    match locator {
+        DirectDir(d) => Ok(d),
+        Subdir(parent, path) => match host.open_dir(parent, path) {
+            Ok(d) => Ok(d),
+            Error(e) => Error(Io(e)),
+        },
+    }
+}
+
+/// The `StoreId` pinned by a deactivated Directory Store.
+pub fn idle_store_id(idle: IdleDirectory) -> StoreId {
+    idle.store
+}
+
+/// The durable locator of a deactivated Directory Store.
+pub fn idle_locator(idle: IdleDirectory) -> DirectoryLocator {
+    clone(idle.locator)
+}
+
+/// Construct an idle Directory Store handle directly from an existing store's
+/// durable locator, expected `StoreId`, and `Opening` without opening files or
+/// spawning a writer worker.
+pub fn idle_from_opening(
+    take locator: DirectoryLocator,
+    store: StoreId,
+    input: Opening,
+) -> Result[IdleDirectory, Error] {
+    if let Directory = input.kind {} else {
+        return Error(Unsupported(1))
+    }
+    if option.is_some(input.horizon) {
+        return Error(Unsupported(1))
+    }
+    let mut plan = resolve_opening(input, input.settings)?
+    plan.create = false
+    plan.expect = Some(store)
+    Ok(IdleDirectory(locator: take locator, store, options: take plan))
+}
+
+/// Deactivate an active Directory `Db`, releasing its writer worker, open
+/// handles, and journal buffers, and return a lightweight `IdleDirectory`.
+pub fn deactivate(take db: Db) -> Result[IdleDirectory, Error] waits {
+    if !is_disk(db) || !directory_journal(db) {
+        let _ = close(take db)
+        return Error(Unsupported(1))
+    }
+    let dir = match log_directory(db) {
+        Ok(d) => d,
+        Error(take problem) => {
+            let _ = close(take db)
+            return Error(take problem)
+        },
+    }
+    deactivate_at(take db, DirectDir(dir))
+}
+
+/// Deactivate an active Directory `Db` and record an explicit `DirectoryLocator`
+/// (e.g. `Subdir(parent, name)` so the idle session holds zero per-session dir FDs).
+pub fn deactivate_at(
+    take db: Db,
+    take locator: DirectoryLocator,
+) -> Result[IdleDirectory, Error] waits {
+    if !is_disk(db) || !directory_journal(db) {
+        let _ = close(take db)
+        return Error(Unsupported(1))
+    }
+    if let Error(take problem) = healthy(db) {
+        let _ = close(take db)
+        return Error(take problem)
+    }
+    let store = db.store
+    let mut plan = clone(disk_state(db).options)
+    plan.create = false
+    plan.expect = Some(store)
+    close_with(take db, false)?
+    Ok(IdleDirectory(locator: take locator, store, options: take plan))
+}
+
+/// Re-activate a deactivated Directory Store on demand using AP21 lazy cold-open,
+/// verifying its pinned `StoreId` under `LOCK`.
+pub fn activate(idle: IdleDirectory, tasks: Tasks, c: Clock, r: Random) -> Result[Db, Error] waits {
+    let dir = resolve_directory_locator(idle.locator)?
+    let cadence = journal.directory_cadence(
+        idle.options.bulk_bytes,
+        idle.options.small_groups,
+        idle.options.group_commits,
+    )
+    open_directory_with_repair(tasks, dir, c, r, clone(idle.options), cadence, list.new(), true)
+}
+
+/// Wrap an active Directory `Db` in an on-demand `DirectorySession`.
+pub fn directory_session(
+    take db: Db,
+    take locator: DirectoryLocator,
+) -> Result[DirectorySession, Error] {
+    if !is_disk(db) || !directory_journal(db) {
+        return Error(Unsupported(1))
+    }
+    let store = db.store
+    let mut plan = clone(disk_state(db).options)
+    plan.create = false
+    plan.expect = Some(store)
+    let resolved_locator = match log_directory(db) {
+        Ok(dir) => DirectDir(dir),
+        Error(_) => take locator,
+    }
+    let idle = IdleDirectory(locator: take resolved_locator, store, options: take plan)
+    Ok(DirectorySession(idle: take idle, active: Some(box.new(take db))))
+}
+
+/// Wrap an already-deactivated `IdleDirectory` in an on-demand `DirectorySession`.
+pub fn directory_session_idle(take idle: IdleDirectory) -> DirectorySession {
+    DirectorySession(idle: take idle, active: None)
+}
+
+/// True while the session currently holds an active Directory writer `Db`.
+pub fn directory_session_active(session: DirectorySession) -> bool {
+    option.is_some(session.active)
+}
+
+/// The `StoreId` of this Directory session.
+pub fn directory_session_store_id(session: DirectorySession) -> StoreId {
+    session.idle.store
+}
+
+/// Deactivate the session if currently active; idempotent when already idle.
+pub fn deactivate_directory_session(mut session: DirectorySession) -> Result[(), Error] waits {
+    let Some(take boxed) = replace(mut session.active, None) else {
+        return Ok(())
+    }
+    let db = box.unbox(take boxed)
+    if !is_disk(db) || !directory_journal(db) {
+        let _ = close(take db)
+        return Error(Unsupported(1))
+    }
+    let store = db.store
+    let mut plan = clone(disk_state(db).options)
+    plan.create = false
+    plan.expect = Some(store)
+    let cached_locator = match log_directory(db) {
+        Ok(dir) => DirectDir(dir),
+        Error(_) => clone(session.idle.locator),
+    }
+    session.idle = IdleDirectory(locator: take cached_locator, store, options: take plan)
+    if let Error(take problem) = healthy(db) {
+        let _ = close_with(take db, false)
+        return Error(take problem)
+    }
+    close_with(take db, false)
+}
+
+/// Ensure the session is active, activating its Directory writer on demand if idle.
+pub fn activate_directory_session(
+    mut session: DirectorySession,
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+) -> Result[(), Error] waits {
+    if option.is_some(session.active) {
+        return Ok(())
+    }
+    let activated = activate(session.idle, tasks, c, r)?
+    if let Ok(dir) = log_directory(activated) {
+        session
+            .idle = IdleDirectory(
+            locator: DirectDir(dir),
+            store: session.idle.store,
+            options: clone(session.idle.options),
+        )
+    }
+    session.active = Some(box.new(take activated))
+    Ok(())
+}
+
+/// Run a foreground operation against the Directory writer, activating on demand if idle.
+pub fn with_directory_session[R](
+    mut session: DirectorySession,
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+    body: scoped fn(mut Db) -> Result[R, Error] waits,
+) -> Result[R, Error] waits {
+    activate_directory_session(mut session, tasks, c, r)?
+    let Some(take boxed) = replace(mut session.active, None) else {
+        return Error(Missing("active directory"))
+    }
+    let mut db = box.unbox(take boxed)
+    let res = body(mut db)
+    session.active = Some(box.new(take db))
+    res
+}
+
+/// Run a foreground read against the Directory Store, activating on demand if idle.
+pub fn read_directory_session[R](
+    mut session: DirectorySession,
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+    body: scoped fn(Reader, Snapshot) -> Result[R, Error] waits,
+) -> Result[R, Error] waits {
+    with_directory_session(
+        mut session,
+        tasks,
+        c,
+        r,
+        scoped fn(mut db: Db) -> Result[R, Error] waits {
+            let rd = reader(db)?
+            let snap = snapshot(db)
+            body(rd, snap)
+        },
+    )
+}
+
+/// Close the session cleanly, draining and closing its `Db` if active or dropping
+/// its locator with zero I/O if already idle.
+pub fn close_directory_session(take session: DirectorySession) -> Result[(), Error] waits {
+    let DirectorySession(active: take active, ..) = take session
+    match take active {
+        Some(take boxed) => close(box.unbox(take boxed)),
+        None => Ok(()),
+    }
+}

@@ -1,0 +1,361 @@
+// Runner laws for P2 5516-S4b: on-demand idle Directory activation, shared
+// immutable schema/registry descriptions, and pending-deadline discovery.
+
+type IdleSessionTables: shareable + send {
+    values: store.Table[u64, u64],
+    triggers: triggers.Tables,
+}
+
+fn idle_session_schema(mut d: store.Declare) -> Result[IdleSessionTables, store.Error] {
+    let t = triggers.declare_tables(mut d)?
+    let codec: std.codec.Codec[u64] = std.codec.of()
+    let decl = store.declare_table_with(mut d, "idle-session-values", std.codec.key_u64(), codec)?
+    Ok(IdleSessionTables(values: store.finish(mut d, take decl)?, triggers: take t))
+}
+
+fn idle_session_select_triggers(h: IdleSessionTables) -> triggers.Tables {
+    clone(h.triggers)
+}
+
+type ChainTriggerArg: codec + send {
+    key: u64,
+    value: u64,
+    follow_at: Option[u64],
+}
+
+fn idle_session_entries() -> (triggers.Entries, triggers.Entry[ChainTriggerArg]) {
+    let entry = result.unwrap(triggers.transact(idle_session_trigger_entry))
+    let mut entries = triggers.empty_entries()
+    result.unwrap(triggers.allow(mut entries, entry))
+    (take entries, take entry)
+}
+
+fn idle_session_trigger_entry(
+    mut tx: store.Tx,
+    h: IdleSessionTables,
+    _author: Caller,
+    take arg: ChainTriggerArg,
+) -> Result[u64, u32] {
+    match store.put(mut tx, h.values, arg.key, arg.value) {
+        Ok(()) => (),
+        Error(_) => return Error(1u32),
+    }
+    if let Some(next_at) = arg.follow_at {
+        let (entries, entry) = idle_session_entries()
+        let follow = ChainTriggerArg(key: arg.key + 1u64, value: arg.value + 10u64, follow_at: None)
+        match triggers.write(mut tx, h.triggers, entries, entry, follow, At(next_at)) {
+            Ok(_) => (),
+            Error(_) => return Error(2u32),
+        }
+    }
+    Ok(arg.value)
+}
+
+fn idle_session_place(mut r: Registry[(), IdleSessionTables]) -> Result[(), RegisterError] {
+    transact_recovered(mut r, idle_session_trigger_entry, 65536u64, DEFAULT_STEPS)?;
+    use_trigger_tables(mut r, idle_session_select_triggers)
+    Ok(())
+}
+
+fn idle_session_room() -> u64 {
+    let Error(refused) = (bound bytes 18446744073709551615u64 {}) else {
+        fail("expected finite budget in runner idle law")
+    }
+    refused.available
+}
+
+fn idle_session_lock_free(d: Dir, path: String) -> bool waits {
+    let mut f = result.unwrap(host.open(d, path, Read))
+    let free = result.unwrap(host.try_lock(mut f))
+    if free {
+        let _ = host.unlock(mut f)
+    }
+    result.unwrap(host.close(take f))
+    free
+}
+
+@test
+fn runner_directory_idle_preserves_pending_deadline_and_wakes_on_demand(
+    d: Dir,
+    tasks: Tasks,
+    r: Random,
+    telemetry: Telemetry,
+) -> Result[(), ()] waits {
+    let mut parent_name = string.with_capacity(64)
+    let parent = result.unwrap(std.dir.create_temp(d, mut parent_name))
+    result.unwrap(std.dir.create_dir(parent, "sess-trigger"))
+    let start_ms = 1700000000000u64
+    let (clk, ticks0) = provide.clock(0u64, start_ms)
+    let mut ticks = take ticks0
+    let (entries, entry) = idle_session_entries()
+    let trigger_cfg = TriggerConfig(
+        entries: clone(entries),
+        author: store.Caller(issuer: 0u8, subject: list.new()),
+    )
+    let spec = result
+        .unwrap(directory_spec(
+        idle_session_place,
+        idle_session_schema,
+        1048576u64,
+        b"rev-1",
+        Some(take trigger_cfg),
+    ))
+    let opening = store.writer_opening(Directory, 67108864u64, store.default_settings())
+    let t1 = start_ms + 5000u64
+    let t2 = start_ms + 12000u64
+    let tel = head_telemetry(telemetry, r, 0u64)
+    result.unwrap(
+        bound bytes 134217728u64 {
+            let before = idle_session_room()
+            let mut session = result
+                .unwrap(open_directory_session(
+                arc.share(spec),
+                Subdir(parent, string.from("sess-trigger")),
+                opening,
+                true,
+                tasks,
+                clk,
+                r,
+            ))
+            // Schedule a chained trigger due at t1 -> schedules follow-up trigger at t2.
+            result
+                .unwrap(directory_session_write(
+                mut session,
+                tasks,
+                clk,
+                r,
+                scoped fn(mut db: store.Db, h: IdleSessionTables) -> Result[(), store.Error] waits {
+                    let ran = store.run(
+                        mut db,
+                        None,
+                        (store.copy_env(h), store.copy_env(entries), store.copy_env(entry), t1, t2),
+                        fn(mut tx, env) -> Result[(), triggers.Error] {
+                            let _ = triggers.write(
+                                mut tx,
+                                env.0.triggers,
+                                env.1,
+                                env.2,
+                                ChainTriggerArg(key: 1u64, value: 42u64, follow_at: Some(env.4)),
+                                At(env.3),
+                            )?
+                            Ok(())
+                        },
+                    )?
+                    let Committed(done) = ran else {
+                        fail("trigger schedule did not commit")
+                    }
+                    store.durable(mut db, done.ticket)
+                },
+            ))
+            let active_bytes = before - idle_session_room()
+            assert(directory_session_active(session))
+            assert(directory_session_next_due(session) == Some(t1))
+            // Deactivate: must discover and preserve t1 while releasing worker, FDs, and buffers.
+            let reported_due = result.unwrap(deactivate_directory_session(mut session))
+            assert(!directory_session_active(session))
+            assert(reported_due == Some(t1))
+            assert(directory_session_next_due(session) == Some(t1))
+            let idle_bytes = before - idle_session_room()
+            if active_bytes < 4194304u64 || idle_bytes >= 8192u64 {
+                fail(
+                    "idle runner session did not drop bytes: active=\(active_bytes) idle=\(idle_bytes)",
+                )
+            }
+            let probe = result.unwrap(host.open_dir(parent, "sess-trigger"))
+            assert(idle_session_lock_free(probe, "LOCK"))
+            drop(take probe)
+            // Before t1, wake_due_directory_session must NOT activate the session.
+            clock.set_wall(mut ticks, t1 - 1000u64)
+            let early = result
+                .unwrap(wake_due_directory_session(mut session, clk, tasks, r, None, tel))
+            assert(early == 0u64)
+            assert(!directory_session_active(session))
+            // At t1, wake_due_directory_session activates on demand, fires t1, and discovers t2.
+            clock.set_wall(mut ticks, t1)
+            let first_fired = result
+                .unwrap(wake_due_directory_session(mut session, clk, tasks, r, None, tel))
+            assert(first_fired == 1u64)
+            assert(directory_session_active(session))
+            assert(directory_session_next_due(session) == Some(t2))
+            // Deactivate again; pending deadline t2 survives across the second idle window.
+            let second_due = result.unwrap(deactivate_directory_session(mut session))
+            assert(!directory_session_active(session))
+            assert(second_due == Some(t2))
+            assert(directory_session_next_due(session) == Some(t2))
+            // Foreground read while idle activates on demand and sees t1's durable effect.
+            let seen_first = result
+                .unwrap(directory_session_read(
+                mut session,
+                tasks,
+                clk,
+                r,
+                scoped fn(
+                    rd: store.Reader,
+                    snap: store.Snapshot,
+                    h: IdleSessionTables,
+                ) -> Result[Option[u64], store.Error] waits {
+                    store.get(rd, snap, h.values, 1u64)
+                },
+            ))
+            assert(seen_first == Some(42u64))
+            // Deactivate, advance to t2, wake on demand, and verify chained trigger settled.
+            let _ = result.unwrap(deactivate_directory_session(mut session))
+            clock.set_wall(mut ticks, t2)
+            let second_fired = result
+                .unwrap(wake_due_directory_session(mut session, clk, tasks, r, None, tel))
+            assert(second_fired == 1u64)
+            assert(directory_session_next_due(session) == None)
+            let seen_second = result
+                .unwrap(directory_session_read(
+                mut session,
+                tasks,
+                clk,
+                r,
+                scoped fn(
+                    rd: store.Reader,
+                    snap: store.Snapshot,
+                    h: IdleSessionTables,
+                ) -> Result[Option[u64], store.Error] waits {
+                    store.get(rd, snap, h.values, 2u64)
+                },
+            ))
+            assert(seen_second == Some(52u64))
+            result.unwrap(close_directory_session(take session))
+        },
+    )
+    result.unwrap(std.dir.remove_all(d, parent_name))
+    Ok(())
+}
+
+@test
+fn runner_directory_idle_shared_spec_and_foreground_rw_cycles(
+    d: Dir,
+    tasks: Tasks,
+    r: Random,
+) -> Result[(), ()] waits {
+    let mut parent_name = string.with_capacity(64)
+    let parent = result.unwrap(std.dir.create_temp(d, mut parent_name))
+    let (clk, _) = provide.clock(0u64, 1700000000000u64)
+    let (entries, _) = idle_session_entries()
+    let spec = result
+        .unwrap(directory_spec(
+        idle_session_place,
+        idle_session_schema,
+        1048576u64,
+        b"rev-shared",
+        Some(TriggerConfig(
+            entries: take entries,
+            author: store.Caller(issuer: 0u8, subject: list.new()),
+        )),
+    ))
+    let opening = store.writer_opening(Directory, 67108864u64, store.default_settings())
+    // 8 idle sessions sharing ONE Arc[DirectorySpec] inside a 32 MiB budget that cannot hold
+    // 8 active Directory writers simultaneously.
+    result.unwrap(
+        bound bytes 33554432u64 {
+            let base = idle_session_room()
+            let mut sessions: List[DirectorySession[(), IdleSessionTables]] = list.new()
+            for i in 0u64 .. 8u64 {
+                let name = "s-\(i)"
+                result.unwrap(std.dir.create_dir(parent, name))
+                let mut s = result
+                    .unwrap(open_directory_session(
+                    arc.share(spec),
+                    Subdir(parent, string.from(name)),
+                    opening,
+                    true,
+                    tasks,
+                    clk,
+                    r,
+                ))
+                result
+                    .unwrap(directory_session_write(
+                    mut s,
+                    tasks,
+                    clk,
+                    r,
+                    scoped fn(
+                        mut db: store.Db,
+                        h: IdleSessionTables,
+                    ) -> Result[(), store.Error] waits {
+                        let ran = store.run(
+                            mut db,
+                            None,
+                            (store.copy_env(h), i),
+                            fn(mut tx, env) -> Result[(), store.Error] {
+                                store.put(mut tx, env.0.values, 0u64, env.1 * 100u64)
+                            },
+                        )?
+                        let Committed(done) = ran else {
+                            fail("shared spec seed failed")
+                        }
+                        store.durable(mut db, done.ticket)
+                    },
+                ))
+                let _ = result.unwrap(deactivate_directory_session(mut s))
+                assert(!directory_session_active(s))
+                let probe = result.unwrap(host.open_dir(parent, name))
+                assert(idle_session_lock_free(probe, "LOCK"))
+                drop(take probe)
+                list.push(mut sessions, take s)
+            }
+            let total_idle = base - idle_session_room()
+            if total_idle >= 32768u64 {
+                fail("8 idle sessions sharing one spec retained \(total_idle) B (>= 32 KiB)")
+            }
+            // Repeated foreground write -> deactivate -> read cycles across all 8 sessions.
+            for idx in 0u64 .. 8u64 {
+                let mut s = option.unwrap(list.pop(mut sessions))
+                let i = 7u64 - idx
+                result
+                    .unwrap(directory_session_write(
+                    mut s,
+                    tasks,
+                    clk,
+                    r,
+                    scoped fn(
+                        mut db: store.Db,
+                        h: IdleSessionTables,
+                    ) -> Result[(), store.Error] waits {
+                        let ran = store.run(
+                            mut db,
+                            None,
+                            (store.copy_env(h), i),
+                            fn(mut tx, env) -> Result[(), store.Error] {
+                                let prior = store.fetch(tx, env.0.values, 0u64)?
+                                if prior != Some(env.1 * 100u64) {
+                                    return Error(Missing("prior session value"))
+                                }
+                                store.put(mut tx, env.0.values, 0u64, env.1 * 100u64 + 1u64)
+                            },
+                        )?
+                        let Committed(done) = ran else {
+                            fail("foreground update failed")
+                        }
+                        store.durable(mut db, done.ticket)
+                    },
+                ))
+                let _ = result.unwrap(deactivate_directory_session(mut s))
+                let final_val = result
+                    .unwrap(directory_session_read(
+                    mut s,
+                    tasks,
+                    clk,
+                    r,
+                    scoped fn(
+                        rd: store.Reader,
+                        snap: store.Snapshot,
+                        h: IdleSessionTables,
+                    ) -> Result[Option[u64], store.Error] waits {
+                        store.get(rd, snap, h.values, 0u64)
+                    },
+                ))
+                assert(final_val == Some(i * 100u64 + 1u64))
+                let _ = result.unwrap(deactivate_directory_session(mut s))
+                result.unwrap(close_directory_session(take s))
+            }
+        },
+    )
+    result.unwrap(std.dir.remove_all(d, parent_name))
+    Ok(())
+}

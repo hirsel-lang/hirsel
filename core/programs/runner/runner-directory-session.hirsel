@@ -1,0 +1,361 @@
+// On-demand Directory sessions with shared immutable schema/registry
+// descriptions and pending-deadline discovery across idle <-> active
+// transitions (RUNNER-SPEC §14.4a).
+
+/// Shared, immutable schema and registry description for on-demand Directory
+/// sessions. One `Arc[DirectorySpec[G, H]]` can be shared across arbitrarily
+/// many idle sessions without retaining per-session registries, bound handles,
+/// or live Store writers.
+pub opaque type DirectorySpec[G: send, H: shareable + inert + send]: shareable + send {
+    place: StaticFn[fn(mut Registry[G, H]) -> Result[(), RegisterError]],
+    schema: StaticFn[fn(mut store.Declare) -> Result[H, store.Error]],
+    n_place: u64,
+    revision: Bytes,
+    triggers: Option[TriggerConfig],
+}
+
+/// Validate and build a shared, immutable `DirectorySpec` once for reuse across
+/// idle and active Directory sessions.
+pub fn directory_spec[G: send, H: shareable + inert + send](
+    place: StaticFn[fn(mut Registry[G, H]) -> Result[(), RegisterError]],
+    schema: StaticFn[fn(mut store.Declare) -> Result[H, store.Error]],
+    n_place: u64,
+    take revision: Bytes,
+    take trigger_config: Option[TriggerConfig],
+) -> Result[Arc[DirectorySpec[G, H]], RegisterError] {
+    // Validate the place registration once upfront, then drop the temporary Registry.
+    let _ = placed(place, n_place)?
+    Ok(arc
+        .new(DirectorySpec(
+        place,
+        schema,
+        n_place,
+        revision: take revision,
+        triggers: take trigger_config,
+    )))
+}
+
+type DirectorySessionActive[G: send, H: shareable + inert + send] {
+    db: store.Db,
+    handles: H,
+    registry: Registry[G, H],
+}
+
+/// A Runner-managed Directory session that releases its Store writer, open FDs,
+/// journal buffers, handles, and per-session Registry while idle, while keeping
+/// its durable `IdleDirectory` locator, shared `Arc[DirectorySpec]`, and
+/// discovered `next_due` pending trigger deadline intact across idle <-> active cycles.
+/// Active state is boxed so idle sessions in collections pay zero inline `Db`/`Registry` size.
+pub opaque type DirectorySession[G: send, H: shareable + inert + send] {
+    spec: Arc[DirectorySpec[G, H]],
+    idle: store.IdleDirectory,
+    next_due: Option[u64],
+    active: Option[Box[DirectorySessionActive[G, H]]],
+}
+
+fn open_directory_locator(locator: store.DirectoryLocator) -> Result[Dir, store.Error] waits {
+    match locator {
+        DirectDir(d) => Ok(d),
+        Subdir(parent, path) => match host.open_dir(parent, path) {
+            Ok(d) => Ok(d),
+            Error(e) => Error(Io(e)),
+        },
+    }
+}
+
+fn discover_session_due[G: send, H: shareable + inert + send](
+    db: store.Db,
+    reg: Registry[G, H],
+    handles: H,
+) -> Result[Option[u64], store.Error] waits {
+    match registry_tables(reg, handles) {
+        Some(tables) => next_trigger_due(db, tables),
+        None => Ok(None),
+    }
+}
+
+/// Open a new or existing Directory session in the active state, binding its
+/// shared schema and place registration and discovering its initial `next_due`.
+pub fn open_directory_session[G: send, H: shareable + inert + send](
+    spec: Arc[DirectorySpec[G, H]],
+    take locator: store.DirectoryLocator,
+    opening: store.Opening,
+    migrate: bool,
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+) -> Result[DirectorySession[G, H], OpenError] waits {
+    if let Directory = opening.kind {} else {
+        return Error(Store(Unsupported(1)))
+    }
+    let dir = open_directory_locator(locator) ?=> Store
+    let mut db = store.open(tasks, dir, clock, random, opening) ?=> Store
+    let store_id = store.identity(db)
+    let idle = match store.idle_from_opening(DirectDir(dir), store_id, opening) {
+        Ok(take idle) => take idle,
+        Error(take problem) => {
+            let _ = close_store(take db)
+            return Error(Store(take problem))
+        },
+    }
+    let mode: store.Mode = if migrate {
+        Migrate
+    } else {
+        Open
+    }
+    let handles = match store.bind_declaration(mut db, mode, code.callable(spec.schema)) {
+        Ok(take bound) => take bound,
+        Error(take problem) => {
+            let _ = close_store(take db)
+            return Error(Store(take problem))
+        },
+    }
+    let registry = match placed(spec.place, spec.n_place) {
+        Ok(take reg) => take reg,
+        Error(take problem) => {
+            let _ = close_store(take db)
+            return Error(Place(take problem))
+        },
+    }
+    let next_due = match discover_session_due(db, registry, handles) {
+        Ok(due) => due,
+        Error(take problem) => {
+            let _ = close_store(take db)
+            return Error(Store(take problem))
+        },
+    }
+    Ok(DirectorySession(
+        spec: arc.share(spec),
+        idle: take idle,
+        next_due,
+        active: Some(box
+            .new(DirectorySessionActive(
+            db: take db,
+            handles: take handles,
+            registry: take registry,
+        ))),
+    ))
+}
+
+/// Construct an already-idle `DirectorySession` from a durable `IdleDirectory`,
+/// shared `DirectorySpec`, and known `next_due` deadline without opening files.
+pub fn dormant_directory_session[G: send, H: shareable + inert + send](
+    spec: Arc[DirectorySpec[G, H]],
+    take idle: store.IdleDirectory,
+    next_due: Option[u64],
+) -> DirectorySession[G, H] {
+    DirectorySession(spec: arc.share(spec), idle: take idle, next_due, active: None)
+}
+
+/// True when the session currently holds an active Directory writer.
+pub fn directory_session_active[G: send, H: shareable + inert + send](
+    session: DirectorySession[G, H],
+) -> bool {
+    option.is_some(session.active)
+}
+
+/// The `StoreId` pinned by this session.
+pub fn directory_session_store_id[G: send, H: shareable + inert + send](
+    session: DirectorySession[G, H],
+) -> store.StoreId {
+    store.idle_store_id(session.idle)
+}
+
+/// Earliest discovered pending trigger deadline in wall milliseconds, retained
+/// across idle deactivation so callers can schedule wakes without activating.
+pub fn directory_session_next_due[G: send, H: shareable + inert + send](
+    session: DirectorySession[G, H],
+) -> Option[u64] {
+    session.next_due
+}
+
+/// Deactivate the session to idle, recording its earliest pending trigger
+/// deadline and releasing its Store writer, open FDs, journal buffers, handles,
+/// and per-session Registry. Idempotent when already idle.
+pub fn deactivate_directory_session[G: send, H: shareable + inert + send](
+    mut session: DirectorySession[G, H],
+) -> Result[Option[u64], OpenError] waits {
+    let Some(take boxed) = replace(mut session.active, None) else {
+        return Ok(session.next_due)
+    }
+    let DirectorySessionActive(
+        db: take db,
+        handles: take handles,
+        registry: take reg,
+    ) = box.unbox(take boxed)
+    let due_result = discover_session_due(db, reg, handles)
+    drop(take handles)
+    drop(take reg)
+    let idle = store.deactivate(take db) ?=> Store
+    session.idle = take idle
+    let due = due_result ?=> Store
+    session.next_due = due
+    Ok(due)
+}
+
+/// Ensure the session is active, activating its Directory writer and re-binding
+/// its shared schema and registry on demand if currently dormant.
+pub fn activate_directory_session[G: send, H: shareable + inert + send](
+    mut session: DirectorySession[G, H],
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+) -> Result[(), OpenError] waits {
+    if option.is_some(session.active) {
+        return Ok(())
+    }
+    let mut db = store.activate(session.idle, tasks, clock, random) ?=> Store
+    let handles = match store.bind_declaration(mut db, Open, code.callable(session.spec.schema)) {
+        Ok(take bound) => take bound,
+        Error(take problem) => {
+            let _ = close_store(take db)
+            return Error(Store(take problem))
+        },
+    }
+    let registry = match placed(session.spec.place, session.spec.n_place) {
+        Ok(take reg) => take reg,
+        Error(take problem) => {
+            let _ = close_store(take db)
+            return Error(Place(take problem))
+        },
+    }
+    let next_due = match discover_session_due(db, registry, handles) {
+        Ok(due) => due,
+        Error(take problem) => {
+            let _ = close_store(take db)
+            return Error(Store(take problem))
+        },
+    }
+    session.next_due = next_due
+    session
+        .active = Some(box
+        .new(DirectorySessionActive(db: take db, handles: take handles, registry: take registry)))
+    Ok(())
+}
+
+/// Run a foreground read on the session, activating on demand if dormant.
+pub fn directory_session_read[G: send, H: shareable + inert + send, R](
+    mut session: DirectorySession[G, H],
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    body: scoped fn(store.Reader, store.Snapshot, H) -> Result[R, store.Error] waits,
+) -> Result[R, OpenError] waits {
+    activate_directory_session(mut session, tasks, clock, random)?
+    let Some(take boxed) = replace(mut session.active, None) else {
+        return Error(Store(Missing("active directory session")))
+    }
+    let active = box.unbox(take boxed)
+    let out = match store.reader(active.db) {
+        Ok(rd) => {
+            let snap = store.snapshot(active.db)
+            body(rd, snap, active.handles)
+        },
+        Error(take problem) => Error(take problem),
+    }
+    session.active = Some(box.new(take active))
+    let value = (take out) ?=> Store
+    Ok(take value)
+}
+
+/// Run a foreground write on the session, activating on demand if dormant and
+/// refreshing pending-deadline discovery afterward.
+pub fn directory_session_write[G: send, H: shareable + inert + send, R](
+    mut session: DirectorySession[G, H],
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    body: scoped fn(mut store.Db, H) -> Result[R, store.Error] waits,
+) -> Result[R, OpenError] waits {
+    activate_directory_session(mut session, tasks, clock, random)?
+    let Some(take boxed) = replace(mut session.active, None) else {
+        return Error(Store(Missing("active directory session")))
+    }
+    let mut active = box.unbox(take boxed)
+    let value_res = body(mut active.db, active.handles)
+    let due_res = match value_res {
+        Ok(_) => discover_session_due(active.db, active.registry, active.handles),
+        Error(_) => Ok(session.next_due),
+    }
+    session.active = Some(box.new(take active))
+    let value = (take value_res) ?=> Store
+    session.next_due = (take due_res) ?=> Store
+    Ok(take value)
+}
+
+/// Check pending-deadline discovery and wake the session on demand when a
+/// pending trigger is due at `clock`. If dormant and no trigger is due yet,
+/// returns `Ok(0)` without activating the Store.
+pub fn wake_due_directory_session[G: send, H: shareable + inert + send](
+    mut session: DirectorySession[G, H],
+    clock: Clock,
+    tasks: Tasks,
+    random: Random,
+    take attempts: Option[Sender[MintRequest[TriggerContext, G]]],
+    tel: HeadTelemetry,
+) -> Result[u64, OpenError] waits {
+    if option.is_none(session.active) {
+        match session.next_due {
+            None => return Ok(0u64),
+            Some(due) if host.wall_ms(clock) < due => return Ok(0u64),
+            Some(_) => (),
+        }
+        activate_directory_session(mut session, tasks, clock, random)?
+    }
+    let config = match session.spec.triggers {
+        Some(cfg) => clone(cfg),
+        None => TriggerConfig(
+            entries: triggers.empty_entries(),
+            author: store.Caller(issuer: 0u8, subject: list.new()),
+        ),
+    }
+    let Some(take boxed) = replace(mut session.active, None) else {
+        return Error(Store(Missing("active directory session")))
+    }
+    let DirectorySessionActive(
+        db: take db,
+        handles: take handles,
+        registry: take reg,
+    ) = box.unbox(take boxed)
+    let (
+        take post_db,
+        take post_reg,
+        take settled,
+    ) = run_due_triggers(
+        take db,
+        take reg,
+        handles,
+        take config,
+        session.spec.revision,
+        clock,
+        tasks,
+        take attempts,
+        tel,
+    )
+    let next_due = discover_session_due(post_db, post_reg, handles)
+    session
+        .active = Some(box
+        .new(DirectorySessionActive(
+        db: take post_db,
+        handles: take handles,
+        registry: take post_reg,
+    )))
+    let count = (take settled) ?=> Store
+    session.next_due = next_due ?=> Store
+    Ok(count)
+}
+
+/// Close the session cleanly, draining and closing its Store if active or
+/// dropping its locator if dormant.
+pub fn close_directory_session[G: send, H: shareable + inert + send](
+    take session: DirectorySession[G, H],
+) -> Result[(), OpenError] waits {
+    let DirectorySession(active: take active, ..) = take session
+    match take active {
+        Some(take boxed) => {
+            let DirectorySessionActive(db: take db, ..) = box.unbox(take boxed)
+            close_store(take db)
+        },
+        None => Ok(()),
+    }
+}

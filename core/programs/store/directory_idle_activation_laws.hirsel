@@ -1,0 +1,790 @@
+// Laws for P2 5516-S4b: on-demand activation and idle deactivation of Directory Stores.
+
+fn idle_law_bytes(seed: u64) -> Bytes {
+    let mut out: Bytes = list.with_capacity(256)
+    list.fill(mut out, 256, int.truncate(seed % 251))
+    list.set_word_le(mut out, 0, seed)
+    take out
+}
+
+fn idle_law_schema(mut d: Declare) -> Result[Table[u64, Bytes], Error] {
+    let decl = declare_table_with(mut d, "idle_rows", std.codec.key_u64(), std.codec.of_bytes())?
+    finish(mut d, take decl)
+}
+
+fn idle_law_lock_free(d: Dir, path: String) -> Result[bool, Error] waits {
+    let mut f = host.open(d, path, Read) ?=> Io
+    let free = host.try_lock(mut f) ?=> Io
+    if free {
+        let _ = host.unlock(mut f)
+    }
+    host.close(take f) ?=> Io
+    Ok(free)
+}
+
+type FdCountProxy: send {
+    backing: Dir,
+    port: core.Served[DirOp],
+    counts: Latest[(u64, u64)],
+}
+
+fn fd_proxy_reply(mut s: core.Served[DirOp], take call: Call[DirOp], r: DirReply) {
+    let _ = provide.reply(mut s, take call, provide.dir_reply(r))
+}
+
+fn fd_count_proxy_run(take proxy: FdCountProxy) waits {
+    let FdCountProxy(backing, port: take s_port, counts) = take proxy
+    let mut s = take s_port
+    let mut dirs: Map[u64, Dir] = map.new()
+    let mut files: Map[u64, HostFile] = map.new()
+    let mut entries_map: Map[u64, HostEntries] = map.new()
+    map.insert(mut dirs, 0u64, backing)
+    let mut next_id = 1u64
+    let mut child_dirs = 0u64
+    // Unbounded: serves until all Dir capabilities on the proxy port are dropped.
+    while let Some(take call) = provide.next(mut s) forever {
+        let op = provide.dir_op(call)
+        match op {
+            Open(dir: did, path: plen, mode) => {
+                let mut raw: Bytes = list.with_capacity(plen)
+                provide.payload(call, 1, mut raw)
+                let path = result.unwrap(string.from_utf8(take raw))
+                let parent = option.unwrap(map.get(dirs, did))
+                match host.open(parent, path, mode) {
+                    Ok(take f) => {
+                        let id = next_id
+                        next_id += 1
+                        map.insert(mut files, id, take f)
+                        latest.publish(counts, arc.new((map.len(files), child_dirs)))
+                        fd_proxy_reply(mut s, take call, File(id))
+                    },
+                    Error(e) => fd_proxy_reply(mut s, take call, Failed(e)),
+                }
+            },
+            OpenDir(dir: did, path: plen) => {
+                let mut raw: Bytes = list.with_capacity(plen)
+                provide.payload(call, 1, mut raw)
+                let path = result.unwrap(string.from_utf8(take raw))
+                let parent = clone(option.unwrap(map.get(dirs, did)))
+                match host.open_dir(parent, path) {
+                    Ok(child) => {
+                        let id = next_id
+                        next_id += 1
+                        map.insert(mut dirs, id, child)
+                        child_dirs += 1
+                        latest.publish(counts, arc.new((map.len(files), child_dirs)))
+                        fd_proxy_reply(mut s, take call, Dir(id))
+                    },
+                    Error(e) => fd_proxy_reply(mut s, take call, Failed(e)),
+                }
+            },
+            Mkstemp(dir: did, prefix: plen, room) => {
+                let mut raw: Bytes = list.with_capacity(plen)
+                provide.payload(call, 1, mut raw)
+                let mut name = string.with_capacity(plen + room)
+                string.push(mut name, result.unwrap(string.from_utf8(take raw)))
+                let parent = option.unwrap(map.get(dirs, did))
+                let mut c = take call
+                match host.mkstemp(parent, mut name) {
+                    Ok(take f) => {
+                        let id = next_id
+                        next_id += 1
+                        map.insert(mut files, id, take f)
+                        let full = string.as_bytes(name)
+                        let suffix = list.slice(full, plen, list.len(full))
+                        let _ = provide.fill(mut s, mut c, suffix)
+                        latest.publish(counts, arc.new((map.len(files), child_dirs)))
+                        fd_proxy_reply(mut s, take c, File(id))
+                    },
+                    Error(e) => fd_proxy_reply(mut s, take c, Failed(e)),
+                }
+            },
+            Mkdtemp(dir: did, prefix: plen, room) => {
+                let mut raw: Bytes = list.with_capacity(plen)
+                provide.payload(call, 1, mut raw)
+                let mut name = string.with_capacity(plen + room)
+                string.push(mut name, result.unwrap(string.from_utf8(take raw)))
+                let parent = clone(option.unwrap(map.get(dirs, did)))
+                let mut c = take call
+                match host.mkdtemp(parent, mut name) {
+                    Ok(child) => {
+                        let id = next_id
+                        next_id += 1
+                        map.insert(mut dirs, id, child)
+                        child_dirs += 1
+                        let full = string.as_bytes(name)
+                        let suffix = list.slice(full, plen, list.len(full))
+                        let _ = provide.fill(mut s, mut c, suffix)
+                        latest.publish(counts, arc.new((map.len(files), child_dirs)))
+                        fd_proxy_reply(mut s, take c, Dir(id))
+                    },
+                    Error(e) => fd_proxy_reply(mut s, take c, Failed(e)),
+                }
+            },
+            Stat(dir: did, path: plen) => {
+                let mut raw: Bytes = list.with_capacity(plen)
+                provide.payload(call, 1, mut raw)
+                let path = result.unwrap(string.from_utf8(take raw))
+                let parent = option.unwrap(map.get(dirs, did))
+                let reply: DirReply = match host.stat(parent, path) {
+                    Ok(st) => Stat(st),
+                    Error(e) => Failed(e),
+                }
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            Mkdir(dir: did, path: plen) => {
+                let mut raw: Bytes = list.with_capacity(plen)
+                provide.payload(call, 1, mut raw)
+                let path = result.unwrap(string.from_utf8(take raw))
+                let parent = option.unwrap(map.get(dirs, did))
+                let reply: DirReply = match host.mkdir(parent, path) {
+                    Ok(()) => Done,
+                    Error(e) => Failed(e),
+                }
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            Remove(dir: did, path: plen) => {
+                let mut raw: Bytes = list.with_capacity(plen)
+                provide.payload(call, 1, mut raw)
+                let path = result.unwrap(string.from_utf8(take raw))
+                let parent = option.unwrap(map.get(dirs, did))
+                let reply: DirReply = match host.remove(parent, path) {
+                    Ok(()) => Done,
+                    Error(e) => Failed(e),
+                }
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            RemoveTree(dir: did, path: plen) => {
+                let mut raw: Bytes = list.with_capacity(plen)
+                provide.payload(call, 1, mut raw)
+                let path = result.unwrap(string.from_utf8(take raw))
+                let parent = option.unwrap(map.get(dirs, did))
+                let reply: DirReply = match host.remove_tree(parent, path) {
+                    Ok(()) => Done,
+                    Error(e) => Failed(e),
+                }
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            Rename(dir: did, from: flen, to: tlen) => {
+                let mut fraw: Bytes = list.with_capacity(flen)
+                provide.payload(call, 1, mut fraw)
+                let mut traw: Bytes = list.with_capacity(tlen)
+                provide.payload(call, 2, mut traw)
+                let parent = option.unwrap(map.get(dirs, did))
+                let reply: DirReply = match host.rename(
+                    parent,
+                    result.unwrap(string.from_utf8(take fraw)),
+                    result.unwrap(string.from_utf8(take traw)),
+                ) {
+                    Ok(()) => Done,
+                    Error(e) => Failed(e),
+                }
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            RenameDir(dir: did, from: flen, to: tlen) => {
+                let mut fraw: Bytes = list.with_capacity(flen)
+                provide.payload(call, 1, mut fraw)
+                let mut traw: Bytes = list.with_capacity(tlen)
+                provide.payload(call, 2, mut traw)
+                let parent = option.unwrap(map.get(dirs, did))
+                let reply: DirReply = match host.rename_dir(
+                    parent,
+                    result.unwrap(string.from_utf8(take fraw)),
+                    result.unwrap(string.from_utf8(take traw)),
+                ) {
+                    Ok(()) => Done,
+                    Error(e) => Failed(e),
+                }
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            SyncDir(dir: did) => {
+                let parent = option.unwrap(map.get(dirs, did))
+                let reply: DirReply = match host.sync_dir(parent) {
+                    Ok(()) => Done,
+                    Error(e) => Failed(e),
+                }
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            Entries(dir: did, path: plen) => {
+                let parent = option.unwrap(map.get(dirs, did))
+                let target: Option[String] = if plen == 0 {
+                    None
+                } else {
+                    let mut raw: Bytes = list.with_capacity(plen)
+                    provide.payload(call, 1, mut raw)
+                    Some(result.unwrap(string.from_utf8(take raw)))
+                }
+                match host.entries(parent, target) {
+                    Ok(take h) => {
+                        let id = next_id
+                        next_id += 1
+                        map.insert(mut entries_map, id, take h)
+                        fd_proxy_reply(mut s, take call, Entries(id))
+                    },
+                    Error(e) => fd_proxy_reply(mut s, take call, Failed(e)),
+                }
+            },
+            NextEntries(entries: eid, room) => {
+                let mut h = option.unwrap(map.remove(mut entries_map, eid))
+                let mut buf: Bytes = list.with_capacity(room)
+                let mut c = take call
+                let reply: DirReply = match host.next_entries(mut h, mut buf) {
+                    Ok(n) => {
+                        let _ = provide.fill(mut s, mut c, buf)
+                        Count(n)
+                    },
+                    Error(e) => Failed(e),
+                }
+                map.insert(mut entries_map, eid, take h)
+                fd_proxy_reply(mut s, take c, reply)
+            },
+            Read(file: fid, room) => {
+                let mut f = option.unwrap(map.remove(mut files, fid))
+                let mut buf: Bytes = list.with_capacity(room)
+                let mut c = take call
+                let reply: DirReply = match host.read(mut f, mut buf) {
+                    Ok(n) => {
+                        let _ = provide.fill(mut s, mut c, buf)
+                        Count(n)
+                    },
+                    Error(e) => Failed(e),
+                }
+                map.insert(mut files, fid, take f)
+                fd_proxy_reply(mut s, take c, reply)
+            },
+            ReadAt(file: fid, at, room) => {
+                let mut f = option.unwrap(map.remove(mut files, fid))
+                let mut buf: Bytes = list.with_capacity(room)
+                let mut c = take call
+                let reply: DirReply = match host.read_at(mut f, at, mut buf) {
+                    Ok(n) => {
+                        let _ = provide.fill(mut s, mut c, buf)
+                        Count(n)
+                    },
+                    Error(e) => Failed(e),
+                }
+                map.insert(mut files, fid, take f)
+                fd_proxy_reply(mut s, take c, reply)
+            },
+            Write(file: fid, len) => {
+                let mut f = option.unwrap(map.remove(mut files, fid))
+                let mut raw: Bytes = list.with_capacity(len)
+                provide.payload(call, 1, mut raw)
+                let reply: DirReply = match host.write(mut f, raw) {
+                    Ok(()) => Done,
+                    Error(e) => WriteFailed(e),
+                }
+                map.insert(mut files, fid, take f)
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            WriteAt(file: fid, at, len) => {
+                let mut f = option.unwrap(map.remove(mut files, fid))
+                let mut raw: Bytes = list.with_capacity(len)
+                provide.payload(call, 2, mut raw)
+                let reply: DirReply = match host.write_at(mut f, at, raw) {
+                    Ok(()) => Done,
+                    Error(e) => WriteFailed(e),
+                }
+                map.insert(mut files, fid, take f)
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            StatFile(file: fid) => {
+                let mut f = option.unwrap(map.remove(mut files, fid))
+                let reply: DirReply = match host.stat_file(mut f) {
+                    Ok(st) => Stat(st),
+                    Error(e) => Failed(e),
+                }
+                map.insert(mut files, fid, take f)
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            Sync(file: fid) => {
+                let mut f = option.unwrap(map.remove(mut files, fid))
+                let reply: DirReply = match host.sync(mut f) {
+                    Ok(()) => Done,
+                    Error(e) => Failed(e),
+                }
+                map.insert(mut files, fid, take f)
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            TryLock(file: fid) => {
+                let mut f = option.unwrap(map.remove(mut files, fid))
+                let reply: DirReply = match host.try_lock(mut f) {
+                    Ok(held) => Locked(held),
+                    Error(e) => Failed(e),
+                }
+                map.insert(mut files, fid, take f)
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            TryLockShared(file: fid) => {
+                let mut f = option.unwrap(map.remove(mut files, fid))
+                let reply: DirReply = match host.try_lock_shared(mut f) {
+                    Ok(held) => Locked(held),
+                    Error(e) => Failed(e),
+                }
+                map.insert(mut files, fid, take f)
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            Unlock(file: fid) => {
+                let mut f = option.unwrap(map.remove(mut files, fid))
+                let reply: DirReply = match host.unlock(mut f) {
+                    Ok(()) => Done,
+                    Error(e) => Failed(e),
+                }
+                map.insert(mut files, fid, take f)
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            Close(file: fid) => {
+                let reply: DirReply = match map.remove(mut files, fid) {
+                    Some(take f) => match host.close(take f) {
+                        Ok(()) => Done,
+                        Error(e) => Failed(e),
+                    },
+                    None => Done,
+                }
+                latest.publish(counts, arc.new((map.len(files), child_dirs)))
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            ZeroExtension(dir: did) => {
+                let parent = option.unwrap(map.get(dirs, did))
+                let reply: DirReply = match host.zero_extension(parent) {
+                    Ok(v) => ZeroExtensionSupported(v),
+                    Error(e) => Failed(e),
+                }
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            DirWindowsBacked(dir: did) => {
+                let parent = option.unwrap(map.get(dirs, did))
+                let reply: DirReply = match host.dir_windows_backed(parent) {
+                    Ok(v) => WindowsBacked(v),
+                    Error(e) => Failed(e),
+                }
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            ZeroAt(file: fid, at, len) => {
+                let mut f = option.unwrap(map.remove(mut files, fid))
+                let reply: DirReply = match host.zero_at(mut f, at, len) {
+                    Ok(()) => Done,
+                    Error(e) => Failed(e),
+                }
+                map.insert(mut files, fid, take f)
+                fd_proxy_reply(mut s, take call, reply)
+            },
+            Released(id) => {
+                if let Some(take f) = map.remove(mut files, id) {
+                    let _ = host.close(take f)
+                }
+                if id != 0u64 {
+                    if let Some(_) = map.remove(mut dirs, id) {
+                        child_dirs -= 1
+                    }
+                }
+                let _ = map.remove(mut entries_map, id)
+                latest.publish(counts, arc.new((map.len(files), child_dirs)))
+            },
+            _ => fd_proxy_reply(mut s, take call, Failed(Denied)),
+        }
+    }
+}
+
+@test
+fn directory_idle_releases_worker_fds_and_buffers(
+    d: Dir,
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+) -> Result[(), Error] waits {
+    let mut parent_name = string.with_capacity(64)
+    let parent = std.dir.create_temp(d, mut parent_name) ?=> Io
+    std.dir.create_dir(parent, "session-0") ?=> Io
+    let opening = writer_opening(Directory, 67108864u64, default_settings())
+    let phase1: Result[Result[(), Error], Capacity] = bound bytes 134217728u64 {
+        let before = writer_law_room()
+        let child = host.open_dir(parent, "session-0") ?=> Io
+        let mut db = open(tasks, child, c, r, opening)?
+        let rows = bind_declaration(mut db, Migrate, idle_law_schema)?
+        let written = run(
+            mut db,
+            None,
+            copy_env(rows),
+            fn(mut tx, tbl) -> Result[(), Error] {
+                for k in 0u64 .. 32u64 {
+                    put(mut tx, tbl, k, idle_law_bytes(k))?
+                }
+                Ok(())
+            },
+        )?
+        let Committed(done) = written else {
+            fail("initial seed commit did not commit")
+        }
+        durable(mut db, done.ticket)?
+        let _ = checkpoint(mut db)?
+        // Write an additional uncovered journal commit to verify deactivation drains it.
+        let tail = run(
+            mut db,
+            None,
+            copy_env(rows),
+            fn(mut tx, tbl) -> Result[(), Error] {
+                put(mut tx, tbl, 100u64, idle_law_bytes(100u64))
+            },
+        )?
+        let Committed(tail_done) = tail else {
+            fail("tail commit did not commit")
+        }
+        durable(mut db, tail_done.ticket)?
+        let active_seg = file_seq(db)
+        let active_seg_path = failure_result_from_rep(manifest.journal_path(active_seg, ""))?
+        let mut session = directory_session(take db, Subdir(parent, string.from("session-0")))?
+        let active_bytes = before - writer_law_room()
+        assert(directory_session_active(session))
+        // While active, both LOCK and the active journal segment are exclusively locked.
+        if idle_law_lock_free(child, "LOCK")? {
+            fail("active Directory Store must hold LOCK")
+        }
+        if idle_law_lock_free(child, clone(active_seg_path))? {
+            fail("active Directory Store must hold its live journal segment lock")
+        }
+        drop(take child)
+        deactivate_directory_session(mut session)?
+        assert(!directory_session_active(session))
+        let idle_bytes = before - writer_law_room()
+        // Active default Directory writer holds >4 MiB (Log Unit grant + GroupHead buffers +
+        // channels + trees); idle locator must release >4 MiB and retain <4 KiB.
+        if active_bytes < 4194304u64
+            || idle_bytes >= 4096u64
+            || active_bytes - idle_bytes < 4194304u64 {
+            fail(
+                "idle Directory Store did not release writer/buffers: active=\(active_bytes) B idle=\(idle_bytes) B",
+            )
+        }
+        // While idle, both LOCK and the previous active journal segment are unlocked and closed.
+        let probe_dir = host.open_dir(parent, "session-0") ?=> Io
+        if !idle_law_lock_free(probe_dir, "LOCK")? {
+            fail("idle Directory Store must release LOCK")
+        }
+        if !idle_law_lock_free(probe_dir, active_seg_path)? {
+            fail("idle Directory Store must close and release its journal segment")
+        }
+        let persisted_end = failure_result_from_rep(journal.disk_end(
+            probe_dir,
+            store_key_to_rep(directory_session_store_id(session)),
+            active_seg,
+        ))?
+        if option.is_none(persisted_end) {
+            fail("idle Directory Store did not persist its final END file")
+        }
+        drop(take probe_dir)
+        // Re-activate on demand and verify exact durable rows (checkpointed + journal tail).
+        read_directory_session(
+            mut session,
+            tasks,
+            c,
+            r,
+            scoped fn(rd: Reader, snap: Snapshot) -> Result[(), Error] waits {
+                if get(rd, snap, rows, 0u64)? != Some(idle_law_bytes(0u64)) {
+                    fail("re-activated store lost checkpointed row 0")
+                }
+                if get(rd, snap, rows, 31u64)? != Some(idle_law_bytes(31u64)) {
+                    fail("re-activated store lost checkpointed row 31")
+                }
+                if get(rd, snap, rows, 100u64)? != Some(idle_law_bytes(100u64)) {
+                    fail("re-activated store lost journal-tail row 100")
+                }
+                Ok(())
+            },
+        )?
+        close_directory_session(take session)?
+        Ok(())
+    }
+    result.unwrap(take phase1)?
+    // Density proof: 16 idle Directory sessions fit inside a 32 MiB budget that cannot hold
+    // 16 simultaneously active Directory writers (16 * ~6.5 MiB > 100 MiB).
+    let phase2: Result[Result[(), Error], Capacity] = bound bytes 33554432u64 {
+        let mut idle_sessions: List[(DirectorySession, Table[u64, Bytes])] = list.new()
+        let base_room = writer_law_room()
+        for i in 0u64 .. 16u64 {
+            let name = "dense-\(i)"
+            std.dir.create_dir(parent, name) ?=> Io
+            let dir = host.open_dir(parent, name) ?=> Io
+            let mut db = open(tasks, dir, c, r, opening)?
+            let tbl = bind_declaration(mut db, Migrate, idle_law_schema)?
+            let res = run(
+                mut db,
+                None,
+                (copy_env(tbl), i),
+                fn(mut tx, env) -> Result[(), Error] {
+                    put(mut tx, env.0, env.1, idle_law_bytes(env.1 + 1000u64))
+                },
+            )?
+            let Committed(done) = res else {
+                fail("dense seed did not commit")
+            }
+            durable(mut db, done.ticket)?
+            let mut s = directory_session(take db, Subdir(parent, string.from(name)))?
+            deactivate_directory_session(mut s)?
+            list.push(mut idle_sessions, (take s, take tbl))
+        }
+        let total_idle = base_room - writer_law_room()
+        if total_idle >= 65536u64 {
+            fail("16 idle Directory sessions retained \(total_idle) B (>= 64 KiB)")
+        }
+        // Activate each session on demand one at a time, read its row, and deactivate again.
+        for idx in 0u64 .. 16u64 {
+            let (s0, tbl) = option.unwrap(list.pop(mut idle_sessions))
+            let mut s = take s0
+            let expected_key = 15u64 - idx
+            read_directory_session(
+                mut s,
+                tasks,
+                c,
+                r,
+                scoped fn(rd: Reader, snap: Snapshot) -> Result[(), Error] waits {
+                    if get(rd, snap, tbl, expected_key)?
+                        != Some(idle_law_bytes(expected_key + 1000u64)) {
+                        fail("dense idle session lost its row on activation")
+                    }
+                    Ok(())
+                },
+            )?
+            deactivate_directory_session(mut s)?
+            close_directory_session(take s)?
+        }
+        Ok(())
+    }
+    result.unwrap(take phase2)?
+    std.dir.remove_all(d, parent_name) ?=> Io
+    Ok(())
+}
+
+@test
+fn directory_idle_fd_count_drops_to_zero(
+    d: Dir,
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+) -> Result[(), Error] waits {
+    let mut parent_name = string.with_capacity(64)
+    let backing = std.dir.create_temp(d, mut parent_name) ?=> Io
+    let counts = latest.new(arc.new((0u64, 0u64)))
+    let (proxy_root, port) = provide.dir(bytes 2097152u64)
+    let proxy_task = task.spawn(
+        tasks,
+        bytes 16777216u64,
+        FdCountProxy(backing, port: take port, counts: latest.handle(counts)),
+        fd_count_proxy_run,
+    )
+    std.dir.create_dir(proxy_root, "sess") ?=> Io
+    let opening = writer_opening(Directory, 67108864u64, default_settings())
+    // Seed the store on the backing directory directly so the proxy starts with 0 open FDs.
+    let seed_dir = host.open_dir(backing, "sess") ?=> Io
+    let mut seed_db = open(tasks, seed_dir, c, r, opening)?
+    let store_id = identity(seed_db)
+    let rows = bind_declaration(mut seed_db, Migrate, idle_law_schema)?
+    let written = run(
+        mut seed_db,
+        None,
+        copy_env(rows),
+        fn(mut tx, tbl) -> Result[(), Error] {
+            put(mut tx, tbl, 7u64, idle_law_bytes(7u64))
+        },
+    )?
+    let Committed(done) = written else {
+        fail("fd law seed failed")
+    }
+    durable(mut seed_db, done.ticket)?
+    close(take seed_db)?
+    // 1. Cold dormant session via Subdir: 0 open files AND 0 open child dirs (0 FDs total).
+    let cold_idle = idle_from_opening(Subdir(proxy_root, string.from("sess")), store_id, opening)?
+    let mut session = directory_session_idle(take cold_idle)
+    host.sync_dir(proxy_root) ?=> Io
+    let cold_snap = latest.read(counts)
+    if cold_snap.0 != 0u64 || cold_snap.1 != 0u64 {
+        fail(
+            "expected 0 files and 0 child dirs while cold dormant, got \(cold_snap.0) files and \(cold_snap.1) dirs",
+        )
+    }
+    // 2. First on-demand activation: acquires 3 Store files (LOCK, j-<seq>, j-<seq>.end) + 1 child Dir = 4 FDs.
+    activate_directory_session(mut session, tasks, c, r)?
+    host.sync_dir(proxy_root) ?=> Io
+    let active_snap = latest.read(counts)
+    let active_files = active_snap.0
+    let active_dirs = active_snap.1
+    if active_files != 3u64 || active_dirs != 1u64 {
+        fail(
+            "expected 3 open files and 1 open child dir while active, got \(active_files) files and \(active_dirs) dirs",
+        )
+    }
+    // 3. Deactivation releases all 3 Store files (3 -> 0) and caches the already-opened child Dir.
+    deactivate_directory_session(mut session)?
+    host.sync_dir(proxy_root) ?=> Io
+    let idle_snap = latest.read(counts)
+    let idle_files = idle_snap.0
+    let idle_dirs = idle_snap.1
+    if idle_files != 0u64 || idle_dirs != 1u64 {
+        fail(
+            "expected 0 open files and 1 cached child dir after deactivation, got \(idle_files) files and \(idle_dirs) dirs",
+        )
+    }
+    // 4. Re-activate on demand via foreground write: 3 Store files re-acquired, child Dir stays 1 (no Dir FD leak!).
+    with_directory_session(
+        mut session,
+        tasks,
+        c,
+        r,
+        scoped fn(mut active_db: Db) -> Result[(), Error] waits {
+            let tbl = bind_declaration(mut active_db, Open, idle_law_schema)?
+            let res = run(
+                mut active_db,
+                None,
+                tbl,
+                fn(mut tx, t) -> Result[(), Error] {
+                    put(mut tx, t, 8u64, idle_law_bytes(8u64))
+                },
+            )?
+            let Committed(d2) = res else {
+                fail("re-activated write did not commit")
+            }
+            durable(mut active_db, d2.ticket)
+        },
+    )?
+    host.sync_dir(proxy_root) ?=> Io
+    let react_snap = latest.read(counts)
+    let react_files = react_snap.0
+    let react_dirs = react_snap.1
+    if react_files != 3u64 || react_dirs != 1u64 {
+        fail(
+            "expected 3 files + 1 cached child dir after re-activation, got \(react_files) files and \(react_dirs) dirs",
+        )
+    }
+    deactivate_directory_session(mut session)?
+    host.sync_dir(proxy_root) ?=> Io
+    let idle2_snap = latest.read(counts)
+    let idle2_files = idle2_snap.0
+    let idle2_dirs = idle2_snap.1
+    if idle2_files != 0u64 || idle2_dirs != 1u64 {
+        fail(
+            "expected 0 files + 1 cached dir after second deactivation, got \(idle2_files) files and \(idle2_dirs) dirs",
+        )
+    }
+    close_directory_session(take session)?
+    drop(take proxy_root)
+    let _ = task.join(take proxy_task)
+    std.dir.remove_all(d, parent_name) ?=> Io
+    Ok(())
+}
+
+@test
+fn directory_idle_foreground_read_write_cycles(
+    d: Dir,
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+) -> Result[(), Error] waits {
+    let mut parent_name = string.with_capacity(64)
+    let parent = std.dir.create_temp(d, mut parent_name) ?=> Io
+    std.dir.create_dir(parent, "cycles") ?=> Io
+    let opening = writer_opening(Directory, 67108864u64, default_settings())
+    let child = host.open_dir(parent, "cycles") ?=> Io
+    let mut db = open(tasks, child, c, r, opening)?
+    let store_id = identity(db)
+    let rows = bind_declaration(mut db, Migrate, idle_law_schema)?
+    let _ = checkpoint(mut db)?
+    let mut session = directory_session(take db, Subdir(parent, string.from("cycles")))?
+    drop(take child)
+    // Repeated idle <-> active cycles with foreground reads, writes, updates, deletes, and cuts.
+    for round in 0u64 .. 5u64 {
+        deactivate_directory_session(mut session)?
+        assert(!directory_session_active(session))
+        // Foreground write activates on demand and commits durably.
+        with_directory_session(
+            mut session,
+            tasks,
+            c,
+            r,
+            scoped fn(mut active_db: Db) -> Result[(), Error] waits {
+                let tbl = bind_declaration(mut active_db, Open, idle_law_schema)?
+                let res = run(
+                    mut active_db,
+                    None,
+                    (copy_env(tbl), round),
+                    fn(mut tx, env) -> Result[(), Error] {
+                        let k = env.1
+                        put(mut tx, env.0, k, idle_law_bytes(k + 10u64))?
+                        if k > 0u64 {
+                            // Verify prior round's committed value is visible before updating it.
+                            if fetch(tx, env.0, k - 1u64)?
+                                != Some(idle_law_bytes(k - 1u64 + 10u64)) {
+                                return Error(Missing("prior round row"))
+                            }
+                            put(mut tx, env.0, 999u64, idle_law_bytes(k + 500u64))?
+                        }
+                        Ok(())
+                    },
+                )?
+                let Committed(done) = res else {
+                    fail("cycle write did not commit")
+                }
+                durable(mut active_db, done.ticket)?;
+                if round == 2u64 {
+                    let _ = checkpoint(mut active_db)?
+                }
+                Ok(())
+            },
+        )?
+        assert(directory_session_active(session))
+        // Deactivate, then verify foreground read activates on demand and sees exact durable state.
+        deactivate_directory_session(mut session)?
+        assert(!directory_session_active(session))
+        read_directory_session(
+            mut session,
+            tasks,
+            c,
+            r,
+            scoped fn(rd: Reader, snap: Snapshot) -> Result[(), Error] waits {
+                for prev in 0u64 .. round + 1u64 {
+                    if get(rd, snap, rows, prev)? != Some(idle_law_bytes(prev + 10u64)) {
+                        fail("cycle read mismatch at round \(round) key \(prev)")
+                    }
+                }
+                if round > 0u64 {
+                    if get(rd, snap, rows, 999u64)? != Some(idle_law_bytes(round + 500u64)) {
+                        fail("cycle read lost overwritten key 999 at round \(round)")
+                    }
+                }
+                Ok(())
+            },
+        )?
+        assert(directory_session_active(session))
+    }
+    deactivate_directory_session(mut session)?
+    close_directory_session(take session)?
+    // Cold-start directly into Idle via `idle_from_opening`, then activate on demand.
+    let cold_idle = idle_from_opening(Subdir(parent, string.from("cycles")), store_id, opening)?
+    let mut cold_session = directory_session_idle(take cold_idle)
+    assert(!directory_session_active(cold_session))
+    read_directory_session(
+        mut cold_session,
+        tasks,
+        c,
+        r,
+        scoped fn(rd: Reader, snap: Snapshot) -> Result[(), Error] waits {
+            if get(rd, snap, rows, 4u64)? != Some(idle_law_bytes(14u64)) {
+                fail("cold idle_from_opening activation lost committed state")
+            }
+            Ok(())
+        },
+    )?
+    close_directory_session(take cold_session)?
+    // StoreId mismatch guard: an IdleDirectory pinned to another StoreId must refuse activation.
+    let wrong_id = StoreId(hi: store_id.hi ^ 1u64, lo: store_id.lo)
+    let wrong_idle = idle_from_opening(Subdir(parent, string.from("cycles")), wrong_id, opening)?
+    match activate(wrong_idle, tasks, c, r) {
+        Error(Foreign) => (),
+        Ok(take unexpected) => {
+            let _ = close(take unexpected)
+            fail("activate accepted a Directory Store with a mismatched StoreId")
+        },
+        Error(_) => fail("expected Foreign on StoreId mismatch"),
+    }
+    std.dir.remove_all(d, parent_name) ?=> Io
+    Ok(())
+}

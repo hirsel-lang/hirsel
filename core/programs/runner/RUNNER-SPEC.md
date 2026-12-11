@@ -1571,6 +1571,15 @@ A wake launch reports its next due time after its idle fence and managed drain. 
 
 **Only a clean `Stopped` writes `Clean`.** The host writes `Clean(next_due)` in one transaction that requires the report to come from a `serving` child of the group's current incarnation, the row to be `Dirty(g)` with the report's `gen` equal to `g`, no candidate to be outstanding, the exit status to be 0 and the report to be present, and it lowers `dirty`. Any other end leaves the row `Dirty(gen)`: a crash, a kill, `Unstarted`, `Forced`, a `StartError`, an exit 0 with no report, a report from an older generation, or a lost report. The generation fence matters at a cutover: once NEW has committed, the row names NEW, so OLD's later report names the old `g` and changes nothing; before that, OLD's report is held (§14.3).
 
+### 14.4a In-process idle Directory sessions and on-demand activation
+
+When one process hosts many Directory-backed sessions (or places without a dedicated OS process per idle session), `runner.DirectorySpec` and `runner.DirectorySession` apply the same idle deactivation and pending-deadline discovery contract in-process over STORE §3.4b:
+
+- **Shared immutable description (`DirectorySpec`).** `directory_spec(place, schema, n_place, revision, triggers)` validates the place registration once and returns an immutable `Arc[DirectorySpec[G, H]]`. Arbitrarily many idle sessions share one `Arc` pointer without retaining per-session `Registry` instances, bound table handles, or live Store writers.
+- **Idle deactivation (`deactivate_directory_session`).** Before releasing the writer, Runner reads `triggers.next_pending` on the session's durable snapshot (using the same rule as §14.4's clean report) to capture `next_due: Option[u64]`, drops the per-session handles and `Registry`, and calls `store.deactivate` (caching the already-opened `Dir` so repeated cycles never leak `Dir` FDs). Active state is stored behind `Option[Box[...]]`, so while dormant a session retains only its `Arc[DirectorySpec]`, `store.IdleDirectory` locator, and `next_due` (zero inline `Db`/`Registry` bytes, zero writer worker, zero journal buffers, zero open Store file FDs, and zero per-session directory FDs when cold-registered under `Subdir`).
+- **Pending-deadline wake (`wake_due_directory_session`).** Inspects `directory_session_next_due` before touching disk: when dormant and `next_due` is `None` or strictly in the future (`wall_ms < due`), returns `Ok(0)` without activating the Store. Once due, activates the Directory Store on demand, re-binds `schema` in `Open` mode (restoring secondary index extractors including `triggers.due`) and `place`, settles due triggers through `run_due_triggers`, and refreshes `next_due`.
+- **Foreground read/write (`directory_session_read`, `directory_session_write`).** Activate a dormant session on demand, execute against the re-bound schema and durable state, and refresh `next_due` after writes, preserving exact durability across repeated idle ↔ active cycles.
+
 ### 14.5 Crashes, restarts and probes
 
 The host durably records the store ID from the first accepted `PlaceOpened` for each group

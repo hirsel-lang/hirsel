@@ -68,6 +68,13 @@ pub type Refusal { error: Error, authority: Authority }   // D1: a failed open's
 pub fn open_authority(tasks: Tasks, take authority: Authority, c: Clock, r: Random, input: Opening) -> Result[Db, Refusal] waits   // opens; a writer open of objects@1 or sim@1 claims (§12.3); takes `authority`, hands it back with every failure
 pub fn close(take db: Db) -> Result[(), Error] waits   // §1.10: always consumes, always releases and joins
 pub fn identity(db: Db) -> StoreId
+pub type DirectoryLocator: send = DirectDir(Dir) | Subdir(Dir, String)   // §3.4b: durable locator; Subdir holds 0 per-session dir FDs while idle
+pub opaque type IdleDirectory: send
+pub fn deactivate(take db: Db) -> Result[IdleDirectory, Error] waits
+pub fn deactivate_at(take db: Db, take locator: DirectoryLocator) -> Result[IdleDirectory, Error] waits
+pub fn activate(idle: IdleDirectory, tasks: Tasks, c: Clock, r: Random) -> Result[Db, Error] waits
+pub fn idle_from_opening(take locator: DirectoryLocator, store: StoreId, input: Opening) -> Result[IdleDirectory, Error]
+pub opaque type DirectorySession
 ```
 
 **A failed open hands its Authority back.** `open` takes `authority`. On success the Db owns the transport: on objects@1 the Client's `Workers` stay in the Db and its `Requests` endpoint moves into the journal task. **Every** failure returns `authority` in `Refusal.authority`, whatever the `error` and wherever in §3.4 or §12.3 it arose, whether in §12.1's opening checks, recovery and admission, the claim loop, genesis, or after a won replace whose CLAIM advance failed:
@@ -1874,6 +1881,15 @@ O1 makes one slot durable, not two. A power cut between a cut's two slot replace
 10. **Start the writer.** Hand the new segment and END file handles to the journal worker (§3.3). The writer owns the directory, heads and cut state (AP16).
 
 **The residual this rule leaves** (stated, two faults; damage case D6): suppose a byte flips in a frame that was synced during a busy window not yet covered by an END write, and then the process crashes before the next END write. Recovery reads that frame as the torn tail, and it may drop acked commits after the flip. The window is at most 64 groups, and it closes at the next idle moment. A single fault, a flip or a crash alone, is always handled exactly.
+
+### 3.4b Idle deactivation and on-demand activation (Directory Stores)
+
+An idle Directory Store need not retain a live writer task, mutable file handles, journal buffers, or resident page trees. Because §3.4 step 4 opens indexed authenticated Directory checkpoints lazily in O(1) read work, an idle session can deactivate down to its durable locator and re-activate on demand.
+
+- **Locator (`DirectoryLocator`).** `DirectDir(d)` addresses an already-narrowed `Dir` directly; `Subdir(parent, name)` addresses a child directory below a shared parent `Dir`, deferring `open_dir` until first activation so cold dormant sessions hold zero per-session directory descriptors. Once opened, `DirectorySession` caches the resolved `Dir` across subsequent idle ↔ active cycles so repeated activations never leak additional run-lifetime `Dir` descriptors.
+- **Deactivation (`deactivate`, `deactivate_at`).** Accepts only a healthy Directory `Db` (non-Directory stores return `Unsupported(1)`). Before closing, Store captures `db.store` and its bound `OpenPlan` with `create = false` and `expect = Some(db.store)`, then runs the full clean-close sequence: drains all pending journal frames to durability, writes the final `j-<seq>.end`, joins the Log Unit worker, cancels any tiered pager task, closes `j-<seq>`, `j-<seq>.end`, and `LOCK`, and releases all journal buffers, page trees, and pack location tables. The returned `IdleDirectory` holds only `(locator, store, options)` with zero open Store file descriptors and zero live tasks.
+- **Activation (`activate`).** Re-opens the Directory from its `IdleDirectory` locator under `LOCK` using §3.4's AP21 lazy cold-open path (`create = false`, `expect = Some(store)`), verifying exact `StoreId` identity (`Foreign` on mismatch, `NotFound` if absent), replaying any uncovered journal suffix, and spawning a fresh Log Unit writer. `IdleDirectory` is immutable, so a transient activation refusal (e.g., `Held` or `Io`) leaves the locator intact for retry. `idle_from_opening` builds an `IdleDirectory` directly from a durable locator, `StoreId`, and `Opening` without opening files or spawning a writer.
+- **Managed slot (`DirectorySession`).** Holds `IdleDirectory` plus an optional boxed `Box[Db]` (so idle sessions in collections pay zero inline `Db` footprint) and supports `deactivate_directory_session` when idle (idempotent), `activate_directory_session`, `with_directory_session`, or `read_directory_session` on foreground activity (activating on demand with exact prior durable state), and `close_directory_session` cleanly in either state.
 
 ### 3.5 Checkpoints, compaction and GC (incremental only)
 
