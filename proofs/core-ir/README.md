@@ -65,7 +65,7 @@ entry of the body to the configuration `c`.
 | `no_double_consume` | Consume: no reachable `free`, `release` or `own` argument gives up a block given up already. |
 | `no_forged_owner` | Forge: no reachable consume is of a pointer that owns no block and is not null. |
 | `no_stale_borrow` | Stale: no reachable walk of a `pointer` result comes after a consume of an owner of the block it points into, or a `dead` of the slot it points into. |
-| `no_dead_element` | Ledger (§3.5): no reachable read, walk, write beside, call, edge or length change sees an owning carrier's element while one is dead, and no length change runs without its proven precondition. |
+| `no_dead_element` | Ledger (§3.5): in the single-hole sequence ledger, no reachable read, walk, write beside, call, edge or length change sees an owning sequence's element while one is dead, and no length change runs without its proven precondition. |
 | `preservation` | A step from a configuration the accepted start states describe (`Inv`) reaches one they describe; they describe no fault. |
 | `act_sound` | One act: where `apply`'s checks pass on a state that describes the store and its owners, the act does not fault and `apply`'s state describes the store and owners it leaves. |
 | `enter_sound` | One edge: `transfer`'s state describes the store after the edge binds its parameters. |
@@ -118,7 +118,9 @@ and for each value the block it owns, null, or nothing (`Store.heap`, `Store.val
 
 - **Owners.** `consume v` (`Act::Consume`) frees the block `v` owns: it faults with
   `doubleConsume` if the block is free already and with `forgedOwner` if `v` owns
-  nothing; giving up null does nothing. `define v` (`Act::Define` of an `Owned` value)
+  nothing; giving up null does nothing. An owning `carrier P block v` install projects
+  as `.consume v`, so double-consume and forged-owner on owning installs are proved.
+  `define v` (`Act::Define` of an `Owned` value)
   gives it a fresh block; a value of any other mode owns nothing from entry on. An edge gives each owning
   parameter its argument's value (`Store.give`). At entry each `Owned` value owns its own
   block and each `Null` value is null. The invariant `Heap` says an owner the analysis
@@ -132,11 +134,14 @@ and for each value the block it owns, null, or nothing (`Store.heap`, `Store.val
   not mark `gone` points into an allocated block, every owner of it the analysis does
   not mark consumed ends it, and a pointer into a slot is ended by its `dead`. A borrow
   whose stale bit an edge moves, a write covers (`full`, `deep`, `cased`) or an escape
-  sets, and a `pointer` of an owner of no known block, is not lowered: its refusals
-  stay `model does not have`.
-- **The element ledger** (`wf/ledger.rs`). An element of an owning carrier is not a place
-  of the lattice; the block's one open hole is `Store.hole`, and `AState.hole` tracks it.
-  `hole p` (a drop, take or whole move out of element place `p`) faults with
+  sets, a held borrow installed into a view or `Mut` carrier (`own/stale/carried.rs`),
+  a region-close hold, a borrow behind a box barrier invalidated by a `view` call
+  (`Act::ViewCall`), and a `pointer` of an owner of no known block, are not lowered:
+  those rules are checked by the verifier's laws (`tests/own_stale.rs`) and not by the
+  proof (`model does not have`).
+- **The element ledger** (`wf/ledger.rs`). For owning `seq` carriers, an element is not
+  a place of the lattice; the block's one open hole is `Store.hole`, and `AState.hole`
+  tracks it. `hole p` (a drop, take or whole move out of element place `p`) faults with
   `deadElement` while a hole is open; `fill p` (a whole write) closes a hole at or under
   `p` and faults beside one; `reach p` (an address of `p`) faults through or beside one;
   `sealed` (a read or partial write of an element, any other drop, a call, a closed
@@ -145,7 +150,10 @@ and for each value the block it owns, null, or nothing (`Store.heap`, `Store.val
   precondition: `facts` proves it (`ok`), or it is a raw store of an owning carrier's
   word or an unproven closed instruction, which faults (`LenWord` and `ElementHole` both
   run to `deadElement`). Facts are not modelled: the fixture states each guard as the
-  Rust computed it.
+  Rust computed it. Map entry Live/Vacant tracking (M1–M6) and owning `columns` per-row
+  holes are not modelled in the Lean ledger (`ledger_act` skips bodies that emit those
+  events): both are checked by the verifier's laws (`tests/own_ledger.rs`) and not by
+  the proof.
 - **What `Heap` leaves out.** A use of a consumed owner (`UseAfterConsume`), a join of
   two modes (`ModeJoin`), a leak, and the escape checks of `modes.rs` (`BorrowEscape`)
   are not faults of the machine. A failure edge that consumes a call's `own` arguments
@@ -206,15 +214,30 @@ and for each value the block it owns, null, or nothing (`Store.heap`, `Store.val
 - **`sole` is given.** Whether a place is a single-field record that is no resource
   comes from the module's types (`covers`); the model takes it as a table.
 
-**Checks of the pass that are not modelled.** `Act::CopyToDest` and the `dest_escaped`
-bit (`apply`), the checks at a `return` (`solve`, its `step_block`),
-`check_moves`, `check_call`, the row check of `own_names/rows.rs`, `local_owned_slots`
-and the scratch budget. They guard against what the machine
-cannot express: a value that changes owner through a `move`, two `mut` or dest
-arguments of a call that are one place, two borrow words of a row that leaves its
-body pointing at one place, and a pointer or view of a local that outlives
-the body. The theorems say nothing about those faults. The checks change no state the
-seven modelled faults depend on, which is why the model can leave them out.
+**Checks of the pass that are not modelled (checked by the verifier's laws and not by the proof).**
+- **Pre-analysis and call/row exclusivity:** `check_moves`, `check_call` (transitive
+  exclusivity of `mut` loans and destinations against every other argument, closure
+  callee, and borrow word in an argument's row), `own_names/rows.rs` (`fills_rows`:
+  proving a filled row's writable/owning borrow words apart from every other borrow word
+  by transitive reach, R5), and `local_owned_slots` (`tests/own_windows.rs`,
+  `hirsel-core-eval` `tests/aliasing.rs`).
+- **View/shared writes and region carriers:** `WriteThroughShared` (read-only `View(F)`
+  fields, `view` parameter carriers, derived carriers, and `lend` copies), single-holder
+  `Mut(F)` region buffers and checked region anchors, counted-payload uniqueness
+  (`SharedPayloadWrite`), and `Act::ViewCall` box-barrier invalidation (`tests/own_stale.rs`,
+  `tests/own_windows.rs`).
+- **Carried/view-install holds and return escapes:** held borrows installed into view or
+  `Mut` carriers (`own/stale/carried.rs`), `Act::CopyToDest` and `dest_escaped`, the
+  escape checks at `return` (`BorrowEscape`, `ReturnsSlotPointer`, `ReturnsLocalAnchor`,
+  `ReturnsDroppedAnchor`), `UseAfterConsume`, `ModeJoin`, `OwningCopy`, `ScopedEscape`,
+  and `UseDroppedThrough`.
+- **Map entries, owning columns, and facts:** map entry Live/Vacant rules (M1–M6), owning
+  `columns` per-row element holes (`tests/own_ledger.rs`), `wf/facts` bounds/case/live
+  proofs, runtime operation signatures (`RtPtr`), and the scratch budget.
+
+The theorems say nothing about those faults; each is verified by the verifier's Rust and
+evaluator laws instead. Those checks change no state the eight modelled faults depend on,
+which is why the model can leave them out.
 
 **Shape of the definitions.** The walk of `invalidate` carries fuel in Lean; `dfs_spec`
 shows `tracked.length + 1` is never exhausted. `renew` sets all places of a write or a

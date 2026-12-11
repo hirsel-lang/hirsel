@@ -961,9 +961,9 @@
 //!
 //! Every by-address parameter states how its place is lent for the call
 //! ([`Loan`]), written `&mut t`, `&view t` or `&take t`. The extent is the whole
-//! call, from entry to every exit, failure cleanup included. These are facts the
-//! checker already proved (OWN-7..11); an emitter may rely on them and may ignore
-//! them:
+//! call, from entry to every exit, failure cleanup included. These are facts
+//! `wf::own` proves for every admitted body (OWN-7..11); an emitter may rely on
+//! them and may ignore them:
 //! - `mut`: no other path reaches the place during the call;
 //! - `view`: nothing writes the place during the call;
 //! - `take`: the callee consumes the place, by reading it (into its own slot, as a
@@ -980,9 +980,9 @@
 //! place releases what it owns), and it does not say the pointer is not captured.
 //!
 //! Ruling 7 (OWN-11, OWN-20) costs the form nothing: when a call whose result is
-//! anchored to a `mut` parameter completes, the checker turns that loan into a
+//! anchored to a `mut` parameter completes, `wf::own` turns that loan into a
 //! freeze of the place for as long as the result lives, and a failed call leaves no
-//! freeze. Freezes are the checker's facts, as loans are, and no row carries them.
+//! freeze. Freezes are checked by `wf::own`, as loans are, and no row carries them.
 //! The facts stay sound across the transition: a `place_blind` parameter's address
 //! is never returned and a `sealed` one's buffer never leaves (Roles), so no
 //! anchored result points into a place an emitter took either licence on, and the
@@ -1020,11 +1020,11 @@
 //! Two words of one parameter's place are taken to point apart, which the body
 //! that fills the row proves when the row leaves it (`wf/own_names/rows.rs`).
 //!
-//! The test evaluator checks the rest on every call: a `mut` place or
-//! the destination overlaps no other argument's place, and no write touches a
-//! `view` or `take` place while its call runs. It runs only entries with no host
-//! arguments (front corpus cases, evaluator-backend laws). Natively, running
-//! programs with loan-derived facts on and off and comparing outputs is the net.
+//! The test evaluator checks the same invariants as an independent oracle on every
+//! call: a `mut` place or the destination overlaps no other argument's place, and
+//! no write touches a `view` or `take` place while its call runs. It runs only
+//! entries with no host arguments (front corpus cases, evaluator-backend laws).
+//! Natively, running programs with loan-derived facts on and off is the net.
 //!
 //! # Roles
 //!

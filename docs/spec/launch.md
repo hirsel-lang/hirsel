@@ -777,18 +777,26 @@ objects it lacks.
 8. Every `Builtin(n)` and every engine-operation tag is one the recipe's backend implements at
    exactly that number (`Unsupported`).
 9. Every decoded CoreIR body passes the CoreIR verifier within the attempt's decode budget;
-   a failure is `Malformed`. In a body the verifier admits, every pointer states what it
-   points at, a place is used only at the type its row gives it, every step of an address
-   stays inside its slot, block or sequence storage, and an indirect call reaches only a
-   function of the call's signature. The verifier does not yet prove that memory is still
-   live when it is used, nor every loan exclusive: that each owned block has one owner, that
-   no pointer or view is used after what it came from is freed, and that no place is lent
-   `mut` while another pointer still reaches it, which it checks only against pointers whose
-   origin the body states. Until it does, a recipe's publisher is trusted for that (see
-   Threat model). A matching pass from step 5 establishes that the same verifier accepted
-   each body with its constants bound. The attempt charges the lookup and digest checks
-   and checks its own deadline before it succeeds. Native object and release-image emission
-   verify every final CoreIR module before handing it to Cranelift or LLVM.
+   a failure is `Malformed`. In a body the verifier admits:
+
+   - every pointer states what it points at and who owns it;
+   - a place is used only at the type its row gives it;
+   - every step of an address stays inside its slot, block or sequence storage;
+   - an indirect call reaches only a function of the call's signature;
+   - each owned block has one owner, and a carrier owns or borrows the block installed in it;
+   - no pointer or view is used after what it came from is dropped, freed, grown, released,
+     overwritten or out of scope;
+   - a sequence's, columns' or map's elements past its length, and a map's removed entries,
+     hold nothing that owns;
+   - nothing writes storage that a view reaches;
+   - no place is lent `mut` while another pointer the callee can reach still reaches it, in an
+     argument or in a word of an argument's row.
+
+   The verifier is the whole memory-safety boundary for raw CoreIR ("What an untrusted author
+   submits"). A matching pass from step 5 establishes that the same verifier accepted each body
+   with its constants bound. The attempt charges the lookup and digest checks and checks its
+   own deadline before it succeeds. Native object and release-image emission verify every
+   final CoreIR module before handing it to Cranelift or LLVM.
 
 A refusal, a disconnect or a host restart
 releases the attempt's reservations and discards its staging. Publication of outside source and
@@ -1711,20 +1719,31 @@ store. Grants are approved per group at each deploy.
 - **What an untrusted author submits.** An author whom the operator has not named a trusted
   publisher submits source only. The platform publishes that source itself with the normal
   checker, under its own compiler caches and package images and the limits of "Authority"
-  above (the launcher's `Source` input, "Publish and assemble" below). It never accepts a raw R, a code object or an image from such an author: admission is the
-  boundary for raw CoreIR from trusted publishers. The verifier (step 9) refuses any body that
-  could read, write or call outside the places and functions its types grant, provided the body
-  uses no memory after it is freed and lends no place exclusively that another pointer still
-  reaches. That proviso (one owner for each box, sequence and resource; no pointer or view
-  outliving its source; every `mut` loan and destination exclusive, which the verifier checks
-  only against pointers whose origin the body states: a slot, a `pointer` result, a pointer read
-  from a box or counted word, a block parameter) is established by the source checker for programs
-  built from source, and is the property a publisher of raw CoreIR is still trusted for. The
-  source checker also enforces language-level capabilities, grants and module visibility. The
-  verifier's trusted base is the engines, the layout rules, the runtime operations and the
+  above (the launcher's `Source` input, "Publish and assemble" below). It never accepts a raw R,
+  a code object or an image from such an author.
+
+  Admission is the memory-safety boundary for raw CoreIR from any publisher. The verifier
+  (step 9) refuses any body that could read, write or call outside the places and functions its
+  types grant. In a body it admits:
+
+  - each box, counted holder, sequence buffer, resource and region block has one owner at a
+    time, and no word comes to own what it was not given;
+  - no pointer or view is used after the place or block it came from is dropped, freed, grown,
+    released, overwritten or out of scope;
+  - a sequence's, columns' or map's elements past its length, and a map's removed entries,
+    hold nothing that owns;
+  - nothing writes storage that a view reaches;
+  - every `mut` loan and destination is exclusive against every pointer the callee can reach,
+    whether that pointer was passed, returned, or loaded from memory.
+
+  A trusted publisher is trusted for no memory property. The source checker alone enforces
+  language-level capabilities, grants and module visibility, so raw CoreIR from a trusted
+  publisher is trusted for those.
+
+  The verifier's trusted base is the engines, the layout rules, the runtime operations and the
   allocator. Ordinary deploy admission refuses foreign code, an `Exec` grant and a recording
-  build for source submitted by an untrusted author (FFI-1, EXEC-1). Class publication
-  checks the operator-approved ceiling and Room ("Published classes" below).
+  build for source submitted by an untrusted author (FFI-1, EXEC-1). Class publication checks
+  the operator-approved ceiling and Room ("Published classes" below).
 
 The Platform library's `add_restored_bucket_group` verifies a standalone Bucket successor with its
 caller's scoped object client. Enrollment refuses while the parent StoreId has a registered Catalog
