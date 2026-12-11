@@ -928,6 +928,7 @@ mod parts;
 mod release;
 pub use release::hirsel_core_socket_drop;
 pub(crate) mod shared;
+mod tcp_info;
 mod tcp_options;
 pub use parts::{hirsel_core_net_join, hirsel_core_net_split};
 pub use shared::*;

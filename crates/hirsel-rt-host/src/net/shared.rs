@@ -742,6 +742,55 @@ fn shared_ordinal(key: u64) -> u64 {
     key & !TAG_MASK
 }
 
+/// Target resolved by `host.shared_info(sr, key)` (read members checked before lent writers).
+pub(super) enum SharedInfoTarget {
+    Native {
+        carrier: u64,
+    },
+    Served {
+        provider: Provider,
+        carrier: u64,
+        op: u8,
+    },
+}
+
+/// Resolve `name` in the live `SharedReceive` set `shared`: checks read members then lent writers.
+/// # Safety
+/// `shared` is a live shared receive carrier belonging to the running task's run.
+pub(super) unsafe fn info_target(
+    shared: u64,
+    name: u64,
+) -> (*mut host_file::Files, Option<SharedInfoTarget>) {
+    // SAFETY: forwarded caller contract.
+    let set = unsafe { set_of(shared) };
+    let target = if let Some(member) = set.members.get(&name) {
+        Some(match member.served.as_ref() {
+            Some(reader) => SharedInfoTarget::Served {
+                provider: reader.provider(),
+                carrier: member.carrier,
+                op: READ_INFO,
+            },
+            None => SharedInfoTarget::Native {
+                carrier: member.carrier,
+            },
+        })
+    } else if let Some(writer) = set.writers.get(&name) {
+        Some(match writer.served.as_ref() {
+            Some(sender) => SharedInfoTarget::Served {
+                provider: sender.provider(),
+                carrier: writer.carrier,
+                op: WRITE_INFO,
+            },
+            None => SharedInfoTarget::Native {
+                carrier: writer.carrier,
+            },
+        })
+    } else {
+        None
+    };
+    (set.files, target)
+}
+
 /// A shared receive's drop: every member's read half closes and its sender
 /// is released.
 /// # Safety

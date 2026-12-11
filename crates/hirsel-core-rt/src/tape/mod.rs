@@ -72,6 +72,8 @@ pub(crate) fn test_taped_provider() -> Provider {
     }
 }
 #[cfg(test)]
+mod tcp_info_record_tests;
+#[cfg(test)]
 mod tests;
 
 use close_replay::{CloseKey, Closes};

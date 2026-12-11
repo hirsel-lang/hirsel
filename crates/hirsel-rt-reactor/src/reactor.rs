@@ -951,6 +951,7 @@ mod dispatch;
 use dispatch::Edges;
 mod shared;
 pub use shared::{SharedSent, SharedTaken};
+mod tcp_info;
 
 impl Sockets {
     pub fn release(&mut self, key: u64) -> bool {

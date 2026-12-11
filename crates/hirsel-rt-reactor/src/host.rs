@@ -4,6 +4,7 @@
 pub(crate) mod darwin;
 #[cfg(target_os = "linux")]
 pub(crate) mod linux;
+pub(crate) mod tcp_info;
 #[cfg(target_vendor = "apple")]
 pub(crate) use darwin as udp;
 #[cfg(target_os = "linux")]

@@ -538,6 +538,35 @@ pub unsafe extern "C" fn hirsel_core_net_tcp_options(
     }
 }
 
+pub(super) unsafe fn served_info_op(
+    context: *mut Context,
+    provider: Provider,
+    op: u8,
+    key: u64,
+    out: *mut TcpInfoAbi,
+    site: u64,
+) -> Outcome {
+    unsafe {
+        served_socket_op(
+            context,
+            provider,
+            op,
+            key,
+            empty_buffer(),
+            0,
+            0,
+            0,
+            0,
+            (0, 0, 0, 0),
+            ptr::null_mut(),
+            out,
+            ptr::null_mut(),
+            site,
+        )
+        .0
+    }
+}
+
 unsafe fn query_info(
     context: *mut Context,
     op: u8,
@@ -545,35 +574,7 @@ unsafe fn query_info(
     out: *mut TcpInfoAbi,
     site: u64,
 ) -> Outcome {
-    unsafe {
-        hirsel_rt_kernel::process::deny_describe_capability(context);
-        if let Some(provider) = served_socket(context, key) {
-            if !crate::port::socket_live(&provider, key) {
-                return crate::provider::withdrawn(context, site);
-            }
-            return served_socket_op(
-                context,
-                provider,
-                op,
-                key,
-                empty_buffer(),
-                0,
-                0,
-                0,
-                0,
-                (0, 0, 0, 0),
-                ptr::null_mut(),
-                out,
-                ptr::null_mut(),
-                site,
-            )
-            .0;
-        }
-        if recording_active(None) {
-            return other_code(RECORDING_UNSUPPORTED);
-        }
-        other_code(OPTION_UNSUPPORTED)
-    }
+    unsafe { super::tcp_info::query_socket_info(context, op, key, out, site) }
 }
 
 /// # Safety
@@ -734,16 +735,12 @@ pub unsafe extern "C" fn hirsel_core_host_shared_tx_stamps_dropped(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hirsel_core_host_shared_info(
     context: *mut Context,
-    _shared: u64,
-    _name: u64,
-    _out: *mut TcpInfoAbi,
-    _site: u64,
+    shared: u64,
+    name: u64,
+    out: *mut TcpInfoAbi,
+    site: u64,
 ) -> Outcome {
-    hirsel_rt_kernel::process::deny_describe_capability(context);
-    if recording_active(None) {
-        return other_code(RECORDING_UNSUPPORTED);
-    }
-    other_code(OPTION_UNSUPPORTED)
+    unsafe { super::tcp_info::query_shared_info(context, shared, name, out, site) }
 }
 
 /// `net.narrow`'s list in progress (NET-6): the parent Net, the rules read so

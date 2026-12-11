@@ -380,3 +380,8 @@ mod tcp_options;
 pub mod wire_socket {
     include!("../tests/support/wire_socket.rs");
 }
+
+/// P3 S2 portable `net.info` / `read_info` / `write_info` / `shared_info` loopback law.
+pub mod wire_net_info {
+    include!("../tests/support/wire_net_info.rs");
+}

@@ -88,10 +88,22 @@ pub(super) struct Reader {
     state: Read,
 }
 
+impl Reader {
+    pub(super) fn provider(&self) -> Provider {
+        self.provider
+    }
+}
+
 pub(super) struct Sender {
     provider: Provider,
     pending: Option<Box<Call>>,
     failed: Option<Outcome>,
+}
+
+impl Sender {
+    pub(super) fn provider(&self) -> Provider {
+        self.provider
+    }
 }
 
 /// A set's served members' calls and what they completed.

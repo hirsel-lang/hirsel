@@ -10,6 +10,7 @@ mod reactor;
 pub mod ready;
 pub mod udp;
 
+pub use host::tcp_info::{TcpInfoError, tcp_info_fd};
 pub use reactor::{
     Choice, Fallback, FileEntry, FileRequest, Here, LibraryInputSocket, Poller, RESERVED_UNIT,
     Reactor, ReactorPlan, SEND_ZC_ENV, SHARED_UNIT_SHIFT, SharedSent, SharedTaken, SlotPollers,
