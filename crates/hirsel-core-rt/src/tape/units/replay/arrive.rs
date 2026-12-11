@@ -10,7 +10,9 @@
 use super::super::super::*;
 use super::Unpacked;
 use hirsel_core_ids::launch::GrantKind;
-use hirsel_core_layout::cross::{CAPABILITY, CLIENT, FUNCTION, MEDIA, SECRET, SHARED, SOCKET};
+use hirsel_core_layout::cross::{
+    CAPABILITY, CLIENT, FUNCTION, MEDIA, POSTED_PUBLISHER, POSTED_READER, SECRET, SHARED, SOCKET,
+};
 use hirsel_core_net::{SecretPolicy, key_agreement::Group};
 use hirsel_rt_host::host_file::{Registry, RunGrants};
 use hirsel_rt_host::secret::{Made, Origin};
@@ -108,6 +110,9 @@ fn word_with(
         (CLIENT, 1) if matches!(source, OrdinalSource::Inline) => client(live, c),
         (SHARED, 1) => shared_with(live, at, c, source, stack),
         (SOCKET, 1) if matches!(source, OrdinalSource::Inline) => socket(live, c),
+        (POSTED_PUBLISHER | POSTED_READER, _) => {
+            Err(Unpacked::Unsupported(super::super::POSTED_UNRECORDED))
+        }
         _ => Err(Unpacked::Layout),
     }
 }

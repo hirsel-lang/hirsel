@@ -71,6 +71,14 @@ impl Port {
                             home: target_unit,
                         }
                     }
+                    Body::PostedRelease(root_addr) => {
+                        let reg = crate::sim_hooks::object_id(*root_addr).unwrap_or_default();
+                        crate::sim_hooks::ArrivalLaneKey::PostedRefund {
+                            reg,
+                            from: sender,
+                            home: target_unit,
+                        }
+                    }
                 };
                 let sim_arrival = crate::sim_hooks::SimArrival::new(PortRef::pin(target), a);
                 match crate::sim_hooks::enqueue_arrival(lane, sim_arrival) {

@@ -336,6 +336,12 @@ impl Port {
         self.publish(ArrivalRef::boxed(Body::SharedRelease(address)));
     }
 
+    /// # Safety
+    /// The caller transfers the final release of this live `Posted` root to its owning unit.
+    pub unsafe fn release_posted(&self, address: usize) {
+        self.publish(ArrivalRef::boxed(Body::PostedRelease(address)));
+    }
+
     pub fn new() -> PortRef {
         Self::install_inbox_drop();
         PortOwner::dormant(()).into_port()
@@ -529,6 +535,8 @@ pub enum Body {
     Cancel,
     /// A `Shared` node's last release away from home, which cleans it (CONC-15).
     SharedRelease(usize),
+    /// A `Posted` root's last release away from home, which cleans it (CONC-15).
+    PostedRelease(usize),
 }
 
 impl Body {
@@ -536,7 +544,10 @@ impl Body {
     fn forwarded(&self) -> bool {
         matches!(
             self,
-            Body::Credits(_) | Body::LastRelease(..) | Body::SharedRelease(_)
+            Body::Credits(_)
+                | Body::LastRelease(..)
+                | Body::SharedRelease(_)
+                | Body::PostedRelease(_)
         )
     }
 }

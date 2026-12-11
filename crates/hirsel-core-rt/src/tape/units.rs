@@ -3,7 +3,9 @@
 //! and `Shared` nodes (docs/recording.md, "Unit recordings").
 use super::*;
 use format::{TakeBody, TakePoint};
-use hirsel_core_layout::cross::{CAPABILITY, CLIENT, MEDIA, SECRET, SHARED, SOCKET};
+use hirsel_core_layout::cross::{
+    CAPABILITY, CLIENT, MEDIA, POSTED_PUBLISHER, POSTED_READER, SECRET, SHARED, SOCKET,
+};
 use hirsel_rt_kernel::Context;
 use hirsel_rt_kernel::recording::group::Group;
 use hirsel_rt_kernel::recording::units::{Arrival, SendItem};
@@ -101,6 +103,20 @@ struct Conn {
 
 static CONNS: Mutex<Option<HashMap<usize, Conn>>> = Mutex::new(None);
 
+pub(super) const POSTED_UNRECORDED: &str =
+    "a Posted register, which this tape format does not record yet";
+
+/// Stage-1 `G-134` guard for `Posted[T]`: cuts recording or refuses replay.
+#[unsafe(export_name = "hirsel_rt_recording_posted_guard")]
+pub(crate) fn posted_guard(group: Option<Group>) {
+    noting(group, |live| {
+        if live.recording() {
+            live.cut(POSTED_UNRECORDED);
+        } else if live.replaying() {
+            live.refuse_replay(POSTED_UNRECORDED);
+        }
+    });
+}
 fn conns<R>(f: impl FnOnce(&mut HashMap<usize, Conn>) -> R) -> R {
     f(CONNS
         .lock()
@@ -456,6 +472,7 @@ pub(crate) unsafe fn send_item(
             // SAFETY: the caller pins and owns the sending item.
             MEDIA => unsafe { hirsel_rt_host::media::snapshot(word, None) },
             SOCKET => crossing::sent(sockets, word, None),
+            POSTED_PUBLISHER | POSTED_READER => Err(POSTED_UNRECORDED),
             _ => Err(CAPABILITY_ITEM),
         };
         // SAFETY: by the contract.

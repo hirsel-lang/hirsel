@@ -28,6 +28,12 @@ unsafe extern "Rust" {
     #[link_name = "hirsel_rt_recording_shared_new"]
     pub safe fn shared_new(group: Option<Group>, node: usize, payload: &Cross);
 
+    /// Stage-1 `G-134` fail-closed guard for `Posted[T]`: cuts an actively
+    /// recording stream or refuses an actively replaying stream; no-op when
+    /// recording and replaying are off.
+    #[link_name = "hirsel_rt_recording_posted_guard"]
+    pub safe fn posted_guard(group: Option<Group>);
+
     /// `conn.new`: the connection's ordinal, then its first client's. `room`
     /// is its capacity, its room in bytes and its item's logical size.
     #[link_name = "hirsel_rt_recording_conn_new"]

@@ -336,3 +336,22 @@ fn record_move_update() {
         hirsel_core_program_tests::repo().join("core/front/cases/own/record-move-update.hirsel"),
     ]);
 }
+
+include!("support/posted_register_laws.rs");
+
+#[test]
+fn posted_register_runtime_laws_cranelift() {
+    let (module, names) =
+        hirsel_core_program_tests::SourceProgram::lower(POSTED_REGISTER_LAWS_SOURCE, None);
+    let runs = front_runs(&module, &names, POSTED_REGISTER_LAWS_SOURCE);
+    assert_eq!(runs.len(), 4);
+    execute_reports_checked(
+        &module,
+        &runs,
+        false,
+        1_000_000,
+        None,
+        None,
+        NativeCheck::Source,
+    );
+}

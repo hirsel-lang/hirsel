@@ -132,6 +132,12 @@ pub unsafe fn drop_packed_owners(
             unsafe {
                 crate::shared::release(unit, context, word(flat.add(o[0] as usize)) as *mut u8)
             };
+        } else if o[1] == POSTED_PUBLISHER || o[1] == POSTED_READER {
+            // SAFETY: the item moved this Posted handle here and no one received it.
+            let root = unsafe { word(flat.add(o[0] as usize)) } as *mut crate::posted::PostedRoot;
+            if !root.is_null() {
+                unsafe { crate::posted::drop_handle_in_unit(unit, context, root) };
+            }
         }
     }
 }

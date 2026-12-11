@@ -29,7 +29,7 @@ use crate::{
 use crate::{limit::Capacity, readiness::Readies, run_stop::stop_static};
 use hirsel_core_layout::{
     charge::{self, CONNECTION_MAX_CAPACITY as MAX_CAP, CONNECTION_MAX_ROOM as MAX_ROOM},
-    cross::{CLIENT, MEDIA, SEQ, SHARED, SOCKET},
+    cross::{CLIENT, MEDIA, POSTED_PUBLISHER, POSTED_READER, SEQ, SHARED, SOCKET},
 };
 use std::{collections::HashMap, mem::MaybeUninit, ptr, sync::Arc};
 
@@ -272,6 +272,11 @@ pub(crate) unsafe fn on_take(
             Took::LastRelease => u.refund_retained(id),
             Took::Credits => {}
             Took::SharedRelease => crate::shared::clean(u, tasks::current_context(), id as *mut u8),
+            Took::PostedRelease => crate::posted::clean(
+                u,
+                tasks::current_context(),
+                id as *mut crate::posted::PostedRoot,
+            ),
             Took::Cancel => tasks::cancel_root(directory),
         }
     }

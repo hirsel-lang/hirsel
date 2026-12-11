@@ -2,8 +2,8 @@
 use super::super::*;
 use super::{HANDLE, NO_IDENTITY};
 use hirsel_core_layout::cross::{
-    CAPABILITY, CLIENT, ELEMENT, FUNCTION, MEDIA, OTHER, PADDING, SECRET, SEQ, SHARED, SOCKET,
-    elements, held_guards, inside, live, width_mask,
+    CAPABILITY, CLIENT, ELEMENT, FUNCTION, MEDIA, OTHER, PADDING, POSTED_PUBLISHER, POSTED_READER,
+    SECRET, SEQ, SHARED, SOCKET, elements, held_guards, inside, live, width_mask,
 };
 use hirsel_rt_kernel::unit::cross::Cross;
 use hirsel_rt_kernel::unit::packing::{append, copy_elements, copy_flat};
@@ -290,6 +290,7 @@ fn word_part(
             put_varint(parts, identity.len() as u64);
             parts.extend_from_slice(identity);
         }
+        POSTED_PUBLISHER | POSTED_READER => return Err(units::POSTED_UNRECORDED),
         _ => return Err(HANDLE),
     }
     Ok(())

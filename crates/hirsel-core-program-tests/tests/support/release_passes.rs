@@ -468,6 +468,21 @@ fn spawned_unit_round_trip_matches_evaluator() {
     agree_cases(&module, &[case], false);
 }
 
+include!("posted_register_laws.rs");
+
+#[test]
+fn posted_register_runtime_laws_llvm() {
+    let (module, names) =
+        hirsel_core_program_tests::SourceProgram::lower(POSTED_REGISTER_LAWS_SOURCE, Some("main"));
+    let cases: Vec<_> = POSTED_REGISTER_LAWS_SOURCE
+        .lines()
+        .filter_map(|line| line.strip_prefix("// expect: run "))
+        .map(|run| front_case(&module, &names, run))
+        .collect();
+    assert_eq!(cases.len(), 4);
+    agree_cases(&module, &cases, false);
+}
+
 #[test]
 fn frozen_cursor_preserves_the_failure_index_and_written_prefix() {
     let source = include_str!("../../../../core/front/cases/body/frozen-cursor.hirsel");

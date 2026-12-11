@@ -18,6 +18,8 @@ pub mod coordinator;
 pub mod fs;
 pub mod hooks;
 pub mod net;
+#[cfg(test)]
+mod posted_tests;
 pub mod profile;
 #[cfg(test)]
 mod sim_tests;

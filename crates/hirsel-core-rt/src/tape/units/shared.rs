@@ -310,7 +310,7 @@ pub(in crate::tape) fn arrive(
     kind: u64,
     word: u64,
 ) -> Result<Vec<u8>, &'static str> {
-    use hirsel_core_layout::cross::{CLIENT, MEDIA, SOCKET};
+    use hirsel_core_layout::cross::{CLIENT, MEDIA, POSTED_PUBLISHER, POSTED_READER, SOCKET};
     match kind {
         CLIENT => {
             let o = live.unit_object();
@@ -374,6 +374,7 @@ pub(in crate::tape) fn arrive(
             unsafe { hirsel_rt_host::media::snapshot(word, Some(ordinal)) }
         }
         SOCKET => super::crossing::arrived(live, at, generation, sockets, word),
+        POSTED_PUBLISHER | POSTED_READER => Err(super::POSTED_UNRECORDED),
         _ => Err(CAPABILITY_ITEM),
     }
 }

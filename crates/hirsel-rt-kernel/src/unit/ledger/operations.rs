@@ -14,6 +14,7 @@ pub enum Took {
     SealAnswer,
     Cancel,
     SharedRelease,
+    PostedRelease,
 }
 
 /// The arrival kind, affected identity, and optional checker name.
@@ -694,6 +695,7 @@ impl UnitCtx {
                 (Took::Credits, 0)
             }
             Body::SharedRelease(node) => (Took::SharedRelease, node),
+            Body::PostedRelease(root) => (Took::PostedRelease, root),
             Body::LastRelease(retained, conn) => {
                 conn.retire(retained);
                 let id = Arc::as_ptr(&conn).addr();

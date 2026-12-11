@@ -371,6 +371,10 @@ pub(crate) unsafe fn departed(u: &mut LangUnit, value: *const u8, rows: &[[u64; 
             // SAFETY: the value owns this `Shared` holder word.
             let node = unsafe { word(value.add(o[0] as usize)) } as *mut u8;
             unsafe { crate::shared::drop_stand_in(node) };
+        } else if o[1] == POSTED_PUBLISHER || o[1] == POSTED_READER {
+            // SAFETY: the value owns this `Posted` handle word.
+            let root = unsafe { word(value.add(o[0] as usize)) } as *mut crate::posted::PostedRoot;
+            unsafe { crate::posted::drop_stand_in(root) };
         }
     }
 }

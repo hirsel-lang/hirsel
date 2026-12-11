@@ -123,6 +123,9 @@ pub(crate) unsafe fn take(u: &mut LangUnit, took: &Took, id: usize, send_seq: u6
         // credits take.
         Took::Credits => Arrival::Unrecorded("a credits take, which the format has no frame for"),
         Took::SharedRelease => Arrival::SharedRelease(id),
+        Took::PostedRelease => {
+            Arrival::Unrecorded("a Posted register, which this tape format does not record yet")
+        }
         Took::Cancel => Arrival::Cancel,
     };
     // SAFETY: the item is the inbox's newest, still in its connection.

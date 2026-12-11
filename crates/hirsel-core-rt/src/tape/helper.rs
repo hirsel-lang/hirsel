@@ -13,7 +13,9 @@ use super::{
     lifetime::{Seal, finish},
     *,
 };
-use hirsel_core_layout::cross::{CAPABILITY, CLIENT, FUNCTION, MEDIA, SECRET, SHARED, SOCKET};
+use hirsel_core_layout::cross::{
+    CAPABILITY, CLIENT, FUNCTION, MEDIA, POSTED_PUBLISHER, POSTED_READER, SECRET, SHARED, SOCKET,
+};
 use hirsel_rt_host::host_file;
 
 #[path = "helper_value.rs"]
@@ -206,6 +208,7 @@ impl Helper {
                     // SAFETY: the initialized result uniquely holds this media word.
                     MEDIA => unsafe { hirsel_rt_host::media::snapshot(word, None) },
                     SOCKET => units::crossing::sent(sockets, word, Some(0)),
+                    POSTED_PUBLISHER | POSTED_READER => Err(units::POSTED_UNRECORDED),
                     _ => units::item_grants::sent(&grants, kind, word),
                 }
             };
@@ -649,6 +652,7 @@ unsafe fn replay_args(
                 },
                 SOCKET => units::crossing::sent(sockets, word, Some(0)),
                 MEDIA => hirsel_rt_host::media::snapshot(word, None),
+                POSTED_PUBLISHER | POSTED_READER => Err(units::POSTED_UNRECORDED),
                 _ => Err(HANDLE),
             },
         )

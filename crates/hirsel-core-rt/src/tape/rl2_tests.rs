@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "posted_tests.rs"]
+mod posted;
+
 #[test]
 fn rl2_missing_close_and_buffer_fit() {
     let (original, _, verdict) = replay(HAND, 70_000, Variant::Same, &ending()).unwrap();

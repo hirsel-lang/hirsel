@@ -383,9 +383,11 @@ impl super::Body {
                 format!("{} bytes", v.bytes())
             }
             Body::Item(_, v) => format!("{} bytes tag {}", v.bytes(), v.tag),
-            Body::Close(_) | Body::SealAnswer(_) | Body::Cancel | Body::SharedRelease(_) => {
-                String::new()
-            }
+            Body::Close(_)
+            | Body::SealAnswer(_)
+            | Body::Cancel
+            | Body::SharedRelease(_)
+            | Body::PostedRelease(_) => String::new(),
         }
     }
 }
