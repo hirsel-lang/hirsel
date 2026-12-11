@@ -1,9 +1,9 @@
 use super::*;
 
 /// The closed sequence instructions and `exchange` (§2.7): each names a carrier
-/// place whose `seq` or `map` edge fixes the element type (a map's element is its
-/// entry, §3.5 M5), and an element place of that type, or two places of one
-/// fixed-size type.
+/// place whose `seq`, `columns` or `map` edge fixes the element type (a columns
+/// carrier's element is its row; a map's is its entry, §3.5 M5), and an element
+/// place of that type, or two places of one fixed-size type.
 pub(super) fn inst(c: &mut Ctx, inst: &Inst) -> R {
     match *inst {
         Inst::SeqPush { carrier, from } => {
@@ -55,8 +55,9 @@ pub(super) fn inst(c: &mut Ctx, inst: &Inst) -> R {
     }
 }
 
-/// The element place of the carrier `carrier` names: a `seq E` carrier's `E`, or a
-/// `map K V` carrier's entry. The carrier is written.
+/// The element place of the carrier `carrier` names: a `seq E` carrier's `E`, a
+/// `columns R` carrier's row `R`, or a `map K V` carrier's entry. The carrier is
+/// written.
 fn sequence(c: &Ctx, carrier: AddressId) -> Result<places::At, String> {
     c.writes(carrier)?;
     let place = c.place(carrier)?;
@@ -64,12 +65,14 @@ fn sequence(c: &Ctx, carrier: AddressId) -> Result<places::At, String> {
         Some(hirsel_core_layout::FieldTy::Map(k, v)) => {
             Some(places::At::MapEntry((**k).clone(), (**v).clone()))
         }
-        Some(hirsel_core_layout::FieldTy::Seq(e)) => Some(places::field_at(c.m, e)),
+        Some(hirsel_core_layout::FieldTy::Seq(e) | hirsel_core_layout::FieldTy::Columns(e)) => {
+            Some(places::field_at(c.m, e))
+        }
         _ => None,
     };
     e.ok_or_else(|| {
         format!(
-            "a{}: a closed instruction on a place that is not a sequence or map carrier",
+            "a{}: a closed instruction on a place that is not a sequence, columns or map carrier",
             carrier.0
         )
     })

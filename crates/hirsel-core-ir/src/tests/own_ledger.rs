@@ -176,6 +176,37 @@ b2:
         refusal("map_slots", map),
         Err((RefusalKind::LenWord, Some(1)))
     );
+    // An owning columns' `len` word is its row count: raised raw, it makes rows
+    // live that nothing wrote (C6).
+    let columns = r#"core v1
+type t0 = own "app@1/main/Leaf" { x: u64 }
+type t1 = own "app@1/main/Row" { k: u64, b: box t0 }
+type t2 = own "app@1/main/Cols" { c: columns t1 }
+inst n0 = app@1/main/f [] []
+sig g0 = (&mut t2) -> ()
+fn f0 = n0 g0 {
+  addr a0 = v0 field 0 seq len : u64
+  addr a1 = v0 field 0 seq cap : u64
+b0(v0: ptr(place t2)):
+  address a0
+  address a1
+  v1: u64 = read a0
+  v2: u64 = read a1
+  v3: u64 = const 1
+  v4: u64 = add v1, v3
+  v5: bool = le v4, v2
+  branch v5, b1, b2
+b1:
+  store a0, v4
+  return
+b2:
+  return
+}
+"#;
+    assert_eq!(
+        refusal("columns_len", columns),
+        Err((RefusalKind::LenWord, Some(1)))
+    );
 }
 
 /// Bug (c): `seq.push` writes element `len`, so it needs `len < cap`; at `len == cap`
@@ -698,4 +729,126 @@ pub(super) fn a_write_of_an_exclusive_place_keeps_an_entry_live() {
         "  addr a3 = v6 : t3\nb0(v0: ptr(place t2), v6: ptr(place t3))",
     );
     assert_eq!(refusal("own_bytes", &text), Ok(()));
+}
+
+/// Bug: an owning columns' elements had no liveness rule and were bounded by
+/// capacity rather than length, so a popped row's box could be dropped again (C6).
+#[test]
+pub(super) fn a_columns_row_is_held_to_the_element_ledger() {
+    let header = r#"core v1
+type t0 = own "app@1/main/Leaf" { x: u64 }
+type t1 = own "app@1/main/Holder" { b: box t0 }
+type t2 = own "app@1/main/Row" { k: u64, b: box t0 }
+type t3 = own "app@1/main/Cols" { c: columns t2 }
+inst n0 = app@1/main/f [] []
+"#;
+    let body = |bound: &str, b1: &str| {
+        format!(
+            "{header}sig g0 = (&mut t3) -> ()
+fn f0 = n0 g0 {{
+  addr a0 = v0 field 0 seq {bound} : u64
+  addr a1 = v0 field 0 deref field 1 index v2 : t1
+b0(v0: ptr(place t3)):
+  address a0
+  v1: u64 = read a0
+  v2: u64 = const 0
+  v3: bool = lt v2, v1
+  branch v3, b1, b2
+b1:
+{b1}  return
+b2:
+  return
+}}
+"
+        )
+    };
+    let past_len = body("cap", "  address a1\n  drop a1 t1\n");
+    let past_err =
+        wf::module_with_budget(&load("past_len", &past_len), &DecodeBudget::built().debit())
+            .expect_err("walk behind capacity only must be refused");
+    assert!(
+        matches!(past_err, Error::Invalid(ref s) if s.contains("not proven below carrier length or capacity")),
+        "past_len: {past_err}"
+    );
+    let twice = body(
+        "len",
+        "  address a1\n  drop a1 t1\n  address a1\n  drop a1 t1\n",
+    );
+    assert_eq!(
+        refusal("drop_twice", &twice),
+        Err((RefusalKind::ElementHole, Some(1)))
+    );
+    let left_dead = body("len", "  address a1\n  drop a1 t1\n");
+    assert_eq!(
+        refusal("left_dead", &left_dead),
+        Err((RefusalKind::ElementHole, Some(1)))
+    );
+    let popped = format!(
+        "{header}sig g0 = (&mut t3) -> ()
+fn f0 = n0 g0 {{
+  slot s0 = t2
+  addr a0 = v0 field 0 seq len : u64
+  addr a1 = v0 : t3
+  addr a2 = s0 : t2
+b0(v0: ptr(place t3)):
+  address a0
+  v1: u64 = read a0
+  v2: u64 = const 0
+  v3: bool = lt v2, v1
+  branch v3, b1, b2
+b1:
+  live s0
+  address a1
+  address a2
+  seq_pop a1, a2
+  drop a2 t2
+  dead s0
+  return
+b2:
+  return
+}}
+"
+    );
+    assert_eq!(refusal("popped", &popped), Ok(()));
+    // Row `i`'s other columns stay reachable while a hole is open on row `i`,
+    // so a row can be taken apart and rebuilt in one block; another row cannot.
+    let rebuilt = format!(
+        "{header}sig g0 = (&mut t3, u64, u64, &take t1) -> ()
+fn f0 = n0 g0 {{
+  addr a0 = v0 field 0 seq len : u64
+  addr a1 = v0 field 0 deref field 0 index v1 : u64
+  addr a2 = v0 field 0 deref field 1 index v1 : t1
+  addr a3 = v0 field 0 deref field 0 index v2 : u64
+  addr a4 = v3 : t1
+b0(v0: ptr(place t3), v1: u64, v2: u64, v3: ptr(place t1)):
+  address a0
+  v4: u64 = read a0
+  v5: bool = lt v1, v4
+  v6: bool = lt v2, v4
+  v7: bool = bitand v5, v6
+  branch v7, b1, b2
+b1:
+  address a2
+  drop a2 t1
+  address a1
+  store a1, v1
+  address a4
+  copy a2, a4, whole move
+  return
+b2:
+  address a4
+  drop a4 t1
+  return
+}}
+"
+    );
+    assert_eq!(refusal("row_rebuilt", &rebuilt), Ok(()));
+    let other_row = rebuilt.replace(
+        "  address a1\n  store a1, v1\n",
+        "  address a3\n  v8: u64 = read a3\n",
+    );
+    assert_eq!(
+        refusal("other_row_in_hole", &other_row),
+        Err((RefusalKind::ElementHole, Some(1)))
+    );
 }

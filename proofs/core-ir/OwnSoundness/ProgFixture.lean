@@ -3734,6 +3734,56 @@ set_option maxRecDepth 100000 in
 theorem «a_hole_is_one_element_refilled_whole_in_its_block».«refilled_whole».accepted : Accepted «a_hole_is_one_element_refilled_whole_in_its_block».«refilled_whole» :=
   ⟨«a_hole_is_one_element_refilled_whole_in_its_block».«refilled_whole».start, by decide +kernel⟩
 
+/-- `a_columns_row_is_held_to_the_element_ledger/popped`: accepted. -/
+def «a_columns_row_is_held_to_the_element_ledger».«popped» : Prog where
+  slots := 1
+  roots := 2
+  views := [false]
+  joins := []
+  under := fun
+    | 0 => [⟨1, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨1, [(0, 0, 0), (2, 1, 0)], false⟩]
+    | 1 => [⟨1, [], false⟩]
+    | 2 => [⟨0, [], false⟩]
+    | _ => []
+  base := fun
+    | 0 => some (0, ⟨[(0, 0, 0), (2, 1, 0)], false⟩)
+    | 1 => some (0, ⟨[], false⟩)
+    | _ => none
+  sole := fun _ => false
+  tracked := [⟨0, [], false⟩]
+  cells := [.pair ⟨0, [], false⟩ none]
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.use 0], none, false⟩,
+    ], .other [.sealed] [⟨1, [], []⟩, ⟨2, [], []⟩]⟩,
+    ⟨[
+      ⟨[.begin 0], none, false⟩,
+      ⟨[.use 1, .invalidate 1, .write 2, .sealed, .guard true], none, false⟩,
+      ⟨[.drop 2, .sealed], none, true⟩,
+      ⟨[.dead 0], none, false⟩,
+    ], .other [.sealed] []⟩,
+    ⟨[
+    ], .other [.sealed] []⟩,
+  ]
+  owned := []
+  nulls := []
+
+/-- `solve`'s block start states. -/
+def «a_columns_row_is_held_to_the_element_ledger».«popped».start : Nat → Option AState := table «a_columns_row_is_held_to_the_element_ledger».«popped» [
+    some ⟨[3], [], [], [false], [], []⟩,
+    some ⟨[3], [], [], [false], [], []⟩,
+    some ⟨[3], [], [], [false], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «a_columns_row_is_held_to_the_element_ledger».«popped».accepted : Accepted «a_columns_row_is_held_to_the_element_ledger».«popped» :=
+  ⟨«a_columns_row_is_held_to_the_element_ledger».«popped».start, by decide +kernel⟩
+
 /-- `a_pointer_remade_from_a_join_keeps_the_joins_state/whole_ok`: accepted. -/
 def «a_pointer_remade_from_a_join_keeps_the_joins_state».«whole_ok» : Prog where
   slots := 1
@@ -8121,17 +8171,23 @@ theorem «a_drop_through_a_join_reads_what_the_join_is_bound_to».«rewritten».
 * `a_core_instance_name_buys_no_element_trust/core@1/list/f`: tracks no place; refused by another check: f0: b1: i3: an element place dies while Pl { root: 0, steps: [(6, 0, 0), (9, 0, 0)], cut: false } is dead
 * `a_raw_length_store_over_dropped_elements_is_refused/raised_over_dropped`: tracks no place; refused by another check: f0: b2: i1: an owning carrier's length or storage changes outside a proven closed length instruction
 * `a_raw_length_store_over_dropped_elements_is_refused/map_slots`: tracks no place; refused by another check: f0: b1: i0: an owning carrier's length or storage changes outside a proven closed length instruction
+* `a_raw_length_store_over_dropped_elements_is_refused/columns_len`: tracks no place; refused by another check: f0: b1: i0: an owning carrier's length or storage changes outside a proven closed length instruction
 * `a_pointer_to_a_popped_element_is_stale/walk_after_pop`: refused by a check the model does not have: b1: v6: a borrow used where its place may have died
 * `a_map_entry_is_held_to_the_element_ledger/map`: tracks no place; refused by another check: f0: b1: i0: a map entry's key or value is reached, the entry used whole, or its meta written non-zero, where it is not proven Live
 * `a_map_value_is_reached_only_in_a_live_entry/unproven`: tracks no place; refused by another check: f0: b1: i0: a map entry's key or value is reached, the entry used whole, or its meta written non-zero, where it is not proven Live
 * `a_map_value_is_reached_only_in_a_live_entry/live`: tracks no place, so the analysis checks nothing
-* `a_map_value_is_reached_only_in_a_live_entry/through_retired`: holds map entries, which the model's element ledger has not
-* `a_map_value_is_reached_only_in_a_live_entry/through_live`: holds map entries, which the model's element ledger has not
-* `a_live_map_entry_is_killed_once/twice`: tracks no place; refused by another check: f0: b2: i2: a place dies in map entry Pl { root: 0, steps: [(6, 0, 0), (0, 0, 0), (9, 0, 0)], cut: false } while Pl { root: 0, steps: [(6, 0, 0), (0, 0, 0), (9, 0, 0), (0, 2, 0)], cut: false } is dead
+* `a_map_value_is_reached_only_in_a_live_entry/through_retired`: holds map entries or columns rows, which the model's element ledger has not
+* `a_map_value_is_reached_only_in_a_live_entry/through_live`: holds map entries or columns rows, which the model's element ledger has not
+* `a_live_map_entry_is_killed_once/twice`: tracks no place; refused by another check: f0: b2: i2: a place dies in Pl { root: 0, steps: [(6, 0, 0), (0, 0, 0), (9, 0, 0)], cut: false } while Pl { root: 0, steps: [(6, 0, 0), (0, 0, 0), (9, 0, 0), (0, 2, 0)], cut: false } is dead
 * `a_live_map_entry_is_killed_once/left_live`: tracks no place; refused by another check: f0: b2: element place Pl { root: 0, steps: [(6, 0, 0), (0, 0, 0), (9, 0, 0), (0, 2, 0)], cut: false } is dead at the block's end
 * `a_vacant_map_entry_is_not_revived/revived`: tracks no place; refused by another check: f0: b1: i2: a map entry's key or value is reached, the entry used whole, or its meta written non-zero, where it is not proven Live
 * `a_vacant_map_entry_is_not_revived/kept_live`: tracks no place, so the analysis checks nothing
 * `a_write_of_an_exclusive_place_keeps_an_entry_live/own_bytes`: tracks no place, so the analysis checks nothing
+* `a_columns_row_is_held_to_the_element_ledger/past_len`: tracks no place; refused by another check: f0: b1: a1: storage index v2 not proven below carrier length or capacity
+* `a_columns_row_is_held_to_the_element_ledger/drop_twice`: tracks no place; refused by another check: f0: b1: i3: a place dies in Pl { root: 0, steps: [(6, 0, 0), (9, 0, 0)], cut: false } while Pl { root: 0, steps: [(6, 0, 0), (0, 1, 0), (9, 0, 0)], cut: false } is dead
+* `a_columns_row_is_held_to_the_element_ledger/left_dead`: tracks no place; refused by another check: f0: b1: element place Pl { root: 0, steps: [(6, 0, 0), (0, 1, 0), (9, 0, 0)], cut: false } is dead at the block's end
+* `a_columns_row_is_held_to_the_element_ledger/row_rebuilt`: holds map entries or columns rows, which the model's element ledger has not
+* `a_columns_row_is_held_to_the_element_ledger/other_row_in_hole`: holds map entries or columns rows, which the model's element ledger has not
 * `a_borrow_of_a_dropped_box_is_stale/dropped_box`: refused by a check the model does not have: b0: v1: a borrow used where its place may have died
 * `a_pointer_into_a_grown_carrier_is_stale/grown`: refused by a check the model does not have: b1: v5: a borrow used where its place may have died
 * `a_non_taking_word_holds_its_region_token/closed_token`: refused by a check the model does not have: b0: a0: reads a word that may hold a stale borrow
@@ -8365,6 +8421,7 @@ theorem verdicts :
     refuses «a_hole_is_one_element_refilled_whole_in_its_block».«across_edge» «a_hole_is_one_element_refilled_whole_in_its_block».«across_edge».start 1 = true ∧
     ¬ Accepted «a_hole_is_one_element_refilled_whole_in_its_block».«across_edge» ∧
     Accepted «a_hole_is_one_element_refilled_whole_in_its_block».«refilled_whole» ∧
+    Accepted «a_columns_row_is_held_to_the_element_ledger».«popped» ∧
     Accepted «a_pointer_remade_from_a_join_keeps_the_joins_state».«whole_ok» ∧
     refuses «a_pointer_remade_from_a_join_keeps_the_joins_state».«whole_twice» «a_pointer_remade_from_a_join_keeps_the_joins_state».«whole_twice».start 4 = true ∧
     ¬ Accepted «a_pointer_remade_from_a_join_keeps_the_joins_state».«whole_twice» ∧
@@ -8568,6 +8625,7 @@ theorem verdicts :
     «a_hole_is_one_element_refilled_whole_in_its_block».«across_edge».refused,
     «a_hole_is_one_element_refilled_whole_in_its_block».«across_edge».rejected,
     «a_hole_is_one_element_refilled_whole_in_its_block».«refilled_whole».accepted,
+    «a_columns_row_is_held_to_the_element_ledger».«popped».accepted,
     «a_pointer_remade_from_a_join_keeps_the_joins_state».«whole_ok».accepted,
     «a_pointer_remade_from_a_join_keeps_the_joins_state».«whole_twice».refused,
     «a_pointer_remade_from_a_join_keeps_the_joins_state».«whole_twice».rejected,

@@ -28,8 +28,6 @@ pub(super) enum Owner {
         carrier: TypeId,
         elem: TypeId,
     },
-    /// Remaining rows of a cut `Columns` (MEM-24): its row `column_drains` entry.
-    Columns(u32),
     /// A destructured resource's block, or a borrowed literal's MEM-34 receipt
     /// with its alloc's `available` (1 when no receipt was issued).
     Free {
@@ -453,10 +451,6 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 }
                 return;
             }
-            Owner::Columns(i) => {
-                self.clean_columns(i, n);
-                return;
-            }
         };
         match (avail, flag) {
             (Avail::Live, _) => self.drop_owner(base, id, frame, literals, n),
@@ -782,7 +776,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 _ if edge.retained.get(&cx.retained_owners).unwrap().contains(&i) => false,
                 // A drain resumes after the element whose drop failed. One the edge
                 // finished is done: its List was cleaned after it and is gone.
-                Owner::Drain { .. } | Owner::Pop { .. } | Owner::Columns(_) => {
+                Owner::Drain { .. } | Owner::Pop { .. } => {
                     i > edge.from && !matches!(edge.cleanup, EdgeCleanup::Temporaries)
                 }
                 _ => i >= edge.from,
@@ -990,9 +984,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let any = self.owners.iter().any(|&o| match o {
             Owner::Slot(s) => matches!(self.var(s).avail, Avail::Live | Avail::Maybe),
             Owner::Temp(t) => matches!(t.avail, Avail::Live | Avail::Maybe),
-            Owner::Drain { .. } | Owner::Pop { .. } | Owner::Columns(_) | Owner::Free { .. } => {
-                true
-            }
+            Owner::Drain { .. } | Owner::Pop { .. } | Owner::Free { .. } => true,
         });
         if !any && !self.open_scopes() {
             return None;

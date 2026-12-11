@@ -3,6 +3,11 @@
 //! (`LenWord`), and an element left without a value is written again before anything
 //! else can see the carrier (`ElementHole`).
 //!
+//! An owning `columns R` is an owning sequence of rows stored column by column: a
+//! hole on row `i` is opened by killing any of its column elements and closed by
+//! refilling that element. While any hole is open on row `i`, no other row of the
+//! carrier is reached (`ElementHole`), while row `i`'s other columns stay reachable.
+//!
 //! An owning map's elements are its entries (§3.5 M1-M5): an entry is Vacant when its
 //! `meta` is 0 and Live otherwise, and only a Live entry's key and value exist. Killing
 //! a Live entry's key or value opens a hole on that entry, which a refill or the zero
@@ -89,22 +94,24 @@ pub(in crate::wf) fn events(b: &Body, l: &Ledger, gi: usize, inst: &Inst, out: &
             .and_then(Option::as_ref)
             .map(|(e, _)| e.clone())
     };
+    let group =
+        |a: AddressId| entry(a).or_else(|| l.row.get(a.index()).and_then(Option::as_ref).cloned());
     let word = |a: AddressId| l.word.get(a.index()).copied().unwrap_or(false);
-    // The event of each use of an element place: in a map entry, its entry's.
-    let dead = |a: AddressId, k: &Pl| match entry(a) {
-        Some(e) => Event::Dead(e, k.clone()),
+    // The event of each use of an element place: in a map entry or columns row, its group's.
+    let dead = |a: AddressId, k: &Pl| match group(a) {
+        Some(g) => Event::Dead(g, k.clone()),
         None => Event::Open(k.clone()),
     };
-    let fill = |a: AddressId, k: &Pl| match entry(a) {
-        Some(e) => Event::Fill(e, k.clone()),
+    let fill = |a: AddressId, k: &Pl| match group(a) {
+        Some(g) => Event::Fill(g, k.clone()),
         None => Event::Close(k.clone()),
     };
-    let walk = |a: AddressId, k: &Pl| match entry(a) {
-        Some(e) => Event::Reach(e, k.clone()),
+    let walk = |a: AddressId, k: &Pl| match group(a) {
+        Some(g) => Event::Reach(g, k.clone()),
         None => Event::Walk(k.clone()),
     };
-    let touch = |a: AddressId, k: &Pl| match entry(a) {
-        Some(e) => Event::Touch(e, k.clone()),
+    let touch = |a: AddressId, k: &Pl| match group(a) {
+        Some(g) => Event::Touch(g, k.clone()),
         None => Event::Elem,
     };
     let access = |a: AddressId, out: &mut Vec<Event>| {
@@ -136,8 +143,8 @@ pub(in crate::wf) fn events(b: &Body, l: &Ledger, gi: usize, inst: &Inst, out: &
         },
         Inst::Pointer { address, .. } => {
             if let Some(k) = elem(address) {
-                out.push(match entry(address) {
-                    Some(e) => Event::Touch(e, k.clone()),
+                out.push(match group(address) {
+                    Some(g) => Event::Touch(g, k.clone()),
                     None => Event::Walk(k.clone()),
                 });
             }
@@ -288,7 +295,7 @@ impl Hole {
         };
         let entry = |en: &Pl, bad: bool, what: &str, h: &Self| {
             refuse(h.within(en) && !bad, Kind::ElementHole, || {
-                format!("{what} in map entry {en:?} while {} is dead", h.open())
+                format!("{what} in {en:?} while {} is dead", h.open())
             })
         };
         match e {

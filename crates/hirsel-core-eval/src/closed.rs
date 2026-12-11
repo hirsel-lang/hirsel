@@ -4,11 +4,13 @@
 use super::*;
 
 /// The cleanup a `seq_truncate` leaves: elements `[from, to)` of the carrier's
-/// storage at `base`, each `stride` bytes of `edge`'s element, or a map's entries
-/// `[from, to)`, of which only the Live ones hold a key and value.
+/// storage at `base`, each `stride` bytes of `edge`'s element, a columns carrier's
+/// `(column, base, stride)` rows, or a map's entries `[from, to)`, of which only
+/// the Live ones hold a key and value.
 pub(super) struct Cut {
     pub edge: FieldTy,
     pub entry: Option<hirsel_core_layout::MapEntry>,
+    pub columns: Vec<(FieldTy, u64, u64)>,
     pub base: u64,
     pub stride: u64,
     pub from: u64,
@@ -16,8 +18,25 @@ pub(super) struct Cut {
 }
 
 impl<'m, H: Host<'m>> Machine<'m, H> {
+    /// `(field_offset_in_row, column_stride)` for each column of `row`.
+    fn column_parts(&self, row: &FieldTy) -> Vec<(u64, u64)> {
+        if let FieldTy::Inline(t) = row
+            && let hirsel_core_layout::Body::Record(fields) = &self.m.types[t.index()].body
+            && !fields.is_empty()
+        {
+            let fixed = self.fixed(*t);
+            return fields
+                .iter()
+                .enumerate()
+                .map(|(k, f)| (fixed.offsets[0][k], self.stride(&f.ty)))
+                .collect();
+        }
+        vec![(0, self.stride(row))]
+    }
+
     /// The carrier at `carrier`: its address, storage, length, capacity, edge and
-    /// element stride. A map's length is its `slots` word and its element an entry.
+    /// element stride. A map's length is its `slots` word and its element an entry;
+    /// a columns carrier's stride is per column (0 here).
     fn seq_carrier(
         &mut self,
         b: &Body,
@@ -26,12 +45,13 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
     ) -> (u64, u64, u64, u64, FieldTy, u64) {
         let at = places[carrier.index()].0;
         let edge = closed_edge(&self.m.types, b.addresses[carrier.index()].ty)
-            .expect("wf: a closed instruction names a sequence or map carrier")
+            .expect("wf: a closed instruction names a sequence, columns or map carrier")
             .clone();
         let stride = match &edge {
             FieldTy::Seq(element) => self.stride(element),
+            FieldTy::Columns(_) => 0,
             FieldTy::Map(k, v) => map_entry(&self.m.types, &self.recipes, k, v).stride,
-            _ => unreachable!("a closed edge is a sequence or a map"),
+            _ => unreachable!("a closed edge is a sequence, columns or a map"),
         };
         self.touch(carrier, at, hirsel_core_layout::SEQ_CARRIER as usize, true);
         let (data, len, cap) = (
@@ -45,10 +65,20 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
     pub(super) fn closed(&mut self, b: &Body, places: &[(u64, At)], inst: &Inst) {
         match *inst {
             Inst::SeqPush { carrier, from } => {
-                let (at, data, len, cap, _, n) = self.seq_carrier(b, places, carrier);
+                let (at, data, len, cap, edge, n) = self.seq_carrier(b, places, carrier);
                 assert!(len < cap, "push onto a full carrier");
-                // A zero-sized element has no storage: its carrier's data may be null.
-                if n > 0 {
+                if let FieldTy::Columns(row) = &edge {
+                    let f = places[from.index()].0;
+                    let mut base = data;
+                    for (field_off, stride) in self.column_parts(row) {
+                        if stride > 0 {
+                            self.touch(from, f + field_off, stride as usize, false);
+                            self.copy_bytes(f + field_off, base + len * stride, stride as usize);
+                        }
+                        base += (cap * stride).next_multiple_of(8);
+                    }
+                } else if n > 0 {
+                    // A zero-sized element has no storage: its carrier's data may be null.
                     let f = places[from.index()].0;
                     self.touch(from, f, n as usize, false);
                     self.copy_bytes(f, data + len * n, n as usize);
@@ -56,13 +86,28 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
                 self.store(at + 8, 8, len + 1);
             }
             Inst::SeqPop { carrier, to } => {
-                let (at, data, len, _, _, n) = self.seq_carrier(b, places, carrier);
+                let (at, data, len, cap, edge, n) = self.seq_carrier(b, places, carrier);
                 assert!(len > 0, "pop from an empty carrier");
-                self.store(at + 8, 8, len - 1);
-                if n > 0 {
+                let new_len = len - 1;
+                self.store(at + 8, 8, new_len);
+                if let FieldTy::Columns(row) = &edge {
+                    let t = places[to.index()].0;
+                    let mut base = data;
+                    for (field_off, stride) in self.column_parts(row) {
+                        if stride > 0 {
+                            self.touch(to, t + field_off, stride as usize, true);
+                            self.copy_bytes(
+                                base + new_len * stride,
+                                t + field_off,
+                                stride as usize,
+                            );
+                        }
+                        base += (cap * stride).next_multiple_of(8);
+                    }
+                } else if n > 0 {
                     let t = places[to.index()].0;
                     self.touch(to, t, n as usize, true);
-                    self.copy_bytes(data + (len - 1) * n, t, n as usize);
+                    self.copy_bytes(data + new_len * n, t, n as usize);
                 }
             }
             Inst::Exchange { a, b: other } => {
@@ -92,7 +137,7 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
         carrier: AddressId,
         to: ValueId,
     ) -> Cut {
-        let (at, data, len, _, edge, stride) = self.seq_carrier(b, places, carrier);
+        let (at, data, len, cap, edge, stride) = self.seq_carrier(b, places, carrier);
         let to = vals[to.index()];
         assert!(to <= len, "truncate past the carrier's length");
         self.store(at + 8, 8, to);
@@ -100,9 +145,24 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
             FieldTy::Map(k, v) => Some(map_entry(&self.m.types, &self.recipes, k, v)),
             _ => None,
         };
+        let columns = match &edge {
+            FieldTy::Columns(row) => {
+                let mut cols = Vec::new();
+                let mut base = data;
+                for (col, col_stride) in
+                    hirsel_core_layout::column_strides(&self.m.types, &self.recipes, row)
+                {
+                    cols.push((col, base, col_stride));
+                    base += (cap * col_stride).next_multiple_of(8);
+                }
+                cols
+            }
+            _ => Vec::new(),
+        };
         Cut {
             edge,
             entry,
+            columns,
             base: data,
             stride,
             from: to,

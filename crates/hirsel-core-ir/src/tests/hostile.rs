@@ -734,7 +734,7 @@ const MUTATIONS: &[(&str, &str, fn(&mut Module))] = &[
         };
     }),
     (
-        "a1: a closed instruction on a place that is not a sequence or map carrier",
+        "a1: a closed instruction on a place that is not a sequence, columns or map carrier",
         SEQ_OPS,
         |m| first!(m, b, Inst::SeqPush { carrier, .. } => *carrier = AddressId(1)),
     ),

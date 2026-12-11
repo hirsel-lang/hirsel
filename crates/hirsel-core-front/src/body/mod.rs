@@ -61,6 +61,7 @@ mod closures;
 mod code_describe;
 mod codec_glue;
 mod columns;
+mod columns_grow;
 mod compact;
 mod compare;
 mod constants;
@@ -1127,8 +1128,6 @@ struct Cx<'c, 'a, 'e> {
     /// The argument being checked is `list.set_lanes`'s, the one `mut` loan a
     /// column takes (MEM-24).
     column_mut: bool,
-    /// The cut rows of each `Columns` drain owner (`Owner::Columns`).
-    column_drains: Vec<columns::ColumnDrain>,
     /// The call whose copyable view arguments are passed by address rather than
     /// snapshotted, and the arguments so passed.
     direct_call: Option<(u32, Option<SlotId>)>,

@@ -119,24 +119,18 @@
 //!
 //! # Own-row finalizers and clone bodies (FORM v1c)
 //!
-//! An own row may name a finalizer and a clone body. Both are ordinary checked
-//! bodies: no rule reads which package an instance claims, so core's code is held
-//! to the same rules as any other module's (a `Deque`'s slots are `Option`
-//! elements of an owning `List`). The element ledger holds owning `seq` storage
-//! only: `map` entries and owning `columns` rows stay outside it, and their
-//! liveness is still the publisher's proviso.
-//! - **A finalizer on an own row** (`type tN = own "Deque[T]" drop fM { .. }`,
-//!   `DropRecipe::finalizer`) is called with the value's address, as `(ptr) ->
-//!   ()`, before its fields are cleaned (FAIL-8), under the current limit with no
-//!   grant and no cause cell. It cannot fail: wf refuses a finalizer body from which
-//!   a failure is reachable ([`failure::Failures`]: a fallible instruction, `raise`
-//!   or `propagate`, an indirect call, a failing runtime call, or a call of such a
-//!   function or of one whose body the module does not hold). Arithmetic its
-//!   invariants bound is written wrapping. A module that only names the row holds no
-//!   body to check; the one that defines it does. The fields' cleanup then drops the values, resuming
-//!   past a failed drop as it always does (FAIL-12). In counted cleanup the
-//!   finalizer is step 0 of its row and its fields follow as their own steps, so
-//!   no frame word goes into the row before the finalizer has run.
+//! An own row may name a finalizer and a clone body. Both are ordinary checked bodies: no rule reads which package an
+//! instance claims, so core's code is held to the same rules as any other module's (a `Deque`'s slots are `Option`
+//! elements of an owning `List`). The element ledger holds every owning carrier form: `seq`, `columns` and `map`.
+//! - **A finalizer on an own row** (`type tN = own "Deque[T]" drop fM { .. }`, `DropRecipe::finalizer`) is called with
+//!   the value's address, as `(ptr) -> ()`, before its fields are cleaned (FAIL-8), under the current limit with no
+//!   grant and no cause cell. It cannot fail: wf refuses a finalizer body from which a failure is reachable
+//!   ([`failure::Failures`]: a fallible instruction, `raise` or `propagate`, an indirect call, a failing runtime call,
+//!   or a call of such a function or of one whose body the module does not hold). Arithmetic its invariants bound is
+//!   written wrapping. A module that only names the row holds no body to check; the one that defines it does. The
+//!   fields' cleanup then drops the values, resuming past a failed drop as it always does (FAIL-12). In counted cleanup
+//!   the finalizer is step 0 of its row and its fields follow as their own steps, so no frame word goes into the row
+//!   before the finalizer has run.
 //! - **A clone body on an own row** (`type tN = own "Deque[T]" clone fM { .. }`,
 //!   `Shape::clone`, MEM-17) is `(ptr from, ptr to) -> (u64 requested, u64
 //!   available)`. A derived clone of any value holding the row copies its bytes and
@@ -377,34 +371,38 @@
 //! - `hirsel_core_host_stat` appends the inode to the ordinary C outcome. The
 //!   Stat rows expose it after the file kind.
 //!
+//! # Columns (FORM v1b)
+//!
+//! `Columns[R]` (`FieldTy::Columns(R)`, MEM-24) stores `R` rows column by column in one block (column `k` after prior
+//! `round8(cap × stride)` runs, `hirsel_core_layout::columns`/`column_strides`). An owning `columns R` obeys the owning
+//! sequence rules: every column walk needs `i < len`; `len`, `capacity` and data change only by closed length
+//! instructions, length-0 install, or whole move (`LenWord`); `seq.push`/`seq.pop` scatter/gather `R` across columns,
+//! `seq.truncate` cleans cut rows in ascending index and field order, and `exchange` swaps one column's elements (row
+//! swaps emit one per column in one block); killing any column element of row `i` opens a per-row hole closed in the
+//! same block (`ElementHole`), blocking other rows while keeping row `i`'s other columns reachable.
+//!
 //! # Maps (FORM v1b)
 //!
-//! `map.new` is the empty carrier `{0, 0, 0}` and `map.len` reads the live count.
-//! `get`, `insert`, `set` and `remove` are ordinary code in core's `map` module over
-//! private bodiless operations on the `map_entry` recipe. The carrier is an owning
-//! sequence of entries `{meta, key, value}` followed by the lookup index (a power of
-//! two of u64 words, each a slot + 1 or 0, probed linearly). An entry is Vacant when
-//! its `meta` is 0 and Live otherwise; only a Live entry's key and value exist.
+//! `map.new` is the empty carrier `{0, 0, 0}` and `map.len` reads the live count. `get`, `insert`, `set` and `remove`
+//! are ordinary code in core's `map` module over private bodiless operations on the `map_entry` recipe. The carrier is
+//! an owning sequence of entries `{meta, key, value}` followed by the lookup index (a power of two of u64 words, each a
+//! slot + 1 or 0, probed linearly). An entry is Vacant when its `meta` is 0 and Live otherwise; only a Live entry's key
+//! and value exist.
 //!
-//! Entries live below `slots`, and the carrier's words change only through the
-//! closed length instructions, an install at length 0, or a whole move (M1). A key
-//! or value is reached only under a dominating `ne 0` on its entry's `meta` (M2).
-//! A `meta` store writes 0, or writes an entry already proven Live; nothing revives
-//! a Vacant entry (M3). Killing a Live entry's key or value opens a hole that the
-//! same block closes, by a refill or a zero `meta` store (M4). A push needs
-//! `slots < cap`, a truncate cleans the Live entries it cuts, key before value, and an
-//! exchange swaps whole entries (M5). The index words are plain words (M6), written
-//! only through the map's own carrier: each group write is bounded by the length of
-//! a read-only `map_groups` view made at the map's current capacity.
+//! Entries live below `slots`, and the carrier's words change only through the closed length instructions, an install at
+//! length 0, or a whole move (M1). A key or value is reached only under a dominating `ne 0` on its entry's `meta` (M2).
+//! A `meta` store writes 0, or writes an entry already proven Live; nothing revives a Vacant entry (M3). Killing a Live
+//! entry's key or value opens a hole that the same block closes, by a refill or a zero `meta` store (M4). A push needs
+//! `slots < cap`, a truncate cleans the Live entries it cuts, key before value, and an exchange swaps whole entries
+//! (M5). The index words are plain words (M6), written only through the map's own carrier: each group write is bounded
+//! by the length of a read-only `map_groups` view made at the map's current capacity.
 //!
-//! Each operation is a sequence of those steps. Every slot access bounds the slot by
-//! `slots`; a key or value access and `with_value` also prove it Live, trapping
-//! otherwise. Appending builds the entry in a frame slot and pushes it. `kill` and
-//! `take_entry` move or drop the key and value, then store 0 to `meta`, in one block.
-//! Growth installs fresh storage at length 0, pushes the Live entries in order
-//! (zeroing each source `meta`), and drops the old carrier whole. `compact` exchanges
-//! Live entries down and truncates to the live count. Cleanup is the sequence's: Live
-//! entries in order, each key before its value.
+//! Each operation is a sequence of those steps. Every slot access bounds the slot by `slots`; a key or value access and
+//! `with_value` also prove it Live, trapping otherwise. Appending builds the entry in a frame slot and pushes it. `kill`
+//! and `take_entry` move or drop the key and value, then store 0 to `meta`, in one block. Growth installs fresh storage
+//! at length 0, pushes the Live entries in order (zeroing each source `meta`), and drops the old carrier whole. `compact`
+//! exchanges Live entries down and truncates to the live count. Cleanup is the sequence's: Live entries in order, each
+//! key before its value.
 //!
 //! A key's hash is SipHash-1-3 of its structural encoding, using the run key
 //! acquired at CAP-8. Encode fields in declaration order and a variant's case

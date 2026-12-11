@@ -58,6 +58,9 @@ pub(super) struct AddrStorage {
     /// The entry of an owning map the address lies in, not under a `deref` past it, and
     /// which part of it the address is.
     pub(super) entry: Option<(Pl, Part)>,
+    /// The row of an owning `columns` the address lies in (the carrier, its `deref`,
+    /// and the row index, without the column field), not under a `deref` past it.
+    pub(super) row: Option<Pl>,
     /// The owning map entries whose key or value the address passes through: each
     /// must be proven Live where the address is used (§3.5 M2).
     pub(super) live: Vec<Pl>,
@@ -74,16 +77,19 @@ pub(in crate::wf) enum Part {
     Held,
 }
 
-/// Whether the carrier `form` (`seq E`, or `map K V`) owns its elements: cleaning its
-/// storage drops them (§2.7). A map's elements are its entries, held below `slots`
-/// (its length word) like a sequence's, and an entry's key and value exist only while
-/// its `meta` is non-zero (§3.5 M1-M5). An owning `columns R` keeps the `len..cap`
-/// bounds until it has per-column closed length instructions (C6): its push still
-/// writes each column at `len` before raising it.
+/// Whether the carrier `form` (`seq E`, `columns R`, or `map K V`) owns its elements:
+/// cleaning its storage drops them (§2.7). An owning `columns R` is an owning sequence
+/// of rows stored column by column, bounded by `len`, whose length changes only
+/// through closed length instructions and whose per-row ledger holds holes on one row
+/// at a time. A map's elements are its entries, held below `slots` (its length word)
+/// like a sequence's, and an entry's key and value exist only while its `meta` is
+/// non-zero (§3.5 M1-M5).
 pub(super) fn owning_carrier(m: &Module, recipes: &[RecipeRow], form: &FieldTy) -> bool {
-    matches!(form, FieldTy::Seq(_) | FieldTy::Map(..))
-        && hirsel_core_layout::cleanup_class(&m.types, recipes, form)
-            == Some(hirsel_core_layout::Cleanup::Dynamic)
+    matches!(
+        form,
+        FieldTy::Seq(_) | FieldTy::Columns(_) | FieldTy::Map(..)
+    ) && hirsel_core_layout::cleanup_class(&m.types, recipes, form)
+        == Some(hirsel_core_layout::Cleanup::Dynamic)
 }
 
 pub(super) fn compute_addr_storage(
@@ -142,6 +148,7 @@ pub(super) fn compute_addr_storage(
                     elem: addr_storage[x].elem,
                     under: addr_storage[x].under,
                     entry: addr_storage[x].entry.clone(),
+                    row: addr_storage[x].row.clone(),
                     live: addr_storage[x].live.clone(),
                     ..AddrStorage::default()
                 },
@@ -180,6 +187,7 @@ pub(super) fn compute_addr_storage(
                     st_acc.under |= st_acc.elem;
                     st_acc.elem = false;
                     st_acc.entry = None;
+                    st_acc.row = None;
                     let uw = places::unwrap(m, cur_at.clone());
                     if matches!(
                         uw,
@@ -277,6 +285,12 @@ pub(super) fn compute_addr_storage(
                             let owning = owning(form);
                             st_acc.elem |= owning;
                             if let Some(c) = cur_carrier.clone() {
+                                if owning {
+                                    let mut r = c.clone();
+                                    enter(&mut r, 0);
+                                    exact_step(&mut r, s, Some(init_consts));
+                                    st_acc.row = Some(r);
+                                }
                                 push_acc(
                                     StorageAccess::Index {
                                         carrier: c,

@@ -315,7 +315,6 @@ impl<'c, 'a, 'e> Cx<'c, 'a, 'e> {
             generated_ordinals: Default::default(),
             call_seq: 0,
             column_mut: false,
-            column_drains: Vec::new(),
             direct_call: None,
             direct_args: s.direct_args,
             scalar_calls: s.scalar_calls,

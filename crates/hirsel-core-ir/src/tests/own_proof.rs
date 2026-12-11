@@ -208,6 +208,11 @@ pub(super) const TESTS: &[(&str, &str, fn())] = &[
         own_ledger::a_write_of_an_exclusive_place_keeps_an_entry_live,
     ),
     (
+        "own_ledger",
+        "a_columns_row_is_held_to_the_element_ledger",
+        own_ledger::a_columns_row_is_held_to_the_element_ledger,
+    ),
+    (
         "own_remade_join",
         "a_pointer_remade_from_a_join_keeps_the_joins_state",
         own_remade_join::a_pointer_remade_from_a_join_keeps_the_joins_state,

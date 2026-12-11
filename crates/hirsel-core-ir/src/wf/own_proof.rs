@@ -354,7 +354,10 @@ fn ledger_act(e: &Event) -> Result<String, String> {
         | Event::Touch(..)
         | Event::Retire(_)
         | Event::Vacant => {
-            return Err("holds map entries, which the model's element ledger has not".into());
+            return Err(
+                "holds map entries or columns rows, which the model's element ledger has not"
+                    .into(),
+            );
         }
     })
 }

@@ -1,33 +1,66 @@
 //! The closed sequence instructions and `exchange` (normal form 11). A sequence
-//! carrier's header holds data, length and capacity at words 0, 1 and 2; a map
-//! carrier's holds its entries, `slots` and capacity there, and its elements are
-//! entries, of which only the Live ones (`meta` not 0) hold a key and value.
+//! carrier's header holds data, length and capacity at words 0, 1 and 2; a columns
+//! carrier's scatters and gathers a row across its columns; a map carrier's holds
+//! its entries, `slots` and capacity there, and its elements are entries, of which
+//! only the Live ones (`meta` not 0) hold a key and value.
 use super::function::Function;
 use super::*;
-use cranelift_codegen::ir::{Value, condcodes::IntCC};
-use hirsel_core_layout::FieldTy;
+use cranelift_codegen::ir::{StackSlotData, StackSlotKind, Value, condcodes::IntCC};
+use hirsel_core_layout::{Body as RowBody, FieldTy, Layout};
+
+enum CarrierShape {
+    Seq {
+        stride: u64,
+        meta: Option<u64>,
+    },
+    Columns {
+        row_size: u64,
+        /// `(field_offset_in_row, column_stride)` for each column.
+        parts: Vec<(u64, u64)>,
+    },
+}
 
 impl Function<'_, '_, '_> {
     /// Lower `seq.push`, `seq.pop`, `seq.truncate` or `exchange`.
     pub(super) fn closed(&mut self, inst: &Inst) -> Result<()> {
         match *inst {
             Inst::SeqPush { carrier, from } => {
-                let stride = self.element(carrier).0;
+                let shape = self.carrier_shape(carrier);
                 let (at, from) = (self.addr(carrier), self.addr(from));
                 let len = self.load_word(at, 8);
-                let slot = self.element_at(at, len, stride);
-                self.copy_bytes(slot, from, stride)?;
+                match shape {
+                    CarrierShape::Seq { stride, .. } => {
+                        let slot = self.element_at(at, len, stride);
+                        self.copy_bytes(slot, from, stride)?;
+                    }
+                    CarrierShape::Columns { parts, .. } => {
+                        let data = self.load_word(at, 0);
+                        let cap = self.load_word(at, 16);
+                        let bases = self.column_bases(data, cap, &parts);
+                        self.scatter_columns(&bases, &parts, from, len)?;
+                    }
+                }
                 let len = self.b.ins().iadd_imm_s(len, 1);
                 self.store_word(at, 8, len);
             }
             Inst::SeqPop { carrier, to } => {
-                let stride = self.element(carrier).0;
+                let shape = self.carrier_shape(carrier);
                 let (at, to) = (self.addr(carrier), self.addr(to));
                 let len = self.load_word(at, 8);
                 let len = self.b.ins().iadd_imm_s(len, -1);
                 self.store_word(at, 8, len);
-                let slot = self.element_at(at, len, stride);
-                self.copy_bytes(to, slot, stride)?;
+                match shape {
+                    CarrierShape::Seq { stride, .. } => {
+                        let slot = self.element_at(at, len, stride);
+                        self.copy_bytes(to, slot, stride)?;
+                    }
+                    CarrierShape::Columns { parts, .. } => {
+                        let data = self.load_word(at, 0);
+                        let cap = self.load_word(at, 16);
+                        let bases = self.column_bases(data, cap, &parts);
+                        self.gather_columns(&bases, &parts, to, len)?;
+                    }
+                }
             }
             Inst::SeqTruncate {
                 carrier,
@@ -35,18 +68,17 @@ impl Function<'_, '_, '_> {
                 ty,
                 fail,
             } => {
-                let (stride, meta) = self.element(carrier);
+                let shape = self.carrier_shape(carrier);
                 let at = self.addr(carrier);
                 let to = self.get(to);
                 let old = self.load_word(at, 8);
                 self.store_word(at, 8, to);
                 if self.layouts[ty.index()].drop.is_some() {
                     let glue = self.glues.drops[ty.index()].expect("a cut row's drop glue");
-                    self.cut(at, to, old, (stride, meta), glue, ty, fail)?;
+                    self.cut(at, to, old, &shape, glue, ty, fail)?;
                 }
             }
             Inst::Exchange { a, b } => {
-                use cranelift_codegen::ir::{StackSlotData, StackSlotKind};
                 let ty = self.body.addresses[a.index()].ty;
                 let size = super::place::storage(self.input, self.layouts, ty)?.0;
                 let (a, b) = (self.addr(a), self.addr(b));
@@ -65,21 +97,117 @@ impl Function<'_, '_, '_> {
         Ok(())
     }
 
-    /// The element stride of the sequence or map carrier at `carrier`, and a map
-    /// entry's `meta` offset.
-    fn element(&self, carrier: c::AddressId) -> (u64, Option<u64>) {
+    /// The element layout of the sequence, columns or map carrier at `carrier`.
+    fn carrier_shape(&self, carrier: c::AddressId) -> CarrierShape {
         let place = self.body.addresses[carrier.index()].ty;
         match c::closed_edge(&self.input.types, place) {
-            Some(FieldTy::Seq(item)) => (
-                hirsel_core_layout::field_size(&self.input.types, self.layouts, item).0,
-                None,
-            ),
+            Some(FieldTy::Seq(item)) => CarrierShape::Seq {
+                stride: hirsel_core_layout::field_size(&self.input.types, self.layouts, item).0,
+                meta: None,
+            },
+            Some(FieldTy::Columns(row)) => {
+                let row_size =
+                    hirsel_core_layout::field_size(&self.input.types, self.layouts, row).0;
+                let parts = if let FieldTy::Inline(t) = row.as_ref()
+                    && let RowBody::Record(fields) = &self.input.types[t.index()].body
+                    && !fields.is_empty()
+                {
+                    let Layout::Fixed(fixed) = &self.layouts[t.index()].layout else {
+                        unreachable!("columns record row has fixed layout");
+                    };
+                    fields
+                        .iter()
+                        .enumerate()
+                        .map(|(k, f)| {
+                            (
+                                fixed.offsets[0][k],
+                                hirsel_core_layout::field_size(
+                                    &self.input.types,
+                                    self.layouts,
+                                    &f.ty,
+                                )
+                                .0,
+                            )
+                        })
+                        .collect()
+                } else {
+                    vec![(0, row_size)]
+                };
+                CarrierShape::Columns { row_size, parts }
+            }
             Some(FieldTy::Map(k, v)) => {
                 let e = hirsel_core_layout::map_entry(&self.input.types, self.layouts, k, v);
-                (e.stride, Some(e.meta))
+                CarrierShape::Seq {
+                    stride: e.stride,
+                    meta: Some(e.meta),
+                }
             }
-            _ => unreachable!("wf: a closed instruction names a sequence or map carrier"),
+            _ => unreachable!("wf: a closed instruction names a sequence, columns or map carrier"),
         }
+    }
+
+    /// Column base addresses of a `Columns` block of capacity `cap`.
+    fn column_bases(&mut self, data: Value, cap: Value, parts: &[(u64, u64)]) -> Vec<Value> {
+        let mut bases = Vec::with_capacity(parts.len());
+        let mut base = data;
+        for (k, &(_, stride)) in parts.iter().enumerate() {
+            bases.push(base);
+            if k + 1 < parts.len() && stride > 0 {
+                let bytes = self.b.ins().imul_imm_s(cap, stride as i64);
+                let up = self.b.ins().iadd_imm_s(bytes, 7);
+                let rounded = self.b.ins().band_imm_s(up, -8);
+                base = self.b.ins().iadd(base, rounded);
+            }
+        }
+        bases
+    }
+
+    /// Scatter row at `from` into row `index` of each column.
+    fn scatter_columns(
+        &mut self,
+        bases: &[Value],
+        parts: &[(u64, u64)],
+        from: Value,
+        index: Value,
+    ) -> Result<()> {
+        for (&base, &(field_off, stride)) in bases.iter().zip(parts) {
+            if stride == 0 {
+                continue;
+            }
+            let off = self.b.ins().imul_imm_s(index, stride as i64);
+            let dst = self.b.ins().iadd(base, off);
+            let src = if field_off == 0 {
+                from
+            } else {
+                self.b.ins().iadd_imm_s(from, field_off as i64)
+            };
+            self.copy_bytes(dst, src, stride)?;
+        }
+        Ok(())
+    }
+
+    /// Gather row `index` of each column into row place `to`.
+    fn gather_columns(
+        &mut self,
+        bases: &[Value],
+        parts: &[(u64, u64)],
+        to: Value,
+        index: Value,
+    ) -> Result<()> {
+        for (&base, &(field_off, stride)) in bases.iter().zip(parts) {
+            if stride == 0 {
+                continue;
+            }
+            let off = self.b.ins().imul_imm_s(index, stride as i64);
+            let src = self.b.ins().iadd(base, off);
+            let dst = if field_off == 0 {
+                to
+            } else {
+                self.b.ins().iadd_imm_s(to, field_off as i64)
+            };
+            self.copy_bytes(dst, src, stride)?;
+        }
+        Ok(())
     }
 
     /// The address of element `index` of the carrier whose header is at `at`.
@@ -100,21 +228,36 @@ impl Function<'_, '_, '_> {
     }
 
     /// Drop the cut elements `[to, old)` in ascending order, skipping a map's
-    /// Vacant entries (`meta` at its offset is 0). A failed drop still cleans the
-    /// rest, then the merged status takes `fail` (FAIL-12).
+    /// Vacant entries (`meta` at its offset is 0) and gathering each columns row
+    /// into a stack temporary. A failed drop still cleans the rest, then the
+    /// merged status takes `fail` (FAIL-12).
     #[allow(clippy::too_many_arguments)]
     fn cut(
         &mut self,
         at: Value,
         to: Value,
         old: Value,
-        (stride, meta): (u64, Option<u64>),
+        shape: &CarrierShape,
         glue: cranelift_module::FuncId,
         t: c::TypeId,
         fail: Option<c::BlockId>,
     ) -> Result<()> {
         let mechanical = self.failures.drop_is_mechanical(t);
         let data = self.load_word(at, 0);
+        let col_state = match shape {
+            CarrierShape::Columns { row_size, parts } => {
+                let cap = self.load_word(at, 16);
+                let bases = self.column_bases(data, cap, parts);
+                let slot = self.b.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    (*row_size).max(1) as u32,
+                    3,
+                ));
+                let tmp = self.b.ins().stack_addr(types::I64, slot, 0);
+                Some((bases, tmp))
+            }
+            CarrierShape::Seq { .. } => None,
+        };
         let site = self.site()?;
         let glue = self.calls.reference(self.object, &mut self.b, glue);
         let (head, body, step, done) = (
@@ -134,14 +277,24 @@ impl Function<'_, '_, '_> {
         let more = self.b.ins().icmp(IntCC::UnsignedLessThan, i, old);
         self.b.ins().brif(more, body, &[], done, &[failed.into()]);
         self.b.switch_to_block(body);
-        let off = self.b.ins().imul_imm_s(i, stride as i64);
-        let elem = self.b.ins().iadd(data, off);
-        if let Some(meta) = meta {
-            let live = self.b.create_block();
-            let m = self.load_word(elem, meta as usize);
-            self.b.ins().brif(m, live, &[], step, &[failed.into()]);
-            self.b.switch_to_block(live);
-        }
+        let elem = match (shape, &col_state) {
+            (CarrierShape::Seq { stride, meta }, None) => {
+                let off = self.b.ins().imul_imm_s(i, *stride as i64);
+                let elem = self.b.ins().iadd(data, off);
+                if let Some(meta) = *meta {
+                    let live = self.b.create_block();
+                    let m = self.load_word(elem, meta as usize);
+                    self.b.ins().brif(m, live, &[], step, &[failed.into()]);
+                    self.b.switch_to_block(live);
+                }
+                elem
+            }
+            (CarrierShape::Columns { parts, .. }, Some((bases, tmp))) => {
+                self.gather_columns(bases, parts, *tmp, i)?;
+                *tmp
+            }
+            _ => unreachable!("col_state matches CarrierShape::Columns"),
+        };
         let call = self.b.ins().call(glue, &[elem, site]);
         let failed = if mechanical {
             failed

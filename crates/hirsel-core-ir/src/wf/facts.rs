@@ -539,6 +539,8 @@ pub(super) struct Ledger {
     pub(super) owner: Vec<bool>,
     /// Per address: the owning map entry it lies in, and which part of it it is.
     pub(super) entry: Vec<Option<(Pl, Part)>>,
+    /// Per address: the owning `columns` row it lies in (carrier, `deref`, row index).
+    pub(super) row: Vec<Option<Pl>>,
     /// Instructions that reach a map entry's key or value, write its `meta` non-zero,
     /// or use it whole, where no fact proves it Live (§3.5 M2, M3).
     pub(super) vacant: BTreeSet<usize>,
@@ -598,6 +600,9 @@ pub(super) fn check(
         ledger
             .entry
             .push(acc.entry.clone().filter(|(e, _)| !e.cut && !pl.cut));
+        ledger
+            .row
+            .push(acc.row.clone().filter(|r| !r.cut && !pl.cut));
     }
 
     visit_entry_states(&analysis, b, &scratch, |bi, mut st| {

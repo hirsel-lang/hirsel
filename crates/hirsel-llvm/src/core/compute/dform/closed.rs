@@ -1,29 +1,55 @@
 //! The closed sequence instructions and `exchange` (normal form 11) over wasm32
 //! memory. A sequence carrier's header holds its data address (an `i32`), its
-//! length and its capacity at bytes 0, 8 and 16; a map carrier's holds its
-//! entries, `slots` and capacity there, and its elements are entries, of which
-//! only the Live ones (`meta` not 0) hold a key and value.
+//! length and its capacity at bytes 0, 8 and 16; a columns carrier's scatters and
+//! gathers a row across its columns; a map carrier's holds its entries, `slots`
+//! and capacity there, and its elements are entries, of which only the Live ones
+//! (`meta` not 0) hold a key and value.
 
 use super::*;
+use hirsel_core_layout::{Body as RowBody, Layout};
 
 /// The entry place `exchange` swaps through, sized to the body's largest exchange.
 const EXCHANGE: Local = Local::Named("exchange");
-/// A cut's next element and its merged drop failure.
+/// A cut's next element, merged drop failure, and gathered columns row.
 const CUT_INDEX: Local = Local::Named("cut_index");
 const CUT_FAILED: Local = Local::Named("cut_failed");
+const CUT_ROW: Local = Local::Named("cut_row");
+
+enum CarrierShape {
+    Seq {
+        stride: u64,
+        meta: Option<u64>,
+    },
+    Columns {
+        row_size: u64,
+        parts: Vec<(u64, u64)>,
+    },
+}
 
 impl Dfn<'_, '_> {
     /// The entry places the body's closed instructions use.
     pub(super) fn closed_places(&mut self) -> Lower<()> {
         let body = self.body;
         let mut exchange = 0;
+        let mut cut_row = 0;
         for inst in &body.insts {
-            if let Inst::Exchange { a, .. } = *inst {
-                exchange = exchange.max(self.place(body.addresses[a.index()].ty)?.0);
+            match *inst {
+                Inst::Exchange { a, .. } => {
+                    exchange = exchange.max(self.place(body.addresses[a.index()].ty)?.0);
+                }
+                Inst::SeqTruncate { carrier, .. } => {
+                    if let CarrierShape::Columns { row_size, .. } = self.carrier_shape(carrier) {
+                        cut_row = cut_row.max(row_size.max(1));
+                    }
+                }
+                _ => {}
             }
         }
         if exchange != 0 {
             self.code.sink.alloca(EXCHANGE, &Type::bytes(exchange), 16);
+        }
+        if cut_row != 0 {
+            self.code.sink.alloca(CUT_ROW, &Type::bytes(cut_row), 16);
         }
         if body
             .insts
@@ -41,26 +67,48 @@ impl Dfn<'_, '_> {
         let i64 = Type::I64;
         match *inst {
             Inst::SeqPush { carrier, from } => {
-                let stride = self.seq_stride(carrier).0;
+                let shape = self.carrier_shape(carrier);
                 let at = self.addr(carrier);
                 let len_at = self.offset_word(&at, 8);
                 let len = self.load_at(&i64, &len_at, 8);
-                let slot = self.element_at(&at, &len, stride);
                 let from = self.addr(from);
-                self.move_bytes(&slot, &from, stride);
+                match shape {
+                    CarrierShape::Seq { stride, .. } => {
+                        let slot = self.element_at(&at, &len, stride);
+                        self.move_bytes(&slot, &from, stride);
+                    }
+                    CarrierShape::Columns { parts, .. } => {
+                        let data = self.data(&at);
+                        let cap_at = self.offset_word(&at, 16);
+                        let cap = self.load_at(&i64, &cap_at, 8);
+                        let bases = self.column_bases(&data, &cap, &parts);
+                        self.scatter_columns(&bases, &parts, &from, &len);
+                    }
+                }
                 let len = self.bin(Binary::Add, &i64, &len, &int(1));
                 self.store_at(&i64, &len, &len_at, 8);
             }
             Inst::SeqPop { carrier, to } => {
-                let stride = self.seq_stride(carrier).0;
+                let shape = self.carrier_shape(carrier);
                 let at = self.addr(carrier);
                 let len_at = self.offset_word(&at, 8);
                 let len = self.load_at(&i64, &len_at, 8);
                 let len = self.bin(Binary::Sub, &i64, &len, &int(1));
                 self.store_at(&i64, &len, &len_at, 8);
-                let slot = self.element_at(&at, &len, stride);
                 let to = self.addr(to);
-                self.move_bytes(&to, &slot, stride);
+                match shape {
+                    CarrierShape::Seq { stride, .. } => {
+                        let slot = self.element_at(&at, &len, stride);
+                        self.move_bytes(&to, &slot, stride);
+                    }
+                    CarrierShape::Columns { parts, .. } => {
+                        let data = self.data(&at);
+                        let cap_at = self.offset_word(&at, 16);
+                        let cap = self.load_at(&i64, &cap_at, 8);
+                        let bases = self.column_bases(&data, &cap, &parts);
+                        self.gather_columns(&bases, &parts, &to, &len);
+                    }
+                }
             }
             Inst::SeqTruncate {
                 carrier, to, fail, ..
@@ -82,8 +130,8 @@ impl Dfn<'_, '_> {
                         let data = self.data(&at);
                         self.hook_cut(element, data, (to, old), t, fail);
                     } else {
-                        let stride = self.seq_stride(carrier);
-                        self.cut(&at, &to, &old, stride, t, fail);
+                        let shape = self.carrier_shape(carrier);
+                        self.cut(&at, &to, &old, &shape, t, fail);
                     }
                 }
             }
@@ -104,23 +152,102 @@ impl Dfn<'_, '_> {
         Ok(())
     }
 
-    /// The wasm32 stride of the elements of the sequence or map carrier at
-    /// `carrier`, and a map entry's `meta` offset.
-    fn seq_stride(&self, carrier: AddressId) -> (u64, Option<u64>) {
+    /// The wasm32 element layout of the sequence, columns or map carrier at
+    /// `carrier`.
+    fn carrier_shape(&self, carrier: AddressId) -> CarrierShape {
         let place = self.body.addresses[carrier.index()].ty;
         let types = &self.module().types;
         match hirsel_core_ir::closed_edge(types, place) {
-            Some(FieldTy::Seq(item)) => (
-                PHYSICAL
+            Some(FieldTy::Seq(item)) => CarrierShape::Seq {
+                stride: PHYSICAL
                     .held_size(types, self.input.recipes, Repr::Own, item)
                     .0,
-                None,
-            ),
+                meta: None,
+            },
+            Some(FieldTy::Columns(row)) => {
+                let row_size = PHYSICAL
+                    .held_size(types, self.input.recipes, Repr::Own, row)
+                    .0;
+                let parts = if let FieldTy::Inline(t) = row.as_ref()
+                    && let RowBody::Record(fields) = &types[t.index()].body
+                    && !fields.is_empty()
+                {
+                    let Layout::Fixed(fixed) = &self.input.recipes[t.index()].layout else {
+                        unreachable!("columns record row has fixed layout");
+                    };
+                    fields
+                        .iter()
+                        .enumerate()
+                        .map(|(k, f)| {
+                            (
+                                fixed.offsets[0][k],
+                                PHYSICAL
+                                    .held_size(types, self.input.recipes, Repr::Own, &f.ty)
+                                    .0,
+                            )
+                        })
+                        .collect()
+                } else {
+                    vec![(0, row_size)]
+                };
+                CarrierShape::Columns { row_size, parts }
+            }
             Some(FieldTy::Map(k, v)) => {
                 let e = PHYSICAL.map_entry(types, self.input.recipes, k, v);
-                (e.stride, Some(e.meta))
+                CarrierShape::Seq {
+                    stride: e.stride,
+                    meta: Some(e.meta),
+                }
             }
-            _ => unreachable!("wf: a closed instruction names a sequence or map carrier"),
+            _ => unreachable!("wf: a closed instruction names a sequence, columns or map carrier"),
+        }
+    }
+
+    /// Column base guest addresses of a `Columns` block of capacity `cap`.
+    fn column_bases(&mut self, data: &Value, cap: &Value, parts: &[(u64, u64)]) -> Vec<Value> {
+        let mut bases = Vec::with_capacity(parts.len());
+        let mut base = data.clone();
+        for (k, &(_, stride)) in parts.iter().enumerate() {
+            bases.push(base.clone());
+            if k + 1 < parts.len() && stride > 0 {
+                let bytes = self.bin(Binary::Mul, &Type::I64, cap, &int(stride));
+                let up = self.bin(Binary::Add, &Type::I64, &bytes, &int(7));
+                let rounded = self.bin(Binary::And, &Type::I64, &up, &int(!7u64 as i64));
+                base = self.bin(Binary::Add, &Type::I64, &base, &rounded);
+            }
+        }
+        bases
+    }
+
+    /// Scatter row at guest address `from` into row `index` of each column.
+    fn scatter_columns(
+        &mut self,
+        bases: &[Value],
+        parts: &[(u64, u64)],
+        from: &Value,
+        index: &Value,
+    ) {
+        for (base, &(field_off, stride)) in bases.iter().zip(parts) {
+            if stride == 0 {
+                continue;
+            }
+            let off = self.bin(Binary::Mul, &Type::I64, index, &int(stride));
+            let dst = self.bin(Binary::Add, &Type::I64, base, &off);
+            let src = self.offset_word(from, field_off);
+            self.move_bytes(&dst, &src, stride);
+        }
+    }
+
+    /// Gather row `index` of each column into row place at guest address `to`.
+    fn gather_columns(&mut self, bases: &[Value], parts: &[(u64, u64)], to: &Value, index: &Value) {
+        for (base, &(field_off, stride)) in bases.iter().zip(parts) {
+            if stride == 0 {
+                continue;
+            }
+            let off = self.bin(Binary::Mul, &Type::I64, index, &int(stride));
+            let src = self.bin(Binary::Add, &Type::I64, base, &off);
+            let dst = self.offset_word(to, field_off);
+            self.move_bytes(&dst, &src, stride);
         }
     }
 
@@ -158,19 +285,31 @@ impl Dfn<'_, '_> {
     }
 
     /// Drop the cut elements `[to, old)` of row `t` in ascending order, skipping a
-    /// map's Vacant entries (`meta` 0). A failed drop still cleans the rest, then
-    /// the merged failure takes `fail` (FAIL-12).
+    /// map's Vacant entries (`meta` 0) and gathering each columns row into
+    /// `CUT_ROW`. A failed drop still cleans the rest, then the merged failure
+    /// takes `fail` (FAIL-12).
     fn cut(
         &mut self,
         at: &Value,
         to: &Value,
         old: &Value,
-        (stride, meta): (u64, Option<u64>),
+        shape: &CarrierShape,
         t: TypeId,
         fail: Option<BlockId>,
     ) {
         let (i64, i32) = (Type::I64, Type::I32);
         let data = self.data(at);
+        let col_state = match shape {
+            CarrierShape::Columns { parts, .. } => {
+                let cap_at = self.offset_word(at, 16);
+                let cap = self.load_at(&i64, &cap_at, 8);
+                let bases = self.column_bases(&data, &cap, parts);
+                let tmp_ptr: Value = CUT_ROW.into();
+                let tmp = self.code.coerce(&tmp_ptr, &Type::Ptr, &Type::I64);
+                Some((bases, tmp))
+            }
+            CarrierShape::Seq { .. } => None,
+        };
         let (index, failed): (Value, Value) = (CUT_INDEX.into(), CUT_FAILED.into());
         self.store(&i64, to, &index, 8);
         self.store(&i32, &int(0), &failed, 4);
@@ -187,17 +326,28 @@ impl Dfn<'_, '_> {
         let more = self.cmp(Predicate::Ult, &i64, &i, old);
         self.cond(&more, body, done);
         self.block(body);
-        let off = self.bin(Binary::Mul, &i64, &i, &int(stride));
-        let element = self.bin(Binary::Add, &i64, &data, &off);
-        match meta {
-            Some(meta) => {
-                let m = self.offset_word(&element, meta);
-                let m = self.load_at(&i64, &m, 8);
-                let held = self.cmp(Predicate::Ne, &i64, &m, &int(0));
-                self.cond(&held, live, step);
+        let element = match (shape, &col_state) {
+            (CarrierShape::Seq { stride, meta }, None) => {
+                let off = self.bin(Binary::Mul, &i64, &i, &int(*stride));
+                let element = self.bin(Binary::Add, &i64, &data, &off);
+                match *meta {
+                    Some(meta) => {
+                        let m = self.offset_word(&element, meta);
+                        let m = self.load_at(&i64, &m, 8);
+                        let held = self.cmp(Predicate::Ne, &i64, &m, &int(0));
+                        self.cond(&held, live, step);
+                    }
+                    None => self.br(live),
+                }
+                element
             }
-            None => self.br(live),
-        }
+            (CarrierShape::Columns { parts, .. }, Some((bases, tmp))) => {
+                self.gather_columns(bases, parts, tmp, &i);
+                self.br(live);
+                tmp.clone()
+            }
+            _ => unreachable!("col_state matches CarrierShape::Columns"),
+        };
         self.block(live);
         let site = self.site.clone();
         self.rt(

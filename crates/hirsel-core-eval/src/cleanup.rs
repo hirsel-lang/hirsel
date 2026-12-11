@@ -100,8 +100,9 @@ impl<'m> CleanupWork<'m> {
         Self::new(Work::Release(node, ty, shared))
     }
 
-    /// A `seq_truncate`'s cut elements, in ascending index order; a map's cut
-    /// entries clean only when Live, each key before its value.
+    /// A `seq_truncate`'s cut elements, in ascending index order; a columns' cut
+    /// rows clean each row's columns in field order; a map's cut entries clean only
+    /// when Live, each key before its value.
     pub(super) fn cut(cut: closed::Cut) -> Self {
         Self::new(match (cut.edge, cut.entry) {
             (FieldTy::Map(k, v), Some(e)) => Work::Entries {
@@ -112,10 +113,11 @@ impl<'m> CleanupWork<'m> {
                 k: *k,
                 v: *v,
             },
+            (FieldTy::Columns(_), None) => Work::Rows(cut.columns, cut.from, cut.to),
             (FieldTy::Seq(element), None) => {
                 Work::Rows(vec![(*element, cut.base, cut.stride)], cut.from, cut.to)
             }
-            _ => unreachable!("a closed edge is a sequence or a map"),
+            _ => unreachable!("a closed edge is a sequence, columns or a map"),
         })
     }
 }
