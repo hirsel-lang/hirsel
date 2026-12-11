@@ -73,7 +73,7 @@ pub fn ready_slot() -> String {
     READY_SLOT
 }
 
-fn lease_of(row: SubRow) -> Option[Lease] {
+fn lease_of(row: StoredSubRow) -> Option[Lease] {
     match row.observer {
         Queued(lease) => Some(clone(lease)),
         _ => None,
@@ -81,7 +81,7 @@ fn lease_of(row: SubRow) -> Option[Lease] {
 }
 
 // A Ready item waits for a claim, not for the head, so it has no due-index entry.
-fn awaits_claim(row: SubRow) -> bool {
+fn awaits_claim(row: StoredSubRow) -> bool {
     if row.cancel {
         return false
     }
@@ -164,7 +164,7 @@ pub fn enqueue[A: codec](
     take arg: A,
     when: Due,
 ) -> Result[Id, Error] {
-    let (id, at) = allocate_id(mut tx, t, entries, f.release)?
+    let (id, row_key, at) = allocate_id(mut tx, t, entries, f.release)?
     let due = match when {
         AfterCommit => at,
         At(due) => due
@@ -184,7 +184,7 @@ pub fn enqueue[A: codec](
     )
     let slot = slot_at(lease, id)
     let item = Released(id: id, arg: take arg)
-    write_at(mut tx, t, f.release, id, item, when, at, Queued(take lease))?
+    write_at(mut tx, t, f.release, id, row_key, item, when, at, Queued(take lease))?
     if ready {
         offer(mut tx, t, take slot)?
     }
@@ -230,7 +230,8 @@ fn hand_out[A: codec](
     who: store.Caller,
     at: u64,
 ) -> Result[Option[Claimed[A]], Error] {
-    let mut row = read(mut tx, t, slot.id)?
+    let (key, take row0) = read_with_key(mut tx, t, slot.id)?
+    let mut row = take row0
     let Some(take lease) = lease_of(row) else {
         return Error(StaleAttempt)
     }
@@ -249,11 +250,11 @@ fn hand_out[A: codec](
     row.observer = Queued(take held)
     let _ = stored(store.delete(mut tx, t.ready, slot))?
     settle_marker(mut tx, t, slot.family, slot.key)?
-    stored(store.put(mut tx, t.rows, slot.id, row))?
+    put_subrow_tx(mut tx, t, key, row)?
     Ok(Some(Claimed(id: slot.id, fence: stamp, arg: take value, until: until)))
 }
 
-fn leased_to(row: SubRow, stamp: u64, who: store.Caller) -> bool {
+fn leased_to(row: StoredSubRow, stamp: u64, who: store.Caller) -> bool {
     if row.attempt != stamp {
         return false
     }
@@ -277,7 +278,8 @@ pub fn renew(
     who: store.Caller,
 ) -> Result[Renewed, Error] {
     let at = store.info(mut tx).at
-    let mut row = read(mut tx, t, id)?
+    let (key, take row0) = read_with_key(mut tx, t, id)?
+    let mut row = take row0
     if !leased_to(row, stamp, who) {
         return Error(StaleAttempt)
     }
@@ -291,7 +293,7 @@ pub fn renew(
         return Error(AttemptLimit)
     }
     row.due = until
-    stored(store.put(mut tx, t.rows, id, row))?
+    put_subrow_tx(mut tx, t, key, row)?
     Ok(Until(until))
 }
 
@@ -304,14 +306,14 @@ pub fn complete(
     stamp: u64,
     who: store.Caller,
 ) -> Result[(), Error] {
-    let row = read(mut tx, t, id)?
+    let (key, row) = read_with_key(mut tx, t, id)?
     if !leased_to(row, stamp, who) {
         return Error(StaleAttempt)
     }
     if row.cancel {
         return Error(CancelRequested)
     }
-    consume(mut tx, t, id, Returned(list.new()))
+    consume_key(mut tx, t, key, Returned(list.new()))
 }
 
 /// The answer of a family's ready view for queue `key`. It covers the queue's marker
@@ -327,7 +329,7 @@ pub fn ready_answer[A: codec](
 }
 
 pub fn is_queued(p: Pending) -> bool {
-    match p.row.observer {
+    match p.stored.observer {
         Queued(_) => true,
         _ => false,
     }
@@ -336,9 +338,9 @@ pub fn is_queued(p: Pending) -> bool {
 /// True when the head runs the row's release entry: its lease ran out on the last
 /// hand-out the family allows.
 pub fn exhausted(p: Pending) -> bool {
-    match p.row.observer {
+    match p.stored.observer {
         Queued(lease) => match lease.phase {
-            Leased(_) => p.row.attempt >= lease.max_attempts,
+            Leased(_) => p.stored.attempt >= lease.max_attempts,
             _ => false,
         },
         _ => false,
@@ -349,11 +351,12 @@ pub fn exhausted(p: Pending) -> bool {
 /// whose lease expired, becomes claimable.
 pub fn requeue(mut tx: store.Tx, t: Tables, p: Pending) -> Result[(), Error] {
     let at = store.info(mut tx).at
-    let mut row = read(mut tx, t, p.id)?
+    let (key, take row0) = read_with_key(mut tx, t, p.id)?
+    let mut row = take row0
     if at < row.due {
         return Error(NotDue)
     }
-    if row.cancel || row.attempt != p.row.attempt {
+    if row.cancel || row.attempt != p.stored.attempt {
         return Error(StaleAttempt)
     }
     let Some(take lease) = lease_of(row) else {
@@ -363,13 +366,13 @@ pub fn requeue(mut tx: store.Tx, t: Tables, p: Pending) -> Result[(), Error] {
     again.phase = Ready
     let slot = slot_at(again, p.id)
     row.observer = Queued(take again)
-    stored(store.put(mut tx, t.rows, p.id, row))?
+    put_subrow_tx(mut tx, t, key, row)?
     offer(mut tx, t, take slot)
 }
 
 // A cancelled item is no longer claimable: its slot goes, and the row returns to the
 // due index so the head consumes it.
-fn withdraw(mut tx: store.Tx, t: Tables, id: Id, row: SubRow) -> Result[(), Error] {
+fn withdraw(mut tx: store.Tx, t: Tables, id: Id, row: StoredSubRow) -> Result[(), Error] {
     if !awaits_claim(row) {
         return Ok(())
     }

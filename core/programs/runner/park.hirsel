@@ -16,6 +16,17 @@ type WakeSignal: codec + send =
     | AwaitingPromise(triggers.Destination, Option[Alarm])
     | CompletedPromise(triggers.Id, Bytes)
 
+type CompactAlarm {
+    at: u64,
+    key: triggers.TriggerKey,
+}
+
+type StoredSignal =
+    CompactTimed(CompactAlarm)
+    | CompactAwaiting(u32, Option[CompactAlarm])
+    | CompactCompleted(triggers.TriggerKey, Bytes)
+    | LegacySignal(WakeSignal)
+
 type ParkRequest = TimerRequest(u64) | PromiseRequest(Option[u64])
 
 // Input codec for the atomic evolution of the named signal table.
@@ -26,40 +37,153 @@ type Signal: codec + send {
     completion: Option[triggers.Destination],
 }
 
-fn signal_v2(mut _reads: store.Lookup, _env: (), take old: Signal) -> Result[WakeSignal, ()] {
+fn encode_stored_signal(take signal: StoredSignal) -> Result[Bytes, ()] {
+    let mut out: Bytes = list.new()
+    match take signal {
+        CompactTimed(CompactAlarm(at, key)) => {
+            list.push(mut out, 0u8)
+            triggers.put_varint_bytes(mut out, at)
+            triggers.put_varint_bytes(mut out, int.widen(key.origin))
+            triggers.put_varint_bytes(mut out, key.version)
+            triggers.put_varint_bytes(mut out, key.index)
+        },
+        CompactAwaiting(def_id, None) => {
+            list.push(mut out, 1u8)
+            triggers.put_varint_bytes(mut out, int.widen(def_id))
+        },
+        CompactAwaiting(def_id, Some(CompactAlarm(at, key))) => {
+            list.push(mut out, 2u8)
+            triggers.put_varint_bytes(mut out, int.widen(def_id))
+            triggers.put_varint_bytes(mut out, at)
+            triggers.put_varint_bytes(mut out, int.widen(key.origin))
+            triggers.put_varint_bytes(mut out, key.version)
+            triggers.put_varint_bytes(mut out, key.index)
+        },
+        LegacySignal(take wake) => {
+            list.push(mut out, 3u8)
+            let codec: std.codec.Codec[WakeSignal] = std.codec.of()
+            std.codec.encode(codec, mut out, wake) ?=> |_| ()
+        },
+        CompactCompleted(key, take payload) => {
+            list.push(mut out, 4u8)
+            triggers.put_varint_bytes(mut out, int.widen(key.origin))
+            triggers.put_varint_bytes(mut out, key.version)
+            triggers.put_varint_bytes(mut out, key.index)
+            list.append(mut out, payload)
+        },
+    }
+    Ok(take out)
+}
+
+fn take_trigger_key_varints(raw: Bytes, mut at: u64) -> Option[triggers.TriggerKey] noalloc {
+    let Ok(origin) = triggers.take_varint(raw, mut at) else {
+        return None
+    }
+    if origin > 4294967295u64 {
+        return None
+    }
+    let Ok(version) = triggers.take_varint(raw, mut at) else {
+        return None
+    }
+    let Ok(index) = triggers.take_varint(raw, mut at) else {
+        return None
+    }
+    Some(triggers.TriggerKey(origin: int.truncate(origin), version: version, index: index))
+}
+
+fn decode_stored_signal(raw: Bytes) -> Option[StoredSignal] {
+    let mut at = 0u64
+    let Ok(tag) = std.codec.take_u8(raw, mut at) else {
+        return None
+    }
+    match tag {
+        0u8 => {
+            let Ok(due) = triggers.take_varint(raw, mut at) else {
+                return None
+            }
+            let Some(key) = take_trigger_key_varints(raw, mut at) else {
+                return None
+            }
+            if at != list.len(raw) {
+                return None
+            }
+            Some(CompactTimed(CompactAlarm(at: due, key: key)))
+        },
+        1u8 => {
+            let Ok(def_id) = triggers.take_varint(raw, mut at) else {
+                return None
+            }
+            if def_id > 4294967295u64 || at != list.len(raw) {
+                return None
+            }
+            Some(CompactAwaiting(int.truncate(def_id), None))
+        },
+        2u8 => {
+            let Ok(def_id) = triggers.take_varint(raw, mut at) else {
+                return None
+            }
+            if def_id > 4294967295u64 {
+                return None
+            }
+            let Ok(due) = triggers.take_varint(raw, mut at) else {
+                return None
+            }
+            let Some(key) = take_trigger_key_varints(raw, mut at) else {
+                return None
+            }
+            if at != list.len(raw) {
+                return None
+            }
+            Some(CompactAwaiting(int.truncate(def_id), Some(CompactAlarm(at: due, key: key))))
+        },
+        3u8 => {
+            let codec: std.codec.Codec[WakeSignal] = std.codec.of()
+            match std.codec.decode_at(codec, raw, at) {
+                Ok(take wake) => Some(LegacySignal(take wake)),
+                Error(_) => None,
+            }
+        },
+        4u8 => {
+            let Some(key) = take_trigger_key_varints(raw, mut at) else {
+                return None
+            }
+            let payload: Bytes = clone(list.slice(raw, at, list.len(raw)))
+            Some(CompactCompleted(key, take payload))
+        },
+        _ => None,
+    }
+}
+
+fn signal_v2(mut _reads: store.Lookup, _env: (), take old: Signal) -> Result[Bytes, ()] {
     let Signal(due, trigger, payload: take payload, completion: take destination) = take old
-    match (due, trigger, take payload, take destination) {
-        (Some(at), Some(trigger), None, None) => Ok(Timed(Alarm(at, trigger))),
-        (None, None, None, Some(take destination)) => Ok(AwaitingPromise(take destination, None)),
+    let wake = match (due, trigger, take payload, take destination) {
+        (Some(at), Some(trigger), None, None) => Timed(Alarm(at, trigger)),
+        (None, None, None, Some(take destination)) => AwaitingPromise(take destination, None),
         (
             Some(at),
             Some(trigger),
             None,
             Some(take destination),
-        ) => Ok(AwaitingPromise(take destination, Some(Alarm(at, trigger)))),
-        (
-            None,
-            Some(trigger),
-            Some(take payload),
-            None,
-        ) => Ok(CompletedPromise(trigger, take payload)),
-        _ => Error(()),
+        ) => AwaitingPromise(take destination, Some(Alarm(at, trigger))),
+        (None, Some(trigger), Some(take payload), None) => CompletedPromise(trigger, take payload),
+        _ => return Error(()),
     }
+    encode_stored_signal(LegacySignal(take wake))
 }
 
 pub opaque type Tables[S]: shareable + send {
     next: store.Table[u64, u64],
-    signals: store.Table[ParkId, WakeSignal],
+    signals: store.Table[ParkId, Bytes],
     states: store.Table[ParkId, S],
     triggers: triggers.Tables
 }
 
 fn put_id(id: ParkId, out: std.codec.KeySink) {
-    std.key_sink.write_u64(id.number, out)
+    triggers.put_key_varint(id.number, out)
 }
 
-fn read_id(raw: Bytes, mut at: u64) -> Result[ParkId, std.codec.DecodeError] {
-    Ok(ParkId(number: std.codec.take_key_u64(raw, mut at)?))
+fn read_id(raw: Bytes, mut at: u64) -> Result[ParkId, std.codec.DecodeError] noalloc {
+    Ok(ParkId(number: triggers.take_key_varint(raw, mut at)?))
 }
 
 fn id_schema(mut schema: std.codec.Schema) -> Result[(), std.codec.EncodeError] {
@@ -92,8 +216,7 @@ pub fn declare_tables[S: codec](
     let next_row = store.finish(mut d, take next)?
     let signal_name = named(name, ".signals")
     store.evolve(mut d, signal_name, store.read_list(0u64, list.new()), (), signal_v2)?
-    let meta: std.codec.Codec[WakeSignal] = std.codec.of()
-    let signals = store.declare_table_with(mut d, signal_name, key(), meta)?
+    let signals = store.declare_table_with(mut d, signal_name, key(), std.codec.of_bytes())?
     let signal_rows = store.finish(mut d, take signals)?
     let codec: std.codec.Codec[S] = std.codec.of()
     let states = store.declare_table_with(mut d, name, key(), codec)?
@@ -123,23 +246,45 @@ fn allocate[S](mut tx: store.Tx, tables: Tables[S]) -> Result[ParkId, Error] {
     Ok(ParkId(number: next))
 }
 
-// The entry path and ParkId identify the state that still needs a wake after a rollback.
-fn arm_wake[S](
+// The compact states collection and ParkId identify the state that still needs a wake after rollback.
+fn arm_wake_key[S](
     mut tx: store.Tx,
     tables: Tables[S],
     entries: triggers.Entries,
     wake: triggers.Entry[ParkId],
     id: ParkId,
     when: triggers.Due,
-) -> Result[triggers.Id, Error] {
+) -> Result[triggers.TriggerKey, Error] {
     let mut owner: Bytes = list.new()
     let (_, collection) = store.table_identity(tables.states)
-    std.codec.put_u32(mut owner, collection)
-    std.codec.put_u64(mut owner, id.number)
-    Ok(
-        triggers.write_for(mut tx, tables.triggers, entries, wake, id, when, Obligation(take owner))
-            ?=> Trigger,
+    let col: u64 = int.widen(collection)
+    triggers.put_varint_bytes(mut owner, col)
+    triggers.put_varint_bytes(mut owner, id.number)
+    let (
+        _,
+        key,
+    ) = triggers.write_for_key(
+        mut tx,
+        tables.triggers,
+        entries,
+        wake,
+        id,
+        when,
+        Obligation(take owner),
     )
+        ?=> Trigger
+    Ok(key)
+}
+
+fn put_signal[S](
+    mut tx: store.Tx,
+    tables: Tables[S],
+    id: ParkId,
+    take signal: StoredSignal,
+) -> Result[(), Error] {
+    let encoded = encode_stored_signal(take signal) ?=> |_| Store(Limit(Value))
+    store.put(mut tx, tables.signals, id, encoded) ?=> Store
+    Ok(())
 }
 
 fn defer[S](
@@ -152,17 +297,18 @@ fn defer[S](
 ) -> Result[ParkId, Error] {
     let id = allocate(mut tx, tables)?
     let signal = match requested {
-        TimerRequest(at) => Timed(arm_alarm(mut tx, tables, entries, wake, id, at)?),
+        TimerRequest(at) => CompactTimed(arm_alarm(mut tx, tables, entries, wake, id, at)?),
         PromiseRequest(deadline) => {
+            let def_id = triggers.intern_destination(mut tx, tables.triggers, wake) ?=> Trigger
             let alarm = match deadline {
                 Some(at) => Some(arm_alarm(mut tx, tables, entries, wake, id, at)?),
                 None => None,
             }
-            AwaitingPromise(triggers.destination(wake), alarm)
+            CompactAwaiting(def_id, alarm)
         },
     }
     store.put(mut tx, tables.states, id, state) ?=> Store
-    store.put(mut tx, tables.signals, id, signal) ?=> Store
+    put_signal(mut tx, tables, id, take signal)?
     Ok(id)
 }
 
@@ -173,8 +319,8 @@ fn arm_alarm[S](
     wake: triggers.Entry[ParkId],
     id: ParkId,
     at: u64,
-) -> Result[Alarm, Error] {
-    Ok(Alarm(at, trigger: arm_wake(mut tx, tables, entries, wake, id, At(at))?))
+) -> Result[CompactAlarm, Error] {
+    Ok(CompactAlarm(at: at, key: arm_wake_key(mut tx, tables, entries, wake, id, At(at))?))
 }
 
 pub fn until[S](
@@ -200,14 +346,21 @@ pub fn take_wake[S: send](
     tables: Tables[S],
     id: ParkId,
 ) -> Result[Option[Wake[S]], store.Error] {
-    let Some(take signal) = store.fetch(tx, tables.signals, id)? else {
+    let Some(raw) = store.fetch(tx, tables.signals, id)? else {
+        return Ok(None)
+    }
+    let Some(take signal) = decode_stored_signal(raw) else {
         return Ok(None)
     }
     let (due, take payload): (Option[u64], Option[Bytes]) = match take signal {
-        Timed(alarm) => (Some(alarm.at), None),
-        AwaitingPromise(_, Some(alarm)) => (Some(alarm.at), None),
-        AwaitingPromise(_, None) => return Ok(None),
-        CompletedPromise(_, take payload) => (None, Some(take payload)),
+        CompactTimed(alarm) => (Some(alarm.at), None),
+        CompactAwaiting(_, Some(alarm)) => (Some(alarm.at), None),
+        CompactAwaiting(_, None) => return Ok(None),
+        CompactCompleted(_, take payload) => (None, Some(take payload)),
+        LegacySignal(Timed(alarm)) => (Some(alarm.at), None),
+        LegacySignal(AwaitingPromise(_, Some(alarm))) => (Some(alarm.at), None),
+        LegacySignal(AwaitingPromise(_, None)) => return Ok(None),
+        LegacySignal(CompletedPromise(_, take payload)) => (None, Some(take payload)),
     }
     if let Some(at) = due {
         if store.info(mut tx).at < at {
@@ -228,12 +381,34 @@ pub fn take_wake[S: send](
 
 /// Suppresses a wake and discards its state. Returns whether the park was open.
 pub fn cancel[S](mut tx: store.Tx, tables: Tables[S], id: ParkId) -> Result[bool, Error] {
-    let Some(signal) = store.fetch(tx, tables.signals, id) ?=> Store else {
+    let Some(raw) = store.fetch(tx, tables.signals, id) ?=> Store else {
         return Ok(false)
     }
-    stop(mut tx, tables.triggers, signal_trigger(signal))?
+    if let Some(signal) = decode_stored_signal(raw) {
+        match signal {
+            CompactTimed(CompactAlarm(at: _, key: key)) => stop_key(mut tx, tables.triggers, key)?,
+            CompactAwaiting(_, Some(CompactAlarm(at: _, key: key))) => {
+                stop_key(mut tx, tables.triggers, key)?
+            },
+            CompactAwaiting(_, None) => (),
+            CompactCompleted(key, _) => stop_key(mut tx, tables.triggers, key)?,
+            LegacySignal(wake) => stop(mut tx, tables.triggers, signal_trigger(wake))?,
+        }
+    }
     drop_signal(mut tx, tables, id) ?=> Store
     Ok(true)
+}
+
+fn stop_key(
+    mut tx: store.Tx,
+    tables: triggers.Tables,
+    key: triggers.TriggerKey,
+) -> Result[(), Error] {
+    match triggers.cancel_obligation_key(mut tx, tables, key) {
+        Ok(()) => Ok(()),
+        Error(StaleAttempt) => Ok(()),
+        Error(take problem) => Error(Trigger(take problem)),
+    }
 }
 
 fn stop(
@@ -257,10 +432,23 @@ pub fn pending_trigger[S](
     tables: Tables[S],
     id: ParkId,
 ) -> Result[Option[triggers.Id], store.Error] waits {
-    let Some(signal) = store.get(reader, snapshot, tables.signals, id)? else {
+    let Some(raw) = store.get(reader, snapshot, tables.signals, id)? else {
         return Ok(None)
     }
-    Ok(signal_trigger(signal))
+    let Some(signal) = decode_stored_signal(raw) else {
+        return Ok(None)
+    }
+    match signal {
+        CompactTimed(CompactAlarm(at: _, key: key)) => {
+            triggers.resolve_key(reader, snapshot, tables.triggers, key)
+        },
+        CompactAwaiting(_, Some(CompactAlarm(at: _, key: key))) => {
+            triggers.resolve_key(reader, snapshot, tables.triggers, key)
+        },
+        CompactAwaiting(_, None) => Ok(None),
+        CompactCompleted(key, _) => triggers.resolve_key(reader, snapshot, tables.triggers, key),
+        LegacySignal(wake) => Ok(signal_trigger(wake)),
+    }
 }
 
 fn alarm_trigger(alarm: Option[Alarm]) -> Option[triggers.Id] noalloc {

@@ -255,6 +255,7 @@ pub fn covering_row[J, K, V](mut d: Declare, mut t: TableDecl[K, V], name: Strin
         by: StaticFn[fn(K, V) -> Result[List[J], Capacity]], take key: std.codec.Key[J]) -> Result[Index[J, K, V, V], Error]   // the identity projection
 pub fn finish[K, V](mut d: Declare, take t: TableDecl[K, V]) -> Result[Table[K, V], Error]
 pub fn declare(db: Db, mode: Mode) -> Result[Declare, Error]             // Migrate or Open; Follower is `declare_follower`
+pub fn declare_migrate(mut db: Db) -> Result[Declare, Error] waits       // hydrates a lazy Directory checkpoint before starting `Migrate`
 pub fn declare_follower(f: Follower) -> Declare
 pub fn declare_read_only(source: ReadOnly) -> Declare
 pub fn seal_read_only(source: ReadOnly, take d: Declare) -> Result[(), Error]

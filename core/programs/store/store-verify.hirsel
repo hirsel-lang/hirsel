@@ -89,7 +89,8 @@ pub fn walk_coverage(db: Db) -> Result[List[IndexCoverage], Error] {
 // schema commit; under an export lease catch-up ships that commit as a step
 // (§3.5a). A Report walk never commits.
 pub fn verify_step(mut db: Db, mut walk: IndexWalk, limit: u64) -> Result[WalkReport, Error] waits {
-    let (take report, demote) = verify_step_read(db, mut walk, limit, false)?
+    hydrate_checkpoint_holders(mut db)?
+    let (take report, demote) = verify_step_read(db, mut walk, limit, false, None)?
     if let Some((owner, id)) = demote {
         let mut seen: List[(u32, u32)] = list.new()
         list.push(mut seen, (owner, id))
@@ -104,6 +105,7 @@ fn verify_step_read(
     mut walk: IndexWalk,
     limit: u64,
     direct: bool,
+    hydrated: Option[pages.PageTree],
 ) -> Result[(WalkReport, Option[(u32, u32)]), Error] waits {
     healthy(db)?
     if limit == 0 {
@@ -129,11 +131,11 @@ fn verify_step_read(
     let name = failure_result_from_rep(catalog.declaration_index_name(key))?
     let mut findings: List[WalkFinding] = list.new()
     if let Grouped(encoding) = catalog_index(record)?.form {
-        walk_sums(db, mut walk, record, encoding, name, limit, mut findings, direct)?
+        walk_sums(db, mut walk, record, encoding, name, limit, mut findings, direct, hydrated)?
     } else if maintenance.walking_entries(walk.inner) {
-        walk_entries(db, mut walk, record, name, limit, mut findings, direct)?
+        walk_entries(db, mut walk, record, name, limit, mut findings, direct, hydrated)?
     } else {
-        walk_rows(db, mut walk, record, name, limit, mut findings, direct)?
+        walk_rows(db, mut walk, record, name, limit, mut findings, direct, hydrated)?
     }
     let demote = if maintenance.walk_repairs(walk.inner) && list.len(findings) != 0 {
         Some((record.owner, record.id))
@@ -186,11 +188,22 @@ fn walk_sums(
     limit: u64,
     mut findings: List[WalkFinding],
     direct: bool,
+    hydrated: Option[pages.PageTree],
 ) -> Result[(), Error] waits {
     let head = pages.holder_heads(db.holders)[0].head
     maintenance.begin_sum_walk(mut walk.inner, head)
     if maintenance.walking_entries(walk.inner) {
-        return walk_sum_entries(db, mut walk, record, encoding, name, limit, mut findings, direct)
+        return walk_sum_entries(
+            db,
+            mut walk,
+            record,
+            encoding,
+            name,
+            limit,
+            mut findings,
+            direct,
+            hydrated,
+        )
     }
     let Some(
         extractor,
@@ -200,12 +213,13 @@ fn walk_sums(
     let (
         take rows,
         done,
-    ) = tiered_rows_after_mode(
+    ) = tiered_rows_after_with(
         db,
         record.owner,
         maintenance.copy_walk_cursor(walk.inner),
         limit,
         direct,
+        hydrated,
     )?
     failure_result_from_rep(maintenance.fold_sum_rows(mut walk.inner, extractor, rows, done))
 }
@@ -216,10 +230,14 @@ fn open_verify_entries(
     cursor: Option[Bytes],
     limit: u64,
     direct: bool,
+    hydrated: Option[pages.PageTree],
 ) -> Result[maintenance.VerifyEntries, Error] waits {
-    let data = pages.holder_heads(db.holders)[0].roots.collections
+    let data = match hydrated {
+        Some(ready) => pages.share_page_tree(ready),
+        None => pages.share_page_tree(pages.holder_heads(db.holders)[0].roots.collections),
+    }
     if failure_result_from_rep(transfer.table_is_tiered(data, id))? {
-        let (take rows, _) = tiered_rows_after_mode(db, id, clone(cursor), limit, direct)?
+        let (take rows, _) = tiered_rows_after_with(db, id, clone(cursor), limit, direct, hydrated)?
         return Ok(VerifyTieredEntries(take rows, 0))
     }
     let start = match cursor {
@@ -291,6 +309,7 @@ fn walk_sum_entries(
     limit: u64,
     mut findings: List[WalkFinding],
     direct: bool,
+    hydrated: Option[pages.PageTree],
 ) -> Result[(), Error] waits {
     let mut groups = failure_result_from_rep(maintenance.sum_groups(walk.inner))?
     let after = match maintenance.walk_cursor(walk.inner) {
@@ -301,7 +320,7 @@ fn walk_sum_entries(
         ),
         None => None,
     }
-    let mut indexed = open_verify_entries(db, record.id, after, limit, direct)?
+    let mut indexed = open_verify_entries(db, record.id, after, limit, direct, hydrated)?
     let mut expected = std.omap.next(mut groups)
     let mut actual = failure_result_from_rep(maintenance.next_verify_entry(mut indexed))?
     for step in 0 .. limit {
@@ -358,10 +377,17 @@ fn walk_rows(
     limit: u64,
     mut findings: List[WalkFinding],
     direct: bool,
+    hydrated: Option[pages.PageTree],
 ) -> Result[(), Error] waits {
     let cursor = walk_resume(walk)?
-    let (take rows, done) = tiered_rows_after_mode(db, record.owner, cursor, limit, direct)?
-    let s = snapshot(db)
+    let (
+        take rows,
+        done,
+    ) = tiered_rows_after_with(db, record.owner, cursor, limit, direct, hydrated)?
+    let mut s = snapshot(db)
+    if let Some(ready) = hydrated {
+        s.roots.collections = pages.share_page_tree(ready)
+    }
     let source = walk_point_source(db, s, record.id, direct)?
     let Some(
         extractor,
@@ -408,8 +434,12 @@ fn walk_entries(
     limit: u64,
     mut findings: List[WalkFinding],
     direct: bool,
+    hydrated: Option[pages.PageTree],
 ) -> Result[(), Error] waits {
-    let s = snapshot(db)
+    let mut s = snapshot(db)
+    if let Some(ready) = hydrated {
+        s.roots.collections = pages.share_page_tree(ready)
+    }
     // A Tiered index's entries come back as a list, so its scan Reader is
     // returned before the owner's point Reader is reserved: both take the one
     // Reader partition the derived plan funds.
@@ -419,6 +449,7 @@ fn walk_entries(
         maintenance.copy_walk_cursor(walk.inner),
         limit,
         direct,
+        hydrated,
     )?
     let source = walk_point_source(db, s, record.owner, direct)?
     let Some(
@@ -622,10 +653,31 @@ fn verify_teardown(db: Db) waits {
             }
         }
     }
+    let hydrated: Option[pages.PageTree] = if has_lazy_checkpoint(db) {
+        match log_directory(db) {
+            Ok(
+                d,
+            ) => match failure_result_from_rep(manifest.hydrate_page_tree(
+                d,
+                pages.holder_heads(db.holders)[0u64].roots.collections,
+            )) {
+                Ok(take ready) => Some(take ready),
+                Error(Corrupt(fault)) => {
+                    maintenance.teardown_fail_corrupt("index walk", fault.file, fault.offset)
+                    return
+                },
+                Error(Poisoned(_)) => fail("store trust teardown (index walk): Poisoned"),
+                Error(_) => return,
+            },
+            Error(_) => return,
+        }
+    } else {
+        None
+    }
     let mut walk = begin_verify(Report)
     // Unbounded: verifies in 128-row steps until the walk ends.
     loop forever {
-        match verify_step_read(db, mut walk, 128u64, true) {
+        match verify_step_read(db, mut walk, 128u64, true, hydrated) {
             Ok((report, _)) => {
                 if list.len(report.findings) != 0 {
                     let found = view report.findings[0u64]

@@ -1,0 +1,827 @@
+// Lane 30664 / 5530-S3: Runner Trigger & Park Journal Write-Amp Measurement Laws.
+// Measures exact Directory Store commits and synced WAL bytes per trigger across
+// granted triggers, transactional triggers, timed park promises, park timers,
+// schedule replacements, cold reopen mid-flight, crash/replay, overdue timers,
+// and cancellations.
+
+type WriteAmpArg: codec + send {
+    turn: u64,
+    slot: u64,
+    tag: String,
+}
+
+type WriteAmpState: codec + send {
+    turn: u64,
+    label: String,
+}
+
+type WriteAmpHandles: shareable + send {
+    triggers: triggers.Tables,
+    parks: park.Tables[WriteAmpState],
+    schedules: schedule.Tables,
+    effects: store.Table[u64, u64],
+}
+
+fn write_amp_schema(mut d: store.Declare) -> Result[WriteAmpHandles, store.Error] {
+    let pending = triggers.declare_tables(mut d)?
+    let parks: park.Tables[WriteAmpState] = park.declare_tables(mut d, "wakes", clone(pending))?
+    let schedules = schedule.declare_tables(
+        mut d,
+        clone(pending),
+        schedule.Settings(history: Some(4u64)),
+    )?
+    let effects = store.declare_table_with(
+        mut d,
+        "write-amp.effects",
+        std.codec.key_u64(),
+        std.codec.of_u64(),
+    )?
+    Ok(WriteAmpHandles(
+        triggers: take pending,
+        parks: take parks,
+        schedules: take schedules,
+        effects: store.finish(mut d, take effects)?,
+    ))
+}
+
+fn write_amp_transact(
+    mut tx: store.Tx,
+    h: WriteAmpHandles,
+    _who: Caller,
+    take arg: WriteAmpArg,
+) -> Result[u64, u64] {
+    let prior = option.unwrap_or(result.unwrap(store.fetch(tx, h.effects, 0u64)), 0u64)
+    result.unwrap(store.put(mut tx, h.effects, 0u64, prior + 1u64))
+    Ok(arg.turn)
+}
+
+fn write_amp_granted(
+    ctx: TriggerContext,
+    _who: Caller,
+    take arg: WriteAmpArg,
+) -> Result[u64, Capacity] waits {
+    match trigger_boundary(ctx) {
+        Ok(()) => Ok(arg.turn),
+        Error(Cancelled) => Ok(0u64),
+        _ => fail("write-amp law: unexpected granted boundary result"),
+    }
+}
+
+fn write_amp_gone_granted(
+    _ctx: TriggerContext,
+    _who: Caller,
+    take arg: WriteAmpArg,
+) -> Result[u64, Capacity] waits {
+    Ok(arg.turn)
+}
+
+fn write_amp_park_wake(
+    mut tx: store.Tx,
+    h: WriteAmpHandles,
+    _who: Caller,
+    take id: park.ParkId,
+) -> Result[(), u64] {
+    let Some(take woke) = park.take_wake(mut tx, h.parks, id) ?=> |_| 1u64 else {
+        return Ok(())
+    }
+    let delta = match take woke {
+        Due(s) => s.turn,
+        Completed(s, _) => s.turn + 1000u64,
+    }
+    let prior = option.unwrap_or(store.fetch(tx, h.effects, 1u64) ?=> |_| 2u64, 0u64)
+    store.put(mut tx, h.effects, 1u64, prior + delta) ?=> |_| 3u64
+    Ok(())
+}
+
+fn write_amp_schedule_tick(
+    mut _tx: store.Tx,
+    _h: WriteAmpHandles,
+    _who: Caller,
+    take _tick: schedule.Tick,
+) -> Result[(), u64] {
+    Ok(())
+}
+
+fn write_amp_places(
+    mut reg: Registry[TriggerContext, WriteAmpHandles],
+) -> Result[(), RegisterError] {
+    use_trigger_tables(
+        mut reg,
+        fn(h: WriteAmpHandles) -> triggers.Tables {
+            clone(h.triggers)
+        },
+    )
+    use_schedule_tables(
+        mut reg,
+        fn(h: WriteAmpHandles) -> schedule.Tables {
+            clone(h.schedules)
+        },
+    )
+    transact_recovered(mut reg, write_amp_transact, 131072u64, DEFAULT_STEPS)?
+    transact_recovered(mut reg, write_amp_park_wake, 131072u64, DEFAULT_STEPS)?
+    transact_recovered(mut reg, write_amp_schedule_tick, 131072u64, DEFAULT_STEPS)?
+    granted(mut reg, write_amp_granted, 131072u64, DEFAULT_STEPS)
+}
+
+fn write_amp_grants(
+    _seed: (),
+    _h: WriteAmpHandles,
+    ctx: TriggerContext,
+) -> Result[TriggerContext, Capacity] {
+    Ok(share_trigger_context(ctx))
+}
+
+fn write_amp_mints(tasks: Tasks, h: WriteAmpHandles) -> PlaceGrants[TriggerContext] {
+    let given: Grants[
+        TriggerContext,
+        WriteAmpHandles,
+        (),
+    ] = Grants(
+        attempt: Some(Mint(
+            seed: (),
+            mint: write_amp_grants,
+            mint_bytes: 65536u64,
+            mint_steps: DEFAULT_STEPS,
+        )),
+        call: None,
+        claim: None,
+        bind: None,
+    )
+    start_grants(tasks, h, grant_start(take given))
+}
+
+fn write_amp_entries() -> (
+    triggers.Entries,
+    triggers.Entry[WriteAmpArg],
+    triggers.Entry[WriteAmpArg],
+    triggers.Entry[WriteAmpArg],
+    triggers.Entry[park.ParkId],
+    triggers.Entry[schedule.Tick],
+) {
+    let tx_e: triggers.Entry[WriteAmpArg] = result.unwrap(triggers.transact(write_amp_transact))
+    let gr_e: triggers.Entry[WriteAmpArg] = result.unwrap(triggers.granted(write_amp_granted))
+    let gone_e: triggers.Entry[
+        WriteAmpArg,
+    ] = result.unwrap(triggers.granted(write_amp_gone_granted))
+    let park_e: triggers.Entry[park.ParkId] = result.unwrap(triggers.transact(write_amp_park_wake))
+    let sched_e: triggers.Entry[
+        schedule.Tick,
+    ] = result.unwrap(triggers.transact(write_amp_schedule_tick))
+    let mut entries = triggers.empty_entries()
+    result.unwrap(triggers.allow(mut entries, tx_e))
+    result.unwrap(triggers.allow(mut entries, gr_e))
+    result.unwrap(triggers.allow(mut entries, gone_e))
+    result.unwrap(triggers.allow(mut entries, park_e))
+    result.unwrap(triggers.allow(mut entries, sched_e))
+    (take entries, take tx_e, take gr_e, take gone_e, take park_e, take sched_e)
+}
+
+fn write_amp_commit[R, E](
+    mut db: store.Db,
+    take ran: Result[store.Outcome[R, E], store.Error],
+) -> R waits {
+    match take ran {
+        Ok(Committed(store.Done(value: take v, ticket: ticket, ..))) => {
+            result.unwrap(store.durable(mut db, ticket))
+            take v
+        },
+        _ => fail("write-amp law: expected commit"),
+    }
+}
+
+fn write_amp_synced(events: Inbox[store.journal.WaitEvent]) -> (u64, u64) {
+    let mut frames = 0u64
+    let mut total = 0u64
+    while let Ok(event) = conn.try_receive(events) forever {
+        if let Synced(group) = event {
+            frames += group.last - group.first + 1u64
+            total += group.bytes
+        }
+    }
+    (frames, total)
+}
+
+fn write_amp_options() -> store.Opening {
+    let mut options = triggers.law_options()
+    options.settings.pack_bytes = Some(1048576u64)
+    options.settings.checkpoint_bytes = Some(4194304u64)
+    options.settings.group_commits = Some(1u32)
+    options
+}
+
+// Measures steady-state commits and synced WAL bytes per trigger across:
+//   - 16 granted triggers (arm -> start -> finish)
+//   - 8 gone granted triggers (arm -> settle Gone)
+//   - 16 transactional triggers (arm -> execute+settle)
+//   - 16 timed park promises (create -> complete -> wake)
+//   - 8 schedule replacements (upsert -> replace old alarm)
+@test
+fn runner_trigger_write_amp_steady_state(
+    d: Dir,
+    r: Random,
+    tasks: Tasks,
+    trace_sink: Telemetry,
+    out: Stdout,
+) -> Result[(), store.Error] waits {
+    let (c, take hand) = provide.clock(0u64, 1700000000000u64)
+    let mut wall = take hand
+    let dir = triggers.law_directory(d)
+    let (take trace, take events, take counts) = result.unwrap(store.journal.capture_wait(2048u64))
+    let mut db = store.open_wait_trace(tasks, dir, c, r, write_amp_options(), take trace)?
+    let h = store.bind_declaration(mut db, Migrate, write_amp_schema)?
+    let (
+        take entries,
+        take tx_e,
+        take gr_e,
+        take gone_e,
+        take park_e,
+        take sched_e,
+    ) = write_amp_entries()
+    let rev = trigger_scan_law_bytes(32u64, 0x42u8)
+    let mut reg = result.unwrap(placed(write_amp_places, 1048576u64))
+    let running = write_amp_mints(tasks, h)
+
+    // Warm up one trigger of each kind so steady-state measures amortized per-trigger cost.
+    let warm_run = store.run(
+        mut db,
+        None,
+        (
+            store.copy_env(h),
+            store.copy_env(entries),
+            store.copy_env(gr_e),
+            store.copy_env(tx_e),
+            store.copy_env(park_e),
+            store.copy_env(sched_e),
+        ),
+        fn(mut tx, env) -> Result[park.PromiseId, park.Error] {
+            let arg = WriteAmpArg(turn: 0u64, slot: 0u64, tag: "warmup")
+            let _ = triggers.write(mut tx, env.0.triggers, env.1, env.2, clone(arg), AfterCommit)
+                ?=> Trigger
+            let _ = triggers.write(mut tx, env.0.triggers, env.1, env.3, take arg, AfterCommit)
+                ?=> Trigger
+            let p = park.create(
+                mut tx,
+                env.0.parks,
+                env.1,
+                env.4,
+                WriteAmpState(turn: 0u64, label: "w"),
+                Some(1700000060000u64),
+            )?
+            let _ = schedule.every(
+                mut tx,
+                env.0.schedules,
+                env.1,
+                "job",
+                60000u64,
+                env.5,
+                Invocation,
+            )
+                ?=> |_| IdLimit
+            Ok(p)
+        },
+    )
+    let warm_id = write_amp_commit(mut db, take warm_run)
+    let warm_done = store.run(
+        mut db,
+        None,
+        (store.copy_env(h.parks), store.copy_env(entries), warm_id),
+        fn(mut tx, env) -> Result[(), park.Error] {
+            let _ = park.complete(mut tx, env.0, env.1, env.2, b"ok")?
+            Ok(())
+        },
+    )
+    let _ = write_amp_commit(mut db, take warm_done)
+    let (
+        take db_w,
+        take reg_w,
+        ran_w,
+    ) = run_due_triggers(
+        take db,
+        take reg,
+        h,
+        trigger_law_config(clone(entries)),
+        rev,
+        c,
+        tasks,
+        grant_attempts_of(running),
+        head_telemetry(trace_sink, r, 1000000),
+    )
+    let _ = ran_w?
+    db = take db_w
+    reg = take reg_w
+    let _ = write_amp_synced(events)
+
+    // Phase 1: 16 steady-state granted triggers (arm -> start -> complete).
+    let n_granted = 16u64
+    for i in 0u64 .. n_granted {
+        let ran_arm = store.run(
+            mut db,
+            None,
+            (store.copy_env(h.triggers), store.copy_env(entries), store.copy_env(gr_e), i),
+            fn(mut tx, env) -> Result[triggers.Id, triggers.Error] {
+                triggers.write(
+                    mut tx,
+                    env.0,
+                    env.1,
+                    env.2,
+                    WriteAmpArg(turn: env.3 + 1u64, slot: env.3, tag: "turn-arg"),
+                    AfterCommit,
+                )
+            },
+        )
+        let _ = write_amp_commit(mut db, take ran_arm)
+        let (
+            take db_n,
+            take reg_n,
+            ran_n,
+        ) = run_due_triggers(
+            take db,
+            take reg,
+            h,
+            trigger_law_config(clone(entries)),
+            rev,
+            c,
+            tasks,
+            grant_attempts_of(running),
+            head_telemetry(trace_sink, r, 1000000),
+        )
+        assert(ran_n? == 1u64)
+        db = take db_n
+        reg = take reg_n
+    }
+    let (granted_commits, granted_bytes) = write_amp_synced(events)
+
+    // Phase 2: 8 gone granted triggers (arm -> settle Gone without running body).
+    let n_gone = 8u64
+    let mut gone_ids: List[triggers.Id] = list.new()
+    for i in 0u64 .. n_gone {
+        let ran_arm = store.run(
+            mut db,
+            None,
+            (store.copy_env(h.triggers), store.copy_env(entries), store.copy_env(gone_e), i),
+            fn(mut tx, env) -> Result[triggers.Id, triggers.Error] {
+                triggers.write(
+                    mut tx,
+                    env.0,
+                    env.1,
+                    env.2,
+                    WriteAmpArg(turn: env.3, slot: 0u64, tag: "gone"),
+                    AfterCommit,
+                )
+            },
+        )
+        let gid = write_amp_commit(mut db, take ran_arm)
+        list.push(mut gone_ids, gid)
+    }
+    let _ = write_amp_synced(events)
+    let (
+        take db_g,
+        take reg_g,
+        ran_g,
+    ) = run_due_triggers(
+        take db,
+        take reg,
+        h,
+        trigger_law_config(clone(entries)),
+        rev,
+        c,
+        tasks,
+        grant_attempts_of(running),
+        head_telemetry(trace_sink, r, 1000000),
+    )
+    assert(ran_g? == n_gone)
+    db = take db_g
+    reg = take reg_g
+    let (gone_settle_commits, gone_settle_bytes) = write_amp_synced(events)
+    let reader = store.reader(db)?
+    let snap_g = store.snapshot(db)
+    for gid in gone_ids {
+        if let Some(Gone) = triggers.outcome(reader, snap_g, h.triggers, gid)? {} else {
+            fail("write-amp law: gone granted trigger did not record Gone")
+        }
+    }
+
+    // Phase 3: 16 steady-state transactional triggers (arm -> run+settle).
+    let n_tx = 16u64
+    for i in 0u64 .. n_tx {
+        let ran_arm = store.run(
+            mut db,
+            None,
+            (store.copy_env(h.triggers), store.copy_env(entries), store.copy_env(tx_e), i),
+            fn(mut tx, env) -> Result[triggers.Id, triggers.Error] {
+                triggers.write(
+                    mut tx,
+                    env.0,
+                    env.1,
+                    env.2,
+                    WriteAmpArg(turn: env.3 + 1u64, slot: env.3, tag: "turn-arg"),
+                    AfterCommit,
+                )
+            },
+        )
+        let _ = write_amp_commit(mut db, take ran_arm)
+        let (
+            take db_n,
+            take reg_n,
+            ran_n,
+        ) = run_due_triggers(
+            take db,
+            take reg,
+            h,
+            trigger_law_config(clone(entries)),
+            rev,
+            c,
+            tasks,
+            None,
+            head_telemetry(trace_sink, r, 1000000),
+        )
+        assert(ran_n? == 1u64)
+        db = take db_n
+        reg = take reg_n
+    }
+    let (tx_commits, tx_bytes) = write_amp_synced(events)
+
+    // Phase 4: 16 timed park promises (create with deadline -> complete -> wake).
+    let n_parks = 16u64
+    for i in 0u64 .. n_parks {
+        let ran_create = store.run(
+            mut db,
+            None,
+            (store.copy_env(h.parks), store.copy_env(entries), store.copy_env(park_e), i),
+            fn(mut tx, env) -> Result[park.PromiseId, park.Error] {
+                park.create(
+                    mut tx,
+                    env.0,
+                    env.1,
+                    env.2,
+                    WriteAmpState(turn: env.3 + 1u64, label: "wait"),
+                    Some(1700000060000u64 + env.3),
+                )
+            },
+        )
+        let pid = write_amp_commit(mut db, take ran_create)
+        let ran_complete = store.run(
+            mut db,
+            None,
+            (store.copy_env(h.parks), store.copy_env(entries), pid),
+            fn(mut tx, env) -> Result[(), park.Error] {
+                let Recorded = park.complete(mut tx, env.0, env.1, env.2, b"done")? else {
+                    fail("write-amp law: promise did not complete")
+                }
+                Ok(())
+            },
+        )
+        let _ = write_amp_commit(mut db, take ran_complete)
+        let (
+            take db_n,
+            take reg_n,
+            ran_n,
+        ) = run_due_triggers(
+            take db,
+            take reg,
+            h,
+            trigger_law_config(clone(entries)),
+            rev,
+            c,
+            tasks,
+            None,
+            head_telemetry(trace_sink, r, 1000000),
+        )
+        assert(ran_n? == 1u64)
+        db = take db_n
+        reg = take reg_n
+    }
+    let (park_commits, park_bytes) = write_amp_synced(events)
+
+    // Phase 5: 8 schedule replacements (upsert replaces prior NamedAlarm).
+    let n_sched = 8u64
+    for i in 0u64 .. n_sched {
+        let ran_sched = store.run(
+            mut db,
+            None,
+            (store.copy_env(h.schedules), store.copy_env(entries), store.copy_env(sched_e), i),
+            fn(mut tx, env) -> Result[triggers.Id, schedule.Error] {
+                schedule.every(
+                    mut tx,
+                    env.0,
+                    env.1,
+                    "job",
+                    60000u64 + env.3 * 1000u64,
+                    env.2,
+                    Invocation,
+                )
+            },
+        )
+        let _ = write_amp_commit(mut db, take ran_sched)
+    }
+    // Advance clock past the old alarms so any unretired cancelled alarms would force extra head commits.
+    clock.set_wall(mut wall, 1700000060000u64)
+    let (
+        take db_s,
+        take reg_s,
+        ran_s,
+    ) = run_due_triggers(
+        take db,
+        take reg,
+        h,
+        trigger_law_config(clone(entries)),
+        rev,
+        c,
+        tasks,
+        None,
+        head_telemetry(trace_sink, r, 1000000),
+    )
+    let sched_drained = ran_s?
+    db = take db_s
+    reg = take reg_s
+    let (sched_commits, sched_bytes) = write_amp_synced(events)
+
+    let granted_per = granted_bytes / n_granted
+    let tx_per = tx_bytes / n_tx
+    let park_per = park_bytes / n_parks
+    let sched_per = sched_bytes / n_sched
+    let mut receipt = string.from("write-amp steady: granted=")
+    string.push_u64(mut receipt, granted_commits)
+    string.push(mut receipt, " commits (")
+    string.push_u64(mut receipt, granted_per)
+    string.push(mut receipt, " B/trig) gone_settle=")
+    string.push_u64(mut receipt, gone_settle_commits)
+    string.push(mut receipt, " commits (")
+    string.push_u64(mut receipt, gone_settle_bytes / n_gone)
+    string.push(mut receipt, " B/trig) tx=")
+    string.push_u64(mut receipt, tx_commits)
+    string.push(mut receipt, " commits (")
+    string.push_u64(mut receipt, tx_per)
+    string.push(mut receipt, " B/trig) park=")
+    string.push_u64(mut receipt, park_commits)
+    string.push(mut receipt, " commits (")
+    string.push_u64(mut receipt, park_per)
+    string.push(mut receipt, " B/park) sched=")
+    string.push_u64(mut receipt, sched_commits)
+    string.push(mut receipt, " commits drained=")
+    string.push_u64(mut receipt, sched_drained)
+    string.push(mut receipt, " (")
+    string.push_u64(mut receipt, sched_per)
+    string.push(mut receipt, " B/rep)\n")
+    result.unwrap(stdout.write(out, receipt))
+
+    stop_grants(Some(take running))
+    store.close(take db)?
+    assert(result.unwrap(conn.try_receive(counts)).lost == 0u64)
+
+    // Strict post-cut wholehog ceilings (RED before 5530-S3, GREEN after):
+    // 1. Granted trigger (arm + start + finish): <= 420 B/trigger (measured 351; was 876 B/trigger)
+    // 2. Gone granted settlement: 1 commit/trigger, <= 150 B/trigger (measured 103; was 2 commits, 522 B)
+    // 3. Transactional trigger (arm + execute+settle): <= 340 B/trigger (measured 285; was 602 B/trigger)
+    // 4. Timed park promise (create + complete + wake): <= 700 B/park (measured 607; was 1,420 B/park)
+    // 5. Schedule replacement: 1 commit/replace, 0 drained cancels, <= 340 B/rep (measured 275; was 10 commits, 680 B)
+    if granted_commits != n_granted * 3u64
+        || granted_per > 420u64
+        || gone_settle_commits != n_gone
+        || gone_settle_bytes / n_gone > 150u64
+        || tx_commits != n_tx * 2u64
+        || tx_per > 340u64
+        || park_commits != n_parks * 3u64
+        || park_per > 700u64
+        || sched_commits != n_sched
+        || sched_drained != 0u64
+        || sched_per > 340u64 {
+        fail(take receipt)
+    }
+    Ok(())
+}
+
+// Verifies cold reopen mid-flight, crash/replay fencing, overdue timer drain,
+// revision hold + release, and explicit cancellation under the compact encoding.
+@test
+fn runner_trigger_write_amp_lifecycle_and_reopen(
+    d: Dir,
+    r: Random,
+    tasks: Tasks,
+    trace_sink: Telemetry,
+) -> Result[(), store.Error] waits {
+    let (c, take hand) = provide.clock(0u64, 1700000000000u64)
+    let mut wall = take hand
+    let dir = triggers.law_directory(d)
+    let mut db = store.open(tasks, dir, c, r, write_amp_options())?
+    let h = store.bind_declaration(mut db, Migrate, write_amp_schema)?
+    let (take entries, take tx_e, take gr_e, _, _, _) = write_amp_entries()
+    let rev1 = trigger_scan_law_bytes(32u64, 0x11u8)
+    let rev2 = trigger_scan_law_bytes(32u64, 0x22u8)
+
+    let armed_run = store.run(
+        mut db,
+        None,
+        (
+            store.copy_env(h.triggers),
+            store.copy_env(entries),
+            store.copy_env(gr_e),
+            store.copy_env(tx_e),
+        ),
+        fn(
+            mut tx,
+            env,
+        ) -> Result[(triggers.Id, triggers.Id, triggers.Id, triggers.Id), triggers.Error] {
+            let a = triggers.write(
+                mut tx,
+                env.0,
+                env.1,
+                env.2,
+                WriteAmpArg(turn: 11u64, slot: 1u64, tag: "mid"),
+                AfterCommit,
+            )?
+            let b = triggers.write(
+                mut tx,
+                env.0,
+                env.1,
+                env.2,
+                WriteAmpArg(turn: 22u64, slot: 2u64, tag: "rev"),
+                AfterCommit,
+            )?
+            let c_id = triggers.write(
+                mut tx,
+                env.0,
+                env.1,
+                env.3,
+                WriteAmpArg(turn: 33u64, slot: 3u64, tag: "overdue"),
+                At(1700000010000u64),
+            )?
+            let d_id = triggers.write(
+                mut tx,
+                env.0,
+                env.1,
+                env.3,
+                WriteAmpArg(turn: 44u64, slot: 4u64, tag: "cancel"),
+                AfterCommit,
+            )?
+            Ok((a, b, c_id, d_id))
+        },
+    )
+    let (mid_id, rev_id, overdue_id, cancel_id) = write_amp_commit(mut db, take armed_run)
+
+    // Start `mid_id` and `rev_id` on `rev1`, cancel `cancel_id`, then cold-close mid-flight.
+    let reader1 = store.reader(db)?
+    let snap1 = store.snapshot(db)
+    let p_mid = option.unwrap(triggers.pending_at(reader1, snap1, h.triggers, mid_id)?)
+    let p_rev = option.unwrap(triggers.pending_at(reader1, snap1, h.triggers, rev_id)?)
+    let started_run = store.run(
+        mut db,
+        None,
+        (
+            store.copy_env(h.triggers),
+            store.copy_env(p_mid),
+            store.copy_env(p_rev),
+            store.copy_env(rev1),
+            cancel_id,
+        ),
+        fn(mut tx, env) -> Result[triggers.Attempt, triggers.Error] {
+            let Body(a1) = triggers.start(mut tx, env.0, env.1, env.3)? else {
+                return Error(StaleAttempt)
+            }
+            let Body(_) = triggers.start(mut tx, env.0, env.2, env.3)? else {
+                return Error(StaleAttempt)
+            }
+            triggers.request_cancel(mut tx, env.0, env.4)?
+            Ok(a1)
+        },
+    )
+    let stale_a1 = write_amp_commit(mut db, take started_run)
+    store.close(take db)?
+
+    // Cold reopen on `rev1`: overdue timer now due, mid_id replays at attempt 2, cancel settles.
+    clock.set_wall(mut wall, 1700000020000u64)
+    let mut reopened = store.open(tasks, dir, c, r, write_amp_options())?
+    let h2 = store.bind_declaration(mut reopened, Open, write_amp_schema)?
+    // Verify `rev_id` holds on `rev2` mismatch and then releases on `rev1`.
+    let r2 = store.reader(reopened)?
+    let p_rev2 = option.unwrap(
+        triggers.pending_at(r2, store.snapshot(reopened), h2.triggers, rev_id)?,
+    )
+    let held_run = store.run(
+        mut reopened,
+        None,
+        (store.copy_env(h2.triggers), store.copy_env(p_rev2), store.copy_env(rev2)),
+        fn(mut tx, env) -> Result[triggers.Started, triggers.Error] {
+            triggers.start(mut tx, env.0, env.1, env.2)
+        },
+    )
+    let held_res = write_amp_commit(mut reopened, take held_run)
+    if let Held = held_res {} else {
+        fail("write-amp reopen: revision mismatch did not park Held")
+    }
+    let rel_run = store.run(
+        mut reopened,
+        None,
+        (store.copy_env(h2.triggers), rev_id, store.copy_env(rev1)),
+        fn(mut tx, env) -> Result[(), triggers.Error] {
+            triggers.release(mut tx, env.0, env.1, Some(clone(env.2)))
+        },
+    )
+    let _ = write_amp_commit(mut reopened, take rel_run)
+    // Run all due triggers on rev1 (`mid_id`, `rev_id`, `overdue_id`, `cancel_id`).
+    let reg2 = result.unwrap(placed(write_amp_places, 1048576u64))
+    let running2 = write_amp_mints(tasks, h2)
+    let (
+        take db_end,
+        _,
+        settled,
+    ) = run_due_triggers(
+        take reopened,
+        take reg2,
+        h2,
+        trigger_law_config(clone(entries)),
+        rev1,
+        c,
+        tasks,
+        grant_attempts_of(running2),
+        head_telemetry(trace_sink, r, 1000000),
+    )
+    assert(settled? == 4u64)
+    let mut final_db = take db_end
+    // Stale attempt 1 from before cold close must be fenced out.
+    let stale_check = store.run(
+        mut final_db,
+        None,
+        (store.copy_env(h2.triggers), stale_a1),
+        fn(mut tx, env) -> Result[bool, triggers.Error] {
+            triggers.fence(mut tx, env.0, env.1)
+        },
+    )?
+    match stale_check {
+        Aborted(store.Undone(value: StaleAttempt, ..)) => (),
+        _ => fail("write-amp reopen: stale pre-close attempt was not fenced"),
+    }
+    let rf = store.reader(final_db)?
+    let sf = store.snapshot(final_db)
+    assert(store.get(rf, sf, h2.effects, 0u64)? == Some(1u64))
+    if let Some(Returned(_)) = triggers.outcome(rf, sf, h2.triggers, mid_id)? {} else {
+        fail("write-amp reopen: mid_id did not settle Returned")
+    }
+    if let Some(Returned(_)) = triggers.outcome(rf, sf, h2.triggers, rev_id)? {} else {
+        fail("write-amp reopen: rev_id did not settle Returned")
+    }
+    if let Some(Returned(_)) = triggers.outcome(rf, sf, h2.triggers, overdue_id)? {} else {
+        fail("write-amp reopen: overdue_id did not settle Returned")
+    }
+    if let Some(Cancelled) = triggers.outcome(rf, sf, h2.triggers, cancel_id)? {} else {
+        fail("write-amp reopen: cancel_id did not settle Cancelled")
+    }
+    // Verify bounded outcome pruning deletes older settled outcomes while leaving live pending
+    // rows and newer settled outcomes intact, and schedule overlap stays accurate.
+    let (_, _, _, _, _, take sched_e) = write_amp_entries()
+    let cut_version = store.version(sf) + 1u64
+    let prune_arm = store.run(
+        mut final_db,
+        None,
+        (store.copy_env(h2.triggers), store.copy_env(entries), store.copy_env(tx_e)),
+        fn(mut tx, env) -> Result[triggers.Id, triggers.Error] {
+            triggers.write(
+                mut tx,
+                env.0,
+                env.1,
+                env.2,
+                WriteAmpArg(turn: 99u64, slot: 9u64, tag: "live"),
+                At(1700000999000u64),
+            )
+        },
+    )
+    let live_id = write_amp_commit(mut final_db, take prune_arm)
+    let pruned_run = store.run(
+        mut final_db,
+        None,
+        (store.copy_env(h2.triggers), cut_version),
+        fn(mut tx, env) -> Result[u64, triggers.Error] {
+            triggers.prune_outcomes(mut tx, env.0, env.1, 2u64)
+        },
+    )
+    let pruned1 = write_amp_commit(mut final_db, take pruned_run)
+    assert(pruned1 == 2u64)
+    let pruned_run2 = store.run(
+        mut final_db,
+        None,
+        (store.copy_env(h2.triggers), cut_version),
+        fn(mut tx, env) -> Result[u64, triggers.Error] {
+            triggers.prune_outcomes(mut tx, env.0, env.1, 16u64)
+        },
+    )
+    let pruned2 = write_amp_commit(mut final_db, take pruned_run2)
+    assert(pruned2 == 2u64)
+    let sp = store.snapshot(final_db)
+    assert(option.is_none(triggers.outcome(rf, sp, h2.triggers, mid_id)?))
+    assert(option.is_none(triggers.outcome(rf, sp, h2.triggers, rev_id)?))
+    assert(option.is_none(triggers.outcome(rf, sp, h2.triggers, overdue_id)?))
+    assert(option.is_none(triggers.outcome(rf, sp, h2.triggers, cancel_id)?))
+    assert(option.is_some(triggers.pending_at(rf, sp, h2.triggers, live_id)?))
+    // Schedule registered after outcome pruning fires without false overlap.
+    let sched_arm = store.run(
+        mut final_db,
+        None,
+        (store.copy_env(h2.schedules), store.copy_env(entries), store.copy_env(sched_e)),
+        fn(mut tx, env) -> Result[triggers.Id, schedule.Error] {
+            schedule.every(mut tx, env.0, env.1, "after-prune", 1000u64, env.2, Invocation)
+        },
+    )
+    let _ = write_amp_commit(mut final_db, take sched_arm)
+    stop_grants(Some(take running2))
+    store.close(take final_db)
+}
