@@ -1,0 +1,988 @@
+// Multi-unit zero-copy verified capture backing (STORE-SPEC §11.19, L92).
+// Raw verified AP3 page images and blob payloads live in 4 MiB target
+// `Shared[Bytes]` slabs indexed by a fanout-16 `Shared` radix tree, with flat
+// plain `List` tables for page/child/blob lookup.
+
+pub const SHARED_SLAB_TARGET: u64 = 4194304
+
+pub const SHARED_NONE: u32 = 4294967295
+
+type SlabNode: shareable + cross =
+    SlabLeaf(Shared[Bytes])
+    | SlabBranch(Inline[Option[Shared[SlabNode]], 16])
+
+type SharedSpan: shareable + cross {
+    slab: u32,
+    offset: u32,
+    len: u32
+}
+
+type SharedPageEntry: shareable + cross {
+    slab: u32,
+    offset: u32,
+    len: u32,
+    domain: u8,
+    kids_start: u32,
+    kids_len: u32,
+    blobs_start: u32,
+    blobs_len: u32,
+    rows: u64,
+    charge: u64
+}
+
+type SharedTieredPack: shareable + cross {
+    seq: u64,
+    class: u8,
+    frames: u32,
+    live: u64,
+    payload_bytes: u64,
+    index: u64
+}
+
+type SharedTieredOverlay: shareable + cross {
+    collection: u32,
+    entries_start: u32,
+    entries_len: u32,
+    trims_start: u32,
+    trims_len: u32,
+    has_cold_next: bool,
+    cold_next: u64,
+    has_floor: bool,
+    floor: u64,
+    ids: u64,
+    charged: u64
+}
+
+type SharedTieredEntry: shareable + cross {
+    key: SharedSpan,
+    base: u32,
+    kind: u8,
+    value: SharedSpan,
+    direct_stamp: u64,
+    direct_len: u64,
+    direct_checksum: u64,
+    direct_pack: u64,
+    direct_offset: u64,
+    direct_epoch: u64,
+    direct_pack_len: u64,
+    direct_digest: u64
+}
+
+type SharedTieredTrim: shareable + cross {
+    key: u64,
+    lo: u64,
+    hi: u64,
+    cold_charge: u64
+}
+
+type SharedBacking: shareable + cross {
+    capture_id: Unique,
+    store: types.StoreKey,
+    branch: u32,
+    version: u64,
+    watermark: u64,
+    resident_bytes: u64,
+    backing_bytes: u64,
+    directory: Option[Dir],
+    manifest_digest: Inline[u8, 32],
+    generation: u64,
+    next_stamp: u64,
+    has_tiered: bool,
+    collections_root: u32,
+    streams_root: u32,
+    catalog_root: u32,
+    keyed_roots: List[u32],
+    pages: List[SharedPageEntry],
+    kids: List[u32],
+    blobs: List[SharedSpan],
+    slabs: Option[Shared[SlabNode]],
+    slab_shift: u8,
+    tiered_packs: List[SharedTieredPack],
+    tiered_overlays: List[SharedTieredOverlay],
+    tiered_entries: List[SharedTieredEntry],
+    tiered_trims: List[SharedTieredTrim],
+    empty_bytes: Bytes
+}
+
+pub opaque type SharedState: shareable + send + cross {
+    backing: Shared[SharedBacking]
+}
+
+pub fn share_state(state: SharedState) -> SharedState noalloc {
+    SharedState(backing: shared.share(state.backing))
+}
+
+pub fn shared_capture_id(state: SharedState) -> Unique noalloc {
+    state.backing.capture_id
+}
+
+pub fn shared_store(state: SharedState) -> types.StoreKey noalloc {
+    state.backing.store
+}
+
+pub fn shared_branch(state: SharedState) -> u32 noalloc {
+    state.backing.branch
+}
+
+pub fn shared_version(state: SharedState) -> u64 noalloc {
+    state.backing.version
+}
+
+pub fn shared_watermark(state: SharedState) -> u64 noalloc {
+    state.backing.watermark
+}
+
+pub fn shared_backing_bytes(state: SharedState) -> u64 noalloc {
+    state.backing.backing_bytes
+}
+
+pub fn shared_resident_bytes(state: SharedState) -> u64 noalloc {
+    state.backing.resident_bytes
+}
+
+pub fn shared_directory(state: SharedState) -> Option[Dir] noalloc {
+    state.backing.directory
+}
+
+pub fn shared_has_tiered(state: SharedState) -> bool noalloc {
+    state.backing.has_tiered
+}
+
+pub fn shared_collections_root(state: SharedState) -> u32 noalloc {
+    state.backing.collections_root
+}
+
+pub fn shared_catalog_root(state: SharedState) -> u32 noalloc {
+    state.backing.catalog_root
+}
+
+pub fn shared_streams_root(state: SharedState) -> u32 noalloc {
+    state.backing.streams_root
+}
+
+pub fn shared_root_stamp(state: SharedState) -> u64 noalloc {
+    let idx = state.backing.collections_root
+    if idx == SHARED_NONE {
+        return 0u64
+    }
+    let raw = page_raw_at(state.backing, idx)
+    list.word_le(raw, 8)
+}
+
+fn shared_u32(n: u64) -> Result[u32, types.Failure] noalloc {
+    if n >= 4294967295u64 {
+        return Error(Limit(Ids))
+    }
+    Ok(int.truncate(n))
+}
+
+fn domain_to_u8(domain: page_layout.Domain) -> u8 noalloc {
+    match domain {
+        Collection => 0u8,
+        CollectionMap => 1u8,
+        Unprefixed => 2u8,
+    }
+}
+
+fn domain_from_u8(tag: u8) -> page_layout.Domain noalloc {
+    if tag == 0u8 {
+        Collection
+    } else if tag == 1u8 {
+        CollectionMap
+    } else {
+        Unprefixed
+    }
+}
+
+fn u16_le(raw: Bytes, at: u64) -> u64 noalloc {
+    let n: u16 = list.word_le(raw, at)
+    int.widen(n)
+}
+
+fn slab_bytes(node: Shared[SlabNode], idx: u64, shift: u8) -> View[Bytes] in node noalloc {
+    match node {
+        SlabLeaf(raw) => view raw,
+        SlabBranch(children) => {
+            let next_shift = shift - 4u8
+            let slot = (idx >> int.widen(next_shift)) & 15u64
+            let Some(child) = view children[slot] else {
+                fail("shared capture: missing slab node")
+            }
+            slab_bytes(child, idx, next_shift)
+        },
+    }
+}
+
+fn span_bytes(backing: SharedBacking, span: SharedSpan) -> View[Bytes] in backing noalloc {
+    if span.len == 0u32 || span.slab == SHARED_NONE {
+        return view backing.empty_bytes
+    }
+    let Some(root) = view backing.slabs else {
+        fail("shared capture: missing slab root")
+    }
+    let slab = slab_bytes(root, int.widen(span.slab), backing.slab_shift)
+    let start: u64 = int.widen(span.offset)
+    let end = start + int.widen(span.len)
+    list.slice(slab, start, end)
+}
+
+fn page_raw_at(backing: SharedBacking, idx: u32) -> View[Bytes] in backing noalloc {
+    let entry = view backing.pages[int.widen(idx)]
+    span_bytes(backing, SharedSpan(slab: entry.slab, offset: entry.offset, len: entry.len))
+}
+
+fn leaf_cell_value(backing: SharedBacking, idx: u32, cell: u64) -> View[Bytes] in backing noalloc {
+    let entry = view backing.pages[int.widen(idx)]
+    let raw = span_bytes(
+        backing,
+        SharedSpan(slab: entry.slab, offset: entry.offset, len: entry.len),
+    )
+    if let Some(inline) = page_layout.raw_inline_value(raw, cell) {
+        return inline
+    }
+    let body = page_layout.raw_blob_body(raw, cell)
+    let span = backing.blobs[int.widen(entry.blobs_start) + int.widen(body)]
+    span_bytes(backing, span)
+}
+
+fn leaf_slot_value(backing: SharedBacking, idx: u32, slot: u64) -> View[Bytes] in backing noalloc {
+    let raw = page_raw_at(backing, idx)
+    let cell = page_layout.raw_cell_offset(raw, slot)
+    leaf_cell_value(backing, idx, cell)
+}
+
+fn lookup_node(
+    backing: SharedBacking,
+    idx: u32,
+    key: Bytes,
+) -> Option[View[Bytes]] in backing noalloc {
+    if idx == SHARED_NONE {
+        return None
+    }
+    let entry = view backing.pages[int.widen(idx)]
+    let raw = span_bytes(
+        backing,
+        SharedSpan(slab: entry.slab, offset: entry.offset, len: entry.len),
+    )
+    if let Some(slot) = page_layout.raw_descend(raw, key) {
+        let child = backing.kids[int.widen(entry.kids_start) + slot]
+        return lookup_node(backing, child, key)
+    }
+    let (slot, hit) = page_layout.raw_search(raw, key)
+    if !hit {
+        return None
+    }
+    Some(leaf_slot_value(backing, idx, slot))
+}
+
+fn collection_slot_node(
+    backing: SharedBacking,
+    idx: u32,
+    id_key: Bytes,
+) -> Option[(u32, View[Bytes])] in backing noalloc {
+    if idx == SHARED_NONE {
+        return None
+    }
+    let entry = view backing.pages[int.widen(idx)]
+    let raw = span_bytes(
+        backing,
+        SharedSpan(slab: entry.slab, offset: entry.offset, len: entry.len),
+    )
+    if let Some(slot) = page_layout.raw_descend(raw, id_key) {
+        let child = backing.kids[int.widen(entry.kids_start) + slot]
+        return collection_slot_node(backing, child, id_key)
+    }
+    let (slot, hit) = page_layout.raw_search(raw, id_key)
+    if !hit || entry.domain != 1u8 {
+        return None
+    }
+    let child = backing.kids[int.widen(entry.kids_start) + slot]
+    Some((child, leaf_slot_value(backing, idx, slot)))
+}
+
+pub fn shared_collection_slot(
+    state: SharedState,
+    id_key: Bytes,
+) -> Option[(u32, View[Bytes])] in state noalloc {
+    collection_slot_node(state.backing, state.backing.collections_root, id_key)
+}
+
+pub fn shared_collection_cold_ptr(
+    state: SharedState,
+    id_key: Bytes,
+) -> Option[(page_layout.PagePtr, View[Bytes])] in state {
+    let Some((_, desc)) = shared_collection_slot(state, id_key) else {
+        return None
+    }
+    if pages.collection_descriptor(desc).residency != ResidentTiered {
+        return None
+    }
+    let ptr = page_layout.ptr_from_descriptor(desc)
+    Some((ptr, desc))
+}
+
+pub fn shared_collection_is_tiered(state: SharedState, id_key: Bytes) -> bool {
+    match shared_collection_slot(state, id_key) {
+        Some((_, desc)) => pages.collection_descriptor(desc).residency == ResidentTiered,
+        None => false,
+    }
+}
+
+pub fn shared_catalog_lookup(
+    state: SharedState,
+    key: Bytes,
+) -> Option[View[Bytes]] in state noalloc {
+    lookup_node(state.backing, state.backing.catalog_root, key)
+}
+
+pub fn shared_catalog_page(state: SharedState) -> Result[Arc[Bytes], types.Failure] {
+    let idx = state.backing.catalog_root
+    if idx == SHARED_NONE {
+        let empty = page_layout.empty(0, 0, Unprefixed)
+        return Ok(arc.new(types.copied(page_layout.payload(page_layout.image_of(empty)))?))
+    }
+    let entry = view state.backing.pages[int.widen(idx)]
+    let raw = page_raw_at(state.backing, idx)
+    if page_layout.raw_level(raw) != 0u8 || entry.blobs_len != 0u32 {
+        return Ok(arc.new(list.new()))
+    }
+    Ok(arc.new(types.copied(raw)?))
+}
+
+pub fn shared_catalog_readable(
+    state: SharedState,
+    key: Bytes,
+    page: Bytes,
+    id: u32,
+) -> Result[(), types.Failure] {
+    let idx = state.backing.catalog_root
+    if idx != SHARED_NONE && list.len(page) != 0 && page_raw_at(state.backing, idx) == page {
+        return Ok(())
+    }
+    match shared_catalog_lookup(state, key) {
+        Some(raw) => {
+            if list.len(raw) < 5 {
+                return Error(pages.malformed(0))
+            }
+            if format.read_le(raw, 1, 4) == int.widen(id) {
+                Ok(())
+            } else {
+                Error(Stale(id))
+            }
+        },
+        None => Error(Stale(id)),
+    }
+}
+
+pub fn shared_catalog_index_readable(
+    state: SharedState,
+    key: Bytes,
+    page: Bytes,
+    id: u32,
+    public: bool,
+) -> Result[(), types.Failure] {
+    let idx = state.backing.catalog_root
+    if idx != SHARED_NONE && list.len(page) != 0 && page_raw_at(state.backing, idx) == page {
+        if public {
+            return Ok(())
+        }
+        return Error(NotReady(catalog.declaration_index_name(key)?))
+    }
+    let Some(raw) = shared_catalog_lookup(state, key) else {
+        return Error(Stale(id))
+    }
+    if list.len(raw) < 5 {
+        return Error(pages.malformed(0))
+    }
+    if format.read_le(raw, 1, 4) != int.widen(id) {
+        return Error(Stale(id))
+    }
+    if !catalog.record_public(raw) {
+        return Error(NotReady(catalog.declaration_index_name(key)?))
+    }
+    Ok(())
+}
+
+pub fn shared_get_row(state: SharedState, logical: Bytes) -> Option[View[Bytes]] in state {
+    if list.len(logical) < 4 {
+        return None
+    }
+    let id_key = list.slice(logical, 0, 4)
+    let Some((child, desc)) = shared_collection_slot(state, id_key) else {
+        return None
+    }
+    let fields = pages.collection_descriptor(desc)
+    if fields.kind == CellCollection {
+        if list.len(logical) != 4 {
+            return None
+        }
+        if let Some(inline) = pages.inline_cell(desc) {
+            return Some(inline)
+        }
+        return lookup_node(state.backing, child, list.slice(logical, 4, 4))
+    }
+    if fields.kind == LogCollection {
+        if list.len(logical) != 12 {
+            return None
+        }
+        let seq: u64 = list.word_be(logical, 4)
+        let first: u64 = list.word_le(desc, 64)
+        let next: u64 = list.word_le(desc, 56)
+        if seq < first || seq >= next {
+            return None
+        }
+    }
+    lookup_node(state.backing, child, list.slice(logical, 4, list.len(logical)))
+}
+
+fn shared_rank_node(backing: SharedBacking, idx: u32, key: Bytes, inclusive: bool) -> u64 noalloc {
+    if idx == SHARED_NONE {
+        return 0u64
+    }
+    let entry = view backing.pages[int.widen(idx)]
+    let raw = span_bytes(
+        backing,
+        SharedSpan(slab: entry.slab, offset: entry.offset, len: entry.len),
+    )
+    if let Some(slot) = page_layout.raw_descend(raw, key) {
+        let domain = domain_from_u8(entry.domain)
+        let mut prior = 0u64
+        for i in 0 .. slot {
+            let (child_rows, _) = page_layout.raw_stored_totals(raw, domain, i)
+            prior = int.saturating_add(prior, child_rows)
+        }
+        let child = backing.kids[int.widen(entry.kids_start) + slot]
+        return int.saturating_add(prior, shared_rank_node(backing, child, key, inclusive))
+    }
+    let (slot, hit) = page_layout.raw_search(raw, key)
+    if hit && inclusive {
+        slot + 1
+    } else {
+        slot
+    }
+}
+
+fn shared_collection_rank(
+    backing: SharedBacking,
+    child: u32,
+    id_key: Bytes,
+    boundary: Bytes,
+    total: u64,
+) -> u64 noalloc {
+    let n = list.len(boundary)
+    if n < 4 || list.slice(boundary, 0, 4) < id_key {
+        return 0u64
+    }
+    if list.slice(boundary, 0, 4) > id_key {
+        return total
+    }
+    if n == 4 {
+        return 0u64
+    }
+    shared_rank_node(backing, child, list.slice(boundary, 4, n), false)
+}
+
+pub fn shared_count_rows(
+    state: SharedState,
+    id: u32,
+    low: Bytes,
+    high: Bytes,
+) -> Result[u64, types.Failure] {
+    let id_key = catalog.prefix(id)?
+    let Some((child, desc)) = shared_collection_slot(state, id_key) else {
+        return Ok(0u64)
+    }
+    let total = pages.collection_descriptor(desc).rows
+    let from = shared_collection_rank(state.backing, child, id_key, low, total)
+    let until = shared_collection_rank(state.backing, child, id_key, high, total)
+    Ok(int.saturating_sub(until, from))
+}
+
+// Cursor over a page tree inside `SharedBacking`.
+type SharedCursorSlot: send {
+    page: u32,
+    next_slot: u64,
+    stop_slot: u64
+}
+
+pub opaque type SharedCursor: send {
+    path: List[SharedCursorSlot],
+    key_buffer: Bytes,
+    leading: Bytes,
+    has_prefix: bool,
+    reverse: bool,
+    stop: Option[Bytes],
+    last_leaf: bool
+}
+
+fn shared_cursor_path(
+    backing: SharedBacking,
+    mut cursor: SharedCursor,
+    root: u32,
+    boundary: Option[Bytes],
+    inclusive: bool,
+) {
+    let mut walking = root
+    // Unbounded: descends B-tree height to leaf.
+    while walking != SHARED_NONE forever {
+        let entry = view backing.pages[int.widen(walking)]
+        let raw = span_bytes(
+            backing,
+            SharedSpan(slab: entry.slab, offset: entry.offset, len: entry.len),
+        )
+        let n = page_layout.raw_count(raw)
+        if n == 0 {
+            return ()
+        }
+        if page_layout.raw_level(raw) == 0u8 {
+            let position = match boundary {
+                None => if cursor.reverse {
+                    n
+                } else {
+                    0u64
+                },
+                Some(key) => {
+                    let (slot, hit) = page_layout.raw_search(raw, key)
+                    if hit && cursor.reverse == inclusive {
+                        slot + 1
+                    } else {
+                        slot
+                    }
+                },
+            }
+            let (
+                stop_slot,
+                last_leaf,
+            ) = page_layout.raw_leaf_stop(raw, n, cursor.stop, cursor.reverse)
+            cursor.last_leaf = last_leaf
+            list.push(
+                mut cursor.path,
+                SharedCursorSlot(page: walking, next_slot: position, stop_slot: stop_slot),
+            )
+            return ()
+        }
+        let selected = match boundary {
+            None => if cursor.reverse {
+                n - 1
+            } else {
+                0u64
+            },
+            Some(key) => option.unwrap(page_layout.raw_descend(raw, key)),
+        }
+        let descendant = backing.kids[int.widen(entry.kids_start) + selected]
+        let following = if cursor.reverse {
+            selected
+        } else {
+            selected + 1
+        }
+        let stop_slot = if cursor.reverse {
+            0u64
+        } else {
+            n
+        }
+        list.push(
+            mut cursor.path,
+            SharedCursorSlot(page: walking, next_slot: following, stop_slot: stop_slot),
+        )
+        walking = descendant
+    }
+}
+
+fn open_tree_cursor(
+    backing: SharedBacking,
+    root: u32,
+    take leading: Bytes,
+    boundary: Option[Bytes],
+    inclusive: bool,
+    reverse: bool,
+    take stop: Option[Bytes],
+) -> SharedCursor {
+    let mut cursor = SharedCursor(
+        path: list.new(),
+        key_buffer: list.new(),
+        leading: take leading,
+        has_prefix: false,
+        reverse: reverse,
+        stop: take stop,
+        last_leaf: false,
+    )
+    shared_cursor_path(backing, mut cursor, root, boundary, inclusive)
+    take cursor
+}
+
+pub fn shared_collection_cursor(
+    state: SharedState,
+    id: u32,
+    low: Bytes,
+    high: Bytes,
+    reverse: bool,
+) -> Result[Option[SharedCursor], types.Failure] {
+    let leading = catalog.prefix(id)?
+    let low_prefix = list.slice(low, 0, order.min(4, list.len(low)))
+    let high_prefix = list.slice(high, 0, order.min(4, list.len(high)))
+    if high <= low || high_prefix < leading || low_prefix > leading {
+        return Ok(None)
+    }
+    let Some((child, _)) = shared_collection_slot(state, leading) else {
+        return Ok(None)
+    }
+    if child == SHARED_NONE {
+        return Ok(None)
+    }
+    let start = if low_prefix == leading {
+        Some(types.copied(list.slice(low, 4, list.len(low)))?)
+    } else {
+        None
+    }
+    let stop = if high_prefix == leading {
+        Some(types.copied(list.slice(high, 4, list.len(high)))?)
+    } else {
+        None
+    }
+    let cursor = if reverse {
+        open_tree_cursor(state.backing, child, take leading, stop, false, true, take start)
+    } else {
+        open_tree_cursor(state.backing, child, take leading, start, true, false, take stop)
+    }
+    Ok(Some(take cursor))
+}
+
+pub fn shared_cursor_leading(cursor: SharedCursor) -> View[Bytes] in cursor noalloc {
+    view cursor.leading
+}
+
+fn shared_cursor_step(backing: SharedBacking, mut cursor: SharedCursor) -> Option[u64] {
+    // Unbounded: unwinds cursor stack across leaves.
+    while list.len(cursor.path) != 0 forever {
+        let top = list.len(cursor.path) - 1
+        let stop = cursor.path[top].stop_slot
+        let candidate = cursor.path[top].next_slot
+        if (cursor.reverse && candidate <= stop) || (!cursor.reverse && candidate >= stop) {
+            if cursor.last_leaf {
+                list.clear(mut cursor.path)
+                return None
+            }
+            cursor.has_prefix = false
+            let _ = list.pop(mut cursor.path)
+            continue
+        }
+        let selected = if cursor.reverse {
+            candidate - 1
+        } else {
+            candidate
+        }
+        cursor.path[top].next_slot = if cursor.reverse {
+            selected
+        } else {
+            selected + 1
+        }
+        let page_idx = cursor.path[top].page
+        let raw = page_raw_at(backing, page_idx)
+        if page_layout.raw_level(raw) == 0u8 {
+            return Some(selected)
+        }
+        let entry = view backing.pages[int.widen(page_idx)]
+        let descendant = backing.kids[int.widen(entry.kids_start) + selected]
+        shared_cursor_path(backing, mut cursor, descendant, None, true)
+    }
+    None
+}
+
+pub fn shared_cursor_read[T](
+    state: SharedState,
+    mut cursor: SharedCursor,
+    visit: scoped[view] fn(Bytes, Bytes) -> T,
+) -> Option[T] {
+    let backing = view state.backing
+    let depth = list.len(cursor.path)
+    let mut slot = 0u64
+    let mut stepped = false
+    if depth != 0 {
+        let top_page = cursor.path[depth - 1].page
+        if page_layout.raw_level(page_raw_at(backing, top_page)) == 0u8 {
+            let candidate = cursor.path[depth - 1].next_slot
+            let stop = cursor.path[depth - 1].stop_slot
+            if cursor.reverse && candidate > stop {
+                slot = candidate - 1
+                cursor.path[depth - 1].next_slot = slot
+                stepped = true
+            } else if !cursor.reverse && candidate < stop {
+                slot = candidate
+                cursor.path[depth - 1].next_slot = candidate + 1
+                stepped = true
+            }
+        }
+    }
+    if !stepped {
+        let Some(next) = shared_cursor_step(backing, mut cursor) else {
+            return None
+        }
+        slot = next
+    }
+    let page_idx = cursor.path[list.len(cursor.path) - 1].page
+    let raw = page_raw_at(backing, page_idx)
+    let at = page_layout.raw_entry_at(raw, slot)
+    let prefix = page_layout.raw_prefix_len(raw)
+    let suffix = u16_le(raw, at)
+    let cell = at + 2 + suffix
+    let raw_suffix = list.slice(raw, at + 2, cell)
+    let value = leaf_cell_value(backing, page_idx, cell)
+    if prefix == 0 {
+        return Some(visit(raw_suffix, value))
+    }
+    if cursor.has_prefix {
+        list.truncate(mut cursor.key_buffer, prefix)
+    } else {
+        list.clear(mut cursor.key_buffer)
+        list.append(
+            mut cursor.key_buffer,
+            list.slice(raw, page_layout.HEADER, page_layout.HEADER + prefix),
+        )
+        cursor.has_prefix = true
+    }
+    list.append(mut cursor.key_buffer, raw_suffix)
+    Some(visit(cursor.key_buffer, value))
+}
+
+// L93 scoped leaf visitor directly over `SharedBacking` slabs (0 page copies, 0 value copies).
+pub fn shared_visit_rows[E](
+    state: SharedState,
+    id: u32,
+    low: Bytes,
+    high: Bytes,
+    reverse: bool,
+    visit: scoped fn(Bytes, Bytes, Bytes) -> Result[bool, E],
+) -> Result[Result[bool, E], types.Failure] {
+    let Some(take opened) = shared_collection_cursor(state, id, low, high, reverse)? else {
+        return Ok(Ok(true))
+    }
+    let backing = view state.backing
+    let mut cursor = take opened
+    // Unbounded: each iteration consumes one leaf.
+    while let Some(first) = shared_cursor_step(backing, mut cursor) forever {
+        let depth = list.len(cursor.path) - 1
+        let stop = cursor.path[depth].stop_slot
+        let rev = cursor.reverse
+        cursor.path[depth].next_slot = stop
+        let page_idx = cursor.path[depth].page
+        let raw = page_raw_at(backing, page_idx)
+        let prefix = list.slice(
+            raw,
+            page_layout.HEADER,
+            page_layout.HEADER + page_layout.raw_prefix_len(raw),
+        )
+        let offsets = page_layout.raw_slots_offset(raw)
+        let remaining = if rev {
+            first - stop + 1
+        } else {
+            stop - first
+        }
+        for offset in 0 .. remaining {
+            let slot = if rev {
+                first - offset
+            } else {
+                first + offset
+            }
+            let at = u16_le(raw, offsets + 2 * slot)
+            let cell = at + 2 + u16_le(raw, at)
+            let suffix = list.slice(raw, at + 2, cell)
+            let value = leaf_cell_value(backing, page_idx, cell)
+            match visit(prefix, suffix, value) {
+                Ok(true) => {},
+                Ok(false) => return Ok(Ok(false)),
+                Error(take e) => return Ok(Error(take e)),
+            }
+        }
+    }
+    Ok(Ok(true))
+}
+
+// Range walker over either an Unprefixed tree (catalog/streams) or CollectionMap.
+pub opaque type SharedRange: send {
+    listed: SharedCursor,
+    nested: bool,
+    active: List[SharedCursor],
+    collection: u32,
+    start: Option[Bytes],
+    stop: Option[Bytes],
+    inclusive: bool,
+    reverse: bool
+}
+
+pub fn shared_open_range(
+    state: SharedState,
+    root: u32,
+    nested: bool,
+    start: Option[Bytes],
+    inclusive: bool,
+    reverse: bool,
+    take stop: Option[Bytes],
+) -> Result[SharedRange, types.Failure] {
+    let initial: Option[Bytes] = match start {
+        None => None,
+        Some(key) => Some(
+            types.copied(list.slice(
+                key,
+                0,
+                if nested {
+                    order.min(4, list.len(key))
+                } else {
+                    list.len(key)
+                },
+            ))?,
+        ),
+    }
+    let outer_stop: Option[Bytes] = match view stop {
+        None => None,
+        Some(key) => {
+            let width = if !nested {
+                list.len(key)
+            } else {
+                order.min(
+                    if reverse {
+                        4
+                    } else {
+                        5
+                    },
+                    list.len(key),
+                )
+            }
+            Some(types.copied(list.slice(key, 0, width))?)
+        },
+    }
+    let within_collection = match start {
+        Some(key) => list.len(key) > 4,
+        None => false,
+    }
+    let outer_inclusive = inclusive || (nested && (!reverse || within_collection))
+    let listed = open_tree_cursor(
+        state.backing,
+        root,
+        list.new(),
+        initial,
+        outer_inclusive,
+        reverse,
+        take outer_stop,
+    )
+    Ok(SharedRange(
+        listed: take listed,
+        nested: nested,
+        active: list.new(),
+        collection: 0,
+        start: clone(start),
+        stop: take stop,
+        inclusive: inclusive,
+        reverse: reverse,
+    ))
+}
+
+fn shared_range_has_cell(rows: SharedRange, key: Bytes) -> bool {
+    if let Some(start) = rows.start {
+        if (!rows.inclusive && key == start)
+            || (
+                if rows.reverse {
+                    key > start
+                } else {
+                    key < start
+                }
+            ) {
+            return false
+        }
+    }
+    match rows.stop {
+        Some(stop) => if rows.reverse {
+            key >= stop
+        } else {
+            key < stop
+        },
+        None => true,
+    }
+}
+
+pub fn shared_next_range(
+    state: SharedState,
+    mut rows: SharedRange,
+) -> Result[Option[(Bytes, Arc[Bytes])], types.Failure] {
+    let backing = view state.backing
+    if !rows.nested {
+        let found = shared_cursor_read(
+            state,
+            mut rows.listed,
+            scoped fn(key: Bytes, raw: Bytes) -> Result[(Bytes, Arc[Bytes]), types.Failure] {
+                Ok((types.copied(key)?, arc.new(types.copied(raw)?)))
+            },
+        )
+        return match take found {
+            Some(take item) => Ok(Some(item?)),
+            None => Ok(None),
+        }
+    }
+    // Unbounded: walks collection map and inner collection cursors.
+    loop forever {
+        if list.len(rows.active) != 0 {
+            let col = rows.collection
+            let stepped = shared_cursor_read(
+                state,
+                mut rows.active[0u64],
+                scoped fn(suffix: Bytes, raw: Bytes) -> Result[(Bytes, Arc[Bytes]), types.Failure] {
+                    Ok((catalog.logical_key(col, suffix)?, arc.new(types.copied(raw)?)))
+                },
+            )
+            if let Some(take item) = take stepped {
+                return Ok(Some(item?))
+            }
+            let _ = list.pop(mut rows.active)
+        }
+        let Some(slot) = shared_cursor_step(backing, mut rows.listed) else {
+            return Ok(None)
+        }
+        let top_page = rows.listed.path[list.len(rows.listed.path) - 1].page
+        let raw_map = page_raw_at(backing, top_page)
+        let mut key: Bytes = list.new()
+        page_layout.raw_push_slot_key(mut key, raw_map, slot)
+        let desc = leaf_slot_value(backing, top_page, slot)
+        let entry = view backing.pages[int.widen(top_page)]
+        let child = backing.kids[int.widen(entry.kids_start) + slot]
+        let fields = pages.collection_descriptor(desc)
+        if fields.kind == CellCollection {
+            if shared_range_has_cell(rows, key) {
+                if let Some(inline) = pages.inline_cell(desc) {
+                    return Ok(Some((take key, arc.new(types.copied(inline)?))))
+                }
+                if let Some(stored) = lookup_node(backing, child, list.new()) {
+                    return Ok(Some((take key, arc.new(types.copied(stored)?))))
+                }
+            }
+        } else if child != SHARED_NONE {
+            rows.collection = list.word_be(key, 0)
+            let start: Option[Bytes] = match rows.start {
+                Some(boundary) => if list.len(boundary) >= 4 && list.slice(boundary, 0, 4) == key {
+                    Some(types.copied(list.slice(boundary, 4, list.len(boundary)))?)
+                } else {
+                    None
+                },
+                None => None,
+            }
+            let stop: Option[Bytes] = match rows.stop {
+                Some(boundary) => if list.len(boundary) > 4 && list.slice(boundary, 0, 4) == key {
+                    Some(types.copied(list.slice(boundary, 4, list.len(boundary)))?)
+                } else {
+                    None
+                },
+                None => None,
+            }
+            list.push(
+                mut rows.active,
+                open_tree_cursor(
+                    backing,
+                    child,
+                    list.new(),
+                    start,
+                    rows.inclusive,
+                    rows.reverse,
+                    take stop,
+                ),
+            )
+        }
+    }
+}

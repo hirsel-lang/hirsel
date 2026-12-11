@@ -8,6 +8,9 @@ pub fn check_table_read[Event: inert + shareable + send](
     if tx.store != store_key {
         return Error(Foreign)
     }
+    if let Some(shared) = tx.shared {
+        return capture.shared_catalog_readable(shared, key, page, id)
+    }
     catalog.readable(tx_roots(tx), key, page, id)
 }
 
@@ -22,6 +25,9 @@ pub fn check_index_read[Event: inert + shareable + send](
     if tx.store != store_key {
         return Error(Foreign)
     }
+    if let Some(shared) = tx.shared {
+        return capture.shared_catalog_index_readable(shared, key, page, id, visible)
+    }
     catalog.index_readable(tx_roots(tx), key, page, id, visible)
 }
 
@@ -31,7 +37,19 @@ pub fn open_range_bounds[Event: inert + shareable + send](
     low: Bytes,
     high: Bytes,
     reverse: bool,
-) -> Result[(Option[pages.CollectionCursor], Option[TxTieredRows]), types.Failure] {
+) -> Result[
+    (Option[pages.CollectionCursor], Option[capture.SharedCursor], Option[TxTieredRows]),
+    types.Failure,
+] {
+    if let Some(shared) = tx.shared {
+        let tiered = tx_tiered_rows(tx, id, low, high, true)?
+        let shared_cursor: Option[capture.SharedCursor] = if let Some(_) = tiered {
+            None
+        } else {
+            capture.shared_collection_cursor(shared, id, low, high, reverse)?
+        }
+        return Ok((None, take shared_cursor, take tiered))
+    }
     let tree = transaction_collection_pages(tx)?
     let tiered = tx_tiered_rows(tx, id, low, high, true)?
     let cursor: Option[pages.CollectionCursor] = if let Some(_) = tiered {
@@ -39,12 +57,13 @@ pub fn open_range_bounds[Event: inert + shareable + send](
     } else {
         catalog.collection_cursor(tree, id, low, high, reverse)?
     }
-    Ok((take cursor, take tiered))
+    Ok((take cursor, None, take tiered))
 }
 
 pub scoped type IndexRange {
     tree: pages.PageTree,
     cursor: Option[pages.CollectionCursor],
+    shared_cursor: Option[capture.SharedCursor],
     cold: bool,
     tiered: Option[IndexTiered],
 }
@@ -58,15 +77,19 @@ pub fn visit_range_rows[Event: inert + shareable + send, E](
     span: fn(take Bytes, take Bytes) -> Event,
     visit: scoped fn(Bytes, Bytes, Bytes) -> Result[bool, E],
 ) -> Result[Result[bool, E], types.Failure] {
-    let tree = transaction_collection_pages(tx)?
     let reads = tx_reads(tx)
+    let low_bound = clone(low)
+    let high_bound = clone(high)
     let mut start = take low
     let mut end = take high
-    let opened = catalog.collection_cursor(tree, id, start, end, reverse)?
-    let result = if let Some(take rows) = take opened {
-        let pages.CollectionCursor(walk: take walk, leading: take leading) = take rows
-        page_layout.visit_leaves(
-            take walk,
+    let result = if let Some(shared) = tx.shared {
+        let leading = catalog.prefix(id)?
+        capture.shared_visit_rows(
+            shared,
+            id,
+            low_bound,
+            high_bound,
+            reverse,
             scoped fn(prefix: Bytes, suffix: Bytes, raw: Bytes) -> Result[bool, E] {
                 if let Some(logged) = reads {
                     let mut key: Bytes = list.with_capacity(
@@ -86,9 +109,37 @@ pub fn visit_range_rows[Event: inert + shareable + send, E](
                 }
                 visit(prefix, suffix, raw)
             },
-        )
+        )?
     } else {
-        Ok(true)
+        let tree = transaction_collection_pages(tx)?
+        let opened = catalog.collection_cursor(tree, id, start, end, reverse)?
+        if let Some(take rows) = take opened {
+            let pages.CollectionCursor(walk: take walk, leading: take leading) = take rows
+            page_layout.visit_leaves(
+                take walk,
+                scoped fn(prefix: Bytes, suffix: Bytes, raw: Bytes) -> Result[bool, E] {
+                    if let Some(logged) = reads {
+                        let mut key: Bytes = list.with_capacity(
+                            list.len(leading) + list.len(prefix) + list.len(suffix) + 1,
+                        )
+                        list.append(mut key, leading)
+                        list.append(mut key, prefix)
+                        list.append(mut key, suffix)
+                        if reverse {
+                            let old = replace(mut end, clone(key))
+                            log.append(logged, span(take key, take old))
+                        } else {
+                            list.push(mut key, 0u8)
+                            let old = replace(mut start, clone(key))
+                            log.append(logged, span(take old, take key))
+                        }
+                    }
+                    visit(prefix, suffix, raw)
+                },
+            )
+        } else {
+            Ok(true)
+        }
     }
     if let Ok(true) = result {
         if let Some(logged) = reads {
@@ -106,10 +157,82 @@ pub fn open_lookup[Event: inert + shareable + send](
     low: Bytes,
     high: Bytes,
 ) -> Result[IndexRange, types.Failure] in tx {
+    let tiered = tx_index_tiered(tx)?
+    if let Some(shared) = tx.shared {
+        let (take shared_cursor, cold) = read.open_shared_index_cursor(shared, id, low, high)?
+        let tree = pages.share_page_tree(tx_roots(tx).collections)
+        return Ok(IndexRange(
+            tree: take tree,
+            cursor: None,
+            shared_cursor: take shared_cursor,
+            cold: cold,
+            tiered: take tiered,
+        ))
+    }
     let tree = transaction_collection_pages(tx)?
     let (take cursor, cold) = read.open_index_cursor(tree, id, low, high)?
-    let tiered = tx_index_tiered(tx)?
-    Ok(IndexRange(tree: take tree, cursor: take cursor, cold: cold, tiered: take tiered))
+    Ok(IndexRange(
+        tree: take tree,
+        cursor: take cursor,
+        shared_cursor: None,
+        cold: cold,
+        tiered: take tiered,
+    ))
+}
+
+pub fn next_shared_index_page[K, V, R: shareable + send](
+    shared: capture.SharedState,
+    mut walk: capture.SharedCursor,
+    leading: Bytes,
+    decoder: read.RowDecoder[K, R],
+    data: pages.PageTree,
+    tiered: Option[IndexTieredView],
+    low: Bytes,
+    high: Bytes,
+    decode: fn(R, u32, Bytes) -> Result[V, types.Failure],
+    record_span: scoped[view] fn(take Bytes, take Bytes),
+    record_point: scoped[view] fn(take Bytes),
+) -> Option[Result[(Bytes, Result[Option[(K, V)], types.Failure]), types.Failure]] {
+    capture.shared_cursor_read(
+        shared,
+        mut walk,
+        scoped fn(
+            suffix: Bytes,
+            raw: Bytes,
+        ) -> Result[(Bytes, Result[Option[(K, V)], types.Failure]), types.Failure] {
+            let key = pages.collection_row_key(leading, suffix)
+            let mut boundary: Bytes = clone(low)
+            read.note_index_step(record_span, mut boundary, high, Some(view key))?
+            let seen: scoped[view] fn(
+                Bytes,
+            ) -> Result[
+                (),
+                types.Failure,
+            ] = scoped fn(observed: Bytes) -> Result[(), types.Failure] {
+                record_point(types.copied(observed)?)
+                Ok(())
+            }
+            let row = match tiered {
+                Some(
+                    attempt,
+                ) => if capture.shared_collection_is_tiered(
+                    shared,
+                    catalog.prefix(decoder.table)?,
+                ) {
+                    tx_tiered_index_row(attempt, decoder, data, key, raw, decode, seen)
+                } else {
+                    read.shared_advance_rows(decoder, shared, key, raw, None, decode, seen)
+                },
+                None => read.shared_advance_rows(decoder, shared, key, raw, None, decode, seen),
+            }
+            let value: Result[Option[(K, V)], types.Failure] = match take row {
+                Ok(Some((take found, _))) => Ok(Some(take found)),
+                Ok(None) => Ok(None),
+                Error(take problem) => Error(take problem),
+            }
+            Ok((take boundary, take value))
+        },
+    )
 }
 
 pub fn next_index_page[K, V, R: shareable + send](

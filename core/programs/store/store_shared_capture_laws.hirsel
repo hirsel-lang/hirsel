@@ -1,0 +1,1122 @@
+// Store Ruling #3 (L92): Multi-unit zero-copy read fan-out via SharedCapture.
+
+type L92Row: codec + shareable + send + key {
+    tag: u64,
+    payload: Bytes
+}
+
+fn l92_row_value(seed: u64, len: u64) -> L92Row {
+    let mut payload: Bytes = list.with_capacity(len)
+    let fill_byte: u8 = int.truncate((seed * 31 + 7) & 255)
+    list.fill(mut payload, len, fill_byte)
+    if len >= 4 {
+        payload[0u64] = int.truncate((seed * 17 + 3) & 255)
+        payload[len / 2] = int.truncate((seed * 23 + 11) & 255)
+        payload[len - 1] = int.truncate((seed * 29 + 19) & 255)
+    }
+    L92Row(tag: seed % 7, payload: take payload)
+}
+
+fn l92_extract_tag(_k: String, v: L92Row) -> Result[List[u64], Capacity] {
+    let mut out: List[u64] = list.with_capacity(1)
+    list.push(mut out, v.tag)
+    Ok(take out)
+}
+
+fn l92_key(i: u64) -> String {
+    let mut out = string.from("tenant/shared-prefix/item-")
+    if i < 10 {
+        string.push(mut out, "000")
+    } else if i < 100 {
+        string.push(mut out, "00")
+    } else if i < 1000 {
+        string.push(mut out, "0")
+    }
+    string.push_u64(mut out, i)
+    take out
+}
+
+type L92UnitRequest: cross {
+    cap: SharedCapture,
+    expected_version: u64,
+    total_rows: u64,
+    deleted_mod: u64,
+    blob_len: u64,
+    blob_mod: u64,
+    check_index: bool
+}
+
+fn l92_expected_row(i: u64, deleted_mod: u64, blob_len: u64, blob_mod: u64) -> Option[L92Row] {
+    if deleted_mod != 0 && i % deleted_mod == 0 {
+        return None
+    }
+    let len = if blob_mod != 0 && i % blob_mod == 0 {
+        blob_len
+    } else {
+        32u64
+    }
+    Some(l92_row_value(i * 13 + 5, len))
+}
+
+fn l92_unit_verify(take req: L92UnitRequest) -> Result[(), Error] waits {
+    let L92UnitRequest(
+        cap: take cap,
+        expected_version,
+        total_rows,
+        deleted_mod,
+        blob_len,
+        blob_mod,
+        check_index,
+    ) = take req
+    if shared_version(cap) != expected_version {
+        fail("L92: shared_version mismatch inside helper unit")
+    }
+    let ro = shared_read_only(cap)?
+    let r = read_only_reader(ro, 0)?
+    let s = read_only_snapshot(ro)
+    let row_codec: std.codec.Codec[L92Row] = std.codec.of()
+    let t = read_only_table(ro, "items", std.codec.key_string(), row_codec)?
+
+    // Point gets: inline, >1 KiB BLOBs, and deleted/missing keys.
+    let mut expected_count = 0u64
+    for i in 0 .. total_rows {
+        let k = l92_key(i)
+        let want = l92_expected_row(i, deleted_mod, blob_len, blob_mod)
+        if option.is_some(want) {
+            expected_count += 1
+        }
+        let got = get(r, s, t, clone(k))?
+        if got != want {
+            fail("L92: get mismatch against model M")
+        }
+    }
+    if get(r, s, t, string.from("tenant/shared-prefix/missing"))? != None {
+        fail("L92: missing key returned Some")
+    }
+
+    // count_at: full range and subrange.
+    if count_at(r, s, t, Unbounded, Unbounded)? != expected_count {
+        fail("L92: full count_at mismatch")
+    }
+    let sub_lo = l92_key(3)
+    let sub_hi = l92_key(15)
+    let mut sub_expected = 0u64
+    for i in 3u64 ..= 15u64 {
+        if i < total_rows && option.is_some(l92_expected_row(i, deleted_mod, blob_len, blob_mod)) {
+            sub_expected += 1
+        }
+    }
+    if count_at(r, s, t, Included(clone(sub_lo)), Included(clone(sub_hi)))? != sub_expected {
+        fail("L92: bounded count_at mismatch")
+    }
+
+    // Forward scan + next.
+    let mut fwd = scan(r, s, t, Unbounded, Unbounded)?
+    let mut fwd_seen = 0u64
+    for i in 0 .. total_rows {
+        if let Some(want) = l92_expected_row(i, deleted_mod, blob_len, blob_mod) {
+            match next(r, mut fwd)? {
+                Some((k, v)) if k == l92_key(i) && v == want => {
+                    fwd_seen += 1
+                },
+                _ => fail("L92: forward scan mismatch"),
+            }
+        }
+    }
+    if next(r, mut fwd)? != None || fwd_seen != expected_count {
+        fail("L92: forward scan tail mismatch")
+    }
+
+    // Reverse scan + next.
+    let mut rev = scan_reverse(r, s, t, Unbounded, Unbounded)?
+    let mut idx = total_rows
+    while idx > 0 limit total_rows {
+        idx -= 1
+        if let Some(want) = l92_expected_row(idx, deleted_mod, blob_len, blob_mod) {
+            match next(r, mut rev)? {
+                Some((k, v)) if k == l92_key(idx) && v == want => {},
+                _ => fail("L92: reverse scan mismatch"),
+            }
+        }
+    }
+    if next(r, mut rev)? != None {
+        fail("L92: reverse scan tail mismatch")
+    }
+
+    // Paginated scan_page + scan_next.
+    let page_limits = Limits(rows: 7, byte_limit: 131072, postings: 1024)
+    let mut page = scan_page(r, s, t, Unbounded, Unbounded, page_limits)?
+    let mut paged_seen = 0u64
+    loop forever {
+        for (k, v) in page.rows {
+            if get(r, s, t, clone(k))? != Some(clone(v)) {
+                fail("L92: scan_page row differs from get")
+            }
+            paged_seen += 1
+        }
+        let Page(rows: _, byte_count: _, next: take token) = take page
+        let Some(take resume) = take token else {
+            break
+        }
+        let Paged(take next_page) = scan_next(r, s, t, take resume, page_limits)? else {
+            fail("L92: scan_next moved on immutable SharedCapture")
+        }
+        page = take next_page
+    }
+    if paged_seen != expected_count {
+        fail("L92: scan_page count mismatch")
+    }
+
+    // L93 scoped leaf visitors: visit_scan & visit_scan_reverse directly on SharedCapture!
+    let mut visited_fwd = 0u64
+    let mut visited_stop = 0u64
+    let fwd_res: Result[
+        (),
+        u64,
+    ] = visit_scan(
+        r,
+        s,
+        t,
+        Unbounded,
+        Unbounded,
+        scoped fn(row: RowView[String, L92Row]) -> Result[Visit, u64] {
+            let k = result.unwrap(row_key(row))
+            let v = result.unwrap(row_decode(row))
+            let (prefix, suffix) = row_key_parts(row)
+            let mut rebuilt: Bytes = list.new()
+            row_key_into(row, mut rebuilt)
+            if list.len(rebuilt) != list.len(prefix) + list.len(suffix) {
+                return Error(1u64)
+            }
+            let _ = k
+            let _ = v
+            visited_fwd += 1
+            Ok(Continue)
+        },
+    )?
+    if fwd_res != Ok(()) || visited_fwd != expected_count {
+        fail("L92/L93: visit_scan count or key mismatch")
+    }
+    let rev_res: Result[
+        (),
+        u64,
+    ] = visit_scan_reverse(
+        r,
+        s,
+        t,
+        Unbounded,
+        Unbounded,
+        scoped fn(row: RowView[String, L92Row]) -> Result[Visit, u64] {
+            let _ = result.unwrap(row_key(row))
+            visited_stop += 1
+            if visited_stop == 5 {
+                return Ok(Stop)
+            }
+            Ok(Continue)
+        },
+    )?
+    if rev_res != Ok(()) || visited_stop != order.min(5u64, expected_count) {
+        fail("L92/L93: visit_scan_reverse early Stop mismatch")
+    }
+    let err_res: Result[
+        (),
+        u64,
+    ] = visit_scan(
+        r,
+        s,
+        t,
+        Unbounded,
+        Unbounded,
+        scoped fn(_row: RowView[String, L92Row]) -> Result[Visit, u64] {
+            Error(42u64)
+        },
+    )?
+    if expected_count > 0 && err_res != Error(42u64) {
+        fail("L92/L93: visit_scan user error did not propagate")
+    }
+
+    // look (read-only Tx over SharedCapture snapshot).
+    let Seen(
+        Seen(value: Ok(look_count), ..),
+    ) = look(
+        r,
+        s,
+        None,
+        copy_env(t),
+        fn(tx: Tx, tbl: Table[String, L92Row]) -> Result[u64, Error] {
+            let c = count(tx, tbl, Unbounded, Unbounded)?
+            let mut rows = range(tx, tbl, Unbounded, Unbounded)?
+            let mut walked = 0u64
+            while let Some(_) = next_in(tx, mut rows)? forever {
+                walked += 1
+            }
+            if walked != c {
+                return Error(Foreign)
+            }
+            Ok(c)
+        },
+    )? else {
+        fail("L92: look failed on SharedCapture")
+    }
+    if look_count != expected_count {
+        fail("L92: look count mismatch")
+    }
+
+    // Secondary index via declare_read_only + find + next.
+    if check_index {
+        let mut d = declare_read_only(ro)
+        let mut decl = declare_table(mut d, "items", std.codec.key_string(), row_codec)?
+        let ix = index(
+            mut d,
+            mut decl,
+            "by_tag",
+            Many,
+            code.describe(l92_extract_tag),
+            std.codec.key_u64(),
+        )?
+        let _ = finish(mut d, take decl)?
+        seal_read_only(ro, take d)?
+        let mut found = find(r, s, ix, Included(2u64), Included(2u64))?
+        let mut tag_seen = 0u64
+        while let Some((k, v)) = next(r, mut found)? forever {
+            if v.tag != 2u64 || get(r, s, t, clone(k))? != Some(clone(v)) {
+                fail("L92: find returned wrong row")
+            }
+            tag_seen += 1
+        }
+        let mut tag_expected = 0u64
+        for i in 0 .. total_rows {
+            if let Some(want) = l92_expected_row(i, deleted_mod, blob_len, blob_mod) {
+                if want.tag == 2u64 {
+                    tag_expected += 1
+                }
+            }
+        }
+        if tag_seen != tag_expected {
+            fail("L92: find count mismatch")
+        }
+    }
+    Ok(())
+}
+
+// S1: Multi-unit zero-copy fan-out across journal-only, clean checkpoint (direct
+// pack-to-slab attach, > 3 MiB backing read from 8 helper units under 256 KiB
+// limits), and checkpoint + suffix + secondary index + L93 visitors.
+@test
+fn l92_multi_unit_fanout_and_direct_vs_replay(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let dir = disk_test_directory(d)
+    let mut settings = default_settings()
+    settings.resident_limit = Some(32 * history.MIB)
+    settings.journal_limit = Some(64 * history.MIB)
+    settings.checkpoint_bytes = Some(16 * history.MIB)
+    let opening = writer_opening(Directory, directory_writer_need(settings), settings)
+    let row_codec: std.codec.Codec[L92Row] = std.codec.of()
+
+    let mut db = open(tasks, dir, c, r, clone(opening))?
+    let mut schema = declare(db, Migrate)?
+    let mut decl = declare_table(mut schema, "items", std.codec.key_string(), row_codec)?
+    let _ix = index(
+        mut schema,
+        mut decl,
+        "by_tag",
+        Many,
+        code.describe(l92_extract_tag),
+        std.codec.key_u64(),
+    )?
+    let t = finish(mut schema, take decl)?
+    let _ = seal(mut db, take schema)?
+
+    // Case (i): uncheckpointed journal-only (overwrites, deletes, prefix keys, >1 KiB BLOBs).
+    let committed1 = run(
+        mut db,
+        None,
+        copy_env(t),
+        fn(mut tx: Tx, tbl: Table[String, L92Row]) -> Result[(), Error] {
+            for i in 0u64 .. 30u64 {
+                put(mut tx, tbl, l92_key(i), l92_row_value(i, 64))?
+            }
+            for i in 0u64 .. 30u64 {
+                match l92_expected_row(i, 5, 2048, 3) {
+                    Some(v) => put(mut tx, tbl, l92_key(i), take v)?,
+                    None => {
+                        let _ = delete(mut tx, tbl, l92_key(i))?
+                    },
+                }
+            }
+            Ok(())
+        },
+    )?
+    let Committed(done1) = committed1 else {
+        fail("L92: journal-only commit failed")
+    }
+    durable(mut db, done1.ticket)?
+    let v1 = snapshot(db).head
+    close(take db)?
+
+    let cap_journal = open_shared(dir, c, read_only_opening(dir)?)?
+    if shared_version(cap_journal) != v1 {
+        fail("L92: journal-only shared_version mismatch")
+    }
+    l92_unit_verify(L92UnitRequest(
+        cap: share_capture(cap_journal),
+        expected_version: v1,
+        total_rows: 30,
+        deleted_mod: 5,
+        blob_len: 2048,
+        blob_mod: 3,
+        check_index: true,
+    ))?
+    drop(take cap_journal)
+
+    // Case (ii): clean checkpoint (0 suffix -> direct pack-to-slab attach) with > 4 MiB total
+    // (multi-slab radix tree) fanned out to 8 helper units under tight 256 KiB limits.
+    let mut db2 = open(tasks, dir, c, r, clone(opening))?
+    let mut schema2 = declare(db2, Open)?
+    let mut decl2 = declare_table(mut schema2, "items", std.codec.key_string(), row_codec)?
+    let _ix2 = index(
+        mut schema2,
+        mut decl2,
+        "by_tag",
+        Many,
+        code.describe(l92_extract_tag),
+        std.codec.key_u64(),
+    )?
+    let t2 = finish(mut schema2, take decl2)?
+    let _ = seal(mut db2, take schema2)?
+    for batch in 0u64 .. 8u64 {
+        let start = batch * 20
+        let res = run(
+            mut db2,
+            None,
+            (copy_env(t2), start),
+            fn(mut tx: Tx, env: (Table[String, L92Row], u64)) -> Result[(), Error] {
+                let base = env.1
+                for offset in 0u64 .. 20u64 {
+                    let i = base + offset
+                    match l92_expected_row(i, 11, 32768, 1) {
+                        Some(v) => put(mut tx, env.0, l92_key(i), take v)?,
+                        None => {
+                            let _ = delete(mut tx, env.0, l92_key(i))?
+                        },
+                    }
+                }
+                Ok(())
+            },
+        )?
+        let Committed(done) = res else {
+            fail("L92: checkpoint batch commit failed")
+        }
+        durable(mut db2, done.ticket)?
+    }
+    let cut = checkpoint(mut db2)?
+    durable(mut db2, cut)?
+    let v2 = snapshot(db2).head
+    close(take db2)?
+
+    let cap_direct = open_shared(dir, c, read_only_opening(dir)?)?
+    if shared_version(cap_direct) != v2 {
+        fail("L92: direct checkpoint shared_version mismatch")
+    }
+    // ~145 BLOBs × 32 KiB = ~4.7 MiB > 4 MiB slab target (multi-slab radix tree) and > 18× 256 KiB!
+    if shared_backing_bytes(cap_direct) < 4 * history.MIB {
+        fail("L92: direct capture backing unexpectedly below 4 MiB multi-slab threshold")
+    }
+    let mut helpers: List[Task[Result[(), Error]]] = list.with_capacity(8)
+    for _ in 0u64 .. 8u64 {
+        let req = L92UnitRequest(
+            cap: share_capture(cap_direct),
+            expected_version: v2,
+            total_rows: 160,
+            deleted_mod: 11,
+            blob_len: 32768,
+            blob_mod: 1,
+            check_index: true,
+        )
+        let helper = result
+            .unwrap(task.spawn_unit(tasks, bytes 262144u64, take req, l92_unit_verify))
+        list.push(mut helpers, take helper)
+    }
+    for take helper in take helpers {
+        result.unwrap(task.join(take helper))?
+    }
+    drop(take cap_direct)
+
+    // Case (iii): checkpoint + non-empty journal suffix (replay freeze) + index + >4 MiB exact BLOB slab.
+    let mut db3 = open(tasks, dir, c, r, clone(opening))?
+    let mut schema3 = declare(db3, Open)?
+    let mut decl3 = declare_table(mut schema3, "items", std.codec.key_string(), row_codec)?
+    let _ix3 = index(
+        mut schema3,
+        mut decl3,
+        "by_tag",
+        Many,
+        code.describe(l92_extract_tag),
+        std.codec.key_u64(),
+    )?
+    let t3 = finish(mut schema3, take decl3)?
+    let _ = seal(mut db3, take schema3)?
+    let res3 = run(
+        mut db3,
+        None,
+        copy_env(t3),
+        fn(mut tx: Tx, tbl: Table[String, L92Row]) -> Result[(), Error] {
+            for i in 0u64 .. 160u64 {
+                match l92_expected_row(i, 7, 16384, 5) {
+                    Some(v) => put(mut tx, tbl, l92_key(i), take v)?,
+                    None => {
+                        let _ = delete(mut tx, tbl, l92_key(i))?
+                    },
+                }
+            }
+            Ok(())
+        },
+    )?
+    let Committed(done3) = res3 else {
+        fail("L92: suffix commit failed")
+    }
+    durable(mut db3, done3.ticket)?
+    let v3 = snapshot(db3).head
+    close(take db3)?
+
+    let cap_replay = open_shared(dir, c, read_only_opening_at(dir, 32 * history.MIB)?)?
+    if shared_version(cap_replay) != v3 {
+        fail("L92: replay freeze shared_version mismatch")
+    }
+    let helper_replay = result
+        .unwrap(task.spawn_unit(
+        tasks,
+        bytes 262144u64,
+        L92UnitRequest(
+            cap: share_capture(cap_replay),
+            expected_version: v3,
+            total_rows: 160,
+            deleted_mod: 7,
+            blob_len: 16384,
+            blob_mod: 5,
+            check_index: true,
+        ),
+        l92_unit_verify,
+    ))
+    result.unwrap(task.join(take helper_replay))?
+    Ok(())
+}
+
+type L92HoldHelper: cross {
+    cap: SharedCapture,
+    ready: Client[u64],
+    release: Client[u64]
+}
+
+fn l92_hold_until_signal(
+    take input: (SharedCapture, Client[u64], Client[u64]),
+) -> Result[u64, Error] waits {
+    let (take cap, take ready, take _unused) = take input
+    let _ = take _unused
+    let ro = shared_read_only(cap)?
+    let r = read_only_reader(ro, 0)?
+    let s = read_only_snapshot(ro)
+    let t = read_only_table(ro, "vals", std.codec.key_u64(), std.codec.of_u64())?
+    let got = option.unwrap(get(r, s, t, 1u64)?)
+    let _ = conn.send(ready, got)
+    Ok(got)
+}
+
+type L92WaitHold: cross {
+    cap: SharedCapture,
+    ready: Client[u64]
+}
+
+fn l92_open_in_helper(take input: (Dir, Clock)) -> Result[SharedCapture, Error] waits {
+    let (dir, c) = take input
+    let opening = read_only_opening(dir)?
+    open_shared(dir, c, take opening)
+}
+
+fn l92_read_one_u64(take cap: SharedCapture) -> Result[u64, Error] waits {
+    let ro = shared_read_only(cap)?
+    let r = read_only_reader(ro, 0)?
+    let s = read_only_snapshot(ro)
+    let t = read_only_table(ro, "vals", std.codec.key_u64(), std.codec.of_u64())?
+    Ok(option.unwrap(get(r, s, t, 1u64)?))
+}
+
+// S2 & S3 (part 1): Exact MEM-33 shared_backing_bytes accounting, both drop orders,
+// home-is-helper outliving task.join, and zero held fds/locks across writer checkpoint/compaction.
+@test
+fn l92_backing_bytes_and_drop_orders(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let dir = disk_test_directory(d)
+    let mut settings = default_settings()
+    settings.resident_limit = Some(4 * history.MIB)
+    let opening = writer_opening(Directory, directory_writer_need(settings), settings)
+    let mut db = open(tasks, dir, c, r, clone(opening))?
+    let _ = law_table(mut db, "vals", std.codec.key_u64(), std.codec.of_u64())?
+    let t = table(mut db, "vals", std.codec.key_u64(), std.codec.of_u64())?
+    let c1 = run(
+        mut db,
+        None,
+        copy_env(t),
+        fn(mut tx: Tx, tbl: Table[u64, u64]) -> Result[(), Error] {
+            for i in 0u64 .. 64u64 {
+                put(mut tx, tbl, i, i * 10 + 1)?
+            }
+            Ok(())
+        },
+    )?
+    let Committed(done1) = c1 else {
+        fail("L92 S2: initial commit failed")
+    }
+    durable(mut db, done1.ticket)?
+    let cut1 = checkpoint(mut db)?
+    durable(mut db, cut1)?
+    let v2 = snapshot(db).head
+    let expected_resident = pages.one_page_account(snapshot(db).roots)
+    close(take db)?
+
+    let ro_opening = read_only_opening(dir)?
+
+    // Round 1: Exact byte delta equals shared_backing_bytes(cap), share_capture charges 0,
+    // and dropping refunds 100%.
+    let before1 = follower_law_room()
+    let cap1 = open_shared(dir, c, clone(ro_opening))?
+    let after1 = follower_law_room()
+    let backing = shared_backing_bytes(cap1)
+    if backing == 0 || before1 - after1 != backing {
+        let mut msg = string.from("L92 S2: measured home charge ")
+        string.push_u64(mut msg, before1 - after1)
+        string.push(mut msg, " != shared_backing_bytes ")
+        string.push_u64(mut msg, backing)
+        fail(take msg)
+    }
+    if shared_resident_bytes(cap1) != expected_resident {
+        fail("L92 S2: shared_resident_bytes mismatch")
+    }
+    let before_share = follower_law_room()
+    let dup = share_capture(cap1)
+    if follower_law_room() != before_share {
+        fail("L92 S2: share_capture admitted bytes")
+    }
+    drop(take dup)
+    drop(take cap1)
+    if follower_law_room() != before1 {
+        fail("L92 S2: dropping last home holder did not refund in full")
+    }
+
+    // Round 2: Drop order A (home drops before 2 helpers) and Drop order B (helpers drop before home).
+    let before2 = follower_law_room()
+    let cap2 = open_shared(dir, c, clone(ro_opening))?
+    let h1 = result
+        .unwrap(task.spawn_unit(tasks, bytes 262144u64, share_capture(cap2), l92_read_one_u64))
+    let h2 = result
+        .unwrap(task.spawn_unit(tasks, bytes 262144u64, share_capture(cap2), l92_read_one_u64))
+    // Drop home's handle BEFORE joining helpers: backing stays charged until helpers drop.
+    drop(take cap2)
+    if result.unwrap(task.join(take h1))? != 11u64 || result.unwrap(task.join(take h2))? != 11u64 {
+        fail("L92 S2: helper read mismatch in home-drops-first order")
+    }
+    // Wait/pump one allocation check after join: all SharedRelease refunds are delivered on join.
+    if follower_law_room() != before2 {
+        fail("L92 S2: home-drops-first did not refund all backing bytes after helpers joined")
+    }
+
+    // Drop order B: helpers finish before home drops.
+    let before3 = follower_law_room()
+    let cap3 = open_shared(dir, c, clone(ro_opening))?
+    let h3 = result
+        .unwrap(task.spawn_unit(tasks, bytes 262144u64, share_capture(cap3), l92_read_one_u64))
+    if result.unwrap(task.join(take h3))? != 11u64 {
+        fail("L92 S2: helper read mismatch in helper-drops-first order")
+    }
+    if before3 - follower_law_room() != backing {
+        fail("L92 S2: home lost backing charge while still holding cap3")
+    }
+    drop(take cap3)
+    if follower_law_room() != before3 {
+        fail("L92 S2: helper-drops-first did not refund in full")
+    }
+
+    // Round 3: Home-is-helper outliving task.join (CONC-15).
+    let before4 = follower_law_room()
+    let helper_home = result
+        .unwrap(task.spawn_unit(tasks, bytes (16 * history.MIB), (dir, c), l92_open_in_helper))
+    let survived = result.unwrap(task.join(take helper_home))?
+    let after_join = follower_law_room()
+    if before4 - after_join != backing {
+        fail("L92 S2: owner did not inherit home-helper SharedBacking charge across task.join")
+    }
+    if l92_read_one_u64(share_capture(survived))? != 11u64 {
+        fail("L92 S2: survived SharedCapture failed read after home helper exited")
+    }
+    drop(take survived)
+    if follower_law_room() != before4 {
+        fail("L92 S2: owner did not receive refund after dropping survived SharedCapture")
+    }
+
+    // S3 compaction: cap_v2 holds zero fds/locks; writer commits v3, checkpoints & compacts old packs.
+    let cap_v2 = open_shared(dir, c, clone(ro_opening))?
+    let mut db3 = open(tasks, dir, c, r, clone(opening))?
+    let t3 = table(mut db3, "vals", std.codec.key_u64(), std.codec.of_u64())?
+    let c3 = run(
+        mut db3,
+        None,
+        copy_env(t3),
+        fn(mut tx: Tx, tbl: Table[u64, u64]) -> Result[(), Error] {
+            put(mut tx, tbl, 1, 999)
+        },
+    )?
+    let Committed(done3) = c3 else {
+        fail("L92 S3: v3 commit failed")
+    }
+    durable(mut db3, done3.ticket)?
+    let cut3 = checkpoint(mut db3)?
+    durable(mut db3, cut3)?
+    let v3 = snapshot(db3).head
+    close(take db3)?
+    let cap_v3 = open_shared(dir, c, read_only_opening(dir)?)?
+    if shared_version(cap_v2) != v2 || shared_version(cap_v3) != v3 {
+        fail("L92 S3: version mismatch between cap_v2 and cap_v3")
+    }
+    if l92_read_one_u64(share_capture(cap_v2))? != 11u64
+        || l92_read_one_u64(share_capture(cap_v3))? != 999u64 {
+        fail("L92 S3: cap_v2 did not stay immutable at v2 after v3 checkpoint")
+    }
+    Ok(())
+}
+
+fn l92_tiered_unit_read(
+    take cap: SharedCapture,
+) -> Result[(Option[u64], Option[u64], Option[u64], u64), Error] waits {
+    let ro = shared_read_only(cap)?
+    // Underfunded pin_bytes must refuse Missing("pin_bytes") on Tiered capture.
+    match read_only_reader(ro, 0) {
+        Error(Missing("pin_bytes")) => (),
+        _ => fail("L92 S3: Tiered SharedCapture accepted 0 pin_bytes"),
+    }
+    let r = read_only_reader(ro, READER_PIN_MIN)?
+    let s = read_only_snapshot(ro)
+    let t = read_only_table(ro, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    // visit_scan on Tiered table must return Tiered(Scan).
+    match visit_scan(
+        r,
+        s,
+        t,
+        Unbounded,
+        Unbounded,
+        scoped fn(_row: RowView[u64, u64]) -> Result[Visit, ()] {
+            Ok(Continue)
+        },
+    ) {
+        Error(Tiered(Scan)) => (),
+        _ => fail("L92 S3: visit_scan on Tiered SharedCapture did not return Tiered(Scan)"),
+    }
+    let g3 = get(r, s, t, 3u64)?
+    let g4 = get(r, s, t, 4u64)?
+    let g_tail = get(r, s, t, INSPECT_COLD_ROWS)?
+    let cnt = count_at(r, s, t, Unbounded, Unbounded)?
+    Ok((g3, g4, g_tail, cnt))
+}
+
+// S3 (Tiered): open_shared on Tiered Directory reads Cold + suffix rows in helper units,
+// refuses visit_scan with Tiered(Scan), and follower_share on Tiered returns Tiered(Shared).
+@test
+fn l92_tiered_open_shared_and_refusals(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let dir = disk_test_directory(d)
+    let mut overrides = default_settings()
+    overrides.resident_limit = Some(200135528u64)
+    let options = bind_settings(Directory, 2147483648u64, overrides)
+        ?=> |_| Missing("tiered shared sizing")
+    let mut db = open_funded(
+        tasks,
+        dir,
+        c,
+        r,
+        l70_source_plan(options, 1024 + INSPECT_COLD_ROWS * 256),
+    )?
+    let mut schema = declare(db, Migrate)?
+    let declared = declare_table(mut schema, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    let rows = finish(mut schema, take declared)?
+    let _ = seal(mut db, take schema)?
+    let written = run(
+        mut db,
+        Some(10000000),
+        copy_env(rows),
+        fn(mut tx: Tx, t: Table[u64, u64]) -> Result[(), Error] {
+            for key in 0 .. INSPECT_COLD_ROWS {
+                put(mut tx, t, key, key * 3)?
+            }
+            Ok(())
+        },
+    )?
+    let Committed(done) = written else {
+        fail("L92 Tiered: initial commit failed")
+    }
+    durable(mut db, done.ticket)?
+    set_residency(mut db, rows.id, Tiered(compress: true))?
+    let cut = checkpoint(mut db)?
+    durable(mut db, cut)?
+    let later = run(
+        mut db,
+        Some(10000000),
+        copy_env(rows),
+        fn(mut tx: Tx, t: Table[u64, u64]) -> Result[(), Error] {
+            put(mut tx, t, 3, 900)?
+            put(mut tx, t, INSPECT_COLD_ROWS, 7)
+        },
+    )?
+    let Committed(tail) = later else {
+        fail("L92 Tiered: suffix commit failed")
+    }
+    durable(mut db, tail.ticket)?
+    close(take db)?
+
+    // open_shared on Tiered Directory + read from remote unit!
+    let cap = open_shared(dir, c, read_only_opening_at(dir, 200135528u64)?)?
+    let helper = result
+        .unwrap(task.spawn_unit(
+        tasks,
+        bytes (32 * history.MIB),
+        share_capture(cap),
+        l92_tiered_unit_read,
+    ))
+    let (g3, g4, g_tail, cnt) = result.unwrap(task.join(take helper))?
+    if g3 != Some(900) || g4 != Some(12) || g_tail != Some(7) || cnt != INSPECT_COLD_ROWS + 1 {
+        fail("L92 Tiered: helper unit read mismatch on Tiered SharedCapture")
+    }
+
+    // follower_share on a Tiered follower must return Tiered(Shared)!
+    let fplan = result
+        .unwrap(follower_plan_funded(
+        Directory,
+        l70_source_plan(options, 1024 + INSPECT_COLD_ROWS * 256),
+    ))
+    let service = bucket_law_start_followers(tasks, fplan, 1, "L92 Tiered follower service")
+    let owner = follower_owner(service)?
+    let slot = follower_slot(owner, fplan)?
+    let mut ids = followers()
+    let f = follower(mut ids, take slot, log_authority(dir), c, None)?
+    let main_b = option.unwrap(follower_branch(f, "main"))
+    match follower_share(f, main_b) {
+        Error(Tiered(Shared)) => (),
+        _ => fail("L92 S3: follower_share on Tiered follower did not return Tiered(Shared)"),
+    }
+    drop(take f)
+    close_follower_service(take service)?
+    Ok(())
+}
+
+// S5: follower_share(f, b) on both log@1 and objects@1 (s3.sim), parity with
+// Foreign/Gone/Unseen, fan-out across units surviving catch_up/fresh/close,
+// and L85 follower_starter_bytes() unchanged.
+@test
+fn l92_follower_share_and_survival(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let starter_before = follower_starter_bytes()
+    let dir = disk_test_directory(d)
+    let mut settings = default_settings()
+    settings.resident_limit = Some(4 * history.MIB)
+    settings.pack_bytes = Some(65536u64)
+    settings.checkpoint_bytes = Some(65536u64)
+    settings.group_bytes = Some(65536u64)
+    let options = result.unwrap(bind_settings(Directory, 2147483648u64, settings))
+    let mut db = open_funded(tasks, dir, c, r, clone(options))?
+    let _ = law_table(mut db, "vals", std.codec.key_u64(), std.codec.of_u64())?
+    let t = table(mut db, "vals", std.codec.key_u64(), std.codec.of_u64())?
+    let c1 = run(
+        mut db,
+        None,
+        copy_env(t),
+        fn(mut tx: Tx, tbl: Table[u64, u64]) -> Result[(), Error] {
+            put(mut tx, tbl, 1, 100)
+        },
+    )?
+    let Committed(done1) = c1 else {
+        fail("L92 S5: commit 1 failed")
+    }
+    durable(mut db, done1.ticket)?
+    let snap1 = snapshot(db)
+    let (beta, beta_t) = fork(mut db, "beta", snap1)?
+    durable(mut db, beta_t)?
+    let (gamma, gamma_t) = fork(mut db, "gamma", snap1)?
+    durable(mut db, gamma_t)?
+    let c_beta = run_on(
+        mut db,
+        beta,
+        None,
+        copy_env(t),
+        fn(mut tx: Tx, tbl: Table[u64, u64]) -> Result[(), Error] {
+            put(mut tx, tbl, 1, 200)
+        },
+    )?
+    let Committed(done_beta) = c_beta else {
+        fail("L92 S5: beta commit failed")
+    }
+    durable(mut db, done_beta.ticket)?
+    let del_t = delete_branch(mut db, gamma)?
+    durable(mut db, del_t)?
+    let cut1 = checkpoint(mut db)?
+    durable(mut db, cut1)?
+    let v_main_1 = snapshot(db).head
+    let v_beta_1 = snapshot_of(db, beta)?.head
+
+    // Start log@1 follower.
+    let fplan = result.unwrap(follower_plan_funded(Directory, clone(options)))
+    let service = bucket_law_start_followers(tasks, fplan, 1, "L92 S5 log follower")
+    let owner = follower_owner(service)?
+    let slot = follower_slot(owner, fplan)?
+    let mut ids = followers()
+    let mut f = follower(mut ids, take slot, log_authority(dir), c, None)?
+
+    let f_main = option.unwrap(follower_branch(f, "main"))
+    let f_beta = option.unwrap(follower_branch(f, "beta"))
+    // Parity: Foreign, Gone, Unseen.
+    let foreign_b = Branch(store: StoreId(hi: db.store.hi ^ 1u64, lo: db.store.lo), id: 0)
+    match follower_share(f, foreign_b) {
+        Error(Foreign) => (),
+        _ => fail("L92 S5: follower_share accepted foreign store branch"),
+    }
+    match follower_share(f, gamma) {
+        Error(Gone(gid)) if gid == gamma.id => (),
+        _ => fail("L92 S5: follower_share did not return Gone for deleted branch"),
+    }
+    let unseen_b = Branch(store: db.store, id: 99u32)
+    match follower_share(f, unseen_b) {
+        Error(Unseen(99u32)) => (),
+        _ => fail("L92 S5: follower_share did not return Unseen for future branch"),
+    }
+
+    let cap_main = follower_share(f, f_main)?
+    let cap_beta = follower_share(f, f_beta)?
+    if shared_version(cap_main) != v_main_1 || shared_version(cap_beta) != v_beta_1 {
+        fail("L92 S5: follower_share version mismatch")
+    }
+
+    // Advance writer, run catch_up and fresh on follower, then close FollowerService!
+    let c2 = run(
+        mut db,
+        None,
+        copy_env(t),
+        fn(mut tx: Tx, tbl: Table[u64, u64]) -> Result[(), Error] {
+            put(mut tx, tbl, 1, 300)
+        },
+    )?
+    let Committed(done2) = c2 else {
+        fail("L92 S5: commit 2 failed")
+    }
+    durable(mut db, done2.ticket)?
+    let cut2 = checkpoint(mut db)?
+    durable(mut db, cut2)?
+    let _ = catch_up(mut f, clock.deadline_after_ms(host.mono_ns(c), 30000u64))?
+    let _ = fresh(mut f, clock.deadline_after_ms(host.mono_ns(c), 30000u64))?
+    drop(take f)
+    close_follower_service(take service)?
+    close(take db)?
+
+    // Both SharedCaptures remain valid and immutable in helper units!
+    let hm = result
+        .unwrap(task.spawn_unit(tasks, bytes 262144u64, share_capture(cap_main), l92_read_one_u64))
+    let hb = result
+        .unwrap(task.spawn_unit(tasks, bytes 262144u64, share_capture(cap_beta), l92_read_one_u64))
+    if result.unwrap(task.join(take hm))? != 100u64
+        || result.unwrap(task.join(take hb))? != 200u64 {
+        fail("L92 S5: follower_share capture changed or broke after catch_up/fresh/close")
+    }
+    if follower_starter_bytes() != starter_before {
+        fail("L92 S5: follower_starter_bytes changed")
+    }
+    Ok(())
+}
+
+// L20/L23: Cross-domain Foreign refusals across SharedCapture, Db, Follower, ReadOnly.
+@test
+fn l92_cross_domain_foreign_refusals(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let dir = disk_test_directory(d)
+    let mut settings = default_settings()
+    settings.resident_limit = Some(4 * history.MIB)
+    settings.pack_bytes = Some(65536u64)
+    settings.checkpoint_bytes = Some(65536u64)
+    settings.group_bytes = Some(65536u64)
+    let options = result.unwrap(bind_settings(Directory, 2147483648u64, settings))
+    let mut db = open_funded(tasks, dir, c, r, clone(options))?
+    let _ = law_table(mut db, "vals", std.codec.key_u64(), std.codec.of_u64())?
+    let t = table(mut db, "vals", std.codec.key_u64(), std.codec.of_u64())?
+    let c1 = run(
+        mut db,
+        None,
+        copy_env(t),
+        fn(mut tx: Tx, tbl: Table[u64, u64]) -> Result[(), Error] {
+            put(mut tx, tbl, 1, 10)?
+            put(mut tx, tbl, 2, 20)
+        },
+    )?
+    let Committed(done1) = c1 else {
+        fail("L92 Foreign: commit 1 failed")
+    }
+    durable(mut db, done1.ticket)?
+    let cut1 = checkpoint(mut db)?
+    durable(mut db, cut1)?
+    let cap_a = open_shared(dir, c, read_only_opening(dir)?)?
+
+    let c2 = run(
+        mut db,
+        None,
+        copy_env(t),
+        fn(mut tx: Tx, tbl: Table[u64, u64]) -> Result[(), Error] {
+            put(mut tx, tbl, 1, 30)
+        },
+    )?
+    let Committed(done2) = c2 else {
+        fail("L92 Foreign: commit 2 failed")
+    }
+    durable(mut db, done2.ticket)?
+    let cut2 = checkpoint(mut db)?
+    durable(mut db, cut2)?
+    let cap_b = open_shared(dir, c, read_only_opening(dir)?)?
+
+    let ro_a = shared_read_only(cap_a)?
+    let r_a = read_only_reader(ro_a, 0)?
+    let s_a = read_only_snapshot(ro_a)
+    let t_a = read_only_table(ro_a, "vals", std.codec.key_u64(), std.codec.of_u64())?
+
+    let ro_b = shared_read_only(cap_b)?
+    let r_b = read_only_reader(ro_b, 0)?
+    let s_b = read_only_snapshot(ro_b)
+
+    let r_db = reader(db)?
+    let s_db = snapshot(db)
+
+    let plain_ro = open_read_only(dir, c, read_only_opening(dir)?)?
+    let r_plain = read_only_reader(plain_ro, 0)?
+    let s_plain = read_only_snapshot(plain_ro)
+
+    // Follower on same store.
+    let fplan = result.unwrap(follower_plan_funded(Directory, clone(options)))
+    let service = bucket_law_start_followers(tasks, fplan, 1, "L92 Foreign follower")
+    let owner = follower_owner(service)?
+    let slot = follower_slot(owner, fplan)?
+    let mut ids = followers()
+    let f = follower(mut ids, take slot, log_authority(dir), c, None)?
+    let r_f = follower_reader(f, 0)?
+    let s_f = snapshot_follower(f, option.unwrap(follower_branch(f, "main")))?
+
+    // 1. Reader(cap_a) refuses Snapshot(cap_b), Snapshot(Db), Snapshot(Follower), Snapshot(ReadOnly).
+    match get(r_a, s_b, t_a, 1u64) {
+        Error(Foreign) => (),
+        _ => fail("L92 Foreign: Reader(cap_a) accepted Snapshot(cap_b) in get"),
+    }
+    match count_at(r_a, s_b, t_a, Unbounded, Unbounded) {
+        Error(Foreign) => (),
+        _ => fail("L92 Foreign: Reader(cap_a) accepted Snapshot(cap_b) in count_at"),
+    }
+    match scan(r_a, s_b, t_a, Unbounded, Unbounded) {
+        Error(Foreign) => (),
+        _ => fail("L92 Foreign: Reader(cap_a) accepted Snapshot(cap_b) in scan"),
+    }
+    match visit_scan(
+        r_a,
+        s_b,
+        t_a,
+        Unbounded,
+        Unbounded,
+        scoped fn(_row: RowView[u64, u64]) -> Result[Visit, ()] {
+            Ok(Continue)
+        },
+    ) {
+        Error(Foreign) => (),
+        _ => fail("L92 Foreign: Reader(cap_a) accepted Snapshot(cap_b) in visit_scan"),
+    }
+    match look(
+        r_a,
+        s_b,
+        None,
+        (),
+        fn(_tx: Tx, _env: ()) -> () {
+            ()
+        },
+    ) {
+        Error(Foreign) => (),
+        _ => fail("L92 Foreign: Reader(cap_a) accepted Snapshot(cap_b) in look"),
+    }
+    match get(r_a, s_db, t_a, 1u64) {
+        Error(Foreign) => (),
+        _ => fail("L92 Foreign: Reader(cap_a) accepted Snapshot(Db)"),
+    }
+    match get(r_a, s_f, t_a, 1u64) {
+        Error(Foreign) => (),
+        _ => fail("L92 Foreign: Reader(cap_a) accepted Snapshot(Follower)"),
+    }
+    match get(r_a, s_plain, t_a, 1u64) {
+        Error(Foreign) => (),
+        _ => fail("L92 Foreign: Reader(cap_a) accepted Snapshot(ReadOnly)"),
+    }
+
+    // 2. Reader(Db), Reader(Follower), Reader(ReadOnly) refuse Snapshot(cap_a).
+    match get(r_db, s_a, t, 1u64) {
+        Error(Foreign) => (),
+        _ => fail("L92 Foreign: Reader(Db) accepted Snapshot(cap_a)"),
+    }
+    match get(r_f, s_a, t, 1u64) {
+        Error(Foreign) => (),
+        _ => fail("L92 Foreign: Reader(Follower) accepted Snapshot(cap_a)"),
+    }
+    match get(r_plain, s_a, t, 1u64) {
+        Error(Foreign) => (),
+        _ => fail("L92 Foreign: Reader(ReadOnly) accepted Snapshot(cap_a)"),
+    }
+
+    // 3. Db.fork, Db.pin, and cross-domain changes refuse Snapshot(cap_a).
+    match fork(mut db, "bad-fork", s_a) {
+        Error(Foreign) => (),
+        _ => fail("L92 Foreign: Db.fork accepted Snapshot(cap_a)"),
+    }
+    match pin(mut db, "bad-pin", s_a) {
+        Error(Foreign) => (),
+        _ => fail("L92 Foreign: Db.pin accepted Snapshot(cap_a)"),
+    }
+    match changes(r_db, s_db, s_a) {
+        Error(Foreign) => (),
+        _ => fail("L92 Foreign: changes(r_db, s_db, s_a) accepted cross-domain SharedCapture"),
+    }
+    match changes(r_a, s_a, s_b) {
+        Error(Foreign) => (),
+        _ => fail("L92 Foreign: changes(r_a, s_a, s_b) accepted two different SharedCaptures"),
+    }
+
+    // 4. Resume from cap_a returns Moved on cap_b.
+    let lim = Limits(rows: 1, byte_limit: 4096, postings: 64)
+    let page_a = scan_page(r_a, s_a, t_a, Unbounded, Unbounded, lim)?
+    let Page(next: take maybe_next, ..) = take page_a
+    let Some(take res_a) = take maybe_next else {
+        fail("L92 Foreign: expected Resume token from cap_a")
+    }
+    match scan_next(r_b, s_b, t_a, take res_a, lim)? {
+        Moved(v) if v == shared_version(cap_b) => (),
+        _ => fail("L92 Foreign: scan_next did not return Moved across SharedCaptures"),
+    }
+
+    drop(take f)
+    close_follower_service(take service)?
+    close(take db)
+}

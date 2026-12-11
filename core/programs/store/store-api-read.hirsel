@@ -201,6 +201,16 @@ pub fn follower_reader(f: Follower, pin_bytes: u64) -> Result[Reader, Error] wai
 pub fn read_only_reader(source: ReadOnly, pin_bytes: u64) -> Result[Reader, Error] {
     let (id, _, _) = read.read_only_identity(source.inner)
     let input = read.ReaderInput(store: id, opened: 0, pin_bytes: pin_bytes)
+    if let Some(shared) = read.read_only_shared(source.inner) {
+        return wrap_reader(
+            failure_result_from_rep(read.open_shared_reader(
+                input,
+                capture.shared_capture_id(shared),
+                read.read_only_directory_opt(source.inner),
+                read.read_only_tiered(source.inner),
+            ))?,
+        )
+    }
     wrap_reader(
         failure_result_from_rep(read.open_direct_reader(
             input,
@@ -230,6 +240,7 @@ fn check_capture_identity(r: Reader, s: Snapshot) -> Result[(), Error] {
         r.inner,
         types.StoreKey(hi: s.store.hi, lo: s.store.lo),
         s.open,
+        snapshot_capture_id(s),
     ))
 }
 
@@ -239,6 +250,7 @@ fn read_access(r: Reader, s: Snapshot) -> Result[(), Error] waits {
         r.inner,
         types.StoreKey(hi: s.store.hi, lo: s.store.lo),
         s.open,
+        snapshot_capture_id(s),
     ))
 }
 
@@ -255,6 +267,7 @@ pub opaque type SpanRows: send {
     high: Bytes,
     rest: List[(Bytes, Bytes)],
     cursor: Option[pages.PageRange],
+    shared_cursor: Option[capture.SharedRange],
     last: Option[Bytes],
     done: bool
 }
@@ -289,6 +302,7 @@ pub fn open_span_changes(
                 high: clone(high),
                 rest: clone(rest),
                 cursor: None,
+                shared_cursor: None,
                 last: None,
                 done: done,
             ))
@@ -309,6 +323,14 @@ pub fn next_span_change(r: Reader, mut rows: SpanRows) -> Result[Option[Change],
         }
         let selected = if let Some(inventory) = view rows.capture.roots.collections.paging {
             snapshot_tiered_span_step(r, rows.capture, inventory, rows.low, rows.high, rows.last)?
+        } else if let Some(shared) = view rows.capture.shared {
+            failure_result_from_rep(read.shared_memory_span_step(
+                mut rows.shared_cursor,
+                shared,
+                rows.low,
+                rows.high,
+                rows.last,
+            ))?
         } else {
             memory_span_step(
                 mut rows.cursor,
@@ -331,6 +353,7 @@ pub fn next_span_change(r: Reader, mut rows: SpanRows) -> Result[Option[Change],
                 rows.low = take next_low
                 rows.high = take next_high
                 rows.cursor = None
+                rows.shared_cursor = None
                 rows.last = None
             },
             None => {
@@ -362,6 +385,24 @@ fn span_part(r: Reader, s: Snapshot, lo: Bytes, hi: Bytes) -> Result[List[Change
     let mut out: List[Change] = list.new()
     if let Some(inventory) = view s.roots.collections.paging {
         return snapshot_tiered_span(r, s, inventory, lo, hi)
+    }
+    if let Some(shared) = view s.shared {
+        let mut cursor = failure_result_from_rep(capture.shared_open_range(
+            shared,
+            capture.shared_collections_root(shared),
+            true,
+            Some(failure_result_from_rep(types.copied(lo))?),
+            true,
+            false,
+            Some(failure_result_from_rep(types.copied(hi))?),
+        ))?
+        // Unbounded: walks a cursor until its rows run out.
+        while let Some(
+            (take key, take value),
+        ) = failure_result_from_rep(capture.shared_next_range(shared, mut cursor))? forever {
+            list.push(mut out, Change(tree_key: take key, value: Some(take value)))
+        }
+        return Ok(take out)
     }
     let mut cursor = byte_cursor(
         s.roots.collections,
@@ -457,6 +498,9 @@ fn count_span(
                 )
             }
         }
+    }
+    if let Some(shared) = view s.shared {
+        return failure_result_from_rep(capture.shared_count_rows(shared, collection, low, high))
     }
     failure_result_from_rep(catalog.count_page_rows(s.roots.collections, collection, low, high))
 }
@@ -562,6 +606,30 @@ fn decode_snapshot_next[K, V](
 pub fn next[K, V](r: Reader, mut rows: Rows[K, V]) -> Result[Option[(K, V)], Error] waits {
     if !check_rows_next_pre(r, rows.capture, rows.raw)? {
         return Ok(None)
+    }
+    if let Some(mut sc) = rows.raw.shared_cursor {
+        if let Some(shared) = view rows.capture.shared {
+            let leading = list.slice(rows.raw.low, 0, 4)
+            let found = read.shared_next_memory_snapshot(
+                shared,
+                mut sc,
+                leading,
+                rows.decoder,
+                read_row_value,
+            )
+            return match take found {
+                Some(Ok(take row)) => Ok(Some(take row)),
+                Some(Error(take problem)) => {
+                    let converted = failure_from_rep(take problem)
+                    rows.raw.fault = Some(clone(converted))
+                    Error(take converted)
+                },
+                None => {
+                    rows.raw.done = true
+                    Ok(None)
+                },
+            }
+        }
     }
     if let Some(mut cursor) = rows.raw.cursor {
         let found = next_memory_snapshot(
@@ -688,10 +756,12 @@ fn open_range_bounds[K, V](
 ) -> Result[TxRows[K, V], Error] in tx {
     let (
         take cursor,
+        take shared_cursor,
         take tiered,
     ) = failure_result_from_rep(txn.open_range_bounds(tx.inner, t.id, low, high, reverse))?
     let walk = TxWalk(
         cursor: take cursor,
+        shared_cursor: take shared_cursor,
         low: take low,
         high: take high,
         reverse: reverse,
@@ -717,6 +787,7 @@ pub opaque scoped type TxRows[K, V] {
 
 type TxWalk {
     cursor: Option[pages.CollectionCursor],
+    shared_cursor: Option[capture.SharedCursor],
     low: Bytes,
     high: Bytes,
     reverse: bool,
@@ -739,6 +810,21 @@ fn step_tx_walk[K, V](
 ) -> Result[Option[(K, V)], Error] {
     let stepped = if let Some(mut cursor) = r.cursor {
         next_tx_page(mut cursor.walk, cursor.leading, decoder, reads, r.low, r.high, r.reverse)
+    } else if let Some(mut sc) = r.shared_cursor {
+        if let Some(shared) = txn.tx_shared(tx.inner) {
+            next_shared_tx_page(
+                shared,
+                mut sc,
+                list.slice(r.low, 0, 4),
+                decoder,
+                reads,
+                r.low,
+                r.high,
+                r.reverse,
+            )
+        } else {
+            None
+        }
     } else {
         None
     }
@@ -752,6 +838,26 @@ fn step_tx_walk[K, V](
         ) => Ok(Some(decode_table_row(decoder, list.slice(key, 4, list.len(key)), raw)?)),
         None => Ok(None),
     }
+}
+
+fn next_shared_tx_page[K, V](
+    shared: capture.SharedState,
+    mut walk: capture.SharedCursor,
+    leading: Bytes,
+    decoder: RowDecoder[K, V],
+    reads: Option[View[core.Log[Read]]],
+    low: Bytes,
+    high: Bytes,
+    reverse: bool,
+) -> Option[(Option[Bytes], Result[(K, V), Error])] {
+    capture.shared_cursor_read(
+        shared,
+        mut walk,
+        scoped fn(suffix: Bytes, raw: Bytes) -> (Option[Bytes], Result[(K, V), Error]) {
+            let boundary = note_tx_page_step(reads, leading, suffix, low, high, reverse)
+            (take boundary, decode_table_row(decoder, suffix, raw))
+        },
+    )
 }
 
 fn next_tx_page[K, V](
@@ -795,6 +901,7 @@ fn note_tx_row(
 
 pub opaque scoped type IndexRows[K, V] {
     rows: PageRows[K, V],
+    shared: Option[View[capture.SharedState]],
     reads: Option[View[core.Log[Read]]],
     low: Bytes,
     high: Bytes,
@@ -852,16 +959,23 @@ fn open_lookup[J, K, V, P](
     let txn.IndexRange(
         tree: take tree,
         cursor: take cursor,
+        shared_cursor: take shared_cursor,
         tiered: take tiered,
         cold: cold,
     ) = txn.open_lookup(tx.inner, ix.id, low, high) ?=> failure_from_rep
-    let rows = PageRows(cursor: take cursor, data: take tree, decoder: index_decoder(ix))
+    let rows = PageRows(
+        cursor: take cursor,
+        shared_cursor: take shared_cursor,
+        data: take tree,
+        decoder: index_decoder(ix),
+    )
     let context = match take tiered {
         Some(take state) => Some(TxIndexTiered(inner: take state)),
         None => None,
     }
     Ok(IndexRows(
         rows: take rows,
+        shared: txn.tx_shared(tx.inner),
         reads: txn.tx_reads(tx.inner),
         low: take low,
         high: take high,
@@ -903,6 +1017,10 @@ pub fn entries[J, K, V, P](
     let low = index_bound(ix.id, ix.key, lo, false)?
     let high = index_bound(ix.id, ix.key, hi, true)?
     let tree = failure_result_from_rep(txn.transaction_collection_pages(tx.inner))?
+    let entry_walk = match txn.tx_shared(tx.inner) {
+        Some(shared) => read.shared_entry_cursor(capture.share_state(shared), take tree),
+        None => read.entry_cursor(take tree),
+    }
     let input = read.TieredReadInput(
         attempt: txn.tx_attempt(tx.inner),
         pins: txn.tx_pins(tx.inner),
@@ -910,7 +1028,7 @@ pub fn entries[J, K, V, P](
         ops: txn.tx_ops(tx.inner),
     )
     Ok(IndexEntries(
-        cursor: read.entry_cursor(take tree),
+        cursor: take entry_walk,
         read: take input,
         reads: txn.tx_reads(tx.inner),
         low: take low,
@@ -1028,6 +1146,30 @@ pub fn next_i8_entry[K, T](
 }
 
 pub fn next_indexed[K, V](mut r: IndexRows[K, V]) -> Result[Option[(K, V)], Error] {
+    let shared_step = if let Some(mut sc) = r.rows.shared_cursor {
+        if let Some(shared) = r.shared {
+            next_shared_index_page(
+                shared,
+                mut sc,
+                list.slice(r.low, 0, 4),
+                r.rows.decoder,
+                r.rows.data,
+                r.tiered,
+                r.reads,
+                r.low,
+                r.high,
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+    if let Some(take step) = take shared_step {
+        let (take boundary, take value) = step?
+        r.low = take boundary
+        return take value
+    }
     if let Some(mut cursor) = r.rows.cursor {
         let stepped = next_index_page(
             mut cursor.walk,
@@ -1117,6 +1259,56 @@ pub fn next_indexed[K, V](mut r: IndexRows[K, V]) -> Result[Option[(K, V)], Erro
     Ok(None)
 }
 
+fn next_shared_index_page[K, V](
+    shared: capture.SharedState,
+    mut walk: capture.SharedCursor,
+    leading: Bytes,
+    decoder: RowDecoder[K, V],
+    data: pages.PageTree,
+    tiered: Option[TxIndexTiered],
+    reads: Option[View[core.Log[Read]]],
+    low: Bytes,
+    high: Bytes,
+) -> Option[Result[(Bytes, Result[Option[(K, V)], Error]), Error]] {
+    let context = match tiered {
+        Some(held) => Some(txn.index_tiered_view(held.inner)),
+        None => None,
+    }
+    let record_span: scoped[view] fn(
+        take Bytes,
+        take Bytes,
+    ) = scoped fn(take start: Bytes, take end: Bytes) {
+        if let Some(logged) = reads {
+            log.append(logged, Span(take start, take end))
+        }
+    }
+    let record_point: scoped[view] fn(take Bytes) = scoped fn(take key: Bytes) {
+        if let Some(logged) = reads {
+            log.append(logged, Point(take key))
+        }
+    }
+    let stepped = txn.next_shared_index_page(
+        shared,
+        mut walk,
+        leading,
+        decoder,
+        data,
+        context,
+        low,
+        high,
+        read_row_value,
+        record_span,
+        record_point,
+    )
+    match take stepped {
+        Some(
+            Ok((take boundary, take value)),
+        ) => Some(Ok((take boundary, failure_result_from_rep(take value)))),
+        Some(Error(take problem)) => Some(Error(failure_from_rep(take problem))),
+        None => None,
+    }
+}
+
 fn next_index_page[K, V](
     mut walk: page_layout.Cursor,
     leading: Bytes,
@@ -1177,6 +1369,15 @@ pub fn read_only_table[K, V](
     take value: std.codec.Codec[V],
 ) -> Result[Table[K, V], Error] {
     let (id, _, _) = read.read_only_identity(read_source.inner)
+    if let Some(shared) = read.read_only_shared(read_source.inner) {
+        return shared_catalog_handle(
+            store_key_from_rep(id),
+            shared,
+            take name,
+            take key,
+            take value,
+        )
+    }
     let roots = read.read_only_roots(read_source.inner)
     let handle = catalog_handle(
         store_key_from_rep(id),
@@ -1203,6 +1404,10 @@ pub fn read_only_get[K, V](
 
 pub fn read_only_snapshot(read_source: ReadOnly) -> Snapshot {
     let (id, head, watermark) = read.read_only_identity(read_source.inner)
+    let shared = match read.read_only_shared(read_source.inner) {
+        Some(state) => Some(capture.share_state(state)),
+        None => None,
+    }
     Snapshot(
         domain: 0,
         clock: None,
@@ -1214,6 +1419,7 @@ pub fn read_only_snapshot(read_source: ReadOnly) -> Snapshot {
         roots: pages.share_roots(read.read_only_roots(read_source.inner)),
         watermark: watermark,
         bases: pages.share_tail_bases(read.read_only_bases(read_source.inner)),
+        shared: take shared,
     )
 }
 
@@ -1381,6 +1587,20 @@ fn snapshot_point[R](
     logical: Bytes,
     decode_row: scoped[view] fn(Option[View[Bytes]]) -> Result[R, Error],
 ) -> Result[R, Error] waits {
+    if let Some(shared) = view s.shared {
+        return failure_result_from_rep(read.shared_snapshot_point(
+            r.inner,
+            s.lease,
+            s.roots.collections,
+            shared,
+            s.open,
+            s.branch,
+            logical,
+            scoped fn(row: Option[View[Bytes]]) -> Result[R, types.Failure] {
+                failure_result_to_rep(decode_row(row))
+            },
+        ))
+    }
     failure_result_from_rep(read.snapshot_point(
         r.inner,
         s.lease,
@@ -1416,5 +1636,8 @@ pub fn snapshot_table[K, V](
     take key: std.codec.Key[K],
     take value: std.codec.Codec[V],
 ) -> Result[Table[K, V], Error] {
+    if let Some(shared) = view snap.shared {
+        return shared_catalog_handle(snap.store, shared, string.from(name), take key, take value)
+    }
     catalog_handle(snap.store, snap.roots.catalog, string.from(name), take key, take value)
 }

@@ -33,7 +33,15 @@ pub opaque type ReaderState: send {
 type ReadAccess {
     store: types.StoreKey,
     opened: u64,
-    check: fn(types.StoreKey, u64, types.StoreKey, u64) -> Result[(), types.Failure] waits
+    capture_id: Option[Unique],
+    check: fn(
+        types.StoreKey,
+        u64,
+        Option[Unique],
+        types.StoreKey,
+        u64,
+        Option[Unique],
+    ) -> Result[(), types.Failure] waits
 }
 
 pub fn open_reader(
@@ -47,12 +55,22 @@ pub fn open_reader(
         },
         None => None,
     }
-    Ok(make_reader(input.store, input.opened, take pool))
+    Ok(make_reader(input.store, input.opened, None, take pool))
 }
 
-fn make_reader(store: types.StoreKey, opened: u64, take pool: Option[ReaderPool]) -> ReaderState {
+fn make_reader(
+    store: types.StoreKey,
+    opened: u64,
+    capture_id: Option[Unique],
+    take pool: Option[ReaderPool],
+) -> ReaderState {
     ReaderState(
-        access: ReadAccess(store: store, opened: opened, check: hot_read_access),
+        access: ReadAccess(
+            store: store,
+            opened: opened,
+            capture_id: capture_id,
+            check: hot_read_access,
+        ),
         pool: take pool,
         direct: None,
         holder: None,
@@ -119,9 +137,43 @@ pub fn open_direct_reader(
             )))
         },
     )?
-    let mut r = make_reader(input.store, input.opened, None)
+    let mut r = make_reader(input.store, input.opened, None, None)
     r.direct = Some(DirectRead(pages: pager.DirectLocalPages(d, input.store), grant: take grant))
     r.directory = Some(d)
+    Ok(take r)
+}
+
+// A shared capture's Reader (STORE-SPEC §11.19 L92): binds the capture's unique
+// identity, does NOT hold a `Shared` reference to the backing, and only binds
+// `direct`/`directory` when the capture has a local directory (for Tiered reads).
+pub fn open_shared_reader(
+    input: ReaderInput,
+    capture_id: Unique,
+    d: Option[Dir],
+    tiered: bool,
+) -> Result[ReaderState, types.Failure] {
+    if tiered {
+        pager.check_reader_pin_bytes(input.pin_bytes)?
+    }
+    let mut r = make_reader(input.store, input.opened, Some(capture_id), None)
+    if let Some(dir) = d {
+        let grant = manifest.disk_allocation(
+            scoped fn() -> Result[Arc[pager.TieredReaderGrant], types.Failure] {
+                Ok(arc
+                    .new(pager.TieredReaderGrant(
+                    store: input.store,
+                    opened: input.opened,
+                    pin_bytes: input.pin_bytes,
+                )))
+            },
+        )?
+        r
+            .direct = Some(DirectRead(
+            pages: pager.DirectLocalPages(dir, input.store),
+            grant: take grant,
+        ))
+        r.directory = Some(dir)
+    }
     Ok(take r)
 }
 
@@ -147,7 +199,7 @@ pub fn open_direct_object_reader(
             )))
         },
     )?
-    let mut r = make_reader(input.store, input.opened, None)
+    let mut r = make_reader(input.store, input.opened, None, None)
     r
         .direct = Some(DirectRead(
         pages: pager.DirectObjectPages(take reach, op_ms),
@@ -168,10 +220,12 @@ pub fn witness_directory(mut r: ReaderState, d: Dir) {
 fn hot_read_access(
     id: types.StoreKey,
     opened: u64,
+    reader_capture: Option[Unique],
     captured: types.StoreKey,
     capture_open: u64,
+    snap_capture: Option[Unique],
 ) -> Result[(), types.Failure] {
-    if id != captured || opened != capture_open {
+    if id != captured || opened != capture_open || reader_capture != snap_capture {
         return Error(Foreign)
     }
     Ok(())
@@ -181,16 +235,25 @@ pub fn check_capture_identity(
     r: ReaderState,
     store: types.StoreKey,
     opened: u64,
+    capture_id: Option[Unique],
 ) -> Result[(), types.Failure] {
-    hot_read_access(r.access.store, r.access.opened, store, opened)
+    hot_read_access(r.access.store, r.access.opened, r.access.capture_id, store, opened, capture_id)
 }
 
 pub fn read_access(
     r: ReaderState,
     store: types.StoreKey,
     opened: u64,
+    capture_id: Option[Unique],
 ) -> Result[(), types.Failure] waits {
-    (r.access.check)(r.access.store, r.access.opened, store, opened)
+    (r.access.check)(
+        r.access.store,
+        r.access.opened,
+        r.access.capture_id,
+        store,
+        opened,
+        capture_id,
+    )
 }
 
 pub fn snapshot_pager(
@@ -687,7 +750,183 @@ pub fn visit_resident_rows[E](
 }
 
 pub fn plain_reader(store: types.StoreKey, opened: u64) -> ReaderState {
-    make_reader(store, opened, None)
+    make_reader(store, opened, None, None)
+}
+
+pub fn shared_memory_span_step(
+    mut cursor: Option[capture.SharedRange],
+    state: capture.SharedState,
+    low: Bytes,
+    high: Bytes,
+    previous: Option[Bytes],
+) -> Result[Option[(Bytes, Arc[Bytes], Bytes)], types.Failure] {
+    let exchange = manifest.disk_allocation(
+        scoped fn() -> Result[core.Cell[Option[capture.SharedRange]], types.Failure] {
+            Ok(cell.new(None))
+        },
+    )?
+    cell.set(exchange, replace(mut cursor, None))
+    let selected = manifest.disk_allocation(
+        scoped fn() -> Result[Option[(Bytes, Arc[Bytes], Bytes)], types.Failure] {
+            let mut walk = match cell.replace(exchange, None) {
+                Some(take active) => take active,
+                None => {
+                    let (take start, inclusive) = match previous {
+                        Some(prev) => (types.copied(prev)?, false),
+                        None => (types.copied(low)?, true),
+                    }
+                    capture.shared_open_range(
+                        state,
+                        capture.shared_collections_root(state),
+                        true,
+                        Some(take start),
+                        inclusive,
+                        false,
+                        Some(types.copied(high)?),
+                    )?
+                },
+            }
+            let found = capture.shared_next_range(state, mut walk)?
+            let Some((take key, take value)) = take found else {
+                return Ok(None)
+            }
+            let resume = types.copied(key)?
+            cell.set(exchange, Some(take walk))
+            Ok(Some((take key, take value, take resume)))
+        },
+    )
+    match take selected {
+        Ok(take row) => {
+            cursor = cell.into_inner(take exchange)
+            Ok(take row)
+        },
+        Error(take problem) => Error(take problem),
+    }
+}
+
+pub fn open_shared_index_cursor(
+    state: capture.SharedState,
+    id: u32,
+    low: Bytes,
+    high: Bytes,
+) -> Result[(Option[capture.SharedCursor], bool), types.Failure] {
+    if low >= high {
+        return Ok((None, false))
+    }
+    let leading = catalog.prefix(id)?
+    if capture.shared_collection_is_tiered(state, leading) {
+        return Ok((None, true))
+    }
+    Ok((capture.shared_collection_cursor(state, id, low, high, false)?, false))
+}
+
+pub fn shared_advance_rows[K, V, R: shareable + send](
+    r: RowDecoder[K, R],
+    shared: capture.SharedState,
+    row_key: Bytes,
+    raw: Bytes,
+    remaining: Option[u64],
+    decode: fn(R, u32, Bytes) -> Result[V, types.Failure],
+    seen: scoped[view] fn(Bytes) -> Result[(), types.Failure],
+) -> Result[Option[((K, V), u64)], types.Failure] {
+    let (take k, take owner) = decode_row_key(r, row_key, raw)?
+    if let Some(primary) = view owner {
+        match capture.shared_get_row(shared, primary) {
+            Some(value) => finish_row(r, take k, primary, value, remaining, decode, seen),
+            None => Error(Stale(r.table))
+        }
+    } else {
+        finish_row(r, take k, row_key, raw, remaining, decode, seen)
+    }
+}
+
+pub fn shared_next_memory_snapshot[K, V, R: shareable + send](
+    shared: capture.SharedState,
+    mut walk: capture.SharedCursor,
+    leading: Bytes,
+    decoder: RowDecoder[K, R],
+    decode: fn(R, u32, Bytes) -> Result[V, types.Failure],
+) -> Option[Result[(K, V), types.Failure]] {
+    capture.shared_cursor_read(
+        shared,
+        mut walk,
+        scoped fn(suffix: Bytes, raw: Bytes) -> Result[(K, V), types.Failure] {
+            if let None = decoder.skip {
+                return decode_table_row(decoder, suffix, raw, decode)
+            }
+            let key = pages.collection_row_key(leading, suffix)
+            let (take row_key, take owner) = decode_row_key(decoder, key, raw)?
+            let value = if let Some(primary) = view owner {
+                let Some(stored) = capture.shared_get_row(shared, primary) else {
+                    return Error(Stale(decoder.table))
+                }
+                decode(decoder.readers, decoder.table, stored)?
+            } else {
+                decode(decoder.readers, decoder.table, raw)?
+            }
+            Ok((take row_key, take value))
+        },
+    )
+}
+
+pub fn shared_snapshot_point[R](
+    r: ReaderState,
+    lease: Option[Arc[pages.CaptureLease]],
+    tree: pages.PageTree,
+    shared: capture.SharedState,
+    opened: u64,
+    branch: u32,
+    logical: Bytes,
+    decode_row: scoped[view] fn(Option[View[Bytes]]) -> Result[R, types.Failure],
+) -> Result[R, types.Failure] waits {
+    if list.len(logical) >= 4
+        && capture.shared_has_tiered(shared)
+        && capture.shared_collection_is_tiered(shared, list.slice(logical, 0, 4)) {
+        return snapshot_point(r, lease, tree, opened, branch, logical, decode_row)
+    }
+    decode_row(capture.shared_get_row(shared, logical))
+}
+
+pub fn shared_open_snapshot_rows(
+    shared: capture.SharedState,
+    source: u32,
+    table: u32,
+    low: Bytes,
+    high: Bytes,
+    reverse: bool,
+) -> Result[(Option[capture.SharedCursor], bool), types.Failure] {
+    let tiered = if capture.shared_has_tiered(shared) {
+        let source_tiered = capture.shared_collection_is_tiered(shared, catalog.prefix(source)?)
+        source_tiered
+            || (
+                source != table
+                    && capture.shared_collection_is_tiered(shared, catalog.prefix(table)?)
+            )
+    } else {
+        false
+    }
+    let cursor: Option[capture.SharedCursor] = if tiered {
+        None
+    } else {
+        capture.shared_collection_cursor(shared, source, low, high, reverse)?
+    }
+    let done = if let None = cursor {
+        !tiered || list.len(low) < 4
+    } else {
+        false
+    }
+    Ok((take cursor, done))
+}
+
+pub fn visit_shared_resident_rows[E](
+    shared: capture.SharedState,
+    source: u32,
+    low: Bytes,
+    high: Bytes,
+    reverse: bool,
+    visit: scoped fn(Bytes, Bytes, Bytes) -> Result[bool, E],
+) -> Result[Result[bool, E], types.Failure] {
+    capture.shared_visit_rows(shared, source, low, high, reverse, visit)
 }
 
 pub fn reader_grant(r: ReaderState) -> Option[View[Arc[pager.TieredReaderGrant]]] in r {
@@ -754,7 +993,8 @@ pub opaque type ReadOnlyState: shareable + send {
     roots: pages.Roots,
     watermark: u64,
     bases: pages.TailBases,
-    directory: Dir
+    directory: Option[Dir],
+    shared: Option[capture.SharedState]
 }
 
 pub fn read_only_state(
@@ -774,13 +1014,28 @@ pub fn read_only_state(
                     roots: pages.share_roots(held.roots),
                     watermark: held.watermark,
                     bases: take bases,
-                    directory,
+                    directory: Some(directory),
+                    shared: None,
                 ))
             }
         }
         return Error(Missing(catalog.named(name)?))
     }
     read_only_tip(store, replay, 0, directory, take bases)
+}
+
+pub fn shared_read_only_state(state: capture.SharedState) -> Result[ReadOnlyState, types.Failure] {
+    let roots = capture.shared_read_only_roots(state)?
+    Ok(ReadOnlyState(
+        store: capture.shared_store(state),
+        branch: capture.shared_branch(state),
+        head: capture.shared_version(state),
+        roots: take roots,
+        watermark: capture.shared_watermark(state),
+        bases: None,
+        directory: capture.shared_directory(state),
+        shared: Some(capture.share_state(state)),
+    ))
 }
 
 pub fn read_only_state_at_branch(
@@ -809,7 +1064,8 @@ fn read_only_tip(
                 roots: pages.share_roots(tip.roots),
                 watermark: catalog.stamp_after(replay.next_node)?,
                 bases: take bases,
-                directory,
+                directory: Some(directory),
+                shared: None,
             ))
         }
     }
@@ -817,11 +1073,28 @@ fn read_only_tip(
 }
 
 pub fn read_only_directory(source: ReadOnlyState) -> Dir {
+    let Some(dir) = source.directory else {
+        fail("store: read-only state has no directory")
+    }
+    dir
+}
+
+pub fn read_only_directory_opt(source: ReadOnlyState) -> Option[Dir] {
     source.directory
+}
+
+pub fn read_only_shared(source: ReadOnlyState) -> Option[View[capture.SharedState]] in source {
+    match view source.shared {
+        Some(st) => Some(st),
+        None => None,
+    }
 }
 
 // Whether a capture's roots, its tail bases included, hold a Tiered collection.
 pub fn read_only_tiered(source: ReadOnlyState) -> bool {
+    if let Some(shared) = view source.shared {
+        return capture.shared_has_tiered(shared)
+    }
     if let Some(_) = source.roots.collections.paging {
         return true
     }

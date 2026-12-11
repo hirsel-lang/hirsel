@@ -1,0 +1,1066 @@
+// =========================================================================
+// Slab packing & MEM-33 accounting
+// =========================================================================
+
+type SlabPlan {
+    slab_sizes: List[u64],
+    cur_slab: u32,
+    cur_len: u64
+}
+
+fn new_slab_plan() -> SlabPlan {
+    SlabPlan(slab_sizes: list.new(), cur_slab: SHARED_NONE, cur_len: 0)
+}
+
+fn plan_span(mut plan: SlabPlan, width: u64) -> Result[SharedSpan, types.Failure] {
+    if width == 0 {
+        return Ok(SharedSpan(slab: SHARED_NONE, offset: 0, len: 0))
+    }
+    let len32 = shared_u32(width)?
+    if width > SHARED_SLAB_TARGET {
+        let idx = shared_u32(list.len(plan.slab_sizes))?
+        types.capacity(list.try_reserve(mut plan.slab_sizes, 1))?
+        list.push(mut plan.slab_sizes, width)
+        return Ok(SharedSpan(slab: idx, offset: 0, len: len32))
+    }
+    if plan.cur_slab == SHARED_NONE || plan.cur_len + width > SHARED_SLAB_TARGET {
+        let idx = shared_u32(list.len(plan.slab_sizes))?
+        types.capacity(list.try_reserve(mut plan.slab_sizes, 1))?
+        list.push(mut plan.slab_sizes, width)
+        plan.cur_slab = idx
+        plan.cur_len = width
+        return Ok(SharedSpan(slab: idx, offset: 0, len: len32))
+    }
+    let off32 = shared_u32(plan.cur_len)?
+    plan.cur_len += width
+    plan.slab_sizes[int.widen(plan.cur_slab)] = plan.cur_len
+    Ok(SharedSpan(slab: plan.cur_slab, offset: off32, len: len32))
+}
+
+fn seq_charge(elem: u64, cap: u64) -> Result[u64, types.Failure] {
+    let Some(c) = charge.seq(elem, cap) else {
+        return Error(Limit(Ids))
+    }
+    Ok(c)
+}
+
+fn add_charge(a: u64, b: u64) -> Result[u64, types.Failure] {
+    let Some(total) = int.checked_add(a, b) else {
+        return Error(Limit(Ids))
+    }
+    Ok(total)
+}
+
+fn exact_copy[T: shareable](src: List[T]) -> Result[List[T], types.Failure] {
+    let n = list.len(src)
+    if n == 0 {
+        return Ok(list.new())
+    }
+    manifest.disk_allocation(
+        scoped fn() -> Result[List[T], types.Failure] {
+            let mut out: List[T] = list.with_capacity(n)
+            for item in src {
+                list.push(mut out, clone(item))
+            }
+            Ok(take out)
+        },
+    )
+}
+
+fn build_slab_tree(
+    take slab_bufs: List[Bytes],
+) -> Result[(Option[Shared[SlabNode]], u8, u64), types.Failure] {
+    let n = list.len(slab_bufs)
+    if n == 0 {
+        return Ok((None, 0u8, 0u64))
+    }
+    let mut charge_total = 0u64
+    let shared_bytes_node = option.unwrap(charge.shared(bytes[Bytes]))
+    let shared_slab_node = option.unwrap(charge.shared(bytes[SlabNode]))
+    let mut level_nodes: List[
+        Shared[SlabNode],
+    ] = manifest.disk_allocation(
+        scoped fn() -> Result[List[Shared[SlabNode]], types.Failure] {
+            Ok(list.with_capacity(n))
+        },
+    )?
+    for take buf in take slab_bufs {
+        let buf_charge = seq_charge(bytes[u8], list.capacity(buf))?
+        charge_total = add_charge(charge_total, buf_charge)?
+        charge_total = add_charge(charge_total, shared_bytes_node)?
+        charge_total = add_charge(charge_total, shared_slab_node)?
+        let moved: core.Cell[Option[Bytes]] = cell.new(Some(take buf))
+        let leaf = manifest.disk_allocation(
+            scoped fn() -> Result[Shared[SlabNode], types.Failure] {
+                let raw = option.unwrap(cell.replace(moved, None))
+                Ok(shared.new(SlabLeaf(shared.new(take raw))))
+            },
+        )?
+        list.push(mut level_nodes, take leaf)
+    }
+    let mut shift = 0u8
+    // Unbounded: collapses fanout-16 levels until 1 root remains.
+    while list.len(level_nodes) > 1 forever {
+        let count = list.len(level_nodes)
+        let groups = (count + 15) / 16
+        let mut next_level: List[
+            Shared[SlabNode],
+        ] = manifest.disk_allocation(
+            scoped fn() -> Result[List[Shared[SlabNode]], types.Failure] {
+                Ok(list.with_capacity(groups))
+            },
+        )?
+        let mut g = 0u64
+        while g < groups limit groups {
+            let mut slots: Inline[
+                Option[Shared[SlabNode]],
+                16,
+            ] = [
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ]
+            for k in 0u64 .. 16u64 {
+                let idx = g * 16 + k
+                if idx < count {
+                    slots[k] = Some(shared.share(level_nodes[idx]))
+                }
+            }
+            charge_total = add_charge(charge_total, shared_slab_node)?
+            let branch = types.capacity(
+                bound bytes shared_slab_node {
+                    shared.new(SlabBranch(take slots))
+                },
+            )?
+            list.push(mut next_level, take branch)
+            g += 1
+        }
+        level_nodes = take next_level
+        shift += 4u8
+    }
+    let root = shared.share(level_nodes[0u64])
+    Ok((Some(take root), shift, charge_total))
+}
+
+fn finalize_backing(
+    store: types.StoreKey,
+    branch: u32,
+    version: u64,
+    watermark: u64,
+    resident_bytes: u64,
+    directory: Option[Dir],
+    manifest_digest: Inline[u8, 32],
+    generation: u64,
+    next_stamp: u64,
+    has_tiered: bool,
+    collections_root: u32,
+    streams_root: u32,
+    catalog_root: u32,
+    keyed_roots_in: List[u32],
+    pages_in: List[SharedPageEntry],
+    kids_in: List[u32],
+    blobs_in: List[SharedSpan],
+    take slab_bufs: List[Bytes],
+    tiered_packs_in: List[SharedTieredPack],
+    tiered_overlays_in: List[SharedTieredOverlay],
+    tiered_entries_in: List[SharedTieredEntry],
+    tiered_trims_in: List[SharedTieredTrim],
+) -> Result[SharedState, types.Failure] {
+    let (take slabs, slab_shift, slab_charge) = build_slab_tree(take slab_bufs)?
+    let keyed_roots = exact_copy(keyed_roots_in)?
+    let pages = exact_copy(pages_in)?
+    let kids = exact_copy(kids_in)?
+    let blobs = exact_copy(blobs_in)?
+    let tiered_packs = exact_copy(tiered_packs_in)?
+    let tiered_overlays = exact_copy(tiered_overlays_in)?
+    let tiered_entries = exact_copy(tiered_entries_in)?
+    let tiered_trims = exact_copy(tiered_trims_in)?
+
+    let outer_node = option.unwrap(charge.shared(bytes[SharedBacking]))
+    let mut total = outer_node
+    total = add_charge(total, slab_charge)?
+    total = add_charge(total, seq_charge(bytes[u32], list.capacity(keyed_roots))?)?
+    total = add_charge(total, seq_charge(bytes[SharedPageEntry], list.capacity(pages))?)?
+    total = add_charge(total, seq_charge(bytes[u32], list.capacity(kids))?)?
+    total = add_charge(total, seq_charge(bytes[SharedSpan], list.capacity(blobs))?)?
+    total = add_charge(total, seq_charge(bytes[SharedTieredPack], list.capacity(tiered_packs))?)?
+    total = add_charge(
+        total,
+        seq_charge(bytes[SharedTieredOverlay], list.capacity(tiered_overlays))?,
+    )?
+    total = add_charge(total, seq_charge(bytes[SharedTieredEntry], list.capacity(tiered_entries))?)?
+    total = add_charge(total, seq_charge(bytes[SharedTieredTrim], list.capacity(tiered_trims))?)?
+
+    let backing = SharedBacking(
+        capture_id: unique.new(),
+        store,
+        branch,
+        version,
+        watermark,
+        resident_bytes,
+        backing_bytes: total,
+        directory,
+        manifest_digest,
+        generation,
+        next_stamp,
+        has_tiered,
+        collections_root,
+        streams_root,
+        catalog_root,
+        keyed_roots: take keyed_roots,
+        pages: take pages,
+        kids: take kids,
+        blobs: take blobs,
+        slabs: take slabs,
+        slab_shift,
+        tiered_packs: take tiered_packs,
+        tiered_overlays: take tiered_overlays,
+        tiered_entries: take tiered_entries,
+        tiered_trims: take tiered_trims,
+        empty_bytes: list.new(),
+    )
+    let shared_backing = types.capacity(
+        bound bytes outer_node {
+            shared.new(take backing)
+        },
+    )?
+    Ok(SharedState(backing: take shared_backing))
+}
+
+// =========================================================================
+// Path 1: Direct pack-to-slab attach from ValidatedPageManifest (0 suffix)
+// =========================================================================
+
+type DirectPackWork {
+    plan: SlabPlan,
+    pages: List[SharedPageEntry],
+    kids: List[u32],
+    blobs: List[SharedSpan],
+    page_map: Map[u64, u32],
+    blob_map: Map[u64, SharedSpan],
+    page_stamps: List[u64],
+    blob_stamps: List[(u64, SharedSpan)],
+    has_tiered: bool,
+    collections_account: u64
+}
+
+fn direct_plan_page(
+    graph: manifest.PageGraph,
+    stamp: u64,
+    mut work: DirectPackWork,
+) -> Result[u32, types.Failure] {
+    if stamp == 0 {
+        return Ok(SHARED_NONE)
+    }
+    if let Some(existing) = map.get(work.page_map, stamp) {
+        return Ok(existing)
+    }
+    let Some(ReadPage(image, children, refs)) = map.get(graph.frames, stamp) else {
+        fail("shared capture: missing validated page frame")
+    }
+    let raw = page_layout.payload(image)
+    if page_layout.count(image) == 0 {
+        return Ok(SHARED_NONE)
+    }
+    let domain = page_layout.key_domain(image)
+    let is_map_leaf = domain == CollectionMap && page_layout.level(image) == 0u8
+    // Plan children first so kids slice is contiguous.
+    let mut child_ids: List[u32] = list.with_capacity(list.len(children))
+    for slot in 0 .. list.len(children) {
+        let kid_stamp = children[slot]
+        if is_map_leaf {
+            let desc = raw_inline_descriptor(raw, slot)
+            let fields = pages.collection_descriptor(desc)
+            if fields.residency == ResidentTiered {
+                work.has_tiered = true
+                work.collections_account = int.saturating_add(work.collections_account, 126u64)
+                list.push(mut child_ids, SHARED_NONE)
+                continue
+            }
+            work
+                .collections_account = int.saturating_add(
+                work.collections_account,
+                int.saturating_add(126u64, fields.row_bytes),
+            )
+        }
+        let cid = direct_plan_page(graph, kid_stamp, mut work)?
+        list.push(mut child_ids, cid)
+    }
+    // Plan blobs for this leaf.
+    let mut blob_spans: List[SharedSpan] = list.with_capacity(list.len(refs))
+    for bstamp in refs {
+        let bspan = if let Some(existing) = map.get(work.blob_map, bstamp) {
+            clone(existing)
+        } else {
+            let Some(ReadBlob(body)) = map.get(graph.frames, bstamp) else {
+                fail("shared capture: missing validated blob frame")
+            }
+            let s = plan_span(mut work.plan, list.len(body))?
+            types.capacity(map.try_reserve(mut work.blob_map, 1))?
+            map.insert(mut work.blob_map, bstamp, s)
+            types.capacity(list.try_reserve(mut work.blob_stamps, 1))?
+            list.push(mut work.blob_stamps, (bstamp, s))
+            s
+        }
+        list.push(mut blob_spans, bspan)
+    }
+    let span = plan_span(mut work.plan, list.len(raw))?
+    let kids_start = shared_u32(list.len(work.kids))?
+    let kids_len = shared_u32(list.len(child_ids))?
+    for cid in child_ids {
+        types.capacity(list.try_reserve(mut work.kids, 1))?
+        list.push(mut work.kids, cid)
+    }
+    let blobs_start = shared_u32(list.len(work.blobs))?
+    let blobs_len = shared_u32(list.len(blob_spans))?
+    for bs in blob_spans {
+        types.capacity(list.try_reserve(mut work.blobs, 1))?
+        list.push(mut work.blobs, bs)
+    }
+    let (rows, charge_val) = page_layout.raw_image_totals(raw, domain)
+    let page_idx = shared_u32(list.len(work.pages))?
+    types.capacity(list.try_reserve(mut work.pages, 1))?
+    list.push(
+        mut work.pages,
+        SharedPageEntry(
+            slab: span.slab,
+            offset: span.offset,
+            len: span.len,
+            domain: domain_to_u8(domain),
+            kids_start,
+            kids_len,
+            blobs_start,
+            blobs_len,
+            rows,
+            charge: charge_val,
+        ),
+    )
+    types.capacity(map.try_reserve(mut work.page_map, 1))?
+    map.insert(mut work.page_map, stamp, page_idx)
+    types.capacity(list.try_reserve(mut work.page_stamps, 1))?
+    list.push(mut work.page_stamps, stamp)
+    Ok(page_idx)
+}
+
+fn raw_inline_descriptor(raw: Bytes, slot: u64) -> View[Bytes] in raw noalloc {
+    let cell = page_layout.raw_cell_offset(raw, slot)
+    option.unwrap(page_layout.raw_inline_value(raw, cell))
+}
+
+fn allocate_slabs(slab_sizes: List[u64]) -> Result[List[Bytes], types.Failure] {
+    manifest.disk_allocation(
+        scoped fn() -> Result[List[Bytes], types.Failure] {
+            let mut bufs: List[Bytes] = list.with_capacity(list.len(slab_sizes))
+            for size in slab_sizes {
+                let mut buf: Bytes = list.with_capacity(size)
+                list.fill(mut buf, size, 0u8)
+                list.push(mut bufs, take buf)
+            }
+            Ok(take bufs)
+        },
+    )
+}
+
+fn write_span(mut slab_bufs: List[Bytes], span: SharedSpan, data: Bytes) {
+    if span.len == 0u32 || span.slab == SHARED_NONE {
+        return ()
+    }
+    list.copy_from_slice(mut slab_bufs[int.widen(span.slab)], int.widen(span.offset), data)
+}
+
+fn pack_tiered_inventory_map(
+    inventory: Map[u64, pages.PagePack],
+) -> Result[List[SharedTieredPack], types.Failure] {
+    let mut out: List[SharedTieredPack] = list.new()
+    for (seq, pack) in inventory {
+        if pack.class < 3u8 {
+            continue
+        }
+        types.capacity(list.try_reserve(mut out, 1))?
+        list.push(
+            mut out,
+            SharedTieredPack(
+                seq,
+                class: pack.class,
+                frames: pack.frames,
+                live: pack.live,
+                payload_bytes: pack.payload_bytes,
+                index: pack.index,
+            ),
+        )
+    }
+    Ok(take out)
+}
+
+/// Direct pack-to-slab attach from a verified `ValidatedPageManifest` when
+/// the selected journal suffix has zero frames (allocates 0 `Arc[Page]`/`Arc[Bytes]`).
+pub fn pack_validated_shared(
+    store: types.StoreKey,
+    validated: manifest.ValidatedPageManifest,
+    directory: Dir,
+    manifest_digest: Inline[u8, 32],
+) -> Result[SharedState, types.Failure] {
+    let main_branch = view validated.manifest.branches[0u64]
+    let watermark = catalog.stamp_after(validated.manifest.next_stamp)?
+    let mut work = DirectPackWork(
+        plan: new_slab_plan(),
+        pages: list.new(),
+        kids: list.new(),
+        blobs: list.new(),
+        page_map: map.new(),
+        blob_map: map.new(),
+        page_stamps: list.new(),
+        blob_stamps: list.new(),
+        has_tiered: false,
+        collections_account: 0u64,
+    )
+    let collections_root = direct_plan_page(
+        validated.graph,
+        main_branch.roots.collections.stamp,
+        mut work,
+    )?
+    let streams_root = direct_plan_page(validated.graph, main_branch.roots.streams.stamp, mut work)?
+    let catalog_root = direct_plan_page(validated.graph, main_branch.roots.catalog.stamp, mut work)?
+    let mut keyed_roots: List[u32] = list.new()
+    let mut resident = work.collections_account
+    if streams_root != SHARED_NONE {
+        resident = int.saturating_add(resident, work.pages[int.widen(streams_root)].charge)
+    }
+    if catalog_root != SHARED_NONE {
+        resident = int.saturating_add(resident, work.pages[int.widen(catalog_root)].charge)
+    }
+    for ptr in main_branch.roots.keyed {
+        let kr = direct_plan_page(validated.graph, ptr.stamp, mut work)?
+        if kr != SHARED_NONE {
+            resident = int.saturating_add(resident, work.pages[int.widen(kr)].charge)
+        }
+        types.capacity(list.try_reserve(mut keyed_roots, 1))?
+        list.push(mut keyed_roots, kr)
+    }
+    let mut slab_bufs = allocate_slabs(work.plan.slab_sizes)?
+    for i in 0 .. list.len(work.page_stamps) {
+        let stamp = work.page_stamps[i]
+        let entry = view work.pages[i]
+        let Some(ReadPage(image, _, _)) = map.get(validated.graph.frames, stamp) else {
+            fail("shared capture: missing page during direct copy")
+        }
+        write_span(
+            mut slab_bufs,
+            SharedSpan(slab: entry.slab, offset: entry.offset, len: entry.len),
+            page_layout.payload(image),
+        )
+    }
+    for (bstamp, bspan) in work.blob_stamps {
+        let Some(ReadBlob(body)) = map.get(validated.graph.frames, bstamp) else {
+            fail("shared capture: missing blob during direct copy")
+        }
+        write_span(mut slab_bufs, bspan, body)
+    }
+    let tiered_packs = if work.has_tiered {
+        pack_tiered_inventory_map(validated.inventory)?
+    } else {
+        list.new()
+    }
+    finalize_backing(
+        store,
+        main_branch.id,
+        main_branch.version,
+        watermark,
+        resident,
+        Some(directory),
+        manifest_digest,
+        validated.manifest.generation,
+        validated.manifest.next_stamp,
+        work.has_tiered,
+        collections_root,
+        streams_root,
+        catalog_root,
+        keyed_roots,
+        work.pages,
+        work.kids,
+        work.blobs,
+        take slab_bufs,
+        tiered_packs,
+        list.new(),
+        list.new(),
+        list.new(),
+    )
+}
+
+// =========================================================================
+// Path 2: Freeze from `pages.Roots` (replay freeze & `follower_share`)
+// =========================================================================
+
+type RootsPackWork {
+    plan: SlabPlan,
+    pages: List[SharedPageEntry],
+    kids: List[u32],
+    blobs: List[SharedSpan],
+    page_map: Map[u64, u32],
+    blob_map: Map[u64, SharedSpan],
+    page_refs: List[Arc[page_layout.Page]],
+    blob_refs: List[(Arc[Bytes], SharedSpan)],
+    has_tiered: bool
+}
+
+fn roots_plan_page(
+    page: Arc[page_layout.Page],
+    mut work: RootsPackWork,
+) -> Result[u32, types.Failure] {
+    let image = page_layout.image_of(page)
+    let n = page_layout.count(image)
+    if n == 0 {
+        return Ok(SHARED_NONE)
+    }
+    let stamp = page_layout.stamp(image)
+    if stamp != 0 {
+        if let Some(existing) = map.get(work.page_map, stamp) {
+            return Ok(existing)
+        }
+    }
+    let domain = page_layout.key_domain(image)
+    let lvl = page_layout.level(image)
+    let owns_kids = lvl != 0u8 || domain == CollectionMap
+    let mut child_ids: List[u32] = list.new()
+    if owns_kids {
+        types.capacity(list.try_reserve(mut child_ids, n))?
+        for slot in 0 .. n {
+            match option.unwrap(page_layout.child_slot(page, slot)) {
+                ColdPage(_) => {
+                    work.has_tiered = true
+                    list.push(mut child_ids, SHARED_NONE)
+                },
+                HotPage(kid) => {
+                    let cid = roots_plan_page(kid, mut work)?
+                    list.push(mut child_ids, cid)
+                },
+            }
+        }
+    }
+    let mut blob_spans: List[SharedSpan] = list.new()
+    if lvl == 0u8 && domain != CollectionMap {
+        let mut body_idx: u16 = 0u16
+        while let Some(bslot) = page_layout.blob_slot(page, body_idx) forever {
+            let bspan = match bslot {
+                HotBlob(contents) => {
+                    let s = plan_span(mut work.plan, list.len(contents))?
+                    types.capacity(list.try_reserve(mut work.blob_refs, 1))?
+                    list.push(mut work.blob_refs, (arc.share(contents), s))
+                    s
+                },
+                ColdBlob(_) => SharedSpan(slab: SHARED_NONE, offset: 0, len: 0),
+            }
+            types.capacity(list.try_reserve(mut blob_spans, 1))?
+            list.push(mut blob_spans, bspan)
+            body_idx += 1u16
+        }
+    }
+    let raw = page_layout.payload(image)
+    let span = plan_span(mut work.plan, list.len(raw))?
+    let kids_start = shared_u32(list.len(work.kids))?
+    let kids_len = shared_u32(list.len(child_ids))?
+    for cid in child_ids {
+        types.capacity(list.try_reserve(mut work.kids, 1))?
+        list.push(mut work.kids, cid)
+    }
+    let blobs_start = shared_u32(list.len(work.blobs))?
+    let blobs_len = shared_u32(list.len(blob_spans))?
+    for bs in blob_spans {
+        types.capacity(list.try_reserve(mut work.blobs, 1))?
+        list.push(mut work.blobs, bs)
+    }
+    let (rows, charge_val) = page_layout.totals(page)
+    let page_idx = shared_u32(list.len(work.pages))?
+    types.capacity(list.try_reserve(mut work.pages, 1))?
+    list.push(
+        mut work.pages,
+        SharedPageEntry(
+            slab: span.slab,
+            offset: span.offset,
+            len: span.len,
+            domain: domain_to_u8(domain),
+            kids_start,
+            kids_len,
+            blobs_start,
+            blobs_len,
+            rows,
+            charge: charge_val,
+        ),
+    )
+    if stamp != 0 {
+        types.capacity(map.try_reserve(mut work.page_map, 1))?
+        map.insert(mut work.page_map, stamp, page_idx)
+    }
+    types.capacity(list.try_reserve(mut work.page_refs, 1))?
+    list.push(mut work.page_refs, arc.share(page))
+    Ok(page_idx)
+}
+
+fn pack_tiered_paging(
+    paging: Option[Arc[pages.TieredReadInventory]],
+) -> Result[(List[SharedTieredPack], u64, u64), types.Failure] {
+    let Some(inv) = paging else {
+        return Ok((list.new(), 0u64, 0u64))
+    }
+    let mut out: List[SharedTieredPack] = list.new()
+    let mut rows = std.omap.range(inv.packs, Unbounded, Unbounded)
+    // Unbounded: walks OMap of Tiered packs.
+    while let Some((seq, tp)) = std.omap.next(mut rows) forever {
+        types.capacity(list.try_reserve(mut out, 1))?
+        list.push(
+            mut out,
+            SharedTieredPack(
+                seq,
+                class: tp.inventory.class,
+                frames: tp.inventory.frames,
+                live: tp.inventory.live,
+                payload_bytes: tp.inventory.payload_bytes,
+                index: tp.inventory.index,
+            ),
+        )
+    }
+    Ok((take out, inv.generation, inv.next_stamp))
+}
+
+fn pack_tiered_replay(
+    replay_opt: Option[Arc[pages.ReplayBranch]],
+    mut plan: SlabPlan,
+    mut extra_bytes: List[(Bytes, SharedSpan)],
+) -> Result[
+    (List[SharedTieredOverlay], List[SharedTieredEntry], List[SharedTieredTrim]),
+    types.Failure,
+] {
+    let Some(rb) = replay_opt else {
+        return Ok((list.new(), list.new(), list.new()))
+    }
+    let mut overlays: List[SharedTieredOverlay] = list.new()
+    let mut entries: List[SharedTieredEntry] = list.new()
+    let mut trims: List[SharedTieredTrim] = list.new()
+    let mut cols = std.omap.range(rb.collections, Unbounded, Unbounded)
+    // Unbounded: walks Tiered replay overlays.
+    while let Some((col_id, ov)) = std.omap.next(mut cols) forever {
+        let entries_start = shared_u32(list.len(entries))?
+        let mut e_rows = std.omap.range(ov.entries, Unbounded, Unbounded)
+        // Unbounded: walks entries in one overlay.
+        while let Some((k, r)) = std.omap.next(mut e_rows) forever {
+            let kspan = plan_span(mut plan, list.len(k))?
+            types.capacity(list.try_reserve(mut extra_bytes, 1))?
+            list.push(mut extra_bytes, (types.copied(k)?, kspan))
+            let (kind, vspan, ds, dl, dc, dp, doff, de, dpl, dd) = match r.now {
+                ReplayAbsent => (
+                    0u8,
+                    SharedSpan(slab: SHARED_NONE, offset: 0, len: 0),
+                    0u64,
+                    0u64,
+                    0u64,
+                    0u64,
+                    0u64,
+                    0u64,
+                    0u64,
+                    0u64,
+                ),
+                ReplayPut(body) => {
+                    let vs = plan_span(mut plan, list.len(body))?
+                    types.capacity(list.try_reserve(mut extra_bytes, 1))?
+                    list.push(mut extra_bytes, (types.copied(body)?, vs))
+                    (1u8, vs, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+                },
+                ReplayDirect(
+                    place,
+                ) => (
+                    2u8,
+                    SharedSpan(slab: SHARED_NONE, offset: 0, len: 0),
+                    place.stamp,
+                    place.len,
+                    place.checksum,
+                    place.pack,
+                    place.offset,
+                    place.epoch,
+                    place.pack_len,
+                    place.digest,
+                ),
+            }
+            types.capacity(list.try_reserve(mut entries, 1))?
+            list.push(
+                mut entries,
+                SharedTieredEntry(
+                    key: kspan,
+                    base: r.base,
+                    kind,
+                    value: vspan,
+                    direct_stamp: ds,
+                    direct_len: dl,
+                    direct_checksum: dc,
+                    direct_pack: dp,
+                    direct_offset: doff,
+                    direct_epoch: de,
+                    direct_pack_len: dpl,
+                    direct_digest: dd,
+                ),
+            )
+        }
+        let entries_len = shared_u32(list.len(entries) - int.widen(entries_start))?
+        let trims_start = shared_u32(list.len(trims))?
+        let mut t_rows = std.omap.range(ov.trims, Unbounded, Unbounded)
+        // Unbounded: walks trim records in one overlay.
+        while let Some((tk, tv)) = std.omap.next(mut t_rows) forever {
+            types.capacity(list.try_reserve(mut trims, 1))?
+            list.push(
+                mut trims,
+                SharedTieredTrim(key: tk, lo: tv.lo, hi: tv.hi, cold_charge: tv.cold_charge),
+            )
+        }
+        let trims_len = shared_u32(list.len(trims) - int.widen(trims_start))?
+        let (has_cold_next, cold_next) = match ov.cold_next {
+            Some(v) => (true, v),
+            None => (false, 0u64),
+        }
+        let (has_floor, floor) = match ov.floor {
+            Some(v) => (true, v),
+            None => (false, 0u64),
+        }
+        types.capacity(list.try_reserve(mut overlays, 1))?
+        list.push(
+            mut overlays,
+            SharedTieredOverlay(
+                collection: col_id,
+                entries_start,
+                entries_len,
+                trims_start,
+                trims_len,
+                has_cold_next,
+                cold_next,
+                has_floor,
+                floor,
+                ids: ov.ids,
+                charged: ov.charged,
+            ),
+        )
+    }
+    Ok((take overlays, take entries, take trims))
+}
+
+/// Freeze a branch's `pages.Roots` synchronously on the caller's task and limit
+/// into `SharedState` (used by replay freeze in `open_shared` and `follower_share`).
+pub fn pack_roots_shared(
+    store: types.StoreKey,
+    branch: u32,
+    version: u64,
+    watermark: u64,
+    roots: pages.Roots,
+    directory: Option[Dir],
+    manifest_digest: Inline[u8, 32],
+) -> Result[SharedState, types.Failure] {
+    let resident = pages.one_page_account(roots)
+    let mut work = RootsPackWork(
+        plan: new_slab_plan(),
+        pages: list.new(),
+        kids: list.new(),
+        blobs: list.new(),
+        page_map: map.new(),
+        blob_map: map.new(),
+        page_refs: list.new(),
+        blob_refs: list.new(),
+        has_tiered: option.is_some(roots.collections.paging),
+    )
+    let collections_root = roots_plan_page(roots.collections.root, mut work)?
+    let streams_root = roots_plan_page(roots.streams.root, mut work)?
+    let catalog_root = roots_plan_page(roots.catalog.root, mut work)?
+    let mut keyed_roots: List[u32] = list.new()
+    for tree in roots.keyed {
+        let kr = roots_plan_page(tree.root, mut work)?
+        types.capacity(list.try_reserve(mut keyed_roots, 1))?
+        list.push(mut keyed_roots, kr)
+    }
+    let (take tiered_packs, generation, next_stamp) = pack_tiered_paging(roots.collections.paging)?
+    let mut extra_bytes: List[(Bytes, SharedSpan)] = list.new()
+    let (
+        take tiered_overlays,
+        take tiered_entries,
+        take tiered_trims,
+    ) = pack_tiered_replay(roots.collections.replay, mut work.plan, mut extra_bytes)?
+    let mut slab_bufs = allocate_slabs(work.plan.slab_sizes)?
+    for i in 0 .. list.len(work.page_refs) {
+        let entry = view work.pages[i]
+        let raw = page_layout.payload(page_layout.image_of(work.page_refs[i]))
+        write_span(
+            mut slab_bufs,
+            SharedSpan(slab: entry.slab, offset: entry.offset, len: entry.len),
+            raw,
+        )
+    }
+    for (body, bspan) in work.blob_refs {
+        write_span(mut slab_bufs, bspan, body)
+    }
+    for (raw, span) in extra_bytes {
+        write_span(mut slab_bufs, span, raw)
+    }
+    finalize_backing(
+        store,
+        branch,
+        version,
+        watermark,
+        resident,
+        directory,
+        manifest_digest,
+        generation,
+        next_stamp,
+        work.has_tiered,
+        collections_root,
+        streams_root,
+        catalog_root,
+        keyed_roots,
+        work.pages,
+        work.kids,
+        work.blobs,
+        take slab_bufs,
+        tiered_packs,
+        tiered_overlays,
+        tiered_entries,
+        tiered_trims,
+    )
+}
+
+// =========================================================================
+// Unit-local adapters (Tiered inventory/replay & declare_read_only catalog)
+// =========================================================================
+
+pub fn shared_tiered_inventory(
+    state: SharedState,
+) -> Result[Option[Arc[pages.TieredReadInventory]], types.Failure] {
+    let b = view state.backing
+    if !b.has_tiered {
+        return Ok(None)
+    }
+    let mut packs: std.omap.OMap[u64, pages.TieredPagerPack] = std.omap.new()
+    let mut ids = 0u64
+    for p in b.tiered_packs {
+        let pack = pages.PagePack(
+            class: p.class,
+            frames: p.frames,
+            live: p.live,
+            payload_bytes: p.payload_bytes,
+            index: p.index,
+        )
+        let (
+            take revised,
+            _,
+        ) = std.omap.insert_owned(
+            mut ids,
+            take packs,
+            p.seq,
+            pages.TieredPagerPack(inventory: take pack, object: None),
+        )
+        packs = take revised
+    }
+    Ok(Some(arc
+        .new(pages.TieredReadInventory(
+        checkpoint: None,
+        directory: Some((b.store, b.manifest_digest)),
+        packs: take packs,
+        generation: b.generation,
+        next_stamp: b.next_stamp,
+    ))))
+}
+
+pub fn shared_tiered_replay(
+    state: SharedState,
+) -> Result[Option[Arc[pages.ReplayBranch]], types.Failure] {
+    let b = view state.backing
+    if list.len(b.tiered_overlays) == 0 {
+        return Ok(None)
+    }
+    let mut collections: std.omap.OMap[u32, Arc[pages.ReplayOverlay]] = std.omap.new()
+    let mut branch_ids = 0u64
+    let mut branch_charged = 0u64
+    for ov in b.tiered_overlays {
+        let mut entries: std.omap.OMap[Bytes, pages.ReplayRow] = std.omap.new()
+        let mut e_ids = 0u64
+        let e_start: u64 = int.widen(ov.entries_start)
+        let e_end = e_start + int.widen(ov.entries_len)
+        for i in e_start .. e_end {
+            let e = view b.tiered_entries[i]
+            let key = types.copied(span_bytes(b, e.key))?
+            let now: pages.ReplayValue = if e.kind == 0u8 {
+                ReplayAbsent
+            } else if e.kind == 1u8 {
+                ReplayPut(arc.new(types.copied(span_bytes(b, e.value))?))
+            } else {
+                ReplayDirect(arc
+                    .new(format.DirectBlob(
+                    stamp: e.direct_stamp,
+                    len: e.direct_len,
+                    checksum: e.direct_checksum,
+                    pack: e.direct_pack,
+                    offset: e.direct_offset,
+                    epoch: e.direct_epoch,
+                    pack_len: e.direct_pack_len,
+                    digest: e.direct_digest,
+                )))
+            }
+            let (
+                take revised,
+                _,
+            ) = std.omap.insert_owned(
+                mut e_ids,
+                take entries,
+                take key,
+                pages.ReplayRow(base: e.base, now: take now),
+            )
+            entries = take revised
+        }
+        let mut trims: std.omap.OMap[u64, pages.ReplayTrimEvidence] = std.omap.new()
+        let mut t_ids = 0u64
+        let t_start: u64 = int.widen(ov.trims_start)
+        let t_end = t_start + int.widen(ov.trims_len)
+        for i in t_start .. t_end {
+            let t = view b.tiered_trims[i]
+            let (
+                take revised,
+                _,
+            ) = std.omap.insert_owned(
+                mut t_ids,
+                take trims,
+                t.key,
+                pages.ReplayTrimEvidence(lo: t.lo, hi: t.hi, cold_charge: t.cold_charge),
+            )
+            trims = take revised
+        }
+        let overlay = arc
+            .new(pages.ReplayOverlay(
+            entries: take entries,
+            cold_next: if ov.has_cold_next {
+                Some(ov.cold_next)
+            } else {
+                None
+            },
+            floor: if ov.has_floor {
+                Some(ov.floor)
+            } else {
+                None
+            },
+            trims: take trims,
+            ids: ov.ids,
+            charged: ov.charged,
+        ))
+        branch_charged = int.saturating_add(branch_charged, ov.charged)
+        let (
+            take revised_cols,
+            _,
+        ) = std.omap.insert_owned(mut branch_ids, take collections, ov.collection, take overlay)
+        collections = take revised_cols
+    }
+    Ok(Some(arc
+        .new(pages.ReplayBranch(
+        collections: take collections,
+        fork_time: None,
+        ids: branch_ids,
+        charged: branch_charged,
+    ))))
+}
+
+fn materialize_page_only(
+    backing: SharedBacking,
+    idx: u32,
+    empty_collection: Arc[page_layout.Page],
+    shallow_collections: bool,
+) -> Result[Arc[page_layout.Page], types.Failure] {
+    let entry = view backing.pages[int.widen(idx)]
+    let raw_view = page_raw_at(backing, idx)
+    let raw = types.copied(raw_view)?
+    let domain = domain_from_u8(entry.domain)
+    let image = pages.page_result(page_layout.decode(take raw, domain))?
+    let mut kids: List[page_layout.Slot] = list.with_capacity(int.widen(entry.kids_len))
+    for k in 0u64 .. int.widen(entry.kids_len) {
+        let kid_idx = backing.kids[int.widen(entry.kids_start) + k]
+        let slot: page_layout.Slot = if domain == CollectionMap && page_layout.level(image) == 0u8 {
+            match page_layout.tiered_root_at(image, k) {
+                Some(ptr) if ptr.stamp != 0 => ColdPage(ptr),
+                _ if shallow_collections || kid_idx == SHARED_NONE => {
+                    let cell = page_layout.raw_cell_offset(raw_view, k)
+                    let stub_stamp = match page_layout.raw_inline_value(raw_view, cell) {
+                        Some(desc) => page_layout.ptr_from_descriptor(desc).stamp,
+                        None => 0u64,
+                    }
+                    HotPage(
+                        if stub_stamp == 0u64 {
+                            arc.share(empty_collection)
+                        } else {
+                            page_layout.empty(0, stub_stamp, Collection)
+                        },
+                    )
+                },
+                _ => HotPage(materialize_page_only(backing, kid_idx, empty_collection, false)?),
+            }
+        } else if kid_idx == SHARED_NONE {
+            HotPage(arc.share(empty_collection))
+        } else {
+            HotPage(materialize_page_only(backing, kid_idx, empty_collection, shallow_collections)?)
+        }
+        list.push(mut kids, take slot)
+    }
+    let mut blobs: List[page_layout.BlobSlot] = list.with_capacity(int.widen(entry.blobs_len))
+    for b in 0u64 .. int.widen(entry.blobs_len) {
+        let span = backing.blobs[int.widen(entry.blobs_start) + b]
+        list.push(mut blobs, HotBlob(arc.new(types.copied(span_bytes(backing, span))?)))
+    }
+    pages.page_result(page_layout.attach(take image, take kids, take blobs))
+}
+
+/// Materialize ONLY the small `catalog` tree and shallow `CollectionMap`
+/// descriptors (with empty/Cold children — zero data pages copied!) for
+/// `declare_read_only` and Tiered `CollectionMap` navigation.
+pub fn shared_materialize_catalog_roots(state: SharedState) -> Result[pages.Roots, types.Failure] {
+    let b = view state.backing
+    let empty_col = page_layout.empty(0, 0, Collection)
+    let catalog_page = if b.catalog_root == SHARED_NONE {
+        page_layout.empty(0, 0, Unprefixed)
+    } else {
+        materialize_page_only(b, b.catalog_root, empty_col, false)?
+    }
+    let collections_page = if b.collections_root == SHARED_NONE {
+        page_layout.empty(0, 0, CollectionMap)
+    } else {
+        materialize_page_only(b, b.collections_root, empty_col, true)?
+    }
+    let mut roots = pages.empty_roots()
+    roots.catalog.root = take catalog_page
+    roots.collections.root = take collections_page
+    roots.collections.paging = shared_tiered_inventory(state)?
+    roots.collections.replay = shared_tiered_replay(state)?
+    Ok(take roots)
+}
+
+/// Materialize ONLY the shallow `CollectionMap` (zero data pages!) + Tiered
+/// inventory/replay when a `SharedCapture` holds Tiered collections; for pure
+/// Memory captures, returns empty placeholder roots with zero catalog/data copy.
+pub fn shared_read_only_roots(state: SharedState) -> Result[pages.Roots, types.Failure] {
+    if !state.backing.has_tiered {
+        return Ok(pages.empty_roots())
+    }
+    let b = view state.backing
+    let empty_col = page_layout.empty(0, 0, Collection)
+    let collections_page = if b.collections_root == SHARED_NONE {
+        page_layout.empty(0, 0, CollectionMap)
+    } else {
+        materialize_page_only(b, b.collections_root, empty_col, true)?
+    }
+    let mut roots = pages.empty_roots()
+    roots.collections.root = take collections_page
+    roots.collections.paging = shared_tiered_inventory(state)?
+    roots.collections.replay = shared_tiered_replay(state)?
+    Ok(take roots)
+}

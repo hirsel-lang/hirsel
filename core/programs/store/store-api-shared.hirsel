@@ -1,0 +1,449 @@
+// STORE-SPEC §11.19 (L92): Multi-unit zero-copy read fan-out.
+// A `SharedCapture` is a `cross` handle over an immutable slab-packed capture
+// stored in a `Shared` backing in the home unit. Passing it across units via
+// `share_capture` transfers only an 8-byte `Shared` handle (0 copies, 0
+// admissions, 0 crossing content charge).
+
+pub opaque type SharedCapture: shareable + send + cross {
+    inner: capture.SharedState
+}
+
+fn zero_digest() -> Inline[u8, 32] noalloc {
+    [
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+    ]
+}
+
+fn snapshot_capture_id(s: Snapshot) -> Option[Unique] noalloc {
+    match view s.shared {
+        Some(state) => Some(capture.shared_capture_id(state)),
+        None => None,
+    }
+}
+
+fn shared_catalog_handle[K, V](
+    store_id: StoreId,
+    shared: capture.SharedState,
+    take name: String,
+    take key: std.codec.Key[K],
+    take value: std.codec.Codec[V],
+) -> Result[Table[K, V], Error] {
+    let k = failure_result_from_rep(catalog.named_key(NamedPrefix, name))?
+    let c = match capture.shared_catalog_lookup(shared, k) {
+        Some(raw) => failure_result_from_rep(indexes.decode_catalog_row(k, raw))?,
+        None => return Error(Missing(clone(name))),
+    }
+    if indexes.catalog_kind(c.record) != TableCollection {
+        return Error(Missing(clone(name)))
+    }
+    let mut key_schema: Bytes = list.new()
+    std.codec.key_schema(key, mut key_schema) ?=> |_| Schema(0)
+    let mut schema: Bytes = list.new()
+    std.codec.schema(value, mut schema) ?=> |_| Schema(0)
+    let number = named_table_handle_match(c, key_schema, schema)?
+    let mut none = no_evolution()
+    let resolved = readers(value, c, number, schema, mut none, name, 0)?
+    let key_handle = failure_result_from_rep(catalog.catalog_key_handle(take k))?
+    let seen = failure_result_from_rep(capture.shared_catalog_page(shared))?
+    Ok(Table(
+        store: store_id,
+        id: c.id,
+        catalog_key: take key_handle,
+        catalog_page: take seen,
+        key: key,
+        readers: take resolved,
+    ))
+}
+
+// Release all remaining HostFiles in a capture walk (unlocking the terminal
+// segment if `torn_tail` holds an flock). `reversed` is true when the tail
+// segment sits at index 0 (after `capture_shared_scan` reversed the list).
+fn release_capture_segments(
+    take segments: List[journal.CaptureSegment],
+    torn_tail: bool,
+    reversed: bool,
+) waits {
+    let mut pending = take segments
+    let total = list.len(pending)
+    let mut popped = 0u64
+    while let Some(take segment) = list.pop(mut pending) limit total {
+        let is_tail = if reversed {
+            list.len(pending) == 0
+        } else {
+            popped == 0
+        }
+        let journal.CaptureSegment(file: take opened, ..) = take segment
+        let mut file = take opened
+        if torn_tail && is_tail {
+            let _ = host.unlock(mut file)
+        }
+        let _ = host.close(take file)
+        popped += 1
+    }
+}
+
+type SharedScanAcc {
+    validated: Option[manifest.ValidatedPageManifest],
+    replay: Option[pager.JournalReplay],
+    store: types.StoreKey,
+    digest: Inline[u8, 32],
+    fixed: u64
+}
+
+fn capture_shared_scan(
+    dir: Dir,
+    id: StoreId,
+    store: types.StoreKey,
+    digest: Inline[u8, 32],
+    take walk: journal.CaptureWalk,
+    take validated: manifest.ValidatedPageManifest,
+) -> Result[(Option[manifest.ValidatedPageManifest], Option[pager.JournalReplay]), Error] waits {
+    let limits = validated.manifest.limits
+    let journal.CaptureWalk(segments: take selected, torn_tail: torn_tail, ..) = take walk
+    let mut segments = take selected
+    let fixed_result = capture_fixed_stamps(id, mut segments, torn_tail, limits, None)
+    let fixed = match take fixed_result {
+        Ok(stamp) => stamp,
+        Error(take problem) => {
+            release_capture_segments(take segments, torn_tail, false)
+            return Error(take problem)
+        },
+    }
+    let segment_count = list.len(segments)
+    for i in 0 .. segment_count / 2 {
+        list.swap(mut segments, i, segment_count - i - 1)
+    }
+    let mut acc = SharedScanAcc(
+        validated: Some(take validated),
+        replay: None,
+        store: store,
+        digest: digest,
+        fixed: fixed,
+    )
+    while let Some(take segment) = list.pop(mut segments) limit segment_count {
+        let journal.CaptureSegment(file: take opened, seq: seq, boundary: stored_end) = take segment
+        let tail = list.len(segments) == 0
+        let torn = tail && torn_tail
+        let boundary = if tail && !torn {
+            Some(
+                match stored_end {
+                    Some(end) => end,
+                    None => 72u64
+                },
+            )
+        } else {
+            stored_end
+        }
+        let path_result = failure_result_from_rep(manifest.journal_path(seq, ""))
+        let path = match take path_result {
+            Ok(take p) => take p,
+            Error(take problem) => {
+                let mut f = take opened
+                if torn {
+                    let _ = host.unlock(mut f)
+                }
+                let _ = host.close(take f)
+                release_capture_segments(take segments, torn_tail, true)
+                return Error(take problem)
+            },
+        }
+        let source_result = failure_result_from_rep(journal.journal_input_with_deadline(
+            take opened,
+            torn,
+            None,
+        ))
+        let mut source = match take source_result {
+            Ok(take s) => take s,
+            Error(take problem) => {
+                release_capture_segments(take segments, torn_tail, true)
+                return Error(take problem)
+            },
+        }
+        let refreshed = failure_result_from_rep(journal.journal_refresh_size(mut source, boundary))
+        let scanned = match take refreshed {
+            Ok(
+                (),
+            ) => journal_scan(
+                mut source,
+                path,
+                id,
+                seq,
+                72,
+                boundary,
+                torn,
+                mut acc,
+                scoped fn(
+                    mut state: SharedScanAcc,
+                    take event: format.JournalEvent,
+                ) -> Result[(), Error] waits {
+                    if let None = state.replay {
+                        let Some(take v) = replace(mut state.validated, None) else {
+                            fail("store: missing validated checkpoint during shared scan")
+                        }
+                        let mut initial = read_only_checkpoint(
+                            take v,
+                            Some((state.store, state.digest)),
+                        )?
+                        initial.immutable = true
+                        initial.next_node = order.max(initial.next_node, state.fixed)
+                        failure_result_from_rep(pager.replay_mark(mut initial))?
+                        state.replay = Some(take initial)
+                    }
+                    let ready = capture_directory_event(dir, id, None, take event)?
+                    if let Some(mut recovered) = state.replay {
+                        journal_apply(path, mut recovered, take ready)?
+                        failure_result_from_rep(pager.replay_mark(mut recovered))
+                    } else {
+                        fail("store: missing replay state during shared scan")
+                    }
+                },
+            ),
+            Error(take problem) => Error(take problem),
+        }
+        let consumed = format.take_journal_file(take source)
+        let mut file = take consumed
+        let unlocked = if torn {
+            manifest.disk_io(host.unlock(mut file))
+        } else {
+            Ok(())
+        }
+        let closed = manifest.disk_io(host.close(take file))
+        if let Error(take problem) = take scanned {
+            release_capture_segments(take segments, torn_tail, true)
+            return Error(take problem)
+        }
+        if let Error(take problem) = take unlocked {
+            release_capture_segments(take segments, torn_tail, true)
+            return Error(failure_from_rep(take problem))
+        }
+        if let Error(take problem) = take closed {
+            release_capture_segments(take segments, torn_tail, true)
+            return Error(failure_from_rep(take problem))
+        }
+    }
+    let SharedScanAcc(validated: take v, replay: take r, ..) = take acc
+    Ok((take v, take r))
+}
+
+/// Captures an existing Directory store once into a unit-shareable, slab-backed
+/// `SharedCapture` (§11.19 L92). When the journal suffix is empty, packs verified
+/// AP3 page images and blobs directly into slabs without allocating `Arc[Page]`;
+/// when a suffix exists, replays it and freezes the resulting tip before dropping
+/// the replay state. Releases `flock` and closes every `HostFile` before returning.
+pub fn open_shared(d: Dir, c: Clock, opening: Opening) -> Result[SharedCapture, Error] waits {
+    let mut restarted = false
+    // Unbounded: restarts while the MANIFEST changes under capture (§3.3b).
+    loop forever {
+        let (
+            take raw,
+            store,
+            take page_record,
+        ) = failure_result_from_rep(capture.read_only_manifest(d))?
+        let id = store_key_from_rep(store)
+        let plan = bind_recorded_directory(
+            opening,
+            id,
+            page_record.limits,
+            page_record.streams_max,
+        )?
+        let allowance = plan.resident_limit
+        let poll_ns = plan.lock_poll_ns
+        let candidate = failure_result_from_rep(journal.capture_walk(
+            d,
+            store_key_to_rep(id),
+            page_record.first_live,
+            restarted,
+        ))?
+        let Some(take selected) = take candidate else {
+            restarted = true
+            continue
+        }
+        let mut walk = take selected
+        let fenced = failure_result_from_rep(journal.capture_fence(
+            d,
+            c,
+            18446744073709551615u64,
+            poll_ns,
+            mut walk,
+        ))
+        if let Error(take problem) = take fenced {
+            let journal.CaptureWalk(segments: take segs, torn_tail: torn, ..) = take walk
+            release_capture_segments(take segs, torn, false)
+            return Error(take problem)
+        }
+        let synced = failure_result_from_rep(manifest.disk_io(host.sync_dir(d)))
+        if let Error(take problem) = take synced {
+            let journal.CaptureWalk(segments: take segs, torn_tail: torn, ..) = take walk
+            release_capture_segments(take segs, torn, false)
+            return Error(take problem)
+        }
+        let recheck_pre = failure_result_from_rep(manifest.read_page_manifest_bytes(d))
+        let pre_bytes = match take recheck_pre {
+            Ok(take b) => take b,
+            Error(take problem) => {
+                let journal.CaptureWalk(segments: take segs, torn_tail: torn, ..) = take walk
+                release_capture_segments(take segs, torn, false)
+                return Error(take problem)
+            },
+        }
+        if pre_bytes != raw {
+            let journal.CaptureWalk(segments: take segs, torn_tail: torn, ..) = take walk
+            release_capture_segments(take segs, torn, false)
+            restarted = false
+            continue
+        }
+        let none = manifest.new_page_locations()
+        let walked = walk_directory_graph(
+            d,
+            id,
+            take page_record,
+            true,
+            false,
+            manifest.SettledPacks(below: 0, locations: view none),
+        )
+        let validated = match take walked {
+            Ok(take v) => take v,
+            Error(take problem) => {
+                let journal.CaptureWalk(segments: take segs, torn_tail: torn, ..) = take walk
+                release_capture_segments(take segs, torn, false)
+                return Error(take problem)
+            },
+        }
+        let digest = std.sha256.hash(raw)
+        let scanned = capture_shared_scan(d, id, store, digest, take walk, take validated)
+        if failure_result_from_rep(manifest.read_page_manifest_bytes(d))? != raw {
+            restarted = false
+            continue
+        }
+        let (take maybe_validated, take maybe_replay) = (take scanned)?
+        if let Some(take replay) = take maybe_replay {
+            failure_result_from_rep(catalog.over_ceiling(
+                failure_result_from_rep(journal.journal_account(replay))?,
+                allowance,
+            ))?
+            let watermark = failure_result_from_rep(catalog.stamp_after(replay.next_node))?
+            let mut main_tip: Option[u64] = None
+            for i in 0 .. list.len(replay.state.tips) {
+                if replay.state.tips[i].id == 0u32 {
+                    main_tip = Some(i)
+                    break
+                }
+            }
+            let Some(slot) = main_tip else {
+                return Error(failure_from_rep(format.disk_fault("MANIFEST", 0, Malformed)))
+            }
+            let tip = view replay.state.tips[slot]
+            let packed = failure_result_from_rep(capture.pack_roots_shared(
+                store,
+                tip.id,
+                tip.head,
+                watermark,
+                tip.roots,
+                Some(d),
+                digest,
+            ))?
+            return Ok(SharedCapture(inner: take packed))
+        }
+        let Some(take direct) = take maybe_validated else {
+            return Error(failure_from_rep(format.disk_fault("MANIFEST", 0, Malformed)))
+        }
+        failure_result_from_rep(catalog.over_ceiling(
+            manifest.manifest_account(direct.manifest),
+            allowance,
+        ))?
+        let packed = failure_result_from_rep(capture.pack_validated_shared(
+            store,
+            direct,
+            d,
+            digest,
+        ))?
+        return Ok(SharedCapture(inner: take packed))
+    }
+}
+
+/// Freezes branch `b` of a live follower's published Memory state synchronously
+/// on the caller's task and limit (zero I/O, zero replay, zero effect on the
+/// follower's worker grant). Refuses stores with any Tiered collection as `Tiered(Shared)`.
+pub fn follower_share(f: Follower, b: Branch) -> Result[SharedCapture, Error] {
+    let (
+        store,
+        branch_id,
+        version,
+        watermark,
+        take roots,
+    ) = failure_result_from_rep(object_writer.follower_share_tip(
+        f.capture,
+        store_key_to_rep(b.store),
+        b.id,
+    ))?
+    let packed = failure_result_from_rep(capture.pack_roots_shared(
+        store,
+        branch_id,
+        version,
+        watermark,
+        roots,
+        None,
+        zero_digest(),
+    ))?
+    Ok(SharedCapture(inner: take packed))
+}
+
+/// O(1) reference-count share of a `SharedCapture` (0 copies, 0 admissions,
+/// 0 crossing content charge).
+pub fn share_capture(cap: SharedCapture) -> SharedCapture {
+    SharedCapture(inner: capture.share_state(cap.inner))
+}
+
+/// Attaches a unit-local `ReadOnly` handle over `cap` with zero I/O and zero
+/// page copies.
+pub fn shared_read_only(cap: SharedCapture) -> Result[ReadOnly, Error] {
+    let inner = failure_result_from_rep(read.shared_read_only_state(cap.inner))?
+    Ok(ReadOnly(inner: take inner))
+}
+
+/// The committed head version of `cap`.
+pub fn shared_version(cap: SharedCapture) -> u64 {
+    capture.shared_version(cap.inner)
+}
+
+/// The exact MEM-33 logical byte charge retained on the home unit until the
+/// last handle (local or remote) drops.
+pub fn shared_backing_bytes(cap: SharedCapture) -> u64 {
+    capture.shared_backing_bytes(cap.inner)
+}
+
+/// The logical resident data bytes of the captured branch.
+pub fn shared_resident_bytes(cap: SharedCapture) -> u64 {
+    capture.shared_resident_bytes(cap.inner)
+}
