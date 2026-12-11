@@ -95,7 +95,7 @@ def probe_source(main_source, package, names):
              'fn report_text(v: u64, before: u64, after: u64) -> String {',
              '    let mut s = string.new()']
     for part, sep in (('v', ' '), ('before', ' '), ('after', '\\n')):
-        lines += [f'    string.push_u64(mut s, {part})', f'    string.push(mut s, "{sep}")']
+        lines += [f'    string.push(mut s, "\\({part})")', f'    string.push(mut s, "{sep}")']
     lines += ['    s', '}', '',
               'fn report(out: Stdout, v: u64, before: u64, after: u64) -> Result[(), Exit] waits {',
               '    let Ok(Ok(s)) = isolate(scoped fn() -> String { report_text(v, before, after) }) else {',

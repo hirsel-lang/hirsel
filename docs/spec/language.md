@@ -1140,7 +1140,7 @@ fn pick(n: u64) -> u64 { if WIDE { n } else { 0 } }       // both arms retained:
 const WIDE: bool = width() > 2
 ```
 ```hirsel
-fn label() -> String { let mut s = string.new(); string.push(mut s, "page-"); string.push_u64(mut s, 64); s }
+fn label() -> String { let mut s = string.new(); string.push(mut s, "page-"); string.push(mut s, "\((64: u64))"); s }
 const LABEL: String = label()                             // static computed: reads as "page-64"
 fn ramp() -> FrozenBytes {
     let mut b: Bytes = list.new()

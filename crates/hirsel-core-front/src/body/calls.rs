@@ -277,10 +277,10 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             let owner = (!types.is_empty()).then(|| self.partial(g.params[0].ty, &scratch.found));
             return self.storage_to_descriptor(g.result, args[0], args[1], n, owner);
         }
-        if flags & crate::FN_CORE_STRING_PUSH != 0
-            && let Some((dest, literal)) = self.push_literal_args(f, args)
+        if flags & crate::FN_CORE_TEMPLATE_SINK != 0
+            && let Some(result) = self.template_sink(f, args, n)
         {
-            return self.push_interpolation(f, dest, literal, n);
+            return result;
         }
         if g.waits && !self.fd.waits && !self.entry {
             let message = "calls a `waits` function but is not declared `waits`";

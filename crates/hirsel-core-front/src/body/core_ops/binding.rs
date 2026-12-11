@@ -151,6 +151,7 @@ operations! {
     ("int", "work_steps", Lane::Value, "A", "brownout-mem30-metering-3197", true),
     ("string", "work_steps", Lane::Value, "A", "brownout-mem30-metering-3197", true),
     ("string", "base64_tail_lanes", Lane::Value, "A", "base64-output-tail-3766", true),
+    ("bytebuf", "copy_tail", Lane::Value, "A", "template-writer-sinks", true),
     ("string", "base64_tail_quad", Lane::Value, "A", "base64-output-tail-3766", true),
     ("string", "base64_tail_publish", Lane::Value, "A", "base64-output-tail-3766", true),
     ("log", "work_steps", Lane::Value, "A", "replay-witness-preview-cli-3476", true),

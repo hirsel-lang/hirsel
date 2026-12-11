@@ -724,9 +724,9 @@ fn simulated_network_round_trip(tasks: Tasks, env: Env) -> Result[(), ()] waits 
 }
 
 fn show_pair(p: (u64, u64), mut out: String) {
-  string.push_u64(mut out, p.0)
+  string.push(mut out, "\(p.0)")
   string.push(mut out, ",")
-  string.push_u64(mut out, p.1)
+  string.push(mut out, "\(p.1)")
 }
 
 @test
@@ -930,7 +930,7 @@ fn work(n: u64) -> u64 {
 
 pub fn main(out: Stdout) -> Result[(), WriteError] waits {
     let mut line = string.new()
-    string.push_u64(mut line, work(5_000_000))
+    string.push(mut line, "\(work(5_000_000))")
     string.push(mut line, "\n")
     stdout.write(out, line)
 }

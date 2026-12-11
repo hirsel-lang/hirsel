@@ -64,7 +64,7 @@ formatter is named `push` or `push_<what>`. A fresh value is a new buffer and th
 ```hirsel
 fn id_text(id: u64) -> String {
     let mut text = string.new()
-    std.hex.push_u64(mut text, id)
+    string.push(mut text, "\(id:016x)")
     text
 }
 ```

@@ -1,6 +1,7 @@
 //! Byte literals and byte carriers. FrozenBytes has the same size and capacity
 //! niche as Bytes, but word 1 holds an encoded length or an odd static tag.
 use super::*;
+use hirsel_core_ids::work_steps::table;
 use hirsel_core_syntax::quoted_bytes;
 
 impl<'c, 'a> Cx<'c, 'a, '_> {
@@ -449,6 +450,45 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             TyKind::Array(byte, count) if *byte == scalar(Scalar::U8) => Some(*count),
             _ => None,
         }
+    }
+
+    pub(super) fn copy_tail_bytes(
+        &mut self,
+        header: ValueId,
+        offset: ValueId,
+        source: ValueId,
+        n: NodeId,
+    ) -> Option<()> {
+        let carrier = self.list_carrier(scalar(Scalar::U8), n)?;
+        let count = self.carrier_word(source, carrier, SeqWord::Len, n);
+        let zero = self.konst(Ty::Scalar(Scalar::U64), 0, n)?;
+        self.charge_work(table::COPY, count, n)?;
+        let copy = self.new_block(&[]);
+        let done = self.new_block(&[]);
+        let nonempty = self.list_compare(CompareOp::Ne, count, zero, n);
+        self.list_branch(nonempty, copy, done, n);
+        self.start(copy);
+        let cap = self.carrier_word(header, carrier, SeqWord::Cap, n);
+        let (end, over) = self.list_arith(ArithOp::Add, ArithMode::Checked, offset, count, n);
+        let no_over = self.emit_unary(UnaryOp::Not, BOOL, over, n)?;
+        let fits = self.list_compare(CompareOp::Le, end, cap, n);
+        let ok = self.list_bool(BinaryOp::BitAnd, no_over, fits, n);
+        self.require_invariant(ok, n);
+        let byte = PlaceTy::Value(Ty::Scalar(Scalar::U8));
+        let from = self.carrier_deref_byte(source, carrier, zero, byte, n);
+        let to = self.carrier_deref_byte(header, carrier, offset, byte, n);
+        self.inst(
+            Inst::Copy {
+                from,
+                to,
+                len: hirsel_core_ir::CopyLen::Bytes(count),
+                transfer: Transfer::Plain,
+            },
+            n,
+        );
+        self.jump(done, &[], n);
+        self.start(done);
+        Some(())
     }
 
     pub(super) fn append_inline_bytes(

@@ -199,9 +199,9 @@ fn cause_mask(causes: Causes) -> u64 {{
 fn emit_result(out: Stdout, idx: u64, val: u64) waits {{
   let mut line = string.new()
   string.push(mut line, "case ")
-  string.push_u64(mut line, idx)
+  string.push(mut line, "\\(idx)")
   string.push(mut line, " ")
-  string.push_u64(mut line, val)
+  string.push(mut line, "\\(val)")
   string.push(mut line, "\\n")
   let _ = stdout.write(out, line)
 }}

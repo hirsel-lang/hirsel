@@ -15,8 +15,7 @@ pub fn main(out: Stdout) -> Result[(), WriteError] waits {
     string.push(mut line, n)
     string.push(mut line, " ")
   }
-  string.push_u64(mut line, list.len(names))
-  string.push(mut line, "\n")
+  string.push(mut line, "\(list.len(names))\n")
   stdout.write(out, line)
 }
 ```

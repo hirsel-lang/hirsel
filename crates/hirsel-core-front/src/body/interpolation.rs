@@ -1,7 +1,9 @@
 //! Cooked fields keep their evaluated operands alive until the suffix is sized
 //! and written. Each core helper is selected by its definition in core@1.
+mod hex;
 mod reservation;
 mod stream;
+mod tail;
 use super::*;
 use hirsel_core_resolve::FormatFunction;
 use hirsel_core_syntax::FormatSpec;
@@ -9,12 +11,32 @@ use hirsel_core_syntax::FormatSpec;
 #[derive(Clone, Copy)]
 enum Render {
     Text,
+    RawBytes,
+    HexBytes,
     Literal(u64),
     Aligned { width: u64, align: u64 },
     Bool,
     Char,
     Integer { width: u64, radix: u32, upper: bool },
     Float { fixed: bool, precision: u64 },
+}
+
+#[derive(Clone, Copy)]
+enum Sink {
+    String,
+    Bytes,
+    Tail,
+    Stream,
+}
+
+impl Sink {
+    fn raw_bytes(self) -> bool {
+        matches!(self, Self::Bytes | Self::Tail)
+    }
+
+    fn text_literals(self) -> bool {
+        matches!(self, Self::Stream | Self::Tail)
+    }
 }
 
 type Value = Option<ValueId>;
@@ -60,7 +82,7 @@ impl Cx<'_, '_, '_> {
 
     fn format_operand(&mut self, n: NodeId, call: u32) -> (TyId, Value) {
         match self.place(n) {
-            Ok(Some(at)) if self.is_format_text(at.ty) => {
+            Ok(Some(at)) if self.is_format_buffer(at.ty) => {
                 self.use_place(at, Use::View(Hold::CallView(call, 0)), n);
                 self.flow_expression(n, at.ty);
                 (at.ty, self.place_ptr(at, n))
@@ -70,6 +92,12 @@ impl Cx<'_, '_, '_> {
                 let (ty, value) = self.place_value(n, None);
                 self.flow_expression(n, ty);
                 (ty, value)
+            }
+            Ok(None) if self.byte_argument_literal(n) => {
+                let want = self
+                    .byte_literal_ty()
+                    .map(|ty| Want::new(ty).borrowing_bytes(true));
+                self.expr(n, want)
             }
             Ok(None) => self.expr(n, None),
             Err(()) => (ERROR, None),
@@ -81,7 +109,16 @@ impl Cx<'_, '_, '_> {
             Some(*d) == self.p.core_decl("String") || Some(*d) == self.p.core_decl("Text"))
     }
 
-    fn rendering(&self, ty: TyId, spec: FormatSpec) -> Option<Render> {
+    fn is_format_bytes(&self, ty: TyId) -> bool {
+        matches!(self.t.kind(self.bare(ty)), TyKind::Adt(d, args) if
+            Some(*d) == self.p.core_decl("List") && args.as_slice() == [scalar(Scalar::U8)])
+    }
+
+    fn is_format_buffer(&self, ty: TyId) -> bool {
+        self.is_format_text(ty) || self.is_format_bytes(ty) || self.inline_byte_count(ty).is_some()
+    }
+
+    fn rendering(&self, ty: TyId, spec: FormatSpec, sink: Sink) -> Option<Render> {
         use FormatSpec as S;
         let integer =
             int_of(ty).is_some() || self.numeric_family(ty) == Some(&numeric_glue::INTEGERS[..]);
@@ -106,6 +143,13 @@ impl Cx<'_, '_, '_> {
             S::Default if ty == BOOL => Some(Render::Bool),
             S::Default if ty == scalar(Scalar::Char) => Some(Render::Char),
             S::Default if self.is_format_text(ty) => Some(Render::Text),
+            S::Default if sink.raw_bytes() && self.is_format_bytes(ty) => Some(Render::RawBytes),
+            S::Hex {
+                width: 0,
+                upper: false,
+            } if self.is_format_bytes(ty) || self.inline_byte_count(ty).is_some() => {
+                Some(Render::HexBytes)
+            }
             S::Left(width) | S::Right(width) | S::Center(width) if self.is_format_text(ty) => {
                 Some(Render::Aligned {
                     width,
@@ -120,25 +164,52 @@ impl Cx<'_, '_, '_> {
         }
     }
 
-    pub(super) fn push_literal_args(&self, f: usize, args: &[NodeId]) -> Option<(NodeId, NodeId)> {
+    pub(super) fn template_sink(
+        &mut self,
+        f: usize,
+        args: &[NodeId],
+        n: NodeId,
+    ) -> Option<(TyId, Value)> {
         let g = &self.p.fns[f];
-        if g.path.is_core("string.push")
-            && g.generics.is_empty()
-            && g.body.is_none()
-            && !g.waits
-            && g.result == UNIT
-            && let [out, text] = g.params.as_slice()
-            && out.mode == Mode::Mut
-            && text.mode == Mode::View
-            && out.ty == text.ty
-            && matches!(self.t.kind(out.ty), TyKind::Adt(d, _) if Some(*d) == self.p.core_decl("String"))
-            && let [dest, literal] = *args
-            && let Some(literal) = self.interpolated_operand(literal)
+        let [dest, literal] = *args else { return None };
+        let literal = self.interpolated_operand(literal)?;
+        let sink = match g.path.0.modules[0].as_str() {
+            "string" => Sink::String,
+            _ if g.path.0.name == "write" => Sink::Bytes,
+            _ => Sink::Tail,
+        };
+        let [out, text] = g.params.as_slice() else {
+            return None;
+        };
+        let (mode, ty, result) = (out.mode, out.ty, g.result);
+        if !g.generics.is_empty()
+            || g.waits
+            || text.mode != Mode::View
+            || !matches!(self.t.kind(text.ty), TyKind::Adt(d, args) if
+                Some(*d) == self.p.core_decl("String") && args.is_empty())
+            || !match sink {
+                Sink::String => {
+                    g.body.is_none() && mode == Mode::Mut && ty == text.ty && result == UNIT
+                }
+                Sink::Bytes => mode == Mode::Mut && self.is_format_bytes(ty) && result == UNIT,
+                Sink::Tail => mode == Mode::View && result == BOOL,
+                Sink::Stream => false,
+            }
         {
-            Some((dest, literal))
-        } else {
-            None
+            return None;
         }
+        let holds = self.freezes.len();
+        self.call_seq += 1;
+        let call = self.call_seq;
+        let mut header = None;
+        self.argument(mode, ty, call, 0, dest, &mut [], &mut header);
+        self.builtin_use(f, n);
+        let (_, value) = self.format_destination(literal, Some((header, n)), sink);
+        self.unfreeze(holds, |hold| {
+            (!matches!(hold, Hold::CallMut(c, _) | Hold::CallView(c, _) if c == call))
+                .then_some(hold)
+        });
+        Some((result, value))
     }
 
     fn interpolated_operand(&self, mut n: NodeId) -> Option<NodeId> {
@@ -148,32 +219,16 @@ impl Cx<'_, '_, '_> {
         (self.kind(n) == NodeKind::Interpolation).then_some(n)
     }
 
-    pub(super) fn push_interpolation(
-        &mut self,
-        f: usize,
-        dest: NodeId,
-        literal: NodeId,
-        n: NodeId,
-    ) -> (TyId, Value) {
-        let holds = self.freezes.len();
-        self.call_seq += 1;
-        let call = self.call_seq;
-        let mut header = None;
-        let ty = self.p.fns[f].params[0].ty;
-        self.argument(Mode::Mut, ty, call, 0, dest, &mut [], &mut header);
-        self.builtin_use(f, n);
-        self.format_destination(literal, Some((header, n)));
-        self.unfreeze(holds, |hold| {
-            (!matches!(hold, Hold::CallMut(c, _) if c == call)).then_some(hold)
-        });
-        (UNIT, None)
-    }
-
     pub(super) fn interpolation(&mut self, n: NodeId) -> (TyId, Value) {
-        self.format_destination(n, None)
+        self.format_destination(n, None, Sink::String)
     }
 
-    fn format_destination(&mut self, n: NodeId, dest: Option<(Value, NodeId)>) -> (TyId, Value) {
+    fn format_destination(
+        &mut self,
+        n: NodeId,
+        dest: Option<(Value, NodeId)>,
+        sink: Sink,
+    ) -> (TyId, Value) {
         let Some(string) = self.p.core_decl("String") else {
             return self.gap_ty(n, "format literal requires core String");
         };
@@ -182,7 +237,7 @@ impl Cx<'_, '_, '_> {
         let owners = self.owner_mark();
         self.call_seq += 1;
         let call = self.call_seq;
-        let result = self.interpolation_body(n, ty, call, dest);
+        let result = self.interpolation_body(n, ty, call, dest, sink);
         self.unfreeze(holds, |h| {
             (!matches!(h, Hold::CallView(c, _) if c == call)).then_some(h)
         });
@@ -196,20 +251,46 @@ impl Cx<'_, '_, '_> {
         string: TyId,
         call: u32,
         dest: Option<(Value, NodeId)>,
+        sink: Sink,
     ) -> Value {
-        let (total, pieces) = self.prepare_literal(n, string, call, false)?;
-        self.write_reservation(total, pieces, dest, n)
+        let fields = self.format_fields(n, string, call, sink)?;
+        if let (Sink::String, Some((header, site)), [field]) = (sink, dest, fields.as_slice())
+            && field.ty == scalar(Scalar::U64)
+            && matches!(
+                field.render,
+                Render::Integer {
+                    width: 0,
+                    radix: 10,
+                    ..
+                }
+            )
+        {
+            self.source_step(site);
+            return self.format_call(
+                FormatFunction::StringAppendDecimal,
+                &[],
+                &[header, field.value],
+                site,
+            );
+        }
+        let (total, pieces) = self.prepare_fields(n, fields)?;
+        if let (Sink::Tail, Some((tail, site))) = (sink, dest) {
+            self.source_step(site);
+            self.write_tail(tail?, total, pieces, n)
+        } else {
+            self.write_reservation(total, pieces, dest, sink, n)
+        }
     }
 
     /// A reserved destination copies literal text from its static bytes. A
     /// stream submits each literal run as a static String.
-    fn prepare_literal(
+    fn format_fields(
         &mut self,
         n: NodeId,
         string: TyId,
         call: u32,
-        stream: bool,
-    ) -> Option<(ValueId, Vec<Piece>)> {
+        sink: Sink,
+    ) -> Option<Vec<Field>> {
         let mut fields = Vec::new();
         for &node in self.kids(n) {
             if self.kind(node) == NodeKind::FormatText {
@@ -223,7 +304,7 @@ impl Cx<'_, '_, '_> {
                 if !raw.is_empty() {
                     let mut bytes = Vec::with_capacity(raw.len());
                     hirsel_core_syntax::cooked_into(raw, false, &mut bytes)?;
-                    let (value, render) = if stream {
+                    let (value, render) = if sink.text_literals() {
                         let text = self.static_string(&bytes, string, false, node);
                         (text, Render::Text)
                     } else {
@@ -258,7 +339,7 @@ impl Cx<'_, '_, '_> {
                 None => FormatSpec::Default,
             };
             let bare = self.bare(ty);
-            let Some(render) = self.rendering(bare, spec) else {
+            let Some(render) = self.rendering(bare, spec, sink) else {
                 self.refuse(
                     "LANG-11",
                     node,
@@ -272,7 +353,14 @@ impl Cx<'_, '_, '_> {
             if matches!(self.t.kind(bare), TyKind::Adt(d, _) if Some(*d) == self.p.core_decl("Text"))
             {
                 value = self.format_call(FormatFunction::TextAsString, &[], &[value], node);
-            } else if self.is_view(ty) && !self.is_format_text(ty) {
+            } else if matches!(render, Render::HexBytes)
+                && let Some(count) = self.inline_byte_count(bare)
+            {
+                let lo = self.format_word(0, node)?;
+                let hi = self.format_word(count, node)?;
+                let bytes = self.byte_literal_ty()?;
+                value = self.inline_byte_slice(count, value, lo, hi, bytes, node);
+            } else if self.is_view(ty) && !self.is_format_buffer(ty) {
                 value = self.read_plain_view(bare, value, expr);
             }
             fields.push(Field {
@@ -285,6 +373,10 @@ impl Cx<'_, '_, '_> {
         if !self.live() {
             return None;
         }
+        Some(fields)
+    }
+
+    fn prepare_fields(&mut self, n: NodeId, fields: Vec<Field>) -> Option<(ValueId, Vec<Piece>)> {
         let mut total = self.format_word(0, n);
         let mut pieces = Vec::with_capacity(fields.len());
         for field in fields {
@@ -308,6 +400,23 @@ impl Cx<'_, '_, '_> {
                 vec![value],
                 self.format_word(len, n),
             ),
+            Render::RawBytes | Render::HexBytes => {
+                let size = value.and_then(|source| {
+                    let carrier = self.list_carrier(scalar(Scalar::U8), n)?;
+                    let len = self.carrier_word(source, carrier, SeqWord::Len, n);
+                    if matches!(render, Render::HexBytes) {
+                        self.arith("+", scalar(Scalar::U64), Some(len), Some(len), n)
+                    } else {
+                        Some(len)
+                    }
+                });
+                let writer = if matches!(render, Render::HexBytes) {
+                    FormatFunction::BytebufHexChunk
+                } else {
+                    FormatFunction::StringPush
+                };
+                (writer, vec![value], size)
+            }
             Render::Text | Render::Bool => {
                 if matches!(render, Render::Bool) {
                     value = self.format_call(FormatFunction::StringBoolText, &[], &[value], n);

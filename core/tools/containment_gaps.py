@@ -99,7 +99,7 @@ pub fn gap_4() -> Result[(), ()] {
 pub fn gap_5() -> Result[(), ()] {
   done(bound steps 1000000005u64 {
     let mut line = string.new()
-    for i in 0u64 .. 64u64 { string.push_u64(mut line, 18446744073709551615u64) }
+    for i in 0u64 .. 64u64 { string.push(mut line, "\\(18446744073709551615u64)") }
     string.byte_len(line)
   })
 }

@@ -697,7 +697,7 @@ fn http_assets_module_graph_agrees_with_from_dir() {
                  \x20   let routes = result.unwrap(std.router.build(take b))\n\
                  \x20   let (listener, addr) = result.unwrap(host.listen(n, std.net.localhost(0), 16))\n\
                  \x20   let mut ready = string.new()\n\
-                 \x20   string.push_u64(mut ready, int.widen(addr.port))\n\
+                 \x20   string.push(mut ready, \"\\((int.widen(addr.port): u64))\")\n\
                  \x20   string.push(mut ready, \"\\n\")\n\
                  \x20   result.unwrap(stdout.write(out, ready))\n\
                  \x20   let mut listeners: List[Listener] = list.with_capacity(1)\n\

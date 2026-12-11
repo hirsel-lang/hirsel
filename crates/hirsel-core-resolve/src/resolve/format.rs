@@ -4,14 +4,21 @@ use super::*;
 /// Resolution records these signature dependencies once per containing item.
 #[derive(Clone, Copy)]
 pub enum FormatFunction {
+    BytebufHexChunk,
+    BytebufTailAppend,
+    BytebufTailByte,
+    BytebufTailFits,
+    BytebufTailText,
     CharUtf8Len,
     DecimalByte,
     DecimalPrepare,
     DecimalSize,
     StringBoolText,
     StringByteLen,
+    StringAppendDecimal,
     StringIntegerByte,
     StringIntegerField,
+    StringIntegerTail,
     StringIntegerSize,
     StringAlignedByte,
     StringPadding,
@@ -24,14 +31,21 @@ pub enum FormatFunction {
 
 impl FormatFunction {
     pub const ALL: &[Self] = &[
+        Self::BytebufHexChunk,
+        Self::BytebufTailAppend,
+        Self::BytebufTailByte,
+        Self::BytebufTailFits,
+        Self::BytebufTailText,
         Self::CharUtf8Len,
         Self::DecimalByte,
         Self::DecimalPrepare,
         Self::DecimalSize,
         Self::StringBoolText,
         Self::StringByteLen,
+        Self::StringAppendDecimal,
         Self::StringIntegerByte,
         Self::StringIntegerField,
+        Self::StringIntegerTail,
         Self::StringIntegerSize,
         Self::StringAlignedByte,
         Self::StringPadding,
@@ -44,14 +58,21 @@ impl FormatFunction {
 
     pub const fn path(self) -> (&'static str, &'static str) {
         match self {
+            Self::BytebufHexChunk => ("bytebuf", "hex_chunk"),
+            Self::BytebufTailAppend => ("bytebuf", "append"),
+            Self::BytebufTailByte => ("bytebuf", "push"),
+            Self::BytebufTailFits => ("bytebuf", "tail_fits"),
+            Self::BytebufTailText => ("bytebuf", "put"),
             Self::CharUtf8Len => ("char", "utf8_len"),
             Self::DecimalByte => ("core_decimal", "field_byte"),
             Self::DecimalPrepare => ("core_decimal", "prepare"),
             Self::DecimalSize => ("core_decimal", "size"),
             Self::StringBoolText => ("string", "bool_text"),
             Self::StringByteLen => ("string", "byte_len"),
+            Self::StringAppendDecimal => ("string", "append_decimal"),
             Self::StringIntegerByte => ("string", "integer_byte"),
             Self::StringIntegerField => ("string", "integer_field"),
+            Self::StringIntegerTail => ("string", "integer_tail"),
             Self::StringIntegerSize => ("string", "integer_size"),
             Self::StringAlignedByte => ("string", "aligned_byte"),
             Self::StringPadding => ("string", "padding"),
@@ -116,6 +137,7 @@ pub const FORMAT_WRITERS: &[&str] = &[
     "write_char",
     "write_integer",
     "write_decimal",
+    "write_hex",
 ];
 
 impl<const RECORD_LOCAL: bool> Resolver<'_, '_, RECORD_LOCAL> {

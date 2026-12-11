@@ -278,8 +278,10 @@ Outcome: failure, primary cause `Fail("assert")` at 2:3.
   `bytebuf.append_within(mut out, data)` takes an ordinary byte slice and returns
   whether it fit. `bytebuf.within(mut out, room, f)` lends a scoped `bytebuf.Tail`
   to the `noalloc` callback `f`. If the spare capacity is less than `room`, it returns
-  `Error(ShortBuffer)` before calling `f`. The tail accepts `push`, `append` and
-  integer writes `put_le` and `put_be`. Each returns whether the entire write fit.
+  `Error(ShortBuffer)` before calling `f`. The tail accepts `push`, `append`, integer
+  writes `put_le` and `put_be`, and template writes `put`. Each returns whether the
+  entire write fit. `bytebuf.write(mut out, "...")` reserves the entire suffix and
+  appends it to a growing byte buffer.
   `put_uleb` and `put_sleb` write shortest-form LEB128. `put_quic_varint` and
   `put_ebml_vint` write shortest-form RFC 9000 integers and RFC 8794 raw VINT
   data. They return `Error(VarintOverflow)` without writing or latching
@@ -297,8 +299,7 @@ Outcome: failure, primary cause `Fail("assert")` at 2:3.
   length, capacity and charge; a static `s` is copied into newly admitted storage of capacity
   equal to its length; a refused copy has not taken `s`. `string.from_utf8` returns its
   argument when it is not UTF-8. `string.view_utf8(b)` checks the same UTF-8 rules and returns
-  a text view anchored to `b`, or `None` for invalid input; it is `noalloc`. `string.push_u64` appends `n` in ASCII decimal, with no sign
-  and no leading zeros (`0` for zero). `string.make_ascii_upper(mut s)` and
+  a text view anchored to `b`, or `None` for invalid input; it is `noalloc`. `string.make_ascii_upper(mut s)` and
   `string.make_ascii_lower(mut s)` change `a`–`z` to `A`–`Z`, or the reverse, in place, and
   leave every other byte as it is, so `s` keeps its length and stays UTF-8 with no second
   check. For an owned `s` they admit nothing and cannot fail. A static `s` is first copied

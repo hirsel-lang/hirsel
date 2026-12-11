@@ -28,7 +28,7 @@ fn edge(mut s: std.prop.Source) -> u64 {
 }
 
 fn show(n: u64, mut out: String) {
-    string.push_u64(mut out, n)
+    string.push(mut out, "\(n)")
 }
 
 fn ok(n: u64) -> Result[(), String] { Ok(()) }

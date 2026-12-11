@@ -354,11 +354,11 @@ fn emit(out: Stdout, recs: List[u64]) -> bool waits {{
   while i + 2 < list.len(recs) {{
     let mut line = string.new()
     string.push(mut line, "scope ")
-    string.push_u64(mut line, recs[i])
+    string.push(mut line, "\\(recs[i])")
     string.push(mut line, " ")
-    string.push_u64(mut line, recs[i + 1])
+    string.push(mut line, "\\(recs[i + 1])")
     string.push(mut line, " ")
-    string.push_u64(mut line, recs[i + 2])
+    string.push(mut line, "\\(recs[i + 2])")
     string.push(mut line, "\\n")
     let _ = stdout.write(out, line)
     if recs[i + 1] == {o3a} {{ good = false }}

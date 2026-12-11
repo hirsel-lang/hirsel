@@ -60,7 +60,8 @@ impl Cx<'_, '_, '_> {
         call: u32,
         n: NodeId,
     ) -> Value {
-        let (_, pieces) = self.prepare_literal(literal, string, call, true)?;
+        let fields = self.format_fields(literal, string, call, Sink::Stream)?;
+        let (_, pieces) = self.prepare_fields(literal, fields)?;
         let g = &self.p.fns[f];
         let result = g.result;
         let row = self.runtime_type(result, n)?;
@@ -73,6 +74,8 @@ impl Cx<'_, '_, '_> {
             let writer = match piece.render {
                 Render::Text | Render::Bool => None,
                 Render::Literal(_) => unreachable!("a stream prepares literal text as Text"),
+                Render::RawBytes => unreachable!("a stream does not render raw bytes"),
+                Render::HexBytes => Some("write_hex"),
                 Render::Aligned { .. } => Some("write_aligned"),
                 Render::Char => Some("write_char"),
                 Render::Integer { .. } => Some("write_integer"),

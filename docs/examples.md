@@ -30,7 +30,7 @@ fn put(out: Stdout, s: String) -> Result[(), AppError] waits {
 fn say(out: Stdout, label: String, n: u64) -> Result[(), AppError] waits {
   let mut buf = string.new()
   string.push(mut buf, label)
-  string.push_u64(mut buf, n)
+  string.push(mut buf, "\(n)")
   string.push(mut buf, "\n")
   put(out, buf)
 }
@@ -99,7 +99,7 @@ fn put(out: Stdout, s: String) -> Result[(), AppError] waits {
 fn say(out: Stdout, label: String, n: u64) -> Result[(), AppError] waits {
   let mut buf = string.new()
   string.push(mut buf, label)
-  string.push_u64(mut buf, n)
+  string.push(mut buf, "\(n)")
   string.push(mut buf, "\n")
   put(out, buf)
 }
@@ -168,7 +168,7 @@ fn put(out: Stdout, s: String) -> Result[(), AppError] waits {
 fn say(out: Stdout, label: String, n: u64) -> Result[(), AppError] waits {
   let mut buf = string.new()
   string.push(mut buf, label)
-  string.push_u64(mut buf, n)
+  string.push(mut buf, "\(n)")
   string.push(mut buf, "\n")
   put(out, buf)
 }
@@ -251,7 +251,7 @@ fn put(out: Stdout, s: String) -> Result[(), AppError] waits {
 fn say(out: Stdout, label: String, n: u64) -> Result[(), AppError] waits {
   let mut buf = string.new()
   string.push(mut buf, label)
-  string.push_u64(mut buf, n)
+  string.push(mut buf, "\(n)")
   string.push(mut buf, "\n")
   put(out, buf)
 }
@@ -380,7 +380,7 @@ fn put(out: Stdout, s: String) -> Result[(), AppError] waits {
 fn say(out: Stdout, label: String, n: u64) -> Result[(), AppError] waits {
   let mut buf = string.new()
   string.push(mut buf, label)
-  string.push_u64(mut buf, n)
+  string.push(mut buf, "\(n)")
   string.push(mut buf, "\n")
   put(out, buf)
 }
@@ -523,7 +523,7 @@ fn put(out: Stdout, s: String) -> Result[(), AppError] waits {
 fn say(out: Stdout, label: String, n: u64) -> Result[(), AppError] waits {
   let mut buf = string.new()
   string.push(mut buf, label)
-  string.push_u64(mut buf, n)
+  string.push(mut buf, "\(n)")
   string.push(mut buf, "\n")
   put(out, buf)
 }

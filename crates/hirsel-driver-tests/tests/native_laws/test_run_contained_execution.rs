@@ -422,11 +422,11 @@ fn trapped[R](take outcome: Result[Result[R, Causes], Capacity]) -> bool {
 @test
 fn fw17_contained_replays(f: Foreign[laws.Box], out: Stdout) -> Result[(), ()] waits {
     let mut s = string.from("FW17 ")
-    string.push_u64(mut s, native.spin(f, 1000))
+    string.push(mut s, "\(native.spin(f, 1000))")
     let mut b: Bytes = list.with_capacity(4)
     list.fill(mut b, 4, 0)
     string.push_char(mut s, ' ')
-    string.push_u64(mut s, native.fill(f, mut b))
+    string.push(mut s, "\(native.fill(f, mut b))")
     let grown = match (bound bytes 1048576 {
         native.grow(f, 1)
     }) {

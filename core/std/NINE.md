@@ -44,7 +44,7 @@ driver passes the input path relative to that Dir.
 - A named Capacity site is matched with `string.strip_prefix`, then `==` on the variant. The
   program builds `Capacity(requested: r, available: a)` itself; Capacity is a plain record. The
   site is logical, as in the corpus; no admission is forced.
-- Output: `string.new`, `string.push`, `string.push_u64`, then `stdout.write`.
+- Output: `string.new` and `string.push`, then `stdout.write`.
 - Checksum: `list.sum_bytes(string.as_bytes(out))`.
 - The acquire/release trace. The release lines are printed after the result lines, in the
   order the owners are actually cleaned. With no cells, a resource's `drop` cannot append to a
@@ -66,7 +66,7 @@ unreachable target.
 - `list.with_capacity` for adj, parent, queue and path; `list.fill` for the sentinel;
   `list.push`, including `list.push(mut adj[u], v)` on an indexed place
 - `list.len`, `list.get`; `list.reverse` for the walk back from the target
-- The path is printed with `string.push_u64` and `,` separators
+- The path is printed with interpolation and `,` separators
 - Unchanged by revision 3 apart from error conversion.
 
 ## files
@@ -248,7 +248,7 @@ live-node counts at each step.
 The contract fixes the shape; the implementation lane may leave these bodies for M2.
 
 - `list.first`, `list.last`, `list.insert`, `list.swap_remove`, `list.swap`, `list.truncate`
-- `string.push_i64`, `string.ends_with`, `string.strip_suffix`, `string.trim_ascii`,
+- `string.ends_with`, `string.strip_suffix`, `string.trim_ascii`,
   `string.clear`
 - `int.parse_int`, `float.parse32`, `float.is_finite`, `order.min`, `order.max`
 - `map.contains`; `set.contains`, `set.remove`

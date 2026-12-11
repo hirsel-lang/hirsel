@@ -42,8 +42,8 @@ fn installed_packed_std_members(work: &Path) {
     let compiler = hirsel_compiler_id::IDENTITY;
     let cli = work.join("install/hirsel");
     let installed = Installed::discover(&cli).unwrap().unwrap();
-    let caller = Identity::plain(DefPath::from_full("std@1/http_request/number").unwrap());
-    let core = Identity::plain(DefPath::from_full("core@1/int/radix_digits").unwrap());
+    let caller = Identity::plain(DefPath::from_full("std@1/float/shortest32").unwrap());
+    let core = Identity::plain(DefPath::from_full("core@1/core_ryu/shortest32").unwrap());
     let source = include_str!("installed_packed_std/main.hirsel");
     let manifest = include_str!("installed_packed_std/hirsel.hcfg");
     let installer = hirsel_pack::start_serving(hirsel_pack::config(
@@ -149,15 +149,15 @@ fn installed_packed_std_members(work: &Path) {
             site
         })
         .unwrap();
-        let std_source = fs::read_to_string("../../core/std/http_request.hirsel").unwrap();
+        let std_source = fs::read_to_string("../../core/std/float.hirsel").unwrap();
         let caller_line = std_source
             .lines()
-            .position(|line| line.contains("let digits_at = int.radix_digits"))
+            .position(|line| line.contains("core_ryu.shortest32(float.to_bits32(x))"))
             .unwrap()
             + 1;
         assert_eq!(
             packed_std_site(parsed.sites(), site),
-            ("@toolchain/std@1/http_request.hirsel", caller_line)
+            ("@toolchain/std@1/float.hirsel", caller_line)
         );
 
         if name == "second" {

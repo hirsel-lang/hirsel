@@ -11,6 +11,7 @@ impl Cx<'_, '_, '_> {
         total: ValueId,
         pieces: Vec<Piece>,
         dest: Option<(Value, NodeId)>,
+        sink: Sink,
         n: NodeId,
     ) -> Value {
         let byte = scalar(Scalar::U8);
@@ -44,12 +45,16 @@ impl Cx<'_, '_, '_> {
             let nonempty = self.list_compare(CompareOp::Ne, total, zero, n);
             self.list_branch(nonempty, reserve, ready, n);
             self.start(reserve);
-            self.format_call(
-                FormatFunction::StringReserve,
-                &[],
-                &[Some(header), Some(total)],
-                n,
-            );
+            if matches!(sink, Sink::Bytes) {
+                self.list_reserve_shared(byte, header, total, lists::Ask::Reserve, n)?;
+            } else {
+                self.format_call(
+                    FormatFunction::StringReserve,
+                    &[],
+                    &[Some(header), Some(total)],
+                    n,
+                );
+            }
             self.jump(ready, &[], n);
             self.start(ready);
         }
@@ -101,6 +106,13 @@ impl Cx<'_, '_, '_> {
                 );
                 self.jump(done, &[], site);
                 self.start(done);
+            } else if matches!(piece.render, Render::HexBytes) {
+                self.write_hex_chunks(piece, |cx, data, offset| {
+                    let start = cx
+                        .list_arith(ArithOp::Add, ArithMode::Wrapping, at, offset, site)
+                        .0;
+                    cx.copy_tail_bytes(header, start, data, site)
+                })?;
             } else {
                 // The padded renderer copies its text once. Scalar byte kernels
                 // retain the COPY boundaries of signs, punctuation and zero runs.

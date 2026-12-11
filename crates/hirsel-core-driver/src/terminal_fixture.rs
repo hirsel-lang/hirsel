@@ -46,9 +46,9 @@ match size {
 Some(TermSize(cols: c, rows: r)) => {
 let cols: u64 = int.widen(c)
 let rows: u64 = int.widen(r)
-string.push_u64(mut s, cols)
+string.push(mut s, "\(cols)")
 string.push(mut s, "x")
-string.push_u64(mut s, rows)
+string.push(mut s, "\(rows)")
 },
 None => string.push(mut s, "none"),
 }

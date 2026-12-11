@@ -1,5 +1,10 @@
 # Hirsel decisions
 
+- **2026-12-11 · G-140 Wave 2 M1.** Allow the core hooks `bytebuf.hex_chunk` and
+  `string.append_decimal` reached by the migrated Store interpolations. The
+  compiler emits these calls for byte-hex fields and single unsigned decimal
+  fields in `string.push`.
+
 - **2026-12-08 · 01-F7.** A field label selects a field, not an argument position; every live field is still supplied exactly once.
   Value constructors evaluate left to right and roll back completed operands in reverse evaluation order; finished layout, codec and drop order stay canonical.
   Wire-evolution defaults are decode-only, and a streaming writer still writes each field once at its final offset.

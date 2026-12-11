@@ -89,6 +89,7 @@ escaping for an enclosing protocol.
 
 `d` selects decimal, and `x` or `X` selects lower- or uppercase hex for an unsigned
 integer. A zero-prefixed width pads after the sign to the requested total width.
+`x` on `Bytes` or `Inline[u8, N]` emits two lowercase hex digits per byte.
 `.Nf` rounds a float to N fractional digits, ties to even. Text alignment `<N`,
 `>N` and `^N` pads with spaces to N Unicode scalars on the right, left or both
 sides respectively. Odd center padding puts the extra space on the right. A width
@@ -108,6 +109,12 @@ all bytes and paying the required copy debits. Failure before publication preser
 the old logical bytes. A successful reservation may have changed the capacity.
 A nonliteral operand uses ordinary string copy. A user-defined function of the
 same name has ordinary call behavior.
+
+`bytebuf.write(mut out, literal)` applies the same reservation and publication
+rules to `Bytes`. `bytebuf.put(tail, literal)` checks the whole suffix against the
+room lent by `bytebuf.within`, latches `ShortBuffer` and returns false if it does
+not fit, and uses no allocation for rendering. These two sinks also accept an
+unformatted `Bytes` field, copying its bytes in order.
 
 `std.format.write(mut w, literal)?` takes a text literal at a direct call and
 streams its prepared pieces to the supplied `std.io.Out` without allocating

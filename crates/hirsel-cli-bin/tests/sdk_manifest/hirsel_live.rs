@@ -149,7 +149,7 @@ fn serve_live(clock: Clock, random: Random, tasks: Tasks, net: Net, out: Stdout,
         fail("fixture started without listening address")
     }
     let mut line = string.from("")
-    string.push_u64(mut line, int.widen(bound_addr.port))
+    string.push(mut line, "\((int.widen(bound_addr.port): u64))")
     string.push(mut line, "\n")
     result.unwrap(stdout.write_bytes(out, string.as_bytes(line)))
     let mut buf: Bytes = list.with_capacity(16u64)

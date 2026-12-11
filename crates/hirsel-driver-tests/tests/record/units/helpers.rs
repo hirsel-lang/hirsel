@@ -210,7 +210,7 @@ type Nap { clock: Clock, until: u64 }
 fn boom(take n: u64) -> u64 {
     let mut m = string.with_capacity(40)
     string.push(mut m, "boom ")
-    string.push_u64(mut m, n)
+    string.push(mut m, "\(n)")
     fail(take m)
 }
 

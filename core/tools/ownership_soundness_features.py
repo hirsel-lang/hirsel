@@ -28,11 +28,11 @@ fn expect(out: Stdout, tag: u64, got: u64, want: u64) -> u64 waits {
   if got != want {
     let mut line = string.new()
     string.push(mut line, "oracle ")
-    string.push_u64(mut line, tag)
+    string.push(mut line, "\\(tag)")
     string.push(mut line, " ")
-    string.push_u64(mut line, got)
+    string.push(mut line, "\\(got)")
     string.push(mut line, " ")
-    string.push_u64(mut line, want)
+    string.push(mut line, "\\(want)")
     string.push(mut line, "\\n")
     let _ = stdout.write(out, line)
   }

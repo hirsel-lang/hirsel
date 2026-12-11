@@ -26,7 +26,7 @@ pub(crate) const FN_CORE_BUILTIN_INTRINSIC: u32 = 1 << 15;
 pub(crate) const FN_CORE_PREFETCH: u32 = 1 << 16;
 pub(crate) const FN_CORE_SORT_ORDERED_COMPARISON: u32 = 1 << 17;
 pub(crate) const FN_CORE_STRING_FROM: u32 = 1 << 18;
-pub(crate) const FN_CORE_STRING_PUSH: u32 = 1 << 19;
+pub(crate) const FN_CORE_TEMPLATE_SINK: u32 = 1 << 19;
 pub(crate) const FN_STD_CODEC_OF: u32 = 1 << 20;
 pub(crate) const FN_STD_KEY_CODEC_OF: u32 = 1 << 21;
 pub(crate) const FN_CORE_ASSERT: u32 = 1 << 22;
@@ -99,7 +99,9 @@ impl Program<'_> {
                     ("option" | "result", "unwrap") => flags |= FN_CORE_UNWRAP,
                     ("core", "fail") => flags |= FN_CORE_FAIL,
                     ("string", "from") => flags |= FN_CORE_STRING_FROM,
-                    ("string", "push") => flags |= FN_CORE_STRING_PUSH,
+                    ("string", "push") | ("bytebuf", "write" | "put") => {
+                        flags |= FN_CORE_TEMPLATE_SINK
+                    }
                     ("list", "sort_ordered_comparison") => flags |= FN_CORE_SORT_ORDERED_COMPARISON,
                     ("list", "sort_stable") => flags |= FN_CORE_SORT_STABLE,
                     _ => {}
