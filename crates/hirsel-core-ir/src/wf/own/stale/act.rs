@@ -174,6 +174,7 @@ impl Own<'_> {
                     })?;
                 }
             }
+            Act::ViewCall(arg) => kill(now, s.view_calls.get(&arg).map_or(&[], |x| x)),
             _ => {}
         }
         Ok(())

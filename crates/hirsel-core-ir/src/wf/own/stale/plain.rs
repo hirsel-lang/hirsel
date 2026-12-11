@@ -25,7 +25,12 @@ impl Stale {
                     .chain(x.cased.iter().map(|&(_, b)| b)),
             );
         }
-        for x in self.begins.values().chain(self.escapes.values()) {
+        for x in self
+            .begins
+            .values()
+            .chain(self.escapes.values())
+            .chain(self.view_calls.values())
+        {
             mark(&mut x.iter().copied());
         }
         for (clears, moves) in self.edges.values() {

@@ -189,32 +189,10 @@ pub fn share_slots(b: &mut Body, signatures: &[Signature]) {
     let from = provenance(b, signatures);
     let mut escapes = escaping(b, signatures, &from, Loans::Escape, 0);
     needed::preserve_guards(b, &from, &mut escapes);
+    needed::preserve_fills(b, signatures, &from, &mut escapes);
     for address in b.frame_obligations() {
         if let AddressBase::Slot(slot) = b.addresses[address.index()].base {
             escapes[slot.index()] = true;
-        }
-    }
-    for inst in &b.insts {
-        // A `lend` copy's destination is valid only while its source is, and the
-        // ownership check reads every place in its slot as the source's place too
-        // (`Transfer::Lend`): both slots keep their own homes.
-        let kept = match *inst {
-            Inst::Carrier {
-                to,
-                kind: CarrierKind::Slice { .. },
-            } => [to, to],
-            Inst::Copy {
-                to,
-                from: source,
-                transfer: Transfer::Lend,
-                ..
-            } => [source, to],
-            _ => continue,
-        };
-        for &slot in kept.iter().flat_map(|a| &from[b.values.len() + a.index()]) {
-            if (slot as usize) < k {
-                escapes[slot as usize] = true;
-            }
         }
     }
     // Candidates: slots that keep no address past the body and have a partner of
@@ -426,17 +404,17 @@ fn escaping(
             Inst::Carrier { kind, .. } => {
                 match kind {
                     CarrierKind::Frame { storage, .. } => mark(n + storage.index()),
-                    CarrierKind::Slice { from, .. } => mark(n + from.index()),
+                    CarrierKind::Slice { from, .. }
+                    | CarrierKind::Column { from, .. }
+                    | CarrierKind::MapGroups { from }
+                    | CarrierKind::LocatorWindow { from }
+                    | CarrierKind::FrozenView { from } => mark(n + from.index()),
                     CarrierKind::Empty
                     | CarrierKind::MapStrongEmpty
                     | CarrierKind::Static { .. }
                     | CarrierKind::StaticLocator { .. }
                     | CarrierKind::StaticComputed { .. }
                     | CarrierKind::Block { .. }
-                    | CarrierKind::Column { .. }
-                    | CarrierKind::MapGroups { .. }
-                    | CarrierKind::LocatorWindow { .. }
-                    | CarrierKind::FrozenView { .. }
                     | CarrierKind::DescriptorIdentity { .. }
                     | CarrierKind::DescriptorRevision { .. } => {}
                 }

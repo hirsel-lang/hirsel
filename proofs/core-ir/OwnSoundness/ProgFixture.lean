@@ -5999,6 +5999,142 @@ set_option maxRecDepth 100000 in
 theorem «a_region_block_dies_with_its_region».«open_region».accepted : Accepted «a_region_block_dies_with_its_region».«open_region» :=
   ⟨«a_region_block_dies_with_its_region».«open_region».start, by decide +kernel⟩
 
+/-- `a_borrow_behind_a_box_is_stale_across_a_view_call/live_before_view_call`: accepted. -/
+def «a_borrow_behind_a_box_is_stale_across_a_view_call».«live_before_view_call» : Prog where
+  slots := 2
+  roots := 2
+  views := []
+  joins := []
+  under := fun _ => []
+  names := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨0, [(0, 0, 0)], false⟩]
+    | 13 => [⟨0, [(0, 0, 0)], false⟩]
+    | 5 => [⟨1, [], false⟩]
+    | 15 => [⟨1, [(0, 0, 0)], false⟩]
+    | 8 => [⟨1, [(0, 0, 0), (2, 1, 0)], false⟩]
+    | _ => []
+  base := fun _ => none
+  sole := fun p => [⟨0, [], false⟩, ⟨1, [], false⟩].contains p
+  tracked := [⟨0, [], false⟩]
+  cells := [.pair ⟨0, [], false⟩ none]
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.define 1], none, false⟩,
+    ], .other [] [⟨1, [], []⟩, ⟨7, [], []⟩]⟩,
+    ⟨[
+      ⟨[.define 9], none, false⟩,
+    ], .other [] [⟨2, [], []⟩, ⟨6, [], []⟩]⟩,
+    ⟨[
+      ⟨[.begin 0], none, false⟩,
+      ⟨[.begin 1], none, false⟩,
+      ⟨[.consume 9, .write 2], none, false⟩,
+      ⟨[.write 3], none, false⟩,
+      ⟨[.consume 1, .write 1], none, false⟩,
+      ⟨[.use 4, .use 13], none, false⟩,
+      ⟨[.use 7], none, false⟩,
+    ], .other [] [⟨3, [], []⟩, ⟨5, [], []⟩]⟩,
+    ⟨[
+      ⟨[.use 4, .use 13, .write 5], none, false⟩,
+      ⟨[.use 8], none, false⟩,
+    ], .other [] [⟨4, [], []⟩, ⟨5, [], []⟩]⟩,
+    ⟨[
+      ⟨[.use 6, .use 15], none, false⟩,
+      ⟨[.use 0], none, false⟩,
+      ⟨[.drop 0], none, true⟩,
+      ⟨[.dead 1], none, false⟩,
+      ⟨[.dead 0], none, false⟩,
+    ], .other [] []⟩,
+    ⟨[
+      ⟨[.drop 0], none, true⟩,
+      ⟨[.dead 1], none, false⟩,
+      ⟨[.dead 0], none, false⟩,
+    ], .other [] []⟩,
+    ⟨[
+      ⟨[.consume 1], none, false⟩,
+    ], .other [] []⟩,
+    ⟨[
+    ], .other [] []⟩,
+  ]
+  owned := [1, 9]
+  nulls := [3, 11]
+
+/-- `solve`'s block start states. -/
+def «a_borrow_behind_a_box_is_stale_across_a_view_call».«live_before_view_call».start : Nat → Option AState := table «a_borrow_behind_a_box_is_stale_across_a_view_call».«live_before_view_call» [
+    some ⟨[3], [], [], [false], [], []⟩,
+    some ⟨[3], [], [], [false], [], []⟩,
+    some ⟨[3], [], [], [false], [], []⟩,
+    some ⟨[3], [], [], [false], [1, 9], []⟩,
+    some ⟨[3], [], [], [false], [1, 9], []⟩,
+    some ⟨[3], [], [], [false], [1, 9], []⟩,
+    some ⟨[3], [], [], [false], [], []⟩,
+    some ⟨[3], [], [], [false], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «a_borrow_behind_a_box_is_stale_across_a_view_call».«live_before_view_call».accepted : Accepted «a_borrow_behind_a_box_is_stale_across_a_view_call».«live_before_view_call» :=
+  ⟨«a_borrow_behind_a_box_is_stale_across_a_view_call».«live_before_view_call».start, by decide +kernel⟩
+
+/-- `a_borrow_behind_a_box_is_stale_across_a_view_call/direct_slice_survives_view_call`: accepted. -/
+def «a_borrow_behind_a_box_is_stale_across_a_view_call».«direct_slice_survives_view_call» : Prog where
+  slots := 1
+  roots := 2
+  views := [true]
+  joins := []
+  under := fun
+    | 0 => [⟨1, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨1, [], false⟩]
+    | 1 => [⟨0, [], false⟩]
+    | 7 => [⟨0, [(0, 0, 0)], false⟩]
+    | 3 => [⟨1, [(0, 0, 0), (2, 1, 0)], false⟩]
+    | 4 => [⟨0, [(0, 0, 0), (2, 1, 0)], false⟩]
+    | _ => []
+  base := fun
+    | 0 => some (0, ⟨[], false⟩)
+    | 3 => some (0, ⟨[(0, 0, 0), (2, 1, 0)], false⟩)
+    | _ => none
+  sole := fun p => [⟨0, [], false⟩].contains p
+  tracked := []
+  cells := []
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.begin 0], none, false⟩,
+      ⟨[.use 3], none, false⟩,
+    ], .other [] [⟨1, [], []⟩, ⟨3, [], []⟩]⟩,
+    ⟨[
+      ⟨[.use 0, .write 1], none, false⟩,
+      ⟨[.use 0], none, false⟩,
+      ⟨[.use 4], none, false⟩,
+    ], .other [] [⟨2, [], []⟩, ⟨3, [], []⟩]⟩,
+    ⟨[
+      ⟨[.use 2, .use 7], none, false⟩,
+      ⟨[.dead 0], none, false⟩,
+    ], .other [] []⟩,
+    ⟨[
+      ⟨[.dead 0], none, false⟩,
+    ], .other [] []⟩,
+  ]
+  owned := []
+  nulls := []
+
+/-- `solve`'s block start states. -/
+def «a_borrow_behind_a_box_is_stale_across_a_view_call».«direct_slice_survives_view_call».start : Nat → Option AState := table «a_borrow_behind_a_box_is_stale_across_a_view_call».«direct_slice_survives_view_call» [
+    some ⟨[], [], [], [], [], []⟩,
+    some ⟨[], [], [], [], [], []⟩,
+    some ⟨[], [], [], [], [], []⟩,
+    some ⟨[], [], [], [], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «a_borrow_behind_a_box_is_stale_across_a_view_call».«direct_slice_survives_view_call».accepted : Accepted «a_borrow_behind_a_box_is_stale_across_a_view_call».«direct_slice_survives_view_call» :=
+  ⟨«a_borrow_behind_a_box_is_stale_across_a_view_call».«direct_slice_survives_view_call».start, by decide +kernel⟩
+
 /-- `joined_slice_hold_in_loop_checks_only_the_active_arm/valid_loop_join`: accepted. -/
 def «joined_slice_hold_in_loop_checks_only_the_active_arm».«valid_loop_join» : Prog where
   slots := 2
@@ -8150,6 +8286,207 @@ set_option maxRecDepth 100000 in
 theorem «a_drop_through_a_join_reads_what_the_join_is_bound_to».«rewritten».accepted : Accepted «a_drop_through_a_join_reads_what_the_join_is_bound_to».«rewritten» :=
   ⟨«a_drop_through_a_join_reads_what_the_join_is_bound_to».«rewritten».start, by decide +kernel⟩
 
+/-- `a_rows_borrow_words_are_proven_apart_where_they_are_filled/ro_overlap`: accepted. -/
+def «a_rows_borrow_words_are_proven_apart_where_they_are_filled».«ro_overlap» : Prog where
+  slots := 2
+  roots := 4
+  views := [false, false]
+  joins := []
+  under := fun
+    | 0 => [⟨2, [], false⟩]
+    | 1 => [⟨3, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨2, [], false⟩]
+    | 1 => [⟨3, [], false⟩]
+    | 2 => [⟨0, [], false⟩]
+    | 3 => [⟨1, [], false⟩]
+    | 4 => [⟨1, [(0, 0, 0)], false⟩]
+    | 5 => [⟨1, [(0, 1, 0)], false⟩]
+    | _ => []
+  base := fun
+    | 0 => some (0, ⟨[], false⟩)
+    | 1 => some (1, ⟨[], false⟩)
+    | _ => none
+  sole := fun p => [⟨0, [], false⟩].contains p
+  tracked := []
+  cells := []
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.begin 0], none, false⟩,
+      ⟨[.begin 1], none, false⟩,
+      ⟨[.use 0, .write 2], none, false⟩,
+      ⟨[.point 0 (.slot 0)], none, false⟩,
+      ⟨[.write 4], none, false⟩,
+      ⟨[.live 0, .write 5], none, false⟩,
+    ], .other [] [⟨1, [], []⟩]⟩,
+    ⟨[
+      ⟨[.use 3], none, false⟩,
+      ⟨[.dead 1], none, false⟩,
+      ⟨[.dead 0], none, false⟩,
+    ], .other [] []⟩,
+  ]
+  owned := []
+  nulls := []
+  refs := [[.slot 0]]
+
+/-- `solve`'s block start states. -/
+def «a_rows_borrow_words_are_proven_apart_where_they_are_filled».«ro_overlap».start : Nat → Option AState := table «a_rows_borrow_words_are_proven_apart_where_they_are_filled».«ro_overlap» [
+    some ⟨[], [], [], [], [], []⟩,
+    some ⟨[], [], [], [], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «a_rows_borrow_words_are_proven_apart_where_they_are_filled».«ro_overlap».accepted : Accepted «a_rows_borrow_words_are_proven_apart_where_they_are_filled».«ro_overlap» :=
+  ⟨«a_rows_borrow_words_are_proven_apart_where_they_are_filled».«ro_overlap».start, by decide +kernel⟩
+
+/-- `a_rows_borrow_words_are_proven_apart_where_they_are_filled/mut_one_hop_apart`: accepted. -/
+def «a_rows_borrow_words_are_proven_apart_where_they_are_filled».«mut_one_hop_apart» : Prog where
+  slots := 2
+  roots := 4
+  views := [false, false]
+  joins := []
+  under := fun
+    | 0 => [⟨2, [], false⟩]
+    | 1 => [⟨3, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨2, [], false⟩]
+    | 1 => [⟨3, [], false⟩]
+    | 2 => [⟨0, [], false⟩]
+    | 3 => [⟨1, [], false⟩]
+    | 4 => [⟨1, [(0, 0, 0)], false⟩]
+    | 5 => [⟨1, [(0, 1, 0)], false⟩]
+    | _ => []
+  base := fun
+    | 0 => some (0, ⟨[], false⟩)
+    | 1 => some (1, ⟨[], false⟩)
+    | _ => none
+  sole := fun p => [⟨0, [], false⟩].contains p
+  tracked := []
+  cells := []
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.begin 0], none, false⟩,
+      ⟨[.begin 1], none, false⟩,
+      ⟨[.use 0, .write 2], none, false⟩,
+      ⟨[.point 0 (.slot 0)], none, false⟩,
+      ⟨[.write 4], none, false⟩,
+      ⟨[.live 0, .write 5], none, false⟩,
+    ], .other [] [⟨1, [], []⟩]⟩,
+    ⟨[
+      ⟨[.use 3], none, false⟩,
+      ⟨[.dead 1], none, false⟩,
+      ⟨[.dead 0], none, false⟩,
+    ], .other [] []⟩,
+  ]
+  owned := []
+  nulls := []
+  refs := [[.slot 0]]
+
+/-- `solve`'s block start states. -/
+def «a_rows_borrow_words_are_proven_apart_where_they_are_filled».«mut_one_hop_apart».start : Nat → Option AState := table «a_rows_borrow_words_are_proven_apart_where_they_are_filled».«mut_one_hop_apart» [
+    some ⟨[], [], [], [], [], []⟩,
+    some ⟨[], [], [], [], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «a_rows_borrow_words_are_proven_apart_where_they_are_filled».«mut_one_hop_apart».accepted : Accepted «a_rows_borrow_words_are_proven_apart_where_they_are_filled».«mut_one_hop_apart» :=
+  ⟨«a_rows_borrow_words_are_proven_apart_where_they_are_filled».«mut_one_hop_apart».start, by decide +kernel⟩
+
+/-- `a_mut_argument_cannot_overlap_a_view_in_another_arguments_row/slice_apart`: accepted. -/
+def «a_mut_argument_cannot_overlap_a_view_in_another_arguments_row».«slice_apart» : Prog where
+  slots := 1
+  roots := 3
+  views := [false, false]
+  joins := []
+  under := fun
+    | 0 => [⟨1, [], false⟩]
+    | 1 => [⟨2, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨1, [], false⟩]
+    | 1 => [⟨2, [], false⟩]
+    | 2 => [⟨0, [], false⟩]
+    | _ => []
+  base := fun
+    | 0 => some (0, ⟨[], false⟩)
+    | 1 => some (1, ⟨[], false⟩)
+    | _ => none
+  sole := fun p => [⟨0, [], false⟩].contains p
+  tracked := []
+  cells := []
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.begin 0], none, false⟩,
+      ⟨[.use 1, .write 2], none, false⟩,
+      ⟨[.use 0, .write 0, .use 2], none, false⟩,
+      ⟨[.dead 0], none, false⟩,
+    ], .other [] []⟩,
+  ]
+  owned := []
+  nulls := []
+
+/-- `solve`'s block start states. -/
+def «a_mut_argument_cannot_overlap_a_view_in_another_arguments_row».«slice_apart».start : Nat → Option AState := table «a_mut_argument_cannot_overlap_a_view_in_another_arguments_row».«slice_apart» [
+    some ⟨[], [], [], [], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «a_mut_argument_cannot_overlap_a_view_in_another_arguments_row».«slice_apart».accepted : Accepted «a_mut_argument_cannot_overlap_a_view_in_another_arguments_row».«slice_apart» :=
+  ⟨«a_mut_argument_cannot_overlap_a_view_in_another_arguments_row».«slice_apart».start, by decide +kernel⟩
+
+/-- `a_mut_argument_cannot_overlap_a_view_in_another_arguments_row/lend_apart`: accepted. -/
+def «a_mut_argument_cannot_overlap_a_view_in_another_arguments_row».«lend_apart» : Prog where
+  slots := 1
+  roots := 3
+  views := [false, false]
+  joins := []
+  under := fun
+    | 0 => [⟨1, [], false⟩]
+    | 1 => [⟨2, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨1, [], false⟩]
+    | 1 => [⟨2, [], false⟩]
+    | 2 => [⟨0, [], false⟩]
+    | 3 => [⟨0, [(0, 0, 0)], false⟩]
+    | _ => []
+  base := fun
+    | 0 => some (0, ⟨[], false⟩)
+    | 1 => some (1, ⟨[], false⟩)
+    | _ => none
+  sole := fun p => [⟨0, [], false⟩].contains p
+  tracked := []
+  cells := []
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.begin 0], none, false⟩,
+      ⟨[.use 1, .write 3], none, false⟩,
+      ⟨[.use 0, .write 0, .use 2], none, false⟩,
+      ⟨[.dead 0], none, false⟩,
+    ], .other [] []⟩,
+  ]
+  owned := []
+  nulls := []
+
+/-- `solve`'s block start states. -/
+def «a_mut_argument_cannot_overlap_a_view_in_another_arguments_row».«lend_apart».start : Nat → Option AState := table «a_mut_argument_cannot_overlap_a_view_in_another_arguments_row».«lend_apart» [
+    some ⟨[], [], [], [], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «a_mut_argument_cannot_overlap_a_view_in_another_arguments_row».«lend_apart».accepted : Accepted «a_mut_argument_cannot_overlap_a_view_in_another_arguments_row».«lend_apart» :=
+  ⟨«a_mut_argument_cannot_overlap_a_view_in_another_arguments_row».«lend_apart».start, by decide +kernel⟩
+
 /-! ## Bodies the model does not decide
 
 * `ownership_rejects_dead_anchor_and_escaping_local_returns/escape_ptr`: refused by a check the model does not have: b0: v1: returns a pointer into local slot s0
@@ -8204,6 +8541,7 @@ theorem «a_drop_through_a_join_reads_what_the_join_is_bound_to».«rewritten».
 * `a_view_carrier_dies_with_its_block/write_closed_buffer`: refused by a check the model does not have: b1: a1: writes through a word that may hold a stale borrow
 * `a_freed_block_does_not_leave_in_a_view/freed_out`: refused by a check the model does not have: b1: leaves a view of a block given up in a place the caller keeps
 * `a_region_block_dies_with_its_region/closed_region`: refused by a check the model does not have: b1: a1: reads a word that may hold a stale borrow
+* `a_borrow_behind_a_box_is_stale_across_a_view_call/stale_after_view_call`: refused by a check the model does not have: b4: a6: reads a word that may hold a stale borrow
 * `joined_slice_hold_in_loop_checks_only_the_active_arm/dropped_before_join`: refused by a check the model does not have: b5: a3: reads a word that may hold a stale borrow
 * `joined_two_slice_arms_in_loop_preserve_soundness/stale_first_slice`: refused by a check the model does not have: b6: a7: reads a word that may hold a stale borrow
 * `joined_pointer_armed_after_join_still_detects_stale_borrow/armed_after_join`: refused by a check the model does not have: b4: a5: reads a word that may hold a stale borrow
@@ -8262,6 +8600,13 @@ theorem «a_drop_through_a_join_reads_what_the_join_is_bound_to».«rewritten».
 * `replacing_a_frame_view_ends_its_old_borrow/stale_2`: names byte windows; the model's places overlap by prefix only
 * `replacing_a_frame_view_ends_its_old_borrow/stale_3`: names byte windows; the model's places overlap by prefix only
 * `replacing_a_frame_view_ends_its_old_borrow/stale_4`: names byte windows; the model's places overlap by prefix only
+* `a_rows_borrow_words_are_proven_apart_where_they_are_filled/apart`: more than one function checks its borrows
+* `a_rows_borrow_words_are_proven_apart_where_they_are_filled/one`: refused before the analysis has tables: b1: v3: the row's borrow words [(0, 0, 0)] and [(0, 1, 0)] may point at one place
+* `a_rows_borrow_words_are_proven_apart_where_they_are_filled/apart_2`: more than one function checks its borrows
+* `a_rows_borrow_words_are_proven_apart_where_they_are_filled/one_2`: refused before the analysis has tables: b1: v3: the row's borrow words [(0, 1, 0)] and [(0, 0, 0)] may point at one place
+* `a_rows_borrow_words_are_proven_apart_where_they_are_filled/mut_one_hop_overlap`: refused before the analysis has tables: b1: a3: the row's borrow words [(0, 0, 0)] and [(0, 1, 0)] may point at one place
+* `a_mut_argument_cannot_overlap_a_view_in_another_arguments_row/slice_overlap`: refused before the analysis has tables: a0: a mut place overlaps argument 1
+* `a_mut_argument_cannot_overlap_a_view_in_another_arguments_row/lend_overlap`: refused before the analysis has tables: a0: a mut place overlaps argument 1
 -/
 
 /-! ## Each fault, reached alone -/
@@ -8475,6 +8820,8 @@ theorem verdicts :
     Accepted «a_view_carrier_dies_with_its_block».«write_live_buffer» ∧
     Accepted «a_freed_block_does_not_leave_in_a_view».«leaked_out» ∧
     Accepted «a_region_block_dies_with_its_region».«open_region» ∧
+    Accepted «a_borrow_behind_a_box_is_stale_across_a_view_call».«live_before_view_call» ∧
+    Accepted «a_borrow_behind_a_box_is_stale_across_a_view_call».«direct_slice_survives_view_call» ∧
     Accepted «joined_slice_hold_in_loop_checks_only_the_active_arm».«valid_loop_join» ∧
     refuses «joined_slice_hold_in_loop_checks_only_the_active_arm».«dropped_after_join» «joined_slice_hold_in_loop_checks_only_the_active_arm».«dropped_after_join».start 5 = true ∧
     ¬ Accepted «joined_slice_hold_in_loop_checks_only_the_active_arm».«dropped_after_join» ∧
@@ -8522,6 +8869,10 @@ theorem verdicts :
     ¬ Accepted «a_drop_through_a_join_follows_the_flag_of_the_join_moved_into_it».«kept» ∧
     refuses «a_drop_through_a_join_reads_what_the_join_is_bound_to».«bound» «a_drop_through_a_join_reads_what_the_join_is_bound_to».«bound».start 3 = true ∧
     Accepted «a_drop_through_a_join_reads_what_the_join_is_bound_to».«rewritten» ∧
+    Accepted «a_rows_borrow_words_are_proven_apart_where_they_are_filled».«ro_overlap» ∧
+    Accepted «a_rows_borrow_words_are_proven_apart_where_they_are_filled».«mut_one_hop_apart» ∧
+    Accepted «a_mut_argument_cannot_overlap_a_view_in_another_arguments_row».«slice_apart» ∧
+    Accepted «a_mut_argument_cannot_overlap_a_view_in_another_arguments_row».«lend_apart» ∧
     ∀ f : Fault, ∃ P : Prog, Reachable P (.fault f) :=
   ⟨«ownership_rejects_a_drop_repeated_on_its_failure_edge».«once».accepted,
     «ownership_rejects_a_drop_repeated_on_its_failure_edge».«twice».refused,
@@ -8679,6 +9030,8 @@ theorem verdicts :
     «a_view_carrier_dies_with_its_block».«write_live_buffer».accepted,
     «a_freed_block_does_not_leave_in_a_view».«leaked_out».accepted,
     «a_region_block_dies_with_its_region».«open_region».accepted,
+    «a_borrow_behind_a_box_is_stale_across_a_view_call».«live_before_view_call».accepted,
+    «a_borrow_behind_a_box_is_stale_across_a_view_call».«direct_slice_survives_view_call».accepted,
     «joined_slice_hold_in_loop_checks_only_the_active_arm».«valid_loop_join».accepted,
     «joined_slice_hold_in_loop_checks_only_the_active_arm».«dropped_after_join».refused,
     «joined_slice_hold_in_loop_checks_only_the_active_arm».«dropped_after_join».rejected,
@@ -8726,6 +9079,10 @@ theorem verdicts :
     «a_drop_through_a_join_follows_the_flag_of_the_join_moved_into_it».«kept».rejected,
     «a_drop_through_a_join_reads_what_the_join_is_bound_to».«bound».refused,
     «a_drop_through_a_join_reads_what_the_join_is_bound_to».«rewritten».accepted,
+    «a_rows_borrow_words_are_proven_apart_where_they_are_filled».«ro_overlap».accepted,
+    «a_rows_borrow_words_are_proven_apart_where_they_are_filled».«mut_one_hop_apart».accepted,
+    «a_mut_argument_cannot_overlap_a_view_in_another_arguments_row».«slice_apart».accepted,
+    «a_mut_argument_cannot_overlap_a_view_in_another_arguments_row».«lend_apart».accepted,
     every_fault_has_canary⟩
 
 end Hirsel.CoreIR.Own.Fixture

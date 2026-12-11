@@ -298,3 +298,305 @@ fn f2 = n2 g2 extern
         );
     }
 }
+
+/// Bug (COREIR-OWNERSHIP R5, O2, "D5"): a callee reads two borrow words of a row
+/// it is handed as pointing apart, as a `scoped fn`'s code reads its environment,
+/// and nobody proved it. The body that fills the row proves it when the row leaves
+/// its sight:
+/// - two bare pointer words to one slot are refused;
+/// - a `View` field beside a pointer word to the same list is refused;
+/// - two read-only `view ptr` captures (e.g. a value and a view into it) may
+///   overlap under O2;
+/// - a `borrow mut` capture beside a `view ptr` to a slot holding a slice of the
+///   same list is refused by transitive reach (O2 one-hop gap).
+#[test]
+pub(super) fn a_rows_borrow_words_are_proven_apart_where_they_are_filled() {
+    let words = |second: &str| {
+        format!(
+            r#"core v1
+type t0 = scoped "p@0/m/Env" {{ c0: ptr p0, c1: ptr p0 }}
+pointee p0 = place u64
+pointee p1 = place t0
+sig g0 = () -> (u64)
+sig g1 = (borrow view p1) -> (u64)
+sig g2 = (&mut u64, &mut u64) -> (u64)
+inst n0 = p@0/m/fill [] []
+inst n1 = p@0/m/body [] []
+inst n2 = p@0/m/write [] []
+fn f0 = n0 g0 {{
+  slot s0 = u64
+  slot s1 = u64
+  slot s2 = t0
+  addr a0 = s0 : u64
+  addr a1 = s1 : u64
+  addr a2 = s2 : t0
+  addr a3 = a2 field 0 : ptr p0
+  addr a4 = a2 field 1 : ptr p0
+b0:
+  live s0
+  live s1
+  live s2
+  address a0
+  address a1
+  v0: u64 = const 5
+  store a0, v0
+  store a1, v0
+  v1: ptr p0 = pointer a0
+  v2: ptr p0 = pointer {second}
+  address a2
+  address a3
+  address a4
+  store a3, v1
+  store a4, v2
+  v3: ptr p1 = pointer a2
+  jump b1
+b1:
+  v4: u64 = call f1 g1 (v3)
+  dead s2
+  dead s1
+  dead s0
+  return v4
+}}
+fn f1 = n1 g1 {{
+  addr a0 = v0 field 0 : ptr p0
+  addr a1 = v0 field 1 : ptr p0
+  addr a2 = v1 : u64
+  addr a3 = v2 : u64
+b0(v0: ptr p1):
+  address a0
+  v1: ptr p0 = read a0
+  address a1
+  v2: ptr p0 = read a1
+  address a2
+  address a3
+  v3: u64 = call f2 g2 (&a2, &a3)
+  return v3
+}}
+fn f2 = n2 g2 {{
+  addr a0 = v0 : u64
+  addr a1 = v1 : u64
+b0(v0: ptr p0, v1: ptr p0):
+  address a0
+  address a1
+  v2: u64 = const 7
+  store a0, v2
+  v3: u64 = read a1
+  return v3
+}}
+"#
+        )
+    };
+    let view = |second: &str| {
+        format!(
+            r#"core v1
+type t0 = own "p@0/m/List" {{ items: seq u64 }}
+type t1 = scoped "p@0/m/Pair" {{ v: view seq u64, p: ptr p0 }}
+pointee p0 = place t0
+pointee p1 = place t1
+sig g0 = (&mut t0, &mut t0) -> ()
+sig g1 = (borrow view p1) -> ()
+sig g2 = (&mut t0, &view t0) -> ()
+inst n0 = p@0/m/fill [] []
+inst n1 = p@0/m/body [] []
+inst n2 = p@0/m/touch [] []
+fn f0 = n0 g0 {{
+  slot s0 = t1
+  addr a0 = v0 : t0
+  addr a1 = v1 : t0
+  addr a2 = s0 : t1
+  addr a3 = a2 field 0 : t0
+  addr a4 = a2 field 1 : ptr p0
+b0(v0: ptr p0, v1: ptr p0):
+  live s0
+  address a0
+  address a1
+  address a2
+  address a3
+  copy a3, a0, whole lend
+  v2: ptr p0 = pointer {second}
+  address a4
+  store a4, v2
+  v3: ptr p1 = pointer a2
+  jump b1
+b1:
+  call f1 g1 (v3)
+  dead s0
+  return
+}}
+fn f1 = n1 g1 {{
+  addr a0 = v0 field 1 : ptr p0
+  addr a1 = v1 : t0
+  addr a2 = v0 field 0 : t0
+b0(v0: ptr p1):
+  address a0
+  v1: ptr p0 = read a0
+  address a1
+  address a2
+  call f2 g2 (&a1, &a2)
+  return
+}}
+fn f2 = n2 g2 extern
+"#
+        )
+    };
+    // O2: two read-only `view ptr` captures of a value and a view into it may
+    // overlap, whereas a `borrow mut` capture beside a `view ptr` to a slot
+    // holding a slice of the same list is refused by transitive reach.
+    let one_hop = |first_field: &str, second: &str| {
+        format!(
+            r#"core v1
+type t0 = own "p@0/m/List" {{ items: seq u64 }}
+type t1 = scoped "p@0/m/Span" {{ data: view seq u64 }}
+type t2 = scoped "p@0/m/Env" {{ list: {first_field}, span: view ptr p1 }}
+pointee p0 = place t0
+pointee p1 = place t1
+pointee p2 = place t2
+sig g0 = (&mut t0, &mut t0) -> ()
+sig g1 = (&view t2) -> ()
+inst n0 = p@0/m/fill [] []
+inst n1 = p@0/m/use_env [] []
+fn f0 = n0 g0 {{
+  slot s0 = t1
+  slot s1 = t2
+  addr a0 = v0 : t0
+  addr a1 = v1 : t0
+  addr a2 = s0 : t1
+  addr a3 = s1 : t2
+  addr a4 = a3 field 0 : ptr p0
+  addr a5 = a3 field 1 : ptr p1
+b0(v0: ptr p0, v1: ptr p0):
+  live s0
+  live s1
+  address a0
+  address a1
+  address a2
+  v2: u64 = const 0
+  carrier a2 slice a0, v2, v2
+  v3: ptr p0 = pointer {second}
+  v4: ptr p1 = pointer a2
+  address a3
+  address a4
+  address a5
+  store a4, v3
+  store a5, v4
+  jump b1
+b1:
+  call f1 g1 (&a3)
+  dead s1
+  dead s0
+  return
+}}
+fn f1 = n1 g1 extern
+"#
+        )
+    };
+    let budget = crate::decode::DecodeBudget::built();
+    let refusal =
+        |name: &str, text: &str| match wf::module_with_budget(&load(name, text), &budget.debit()) {
+            Ok(()) => Ok(()),
+            Err(wf::Error::Own(r)) => Err((r.kind, r.block, r.to_string().starts_with("f0: "))),
+            Err(e) => panic!("{name}: {e}"),
+        };
+    let refused = Err((wf::RefusalKind::MutOverlapsArgument, Some(1), true));
+    assert_eq!(
+        [words, view].map(|module| (
+            refusal("apart", &module("a1")),
+            refusal("one", &module("a0"))
+        )),
+        [(Ok(()), refused), (Ok(()), refused)]
+    );
+    assert_eq!(refusal("ro_overlap", &one_hop("view ptr p0", "a0")), Ok(()));
+    assert_eq!(
+        refusal("mut_one_hop_apart", &one_hop("borrow mut p0", "a1")),
+        Ok(())
+    );
+    assert_eq!(
+        refusal("mut_one_hop_overlap", &one_hop("borrow mut p0", "a0")),
+        refused
+    );
+}
+
+/// Probe 2: a `mut` argument cannot overlap a view stored inside another
+/// argument's scoped row, whether filled by `carrier slice` (Probe 2a) or
+/// `copy .. whole lend` (Probe 2b).
+#[test]
+pub(super) fn a_mut_argument_cannot_overlap_a_view_in_another_arguments_row() {
+    let slice_probe = |src: &str| {
+        format!(
+            r#"core v1
+type t0 = own "p@0/m/List" {{ items: seq u64 }}
+type t1 = scoped "p@0/m/Span" {{ data: view seq u64 }}
+pointee p0 = place t0
+sig g0 = (&mut t0, &mut t0) -> ()
+sig g1 = (&mut t0, &view t1) -> ()
+inst n0 = p@0/m/caller [] []
+inst n1 = p@0/m/callee [] []
+fn f0 = n0 g0 {{
+  slot s0 = t1
+  addr a0 = v0 : t0
+  addr a1 = v1 : t0
+  addr a2 = s0 : t1
+b0(v0: ptr p0, v1: ptr p0):
+  live s0
+  address a0
+  address a1
+  address a2
+  v2: u64 = const 0
+  carrier a2 slice {src}, v2, v2
+  call f1 g1 (&a0, &a2)
+  dead s0
+  return
+}}
+fn f1 = n1 g1 extern
+"#
+        )
+    };
+    let lend_probe = |src: &str| {
+        format!(
+            r#"core v1
+type t0 = own "p@0/m/List" {{ items: seq u64 }}
+type t1 = scoped "p@0/m/Span" {{ data: view seq u64 }}
+pointee p0 = place t0
+sig g0 = (&mut t0, &mut t0) -> ()
+sig g1 = (&mut t0, &view t1) -> ()
+inst n0 = p@0/m/caller [] []
+inst n1 = p@0/m/callee [] []
+fn f0 = n0 g0 {{
+  slot s0 = t1
+  addr a0 = v0 : t0
+  addr a1 = v1 : t0
+  addr a2 = s0 : t1
+  addr a3 = a2 field 0 : t0
+b0(v0: ptr p0, v1: ptr p0):
+  live s0
+  address a0
+  address a1
+  address a2
+  address a3
+  copy a3, {src}, whole lend
+  call f1 g1 (&a0, &a2)
+  dead s0
+  return
+}}
+fn f1 = n1 g1 extern
+"#
+        )
+    };
+    let budget = crate::decode::DecodeBudget::built();
+    let refusal =
+        |name: &str, text: &str| match wf::module_with_budget(&load(name, text), &budget.debit()) {
+            Ok(()) => Ok(()),
+            Err(wf::Error::Own(r)) => Err((r.kind, r.block)),
+            Err(e) => panic!("{name}: {e}"),
+        };
+    assert_eq!(refusal("slice_apart", &slice_probe("a1")), Ok(()));
+    assert_eq!(
+        refusal("slice_overlap", &slice_probe("a0")),
+        Err((wf::RefusalKind::MutOverlapsArgument, None))
+    );
+    assert_eq!(refusal("lend_apart", &lend_probe("a1")), Ok(()));
+    assert_eq!(
+        refusal("lend_overlap", &lend_probe("a0")),
+        Err((wf::RefusalKind::MutOverlapsArgument, None))
+    );
+}

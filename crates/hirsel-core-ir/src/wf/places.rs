@@ -50,6 +50,8 @@ pub(super) struct Walked {
     pub(super) at: At,
     pub(super) readonly: bool,
     pub(super) counted: Vec<Option<TypeId>>,
+    /// Parallel to `counted`: whether the `deref` crossed a `box` holder word.
+    pub(super) boxed: Vec<bool>,
     /// The walk passed a `View` field or a locator's bytes: what lies there is
     /// borrowed, never owned by the place.
     pub(super) view: bool,
@@ -420,6 +422,7 @@ pub(super) fn address(
         mut at,
         mut readonly,
         mut counted,
+        mut boxed,
         mut view,
         mut buffer,
         mut access,
@@ -428,6 +431,7 @@ pub(super) fn address(
             at: stated(m, b.slots[s.index()]),
             readonly: false,
             counted: Vec::new(),
+            boxed: Vec::new(),
             view: false,
             buffer: false,
             access: Default::default(),
@@ -447,6 +451,7 @@ pub(super) fn address(
                 at,
                 readonly,
                 counted: Vec::new(),
+                boxed: Vec::new(),
                 view: false,
                 buffer: false,
                 access: Default::default(),
@@ -608,6 +613,7 @@ pub(super) fn address(
                 match ty {
                     At::Pointer(FieldTy::Inline(t)) => {
                         counted.push(None);
+                        boxed.push(false);
                         if m.types
                             .get(t.index())
                             .is_some_and(|r| r.repr == Repr::Region)
@@ -618,18 +624,22 @@ pub(super) fn address(
                     }
                     At::Pointer(FieldTy::Box(t)) => {
                         counted.push(None);
+                        boxed.push(true);
                         held(m, TypeId(t.0))
                     }
                     At::Counted(FieldTy::Rc(t) | FieldTy::Arc(t) | FieldTy::Shared(t)) => {
                         counted.push(Some(TypeId(t.0)));
+                        boxed.push(false);
                         held(m, TypeId(t.0))
                     }
                     At::Field(ft @ (FieldTy::Seq(_) | FieldTy::Columns(_) | FieldTy::Map(..))) => {
                         counted.push(None);
+                        boxed.push(false);
                         At::Storage(ft)
                     }
                     At::Value(Ty::Ptr(pt)) => {
                         counted.push(None);
+                        boxed.push(false);
                         let (next_at, next_ro) = pointee_walk(m, pt, i)?;
                         readonly |= next_ro;
                         next_at
@@ -721,6 +731,7 @@ pub(super) fn address(
         at,
         readonly,
         counted,
+        boxed,
         view,
         buffer,
         access,

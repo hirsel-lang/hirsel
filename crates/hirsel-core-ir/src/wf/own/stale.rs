@@ -124,6 +124,9 @@ pub(in crate::wf) struct Stale {
     begins: HashMap<usize, Vec<u32>>,
     /// Per call argument, shared or stored value: the nodes it may reach.
     escapes: HashMap<Arg, Vec<u32>>,
+    /// Per `&view`/`&take`/closure call argument: borrows and holds behind a
+    /// `box` holder barrier reachable from it.
+    view_calls: HashMap<Arg, Vec<u32>>,
     /// Per `mut` borrow argument into a payload: the nodes one of which must be clear.
     muts: HashMap<usize, Vec<u32>>,
     /// Per edge: the nodes it clears, then its parameter writes.
@@ -230,6 +233,7 @@ impl Stale {
         let mut share_sites = Vec::new();
         let mut lend_sites = Vec::new();
         let mut holder_lends = Vec::new();
+        let mut view_call_sites: Vec<Arg> = Vec::new();
         for (index, i) in b.insts.iter().enumerate() {
             scratch.check()?;
             own.acts(m, i, &mut acts);
@@ -246,6 +250,12 @@ impl Stale {
                     Act::Consume(v) if modes.owned(v) => {
                         scratch.reserve(&mut consumed, 1)?;
                         consumed.push(v.index());
+                    }
+                    Act::ViewCall(arg) => {
+                        if !view_call_sites.contains(&arg) {
+                            scratch.reserve(&mut view_call_sites, 1)?;
+                            view_call_sites.push(arg);
+                        }
                     }
                     _ => {}
                 }
@@ -677,6 +687,7 @@ impl Stale {
                 deads.insert(slot.index(), ids);
             }
         }
+        let view_calls = view_call_kills(b, l, slots, &view_call_sites, &vals, &held, scratch)?;
         // Counted payloads, and the nodes whose single holder lets them be written.
         let mut nodes: ByRoot<u32> = ByRoot::new();
         for v in (0..nv).filter(|&v| counted(v)) {
@@ -806,7 +817,13 @@ impl Stale {
             })
             .collect();
         checked.extend(walked);
-        set.extend(consumes.values().chain(deads.values()).flatten());
+        set.extend(
+            consumes
+                .values()
+                .chain(deads.values())
+                .chain(view_calls.values())
+                .flatten(),
+        );
         joins.activate_bits(&mut set, &mut checked);
         let mut st = Stale::default();
         st.mut_buffers = carried::mut_holes(own, sig, &dropped, scratch)?;
@@ -951,6 +968,11 @@ impl Stale {
             .map(|(k, ids)| (k, map(&ids)))
             .collect();
         st.escapes = escapes.into_iter().map(|(k, ids)| (k, map(&ids))).collect();
+        st.view_calls = view_calls
+            .into_iter()
+            .map(|(k, ids)| (k, map(&ids)))
+            .filter(|(_, ids)| !ids.is_empty())
+            .collect();
         for (w, vs) in through_of.iter().enumerate() {
             let w = w as u32;
             let Some(&from) = bits.get(&Id::Walk(w)) else {

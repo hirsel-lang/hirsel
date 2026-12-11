@@ -808,6 +808,176 @@ b2:
     );
 }
 
+/// Probe 1: a `&view` callee may cross a `box` holder barrier (`Cell`, `Log`) and
+/// free or replace the storage behind it. A borrow or slice taken behind a `box`
+/// holder word of a `&view` call argument therefore becomes stale at the call;
+/// reading through it afterwards is refused (`StaleBorrow`). Reading before the
+/// call, or slicing a direct carrier without crossing a `box` holder barrier,
+/// stays admitted.
+#[test]
+pub(super) fn a_borrow_behind_a_box_is_stale_across_a_view_call() {
+    let body = |order: &str| {
+        format!(
+            r#"core v1
+type t0 = own "app@1/main/List" {{ items: seq u64 }}
+type t1 = own "app@1/main/Holder" {{ node: box t0 }}
+type t2 = scoped "app@1/main/Span" {{ data: view seq u64 }}
+pointee p0 = node box t0
+pointee p1 = storage seq u64
+sig g0 = () -> (u64)
+sig g1 = (&view t1) -> ()
+inst n0 = app@1/main/probe [] []
+inst n1 = app@1/main/swap [] []
+fn f0 = n0 g0 {{
+  slot s0 = t1
+  slot s1 = t2
+  addr a0 = s0 : t1
+  addr a1 = s0 field 0 : ptr p0
+  addr a2 = v1 : t0
+  addr a3 = a2 field 0 deref index v5 : u64
+  addr a4 = s0 field 0 deref : t0
+  addr a5 = s1 : t2
+  addr a6 = a5 field 0 deref index v5 : u64
+  addr a7 = a4 field 0 seq len : u64
+  addr a8 = a5 field 0 seq len : u64
+b0:
+  v0: u64 = const 24
+  v1: ptr p0, v2: u64 = alloc for box t0 v0 align 8 charge v0
+  v3: ptr p0 = const 0x0
+  v4: bool = ne v1, v3
+  branch v4, b1, b7
+b1:
+  v5: u64 = const 0
+  v6: u64 = const 1
+  v7: u64 = const 16
+  v8: u64 = const 2
+  v9: ptr p1, v10: u64 = alloc for seq u64 capacity v8 align 8 charge v7
+  v11: ptr p1 = const 0x0
+  v12: bool = ne v9, v11
+  branch v12, b2, b6
+b2:
+  live s0
+  live s1
+  address a0
+  address a1
+  address a2
+  carrier a2 block v9, v8, v8
+  v13: u64 = const 42
+  address a3
+  store a3, v13
+  store a1, v1
+  address a4
+  address a7
+  v14: u64 = read a7
+  v15: bool = le v6, v14
+  branch v15, b3, b5
+b3:
+  address a5
+  carrier a5 slice a4, v5, v6
+  address a8
+  v16: u64 = read a8
+  v17: bool = lt v5, v16
+  branch v17, b4, b5
+b4:
+  address a6
+{order}  drop a0 t1
+  dead s1
+  dead s0
+  return v18
+b5:
+  drop a0 t1
+  dead s1
+  dead s0
+  return v5
+b6:
+  free v1 charge v0
+  return v5
+b7:
+  v19: u64 = const 0
+  return v19
+}}
+fn f1 = n1 g1 {{
+  addr a0 = v0 field 0 deref : t0
+  addr a1 = a0 field 0 seq data : ptr p1
+b0(v0: ptr(place t1)):
+  address a0
+  address a1
+  v1: ptr p1 = take a1
+  v2: u64 = const 16
+  free v1 charge v2
+  v3: u64 = const 2
+  v4: ptr p1, v5: u64 = alloc for seq u64 capacity v3 align 8 charge v2
+  v6: ptr p1 = const 0x0
+  v7: bool = ne v4, v6
+  branch v7, b1, b2
+b1:
+  v8: u64 = const 0
+  carrier a0 block v4, v8, v3
+  return
+b2:
+  carrier a0 empty
+  return
+}}
+"#
+        )
+    };
+    let call = "  call f1 g1 (&a0)\n";
+    let read = "  v18: u64 = read a6\n";
+    assert_eq!(
+        refusal("stale_after_view_call", &body(&format!("{call}{read}"))),
+        Err((RefusalKind::StaleBorrow, Some(4)))
+    );
+    assert_eq!(
+        refusal("live_before_view_call", &body(&format!("{read}{call}"))),
+        Ok(())
+    );
+    // Without a box holder barrier, `&view` freezes the carrier's storage, so a
+    // slice survives the call.
+    let direct = r#"core v1
+type t0 = own "app@1/main/List" { items: seq u64 }
+type t1 = scoped "app@1/main/Span" { data: view seq u64 }
+sig g0 = (&view t0) -> (u64)
+sig g1 = (&view t0) -> ()
+inst n0 = app@1/main/direct [] []
+inst n1 = app@1/main/observe [] []
+fn f0 = n0 g0 {
+  slot s0 = t1
+  addr a0 = v0 : t0
+  addr a1 = s0 : t1
+  addr a2 = a1 field 0 deref index v1 : u64
+  addr a3 = a0 field 0 seq len : u64
+  addr a4 = a1 field 0 seq len : u64
+b0(v0: ptr(place t0)):
+  live s0
+  v1: u64 = const 0
+  v2: u64 = const 1
+  address a0
+  address a3
+  v3: u64 = read a3
+  v4: bool = le v2, v3
+  branch v4, b1, b3
+b1:
+  address a1
+  carrier a1 slice a0, v1, v2
+  call f1 g1 (&a0)
+  address a4
+  v5: u64 = read a4
+  v6: bool = lt v1, v5
+  branch v6, b2, b3
+b2:
+  address a2
+  v7: u64 = read a2
+  dead s0
+  return v7
+b3:
+  dead s0
+  return v1
+}
+fn f1 = n1 g1 extern
+"#;
+    assert_eq!(refusal("direct_slice_survives_view_call", direct), Ok(()));
+}
+
 pub(super) mod joins;
 pub(super) mod region;
 pub(super) mod view_storage;

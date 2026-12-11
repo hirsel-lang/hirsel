@@ -1,27 +1,176 @@
-//! Origins of the loan view's roots by value, and the exclusive `mut` check of a
-//! call over them (spec §2.2, §3.4, §3.6).
+//! Origins of the loan view's roots by value, what a word or scoped row may
+//! transitively reach, and the exclusive `mut` check of a call over them
+//! (spec §2.2, §3.4, §3.6).
 
+use super::rows;
 use super::*;
 
+/// What a body puts into words and scoped rows, `Stored(w)` before its spread
+/// (spec §3.4):
+/// - `puts`: each pointer store, closure environment, carrier block install, and
+///   anchored call output as `(into, from, kept_by_call, writable)`;
+/// - `lends`: each direct borrow/view transfer `(to, from, writable)` (`Transfer::Lend`,
+///   derived carriers `slice`/`column`/`map_groups`/`locator_window`/`frozen_view`/`frame`,
+///   and locator runtime operations);
+/// - `copies`: each plain or moving copy `(to, from)`, which carries existing
+///   borrows from `from` to `to` without aliasing `from`'s own non-borrow bytes.
+#[derive(Default)]
+pub(super) struct Fills {
+    pub(super) puts: Vec<(Vec<Pl>, Vec<Pl>, bool, bool)>,
+    pub(super) lends: Vec<(usize, usize, bool)>,
+    /// `(to, from, carries_borrow)`: `held` follows every copy (for pointer-word
+    /// reads); `reaches_tagged` follows only `carries_borrow` copies (so moving a
+    /// pure `own` value out of a container does not alias its former container).
+    pub(super) copies: Vec<(usize, usize, bool)>,
+}
+
+impl Fills {
+    pub(super) fn is_empty(&self) -> bool {
+        self.puts.is_empty() && self.lends.is_empty() && self.copies.is_empty()
+    }
+
+    pub(super) fn coarsen(&mut self) {
+        for (into, from, _, _) in &mut self.puts {
+            coarsen_vec(into);
+            coarsen_vec(from);
+        }
+    }
+}
+
+/// Whether `pt` points at live stack/heap data or a runtime token handle (as
+/// opposed to code pointers, static descriptors, pack handles, or static bytes).
+fn is_data_pointee(m: &Module, pt: hirsel_core_layout::PtRef) -> bool {
+    !matches!(
+        m.pointees.get(pt.0 as usize),
+        Some(
+            Pointee::Function(_)
+                | Pointee::Descriptor(_)
+                | Pointee::Pack(_)
+                | Pointee::PackSlot(_)
+                | Pointee::PackEntry(_)
+                | Pointee::Static(_)
+        )
+    )
+}
+
+/// Whether a place of type `ty` may hold a borrow, carrier, or data pointer word
+/// (so `Transfer::Lend` / `Copy` / `Move` into it carries borrows rather than
+/// copying inert scalar/function-pointer data, as `$clone` or `RoomPlan` does).
+fn may_carry_borrow(m: &Module, ty: PlaceTy) -> bool {
+    fn field(m: &Module, f: &hirsel_core_layout::FieldTy, depth: usize) -> bool {
+        use hirsel_core_layout::FieldTy;
+        if depth >= DEEP {
+            return true;
+        }
+        match f {
+            FieldTy::Scalar(_) | FieldTy::Vector(_) | FieldTy::Fn(_) => false,
+            FieldTy::Ptr(pt) | FieldTy::BorrowMut(pt) => is_data_pointee(m, *pt),
+            FieldTy::Inline(r) => declared(m, TypeId(r.0), depth + 1),
+            FieldTy::Array(inner, n) => *n != 0 && field(m, inner, depth + 1),
+            _ => true,
+        }
+    }
+    fn declared(m: &Module, t: TypeId, depth: usize) -> bool {
+        if depth >= DEEP {
+            return true;
+        }
+        let Some(row) = m.types.get(t.index()) else {
+            return true;
+        };
+        if matches!(row.repr, hirsel_core_layout::Repr::Compact(_)) {
+            return false;
+        }
+        match &row.body {
+            hirsel_core_layout::Body::Record(fs) => fs.iter().any(|f| field(m, &f.ty, depth + 1)),
+            hirsel_core_layout::Body::Variant(cs) => cs
+                .iter()
+                .any(|c| c.fields.iter().any(|f| field(m, &f.ty, depth + 1))),
+        }
+    }
+    match ty {
+        PlaceTy::Value(Ty::Ptr(pt)) => is_data_pointee(m, pt),
+        PlaceTy::Value(_) => false,
+        PlaceTy::Declared(t) => declared(m, t, 0),
+    }
+}
+
+/// Whether a place of type `ty` may contain a borrow word (a data pointer,
+/// `mut`/`view` field, `scoped fn`, `dest`, or `writer`) at any depth.
+/// A `Transfer::Move` of a purely owning type moves ownership and drops its
+/// source (`Act::Drop`), so it cannot carry a borrow of its source container.
+fn has_borrow_word(m: &Module, ty: PlaceTy) -> bool {
+    fn field(m: &Module, f: &hirsel_core_layout::FieldTy, seen: &mut Vec<TypeId>) -> bool {
+        use hirsel_core_layout::FieldTy;
+        match f {
+            FieldTy::Ptr(pt) | FieldTy::BorrowMut(pt) => is_data_pointee(m, *pt),
+            FieldTy::Dest
+            | FieldTy::Writer
+            | FieldTy::Mut(_)
+            | FieldTy::View(_)
+            | FieldTy::ScopedFn(_) => true,
+            FieldTy::Inline(r)
+            | FieldTy::Box(r)
+            | FieldTy::Rc(r)
+            | FieldTy::Arc(r)
+            | FieldTy::Shared(r) => declared(m, TypeId(r.0), seen),
+            FieldTy::Seq(inner) | FieldTy::Columns(inner) => field(m, inner, seen),
+            FieldTy::Map(k, v) => field(m, k, seen) || field(m, v, seen),
+            FieldTy::Array(inner, n) => *n != 0 && field(m, inner, seen),
+            _ => false,
+        }
+    }
+    fn declared(m: &Module, t: TypeId, seen: &mut Vec<TypeId>) -> bool {
+        if seen.contains(&t) {
+            return false;
+        }
+        seen.push(t);
+        let Some(row) = m.types.get(t.index()) else {
+            return true;
+        };
+        if matches!(row.repr, hirsel_core_layout::Repr::Compact(_)) {
+            return false;
+        }
+        match &row.body {
+            hirsel_core_layout::Body::Record(fs) => fs.iter().any(|f| field(m, &f.ty, seen)),
+            hirsel_core_layout::Body::Variant(cs) => cs
+                .iter()
+                .any(|c| c.fields.iter().any(|f| field(m, &f.ty, seen))),
+        }
+    }
+    let mut seen = Vec::new();
+    match ty {
+        PlaceTy::Value(Ty::Ptr(pt)) => is_data_pointee(m, pt),
+        PlaceTy::Value(_) => false,
+        PlaceTy::Declared(t) => declared(m, t, &mut seen),
+    }
+}
+
+fn extend_pl(base: &Pl, steps: &[(u8, u32, u32)], cut: bool) -> Pl {
+    let mut q = base.clone();
+    if !q.cut {
+        if q.steps.len() + steps.len() > DEEP {
+            q.cut = true;
+        } else {
+            q.steps.extend(steps.iter().copied());
+            q.cut = cut;
+        }
+    }
+    q
+}
+
 /// The origins of the loan view's roots by value (spec §2.2, §3.4), by value
-/// index. A pointer read from a word may point at what the body puts in any word
-/// its place may share a byte with: a stored pointer's places, or a call's anchor
-/// arguments' places, which it keeps in its `dest` view or a `mut` argument. A
-/// `copy` over the word carries what the source's word at the same path holds,
-/// or any word of the source when the path is lost. Past those
-/// puts, a word read names the word's place and its `deref`, as a `deref` step
-/// of an address does (a sequence carrier's data word the carrier's), in a
-/// parameter's place too: two words of one place are taken to point apart. A
-/// call's anchored result may point anywhere in its anchor arguments' places.
-/// `n` is the element walk when the body indexes ([`loans`]), so a word in one
-/// field of an indexed element meets no copy into another field; the origins are
-/// given coarsened to the loan view's form ([`coarse`]).
+/// index, and the body's [`Fills`]. A pointer read from a word holds what the
+/// word may ([`held`]). A call's anchored result may point anywhere in its anchor
+/// arguments' places. `n` is the element walk when the body indexes ([`loans`]),
+/// so a word in one field of an indexed element meets no copy into another field;
+/// the origins are given coarsened to the loan view's form ([`coarse`]).
 pub(super) fn origins(
     m: &Module,
     b: &Body,
     n: &Names,
+    ats: &[places::Walked],
     scratch: &Debit<'_>,
-) -> Result<Vec<Vec<Pl>>, Error> {
+) -> Result<(Vec<Vec<Pl>>, Fills), Error> {
     let slots = b.slots.len();
     let own = |v: ValueId| {
         n.vals[v.index()]
@@ -38,8 +187,7 @@ pub(super) fn origins(
     };
     let mut origins: Vec<Vec<Pl>> = Vec::new();
     let mut reads: Vec<(usize, usize)> = Vec::new();
-    let mut puts: Vec<(&[Pl], Vec<Pl>)> = Vec::new();
-    let mut copies: Vec<(usize, usize)> = Vec::new();
+    let mut fills = Fills::default();
     for i in &b.insts {
         match *i {
             Inst::Read {
@@ -50,50 +198,141 @@ pub(super) fn origins(
                 scratch.reserve(&mut reads, 1)?;
                 reads.push((result.index(), address.index()));
             }
-            Inst::Store { address, value } if matches!(b.values[value.index()], Ty::Ptr(_)) => {
-                scratch.reserve(&mut puts, 1)?;
-                puts.push((&n.addrs[address.index()], n.vals[value.index()].clone()));
+            Inst::Store { address, value } if matches!(b.values[value.index()], Ty::Ptr(pt) if is_data_pointee(m, pt)) =>
+            {
+                let writable = !ats[address.index()].view;
+                scratch.reserve(&mut fills.puts, 1)?;
+                fills.puts.push((
+                    n.addrs[address.index()].clone(),
+                    n.vals[value.index()].clone(),
+                    false,
+                    writable,
+                ));
             }
-            Inst::Copy { to, from, .. } => {
-                scratch.reserve(&mut copies, 1)?;
-                copies.push((to.index(), from.index()));
+            Inst::Carrier { to, kind } => match kind {
+                CarrierKind::Block { block, .. } => {
+                    let writable = !ats[to.index()].view
+                        && !places::unwrap_view(m, ats[to.index()].at.clone()).1;
+                    if !writable {
+                        scratch.reserve(&mut fills.puts, 1)?;
+                        fills.puts.push((
+                            n.addrs[to.index()].clone(),
+                            n.vals[block.index()].clone(),
+                            false,
+                            false,
+                        ));
+                    }
+                }
+                CarrierKind::Slice { from, .. }
+                | CarrierKind::Column { from, .. }
+                | CarrierKind::MapGroups { from }
+                | CarrierKind::LocatorWindow { from }
+                | CarrierKind::FrozenView { from } => {
+                    scratch.reserve(&mut fills.lends, 1)?;
+                    fills.lends.push((to.index(), from.index(), false));
+                }
+                CarrierKind::Frame { storage, .. } => {
+                    let writable = !ats[to.index()].view
+                        && !places::unwrap_view(m, ats[to.index()].at.clone()).1;
+                    scratch.reserve(&mut fills.lends, 1)?;
+                    fills.lends.push((to.index(), storage.index(), writable));
+                }
+                _ => {}
+            },
+            Inst::Copy {
+                to, from, transfer, ..
+            } => {
+                let ty = b.addresses[to.index()].ty;
+                match transfer {
+                    Transfer::Lend if may_carry_borrow(m, ty) => {
+                        scratch.reserve(&mut fills.lends, 1)?;
+                        fills.lends.push((to.index(), from.index(), false));
+                    }
+                    Transfer::Lend => {}
+                    Transfer::Plain => {
+                        scratch.reserve(&mut fills.copies, 1)?;
+                        fills
+                            .copies
+                            .push((to.index(), from.index(), may_carry_borrow(m, ty)));
+                    }
+                    Transfer::Move => {
+                        scratch.reserve(&mut fills.copies, 1)?;
+                        fills
+                            .copies
+                            .push((to.index(), from.index(), has_borrow_word(m, ty)));
+                    }
+                }
+            }
+            Inst::Move { to, from, .. } => {
+                let ty = b.addresses[to.index()].ty;
+                scratch.reserve(&mut fills.copies, 1)?;
+                fills
+                    .copies
+                    .push((to.index(), from.index(), has_borrow_word(m, ty)));
             }
             Inst::Call { call } => {
                 let site = &b.calls[call.index()];
+                let args = site.args.get(&b.pools.args).unwrap_or_default();
+                if matches!(
+                    site.callee,
+                    Callee::Runtime(
+                        RtOp::LocatorElement { .. }
+                            | RtOp::LocatorField { .. }
+                            | RtOp::LocatorStep { .. }
+                            | RtOp::SeqIndexElement { .. }
+                    )
+                ) && let [Arg::Address(to), Arg::Address(from), ..] = args
+                {
+                    scratch.reserve(&mut fills.lends, 1)?;
+                    fills.lends.push((to.index(), from.index(), false));
+                }
                 let sig = &m.signatures[site.signature.index()];
                 if sig.anchors.is_empty() {
                     continue;
                 }
-                let args = site.args.get(&b.pools.args).unwrap_or_default();
                 let dest = usize::from(sig.dest.is_some());
-                let param = |k: u32| -> &[Pl] {
+                let param_arg = |k: u32| -> Option<Arg> {
                     match (site.callee, k) {
-                        (Callee::Closure(c), 0) => &n.addrs[c.index()],
-                        (Callee::Closure(_), k) => args
-                            .get(dest + k as usize - 1)
-                            .map_or(&[], |a| n.places(*a)),
-                        (_, k) => args.get(dest + k as usize).map_or(&[], |a| n.places(*a)),
+                        (Callee::Closure(c), 0) => Some(Arg::Address(c)),
+                        (Callee::Closure(_), k) => args.get(dest + k as usize - 1).copied(),
+                        (_, k) => args.get(dest + k as usize).copied(),
                     }
                 };
+                let param = |k: u32| -> &[Pl] { param_arg(k).map_or(&[], |a| n.places(a)) };
                 for kept in &sig.anchors {
                     let KeptFrom::Place(j) = kept.from else {
                         continue;
                     };
+                    let from_param = sig.params.get(j as usize);
                     if matches!(
-                        sig.params.get(j as usize),
-                        Some(Param::Address {
-                            loan: Loan::Take,
-                            ..
-                        })
+                        from_param,
+                        Some(
+                            Param::Address {
+                                loan: Loan::Take,
+                                ..
+                            } | Param::Own(_)
+                        )
                     ) {
                         continue;
                     }
+                    let from_view = matches!(
+                        from_param,
+                        Some(
+                            Param::Address {
+                                loan: Loan::View,
+                                ..
+                            } | Param::Borrow {
+                                loan: Loan::View,
+                                ..
+                            }
+                        )
+                    );
                     let from = anywhere(param(j));
                     scratch.allocation::<Pl>(from.len())?;
-                    let into = match kept.into {
+                    let target_arg = match kept.into {
                         Held::Input(_) => continue,
-                        Held::Param(k) => param(k),
-                        Held::Result if dest == 1 => args.first().map_or(&[][..], |a| n.places(*a)),
+                        Held::Param(k) => param_arg(k),
+                        Held::Result if dest == 1 => args.first().copied(),
                         Held::Result => {
                             let results = site.results.get(&b.pools.values).unwrap_or_default();
                             if let Some(&r) = results.first() {
@@ -106,110 +345,191 @@ pub(super) fn origins(
                             continue;
                         }
                     };
-                    scratch.reserve(&mut puts, 1)?;
-                    puts.push((into, from));
+                    let Some(target) = target_arg else { continue };
+                    let steps: Vec<(u8, u32, u32)> =
+                        kept.fields.iter().map(|&f| (0, f, 0)).collect();
+                    let into: Vec<Pl> = if steps.is_empty() {
+                        n.places(target).to_vec()
+                    } else {
+                        n.places(target)
+                            .iter()
+                            .map(|p| extend_pl(p, &steps, p.cut))
+                            .collect()
+                    };
+                    let target_view_only = match target {
+                        Arg::Address(a) => {
+                            ats[a.index()].view
+                                || match b.addresses[a.index()].ty {
+                                    PlaceTy::Declared(t) => !rows::may_hold_mut_borrow(m, t),
+                                    PlaceTy::Value(_) => false,
+                                }
+                        }
+                        Arg::Value(_) => false,
+                    };
+                    let writable = !from_view && !target_view_only;
+                    scratch.reserve(&mut fills.puts, 1)?;
+                    fills.puts.push((into, from, true, writable));
                 }
             }
             _ => {}
         }
     }
     if reads.is_empty() {
-        return Ok(coarse(origins));
+        return Ok((coarse(origins), fills));
     }
     if origins.is_empty() {
         scratch.reserve(&mut origins, b.values.len())?;
         origins.resize_with(b.values.len(), Vec::new);
     }
-    let meets = |w: &[(Pl, bool)], t: &[Pl]| w.iter().any(|(p, _)| t.iter().any(|q| overlap(p, q)));
     for (r, a) in reads {
-        // The word's places, and each copy source's word it may hold: for a copy
-        // into `t` with the word at `t·s`, the word `from·s`; when the word's
-        // path is lost (`true`), anywhere in the source.
-        let mut w: Vec<(Pl, bool)> = Vec::new();
-        scratch.reserve(&mut w, n.addrs[a].len())?;
-        w.extend(n.addrs[a].iter().map(|p| (p.clone(), false)));
-        let mut at = 0;
-        while let Some((p, _)) = w.get(at).cloned() {
-            scratch.check()?;
-            at += 1;
-            for &(to, from) in &copies {
-                for t in &n.addrs[to] {
-                    if !overlap(&p, t) {
-                        continue;
-                    }
-                    let within = t.root == p.root && !t.cut && p.steps.starts_with(&t.steps);
-                    for f in &n.addrs[from] {
-                        let mut q = f.clone();
-                        let lost = !within || f.cut;
-                        if lost || f.steps.len() + p.steps.len() - t.steps.len() > DEEP {
-                            q.cut = true;
-                        } else {
-                            q.steps.extend(p.steps[t.steps.len()..].iter().copied());
-                            q.cut = p.cut;
-                        }
-                        if !w.iter().any(|(e, _)| *e == q) {
-                            scratch.reserve(&mut w, 1)?;
-                            scratch.allocation::<(u8, u32, u32)>(q.steps.len())?;
-                            w.push((q, lost));
-                        }
-                    }
-                }
-            }
-        }
-        let out = &mut origins[r];
-        let mut add = |p: Pl| -> Result<(), Error> {
+        for (p, _) in held(n, &fills, &n.addrs[a], scratch)? {
+            let out = &mut origins[r];
             if !out.contains(&p) {
                 scratch.reserve(out, 1)?;
                 scratch.allocation::<(u8, u32, u32)>(p.steps.len())?;
                 out.push(p);
             }
-            Ok(())
-        };
-        for (p, copied) in &w {
-            if *copied {
-                add(p.clone())?;
-            } else {
-                let mut q = p.clone();
-                if !q.cut && q.steps.last() == Some(&(2, SeqWord::Data as u32, 0)) {
-                    q.steps.pop();
+        }
+    }
+    Ok((coarse(origins), fills))
+}
+
+/// What a word at the places `at` may hold in the view `n` (spec §3.4): what the
+/// body puts in any word those places may share a byte with, each tagged with its
+/// index in `fills.puts`. A `copy` over the word carries what the source's word at
+/// the same path holds, or any word of the source when the path is lost. A `lend`
+/// or derived carrier also reaches its source directly. Past those puts, the word
+/// names its place and its `deref`, as a `deref` step of an address does (a
+/// sequence carrier's data word the carrier's), in a parameter's place too: two
+/// words of one place point apart, which the body that fills them proves when
+/// their row leaves it ([`rows`](super::rows)).
+pub(super) fn held(
+    n: &Names,
+    fills: &Fills,
+    at: &[Pl],
+    scratch: &Debit<'_>,
+) -> Result<Vec<(Pl, Option<usize>)>, Error> {
+    let meets = |w: &[(Pl, bool)], t: &[Pl]| w.iter().any(|(p, _)| t.iter().any(|q| overlap(p, q)));
+    // The word's places, and each copy/lend source's word it may hold: for a copy
+    // into `t` with the word at `t·s`, the word `from·s`; when the word's path is
+    // lost (`true`), anywhere in the source.
+    let mut w: Vec<(Pl, bool)> = Vec::new();
+    scratch.reserve(&mut w, at.len())?;
+    w.extend(at.iter().map(|p| (p.clone(), false)));
+    let mut out: Vec<(Pl, Option<usize>)> = Vec::new();
+    let mut add = |p: Pl, put: Option<usize>| -> Result<(), Error> {
+        if !out.iter().any(|(q, k)| *q == p && *k == put) {
+            scratch.reserve(&mut out, 1)?;
+            scratch.allocation::<(u8, u32, u32)>(p.steps.len())?;
+            out.push((p, put));
+        }
+        Ok(())
+    };
+    let mut next = 0;
+    while let Some((p, _)) = w.get(next).cloned() {
+        scratch.check()?;
+        next += 1;
+        for &(to, from, _) in &fills.copies {
+            for t in &n.addrs[to] {
+                if !overlap(&p, t) {
+                    continue;
                 }
-                enter(&mut q, 0);
-                add(q)?;
+                let within = t.root == p.root && !t.cut && p.steps.starts_with(&t.steps);
+                for f in &n.addrs[from] {
+                    let mut q = f.clone();
+                    let lost = !within || f.cut;
+                    if lost || f.steps.len() + p.steps.len() - t.steps.len() > DEEP {
+                        q.cut = true;
+                    } else {
+                        q.steps.extend(p.steps[t.steps.len()..].iter().copied());
+                        q.cut = p.cut;
+                    }
+                    if !w.iter().any(|(e, _)| *e == q) {
+                        scratch.reserve(&mut w, 1)?;
+                        scratch.allocation::<(u8, u32, u32)>(q.steps.len())?;
+                        w.push((q, lost));
+                    }
+                }
             }
         }
-        for (into, from) in &puts {
-            scratch.check()?;
-            if meets(&w, into) {
-                for p in from {
-                    add(p.clone())?;
+        for &(to, from, _) in &fills.lends {
+            for t in &n.addrs[to] {
+                if !overlap(&p, t) {
+                    continue;
+                }
+                let within = t.root == p.root && !t.cut && p.steps.starts_with(&t.steps);
+                for f in &n.addrs[from] {
+                    let mut q = f.clone();
+                    let lost = !within || f.cut;
+                    if within {
+                        q = extend_pl(f, &p.steps[t.steps.len()..], p.cut);
+                    }
+                    add(q.clone(), None)?;
+                    if !w.iter().any(|(e, _)| *e == q) {
+                        scratch.reserve(&mut w, 1)?;
+                        scratch.allocation::<(u8, u32, u32)>(q.steps.len())?;
+                        w.push((q, lost));
+                    }
                 }
             }
         }
     }
-    Ok(coarse(origins))
-}
-
-/// The loan view's form of the element walk's places ([`loans`]): each cut at its
-/// first `(10, 0, 0)`, some element, keeping every counted node behind it as `(7,
-/// node, 0)`, as [`enter`] keeps one past a cut.
-fn coarse(mut origins: Vec<Vec<Pl>>) -> Vec<Vec<Pl>> {
-    for ps in &mut origins {
-        let mut out: Vec<Pl> = Vec::with_capacity(ps.len());
-        for mut p in ps.drain(..) {
-            if let Some(at) = p.steps.iter().position(|&(k, ..)| k == 10) {
-                let behind = p.steps.split_off(at);
-                p.cut = true;
-                for &(k, node, _) in &behind {
-                    if matches!(k, 6 | 7) && node != 0 && !p.steps.contains(&(7, node, 0)) {
-                        p.steps.push((7, node, 0));
-                    }
-                }
+    for (p, copied) in &w {
+        if *copied {
+            add(p.clone(), None)?;
+        } else {
+            let mut q = p.clone();
+            if !q.cut && q.steps.last() == Some(&(2, SeqWord::Data as u32, 0)) {
+                q.steps.pop();
             }
-            if !out.contains(&p) {
-                out.push(p);
+            enter(&mut q, 0);
+            add(q, None)?;
+        }
+    }
+    for (k, (into, from, _, _)) in fills.puts.iter().enumerate() {
+        scratch.check()?;
+        if meets(&w, into) {
+            for p in from {
+                add(p.clone(), Some(k))?;
             }
         }
-        *ps = out;
+    }
+    Ok(out)
+}
+
+/// Coarsen `p` from the element walk to the loan view's form: cut at its first
+/// `(10, 0, 0)`, some element, keeping every counted node or `box` barrier behind
+/// it as `(7, node, boxed)`, as [`enter`] keeps them past a cut.
+pub(super) fn coarsen(p: &mut Pl) {
+    if let Some(at) = p.steps.iter().position(|&(k, ..)| k == 10) {
+        let behind = p.steps.split_off(at);
+        p.cut = true;
+        for &(k, node, boxed) in &behind {
+            if matches!(k, 6 | 7) && node != 0 && !p.steps.contains(&(7, node, 0)) {
+                p.steps.push((7, node, 0));
+            }
+            if matches!(k, 6 | 7) && boxed != 0 && !p.steps.contains(&(7, 0, 1)) {
+                p.steps.push((7, 0, 1));
+            }
+        }
+    }
+}
+
+fn coarsen_vec(ps: &mut Vec<Pl>) {
+    let mut out: Vec<Pl> = Vec::with_capacity(ps.len());
+    for mut p in ps.drain(..) {
+        coarsen(&mut p);
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    *ps = out;
+}
+
+/// The loan view's form of the element walk's places ([`loans`]).
+fn coarse(mut origins: Vec<Vec<Pl>>) -> Vec<Vec<Pl>> {
+    for ps in &mut origins {
+        coarsen_vec(ps);
     }
     origins
 }
@@ -222,10 +542,19 @@ pub(in crate::wf) fn traced<'n>(
     from: &'n [Pl],
     scratch: &Debit<'_>,
 ) -> Result<std::borrow::Cow<'n, [Pl]>, Error> {
+    traced_origins(&n.origins, slots, from, scratch)
+}
+
+pub(super) fn traced_origins<'n>(
+    origins: &[Vec<Pl>],
+    slots: usize,
+    from: &'n [Pl],
+    scratch: &Debit<'_>,
+) -> Result<std::borrow::Cow<'n, [Pl]>, Error> {
     let has = |p: &Pl| {
         p.root
             .checked_sub(slots)
-            .and_then(|v| n.origins.get(v))
+            .and_then(|v| origins.get(v))
             .is_some_and(|o| !o.is_empty())
     };
     if !from.iter().any(has) {
@@ -237,19 +566,11 @@ pub(in crate::wf) fn traced<'n>(
     while let Some(p) = out.get(at).cloned() {
         scratch.check()?;
         at += 1;
-        let Some(os) = p.root.checked_sub(slots).and_then(|v| n.origins.get(v)) else {
+        let Some(os) = p.root.checked_sub(slots).and_then(|v| origins.get(v)) else {
             continue;
         };
         for o in os {
-            let mut q = o.clone();
-            if !q.cut {
-                if q.steps.len() + p.steps.len() > DEEP {
-                    q.cut = true;
-                } else {
-                    q.steps.extend(p.steps.iter().copied());
-                    q.cut = p.cut;
-                }
-            }
+            let q = extend_pl(o, &p.steps, p.cut);
             if !out.contains(&q) {
                 scratch.reserve(&mut out, 1)?;
                 scratch.allocation::<(u8, u32, u32)>(q.steps.len())?;
@@ -260,9 +581,173 @@ pub(in crate::wf) fn traced<'n>(
     Ok(std::borrow::Cow::Owned(out))
 }
 
+/// Transitive reach from `initial` through value-root origins, `fills.puts`,
+/// `fills.lends`, and (without aliasing non-borrow bytes) `fills.copies`.
+/// When `writable_only` is true, read-only puts and lends are not followed.
+pub(super) fn reaches_tagged(
+    addrs: &[Vec<Pl>],
+    origins: &[Vec<Pl>],
+    slots: usize,
+    fills: &Fills,
+    initial: &[(Pl, Option<usize>)],
+    writable_only: bool,
+    scratch: &Debit<'_>,
+) -> Result<Vec<(Pl, Option<usize>)>, Error> {
+    let mut reached: Vec<(Pl, Option<usize>)> = Vec::new();
+    let mut sources: Vec<(Pl, Option<usize>)> = Vec::new();
+    scratch.reserve(&mut reached, initial.len())?;
+    scratch.reserve(&mut sources, initial.len())?;
+    for (p, tag) in initial {
+        if !reached.iter().any(|(q, t)| q == p && t == tag) {
+            scratch.allocation::<(u8, u32, u32)>(p.steps.len())?;
+            reached.push((p.clone(), *tag));
+        }
+    }
+    let mut r_at = 0;
+    let mut s_at = 0;
+    while r_at < reached.len() || s_at < sources.len() {
+        scratch.check()?;
+        if r_at < reached.len() {
+            let (p, tag) = reached[r_at].clone();
+            r_at += 1;
+            if !sources.iter().any(|(q, t)| *q == p && *t == tag) {
+                scratch.reserve(&mut sources, 1)?;
+                scratch.allocation::<(u8, u32, u32)>(p.steps.len())?;
+                sources.push((p.clone(), tag));
+            }
+            if let Some(os) = p.root.checked_sub(slots).and_then(|v| origins.get(v)) {
+                for o in os {
+                    let q = extend_pl(o, &p.steps, p.cut);
+                    if !reached.iter().any(|(e, t)| *e == q && *t == tag) {
+                        scratch.reserve(&mut reached, 1)?;
+                        scratch.allocation::<(u8, u32, u32)>(q.steps.len())?;
+                        reached.push((q, tag));
+                    }
+                }
+            }
+            continue;
+        }
+        let (p, tag) = sources[s_at].clone();
+        s_at += 1;
+        for &(to, from, carries_borrow) in &fills.copies {
+            if !carries_borrow {
+                continue;
+            }
+            for t in &addrs[to] {
+                if !overlap(&p, t) {
+                    continue;
+                }
+                for f in &addrs[from] {
+                    let q = if p.root == t.root && !p.cut && t.steps.starts_with(&p.steps) {
+                        f.clone()
+                    } else if t.root == p.root && !t.cut && p.steps.starts_with(&t.steps) {
+                        extend_pl(f, &p.steps[t.steps.len()..], p.cut)
+                    } else {
+                        Pl {
+                            cut: true,
+                            ..f.clone()
+                        }
+                    };
+                    if !sources.iter().any(|(e, k)| *e == q && *k == tag) {
+                        scratch.reserve(&mut sources, 1)?;
+                        scratch.allocation::<(u8, u32, u32)>(q.steps.len())?;
+                        sources.push((q, tag));
+                    }
+                }
+            }
+        }
+        for &(to, from, writable) in &fills.lends {
+            if writable_only && !writable {
+                continue;
+            }
+            for t in &addrs[to] {
+                if !overlap(&p, t) {
+                    continue;
+                }
+                let within = t.root == p.root && !t.cut && p.steps.starts_with(&t.steps);
+                for f in &addrs[from] {
+                    let q = if within {
+                        extend_pl(f, &p.steps[t.steps.len()..], p.cut)
+                    } else {
+                        f.clone()
+                    };
+                    if !reached.iter().any(|(e, k)| *e == q && *k == tag) {
+                        scratch.reserve(&mut reached, 1)?;
+                        scratch.allocation::<(u8, u32, u32)>(q.steps.len())?;
+                        reached.push((q, tag));
+                    }
+                }
+            }
+        }
+        for (k, (into, from, kept, writable)) in fills.puts.iter().enumerate() {
+            if writable_only && !*writable {
+                continue;
+            }
+            let next_tag = if *kept { Some(k) } else { tag };
+            for t in into {
+                if !overlap(&p, t) {
+                    continue;
+                }
+                let deref_tail = if t.root == p.root && !t.cut && p.steps.starts_with(&t.steps) {
+                    p.steps[t.steps.len()..]
+                        .split_first()
+                        .filter(|&(&(k, ..), _)| k == 6)
+                        .map(|(_, rest)| rest)
+                } else {
+                    None
+                };
+                for q in from {
+                    let next = match deref_tail {
+                        Some(rest) => extend_pl(q, rest, p.cut),
+                        None => q.clone(),
+                    };
+                    if !reached.iter().any(|(e, tk)| *e == next && *tk == next_tag) {
+                        scratch.reserve(&mut reached, 1)?;
+                        scratch.allocation::<(u8, u32, u32)>(next.steps.len())?;
+                        reached.push((next, next_tag));
+                    }
+                }
+            }
+        }
+    }
+    Ok(reached)
+}
+
+/// Transitive reach in the loan view `n` from `from`. When `writable_only` is
+/// true, read-only views/lends/puts stored inside `from` are not followed.
+pub(in crate::wf) fn reaches<'n>(
+    n: &Names,
+    slots: usize,
+    from: &'n [Pl],
+    writable_only: bool,
+    scratch: &Debit<'_>,
+) -> Result<std::borrow::Cow<'n, [Pl]>, Error> {
+    if n.fills.is_empty() {
+        return traced(n, slots, from, scratch);
+    }
+    let init: Vec<(Pl, Option<usize>)> = from.iter().map(|p| (p.clone(), None)).collect();
+    let reached = reaches_tagged(
+        &n.addrs,
+        &n.origins,
+        slots,
+        &n.fills,
+        &init,
+        writable_only,
+        scratch,
+    )?;
+    let mut out = Vec::with_capacity(reached.len());
+    for (mut p, _) in reached {
+        coarsen(&mut p);
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    Ok(std::borrow::Cow::Owned(out))
+}
+
 /// Refuse a call whose `mut` argument (a `mut` place, a `mut` borrow, or its
 /// destination) may share bytes with what any other argument, or a closure
-/// callee, reaches in the loan view `n` ([`loans`], [`traced`]).
+/// callee, transitively reaches in the loan view `n` ([`loans`], [`reaches`]).
 pub(in crate::wf) fn check_call(
     m: &Module,
     b: &Body,
@@ -292,13 +777,29 @@ pub(in crate::wf) fn check_call(
     if !args.iter().enumerate().any(|(i, &a)| mutable(i, a)) {
         return Ok(());
     }
-    let mut reaches = Vec::new();
-    scratch.reserve(&mut reaches, args.len())?;
-    for &arg in args {
-        reaches.push(traced(n, slots, n.places(arg), scratch)?);
+    let mut all_reaches = Vec::new();
+    scratch.reserve(&mut all_reaches, args.len())?;
+    let mut mut_reaches = Vec::new();
+    scratch.reserve(&mut mut_reaches, args.len())?;
+    for (i, &arg) in args.iter().enumerate() {
+        let places = n.places(arg);
+        if i < dest {
+            // The call's `dest` is write-only storage for this call: do not expand
+            // borrows written into it (including this call's own anchored outputs).
+            let dest_places = traced(n, slots, places, scratch)?;
+            all_reaches.push(dest_places.clone());
+            mut_reaches.push(Some(dest_places));
+        } else {
+            all_reaches.push(reaches(n, slots, places, false, scratch)?);
+            if mutable(i, arg) {
+                mut_reaches.push(Some(reaches(n, slots, places, true, scratch)?));
+            } else {
+                mut_reaches.push(None);
+            }
+        }
     }
     let callee = match site.callee {
-        Callee::Closure(c) => Some((c, traced(n, slots, &n.addrs[c.index()], scratch)?)),
+        Callee::Closure(c) => Some((c, reaches(n, slots, &n.addrs[c.index()], false, scratch)?)),
         _ => None,
     };
     let name = |arg: Arg| match arg {
@@ -306,10 +807,10 @@ pub(in crate::wf) fn check_call(
         Arg::Value(v) => format!("v{}", v.0),
     };
     for (i, &arg) in args.iter().enumerate() {
-        if !mutable(i, arg) {
+        let Some(mine) = &mut_reaches[i] else {
             continue;
-        }
-        for (j, places) in reaches.iter().enumerate() {
+        };
+        for (j, places) in all_reaches.iter().enumerate() {
             // `rt.zero_bytes(block, at, len)` writes only at `at`, inside `block`
             // (crate docs, "Zero fill").
             if i == j
@@ -317,7 +818,7 @@ pub(in crate::wf) fn check_call(
             {
                 continue;
             }
-            for p in reaches[i].iter() {
+            for p in mine.iter() {
                 scratch.check()?;
                 refuse(
                     !places.iter().any(|q| overlap(p, q)),
@@ -328,7 +829,7 @@ pub(in crate::wf) fn check_call(
             }
         }
         if let Some((closure_addr, places)) = &callee {
-            for p in reaches[i].iter() {
+            for p in mine.iter() {
                 scratch.check()?;
                 let apart = !places.iter().any(|q| overlap(p, q));
                 refuse(apart, Kind::MutOverlapsCallee, || {

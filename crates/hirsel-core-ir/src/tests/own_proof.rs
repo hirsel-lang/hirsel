@@ -293,6 +293,11 @@ pub(super) const TESTS: &[(&str, &str, fn())] = &[
         own_stale::a_region_block_dies_with_its_region,
     ),
     (
+        "own_stale",
+        "a_borrow_behind_a_box_is_stale_across_a_view_call",
+        own_stale::a_borrow_behind_a_box_is_stale_across_a_view_call,
+    ),
+    (
         "own_stale/joins",
         "joined_slice_hold_in_loop_checks_only_the_active_arm",
         own_stale::joins::joined_slice_hold_in_loop_checks_only_the_active_arm,
@@ -456,6 +461,16 @@ pub(super) const TESTS: &[(&str, &str, fn())] = &[
         "own_windows",
         "replacing_a_frame_view_ends_its_old_borrow",
         own_windows::replacing_a_frame_view_ends_its_old_borrow,
+    ),
+    (
+        "own_windows",
+        "a_rows_borrow_words_are_proven_apart_where_they_are_filled",
+        own_windows::a_rows_borrow_words_are_proven_apart_where_they_are_filled,
+    ),
+    (
+        "own_windows",
+        "a_mut_argument_cannot_overlap_a_view_in_another_arguments_row",
+        own_windows::a_mut_argument_cannot_overlap_a_view_in_another_arguments_row,
     ),
 ];
 

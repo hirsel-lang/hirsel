@@ -256,6 +256,150 @@ pub fn place_slots(
         .collect()
 }
 
+/// Slots that participate in a borrow fill (`fills` in `wf::own_names::origins`:
+/// `Transfer::Lend`, derived/view `Inst::Carrier`, pointer `Inst::Store`, locator
+/// runtime ops, and anchored call `KeptFrom::Place` inputs/targets) — and any
+/// slot a `Copy`/`Move` copies them into — keep their own homes so `share_slots`
+/// never merges unrelated borrow origins in the flow-insensitive `Fills` view.
+pub(super) fn preserve_fills(
+    b: &Body,
+    signatures: &[Signature],
+    from: &[Vec<u32>],
+    escapes: &mut [bool],
+) {
+    let k = b.slots.len();
+    let n = b.values.len();
+    let mut fill_slot = vec![false; k];
+    let mark_name = |name: usize, escapes: &mut [bool], fill_slot: &mut [bool]| {
+        for &slot in &from[name] {
+            if (slot as usize) < k {
+                escapes[slot as usize] = true;
+                fill_slot[slot as usize] = true;
+            }
+        }
+    };
+    let mark_arg = |arg: Arg, escapes: &mut [bool], fill_slot: &mut [bool]| match arg {
+        Arg::Value(v) => mark_name(v.index(), escapes, fill_slot),
+        Arg::Address(a) => mark_name(n + a.index(), escapes, fill_slot),
+    };
+    for inst in &b.insts {
+        match *inst {
+            Inst::Carrier {
+                to,
+                kind:
+                    CarrierKind::Slice { from: source, .. }
+                    | CarrierKind::Column { from: source, .. }
+                    | CarrierKind::MapGroups { from: source }
+                    | CarrierKind::LocatorWindow { from: source }
+                    | CarrierKind::FrozenView { from: source }
+                    | CarrierKind::Frame {
+                        storage: source, ..
+                    },
+            } => {
+                mark_name(n + source.index(), escapes, &mut fill_slot);
+                mark_name(n + to.index(), escapes, &mut fill_slot);
+            }
+            Inst::Carrier {
+                to,
+                kind: CarrierKind::Block { .. },
+            } => {
+                mark_name(n + to.index(), escapes, &mut fill_slot);
+            }
+            Inst::Copy {
+                to,
+                from: source,
+                transfer: Transfer::Lend,
+                ..
+            } => {
+                mark_name(n + source.index(), escapes, &mut fill_slot);
+                mark_name(n + to.index(), escapes, &mut fill_slot);
+            }
+            Inst::Store { address, value } if matches!(b.values[value.index()], Ty::Ptr(_)) => {
+                mark_name(n + address.index(), escapes, &mut fill_slot);
+            }
+            Inst::Call { call } => {
+                let site = &b.calls[call.index()];
+                let args = site.args.get(&b.pools.args).unwrap_or_default();
+                if matches!(
+                    site.callee,
+                    Callee::Runtime(
+                        RtOp::LocatorElement { .. }
+                            | RtOp::LocatorField { .. }
+                            | RtOp::LocatorStep { .. }
+                            | RtOp::SeqIndexElement { .. }
+                    )
+                ) && let [Arg::Address(to), Arg::Address(source), ..] = args
+                {
+                    mark_name(n + source.index(), escapes, &mut fill_slot);
+                    mark_name(n + to.index(), escapes, &mut fill_slot);
+                }
+                let Some(sig) = signatures.get(site.signature.index()) else {
+                    continue;
+                };
+                if sig.anchors.is_empty() {
+                    continue;
+                }
+                let dest = usize::from(sig.dest.is_some());
+                let param_arg = |idx: u32| -> Option<Arg> {
+                    match (site.callee, idx) {
+                        (Callee::Closure(c), 0) => Some(Arg::Address(c)),
+                        (Callee::Closure(_), idx) => args.get(dest + idx as usize - 1).copied(),
+                        (_, idx) => args.get(dest + idx as usize).copied(),
+                    }
+                };
+                for kept in &sig.anchors {
+                    let KeptFrom::Place(j) = kept.from else {
+                        continue;
+                    };
+                    if let Some(src) = param_arg(j) {
+                        mark_arg(src, escapes, &mut fill_slot);
+                    }
+                    let target = match kept.into {
+                        Held::Input(_) => None,
+                        Held::Param(idx) => param_arg(idx),
+                        Held::Result if dest == 1 => args.first().copied(),
+                        Held::Result => None,
+                    };
+                    if let Some(dst) = target {
+                        mark_arg(dst, escapes, &mut fill_slot);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for inst in &b.insts {
+            let (to, source) = match *inst {
+                Inst::Copy {
+                    to,
+                    from: source,
+                    transfer: Transfer::Plain | Transfer::Move,
+                    ..
+                }
+                | Inst::Move {
+                    to, from: source, ..
+                } => (to, source),
+                _ => continue,
+            };
+            if from[n + source.index()]
+                .iter()
+                .any(|&s| (s as usize) < k && fill_slot[s as usize])
+            {
+                for &s in &from[n + to.index()] {
+                    if (s as usize) < k && !fill_slot[s as usize] {
+                        fill_slot[s as usize] = true;
+                        escapes[s as usize] = true;
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// The blocks reached by this block's terminator.
 pub(super) fn targets(b: &Body, bi: usize) -> Vec<usize> {
     let edge = |e: &EdgeId| b.edges[e.index()].target.index();

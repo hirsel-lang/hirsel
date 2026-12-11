@@ -212,7 +212,10 @@ impl Own<'_> {
                     // A callee owns its `own` arguments from entry: they are
                     // consumed on its failure edge too (§3.9).
                     edge_buf.copy_from_slice(&now);
-                    for a in acts.iter().filter(|a| matches!(a, Act::Consume(_))) {
+                    for a in acts
+                        .iter()
+                        .filter(|a| matches!(a, Act::Consume(_) | Act::ViewCall(_)))
+                    {
                         self.apply(m, &mut edge_buf, a, false, &mut seen)
                             .map_err(|e| Error::Own(e.in_block(bi)))?;
                     }

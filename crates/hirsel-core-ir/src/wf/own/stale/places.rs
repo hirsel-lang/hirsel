@@ -95,6 +95,111 @@ pub(super) fn behind(p: &Pl, t: &Pl) -> bool {
             .iter()
             .any(|&(k, ..)| matches!(k, 6 | 7))
 }
+/// `o` lies strictly behind a `box` holder barrier reachable from `p`: a callee
+/// handed `&view p` may cross that `box` barrier and mutate or free what lies
+/// inside its payload (`Cell`, `Log`).
+pub(super) fn behind_box(o: &Pl, p: &Pl) -> bool {
+    box_barrier_pos(o, p).is_some()
+}
+
+/// `o` lies strictly under a `box` holder barrier reachable from `p` across a
+/// further `deref` or `case` step: a callee handed `&view p` cannot free the
+/// `box` node itself (its word lives in frozen storage), but it may free or
+/// retag carriers, inner holders, or variants owned inside the `box` payload.
+pub(super) fn under_box(o: &Pl, p: &Pl) -> bool {
+    let Some(pos) = box_barrier_pos(o, p) else {
+        return false;
+    };
+    o.steps[pos + 1..]
+        .iter()
+        .any(|&(k, ..)| matches!(k, 1 | 6 | 7))
+}
+
+fn box_barrier_pos(o: &Pl, p: &Pl) -> Option<usize> {
+    if o.root != p.root || !overlap(o, p) {
+        return None;
+    }
+    let skip = if !p.cut && o.steps.starts_with(&p.steps) {
+        p.steps.len()
+    } else {
+        p.steps
+            .iter()
+            .zip(&o.steps)
+            .take_while(|(a, b)| a == b)
+            .count()
+    };
+    o.steps[skip..]
+        .iter()
+        .position(|&(k, _, boxed)| matches!(k, 6 | 7) && boxed != 0)
+        .map(|i| skip + i)
+}
+
+/// Borrows and holds under a `box` barrier reachable from each `&view`/`&take`/closure
+/// call argument (including closure environments captured in `Inst::Closure`).
+pub(super) fn view_call_kills(
+    b: &Body,
+    l: &Names,
+    slots: usize,
+    view_call_sites: &[Arg],
+    vals: &ByRoot<Id>,
+    held: &ByRoot<(u32, bool)>,
+    scratch: &Debit<'_>,
+) -> Result<HashMap<Arg, Vec<Id>>, Error> {
+    let mut view_calls: HashMap<Arg, Vec<Id>> = HashMap::new();
+    if view_call_sites.is_empty() {
+        return Ok(view_calls);
+    }
+    let closures: Vec<(usize, usize)> = b
+        .insts
+        .iter()
+        .filter_map(|i| match *i {
+            Inst::Closure { to, env, .. } => Some((to.index(), env.index())),
+            _ => None,
+        })
+        .collect();
+    for &arg in view_call_sites {
+        scratch.check()?;
+        let mut places = own_names::reaches(l, slots, l.places(arg), false, scratch)?.into_owned();
+        if !closures.is_empty() {
+            let mut i = 0;
+            while i < places.len() {
+                scratch.check()?;
+                let p = places[i].clone();
+                i += 1;
+                for &(to, env) in &closures {
+                    if l.addrs[to].iter().any(|t| overlap(&p, t)) {
+                        for q in own_names::reaches(l, slots, &l.vals[env], false, scratch)?.iter()
+                        {
+                            if !places.contains(q) {
+                                scratch.reserve(&mut places, 1)?;
+                                places.push(q.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut ids = Vec::new();
+        for p in &places {
+            for (o, id) in vals.at(p.root) {
+                if under_box(o, p) {
+                    push(&mut ids, *id);
+                }
+            }
+            for (o, (e, lend)) in held.at(p.root) {
+                if (*lend && behind_box(o, p)) || (!*lend && under_box(o, p)) {
+                    push(&mut ids, Id::Hold(*e));
+                }
+            }
+        }
+        if !ids.is_empty() {
+            scratch.allocation::<Id>(ids.len() + 1)?;
+            view_calls.insert(arg, ids);
+        }
+    }
+    Ok(view_calls)
+}
+
 /// A write over `w` writes all of `p`.
 pub(super) fn over(w: &Pl, p: &Pl) -> bool {
     w.root == p.root && !w.cut && p.steps.starts_with(&w.steps)

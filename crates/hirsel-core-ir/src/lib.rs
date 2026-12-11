@@ -1017,8 +1017,8 @@
 //! a word that is no holder word reaches what the body stores in any word that
 //! word's place may share bytes with (directly, through a `copy`, or as a call's
 //! anchored `dest` view or `mut` argument), and the word's place and its `deref`.
-//! Two words of one parameter's place are taken to point apart, which the caller
-//! does not yet prove.
+//! Two words of one parameter's place are taken to point apart, which the body
+//! that fills the row proves when the row leaves it (`wf/own_names/rows.rs`).
 //!
 //! The test evaluator checks the rest on every call: a `mut` place or
 //! the destination overlaps no other argument's place, and no write touches a

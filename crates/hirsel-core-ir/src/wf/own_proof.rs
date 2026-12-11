@@ -652,7 +652,7 @@ impl<'m, 'o, 'a> Projection<'m, 'o, 'a> {
                     out.push(format!(".live {r}"));
                 }
             }
-            Act::Escape(_) | Act::MutArg(_) => {}
+            Act::Escape(_) | Act::MutArg(_) | Act::ViewCall(_) => {}
         }
         Ok(())
     }

@@ -44,6 +44,9 @@ pub(in crate::wf) enum Act {
     Escape(Arg),
     /// A `mut` borrow argument: the callee may write through it.
     MutArg(ValueId),
+    /// A `view`, `take`, or closure-environment call argument: the callee may
+    /// cross a `box` holder barrier under it and replace or free the payload.
+    ViewCall(Arg),
 }
 
 impl Own<'_> {
@@ -174,12 +177,39 @@ impl Own<'_> {
             Inst::Call { call } => {
                 let site = &self.b.calls[call.index()];
                 let sig = &m.signatures[site.signature.index()];
-                if let Callee::Closure(a) = site.callee {
-                    out.push(Act::Use(a));
-                }
+                let runtime = matches!(site.callee, Callee::Runtime(_));
                 let args = site.args.get(&self.b.pools.args).unwrap_or_default();
                 let dest = usize::from(sig.dest.is_some());
                 let skip = usize::from(matches!(site.callee, Callee::Closure(_)));
+                if !runtime {
+                    if let Callee::Closure(a) = site.callee {
+                        out.push(Act::ViewCall(Arg::Address(a)));
+                    }
+                    for (k, &arg) in args.iter().enumerate() {
+                        match (
+                            arg,
+                            k.checked_sub(dest).and_then(|k| sig.params.get(k + skip)),
+                        ) {
+                            (
+                                Arg::Address(a),
+                                Some(Param::Address {
+                                    loan: Loan::View | Loan::Take,
+                                    ..
+                                }),
+                            ) => out.push(Act::ViewCall(Arg::Address(a))),
+                            (
+                                Arg::Value(v),
+                                Some(Param::Borrow {
+                                    loan: Loan::View, ..
+                                }),
+                            ) => out.push(Act::ViewCall(Arg::Value(v))),
+                            _ => {}
+                        }
+                    }
+                }
+                if let Callee::Closure(a) = site.callee {
+                    out.push(Act::Use(a));
+                }
                 for (k, arg) in args.iter().enumerate() {
                     let Arg::Address(a) = *arg else { continue };
                     match k.checked_sub(dest).map(|k| sig.params.get(k + skip)) {
