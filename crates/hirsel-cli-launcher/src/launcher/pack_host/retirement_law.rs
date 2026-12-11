@@ -386,7 +386,7 @@ fn switch(install: &Path, work: &Path) {
             installer,
             board: Arc::new(Mutex::new(Board::new(notices).unwrap())),
             places: BTreeMap::new(),
-            admitted: None,
+            admitted: AdmittedCache::default(),
         };
         let group_dir = |name| {
             let path = work.join(name);

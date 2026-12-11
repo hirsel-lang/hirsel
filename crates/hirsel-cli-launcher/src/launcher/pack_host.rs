@@ -9,6 +9,8 @@
 //! A candidate the head refuses is abandoned on the launcher's order. A
 //! replacement whose launch plan names other grants than its head's Execution
 //! was opened with is refused at Stage; the launcher replaces that Place cold.
+mod admitted;
+use admitted::AdmittedCache;
 mod describe;
 mod notices;
 pub use describe::{inspect_admitted_place, inspect_packed_place};
@@ -38,7 +40,7 @@ use hirsel_core_driver::code_admission::{
     NativeSemantics, VerifiedRelease, admit_local_serving, limits::local_admission_limits,
 };
 use hirsel_core_driver::code_store::CodeStore;
-use hirsel_core_driver::native::recipe_build::{ServingExecutor, read_packed_launch};
+use hirsel_core_driver::native::recipe_build::ServingExecutor;
 use hirsel_core_driver::{Link, NativeOptions};
 use hirsel_core_ids::ContentHash;
 use hirsel_core_ir::release_recipe::ObjectRef;
@@ -408,15 +410,7 @@ struct Host<'a> {
     installer: &'static hirsel_code::ServingInstaller,
     board: Arc<Mutex<Board>>,
     places: BTreeMap<Child, Held>,
-    admitted: Option<AdmittedPacked>,
-}
-
-/// Keep the last checked launch and descriptor facts without retaining the
-/// verified Core closure or pinning native code while the Place is idle.
-struct AdmittedPacked {
-    code: PathBuf,
-    plan: LaunchPlan,
-    recipe: hirsel_mod::ServingRecipe,
+    admitted: AdmittedCache,
 }
 
 fn directory_phase(live: bool) -> &'static str {
@@ -437,20 +431,9 @@ impl Host<'_> {
         module: &std::path::Path,
         digest: ContentHash,
     ) -> Result<(LaunchPlan, hirsel_mod::ServingRecipe, PackedImage, bool), Error> {
-        if self
+        let admitted = self
             .admitted
-            .as_ref()
-            .is_none_or(|admitted| admitted.code != code || admitted.recipe.root != root.hash)
-        {
-            let (recipe, plan) =
-                read_packed_launch(&CodeStore::new(code), root, decoded_bytes, self.compiler)?;
-            self.admitted = Some(AdmittedPacked {
-                code: code.to_owned(),
-                plan,
-                recipe,
-            });
-        }
-        let admitted = self.admitted.as_ref().expect("admitted above");
+            .get_or_load(self.compiler, code, root, decoded_bytes)?;
         let install = |refusal| format!("install: {refusal:?}");
         // A live generation's checked directory serves Start and Stage without
         // reading the module again.
@@ -953,7 +936,7 @@ pub unsafe fn run_worker(
             installer,
             board,
             places: BTreeMap::new(),
-            admitted: None,
+            admitted: AdmittedCache::default(),
         };
         ContainedWorker::scope(|runtime| host.orders(runtime, orders, &room))
             .map_err(|stop| format!("{stop:?}"))?

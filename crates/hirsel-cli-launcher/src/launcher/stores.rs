@@ -6,10 +6,12 @@ use super::{Artifact, Image, ImageFile, Images};
 use hirsel_core_driver::code_admission::ObjectKey;
 use hirsel_core_driver::code_store::{CodeStore, ObjectKind};
 use hirsel_core_ids::ContentHash;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+const RESOLVED_CACHE_LIMIT: usize = 512;
 
 pub(crate) struct Stores {
     compiler: hirsel_core_ids::CompilerIdentity,
@@ -18,6 +20,10 @@ pub(crate) struct Stores {
     code_root: std::path::PathBuf,
     code: CodeStore,
     edge: Option<Arc<super::EdgeHost>>,
+    resolved: Mutex<BTreeMap<[u8; 32], Image>>,
+    remembered_descriptions: Mutex<BTreeMap<[u8; 32], ContentHash>>,
+    #[cfg(test)]
+    resolve_loads: std::sync::atomic::AtomicUsize,
 }
 
 impl Stores {
@@ -37,6 +43,10 @@ impl Stores {
             code_root: state.join("code"),
             code: CodeStore::new(state.join("code")),
             edge: None,
+            resolved: Mutex::new(BTreeMap::new()),
+            remembered_descriptions: Mutex::new(BTreeMap::new()),
+            #[cfg(test)]
+            resolve_loads: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -83,6 +93,9 @@ impl Stores {
 
 impl Stores {
     fn image(&self, record: hirsel_core_driver::AssemblyRecord) -> Result<Image, String> {
+        #[cfg(test)]
+        self.resolve_loads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let recipe = record
             .read_recipe(&self.code)
             .map_err(|e| format!("recipe: {e}"))?;
@@ -95,7 +108,7 @@ impl Stores {
         if record.packed {
             let module = self
                 .records
-                .open_module(record.identity, record.digest)
+                .open_module_named(record.identity, record.digest)
                 .map_err(|e| format!("module: {e}"))?;
             let services = hirsel_core_driver::native::recipe_build::read_serve_services(
                 &self.code,
@@ -158,6 +171,23 @@ impl Stores {
             env: env_grant(&recipe),
         })
     }
+    fn cached_image(&self, assembly: [u8; 32]) -> Option<Image> {
+        self.resolved
+            .lock()
+            .unwrap()
+            .get(&assembly)
+            .and_then(Image::copy)
+    }
+
+    fn cache_image(&self, assembly: [u8; 32], image: &Image) {
+        if let Some(copy) = image.copy() {
+            let mut resolved = self.resolved.lock().unwrap();
+            if resolved.len() >= RESOLVED_CACHE_LIMIT && !resolved.contains_key(&assembly) {
+                resolved.clear();
+            }
+            resolved.insert(assembly, copy);
+        }
+    }
 }
 
 impl Images for Stores {
@@ -166,8 +196,25 @@ impl Images for Stores {
         assembly: [u8; 32],
         ready: &super::session::PlaceReady,
     ) -> io::Result<()> {
+        let describe_hash =
+            ContentHash::of_parts("hirsel.describe.v1", [ready.describe.as_slice()]);
+        if self
+            .remembered_descriptions
+            .lock()
+            .unwrap()
+            .get(&assembly)
+            .is_some_and(|known| *known == describe_hash)
+        {
+            return Ok(());
+        }
         let record = self.records.assembly(ContentHash(assembly))?;
-        self.records.put_description(&record, &ready.describe)
+        self.records.put_description(&record, &ready.describe)?;
+        let mut remembered = self.remembered_descriptions.lock().unwrap();
+        if remembered.len() >= RESOLVED_CACHE_LIMIT && !remembered.contains_key(&assembly) {
+            remembered.clear();
+        }
+        remembered.insert(assembly, describe_hash);
+        Ok(())
     }
 
     fn resolve(&self, assembly: [u8; 32]) -> Result<Image, String> {
@@ -178,11 +225,16 @@ impl Images for Stores {
         {
             return self.certs_host(edge);
         }
+        if let Some(cached) = self.cached_image(assembly) {
+            return Ok(cached);
+        }
         let record = self
             .records
             .assembly(ContentHash(assembly))
             .map_err(|e| format!("assembly record: {e}"))?;
-        self.image(record)
+        let image = self.image(record)?;
+        self.cache_image(assembly, &image);
+        Ok(image)
     }
 
     fn for_image(&self, digest: [u8; 32]) -> Result<Image, String> {
@@ -190,7 +242,13 @@ impl Images for Stores {
             .records
             .for_image(ContentHash(digest))
             .map_err(|e| format!("assembly record: {e}"))?;
-        self.image(record)
+        let assembly = record.identity.0;
+        if let Some(cached) = self.cached_image(assembly) {
+            return Ok(cached);
+        }
+        let image = self.image(record)?;
+        self.cache_image(assembly, &image);
+        Ok(image)
     }
 
     fn collect(
@@ -224,6 +282,14 @@ impl Images for Stores {
                     .map(|(kind, object)| key_of(kind, object.hash)),
             );
         }
+        self.resolved
+            .lock()
+            .unwrap()
+            .retain(|assembly, _| assemblies.contains(&ContentHash(*assembly)));
+        self.remembered_descriptions
+            .lock()
+            .unwrap()
+            .retain(|assembly, _| assemblies.contains(&ContentHash(*assembly)));
         let removed = self.records.collect(&assemblies, &images, checkpoint)?;
         let code_removed = self.code.collect(
             |kind, hash| {
@@ -256,5 +322,173 @@ fn env_grant(
     {
         [patterns] => hirsel_core_net::EnvPatterns::parse(patterns),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::launcher::objects::{
+        AssembledArtifact, encode_test_describe, take_write_record_sync_dir_calls,
+    };
+    use crate::launcher::session::PlaceReady;
+    use hirsel_core_driver::AssemblyRecord;
+    use hirsel_core_driver::test_fixtures::admission::Fixture;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    fn minimal_hmod(coreir: ContentHash, text_seed: u8) -> Vec<u8> {
+        hirsel_mod::Image {
+            header: hirsel_mod::Header {
+                target: hirsel_core_layout::Target::X86_64Linux,
+                backend: hirsel_mod::Backend::Cranelift,
+                policy: 0,
+                abi: hirsel_mod::abi(),
+                compiler: ContentHash([0xa2; 32]),
+                coreir,
+                text_align: 64,
+                data_align: 64,
+                density: hirsel_mod::Density::Packed,
+            },
+            text: vec![text_seed; 16],
+            data: vec![0; 8],
+            imports: Vec::new(),
+            text_fixups: Vec::new(),
+            data_fixups: Vec::new(),
+            entries: Vec::new(),
+            spans: Vec::new(),
+            cfi: Vec::new(),
+            sites: Vec::new(),
+            names: Vec::new(),
+        }
+        .encode()
+    }
+
+    fn publish_packed_fixture(stores: &Stores, text_seed: u8) -> (AssemblyRecord, Vec<u8>) {
+        let fixture = Fixture::leaf();
+        for (key, bytes) in &fixture.objects {
+            stores.code.put(key.kind, bytes).unwrap();
+        }
+        let recipe_ref = stores
+            .code
+            .put(ObjectKind::Recipe, &fixture.recipe.encode())
+            .unwrap();
+        let module_bytes = minimal_hmod(recipe_ref.hash, text_seed);
+        let decoded_limit =
+            hirsel_core_driver::code_admission::limits::control_limits().decoded_bytes as u64;
+        let record = AssemblyRecord::new_packed(
+            recipe_ref,
+            ContentHash([text_seed; 32]),
+            decoded_limit,
+            &module_bytes,
+        );
+        stores
+            .records()
+            .put_assembly(&record, AssembledArtifact::Packed(&module_bytes))
+            .unwrap();
+        (record, module_bytes)
+    }
+
+    fn place_ready(describe: Vec<u8>) -> PlaceReady {
+        PlaceReady {
+            version: 1,
+            store_hi: 0,
+            store_lo: 1,
+            release: vec![0; 32],
+            ready_ns: 0,
+            ingress_sockets: 0,
+            read: Vec::new(),
+            describe,
+        }
+    }
+
+    #[test]
+    fn stores_resolve_caches_by_assembly_and_invalidates_on_collect() {
+        let dir = tempfile::tempdir().unwrap();
+        let stores =
+            Stores::open(hirsel_compiler_id::IDENTITY, dir.path(), Duration::ZERO).unwrap();
+        let (first, _) = publish_packed_fixture(&stores, 0xaa);
+        let (second, _) = publish_packed_fixture(&stores, 0xbb);
+
+        let img1 = stores.resolve(first.identity.0).unwrap();
+        assert_eq!(img1.digest, first.digest.0);
+        assert_eq!(img1.assembly, first.identity.0);
+        assert_eq!(stores.resolve_loads.load(Ordering::Relaxed), 1);
+
+        // Subsequent resolves for the same assembly must hit the in-memory cache (zero disk/decode).
+        let img2 = stores.resolve(first.identity.0).unwrap();
+        let img3 = stores.resolve(first.identity.0).unwrap();
+        assert_eq!(img2.digest, first.digest.0);
+        assert_eq!(img3.digest, first.digest.0);
+        assert_eq!(
+            stores.resolve_loads.load(Ordering::Relaxed),
+            1,
+            "second and third Stores::resolve for same assembly must hit cache"
+        );
+
+        // Distinct assembly loads once and caches independently.
+        let other = stores.resolve(second.identity.0).unwrap();
+        assert_eq!(other.digest, second.digest.0);
+        assert_eq!(stores.resolve_loads.load(Ordering::Relaxed), 2);
+        let _ = stores.resolve(second.identity.0).unwrap();
+        assert_eq!(stores.resolve_loads.load(Ordering::Relaxed), 2);
+
+        // Collect keeping only `second` must evict `first` from disk AND cache, while keeping `second` cached.
+        let keep = BTreeSet::from([second.identity.0]);
+        stores.collect(&keep, &|_| false, &mut || {}).unwrap();
+
+        assert!(
+            stores.resolve(first.identity.0).is_err(),
+            "evicted assembly must never be served stale from cache"
+        );
+        let still_kept = stores.resolve(second.identity.0).unwrap();
+        assert_eq!(still_kept.digest, second.digest.0);
+        assert_eq!(
+            stores.resolve_loads.load(Ordering::Relaxed),
+            2,
+            "kept assembly should remain cached across collect"
+        );
+    }
+
+    #[test]
+    fn stores_remember_description_memoizes_and_still_refuses_tamper() {
+        let dir = tempfile::tempdir().unwrap();
+        let stores =
+            Stores::open(hirsel_compiler_id::IDENTITY, dir.path(), Duration::ZERO).unwrap();
+        let (record, _) = publish_packed_fixture(&stores, 0xcc);
+
+        let describe = encode_test_describe(record.digest.0, 1 << 16);
+        let ready = place_ready(describe);
+        stores
+            .remember_description(record.identity.0, &ready)
+            .unwrap();
+
+        let _ = take_write_record_sync_dir_calls();
+        stores
+            .remember_description(record.identity.0, &ready)
+            .unwrap();
+        assert_eq!(
+            take_write_record_sync_dir_calls(),
+            0,
+            "memoized remember_description must not sync_dir"
+        );
+
+        // A tampered Describe with a mismatched digest must still be refused.
+        let mut bad_digest = record.digest.0;
+        bad_digest[0] ^= 0xff;
+        let tampered = place_ready(encode_test_describe(bad_digest, 1 << 16));
+        let err = stores
+            .remember_description(record.identity.0, &tampered)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // Collecting the assembly evicts its memoized description too.
+        stores
+            .collect(&BTreeSet::new(), &|_| false, &mut || {})
+            .unwrap();
+        let evicted = stores
+            .remember_description(record.identity.0, &ready)
+            .unwrap_err();
+        assert_eq!(evicted.kind(), io::ErrorKind::NotFound);
     }
 }

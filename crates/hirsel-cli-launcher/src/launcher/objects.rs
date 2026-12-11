@@ -34,7 +34,9 @@ impl Records {
             .open(root.join("LOCK"))?;
         owner.try_lock()?;
         for name in ["images", "assemblies", "modules", "descriptions"] {
-            fs::create_dir_all(root.join(name))?;
+            let dir = root.join(name);
+            fs::create_dir_all(&dir)?;
+            sync_dir(&dir)?;
         }
         sync_dir(&root)?;
         Ok(Self {
@@ -233,6 +235,24 @@ impl Records {
         Ok(path)
     }
 
+    /// Check that the packed Place module of `assembly` exists and its header and block
+    /// table compose to `digest`, without reading or hashing block payloads. The pack host
+    /// verifies every block against `digest` when opening the module.
+    pub(crate) fn open_module_named(
+        &self,
+        assembly: ContentHash,
+        digest: ContentHash,
+    ) -> io::Result<PathBuf> {
+        let path = self.module_path(assembly);
+        let file = File::open(&path)?;
+        let (_, actual) = hirsel_mod::named(&file)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "module digest"))?;
+        if actual != digest {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "module digest"));
+        }
+        Ok(path)
+    }
+
     pub(crate) fn open_image(&self, digest: ContentHash) -> io::Result<File> {
         let mut file = File::open(self.image_path(digest))?;
         let mut hash = Sha256Writer::default();
@@ -295,16 +315,23 @@ pub(crate) fn read_assembly(path: &Path, identity: ContentHash) -> io::Result<As
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "assembly record key or mode"))
 }
 
+#[cfg(test)]
+thread_local! {
+    static WRITE_RECORD_SYNC_DIR_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn write_record(path: &Path, bytes: &[u8], mode: u32, immutable: bool) -> io::Result<()> {
     let parent = path.parent().unwrap();
     if immutable && record_matches(path, bytes)? {
-        return sync_dir(parent);
+        return Ok(());
     }
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
     file.write_all(bytes)?;
     file.as_file()
         .set_permissions(Permissions::from_mode(mode))?;
     let (_, staged) = file.into_parts();
+    #[cfg(test)]
+    WRITE_RECORD_SYNC_DIR_CALLS.with(|calls| calls.set(calls.get() + 1));
     durable_publish(&staged, path)?;
     staged.keep()?;
     Ok(())
@@ -328,4 +355,197 @@ fn record_matches(path: &Path, bytes: &[u8]) -> io::Result<bool> {
         }
     }
     Ok(existing.read(&mut buffer[..1])? == 0)
+}
+
+#[cfg(test)]
+pub(super) fn take_write_record_sync_dir_calls() -> usize {
+    WRITE_RECORD_SYNC_DIR_CALLS.with(|calls| calls.replace(0))
+}
+
+#[cfg(test)]
+pub(super) fn encode_test_describe(digest: [u8; 32], n_place: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    let push_u32 = |buf: &mut Vec<u8>, v: u32| buf.extend_from_slice(&v.to_le_bytes());
+    let push_u64 = |buf: &mut Vec<u8>, v: u64| buf.extend_from_slice(&v.to_le_bytes());
+    let push_bytes = |buf: &mut Vec<u8>, b: &[u8]| {
+        push_u32(buf, b.len() as u32);
+        buf.extend_from_slice(b);
+    };
+    push_u32(&mut out, u32::MAX);
+    push_u32(&mut out, hirsel_core_ids::launch::DESCRIBE_VERSION);
+    push_bytes(&mut out, &digest);
+    push_bytes(&mut out, b"x86_64-unknown-linux-gnu");
+    push_u64(&mut out, n_place);
+    push_bytes(&mut out, &[0u8; 32]);
+    // exported, tables, bindings, hooks, host_entries, sizing=None
+    for _ in 0..6 {
+        push_u32(&mut out, 0);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+
+    #[test]
+    fn immutable_write_record_skips_redundant_sync_dir_and_recovers_tamper() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("record");
+        let payload = b"immutable-record-payload";
+
+        let _ = take_write_record_sync_dir_calls();
+        write_record(&path, payload, 0o400, true).unwrap();
+        assert_eq!(
+            take_write_record_sync_dir_calls(),
+            1,
+            "initial write must durably publish and sync parent dir"
+        );
+        let first_ino = fs::metadata(&path).unwrap().ino();
+
+        // Second write with identical immutable bytes must neither rewrite nor sync_dir.
+        write_record(&path, payload, 0o400, true).unwrap();
+        assert_eq!(
+            take_write_record_sync_dir_calls(),
+            0,
+            "already-matching immutable record must not call sync_dir"
+        );
+        assert_eq!(
+            fs::metadata(&path).unwrap().ino(),
+            first_ino,
+            "already-matching immutable record must not rewrite the file"
+        );
+
+        // Tampering with the on-disk bytes must be caught and durably replaced.
+        fs::set_permissions(&path, Permissions::from_mode(0o600)).unwrap();
+        fs::write(&path, b"tampered-record-payload!").unwrap();
+        write_record(&path, payload, 0o400, true).unwrap();
+        assert_eq!(
+            take_write_record_sync_dir_calls(),
+            1,
+            "tampered record replacement must durably publish and sync parent dir"
+        );
+        assert_eq!(fs::read(&path).unwrap(), payload);
+        assert_ne!(
+            fs::metadata(&path).unwrap().ino(),
+            first_ino,
+            "tampered record must be replaced atomically"
+        );
+    }
+
+    #[test]
+    fn put_description_skips_redundant_sync_dir_and_refuses_invalid_binding() {
+        let dir = tempfile::tempdir().unwrap();
+        let records = Records::open(dir.path()).unwrap();
+        let recipe = hirsel_core_ir::release_recipe::ObjectRef {
+            hash: ContentHash([0x11; 32]),
+            len: 0,
+        };
+        let mod_bytes = b"packed-module-bytes";
+        let record =
+            AssemblyRecord::new_packed(recipe, ContentHash([0x22; 32]), 1 << 20, mod_bytes);
+        records
+            .put_assembly(&record, AssembledArtifact::Packed(mod_bytes))
+            .unwrap();
+
+        let describe = encode_test_describe(record.digest.0, 1 << 16);
+        let _ = take_write_record_sync_dir_calls();
+        records.put_description(&record, &describe).unwrap();
+
+        // Second put_description with identical bytes skips sync_dir.
+        let _ = take_write_record_sync_dir_calls();
+        records.put_description(&record, &describe).unwrap();
+        assert_eq!(
+            take_write_record_sync_dir_calls(),
+            0,
+            "repeat put_description must not call sync_dir"
+        );
+
+        // Mismatched digest is still refused.
+        let mut wrong_digest = record.digest.0;
+        wrong_digest[0] ^= 1;
+        let bad = encode_test_describe(wrong_digest, 1 << 16);
+        let err = records.put_description(&record, &bad).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn open_module_named_checks_header_and_table_and_open_module_catches_payload_tamper() {
+        let dir = tempfile::tempdir().unwrap();
+        let records = Records::open(dir.path()).unwrap();
+        let recipe = hirsel_core_ir::release_recipe::ObjectRef {
+            hash: ContentHash([0x33; 32]),
+            len: 0,
+        };
+        let mod_bytes = hirsel_mod::Image {
+            header: hirsel_mod::Header {
+                target: hirsel_core_layout::Target::X86_64Linux,
+                backend: hirsel_mod::Backend::Cranelift,
+                policy: 0,
+                abi: hirsel_mod::abi(),
+                compiler: ContentHash([0x44; 32]),
+                coreir: recipe.hash,
+                text_align: 64,
+                data_align: 64,
+                density: hirsel_mod::Density::Packed,
+            },
+            text: vec![0x90; 64],
+            data: vec![0; 8],
+            imports: Vec::new(),
+            text_fixups: Vec::new(),
+            data_fixups: Vec::new(),
+            entries: Vec::new(),
+            spans: Vec::new(),
+            cfi: Vec::new(),
+            sites: Vec::new(),
+            names: Vec::new(),
+        }
+        .encode();
+        let record =
+            AssemblyRecord::new_packed(recipe, ContentHash([0x55; 32]), 1 << 20, &mod_bytes);
+        records
+            .put_assembly(&record, AssembledArtifact::Packed(&mod_bytes))
+            .unwrap();
+
+        // Valid module passes header/table naming check without full-block hashing.
+        let path = records
+            .open_module_named(record.identity, record.digest)
+            .unwrap();
+        assert_eq!(path, records.module_path(record.identity));
+
+        // Wrong expected digest is refused immediately.
+        let mut wrong = record.digest;
+        wrong.0[0] ^= 1;
+        assert_eq!(
+            records
+                .open_module_named(record.identity, wrong)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // Truncated or malformed module is refused immediately.
+        fs::set_permissions(&path, Permissions::from_mode(0o600)).unwrap();
+        fs::write(&path, &mod_bytes[..mod_bytes.len() - 1]).unwrap();
+        assert_eq!(
+            records
+                .open_module_named(record.identity, record.digest)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // Full `open_module` still detects single-byte payload tampering even when header/table matches.
+        let mut payload_tampered = mod_bytes.clone();
+        *payload_tampered.last_mut().unwrap() ^= 0x01;
+        fs::write(&path, &payload_tampered).unwrap();
+        assert_eq!(
+            records
+                .open_module(record.identity, record.digest)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
 }
