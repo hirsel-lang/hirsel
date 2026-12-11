@@ -4,6 +4,11 @@
 use super::Access;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::sync::Mutex;
+
+/// Live `(writer_base, band_bytes)` views so `publish` can drop all writer PTEs
+/// (including pre-trapped window tails) with `MADV_DONTNEED`.
+static WRITERS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
 #[cfg(target_arch = "x86_64")]
 pub(crate) const HOST_TARGET: hirsel_core_layout::Target = hirsel_core_layout::Target::X86_64Linux;
@@ -140,7 +145,12 @@ pub(crate) fn reserve(bytes: usize) -> io::Result<(usize, usize)> {
         check_cache_access(fd)?;
         Ok((base, writer as usize))
     })();
-    if mapped.is_err() {
+    if let Ok((_, writer_base)) = mapped {
+        WRITERS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push((writer_base, bytes));
+    } else {
         release(base, 2 * bytes);
         if !writer.is_null() && writer != libc::MAP_FAILED {
             release(writer as usize, bytes);
@@ -150,6 +160,17 @@ pub(crate) fn reserve(bytes: usize) -> io::Result<(usize, usize)> {
 }
 
 pub(crate) fn release(at: usize, bytes: usize) {
+    {
+        let mut writers = WRITERS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(index) = writers
+            .iter()
+            .position(|&(base, len)| base == at && len == bytes)
+        {
+            writers.swap_remove(index);
+        }
+    }
     // SAFETY: the caller reserved exactly this range and nothing uses it now.
     unsafe { libc::munmap(at as *mut libc::c_void, bytes) };
 }
@@ -295,18 +316,61 @@ pub(crate) fn synchronize(writer: usize, rx: usize, bytes: usize) {
     }
 }
 
+/// Zap the writer VMA's page-table entries without discarding the backing sealed
+/// memfd pages: `MADV_DONTNEED` on a `MAP_SHARED` mapping clears only this VMA's
+/// PTEs, eliminating dual-map `VmRSS` double-counting with the RX view and keeping
+/// unexecuted pages out of the writer VMA's RSS/PSS while preserving W^X and
+/// `F_SEAL_FUTURE_WRITE`.
+fn release_writer_ptes(writer: usize, bytes: usize) {
+    let range = {
+        let writers = WRITERS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        writers
+            .iter()
+            .copied()
+            .find(|&(base, len)| writer >= base && writer - base < len)
+    };
+    let (at, len) = match range {
+        Some(span) => span,
+        None => {
+            if bytes == 0 {
+                return;
+            }
+            let size = page();
+            let start = writer & !(size - 1);
+            let end = writer.saturating_add(bytes).next_multiple_of(size);
+            (start, end.saturating_sub(start))
+        }
+    };
+    if len == 0 {
+        return;
+    }
+    // SAFETY: `[at, at + len)` is the caller's live `MAP_SHARED` writer view of the
+    // sealed memfd. `MADV_DONTNEED` on `MAP_SHARED` only clears PTEs in this VMA;
+    // the backing pages and the RX alias stay intact, and the slab lock serializes
+    // every write through `writer`.
+    unsafe {
+        libc::madvise(at as *mut libc::c_void, len, libc::MADV_DONTNEED);
+    }
+}
+
 /// Complete publication or retirement after the final store.
 pub(crate) fn publish(writer: usize, rx: usize, bytes: usize) -> io::Result<()> {
     synchronize(writer, rx, bytes);
     // SAFETY: membarrier takes three integers.
-    done(unsafe {
+    let published = done(unsafe {
         libc::syscall(
             libc::SYS_membarrier,
             MEMBARRIER_PRIVATE_EXPEDITED_SYNC_CORE,
             0,
             0,
         )
-    })
+    });
+    if published.is_ok() {
+        release_writer_ptes(writer, bytes);
+    }
+    published
 }
 
 /// Read actual file identity, offsets, permissions and extents of both code views.
