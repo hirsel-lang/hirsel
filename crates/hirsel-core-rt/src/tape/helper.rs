@@ -208,7 +208,8 @@ impl Helper {
                     // SAFETY: the initialized result uniquely holds this media word.
                     MEDIA => unsafe { hirsel_rt_host::media::snapshot(word, None) },
                     SOCKET => units::crossing::sent(sockets, word, Some(0)),
-                    POSTED_PUBLISHER | POSTED_READER => Err(units::POSTED_UNRECORDED),
+                    POSTED_PUBLISHER => units::posted_snapshot(live_opt.as_deref(), word, 0, true),
+                    POSTED_READER => units::posted_snapshot(live_opt.as_deref(), word, 0, false),
                     _ => units::item_grants::sent(&grants, kind, word),
                 }
             };
@@ -263,9 +264,16 @@ impl Helper {
                         gap,
                         ending: ending.clone(),
                     };
-                    let ended = match live.side.replay() {
-                        Some(rep) => super::helper_replay::ended(rep, &frame),
-                        None => Err(Fault::Corrupt),
+                    let ended = if live.takes.posted_replay_run.is_some() {
+                        Err(Fault::Diverged(Divergence {
+                            at: live.side.replay_ref().map_or(1, |r| r.taken + 1),
+                            kind: Mismatch::Schedule,
+                        }))
+                    } else {
+                        match live.side.replay() {
+                            Some(rep) => super::helper_replay::ended(rep, &frame),
+                            None => Err(Fault::Corrupt),
+                        }
                     };
                     match ended {
                         Ok(()) => Ok(take(ending, written)),
@@ -543,6 +551,7 @@ unsafe fn spawn(
         written_frames: 0,
         stopped: None,
         provider_blobs: (std::collections::HashSet::new(), 0),
+        pending_posted_read: None,
     };
     let stream_number = recorder.stream;
     let entry = Entry::decode(parent_stream, index, body).expect("a well-formed entry");
@@ -652,7 +661,8 @@ unsafe fn replay_args(
                 },
                 SOCKET => units::crossing::sent(sockets, word, Some(0)),
                 MEDIA => hirsel_rt_host::media::snapshot(word, None),
-                POSTED_PUBLISHER | POSTED_READER => Err(units::POSTED_UNRECORDED),
+                POSTED_PUBLISHER => units::posted_snapshot(live_opt.as_deref(), word, 0, true),
+                POSTED_READER => units::posted_snapshot(live_opt.as_deref(), word, 0, false),
                 _ => Err(HANDLE),
             },
         )

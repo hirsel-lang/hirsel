@@ -3,13 +3,21 @@ use super::{Corrupt, Cursor, EndKind, put_varint};
 
 #[path = "units_entry.rs"]
 mod entry;
+#[path = "units_take.rs"]
+mod take;
 pub use entry::{Entry, EntryBody, HelperEnding};
 pub(super) use entry::{carrier, put_carrier};
+pub use take::TakeBody;
+use take::decode;
 
 /// Capability snapshot carrying a home stream and object ordinal.
 pub const HOMED_CAPABILITY: u8 = 13;
 /// Capability snapshot carrying an entry marker (`Foreign` or `Telemetry`) and slot index.
 pub const MARKER_CAPABILITY: u8 = 15;
+/// Cross-unit published register `Publisher[T]` snapshot (format 36).
+pub const POSTED_PUBLISHER: u8 = 16;
+/// Cross-unit published register `Reader[T]` snapshot (format 36).
+pub const POSTED_READER: u8 = 17;
 const CLOCK_KIND: u8 = 2;
 
 /// The stream and ordinal assigned to a virtual Clock at construction.
@@ -89,6 +97,49 @@ pub enum Arrival<'a> {
     /// NET-20: one answer on a write half lent to the shared receive of that
     /// ordinal: the half's name there and what it got. Taken in the operation.
     SharedSent(u64, u64, Sent),
+    /// P2 `posted.read` / `posted.read_if_newer`: observed version, optional
+    /// `BLOB_STREAM` digest, inline run-length `repeat_count >= 1`, and any
+    /// nested handle receiver ordinals. Taken at its own call site.
+    PostedRead(PostedRead),
+    /// P2 `Posted` root's last-handle release at its home (or owner after home ended).
+    PostedRelease(u32, u64),
+}
+
+/// Which `posted` read operation produced an [`Arrival::PostedRead`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum PostedReadKind {
+    Read = 0,
+    ReadIfNewerSome = 1,
+    ReadIfNewerNone = 2,
+}
+
+impl PostedReadKind {
+    pub const fn tag(self) -> u8 {
+        self as u8
+    }
+
+    pub fn read(tag: u8) -> Result<Self, Corrupt> {
+        match tag {
+            0 => Ok(Self::Read),
+            1 => Ok(Self::ReadIfNewerSome),
+            2 => Ok(Self::ReadIfNewerNone),
+            _ => Err(Corrupt),
+        }
+    }
+}
+
+/// Wire body of [`Arrival::PostedRead`] (format 36).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PostedRead {
+    pub reader_ordinal: u64,
+    pub home_stream: u32,
+    pub home_reg_ord: u64,
+    pub kind: PostedReadKind,
+    pub version: u64,
+    pub blob_digest: Option<[u8; 32]>,
+    pub repeat_count: u64,
+    pub nested_ordinals: Vec<u64>,
 }
 
 impl Arrival<'_> {
@@ -97,7 +148,11 @@ impl Arrival<'_> {
     pub fn own_site(&self) -> bool {
         matches!(
             self,
-            Self::Refund(_) | Self::SharedReady(_) | Self::SharedTaken(..) | Self::SharedSent(..)
+            Self::Refund(_)
+                | Self::SharedReady(_)
+                | Self::SharedTaken(..)
+                | Self::SharedSent(..)
+                | Self::PostedRead(_)
         )
     }
 }
@@ -153,6 +208,7 @@ pub enum SurvivorKind {
     UdpPool,
     GroupQueue,
     Sealed { origin: u8 },
+    Posted,
 }
 
 impl SurvivorKind {
@@ -166,6 +222,7 @@ impl SurvivorKind {
             Self::UdpPool => 5,
             Self::GroupQueue => 6,
             Self::Sealed { .. } => 7,
+            Self::Posted => 8,
         }
     }
 
@@ -186,6 +243,7 @@ impl SurvivorKind {
             5 => Self::UdpPool,
             6 => Self::GroupQueue,
             7 => Self::Sealed { origin: tag(c, 8)? },
+            8 => Self::Posted,
             _ => return Err(Corrupt),
         })
     }
@@ -648,6 +706,30 @@ fn snapshot(c: &mut Cursor<'_>, kind: u8) -> Result<(), Corrupt> {
             }
             c.varint()?;
         }
+        POSTED_PUBLISHER => {
+            let _home_stream = c.u32()?;
+            if c.varint()? == 0 || c.varint()? == 0 {
+                return Err(Corrupt);
+            }
+            c.varint()?;
+            for _ in 0..c.varint()? {
+                for _ in 0..4 {
+                    c.varint()?;
+                }
+            }
+        }
+        POSTED_READER => {
+            let _home_stream = c.u32()?;
+            if c.varint()? == 0 {
+                return Err(Corrupt);
+            }
+            c.varint()?;
+            for _ in 0..c.varint()? {
+                for _ in 0..4 {
+                    c.varint()?;
+                }
+            }
+        }
         _ => return Err(Corrupt),
     }
     Ok(())
@@ -698,208 +780,4 @@ fn outcome<'a, V>(
         EndKind::Cancelled => HelperOutcome::Cancelled(causes(c)?),
         EndKind::Deadlock => HelperOutcome::Deadlock(c.varint()?),
     })
-}
-
-fn read_arrival<'a>(c: &mut Cursor<'a>) -> Result<Arrival<'a>, Corrupt> {
-    Ok(match c.u8()? {
-        0 => Arrival::Item(c.varint()?, c.u32()?, c.varint()?, read_value(c)?),
-        1 => Arrival::Close(c.varint()?),
-        2 => Arrival::SealAnswer(c.varint()?),
-        3 => Arrival::Settlement(
-            c.varint()?,
-            match c.u8()? {
-                0 => Settlement::Accepted(c.varint()?),
-                1 => Settlement::Closed(read_value(c)?),
-                2 => Settlement::Withdrawn,
-                _ => return Err(Corrupt),
-            },
-        ),
-        4 => {
-            let ordinal = c.varint()?;
-            let kind = EndKind::read(c.u8()?)?;
-            let outcome = outcome(c, kind, read_value)?;
-            let residual = c.varint()?;
-            let run_grants = c.varint()?;
-            let survivors = (0..c.varint()?)
-                .map(|_| Survivor::read(c))
-                .collect::<Result<_, Corrupt>>()?;
-            Arrival::HelperEnd(ordinal, outcome, residual, run_grants, survivors)
-        }
-        5 => Arrival::SharedReady(c.varint()?),
-        6 => Arrival::LastRelease(c.u32()?, c.varint()?, c.u64()?, c.u64()?),
-        7 => Arrival::SharedRelease(c.u32()?, c.varint()?),
-        8 => Arrival::Cancel,
-        9 => Arrival::Refund(credit(c)?),
-        10 => Arrival::SharedTaken(
-            c.varint()?,
-            c.varint()?,
-            match c.u8()? {
-                0 => match c.bytes()? {
-                    [] => return Err(Corrupt),
-                    bytes => Taken::Bytes(bytes),
-                },
-                1 => Taken::Ended,
-                2 => Taken::Failed(c.u32()?),
-                _ => return Err(Corrupt),
-            },
-        ),
-        11 => Arrival::SharedSent(
-            c.varint()?,
-            c.varint()?,
-            match c.u8()? {
-                0 => Sent::Committed(c.varint()?),
-                1 => Sent::Failed(c.u32()?),
-                2 => Sent::Woke(c.varint()?),
-                _ => return Err(Corrupt),
-            },
-        ),
-        _ => return Err(Corrupt),
-    })
-}
-
-fn decode<'a, T>(
-    bytes: &'a [u8],
-    read: impl FnOnce(&mut Cursor<'a>) -> Result<T, Corrupt>,
-) -> Result<T, Corrupt> {
-    let mut c = Cursor::new(bytes);
-    let value = read(&mut c)?;
-    if !c.done() {
-        return Err(Corrupt);
-    }
-    Ok(value)
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct TakeBody(Vec<u8>);
-
-impl TakeBody {
-    /// The body of a `TAKE` of `arrival`. A helper end's survivors are
-    /// written in their wire order, whatever order they come in.
-    pub fn encode(arrival: &Arrival<'_>) -> Self {
-        let mut out = Vec::new();
-        match arrival {
-            Arrival::Item(ordinal, sender_stream, send_seq, value) => {
-                out.push(0);
-                put_varint(&mut out, *ordinal);
-                out.extend_from_slice(&sender_stream.to_le_bytes());
-                put_varint(&mut out, *send_seq);
-                out.extend_from_slice(value.bytes());
-            }
-            Arrival::Close(ordinal) | Arrival::SealAnswer(ordinal) => {
-                out.push(if matches!(arrival, Arrival::Close(_)) {
-                    1
-                } else {
-                    2
-                });
-                put_varint(&mut out, *ordinal);
-            }
-            Arrival::Settlement(position, settlement) => {
-                out.push(3);
-                put_varint(&mut out, *position);
-                match settlement {
-                    Settlement::Accepted(send_seq) => {
-                        out.push(0);
-                        put_varint(&mut out, *send_seq);
-                    }
-                    Settlement::Closed(value) => {
-                        out.push(1);
-                        out.extend_from_slice(value.bytes());
-                    }
-                    Settlement::Withdrawn => out.push(2),
-                }
-            }
-            Arrival::HelperEnd(ordinal, outcome, residual, run_grants, survivors) => {
-                out.push(4);
-                put_varint(&mut out, *ordinal);
-                out.push(outcome.kind().tag());
-                outcome.put(&mut out, |v| v.bytes());
-                put_varint(&mut out, *residual);
-                put_varint(&mut out, *run_grants);
-                let mut survivors = survivors.clone();
-                survivors.sort_unstable();
-                put_varint(&mut out, survivors.len() as u64);
-                for survivor in &survivors {
-                    survivor.put(&mut out);
-                }
-            }
-            Arrival::LastRelease(stream, ordinal, header, unused) => {
-                out.push(6);
-                out.extend_from_slice(&stream.to_le_bytes());
-                put_varint(&mut out, *ordinal);
-                out.extend_from_slice(&header.to_le_bytes());
-                out.extend_from_slice(&unused.to_le_bytes());
-            }
-            Arrival::SharedRelease(stream, ordinal) => {
-                out.push(7);
-                out.extend_from_slice(&stream.to_le_bytes());
-                put_varint(&mut out, *ordinal);
-            }
-            Arrival::SharedReady(set) => {
-                out.push(5);
-                put_varint(&mut out, *set);
-            }
-            Arrival::SharedTaken(set, key, taken) => {
-                out.push(10);
-                put_varint(&mut out, *set);
-                put_varint(&mut out, *key);
-                match taken {
-                    Taken::Bytes(bytes) => {
-                        out.push(0);
-                        put_varint(&mut out, bytes.len() as u64);
-                        out.extend_from_slice(bytes);
-                    }
-                    Taken::Ended => out.push(1),
-                    Taken::Failed(errno) => {
-                        out.push(2);
-                        out.extend_from_slice(&errno.to_le_bytes());
-                    }
-                }
-            }
-            Arrival::SharedSent(set, key, sent) => {
-                out.push(11);
-                put_varint(&mut out, *set);
-                put_varint(&mut out, *key);
-                match sent {
-                    Sent::Committed(n) => {
-                        out.push(0);
-                        put_varint(&mut out, *n);
-                    }
-                    Sent::Failed(errno) => {
-                        out.push(1);
-                        out.extend_from_slice(&errno.to_le_bytes());
-                    }
-                    Sent::Woke(n) => {
-                        out.push(2);
-                        put_varint(&mut out, *n);
-                    }
-                }
-            }
-            Arrival::Cancel => out.push(8),
-            Arrival::Refund(credit) => {
-                out.push(9);
-                out.push(u8::from(credit.counted));
-                put_varint(&mut out, credit.limit);
-                out.extend_from_slice(&credit.amount.to_le_bytes());
-            }
-        }
-        Self(out)
-    }
-
-    pub fn arrival(&self) -> Arrival<'_> {
-        decode(&self.0, read_arrival).ok().expect("a checked TAKE")
-    }
-
-    pub fn decode(bytes: Vec<u8>) -> Result<Self, Corrupt> {
-        decode(&bytes, read_arrival)?;
-        Ok(Self(bytes))
-    }
-
-    pub(super) fn settlement(&self) -> Option<u64> {
-        let mut c = Cursor::new(&self.0);
-        (c.u8().ok()? == 3).then(|| c.varint().expect("a checked settlement"))
-    }
-
-    pub fn bytes(&self) -> &[u8] {
-        &self.0
-    }
 }

@@ -253,6 +253,8 @@ host_ops! {
     SHARED_TX_STAMPS_DROPPED = 242,
     SHARED_INFO = 243,
     NET_NARROW_CEILING = 244,
+    /// P2 `posted.publish`: publish a `Shared[T]` snapshot to a cross-unit register.
+    POST_PUBLISH = 245,
 }
 
 // OpenMode's appended case numbers. Existing cases and tape records keep

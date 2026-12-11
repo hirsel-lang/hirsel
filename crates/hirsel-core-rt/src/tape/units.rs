@@ -16,10 +16,12 @@ use std::collections::HashMap;
 
 pub(crate) mod crossing;
 pub(crate) mod item_grants;
+mod posted;
 pub(crate) mod replay;
 mod shared;
 pub(crate) mod verdicts;
 
+pub(in crate::tape) use posted::posted_snapshot;
 pub(crate) use shared::shared_new;
 pub(super) use shared::{
     HomedReplayNode, SharedSink, StandInNode, UNNAMED_NODE, arrive, encode_shared_snapshot,
@@ -80,6 +82,14 @@ pub(super) struct Takes {
     /// Replay: stand-in `Shared` nodes arrived in this unit, kept per-unit
     /// so parallel replay threads never race or alias freed node addresses.
     pub(super) stand_in_nodes: HashMap<usize, StandInNode>,
+    /// Live `Publisher[T]` ordinal by `(home_stream, home_reg_ord)`.
+    pub(super) posted_publishers: HashMap<(u32, u64), u64>,
+    /// Live `Reader[T]` ordinal stack by `(home_stream, home_reg_ord)`.
+    pub(super) posted_readers: HashMap<(u32, u64), Vec<u64>>,
+    /// Replay: homed and stand-in `PostedRoot` metadata, kept per-unit.
+    pub(super) replay_posted_roots: HashMap<usize, posted::ReplayPostedRoot>,
+    /// Replay: active run-length expansion of a coalesced `Arrival::PostedRead`.
+    pub(super) posted_replay_run: Option<posted::PostedReplayRun>,
 }
 
 /// What every unit of the run knows of a connection made while recording: the
@@ -103,20 +113,6 @@ struct Conn {
 
 static CONNS: Mutex<Option<HashMap<usize, Conn>>> = Mutex::new(None);
 
-pub(super) const POSTED_UNRECORDED: &str =
-    "a Posted register, which this tape format does not record yet";
-
-/// Stage-1 `G-134` guard for `Posted[T]`: cuts recording or refuses replay.
-#[unsafe(export_name = "hirsel_rt_recording_posted_guard")]
-pub(crate) fn posted_guard(group: Option<Group>) {
-    noting(group, |live| {
-        if live.recording() {
-            live.cut(POSTED_UNRECORDED);
-        } else if live.replaying() {
-            live.refuse_replay(POSTED_UNRECORDED);
-        }
-    });
-}
 fn conns<R>(f: impl FnOnce(&mut HashMap<usize, Conn>) -> R) -> R {
     f(CONNS
         .lock()
@@ -472,7 +468,8 @@ pub(crate) unsafe fn send_item(
             // SAFETY: the caller pins and owns the sending item.
             MEDIA => unsafe { hirsel_rt_host::media::snapshot(word, None) },
             SOCKET => crossing::sent(sockets, word, None),
-            POSTED_PUBLISHER | POSTED_READER => Err(POSTED_UNRECORDED),
+            POSTED_PUBLISHER => posted::posted_snapshot(Some(live), word, 0, true),
+            POSTED_READER => posted::posted_snapshot(Some(live), word, 0, false),
             _ => Err(CAPABILITY_ITEM),
         };
         // SAFETY: by the contract.
@@ -881,6 +878,13 @@ pub(crate) unsafe fn take(group: Option<Group>, pump: bool, arrival: Arrival<'_>
                         n.get(&key)
                             .map(|e| name(format::SurvivorKind::Shared, e.stream, e.ordinal))
                     });
+                    let posted_reg = || {
+                        posted::roots(|r| {
+                            r.get(&key).map(|e| {
+                                name(format::SurvivorKind::Posted, e.home_stream, e.home_reg_ord)
+                            })
+                        })
+                    };
                     let conn = || {
                         conns(|c| {
                             c.get(&key).map(|e| {
@@ -888,7 +892,7 @@ pub(crate) unsafe fn take(group: Option<Group>, pump: bool, arrival: Arrival<'_>
                             })
                         })
                     };
-                    let Some(name) = node.or_else(conn) else {
+                    let Some(name) = node.or_else(posted_reg).or_else(conn) else {
                         return live.cut(UNNAMED_SURVIVOR);
                     };
                     named.push(format::Survivor { name, amount });
@@ -928,6 +932,13 @@ pub(crate) unsafe fn take(group: Option<Group>, pump: bool, arrival: Arrival<'_>
                 };
                 live.takes.nodes.remove(&node);
                 TakeBody::encode(&format::Arrival::SharedRelease(stream, ordinal))
+            }
+            Arrival::PostedRelease(root) => {
+                let Some((home_stream, home_reg_ord)) = posted::take_posted_release(live, root)
+                else {
+                    return live.cut(posted::UNNAMED_POSTED);
+                };
+                TakeBody::encode(&format::Arrival::PostedRelease(home_stream, home_reg_ord))
             }
             Arrival::Cancel => TakeBody::encode(&format::Arrival::Cancel),
             Arrival::Unrecorded(why) => return live.cut(why),

@@ -481,6 +481,7 @@ impl Decoder {
                         op::UNIT_SPAWN
                             | op::CONN_TRY_SEND
                             | op::UNIT_CANCEL
+                            | op::POST_PUBLISH
                             | op::PORT_REPLY
                             | op::PORT_FILL
                             | op::CLOCK_IDLE
@@ -541,12 +542,18 @@ impl Decoder {
                     }
                     if (matches!(
                         op,
-                        op::UNIT_SPAWN | op::CONN_SEND | op::CONN_TRY_SEND | op::UNIT_CANCEL
+                        op::UNIT_SPAWN
+                            | op::CONN_SEND
+                            | op::CONN_TRY_SEND
+                            | op::UNIT_CANCEL
+                            | op::POST_PUBLISH
                     ) && args.recorded_spare().is_some())
                         || op == op::PORT_NEXT
                         || call_part(op)
                         || (op == op::UNIT_SPAWN && object != 0)
                         || (op == op::UNIT_CANCEL && args != Args::Literal(Vec::new()))
+                        || (op == op::POST_PUBLISH
+                            && (object == 0 || args != Args::Literal(Vec::new())))
                     {
                         return Err(Corrupt);
                     }

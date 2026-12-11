@@ -46,6 +46,14 @@ impl LangUnit {
         unsafe { units::take(group, self.pumping, Arrival::SharedRelease(node)) };
     }
 
+    /// The home's own drop of a `Posted` root's last handle: its `posted release`
+    /// take, at the position that drop reached.
+    pub(crate) fn posted_release_take(&mut self, root: usize) {
+        let group = self.tape();
+        // SAFETY: a posted release carries no item.
+        unsafe { units::take(group, self.pumping, Arrival::PostedRelease(root)) };
+    }
+
     /// The owner's own release took nothing because the unit replays: the
     /// take of its notice is due at this take point.
     pub(super) fn released_own(&mut self) -> bool {
@@ -123,9 +131,7 @@ pub(crate) unsafe fn take(u: &mut LangUnit, took: &Took, id: usize, send_seq: u6
         // credits take.
         Took::Credits => Arrival::Unrecorded("a credits take, which the format has no frame for"),
         Took::SharedRelease => Arrival::SharedRelease(id),
-        Took::PostedRelease => {
-            Arrival::Unrecorded("a Posted register, which this tape format does not record yet")
-        }
+        Took::PostedRelease => Arrival::PostedRelease(id),
         Took::Cancel => Arrival::Cancel,
     };
     // SAFETY: the item is the inbox's newest, still in its connection.

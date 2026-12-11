@@ -66,6 +66,7 @@ fn op_only(opcode: u8) -> bool {
         op::UNIT_SPAWN
             | op::CONN_TRY_SEND
             | op::UNIT_CANCEL
+            | op::POST_PUBLISH
             | op::PORT_REPLY
             | op::PORT_FILL
             | op::CLOCK_IDLE
@@ -227,6 +228,7 @@ fn out_for(opcode: u8, size: usize, entropy: &[u8]) -> Out {
         written = size as u64;
     }
     let mut send = None;
+    let mut post_publish = None;
     if opcode == op::UNIT_SPAWN {
         value = size as u64 % u64::from(BLOB_STREAM - 1) + 1;
     } else if opcode == op::CONN_SEND {
@@ -245,6 +247,13 @@ fn out_for(opcode: u8, size: usize, entropy: &[u8]) -> Out {
         });
     } else if opcode == op::UNIT_CANCEL {
         value = 0;
+    } else if opcode == op::POST_PUBLISH {
+        value = 2 + size as u64;
+        post_publish = Some(PostPublishMeta {
+            home_stream: size as u32 % 5,
+            home_reg_ord: 1 + size as u64 % 7,
+            blob_digest: [(size as u8).wrapping_add(1); 32],
+        });
     } else if matches!(
         opcode,
         op::MEDIA_SIGN_KEY | op::MEDIA_KEY_SHARE | op::SECRET_KDF | op::STDIN_SECRET
@@ -262,6 +271,7 @@ fn out_for(opcode: u8, size: usize, entropy: &[u8]) -> Out {
         written: has_written(opcode, Status::Ok).then_some(written),
         payload,
         send,
+        post_publish,
         ..Out::default()
     }
 }
@@ -270,7 +280,7 @@ fn args_for(opcode: u8, size: usize, entropy: &[u8]) -> Args {
     if opcode == op::PORT_NEXT {
         return Args::Literal(if size % 2 == 0 { vec![] } else { vec![1] });
     }
-    if opcode == op::UNIT_CANCEL {
+    if matches!(opcode, op::UNIT_CANCEL | op::POST_PUBLISH) {
         return Args::Literal(Vec::new());
     }
     let len = match size {

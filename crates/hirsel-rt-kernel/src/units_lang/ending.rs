@@ -34,11 +34,14 @@ pub unsafe fn end_take(u: &mut LangUnit, h: &mut HelperH) {
     #[cfg(feature = "record")]
     if !ended.replay_survivors.is_empty() {
         use hirsel_tape_format::SurvivorKind::{Agreement, Designation, KeyObject, Sealed};
-        use hirsel_tape_format::SurvivorKind::{Connection, GroupQueue, Shared, UdpPool};
+        use hirsel_tape_format::SurvivorKind::{Connection, GroupQueue, Posted, Shared, UdpPool};
         let mut named = Vec::new();
         for s in &ended.replay_survivors {
             let payer = held.partition(s.amount);
-            if matches!(s.name.kind, Connection | Shared | UdpPool | GroupQueue) {
+            if matches!(
+                s.name.kind,
+                Connection | Shared | UdpPool | GroupQueue | Posted
+            ) {
                 named.push((s.name, payer, s.amount));
             } else if matches!(
                 s.name.kind,

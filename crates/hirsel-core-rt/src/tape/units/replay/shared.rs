@@ -54,6 +54,13 @@ fn due(live: &mut Live, pump: bool, wanted: impl Fn(&Arrival<'_>) -> bool) -> Op
                 .collect()
         });
         objects.extend(live.takes.clients.values().copied());
+        objects.extend(live.takes.posted_publishers.values().copied());
+        objects.extend(
+            live.takes
+                .posted_readers
+                .values()
+                .flat_map(|v| v.iter().copied()),
+        );
         let created = live.objects.len() as u64;
         let rep = live.side.replay_ref()?;
         if rep

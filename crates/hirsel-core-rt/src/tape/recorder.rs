@@ -73,6 +73,26 @@ impl Recorder {
         }
     }
 
+    /// Whether there is an unflushed coalesced `Arrival::PostedRead`.
+    pub(super) fn has_pending_posted_read(&self) -> bool {
+        self.pending_posted_read.is_some()
+    }
+
+    /// Flush any pending coalesced `Arrival::PostedRead` into the stream before
+    /// an intervening frame, version/kind change, block close, or unit end.
+    pub(super) fn flush_posted_read(&mut self) {
+        let Some(pending) = self.pending_posted_read.take() else {
+            return;
+        };
+        let frame = Frame::Take {
+            gap: pending.gap,
+            point: format::TakePoint::Operation,
+            count: pending.count,
+            body: format::TakeBody::encode(&format::Arrival::PostedRead(pending.read)),
+        };
+        let _ = self.frame(&frame);
+    }
+
     /// Keep period-two CHOOSE runs in a REPEAT. Seals fall between frames,
     /// including between a frame and its DATA continuations. Frames encode
     /// straight into the block being filled, after its reserved head.
@@ -80,6 +100,7 @@ impl Recorder {
         if !self.recording() {
             return Ok(());
         }
+        self.flush_posted_read();
         if let Frame::Choose { gap, index } = *f {
             self.encoder.count();
             let choose = Some((gap, index));
@@ -178,6 +199,7 @@ impl Recorder {
     }
 
     pub(super) fn close(&mut self, flags: u8) -> Result<(), IoError> {
+        self.flush_posted_read();
         self.close_at(flags, self.encoder.position())
     }
 

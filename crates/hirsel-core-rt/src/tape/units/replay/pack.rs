@@ -11,7 +11,7 @@ pub(in crate::tape) enum Unpacked {
 }
 
 impl Unpacked {
-    pub(super) fn observed(self, layout: &str) -> &str {
+    pub(in crate::tape) fn observed(self, layout: &str) -> &str {
         match self {
             Self::MissingCode => "a function descriptor the replaying build does not have",
             _ => layout,

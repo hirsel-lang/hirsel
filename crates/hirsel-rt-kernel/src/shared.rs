@@ -244,9 +244,18 @@ pub unsafe extern "C" fn hirsel_core_shared_release(context: *mut Context, node:
 /// As `hirsel_core_shared_release`; the caller holds the unit's commit and
 /// `context` is the running task's or null.
 pub(crate) unsafe fn release(unit: &mut LangUnit, context: *mut Context, node: *mut u8) {
+    unit.reach();
+    // SAFETY: forwarded.
+    unsafe { release_at_take(unit, context, node) }
+}
+
+/// Give up one holder in `unit` at a take point the caller already reached
+/// (e.g., `posted::release_last`, where `drop_handle_in_unit` called `reach`).
+/// # Safety
+/// Same as [`release`].
+pub(crate) unsafe fn release_at_take(unit: &mut LangUnit, context: *mut Context, node: *mut u8) {
     // SAFETY: by the contract.
     unsafe {
-        unit.reach();
         #[cfg(feature = "record")]
         if unit.ctx.parking {
             crate::units_lang::pump(unit);
@@ -470,7 +479,7 @@ pub unsafe fn replay_stand_in(flat: &[u8], bytes: usize, owners: &[[u64; 4]]) ->
 /// # Safety
 /// `node` is a live `Shared` holder pointer.
 #[cfg(feature = "record")]
-pub(crate) unsafe fn drop_stand_in(node: *mut u8) {
+pub unsafe fn drop_stand_in(node: *mut u8) {
     // SAFETY: by the contract.
     unsafe {
         if !node.is_null() && (*header(node)).home.is_null() {

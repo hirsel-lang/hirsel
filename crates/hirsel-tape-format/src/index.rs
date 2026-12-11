@@ -393,6 +393,16 @@ impl Index {
         self.streams.get(&id).map(Stream::state)
     }
 
+    /// The `(parent_stream, spawn_index)` of a helper stream (None for root).
+    pub fn stream_parent(&self, id: u32) -> Option<(u32, u64)> {
+        self.streams.get(&id).and_then(Stream::parent)
+    }
+
+    /// The tape's 16-byte identifier from block 0.
+    pub fn tape_id(&self) -> [u8; 16] {
+        self.tape_id
+    }
+
     /// Indexed blobs in `BLOB_STREAM`, keyed by SHA-256 digest.
     pub fn blobs(&self) -> &BTreeMap<[u8; 32], BlobEntry> {
         &self.blobs

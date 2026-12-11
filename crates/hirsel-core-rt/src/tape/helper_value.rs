@@ -280,7 +280,8 @@ fn word_part(
     handle: &mut dyn FnMut(u64, u64) -> Result<Vec<u8>, &'static str>,
 ) -> Result<(), &'static str> {
     match kind {
-        CAPABILITY | CLIENT | MEDIA | SECRET | SHARED | SOCKET => {
+        CAPABILITY | CLIENT | MEDIA | POSTED_PUBLISHER | POSTED_READER | SECRET | SHARED
+        | SOCKET => {
             parts.push(1);
             parts.extend(handle(kind, word)?);
         }
@@ -290,7 +291,6 @@ fn word_part(
             put_varint(parts, identity.len() as u64);
             parts.extend_from_slice(identity);
         }
-        POSTED_PUBLISHER | POSTED_READER => return Err(units::POSTED_UNRECORDED),
         _ => return Err(HANDLE),
     }
     Ok(())

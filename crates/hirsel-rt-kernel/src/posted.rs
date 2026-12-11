@@ -79,14 +79,6 @@ pub struct PostedSnapshot {
     pub node: *mut u8,
 }
 
-/// Stage-1 `G-134` fail-closed recording guard: zero code when `record` is off;
-/// when `record` is on, cuts/refuses strictly when `live.recording() || live.replaying()`.
-#[inline(always)]
-fn record_guard() {
-    #[cfg(feature = "record")]
-    crate::recording::units::posted_guard(crate::tasks::running::current_group());
-}
-
 /// Admit a 64-byte `PostedRoot` holding `first` (version 1) and return its unique
 /// `Publisher[T]` and initial `Reader[T]`. On `Capacity` refusal, leaves `first`
 /// untouched and returns null pointers with `available`.
@@ -97,7 +89,6 @@ pub unsafe extern "C" fn hirsel_core_posted_new(
     context: *mut Context,
     first: *mut u8,
 ) -> PostedNew {
-    record_guard();
     // SAFETY: live task context; `first` is transferred only if admission succeeds.
     unsafe {
         let charge = hirsel_core_layout::charge::POSTED_ROOT;
@@ -129,16 +120,32 @@ pub unsafe extern "C" fn hirsel_core_posted_new(
         };
         #[cfg(not(feature = "sim-world"))]
         let sim_id = 0;
+        #[cfg(feature = "record")]
+        let replaying = unit.ctx.parking;
+        #[cfg(not(feature = "record"))]
+        let replaying = false;
+        let initial_current = if replaying { ptr::null_mut() } else { first };
         root.write(PostedRoot {
             version: AtomicU64::new(1),
             handles: AtomicU64::new(2),
-            current: Mutex::new(first),
+            current: Mutex::new(initial_current),
             home: unit.ctx.port.clone().into_raw(),
             charge,
             sim_id,
             _pad: 0,
         });
         unit.home_node(root.addr(), charge);
+        #[cfg(feature = "record")]
+        {
+            crate::recording::units::posted_new(
+                crate::tasks::running::current_group(),
+                root.addr(),
+                first.addr(),
+            );
+            if replaying {
+                crate::shared::drop_stand_in(first);
+            }
+        }
         PostedNew {
             publisher: root,
             reader: root,
@@ -168,7 +175,6 @@ unsafe fn abandon(base: NonNull<u8>, charge: u64) {
 /// Live `Reader[T]` root pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hirsel_core_posted_reader(root: *mut PostedRoot) -> *mut PostedRoot {
-    record_guard();
     // SAFETY: the caller's live `Reader[T]` pins `root`.
     let handles = unsafe { &(*root).handles };
     // Relaxed suffices: the new handle reaches another thread only through a
@@ -176,6 +182,8 @@ pub unsafe extern "C" fn hirsel_core_posted_reader(root: *mut PostedRoot) -> *mu
     if handles.fetch_add(1, Ordering::Relaxed) == u64::MAX {
         crate::run_stop::stop_static(b"PostedHandles");
     }
+    #[cfg(feature = "record")]
+    crate::recording::units::posted_reader(crate::tasks::running::current_group(), root.addr());
     root
 }
 
@@ -190,10 +198,31 @@ pub unsafe extern "C" fn hirsel_core_posted_publish(
     root: *mut PostedRoot,
     node: *mut u8,
 ) -> u64 {
-    record_guard();
     // SAFETY: live task context, live affine `Publisher[T]` pinning `root`,
     // and transferred `Shared[T]` holder `node`.
     unsafe {
+        #[cfg(feature = "record")]
+        let group = crate::tasks::running::current_group();
+        #[cfg(feature = "record")]
+        if group.is_some_and(|g| g.replaying()) {
+            let old_ver = (*root).version.load(Ordering::Relaxed);
+            let new_ver = old_ver
+                .checked_add(1)
+                .unwrap_or_else(|| crate::run_stop::stop_static(b"PostedVersions"));
+            (*root).version.store(new_ver, Ordering::SeqCst);
+            crate::recording::units::replay::posted_publish(
+                group,
+                context,
+                root.addr(),
+                node.addr(),
+                new_ver,
+            );
+            crate::shared::drop_stand_in(node);
+            let unit = &mut *tasks::lang_unit();
+            unit.reach();
+            crate::units_lang::pump(unit);
+            return new_ver;
+        }
         #[cfg(feature = "sim-world")]
         let sim_id = if crate::sim_hooks::is_active() {
             let id = crate::sim_hooks::SimObjectId((*root).sim_id);
@@ -218,6 +247,16 @@ pub unsafe extern "C" fn hirsel_core_posted_publish(
             (*root).version.store(new_ver, Ordering::SeqCst);
             (new_ver, old_node)
         };
+        #[cfg(feature = "record")]
+        if group.is_some() {
+            crate::recording::units::posted_publish(
+                group,
+                context,
+                root.addr(),
+                node.addr(),
+                new_ver,
+            );
+        }
         // Release superseded holder OUTSIDE the lock, directly in `publish`.
         let unit = &mut *tasks::lang_unit();
         crate::shared::release(unit, context, old_node);
@@ -230,13 +269,17 @@ pub unsafe extern "C" fn hirsel_core_posted_publish(
 }
 
 #[inline]
-unsafe fn read_impl(root: &PostedRoot, since: u64) -> PostedSnapshot {
+unsafe fn read_impl(root: &PostedRoot, since: u64) -> (PostedSnapshot, u64) {
     // Fast-check for `read_if_newer`: 1 `SeqCst` load, 0 writes, 0 lock.
-    if since != 0 && root.version.load(Ordering::SeqCst) <= since {
-        return PostedSnapshot {
-            version: 0,
-            node: ptr::null_mut(),
-        };
+    let fast_ver = root.version.load(Ordering::SeqCst);
+    if since != 0 && fast_ver <= since {
+        return (
+            PostedSnapshot {
+                version: 0,
+                node: ptr::null_mut(),
+            },
+            fast_ver,
+        );
     }
     // Short critical section: hold lock ONLY across `version` load + `shared_share`.
     let cur = root
@@ -245,15 +288,18 @@ unsafe fn read_impl(root: &PostedRoot, since: u64) -> PostedSnapshot {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let version = root.version.load(Ordering::SeqCst);
     if since != 0 && version <= since {
-        return PostedSnapshot {
-            version: 0,
-            node: ptr::null_mut(),
-        };
+        return (
+            PostedSnapshot {
+                version: 0,
+                node: ptr::null_mut(),
+            },
+            version,
+        );
     }
     let node = *cur;
     // SAFETY: holding `cur` borrows the register's live `Shared[T]` holder.
     unsafe { crate::shared::hirsel_core_shared_share(node) };
-    PostedSnapshot { version, node }
+    (PostedSnapshot { version, node }, version)
 }
 
 /// Acquire a linearizable snapshot of the current version and a retained `Shared[T]` holder.
@@ -261,9 +307,24 @@ unsafe fn read_impl(root: &PostedRoot, since: u64) -> PostedSnapshot {
 /// Live `Reader[T]` root pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hirsel_core_posted_read(root: *mut PostedRoot) -> PostedSnapshot {
-    record_guard();
     // SAFETY: caller's live `Reader[T]` pins `root`.
     unsafe {
+        #[cfg(feature = "record")]
+        let group = crate::tasks::running::current_group();
+        #[cfg(feature = "record")]
+        if group.is_some_and(|g| g.replaying()) {
+            let (version, node) = crate::recording::units::replay::posted_read(
+                group,
+                tasks::current_context(),
+                root.addr(),
+                false,
+                0,
+            );
+            return PostedSnapshot {
+                version,
+                node: node as *mut u8,
+            };
+        }
         let r = &*root;
         #[cfg(feature = "sim-world")]
         let sim_id = if crate::sim_hooks::is_active() {
@@ -273,7 +334,21 @@ pub unsafe extern "C" fn hirsel_core_posted_read(root: *mut PostedRoot) -> Poste
         } else {
             None
         };
-        let snap = read_impl(r, 0);
+        let (snap, observed) = read_impl(r, 0);
+        #[cfg(feature = "record")]
+        if group.is_some() {
+            crate::recording::units::posted_read(
+                group,
+                tasks::current_context(),
+                root.addr(),
+                false,
+                snap.version,
+                snap.node.addr(),
+                observed,
+            );
+        }
+        #[cfg(not(feature = "record"))]
+        let _ = observed;
         #[cfg(feature = "sim-world")]
         if let Some(id) = sim_id {
             crate::sim_hooks::on_register_read(id, crate::sim_hooks::CrossingPhase::After);
@@ -291,9 +366,24 @@ pub unsafe extern "C" fn hirsel_core_posted_read_if_newer(
     root: *mut PostedRoot,
     since: u64,
 ) -> PostedSnapshot {
-    record_guard();
     // SAFETY: caller's live `Reader[T]` pins `root`.
     unsafe {
+        #[cfg(feature = "record")]
+        let group = crate::tasks::running::current_group();
+        #[cfg(feature = "record")]
+        if group.is_some_and(|g| g.replaying()) {
+            let (version, node) = crate::recording::units::replay::posted_read(
+                group,
+                tasks::current_context(),
+                root.addr(),
+                true,
+                since,
+            );
+            return PostedSnapshot {
+                version,
+                node: node as *mut u8,
+            };
+        }
         let r = &*root;
         #[cfg(feature = "sim-world")]
         let sim_id = if crate::sim_hooks::is_active() {
@@ -303,7 +393,21 @@ pub unsafe extern "C" fn hirsel_core_posted_read_if_newer(
         } else {
             None
         };
-        let snap = read_impl(r, since);
+        let (snap, observed) = read_impl(r, since);
+        #[cfg(feature = "record")]
+        if group.is_some() {
+            crate::recording::units::posted_read(
+                group,
+                tasks::current_context(),
+                root.addr(),
+                true,
+                snap.version,
+                snap.node.addr(),
+                observed,
+            );
+        }
+        #[cfg(not(feature = "record"))]
+        let _ = observed;
         #[cfg(feature = "sim-world")]
         if let Some(id) = sim_id {
             crate::sim_hooks::on_register_read(id, crate::sim_hooks::CrossingPhase::After);
@@ -321,7 +425,15 @@ pub unsafe extern "C" fn hirsel_core_posted_publisher_drop(
     root: *mut PostedRoot,
 ) {
     // SAFETY: caller transfers a live Publisher handle; a running task pins its unit.
-    unsafe { drop_handle_in_unit(&mut *tasks::lang_unit(), context, root) };
+    unsafe {
+        #[cfg(feature = "record")]
+        crate::recording::units::posted_drop(
+            crate::tasks::running::current_group(),
+            root.addr(),
+            0,
+        );
+        drop_handle_in_unit(&mut *tasks::lang_unit(), context, root);
+    }
 }
 
 /// Drop a `Reader[T]` handle.
@@ -333,7 +445,15 @@ pub unsafe extern "C" fn hirsel_core_posted_reader_drop(
     root: *mut PostedRoot,
 ) {
     // SAFETY: caller transfers a live Reader handle; a running task pins its unit.
-    unsafe { drop_handle_in_unit(&mut *tasks::lang_unit(), context, root) };
+    unsafe {
+        #[cfg(feature = "record")]
+        crate::recording::units::posted_drop(
+            crate::tasks::running::current_group(),
+            root.addr(),
+            1,
+        );
+        drop_handle_in_unit(&mut *tasks::lang_unit(), context, root);
+    }
 }
 
 /// Drop one `Publisher[T]` or `Reader[T]` handle in `unit`.
@@ -348,9 +468,15 @@ pub(crate) unsafe fn drop_handle_in_unit(
     // SAFETY: by the contract.
     unsafe {
         #[cfg(feature = "record")]
-        if (*root).home.is_null() {
-            clean_stand_in(root);
-            return;
+        {
+            unit.reach();
+            if unit.ctx.parking {
+                crate::units_lang::pump(unit);
+                if (*root).home.is_null() {
+                    clean_stand_in(root);
+                }
+                return;
+            }
         }
         #[cfg(feature = "sim-world")]
         let crossed_id = if crate::sim_hooks::is_active() {
@@ -412,10 +538,12 @@ unsafe fn release_last(unit: &mut LangUnit, context: *mut Context, root: *mut Po
             std::mem::replace(&mut *cur, ptr::null_mut())
         };
         if !node.is_null() {
-            crate::shared::release(unit, context, node);
+            crate::shared::release_at_take(unit, context, node);
         }
         let home = (*root).home;
         if (*home).leads_to(&unit.ctx.port) {
+            #[cfg(feature = "record")]
+            unit.posted_release_take(root.addr());
             clean(unit, context, root);
             false
         } else {
@@ -457,6 +585,42 @@ unsafe fn free(context: *mut Context, p: *mut u8, charge: u64) {
             block::free_in(&*context, p, charge);
         }
     }
+}
+
+/// Read the current published version of a live `PostedRoot` (`Publisher[T]` snapshot).
+/// # Safety
+/// `root` is a live `PostedRoot` pointer pinned by its affine `Publisher[T]`.
+#[cfg(feature = "record")]
+pub unsafe fn current_version(root: *const PostedRoot) -> u64 {
+    // SAFETY: caller pins `root`.
+    unsafe { (*root).version.load(Ordering::SeqCst) }
+}
+
+/// Allocate an uncharged replay stand-in `PostedRoot` initialized at `version`
+/// (`current_version` for an arriving `Publisher[T]`, `1` for an arriving `Reader[T]`).
+#[cfg(feature = "record")]
+pub unsafe fn replay_stand_in(version: u64) -> *mut PostedRoot {
+    use std::alloc::{Layout, alloc, handle_alloc_error};
+    let layout = Layout::new::<PostedRoot>();
+    // SAFETY: `PostedRoot` has non-zero size (64 bytes).
+    let raw = unsafe { alloc(layout) };
+    if raw.is_null() {
+        handle_alloc_error(layout);
+    }
+    let root = raw.cast::<PostedRoot>();
+    // SAFETY: `root` is freshly allocated and properly aligned for `PostedRoot`.
+    unsafe {
+        root.write(PostedRoot {
+            version: AtomicU64::new(version),
+            handles: AtomicU64::new(1),
+            current: Mutex::new(ptr::null_mut()),
+            home: ptr::null(),
+            charge: 0,
+            sim_id: 0,
+            _pad: 0,
+        });
+    }
+    root
 }
 
 /// Release a replay stand-in `Posted` handle that departed a replaying unit.

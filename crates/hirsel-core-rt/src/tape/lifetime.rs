@@ -109,6 +109,7 @@ impl Tape {
                     written_frames: 0,
                     stopped: None,
                     provider_blobs: (std::collections::HashSet::new(), 0),
+                    pending_posted_read: None,
                 };
                 recorder.close(0).map_err(OpenError::Io)?;
                 let live = Live {
@@ -287,6 +288,7 @@ pub(super) fn finish(
         && result.is_ok()
         && (!live.waiting.is_empty()
             || !live.pending.is_empty()
+            || live.takes.posted_replay_run.is_some()
             || live
                 .side
                 .replay_ref()
@@ -308,7 +310,7 @@ pub(super) fn finish(
                     gap,
                     ending: e.clone(),
                 });
-            } else if !rec.empty() {
+            } else if !rec.empty() || rec.has_pending_posted_read() {
                 let _ = rec.close(0);
             }
         }

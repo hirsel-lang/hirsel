@@ -8,9 +8,15 @@ use hirsel_rt_kernel::recording::fault::Fault;
 
 const MAX_CACHE_BYTES: usize = 64 << 20;
 const MAX_CACHE_ENTRIES: usize = 256;
+const MAX_IDLE_FILES: usize = 16;
 
 struct BlobCache {
-    file: Option<ProviderFile>,
+    /// Pooled tape handles checked out only while performing host I/O outside
+    /// the cache mutex. Holding `BlobStore::cache` across `ProviderFile::open`
+    /// or `read_at` would deadlock a single-worker pool (`workers = 1`) when
+    /// a parked unit holds the mutex and the next unit on that worker calls
+    /// `BlobStore::get`.
+    idle_files: Vec<ProviderFile>,
     entries: HashMap<[u8; 32], (format::BlobKind, Arc<[u8]>)>,
     order: VecDeque<[u8; 32]>,
     bytes: usize,
@@ -19,7 +25,7 @@ struct BlobCache {
 impl BlobCache {
     fn new() -> Self {
         Self {
-            file: None,
+            idle_files: Vec::new(),
             entries: HashMap::new(),
             order: VecDeque::new(),
             bytes: 0,
@@ -71,42 +77,70 @@ impl BlobStore {
     }
 
     pub(super) fn get(&self, digest: &[u8; 32]) -> Result<(format::BlobKind, Arc<[u8]>), Fault> {
-        let mut cache = self
-            .cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(hit) = cache.get(digest) {
-            return Ok(hit);
-        }
+        let mut file = {
+            let mut cache = self
+                .cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(hit) = cache.get(digest) {
+                return Ok(hit);
+            }
+            cache.idle_files.pop()
+        };
         if self.index.get(digest).is_none() {
+            if let Some(file) = file {
+                self.return_file(file);
+            }
             return Err(if self.index.is_partial() {
                 Fault::Truncated(0)
             } else {
                 Fault::Corrupt
             });
         }
-        if cache.file.is_none() {
+        if file.is_none() {
             let Some((dir, name)) = &self.origin else {
                 return Err(Fault::Corrupt);
             };
             // SAFETY: the replay directory provider stays pinned for the run.
-            let file = unsafe { ProviderFile::open(*dir, 0, name) }.map_err(Fault::Io)?;
-            cache.file = Some(file);
+            file = Some(unsafe { ProviderFile::open(*dir, 0, name) }.map_err(Fault::Io)?);
         }
-        let Some(file) = cache.file.as_ref() else {
+        let Some(file) = file else {
             return Err(Fault::Corrupt);
         };
-        let (kind, body) = match self
+        let read = self
             .index
-            .read_blob(digest, |offset, buf| file.read_at(offset, buf))
-        {
+            .read_blob(digest, |offset, buf| file.read_at(offset, buf));
+        self.return_file(file);
+        let (kind, body) = match read {
             Ok(blob) => blob,
             Err(format::ReadError::Format(stop)) => return Err(Fault::stopped(stop, 0)),
             Err(format::ReadError::Source(io)) => return Err(Fault::Io(io)),
         };
         let shared: Arc<[u8]> = Arc::from(body);
-        cache.insert(*digest, kind, Arc::clone(&shared));
+        {
+            let mut cache = self
+                .cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cache.insert(*digest, kind, Arc::clone(&shared));
+        }
         Ok((kind, shared))
+    }
+
+    fn return_file(&self, file: ProviderFile) {
+        let excess = {
+            let mut cache = self
+                .cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if cache.idle_files.len() < MAX_IDLE_FILES {
+                cache.idle_files.push(file);
+                None
+            } else {
+                Some(file)
+            }
+        };
+        drop(excess);
     }
 
     /// Collect any `ServedDir` mounts transitively referenced by `digests`.
@@ -135,9 +169,12 @@ impl BlobStore {
 
 impl Drop for BlobStore {
     fn drop(&mut self) {
-        if let Ok(mut cache) = self.cache.lock()
-            && let Some(mut file) = cache.file.take()
-        {
+        let files = self
+            .cache
+            .lock()
+            .map(|mut cache| std::mem::take(&mut cache.idle_files))
+            .unwrap_or_default();
+        for mut file in files {
             let _ = file.close();
         }
     }

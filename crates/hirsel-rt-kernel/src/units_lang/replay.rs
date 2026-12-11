@@ -159,6 +159,18 @@ pub(crate) unsafe fn take_one(u: &mut LangUnit, directory: Option<&tasks::Contin
             unsafe { crate::shared::clean(u, tasks::current_context(), node as *mut u8) };
             return true;
         }
+        Some(Due::PostedRelease(root)) => {
+            // SAFETY: `root` is a homed PostedRoot of this unit whose last
+            // release was recorded at this take point.
+            unsafe {
+                crate::posted::clean(
+                    u,
+                    tasks::current_context(),
+                    root as *mut crate::posted::PostedRoot,
+                )
+            };
+            return true;
+        }
         Some(Due::ReleaseSurvivor {
             payer,
             bytes,

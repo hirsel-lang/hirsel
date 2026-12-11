@@ -9,10 +9,10 @@ use std::convert::Infallible;
 const ID: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 
 fn root_header() -> Vec<u8> {
-    // Format 35 root block 0.
+    // Format 36 root block 0.
     sealed(
         [
-            b"\x00HTB\0\0\0\0\0\0\0\0\0\0\0\0\x4b\0\0\0\x23\0\x01".as_slice(),
+            b"\x00HTB\0\0\0\0\0\0\0\0\0\0\0\0\x4b\0\0\0\x24\0\x01".as_slice(),
             &ID,
             &[0; 37],
             b"\0\0\x01\0\0\0\0\0",
@@ -344,7 +344,7 @@ fn take_cases() {
         // A shared take's bytes are never empty.
         b"\x0a\x03\x07\0\0",
         b"\0\x07\0\0\0\0\0\0\x01\x01\x0d\0",
-        b"\x04\0\0\0\0\0\x01\x08\0\0\0\0\0\0\0\0\0",
+        b"\x04\0\0\0\0\0\x01\x09\0\0\0\0\0\0\0\0\0",
         // Cause kind 9 is past Stack.
         b"\x04\x03\x01\x01\x09\0\0\0\0\0\0\0\0\0",
     ] {

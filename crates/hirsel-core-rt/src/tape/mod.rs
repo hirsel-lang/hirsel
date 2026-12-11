@@ -165,6 +165,12 @@ enum Stopped {
     Failed { frame: u64, error: IoError },
 }
 
+struct PendingPostedRead {
+    gap: u64,
+    count: u64,
+    read: format::PostedRead,
+}
+
 struct Recorder {
     /// None once `finish` has closed it.
     sink: Option<Sink>,
@@ -187,6 +193,8 @@ struct Recorder {
     stopped: Option<Stopped>,
     /// Blob deduplication state used only for in-memory `Sink::Provider` tests.
     provider_blobs: (std::collections::HashSet<[u8; 32]>, u64),
+    /// Coalesced consecutive `Arrival::PostedRead` polls awaiting flush.
+    pending_posted_read: Option<PendingPostedRead>,
 }
 
 /// Launcher replay abort hook: ends the replay process immediately at the first

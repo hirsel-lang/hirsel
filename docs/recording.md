@@ -1053,11 +1053,13 @@ changes no program observation ([Laws](#laws)). Its body is one of:
 | shared wake | the shared receive's ordinal among the run's shared receives ([NET-20](spec/net.md#net-20-shared-receives)): the scheduler published its note here. A pump take |
 | shared take | the shared receive's ordinal, the name the socket was added under, and what the take got: the bytes in full, the peer's end, or the failure's errno. An in-operation take; a take that found nothing writes none |
 | shared send | the shared receive's ordinal, the name the write half was lent under, and what it answered: a send's or commit's committed byte count, its terminal error, or the wake `shared_writable` returned with its count. An in-operation take; a send that would block and a `shared_writable` with no wake due write none, and neither does a served socket's member, whose server answers again on replay. The wake of a watched inbox or of reserved room is recorded the same way under its key; a replay makes no reservation and takes those wakes from here |
+| posted read | the reader handle's ordinal, the register's `(home_stream, home_reg_ord)`, the read kind (`Read` 0, `ReadIfNewerSome` 1, or `ReadIfNewerNone` 2), the observed version (`>= 1`), the `BLOB_STREAM` SHA-256 digest of the snapshot's `SharedPayload` (present for `Read` and `ReadIfNewerSome`, omitted for `ReadIfNewerNone`), an inline run-length `repeat_count` (`>= 1`, coalescing consecutive identical-version polls), and any nested handle receiver ordinals |
+| posted release | the `Posted` root's home stream and its register ordinal there (64-byte root refund) |
 
 Each `TAKE` body starts with its arrival tag: item 0, close 1, seal answer 2, settlement 3,
 helper end 4, shared wake 5, last release 6, shared release 7, cancel 8, refund 9, shared
-take 10, shared send 11. A shared take's kind tag is bytes 0, ended 1, failed 2, and its
-bytes are never empty. A shared send's kind tag is committed 0, failed 1, woke 2. A
+take 10, shared send 11, posted read 12, posted release 13. A shared take's kind tag is bytes 0, ended 1, failed 2, and its
+bytes are never empty. A shared send's kind tag is committed 0, failed 1, woke 2. A posted read's kind tag is `Read` 0, `ReadIfNewerSome` 1, `ReadIfNewerNone` 2. A
 settlement's outcome tag is `Accepted` 0, `Closed` 1, `Withdrawn` 2; a helper end's is a
 result 0, `Failed` 1, `Cancelled` 2. Any other tag is corrupt.
 
@@ -1079,6 +1081,8 @@ what the receiving unit can observe of it without a host operation:
 |---|---|
 | `Client[T]` | the connection's identity as the inbox unit names it (that unit's stream number and its connection ordinal), its `cap` and room `b`, so a replay recomputes a send's `Bounds` failure, and its item's logical size, flat bytes and owner rows, so a replay rebuilds a connection of its layout |
 | `Shared[T]` | its home unit's stream number and node ordinal, the 32-byte SHA-256 digest of its self-describing `SharedPayload` blob in `BLOB_STREAM`, and (in arriving snapshots) receiver ordinals for any nested handles in canonical pre-order |
+| `Publisher[T]` | the register's `(home_stream, home_reg_ord)`, its `current_version` (`>= 1`), and `T`'s `flat_bytes` and `owners` rows so replay initializes a stand-in publisher at `current_version` without the home stream |
+| `Reader[T]` | the register's `(home_stream, home_reg_ord)` and `T`'s `flat_bytes` and `owners` rows so replay binds a stand-in reader independently of the home stream |
 | `Socket`, `Listener`, `UdpSocket` | its direction, the bound or peer address, the negotiated protocol, peer digest and binding where they exist, and the readiness and protocol state already observed |
 | a capability | its kind and its rule list in the grant snapshot encoding above (a narrowed `Net` holds its narrowed rules) |
 | a capability of virtual construction | its kind and its home unit's stream number; no rule list and no cell state. Every operation on it in the receiving unit passes the replay point there (virtual capabilities across units, above) |
@@ -1089,7 +1093,7 @@ what the receiving unit can observe of it without a host operation:
 A snapshot starts with its kind tag: `Client` 0, `Shared` 1, `Socket` 2, `Listener` 3,
 `UdpSocket` 4, capability 5, virtual capability 6, `Secret` 7, `KeyShare` 8, `Schedule` 9,
 `Sealer` 10, `Opener` 11, `HeaderMask` 12, homed capability 13, served Dir 14, marker
-capability 15 (`Foreign` or `Telemetry`). Any other tag is corrupt. Plain values have no
+capability 15 (`Foreign` or `Telemetry`), `Publisher` 16, `Reader` 17. Any other tag is corrupt. Plain values have no
 tag: the receiving type's layout says where they are. Because capabilities are plain, the
 `cross` descriptor of a value lists every capability word it holds, inside list elements,
 variants and `Shared` payloads included, so the recorder can snapshot each one.
@@ -1132,7 +1136,8 @@ supplied from the stream:
 | `CONN_SEND` | client ordinal; the item by the canonical-arguments rule | `Accepted` or `Closed` at once as an `OP`; a send that waits is an `ISSUE`, and its settlement is a later `TAKE` |
 | `CONN_TRY_SEND` | as `CONN_SEND` | `Accepted`, `Full` or `Closed`, as an `OP` |
 | `UNIT_CANCEL` | the helper handle's ordinal | nothing |
-| `CLOSE` of a client or inbox | the ordinal and part, as for every dropped host handle | the outcome |
+| `POST_PUBLISH` | publisher handle ordinal; register `(home_stream, home_reg_ord)`, `new_version` (`>= 2`), and `blob_digest` (`[u8; 32]` in `BLOB_STREAM`) | `new_version`, as an `OP` |
+| `CLOSE` of a client, inbox, `Publisher` or `Reader` | the ordinal and part (`0` `Publisher`, `1` `Reader`), as for every dropped host handle | the outcome |
 
 A refused `spawn_unit` is no frame: its admissions are against the spawner's own limits,
 and replay recomputes them. The helper's step bound is half the spawner's remaining steps
@@ -1391,9 +1396,21 @@ or a byte string with bytes left after its last field is `Corrupt`.
 The head is 20 bytes. The check covers the stream number, so a
 block moved between streams fails its check. Each stream's block 0 is its **header block**,
 with flags 0 (or `OPAQUE`/`PRUNED` for a tombstone stream); its later blocks hold frames. The
-root's header block payload starts with the format word 35 (`u16`, `0x0023`) and holds the
+root's header block payload starts with the format word 36 (`u16`, `0x0024`) and holds the
 tape id every check uses. Replay checks the word at open and refuses any other value with
 `UnsupportedFormat`.
+
+**Offline verification (`hirsel tape verify`, C1–C7).** `hirsel_tape_format::verify` checks a
+recording offline without executing guest code: C1 block/index integrity, C2 `BLOB_STREAM`
+SHA-256 verification and blob DAG acyclicity, C3 `UNIT_SPAWN` ↔ child `Entry` ↔ `HelperEnd`
+parity, C4 per-sender FIFO `CONN_SEND`/`CONN_TRY_SEND` ↔ `Arrival::Item` agreement, C5
+release uniqueness and survivor adoption across `LastRelease`, `SharedRelease`, and
+`PostedRelease` (`SurvivorKind::Posted` = tag 8), C6 causal DAG acyclicity via Kahn's
+topological sort, and C7 (`RegisterVerifier` / `PostedRegisterVerifier`) verifying that every
+`Arrival::PostedRead` matches a recorded `POST_PUBLISH` (or initial version 1, or an
+`Opaque`/`Pruned` publisher), maintains per-`(reader, reg)` version monotonicity with
+`repeat_count >= 1`, and satisfies happens-before linearizability (`publish(v1)` happens-before
+`read(v2)` implies `v2 >= v1`).
 
 **Blob stream (`BLOB_STREAM = u32::MAX`).** Large content-addressed payloads (starting with
 `Shared` payloads) are stored once inside the same tape file under the reserved stream
@@ -1493,6 +1510,8 @@ receiving stream as a `varint`, then:
 | 13 homed capability | grant kind `u8`, currently 2 (`Clock`); home stream `u32`; nonzero home object ordinal `varint` bounded by `u32` |
 | 14 served Dir | home stream `u32`; nonzero mount ordinal `varint`; name: `u8` 0 for the mount's root, 1 followed by the nonzero server handle id `varint` of a Dir the home derived through the port before the mount crossed, or 2 followed by the stream `u32` and nonzero object ordinal `varint` that derived it through a crossed Dir (`OPEN_DIR` or `MKDTEMP`), other values `Corrupt`; access byte 0 for writable or 1 for read-only |
 | 15 marker capability | grant kind `u8` (`Foreign` 11 or `Telemetry` 15); entry requirement slot index `varint` |
+| 16 `Publisher` (`POSTED_PUBLISHER`) | home stream `u32`; nonzero home register ordinal `varint`; nonzero `current_version` `varint`; `flat_bytes` `varint`; owner row count `varint`, then per row 4 `varint`s |
+| 17 `Reader` (`POSTED_READER`) | home stream `u32`; nonzero home register ordinal `varint`; `flat_bytes` `varint`; owner row count `varint`, then per row 4 `varint`s |
 
 A **profile** is two bytes: the family `u8` (`Quic` 0, `Dtls13` 1, `Tls13` 2,
 `QuicMultipath` 3, `dtls12` 4, SRTP 5, `quic_initial` 6, SFrame 7), then the suite `u8`, the case's
@@ -1566,6 +1585,8 @@ task bit. The head is followed by these fields in order:
 | 7 | shared release | home stream `u32`; node ordinal `varint` |
 | 8 | cancel | nothing |
 | 9 | refund | counted `u8`: 0 a plain refund, 1 the release of a counted charge, any other `Corrupt`; limit ordinal `varint`; amount `u64` |
+| 12 | posted read | nonzero reader ordinal `varint`; home stream `u32`; nonzero home register ordinal `varint`; kind `u8` (`Read` 0, `ReadIfNewerSome` 1, `ReadIfNewerNone` 2); nonzero `version` `varint`; `blob_digest` `[u8; 32]` (omitted for `ReadIfNewerNone`); nonzero `repeat_count` `varint`; nested handle count `varint` and receiver ordinals `varint` (omitted for `ReadIfNewerNone`) |
+| 13 | posted release | home stream `u32`; nonzero home register ordinal `varint` |
 
 - **Causes** are a count `varint` of at least 1, then each cause of the chain, primary
   first: its kind `u8` in `CauseKind`'s declared order (`Overflow` 0 to `Stack` 8), its
@@ -1575,9 +1596,9 @@ task bit. The head is followed by these fields in order:
   available bytes as two `u64`s, and nothing for the others.
 - A **survivor** is its kind `u8` (connection 0, `Shared` node 1, `Secret` designation 2,
   key object 3, agreement registry entry 4, `UdpSocket` pool 5, group queue 6, sealed bytes
-  7), then for kinds 2 and 7 the designation's origin kind `u8`, then the stream `u32` that
+  7, `Posted` register root 8), then for kinds 2 and 7 the designation's origin kind `u8`, then the stream `u32` that
   names it, its ordinal `varint` and its amount `u64`. The stream is the one that made the
-  survivor, or its home: for kinds 0, 1, 5 and 6 the stream whose object ordinal it is, for
+  survivor, or its home: for kinds 0, 1, 5, 6 and 8 the stream whose object ordinal it is, for
   kinds 2 and 7 the designation's stream, and for kinds 3 and 4 the stream of the unit that
   admitted the charge. A helper passes up charges it kept from its own helpers, so that
   stream need not be the helper's. The ordinal is the object ordinal in that stream, for

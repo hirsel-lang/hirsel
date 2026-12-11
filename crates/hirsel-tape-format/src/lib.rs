@@ -40,6 +40,7 @@ mod port_tests;
 #[cfg(test)]
 mod slot_tests;
 mod units;
+pub mod verify;
 pub use arguments::Args;
 pub use blocks::{
     Blocks, Chooser, Grants, Header, HeaderTooLarge, ReadError, Stop, TAPE_ID_AT, TapeKind, block,
@@ -51,14 +52,15 @@ pub use index::{Index, StreamBlocks, StreamState};
 pub use payload::{carries_payload, tls_accept_payload, tls_connect_payload, tls_hello_payload};
 pub use units::{
     Arrival, CanonicalValue, Cause, CauseDetail, ClockHome, Credit, Entry, EntryBody,
-    HOMED_CAPABILITY, HelperEnding, HelperOutcome, MARKER_CAPABILITY, Sent, Settlement, Survivor,
-    SurvivorKind, SurvivorName, TakeBody, TakePoint, Taken, Value,
+    HOMED_CAPABILITY, HelperEnding, HelperOutcome, MARKER_CAPABILITY, POSTED_PUBLISHER,
+    POSTED_READER, PostedRead, PostedReadKind, Sent, Settlement, Survivor, SurvivorKind,
+    SurvivorName, TakeBody, TakePoint, Taken, Value,
 };
 
 use std::hash::Hasher;
 use twox_hash::XxHash3_64;
 
-pub const FORMAT: u16 = 35;
+pub const FORMAT: u16 = 36;
 pub const MAGIC: [u8; 3] = *b"HTB";
 /// Reserved stream ID for the single-file content-addressed blob table.
 pub const BLOB_STREAM: u32 = u32::MAX;
@@ -465,6 +467,15 @@ pub struct SendMeta {
     pub send_seq: u64,
 }
 
+/// Register identity and content-addressed `SharedPayload` digest of a
+/// `POST_PUBLISH` `OP` (format 36).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PostPublishMeta {
+    pub home_stream: u32,
+    pub home_reg_ord: u64,
+    pub blob_digest: [u8; 32],
+}
+
 /// An outcome as the tape stores it. `value` is stored as given: the recorder
 /// passes a clock reading as its zig-zag delta and a new handle as its ordinal.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -477,6 +488,8 @@ pub struct Out {
     pub payload: Vec<u8>,
     /// Present exactly on immediate `CONN_SEND` and `CONN_TRY_SEND` outcomes.
     pub send: Option<SendMeta>,
+    /// Present exactly on `POST_PUBLISH` outcomes.
+    pub post_publish: Option<PostPublishMeta>,
 }
 impl Out {
     /// The frame bytes, then the payload chunks its DATA frames continue with.
@@ -495,6 +508,11 @@ impl Out {
             put_varint(out, send.conn_ordinal);
             put_varint(out, send.send_seq);
         }
+        if let Some(post) = self.post_publish {
+            out.extend_from_slice(&post.home_stream.to_le_bytes());
+            put_varint(out, post.home_reg_ord);
+            out.extend_from_slice(&post.blob_digest);
+        }
         if op == op::PORT_NEXT || payload::slot_op(op) {
             units::put_carrier(out, &self.payload, rest);
         } else if carries_payload(op) {
@@ -508,9 +526,11 @@ impl Out {
     fn encodable(&self, op: u8) -> Result<(), Corrupt> {
         let keeps_payload = self.payload.is_empty() || op == op::PORT_NEXT || carries_payload(op);
         let is_send = matches!(op, op::CONN_SEND | op::CONN_TRY_SEND);
+        let is_post = op == op::POST_PUBLISH;
         if keeps_payload
             && self.written.is_some() == has_written(op, self.status)
             && self.send.is_some() == is_send
+            && self.post_publish.is_some() == is_post
         {
             Ok(())
         } else {
@@ -523,11 +543,20 @@ impl Out {
         use Status::{Error, Ok as Done};
         let (status, value) = (self.status, self.value);
         let is_send = matches!(op, op::CONN_SEND | op::CONN_TRY_SEND);
-        if self.written.is_some() != has_written(op, status) || self.send.is_some() != is_send {
+        let is_post = op == op::POST_PUBLISH;
+        if self.written.is_some() != has_written(op, status)
+            || self.send.is_some() != is_send
+            || self.post_publish.is_some() != is_post
+        {
             return Err(Corrupt);
         }
         if let Some(send) = self.send
             && (send.conn_ordinal == 0 || (value != 0 && send.send_seq != 0))
+        {
+            return Err(Corrupt);
+        }
+        if let Some(post) = self.post_publish
+            && (status != Done || value < 2 || post.home_reg_ord == 0)
         {
             return Err(Corrupt);
         }
@@ -603,12 +632,22 @@ impl Out {
                 })
             })
             .transpose()?;
+        let post_publish = (op == op::POST_PUBLISH)
+            .then(|| -> Result<PostPublishMeta, Corrupt> {
+                Ok(PostPublishMeta {
+                    home_stream: c.u32()?,
+                    home_reg_ord: c.varint()?,
+                    blob_digest: c.fixed()?,
+                })
+            })
+            .transpose()?;
         let mut out = Self {
             status,
             value,
             written,
             payload: vec![],
             send,
+            post_publish,
         };
         out.check(op)?;
         let carried = (op == op::PORT_NEXT || payload::slot_op(op))

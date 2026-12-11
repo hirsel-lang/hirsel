@@ -56,6 +56,21 @@ pub(super) fn nodes<R>(f: impl FnOnce(&mut HashMap<usize, Node>) -> R) -> R {
         .get_or_insert_with(HashMap::new))
 }
 
+/// Look up a live `Shared[T]` node's payload `(flat_bytes, owners)` layout,
+/// reading per-unit tables on replay and global `NODES` on recording.
+pub(super) fn node_layout(live: &Live, node: usize) -> Option<(u64, Vec<[u64; 4]>)> {
+    if live.replaying() {
+        if let Some(h) = live.takes.homed_nodes.get(&node) {
+            return Some((h.bytes, h.owners.clone()));
+        }
+        if let Some(s) = live.takes.stand_in_nodes.get(&node) {
+            return Some((s.bytes, s.owners.clone()));
+        }
+        return None;
+    }
+    nodes(|n| n.get(&node).map(|e| (e.bytes, e.owners.clone())))
+}
+
 /// `shared.new`: the node's ordinal in its home stream, and its payload's
 /// layout for the snapshots that carry it out.
 #[unsafe(export_name = "hirsel_rt_recording_shared_new")]
@@ -374,7 +389,8 @@ pub(in crate::tape) fn arrive(
             unsafe { hirsel_rt_host::media::snapshot(word, Some(ordinal)) }
         }
         SOCKET => super::crossing::arrived(live, at, generation, sockets, word),
-        POSTED_PUBLISHER | POSTED_READER => Err(super::POSTED_UNRECORDED),
+        POSTED_PUBLISHER => super::posted::arrive_record(live, word, true),
+        POSTED_READER => super::posted::arrive_record(live, word, false),
         _ => Err(CAPABILITY_ITEM),
     }
 }

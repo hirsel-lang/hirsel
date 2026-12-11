@@ -225,6 +225,7 @@ pub fn describe(command: &CommandSpec) -> serde_json::Value {
             ReadContract::Rehearsal => ("store", "local", "migration preview completed", false),
             ReadContract::Execute => ("local_or_host_pin", "local", "guest or replay ended", false),
             ReadContract::TapeExport => ("file", "local", "private export written", false),
+            ReadContract::TapeVerify => ("file", "local", "tape consistency verified", false),
             ReadContract::TapeCapture => {
                 ("host", "operator_uid", "recording request answered", false)
             }

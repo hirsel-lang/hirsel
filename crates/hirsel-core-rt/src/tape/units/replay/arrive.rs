@@ -110,8 +110,11 @@ fn word_with(
         (CLIENT, 1) if matches!(source, OrdinalSource::Inline) => client(live, c),
         (SHARED, 1) => shared_with(live, at, c, source, stack),
         (SOCKET, 1) if matches!(source, OrdinalSource::Inline) => socket(live, c),
-        (POSTED_PUBLISHER | POSTED_READER, _) => {
-            Err(Unpacked::Unsupported(super::super::POSTED_UNRECORDED))
+        (POSTED_PUBLISHER, 1) if matches!(source, OrdinalSource::Inline) => {
+            posted_handle(live, c, true)
+        }
+        (POSTED_READER, 1) if matches!(source, OrdinalSource::Inline) => {
+            posted_handle(live, c, false)
         }
         _ => Err(Unpacked::Layout),
     }
@@ -483,7 +486,9 @@ fn unpack_shared_blob(
     // SAFETY: `flat` holds `bytes` flat bytes plus live `SEQ` element bytes laid out by `payload.owners`.
     let node = unsafe { hirsel_rt_kernel::shared::replay_stand_in(&flat, bytes, &payload.owners) }
         as usize;
-    live.takes.nodes.insert(node, ordinal);
+    if ordinal != 0 {
+        live.takes.nodes.insert(node, ordinal);
+    }
     live.takes.stand_in_nodes.insert(
         node,
         super::super::StandInNode {
@@ -496,6 +501,102 @@ fn unpack_shared_blob(
         },
     );
     Ok(node as u64)
+}
+
+/// A `Publisher[T]` (tag 16) or `Reader[T]` (tag 17) from its snapshot after
+/// the part tag: creates an uncharged replay stand-in `PostedRoot` bound to
+/// `(home_stream, home_reg_ord)` (initialized at `current_version` for
+/// `Publisher`, `1` for `Reader`).
+fn posted_handle(
+    live: &mut Live,
+    c: &mut format::Cursor<'_>,
+    is_publisher: bool,
+) -> Result<u64, Unpacked> {
+    let expected_tag = if is_publisher {
+        format::POSTED_PUBLISHER
+    } else {
+        format::POSTED_READER
+    };
+    if c.u8()? != expected_tag {
+        return Err(Unpacked::Layout);
+    }
+    let ordinal = c.varint()?;
+    if ordinal != live.unit_object() {
+        return Err(Unpacked::Layout);
+    }
+    let home_stream = c.u32()?;
+    let home_reg_ord = c.varint()?;
+    if home_reg_ord == 0 {
+        return Err(Unpacked::Layout);
+    }
+    let version = if is_publisher {
+        let v = c.varint()?;
+        if v == 0 {
+            return Err(Unpacked::Layout);
+        }
+        v
+    } else {
+        1
+    };
+    let flat_bytes = c.varint()?;
+    let row_count = usize::try_from(c.varint()?).map_err(|_| Unpacked::Layout)?;
+    let mut owners = Vec::with_capacity(row_count.min(1024));
+    for _ in 0..row_count {
+        owners.push([c.varint()?, c.varint()?, c.varint()?, c.varint()?]);
+    }
+    if ACROSS.load(Relaxed) && !owners.is_empty() {
+        return Err(Unpacked::Unsupported(ACROSS_SHARED));
+    }
+    // SAFETY: allocates an uncharged 64-byte stand-in `PostedRoot` on host heap.
+    let root = unsafe { hirsel_rt_kernel::posted::replay_stand_in(version) } as usize;
+    let key = (home_stream, home_reg_ord);
+    if is_publisher {
+        live.takes.posted_publishers.insert(key, ordinal);
+    } else {
+        live.takes
+            .posted_readers
+            .entry(key)
+            .or_default()
+            .push(ordinal);
+    }
+    live.takes.replay_posted_roots.insert(
+        root,
+        super::super::posted::ReplayPostedRoot {
+            home_stream,
+            home_reg_ord,
+            flat_bytes,
+            owners,
+            homed: false,
+        },
+    );
+    Ok(root as u64)
+}
+
+/// Unpack a `SharedPayload` blob referenced by `Arrival::PostedRead` into a
+/// per-unit uncharged `Shared[T]` stand-in, consuming all `nested_ordinals`.
+pub(in crate::tape) fn unpack_posted_shared(
+    live: &mut Live,
+    at: Receiver<'_>,
+    home_stream: u32,
+    blob_digest: [u8; 32],
+    nested_ordinals: Vec<u64>,
+) -> Result<u64, Unpacked> {
+    let mut iter = nested_ordinals.into_iter();
+    let mut stack = Vec::new();
+    let node = unpack_shared_blob(
+        live,
+        at,
+        home_stream,
+        0,
+        blob_digest,
+        0,
+        &mut iter,
+        &mut stack,
+    )?;
+    if iter.next().is_some() {
+        return Err(Unpacked::Layout);
+    }
+    Ok(node)
 }
 
 /// A TCP `Socket` (tag 2) or `Listener` (tag 3) from its snapshot after the

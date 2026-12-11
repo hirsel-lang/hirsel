@@ -108,6 +108,59 @@ pub fn inspect_to(path: &Path, destination: &Path) -> io::Result<()> {
     })
 }
 
+/// Offline consistency verification (`hirsel tape verify TAPE [--json]`) across
+/// raw `.tape` files and sealed `.htseal` recordings (C1–C7).
+pub fn verify_file(path: &Path) -> Result<format::verify::VerifyReport, VerifyCliError> {
+    let mut magic = [0u8; 8];
+    let is_sealed = {
+        let mut f = File::open(path).map_err(VerifyCliError::Io)?;
+        f.read_exact(&mut magic).is_ok() && &magic == b"HTSEAL1\0"
+    };
+    let _scratch;
+    let plain_path = if is_sealed {
+        let dir = tempfile::tempdir().map_err(VerifyCliError::Io)?;
+        let (opened, _) = portable::open(path, dir.path()).map_err(VerifyCliError::Io)?;
+        _scratch = Some(dir);
+        opened
+    } else {
+        _scratch = None;
+        path.to_path_buf()
+    };
+    let file = File::open(&plain_path).map_err(VerifyCliError::Io)?;
+    let read_at = |offset, buf: &mut [u8]| loop {
+        match file.read_at(buf, offset) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            result => break result,
+        }
+    };
+    format::verify::verify(read_at).map_err(|err| match err {
+        format::verify::VerifyError::Source(e) => VerifyCliError::Io(e),
+        format::verify::VerifyError::UnsupportedFormat(v) => VerifyCliError::UnsupportedFormat(v),
+    })
+}
+
+/// Error opening or refusing a tape before consistency verification can run.
+#[derive(Debug)]
+pub enum VerifyCliError {
+    Io(io::Error),
+    UnsupportedFormat(u16),
+}
+
+impl std::fmt::Display for VerifyCliError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "{e}"),
+            Self::UnsupportedFormat(v) => {
+                write!(
+                    f,
+                    "unsupported tape format {v} (expected {})",
+                    format::FORMAT
+                )
+            }
+        }
+    }
+}
+
 fn inspect(path: &Path, mut emit: impl FnMut(Record<'_>) -> io::Result<()>) -> io::Result<()> {
     let file = File::open(path)?;
     let read_at = |offset, buf: &mut [u8]| loop {
@@ -313,6 +366,16 @@ fn write_text(writer: &mut impl Write, record: Record) -> io::Result<()> {
                             send.send_seq,
                             out.written,
                             out.payload
+                        )?;
+                    } else if let Some(post) = out.post_publish {
+                        writeln!(
+                            writer,
+                            "OP task={task} op={op} object={object} status={:?} version={} reg=({}, {}) blob=sha256:{}",
+                            out.status,
+                            out.value,
+                            post.home_stream,
+                            post.home_reg_ord,
+                            hirsel_core_ids::hex::encode(&post.blob_digest)
                         )?;
                     } else {
                         writeln!(
@@ -609,5 +672,24 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
         assert!(!missing.exists());
         assert!(dir_entries(&fail_dir).is_empty());
+    }
+
+    #[test]
+    fn tape_verify_file_checks_consistent_and_tampered_tapes() {
+        let root = tempfile::tempdir().unwrap();
+        let tape = root.path().join("valid.tape");
+        let valid_bytes = minimal_tape_bytes();
+        std::fs::write(&tape, &valid_bytes).unwrap();
+        let report = verify_file(&tape).unwrap();
+        assert!(report.is_consistent(), "{:?}", report.violations);
+        assert_eq!(report.sealed, 1);
+        assert_eq!(report.blobs, 0);
+
+        let mut bad_bytes = valid_bytes;
+        *bad_bytes.last_mut().unwrap() ^= 0xff;
+        let corrupt = root.path().join("corrupt.tape");
+        std::fs::write(&corrupt, &bad_bytes).unwrap();
+        let bad_report = verify_file(&corrupt).unwrap();
+        assert!(!bad_report.is_consistent());
     }
 }

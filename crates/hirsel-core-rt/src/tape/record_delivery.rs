@@ -67,6 +67,7 @@ pub(super) unsafe fn record_out(
         written: has_written(r.operation, status).then_some(o.written),
         payload: vec![],
         send: None,
+        post_publish: None,
     };
     let mut answer = o;
     if r.operation == MEDIA_AGREEMENT {

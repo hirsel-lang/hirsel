@@ -13,7 +13,7 @@ mod pack;
 #[cfg(test)]
 pub(crate) use crossings::send;
 pub(crate) mod shared;
-pub(in crate::tape) use arrive::{Receiver, set_across, word as arrived};
+pub(in crate::tape) use arrive::{Receiver, set_across, unpack_posted_shared, word as arrived};
 pub(in crate::tape) use pack::{Unpacked, packed, packed_body};
 
 impl Live {
@@ -137,6 +137,68 @@ impl Live {
         };
         self.schedule.events += 1;
         Some(out.value)
+    }
+
+    /// A replayed `POST_PUBLISH` `OP`, checking `(task, pub_ord, home_stream,
+    /// home_reg_ord, new_version, blob_digest)` (`Diverged(Op)` on mismatch).
+    pub(super) fn checked_post_publish(
+        &mut self,
+        task: u64,
+        pub_ord: u64,
+        new_version: u64,
+        expected: format::PostPublishMeta,
+    ) -> bool {
+        self.unit_commit(task);
+        let Some(rep) = self.side.replay() else {
+            return false;
+        };
+        let empty = Args::Literal(Vec::new());
+        let observed = IssueEvidence {
+            task,
+            op: op::POST_PUBLISH,
+            object: pub_ord,
+            args: &empty,
+        };
+        let frame = match rep.next() {
+            Ok(frame) => frame,
+            Err(fault) => {
+                if let Fault::Diverged(_) = fault {
+                    rep.note_next(format_args!("{observed}"));
+                }
+                self.stop_replay(fault);
+                return false;
+            }
+        };
+        let mismatch = match &frame {
+            Frame::Op {
+                task: t,
+                op: o,
+                object: b,
+                out,
+                ..
+            } => {
+                if *t != task {
+                    Some(Mismatch::Schedule)
+                } else if *o != op::POST_PUBLISH
+                    || *b != pub_ord
+                    || out.value != new_version
+                    || out.post_publish != Some(expected)
+                {
+                    Some(Mismatch::Op)
+                } else {
+                    None
+                }
+            }
+            Frame::End { .. } => Some(Mismatch::Missing),
+            _ => Some(Mismatch::Schedule),
+        };
+        if let Some(kind) = mismatch {
+            let fault = rep.compared(kind, &frame, format_args!("{observed}"));
+            self.stop_replay(fault);
+            return false;
+        }
+        self.schedule.events += 1;
+        true
     }
 
     /// A replayed waiting send's `ISSUE`, checked as `checked` checks an `OP`:
@@ -388,6 +450,13 @@ pub(in crate::tape) fn due(
                     .collect()
             });
             objects.extend(live.takes.clients.values().copied());
+            objects.extend(live.takes.posted_publishers.values().copied());
+            objects.extend(
+                live.takes
+                    .posted_readers
+                    .values()
+                    .flat_map(|v| v.iter().copied()),
+            );
             let created = live.objects.len() as u64;
             let rep = live.side.replay_ref()?;
             if rep
@@ -540,6 +609,48 @@ pub(in crate::tape) fn due(
                 live.stop_replay(fault);
                 return None;
             }
+            Arrival::PostedRelease(stream, ordinal) => {
+                if stream == super::stream(live) {
+                    let root = live
+                        .takes
+                        .replay_posted_roots
+                        .iter()
+                        .find(|(_, e)| e.homed && e.home_stream == own && e.home_reg_ord == ordinal)
+                        .map(|(&k, _)| k);
+                    if let Some(root) = root {
+                        live.takes.replay_posted_roots.remove(&root);
+                        return Some(Due::PostedRelease(root));
+                    }
+                    let rep = live.side.replay()?;
+                    let fault = rep.compared(
+                        Mismatch::Take,
+                        &frame,
+                        format_args!("no Posted register with ordinal {ordinal}"),
+                    );
+                    live.stop_replay(fault);
+                    return None;
+                }
+                let name = format::SurvivorName {
+                    kind: format::SurvivorKind::Posted,
+                    stream,
+                    ordinal,
+                };
+                if let Some((payer, bytes)) = live.takes.survivors.remove(&name) {
+                    return Some(Due::ReleaseSurvivor {
+                        payer,
+                        bytes,
+                        shared_stand_ins: Vec::new(),
+                    });
+                }
+                let rep = live.side.replay()?;
+                let fault = rep.compared(
+                    Mismatch::Take,
+                    &frame,
+                    format_args!("no surviving Posted register ({stream}, {ordinal})"),
+                );
+                live.stop_replay(fault);
+                return None;
+            }
             Arrival::Settlement(position, settlement) => {
                 let Some((id, sent_canonical)) = live.takes.replay_sends.remove(&position) else {
                     let rep = live.side.replay()?;
@@ -573,15 +684,18 @@ pub(in crate::tape) fn due(
             Arrival::Refund(_)
             | Arrival::SharedReady(_)
             | Arrival::SharedTaken(..)
-            | Arrival::SharedSent(..) => {
+            | Arrival::SharedSent(..)
+            | Arrival::PostedRead(_) => {
                 unreachable!("handled at their own sites")
             }
         };
         let mut seen = std::collections::BTreeSet::new();
         for s in &survivors {
-            use format::SurvivorKind::{Connection, GroupQueue, Shared, UdpPool};
-            if matches!(s.name.kind, Connection | Shared | UdpPool | GroupQueue)
-                && (live.takes.survivors.contains_key(&s.name) || !seen.insert(s.name))
+            use format::SurvivorKind::{Connection, GroupQueue, Posted, Shared, UdpPool};
+            if matches!(
+                s.name.kind,
+                Connection | Shared | UdpPool | GroupQueue | Posted
+            ) && (live.takes.survivors.contains_key(&s.name) || !seen.insert(s.name))
             {
                 let rep = live.side.replay()?;
                 let fault = rep.compared(
@@ -829,6 +943,13 @@ pub(crate) fn refund_due(group: Group) -> Option<(format::Credit, Frame)> {
                     .collect()
             });
             objects.extend(live.takes.clients.values().copied());
+            objects.extend(live.takes.posted_publishers.values().copied());
+            objects.extend(
+                live.takes
+                    .posted_readers
+                    .values()
+                    .flat_map(|v| v.iter().copied()),
+            );
             let created = live.objects.len() as u64;
             let rep = live.side.replay_ref()?;
             if rep

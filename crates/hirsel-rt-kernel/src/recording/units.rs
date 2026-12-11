@@ -28,11 +28,47 @@ unsafe extern "Rust" {
     #[link_name = "hirsel_rt_recording_shared_new"]
     pub safe fn shared_new(group: Option<Group>, node: usize, payload: &Cross);
 
-    /// Stage-1 `G-134` fail-closed guard for `Posted[T]`: cuts an actively
-    /// recording stream or refuses an actively replaying stream; no-op when
-    /// recording and replaying are off.
-    #[link_name = "hirsel_rt_recording_posted_guard"]
-    pub safe fn posted_guard(group: Option<Group>);
+    /// `posted.new(first)`: allocate `(reg_ord, pub_ord, rdr_ord)` in home
+    /// stream and register `(home_stream, reg_ord, payload_layout)`. No frame.
+    #[link_name = "hirsel_rt_recording_posted_new"]
+    pub safe fn posted_new(group: Option<Group>, root: usize, first: usize);
+
+    /// `posted.reader(r)`: allocate local `rdr_ord` for `root`. No frame.
+    #[link_name = "hirsel_rt_recording_posted_reader"]
+    pub safe fn posted_reader(group: Option<Group>, root: usize);
+
+    /// `posted.publish(p, v)`: push `v`'s `SharedPayload` blob to `BLOB_STREAM`
+    /// and emit `OP(POST_PUBLISH)`.
+    /// # Safety
+    /// `context` is live and `node` is a pinned live `Shared[T]` holder.
+    #[link_name = "hirsel_rt_recording_posted_publish"]
+    pub fn posted_publish(
+        group: Option<Group>,
+        context: *const Context,
+        root: usize,
+        node: usize,
+        new_version: u64,
+    );
+
+    /// `posted.read(r)` / `posted.read_if_newer(r, since)`: record (or coalesce
+    /// inline `repeat_count`) `Arrival::PostedRead`.
+    /// # Safety
+    /// `context` is live; when `node != 0`, `node` is a pinned live `Shared[T]` holder.
+    #[link_name = "hirsel_rt_recording_posted_read"]
+    pub fn posted_read(
+        group: Option<Group>,
+        context: *const Context,
+        root: usize,
+        is_if_newer: bool,
+        snap_version: u64,
+        node: usize,
+        observed_version: u64,
+    );
+
+    /// `Publisher`/`Reader` drop: emit (or on replay check) `CLOSE(handle_ord, part)`.
+    /// `part == 0` is `Publisher`, `part == 1` is `Reader`.
+    #[link_name = "hirsel_rt_recording_posted_drop"]
+    pub safe fn posted_drop(group: Option<Group>, root: usize, part: u8);
 
     /// `conn.new`: the connection's ordinal, then its first client's. `room`
     /// is its capacity, its room in bytes and its item's logical size.
@@ -187,6 +223,8 @@ pub enum Arrival<'a> {
     LastRelease(usize),
     /// A `Shared` node's last release, by the node's address.
     SharedRelease(usize),
+    /// A `Posted` root's last release, by the root's address.
+    PostedRelease(usize),
     Cancel,
     /// What this build does not take into a recording.
     Unrecorded(&'static str),
@@ -262,6 +300,31 @@ pub mod replay {
         #[link_name = "hirsel_rt_replay_withdraw_wins"]
         pub safe fn withdraw_wins(group: Option<Group>, id: u32) -> bool;
 
+        /// Replay `posted.publish`: verify `OP(POST_PUBLISH)` against the stream.
+        /// # Safety
+        /// `context` is live and `node` is a live `Shared[T]` holder.
+        #[link_name = "hirsel_rt_replay_posted_publish"]
+        pub fn posted_publish(
+            group: Option<Group>,
+            context: *const crate::Context,
+            root: usize,
+            node: usize,
+            new_version: u64,
+        );
+
+        /// Replay `posted.read` / `posted.read_if_newer`: consume or expand
+        /// `Arrival::PostedRead` and resolve `blob_digest` via `BlobStore`.
+        /// Returns `(version, node)` (`(0, 0)` for `None`).
+        /// # Safety
+        /// `context` is live.
+        #[link_name = "hirsel_rt_replay_posted_read"]
+        pub fn posted_read(
+            group: Option<Group>,
+            context: *const crate::Context,
+            root: usize,
+            is_if_newer: bool,
+            since: u64,
+        ) -> (u64, usize);
     }
 }
 
@@ -326,6 +389,8 @@ pub enum Due {
     Notice { conn: usize, notice: Notice },
     /// A `Shared` node homed in this unit, by its address, to clean now.
     SharedRelease(usize),
+    /// A `Posted` root homed in this unit, by its address, to clean now.
+    PostedRelease(usize),
     /// A kept survivor charge from an ended helper, to refund now. For a
     /// `Shared` survivor, `shared_stand_ins` holds any stand-in node addresses
     /// in this unit matching `(home_stream, home_ordinal)` so nested `Shared`
