@@ -109,11 +109,19 @@ pub fn encode_checkpoint_index(
             break
         }
     }
+    checkpoint_parents(mut raw, take children)
+}
+
+fn checkpoint_parents(
+    mut raw: Bytes,
+    take leaves: List[CheckpointChild],
+) -> Result[page_layout.CheckpointExtent, types.Failure] {
+    let mut children = take leaves
     let mut level = 0u8
     while list.len(children) > 1 limit 16 {
         level += 1
         let mut parents: List[CheckpointChild] = list.new()
-        from = 0
+        let mut from = 0u64
         while from < list.len(children) limit list.len(children) {
             let start = list.len(raw)
             let count = order.min(CHECKPOINT_FANOUT, list.len(children) - from)
@@ -166,6 +174,7 @@ type CheckpointNode {
 }
 
 fn read_checkpoint_node(
+    leaf_width: u64,
     mut file: HostFile,
     path: String,
     extent: page_layout.CheckpointExtent,
@@ -176,7 +185,7 @@ fn read_checkpoint_node(
     let raw = checkpoint_node(mut file, path, extent, end)?
     let level = raw[0u64]
     let stride = if level == 0 {
-        CHECKPOINT_LEAF_WIDTH
+        leaf_width
     } else {
         CHECKPOINT_BRANCH_WIDTH
     }
@@ -215,19 +224,20 @@ fn checkpoint_record(raw: Bytes, at: u64) -> CheckpointRecord noalloc {
     )
 }
 
-fn find_checkpoint_record(
+fn find_checkpoint_entry(
+    leaf_width: u64,
     mut file: HostFile,
     path: String,
     root: page_layout.CheckpointExtent,
     stamp: u64,
-) -> Result[Option[CheckpointRecord], types.Failure] waits {
+) -> Result[Option[(Bytes, u64)], types.Failure] waits {
     let mut end = disk_io(host.stat_file(mut file))?.size
     let mut extent = root
     let mut expected: Option[(u8, u64)] = None
     let mut lower = 0u64
     // Each child is before its parent and has exactly one less level.
     loop forever {
-        let node = read_checkpoint_node(mut file, path, extent, end, lower, expected)?
+        let node = read_checkpoint_node(leaf_width, mut file, path, extent, end, lower, expected)?
         let mut selected: Option[u64] = None
         for i in 0 .. node.count {
             let at = 1 + node.stride * i
@@ -245,7 +255,8 @@ fn find_checkpoint_record(
         if node.level == 0 {
             return Ok(
                 if upper == stamp {
-                    Some(checkpoint_record(node.raw, at))
+                    let CheckpointNode(raw: take rows, ..) = take node
+                    Some((take rows, at))
                 } else {
                     None
                 },
@@ -263,8 +274,8 @@ pub fn find_checkpoint_frame(
     root: page_layout.CheckpointExtent,
     stamp: u64,
 ) -> Result[Option[CheckpointFrame], types.Failure] waits {
-    match find_checkpoint_record(mut file, path, root, stamp)? {
-        Some(record) => Ok(Some(record.frame)),
+    match find_checkpoint_entry(CHECKPOINT_LEAF_WIDTH, mut file, path, root, stamp)? {
+        Some((raw, at)) => Ok(Some(checkpoint_frame(raw, at))),
         None => Ok(None),
     }
 }
@@ -372,7 +383,8 @@ fn indexed_wire(
     place: page_layout.LocatedFrame,
     class: u8,
 ) -> Result[Bytes, types.Failure] waits {
-    let Some(frame) = find_checkpoint_frame(mut index, path, root.node, place.stamp)? else {
+    let tables = checkpoint_tables(mut index, path, root)?
+    let Some(frame) = find_checkpoint_frame(mut index, path, tables.frames, place.stamp)? else {
         return Error(format.disk_fault(path, root.node.offset, Dangling(place.stamp)))
     }
     read_checkpoint_frame(d, frame, place, class)
@@ -612,11 +624,7 @@ pub fn check_checkpoint_root(
 ) -> Result[(), types.Failure] waits {
     let mut file = open_checkpoint_index(d, id, root)?
     let path = paged_pack_path(root.pack)?
-    let size = disk_io(host.stat_file(mut file))?.size
-    if root.node.offset > size || int.widen(root.node.width) != size - root.node.offset {
-        return Error(format.disk_fault(path, root.node.offset, Malformed))
-    }
-    let _ = read_checkpoint_node(mut file, path, root.node, size, 0, None)?
+    let _ = checkpoint_tables(mut file, path, root)?
     disk_io(host.close(take file))
 }
 
@@ -625,6 +633,7 @@ pub fn write_checkpoint_index(
     id: types.StoreKey,
     seq: u64,
     locations: PageLocations,
+    removals: List[u64],
 ) -> Result[page_layout.CheckpointRoot, types.Failure] waits {
     let mut prior = if let Some(root) = locations.checkpoint {
         Some(open_checkpoint_index(d, id, root)?)
@@ -645,7 +654,10 @@ pub fn write_checkpoint_index(
             }
             let path = paged_pack_path(root.pack)?
             let hit = match prior {
-                Some(mut file) => find_checkpoint_frame(mut file, path, root.node, stamp)?,
+                Some(mut file) => {
+                    let tables = checkpoint_tables(mut file, path, root)?
+                    find_checkpoint_frame(mut file, path, tables.frames, stamp)?
+                },
                 None => return Error(format.disk_fault(path, 0, Absent)),
             }
             let Some(found) = hit else {
@@ -663,7 +675,12 @@ pub fn write_checkpoint_index(
     if let Some(take file) = take prior {
         disk_io(host.close(take file))?
     }
-    let node = encode_checkpoint_index(frames, mut raw)?
+    let table = encode_checkpoint_index(frames, mut raw)?
+    let packs = encode_checkpoint_packs(mut raw, locations, removals)?
+    let start = list.len(raw)
+    append_checkpoint_extent(mut raw, table)?
+    append_checkpoint_extent(mut raw, packs)?
+    let node = finish_checkpoint_node(raw, start)
     let path = paged_pack_path(seq)?
     let temporary = types.capacity(disk_path("p-", seq, ".tmp"))?
     disk_write_synced(d, temporary, raw)?
@@ -680,7 +697,15 @@ fn scrub_index_node(
     lower: u64,
     expected: Option[(u8, u64)],
 ) -> Result[(), types.Failure] waits {
-    let node = read_checkpoint_node(mut file, path, extent, end, lower, expected)?
+    let node = read_checkpoint_node(
+        CHECKPOINT_LEAF_WIDTH,
+        mut file,
+        path,
+        extent,
+        end,
+        lower,
+        expected,
+    )?
     let mut previous = lower
     for i in 0 .. node.count {
         let at = 1 + node.stride * i
@@ -712,10 +737,8 @@ pub fn scrub_checkpoint_index(
 ) -> Result[(), types.Failure] waits {
     let mut file = open_checkpoint_index(d, id, root)?
     let path = paged_pack_path(root.pack)?
-    let size = disk_io(host.stat_file(mut file))?.size
-    if root.node.offset > size || int.widen(root.node.width) != size - root.node.offset {
-        return Error(format.disk_fault(path, root.node.offset, Malformed))
-    }
-    scrub_index_node(d, mut file, path, root.node, size, 0, None)?
+    let tables = checkpoint_tables(mut file, path, root)?
+    scrub_index_node(d, mut file, path, tables.frames, root.node.offset, 0, None)?
+    scrub_checkpoint_packs(mut file, path, tables.packs, root.node.offset, 0, None)?
     disk_io(host.close(take file))
 }

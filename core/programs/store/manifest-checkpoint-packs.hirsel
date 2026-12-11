@@ -1,0 +1,262 @@
+// The MANIFEST names one fixed-size directory of authenticated table roots.
+pub type CheckpointTables: key {
+    frames: page_layout.CheckpointExtent,
+    packs: page_layout.CheckpointExtent
+}
+
+const CHECKPOINT_PACK_WIDTH: u64 = 81
+
+const CHECKPOINT_MEMBER_WIDTH: u64 = 32
+
+fn append_checkpoint_extent(
+    mut wire: Bytes,
+    value: page_layout.CheckpointExtent,
+) -> Result[(), types.Failure] {
+    types.capacity(list.try_reserve(mut wire, 44))?
+    list.put_word_le(mut wire, value.offset)
+    list.put_word_le(mut wire, value.width)
+    for byte in value.digest {
+        list.push(mut wire, byte)
+    }
+    Ok(())
+}
+
+fn checkpoint_extent(raw: Bytes, at: u64) -> page_layout.CheckpointExtent noalloc {
+    page_layout.CheckpointExtent(
+        offset: list.word_le(raw, at),
+        width: list.word_le(raw, at + 8),
+        digest: checkpoint_digest(raw, at + 12),
+    )
+}
+
+pub fn checkpoint_tables(
+    mut file: HostFile,
+    path: String,
+    root: page_layout.CheckpointRoot,
+) -> Result[CheckpointTables, types.Failure] waits {
+    let size = disk_io(host.stat_file(mut file))?.size
+    if root.node.width != 88 || root.node.offset > size || size - root.node.offset != 88 {
+        return Error(format.disk_fault(path, root.node.offset, Malformed))
+    }
+    let raw = checkpoint_node(mut file, path, root.node, size)?
+    let frames = checkpoint_extent(raw, 0)
+    let packs = checkpoint_extent(raw, 44)
+    for extent in [frames, packs] {
+        if extent.offset < 72
+            || extent.offset >= root.node.offset
+            || int.widen(extent.width) > root.node.offset - extent.offset {
+            return Error(format.disk_fault(path, root.node.offset, Malformed))
+        }
+    }
+    Ok(CheckpointTables(frames, packs))
+}
+
+fn append_pack_members(
+    mut wire: Bytes,
+    locations: PageLocations,
+    seq: u64,
+) -> Result[page_layout.CheckpointExtent, types.Failure] {
+    let start = list.len(wire)
+    let members = scrub_pack_pointers(locations, seq)?
+    if list.len(members) > 4294967295 / CHECKPOINT_MEMBER_WIDTH {
+        return Error(Limit(Ids))
+    }
+    types.capacity(list.try_reserve(mut wire, CHECKPOINT_MEMBER_WIDTH * list.len(members)))?
+    for item in members {
+        list.put_word_le(mut wire, item.offset)
+        list.put_word_le(mut wire, item.logical)
+        list.put_word_le(mut wire, item.wire)
+        list.put_word_le(mut wire, item.checksum)
+        list.put_word_le(mut wire, item.stamp)
+    }
+    Ok(finish_checkpoint_node(wire, start))
+}
+
+fn encode_checkpoint_packs(
+    mut wire: Bytes,
+    locations: PageLocations,
+    removals: List[u64],
+) -> Result[page_layout.CheckpointExtent, types.Failure] {
+    let mut leaves: List[CheckpointChild] = list.new()
+    let mut rows: Bytes = list.new()
+    let mut cursor = std.omap.range(locations.packs.values, Unbounded, Unbounded)
+    let mut last = 0u64
+    // Each positive inventory row occurs once, including a Tiered pack with no
+    // resident member. The generation's own index has no recursive pack row.
+    while let Some((seq, pack)) = std.omap.next(mut cursor) forever {
+        if let Ok(_) = list.binary_search(removals, seq) {
+            continue
+        }
+        let members = append_pack_members(mut wire, locations, seq)?
+        types.capacity(list.try_reserve(mut rows, CHECKPOINT_PACK_WIDTH))?
+        list.put_word_le(mut rows, seq)
+        list.append(mut rows, encode_pack_row(pack))
+        append_checkpoint_extent(mut rows, members)?
+        last = seq
+        if list.len(rows) == CHECKPOINT_FANOUT * CHECKPOINT_PACK_WIDTH {
+            append_pack_leaf(mut wire, mut leaves, last, rows)?
+            list.clear(mut rows)
+        }
+    }
+    if list.len(rows) != 0 || list.len(leaves) == 0 {
+        append_pack_leaf(mut wire, mut leaves, last, rows)?
+    }
+    checkpoint_parents(mut wire, take leaves)
+}
+
+fn append_pack_leaf(
+    mut wire: Bytes,
+    mut leaves: List[CheckpointChild],
+    last: u64,
+    rows: Bytes,
+) -> Result[(), types.Failure] {
+    let start = list.len(wire)
+    types.capacity(list.try_reserve(mut wire, 1 + list.len(rows)))?
+    list.push(mut wire, 0u8)
+    list.append(mut wire, rows)
+    types.capacity(list.try_reserve(mut leaves, 1))?
+    list.push(mut leaves, CheckpointChild(last, extent: finish_checkpoint_node(wire, start)))
+    Ok(())
+}
+
+fn indexed_members(
+    mut file: HostFile,
+    path: String,
+    seq: u64,
+    extent: page_layout.CheckpointExtent,
+    before: u64,
+) -> Result[List[page_layout.LocatedFrame], types.Failure] waits {
+    let width: u64 = int.widen(extent.width)
+    if extent.offset < 72
+        || extent.offset > before
+        || width > before - extent.offset
+        || width % CHECKPOINT_MEMBER_WIDTH != 0 {
+        return Error(format.disk_fault(path, extent.offset, Malformed))
+    }
+    let raw = if width == 0 {
+        list.new()
+    } else {
+        read_disk_bytes(mut file, path, extent.offset, width)?
+    }
+    if std.sha256.hash(raw) != extent.digest {
+        return Error(format.disk_fault(path, extent.offset, Checksum))
+    }
+    let mut values: List[page_layout.LocatedFrame] = list.new()
+    types.capacity(list.try_reserve(mut values, width / CHECKPOINT_MEMBER_WIDTH))?
+    let mut previous = 72u64
+    for i in 0 .. width / CHECKPOINT_MEMBER_WIDTH {
+        let at = i * CHECKPOINT_MEMBER_WIDTH
+        let place = page_layout.LocatedFrame(
+            pack: seq,
+            offset: list.word_le(raw, at),
+            logical: list.word_le(raw, at + 8),
+            wire: list.word_le(raw, at + 12),
+            checksum: list.word_le(raw, at + 16),
+            stamp: list.word_le(raw, at + 24),
+        )
+        if place.offset < previous
+            || place.stamp == 0
+            || place.wire == 0
+            || place.wire > place.logical {
+            return Error(format.disk_fault(path, extent.offset + at, Malformed))
+        }
+        let Some(end) = int.checked_add(place.offset, 16u64 + int.widen(place.wire)) else {
+            return Error(format.disk_fault(path, extent.offset + at, Malformed))
+        }
+        previous = end
+        list.push(mut values, place)
+    }
+    Ok(take values)
+}
+
+fn checkpoint_pack_entry(
+    mut file: HostFile,
+    path: String,
+    root: page_layout.CheckpointRoot,
+    seq: u64,
+) -> Result[(pages.PagePack, page_layout.CheckpointExtent), types.Failure] waits {
+    let tables = checkpoint_tables(mut file, path, root)?
+    let Some(
+        (rows, at),
+    ) = find_checkpoint_entry(CHECKPOINT_PACK_WIDTH, mut file, path, tables.packs, seq)? else {
+        return Error(format.disk_fault(path, root.node.offset, Dangling(seq)))
+    }
+    let pack = decode_pack_record(path, root.node.offset, list.slice(rows, at + 8, at + 37), true)?
+    Ok((take pack, checkpoint_extent(rows, at + 37)))
+}
+
+pub fn checkpoint_pack(
+    d: Dir,
+    store: types.StoreKey,
+    root: page_layout.CheckpointRoot,
+    seq: u64,
+) -> Result[pages.PagePack, types.Failure] waits {
+    let mut file = open_checkpoint_index(d, store, root)?
+    let (take pack, _) = checkpoint_pack_entry(mut file, paged_pack_path(root.pack)?, root, seq)?
+    disk_io(host.close(take file))?
+    Ok(take pack)
+}
+
+pub fn checkpoint_pack_pointers(
+    d: Dir,
+    store: types.StoreKey,
+    root: page_layout.CheckpointRoot,
+    seq: u64,
+) -> Result[List[page_layout.LocatedFrame], types.Failure] waits {
+    let mut file = open_checkpoint_index(d, store, root)?
+    let path = paged_pack_path(root.pack)?
+    let (_, members) = checkpoint_pack_entry(mut file, path, root, seq)?
+    let places = indexed_members(mut file, path, seq, members, root.node.offset)?
+    disk_io(host.close(take file))?
+    Ok(take places)
+}
+
+fn scrub_checkpoint_packs(
+    mut file: HostFile,
+    path: String,
+    extent: page_layout.CheckpointExtent,
+    end: u64,
+    lower: u64,
+    expected: Option[(u8, u64)],
+) -> Result[(), types.Failure] waits {
+    let node = read_checkpoint_node(
+        CHECKPOINT_PACK_WIDTH,
+        mut file,
+        path,
+        extent,
+        end,
+        lower,
+        expected,
+    )?
+    let mut previous = lower
+    for i in 0 .. node.count {
+        let at = 1 + node.stride * i
+        let upper: u64 = list.word_le(node.raw, at)
+        if node.level == 0 {
+            let _ = decode_pack_record(
+                path,
+                extent.offset + at,
+                list.slice(node.raw, at + 8, at + 37),
+                true,
+            )?
+            let _ = indexed_members(
+                mut file,
+                path,
+                upper,
+                checkpoint_extent(node.raw, at + 37),
+                extent.offset,
+            )?
+        } else {
+            scrub_checkpoint_packs(
+                mut file,
+                path,
+                checkpoint_child(node.raw, at),
+                extent.offset,
+                previous,
+                Some((node.level - 1, upper)),
+            )?
+        }
+        previous = upper
+    }
+    Ok(())
+}
