@@ -79,7 +79,7 @@ fn serve_share_proxy(take job: (Listener, Clock, Tasks, ShareProxy)) waits {
     ))
 }
 
-fn read_upstream(mut input: ReadHalf, until: Until) waits {
+fn read_upstream(mut input: ReadHalf, path: Bytes, until: Until) waits {
     let mut wire: Bytes = list.with_capacity(1024)
     let mut head = std.http1.head()
     loop {
@@ -92,7 +92,8 @@ fn read_upstream(mut input: ReadHalf, until: Until) waits {
         assert(room > 0)
         assert(result.unwrap(host.recv_bounded(mut input, mut wire, room, until)) > 0)
     }
-    assert(list.slice(wire, head.target.start, head.target.end) == b"/shared")
+    assert(list.slice(wire, head.method.start, head.method.end) == b"GET")
+    assert(list.slice(wire, head.target.start, head.target.end) == path)
 }
 
 fn reply_upstream(mut out: WriteHalf, wire: Bytes, until: Until) waits {
@@ -113,12 +114,12 @@ fn share_proxy_peer(take job: (Listener, Clock, Receiver[()])) waits {
     let (take rx, take tx) = net.split(take socket)
     let mut input = take rx
     let mut output = take tx
-    read_upstream(mut input, until)
+    read_upstream(mut input, b"/shared", until)
     // Hold the first connection until both handlers have entered.
     result.unwrap(channel.receive_until(entered, until))
     result.unwrap(channel.receive_until(entered, until))
     reply_upstream(mut output, b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfirst", until)
-    read_upstream(mut input, until)
+    read_upstream(mut input, b"/shared", until)
     reply_upstream(mut output, b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecond", until)
 }
 
@@ -177,5 +178,126 @@ fn shared_client_reuses_one_connection_across_handlers(tasks: Tasks) -> Result[(
     let _ = task.cancel_join(take link)
     let _ = task.cancel_join(take driver)
     assert((first == b"first" && second == b"second") || (first == b"second" && second == b"first"))
+    Ok(())
+}
+
+fn black_hole_peer(
+    take job: (Listener, Net, Clock, u64),
+) -> (Listener, ReadHalf, WriteHalf, Addr, Addr) waits {
+    let (take listener, n, c, end) = take job
+    let mut site = take listener
+    let until = At(c, end)
+    let (take sock, from) = result.unwrap(host.accept(mut site, until))
+    let to = result.unwrap(net.local_addr(sock))
+    let (take rx, take tx) = net.split(take sock)
+    let mut input = take rx
+    let mut output = take tx
+    read_upstream(mut input, b"/warm", until)
+    reply_upstream(mut output, b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none", until)
+    read_upstream(mut input, b"/reuse", until)
+    result.unwrap(std.sim.net.black_hole(n, from, to))
+    reply_upstream(mut output, b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\ntwo", until)
+    (take site, take input, take output, from, to)
+}
+
+fn reset_peer(take job: (Net, Clock, Addr, Addr, u64)) waits {
+    let (n, c, from, to, at) = job
+    host.sleep_until(c, at)
+    result.unwrap(std.sim.net.abort(n, from, to))
+}
+
+fn replacement_peer(take job: (Listener, Clock, u64)) -> Listener waits {
+    let (take listener, c, end) = take job
+    let mut site = take listener
+    let until = At(c, end)
+    let (take sock, _) = result.unwrap(host.accept(mut site, until))
+    let (take rx, take tx) = net.split(take sock)
+    let mut input = take rx
+    let mut output = take tx
+    read_upstream(mut input, b"/after", until)
+    reply_upstream(mut output, b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nafter", until)
+    take site
+}
+
+fn no_pending_connection(mut listener: Listener, c: Clock) -> bool waits {
+    match host.accept(mut listener, At(c, host.mono_ns(c) + 1)) {
+        Error(TimedOut) => true,
+        _ => false,
+    }
+}
+
+fn black_hole_post(tasks: Tasks, reset: bool) waits {
+    let (take world, c) = std.sim.world.new(1, 0, 0)
+    let (n, take port) = provide.net(bytes 65536)
+    let driver = task.spawn(tasks, bytes 65536, take world, drive_clock)
+    let link = task.spawn(tasks, bytes 4194304, (take port, n, c, tasks), serve_net)
+    let (take site, addr) = result.unwrap(host.listen(n, net.localhost(0), 4))
+    let end = host.mono_ns(c) + 2000000000
+    let peer = task.spawn(tasks, bytes 65536, (take site, n, c, end), black_hole_peer)
+    let mut cfg = std.http_client.limits(64)
+    cfg.conns_max = 1
+    let pool = result.unwrap(std.http_client.pool(n, c, tasks, System, cfg))
+    let cl = std.http_client.handle(pool)
+    assert(
+        request_proxy((std.http_client.share(cl), addr.port, string.from("/warm"), end)) == b"one",
+    )
+    assert(
+        request_proxy((std.http_client.share(cl), addr.port, string.from("/reuse"), end)) == b"two",
+    )
+    let (take site, take old_rx, take old_output, from, to) = result.unwrap(task.join(take peer))
+    let mut listener = take site
+    let mut old_input = take old_rx
+    let now = host.mono_ns(c)
+    let deadline = now + 50000000
+    let abort_at = now + 10000000
+    let aborter = if reset {
+        Some(task.spawn(tasks, bytes 65536, (n, c, from, to, abort_at), reset_peer))
+    } else {
+        None
+    }
+    let mut body: List[std.http_client.Segment] = list.with_capacity(1)
+    list.push(mut body, Plain(b"x"))
+    let post = std.http_client.Fetch(
+        method: string.from("POST"),
+        url: fixture_url(addr.port, "/post"),
+        headers: list.new(),
+        body: take body,
+    )
+    match std.http_client.fetch(cl, post, deadline) {
+        Error(Uncertain(Deadline)) => assert(!reset && host.mono_ns(c) == deadline),
+        Error(Uncertain(Receive(Reset))) => assert(reset && host.mono_ns(c) == abort_at),
+        _ => fail("expected an uncertain POST"),
+    }
+    if let Some(take aborter) = take aborter {
+        result.unwrap(task.join(take aborter))
+    }
+    let mut sink: Bytes = list.with_capacity(1)
+    match host.recv_bounded(mut old_input, mut sink, 1, At(c, host.mono_ns(c) + 1)) {
+        Error(TimedOut) => assert(!reset),
+        Error(Reset) => assert(reset),
+        _ => fail("POST bytes or FIN reached the old peer"),
+    }
+    assert(no_pending_connection(mut listener, c))
+    let fresh = task.spawn(tasks, bytes 65536, (take listener, c, end), replacement_peer)
+    assert(
+        request_proxy((std.http_client.share(cl), addr.port, string.from("/after"), end))
+            == b"after",
+    )
+    let mut listener = result.unwrap(task.join(take fresh))
+    assert(no_pending_connection(mut listener, c))
+    let _ = take old_input
+    let _ = take old_output
+    let _ = take listener
+    let _ = take cl
+    let _ = take pool
+    result.unwrap(task.join(take link))
+    result.unwrap(task.join(take driver))
+}
+
+@test
+fn pooled_post_black_hole_is_uncertain(tasks: Tasks) -> Result[(), ()] waits {
+    black_hole_post(tasks, false)
+    // Reset before the deadline so a retry would have time to open a socket.
+    black_hole_post(tasks, true)
     Ok(())
 }

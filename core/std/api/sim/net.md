@@ -46,3 +46,21 @@ direction, and the server retries the calls it stalled. `restore_at`
 starts a task that restores both directions between `a` and `b` when
 `clock` reaches `at`; join it for the result.
 [`sim.partition`](partition.md) generates seeded schedules of these cuts.
+
+## Dropping one connection direction
+
+`black_hole(n, from, to)` selects a simulated TCP connection by both socket
+addresses, including their ports. The order selects the sending direction.
+New sends in that direction complete locally and discard their accepted bytes.
+Closing that write half sends no EOF. The peer can still read bytes sent before
+the fault. The reverse direction and other connections keep their own pipes.
+
+`abort(n, from, to)` resets both directions and wakes their waiting operations.
+Both calls return `Denied` if the ordered addresses do not identify a unique
+connection in the simulator.
+
+```hirsel
+fn lose_requests(n: Net, server: Socket) -> Result[(), NetError] waits {
+    std.sim.net.black_hole(n, net.peer_addr(server)?, net.local_addr(server)?)
+}
+```

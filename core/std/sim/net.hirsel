@@ -45,6 +45,7 @@ type Endpoint {
     addr: Addr,
     read_closed: bool,
     write_closed: bool,
+    black_holed: bool,
     reset: bool
 }
 
@@ -85,7 +86,7 @@ pub fn latency_ns(n: Network) -> u64 noalloc {
     n.config.latency_ns
 }
 
-/// Whether any direction of `n` is cut.
+/// Whether `n` has an address-pair cut.
 pub fn interrupted(n: Network) -> bool noalloc {
     list.len(n.partitions) != 0
 }
@@ -220,6 +221,7 @@ fn pipe(peer: u64, addr: Addr, room: u64) -> Pipe {
             addr: addr,
             read_closed: false,
             write_closed: false,
+            black_holed: false,
             reset: false,
         ),
         outgoing: list.with_capacity(room),
@@ -410,6 +412,10 @@ fn release(n: Network, mut state: State, id: u64, part: Part, mut s: Served[NetO
     }
 }
 
+fn fin_visible(e: Endpoint) -> bool noalloc {
+    e.write_closed && !e.black_holed
+}
+
 fn receive(
     n: Network,
     mut state: State,
@@ -438,7 +444,7 @@ fn receive(
             Some(Break) => return reject(mut s, take c, Reset),
             None => ()
         }
-        if limit == 0 && room != 0 && (!remote.write_closed || flying) {
+        if limit == 0 && room != 0 && (!fin_visible(remote) || flying) {
             return Some(take c)
         }
         if limit == 0 {
@@ -489,7 +495,7 @@ fn ready(
         Some(Break) => return reject(mut s, take c, Reset),
         None => ()
     }
-    if queued == 0 && (!remote.write_closed || flying) {
+    if queued == 0 && (!fin_visible(remote) || flying) {
         map.insert(mut state.ready_waiters, id, take c)
         return None
     }
@@ -525,7 +531,11 @@ fn transmit(
         None => ()
     }
     let offered = prefix + tail
-    let space = n.config.queue_bytes - queued
+    let space = if local.black_holed {
+        n.config.queue_bytes
+    } else {
+        n.config.queue_bytes - queued
+    }
     let limit = order.min(n.config.fragment_bytes, order.min(space, offered))
     if offered == 0 {
         let _ = sim.control.answer(mut s, take c, Count(0))
@@ -542,7 +552,7 @@ fn transmit(
     }
     let sent = 1 + sim.world.pick(mut plan, limit)
     let latency = n.config.latency_ns
-    if sim.control.answer(mut s, take c, Count(sent)) {
+    if sim.control.answer(mut s, take c, Count(sent)) && !local.black_holed {
         let _ = map.update(
             mut state.pipes,
             id,
@@ -1085,7 +1095,11 @@ pub fn serve(
                 ALARM_PATH,
                 LINK_PATH,
             ) {
-                let applied = change(mut net, req)
+                let applied = if req.kind == 4 || req.kind == 5 {
+                    change_connection(mut state, req)
+                } else {
+                    change(mut net, req)
+                }
                 sim.control.reply_change(mut port, take c, applied)
             }
             wake_all_ready(net, mut state, mut port)
@@ -1161,6 +1175,67 @@ fn change(mut n: Network, req: sim.control.LinkChange) -> bool {
         list.push(mut n.partitions, Link(from: req.from, to: req.to, action: interrupt))
     }
     true
+}
+
+fn connection_direction(state: State, from: Addr, to: Addr) -> Option[u64] noalloc {
+    let mut found: Option[u64] = None
+    for (id, pipe) in state.pipes {
+        if pipe.info.addr != from {
+            continue
+        }
+        let Some(peer) = endpoint(state, pipe.info.peer) else {
+            continue
+        }
+        if peer.addr == to {
+            if found != None {
+                return None
+            }
+            found = Some(id)
+        }
+    }
+    found
+}
+
+fn change_connection(mut state: State, req: sim.control.LinkChange) -> bool {
+    if list.len(req.words) != 9 || req.words[7] > 65535 || req.words[8] > 65535 {
+        return false
+    }
+    let from = Addr(ip: req.from, port: int.truncate(req.words[7]))
+    let to = Addr(ip: req.to, port: int.truncate(req.words[8]))
+    let Some(id) = connection_direction(state, from, to) else {
+        return false
+    }
+    let aborting = req.kind == 5
+    let _ = map.update(
+        mut state.pipes,
+        id,
+        scoped fn(mut p: Pipe) {
+            if aborting {
+                p.info.reset = true
+            } else if !p.info.write_closed {
+                p.info.black_holed = true
+            }
+        },
+    )
+    true
+}
+
+fn connection_change(n: Net, kind: String, from: Addr, to: Addr) -> Result[(), NetError] waits {
+    let mut ports: List[u64] = list.with_capacity(2)
+    list.push(mut ports, int.widen(from.port))
+    list.push(mut ports, int.widen(to.port))
+    sim.control.send_change(n, LINK_PATH, kind, from.ip, to.ip, ports)
+}
+
+/// Accepts and drops new sends and the graceful FIN from `from` to `to` on
+/// one simulated TCP connection. Both addresses include their socket ports.
+pub fn black_hole(n: Net, from: Addr, to: Addr) -> Result[(), NetError] waits {
+    connection_change(n, "4", from, to)
+}
+
+/// Resets both directions of the simulated TCP connection between these sockets.
+pub fn abort(n: Net, from: Addr, to: Addr) -> Result[(), NetError] waits {
+    connection_change(n, "5", from, to)
 }
 
 /// Interrupts traffic sent from `from` to `to` on the network serving `n`,
