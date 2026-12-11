@@ -1,3 +1,28 @@
+/// Answers an unmatched GET or HEAD request over a Place's granted read-only `Dir`.
+pub type HttpFallbackResponder = fn(
+    std.http.Request,
+    Dir,
+    String,
+    Stderr,
+) -> Result[std.http.Response, std.http.HandlerError] waits
+
+/// Fallback GET/HEAD route mounted on `PlaceHttp` over a granted `Dir`.
+/// Runner attenuates `dir` via `host.read_only(dir)` and refuses `/hirsel` and `/place`
+/// prefixes before dispatch. When `respond` is `Some(f)`, `f` answers directly; when
+/// `None`, the active generation's `http_fallback` registration answers.
+pub type HttpFallback: shareable + send {
+    dir: Dir,
+    path: String,
+    respond: Option[HttpFallbackResponder],
+}
+
+type BoundFallback: shareable + send {
+    dir: Dir,
+    path: String,
+    err: Stderr,
+    respond: Option[HttpFallbackResponder],
+}
+
 /// App HTTP routes a Place serves on its own listener, next to its Wire. They join
 /// the Place's one Front route table after the Wire routes.
 pub type PlaceHttp[G: send, H: shareable + inert + send, A: send]: send {
@@ -6,6 +31,9 @@ pub type PlaceHttp[G: send, H: shareable + inert + send, A: send]: send {
     /// managed routes that explicitly opt in with `WithApp` receive a read-only view alongside `Ctx`.
     app: HttpApp[A],
     managed: List[HttpHandlerRoute[A]],
+    /// Optional GET/HEAD catch-all fallback over a granted `Dir` (`/{asset...}`), tried after
+    /// Wire routes and every explicit app route.
+    fallback: Option[HttpFallback],
     http: std.http.Config,
     err: Stderr,
     relay: RelayConfig,
@@ -38,13 +66,66 @@ pub fn no_http_app() -> HttpApp[()] {
     HttpApp(seed: (), connect: fn(_seed: ()) {}, drive: None)
 }
 
+/// Builds a fallback-only `PlaceHttp` serving unmatched GET/HEAD requests over a granted `Dir`.
+/// When `respond` is `None`, the active generation's `http_fallback` registration answers.
+pub fn fallback_http[G: send, H: shareable + inert + send](
+    dir: Dir,
+    path: String,
+    respond: Option[HttpFallbackResponder],
+    err: Stderr,
+) -> PlaceHttp[G, H, ()] {
+    let limits = std.http.Config(
+        sockets_max: 8u64,
+        http_max: 8u64,
+        upgrades_max: 0u64,
+        conns_max: 8u64,
+        ip_sockets_max: 8u64,
+        refuse_max: 2u64,
+        refuse_ms: 1000u64,
+        inbox_cap: 8u64,
+        head_max: 8192u64,
+        fields_max: 64u64,
+        pipeline_max: 8192u64,
+        body_inline: 16384u64,
+        body_max: 4096u64,
+        out_cap: 16384u64,
+        handler_bytes: 262144u64,
+        first_head_ms: 2000u64,
+        idle_ms: 5000u64,
+        head_ms: 2000u64,
+        body_ms: 2000u64,
+        handler_ms: 10000u64,
+        write_ms: 5000u64,
+        drain_ms: 500u64,
+        linger_ms: 5u64,
+        drain_max: 1024u64,
+        streams_max: 0u64,
+        state_max: 0u64,
+        reads_max: 0u64,
+        heartbeat_ms: 0u64,
+        lease: std.stream.DEFAULT_LEASE,
+    )
+    PlaceHttp(
+        raw: std.router.builder(),
+        app: no_http_app(),
+        managed: list.new(),
+        fallback: Some(HttpFallback(dir, path: string.from(path), respond)),
+        http: take limits,
+        err,
+        relay: RelayConfig(http_max: 1u64, sends_max: 1u64, positions_max: 1u64, arg_max: 4096u64),
+        server_bytes: Some(16777216u64),
+        state_bytes: Some(524288u64),
+        request_bytes: Some(65536u64),
+        subscription_read_bytes: None,
+        frame_bytes: Some(65536u64),
+        stream_queue: Some(0u64),
+        services: no_services(),
+    )
+}
+
 // The routes the Place's Wire publishes ahead of its app routes.
-fn wire_route_count(c: WireConfig) -> u64 {
-    if option.is_none(c.site) {
-        3u64
-    } else {
-        5u64
-    }
+fn wire_route_count() -> u64 {
+    list.len(opening_routes())
 }
 
 fn place_http_funding[G: send, H: shareable + inert + send, A: send](
@@ -136,10 +217,11 @@ type HeadHttp[G: send, H: shareable + inert + send, A: send]: send {
 type HttpSource[G: send, H: shareable + inert + send, A: send]: send {
     raw: std.router.Builder[HttpConnection[G, H, A]],
     managed: List[HttpHandlerRoute[A]],
+    fallback: Option[HttpFallback],
     http: std.http.Config,
+    err: Stderr,
     relay: RelayConfig,
     funds: HttpFunding,
-    site: bool,
     policy: operator.HttpPolicy,
     admission: PlaceAdmission,
 }
@@ -180,6 +262,7 @@ type HttpRowKind: shareable + send = OtherRow | ComputeRow | GrantedRow(u64)
 // its checked arguments and scalar limits, and what each of its rows runs.
 type HttpSeed: send {
     deployment: Arc[Bytes],
+    fallback: Option[HttpFallbackResponder],
     arguments: List[Option[CheckedArgument]],
     reply_max: u64,
     emission_limits: EventLimits,
@@ -249,10 +332,13 @@ fn seeded_generation[G: send, H: shareable + inert + send, A: send](
     take template: Arc[Template[G]],
     take seed: HttpSeed,
     take labels: Map[u32, String],
+    fallback: Option[HttpFallback],
+    err: Stderr,
 ) -> HttpGeneration[G, H, A] {
     let HttpBound(routes: take routes, plans: take plans, managed: take callbacks) = take bound
     let HttpSeed(
         deployment: take deployment,
+        fallback: registered_fallback,
         arguments: take arguments,
         reply_max,
         emission_limits,
@@ -271,10 +357,25 @@ fn seeded_generation[G: send, H: shareable + inert + send, A: send](
         rows: take rows,
         labels: arc.new(take labels),
     )
+    let bound_fallback = match fallback {
+        Some(
+            fb,
+        ) => Some(BoundFallback(
+            dir: host.read_only(fb.dir),
+            path: string.from(fb.path),
+            err,
+            respond: match fb.respond {
+                Some(respond) => Some(respond),
+                None => registered_fallback,
+            },
+        )),
+        None => None,
+    }
     let shared = HttpShared(
         routes: take plans,
         managed: Some(take callbacks),
         seed: Some(take plan_seed),
+        fallback: take bound_fallback,
     )
     let mut installed = take routes
     if list.len(deployment) == 32u64 {
@@ -296,6 +397,7 @@ fn http_seed[G: send, H: shareable + inert + send](
 ) -> HttpSeed {
     HttpSeed(
         deployment: arc.share(deployment),
+        fallback: sessions.fallback_http,
         arguments: clone(sessions.arguments),
         reply_max: sessions.reply_max,
         emission_limits: sessions.emission_limits,
@@ -376,6 +478,7 @@ type ServeHttp[G: send, H: shareable + inert + send, A: send]: send {
     prepared: Receiver[Box[HttpPrepared[G, H, A]]],
     front: Option[http_front.Front],
     app: HttpApp[A],
+    fallback: Option[HttpFallback],
     http: std.http.Config,
     err: Stderr,
     relay: RelayConfig,
@@ -394,13 +497,13 @@ fn split_place_http[G: send, H: shareable + inert + send, A: send](
     take funds: HttpFunding,
     take binding: Option[BindGrant[G]],
     settings: operator.BoundPlace,
-    site: bool,
     admission: PlaceAdmission,
 ) -> (HeadHttp[G, H, A], ServeHttp[G, H, A], Sender[u64]) {
     let PlaceHttp(
         raw: take raw,
         app: take state,
         managed: take managed,
+        fallback: take fallback,
         http: take http,
         err,
         relay,
@@ -432,14 +535,16 @@ fn split_place_http[G: send, H: shareable + inert + send, A: send](
         stream_queue: funds.stream_queue,
         direct: funds.direct,
     )
+    let serve_fallback = clone(fallback)
     let head = HeadHttp(
         source: HttpSource(
             raw: take raw,
             managed: take managed,
+            fallback: take fallback,
             http: clone(http),
+            err,
             relay,
             funds: take head_funds,
-            site,
             policy: operator.http_policy(settings),
             admission,
         ),
@@ -450,6 +555,7 @@ fn split_place_http[G: send, H: shareable + inert + send, A: send](
         prepared: take awaited,
         front: None,
         app: take state,
+        fallback: take serve_fallback,
         http: take http,
         err,
         relay,
@@ -465,8 +571,8 @@ fn split_place_http[G: send, H: shareable + inert + send, A: send](
 }
 
 // An app route may not sit under the Place's Wire (`/hirsel`) or under the Front's
-// routes to other Places (`/place/`). With a site, the root catch-all is the site's.
-fn reserved_app_route(table: List[(String, String)], site: bool) -> Option[BindError] {
+// routes to other Places (`/place/`).
+fn reserved_app_route(table: List[(String, String)]) -> Option[BindError] {
     for (method, pattern) in table {
         let raw = string.as_bytes(pattern)
         let mut end = 1u64
@@ -474,13 +580,7 @@ fn reserved_app_route(table: List[(String, String)], site: bool) -> Option[BindE
             end += 1u64
         }
         let first = list.slice(raw, order.min(1u64, list.len(raw)), end)
-        let whole = end == list.len(raw)
-        let catch_all = whole
-            && list.len(first) > 4u64
-            && first[0u64] == 123u8
-            && first[list.len(first) - 4u64] == 46u8
-        let site_route = site && catch_all && (method == "GET" || method == "HEAD")
-        if first == b"hirsel" || first == b"place" || site_route {
+        if first == b"hirsel" || first == b"place" {
             let mut named = string.from(method)
             string.push(mut named, " ")
             string.push(mut named, pattern)
@@ -576,6 +676,8 @@ fn send_place_http[G: send, H: shareable + inert + send, A: send](
         arc.share(reg.t),
         take seed,
         take labels,
+        rebind.source.fallback,
+        rebind.source.err,
     )
     // A serving task that has ended takes no generation.
     let _ = channel.send(rebind.successor, box.new(HttpSuccessor(generation: take generation)))
@@ -829,13 +931,12 @@ fn bind_place_http[G: send, H: shareable + inert + send, A: send](
         take retired,
         clone(source.raw),
         clone(source.managed),
+        option.is_some(source.fallback),
         source.policy,
         managed_bound,
     )
         ?=> Route
-    if let Some(
-        take conflict,
-    ) = reserved_app_route(std.router.published_routes(routes), source.site) {
+    if let Some(take conflict) = reserved_app_route(std.router.published_routes(routes)) {
         return Error(Route(take conflict))
     }
     if list.len(plans.gone) != 0u64 {
@@ -1008,6 +1109,7 @@ fn start_place_http[G: send, H: shareable + inert + send, A: send](
         prepared: take prepared,
         front: take attached,
         app: take state,
+        fallback: take fallback,
         http: take http,
         err,
         relay,
@@ -1066,6 +1168,8 @@ fn start_place_http[G: send, H: shareable + inert + send, A: send](
         take template,
         http_seed(seed, deployment),
         take labels,
+        fallback,
+        err,
     )
     let generations = latest.new(arc.new(take generation))
     let published_handle = latest.new(arc.new(handle))

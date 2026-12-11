@@ -221,10 +221,7 @@ fn serve_sockets[C: send](
         take allocate,
         take sessions,
         take announce,
-        SiteGeneration(
-            responder: None,
-            deployment: arc.new(launch_deployment()),
-        ),
+        arc.new(launch_deployment()),
         fn(mut _row: WireRow[C]) -> () {},
         fn(mut _row: WireRow[C], take _stored: ()) {},
         fn(take _asked: FrontStep) -> bool {
@@ -264,7 +261,6 @@ type ServeRowOp =
     | FrontClosed(u64, CloseCause, Option[u16])
     | PrepareService(bool)
     | DropPreparedService
-    | StoreOpeningSite(u64, u64, bool)
     | StoreOpeningWeb(u64, u64, bool, Box[std.http.Exchange], std.wsock.Pending, u64)
     | StoreOpeningDial(u64, u64, bool, Box[FrontLocalExchange], std.wsock.Pending, u64)
     | StoreOpeningLink(u64, std.wsock.Pending, Sender[LinkOut])
@@ -277,7 +273,7 @@ type ServeRowReply =
     | RowMeasured(u64, bool)
     | RowIds(List[u64])
     | RowRemoved(Option[(Option[u64], Option[WireRetirement])])
-    | RowRegenerated(Option[(u64, Map[u64, ()], SiteGeneration)])
+    | RowRegenerated(Option[(u64, Map[u64, ()])])
 
 fn serve_row_count(take reply: ServeRowReply) -> u64 {
     let RowCount(count) = take reply else {
@@ -311,7 +307,6 @@ fn serve_rows_loop(
     take seed: ServeTransport,
     lifecycle: Option[ServeDrain],
     take sessions: Option[SessionOwners],
-    take initial_site: SiteGeneration,
     link_reads: u64,
     step_ops: scoped fn(
         FrontFence,
@@ -367,10 +362,6 @@ fn serve_rows_loop(
     ) = take listener
     let mut front_fence = take initial_fence
     let mut table = opening_routes()
-    if let Some(_) = config.site {
-        list.push(mut table, ("GET", "/{asset...}"))
-        list.push(mut table, ("HEAD", "/{asset...}"))
-    }
     if let Some(take listing) = take app_routes {
         let Ok(take listed) = channel.receive(listing) else {
             return Error(Network(Reset))
@@ -478,15 +469,9 @@ fn serve_rows_loop(
         after_due - after_tables,
     ]
     let mut wall_alarm: Option[(u64, Task[()])] = None
-    // Strictly max_sessions + 16: at most max_sessions site_workers (each occupies one of
-    // the limit seats) plus at most SERVE_REFUSALS (16) concurrent refusing tasks capped by
-    // start_socket_refusal. Neither slot is freed until RowEnded drains this channel.
-    let (
-        completed_tx,
-        completed_rx,
-    ): (Sender[u64], Receiver[u64]) = channel.new(limit + SERVE_REFUSALS)
-    let mut site_workers: Map[u64, Task[()]] = map.new()
-    let mut site = take initial_site
+    // Strictly SERVE_REFUSALS (16): concurrent refusing tasks capped by start_socket_refusal.
+    // No slot is freed until RowEnded drains this channel.
+    let (completed_tx, completed_rx): (Sender[u64], Receiver[u64]) = channel.new(SERVE_REFUSALS)
     let mut refusing: Map[u64, Task[()]] = map.new()
     let mut serial = 0u64
     let mut abandoned = 0u64
@@ -648,7 +633,6 @@ fn serve_rows_loop(
                             let _ = map.remove(mut seats, session)
                         }
                         deadline_remove(mut due, id)
-                        let _ = map.remove(mut site_workers, id)
                         wire_retire(take retirement)
                     }
                     stop_link_reader(mut link_tasks, id)
@@ -755,7 +739,7 @@ fn serve_rows_loop(
             RenewRows(
                 take applied,
             ) => if let Some(
-                (retired, take holding, take activated_site),
+                (retired, take holding),
             ) = serve_row_regenerated(
                 step_ops(
                     front_fence,
@@ -766,16 +750,7 @@ fn serve_rows_loop(
                     mut ready,
                 )?,
             ) {
-                let mut holders = take holding
-                if let Some(SiteMount(handler: RegisteredResponder, ..)) = view config.site {
-                    // This task admits exchanges and switches their responder in the same loop.
-                    // Every existing site task still owns the replaced generation's code.
-                    for (id, _) in site_workers {
-                        map.insert(mut holders, id, ())
-                    }
-                }
-                site = take activated_site
-                renew_begin(mut renewing, retired, take holders)
+                renew_begin(mut renewing, retired, take holding)
                 let _ = channel.try_send(applied, ()) // try_send-drop-ok: requester-owned ack
             },
             RowRenewed(id) => renew_settle(mut renewing, Some(id)),
@@ -841,7 +816,7 @@ fn serve_rows_loop(
             },
             OpeningWorkers(take reply) => {
                 // try_send-drop-ok: requester-owned reply
-                let _ = channel.try_send(reply, map.len(refusing) + map.len(site_workers))
+                let _ = channel.try_send(reply, map.len(refusing))
             },
             StopWorkers(take stopped) => {
                 let _ = step_ops(
@@ -1046,13 +1021,6 @@ fn serve_rows_loop(
                         let _ = map.remove(mut seats, session)
                     }
                     deadline_remove(mut due, id)
-                    if let Some(take site_job) = map.remove(mut site_workers, id) {
-                        if can_replace && option.is_none(accepting) {
-                            let _ = task.cancel_join(take site_job)
-                        } else {
-                            let _ = task.join(take site_job)
-                        }
-                    }
                     wire_retire(take retirement)
                     // Linked rows are not Front sessions, so `only` never counts them.
                     if let (Some(n), Some(session)) = (left, front) {
@@ -1437,83 +1405,25 @@ fn serve_rows_loop(
                 }
                 let until = std.clock.deadline_after_ms(at, config.socket.upgrade_ms)
                 let has_opening = match take arrival {
-                    Web(take exchange) => {
-                        if let (true, Some(files)) = (brief, view config.site) {
-                            let Ok(
-                                take completion,
-                            ) = ExchangeCompletion(
-                                completed: channel.sender(completed_tx),
-                                wake: channel.sender(to),
+                    Web(
+                        take exchange,
+                    ) => serve_row_flag(
+                        step_ops(
+                            front_fence,
+                            StoreOpeningWeb(
                                 id,
-                            ) else {
-                                let _ = step_ops(
-                                    front_fence,
-                                    DropPreparedService,
-                                    mut due,
-                                    mut wall_due,
-                                    mut effects,
-                                    mut ready,
-                                )?
-                                continue
-                            }
-                            let job = SiteExchange(
-                                exchange: take exchange,
-                                pending: take wire_slot,
-                                config: clone(config.socket),
-                                dir: files.dir,
-                                deployment: arc.share(site.deployment),
-                                path: string.from(files.path),
-                                respond: match files.handler {
-                                    FixedResponder(respond) => Some(respond),
-                                    RegisteredResponder => site.responder,
-                                },
-                                clock: time,
-                                control: owner_control(lifecycle, id, to),
-                                report: match lifecycle {
-                                    Some(life) => life.report,
-                                    None => None
-                                },
-                                completion: take completion,
-                            )
-                            map.insert(
-                                mut site_workers,
-                                id,
-                                task.spawn(
-                                    tasks,
-                                    bytes site_request_bytes(),
-                                    take job,
-                                    serve_site_exchange,
-                                ),
-                            )
-                            let _ = step_ops(
-                                front_fence,
-                                StoreOpeningSite(id, front, brief),
-                                mut due,
-                                mut wall_due,
-                                mut effects,
-                                mut ready,
-                            )?
-                            false
-                        } else {
-                            serve_row_flag(
-                                step_ops(
-                                    front_fence,
-                                    StoreOpeningWeb(
-                                        id,
-                                        front,
-                                        brief,
-                                        box.new(take exchange),
-                                        take wire_slot,
-                                        until,
-                                    ),
-                                    mut due,
-                                    mut wall_due,
-                                    mut effects,
-                                    mut ready,
-                                )?,
-                            )
-                        }
-                    },
+                                front,
+                                brief,
+                                box.new(take exchange),
+                                take wire_slot,
+                                until,
+                            ),
+                            mut due,
+                            mut wall_due,
+                            mut effects,
+                            mut ready,
+                        )?,
+                    ),
                     FrontDial(take exchange) => {
                         let _ = step_ops(
                             front_fence,
@@ -1539,12 +1449,10 @@ fn serve_rows_loop(
                         seat_store(mut tracked.capacity, id, take capacity)
                     }
                 }
-                if !map.contains(site_workers, id) {
-                    if !has_opening {
-                        deque.push_back(mut effects, RowEnded(id, 0u64))
-                    } else {
-                        deadline_set(mut due, id, until)
-                    }
+                if !has_opening {
+                    deque.push_back(mut effects, RowEnded(id, 0u64))
+                } else {
+                    deadline_set(mut due, id, until)
                 }
                 map.insert(mut seats, front, id)
             },
@@ -1559,7 +1467,7 @@ fn serve_rows[C: send, S: send](
     take allocate: own[send] fn(mut C, take ServiceAllocation) -> Result[ServicePlan, u16],
     take sessions: Option[SessionOwners],
     take announce: Option[Sender[SessionPool[C]]],
-    take initial_site: SiteGeneration,
+    take initial_deployment: Arc[Bytes],
     park_service: scoped[view] fn(mut WireRow[C]) -> S,
     resume_service: scoped[view] fn(mut WireRow[C], take S),
     // PublishFront runs when the sessions take an activated generation, before any row
@@ -1599,7 +1507,7 @@ fn serve_rows[C: send, S: send](
     }
     let mut owners: SeatTable[u64, SessionTask[C, S]] = seat_table()
     let mut prepared_service: Option[(Box[Service[C]], Option[WireRetirement])] = None
-    let mut deployment = arc.share(initial_site.deployment)
+    let mut deployment = take initial_deployment
     let step_ops = scoped fn(
         front_fence: FrontFence,
         take op: ServeRowOp,
@@ -1692,7 +1600,7 @@ fn serve_rows[C: send, S: send](
                 Ok(RowDone)
             },
             RegenerateRows => if let Some(
-                (generation, retired, take activated_site),
+                (generation, retired, take activated_deployment),
             ) = shared_regenerate(mut shared, regenerated) {
                 if option.is_some(replace(mut shared.front_activation, None))
                     && !queue_front_output(front_fence.responses, DigestExpire) {
@@ -1712,8 +1620,8 @@ fn serve_rows[C: send, S: send](
                         }
                     },
                 )
-                deployment = arc.share(activated_site.deployment)
-                Ok(RowRegenerated(Some((retired, take holding, take activated_site))))
+                deployment = take activated_deployment
+                Ok(RowRegenerated(Some((retired, take holding))))
             } else {
                 Ok(RowRegenerated(None))
             },
@@ -1909,24 +1817,6 @@ fn serve_rows[C: send, S: send](
                 prepared_service = None
                 Ok(RowDone)
             },
-            StoreOpeningSite(id, front, brief) => {
-                let (_, take retirement) = option.unwrap(replace(mut prepared_service, None))
-                seat_store(
-                    mut owners,
-                    id,
-                    SessionTask(
-                        front: Some(front),
-                        opening: None,
-                        link: None,
-                        retirement: take retirement,
-                        row: None,
-                        seated: false,
-                        scheduled: false,
-                        passing: brief,
-                    ),
-                )
-                Ok(RowDone)
-            },
             StoreOpeningWeb(id, front, brief, take exchange, take wire_slot, until) => {
                 let (
                     take boxed,
@@ -2047,14 +1937,7 @@ fn serve_rows[C: send, S: send](
             },
         }
     }
-    serve_rows_loop(
-        take seed,
-        lifecycle,
-        take sessions,
-        take initial_site,
-        link_window(hooked || one_read),
-        step_ops,
-    )
+    serve_rows_loop(take seed, lifecycle, take sessions, link_window(hooked || one_read), step_ops)
 }
 
 pub fn serve_wire[C: send](
@@ -2108,7 +1991,6 @@ pub fn serve_wire_bytes(
         None,
         bind_term,
         true,
-        option.is_some(c.site),
     )?
     add_place_bytes(serving, wire_front_bytes(sessions, c.socket.max_frame)?)
 }
@@ -2178,7 +2060,6 @@ fn serve_wire_until[C: send](
         None,
         bind_term,
         true,
-        option.is_some(c.site),
     ) {
         Ok(total) => total,
         Error(cap) => return Error(Allocation(cap))

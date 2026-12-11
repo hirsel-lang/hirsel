@@ -50,6 +50,7 @@ fn shared_http(method: String, path: String) -> runner.PlaceHttp[Probe, Hd, ()] 
         raw: take raw,
         app: runner.no_http_app(),
         managed: list.new(),
+        fallback: None,
         http: take limits,
         err: err,
         relay: runner.RelayConfig(
@@ -252,6 +253,7 @@ fn raw_route_reads_place_http_app_state(
         app: _,
         raw: _,
         managed: _,
+        fallback: _,
         http: take limits,
         err,
         relay,
@@ -269,6 +271,7 @@ fn raw_route_reads_place_http_app_state(
         raw: take raw,
         app: take app,
         managed: list.new(),
+        fallback: None,
         http: take limits,
         err,
         relay,
@@ -348,6 +351,261 @@ fn raw_route_reads_place_http_app_state(
         }
     }
     let _ = result.unwrap(fixture.end(take wired, 5000u64))
+    let _ = quiet(reports)
+    Ok(())
+}
+
+fn fallback_dir_write(d: Dir, relative: String, content: Bytes) waits {
+    let mut f = result.unwrap(host.open(d, relative, CreateNew))
+    result.unwrap(host.write(mut f, content))
+    result.unwrap(host.close(take f))
+}
+
+fn fallback_dir_read(dir: Dir, relative: String) -> Option[Bytes] waits {
+    let Ok(take file0) = host.open(dir, relative, Read) else {
+        return None
+    }
+    let mut file = take file0
+    let mut body: Bytes = list.with_capacity(4096u64)
+    let _ = host.read(mut file, mut body)
+    let _ = host.close(take file)
+    Some(take body)
+}
+
+fn fallback_dir_law_handler(
+    req: std.http.Request,
+    dir: Dir,
+    path: String,
+    _report: Stderr,
+) -> Result[std.http.Response, std.http.HandlerError] waits {
+    // Runner attenuates PlaceHttp.fallback.dir via host.read_only before dispatch.
+    if let Ok(take leaked) = host.open(dir, "dist/write-probe", CreateNew) {
+        let _ = host.close(take leaked)
+        return std.http.response(500u16, b"writable-dir", false)
+    }
+    let raw_path = std.http.path(req)
+    let (file_name, content_type) = if raw_path == b"/" {
+        (string.from("index.html"), b"text/html; charset=utf-8")
+    } else if raw_path == b"/app.js" {
+        (string.from("app.js"), b"text/javascript; charset=utf-8")
+    } else if list.len(raw_path) > 1u64 {
+        let Ok(
+            take rel,
+        ) = string
+            .from_utf8(std.http.copy_bytes(list.slice(raw_path, 1u64, list.len(raw_path)))) else {
+            return std.http.response(404u16, b"", false)
+        }
+        (take rel, b"application/octet-stream")
+    } else {
+        return std.http.response(404u16, b"", false)
+    }
+    let mut full = string.from(path)
+    if let Error(_) = std.path.join(mut full, file_name) {
+        return std.http.response(404u16, b"", false)
+    }
+    let Some(take body) = fallback_dir_read(dir, full) else {
+        return std.http.response(404u16, b"", false)
+    }
+    let mut reply = std.http.response(200u16, take body, false)?
+    std.http.header(mut reply, b"Content-Type", take content_type)?
+    Ok(take reply)
+}
+
+fn fallback_ping_route(
+    _req: std.http.Request,
+    _scratch: Region,
+    mut _out: std.http.Responder,
+    _state: runner.HttpConnection[Probe, Hd, ()],
+) -> Result[std.http.Outcome, std.http.HandlerError] {
+    Ok(Reply(std.http.response(200u16, b"pong", false)?))
+}
+
+fn bytes_contains(haystack: Bytes, needle: Bytes) -> bool {
+    let n = list.len(needle)
+    if list.len(haystack) < n {
+        return false
+    }
+    for i in 0 .. list.len(haystack) - n + 1u64 {
+        if list.slice(haystack, i, i + n) == needle {
+            return true
+        }
+    }
+    false
+}
+
+/// bug: folding SiteMount/SiteHandler/WireConfig.site into PlaceHttp.fallback must serve static
+/// files over a read-only attenuated Dir grant, preserve Wire and explicit app route precedence,
+/// refuse /hirsel and /place prefixes from reaching the fallback handler, and reject duplicate
+/// catch-all routes at startup.
+/// oracle: real files in a granted Dir served via PlaceHttp.fallback alongside explicit raw routes
+/// and Wire on one listener, with negative controls for writable Dir, reserved prefixes, and
+/// catch-all conflicts.
+@test
+fn place_http_fallback_dir_serves_assets_precedence_and_readonly(
+    d: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+) -> Result[(), ()] waits {
+    result.unwrap(host.mkdir(d, "dist"))
+    result.unwrap(host.mkdir(d, "dist/hirsel"))
+    result.unwrap(host.mkdir(d, "dist/place"))
+    result.unwrap(host.mkdir(d, "dist/place/other"))
+    fallback_dir_write(d, "dist/index.html", b"<!doctype html><h1>Fallback</h1>")
+    fallback_dir_write(d, "dist/app.js", b"export const ok = 1;\n")
+    fallback_dir_write(d, "dist/hirsel/secret.txt", b"hirsel-secret")
+    fallback_dir_write(d, "dist/place/other/secret.txt", b"place-secret")
+    let (report, reports): (Sender[u64], Receiver[u64]) = channel.new(16u64)
+    let mut app = shared_http("GET", "/api/ping")
+    let mut raw: std.router.Builder[runner.HttpConnection[Probe, Hd, ()]] = std.router.builder()
+    result.unwrap(std.router.add(mut raw, "GET", "/api/ping", std.router.raw(fallback_ping_route)))
+    app.raw = take raw
+    app
+        .fallback = Some(runner.HttpFallback(
+        dir: d,
+        path: "dist",
+        respond: Some(fallback_dir_law_handler),
+    ))
+    let mut config = probe_settings(clock, random, tasks, net, report, true, trace_sink)
+    config.publisher_bytes = Some(8388608u64)
+    config.http = Some(take app)
+    let wired = result.unwrap(fixture.start(take config, 5000u64))
+    let address = option.unwrap(fixture.status(wired).addr)
+    // Wire upgrade still works on the same listener.
+    let mut c = result
+        .unwrap(fixture.client(
+        wired,
+        client.worker_cost(SocketWorkers),
+        Some(fixture.token(b"\x02")),
+        5000u64,
+    ))
+    if fixture.bound_caller(c).subject != b"\x02" {
+        fail("the Wire upgrade did not bind beside PlaceHttp.fallback")
+    }
+    fixture.close(take c)
+    // Wire status & manifest routes win over the fallback catch-all.
+    let status = shared_exchange(
+        net,
+        clock,
+        address,
+        b"GET /hirsel/status HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n",
+    )
+    if !bytes_contains(status, b"HTTP/1.1 200") || !bytes_contains(status, b"\"phase\":\"ready\"") {
+        fail("Wire /hirsel/status did not take precedence over PlaceHttp.fallback")
+    }
+    let manifest = shared_exchange(
+        net,
+        clock,
+        address,
+        b"GET /hirsel/manifest.json HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n",
+    )
+    if !bytes_contains(manifest, b"HTTP/1.1 200") || !bytes_contains(manifest, b"{\"entries\":[") {
+        fail("Wire /hirsel/manifest.json did not take precedence over PlaceHttp.fallback")
+    }
+    // Explicit app route and OpenAPI route win over the fallback catch-all.
+    let ping = shared_exchange(
+        net,
+        clock,
+        address,
+        b"GET /api/ping HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n",
+    )
+    if !bytes_contains(ping, b"HTTP/1.1 200") || !bytes_contains(ping, b"\r\n\r\npong") {
+        fail("explicit app route did not take precedence over PlaceHttp.fallback")
+    }
+    let openapi = shared_exchange(
+        net,
+        clock,
+        address,
+        b"GET /.hirsel/openapi.json HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n",
+    )
+    if !bytes_contains(openapi, b"HTTP/1.1 200") {
+        fail("OpenAPI route did not take precedence over PlaceHttp.fallback")
+    }
+    // Unmatched GET and HEAD fall through to the Dir grant (attenuated read-only).
+    let index = shared_exchange(
+        net,
+        clock,
+        address,
+        b"GET / HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n",
+    )
+    if !bytes_contains(index, b"HTTP/1.1 200")
+        || !bytes_contains(index, b"text/html; charset=utf-8")
+        || !bytes_contains(index, b"\r\n\r\n<!doctype html><h1>Fallback</h1>") {
+        fail("PlaceHttp.fallback did not serve index.html from the granted Dir")
+    }
+    let index_head = shared_exchange(
+        net,
+        clock,
+        address,
+        b"HEAD / HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n",
+    )
+    if !bytes_contains(index_head, b"HTTP/1.1 200")
+        || !bytes_contains(index_head, b"Content-Length: 32\r\n")
+        || bytes_contains(index_head, b"<h1>Fallback</h1>") {
+        fail("PlaceHttp.fallback HEAD did not preserve Content-Length and suppress body")
+    }
+    let script = shared_exchange(
+        net,
+        clock,
+        address,
+        b"GET /app.js HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n",
+    )
+    if !bytes_contains(script, b"HTTP/1.1 200")
+        || !bytes_contains(script, b"text/javascript; charset=utf-8")
+        || !bytes_contains(script, b"\r\n\r\nexport const ok = 1;\n") {
+        fail("PlaceHttp.fallback did not serve /app.js from the granted Dir")
+    }
+    let missing = shared_exchange(
+        net,
+        clock,
+        address,
+        b"GET /missing.js HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n",
+    )
+    if !bytes_contains(missing, b"HTTP/1.1 404") {
+        fail("PlaceHttp.fallback did not return 404 for a missing asset")
+    }
+    // Reserved prefixes /hirsel/... and /place/... never reach the Dir fallback.
+    let hirsel_secret = shared_exchange(
+        net,
+        clock,
+        address,
+        b"GET /hirsel/secret.txt HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n",
+    )
+    if !bytes_contains(hirsel_secret, b"HTTP/1.1 404")
+        || bytes_contains(hirsel_secret, b"hirsel-secret") {
+        fail("PlaceHttp.fallback leaked a file under reserved /hirsel prefix")
+    }
+    let place_secret = shared_exchange(
+        net,
+        clock,
+        address,
+        b"GET /place/other/secret.txt HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n",
+    )
+    if !bytes_contains(place_secret, b"HTTP/1.1 404")
+        || bytes_contains(place_secret, b"place-secret") {
+        fail("PlaceHttp.fallback leaked a file under reserved /place prefix")
+    }
+    let _ = result.unwrap(fixture.end(take wired, 5000u64))
+    // Duplicate GET root catch-all in PlaceHttp.raw conflicts with PlaceHttp.fallback at startup.
+    let mut conflicting_app = shared_http("GET", "/{other...}")
+    conflicting_app
+        .fallback = Some(runner.HttpFallback(
+        dir: d,
+        path: "dist",
+        respond: Some(fallback_dir_law_handler),
+    ))
+    let mut conflicting = probe_settings(clock, random, tasks, net, report, true, trace_sink)
+    conflicting.publisher_bytes = Some(8388608u64)
+    conflicting.http = Some(take conflicting_app)
+    match fixture.start(take conflicting, 5000u64) {
+        Error(Start(Route(refused))) => match refused.check {
+            Route => (),
+            _ => fail("duplicate root catch-all with PlaceHttp.fallback gave wrong check"),
+        },
+        _ => fail("duplicate root catch-all with PlaceHttp.fallback must refuse at start"),
+    }
     let _ = quiet(reports)
     Ok(())
 }

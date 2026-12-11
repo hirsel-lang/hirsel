@@ -1421,10 +1421,11 @@ rebound or has ended. A quiet session whose Wants the candidate answers exactly 
 Hello is rebound to the candidate and lets go of the predecessor's allocation; any
 other session finishes its granted jobs and sends their replies, then closes with
 1012, and its client says Hello again to the candidate (RUNNER-SPEC §6 "Resident
-switch"). A granted job that outlives its deadline ends by that deadline. A site mount can take its asset
-lookup from the active registration. The serving factory owns the directory grant,
-and each admitted static exchange keeps the lookup it started with until its task
-ends. The session task then calls
+switch"). A granted job that outlives its deadline ends by that deadline. `PlaceHttp.fallback`
+takes its read-only `Dir` grant from the serving factory and resolves its fallback responder
+(when registered via `runner.http_fallback`) and HTML `Server-Timing` deployment digest from
+each activated `HttpGeneration`, keeping each admitted exchange on the generation it started
+with until it drains. The session task then calls
 `release_bindings` with the predecessor's handle. The Execution stops listing the
 draining generation and marks its lease retired, and the host drops that lease and
 frees the predecessor's table and image at its next order. Until then the head holds

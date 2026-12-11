@@ -118,9 +118,56 @@ fn http_switch_route(
     )
 }
 
+fn http_switch_fallback_read(
+    dir: Dir,
+    path: String,
+    prefix: Bytes,
+) -> Result[std.http.Response, std.http.HandlerError] waits {
+    let mut full = string.from(path)
+    if let Error(_) = std.path.join(mut full, "page.html") {
+        return std.http.response(404u16, b"", false)
+    }
+    let Ok(take file0) = host.open(dir, full, Read) else {
+        return std.http.response(404u16, b"", false)
+    }
+    let mut file = take file0
+    let mut body: Bytes = list.with_capacity(4096u64)
+    list.append(mut body, prefix)
+    let _ = host.read(mut file, mut body)
+    let _ = host.close(take file)
+    let mut reply = std.http.response(200u16, take body, false)?
+    std.http.header(mut reply, b"Content-Type", b"text/html; charset=utf-8")?
+    Ok(take reply)
+}
+
+fn http_switch_old_fallback(
+    req: std.http.Request,
+    dir: Dir,
+    path: String,
+    _report: Stderr,
+) -> Result[std.http.Response, std.http.HandlerError] waits {
+    if std.http.path(req) != b"/page.html" {
+        return std.http.response(404u16, b"", false)
+    }
+    http_switch_fallback_read(dir, path, b"old:")
+}
+
+fn http_switch_new_fallback(
+    req: std.http.Request,
+    dir: Dir,
+    path: String,
+    _report: Stderr,
+) -> Result[std.http.Response, std.http.HandlerError] waits {
+    if std.http.path(req) != b"/page.html" {
+        return std.http.response(404u16, b"", false)
+    }
+    http_switch_fallback_read(dir, path, b"new:")
+}
+
 fn http_switch_old(
     mut reg: Registry[TriggerContext, TriggerLawTables],
 ) -> Result[(), RegisterError] {
+    http_fallback(mut reg, http_switch_old_fallback)
     use_trigger_tables(
         mut reg,
         fn(h: TriggerLawTables) -> triggers.Tables {
@@ -134,10 +181,11 @@ fn http_switch_old(
     http_switch_events(mut reg)
 }
 
-// The successor binds `/value` to another body and adds `/added`.
+// The successor binds `/value` to another body, updates the fallback responder, and adds `/added`.
 fn http_switch_new(
     mut reg: Registry[TriggerContext, TriggerLawTables],
 ) -> Result[(), RegisterError] {
+    http_fallback(mut reg, http_switch_new_fallback)
     use_trigger_tables(
         mut reg,
         fn(h: TriggerLawTables) -> triggers.Tables {
@@ -343,6 +391,8 @@ type HttpSwitchSeen {
     released: bool,
     // With a stream hold: what the stream sent after the cut, and whether it closed.
     streamed: Option[HttpSwitchStream],
+    // Raw HTTP wire bytes of `after` when requested (for header assertions like Server-Timing).
+    after_raw: Bytes,
 }
 
 fn http_switch_seen(when: String, reply: HttpLawReply) -> String {
@@ -370,6 +420,12 @@ fn http_switch_law(
     hold: HttpSwitchHold,
 ) -> HttpSwitchSeen waits {
     let dir = triggers.law_directory(d)
+    let _ = host.mkdir(d, "site")
+    if let Ok(take page_file0) = host.open(d, "site/page.html", CreateNew) {
+        let mut page_file = take page_file0
+        let _ = host.write(mut page_file, b"hello")
+        let _ = host.close(take page_file)
+    }
     let options = triggers.law_options()
     let n_place = 1048576u64
     let mut db = result.unwrap(store.open(tasks, dir, c, r, options))
@@ -424,6 +480,7 @@ fn http_switch_law(
         raw: std.router.builder(),
         app: HttpApp(seed: take made_to, connect: http_switch_connect, drive: None),
         managed: list.new(),
+        fallback: Some(HttpFallback(dir: d, path: "site", respond: None)),
         http: app_http_law_http(),
         err: http_law_log(),
         relay: RelayConfig(http_max: 4u64, sends_max: 4u64, positions_max: 4u64, arg_max: 4096u64),
@@ -442,7 +499,7 @@ fn http_switch_law(
         take head_http,
         take serve_http,
         take _stopping,
-    ) = split_place_http(take app, take funds, take unbound, settings, false, no_place_admission())
+    ) = split_place_http(take app, take funds, take unbound, settings, no_place_admission())
     let mut made_old = activate_place(http_switch_old, n_place)
     let ServingActivation(
         handle: old_handle,
@@ -743,6 +800,18 @@ fn http_switch_law(
         released = http_switch_released(c, old_handle)
     }
     let after = http_switch_get(n, c, mut front, path)
+    let after_raw: Bytes = if path == "/page.html" {
+        let (take raw_in, take raw_out) = http_switch_open(n, c, mut front, "GET", path)
+        let mut raw_writer = take raw_out
+        http_switch_send(c, mut raw_writer, http_switch_get_request(path))
+        let mut raw_reading = take raw_in
+        let mut raw_seen = HttpSwitchStream(sent: list.new(), closed: false)
+        http_switch_stream(c, mut raw_reading, mut raw_seen, None, 4000u64)
+        let _ = take raw_writer
+        clone(raw_seen.sent)
+    } else {
+        list.new()
+    }
     let _ = take session
     let _ = std.task.cancel_join(take serving)
     let _ = (take front, take wire_owner)
@@ -769,6 +838,7 @@ fn http_switch_law(
         holding: take holding,
         released,
         streamed: take streamed,
+        after_raw: take after_raw,
     )
 }
 
@@ -883,6 +953,53 @@ fn switched_http_holds_generation_for_open_exchange(
 ) -> Result[(), String] waits {
     let seen = http_switch_law(d, c, r, n, tasks, trace_sink, false, "/value", OpenExchange)
     http_switch_held_seen(seen, b"\"11\"")
+}
+
+/// bug: PlaceHttp.fallback registered via http_fallback must swap cleanly across a resident
+/// generation switch, stamp the successor's deployment Server-Timing on HTML replies, and hold
+/// the replaced generation until in-flight exchanges drain.
+/// oracle: GET /page.html answers "old:hello" before the cut and "new:hello" with the new
+/// Server-Timing after the cut, while an open pre-cut exchange keeps old_handle alive until
+/// completion and then releases it.
+@test
+fn switched_http_fallback_updates_responder_and_drains_old_generation(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    n: Net,
+    tasks: Tasks,
+    trace_sink: Telemetry,
+) -> Result[(), String] waits {
+    let seen = http_switch_law(d, c, r, n, tasks, trace_sink, false, "/page.html", OpenExchange)
+    if seen.before.status != 200u16 || seen.before.body != b"old:hello" {
+        return Error(http_switch_seen("before the switch", seen.before))
+    }
+    if seen.held != Some(1u64) {
+        return Error(string.from(
+            "the replaced generation stopped answering while its pre-cut exchange was open",
+        ))
+    }
+    let Some(reply) = view seen.holding else {
+        return Error(string.from("the held exchange did not answer"))
+    }
+    if reply.status != 200u16 || reply.body != b"\"11\"" {
+        return Error(http_switch_seen("the held exchange", reply))
+    }
+    if !seen.released {
+        return Error(string.from(
+            "the replaced generation was not released after its last user ended",
+        ))
+    }
+    if seen.after.status != 200u16 || seen.after.body != b"new:hello" {
+        return Error(http_switch_seen("after the switch", seen.after))
+    }
+    let expected_timing = deployment_timing(trigger_scan_law_bytes(32u64, 24u8))
+    if !http_switch_has(seen.after_raw, expected_timing) {
+        return Error(string.from(
+            "the switched HTML fallback response did not carry the successor's Server-Timing",
+        ))
+    }
+    Ok(())
 }
 
 // A connection admitted before the cut whose request head arrives after it pins no
@@ -1250,7 +1367,7 @@ fn regen_law_drive(take job: RegenLawDrive) -> () waits {
             pool: take pool,
             allocate: take next,
             generation: 1u64,
-            site: SiteGeneration(responder: None, deployment: arc.new(b"")),
+            deployment: arc.new(b""),
         )),
         applied: take ignored_ack,
     ))
@@ -1270,7 +1387,7 @@ fn regen_law_drive(take job: RegenLawDrive) -> () waits {
                 pool: take pool_again,
                 allocate: take last,
                 generation: 2u64,
-                site: SiteGeneration(responder: None, deployment: arc.new(b"")),
+                deployment: arc.new(b""),
             )),
             applied: take second_ack,
         ))

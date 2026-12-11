@@ -726,3 +726,382 @@ fn place_relay_is_inert_over_h3(r: Random, tasks: Tasks) -> Result[(), String] w
     h3_sim_env_stop(take env)
     Ok(())
 }
+
+fn fallback_relay_law_handler(
+    req: std.http.Request,
+    dir: Dir,
+    path: String,
+    _report: Stderr,
+) -> Result[std.http.Response, std.http.HandlerError] waits {
+    let raw_path = std.http.path(req)
+    let file_name = if raw_path == b"/" || raw_path == b"/index.html" {
+        string.from("index.html")
+    } else if list.len(raw_path) > 1u64 {
+        let Ok(
+            take rel,
+        ) = string
+            .from_utf8(std.http.copy_bytes(list.slice(raw_path, 1u64, list.len(raw_path)))) else {
+            return std.http.response(404u16, b"", false)
+        }
+        take rel
+    } else {
+        return std.http.response(404u16, b"", false)
+    }
+    let mut full = string.from(path)
+    if let Error(_) = std.path.join(mut full, file_name) {
+        return std.http.response(404u16, b"", false)
+    }
+    let Ok(take file0) = host.open(dir, full, Read) else {
+        return std.http.response(404u16, b"", false)
+    }
+    let mut file = take file0
+    let mut body: Bytes = list.with_capacity(4096u64)
+    let _ = host.read(mut file, mut body)
+    let _ = host.close(take file)
+    list.append(mut body, b"|")
+    route_law_seen(mut body, b"cookie=", std.http.field(req, b"cookie"))
+    route_law_seen(mut body, b" auth=", std.http.field(req, b"authorization"))
+    let mut r = std.http.response(200u16, take body, false)?
+    std.http.header(mut r, b"content-type", b"text/html; charset=utf-8")?
+    std.http.header(mut r, b"set-cookie", b"__Host-session=kid; Path=/")?
+    std.http.header(mut r, b"clear-site-data", b"\"*\"")?
+    std.http.header(mut r, b"content-security-policy", b"script-src *")?
+    std.http.header(mut r, b"x-content-type-options", b"off")?
+    Ok(take r)
+}
+
+/// bug: a child Place serving static HTML via PlaceHttp.fallback over a Dir grant behind the
+/// shared `/place/<key>/` relay must remain inert (sandbox + nosniff, cookies and host-state
+/// stripped, explicit Authorization and Server-Timing preserved) and never expose files under
+/// `/hirsel` or `/place`.
+/// oracle: real `http_fallback_handler` router bound via `http_router_with_policy` over a Dir
+/// grant behind `serve_edge_https`, exercised over both TLS HTTP/1.1 and HTTP/2.
+@test
+fn place_http_fallback_dir_is_inert_over_place_relay(
+    d: Dir,
+    clock: Clock,
+    r: Random,
+    tasks: Tasks,
+    n: Net,
+) -> Result[(), String] waits {
+    result.unwrap(host.mkdir(d, "site"))
+    result.unwrap(host.mkdir(d, "site/hirsel"))
+    let mut index = result.unwrap(host.open(d, "site/index.html", CreateNew))
+    result.unwrap(host.write(mut index, b"<h1>kid-fallback</h1>"))
+    result.unwrap(host.close(take index))
+    let mut secret = result.unwrap(host.open(d, "site/hirsel/secret.txt", CreateNew))
+    result.unwrap(host.write(mut secret, b"do-not-serve"))
+    result.unwrap(host.close(take secret))
+    let (take directory, take dir_task) = result.unwrap(front_directory(tasks, None))
+    let (take control, take commands) = front_group_control(32u64)
+    let mut hub_router: std.router.Builder[()] = std.router.builder()
+    result.unwrap(std.router.add(mut hub_router, "GET", "/hello", std.router.raw(h3_law_hello_web)))
+    let hub = h3_law_start_routed_place(
+        tasks,
+        clock,
+        directory,
+        1u64,
+        b"hub",
+        take hub_router,
+        Some(take commands),
+    )
+    // Start a real PlaceHttp fallback router under key "kid" on the same Front directory.
+    let (take kid_host_link, take kid_place_link) = local_front_link()
+    let funding = result.unwrap(place_front_funding(4u64, 8u64, 262144u64))
+    let mut group_cfg = std.http.defaults()
+    group_cfg.sockets_max = 12u64
+    let kid_routing = front_routing(directory, 2u64, Some(clone(b"kid")), HolderRoute)
+    let kid_group_task = task.spawn(
+        tasks,
+        bytes funding.group_bytes,
+        (take kid_host_link, tasks, clock, take group_cfg, take kid_routing, funding),
+        fn(
+            take job: (
+                FrontLink,
+                Tasks,
+                Clock,
+                std.http.Config,
+                Option[FrontRouting],
+                FrontFunding,
+            ),
+        ) -> Result[(), NetError] waits {
+            let (take link, t, c, take cf, take rt, f) = take job
+            run_front_group(
+                RoutedOnly,
+                take link,
+                t,
+                c,
+                take cf,
+                GroupLimits(
+                    generation: 1u64,
+                    frame: f.frame_limit,
+                    reader_bytes: f.reader_bytes,
+                    writer_bytes: f.writer_bytes,
+                    scratch: 4u64 * f.frame_limit,
+                ),
+                None,
+                take rt,
+            )
+        },
+    )
+    let (
+        take kid_front,
+        take kid_front_tasks,
+        take kid_app_front,
+    ) = result
+        .unwrap(start_place_front(
+        take kid_place_link,
+        tasks,
+        1u64,
+        12u64,
+        funding,
+        Some((5u64, 8u64)),
+    ))
+    let kid_reg: Registry[(), ()] = registry()
+    let kid_raw: std.router.Builder[HttpConnection[(), (), ()]] = std.router.builder()
+    let (
+        take kid_routes_raw,
+        take kid_plans,
+        _,
+    ) = result
+        .unwrap(http_router_with_policy(
+        kid_reg,
+        None,
+        HttpRetirements(policies: map.new()),
+        take kid_raw,
+        list.new(),
+        true,
+        operator.http_defaults(),
+        0xffffffffffffffffu64,
+    ))
+    let release_digest = b"0123456789abcdef0123456789abcdef"
+    let expected_timing = deployment_timing(release_digest)
+    let mut kid_routes = take kid_routes_raw
+    std.router.set_response_field(
+        mut kid_routes,
+        std.router.ResponseField(
+            media: b"text/html",
+            name: b"Server-Timing",
+            value: clone(expected_timing),
+        ),
+    )
+    let mut pub_routes = opening_routes()
+    for pair in std.router.published_routes(kid_routes) {
+        list.push(mut pub_routes, (string.from(pair.0), string.from(pair.1)))
+    }
+    let _ = channel.send(kid_front.routes, take pub_routes)
+    let mut http_cfg = app_http_law_http()
+    http_cfg.sockets_max = 8u64
+    http_cfg.http_max = 8u64
+    http_cfg.conns_max = 8u64
+    http_cfg.ip_sockets_max = 8u64
+    let (kid_stop_tx, kid_stop_rx): (Sender[u64], Receiver[u64]) = channel.new(1u64)
+    let (head_tx, _head_rx): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(1u64)
+    let (pub_to, _pub_rx): (PublisherPost, PublisherInbox) = publisher_channel(1u64, RowsOnly)
+    let (
+        take relay_ep,
+        take relay_task,
+    ) = result
+        .unwrap(start_relay(
+        kid_reg,
+        head_tx,
+        pub_to,
+        clock,
+        tasks,
+        RelayConfig(http_max: 1u64, sends_max: 1u64, positions_max: 1u64, arg_max: 4096u64),
+    ))
+    let kid_shared_val: HttpShared[
+        (),
+        (),
+    ] = HttpShared(
+        routes: take kid_plans,
+        managed: None,
+        seed: None,
+        fallback: Some(BoundFallback(
+            dir: host.read_only(d),
+            path: string.from("site"),
+            err: http_law_log(),
+            respond: Some(fallback_relay_law_handler),
+        )),
+    )
+    let kid_shared = arc.new(take kid_shared_val)
+    let kid_http_task = task.spawn(
+        tasks,
+        bytes 8388608u64,
+        (
+            option.unwrap(take kid_app_front),
+            clock,
+            tasks,
+            r,
+            take http_cfg,
+            take kid_routes,
+            take kid_shared,
+            take relay_ep,
+            take kid_stop_rx,
+        ),
+        fn(
+            take job: (
+                http_front.Front,
+                Clock,
+                Tasks,
+                Random,
+                std.http.Config,
+                std.router.Router[HttpConnection[(), (), ()]],
+                Arc[HttpShared[(), ()]],
+                Relay,
+                Receiver[u64],
+            ),
+        ) -> Result[(), std.http.ServeError] waits {
+            let (
+                take front,
+                c,
+                t,
+                rand,
+                take cfg,
+                take routes,
+                take shared,
+                take ep,
+                take stop_rx,
+            ) = take job
+            let make_state: scoped[view] fn() -> HttpConnection[
+                (),
+                (),
+                (),
+            ] = fn() -> HttpConnection[(), (), ()] {
+                let conn: HttpContext[
+                    (),
+                    (),
+                    (),
+                ] = HttpContext(
+                    registered: None,
+                    rooms: no_rooms(),
+                    app: (),
+                    producer: None,
+                    producer_rx: None,
+                    wire: None,
+                    grants: None,
+                    calls: None,
+                    relay: relay_endpoint(ep),
+                    random: rand,
+                    clock: c,
+                    tasks: t,
+                    budget: 65536u64,
+                    reads: None,
+                    retire: latest.new(arc.new(None)),
+                    sessions: None,
+                    front: None,
+                    services: list.new(),
+                    trace: None,
+                )
+                std.http.PlannedState(shared: arc.share(shared), connection: take conn)
+            }
+            http_serve_connections(
+                take front,
+                c,
+                t,
+                http_law_log(),
+                take cfg,
+                take routes,
+                524288u64,
+                make_state,
+                Some(take stop_rx),
+            )
+        },
+    )
+    host.sleep_until(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 5u64))
+    let (take e, roots) = h2_edge_law_ca_and_edge(r, clock)
+    assert(publish_edge_routes(e, route_law_inert_routes("wire.test", false)))
+    let (handoff, arrivals): (Sender[EdgeArrival], Receiver[EdgeArrival]) = channel.new(16u64)
+    let dispatch_task = task.spawn(
+        tasks,
+        bytes 131072u64,
+        H2EdgeDispatchJob(arrivals: take arrivals, control: take control),
+        h2_edge_dispatch_loop,
+    )
+    let limits = EdgeLimits(connections_max: 16u64, handshakes_max: 8u64)
+    let (take listener, addr) = result.unwrap(host.listen(n, std.net.localhost(0u16), 16u16))
+    let https_task = task.spawn(
+        tasks,
+        bytes option.unwrap(edge_https_task_bytes(limits)),
+        EdgeLawHttpsJob(
+            listener: take listener,
+            edge: share_edge(e),
+            directory: share_directory(directory),
+            handoff: take handoff,
+            limits,
+            stop: None,
+            n,
+            r,
+            clock,
+            tasks,
+        ),
+        run_edge_law_https,
+    )
+    let h1_req = b"GET /place/kid/index.html HTTP/1.1\r\nHost: wire.test\r\n"
+    let (s1, f1, b1) = route_law_h1_page(n, addr, roots, clock, "wire.test", h1_req)?
+    let (
+        s2,
+        f2,
+        b2,
+    ) = route_law_h2_page(
+        n,
+        addr,
+        roots,
+        clock,
+        "wire.test",
+        b"wire.test",
+        b"/place/kid/index.html",
+        None,
+    )?
+    let (
+        s_sec,
+        _,
+        b_sec,
+    ) = route_law_h1_page(
+        n,
+        addr,
+        roots,
+        clock,
+        "wire.test",
+        b"GET /place/kid/hirsel/secret.txt HTTP/1.1\r\nHost: wire.test\r\n",
+    )?
+    let expected_body = b"<h1>kid-fallback</h1>|cookie=- auth=Bearer t"
+    let check_inert = scoped fn(
+        via: String,
+        status: u16,
+        fields: List[(Bytes, Bytes)],
+        body: Bytes,
+    ) -> Result[(), String] {
+        if status != 200u16
+            || body != expected_body
+            || !route_law_only(fields, b"content-security-policy", b"sandbox")
+            || !route_law_only(fields, b"x-content-type-options", b"nosniff")
+            || !route_law_only(fields, b"server-timing", expected_timing)
+            || !route_law_absent(fields, b"set-cookie")
+            || !route_law_absent(fields, b"clear-site-data") {
+            return Error("\(via): PlaceHttp.fallback inert relay check failed")
+        }
+        Ok(())
+    }
+    let mut why = string.from("")
+    route_law_also(mut why, check_inert("h1 fallback", s1, f1, b1))
+    route_law_also(mut why, check_inert("h2 fallback", s2, f2, b2))
+    if s_sec != 404u16 || b_sec != b"" {
+        route_law_also(mut why, Error("PlaceHttp.fallback leaked /hirsel/secret.txt through relay"))
+    }
+    let _ = channel.try_send(kid_stop_tx, host.mono_ns(clock))
+    let _ = task.cancel_join(take https_task)
+    let _ = task.cancel_join(take dispatch_task)
+    let _ = task.cancel_join(take kid_http_task)
+    let _ = task.cancel_join(take relay_task)
+    let _ = task.cancel_join(take kid_group_task)
+    let _ = (take kid_front, take kid_front_tasks)
+    h3_law_stop_place(take hub)
+    let _ = take e
+    let _ = take directory
+    let _ = task.cancel_join(take dir_task)
+    if list.len(string.as_bytes(why)) != 0u64 {
+        return Error(take why)
+    }
+    Ok(())
+}

@@ -312,10 +312,10 @@ fn dev_leaf_edit_and_signature_change_zero_drop_laws() {
     let starter_src = fs::read_to_string(&main_path).unwrap();
 
     // Add a live Query (`greeting`) and a presence Room (`lobby`) to the starter Place.
-    let register_anchor = "    runner.site_http(mut entries, respond_site)";
+    let register_anchor = "    runner.http_fallback(mut entries, respond_site)";
     assert_eq!(starter_src.matches(register_anchor).count(), 1);
     let extra_reg = concat!(
-        "    runner.site_http(mut entries, respond_site)\n",
+        "    runner.http_fallback(mut entries, respond_site)\n",
         "    runner.query(mut entries, code.describe(greeting), runner.slots(), 65536u64, runner.DEFAULT_STEPS)?\n",
         "    let cursor: std.codec.Codec[Cursor] = std.codec.of()\n",
         "    let ping: std.codec.Codec[Bytes] = std.codec.of_bytes()\n",
@@ -325,7 +325,7 @@ fn dev_leaf_edit_and_signature_change_zero_drop_laws() {
     );
     // A Room's roster lives in the session's relay grant.
     let session_anchor =
-        "    let mut session = runner.wire_defaults(65536u64, std.http_origin.native_origin())\n";
+        "    let session = runner.wire_defaults(65536u64, std.http_origin.native_origin())\n";
     assert_eq!(starter_src.matches(session_anchor).count(), 1);
     let extra_defs = r#"
 type Cursor: codec + send {
@@ -356,7 +356,7 @@ fn greeting(
             .replacen(register_anchor, extra_reg, 1)
             .replacen(
                 session_anchor,
-                &format!("{session_anchor}    session.n_relay = 262144u64\n"),
+                "    let mut session = runner.wire_defaults(65536u64, std.http_origin.native_origin())\n    session.n_relay = 262144u64\n",
                 1
             )
     );

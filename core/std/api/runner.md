@@ -112,10 +112,13 @@ Transact and query entries never see `G`. Mints are never recorded or replayed.
 
 **`PlaceConfig.http`.** `None` serves only the Wire. `Some(PlaceHttp[G, H, A])` mounts app HTTP
 routes on the Place's own listener beside its Wire. `PlaceHttp.raw` is a
-`std.router.Builder[HttpConnection[G, H, A]]`, and `PlaceHttp.app: A` (`A: shareable + send`,
-`()` when unused) is one read-only value built once in `main`/`configure`, wrapped in `Arc[A]`
-at start, and shared across every HTTP connection. A raw route handler reads it with
-`runner.http_app(conn) -> View[A] in conn`. `PlaceHttp.services` (`runner.no_services()` when
+`std.router.Builder[HttpConnection[G, H, A]]`, `PlaceHttp.app: HttpApp[A]` (`A: send`,
+`runner.no_http_app()` when unused) seeds per-connection state read by raw route handlers with
+`runner.http_app(conn) -> View[A] in conn`, and `PlaceHttp.fallback: Option[HttpFallback]` mounts a
+`GET`/`HEAD` catch-all (`/{asset...}`) over a read-only attenuated `Dir` grant after all Wire and
+explicit app routes (`respond: Some(f)` fixed or `respond: None` following the active generation's
+`runner.http_fallback(mut r, f)` registration; `runner.fallback_http(dir, path, respond, err)`
+builds a fallback-only `PlaceHttp`). `PlaceHttp.services` (`runner.no_services()` when
 unused) registers service transactions: `runner.managed_service_route` gives one managed callback,
 and `runner.installed_worker` gives one generation-owned worker, a `LocalTx` that calls the Transact
 entries its `service_policy` names as the service principal its credential provider binds
