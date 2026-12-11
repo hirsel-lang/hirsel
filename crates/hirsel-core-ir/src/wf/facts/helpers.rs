@@ -689,7 +689,7 @@ pub(super) fn type_may_contain_row(m: &Module, outer: PlaceTy, target: TypeId) -
             fn walk(ft: &FieldTy, stack: &mut Vec<TypeId>) {
                 match ft {
                     FieldTy::Inline(x) => stack.push(TypeId(x.0)),
-                    FieldTy::Array(e, _) | FieldTy::View(e) => walk(e, stack),
+                    FieldTy::Array(e, _) | FieldTy::View(e) | FieldTy::Mut(e) => walk(e, stack),
                     _ => {}
                 }
             }
@@ -732,7 +732,7 @@ pub(super) fn type_may_contain_carrier(m: &Module, outer: PlaceTy) -> bool {
                         stack.push(TypeId(x.0));
                         false
                     }
-                    FieldTy::Array(e, _) | FieldTy::View(e) => walk(e, stack),
+                    FieldTy::Array(e, _) | FieldTy::View(e) | FieldTy::Mut(e) => walk(e, stack),
                     _ => false,
                 }
             }

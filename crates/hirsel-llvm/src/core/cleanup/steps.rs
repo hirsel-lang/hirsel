@@ -151,12 +151,14 @@ impl FunctionEmitter<'_> {
             | FieldTy::Vector(_)
             | FieldTy::Fn(_)
             | FieldTy::Ptr(_)
+            | FieldTy::BorrowMut(_)
             | FieldTy::Descriptor(_)
             | FieldTy::RegionRef(_)
             | FieldTy::ScopedFn(_)
             | FieldTy::Dest
             | FieldTy::Writer
             | FieldTy::View(_)
+            | FieldTy::Mut(_)
             | FieldTy::Locator(_)
             | FieldTy::Text
             | FieldTy::FixedSpan(_)

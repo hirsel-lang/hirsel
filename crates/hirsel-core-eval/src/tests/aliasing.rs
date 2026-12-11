@@ -241,11 +241,27 @@ fn loans_stop_producer_aliasing() {
         )
     };
     let err = wf_err(&lent("  store a3, v1\n"));
-    assert!(
-        err.contains("writes through a borrow of a view parameter"),
-        "got `{err}`"
-    );
+    assert!(err.contains("writes through shared storage"), "got `{err}`");
     admitted(&lent("  v4: u64 = read a3\n")).unwrap();
+    // The owner starts with 5. A view inside the other argument points at the
+    // same element, so an unchecked write of 7 changes the value the caller sees.
+    let pair = include_str!("view_storage.core");
+    let run_pair = |source: &str| {
+        let module = parse(source).unwrap();
+        eval::run(&module, FuncId(1), &[], u64::MAX).outcome
+    };
+    let control = pair.replace("  store a3, v6\n", "");
+    admitted(&control).unwrap();
+    assert_eq!(run_pair(&control), eval::Outcome::Returned(vec![5]));
+    assert!(wf_err(pair).contains("writes through shared storage"));
+    assert_eq!(run_pair(pair), eval::Outcome::Returned(vec![7]));
+    let direct = pair.replace("store a3, v6", "store a2, v6");
+    assert!(wf_err(&direct).contains("writes through shared storage"));
+    let stop = std::panic::catch_unwind(|| run_pair(&direct)).unwrap_err();
+    assert!(
+        stop.downcast_ref::<String>()
+            .is_some_and(|s| s.contains("a view buffer is written"))
+    );
     // (e) bug (G-17 toolchain helpers): an inbox token read out of an indexed
     // element's word, lent beside a slot later moved into the element's other
     // field. The run-time index cut both places to the element, so the move's

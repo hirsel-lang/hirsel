@@ -94,7 +94,7 @@ fn float_simd_normal_form() {
     assert_eq!(
         integer.bytes,
         hex(concat!(
-            "484952424f4459000b00",               // HIRBODY v11
+            "484952424f4459000c00",               // HIRBODY v12
             "000101000206010002060000000000",     // (v4xu32) -> (v4xu32), zero pointees/statics
             "010c61707040312f6d61696e2f66000000", // app@1/main/f
             "010000010101010001",                 // versioned body, b0(v0), one row

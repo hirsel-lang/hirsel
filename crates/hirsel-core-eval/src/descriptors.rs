@@ -118,7 +118,10 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
 
 fn collect_carriers(ty: &FieldTy, out: &mut Vec<FieldTy>) {
     match ty {
-        FieldTy::View(inner) | FieldTy::Array(inner, _) | FieldTy::Locator(inner) => {
+        FieldTy::View(inner)
+        | FieldTy::Mut(inner)
+        | FieldTy::Array(inner, _)
+        | FieldTy::Locator(inner) => {
             collect_carriers(inner, out);
         }
         FieldTy::Seq(e) => {
@@ -144,7 +147,7 @@ fn collect_carriers(ty: &FieldTy, out: &mut Vec<FieldTy>) {
 }
 
 fn collect_arrays(ty: &FieldTy, out: &mut Vec<(FieldTy, u64)>) {
-    if let FieldTy::View(inner) = ty {
+    if let FieldTy::View(inner) | FieldTy::Mut(inner) = ty {
         collect_arrays(inner, out);
     } else if let FieldTy::Array(e, n) = ty {
         if !out.iter().any(|(x, k)| x == &**e && k == n) {

@@ -124,7 +124,11 @@ pub(super) fn measure<'r>(
             ));
         }
         FieldTy::Fn(_) | FieldTy::Descriptor(_) => (pointer, pointer, 8),
-        FieldTy::ScopedFn(_) | FieldTy::Dest | FieldTy::Writer | FieldTy::Ptr(_)
+        FieldTy::ScopedFn(_)
+        | FieldTy::Dest
+        | FieldTy::Writer
+        | FieldTy::Ptr(_)
+        | FieldTy::BorrowMut(_)
             if holder != Repr::Scoped =>
         {
             return Err(MeasureError::Field(
@@ -132,15 +136,39 @@ pub(super) fn measure<'r>(
             ));
         }
         FieldTy::ScopedFn(_) => (2 * pointer, pointer, 16),
-        FieldTy::Dest | FieldTy::Writer | FieldTy::Ptr(_) => (pointer, pointer, 8),
-        FieldTy::View(_) if holder != Repr::Scoped => {
+        FieldTy::Dest | FieldTy::Writer | FieldTy::Ptr(_) | FieldTy::BorrowMut(_) => {
+            (pointer, pointer, 8)
+        }
+        FieldTy::View(_) | FieldTy::Mut(_) if holder != Repr::Scoped => {
             return Err(MeasureError::Field(
                 "views and scoped callables live only in scoped types",
             ));
         }
         // A compact value has no native field form; its view is its locator. So a
         // template's `View[$i]` is right for every argument by substitution alone.
+        FieldTy::Mut(carrier) => {
+            let cleans = |e: &FieldTy| {
+                drops(
+                    shapes,
+                    e,
+                    &|t| get(t).drop.is_some(),
+                    &mut ZeroSizes::default(),
+                )
+            };
+            let valid = match &**carrier {
+                FieldTy::Seq(e) | FieldTy::Columns(e) => !cleans(e),
+                FieldTy::Map(k, v) => !cleans(k) && !cleans(v),
+                _ => false,
+            };
+            if !valid {
+                return Err(MeasureError::Field(
+                    "mut requires a carrier with cleanup-free elements",
+                ));
+            }
+            (SEQ_CARRIER, 8, 24)
+        }
         FieldTy::View(t) => match **t {
+            FieldTy::Ptr(_) => (pointer, pointer, 8),
             FieldTy::Inline(c) if matches!(shapes[c.index()].repr, Repr::Compact(_)) => (32, 8, 16),
             _ => measure(physical, shapes, Repr::Own, t, get)?,
         },
@@ -184,10 +212,22 @@ fn array_element(shapes: &[Row], ty: &FieldTy) -> bool {
         | FieldTy::Dest
         | FieldTy::Writer
         | FieldTy::Ptr(_)
+        | FieldTy::BorrowMut(_)
         | FieldTy::View(_)
+        | FieldTy::Mut(_)
         | FieldTy::Code(_)
         | FieldTy::CodeSlot(_)
         | FieldTy::Handle(_) => false,
         _ => true,
+    }
+}
+
+/// Only inline storage carries a buffer's move obligation into its enclosing row.
+pub(super) fn has_buffer<'r>(field: &FieldTy, get: &dyn Fn(TypeRef) -> &'r Recipe) -> bool {
+    match field {
+        FieldTy::Mut(_) => true,
+        FieldTy::Array(e, n) => *n != 0 && has_buffer(e, get),
+        FieldTy::Inline(t) => get(*t).has_buffer,
+        _ => false,
     }
 }

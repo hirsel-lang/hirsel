@@ -46,7 +46,7 @@ impl Cx<'_, '_, '_> {
                 let id =
                     self.place_row(result, "a built-in result without a place is not built", n)?;
                 let to = self.new_slot(PlaceTy::Declared(id), n);
-                let blob_row = self.e.blob_carrier_row();
+                let blob_row = self.e.blob_buffer_row();
                 let blob_field = self.address(
                     AddressBase::Address(to),
                     &[Step::Field(0)],
@@ -101,6 +101,7 @@ impl Cx<'_, '_, '_> {
             }
             match fty.projection_type(types) {
                 FieldTy::Ptr(_)
+                | FieldTy::BorrowMut(_)
                 | FieldTy::Scalar(Scalar::U64 | Scalar::I64 | Scalar::F64)
                 | FieldTy::Handle(_)
                 | FieldTy::Dest
@@ -191,6 +192,7 @@ impl Cx<'_, '_, '_> {
                 }
                 FieldTy::RegionRef(_)
                 | FieldTy::Ptr(_)
+                | FieldTy::BorrowMut(_)
                 | FieldTy::Scalar(Scalar::U64 | Scalar::I64 | Scalar::F64)
                 | FieldTy::Handle(_)
                 | FieldTy::Dest
@@ -487,7 +489,7 @@ impl Cx<'_, '_, '_> {
         let null = self.konst(blob_ty, 0, n)?;
         let admitted = self.test(CompareOp::Ne, block, null, n);
         self.raise_unless(admitted, charge, available, n);
-        let blob_row = self.e.blob_carrier_row();
+        let blob_row = self.e.blob_buffer_row();
         let blob_field = self.address(
             AddressBase::Address(to),
             &[Step::Field(0)],
@@ -541,7 +543,7 @@ impl Cx<'_, '_, '_> {
         let u64t = Ty::Scalar(Scalar::U64);
         let blob_ty = self.e.byte_storage_ptr();
         let region_ty = self.e.token_ptr(IrTokenKind::Region);
-        let blob_row = self.e.blob_carrier_row();
+        let blob_row = self.e.blob_buffer_row();
         let Some(Pointee::Place(builder_place)) =
             self.e.pointee_of(self.b.values[b.index()]).cloned()
         else {
@@ -877,7 +879,7 @@ impl Cx<'_, '_, '_> {
     fn span_finish(&mut self, b: ValueId, result: TyId, n: NodeId) -> Option<ValueId> {
         let id = self.place_row(result, "a built-in result without a place is not built", n)?;
         let to = self.new_slot(PlaceTy::Declared(id), n);
-        let blob_row = self.e.blob_carrier_row();
+        let blob_row = self.e.blob_buffer_row();
         let Some(Pointee::Place(builder_place)) =
             self.e.pointee_of(self.b.values[b.index()]).cloned()
         else {
@@ -890,10 +892,11 @@ impl Cx<'_, '_, '_> {
             PlaceTy::Declared(blob_row),
             n,
         );
+        let view = self.e.blob_carrier_row();
         let dst_blob = self.address(
             AddressBase::Address(to),
             &[Step::Field(0), Step::Field(0)],
-            PlaceTy::Declared(blob_row),
+            PlaceTy::Declared(view),
             n,
         );
         let zero = self.konst(Ty::Scalar(Scalar::U64), 0, n)?;

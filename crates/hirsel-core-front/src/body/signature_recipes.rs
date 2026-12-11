@@ -27,6 +27,7 @@ enum RowDemand {
     /// A pointer passed under the mode, or returned (`Take`).
     Ptr(TyId, Mode),
     MutPtr(TyId),
+    Region,
 }
 
 impl RowDemand {
@@ -39,7 +40,9 @@ impl RowDemand {
         match self {
             Self::Fixed(ty) => e.fixed_row(p, t, ty),
             Self::Row(ty) => e.type_row(p, t, ty).ok_or(UNBUILT),
-            Self::Ptr(..) | Self::MutPtr(_) => unreachable!("pointer demand binds to Ty"),
+            Self::Ptr(..) | Self::MutPtr(_) | Self::Region => {
+                unreachable!("pointer demand binds to Ty")
+            }
         }
     }
     fn bind_ptr(
@@ -77,6 +80,13 @@ impl SignatureRecipe {
         let mut anchors = Vec::new();
         let mut result = None;
         let mut prepare = || {
+            let published = match *t.kind(fd.callable) {
+                TyKind::Fn(_, result, ..) => result,
+                _ => fd.result,
+            };
+            let anchored_result = subst(t, published, arguments);
+            let mut source_params = Vec::with_capacity(fd.params.len());
+            let mut region_params = Vec::new();
             for (i, q) in fd.params.iter().enumerate() {
                 let ty = subst(t, q.ty, arguments);
                 let (shape, carried) = carriage(p, t, ty)?;
@@ -122,11 +132,40 @@ impl SignatureRecipe {
                     ),
                     (_, CarriedShape::Nothing) => continue,
                 };
-                if matches!(param, Param::Address { .. }) && fd.anchors.contains(&(i as u32)) {
-                    anchors.push(Kept {
-                        into: Held::Result,
-                        from: signature.params.len() as u32,
-                    });
+                let physical = signature.params.len() as u32;
+                if matches!(t.kind(q.ty), TyKind::Adt(d, _) if p.decls[d.index()].role == Some(Role::Region))
+                {
+                    region_params.push((t.mk(TyKind::Region(Root::Parameter(i as u32))), physical));
+                } else if matches!(param, Param::Address { .. })
+                    || matches!(demand, Some(RowDemand::Ptr(..)))
+                {
+                    source_params.push((q.ty, physical));
+                }
+                if fd.anchors.contains(&(i as u32)) {
+                    let k = signature.params.len() as u32;
+                    let from = if matches!(t.kind(ty), TyKind::Adt(d, _) if p.decls[d.index()].role == Some(Role::Region))
+                        && matches!(demand, Some(RowDemand::Ptr(..) | RowDemand::MutPtr(_)))
+                    {
+                        Some(hirsel_core_ir::KeptFrom::Region(k))
+                    } else if matches!(param, Param::Address { .. }) {
+                        Some(hirsel_core_ir::KeptFrom::Place(k))
+                    } else {
+                        None
+                    };
+                    if let Some(from) = from {
+                        let paths = if matches!(from, hirsel_core_ir::KeptFrom::Region(_)) {
+                            crate::types::region_result_fields(t, anchored_result, i as u32)
+                        } else {
+                            vec![Vec::new()]
+                        };
+                        for fields in paths {
+                            anchors.push(Kept {
+                                into: Held::Result,
+                                from,
+                                fields,
+                            });
+                        }
+                    }
                 }
                 if let Some(demand) = demand {
                     params.push((signature.params.len(), demand));
@@ -140,7 +179,6 @@ impl SignatureRecipe {
             match carried {
                 CarriedShape::Address => {
                     result = Some(RowDemand::Fixed(shape));
-                    signature.anchors = std::mem::take(&mut anchors);
                 }
                 CarriedShape::Scalar(s) => signature.results.push(Result_::Value(Ty::Scalar(s))),
                 CarriedShape::Vector(v) => signature.results.push(Result_::Value(Ty::Vector(v))),
@@ -149,6 +187,31 @@ impl SignatureRecipe {
                 }
                 CarriedShape::Nothing => {}
             }
+            if !matches!(result, Some(RowDemand::Fixed(_))) {
+                anchors.clear();
+            }
+            for root in super::region_abi::generic_regions(&p.decls, t, fd) {
+                let j = signature.params.len();
+                params.push((j, RowDemand::Region));
+                signature.params.push(Param::Value(Ty::Scalar(Scalar::U64)));
+                abi.params.push(false);
+                region_params.push((root, j as u32));
+                if matches!(result, Some(RowDemand::Fixed(_))) {
+                    for fields in super::region_abi::fields(t, published, root) {
+                        anchors.push(Kept {
+                            into: Held::Result,
+                            from: hirsel_core_ir::KeptFrom::Region(j as u32),
+                            fields,
+                        });
+                    }
+                }
+            }
+            for (root, physical) in region_params {
+                super::region_abi::bind_inputs(t, &source_params, root, physical, &mut anchors);
+            }
+            anchors.sort_unstable();
+            anchors.dedup();
+            signature.anchors = std::mem::take(&mut anchors);
             Some(())
         };
         let refused = prepare().is_none();
@@ -175,6 +238,13 @@ impl SignatureRows {
     ) -> Result<(Signature, scalar_abi::SignatureAbi), &'static str> {
         for &(i, demand) in &self.params {
             match demand {
+                RowDemand::Region => {
+                    let pt = e.pt(Pointee::Token(IrTokenKind::Region));
+                    signature.params[i] = Param::Borrow {
+                        pt,
+                        loan: Loan::View,
+                    };
+                }
                 RowDemand::Ptr(_, mode) => {
                     let ty = demand.bind_ptr(e, p, t)?;
                     signature.params[i] = callable_abi::carried_param(mode, ty, &e.module.pointees);

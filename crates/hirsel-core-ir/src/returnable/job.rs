@@ -183,7 +183,9 @@ pub(super) fn transfer_job(
                 | F::Dest
                 | F::Writer
                 | F::Ptr(_)
+                | F::BorrowMut(_)
                 | F::View(_)
+                | F::Mut(_)
                 | F::Locator(_)
                 | F::RegionRef(_) => {
                     return None;

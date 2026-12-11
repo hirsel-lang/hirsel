@@ -92,6 +92,7 @@ pub(super) fn flat_field(
         | FieldTy::Dest
         | FieldTy::Writer
         | FieldTy::View(_)
+        | FieldTy::Mut(_)
         | FieldTy::Locator(_)
         | FieldTy::FrozenBytes => true,
         _ => false,

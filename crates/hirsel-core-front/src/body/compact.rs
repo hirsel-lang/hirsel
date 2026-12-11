@@ -122,6 +122,21 @@ impl Cx<'_, '_, '_> {
         );
         result
     }
+    pub(super) fn new_blob_buffer(&mut self, n: NodeId) -> AddressId {
+        let row = self.e.blob_buffer_row();
+        self.new_slot(PlaceTy::Declared(row), n)
+    }
+    pub(super) fn freeze_blob(&mut self, to: AddressId, from: AddressId, n: NodeId) {
+        self.inst(
+            Inst::Copy {
+                to,
+                from,
+                len: hirsel_core_ir::CopyLen::Whole,
+                transfer: Transfer::Move,
+            },
+            n,
+        );
+    }
     /// Store `{blob, at}` into a locator field reached by `prefix` from `base`.
     pub(super) fn store_locator(
         &mut self,
@@ -129,6 +144,7 @@ impl Cx<'_, '_, '_> {
         prefix: &[Step],
         blob: AddressId,
         at: ValueId,
+        transfer: Transfer,
         n: NodeId,
     ) -> Option<()> {
         let blob_row = self.e.blob_carrier_row();
@@ -140,7 +156,7 @@ impl Cx<'_, '_, '_> {
                 to: dst_blob,
                 from: blob,
                 len: hirsel_core_ir::CopyLen::Whole,
-                transfer: Transfer::Lend,
+                transfer,
             },
             n,
         );
@@ -162,11 +178,12 @@ impl Cx<'_, '_, '_> {
         ty: TyId,
         blob: AddressId,
         at: ValueId,
+        transfer: Transfer,
         n: NodeId,
     ) -> Option<AddressId> {
         let id = self.place_row(ty, "a locator without a place is not built", n)?;
         let to = self.new_slot(PlaceTy::Declared(id), n);
-        self.store_locator(AddressBase::Address(to), &[], blob, at, n)?;
+        self.store_locator(AddressBase::Address(to), &[], blob, at, transfer, n)?;
         Some(to)
     }
     pub(super) fn add(&mut self, left: ValueId, right: ValueId, n: NodeId) -> ValueId {
@@ -501,7 +518,7 @@ impl Cx<'_, '_, '_> {
         if let Some((Role::Link, args)) = self.role_of(bare) {
             let distance = self.word_in(blob, off, w, n)?;
             let target = self.link_target(off, distance, n);
-            return self.new_locator(args[0], blob, target, n);
+            return self.new_locator(args[0], blob, target, Transfer::Lend, n);
         }
         // `Option[Link[U]]` (MEM-10): distance 0 is `None`, else `Some` of a view of
         // the target that many bytes back.
@@ -589,7 +606,7 @@ impl Cx<'_, '_, '_> {
             Ok(Rep::None) => None,
             Ok(Rep::Place(id)) => {
                 if self.is_locator(bare) {
-                    return self.new_locator(bare, blob, off, n);
+                    return self.new_locator(bare, blob, off, Transfer::Lend, n);
                 }
                 if self.plain_fields(bare).is_some()
                     || self.private_variant_cases(bare).is_some()
@@ -705,5 +722,22 @@ impl Cx<'_, '_, '_> {
         })();
         self.project_descriptor(value, v, anchors::Component::Field(i as u32), ty);
         (ty, v)
+    }
+}
+
+impl Emitter {
+    pub(crate) fn blob_carrier_row(&mut self) -> TypeId {
+        crate::layout::blob_row(
+            &mut self.module.types,
+            &mut self.types,
+            crate::layout::Blob::View,
+        )
+    }
+    pub(super) fn blob_buffer_row(&mut self) -> TypeId {
+        crate::layout::blob_row(
+            &mut self.module.types,
+            &mut self.types,
+            crate::layout::Blob::Buffer,
+        )
     }
 }

@@ -231,7 +231,7 @@ impl Cx<'_, '_, '_> {
         n: NodeId,
     ) -> Option<()> {
         if self.is_locator(ty) {
-            return self.store_locator(AddressBase::Address(to), &[], blob, at, n);
+            return self.store_locator(AddressBase::Address(to), &[], blob, at, Transfer::Lend, n);
         }
         match self.rep_at(ty, n)? {
             Rep::Scalar(t) => {

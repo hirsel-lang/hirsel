@@ -119,7 +119,9 @@ impl<'a> Inhabitants<'a> {
             | FieldTy::Arc(row)
             | FieldTy::Shared(row) => self.value(TypeId(row.0)),
             FieldTy::Array(element, n) => *n == 0 || self.field(element),
-            FieldTy::View(inner) | FieldTy::Locator(inner) => self.field(inner),
+            FieldTy::View(inner) | FieldTy::Mut(inner) | FieldTy::Locator(inner) => {
+                self.field(inner)
+            }
             // Collections can be empty. Region references and links have their
             // own construction rules and do not supply an inline constructor.
             _ => true,

@@ -125,3 +125,276 @@ pub(super) fn a_v10_body_is_not_read() {
         ))
     );
 }
+
+/// Law 4 (own-s8-e): a region buffer (`mut seq`) has one holder — plain copies
+/// and lends into another buffer are refused; whole moves and lends into views
+/// are accepted.
+#[test]
+pub(super) fn a_mut_carrier_has_one_holder() {
+    let body = |dest: &str, src: &str, transfer: &str, refill: &str| {
+        format!(
+            r#"core v1
+type t0 = scoped "Buf" {{ xs: mut seq u64 }}
+type t1 = scoped "Win" {{ xs: view seq u64 }}
+sig g0 = (&mut {src}, &mut {dest}) -> ()
+inst n0 = app@1/main/f [] []
+fn f0 = n0 g0 {{
+  addr a0 = v0 : {src}
+  addr a1 = v1 : {dest}
+b0(v0: ptr(place {src}), v1: ptr(place {dest})):
+  address a0
+  address a1
+  copy a1, a0, whole{transfer}
+{refill}  return
+}}
+"#
+        )
+    };
+    assert_eq!(
+        own_refusal(&body("t0", "t0", "", "")),
+        Err(Some(RefusalKind::OwningCopy))
+    );
+    let err = wf::module(&parse(&body("t0", "t0", " lend", "")).unwrap()).unwrap_err();
+    assert!(
+        err.contains("a region buffer can only be moved whole or lent as a view"),
+        "{err}"
+    );
+    let err = wf::module(&parse(&body("t0", "t1", " lend", "")).unwrap()).unwrap_err();
+    assert!(
+        err.contains("a region buffer can only be moved whole or lent as a view"),
+        "{err}"
+    );
+    let local_body = |dest: &str, transfer: &str| {
+        format!(
+            r#"core v1
+type t0 = scoped "Buf" {{ xs: mut seq u8 }}
+type t1 = scoped "Win" {{ xs: view seq u8 }}
+sig g0 = () -> ()
+inst n0 = app@1/main/f [] []
+fn f0 = n0 g0 {{
+  slot s0 = t0
+  slot s1 = {dest}
+  addr a0 = s0 : t0
+  addr a1 = s1 : {dest}
+b0:
+  live s0
+  live s1
+  v0: u64 = const 8
+  v1: ptr(token region) = region_open
+  v2: ptr(storage seq u8), v3: u64, v4: u64 = alloc region v0 align 8 charge v0 in v1
+  v5: ptr(storage seq u8) = const 0x0
+  v6: bool = ne v2, v5
+  branch v6, b1, b2
+b1:
+  address a0
+  address a1
+  carrier a0 block v2, v0, v0
+  copy a1, a0, whole{transfer}
+  region_close v1
+  dead s1
+  dead s0
+  return
+b2:
+  region_close v1
+  dead s1
+  dead s0
+  return
+}}
+"#
+        )
+    };
+    assert_eq!(own_refusal(&local_body("t0", " move")), Ok(()));
+    assert_eq!(own_refusal(&local_body("t1", " move")), Ok(()));
+    assert_eq!(own_refusal(&local_body("t1", " lend")), Ok(()));
+}
+
+/// Guards for region buffer installs, storage takes, read-only capture calls,
+/// and region anchor signatures.
+#[test]
+pub(super) fn region_buffer_and_anchor_guards() {
+    let slice_into_buf = r#"core v1
+type t0 = scoped "Buf" { xs: mut seq u8 }
+type t1 = own "List" { xs: seq u8 }
+sig g0 = (&mut t0, &view t1) -> ()
+inst n0 = app@1/main/f [] []
+fn f0 = n0 g0 {
+  addr a0 = v0 : t0
+  addr a1 = v1 : t1
+b0(v0: ptr(place t0), v1: ptr(place t1)):
+  address a0
+  address a1
+  v2: u64 = const 0
+  carrier a0 slice a1, v2, v2
+  return
+}
+"#;
+    let err = wf::module(&parse(slice_into_buf).unwrap()).unwrap_err();
+    assert!(
+        err.contains("a region buffer requires a region block or an empty install"),
+        "{err}"
+    );
+
+    let take_buf_data = r#"core v1
+type t0 = scoped "Buf" { xs: mut seq u8 }
+sig g0 = (&mut t0) -> ()
+inst n0 = app@1/main/f [] []
+fn f0 = n0 g0 {
+  addr a0 = v0 field 0 seq data : ptr(storage seq u8)
+b0(v0: ptr(place t0)):
+  address a0
+  v1: ptr(storage seq u8) = take a0
+  return
+}
+"#;
+    assert_eq!(
+        own_refusal(take_buf_data),
+        Err(Some(RefusalKind::ForgedOwner))
+    );
+
+    let heap_into_buf = r#"core v1
+type t0 = scoped "Buf" { xs: mut seq u8 }
+sig g0 = (&mut t0) -> ()
+inst n0 = app@1/main/f [] []
+fn f0 = n0 g0 {
+  addr a0 = v0 : t0
+b0(v0: ptr(place t0)):
+  address a0
+  v1: u64 = const 8
+  v2: ptr(storage seq u8), v3: u64 = alloc for seq u8 capacity v1 align 8 charge v1
+  v4: ptr(storage seq u8) = const 0x0
+  v5: bool = ne v2, v4
+  branch v5, b1, b2
+b1:
+  carrier a0 block v2, v1, v1
+  return
+b2:
+  return
+}
+"#;
+    assert_eq!(
+        own_refusal(heap_into_buf),
+        Err(Some(RefusalKind::ForgedOwner))
+    );
+
+    let mut_call_through_view_capture = r#"core v1
+type t0 = own "Item" { n: u64 }
+pointee p0 = place t0
+type t1 = scoped "Env" { item: view ptr p0 }
+sig g0 = (&view t1) -> ()
+sig g1 = (borrow mut p0) -> ()
+inst n0 = app@1/main/f [] []
+inst n1 = app@1/main/sink [] []
+fn f0 = n0 g0 {
+  addr a0 = v0 field 0 : ptr p0
+b0(v0: ptr(place t1)):
+  address a0
+  v1: ptr p0 = read a0
+  call f1 g1 (v1)
+  return
+}
+fn f1 = n1 g1 extern
+"#;
+    assert_eq!(
+        own_refusal(mut_call_through_view_capture),
+        Err(Some(RefusalKind::WriteThroughShared))
+    );
+
+    let non_region_anchor = r#"core v1
+type t0 = scoped "W" { xs: view seq u8 }
+sig g0 = (u64) -> () dest t0 keep (result from region 0)
+inst n0 = app@1/main/f [] []
+fn f0 = n0 g0 extern
+"#;
+    assert_eq!(
+        own_refusal(non_region_anchor),
+        Err(Some(RefusalKind::BorrowEscape))
+    );
+
+    let bad_field_anchor = r#"core v1
+type t0 = scoped "W" { xs: view seq u8 }
+pointee p0 = token region
+sig g0 = (borrow view p0) -> () dest t0 keep (result field 9 from region 0)
+inst n0 = app@1/main/f [] []
+fn f0 = n0 g0 extern
+"#;
+    assert_eq!(
+        own_refusal(bad_field_anchor),
+        Err(Some(RefusalKind::BorrowEscape))
+    );
+
+    let self_input_anchor = r#"core v1
+pointee p0 = token region
+sig g0 = (borrow view p0) -> () keep (input 0 from region 0)
+inst n0 = app@1/main/f [] []
+fn f0 = n0 g0 extern
+"#;
+    assert_eq!(
+        own_refusal(self_input_anchor),
+        Err(Some(RefusalKind::BorrowEscape))
+    );
+
+    let array_lend = |elem: &str| {
+        format!(
+            r#"core v1
+type t0 = own "Row" {{ xs: array 2 {elem} }}
+sig g0 = (&view t0) -> ()
+sig g1 = (&mut t0) -> ()
+inst n0 = app@1/main/f [] []
+inst n1 = app@1/main/sink [] []
+fn f0 = n0 g0 {{
+  slot s0 = t0
+  addr a0 = v0 : t0
+  addr a1 = s0 : t0
+b0(v0: ptr(place t0)):
+  live s0
+  address a0
+  address a1
+  copy a1, a0, whole lend
+  call f1 g1 (&a1)
+  dead s0
+  return
+}}
+fn f1 = n1 g1 extern
+"#
+        )
+    };
+    assert_eq!(own_refusal(&array_lend("u64")), Ok(()));
+    assert_eq!(
+        own_refusal(&array_lend("seq u64")),
+        Err(Some(RefusalKind::WriteThroughShared))
+    );
+
+    let scoped_drop = |owned_field: &str| {
+        format!(
+            r#"core v1
+type t0 = own "List" {{ xs: seq u64 }}
+type t1 = scoped "Req" {{ input: view seq u64, owned: seq u64 }}
+sig g0 = (&view t0) -> ()
+inst n0 = app@1/main/f [] []
+fn f0 = n0 g0 {{
+  slot s0 = t1
+  addr a0 = v0 field 0 : t0
+  addr a1 = s0 field 0 : t0
+  addr a2 = s0 field 1 : t0
+  addr a3 = s0 : t1
+b0(v0: ptr(place t0)):
+  live s0
+  address a0
+  address a1
+  address a2
+  address a3
+  copy a1, a0, whole lend
+  {owned_field}
+  drop a3 t1
+  dead s0
+  return
+}}
+"#
+        )
+    };
+    assert_eq!(own_refusal(&scoped_drop("carrier a2 empty")), Ok(()));
+    assert_eq!(
+        own_refusal(&scoped_drop("copy a2, a0, whole lend")),
+        Err(Some(RefusalKind::WriteThroughShared))
+    );
+}

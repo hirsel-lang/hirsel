@@ -146,6 +146,7 @@ pub(crate) fn bound_entry_abi(
                 }),
                 logical_size: Some(0),
                 plain: true,
+                has_buffer: false,
                 drop: None,
             };
             return Ok((

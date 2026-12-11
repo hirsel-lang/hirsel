@@ -23,12 +23,7 @@ pub(super) fn print(s: &Signature) -> (String, String, String) {
             })
         )
     };
-    let from: Vec<u32> = s
-        .anchors
-        .iter()
-        .filter(|a| a.into == Held::Result)
-        .map(|a| a.from)
-        .collect();
+    let from: Vec<_> = s.result_anchors().collect();
     let held = list(&from, |k| k.to_string());
     let mut dest = match (s.dest, from.is_empty()) {
         (None, true) => String::new(),
@@ -36,16 +31,27 @@ pub(super) fn print(s: &Signature) -> (String, String, String) {
         (Some(t), true) => format!(" dest t{}", t.0),
         (Some(t), false) => format!(" dest view t{} in ({held})", t.0),
     };
-    let keeps: Vec<(u32, u32)> = s
+    let keeps: Vec<_> = s
         .anchors
         .iter()
-        .filter_map(|a| match a.into {
-            Held::Param(k) => Some((k, a.from)),
-            Held::Result => None,
+        .filter_map(|a| {
+            let mut into = match a.into {
+                Held::Param(k) => k.to_string(),
+                Held::Input(k) => format!("input {k}"),
+                Held::Result if matches!(a.from, KeptFrom::Place(_)) => return None,
+                Held::Result => "result".into(),
+            };
+            for f in &a.fields {
+                into.push_str(&format!(" field {f}"));
+            }
+            Some(match a.from {
+                KeptFrom::Place(j) => format!("{into} from {j}"),
+                KeptFrom::Region(j) => format!("{into} from region {j}"),
+            })
         })
         .collect();
     if !keeps.is_empty() {
-        dest += &format!(" keep ({})", list(&keeps, |(k, j)| format!("{k} from {j}")));
+        dest += &format!(" keep ({})", keeps.join(", "));
     }
     (params, results, dest)
 }
@@ -111,8 +117,9 @@ impl Line<'_> {
             l.expect("in")?;
             for from in l.seq("(", ")", anchor)? {
                 anchors.push(Kept {
+                    fields: vec![],
                     into: Held::Result,
-                    from,
+                    from: KeptFrom::Place(from),
                 });
             }
             Ok(())
@@ -131,16 +138,26 @@ impl Line<'_> {
             None
         };
         if l.eat("keep") {
-            for (k, from) in l.seq("(", ")", |l| {
-                let k = anchor(l)?;
+            anchors.extend(l.seq("(", ")", |l| {
+                let into = if l.eat("input") {
+                    Held::Input(anchor(l)?)
+                } else if l.eat("result") {
+                    Held::Result
+                } else {
+                    Held::Param(anchor(l)?)
+                };
+                let mut fields = Vec::new();
+                while l.eat("field") {
+                    fields.push(anchor(l)?);
+                }
                 l.expect("from")?;
-                Ok((k, anchor(l)?))
-            })? {
-                anchors.push(Kept {
-                    into: Held::Param(k),
-                    from,
-                });
-            }
+                let from = if l.eat("region") {
+                    KeptFrom::Region(anchor(l)?)
+                } else {
+                    KeptFrom::Place(anchor(l)?)
+                };
+                Ok(Kept { into, from, fields })
+            })?);
         }
         Ok(Signature {
             params,

@@ -50,19 +50,37 @@ pub(crate) fn view_target(shape: &Shape) -> Option<TypeRef> {
 pub(crate) fn view_field(inner: FieldTy) -> FieldTy {
     match inner {
         FieldTy::View(_) => inner,
+        // A view of a buffer is a view of what it holds: the same bytes, read-only.
+        FieldTy::Mut(held) => FieldTy::View(held),
         _ => FieldTy::View(Box::new(inner)),
     }
 }
 
-pub(crate) fn blob_carrier_row(shapes: &mut Vec<Row>, names: &mut ShapeNames) -> TypeId {
-    scoped_slot_row(shapes, names, "core@1/core/$blob_carrier", || {
-        (
-            "data",
-            FieldTy::View(Box::new(FieldTy::Seq(Box::new(FieldTy::Scalar(
-                Scalar::U8,
-            ))))),
-        )
-    })
+#[derive(Clone, Copy)]
+pub(crate) enum Blob {
+    View,
+    Buffer,
+}
+
+impl Blob {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::View => "core@1/core/$blob_carrier",
+            Self::Buffer => "core@1/core/$blob_buffer",
+        }
+    }
+
+    pub(crate) fn field(self) -> FieldTy {
+        let bytes = Box::new(FieldTy::Seq(Box::new(FieldTy::Scalar(Scalar::U8))));
+        match self {
+            Self::View => FieldTy::View(bytes),
+            Self::Buffer => FieldTy::Mut(bytes),
+        }
+    }
+}
+
+pub(crate) fn blob_row(shapes: &mut Vec<Row>, names: &mut ShapeNames, blob: Blob) -> TypeId {
+    scoped_slot_row(shapes, names, blob.name(), || ("data", blob.field()))
 }
 
 pub(crate) fn region_alias_row(shapes: &mut Vec<Row>, names: &mut ShapeNames, pt: PtId) -> TypeId {

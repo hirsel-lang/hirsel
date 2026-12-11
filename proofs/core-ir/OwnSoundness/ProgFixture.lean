@@ -1291,7 +1291,7 @@ def «mutable_call_checks_the_places_carried_by_block_parameters».«siblings» 
     ⟨[
     ], .other [] [⟨1, [(2, .ptr 0 ⟨[(0, 1, 0)], false⟩)], []⟩]⟩,
     ⟨[
-      ⟨[.write 3, .use 2], none, false⟩,
+      ⟨[.use 3, .write 3, .use 2], none, false⟩,
     ], .other [] []⟩,
   ]
   owned := []
@@ -4744,6 +4744,44 @@ set_option maxRecDepth 100000 in
 theorem «a_pointer_into_a_grown_carrier_is_stale».«not_grown».accepted : Accepted «a_pointer_into_a_grown_carrier_is_stale».«not_grown» :=
   ⟨«a_pointer_into_a_grown_carrier_is_stale».«not_grown».start, by decide +kernel⟩
 
+/-- `a_non_taking_word_holds_its_region_token/live_token`: accepted. -/
+def «a_non_taking_word_holds_its_region_token».«live_token» : Prog where
+  slots := 1
+  roots := 1
+  views := []
+  joins := []
+  under := fun _ => []
+  names := fun
+    | 0 => [⟨0, [(0, 0, 0)], false⟩]
+    | _ => []
+  base := fun _ => none
+  sole := fun p => [⟨0, [], false⟩].contains p
+  tracked := []
+  cells := []
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.begin 0], none, false⟩,
+      ⟨[.define 0], none, false⟩,
+      ⟨[.write 0], none, false⟩,
+      ⟨[.use 0], none, false⟩,
+      ⟨[.consume 0], none, false⟩,
+      ⟨[.dead 0], none, false⟩,
+    ], .other [] []⟩,
+  ]
+  owned := [0]
+  nulls := []
+
+/-- `solve`'s block start states. -/
+def «a_non_taking_word_holds_its_region_token».«live_token».start : Nat → Option AState := table «a_non_taking_word_holds_its_region_token».«live_token» [
+    some ⟨[], [], [], [], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «a_non_taking_word_holds_its_region_token».«live_token».accepted : Accepted «a_non_taking_word_holds_its_region_token».«live_token» :=
+  ⟨«a_non_taking_word_holds_its_region_token».«live_token».start, by decide +kernel⟩
+
 /-- `a_word_holding_a_pointer_to_a_dead_slot_is_stale/live_slot`: accepted. -/
 def «a_word_holding_a_pointer_to_a_dead_slot_is_stale».«live_slot» : Prog where
   slots := 2
@@ -5621,7 +5659,6 @@ def «a_view_carrier_dies_with_its_block».«live_view» : Prog where
     ], .other [] [⟨1, [], []⟩, ⟨2, [], []⟩]⟩,
     ⟨[
       ⟨[.write 0], none, false⟩,
-      ⟨[.write 1], none, false⟩,
       ⟨[.define 3], none, false⟩,
       ⟨[.use 1, .use 3], none, false⟩,
       ⟨[.consume 1], none, false⟩,
@@ -5646,8 +5683,8 @@ set_option maxRecDepth 100000 in
 theorem «a_view_carrier_dies_with_its_block».«live_view».accepted : Accepted «a_view_carrier_dies_with_its_block».«live_view» :=
   ⟨«a_view_carrier_dies_with_its_block».«live_view».start, by decide +kernel⟩
 
-/-- `a_view_carrier_dies_with_its_block/live_view_2`: accepted. -/
-def «a_view_carrier_dies_with_its_block».«live_view_2» : Prog where
+/-- `a_view_carrier_dies_with_its_block/write_live_buffer`: accepted. -/
+def «a_view_carrier_dies_with_its_block».«write_live_buffer» : Prog where
   slots := 1
   roots := 1
   views := []
@@ -5666,18 +5703,17 @@ def «a_view_carrier_dies_with_its_block».«live_view_2» : Prog where
   blocks := [
     ⟨[
       ⟨[.begin 0], none, false⟩,
+      ⟨[.define 3], none, false⟩,
       ⟨[.define 1], none, false⟩,
     ], .other [] [⟨1, [], []⟩, ⟨2, [], []⟩]⟩,
     ⟨[
-      ⟨[.write 0], none, false⟩,
+      ⟨[.consume 1, .write 0], none, false⟩,
       ⟨[.write 1], none, false⟩,
-      ⟨[.define 3], none, false⟩,
-      ⟨[.write 1], none, false⟩,
-      ⟨[.consume 1], none, false⟩,
       ⟨[.consume 3], none, false⟩,
       ⟨[.dead 0], none, false⟩,
     ], .other [] []⟩,
     ⟨[
+      ⟨[.consume 3], none, false⟩,
       ⟨[.dead 0], none, false⟩,
     ], .other [] []⟩,
   ]
@@ -5685,15 +5721,15 @@ def «a_view_carrier_dies_with_its_block».«live_view_2» : Prog where
   nulls := [6]
 
 /-- `solve`'s block start states. -/
-def «a_view_carrier_dies_with_its_block».«live_view_2».start : Nat → Option AState := table «a_view_carrier_dies_with_its_block».«live_view_2» [
+def «a_view_carrier_dies_with_its_block».«write_live_buffer».start : Nat → Option AState := table «a_view_carrier_dies_with_its_block».«write_live_buffer» [
     some ⟨[], [], [], [], [], []⟩,
     some ⟨[], [], [], [], [], []⟩,
     some ⟨[], [], [], [], [], []⟩,
   ]
 
 set_option maxRecDepth 100000 in
-theorem «a_view_carrier_dies_with_its_block».«live_view_2».accepted : Accepted «a_view_carrier_dies_with_its_block».«live_view_2» :=
-  ⟨«a_view_carrier_dies_with_its_block».«live_view_2».start, by decide +kernel⟩
+theorem «a_view_carrier_dies_with_its_block».«write_live_buffer».accepted : Accepted «a_view_carrier_dies_with_its_block».«write_live_buffer» :=
+  ⟨«a_view_carrier_dies_with_its_block».«write_live_buffer».start, by decide +kernel⟩
 
 /-- `a_freed_block_does_not_leave_in_a_view/leaked_out`: accepted. -/
 def «a_freed_block_does_not_leave_in_a_view».«leaked_out» : Prog where
@@ -5768,7 +5804,7 @@ def «a_region_block_dies_with_its_region».«open_region» : Prog where
       ⟨[.define 1], none, false⟩,
     ], .other [] [⟨1, [], []⟩, ⟨2, [], []⟩]⟩,
     ⟨[
-      ⟨[.write 0], none, false⟩,
+      ⟨[.consume 1, .write 0], none, false⟩,
       ⟨[.write 1], none, false⟩,
       ⟨[.use 1, .use 3], none, false⟩,
       ⟨[.consume 2], none, false⟩,
@@ -5792,6 +5828,1140 @@ def «a_region_block_dies_with_its_region».«open_region».start : Nat → Opti
 set_option maxRecDepth 100000 in
 theorem «a_region_block_dies_with_its_region».«open_region».accepted : Accepted «a_region_block_dies_with_its_region».«open_region» :=
   ⟨«a_region_block_dies_with_its_region».«open_region».start, by decide +kernel⟩
+
+/-- `a_region_allocation_keeps_its_region_when_published/anchored`: accepted. -/
+def «a_region_allocation_keeps_its_region_when_published».«anchored» : Prog where
+  slots := 1
+  roots := 4
+  views := [false, false, false]
+  joins := []
+  under := fun
+    | 0 => [⟨1, [], false⟩]
+    | 1 => [⟨2, [], false⟩]
+    | 2 => [⟨3, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨1, [], false⟩]
+    | _ => []
+  base := fun
+    | 1 => some (0, ⟨[], false⟩)
+    | _ => none
+  sole := fun p => [⟨0, [], false⟩].contains p
+  tracked := []
+  cells := []
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.begin 0], none, false⟩,
+      ⟨[.define 4], none, false⟩,
+    ], .other [] [⟨1, [], []⟩, ⟨2, [], []⟩]⟩,
+    ⟨[
+      ⟨[.consume 4, .write 1], none, false⟩,
+      ⟨[.dead 0], none, false⟩,
+    ], .other [] []⟩,
+    ⟨[
+      ⟨[.write 1], none, false⟩,
+      ⟨[.dead 0], none, false⟩,
+    ], .other [] []⟩,
+  ]
+  owned := [4]
+  nulls := [7]
+
+/-- `solve`'s block start states. -/
+def «a_region_allocation_keeps_its_region_when_published».«anchored».start : Nat → Option AState := table «a_region_allocation_keeps_its_region_when_published».«anchored» [
+    some ⟨[], [], [], [], [], []⟩,
+    some ⟨[], [], [], [], [], []⟩,
+    some ⟨[], [], [], [], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «a_region_allocation_keeps_its_region_when_published».«anchored».accepted : Accepted «a_region_allocation_keeps_its_region_when_published».«anchored» :=
+  ⟨«a_region_allocation_keeps_its_region_when_published».«anchored».start, by decide +kernel⟩
+
+/-- `a_region_allocation_keeps_its_region_when_published/replaced`: accepted. -/
+def «a_region_allocation_keeps_its_region_when_published».«replaced» : Prog where
+  slots := 1
+  roots := 4
+  views := [false, false, false]
+  joins := []
+  under := fun
+    | 0 => [⟨1, [], false⟩]
+    | 1 => [⟨2, [], false⟩]
+    | 2 => [⟨3, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨1, [], false⟩]
+    | _ => []
+  base := fun
+    | 1 => some (0, ⟨[], false⟩)
+    | _ => none
+  sole := fun p => [⟨0, [], false⟩].contains p
+  tracked := []
+  cells := []
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.begin 0], none, false⟩,
+      ⟨[.define 4], none, false⟩,
+    ], .other [] [⟨1, [], []⟩, ⟨2, [], []⟩]⟩,
+    ⟨[
+      ⟨[.consume 4, .write 1], none, false⟩,
+      ⟨[.write 1], none, false⟩,
+      ⟨[.dead 0], none, false⟩,
+    ], .other [] []⟩,
+    ⟨[
+      ⟨[.write 1], none, false⟩,
+      ⟨[.dead 0], none, false⟩,
+    ], .other [] []⟩,
+  ]
+  owned := [4]
+  nulls := [7]
+
+/-- `solve`'s block start states. -/
+def «a_region_allocation_keeps_its_region_when_published».«replaced».start : Nat → Option AState := table «a_region_allocation_keeps_its_region_when_published».«replaced» [
+    some ⟨[], [], [], [], [], []⟩,
+    some ⟨[], [], [], [], [], []⟩,
+    some ⟨[], [], [], [], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «a_region_allocation_keeps_its_region_when_published».«replaced».accepted : Accepted «a_region_allocation_keeps_its_region_when_published».«replaced» :=
+  ⟨«a_region_allocation_keeps_its_region_when_published».«replaced».start, by decide +kernel⟩
+
+/-- `a_region_allocation_keeps_its_region_when_published/anchored_2`: accepted. -/
+def «a_region_allocation_keeps_its_region_when_published».«anchored_2» : Prog where
+  slots := 1
+  roots := 4
+  views := [false, false, false]
+  joins := []
+  under := fun
+    | 0 => [⟨1, [], false⟩]
+    | 1 => [⟨2, [], false⟩]
+    | 2 => [⟨3, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨1, [], false⟩]
+    | _ => []
+  base := fun
+    | 1 => some (0, ⟨[], false⟩)
+    | _ => none
+  sole := fun p => [⟨0, [], false⟩].contains p
+  tracked := [⟨0, [], false⟩]
+  cells := [.pair ⟨0, [], false⟩ none]
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.begin 0], none, false⟩,
+      ⟨[.define 4], none, false⟩,
+    ], .other [] [⟨1, [], []⟩, ⟨2, [], []⟩]⟩,
+    ⟨[
+      ⟨[.consume 4, .write 0], none, false⟩,
+      ⟨[.use 0, .drop 0, .write 1], none, false⟩,
+      ⟨[.dead 0], none, false⟩,
+    ], .other [] []⟩,
+    ⟨[
+      ⟨[.write 1], none, false⟩,
+      ⟨[.dead 0], none, false⟩,
+    ], .other [] []⟩,
+  ]
+  owned := [4]
+  nulls := [7]
+
+/-- `solve`'s block start states. -/
+def «a_region_allocation_keeps_its_region_when_published».«anchored_2».start : Nat → Option AState := table «a_region_allocation_keeps_its_region_when_published».«anchored_2» [
+    some ⟨[3], [], [], [false], [], []⟩,
+    some ⟨[3], [], [], [false], [], []⟩,
+    some ⟨[3], [], [], [false], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «a_region_allocation_keeps_its_region_when_published».«anchored_2».accepted : Accepted «a_region_allocation_keeps_its_region_when_published».«anchored_2» :=
+  ⟨«a_region_allocation_keeps_its_region_when_published».«anchored_2».start, by decide +kernel⟩
+
+/-- `a_region_allocation_keeps_its_region_when_published/replaced_2`: accepted. -/
+def «a_region_allocation_keeps_its_region_when_published».«replaced_2» : Prog where
+  slots := 1
+  roots := 4
+  views := [false, false, false]
+  joins := []
+  under := fun
+    | 0 => [⟨1, [], false⟩]
+    | 1 => [⟨2, [], false⟩]
+    | 2 => [⟨3, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨1, [], false⟩]
+    | _ => []
+  base := fun
+    | 1 => some (0, ⟨[], false⟩)
+    | _ => none
+  sole := fun p => [⟨0, [], false⟩].contains p
+  tracked := [⟨0, [], false⟩]
+  cells := [.pair ⟨0, [], false⟩ none]
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.begin 0], none, false⟩,
+      ⟨[.define 4], none, false⟩,
+    ], .other [] [⟨1, [], []⟩, ⟨2, [], []⟩]⟩,
+    ⟨[
+      ⟨[.consume 4, .write 0], none, false⟩,
+      ⟨[.write 0], none, false⟩,
+      ⟨[.use 0, .drop 0, .write 1], none, false⟩,
+      ⟨[.dead 0], none, false⟩,
+    ], .other [] []⟩,
+    ⟨[
+      ⟨[.write 1], none, false⟩,
+      ⟨[.dead 0], none, false⟩,
+    ], .other [] []⟩,
+  ]
+  owned := [4]
+  nulls := [7]
+
+/-- `solve`'s block start states. -/
+def «a_region_allocation_keeps_its_region_when_published».«replaced_2».start : Nat → Option AState := table «a_region_allocation_keeps_its_region_when_published».«replaced_2» [
+    some ⟨[3], [], [], [false], [], []⟩,
+    some ⟨[3], [], [], [false], [], []⟩,
+    some ⟨[3], [], [], [false], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «a_region_allocation_keeps_its_region_when_published».«replaced_2».accepted : Accepted «a_region_allocation_keeps_its_region_when_published».«replaced_2» :=
+  ⟨«a_region_allocation_keeps_its_region_when_published».«replaced_2».start, by decide +kernel⟩
+
+/-- `moving_a_buffer_from_a_mut_parameter_requires_a_refill/hole`: refused at `b0`, faulting [.useAfterDrop, .danglingView]. -/
+def «moving_a_buffer_from_a_mut_parameter_requires_a_refill».«hole» : Prog where
+  slots := 1
+  roots := 2
+  views := [false]
+  joins := []
+  under := fun
+    | 0 => [⟨1, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨1, [], false⟩]
+    | 1 => [⟨0, [], false⟩]
+    | _ => []
+  base := fun
+    | 0 => some (0, ⟨[], false⟩)
+    | _ => none
+  sole := fun p => [⟨0, [], false⟩].contains p
+  tracked := [⟨1, [], false⟩]
+  cells := [.pair ⟨1, [], false⟩ none]
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.begin 0], none, false⟩,
+      ⟨[.use 0, .drop 0, .write 1], none, false⟩,
+      ⟨[.dead 0], none, false⟩,
+    ], .other [] []⟩,
+  ]
+  owned := []
+  nulls := []
+
+/-- `solve`'s block start states. -/
+def «moving_a_buffer_from_a_mut_parameter_requires_a_refill».«hole».start : Nat → Option AState := table «moving_a_buffer_from_a_mut_parameter_requires_a_refill».«hole» [
+    some ⟨[3], [], [], [false], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «moving_a_buffer_from_a_mut_parameter_requires_a_refill».«hole».refused : refuses «moving_a_buffer_from_a_mut_parameter_requires_a_refill».«hole» «moving_a_buffer_from_a_mut_parameter_requires_a_refill».«hole».start 0 = true := by
+  decide +kernel
+
+set_option maxRecDepth 100000 in
+theorem «moving_a_buffer_from_a_mut_parameter_requires_a_refill».«hole».rejected : ¬ Accepted «moving_a_buffer_from_a_mut_parameter_requires_a_refill».«hole» :=
+  rejected_of_faults (ks := [.useAfterDrop, .danglingView]) (fuel := 40) (by decide +kernel)
+
+/-- `moving_a_buffer_from_a_mut_parameter_requires_a_refill/refilled`: accepted. -/
+def «moving_a_buffer_from_a_mut_parameter_requires_a_refill».«refilled» : Prog where
+  slots := 1
+  roots := 2
+  views := [false]
+  joins := []
+  under := fun
+    | 0 => [⟨1, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨1, [], false⟩]
+    | 1 => [⟨0, [], false⟩]
+    | _ => []
+  base := fun
+    | 0 => some (0, ⟨[], false⟩)
+    | _ => none
+  sole := fun p => [⟨0, [], false⟩].contains p
+  tracked := [⟨1, [], false⟩]
+  cells := [.pair ⟨1, [], false⟩ none]
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.begin 0], none, false⟩,
+      ⟨[.use 0, .drop 0, .write 1], none, false⟩,
+      ⟨[.write 0], none, false⟩,
+      ⟨[.dead 0], none, false⟩,
+    ], .other [] []⟩,
+  ]
+  owned := []
+  nulls := []
+
+/-- `solve`'s block start states. -/
+def «moving_a_buffer_from_a_mut_parameter_requires_a_refill».«refilled».start : Nat → Option AState := table «moving_a_buffer_from_a_mut_parameter_requires_a_refill».«refilled» [
+    some ⟨[3], [], [], [false], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «moving_a_buffer_from_a_mut_parameter_requires_a_refill».«refilled».accepted : Accepted «moving_a_buffer_from_a_mut_parameter_requires_a_refill».«refilled» :=
+  ⟨«moving_a_buffer_from_a_mut_parameter_requires_a_refill».«refilled».start, by decide +kernel⟩
+
+/-- `a_failed_call_may_leave_a_region_hold_in_its_mut_argument/mut_failure_cleared`: accepted. -/
+def «a_failed_call_may_leave_a_region_hold_in_its_mut_argument».«mut_failure_cleared» : Prog where
+  slots := 0
+  roots := 2
+  views := [false, false]
+  joins := []
+  under := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨1, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨0, [], false⟩]
+    | _ => []
+  base := fun
+    | 0 => some (0, ⟨[], false⟩)
+    | _ => none
+  sole := fun _ => false
+  tracked := []
+  cells := []
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.use 0, .write 0], (some 1), false⟩,
+      ⟨[.write 0], none, false⟩,
+    ], .other [] []⟩,
+    ⟨[
+      ⟨[.write 0], none, false⟩,
+    ], .other [] []⟩,
+  ]
+  owned := []
+  nulls := []
+
+/-- `solve`'s block start states. -/
+def «a_failed_call_may_leave_a_region_hold_in_its_mut_argument».«mut_failure_cleared».start : Nat → Option AState := table «a_failed_call_may_leave_a_region_hold_in_its_mut_argument».«mut_failure_cleared» [
+    some ⟨[], [], [], [], [], []⟩,
+    some ⟨[], [], [], [], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «a_failed_call_may_leave_a_region_hold_in_its_mut_argument».«mut_failure_cleared».accepted : Accepted «a_failed_call_may_leave_a_region_hold_in_its_mut_argument».«mut_failure_cleared» :=
+  ⟨«a_failed_call_may_leave_a_region_hold_in_its_mut_argument».«mut_failure_cleared».start, by decide +kernel⟩
+
+/-- `whole_lend_result_pending_s8w_cutover/whole_lend`: accepted. -/
+def «whole_lend_result_pending_s8w_cutover».«whole_lend» : Prog where
+  slots := 0
+  roots := 3
+  views := [false, false, false]
+  joins := []
+  under := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨1, [], false⟩]
+    | 2 => [⟨2, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨1, [], false⟩]
+    | _ => []
+  base := fun
+    | 0 => some (0, ⟨[], false⟩)
+    | 1 => some (1, ⟨[], false⟩)
+    | _ => none
+  sole := fun _ => false
+  tracked := []
+  cells := []
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.use 1, .write 0], none, false⟩,
+    ], .other [] []⟩,
+  ]
+  owned := []
+  nulls := []
+
+/-- `solve`'s block start states. -/
+def «whole_lend_result_pending_s8w_cutover».«whole_lend».start : Nat → Option AState := table «whole_lend_result_pending_s8w_cutover».«whole_lend» [
+    some ⟨[], [], [], [], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «whole_lend_result_pending_s8w_cutover».«whole_lend».accepted : Accepted «whole_lend_result_pending_s8w_cutover».«whole_lend» :=
+  ⟨«whole_lend_result_pending_s8w_cutover».«whole_lend».start, by decide +kernel⟩
+
+/-- `whole_lend_result_pending_s8w_cutover/frozen`: accepted. -/
+def «whole_lend_result_pending_s8w_cutover».«frozen» : Prog where
+  slots := 0
+  roots := 3
+  views := [false, false, false]
+  joins := []
+  under := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨1, [], false⟩]
+    | 2 => [⟨2, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨1, [], false⟩]
+    | _ => []
+  base := fun
+    | 0 => some (0, ⟨[], false⟩)
+    | 1 => some (1, ⟨[], false⟩)
+    | _ => none
+  sole := fun _ => false
+  tracked := [⟨1, [], false⟩]
+  cells := [.pair ⟨1, [], false⟩ none]
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.use 1, .drop 1, .write 0], none, false⟩,
+      ⟨[.write 1], none, false⟩,
+    ], .other [] []⟩,
+  ]
+  owned := []
+  nulls := []
+
+/-- `solve`'s block start states. -/
+def «whole_lend_result_pending_s8w_cutover».«frozen».start : Nat → Option AState := table «whole_lend_result_pending_s8w_cutover».«frozen» [
+    some ⟨[3], [], [], [false], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «whole_lend_result_pending_s8w_cutover».«frozen».accepted : Accepted «whole_lend_result_pending_s8w_cutover».«frozen» :=
+  ⟨«whole_lend_result_pending_s8w_cutover».«frozen».start, by decide +kernel⟩
+
+/-- `refilling_the_result_removes_its_holder_dependency/replaced_lend`: accepted. -/
+def «refilling_the_result_removes_its_holder_dependency».«replaced_lend» : Prog where
+  slots := 0
+  roots := 3
+  views := [false, false, false]
+  joins := []
+  under := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨1, [], false⟩]
+    | 2 => [⟨2, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨1, [], false⟩]
+    | _ => []
+  base := fun
+    | 0 => some (0, ⟨[], false⟩)
+    | 1 => some (1, ⟨[], false⟩)
+    | _ => none
+  sole := fun _ => false
+  tracked := []
+  cells := []
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.use 1, .write 0], none, false⟩,
+      ⟨[.write 0], none, false⟩,
+    ], .other [] []⟩,
+  ]
+  owned := []
+  nulls := []
+
+/-- `solve`'s block start states. -/
+def «refilling_the_result_removes_its_holder_dependency».«replaced_lend».start : Nat → Option AState := table «refilling_the_result_removes_its_holder_dependency».«replaced_lend» [
+    some ⟨[], [], [], [], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «refilling_the_result_removes_its_holder_dependency».«replaced_lend».accepted : Accepted «refilling_the_result_removes_its_holder_dependency».«replaced_lend» :=
+  ⟨«refilling_the_result_removes_its_holder_dependency».«replaced_lend».start, by decide +kernel⟩
+
+/-- `a_mut_call_may_preserve_the_callers_region_hold/anchored_mut_call`: accepted. -/
+def «a_mut_call_may_preserve_the_callers_region_hold».«anchored_mut_call» : Prog where
+  slots := 0
+  roots := 3
+  views := [false, false, false]
+  joins := []
+  under := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨1, [], false⟩]
+    | 2 => [⟨2, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨0, [], false⟩]
+    | _ => []
+  base := fun
+    | 0 => some (0, ⟨[], false⟩)
+    | _ => none
+  sole := fun _ => false
+  tracked := []
+  cells := []
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.use 0, .write 0], none, false⟩,
+      ⟨[.use 0, .write 0], none, false⟩,
+    ], .other [] []⟩,
+  ]
+  owned := []
+  nulls := []
+
+/-- `solve`'s block start states. -/
+def «a_mut_call_may_preserve_the_callers_region_hold».«anchored_mut_call».start : Nat → Option AState := table «a_mut_call_may_preserve_the_callers_region_hold».«anchored_mut_call» [
+    some ⟨[], [], [], [], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «a_mut_call_may_preserve_the_callers_region_hold».«anchored_mut_call».accepted : Accepted «a_mut_call_may_preserve_the_callers_region_hold».«anchored_mut_call» :=
+  ⟨«a_mut_call_may_preserve_the_callers_region_hold».«anchored_mut_call».start, by decide +kernel⟩
+
+/-- `retagging_preserves_only_the_selected_payloads_region_hold/cleared_case_region`: accepted. -/
+def «retagging_preserves_only_the_selected_payloads_region_hold».«cleared_case_region» : Prog where
+  slots := 0
+  roots := 2
+  views := [false, false]
+  joins := []
+  under := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨1, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨0, [(1, 1, 0)], false⟩]
+    | _ => []
+  base := fun
+    | 0 => some (0, ⟨[], false⟩)
+    | 1 => some (0, ⟨[(1, 1, 0)], false⟩)
+    | _ => none
+  sole := fun _ => false
+  tracked := []
+  cells := []
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.write 0], none, false⟩,
+      ⟨[.write 1], none, false⟩,
+      ⟨[.write 0], none, false⟩,
+    ], .other [] []⟩,
+  ]
+  owned := []
+  nulls := []
+
+/-- `solve`'s block start states. -/
+def «retagging_preserves_only_the_selected_payloads_region_hold».«cleared_case_region».start : Nat → Option AState := table «retagging_preserves_only_the_selected_payloads_region_hold».«cleared_case_region» [
+    some ⟨[], [], [], [], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «retagging_preserves_only_the_selected_payloads_region_hold».«cleared_case_region».accepted : Accepted «retagging_preserves_only_the_selected_payloads_region_hold».«cleared_case_region» :=
+  ⟨«retagging_preserves_only_the_selected_payloads_region_hold».«cleared_case_region».start, by decide +kernel⟩
+
+/-- `a_buffer_transfers_its_storage_and_keeps_its_region/second_install`: refused at `b1`, faulting [.doubleConsume]. -/
+def «a_buffer_transfers_its_storage_and_keeps_its_region».«second_install» : Prog where
+  slots := 2
+  roots := 2
+  views := []
+  joins := []
+  under := fun _ => []
+  names := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨1, [], false⟩]
+    | 2 => [⟨0, [(0, 0, 0), (2, 1, 0)], false⟩]
+    | 3 => [⟨1, [(0, 0, 0), (2, 1, 0)], false⟩]
+    | _ => []
+  base := fun _ => none
+  sole := fun p => [⟨0, [], false⟩, ⟨1, [], false⟩].contains p
+  tracked := []
+  cells := []
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.begin 0], none, false⟩,
+      ⟨[.begin 1], none, false⟩,
+      ⟨[.define 1], none, false⟩,
+      ⟨[.define 2], none, false⟩,
+    ], .other [] [⟨1, [], []⟩, ⟨2, [], []⟩]⟩,
+    ⟨[
+      ⟨[.consume 2, .write 0], none, false⟩,
+      ⟨[.consume 2, .write 1], none, false⟩,
+      ⟨[.consume 1], none, false⟩,
+      ⟨[.dead 0], none, false⟩,
+      ⟨[.dead 1], none, false⟩,
+    ], .other [] []⟩,
+    ⟨[
+      ⟨[.consume 1], none, false⟩,
+      ⟨[.dead 0], none, false⟩,
+      ⟨[.dead 1], none, false⟩,
+    ], .other [] []⟩,
+  ]
+  owned := [1, 2]
+  nulls := [5]
+
+/-- `solve`'s block start states. -/
+def «a_buffer_transfers_its_storage_and_keeps_its_region».«second_install».start : Nat → Option AState := table «a_buffer_transfers_its_storage_and_keeps_its_region».«second_install» [
+    some ⟨[], [], [], [], [], []⟩,
+    some ⟨[], [], [], [], [], []⟩,
+    some ⟨[], [], [], [], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «a_buffer_transfers_its_storage_and_keeps_its_region».«second_install».refused : refuses «a_buffer_transfers_its_storage_and_keeps_its_region».«second_install» «a_buffer_transfers_its_storage_and_keeps_its_region».«second_install».start 1 = true := by
+  decide +kernel
+
+set_option maxRecDepth 100000 in
+theorem «a_buffer_transfers_its_storage_and_keeps_its_region».«second_install».rejected : ¬ Accepted «a_buffer_transfers_its_storage_and_keeps_its_region».«second_install» :=
+  rejected_of_faults (ks := [.doubleConsume]) (fuel := 40) (by decide +kernel)
+
+/-- `a_buffer_transfers_its_storage_and_keeps_its_region/new_holder`: accepted. -/
+def «a_buffer_transfers_its_storage_and_keeps_its_region».«new_holder» : Prog where
+  slots := 2
+  roots := 2
+  views := []
+  joins := []
+  under := fun _ => []
+  names := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨1, [], false⟩]
+    | 2 => [⟨0, [(0, 0, 0), (2, 1, 0)], false⟩]
+    | 3 => [⟨1, [(0, 0, 0), (2, 1, 0)], false⟩]
+    | _ => []
+  base := fun _ => none
+  sole := fun p => [⟨0, [], false⟩, ⟨1, [], false⟩].contains p
+  tracked := [⟨0, [], false⟩]
+  cells := [.pair ⟨0, [], false⟩ none]
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.begin 0], none, false⟩,
+      ⟨[.begin 1], none, false⟩,
+      ⟨[.define 1], none, false⟩,
+      ⟨[.define 2], none, false⟩,
+    ], .other [] [⟨1, [], []⟩, ⟨2, [], []⟩]⟩,
+    ⟨[
+      ⟨[.consume 2, .write 0], none, false⟩,
+      ⟨[.use 0, .drop 0, .write 1], none, false⟩,
+      ⟨[.use 3], none, false⟩,
+      ⟨[.consume 1], none, false⟩,
+      ⟨[.dead 0], none, false⟩,
+      ⟨[.dead 1], none, false⟩,
+    ], .other [] []⟩,
+    ⟨[
+      ⟨[.consume 1], none, false⟩,
+      ⟨[.dead 0], none, false⟩,
+      ⟨[.dead 1], none, false⟩,
+    ], .other [] []⟩,
+  ]
+  owned := [1, 2]
+  nulls := [5]
+
+/-- `solve`'s block start states. -/
+def «a_buffer_transfers_its_storage_and_keeps_its_region».«new_holder».start : Nat → Option AState := table «a_buffer_transfers_its_storage_and_keeps_its_region».«new_holder» [
+    some ⟨[3], [], [], [false], [], []⟩,
+    some ⟨[3], [], [], [false], [], []⟩,
+    some ⟨[3], [], [], [false], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «a_buffer_transfers_its_storage_and_keeps_its_region».«new_holder».accepted : Accepted «a_buffer_transfers_its_storage_and_keeps_its_region».«new_holder» :=
+  ⟨«a_buffer_transfers_its_storage_and_keeps_its_region».«new_holder».start, by decide +kernel⟩
+
+/-- `a_buffer_transfers_its_storage_and_keeps_its_region/moved`: refused at `b1`, faulting [.useAfterDrop, .danglingView]. -/
+def «a_buffer_transfers_its_storage_and_keeps_its_region».«moved» : Prog where
+  slots := 2
+  roots := 2
+  views := []
+  joins := []
+  under := fun _ => []
+  names := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨1, [], false⟩]
+    | 2 => [⟨0, [(0, 0, 0), (2, 1, 0)], false⟩]
+    | 3 => [⟨1, [(0, 0, 0), (2, 1, 0)], false⟩]
+    | _ => []
+  base := fun _ => none
+  sole := fun p => [⟨0, [], false⟩, ⟨1, [], false⟩].contains p
+  tracked := [⟨0, [], false⟩]
+  cells := [.pair ⟨0, [], false⟩ none]
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.begin 0], none, false⟩,
+      ⟨[.begin 1], none, false⟩,
+      ⟨[.define 1], none, false⟩,
+      ⟨[.define 2], none, false⟩,
+    ], .other [] [⟨1, [], []⟩, ⟨2, [], []⟩]⟩,
+    ⟨[
+      ⟨[.consume 2, .write 0], none, false⟩,
+      ⟨[.use 0, .drop 0, .write 1], none, false⟩,
+      ⟨[.use 2], none, false⟩,
+      ⟨[.consume 1], none, false⟩,
+      ⟨[.dead 0], none, false⟩,
+      ⟨[.dead 1], none, false⟩,
+    ], .other [] []⟩,
+    ⟨[
+      ⟨[.consume 1], none, false⟩,
+      ⟨[.dead 0], none, false⟩,
+      ⟨[.dead 1], none, false⟩,
+    ], .other [] []⟩,
+  ]
+  owned := [1, 2]
+  nulls := [5]
+
+/-- `solve`'s block start states. -/
+def «a_buffer_transfers_its_storage_and_keeps_its_region».«moved».start : Nat → Option AState := table «a_buffer_transfers_its_storage_and_keeps_its_region».«moved» [
+    some ⟨[3], [], [], [false], [], []⟩,
+    some ⟨[3], [], [], [false], [], []⟩,
+    some ⟨[3], [], [], [false], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «a_buffer_transfers_its_storage_and_keeps_its_region».«moved».refused : refuses «a_buffer_transfers_its_storage_and_keeps_its_region».«moved» «a_buffer_transfers_its_storage_and_keeps_its_region».«moved».start 1 = true := by
+  decide +kernel
+
+set_option maxRecDepth 100000 in
+theorem «a_buffer_transfers_its_storage_and_keeps_its_region».«moved».rejected : ¬ Accepted «a_buffer_transfers_its_storage_and_keeps_its_region».«moved» :=
+  rejected_of_faults (ks := [.useAfterDrop, .danglingView]) (fuel := 40) (by decide +kernel)
+
+/-- `a_buffer_transfers_its_storage_and_keeps_its_region/new_holder_2`: accepted. -/
+def «a_buffer_transfers_its_storage_and_keeps_its_region».«new_holder_2» : Prog where
+  slots := 2
+  roots := 2
+  views := []
+  joins := []
+  under := fun _ => []
+  names := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨1, [], false⟩]
+    | 2 => [⟨0, [(0, 0, 0), (2, 1, 0)], false⟩]
+    | 3 => [⟨1, [(0, 0, 0), (2, 1, 0)], false⟩]
+    | _ => []
+  base := fun _ => none
+  sole := fun p => [⟨0, [], false⟩, ⟨1, [], false⟩].contains p
+  tracked := [⟨0, [], false⟩]
+  cells := [.pair ⟨0, [], false⟩ none]
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.begin 0], none, false⟩,
+      ⟨[.begin 1], none, false⟩,
+      ⟨[.define 1], none, false⟩,
+      ⟨[.define 2], none, false⟩,
+    ], .other [] [⟨1, [], []⟩, ⟨2, [], []⟩]⟩,
+    ⟨[
+      ⟨[.consume 2, .write 0], none, false⟩,
+      ⟨[.use 0, .drop 0, .write 1], none, false⟩,
+      ⟨[.use 3], none, false⟩,
+      ⟨[.consume 1], none, false⟩,
+      ⟨[.dead 0], none, false⟩,
+      ⟨[.dead 1], none, false⟩,
+    ], .other [] []⟩,
+    ⟨[
+      ⟨[.consume 1], none, false⟩,
+      ⟨[.dead 0], none, false⟩,
+      ⟨[.dead 1], none, false⟩,
+    ], .other [] []⟩,
+  ]
+  owned := [1, 2]
+  nulls := [5]
+
+/-- `solve`'s block start states. -/
+def «a_buffer_transfers_its_storage_and_keeps_its_region».«new_holder_2».start : Nat → Option AState := table «a_buffer_transfers_its_storage_and_keeps_its_region».«new_holder_2» [
+    some ⟨[3], [], [], [false], [], []⟩,
+    some ⟨[3], [], [], [false], [], []⟩,
+    some ⟨[3], [], [], [false], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «a_buffer_transfers_its_storage_and_keeps_its_region».«new_holder_2».accepted : Accepted «a_buffer_transfers_its_storage_and_keeps_its_region».«new_holder_2» :=
+  ⟨«a_buffer_transfers_its_storage_and_keeps_its_region».«new_holder_2».start, by decide +kernel⟩
+
+/-- `a_buffer_transfers_its_storage_and_keeps_its_region/moved_2`: refused at `b1`, faulting [.useAfterDrop, .danglingView]. -/
+def «a_buffer_transfers_its_storage_and_keeps_its_region».«moved_2» : Prog where
+  slots := 2
+  roots := 2
+  views := []
+  joins := []
+  under := fun _ => []
+  names := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨1, [], false⟩]
+    | 2 => [⟨0, [(0, 0, 0), (2, 1, 0)], false⟩]
+    | 3 => [⟨1, [(0, 0, 0), (2, 1, 0)], false⟩]
+    | _ => []
+  base := fun _ => none
+  sole := fun p => [⟨0, [], false⟩, ⟨1, [], false⟩].contains p
+  tracked := [⟨0, [], false⟩]
+  cells := [.pair ⟨0, [], false⟩ none]
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.begin 0], none, false⟩,
+      ⟨[.begin 1], none, false⟩,
+      ⟨[.define 1], none, false⟩,
+      ⟨[.define 2], none, false⟩,
+    ], .other [] [⟨1, [], []⟩, ⟨2, [], []⟩]⟩,
+    ⟨[
+      ⟨[.consume 2, .write 0], none, false⟩,
+      ⟨[.use 0, .drop 0, .write 1], none, false⟩,
+      ⟨[.use 2], none, false⟩,
+      ⟨[.consume 1], none, false⟩,
+      ⟨[.dead 0], none, false⟩,
+      ⟨[.dead 1], none, false⟩,
+    ], .other [] []⟩,
+    ⟨[
+      ⟨[.consume 1], none, false⟩,
+      ⟨[.dead 0], none, false⟩,
+      ⟨[.dead 1], none, false⟩,
+    ], .other [] []⟩,
+  ]
+  owned := [1, 2]
+  nulls := [5]
+
+/-- `solve`'s block start states. -/
+def «a_buffer_transfers_its_storage_and_keeps_its_region».«moved_2».start : Nat → Option AState := table «a_buffer_transfers_its_storage_and_keeps_its_region».«moved_2» [
+    some ⟨[3], [], [], [false], [], []⟩,
+    some ⟨[3], [], [], [false], [], []⟩,
+    some ⟨[3], [], [], [false], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «a_buffer_transfers_its_storage_and_keeps_its_region».«moved_2».refused : refuses «a_buffer_transfers_its_storage_and_keeps_its_region».«moved_2» «a_buffer_transfers_its_storage_and_keeps_its_region».«moved_2».start 1 = true := by
+  decide +kernel
+
+set_option maxRecDepth 100000 in
+theorem «a_buffer_transfers_its_storage_and_keeps_its_region».«moved_2».rejected : ¬ Accepted «a_buffer_transfers_its_storage_and_keeps_its_region».«moved_2» :=
+  rejected_of_faults (ks := [.useAfterDrop, .danglingView]) (fuel := 40) (by decide +kernel)
+
+/-- `forwarding_a_spilled_region_requires_its_actual_anchor/forward_region`: accepted. -/
+def «forwarding_a_spilled_region_requires_its_actual_anchor».«forward_region» : Prog where
+  slots := 1
+  roots := 4
+  views := [false, false, false]
+  joins := []
+  under := fun
+    | 0 => [⟨1, [], false⟩]
+    | 1 => [⟨2, [], false⟩]
+    | 2 => [⟨3, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨1, [], false⟩]
+    | _ => []
+  base := fun
+    | 1 => some (0, ⟨[], false⟩)
+    | _ => none
+  sole := fun _ => false
+  tracked := []
+  cells := []
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.begin 0], none, false⟩,
+      ⟨[.write 0], none, false⟩,
+      ⟨[.use 0], none, false⟩,
+      ⟨[.write 1], none, false⟩,
+      ⟨[.dead 0], none, false⟩,
+    ], .other [] []⟩,
+  ]
+  owned := []
+  nulls := []
+
+/-- `solve`'s block start states. -/
+def «forwarding_a_spilled_region_requires_its_actual_anchor».«forward_region».start : Nat → Option AState := table «forwarding_a_spilled_region_requires_its_actual_anchor».«forward_region» [
+    some ⟨[], [], [], [], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «forwarding_a_spilled_region_requires_its_actual_anchor».«forward_region».accepted : Accepted «forwarding_a_spilled_region_requires_its_actual_anchor».«forward_region» :=
+  ⟨«forwarding_a_spilled_region_requires_its_actual_anchor».«forward_region».start, by decide +kernel⟩
+
+/-- `forwarding_a_spilled_region_requires_its_actual_anchor/forward_region_2`: accepted. -/
+def «forwarding_a_spilled_region_requires_its_actual_anchor».«forward_region_2» : Prog where
+  slots := 1
+  roots := 4
+  views := [false, false, false]
+  joins := []
+  under := fun
+    | 0 => [⟨1, [], false⟩]
+    | 1 => [⟨2, [], false⟩]
+    | 2 => [⟨3, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨1, [], false⟩]
+    | _ => []
+  base := fun
+    | 1 => some (0, ⟨[], false⟩)
+    | _ => none
+  sole := fun _ => false
+  tracked := []
+  cells := []
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.begin 0], none, false⟩,
+      ⟨[.write 0], none, false⟩,
+      ⟨[.write 0], none, false⟩,
+      ⟨[.use 0], none, false⟩,
+      ⟨[.write 1], none, false⟩,
+      ⟨[.dead 0], none, false⟩,
+    ], .other [] []⟩,
+  ]
+  owned := []
+  nulls := []
+
+/-- `solve`'s block start states. -/
+def «forwarding_a_spilled_region_requires_its_actual_anchor».«forward_region_2».start : Nat → Option AState := table «forwarding_a_spilled_region_requires_its_actual_anchor».«forward_region_2» [
+    some ⟨[], [], [], [], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «forwarding_a_spilled_region_requires_its_actual_anchor».«forward_region_2».accepted : Accepted «forwarding_a_spilled_region_requires_its_actual_anchor».«forward_region_2» :=
+  ⟨«forwarding_a_spilled_region_requires_its_actual_anchor».«forward_region_2».start, by decide +kernel⟩
+
+/-- `a_region_result_field_only_publishes_the_declared_hold/left_field`: accepted. -/
+def «a_region_result_field_only_publishes_the_declared_hold».«left_field» : Prog where
+  slots := 0
+  roots := 2
+  views := [false, false]
+  joins := []
+  under := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨1, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨0, [(0, 0, 0)], false⟩]
+    | 1 => [⟨0, [(0, 1, 0)], false⟩]
+    | _ => []
+  base := fun
+    | 0 => some (0, ⟨[(0, 0, 0)], false⟩)
+    | 1 => some (0, ⟨[(0, 1, 0)], false⟩)
+    | _ => none
+  sole := fun _ => false
+  tracked := []
+  cells := []
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.write 0], none, false⟩,
+      ⟨[.write 1], none, false⟩,
+    ], .other [] []⟩,
+  ]
+  owned := []
+  nulls := []
+
+/-- `solve`'s block start states. -/
+def «a_region_result_field_only_publishes_the_declared_hold».«left_field».start : Nat → Option AState := table «a_region_result_field_only_publishes_the_declared_hold».«left_field» [
+    some ⟨[], [], [], [], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «a_region_result_field_only_publishes_the_declared_hold».«left_field».accepted : Accepted «a_region_result_field_only_publishes_the_declared_hold».«left_field» :=
+  ⟨«a_region_result_field_only_publishes_the_declared_hold».«left_field».start, by decide +kernel⟩
+
+/-- `captured_pointer_permissions_follow_the_word_through_a_join/mut_capture`: accepted. -/
+def «captured_pointer_permissions_follow_the_word_through_a_join».«mut_capture» : Prog where
+  slots := 0
+  roots := 1
+  views := [false]
+  joins := []
+  under := fun
+    | 0 => [⟨0, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨0, [(0, 0, 0)], false⟩]
+    | _ => []
+  base := fun
+    | 0 => some (0, ⟨[(0, 0, 0)], false⟩)
+    | 1 => some (2, ⟨[], false⟩)
+    | _ => none
+  sole := fun _ => false
+  tracked := []
+  cells := []
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.use 0], none, false⟩,
+    ], .other [] [⟨1, [(2, .none)], []⟩]⟩,
+    ⟨[
+      ⟨[.write 1], none, false⟩,
+    ], .other [] []⟩,
+  ]
+  owned := []
+  nulls := []
+
+/-- `solve`'s block start states. -/
+def «captured_pointer_permissions_follow_the_word_through_a_join».«mut_capture».start : Nat → Option AState := table «captured_pointer_permissions_follow_the_word_through_a_join».«mut_capture» [
+    some ⟨[], [], [], [], [], []⟩,
+    some ⟨[], [], [], [], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «captured_pointer_permissions_follow_the_word_through_a_join».«mut_capture».accepted : Accepted «captured_pointer_permissions_follow_the_word_through_a_join».«mut_capture» :=
+  ⟨«captured_pointer_permissions_follow_the_word_through_a_join».«mut_capture».start, by decide +kernel⟩
+
+/-- `forwarding_a_parameter_buffer_requires_its_region_witness/actual_region`: accepted. -/
+def «forwarding_a_parameter_buffer_requires_its_region_witness».«actual_region» : Prog where
+  slots := 0
+  roots := 3
+  views := [false, false, false]
+  joins := []
+  under := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨1, [], false⟩]
+    | 2 => [⟨2, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨2, [], false⟩]
+    | 1 => [⟨0, [], false⟩]
+    | _ => []
+  base := fun
+    | 0 => some (2, ⟨[], false⟩)
+    | 1 => some (0, ⟨[], false⟩)
+    | _ => none
+  sole := fun _ => false
+  tracked := [⟨2, [], false⟩]
+  cells := [.pair ⟨2, [], false⟩ none]
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.use 0, .drop 0, .write 1], none, false⟩,
+      ⟨[.write 0], none, false⟩,
+    ], .other [] []⟩,
+  ]
+  owned := []
+  nulls := []
+
+/-- `solve`'s block start states. -/
+def «forwarding_a_parameter_buffer_requires_its_region_witness».«actual_region».start : Nat → Option AState := table «forwarding_a_parameter_buffer_requires_its_region_witness».«actual_region» [
+    some ⟨[3], [], [], [false], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «forwarding_a_parameter_buffer_requires_its_region_witness».«actual_region».accepted : Accepted «forwarding_a_parameter_buffer_requires_its_region_witness».«actual_region» :=
+  ⟨«forwarding_a_parameter_buffer_requires_its_region_witness».«actual_region».start, by decide +kernel⟩
+
+/-- `forwarding_a_parameter_buffer_requires_its_region_witness/other_region`: accepted. `wf::module` refuses it beside the analysis: f0: b1: the argument holds storage from a different region witness -/
+def «forwarding_a_parameter_buffer_requires_its_region_witness».«other_region» : Prog where
+  slots := 0
+  roots := 3
+  views := [false, false, false]
+  joins := []
+  under := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨1, [], false⟩]
+    | 2 => [⟨2, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨2, [], false⟩]
+    | 1 => [⟨0, [], false⟩]
+    | _ => []
+  base := fun
+    | 0 => some (2, ⟨[], false⟩)
+    | 1 => some (0, ⟨[], false⟩)
+    | _ => none
+  sole := fun _ => false
+  tracked := [⟨2, [], false⟩]
+  cells := [.pair ⟨2, [], false⟩ none]
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.use 0, .drop 0, .write 1], none, false⟩,
+      ⟨[.write 0], none, false⟩,
+    ], .other [] []⟩,
+  ]
+  owned := []
+  nulls := []
+
+/-- `solve`'s block start states. -/
+def «forwarding_a_parameter_buffer_requires_its_region_witness».«other_region».start : Nat → Option AState := table «forwarding_a_parameter_buffer_requires_its_region_witness».«other_region» [
+    some ⟨[3], [], [], [false], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «forwarding_a_parameter_buffer_requires_its_region_witness».«other_region».accepted : Accepted «forwarding_a_parameter_buffer_requires_its_region_witness».«other_region» :=
+  ⟨«forwarding_a_parameter_buffer_requires_its_region_witness».«other_region».start, by decide +kernel⟩
+
+/-- `a_lend_copy_of_a_view_is_shared_until_it_is_refilled/replaced_list`: accepted. -/
+def «a_lend_copy_of_a_view_is_shared_until_it_is_refilled».«replaced_list» : Prog where
+  slots := 0
+  roots := 2
+  views := [true, false]
+  joins := []
+  under := fun
+    | 0 => [⟨0, [], false⟩]
+    | 1 => [⟨1, [], false⟩]
+    | _ => []
+  names := fun
+    | 0 => [⟨1, [(0, 0, 0), (2, 1, 0)], false⟩]
+    | 5 => [⟨1, [(0, 0, 0)], false⟩]
+    | 2 => [⟨0, [], false⟩]
+    | 3 => [⟨1, [], false⟩]
+    | _ => []
+  base := fun
+    | 0 => some (1, ⟨[(0, 0, 0), (2, 1, 0)], false⟩)
+    | 5 => some (1, ⟨[(0, 0, 0)], false⟩)
+    | 2 => some (0, ⟨[], false⟩)
+    | 3 => some (1, ⟨[], false⟩)
+    | _ => none
+  sole := fun _ => false
+  tracked := []
+  cells := []
+  borrows := []
+  reads := []
+  blocks := [
+    ⟨[
+      ⟨[.use 2, .write 3], none, false⟩,
+      ⟨[.write 3], none, false⟩,
+      ⟨[.use 0], none, false⟩,
+    ], .other [] [⟨1, [], []⟩, ⟨2, [], []⟩]⟩,
+    ⟨[
+      ⟨[.use 1, .use 5], none, false⟩,
+      ⟨[.write 1], none, false⟩,
+    ], .other [] []⟩,
+    ⟨[
+    ], .other [] []⟩,
+  ]
+  owned := []
+  nulls := []
+
+/-- `solve`'s block start states. -/
+def «a_lend_copy_of_a_view_is_shared_until_it_is_refilled».«replaced_list».start : Nat → Option AState := table «a_lend_copy_of_a_view_is_shared_until_it_is_refilled».«replaced_list» [
+    some ⟨[], [], [], [], [], []⟩,
+    some ⟨[], [], [], [], [], []⟩,
+    some ⟨[], [], [], [], [], []⟩,
+  ]
+
+set_option maxRecDepth 100000 in
+theorem «a_lend_copy_of_a_view_is_shared_until_it_is_refilled».«replaced_list».accepted : Accepted «a_lend_copy_of_a_view_is_shared_until_it_is_refilled».«replaced_list» :=
+  ⟨«a_lend_copy_of_a_view_is_shared_until_it_is_refilled».«replaced_list».start, by decide +kernel⟩
 
 /-- `ownership_refuses_to_drop_a_copy_of_a_view_payload/view_payload_copy`: refused at `b1`: a view-derived place's drop. -/
 def «ownership_refuses_to_drop_a_copy_of_a_view_payload».«view_payload_copy» : Prog where
@@ -6429,18 +7599,47 @@ theorem «a_drop_through_a_join_reads_what_the_join_is_bound_to».«rewritten».
 * `a_write_of_an_exclusive_place_keeps_an_entry_live/own_bytes`: tracks no place, so the analysis checks nothing
 * `a_borrow_of_a_dropped_box_is_stale/dropped_box`: refused by a check the model does not have: b0: v1: a borrow used where its place may have died
 * `a_pointer_into_a_grown_carrier_is_stale/grown`: refused by a check the model does not have: b1: v5: a borrow used where its place may have died
+* `a_non_taking_word_holds_its_region_token/closed_token`: refused by a check the model does not have: b0: a0: reads a word that may hold a stale borrow
 * `a_word_holding_a_pointer_to_a_dead_slot_is_stale/dead_slot`: refused by a check the model does not have: b0: a1: reads a word that may hold a stale borrow
 * `a_pointer_to_an_overwritten_case_field_is_stale/other_case`: refused by a check the model does not have: b0: v1: a borrow used where its place may have died
 * `a_pointer_to_an_overwritten_case_field_is_stale/boxed_other_case`: refused by a check the model does not have: b1: v2: a borrow used where its place may have died
 * `a_counted_payload_written_without_try_unwrap_is_shared/unchecked`: refused by a check the model does not have: b0: a1: a counted payload whose node may have another holder
 * `a_counted_payload_shared_after_try_unwrap_is_shared/shared_again`: refused by a check the model does not have: b1: a1: a counted payload whose node may have another holder
-* `a_pointer_read_from_a_view_is_not_written_through/view_write`: refused by a check the model does not have: b0: a1: writes through a borrow of a view parameter
+* `a_pointer_read_from_a_view_is_not_written_through/view_write`: refused by a check the model does not have: b0: a1: writes through shared storage
 * `a_lent_copy_of_a_given_up_box_is_stale/freed_source`: refused by a check the model does not have: b0: a3: reads a word that may hold a stale borrow
 * `a_walk_through_a_borrow_to_a_dropped_field_is_refused/dropped_field`: refused by a check the model does not have: b0: a3: reaches through a borrow a place that may be dropped
 * `a_view_carrier_dies_with_its_block/freed_view`: refused by a check the model does not have: b1: a1: reads a word that may hold a stale borrow
-* `a_view_carrier_dies_with_its_block/freed_view_2`: refused by a check the model does not have: b1: a1: writes through a word that may hold a stale borrow
+* `a_view_carrier_dies_with_its_block/write_live_view`: refused by a check the model does not have: b1: a1: writes through shared storage
+* `a_view_carrier_dies_with_its_block/write_closed_buffer`: refused by a check the model does not have: b1: a1: writes through a word that may hold a stale borrow
 * `a_freed_block_does_not_leave_in_a_view/freed_out`: refused by a check the model does not have: b1: leaves a view of a block given up in a place the caller keeps
 * `a_region_block_dies_with_its_region/closed_region`: refused by a check the model does not have: b1: a1: reads a word that may hold a stale borrow
+* `a_region_allocation_keeps_its_region_when_published/wrong_region`: refused by a check the model does not have: b1: leaves a region hold in a caller's place without its region anchor
+* `a_region_allocation_keeps_its_region_when_published/wrong_region_2`: refused by a check the model does not have: b1: leaves a region hold in a caller's place without its region anchor
+* `a_region_allocation_keeps_its_region_when_published/wrong_region_3`: refused by a check the model does not have: b1: leaves a region hold in a caller's place without its region anchor
+* `a_region_allocation_keeps_its_region_when_published/wrong_region_4`: refused by a check the model does not have: b1: leaves a region hold in a caller's place without its region anchor
+* `a_failed_call_may_leave_a_region_hold_in_its_mut_argument/mut_failure`: refused by a check the model does not have: b1: leaves a region hold in a caller's place without its region anchor
+* `a_mut_call_may_preserve_the_callers_region_hold/mut_call`: refused by a check the model does not have: b0: leaves a region hold in a caller's place without its region anchor
+* `retagging_preserves_only_the_selected_payloads_region_hold/same_case_region`: refused by a check the model does not have: b0: leaves a region hold in a caller's place without its region anchor
+* `a_buffer_transfers_its_storage_and_keeps_its_region/closed`: refused by a check the model does not have: b1: a3: reads a word that may hold a stale borrow
+* `a_buffer_transfers_its_storage_and_keeps_its_region/second_install_2`: refused by a check the model does not have: b1: v2: used where it may be consumed
+* `a_buffer_transfers_its_storage_and_keeps_its_region/closed_2`: refused by a check the model does not have: b1: a3: reads a word that may hold a stale borrow
+* `a_buffer_transfers_its_storage_and_keeps_its_region/plain`: refused before the analysis has tables: a0: a plain copy of owning bytes
+* `forwarding_a_spilled_region_requires_its_actual_anchor/wrong_forwarded_region`: refused by a check the model does not have: b0: leaves a region hold in a caller's place without its region anchor
+* `forwarding_a_spilled_region_requires_its_actual_anchor/wrong_forwarded_region_2`: refused by a check the model does not have: b0: leaves a region hold in a caller's place without its region anchor
+* `a_region_result_field_only_publishes_the_declared_hold/wrong_field`: refused by a check the model does not have: b0: leaves a region hold in a caller's place without its region anchor
+* `captured_pointer_permissions_follow_the_word_through_a_join/view_capture`: refused by a check the model does not have: b1: a1: writes through shared storage
+* `an_unbound_input_buffer_cannot_be_frozen_into_an_unrelated_region/unrelated_witness`: refused by a check the model does not have: b0: leaves a region hold in a caller's place without its region anchor
+* `an_unbound_input_buffer_cannot_be_frozen_into_an_unrelated_region/unrelated_witness_2`: refused by a check the model does not have: b0: leaves a region hold in a caller's place without its region anchor
+* `forwarding_a_parameter_buffer_requires_its_region_witness/frame_actual_region`: more than one function checks its borrows
+* `forwarding_a_parameter_buffer_requires_its_region_witness/frame_other_region`: more than one function checks its borrows
+* `forwarding_a_parameter_buffer_requires_its_region_witness/frame_unbound_region`: more than one function checks its borrows
+* `a_view_parameters_storage_is_not_written/mut_list`: tracks no place, so the analysis checks nothing
+* `a_view_parameters_storage_is_not_written/view_list`: refused by a check the model does not have: b1: a1: writes through shared storage
+* `a_view_parameters_storage_is_not_written/mut_list_2`: tracks no place, so the analysis checks nothing
+* `a_view_parameters_storage_is_not_written/view_list_2`: refused by a check the model does not have: b1: a1: writes through shared storage
+* `a_view_in_a_mut_place_is_not_written_through/mutable_place`: refused by a check the model does not have: b1: a1: writes through shared storage
+* `a_view_in_a_mut_place_is_not_written_through/mutable_place_2`: tracks no place, so the analysis checks nothing
+* `a_lend_copy_of_a_view_is_shared_until_it_is_refilled/lent_list`: refused by a check the model does not have: b1: a1: writes through shared storage
 * `mutable_call_compares_byte_windows_of_one_record/apart`: names byte windows; the model's places overlap by prefix only
 * `mutable_call_compares_byte_windows_of_one_record/shared`: refused before the analysis has tables: v2: a mut place overlaps argument 1
 * `mutable_call_compares_byte_windows_of_one_record/shared_2`: refused before the analysis has tables: v2: a mut place overlaps argument 1
@@ -6642,6 +7841,7 @@ theorem verdicts :
     ¬ Accepted «ownership_drops_a_field_handed_on_through_a_second_join_alone».«either» ∧
     Accepted «a_borrow_of_a_dropped_box_is_stale».«live_box» ∧
     Accepted «a_pointer_into_a_grown_carrier_is_stale».«not_grown» ∧
+    Accepted «a_non_taking_word_holds_its_region_token».«live_token» ∧
     Accepted «a_word_holding_a_pointer_to_a_dead_slot_is_stale».«live_slot» ∧
     Accepted «a_word_holding_a_pointer_to_a_dead_slot_is_stale».«rewritten_word» ∧
     refuses «a_word_holding_a_pointer_to_a_dead_slot_is_stale».«dead_pointer» «a_word_holding_a_pointer_to_a_dead_slot_is_stale».«dead_pointer».start 0 = true ∧
@@ -6665,9 +7865,37 @@ theorem verdicts :
     ¬ Accepted «a_pointer_into_a_freed_block_is_stale».«given_block» ∧
     Accepted «a_pointer_into_a_freed_block_is_stale».«given_live» ∧
     Accepted «a_view_carrier_dies_with_its_block».«live_view» ∧
-    Accepted «a_view_carrier_dies_with_its_block».«live_view_2» ∧
+    Accepted «a_view_carrier_dies_with_its_block».«write_live_buffer» ∧
     Accepted «a_freed_block_does_not_leave_in_a_view».«leaked_out» ∧
     Accepted «a_region_block_dies_with_its_region».«open_region» ∧
+    Accepted «a_region_allocation_keeps_its_region_when_published».«anchored» ∧
+    Accepted «a_region_allocation_keeps_its_region_when_published».«replaced» ∧
+    Accepted «a_region_allocation_keeps_its_region_when_published».«anchored_2» ∧
+    Accepted «a_region_allocation_keeps_its_region_when_published».«replaced_2» ∧
+    refuses «moving_a_buffer_from_a_mut_parameter_requires_a_refill».«hole» «moving_a_buffer_from_a_mut_parameter_requires_a_refill».«hole».start 0 = true ∧
+    ¬ Accepted «moving_a_buffer_from_a_mut_parameter_requires_a_refill».«hole» ∧
+    Accepted «moving_a_buffer_from_a_mut_parameter_requires_a_refill».«refilled» ∧
+    Accepted «a_failed_call_may_leave_a_region_hold_in_its_mut_argument».«mut_failure_cleared» ∧
+    Accepted «whole_lend_result_pending_s8w_cutover».«whole_lend» ∧
+    Accepted «whole_lend_result_pending_s8w_cutover».«frozen» ∧
+    Accepted «refilling_the_result_removes_its_holder_dependency».«replaced_lend» ∧
+    Accepted «a_mut_call_may_preserve_the_callers_region_hold».«anchored_mut_call» ∧
+    Accepted «retagging_preserves_only_the_selected_payloads_region_hold».«cleared_case_region» ∧
+    refuses «a_buffer_transfers_its_storage_and_keeps_its_region».«second_install» «a_buffer_transfers_its_storage_and_keeps_its_region».«second_install».start 1 = true ∧
+    ¬ Accepted «a_buffer_transfers_its_storage_and_keeps_its_region».«second_install» ∧
+    Accepted «a_buffer_transfers_its_storage_and_keeps_its_region».«new_holder» ∧
+    refuses «a_buffer_transfers_its_storage_and_keeps_its_region».«moved» «a_buffer_transfers_its_storage_and_keeps_its_region».«moved».start 1 = true ∧
+    ¬ Accepted «a_buffer_transfers_its_storage_and_keeps_its_region».«moved» ∧
+    Accepted «a_buffer_transfers_its_storage_and_keeps_its_region».«new_holder_2» ∧
+    refuses «a_buffer_transfers_its_storage_and_keeps_its_region».«moved_2» «a_buffer_transfers_its_storage_and_keeps_its_region».«moved_2».start 1 = true ∧
+    ¬ Accepted «a_buffer_transfers_its_storage_and_keeps_its_region».«moved_2» ∧
+    Accepted «forwarding_a_spilled_region_requires_its_actual_anchor».«forward_region» ∧
+    Accepted «forwarding_a_spilled_region_requires_its_actual_anchor».«forward_region_2» ∧
+    Accepted «a_region_result_field_only_publishes_the_declared_hold».«left_field» ∧
+    Accepted «captured_pointer_permissions_follow_the_word_through_a_join».«mut_capture» ∧
+    Accepted «forwarding_a_parameter_buffer_requires_its_region_witness».«actual_region» ∧
+    Accepted «forwarding_a_parameter_buffer_requires_its_region_witness».«other_region» ∧
+    Accepted «a_lend_copy_of_a_view_is_shared_until_it_is_refilled».«replaced_list» ∧
     refuses «ownership_refuses_to_drop_a_copy_of_a_view_payload».«view_payload_copy» «ownership_refuses_to_drop_a_copy_of_a_view_payload».«view_payload_copy».start 1 = true ∧
     refuses «ownership_refuses_to_drop_a_copy_of_a_view_payload».«view_payload_copy_2» «ownership_refuses_to_drop_a_copy_of_a_view_payload».«view_payload_copy_2».start 2 = true ∧
     refuses «ownership_refuses_to_drop_a_copy_of_a_view_payload».«view_payload_copy_3» «ownership_refuses_to_drop_a_copy_of_a_view_payload».«view_payload_copy_3».start 1 = true ∧
@@ -6805,6 +8033,7 @@ theorem verdicts :
     «ownership_drops_a_field_handed_on_through_a_second_join_alone».«either».rejected,
     «a_borrow_of_a_dropped_box_is_stale».«live_box».accepted,
     «a_pointer_into_a_grown_carrier_is_stale».«not_grown».accepted,
+    «a_non_taking_word_holds_its_region_token».«live_token».accepted,
     «a_word_holding_a_pointer_to_a_dead_slot_is_stale».«live_slot».accepted,
     «a_word_holding_a_pointer_to_a_dead_slot_is_stale».«rewritten_word».accepted,
     «a_word_holding_a_pointer_to_a_dead_slot_is_stale».«dead_pointer».refused,
@@ -6828,9 +8057,37 @@ theorem verdicts :
     «a_pointer_into_a_freed_block_is_stale».«given_block».rejected,
     «a_pointer_into_a_freed_block_is_stale».«given_live».accepted,
     «a_view_carrier_dies_with_its_block».«live_view».accepted,
-    «a_view_carrier_dies_with_its_block».«live_view_2».accepted,
+    «a_view_carrier_dies_with_its_block».«write_live_buffer».accepted,
     «a_freed_block_does_not_leave_in_a_view».«leaked_out».accepted,
     «a_region_block_dies_with_its_region».«open_region».accepted,
+    «a_region_allocation_keeps_its_region_when_published».«anchored».accepted,
+    «a_region_allocation_keeps_its_region_when_published».«replaced».accepted,
+    «a_region_allocation_keeps_its_region_when_published».«anchored_2».accepted,
+    «a_region_allocation_keeps_its_region_when_published».«replaced_2».accepted,
+    «moving_a_buffer_from_a_mut_parameter_requires_a_refill».«hole».refused,
+    «moving_a_buffer_from_a_mut_parameter_requires_a_refill».«hole».rejected,
+    «moving_a_buffer_from_a_mut_parameter_requires_a_refill».«refilled».accepted,
+    «a_failed_call_may_leave_a_region_hold_in_its_mut_argument».«mut_failure_cleared».accepted,
+    «whole_lend_result_pending_s8w_cutover».«whole_lend».accepted,
+    «whole_lend_result_pending_s8w_cutover».«frozen».accepted,
+    «refilling_the_result_removes_its_holder_dependency».«replaced_lend».accepted,
+    «a_mut_call_may_preserve_the_callers_region_hold».«anchored_mut_call».accepted,
+    «retagging_preserves_only_the_selected_payloads_region_hold».«cleared_case_region».accepted,
+    «a_buffer_transfers_its_storage_and_keeps_its_region».«second_install».refused,
+    «a_buffer_transfers_its_storage_and_keeps_its_region».«second_install».rejected,
+    «a_buffer_transfers_its_storage_and_keeps_its_region».«new_holder».accepted,
+    «a_buffer_transfers_its_storage_and_keeps_its_region».«moved».refused,
+    «a_buffer_transfers_its_storage_and_keeps_its_region».«moved».rejected,
+    «a_buffer_transfers_its_storage_and_keeps_its_region».«new_holder_2».accepted,
+    «a_buffer_transfers_its_storage_and_keeps_its_region».«moved_2».refused,
+    «a_buffer_transfers_its_storage_and_keeps_its_region».«moved_2».rejected,
+    «forwarding_a_spilled_region_requires_its_actual_anchor».«forward_region».accepted,
+    «forwarding_a_spilled_region_requires_its_actual_anchor».«forward_region_2».accepted,
+    «a_region_result_field_only_publishes_the_declared_hold».«left_field».accepted,
+    «captured_pointer_permissions_follow_the_word_through_a_join».«mut_capture».accepted,
+    «forwarding_a_parameter_buffer_requires_its_region_witness».«actual_region».accepted,
+    «forwarding_a_parameter_buffer_requires_its_region_witness».«other_region».accepted,
+    «a_lend_copy_of_a_view_is_shared_until_it_is_refilled».«replaced_list».accepted,
     «ownership_refuses_to_drop_a_copy_of_a_view_payload».«view_payload_copy».refused,
     «ownership_refuses_to_drop_a_copy_of_a_view_payload».«view_payload_copy_2».refused,
     «ownership_refuses_to_drop_a_copy_of_a_view_payload».«view_payload_copy_3».refused,

@@ -24,7 +24,8 @@
 //! `BorrowEscape`.
 
 use super::*;
-use crate::wf::places::{At, Walked, unwrap_view};
+use crate::wf::places::{At, CarrierAccess, Walked, unwrap_view};
+use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::wf) enum Mode {
@@ -55,9 +56,12 @@ pub(in crate::wf) struct Modes {
     /// holder word or a row with a drop recipe). A `move` of bytes that own nothing
     /// leaves nothing behind to drop; it is a plain copy.
     pub(in crate::wf) owning: Vec<bool>,
+    pub(in crate::wf) buffers: Vec<bool>,
     /// Per address a `carrier .. block` fills: whether the carrier owns its storage,
     /// reached through no `View` field or locator.
     pub(in crate::wf) owns_storage: Vec<bool>,
+    /// For an install into a region buffer, the token the carrier carries on.
+    pub(in crate::wf) region_installs: HashMap<(AddressId, ValueId), ValueId>,
 }
 
 impl Modes {
@@ -142,6 +146,18 @@ pub(in crate::wf) fn modes(
                 address,
                 mode: ReadMode::Take,
             } if ptr(result) && (holder[address.index()] || data_word(b, address)) => {
+                let w = &ats[address.index()];
+                refuse(
+                    !(data_word(b, address) && (w.view || w.buffer)),
+                    Kind::ForgedOwner,
+                    || {
+                        format!(
+                            "a{}: taking borrowed or region storage as an owner",
+                            address.0
+                        )
+                    },
+                )
+                .map_err(Error::Own)?;
                 mode[result.index()] = Mode::Owned
             }
             Inst::Call { call } => {
@@ -231,16 +247,40 @@ pub(in crate::wf) fn modes(
             .and_then(|k| csig.params.get(k + skip))
             .is_some_and(|p| matches!(p, Param::Own(_)))
     };
+    let mut region_installs = HashMap::new();
+    let mut allocations = HashMap::new();
+    for inst in &b.insts {
+        if let Inst::Alloc {
+            result,
+            place: AllocPlace::Region(token),
+            ..
+        } = *inst
+        {
+            scratch.allocation::<(ValueId, ValueId)>(1)?;
+            allocations.insert(result, token);
+        }
+    }
     let mut owns_storage = Vec::new();
     scratch.reserve(&mut owns_storage, b.addresses.len())?;
     owns_storage.resize(b.addresses.len(), false);
     for i in &b.insts {
         if let Inst::Carrier {
             to,
-            kind: CarrierKind::Block { .. },
+            kind: CarrierKind::Block { block, .. },
         } = *i
             && let Some(w) = ats.get(to.index())
         {
+            if w.carrier(m) == Some(CarrierAccess::Buffer) {
+                let r = allocations.get(&block).copied();
+                refuse(
+                    mode[block.index()] == Mode::Owned && r.is_some(),
+                    Kind::ForgedOwner,
+                    || format!("a{}: a buffer requires an owned region allocation", to.0),
+                )
+                .map_err(Error::Own)?;
+                scratch.allocation::<((AddressId, ValueId), ValueId)>(1)?;
+                region_installs.insert((to, block), r.expect("checked region allocation"));
+            }
             owns_storage[to.index()] = !w.view && !unwrap_view(m, w.at.clone()).1;
         }
     }
@@ -267,6 +307,20 @@ pub(in crate::wf) fn modes(
             .zip(&sig.results)
             .any(|(&v, r)| ptr(v) && matches!(r, Result_::Own(_))))
     });
+    let mut buffers = Vec::new();
+    if b.insts.iter().any(|i| {
+        matches!(
+            i,
+            Inst::Copy { .. } | Inst::Drop { .. } | Inst::Carrier { .. }
+        )
+    }) {
+        let rows = layouts.rows()?;
+        scratch.reserve(&mut buffers, b.addresses.len())?;
+        buffers.extend(ats.iter().map(|w| {
+            w.carrier(m) == Some(CarrierAccess::Buffer)
+                || matches!(w.at, At::Declared(t) if rows[t.index()].has_buffer)
+        }));
+    }
     let mut owning = Vec::new();
     let moves = b.insts.iter().any(|i| {
         matches!(
@@ -281,7 +335,7 @@ pub(in crate::wf) fn modes(
         let rows = layouts.rows()?;
         scratch.reserve(&mut owning, b.addresses.len())?;
         owning.extend(b.addresses.iter().zip(&holder).map(|(a, &h)| {
-            h || matches!(a.ty, PlaceTy::Declared(t) if rows.get(t.index()).is_some_and(|r| r.drops))
+            h || matches!(a.ty, PlaceTy::Declared(t) if rows.get(t.index()).is_some_and(|r| !r.plain))
         }));
     }
     Ok(Modes {
@@ -292,7 +346,9 @@ pub(in crate::wf) fn modes(
         holder,
         gives_up,
         owning,
+        buffers,
         owns_storage,
+        region_installs,
     })
 }
 
@@ -429,6 +485,7 @@ pub(in crate::wf) fn keeps(
             }
             for into in n.addrs[address.index()].iter().filter_map(|p| held(p.root)) {
                 let lent = match into {
+                    Held::Input(_) => unreachable!("a store target is an output"),
                     Held::Result => true,
                     Held::Param(k) => matches!(
                         sig.params.get(k as usize),
@@ -448,8 +505,19 @@ pub(in crate::wf) fn keeps(
                 }
                 for root in origins(value)? {
                     let kept = held(root).is_some_and(|from| match from {
-                        Held::Param(j) => sig.anchors.contains(&Kept { into, from: j }),
-                        Held::Result => false,
+                        Held::Param(j) => sig.anchors.contains(&Kept {
+                            fields: vec![],
+                            into,
+                            from: if matches!(
+                                m.pointees[pt.index()],
+                                Pointee::Token(TokenKind::Region)
+                            ) {
+                                KeptFrom::Region(j)
+                            } else {
+                                KeptFrom::Place(j)
+                            },
+                        }),
+                        Held::Input(_) | Held::Result => false,
                     });
                     refuse(kept, Kind::BorrowEscape, || {
                         format!(

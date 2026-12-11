@@ -27,9 +27,13 @@
 //! consumed.
 
 mod act;
+mod capture_words;
 mod carried;
+mod input_regions;
 mod places;
 mod plain;
+mod projection;
+mod region_tokens;
 
 use super::modes::Modes;
 use super::*;
@@ -65,11 +69,11 @@ struct At<I> {
     /// The borrows and holds that a write over this address makes stale.
     write: Option<usize>,
     clear: Vec<I>,
+    /// A retag displaces active holds entirely within another case.
+    case_holds: Vec<(u32, I)>,
     /// A use of it is refused when one of these holds is set and armed (an
     /// armed bit `NONE` is always set).
     hold: Vec<(I, I)>,
-    /// A write of it is the store or `lend` copy of these holds: it arms them.
-    arm: Vec<I>,
     /// A use or drop of it is refused when one of these is set.
     walk: Vec<I>,
     /// It lies behind a `deref` of the target of these holds: a write or drop of
@@ -79,6 +83,10 @@ struct At<I> {
     payload: Option<Vec<I>>,
     /// Its walk starts from a borrow of a `view` parameter's place.
     shared: bool,
+    view_carrier: bool,
+    through_shared: Vec<I>,
+    contains_shared: Vec<I>,
+    mutates_shared: Vec<I>,
 }
 
 impl<I> Default for At<I> {
@@ -87,12 +95,16 @@ impl<I> Default for At<I> {
             full: Vec::new(),
             write: None,
             clear: Vec::new(),
+            case_holds: Vec::new(),
             hold: Vec::new(),
-            arm: Vec::new(),
             walk: Vec::new(),
             through: Vec::new(),
             payload: None,
             shared: false,
+            view_carrier: false,
+            through_shared: Vec::new(),
+            contains_shared: Vec::new(),
+            mutates_shared: Vec::new(),
         }
     }
 }
@@ -104,6 +116,9 @@ pub(in crate::wf) struct Stale {
     pub(in crate::wf) width: usize,
     /// The first node bit (`1` = the node may have another holder).
     nodes: usize,
+    mut_buffers: Vec<usize>,
+    initial_regions: Vec<u32>,
+    invalid_bindings: HashMap<usize, Vec<u32>>,
     /// Per value: its stale bit, its node bit (`NONE` if none).
     bit: Vec<u32>,
     node: Vec<u32>,
@@ -111,6 +126,7 @@ pub(in crate::wf) struct Stale {
     fresh: Vec<bool>,
     addrs: HashMap<usize, At<u32>>,
     writes: Vec<WriteOver<u32>>,
+    activations: HashMap<usize, Vec<carried::Activation<u32>>>,
     /// Per consumed value, per slot: the bits its consume, `dead` sets.
     consumes: HashMap<usize, Vec<u32>>,
     deads: HashMap<usize, Vec<u32>>,
@@ -128,27 +144,11 @@ pub(in crate::wf) struct Stale {
     defs: HashMap<usize, Vec<(u32, u32)>>,
     /// The holds whose word lies in a place the caller keeps: (hold bit, armed bit,
     /// whether that place is the `dest`, which a failing exit leaves unread).
-    pub(in crate::wf) exits: Vec<(u32, u32, bool)>,
+    exits: Vec<(u32, u32, bool, bool)>,
 }
 
-/// Whether a body makes a borrow, has a `view` parameter, holds a counted node or
-/// fills a view carrier from an owned block: only then does it need the loan view
-/// and this analysis.
-pub(in crate::wf) fn wanted(m: &Module, b: &Body, views: &[bool], modes: &Modes) -> bool {
-    views.iter().any(|&v| v)
-        || b.values.iter().any(|t| counted(m, t))
-        || b.insts.iter().any(|i| match *i {
-            Inst::Pointer { .. } => true,
-            Inst::Read { result, mode, .. } => {
-                mode == ReadMode::Bits && matches!(b.values[result.index()], Ty::Ptr(_))
-            }
-            Inst::Carrier {
-                to,
-                kind: CarrierKind::Block { block, .. },
-            } => view_install(modes, to, block),
-            _ => false,
-        })
-}
+pub(in crate::wf) use wanted::wanted;
+mod wanted;
 
 /// Whether `t` points at a counted node.
 fn counted(m: &Module, t: &Ty) -> bool {
@@ -170,64 +170,12 @@ fn push<I: PartialEq>(to: &mut Vec<I>, i: I) {
 }
 
 impl Stale {
-    pub(in crate::wf) fn tracks(&self, v: ValueId) -> bool {
-        self.bit.get(v.index()).is_some_and(|&b| b != NONE)
-    }
-    pub(in crate::wf) fn defines(&self, v: ValueId) -> bool {
-        self.tracks(v)
-            || self.node.get(v.index()).is_some_and(|&b| b != NONE)
-            || self.defs.contains_key(&v.index())
-    }
-    pub(in crate::wf) fn escapes(&self, arg: Arg) -> bool {
-        self.escapes.contains_key(&arg)
-    }
-    pub(in crate::wf) fn lends_payload(&self, v: ValueId) -> bool {
-        self.muts.contains_key(&v.index())
-    }
-    /// Every node may have another holder until a `try_unwrap` or `alloc` says not.
-    pub(in crate::wf) fn init(&self, init: &mut [u8]) {
-        for s in &mut init[self.at + self.nodes..self.at + self.width] {
-            *s = 1;
-        }
-    }
-    /// Edge `e`: its `try_unwrap` true edge's node has one holder, and each
-    /// parameter takes its argument's bits.
-    pub(in crate::wf) fn transfer(&self, now: &mut [u8], e: EdgeId) {
-        let Some((clears, moves)) = self.edges.get(&e.index()) else {
-            return;
-        };
-        for &b in clears {
-            now[self.at + b as usize] = 0;
-        }
-        // A parallel move: every source is read before any parameter is written.
-        let read = |&(from, _, other): &(u32, u32, u8)| {
-            if from == NONE {
-                other
-            } else {
-                now[self.at + from as usize]
-            }
-        };
-        let mut small = [0u8; 8];
-        let mut large = Vec::new();
-        let got: &[u8] = if moves.len() <= small.len() {
-            for (g, m) in small.iter_mut().zip(moves) {
-                *g = read(m);
-            }
-            &small[..moves.len()]
-        } else {
-            large.extend(moves.iter().map(read));
-            &large
-        };
-        for (&g, &(_, to, _)) in got.iter().zip(moves) {
-            now[self.at + to as usize] = g;
-        }
-    }
-
     pub(in crate::wf) fn new(
         m: &Module,
         sig: &Signature,
         own: &Own<'_>,
         l: &Names,
+        ats: &[crate::wf::places::Walked],
         scratch: &Debit<'_>,
     ) -> Result<Stale, Error> {
         let b = own.b;
@@ -250,6 +198,10 @@ impl Stale {
             slots,
             read_of: Vec::new(),
             stores: Vec::new(),
+            projected: Vec::new(),
+            snapshots: Vec::new(),
+            requirements: Vec::new(),
+            shared_places: Vec::new(),
             lends: Vec::new(),
             view: Vec::new(),
         };
@@ -279,22 +231,30 @@ impl Stale {
         // Per region: the blocks allocated in it, which its close gives up.
         let mut in_region: HashMap<usize, Vec<usize>> = HashMap::new();
         // Each `copy` or `move` that is no `lend`: (to, from).
-        let mut copies: Vec<(usize, usize)> = Vec::new();
-        // Per entry of `ctx.stores`: whether it is a view carrier's hold of a block.
+        let mut copies: Vec<(usize, usize, usize)> = Vec::new();
+        // Per entry of `ctx.stores`: whether a copy of the word carries its owner's hold.
         let mut carried: Vec<bool> = Vec::new();
+        let initial = input_regions::initial(m, sig, own, entry, &mut ctx, &mut carried, scratch)?;
         let mut sites: Vec<Arg> = Vec::new();
         let mut muts: Vec<usize> = Vec::new();
         let mut unwraps: HashMap<usize, usize> = HashMap::new();
         let mut acts = Vec::new();
-        for i in &b.insts {
+        let mut activations = Vec::new();
+        let mut share_sites = Vec::new();
+        let mut lend_sites = Vec::new();
+        let mut holder_lends = Vec::new();
+        for (index, i) in b.insts.iter().enumerate() {
             scratch.check()?;
             own.acts(m, i, &mut acts);
             for act in &acts {
                 match *act {
                     Act::Drop(a) => dropped[a.index()] = true,
-                    Act::Write(a) | Act::Retag(a, _) | Act::ResultWrite(a) | Act::Invalidate(a) => {
-                        written[a.index()] = true
-                    }
+                    Act::Refill(a)
+                    | Act::Write(a)
+                    | Act::Mutate(a)
+                    | Act::Retag(a, _)
+                    | Act::ResultWrite(a)
+                    | Act::Invalidate(a) => written[a.index()] = true,
                     Act::Use(a) => used[a.index()] = true,
                     Act::Consume(v) if modes.owned(v) => {
                         scratch.reserve(&mut consumed, 1)?;
@@ -303,6 +263,21 @@ impl Stale {
                     _ => {}
                 }
             }
+            let mut store = |to: AddressId, value: ValueId, follows: bool| -> Result<(), Error> {
+                scratch.reserve(&mut ctx.stores, 1)?;
+                scratch.reserve(&mut carried, 1)?;
+                carried::activate(
+                    &mut activations,
+                    index,
+                    ctx.stores.len(),
+                    None,
+                    false,
+                    scratch,
+                )?;
+                ctx.stores.push((to.index(), value.index()));
+                carried.push(follows);
+                Ok(())
+            };
             match *i {
                 Inst::Pointer { result, .. } if lent(result.index()) => {
                     borrow[result.index()] = true;
@@ -319,11 +294,9 @@ impl Stale {
                     }
                 }
                 Inst::Store { address, value } => {
-                    if lent(value.index()) && !l.vals[value.index()].is_empty() {
-                        scratch.reserve(&mut ctx.stores, 1)?;
-                        scratch.reserve(&mut carried, 1)?;
-                        ctx.stores.push((address.index(), value.index()));
-                        carried.push(false);
+                    let owner = carried::stored_owner(modes, b, address, value);
+                    if (lent(value.index()) || owner) && !l.vals[value.index()].is_empty() {
+                        store(address, value, owner)?;
                     }
                     if counted(value.index()) {
                         scratch.reserve(&mut sites, 1)?;
@@ -333,11 +306,12 @@ impl Stale {
                 Inst::Carrier {
                     to,
                     kind: CarrierKind::Block { block, .. },
-                } if view_install(modes, to, block) && !l.vals[block.index()].is_empty() => {
-                    scratch.reserve(&mut ctx.stores, 1)?;
-                    scratch.reserve(&mut carried, 1)?;
-                    ctx.stores.push((to.index(), block.index()));
-                    carried.push(true);
+                } => {
+                    if let Some(&region) = modes.region_installs.get(&(to, block)) {
+                        store(to, region, true)?;
+                    } else if view_install(modes, to, block) && !l.vals[block.index()].is_empty() {
+                        store(to, block, true)?;
+                    }
                 }
                 Inst::Alloc {
                     result,
@@ -346,25 +320,6 @@ impl Stale {
                 } => {
                     scratch.allocation::<usize>(1)?;
                     in_region.entry(r.index()).or_default().push(result.index());
-                }
-                Inst::Copy {
-                    to, from, transfer, ..
-                } if transfer != Transfer::Lend => {
-                    scratch.reserve(&mut copies, 1)?;
-                    copies.push((to.index(), from.index()));
-                }
-                Inst::Move { to, from, .. } => {
-                    scratch.reserve(&mut copies, 1)?;
-                    copies.push((to.index(), from.index()));
-                }
-                Inst::Copy {
-                    to,
-                    from,
-                    transfer: Transfer::Lend,
-                    ..
-                } => {
-                    scratch.reserve(&mut ctx.lends, 1)?;
-                    ctx.lends.push((to.index(), from.index()));
                 }
                 Inst::Share { node, .. } => {
                     scratch.reserve(&mut sites, 1)?;
@@ -380,6 +335,16 @@ impl Stale {
                     let dest = usize::from(sig.dest.is_some());
                     let skip = usize::from(matches!(site.callee, Callee::Closure(_)));
                     let args = site.args.get(&b.pools.args).unwrap_or_default();
+                    carried::call(
+                        sig,
+                        args,
+                        skip,
+                        index,
+                        &mut ctx,
+                        &mut carried,
+                        &mut activations,
+                        scratch,
+                    )?;
                     scratch.reserve(&mut sites, args.len())?;
                     for (k, &arg) in args.iter().enumerate() {
                         sites.push(arg);
@@ -398,14 +363,48 @@ impl Stale {
                 }
                 _ => {}
             }
+            if let Some((to, from, lends)) = carried::copy_source(i) {
+                if lends {
+                    scratch.reserve(&mut ctx.lends, 1)?;
+                    scratch.reserve(&mut lend_sites, 1)?;
+                    scratch.reserve(&mut holder_lends, 1)?;
+                    holder_lends.push(modes.buffers.get(from.index()) == Some(&true));
+                    for path in projection::carriers(m, &ats[to.index()].at, false, scratch)? {
+                        let target =
+                            projection::part(l, &mut ctx.projected, to.index(), &path, scratch)?;
+                        let source =
+                            projection::part(l, &mut ctx.projected, from.index(), &path, scratch)?;
+                        scratch.reserve(&mut ctx.shared_places, 1)?;
+                        scratch.reserve(&mut share_sites, 1)?;
+                        ctx.shared_places.push((target, source));
+                        share_sites.push(index);
+                    }
+                    lend_sites.push(index);
+                    ctx.lends.push((to.index(), from.index()));
+                }
+                scratch.reserve(&mut copies, 1)?;
+                copies.push((index, to.index(), from.index()));
+            }
         }
-        // A view carrier's words copied elsewhere hold its block there too.
-        carried::copied(l, &copies, &mut ctx.stores, &mut carried, scratch)?;
+        let first_share = carried::copies(
+            l,
+            &mut ctx,
+            &copies,
+            &mut carried,
+            &mut holder_lends,
+            lend_sites,
+            share_sites,
+            &mut activations,
+            scratch,
+        )?;
+        let shared_places =
+            crate::wf::permission::shared_places(m, b, ats, modes, entry, &own.views, scratch)?;
         // Each borrow's places, and each word's or copy's: what kills reach.
         let mut vals: ByRoot<Id> = ByRoot::new();
         let mut shared = Vec::new();
         scratch.reserve(&mut shared, nv)?;
         shared.resize(nv, false);
+        let read_only = capture_words::read_only(m, b, ats, l, scratch)?;
         let mut out = Vec::new();
         for v in 0..nv {
             if !matches!(b.values[v], Ty::Ptr(_)) {
@@ -416,6 +415,7 @@ impl Stale {
             for o in &l.vals[v] {
                 ctx.resolve(o, 3, &mut out, &mut shared[v]);
             }
+            shared[v] |= read_only.get(v).copied().unwrap_or(false);
             if borrow[v] {
                 for o in out.drain(..) {
                     vals.push(o, Id::Val(v as u32), scratch)?;
@@ -423,26 +423,9 @@ impl Stale {
             }
         }
         // Each word's or copy's targets; what it may hold goes to `held`.
-        let mut holds: Vec<&[Pl]> = Vec::new();
-        let mut held: ByRoot<(u32, bool)> = ByRoot::new();
-        scratch.reserve(&mut holds, ctx.stores.len() + ctx.lends.len())?;
-        for &(a, v) in &ctx.stores {
-            out.clear();
-            let mut sink = false;
-            for o in &l.vals[v] {
-                ctx.resolve(o, 3, &mut out, &mut sink);
-            }
-            for o in out.drain(..) {
-                held.push(o, (holds.len() as u32, false), scratch)?;
-            }
-            holds.push(&l.addrs[a]);
-        }
-        for &(to, from) in &ctx.lends {
-            for o in &l.addrs[from] {
-                held.push(o.clone(), (holds.len() as u32, true), scratch)?;
-            }
-            holds.push(&l.addrs[to]);
-        }
+        let regions = region_tokens::Origins::new(m, own, l, &ctx, sig, scratch)?;
+        let invalid = input_regions::invalid(&ctx, &regions, scratch)?;
+        let (holds, held) = carried::holds(&ctx, &regions, scratch)?;
         let mut targets: ByRoot<u32> = ByRoot::new();
         for (e, ts) in holds.iter().enumerate() {
             for t in ts.iter() {
@@ -570,28 +553,19 @@ impl Stale {
                     }
                 }
             }
-            if written[a] {
-                // A walk through a `deref` of a slot that holds a `lend` copy of a
-                // `view` parameter's place writes what the view reaches (spec
-                // §3.4, A4). Writing the slot itself is not one. A `mut`
-                // parameter filled by such a copy is not checked here: clone glue
-                // fills one and re-points its storage before it writes.
-                let mut lent = Vec::new();
-                for p in l.addrs[a]
-                    .iter()
-                    .filter(|p| p.root < slots && p.steps.iter().any(|&(k, ..)| matches!(k, 6 | 7)))
-                {
-                    let mut sink = false;
-                    ctx.resolve(p, 1, &mut lent, &mut sink);
-                }
-                x.shared = modes.base[a].is_some_and(|v| shared[v.index()])
-                    || lent.iter().any(|p| {
-                        p.steps.iter().any(|&(k, ..)| matches!(k, 6 | 7))
-                            && p.root.checked_sub(slots).is_some_and(|r| {
-                                ctx.view.get(r).copied().unwrap_or(false)
-                                    && !l.addrs[a].iter().any(|q| q.root == p.root)
-                            })
-                    });
+            if written[a] || dropped[a] {
+                x.view_carrier = shared_places[a] == crate::wf::permission::Permission::ViewCarrier;
+                x.shared = shared_places[a] == crate::wf::permission::Permission::Frozen
+                    || modes.base[a].is_some_and(|v| shared[v.index()]);
+                x.shared_writes(
+                    m,
+                    b.addresses[a].ty,
+                    &ats[a],
+                    places,
+                    &targets,
+                    first_share,
+                    scratch,
+                )?;
             }
             let y = at.entry(a).or_default();
             y.full = x.full;
@@ -599,6 +573,10 @@ impl Stale {
             y.hold = x.hold;
             y.through = x.through;
             y.shared = x.shared;
+            y.view_carrier = x.view_carrier;
+            y.through_shared = x.through_shared;
+            y.contains_shared = x.contains_shared;
+            y.mutates_shared = x.mutates_shared;
         }
         // A write of one place that covers a dropped place, or its slot's `live`,
         // ends its drop, as reached through every borrow; one that covers every
@@ -642,6 +620,13 @@ impl Stale {
             }
             for (e, ts) in holds.iter().enumerate() {
                 if !ts.is_empty() && ts.iter().all(|t| covers(m, b, w, t)) {
+                    if let Some(case) = carried::payload_case(w, ts) {
+                        scratch.allocation::<(u32, Id)>(1)?;
+                        at.entry(a)
+                            .or_default()
+                            .case_holds
+                            .push((case, Id::Armed(e as u32)));
+                    }
                     clear.push(Id::Hold(e as u32));
                     clear.push(Id::Armed(e as u32));
                 }
@@ -653,11 +638,6 @@ impl Stale {
                     push(&mut y.clear, id);
                 }
             }
-        }
-        // Each word's store and copy's `lend` arms it.
-        for (e, &(a, _)) in ctx.stores.iter().chain(&ctx.lends).enumerate() {
-            scratch.allocation::<Id>(1)?;
-            push(&mut at.entry(a).or_default().arm, Id::Armed(e as u32));
         }
         // What a consume of an owner, and a slot's `dead`, ends.
         let kills = |places: &mut dyn Iterator<Item = &Pl>| {
@@ -787,17 +767,30 @@ impl Stale {
         }
         for x in at.values() {
             set.extend(&x.full);
-            set.extend(&x.arm);
+            checked.extend(
+                x.through_shared
+                    .iter()
+                    .chain(&x.contains_shared)
+                    .chain(&x.mutates_shared),
+            );
             checked.extend(
                 (x.hold.iter().chain(&x.through))
                     .flat_map(|(h, a)| [h, a])
                     .chain(&x.walk),
             );
         }
+        set.extend((0..initial).map(|k| Id::Armed(k as u32)));
+        checked.extend(invalid.values().flatten());
+        for a in &activations {
+            set.insert(Id::Armed(a.target as u32));
+            if let Some(src) = a.source {
+                checked.insert(Id::Armed(src as u32));
+            }
+        }
         // A view carrier's hold whose word lies in a place the caller keeps is
         // checked at each exit.
-        let exits = carried::exits(sig, own, entry, l, &ctx.stores, &carried, scratch)?;
-        checked.extend(exits.iter().flat_map(|(h, a, _)| [h, a]));
+        let exits = carried::exits(sig, own, entry, &ctx, &carried, &regions, scratch)?;
+        checked.extend(exits.iter().flat_map(|(h, a, _, _)| [h, a]));
         // A borrow's walk bit is taken from its place's when the borrow is made.
         let walked: Vec<Id> = checked
             .iter()
@@ -809,6 +802,7 @@ impl Stale {
         checked.extend(walked);
         set.extend(consumes.values().chain(deads.values()).flatten());
         let mut st = Stale::default();
+        st.mut_buffers = carried::mut_holes(own, sig, &dropped, scratch)?;
         let mut bits: HashMap<Id, u32> = HashMap::new();
         let mut width = 0u32;
         scratch.reserve(&mut st.bit, nv)?;
@@ -858,6 +852,10 @@ impl Stale {
         let map = |ids: &[Id]| -> Vec<u32> {
             ids.iter().filter_map(|id| bits.get(id).copied()).collect()
         };
+        st.initial_regions = (0..initial)
+            .filter_map(|k| bits.get(&Id::Armed(k as u32)).copied())
+            .collect();
+        st.invalid_bindings = invalid.into_iter().map(|(i, ids)| (i, map(&ids))).collect();
         st.writes = writes
             .into_iter()
             .map(|x| WriteOver {
@@ -876,6 +874,11 @@ impl Stale {
                     .write
                     .filter(|&i| !st.writes[i].deep.is_empty() || !st.writes[i].cased.is_empty()),
                 clear: map(&x.clear),
+                case_holds: x
+                    .case_holds
+                    .iter()
+                    .filter_map(|&(c, id)| Some((c, *bits.get(&id)?)))
+                    .collect(),
                 hold: x
                     .hold
                     .iter()
@@ -883,7 +886,6 @@ impl Stale {
                         Some((*bits.get(h)?, bits.get(a).copied().unwrap_or(NONE)))
                     })
                     .collect(),
-                arm: map(&x.arm),
                 walk: map(&x.walk),
                 through: x
                     .through
@@ -894,16 +896,23 @@ impl Stale {
                     .collect(),
                 payload: x.payload.as_deref().map(map),
                 shared: x.shared,
+                view_carrier: x.view_carrier,
+                through_shared: map(&x.through_shared),
+                contains_shared: map(&x.contains_shared),
+                mutates_shared: map(&x.mutates_shared),
             };
             let empty = y.full.is_empty()
                 && y.write.is_none()
                 && y.clear.is_empty()
+                && y.case_holds.is_empty()
                 && y.hold.is_empty()
-                && y.arm.is_empty()
                 && y.walk.is_empty()
                 && y.through.is_empty()
                 && y.payload.is_none()
-                && !y.shared;
+                && y.through_shared.is_empty()
+                && y.contains_shared.is_empty()
+                && !y.shared
+                && !y.view_carrier;
             if !empty {
                 scratch.allocation::<At<u32>>(1)?;
                 st.addrs.insert(a, y);
@@ -917,10 +926,13 @@ impl Stale {
         };
         st.exits = exits
             .iter()
-            .filter_map(|&(h, a, dest)| {
-                Some((*bits.get(&h)?, bits.get(&a).copied().unwrap_or(NONE), dest))
+            .filter_map(|&(h, a, dest, permits)| {
+                let armed = bits.get(&a).copied().unwrap_or(NONE);
+                let stale = bits.get(&h).copied().unwrap_or(NONE);
+                (stale != NONE || !permits).then_some((stale, armed, dest, permits))
             })
             .collect();
+        st.activations = carried::compact(activations, &bits, scratch)?;
         st.consumes = keep(consumes);
         st.deads = keep(deads);
         st.begins = keep(begins);

@@ -53,6 +53,80 @@ pub(super) struct Walked {
     /// The walk passed a `View` field or a locator's bytes: what lies there is
     /// borrowed, never owned by the place.
     pub(super) view: bool,
+    /// The walk passed a `Mut` field: the place owns storage in a region and
+    /// has no cleanup. A view on the same walk wins.
+    pub(super) buffer: bool,
+    pub(super) access: super::permission::Access,
+}
+
+impl Walked {
+    /// The access form of the carrier whose words occupy this place.
+    pub(super) fn carrier(&self, m: &Module) -> Option<CarrierAccess> {
+        let (at, view, buffer) = unwrap_view(m, self.at.clone());
+        matches!(
+            at,
+            At::Field(FieldTy::Seq(_) | FieldTy::Columns(_) | FieldTy::Map(..))
+        )
+        .then(|| {
+            if view || self.view {
+                CarrierAccess::View
+            } else if buffer || self.buffer {
+                CarrierAccess::Buffer
+            } else {
+                CarrierAccess::Own
+            }
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CarrierAccess {
+    Own,
+    View,
+    Buffer,
+}
+
+pub(super) fn check_buffer_transfer(
+    c: &Ctx,
+    inst: &Inst,
+    to: AddressId,
+    from: AddressId,
+    len: CopyLen,
+) -> R {
+    use CarrierAccess::{Buffer, View};
+    c.place(to)?;
+    c.place(from)?;
+    let (to, from) = (
+        c.ats[to.index()].carrier(c.m),
+        c.ats[from.index()].carrier(c.m),
+    );
+    if to != Some(Buffer) && from != Some(Buffer) {
+        return Ok(());
+    }
+    // Plain copies are diagnosed by own as OwningCopy.
+    if matches!(
+        inst,
+        Inst::Copy {
+            transfer: Transfer::Plain,
+            ..
+        }
+    ) && to == from
+    {
+        return Ok(());
+    }
+    let transfer = match inst {
+        Inst::Copy { transfer, .. } => Some(*transfer),
+        _ => None,
+    };
+    need(
+        len == CopyLen::Whole
+            && from == Some(Buffer)
+            && matches!(
+                (to, transfer),
+                (Some(Buffer | View), Some(Transfer::Move)) | (Some(View), Some(Transfer::Lend))
+            ),
+        || "a region buffer can only be moved whole or lent as a view".into(),
+    )
 }
 
 fn held(m: &Module, t: TypeId) -> At {
@@ -79,7 +153,7 @@ pub(super) fn field_at(m: &Module, f: &FieldTy) -> At {
         FieldTy::Array(e, n) => At::Array((**e).clone(), *n),
         FieldTy::Scalar(s) => At::Value(Ty::Scalar(*s)),
         FieldTy::Vector(v) => At::Value(Ty::Vector(*v)),
-        FieldTy::Ptr(pt) => At::Value(Ty::Ptr(*pt)),
+        FieldTy::Ptr(pt) | FieldTy::BorrowMut(pt) => At::Value(Ty::Ptr(*pt)),
         other => At::Field(other.clone()),
     }
 }
@@ -145,15 +219,18 @@ pub(super) fn unwrap(m: &Module, at: At) -> At {
     unwrap_view(m, at).0
 }
 
-/// [`unwrap`], and whether a field it stripped is a `View`.
-pub(super) fn unwrap_view(m: &Module, mut at: At) -> (At, bool) {
+/// [`unwrap`], whether a field it stripped is a `View`, and whether one is a
+/// `Mut`.
+pub(super) fn unwrap_view(m: &Module, mut at: At) -> (At, bool, bool) {
     let mut view = false;
+    let mut buffer = false;
     for _ in 0..=m.types.len() {
         let At::Declared(t) = at else { break };
         match m.types.get(t.index()) {
             Some(r) if matches!(r.repr, Repr::Own | Repr::Scoped) => match &r.body {
                 RowBody::Record(fields) if fields.len() == 1 => {
                     view |= matches!(fields[0].ty, FieldTy::View(_));
+                    buffer |= matches!(fields[0].ty, FieldTy::Mut(_));
                     at = field_at(m, &fields[0].ty);
                 }
                 _ => break,
@@ -161,7 +238,7 @@ pub(super) fn unwrap_view(m: &Module, mut at: At) -> (At, bool) {
             _ => break,
         }
     }
-    (at, view)
+    (at, view, buffer)
 }
 
 /// Whether a place the walk reached may be used as `ty`: the same place after
@@ -273,11 +350,11 @@ pub(super) fn disagreements(
     scratch: &Debit<'_>,
 ) -> Result<(), super::Error> {
     scratch.reserve(out, ats.len())?;
-    out.extend(
-        ats.iter()
-            .zip(&b.addresses)
-            .map(|(w, a)| (!agrees(m, &w.at, a.ty)).then(|| describe(m, &w.at))),
-    );
+    out.extend(ats.iter().zip(&b.addresses).map(|(w, a)| {
+        let actual = w.carrier(m) == Some(CarrierAccess::Buffer);
+        let declared = unwrap_view(m, stated(m, a.ty)).2;
+        (actual != declared || !agrees(m, &w.at, a.ty)).then(|| describe(m, &w.at))
+    }));
     Ok(())
 }
 
@@ -322,12 +399,16 @@ pub(super) fn address(
         mut readonly,
         mut counted,
         mut view,
+        mut buffer,
+        mut access,
     } = match a.base {
         AddressBase::Slot(s) => Walked {
             at: stated(m, b.slots[s.index()]),
             readonly: false,
             counted: Vec::new(),
             view: false,
+            buffer: false,
+            access: Default::default(),
         },
         AddressBase::Address(x) => ats[x.index()].clone(),
         AddressBase::Value(v) => {
@@ -345,6 +426,8 @@ pub(super) fn address(
                 readonly,
                 counted: Vec::new(),
                 view: false,
+                buffer: false,
+                access: Default::default(),
             }
         }
     };
@@ -462,7 +545,10 @@ pub(super) fn address(
                 need(k + 1 == steps.len(), || {
                     format!("a{i}: a seq word must be the last step of a carrier")
                 })?;
-                let carrier = unwrap(m, at);
+                let (carrier, is_view, is_buffer) = unwrap_view(m, at);
+                view |= is_view;
+                buffer |= is_buffer;
+                access.shared |= view;
                 let ok = match (w, &carrier, a.ty) {
                     (
                         SeqWord::Len | SeqWord::Cap,
@@ -483,37 +569,52 @@ pub(super) fn address(
                 })?;
                 stated(m, a.ty)
             }
-            Step::Deref => match unwrap(m, at) {
-                At::Pointer(FieldTy::Inline(t)) => {
-                    counted.push(None);
-                    if m.types
-                        .get(t.index())
-                        .is_some_and(|r| r.repr == Repr::Region)
-                    {
-                        readonly = true;
+            Step::Deref => {
+                let (ty, is_view, _) = unwrap_view(m, at);
+                if matches!(
+                    ty,
+                    At::Field(FieldTy::Seq(_) | FieldTy::Columns(_) | FieldTy::Map(..))
+                ) {
+                    access.carrier(view || is_view);
+                } else if matches!(ty, At::Value(Ty::Ptr(_))) && view {
+                    access.shared = true;
+                } else {
+                    access.holder();
+                    view = false;
+                    buffer = false;
+                }
+                match ty {
+                    At::Pointer(FieldTy::Inline(t)) => {
+                        counted.push(None);
+                        if m.types
+                            .get(t.index())
+                            .is_some_and(|r| r.repr == Repr::Region)
+                        {
+                            readonly = true;
+                        }
+                        At::Declared(TypeId(t.0))
                     }
-                    At::Declared(TypeId(t.0))
+                    At::Pointer(FieldTy::Box(t)) => {
+                        counted.push(None);
+                        held(m, TypeId(t.0))
+                    }
+                    At::Counted(FieldTy::Rc(t) | FieldTy::Arc(t) | FieldTy::Shared(t)) => {
+                        counted.push(Some(TypeId(t.0)));
+                        held(m, TypeId(t.0))
+                    }
+                    At::Field(ft @ (FieldTy::Seq(_) | FieldTy::Columns(_) | FieldTy::Map(..))) => {
+                        counted.push(None);
+                        At::Storage(ft)
+                    }
+                    At::Value(Ty::Ptr(pt)) => {
+                        counted.push(None);
+                        let (next_at, next_ro) = pointee_walk(m, pt, i)?;
+                        readonly |= next_ro;
+                        next_at
+                    }
+                    _ => return Err(format!("a{i}: deref of a place that holds no pointer")),
                 }
-                At::Pointer(FieldTy::Box(t)) => {
-                    counted.push(None);
-                    held(m, TypeId(t.0))
-                }
-                At::Counted(FieldTy::Rc(t) | FieldTy::Arc(t) | FieldTy::Shared(t)) => {
-                    counted.push(Some(TypeId(t.0)));
-                    held(m, TypeId(t.0))
-                }
-                At::Field(ft @ (FieldTy::Seq(_) | FieldTy::Columns(_) | FieldTy::Map(..))) => {
-                    counted.push(None);
-                    At::Storage(ft)
-                }
-                At::Value(Ty::Ptr(pt)) => {
-                    counted.push(None);
-                    let (next_at, next_ro) = pointee_walk(m, pt, i)?;
-                    readonly |= next_ro;
-                    next_at
-                }
-                _ => return Err(format!("a{i}: deref of a place that holds no pointer")),
-            },
+            }
             Step::Field(f) => match at {
                 At::Declared(t) => {
                     let field = m
@@ -523,6 +624,7 @@ pub(super) fn address(
                         .and_then(|fs| fs.get(f as usize))
                         .ok_or_else(|| format!("a{i}: t{} has no such field", t.0))?;
                     view |= matches!(field.ty, FieldTy::View(_));
+                    buffer |= matches!(field.ty, FieldTy::Mut(_));
                     field_at(m, &field.ty)
                 }
                 At::Storage(FieldTy::Columns(row)) => {
@@ -599,6 +701,7 @@ pub(super) fn address(
                     .and_then(|fs| fs.get(f as usize))
                     .ok_or_else(|| format!("a{i}: t{} has no such field", t.0))?;
                 view |= matches!(field.ty, FieldTy::View(_));
+                buffer |= matches!(field.ty, FieldTy::Mut(_));
                 field_at(m, &field.ty)
             }
         };
@@ -608,6 +711,8 @@ pub(super) fn address(
         readonly,
         counted,
         view,
+        buffer,
+        access,
     });
     Ok(())
 }

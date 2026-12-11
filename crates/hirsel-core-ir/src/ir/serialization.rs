@@ -1,8 +1,36 @@
 use super::*;
 use serde::{
-    Serialize, Serializer,
+    Deserialize, Deserializer, Serialize, Serializer,
     ser::{Error as _, SerializeSeq},
 };
+
+/// A serialized module begins with a tag that cannot be a compact vector length,
+/// followed by the normal-form revision. Check it before decoding any rows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ModuleFormat;
+
+impl ModuleFormat {
+    pub(super) const PREFIX: [u8; 5] = {
+        let version = crate::normal::VERSION.to_le_bytes();
+        [0xff, b'I', b'R', version[0], version[1]]
+    };
+}
+
+impl Serialize for ModuleFormat {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Self::PREFIX.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ModuleFormat {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if <[u8; 5]>::deserialize(deserializer)? == Self::PREFIX {
+            Ok(Self)
+        } else {
+            Err(serde::de::Error::custom("unsupported CoreIR module format"))
+        }
+    }
+}
 
 #[derive(Serialize)]
 #[serde(rename = "Function")]
@@ -37,6 +65,7 @@ impl Serialize for Function {
 #[derive(Serialize)]
 #[serde(rename = "Module")]
 struct ModuleFields<'a, F> {
+    format: ModuleFormat,
     items: &'a [DefPath],
     types: &'a [Row],
     statics: &'a [Static],
@@ -64,6 +93,7 @@ impl Module {
 
     fn fields_with_functions<F: Serialize>(&self, functions: F) -> impl Serialize {
         ModuleFields {
+            format: self.format,
             items: &self.items,
             types: &self.types,
             statics: &self.statics,

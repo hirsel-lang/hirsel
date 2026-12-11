@@ -438,7 +438,7 @@ pub(super) fn failure_drain_uses_the_initialized_allocation_and_its_paid_count()
     let source = r#"core v1
 type t0 = own "sample@1/count/Element" { x: u64 }
 type t1 = own "sample@1/count/List" { items: seq t0 }
-type t2 = scoped "sample@1/count/Drain" { items: view seq t0 }
+type t2 = own "sample@1/count/Drain" { items: seq t0 }
 sig g0 = (u64, &view t1) -> ()
 sig g1 = (u64, u64, u64) -> ()
 inst n0 = sample@1/count/drain [] []
@@ -451,6 +451,7 @@ fn f0 = n0 g0 {
   addr a3 = a1 field 0 deref index v2 : t0
   addr a4 = v1 field 0 deref index v2 : t0
   addr a5 = a1 field 0 deref index v10 : t0
+  addr a6 = a1 field 0 seq data : ptr(storage seq t0)
 b0(v0: u64, v1: ptr(place t1)):
   live s0
   live s1
@@ -483,10 +484,14 @@ b4:
   drop a5 t0
   jump b3
 b5:
-  free v7 charge v6
+  address a6
+  v16: ptr(storage seq t0) = take a6
+  free v16 charge v6
   propagate
 b6:
-  free v7 charge v6
+  address a6
+  v17: ptr(storage seq t0) = take a6
+  free v17 charge v6
   propagate
 b7:
   return
@@ -523,7 +528,7 @@ b8:
         ),
         (source.replace("lt v10, v0", "lt v10, v6"), "storage index"),
         (
-            source.replace(
+            source.replace("&view t1", "&mut t1").replace(
                 "addr a5 = a1 field 0 deref index",
                 "addr a5 = v1 field 0 deref index",
             ),
@@ -543,9 +548,10 @@ b8:
             "not proven non-null",
         ),
     ] {
+        let result = verify(&refused, false);
         assert!(
-            matches!(verify(&refused, false), Err(wf::Error::Invalid(ref e)) if e.contains(expected)),
-            "expected `{expected}` for:\n{refused}"
+            matches!(result, Err(wf::Error::Invalid(ref e)) if e.contains(expected)),
+            "expected `{expected}`, got {result:?} for:\n{refused}"
         );
     }
 }

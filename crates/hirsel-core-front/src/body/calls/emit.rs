@@ -170,6 +170,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 self.new_slot(PlaceTy::Declared(id), n)
             }
         });
+        let witnesses = self.call_region_witnesses(g, types, n)?;
         let start = self.b.pools.args.len();
         self.b.pools.args.extend(dest.map(Arg::Address));
         for (i, p) in g.params.iter().enumerate() {
@@ -208,6 +209,10 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             };
             self.b.pools.args.push(arg);
         }
+        self.b
+            .pools
+            .args
+            .extend(witnesses.into_iter().map(Arg::Value));
         let args = PoolRange::new(start as u32, (self.b.pools.args.len() - start) as u32);
         let first = result_ty.map(|t| self.value(t));
         let results = PoolRange::push(&mut self.b.pools.values, first);

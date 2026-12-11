@@ -104,10 +104,14 @@ pub(super) fn over(w: &Pl, p: &Pl) -> bool {
 pub(super) struct Sources<'a> {
     pub(super) l: &'a Names,
     pub(super) slots: usize,
+    pub(super) projected: Vec<Vec<Pl>>,
+    pub(super) snapshots: Vec<region_tokens::Source>,
+    pub(super) requirements: Vec<(usize, usize, usize)>,
+    pub(super) shared_places: Vec<(usize, usize)>,
     /// Per value: the address a pointer read out of a word that is no holder word
     /// reads (`NONE` for others).
     pub(super) read_of: Vec<u32>,
-    /// Each store of a pointer that owns nothing: (address, value).
+    /// Each word or carrier that borrows a pointer: (address, value).
     pub(super) stores: Vec<(usize, usize)>,
     /// Each `lend` copy: (to, from).
     pub(super) lends: Vec<(usize, usize)>,
@@ -116,6 +120,10 @@ pub(super) struct Sources<'a> {
 }
 
 impl Sources<'_> {
+    pub(super) fn addr(&self, a: usize) -> &[Pl] {
+        projection::address(self.l, &self.projected, a)
+    }
+
     /// The places `o` may be, into `out`; `shared` when `o` was loaded out of a
     /// scoped word in a `view` parameter's place or a `lend` copy of one. A
     /// holder word's payload is not:
@@ -127,8 +135,8 @@ impl Sources<'_> {
         let u = o.root.checked_sub(self.slots);
         let Some(w) = u.map(|u| self.read_of[u]).filter(|&w| w != NONE) else {
             for &(to, from) in &self.lends {
-                for t in self.l.addrs[to].iter().filter(|t| over(t, o)) {
-                    for f in &self.l.addrs[from] {
+                for t in self.addr(to).iter().filter(|t| over(t, o)) {
+                    for f in self.addr(from) {
                         let p = extend(f, &o.steps[t.steps.len()..], o.cut);
                         if !out.contains(&p) {
                             out.push(p);
@@ -158,13 +166,14 @@ impl Sources<'_> {
             return;
         }
         for &(a, v) in &self.stores {
-            let meets = self.l.addrs[a]
+            let meets = self
+                .addr(a)
                 .iter()
                 .any(|t| words.iter().any(|p| t.root == p.root && overlap(t, p)));
             if !meets {
                 continue;
             }
-            for s in &self.l.vals[v] {
+            for s in self.l.vals.get(v).into_iter().flatten() {
                 sink.clear();
                 self.resolve(s, depth - 1, &mut sink, shared);
                 for r in &sink {
@@ -204,5 +213,59 @@ impl<T: Copy> ByRoot<T> {
             .into_iter()
             .flatten()
             .map(|&k| &self.all[k])
+    }
+}
+
+impl At<Id> {
+    /// Record the active lends that restrict writes to this address or its carriers.
+    pub(super) fn shared_writes(
+        &mut self,
+        m: &Module,
+        ty: PlaceTy,
+        walked: &crate::wf::places::Walked,
+        places: &[Pl],
+        targets: &ByRoot<u32>,
+        first_share: usize,
+        scratch: &Debit<'_>,
+    ) -> Result<(), Error> {
+        let declared = crate::wf::places::stated(m, ty);
+        let writable_only = !walked.view;
+        let mut writable_paths = None;
+        for place in places {
+            for (target, id) in targets.at(place.root) {
+                if (*id as usize) < first_share {
+                    continue;
+                }
+                let armed = Id::Armed(*id);
+                if over(place, target) || place == target {
+                    push(&mut self.contains_shared, armed);
+                    let paths = match &writable_paths {
+                        Some(paths) => paths,
+                        None => writable_paths.insert(projection::carriers(
+                            m,
+                            &declared,
+                            writable_only,
+                            scratch,
+                        )?),
+                    };
+                    if paths
+                        .iter()
+                        .any(|path| overlap(&extend(place, path, false), target))
+                    {
+                        push(&mut self.mutates_shared, armed);
+                    }
+                }
+                if behind(place, target) {
+                    let derefs = place.steps[target.steps.len()..]
+                        .iter()
+                        .filter(|&&(kind, ..)| matches!(kind, 6 | 7))
+                        .count();
+                    if !walked.access.barrier || derefs <= walked.access.storage {
+                        push(&mut self.through_shared, armed);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }

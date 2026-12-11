@@ -53,6 +53,7 @@ pub(crate) fn rt_param(p: hirsel_core_ir::RtParam, actual: Ty) -> Param {
 }
 mod calls;
 mod check;
+pub(crate) mod region_abi;
 pub use check::{CoreCheck, Counts};
 mod cleanup;
 mod clone_glue;
@@ -417,9 +418,7 @@ impl Emitter {
             words,
         )
     }
-    pub(super) fn blob_carrier_row(&mut self) -> TypeId {
-        crate::layout::blob_carrier_row(&mut self.module.types, &mut self.types)
-    }
+
     pub(super) fn writer_frame_row(&mut self) -> TypeId {
         crate::layout::writer_frame_row(
             &mut self.module.types,
@@ -476,7 +475,7 @@ impl Emitter {
             FieldTy::Code(g) => Some(self.pack_ptr(SigId(g.0))),
             FieldTy::CodeSlot(g) => Some(self.pack_slot_ptr(SigId(g.0))),
             FieldTy::Descriptor(g) => Some(self.desc_ptr(SigId(g.0))),
-            FieldTy::Ptr(p) => Some(Ty::Ptr(p)),
+            FieldTy::Ptr(p) | FieldTy::BorrowMut(p) => Some(Ty::Ptr(p)),
             FieldTy::Scalar(s) => Some(Ty::Scalar(s)),
             _ => None,
         }
@@ -1787,12 +1786,12 @@ impl<'c, 'a, 'e> Cx<'c, 'a, 'e> {
     /// copied into a row that owns nothing, such as a scoped view of an `own fn`,
     /// are lent: their owner keeps them.
     fn copy_to(&mut self, to: AddressId, from: ValueId, id: TypeId, n: NodeId) {
-        let transfer = if self.e.needs_drop(id) {
+        let transfer = if !self.e.recipes[id.index()].plain {
             self.consume(Some(from), n);
             Transfer::Move
         } else if let Some(Pointee::Place(PlaceTy::Declared(source))) =
             self.e.pointee_of(self.b.values[from.index()])
-            && self.e.needs_drop(*source)
+            && !self.e.recipes[source.index()].plain
         {
             Transfer::Lend
         } else {
@@ -1800,18 +1799,19 @@ impl<'c, 'a, 'e> Cx<'c, 'a, 'e> {
         };
         self.copy_bytes_to(to, from, id, transfer, n);
     }
-
     /// Copy the bytes of row `id` that `from` points at into place `to` as a view:
     /// owning bytes are lent, their owner keeps them.
     pub(super) fn copy_lent(&mut self, to: AddressId, from: ValueId, id: TypeId, n: NodeId) {
-        let transfer = if self.e.needs_drop(id) {
+        let transfer = if !self.e.recipes[id.index()].plain && !self.e.needs_drop(id) {
+            self.consume(Some(from), n);
+            Transfer::Move
+        } else if self.e.needs_drop(id) {
             Transfer::Lend
         } else {
             Transfer::Plain
         };
         self.copy_bytes_to(to, from, id, transfer, n);
     }
-    /// A fresh place holding a copy of the value `from` points at; its pointer.
     /// Install at `to` the view of the `elem` value at `pointer`: its own bytes, a
     /// copy nobody cleans (FORM #56).
     pub(super) fn install_view(

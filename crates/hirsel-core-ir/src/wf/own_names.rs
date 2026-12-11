@@ -3,8 +3,8 @@ use super::{Refusal, RefusalKind as Kind, refuse};
 use crate::decode::Debit;
 
 mod origins;
-pub(super) use origins::check_call;
 use origins::origins;
+pub(super) use origins::{check_call, traced};
 
 /// Steps by kind: `(0, field, 0)`, `(1, case, field)`, `(2, width, 0)`, the byte
 /// windows `(3, start, end)`, exactly bytes `start..end` of the place before it,
@@ -751,7 +751,8 @@ fn spans(
 
 pub(super) struct LayoutFact {
     fixed_size: Option<u64>,
-    plain: bool,
+    pub(super) plain: bool,
+    pub(super) has_buffer: bool,
     /// Cleaning a value of the type does something (it has a drop recipe).
     pub(super) drops: bool,
 }
@@ -785,6 +786,7 @@ impl<'s, 'b> Layouts<'s, 'b> {
                     hirsel_core_layout::Layout::Compact(_) => None,
                 },
                 plain: recipe.plain,
+                has_buffer: recipe.has_buffer,
                 drops: recipe.drop.is_some(),
             }));
             self.rows = Some(facts);
@@ -872,7 +874,7 @@ pub(super) fn check_moves(b: &Body, layouts: &mut Layouts<'_, '_>) -> Result<(),
                 let PlaceTy::Declared(t) = b.addresses[a.index()].ty else {
                     continue;
                 };
-                let owns = layouts.rows()?.get(t.index()).is_some_and(|r| r.drops);
+                let owns = layouts.rows()?.get(t.index()).is_some_and(|r| !r.plain);
                 refuse(!owns, Kind::OwningCopy, || {
                     format!("a{}: a plain copy of owning bytes", a.0)
                 })
@@ -917,57 +919,8 @@ pub(super) fn ptr_args(b: &Body, e: &Edge) -> Vec<(ValueId, ValueId)> {
         .collect()
 }
 
-/// A signature's kept borrows (OWN-20), strictly ascending. The borrowed result
-/// (the `dest` view, or after specialization a lone `Borrow` result) keeps
-/// address parameters, and a `Borrow` result keeps at least one. A `mut` address
-/// parameter's place may keep other address parameters.
-pub(super) fn anchors(s: &Signature, specialized: bool) -> Result<(), Refusal> {
-    let borrows = s
-        .results
-        .iter()
-        .filter(|r| matches!(r, Result_::Borrow(_)))
-        .count();
-    let held = s.result_anchors().next().is_some();
-    let lone = specialized && matches!(s.results.as_slice(), [Result_::Borrow(_)]);
-    refuse(
-        !held || s.dest.is_some() || lone,
-        Kind::AnchorsNoDest,
-        || "anchors a result with no dest".into(),
-    )?;
-    refuse(
-        borrows == 0 || lone && s.dest.is_none() && held,
-        Kind::AnchorsNoDest,
-        || "a borrowed result is not the anchored lone result of a specialized signature".into(),
-    )?;
-    refuse(
-        s.anchors.windows(2).all(|w| w[0] < w[1]),
-        Kind::AnchorsNotAscending,
-        || "anchors are not ascending".into(),
-    )?;
-    for k in &s.anchors {
-        let from = k.from;
-        refuse(
-            matches!(s.params.get(from as usize), Some(Param::Address { .. })),
-            Kind::AnchorNotAddress,
-            || format!("anchor {from} is not an address parameter"),
-        )?;
-        if let Held::Param(into) = k.into {
-            refuse(
-                into != from
-                    && matches!(
-                        s.params.get(into as usize),
-                        Some(Param::Address {
-                            loan: Loan::Mut,
-                            ..
-                        })
-                    ),
-                Kind::AnchorNotAddress,
-                || format!("anchor {from} is kept by {into}, not another mut address parameter"),
-            )?;
-        }
-    }
-    Ok(())
-}
+mod anchors;
+pub(in crate::wf) use anchors::anchors;
 
 /// Whether slot `s` is a `bool` value place (a drop flag's shape).
 pub(super) fn is_flag_slot(b: &Body, s: usize) -> bool {

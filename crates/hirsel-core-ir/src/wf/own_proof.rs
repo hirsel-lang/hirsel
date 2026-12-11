@@ -612,9 +612,11 @@ impl<'m, 'o, 'a> Projection<'m, 'o, 'a> {
             }
             Act::ReadPacket(_) => return Err("reads a packet, which the model has not".into()),
             Act::Drop(a) => out.push(format!(".drop {}", a.0)),
-            Act::Write(a) | Act::Retag(a, _) | Act::ResultWrite(a) => {
-                out.push(format!(".write {}", a.0))
-            }
+            Act::Refill(a)
+            | Act::Write(a)
+            | Act::Mutate(a)
+            | Act::Retag(a, _)
+            | Act::ResultWrite(a) => out.push(format!(".write {}", a.0)),
             Act::Invalidate(a) => out.push(format!(".invalidate {}", a.0)),
             Act::CopyToDest(_) => {}
             Act::Begin(s) => out.push(format!(".begin {s}")),

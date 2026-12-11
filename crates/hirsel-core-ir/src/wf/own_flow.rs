@@ -51,7 +51,7 @@ pub(super) fn cleaning(
         let facts = layouts.rows()?;
         for (a, info) in b.addresses.iter().enumerate() {
             cleans[a] = matches!(info.ty, PlaceTy::Declared(t)
-                if facts.get(t.index()).is_some_and(|f| f.drops));
+                if facts.get(t.index()).is_some_and(|f| !f.plain));
         }
     }
     Ok(cleans)
@@ -146,6 +146,7 @@ impl Own<'_> {
         let mut seen = Vec::new();
         scratch.reserve(&mut seen, self.tracked.len())?;
         let mut acts = Vec::new();
+        let mut pending = Vec::new();
         let max_args = b
             .calls
             .iter()
@@ -196,23 +197,33 @@ impl Own<'_> {
          -> Result<(), Error> {
             scratch.check()?;
             now.copy_from_slice(start[bi].as_ref().unwrap());
-            for i in insts(bi) {
+            for (offset, i) in insts(bi).iter().enumerate() {
+                let index = b.blocks[bi].insts.start as usize + offset;
+                if check {
+                    self.stale
+                        .bind_regions(index, &now)
+                        .map_err(|e| Error::Own(e.in_block(bi)))?;
+                }
+                self.stale.activated(index, &now, &mut pending);
                 scratch.check()?;
                 self.acts(m, i, &mut acts);
                 let fail = i.fail(b);
                 if !check && let (Some(f), false) = (fail, matches!(i, Inst::Drop { .. })) {
                     // A callee owns its `own` arguments from entry: they are
                     // consumed on its failure edge too (§3.9).
+                    edge_buf.copy_from_slice(&now);
                     for a in acts.iter().filter(|a| matches!(a, Act::Consume(_))) {
-                        self.apply(m, &mut now, a, false, &mut seen)
+                        self.apply(m, &mut edge_buf, a, false, &mut seen)
                             .map_err(|e| Error::Own(e.in_block(bi)))?;
                     }
-                    send(start, queued, work, bi, f.index(), &now)?;
+                    self.stale.arm(&pending, &mut edge_buf, true);
+                    send(start, queued, work, bi, f.index(), &edge_buf)?;
                 }
                 for a in &acts {
                     self.apply(m, &mut now, a, check, &mut seen)
                         .map_err(|e| Error::Own(e.in_block(bi)))?;
                 }
+                self.stale.arm(&pending, &mut now, false);
                 if !check && let (Some(f), true) = (fail, matches!(i, Inst::Drop { .. })) {
                     send(start, queued, work, bi, f.index(), &now)?;
                 }

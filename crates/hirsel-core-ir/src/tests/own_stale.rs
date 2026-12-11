@@ -100,6 +100,41 @@ b2:
     );
 }
 
+/// A region token copied into a scoped field still belongs to the opener.
+#[test]
+pub(super) fn a_non_taking_word_holds_its_region_token() {
+    let body = |actions: &str| {
+        format!(
+            r#"core v1
+type t0 = scoped "Handle" {{ r: ptr(token region) }}
+sig g0 = () -> ()
+inst n0 = app@1/main/f [] []
+fn f0 = n0 g0 {{
+  slot s0 = t0
+  addr a0 = s0 field 0 : ptr(token region)
+b0:
+  live s0
+  v0: ptr(token region) = region_open
+  address a0
+  store a0, v0
+{actions}  dead s0
+  return
+}}
+"#
+        )
+    };
+    let read = "  v1: ptr(token region) = read a0\n";
+    let close = "  region_close v0\n";
+    assert_eq!(
+        refusal("live_token", &body(&format!("{read}{close}"))),
+        Ok(())
+    );
+    assert_eq!(
+        refusal("closed_token", &body(&format!("{close}{read}"))),
+        Err((RefusalKind::StaleBorrow, Some(0)))
+    );
+}
+
 /// Bug (c): a frame word keeps a pointer to a slot past the slot's storage; loading
 /// it after `dead` gives a pointer to storage another slot may reuse.
 #[test]
@@ -625,7 +660,6 @@ b1:
   address a0
   carrier a0 block v1, v0, v0
   address a1
-  store a1, v0
 {order}  dead s0
   return
 b2:
@@ -640,24 +674,48 @@ b2:
         "  v3: ptr(storage seq u64), v4: u64 = alloc for seq u64 capacity v0 align 8 charge v0\n",
     );
     let other = "  free v3 charge v0\n";
-    for operation in ["  v8: u64 = read a1\n", "  store a1, v0\n"] {
-        assert_eq!(
-            refusal(
-                "freed_view",
-                &body(&format!("{free}{again}{operation}{other}"))
-            ),
-            Err((RefusalKind::StaleBorrow, Some(1))),
-            "{operation}"
-        );
-        assert_eq!(
-            refusal(
-                "live_view",
-                &body(&format!("{again}{operation}{free}{other}"))
-            ),
-            Ok(()),
-            "{operation}"
-        );
-    }
+    let read = "  v8: u64 = read a1\n";
+    assert_eq!(
+        refusal("freed_view", &body(&format!("{free}{again}{read}{other}"))),
+        Err((RefusalKind::StaleBorrow, Some(1)))
+    );
+    assert_eq!(
+        refusal("live_view", &body(&format!("{again}{read}{free}{other}"))),
+        Ok(())
+    );
+    assert_eq!(
+        refusal(
+            "write_live_view",
+            &body(&format!("{again}  store a1, v0\n{free}{other}"))
+        ),
+        Err((RefusalKind::WriteThroughShared, Some(1)))
+    );
+    // A region buffer permits the write until the allocation's region closes.
+    let buffer = |order: &str| {
+        body(order)
+            .replace("view seq u64", "mut seq u64")
+            .replace("v1: ptr(storage seq u64), v2: u64 = alloc for seq u64 capacity v0 align 8 charge v0",
+                     "v3: ptr(token region) = region_open\n  v1: ptr(storage seq u8), v2: u64, v4: u64 = alloc region v0 align 8 charge v0 in v3")
+            .replace("mut seq u64", "mut seq u8")
+            .replace("v6: ptr(storage seq u64)", "v6: ptr(storage seq u8)")
+            .replace("index v5 : u64", "index v5 : u8")
+            .replace("  address a1\n", "  address a1\n  v8: u8 = const 1\n")
+            .replace("b2:\n  dead", "b2:\n  region_close v3\n  dead")
+    };
+    assert_eq!(
+        refusal(
+            "write_live_buffer",
+            &buffer("  store a1, v8\n  region_close v3\n")
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        refusal(
+            "write_closed_buffer",
+            &buffer("  region_close v3\n  store a1, v8\n")
+        ),
+        Err((RefusalKind::StaleBorrow, Some(1)))
+    );
 }
 
 /// Bug (R1): a view of a body's own block could be handed to the caller and the
@@ -706,7 +764,7 @@ pub(super) fn a_region_block_dies_with_its_region() {
     let body = |order: &str| {
         format!(
             r#"core v1
-type t0 = scoped "Blob" {{ data: view seq u8 }}
+type t0 = scoped "Blob" {{ data: mut seq u8 }}
 inst n0 = core@1/m/probe [] []
 sig g0 = () -> (u8)
 fn f0 = n0 g0 {{
@@ -749,3 +807,6 @@ b2:
         Ok(())
     );
 }
+
+pub(super) mod region;
+pub(super) mod view_storage;

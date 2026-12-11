@@ -188,7 +188,7 @@ pub(super) fn check_signatures(
             || format!("g{i}: a never signature has results"),
         )
         .map_err(Error::Invalid)?;
-        own::anchors(s, specialized).map_err(|e| Error::Own(e.within(format_args!("g{i}"))))?;
+        own::anchors(m, s, specialized).map_err(|e| Error::Own(e.within(format_args!("g{i}"))))?;
     }
 
     // Refuse any cycle among signature and pointee rows that does not cross a type row (§3.7).

@@ -96,6 +96,7 @@ fn plan_field(tables: &Tables<'_>, t: &FieldTy) -> Result<Plan> {
         FieldTy::Scalar(_)
         | FieldTy::Vector(_)
         | FieldTy::Ptr(_)
+        | FieldTy::BorrowMut(_)
         | FieldTy::Descriptor(_)
         | FieldTy::RegionRef(_)
         | FieldTy::Fn(_)
@@ -103,6 +104,7 @@ fn plan_field(tables: &Tables<'_>, t: &FieldTy) -> Result<Plan> {
         | FieldTy::Dest
         | FieldTy::Writer
         | FieldTy::View(_)
+        | FieldTy::Mut(_)
         | FieldTy::Locator(_) => Plan::Empty,
         FieldTy::Array(e, n) => Plan::Array(
             *n,
@@ -182,6 +184,7 @@ impl Glue<'_, '_, '_> {
             FieldTy::Scalar(_)
             | FieldTy::Vector(_)
             | FieldTy::Ptr(_)
+            | FieldTy::BorrowMut(_)
             | FieldTy::Descriptor(_)
             | FieldTy::RegionRef(_)
             | FieldTy::Fn(_)
@@ -189,6 +192,7 @@ impl Glue<'_, '_, '_> {
             | FieldTy::Dest
             | FieldTy::Writer
             | FieldTy::View(_)
+            | FieldTy::Mut(_)
             | FieldTy::Locator(_)
             | FieldTy::FrozenBytes => true,
             _ => false,

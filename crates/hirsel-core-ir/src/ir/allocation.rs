@@ -163,7 +163,7 @@ pub fn carrier_edge(shapes: &[Row], place: PlaceTy) -> Option<&FieldTy> {
         return None;
     };
     let mut ty = &f.ty;
-    while let FieldTy::View(inner) = ty {
+    while let FieldTy::View(inner) | FieldTy::Mut(inner) = ty {
         ty = inner;
     }
     matches!(ty, FieldTy::Seq(_) | FieldTy::Columns(_) | FieldTy::Map(..)).then_some(ty)

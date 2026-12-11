@@ -56,7 +56,7 @@ fn field_at<'a>(input: &'a c::Module, t: &'a FieldTy) -> At<'a> {
         FieldTy::Inline(t) => held(input, TypeId(t.0)),
         FieldTy::Box(t) => At::Box(TypeId(t.0)),
         FieldTy::Rc(t) | FieldTy::Arc(t) | FieldTy::Shared(t) => At::Counted(TypeId(t.0)),
-        FieldTy::Ptr(pt) => At::PtrVal(*pt),
+        FieldTy::Ptr(pt) | FieldTy::BorrowMut(pt) => At::PtrVal(*pt),
         FieldTy::Array(e, n) => At::Array(e, *n),
         ft @ (FieldTy::Seq(_) | FieldTy::Columns(_) | FieldTy::Map(..)) => At::Carrier(ft),
         FieldTy::Locator(_)

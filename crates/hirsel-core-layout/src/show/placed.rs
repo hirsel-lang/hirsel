@@ -123,7 +123,7 @@ impl Placed<'_> {
             },
             FieldTy::Inline(row) => return self.row(*row),
             FieldTy::Box(row) => Node::Boxed(self.row(*row)),
-            FieldTy::View(inner) => return self.field(inner, hint),
+            FieldTy::View(inner) | FieldTy::Mut(inner) => return self.field(inner, hint),
             FieldTy::Seq(inner)
                 if *hint == Hint::String && **inner == FieldTy::Scalar(Scalar::U8) =>
             {

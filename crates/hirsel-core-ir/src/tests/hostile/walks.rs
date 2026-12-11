@@ -97,8 +97,9 @@ fn anchored(
     s.anchors = anchors
         .iter()
         .map(|&(into, from)| Kept {
+            fields: vec![],
             into: into.map_or(Held::Result, Held::Param),
-            from,
+            from: crate::KeptFrom::Place(from),
         })
         .collect();
     m.signatures.push(s);

@@ -45,7 +45,9 @@ fn named(field: &FieldTy, out: &mut Vec<TypeId>) {
         | FieldTy::Arc(t)
         | FieldTy::Shared(t)
         | FieldTy::RegionRef(t) => out.push(TypeId(t.0)),
-        FieldTy::Seq(item) | FieldTy::Array(item, _) | FieldTy::View(item) => named(item, out),
+        FieldTy::Seq(item) | FieldTy::Array(item, _) | FieldTy::View(item) | FieldTy::Mut(item) => {
+            named(item, out)
+        }
         _ => {}
     }
 }
@@ -169,13 +171,7 @@ impl Derive<'_> {
             c.jump(finish, &[]);
         } else {
             self.pop_glue_frame(
-                c,
-                m.frame_ty,
-                m.frame_addr,
-                &m.cases,
-                mark,
-                &m.resumes,
-                finish,
+                c, m.frame_ty, frame_slot, &m.cases, mark, &m.resumes, finish,
             );
         }
         c.unwind = None;
@@ -288,7 +284,7 @@ impl Derive<'_> {
         &mut self,
         c: &mut Code,
         frame_ty: TypeId,
-        frame_addr: AddressId,
+        frame_slot: SlotId,
         cases: &[PtId],
         mark: ValueId,
         arms: &[BlockId],
@@ -298,6 +294,15 @@ impl Derive<'_> {
             c.jump(empty, &[]);
             return;
         }
+        // The pushed frame has been copied to the glue stack. Its pointer words
+        // may have expired. Start a new lifetime for the output of the pop.
+        c.inst(Inst::StorageDead { slot: frame_slot });
+        c.inst(Inst::StorageLive { slot: frame_slot });
+        let frame_addr = c.addr_at(
+            AddressBase::Slot(frame_slot),
+            &[],
+            PlaceTy::Declared(frame_ty),
+        );
         let ok = self
             .runtime_args(
                 c,
@@ -644,7 +649,7 @@ impl Derive<'_> {
                 };
                 Ok(self.descend(c, m, TypeId(t.0), px, py, then))
             }
-            FieldTy::View(inner) => self.walk_field(c, m, inner, x, y, then),
+            FieldTy::View(inner) | FieldTy::Mut(inner) => self.walk_field(c, m, inner, x, y, then),
             FieldTy::Seq(item) | FieldTy::Array(item, _) => {
                 let array = match field {
                     FieldTy::Array(_, n) => Some(*n),

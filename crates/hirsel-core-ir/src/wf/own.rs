@@ -33,16 +33,11 @@
 //! is a memmove of plain bytes: an operand that may own is refused, so no value
 //! changes owner through one.
 //!
-//! A drop flag (a whole `bool` slot, as [`written`] reads one) guards the drops on
-//! the `yes` edge of a branch on a read of it. For each place and each flag guarding
-//! one of its drops, the state is the set of reachable (dropped, flag) pairs: a store
-//! of the flag sets its half, a branch on it keeps the pairs of its edge. A place
-//! may be dropped only where every one of its pairings says so, so a drop under a
-//! flag cleared by the move that consumed the place is not a second drop.
-//!
-//! A drop or use of a place overlapping (one's steps a prefix of the other's) a
-//! place that may be dropped is an error naming both.
-//!
+//! A drop flag (a whole `bool` slot, as [`written`] reads one) guards drops on the
+//! `yes` edge of a branch on its read. For each guarded place, state tracks reachable
+//! (dropped, flag) pairs: a flag store sets its half and a branch filters by edge, so a
+//! drop under a flag cleared by a move is not a second drop. Overlapping dropped places
+//! are refused naming both.
 //! A `copy`/`move` of a type that needs cleanup from a view-rooted (or tracked
 //! view-derived) place makes the tracked places it writes whole view-derived; their
 //! drop is R3 ([`Own::derive`]). Covering writes, `live` and `dead` clear the bit.
@@ -309,7 +304,11 @@ impl Own<'_> {
                 }
             }
             Act::Invalidate(a) => self.invalidate(now, &self.rewrites[a.index()], seen),
-            Act::Write(a) | Act::Retag(a, _) | Act::ResultWrite(a) => {
+            Act::Refill(a)
+            | Act::Write(a)
+            | Act::Mutate(a)
+            | Act::Retag(a, _)
+            | Act::ResultWrite(a) => {
                 self.invalidate(now, &self.rewrites[a.index()], seen);
                 // Any non-`store` write (copy/move/set_case/mut-arg/partial store) that may
                 // touch a drop-flag slot invalidates its tracked value and marks its reads stale.
@@ -549,7 +548,7 @@ pub(super) fn prepare<'a>(
     modes::keeps(m, sig, b, &n, &modes, entry.len(), scratch)?;
     // The one loan check: every call's `mut` places against its other arguments
     // in the loan view, whose bytes go back before the flow is built.
-    let stale = stale::wanted(m, b, &views, &modes);
+    let stale = stale::wanted(m, b, &views, &modes, ats);
     let l = if b.calls.is_empty() && !stale {
         None
     } else {
@@ -991,7 +990,7 @@ pub(super) fn prepare<'a>(
     own.consumed = width;
     width += own.modes.owned;
     if let Some(l) = l.filter(|_| stale) {
-        own.stale = stale::Stale::new(m, sig, &own, &l, scratch)?;
+        own.stale = stale::Stale::new(m, sig, &own, &l, ats, scratch)?;
         own.stale.at = width;
         width += own.stale.width;
     }

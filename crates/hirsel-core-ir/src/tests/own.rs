@@ -199,8 +199,9 @@ fn f4 = n1 g1 extern
         };
         let mut native = load("projected loan", &text);
         native.signatures[3].anchors = vec![Kept {
+            fields: vec![],
             into: Held::Result,
-            from: 0,
+            from: crate::KeptFrom::Place(0),
         }];
         let checked = wf::specialized_module(&native);
         if drop_owner {

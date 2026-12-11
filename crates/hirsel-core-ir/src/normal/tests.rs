@@ -337,10 +337,10 @@ fn f0 = n0 g0 {
 ",
     );
     let encoded = encode(&module, FuncId(0));
-    // Literal v11 wire fields and hashes derived independently from PROG-10.
+    // Literal v12 wire fields and hashes derived independently from PROG-10.
     // SHA-256 frames the domain and payload with u64le lengths.
     let body = hex(concat!(
-        "484952424f4459000b00",               // HIRBODY, NUL, u16le version 11
+        "484952424f4459000c00",               // HIRBODY, NUL, u16le version 12
         "000100010000090000000000",           // types, () -> (u64) signature, pointees, statics
         "010c61707040312f6d61696e2f66000000", // instance app@1/main/f
         "01000000010100010000",               // one function and block, const v0
@@ -351,7 +351,7 @@ fn f0 = n0 g0 {
     let hash = encoded.hash();
     assert_eq!(
         hash.0.as_slice(),
-        hex("ba20ceeef5fca7ca11cdde36df8fcffaba9b461f0973dcfef05923cd11861905")
+        hex("525f41970bda8cf476229ccea10fa4f2cb99f9639e3b4a9cf22858de7db023da")
     );
     let identity = module.identity(module.functions[0].instance);
     let addresses = crate::address::code_groups(
@@ -366,7 +366,7 @@ fn f0 = n0 g0 {
         |group, _| {
             assert_eq!(
                 group.0.as_slice(),
-                hex("dce328f28d5b220e5b430b067c2d005b1f582d648d62e7bc0c8a32a705083eaa"),
+                hex("e5a073f69451f71921a1013b0ed1ebb74b35222be31881a9842ae2a37179012b"),
             )
         },
     )
@@ -374,11 +374,11 @@ fn f0 = n0 g0 {
     let address = addresses[&identity];
     assert_eq!(
         address.0.as_slice(),
-        hex("82deee4814afe63f4abe89726f2800dee4236be108fc820829fc08372b7a9ba8")
+        hex("9335abe03c109f9bbdd89f019454175367ce9bb3af621bcea2678af02f2687af")
     );
     assert_eq!(
         crate::code_revision(address).0.as_slice(),
-        hex("ac8358cefc667df115fb6ab43201a5f3ff444740e225eadba377262a732a59fb")
+        hex("353566bdf9ead08794a3a648be7a74c277822e0fa6943a02e9118e9b4cac12a9")
     );
     let widen = Identity::plain(DefPath::core("float.widen"));
     assert_eq!(

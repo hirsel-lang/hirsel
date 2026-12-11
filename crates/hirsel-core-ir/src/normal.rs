@@ -38,10 +38,10 @@ pub(crate) fn closure_hash(
     ContentHash::of_parts(crate::static_data::SCALAR_CLOSURE_DOMAIN, [&out.bytes[..]])
 }
 
-pub const VERSION: u16 = 11;
-pub const BODY_HASH_DOMAIN: &str = "hirsel.code-body.v11";
-pub const ANNEX_HASH_DOMAIN: &str = "hirsel.code-annex.v11";
-const ANNEX_MAGIC: &[u8] = b"HIRANNEX\0\x0b\x00";
+pub const VERSION: u16 = 12;
+pub const BODY_HASH_DOMAIN: &str = "hirsel.code-body.v12";
+pub const ANNEX_HASH_DOMAIN: &str = "hirsel.code-annex.v12";
+const ANNEX_MAGIC: &[u8] = b"HIRANNEX\0\x0c\x00";
 const SIGNATURE_DOMAIN: &str = "hirsel.code-signature.v4";
 
 mod plan;

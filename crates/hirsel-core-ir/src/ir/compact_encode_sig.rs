@@ -8,7 +8,12 @@ impl FastVec<'_> {
                 + sig.results.len() * 6
                 + 6
                 + 9
-                + sig.anchors.len() * 10
+                + sig.anchors.len() * 21
+                + sig
+                    .anchors
+                    .iter()
+                    .map(|k| k.fields.len() * 5)
+                    .sum::<usize>()
                 + 1,
         );
         self.var_u64_u(sig.params.len() as u64);
@@ -56,12 +61,24 @@ impl FastVec<'_> {
         for a in &sig.anchors {
             match a.into {
                 Held::Result => self.u8_u(0),
+                Held::Input(k) => {
+                    self.u8_u(2);
+                    self.var_u32_u(k);
+                }
                 Held::Param(k) => {
                     self.u8_u(1);
                     self.var_u32_u(k);
                 }
             }
-            self.var_u32_u(a.from);
+            self.u8_u(match a.from {
+                KeptFrom::Place(_) => 0,
+                KeptFrom::Region(_) => 1,
+            });
+            self.var_u32_u(a.from.parameter());
+            self.var_u64_u(a.fields.len() as u64);
+            for &f in &a.fields {
+                self.var_u32_u(f);
+            }
         }
         self.bool_u(sig.never);
     }

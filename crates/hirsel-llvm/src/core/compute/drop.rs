@@ -163,6 +163,7 @@ impl Plan {
             FieldTy::Scalar(_)
             | FieldTy::Vector(_)
             | FieldTy::Ptr(_)
+            | FieldTy::BorrowMut(_)
             | FieldTy::Descriptor(_)
             | FieldTy::CodeSlot(_)
             | FieldTy::Fn(_)
@@ -173,6 +174,7 @@ impl Plan {
             | FieldTy::Writer
             | FieldTy::Code(_)
             | FieldTy::View(_)
+            | FieldTy::Mut(_)
             | FieldTy::FixedSpan(_)
             | FieldTy::SeqSpan(_)
             | FieldTy::IndexedSpan(_)

@@ -184,7 +184,8 @@ fn release_recipe_canonical_frame() {
         }
     }
     let mut obsolete_body = bytes.clone();
-    obsolete_body[normal_form..normal_form + 2].copy_from_slice(&5u16.to_le_bytes());
+    obsolete_body[normal_form..normal_form + 2]
+        .copy_from_slice(&(crate::normal::VERSION - 1).to_le_bytes());
     assert_eq!(
         decode(&obsolete_body),
         Err(DecodeError::Unsupported(

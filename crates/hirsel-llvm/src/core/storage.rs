@@ -142,7 +142,7 @@ impl FunctionEmitter<'_> {
             FieldTy::Inline(t) => self.kind_of(TypeId(t.0)),
             FieldTy::Box(t) => At::Box(TypeId(t.0)),
             FieldTy::Rc(t) | FieldTy::Arc(t) | FieldTy::Shared(t) => At::Counted(TypeId(t.0)),
-            FieldTy::Ptr(pt) => At::PtrVal(*pt),
+            FieldTy::Ptr(pt) | FieldTy::BorrowMut(pt) => At::PtrVal(*pt),
             FieldTy::Array(e, n) => At::Array(e.clone(), *n),
             ft @ (FieldTy::Seq(_) | FieldTy::Columns(_) | FieldTy::Map(..)) => {
                 At::Carrier(Box::new(ft.clone()))

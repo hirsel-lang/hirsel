@@ -9,6 +9,10 @@ pub(in crate::wf) enum Act {
     ReadPacket(ValueId),
     Drop(AddressId),
     Write(AddressId),
+    /// A whole copy replaces the descriptor in a view carrier.
+    Refill(AddressId),
+    /// A callee may mutate the place and may leave its original words intact.
+    Mutate(AddressId),
     /// A `set_case`: a write of the tag alone, which ends what lies in the payload
     /// of any other case.
     Retag(AddressId, u32),
@@ -126,7 +130,19 @@ impl Own<'_> {
                 {
                     out.push(Act::Drop(from));
                 }
-                out.push(Act::Write(to));
+                out.push(
+                    if matches!(
+                        i,
+                        Inst::Copy {
+                            len: CopyLen::Whole,
+                            ..
+                        }
+                    ) {
+                        Act::Refill(to)
+                    } else {
+                        Act::Write(to)
+                    },
+                );
                 if self.has_dest
                     && self.n.addrs[to.index()]
                         .iter()
@@ -169,7 +185,10 @@ impl Own<'_> {
                         None => out.push(Act::ResultWrite(a)),
                         Some(Some(Param::Address {
                             loan: Loan::Mut, ..
-                        })) => out.push(Act::Write(a)),
+                        })) => {
+                            out.push(Act::Use(a));
+                            out.push(Act::Mutate(a));
+                        }
                         _ => out.push(Act::Use(a)),
                     }
                 }
@@ -288,6 +307,8 @@ impl Own<'_> {
             let base = match act {
                 Act::Use(a)
                 | Act::Drop(a)
+                | Act::Mutate(a)
+                | Act::Refill(a)
                 | Act::Write(a)
                 | Act::Retag(a, _)
                 | Act::ResultWrite(a)

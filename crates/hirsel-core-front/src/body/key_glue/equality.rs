@@ -161,7 +161,9 @@ impl Derive<'_> {
                 let y = c.pointer_of(self.module, b);
                 self.equal_type(c, op, TypeId(t.0), x, y, no)?;
             }
-            FieldTy::View(inner) => self.equal_field(c, op, inner, a, b, no)?,
+            FieldTy::View(inner) | FieldTy::Mut(inner) => {
+                self.equal_field(c, op, inner, a, b, no)?
+            }
             // Two located values are equal when their packed encodings order equal
             // (FORM #63, #65); the locators' addresses never matter.
             FieldTy::Locator(target) => {

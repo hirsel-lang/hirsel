@@ -111,6 +111,8 @@ tags!(FieldTy {
     27 => Ptr(part0),
     28 => Descriptor(part0),
     29 => CodeSlot(part0),
+    30 => Mut(part0),
+    31 => BorrowMut(part0),
 });
 
 tags!(TokenKind {
@@ -876,6 +878,12 @@ tags!(Result_ {
 tags!(Held {
     0 => Result,
     1 => Param(part0),
+    2 => Input(part0),
+});
+
+tags!(KeptFrom {
+    0 => Place(part0),
+    1 => Region(part0),
 });
 
 tags!(Loan {

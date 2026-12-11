@@ -207,6 +207,15 @@ handed out, or the operation fails with `Bounds`. This guards against a program 
 children, not against the engine's own writes. A fit failure earlier in the callback is
 returned at once; no `Child` exists yet to check.
 
+Checked CoreIR still has a gap for streaming lookups. The locator returned by
+`writer.completed` or `writer.last_completed` borrows the whole live buffer.
+Its offset identifies the element, but the carrier does not bound the view to
+the completed bytes. The s8w public cutover (slices 3 and 4 together) replaces
+this lend with a bounded locator. Until then, ordinary whole lends from a
+live mutable carrier can also escape in a result. The cutover enforces both
+the ordinary holder-escape refusal (L3) and bounded writer publication (L13)
+on every module.
+
 Every call that takes a writer and returns a `Result` is the operand of a `?` that
 propagates to the enclosing function or callback, or in its **returned tail**: the operand
 of `return`, or the body's result reached through blocks and `if` and `match` arms, never a

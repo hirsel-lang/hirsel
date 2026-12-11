@@ -746,6 +746,49 @@ pub fn reroot(t: &mut impl TyRead, ty: TyId, from: Root, to: TyId) -> TyId {
     }
 }
 
+/// Does this type refer to the invocation's region parameter at the given binder depth?
+pub(crate) fn callable_param_root(t: &impl TyRead, ty: TyId, parameter: u32, depth: u32) -> bool {
+    match t.kind(ty) {
+        TyKind::Region(Root::CallableParameter {
+            depth: bound,
+            index: i,
+        }) => *i == parameter && *bound == depth,
+        TyKind::Anchored(inner, root) => {
+            matches!(t.kind(*root), TyKind::Region(Root::CallableParameter {depth: bound, index: i}) if *i == parameter && *bound == depth)
+                || callable_param_root(t, *inner, parameter, depth)
+        }
+        TyKind::Tuple(xs) | TyKind::Adt(_, xs) => xs
+            .iter()
+            .any(|&x| callable_param_root(t, x, parameter, depth)),
+        TyKind::Array(x, _) | TyKind::View(x) => callable_param_root(t, *x, parameter, depth),
+        TyKind::Fn(ps, r, _, _) => {
+            ps.iter()
+                .any(|&(_, p)| callable_param_root(t, p, parameter, depth + 1))
+                || callable_param_root(t, *r, parameter, depth + 1)
+        }
+        _ => false,
+    }
+}
+
+/// Region holds of a tuple belong to individual output fields. Other result
+/// shapes can carry the hold anywhere in the value (including a variant payload).
+pub(crate) fn region_result_fields(t: &impl TyRead, ty: TyId, parameter: u32) -> Vec<Vec<u32>> {
+    fn collect(t: &impl TyRead, ty: TyId, p: u32, path: &mut Vec<u32>, out: &mut Vec<Vec<u32>>) {
+        if let TyKind::Tuple(items) = t.kind(ty) {
+            for (i, &item) in items.iter().enumerate() {
+                path.push(i as u32);
+                collect(t, item, p, path, out);
+                path.pop();
+            }
+        } else if callable_param_root(t, ty, p, 0) {
+            out.push(path.clone());
+        }
+    }
+    let mut fields = Vec::new();
+    collect(t, ty, parameter, &mut Vec::new(), &mut fields);
+    fields
+}
+
 /// Close a function/closure declaration's formal roots over its callable binder.
 pub fn bind_callable_roots(t: &mut impl TyRead, ty: TyId) -> TyId {
     if !has_region(t, ty) {

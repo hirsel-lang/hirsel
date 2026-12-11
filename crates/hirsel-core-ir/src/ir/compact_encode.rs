@@ -15,12 +15,12 @@ use serde::Serialize;
 use std::io;
 use std::ptr;
 
-/// Encode `module` into `out` in the exact compact tagged-varint format of
-/// `hirsel_core_ids::encoding::write_compact_vec`.
+/// Encode the module in the tagged-varint format of [`encoding::write_compact_vec`].
 pub fn write_compact_module(out: &mut Vec<u8>, module: &Module) -> io::Result<()> {
     if hirsel_core_ids::relocate::is_active() {
         return encoding::write_compact_vec(out, module);
     }
+    out.extend_from_slice(&ModuleFormat::PREFIX);
     let mut w = FastVec::new(out);
     w.module(module);
     w.finish()
@@ -388,123 +388,6 @@ impl<'a> FastVec<'a> {
         }
     }
 
-    fn field_ty(&mut self, f: &FieldTy) {
-        self.ensure(15);
-        match f {
-            FieldTy::Scalar(s) => {
-                self.u8_u(0);
-                self.scalar_u(*s);
-            }
-            FieldTy::Vector(v) => {
-                self.u8_u(1);
-                self.vector_u(*v);
-            }
-            FieldTy::Inline(id) => {
-                self.u8_u(2);
-                self.var_u32_u(id.0);
-            }
-            FieldTy::Box(id) => {
-                self.u8_u(3);
-                self.var_u32_u(id.0);
-            }
-            FieldTy::Seq(inner) => {
-                self.u8_u(4);
-                self.field_ty(inner);
-            }
-            FieldTy::Columns(inner) => {
-                self.u8_u(5);
-                self.field_ty(inner);
-            }
-            FieldTy::Rc(id) => {
-                self.u8_u(6);
-                self.var_u32_u(id.0);
-            }
-            FieldTy::Arc(id) => {
-                self.u8_u(7);
-                self.var_u32_u(id.0);
-            }
-            FieldTy::RegionRef(id) => {
-                self.u8_u(8);
-                self.var_u32_u(id.0);
-            }
-            FieldTy::Array(inner, n) => {
-                self.u8_u(9);
-                self.field_ty(inner);
-                self.ensure(9);
-                self.var_u64_u(*n);
-            }
-            FieldTy::Fn(sig) => {
-                self.u8_u(10);
-                self.var_u32_u(sig.0);
-            }
-            FieldTy::OwnFn(sig) => {
-                self.u8_u(11);
-                self.var_u32_u(sig.0);
-            }
-            FieldTy::ScopedFn(sig) => {
-                self.u8_u(12);
-                self.var_u32_u(sig.0);
-            }
-            FieldTy::View(inner) => {
-                self.u8_u(13);
-                self.field_ty(inner);
-            }
-            FieldTy::Handle(h) => {
-                self.u8_u(14);
-                self.u8_u(*h as u8);
-            }
-            FieldTy::Map(k, v) => {
-                self.u8_u(15);
-                self.field_ty(k);
-                self.field_ty(v);
-            }
-            FieldTy::Text => self.u8_u(16),
-            FieldTy::FixedSpan(inner) => {
-                self.u8_u(17);
-                self.field_ty(inner);
-            }
-            FieldTy::SeqSpan(inner) => {
-                self.u8_u(18);
-                self.field_ty(inner);
-            }
-            FieldTy::IndexedSpan(inner) => {
-                self.u8_u(19);
-                self.field_ty(inner);
-            }
-            FieldTy::Link(id) => {
-                self.u8_u(20);
-                self.var_u32_u(id.0);
-            }
-            FieldTy::Locator(inner) => {
-                self.u8_u(21);
-                self.field_ty(inner);
-            }
-            FieldTy::FrozenBytes => self.u8_u(22),
-            FieldTy::Shared(id) => {
-                self.u8_u(23);
-                self.var_u32_u(id.0);
-            }
-            FieldTy::Dest => self.u8_u(24),
-            FieldTy::Writer => self.u8_u(25),
-            FieldTy::Code(sig) => {
-                self.u8_u(26);
-                self.var_u32_u(sig.0);
-            }
-            FieldTy::Ptr(pt) => {
-                self.u8_u(27);
-                self.var_u32_u(pt.0);
-            }
-            FieldTy::Descriptor(sig) => {
-                self.u8_u(28);
-                self.var_u32_u(sig.0);
-            }
-            FieldTy::CodeSlot(sig) => {
-                self.u8_u(29);
-                self.var_u32_u(sig.0);
-            }
-        }
-    }
-
     fn pointee(&mut self, pt: &Pointee) {
         self.ensure(12);
         match pt {
@@ -851,7 +734,6 @@ impl<'a> FastVec<'a> {
     }
 
     fn module(&mut self, m: &Module) {
-        // items
         self.len(m.items.len());
         for item in &m.items {
             self.def_path(item);
@@ -987,6 +869,8 @@ impl Drop for FastVec<'_> {
     }
 }
 
+#[path = "compact_encode_field.rs"]
+mod field;
 #[path = "compact_encode_inst.rs"]
 mod inst;
 #[path = "compact_encode_sig.rs"]

@@ -254,20 +254,14 @@
 //!   data pointer from the place, then the element), as for an owned `T`; a
 //!   returned view copies `T`'s size (24 bytes for a carrier). `Option[View[T]]`
 //!   has `Option[T]`'s layout and no cleanup.
-//! - **A view field** of a scoped type is `FieldTy::View(T's field type)`: `T`'s
-//!   size, alignment and logical size, cleaned by nobody, refused outside scoped
-//!   holders (core.md: scoped values are never stored in own, region or resource
-//!   fields or collections). A view of a view-typed field is those same bytes
-//!   again. A view of compact data is its locator (Compact data), so
-//!   `FieldTy::View(Inline(C))` of a compact `C` is laid out as a `Locator`.
-//! - **An owning install gives the block up**; a view install borrows it: once the block
-//!   goes, wf refuses every use of its words and a return keeping them (`StaleBorrow`).
-//! - **Inside a generic template** the rule is the same: a view of `$i` is a row
-//!   `View[$i]` that materialization lays out by substitution alone, as the argument's
-//!   own row with no cleanup (a `Locator` for a compact argument). At `T = String`,
-//!   `View[T]` and `View[List[u8]]` are the 24-byte carrier, identical to the concrete
-//!   row, so a template and concrete code agree on every `Option[View[T]]` that crosses
-//!   between them. No per-instance kind flag is needed: a view is never a pointer word.
+//! - A scoped `View(F)` field matches F's layout with no cleanup; its carrier
+//!   storage is read-only everywhere (compact data uses a locator; nested views add no word).
+//! - A scoped `Mut(F)` field is the sole writable carrier for cleanup-free region storage:
+//!   block install consumes a region allocation, whole move transfers or freezes into a view,
+//!   both keep the region hold, and closing the region ends access through either carrier.
+//! - Scoped captures borrow caller storage (`borrow mut p` writes; `view ptr p` is read-only).
+//! - Installing an owned block into a view borrows it; dropping it refuses use (`StaleBorrow`).
+//! - Generic `View[$i]` uses the substituted layout with no cleanup (e.g. `Option[View[String]]`).
 //!
 //! # Strings and literals (FORM v1b)
 //!
@@ -1003,10 +997,13 @@
 //! wf refuses a body that writes or drops its own `view` parameter's place,
 //! writes its own `take` parameter's place (store, copy to, set case, lending it
 //! `mut` or as a destination), or lends a `mut` place, `mut` borrow or destination
-//! that may share bytes with what another argument names. A `view` or `take` freezes the
-//! parameter's own bytes: the place of its row, reached through no `deref`. A
-//! write behind a `deref`, directly or through a pointer read from the place, is
-//! not a write of it (Logs).
+//! that may share bytes with what another argument names.
+//! A `take` freezes its parameter's own row. A `view` also freezes the storage
+//! of every carrier in that row, recursively through inline fields, variants,
+//! arrays and carrier elements. A box or counted handle in those bytes stays
+//! frozen, while its payload follows the holder's access rules (Logs).
+//! An ordinary scoped pointer lent from a viewed place retains its borrow.
+//! A lend of a carrier shares its storage until its destination is refilled.
 //!
 //! For two arguments a place reaches further. A place is a root and the steps
 //! from it, followed through base addresses, `pointer` results, block parameters
@@ -1054,6 +1051,7 @@
 //! - A buffer is storage reached through a carrier's data pointer by `index` or `byte`.
 //!   Moves transfer buffers between carriers, so they share `Buffers` unless the body
 //!   seals or views their carrier ([`roles`]). A view gives its buffer `ViewBuffers`.
+//!   The verifier checks writes to that storage in every body.
 //! - `Buffer(root)`: the buffers of a **sealed** `mut` or `take` parameter, whose
 //!   buffer never changes hands within the body. Every address that reaches the
 //!   carrier is a carrier-role word access, a `pointer` of one, or a `view` lend

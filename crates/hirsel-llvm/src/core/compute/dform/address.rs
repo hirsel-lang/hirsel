@@ -488,7 +488,9 @@ impl Dfn<'_, '_> {
                 Some(WalkTy::Field(
                     ft @ (FieldTy::Seq(_) | FieldTy::Columns(_) | FieldTy::Map(..)),
                 )) => Some(WalkTy::Storage(ft)),
-                Some(WalkTy::Field(FieldTy::Ptr(pt))) => self.pointee_walk(pt),
+                Some(WalkTy::Field(FieldTy::Ptr(pt) | FieldTy::BorrowMut(pt))) => {
+                    self.pointee_walk(pt)
+                }
                 _ => None,
             },
             Step::Field(field) => match ty {

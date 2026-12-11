@@ -41,7 +41,7 @@ pub use host_op::{HostOp, host_drop_symbol};
 mod signature;
 pub use pointee::{CarrierKind, Pointee, PtId, TokenKind};
 pub use runtime_types::{RtOp, RtParam, RtPtr, RtSig, RtTy, Wait};
-pub use signature::{Held, Kept, Loan, Param, Result_, Signature};
+pub use signature::{Held, Kept, KeptFrom, Loan, Param, Result_, Signature};
 pub use simd::{LaneMap, SimdOp, SimdTernaryOp};
 
 use crate::decode::{Debit, DecodeResult};
@@ -888,6 +888,7 @@ pub const WRITER_DEST_STATE_SHAPE: &str = "$hirsel.writer.destination-state";
 /// One unit of emission.
 #[derive(serde::Deserialize, Clone, Debug, Default, Eq, PartialEq, Hash)]
 pub struct Module {
+    pub format: ModuleFormat,
     pub items: Vec<DefPath>,
     /// Named shapes. Their `TypeRef` and `FuncRef` index `types` and `functions`.
     pub types: Vec<Row>,
@@ -945,3 +946,4 @@ pub struct Module {
 }
 
 mod serialization;
+pub use serialization::ModuleFormat;

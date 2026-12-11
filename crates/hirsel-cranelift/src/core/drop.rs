@@ -869,6 +869,7 @@ impl Glue<'_, '_, '_> {
             FieldTy::Scalar(_)
             | FieldTy::Vector(_)
             | FieldTy::Ptr(_)
+            | FieldTy::BorrowMut(_)
             | FieldTy::Descriptor(_)
             | FieldTy::RegionRef(_)
             | FieldTy::Fn(_)
@@ -876,6 +877,7 @@ impl Glue<'_, '_, '_> {
             | FieldTy::Dest
             | FieldTy::Writer
             | FieldTy::View(_)
+            | FieldTy::Mut(_)
             | FieldTy::Locator(_) => {}
             other => return Err(unsupported(format!("drop field {other:?}"))),
         }

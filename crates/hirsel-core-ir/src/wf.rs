@@ -30,6 +30,7 @@ pub mod metering;
 mod own;
 pub(crate) mod own_flow;
 mod own_names;
+mod permission;
 pub(crate) mod places;
 pub mod private_kernel;
 mod raised;
@@ -1293,6 +1294,7 @@ fn inst_wf(c: &mut Ctx, inst: &Inst) -> R {
             use hirsel_core_layout::FieldTy as F;
             c.writes(to)?;
             let is_move = matches!(inst, Inst::Move { .. });
+            places::check_buffer_transfer(c, inst, to, from, len)?;
             match len {
                 CopyLen::Whole => {
                     let to_ty = c.place(to)?;
@@ -1632,6 +1634,17 @@ fn inst_wf(c: &mut Ctx, inst: &Inst) -> R {
                 matches!(to_ft, F::Seq(_) | F::Columns(_) | F::Map(..)),
                 || format!("a{}: carrier target is not a carrier place", to.0),
             )?;
+            if c.ats[to.index()].carrier(c.m) == Some(places::CarrierAccess::Buffer) {
+                need(
+                    matches!(kind, CarrierKind::Empty | CarrierKind::Block { .. }),
+                    || {
+                        format!(
+                            "a{}: a region buffer requires a region block or an empty install",
+                            to.0
+                        )
+                    },
+                )?;
+            }
             match kind {
                 CarrierKind::Empty => Ok(()),
                 CarrierKind::MapStrongEmpty => need(matches!(to_ft, F::Map(..)), || {
@@ -1924,22 +1937,5 @@ fn inst_wf(c: &mut Ctx, inst: &Inst) -> R {
     }
 }
 
-/// The blocks `bi`'s terminator continues to.
-fn successors_of_terminator(b: &Body, bi: usize) -> Vec<usize> {
-    let edge = |e: &EdgeId| b.edges[e.index()].target.index();
-    match &b.terminators[bi] {
-        Terminator::Jump(e) => vec![edge(e)],
-        Terminator::Branch { yes, no, .. } => vec![edge(yes), edge(no)],
-        Terminator::Switch {
-            arms, otherwise, ..
-        } => arms
-            .get(&b.pools.arms)
-            .unwrap_or_default()
-            .iter()
-            .map(|a| edge(&a.edge))
-            .chain([edge(otherwise)])
-            .collect(),
-        Terminator::Raise { cleanup, .. } => cleanup.iter().map(|c| c.index()).collect(),
-        Terminator::Return(_) | Terminator::Propagate | Terminator::Unreachable => vec![],
-    }
-}
+use successors::successors_of_terminator;
+mod successors;

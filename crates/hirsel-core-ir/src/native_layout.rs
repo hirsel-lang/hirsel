@@ -160,7 +160,7 @@ fn scalar_leaves<'a>(
     while let Some((at, field)) = pending.pop() {
         let ty = match field {
             FieldTy::Scalar(s) => Ty::Scalar(*s),
-            FieldTy::Ptr(pt) => Ty::Ptr(*pt),
+            FieldTy::Ptr(pt) | FieldTy::BorrowMut(pt) => Ty::Ptr(*pt),
             FieldTy::Box(_)
             | FieldTy::Rc(_)
             | FieldTy::Arc(_)
@@ -189,7 +189,7 @@ fn scalar_leaves<'a>(
                     continue;
                 }
             }
-            FieldTy::View(inner) => {
+            FieldTy::View(inner) | FieldTy::Mut(inner) => {
                 pending.push((at, inner));
                 continue;
             }

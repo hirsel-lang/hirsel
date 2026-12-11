@@ -49,6 +49,24 @@ impl Own<'_> {
                 )
             })
         };
+        let writable = |now: &[u8], a: AddressId, x: &At<u32>, edits_carrier: bool| {
+            refuse(
+                !x.shared
+                    && (!x.view_carrier || matches!(act, Act::Refill(_)))
+                    && clear(now, &x.through_shared)
+                    && (!edits_carrier
+                        || clear(
+                            now,
+                            if matches!(act, Act::Mutate(_) | Act::Drop(_)) {
+                                &x.mutates_shared
+                            } else {
+                                &x.contains_shared
+                            },
+                        )),
+                Kind::WriteThroughShared,
+                || format!("a{}: writes through shared storage", a.0),
+            )
+        };
         match *act {
             Act::Use(a) => {
                 if check && let Some(x) = s.addrs.get(&a.index()) {
@@ -61,6 +79,7 @@ impl Own<'_> {
             Act::Drop(a) => {
                 if let Some(x) = s.addrs.get(&a.index()) {
                     if check {
+                        writable(now, a, x, true)?;
                         walked(now, a, x)?;
                         behind(now, a, x)?;
                         unique(now, x.payload.as_deref(), &|| format!("a{}", a.0))?;
@@ -68,17 +87,34 @@ impl Own<'_> {
                     set(now, &x.full, 1);
                 }
             }
-            Act::Write(a) | Act::Retag(a, _) | Act::ResultWrite(a) | Act::Invalidate(a) => {
+            Act::Refill(a)
+            | Act::Write(a)
+            | Act::Mutate(a)
+            | Act::Retag(a, _)
+            | Act::ResultWrite(a)
+            | Act::Invalidate(a) => {
                 if let Some(x) = s.addrs.get(&a.index()) {
                     if check {
-                        refuse(!x.shared, Kind::WriteThroughShared, || {
-                            format!("a{}: writes through a borrow of a view parameter", a.0)
-                        })?;
+                        writable(
+                            now,
+                            a,
+                            x,
+                            matches!(act, Act::Mutate(_) | Act::Invalidate(_)),
+                        )?;
                         behind(now, a, x)?;
                         unique(now, x.payload.as_deref(), &|| format!("a{}", a.0))?;
                     }
-                    set(now, &x.clear, 0);
-                    set(now, &x.arm, 1);
+                    match act {
+                        Act::Retag(_, tag) => {
+                            for &(case, bit) in &x.case_holds {
+                                if case != *tag {
+                                    now[at + bit as usize] = 0;
+                                }
+                            }
+                        }
+                        Act::Mutate(_) | Act::Invalidate(_) => {}
+                        _ => set(now, &x.clear, 0),
+                    }
                     if let Some(i) = x.write {
                         let write = &s.writes[i];
                         set(now, &write.deep, 1);
@@ -134,13 +170,85 @@ impl Own<'_> {
     /// A failing exit leaves the `dest` unread, so only on a return is it checked.
     pub(in crate::wf) fn stale_exit(&self, now: &[u8], returns: bool) -> Result<(), Refusal> {
         let s = &self.stale;
-        let held = s.exits.iter().any(|&(h, a, dest)| {
-            (returns || !dest)
-                && now[s.at + h as usize] != 0
-                && (a == NONE || now[s.at + a as usize] != 0)
-        });
-        refuse(!held, Kind::StaleBorrow, || {
-            "leaves a view of a block given up in a place the caller keeps".to_owned()
-        })
+        for &q in &s.mut_buffers {
+            refuse(!self.may_drop(now, q), Kind::UseDropped, || {
+                format!(
+                    "leaves the caller's region buffer {} unfilled",
+                    self.show(&self.tracked[q])
+                )
+            })?;
+        }
+        for &(h, a, dest, permits) in &s.exits {
+            if (!returns && dest) || (a != NONE && now[s.at + a as usize] == 0) {
+                continue;
+            }
+            refuse(
+                h == NONE || now[s.at + h as usize] == 0,
+                Kind::StaleBorrow,
+                || "leaves a view of a block given up in a place the caller keeps".into(),
+            )?;
+            refuse(permits, Kind::BorrowEscape, || {
+                "leaves a region hold in a caller's place without its region anchor".into()
+            })?;
+        }
+        Ok(())
+    }
+}
+
+impl Stale {
+    pub(in crate::wf) fn tracks(&self, v: ValueId) -> bool {
+        self.bit.get(v.index()).is_some_and(|&b| b != NONE)
+    }
+    pub(in crate::wf) fn defines(&self, v: ValueId) -> bool {
+        self.tracks(v)
+            || self.node.get(v.index()).is_some_and(|&b| b != NONE)
+            || self.defs.contains_key(&v.index())
+    }
+    pub(in crate::wf) fn escapes(&self, arg: Arg) -> bool {
+        self.escapes.contains_key(&arg)
+    }
+    pub(in crate::wf) fn lends_payload(&self, v: ValueId) -> bool {
+        self.muts.contains_key(&v.index())
+    }
+    /// Every node may have another holder until a `try_unwrap` or `alloc` says not.
+    pub(in crate::wf) fn init(&self, init: &mut [u8]) {
+        for &bit in &self.initial_regions {
+            init[self.at + bit as usize] = 1;
+        }
+        for s in &mut init[self.at + self.nodes..self.at + self.width] {
+            *s = 1;
+        }
+    }
+    /// Edge `e`: its `try_unwrap` true edge's node has one holder, and each
+    /// parameter takes its argument's bits.
+    pub(in crate::wf) fn transfer(&self, now: &mut [u8], e: EdgeId) {
+        let Some((clears, moves)) = self.edges.get(&e.index()) else {
+            return;
+        };
+        for &b in clears {
+            now[self.at + b as usize] = 0;
+        }
+        // A parallel move: every source is read before any parameter is written.
+        let read = |&(from, _, other): &(u32, u32, u8)| {
+            if from == NONE {
+                other
+            } else {
+                now[self.at + from as usize]
+            }
+        };
+        let mut small = [0u8; 8];
+        let mut large = Vec::new();
+        let got: &[u8] = if moves.len() <= small.len() {
+            for (g, m) in small.iter_mut().zip(moves) {
+                *g = read(m);
+            }
+            &small[..moves.len()]
+        } else {
+            large.extend(moves.iter().map(read));
+            &large
+        };
+        for (&g, &(_, to, _)) in got.iter().zip(moves) {
+            now[self.at + to as usize] = g;
+        }
     }
 }

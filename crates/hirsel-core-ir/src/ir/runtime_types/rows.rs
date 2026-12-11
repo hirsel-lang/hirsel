@@ -78,7 +78,7 @@ pub(super) fn is_byte_carrier_row(module: &Module, mut id: TypeId) -> bool {
             return false;
         };
         let mut ty = &f.ty;
-        while let FieldTy::View(inner) = ty {
+        while let FieldTy::View(inner) | FieldTy::Mut(inner) = ty {
             ty = inner;
         }
         match ty {

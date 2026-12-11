@@ -449,13 +449,20 @@ pub enum FieldTy {
     Descriptor(SigRef),
     /// A versioned activation slot (`CodeSlot[F]`, PACK-14), carrying its pack adapter signature.
     CodeSlot(SigRef),
+    /// `mut F`: a carrier that owns storage in a region and has no cleanup, with
+    /// `View(F)`'s bytes and layout, only in scoped types (crate `hirsel-core-ir`,
+    /// "Buffers").
+    Mut(Box<FieldTy>),
+    /// A writable loan of a caller's place, stored in a scoped environment.
+    BorrowMut(PtRef),
 }
 
 impl FieldTy {
     /// The field whose native storage an address walks. A view of a compact
     /// row holds a locator, so its target's fields cannot be projected here.
+    /// A buffer has its target's storage.
     pub fn projection_type(&self, shapes: &[Row]) -> &Self {
-        if let FieldTy::View(inner) = self
+        if let FieldTy::View(inner) | FieldTy::Mut(inner) = self
             && !matches!(&**inner, FieldTy::Inline(t) if shapes.get(t.index()).is_some_and(|s| matches!(s.repr, Repr::Compact(_))))
         {
             inner
@@ -478,6 +485,7 @@ impl FieldTy {
             | FieldTy::Columns(ty)
             | FieldTy::Array(ty, _)
             | FieldTy::View(ty)
+            | FieldTy::Mut(ty)
             | FieldTy::Locator(ty)
             | FieldTy::FixedSpan(ty)
             | FieldTy::SeqSpan(ty)
@@ -492,6 +500,7 @@ impl FieldTy {
             | FieldTy::Writer
             | FieldTy::Code(_)
             | FieldTy::Ptr(_)
+            | FieldTy::BorrowMut(_)
             | FieldTy::Descriptor(_)
             | FieldTy::CodeSlot(_)
             | FieldTy::Handle(_)
@@ -512,6 +521,7 @@ impl FieldTy {
             | FieldTy::Columns(ty)
             | FieldTy::Array(ty, _)
             | FieldTy::View(ty)
+            | FieldTy::Mut(ty)
             | FieldTy::Locator(ty)
             | FieldTy::FixedSpan(ty)
             | FieldTy::SeqSpan(ty)
@@ -529,6 +539,7 @@ impl FieldTy {
             | FieldTy::Dest
             | FieldTy::Writer
             | FieldTy::Ptr(_)
+            | FieldTy::BorrowMut(_)
             | FieldTy::Handle(_)
             | FieldTy::Text
             | FieldTy::FrozenBytes => false,
@@ -537,11 +548,12 @@ impl FieldTy {
     /// Whether this field names a pointee.
     pub fn names_pointee(&self) -> bool {
         match self {
-            FieldTy::Ptr(_) => true,
+            FieldTy::Ptr(_) | FieldTy::BorrowMut(_) => true,
             FieldTy::Seq(ty)
             | FieldTy::Columns(ty)
             | FieldTy::Array(ty, _)
             | FieldTy::View(ty)
+            | FieldTy::Mut(ty)
             | FieldTy::Locator(ty)
             | FieldTy::FixedSpan(ty)
             | FieldTy::SeqSpan(ty)
@@ -585,11 +597,12 @@ impl FieldTy {
             | FieldTy::Code(sig)
             | FieldTy::Descriptor(sig)
             | FieldTy::CodeSlot(sig) => f.sig(*sig),
-            FieldTy::Ptr(pt) => f.pointee(*pt),
+            FieldTy::Ptr(pt) | FieldTy::BorrowMut(pt) => f.pointee(*pt),
             FieldTy::Seq(ty)
             | FieldTy::Columns(ty)
             | FieldTy::Array(ty, _)
             | FieldTy::View(ty)
+            | FieldTy::Mut(ty)
             | FieldTy::Locator(ty)
             | FieldTy::FixedSpan(ty)
             | FieldTy::SeqSpan(ty)
@@ -623,11 +636,12 @@ impl FieldTy {
             | FieldTy::Code(sig)
             | FieldTy::Descriptor(sig)
             | FieldTy::CodeSlot(sig) => *sig = f.sig(*sig),
-            FieldTy::Ptr(pt) => *pt = f.pointee(*pt),
+            FieldTy::Ptr(pt) | FieldTy::BorrowMut(pt) => *pt = f.pointee(*pt),
             FieldTy::Seq(ty)
             | FieldTy::Columns(ty)
             | FieldTy::Array(ty, _)
             | FieldTy::View(ty)
+            | FieldTy::Mut(ty)
             | FieldTy::Locator(ty)
             | FieldTy::FixedSpan(ty)
             | FieldTy::SeqSpan(ty)

@@ -326,6 +326,7 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
             FieldTy::Scalar(_)
             | FieldTy::Vector(_)
             | FieldTy::Ptr(_)
+            | FieldTy::BorrowMut(_)
             | FieldTy::Descriptor(_)
             | FieldTy::CodeSlot(_)
             | FieldTy::Fn(_)
@@ -335,6 +336,7 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
             | FieldTy::Dest
             | FieldTy::Writer
             | FieldTy::View(_)
+            | FieldTy::Mut(_)
             | FieldTy::Handle(Handle::Capability) => {}
             FieldTy::Inline(x) => {
                 work.room(1)?;

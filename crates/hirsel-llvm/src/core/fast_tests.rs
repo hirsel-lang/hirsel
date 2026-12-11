@@ -202,13 +202,14 @@ fn byte_scope_partition_key_tracks_the_consumed_callee_proof() {
 fn region_bumps_refill_and_fully_trimmed_entries_keep_the_original_payer() {
     let module = text::parse(
         r#"core v1
-type t0 = scoped "Blob" { data: view seq u8 }
+type t0 = scoped "Blob" { data: mut seq u8 }
 sig g0 = (u64, bool) -> (u64)
 inst n0 = tests@0/region/main [] []
 fn f0 = n0 g0 {
   slot s0 = t0
   addr a0 = s0 : t0
   addr a1 = a0 field 0 deref byte v3 : u64
+  addr a2 = a0 field 0 seq data : ptr(storage seq u8)
 b0(v0: u64, v1: bool):
   live s0
   v2: ptr(token region) = region_open
@@ -235,7 +236,9 @@ b4:
   v14: u64 = read a1
   branch v1, b5, b6
 b5:
-  trim v10 in v2 entry v12 from v5 charge v3
+  address a2
+  v19: ptr(storage seq u8) = read a2
+  trim v19 in v2 entry v12 from v5 charge v3
   jump b6
 b6:
   limit_exit

@@ -124,7 +124,7 @@ pub(super) fn paid(
         // A loaded carrier word has no allocation provenance; the carrier slot
         // must hold only this allocation's block.
         if f.definition(data).is_some()
-            || !unique_carrier_slot(b, carrier_slot, carrier_addr, budget)?
+            || !unique_carrier_slot(b, carrier_slot, carrier_addr, c.no, budget)?
         {
             return Ok(false);
         }
@@ -165,7 +165,7 @@ pub(super) fn paid(
             || f.constant(*null) != Some(0)
             || b.edges[nonnull.index()].target.index() != success
             || !matches!(edge.as_ref(), FieldTy::Seq(item) if matches!(item.as_ref(), FieldTy::Inline(t) if t.0 == ty.0))
-            || !matches!(rows(b,c.no), [Inst::Free {block, charge: refund}] if *block == data && refund == charge)
+            || !matches!(rows(b,c.no), [Inst::Address {address, fail: None}, Inst::Read {address: src, result, mode: ReadMode::Take}, Inst::Free {block, charge: refund}] if address == src && result == block && refund == charge && data_word_of(b, *src, carrier_addr))
             || layouts.logical(m, *ty)?.unwrap_or(0) == 0
         {
             return Ok(false);
@@ -277,6 +277,15 @@ fn carrier_index_target(b: &Body, a: AddressId) -> Option<(AddressId, ValueId)> 
     }
 }
 
+fn data_word_of(b: &Body, word: AddressId, carrier: AddressId) -> bool {
+    let a = &b.addresses[word.index()];
+    a.base == AddressBase::Address(carrier)
+        && matches!(
+            a.steps.get(&b.pools.steps),
+            Some([Step::Seq(SeqWord::Data)] | [Step::Field(0), Step::Seq(SeqWord::Data)])
+        )
+}
+
 /// The carrier slot holds only this allocation's block: an allow-list. A place
 /// reached from `slot` through no `deref` is the carrier itself; it is bound
 /// once by `carrier_addr`, and otherwise only addressed or read in place.
@@ -284,6 +293,7 @@ fn unique_carrier_slot(
     b: &Body,
     slot: SlotId,
     carrier_addr: AddressId,
+    done: usize,
     budget: &Debit<'_>,
 ) -> Result<bool, Error> {
     let n = b.values.len();
@@ -307,7 +317,7 @@ fn unique_carrier_slot(
         }
     };
     let mut writes = 0usize;
-    for inst in &b.insts {
+    for (index, inst) in b.insts.iter().enumerate() {
         budget.check()?;
         let mut touched = false;
         crate::extent::visit_operands(b, inst, |u| touched |= u >= n && in_place(u - n), |_| {});
@@ -318,6 +328,20 @@ fn unique_carrier_slot(
             Inst::Carrier { to, .. } if to == carrier_addr => writes += 1,
             Inst::Address { .. } => {}
             Inst::Read { mode, .. } if mode != ReadMode::Take => {}
+            Inst::Read {
+                address,
+                mode: ReadMode::Take,
+                ..
+            } if data_word_of(b, address, carrier_addr)
+                && b.blocks.iter().enumerate().any(|(i, block)| {
+                    (block.insts.start as usize..(block.insts.start + block.insts.len) as usize)
+                        .contains(&index)
+                        && (i == done || matches!(b.terminators[i], Terminator::Propagate))
+                        && matches!(
+                            rows(b, i),
+                            [Inst::Address { .. }, Inst::Read { .. }, Inst::Free { .. }]
+                        )
+                }) => {}
             _ => return Ok(false),
         }
     }

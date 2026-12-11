@@ -229,6 +229,11 @@ pub(super) const TESTS: &[(&str, &str, fn())] = &[
     ),
     (
         "own_stale",
+        "a_non_taking_word_holds_its_region_token",
+        own_stale::a_non_taking_word_holds_its_region_token,
+    ),
+    (
+        "own_stale",
         "a_word_holding_a_pointer_to_a_dead_slot_is_stale",
         own_stale::a_word_holding_a_pointer_to_a_dead_slot_is_stale,
     ),
@@ -281,6 +286,86 @@ pub(super) const TESTS: &[(&str, &str, fn())] = &[
         "own_stale",
         "a_region_block_dies_with_its_region",
         own_stale::a_region_block_dies_with_its_region,
+    ),
+    (
+        "own_stale/region",
+        "a_region_allocation_keeps_its_region_when_published",
+        own_stale::region::a_region_allocation_keeps_its_region_when_published,
+    ),
+    (
+        "own_stale/region",
+        "moving_a_buffer_from_a_mut_parameter_requires_a_refill",
+        own_stale::region::moving_a_buffer_from_a_mut_parameter_requires_a_refill,
+    ),
+    (
+        "own_stale/region",
+        "a_failed_call_may_leave_a_region_hold_in_its_mut_argument",
+        own_stale::region::a_failed_call_may_leave_a_region_hold_in_its_mut_argument,
+    ),
+    (
+        "own_stale/region",
+        "whole_lend_result_pending_s8w_cutover",
+        own_stale::region::whole_lend_result_pending_s8w_cutover,
+    ),
+    (
+        "own_stale/region",
+        "refilling_the_result_removes_its_holder_dependency",
+        own_stale::region::refilling_the_result_removes_its_holder_dependency,
+    ),
+    (
+        "own_stale/region",
+        "a_mut_call_may_preserve_the_callers_region_hold",
+        own_stale::region::a_mut_call_may_preserve_the_callers_region_hold,
+    ),
+    (
+        "own_stale/region",
+        "retagging_preserves_only_the_selected_payloads_region_hold",
+        own_stale::region::retagging_preserves_only_the_selected_payloads_region_hold,
+    ),
+    (
+        "own_stale/region",
+        "a_buffer_transfers_its_storage_and_keeps_its_region",
+        own_stale::region::a_buffer_transfers_its_storage_and_keeps_its_region,
+    ),
+    (
+        "own_stale/region",
+        "forwarding_a_spilled_region_requires_its_actual_anchor",
+        own_stale::region::forwarding_a_spilled_region_requires_its_actual_anchor,
+    ),
+    (
+        "own_stale/region",
+        "a_region_result_field_only_publishes_the_declared_hold",
+        own_stale::region::a_region_result_field_only_publishes_the_declared_hold,
+    ),
+    (
+        "own_stale/region",
+        "captured_pointer_permissions_follow_the_word_through_a_join",
+        own_stale::region::captured_pointer_permissions_follow_the_word_through_a_join,
+    ),
+    (
+        "own_stale/region",
+        "an_unbound_input_buffer_cannot_be_frozen_into_an_unrelated_region",
+        own_stale::region::an_unbound_input_buffer_cannot_be_frozen_into_an_unrelated_region,
+    ),
+    (
+        "own_stale/region",
+        "forwarding_a_parameter_buffer_requires_its_region_witness",
+        own_stale::region::forwarding_a_parameter_buffer_requires_its_region_witness,
+    ),
+    (
+        "own_stale/view_storage",
+        "a_view_parameters_storage_is_not_written",
+        own_stale::view_storage::a_view_parameters_storage_is_not_written,
+    ),
+    (
+        "own_stale/view_storage",
+        "a_view_in_a_mut_place_is_not_written_through",
+        own_stale::view_storage::a_view_in_a_mut_place_is_not_written_through,
+    ),
+    (
+        "own_stale/view_storage",
+        "a_lend_copy_of_a_view_is_shared_until_it_is_refilled",
+        own_stale::view_storage::a_lend_copy_of_a_view_is_shared_until_it_is_refilled,
     ),
     (
         "own_view",
@@ -341,6 +426,11 @@ const SOURCES: &[(&str, &str)] = &[
     ("own_ledger", include_str!("own_ledger.rs")),
     ("own_remade_join", include_str!("own_remade_join.rs")),
     ("own_stale", include_str!("own_stale.rs")),
+    ("own_stale/region", include_str!("own_stale/region.rs")),
+    (
+        "own_stale/view_storage",
+        include_str!("own_stale/view_storage.rs"),
+    ),
     ("own_view", include_str!("own_view.rs")),
     ("own_windows", include_str!("own_windows.rs")),
 ];
@@ -359,6 +449,7 @@ fn own_proof_fixture_matches_every_own_body() {
                 let next = lines.next().unwrap_or_default();
                 let name = next
                     .trim_start_matches("pub(super) fn ")
+                    .trim_start_matches("pub(in crate::tests) fn ")
                     .split('(')
                     .next()
                     .unwrap();

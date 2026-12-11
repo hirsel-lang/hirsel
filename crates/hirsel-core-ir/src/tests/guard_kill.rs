@@ -63,6 +63,8 @@ const CORPUS: &[fn()] = &[
     own_modes::a_plain_copy_of_owning_bytes_is_refused,
     own_modes::a_scoped_row_escapes_no_frame,
     own_modes::a_pointer_parameter_states_its_mode,
+    own_modes::a_mut_carrier_has_one_holder,
+    own_modes::region_buffer_and_anchor_guards,
 ];
 
 /// Every source of `wf`, by its path under `src/`.
@@ -126,8 +128,20 @@ const SOURCES: &[(&str, &str)] = &[
         "wf/own/stale/act.rs",
         include_str!("../wf/own/stale/act.rs"),
     ),
+    (
+        "wf/own/stale/capture_words.rs",
+        include_str!("../wf/own/stale/capture_words.rs"),
+    ),
+    (
+        "wf/own/stale/input_regions.rs",
+        include_str!("../wf/own/stale/input_regions.rs"),
+    ),
     ("wf/own_flow.rs", include_str!("../wf/own_flow.rs")),
     ("wf/own_names.rs", include_str!("../wf/own_names.rs")),
+    (
+        "wf/own_names/anchors.rs",
+        include_str!("../wf/own_names/anchors.rs"),
+    ),
     (
         "wf/own_names/origins.rs",
         include_str!("../wf/own_names/origins.rs"),

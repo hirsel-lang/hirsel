@@ -119,6 +119,7 @@ impl FunctionEmitter<'_> {
             FieldTy::Scalar(_)
             | FieldTy::Vector(_)
             | FieldTy::Ptr(_)
+            | FieldTy::BorrowMut(_)
             | FieldTy::Descriptor(_)
             | FieldTy::RegionRef(_)
             | FieldTy::Fn(_)
@@ -126,6 +127,7 @@ impl FunctionEmitter<'_> {
             | FieldTy::Dest
             | FieldTy::Writer
             | FieldTy::View(_)
+            | FieldTy::Mut(_)
             | FieldTy::Locator(_) => None,
             FieldTy::Handle(
                 h @ (hirsel_core_layout::Handle::HostFile

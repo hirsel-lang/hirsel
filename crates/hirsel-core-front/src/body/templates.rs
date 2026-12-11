@@ -10,8 +10,7 @@ use std::collections::BTreeMap;
 mod collect;
 pub use collect::{GenericTemplate, IdentityRecipes, TypeRecipe};
 
-/// Potential codec hooks are recorded without creating a constrained function
-/// instance. Once closed, a recipe is admitted only when all its arguments are codec.
+/// A potential codec hook, instantiated only when every argument is codec.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum CodecRecipe {
     Structural {
@@ -546,6 +545,7 @@ impl Substitution<'_> {
                 Box::new(self.field(v, false)),
             ),
             FieldTy::View(x) => crate::layout::view_field(self.field(x, compact)),
+            FieldTy::Mut(x) => FieldTy::Mut(Box::new(self.field(x, compact))),
             FieldTy::Locator(x) => FieldTy::Locator(Box::new(self.field(x, compact))),
             FieldTy::FixedSpan(x) => FieldTy::FixedSpan(Box::new(self.field(x, true))),
             FieldTy::SeqSpan(x) => FieldTy::SeqSpan(Box::new(self.field(x, true))),
@@ -561,24 +561,9 @@ impl Substitution<'_> {
             FieldTy::CodeSlot(s) => FieldTy::CodeSlot(self.code_sig_ref(*s)),
             FieldTy::Descriptor(s) => FieldTy::Descriptor(self.descriptor_sig_ref(*s)),
             FieldTy::Ptr(pt) => FieldTy::Ptr(self.pt(*pt)),
+            FieldTy::BorrowMut(pt) => FieldTy::BorrowMut(self.pt(*pt)),
             other => other.clone(),
         }
-    }
-
-    fn descriptor_sig_ref(
-        &mut self,
-        old: hirsel_core_layout::SigRef,
-    ) -> hirsel_core_layout::SigRef {
-        let old_id = SigId(old.0);
-        if let Some(&crate::layout::ParamSigKind::Callable(param_row)) =
-            self.code_param_sigs.get(&old_id)
-        {
-            let concrete_f = self.ty(param_row);
-            if let Some(FieldTy::Fn(g)) = self.module.types[concrete_f.index()].held.clone() {
-                return g;
-            }
-        }
-        hirsel_core_layout::SigRef(self.signature(old_id).0)
     }
 
     fn scalar_row(&mut self, ty: Ty) -> TypeId {

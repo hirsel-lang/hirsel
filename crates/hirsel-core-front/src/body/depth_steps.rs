@@ -72,6 +72,7 @@ pub(super) fn reaches_itself(types: &[Row], ty: TypeId) -> bool {
                 | FieldTy::Columns(x)
                 | FieldTy::Array(x, _)
                 | FieldTy::View(x)
+                | FieldTy::Mut(x)
                 | FieldTy::FixedSpan(x)
                 | FieldTy::SeqSpan(x)
                 | FieldTy::IndexedSpan(x)

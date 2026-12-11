@@ -28,11 +28,9 @@ pub enum KeyOp {
     Place,
     Strong,
     Class,
-    /// `telemetry.$dims[D]()`: how many cells a counter over `D` holds, the number of
-    /// `D`'s variants, or one for a type with none.
+    /// `telemetry.$dims[D]()`: one cell per variant, or one for a type with none.
     Dims,
-    /// `telemetry.$dim[D](d)`: the cell of `d`, the index of its variant in declared
-    /// order, or zero for a type with none.
+    /// `telemetry.$dim[D](d)`: the declared variant index, or zero for a type with none.
     Dim,
     /// Exact comparison inside an index probe. The structural hash already
     /// visited and charged every recursive node of the query.
@@ -115,7 +113,7 @@ impl KeyOp {
                 if self == Self::Clone {
                     params.push(out(&module.types, ty));
                 } else {
-                    let blob_row = blob_carrier_row_in(module);
+                    let blob_row = blob_row_in(module, crate::layout::Blob::Buffer);
                     params.extend([
                         Param::Address {
                             place: PlaceTy::Declared(blob_row),
@@ -368,11 +366,11 @@ pub(super) fn field_place_ty(
         FieldTy::Scalar(s) => PlaceTy::Value(Ty::Scalar(*s)),
         FieldTy::Descriptor(g) => PlaceTy::Value(ptr_ty(module, Pointee::Descriptor(SigId(g.0)))),
         FieldTy::Vector(v) => PlaceTy::Value(Ty::Vector(*v)),
-        FieldTy::Ptr(p) => PlaceTy::Value(Ty::Ptr(*p)),
+        FieldTy::Ptr(p) | FieldTy::BorrowMut(p) => PlaceTy::Value(Ty::Ptr(*p)),
         FieldTy::Box(_) | FieldTy::Rc(_) | FieldTy::Arc(_) | FieldTy::Shared(_) => {
             PlaceTy::Value(node_ptr(module, field.clone()))
         }
-        FieldTy::View(inner) => {
+        FieldTy::View(inner) | FieldTy::Mut(inner) => {
             if let FieldTy::Inline(t) = inner.as_ref()
                 && module
                     .types
@@ -414,35 +412,9 @@ pub(super) fn field_place_ty(
     })
 }
 
-pub(super) fn blob_carrier_row_in(module: &mut Module) -> TypeId {
-    const NAME: &str = "core@1/core/$blob_carrier";
-    if let Some(i) = module.types.iter().position(|shape| shape.name == NAME) {
-        return TypeId(i as u32);
-    }
-    let id = TypeId(module.types.len() as u32);
-    module
-        .types
-        .push(hirsel_core_layout::Row::new(hirsel_core_layout::Shape {
-            presentation: Default::default(),
-            name: NAME.into(),
-            repr: LRepr::Scoped,
-            carried: Carried::Address,
-            body: ShapeBody::Record(vec![hirsel_core_layout::Field {
-                name: "data".into(),
-                ty: FieldTy::View(Box::new(FieldTy::Seq(Box::new(FieldTy::Scalar(
-                    Scalar::U8,
-                ))))),
-            }]),
-            finalizer: None,
-            clone: None,
-            codec: None,
-            key_codec: None,
-            grant: 0,
-            send: false,
-            held: None,
-        }));
-    id
-}
+pub(super) use blob::blob_carrier_row_in;
+use blob::blob_row_in;
+mod blob;
 
 pub(super) fn is_seq_index_row(row: &hirsel_core_layout::Row) -> bool {
     row.name.contains("SeqIndex[")
@@ -832,7 +804,7 @@ impl Derive<'_> {
                 .get(&c.body.pools.values)
                 .unwrap()
                 .to_vec();
-            let blob_row = blob_carrier_row_in(self.module);
+            let blob_row = blob_row_in(self.module, crate::layout::Blob::Buffer);
             if self.recipes.len() < self.module.types.len() {
                 hirsel_core_layout::extend(&self.module.types, &mut self.recipes)
                     .map_err(|_| "blob carrier recipe is not built")?;
@@ -1416,7 +1388,9 @@ impl Derive<'_> {
                 let order = self.call(c, f, &[Arg::Address(a), Arg::Address(b)]);
                 self.order_result(c, order, different);
             }
-            FieldTy::View(inner) => self.order_field(c, inner, a, b, different)?,
+            FieldTy::View(inner) | FieldTy::Mut(inner) => {
+                self.order_field(c, inner, a, b, different)?
+            }
             FieldTy::Locator(target) => self.order_located(c, target, a, b, different)?,
             FieldTy::RegionRef(t) => {
                 let x = c.pointer_of(self.module, a);
@@ -1714,7 +1688,7 @@ impl Derive<'_> {
                 let f = self.function(TypeId(t.0), KeyOp::Fold)?;
                 self.emit_call(c, f, &[Arg::Address(p), Arg::Value(state)]);
             }
-            FieldTy::View(inner) => self.fold_field(c, inner, p, state)?,
+            FieldTy::View(inner) | FieldTy::Mut(inner) => self.fold_field(c, inner, p, state)?,
             // A located value hashes its packed encoding's values, as order and
             // equality read them (FORM #63, #65), never the locator.
             FieldTy::Locator(target) => {

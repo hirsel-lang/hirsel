@@ -2,6 +2,22 @@ use super::*;
 use hirsel_core_ir::StaticId;
 
 impl Substitution<'_> {
+    pub(super) fn descriptor_sig_ref(
+        &mut self,
+        old: hirsel_core_layout::SigRef,
+    ) -> hirsel_core_layout::SigRef {
+        let old_id = SigId(old.0);
+        if let Some(&crate::layout::ParamSigKind::Callable(param_row)) =
+            self.code_param_sigs.get(&old_id)
+        {
+            let concrete_f = self.ty(param_row);
+            if let Some(FieldTy::Fn(g)) = self.module.types[concrete_f.index()].held.clone() {
+                return g;
+            }
+        }
+        hirsel_core_layout::SigRef(self.signature(old_id).0)
+    }
+
     pub(super) fn composite_codec(
         &mut self,
         of: &DefPath,
@@ -191,7 +207,7 @@ impl Substitution<'_> {
                 FieldTy::Seq(element) | FieldTy::Array(element, _),
                 Hint::Element(_) | Hint::Layout,
             ) => Hint::element(self.presentation_hint(element, hint.element_hint())),
-            (FieldTy::View(field), _) => self.presentation_hint(field, hint),
+            (FieldTy::View(field) | FieldTy::Mut(field), _) => self.presentation_hint(field, hint),
             _ => hint.clone(),
         }
     }
@@ -203,7 +219,9 @@ fn scoped_field(field: &FieldTy, module: &Module) -> bool {
         | FieldTy::Dest
         | FieldTy::Writer
         | FieldTy::View(_)
-        | FieldTy::Ptr(_) => true,
+        | FieldTy::Mut(_)
+        | FieldTy::Ptr(_)
+        | FieldTy::BorrowMut(_) => true,
         FieldTy::Inline(row) => module.types[row.index()].repr == hirsel_core_layout::Repr::Scoped,
         FieldTy::Array(element, _) => scoped_field(element, module),
         _ => false,

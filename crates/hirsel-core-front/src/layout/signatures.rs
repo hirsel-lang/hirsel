@@ -1,4 +1,5 @@
 use super::*;
+use hirsel_core_ir::{Held, Kept, KeptFrom};
 
 impl<T: TyRead> Shapes<'_, T> {
     pub(crate) fn indirect_signature_parts(
@@ -18,7 +19,10 @@ impl<T: TyRead> Shapes<'_, T> {
             loan: Loan::View,
         });
         abi.params.push(false);
-        for &(mode, pty) in params {
+        let mut anchors = Vec::new();
+        let mut sources = Vec::new();
+        let mut explicit = Vec::new();
+        for (i, &(mode, pty)) in params.iter().enumerate() {
             let c = self.shape_carried(pty)?;
             let p = if mode == Mode::Mut {
                 let place = match c {
@@ -55,6 +59,51 @@ impl<T: TyRead> Shapes<'_, T> {
                         }
                     ),
             );
+            if callable_param_root(self.types, result, i as u32, 0) {
+                let physical = ir_params.len() as u32;
+                let from = match p {
+                    Param::Borrow {
+                        pt,
+                        loan: Loan::View,
+                    }
+                    | Param::Address {
+                        place: PlaceTy::Value(Ty::Ptr(pt)),
+                        loan: Loan::Mut,
+                    } if self.pointees[pt.index()] == Pointee::Token(TokenKind::Region) => {
+                        Some(KeptFrom::Region(physical))
+                    }
+                    Param::Address { .. } => Some(KeptFrom::Place(physical)),
+                    _ => None,
+                };
+                if let Some(from) = from {
+                    let paths = if matches!(from, hirsel_core_ir::KeptFrom::Region(_)) {
+                        crate::types::region_result_fields(self.types, result, i as u32)
+                    } else {
+                        vec![Vec::new()]
+                    };
+                    for fields in paths {
+                        anchors.push(Kept {
+                            into: Held::Result,
+                            from,
+                            fields,
+                        });
+                    }
+                }
+            }
+            let physical = ir_params.len() as u32;
+            if matches!(self.types.kind(pty), TyKind::Adt(d, _) if self.decls[d.index()].role == Some(Role::Region))
+            {
+                let root = self.types.mk(TyKind::Region(Root::CallableParameter {
+                    depth: 0,
+                    index: i as u32,
+                }));
+                explicit.push((root, physical));
+            } else if matches!(
+                p,
+                Param::Address { .. } | Param::Own(_) | Param::Borrow { .. }
+            ) {
+                sources.push((pty, physical));
+            }
             ir_params.push(p);
         }
         let (results, dest) = match self.shape_carried(result)? {
@@ -66,11 +115,47 @@ impl<T: TyRead> Shapes<'_, T> {
             Carried::Value(t) => (vec![Result_::carried(t)], None),
             Carried::Address => (vec![], Some(TypeId(self.shape(result)?.0))),
         };
+        if dest.is_none() {
+            anchors.clear();
+        }
+        for root in crate::body::region_abi::external_inputs(
+            self.decls,
+            self.types,
+            params.iter().map(|p| p.1),
+        ) {
+            let from = KeptFrom::Region(ir_params.len() as u32);
+            explicit.push((root, ir_params.len() as u32));
+            if dest.is_some() {
+                for fields in crate::body::region_abi::fields(self.types, result, root) {
+                    anchors.push(Kept {
+                        into: Held::Result,
+                        from,
+                        fields,
+                    });
+                }
+            }
+            let pt = self.intern_pointee(Pointee::Token(TokenKind::Region));
+            ir_params.push(Param::Borrow {
+                pt,
+                loan: Loan::View,
+            });
+            abi.params.push(false);
+        }
+        for (root, physical) in explicit {
+            crate::body::region_abi::bind_inputs(
+                self.types,
+                &sources,
+                root,
+                physical,
+                &mut anchors,
+            );
+        }
+        anchors.sort_unstable();
         let signature = Signature {
             params: ir_params,
             results,
             dest,
-            anchors: vec![],
+            anchors,
             never: result == NEVER,
         };
         Some(

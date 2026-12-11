@@ -137,14 +137,41 @@ impl Result_ {
     }
 }
 
-/// One kept borrow of a signature (OWN-20): the parameter `from` lends a place the
-/// output `into` may point into after the call.
+/// The place or region an output may depend on after the call (OWN-20).
 #[derive(
-    serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd,
+    serde::Serialize, serde::Deserialize, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd,
 )]
 pub struct Kept {
     pub into: Held,
-    pub from: u32,
+    pub from: KeptFrom,
+    /// Record field path within the output. Empty describes its whole place.
+    pub fields: Vec<u32>,
+}
+
+/// The identity an output borrows: storage reached from an address, or a region
+/// whose allocations remain live until its opener closes it.
+#[derive(
+    serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd,
+)]
+pub enum KeptFrom {
+    Place(u32),
+    Region(u32),
+}
+
+impl KeptFrom {
+    pub fn parameter(self) -> u32 {
+        match self {
+            Self::Place(k) | Self::Region(k) => k,
+        }
+    }
+
+    pub fn remap(self, map: impl FnOnce(u32) -> Option<u32>) -> Option<Self> {
+        let parameter = map(self.parameter())?;
+        Some(match self {
+            Self::Place(_) => Self::Place(parameter),
+            Self::Region(_) => Self::Region(parameter),
+        })
+    }
 }
 
 /// Where a kept borrow is held after a call.
@@ -156,6 +183,8 @@ pub enum Held {
     Result,
     /// The place lent as `mut` parameter `k`.
     Param(u32),
+    /// On entry, the parameter's carried region must equal the formal witness.
+    Input(u32),
 }
 
 /// How a by-address parameter's place is lent to the callee (OWN-7..11). The extent
@@ -187,9 +216,9 @@ pub struct Signature {
     pub params: Vec<Param>,
     pub results: Vec<Result_>,
     pub dest: Option<TypeId>,
-    /// The kept borrows (OWN-20), strictly ascending: each names a parameter whose
-    /// place an output may point into after the call, so that output dangles once
-    /// the parameter's place is dropped. Empty for a signature that keeps nothing.
+    /// Kept borrows (OWN-20), strictly ascending. A place anchor keeps the
+    /// borrowed place live. A region anchor records the allocation lifetime
+    /// of storage carried by the output.
     pub anchors: Vec<Kept>,
     pub never: bool,
 }
@@ -211,17 +240,18 @@ impl Signature {
     pub fn result_keeps(&self, j: usize) -> bool {
         u32::try_from(j).is_ok_and(|from| {
             self.anchors.contains(&Kept {
+                fields: vec![],
                 into: Held::Result,
-                from,
+                from: KeptFrom::Place(from),
             })
         })
     }
     /// The parameters the borrowed result may point into.
     pub fn result_anchors(&self) -> impl Iterator<Item = u32> + '_ {
-        self.anchors
-            .iter()
-            .filter(|k| k.into == Held::Result)
-            .map(|k| k.from)
+        self.anchors.iter().filter_map(|k| match (k.into, k.from) {
+            (Held::Result, KeptFrom::Place(j)) => Some(j),
+            _ => None,
+        })
     }
     /// Whether some result is a pointer.
     pub fn returns_pointer(&self) -> bool {

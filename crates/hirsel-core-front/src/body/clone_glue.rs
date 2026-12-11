@@ -1,5 +1,4 @@
-//! MEM-17's own copy, `$clone[T](from, to)`, derived from
-//! `T`'s layout recipe like the key glue.
+//! MEM-17 derives `$clone[T](from, to)` from the layout recipe for `T`.
 //!
 //! The copy starts as `T`'s bytes and then replaces each own part in place, depth
 //! first: a `List` or `String` gets a new block of capacity equal to its length, a `Box`
@@ -25,93 +24,9 @@ mod drops;
 mod walk;
 pub(super) use walk::owned_edges;
 
-impl Derive<'_> {
-    // A sort's `Slots` scratch and an own row with a finalizer keep their live set
-    // outside their structural fields, so only a declared clone body may copy them,
-    // including inside a containing value.
-    fn structural_clone_allowed(&self, ty: TypeId, allow_hooks: bool) -> Result<(), &'static str> {
-        fn row(
-            types: &[hirsel_core_layout::Row],
-            id: u32,
-            seen: &mut Vec<u32>,
-            allow_hooks: bool,
-        ) -> bool {
-            if seen.contains(&id) {
-                return false;
-            }
-            seen.push(id);
-            let shape = &types[id as usize];
-            if shape.clone.is_some() {
-                return !allow_hooks;
-            }
-            let slots = shape.name.starts_with("core@1/")
-                && shape
-                    .name
-                    .split('[')
-                    .next()
-                    .is_some_and(|n| n.ends_with("/Slots"));
-            if slots
-                || shape.finalizer.is_some() && shape.repr != hirsel_core_layout::Repr::Resource
-            {
-                return true;
-            }
-            match &shape.body {
-                ShapeBody::Record(fs) => fs.iter().any(|f| field(types, &f.ty, seen, allow_hooks)),
-                ShapeBody::Variant(cs) => cs.iter().any(|c| {
-                    c.fields
-                        .iter()
-                        .any(|f| field(types, &f.ty, seen, allow_hooks))
-                }),
-            }
-        }
-        fn field(
-            types: &[hirsel_core_layout::Row],
-            ty: &FieldTy,
-            seen: &mut Vec<u32>,
-            allow_hooks: bool,
-        ) -> bool {
-            match ty {
-                FieldTy::Inline(t)
-                | FieldTy::Box(t)
-                | FieldTy::Rc(t)
-                | FieldTy::Arc(t)
-                | FieldTy::Shared(t)
-                | FieldTy::RegionRef(t)
-                | FieldTy::Link(t) => row(types, t.0, seen, allow_hooks),
-                FieldTy::Seq(x)
-                | FieldTy::Columns(x)
-                | FieldTy::Array(x, _)
-                | FieldTy::View(x)
-                | FieldTy::FixedSpan(x)
-                | FieldTy::SeqSpan(x)
-                | FieldTy::IndexedSpan(x)
-                | FieldTy::Locator(x) => field(types, x, seen, allow_hooks),
-                FieldTy::Map(k, v) => {
-                    field(types, k, seen, allow_hooks) || field(types, v, seen, allow_hooks)
-                }
-                FieldTy::Scalar(_)
-                | FieldTy::Vector(_)
-                | FieldTy::Ptr(_)
-                | FieldTy::Descriptor(_)
-                | FieldTy::CodeSlot(_)
-                | FieldTy::Fn(_)
-                | FieldTy::OwnFn(_)
-                | FieldTy::ScopedFn(_)
-                | FieldTy::Dest
-                | FieldTy::Writer
-                | FieldTy::Code(_)
-                | FieldTy::Handle(_)
-                | FieldTy::Text
-                | FieldTy::FrozenBytes => false,
-            }
-        }
-        if row(&self.module.types, ty.0, &mut vec![], allow_hooks) {
-            Err("core-declared clone bodies for slot storage and core finalizers are not built")
-        } else {
-            Ok(())
-        }
-    }
+mod structural;
 
+impl Derive<'_> {
     pub(super) fn clone_function(
         &mut self,
         c: &mut Code,
@@ -134,10 +49,9 @@ impl Derive<'_> {
             // A type that owns itself is copied in constant stack (FAIL-17).
             return self.clone_walk(c, ty, from, to);
         }
-        let from_at = c.address(from, PlaceTy::Declared(ty));
-        let to_at = c.address(to, PlaceTy::Declared(ty));
-        copy_addr(c, to_at, from_at);
         if let Some(f) = self.module.types[ty.index()].clone {
+            let from_at = c.address(from, PlaceTy::Declared(ty));
+            let to_at = c.address(to, PlaceTy::Declared(ty));
             let f = FuncId(f.0);
             let signature = self.module.functions[f.index()].signature;
             let args = PoolRange::push(
@@ -155,6 +69,13 @@ impl Derive<'_> {
                 cold: false,
             });
             c.inst(Inst::Call { call });
+            ret(c, &[]);
+            return Ok(());
+        }
+        if !self.owns(&FieldTy::Inline(TypeRef(ty.0)), &mut vec![]) {
+            let from_at = c.address(from, PlaceTy::Declared(ty));
+            let to_at = c.address(to, PlaceTy::Declared(ty));
+            copy_addr(c, to_at, from_at);
             ret(c, &[]);
             return Ok(());
         }
@@ -268,12 +189,9 @@ impl Derive<'_> {
         case: Option<u32>,
         fail: BlockId,
     ) -> Result<(), &'static str> {
-        let mut srcs = Vec::new();
+        let mut srcs = Vec::with_capacity(fields.len());
         for (i, field) in fields.iter().enumerate() {
             let f = &field.ty;
-            if !self.owns(f, &mut vec![]) {
-                continue;
-            }
             let x =
                 c.project_field_addr(self.module, &mut self.recipes, places[0], case, i as u32, f)?;
             srcs.push((i as u32, f, x));
@@ -287,6 +205,13 @@ impl Derive<'_> {
         let mut owned = Vec::with_capacity(srcs.len());
         for (i, f, x) in srcs {
             let y = c.project_field_addr(self.module, &mut self.recipes, places[1], case, i, f)?;
+            if !self.owns(f, &mut vec![]) {
+                copy_addr(c, y, x);
+                continue;
+            }
+            if !self.fills(f) && !matches!(f, FieldTy::Array(..)) {
+                copy_addr(c, y, x);
+            }
             owned.push((f, x, y));
         }
         let mut undo = fail;
@@ -474,14 +399,8 @@ impl Derive<'_> {
                         to: src_addr,
                         kind: CarrierKind::FrozenView { from },
                     });
-                    let dst_slot = SlotId(c.body.slots.len() as u32);
-                    c.body.slots.push(PlaceTy::Declared(blob_row));
-                    c.inst(Inst::StorageLive { slot: dst_slot });
-                    let dst_addr = c.addr_at(
-                        AddressBase::Slot(dst_slot),
-                        &[],
-                        PlaceTy::Declared(blob_row),
-                    );
+                    let seq = FieldTy::Seq(Box::new(item.clone()));
+                    let (dst_slot, dst_addr, _) = self.item_slot(c, &seq)?;
                     c.inst(Inst::Carrier {
                         to: dst_addr,
                         kind: CarrierKind::Block {
@@ -513,6 +432,8 @@ impl Derive<'_> {
                         len: CopyLen::Bytes(len),
                         transfer: Transfer::Plain,
                     });
+                    let data = c.seq_word(dst_addr, SeqWord::Data, data_ty);
+                    let block = c.take_at(data, data_ty);
                     c.inst(Inst::StorageDead { slot: dst_slot });
                     c.inst(Inst::StorageDead { slot: src_slot });
                     let d_at = c.word_field_addr(to, 0, PlaceTy::Value(data_ty));
@@ -702,7 +623,7 @@ impl Derive<'_> {
         let x_ptr = c.pointer_of(self.module, x_raw);
         let x = c.address(x_ptr, place);
         let (slot, whole, y) = self.item_slot(c, item)?;
-        if !self.fills(item) {
+        if !self.fills(item) && !matches!(item, FieldTy::Array(..)) {
             copy_addr(c, y, x);
         }
         let fail = c.block(&[]);
@@ -757,6 +678,9 @@ impl Derive<'_> {
         let place = field_place_ty(self.module, &mut self.recipes, item)?;
         let x = c.sub_addr(from, &[Step::Index(i)], place);
         let y = c.sub_addr(to, &[Step::Index(i)], place);
+        if !self.fills(item) && !matches!(item, FieldTy::Array(..)) {
+            copy_addr(c, y, x);
+        }
         let fail = c.block(&[]);
         self.clone_field(c, item, x, y, fail)?;
         let one = c.constant(1);

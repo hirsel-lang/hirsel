@@ -76,9 +76,13 @@ pub(super) fn origins(
                     }
                 };
                 for kept in &sig.anchors {
-                    let from = anywhere(param(kept.from));
+                    let KeptFrom::Place(j) = kept.from else {
+                        continue;
+                    };
+                    let from = anywhere(param(j));
                     scratch.allocation::<Pl>(from.len())?;
                     let into = match kept.into {
+                        Held::Input(_) => continue,
                         Held::Param(k) => param(k),
                         Held::Result if dest == 1 => args.first().map_or(&[][..], |a| n.places(*a)),
                         Held::Result => {
@@ -203,7 +207,7 @@ fn coarse(mut origins: Vec<Vec<Pl>>) -> Vec<Vec<Pl>> {
 
 /// What the places `from` may reach in the loan view `n`: each place, and through
 /// each root by value the origins of that root, its steps kept after them.
-fn traced<'n>(
+pub(in crate::wf) fn traced<'n>(
     n: &Names,
     slots: usize,
     from: &'n [Pl],

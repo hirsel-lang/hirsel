@@ -48,6 +48,7 @@ pub(super) fn carries(shapes: &[Row], shape: &Shape) -> bool {
                     | FieldTy::Dest
                     | FieldTy::Writer
                     | FieldTy::Ptr(_)
+                    | FieldTy::BorrowMut(_)
             )
         }
         (Carried::Value(Ty::Vector(v)), [f]) => f.ty == FieldTy::Vector(v),

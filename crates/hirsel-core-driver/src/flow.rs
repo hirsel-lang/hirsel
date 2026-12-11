@@ -177,6 +177,7 @@ fn holds_authority(closure: &Closure) -> bool {
             | FieldTy::Columns(t)
             | FieldTy::Array(t, _)
             | FieldTy::View(t)
+            | FieldTy::Mut(t)
             | FieldTy::FixedSpan(t)
             | FieldTy::SeqSpan(t)
             | FieldTy::IndexedSpan(t)

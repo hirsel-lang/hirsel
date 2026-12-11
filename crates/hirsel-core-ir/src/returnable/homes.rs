@@ -579,7 +579,8 @@ fn lend_result(s: &mut Signature) {
     };
     s.results = vec![Result_::Borrow(pt)];
     s.anchors.push(Kept {
+        fields: vec![],
         into: Held::Result,
-        from: 0,
+        from: crate::KeptFrom::Place(0),
     });
 }

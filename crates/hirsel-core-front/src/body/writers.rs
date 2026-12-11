@@ -111,7 +111,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         else {
             return None;
         };
-        let blob_row = self.e.blob_carrier_row();
+        let blob_row = self.e.blob_buffer_row();
         let root = self.address(AddressBase::Value(state), &[], PlaceTy::Declared(row), n);
         Some(self.address(
             AddressBase::Address(root),
@@ -493,18 +493,23 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
 
     /// Call `f` (of type `fty`) with a new writer for a `ty`; continue once it returned
     /// the child of that writer's completed value. Its error goes to `failed`.
+    #[allow(clippy::too_many_arguments)]
     fn run_callback(
         &mut self,
         state: ValueId,
         ty: TyId,
         fty: TyId,
         f: ValueId,
+        region: Option<ValueId>,
         sinks: &mut Sinks,
         n: NodeId,
     ) -> Option<()> {
         let u64t = Ty::Scalar(Scalar::U64);
         let frame = self.new_frame(state, ty, sinks, n)?;
-        let r = self.call_lowered(fty, f, &[Some(frame)], n)?;
+        let r = match region {
+            Some(region) => self.call_lowered_in_region(fty, f, &[Some(frame)], region, n)?,
+            None => self.call_lowered(fty, f, &[Some(frame)], n)?,
+        };
         let TyKind::Fn(_, rt, _, _) = self.t.kind(fty).clone() else {
             self.gap(n, "a builder callback that is not a function is not built");
             return None;
@@ -620,7 +625,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             }
             let fty = self.writer_fn(writer, ty)?;
             let (_, fv) = self.expr(f, Some(Want::new(fty)));
-            return self.run_callback(state, ty, fty, fv?, sinks, a);
+            return self.run_callback(state, ty, fty, fv?, None, sinks, a);
         }
         if let Some((d, _)) = self.compact_adt(ty) {
             let Some((case, fields, labelled, args)) = self.literal_parts(a, d) else {
@@ -981,7 +986,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 else {
                     return None;
                 };
-                let blob_row = self.e.blob_carrier_row();
+                let blob_row = self.e.blob_buffer_row();
                 let b_root = self.address(AddressBase::Value(builder), &[], b_place, n);
                 let blob = self.address(
                     AddressBase::Address(b_root),
@@ -996,7 +1001,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                     n,
                 );
                 let root = self.read_bits(root_addr, u64t, n);
-                let to = self.new_locator(tys[0], blob, root, n)?;
+                let to = self.new_locator(tys[0], blob, root, Transfer::Move, n)?;
                 Some(self.pointer(to, n))
             }
             ("core", "finish_trim") => {
@@ -1009,7 +1014,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 else {
                     return None;
                 };
-                let blob_row = self.e.blob_carrier_row();
+                let blob_row = self.e.blob_buffer_row();
                 let b_root = self.address(AddressBase::Value(builder), &[], b_place, n);
                 let blob = self.address(
                     AddressBase::Address(b_root),
@@ -1060,7 +1065,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                     },
                     n,
                 );
-                let to = self.new_locator(tys[0], blob, root, n)?;
+                let to = self.new_locator(tys[0], blob, root, Transfer::Move, n)?;
                 Some(self.pointer(to, n))
             }
             ("writer", "append") => {
@@ -1229,12 +1234,13 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 },
                 n,
             );
-            let to_offs_blob = self.address(
+            let published = self.address(
                 AddressBase::Address(to),
                 &[Step::Field(1), Step::Field(0)],
                 PlaceTy::Declared(blob_row),
                 n,
             );
+            let to_offs_blob = self.new_blob_buffer(n);
             self.inst(
                 Inst::Carrier {
                     to: to_offs_blob,
@@ -1258,6 +1264,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 },
                 n,
             );
+            self.freeze_blob(published, to_offs_blob, n);
             let sixteen = self.u64k(16, n)?;
             let to_offs_at = self.address(
                 AddressBase::Address(to),
@@ -1304,12 +1311,13 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let null = self.konst(blob_ty, 0, n)?;
         let admitted = self.test(CompareOp::Ne, block, null, n);
         self.raise_unless(admitted, charge, available, n);
-        let dst_blob = self.address(
+        let published = self.address(
             AddressBase::Address(to),
             &[Step::Field(0), Step::Field(0)],
             PlaceTy::Declared(blob_row),
             n,
         );
+        let dst_blob = self.new_blob_buffer(n);
         self.inst(
             Inst::Carrier {
                 to: dst_blob,
@@ -1334,6 +1342,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         );
         self.blob_put_u64(dst_blob, 0, bytes, n)?;
         self.blob_put_u64(dst_blob, 8, w, n)?;
+        self.freeze_blob(published, dst_blob, n);
         let dst_at = self.address(
             AddressBase::Address(to),
             &[Step::Field(0), Step::Field(1)],
@@ -1419,7 +1428,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let wv = self.u64k(w, n)?;
         let head = self.u64k(HEAD, n)?;
         let s = self.writer_state_slot(5, n);
-        let blob_row = self.e.blob_carrier_row();
+        let blob_row = self.e.blob_buffer_row();
         let s_blob = self.address(
             AddressBase::Address(s),
             &[Step::Field(0)],
@@ -1458,7 +1467,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             );
         }
         let state = self.pointer(s, n);
-        self.run_callback(state, ty, fty, f, &mut sinks, n)?;
+        self.run_callback(state, ty, fty, f, Some(region), &mut sinks, n)?;
         // A build whose writes failed publishes nothing, whatever its callback returned.
         let failed = self.state_word(state, 32, u64t, n)?;
         let bad = self.test(CompareOp::Ne, failed, zero, n);
@@ -1993,7 +2002,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let head = self.u64k(HEAD, n)?;
         let zero = self.u64k(0, n)?;
         let s = self.writer_state_slot(6, n);
-        let blob_row = self.e.blob_carrier_row();
+        let blob_row = self.e.blob_buffer_row();
         let s_blob = self.address(
             AddressBase::Address(s),
             &[Step::Field(0)],
@@ -2162,7 +2171,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let join = self.new_block(&[]);
         // The element starts at the build's next byte, where its writer is made.
         let at = self.state_word(state, 8, u64t, n)?;
-        self.run_callback(state, elem, fty, f, &mut sinks, n)?;
+        self.run_callback(state, elem, fty, f, None, &mut sinks, n)?;
         let count = self.frame_word(frame, 2, u64t, n);
         let next = self.add_k(count, 1, n)?;
         self.put_frame_word(frame, 2, next, n);
@@ -2373,58 +2382,6 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         );
         Some(self.pointer(to, n))
     }
-    /// `text.copy_in(r, s)`: `{_, W = 8 @8, count @16, bytes @24}`, charged
-    /// `round8(8 + len)` (MEM-24), located at 16.
-    fn copy_in(&mut self, region: ValueId, s: ValueId, result: TyId, n: NodeId) -> Option<ValueId> {
-        let u64t = Ty::Scalar(Scalar::U64);
-        let id = self.place_row(result, "a built-in result without a place is not built", n)?;
-        let to = self.new_slot(PlaceTy::Declared(id), n);
-        let len = self.get_word(AddressBase::Value(s), 8, u64t, n)?;
-        let (block, available, charge, size) =
-            self.region_blob(region, len, super::spans::ElemSize::Known(1), n)?;
-        let blob_ty = self.e.byte_storage_ptr();
-        let null = self.konst(blob_ty, 0, n)?;
-        let admitted = self.test(CompareOp::Ne, block, null, n);
-        self.raise_unless(admitted, charge, available, n);
-        let blob_row = self.e.blob_carrier_row();
-        let dst_blob = self.address(
-            AddressBase::Address(to),
-            &[Step::Field(0), Step::Field(0)],
-            PlaceTy::Declared(blob_row),
-            n,
-        );
-        self.inst(
-            Inst::Carrier {
-                to: dst_blob,
-                kind: CarrierKind::Block {
-                    block,
-                    len: size,
-                    capacity: size,
-                },
-            },
-            n,
-        );
-        let w = self.u64k(8, n)?;
-        self.blob_put_u64(dst_blob, 8, w, n)?;
-        self.blob_put_u64(dst_blob, 16, len, n)?;
-        let data = self.u64k(24, n)?;
-        self.copy_string(dst_blob, data, s, len, n)?;
-        let at = self.u64k(16, n)?;
-        let dst_at = self.address(
-            AddressBase::Address(to),
-            &[Step::Field(0), Step::Field(1)],
-            PlaceTy::Value(u64t),
-            n,
-        );
-        self.inst(
-            Inst::Store {
-                address: dst_at,
-                value: at,
-            },
-            n,
-        );
-        Some(self.pointer(to, n))
-    }
 
     /// `seq.nth` and `indexed.get` of a locator element: `Some` of its locator below
     /// the count, else `None`.
@@ -2538,12 +2495,13 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             n,
         );
         // Field 1: offsets locator { offs_blob, 16 }
-        let offs_blob = self.address(
+        let published = self.address(
             AddressBase::Address(to),
             &[Step::Field(1), Step::Field(0)],
             PlaceTy::Declared(blob_row),
             n,
         );
+        let offs_blob = self.new_blob_buffer(n);
         self.inst(
             Inst::Carrier {
                 to: offs_blob,
@@ -2600,6 +2558,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let i1 = self.add_k(i, 1, n)?;
         self.jump(lp, &[i1, next], n);
         self.start(done);
+        self.freeze_blob(published, offs_blob, n);
         Some(self.pointer(to, n))
     }
     /// `seq.get(x, i)` (MEM-12): a bounds check against the block's count and one

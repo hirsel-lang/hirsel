@@ -39,6 +39,16 @@ fn direct_compact_encoding_matches_serde_byte_for_byte() {
         carried: Carried::Address,
         body: ShapeBody::Record(vec![
             Field {
+                name: "borrowed".into(),
+                ty: FieldTy::BorrowMut(PtRef(0)),
+            },
+            Field {
+                name: "buffer".into(),
+                ty: FieldTy::Mut(Box::new(FieldTy::Seq(Box::new(FieldTy::Scalar(
+                    Scalar::U8,
+                ))))),
+            },
+            Field {
                 name: "plain".into(),
                 ty: FieldTy::Fn(hirsel_core_layout::SigRef(0)),
             },
@@ -123,12 +133,19 @@ fn direct_compact_encoding_matches_serde_byte_for_byte() {
         dest: Some(TypeId(0)),
         anchors: vec![
             Kept {
+                fields: vec![],
                 into: Held::Result,
-                from: 0,
+                from: crate::KeptFrom::Place(0),
             },
             Kept {
+                fields: vec![],
+                into: Held::Result,
+                from: crate::KeptFrom::Region(300),
+            },
+            Kept {
+                fields: vec![],
                 into: Held::Param(1),
-                from: 300,
+                from: crate::KeptFrom::Place(300),
             },
         ],
         never: false,
@@ -380,4 +397,17 @@ fn direct_compact_encoding_matches_serde_byte_for_byte() {
     let mut actual_rows = Vec::new();
     write_compact_debug_rows(&mut actual_rows, &rows).unwrap();
     assert_eq!(actual_rows, expected_rows);
+}
+
+#[test]
+fn compact_reader_rejects_unversioned_and_incompatible_modules() {
+    let mut bytes = Vec::new();
+    write_compact_module(&mut bytes, &Module::default()).unwrap();
+    let prefix = ModuleFormat::PREFIX;
+    assert_eq!(&bytes[..prefix.len()], &prefix);
+    assert!(encoding::read_compact::<Module>(&bytes).is_ok());
+    // An empty unversioned module is the same ten empty row vectors.
+    assert!(encoding::read_compact::<Module>(&bytes[prefix.len()..]).is_err());
+    bytes[3] -= 1;
+    assert!(encoding::read_compact::<Module>(&bytes).is_err());
 }

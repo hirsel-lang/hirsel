@@ -58,6 +58,7 @@ impl Glue<'_, '_, '_> {
             | FieldTy::Dest
             | FieldTy::Writer
             | FieldTy::View(_)
+            | FieldTy::Mut(_)
             | FieldTy::Locator(_) => false,
             _ => true,
         }

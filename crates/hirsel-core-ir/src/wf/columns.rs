@@ -49,7 +49,7 @@ pub(super) fn field_wf(
         {
             Err(Error::Invalid("unknown signature".into()))
         }
-        F::Ptr(p) => {
+        F::Ptr(p) | F::BorrowMut(p) => {
             let pt = pointees
                 .get(p.index())
                 .ok_or_else(|| Error::Invalid("unknown pointee".into()))?;
@@ -77,6 +77,7 @@ pub(super) fn field_wf(
         F::Seq(e) => field_wf(shapes, signatures, pointees, false, e, budget),
         F::Array(e, _)
         | F::View(e)
+        | F::Mut(e)
         | F::Locator(e)
         | F::FixedSpan(e)
         | F::SeqSpan(e)

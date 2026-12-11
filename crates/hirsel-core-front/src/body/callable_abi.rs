@@ -129,8 +129,69 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             ty,
             value,
             vals,
+            &[],
             n,
             closures::CallFailure::Cleanup,
+            closures::Entry::Step,
+        )
+    }
+
+    pub(super) fn call_lowered_in_region(
+        &mut self,
+        ty: TyId,
+        value: ValueId,
+        vals: &[Option<ValueId>],
+        region: ValueId,
+        n: NodeId,
+    ) -> Option<ValueId> {
+        self.call_lowered_with_fail(
+            ty,
+            value,
+            vals,
+            &[region],
+            n,
+            closures::CallFailure::Cleanup,
+            closures::Entry::Step,
+        )
+    }
+
+    /// [`Self::call_lowered`] whose callee steps on entry only for `Entry::Step`.
+    pub(super) fn call_lowered_entry(
+        &mut self,
+        ty: TyId,
+        value: ValueId,
+        vals: &[Option<ValueId>],
+        n: NodeId,
+        entry: closures::Entry,
+    ) -> Option<ValueId> {
+        self.call_lowered_with_fail(
+            ty,
+            value,
+            vals,
+            &[],
+            n,
+            closures::CallFailure::Cleanup,
+            entry,
+        )
+    }
+
+    /// Call a lowered callable with an explicit failure successor.  Isolation uses
+    /// this to send the body's failure directly to its handler, before ordinary
+    /// enclosing cleanup runs.
+    pub(super) fn call_lowered_fail(
+        &mut self,
+        ty: TyId,
+        value: ValueId,
+        n: NodeId,
+        fail: BlockId,
+    ) -> Option<ValueId> {
+        self.call_lowered_with_fail(
+            ty,
+            value,
+            &[],
+            &[],
+            n,
+            closures::CallFailure::Handler(fail),
             closures::Entry::Step,
         )
     }
@@ -778,27 +839,6 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         self.parameter_region_result_at(ty, parameter, 0)
     }
     pub(super) fn parameter_region_result_at(&self, ty: TyId, parameter: u32, depth: u32) -> bool {
-        match self.t.kind(ty) {
-            TyKind::Region(Root::CallableParameter {
-                depth: bound,
-                index: i,
-            }) => *i == parameter && *bound == depth,
-            TyKind::Anchored(inner, root) => {
-                matches!(self.t.kind(*root), TyKind::Region(Root::CallableParameter {depth: bound, index: i}) if *i == parameter && *bound == depth)
-                    || self.parameter_region_result_at(*inner, parameter, depth)
-            }
-            TyKind::Tuple(xs) | TyKind::Adt(_, xs) => xs
-                .iter()
-                .any(|&x| self.parameter_region_result_at(x, parameter, depth)),
-            TyKind::Array(x, _) | TyKind::View(x) => {
-                self.parameter_region_result_at(*x, parameter, depth)
-            }
-            TyKind::Fn(ps, r, _, _) => {
-                ps.iter()
-                    .any(|&(_, p)| self.parameter_region_result_at(p, parameter, depth + 1))
-                    || self.parameter_region_result_at(*r, parameter, depth + 1)
-            }
-            _ => false,
-        }
+        crate::types::callable_param_root(&self.t, ty, parameter, depth)
     }
 }

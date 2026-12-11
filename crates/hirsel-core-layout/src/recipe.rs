@@ -70,13 +70,13 @@ pub struct Recipe {
     pub logical_size: Option<u64>,
     /// No cleanup is needed and the value may be copied bitwise (T2.2).
     pub plain: bool,
+    /// Moving this value transfers at least one region buffer.
+    pub has_buffer: bool,
     /// Present exactly when cleaning a value of the type does anything.
     pub drop: Option<DropRecipe>,
 }
 
-/// A row of a recipe table. Tables share recipes as they share rows ([`Row`]): a
-/// recipe that names no row is the same in every table that holds its row, and a
-/// write copies a shared recipe first (`Arc::make_mut`).
+/// Tables share recipes with no row references across modules. Writes use `Arc::make_mut`.
 pub type RecipeRow = std::sync::Arc<Recipe>;
 
 impl Recipe {
@@ -665,110 +665,9 @@ impl Effects {
     }
 }
 
-/// Which rows are `send` (CONC-2): the declaration allows it ([`Shape::send`])
-/// and every field is. A row on the current path counts as `send`, so a
-/// recursive type is `send` when its other fields are; an answer may err only
-/// towards `send`, which keeps FAIL-8's order.
-#[derive(Default)]
-struct Sendable {
-    /// Per row: 0 unknown, 1 send, 2 not, 3 on the path.
-    rows: Vec<u8>,
-}
+mod sendable;
+use sendable::{Sendable, owned_rows};
 
-impl Sendable {
-    fn row(&mut self, shapes: &[Row], t: TypeRef) -> bool {
-        if self.rows.len() < shapes.len() {
-            self.rows.resize(shapes.len(), 0);
-        }
-        match self.rows[t.index()] {
-            1 | 3 => return true,
-            2 => return false,
-            _ => {}
-        }
-        let shape = &shapes[t.index()];
-        self.rows[t.index()] = 3;
-        let send = shape.send && shape_fields(shape).all(|f| self.ty(shapes, &f.ty));
-        self.rows[t.index()] = if send { 1 } else { 2 };
-        send
-    }
-    fn ty(&mut self, shapes: &[Row], ty: &FieldTy) -> bool {
-        match ty {
-            FieldTy::Inline(t) | FieldTy::Box(t) => self.row(shapes, *t),
-            FieldTy::Seq(e) | FieldTy::Columns(e) | FieldTy::Array(e, _) => self.ty(shapes, e),
-            FieldTy::Map(k, v) => self.ty(shapes, k) && self.ty(shapes, v),
-            FieldTy::Rc(_)
-            | FieldTy::ScopedFn(_)
-            | FieldTy::Dest
-            | FieldTy::Writer
-            | FieldTy::Ptr(_)
-            | FieldTy::View(_)
-            | FieldTy::RegionRef(_) => false,
-            FieldTy::Text
-            | FieldTy::Link(_)
-            | FieldTy::Locator(_)
-            | FieldTy::FixedSpan(_)
-            | FieldTy::SeqSpan(_)
-            | FieldTy::IndexedSpan(_)
-            | FieldTy::Scalar(_)
-            | FieldTy::Vector(_)
-            | FieldTy::Fn(_)
-            | FieldTy::Descriptor(_)
-            | FieldTy::OwnFn(_)
-            | FieldTy::Arc(_)
-            | FieldTy::Shared(_)
-            | FieldTy::Code(_)
-            | FieldTy::CodeSlot(_)
-            | FieldTy::Handle(_)
-            | FieldTy::FrozenBytes => true,
-        }
-    }
-}
-
-/// The rows whose cleanup cleaning a field of `ty` runs, or false when
-/// cleaning it can observe order by itself (see [`Effects::effectful`]): a
-/// block of a `send` type may have arrived from another task and refund there.
-/// An allow-list: a field type not named here is effectful.
-fn owned_rows(shapes: &[Row], send: &mut Sendable, ty: &FieldTy, rows: &mut Vec<TypeRef>) -> bool {
-    match ty {
-        FieldTy::Box(t) if send.row(shapes, *t) => false,
-        FieldTy::Seq(e) | FieldTy::Columns(e) if send.ty(shapes, e) => false,
-        FieldTy::Map(k, v) if send.ty(shapes, k) && send.ty(shapes, v) => false,
-        FieldTy::Inline(t) | FieldTy::Box(t) | FieldTy::Rc(t) => {
-            rows.push(*t);
-            true
-        }
-        FieldTy::Seq(e) | FieldTy::Columns(e) | FieldTy::Array(e, _) => {
-            owned_rows(shapes, send, e, rows)
-        }
-        FieldTy::Map(k, v) => {
-            owned_rows(shapes, send, k, rows) && owned_rows(shapes, send, v, rows)
-        }
-        FieldTy::Scalar(_)
-        | FieldTy::Vector(_)
-        | FieldTy::Fn(_)
-        | FieldTy::Descriptor(_)
-        | FieldTy::ScopedFn(_)
-        | FieldTy::Dest
-        | FieldTy::Writer
-        | FieldTy::Ptr(_)
-        | FieldTy::View(_)
-        | FieldTy::Text
-        | FieldTy::Link(_)
-        | FieldTy::Locator(_)
-        | FieldTy::Handle(Handle::Capability) => true,
-        FieldTy::FixedSpan(e) | FieldTy::SeqSpan(e) | FieldTy::IndexedSpan(e) => {
-            owned_rows(shapes, send, e, rows)
-        }
-        FieldTy::FrozenBytes
-        | FieldTy::Arc(_)
-        | FieldTy::Shared(_)
-        | FieldTy::RegionRef(_)
-        | FieldTy::OwnFn(_)
-        | FieldTy::Code(_)
-        | FieldTy::CodeSlot(_)
-        | FieldTy::Handle(_) => false,
-    }
-}
 impl Computed<'_> {
     fn get(&self, t: TypeRef) -> Option<&Recipe> {
         if t.index() < self.prefix.len() {
@@ -824,28 +723,8 @@ fn visit(
     Ok(())
 }
 
-fn inline_deps(shape: &Shape) -> impl Iterator<Item = TypeRef> + '_ {
-    shape_fields(shape).filter_map(|f| inline_target(&f.ty))
-}
-
-fn shape_fields(shape: &Shape) -> impl Iterator<Item = &Field> {
-    let (fields, cases): (&[Field], &[_]) = match &shape.body {
-        Body::Record(f) => (f, &[]),
-        Body::Variant(c) => (&[], c),
-    };
-    fields
-        .iter()
-        .chain(cases.iter().flat_map(|c| c.fields.iter()))
-}
-
-fn inline_target(ty: &FieldTy) -> Option<TypeRef> {
-    match ty {
-        FieldTy::Inline(t) => Some(*t),
-        FieldTy::Array(e, _) => inline_target(e),
-        FieldTy::FixedSpan(e) | FieldTy::View(e) => inline_target(e),
-        _ => None,
-    }
-}
+mod inline_deps;
+use inline_deps::{inline_deps, shape_fields};
 
 fn cases(shape: &Shape) -> Vec<&[Field]> {
     match &shape.body {
@@ -1026,8 +905,10 @@ fn fixed(
         bytes: wide_align_up(end.into(), align),
     })?;
     let drop = drop_recipe(shapes, shape, &rows, &offsets, out, this);
+    let has_buffer = shape_fields(shape).any(|f| measure::has_buffer(&f.ty, &get));
     Ok(Recipe {
-        plain: drop.is_none() && shape.repr != Repr::Resource,
+        has_buffer,
+        plain: drop.is_none() && shape.repr != Repr::Resource && !has_buffer,
         drop,
         logical_size: Some(logical),
         layout: Layout::Fixed(Fixed {
@@ -1338,6 +1219,7 @@ fn compact(
         layout: Layout::Compact(CompactSet { declared, at }),
         logical_size: fixed_extent,
         plain: true,
+        has_buffer: false,
         drop: None,
     })
 }

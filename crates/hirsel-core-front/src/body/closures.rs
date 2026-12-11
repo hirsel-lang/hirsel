@@ -2,6 +2,7 @@
 use super::callable_abi::CallableAbi;
 use super::calls::CallScratch;
 use super::*;
+mod capture_record;
 
 #[derive(Clone, Copy)]
 pub(super) enum CallFailure {
@@ -553,6 +554,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             result,
             n,
             scratch,
+            &[],
             CallFailure::Cleanup,
             Entry::Step,
         );
@@ -562,36 +564,13 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         (result, v)
     }
 
-    /// [`Self::call_lowered`] whose callee steps on entry only for `Entry::Step`.
-    pub(super) fn call_lowered_entry(
-        &mut self,
-        ty: TyId,
-        value: ValueId,
-        vals: &[Option<ValueId>],
-        n: NodeId,
-        entry: Entry,
-    ) -> Option<ValueId> {
-        self.call_lowered_with_fail(ty, value, vals, n, CallFailure::Cleanup, entry)
-    }
-
-    /// Call a lowered callable with an explicit failure successor.  Isolation uses
-    /// this to send the body's failure directly to its handler, before ordinary
-    /// enclosing cleanup runs.
-    pub(super) fn call_lowered_fail(
-        &mut self,
-        ty: TyId,
-        value: ValueId,
-        n: NodeId,
-        fail: BlockId,
-    ) -> Option<ValueId> {
-        self.call_lowered_with_fail(ty, value, &[], n, CallFailure::Handler(fail), Entry::Step)
-    }
-
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn call_lowered_with_fail(
         &mut self,
         ty: TyId,
         value: ValueId,
         vals: &[Option<ValueId>],
+        witnesses: &[ValueId],
         n: NodeId,
         failure: CallFailure,
         entry: Entry,
@@ -627,6 +606,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             result,
             n,
             &mut scratch,
+            witnesses,
             failure,
             entry,
         );
@@ -643,6 +623,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         result: TyId,
         n: NodeId,
         scratch: &mut CallScratch,
+        witnesses: &[ValueId],
         failure: CallFailure,
         entry: Entry,
     ) -> Option<ValueId> {
@@ -696,6 +677,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             let at = self.address(AddressBase::Value(pointer), &[], place, n);
             scratch.ir_args.push(Arg::Address(at));
         }
+        self.push_callable_region_witnesses(&scratch.params, witnesses, &mut scratch.ir_args, n)?;
         let args = PoolRange::push(&mut self.b.pools.args, scratch.ir_args.iter().copied());
         let value = self.e.module.signatures[signature.index()]
             .results
@@ -1637,7 +1619,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             let f = frame.scoped_fields.len() as u32;
             frame
                 .scoped_fields
-                .push(FieldTy::Ptr(hirsel_core_layout::PtRef(pt.0)));
+                .push(FieldTy::View(Box::new(FieldTy::Ptr(pt))));
             Some(f)
         } else {
             None
@@ -1766,6 +1748,14 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 return;
             }
             frame.captures[i].mode = Mode::Mut;
+            if let Some(f) = frame.captures[i].field {
+                let word = &mut frame.scoped_fields[f as usize];
+                if let FieldTy::View(inner) = word
+                    && let FieldTy::Ptr(pt) = **inner
+                {
+                    *word = FieldTy::BorrowMut(pt);
+                }
+            }
             if frame.owning && !self.broken {
                 self.refuse_at("LANG-14", site, "an owning closure never mutates a capture");
             }
@@ -1839,9 +1829,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 .expect("a nested activation has an environment");
             // The one source visit forwards each literal along its unique enclosing path.
             let field = frame.scoped_fields.len() as u32;
-            frame
-                .scoped_fields
-                .push(FieldTy::Ptr(hirsel_core_layout::PtRef(pt.0)));
+            frame.scoped_fields.push(FieldTy::BorrowMut(pt));
             frame.environments.push(CapturedEnvironment {
                 literal,
                 owner,
@@ -1891,10 +1879,11 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 continue;
             };
             let pointer = self.capture_address(capture.slot, n)?;
-            let FieldTy::Ptr(expected_pt) =
-                self.e.module.types[env_row.index()].fields(None).unwrap()[field as usize].ty
-            else {
-                unreachable!("scoped closure environment capture field is FieldTy::Ptr")
+            let field_ty =
+                &self.e.module.types[env_row.index()].fields(None).unwrap()[field as usize].ty;
+            let expected_pt = match field_ty.projection_type(&self.e.module.types) {
+                FieldTy::Ptr(pt) | FieldTy::BorrowMut(pt) => *pt,
+                _ => unreachable!("a scoped capture contains a borrowed pointer"),
             };
             let ptr_ty = Ty::Ptr(expected_pt);
             let pointer = if self.b.values[pointer.index()] == ptr_ty {
@@ -2682,66 +2671,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
     /// The closure body discovers its captures in first-use order. Fill in the
     /// type of its environment record once that list is complete, and patch param 0
     /// to `ptr(env row)` (owning) or `ptr(place scoped_row)` (scoped).
-    fn close_capture_record(&mut self, n: NodeId) -> Option<TypeId> {
-        let frame = self.capture_frame.as_ref()?;
-        if frame.owning {
-            if frame.captures.is_empty() {
-                return None;
-            }
-            let base = frame.own_record;
-            let types = frame
-                .captures
-                .iter()
-                .map(|capture| frame.outer[capture.slot as usize].unwrap().ty)
-                .collect();
-            let record = self.t.mk(TyKind::Tuple(types));
-            let row = self.place_row(
-                record,
-                "a closure environment without a place is not built",
-                n,
-            )?;
-            if let Some(base) = base {
-                self.b.addresses[base.index()].ty = PlaceTy::Declared(row);
-            }
-            let env_ty = self.e.env_ptr(row);
-            self.patch_closure_env_ty(env_ty);
-            Some(row)
-        } else {
-            if frame.scoped_fields.is_empty() {
-                return None;
-            }
-            let fields: Vec<_> = frame
-                .scoped_fields
-                .iter()
-                .enumerate()
-                .map(|(i, ty)| hirsel_core_layout::Field {
-                    name: format!("c{i}"),
-                    ty: ty.clone(),
-                })
-                .collect();
-            let row = TypeId(self.e.module.types.len() as u32);
-            self.e
-                .module
-                .types
-                .push(std::sync::Arc::new(hirsel_core_layout::Shape {
-                    name: format!("$scoped_env_{}", row.0),
-                    repr: hirsel_core_layout::Repr::Scoped,
-                    body: hirsel_core_layout::Body::Record(fields),
-                    finalizer: None,
-                    clone: None,
-                    codec: None,
-                    key_codec: None,
-                    grant: 0,
-                    send: false,
-                    carried: hirsel_core_layout::Carried::Address,
-                    held: None,
-                    presentation: Default::default(),
-                }));
-            let env_ty = self.e.decl_ptr(row);
-            self.patch_closure_env_ty(env_ty);
-            Some(row)
-        }
-    }
+
     fn owning_value(
         &mut self,
         callable: TyId,

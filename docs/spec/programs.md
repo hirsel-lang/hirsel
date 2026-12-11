@@ -672,7 +672,7 @@ signature each callable row states and the pointee each pointer states. A reader
 Each value has exactly one encoding: a reader refuses a LEB128 number with a redundant byte,
 an unknown tag, a list out of its required order or with a repeat, or bytes left over at the
 end. Decoding and re-encoding a body gives the same bytes. Its
-**body hash** is `H("hirsel.code-body.v11", body)`. Positions and hints go to the body's
+**body hash** is `H("hirsel.code-body.v12", body)`. Positions and hints go to the body's
 **annex** instead, in the body's order: each entry names a position of that body, and an annex
 whose entries do not match its body's instructions, terminators and calls in number and kind is
 malformed. Each terminator's entry also says whether it is a source decision (a coverage site,
@@ -683,8 +683,8 @@ When the entry's error type differs from `Exit`, the annex also carries the desc
 no other annex carries either. A Place factory’s declaration records its checked PACK-15 signature, waits effect and parameter capabilities. The 32-bit capability mask includes Loader. A site in an annex names its file, line and column, never its
 file's digest: the recipe holds one source row per file with that digest
 ([launch](launch.md#release-recipe-and-host-assembly)), so an edit that keeps every position
-keeps every annex. The annex starts with `HIRANNEX`, a zero byte and its version 11 as a 16-bit
-little-endian number, is hashed under `hirsel.code-annex.v11` and never enters an address. A
+keeps every annex. The annex starts with `HIRANNEX`, a zero byte and its version 12 as a 16-bit
+little-endian number, is hashed under `hirsel.code-annex.v12` and never enters an address. A
 reader refuses any other version.
 
 **Groups.** Addresses are computed for each build from the whole reach of its program, after
@@ -795,8 +795,8 @@ The current code domains are:
 
 | input | domain |
 |---|---|
-| annex | `hirsel.code-annex.v11` |
-| body | `hirsel.code-body.v11` |
+| annex | `hirsel.code-annex.v12` |
+| body | `hirsel.code-body.v12` |
 | group | `hirsel.code-group.v2` |
 | address | `hirsel.code-address.v1` |
 | builtin | `hirsel.code-builtin.v1` |

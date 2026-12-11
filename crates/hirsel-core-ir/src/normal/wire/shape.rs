@@ -297,7 +297,7 @@ impl Wire for Signature {
         })
     }
 }
-record!(Kept { into, from });
+record!(Kept { into, from, fields });
 record!(Field { name, ty });
 record!(SpawnTypes { x, r });
 record!(Case { name, fields });

@@ -276,7 +276,7 @@ pub fn zeroed_slot(shapes: &[Row], ty: &FieldTy) -> bool {
             false
         }
         FieldTy::Inline(t) => fields(shapes, *t).any(|f| zeroed_slot(shapes, f)),
-        FieldTy::View(f) => zeroed_slot(shapes, f),
+        FieldTy::View(f) | FieldTy::Mut(f) => zeroed_slot(shapes, f),
         _ => false,
     }
 }
@@ -291,7 +291,7 @@ fn pointer_words(shapes: &[Row], ty: &FieldTy) -> bool {
         | FieldTy::FixedSpan(_)
         | FieldTy::SeqSpan(_)
         | FieldTy::IndexedSpan(_) => false,
-        FieldTy::Array(e, _) | FieldTy::View(e) => pointer_words(shapes, e),
+        FieldTy::Array(e, _) | FieldTy::View(e) | FieldTy::Mut(e) => pointer_words(shapes, e),
         FieldTy::Inline(t) => fields(shapes, *t).any(|f| pointer_words(shapes, f)),
         _ => true,
     }

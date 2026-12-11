@@ -10,7 +10,7 @@ mod row_recipes;
 mod signatures;
 mod views;
 pub(crate) use row_recipes::RowRecipes;
-pub(crate) use views::{blob_carrier_row, region_alias_row, view_field, view_row, view_target};
+pub(crate) use views::{Blob, blob_row, region_alias_row, view_field, view_row, view_target};
 
 use crate::Program;
 use crate::decls::{DeclBody, LayoutKinds, Repr, Role};
@@ -460,9 +460,7 @@ impl<T: TyRead> Shapes<'_, T> {
                         return self.fill(r, ty, LRepr::Own, body, None, Some(field));
                     }
                     Some(Role::SpanBuilder) => {
-                        let blob = FieldTy::View(Box::new(FieldTy::Seq(Box::new(
-                            FieldTy::Scalar(Scalar::U8),
-                        ))));
+                        let blob = Blob::Buffer.field();
                         let region_pt = self.intern_pointee(Pointee::Token(TokenKind::Region));
                         let body = record(vec![
                             ("blob", blob),
@@ -474,9 +472,7 @@ impl<T: TyRead> Shapes<'_, T> {
                         return self.fill(r, ty, LRepr::Scoped, body, None, None);
                     }
                     Some(Role::Builder) => {
-                        let blob = FieldTy::View(Box::new(FieldTy::Seq(Box::new(
-                            FieldTy::Scalar(Scalar::U8),
-                        ))));
+                        let blob = Blob::Buffer.field();
                         let region_pt = self.intern_pointee(Pointee::Token(TokenKind::Region));
                         let u64t = FieldTy::Scalar(Scalar::U64);
                         let body = record(vec![
@@ -1146,9 +1142,7 @@ pub(crate) fn writer_state_row(
     let mut fields = Vec::with_capacity(words as usize);
     fields.push(hirsel_core_layout::Field {
         name: "w0".into(),
-        ty: FieldTy::View(Box::new(FieldTy::Seq(Box::new(FieldTy::Scalar(
-            Scalar::U8,
-        ))))),
+        ty: Blob::Buffer.field(),
     });
     for i in 1..words {
         fields.push(hirsel_core_layout::Field {

@@ -644,31 +644,82 @@ fn a_frame_slot_ends_with_its_activation() {
 /// wf refuses each: the view carrier's word holds a borrow of the freed block.
 #[test]
 fn retired_blocks_keep_stale_read_write_and_free_faults() {
-    for (operation, refused, expected) in [
+    for (operation, refused, expected, region) in [
         (
-            "  v8: u64 = read a1\n",
-            Some("reads a word that may hold a stale borrow"),
+            "v11: u8 = read a1",
+            "reads a word that may hold a stale borrow",
             "use of a freed block",
+            true,
         ),
         (
-            "  store a1, v0\n",
-            Some("writes through a word that may hold a stale borrow"),
+            "store a1, v8",
+            "writes through a word that may hold a stale borrow",
             "use of a freed block",
+            true,
         ),
         (
-            "  free v1 charge v0\n",
-            Some("consumed where it may be consumed already"),
+            "free v1 charge v0",
+            "consumed where it may be consumed already",
             "free of a non-block",
+            false,
         ),
     ] {
+        let (kind, allocate, retire, init, cleanup) = if region {
+            (
+                "mut",
+                "v9: ptr(token region) = region_open\n  v1: ptr(storage seq u8), v2: u64, v10: u64 = alloc region v0 align 8 charge v0 in v9",
+                "region_close v9",
+                "store a1, v8",
+                "region_close v9",
+            )
+        } else {
+            (
+                "view",
+                "v1: ptr(storage seq u8), v2: u64 = alloc for seq u8 capacity v0 align 8 charge v0",
+                "free v1 charge v0",
+                "",
+                "",
+            )
+        };
         let source = format!(
-            "core v1\ntype t0 = scoped \"Span\" {{ data: view seq u64 }}\nsig g0 = () -> ()\ninst n0 = core@1/m/probe [] []\nfn f0 = n0 g0 {{\n  slot s0 = t0\n  addr a0 = s0 : t0\n  addr a1 = a0 field 0 deref index v5 : u64\nb0:\n  live s0\n  v0: u64 = const 8\n  v5: u64 = const 0\n  v1: ptr(storage seq u64), v2: u64 = alloc for seq u64 capacity v0 align 8 charge v0\n  v6: ptr(storage seq u64) = const 0x0\n  v7: bool = ne v1, v6\n  branch v7, b1, b2\nb1:\n  address a0\n  carrier a0 block v1, v0, v0\n  address a1\n  store a1, v0\n  free v1 charge v0\n  v3: ptr(storage seq u64), v4: u64 = alloc for seq u64 capacity v0 align 8 charge v0\n{operation}  free v3 charge v0\n  dead s0\n  return\nb2:\n  dead s0\n  return\n}}\n"
+            r#"core v1
+type t0 = scoped "Span" {{ data: {kind} seq u8 }}
+sig g0 = () -> ()
+inst n0 = core@1/m/probe [] []
+fn f0 = n0 g0 {{
+  slot s0 = t0
+  addr a0 = s0 : t0
+  addr a1 = a0 field 0 deref index v5 : u8
+b0:
+  live s0
+  v0: u64 = const 8
+  v5: u64 = const 0
+  {allocate}
+  v6: ptr(storage seq u8) = const 0x0
+  v7: bool = ne v1, v6
+  branch v7, b1, b2
+b1:
+  address a0
+  carrier a0 block v1, v0, v0
+  address a1
+  v8: u8 = const 1
+  {init}
+  {retire}
+  v3: ptr(storage seq u8), v4: u64 = alloc for seq u8 capacity v0 align 8 charge v0
+  {operation}
+  free v3 charge v0
+  dead s0
+  return
+b2:
+  {cleanup}
+  dead s0
+  return
+}}
+"#
         );
         let module = load("retired", &source);
-        if let Some(refused) = refused {
-            let err = wf::module(&module).expect_err(operation);
-            assert!(err.contains(refused), "{err}");
-        }
+        let err = wf::module(&module).expect_err(operation);
+        assert!(err.contains(refused), "{err}");
         let fault = std::panic::catch_unwind(|| eval::run(&module, FuncId(0), &[], 8))
             .err()
             .expect("a stale pointer must fault");
@@ -690,7 +741,7 @@ fn retired_blocks_keep_stale_read_write_and_free_faults() {
 #[test]
 fn scrambled_nans_reach_a_pun_but_not_reinterpret() {
     let m = parse(
-        "core v1\ntype t0 = scoped \"Blob\" { data: view seq u8 }\nsig g0 = (u64) -> (u64, u64)\ninst n0 = p@0/m/pun [] []\nfn f0 = n0 g0 {\n  slot s0 = t0\n  addr a0 = s0 : t0\n  addr a1 = a0 field 0 deref byte v9 : f64\n  addr a2 = a0 field 0 deref byte v9 : u64\nb0(v0: u64):\n  live s0\n  v1: u64 = const 8\n  v2: ptr(storage seq u8), v3: u64 = alloc for seq u8 capacity v1 align 8 charge v1\n  v9: u64 = const 0\n  v10: ptr(storage seq u8) = const 0x0\n  v11: bool = ne v2, v10\n  branch v11, b1, b2\nb1:\n  address a0\n  carrier a0 block v2, v1, v1\n  address a1\n  v4: f64 = reinterpret v0\n  v5: f64 = sub v4, v4\n  store a1, v5\n  address a2\n  v6: u64 = read a2\n  v7: f64 = read a1\n  v8: u64 = reinterpret v7\n  free v2 charge v1\n  dead s0\n  return v6, v8\nb2:\n  dead s0\n  return v3, v3\n}\n",
+        "core v1\ntype t0 = scoped \"Blob\" { data: mut seq u8 }\nsig g0 = (u64) -> (u64, u64)\ninst n0 = p@0/m/pun [] []\nfn f0 = n0 g0 {\n  slot s0 = t0\n  addr a0 = s0 : t0\n  addr a1 = a0 field 0 deref byte v9 : f64\n  addr a2 = a0 field 0 deref byte v9 : u64\nb0(v0: u64):\n  live s0\n  v1: u64 = const 8\n  v12: ptr(token region) = region_open\n  v2: ptr(storage seq u8), v3: u64, v13: u64 = alloc region v1 align 8 charge v1 in v12\n  v9: u64 = const 0\n  v10: ptr(storage seq u8) = const 0x0\n  v11: bool = ne v2, v10\n  branch v11, b1, b2\nb1:\n  address a0\n  carrier a0 block v2, v1, v1\n  address a1\n  v4: f64 = reinterpret v0\n  v5: f64 = sub v4, v4\n  store a1, v5\n  address a2\n  v6: u64 = read a2\n  v7: f64 = read a1\n  v8: u64 = reinterpret v7\n  region_close v12\n  dead s0\n  return v6, v8\nb2:\n  region_close v12\n  dead s0\n  return v3, v3\n}\n",
     )
     .unwrap();
     wf::module(&m).unwrap();

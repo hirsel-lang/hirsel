@@ -84,3 +84,66 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         }
     }
 }
+
+impl<'c, 'a> Cx<'c, 'a, '_> {
+    /// `text.copy_in(r, s)`: `{_, W = 8 @8, count @16, bytes @24}`, charged
+    /// `round8(8 + len)` (MEM-24), located at 16.
+    pub(super) fn copy_in(
+        &mut self,
+        region: ValueId,
+        s: ValueId,
+        result: TyId,
+        n: NodeId,
+    ) -> Option<ValueId> {
+        let u64t = Ty::Scalar(Scalar::U64);
+        let id = self.place_row(result, "a built-in result without a place is not built", n)?;
+        let to = self.new_slot(PlaceTy::Declared(id), n);
+        let len = self.get_word(AddressBase::Value(s), 8, u64t, n)?;
+        let (block, available, charge, size) =
+            self.region_blob(region, len, super::spans::ElemSize::Known(1), n)?;
+        let blob_ty = self.e.byte_storage_ptr();
+        let null = self.konst(blob_ty, 0, n)?;
+        let admitted = self.test(CompareOp::Ne, block, null, n);
+        self.raise_unless(admitted, charge, available, n);
+        let blob_row = self.e.blob_carrier_row();
+        let published = self.address(
+            AddressBase::Address(to),
+            &[Step::Field(0), Step::Field(0)],
+            PlaceTy::Declared(blob_row),
+            n,
+        );
+        let dst_blob = self.new_blob_buffer(n);
+        self.inst(
+            Inst::Carrier {
+                to: dst_blob,
+                kind: CarrierKind::Block {
+                    block,
+                    len: size,
+                    capacity: size,
+                },
+            },
+            n,
+        );
+        let w = self.u64k(8, n)?;
+        self.blob_put_u64(dst_blob, 8, w, n)?;
+        self.blob_put_u64(dst_blob, 16, len, n)?;
+        let data = self.u64k(24, n)?;
+        self.copy_string(dst_blob, data, s, len, n)?;
+        let at = self.u64k(16, n)?;
+        self.freeze_blob(published, dst_blob, n);
+        let dst_at = self.address(
+            AddressBase::Address(to),
+            &[Step::Field(0), Step::Field(1)],
+            PlaceTy::Value(u64t),
+            n,
+        );
+        self.inst(
+            Inst::Store {
+                address: dst_at,
+                value: at,
+            },
+            n,
+        );
+        Some(self.pointer(to, n))
+    }
+}

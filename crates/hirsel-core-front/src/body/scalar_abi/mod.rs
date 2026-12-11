@@ -99,7 +99,7 @@ impl Plan {
             if let Some(p) = mapped {
                 let idx = new_params.len() as u32;
                 new_params.push(p);
-                remap.push(matches!(p, Param::Address { .. }).then_some(idx));
+                remap.push(Some(idx));
             } else {
                 remap.push(None);
             }
@@ -111,12 +111,10 @@ impl Plan {
                 Carried::Value(t) => {
                     sig.dest = None;
                     sig.results = vec![Result_::carried(t)];
-                    sig.anchors.clear();
                     Change::Value(t, id)
                 }
                 Carried::Nothing => {
                     sig.dest = None;
-                    sig.anchors.clear();
                     Change::Nothing(id)
                 }
                 Carried::Address => Change::Keep,
@@ -125,17 +123,27 @@ impl Plan {
         };
         // A kept borrow whose parameter or holder the plan removed is kept by none.
         let moved = |k: u32| remap.get(k as usize).copied().flatten();
+        let address =
+            |k| moved(k).filter(|&j| matches!(sig.params[j as usize], Param::Address { .. }));
         sig.anchors = sig
             .anchors
             .iter()
-            .filter_map(|&a| {
+            .filter_map(|a| {
                 let into = match a.into {
-                    Held::Param(k) => Held::Param(moved(k)?),
-                    Held::Result => Held::Result,
+                    Held::Input(k) => Held::Input(moved(k)?),
+                    Held::Param(k) => Held::Param(address(k)?),
+                    Held::Result => {
+                        sig.dest?;
+                        Held::Result
+                    }
                 };
                 Some(Kept {
+                    fields: a.fields.clone(),
                     into,
-                    from: moved(a.from)?,
+                    from: match a.from {
+                        hirsel_core_ir::KeptFrom::Place(_) => a.from.remap(address)?,
+                        hirsel_core_ir::KeptFrom::Region(_) => a.from.remap(moved)?,
+                    },
                 })
             })
             .collect();

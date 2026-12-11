@@ -502,7 +502,7 @@ impl<'m, H: Host<'m>> Machine<'m, H> {
             FieldTy::Inline(x) => self.at_of(*x),
             FieldTy::Box(x) => At::Box(*x),
             FieldTy::Rc(x) | FieldTy::Arc(x) | FieldTy::Shared(x) => At::Counted(*x),
-            FieldTy::Ptr(pt) => At::PtrVal(*pt),
+            FieldTy::Ptr(pt) | FieldTy::BorrowMut(pt) => At::PtrVal(*pt),
             FieldTy::Array(e, n) => At::Array(
                 self.arrays
                     .iter()

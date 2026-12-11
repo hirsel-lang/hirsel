@@ -179,7 +179,24 @@ impl SourceProgram {
         )
         .unwrap()
         .0;
-        hirsel_core_ir::wf::module(&joined).unwrap();
+        if let Err(error) = hirsel_core_ir::wf::module(&joined) {
+            let listing = hirsel_core_ir::text::print(&joined);
+            let function = error.split(':').next().unwrap();
+            let id = function
+                .strip_prefix('f')
+                .and_then(|n| n.parse::<usize>().ok());
+            let name = id
+                .and_then(|i| joined.functions.get(i))
+                .map(|f| &joined.instances[f.instance.index()]);
+            let code = listing
+                .split(&format!("\nfn {function} = "))
+                .nth(1)
+                .unwrap_or("")
+                .split("\n}")
+                .next()
+                .unwrap_or("");
+            panic!("{error} {name:?}\n{code}");
+        }
         let names = joined
             .functions
             .iter()

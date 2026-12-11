@@ -152,15 +152,7 @@ impl Derive<'_> {
         let finish = c.block(&[]);
         c.start(m.dispatch);
         let resumes = m.resumes.clone();
-        self.pop_glue_frame(
-            c,
-            m.frame_ty,
-            m.frame_addr,
-            &m.cases,
-            mark,
-            &resumes,
-            finish,
-        );
+        self.pop_glue_frame(c, m.frame_ty, frame_slot, &m.cases, mark, &resumes, finish);
         c.start(m.unwind);
         let fail = c.block(&[]);
         let arms: Vec<BlockId> = m
@@ -171,7 +163,7 @@ impl Derive<'_> {
                 c.block(&[pty, pty, Ty::Scalar(Scalar::U64)])
             })
             .collect();
-        self.pop_glue_frame(c, m.frame_ty, m.frame_addr, &m.cases, mark, &arms, fail);
+        self.pop_glue_frame(c, m.frame_ty, frame_slot, &m.cases, mark, &arms, fail);
         let undos = std::mem::take(&mut m.undos);
         for (undo, &arm) in undos.iter().zip(&arms) {
             c.start(arm);
@@ -289,10 +281,17 @@ impl Derive<'_> {
             .zip(initial_sources.iter().copied())
             .enumerate()
         {
-            // These recursive fields initialize their own destination. Copying a
-            // source carrier here would lend its storage to the destination walk.
-            if matches!(field, FieldTy::Inline(_) | FieldTy::Seq(_)) && self.descends(m, field) {
-                continue;
+            if self.owns(field, &mut vec![]) {
+                if matches!(field, FieldTy::Array(..)) && self.descends(m, field) {
+                    let to = self.field_place(c, u, case, b, j as u32, field)?;
+                    self.copy_without_carriers(c, field, to, from)?;
+                    continue;
+                }
+                if (self.fills(field) || matches!(field, FieldTy::Array(..)))
+                    && !(matches!(field, FieldTy::Box(_)) && self.descends(m, field))
+                {
+                    continue;
+                }
             }
             let to = self.field_place(c, u, case, b, j as u32, field)?;
             copy_addr(c, to, from);
@@ -554,7 +553,7 @@ impl Derive<'_> {
             let px_ptr = c.pointer_of(self.module, px_raw);
             let px = c.address(px_ptr, place);
             let (slot, whole, lent) = self.item_slot(c, item)?;
-            copy_addr(c, lent, px);
+            self.copy_without_carriers(c, item, lent, px)?;
             let len_y = c.read_seq_word(ay, SeqWord::Len, u);
             let cap_y = c.read_seq_word(ay, SeqWord::Cap, u);
             let room = c.compare(CompareOp::Lt, len_y, cap_y);
@@ -755,6 +754,149 @@ impl Derive<'_> {
                 Ok(())
             }
         }
+    }
+    fn has_carrier(&self, field: &FieldTy, seen: &mut Vec<u32>) -> bool {
+        match field {
+            FieldTy::Seq(_) | FieldTy::Columns(_) | FieldTy::Map(..) => true,
+            FieldTy::Array(item, _) => self.has_carrier(item, seen),
+            FieldTy::Inline(t) => {
+                if seen.contains(&t.0) {
+                    return false;
+                }
+                seen.push(t.0);
+                match &self.module.types[t.0 as usize].body {
+                    ShapeBody::Record(fs) => fs.iter().any(|f| self.has_carrier(&f.ty, seen)),
+                    ShapeBody::Variant(cs) => cs
+                        .iter()
+                        .any(|c| c.fields.iter().any(|f| self.has_carrier(&f.ty, seen))),
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Initialize `to` as a placeholder before descending into it: copy non-carrier
+    /// fields and leave carriers empty so `to` never holds a lent carrier.
+    fn copy_without_carriers(
+        &mut self,
+        c: &mut Code,
+        field: &FieldTy,
+        to: AddressId,
+        from: AddressId,
+    ) -> Result<(), &'static str> {
+        if !self.has_carrier(field, &mut vec![]) {
+            copy_addr(c, to, from);
+            return Ok(());
+        }
+        match field {
+            FieldTy::Seq(_) | FieldTy::Columns(_) | FieldTy::Map(..) => {
+                c.inst(Inst::Carrier {
+                    to,
+                    kind: CarrierKind::Empty,
+                });
+            }
+            FieldTy::Inline(t) => match self.module.types[t.0 as usize].body.clone() {
+                ShapeBody::Record(fs) => {
+                    for (j, f) in fs.iter().enumerate() {
+                        let x = c.project_field_addr(
+                            self.module,
+                            &mut self.recipes,
+                            from,
+                            None,
+                            j as u32,
+                            &f.ty,
+                        )?;
+                        let y = c.project_field_addr(
+                            self.module,
+                            &mut self.recipes,
+                            to,
+                            None,
+                            j as u32,
+                            &f.ty,
+                        )?;
+                        self.copy_without_carriers(c, &f.ty, y, x)?;
+                    }
+                }
+                ShapeBody::Variant(cs) => {
+                    let tag = c.value(Ty::Scalar(Scalar::U32));
+                    c.inst(Inst::Case {
+                        result: tag,
+                        address: from,
+                    });
+                    let done = c.block(&[]);
+                    let mut arms = vec![];
+                    for i in 0..cs.len() {
+                        let target = c.block(&[]);
+                        arms.push(hirsel_core_ir::SwitchArm {
+                            value: i as u64,
+                            edge: c.edge(target, &[]),
+                        });
+                    }
+                    let otherwise = arms.last().unwrap().edge;
+                    let range = PoolRange::push(
+                        &mut c.body.pools.arms,
+                        arms[..arms.len() - 1].iter().copied(),
+                    );
+                    c.end(Terminator::Switch {
+                        value: tag,
+                        arms: range,
+                        otherwise,
+                    });
+                    for (i, case) in cs.into_iter().enumerate() {
+                        c.start(c.body.edges[arms[i].edge.index()].target);
+                        c.inst(Inst::SetCase {
+                            address: to,
+                            case: i as u32,
+                        });
+                        for (j, f) in case.fields.iter().enumerate() {
+                            let x = c.project_field_addr(
+                                self.module,
+                                &mut self.recipes,
+                                from,
+                                Some(i as u32),
+                                j as u32,
+                                &f.ty,
+                            )?;
+                            let y = c.project_field_addr(
+                                self.module,
+                                &mut self.recipes,
+                                to,
+                                Some(i as u32),
+                                j as u32,
+                                &f.ty,
+                            )?;
+                            self.copy_without_carriers(c, &f.ty, y, x)?;
+                        }
+                        c.jump(done, &[]);
+                    }
+                    c.start(done);
+                }
+            },
+            FieldTy::Array(item, n) => {
+                let u = Ty::Scalar(Scalar::U64);
+                let zero = c.constant(0);
+                let head = c.block(&[u]);
+                let body = c.block(&[]);
+                let done = c.block(&[]);
+                c.jump(head, &[zero]);
+                c.start(head);
+                let i = c.params(head)[0];
+                let len = c.constant(*n);
+                let on = c.compare(CompareOp::Lt, i, len);
+                c.branch(on, body, done);
+                c.start(body);
+                let place = field_place_ty(self.module, &mut self.recipes, item)?;
+                let x = c.sub_addr(from, &[Step::Index(i)], place);
+                let y = c.sub_addr(to, &[Step::Index(i)], place);
+                self.copy_without_carriers(c, item, y, x)?;
+                let one = c.constant(1);
+                let next = c.binary(BinaryOp::Add, i, one);
+                c.jump(head, &[next]);
+                c.start(done);
+            }
+            _ => copy_addr(c, to, from),
+        }
+        Ok(())
     }
 }
 
