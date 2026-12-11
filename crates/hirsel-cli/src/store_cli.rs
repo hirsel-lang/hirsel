@@ -299,6 +299,7 @@ pub(in crate::request) fn run(invocation: Request<Opt>) -> Result<i32, Error> {
             "backup",
             "store backup DIR TARGET --custody C | store backup --state DIR --group NAME TARGET [--custody C]",
         ),
+        "store scrub" => ("scrub", "store scrub DIR"),
         "store verify" => ("verify", "store verify DIR [--release EXE]"),
         "store repair" => (
             "repair",
@@ -306,7 +307,7 @@ pub(in crate::request) fn run(invocation: Request<Opt>) -> Result<i32, Error> {
         ),
         _ => {
             return Err(
-                "usage: hirsel store <inspect|stats|rows|diff|export|horizon|verify|repair|backup|restore|custody-init|custody-recipient>"
+                "usage: hirsel store <inspect|stats|rows|diff|export|horizon|scrub|verify|repair|backup|restore|custody-init|custody-recipient>"
                     .into(),
             );
         }
@@ -396,6 +397,11 @@ pub(in crate::request) fn run(invocation: Request<Opt>) -> Result<i32, Error> {
     };
     if !invocation.arguments.is_empty() {
         return Err(format!("usage: hirsel {usage}").into());
+    }
+    if verb == "scrub" {
+        let source = open_dir(from)?;
+        let same = source.try_clone()?;
+        return store_tool(verb, source, same);
     }
     let image = tempfile::tempdir()?;
     if !copy_store(Path::new(from), image.path())? {

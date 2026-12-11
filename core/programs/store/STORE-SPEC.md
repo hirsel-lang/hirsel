@@ -6584,6 +6584,7 @@ Two kinds of command read a store for an operator. `inspect`, `stats`, `rows` an
 | `hirsel store horizon SOURCE [--state DIR]` | `store_desk` (Directory / `--state DIR`), `bucket_tool` (`@PROFILE.json` Bucket Place) | lists every holder that retains bytes for `SOURCE` and the earliest instant at which all of them have let go ("Erasure horizon" below); read-only, zero LISTs, never deletes |
 | `hirsel store verify DIR` | `store_tool`, a prepared Check on a copy | checks the listed packs, the checkpoint graph and the selected journal; prints each fault and the Check totals below |
 | `hirsel store verify DIR --release EXE` | the release, on a copy | the checks below, in `Report` mode |
+| `hirsel store scrub DIR` | `store_tool`, on the stopped Directory under LOCK | checks the checkpoint pack envelopes, graph edges and journal framing. The first corrupt location gives `Corrupt` with its file and offset. |
 | `hirsel store repair DIR --release EXE` | the release, in place | the repair below |
 | `hirsel store repair DIR --from SRC --custody C` | `store_open`, in place, under `LOCK` | a repairing open and `close` (below). SRC is a sealed backup, read under C's restore grant |
 

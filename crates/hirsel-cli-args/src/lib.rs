@@ -495,6 +495,9 @@ commands! {
     "store horizon", "store horizon SOURCE [--state DIR]", "List every holder that retains bytes for SOURCE and the earliest instant at which all of them have let go. SOURCE is a store directory, group:NAME[@INCARNATION], or @PROFILE.json for a Bucket Place.";
         Store(StoreOption), One: HELP, HostState as Once;
         exits Finite [] forwards;
+    "store scrub", "store scrub DIR", "Check the stopped Directory Store under its lock. Verify its checkpoint packs, reachable pages and journal suffix.";
+        Store(StoreOption), One: HELP;
+        exits Finite [NotAPlace] forwards;
     "store verify", "store verify DIR [--release EXE]", "Scrub a copy of the store; with --release, also walk every index the release binds against its table.";
         Store(StoreOption), One: HELP, StoreRelease;
         exits Finite [NotAPlace] forwards;
