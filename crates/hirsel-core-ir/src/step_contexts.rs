@@ -32,7 +32,9 @@ pub struct Summary {
     /// Running it can make a step bound current (a `bound steps` scope or a
     /// flow stage), through its direct calls and the functions it names.
     pub opens_bound: bool,
-    /// Running it can issue `LaunchWord`, by the same edges.
+    /// Running it can observe the executable's launch digest (via `LaunchWord`
+    /// fields `1`/`2` or a dynamic field, `PrepareFields`, or `ServingFields`),
+    /// by the same edges.
     pub launches: bool,
     /// The calling conventions, as [`convention_bit`]s, of the function values
     /// running it can call, by the same edges: every bit when it reaches a
@@ -436,13 +438,7 @@ pub fn specialize_library(module: &mut Module, roots: &[FuncId]) -> Vec<Summary>
         }
     };
     let opens = reach(&|b| u64::from(opens_in(b)));
-    let launches = reach(&|b| {
-        u64::from(
-            b.calls
-                .iter()
-                .any(|c| c.callee == Callee::Runtime(RtOp::LaunchWord)),
-        )
-    });
+    let launches = reach(&|b| u64::from(reads_launch_digest(b)));
     let closures = std::cell::RefCell::new(BTreeMap::new());
     let values = reach(&|b| {
         b.calls
@@ -754,6 +750,110 @@ pub fn variants(module: &Module) -> BTreeMap<FuncId, FuncId> {
         .collect()
 }
 
+/// Launch metadata word fields (`hirsel_core_ids::launch::Metadata::word`)
+/// that read the running executable's SHA-256 digest: `1` (digest length) and
+/// `2` (digest byte at `index`). Every other constant field reads non-digest
+/// launch metadata (`n_place`, `target`, `describe`, `wake`, etc.).
+const LAUNCH_DIGEST_LEN_FIELD: u64 = 1;
+const LAUNCH_DIGEST_BYTE_FIELD: u64 = 2;
+
+/// Whether `body` can observe the running executable's launch digest:
+/// - `RtOp::LaunchWord(field, _)` unless `field` is statically a constant other
+///   than `1` or `2` (a dynamic `field` conservatively may read the digest);
+/// - `RtOp::PrepareFields` (`Metadata::prepare_fields` checks `Metadata::digest`);
+/// - `RtOp::ServingFields` (`Metadata::serving_fields` encodes `Metadata::digest`).
+pub fn reads_launch_digest(body: &Body) -> bool {
+    let mut consts: Option<BTreeMap<ValueId, u64>> = None;
+    body.calls.iter().any(|call| match call.callee {
+        Callee::Runtime(RtOp::PrepareFields { .. } | RtOp::ServingFields { .. }) => true,
+        Callee::Runtime(RtOp::LaunchWord) => {
+            let Some(Arg::Value(field)) = call
+                .args
+                .get(&body.pools.args)
+                .and_then(|args| args.first())
+            else {
+                return true;
+            };
+            let consts = consts.get_or_insert_with(|| {
+                body.insts
+                    .iter()
+                    .filter_map(|inst| match *inst {
+                        Inst::Const { result, bits } => Some((result, bits)),
+                        _ => None,
+                    })
+                    .collect()
+            });
+            match consts.get(field) {
+                Some(&bits) => bits == LAUNCH_DIGEST_LEN_FIELD || bits == LAUNCH_DIGEST_BYTE_FIELD,
+                None => true,
+            }
+        }
+        _ => false,
+    })
+}
+
+/// Whether a [`self_contained_over`] module can observe the executable's launch
+/// digest from `roots`, its type finalizers, or any pack export, following
+/// direct calls, `FunctionRef`/`DescriptorRef` targets, step-free variants, and
+/// `external` summaries (fail-closed if an external body lacks a summary).
+pub fn uses_launch_digest(
+    module: &Module,
+    roots: &[FuncId],
+    external: &BTreeMap<ContentHash, Summary>,
+) -> bool {
+    let n = module.functions.len();
+    let mut visited = vec![false; n];
+    let mut pending: Vec<usize> = roots.iter().map(|f| f.index()).collect();
+    pending.extend(
+        module
+            .types
+            .iter()
+            .filter_map(|shape| shape.finalizer)
+            .map(|f| f.0 as usize),
+    );
+    pending.extend(
+        module
+            .functions
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.pack_export)
+            .map(|(i, _)| i),
+    );
+    while let Some(f) = pending.pop() {
+        if f >= n || std::mem::replace(&mut visited[f], true) {
+            continue;
+        }
+        let id = FuncId(f as u32);
+        let Some(body) = &module.functions[f].body else {
+            let summary = external.get(&module.code_identity(id));
+            if summary.is_none_or(|s| s.launches) {
+                return true;
+            }
+            continue;
+        };
+        if reads_launch_digest(body) {
+            return true;
+        }
+        if let Some(free) = module.step_free.get(&id) {
+            pending.push(free.body.index());
+        }
+        for inst in &body.insts {
+            match *inst {
+                Inst::FunctionRef { function, .. } | Inst::DescriptorRef { function, .. } => {
+                    pending.push(function.index());
+                }
+                Inst::Call { call } => {
+                    if let Callee::Direct(g) = body.calls[call.index()].callee {
+                        pending.push(g.index());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
 /// The body that runs a function while no step bound is current.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct StepFree {
@@ -764,3 +864,7 @@ pub struct StepFree {
     /// the current step window, and both bodies share one calling convention.
     pub dispatch: bool,
 }
+
+#[cfg(test)]
+#[path = "step_contexts/tests.rs"]
+mod tests;

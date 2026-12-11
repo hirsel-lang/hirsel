@@ -17,7 +17,7 @@ mod partitioning;
 #[path = "release_native/parts.rs"]
 mod parts;
 use super::{recipe_build::Unit, std_release::StdSide};
-use hirsel_core_ir::{Callee, FuncId, RtOp};
+use hirsel_core_ir::FuncId;
 #[cfg(any(test, feature = "native-test-fixtures"))]
 pub use partitioning::{
     PARTITION_PEAK, RELEASE_BUDGET, RELEASE_JOBS, RELEASE_LOWERED, RELEASE_PARTITION, RELEASE_PEAK,
@@ -204,22 +204,8 @@ fn emit_release_image(
         }
     }
     // The separate result cleanup is considered when selecting the entry plan.
-    let launch_digest_unused = contained
-        && !joined.functions.iter().enumerate().any(|(f, function)| {
-            function.body.is_none()
-                && summaries
-                    .get(&joined.code_identity(FuncId(f as u32)))
-                    .is_some_and(|summary| summary.launches)
-        })
-        && !joined
-            .functions
-            .iter()
-            .filter_map(|f| f.body.as_ref())
-            .any(|body| {
-                body.calls
-                    .iter()
-                    .any(|call| call.callee == Callee::Runtime(RtOp::LaunchWord))
-            });
+    let launch_digest_unused =
+        contained && !hirsel_core_ir::step_contexts::uses_launch_digest(&joined, &roots, summaries);
     let private_variants = joined
         .code_variants
         .keys()

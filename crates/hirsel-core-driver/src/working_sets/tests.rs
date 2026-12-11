@@ -145,6 +145,7 @@ fn both() -> u64 { id(Pair(a: 1u64, b: 2u64)).a + id(Pair(a: 3u64, b: 4u64)).b }
                     spawns_units: false,
                     reads_secret: false,
                     reads_seat: false,
+                    no_launch_digest: false,
                 },
             )
         };

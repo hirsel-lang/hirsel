@@ -30,6 +30,10 @@ pub struct RuntimeUses {
     pub(crate) spawns_units: bool,
     pub(crate) reads_secret: bool,
     pub(crate) reads_seat: bool,
+    /// True when every scanned link input object was inspected and none
+    /// references `hirsel_core_launch_word`, `hirsel_core_prepare_fields`, or
+    /// `hirsel_core_serving_fields`. Defaults to `false` (fail-closed).
+    pub(crate) no_launch_digest: bool,
 }
 
 /// Keep the runtime binders used by the actual link inputs and report which
@@ -256,6 +260,7 @@ fn runtime_uses(scans: &[Referenced]) -> RuntimeUses {
         spawns_units: scans.iter().any(|scan| scan.uses.spawns_units),
         reads_secret: scans.iter().any(|scan| scan.uses.reads_secret),
         reads_seat: scans.iter().any(|scan| scan.uses.reads_seat),
+        no_launch_digest: !scans.is_empty() && scans.iter().all(|scan| scan.uses.no_launch_digest),
     }
 }
 
@@ -333,6 +338,7 @@ fn referenced(input: &[u8]) -> std::io::Result<Referenced> {
     let mut spawns_units = false;
     let mut reads_secret = false;
     let mut reads_seat = false;
+    let mut reads_launch_digest = false;
     let object = object::File::parse(input).map_err(std::io::Error::other)?;
     let format = hirsel_native_link::native_debug::object_format(object.format())?;
     let mut descriptors = BTreeSet::new();
@@ -374,6 +380,12 @@ fn referenced(input: &[u8]) -> std::io::Result<Referenced> {
             spawns_units |= name == b"hirsel_core_spawn_unit";
             reads_secret |= name == b"hirsel_core_stdin_read_secret";
             reads_seat |= name == b"hirsel_core_seat_right";
+            reads_launch_digest |= matches!(
+                name,
+                b"hirsel_core_launch_word"
+                    | b"hirsel_core_prepare_fields"
+                    | b"hirsel_core_serving_fields"
+            );
             if let Some(item) = site_item_symbol(name)
                 && !items.contains(item)
             {
@@ -384,12 +396,13 @@ fn referenced(input: &[u8]) -> std::io::Result<Referenced> {
     let mut items: Vec<_> = items.into_iter().collect();
     items.sort_unstable();
     let digest = hirsel_core_ids::ContentHash::of_parts(
-        "hirsel.site-references.v5",
+        "hirsel.site-references.v6",
         std::iter::once(
             &[
                 u8::from(spawns_units),
                 u8::from(reads_secret),
                 u8::from(reads_seat),
+                u8::from(reads_launch_digest),
             ][..],
         )
         .chain(items.iter().map(Vec::as_slice))
@@ -410,6 +423,7 @@ fn referenced(input: &[u8]) -> std::io::Result<Referenced> {
             spawns_units,
             reads_secret,
             reads_seat,
+            no_launch_digest: !reads_launch_digest,
         },
         descriptors: descriptors.into(),
         spawnables: spawnables.into(),
@@ -835,5 +849,79 @@ mod tests {
             check_linked_sites(&object.write().unwrap()).unwrap_err(),
             format!("linked site symbol {relative} is not absolute")
         );
+    }
+
+    #[test]
+    fn launch_digest_relocation_scan_tracks_runtime_symbols() {
+        use emitted_object as writer;
+
+        let make_object = |reloc_symbol: Option<&[u8]>| -> Vec<u8> {
+            let mut object = writer::write::Object::new(
+                writer::BinaryFormat::Elf,
+                writer::Architecture::X86_64,
+                writer::Endianness::Little,
+            );
+            let text = object.add_section(vec![], b".text".to_vec(), writer::SectionKind::Text);
+            object.section_mut(text).set_data(vec![0; 16], 16);
+            if let Some(name) = reloc_symbol {
+                let symbol = object.add_symbol(writer::write::Symbol {
+                    name: name.to_vec(),
+                    value: 0,
+                    size: 0,
+                    kind: writer::SymbolKind::Text,
+                    scope: writer::SymbolScope::Linkage,
+                    weak: false,
+                    section: writer::write::SymbolSection::Undefined,
+                    flags: writer::SymbolFlags::None,
+                });
+                object
+                    .add_relocation(
+                        text,
+                        writer::write::Relocation {
+                            offset: 0,
+                            symbol,
+                            addend: 0,
+                            flags: writer::RelocationFlags::Generic {
+                                kind: writer::RelocationKind::Relative,
+                                encoding: writer::RelocationEncoding::Generic,
+                                size: 32,
+                            },
+                        },
+                    )
+                    .unwrap();
+            }
+            object.write().unwrap()
+        };
+
+        let plain = referenced(&make_object(None)).unwrap();
+        assert!(plain.uses.no_launch_digest);
+        assert!(runtime_uses(&[plain.clone()]).no_launch_digest);
+        assert!(
+            !runtime_uses(&[]).no_launch_digest,
+            "empty scan must fail closed"
+        );
+
+        let spawn_only = referenced(&make_object(Some(b"hirsel_core_spawn_unit"))).unwrap();
+        assert!(spawn_only.uses.spawns_units);
+        assert!(spawn_only.uses.no_launch_digest);
+        assert!(runtime_uses(&[plain.clone(), spawn_only]).no_launch_digest);
+
+        for digest_symbol in [
+            b"hirsel_core_launch_word".as_slice(),
+            b"hirsel_core_prepare_fields".as_slice(),
+            b"hirsel_core_serving_fields".as_slice(),
+        ] {
+            let reader = referenced(&make_object(Some(digest_symbol))).unwrap();
+            assert!(
+                !reader.uses.no_launch_digest,
+                "{} must clear no_launch_digest",
+                String::from_utf8_lossy(digest_symbol)
+            );
+            assert_ne!(reader.digest, plain.digest);
+            assert!(
+                !runtime_uses(&[plain.clone(), reader]).no_launch_digest,
+                "any digest-reading member must clear combined no_launch_digest"
+            );
+        }
     }
 }

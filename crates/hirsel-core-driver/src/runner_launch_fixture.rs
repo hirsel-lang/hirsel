@@ -80,6 +80,50 @@ pub(super) fn run_runner_launch(
 }
 
 #[test]
+fn launch_digest_static_analysis_distinguishes_metadata_from_digest_on_lowered_runner() {
+    let directory = tempfile::tempdir().unwrap();
+    let runner = include_str!("../../../core/programs/runner/runner.hirsel");
+    let source = format!(
+        "{runner}\npub fn law_metadata_only() -> u64 {{\n launch_word(0u64, 0u64) + launch_word(5u64, 0u64)\n}}\npub fn law_digest_reader() -> u64 {{\n list.len(result.unwrap(launch_digest()))\n}}\n"
+    );
+    let path = directory.path().join("runner.hirsel");
+    std::fs::write(&path, source).unwrap();
+    let product = runner_launch_fixture(directory.path(), Some(&path));
+
+    let metadata_id = hirsel_core_ir::Identity::plain(
+        DefPath::from_full("runner@1/runner/law_metadata_only").unwrap(),
+    );
+    let metadata_units = product.units([metadata_id.clone()], 65_536).unwrap();
+    let metadata_modules = metadata_units.modules().unwrap();
+    let (metadata_mod, metadata_entry) =
+        hirsel_core_materialize::join(&metadata_modules, &metadata_id).unwrap();
+    assert!(
+        !hirsel_core_ir::step_contexts::uses_launch_digest(
+            &metadata_mod,
+            &[metadata_entry],
+            &BTreeMap::new(),
+        ),
+        "lowered non-digest launch_word(0/5) must keep launch_digest_unused = true"
+    );
+
+    let digest_id = hirsel_core_ir::Identity::plain(
+        DefPath::from_full("runner@1/runner/law_digest_reader").unwrap(),
+    );
+    let digest_units = product.units([digest_id.clone()], 65_536).unwrap();
+    let digest_modules = digest_units.modules().unwrap();
+    let (digest_mod, digest_entry) =
+        hirsel_core_materialize::join(&digest_modules, &digest_id).unwrap();
+    assert!(
+        hirsel_core_ir::step_contexts::uses_launch_digest(
+            &digest_mod,
+            &[digest_entry],
+            &BTreeMap::new(),
+        ),
+        "lowered launch_digest() must keep launch_digest_unused = false"
+    );
+}
+
+#[test]
 fn runner_sizing_description_and_pure_check() {
     let directory = tempfile::tempdir().unwrap();
     let product = runner_launch_fixture(directory.path(), None);

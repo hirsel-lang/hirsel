@@ -800,6 +800,7 @@ impl Publication {
             &launch,
             &options,
         )?
+        .with_closed_image(closed_image)
         .with_place((is_place, activation), &options)?
         .with_store_teardown(options.store_teardown, self.addresses.keys())
         .with_release_sites(&release_sites, &release_debug_sites, &remarks)

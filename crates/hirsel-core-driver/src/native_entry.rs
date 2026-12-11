@@ -165,6 +165,10 @@ pub struct Plan<'a> {
     parameters: &'a [hirsel_core_net::LaunchParameter],
     cleanup: Option<String>,
     launch_digest_unused: bool,
+    /// The linked image is closed and self-contained over its release std, so
+    /// linked object relocations cover every executable call site.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    closed_image: bool,
     release_sites: &'a [hirsel_core_ir::source::ReleaseSite],
     pub(crate) release_debug_sites: &'a [hirsel_core_ir::source::ReleaseSite],
     pub(crate) remarks: &'a [hirsel_core_ir::source::CodegenRemark],
@@ -483,6 +487,7 @@ impl<'a> Plan<'a> {
             error_text: binding.error_text.as_ref().map(|show| show.encode()),
             parameters: &launch.parameters,
             launch_digest_unused: launch_digest_unused && cleanup.is_none(),
+            closed_image: false,
             release_sites: &[],
             release_debug_sites: &[],
             remarks: &[],
@@ -529,6 +534,22 @@ impl<'a> Plan<'a> {
 
     pub(super) fn is_place(&self) -> bool {
         self.place || self.activation.is_some()
+    }
+
+    pub fn with_closed_image(mut self, closed_image: bool) -> Self {
+        self.closed_image = closed_image;
+        self
+    }
+
+    /// Whether the startup stub can omit hashing `/proc/self/exe` at launch:
+    /// never for Place images (whose serving startup encodes `Metadata::digest`),
+    /// and otherwise when either static Core IR reachability proved no launch
+    /// digest reader (`launch_digest_unused`) or post-optimization linked objects
+    /// of a closed image contain zero references to digest-reading runtime ops.
+    pub(super) fn omit_digest(&self, uses: RuntimeUses) -> bool {
+        !self.is_place()
+            && (self.launch_digest_unused
+                || (self.closed_image && self.cleanup.is_none() && uses.no_launch_digest))
     }
 
     pub(super) fn sim_world(&self) -> bool {
@@ -972,3 +993,7 @@ fn signature(
     signature.returns.extend(result.map(ir::AbiParam::new));
     signature
 }
+
+#[cfg(test)]
+#[path = "native_entry/omit_digest_tests.rs"]
+mod omit_digest_tests;

@@ -315,7 +315,7 @@ pub(super) fn emit(
             )?,
         }
     } else if plan.sim_world() {
-        let omit_digest = f.b.ins().iconst(I8, i64::from(plan.launch_digest_unused));
+        let omit_digest = f.b.ins().iconst(I8, i64::from(plan.omit_digest(uses)));
         let waits = f.b.ins().iconst(I8, i64::from(foreign_waits));
         let has_foreign = f.b.ins().iconst(I8, i64::from(!plan.foreign.is_empty()));
         f.value_call(
@@ -340,20 +340,21 @@ pub(super) fn emit(
         };
         f.value_call(runner, I8, &[config, names, sources, entry, waits])?
     } else if uses.spawns_units {
-        let omit_digest = f.b.ins().iconst(I8, i64::from(plan.launch_digest_unused));
+        let omit_digest = f.b.ins().iconst(I8, i64::from(plan.omit_digest(uses)));
         f.value_call(
             "hirsel_core_os_run_with_units",
             I8,
             &[config, names, sources, entry, omit_digest],
         )?
     } else {
-        let runner = if plan.launch_digest_unused
+        let omit_digest = plan.omit_digest(uses);
+        let runner = if omit_digest
             && !has_startup_table
             && data.loaders.is_none()
             && plan.output_streams_only()
         {
             "hirsel_core_os_run_output_streams"
-        } else if plan.launch_digest_unused {
+        } else if omit_digest {
             "hirsel_core_os_run_without_digest"
         } else {
             "hirsel_core_os_run_with_sources"
