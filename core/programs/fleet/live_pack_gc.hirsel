@@ -481,6 +481,8 @@ pub const PACK_GC_LISTS_PER_S: u64 = 10
 
 const GC_COMMIT_ROWS: u64 = 64
 
+const GC_POOL_PAGE: u32 = 64
+
 /// What one GC round did.
 pub type GcRound {
     // DELETEs and upload aborts sent; together never more than `max_deletes`.
@@ -670,7 +672,8 @@ fn gc_pack_seq(name: String, at: u64) -> Option[u64] {
 // Place reaches it, or it is a live writer's pack at or past that writer's next pack.
 fn gc_pack_kept(pools: Map[String, PoolMarks], key: String) -> Option[bool] {
     let tag_len = 2 * CUT_TAG_BYTES
-    if string.byte_len(key) <= tag_len + 1 {
+    let raw = string.as_bytes(key)
+    if list.len(raw) <= tag_len + 1 || raw[tag_len] != b'/' {
         return None
     }
     let tag = string.from(string.slice(key, 0, tag_len))
@@ -686,7 +689,7 @@ fn gc_pack_kept(pools: Map[String, PoolMarks], key: String) -> Option[bool] {
     }
     for (writer, next_pack) in marks.guards {
         let dir = string.byte_len(writer)
-        if string.byte_len(rest) > dir && string.from(string.slice(rest, 0, dir)) == writer {
+        if string.byte_len(rest) > dir && string.starts_with(rest, writer) {
             if let Some(seq) = gc_pack_seq(rest, dir) {
                 if seq >= next_pack {
                     return Some(true)
@@ -715,8 +718,7 @@ fn gc_sighting(kind: u8, key: String) -> Bytes {
 
 // An unrooted object's turn: true when it was first seen at least `grace_ms` ago and the
 // round may still delete; otherwise its first sighting is kept or recorded.
-fn gc_due(mut sweep: GcSweep, kind: u8, key: String, now_ms: u64, grace_ms: u64) -> bool {
-    let row = gc_sighting(kind, key)
+fn gc_due(mut sweep: GcSweep, take row: Bytes, now_ms: u64, grace_ms: u64) -> bool {
     let first = option.unwrap_or(option.copied(map.get(sweep.before, row)), now_ms)
     if now_ms >= first && now_ms - first >= grace_ms && sweep.budget > 0 {
         sweep.budget -= 1
@@ -844,18 +846,8 @@ pub fn pack_gc_round(
         },
     }
     let _ = s3.set_prefix(mut client, take pack_base)
-    match cut_list(mut client, "") {
-        Ok(found) => for (key, _) in found {
-            match gc_pack_kept(pools, key) {
-                Some(true) => (),
-                Some(false) => if gc_due(mut sweep, b'p', key, now_ms, grace) {
-                    round.deleted += 1
-                    let _ = s3.erase(mut client, key, s3.deadline_after_ms(client, HEAD_OP_MS))
-                },
-                None => (),
-            }
-        },
-        Error(_) => list.push(mut sweep.partial, b'p'),
+    if let Error(_) = gc_packs(mut client, pools, mut sweep, mut round, now_ms, grace) {
+        list.push(mut sweep.partial, b'p')
     }
     gc_uploads(mut client, pools, mut sweep, mut round, now_ms, grace)
     let _ = s3.set_prefix(mut client, take cut_base)
@@ -865,8 +857,89 @@ pub fn pack_gc_round(
     Ok(take round)
 }
 
-// Pending uploads under `packs/<fleet_tag>/`: an unrooted one is aborted on the same two
-// sightings, keyed by its object key (s3 exposes no upload id).
+// Discover the Fleet's pool directories one page at a time. Frozen pools need no object LIST.
+fn gc_packs(
+    mut client: s3.Client,
+    pools: Map[String, PoolMarks],
+    mut sweep: GcSweep,
+    mut round: GcRound,
+    now_ms: u64,
+    grace_ms: u64,
+) -> Result[(), s3.Error] waits {
+    let mut token: Option[String] = None
+    loop {
+        let mut objects: List[s3.Entry] = list.new()
+        let page = s3.list_delimited(
+            mut client,
+            mut objects,
+            "",
+            "/",
+            token,
+            GC_POOL_PAGE,
+            s3.deadline_after_ms(client, HEAD_OP_MS),
+        )?
+        for prefix in page.common_prefixes {
+            let tag_len = 2 * CUT_TAG_BYTES
+            if string.byte_len(prefix) != tag_len + 1 || string.as_bytes(prefix)[tag_len] != b'/' {
+                continue
+            }
+            let tag = string.from(string.slice(prefix, 0, tag_len))
+            if let Some(marks) = map.get(pools, tag) {
+                if marks.frozen {
+                    continue
+                }
+            }
+            gc_pool_packs(mut client, prefix, pools, mut sweep, mut round, now_ms, grace_ms)?
+        }
+        if !page.truncated {
+            return Ok(())
+        }
+        if page.next_continuation_token == token {
+            return Error(s3.Fatal(s3.Malformed))
+        }
+        token = clone(page.next_continuation_token)
+    }
+}
+
+fn gc_pool_packs(
+    mut client: s3.Client,
+    prefix: String,
+    pools: Map[String, PoolMarks],
+    mut sweep: GcSweep,
+    mut round: GcRound,
+    now_ms: u64,
+    grace_ms: u64,
+) -> Result[(), s3.Error] waits {
+    let mut after = string.new()
+    loop {
+        let mut objects: List[s3.Entry] = list.new()
+        let page = s3.list(
+            mut client,
+            mut objects,
+            prefix,
+            after,
+            s3.LIST_PAGE_MAX,
+            s3.deadline_after_ms(client, HEAD_OP_MS),
+        )?
+        for item in objects {
+            let mut key = string.new()
+            s3.push_key(mut key, item.key)
+            if gc_pack_kept(pools, key) == Some(false)
+                && gc_due(mut sweep, gc_sighting(b'p', key), now_ms, grace_ms) {
+                round.deleted += 1
+                let _ = s3.erase(mut client, key, s3.deadline_after_ms(client, HEAD_OP_MS))
+            }
+        }
+        if !page.truncated {
+            return Ok(())
+        }
+        after = string.new()
+        s3.push_key(mut after, page.after)
+    }
+}
+
+// Multipart sightings carry the key and opaque ID. A new upload of the same key
+// starts its own grace period.
 fn gc_uploads(
     mut client: s3.Client,
     pools: Map[String, PoolMarks],
@@ -875,33 +948,59 @@ fn gc_uploads(
     now_ms: u64,
     grace_ms: u64,
 ) waits {
-    let mut after: Option[s3.UploadCursor] = None
+    let mut key_marker: Option[String] = None
+    let mut upload_id_marker: Option[String] = None
+    let codec: std.codec.Codec[(String, String)] = std.codec.of()
+    // Keep the listing markers live until all pages have been read.
+    let mut due: List[(Bytes, String, String)] = list.new()
     loop {
-        let mut page: List[s3.PendingUpload] = list.new()
-        let next = s3.pending_uploads_page(
+        let Ok(
+            take page,
+        ) = s3.list_multipart_uploads(
             mut client,
-            mut page,
             "",
-            replace(mut after, None),
+            None,
+            key_marker,
+            upload_id_marker,
+            16u32,
             s3.deadline_after_ms(client, HEAD_OP_MS),
-        )
-        while let Some(take item) = list.pop(mut page) {
-            let s3.PendingUpload(key: take key, handle: take handle) = take item
-            if gc_pack_kept(pools, key) == Some(false)
-                && gc_due(mut sweep, b'u', key, now_ms, grace_ms) {
-                round.aborted += 1
-                let _ = s3.abort(mut client, take handle, s3.deadline_after_ms(client, HEAD_OP_MS))
+        ) else {
+            list.push(mut sweep.partial, b'm')
+            break
+        }
+        for upload in page.uploads {
+            if gc_pack_kept(pools, upload.key) != Some(false) {
+                continue
+            }
+            let mut row: Bytes = [b'm']
+            if let Error(
+                _,
+            ) = std.codec.encode(codec, mut row, (clone(upload.key), clone(upload.upload_id))) {
+                list.push(mut sweep.partial, b'm')
+                continue
+            }
+            if gc_due(mut sweep, clone(row), now_ms, grace_ms) {
+                list.push(mut due, (take row, clone(upload.key), clone(upload.upload_id)))
             }
         }
-        match take next {
-            Ok(Some(take cursor)) => {
-                after = Some(take cursor)
-            },
-            Ok(None) => return,
-            Error(_) => {
-                list.push(mut sweep.partial, b'u')
-                return
-            },
+        if !page.truncated {
+            break
+        }
+        key_marker = clone(page.next_key_marker)
+        upload_id_marker = clone(page.next_upload_id_marker)
+    }
+    for (row, key, upload_id) in due {
+        round.aborted += 1
+        let aborted = s3.abort_multipart_upload(
+            mut client,
+            key,
+            upload_id,
+            s3.deadline_after_ms(client, HEAD_OP_MS),
+        )
+        if let Error(_) = aborted {
+            if let Some(first) = option.copied(map.get(sweep.before, row)) {
+                map.insert(mut sweep.after, clone(row), first)
+            }
         }
     }
 }
@@ -950,7 +1049,8 @@ fn gc_rowless_cuts(
         for item in page {
             let mut key = string.new()
             s3.push_key(mut key, item.key)
-            if !gc_cut_owned(owned, key) && gc_due(mut sweep, b'c', key, now_ms, grace_ms) {
+            if !gc_cut_owned(owned, key)
+                && gc_due(mut sweep, gc_sighting(b'c', key), now_ms, grace_ms) {
                 round.deleted += 1
                 let _ = s3.erase(mut client, key, s3.deadline_after_ms(client, HEAD_OP_MS))
             }

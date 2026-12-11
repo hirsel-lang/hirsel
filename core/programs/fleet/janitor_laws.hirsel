@@ -842,6 +842,106 @@ fn fleet_gc_unreadable_root_freezes_only_its_pool(
     Ok(())
 }
 
+/// The service sees two pages of Fleet-level discovery, one object LIST for the
+/// unfrozen pool on the second page and one upload LIST. The frozen pool is kept.
+@test
+fn fleet_gc_discovers_pool_prefixes_across_pages(
+    directory: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut law = janitor_law(directory, clock, random, tasks, s3.bucket.spec(9512))
+    let t0 = 1000000u64
+    let grace = law.control.pack_gc.grace_ms
+    let frozen = gc_tag(11u8, 16)
+    gc_set_hold(mut law, 5, Some(gc_hold(5, clone(frozen))))
+    let mut pool_a = gc_pool(law, tasks, random, frozen)
+    let mut pool_b = gc_pool(law, tasks, random, gc_tag(12u8, 16))
+    law_store(mut pool_a, gc_pack(1), b"frozen")
+    law_store(mut pool_b, gc_pack(1), b"orphan")
+    let base = result.unwrap(store.pack_pool_base("", gc_fleet()))
+    let mut root = janitor_client(law.objects, tasks, random, base)
+    // Direct objects share the S3 page limit with common prefixes.
+    for i in 0u64 .. 64u64 {
+        law_store(mut root, "0-\(i)", b"outside a pool")
+    }
+    let mut log = janitor_client(law.objects, tasks, random, "")
+    janitor_mark(mut log, 0)
+    gc_round_at(mut law, t0)
+    janitor_mark(mut log, 1)
+    assert(law_fetch(mut pool_b, gc_pack(1)) == Some(b"orphan"))
+    gc_round_at(mut law, t0 + grace)
+    assert(law_fetch(mut pool_a, gc_pack(1)) == Some(b"frozen"))
+    assert(law_fetch(mut pool_b, gc_pack(1)) == None)
+    assert(law_fetch(mut root, "0-0") == Some(b"outside a pool"))
+    drop(take log)
+    drop(take root)
+    drop(take pool_a)
+    drop(take pool_b)
+    let report = janitor_report(take law)
+    let mut lists = 0u64
+    for (method, _) in janitor_requests_between(report, 0) {
+        if method == "LIST" {
+            lists += 1
+        }
+    }
+    assert(lists == 4)
+    Ok(())
+}
+
+/// Seventeen stale uploads share one key and span an upload listing page. A new
+/// upload of the same key can still complete after the GC aborts all seventeen.
+@test
+fn fleet_gc_ages_each_multipart_upload_id(
+    directory: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut law = janitor_law(directory, clock, random, tasks, s3.bucket.spec(9512))
+    let t0 = 1000000u64
+    let grace = law.control.pack_gc.grace_ms
+    let mut pool = gc_pool(law, tasks, random, gc_tag(13u8, 16))
+    let key = gc_pack(1)
+    for _ in 0u64 .. 17u64 {
+        let _ = result
+            .unwrap(s3.upload(mut pool, key, Overwrite, s3.deadline_after_ms(pool, 15000)))
+    }
+    gc_round_at(mut law, t0)
+    let mut fresh = result
+        .unwrap(s3.upload(mut pool, key, Overwrite, s3.deadline_after_ms(pool, 15000)))
+    let mut log = janitor_client(law.objects, tasks, random, "")
+    janitor_mark(mut log, 0)
+    gc_round_at(mut law, t0 + grace - 1)
+    janitor_mark(mut log, 1)
+    gc_round_at(mut law, t0 + grace)
+    janitor_mark(mut log, 2)
+    let (
+        written,
+        _,
+    ) = s3.parts(mut pool, mut fresh, [b"new upload"], s3.deadline_after_ms(pool, 15000))
+    result.unwrap(take written)
+    let _ = result.unwrap(s3.complete(mut pool, take fresh, s3.deadline_after_ms(pool, 15000)))
+    assert(law_fetch(mut pool, key) == Some(b"new upload"))
+    drop(take pool)
+    drop(take log)
+    let report = janitor_report(take law)
+    assert(list.len(report.pending) == 0)
+    let mut sent: List[u64] = list.new()
+    for i in 0u64 .. 2u64 {
+        let mut aborts = 0u64
+        for (method, _) in janitor_requests_between(report, i) {
+            if method == "DELETE" {
+                aborts += 1
+            }
+        }
+        list.push(mut sent, aborts)
+    }
+    assert(sent == [0u64, 17u64])
+    Ok(())
+}
+
 /// bug: A GC round sends more DELETEs than `fleet.gc.max_deletes`.
 /// oracle: Arroyo C4: each round sends at most `max_deletes` DELETEs and aborts. With the bound
 /// at 2 and five unpinned packs first seen at t0, the rounds at t0 + 900 000, + 900 001 and
