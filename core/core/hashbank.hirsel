@@ -1,25 +1,14 @@
-// Module `hashbank` (docs/spec/core.md, "Hash bank"): a multiset of 64-bit key
-// hashes that answers whether it holds a hash. A patch makes a new bank from a
-// shared one and takes a fixed MEM-30 weight for each key, whatever the bank
-// holds. The caller hashes its keys.
-//
-// Nothing in this module may take a step or a work charge the table does not
-// name: no `clone` of a group, no counted repeat, no call through a function
-// value. A closure given to `arc.with_unique` is written in place.
+// A multiset of key hashes with copy-on-write patches. The caller hashes
+// its keys. Calls and loops in this module take ordinary MEM-30 steps.
 const GROUP: u64 = 256
 
 const RADIX_BITS: u64 = 4
 
 const RADIX: u64 = 1u64 << RADIX_BITS
 
-// The rows of a chain that one patch key's weight covers.
-const COVERED: u64 = 8
-
 const ZERO_NARROW: Inline[u32, 256] = [0u32; 256]
 
 const ZERO_WIDE: Inline[u64, 256] = [0u64; 256]
-
-fn work_steps(code: u64, units: u64) noalloc
 
 pub opaque type Bank: shareable + send =
     EmptyBank
@@ -70,6 +59,8 @@ type Table[I: plain + shareable + send]: shareable + send {
 
 // The rows one owner is editing.
 type Rows[I: plain + shareable + send]: shareable + send = Small(FlatRows) | Tree(Table[I])
+
+type Write = Bucket(u64) | Link(u64) | Row(u64, u64)
 
 fn lift[I: integer](x: I) -> u64 noalloc {
     int.unsigned_abs(x)
@@ -237,16 +228,16 @@ fn read_node[I: integer + plain + shareable + send](
         Leaf(group) => view group,
         Branch(kids) => {
             let child = view kids[(index >> shift) & (RADIX - 1)]
-            let next = int.saturating_sub(shift, RADIX_BITS)
             match child {
                 Leaf(group) => view group,
-                Branch(
-                    grandchildren,
-                ) => read_node(
-                    grandchildren[(index >> next) & (RADIX - 1)],
-                    int.saturating_sub(next, RADIX_BITS),
-                    index,
-                ),
+                Branch(grandchildren) => {
+                    let next = shift - RADIX_BITS
+                    let grandchild = view grandchildren[(index >> next) & (RADIX - 1)]
+                    match grandchild {
+                        Leaf(group) => view group,
+                        Branch(_) => read_node(grandchild, next - RADIX_BITS, index),
+                    }
+                },
             }
         },
     }
@@ -259,7 +250,12 @@ fn group_at[I: integer + plain + shareable + send](
     let Some(root) = view table.root else {
         fail("bank table has no group")
     }
-    read_node(root, root_shift(table.height), index)
+    let shift = if table.height > 1 {
+        (table.height - 1) * RADIX_BITS
+    } else {
+        0
+    }
+    read_node(root, shift, index)
 }
 
 fn copy_node[I: integer + plain + shareable + send](
@@ -283,69 +279,68 @@ fn copy_node[I: integer + plain + shareable + send](
     arc.new(take renewed)
 }
 
-// A node only this version holds is mutated in place. A shared one is copied
-// first: that is the whole of copy-on-write.
-fn own[I: integer + plain + shareable + send](mut node: Arc[Node[I]], mut made: Inline[u64, 2]) {
-    if let None = arc.with_unique(mut node, scoped fn(mut _held) {}) {
-        node = copy_node(node, mut made)
-    }
-}
-
-// Column 0 is `buckets`, 1 is `links`, 2 is `hashes`.
+// Retry a shared node after copying it. The new node is private.
 fn put_node[I: integer + plain + shareable + send](
     mut node: Arc[Node[I]],
     shift: u64,
     index: u64,
-    column: u64,
     slot: u64,
-    value: I,
+    write: Write,
     mut made: Inline[u64, 2],
 ) {
-    own(mut node, mut made)
-    let _ = option.unwrap(arc.with_unique(
-        mut node,
-        scoped fn(mut held: Node[I]) {
-            match held {
-                Leaf(mut leaf) => {
-                    let _ = option.unwrap(arc.with_unique(
-                        mut leaf,
-                        scoped fn(mut group: Group[I]) {
-                            if column == 0 {
-                                group.buckets[slot] = value
-                            } else if column == 1 {
-                                group.links[slot] = value
-                            } else {
-                                group.hashes[slot] = value
-                            }
-                        },
-                    ))
-                },
-                Branch(
-                    mut kids,
-                ) => put_node(
-                    mut kids[(index >> shift) & (RADIX - 1)],
-                    int.saturating_sub(shift, RADIX_BITS),
-                    index,
-                    column,
-                    slot,
-                    value,
-                    mut made,
-                ),
-            }
-        },
-    ))
+    loop {
+        if let Some(()) = arc.with_unique(
+            mut node,
+            scoped fn(mut held: Node[I]) {
+                match held {
+                    Leaf(mut leaf) => {
+                        let _ = option
+                            .unwrap(arc.with_unique(
+                            mut leaf,
+                            scoped fn(mut group: Group[I]) {
+                                match write {
+                                    Bucket(value) => {
+                                        group.buckets[slot] = int.truncate(value)
+                                    },
+                                    Link(next) => {
+                                        group.links[slot] = int.truncate(next)
+                                    },
+                                    Row(next, hash) => {
+                                        group.links[slot] = int.truncate(next)
+                                        group.hashes[slot] = int.truncate(hash)
+                                    },
+                                }
+                            },
+                        ))
+                    },
+                    Branch(
+                        mut kids,
+                    ) => put_node(
+                        mut kids[(index >> shift) & (RADIX - 1)],
+                        int.saturating_sub(shift, RADIX_BITS),
+                        index,
+                        slot,
+                        write,
+                        mut made,
+                    ),
+                }
+            },
+        ) {
+            return ()
+        }
+        node = copy_node(node, mut made)
+    }
 }
 
 fn put_group[I: integer + plain + shareable + send](
     mut table: Table[I],
     index: u64,
-    column: u64,
     slot: u64,
-    value: I,
+    write: Write,
 ) {
     let shift = root_shift(table.height)
     if let Some(mut root) = table.root {
-        put_node(mut root, shift, index, column, slot, value, mut table.made)
+        put_node(mut root, shift, index, slot, write, mut table.made)
     } else {
         fail("bank table has no group")
     }
@@ -377,28 +372,32 @@ fn append_node[I: integer + plain + shareable + send](
     zero: Group[I],
     mut made: Inline[u64, 2],
 ) {
-    own(mut node, mut made)
-    let _ = option.unwrap(arc.with_unique(
-        mut node,
-        scoped fn(mut held: Node[I]) {
-            if let Branch(mut kids) = held {
-                let slot = (index >> shift) & (RADIX - 1)
-                if slot == list.len(kids) {
-                    list.push(mut kids, path(shift / RADIX_BITS, zero, mut made))
+    loop {
+        if let Some(()) = arc.with_unique(
+            mut node,
+            scoped fn(mut held: Node[I]) {
+                if let Branch(mut kids) = held {
+                    let slot = (index >> shift) & (RADIX - 1)
+                    if slot == list.len(kids) {
+                        list.push(mut kids, path(shift / RADIX_BITS, zero, mut made))
+                    } else {
+                        append_node(
+                            mut kids[slot],
+                            int.saturating_sub(shift, RADIX_BITS),
+                            index,
+                            zero,
+                            mut made,
+                        )
+                    }
                 } else {
-                    append_node(
-                        mut kids[slot],
-                        int.saturating_sub(shift, RADIX_BITS),
-                        index,
-                        zero,
-                        mut made,
-                    )
+                    fail("bank table append requires a branch")
                 }
-            } else {
-                fail("bank table append requires a branch")
-            }
-        },
-    ))
+            },
+        ) {
+            return ()
+        }
+        node = copy_node(node, mut made)
+    }
 }
 
 // Add one zero group at the end.
@@ -448,26 +447,30 @@ fn pop_node[I: integer + plain + shareable + send](
     index: u64,
     mut made: Inline[u64, 2],
 ) {
-    own(mut node, mut made)
-    let _ = option.unwrap(arc.with_unique(
-        mut node,
-        scoped fn(mut held: Node[I]) {
-            if let Branch(mut kids) = held {
-                if index & ((1u64 << shift) - 1) == 0 {
-                    discard_node(option.unwrap(list.pop(mut kids)), mut made)
+    loop {
+        if let Some(()) = arc.with_unique(
+            mut node,
+            scoped fn(mut held: Node[I]) {
+                if let Branch(mut kids) = held {
+                    if index & ((1u64 << shift) - 1) == 0 {
+                        discard_node(option.unwrap(list.pop(mut kids)), mut made)
+                    } else {
+                        pop_node(
+                            mut kids[(index >> shift) & (RADIX - 1)],
+                            int.saturating_sub(shift, RADIX_BITS),
+                            index,
+                            mut made,
+                        )
+                    }
                 } else {
-                    pop_node(
-                        mut kids[(index >> shift) & (RADIX - 1)],
-                        int.saturating_sub(shift, RADIX_BITS),
-                        index,
-                        mut made,
-                    )
+                    fail("bank table pop requires a branch")
                 }
-            } else {
-                fail("bank table pop requires a branch")
-            }
-        },
-    ))
+            },
+        ) {
+            return ()
+        }
+        node = copy_node(node, mut made)
+    }
 }
 
 // Remove the last group. A version that pushed a group never pops one.
@@ -531,56 +534,24 @@ fn release_table[I: integer + plain + shareable + send](take counted: Arc[Table[
     }
 }
 
-// ---- Metering -----------------------------------------------------------
-
-// MEM-30: a key's weight covers the first COVERED rows its edit visits. An
-// edit takes the weight again before each further COVERED rows, so a chain of
-// any length is paid for before it is walked.
-fn seen_edit[I: integer + plain + shareable + send](rows: Rows[I], mut seen: u64) noalloc {
-    if seen != 0 && seen % COVERED == 0 {
-        key_weight(rows)
-    }
-    seen += 1
-}
-
-// A 64-bit group is twice the bytes of a 32-bit one, under a deeper tree.
-fn key_weight[I: integer + plain + shareable + send](_rows: Rows[I]) noalloc {
-    work_steps(7, 0)
-    if bytes[I] > bytes[u32] {
-        work_steps(7, 0)
-    }
-}
-
-// A lookup's call covers 32 rows. It walks each further 32 as leaves.
-fn seen_lookup(mut seen: u64) noalloc {
-    if seen != 0 && seen % 32 == 0 {
-        work_steps(0, 32)
-    }
-    seen += 1
-}
-
 // ---- Rows ---------------------------------------------------------------
+
+fn flat_column(from: List[u32], held: u64, size: u64) -> List[u32] {
+    let mut out: List[u32] = list.with_capacity(size)
+    list.append(mut out, list.slice(from, 0, held))
+    list.fill(mut out, size - held, 0u32)
+    take out
+}
 
 // Lists of `size` slots holding the first slots of `from`.
 fn flat_sized(from: FlatRows, size: u64) -> FlatRows {
-    let mut buckets: List[u32] = list.with_capacity(size)
-    let mut links: List[u32] = list.with_capacity(size)
-    let mut words: List[u32] = list.with_capacity(size)
-    let held = list.len(from.buckets)
-    let mut at = 0u64
-    while at < size {
-        if at < held {
-            list.push(mut buckets, from.buckets[at])
-            list.push(mut links, from.links[at])
-            list.push(mut words, from.hashes[at])
-        } else {
-            list.push(mut buckets, 0u32)
-            list.push(mut links, 0u32)
-            list.push(mut words, 0u32)
-        }
-        at += 1
-    }
-    FlatRows(buckets: take buckets, links: take links, hashes: take words, rows: from.rows)
+    let held = least(list.len(from.buckets), size)
+    FlatRows(
+        buckets: flat_column(from.buckets, held, size),
+        links: flat_column(from.links, held, size),
+        hashes: flat_column(from.hashes, held, size),
+        rows: from.rows,
+    )
 }
 
 fn flat_new(size: u64) -> FlatRows {
@@ -628,16 +599,21 @@ fn cell[I: integer + plain + shareable + send](rows: Rows[I], column: u64, at: u
     }
 }
 
-fn put[I: integer + plain + shareable + send](mut rows: Rows[I], column: u64, at: u64, value: u64) {
+fn put[I: integer + plain + shareable + send](mut rows: Rows[I], at: u64, write: Write) {
     match rows {
-        Small(mut flat) => if column == 0 {
-            flat.buckets[at] = lower(value)
-        } else if column == 1 {
-            flat.links[at] = lower(value)
-        } else {
-            flat.hashes[at] = lower(value)
+        Small(mut flat) => match write {
+            Bucket(value) => {
+                flat.buckets[at] = int.truncate(value)
+            },
+            Link(next) => {
+                flat.links[at] = int.truncate(next)
+            },
+            Row(next, hash) => {
+                flat.links[at] = int.truncate(next)
+                flat.hashes[at] = int.truncate(hash)
+            },
         },
-        Tree(mut table) => put_group(mut table, at / GROUP, column, at % GROUP, lower(value)),
+        Tree(mut table) => put_group(mut table, at / GROUP, at % GROUP, write),
     }
 }
 
@@ -678,10 +654,10 @@ fn set_next[I: integer + plain + shareable + send](
 ) {
     if previous == 0 {
         if head(rows, bucket) != value {
-            put(mut rows, 0, bucket, value)
+            put(mut rows, bucket, Bucket(value))
         }
     } else if link(rows, previous) != value {
-        put(mut rows, 1, previous - 1, value)
+        put(mut rows, previous - 1, Link(value))
     }
 }
 
@@ -691,22 +667,20 @@ fn insert[I: integer + plain + shareable + send](mut rows: Rows[I], hash: u64, b
     let bucket = bucket_of(hash, buckets)
     let at = count(rows)
     let next = head(rows, bucket)
-    put(mut rows, 0, bucket, at + 1)
-    put(mut rows, 1, at, next)
-    put(mut rows, 2, at, hash)
+    put(mut rows, bucket, Bucket(at + 1))
+    put(mut rows, at, Row(next, hash))
     set_count(mut rows, at + 1)
 }
 
 // Give bucket `upper` the rows of its partner that now select it. Both sides
 // keep their order. The bucket's slot holds whatever an earlier table left there.
-fn split[I: integer + plain + shareable + send](mut rows: Rows[I], upper: u64, mut seen: u64) {
+fn split[I: integer + plain + shareable + send](mut rows: Rows[I], upper: u64) {
     let below = partner(upper)
     let mut low_tail = 0u64
     let mut high_tail = 0u64
     let mut high_first = 0u64
     let mut row = head(rows, below)
     while row != 0 {
-        seen_edit(rows, mut seen)
         let next = link(rows, row)
         if bucket_of(kept(rows, row), upper + 1) == upper {
             if high_tail == 0 {
@@ -729,7 +703,7 @@ fn split[I: integer + plain + shareable + send](mut rows: Rows[I], upper: u64, m
 }
 
 // The reverse of a split: the rows of bucket `upper` go first in its partner.
-fn join[I: integer + plain + shareable + send](mut rows: Rows[I], upper: u64, mut seen: u64) {
+fn join[I: integer + plain + shareable + send](mut rows: Rows[I], upper: u64) {
     let first = head(rows, upper)
     if first == 0 {
         return ()
@@ -738,7 +712,6 @@ fn join[I: integer + plain + shareable + send](mut rows: Rows[I], upper: u64, mu
     let mut tail = first
     let mut next = link(rows, tail)
     while next != 0 {
-        seen_edit(rows, mut seen)
         tail = next
         next = link(rows, tail)
     }
@@ -749,10 +722,9 @@ fn join[I: integer + plain + shareable + send](mut rows: Rows[I], upper: u64, mu
 
 // One more row and one more bucket. The caller has made room for both.
 fn add_row[I: integer + plain + shareable + send](mut rows: Rows[I], hash: u64) {
-    let mut seen = 0u64
     let held = count(rows)
     if held != 0 {
-        split(mut rows, held, mut seen)
+        split(mut rows, held)
     }
     insert(mut rows, hash, held + 1)
 }
@@ -760,7 +732,6 @@ fn add_row[I: integer + plain + shareable + send](mut rows: Rows[I], hash: u64) 
 // One row and one bucket fewer. Rows stay dense: the last row moves into the
 // place of the removed one.
 fn remove_row[I: integer + plain + shareable + send](mut rows: Rows[I], hash: u64) {
-    let mut seen = 0u64
     let last = count(rows)
     if last == 0 {
         fail("bank has no row for a removed key")
@@ -771,7 +742,6 @@ fn remove_row[I: integer + plain + shareable + send](mut rows: Rows[I], hash: u6
     let mut previous = 0u64
     let mut row = head(rows, bucket)
     while row != 0 && kept(rows, row) != mark {
-        seen_edit(rows, mut seen)
         previous = row
         row = link(rows, row)
     }
@@ -786,18 +756,16 @@ fn remove_row[I: integer + plain + shareable + send](mut rows: Rows[I], hash: u6
         let mut before = 0u64
         let mut at = head(rows, home)
         while at != last {
-            seen_edit(rows, mut seen)
             before = at
             at = link(rows, at)
         }
         set_next(mut rows, before, home, row)
         let next = link(rows, last)
-        put(mut rows, 1, row - 1, next)
-        put(mut rows, 2, row - 1, moved)
+        put(mut rows, row - 1, Row(next, moved))
     }
     set_count(mut rows, last - 1)
     if last >= 2 {
-        join(mut rows, last - 1, mut seen)
+        join(mut rows, last - 1)
     }
 }
 
@@ -855,22 +823,22 @@ fn shrunk[I: integer + plain + shareable + send](table: Table[I]) -> FlatRows {
 }
 
 // Room for one more row and one more bucket.
-fn make_room[I: integer + plain + shareable + send](mut rows: Rows[I], zero: Group[I]) {
+fn make_room[I: integer + plain + shareable + send](mut rows: Rows[I], zero: fn() -> Group[I]) {
     let mut wider: Option[Table[I]] = None
     match rows {
         Small(flat) => if flat.rows == list.len(flat.buckets) {
             if flat.rows != GROUP {
                 fail("bank lists are too short for their patch")
             }
-            wider = Some(grown(flat, zero))
+            wider = Some(grown(flat, zero()))
         },
         Tree(mut table) => if table.rows == table.groups * GROUP {
-            push(mut table, zero)
+            push(mut table, zero())
         },
     }
     if let Some(take table) = take wider {
         let mut held = take table
-        push(mut held, zero)
+        push(mut held, zero())
         rows = Tree(take held)
     }
 }
@@ -941,26 +909,23 @@ fn sized[I: integer + plain + shareable + send](groups: u64, zero: Group[I]) -> 
 }
 
 // A draft that takes exactly `rows` hashes. None when no bank holds that
-// many. MEM-30: the copy row over the bytes it allocates.
+// many.
 pub fn draft(rows: u64) -> Option[Draft] {
     let slots = capacity(rows)?
     if slots <= GROUP {
-        work_steps(5, slots * 3 * bytes[u32])
         return Some(NarrowDraft(Small(flat_new(slots)), rows))
     }
     let groups = slots / GROUP
     if narrow(slots) {
-        let size = int.checked_mul(groups, bytes[Group[u32]])?
-        work_steps(5, size)
         Some(NarrowDraft(Tree(sized(groups, narrow_zero())), rows))
     } else {
-        let size = int.checked_mul(groups, bytes[Group[u64]])?
-        work_steps(5, size)
+        // Refuse a draft whose leaf bytes cannot be represented.
+        let _ = int.checked_mul(groups, bytes[Group[u64]])?
         Some(WideDraft(Tree(sized(groups, wide_zero())), rows))
     }
 }
 
-// Take one hash. MEM-30: the call's step.
+// Take one hash.
 pub fn add(mut pending: Draft, hash: u64) {
     match pending {
         NarrowDraft(mut rows, wanted) => {
@@ -997,45 +962,37 @@ pub fn seal(take pending: Draft) -> Bank {
 
 // ---- Lookup -------------------------------------------------------------
 
-fn flat_holds(flat: FlatRows, hash: u64) -> bool noalloc {
-    let narrowed: u32 = lower(hash)
-    let mut seen = 0u64
-    let mut row = lift(flat.buckets[bucket_of(hash, flat.rows)])
-    while row != 0 {
-        seen_lookup(mut seen)
-        if flat.hashes[row - 1] == narrowed {
-            return true
-        }
-        row = lift(flat.links[row - 1])
-    }
-    false
-}
-
 fn table_holds[I: integer + plain + shareable + send](table: Table[I], hash: u64) -> bool noalloc {
-    let narrowed: I = lower(hash)
-    let mark = lift(narrowed)
+    let narrowed: I = int.truncate(hash)
     let bucket = bucket_of(hash, table.rows)
-    let mut seen = 0u64
-    let mut row = lift(group_at(table, bucket / GROUP).buckets[bucket % GROUP])
+    let mut row: u64 = int.unsigned_abs(group_at(table, bucket / GROUP).buckets[bucket % GROUP])
     while row != 0 {
-        seen_lookup(mut seen)
         let at = row - 1
         let group = group_at(table, at / GROUP)
-        if lift(group.hashes[at % GROUP]) == mark {
+        if group.hashes[at % GROUP] == narrowed {
             return true
         }
-        row = lift(group.links[at % GROUP])
+        row = int.unsigned_abs(group.links[at % GROUP])
     }
     false
 }
 
 // Whether the bank holds a key with this hash. It never misses one it holds.
-// A narrow bank compares the low 32 bits. MEM-30: the call's step for the
-// first 32 rows of the hash's bucket, then the walk row over each further 32.
+// A narrow bank compares the low 32 bits.
 pub fn holds(bank: Bank, hash: u64) -> bool noalloc {
     match bank {
         EmptyBank => false,
-        FlatBank(flat) => flat_holds(flat, hash),
+        FlatBank(flat) => {
+            let narrowed: u32 = int.truncate(hash)
+            let mut row: u64 = int.widen(flat.buckets[bucket_of(hash, flat.rows)])
+            while row != 0 {
+                if flat.hashes[row - 1] == narrowed {
+                    return true
+                }
+                row = int.widen(flat.links[row - 1])
+            }
+            false
+        },
         NarrowBank(table) => table_holds(table, hash),
         WideBank(table) => table_holds(table, hash),
     }
@@ -1051,11 +1008,9 @@ fn table_hashes[I: integer + plain + shareable + send](table: Table[I], mut out:
 }
 
 // The hash each row keeps, in row order. The order is a function of the
-// drafts and patches that made the bank, so it replays. MEM-30: the walk row
-// over the rows.
+// drafts and patches that made the bank, so it replays.
 pub fn hashes(bank: Bank) -> List[u64] {
     let rows = len(bank)
-    work_steps(0, rows)
     let mut out: List[u64] = list.with_capacity(rows)
     match bank {
         EmptyBank => {},
@@ -1078,7 +1033,7 @@ fn edit[I: integer + plain + shareable + send](
     mut rows: Rows[I],
     removed: List[u64],
     added: List[u64],
-    zero: Group[I],
+    zero: fn() -> Group[I],
 ) {
     for hash in removed {
         remove_row(mut rows, hash)
@@ -1093,23 +1048,7 @@ fn edit[I: integer + plain + shareable + send](
 // `base` is unchanged, and the result shares every group the patch did not
 // edit. Each removed hash must be in `base`. None when the result needs rows
 // of another width than `base` keeps: the caller builds it from its keys.
-// MEM-30: one patch key for each hash of `removed` and `added`, two in a bank
-// of 64-bit rows.
 pub fn patch(base: Bank, removed: List[u64], added: List[u64]) -> Option[Bank] {
-    for _ in removed {
-        work_steps(7, 0)
-    }
-    for _ in added {
-        work_steps(7, 0)
-    }
-    if let WideBank(_) = base {
-        for _ in removed {
-            work_steps(7, 0)
-        }
-        for _ in added {
-            work_steps(7, 0)
-        }
-    }
     let before = len(base)
     if list.len(removed) > before {
         fail("bank has no row for a removed key")
@@ -1131,7 +1070,7 @@ pub fn patch(base: Bank, removed: List[u64], added: List[u64]) -> Option[Bank] {
                 return Some(EmptyBank)
             }
             let mut held: Rows[u32] = Small(flat_new(room))
-            edit(mut held, removed, added, narrow_zero())
+            edit(mut held, removed, added, narrow_zero)
             Some(sealed_narrow(take held))
         },
         FlatBank(flat) => {
@@ -1142,7 +1081,7 @@ pub fn patch(base: Bank, removed: List[u64], added: List[u64]) -> Option[Bank] {
                 return Some(FlatBank(arc.share(flat)))
             }
             let mut held: Rows[u32] = Small(flat_sized(flat, room))
-            edit(mut held, removed, added, narrow_zero())
+            edit(mut held, removed, added, narrow_zero)
             Some(sealed_narrow(take held))
         },
         NarrowBank(table) => {
@@ -1150,7 +1089,7 @@ pub fn patch(base: Bank, removed: List[u64], added: List[u64]) -> Option[Bank] {
                 return None
             }
             let mut held = Tree(snapshot(table))
-            edit(mut held, removed, added, narrow_zero())
+            edit(mut held, removed, added, narrow_zero)
             Some(sealed_narrow(take held))
         },
         WideBank(table) => {
@@ -1158,7 +1097,7 @@ pub fn patch(base: Bank, removed: List[u64], added: List[u64]) -> Option[Bank] {
                 return None
             }
             let mut held = Tree(snapshot(table))
-            edit(mut held, removed, added, wide_zero())
+            edit(mut held, removed, added, wide_zero)
             Some(sealed_wide(take held))
         },
     }

@@ -163,7 +163,6 @@ const BUILTIN_SEMANTICS: &[(&str, Definitions)] = &[
             ("stage", 1),
         ],
     ),
-    ("hashbank", &[("work_steps", 1)]),
     (
         "host",
         &[

@@ -257,7 +257,8 @@ impl<'c, 'a, 'e> Cx<'c, 'a, 'e> {
             e,
             b,
             versioned: false,
-            steps_in_source: !fd.path.package_is("core", "1"),
+            // Hashbank uses ordinary Hirsel metering within the core package.
+            steps_in_source: !fd.path.package_is("core", "1") || fd.path.0.modules == ["hashbank"],
             func: None,
             static_fns: s.static_fns,
             descriptor_recipes: Default::default(),

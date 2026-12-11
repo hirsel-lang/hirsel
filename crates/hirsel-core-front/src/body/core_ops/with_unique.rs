@@ -15,18 +15,6 @@ impl Cx<'_, '_, '_> {
         // A mut holder argument points at its carrier, whose first word is the node.
         let node = self.runtime_handle(vals[0]?, n);
         let callback = vals[1]?;
-        // MEM-30: a closure a core body writes as the callback is core code, as
-        // `cell.with`'s core function is, and takes no step on entry. A callable
-        // the body was handed may be user code and steps.
-        let written_here = self
-            .kids(n)
-            .get(2)
-            .is_some_and(|&f| matches!(self.kind(f), NodeKind::Closure | NodeKind::ScopedClosure));
-        let entry = if !self.steps_in_source && written_here {
-            crate::body::closures::Entry::Core
-        } else {
-            crate::body::closures::Entry::Step
-        };
         let ok = self.value(Ty::Scalar(Scalar::Bool));
         self.inst(
             Inst::TryUnwrap {
@@ -49,8 +37,7 @@ impl Cx<'_, '_, '_> {
                         Marks::NONE,
                         Callable::Scoped,
                     ));
-                    let value =
-                        cx.call_lowered_entry(callable, callback, &[Some(pointer)], n, entry);
+                    let value = cx.call_lowered(callable, callback, &[Some(pointer)], n);
                     cx.runtime_case_payload(to, 1, ty, value, n);
                 }
             },

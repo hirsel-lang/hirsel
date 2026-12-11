@@ -590,40 +590,18 @@ Outcome: success.
   bank shares. So a holder that adds `introduced(new)` and subtracts `release(old)` on
   each replacement holds exactly `allocated` of the banks it keeps.
 
-  *Steps.* A patch takes the patch-key row of
-  [MEM-30](budgets.md#mem-30-step-bounds) once for each hash of `removed` and `added`,
-  all of them before any work, and nothing for the size of `base`. The weight is sound
-  because one key's work is bounded by a constant, not on average but in the worst
-  case:
+  *Steps.* Hash bank bodies take ordinary [MEM-30](budgets.md#mem-30-step-bounds)
+  steps for calls and loop iterations. Draft construction, listing hashes and
+  releasing owned nodes pay for the rows or nodes they visit. A lookup or patch
+  pays for the chains it walks. A small edit need only copy groups and paths it
+  writes to.
 
-  1. *One bucket for each row.* A bank of `n` rows has exactly `n` buckets (linear
-     hashing). Adding a row adds bucket `n`, whose rows are split out of bucket
-     `n mod 2^k` (the largest `2^k <= n`); removing one moves the last row into the hole
-     and joins bucket `n - 1` back into its partner. No operation rehashes, refills or
-     resizes the whole bank, at any size, so there is no resize whose cost another key
-     would have to carry. A bank of at most 256 rows lives in three lists that a patch
-     copies whole (at most 3 KiB); passing 256 rows copies those lists into one group or
-     back.
-  2. *Ownership.* Above 256 rows the buckets and rows are 256-slot groups at the leaves
-     of a radix-16 tree of counted nodes. A patch starts from a second handle on
-     `base`'s root. Before it writes through a node it asks whether it is the node's
-     only holder (`arc.with_unique`): if so it writes in place, and otherwise it copies
-     that one node (a group, or sixteen child handles), which makes the copy its own. A
-     node is copied at most once in a patch, a write touches one path of at most 14
-     nodes, and a key makes at most 14 writes besides one for each row of the chains it
-     walks. Nothing a patch does is proportional to the bank.
-  3. *Chains.* The one input-dependent length is a bucket's chain. The weight covers
-     the first 8 rows an edit visits, and the edit takes the weight again before each
-     further 8, so a chain of any length is paid for before it is walked. Hashes that
-     spread give chains of one or two rows and a key takes the weight once.
-
-  A bank with 64-bit rows (more than 2^32 slots) has groups of twice the bytes under a
-  deeper tree, and each of its keys takes the weight twice. `holds` takes its call's
-  step for the first 32 rows of the hash's chain and the walk row over each further
-  32; `hashes` takes the walk row over the rows; `draft` takes the copy row over the
-  bytes it allocates, and `add` its call's step. `release` does what dropping the
-  handle does and takes nothing. `hashbank` is core Hirsel code, one source on every
-  engine, with no runtime operation of its own.
+  A bank of `n` rows has `n` buckets (linear hashing). Adding a row splits the
+  partner of bucket `n`. Removal moves the last row into the hole and joins the
+  highest bucket into its partner. A patch copies all three lists of a bank at
+  or below 256 rows, and crossing that boundary copies between lists and one
+  group. Above 256 rows, a patch shares the base's radix tree and copies only a
+  shared node it needs to write. A node is copied at most once per patch.
 - **Maps.** `map.insert` inserts an absent key or replaces a present key's value; a
   present key admits nothing, and a refused growth takes neither the key nor the value. `map.update(mut m, k, f)`, where
   `f: scoped fn(mut V) -> R`, runs `f` once on the value of `k` in place and returns

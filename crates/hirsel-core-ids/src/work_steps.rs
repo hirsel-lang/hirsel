@@ -217,9 +217,6 @@ pub mod table {
     pub const MLKEM768_GENERATE_ROWS: Work = Work::per(0).with(2048);
     pub const MLKEM768_ENCAPSULATE: Work = Work::per(0).with(2048);
     pub const MLKEM768_DECAPSULATE: Work = Work::per(0).with(4096);
-    /// One key `hashbank.patch` removes or adds: no units, the bounded edit
-    /// only (core.md, "Hash bank").
-    pub const BANK_KEY: Work = Work::per(0).with(64);
 }
 
 /// Codes for the core-source work charge (`core.work_steps`): a body written
@@ -234,7 +231,6 @@ pub mod code {
     pub const ASCII_CASE: u64 = 4;
     pub const COPY: u64 = 5;
     pub const UTF8_ASCII: u64 = 6;
-    pub const BANK_KEY: u64 = 7;
     pub const CRC32C: u64 = 8;
     pub const CRC64: u64 = 9;
     pub const KECCAK_F: u64 = 10;
@@ -259,7 +255,6 @@ pub mod code {
             ASCII_CASE => table::ASCII_CASE,
             COPY => table::COPY,
             UTF8_ASCII => table::UTF8_ASCII,
-            BANK_KEY => table::BANK_KEY,
             CRC32 => table::CRC32,
             CRC32C => table::CRC32C,
             CRC64 => table::CRC64,

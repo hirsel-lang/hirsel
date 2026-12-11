@@ -21,8 +21,8 @@ fn builtin_arity(module: &str, name: &str) -> Option<(usize, usize)> {
         ("list", "slots_list_copy") => (1, 5),
         ("list", "slots_list_shift") => (1, 4),
         (
-            "int" | "string" | "list" | "deque" | "log" | "compiler" | "hashbank" | "crc32"
-            | "crc32c" | "crc64nvme",
+            "int" | "string" | "list" | "deque" | "log" | "compiler" | "crc32" | "crc32c"
+            | "crc64nvme",
             "work_steps",
         ) => (0, 2),
         ("string", "base64_tail_publish") => (0, 2),
@@ -191,7 +191,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             return Some(None);
         }
         if name == "work_steps"
-            && matches!(module, [m] if matches!(m.as_str(), "int" | "string" | "list" | "deque" | "log" | "compiler" | "hashbank" | "crc32" | "crc32c" | "crc64nvme"))
+            && matches!(module, [m] if matches!(m.as_str(), "int" | "string" | "list" | "deque" | "log" | "compiler" | "crc32" | "crc32c" | "crc64nvme"))
         {
             // MEM-30's work charge for a loop written in core source: the
             // table row is named by a constant code (hirsel_core_ids
