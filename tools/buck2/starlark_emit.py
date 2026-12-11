@@ -351,8 +351,10 @@ def emit_core_and_tool_script_gates(out: list[str], std_schema_vectors: str, emi
     emit(out, "hirsel_library", name="core-store-crash-provider", crate="store_crash_bridge",
          crate_root="core/tools/store_crash_bridge.rs",
          srcs=["core/tools/store_crash_bridge.rs", "core/tools/store_crash_late.rs", "core/tools/store_crash_reach.rs", "core/tools/store_crash_snapshot.rs", "core/tools/store_crash_staged.rs", "core/tools/store_crash_sync.rs", "core/tools/store_crash_window.rs"],
-         features=[], deps=["//:hirsel-rt-crash-model"], manifest_dir="core/tools",
+         features=[], deps=["//:hirsel-rt-crash-model", "//:hirsel-core-rt-native-fixture-native-host"], manifest_dir="core/tools",
          package_name="store-crash-bridge", version="0.1.0", edition="2024")
+    emit(out, "hirsel_pic_staticlib", name="core-store-crash-runtime", library=":core-store-crash-provider",
+         fault_laws=True)
     # store_crash.c runs the W2 crash model in memory without host openat2, so all backends fan out on RE.
     emit(out, "hirsel_script_test", name="core-store-s2-eval", script="core/tools/store_disk_tests.py",
          args=["--evaluator", "buck-out/tmp/cargo-bin-exe/core-store-s2-eval/hirsel-core-contract-eval", "--backend", "evaluator"],
@@ -362,7 +364,6 @@ def emit_core_and_tool_script_gates(out: list[str], std_schema_vectors: str, emi
     replay_data = ["core/tools/store_crash_tests.py", "core/tools/case_progress.py", "core/tools/store_tests.py",
                    "core/tools/std_native.py", "core/tools/contract_exec.py", "core/tools/std_contracts.py",
                    "tools/loopback_peer.py"]
-    bridge = {"HIRSEL_STORE_CRASH_BRIDGE": "//:core-store-crash-provider[shared]"}
     for backend in ("cranelift", "llvm", "llvm-release"):
         disk = f"core-store-disk-crash-{backend}"
         tiered = f"{disk}-tiered"
@@ -373,7 +374,7 @@ def emit_core_and_tool_script_gates(out: list[str], std_schema_vectors: str, emi
              limit=512 * 1024 * 1024, data=disk_sources, trace_scenarios=["hot-index-build"])
         for part in ("a", "b", "c", "tiered"):
             artifact = "//:" + (tiered if part == "tiered" else disk)
-            files = bridge | {"HIRSEL_STORE_CRASH_EXECUTABLE": artifact}
+            files = {"HIRSEL_STORE_CRASH_EXECUTABLE": artifact}
             args = ["--backend", backend, "--part", part]
             if part == "tiered" or (backend, part) == ("llvm", "c"):
                 files["HIRSEL_STORE_CRASH_TRACE"] = artifact + "[trace]"
@@ -400,7 +401,7 @@ def emit_core_and_tool_script_gates(out: list[str], std_schema_vectors: str, emi
         artifact = f"core-store-journal-crash-{backend}"
         emit(out, "hirsel_store_crash", name=artifact, backend=backend, entry="store@1/store/journal_crash_main",
              corpus="journal", limit=64 * 1024 * 1024, data=journal_sources)
-        files = bridge | {"HIRSEL_STORE_CRASH_EXECUTABLE": "//:" + artifact}
+        files = {"HIRSEL_STORE_CRASH_EXECUTABLE": "//:" + artifact}
         for suffix, selection in [("cuts", ["--part", "cuts"]), *late_parts]:
             emit(out, "hirsel_script_test", name=f"core-store-s3-{backend}-{suffix}",
                  script="core/tools/store_journal_tests.py", args=["--backend", backend, *selection],
@@ -409,7 +410,7 @@ def emit_core_and_tool_script_gates(out: list[str], std_schema_vectors: str, emi
         emit(out, "hirsel_script_test", name=target, script="core/tools/store_journal_tests.py",
              args=["--compiler", f"buck-out/tmp/cargo-bin-exe/{target}/hirsel", "--backend", backend, "--part", "steps"],
              bin_exes={"hirsel": "//:hirsel-cli-bin-hirsel"},
-             files_env=bridge | {"HIRSEL_CORE_RT_ARCHIVE": "//:core-scripted-runtime-pic"},
+             files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:core-store-crash-runtime"},
              data=Raw(store_crash_data))
     emit_runner_gates()
     observe_eval_data = (

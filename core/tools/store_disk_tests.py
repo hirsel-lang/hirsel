@@ -15,7 +15,7 @@ import tempfile
 from std_native import ROOT, Evaluator
 from store_tests import inputs
 from store_crash_tests import (CUT_SHARDS, SCENARIOS, TIERED_CRASH_LIMIT, TIERED_SCENARIOS, WINDOW_FAILURES,
-                               bridge_env, replay_crashes, run_crashes)
+                               replay_crashes, run_crashes)
 
 # Evaluator instructions measured on the unchanged stress law, plus 25% rounded up.
 INSTRUCTION_ALLOWANCES = {'pack_bound': 1_622_341_249}  # measured 1_297_872_999
@@ -59,7 +59,6 @@ def main():
     p.add_argument('--evaluator', type=Path)
     p.add_argument('--runtime', type=Path, default=os.environ.get('HIRSEL_CORE_RT_ARCHIVE'))
     p.add_argument('--cc', type=Path)
-    p.add_argument('--bridge', type=Path, default=os.environ.get('HIRSEL_STORE_CRASH_BRIDGE'))
     p.add_argument('--backend', action='append', choices=['evaluator', 'cranelift', 'llvm', 'llvm-release'])
     selector = p.add_mutually_exclusive_group()
     selector.add_argument('--crash-scenario', choices=SCENARIOS + TIERED_SCENARIOS + LIVE_READ_SCENARIOS + WINDOW_FAILURES)
@@ -72,15 +71,15 @@ def main():
     p.add_argument('--test-threads', type=int, choices=[1], default=1)
     args = p.parse_args()
     if args.executable:
-        if not (args.bridge and args.part and args.backend and len(args.backend) == 1
+        if not (args.part and args.backend and len(args.backend) == 1
                 and args.backend[0] != 'evaluator' and bool(args.trace) == bool(args.cut_shard)):
-            p.error('an executable requires one native backend, a part and bridge, and a trace for each cut shard')
+            p.error('an executable requires one native backend, a part, and a trace for each cut shard')
         cases, counts, sectors = disk_part(args.part)
         traces = json.loads(args.trace.read_text()) if args.trace else None
         if traces is not None and set(traces) != set(cases):
             p.error('trace scenarios do not match the selected part')
         engine, = args.backend
-        crashes = replay_crashes(args.executable.resolve(), engine, bridge_env(args.bridge), cases,
+        crashes = replay_crashes(args.executable.resolve(), engine, dict(os.environ), cases,
                                  count_only=counts, sectors=sectors, receipts=True,
                                  traces=traces, shard=args.cut_shard)
         if args.report:
@@ -116,8 +115,8 @@ def main():
                     rows.append(dict(engine=engine, law=name, passed=good, result=report))
                     print(f'{engine} {name}: {"PASS" if good else "FAIL"}', flush=True)
             else:
-                if args.compiler is None or args.runtime is None or args.bridge is None:
-                    p.error('native backends require --compiler, --runtime and --bridge')
+                if args.compiler is None or args.runtime is None:
+                    p.error('native backends require --compiler, --runtime')
                 try:
                     tiered = (() if args.directory_eio or args.part in ('a', 'b', 'c')
                               else (args.crash_scenario,) if args.crash_scenario in TIERED_SCENARIOS
@@ -134,12 +133,12 @@ def main():
                             if args.crash_scenario == 'window':
                                 count_only = WINDOW_FAILURES
                             sectors = ('window',) if args.crash_scenario in (None, 'window') else ()
-                        cuts = run_crashes(args.root.resolve(), args.compiler, args.runtime, args.bridge,
+                        cuts = run_crashes(args.root.resolve(), args.compiler, args.runtime,
                                            args.cc, crash_manifest, work, engine, scenarios=cases,
                                            count_only=count_only, receipts=True, sectors=sectors,
                                            eio_only=args.directory_eio)
                     if tiered:
-                        cuts += run_crashes(args.root.resolve(), args.compiler, args.runtime, args.bridge,
+                        cuts += run_crashes(args.root.resolve(), args.compiler, args.runtime,
                                             args.cc, crash_manifest, work, engine, scenarios=tiered,
                                             receipts=True, limit=TIERED_CRASH_LIMIT)
                     rows.append(dict(engine=engine, passed=True, crashes=cuts))

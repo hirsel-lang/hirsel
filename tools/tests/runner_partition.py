@@ -379,7 +379,7 @@ class RunnerPartitionTest(unittest.TestCase):
                 for shard, leaf in enumerate(leaves, 1):
                     rule, = [rule for rule in emitted if f'name = "{leaf}"' in rule]
                     self.assertIn(f'"HIRSEL_STORE_CRASH_EXECUTABLE": "{artifact}"', rule)
-                    self.assertIn('"HIRSEL_STORE_CRASH_BRIDGE": "//:core-store-crash-provider[shared]"', rule)
+                    self.assertNotIn('HIRSEL_STORE_CRASH_BRIDGE', rule)
                     if split:
                         self.assertIn(f'"HIRSEL_STORE_CRASH_TRACE": "{artifact}[trace]"', rule)
                         self.assertIn(f'"--cut-shard",\n        "{shard}"', rule)
@@ -410,7 +410,7 @@ class RunnerPartitionTest(unittest.TestCase):
             cuts, = [rule for rule in emitted if f'name = "{prefix}-cuts"' in rule]
             for rule in [cuts, *late_leaves]:
                 self.assertIn(f'"HIRSEL_STORE_CRASH_EXECUTABLE": "{artifact}"', rule)
-                self.assertIn('"HIRSEL_STORE_CRASH_BRIDGE": "//:core-store-crash-provider[shared]"', rule)
+                self.assertNotIn('HIRSEL_STORE_CRASH_BRIDGE', rule)
         self.assertNotIn('name = "core-store-s3"', text)
         for shard in range(1, len(starlark_emit.OBSERVE_DRIVE_GROUPS) + 1):
             self.assertIn(f'name = "core-observe-drive-{shard}"', text)

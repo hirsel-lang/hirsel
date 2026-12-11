@@ -2,7 +2,7 @@
 # The nightly VOPR's steps, run by .github/workflows/vopr.yml:
 #
 #   nightly-vopr.sh build BUILT
-#     Build the toolchain, both runtimes, the crash bridge and the scripted
+#     Build the toolchain, both runtimes and the W2 crash
 #     runtime once, and stage them in BUILT for every shard.
 #   nightly-vopr.sh shard RUN SHARD SHARDS BLOCK BUILT [--law DEFINITION]...
 #     Prepare the shard's laws, replay their earlier reds, run the night's
@@ -22,7 +22,7 @@ cd "$(dirname "$(readlink -f "$0")")/.."
 checkout=$PWD
 release=nightly-vopr
 targets=(hirsel-toolchain core-driver-runtime-pic core-driver-record-runtime-pic
-         'core-store-crash-provider[shared]' core-scripted-runtime-pic)
+         core-store-crash-runtime)
 
 usage() {
   sed -n '3,18p' "$0" | sed 's/^# \{0,1\}//' >&2
@@ -102,7 +102,7 @@ shard() {
   local paths
   readarray -t paths < "$built/paths"
   local compiler="$built/${paths[0]}/hirsel" runtime="$built/${paths[1]}" recording="$built/${paths[2]}"
-  local bridge="$built/${paths[3]}" crash_runtime="$built/${paths[4]}"
+  local crash_runtime="$built/${paths[3]}"
 
   # The realtime members come from the one revision their pinset binds, so both the
   # inventory and the preparation read the pinset of this commit. Their fetched
@@ -149,24 +149,24 @@ shard() {
   if (( shard == 0 && ${#law_filter[@]} == 0 )); then
     python3 core/tools/vopr_nightly_negative.py "$compiler" "$runtime" \
       "$manifest" "$scratch/negative" "$run/negative.jsonl" \
-      --bridge "$bridge" --crash-runtime "$crash_runtime" || status=$?
+      --crash-runtime "$crash_runtime" || status=$?
     fetch_asset last-green-w2.tar.zst "$scratch"
     mkdir "$scratch/last-green-w2"
     if [[ -f $scratch/last-green-w2.tar.zst ]]; then
       tar -C "$scratch/last-green-w2" --zstd -xf "$scratch/last-green-w2.tar.zst"
     fi
     python3 core/tools/store_cross_build.py reopen \
-      --compiler "$compiler" --runtime "$crash_runtime" --bridge "$bridge" \
+      --compiler "$compiler" --runtime "$crash_runtime" \
       --stage-bins "$scratch/w2-bins" --saved "$scratch/last-green-w2" \
       --output "$run/cross-build.jsonl" || status=$?
     if [[ -x "$scratch/w2-bins/disk" && -x "$scratch/w2-bins/journal" ]]; then
       python3 core/tools/store_cross_build.py capture \
         --disk-bin "$scratch/w2-bins/disk" --journal-bin "$scratch/w2-bins/journal" \
-        --bridge "$bridge" --commit "$(git rev-parse HEAD)" \
+        --commit "$(git rev-parse HEAD)" \
         --stage "$run/cross-build-stage" || status=$?
     fi
     python3 core/tools/store_ace_tests.py \
-      --compiler "$compiler" --runtime "$crash_runtime" --bridge "$bridge" \
+      --compiler "$compiler" --runtime "$crash_runtime" \
       --max-len 3 --workers "$(nproc)" --report "$run/ace.json" || status=$?
     python3 core/tools/vopr_second_witness.py "$compiler" "$recording" \
       "$scratch/second-witness" "$run/second-witness.jsonl" || status=$?

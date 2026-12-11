@@ -3,12 +3,13 @@
 import argparse
 import ctypes
 import json
+import os
 from pathlib import Path
 import struct
 import subprocess
 
 from sim_campaign import CANARY, SEED, staged_libraries
-from store_crash_tests import bridge_env, compile_damage
+from store_crash_tests import compile_damage
 
 
 STORE_CONTROLS = {
@@ -55,10 +56,10 @@ def store_control(args, name):
 
 def w2_control(args):
     executable = compile_damage(
-        argparse.Namespace(compiler=args.compiler, runtime=args.crash_runtime, bridge=args.bridge),
+        argparse.Namespace(compiler=args.compiler, runtime=args.crash_runtime),
         args.work / "w2", "disk", "cranelift",
     )
-    env = bridge_env(args.bridge)
+    env = dict(os.environ)
     clean = run([executable, "genesis", "0"], env=env, cwd=args.work)
     if clean.returncode or not clean.stdout.startswith("cuts "):
         return clean, False
@@ -114,14 +115,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("compiler", "runtime", "manifest", "work", "output"):
         parser.add_argument(name, type=Path)
-    parser.add_argument("--bridge", type=Path)
     parser.add_argument("--crash-runtime", type=Path)
     args = parser.parse_args()
     args.work.mkdir()
 
     def prefix():
-        if args.bridge is None or args.crash_runtime is None:
-            raise ValueError("the W2 crash bridge or scripted runtime did not build")
+        if args.crash_runtime is None:
+            raise ValueError("the W2 crash runtime did not build")
         return w2_control(args)
 
     checks = {name: lambda name=name: store_control(args, name) for name in STORE_CONTROLS}

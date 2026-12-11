@@ -13,8 +13,8 @@ def _action(ctx, category, output, args, data = [], env = {}):
             SCRATCH_SH + 'ulimit -S -d "$1"; shift; export PATH="$LLVM_SYS_231_PREFIX/bin:/usr/bin:/bin" ' +
             'LD_LIBRARY_PATH="$LLVM_SYS_231_PREFIX/lib"; exec /usr/bin/python3 "$@"',
             "store_crash_artifact", str(limit), ctx.attrs.script,
-            "--backend", ctx.attrs.backend, "--bridge", ctx.attrs.bridge, "--output", output.as_output(), args,
-            hidden = data + [llvm, ctx.attrs.bridge] + ctx.attrs.llvm_libraries[DefaultInfo].default_outputs,
+            "--backend", ctx.attrs.backend, "--output", output.as_output(), args,
+            hidden = data + [llvm] + ctx.attrs.llvm_libraries[DefaultInfo].default_outputs,
         ),
         env = env | {"HIRSEL_JOBS": cpus, "HIRSEL_MEMORY_LIMIT": "{}K".format(limit),
                      "LLVM_SYS_231_PREFIX": cmd_args(llvm)},
@@ -37,7 +37,6 @@ def _impl(ctx):
 
 _store_crash = rule(impl = _impl, attrs = {
     "backend": attrs.string(),
-    "bridge": attrs.source(),
     "case_progress": attrs.source(),
     "compiler": attrs.source(),
     "corpus": attrs.string(),
@@ -74,8 +73,7 @@ def hirsel_store_crash(name, backend, entry, limit, data, corpus = "disk", trace
         crash_tests = crash_tests,
         script = "core/tools/store_crash_artifact.py",
         compiler = "//:hirsel-cli-bin-hirsel",
-        runtime = "//:core-scripted-runtime-pic",
-        bridge = "//:core-store-crash-provider[shared]",
+        runtime = "//:core-store-crash-runtime",
         exporter = "//:hirsel-config-export-bin-hirsel-config-export",
         llvm = "//tools/buck2/native-toolchain:llvm",
         llvm_libraries = "toolchains//:llvm-libraries",

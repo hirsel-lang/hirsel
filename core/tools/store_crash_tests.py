@@ -183,7 +183,7 @@ def entry_grants(manifest, entry, directory):
     return grants
 
 
-def build_crash(root, compiler, runtime, bridge, cc, manifest, work, engine, entry, environment, adapter,
+def build_crash(root, compiler, runtime, cc, manifest, work, engine, entry, environment, adapter,
                 limit=CRASH_LIMIT, *, output=None):
     build = work / (engine + '-crash' + ('' if limit == CRASH_LIMIT else f'-{limit}'))
     build.mkdir()
@@ -191,14 +191,9 @@ def build_crash(root, compiler, runtime, bridge, cc, manifest, work, engine, ent
         prefix = Path(os.environ.get('LLVM_SYS_231_PREFIX', root / 'tools/buck2/toolchains/llvm-files'))
         cc = prefix / 'bin/hirsel-clang'
     wrapper = build / 'cc'
-    bridge = bridge.resolve()
-    # The wrapper adds the provider after the recipe supplies its inputs. A
-    # reusable executable needs a basename in DT_NEEDED so the replay's
-    # declared provider library can live in another sandbox.
-    bridge_link = ([f'-L{bridge.parent}', f'-l:{bridge.name}'] if output is not None else [str(bridge)])
     wrapper.write_text('#!/bin/sh\nexec ' + shlex.quote(str(cc.resolve())) + ' "$@" '
                        + shlex.quote(str(root / 'core/tools' / adapter)) + ' '
-                       + shlex.join(bridge_link) + ' -I'
+                       + ' -I'
                        + shlex.quote(str(root / 'crates/hirsel-core-rt/include'))
                        + ' -Wl,--wrap=hirsel_core_os_run_with_sources -Wl,--wrap=hirsel_core_os_run_with_units'
                        + ('\n' if adapter == 'runner_crash.c' else
@@ -227,18 +222,12 @@ def build_crash(root, compiler, runtime, bridge, cc, manifest, work, engine, ent
     return executable
 
 
-def bridge_env(bridge, environment=None):
-    env = dict(os.environ if environment is None else environment)
-    env['LD_LIBRARY_PATH'] = str(bridge.resolve().parent) + ':' + env.get('LD_LIBRARY_PATH', '')
-    return env
-
-
-def run_crashes(root, compiler, runtime, bridge, cc, manifest, work, engine,
+def run_crashes(root, compiler, runtime, cc, manifest, work, engine,
                 entry="store@1/store/disk_crash_main", scenarios=SCENARIOS, environment=None, adapter="store_crash.c",
                 count_only=(), sectors=(), receipts=False, eio_only=False, limit=CRASH_LIMIT):
-    executable = build_crash(root, compiler, runtime, bridge, cc, manifest, work, engine, entry, environment, adapter,
+    executable = build_crash(root, compiler, runtime, cc, manifest, work, engine, entry, environment, adapter,
                              limit)
-    return replay_crashes(executable, engine, bridge_env(bridge, environment), scenarios,
+    return replay_crashes(executable, engine, dict(os.environ) if environment is None else environment, scenarios,
                           count_only=count_only, sectors=sectors, receipts=receipts, eio_only=eio_only)
 
 
@@ -369,7 +358,7 @@ def compile_damage(args, work, kind, engine):
     work.mkdir()
     manifest = work / 'inputs.json'
     manifest.write_text(json.dumps(crash_inputs(root)))
-    return build_crash(root, args.compiler, args.runtime, args.bridge, None, manifest, work, engine,
+    return build_crash(root, args.compiler, args.runtime, None, manifest, work, engine,
                        f'store@1/store/{kind}_crash_main', None, 'store_crash.c')
 
 
@@ -380,13 +369,12 @@ def prepare_sweep(args):
         for kind in ('disk', 'journal'):
             executable = compile_damage(args, Path(scratch) / kind, kind, 'llvm-release')
             shutil.copy2(executable, bundle / kind)
-    shutil.copy2(args.bridge.resolve(), bundle / args.bridge.resolve().name)
     for name in ('store_crash_tests.py', 'case_progress.py'):
         shutil.copy2(Path(__file__).with_name(name), bundle / name)
 
 
 def sweep(bundle, first_seed):
-    env = bridge_env(bundle / 'journal')
+    env = dict(os.environ)
     seeds = range(first_seed, first_seed + NIGHTLY_SEEDS)
     failed = 0
     for kind, scenarios in (('disk', SCENARIOS), ('journal', JOURNAL_SCENARIOS)):
@@ -409,7 +397,6 @@ def main():
         build = commands.add_parser(command)
         build.add_argument('--compiler', type=Path, required=True)
         build.add_argument('--runtime', type=Path, required=True)
-        build.add_argument('--bridge', type=Path, required=True)
         if command == 'prepare':
             build.add_argument('--bundle', type=Path, required=True)
     campaign = commands.add_parser('sweep')
@@ -421,7 +408,7 @@ def main():
     if args.command == 'smoke':
         with tempfile.TemporaryDirectory(prefix='w2-smoke-') as scratch:
             executable = compile_damage(args, Path(scratch) / 'journal', 'journal', 'cranelift')
-            return int(smoke(executable, bridge_env(args.bridge)) != 0)
+            return int(smoke(executable, dict(os.environ)) != 0)
     if not 0 <= args.first_seed <= 2**64 - NIGHTLY_SEEDS:
         parser.error('the seed range must fit in u64')
     return int(sweep(Path(__file__).resolve().parent, args.first_seed) != 0)

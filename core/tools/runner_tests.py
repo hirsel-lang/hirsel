@@ -345,12 +345,11 @@ def crashes(args, root, work, engine, name, scenarios=CRASHES, include_poison=Tr
     """L1 at every cut of each scenario, then POISON once; raises on the first failure."""
     inputs_path = manifest(root, work, 'crash_' + name, crash=True)
     env = dict(os.environ)
-    env['LD_LIBRARY_PATH'] = ':'.join([str(args.bridge.resolve().parent),
-                                       str(root / 'tools/buck2/toolchains/llvm-files/lib'),
+    env['LD_LIBRARY_PATH'] = ':'.join([str(root / 'tools/buck2/toolchains/llvm-files/lib'),
                                        env.get('LD_LIBRARY_PATH', '')])
     build = work / f'crash_{name}'
     build.mkdir()
-    rows = run_crashes(root, args.compiler, args.runtime, args.bridge, args.cc, inputs_path, build, engine,
+    rows = run_crashes(root, args.compiler, args.crash_runtime, args.cc, inputs_path, build, engine,
                        entry='hirsel.ai/store_crash@1/runner_crash/main', scenarios=scenarios, environment=env,
                        adapter='runner_crash.c')
     if include_poison:
@@ -688,7 +687,7 @@ def main():
     p.add_argument('--observed', type=Path,
                    default=Path(os.environ['HIRSEL_CORE_RT_OBSERVED_ARCHIVES']) / 'x86_64-unknown-linux-gnu/libhirsel_core_rt.a'
                    if 'HIRSEL_CORE_RT_OBSERVED_ARCHIVES' in os.environ else None)
-    p.add_argument('--bridge', type=Path, default=os.environ.get('HIRSEL_STORE_CRASH_BRIDGE'))
+    p.add_argument('--crash-runtime', type=Path, default=os.environ.get('HIRSEL_STORE_CRASH_RUNTIME'))
     p.add_argument('--cc', type=Path)
     p.add_argument('--backend', action='append', choices=['evaluator', 'cranelift', 'llvm'])
     p.add_argument('--stop-case', choices=STOP_CASES)
@@ -813,6 +812,8 @@ def main():
                     if not r['passed']:
                         print('FAIL', json.dumps(r)[:4000])
                 return int(not rows or any(not result['passed'] for result in rows))
+        if natives and (active_crashes or do_r0_crash) and not (args.compiler and args.crash_runtime):
+            p.error('crash laws require --compiler and --crash-runtime')
         for crash_part_name, law in active_crashes.items():
             for engine in natives:
                 try:
@@ -908,13 +909,11 @@ def main():
         if need_native:
             if args.compiler is None:
                 p.error('native backends require --compiler')
-            if any((do_r0_l12, do_r0_p19, do_r0_crash, do_r1_calls_persistent,
+            if any((do_r0_l12, do_r0_p19, do_r1_calls_persistent,
                     do_r1_calls_counts, do_r1_calls_placement)) and args.runtime is None:
                 p.error('native backends require --runtime')
             if (do_r0_rss or do_r0_l20) and args.observed is None:
                 p.error('retention laws require --observed')
-            if do_r0_crash and args.bridge is None:
-                p.error('crash laws require --bridge')
             l12_want = {'runner@1/runner_l12/test_l12_describe', 'runner@1/runner_l12/test_l12_revision'}
             groups = []
             if do_r0_l12_shared:

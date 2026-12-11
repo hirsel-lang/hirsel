@@ -57,8 +57,7 @@ RUNNER_R0_SPLITS = (
     ),
     *(
         (f"core-runner-r0-crash-{sub}-{eng}", f"r0-crash-{sub}", (eng,), True, True, False,
-         {"HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic",
-          "HIRSEL_STORE_CRASH_BRIDGE": "//:core-store-crash-provider[shared]"}, ())
+         {"HIRSEL_STORE_CRASH_RUNTIME": "//:core-store-crash-runtime"}, ())
         for sub in ("cross", "order")
         for eng in ("cranelift", "llvm")
     ),
@@ -107,8 +106,7 @@ RUNNER_R1_SPLITS = (
     ),
     *(
         (f"core-runner-r1-{part}-{eng}", part, (eng,), True, True, False,
-         {"HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic",
-          "HIRSEL_STORE_CRASH_BRIDGE": "//:core-store-crash-provider[shared]"}, ())
+         {"HIRSEL_STORE_CRASH_RUNTIME": "//:core-store-crash-runtime"}, ())
         for part in ("deadline", "activation", "l61-staged", "l61-events", "l61-sessions")
         for eng in ("cranelift", "llvm")
     ),

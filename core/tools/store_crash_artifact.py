@@ -7,13 +7,12 @@ import os
 from pathlib import Path
 import tempfile
 
-from store_crash_tests import CRASH_LIMIT, bridge_env, build_crash, count_cuts
+from store_crash_tests import CRASH_LIMIT, build_crash, count_cuts
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--backend', required=True, choices=('cranelift', 'llvm', 'llvm-release'))
-    parser.add_argument('--bridge', required=True, type=Path)
     parser.add_argument('--output', required=True, type=Path)
     commands = parser.add_subparsers(dest='command', required=True)
     build = commands.add_parser('build')
@@ -27,7 +26,7 @@ def main():
     trace.add_argument('scenarios', nargs='+')
     args = parser.parse_args()
     if args.command == 'trace':
-        env = dict(bridge_env(args.bridge), HIRSEL_W2_TRACE_CUTS='1')
+        env = dict(os.environ, HIRSEL_W2_TRACE_CUTS='1')
         traces = {scenario: count_cuts(args.executable.resolve(), scenario, args.backend, env)
                   for scenario in args.scenarios}
         args.output.write_text(json.dumps(traces) + '\n')
@@ -42,7 +41,7 @@ def main():
         corpus = crash_inputs(root) if args.corpus == 'journal' else inputs(root, tests=True)
         manifest.write_text(json.dumps(corpus))
         env = dict(os.environ, XDG_DATA_HOME=str(work / 'data'), XDG_CACHE_HOME=str(work / 'cache'))
-        build_crash(root, args.compiler, args.runtime, args.bridge, None, manifest, work,
+        build_crash(root, args.compiler, args.runtime, None, manifest, work,
                     args.backend, args.entry, env, 'store_crash.c', args.limit, output=args.output)
 
 

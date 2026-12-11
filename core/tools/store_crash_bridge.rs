@@ -4,6 +4,9 @@ use std::{collections::BTreeMap, ffi::c_void, slice};
 
 use hirsel_rt_crash_model::crash::{FileSystem, Op, Snapshot};
 
+// The provider and the runtime share one Rust static archive and one std.
+use hirsel_native_host as _;
+
 const ORPHAN_END_SYNC_FAILURE: u8 = 6;
 /// runner_crash.c's poison-segment: fail the second armed segment sync.
 const SECOND_SEGMENT_SYNC_FAILURE: u8 = 7;

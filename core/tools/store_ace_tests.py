@@ -20,7 +20,6 @@ from std_native import ROOT
 from store_crash_tests import (
     SECTOR_KINDS,
     SECTOR_SEEDS,
-    bridge_env,
     build_crash,
     count_cuts,
 )
@@ -144,9 +143,9 @@ def workload_name(seq):
 
 
 def run_one_workload(task):
-    executable, bridge, seq, damage_seeds = task
+    executable, seq, damage_seeds = task
     scenario = workload_name(seq)
-    env = bridge_env(Path(bridge))
+    env = dict(os.environ)
     trace_env = dict(env, HIRSEL_W2_TRACE_CUTS='1')
     ran = subprocess.run([executable, scenario, 'count'], env=trace_env,
                          capture_output=True, text=True, timeout=300)
@@ -201,12 +200,12 @@ def run_one_workload(task):
     }
 
 
-def compile_ace(root, compiler, runtime, bridge, work, engine):
+def compile_ace(root, compiler, runtime, work, engine):
     work.mkdir(parents=True, exist_ok=True)
     manifest = work / 'inputs.json'
     manifest.write_text(json.dumps(crash_inputs(root)), encoding='utf-8')
     return build_crash(
-        root, compiler, runtime, bridge, None, manifest, work, engine,
+        root, compiler, runtime, None, manifest, work, engine,
         'store@1/store/ace_crash_main', None, 'store_crash.c',
     )
 
@@ -216,7 +215,6 @@ def main():
     parser.add_argument('--root', type=Path, default=ROOT)
     parser.add_argument('--compiler', type=Path)
     parser.add_argument('--runtime', type=Path)
-    parser.add_argument('--bridge', type=Path)
     parser.add_argument('--executable', type=Path)
     parser.add_argument('--engine', choices=['cranelift', 'llvm', 'llvm-release'], default='cranelift')
     parser.add_argument('--max-len', type=int, default=3)
@@ -233,8 +231,6 @@ def main():
     if args.list_counts:
         print(json.dumps({'alphabet': len(OPS), 'ops': OPS, 'by_length': by_len, 'total': len(workloads)}, indent=2))
         return 0
-    if args.bridge is None:
-        parser.error('--bridge is required')
 
     started = time.monotonic()
     with tempfile.TemporaryDirectory(prefix='hirsel-ace-') as tmp:
@@ -244,8 +240,8 @@ def main():
             if args.compiler is None or args.runtime is None:
                 parser.error('supply --executable or --compiler and --runtime')
             executable = compile_ace(args.root.resolve(), args.compiler, args.runtime,
-                                     args.bridge, Path(tmp) / 'build', args.engine)
-        tasks = [(str(executable), str(args.bridge.resolve()), seq, args.damage_seeds) for seq in workloads]
+                                     Path(tmp) / 'build', args.engine)
+        tasks = [(str(executable), seq, args.damage_seeds) for seq in workloads]
         clean_cuts = 0
         sector_cuts = 0
         failures = []

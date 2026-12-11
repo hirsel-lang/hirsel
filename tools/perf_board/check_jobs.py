@@ -25,7 +25,7 @@ RUNTIME = "//:core-driver-runtime-pic"
 SHIPPING_RUNTIME = "//:hirsel-core-rt-archives"
 SCRIPTED = "//:core-scripted-runtime-pic"
 EVALUATOR = "//:hirsel-core-contract-eval-bin-hirsel-core-contract-eval"
-CRASH = "//:core-store-crash-provider[shared]"
+CRASH = "//:core-store-crash-runtime"
 DECODERS = tuple(f"//:{name}-decoder-fuzz" for name in
                  ("hirsel-core-net", "hirsel-data", "hirsel-mod", "hirsel-pkg"))
 CPUS = "8-11"
@@ -54,7 +54,7 @@ JOBS = {
     "media-vectors": Job(900, (TOOLCHAIN,)),
     # Its fsync ladders may not run on the controller.
     "store-disk-bench": Job(1800, (COMPILER, SHIPPING_RUNTIME), "boat-law"),
-    "w2-damage": Job(3600, (COMPILER, SCRIPTED, CRASH)),
+    "w2-damage": Job(3600, (COMPILER, CRASH)),
     "n1-browser-room": Job(3600, (TOOLCHAIN,)),
     "sanitizers-miri": Job(7200),
     "decoder-discovery": Job(3600, (COMPILER, RUNTIME, *DECODERS)),
@@ -516,7 +516,7 @@ def media_vectors(w):
 def w2_damage(w):
     bundle = w.out / "w2"
     code = w.command(python("core/tools/store_crash_tests.py", "prepare", "--compiler", w.artifact(COMPILER),
-                            "--runtime", w.artifact(SCRIPTED), "--bridge", w.artifact(CRASH), "--bundle", bundle))
+                            "--runtime", w.artifact(CRASH), "--bundle", bundle))
     if code:
         return verdict(code)
     return verdict(w.command([TOOLS / "boat-dispatch", "--log-dir", w.out / "boat-logs",

@@ -308,6 +308,7 @@ def runtime_fixtures(out, call, Raw, fixture_deps, runtime_deps):
     out.append("\n" + call("hirsel_core_runtime_archives", name="core-scripted-runtime-archives", library=":hirsel-core-rt-native-fixture", archive_name="libhirsel_core_rt.a", role="program", shipped=False))
     out.append("\n" + call("hirsel_pic_staticlib", name="core-native-runtime-fixture-pic", library=":core-llvm-runtime-fixture"))
     out.append("\n" + native_host(call, Raw, "hirsel-core-rt", [], fixture_deps))
+    out.append("\n" + native_host(call, Raw, "hirsel-core-rt-native-fixture", _NATIVE, fixture_deps))
     out.append("\n" + call("hirsel_pic_staticlib", name="core-driver-runtime-pic", library=":hirsel-core-rt-native-host"))
     out.append("\n" + call("hirsel_pic_staticlib", name="core-driver-fault-runtime-pic",
                            library=":hirsel-core-rt-native-host", fault_laws=True))

@@ -15,7 +15,7 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from std_native import ROOT
-from store_crash_tests import bridge_env, checked, compile_damage, count_cuts, entry_grants
+from store_crash_tests import checked, compile_damage, count_cuts, entry_grants
 from store_freeze_corpus import current_format
 from store_r6 import manifest_exists
 from store_tests import inputs
@@ -143,11 +143,11 @@ def dir_size(path):
     return sum(p.stat().st_size for p in path.rglob('*') if p.is_file())
 
 
-def build_w2_binaries(compiler, runtime, bridge, out_dir, engine='cranelift'):
+def build_w2_binaries(compiler, runtime, out_dir, engine='cranelift'):
     out_dir.mkdir(parents=True, exist_ok=True)
     built = {}
     with tempfile.TemporaryDirectory(prefix='w2-xbuild-') as scratch:
-        ns = argparse.Namespace(compiler=compiler, runtime=runtime, bridge=bridge)
+        ns = argparse.Namespace(compiler=compiler, runtime=runtime)
         for kind in ('disk', 'journal'):
             exe = compile_damage(ns, Path(scratch) / kind, kind, engine)
             dst = out_dir / kind
@@ -162,12 +162,12 @@ def resolve_binaries(args):
     if not (args.compiler and args.runtime):
         raise ValueError('supply either --disk-bin/--journal-bin or --compiler/--runtime')
     target = args.stage_bins.resolve() if args.stage_bins else Path(tempfile.mkdtemp(prefix='w2-bins-'))
-    return build_w2_binaries(args.compiler, args.runtime, args.bridge, target, args.engine)
+    return build_w2_binaries(args.compiler, args.runtime, target, args.engine)
 
 
 def run_capture(args):
     bins = resolve_binaries(args)
-    env = bridge_env(args.bridge)
+    env = dict(os.environ)
     stage = args.stage.resolve()
     if stage.exists():
         shutil.rmtree(stage)
@@ -228,7 +228,7 @@ def run_capture(args):
 
 def run_reopen(args):
     bins = resolve_binaries(args)
-    env = bridge_env(args.bridge)
+    env = dict(os.environ)
     saved = args.saved.resolve()
     output = args.output.resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -353,7 +353,6 @@ def promote(stage, target, max_bytes=MAX_DISK_BYTES):
 
 def add_bin_args(parser):
     parser.add_argument('--root', type=Path, default=ROOT)
-    parser.add_argument('--bridge', type=Path, required=True)
     parser.add_argument('--compiler', type=Path)
     parser.add_argument('--runtime', type=Path)
     parser.add_argument('--disk-bin', type=Path)
