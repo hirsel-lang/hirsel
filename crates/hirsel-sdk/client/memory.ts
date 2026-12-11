@@ -34,11 +34,12 @@ function copyOutcome<T extends RetainedOutcome>(outcome: T): T {
   return structuredClone(outcome);
 }
 
-function copyStored(row: Stored | null): Stored | null {
+function copyStored(row: Stored | null, shareRequest: boolean): Stored | null {
   if (!row) return null;
   const {delivery, retained} = row;
   const owed = delivery && {...delivery, outcome: copyOutcome(delivery.outcome)};
-  return {...row, want: copyWant(row.want), args: new Uint8Array(row.args),
+  return {...row, want: shareRequest ? row.want : copyWant(row.want),
+    args: shareRequest ? row.args : new Uint8Array(row.args),
     caller: row.caller && {...row.caller, subject: new Uint8Array(row.caller.subject)},
     ...(owed && {delivery: owed}), ...(retained && {retained: {...retained,
       outcome: owed && retained.outcome === delivery?.outcome ? owed.outcome : copyOutcome(retained.outcome)}})};
@@ -55,15 +56,20 @@ export class MemoryStorage implements Storage {
   private deliveryNext = 0n;
   private readonly fastCell: LockCell = {};
 
-  [runMemoryInstallation]<T>(work: () => T | Promise<T>): Promise<T> | undefined {
+  [runMemoryInstallation]<T>(work: () => T | Promise<T>): {value: T | Promise<T>} | undefined {
     if (this.lock !== memoryLock || this.locks.has('install')) return;
     this.locks.set('install', this.fastCell);
-    return this.runOwned(work);
-  }
-
-  private async runOwned<T>(work: () => T | Promise<T>): Promise<T> {
-    try { return await work(); }
-    finally { unlock(this.locks, 'install', this.fastCell); }
+    let pending = false;
+    try {
+      const value = work();
+      if (value instanceof Promise) {
+        pending = true;
+        return {value: value.finally(() => unlock(this.locks, 'install', this.fastCell))};
+      }
+      return {value};
+    } finally {
+      if (!pending) unlock(this.locks, 'install', this.fastCell);
+    }
   }
 
   async lock(name: string, wait: boolean): Promise<Lease | null> {
@@ -110,19 +116,16 @@ export class MemoryStorage implements Storage {
     return this.commitPatch(scope, streams, queue);
   }
 
-  [patchMemory](scope: InstallationScope, streams: StreamEdits, queue: QueueEdits): boolean | undefined {
-    if (this.patch === memoryPatch) return this.commitPatch(scope, streams, queue);
+  [patchMemory](scope: InstallationScope, streams: StreamEdits, queue: QueueEdits, shareRequest: boolean): boolean | undefined {
+    if (this.patch === memoryPatch) return this.commitPatch(scope, streams, queue, shareRequest);
   }
 
-  private commitPatch(scope: InstallationScope, streams: StreamEdits, queue: QueueEdits): boolean {
+  private commitPatch(scope: InstallationScope, streams: StreamEdits, queue: QueueEdits, shareRequest = false): boolean {
     const state = this.installation;
     if (!state || !matchesScope(state, scope) || !matchesRecords(state, streams)) return false;
     // Prepare the owned queue values before changing the committed installation.
-    let first: string | undefined, value: Stored | null = null, rest: Record<string, Stored | null> | undefined;
-    for (const key in queue) if (Object.hasOwn(queue, key)) {
-      if (first === undefined) { first = key; value = copyStored(queue[key]); }
-      else (rest ??= Object.create(null))[key] = copyStored(queue[key]);
-    }
+    const keys = Object.keys(queue), values = new Array<Stored | null>(keys.length);
+    for (let i = 0; i < keys.length; i++) values[i] = copyStored(queue[keys[i]], shareRequest);
     for (const name in streams) if (Object.hasOwn(streams, name)) {
       const record = streams[name];
       const owned = state.streams[name];
@@ -135,10 +138,7 @@ export class MemoryStorage implements Storage {
       else if (!Object.hasOwn(record, 'pending')) delete owned.pending;
       if (!Object.hasOwn(record, 'id')) Reflect.deleteProperty(owned, 'id');
     }
-    if (first !== undefined) {
-      this.setRow(state.queue, first, value);
-      for (const key in rest) this.setRow(state.queue, key, rest[key]);
-    }
+    for (let i = 0; i < keys.length; i++) this.setRow(state.queue, keys[i], values[i]);
     return true;
   }
 

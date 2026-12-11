@@ -32,7 +32,7 @@ interface Host {
   bindingFor(want: Want): Binding | undefined;
   returnedError?: (want: Want, bytes: Uint8Array) => boolean;
   // Runs under the installation lock.
-  locked<T>(fn: () => T | Promise<T>): Promise<T>;
+  locked<T>(fn: () => T | Promise<T>): T | Promise<T>;
   // One atomic write. False when the installation was fenced.
   patch(streams: StreamEdits, queue: QueueEdits): true | Promise<boolean>;
   reduce(event: KernelEvent): Transition;
@@ -142,11 +142,11 @@ export class Queues {
       return this.host.patch({}, writes);
     };
     try {
-      const committed = await this.host.locked(() => queue.lease ? write() : this.lease(queue).then(lease => {
+      const committed = this.host.locked(() => queue.lease ? write() : this.lease(queue).then(lease => {
         queue.lease = lease;
         return write();
       }));
-      if (!committed) throw new ClientError('Fenced');
+      if (committed !== true && !await committed) throw new ClientError('Fenced');
       for (const item of items) if (!item.withdrawn) {
         item.durable = true;
         this.schedule(item);
@@ -377,8 +377,11 @@ export class Queues {
     return item;
   }
   present(items: readonly Item[]): void {
-    this.host.reduce({tag: 'IntentPhases', updates: items.flatMap(({record}) =>
-      record.retained ? [{intent: record.intent, phase: {tag: 'Retained' as const, value: fateOutcome(record.retained)}}] : [])});
+    const updates = [];
+    for (const {record} of items) if (record.retained) {
+      updates.push({intent: record.intent, phase: {tag: 'Retained' as const, value: fateOutcome(record.retained)}});
+    }
+    if (updates.length) this.host.reduce({tag: 'IntentPhases', updates});
   }
   applySettlement(item: Item, edits: QueueEdits): void {
     const record = edits[item.key];

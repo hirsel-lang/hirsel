@@ -42,8 +42,8 @@ interface Session {
   collectAnswers(rows: readonly Done[], version: bigint, seen: Set<Lane>, out: Completion[]): void;
   complete(done: readonly Completion[]): Promise<void>;
   outcomes(rows: readonly Done[], version: bigint): Promise<void>;
-  adjacent(frames: readonly BatchFrame[], publish: (frame: BatchFrame) => Promise<boolean>): Promise<boolean | undefined>;
-  handoff(publish: () => boolean): Promise<boolean>;
+  adjacent(frames: readonly BatchFrame[], publish: (frame: BatchFrame) => boolean | Promise<boolean>): Promise<boolean | undefined>;
+  handoff(publish: () => boolean): boolean | Promise<boolean>;
   ordered(rows: readonly QueueReply[], version: bigint): Promise<boolean>;
   finishLocal(id: bigint, outcome: Outcome<Uint8Array>, version?: bigint): Promise<void>;
   incompatible(code: number, epoch: number): Promise<void>;
@@ -157,17 +157,16 @@ export class PublicationDriver {
         prior = frame.values[0];
         count++;
       }
-      if (count === 1) await this.receive(frames[0], epoch);
-      if (count > 1) {
+      if (count) {
         this.deliveries = [];
         let ok: boolean | undefined;
         try {
-          ok = await this.session.adjacent(frames.slice(0, count), async frame => {
+          ok = await this.session.adjacent(count === frames.length ? frames : frames.slice(0, count), frame => {
             const own = this.takeDeliveries();
             this.deliveries = [];
             const version = frame.values[0];
             if (!current(this.session.phase(), {epoch})) return false;
-            await this.session.run({tag: 'PublishedVersion', epoch, version});
+            this.session.reduce({tag: 'Phase', event: {tag: 'PublishedVersion', epoch, version}});
             this.version = version;
             return this.session.handoff(() => this.publishBatch(version, [], [], own, frame));
           });
@@ -251,7 +250,7 @@ export class PublicationDriver {
       if (ordered.length && !await this.session.ordered(ordered, version)) {
         this.deliveries = undefined; await this.session.incompatible(1008, epoch); return;
       }
-      await this.session.outcomes(outcomes, version);
+      if (outcomes.length !== 0) await this.session.outcomes(outcomes, version);
       if (local.length !== 0) await this.localOutcomes(local, version);
       const delivered = this.takeDeliveries(order);
       if (!current(this.session.phase(), {epoch}) || cleared !== this.cleared) {
@@ -278,7 +277,7 @@ export class PublicationDriver {
       if (ordered.length && !await this.session.ordered(ordered, version)) {
         this.deliveries = undefined; await this.session.incompatible(1008, epoch); return;
       }
-      await this.session.outcomes(outcomes, version);
+      if (outcomes.length !== 0) await this.session.outcomes(outcomes, version);
       if (local.length !== 0) await this.localOutcomes(local, version);
       const delivered = this.takeDeliveries(order);
       const after = this.version;
@@ -351,7 +350,7 @@ export class PublicationDriver {
   private takeDeliveries(order?: ReadonlyMap<bigint, number>): Delivery[] {
     const rows = this.deliveries ?? [];
     this.deliveries = undefined;
-    if (order) rows.sort(({fate: a}, {fate: b}) =>
+    if (order && rows.length > 1) rows.sort(({fate: a}, {fate: b}) =>
       (order.get(a.intent) ?? Number.MAX_SAFE_INTEGER) - (order.get(b.intent) ?? Number.MAX_SAFE_INTEGER));
     return rows;
   }

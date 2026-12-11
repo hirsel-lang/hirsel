@@ -9,7 +9,7 @@ import type {Completion, DriverRequest, StepEffect, StreamState} from './protoco
 
 export class RecoveryDriver {
   constructor(private readonly storage: Storage, private readonly scope: InstallationScope,
-    private readonly fence: () => Promise<void>) {}
+    private readonly fence: () => Promise<void>, private readonly shareRequest: boolean) {}
 
   acquire(wait: boolean): Promise<Lease | null> {
     return this.storage.lock('install', wait);
@@ -82,10 +82,10 @@ export class RecoveryDriver {
   }
   patch(streams: StreamEdits, queue: QueueEdits = {}): true | Promise<boolean> {
     try {
-      const committed = this.storage[patchMemory]?.(this.scope, streams, queue);
+      const committed = this.storage[patchMemory]?.(this.scope, streams, queue, this.shareRequest);
       if (committed === true) return true;
       if (committed === false) return this.fenced();
-      return this.storage.patch(this.scope, streams, queue).then(ok => ok || this.fenced(), error => this.failed(error));
+      return Promise.resolve(this.storage.patch(this.scope, streams, queue)).then(ok => ok || this.fenced(), error => this.failed(error));
     } catch (error) { return this.failed(error); }
   }
   private async failed(error: unknown): Promise<boolean> {

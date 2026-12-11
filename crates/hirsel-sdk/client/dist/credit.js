@@ -151,11 +151,15 @@ export class SendWindow {
     apply(epoch, grant) {
         if (epoch !== this.epoch || grant.calls < this.grant.calls || grant.byte_count < this.grant.byte_count)
             return false;
+        const grew = grant.calls > this.grant.calls || grant.byte_count > this.grant.byte_count;
         this.grant = grant;
-        // A grant for calls already sent only replenishes the idle floor. A
-        // newly eligible queue head schedules its own pump on admission or settlement.
-        return this.want?.head_bytes !== 0 || grant.calls - this.spentCalls > BigInt(grant.share_calls) ||
-            grant.byte_count - this.spentBytes > grant.share_bytes;
+        const calls = grant.calls - this.spentCalls, bytes = grant.byte_count - this.spentBytes;
+        const head = this.want?.head_bytes ?? 0;
+        // Both dimensions need room before the pump can spend a new grant. A
+        // smaller item on another queue can fit before the reported head does.
+        // A share withdrawal may still require a forfeit without grant growth.
+        return (grew && head > 0 && calls > 0n && bytes >= 32n) ||
+            calls > Math.max(grant.share_calls, head ? 1 : 0) || (bytes > grant.share_bytes && bytes > head);
     }
     /**
      * @returns {bigint}
@@ -227,10 +231,10 @@ export class SendWindow {
     }
     /**
      * @param {WindowWant} want
-     * @param {SettledCursor[]} [cursors]
+     * @param {(reporting: boolean) => SettledCursor[]} cursors
      * @returns {Extract<Frame, {tag: 'Window'}> | undefined}
      */
-    request(want, cursors = []) {
+    request(want, cursors) {
         const changed = want.calls !== this.want?.calls || want.byte_count !== this.want?.byte_count || want.head_bytes !== this.want?.head_bytes;
         const room = this.available();
         // Keep the advertised idle floor and any partial grant for the waiting head.
@@ -239,11 +243,13 @@ export class SendWindow {
         const keepBytes = head > this.grant.share_bytes ? head : this.grant.share_bytes;
         const calls = room.calls > keepCalls ? room.calls - keepCalls : 0n;
         const bytes = room.bytes > keepBytes ? room.bytes - keepBytes : 0n;
-        if (!changed && calls === 0n && bytes === 0n && !cursors.length)
+        const reporting = changed || calls !== 0n || bytes !== 0n;
+        const settled = cursors(reporting);
+        if (!reporting && !settled.length)
             return;
         this.spentCalls += calls;
         this.spentBytes += bytes;
         this.want = want;
-        return { tag: 'Window', values: [this.epoch, want, this.spentCalls, this.spentBytes, cursors] };
+        return { tag: 'Window', values: [this.epoch, want, this.spentCalls, this.spentBytes, settled] };
     }
 }

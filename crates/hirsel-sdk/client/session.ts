@@ -10,10 +10,11 @@ import {PublicationDriver} from './publication-driver.js';
 import {credential, type Event, type Phase} from './state.js';
 import {pendingIntents, step, type KernelEvent, type KernelState, type SessionAction, type Transition} from './kernel.js';
 import type {Completion as DriverCompletion, DriverRequest, PendingIntent, StepEffect} from './protocol/step.js';
+import type {Codec} from './protocol/codec.js';
 import {RecoveryDriver} from './recovery-driver.js';
 import {Fifo} from './fifo.js';
 import {Inbox} from './inbox.js';
-import type {Done, Frame, Want, WindowWant} from './protocol/frame.js';
+import {Frame as protocolFrame, type Done, type Frame, type Want, type WindowWant} from './protocol/frame.js';
 import {LeasedStreams, PendingLanes, owedRecoveries, collectAnswers, inspectOutcomes,
   KeyedTime, type Binding, type Completion, type FindBinding, type Lane, type Leased, type QueuedCall} from './lanes.js';
 import {Queues, type Item} from './queues.js';
@@ -43,6 +44,7 @@ export abstract class Session {
   protected readonly pendingLanes = new PendingLanes();
   protected nextLane = 0;
   protected readonly kernel: KernelState;
+  protected readonly frameCodec: Codec<Frame>;
   protected get phase(): Phase { return this.kernel.phase; }
   protected socket?: Socket;
   protected probe?: import('./round-trip.js').LinkProbe;
@@ -92,8 +94,12 @@ export abstract class Session {
     protected readonly bindingFor: FindBinding, leased: readonly Leased[], protected readonly settings: BoundSettings, opened: KernelState) {
     this.generation = state.generation; this.installationId = state.installation;
     this.discardedStorage = options.storage.discarded;
+    this.frameCodec = options.frame ?? protocolFrame;
+    const nativeCodec = this.frameCodec === protocolFrame;
+    // The kernel copies the request at admission. MemoryStorage can preserve
+    // that copy while the request bytes and want stay inside the client.
     this.recovery = new RecoveryDriver(options.storage, {installation: state.installation, generation: state.generation},
-      () => this.run({tag: 'Stop', state: 'Fenced', outcome: 'LocallyUnknown'}));
+      () => this.run({tag: 'Stop', state: 'Fenced', outcome: 'LocallyUnknown'}), nativeCodec && options.returnedError === undefined);
     this.caller = state.caller;
     for (const [stream, lease, binding] of leased) this.addLeased(stream, state.streams[stream], lease, binding);
     this.clock = options.clock ?? defaultClock;
@@ -122,7 +128,7 @@ export abstract class Session {
       patch: (records, intents) => this.patchStorage(records, intents),
       send: frame => this.writeFrame(frame, this.phase.epoch), pump: () => this.schedulePump(),
       retry: (ms, fn) => this.clock.set(fn, ms), fail: () => this.incompatible(1008),
-    });
+    }, nativeCodec);
     this.httpAuthority = new HttpAuthority(() => this.state, () => credential(this.phase), options.credential !== undefined,
       (cause, retried) => this.run({tag: retried ? 'Unbound' : 'CredentialLost', cause}),
       work => this.enqueue(work));
@@ -224,7 +230,7 @@ export abstract class Session {
       return state ? fn(state) : this.installationFenced();
     });
   }
-  private installationRows<T>(fn: (rows: InstallationRows) => T | Promise<T>): Promise<T | undefined> {
+  private installationRows<T>(fn: (rows: InstallationRows) => T | Promise<T>): T | undefined | Promise<T | undefined> {
     return this.installationLock<T | undefined>(() => {
       const rows = this.recovery.currentRows(this.lanes, this.caller);
       if (rows instanceof Promise) return rows.then(current => current ? fn(current) : this.installationFenced());
@@ -235,8 +241,11 @@ export abstract class Session {
     await this.run({tag: 'Stop', state: 'Fenced', outcome: 'LocallyUnknown'});
     return undefined;
   }
-  protected installationLock<T>(fn: () => T | Promise<T>): Promise<T> {
-    return this.options.storage[runMemoryInstallation]?.(fn) ?? this.waitForInstallation(fn);
+  protected installationLock<T>(fn: () => Promise<T>): Promise<T>;
+  protected installationLock<T>(fn: () => T | Promise<T>): T | Promise<T>;
+  protected installationLock<T>(fn: () => T | Promise<T>): T | Promise<T> {
+    const owned = this.options.storage[runMemoryInstallation]?.(fn);
+    return owned ? owned.value : this.waitForInstallation(fn);
   }
   private async waitForInstallation<T>(fn: () => T | Promise<T>): Promise<T> {
     const lock = await this.recovery.acquire(true);
@@ -253,6 +262,11 @@ export abstract class Session {
   }
   protected advance(input: KernelEvent): Promise<void> | undefined {
     const {state, actions} = this.reduce(input);
+    const first = actions[0];
+    if (actions.length === 1 && first.tag === 'Credit') {
+      if (this.window?.apply(...first.frame.values)) this.schedulePump();
+      return;
+    }
     if (actions.length) return this.effects(state.phase, actions);
   }
   protected apply(input: KernelEvent): Promise<void> {

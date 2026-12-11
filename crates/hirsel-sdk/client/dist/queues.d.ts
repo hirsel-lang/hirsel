@@ -47,7 +47,7 @@ interface Host {
     caller(): Caller | null;
     bindingFor(want: Want): Binding | undefined;
     returnedError?: (want: Want, bytes: Uint8Array) => boolean;
-    locked<T>(fn: () => T | Promise<T>): Promise<T>;
+    locked<T>(fn: () => T | Promise<T>): T | Promise<T>;
     patch(streams: StreamEdits, queue: QueueEdits): true | Promise<boolean>;
     reduce(event: KernelEvent): Transition;
     record(delivery: {

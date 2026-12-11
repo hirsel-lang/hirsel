@@ -76,14 +76,16 @@ function copyOutcome(outcome) {
 }
 /**
  * @param {Stored | null} row
+ * @param {boolean} shareRequest
  * @returns {Stored | null}
  */
-function copyStored(row) {
+function copyStored(row, shareRequest) {
     if (!row)
         return null;
     const { delivery, retained } = row;
     const owed = delivery && { ...delivery, outcome: copyOutcome(delivery.outcome) };
-    return { ...row, want: copyWant(row.want), args: new Uint8Array(row.args),
+    return { ...row, want: shareRequest ? row.want : copyWant(row.want),
+        args: shareRequest ? row.args : new Uint8Array(row.args),
         caller: row.caller && { ...row.caller, subject: new Uint8Array(row.caller.subject) },
         ...(owed && { delivery: owed }), ...(retained && { retained: { ...retained,
                 outcome: owed && retained.outcome === delivery?.outcome ? owed.outcome : copyOutcome(retained.outcome) } }) };
@@ -122,25 +124,24 @@ export class MemoryStorage {
     /**
      * @template T
      * @param {() => T | Promise<T>} work
-     * @returns {Promise<T> | undefined}
+     * @returns {{value: T | Promise<T>} | undefined}
      */
     [runMemoryInstallation](work) {
         if (this.lock !== memoryLock || this.locks.has('install'))
             return;
         this.locks.set('install', this.fastCell);
-        return this.runOwned(work);
-    }
-    /**
-     * @template T
-     * @param {() => T | Promise<T>} work
-     * @returns {Promise<T>}
-     */
-    async runOwned(work) {
+        let pending = false;
         try {
-            return await work();
+            const value = work();
+            if (value instanceof Promise) {
+                pending = true;
+                return { value: value.finally(() => unlock(this.locks, 'install', this.fastCell)) };
+            }
+            return { value };
         }
         finally {
-            unlock(this.locks, 'install', this.fastCell);
+            if (!pending)
+                unlock(this.locks, 'install', this.fastCell);
         }
     }
     /**
@@ -216,11 +217,12 @@ export class MemoryStorage {
      * @param {InstallationScope} scope
      * @param {StreamEdits} streams
      * @param {QueueEdits} queue
+     * @param {boolean} shareRequest
      * @returns {boolean | undefined}
      */
-    [patchMemory](scope, streams, queue) {
+    [patchMemory](scope, streams, queue, shareRequest) {
         if (this.patch === memoryPatch)
-            return this.commitPatch(scope, streams, queue);
+            return this.commitPatch(scope, streams, queue, shareRequest);
     }
     /**
      * @param {InstallationScope} scope
@@ -228,34 +230,17 @@ export class MemoryStorage {
      * @param {QueueEdits} queue
      * @returns {boolean}
      */
-    commitPatch(scope, streams, queue) {
+    commitPatch(scope, streams, queue, shareRequest = false) {
         const state = this.installation;
         if (!state || !matchesScope(state, scope) || !matchesRecords(state, streams))
             return false;
         // Prepare the owned queue values before changing the committed installation.
-        /**
-         * @type {string | undefined}
+        const keys = Object.keys(queue), values = (/**
+         * @type {(Stored | null)[]}
          */
-        let first;
-        // Prepare the owned queue values before changing the committed installation.
-        /**
-         * @type {Stored | null}
-         */
-        let value = null;
-        // Prepare the owned queue values before changing the committed installation.
-        /**
-         * @type {Record<string, Stored | null> | undefined}
-         */
-        let rest;
-        for (const key in queue)
-            if (Object.hasOwn(queue, key)) {
-                if (first === undefined) {
-                    first = key;
-                    value = copyStored(queue[key]);
-                }
-                else
-                    (rest ??= Object.create(null))[key] = copyStored(queue[key]);
-            }
+        (new Array(keys.length)));
+        for (let i = 0; i < keys.length; i++)
+            values[i] = copyStored(queue[keys[i]], shareRequest);
         for (const name in streams)
             if (Object.hasOwn(streams, name)) {
                 const record = streams[name];
@@ -273,11 +258,8 @@ export class MemoryStorage {
                 if (!Object.hasOwn(record, 'id'))
                     Reflect.deleteProperty(owned, 'id');
             }
-        if (first !== undefined) {
-            this.setRow(state.queue, first, value);
-            for (const key in rest)
-                this.setRow(state.queue, key, rest[key]);
-        }
+        for (let i = 0; i < keys.length; i++)
+            this.setRow(state.queue, keys[i], values[i]);
         return true;
     }
     /**

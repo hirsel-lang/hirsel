@@ -13,5 +13,5 @@ export declare class Fifo<T extends Slotted> {
     clear(): void;
     appendTo(out: T[]): void;
     [Symbol.iterator](): IterableIterator<T>;
-    after(previous?: T): IterableIterator<T>;
+    next(previous?: T): T | undefined;
 }

@@ -69,6 +69,7 @@ export declare class Client extends Session implements EventTransport {
     }, locked?: boolean): Promise<void>;
     protected expire(item: Item): Promise<void>;
     private callDemand;
+    private readonly windowCursors;
     private refuseWindow;
     private pump;
     protected schedulePump(): void;

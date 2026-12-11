@@ -70,8 +70,8 @@ export const runMemoryInstallation = Symbol('runMemoryInstallation');
 export const patchMemory = Symbol('patchMemory');
 export const readInstallationRows = Symbol('readInstallationRows');
 export interface Storage {
-  [patchMemory]?(scope: InstallationScope, streams: StreamEdits, queue: QueueEdits): boolean | undefined;
-  [runMemoryInstallation]?<T>(work: () => T | Promise<T>): Promise<T> | undefined;
+  [patchMemory]?(scope: InstallationScope, streams: StreamEdits, queue: QueueEdits, shareRequest: boolean): boolean | undefined;
+  [runMemoryInstallation]?<T>(work: () => T | Promise<T>): {value: T | Promise<T>} | undefined;
   [readInstallationRows]?(scope: InstallationScope): InstallationRows | undefined | Promise<InstallationRows | undefined>;
   // The recovery format this driver stores: the installation state, the stored intents and the
   // image snapshots of that version. A client refuses a driver of any other version at open.

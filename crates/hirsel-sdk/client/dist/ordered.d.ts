@@ -18,7 +18,7 @@ interface Host {
     current(): boolean;
     gone(slot: number): boolean;
     transact<T>(fn: (state: Installation) => Promise<T>): Promise<T | undefined>;
-    rows<T>(fn: (state: InstallationRows) => T | Promise<T>): Promise<T | undefined>;
+    rows<T>(fn: (state: InstallationRows) => T | Promise<T>): T | undefined | Promise<T | undefined>;
     save(state: Installation): Promise<void>;
     patch(records: Record<string, StreamRecord>, intents: Record<string, Stored | null>): true | Promise<boolean>;
     send(frame: Frame): void;
@@ -32,34 +32,37 @@ interface Host {
 }
 export declare class OrderedDispatch {
     private readonly host;
+    private readonly nativeCodec;
     private history?;
     private branch;
     private limits?;
     private readonly owners;
     private readonly sends;
+    private readonly entryKeys;
     private sentBytes;
     private claiming?;
     private opening;
     private staged;
     private mismatch?;
-    constructor(host: Host);
+    constructor(host: Host, nativeCodec: boolean);
     open(history: StoreId, branch: number, limits: QueueLimits): void;
     close(): void;
     private claim;
     private cost;
+    private key;
     private eligible;
     demand(want: WindowWant, window?: SendWindow): WindowWant;
-    cursors(limit?: number): SettledCursor[];
+    cursors(limit: number, defer: boolean): SettledCursor[];
     pump(window: SendWindow): Promise<void>;
     private issue;
     private authority;
     control(frame: Incoming): Promise<void>;
     private retire;
-    adjacent(frames: readonly BatchFrame[], publish: (frame: BatchFrame) => Promise<boolean>): Promise<boolean | undefined>;
+    adjacent(frames: readonly BatchFrame[], publish: (frame: BatchFrame) => boolean | Promise<boolean>): Promise<boolean | undefined>;
     answers(rows: readonly QueueReply[], version: bigint): Promise<boolean>;
     private forgetSend;
     private settle;
-    handoff(publish: () => boolean): Promise<boolean>;
+    handoff(publish: () => boolean): boolean | Promise<boolean>;
     private receipt;
 }
 export {};

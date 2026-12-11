@@ -6,7 +6,8 @@ export declare class RecoveryDriver {
     private readonly storage;
     private readonly scope;
     private readonly fence;
-    constructor(storage: Storage, scope: InstallationScope, fence: () => Promise<void>);
+    private readonly shareRequest;
+    constructor(storage: Storage, scope: InstallationScope, fence: () => Promise<void>, shareRequest: boolean);
     acquire(wait: boolean): Promise<Lease | null>;
     currentRows(lanes: ReadonlyMap<number, Lane>, caller: Caller | null): InstallationRows | undefined | Promise<InstallationRows | undefined>;
     private checkRows;

@@ -26,12 +26,16 @@ import { pendingIntents, step } from './kernel.js';
 /**
  * @import {Completion as DriverCompletion, DriverRequest, PendingIntent, StepEffect} from './protocol/step.js'
  */
+/**
+ * @import {Codec} from './protocol/codec.js'
+ */
 import { RecoveryDriver } from './recovery-driver.js';
 import { Fifo } from './fifo.js';
 import { Inbox } from './inbox.js';
 /**
  * @import {Done, Frame, Want, WindowWant} from './protocol/frame.js'
  */
+import { Frame as protocolFrame } from './protocol/frame.js';
 /**
  * @import {Binding, Completion, FindBinding, Lane, Leased, QueuedCall} from './lanes.js'
  */
@@ -106,6 +110,10 @@ export class Session {
      * @type {KernelState}
      */
     kernel;
+    /**
+     * @type {Codec<Frame>}
+     */
+    frameCodec;
     /**
      * @returns {Phase}
      */
@@ -256,7 +264,11 @@ export class Session {
         this.generation = state.generation;
         this.installationId = state.installation;
         this.discardedStorage = options.storage.discarded;
-        this.recovery = new RecoveryDriver(options.storage, { installation: state.installation, generation: state.generation }, () => this.run({ tag: 'Stop', state: 'Fenced', outcome: 'LocallyUnknown' }));
+        this.frameCodec = options.frame ?? protocolFrame;
+        const nativeCodec = this.frameCodec === protocolFrame;
+        // The kernel copies the request at admission. MemoryStorage can preserve
+        // that copy while the request bytes and want stay inside the client.
+        this.recovery = new RecoveryDriver(options.storage, { installation: state.installation, generation: state.generation }, () => this.run({ tag: 'Stop', state: 'Fenced', outcome: 'LocallyUnknown' }), nativeCodec && options.returnedError === undefined);
         this.caller = state.caller;
         for (const [stream, lease, binding] of leased)
             this.addLeased(stream, state.streams[stream], lease, binding);
@@ -286,7 +298,7 @@ export class Session {
             patch: (records, intents) => this.patchStorage(records, intents),
             send: frame => this.writeFrame(frame, this.phase.epoch), pump: () => this.schedulePump(),
             retry: (ms, fn) => this.clock.set(fn, ms), fail: () => this.incompatible(1008),
-        });
+        }, nativeCodec);
         this.httpAuthority = new HttpAuthority(() => this.state, () => credential(this.phase), options.credential !== undefined, (cause, retried) => this.run({ tag: retried ? 'Unbound' : 'CredentialLost', cause }), work => this.enqueue(work));
         this.snapshots = new Snapshots(options.storage, settings.imagesBytes, () => this.caller, sub => bindingFor(sub.want)?.kind === 'query');
         this.kernel = opened;
@@ -450,7 +462,7 @@ export class Session {
     /**
      * @template T
      * @param {(rows: InstallationRows) => T | Promise<T>} fn
-     * @returns {Promise<T | undefined>}
+     * @returns {T | undefined | Promise<T | undefined>}
      */
     installationRows(fn) {
         return (/**
@@ -473,10 +485,11 @@ export class Session {
     /**
      * @template T
      * @param {() => T | Promise<T>} fn
-     * @returns {Promise<T>}
+     * @returns {T | Promise<T>}
      */
     installationLock(fn) {
-        return this.options.storage[runMemoryInstallation]?.(fn) ?? this.waitForInstallation(fn);
+        const owned = this.options.storage[runMemoryInstallation]?.(fn);
+        return owned ? owned.value : this.waitForInstallation(fn);
     }
     /**
      * @template T
@@ -512,6 +525,12 @@ export class Session {
      */
     advance(input) {
         const { state, actions } = this.reduce(input);
+        const first = actions[0];
+        if (actions.length === 1 && first.tag === 'Credit') {
+            if (this.window?.apply(...first.frame.values))
+                this.schedulePump();
+            return;
+        }
         if (actions.length)
             return this.effects(state.phase, actions);
     }

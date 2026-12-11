@@ -103,8 +103,10 @@ export declare const runMemoryInstallation: unique symbol;
 export declare const patchMemory: unique symbol;
 export declare const readInstallationRows: unique symbol;
 export interface Storage {
-    [patchMemory]?(scope: InstallationScope, streams: StreamEdits, queue: QueueEdits): boolean | undefined;
-    [runMemoryInstallation]?<T>(work: () => T | Promise<T>): Promise<T> | undefined;
+    [patchMemory]?(scope: InstallationScope, streams: StreamEdits, queue: QueueEdits, shareRequest: boolean): boolean | undefined;
+    [runMemoryInstallation]?<T>(work: () => T | Promise<T>): {
+        value: T | Promise<T>;
+    } | undefined;
     [readInstallationRows]?(scope: InstallationScope): InstallationRows | undefined | Promise<InstallationRows | undefined>;
     readonly version: number;
     readonly durability?: 'crash';

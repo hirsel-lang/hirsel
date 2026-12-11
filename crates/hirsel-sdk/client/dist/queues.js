@@ -41,7 +41,7 @@ import { intentBytes } from './publication-driver.js';
  * @typedef {{ readonly edits: QueueEdits; readonly restore: PendingIntent[]; readonly fates: Fate[] }} Adopted
  */
 /**
- * @typedef {{ readonly storage: Storage; readonly scope: InstallationScope; readonly clock: Clock; readonly ageMs: number; caller(): Caller | null; bindingFor(want: Want): Binding | undefined; returnedError?: (want: Want, bytes: Uint8Array) => boolean; locked<T>(fn: () => T | Promise<T>): Promise<T>; patch(streams: StreamEdits, queue: QueueEdits): true | Promise<boolean>; reduce(event: KernelEvent): Transition; record(delivery: {fate: Fate; call?: Waiter}): void; withdrawn(): void; enqueue(fn: () => Promise<void>): Promise<void>; expired(item: Item): Promise<void>; timeout(call: QueuedCall): Promise<void>; pump(): void; leaseLost(): Promise<void> }} Host
+ * @typedef {{ readonly storage: Storage; readonly scope: InstallationScope; readonly clock: Clock; readonly ageMs: number; caller(): Caller | null; bindingFor(want: Want): Binding | undefined; returnedError?: (want: Want, bytes: Uint8Array) => boolean; locked<T>(fn: () => T | Promise<T>): T | Promise<T>; patch(streams: StreamEdits, queue: QueueEdits): true | Promise<boolean>; reduce(event: KernelEvent): Transition; record(delivery: {fate: Fate; call?: Waiter}): void; withdrawn(): void; enqueue(fn: () => Promise<void>): Promise<void>; expired(item: Item): Promise<void>; timeout(call: QueuedCall): Promise<void>; pump(): void; leaseLost(): Promise<void> }} Host
  */
 const silent = () => { };
 /**
@@ -220,11 +220,11 @@ export class Queues {
             return this.host.patch({}, writes);
         };
         try {
-            const committed = await this.host.locked(() => queue.lease ? write() : this.lease(queue).then(lease => {
+            const committed = this.host.locked(() => queue.lease ? write() : this.lease(queue).then(lease => {
                 queue.lease = lease;
                 return write();
             }));
-            if (!committed)
+            if (committed !== true && !await committed)
                 throw new ClientError('Fenced');
             for (const item of items)
                 if (!item.withdrawn) {
@@ -681,10 +681,16 @@ export class Queues {
      * @returns {void}
      */
     present(items) {
-        this.host.reduce({ tag: 'IntentPhases', updates: items.flatMap(({ record }) => record.retained ? [{ intent: record.intent, phase: { tag: (/**
+        const updates = [];
+        for (const { record } of items)
+            if (record.retained) {
+                updates.push({ intent: record.intent, phase: { tag: (/**
                          * @type {const}
                          */
-                        ('Retained')), value: fateOutcome(record.retained) } }] : []) });
+                        ('Retained')), value: fateOutcome(record.retained) } });
+            }
+        if (updates.length)
+            this.host.reduce({ tag: 'IntentPhases', updates });
     }
     /**
      * @param {Item} item

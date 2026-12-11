@@ -85,19 +85,26 @@ export class Fifo {
     /**
      * @returns {IterableIterator<T>}
      */
-    [Symbol.iterator]() { return this.after(); }
-    /**
-     * @param {T} [previous]
-     * @returns {IterableIterator<T>}
-     */
-    *after(previous) {
-        const index = previous?.slotIndex;
-        const start = index !== undefined && this.slots[index] === previous
-            ? (index - this.head + this.slots.length) % this.slots.length + 1 : 0;
-        for (let offset = start; offset < this.span; offset++) {
+    *[Symbol.iterator]() {
+        for (let offset = 0; offset < this.span; offset++) {
             const row = this.slots[(this.head + offset) % this.slots.length];
             if (row)
                 yield row;
+        }
+    }
+    /**
+     * @param {T} [previous]
+     * @returns {T | undefined}
+     */
+    next(previous) {
+        const index = previous?.slotIndex;
+        if (index === undefined || this.slots[index] !== previous)
+            return this.first;
+        const start = (index - this.head + this.slots.length) % this.slots.length + 1;
+        for (let offset = start; offset < this.span; offset++) {
+            const row = this.slots[(this.head + offset) % this.slots.length];
+            if (row)
+                return row;
         }
     }
 }

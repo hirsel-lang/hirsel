@@ -9,14 +9,15 @@ export declare class MemoryStorage implements Storage {
     private deliveryCount;
     private deliveryNext;
     private readonly fastCell;
-    [runMemoryInstallation]<T>(work: () => T | Promise<T>): Promise<T> | undefined;
-    private runOwned;
+    [runMemoryInstallation]<T>(work: () => T | Promise<T>): {
+        value: T | Promise<T>;
+    } | undefined;
     lock(name: string, wait: boolean): Promise<Lease | null>;
     read(): Promise<Installation | null>;
     write(state: Installation): Promise<void>;
     [readInstallationRows](scope: InstallationScope): InstallationRows | undefined;
     patch(scope: InstallationScope, streams: StreamEdits, queue: QueueEdits): Promise<boolean>;
-    [patchMemory](scope: InstallationScope, streams: StreamEdits, queue: QueueEdits): boolean | undefined;
+    [patchMemory](scope: InstallationScope, streams: StreamEdits, queue: QueueEdits, shareRequest: boolean): boolean | undefined;
     private commitPatch;
     private setRow;
     image(key: string): Promise<Uint8Array | null>;

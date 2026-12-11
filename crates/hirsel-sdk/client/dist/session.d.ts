@@ -8,10 +8,11 @@ import { PublicationDriver } from './publication-driver.js';
 import { type Event, type Phase } from './state.js';
 import { type KernelEvent, type KernelState, type SessionAction, type Transition } from './kernel.js';
 import type { Completion as DriverCompletion, DriverRequest, PendingIntent, StepEffect } from './protocol/step.js';
+import type { Codec } from './protocol/codec.js';
 import { RecoveryDriver } from './recovery-driver.js';
 import { Fifo } from './fifo.js';
 import { Inbox } from './inbox.js';
-import type { Done, Frame, Want, WindowWant } from './protocol/frame.js';
+import { type Done, type Frame, type Want, type WindowWant } from './protocol/frame.js';
 import { LeasedStreams, PendingLanes, KeyedTime, type Binding, type Completion, type FindBinding, type Lane, type Leased, type QueuedCall } from './lanes.js';
 import { Queues, type Item } from './queues.js';
 import { HttpAuthority, ReleaseObserver } from './delivery.js';
@@ -35,6 +36,7 @@ export declare abstract class Session {
     protected readonly pendingLanes: PendingLanes;
     protected nextLane: number;
     protected readonly kernel: KernelState;
+    protected readonly frameCodec: Codec<Frame>;
     protected get phase(): Phase;
     protected socket?: Socket;
     protected probe?: import('./round-trip.js').LinkProbe;
@@ -92,7 +94,8 @@ export declare abstract class Session {
     protected installation<T>(fn: (state: Installation) => Promise<T>): Promise<T | undefined>;
     private installationRows;
     private installationFenced;
-    protected installationLock<T>(fn: () => T | Promise<T>): Promise<T>;
+    protected installationLock<T>(fn: () => Promise<T>): Promise<T>;
+    protected installationLock<T>(fn: () => T | Promise<T>): T | Promise<T>;
     private waitForInstallation;
     /** Every kernel input passes through here. The Tap build overrides it; this build has no other seam. */
     protected reduce(input: KernelEvent, callKey?: bigint): Transition;

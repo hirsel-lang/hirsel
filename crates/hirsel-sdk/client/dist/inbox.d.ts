@@ -5,7 +5,7 @@ type Batch = Extract<Frame, {
 }>;
 interface Receive {
     schedule: (drain: () => Promise<void>) => void;
-    frame: (frame: Frame) => Promise<void>;
+    frame: (frame: Frame) => Promise<void> | undefined;
     settle: (frames: readonly Batch[]) => Promise<void>;
     invalid: () => Promise<void>;
     capacity: (bytes: bigint) => void;

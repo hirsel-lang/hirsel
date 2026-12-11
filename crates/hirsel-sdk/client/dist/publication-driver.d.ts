@@ -27,8 +27,8 @@ interface Session {
     collectAnswers(rows: readonly Done[], version: bigint, seen: Set<Lane>, out: Completion[]): void;
     complete(done: readonly Completion[]): Promise<void>;
     outcomes(rows: readonly Done[], version: bigint): Promise<void>;
-    adjacent(frames: readonly BatchFrame[], publish: (frame: BatchFrame) => Promise<boolean>): Promise<boolean | undefined>;
-    handoff(publish: () => boolean): Promise<boolean>;
+    adjacent(frames: readonly BatchFrame[], publish: (frame: BatchFrame) => boolean | Promise<boolean>): Promise<boolean | undefined>;
+    handoff(publish: () => boolean): boolean | Promise<boolean>;
     ordered(rows: readonly QueueReply[], version: bigint): Promise<boolean>;
     finishLocal(id: bigint, outcome: Outcome<Uint8Array>, version?: bigint): Promise<void>;
     incompatible(code: number, epoch: number): Promise<void>;

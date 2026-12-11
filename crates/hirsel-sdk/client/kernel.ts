@@ -248,13 +248,17 @@ function finish(state: KernelState, operation: bigint, completed: Completion): T
 export function frameCost(frame: Frame): Budget {
   let work = 0;
   if (frame.tag === 'Batch') {
-    const [, , , groups, done, local] = frame.values;
-    work = done.length + local.length;
+    const [, , , groups, done, local, ordered] = frame.values;
+    work = done.length + local.length + ordered.length;
     if (groups.length === 0 && local.length === 0) {
-      let bytes = 36;
+      let bytes = 40;
       for (const {outcome} of done) {
         if (outcome.tag !== 'Returned') { bytes = 0; break; }
         bytes += 32 + outcome.value.byteLength;
+      }
+      if (bytes !== 0) for (const {result} of ordered) {
+        if (result.tag === 'Settled' || result.value.tag !== 'Returned') { bytes = 0; break; }
+        bytes += 44 + result.value.value.byteLength;
       }
       if (bytes !== 0) return {bytes: BigInt(bytes), work: BigInt(work)};
     }
@@ -263,7 +267,7 @@ export function frameCost(frame: Frame): Budget {
       if (group.tag === 'Delta') work += group.values[3].length;
     }
   } else if (frame.tag === 'Reset') {
-    work = frame.values[3].length + frame.values[4].length;
+    work = frame.values[3].length + frame.values[4].length + frame.values[5].length;
   } else if (frame.tag === 'Live') {
     for (const part of frame.value) {
       if (part.tag === 'Waiting') { work += 1; continue; }

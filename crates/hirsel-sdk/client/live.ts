@@ -204,9 +204,6 @@ export class Client extends Session implements EventTransport {
         case 'BindWelcome': await this.bindWelcome(action.frame, epoch, action.effect!.operation); break;
         case 'ReadWelcomeClock':
           await this.complete(action.effect.operation, {tag: 'Time', value: BigInt(Math.floor(this.clock.now()))}); break;
-        case 'Credit':
-          if (this.window?.apply(...action.frame.values)) this.schedulePump();
-          break;
         case 'QueueControl': await this.ordered.control(action.frame); break;
         case 'WindowRefused': await this.refuseWindow(...action.frame.values); break;
         case 'Placed':
@@ -254,14 +251,14 @@ export class Client extends Session implements EventTransport {
       return this.complete(attempt, {tag: 'Done'});
     }); };
     const {hard, reserve} = this.kernel.open!;
-    const receive = this.inbox.receiver(epoch, this.options.frame ?? protocolFrame, hard.bytes - reserve.bytes, {
+    const receive = this.inbox.receiver(epoch, this.frameCodec, hard.bytes - reserve.bytes, {
       schedule: drain => { void this.enqueue(drain).catch(() => {}); },
       capacity: bytes => { void this.enqueue(() => this.publications.rawCapacity(bytes, epoch)).catch(() => {}); },
-      frame: frame => this.apply({tag: 'Received', values: [attempt, frame]}),
+      frame: frame => this.advance({tag: 'Received', values: [attempt, frame]}),
       invalid: () => this.incompatible(1007, epoch),
       settle: frames => this.publications.receiveAdjacent(frames, epoch),
     });
-    const probe = this.probe = new LinkProbe(this.clock, this.options.frame ?? protocolFrame, bytes => socket.send(bytes));
+    const probe = this.probe = new LinkProbe(this.clock, this.frameCodec, bytes => socket.send(bytes));
     let open = true;
     socket.onmessage = event => { if (open && current(this.phase, {epoch}) && !probe.receive(event.data)) receive(event); };
     socket.onclose = ({code}) => {
@@ -492,7 +489,8 @@ export class Client extends Session implements EventTransport {
   protected async expire(item: Item): Promise<void> {
     if (item.lane) await this.drop(item.call, {}); else this.queues.unwait(item);
   }
-  private callDemand = () => this.ordered.demand(callDemand(this.pendingLanes, this.lanes.values(), this.local.values(), [...this.calls]), this.window);
+  private callDemand = () => this.ordered.demand(callDemand(this.pendingLanes, this.lanes.values(), this.local.values(), this.calls), this.window);
+  private readonly windowCursors = (reporting: boolean) => this.ordered.cursors(64, !reporting);
   private async refuseWindow(wireEpoch: bigint, head: number, max: number): Promise<void> {
     if (wireEpoch !== this.window?.epoch || this.callDemand().head_bytes !== head) return;
     this.window.refused();
@@ -561,7 +559,7 @@ export class Client extends Session implements EventTransport {
     } finally { this.selection.clear(); }
     if (!current(this.phase, {epoch})) return;
     // Spend existing credit first, then report the remaining demand and return excess.
-    const update = window.request(this.callDemand(), this.ordered.cursors());
+    const update = window.request(this.callDemand(), this.windowCursors);
     if (update) this.writeFrame(update, epoch);
   }
   protected schedulePump(): void {
@@ -968,7 +966,7 @@ export class Client extends Session implements EventTransport {
     if (!this.socket || !current(this.phase, {epoch})) return;
     operation ??= this.request({tag: 'Send', value: frame});
     try {
-      const codec = this.options.frame ?? protocolFrame;
+      const codec = this.frameCodec;
       if (frame.tag === 'Call' && codec === protocolFrame) {
         const bytes = this.callWriter.encode(...frame.values);
         // WebSocket.send snapshots before returning. An injected socket may retain its argument.

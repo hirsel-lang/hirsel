@@ -32,7 +32,7 @@ export declare class SendWindow {
     };
     frames(starts: CallStart[]): Generator<Frame>;
     flush(depth: number, clock: Clock, pump: () => void): void;
-    request(want: WindowWant, cursors?: SettledCursor[]): Extract<Frame, {
+    request(want: WindowWant, cursors: (reporting: boolean) => SettledCursor[]): Extract<Frame, {
         tag: 'Window';
     }> | undefined;
 }

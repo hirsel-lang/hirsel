@@ -16,15 +16,18 @@ export class RecoveryDriver {
     storage;
     scope;
     fence;
+    shareRequest;
     /**
      * @param {Storage} storage
      * @param {InstallationScope} scope
      * @param {() => Promise<void>} fence
+     * @param {boolean} shareRequest
      */
-    constructor(storage, scope, fence) {
+    constructor(storage, scope, fence, shareRequest) {
         this.storage = storage;
         this.scope = scope;
         this.fence = fence;
+        this.shareRequest = shareRequest;
     }
     /**
      * @param {boolean} wait
@@ -147,12 +150,12 @@ export class RecoveryDriver {
      */
     patch(streams, queue = {}) {
         try {
-            const committed = this.storage[patchMemory]?.(this.scope, streams, queue);
+            const committed = this.storage[patchMemory]?.(this.scope, streams, queue, this.shareRequest);
             if (committed === true)
                 return true;
             if (committed === false)
                 return this.fenced();
-            return this.storage.patch(this.scope, streams, queue).then(ok => ok || this.fenced(), error => this.failed(error));
+            return Promise.resolve(this.storage.patch(this.scope, streams, queue)).then(ok => ok || this.fenced(), error => this.failed(error));
         }
         catch (error) {
             return this.failed(error);

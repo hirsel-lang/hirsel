@@ -657,6 +657,38 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
     assert.deepEqual(h.server.sent.filter(frame=>frame.tag==='Window').map(frame=>frame.values[1].calls),[1,0]);
     h.server.check();
   };
+  tests.ordered_refill_carries_the_settled_cursor=async()=>{
+    const h=await setup(undefined,{prepare:server=>{server.windowCalls=2;}});
+    await ready(h);
+    const invoke=n=>h.client.call(want,bytes(n),x=>x);
+    const answers=[invoke(1),invoke(2),invoke(3)];
+    await Promise.all(answers.map(call=>call.stored));
+    await settle();
+    assert.equal(h.server.calls.length,2);
+    const {socket,frame:{stream}}=h.server.calls[0];
+    h.server.pauseCredit=true;
+    const sent=h.server.sent.length;
+    let fourth;
+    const refill=answers[0].then(()=>{fourth=invoke(4);return fourth.stored;});
+    h.server.answer(socket,stream,0n,returned(1));
+    await refill;
+    await settle();
+    assert.deepEqual(h.server.sent.slice(sent).filter(frame=>frame.tag==='Window'),[]);
+    h.server.pauseCredit=false;
+    h.server.allocate(socket);
+    await settle();
+    const call=h.server.sent.slice(sent).find(frame=>frame.tag==='Call');
+    assert.deepEqual(call.values[0].map(start=>start.values[1].position),[2n]);
+    assert.deepEqual(call.values[1],[{handle:h.server.calls[0].frame.handle,epoch:h.server.calls[0].frame.epoch,through:0n}]);
+    for(let i=1;i<4;i++){
+      h.server.answer(socket,stream,BigInt(i),returned(i+1));
+      await settle();
+    }
+    assert.deepEqual(await Promise.all([...answers,fourth]),[1,2,3,4].map(returned));
+    const tail=h.server.sent.findLast(frame=>frame.tag==='Window'&&frame.values[4].length);
+    assert.equal(tail.values[4][0].through,3n);
+    h.server.check();
+  };
   tests.pipelined_credit_updates_share_one_call_frame=async()=>{
     const compute={...want,recovery:{tag:'None'}};
     const h=await setup(new Memory(),{wants:[compute],kinds:['compute'],prepare:server=>{server.windowCalls=2;}});

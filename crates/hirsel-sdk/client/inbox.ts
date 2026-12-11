@@ -1,41 +1,57 @@
 import type {Codec} from './protocol/codec.js';
-import {Frame, type Done} from './protocol/frame.js';
+import {Frame, type Done, type QueueReply} from './protocol/frame.js';
 
 type Incoming = {attempt: number; data: unknown[]; bytes: bigint; drain(): Promise<void>};
 type Batch = Extract<Frame, {tag: 'Batch'}>;
 interface Receive {
   schedule: (drain: () => Promise<void>) => void;
-  frame: (frame: Frame) => Promise<void>;
+  frame: (frame: Frame) => Promise<void> | undefined;
   settle: (frames: readonly Batch[]) => Promise<void>;
   invalid: () => Promise<void>;
   capacity: (bytes: bigint) => void;
 }
 
 function decodeReplyBatch(bytes: Uint8Array): Batch | undefined {
-  // Batch with no subscription groups, all stored replies Returned, and no local replies.
+  // Batch with only Returned replies from one kind of stored call.
   if (bytes.byteLength < 40 || bytes[0] !== 6) return;
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const by = view.getUint32(12, true);
   if (view.getUint32(0, true) !== 6 || by > 1 || view.getUint32(24, true) !== 0) return;
-  const count = view.getUint32(28, true), end = bytes.byteLength - 8;
-  if (!count || count > (end - 32) / 32 || view.getUint32(end, true) !== 0 || view.getUint32(end + 4, true) !== 0) return;
-  const done: Done[] = [];
-  let at = 32;
+  const legacy = view.getUint32(28, true);
+  const end = bytes.byteLength - (legacy ? 8 : 0);
+  if (legacy ? view.getUint32(end, true) !== 0 || view.getUint32(end + 4, true) !== 0 : view.getUint32(32, true) !== 0) return;
+  const count = legacy || view.getUint32(36, true), header = legacy ? 32 : 44;
+  const done: Done[] = [], ordered: QueueReply[] = [];
+  let at = legacy ? 32 : 40;
+  if (!count || count > (end - at) / header) return;
   for (let i = 0; i < count; i++) {
-    if (at > end - 32 || view.getUint32(at + 24, true) !== 0) return;
-    const length = view.getUint32(at + 28, true), next = at + 32 + length;
+    if (at > end - header || view.getUint32(at + header - 8, true) !== 0) return;
+    if (!legacy && view.getUint32(at + 32, true) !== 0) return;
+    const length = view.getUint32(at + header - 4, true), next = at + header + length;
     if (next > end) return;
-    const stream = {t: view.getBigUint64(at, true), n: view.getBigUint64(at + 8, true)};
     // A user-supplied result decoder can inspect or transfer its entire backing buffer.
     // Parse in place, then isolate only the payload that crosses that boundary.
-    const value = new Uint8Array(length);
-    value.set(bytes.subarray(at + 32, next));
-    done.push({stream, p: view.getBigUint64(at + 16, true),
-      outcome: {tag: 'Returned', value}});
+    const outcome = {tag: 'Returned' as const, value: new Uint8Array(length)};
+    outcome.value.set(bytes.subarray(at + header, next));
+    if (legacy) done.push({stream: {t: view.getBigUint64(at, true), n: view.getBigUint64(at + 8, true)},
+      p: view.getBigUint64(at + 16, true), outcome});
+    else ordered.push({send_id: view.getBigUint64(at, true), handle: view.getBigUint64(at + 8, true),
+      epoch: view.getBigUint64(at + 16, true), position: view.getBigUint64(at + 24, true),
+      result: {tag: 'Decided', value: outcome}});
     at = next;
   }
   if (at === end) return {tag: 'Batch', values: [view.getBigUint64(4, true),
-    {tag: by === 0 ? 'Holder' : 'Reader'}, view.getBigUint64(16, true), [], done, [], []]};
+    {tag: by === 0 ? 'Holder' : 'Reader'}, view.getBigUint64(16, true), [], done, [], ordered]};
+}
+
+function decodeCredit(bytes: Uint8Array): Extract<Frame, {tag: 'Credit'}> | undefined {
+  if (bytes.byteLength !== 40 || bytes[0] !== 13) return;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (view.getUint32(0, true) !== 13) return;
+  return {tag: 'Credit', values: [view.getBigUint64(4, true), {
+    calls: view.getBigUint64(12, true), byte_count: view.getBigUint64(20, true),
+    share_calls: view.getUint32(28, true), share_bytes: view.getBigUint64(32, true),
+  }]};
 }
 
 // A host command seals the current read-ahead group.
@@ -95,7 +111,7 @@ export class Inbox {
       try {
         if (!(message instanceof ArrayBuffer) && !(message instanceof Uint8Array)) throw new Error('binary Frame required');
         const bytes = message instanceof Uint8Array ? message : new Uint8Array(message);
-        frame = (codec === Frame ? decodeReplyBatch(bytes) : undefined) ?? codec.decode(bytes);
+        frame = (codec === Frame ? decodeReplyBatch(bytes) ?? decodeCredit(bytes) : undefined) ?? codec.decode(bytes);
       } catch {
         if (adjacent.length) await receive.settle(adjacent);
         await receive.invalid();
@@ -114,7 +130,8 @@ export class Inbox {
         adjacent.push(frame);
       } else {
         if (adjacent.length) { await receive.settle(adjacent); adjacent.length = 0; }
-        await receive.frame(frame);
+        const handled = receive.frame(frame);
+        if (handled) await handled;
       }
     }
     if (adjacent.length) await receive.settle(adjacent);
