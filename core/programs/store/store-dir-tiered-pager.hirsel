@@ -1,0 +1,499 @@
+// Local Directory Tiered pager and direct miss servicing (zero s3@1 / object_writer reach).
+
+// STORE-SPEC §13.8 "Pager floor" for a local Directory store (no S3 range
+// batches and no objects cache): TIERED_GET_STREAMS tile read buffers plus
+// the one serial Zstd1 decode slot.
+pub fn directory_pager_floor() -> u64 {
+    TIERED_GET_STREAMS * 2 * TIERED_GET_MIN + manifest.zstd1_decoder_bytes()
+}
+
+pub fn checked_tiered_pager_bounds(
+    path: String,
+    demand: TieredPagerTarget,
+    expected: format.TieredFrameId,
+) -> Result[(), types.Failure] {
+    let expected_class = if expected.kind == 0x0021 {
+        3u8
+    } else {
+        4u8
+    }
+    if demand.inventory.class != expected_class
+        || expected.stamp == 0
+        || expected.stamp >= demand.next_stamp {
+        return Error(format.disk_fault(path, expected.offset, Malformed))
+    }
+    let Some(maximum) = manifest.disk_kind_limit(expected.kind) else {
+        fail("store: unknown Tiered frame kind")
+    }
+    if expected.logical > maximum || expected.wire > expected.logical {
+        return Error(format.disk_fault(path, expected.offset, Checksum))
+    }
+    let data_end = demand.inventory.index
+    let width = 16 + expected.wire
+    if expected.offset < 72 || expected.offset >= data_end {
+        return Error(format.disk_fault(path, expected.offset, Dangling(expected.stamp)))
+    }
+    if width > data_end - expected.offset {
+        return Error(format.disk_fault(path, expected.offset, Checksum))
+    }
+    Ok(())
+}
+
+pub fn checked_local_tiered_pager_target(
+    demand: TieredPagerTarget,
+) -> Result[(String, format.TieredFrameId), types.Failure] {
+    let expected = format.tiered_frame_id(demand.edge)
+    let path = manifest.paged_pack_path(expected.pack)?
+    checked_tiered_pager_bounds(path, demand, expected)?
+    Ok((take path, expected))
+}
+
+pub fn index_width(path: String, request: TieredIndexRequest) -> Result[u64, types.Failure] {
+    let pack = request.listed.inventory
+    let at = request.offset
+    if (pack.class != 3 && pack.class != 4)
+        || at < pack.index
+        || at >= pack.payload_bytes
+        || pack.payload_bytes - at < 16 {
+        return Error(format.disk_fault(path, at, Malformed))
+    }
+    Ok(order.min(format.PACK_INDEX_LIMIT + 16, pack.payload_bytes - at))
+}
+
+pub fn finish_index_frame(take raw: Bytes, end: u64) -> Result[Arc[Bytes], types.Failure] {
+    let mut wire = take raw
+    list.truncate(mut wire, end)
+    let mut pin_bytes_owner = manifest.disk_allocation(
+        fn() -> Result[Arc[Bytes], types.Failure] {
+            Ok(arc.new(list.new()))
+        },
+    )?
+    let installed = arc.with_unique(
+        mut pin_bytes_owner,
+        scoped fn(mut payload: Bytes) {
+            payload = replace(mut wire, list.new())
+        },
+    )
+    let _ = option.unwrap(installed)
+    Ok(take pin_bytes_owner)
+}
+
+pub fn read_local_index_frame(
+    dir: Dir,
+    owner: types.StoreKey,
+    request: TieredIndexRequest,
+) -> Result[Arc[Bytes], types.Failure] waits {
+    let path = manifest.paged_pack_path(request.pack)?
+    let width = index_width(path, request)?
+    let at = request.offset
+    let mut opened = match host.open(dir, path, Read) {
+        Ok(take fd) => take fd,
+        Error(NotFound) => return Error(format.disk_fault(path, at, Absent)),
+        Error(problem) => return Error(Io(problem)),
+    }
+    let obtained = manifest.read_disk_bytes(mut opened, path, at, width)
+    manifest.disk_io(host.close(take opened))?
+    let wire = obtained?
+    let end = checked_tiered_index(path, owner, request.pack, at, width, wire)?
+    finish_index_frame(take wire, end)
+}
+
+type DirectoryTieredPagerStart: send {
+    store: types.StoreKey,
+    opened: u64,
+    dir: Dir,
+    inbox: Receiver[PagerCommand],
+    wake: Receiver[()],
+    writer: Receiver[PagerCommand],
+    notices: Sender[()],
+    shared_bytes: u64,
+}
+
+pub fn start_directory_tiered_pager_link(
+    tasks: Tasks,
+    owner: types.StoreKey,
+    opened: u64,
+    dir: Dir,
+    funding: TieredPagerFunding,
+) -> Result[TieredPagerLink, types.Failure] {
+    let Some(shared) = int.checked_sub(funding.cache_bytes, funding.writer_pin_bytes) else {
+        return Error(Missing("cache_bytes"))
+    }
+    let Some(task_limit) = pager_task_grant(funding) else {
+        return Error(Missing("cache_bytes"))
+    }
+    let (
+        take requests,
+        take incoming,
+        take wake,
+    ) = manifest.disk_allocation(
+        scoped fn() -> Result[(PagerPort, Receiver[PagerCommand], Receiver[()]), types.Failure] {
+            Ok(pager_channel(funding.queue_slots))
+        },
+    )?
+    let (
+        take writer,
+        take writer_slot,
+    ) = manifest.disk_allocation(
+        scoped fn() -> Result[(Sender[PagerCommand], Receiver[PagerCommand]), types.Failure] {
+            Ok(channel.new(1))
+        },
+    )?
+    let (
+        take notify,
+        take notices,
+    ) = manifest.disk_allocation(
+        scoped fn() -> Result[(Sender[()], Receiver[()]), types.Failure] {
+            Ok(channel.new(1))
+        },
+    )?
+    let launch = DirectoryTieredPagerStart(
+        store: owner,
+        opened: opened,
+        dir: dir,
+        inbox: take incoming,
+        wake: take wake,
+        writer: take writer_slot,
+        notices: take notify,
+        shared_bytes: shared,
+    )
+    match task.try_spawn(tasks, bytes task_limit, take launch, run_directory_tiered_pager) {
+        Ok(
+            take worker,
+        ) => Ok(TieredPagerLink(
+            writer: PagerPort(inbox: take writer, bell: channel.sender(requests.bell)),
+            requests: take requests,
+            notices: take notices,
+            worker: take worker,
+        )),
+        Error((problem, _)) => Error(Full(Allocation(problem))),
+    }
+}
+
+fn run_directory_tiered_pager(take launch: DirectoryTieredPagerStart) waits {
+    let DirectoryTieredPagerStart(
+        store: owner,
+        opened: opened,
+        dir: dir,
+        inbox: take incoming,
+        wake: take wake,
+        writer: take writer,
+        notices: take notify,
+        shared_bytes: shared,
+    ) = take launch
+    let mut private_cache = new_tiered_cache(shared)
+    // Unbounded: serves until the last port closes and accepted reads finish.
+    loop forever {
+        if let Ok((take command, _)) = channel.try_receive(writer) {
+            dir_tiered_pager_handle(dir, mut private_cache, owner, opened, take command)
+            // try_send-drop-ok: capacity-1 doorbell; a full bell already signals completion
+            let _ = channel.try_send(notify, ())
+        }
+        match channel.try_receive(incoming) {
+            Ok((take command, _)) => {
+                dir_tiered_pager_handle(dir, mut private_cache, owner, opened, take command)
+                continue
+            },
+            Error(Closed) => break,
+            Error(Empty) => (),
+        }
+        if let Error(_) = channel.receive(wake) {
+            break
+        }
+    }
+}
+
+fn dir_tiered_pager_handle(
+    dir: Dir,
+    mut private_cache: TieredCache,
+    owner: types.StoreKey,
+    opened: u64,
+    take command: TieredPagerMessage,
+) waits {
+    match take command {
+        PagerRead(demand, answer) => {
+            let delivered = dir_tiered_pager_frame(dir, mut private_cache, owner, demand)
+            let _ = channel.send(answer, take delivered)
+        },
+        PagerPoint(demand, answer) => {
+            let delivered = dir_tiered_pager_point(dir, mut private_cache, owner, demand)
+            // try_send-drop-ok: requester-owned reply; a bounced value runs cleanup
+            let _ = channel.try_send(answer, take delivered)
+        },
+        PagerReserve(amount, answer) => {
+            let reserved = tiered_cache_reserve_reader(
+                mut private_cache,
+                TieredReaderGrant(store: owner, opened: opened, pin_bytes: amount),
+            )
+            // try_send-drop-ok: requester-owned reply; a bounced value runs cleanup
+            let _ = channel.try_send(answer, take reserved)
+        },
+        PagerIndex(request, answer) => {
+            let delivered = read_local_index_frame(dir, owner, request)
+            let _ = channel.send(answer, take delivered)
+        },
+        PagerWitness(_, answer) => {
+            // try_send-drop-ok: requester-owned reply; failure means it gave up
+            let _ = channel.try_send(answer, Error(Foreign))
+        },
+        PagerFill(_, _) => (),
+        PagerWarm(answer) => {
+            // try_send-drop-ok: requester-owned reply; a bounced value runs cleanup
+            let _ = channel.try_send(answer, None)
+        },
+        PagerWarmup(take answer) => {
+            // try_send-drop-ok: requester-owned reply; failure means it gave up
+            let _ = channel.try_send(answer, Warmup(packs: 0, requested: 0, skipped: 0))
+        },
+    }
+}
+
+pub fn dir_tiered_pager_point(
+    dir: Dir,
+    mut private_cache: TieredCache,
+    owner: types.StoreKey,
+    demand: TieredPointDemand,
+) -> Result[TieredPointDelivery, types.Failure] waits {
+    let loaded = private_cache.loads
+    let mut walk = point_walk(demand)?
+    // Unbounded: every path advances one level per round.
+    while list.len(walk.walking) != 0 forever {
+        let edges = point_path_edges(mut walk)?
+        let read = dir_tiered_pager_read_edges(dir, mut private_cache, owner, demand, edges)?
+        point_follow(mut walk, demand, take read)?
+    }
+    let edges = point_value_edges(mut walk, demand)?
+    let read = if list.len(edges) == 0 {
+        list.new()
+    } else {
+        match dir_tiered_pager_read_edges(dir, mut private_cache, owner, demand, edges) {
+            Ok(take ready) => take ready,
+            Error(take problem) => {
+                if list.len(walk.later) == 0 {
+                    return Error(take problem)
+                }
+                walk.later = list.new()
+                dir_tiered_pager_read_edges(dir, mut private_cache, owner, demand, walk.wanted)?
+            },
+        }
+    }
+    point_finish(mut walk, demand, take read, private_cache.loads - loaded)
+}
+
+fn dir_tiered_pager_read_edges(
+    dir: Dir,
+    mut pager_cache: TieredCache,
+    owner: types.StoreKey,
+    demand: TieredPointDemand,
+    edges: List[format.TieredTarget],
+) -> Result[List[Result[Arc[format.TieredFrame], types.Failure]], types.Failure] waits {
+    if list.len(edges) > 1 {
+        return dir_tiered_pager_local_batch(dir, mut pager_cache, owner, demand, edges)
+    }
+    let mut fetched: List[Result[Arc[format.TieredFrame], types.Failure]] = list.new()
+    types.capacity(list.try_reserve(mut fetched, list.len(edges)))?
+    for edge in edges {
+        let target = tiered_pager_demand_target(demand, edge)
+        let delivered = match take target {
+            Ok(ready) => dir_tiered_pager_frame(dir, mut pager_cache, owner, ready),
+            Error(take problem) => Error(take problem),
+        }
+        list.push(mut fetched, take delivered)
+    }
+    Ok(take fetched)
+}
+
+fn dir_tiered_pager_local_batch(
+    dir: Dir,
+    mut pager_cache: TieredCache,
+    owner: types.StoreKey,
+    demand: TieredPointDemand,
+    edges: List[format.TieredTarget],
+) -> Result[List[Result[Arc[format.TieredFrame], types.Failure]], types.Failure] waits {
+    let width = list.len(edges)
+    let mut fetched: List[Result[Arc[format.TieredFrame], types.Failure]] = list.new()
+    types.capacity(list.try_reserve(mut fetched, width))?
+    let mut groups: Map[u64, (u64, u64)] = map.new()
+    let mut opened: List[Option[Result[HostFile, IoError]]] = list.new()
+    for slot in 0 .. width {
+        let seq = format.tiered_frame_id(edges[slot]).pack
+        let assigned = map.update(
+            mut groups,
+            seq,
+            scoped fn(mut group: (u64, u64)) {
+                group = (group.0, slot)
+            },
+        )
+        if let None = assigned {
+            types.capacity(map.try_reserve(mut groups, 1))?
+            types.capacity(list.try_reserve(mut opened, 1))?
+            map.insert(mut groups, seq, (list.len(opened), slot))
+            list.push(mut opened, None)
+        }
+    }
+    for slot in 0 .. width {
+        let edge = view edges[slot]
+        let (index, end) = option.unwrap(map.get(groups, format.tiered_frame_id(edge).pack))
+        let last = slot == end
+        let mut delivered = match tiered_pager_demand_target(demand, edge) {
+            Ok(
+                target,
+            ) => dir_tiered_pager_frame_with_pack(
+                dir,
+                mut pager_cache,
+                owner,
+                target,
+                mut opened[index],
+                last,
+            ),
+            Error(take problem) => Error(take problem),
+        }
+        if last {
+            let closed = dir_tiered_pager_close_local_pack(mut opened[index])
+            if let Error(take problem) = take closed {
+                if let Ok(_) = delivered {
+                    delivered = Error(take problem)
+                }
+            }
+        }
+        list.push(mut fetched, take delivered)
+    }
+    Ok(take fetched)
+}
+
+fn dir_tiered_pager_frame(
+    dir: Dir,
+    mut private_cache: TieredCache,
+    owner: types.StoreKey,
+    demand: TieredPagerTarget,
+) -> Result[Arc[format.TieredFrame], types.Failure] waits {
+    let mut opened: Option[Result[HostFile, IoError]] = None
+    dir_tiered_pager_frame_with_pack(dir, mut private_cache, owner, demand, mut opened, true)
+}
+
+fn dir_tiered_pager_frame_with_pack(
+    dir: Dir,
+    mut private_cache: TieredCache,
+    owner: types.StoreKey,
+    demand: TieredPagerTarget,
+    mut opened: Option[Result[HostFile, IoError]],
+    last: bool,
+) -> Result[Arc[format.TieredFrame], types.Failure] waits {
+    let (take path, expected) = checked_local_tiered_pager_target(demand)?
+    if let Some(
+        take found,
+    ) = lookup_pack_frame(mut private_cache, demand.object, path, demand.edge)? {
+        return Ok(take found)
+    }
+    let raw = dir_tiered_pager_local_bytes(mut opened, dir, path, expected, last)?
+    let page = manifest.read_tiered_frame(
+        path,
+        owner,
+        demand.edge,
+        raw,
+        expected.offset,
+        demand.next_stamp,
+        mut private_cache.zstd,
+    )?
+    let _ = admit_pack_frame(mut private_cache, demand.object, page)
+    Ok(take page)
+}
+
+fn dir_tiered_pager_local_bytes(
+    mut opened: Option[Result[HostFile, IoError]],
+    dir: Dir,
+    path: String,
+    expected: format.TieredFrameId,
+    last: bool,
+) -> Result[Bytes, types.Failure] waits {
+    if let None = opened {
+        opened = Some(host.open(dir, path, Read))
+    }
+    let obtained = match opened {
+        Some(
+            Ok(mut file),
+        ) => manifest.read_disk_bytes(mut file, path, expected.offset, 16 + expected.wire),
+        Some(
+            Error(NotFound),
+        ) => Error(format.disk_fault(path, expected.offset, Dangling(expected.stamp))),
+        Some(Error(problem)) => Error(Io(problem)),
+        None => fail("store: no outcome for a local pack open"),
+    }
+    if last {
+        dir_tiered_pager_close_local_pack(mut opened)?
+    }
+    obtained
+}
+
+fn dir_tiered_pager_close_local_pack(
+    mut opened: Option[Result[HostFile, IoError]],
+) -> Result[(), types.Failure] waits {
+    if let Some(Ok(take file)) = replace(mut opened, None) {
+        return manifest.disk_io(host.close(take file))
+    }
+    Ok(())
+}
+
+// Delivers a latched miss's batch into the pin map, in the order the batch
+// names it. A target whose delivery failed once fails the read or call when
+// an attempt demands it again.
+pub fn serve_tiered_miss(
+    source: TieredPageSource,
+    root: TieredPinRoot,
+    state: TieredTouchSet,
+    sought: Bytes,
+    direction: TieredDirection,
+    take grant: Option[Arc[TieredReaderGrant]],
+    mut pins: TieredPins,
+    mut pending: Option[(format.TieredTarget, types.Failure)],
+) -> Result[(), types.Failure] waits {
+    serve_tiered_miss_with(
+        page_backend(source),
+        source.packs,
+        source.next_stamp,
+        source.deadline,
+        root,
+        state,
+        sought,
+        direction,
+        take grant,
+        mut pins,
+        mut pending,
+    )
+}
+
+pub fn serve_tiered_miss_with(
+    backend: TieredPageBackend,
+    packs: std.omap.OMap[u64, pages.TieredPagerPack],
+    next_stamp: u64,
+    deadline: u64,
+    root: TieredPinRoot,
+    state: TieredTouchSet,
+    sought: Bytes,
+    direction: TieredDirection,
+    take grant: Option[Arc[TieredReaderGrant]],
+    mut pins: TieredPins,
+    mut pending: Option[(format.TieredTarget, types.Failure)],
+) -> Result[(), types.Failure] waits {
+    let demand = tiered_miss_demand_raw(
+        packs,
+        next_stamp,
+        deadline,
+        state,
+        sought,
+        direction,
+        take grant,
+        mut pending,
+    )?
+    let delivered = match backend {
+        NoPager => return Error(Io(Closed)),
+        PagerTask(requests) => tiered_point_delivery(requests, take demand)?,
+        PagerDirect(d, owner) => {
+            let mut local_cache = new_tiered_cache(0)
+            dir_tiered_pager_point(d, mut local_cache, owner, demand)?
+        },
+        PagerDirectObjects(reach, op_ms, ops) => (ops.point_read)(reach, op_ms, demand)?,
+    }
+    let _ = tiered_install_delivery(take delivered, root, state.stamps, mut pins, mut pending)?
+    Ok(())
+}

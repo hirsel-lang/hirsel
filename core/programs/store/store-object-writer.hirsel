@@ -173,56 +173,312 @@ type DiskState {
     lazy_index_cache: Option[Arc[pages.CheckpointCache]],
     hydrated_holders: Latest[Map[u64, Arc[page_layout.Page]]],
     reader_holds: ReaderHolds,
-    backend: Backend,
+    dir: Option[journal.DirJournalState],
+    object: Option[ObjectBackend],
     tasks: Tasks,
     tiered: pager.DiskPagerState,
     journal_zstd: manifest.JournalZstdEncoder
 }
 
-fn log_directory(db: Db) -> Result[Dir, Error] {
-    let Some(d) = disk_directory(disk_state(db)) else {
-        return Error(Unsupported(1))
+fn object_sender(state: DiskState) -> View[Sender[object_writer.JournalMsg]] in state {
+    match state.object {
+        Some(obj) => object_writer.sender(obj.state),
+        None => fail("store: an Object journal is required"),
     }
-    Ok(d)
 }
 
-fn object_writer_healthy(db: Db) -> Result[(), Error] {
-    if let Some(connection) = db.disk {
-        if let ObjectBackend(writer) = connection.backend {
-            return failure_result_from_rep(object_writer.healthy(writer))
+fn object_state(db: Db) -> View[object_writer.ObjectWriterState] in db {
+    match disk_state(db).object {
+        Some(obj) => view obj.state,
+        None => fail("object writer state required"),
+    }
+}
+
+fn object_ops_barrier(writer: object_writer.ObjectWriterState) waits {
+    let _ = channel.send(object_writer.sender(writer), Barrier)
+}
+
+fn object_ops_send_barrier(writer: object_writer.ObjectWriterState) -> Result[(), ()] waits {
+    match channel.send(object_writer.sender(writer), Barrier) {
+        Ok(()) => Ok(()),
+        Error(_) => Error(()),
+    }
+}
+
+fn object_ops_receive_written(
+    queue: object_writer.ObjectWriterState,
+) -> Result[journal.WriteNotice, ReceiveError] waits {
+    match channel.receive(object_writer.write_notices(queue)) {
+        Ok(notice) => Ok(notice),
+        Error(_) => Error(Closed),
+    }
+}
+
+fn object_ops_try_receive_written(
+    queue: object_writer.ObjectWriterState,
+) -> Result[journal.WriteNotice, ReceiveError] {
+    channel.try_receive(object_writer.write_notices(queue))
+}
+
+fn object_ops_requeue_written(queue: object_writer.ObjectWriterState, notice: journal.WriteNotice) {
+    // try_send-drop-ok: refills the slot the caller's take just freed
+    let _ = channel.try_send(object_writer.write_notice_sender(queue), notice)
+}
+
+fn object_ops_try_receive_ack(
+    queue: object_writer.ObjectWriterState,
+) -> Result[JournalAck, ReceiveError] {
+    match channel.try_receive(object_writer.ack_receiver(queue)) {
+        Ok(take ack) => Ok(ObjectAck(take ack)),
+        Error(e) => Error(e),
+    }
+}
+
+fn object_ops_receive_ack(queue: object_writer.ObjectWriterState) -> JournalAck waits {
+    match channel.receive(object_writer.ack_receiver(queue)) {
+        Ok(take ack) => ObjectAck(take ack),
+        Error(_) => Broken(Closed),
+    }
+}
+
+fn object_ops_sync_notices(mut writer: object_writer.ObjectWriterState) -> Option[SyncNotices] {
+    match object_writer.sync_notices(mut writer) {
+        Some(take rx) => Some(ChannelSync(take rx)),
+        None => None,
+    }
+}
+
+fn object_ops_send_frame(
+    writer: object_writer.ObjectWriterState,
+    take bytes_out: Bytes,
+    seq: u64,
+    take room: Option[object_writer.EntryRoom],
+) -> bool waits {
+    match channel.send(object_writer.sender(writer), Frame(take bytes_out, seq, take room)) {
+        Ok(()) => false,
+        Error(_) => true,
+    }
+}
+
+fn object_ops_pager_floor_funded(
+    o: OpenPlan,
+    writer: object_writer.ObjectWriterState,
+) -> Result[(), Error] {
+    pager_floor_funded(o, cache_capacity(object_writer.cache_grant(writer)))
+}
+
+fn object_ops_sender_clone(
+    writer: object_writer.ObjectWriterState,
+) -> Sender[object_writer.JournalMsg] {
+    channel.sender(object_writer.sender(writer))
+}
+
+fn object_ops_locator_pack(
+    writer: object_writer.ObjectWriterState,
+    seq: u64,
+) -> Option[pages.PackRef] {
+    match map.get(history.locator_rows(object_writer.object_locator(writer)), seq) {
+        Some(item) => Some(clone(item)),
+        None => None,
+    }
+}
+
+fn object_ops_recovered_tiered_inventory(
+    writer: object_writer.ObjectWriterState,
+    locations: manifest.PageLocations,
+    generation: u64,
+    next_stamp: u64,
+) -> Result[Arc[pages.TieredReadInventory], types.Failure] {
+    history.recovered_tiered_inventory(
+        locations,
+        Some(object_writer.object_locator(writer)),
+        generation,
+        next_stamp,
+    )
+}
+
+fn object_ops_close_attached(mut db: Db, parks: bool, has_sealed: bool) -> Result[(), Error] waits {
+    if parks {
+        let cut = if has_sealed {
+            object_park_cut(mut db)
+        } else {
+            Ok(())
         }
+        match take cut {
+            Ok(()) => object_stream_close(mut db, true),
+            Error(take e) => Error(take e),
+        }
+    } else if has_sealed {
+        object_cut_close(mut db)
+    } else {
+        object_stream_close(mut db, false)
+    }
+}
+
+fn object_ops_cut_state(
+    mut db: Db,
+    take delta: HolderDelta,
+    target: Option[manifest.TargetLimits],
+    pack_bytes: u64,
+    limit: u64,
+) -> Result[Ticket, Error] waits {
+    object_cut_state(mut db, take delta, seal_page_manifest_file, target, pack_bytes, limit)
+}
+
+fn object_ops_install_chunks(
+    mut db: Db,
+    writes: List[Arc[format.DirectWrite]],
+) -> Result[(), Error] waits {
+    let (take paused, take resume) = take_object_journal_with(mut db, true)?
+    let mut lane = take paused
+    let deadline = object_writer.paused_deadline(lane)
+    let result = install_object_chunks(mut lane, writes, deadline)
+    failure_result_from_rep(object_writer.return_object_journal(take lane, resume))?
+    if let Error(take failure) = take result {
+        // The journal has received no introducing frame. Advance the
+        // reclaim frontier even if this is the last call on the holder.
+        let _ = cut_install(mut db, NoHolderChange)?
+        return Error(failure_from_rep(take failure))
     }
     Ok(())
 }
 
-fn object_writer_open(db: Db) -> bool {
-    if let Some(connection) = db.disk {
-        if let ObjectBackend(_) = connection.backend {
-            return true
+fn object_ops_start_residency_pager(
+    mut db: Db,
+    take locate: Option[Arc[pages.TieredReadInventory]],
+) -> Result[pager.TieredPagerLink, Error] {
+    let state = disk_state(db)
+    let o = state.options
+    let Some((place, reach, ms)) = view state.scrub_reader else {
+        fail("Bucket writer owns a read opener")
+    }
+    let home = clone(reach.home)
+    let source: pager.TieredPagerSource = disk_allocation(
+        scoped fn() -> Result[pager.TieredPagerSource, Error] {
+            Ok(PagerBucket(
+                s3.share_opener(place),
+                s3.share_opener(reach.opener),
+                db.clock,
+                ms,
+                object_writer.cache_grant(object_state(db)),
+            ))
+        },
+    )?
+    let funding = writer_pager_funding(o)
+    failure_result_from_rep(object_writer.start_tiered_pager_link(
+        state.tasks,
+        store_key_to_rep(db.store),
+        state.open,
+        take source,
+        take home,
+        take locate,
+        funding,
+    ))
+}
+
+fn object_ops_levels(writer: object_writer.ObjectWriterState) -> List[String] {
+    clone(object_writer.levels(writer))
+}
+
+fn object_ops_has_level(writer: object_writer.ObjectWriterState, name: String) -> bool {
+    list.contains(object_writer.levels(writer), name)
+}
+
+fn object_ops_durable_at(mut db: Db, receipt: Ticket, requested: Level) -> Result[(), Error] waits {
+    let level_total = list.len(object_writer.levels(object_state(db)))
+    for slot_index in 0 .. level_total {
+        if requested.name == object_writer.levels(object_state(db))[slot_index] {
+            if slot_index + 1 == level_total {
+                return durable(mut db, receipt)
+            }
+            return durable_weak(mut db, receipt, slot_index)
         }
     }
-    false
+    Error(NoLevel(string.from(requested.name)))
 }
 
-fn object_state(db: Db) -> View[object_writer.ObjectWriterState] in db {
-    match disk_state(db).backend {
-        ObjectBackend(w) => view w,
-        DirBackend(_) => fail("object writer state required"),
+fn object_ops_scrub_open(
+    reach: pager.PackReach,
+    ms: u64,
+    ref: pages.PackRef,
+    class: u8,
+    mut spent: u64,
+) -> Result[(String, format.JournalInput, format.DiskContext, ScrubRead), Error] waits {
+    let key = failure_result_from_rep(pager.reach_key(reach, ref))?
+    let object_input = format.object_scrub_input(
+        s3.share_opener(reach.opener),
+        ms,
+        ref.len,
+        ref.digest,
+        failure_result_from_rep(manifest.disk_read_buffer(65536))?,
+    )
+    scrub_object_header(take key, take object_input, ref, class, mut spent)
+}
+
+fn object_ops_scrub_reader(state: DiskState) -> Option[ObjectScrubReader] {
+    match state.scrub_reader {
+        Some(
+            (_, reach, ms),
+        ) => Some(ObjectScrubReader(
+            reach: pager.share_pack_reach(reach),
+            op_ms: ms,
+            open_header: object_ops_scrub_open,
+        )),
+        None => None,
     }
 }
 
-fn cut_locator(db: Db) -> Option[View[history.HistoryLocator]] in db {
-    match disk_state(db).backend {
-        ObjectBackend(writer) => Some(object_writer.object_locator(writer)),
-        DirBackend(_) => None,
-    }
-}
-
-fn object_cut_due(db: Db) -> bool {
-    if let ObjectBackend(writer) = disk_state(db).backend {
-        return object_writer.entries(writer) >= disk_state(db).options.checkpoint_entries
-    }
-    false
+fn object_backend_ops() -> ObjectBackendOps {
+    ObjectBackendOps(
+        segment_seq: object_writer.segment_seq,
+        segment_end: object_writer.segment_end,
+        advance_offset: object_writer.advance_offset,
+        read_accounting: object_writer.read_accounting,
+        write_accounting: object_writer.write_accounting,
+        barrier: object_ops_barrier,
+        send_barrier: object_ops_send_barrier,
+        receive_written: object_ops_receive_written,
+        try_receive_written: object_ops_try_receive_written,
+        requeue_written: object_ops_requeue_written,
+        try_receive_ack: object_ops_try_receive_ack,
+        receive_ack: object_ops_receive_ack,
+        sync_notices: object_ops_sync_notices,
+        entry_room: object_writer.entry_room,
+        send_frame: object_ops_send_frame,
+        note_ack: object_writer.note_ack,
+        latch_failure: object_writer.latch_failure,
+        healthy: object_writer.healthy,
+        health: object_writer.health,
+        journal_owed: object_writer.journal_owed,
+        take_unhealthy_receiver: object_writer.take_unhealthy_receiver,
+        restore_unhealthy_receiver: object_writer.restore_unhealthy_receiver,
+        set_unhealthy_watch: object_writer.set_unhealthy_watch,
+        entries: object_writer.entries,
+        attached_writer: object_writer.attached_writer,
+        attachment: object_writer.attachment,
+        direct_seal_authority: object_writer.direct_seal_authority,
+        installed_checkpoint: object_writer.installed_checkpoint,
+        pager_floor_funded: object_ops_pager_floor_funded,
+        sender_clone: object_ops_sender_clone,
+        break_handoff: object_writer.break_handoff,
+        set_export_lifetime: object_writer.set_export_lifetime,
+        locator_pack: object_ops_locator_pack,
+        recovered_tiered_inventory: object_ops_recovered_tiered_inventory,
+        close_attached: object_ops_close_attached,
+        close_worker: object_writer.close_worker,
+        cut_state: object_ops_cut_state,
+        skip_fence: object_skip_fence,
+        install_chunks: object_ops_install_chunks,
+        start_residency_pager: object_ops_start_residency_pager,
+        begin_export_copy: begin_object_export_copy,
+        advance_export: advance_object_export,
+        levels: object_ops_levels,
+        has_level: object_ops_has_level,
+        durable_at: object_ops_durable_at,
+        scrub_reader: object_ops_scrub_reader,
+        teardown_check: teardown_check_bucket_object,
+        verify_teardown: verify_teardown_object,
+    )
 }
 
 pub type Refusal {
@@ -857,7 +1113,8 @@ fn open_bucket_writer(
         lazy_index_cache: None,
         hydrated_holders: latest.new(arc.new(map.new())),
         reader_holds: ReaderHolds(retained: take retained, requested: list.new()),
-        backend: ObjectBackend(take object),
+        dir: None,
+        object: Some(ObjectBackend(state: take object, ops: object_backend_ops())),
         tasks,
         tiered: take tiered,
         journal_zstd: manifest.journal_zstd_encoder(),
@@ -905,8 +1162,8 @@ fn open_bucket_writer(
             mut db.disk,
             take returned_start,
             fn(mut state: DiskState, take pending: object_writer.ObjectJournalStart) -> s3.Client {
-                if let ObjectBackend(mut writer) = state.backend {
-                    return object_writer.refused_open_client(mut writer, take pending)
+                if let Some(mut obj) = state.object {
+                    return object_writer.refused_open_client(mut obj.state, take pending)
                 }
                 fail("Bucket writer required")
             },
@@ -947,8 +1204,8 @@ fn open_bucket_writer(
 
 pub fn claim_of(db: Db) -> Result[Claim, Error] {
     if let Some(connection) = db.disk {
-        if let ObjectBackend(writer) = connection.backend {
-            return claim_from_pair(object_writer.claim_pair(writer))
+        if let Some(obj) = connection.object {
+            return claim_from_pair(object_writer.claim_pair(obj.state))
         }
     }
     Error(Missing("head"))
@@ -956,8 +1213,8 @@ pub fn claim_of(db: Db) -> Result[Claim, Error] {
 
 pub fn origin_of(db: Db) -> Result[Option[Origin], Error] {
     if let Some(connection) = db.disk {
-        if let ObjectBackend(writer) = connection.backend {
-            return match object_writer.claim_origin(writer) {
+        if let Some(obj) = connection.object {
+            return match object_writer.claim_origin(obj.state) {
                 Some(o) => Ok(Some(origin_from_history(o)?)),
                 None => Ok(None),
             }
@@ -1011,8 +1268,8 @@ fn object_cut_close(mut db: Db) -> Result[(), Error] waits {
     edit_disk(
         mut db.disk,
         scoped fn(mut state: DiskState) {
-            if let ObjectBackend(mut writer) = state.backend {
-                object_writer.set_drop_attach(mut writer, true)
+            if let Some(mut obj) = state.object {
+                object_writer.set_drop_attach(mut obj.state, true)
             }
         },
     )
@@ -1020,8 +1277,8 @@ fn object_cut_close(mut db: Db) -> Result[(), Error] waits {
     edit_disk(
         mut db.disk,
         scoped fn(mut state: DiskState) {
-            if let ObjectBackend(mut writer) = state.backend {
-                object_writer.set_drop_attach(mut writer, false)
+            if let Some(mut obj) = state.object {
+                object_writer.set_drop_attach(mut obj.state, false)
             }
         },
     )
@@ -1046,8 +1303,8 @@ fn take_object_journal_with(
     Error,
 ] waits {
     if !allow_attached {
-        if let ObjectBackend(writer) = disk_state(db).backend {
-            if let Some(sid) = object_writer.attached_stream(writer) {
+        if let Some(obj) = disk_state(db).object {
+            if let Some(sid) = object_writer.attached_stream(obj.state) {
                 return Error(Attached(Some(host_stream_id_from_rep(sid))))
             }
         }
@@ -1178,8 +1435,8 @@ fn cut_object_session(
                 mut db.disk,
                 take saved,
                 scoped fn(mut state: DiskState, take terminal: Error) {
-                    if let ObjectBackend(mut writer) = state.backend {
-                        object_writer.latch_failure(mut writer, failure_to_rep(take terminal))
+                    if let Some(mut obj) = state.object {
+                        object_writer.latch_failure(mut obj.state, failure_to_rep(take terminal))
                     }
                 },
             )
@@ -1537,8 +1794,8 @@ fn object_cut_work(
             let (take installed, take installed_cut, take captures) = take installation
             manifest.install_pack_cut(mut state.packs, take installed)
             state.retention = journal.record_retention(seq)
-            if let ObjectBackend(mut writer) = state.backend {
-                object_writer.install_cut(mut writer, take installed_cut)
+            if let Some(mut obj) = state.object {
+                object_writer.install_cut(mut obj.state, take installed_cut)
             }
             state.reader_holds = ReaderHolds(retained: take captures, requested: list.new())
         },
@@ -1642,8 +1899,8 @@ fn object_skip_fence(mut db: Db) -> Result[(), Error] waits {
             edit_disk(
                 mut db.disk,
                 scoped fn(mut state: DiskState) {
-                    if let ObjectBackend(mut writer) = state.backend {
-                        object_writer.latch_failure(mut writer, Fenced(epoch))
+                    if let Some(mut obj) = state.object {
+                        object_writer.latch_failure(mut obj.state, Fenced(epoch))
                     }
                 },
             )

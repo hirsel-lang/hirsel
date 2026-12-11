@@ -350,6 +350,16 @@ fn pager_floor_funded(o: OpenPlan, cache_capacity: u64) -> Result[(), Error] {
     Ok(())
 }
 
+// Local Directory variant of §13.8 "Pager floor" without referencing S3 or the
+// NVMe tile cache index.
+fn directory_pager_floor_funded(o: OpenPlan) -> Result[(), Error] {
+    let floor = pager.directory_pager_floor()
+    if o.pager_task_bytes < floor {
+        return Error(Full(Allocation(Capacity(requested: floor, available: o.pager_task_bytes))))
+    }
+    Ok(())
+}
+
 fn cache_capacity(cache: Option[pager.ObjectsCache]) -> u64 {
     match cache {
         Some(local) => local.capacity_bytes,
@@ -397,6 +407,13 @@ fn bind_settings(kind: Kind, share: u64, o: Settings) -> Result[OpenPlan, Shorta
     Ok(take options)
 }
 
+fn bind_directory_settings(share: u64, o: Settings) -> Result[OpenPlan, Shortage] {
+    match directory_disk_reservation(share, o) {
+        Ok((take options, _)) => Ok(take options),
+        Error(parts) => Error(writer_shortage(share, parts)),
+    }
+}
+
 /// The least share `bind_settings(Directory, share, o)` accepts, or the largest
 /// u64 if no share fits.
 pub fn directory_writer_need(o: Settings) -> u64 {
@@ -407,7 +424,7 @@ pub fn directory_writer_need(o: Settings) -> u64 {
     let mut share = 0u64
     // Unbounded: raises the share to a fixed point; each round strictly raises it.
     loop forever {
-        match disk_reservation(Directory, share, o) {
+        match directory_disk_reservation(share, o) {
             Ok(_) => return share,
             Error(parts) => {
                 // As the share rises, the derived pack and resident sizes can
@@ -991,6 +1008,71 @@ fn bucket_cut_parts(pack: u64, l: StoreLimits) -> WriterParts {
     take parts
 }
 
+fn directory_disk_reservation(
+    share: u64,
+    o: Settings,
+) -> Result[(OpenPlan, WriterPlan), WriterParts] {
+    let unbounded = 18446744073709551615u64
+    let batch = history.size_or(frame_batch_setting(o), DEFAULT_FRAME_BATCH)
+    let batch_charge = history.size_or(charge.seq(bytes[u8], batch), unbounded)
+    if batch_charge > share {
+        let mut short = writer_parts()
+        writer_add(mut short, "store.transfer.frame_batch", batch_charge)
+        return Error(take short)
+    }
+    let pack = history.size_or(o.pack_bytes, default_pack_bytes(share))
+    let checkpoint_budget = history.size_or(
+        o.checkpoint_bytes,
+        default_checkpoint_bytes(share, pack),
+    )
+    let l = limits_from_rep(types.named_limits(optional_limits_to_rep(o.limits)))
+    let frame = l.frame
+    let floor = int.checked_add(checkpoint_budget, frame)
+    let minimum_journal = history.size_or(floor, unbounded)
+    let journal_budget = history.size_or(o.journal_limit, minimum_journal)
+    let group = history.size_or(o.group_bytes, GROUP_BYTES)
+    let commits = match o.group_commits {
+        Some(n) => n,
+        None => GROUP_COMMITS
+    }
+    let valid = commits != 0
+        && pack != 0
+        && floor != None
+        && journal_budget >= minimum_journal
+        && group > 0
+        && group <= 4294967295u64
+        && types.limits_fit(limits_to_rep(l))
+    let mut parts = writer_parts()
+    let mut cut_parts = writer_parts()
+    let recovery = 2 * format.REPLAY_CHUNK_CHARGE + frame
+    let buffers = journal.group_storage(order.min(group, 4294967295u64))
+    writer_add(mut parts, "journal_worker", buffers)
+    // The output buffer is a byte sequence, charged rounded up to 8.
+    writer_add(
+        mut cut_parts,
+        "cut_output",
+        history.size_or(charge.seq(bytes[u8], cut_output_bytes(pack, l)), unbounded),
+    )
+    writer_add(mut parts, "journal_channels", journal_channel_bytes())
+    finish_disk_reservation(
+        Directory,
+        share,
+        o,
+        commits,
+        group,
+        checkpoint_budget,
+        journal_budget,
+        pack,
+        l,
+        valid,
+        false,
+        recovery,
+        0u64,
+        take parts,
+        take cut_parts,
+    )
+}
+
 // The journal's fixed grants and workspace live through every phase. A
 // cut drains the outstanding frames before it takes the journal session.
 fn disk_reservation(
@@ -998,6 +1080,9 @@ fn disk_reservation(
     share: u64,
     o: Settings,
 ) -> Result[(OpenPlan, WriterPlan), WriterParts] {
+    if let Directory = kind {
+        return directory_disk_reservation(share, o)
+    }
     let unbounded = 18446744073709551615u64
     let batch = history.size_or(frame_batch_setting(o), DEFAULT_FRAME_BATCH)
     let batch_charge = history.size_or(charge.seq(bytes[u8], batch), unbounded)
@@ -1105,6 +1190,54 @@ fn disk_reservation(
         journal_channel_bytes()
     }
     writer_add(mut parts, "journal_channels", channels)
+    // §12.9: a streamed worker's reclaim page is lent in a phase, beside the
+    // largest phase, so the resident a share leaves is less one page.
+    let page = if attached {
+        object_writer.reclaim_page_bytes()
+    } else {
+        0u64
+    }
+    finish_disk_reservation(
+        kind,
+        share,
+        o,
+        commits,
+        group,
+        checkpoint_budget,
+        journal_budget,
+        pack,
+        l,
+        valid,
+        attached,
+        recovery,
+        page,
+        take parts,
+        take cut_parts,
+    )
+}
+
+fn finish_disk_reservation(
+    kind: Kind,
+    share: u64,
+    o: Settings,
+    commits: u32,
+    group: u64,
+    checkpoint_budget: u64,
+    journal_budget: u64,
+    pack: u64,
+    l: StoreLimits,
+    valid_in: bool,
+    attached: bool,
+    recovery: u64,
+    page: u64,
+    take parts_in: WriterParts,
+    take cut_parts_in: WriterParts,
+) -> Result[(OpenPlan, WriterPlan), WriterParts] {
+    let unbounded = 18446744073709551615u64
+    let frame = l.frame
+    let mut valid = valid_in
+    let mut parts = take parts_in
+    let mut cut_parts = take cut_parts_in
     writer_add(
         mut parts,
         "writer_state",
@@ -1126,13 +1259,6 @@ fn disk_reservation(
                 .queue_charge(history.size_or(o.tiered_pager_queue, DEFAULT_PAGER_QUEUE))),
         )),
         None => None,
-    }
-    // §12.9: a streamed worker's reclaim page is lent in a phase, beside the
-    // largest phase, so the resident a share leaves is less one page.
-    let page = if attached {
-        object_writer.reclaim_page_bytes()
-    } else {
-        0u64
     }
     let derived = match writer_total(parts) {
         Some(lifetime) => {
