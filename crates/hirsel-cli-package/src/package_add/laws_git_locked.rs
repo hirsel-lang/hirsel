@@ -311,7 +311,7 @@ fn l54_warm_and_cold_stores_agree() {
 #[test]
 fn l67_a_vendored_root_answers_only_its_recorded_commit() {
     // L59's pin: a root the toolchain vendors with no commit record for alpha.test.
-    const PINNED: &str = "sha256:69d7d4c6559906f39e0970daf34512acc46fb6a3c5fd1d7c78a68665228ca44a";
+    const PINNED: &str = "sha256:ae0df83a43283bfc0738cebf8c198650b791e254445ff190251a594a7a74273e";
     let law = PackageLaw::new();
     let server = GitServer::start(&law);
     let tree = Tree::default()
