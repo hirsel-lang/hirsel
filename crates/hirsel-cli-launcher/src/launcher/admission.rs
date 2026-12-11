@@ -17,7 +17,7 @@ pub enum Input {
     Publication(Vec<u8>),
     Source(Vec<u8>, bool),
     Recovered(Vec<u8>),
-    HubSource(Vec<u8>, u64),
+    HubSource(Vec<u8>, u64, Vec<[u8; 32]>),
     RecordingOf(Vec<u8>),
     /// Retry this publication after the operator approved the earlier attempt's summary.
     ApprovedPublication(Vec<u8>, Attempt),
@@ -194,7 +194,7 @@ impl Wire for Input {
             Self::Publication(r) => (1, r),
             Self::Source(tree, _) => (2, tree),
             Self::Recovered(proof) => (3, proof),
-            Self::HubSource(tree, _) => (4, tree),
+            Self::HubSource(tree, ..) => (4, tree),
             Self::RecordingOf(assembly) => (5, assembly),
             Self::ApprovedPublication(root, _) => (6, root),
         };
@@ -203,7 +203,11 @@ impl Wire for Input {
         match self {
             Self::Attested(_, recipe) => w.bytes(recipe),
             Self::Source(_, gate) => w.bool(*gate),
-            Self::HubSource(_, image_bytes) => w.u64(*image_bytes),
+            Self::HubSource(_, image_bytes, supplied) => {
+                w.u64(*image_bytes);
+                w.len(supplied.len());
+                w.0.extend_from_slice(supplied.as_flattened());
+            }
             Self::ApprovedPublication(_, previous) => previous.put(w),
             _ => {}
         }
@@ -214,7 +218,15 @@ impl Wire for Input {
             1 => Self::Publication(r.bytes()?),
             2 => Self::Source(r.bytes()?, r.bool()?),
             3 => Self::Recovered(r.bytes()?),
-            4 => Self::HubSource(r.bytes()?, r.u64()?),
+            4 => {
+                let tree = r.bytes()?;
+                let image_bytes = r.u64()?;
+                let count = r.count(32)?;
+                let supplied = (0..count)
+                    .map(|_| r.fixed::<32>())
+                    .collect::<io::Result<_>>()?;
+                Self::HubSource(tree, image_bytes, supplied)
+            }
             5 => Self::RecordingOf(r.bytes()?),
             6 => Self::ApprovedPublication(r.bytes()?, Attempt::get(r)?),
             _ => return Err(malformed("admission input tag")),

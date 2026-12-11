@@ -25,6 +25,7 @@ type ClassAssetUpload {
     attempt: launcher.Attempt,
     deadline: u64,
     selected: ClassAssetSelection,
+    packages: List[Inline[u8, 32]],
     lengths: Map[Bytes, u64],
     needed: List[Bytes],
     index: u64,
@@ -213,6 +214,62 @@ fn asset_scope(f: PlaceFrame, field: PlaceField) -> Bytes {
     digest_of(list.slice(f.raw, field.end, end))
 }
 
+fn class_package_roots(h: Host, class: ClassId, row: ClassRow) -> List[Inline[u8, 32]] {
+    let mut roots: List[Inline[u8, 32]] = list.new()
+    for template in row.published {
+        for root in template.package_roots {
+            if !list.contains(roots, root) {
+                list.push(mut roots, root)
+            }
+        }
+    }
+    for u in h.asset_uploads {
+        if same_class(u.class, class)
+            && u.incarnation == row.incarnation
+            && u.revision == row.retirement_revision
+            && u.deadline > h.observed_ms {
+            if let Finished = u.step {
+                for root in u.packages {
+                    if !list.contains(roots, root) {
+                        list.push(mut roots, root)
+                    }
+                }
+            }
+        }
+    }
+    roots
+}
+
+fn read_package_manifest(
+    body: Bytes,
+    byte_limit: u64,
+) -> Result[(List[launcher.PackageRoot], u64), Bytes] {
+    let width = list.len(body) - 1u64
+    let bad = "malformed package root manifest"
+    if width == 0u64 || width % 40u64 != 0u64 {
+        return Error(publish_text(9u8, bad))
+    }
+    let mut rows: List[launcher.PackageRoot] = list.with_capacity(width / 40u64)
+    let mut seen: Map[Bytes, ()] = map.new()
+    let mut total = 0u64
+    for i in 0u64 .. width / 40u64 {
+        let at = 1u64 + i * 40u64
+        let digest = list.slice(body, at, at + 32u64)
+        let root = option.unwrap(inline_hash(digest))
+        let len: u64 = list.word_le(body, at + 32u64)
+        if len == 0u64 || len > 67108864u64 || option.is_some(map.get(seen, digest)) {
+            return Error(publish_text(9u8, bad))
+        }
+        if len > byte_limit - total {
+            return Error(publish_full(5u8, byte_limit))
+        }
+        total += len
+        map.insert(mut seen, clone(digest), ())
+        list.push(mut rows, launcher.PackageRoot(root, len))
+    }
+    Ok((take rows, total))
+}
+
 fn begin_class_assets(
     mut h: Host,
     class: ClassId,
@@ -229,7 +286,6 @@ fn begin_class_assets(
     if list.len(h.asset_uploads) >= h.policy.place_publish_slots {
         return Error(place_tag(10u8))
     }
-    let (manifest, total) = read_class_manifest(body, row.asset_bytes, row.ceiling)?
     let mut available = h.policy.place_workspace_bytes
     let mut held: List[Inline[u8, 32]] = list.new()
     for u in h.asset_uploads {
@@ -247,33 +303,65 @@ fn begin_class_assets(
             }
         }
     }
-    if total > available {
-        return Error(place_tag(10u8))
-    }
-    for t in row.published {
-        if t.generation != [0u8; 32] && !list.contains(held, t.generation) {
-            list.push(mut held, t.generation)
-        }
-    }
     let attempt = launcher.Attempt(hi: h.node.incarnation, lo: h.next_publish)
     let deadline = int.saturating_add(h.observed_ms, h.policy.admission_ms)
     let mut lengths: Map[Bytes, u64] = map.new()
-    let mut files: List[launcher.ManifestFile] = list.with_capacity(list.len(manifest.files))
-    for f in manifest.files {
-        map.insert(mut lengths, clone(f.digest), f.len)
-        list.push(
-            mut files,
-            launcher.ManifestFile(path: string.from(f.path), digest: clone(f.digest), len: f.len),
+    let mut packages: List[Inline[u8, 32]] = list.new()
+    let mut selected = empty_release_files()
+    let req: launcher.Request = if body[0] == 4u8 {
+        let (manifest, total) = read_package_manifest(body, h.policy.place_workspace_bytes)?
+        if total > available {
+            return Error(place_tag(10u8))
+        }
+        selected.bytes = total
+        for entry in manifest {
+            map.insert(mut lengths, clone(bytebuf.view_inline(entry.root, 0, 32)), entry.len)
+            list.push(mut packages, entry.root)
+        }
+        let mut held = class_package_roots(h, class, row)
+        list.retain(
+            mut held,
+            fn(root: Inline[u8, 32]) -> bool {
+                list.contains(packages, root)
+            },
+        )
+        StagePackages(attempt, take manifest, take held)
+    } else {
+        if row.asset_bytes == 0u64 {
+            return Error(publish_full(14u8, 0u64))
+        }
+        let (manifest, total) = read_class_manifest(body, row.asset_bytes, row.ceiling)?
+        if total > available {
+            return Error(place_tag(10u8))
+        }
+        for t in row.published {
+            if t.generation != [0u8; 32] && !list.contains(held, t.generation) {
+                list.push(mut held, t.generation)
+            }
+        }
+        let mut files: List[launcher.ManifestFile] = list.with_capacity(list.len(manifest.files))
+        for f in manifest.files {
+            map.insert(mut lengths, clone(f.digest), f.len)
+            list.push(
+                mut files,
+                launcher.ManifestFile(
+                    path: string.from(f.path),
+                    digest: clone(f.digest),
+                    len: f.len,
+                ),
+            )
+        }
+        selected.bytes = total
+        selected.roots = clone(manifest.roots)
+        StageAssets(
+            clone(child.group),
+            attempt,
+            clone(manifest.roots),
+            take files,
+            deadline,
+            Some(launcher.ClassAssetReuse(byte_limit: row.asset_bytes, generations: take held)),
         )
     }
-    let req: launcher.Request = StageAssets(
-        clone(child.group),
-        attempt,
-        clone(manifest.roots),
-        take files,
-        deadline,
-        Some(launcher.ClassAssetReuse(byte_limit: row.asset_bytes, generations: take held)),
-    )
     let codec: std.codec.Codec[launcher.Request] = std.codec.of()
     let Ok(size) = std.codec.encoded_len(codec, req) else {
         return Error(place_unavailable())
@@ -294,11 +382,8 @@ fn begin_class_assets(
             handle: take handle,
             attempt,
             deadline,
-            selected: ClassAssetSelection(
-                generation: [0u8; 32],
-                bytes: total,
-                roots: clone(manifest.roots),
-            ),
+            selected: take selected,
+            packages: take packages,
             lengths: take lengths,
             needed: list.new(),
             index: 0u64,
@@ -408,15 +493,12 @@ fn class_assets_asked(
         || option.is_some(f.partition) {
         return Some(place_tag(PLACE_DENIED))
     }
-    if row.asset_bytes == 0u64 {
-        return Some(publish_full(14u8, 0u64))
-    }
     let scope = asset_scope(f, field)
     let body = field_bytes(f.raw, field)
     if list.len(body) == 0u64 {
         return Some(publish_text(9u8, "missing staging operation"))
     }
-    if body[0] == 0u8 {
+    if body[0] == 0u8 || body[0] == 4u8 {
         return match begin_class_assets(mut h, class, row, child, n, scope, body, mut out) {
             Ok(()) => None,
             Error(take why) => Some(take why),
@@ -432,9 +514,19 @@ fn class_assets_asked(
         1u8 if list.len(body)
             == 25u64 => Some(asset_page(h.asset_uploads[i], list.word_le(body, 17))),
         2u8 => put_class_chunk(mut h.asset_uploads[i], n, body, mut out),
-        3u8 if list.len(body) == 17u64 => {
+        3u8 | 5u8 if list.len(body) == 17u64 => {
+            let packages = list.len(h.asset_uploads[i].packages) != 0u64
+            if (body[0] == 5u8) != packages {
+                return Some(place_tag(PLACE_DENIED))
+            }
             match clone(h.asset_uploads[i].step) {
-                Finished => Some(asset_handle_reply(h.asset_uploads[i].handle)),
+                Finished => Some(
+                    if packages {
+                        place_tag(PLACE_OK)
+                    } else {
+                        asset_handle_reply(h.asset_uploads[i].handle)
+                    },
+                ),
                 Ready if h.asset_uploads[i].index == list.len(h.asset_uploads[i].needed) => {
                     let attempt = h.asset_uploads[i].attempt
                     h.asset_uploads[i].step = Finishing
@@ -557,6 +649,10 @@ fn class_assets_event(
             h.asset_uploads[i].selected.generation = generation
             h.asset_uploads[i].step = Finished
             answer_asset_call(mut h.asset_uploads[i], reply, mut out)
+        },
+        PackagesStaged(_) => {
+            h.asset_uploads[i].step = Finished
+            answer_asset_call(mut h.asset_uploads[i], place_tag(PLACE_OK), mut out)
         },
         AssetsFailed(_, why) => remove_asset_upload(mut h, i, publish_text(9u8, why), mut out),
         _ => (),

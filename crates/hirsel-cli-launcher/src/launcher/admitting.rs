@@ -189,8 +189,12 @@ impl Admissions {
                 root(&r).map(|key| admit::Source::Attested(key, recipe))
             }
             Input::Publication(r) => root(&r).map(admit::Source::Publication),
-            Input::HubSource(bytes, image_bytes) => {
-                match admit::source(&bytes, true, Some(image_bytes), self.admission.tree_limits) {
+            Input::HubSource(bytes, image_bytes, supplied) => {
+                let hub = Some(admit::HubSource {
+                    image_bytes,
+                    supplied,
+                });
+                match admit::source(&bytes, true, hub, self.admission.tree_limits) {
                     Ok(source) => Some(source),
                     Err(why) => return Some(Event::AdmissionFailed(attempt, why)),
                 }

@@ -715,7 +715,7 @@ fn launcher_assembly(fault_runtime: Option<&Path>) {
                     Input::Publication(root.0.to_vec()),
                     Some(crate::operator::ClassRoom::Process),
                 ),
-                (5, Input::HubSource(tree.encode(), 64 << 20), None),
+                (5, Input::HubSource(tree.encode(), 64 << 20, vec![]), None),
             ] {
                 let attempt = super::laws::attempt(n);
                 let response = exchange(

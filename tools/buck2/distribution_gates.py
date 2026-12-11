@@ -522,6 +522,13 @@ def distribution_gates(out, call, Raw, reads, slots):
                             data=["tools/tests/deploy_e2e_golden_path.py", *golden_fixtures],
                             extra_env={"HIRSEL_TEST_OPERATOR_ROOT": "1"},
                             files_env={"HIRSEL_TOOLCHAIN_BUNDLE": "//:hirsel-toolchain"}))
+    out.append("\n" + call("hirsel_script_test", name="core-supplied-pure", host=True,
+                            script="tools/tests/supplied_pure.py",
+                            data=["tools/tests/deploy_e2e_golden_path.py",
+                                  "tools/tests/fixtures/supplied-pure/publish.hirsel", *golden_fixtures],
+                            extra_env={"HIRSEL_TEST_OPERATOR_ROOT": "1"},
+                            files_env={"HIRSEL_PLACE_TEST_INSTALL": "//:place-test-install",
+                                       "HIRSEL_PLACE_TEST_HOST": "//:toolchain-helpers[platform_main]"}))
     for name, backing, recorded in [
         ("directory-place-fork", "directory", False),
         ("local-bucket-place-fork", "local_bucket", False),

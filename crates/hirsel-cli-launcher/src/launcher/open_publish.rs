@@ -133,14 +133,14 @@ impl Hub<'_> {
 pub(in crate::launcher) fn source(
     bytes: &[u8],
     gated: bool,
-    image_bytes: Option<u64>,
+    hub: Option<super::HubSource>,
     limits: TreeLimits,
 ) -> Result<Source, Failure> {
     use sha2::Digest as _;
     let tree = submitted::tree(bytes, limits)?;
-    if image_bytes.is_some() {
+    if hub.is_some() {
         check_tree(&tree)?;
     }
     let digest = gated.then(|| sha2::Sha256::digest(tree.manifest()).into());
-    Ok(Source::Tree(tree, digest, image_bytes))
+    Ok(Source::Tree(tree, digest, hub))
 }

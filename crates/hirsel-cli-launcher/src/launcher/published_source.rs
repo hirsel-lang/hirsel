@@ -1,17 +1,15 @@
 //! A Hub's Published source (launch.md "Published source"): the sealed package view its
 //! build and law gate read, and the compiler's receipt for every lock pin. A pin is read
-//! from the launcher's shared package store only when the group's registration approves
-//! its root; otherwise the submission carries its exact bytes at
-//! `vendor/packages/<2 hex>/<62 hex>`, or the admission ends before any store is consulted.
+//! from the launcher's package store when held by the class or approved by its registration.
 use super::super::session::{Approvals, Failure};
-use super::{Admission, Tree, open_publish::Hub};
+use super::{Admission, HubSource, Tree, open_publish::Hub};
 use hirsel_core_driver::code_store::{
-    PUBLISH_APPROVALS, PUBLISH_BODY, PUBLISH_EVIDENCE, PUBLISH_RECEIPT,
+    PUBLISH_APPROVALS, PUBLISH_BODY, PUBLISH_EVIDENCE, PUBLISH_RECEIPT, PUBLISH_SUPPLIED,
 };
 use hirsel_core_ids::ContentHash;
 use hirsel_pkg::package_content::Root;
 use hirsel_pkg::package_lock::{self, LockSource, RowKind};
-use hirsel_pkg::package_store::PackageStore;
+use hirsel_pkg::package_store::{Entry, PackageStore};
 use hirsel_pkg::root_evidence::{Inputs, MAX_BYTES, PinUse, RootEvidence, Submission};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -33,19 +31,19 @@ pub(super) enum View {
 impl View {
     /// A Hub (`image_bytes`) seals its view in `scratch` before anything compiles.
     pub(super) fn open(
-        image_bytes: Option<u64>,
+        hub: Option<&HubSource>,
         tree: &Tree,
         ad: &Admission,
         approvals: &Approvals,
         scratch: &Path,
     ) -> Result<Self, Failure> {
         let shared = ad.state.join("packages");
-        Ok(match image_bytes {
+        Ok(match hub {
             None => Self::Shared(shared),
-            Some(image_bytes) => {
-                let sealed = seal(tree, &approvals.packages, &shared, scratch)?;
+            Some(hub) => {
+                let sealed = seal(tree, &approvals.packages, &hub.supplied, &shared, scratch)?;
                 reject_child_call(tree)?;
-                Self::Sealed(image_bytes, sealed)
+                Self::Sealed(hub.image_bytes, sealed)
             }
         })
     }
@@ -116,13 +114,12 @@ fn body(tree: &Tree) -> Vec<u8> {
 }
 
 /// Fill `scratch/packages` with exactly the pins of `tree`'s root lock that this admission
-/// may read: submitted vendored bytes, verified against their row, and approved roots
-/// copied from `host`. Every other pin ends the admission with one refusal that names only
-/// the row, whatever `host` holds. Toolchain rows come from the compiler's installation and
-/// unpinned members from the tree itself.
+/// may read. For each external pin the class must hold a staged library root or approve
+/// the pin. Toolchain rows come from the compiler's installation and members from the tree.
 fn seal(
     tree: &Tree,
     approved: &[[u8; 32]],
+    held: &[[u8; 32]],
     host: &Path,
     scratch: &Path,
 ) -> Result<Sealed, Failure> {
@@ -139,14 +136,12 @@ fn seal(
     for (id, row) in &rows {
         let Some(root) = row.root() else { continue };
         let source = row.source_display();
-        let vendored = match &row.kind {
+        let git = match &row.kind {
             RowKind::Toolchain => continue,
             RowKind::Member { .. } => {
                 supplied.insert((id.to_string(), root));
                 continue;
             }
-            // A git row's root is answered only by a verified fetch's commit record, which a
-            // submission cannot supply.
             RowKind::Published {
                 source: LockSource::Git { .. },
                 ..
@@ -156,34 +151,34 @@ fn seal(
                         "SuppliedPure GitSource for {id} {root} ({source}): Git pins require a verified fetch and class approval"
                     )));
                 }
-                None
+                true
             }
-            RowKind::Published { version, .. } => match submission.supplies(id, root, version) {
-                Ok(true) => Some(vendored_bytes(&submission, root)),
-                Ok(false) => None,
-                Err(why) => {
-                    return Err(Failure::Invalid(format!(
-                        "SuppliedPure InvalidPackageBytes for {id} {root}: {why}"
-                    )));
+            RowKind::Published { version, .. } => {
+                if held.contains(&root.0) {
+                    let entry = host.read(root).map_err(|e| invalid(&e))?;
+                    let Entry::Present(library) = entry else {
+                        return Err(Failure::Invalid(format!(
+                            "SuppliedPure InvalidPackageBytes for {id} {root}: held package root unavailable"
+                        )));
+                    };
+                    if library.content.id != *id || library.content.version != *version {
+                        return Err(Failure::Invalid(format!(
+                            "SuppliedPure InvalidPackageBytes for {id} {root}: wrong staged package"
+                        )));
+                    }
+                    sealed
+                        .install_entry(root, &library.encoded)
+                        .map_err(|e| invalid(&e))?;
+                    supplied.insert((id.to_string(), root));
+                    continue;
                 }
-            },
+                false
+            }
         };
-        if let Some(bytes) = vendored {
-            sealed.install_entry(root, bytes).map_err(|e| invalid(&e))?;
-            supplied.insert((id.to_string(), root));
-            continue;
-        }
-        let refused = || {
-            let hex = hirsel_core_ids::hex::encode(&root.0);
-            Failure::Invalid(format!(
-                "SuppliedPure MissingPackageBytes for {id} {root} ({source}): submit its \
-                 bytes at vendor/packages/{}/{} or obtain class approval",
-                &hex[..2],
-                &hex[2..]
-            ))
-        };
-        if !approved.contains(&root.0) {
-            return Err(refused());
+        if !git && !approved.contains(&root.0) {
+            return Err(Failure::Invalid(format!(
+                "SuppliedPure MissingPackageBytes for {id} {root} ({source}): stage its root or obtain class approval"
+            )));
         }
         if !sealed
             .admit_pin(&host, root, &source)
@@ -197,6 +192,8 @@ fn seal(
     }
     fs::write(receipt.join(PUBLISH_BODY), &body).map_err(|e| invalid(&e))?;
     fs::write(receipt.join(PUBLISH_APPROVALS), approved.as_flattened()).map_err(|e| invalid(&e))?;
+    let staged: Vec<_> = supplied.iter().map(|(_, root)| root.0).collect();
+    fs::write(receipt.join(PUBLISH_SUPPLIED), staged.as_flattened()).map_err(|e| invalid(&e))?;
     Ok(Sealed {
         packages,
         receipt,
@@ -228,17 +225,10 @@ fn reject_child_call(tree: &Tree) -> Result<(), Failure> {
     Ok(())
 }
 
-fn vendored_bytes<'a>(submission: &Submission<'a>, root: Root) -> &'a [u8] {
-    let hex = hirsel_core_ids::hex::encode(&root.0);
-    submission
-        .file(&format!("vendor/packages/{}/{}", &hex[..2], &hex[2..]))
-        .expect("a supplied pin's bytes")
-}
-
 impl Sealed {
     /// The compiler's receipt for this build, bound to the body and lock the launcher staged,
     /// the recipe it printed and the toolchain that built it. A `SuppliedPure` row must be a
-    /// pin this view took from the submission, and every other row an approved root.
+    /// pin this view took from the workspace or class-held roots, and every other row an approved root.
     fn evidence(&self, recipe: ContentHash, toolchain: &[u8]) -> Result<RootEvidence, Failure> {
         let invalid = |e: &dyn std::fmt::Display| {
             Failure::Invalid(format!("publish source: the compiler's receipt: {e}"))
@@ -269,7 +259,7 @@ impl Sealed {
                 PinUse::SuppliedPure if !self.supplied.contains(&(row.id.clone(), row.root)) => {
                     Some((
                         "ReceiptSource",
-                        "the sealed view did not take this pin from the submission",
+                        "the sealed view did not take this pin from the workspace or class-held roots",
                     ))
                 }
                 PinUse::NeedsApproval if !self.approved.contains(&row.root.0) => {

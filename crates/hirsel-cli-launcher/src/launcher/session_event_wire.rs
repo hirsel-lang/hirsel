@@ -469,6 +469,7 @@ session_wire!(Event, "event tag", w, r;
     54 => DescribedAssembly(a, key, digest, fetch, assembly, description) {
         a.put(w); w.bytes(key); w.bytes(digest); w.u64(*fetch); w.u64(*assembly); w.bytes(description);
     } => Self::DescribedAssembly(Attempt::get(r)?, r.bytes()?, r.bytes()?, r.u64()?, r.u64()?, r.bytes()?),
+    55 => PackagesStaged(a) { a.put(w); } => Self::PackagesStaged(Attempt::get(r)?),
     51 => TelemetryTailed(conn, outcome) { w.u64(*conn); outcome.put(w); }
         => Self::TelemetryTailed(r.u64()?, TailOutcome::get(r)?),
     52 => ForkLinkOffered(transfer, a, g, p, closure) {

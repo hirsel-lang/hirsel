@@ -143,7 +143,7 @@ def wait_ready(addr, prefix="", on_fail=None):
         raise AssertionError(f"{err}{extra}") from err
 
 
-def ws_request(hirsel, env, artifact, url, entry, arg=None):
+def ws_request(hirsel, env, artifact, url, entry, arg=None, *, timeout_ms=15000):
     cmd = [
         "call",
         artifact,
@@ -152,7 +152,7 @@ def ws_request(hirsel, env, artifact, url, entry, arg=None):
         "--set",
         "place.n_place=1048576",
         "--set",
-        "cli.call_timeout_ms=15000",
+        f"cli.call_timeout_ms={timeout_ms}",
         "--",
         entry,
     ]
@@ -168,8 +168,8 @@ def ws_call(hirsel, env, artifact, url, entry, arg=None):
     return value.get("value")
 
 
-def ws_granted(hirsel, env, artifact, url, entry, arg=None):
-    reply = json.loads(ws_request(hirsel, env, artifact, url, entry, arg))
+def ws_granted(hirsel, env, artifact, url, entry, arg=None, *, timeout_ms=15000):
+    reply = json.loads(ws_request(hirsel, env, artifact, url, entry, arg, timeout_ms=timeout_ms))
     assert reply.get("tag") == "Returned", (entry, reply)
     return reply.get("value")
 
@@ -198,7 +198,7 @@ def product_env(env):
 
 
 @contextmanager
-def running_launcher(hirsel, state, env, log_path, idle_ms=300000, settings=()):
+def running_launcher(hirsel, state, env, log_path, idle_ms=300000, settings=(), *, extra_args=()):
     cmd = [
         str(hirsel),
         "dev",
@@ -214,7 +214,7 @@ def running_launcher(hirsel, state, env, log_path, idle_ms=300000, settings=()):
         "--set",
         f"host.idle_ms={idle_ms}",
     ]
-    cmd += [arg for setting in settings for arg in ("--set", setting)]
+    cmd += [*extra_args, *(arg for setting in settings for arg in ("--set", setting))]
     with log_path.open("ab") as err_log:
         proc = subprocess.Popen(cmd, env=product_env(env), stdout=err_log, stderr=err_log)
         try:

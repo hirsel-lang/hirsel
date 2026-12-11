@@ -684,7 +684,7 @@ fn law_gate_denies_authority_and_reads_the_verdict() {
     );
     let answered = run(
         &mut rig,
-        Input::HubSource(test_exec, 64 << 20),
+        Input::HubSource(test_exec, 64 << 20, vec![]),
         Approvals {
             exec: vec!["exec.hcfg worker".into()],
             room: Some(crate::operator::ClassRoom::Process),

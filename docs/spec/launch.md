@@ -3297,7 +3297,7 @@ deploys. Publication cannot change the approved ceiling or choose an executor ou
 the class's room. A Hub request that needs an authority decision is refused. When the
 operator changes a class line, the deploy holds for approval before admitting code.
 
-**The operations.** A Published class adds three operations to `ensure`, `remove` and `list`:
+**The operations.** A Published class can stage files and package roots, publish templates and upgrade children:
 
 ```text
 pub opaque type Template: codec + key + send
@@ -3310,10 +3310,13 @@ pub type PublishRefused: codec + send = Uncompiled(String) | Red(List[String]) |
 pub type Moved: codec + send = Moved | Current
 pub type MoveRefused: codec + send = Unpublished | Unsettled(Bytes) | Failed(String) | Gone | Denied | Full(Limit) | Busy | Unavailable
 
-pub fn begin_assets(p: Places, manifest: AssetManifest) -> Result[AssetUpload, PublishRefused] waits
-pub fn need(p: Places, upload: AssetUpload, cursor: u64) -> Result[AssetPage, PublishRefused] waits
-pub fn put(p: Places, upload: AssetUpload, digest: Inline[u8, 32], offset: u64, chunk: Bytes) -> Result[(), PublishRefused] waits
-pub fn finish_assets(p: Places, upload: AssetUpload) -> Result[AssetSet, PublishRefused] waits
+pub fn begin_assets(p: Places, manifest: AssetManifest) -> Result[Upload, PublishRefused] waits
+pub type PackageRoot: codec + send { root: Inline[u8, 32], len: u64 }
+pub fn begin_packages(p: Places, roots: List[PackageRoot]) -> Result[Upload, PublishRefused] waits
+pub fn finish_packages(p: Places, upload: Upload) -> Result[(), PublishRefused] waits
+pub fn need(p: Places, upload: Upload, cursor: u64) -> Result[AssetPage, PublishRefused] waits
+pub fn put(p: Places, upload: Upload, digest: Inline[u8, 32], offset: u64, chunk: Bytes) -> Result[(), PublishRefused] waits
+pub fn finish_assets(p: Places, upload: Upload) -> Result[AssetSet, PublishRefused] waits
 pub fn publish(p: Places, tree: Tree) -> Result[Published, PublishRefused] waits
 pub fn on(p: Places, template: Template) -> Places
 pub fn upgrade(p: Places, key: Bytes, expected: PlaceKey, fates: Fates) -> Result[Moved, MoveRefused] waits
@@ -3331,6 +3334,14 @@ requested blob the Hub sends ordered 64 KiB chunks, with a shorter final chunk w
 needed. The launcher checks the digest. `finish_assets` returns the opaque set that
 the same Hub and class can attach to `Tree.assets`. Temporary sets expire. Each file
 counts against the class's `asset_bytes` limit even if two paths share its content.
+
+The Hub offers distinct package roots and lengths to `begin_packages`. Each root
+names one canonical library entry. The Hub uses the same `need` and `put` calls for the
+requested entries, and the launcher verifies their package roots and encoding.
+Only roots held by that class can be skipped. A completed upload holds its roots for
+the class until the upload expires. A held template also retains the staged roots it
+used as `SuppliedPure`. The launcher stores library entries in `STATE/packages`.
+Release files use the asset store.
 
 `Uncompiled` and `Red` carry the launcher's report of a refused check and of a red gate,
 as its admission `Failure` does. `Fates` is the fates value of a deploy (RUNNER-SPEC §14.6
@@ -3361,15 +3372,15 @@ computed, a refusal at any step records nothing, and nothing holds for a person:
 
 1. **The tree.** `Tree` follows the rules of `launcher.Tree` and has no `--dir` binding.
    A tree over `host.operator.source_bytes` answers `Error(Full(SourceBytes(n)))`.
-   Every selected lock pin is verified. Shared-store roots require exact operator
-   approval. Source-supplied zero-authority library pins proven by this frozen build do
-   not. All serving bindings still fit the approved valued ceiling. The build and the gate
-   read one private package store per admission: the tree's bytes under
-   `vendor/packages/<2 hex>/<62 hex>` for the roots it supplies, and copies of approved
-   roots from the host's store. Any other pin answers `Error(Invalid(text))` naming only
-   its row, whether or not the host's store holds that root. The build's receipt records
-   each pin as `NeedsApproval` or `SuppliedPure`. A template is allowed only while every
-   `NeedsApproval` root is one of the class's roots.
+   The build and the gate read one private package store per admission. It holds
+   copies of the class's staged and approved library pins. A Git pin requires
+   class approval and a verified fetch. An unapproved staged pin must pass the
+   frozen build's `SuppliedPure` check, as must a workspace member used without
+   approval. A missing pin answers `Error(Invalid(text))` naming its lock row.
+   Inline `vendor/packages/` paths answer `Error(Invalid(text))`.
+   The build's receipt records each pin as `NeedsApproval` or `SuppliedPure`.
+   A template is allowed only while every `NeedsApproval` root is approved by
+   the class. All serving bindings fit the approved valued ceiling.
 2. **The build.** The launcher builds the source. When the package declares Program
    grants, it builds the recipe with those declarations. Otherwise it uses the tree's
    grant arguments. A refused check answers `Error(Uncompiled(report))`. When an unapproved
@@ -3399,7 +3410,7 @@ bytes ("Describe launch") and the checked usage for each exact package pin in th
 lock, in receipt order. An asset-only change can reuse the checked backend. The Catalog rechecks
 the class line, binding approvals, toolchain and tenant quota at commit. A
 tree whose template the class already holds answers from the class row and compiles
-nothing. Concurrent calls for one tree share one admission.
+nothing. Concurrent calls for the same tree, file set and held package roots share one admission.
 
 **Templates held.** The class holds at most `templates` templates. A template that a
 child runs, or that a child is moving to, is never dropped. Any other template is kept
@@ -3558,7 +3569,7 @@ build. The Hub's publish step turns one proposal into one template and one move:
 1. **The tree.** The step builds a `places.Tree` from the proposal's rows: `package`, the
    `grants` the tree asks for, and every file. The workspace includes its `hirsel.lock`,
    and each root the lock pins must be one of the line's `package_roots` or be supplied
-   by the tree's own `vendor/packages` bytes and proven pure by the build.
+   through class-scoped package staging and proven pure by the build.
 2. **Publish.** It calls `places.publish(p, tree)`. One tree gives one `Template`, and a
    tree the class holds answers from the class row, so a step that runs again after a
    crash or a lost answer compiles nothing twice.

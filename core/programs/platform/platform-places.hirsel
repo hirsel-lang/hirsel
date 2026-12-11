@@ -808,6 +808,7 @@ pub fn harness_publish(
         generation: [0u8; 32],
         asset_bytes: 0u64,
         asset_roots: list.new(),
+        package_roots: list.new(),
         selector: clone(hash),
         recipe: clone(hash),
         assembly: clone(hash),
@@ -943,6 +944,7 @@ pub type HeldTemplate: codec + send {
     generation: Inline[u8, 32],
     asset_bytes: u64,
     asset_roots: List[String],
+    package_roots: List[Inline[u8, 32]],
     selector: Bytes,
     recipe: Bytes,
     assembly: Bytes,
@@ -973,6 +975,7 @@ type ClassPublication {
     retirement_revision: u64,
     tree: Bytes,
     assets: ClassAssetSelection,
+    packages: List[Inline[u8, 32]],
     toolchain: Bytes,
     stage: PublishStage,
     calls: List[PlaceCaller],
@@ -1076,6 +1079,14 @@ fn publish_tree(raw: Bytes, policy: Policy) -> Result[launcher.Tree, Bytes] {
     let mut content_bytes = 0u64
     for _ in 0 .. n_files {
         let path = publish_field_text(raw, mut at) ?=> |_| publish_text(9u8, invalid)
+        let name = string.as_bytes(path)
+        if name == b"vendor/packages"
+            || list.len(name) >= 16u64 && list.slice(name, 0u64, 16u64) == b"vendor/packages/" {
+            return Error(publish_text(
+                9u8,
+                "inline vendor/packages is unsupported; stage package roots",
+            ))
+        }
         let Some(content) = place_field(raw, mut at) else {
             return Error(publish_text(9u8, invalid))
         }
@@ -1399,6 +1410,9 @@ fn publish_ask(
         let Some(i) = asset_owner_upload(h, class, row, child, asset_scope(f, field), handle) else {
             return Some(place_tag(PLACE_DENIED))
         }
+        if list.len(h.asset_uploads[i].packages) != 0u64 {
+            return Some(place_tag(PLACE_DENIED))
+        }
         let Finished = h.asset_uploads[i].step else {
             return Some(place_tag(PLACE_DENIED))
         }
@@ -1410,6 +1424,7 @@ fn publish_ask(
         Error(take why) => return Some(take why),
     }
     let hash = digest_of(raw)
+    let packages = class_package_roots(h, class, row)
     match cached_publication(mut h, class, hub, row, hash, assets, claimed) {
         Ok(Some(take reply)) => return Some(take reply),
         Error(why) => return Some(publish_stop(why)),
@@ -1420,6 +1435,7 @@ fn publish_ask(
             let flight = view h.publishes[i]
             if flight.tree != hash
                 || flight.assets.generation != assets.generation
+                || flight.packages != packages
                 || flight.toolchain != h.toolchain
                 || flight.retirement_revision != row.retirement_revision {
                 return Some(place_tag(10u8))
@@ -1447,10 +1463,34 @@ fn publish_ask(
     let Some(deadline) = int.checked_add(h.observed_ms, h.policy.admission_ms) else {
         return Some(place_unavailable())
     }
+    let attempt = launcher.Attempt(hi: h.node.incarnation, lo: h.next_publish)
+    let limits = launcher.PublishLimits(
+        cpu_seconds: h.policy.place_publish_cpu_seconds,
+        memory_bytes: h.policy.place_publish_memory_bytes,
+        wall_ms: h.policy.place_publish_wall_ms,
+    )
+    let request: launcher.Request = Admit(
+        clone(child.group),
+        attempt,
+        HubSource(take encoded, h.policy.place_image_bytes, clone(packages)),
+        class_approvals(
+            row.ceiling,
+            class_room(row_line(class.param, row), hub.tenant, class.hub),
+            roots,
+            Some(limits),
+        ),
+        deadline,
+    )
+    let wire: std.codec.Codec[launcher.Request] = std.codec.of()
+    let Ok(size) = std.codec.encoded_len(wire, request) else {
+        return Some(place_unavailable())
+    }
+    if size > launcher.MAX_FRAME {
+        return Some(publish_text(9u8, "publish admission exceeds launcher frame"))
+    }
     if let Error(why) = charge_deploy(mut h, hub.tenant) {
         return Some(publish_stop(why))
     }
-    let attempt = launcher.Attempt(hi: h.node.incarnation, lo: h.next_publish)
     h.next_publish += 1u64
     let mut calls: List[PlaceCaller] = list.new()
     list.push(mut calls, PlaceCaller(child: clone(child), number: n))
@@ -1464,6 +1504,7 @@ fn publish_ask(
             retirement_revision: row.retirement_revision,
             tree: hash,
             assets: take assets,
+            packages: take packages,
             toolchain: clone(h.toolchain),
             stage: Checking,
             calls: take calls,
@@ -1471,26 +1512,7 @@ fn publish_ask(
             claimed: clone(claimed),
         ),
     )
-    let limits = launcher.PublishLimits(
-        cpu_seconds: h.policy.place_publish_cpu_seconds,
-        memory_bytes: h.policy.place_publish_memory_bytes,
-        wall_ms: h.policy.place_publish_wall_ms,
-    )
-    list.push(
-        mut out,
-        Admit(
-            clone(child.group),
-            attempt,
-            HubSource(take encoded, h.policy.place_image_bytes),
-            class_approvals(
-                row.ceiling,
-                class_room(row_line(class.param, row), hub.tenant, class.hub),
-                roots,
-                Some(limits),
-            ),
-            deadline,
-        ),
-    )
+    list.push(mut out, take request)
     None
 }
 
@@ -1565,10 +1587,20 @@ fn publish_admitted(
         publish_finish(mut h, i, place_denied("the class pins its code"), mut out)
         return
     }
+    let mut package_roots: List[Inline[u8, 32]] = list.new()
+    for pin in evidence.rows {
+        let SuppliedPure = pin.usage else {
+            continue
+        }
+        if list.contains(p.packages, pin.root) && !list.contains(package_roots, pin.root) {
+            list.push(mut package_roots, pin.root)
+        }
+    }
     let held = HeldTemplate(
         generation: p.assets.generation,
         asset_bytes: p.assets.bytes,
         asset_roots: clone(p.assets.roots),
+        package_roots: take package_roots,
         selector: release_selector(recipe, p.assets.generation),
         recipe: clone(recipe),
         assembly: list.new(),

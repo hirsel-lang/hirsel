@@ -217,11 +217,10 @@ impl Driver {
                     source: LockSource::Git { .. },
                     ..
                 } => Err("Git pins require a verified fetch"),
-                RowKind::Published { version, .. } => tree
-                    .supplies(&id, root, version)
-                    .map_err(|why| io::Error::other(format!("{id} {root}: {why}")))?
+                RowKind::Published { .. } => tree
+                    .supplies(root)
                     .then_some(())
-                    .ok_or("missing submitted package bytes"),
+                    .ok_or("missing staged package root"),
                 RowKind::Member { .. } => (resolution.checked_member_root(&id) == Some(root))
                     .then_some(())
                     .ok_or("checked workspace member does not match the pinned root"),

@@ -1,5 +1,5 @@
 //! Observe the compiler's receipt and the launcher's Green independently, over one
-//! serving tree with both a vendored guest pin and host-only installed packages.
+//! serving tree with both a staged guest pin and host-only installed packages.
 use super::*;
 use hirsel_core_driver::{Driver, Meter, host::HOST_TARGET};
 use hirsel_pkg::package_content::{Content, Id, Source as PackageSource};
@@ -71,9 +71,7 @@ fn publication_serving_receipt_is_identical_after_checked_body_reuse() {
     let (root, bytes) = guest.inventory().unwrap().encode().unwrap();
     let sealed = PackageSources::new(Some(dir.join("packages"))).unwrap();
     sealed.cache.install_entry(root, &bytes).unwrap();
-    let hex = hirsel_core_ids::hex::encode(&root.0);
     let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::from([
-        (format!("vendor/packages/{}/{}", &hex[..2], &hex[2..]), bytes),
         ("hirsel.hcfg".into(), include_str!("../testdata/hosted_open_place/hirsel.hcfg")
             .replace("Dir(\".\"), Clock, Random, Tasks", "Clock")
             .replace("    program:", "    tests: Some(Tests(sources: [], root_limit: Some(67108864), grants: [], runs: [])),\n    program:")
@@ -113,7 +111,8 @@ fn publication_serving_receipt_is_identical_after_checked_body_reuse() {
         field(&mut body, path.as_bytes());
         field(&mut body, bytes);
     }
-    let public = Submission::parse(&body).unwrap();
+    let supplied = [root.0];
+    let public = Submission::parse(&body).unwrap().with_supplied(&supplied);
 
     let identity = hirsel_compiler_id::IDENTITY;
     let stores =

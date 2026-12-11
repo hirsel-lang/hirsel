@@ -7,6 +7,7 @@ use hirsel_core_driver::code_admission::ObjectKey;
 use std::io;
 
 pub use super::grants::Grants;
+pub use super::package_staging::PackageRoot;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Attempt {
@@ -405,6 +406,7 @@ pub enum Request {
     DrainForkReader(Option<Child>, Group, Attempt, u64),
     FoundBucketFork(BucketFounderRequest),
     FoundCutFork(CutFounderRequest),
+    StagePackages(Attempt, Vec<PackageRoot>, Vec<[u8; 32]>),
     TailTelemetry(u64, Child, Vec<u8>, u64),
     /// The Catalog's decision on fork transfer T for (attempt, generation): `None` starts
     /// the fork worker on its links; `Some` drops every socket of T and answers empty.
@@ -534,6 +536,7 @@ pub enum Event {
     PlacesCancelled(Child, u64),
     TelemetryTailed(u64, TailOutcome),
     AssetsAccepted(Attempt),
+    PackagesStaged(Attempt),
     /// Fork transfer T's helper ends went to the journal helper for (attempt, generation,
     /// Place); the launcher holds the worker's ends. The closure names the assembly's code
     /// objects, empty for a found.
@@ -929,6 +932,28 @@ session_wire!(Request, "request tag", w, r;
     42 => DrainForkReader(s, t, a, g) { w.option(s, |w, v| v.put(w)); t.put(w); a.put(w); w.u64(*g); }
         => Self::DrainForkReader(r.option(Child::get)?, Group::get(r)?, Attempt::get(r)?, r.u64()?),
     41 => ReadForkPoint(job) { job.put(w); } => Self::ReadForkPoint(ForkPointRequest::get(r)?),
+    49 => StagePackages(a, manifest, held) {
+        a.put(w);
+        w.len(manifest.len());
+        for entry in manifest {
+            w.0.extend_from_slice(&entry.root);
+            w.u64(entry.len);
+        }
+        w.len(held.len());
+        for root in held {
+            w.0.extend_from_slice(root);
+        }
+    } => {
+        let a = Attempt::get(r)?;
+        let count = r.count(40)?;
+        let manifest = (0..count).map(|_| Ok(PackageRoot {
+            root: r.fixed::<32>()?,
+            len: r.u64()?,
+        })).collect::<io::Result<_>>()?;
+        let count = r.count(32)?;
+        let held = (0..count).map(|_| r.fixed::<32>()).collect::<io::Result<_>>()?;
+        Self::StagePackages(a, manifest, held)
+    },
     46 => FoundCutFork(job) { job.put(w); } => Self::FoundCutFork(CutFounderRequest::get(r)?),
     43 => FoundBucketFork(job) { job.put(w); } => Self::FoundBucketFork(BucketFounderRequest::get(r)?),
     44 => TailTelemetry(conn, child, cursor, max_bytes) { w.u64(*conn); child.put(w); w.bytes(cursor); w.u64(*max_bytes); }

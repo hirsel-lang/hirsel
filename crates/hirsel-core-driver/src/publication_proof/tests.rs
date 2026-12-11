@@ -32,6 +32,7 @@ fn publication_library_evidence_uses_checked_bodies_and_submitted_source_on_cach
     let mut files = BTreeMap::<String, Vec<u8>>::new();
     let mut expected = BTreeMap::new();
     let mut unused_dependency = String::new();
+    let mut supplied = Vec::new();
     for (name, source, usage) in [
         ("coalesced", "pub const n: u8 = 2u8\n", PinUse::SuppliedPure),
         ("absent", "pub const n: u8 = 9u8\n", PinUse::NeedsApproval),
@@ -121,11 +122,7 @@ fn publication_library_evidence_uses_checked_bodies_and_submitted_source_on_cach
             store.cache.install_entry(root, &encoded).unwrap();
         }
         if name != "host" && name != "coalesced" {
-            let hex = hirsel_core_ids::hex::encode(&root.0);
-            files.insert(
-                format!("vendor/packages/{}/{}", &hex[..2], &hex[2..]),
-                encoded,
-            );
+            supplied.push(root.0);
         }
         let allowance = if name == "allowed" { "Clock" } else { "" };
         let edge = format!(
@@ -168,7 +165,7 @@ fn publication_library_evidence_uses_checked_bodies_and_submitted_source_on_cach
     let lock = package_lock::encode(&hirsel_pkg_registry::package_lock::make_rows(&resolved));
     files.insert("hirsel.lock".into(), lock.into_bytes());
     let body = submission(&files);
-    let tree = Submission::parse(&body).unwrap();
+    let tree = Submission::parse(&body).unwrap().with_supplied(&supplied);
     let selected = resolved.workspace.selected().unwrap();
     let check = |tests| {
         Driver::new(hirsel_compiler_id::IDENTITY)
@@ -213,7 +210,7 @@ fn publication_library_evidence_uses_checked_bodies_and_submitted_source_on_cach
             "host",
             Condition::Source,
             "guest.test/host@1",
-            "missing submitted package bytes",
+            "missing staged package root",
         ),
         (
             "lent",

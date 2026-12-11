@@ -193,10 +193,16 @@ pub(super) enum Note {
     Failed(u64, Attempt, Failure),
 }
 
+/// A Hub's image bound and the package roots its class holds.
+pub(super) struct HubSource {
+    pub image_bytes: u64,
+    pub supplied: Vec<[u8; 32]>,
+}
+
 /// Where the worker's recipe comes from.
 enum Local {
     Publication(ContentHash),
-    Tree(Tree, Option<[u8; 32]>, Option<u64>),
+    Tree(Tree, Option<[u8; 32]>, Option<HubSource>),
     Recovered(crate::operator::Recovery),
 }
 pub(super) enum Source {
@@ -207,7 +213,7 @@ pub(super) enum Source {
     Publication(ContentHash),
     /// The worker publishes this source into the code store, which then sends it. With
     /// the tree's digest, the law gate runs on it first.
-    Tree(Tree, Option<[u8; 32]>, Option<u64>),
+    Tree(Tree, Option<[u8; 32]>, Option<HubSource>),
 }
 
 #[cfg(test)]
@@ -302,10 +308,10 @@ impl Worker {
             }
             Source::Publication(root) => (None, None, Some((Local::Publication(root), ours))),
             Source::Recovered(plan) => (None, None, Some((Local::Recovered(plan), ours))),
-            Source::Tree(tree, gate, image_bytes) => (
+            Source::Tree(tree, gate, hub_source) => (
                 None,
                 None,
-                Some((Local::Tree(tree, gate, image_bytes), ours)),
+                Some((Local::Tree(tree, gate, hub_source), ours)),
             ),
         };
         let cancelled = cancel.clone();
@@ -342,21 +348,15 @@ impl Worker {
                         }
                     }
                     Some((Local::Publication(root), ours)) => Some((root, ours)),
-                    Some((Local::Tree(tree, gate, image_bytes), ours)) => {
+                    Some((Local::Tree(tree, gate, hub_source), ours)) => {
                         // A Hub's pins are checked by its sealed `View` instead.
-                        if image_bytes.is_none()
+                        if hub_source.is_none()
                             && let Err(why) = lock_roots_allowed(&tree, &approvals.packages)
                         {
                             return tell(Note::Failed(id, attempt, why));
                         }
                         match publish(
-                            &admission,
-                            &tree,
-                            image_bytes,
-                            gate,
-                            &approvals,
-                            &cancelled,
-                            deadline,
+                            &admission, &tree, hub_source, gate, &approvals, &cancelled, deadline,
                         ) {
                             None => return,
                             Some(Ok((root, gated, held))) => {
@@ -584,7 +584,7 @@ pub use envelope::write_envelope;
 fn publish<'a>(
     ad: &Admission,
     tree: &Tree,
-    image_bytes: Option<u64>,
+    hub: Option<HubSource>,
     gate: Option<[u8; 32]>,
     approvals: &Approvals,
     cancel: &'a AtomicBool,
@@ -611,7 +611,7 @@ fn publish<'a>(
         Err(e) => return unrun(&e),
     };
     let source = dir.path().join("tree");
-    let view = match View::open(image_bytes, tree, ad, approvals, dir.path()) {
+    let view = match View::open(hub.as_ref(), tree, ad, approvals, dir.path()) {
         Ok(view) => view,
         Err(why) => return Some(Err(why)),
     };
@@ -648,7 +648,7 @@ fn publish<'a>(
     let package = tree.source_package();
     // A Hub checks the built recipe against the request even when its grants come
     // from the manifest.
-    if image_bytes.is_none() || !package.as_ref().is_some_and(|p| p.program.is_some()) {
+    if hub.is_none() || !package.as_ref().is_some_and(|p| p.program.is_some()) {
         for grant in &tree.grants {
             args.extend(["--grant".into(), grant.clone()]);
         }

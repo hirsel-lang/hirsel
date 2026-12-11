@@ -19,7 +19,8 @@
 //! no kept generation or pending staging names. It deletes beneath the open `generations/`
 //! and `blobs/` directories without following a link, and an entry of any kind under a
 //! digest's name goes like a generation or blob would.
-use super::session::{Attempt, ClassAssetReuse, Event, ManifestFile};
+use super::session::{Attempt, ClassAssetReuse, Event, ManifestFile, PackageRoot};
+use super::{Images, Launcher};
 use hirsel_core_ids::hex;
 use hirsel_durable_publish::durable_publish;
 use sha2::{Digest, Sha256};
@@ -47,6 +48,56 @@ const EMPTY_SHA256: [u8; 32] = [
     0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14, 0x9a, 0xfb, 0xf4, 0xc8, 0x99, 0x6f, 0xb9, 0x24,
     0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b, 0x93, 0x4c, 0xa4, 0x95, 0x99, 0x1b, 0x78, 0x52, 0xb8, 0x55,
 ];
+
+pub(super) fn need_events(attempt: Attempt, digests: Vec<Vec<u8>>) -> Vec<Event> {
+    let count = digests.len().div_ceil(NEED_PART);
+    digests
+        .chunks(NEED_PART)
+        .enumerate()
+        .map(|(i, part)| Event::AssetsNeed(attempt, part.to_vec(), i + 1 == count))
+        .collect()
+}
+
+impl<I: Images> Launcher<I> {
+    pub(super) fn stage_assets(
+        &mut self,
+        attempt: Attempt,
+        roots: Vec<String>,
+        files: Vec<ManifestFile>,
+        reuse: Option<ClassAssetReuse>,
+    ) {
+        self.session
+            .extend(self.assets.start(attempt, roots, files, reuse));
+    }
+
+    pub(super) fn stage_packages(
+        &mut self,
+        attempt: Attempt,
+        manifest: Vec<PackageRoot>,
+        held: Vec<[u8; 32]>,
+    ) {
+        self.session
+            .extend(self.packages.start(attempt, manifest, held));
+    }
+
+    pub(super) fn stage_data(&mut self, attempt: Attempt, bytes: &[u8]) {
+        if self.packages.contains(attempt) {
+            let event = self.packages.data(attempt, bytes);
+            self.emit(event);
+        } else {
+            self.session.extend(self.assets.data(attempt, bytes));
+        }
+    }
+
+    pub(super) fn stage_end(&mut self, attempt: Attempt) {
+        if self.packages.contains(attempt) {
+            let event = self.packages.end(attempt);
+            self.emit(event);
+        } else {
+            self.session.extend(self.assets.end(attempt));
+        }
+    }
+}
 
 struct MissingBlob {
     path: String,
@@ -239,15 +290,7 @@ impl AssetStager {
             return Ok(vec![Event::AssetsStaged(attempt, digest)]);
         }
 
-        let mut events = Vec::new();
-        let total_missing = missing.len();
-        let mut at = 0;
-        while at < total_missing {
-            let end = (at + NEED_PART).min(total_missing);
-            let digests = missing[at..end].iter().map(|m| m.digest.to_vec()).collect();
-            at = end;
-            events.push(Event::AssetsNeed(attempt, digests, at == total_missing));
-        }
+        let events = need_events(attempt, missing.iter().map(|m| m.digest.to_vec()).collect());
         self.pending.insert(
             attempt,
             PendingStage {

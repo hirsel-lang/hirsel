@@ -828,8 +828,11 @@ The `code` member name is explicit. Both classes use the Template member's
 `Program.grants` as a valued ceiling, which is empty if the grants are omitted.
 `Published` also uses that member's pinned package roots. The operator approves
 the ceiling in deploy preview before template admission. A Published class's optional `asset_bytes` bounds the sum of its release file lengths per path.
-Omitting the bound or setting it to zero disables Hub staging. Every release root needs a
+Omitting the bound or setting it to zero disables staging release files. Every release root needs a
 matching `ReadOnlyDir` grant in the class ceiling and in the admitted recipe.
+A Hub stages unapproved library pins by package root with `places.begin_packages`.
+The frozen publish check must prove those pins `SuppliedPure`.
+Inline `vendor/packages/` entries in the publish tree are refused.
 A class can declare
 `room: Some(Pool("name"))` or `room: Some(Process)` and
 `fork: Some(true)` to approve copying retained state between children.

@@ -5,7 +5,7 @@
 //! the public publish body it was given. No other build path issues a receipt.
 use super::packages::{self, PackageInput};
 use hirsel_core_driver::code_store::{
-    CodeStore, PUBLISH_APPROVALS, PUBLISH_BODY, PUBLISH_EVIDENCE, PUBLISH_RECEIPT,
+    CodeStore, PUBLISH_APPROVALS, PUBLISH_BODY, PUBLISH_EVIDENCE, PUBLISH_RECEIPT, PUBLISH_SUPPLIED,
 };
 use hirsel_core_driver::{Driver, Meter, NativeOptions};
 use hirsel_core_ids::ContentHash;
@@ -59,7 +59,12 @@ impl Request {
         let directory = directory.as_deref().ok_or("publication needs a package")?;
         let n_place = n_place.unwrap_or(crate::launch_settings::PLACE_DEFAULT_BYTES);
         let body = std::fs::read(self.dir.join(PUBLISH_BODY))?;
-        let tree = Submission::parse(&body)?;
+        let roots = std::fs::read(self.dir.join(PUBLISH_SUPPLIED))?;
+        let (supplied, remainder) = roots.as_chunks::<32>();
+        if !remainder.is_empty() {
+            return Err("publication supplied file has a partial package root".into());
+        }
+        let tree = Submission::parse(&body)?.with_supplied(supplied);
         let approvals = std::fs::read(self.dir.join(PUBLISH_APPROVALS))?;
         let (approved, remainder) = approvals.as_chunks::<32>();
         if !remainder.is_empty() {

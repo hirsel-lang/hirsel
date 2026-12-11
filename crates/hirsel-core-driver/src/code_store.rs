@@ -46,6 +46,8 @@ pub const PUBLISH_RECIPE_STAGE: &str = "HIRSEL_PUBLISH_RECIPE_STAGE";
 pub const PUBLISH_EVIDENCE: &str = "HIRSEL_PUBLISH_EVIDENCE";
 pub const PUBLISH_BODY: &str = "body";
 pub const PUBLISH_APPROVALS: &str = "approvals";
+/// The exact staged roots admitted to the build's sealed package view.
+pub const PUBLISH_SUPPLIED: &str = "supplied";
 pub const PUBLISH_RECEIPT: &str = "evidence";
 
 pub use hirsel_code_admission::ObjectKind;

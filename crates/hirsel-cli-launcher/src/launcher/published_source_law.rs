@@ -39,9 +39,8 @@ fn library(source: &'static str) -> (Root, Vec<u8>) {
     content.inventory().unwrap().encode().unwrap()
 }
 
-/// A member package whose root lock pins `root` for `fixture.test/json@1`, with `vendored`
-/// submitted at that root's `vendor/packages` path.
-fn tree(root: Root, vendored: Option<&[u8]>) -> Tree {
+/// A member package whose root lock pins `root` for `fixture.test/json@1`.
+fn tree(root: Root) -> Tree {
     let lock = format!(
         concat!(
             "// hirsel.lock: written by hirsel; do not edit.\n",
@@ -69,17 +68,10 @@ fn tree(root: Root, vendored: Option<&[u8]>) -> Tree {
         root = root
     );
     let manifest = "pkg_v1.Package(name: \"local/app\", version: \"1.0.0\", sources: [])\n";
-    let mut files = vec![
+    let files = vec![
         ("hirsel.hcfg".to_string(), manifest.as_bytes().to_vec()),
         ("hirsel.lock".to_string(), lock.into_bytes()),
     ];
-    if let Some(bytes) = vendored {
-        let hex = hirsel_core_ids::hex::encode(&root.0);
-        files.push((
-            format!("vendor/packages/{}/{}", &hex[..2], &hex[2..]),
-            bytes.to_vec(),
-        ));
-    }
     Tree {
         package: ".".into(),
         files,
@@ -106,8 +98,8 @@ fn sealed_view_discloses_no_other_groups_roots() {
         fs::create_dir(&path).unwrap();
         path
     };
-    let pinned = tree(root, None);
-    let cold = seal(&pinned, &[], &host, &scratch("cold")).err();
+    let pinned = tree(root);
+    let cold = seal(&pinned, &[], &[], &host, &scratch("cold")).err();
     assert!(
         matches!(&cold, Some(Failure::Invalid(text)) if text.starts_with(
             &format!("SuppliedPure MissingPackageBytes for {ID} {root} ")
@@ -118,7 +110,7 @@ fn sealed_view_discloses_no_other_groups_roots() {
     other.install_entry(root, &bytes).unwrap();
     let warm = scratch("warm");
     assert_eq!(
-        seal(&pinned, &[], &host, &warm).err(),
+        seal(&pinned, &[], &[], &host, &warm).err(),
         cold,
         "another group's cached root changed the refusal"
     );
@@ -127,28 +119,26 @@ fn sealed_view_discloses_no_other_groups_roots() {
         "a refused view read the shared store"
     );
 
-    let approved = seal(&pinned, &[root.0], &host, &scratch("approved")).unwrap();
+    let approved = seal(&pinned, &[root.0], &[], &host, &scratch("approved")).unwrap();
     assert!(holds(&approved.packages, root));
 
-    let empty = dir.path().join("empty");
-    let submitted = seal(
-        &tree(root, Some(&bytes)),
-        &[],
-        &empty,
-        &scratch("submitted"),
-    )
-    .unwrap();
-    assert!(holds(&submitted.packages, root));
-    assert!(submitted.supplied.contains(&(ID.to_string(), root)));
-    let mut forged = bytes.clone();
-    forged.push(0);
+    let supplied = seal(&pinned, &[], &[root.0], &host, &scratch("supplied")).unwrap();
+    assert!(holds(&supplied.packages, root));
+    assert!(supplied.supplied.contains(&(ID.to_string(), root)));
+
+    let mut inline = tree(root);
+    let hex = hirsel_core_ids::hex::encode(&root.0);
+    inline.files.push((
+        format!("vendor/packages/{}/{}", &hex[..2], &hex[2..]),
+        bytes,
+    ));
     assert_eq!(
-        seal(&tree(root, Some(&forged)), &[], &empty, &scratch("forged")).err(),
-        Some(Failure::Invalid(format!(
-            "SuppliedPure InvalidPackageBytes for {ID} {root}: submitted bytes do not match {root}"
-        )))
+        seal(&inline, &[], &[root.0], &host, &scratch("inline")).err(),
+        Some(Failure::Invalid(
+            "publish source: inline vendor/packages is unsupported; stage package roots".into()
+        ))
     );
-    let mut git = tree(root, Some(&bytes));
+    let mut git = tree(root);
     git.files[1].1 = String::from_utf8(git.files[1].1.clone())
         .unwrap()
         .replace(
@@ -157,7 +147,7 @@ fn sealed_view_discloses_no_other_groups_roots() {
         )
         .into_bytes();
     assert!(
-        matches!(seal(&git, &[], &host, &scratch("git")), Err(Failure::Invalid(text))
+        matches!(seal(&git, &[], &[root.0], &host, &scratch("git")), Err(Failure::Invalid(text))
             if text.starts_with(&format!("SuppliedPure GitSource for {ID} {root} "))
                 && text.ends_with("Git pins require a verified fetch and class approval"))
     );
@@ -172,13 +162,13 @@ fn publication_receipt_requires_pin_provenance_and_approval() {
         .unwrap()
         .install_entry(root, &bytes)
         .unwrap();
-    let view = |name, vendored, approved: &[[u8; 32]]| {
+    let view = |name, approved: &[[u8; 32]], supplied: &[[u8; 32]]| {
         let scratch = dir.path().join(name);
         fs::create_dir(&scratch).unwrap();
-        seal(&tree(root, vendored), approved, &host, &scratch).unwrap()
+        seal(&tree(root), approved, supplied, &host, &scratch).unwrap()
     };
-    let approved = view("approved", None, &[root.0]);
-    let supplied = view("supplied", Some(&bytes), &[]);
+    let approved = view("approved", &[root.0], &[]);
+    let supplied = view("supplied", &[], &[root.0]);
     let recipe = ContentHash([0x45; 32]);
     let toolchain = b"fixture compiler";
     for (view, correct, wrong, condition) in [
@@ -283,7 +273,7 @@ fn publication_cli_names_the_refused_pin_and_boundary() {
         ),
     ] {
         let (root, bytes) = library(library_source);
-        let mut tree = tree(root, Some(&bytes));
+        let mut tree = tree(root);
         let manifest = format!(
             r#"pkg_v1.Package(name:"local/app",version:"1.0.0",min_hirsel:"0.5.0",charge:ChargeV1,sources:[("main.hirsel","main")],dependencies:[("json",Published(package:"fixture.test/json",major:1,root:"{root}",locator:Store,authority:[{allowance}]))])"#
         );
@@ -303,10 +293,17 @@ fn publication_cli_names_the_refused_pin_and_boundary() {
         tree.files[1].1 =
             package_lock::encode(&hirsel_pkg_registry::package_lock::make_rows(&resolution))
                 .into_bytes();
+        PackageStore::new(Some(dir.path().join("packages")))
+            .unwrap()
+            .install_entry(root, &bytes)
+            .unwrap();
         let refused = super::super::publish(
             &ad,
             &tree,
-            Some(1 << 20),
+            Some(HubSource {
+                image_bytes: 1 << 20,
+                supplied: vec![root.0],
+            }),
             None,
             &Approvals::default(),
             &AtomicBool::new(false),
@@ -320,7 +317,6 @@ fn publication_cli_names_the_refused_pin_and_boundary() {
             matches!(&refused, Some(Failure::Uncompiled(text)) if text.contains(&expected)),
             "{name}: expected {expected:?}, got {refused:?}"
         );
-        assert!(!holds(&dir.path().join("packages"), root));
     }
 }
 
@@ -440,12 +436,12 @@ fn sealed_view_admits_approved_toolchain_vendored_pins_without_host_store() {
         fs::create_dir(&path).unwrap();
         path
     };
-    let pinned = tree(root, None);
-    let refused = seal(&pinned, &[], &empty_host, &scratch("unapproved")).err();
+    let pinned = tree(root);
+    let refused = seal(&pinned, &[], &[], &empty_host, &scratch("unapproved")).err();
     assert!(
         matches!(&refused, Some(Failure::Invalid(text)) if text.contains(ID)),
         "{refused:?}"
     );
-    let approved = seal(&pinned, &[root.0], &empty_host, &scratch("approved")).unwrap();
+    let approved = seal(&pinned, &[root.0], &[], &empty_host, &scratch("approved")).unwrap();
     assert!(!holds(&approved.packages, root));
 }

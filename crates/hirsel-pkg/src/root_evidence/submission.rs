@@ -4,12 +4,13 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Component, Path};
 
-/// Borrows the staged bytes, including the lock and vendored C; no path here is opened.
+/// Borrows the staged bytes, including the lock; no path here is opened.
 /// The admission owner applies its request/expanded-byte limits before parsing.
 pub struct Submission<'a> {
     pub(super) tree: Hash,
     pub package: &'a str,
     files: BTreeMap<&'a str, &'a [u8]>,
+    supplied: &'a [[u8; 32]],
 }
 
 impl<'a> Submission<'a> {
@@ -35,6 +36,9 @@ impl<'a> Submission<'a> {
         let mut files = BTreeMap::new();
         for _ in 0..count(&mut bytes)? {
             let path = text(&mut bytes)?;
+            if path == "vendor/packages" || path.starts_with("vendor/packages/") {
+                return Err("inline vendor/packages is unsupported; stage package roots");
+            }
             if path.is_empty()
                 || path
                     .split('/')
@@ -57,6 +61,7 @@ impl<'a> Submission<'a> {
             tree: Sha256::digest(body).into(),
             package,
             files,
+            supplied: &[],
         })
     }
 
@@ -70,25 +75,13 @@ impl<'a> Submission<'a> {
         self.files["hirsel.lock"]
     }
 
-    /// A host-store cache hit never produces this witness.
-    pub fn supplies(
-        &self,
-        id: &crate::package_content::Id,
-        root: crate::package_content::Root,
-        version: &crate::package_manifest::name::Version,
-    ) -> Result<bool, String> {
-        use crate::package_content::{Content, Root};
-        let hex = hirsel_core_ids::hex::encode(&root.0);
-        let Some(bytes) = self.file(&format!("vendor/packages/{}/{}", &hex[..2], &hex[2..])) else {
-            return Ok(false);
-        };
-        if Root::of(bytes) != root {
-            return Err(format!("submitted bytes do not match {root}"));
-        }
-        let content = Content::decode_as(&bytes::Bytes::copy_from_slice(bytes), false)?;
-        if content.id != *id || content.version != *version {
-            return Err(format!("wrong submitted package for {id}"));
-        }
-        Ok(true)
+    /// The launcher records exactly the staged roots it admitted to the sealed view.
+    pub fn with_supplied(mut self, supplied: &'a [[u8; 32]]) -> Self {
+        self.supplied = supplied;
+        self
+    }
+
+    pub fn supplies(&self, root: crate::package_content::Root) -> bool {
+        self.supplied.contains(&root.0)
     }
 }

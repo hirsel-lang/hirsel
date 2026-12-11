@@ -39,6 +39,7 @@ pub(crate) mod loopback;
 pub mod objects;
 mod operator_remote;
 pub mod pack_host;
+mod package_staging;
 pub mod place_dir;
 mod places;
 mod ready;
@@ -254,6 +255,7 @@ pub struct Launcher<I> {
     /// Assembled closures going to the Fleet's code prefix, each holding its answer.
     publications: code_publication::Publications,
     assets: assets::AssetStager,
+    packages: package_staging::PackageStager,
     /// The Fleet link helper the host starts (fleet.md FLT-10).
     link: link::Link,
     /// The Fleet host journal helper the host starts (fleet.md FLT-10).
@@ -381,6 +383,7 @@ impl<I: Images> Launcher<I> {
             erasures: seat_erasure::Erasures::new(state),
             publications: code_publication::Publications::new(state),
             assets: assets::AssetStager::new(state),
+            packages: package_staging::PackageStager::new(state),
             objects: ObjectLifecycle::new(images),
             session: ControlSession::default(),
             hub_calls: Default::default(),
@@ -604,6 +607,7 @@ impl<I: Images> Launcher<I> {
                 }
                 self.publications.cancel(attempt);
                 self.assets.cancel(attempt);
+                self.packages.cancel(attempt);
                 self.collection(Collection::Release(attempt));
             }
             Request::HoldAdmission(attempt) => {
@@ -678,17 +682,13 @@ impl<I: Images> Launcher<I> {
             }
             Request::EdgeRoutes(table) => self.supervisor.set_edge_routes(table),
             Request::StageAssets(_, attempt, roots, files, _, reuse) => {
-                let events = self.assets.start(attempt, roots, files, reuse);
-                self.session.extend(events);
+                self.stage_assets(attempt, roots, files, reuse)
             }
-            Request::StageAssetsData(attempt, bytes) => {
-                let events = self.assets.data(attempt, &bytes);
-                self.session.extend(events);
+            Request::StagePackages(attempt, manifest, held) => {
+                self.stage_packages(attempt, manifest, held)
             }
-            Request::StageAssetsEnd(attempt) => {
-                let events = self.assets.end(attempt);
-                self.session.extend(events);
-            }
+            Request::StageAssetsData(attempt, bytes) => self.stage_data(attempt, &bytes),
+            Request::StageAssetsEnd(attempt) => self.stage_end(attempt),
             Request::StartJournal(inc, endpoint, region, bucket, prefix) => {
                 self.start_journal(inc, endpoint, region, bucket, prefix);
             }
@@ -723,6 +723,7 @@ impl<I: Images> Launcher<I> {
         }
         self.publications.clear();
         self.assets.clear();
+        self.packages.clear();
         self.hello_journal();
         self.detach_hubs(true);
     }
