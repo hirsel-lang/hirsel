@@ -1744,3 +1744,253 @@ fn directory_cold_open_held_and_followed_snapshots_survive_pack_retirement(
     }
     close(take reopened)
 }
+
+type FirstWriteHandles {
+    rows: Table[u64, Bytes],
+    extra: Table[u64, Bytes],
+    meta: Cell[u64],
+    events: Log[Bytes]
+}
+
+fn first_write_schema(mut d: Declare) -> Result[FirstWriteHandles, Error] {
+    let mut t_rows = declare_table_with(mut d, "rows", std.codec.key_u64(), std.codec.of_bytes())?
+    let rows = finish(mut d, take t_rows)?
+    let mut t_extra = declare_table_with(mut d, "extra", std.codec.key_u64(), std.codec.of_bytes())?
+    let extra = finish(mut d, take t_extra)?
+    let meta = declare_cell(mut d, "meta", std.codec.of_u64())?
+    let events = declare_log(mut d, "events", std.codec.of_bytes(), Forever)?
+    Ok(FirstWriteHandles(rows, extra, meta, events))
+}
+
+fn cold_open_first_write_bytes(
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+    count: u64,
+) -> Result[(u64, u64), Error] waits {
+    let mut options = csim_publication_options()
+    options.pack_bytes = 262144
+    options.checkpoint_bytes = 8388608
+    options.resident_limit = 33554432
+    let (
+        root,
+        server,
+    ) = sim_disk_mount_port(
+        tasks,
+        c,
+        std.sim.fs.new(),
+        std.sim.world.plan(5536),
+        524288u64,
+        67108864u64,
+        None,
+    )
+    let dir = csim_publication_set_up(root, "store")?
+    let mut db = open_funded(tasks, dir, c, r, options)?
+    let h = bind_declaration(mut db, Migrate, first_write_schema)?
+    for batch in 0 .. count / 64 {
+        let Committed(
+            _,
+        ) = run(
+            mut db,
+            None,
+            (copy_env(h.rows), copy_env(h.extra), copy_env(h.meta), copy_env(h.events), batch),
+            fn(mut tx, env) -> Result[(), Error] {
+                for key in env.4 * 64 .. (env.4 + 1) * 64 {
+                    put(mut tx, env.0, key, cold_open_value(key))?
+                    put(mut tx, env.1, key, cold_open_value(key + 50000))?
+                }
+                if env.4 == 0 {
+                    cell_set(mut tx, env.2, 42u64)?
+                    let _ = append(mut tx, env.3, cold_open_value(90000))?
+                }
+                Ok(())
+            },
+        )? else {
+            fail("first write fixture refused seed batch")
+        }
+    }
+    let _ = checkpoint(mut db)?
+    close(take db)?
+    let (_, record) = read_page_manifest_file(dir)?
+    let mut pack_bytes = 0u64
+    for seq in 1u64 .. record.next_pack {
+        let path = failure_result_from_rep(manifest.paged_pack_path(seq))?
+        match host.stat(dir, path) {
+            Ok(file) => {
+                pack_bytes += file.size
+            },
+            Error(NotFound) => (),
+            Error(e) => return Error(Io(e)),
+        }
+    }
+    drop(take dir)
+    let image = sim_disk_unmount(take root, take server)
+    let (
+        send,
+        recv,
+    ): (Sender[List[std.sim.fs.IoEvent]], Receiver[List[std.sim.fs.IoEvent]]) = channel.new(1)
+    let (
+        fresh,
+        worker,
+    ) = sim_disk_mount_port(
+        tasks,
+        c,
+        take image,
+        std.sim.world.plan(5537),
+        524288u64,
+        67108864u64,
+        Some(IoOrder(take send)),
+    )
+    let directory = host.open_dir(fresh, "store") ?=> Io
+    options.create = false
+    let mut reopened = open_funded(tasks, directory, c, r, options)?
+    let h2 = bind_declaration(mut reopened, Migrate, first_write_schema)?
+    if !has_lazy_checkpoint(reopened) {
+        fail("matching bind_declaration(Migrate) eagerly hydrated lazy checkpoint")
+    }
+    let Committed(
+        done,
+    ) = run(
+        mut reopened,
+        None,
+        (copy_env(h2.rows), copy_env(h2.extra), copy_env(h2.meta), copy_env(h2.events)),
+        fn(mut tx, env) -> Result[bool, Error] {
+            let saw = fetch(tx, env.0, 0u64)? == Some(cold_open_value(0u64))
+            put(mut tx, env.0, 0u64, cold_open_tail_value(0u64, 1u64))?
+            put(mut tx, env.0, 99999u64, cold_open_tail_value(99999u64, 1u64))?
+            let deleted = delete(mut tx, env.0, 1u64)?
+            put(mut tx, env.1, 0u64, cold_open_tail_value(0u64, 2u64))?
+            cell_set(mut tx, env.2, 43u64)?
+            let _ = append(mut tx, env.3, cold_open_tail_value(1u64, 3u64))?
+            Ok(saw && deleted)
+        },
+    )? else {
+        fail("first write transaction refused")
+    }
+    if !done.value || !has_lazy_checkpoint(reopened) {
+        fail("first write transaction lost prior or eagerly hydrated lazy checkpoint")
+    }
+    // Barrier marks end of open + bind_declaration + first write tx, excluding reads/close.
+    host.sync_dir(fresh) ?=> Io
+    let rd = reader(reopened)?
+    let snap = snapshot(reopened)
+    let far = count - 1
+    if get(rd, snap, h2.rows, 0u64)? != Some(cold_open_tail_value(0u64, 1u64))
+        || get(rd, snap, h2.rows, 1u64)? != None
+        || get(rd, snap, h2.rows, 99999u64)? != Some(cold_open_tail_value(99999u64, 1u64))
+        || get(rd, snap, h2.rows, far)? != Some(cold_open_value(far))
+        || get(rd, snap, h2.extra, 0u64)? != Some(cold_open_tail_value(0u64, 2u64))
+        || get(rd, snap, h2.extra, far)? != Some(cold_open_value(far + 50000))
+        || cell_get(rd, snap, h2.meta)? != Some(43u64)
+        || log_get(rd, snap, h2.events, 0u64)? != Some(cold_open_value(90000))
+        || log_get(rd, snap, h2.events, 1u64)? != Some(cold_open_tail_value(1u64, 3u64)) {
+        fail("first write transaction lost hot or cold state")
+    }
+    let _ = checkpoint(mut reopened)?
+    close(take reopened)?
+    let verify_db = open_funded(tasks, directory, c, r, options)?
+    let vrd = reader(verify_db)?
+    let vsnap = snapshot(verify_db)
+    if get(vrd, vsnap, h2.rows, 0u64)? != Some(cold_open_tail_value(0u64, 1u64))
+        || get(vrd, vsnap, h2.rows, 1u64)? != None
+        || get(vrd, vsnap, h2.rows, 99999u64)? != Some(cold_open_tail_value(99999u64, 1u64))
+        || get(vrd, vsnap, h2.rows, far)? != Some(cold_open_value(far))
+        || cell_get(vrd, vsnap, h2.meta)? != Some(43u64) {
+        fail("reopen after post-first-write checkpoint lost state")
+    }
+    close(take verify_db)?
+    let _ = scrub_directory(directory, c)?
+    drop(take directory)
+    let _ = sim_disk_unmount(take fresh, take worker)
+    let trace = result.unwrap(channel.receive(recv))
+    let mut read_bytes = 0u64
+    for event in trace {
+        match event {
+            FileRead(_, _, bytes_read) => {
+                read_bytes += bytes_read
+            },
+            DirectorySynced(0, _) => return Ok((pack_bytes, read_bytes)),
+            _ => (),
+        }
+    }
+    Error(Missing("cold open first-write read measurement boundary"))
+}
+
+@test
+fn directory_cold_open_first_write_read_scaling(
+    d: Dir,
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+) -> Result[(), Error] waits {
+    let (small, small_read) = cold_open_first_write_bytes(tasks, c, r, 1024)?
+    let (large, large_read) = cold_open_first_write_bytes(tasks, c, r, 8192)?
+    let read_ratio: f64 = float.from_int(large_read) / float.from_int(small_read)
+    let size_ratio: f64 = float.from_int(large) / float.from_int(small)
+    if small_read == 0
+        || large_read == 0
+        || large < 4 * small
+        || large_read * 10 > large
+        || float.lt(0.1 * std.float.ln(size_ratio), std.float.ln(read_ratio)) {
+        fail(
+            "cold open + bind_declaration + first write read \(small_read)/\(small) and \(large_read)/\(large) bytes",
+        )
+    }
+    // Tamper an untouched cold checkpoint leaf and verify it still fails SHA-256
+    // authentication with Corrupt AFTER bind_declaration + first write tx committed.
+    let dir = disk_test_directory(d)
+    let mut options = csim_publication_options()
+    options.checkpoint_bytes = 8388608
+    let mut db = open_funded(tasks, dir, c, r, options)?
+    let rows = cold_open_fixture(mut db, 256)?
+    let cold_ptr = {
+        let head = snapshot(db)
+        let prefix = failure_result_from_rep(catalog.prefix(rows.id))?
+        let tree = option.unwrap(page_layout.collection_child(head.roots.collections.root, prefix))
+        let leaf = option.unwrap(page_layout.leaf_at_rank(tree, 255))
+        let stamp = page_layout.stamp(page_layout.image_of(leaf))
+        let locations = manifest.pack_locations(disk_state(db).packs)
+        option.unwrap(std.omap.get(locations.frames.values, stamp)).place
+    }
+    let cold_name = failure_result_from_rep(manifest.paged_pack_path(cold_ptr.pack))?
+    close(take db)?
+    l66_flip_byte(dir, cold_name, cold_ptr.offset + 16 + int.widen(cold_ptr.wire) - 1)?
+    options.create = false
+    let mut reopened = open_funded(tasks, dir, c, r, options)?
+    allow_unverified_teardown(mut reopened)
+    let rows2 = bind_declaration(
+        mut reopened,
+        Migrate,
+        fn(mut decl) -> Result[Table[u64, Bytes], Error] {
+            let mut t = declare_table_with(
+                mut decl,
+                "rows",
+                std.codec.key_u64(),
+                std.codec.of_bytes(),
+            )?
+            finish(mut decl, take t)
+        },
+    )?
+    let Committed(
+        _,
+    ) = run(
+        mut reopened,
+        None,
+        copy_env(rows2),
+        fn(mut tx, table) -> Result[(), Error] {
+            put(mut tx, table, 0u64, cold_open_tail_value(0u64, 7u64))
+        },
+    )? else {
+        fail("first write away from tampered leaf was refused")
+    }
+    let rd = reader(reopened)?
+    let snap = snapshot(reopened)
+    if get(rd, snap, rows2, 0u64)? != Some(cold_open_tail_value(0u64, 7u64)) {
+        fail("first write value not readable before reading damaged cold leaf")
+    }
+    match get(rd, snap, rows2, 255u64) {
+        Error(Corrupt(fault)) if fault.file == cold_name && fault.offset == cold_ptr.offset => (),
+        _ => fail("tampered untouched cold leaf was not rejected after first write commit"),
+    }
+    close(take reopened)
+}

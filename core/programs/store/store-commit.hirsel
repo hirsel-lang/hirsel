@@ -210,6 +210,20 @@ fn prepare_run_commit[R, A](
             Error(take problem) => return Error(take problem),
         }
     }
+    if has_lazy_checkpoint(db) {
+        let reserved = edit_disk(
+            mut db.disk,
+            scoped fn(mut state: DiskState) -> Result[(), Error] {
+                failure_result_from_rep(types
+                    .capacity(map.try_reserve(mut state.lazy_snapshots, 1)))
+            },
+        )
+        match reserved {
+            Ok(()) => (),
+            Error(Full(problem)) => return Ok(OverLimit(take draft, problem)),
+            Error(take problem) => return Error(take problem),
+        }
+    }
     if batch_follow
         || directory_journal(db)
         || option.is_none(branch_follower_slot(db.followers, branch_id)) {
@@ -268,13 +282,28 @@ fn commit_prepared[R, A](
         let reserved_callers = replace(mut ready.stream_callers, list.new())
         apply_stream_cache_commit(mut db, take wc, ready.replies, take reserved_callers)
     }
-    if let Some(take inline_plan) = replace(mut ready.inline_plan, None) {
+    let is_lazy = has_lazy_checkpoint(db)
+    let mut old_lazy_root: Option[
+        (u64, Arc[page_layout.Page]),
+    ] = if let Some(take inline_plan) = replace(mut ready.inline_plan, None) {
         let mut plan = take inline_plan
-        pages.edit_inline_collection(
+        let saved = pages.edit_inline_collection(
             mut db.holders,
             i,
-            scoped fn(mut tree: pages.PageTree) {
+            scoped fn(mut tree: pages.PageTree) -> Option[(u64, Arc[page_layout.Page])] {
+                let prev = if is_lazy && option.is_some(tree.checkpoint) {
+                    let unique = option
+                        .is_some(arc.with_unique(mut tree.root, fn(mut _page: page_layout.Page) {}))
+                    if !unique {
+                        Some((pages.tree_stamp(tree), arc.share(tree.root)))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
                 txn.install_inline_tree(mut tree, mut plan.data, ready.edits, ready.order)
+                take prev
             },
         )
         let deferred = match view plan.streams {
@@ -290,6 +319,16 @@ fn commit_prepared[R, A](
                 },
             )
         }
+        take saved
+    } else if is_lazy {
+        let head = pages.holder_heads(db.holders)[i]
+        if option.is_some(head.roots.collections.checkpoint) {
+            Some((pages.tree_stamp(head.roots.collections), arc.share(head.roots.collections.root)))
+        } else {
+            None
+        }
+    } else {
+        None
     }
     let txn.Ran(
         value: take value,
@@ -331,6 +370,18 @@ fn commit_prepared[R, A](
             _ => None,
         }
         pages.commit_roots(mut db.holders, i, take candidate, take bank, old_bytes, count_bytes)
+    }
+    if let Some((old_stamp, take prev_root)) = take old_lazy_root {
+        let mut old_root = take prev_root
+        if pages.tree_stamp(pages.holder_heads(db.holders)[i].roots.collections) != old_stamp {
+            let unique = option
+                .is_some(arc.with_unique(mut old_root, fn(mut _page: page_layout.Page) {}))
+            if !unique {
+                if let Some(mut state) = db.disk {
+                    map.insert(mut state.lazy_snapshots, old_stamp, take old_root)
+                }
+            }
+        }
     }
     if deferred_streams {
         coalesce_turn_stream_edits(mut db.turn_batch, take replies)
@@ -536,6 +587,18 @@ fn settle_draft[R, A](
         Ok(()) => (),
         Error(Full(problem)) => return Ok(OverLimit(take settled, problem)),
         Error(take problem) => return Error(take problem),
+    }
+    if has_lazy_checkpoint(db) {
+        hydrate_checkpoint_holders(mut db)?
+        if let Some(mut roots) = settled.roots {
+            if option.is_some(roots.collections.checkpoint) {
+                let hydrated = failure_result_from_rep(manifest.hydrate_page_tree(
+                    log_directory(db)?,
+                    roots.collections,
+                ))?
+                roots.collections = take hydrated
+            }
+        }
     }
     let counted = {
         let Some(roots) = view settled.roots else {

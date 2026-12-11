@@ -505,7 +505,22 @@ fn handle_call_miss(
 ) -> Result[MissDecision, Error] waits {
     let mut call = take carry
     if let SeekCheckpoint(tree, domain) = view state.seek {
-        deliver_checkpoint_miss(log_directory(db)?, tree, domain, state, mut call.pins)?
+        let mut cache: Option[Arc[pages.CheckpointCache]] = match view db.disk {
+            Some(disk) => clone(disk.lazy_index_cache),
+            None => None,
+        }
+        deliver_checkpoint_miss(log_directory(db)?, tree, domain, state, mut call.pins, mut cache)?
+        if let Some(take updated) = take cache {
+            let mut next_cache: Option[Arc[pages.CheckpointCache]] = Some(take updated)
+            edit_disk(
+                mut db.disk,
+                scoped fn(mut disk: DiskState) {
+                    if let Some(take ready) = replace(mut next_cache, None) {
+                        disk.lazy_index_cache = Some(take ready)
+                    }
+                },
+            )
+        }
         return Ok(MissRetried(take call))
     }
     let source = call_page_source_on(db, i, state.miss_source)?
@@ -668,11 +683,17 @@ fn retry_served_attempt(
         Ok(drafted) => drafted.remaining_steps,
         Error(take refusal) => return Ok(DecideAttempt(Error(take refusal))),
     }
-    if let Some(AttemptFold(_) | AttemptHydrate | AttemptMiss(_)) = state.stopped {
-        count_rerun(mut db, available.steps - remaining)
-        available.steps = remaining
-        if remaining == 0 {
-            return Ok(DecideAttempt(Error(DraftStopped(OutOfSteps(total_steps)))))
+    let checkpoint_miss = match (view state.stopped, view state.seek) {
+        (Some(AttemptMiss(_)), SeekCheckpoint(_, _)) => true,
+        _ => false,
+    }
+    if !checkpoint_miss {
+        if let Some(AttemptFold(_) | AttemptHydrate | AttemptMiss(_)) = state.stopped {
+            count_rerun(mut db, available.steps - remaining)
+            available.steps = remaining
+            if remaining == 0 {
+                return Ok(DecideAttempt(Error(DraftStopped(OutOfSteps(total_steps)))))
+            }
         }
     }
     let refused = match state.stopped {
@@ -696,7 +717,13 @@ fn retry_served_attempt(
         Some(
             AttemptMiss(_),
         ) => match serve_before(handle_call_miss(mut db, 0, take state, take call, mut revoked))? {
-            MissRetried(take retry) => return Ok(RetryNow(take retry)),
+            MissRetried(take retry) => {
+                let mut next_call = take retry
+                if checkpoint_miss {
+                    next_call.attempts -= 1
+                }
+                return Ok(RetryNow(take next_call))
+            },
             MissParked(id) => return Ok(ParkAt(id)),
         },
     }

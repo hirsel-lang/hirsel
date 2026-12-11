@@ -75,18 +75,24 @@ fn drive_inline[R, A](
             ) => return Ok(InlineDecided(Over(Refused(Allocation(problem))))),
             _ => (),
         }
-        if let Some(offered) = remaining {
-            count_rerun(mut db, offered - unused)
-            remaining = Some(unused)
-            if unused == 0 {
-                let site = match staged {
-                    Over(Stopped(limit)) => limit.site,
-                    _ => core.unknown_site(),
+        let checkpoint_miss = match (view state.stopped, view state.seek) {
+            (Some(AttemptMiss(_)), SeekCheckpoint(_, _)) => true,
+            _ => false,
+        }
+        if !checkpoint_miss {
+            if let Some(offered) = remaining {
+                count_rerun(mut db, offered - unused)
+                remaining = Some(unused)
+                if unused == 0 {
+                    let site = match staged {
+                        Over(Stopped(limit)) => limit.site,
+                        _ => core.unknown_site(),
+                    }
+                    return Ok(InlineDecided(Over(Stopped(OutOfTime(
+                        steps: option.unwrap(steps),
+                        site: site,
+                    )))))
                 }
-                return Ok(InlineDecided(Over(Stopped(OutOfTime(
-                    steps: option.unwrap(steps),
-                    site: site,
-                )))))
             }
         }
         match state.stopped {
@@ -108,6 +114,9 @@ fn drive_inline[R, A](
             ) => match handle_call_miss(mut db, i, take state, take call, mut revoked)? {
                 MissRetried(take retry) => {
                     call = take retry
+                    if checkpoint_miss {
+                        call.attempts -= 1
+                    }
                 },
                 MissParked(
                     id,
@@ -446,7 +455,11 @@ fn deliver_call_miss(
     mut pending: Option[(format.TieredTarget, types.Failure)],
 ) -> Result[(), Error] waits {
     if let SeekCheckpoint(tree, domain) = view state.seek {
-        return deliver_checkpoint_miss(log_directory(db)?, tree, domain, state, mut pins)
+        let mut cache: Option[Arc[pages.CheckpointCache]] = match view db.disk {
+            Some(disk) => clone(disk.lazy_index_cache),
+            None => None,
+        }
+        return deliver_checkpoint_miss(log_directory(db)?, tree, domain, state, mut pins, mut cache)
     }
     let SeekKey(sought) = view state.seek else {
         fail("store: a call's miss has no seek key")
@@ -474,13 +487,20 @@ fn deliver_checkpoint_miss(
     domain: page_layout.Domain,
     state: pager.TieredTouchSet,
     mut pins: pager.TieredPins,
+    mut cache: Option[Arc[pages.CheckpointCache]],
 ) -> Result[(), Error] waits {
     let Some(AttemptMiss(target)) = view state.stopped else {
         fail("checkpoint delivery without a missed frame")
     }
-    let frame = failure_result_from_rep(manifest.checkpoint_pin(d, tree, domain, target))?
+    let frame = failure_result_from_rep(manifest.checkpoint_pin_cached(
+        d,
+        tree,
+        domain,
+        target,
+        mut cache,
+    ))?
     let root = clone(pins.root)
-    if !failure_result_from_rep(pager.tiered_install_pin(mut pins, root, state.stamps, frame))? {
+    if !failure_result_from_rep(pager.checkpoint_install_pin(mut pins, root, frame))? {
         return Error(Full(Cache(Capacity(
             requested: state.touched_bytes,
             available: pins.partition,
@@ -896,6 +916,7 @@ fn look_with[R](
     let mut remaining = steps
     let mut pins = pager.empty_tiered_pins(root, partition)
     let mut pending: Option[(format.TieredTarget, types.Failure)] = None
+    let mut index_cache: Option[Arc[pages.CheckpointCache]] = None
     let witness = look_witness(r, snap)
     // Unbounded: reruns the attempt after pinning each missed page.
     loop forever {
@@ -944,6 +965,17 @@ fn look_with[R](
                 continue
             },
             Some(AttemptMiss(target)) => {
+                if let SeekCheckpoint(tree, domain) = view state.seek {
+                    deliver_checkpoint_miss(
+                        snapshot_checkpoint_dir(snap)?,
+                        tree,
+                        domain,
+                        state,
+                        mut pins,
+                        mut index_cache,
+                    )?
+                    continue
+                }
                 if let Some(_) = steps {
                     remaining = Some(unused)
                     if unused == 0 {
@@ -956,16 +988,6 @@ fn look_with[R](
                             list.new(),
                         ))
                     }
-                }
-                if let SeekCheckpoint(tree, domain) = view state.seek {
-                    deliver_checkpoint_miss(
-                        snapshot_checkpoint_dir(snap)?,
-                        tree,
-                        domain,
-                        state,
-                        mut pins,
-                    )?
-                    continue
                 }
                 let SeekKey(sought) = view state.seek else {
                     fail("store: a look's miss has no seek key")
@@ -1235,6 +1257,7 @@ fn draft_with[R, A](
         BodyAborted(take value) => RolledBack(Aborted(Undone(value: take value, ticket: None))),
         DuplicateIndex(take name) => RolledBack(Failed(Conflict(take name))),
         BodyDrifted(take name, take evidence) => Drifted(take name, take evidence),
+        BodyFault(take problem) => DraftFault(failure_from_rep(take problem)),
     }
 }
 

@@ -47,6 +47,7 @@ pub opaque scoped type TxState[Event: inert + shareable + send] {
     limits: types.LimitsRep,
     wrote: bool,
     ops: pages.DataOps,
+    cell_priors: Map[u32, u32],
     tiered_writes: Option[TieredWrites],
     view_tree: core.Cell[Option[TxView]],
     catalog_cache: core.Cell[TxCatalogCache],
@@ -690,6 +691,7 @@ pub type Drafted[R, E] {
     frame_bytes: Option[u64],
     wrote: bool,
     ops: pages.DataOps,
+    cell_priors: Map[u32, u32],
     tiered_writes: Option[TieredWrites],
     view_tree: core.Cell[Option[TxView]],
     stream_ops: pages.DataOps,
@@ -719,6 +721,7 @@ pub fn drafted_tx[Event: inert + shareable + send, R, E](
         frame_bytes: frame_bytes,
         wrote: wrote,
         ops: take ops,
+        cell_priors: take cell_priors,
         tiered_writes: take tiered_writes,
         view_tree: take cached,
         stream_ops: take stream_ops,
@@ -741,6 +744,7 @@ pub fn drafted_tx[Event: inert + shareable + send, R, E](
         frame_bytes: frame_bytes,
         wrote: wrote,
         ops: take ops,
+        cell_priors: take cell_priors,
         tiered_writes: take tiered_writes,
         view_tree: take cached,
         stream_ops: take stream_ops,
@@ -886,6 +890,7 @@ pub fn install[Event: inert + shareable + send, R, E](
         frame_bytes: frame_bytes,
         wrote: wrote,
         ops: take ops,
+        cell_priors: take cell_priors,
         tiered_writes: take tiered_writes,
         view_tree: take cached,
         stream_ops: take stream_ops,
@@ -935,6 +940,7 @@ pub fn install[Event: inert + shareable + send, R, E](
         } else {
             fold_ops(mut tx.ops, tx.below, false, Some(view tx.view_tree), take ops)
         }
+        tx.cell_priors = take cell_priors
         tx.tiered_writes = take tiered_writes
         tx.rows = rows
         tx.cell_rows = cell_rows
@@ -1190,13 +1196,66 @@ fn put_charge[Event: inert + shareable + send](
             }
         }
     }
-    if let Some(_) = tx.attempt {
+    if let Some(attempt) = tx.attempt {
         // A Tiered put reads no row: its prior and charge come from the
         // plan's pins at the deciding root (§13.3 "The plan comes before
         // the encode").
         if pager.tiered_data_key(tx_roots(tx).collections, key) {
             let height = transaction_write_height(tx, key)?
             return Ok((0u64, height, None, None))
+        }
+        let held = tx_roots(tx)
+        let collections = view held.collections
+        if let Some(checkpoint) = view collections.checkpoint {
+            let id: u32 = list.word_be(key, 0)
+            let Some(
+                (edge, descriptor),
+            ) = page_layout.collection_slot(collections.root, list.slice(key, 0, 4)) else {
+                return Error(Stale(id))
+            }
+            let kind = pages.collection_descriptor(descriptor).kind
+            let journal_prior = kind != CellCollection && kind != LogCollection
+            let root_level = pager.checkpoint_pinned_root_level(attempt, tx.pins, checkpoint, edge)?
+            let height = tree_height(collections) + int.widen(root_level) + 1
+            if tx.retain_old && !journal_prior {
+                return Ok((0u64, height, None, None))
+            }
+            let (old, prior): (u64, Option[u32]) = match staged_op(tx, key) {
+                Some(op) => (
+                    if tx.retain_old {
+                        0u64
+                    } else {
+                        match op.value {
+                            Some(value) => entry(key, format.staged_bytes(value)),
+                            None => 0u64,
+                        }
+                    },
+                    op.prior,
+                ),
+                None => {
+                    let stored = pager.checkpoint_pinned_prior(
+                        attempt,
+                        tx.pins,
+                        checkpoint,
+                        edge,
+                        list.slice(key, 4, list.len(key)),
+                    )?
+                    let price = if tx.retain_old || stored == 0 {
+                        0u64
+                    } else {
+                        capture.stored_row_charge(list.len(key), int.widen(stored - 1))
+                    }
+                    (
+                        price,
+                        if journal_prior {
+                            Some(stored)
+                        } else {
+                            None
+                        },
+                    )
+                },
+            }
+            return Ok((old, height, prior, None))
         }
     }
     cache_collection(mut tx, key)?
@@ -1262,7 +1321,9 @@ fn row_refund[Event: inert + shareable + send](
     key: Bytes,
     value: Bytes,
 ) -> indexes.DataRefund {
-    let prior: Option[u32] = if let Some(_) = tx.attempt {
+    let prior: Option[
+        u32,
+    ] = if option.is_some(tx.attempt) && pager.tiered_data_key(tx_roots(tx).collections, key) {
         None
     } else if let Some(op) = staged_op(tx, key) {
         op.prior
@@ -1287,8 +1348,45 @@ pub fn delete_refund[Event: inert + shareable + send](
         if pager.tiered_blocked(attempt) {
             return Error(Missed)
         }
+        let held = tx_roots(tx)
+        let collections = view held.collections
+        if let Some(checkpoint) = view collections.checkpoint {
+            if !pager.tiered_data_key(collections, key) {
+                if let Some(edit) = staged_op(tx, key) {
+                    let Some(raw) = view edit.value else {
+                        return Ok(None)
+                    }
+                    let charge = if tx.retain_old {
+                        0u64
+                    } else {
+                        entry(key, format.staged_bytes(raw))
+                    }
+                    return Ok(Some(indexes.DataRefund(charge, prior: edit.prior)))
+                }
+                let Some(
+                    (edge, _),
+                ) = page_layout.collection_slot(collections.root, list.slice(key, 0, 4)) else {
+                    return Ok(None)
+                }
+                let prior = pager.checkpoint_pinned_prior(
+                    attempt,
+                    tx.pins,
+                    checkpoint,
+                    edge,
+                    list.slice(key, 4, list.len(key)),
+                )?
+                if prior == 0 {
+                    return Ok(None)
+                }
+                let charge = if tx.retain_old {
+                    0u64
+                } else {
+                    capture.stored_row_charge(list.len(key), int.widen(prior - 1))
+                }
+                return Ok(Some(indexes.DataRefund(charge, prior: Some(prior))))
+            }
+        }
     }
-    require_resident_collections(tx)?
     if option.is_none(tx.shared) {
         let held = tx_roots(tx)
         let collections = view held.collections
@@ -1304,7 +1402,9 @@ pub fn delete_refund[Event: inert + shareable + send](
                     } else {
                         capture.stored_row_charge(list.len(key), int.widen(stored - 1))
                     }
-                    let prior = if option.is_some(tx.attempt) && option.is_none(tx.bank) {
+                    let prior = if option.is_some(tx.attempt)
+                        && option.is_none(tx.bank)
+                        && pager.tiered_data_key(collections, key) {
                         None
                     } else {
                         Some(stored)
@@ -1325,12 +1425,7 @@ pub fn delete_refund[Event: inert + shareable + send](
                 } else {
                     entry(key, format.staged_bytes(raw))
                 }
-                let prior = if let Some(_) = tx.attempt {
-                    None
-                } else {
-                    edit.prior
-                }
-                return Ok(Some(indexes.DataRefund(charge, prior)))
+                return Ok(Some(indexes.DataRefund(charge, prior: edit.prior)))
             }
             let id: u32 = list.word_be(key, 0)
             let Some(
@@ -1477,6 +1572,10 @@ fn transaction_write_height[Event: inert + shareable + send](
         return Error(Stale(list.word_be(key, 0)))
     }
     if pages.collection_descriptor(descriptor).residency == ResidentMemory {
+        if let Some(checkpoint) = view tree.checkpoint {
+            let lvl = pager.checkpoint_pinned_root_level(attempt, tx.pins, checkpoint, edge)?
+            return Ok(tree_height(tree) + int.widen(lvl) + 1)
+        }
         return Ok(collection_write_height(tree, key))
     }
     pager.tiered_seek(attempt, SeekKey(types.copied(list.slice(key, 4, list.len(key)))?))
@@ -1662,6 +1761,7 @@ pub fn begin_tx[Event: inert + shareable + send](
         limits: start.limits,
         wrote: false,
         ops: pages.empty_ops(),
+        cell_priors: map.new(),
         tiered_writes: None,
         view_tree: cell.new(None),
         catalog_cache: cell.new(empty_catalog_cache()),
@@ -1709,6 +1809,7 @@ pub fn fork_tx[Event: inert + shareable + send](tx: TxState[Event]) -> TxState[E
         limits: tx.limits,
         wrote: tx.wrote,
         ops: pages.empty_ops(),
+        cell_priors: clone(tx.cell_priors),
         tiered_writes: take tiered_writes,
         view_tree: cell.new(share_tx_view(tx.view_tree)),
         catalog_cache: cell.new(empty_catalog_cache()),

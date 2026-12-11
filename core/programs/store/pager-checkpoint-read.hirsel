@@ -89,12 +89,15 @@ pub fn checkpoint_pinned_row(
         row_domain,
         list.slice(key, offset, list.len(key)),
     )? else {
+        tiered_seek(attempt, SeekOperation)
         return Ok(None)
     }
     if let Some(BlobEdge(body)) = page_layout.owning_edge(page_layout.image_of(leaf), slot) {
         let value = tiered_pinned_blob(attempt, pins, body)?
+        tiered_seek(attempt, SeekOperation)
         return Ok(Some(view value))
     }
+    tiered_seek(attempt, SeekOperation)
     Ok(page_layout.value_at(leaf, slot))
 }
 
@@ -108,11 +111,106 @@ pub fn checkpoint_pinned_collection_child(
     let Some(
         (leaf, slot),
     ) = checkpoint_pinned_leaf(attempt, pins, tree, child, Collection, inner)? else {
+        tiered_seek(attempt, SeekOperation)
         return Ok(None)
     }
     if let Some(BlobEdge(body)) = page_layout.owning_edge(page_layout.image_of(leaf), slot) {
         let value = tiered_pinned_blob(attempt, pins, body)?
+        tiered_seek(attempt, SeekOperation)
         return Ok(Some(view value))
     }
+    tiered_seek(attempt, SeekOperation)
     Ok(page_layout.value_at(leaf, slot))
+}
+
+pub fn checkpoint_pinned_page(
+    attempt: core.Cell[TieredTouchSet],
+    pins: Map[TieredCacheKey, Arc[format.TieredFrame]],
+    tree: pages.DirectoryTree,
+    domain: page_layout.Domain,
+    ptr: page_layout.PagePtr,
+) -> Result[Arc[page_layout.Page], types.Failure] {
+    if tiered_blocked(attempt) {
+        return Error(Missed)
+    }
+    tiered_seek(attempt, SeekCheckpoint(clone(tree), domain))
+    let page = tiered_pinned_page(attempt, pins, ptr, None)?
+    let image = page_layout.image_of(page)
+    if page_layout.key_domain(image) != domain || page_layout.level(image) >= 65 {
+        tiered_seek(attempt, SeekOperation)
+        return Error(format.disk_fault(manifest.paged_pack_path(ptr.pack)?, ptr.offset, Malformed))
+    }
+    tiered_seek(attempt, SeekOperation)
+    Ok(arc.share(page))
+}
+
+pub fn checkpoint_pinned_root_level(
+    attempt: core.Cell[TieredTouchSet],
+    pins: Map[TieredCacheKey, Arc[format.TieredFrame]],
+    tree: pages.DirectoryTree,
+    edge: page_layout.Slot,
+) -> Result[u8, types.Failure] {
+    match edge {
+        HotPage(page) => Ok(page_layout.level(page_layout.image_of(page))),
+        ColdPage(ptr) => {
+            if ptr.stamp == 0 {
+                return Ok(0u8)
+            }
+            let page = checkpoint_pinned_page(attempt, pins, tree, Collection, ptr)?
+            Ok(page_layout.level(page_layout.image_of(page)))
+        },
+    }
+}
+
+pub fn checkpoint_pinned_prior(
+    attempt: core.Cell[TieredTouchSet],
+    pins: Map[TieredCacheKey, Arc[format.TieredFrame]],
+    tree: pages.DirectoryTree,
+    edge: page_layout.Slot,
+    key: Bytes,
+) -> Result[u32, types.Failure] {
+    let mut current: Arc[page_layout.Page] = match edge {
+        HotPage(page) => arc.share(page),
+        ColdPage(ptr) => {
+            if ptr.stamp == 0 {
+                return Ok(0u32)
+            }
+            checkpoint_pinned_page(attempt, pins, tree, Collection, ptr)?
+        },
+    }
+    let mut expected: Option[u8] = None
+    loop forever {
+        let step: Result[Arc[page_layout.Page], u32] = {
+            let image = page_layout.image_of(current)
+            if let Some(wanted) = expected {
+                if page_layout.level(image) != wanted {
+                    return Error(pages.malformed(0))
+                }
+            }
+            if let Some(slot) = page_layout.descend(image, key) {
+                let Some(child_edge) = page_layout.child_slot(current, slot) else {
+                    return Error(pages.malformed(0))
+                }
+                expected = Some(page_layout.level(image) - 1)
+                let next_page = match child_edge {
+                    HotPage(kid) => arc.share(kid),
+                    ColdPage(ptr) => checkpoint_pinned_page(attempt, pins, tree, Collection, ptr)?,
+                }
+                Ok(take next_page)
+            } else {
+                let (slot, hit) = page_layout.search(image, key)
+                if hit {
+                    Error(page_layout.slot_prior(image, slot))
+                } else {
+                    Error(0u32)
+                }
+            }
+        }
+        match take step {
+            Ok(take next_page) => {
+                current = take next_page
+            },
+            Error(prior) => return Ok(prior),
+        }
+    }
 }

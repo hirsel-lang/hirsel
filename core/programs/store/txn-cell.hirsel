@@ -70,18 +70,28 @@ fn fold_cell_edits(
 }
 
 pub fn seal_cell_edits(mut rows: pages.DataRows, cells: Map[u32, pages.CellEdit]) {
+    let empty: Map[u32, u32] = map.new()
+    seal_cell_edits_with_priors(mut rows, cells, empty)
+}
+
+pub fn seal_cell_edits_with_priors(
+    mut rows: pages.DataRows,
+    cells: Map[u32, pages.CellEdit],
+    priors: Map[u32, u32],
+) {
     for (id, edit) in cells {
         let key = result.unwrap(catalog.prefix(id))
+        let prior = option.copied(map.get(priors, id))
         match edit {
             CellPut(
                 value,
             ) => pages.push_data_row(
                 mut rows,
-                format.DataOp(key: take key, value: Some(clone(value)), trim: None, prior: None),
+                format.DataOp(key: take key, value: Some(clone(value)), trim: None, prior: prior),
             ),
             CellDelete => pages.push_data_row(
                 mut rows,
-                format.DataOp(key: take key, value: None, trim: None, prior: None),
+                format.DataOp(key: take key, value: None, trim: None, prior: prior),
             ),
             CellRevert => (),
         }
@@ -185,6 +195,29 @@ pub fn cell_current[Event: inert + shareable + send](
     }
 }
 
+fn base_cell_resolved[Event: inert + shareable + send](
+    tx: TxState[Event],
+    id: u32,
+    key: Bytes,
+) -> Result[Option[View[Bytes]], types.Failure] in tx {
+    if option.is_some(tx_roots(tx).collections.checkpoint) {
+        return fetch_base(tx, key)
+    }
+    Ok(base_cell(tx, id, key))
+}
+
+pub fn cell_current_resolved[Event: inert + shareable + send](
+    tx: TxState[Event],
+    id: u32,
+    key: Bytes,
+) -> Result[Option[View[Bytes]], types.Failure] in tx {
+    match cell_edit(tx, id) {
+        Some(CellPut(value)) => Ok(Some(format.staged_bytes(value))),
+        Some(CellDelete) => Ok(None),
+        _ => base_cell_resolved(tx, id, key),
+    }
+}
+
 pub fn fetch_cell_cold_guard[Event: inert + shareable + send](
     tx: TxState[Event],
     id: u32,
@@ -193,27 +226,24 @@ pub fn fetch_cell_cold_guard[Event: inert + shareable + send](
     if option.is_some(cell_edit(tx, id)) {
         return Ok(())
     }
-    let roots = tx_roots(tx)
-    if option.is_none(roots.collections.checkpoint) {
+    if option.is_none(tx_roots(tx).collections.checkpoint) {
         return Ok(())
     }
-    if let Some((edge, descriptor)) = page_layout.collection_slot(roots.collections.root, key) {
-        if option.is_some(pages.inline_cell(descriptor)) {
-            return Ok(())
-        }
-        if let HotPage(root) = edge {
-            if page_layout.level(page_layout.image_of(root)) == 0 {
-                let (slot, hit) = page_layout.search(page_layout.image_of(root), b"")
-                if !hit {
-                    return Ok(())
-                }
-                if let Some(ResidentValue(_)) = page_inline.read_row(root, slot) {
-                    return Ok(())
-                }
-            }
-        }
+    let _ = base_cell_resolved(tx, id, key)?
+    Ok(())
+}
+
+pub fn fetch_cell_resolved[Event: inert + shareable + send](
+    tx: TxState[Event],
+    id: u32,
+    take key: Bytes,
+    point: fn(take Bytes) -> Event,
+) -> Result[Option[View[Bytes]], types.Failure] in tx {
+    let stored = cell_current_resolved(tx, id, key)?
+    if let Some(reads) = tx.reads {
+        log.append(reads, point(take key))
     }
-    require_resident_collections(tx)
+    Ok(stored)
 }
 
 pub fn fetch_cell[Event: inert + shareable + send](
@@ -234,14 +264,19 @@ pub fn stage_cell[Event: inert + shareable + send](
     id: u32,
     take wanted: Option[Bytes],
 ) -> Result[(), types.Failure] {
-    require_resident_collections(tx)?
     let key = catalog.prefix(id)?
-    let (reverts, old_width, old_charge) = {
-        let current = cell_current(tx, id, key)
+    let (reverts, old_width, old_charge, base_prior) = {
+        let base = base_cell_resolved(tx, id, key)?
+        let prior = format.stored_prior(base)
+        let previous = cell_edit(tx, id)
+        let current = match previous {
+            Some(CellPut(value)) => Some(format.staged_bytes(value)),
+            Some(CellDelete) => None,
+            _ => base,
+        }
         if cell_matches(current, wanted) {
             return Ok(())
         }
-        let previous = cell_edit(tx, id)
         let was = if tx.retain_old {
             match previous {
                 Some(CellPut(raw)) => cell_charge(Some(format.staged_bytes(raw))),
@@ -250,7 +285,7 @@ pub fn stage_cell[Event: inert + shareable + send](
         } else {
             cell_charge(current)
         }
-        (cell_matches(base_cell(tx, id, key), wanted), cell_wire_size(previous), was)
+        (cell_matches(base, wanted), cell_wire_size(previous), was, prior)
     }
     let (new_width, new_charge) = match view wanted {
         Some(raw) => (17 + list.len(raw), 70 + format.round8(list.len(raw))),
@@ -291,13 +326,14 @@ pub fn stage_cell[Event: inert + shareable + send](
     if reverts {
         remove_cell_edit(mut tx.ops.cells, tx.below, id)
     } else {
-        let height = collection_write_height(tx_roots(tx).collections, key)
+        let height = transaction_write_height(tx, key)?
         let _ = reserve_ids(mut tx, height)?
         let edit: pages.CellEdit = match take wanted {
             Some(take raw) => CellPut(pages.stage_value(take raw, tx_roots(tx).collections.inline)),
             None => CellDelete,
         }
         map.insert(mut tx.ops.cells, id, take edit)
+        map.insert(mut tx.cell_priors, id, base_prior)
     }
     let added = if tx.retain_old && reverts {
         0u64

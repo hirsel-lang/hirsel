@@ -154,7 +154,8 @@ fn transaction_log_state[Event: inert + shareable + send](
         return Error(Stale(id))
     }
     let head = pager.descriptor_bounds(descriptor)
-    let height = if pages.collection_descriptor(descriptor).residency == ResidentTiered {
+    let height = if pages.collection_descriptor(descriptor).residency == ResidentTiered
+        || option.is_some(tree.checkpoint) {
         transaction_write_height(tx, pager.log_key(id, head.next)?)?
     } else {
         collection_write_height(tree, key)
@@ -182,7 +183,6 @@ pub fn trim_log_floor[Event: inert + shareable + send](
     id: u32,
     seq: u64,
 ) -> Result[(), types.Failure] {
-    require_resident_collections(tx)?
     let mut current = transaction_log_state(tx, id)?
     let floor = order.min(order.max(seq, current.limits.first), current.limits.next)
     if floor == current.limits.first {
@@ -246,19 +246,62 @@ fn seal_log_trims[Event: inert + shareable + send](
             0u64
         } else {
             own_tx_roots(mut tx)
-            let removed = match tx.roots {
-                Some(
-                    mut roots,
-                ) => trim_log_page(
+            let Some(take roots0) = replace(mut tx.roots, None) else {
+                fail("store: private trim roots")
+            }
+            let mut roots = take roots0
+            let trimmed_result: Result[
+                u64,
+                types.Failure,
+            ] = match clone(roots.collections.checkpoint) {
+                Some(checkpoint) => {
+                    if let Some(record) = tx.attempt {
+                        let mut load_err: Option[types.Failure] = None
+                        let trimmed = trim_log_page_resolved(
+                            mut roots.collections,
+                            key,
+                            state.limits.first,
+                            None,
+                            first,
+                            mut draw,
+                            scoped fn(
+                                ptr: page_layout.PagePtr,
+                            ) -> Result[Arc[page_layout.Page], page_layout.Error] {
+                                match pager.checkpoint_pinned_page(
+                                    record,
+                                    tx.pins,
+                                    checkpoint,
+                                    Collection,
+                                    ptr,
+                                ) {
+                                    Ok(take page) => Ok(take page),
+                                    Error(take problem) => {
+                                        load_err = Some(take problem)
+                                        Error(MalformedPage)
+                                    },
+                                }
+                            },
+                        )
+                        if let Some(take problem) = take load_err {
+                            Error(take problem)
+                        } else {
+                            trimmed
+                        }
+                    } else {
+                        Error(Missed)
+                    }
+                },
+                None => trim_log_page(
                     mut roots.collections,
                     key,
                     state.limits.first,
                     None,
                     first,
                     mut draw,
-                )?,
-                None => fail("store: private trim roots"),
+                ),
             }
+            tx.roots = Some(take roots)
+            let removed = trimmed_result?
             if !tx.retain_old {
                 tx.resident = int.saturating_sub(tx.resident, removed)
             }
@@ -297,7 +340,6 @@ pub fn append_log[Event: inert + shareable + send, V](
     codec: std.codec.Codec[V],
     v: V,
 ) -> Result[u64, types.Failure] {
-    require_resident_collections(tx)?
     let mut current = transaction_log_state(tx, id)?
     let seq = current.limits.next
     let Some(following) = int.checked_add(seq, 1u64) else {

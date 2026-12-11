@@ -167,6 +167,28 @@ pub fn materialize_ordered_rows(
     first: u64,
     mut draw: u64,
 ) -> Result[(), types.Failure] {
+    materialize_ordered_rows_resolved(
+        mut tree,
+        operations,
+        order,
+        memory_only,
+        first,
+        mut draw,
+        fn(_ptr: page_layout.PagePtr) -> Result[Arc[page_layout.Page], page_layout.Error] {
+            Error(MalformedPage)
+        },
+    )
+}
+
+pub fn materialize_ordered_rows_resolved(
+    mut tree: pages.PageTree,
+    operations: pages.DataRows,
+    order: format.DataOrder,
+    memory_only: bool,
+    first: u64,
+    mut draw: u64,
+    load: scoped fn(page_layout.PagePtr) -> Result[Arc[page_layout.Page], page_layout.Error],
+) -> Result[(), types.Failure] {
     let collection_map = pages.tree_domain(tree) == CollectionMap
     let mut processed = 0u64
     for slot_order in 0 .. pages.data_row_count(operations) {
@@ -191,7 +213,7 @@ pub fn materialize_ordered_rows(
                         continue
                     }
                     if processed > slot_order + 1 {
-                        materialize_collection_batch(
+                        materialize_collection_batch_resolved(
                             mut tree,
                             operations,
                             order,
@@ -199,13 +221,14 @@ pub fn materialize_ordered_rows(
                             processed,
                             first,
                             mut draw,
+                            load,
                         )?
                         continue
                     }
                 }
             }
         }
-        materialize_row(mut tree, op, memory_only, first, mut draw)?
+        materialize_row_resolved(mut tree, op, memory_only, first, mut draw, load)?
     }
     Ok(())
 }
@@ -216,6 +239,26 @@ fn materialize_row(
     memory_only: bool,
     first: u64,
     mut draw: u64,
+) -> Result[(), types.Failure] {
+    materialize_row_resolved(
+        mut tree,
+        op,
+        memory_only,
+        first,
+        mut draw,
+        fn(_ptr: page_layout.PagePtr) -> Result[Arc[page_layout.Page], page_layout.Error] {
+            Error(MalformedPage)
+        },
+    )
+}
+
+fn materialize_row_resolved(
+    mut tree: pages.PageTree,
+    op: format.DataOp,
+    memory_only: bool,
+    first: u64,
+    mut draw: u64,
+    load: scoped fn(page_layout.PagePtr) -> Result[Arc[page_layout.Page], page_layout.Error],
 ) -> Result[(), types.Failure] {
     if let Some(_) = op.trim {
         return Ok(())
@@ -244,16 +287,25 @@ fn materialize_row(
                 Some(SealedChunk(_)) => fail("store: chunk in Log"),
                 Some(
                     PageValue(raw),
-                ) => journal.apply_log_append(mut tree, op.key, raw, None, first, mut draw),
+                ) => journal.apply_log_append_resolved(
+                    mut tree,
+                    op.key,
+                    raw,
+                    None,
+                    first,
+                    mut draw,
+                    load,
+                ),
                 Some(
                     BlobBody(raw),
-                ) => journal.apply_log_append(
+                ) => journal.apply_log_append_resolved(
                     mut tree,
                     op.key,
                     raw,
                     Some(view raw),
                     first,
                     mut draw,
+                    load,
                 ),
                 None => fail("store: Log append has no value"),
             }
@@ -262,27 +314,32 @@ fn materialize_row(
     match op.value {
         Some(
             PendingChunk(raw),
-        ) => pages.put_shared_page_row(mut tree, op.key, raw, first, mut draw),
+        ) => pages.put_shared_page_row_resolved(mut tree, op.key, raw, first, mut draw, load),
         Some(
             SealedChunk(chunk),
-        ) => pages.put_direct_page_row(
+        ) => pages.put_direct_page_row_resolved(
             mut tree,
             op.key,
             format.direct_ref(chunk.place),
             Some(arc.share(chunk.stored)),
             first,
             mut draw,
+            load,
         ),
-        Some(PageValue(raw)) => pages.put_page_row(mut tree, op.key, raw, first, mut draw),
-        Some(BlobBody(raw)) => pages.put_shared_page_row(mut tree, op.key, raw, first, mut draw),
+        Some(
+            PageValue(raw),
+        ) => pages.put_page_row_resolved(mut tree, op.key, raw, first, mut draw, load),
+        Some(
+            BlobBody(raw),
+        ) => pages.put_shared_page_row_resolved(mut tree, op.key, raw, first, mut draw, load),
         None => {
-            let _ = pages.remove_page_row(mut tree, op.key, first, mut draw)?
+            let _ = pages.remove_page_row_resolved(mut tree, op.key, first, mut draw, load)?
             Ok(())
         },
     }
 }
 
-fn materialize_collection_batch(
+fn materialize_collection_batch_resolved(
     mut tree: pages.PageTree,
     operations: pages.DataRows,
     order: format.DataOrder,
@@ -290,6 +347,7 @@ fn materialize_collection_batch(
     end: u64,
     first: u64,
     mut draw: u64,
+    load: scoped fn(page_layout.PagePtr) -> Result[Arc[page_layout.Page], page_layout.Error],
 ) -> Result[(), types.Failure] {
     let collection = list.slice(pager.ordered_row(operations, order, start).key, 0, 4)
     let edit_at = scoped fn(
@@ -300,7 +358,7 @@ fn materialize_collection_batch(
         visit_materialized_edit(operations, order, slot, 4, visit)
     }
     pages
-        .page_result(pages.apply_collection_batch(
+        .page_result(pages.apply_collection_batch_resolved(
         mut tree,
         collection,
         (),
@@ -309,6 +367,7 @@ fn materialize_collection_batch(
         end,
         first,
         mut draw,
+        load,
     ))
 }
 
@@ -365,6 +424,7 @@ pub type BodyDraft[
     | BodyAborted(A)
     | DuplicateIndex(String)
     | BodyDrifted(String, List[(u32, u32)])
+    | BodyFault(types.Failure)
 
 pub fn finish_body[Event: inert + shareable + send, R, A](
     take state: TxState[Event],
@@ -428,7 +488,8 @@ pub fn finish_body[Event: inert + shareable + send, R, A](
     }
     match seal_prepared(take tx, base, tiered_bytes, tiered, observed, returned_ok) {
         Ok(take prepared) => BodyPrepared(take value, take prepared),
-        Error(problem) => OutOfRoom(problem),
+        Error(Full(problem)) => OutOfRoom(problem),
+        Error(take problem) => BodyFault(take problem),
     }
 }
 
@@ -439,12 +500,14 @@ fn seal_prepared[Event: inert + shareable + send](
     tiered: bool,
     observed: core.Cell[bool],
     returned_ok: bool,
-) -> Result[Prepared, types.CapacityRep] {
+) -> Result[Prepared, types.Failure] {
     let mut tx = take state
     let mut first_stamp = tx.private_from
     let mut rows = match seal_log_trims(mut tx, mut first_stamp) {
         Ok(take operations) => take operations,
-        Error(Full(problem)) => return Error(problem),
+        Error(Full(problem)) => return Error(Full(problem)),
+        Error(Missed) => return Error(Missed),
+        Error(Corrupt(take fault)) => return Error(Corrupt(take fault)),
         Error(_) => fail("store: invalid staged Log trim"),
     }
     if let Some(keyed) = tx.keyed {
@@ -455,6 +518,7 @@ fn seal_prepared[Event: inert + shareable + send](
         resident: live_bytes,
         frame_tail: frame_tail,
         ops: take ops,
+        cell_priors: take cell_priors,
         stream_ops: take stream_ops,
         window_commit: take window_commit,
         keyed: take keyed,
@@ -462,10 +526,10 @@ fn seal_prepared[Event: inert + shareable + send](
     ) = take tx
     let saw_info = cell.replace(observed, false)
     let pages.DataOps(cells: take cells, ..) = take ops
-    seal_cell_edits(mut rows, cells)
+    seal_cell_edits_with_priors(mut rows, cells, cell_priors)
     let order = match pages.data_order(rows) {
         Ok(take sorted) => take sorted,
-        Error(problem) => return Error(Allocation(problem)),
+        Error(problem) => return Error(Full(Allocation(problem))),
     }
     let pages.DataOps(rows: take stream_rows, ..) = take stream_ops
     let tiered_total = if tiered {
@@ -673,14 +737,51 @@ pub fn prepare_metered_pages(
             Some(take private_roots) => take private_roots,
             None => pages.share_roots(base),
         }
-        materialize_ordered_rows(
-            mut roots.collections,
-            prepared.ops,
-            prepared.order,
-            memory_only,
-            first,
-            mut draw,
-        )?
+        match clone(roots.collections.checkpoint) {
+            Some(checkpoint) => {
+                let Some(record) = attempt else {
+                    return Error(Missed)
+                }
+                let mut load_err: Option[types.Failure] = None
+                let applied = materialize_ordered_rows_resolved(
+                    mut roots.collections,
+                    prepared.ops,
+                    prepared.order,
+                    memory_only,
+                    first,
+                    mut draw,
+                    scoped fn(
+                        ptr: page_layout.PagePtr,
+                    ) -> Result[Arc[page_layout.Page], page_layout.Error] {
+                        match pager.checkpoint_pinned_page(
+                            record,
+                            pins,
+                            checkpoint,
+                            Collection,
+                            ptr,
+                        ) {
+                            Ok(take page) => Ok(take page),
+                            Error(take problem) => {
+                                load_err = Some(take problem)
+                                Error(MalformedPage)
+                            },
+                        }
+                    },
+                )
+                if let Some(take problem) = take load_err {
+                    return Error(take problem)
+                }
+                applied?
+            },
+            None => materialize_ordered_rows(
+                mut roots.collections,
+                prepared.ops,
+                prepared.order,
+                memory_only,
+                first,
+                mut draw,
+            )?,
+        }
         if defer {
             prepared.deferred_streams = true
         } else {
