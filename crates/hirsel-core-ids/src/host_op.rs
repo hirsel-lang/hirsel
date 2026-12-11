@@ -255,6 +255,9 @@ host_ops! {
     NET_NARROW_CEILING = 244,
     /// P2 `posted.publish`: publish a `Shared[T]` snapshot to a cross-unit register.
     POST_PUBLISH = 245,
+    /// R7 S0 (NET-20): detach a plain TCP ReadHalf or WriteHalf from `SharedReceive` without closing.
+    SHARED_DETACH_READER = 246,
+    SHARED_DETACH_WRITER = 247,
 }
 
 // OpenMode's appended case numbers. Existing cases and tape records keep
@@ -312,6 +315,7 @@ pub fn net_operation(op: u8) -> bool {
             | READ_INFO
             | WRITE_INFO
             | RECV_STAMPED
+            | SHARED_DETACH_READER
     )
 }
 

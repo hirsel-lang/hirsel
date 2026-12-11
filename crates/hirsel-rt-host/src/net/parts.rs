@@ -100,12 +100,7 @@ pub unsafe extern "C" fn hirsel_core_net_join(
         let key = read & !3;
         if key != write & !3
             || (*files).tls_writes.contains_key(&key)
-            || !(*files).tcp_routes.get(&key).is_some_and(|route| {
-                matches!(
-                    route.origin,
-                    TcpOrigin::Connected(_) | TcpOrigin::Accepted(_)
-                )
-            })
+            || (*files).tls_sessions.contains_key(&key)
         {
             return refused();
         }
@@ -115,6 +110,14 @@ pub unsafe extern "C" fn hirsel_core_net_join(
                 value: key,
                 ..Outcome::default()
             };
+        }
+        if !(*files).tcp_routes.get(&key).is_some_and(|route| {
+            matches!(
+                route.origin,
+                TcpOrigin::Connected(_) | TcpOrigin::Accepted(_)
+            )
+        }) {
+            return refused();
         }
         #[cfg(feature = "record")]
         let source = match (*files).net_tape {

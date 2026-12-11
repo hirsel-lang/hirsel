@@ -95,10 +95,12 @@ impl HostOp {
             | Self::SharedReceive
             | Self::SharedAdd
             | Self::SharedRemove
+            | Self::SharedDetachReader
             | Self::SharedTake
             | Self::SharedTakeStamped
             | Self::SharedAddWriter
             | Self::SharedRemoveWriter
+            | Self::SharedDetachWriter
             | Self::SharedSend
             | Self::SharedSendStamped
             | Self::SharedTxStamp

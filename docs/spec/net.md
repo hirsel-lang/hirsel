@@ -1970,17 +1970,19 @@ A group's receive rate is bounded by its one intake core.
 
 A `SharedReceive` takes the bytes of many stream sockets, and sends on the write halves
 lent to it, through one holder, so that no task waits per socket. It is an opaque resource
-of `core`, neither `send` nor crossable, and its operations are in `host`. None of them
-waits.
+of `core`, neither `send` nor crossable, and its operations are in `host`. Only
+`shared_info` and `shared_detach_reader` wait.
 
 ```hirsel signatures core/host
 pub fn shared_receive(tx: Sender[u64], note: u64) -> Result[SharedReceive, NetError]
 pub fn shared_add(mut s: SharedReceive, take r: ReadHalf, key: u64) -> Result[(), NetError]
 pub fn shared_remove(mut s: SharedReceive, key: u64) -> Result[(), NetError]
+pub fn shared_detach_reader(mut s: SharedReceive, key: u64, mut residual: Bytes) -> Result[ReadHalf, NetError] waits
 pub fn shared_take(mut s: SharedReceive, mut buf: Bytes) -> Result[(u64, u64), NetError]
 pub fn shared_take_stamped(mut s: SharedReceive, mut buf: Bytes) -> Result[(u64, u64, Option[RxStamp]), NetError]
 pub fn shared_add_writer(mut s: SharedReceive, take w: WriteHalf, key: u64) -> Result[(), NetError]
 pub fn shared_remove_writer(mut s: SharedReceive, key: u64) -> Result[(), NetError]
+pub fn shared_detach_writer(mut s: SharedReceive, key: u64) -> Result[WriteHalf, NetError]
 pub fn shared_send(mut s: SharedReceive, key: u64, prefix: Bytes, tail: Bytes) -> Result[u64, NetError]
 pub fn shared_send_stamped(mut s: SharedReceive, key: u64, prefix: Bytes, tail: Bytes) -> Result[(u64, u32), NetError]
 pub fn shared_tx_stamp(mut s: SharedReceive) -> Result[TxStamp, NetError]
@@ -2062,6 +2064,34 @@ removal. With no wake due the result is `Error(TimedOut)`.
 `shared_remove_writer` forgets the name and closes the write half, as dropping it would:
 an owed wake and any uncollected `TxStamp` entries matching `key` are discarded, so a half
 later lent under the same name starts clean.
+
+**Live half detachment.** `shared_detach_reader(mut s, key, mut residual)` removes a plain
+TCP read half named `key` from `s` and returns it owned (without closing) so the caller
+can reunite it with `net.join`. Because an `io_uring` shared receive runs a multishot
+receive into provided ring buffers, `shared_detach_reader` cancels any active receive for
+`key`, awaits its terminal completion, drains every untaken queued or in-flight byte for
+`key` in exact stream order by appending it to `residual`, restores read interest on the
+half, and preserves its `TcpOptions`, kernel charge, and timestamp state. Bytes taken via
+`shared_take`, bytes appended into `residual`, and subsequent bytes read from the detached
+`ReadHalf` (or rejoined `Socket`) partition the peer's stream with zero loss and zero
+duplication. If the member has already reached peer EOF or a socket failure (whether
+previously observed by `shared_take` or encountered while draining in-flight completions),
+`shared_detach_reader` still appends any untaken bytes received before EOF or error into
+`residual`, closes the read half, and returns the terminal `NetError` (`Reset` for peer
+EOF, or the socket failure) rather than returning a dead `ReadHalf`. Missing keys return
+`Error(Other(ENOENT))`; non-plain-TCP members (TLS, Unix domain sockets, process pipes)
+return `Error(Other(net.OPTION_UNSUPPORTED))` leaving `key` intact in `s`.
+
+`shared_detach_writer(mut s, key)` removes a lent plain TCP write half named `key` from `s`
+and returns it owned without closing it, discarding any owed writable wake and any
+uncollected `TxStamp` entries for `key` while preserving `TcpOptions`, kernel charge, and
+TX byte cursor state. Missing keys return `Error(Other(ENOENT))`; non-plain-TCP writers
+return `Error(Other(net.OPTION_UNSUPPORTED))` leaving `key` intact in `s`. On a provided
+Net, if a lent write half has an uncollected committed send wake, `shared_detach_writer`
+returns `Error(TimedOut)` leaving `key` intact until `shared_writable` collects it.
+Under active tape recording or replay, both `shared_detach_reader` and
+`shared_detach_writer` fail closed with `Error(Other(net.RECORDING_UNSUPPORTED))` before
+mutating `s`.
 
 **Stamped shared receive and TX completions.** `shared_take_stamped` works on mixed sets:
 unstamped members and EOF (`n == 0`) return `None`, while RX-stamped members return

@@ -163,6 +163,7 @@ impl Machine<'_> {
                 | HostOp::SharedTake
                 | HostOp::SharedAddWriter
                 | HostOp::SharedRemoveWriter
+                | HostOp::SharedDetachWriter
                 | HostOp::SharedSend
                 | HostOp::SharedCommit
                 | HostOp::SharedWritable
@@ -455,10 +456,12 @@ impl Machine<'_> {
             HostOp::SharedReceive
             | HostOp::SharedAdd
             | HostOp::SharedRemove
+            | HostOp::SharedDetachReader
             | HostOp::SharedTake
             | HostOp::SharedTakeStamped
             | HostOp::SharedAddWriter
             | HostOp::SharedRemoveWriter
+            | HostOp::SharedDetachWriter
             | HostOp::SharedWatch
             | HostOp::SharedReserve
             | HostOp::SharedAddCredit

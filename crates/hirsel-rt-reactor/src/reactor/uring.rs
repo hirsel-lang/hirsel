@@ -424,7 +424,12 @@ impl Uring {
                 WAKE => (WAKE, Ready::READABLE),
                 REMOVED => continue,
                 data if data & REMOVE != 0 => {
-                    watches.removed(data & !REMOVE, cqe.result())?;
+                    let target = data & !REMOVE;
+                    if target & recv::RECV != 0 {
+                        self.receive_cancel_completed(target & !recv::RECV, cqe.result());
+                    } else {
+                        watches.removed(target, cqe.result())?;
+                    }
                     continue;
                 }
                 data if data & FILE != 0 => {

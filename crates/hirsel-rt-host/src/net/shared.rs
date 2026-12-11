@@ -22,8 +22,10 @@ use hirsel_rt_reactor::{SharedSent, SharedTaken};
 use hirsel_tape_format::Sent;
 use std::collections::BTreeMap;
 
+mod detach;
 mod local;
 mod read;
+pub use detach::{hirsel_core_host_shared_detach_reader, hirsel_core_host_shared_detach_writer};
 pub use read::{
     hirsel_core_host_shared_add, hirsel_core_host_shared_add_credit,
     hirsel_core_host_shared_credit, hirsel_core_host_shared_remove, hirsel_core_host_shared_take,

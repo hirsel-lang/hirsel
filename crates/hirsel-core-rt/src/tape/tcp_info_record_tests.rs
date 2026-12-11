@@ -102,6 +102,29 @@ unsafe extern "C" fn recorded_info_fail_closed_root(
             hirsel_core_host_shared_info(context, sr, 999, &mut abi, 11).error,
             want
         );
+        // R7 S0: shared_detach_reader / shared_detach_writer fail closed under G-134.
+        let mut residual = Buffer {
+            data: ptr::null_mut(),
+            len: 0,
+            capacity: 0,
+        };
+        assert_eq!(
+            hirsel_core_host_shared_detach_reader(context, sr, 10, &mut residual, 12).error,
+            want
+        );
+        assert_eq!(
+            hirsel_core_host_shared_detach_reader(context, sr, 999, &mut residual, 13).error,
+            want
+        );
+        assert_eq!(
+            hirsel_core_host_shared_detach_writer(context, sr, 20, 14).error,
+            want
+        );
+        assert_eq!(
+            hirsel_core_host_shared_detach_writer(context, sr, 999, 15).error,
+            want
+        );
+        assert_eq!(residual.len, 0);
 
         hirsel_core_socket_drop(context, sr);
         hirsel_core_sender_drop(chan.sender);

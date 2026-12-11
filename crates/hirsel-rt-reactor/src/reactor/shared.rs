@@ -18,7 +18,9 @@ use super::*;
 use hirsel_core_net::tcp_options::{RxStamp, TimestampConfig, TxStamp};
 use std::collections::{BTreeMap, VecDeque};
 
+mod detach;
 mod stamps;
+pub use detach::SharedDetached;
 use stamps::drain_tx_errqueue_for_set;
 
 /// A socket's membership of a shared receive.

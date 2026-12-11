@@ -454,6 +454,7 @@ impl HostOp {
             | HostOp::NetJoin
             | HostOp::SharedRemove
             | HostOp::SharedRemoveWriter
+            | HostOp::SharedDetachWriter
             | HostOp::SharedForget => (vec![v(u64_), v(u64_)], outcome),
             HostOp::SharedWatch => (vec![v(u64_), v(conn), v(u64_)], outcome),
             HostOp::SharedReserve => (vec![v(u64_), v(conn), v(u64_), v(u64_)], outcome),
@@ -507,6 +508,7 @@ impl HostOp {
             | HostOp::SharedCredit
             | HostOp::SharedAddWriter => (vec![v(u64_); 3], outcome),
             HostOp::SharedTake => (vec![v(u64_), v(bytes)], outcome),
+            HostOp::SharedDetachReader => (vec![v(u64_), v(u64_), v(bytes)], outcome),
             HostOp::SharedAddCredit | HostOp::ScheduleSframeSealer => (vec![v(u64_); 4], outcome),
             HostOp::ScheduleFinished | HostOp::ScheduleVerifyFinished => {
                 (vec![v(u64_), v(u64_), v(bytes), v(bytes)], outcome)

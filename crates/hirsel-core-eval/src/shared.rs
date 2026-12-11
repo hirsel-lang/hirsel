@@ -880,7 +880,11 @@ impl Machine<'_> {
                 self.store(a[2] + 8, 8, none.words[1]);
                 err_errno(u64::from(hirsel_core_net::tcp_options::OPTION_UNSUPPORTED))
             }
-            HostOp::SharedSendStamped | HostOp::SharedTxStamp | HostOp::SharedInfo => {
+            HostOp::SharedSendStamped
+            | HostOp::SharedTxStamp
+            | HostOp::SharedInfo
+            | HostOp::SharedDetachReader
+            | HostOp::SharedDetachWriter => {
                 err_errno(u64::from(hirsel_core_net::tcp_options::OPTION_UNSUPPORTED))
             }
             HostOp::SharedTxStampsDropped => vec![0, 0, 0, 0],

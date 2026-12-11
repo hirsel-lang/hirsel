@@ -734,6 +734,8 @@ tags!(HostOp {
     98 => SharedTxStampsDropped,
     99 => SharedInfo,
     100 => NetNarrowCeiling,
+    101 => SharedDetachReader,
+    102 => SharedDetachWriter,
     106 => UnixConnect,
     107 => UnixListen,
     108 => UnixAccept,

@@ -522,3 +522,352 @@ fn bounded_short_read_before_eof_delivers_end_on_each_backend() {
         bounded_short_read_before_eof_delivers_end,
     );
 }
+
+fn detach_reader_blocking(sockets: &mut Sockets, read_key: u64) -> (SharedDetached, Vec<u8>) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    if !sockets.shared_detach_reader_begin(read_key) {
+        while !sockets.shared_detach_reader_ready(read_key) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out awaiting shared_detach_reader cancellation"
+            );
+            turn(sockets);
+        }
+    }
+    let mut residual = Vec::new();
+    let (detached, _last_closed) = sockets.shared_detach_reader_finish(read_key, &mut residual);
+    (detached, residual)
+}
+
+/// Fable S0 Gate (Hydra R7 `H-1`): detaching a reader and writer under active load
+/// with concurrent traffic on sibling members in the same `SharedReceive` set cancels
+/// any in-flight `io_uring` multishot receive, awaits its terminal completion, drains
+/// all untaken bytes in stream order into `residual`, rejoins into a live `Socket`,
+/// and proves `taken + residual + post_rejoin_read == all_bytes_sent` byte-for-byte
+/// with zero lost bytes, zero duplicated bytes, zero buffer leaks, and zero hangs
+/// on both `epoll` and `io_uring`.
+fn shared_detach_under_load_preserves_every_byte_and_rejoins(
+    sockets: &mut Sockets,
+    backend: Backend,
+) -> Trace {
+    use std::io::Read;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let set = sockets.shared_open();
+    let (target_sock, mut target_peer) = pair();
+    let (sibling_sock, mut sibling_peer) = pair();
+
+    let target_whole = sockets.insert(target_sock.into()).unwrap();
+    let (target_read, target_write) = sockets.split(target_whole);
+    sockets.shared_add(set, target_read, 10).unwrap();
+    sockets.shared_lend(set, target_write, 10).unwrap();
+
+    let sibling_whole = sockets.insert(sibling_sock.into()).unwrap();
+    let (sibling_read, _sibling_write) = sockets.split(sibling_whole);
+    sockets.shared_add(set, sibling_read, 20).unwrap();
+
+    let target_total = 128 * 1024;
+    let sibling_total = 64 * 1024;
+    let target_payload = pattern(target_total, 0x3a);
+    let sibling_payload = pattern(sibling_total, 0x5c);
+
+    // Phase 1 streams continuously while the reader takes misaligned 100-byte pieces
+    // and detaches mid-stream; Phase 2 streams the tail after rejoin and verifies
+    // the rejoined write half by reading back an echo token.
+    let phase1_len = 64 * 1024;
+    let allow_phase2 = Arc::new(AtomicBool::new(false));
+    let allow_phase2_writer = allow_phase2.clone();
+    let target_send_copy = target_payload.clone();
+    let target_thread = std::thread::spawn(move || {
+        for chunk in target_send_copy[..phase1_len].chunks(731) {
+            target_peer.write_all(chunk).unwrap();
+        }
+        while !allow_phase2_writer.load(Ordering::Acquire) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        for chunk in target_send_copy[phase1_len..].chunks(1021) {
+            target_peer.write_all(chunk).unwrap();
+        }
+        target_peer.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut echo = [0u8; 4];
+        target_peer.read_exact(&mut echo).unwrap();
+        assert_eq!(&echo, b"PONG");
+    });
+
+    let sibling_send_copy = sibling_payload.clone();
+    let sibling_thread = std::thread::spawn(move || {
+        for chunk in sibling_send_copy.chunks(509) {
+            sibling_peer.write_all(chunk).unwrap();
+        }
+        sibling_peer.shutdown(std::net::Shutdown::Write).unwrap();
+    });
+
+    let mut trace = Trace::default();
+    // Deliberately use a 100-byte take room against 256-byte ring buffers so
+    // partial-taken arrivals (`arrival.taken > 0`) are present when we detach.
+    take_until(sockets, set, 100, &mut trace, |trace, _| {
+        trace.bytes(10).len() >= 16 * 1024 && trace.bytes(20).len() >= 8 * 1024
+    });
+    // Pump several turns so io_uring refills provided buffers right before cancel.
+    turns(sockets, 10);
+
+    let (detached, residual) = detach_reader_blocking(sockets, target_read);
+    assert_eq!(
+        detached,
+        SharedDetached::Live,
+        "live streaming socket must detach as Live on {backend:?}"
+    );
+    if matches!(backend, Backend::Readiness) {
+        assert!(
+            residual.is_empty(),
+            "readiness backend holds no userspace residual"
+        );
+    }
+    assert!(
+        sockets.shared_detach_writer(target_write),
+        "writer must detach cleanly"
+    );
+    sockets.rejoin(target_whole);
+
+    // Let peer finish phase 2 and send a reply on the rejoined socket.
+    allow_phase2.store(true, Ordering::Release);
+    let fd = sockets.fd(target_whole);
+    let mut post_rejoin = Vec::new();
+    let mut recv_buf = [0u8; 4096];
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "rejoined read stalled at taken={} residual={} post={}",
+            trace.bytes(10).len(),
+            residual.len(),
+            post_rejoin.len()
+        );
+        // SAFETY: `fd` is a live nonblocking TCP socket and `recv_buf` is writable.
+        let n = unsafe { libc::recv(fd, recv_buf.as_mut_ptr().cast(), recv_buf.len(), 0) };
+        if n > 0 {
+            post_rejoin.extend_from_slice(&recv_buf[..n as usize]);
+        } else if n == 0 {
+            break;
+        } else {
+            let err = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            assert!(
+                matches!(err, libc::EAGAIN | libc::EINTR),
+                "rejoined recv failed with errno {err}"
+            );
+            turn(sockets);
+        }
+    }
+    // Verify the rejoined write half still sends cleanly.
+    let mut sent_echo = 0;
+    while sent_echo < 4 {
+        // SAFETY: `fd` is live and `b"PONG"` is readable.
+        let n = unsafe {
+            libc::send(
+                fd,
+                b"PONG"[sent_echo..].as_ptr().cast(),
+                4 - sent_echo,
+                libc::MSG_NOSIGNAL,
+            )
+        };
+        if n > 0 {
+            sent_echo += n as usize;
+        } else {
+            turn(sockets);
+        }
+    }
+    sockets.release(target_whole);
+
+    let mut combined = Vec::with_capacity(target_total);
+    combined.extend_from_slice(trace.bytes(10));
+    combined.extend_from_slice(&residual);
+    combined.extend_from_slice(&post_rejoin);
+    assert_eq!(
+        combined.len(),
+        target_payload.len(),
+        "byte count mismatch on {backend:?}: taken={} residual={} post={}",
+        trace.bytes(10).len(),
+        residual.len(),
+        post_rejoin.len()
+    );
+    assert!(
+        combined == target_payload,
+        "taken + residual + post_rejoin diverged from all_bytes_sent on {backend:?}"
+    );
+
+    // Drain sibling member completely to prove detaching target disturbed nothing.
+    take_until(sockets, set, 256, &mut trace, |trace, _| {
+        trace.closed == [20]
+    });
+    assert!(
+        trace.bytes(20) == sibling_payload,
+        "sibling stream corrupted after detaching target on {backend:?}"
+    );
+    sockets.shared_remove(sibling_read);
+    target_thread.join().unwrap();
+    sibling_thread.join().unwrap();
+    assert_eq!(
+        sockets.shared_buffers_out(),
+        0,
+        "provided buffers leaked after detach on {backend:?}"
+    );
+
+    // Normalize trace to compare across epoll and io_uring (exact taken/residual
+    // split point is backend-dependent; total reconstructed streams must match).
+    let mut normalized = Trace::default();
+    normalized.streams.insert(
+        10,
+        Stream {
+            bytes: combined,
+            end: Some(SharedTaken::Ended { key: 10 }),
+        },
+    );
+    normalized.streams.insert(
+        20,
+        Stream {
+            bytes: trace.bytes(20).to_vec(),
+            end: Some(SharedTaken::Ended { key: 20 }),
+        },
+    );
+    normalized.closed = vec![10, 20];
+    normalized
+}
+
+#[test]
+fn shared_detach_under_load_preserves_every_byte_and_rejoins_on_each_backend() {
+    on_each_backend(
+        small_ring(8, 256),
+        shared_detach_under_load_preserves_every_byte_and_rejoins,
+    );
+}
+
+/// Detaching a member that already reached EOF or error (`Member.done` or in-flight
+/// EOF/error drained from `io_uring`) must NEVER return `SharedDetached::Live`, must
+/// release the read half, and must preserve all untaken bytes received before EOF in
+/// `residual`.
+fn shared_detach_done_or_eof_returns_terminal_and_preserves_residual(
+    sockets: &mut Sockets,
+    backend: Backend,
+) -> Trace {
+    let set = sockets.shared_open();
+    let mut trace = Trace::default();
+
+    // Case 1: Member already reached `Member.done` via `shared_take` observing EOF.
+    let (done_sock, mut done_peer) = pair();
+    let done_read = join(sockets, set, done_sock, 1);
+    done_peer.write_all(b"already-eof").unwrap();
+    done_peer.shutdown(std::net::Shutdown::Write).unwrap();
+    take_until(sockets, set, 64, &mut trace, |trace, _| trace.closed == [1]);
+    assert_eq!(trace.bytes(1), b"already-eof");
+    let (detached, residual) = detach_reader_blocking(sockets, done_read);
+    assert_eq!(
+        detached,
+        SharedDetached::Ended,
+        "Member.done EOF must return Ended, not Live"
+    );
+    assert!(residual.is_empty());
+
+    // Case 2: Peer sent bytes and closed before any `shared_take`. On io_uring,
+    // multishot recv absorbs both bytes and EOF into arrivals -> detach must append
+    // all bytes into `residual` and return `Ended`. On readiness, bytes + FIN remain
+    // in kernel SO_RCVBUF -> detach returns `Live` and reading the fd yields all bytes + EOF.
+    let (queued_sock, mut queued_peer) = pair();
+    let queued_read = join(sockets, set, queued_sock, 2);
+    let payload = pattern(1500, 0x77);
+    queued_peer.write_all(&payload).unwrap();
+    queued_peer.shutdown(std::net::Shutdown::Write).unwrap();
+    turns(sockets, 30);
+    let (detached, mut got) = detach_reader_blocking(sockets, queued_read);
+    match backend {
+        #[cfg(target_os = "linux")]
+        Backend::Ring => {
+            assert_eq!(
+                detached,
+                SharedDetached::Ended,
+                "io_uring member with queued EOF arrival must return Ended"
+            );
+            assert_eq!(
+                got, payload,
+                "untaken bytes before queued EOF must all land in residual"
+            );
+        }
+        Backend::Readiness => {
+            assert_eq!(detached, SharedDetached::Live);
+            assert!(got.is_empty());
+            let fd = sockets.fd(queued_read);
+            let mut buf = [0u8; 2048];
+            loop {
+                // SAFETY: live nonblocking socket fd.
+                let n = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), 0) };
+                if n > 0 {
+                    got.extend_from_slice(&buf[..n as usize]);
+                } else if n == 0 {
+                    break;
+                } else {
+                    turn(sockets);
+                }
+            }
+            sockets.release(queued_read);
+            assert_eq!(got, payload);
+        }
+    }
+
+    // Case 3: Member already failed with RST (`Member.done` with failure).
+    let (rst_sock, rst_peer) = pair();
+    let rst_read = join(sockets, set, rst_sock, 3);
+    let linger = libc::linger {
+        l_onoff: 1,
+        l_linger: 0,
+    };
+    // SAFETY: valid peer socket fd with initialized `libc::linger`.
+    unsafe {
+        libc::setsockopt(
+            rst_peer.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_LINGER,
+            (&raw const linger).cast(),
+            size_of::<libc::linger>() as libc::socklen_t,
+        );
+    }
+    drop(rst_peer);
+    take_until(sockets, set, 64, &mut trace, |trace, _| {
+        trace.closed.contains(&3)
+    });
+    let (detached, residual) = detach_reader_blocking(sockets, rst_read);
+    assert_ne!(
+        detached,
+        SharedDetached::Live,
+        "Member.done after RST must never return Live"
+    );
+    assert!(residual.is_empty());
+    assert_eq!(sockets.shared_buffers_out(), 0);
+
+    let mut normalized = Trace::default();
+    normalized.streams.insert(
+        1,
+        Stream {
+            bytes: b"already-eof".to_vec(),
+            end: Some(SharedTaken::Ended { key: 1 }),
+        },
+    );
+    normalized.streams.insert(
+        2,
+        Stream {
+            bytes: got,
+            end: Some(SharedTaken::Ended { key: 2 }),
+        },
+    );
+    normalized.closed = vec![1, 2];
+    normalized
+}
+
+#[test]
+fn shared_detach_done_or_eof_returns_terminal_and_preserves_residual_on_each_backend() {
+    on_each_backend(
+        small_ring(8, 256),
+        shared_detach_done_or_eof_returns_terminal_and_preserves_residual,
+    );
+}

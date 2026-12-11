@@ -159,6 +159,8 @@ macro_rules! native_imports {
             hirsel_core_host_shared_add_writer Provider,
             hirsel_core_host_shared_commit Provider,
             hirsel_core_host_shared_credit Provider,
+            hirsel_core_host_shared_detach_reader Provider,
+            hirsel_core_host_shared_detach_writer Provider,
             hirsel_core_host_shared_forget Provider,
             hirsel_core_host_shared_info Provider,
             hirsel_core_host_shared_receive Provider,

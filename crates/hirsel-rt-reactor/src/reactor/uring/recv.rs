@@ -125,8 +125,15 @@ impl Pool {
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ReceiveState {
+    Active,
+    Removing,
+    Detaching,
+}
+
 struct Receive {
-    /// None once the socket left its shared receive.
+    /// None once the socket was removed via `shared_remove`.
     fd: Option<Arc<OwnedFd>>,
     /// The socket's event tag.
     tag: u64,
@@ -135,6 +142,8 @@ struct Receive {
     arrivals: Arc<Arrivals>,
     /// A multishot receive is in the kernel or the mailbox.
     armed: bool,
+    state: ReceiveState,
+    cancel_queued: bool,
 }
 
 #[derive(Default)]
@@ -197,6 +206,8 @@ impl Uring {
             home,
             arrivals,
             armed: false,
+            state: ReceiveState::Active,
+            cancel_queued: false,
         };
         self.arm_receive(id, &mut receive);
         receives.live.insert(id, receive);
@@ -213,13 +224,68 @@ impl Uring {
             return;
         };
         receive.fd = None;
+        receive.state = ReceiveState::Removing;
         if receive.armed {
+            if !receive.cancel_queued {
+                receive.cancel_queued = true;
+                let cancel = opcode::AsyncCancel::new(RECV | id)
+                    .build()
+                    .user_data(REMOVE | RECV | id);
+                self.push(cancel, None);
+            }
+        } else {
+            receives.live.remove(&id);
+        }
+    }
+
+    /// Begin detaching receive `id`: cancel any armed multishot receive while
+    /// preserving every in-flight positive-byte/EOF/error completion in
+    /// `arrivals` until the terminal `!F_MORE` completion arrives.
+    ///
+    /// Returns `true` when already quiescent (no completion can arrive from the
+    /// kernel), or `false` when the caller must wait for `!receive_is_live(id)`.
+    pub(in crate::reactor) fn receive_begin_detach(&self, id: u64) -> bool {
+        let mut receives = self.receives();
+        receives.starved.retain(|&starved| starved != id);
+        let Some(receive) = receives.live.get_mut(&id) else {
+            return true;
+        };
+        if !receive.armed {
+            receives.live.remove(&id);
+            return true;
+        }
+        receive.state = ReceiveState::Detaching;
+        if !receive.cancel_queued {
+            receive.cancel_queued = true;
             let cancel = opcode::AsyncCancel::new(RECV | id)
                 .build()
                 .user_data(REMOVE | RECV | id);
             self.push(cancel, None);
-        } else {
-            receives.live.remove(&id);
+        }
+        false
+    }
+
+    /// Whether multishot receive `id` still has an in-flight kernel request.
+    pub(in crate::reactor) fn receive_is_live(&self, id: u64) -> bool {
+        self.receives().live.contains_key(&id)
+    }
+
+    /// Handle completion of `AsyncCancel(RECV | id)`. On `-EALREADY`, the
+    /// multishot receive may have posted `F_MORE` and stayed armed, so re-queue
+    /// the cancel while the receive remains live and non-active.
+    pub(super) fn receive_cancel_completed(&self, id: u64, result: i32) {
+        if result != -libc::EALREADY {
+            return;
+        }
+        let mut receives = self.receives();
+        if let Some(receive) = receives.live.get_mut(&id)
+            && receive.armed
+            && receive.state != ReceiveState::Active
+        {
+            let cancel = opcode::AsyncCancel::new(RECV | id)
+                .build()
+                .user_data(REMOVE | RECV | id);
+            self.push(cancel, None);
         }
     }
 
@@ -243,6 +309,7 @@ impl Uring {
         let mut armed = false;
         while let Some(id) = receives.starved.pop_front() {
             if let Some(receive) = receives.live.get_mut(&id)
+                && receive.state == ReceiveState::Active
                 && receive.fd.is_some()
                 && !receive.armed
             {
@@ -257,7 +324,7 @@ impl Uring {
     }
 
     /// One receive completion on the owner's turn: the socket's event tag
-    /// when it queued an arrival.
+    /// when it queued an arrival or finished a detach.
     pub(super) fn receive_completed(&self, cqe: &cqueue::Entry) -> Option<u64> {
         let id = cqe.user_data() & !RECV;
         let more = cqueue::more(cqe.flags());
@@ -265,16 +332,56 @@ impl Uring {
         let result = cqe.result();
         let mut receives = self.receives();
         receives.out += usize::from(buffer.is_some());
-        let removed = receives.live.get(&id).is_none_or(|r| r.fd.is_none());
-        if removed {
-            if let Some(buffer) = buffer {
-                receives.give(buffer);
-                self.arm_starved(&mut receives);
+        match receives.live.get(&id).map(|r| r.state) {
+            None | Some(ReceiveState::Removing) => {
+                if let Some(buffer) = buffer {
+                    receives.give(buffer);
+                    self.arm_starved(&mut receives);
+                }
+                if !more {
+                    receives.live.remove(&id);
+                }
+                return None;
             }
-            if !more {
-                receives.live.remove(&id);
+            Some(ReceiveState::Detaching) => {
+                let receive = receives.live.get_mut(&id).unwrap();
+                receive.armed = more;
+                let tag = receive.tag;
+                if result > 0 {
+                    receive.arrivals.queue().push_back(Arrival {
+                        socket: receive.socket,
+                        home: receive.home,
+                        result,
+                        buffer,
+                        taken: 0,
+                    });
+                } else {
+                    if result == 0
+                        || !matches!(
+                            -result,
+                            libc::ECANCELED | libc::EINTR | libc::EAGAIN | libc::ENOBUFS
+                        )
+                    {
+                        receive.arrivals.queue().push_back(Arrival {
+                            socket: receive.socket,
+                            home: receive.home,
+                            result,
+                            buffer: None,
+                            taken: 0,
+                        });
+                    }
+                    if let Some(buffer) = buffer {
+                        receives.give(buffer);
+                        self.arm_starved(&mut receives);
+                    }
+                }
+                if !more {
+                    receives.live.remove(&id);
+                    return Some(tag);
+                }
+                return None;
             }
-            return None;
+            Some(ReceiveState::Active) => {}
         }
         let receive = receives.live.get_mut(&id).unwrap();
         receive.armed = more;
@@ -312,14 +419,23 @@ impl Uring {
             return;
         }
         receives.last_dropped = dropped;
-        for receive in receives.live.values().filter(|r| r.fd.is_some()) {
-            receive.arrivals.queue().push_back(Arrival {
-                socket: receive.socket,
-                home: receive.home,
-                result: -libc::EIO,
-                buffer: None,
-                taken: 0,
-            });
+        let mut detached = Vec::new();
+        for (&id, receive) in &receives.live {
+            if receive.state != ReceiveState::Removing {
+                receive.arrivals.queue().push_back(Arrival {
+                    socket: receive.socket,
+                    home: receive.home,
+                    result: -libc::EIO,
+                    buffer: None,
+                    taken: 0,
+                });
+                if receive.state == ReceiveState::Detaching {
+                    detached.push(id);
+                }
+            }
+        }
+        for id in detached {
+            receives.live.remove(&id);
         }
     }
 

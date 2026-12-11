@@ -13,9 +13,11 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             HostOp::SharedReceive
             | HostOp::SharedAdd
             | HostOp::SharedRemove
+            | HostOp::SharedDetachReader
             | HostOp::SharedTake
             | HostOp::SharedAddWriter
             | HostOp::SharedRemoveWriter
+            | HostOp::SharedDetachWriter
             | HostOp::SharedSend
             | HostOp::SharedCommit
             | HostOp::SharedWritable
@@ -56,9 +58,13 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             }
             HostOp::SharedRemove
             | HostOp::SharedRemoveWriter
+            | HostOp::SharedDetachWriter
             | HostOp::SharedTake
             | HostOp::SharedForget => {
                 vec![self.runtime_key(vals[0]?, n), vals[1]?]
+            }
+            HostOp::SharedDetachReader => {
+                vec![self.runtime_key(vals[0]?, n), vals[1]?, vals[2]?]
             }
             // The bytes are borrowed for the call: the run time keeps none.
             HostOp::SharedSend | HostOp::SharedCommit => {
@@ -95,7 +101,10 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                     return;
                 };
                 match op {
-                    HostOp::SharedReceive | HostOp::SharedSend => {
+                    HostOp::SharedReceive
+                    | HostOp::SharedSend
+                    | HostOp::SharedDetachReader
+                    | HostOp::SharedDetachWriter => {
                         cx.runtime_store(payload, &[], u, value, n);
                     }
                     HostOp::SharedTake | HostOp::SharedWritable => {

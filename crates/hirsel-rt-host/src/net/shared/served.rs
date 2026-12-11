@@ -372,6 +372,111 @@ impl Set {
         unsafe { release(self.files, &sender.provider, carrier) };
     }
 
+    /// Detach a served plain TCP read half without closing it, draining any
+    /// already-staged or settled bytes into `residual`. Releases the half and
+    /// returns the terminal error when EOF or failure was already reached.
+    pub(super) unsafe fn detach_served_reader(
+        &mut self,
+        context: *mut Context,
+        name: u64,
+        residual: *mut Buffer,
+        site: u64,
+    ) -> Outcome {
+        self.settle_served();
+        let Some(mut member) = self.members.remove(&name) else {
+            return crate::os_net::error(libc::ENOENT);
+        };
+        self.served.readable.retain(|&queued| queued != name);
+        let Some(reader) = member.served.take() else {
+            return crate::os_net::error(libc::ENOENT);
+        };
+        let carrier = member.carrier;
+        let provider = reader.provider;
+        let (drained, term) = match reader.state {
+            Read::Waiting(call) => {
+                self.served.forget(Some(call));
+                (None, None)
+            }
+            Read::Readable => (None, None),
+            Read::Holding(call, at) => (Some((call, at)), None),
+            Read::Receiving(call) => {
+                self.served.calls.remove(&call.token);
+                match call.received(true) {
+                    Read::Readable => (None, None),
+                    Read::Holding(call, at) => (Some((call, at)), None),
+                    Read::Ended => (None, Some(RESET)),
+                    Read::Failed(outcome) => (None, Some(outcome)),
+                    Read::Done | Read::Waiting(_) | Read::Receiving(_) => (None, Some(RESET)),
+                }
+            }
+            Read::Ended | Read::Done => (None, Some(RESET)),
+            Read::Failed(outcome) => (None, Some(outcome)),
+        };
+        if let Some((call, at)) = drained
+            && let Err(cap) =
+                unsafe { detach::append_residual(context, residual, &call.bytes[at..], site) }
+        {
+            unsafe { release(self.files, &provider, carrier) };
+            return cap;
+        }
+        if let Some(errno) = member.done {
+            unsafe { release(self.files, &provider, carrier) };
+            return if errno != 0 {
+                failed(errno as i32)
+            } else {
+                RESET
+            };
+        }
+        if let Some(outcome) = term {
+            unsafe { release(self.files, &provider, carrier) };
+            return outcome;
+        }
+        Outcome {
+            value: carrier,
+            ..Outcome::default()
+        }
+    }
+
+    /// Detach a served plain TCP lent write half without closing it. Returns
+    /// `TimedOut` (leaving the writer intact) if a send wake is still owed or
+    /// settled with an uncollected committed byte count.
+    pub(super) unsafe fn detach_served_writer(&mut self, name: u64) -> Outcome {
+        self.settle_served();
+        if self.served.woken.iter().any(|&(queued, _)| queued == name) {
+            return crate::os_net::signal(6);
+        }
+        let Some(writer) = self.writers.get_mut(&name) else {
+            return crate::os_net::error(libc::ENOENT);
+        };
+        if let Some(sender) = writer.served.as_mut()
+            && let Some(call) = sender.pending.take()
+        {
+            self.served.calls.remove(&call.token);
+            // SAFETY: the call pins its request through collection.
+            if let Some(outcome) = unsafe {
+                crate::port::detached_collect(&call.provider, &call.request, call.token, true)
+            } {
+                let committed = if ok(outcome) {
+                    outcome.value
+                } else {
+                    sender.failed = Some(outcome);
+                    0
+                };
+                self.served.woken.push_back((name, committed));
+                return crate::os_net::signal(6);
+            }
+            writer.blocked = false;
+        }
+        let Some(writer) = self.writers.remove(&name) else {
+            return crate::os_net::error(libc::ENOENT);
+        };
+        self.served.tx_stamps.retain(|stamp| stamp.key != name);
+        Outcome {
+            value: writer.carrier,
+            ..Outcome::default()
+        }
+    }
+
     /// Hand each settled call's answer to its member. A token no member
     /// holds is a local wake's or a removed member's.
     pub(super) fn settle_served(&mut self) {

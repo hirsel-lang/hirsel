@@ -314,6 +314,40 @@ fn p3_world_sim_stamps_across_units_and_shared_receive(tasks: Tasks, c: Clock, n
     assert(saw_sched && saw_sw && saw_ack)
     assert(host.shared_tx_stamps_dropped(sr) == 0u64)
 
+    // R7 S0: detach both halves from WorldSimNet SharedReceive, rejoin, and exchange bytes.
+    let c2 = result.unwrap(host.connect_with(n, addr, st_opts, Never))
+    let (take s2, _) = result.unwrap(host.accept(mut l, Never))
+    let (take c2r, take c2w) = net.split(take c2)
+    let (take s2r, take s2w) = net.split(take s2)
+    let mut s2rx = take s2r
+    let mut s2tx = take s2w
+    result.unwrap(host.shared_add(mut sr, take c2r, 22u64))
+    result.unwrap(host.shared_add_writer(mut sr, take c2w, 22u64))
+    let mut residual: Bytes = list.new()
+    let c2r_det = result.unwrap(host.shared_detach_reader(mut sr, 22u64, mut residual))
+    let c2w_det = result.unwrap(host.shared_detach_writer(mut sr, 22u64))
+    assert(list.len(residual) == 0u64)
+    let c2_rejoined = result.unwrap(net.join(take c2r_det, take c2w_det))
+    let (take c2r2, take c2w2) = net.split(take c2_rejoined)
+    let mut c2rx2 = take c2r2
+    let mut c2tx2 = take c2w2
+    let sent2 = result.unwrap(host.send_pair(mut c2tx2, b"ok", b"", Never))
+    assert(sent2 == 2u64)
+    let mut s2buf: Bytes = list.with_capacity(8)
+    let got2 = result.unwrap(host.recv_bounded(mut s2rx, mut s2buf, 8, At(c, host.mono_ns(c) + 50_000_000)))
+    assert(got2 == 2u64 && s2buf == b"ok")
+    let sent_back = result.unwrap(host.send_pair(mut s2tx, b"yo", b"", Never))
+    assert(sent_back == 2u64)
+    let mut c2buf: Bytes = list.with_capacity(8)
+    let got_back = result.unwrap(host.recv_bounded(mut c2rx2, mut c2buf, 8, At(c, host.mono_ns(c) + 50_000_000)))
+    assert(got_back == 2u64 && c2buf == b"yo")
+    let c2_final = result.unwrap(net.join(take c2rx2, take c2tx2))
+    let rinfo = result.unwrap(net.info(c2_final))
+    assert(rinfo.bytes_sent == Some(2u64))
+    let _ = take c2_final
+    let _ = take s2rx
+    let _ = take s2tx
+
     let _ = take sr
     let _ = take l
     Ok(())

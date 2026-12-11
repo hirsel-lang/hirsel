@@ -52,6 +52,8 @@ FILE_RING_TEST_CASES = {
         "a_removed_socket_returns_its_buffers",
         "an_exhausted_buffer_ring_loses_and_reorders_nothing",
         "bounded_short_read_before_eof_delivers_end",
+        "shared_detach_done_or_eof_returns_terminal_and_preserves_residual",
+        "shared_detach_under_load_preserves_every_byte_and_rejoins",
     ]],
     "hirsel-core-rt-unittest": [
         "host::host::linux::file_tests::file_issuer_writes_and_reaps",

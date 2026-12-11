@@ -99,6 +99,7 @@ impl HostOp {
                     | HostOp::SharedTakeStamped
                     | HostOp::SharedAddWriter
                     | HostOp::SharedRemoveWriter
+                    | HostOp::SharedDetachWriter
                     | HostOp::SharedSend
                     | HostOp::SharedSendStamped
                     | HostOp::SharedTxStamp

@@ -207,6 +207,8 @@ const BUILTIN_SEMANTICS: &[(&str, Definitions)] = &[
             ("shared_add_writer", 1),
             ("shared_commit", 1),
             ("shared_credit", 1),
+            ("shared_detach_reader", 1),
+            ("shared_detach_writer", 1),
             ("shared_forget", 1),
             ("shared_info", 1),
             ("shared_receive", 1),

@@ -488,6 +488,8 @@ LEAF_TIMEOUTS_S = {
     "hirsel-rt-reactor-unittest-file-ring.reactor.tests.shared_tests.a_removed_socket_returns_its_buffers_on_each_backend": 600,
     "hirsel-rt-reactor-unittest-file-ring.reactor.tests.shared_tests.an_exhausted_buffer_ring_loses_and_reorders_nothing_on_each_backend": 600,
     "hirsel-rt-reactor-unittest-file-ring.reactor.tests.shared_tests.bounded_short_read_before_eof_delivers_end_on_each_backend": 600,
+    "hirsel-rt-reactor-unittest-file-ring.reactor.tests.shared_tests.shared_detach_done_or_eof_returns_terminal_and_preserves_residual_on_each_backend": 600,
+    "hirsel-rt-reactor-unittest-file-ring.reactor.tests.shared_tests.shared_detach_under_load_preserves_every_byte_and_rejoins_on_each_backend": 600,
     "hirsel-rt-reactor-unittest-file-ring.reactor.uring.file.tests.idle_file_ring_drive_reports_blocked_cq_overflow": 600,
     "hirsel-rt-reactor-unittest-file-ring.reactor.uring.file.tests.idle_file_ring_drop_flushes_cq_overflow": 600,
     "hirsel-rt-reactor-unittest-shard-1": 600,

@@ -946,7 +946,7 @@ pub use socket_send::SocketSend;
 mod dispatch;
 use dispatch::Edges;
 mod shared;
-pub use shared::{SharedSent, SharedSentStamped, SharedTaken};
+pub use shared::{SharedDetached, SharedSent, SharedSentStamped, SharedTaken};
 pub(crate) mod tcp;
 mod tcp_info;
 
