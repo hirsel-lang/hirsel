@@ -436,7 +436,11 @@ fn local_remove_turn[E: inert](
     Ok(take out)
 }
 
-fn local_mark_dirty(mut tx: store.Tx, t: Tables, name: String) -> Result[(GroupRow, u64), Refused] {
+fn local_mark_dirty(
+    mut tx: store.Tx,
+    t: Tables,
+    name: String,
+) -> Result[(GroupRow, u64, Option[u64]), Refused] {
     let g = st(store.fetch(tx, t.groups, name))? ?=> |_| Unknown
     let w = st(store.fetch(tx, t.wake, name))? ?=> |_| Unknown
     let Clean(due) = w.wake else {
@@ -463,7 +467,7 @@ fn local_mark_dirty(mut tx: store.Tx, t: Tables, name: String) -> Result[(GroupR
     st(store.put(mut tx, t.meta, 0u64, meta))?
     u.live += 1u64
     st(store.put(mut tx, t.usage, g.tenant, u))?
-    Ok((g, next))
+    Ok((g, next, due))
 }
 
 fn local_launch_dirty(
@@ -522,7 +526,9 @@ fn local_launch_dirty(
     v.reprobe = false
     v.cause = None
     v.deposed = None
+    v.activated_due = None
     vol_put(mut h, name, take v)
+    dequeue(mut h, name)
     if probe {
         h.probes += 1u64
     }
@@ -540,12 +546,12 @@ fn local_activate(
             mut h.db,
             None,
             (store.copy_env(name), store.copy_env(t)),
-            fn(mut tx, call_env) -> Result[(GroupRow, u64), Refused] {
+            fn(mut tx, call_env) -> Result[(GroupRow, u64, Option[u64]), Refused] {
                 local_mark_dirty(mut tx, call_env.1, call_env.0)
             },
         )
     }
-    let (g, gen) = decided(mut h, take made)?
+    let (g, gen, prior_due) = decided(mut h, take made)?
     let c = host_config(h)?
     let assembly = clone(g.assembly)
     let activation = g.activation
@@ -565,20 +571,21 @@ fn local_activate(
             empty_hub_grants(),
         ),
     )
-    set_run(
-        mut h,
-        name,
-        Some(Run(
-            gen: gen,
-            phase: Requested,
-            selected: launcher.Selection(
-                generation: launch_generation(g.assets),
-                activation: activation,
-                assembly: take assembly,
-            ),
-            planned_bytes: place_planned_bytes(g),
-        )),
-    )
+    clear_parked_bytes(mut h, name)
+    let mut v = vol_read(h, name)
+    v
+        .run = Some(Run(
+        gen: gen,
+        phase: Requested,
+        selected: launcher.Selection(
+            generation: launch_generation(g.assets),
+            activation: activation,
+            assembly: take assembly,
+        ),
+        planned_bytes: place_planned_bytes(g),
+    ))
+    v.activated_due = Some(prior_due)
+    vol_put(mut h, name, take v)
     dequeue(mut h, name)
     Ok(())
 }
@@ -800,6 +807,7 @@ fn local_unsuccessful(
 ) waits {
     let mut v = vol_read(h, name)
     v.run = None
+    v.activated_due = None
     v.count += 1u64
     v.last = string.from(why)
     v.failing = true
@@ -894,6 +902,7 @@ fn local_apply_end(
         None => None
     }
     v.run = None
+    v.activated_due = None
     v
         .last_exit = Some(operator.WorkloadExit(
         generation: gen,
@@ -977,6 +986,59 @@ fn local_ended(
     list.push(mut out, Acknowledge(clone(c)))
 }
 
+// Transient shard capacity refusal (`PackCapacity`) is not a crash: never charge crash
+// backoff, never mark the group failing, never emit an immediate retry `Start`, and release a
+// freshly-claimed `Dirty` slot back to `Clean(prior_due)`. A group that was already `Dirty`
+// before this launch stays `Dirty` (§14.4) and queues for retry once capacity frees up.
+fn local_capacity_refused(mut h: Host, name: String, gen: u64, now: Now) waits {
+    let mut v = vol_read(h, name)
+    let activated = replace(mut v.activated_due, None)
+    v.run = None
+    v.retry_at = None
+    vol_put(mut h, name, take v)
+    let Some(prior_due) = activated else {
+        enqueue(mut h, name, now.wall_ms)
+        return
+    }
+    let made = {
+        let t = view h.t
+        store.run(
+            mut h.db,
+            None,
+            (gen, store.copy_env(name), store.copy_env(t), prior_due),
+            fn(mut tx, call_env) -> Result[bool, Refused] {
+                mark_clean(mut tx, call_env.2, call_env.1, call_env.0, call_env.3)
+            },
+        )
+    }
+    match decided(mut h, take made) {
+        Ok(_) => {
+            if option.is_some(vol_read(h, name).clean_pending) {
+                let mut cleared = vol_read(h, name)
+                cleared.clean_pending = None
+                vol_put(mut h, name, take cleared)
+            }
+            if let Some(at) = prior_due {
+                if at <= now.wall_ms {
+                    enqueue(mut h, name, at)
+                }
+            }
+        },
+        Error(err) => if retryable_store_error(err) {
+            let retry_at = int.saturating_add(now.mono_ns, store_retry_delay_ns(h.policy, 1u64))
+            let mut pending = vol_read(h, name)
+            pending
+                .clean_pending = Some(PendingClean(
+                gen: gen,
+                next_due: prior_due,
+                retry_at: retry_at,
+                count: 1u64,
+            ))
+            vol_put(mut h, name, take pending)
+        },
+    }
+}
+
 fn local_refused(
     mut h: Host,
     c: launcher.Child,
@@ -1004,7 +1066,7 @@ fn local_refused(
             vol_put(mut h, name, take v)
         },
         Spawn(e) => local_unsuccessful(mut h, name, e, true, now, mut out),
-        PackCapacity(_) => local_unsuccessful(mut h, name, refusal_text(why), true, now, mut out),
+        PackCapacity(_) => local_capacity_refused(mut h, name, gen, now),
         UnknownGroup => local_unsuccessful(mut h, name, "unknown group", false, now, mut out),
         Mismatch => local_unsuccessful(mut h, name, "mismatch", false, now, mut out),
         Unbuilt(e) => local_unsuccessful(mut h, name, e, false, now, mut out),
@@ -1144,16 +1206,17 @@ fn local_placed(
                 Ok(Some(row)) => place_planned_bytes(row),
                 _ => run.planned_bytes,
             }
-            set_run(
-                mut h,
-                name,
-                Some(Run(
-                    gen: gen,
-                    phase: Ready(now.mono_ns),
-                    selected: take selected,
-                    planned_bytes: opened_bytes,
-                )),
-            )
+            clear_parked_bytes(mut h, name)
+            let mut opened_vol = vol_read(h, name)
+            opened_vol
+                .run = Some(Run(
+                gen: gen,
+                phase: Ready(now.mono_ns),
+                selected: take selected,
+                planned_bytes: opened_bytes,
+            ))
+            opened_vol.activated_due = None
+            vol_put(mut h, name, take opened_vol)
             if let Ready(_) = run.phase {
                 ()
             } else {
@@ -1341,6 +1404,7 @@ fn local_reconcile(
         v.reprobe = false
         v.cause = None
         v.deposed = None
+        v.activated_due = None
         vol_put(mut h, name, take v)
     }
     let mut answers: List[(launcher.Child, runner.HostReply)] = list.new()

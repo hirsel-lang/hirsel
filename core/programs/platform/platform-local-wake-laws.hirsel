@@ -1,0 +1,127 @@
+// Laws for in-process `platform.local` capacity refusals vs genuine spawn/crash backoff.
+
+fn local_test_spec(name: String) -> NewGroup {
+    NewGroup(
+        name: string.from(name),
+        tenant: string.new(),
+        author: Trusted,
+        listen: string.new(),
+        fronts: list.new(),
+        memory: None,
+        assembly: list.new(),
+        activation: 0u64,
+        args: list.new(),
+        record: None,
+    )
+}
+
+fn local_test_noop(mut _tx: store.Tx, _env: ()) -> Result[(), store.Error] {
+    Ok(())
+}
+
+fn local_test_child(reqs: List[launcher.Request]) -> Result[launcher.Child, String] {
+    for r in reqs {
+        if let Start(l) = r {
+            return Ok(launcher.Child(group: clone(l.group), role: launcher.role_of(l.mode)))
+        }
+    }
+    Error("expected a Start request")
+}
+
+// Transient shard capacity refusal (`PackCapacity`) must NOT charge exponential crash
+// backoff, must NOT mark the group failing, must NOT arm a retry timer, and must release
+// the freshly claimed Dirty slot so subsequent wakes succeed immediately. Genuine spawn
+// failures (`Spawn`) must still charge exponential crash backoff.
+@test
+fn local_pack_capacity_refusal_never_charges_backoff(
+    c: Clock,
+    rnd: Random,
+) -> Result[(), String] waits {
+    let db = result
+        .unwrap(store.memory(
+        c,
+        rnd,
+        store.writer_opening(Memory, 1074790400u64, store.default_settings()),
+    ))
+    let (
+        take h0,
+        _hello,
+    ) = must(open(take db, rnd, settings(Some(2u64), Some(60000u64))), "open local capacity host")
+    let mut h = take h0
+    let now = Now(wall_ms: T0, mono_ns: SECOND_NS)
+    let _ = local_event(mut h, Inventory(list.new(), list.new(), list.new()), now)
+    let _ = must(
+        local_add_group_with(mut h, local_test_spec("g1"), None, (), local_test_noop),
+        "add g1",
+    )
+    let _ = must(
+        local_add_group_with(mut h, local_test_spec("g2"), None, (), local_test_noop),
+        "add g2",
+    )
+
+    // Repeated PackCapacity refusals on g1 must never charge crash backoff or leak Dirty slots.
+    for round in 0 .. 5u64 {
+        let wake_reqs = must(local_wake(mut h, "g1", now), "wake g1")
+        let child = local_test_child(wake_reqs)?
+        let after = local_event(mut h, Refused(take child, PackCapacity(2u64)), now)
+        if list.len(after) != 0u64 {
+            return Error("PackCapacity round \(round): emitted an immediate retry Start")
+        }
+        let st = status(h)
+        if list.len(st.failing) != 0u64 {
+            return Error("PackCapacity round \(round): marked healthy group failing")
+        }
+        if st.dirty != 0u64 {
+            return Error("PackCapacity round \(round): leaked a Dirty slot (dirty=\(st.dirty))")
+        }
+        if let Some(_) = local_timers(h).mono_ns {
+            return Error("PackCapacity round \(round): armed a backoff timer")
+        }
+        if vol_read(h, "g1").count != 0u64 {
+            return Error("PackCapacity round \(round): incremented crash count")
+        }
+        match wake_row(h, "g1") {
+            Some(WakeRow(wake: Clean(None), ..)) => (),
+            _ => return Error("PackCapacity round \(round): did not restore Clean(None)"),
+        }
+    }
+
+    // Once capacity is available, g1 wakes and opens immediately with zero backoff.
+    let wake_ok = must(local_wake(mut h, "g1", now), "wake g1 after capacity clears")
+    let c1 = local_test_child(wake_ok)?
+    let _ = local_event(mut h, Launched(clone(c1), Started), now)
+    let opened = runner.PlaceReady(
+        version: 1u64,
+        store_hi: 11u64,
+        store_lo: 22u64,
+        release: list.new(),
+        ready_ns: now.mono_ns,
+        ingress_sockets: 0u64,
+        read: list.new(),
+        describe: list.new(),
+    )
+    let _ = local_event(mut h, Placed(take c1, PlaceOpened(take opened)), now)
+    if status(h).dirty != 1u64 || list.len(status(h).failing) != 0u64 {
+        return Error("g1 did not become cleanly Ready after prior PackCapacity refusals")
+    }
+
+    // Control: genuine Spawn refusal on g2 still charges exponential crash backoff.
+    let wake_g2 = must(local_wake(mut h, "g2", now), "wake g2")
+    let c2_first = local_test_child(wake_g2)?
+    let retry_reqs = local_event(mut h, Refused(take c2_first, Spawn("exec failed")), now)
+    let c2_second = local_test_child(retry_reqs)?
+    let after_second = local_event(mut h, Refused(take c2_second, Spawn("exec failed")), now)
+    if list.len(after_second) != 0u64 {
+        return Error("Spawn refusal 2 should wait on backoff instead of retrying immediately")
+    }
+    let st_after = status(h)
+    if list.len(st_after.failing) != 1u64 || st_after.failing[0u64].count != 2u64 {
+        return Error("Spawn refusal did not charge crash backoff count=2")
+    }
+    let expected_retry = now.mono_ns + SECOND_NS
+    if local_timers(h).mono_ns != Some(expected_retry) {
+        return Error("Spawn refusal did not arm 1s backoff timer")
+    }
+    let _ = store.close(close(take h))
+    Ok(())
+}

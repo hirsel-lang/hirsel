@@ -1,0 +1,330 @@
+// Laws for concurrent fresh session wakes and transient shard-Full capacity refusals
+// in the in-process `platform.local` host.
+
+fn allow_cold(_reader: store.ReadOnly, _caller: store.Caller) -> Result[bool, store.Error] waits {
+    Ok(true)
+}
+
+fn deny_cold(_reader: store.ReadOnly, _caller: store.Caller) -> Result[bool, store.Error] waits {
+    Ok(false)
+}
+
+fn one_place_budget(
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+) -> u64 {
+    let sized = result
+        .unwrap(quick_place(local.Supplied(
+        name: string.from("probe"),
+        tasks: tasks,
+        clock: clock,
+        random: random,
+        net: net,
+        telemetry: trace_sink,
+    )))
+    let operate = result.unwrap(runner.operate_bytes(sized))
+    let writer = store.writer_bytes(result.unwrap(store.writer_plan(Directory, disk_options())))
+    operate + writer + runner.PLACE_KEEP + 1048576u64
+}
+
+type AccessJob: send {
+    door: local.Door,
+    id: u64,
+    reply: Sender[Result[bool, local.Refused]],
+}
+
+fn run_access_wake(take job: AccessJob) -> () waits {
+    let AccessJob(door: door, id: id, reply: take reply) = take job
+    let check = local.ColdCheck(
+        caller: store.Caller(issuer: 1u8, subject: b"caller"),
+        check: code.describe(allow_cold),
+    )
+    let answer = match local.access(door, id, take check, true) {
+        Ok(Some(take lease)) => Ok(dialable(lease) != 0u16),
+        Ok(None) => Ok(false),
+        Error(take why) => Error(take why),
+    }
+    let _ = channel.send(reply, take answer)
+}
+
+// Shard-Full refusal when another child occupies the shard must NOT charge crash backoff
+// or arm a background retry timer, and once shard room frees up the refused session must
+// wake immediately on the next route.
+pub fn law_local_shard_full_no_backoff_and_immediate_wake(
+    parent: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+) -> Result[(), String] waits {
+    let mut dir_name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let dir = result.unwrap(host.mkdtemp(parent, mut dir_name))
+    let one_place = one_place_budget(clock, random, tasks, net, trace_sink)
+    let mut host_settings = platform.settings(Some(2u64), Some(60000u64))
+    host_settings
+        .restart = Some(platform.RestartSettings(
+        backoff_first: Some(1u64),
+        max: Some(30u64),
+        healthy_reset: Some(300u64),
+    ))
+    let settings = local.Settings(
+        shards: None,
+        backing: Some(DiskBacking),
+        place_bytes: Some(one_place),
+        front_bytes: Some(law_front_bytes(1u64, 1u64)),
+        units: Some(1u64),
+        sessions: Some(1u64),
+        journal: Some(Standalone),
+        host: host_settings,
+    )
+    let cfg = local.Config(
+        root: dir,
+        options: disk_options(),
+        factory: local.factory(quick_place),
+        seed: (),
+        tasks: tasks,
+        clock: clock,
+        random: random,
+        net: net,
+        telemetry: trace_sink,
+    )
+    let made = result.unwrap(local.local(local.doorway(), take settings, take cfg))
+    let d = local.door(made)
+    let s0 = create_shard_session(d, b"s0")
+    let s1 = create_shard_session(d, b"s1")
+
+    // Occupy the single shard with s0.
+    let lease0 = match local.route(d, s0) {
+        Ok(take l) => take l,
+        Error(_) => {
+            let _ = local.stop(take made)
+            let _ = std.dir.remove_all(parent, dir_name)
+            return Error("s0 did not wake on empty shard")
+        },
+    }
+
+    // Routing s1 while the single shard is full must return Error(Full) without arming crash
+    // backoff (on unfixed code, the first refusal retries immediately and the second arms
+    // backoff_first = 1s).
+    match local.route(d, s1) {
+        Error(Full) => (),
+        _ => {
+            let _ = take lease0
+            let _ = local.stop(take made)
+            let _ = std.dir.remove_all(parent, dir_name)
+            return Error("expected Full while s0 occupies the shard")
+        },
+    }
+
+    // Free the shard by unloading s0.
+    let _ = take lease0
+    match local.unload(d, s0) {
+        Ok(_) => (),
+        Error(_) => {
+            let _ = local.stop(take made)
+            let _ = std.dir.remove_all(parent, dir_name)
+            return Error("s0 did not unload")
+        },
+    }
+
+    // Wait past backoff_first (1s): a shard-Full refusal must NOT have armed a background
+    // crash-backoff retry that spontaneously wakes s1 behind our back.
+    host.sleep_until(clock, host.mono_ns(clock) + 1200000000u64)
+    let before = local.marks(d, s1)
+    if before.ups != 0u64 {
+        let _ = local.stop(take made)
+        let _ = std.dir.remove_all(parent, dir_name)
+        return Error("shard-Full refusal armed crash backoff that spontaneously booted s1")
+    }
+
+    // Explicit route to s1 now succeeds immediately with zero backoff stall.
+    let lease1 = match local.route(d, s1) {
+        Ok(take l) => take l,
+        Error(_) => {
+            let _ = local.stop(take made)
+            let _ = std.dir.remove_all(parent, dir_name)
+            return Error("s1 did not wake immediately once shard room freed up")
+        },
+    }
+    let dial_ok = dialable(lease1) != 0u16
+    let after = local.marks(d, s1)
+    let _ = take lease1
+    let _ = local.stop(take made)
+    result.unwrap(std.dir.remove_all(parent, dir_name))
+    if !dial_ok || after.ups != 1u64 || after.downs != 0u64 {
+        return Error("s1 did not wake cleanly once shard room freed up")
+    }
+    Ok(())
+}
+
+// Five concurrent fresh sessions each hit by two simultaneous `local.access(..., wake: true)`
+// callers (mimicking concurrent `/messages` + `/events`) must all coalesce cleanly and wake
+// in parallel with zero `Busy` or `Full` refusals, while unauthorized cold callers stay denied.
+pub fn law_local_concurrent_fresh_access_wakes(
+    parent: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+) -> Result[(), String] waits {
+    let mut dir_name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let dir = result.unwrap(host.mkdtemp(parent, mut dir_name))
+    let one_place = one_place_budget(clock, random, tasks, net, trace_sink)
+    let settings = local.Settings(
+        shards: None,
+        backing: Some(DiskBacking),
+        place_bytes: Some(8u64 * one_place),
+        front_bytes: Some(law_front_bytes(8u64, 1u64)),
+        units: Some(4u64),
+        sessions: Some(1u64),
+        journal: Some(Standalone),
+        host: platform.settings(Some(6u64), Some(60000u64)),
+    )
+    let cfg = local.Config(
+        root: dir,
+        options: disk_options(),
+        factory: local.factory(quick_place),
+        seed: (),
+        tasks: tasks,
+        clock: clock,
+        random: random,
+        net: net,
+        telemetry: trace_sink,
+    )
+    let made = result.unwrap(local.local(local.doorway(), take settings, take cfg))
+    let d = local.door(made)
+
+    let mut sessions: List[u64] = list.new()
+    for i in 0 .. 5u64 {
+        let mut key: Bytes = list.new()
+        list.push(mut key, b'f')
+        list.push(mut key, int.truncate(48u64 + i))
+        list.push(mut sessions, create_shard_session(d, key))
+    }
+    let denied_id = create_shard_session(d, b"denied")
+
+    // Cold ACL denial must still refuse without waking.
+    let bad_check = local.ColdCheck(
+        caller: store.Caller(issuer: 1u8, subject: b"intruder"),
+        check: code.describe(deny_cold),
+    )
+    match local.access(d, denied_id, take bad_check, true) {
+        Error(Denied) => (),
+        _ => {
+            let _ = local.stop(take made)
+            let _ = std.dir.remove_all(parent, dir_name)
+            return Error("unauthorized cold access was not refused Denied")
+        },
+    }
+    if local.marks(d, denied_id).ups != 0u64 {
+        let _ = local.stop(take made)
+        let _ = std.dir.remove_all(parent, dir_name)
+        return Error("denied cold access woke the session")
+    }
+
+    // Launch 10 concurrent access(wake=true) callers (2 per session) across 5 fresh sessions.
+    let (
+        reply_to,
+        replies,
+    ): (
+        Sender[Result[bool, local.Refused]],
+        Receiver[Result[bool, local.Refused]],
+    ) = channel.new(10u64)
+    let mut workers: List[Task[()]] = list.new()
+    for _ in 0 .. 2u64 {
+        for sid in sessions {
+            list.push(
+                mut workers,
+                task.spawn(
+                    tasks,
+                    bytes 65536u64,
+                    AccessJob(door: local.copy_door(d), id: sid, reply: channel.sender(reply_to)),
+                    run_access_wake,
+                ),
+            )
+        }
+    }
+
+    let mut problem: Option[String] = None
+    for _ in 0 .. 10u64 {
+        match channel.receive(replies) {
+            Ok(Ok(true)) => (),
+            Ok(Ok(false)) => {
+                if option.is_none(problem) {
+                    problem = Some("concurrent access returned non-dialable lease")
+                }
+            },
+            Ok(Error(Busy)) => {
+                if option.is_none(problem) {
+                    problem = Some("concurrent access during boot returned Busy instead of waiting")
+                }
+            },
+            Ok(Error(Full)) => {
+                if option.is_none(problem) {
+                    problem = Some("concurrent access returned Full")
+                }
+            },
+            Ok(Error(_)) => {
+                if option.is_none(problem) {
+                    problem = Some("concurrent access returned unexpected Refused")
+                }
+            },
+            Error(_) => {
+                if option.is_none(problem) {
+                    problem = Some("concurrent access reply channel closed")
+                }
+            },
+        }
+    }
+    while let Some(take w) = list.pop(mut workers) {
+        let _ = task.join(take w)
+    }
+    for sid in sessions {
+        let m = local.marks(d, sid)
+        if (m.ups != 1u64 || m.downs != 0u64) && option.is_none(problem) {
+            problem = Some("session \(sid) booted \(m.ups) times (downs=\(m.downs)), expected 1")
+        }
+    }
+    let _ = local.stop(take made)
+    result.unwrap(std.dir.remove_all(parent, dir_name))
+    match take problem {
+        Some(take why) => Error(take why),
+        None => Ok(()),
+    }
+}
+
+@test
+fn test_local_shard_full_no_backoff_and_immediate_wake(
+    parent: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+) -> Result[(), String] waits {
+    law_local_shard_full_no_backoff_and_immediate_wake(
+        parent,
+        clock,
+        random,
+        tasks,
+        net,
+        trace_sink,
+    )
+}
+
+@test
+fn test_local_concurrent_fresh_access_wakes(
+    parent: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+) -> Result[(), String] waits {
+    law_local_concurrent_fresh_access_wakes(parent, clock, random, tasks, net, trace_sink)
+}
