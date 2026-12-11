@@ -36,12 +36,15 @@ def directory_route(compiler, runtime, directory):
                '--laws', '--exact', law, '--test-timeout', '300', '--rerun', '--json']
     # The checked products and native objects share the launcher's cache disk.
     # Give both an empty store for every run.
-    with tempfile.TemporaryDirectory(dir=os.environ.get('HIRSEL_TEST_CACHE_ROOT', '/tmp'),
-                                     prefix='hirsel-route-cache-') as cache:
+    # Keep the Places listener within sockaddr_un's path bound under Buck.
+    socket_root = '/dev/shm' if Path('/dev/shm').is_dir() else '/tmp'
+    with (tempfile.TemporaryDirectory(dir=os.environ.get('HIRSEL_TEST_CACHE_ROOT', '/tmp'),
+                                      prefix='hirsel-route-cache-') as cache,
+          tempfile.TemporaryDirectory(dir=socket_root, prefix='hirsel-route-') as sockets):
         command.extend(['--store', Path(cache) / 'checked', '--test-cache', Path(cache) / 'tests'])
         observed = run_case(law, 'cranelift', command, capture_output=True, text=True,
                             env=os.environ | {'HIRSEL_MEMORY_LIMIT': '2G', 'HIRSEL_JOBS': '1',
-                                              'XDG_CACHE_HOME': cache})
+                                              'TMPDIR': sockets, 'XDG_CACHE_HOME': cache})
     if observed.returncode:
         raise AssertionError(f'{law}: {observed.stdout} {observed.stderr}')
     report = json.loads(observed.stdout)["result"]
@@ -59,10 +62,13 @@ def main():
     parser.add_argument('--compiler', type=Path, required=True)
     parser.add_argument('--runtime', type=Path, default=os.environ.get('HIRSEL_CORE_RT_ARCHIVE'))
     parser.add_argument('--record-runtime', type=Path, default=os.environ.get('HIRSEL_CORE_RT_RECORD_ARCHIVE'))
+    parser.add_argument('--installed', type=Path, default=os.environ.get('HIRSEL_RUNNER_TEST_INSTALL'))
     parser.add_argument('--only', choices=['forest', 'function', 'route'])
     # The combined core gate asks every harness for serial bodies; accept exactly that.
     parser.add_argument('--test-threads', type=int, choices=[1], default=1)
     args = parser.parse_args()
+    if args.only in (None, 'route') and args.installed is None:
+        parser.error('the directory route needs a toolchain prefix with places_harness (--installed)')
     core = dict(name='core', version='1')
     core_package = dict(package=core, dependencies=[], sources=[
         dict(file=str(p), modules=[p.stem], signatures=True) for p in sorted((ROOT / 'core/core').glob('*.hirsel'))])
@@ -131,7 +137,7 @@ pub fn main() -> Result[(), Exit] { f(1u64); Ok(()) }
             print('pass growing function: named resource refusal within the unchanged 256M cap', flush=True)
         if args.only in (None, 'route'):
             record_runtime = args.record_runtime or args.runtime
-            directory_route(args.compiler.resolve(), record_runtime.resolve(), directory)
+            directory_route((args.installed / 'hirsel').resolve(), record_runtime.resolve(), directory)
 
 
 if __name__ == '__main__':
