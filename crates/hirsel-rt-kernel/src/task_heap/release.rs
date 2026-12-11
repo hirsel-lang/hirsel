@@ -299,6 +299,29 @@ fn overlaps(mask: u16, start: usize, stride: usize, native: usize) -> bool {
     u32::from(mask) & span != 0
 }
 
+/// Upper bound on bytes `trim_page` can discard from a listed slab page.
+/// Returns `0` when `trim_page` would discard nothing.
+/// # Safety
+/// The context custodian owns this live slab page.
+pub(super) unsafe fn discardable_bytes(page: PagePointer) -> usize {
+    // SAFETY: the context custodian owns the slots, class and spread record.
+    unsafe {
+        let class = Page::class(page);
+        let slots = &*page.as_ref().slots.get();
+        let native = page_bytes();
+        if slots.live != 0 && (slots.bump - slots.live) * class.stride < native {
+            return 0;
+        }
+        let spread = &*page.as_ref().spread.get();
+        let pages = (spread.touched as usize)
+            .div_ceil(native)
+            .min(SLAB / native);
+        let non_header = pages.saturating_sub(1);
+        let discarded = (slots.discarded.count_ones() as usize).min(non_header);
+        non_header.saturating_sub(discarded) * native
+    }
+}
+
 /// Return a listed page's native pages that hold no live slot, and lower
 /// its frontier to just past its highest live slot.
 /// # Safety

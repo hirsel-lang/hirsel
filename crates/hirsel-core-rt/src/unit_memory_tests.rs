@@ -297,3 +297,128 @@ fn reclamation_budget_prioritizes_maps_without_starvation() {
     assert_eq!((work.pending_slots, work.pending_bytes), (0, 0));
     assert_eq!(work.trace.releases_disposed, 4);
 }
+
+#[test]
+fn parked_unit_deferred_trim_churn_stays_within_cap_and_releases_on_idle() {
+    if hirsel_test_platform::process::run_isolated(
+        "units::memory::tests::parked_unit_deferred_trim_churn_stays_within_cap_and_releases_on_idle",
+    ) {
+        return;
+    }
+    use hirsel_rt_kernel::block;
+    use hirsel_rt_kernel::extent::page_bytes;
+    use hirsel_rt_kernel::heap::SLAB;
+    use hirsel_rt_kernel::task_heap::{
+        DEFERRED_TRIM_CAP_BYTES, RELEASE_DELAY_MS, deferred_trim_bytes,
+    };
+
+    const WORKERS: usize = 4;
+    const UNITS: usize = 320;
+    const ROUNDS: usize = 4;
+    const SLOT_BYTES: usize = 512;
+    const SLOTS_PER_ROUND: usize = 96;
+
+    static PEAK_DEFERRED: AtomicUsize = AtomicUsize::new(0);
+    static COMPLETED: AtomicUsize = AtomicUsize::new(0);
+
+    let plan = UntiedPlan::derive(
+        1,
+        WORKERS,
+        512 * MIB as u64,
+        HostEnvelope {
+            memory_limit: Some(2 * 1024 * MIB as u64),
+            ..HostEnvelope::UNLIMITED
+        },
+        ReactorChoice::Readiness(hirsel_rt_reactor::Fallback::Planned),
+    )
+    .unwrap();
+
+    let pollers = hirsel_rt_reactor::slot_readiness_pollers(WORKERS, here).unwrap();
+    assert_eq!(
+        launch_planned(
+            plan,
+            pollers,
+            &|| {
+                for _ in 0..UNITS {
+                    let job = hirsel_rt_kernel::units::one_turn(|| {
+                        let ctx = context::with_unit_heap(4 * MIB as u64, context::default_keys());
+                        for round in 0..ROUNDS {
+                            let blocks: Vec<_> = (0..SLOTS_PER_ROUND)
+                                .map(|_| {
+                                    let b = block::Block::new(
+                                        &ctx,
+                                        Some(SLOT_BYTES as u64),
+                                        SLOT_BYTES,
+                                        8,
+                                    )
+                                    .unwrap();
+                                    // SAFETY: freshly allocated writable block.
+                                    unsafe { b.pointer().as_ptr().write_bytes(0x3c, SLOT_BYTES) };
+                                    b
+                                })
+                                .collect();
+                            let probe = (blocks[0].pointer().addr().get() & !(SLAB - 1))
+                                + page_bytes();
+                            for b in blocks {
+                                // SAFETY: owning context frees each block once.
+                                unsafe { block::free_in(&ctx, b.into_raw(), SLOT_BYTES as u64) };
+                            }
+                            let heap = ctx.existing_heap().unwrap();
+                            // SAFETY: this Unit exclusively owns its unit heap.
+                            let due = unsafe { heap.park_trim() };
+                            let used = deferred_trim_bytes();
+                            assert!(
+                                used <= DEFERRED_TRIM_CAP_BYTES,
+                                "churn exceeded deferred trim cap: {used} > {DEFERRED_TRIM_CAP_BYTES}"
+                            );
+                            PEAK_DEFERRED.fetch_max(used, Ordering::Relaxed);
+                            if round + 1 < ROUNDS {
+                                // Short park (< RELEASE_DELAY_MS): wakes early and cancels.
+                                let wake_at = hirsel_rt_kernel::units::now() + 1_000_000;
+                                hirsel_rt_kernel::units::park(Some(wake_at));
+                                unsafe { heap.finish_park_trim() };
+                            } else if let Some(release) = due {
+                                // Final round: stay parked past RELEASE_DELAY_MS and trim once.
+                                while hirsel_rt_kernel::units::now() < release {
+                                    hirsel_rt_kernel::units::park(Some(release));
+                                }
+                                unsafe { heap.finish_park_trim() };
+                                // SAFETY: `probe` starts at `slab_base + page_bytes()`.
+                                let res = unsafe {
+                                    hirsel_rt_kernel::host::resident_pages(
+                                        probe,
+                                        SLAB - page_bytes(),
+                                    )
+                                };
+                                assert_eq!(
+                                    res, 0,
+                                    "parked Unit kept {res} non-header pages past RELEASE_DELAY_MS"
+                                );
+                            }
+                        }
+                        drop(ctx);
+                        COMPLETED.fetch_add(1, Ordering::AcqRel);
+                    });
+                    assert!(hirsel_rt_kernel::units::spawn_job(job).is_ok());
+                }
+                let deadline =
+                    hirsel_rt_kernel::units::now() + (30_000 + RELEASE_DELAY_MS as u64) * 1_000_000;
+                while COMPLETED.load(Ordering::Acquire) < UNITS {
+                    assert!(hirsel_rt_kernel::units::now() < deadline);
+                    hirsel_rt_kernel::units::park(Some(hirsel_rt_kernel::units::now() + 2_000_000));
+                }
+                0
+            },
+            0,
+        )
+        .unwrap(),
+        0
+    );
+    assert_eq!(COMPLETED.load(Ordering::Acquire), UNITS);
+    assert!(PEAK_DEFERRED.load(Ordering::Relaxed) <= DEFERRED_TRIM_CAP_BYTES);
+    assert_eq!(
+        deferred_trim_bytes(),
+        0,
+        "global deferred trim counter leaked after churn"
+    );
+}

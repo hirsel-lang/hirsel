@@ -167,9 +167,21 @@ pub unsafe fn park_unit_alone(
                 Decision::Deadlock => unreachable!("a connection wait is never a deadlock"),
             }
         }
+        let trim_due = if run.share_heap {
+            (*(*task).running.context)
+                .existing_heap()
+                .and_then(|heap| heap.park_trim())
+        } else {
+            None
+        };
         leave_task_tls();
         crate::funding::Funding::unbind();
-        crate::units::park(None);
+        crate::units::park(trim_due);
+        if trim_due.is_some()
+            && let Some(heap) = (*(*task).running.context).existing_heap()
+        {
+            heap.finish_park_trim();
+        }
         if quiet {
             run.active();
         }

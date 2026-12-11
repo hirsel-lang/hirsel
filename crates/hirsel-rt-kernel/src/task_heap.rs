@@ -8,7 +8,7 @@ pub mod executing;
 mod idle;
 mod page;
 pub mod release;
-pub use idle::{has_retaining, purge};
+pub use idle::{DEFERRED_TRIM_CAP_BYTES, deferred_trim_bytes, has_retaining, purge};
 use release::{extend, list, release_local, trim_page};
 mod custody;
 pub mod returns;
@@ -289,6 +289,10 @@ pub struct Heap {
     cache: OnceLock<Box<Mutex<PageCache>>>,
     /// `State::listed` has slabs to trim.
     pending: Cell<bool>,
+    /// Discardable bytes this heap currently reserves in `DEFERRED_TRIM_BYTES`.
+    deferred_trim: Cell<usize>,
+    /// Monotonic deadline (ns) after which a parked custodian must trim.
+    deferred_trim_due: Cell<Option<u64>>,
     // Either EMPTY_HEADS or the start of this heap's State allocation.
     heads: Cell<NonNull<Heads>>,
 }
@@ -309,12 +313,16 @@ impl Heap {
             returned: Queue::new(),
             cache: OnceLock::new(),
             pending: Cell::new(false),
+            deferred_trim: Cell::new(0),
+            deferred_trim_due: Cell::new(None),
             heads: Cell::new(empty_heads()),
         }
     }
 }
 impl Drop for Heap {
     fn drop(&mut self) {
+        // SAFETY: `Drop` has exclusive ownership of this heap.
+        unsafe { self.cancel_deferred_trim() };
         let heads = self.heads.get();
         if heads != empty_heads() {
             // SAFETY: this is the start of the heap's State box, and no owner outlives the heap.
@@ -875,45 +883,14 @@ impl Heap {
         self.pending.get() || self.returned.pending()
     }
 
-    /// Collect foreign returns and discard native pages holding no live slot.
-    ///
-    /// # Safety
-    /// The caller has exclusive context custody. The heap is open.
-    #[cold]
-    #[inline(never)]
-    pub unsafe fn trim(&self) {
-        // SAFETY: the dispatcher owns this heap throughout the trim.
-        unsafe { self.collect_returns() };
-        let mut local = Local(self);
-        self.pending.set(false);
-        let Some(state) = local.pages() else {
-            return;
-        };
-        // Untied units park through their own dispatcher, which does not
-        // call the worker's delayed purge.
-        if crate::unit::untied()
-            && let Some(cache) = self.cache.get()
-        {
-            cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .purge_slabs();
-        }
-        let mut listed = std::mem::take(&mut state.listed);
-        for page in listed.drain(..) {
-            // SAFETY: listed pages are live slab pages owned by this heap;
-            // close empties the list before destroying any of them.
-            unsafe { trim_page(page) };
-        }
-        state.listed = listed;
-    }
-
     /// Detach every local cache before handing the live counts to
     /// the workers that will retire the remaining slots.
     ///
     /// # Safety
     /// The caller has exclusive context custody and closes this heap once.
     pub unsafe fn close(&self) {
+        // SAFETY: exclusive context custody.
+        unsafe { self.cancel_deferred_trim() };
         let mut local = Local(self);
         if let Some(state) = local.pages() {
             state.listed.clear();

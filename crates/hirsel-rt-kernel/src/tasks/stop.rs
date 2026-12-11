@@ -350,27 +350,109 @@ pub unsafe fn release_idle(run: &mut Scheduler, root: *mut Task) {
     run.stacks.release();
 }
 
+/// # Safety
+/// The idle serial dispatcher has exclusive custody of the root and its heap.
+pub(super) unsafe fn trim_run_heap(root: *mut Task) {
+    // SAFETY: the run pins the root context, and this dispatcher has custody.
+    unsafe {
+        if let Some(heap) = (*(*root).running.context).existing_heap()
+            && heap.pending()
+        {
+            heap.trim();
+        }
+    }
+}
+
+/// Reserve pending discardable bytes under the process-wide cap or trim now.
+/// Under `sim-world`, trims immediately so no wall-clock timer perturbs DST.
+/// # Safety
+/// The idle serial dispatcher has exclusive custody of the root and its heap.
+pub(super) unsafe fn prepare_park_trim(root: *mut Task) -> Option<u64> {
+    #[cfg(feature = "sim-world")]
+    if crate::sim_hooks::is_active() {
+        // SAFETY: forwarded caller contract.
+        unsafe { trim_run_heap(root) };
+        return None;
+    }
+    // SAFETY: the run pins the root context, and this dispatcher has custody.
+    unsafe {
+        (*(*root).running.context)
+            .existing_heap()
+            .and_then(|heap| heap.park_trim())
+    }
+}
+
+/// Complete a deferred park-time trim on wake (trim on expiry, else release).
+/// # Safety
+/// The serial dispatcher has exclusive custody of the root and its heap.
+pub(super) unsafe fn finish_park_trim(root: *mut Task) {
+    // SAFETY: the run pins the root context, and this dispatcher has custody.
+    unsafe {
+        if let Some(heap) = (*(*root).running.context).existing_heap() {
+            heap.finish_park_trim();
+        }
+    }
+}
+
+/// Fold any deferred-trim deadline into a vacating turn's park deadline.
+/// # Safety
+/// The idle serial dispatcher has exclusive custody of the root and its heap.
+pub(super) unsafe fn park_vacate_deadline(
+    root: *mut Task,
+    deadline: Option<u64>,
+    share_heap: bool,
+) -> Option<u64> {
+    if !share_heap {
+        return deadline;
+    }
+    // SAFETY: forwarded caller contract.
+    let trim_due = unsafe { prepare_park_trim(root) };
+    match (deadline, trim_due) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
 impl Scheduler {
     /// A stackful Unit parks outside the network poller. Give its parked
-    /// task frames the same idle grace period before discarding dead pages.
-    pub(super) fn park_unit(&mut self, deadline: Option<u64>) {
+    /// task frames and deferred heap trim the same idle grace period before
+    /// discarding dead pages.
+    ///
+    /// # Safety
+    /// The idle dispatcher has exclusive custody of the pinned root and its heap.
+    pub(super) unsafe fn park_unit(&mut self, root: *mut Task, deadline: Option<u64>) {
         #[cfg(feature = "sim-world")]
         if crate::sim_hooks::is_active() {
+            if self.share_heap {
+                // SAFETY: caller grants exclusive custody of root and its heap.
+                unsafe { trim_run_heap(root) };
+            }
             crate::units::park(deadline);
             return;
         }
-        if self.warm.is_null() {
+        // SAFETY: caller grants exclusive custody of root and its heap.
+        let trim_due = if self.share_heap {
+            unsafe { prepare_park_trim(root) }
+        } else {
+            None
+        };
+        let stack_due = (!self.warm.is_null()).then(|| {
+            trim_due.unwrap_or_else(|| {
+                super::clock::monotonic_ns()
+                    .saturating_add(crate::task_heap::RELEASE_DELAY_MS as u64 * 1_000_000)
+            })
+        });
+        let Some(release) = trim_due.or(stack_due) else {
             crate::units::park(deadline);
             return;
+        };
+        let park_deadline = Some(deadline.map_or(release, |at| at.min(release)));
+        crate::units::park(park_deadline);
+        if trim_due.is_some() {
+            // SAFETY: caller grants exclusive custody of root and its heap.
+            unsafe { finish_park_trim(root) };
         }
-        let release = super::clock::monotonic_ns()
-            .saturating_add(crate::task_heap::RELEASE_DELAY_MS as u64 * 1_000_000);
-        if deadline.is_some_and(|at| at <= release) {
-            crate::units::park(deadline);
-            return;
-        }
-        crate::units::park(Some(release));
-        if super::clock::HostDeadline::expired(release) {
+        if stack_due.is_some_and(super::clock::HostDeadline::expired) {
             self.cool_warm();
         }
     }

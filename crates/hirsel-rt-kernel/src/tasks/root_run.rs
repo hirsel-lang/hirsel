@@ -680,19 +680,6 @@ pub enum Resume {
     Port,
 }
 
-/// # Safety
-/// The idle serial dispatcher has exclusive custody of the root and its heap.
-unsafe fn trim_run_heap(root: *mut Task) {
-    // SAFETY: the run pins the root context, and this dispatcher has custody.
-    unsafe {
-        if let Some(heap) = (*(*root).running.context).existing_heap()
-            && heap.pending()
-        {
-            heap.trim();
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 struct RunPtr(*mut Scheduler);
 
@@ -712,6 +699,9 @@ impl RunPtr {
                 Some(resume) => std::mem::replace(&mut **resume, Resume::Fresh),
                 None => Resume::Fresh,
             };
+            if resumed != Resume::Fresh {
+                stop::finish_park_trim(root);
+            }
             if resumed == Resume::Idle {
                 resumed = Resume::Fresh;
                 (*run).after_idle_park();
@@ -745,9 +735,6 @@ impl RunPtr {
                             // A connection between Units participates in run quiescence,
                             // even when a previous host operation opened the net poller.
                             && run.has_outside_wait();
-                        if wait_for_net {
-                            trim_run_heap(root);
-                        }
                         // A note a task made due itself, as a credit raise does by
                         // queueing its member, is published after this poll: the poll
                         // must not wait for an edge or a timer first.
@@ -756,30 +743,44 @@ impl RunPtr {
                         } else {
                             HostDeadline::poll_timeout(run.timers.deadline())
                         };
+                        let spinning = crate::units::spin();
+                        let tied_trim_due =
+                            if wait_for_net && !untied && !spinning && poll != Some(0) {
+                                stop::prepare_park_trim(root)
+                            } else {
+                                None
+                            };
                         let (timeout, release) = if wait_for_net && untied {
                             (poll, None)
                         } else if wait_for_net {
-                            run.net_idle_wait(poll)
+                            run.net_idle_wait(poll, tied_trim_due.is_some())
                         } else {
                             (Some(0), None)
                         };
                         // mc-units-proto: HIRSEL_XSPIN busy-polls instead of sleeping.
-                        let timeout = crate::units::spin().then_some(Some(0)).unwrap_or(timeout);
+                        let timeout = spinning.then_some(Some(0)).unwrap_or(timeout);
                         if untied && timeout != Some(0) {
                             // mc-units-untied: the unit parks; any worker resumes it.
                             if run.mounted == 0
                                 && let Some(resume) = &mut resume
                             {
                                 **resume = Resume::Net;
-                                return Turn::Parked(run.timers.deadline());
+                                return Turn::Parked(stop::park_vacate_deadline(
+                                    root,
+                                    run.timers.deadline(),
+                                    run.share_heap,
+                                ));
                             }
-                            run.park_unit(run.timers.deadline());
+                            run.park_unit(root, run.timers.deadline());
                             run.take_wakes(Some(0));
                         } else {
                             if untied {
                                 crate::units::maybe_yield();
                             }
                             run.take_wakes(timeout);
+                            if tied_trim_due.is_some() {
+                                stop::finish_park_trim(root);
+                            }
                         }
                         (wait_for_net, release)
                     };
@@ -789,14 +790,15 @@ impl RunPtr {
                             run.release_net_idle(root);
                         }
                         if !wait_for_net {
-                            if run.share_heap {
-                                trim_run_heap(root);
-                            }
                             if let Some(deadline) = run.idle(root, resume.is_some())
                                 && let Some(resume) = &mut resume
                             {
                                 **resume = Resume::Idle;
-                                return Turn::Parked(deadline);
+                                return Turn::Parked(stop::park_vacate_deadline(
+                                    root,
+                                    deadline,
+                                    run.share_heap,
+                                ));
                             }
                         }
                         continue;

@@ -138,6 +138,52 @@ pub unsafe fn discard(start: usize, bytes: usize) -> Result<bool, HostMemory> {
     Ok(true)
 }
 
+/// Count resident native pages in `[start, start + bytes)` without faulting
+/// them in. Returns `0` if the range is unmapped or cannot be queried.
+/// # Safety
+/// `start` must be native-page-aligned and `bytes` a multiple of the native page size.
+#[cfg(target_os = "linux")]
+pub unsafe fn resident_pages(start: usize, bytes: usize) -> usize {
+    let page = crate::extent::page_bytes();
+    let count = bytes / page;
+    let mut flags = vec![0u8; count];
+    // SAFETY: mincore inspects residency without dereferencing the range.
+    if unsafe {
+        libc::mincore(
+            std::ptr::without_provenance_mut(start),
+            bytes,
+            flags.as_mut_ptr(),
+        )
+    } != 0
+    {
+        return 0;
+    }
+    flags.into_iter().filter(|f| f & 1 != 0).count()
+}
+
+/// Count resident native pages in `[start, start + bytes)` without faulting
+/// them in. Returns `0` if the range is unmapped or cannot be queried.
+/// # Safety
+/// `start` must be native-page-aligned and `bytes` a multiple of the native page size.
+#[cfg(target_vendor = "apple")]
+pub unsafe fn resident_pages(start: usize, bytes: usize) -> usize {
+    let page = crate::extent::page_bytes();
+    let count = bytes / page;
+    let mut flags = vec![0 as libc::c_char; count];
+    // SAFETY: mincore inspects residency without dereferencing the range.
+    if unsafe {
+        libc::mincore(
+            std::ptr::without_provenance_mut(start),
+            bytes,
+            flags.as_mut_ptr(),
+        )
+    } != 0
+    {
+        return 0;
+    }
+    flags.into_iter().filter(|f| f & 1 != 0).count()
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) fn literal_file() -> std::io::Result<std::fs::File> {
     use std::os::fd::FromRawFd;

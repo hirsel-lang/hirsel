@@ -551,13 +551,17 @@ impl Scheduler {
         self.readies.set_thread_poller(Some(poller));
     }
 
-    fn net_idle_wait(&self, timeout_ns: Option<u64>) -> (Option<u64>, Option<u64>) {
+    fn net_idle_wait(
+        &self,
+        timeout_ns: Option<u64>,
+        deferred_trim: bool,
+    ) -> (Option<u64>, Option<u64>) {
         if timeout_ns != Some(0) {
             crate::code::worker_park();
         }
         crate::task_heap::executing::idle_wait(
             timeout_ns,
-            self.stacks.has_warm_kept() || !self.warm.is_null(),
+            self.stacks.has_warm_kept() || !self.warm.is_null() || deferred_trim,
         )
     }
 
@@ -664,7 +668,8 @@ impl Scheduler {
             if vacate && self.mounted == 0 {
                 return Some(deadline);
             }
-            self.park_unit(deadline);
+            // SAFETY: caller grants exclusive custody of root and its heap.
+            unsafe { self.park_unit(root, deadline) };
             self.after_idle_park();
             return None;
         }
@@ -672,13 +677,41 @@ impl Scheduler {
         // The scheduler thread waits here, never in a provider: readiness from
         // any thread unparks it (hirsel_core_ready).
         let release = if !self.net.is_null() {
-            let (timeout, release) = self.net_idle_wait(HostDeadline::poll_timeout(deadline));
+            let poll = HostDeadline::poll_timeout(deadline);
+            // SAFETY: the serial dispatcher is about to park.
+            let trim_due = if self.share_heap && poll != Some(0) {
+                unsafe { stop::prepare_park_trim(root) }
+            } else {
+                None
+            };
+            let (timeout, release) = self.net_idle_wait(poll, trim_due.is_some());
             self.poll_net(timeout);
+            if trim_due.is_some() {
+                // SAFETY: exclusive custody of root and its heap.
+                unsafe { stop::finish_park_trim(root) };
+            }
             release.is_some_and(HostDeadline::expired)
         } else {
             // SAFETY: the serial dispatcher is about to park.
-            unsafe { release_idle(self, root) };
-            crate::host::park::park(deadline);
+            let trim_due = if self.share_heap {
+                unsafe { stop::prepare_park_trim(root) }
+            } else {
+                None
+            };
+            if let Some(due) = trim_due {
+                let at = deadline.map_or(due, |at| at.min(due));
+                crate::host::park::park(Some(at));
+                // SAFETY: exclusive custody of root and its heap.
+                unsafe { stop::finish_park_trim(root) };
+                if HostDeadline::expired(due) && !self.readies.has_pending() {
+                    // SAFETY: no task has resumed since the dispatcher entered idle.
+                    unsafe { release_idle(self, root) };
+                }
+            } else {
+                // SAFETY: the serial dispatcher is about to park.
+                unsafe { release_idle(self, root) };
+                crate::host::park::park(deadline);
+            }
             false
         };
         self.active();

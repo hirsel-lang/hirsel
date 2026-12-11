@@ -50,13 +50,77 @@ impl HelperHeaps {
         workers: usize,
         turn: impl FnOnce(&Arc<Heap>) -> T,
     ) -> T {
-        let idle = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .pop();
-        let heap = idle.unwrap_or_else(new_heap);
+        let (entry, expired) = {
+            let mut stock = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if stock.iter().any(|h| h.deferred_trim_due().is_some()) {
+                let now = crate::tasks::clock::monotonic_ns();
+                let mut expired = Vec::new();
+                let mut i = 0;
+                while i < stock.len() {
+                    if stock[i].deferred_trim_due().is_some_and(|due| now >= due) {
+                        expired.push(stock.swap_remove(i));
+                    } else {
+                        i += 1;
+                    }
+                }
+                // Pop the stocked heap with the latest deferred-trim deadline
+                // first so every remaining deferred heap stays bounded by a
+                // parked helper's armed trim timer.
+                let best = stock
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, h)| h.deferred_trim_due().map(|due| (idx, due)))
+                    .max_by_key(|&(_, due)| due)
+                    .map(|(idx, _)| idx);
+                let entry = match best {
+                    Some(idx) => Some(stock.swap_remove(idx)),
+                    None => stock.pop(),
+                };
+                (entry, expired)
+            } else {
+                (stock.pop(), Vec::new())
+            }
+        };
+        let mut expired = expired.into_iter();
+        let heap = if let Some(heap) = entry {
+            // SAFETY: popped from stock; this turn holds exclusive custody.
+            unsafe { heap.cancel_deferred_trim() };
+            heap
+        } else if let Some(heap) = expired.next() {
+            // SAFETY: popped from stock; deadline expired under exclusive custody.
+            unsafe { heap.trim() };
+            heap
+        } else {
+            new_heap()
+        };
+        for other in expired {
+            // SAFETY: popped from stock; deadline expired under exclusive custody.
+            unsafe { other.trim() };
+            let mut stock = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if stock.len() < workers {
+                stock.push(other);
+            } else {
+                drop(stock);
+                // SAFETY: exclusive custody; foreign slots keep their pages.
+                unsafe { other.close() };
+            }
+        }
         let result = turn(&heap);
+        if heap.deferred_trim_due().is_none() {
+            // SAFETY: the turn detached every context and armed no trim timer.
+            unsafe {
+                heap.cancel_deferred_trim();
+                if heap.pending() {
+                    heap.trim();
+                }
+            }
+        }
         let mut stock = self
             .0
             .lock()
