@@ -5643,7 +5643,7 @@ A failure is `Corrupt` for that read. It is never a value, and nothing is delete
 ### 13.10 Backend and residency refusals
 
 ```hirsel signatures store/store
-pub type TieredRefusal: shareable + cross = Memory | Export   // Shared and Scan are planned
+pub type TieredRefusal: shareable + cross = Memory | Export | Scan
 // Error gains:  | Tiered(TieredRefusal)
 ```
 

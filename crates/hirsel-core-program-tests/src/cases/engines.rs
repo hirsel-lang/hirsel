@@ -125,7 +125,7 @@ fn format_literal_bytes_and_admission() {
         ),
         ("\"\\(x // closer is in comment )\n", "LANG-3", "\\("),
         ("\"\\(\n", "LANG-3", "\\("),
-        (r#""\(x""#, "LANG-3", "\\("),
+        (r#""\(y""#, "LANG-3", "\\("),
         (r#"b"\(x)""#, "LANG-3", "\\("),
         (r#"'\('"#, "LANG-3", "'\\('"),
         ("\"\\(x:\u{202e}d)\"", "LANG-1", "\u{202e}"),
