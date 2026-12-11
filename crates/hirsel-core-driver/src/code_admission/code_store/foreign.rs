@@ -22,22 +22,25 @@ fn launch_grants_match_entry_capability_types() {
         policy: None,
     }];
     let mismatch = |fixture: &Fixture| {
-        assert!(matches!(
-            harness.admit(fixture),
-            Err(AdmissionError::Binding(
-                "launch grant type differs from entry parameter"
-            ))
-        ));
+        let result = harness.admit(fixture);
+        assert!(
+            matches!(
+                result,
+                Err(AdmissionError::Binding(
+                    "launch grant type differs from entry parameter"
+                ))
+            ),
+            "{:?}",
+            result.as_ref().err()
+        );
     };
     mismatch(&fixture);
 
-    let pin = fixture.object(ObjectKind::ForeignArchive, b"\0asm\x01\0\0\0".to_vec());
-    fixture.recipe.foreign_archives = vec![pin];
     fixture.recipe.launch.grants[0] = GrantBinding {
         ordinal: 0,
         kind: GrantKind::Foreign,
         values: vec!["app@1/main/A".into()],
-        archive: Some(pin),
+        archive: None,
         policy: None,
     };
     mismatch(&fixture);
@@ -92,7 +95,12 @@ fn foreign_archive_objects_follow_grant_inventory_and_raw_pins() {
     assert!(
         matches!(admit(&fixture, b"abd"), Err(AdmissionError::Hash(hash)) if hash == archive.hash)
     );
-    assert!(admit(&fixture, b"abc").is_ok());
+    assert!(matches!(
+        admit(&fixture, b"abc"),
+        Err(AdmissionError::Binding(
+            "archive grant has no reached foreign function"
+        ))
+    ));
 
     let mut unbound = Fixture::leaf();
     unbound.recipe.foreign_archives.push(archive);

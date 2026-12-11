@@ -925,11 +925,9 @@ fn unknown(f: fn(u64) -> u64) -> u64 { forward(41u64, f) }
     /// `entry` reaches: the definition of a direct callee, None if indirect.
     fn reached_calls(source: &str, entry: &str, name: &str) -> Vec<Vec<Option<String>>> {
         let dir = tempfile::tempdir().unwrap();
+        let req = crate::tests::request(source, dir.path());
         let product = Driver::new(hirsel_compiler_id::IDENTITY)
-            .check(
-                crate::tests::request(source, dir.path()),
-                &mut Meter::new(false),
-            )
+            .check(req, &mut Meter::new(false))
             .unwrap();
         assert!(
             product.accepted(),
@@ -960,32 +958,31 @@ fn unknown(f: fn(u64) -> u64) -> u64 { forward(41u64, f) }
                 if m.identity(f.instance).definition.to_string() != name {
                     continue;
                 }
-                bodies.push(
-                    body.calls
-                        .iter()
-                        .filter_map(|c| match c.callee {
-                            Callee::Direct(g) => Some(Some(
-                                m.identity(m.functions[g.index()].instance)
-                                    .definition
-                                    .to_string(),
-                            )),
-                            Callee::Indirect(_) | Callee::Closure(_) | Callee::PackExport(_) => {
-                                Some(None)
-                            }
-                            Callee::Runtime(..) => None,
-                        })
-                        .collect(),
-                );
+                let direct_name = |g: FuncId| {
+                    m.identity(m.functions[g.index()].instance)
+                        .definition
+                        .to_string()
+                };
+                let calls = body
+                    .calls
+                    .iter()
+                    .filter_map(|c| match c.callee {
+                        Callee::Direct(g) => Some(Some(direct_name(g))),
+                        Callee::Indirect(_) | Callee::Closure(_) | Callee::PackExport(_) => {
+                            Some(None)
+                        }
+                        Callee::Runtime(..) => None,
+                    })
+                    .collect();
+                bodies.push(calls);
             }
         }
         bodies
     }
     #[test]
     fn record_carried_code_is_direct_only_where_every_write_agrees() {
-        // `second` is the record's second callable field, at a nonzero
-        // offset; `forward` passes the viewed record on. Closures are numbered
-        // in each body's lowering order: `first` is $closure0, `second` is
-        // $closure1.
+        // `second` is at a nonzero offset and `forward` passes the viewed record on.
+        // Closures number in lowering order: `first` is $closure0, `second` is $closure1.
         let source = r#"
 scoped type Pair {
     first: scoped fn(u64) -> u64,
@@ -995,24 +992,23 @@ scoped type Pair {
 fn call_second(p: Pair, x: u64) -> u64 { p.second(x) }
 fn forward(p: Pair, x: u64) -> u64 { call_second(p, x) }
 fn known() -> u64 {
-    let a: u64 = 1
-    let b: u64 = 2
-    let p = Pair(first: scoped fn(x: u64) -> u64 { x + a }, second: scoped fn(x: u64) -> u64 { x * b }, flag: true)
+    let p = Pair(first: scoped fn(x: u64) -> u64 { x + 1 }, second: scoped fn(x: u64) -> u64 { x * 2 }, flag: true)
+    forward(p, 20u64)
+}
+fn captured() -> u64 {
+    let factor: u64 = 2
+    let p = Pair(first: scoped fn(x: u64) -> u64 { x + 1 }, second: scoped fn(x: u64) -> u64 { x * factor }, flag: true)
     forward(p, 20u64)
 }
 fn unknown(p: Pair) -> u64 { forward(p, 20u64) }
 fn swap(mut p: Pair) { p.second = p.first }
 fn lent() -> u64 {
-    let a: u64 = 1
-    let b: u64 = 2
-    let mut p = Pair(first: scoped fn(x: u64) -> u64 { x + a }, second: scoped fn(x: u64) -> u64 { x * b }, flag: true)
+    let mut p = Pair(first: scoped fn(x: u64) -> u64 { x + 1 }, second: scoped fn(x: u64) -> u64 { x * 2 }, flag: true)
     swap(mut p)
     forward(p, 20u64)
 }
 fn reassigned() -> u64 {
-    let a: u64 = 1
-    let b: u64 = 2
-    let mut p = Pair(first: scoped fn(x: u64) -> u64 { x + a }, second: scoped fn(x: u64) -> u64 { x * b }, flag: true)
+    let mut p = Pair(first: scoped fn(x: u64) -> u64 { x + 1 }, second: scoped fn(x: u64) -> u64 { x * 2 }, flag: true)
     p.second = fn(x: u64) -> u64 { x + 1 }
     forward(p, 20u64)
 }
@@ -1026,13 +1022,14 @@ fn reassigned() -> u64 {
                 .all(|calls| calls == &[direct("known$closure1")]),
             "{known:?}"
         );
-        assert_eq!(
-            reached_calls(source, "unknown", "call_second"),
-            [vec![None]],
-            "no caller knows the code"
-        );
-        // After the mutable loan or the field write, `second` holds other
-        // code; the constructor's `second` is the wrong target.
+        for (entry, why) in [
+            ("unknown", "no caller knows the code"),
+            ("captured", "indirect call carries the capture env"),
+        ] {
+            let calls = reached_calls(source, entry, "call_second");
+            assert_eq!(calls, [vec![None]], "{why}");
+        }
+        // After a mutable loan or field write, `second` holds other code.
         for entry in ["lent", "reassigned"] {
             let calls = reached_calls(source, entry, "call_second");
             assert!(!calls.is_empty());

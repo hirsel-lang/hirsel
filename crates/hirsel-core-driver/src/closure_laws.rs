@@ -748,6 +748,23 @@ fn check_two_file_app(
 /// misses (deferred body materialization), and refusal/recovery.
 #[test]
 fn incremental_recipe_walk_and_place_publication_match_fresh_across_edits() {
+    // DevRequest changes process-wide compiler mode and working-set ownership.
+    const CHILD: &str = "HIRSEL_TEST_RECIPE_WALK_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let case = std::thread::current();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", case.name().unwrap(), "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}{stderr}"
+        );
+        return;
+    }
     let warm_dir = tempfile::tempdir().unwrap();
     let mut driver = Driver::new(hirsel_compiler_id::IDENTITY);
     let durable_store = crate::code_store::CodeStore::new(warm_dir.path().join("code"));

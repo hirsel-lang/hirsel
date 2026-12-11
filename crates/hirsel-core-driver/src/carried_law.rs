@@ -128,13 +128,17 @@ impl Canon<'_> {
                 self.bytes(4, m.items[i].to_string().as_bytes());
                 Ok(())
             }
-            "SigId" => {
+            "SigId" | "SigRef" => {
                 self.out.push(5);
                 m.signatures[i].serialize(self)
             }
             "StaticId" => {
                 self.out.push(6);
                 m.statics[i].serialize(self)
+            }
+            "PtId" | "PtRef" => {
+                self.out.push(9);
+                m.pointees[i].serialize(self)
             }
             _ => return None,
         })

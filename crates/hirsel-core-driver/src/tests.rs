@@ -1393,24 +1393,18 @@ fn edit_kinds_publish_the_fresh_build() {
     ] {
         let dir = tempfile::tempdir().unwrap();
         let incremental = dir.path().join("incremental");
-        let base = Driver::new(hirsel_compiler_id::IDENTITY)
-            .check(
-                program_request("base", dir.path(), &incremental),
-                &mut Meter::new(false),
-            )
-            .unwrap();
+        let check =
+            |req| Driver::new(hirsel_compiler_id::IDENTITY).check(req, &mut Meter::new(false));
+        let base = check(program_request("base", dir.path(), &incremental)).unwrap();
         let request = program_request(kind, dir.path(), &incremental);
+        // The rename counter is thread-local, so keep every write on this thread.
+        let workers = crate::body_pool::WORKERS.replace(Some(1));
         store::WRITES.take();
-        let built = Driver::new(hirsel_compiler_id::IDENTITY)
-            .check(request, &mut Meter::new(false))
-            .unwrap();
+        let built = check(request);
         let writes = store::WRITES.take();
-        let fresh = Driver::new(hirsel_compiler_id::IDENTITY)
-            .check(
-                program_request(kind, dir.path(), &dir.path().join("fresh")),
-                &mut Meter::new(false),
-            )
-            .unwrap();
+        crate::body_pool::WORKERS.set(workers);
+        let built = built.unwrap();
+        let fresh = check(program_request(kind, dir.path(), &dir.path().join("fresh"))).unwrap();
         assert_eq!(
             encode(&built.diagnostics).unwrap(),
             encode(&fresh.diagnostics).unwrap(),

@@ -2,6 +2,15 @@
 //! request record (`docs/spec/cli.md`, "Remote cache").
 use super::*;
 
+fn disk_tempdir() -> tempfile::TempDir {
+    std::env::var_os("XDG_CACHE_HOME")
+        .and_then(|d| {
+            let _ = std::fs::create_dir_all(&d);
+            tempfile::tempdir_in(d).ok()
+        })
+        .unwrap_or_else(|| tempfile::tempdir().unwrap())
+}
+
 fn installed_test_hirsel(root: &Path) -> PathBuf {
     let seed = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
@@ -9,13 +18,10 @@ fn installed_test_hirsel(root: &Path) -> PathBuf {
         .canonicalize()
         .unwrap();
     let install = root.join("install");
+    let copy = "mkdir -p \"$2\" && for e in \"$1\"/*; do b=$(basename \"$e\"); if [ \"$b\" = core-packages ] || [ \"$b\" = libexec ]; then ln -s \"$e\" \"$2/$b\"; else cp -R \"$e\" \"$2/$b\" && chmod -R u+w \"$2/$b\"; fi; done";
     assert!(
         std::process::Command::new("/bin/sh")
-            .args([
-                "-c",
-                "mkdir -p \"$2\" && cp -R \"$1\"/. \"$2\" && chmod -R u+w \"$2\"",
-                "install"
-            ])
+            .args(["-c", copy, "install"])
             .args([&seed, &install])
             .status()
             .unwrap()
@@ -134,7 +140,7 @@ fn remote_withdrawn_builder_is_not_served_by_request_record() {
     use crate::remote::Builder;
     use hirsel_core_net::key_wrap;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = disk_tempdir();
     let root = dir.path();
     let hirsel = installed_test_hirsel(root);
     write_locked_app(&hirsel, root);
@@ -376,7 +382,7 @@ fn remote_frozen_request_never_serves_remote_request_record() {
     use crate::remote::Builder;
     use hirsel_core_net::key_wrap;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = disk_tempdir();
     let root = dir.path();
     let hirsel = installed_test_hirsel(root);
     write_locked_app(&hirsel, root);
@@ -456,7 +462,7 @@ fn signed_test_verdicts_require_the_original_tester() {
     use crate::store::kind;
     use sha2::{Digest, Sha256};
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = disk_tempdir();
     let root = dir.path();
     let writer = installed_test_hirsel(root);
     let reader = root.join("reader-install");
@@ -480,7 +486,7 @@ fn signed_test_verdicts_require_the_original_tester() {
     };
     write_locked_app(&writer, root);
     std::fs::create_dir(root.join("lib")).unwrap();
-    std::fs::write(root.join("lib/hirsel.hcfg"), r#"pkg_v1.Package(name: "fixture.test/number", version: "1.0.0", min_hirsel: "0.4.4", charge: ChargeV1, sources: [("number.hirsel", "number")], dependencies: [])"#).unwrap();
+    std::fs::write(root.join("lib/hirsel.hcfg"), r#"pkg_v1.Package(name: "fixture.test/number", version: "1.0.0", min_hirsel: "0.5.0", charge: ChargeV1, sources: [("number.hirsel", "number")], dependencies: [])"#).unwrap();
     std::fs::write(
         root.join("lib/number.hirsel"),
         "pub fn value() -> u64 { 3u64 }\n",
@@ -489,7 +495,7 @@ fn signed_test_verdicts_require_the_original_tester() {
     let packed = tool(&["pack", "lib", "--output", "app/number.hpkg"]);
     let digest = packed.split_whitespace().last().unwrap();
     let manifest = root.join("app/hirsel.hcfg");
-    let text = std::fs::read_to_string(&manifest).unwrap().replace("dependencies: [", &format!(r#"tests: Some(Tests(sources: [], root_limit: Some(16777216), grants: [], runs: [])), dependencies: [("number", Published(package: "fixture.test/number", major: 1, root: "{digest}", locator: Archive("number.hpkg"), authority: [])), "#));
+    let text = std::fs::read_to_string(&manifest).unwrap().replace("min_hirsel: \"0.4.4\"", "min_hirsel: \"0.5.0\"").replace("dependencies: [", &format!(r#"tests: Some(Tests(sources: [], root_limit: Some(16777216), grants: [], runs: [])), dependencies: [("number", Published(package: "fixture.test/number", major: 1, root: "{digest}", locator: Archive("number.hpkg"), authority: [])), "#));
     std::fs::write(manifest, text).unwrap();
     std::fs::write(
         root.join("app/main.hirsel"),
