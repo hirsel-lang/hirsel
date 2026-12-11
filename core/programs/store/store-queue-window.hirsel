@@ -589,6 +589,7 @@ fn load_entry_charges(
     let mut rows = page_layout.cursor_open(tree.root, Some(start), true, false)
     let mut current_p = first
     let mut current_charge = 0u64
+    let mut current_parts = 0u64
     let mut have_row = false
     // Unbounded: walks retained stream chunks up to `stop`.
     while let Some(row) = page_layout.cursor_next(mut rows) forever {
@@ -600,23 +601,36 @@ fn load_entry_charges(
             if !have_row || p != current_p + 1u64 {
                 return Error(failure_from_rep(pages.malformed(0)))
             }
-            txn.charge_ring_push_within(mut ring, current_charge)
+            txn.charge_ring_push_within(
+                mut ring,
+                txn.pack_entry_slot(current_charge, current_parts),
+            )
             current_p = p
             current_charge = 0u64
+            current_parts = 0u64
         }
         current_charge += txn.entry(row.key, row.value)
+        current_parts += 1u64
         have_row = true
     }
     if !have_row || current_p != last {
         return Error(failure_from_rep(pages.malformed(0)))
     }
-    txn.charge_ring_push_within(mut ring, current_charge)
+    txn.charge_ring_push_within(mut ring, txn.pack_entry_slot(current_charge, current_parts))
     Ok(take ring)
 }
 
 fn rebuild_stream_totals(mut db: Db) -> Result[(), Error] {
     db.call_streams.caller_bytes = map.new()
     db.call_streams.place_bytes = 0u64
+    db
+        .call_streams
+        .control = txn.StreamControl(
+        max: db.call_streams.streams_max,
+        count: 0u64,
+        expiry_floor: None,
+    )
+    db.call_streams.control_valid = true
     if list.len(pages.holder_heads(db.holders)) == 0u64 {
         return Ok(())
     }
@@ -629,6 +643,18 @@ fn rebuild_stream_totals(mut db: Db) -> Result[(), Error] {
     let mut rows = page_layout.cursor_open(root, None, true, false)
     // Unbounded: walks every row in the streams tree once at open or root replacement.
     while let Some(row) = page_layout.cursor_next(mut rows) forever {
+        if list.len(row.key) == 0u64 {
+            match txn.decode_stream_control(row.value) {
+                Ok(parsed) => {
+                    db.call_streams.control = parsed
+                    db.call_streams.control_valid = true
+                },
+                Error(_) => {
+                    db.call_streams.control_valid = false
+                },
+            }
+            continue
+        }
         let Some(caller) = txn.stream_caller_prefix(row.key) else {
             continue
         }
@@ -840,7 +866,10 @@ fn apply_stream_cache_commit(
             scoped fn(mut live: txn.LiveQueue) {
                 live.header = wc.header
                 txn.charge_ring_pop_n(mut live.entry_charges, wc.self_trimmed_count)
-                txn.charge_ring_push_within(mut live.entry_charges, wc.added_charge)
+                txn.charge_ring_push_within(
+                    mut live.entry_charges,
+                    txn.pack_entry_slot(wc.added_charge, wc.added_parts),
+                )
             },
         )
         for donor in wc.donors {
@@ -886,6 +915,29 @@ fn apply_stream_cache_commit(
             }
             place_sub += old_charge
             place_add += new_charge
+            if list.len(op.key) == 0u64 {
+                match view op.value {
+                    Some(raw) => match txn.decode_stream_control(format.staged_bytes(raw)) {
+                        Ok(parsed) => {
+                            db.call_streams.control = parsed
+                            db.call_streams.control_valid = true
+                        },
+                        Error(_) => {
+                            db.call_streams.control_valid = false
+                        },
+                    },
+                    None => {
+                        db
+                            .call_streams
+                            .control = txn.StreamControl(
+                            max: db.call_streams.streams_max,
+                            count: 0u64,
+                            expiry_floor: None,
+                        )
+                        db.call_streams.control_valid = true
+                    },
+                }
+            }
             if old_charge != new_charge {
                 if let Some(caller) = txn.stream_caller_prefix(op.key) {
                     apply_caller_bytes_delta(
@@ -1020,10 +1072,17 @@ fn eligible_trim(
     }
     let first = option.unwrap(txn.next_position(header.cursor))
     let trim_count = through - first + 1u64
-    let charge = if txn.latest_position(header) == Some(through) {
-        header.retained_bytes
-    } else {
-        txn.charge_ring_prefix_sum(live.entry_charges, trim_count)
+    let first_slot = txn.charge_ring_slot_at(live.entry_charges, 0u64)
+    let mut extra_slots: List[u64] = list.new()
+    let mut charge = txn.unpack_entry_charge(first_slot)
+    if trim_count > 1u64 {
+        failure_result_from_rep(types
+            .capacity(list.try_reserve(mut extra_slots, trim_count - 1u64)))?
+        for i in 1u64 .. trim_count {
+            let slot = txn.charge_ring_slot_at(live.entry_charges, i)
+            charge += txn.unpack_entry_charge(slot)
+            list.push(mut extra_slots, slot)
+        }
     }
     Ok(Some(txn.StreamTrim(
         stream: clone(stream),
@@ -1031,6 +1090,8 @@ fn eligible_trim(
         base: header.cursor,
         through,
         charge,
+        first_slot,
+        extra_slots: take extra_slots,
         header,
     )))
 }

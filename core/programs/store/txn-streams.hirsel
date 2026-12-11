@@ -71,26 +71,40 @@ pub fn stream_prefix_end(caller_prefix: Bytes) -> Option[Bytes] {
     None
 }
 
-fn transaction_stream[Event: inert + shareable + send](
+fn transaction_stream_staged[Event: inert + shareable + send](
     tx: TxState[Event],
     key: Bytes,
-) -> Option[View[Bytes]] in tx {
+) -> Option[Option[View[Bytes]]] in tx {
     if let Some(slot) = pages.op_slot(tx.stream_ops, key) {
-        return match pages.data_row(tx.stream_ops.rows, slot).value {
-            Some(raw) => Some(format.staged_bytes(raw)),
-            None => None,
-        }
+        return Some(
+            match pages.data_row(tx.stream_ops.rows, slot).value {
+                Some(raw) => Some(format.staged_bytes(raw)),
+                None => None,
+            },
+        )
     }
     if let Some(at) = newest_layer(tx.below, true, key) {
         let layer = view tx.below[at]
         if let Some(slot) = pages.op_slot(layer.stream_ops, key) {
-            return match pages.data_row(layer.stream_ops.rows, slot).value {
-                Some(raw) => Some(format.staged_bytes(raw)),
-                None => None,
-            }
+            return Some(
+                match pages.data_row(layer.stream_ops.rows, slot).value {
+                    Some(raw) => Some(format.staged_bytes(raw)),
+                    None => None,
+                },
+            )
         }
     }
-    pages.get_page_row(tx_roots(tx).streams, key)
+    None
+}
+
+fn transaction_stream[Event: inert + shareable + send](
+    tx: TxState[Event],
+    key: Bytes,
+) -> Option[View[Bytes]] in tx {
+    match transaction_stream_staged(tx, key) {
+        Some(staged) => staged,
+        None => pages.get_page_row(tx_roots(tx).streams, key),
+    }
 }
 
 // One write to the streams tree, charged and sized like a data write.
@@ -107,6 +121,26 @@ pub fn stream_edit[Event: inert + shareable + send](
     mut tx: TxState[Event],
     take key: Bytes,
     take value: Option[Bytes],
+    call_size: u64,
+) -> Result[(), types.Failure] {
+    stream_edit_inner(mut tx, take key, take value, None, call_size)
+}
+
+pub fn stream_edit_known_prior[Event: inert + shareable + send](
+    mut tx: TxState[Event],
+    take key: Bytes,
+    take value: Option[Bytes],
+    known_old_charge: u64,
+    call_size: u64,
+) -> Result[(), types.Failure] {
+    stream_edit_inner(mut tx, take key, take value, Some(known_old_charge), call_size)
+}
+
+fn stream_edit_inner[Event: inert + shareable + send](
+    mut tx: TxState[Event],
+    take key: Bytes,
+    take value: Option[Bytes],
+    known_old: Option[u64],
     call_size: u64,
 ) -> Result[(), types.Failure] {
     if list.len(key) > 4096 {
@@ -151,9 +185,16 @@ pub fn stream_edit[Event: inert + shareable + send](
     let old_charge = if tx.retain_old {
         0u64
     } else {
-        match transaction_stream(tx, key) {
-            Some(old) => entry(key, old),
-            None => 0u64,
+        match transaction_stream_staged(tx, key) {
+            Some(Some(old)) => entry(key, old),
+            Some(None) => 0u64,
+            None => match known_old {
+                Some(known) => known,
+                None => match pages.get_page_row(tx_roots(tx).streams, key) {
+                    Some(old) => entry(key, old),
+                    None => 0u64,
+                },
+            },
         }
     }
     let height = tree_height(tx_roots(tx).streams)
@@ -207,6 +248,27 @@ pub fn stage_reply[Event: inert + shareable + send](
     list.append(mut value, entry_key)
     list.append(mut value, output)
     stream_edit(mut tx, types.copied(stream)?, Some(take value), 0u64)
+}
+
+fn window_commit_live(resident: u64, retained: bool, wc: WindowCommit, ops: pages.DataOps) -> u64 {
+    if retained {
+        let mut live_bytes = resident
+        for slot in 0 .. pages.data_row_count(ops.rows) {
+            let operation = pages.data_row(ops.rows, slot)
+            if let Some(raw) = operation.value {
+                live_bytes = int.saturating_add(
+                    live_bytes,
+                    entry(operation.key, format.staged_bytes(raw)),
+                )
+            }
+        }
+        return live_bytes
+    }
+    let mut sub = wc.self_trimmed_charge
+    for donor in wc.donors {
+        sub += donor.trimmed_charge
+    }
+    int.saturating_add(int.saturating_sub(resident, sub), wc.added_charge)
 }
 
 // Codec-independent S1 law fixtures. Byte keys are fixed-width big endian.

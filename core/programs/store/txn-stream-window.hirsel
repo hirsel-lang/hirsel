@@ -35,6 +35,18 @@ pub fn window_write[Event: inert + shareable + send](
     stream_write(mut tx, types.copied(stream)?, format.queue_window_bytes(window)?, 0)
 }
 
+fn window_write_replacing[Event: inert + shareable + send](
+    mut tx: TxState[Event],
+    stream: Bytes,
+    window: format.QueueWindow,
+) -> Result[(), types.Failure] {
+    let encoded = format.queue_window_bytes(window)?
+    // Every encoded QueueWindow has identical fixed byte width, so replacing an
+    // existing header has known prior charge equal to the new header's charge.
+    let known_old = entry(stream, encoded)
+    stream_edit_known_prior(mut tx, types.copied(stream)?, Some(take encoded), known_old, 0u64)
+}
+
 pub fn entry_parts(reply_size: u64) -> u64 {
     if reply_size == 0 {
         1u64
@@ -89,15 +101,22 @@ fn write_window_entry[Event: inert + shareable + send](
     std.codec.put_u32(mut head, int.truncate(size))
     list.append(mut head, entry_key)
     list.append(mut head, list.slice(reply, 0, first))
-    stream_write(mut tx, format.stream_entry_key(stream, p, 0), take head, 0)?
+    stream_edit_known_prior(
+        mut tx,
+        format.stream_entry_key(stream, p, 0),
+        Some(take head),
+        0u64,
+        0u64,
+    )?
     for part in 1 .. entry_parts(size) {
         let start = part * format.STREAM_CHUNK_BYTES
         let end = order.min(size, start + format.STREAM_CHUNK_BYTES)
-        stream_write(
+        stream_edit_known_prior(
             mut tx,
             format.stream_entry_key(stream, p, int.truncate(part)),
-            types.copied(list.slice(reply, start, end))?,
-            0,
+            Some(types.copied(list.slice(reply, start, end))?),
+            0u64,
+            0u64,
         )?
     }
     Ok(())
@@ -180,6 +199,51 @@ pub fn trim_window[Event: inert + shareable + send](
     Ok(debit)
 }
 
+fn trim_window_known[Event: inert + shareable + send](
+    mut tx: TxState[Event],
+    trim: StreamTrim,
+    mut window: format.QueueWindow,
+) -> Result[u64, types.Failure] {
+    if !prefix_below(window.cursor, Some(trim.through))
+        || prefix_below(latest_position(window), Some(trim.through)) {
+        return Error(Missing("queue cursor"))
+    }
+    let first = option.unwrap(next_position(window.cursor))
+    let count = trim.through - first + 1u64
+    let mut debit = 0u64
+    for i in 0u64 .. count {
+        let p = first + i
+        let slot = if i == 0u64 {
+            trim.first_slot
+        } else {
+            trim.extra_slots[i - 1u64]
+        }
+        let slot_charge = unpack_entry_charge(slot)
+        let slot_parts = unpack_entry_parts(slot)
+        for part in 0u64 .. slot_parts {
+            let known_old = if part == 0u64 {
+                slot_charge
+            } else {
+                0u64
+            }
+            stream_edit_known_prior(
+                mut tx,
+                format.stream_entry_key(trim.stream, p, int.truncate(part)),
+                None,
+                known_old,
+                0u64,
+            )?
+        }
+        debit += slot_charge
+    }
+    let Some(remaining) = int.checked_sub(window.retained_bytes, debit) else {
+        return Error(pages.malformed(0))
+    }
+    window.retained_bytes = remaining
+    window.cursor = Some(trim.through)
+    Ok(debit)
+}
+
 pub fn append_window[Event: inert + shareable + send](
     mut tx: TxState[Event],
     stream: Bytes,
@@ -209,7 +273,12 @@ pub fn append_window[Event: inert + shareable + send](
             if header.epoch != trim.epoch || header.cursor != trim.base {
                 return Error(Missing("queue reservation"))
             }
-            if trim_window(mut tx, trim.stream, mut header, trim.through)? != trim.charge {
+            let debited = if clean {
+                trim_window_known(mut tx, trim, mut header)?
+            } else {
+                trim_window(mut tx, trim.stream, mut header, trim.through)?
+            }
+            if debited != trim.charge {
                 return Error(pages.malformed(0))
             }
             self_trimmed_count += trimmed_count
@@ -219,10 +288,19 @@ pub fn append_window[Event: inert + shareable + send](
             if donor.epoch != trim.epoch || donor.cursor != trim.base {
                 return Error(Missing("queue reservation"))
             }
-            if trim_window(mut tx, trim.stream, mut donor, trim.through)? != trim.charge {
+            let debited = if clean {
+                trim_window_known(mut tx, trim, mut donor)?
+            } else {
+                trim_window(mut tx, trim.stream, mut donor, trim.through)?
+            }
+            if debited != trim.charge {
                 return Error(pages.malformed(0))
             }
-            window_write(mut tx, trim.stream, donor)?
+            if clean {
+                window_write_replacing(mut tx, trim.stream, donor)?
+            } else {
+                window_write(mut tx, trim.stream, donor)?
+            }
             if clean {
                 types.capacity(list.try_reserve(mut donors, 1u64))?
                 list.push(
@@ -239,15 +317,21 @@ pub fn append_window[Event: inert + shareable + send](
     }
     write_window_entry(mut tx, stream, p, digest, entry_key, bound, disposition, reply)?
     let added_charge = window_entry_charge(stream, list.len(entry_key), list.len(reply))
+    let added_parts = entry_parts(list.len(reply))
     header.latest = Some((p, digest))
     header.retained_bytes += added_charge
-    window_write(mut tx, stream, header)?
+    if clean {
+        window_write_replacing(mut tx, stream, header)?
+    } else {
+        window_write(mut tx, stream, header)?
+    }
     if clean {
         tx
             .window_commit = Some(WindowCommit(
             stream: types.copied(stream)?,
             header,
             added_charge,
+            added_parts,
             self_trimmed_count,
             self_trimmed_charge,
             donors: take donors,
