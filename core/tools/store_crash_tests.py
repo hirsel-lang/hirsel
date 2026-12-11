@@ -34,7 +34,7 @@ SECTOR_SEEDS = range(5)
 NIGHTLY_SEEDS = 4
 
 
-def run_fixture(command, *, launch=subprocess.run, **options):
+def run_fixture(command, *, launch=subprocess.run, test=None, **options):
     executable, *operands = command
     operands = [os.fsencode(operand) for operand in operands]
     if len(operands) > 4 or any(not 1 <= len(operand) < 128 or b'\0' in operand for operand in operands):
@@ -46,12 +46,51 @@ def run_fixture(command, *, launch=subprocess.run, **options):
         controller.sendall(plan + payload)
         controller.shutdown(socket.SHUT_WR)
         fd = subject.fileno()
-        result = launch([str(executable), f'--hirsel-fault-fixture={fd}'], pass_fds=(fd,), **options)
+        if test is None:
+            argv = [str(executable), f'--hirsel-fault-fixture={fd}']
+        else:
+            if test[0] != 'test':
+                raise ValueError(f'not a test command: {test!r}')
+            uncached = [flag for flag in ('--rerun', '--no-cache-write') if flag not in test]
+            argv = [str(executable), f'--hirsel-fault-test={fd}', *test, *uncached]
+        result = launch(argv, pass_fds=(fd,), **options)
         subject.close()
         with controller.makefile('rb') as receipts:
-            if receipts.read(20) != b'\x00\x01\x07' + plan:
-                raise RuntimeError(f'{command!r}: fault fixture did not acknowledge its launch plan')
+            if receipts.read(21) != b'\x00\x01\x07' + plan:
+                raise RuntimeError(f'{command!r}: fault fixture did not acknowledge its launch plan'
+                                   f' (exit {result.returncode}): {result.stdout!r} {result.stderr!r}')
         return result
+
+
+def fixture_compiler(install, runtime, *, target=None):
+    """Use a private core installation with the ordinary static-PIE link kit."""
+    compiler = install / 'hirsel'
+    if not compiler.is_file():
+        source = Path(os.environ['HIRSEL_FAULT_TEST_COMPILER']).resolve()
+        kit = Path(os.environ['HIRSEL_FAULT_LINK_KIT']).resolve()
+        command = [source, 'core-product', '--install', install, '--runtime', Path(runtime).resolve(),
+                   '--link-kit', kit]
+        if target:
+            command.extend(['--target', target])
+        run_case('install private test compiler', 'native', command, check=True, stdout=subprocess.DEVNULL)
+    return compiler
+
+
+def qualify_fixture_image(output, *, count=1):
+    images = [path for path in output.iterdir() if path.is_file() and os.access(path, os.X_OK)]
+    if len(images) != count:
+        raise RuntimeError(f'{output}: expected {count} law executable(s), found {images}')
+    for image in images:
+        with image.open('rb') as binary:
+            header = binary.read(20)
+        if header.startswith(b'\xcf\xfa\xed\xfe'):
+            continue  # Darwin uses the ordinary Mach-O kit.
+        if not header.startswith(b'\x7fELF\x02\x01') or header[16:18] != b'\x03\0':
+            raise RuntimeError(f'{image}: expected an ELF64 position-independent executable')
+        facts = subprocess.check_output(['readelf', '--wide', '--program-headers', '--dynamic', image],
+                                        text=True, env=os.environ | {'LC_ALL': 'C'})
+        if re.search(r'\bINTERP\b|\((NEEDED|TEXTREL)\)', facts):
+            raise RuntimeError(f'{image}: law executable is not a self-contained static PIE')
 
 
 def checked(command, env=None, *, engine, case=None, fixture=True):

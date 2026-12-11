@@ -1,86 +1,100 @@
-/* Scripted schedules for native std contracts, linked through
- * --wrap=hirsel_core_os_run_with_sources. The law runs once per seed 1..SEEDS, each
- * run a fresh OS process configuration with a seeded ScheduleScript. The first failing run's status is returned. After all runs pass,
- * the shim refuses (exit 104) when fewer than two seeds produced different event
- * streams, so a law cannot pass vacuously under one schedule, and when any run emitted
- * more than MAX_EVENTS CONC-10 events. */
-#include "hirsel_core_rt_host.h"
+/* Private seeded schedule provider and ARC cleanup observer. */
+#include "fault_fixture.h"
 #include <stdio.h>
-#include <unistd.h>
-#ifdef ARC_RELEASES_AFTER_CAPACITY
-/* In a single-task law, observe the cleanup after its one refused admission. */
-struct Trace {
-    size_t refusals, count;
-    char releases[ARC_RELEASES_AFTER_CAPACITY + 1];
-};
+
+extern uint8_t hirsel_core_test_run_scripted(const HirselCoreProcessConfig *, HirselCoreEntry, uint64_t);
+
+static struct Trace {
+    uint64_t hash, events, refusals;
+    size_t count, release_limit;
+    char releases[129];
+} trace;
+static uint64_t seed;
 
 static void event(void *state, HirselCoreEvent e) {
-    struct Trace *trace = state;
-    if (e.kind == HIRSEL_CORE_EVENT_CAPACITY) trace->refusals++;
-    if (trace->refusals && e.kind == HIRSEL_CORE_EVENT_ARC_RELEASE &&
-        trace->count < ARC_RELEASES_AFTER_CAPACITY)
-        trace->releases[trace->count++] = '0' + e.value;
+    struct Trace *t = state;
+    if (t->release_limit) {
+        if (e.kind == HIRSEL_CORE_EVENT_CAPACITY) t->refusals++;
+        if (t->refusals && e.kind == HIRSEL_CORE_EVENT_ARC_RELEASE && t->count < t->release_limit)
+            t->releases[t->count++] = '0' + e.value;
+    } else {
+        uint64_t words[] = {e.kind, e.task, e.object, e.value};
+        for (size_t i = 0; i < sizeof words / sizeof words[0]; i++)
+            t->hash = (t->hash ^ words[i]) * 1099511628211u;
+        t->events++;
+    }
 }
 
-uint8_t __wrap_hirsel_core_os_run_with_sources(const HirselCoreOsConfig *input,
-    const HirselCoreView *names, const HirselCoreSourceTable *sources, HirselCoreEntry entry) {
-    (void)names;
+static uint8_t run_seeded(const HirselCoreProcessConfig *cfg, HirselCoreEntry entry) {
+    return hirsel_core_test_run_scripted(cfg, entry, seed);
+}
+
+static uint8_t run(const HirselCoreOsConfig *input, const HirselCoreSourceTable *sources,
+    HirselCoreEntry entry, bool units, bool seeded) {
     HirselCoreOpenProcess open = hirsel_core_os_process_new(input);
     if (!open.process) return HIRSEL_CORE_NOT_STARTED;
     hirsel_core_os_process_set_sources(open.process, sources);
     HirselCoreProcessConfig cfg = *hirsel_core_os_process_config(open.process);
-    struct Trace trace = {0};
     cfg.scheduler.state = &trace;
     cfg.scheduler.event = event;
-    uint8_t status = hirsel_core_run(&cfg, entry);
+    uint8_t status = units
+        ? hirsel_core_os_run_config_with_units(input, &cfg, entry, seeded ? run_seeded : NULL)
+        : seeded ? run_seeded(&cfg, entry) : hirsel_core_run(&cfg, entry);
     hirsel_core_os_process_free(open.process);
-    dprintf(2, "Arc releases after %zu capacity refusals: %s\n", trace.refusals, trace.releases);
     return status;
 }
-#else
-#ifndef SEEDS
-#define SEEDS 32
-#endif
-#ifndef MAX_EVENTS
-#define MAX_EVENTS UINT64_MAX
-#endif
-extern uint8_t hirsel_core_test_run_scripted(const HirselCoreProcessConfig *, HirselCoreEntry, uint64_t);
-static struct { uint64_t hash, events; } s;
-static void event(void *state, HirselCoreEvent e) {
-    (void)state;
-    uint64_t words[4] = {e.kind, e.task, e.object, e.value};
-    for (int i = 0; i < 4; i++) s.hash = (s.hash ^ words[i]) * 1099511628211u;
-    s.events++;
+
+static bool number(HirselCoreView arg, uint64_t *value) {
+    if (!arg.len || arg.len > 20) return false;
+    *value = 0;
+    for (size_t i = 0; i < arg.len; i++) {
+        unsigned digit = arg.data[i] - '0';
+        if (digit > 9 || *value > (UINT64_MAX - digit) / 10) return false;
+        *value = *value * 10 + digit;
+    }
+    return true;
 }
-uint8_t __wrap_hirsel_core_os_run_with_sources(const HirselCoreOsConfig *input,
-    const HirselCoreView *names, const HirselCoreSourceTable *sources, HirselCoreEntry entry) {
+
+uint8_t hirsel_fault_law_fixture_start(const HirselCoreOsConfig *input,
+    const HirselCoreView *names, const HirselCoreSourceTable *sources, HirselCoreEntry entry, bool units, HirselFaultRun next, void *next_state) {
+    (void)next;
+    (void)next_state;
     (void)names;
+    if (input->args_len != 2) return 120;
+    uint64_t seeds, max;
+    if (!number(input->args[0], &seeds) || !number(input->args[1], &max) || seeds > 32)
+        return 120;
+    HirselCoreOsConfig cfg = *input;
+    cfg.args = NULL;
+    cfg.args_len = 0;
+    if (!seeds) {
+        if (!max || max >= sizeof trace.releases) return 120;
+        trace.release_limit = (size_t)max;
+        uint8_t status = run(&cfg, sources, entry, units, false);
+        dprintf(2, "Arc releases after %llu capacity refusals: %s\n",
+                (unsigned long long)trace.refusals, trace.releases);
+        return status;
+    }
     uint64_t first = 0, distinct = 0;
-    for (uint64_t seed = 1; seed <= SEEDS; seed++) {
-        HirselCoreOpenProcess open = hirsel_core_os_process_new(input);
-        if (!open.process) return HIRSEL_CORE_NOT_STARTED;
-        hirsel_core_os_process_set_sources(open.process, sources);
-        HirselCoreProcessConfig cfg = *hirsel_core_os_process_config(open.process);
-        s.hash = 14695981039346656037u; s.events = 0;
-        cfg.scheduler.event = event;
-        uint8_t status = hirsel_core_test_run_scripted(&cfg, entry, seed);
-        hirsel_core_os_process_free(open.process);
+    for (seed = 1; seed <= seeds; seed++) {
+        trace.hash = 14695981039346656037u;
+        trace.events = 0;
+        uint8_t status = run(&cfg, sources, entry, units, true);
         if (status) {
             dprintf(2, "schedule seed %llu: status %u\n", (unsigned long long)seed, status);
             return status;
         }
-        if (s.events > MAX_EVENTS) {
+        if (trace.events > max) {
             dprintf(2, "schedule seed %llu: %llu events, more than %llu\n", (unsigned long long)seed,
-                    (unsigned long long)s.events, (unsigned long long)MAX_EVENTS);
+                    (unsigned long long)trace.events, (unsigned long long)max);
             return 104;
         }
-        if (seed == 1) first = s.hash;
-        else if (s.hash != first) distinct++;
+        if (seed == 1) first = trace.hash;
+        else if (trace.hash != first) distinct++;
     }
-    if (SEEDS > 1 && !distinct) {
-        dprintf(2, "schedule: all %d seeds produced one event stream\n", SEEDS);
+    if (seeds > 1 && !distinct) {
+        dprintf(2, "schedule: all %llu seeds produced one event stream\n", (unsigned long long)seeds);
         return 104;
     }
     return 0;
 }
-#endif

@@ -13,7 +13,6 @@ import json
 import os
 import sys
 from pathlib import Path
-import shlex
 import shutil
 import tempfile
 
@@ -480,7 +479,7 @@ def main():
     p.add_argument('--compiler', type=Path)
     p.add_argument('--evaluator', type=Path)
     p.add_argument('--runtime', type=Path, default=os.environ.get('HIRSEL_CORE_RT_ARCHIVE'))
-    p.add_argument('--schedule-runtime', type=Path, default=os.environ.get('HIRSEL_CORE_RT_SCRIPTED_ARCHIVE'))
+    p.add_argument('--schedule-runtime', type=Path, default=os.environ.get('HIRSEL_STD_SCHEDULE_RUNTIME'))
     p.add_argument('--cc', type=Path)
     p.add_argument('--backend', action='append', choices=['evaluator', 'cranelift', 'llvm', 'llvm-release'])
     p.add_argument('--no-checker', action='store_true', help='skip checker_controls when covered by another target')
@@ -566,25 +565,22 @@ def main():
                     continue
                 # Only the concurrent law runs under seeded scheduling. Repeating
                 # the serial laws would have no alternative event streams.
-                cc = args.cc or (Path(os.environ['LLVM_SYS_231_PREFIX']) / 'bin/clang'
-                                 if 'LLVM_SYS_231_PREFIX' in os.environ else Path(shutil.which('cc')))
-                support = work / 'schedule.o'
-                run_case('follow_schedules:observer', engine, [str(cc), '-c', '-fPIC', str(args.root / 'core/tools/std_schedule.c'),
-                                '-I' + str(args.root / 'crates/hirsel-core-rt/include'), '-DSEEDS=32',
-                                '-o', str(support)], check=True)
-                wrapper = work / 'scheduled-cc'
-                wrapper.write_text('#!/bin/sh\nexec ' + shlex.quote(str(cc)) + ' "$@" '
-                                   + shlex.quote(str(support)) + ' -Wl,--wrap=hirsel_core_os_run_with_sources\n')
-                wrapper.chmod(0o755)
+                from store_crash_tests import fixture_compiler, qualify_fixture_image, run_fixture
+
                 if args.schedule_runtime is None:
-                    p.error('follow_schedules requires --schedule-runtime')
-                scheduled = [*package, '--runtime', str(args.schedule_runtime.resolve()),
-                             '--filter', 'store@1/store/follow_schedules']
+                    p.error('follow_schedules requires its private schedule runtime')
+                compiler = fixture_compiler(work / 'fault-install', args.runtime)
+                output = work / f'{engine}-schedule-images'
+                scheduled = [*package[1:], '--runtime', str(args.schedule_runtime.resolve()),
+                             '--filter', 'store@1/store/follow_schedules', '-o', str(output)]
                 if '--cc' in scheduled:
                     at = scheduled.index('--cc')
                     del scheduled[at:at + 2]
-                scheduled += ['--cc', str(wrapper)]
-                result = run_case('follow_schedules', engine, scheduled, capture_output=True, text=True)
+                result = run_fixture([compiler, '32', str((1 << 64) - 1)],
+                                     test=scheduled, launch=lambda command, **options:
+                                     run_case('follow_schedules', engine, command, **options),
+                                     capture_output=True, text=True)
+                qualify_fixture_image(output)
                 try:
                     report = json.loads(result.stdout)
                     if isinstance(report, dict) and report.get('v') == 2 and isinstance(report.get('result'), dict):

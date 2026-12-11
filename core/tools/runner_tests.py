@@ -27,7 +27,7 @@ from runner_host import runner_idle_stop
 from runner_host_laws import HOST_LAWS, host_law, install_child_law
 from runner_rest import (
     ADMISSION_PART_GROUPS, ALL_PARTS, CALLS, EVAL_CALL_PARTS, EVAL_ONLY_PARTS, NATIVE_ENGINES, R1_CRASH_LAWS,
-    build_partitions, case_refusal, crash_part, front_part, no_jwt_at_rest, no_secret_at_rest, split_subs,
+    build_partitions, c_compiler, case_refusal, counting_cc, crash_part, front_part, no_jwt_at_rest, no_secret_at_rest, split_subs,
 )
 from std_native import ROOT, simulation_support
 from store_crash_tests import checked, run_crashes
@@ -593,37 +593,6 @@ def l12_holds(values):
             and all(values[v[0]] not in (None, 0, base) for v in L12[1:]))
 
 
-def c_compiler(args):
-    return args.cc or (Path(os.environ['LLVM_SYS_231_PREFIX']) / 'bin/clang'
-                       if 'LLVM_SYS_231_PREFIX' in os.environ else Path(shutil.which('cc')))
-
-
-def counting_cc(args, root, inputs_path, name):
-    """A --cc wrapper that links core/tools/runner_count.c as the program's event sink."""
-    kind, want = COUNTS.get(name, (7, 0))
-    assert kind == 7, 'runner_count.c observes TRY_SEND'
-    cc = c_compiler(args)
-    work = inputs_path.parent.absolute()
-    support = work / f'count_{name}.o'
-    run_case(f'{name}:observer', 'cc', [str(cc), '-c', '-fPIC', str(root / 'core/tools/runner_count.c'),
-                    '-I' + str(root / 'crates/hirsel-core-rt/include'), f'-DTRY_SENDS={want or 0}',
-                    f'-DSOURCE_MANIFEST_DIR={json.dumps(str(work), ensure_ascii=False)}',
-                    f'-DSOURCE_RUNNER_DIR={json.dumps(str((root / "core/programs/runner").resolve()), ensure_ascii=False)}',
-                    *([f'-D{PLACEMENT_OBSERVERS[name]}'] if name in PLACEMENT_OBSERVERS else []),
-                    *(['-DSHARED_VIEW_ONCE'] if name == 'shared_view_once' else []),
-                    *([f'-DHUNG_STEPS={HUNG_STEPS}', f'-DHUNG_TOLDS={HUNG_TOLDS}'] if name == 'calls_deadline_hung' else []),
-                    '-o', str(support)], check=True)
-    wrapper = work / f'count_{name}-cc'
-    wrapped = ['os_run_with_sources', 'os_run_with_units', 'spawn', 'channel_new',
-               'finalizer_begin', 'finalizer_end']
-    if name in PLACEMENT_OBSERVERS:
-        wrapped.append('send')
-    wrapper.write_text('#!/bin/sh\nexec ' + shlex.quote(str(cc)) + ' "$@" '
-                       + shlex.quote(str(support)) + ''.join(' -Wl,--wrap=hirsel_core_' + fn for fn in wrapped) + '\n')
-    wrapper.chmod(0o755)
-    return wrapper
-
-
 # calls_recorded's disk store goes in a directory of its own beside the test store.
 def dir_for(store):
     host = Path(str(store) + '-dir')
@@ -631,7 +600,7 @@ def dir_for(store):
     return host
 
 
-def native_run(args, engine, inputs_path, store, prefix, cc=None, runtime=None, output=None, use_dir=True):
+def native_run(args, engine, inputs_path, store, prefix, cc=None, runtime=None, output=None, use_dir=True, fault=None):
     runtime = runtime or args.runtime
     command = [str(args.compiler.resolve()), 'test', '--inputs', str(inputs_path), '--source-core',
                '--source-std', '--backend', engine, '--runtime', str(runtime.resolve()),
@@ -644,11 +613,31 @@ def native_run(args, engine, inputs_path, store, prefix, cc=None, runtime=None, 
         command += ['-o', str(output)]
     if engine == 'llvm':
         command.append('--release')
-    if cc or args.cc:
+    if fault is None and (cc or args.cc):
         command += ['--cc', str(cc or args.cc.resolve())]
     # Host work directories at / keep sockets short. Pool actions already have a short TMPDIR.
     env = os.environ | {'TMPDIR': str(store.parent)} if os.environ.get('HIRSEL_OPERATOR_TEST_ROOT') else None
-    result = run_case(f'{prefix} [{inputs_path.stem}]', engine, command, env=env, capture_output=True, text=True)
+    def launch(argv, **options):
+        return run_case(f'{prefix} [{inputs_path.stem}]', engine, argv, **options)
+
+    if fault is None:
+        result = launch(command, env=env, capture_output=True, text=True)
+    else:
+        from store_crash_tests import fixture_compiler, qualify_fixture_image, run_fixture
+
+        compiler = fixture_compiler(store.parent / 'fault-install', args.runtime)
+        libexec = compiler.parent / 'libexec/hirsel'
+        libexec.mkdir(parents=True, exist_ok=True)
+        helper = Path(os.environ['HIRSEL_FAULT_PLACES_HARNESS']).resolve() / 'places_harness'
+        shutil.copy2(helper, libexec / 'places_harness')
+        images = store.parent / (store.name + '-scheduled-images')
+        outputs = store.parent / (store.name + '-scheduled-outputs')
+        result = run_fixture([compiler, *fault], test=[*command[1:], '-o', str(images), '--test-outputs', str(outputs)], launch=launch,
+                             env=env, capture_output=True, text=True)
+        qualify_fixture_image(images)
+        if result.returncode:
+            for trace in outputs.rglob('*.stderr'):
+                print(trace.read_text(errors='replace'), file=sys.stderr, end='')
     try:
         raw = json.loads(result.stdout)
         report = raw['result'] if isinstance(raw, dict) and raw.get('v') == 2 and isinstance(raw.get('result'), dict) else raw
@@ -661,7 +650,7 @@ def matched_launch(args, root, work, engine, inputs, name, label):
     """Return the selected compiled test's image and its own native outcome."""
     output = work / f'launch-{engine}-{label}'
     definition = f'runner@1/runner_calls/test_{name}'
-    cc = counting_cc(args, root, inputs, name) if name in PLACEMENT_OBSERVERS else None
+    cc = counting_cc(args, root, inputs, name, 0, PLACEMENT_OBSERVERS[name]) if name in PLACEMENT_OBSERVERS else None
     native = native_run(args, engine, inputs, work / f'store-{engine}-shared', definition,
                         cc=cc, output=output)
     images = [p for p in output.glob('*') if p.is_file() and os.access(p, os.X_OK)]
@@ -683,7 +672,7 @@ def main():
     p.add_argument('--compiler', type=Path, default=Path(install) / 'hirsel' if install else None)
     p.add_argument('--evaluator', type=Path)
     p.add_argument('--runtime', type=Path, default=os.environ.get('HIRSEL_CORE_RT_ARCHIVE'))
-    p.add_argument('--schedule-runtime', type=Path, default=os.environ.get('HIRSEL_CORE_RT_SCRIPTED_ARCHIVE'))
+    p.add_argument('--schedule-runtime', type=Path, default=os.environ.get('HIRSEL_RUNNER_HUNG_RUNTIME'))
     p.add_argument('--observed', type=Path,
                    default=Path(os.environ['HIRSEL_CORE_RT_OBSERVED_ARCHIVES']) / 'x86_64-unknown-linux-gnu/libhirsel_core_rt.a'
                    if 'HIRSEL_CORE_RT_OBSERVED_ARCHIVES' in os.environ else None)
@@ -957,15 +946,18 @@ def main():
                 ]
                 for name in native_calls:
                     definition = f'runner@1/runner_calls/test_{name}'
-                    cc = counting_cc(args, root, base, name)
-                    runtime = args.schedule_runtime if name == 'calls_deadline_hung' else args.runtime
-                    if runtime is None:
-                        p.error('calls_deadline_hung requires --schedule-runtime')
+                    hung = name == 'calls_deadline_hung'
+                    cc = None if hung else counting_cc(args, root, base, name, COUNTS.get(name, (7, 0))[1],
+                                                       PLACEMENT_OBSERVERS.get(name))
+                    runtime = args.schedule_runtime if hung else args.runtime
+                    fault = [base.parent.resolve(), (root / 'core/programs/runner').resolve()] if hung else None
+                    if hung and (runtime is None or 'HIRSEL_FAULT_TEST_COMPILER' not in os.environ):
+                        p.error('calls_deadline_hung requires its private test compiler and runtime')
                     if engine == launch_engine and name in launch_pairs:
                         code, report = launch_pairs[name]
                     else:
                         code, report = native_run(args, engine, base, work / f'store-{engine}-shared', definition, cc, runtime,
-                                                  use_dir=name in ('ready_after_activation', 'lag_window'))
+                                                  use_dir=name in ('ready_after_activation', 'lag_window'), fault=fault)
                     tests = report.get('tests', [])
                     row(engine=engine, law=name,
                         passed=code == 0 and [t['definition'] for t in tests] == [definition]

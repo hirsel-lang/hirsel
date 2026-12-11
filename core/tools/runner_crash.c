@@ -268,7 +268,10 @@ static int phase(void *state,const HirselCoreOsConfig *input,const HirselCoreSou
     return 0;
 }
 uint8_t hirsel_fault_law_fixture_start(const HirselCoreOsConfig *input,
-    const HirselCoreSourceTable *sources,HirselCoreEntry entry,bool units) {
+    const HirselCoreView *names,const HirselCoreSourceTable *sources,HirselCoreEntry entry,bool units, HirselFaultRun next, void *next_state) {
+    (void)next;
+    (void)next_state;
+    (void)names;
     use_units=units;if(input->args_len!=2 || input->parameters_len>16) return 120;
     char scenario[64]={0},cut_text[32]={0};
     if(input->args[0].len>=sizeof scenario || input->args[1].len>=sizeof cut_text) return 120;

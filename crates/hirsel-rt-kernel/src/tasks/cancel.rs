@@ -90,15 +90,34 @@ unsafe fn observe_cancel(context: *mut Context, site: u64, task: *mut Task, rais
 /// checkpoint; production pure code never calls it implicitly.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hirsel_core_check_cancel(context: *mut Context, site: u64) -> u8 {
-    // SAFETY: observe entry in its commit turn.
+    #[cfg(all(hirsel_fault_laws, feature = "testing"))]
+    // SAFETY: this operation pins the context and any handle through the fixture callback.
     unsafe {
+        crate::fault_fixture::hit(
+            crate::fault_fixture::Point::BeforeCheckCancel,
+            context,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    // SAFETY: observe entry in its commit turn.
+    let status = unsafe {
         before_commit();
-        if check_cancel(context, site) != 0 {
-            return 1;
-        }
-        if (*context).events != 0 {
+        let status = check_cancel(context, site);
+        if status == 0 && (*context).events != 0 {
             event_in(context, CHECK_CANCEL, 0, 0);
         }
-        0
-    }
+        status
+    };
+    #[cfg(all(hirsel_fault_laws, feature = "testing"))]
+    // SAFETY: this operation pins the context and any handle through the fixture callback.
+    unsafe {
+        crate::fault_fixture::hit(
+            crate::fault_fixture::Point::AfterCheckCancel,
+            context,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    status
 }

@@ -49,7 +49,10 @@ def _check_release_inputs(ctx):
         fail("release package includes hirsel_fault_laws: {}".format([dep.label for dep in ctx.attrs.fault_inputs]))
 
 def _fault_inputs(labels):
-    return 'attrfilter(labels, hirsel_fault_laws, deps(set({})))'.format(" ".join([label for label in labels if label]))
+    # A query follows the configured target's dependency closure. Output selectors
+    # such as [x86_64] select a provider and are not part of a query target.
+    targets = [label.split("[")[0] for label in labels if label]
+    return 'attrfilter(labels, hirsel_fault_laws, deps(set({})))'.format(" ".join(targets))
 
 def _core_image_impl(ctx):
     sources = ctx.actions.symlinked_dir("sources", {f.short_path: f for f in ctx.attrs.srcs})

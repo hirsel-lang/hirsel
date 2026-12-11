@@ -1,7 +1,7 @@
 // RL8, take positions (docs/recording.md, "Laws" under "Unit recordings"),
 // recording half, as native programs on both backends. The in-crate cases
 // (hirsel-core-rt tape/rl8.rs) drive the ledger's hold hook from Rust; here a
-// C object linked into the program drives it through the scripted runtime's
+// private startup provider drives it through the scripted runtime's
 // `hirsel_core_test_hold` (feature `testing`, absent from production
 // archives), between the program's own runtime calls, so the hook adds no
 // frame, event or take-point position.
@@ -16,7 +16,7 @@
 // then its client, after the stream's grants.
 
 /// One hold step of the C driver: before (`after` false) or after the
-/// program's `call`th wrapped runtime call (`conn.try_send`,
+/// program's `call`th counted runtime call (`conn.try_send`,
 /// `conn.try_receive`, `conn.send`, `conn.receive` and `task.check_cancel`,
 /// counted together from 0). Steps: 0 hook, 1 unhook, 2 reach the oldest.
 /// A script that hooks unhooks before the program's cleanup, as tape/rl8.rs
@@ -54,42 +54,17 @@ fn hold_after(call: u32, step: u8) -> HoldStep {
     }
 }
 
-/// The C driver: wraps each counted runtime call and runs its hold steps.
-fn rl8_driver(script: &[HoldStep]) -> String {
-    let steps: String = script
-        .iter()
-        .map(|s| format!("{{{},{},{}}},", s.call, u8::from(s.after), s.step))
-        .collect();
-    format!(
-        r#"
-#include <stdbool.h>
-#include <stdint.h>
-#include <stdlib.h>
-typedef struct {{ uint8_t outcome, status; }} SendOutcome;
-typedef struct {{ uint64_t code_and_requested, available; }} ReceiveOutcome;
-extern bool hirsel_core_test_hold(uint8_t step);
-static const struct {{ uint32_t call; uint8_t after, step; }} script[] = {{ {steps} {{UINT32_MAX,0,0}} }};
-static uint32_t calls;
-static void hold(uint8_t after) {{
-    for (size_t i = 0; script[i].call != UINT32_MAX; i++)
-        if (script[i].call == calls && script[i].after == after && !hirsel_core_test_hold(script[i].step))
-            abort();
-    if (after) calls++;
-}}
-extern SendOutcome __real_hirsel_core_conn_send(void *, void *, void *, uint64_t, bool);
-SendOutcome __wrap_hirsel_core_conn_send(void *c, void *h, void *v, uint64_t s, bool w) {{
-    hold(0); SendOutcome o = __real_hirsel_core_conn_send(c, h, v, s, w); hold(1); return o;
-}}
-extern ReceiveOutcome __real_hirsel_core_conn_receive(void *, void *, void *, uint64_t, bool);
-ReceiveOutcome __wrap_hirsel_core_conn_receive(void *c, void *h, void *d, uint64_t s, bool w) {{
-    hold(0); ReceiveOutcome o = __real_hirsel_core_conn_receive(c, h, d, s, w); hold(1); return o;
-}}
-extern uint8_t __real_hirsel_core_check_cancel(void *, uint64_t);
-uint8_t __wrap_hirsel_core_check_cancel(void *c, uint64_t s) {{
-    hold(0); uint8_t o = __real_hirsel_core_check_cancel(c, s); hold(1); return o;
-}}
-"#
-    )
+fn rl8_script(script: &[HoldStep]) -> String {
+    let mut encoded = String::from("1");
+    for step in script {
+        assert!(step.call < 26);
+        encoded.extend([
+            char::from(b'A' + u8::try_from(step.call).unwrap()),
+            char::from(b'0' + u8::from(step.after)),
+            char::from(b'0' + step.step),
+        ]);
+    }
+    encoded
 }
 
 /// A `try_receive`'s result as a number: the item, 0 for `Empty`; the tasks
@@ -387,10 +362,8 @@ fn rl8_take_positions_natively() {
     use hirsel_tape_format::{Args, Arrival, Frame, op};
 
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let runtime = root.join(
-        std::env::var_os("HIRSEL_CORE_RT_SCRIPTED_RECORD_ARCHIVE")
-            .expect("scripted recording runtime archive"),
-    );
+    let runtime = root
+        .join(std::env::var_os("HIRSEL_RL8_RUNTIME").expect("scripted recording runtime archive"));
     for case in rl8_cases() {
         let dir = tempfile::tempdir().unwrap();
         let source = format!(
@@ -410,46 +383,35 @@ fn rl8_take_positions_natively() {
             product.diagnostics
         );
         let entry = DefPath::from_full("app@1/main/main").unwrap();
-        let c = dir.path().join("hold.c");
-        let object = dir.path().join("hold.o");
-        std::fs::write(&c, rl8_driver(&case.script)).unwrap();
+        let script = rl8_script(&case.script);
+        let link = fault_fixture::installed_link(dir.path());
         for backend in [Backend::Cranelift, Backend::Llvm] {
             let at = format!("{}/{backend:?}", case.name);
             let mut options = native_options(backend, dir.path());
-            command(
-                Command::new(options.link.driver())
-                    .args(["-c", "-fPIC"])
-                    .arg(&c)
-                    .arg("-o")
-                    .arg(&object),
-            )
-            .unwrap();
-            let (runtime, linker) = with_link_wrappers(
-                dir.path(),
-                &format!("cc-rl8-{backend:?}"),
-                &runtime,
-                &object,
-                &[
-                    "hirsel_core_conn_send",
-                    "hirsel_core_conn_receive",
-                    "hirsel_core_check_cancel",
-                ],
-            );
-            options.link = Link::Driver(linker);
-            options.runtime = runtime;
+            options.link = link.clone();
+            options.runtime = runtime.clone();
+            options.standalone = true;
+            options.debug_lines = matches!(backend, Backend::Cranelift);
             options.recording = true;
             options.grant_mask = ["Tasks", "Stdout"]
                 .iter()
                 .fold(0, |m, g| m | 1 << grant_kind(g).unwrap());
             options.output = dir.path().join(format!("rl8-{backend:?}"));
             let program = product.build(&entry, &options).unwrap().executable;
+            fault_fixture::qualify_link(&program);
             let path = dir.path().join(format!("rl8-{backend:?}.tape"));
             // A run that waits on a held arrival never ends: bound it.
-            let (run, expired) = hirsel_test_runner::test_run::capture(
+            let (run, expired) = fault_fixture::run(
                 Command::new(&program).env("HIRSEL_RECORD", &path),
-                Some(std::time::Duration::from_secs(60)),
-            )
-            .unwrap();
+                &[&script],
+                |command| {
+                    hirsel_test_runner::test_run::capture(
+                        command,
+                        Some(std::time::Duration::from_secs(60)),
+                    )
+                    .unwrap()
+                },
+            );
             assert!(!expired, "{at}: held arrival did not complete");
             let (code, out, err) = (
                 run.status.code(),

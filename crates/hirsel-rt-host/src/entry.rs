@@ -6,7 +6,7 @@ use crate::host_file;
 mod config;
 #[cfg(all(hirsel_fault_laws, feature = "testing"))]
 #[path = "entry_fixture.rs"]
-mod fixture;
+pub mod fixture;
 pub use config::{
     LoaderGrants, OsConfig, SocketActivation, hirsel_core_entry_grant,
     hirsel_core_entry_grants_present,
@@ -856,11 +856,37 @@ unsafe fn run_os_with_sources<const UNITS: bool>(
     launch_metadata: fn(&str, u64, bool) -> Metadata,
     run: impl Fn(&Config, hirsel_rt_kernel::process::Entry) -> u8 + Sync,
 ) -> u8 {
+    let launch = |input| {
+        // SAFETY: the launch pins all tables and either startup configuration.
+        unsafe {
+            run_with_sources::<UNITS>(
+                input,
+                parameter_names,
+                sources,
+                entry,
+                launch_metadata,
+                &run,
+            )
+        }
+    };
     #[cfg(all(hirsel_fault_laws, feature = "testing"))]
     // SAFETY: this entry borrows the launcher-owned configuration.
-    if let Some(status) = unsafe { fixture::start(input, sources, entry, UNITS) } {
+    if let Some(status) =
+        unsafe { fixture::start(input, parameter_names, sources, entry, UNITS, launch) }
+    {
         return status;
     }
+    launch(input)
+}
+
+unsafe fn run_with_sources<const UNITS: bool>(
+    input: *const OsConfig,
+    parameter_names: *const View,
+    sources: *const hirsel_rt_kernel::abi_sites::SourceTable,
+    entry: hirsel_rt_kernel::process::Entry,
+    launch_metadata: fn(&str, u64, bool) -> Metadata,
+    run: impl Fn(&Config, hirsel_rt_kernel::process::Entry) -> u8 + Sync,
+) -> u8 {
     #[cfg(feature = "prof")]
     let _profile = hirsel_rt_kernel::prof::Run::start();
     // SAFETY: input borrows the OS configuration pinned by the launcher.

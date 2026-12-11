@@ -62,6 +62,16 @@ pub unsafe extern "C" fn hirsel_core_conn_send(
     site: u64,
     wait: bool,
 ) -> SendOutcome {
+    #[cfg(all(hirsel_fault_laws, feature = "testing"))]
+    // SAFETY: this operation pins the context and any handle through the fixture callback.
+    unsafe {
+        crate::fault_fixture::hit(
+            crate::fault_fixture::Point::BeforeConnSend,
+            context,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
     // SAFETY: by the contract; the stackful form never parks returning.
     let sent = unsafe { conn_send::<false>(context, client, value, site, wait, false) }
         .unwrap_or_else(|| unreachable!());

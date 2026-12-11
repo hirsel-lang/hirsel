@@ -50,6 +50,20 @@ pub fn native_options(identity: CompilerIdentity, backend: Backend, dir: &Path) 
     options
 }
 
+/// Install only the ordinary native link kit for a fixture-supplied runtime.
+pub fn installed_fixture_link(kit: &Path, root: &Path) -> std::io::Result<Link> {
+    let linker = std::fs::read(kit.join("ld.lld"))?;
+    let archive_bin = test_link().driver().parent().unwrap().to_path_buf();
+    let recipe = crate::tool_inputs::install_recipe(
+        kit,
+        &linker,
+        &archive_bin,
+        crate::host::HOST_TARGET.triple(),
+        root,
+    )?;
+    Ok(Link::Installed(root.join(recipe)))
+}
+
 pub fn source_request(
     inputs: hirsel_core_resolve::CorpusManifest,
     dir: &Path,

@@ -9,6 +9,9 @@ FAULT_LAW_FILES = {
 }
 
 TEST_NATIVE_FILES = {
+    "HIRSEL_FAULT_LINK_KIT": "//tools/buck2/native-toolchain:kit",
+    "HIRSEL_PROVIDER_M3_RUNTIME": "//:core-provider-m3-runtime",
+    "HIRSEL_RL8_RUNTIME": "//:core-rl8-runtime",
     "HIRSEL_LINK_TEST_AARCH64_RUNTIME": "//:hirsel-core-rt-archives[aarch64]",
     "HIRSEL_REQUEST_TEST_HARNESS": "//:hirsel-cli-unittest-harness",
     "HIRSEL_PROF_HELPER": "//:hirsel-prof-bin-hirsel-prof",

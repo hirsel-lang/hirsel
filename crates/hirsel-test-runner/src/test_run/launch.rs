@@ -277,12 +277,18 @@ impl LaunchSpec {
         } else {
             command.env_remove(hirsel_core_net::resolver::INSTANCE_ENV);
         }
-        let (sealed_writer, outcome_file) = attach_child_fds(
+        let (sealed_writer, outcome_file, _fixture_floor) = attach_child_fds(
             &mut command,
             &self.slots,
             &self.sealed_creds,
             places.as_ref().map(|(h, seed)| (h, *seed)),
         )?;
+        #[cfg(hirsel_fault_laws)]
+        let fixture = if self.image.is_some() {
+            hirsel_test_platform::fault::attach_test_fixture(&mut command, _fixture_floor)?
+        } else {
+            None
+        };
         let _places = places;
         let directory = private_directory(&mut command)?;
         let laws = self
@@ -300,6 +306,11 @@ impl LaunchSpec {
             process.worker(&mut command);
         }
         let (output, timed_out, wall_time) = execute(&mut command, self.timeout, budget)?;
+        #[cfg(hirsel_fault_laws)]
+        if let Some(receipt) = fixture {
+            drop(command);
+            receipt.verify()?;
+        }
         let outcome_record = read_outcome_fd(outcome_file);
         if let Some(writer) = sealed_writer {
             #[expect(
@@ -340,7 +351,7 @@ fn attach_child_fds(
     slots: &InheritedSlots,
     sealed_creds: &[SealedCred],
     places: Option<(&hirsel_launch::places::Harness, bool)>,
-) -> io::Result<(Option<std::thread::JoinHandle<()>>, std::fs::File)> {
+) -> io::Result<(Option<std::thread::JoinHandle<()>>, std::fs::File, i32)> {
     slots.pass(command)?;
     let mut next_slot = slots.above();
     let sealed_writer = attach_sealed_creds(sealed_creds, next_slot, command)?;
@@ -354,7 +365,7 @@ fn attach_child_fds(
     if let Some((harness, seed)) = places {
         harness.connect(command, next_slot, seed)?;
     }
-    Ok((sealed_writer, outcome_file))
+    Ok((sealed_writer, outcome_file, next_slot))
 }
 
 fn attach_outcome_fd(slot: i32, command: &mut Command) -> io::Result<std::fs::File> {
@@ -960,7 +971,7 @@ exit 101
         command
             .args(["--exact", LAW, "--nocapture"])
             .env(MODE_ENV, "child");
-        let (sealed_writer, outcome_file) =
+        let (sealed_writer, outcome_file, _) =
             attach_child_fds(&mut command, &slots, &sealed_creds, Some((&harness, false))).unwrap();
         let output = command.output().unwrap();
         if let Some(writer) = sealed_writer {

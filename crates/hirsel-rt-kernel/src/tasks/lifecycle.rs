@@ -139,7 +139,11 @@ pub unsafe extern "C" fn hirsel_core_spawn(
         // A refused spawn returns its fresh stack to the run's stock.
         let stock = &raw mut (*(*crate::tasks::current_task()).run).stacks;
         let mut stack = Some((*stock).take());
+        #[cfg(all(hirsel_fault_laws, feature = "testing"))]
+        crate::fault_fixture::at_site(crate::fault_fixture::Site::Spawn, site, true);
         let spawn = spawn_committed(context, tasks, bytes, input, body, layout, site, &mut stack);
+        #[cfg(all(hirsel_fault_laws, feature = "testing"))]
+        crate::fault_fixture::at_site(crate::fault_fixture::Site::Spawn, site, false);
         if let Some(stack) = stack {
             (*stock).recycle(stack);
         }
@@ -196,7 +200,13 @@ unsafe fn spawn_committed(
 /// # Safety
 /// Live unjoined handle owned by this task.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_cancel(_: *mut Context, handle: *mut TaskHandle) {
+pub unsafe extern "C" fn hirsel_core_cancel(_context: *mut Context, handle: *mut TaskHandle) {
+    #[cfg(all(hirsel_fault_laws, feature = "testing"))]
+    // SAFETY: this operation pins the context and any handle through the fixture callback.
+    unsafe {
+        crate::fault_fixture::hit(crate::fault_fixture::Point::TaskCancel, _context, handle, 0)
+    };
+
     if crate::units_lang::is_helper(handle) {
         // SAFETY: the owner's handle pins the helper.
         return unsafe { crate::units_lang::cancel(handle) };

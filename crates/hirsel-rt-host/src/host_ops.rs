@@ -69,6 +69,23 @@ pub unsafe extern "C" fn hirsel_core_host_io(
     mode: u8,
     site: u64,
 ) -> Outcome {
+    #[cfg(all(hirsel_fault_laws, feature = "testing"))]
+    if let Some(calls) = crate::host_fixture::CALLS.get() {
+        // SAFETY: entry pins the arguments through the fixture callback.
+        return unsafe { (calls.io)(host_io, context, op, handle, operand, mode, site) };
+    }
+    // SAFETY: the checked row supplies the live operand.
+    unsafe { host_io(context, op, handle, operand, mode, site) }
+}
+
+unsafe extern "C" fn host_io(
+    context: *mut Context,
+    op: u8,
+    handle: u64,
+    operand: *mut Buffer,
+    mode: u8,
+    site: u64,
+) -> Outcome {
     // SAFETY: the checked row supplies the correct capability and carrier.
     unsafe {
         let buffer = carrier(operand);
@@ -184,6 +201,33 @@ pub unsafe extern "C" fn hirsel_core_host_op(
             op,
         )
     };
+    #[cfg(all(hirsel_fault_laws, feature = "testing"))]
+    if let Some(calls) = crate::host_fixture::CALLS.get() {
+        // SAFETY: entry pins the arguments through the fixture callback.
+        return unsafe {
+            (calls.op)(
+                host_op_with_operand,
+                context,
+                op,
+                handle,
+                operand,
+                mode,
+                site,
+            )
+        };
+    }
+    // SAFETY: the checked row provides the live operand.
+    unsafe { host_op_with_operand(context, op, handle, operand, mode, site) }
+}
+
+unsafe extern "C" fn host_op_with_operand(
+    context: *mut Context,
+    op: u8,
+    handle: u64,
+    operand: *mut Buffer,
+    mode: u8,
+    site: u64,
+) -> Outcome {
     // SAFETY: the checked row provides the live operand.
     unsafe { host_op(context, op, handle, operand, mode, site, None) }
 }
@@ -453,6 +497,23 @@ pub unsafe extern "C" fn hirsel_core_host_rename(
             0,
         )
     };
+    #[cfg(all(hirsel_fault_laws, feature = "testing"))]
+    if let Some(calls) = crate::host_fixture::CALLS.get() {
+        // SAFETY: entry pins the arguments through the fixture callback.
+        return unsafe { (calls.rename)(rename_file, context, handle, from, to, site) };
+    }
+    // SAFETY: the checked row supplies the live operands.
+    unsafe { rename_file(context, handle, from, to, site) }
+}
+
+unsafe extern "C" fn rename_file(
+    context: *mut Context,
+    handle: u64,
+    from: *mut Buffer,
+    to: *mut Buffer,
+    site: u64,
+) -> Outcome {
+    // SAFETY: the checked row supplies the live operands.
     unsafe { host_rename(context, RENAME, handle, from, to, site) }
 }
 

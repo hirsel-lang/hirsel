@@ -27,7 +27,7 @@ def _pic_staticlib_archive(library):
                 return linkable.archive.artifact
     fail("Rust native static_pic provider has no bundled archive")
 
-def bundle_runtime(ctx, library, path, role, keep_dwarf = False):
+def bundle_runtime(ctx, library, path, role, keep_dwarf = False, fixture = None):
     """`role` is `runtime_parts.py`'s: "program" for an archive the program link
     kit links into Hirsel images, "host" for a standalone host tool's main."""
     archive = ctx.actions.declare_output(path)
@@ -44,7 +44,10 @@ def bundle_runtime(ctx, library, path, role, keep_dwarf = False):
     archives = {}
     objects = {}
     thin = {}
-    for native in dfs_dedupe_by_label(library[RustLinkInfo].native_link_deps):
+    native_links = dfs_dedupe_by_label(library[RustLinkInfo].native_link_deps)
+    if fixture != None:
+        native_links = native_links + [fixture[MergedLinkInfo]]
+    for native in native_links:
         infos = native._infos.get(LinkStrategy("static_pic"))
         if infos == None:
             continue
@@ -68,28 +71,51 @@ def bundle_runtime(ctx, library, path, role, keep_dwarf = False):
     return archive
 
 def _pic_staticlib_impl(ctx):
-    archive = bundle_runtime(ctx, ctx.attrs.library, "libhirsel_core_rt.a", "program")
+    archive = bundle_runtime(ctx, ctx.attrs.library, "libhirsel_core_rt.a", "program", fixture = ctx.attrs.fixture)
     return [DefaultInfo(default_output = archive)]
 
 _pic_staticlib = rule(
     impl = _pic_staticlib_impl,
     attrs = {
         "library": attrs.dep(providers = [MergedLinkInfo, RustLinkInfo]),
+        "fixture": attrs.option(attrs.dep(providers = [MergedLinkInfo]), default = None),
         "_parts": attrs.source(default = "//tools/buck2:runtime_parts.py"),
         "_llvm": attrs.dep(default = "toolchains//:clang"),
     },
 )
 
-def hirsel_pic_staticlib(name, library, fault_laws = False):
+def _fixture_provider(name, fixture, flags):
+    native.cxx_library(
+        name = name,
+        srcs = [fixture],
+        headers = {header: "crates/hirsel-core-rt/include/" + header for header in [
+            "hirsel_core_rt.h",
+            "hirsel_core_rt_host.h",
+            "hirsel_core_rt_isolate.h",
+            "hirsel_core_rt_sites.h",
+            "hirsel_core_rt_tasks.h",
+        ]} | {"fault_fixture.h": "core/tools/fault_fixture.h"},
+        compiler_flags = flags,
+        header_namespace = "",
+        preferred_linkage = "static",
+    )
+    return ":" + name
+
+def hirsel_pic_staticlib(name, library, fault_laws = False, fixture = None, fixture_flags = []):
+    if fixture != None and not fault_laws:
+        fail("a startup fixture requires the private fault runtime")
+    if fixture != None:
+        fixture = _fixture_provider(name + "-provider", fixture, fixture_flags)
     configured = name + "-panic-abort"
     native.configured_alias(
         name = configured,
         actual = library,
         platform = "root//tools/buck2:checked-fault-laws-panic-abort" if fault_laws else "root//tools/buck2:checked-panic-abort",
     )
-    _pic_staticlib(name = name, library = ":" + configured, visibility = ["PUBLIC"])
+    _pic_staticlib(name = name, library = ":" + configured,
+                   fixture = fixture, visibility = ["PUBLIC"])
 
-def hirsel_core_runtime_archives(name, library, archive_name, role, shipped = True, embed = False, host_bundle = False, darwin_program = None, linux_dwarf = False, fault_laws = False):
+def hirsel_core_runtime_archives(name, library, archive_name, role, shipped = True, embed = False, host_bundle = False, darwin_program = None, linux_dwarf = False, fault_laws = False, fixture = None):
     """The Core runtime, in its own archive namespace on every runtime target.
 
     `role` is "program" for a runtime included in Hirsel executables or embed
@@ -116,13 +142,20 @@ def hirsel_core_runtime_archives(name, library, archive_name, role, shipped = Tr
             for triple, platform in RUNTIME_TARGETS.items()
             if triple.endswith("-unknown-linux-gnu") or triple.endswith("-apple-darwin")
         }
+    if fixture != None and not fault_laws:
+        fail("a startup fixture requires the private fault runtime")
+    provider = _fixture_provider(name + "-provider", fixture, []) if fixture != None else None
     archives = {}
+    fixtures = {}
     for triple, platform in platforms.items():
         configured = name + "-" + runtime_target_key(triple)
         native.configured_alias(name = configured, actual = library, platform = platform)
         archives[triple] = ":" + configured
+        if provider != None:
+            native.configured_alias(name = configured + "-provider", actual = provider, platform = platform)
+            fixtures[triple] = ":" + configured + "-provider"
     _core_runtime_archives(name = name, archives = archives, archive_name = archive_name, role = role,
-                           linux_dwarf = linux_dwarf, visibility = ["PUBLIC"])
+                           linux_dwarf = linux_dwarf, fixtures = fixtures, visibility = ["PUBLIC"])
     if host_bundle:
         # Selecting a subtarget of the full archive set still configures every runtime.
         _core_runtime_archives(name = name + "-host", archives = {BUCK_HOST: archives[BUCK_HOST]},
@@ -195,7 +228,8 @@ def _core_runtime_archives_impl(ctx):
     views = {}
     for triple, dep in ctx.attrs.archives.items():
         archive = bundle_runtime(ctx, dep, triple + "/" + ctx.attrs.archive_name, ctx.attrs.role,
-                                 ctx.attrs.linux_dwarf and triple.endswith("-unknown-linux-gnu"))
+                                 ctx.attrs.linux_dwarf and triple.endswith("-unknown-linux-gnu"),
+                                 fixture = ctx.attrs.fixtures.get(triple))
         entries[triple + "/" + ctx.attrs.archive_name] = archive
         views[runtime_target_key(triple)] = [DefaultInfo(default_output = archive)]
     return [DefaultInfo(default_output = ctx.actions.symlinked_dir(ctx.label.name, entries), sub_targets = views)]
@@ -204,6 +238,7 @@ _core_runtime_archives = rule(
     impl = _core_runtime_archives_impl,
     attrs = {
         "archives": attrs.dict(attrs.string(), attrs.dep()),
+        "fixtures": attrs.dict(attrs.string(), attrs.dep(providers = [MergedLinkInfo]), default = {}),
         "archive_name": attrs.string(),
         "role": attrs.enum(["program", "host"]),
         "linux_dwarf": attrs.bool(default = False),

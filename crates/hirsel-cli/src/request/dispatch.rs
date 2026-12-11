@@ -624,6 +624,8 @@ pub fn main(compiler: hirsel_core_ids::CompilerIdentity, mut args: Vec<String>) 
     let bypass_resident = structured_execution(&args).is_some()
         || show_settings::requested(&args)
         || super::rebind::requested(&args);
+    #[cfg(hirsel_fault_laws)]
+    let bypass_resident = bypass_resident || hirsel_test_platform::fault::test_fixture_armed();
     if report.is_none()
         && !bypass_resident
         && let Some(code) = crate::resident::submit(&args)

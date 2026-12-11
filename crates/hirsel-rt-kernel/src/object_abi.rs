@@ -132,6 +132,8 @@ pub unsafe extern "C" fn hirsel_core_private_resource_alloc(
 /// Resource and exclusive task context are live; its finalizer has not run.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hirsel_core_finalizer_begin(context: *mut Context, resource: NonNull<u8>) {
+    #[cfg(all(hirsel_fault_laws, feature = "testing"))]
+    crate::fault_fixture::at_site(crate::fault_fixture::Site::Finalizer, 0, true);
     // SAFETY: caller begins exactly this live resource's finalizer.
     unsafe {
         causes::finalizer_begin(&mut *context, resource);
@@ -148,6 +150,8 @@ pub unsafe extern "C" fn hirsel_core_finalizer_end(context: *mut Context, resour
     unsafe {
         causes::finalizer_end(&mut *context, resource);
     }
+    #[cfg(all(hirsel_fault_laws, feature = "testing"))]
+    crate::fault_fixture::at_site(crate::fault_fixture::Site::Finalizer, 0, false);
 }
 
 /// Refund all remaining container storage and any unused cell/grant.

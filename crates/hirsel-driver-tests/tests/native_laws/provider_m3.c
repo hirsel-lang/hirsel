@@ -1,7 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 /* Native test provider. No product code or old fault-schema reader is linked. */
-#include "hirsel_core_rt_host.h"
-#include "hirsel_core_rt_tasks.h"
+#include "fault_fixture.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,7 +12,7 @@ static struct {
     unsigned char crash_file[32]; size_t crash_length;
     char live_name, durable_name;
     unsigned char file[32]; size_t length, cursor;
-    HirselCoreContext *root, *active, *waiting;
+    HirselCoreContext *root, *waiting;
     HirselCoreTask *child;
     unsigned wait_active;
     HirselCoreEntry entry;
@@ -26,52 +25,29 @@ static void crash_mark_cut(void) {
 }
 static int issued(void) { return !strncmp(s.mode,"issue-",6) || !strncmp(s.mode,"delivery-",9); }
 static int blocked(void) { return !strncmp(s.mode,"blocked-",8); }
-extern void __real_hirsel_core_cancel(HirselCoreContext*,HirselCoreTask*);
-void __wrap_hirsel_core_cancel(HirselCoreContext *ctx,HirselCoreTask *task) {
-    if (blocked()) {
-        CHECK(ctx==s.root && s.wait_active && s.waiting!=ctx);
+static void task_point(uint8_t point, HirselCoreContext *ctx, HirselCoreTask *task, uint8_t detail) {
+    if (point == FAULT_TASK_SPAWNED) {
+        CHECK(task);
+        s.child = task;
+    } else if (point == FAULT_TASK_CANCEL && blocked()) {
+        CHECK(ctx == s.root && s.wait_active && s.waiting != ctx);
         s.blocked++;
+    } else if (ctx != s.root && ((point == FAULT_BEFORE_CHANNEL_RECEIVE && is("blocked-receive")) ||
+                                 (point == FAULT_BEFORE_CHANNEL_SEND && is("blocked-send")))) {
+        CHECK(!s.wait_active);
+        s.wait_active = 1;
+        s.waiting = ctx;
+    } else if (ctx != s.root && ((point == FAULT_AFTER_CHANNEL_RECEIVE && is("blocked-receive")) ||
+                                 (point == FAULT_AFTER_CHANNEL_SEND && is("blocked-send")))) {
+        CHECK(s.wait_active && s.waiting == ctx && detail == 1);
+        s.wait_active = 0;
     }
-    __real_hirsel_core_cancel(ctx,task);
 }
-extern HirselCoreSpawn __real_hirsel_core_spawn(HirselCoreContext*,uint64_t,uint64_t,void*,HirselCoreTaskBody,HirselCoreTaskLayout,uint64_t);
-HirselCoreSpawn __wrap_hirsel_core_spawn(HirselCoreContext *ctx,uint64_t tasks,uint64_t bytes,void *input,HirselCoreTaskBody body,HirselCoreTaskLayout layout,uint64_t site) {
-    HirselCoreSpawn h=__real_hirsel_core_spawn(ctx,tasks,bytes,input,body,layout,site);
-    CHECK(h.task); s.child=h.task; return h;
-}
-extern HirselCoreTransfer __real_hirsel_core_receive(HirselCoreContext*,HirselCoreChannel*,void*,uint64_t);
-HirselCoreTransfer __wrap_hirsel_core_receive(HirselCoreContext *ctx,HirselCoreChannel *ch,void *out,uint64_t site) {
-    int track=is("blocked-receive") && ctx!=s.root;
-    if(track) { CHECK(!s.wait_active);s.wait_active=1;s.waiting=ctx; }
-    HirselCoreTransfer r=__real_hirsel_core_receive(ctx,ch,out,site);
-    if(track) {CHECK(r.status==1 && !r.transferred);s.wait_active=0;}
-    return r;
-}
-extern HirselCoreTransfer __real_hirsel_core_send(HirselCoreContext*,HirselCoreChannel*,void*,uint64_t);
-HirselCoreTransfer __wrap_hirsel_core_send(HirselCoreContext *ctx,HirselCoreChannel *ch,void *input,uint64_t site) {
-    int track=is("blocked-send") && ctx!=s.root;
-    if(track) {CHECK(!s.wait_active);s.wait_active=1;s.waiting=ctx;}
-    HirselCoreTransfer r=__real_hirsel_core_send(ctx,ch,input,site);
-    if(track) {CHECK(r.status==1 && !r.transferred);s.wait_active=0;}
-    return r;
-}
-extern HirselCoreHostOutcome __real_hirsel_core_host_io(HirselCoreContext*,uint8_t,uint64_t,HirselCoreBuffer*,uint8_t,uint64_t);
-HirselCoreHostOutcome __wrap_hirsel_core_host_io(HirselCoreContext *ctx,uint8_t op,uint64_t handle,HirselCoreBuffer *b,uint8_t mode,uint64_t site) {
-    HirselCoreContext *old=s.active; s.active=ctx;
-    HirselCoreHostOutcome out=__real_hirsel_core_host_io(ctx,op,handle,b,mode,site);
-    s.active=old;return out;
-}
-extern HirselCoreHostOutcome __real_hirsel_core_host_clock(HirselCoreContext*,uint8_t,uint64_t,HirselCoreBuffer*,uint8_t,uint64_t);
-HirselCoreHostOutcome __wrap_hirsel_core_host_clock(HirselCoreContext *ctx,uint8_t op,uint64_t handle,HirselCoreBuffer *b,uint8_t mode,uint64_t site) {
-    HirselCoreContext *old=s.active; s.active=ctx;
-    HirselCoreHostOutcome out=__real_hirsel_core_host_clock(ctx,op,handle,b,mode,site);
-    s.active=old;return out;
-}
-extern HirselCoreHostOutcome __real_hirsel_core_host_op(HirselCoreContext*,uint8_t,uint64_t,HirselCoreBuffer*,uint8_t,uint64_t);
-HirselCoreHostOutcome __wrap_hirsel_core_host_op(HirselCoreContext *ctx,uint8_t op,uint64_t handle,HirselCoreBuffer *b,uint8_t mode,uint64_t site) {
-    HirselCoreContext *old=s.active; s.active=ctx;
-    HirselCoreHostOutcome out=__real_hirsel_core_host_op(ctx,op,handle,b,mode,site);
-    s.active=old;return out;
+
+static void cancel_issuing_task(void) {
+    HirselCoreContext *context = hirsel_fault_law_current_context();
+    CHECK(context && context != s.root && s.child);
+    hirsel_core_cancel(context, s.child);
 }
 static HirselCoreHostOutcome legacy_issue(void *state,HirselCoreHostRequest *r) {
     (void)state; HirselCoreHostOutcome out={0};
@@ -79,7 +55,7 @@ static HirselCoreHostOutcome legacy_issue(void *state,HirselCoreHostRequest *r) 
         s.crashed=1; s.crash_pending=0; out.error.tag=5; out.error.code=125; return out;
     }
     if(issued() && r->operation==(!strstr(s.mode,"write")?1:2) && !strncmp(s.mode,"issue-",6)) {
-        CHECK(s.active && s.active!=s.root && s.child);__real_hirsel_core_cancel(s.active,s.child);
+        cancel_issuing_task();
     }
     switch(r->operation) {
     case 0:
@@ -187,7 +163,7 @@ static HirselCoreHostOutcome never_abort(void *state,HirselCoreHostRequest *r,ui
 static HirselCoreHostOutcome deliver(void *state,HirselCoreHostRequest *r,HirselCoreHostOutcome out) {
     (void)state;
     if(issued() && r->operation==(!strstr(s.mode,"write")?1:2) && !strncmp(s.mode,"delivery-",9)) {
-        CHECK(s.active && s.active!=s.root && s.child);__real_hirsel_core_cancel(s.active,s.child);
+        cancel_issuing_task();
     }
     return out;
 }
@@ -269,7 +245,15 @@ static uint8_t s0_case(void) {
     /* A NULL callback is refused at install: "run stop: Provider", status 102,
        before main runs. s0-null-N clears callback N (wait..deliver). */
     if(!strncmp(s.mode,"s0-null-",8)) {
-        void **words=(void**)&s0_outer; words[1+(s.mode[8]-'0')]=0;
+        CHECK(strlen(s.mode) == 9);
+        switch (s.mode[8]) {
+        case '0': s0_outer.wait = NULL; break;
+        case '1': s0_outer.issue = NULL; break;
+        case '2': s0_outer.resume = NULL; break;
+        case '3': s0_outer.abort = NULL; break;
+        case '4': s0_outer.deliver = NULL; break;
+        default: CHECK(0);
+        }
         s0_run(s0_deliver_entry); CHECK(0);
     }
     CHECK(0); return 1;
@@ -277,8 +261,15 @@ static uint8_t s0_case(void) {
 static void diagnostic(void *state,const uint8_t *data,size_t len) {if(crash_mode() && s.crashed)return;(void)state;CHECK(write(2,data,len)==(ssize_t)len);}
 static void event(void *state,HirselCoreEvent e) {(void)state;if(e.kind==HIRSEL_CORE_EVENT_CANCELLED)s.cancels++;}
 static uint8_t entry(HirselCoreContext *ctx,const HirselCoreProcessConfig *cfg,HirselCoreMainResult *out) {s.root=ctx;return s.entry(ctx,cfg,out);}
-uint8_t __wrap_hirsel_core_os_run_with_sources(const HirselCoreOsConfig *input,const HirselCoreView *names,const HirselCoreSourceTable *sources,HirselCoreEntry main) {
-    (void)names;(void)sources;CHECK(input->args_len==1 && input->parameters_len==4);
+uint8_t hirsel_fault_law_fixture_start(const HirselCoreOsConfig *input,
+    const HirselCoreView *names, const HirselCoreSourceTable *sources, HirselCoreEntry main, bool units, HirselFaultRun next, void *next_state) {
+    (void)next;
+    (void)next_state;
+    (void)names;
+    (void)sources;
+    (void)units;
+    CHECK(input->args_len == 1 && input->parameters_len == 4);
+    CHECK(hirsel_fault_law_task_points(task_point));
     CHECK(input->args[0].len<sizeof s.mode);memcpy(s.mode,input->args[0].data,input->args[0].len);
     if(!strncmp(s.mode,"s0-",3)) return s0_case();
     s.entry=main;memcpy(s.file,is("read")?"abc":"old",3);s.length=3;

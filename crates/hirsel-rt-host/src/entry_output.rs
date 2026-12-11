@@ -12,6 +12,25 @@ pub unsafe extern "C" fn hirsel_core_os_run_output_streams(
     sources: *const SourceTable,
     entry: Entry,
 ) -> u8 {
+    let run = |input: *const OsConfig| {
+        // SAFETY: the entry or startup fixture pins the configuration for the run.
+        unsafe { run_output_streams(&*input, names, sources, entry) }
+    };
+    #[cfg(all(hirsel_fault_laws, feature = "testing"))]
+    // SAFETY: the generated entry pins all launch inputs.
+    if let Some(status) = unsafe { super::fixture::start(input, names, sources, entry, false, run) }
+    {
+        return status;
+    }
+    run(input)
+}
+
+unsafe fn run_output_streams(
+    input: &OsConfig,
+    names: *const View,
+    sources: *const SourceTable,
+    entry: Entry,
+) -> u8 {
     #[cfg(feature = "prof")]
     let _profile = hirsel_rt_kernel::prof::Run::start();
     // A test harness can install a launch observer which reads all metadata.

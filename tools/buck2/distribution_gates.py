@@ -356,6 +356,7 @@ def distribution_gates(out, call, Raw, reads, slots):
     for case, hirsel, law_runtimes in (
         ("cli", "//:hirsel-cli-fault-laws", {}),
         ("runtime", "//:hirsel-cli-bin-hirsel", {next(iter(host_runtimes)): "//:core-driver-fault-runtime-pic"}),
+        ("fixture", "//:hirsel-cli-bin-hirsel", {next(iter(host_runtimes)): "//:core-std-host-runtime[x86_64]"}),
     ):
         out.append("\n" + call("hirsel_toolchain_base", name=f"hirsel-toolchain-fault-refusal-{case}", hirsel=hirsel,
                                 runtimes={**host_runtimes, **law_runtimes},

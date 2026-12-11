@@ -140,9 +140,30 @@ pub unsafe extern "C" fn hirsel_core_conn_receive(
     site: u64,
     wait: bool,
 ) -> ReceiveOutcome {
+    #[cfg(all(hirsel_fault_laws, feature = "testing"))]
+    // SAFETY: this operation pins the context and any handle through the fixture callback.
+    unsafe {
+        crate::fault_fixture::hit(
+            crate::fault_fixture::Point::BeforeConnReceive,
+            context,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
     // SAFETY: by the contract; the stackful form never parks returning.
-    unsafe { conn_receive::<false>(context, inbox, dest, site, wait, false, None) }
-        .unwrap_or_else(|| unreachable!())
+    let received = unsafe { conn_receive::<false>(context, inbox, dest, site, wait, false, None) }
+        .unwrap_or_else(|| unreachable!());
+    #[cfg(all(hirsel_fault_laws, feature = "testing"))]
+    // SAFETY: this operation pins the context and any handle through the fixture callback.
+    unsafe {
+        crate::fault_fixture::hit(
+            crate::fault_fixture::Point::AfterConnReceive,
+            context,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    received
 }
 
 /// `conn.receive_until`, using the same outcome codes as `conn.try_receive`.

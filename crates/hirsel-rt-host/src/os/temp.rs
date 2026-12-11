@@ -102,6 +102,10 @@ fn append_temp_suffix(buffer: &mut Buffer, suffix: &[u8]) {
 }
 
 fn temp_entropy() -> io::Result<u128> {
+    #[cfg(all(hirsel_fault_laws, feature = "testing"))]
+    if crate::host_fixture::pin_temp_entropy() {
+        return Ok(u128::from_ne_bytes([0xaa; 16]));
+    }
     let mut bytes = [0; 16];
     super::random::fill(bytes.as_mut_ptr(), bytes.len(), 0)?;
     Ok(u128::from_ne_bytes(bytes))

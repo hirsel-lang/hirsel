@@ -13,7 +13,9 @@ mod durability;
 mod wire;
 pub use durability::{Barrier, Identity};
 mod fixture;
-pub use fixture::{FIXTURE_FLAG, Fixture};
+pub use fixture::{
+    FIXTURE_FLAG, Fixture, arm_test_fixture, attach_test_fixture, test_fixture_armed,
+};
 pub use wire::Wire;
 
 const VERSION: [u8; 4] = *b"HFL1";

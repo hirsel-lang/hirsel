@@ -42,8 +42,13 @@ def run(command, *, expected=None, json_output=False):
 
 
 def runner_fixture_sources(work, compiler):
-    hcfg.workspace(work, ["runner", "store", "claim_rule"])
-    source = work / "runner"
+    libraries = work / "libraries"
+    programs = libraries / "programs"
+    programs.mkdir(parents=True)
+    for library in ("core", "std"):
+        (libraries / library).symlink_to(ROOT / "core" / library, target_is_directory=True)
+    hcfg.workspace(programs, ["runner", "store", "claim_rule"])
+    source = programs / "runner"
     declared = hcfg.package(RUNNER, compiler)
     tests = declared["tests"]["sources"]
     existing = declared["sources"]
@@ -52,33 +57,32 @@ def runner_fixture_sources(work, compiler):
         (source / path).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(RUNNER / path, source / path)
     for package in ("store", "claim_rule"):
-        shutil.copytree(RUNNER.parent / package, work / package,
+        shutil.copytree(RUNNER.parent / package, programs / package,
                         ignore=shutil.ignore_patterns(".hirsel-core"))
     manifest_file = source / "hirsel.hcfg"
     sources = ", ".join(f"({json.dumps(path)}, {json.dumps(module)})" for path, module in (tests | existing).items())
-    bindings = []
-    for alias, edge in declared['dependencies'].items():
-        fields = f"package: {json.dumps(edge['package'])}, major: {edge['major']}"
-        caps = ", ".join(cap['case'] for cap in edge['authority'])
-        dep = (f"Path({fields}, path: {json.dumps(edge['path'])}, authority: [{caps}])"
-               if 'path' in edge else f"Toolchain({fields}, authority: [{caps}])")
-        bindings.append(f"({json.dumps(alias)}, {dep})")
-    manifest_file.write_text(f'pkg_v1.Package(name: "runner", version: {json.dumps(declared["version"])}, '
-                             f'charge: ChargeV1, sources: [{sources}], dependencies: [{", ".join(bindings)}])\n')
-    return source
+    # Promote the test sources for the process fixture while keeping the exact
+    # published dependency bindings and authority declared by Runner.
+    manifest = manifest_file.read_text()
+    start = manifest.index("\n    sources: [")
+    dependencies = manifest.index("\n    dependencies: [", start)
+    tests = manifest.index("\n    tests: Some(", dependencies)
+    manifest_file.write_text(manifest[:start] + f"\n    sources: [{sources}]," +
+                             manifest[dependencies:tests] + "\n)\n")
+    return source, libraries
 
 
-def fixture(work, compiler, cc):
-    source = runner_fixture_sources(work, compiler)
+def fixture(work, compiler, cc, runtime):
+    source, libraries = runner_fixture_sources(work, compiler)
     directory = work / "disk"
     directory.mkdir()
     binary = work / "restart"
     run([
         compiler, "build", source, "--entry", "runner@1/runner/l15_process",
-        "--backend", "cranelift", "--libraries", ROOT / "core", "--source-std",
+        "--backend", "cranelift", "--libraries", libraries, "--source-std",
         "--cc", cc, '--set', 'build.root_limit=67108864', "--dir", directory,
         "--grant", "Clock", "--grant", "Random", "--grant", "Telemetry", "--grant", "Tasks", "--grant", NET,
-        "-o", binary,
+        *runtime, "-o", binary,
     ])
     for phase, expected in (("cut", 3), ("recover", 0)):
         trace = run([binary, phase], expected=expected)
@@ -89,12 +93,12 @@ def fixture(work, compiler, cc):
 
 def keyed_claim_rebuild(work, compiler, runtime, engine, cc):
     work.mkdir()
-    source = runner_fixture_sources(work, compiler)
+    source, libraries = runner_fixture_sources(work, compiler)
     directory = work / "disk"
     directory.mkdir()
     command = [
         compiler, "build", source, "--entry", "runner@1/runner/keyed_http_claim_deploy",
-        "--backend", engine, "--libraries", ROOT / "core", "--set", "build.recording=true",
+        "--backend", engine, "--libraries", libraries, "--set", "build.recording=true",
         "--cc", cc, '--set', 'build.root_limit=67108864', "--dir", directory,
         "--grant", "Random", "--grant", "Telemetry", "--grant", "Tasks", "--grant", NET,
     ]
@@ -183,6 +187,14 @@ def expect_wall_reads(name, events, expected):
         raise RuntimeError(f"{name} clock reads {reads}, expected {expected}")
 
 
+def executed_laws(verdict, names):
+    laws = [row for row in verdict["tests"] if not row.get("refusal")]
+    if (not verdict["passed"] or sorted(row["definition"] for row in laws) != sorted(names)
+            or any(row["source"] != "executed" or not row["passed"] for row in laws)):
+        raise RuntimeError(f"expected executed HTTP laws {sorted(names)}: {verdict}")
+    return laws
+
+
 def test_stderr(outputs, test):
     """A test's stderr: never in the JSON report, written by --test-outputs (docs/spec/cli.md)."""
     seed = f".{test['seed']}" if test.get("seed") is not None else ""
@@ -247,23 +259,39 @@ def keyed_replay(compiler, runtime, engine, cc, work):
         for name in sorted(names):
             command.extend(["--exact", name])
         verdict = run(command, json_output=True)
-        passed = {test["definition"] for test in verdict["tests"] if test["passed"]}
-        if not verdict["passed"] or passed != names:
-            raise RuntimeError(f"{engine} keyed replay missing laws: {names - passed}")
-        for test in verdict["tests"]:
+        laws = executed_laws(verdict, names)
+        for test in laws:
             check_keyed_clock(test, test_stderr(work / "test-outputs" / package, test))
-        print(f"{engine} {package} | {len(passed)} keyed replay laws")
+        print(f"{engine} {package} | {len(laws)} keyed replay laws")
     keyed_claim_rebuild(work, compiler, runtime, engine, cc)
+
+
+def delivery_linker(work):
+    obj = work / "trace.o"
+    run([
+        "cc", "-c", "-fPIC", RUNNER / "tests/http_delivery_trace.c",
+        "-I", ROOT / "crates/hirsel-core-rt/include", "-o", obj,
+    ])
+    cc = work / "cc"
+    cc.write_text('#!/bin/sh\nexec cc "$@" ' + shlex.quote(str(obj)) +
+                  " -Wl,--wrap=hirsel_core_os_run_with_sources"
+                  " -Wl,--wrap=hirsel_core_os_run_without_digest"
+                  " -Wl,--wrap=hirsel_core_os_run_with_units\n")
+    cc.chmod(0o755)
+    return cc
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", required=True, type=Path)
+    parser.add_argument("--runtime", type=Path, help="ordinary runtime for an uninstalled compiler")
     parser.add_argument("--keyed-replay", action="store_true")
     parser.add_argument("--record-runtime", type=Path)
     args = parser.parse_args()
     compiler = args.compiler.resolve()
     if args.keyed_replay:
+        if args.runtime:
+            parser.error("--keyed-replay takes --record-runtime")
         runtime = args.record_runtime.resolve() if args.record_runtime else None
         with tempfile.TemporaryDirectory(prefix="hirsel-http-keyed-") as temp:
             cc = keyed_clock_linker(Path(temp))
@@ -275,38 +303,31 @@ def main():
         return
     if args.record_runtime:
         parser.error("--record-runtime requires --keyed-replay")
+    runtime = ["--runtime", args.runtime.resolve()] if args.runtime else []
     with tempfile.TemporaryDirectory(prefix="hirsel-http-l15-") as temp:
         work = Path(temp)
-        obj = work / "trace.o"
-        run([
-            "cc", "-c", "-fPIC", RUNNER / "tests/http_delivery_trace.c",
-            "-I", ROOT / "crates/hirsel-core-rt/include", "-o", obj,
-        ])
-        cc = work / "cc"
-        cc.write_text('#!/bin/sh\nexec cc "$@" ' + shlex.quote(str(obj)) +
-                      " -Wl,--wrap=hirsel_core_os_run_with_sources\n")
-        cc.chmod(0o755)
+        cc = delivery_linker(work)
         verdict = run([
-            compiler, "test", RUNNER, "--backend", "cranelift", "--source-std",
-            "--libraries", ROOT / "core", "--filter", "/test_l15", "--cc", cc, "-j", "4", "--json",
+            compiler, "test", RUNNER, "--backend", "cranelift", "--source-std", *runtime,
+            "--libraries", ROOT / "core", "--filter", "/test_l15", "--cc", cc, "-o", work / "l15-programs", "-j", "4", "--json", "--rerun",
             "--test-outputs", work / "l15-outputs",
         ], expected=3, json_output=True)
-        if (not verdict["passed"] or len(verdict["tests"]) != 1
-                or "L15 body runs: 3\n" not in test_stderr(work / "l15-outputs", verdict["tests"][0])):
+        test, = executed_laws(verdict, {"runner@1/runner/test_l15"})
+        if "L15 body runs: 3\n" not in test_stderr(work / "l15-outputs", test):
             raise RuntimeError(f"L15 trace missing from test verdict {verdict}")
         print("L15 | 3 body runs, bounded expiry and retirement")
         # L17: two equal keyed sends while the first run is parked on a cold
         # read complete one run, and the next key's increment one more.
         joined = run([
-            compiler, "test", RUNNER, "--backend", "cranelift", "--source-std",
-            "--libraries", ROOT / "core", "--filter", "/keyed_http_join_on_cold_read", "--cc", cc, "-j", "4", "--json",
+            compiler, "test", RUNNER, "--backend", "cranelift", "--source-std", *runtime,
+            "--libraries", ROOT / "core", "--filter", "/keyed_http_join_on_cold_read", "--cc", cc, "-o", work / "l17-programs", "-j", "4", "--json", "--rerun",
             "--test-outputs", work / "l17-outputs",
         ], expected=2, json_output=True)
-        if (not joined["passed"] or len(joined["tests"]) != 1
-                or "L15 body runs: 2\n" not in test_stderr(work / "l17-outputs", joined["tests"][0])):
+        test, = executed_laws(joined, {"runner@1/runner/keyed_http_join_on_cold_read"})
+        if "L15 body runs: 2\n" not in test_stderr(work / "l17-outputs", test):
             raise RuntimeError(f"L17 trace missing from test verdict {joined}")
         print("L17 | 2 body runs, one per claim")
-        fixture(work, compiler, cc)
+        fixture(work, compiler, cc, runtime)
 
 
 if __name__ == "__main__":

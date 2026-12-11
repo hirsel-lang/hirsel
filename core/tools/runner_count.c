@@ -5,6 +5,9 @@
 #include "hirsel_core_rt_host.h"
 #include "hirsel_core_rt_tasks.h"
 #include "hirsel_core_rt_sites.h"
+#ifdef HUNG_STEPS
+#include "fault_fixture.h"
+#endif
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,9 +19,13 @@
 // body/publisher/compute-marker observation by attributing their tasks and the
 // marker's channel from native source sites. Count the lease wake on the head inbox.
 static const HirselCoreSourceTable *source_table;
+#ifdef HUNG_STEPS
+static char source_dir[129], runner_dir[129];
+#else
 static const char source_dir[] = SOURCE_MANIFEST_DIR "/";
 #ifdef SOURCE_RUNNER_DIR
 static const char runner_dir[] = SOURCE_RUNNER_DIR "/";
+#endif
 #endif
 static pthread_mutex_t observer_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t head_task, publisher_task, retiring_task;
@@ -99,8 +106,8 @@ static size_t point_line(const uint8_t *points, size_t len, uint32_t ordinal) {
 }
 static FILE *open_source_path(const char *path_data, size_t path_len) {
     const char *prefix = source_dir;
-    size_t prefix_len = path_data[0] == '/' ? 0 : sizeof(source_dir) - 1;
-#ifdef SOURCE_RUNNER_DIR
+    size_t prefix_len = path_data[0] == '/' ? 0 : strlen(source_dir);
+#if defined(SOURCE_RUNNER_DIR) || defined(HUNG_STEPS)
     static const char toolchain_runner[] = "@toolchain/runner@1/";
     static const char module_prefix[] = "@module/";
     if (path_len > sizeof(toolchain_runner) - 1
@@ -119,14 +126,18 @@ static FILE *open_source_path(const char *path_data, size_t path_len) {
             }
         }
         prefix = runner_dir;
-        prefix_len = sizeof(runner_dir) - 1;
+        prefix_len = strlen(runner_dir);
     }
 #endif
     char filename[prefix_len + path_len + 1];
     memcpy(filename, prefix, prefix_len);
     memcpy(filename + prefix_len, path_data, path_len);
     filename[prefix_len + path_len] = '\0';
-    return fopen(filename, "rb");
+    FILE *source = fopen(filename, "rb");
+#ifdef HUNG_STEPS
+    if (!source) perror(filename);
+#endif
+    return source;
 }
 // A release ELF link passes the linked form (source_positions.rs): files_len
 // is LINKED_TABLE and files points at a header of tag, table bytes and points
@@ -253,9 +264,27 @@ static int item_named(uint64_t site, const char *name) {
     pthread_mutex_unlock(&observer_lock);
     return matched;
 }
+#ifdef HUNG_STEPS
+static void site_point(uint8_t kind, uint64_t site, bool entering) {
+    switch (kind) {
+    case FAULT_SPAWN_SITE:
+        publisher_spawn = entering && item_named(site, "start_publisher_with_staging");
+        break;
+    case FAULT_CHANNEL_SITE:
+        if (!entering) creating_channel = NULL;
+        else if (item_named(site, "answer")) creating_channel = &marker_channel;
+        else if (item_named(site, "tally") || item_named(site, "hung")) creating_channel = &body_channel;
+        else if (item_named(site, "calls_inbox")) creating_channel = &head_channel;
+        break;
+    case FAULT_FINALIZER_SITE:
+        finalizing += entering ? 1 : -1;
+        break;
+    }
+}
+#else
 extern HirselCoreSpawn __real_hirsel_core_spawn(HirselCoreContext *, uint64_t, uint64_t, void *, HirselCoreTaskBody, HirselCoreTaskLayout, uint64_t);
 HirselCoreSpawn __wrap_hirsel_core_spawn(HirselCoreContext *ctx, uint64_t tasks, uint64_t bytes, void *input, HirselCoreTaskBody body, HirselCoreTaskLayout layout, uint64_t site) {
-    publisher_spawn = item_named(site, "start_publisher");
+    publisher_spawn = item_named(site, "start_publisher_with_staging");
 #if defined(READY_BEFORE_ACCEPT) || defined(LAG_ADMISSION)
     place_spawn = item_named(site, "try_start_managed");
 #endif
@@ -309,6 +338,7 @@ HirselCoreTransfer __wrap_hirsel_core_send(HirselCoreContext *ctx, HirselCoreCha
     return sent;
 }
 #endif
+#endif
 static uint64_t try_sends;
 #ifdef HUNG_STEPS
 static struct { uint64_t object, task, count, first; int marker, retirement; } senders[4];
@@ -332,6 +362,8 @@ static void finish_hung(void) {
         senders[body].task != slice_task || senders[marker].task == slice_task ||
         senders[marker].first >= senders[told].first ||
         slice_at >= senders[told].first || senders[told].first >= senders[retirement].first) {
+        fprintf(stderr, "runner_count: %zu senders, %llu slices, body %zu, marker %zu, publisher %zu, retirement %zu\n",
+                sender_count, (unsigned long long)slices, body, marker, told, retirement);
         bad_hung = 1;
         return;
     }
@@ -466,6 +498,8 @@ static uint8_t run_counted(const HirselCoreOsConfig *input, const HirselCoreSour
 #elif defined(HUNG_STEPS)
     if (status) return status;
     if (observed) finish_hung();
+    if (bad_hung || hung_laws != 2)
+        fprintf(stderr, "runner_count: %d of 2 hung runs met the send and slice oracle\n", hung_laws);
     return !bad_hung && hung_laws == 2 ? 0 : 105;
 #else
     dprintf(2, "runner_count: try_send %llu, want %llu\n", (unsigned long long)try_sends,
@@ -474,6 +508,30 @@ static uint8_t run_counted(const HirselCoreOsConfig *input, const HirselCoreSour
     return try_sends == TRY_SENDS ? 0 : 105;
 #endif
 }
+#ifdef HUNG_STEPS
+static bool source_prefix(HirselCoreView input, char *out, size_t capacity) {
+    if (!input.len || input.len > capacity - 2 || input.data[0] != '/') return false;
+    memcpy(out, input.data, input.len);
+    out[input.len] = '/';
+    out[input.len + 1] = '\0';
+    return true;
+}
+
+uint8_t hirsel_fault_law_fixture_start(const HirselCoreOsConfig *input,
+    const HirselCoreView *names, const HirselCoreSourceTable *sources, HirselCoreEntry entry, bool units, HirselFaultRun next, void *next_state) {
+    (void)next;
+    (void)next_state;
+    (void)names;
+    if (input->args_len != 2 ||
+        !source_prefix(input->args[0], source_dir, sizeof source_dir) ||
+        !source_prefix(input->args[1], runner_dir, sizeof runner_dir) ||
+        !hirsel_fault_law_site_points(site_point)) return 120;
+    HirselCoreOsConfig cfg = *input;
+    cfg.args = NULL;
+    cfg.args_len = 0;
+    return run_counted(&cfg, sources, entry, units);
+}
+#else
 uint8_t __wrap_hirsel_core_os_run_with_sources(const HirselCoreOsConfig *input,
     const HirselCoreView *names, const HirselCoreSourceTable *sources, HirselCoreEntry entry) {
     (void)names;
@@ -485,3 +543,4 @@ uint8_t __wrap_hirsel_core_os_run_with_units(const HirselCoreOsConfig *input,
     (void)names; (void)omit_digest;
     return run_counted(input, sources, entry, 1);
 }
+#endif

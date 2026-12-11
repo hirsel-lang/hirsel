@@ -576,7 +576,10 @@ static uint8_t run_crash(const HirselCoreOsConfig *input,HirselCoreEntry entry,i
 }
 
 uint8_t hirsel_fault_law_fixture_start(const HirselCoreOsConfig *input,
-    const HirselCoreSourceTable *sources,HirselCoreEntry entry,bool units) {
+    const HirselCoreView *names,const HirselCoreSourceTable *sources,HirselCoreEntry entry,bool units, HirselFaultRun next, void *next_state) {
+    (void)next;
+    (void)next_state;
+    (void)names;
     (void)sources;
     if(!hirsel_fault_law_task_points(task_point)) abort();
     return run_crash(input,entry,units);

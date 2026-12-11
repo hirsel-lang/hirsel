@@ -109,7 +109,11 @@ pub unsafe extern "C" fn hirsel_core_channel_new(
             size_of::<Channel>(),
             Channel,
         );
+        #[cfg(all(hirsel_fault_laws, feature = "testing"))]
+        crate::fault_fixture::at_site(crate::fault_fixture::Site::Channel, site, true);
         tasks::event(tasks::SENDERS, id, 1);
+        #[cfg(all(hirsel_fault_laws, feature = "testing"))]
+        crate::fault_fixture::at_site(crate::fault_fixture::Site::Channel, site, false);
         New {
             sender: channel,
             receiver: channel,
@@ -271,18 +275,18 @@ pub unsafe extern "C" fn hirsel_core_send(
         )
     };
     // SAFETY: sender and pending input are pinned by the suspended caller.
-    unsafe {
+    let sent = unsafe {
         loop {
             tasks::before_commit();
             if tasks::check_cancel(context, site) != 0 {
-                return Transfer {
+                break Transfer {
                     transferred: false,
                     status: 1,
                 };
             }
             match publish(channel, value) {
                 0 => {
-                    return Transfer {
+                    break Transfer {
                         transferred: true,
                         status: 0,
                     };
@@ -293,7 +297,7 @@ pub unsafe extern "C" fn hirsel_core_send(
                         (*channel).id,
                         hirsel_core_layout::event::CHANNEL_CLOSED,
                     );
-                    return Transfer {
+                    break Transfer {
                         transferred: false,
                         status: 0,
                     };
@@ -305,7 +309,18 @@ pub unsafe extern "C" fn hirsel_core_send(
                 ),
             }
         }
-    }
+    };
+    #[cfg(all(hirsel_fault_laws, feature = "testing"))]
+    // SAFETY: this operation pins the context and any handle through the fixture callback.
+    unsafe {
+        crate::fault_fixture::hit(
+            crate::fault_fixture::Point::AfterChannelSend,
+            context,
+            std::ptr::null_mut(),
+            u8::from(!sent.transferred && sent.status == 1),
+        )
+    };
+    sent
 }
 /// Take the front item into `destination`, or return false when the queue is empty.
 /// A free slot can let any sender on this channel publish. Wake them in park
@@ -373,7 +388,19 @@ pub unsafe extern "C" fn hirsel_core_receive(
         )
     };
     // SAFETY: forwarded.
-    unsafe { receive::<false>(context, ptr::null_mut(), channel, destination, site) }
+    let received =
+        unsafe { receive::<false>(context, ptr::null_mut(), channel, destination, site) };
+    #[cfg(all(hirsel_fault_laws, feature = "testing"))]
+    // SAFETY: this operation pins the context and any handle through the fixture callback.
+    unsafe {
+        crate::fault_fixture::hit(
+            crate::fault_fixture::Point::AfterChannelReceive,
+            context,
+            std::ptr::null_mut(),
+            u8::from(!received.transferred && received.status == 1),
+        )
+    };
+    received
 }
 
 /// `hirsel_core_receive` that may park with the stack given back

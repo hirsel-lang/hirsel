@@ -20,6 +20,8 @@ pub mod exec;
 pub mod exec_runtime;
 pub mod host;
 pub mod host_file;
+#[cfg(all(hirsel_fault_laws, feature = "testing"))]
+mod host_fixture;
 pub mod host_ops;
 pub mod media;
 pub mod net;

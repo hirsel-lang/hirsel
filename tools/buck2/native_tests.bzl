@@ -18,6 +18,11 @@ def hirsel_core_driver_native_test(name, data, case_filter = "native::tests::", 
             "HIRSEL_CORE_RT_PROF_RECORD_ARCHIVE": "//:hirsel-core-rt-prof-record-archives[x86_64]",
             "HIRSEL_PROF_HELPER": "//:hirsel-prof-bin-hirsel-prof",
         }
+        if case_filter in ["native::tests::", "native::tests::provider_m3::"] and owner == "hirsel-core-driver":
+            files_env["HIRSEL_PROVIDER_M3_RUNTIME"] = "//:core-provider-m3-runtime"
+            files_env["HIRSEL_FAULT_LINK_KIT"] = "//tools/buck2/native-toolchain:kit"
+        if case_filter == "native::tests::" and owner == "hirsel-core-driver":
+            files_env["HIRSEL_RL8_RUNTIME"] = "//:core-rl8-runtime"
         if case_filter == "native::tests::":
             files_env["HIRSEL_CORE_RT_OBSERVED_RECORD_ARCHIVE"] = "//:hirsel-core-rt-observed-record-archives[x86_64]"
             files_env["HIRSEL_CORE_RT_SCRIPTED_ARCHIVE"] = "//:core-scripted-runtime-pic"

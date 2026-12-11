@@ -312,6 +312,24 @@ def runtime_fixtures(out, call, Raw, fixture_deps, runtime_deps):
     out.append("\n" + call("hirsel_pic_staticlib", name="core-driver-runtime-pic", library=":hirsel-core-rt-native-host"))
     out.append("\n" + call("hirsel_pic_staticlib", name="core-driver-fault-runtime-pic",
                            library=":hirsel-core-rt-native-host", fault_laws=True))
+    for name, runtime, fixture in (
+        ("core-provider-m3-runtime", "hirsel-core-rt-native-fixture-native-host", "provider_m3.c"),
+        ("core-rl8-runtime", "hirsel-core-rt-record-native-fixture", "recording_rl8.c"),
+    ):
+        out.append("\n" + call("hirsel_pic_staticlib", name=name, library=":" + runtime, fault_laws=True,
+                               fixture="crates/hirsel-driver-tests/tests/native_laws/" + fixture))
+    out.append("\n" + call("hirsel_pic_staticlib", name="core-runner-hung-runtime",
+                           library=":hirsel-core-rt-native-fixture-native-host", fault_laws=True,
+                           fixture="core/tools/runner_count.c",
+                           fixture_flags=["-DTRY_SENDS=0", "-DHUNG_STEPS=65538", "-DHUNG_TOLDS=3"]))
+    for name, fixture, runtime in (
+        ("std-host", "std_host.c", "hirsel-core-rt-native-fixture-native-host"),
+        ("std-host-record", "std_host.c", "hirsel-core-rt-record-native-fixture"),
+        ("std-schedule", "std_schedule.c", "hirsel-core-rt-native-fixture-native-host"),
+    ):
+        out.append("\n" + call("hirsel_core_runtime_archives", name=f"core-{name}-runtime", library=":" + runtime,
+                               archive_name="libhirsel_core_rt.a", role="program", shipped=False, fault_laws=True,
+                               fixture="core/tools/" + fixture))
     out.append("\n" + call("hirsel_core_runtime_archives", name="core-disk-fault-runtime-archives",
                            library=":hirsel-core-rt-standalone-native-host",
                            archive_name="libhirsel_core_rt.a", role="program", shipped=False, fault_laws=True))

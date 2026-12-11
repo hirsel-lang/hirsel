@@ -12,6 +12,8 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
+import shutil
 import subprocess
 import tempfile
 import time
@@ -370,3 +372,31 @@ def front_part(args, part):
         if not r['passed']:
             print('FAIL', json.dumps(r)[:4000])
     return int(not rows or any(not r['passed'] for r in rows))
+
+
+def c_compiler(args):
+    return args.cc or (Path(os.environ['LLVM_SYS_231_PREFIX']) / 'bin/clang'
+                       if 'LLVM_SYS_231_PREFIX' in os.environ else Path(shutil.which('cc')))
+
+
+def counting_cc(args, root, inputs_path, name, want=0, placement=None):
+    """A --cc wrapper that links core/tools/runner_count.c as the program's event sink."""
+    cc = c_compiler(args)
+    work = inputs_path.parent.absolute()
+    support = work / f'count_{name}.o'
+    run_case(f'{name}:observer', 'cc', [str(cc), '-c', '-fPIC', str(root / 'core/tools/runner_count.c'),
+                    '-I' + str(root / 'crates/hirsel-core-rt/include'), f'-DTRY_SENDS={want or 0}',
+                    f'-DSOURCE_MANIFEST_DIR={json.dumps(str(work), ensure_ascii=False)}',
+                    f'-DSOURCE_RUNNER_DIR={json.dumps(str((root / "core/programs/runner").resolve()), ensure_ascii=False)}',
+                    *([f'-D{placement}'] if placement else []),
+                    *(['-DSHARED_VIEW_ONCE'] if name == 'shared_view_once' else []),
+                    '-o', str(support)], check=True)
+    wrapper = work / f'count_{name}-cc'
+    wrapped = ['os_run_with_sources', 'os_run_with_units', 'spawn', 'channel_new',
+               'finalizer_begin', 'finalizer_end']
+    if placement:
+        wrapped.append('send')
+    wrapper.write_text('#!/bin/sh\nexec ' + shlex.quote(str(cc)) + ' "$@" '
+                       + shlex.quote(str(support)) + ''.join(' -Wl,--wrap=hirsel_core_' + fn for fn in wrapped) + '\n')
+    wrapper.chmod(0o755)
+    return wrapper

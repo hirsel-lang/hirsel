@@ -63,6 +63,13 @@ RUNNER_R0_SPLITS = (
     ),
 )
 
+RUNNER_HUNG_ENV = {
+    "HIRSEL_RUNNER_HUNG_RUNTIME": "//:core-runner-hung-runtime",
+    "HIRSEL_FAULT_TEST_COMPILER": "//:hirsel-cli-fault-laws",
+    "HIRSEL_FAULT_LINK_KIT": "//tools/buck2/native-toolchain:kit",
+    "HIRSEL_FAULT_PLACES_HARNESS": "//:toolchain-helpers[places_harness]",
+}
+
 RUNNER_R1_SPLITS = (
     ("core-runner-r1-admission-state", "r1-admission-state", (), False, True, True, {}, ()),
     ("core-runner-r1-admission-durable", "r1-admission-durable", (), False, False, True, {}, ()),
@@ -77,12 +84,11 @@ RUNNER_R1_SPLITS = (
     ),
     ("core-runner-r1-calls-persistent", "r1-calls-persistent", ("evaluator", "cranelift"), True, True, True,
      {"HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic"}, ()),
-    ("core-runner-r1-calls-counts-cranelift", "r1-calls-counts", ("cranelift",), False, True, False,
-     {"HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic",
-      "HIRSEL_CORE_RT_SCRIPTED_ARCHIVE": "//:core-scripted-runtime-pic"}, ()),
+    ("core-runner-r1-calls-counts-cranelift", "r1-calls-counts", ("cranelift",), False, False, False,
+     {**RUNNER_PLACES_ENV, **RUNNER_HUNG_ENV}, ()),
     *(
         (f"core-runner-r1-calls-{slug}-llvm", "r1-calls-counts", ("llvm",), False, False, False,
-         {**RUNNER_PLACES_ENV, "HIRSEL_CORE_RT_SCRIPTED_ARCHIVE": "//:core-scripted-runtime-pic"},
+         {**RUNNER_PLACES_ENV, **(RUNNER_HUNG_ENV if slug == "deadline-hung" else {})},
          ("--case", law))
         for slug, law in (("runs-once", "calls_runs_once"), ("deadline-hung", "calls_deadline_hung"))
     ),

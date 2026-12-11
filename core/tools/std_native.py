@@ -14,7 +14,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shlex
 import shutil
 import socket
 import ssl
@@ -796,8 +795,7 @@ def run(root, compiler, runtime, contracts, engines, output, owners, cc=None, ti
                             environment.pop(name.encode(), None)
                         else:
                             environment[name.encode()] = value
-                linker = cc
-                scripts = []
+                fault = None
                 if simulated:
                     command.extend(['--grant', 'Tasks'])
                 elif network_case(case):
@@ -806,41 +804,24 @@ def run(root, compiler, runtime, contracts, engines, output, owners, cc=None, ti
                     grant = f'Net=UnixRoot parity {host};UnixBind parity packet;UnixSend parity packet'
                     command.extend(['--grant', grant, '--grant', 'Tasks'])
                 if case.first_write is not None:
-                    wrapped = ['hirsel_core_host_op' if case.host_op else 'hirsel_core_host_io']
-                    if case.host_op == 119:
-                        wrapped.extend(['hirsel_core_host_rename', 'getrandom'])
-                    scripts.append(('std_host.c', [f'-DFIRST={case.first_write}', f'-DFIRST_OP={case.host_op}'],
-                                    wrapped))
-                if (releases := case.arc_releases_after_capacity) is not None:
-                    command.append('--rerun')
-                    scripts.append(('std_schedule.c', [f'-DARC_RELEASES_AFTER_CAPACITY={len(releases)}'],
-                                    ['hirsel_core_os_run_with_sources']))
+                    fault = [str(case.host_op), str(case.first_write)]
+                    fault_runtime = os.environ.get('HIRSEL_STD_HOST_RECORD_RUNTIME' if replay else 'HIRSEL_STD_HOST_RUNTIME')
+                elif (releases := case.arc_releases_after_capacity) is not None:
+                    fault = ['0', str(len(releases))]
+                    fault_runtime = schedule_runtime or os.environ.get('HIRSEL_STD_SCHEDULE_RUNTIME')
                 elif case.schedule:
                     seeds, most = case.schedule
-                    if schedule_runtime is not None:
-                        command[command.index('--runtime') + 1] = str(schedule_runtime)
-                    scripts.append(('std_schedule.c', [f'-DSEEDS={seeds}'] + ([f'-DMAX_EVENTS={most}u'] if most is not None else []),
-                                    ['hirsel_core_os_run_with_sources']))
-                if scripts:
-                    (scratch / 'bin').mkdir()
-                    linker = scratch / 'bin/scripted-cc'
-                    actual = str(cc or Path(shutil.which('cc')))
-                    # Prebuilt objects: the direct-link recipe keeps an existing support
-                    # object for every C driver, while an appended source is recovered only
-                    # from clang's -cc1 lines, never gcc's (the aarch64 cross driver).
-                    extra = []
-                    for source, defines, wrapped in scripts:
-                        support = scratch / source.replace('.c', '.o')
-                        built = progress.run([actual, '-c', '-fPIC', str(root / 'core/tools' / source),
-                                                '-I' + str(root / 'crates/hirsel-core-rt/include'),
-                                                *defines, '-o', str(support)], capture_output=True)
-                        if built.returncode:
-                            raise RuntimeError(f'{source}: {built.stderr.decode()}')
-                        extra += [shlex.quote(str(support)), *['-Wl,--wrap=' + symbol for symbol in wrapped]]
-                    linker.write_text('#!/bin/sh\nexec ' + shlex.quote(actual) + ' \"$@\" ' + ' '.join(extra) + '\n')
-                    linker.chmod(0o755)
-                if linker:
-                    command.extend(['--cc', str(linker)])
+                    fault = [str(seeds), str(most if most is not None else (1 << 64) - 1)]
+                    fault_runtime = schedule_runtime or os.environ.get('HIRSEL_STD_SCHEDULE_RUNTIME')
+                if fault is not None:
+                    from store_crash_tests import fixture_compiler
+
+                    if operation != 'test' or not fault_runtime:
+                        raise ValueError(f'{case.call}: requires its private test compiler and runtime')
+                    command[0] = str(fixture_compiler(work / 'fault-install', runtime, target=target))
+                    command[command.index('--runtime') + 1] = str(Path(fault_runtime).resolve())
+                if cc and fault is None:
+                    command.extend(['--cc', str(cc)])
                 if case.argv is not None:
                     command.extend(['--', *case.argv])
                 if metering:
@@ -855,8 +836,17 @@ def run(root, compiler, runtime, contracts, engines, output, owners, cc=None, ti
                         path.write_bytes(b'')
                     command = ['/bin/sh', '-ec', 'exec 3>"$1" 4>"$2"; shift 2; exec "$@"',
                                'hirsel-run', *map(str, guest_paths), *command]
-                result = progress.run(command, cwd=host, capture_output=True, env=environment,
-                                      on_start=client.set_result if https else None)
+                def execute(env, on_start=None):
+                    if fault is None:
+                        return progress.run(command, cwd=host, capture_output=True, env=env, on_start=on_start)
+                    from store_crash_tests import qualify_fixture_image, run_fixture
+
+                    result = run_fixture([command[0], *fault], test=command[1:], launch=progress.run,
+                                         cwd=host, capture_output=True, env=env)
+                    qualify_fixture_image(scratch / 'programs', count=2 if replay else 1)
+                    return result
+
+                result = execute(environment, client.set_result if https else None)
                 if operation == 'run':
                     guest_output = tuple(path.read_bytes() for path in guest_paths)
                 if metering:
@@ -870,7 +860,7 @@ def run(root, compiler, runtime, contracts, engines, output, owners, cc=None, ti
                     for name, value in case.run_env if row['cause'] is None else ():
                         test_environment = {**(os.environb if environment is None else environment),
                                             os.fsencode(name): os.fsencode(value)}
-                        again = progress.run(command, cwd=host, capture_output=True, env=test_environment)
+                        again = execute(test_environment)
                         _, cause = test_observation(case, again, entry, test_outputs, engine=engine, replay=replay)
                         if cause:
                             row['cause'] = f'with {name}={value}: {cause}'

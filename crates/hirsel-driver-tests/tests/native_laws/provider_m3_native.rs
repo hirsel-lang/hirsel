@@ -36,42 +36,18 @@ mod provider_m3 {
         let product = Driver::new(hirsel_compiler_id::IDENTITY)
             .check(request, &mut Meter::new(false))
             .unwrap();
-        let cc = PathBuf::from(std::env::var_os("LLVM_SYS_231_PREFIX").unwrap()).join("bin/clang");
-        let c = dir.path().join("provider.c");
-        std::fs::write(&c, include_str!("provider_m3.c")).unwrap();
-        let object = dir.path().join("provider.o");
-        command(
-            Command::new(&cc)
-                .args(["-c", "-I"])
-                .arg(root.join("crates/hirsel-core-rt/include"))
-                .arg(&c)
-                .arg("-o")
-                .arg(&object),
-        )
-        .unwrap();
         let mut options = native_options(backend, dir.path());
-        let (runtime, linker) = with_link_wrappers(
-            dir.path(),
-            "cc",
-            &options.runtime,
-            &object,
-            &[
-                "hirsel_core_os_run_with_sources",
-                "hirsel_core_spawn",
-                "hirsel_core_receive",
-                "hirsel_core_send",
-                "hirsel_core_cancel",
-                "hirsel_core_host_io",
-                "hirsel_core_host_clock",
-                "hirsel_core_host_op",
-            ],
+        options.runtime = root.join(
+            std::env::var_os("HIRSEL_PROVIDER_M3_RUNTIME").expect("private provider M3 runtime"),
         );
-        options.runtime = runtime;
-        options.link = crate::native::Link::Driver(linker);
+        options.link = fault_fixture::installed_link(dir.path());
+        options.standalone = true;
+        options.debug_lines = matches!(backend, Backend::Cranelift);
         options.root_limit = 1 << 20;
         options.grant_mask = (1 << 3) | (1 << 9) | (1 << 10);
         let entry = DefPath::from_full("app@1/main/main").unwrap();
         let built = product.build(&entry, &options).unwrap();
+        fault_fixture::qualify_link(&built.executable);
         for case in [
             "read",
             "errors",
@@ -102,7 +78,11 @@ mod provider_m3 {
             "s0-sleep-wrapper",
             "s0-deliver",
         ] {
-            let output = bounded_output(Command::new(&built.executable).arg(case));
+            let output = fault_fixture::run(
+                &mut Command::new(&built.executable),
+                &[case],
+                bounded_output,
+            );
             assert_eq!(
                 output.status.code(),
                 Some(0),
@@ -120,7 +100,11 @@ mod provider_m3 {
         // at install, before main, with the named FAIL-15 stop.
         for callback in 0..5 {
             let case = format!("s0-null-{callback}");
-            let output = bounded_output(Command::new(&built.executable).arg(&case));
+            let output = fault_fixture::run(
+                &mut Command::new(&built.executable),
+                &[&case],
+                bounded_output,
+            );
             assert_eq!(output.status.code(), Some(102), "{case}: {output:?}");
             assert!(output.stdout.is_empty(), "{case}: {output:?}");
             assert_eq!(output.stderr, b"run stop: Provider\n", "{case}");
@@ -154,10 +138,14 @@ pub fn main(out: Stdout, err: Stderr) -> Result[(), WriteError] waits {
             .check(request, &mut Meter::new(false))
             .unwrap();
         let mut options = native_options(backend, dir.path());
+        options.link = fault_fixture::installed_link(dir.path());
+        options.standalone = true;
+        options.debug_lines = matches!(backend, Backend::Cranelift);
         options.grant_mask = (1 << 4) | (1 << 5);
         let built = product
             .build(&DefPath::from_full("app@1/main/main").unwrap(), &options)
             .unwrap();
+        fault_fixture::qualify_link(&built.executable);
         let mut command = Command::new(built.executable);
         // SAFETY: close only this child's stdout after fork, before exec.
         unsafe {

@@ -672,6 +672,31 @@ unsafe fn run_recording<const UNITS: bool>(
     revision: *const [u8; 32],
     build: *const [u8; 32],
 ) -> u8 {
+    let launch = |input| {
+        // SAFETY: the entry pins these operands for the entire recording.
+        unsafe {
+            run_recording_config::<UNITS>(input, names, sources, entry, identity, revision, build)
+        }
+    };
+    #[cfg(all(hirsel_fault_laws, feature = "testing"))]
+    // SAFETY: the launcher pins the configuration and entry operands through startup.
+    if let Some(status) =
+        unsafe { entry::fixture::start(input, names, sources, entry, UNITS, launch) }
+    {
+        return status;
+    }
+    launch(input)
+}
+
+unsafe fn run_recording_config<const UNITS: bool>(
+    input: *const OsConfig,
+    names: *const View,
+    sources: *const SourceTable,
+    entry: Entry,
+    identity: *const libc::c_char,
+    revision: *const [u8; 32],
+    build: *const [u8; 32],
+) -> u8 {
     // SAFETY: process startup is single-threaded before any task or grant snapshot.
     unsafe {
         let replay = pinned_replay(&*input);
