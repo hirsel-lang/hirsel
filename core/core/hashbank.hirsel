@@ -8,7 +8,11 @@ const RADIX: u64 = 1u64 << RADIX_BITS
 
 const ZERO_NARROW: Inline[u32, 256] = [0u32; 256]
 
+const ZERO_NARROW_ENTRIES: Inline[u32, 512] = [0u32; 512]
+
 const ZERO_WIDE: Inline[u64, 256] = [0u64; 256]
+
+const ZERO_WIDE_ENTRIES: Inline[u64, 512] = [0u64; 512]
 
 pub opaque type Bank: shareable + send =
     EmptyBank
@@ -34,10 +38,11 @@ type FlatRows: shareable + send {
 // key hash that an index of this width can select a bucket with, and a link
 // of zero ends a chain. In a table, bucket `b` and row `r + 1` are slot
 // `b % 256` and `r % 256` of groups `b / 256` and `r / 256`.
+// `entries` interleaves `[hash, link]` per slot so checking a row's hash and
+// following its chain link stay on one cache line with identical group size.
 type Group[I: plain + shareable + send]: shareable + send {
     buckets: Inline[I, 256],
-    links: Inline[I, 256],
-    hashes: Inline[I, 256]
+    entries: Inline[I, 512]
 }
 
 // A dense radix vector of groups. A version owns one root, and an edit copies
@@ -265,7 +270,7 @@ fn copy_node[I: integer + plain + shareable + send](
     let renewed: Node[I] = match node {
         Leaf(group) => {
             made[0] += 1
-            Leaf(arc.new(Group(buckets: group.buckets, links: group.links, hashes: group.hashes)))
+            Leaf(arc.new(Group(buckets: group.buckets, entries: group.entries)))
         },
         Branch(children) => {
             made[1] += 1
@@ -303,11 +308,11 @@ fn put_node[I: integer + plain + shareable + send](
                                         group.buckets[slot] = int.truncate(value)
                                     },
                                     Link(next) => {
-                                        group.links[slot] = int.truncate(next)
+                                        group.entries[2 * slot + 1] = int.truncate(next)
                                     },
                                     Row(next, hash) => {
-                                        group.links[slot] = int.truncate(next)
-                                        group.hashes[slot] = int.truncate(hash)
+                                        group.entries[2 * slot] = int.truncate(hash)
+                                        group.entries[2 * slot + 1] = int.truncate(next)
                                     },
                                 }
                             },
@@ -355,9 +360,7 @@ fn path[I: integer + plain + shareable + send](
 ) -> Arc[Node[I]] {
     if levels == 0 {
         made[0] += 1
-        return arc
-            .new(Leaf(arc
-            .new(Group(buckets: zero.buckets, links: zero.links, hashes: zero.hashes))))
+        return arc.new(Leaf(arc.new(Group(buckets: zero.buckets, entries: zero.entries))))
     }
     made[1] += 1
     let mut kids: List[Arc[Node[I]]] = list.with_capacity(RADIX)
@@ -587,13 +590,14 @@ fn cell[I: integer + plain + shareable + send](rows: Rows[I], column: u64, at: u
             lift(flat.hashes[at])
         },
         Tree(table) => {
-            let group = group_at(table, at / GROUP)
+            let group = group_at(table, at >> 8)
+            let slot = at & 255
             if column == 0 {
-                lift(group.buckets[at % GROUP])
+                lift(group.buckets[slot])
             } else if column == 1 {
-                lift(group.links[at % GROUP])
+                lift(group.entries[2 * slot + 1])
             } else {
-                lift(group.hashes[at % GROUP])
+                lift(group.entries[2 * slot])
             }
         },
     }
@@ -787,12 +791,12 @@ fn snapshot[I: integer + plain + shareable + send](table: Table[I]) -> Table[I] 
 
 // A table whose one group holds the 256 rows of full lists.
 fn grown[I: integer + plain + shareable + send](flat: FlatRows, zero: Group[I]) -> Table[I] {
-    let mut group = Group(buckets: zero.buckets, links: zero.links, hashes: zero.hashes)
+    let mut group = Group(buckets: zero.buckets, entries: zero.entries)
     let mut at = 0u64
     while at < GROUP {
         group.buckets[at] = lower(lift(flat.buckets[at]))
-        group.links[at] = lower(lift(flat.links[at]))
-        group.hashes[at] = lower(lift(flat.hashes[at]))
+        group.entries[2 * at] = lower(lift(flat.hashes[at]))
+        group.entries[2 * at + 1] = lower(lift(flat.links[at]))
         at += 1
     }
     let mut table = new_table(zero.buckets[0u64])
@@ -813,8 +817,8 @@ fn shrunk[I: integer + plain + shareable + send](table: Table[I]) -> FlatRows {
         let mut at = 0u64
         while at < held {
             flat.buckets[at] = lower(lift(group.buckets[at]))
-            flat.links[at] = lower(lift(group.links[at]))
-            flat.hashes[at] = lower(lift(group.hashes[at]))
+            flat.hashes[at] = lower(lift(group.entries[2 * at]))
+            flat.links[at] = lower(lift(group.entries[2 * at + 1]))
             at += 1
         }
     }
@@ -875,11 +879,11 @@ fn finish[I: integer + plain + shareable + send](
 }
 
 fn narrow_zero() -> Group[u32] noalloc {
-    Group(buckets: ZERO_NARROW, links: ZERO_NARROW, hashes: ZERO_NARROW)
+    Group(buckets: ZERO_NARROW, entries: ZERO_NARROW_ENTRIES)
 }
 
 fn wide_zero() -> Group[u64] noalloc {
-    Group(buckets: ZERO_WIDE, links: ZERO_WIDE, hashes: ZERO_WIDE)
+    Group(buckets: ZERO_WIDE, entries: ZERO_WIDE_ENTRIES)
 }
 
 fn sealed_narrow(take rows: Rows[u32]) -> Bank {
@@ -962,17 +966,136 @@ pub fn seal(take pending: Draft) -> Bank {
 
 // ---- Lookup -------------------------------------------------------------
 
-fn table_holds[I: integer + plain + shareable + send](table: Table[I], hash: u64) -> bool noalloc {
-    let narrowed: I = int.truncate(hash)
+fn read_node_fast[I: integer + plain + shareable + send](
+    root: Arc[Node[I]],
+    height: u64,
+    shift: u64,
+    index: u64,
+) -> View[Group[I]] in root noalloc {
+    if height == 2 {
+        match root {
+            Branch(kids) => match view kids[(index >> 4) & 15] {
+                Branch(g1) => match view g1[index & 15] {
+                    Leaf(group) => return view group,
+                    Branch(_) => fail("bank table has no group"),
+                },
+                Leaf(_) => fail("bank table has no group"),
+            },
+            Leaf(_) => fail("bank table has no group"),
+        }
+    }
+    if height == 1 {
+        match root {
+            Branch(kids) => match view kids[index & 15] {
+                Leaf(group) => return view group,
+                Branch(_) => fail("bank table has no group"),
+            },
+            Leaf(_) => fail("bank table has no group"),
+        }
+    }
+    if height == 3 {
+        match root {
+            Branch(kids) => match view kids[(index >> 8) & 15] {
+                Branch(g1) => match view g1[(index >> 4) & 15] {
+                    Branch(g2) => match view g2[index & 15] {
+                        Leaf(group) => return view group,
+                        Branch(_) => fail("bank table has no group"),
+                    },
+                    Leaf(_) => fail("bank table has no group"),
+                },
+                Leaf(_) => fail("bank table has no group"),
+            },
+            Leaf(_) => fail("bank table has no group"),
+        }
+    }
+    if height == 0 {
+        match root {
+            Leaf(group) => return view group,
+            Branch(_) => fail("bank table has no group"),
+        }
+    }
+    read_node(root, shift, index)
+}
+
+fn narrow_holds(table: Table[u32], hash: u64) -> bool noalloc {
+    let Some(root) = view table.root else {
+        return false
+    }
+    let narrowed: u32 = int.truncate(hash)
     let bucket = bucket_of(hash, table.rows)
-    let mut row: u64 = int.unsigned_abs(group_at(table, bucket / GROUP).buckets[bucket % GROUP])
+    let height = table.height
+    let shift = if height > 1 {
+        (height - 1) * RADIX_BITS
+    } else {
+        0u64
+    }
+    let bgroup = bucket >> 8
+    let first = read_node_fast(root, height, shift, bgroup)
+    let mut row: u64 = int.widen(first.buckets[bucket & 255])
+    if row == 0 {
+        return false
+    }
+    let at0 = row - 1
+    let g0 = at0 >> 8
+    let s0 = (at0 & 255) << 1
+    let g0_ref = if g0 == bgroup {
+        first
+    } else {
+        read_node_fast(root, height, shift, g0)
+    }
+    if g0_ref.entries[s0] == narrowed {
+        return true
+    }
+    row = int.widen(g0_ref.entries[s0 + 1])
     while row != 0 {
         let at = row - 1
-        let group = group_at(table, at / GROUP)
-        if group.hashes[at % GROUP] == narrowed {
+        let group = read_node_fast(root, height, shift, at >> 8)
+        let s = (at & 255) << 1
+        if group.entries[s] == narrowed {
             return true
         }
-        row = int.unsigned_abs(group.links[at % GROUP])
+        row = int.widen(group.entries[s + 1])
+    }
+    false
+}
+
+fn wide_holds(table: Table[u64], hash: u64) -> bool noalloc {
+    let Some(root) = view table.root else {
+        return false
+    }
+    let bucket = bucket_of(hash, table.rows)
+    let height = table.height
+    let shift = if height > 1 {
+        (height - 1) * RADIX_BITS
+    } else {
+        0u64
+    }
+    let bgroup = bucket >> 8
+    let first = read_node_fast(root, height, shift, bgroup)
+    let mut row = first.buckets[bucket & 255]
+    if row == 0 {
+        return false
+    }
+    let at0 = row - 1
+    let g0 = at0 >> 8
+    let s0 = (at0 & 255) << 1
+    let g0_ref = if g0 == bgroup {
+        first
+    } else {
+        read_node_fast(root, height, shift, g0)
+    }
+    if g0_ref.entries[s0] == hash {
+        return true
+    }
+    row = g0_ref.entries[s0 + 1]
+    while row != 0 {
+        let at = row - 1
+        let group = read_node_fast(root, height, shift, at >> 8)
+        let s = (at & 255) << 1
+        if group.entries[s] == hash {
+            return true
+        }
+        row = group.entries[s + 1]
     }
     false
 }
@@ -985,6 +1108,13 @@ pub fn holds(bank: Bank, hash: u64) -> bool noalloc {
         FlatBank(flat) => {
             let narrowed: u32 = int.truncate(hash)
             let mut row: u64 = int.widen(flat.buckets[bucket_of(hash, flat.rows)])
+            if row == 0 {
+                return false
+            }
+            if flat.hashes[row - 1] == narrowed {
+                return true
+            }
+            row = int.widen(flat.links[row - 1])
             while row != 0 {
                 if flat.hashes[row - 1] == narrowed {
                     return true
@@ -993,16 +1123,16 @@ pub fn holds(bank: Bank, hash: u64) -> bool noalloc {
             }
             false
         },
-        NarrowBank(table) => table_holds(table, hash),
-        WideBank(table) => table_holds(table, hash),
+        NarrowBank(table) => narrow_holds(table, hash),
+        WideBank(table) => wide_holds(table, hash),
     }
 }
 
 fn table_hashes[I: integer + plain + shareable + send](table: Table[I], mut out: List[u64]) {
     let mut at = 0u64
     while at < table.rows {
-        let group = group_at(table, at / GROUP)
-        list.push(mut out, lift(group.hashes[at % GROUP]))
+        let group = group_at(table, at >> 8)
+        list.push(mut out, lift(group.entries[(at & 255) << 1]))
         at += 1
     }
 }

@@ -5,7 +5,8 @@ pub opaque type InlinePlan {
     stamp: u64,
     children_first: bool,
     children: List[InlinePlan],
-    rows: List[(u64, page_inline.Fit)],
+    first_row: Option[(u64, page_inline.Fit)],
+    rest_rows: List[(u64, page_inline.Fit)],
     capacity: u64,
     buffer: Option[Bytes],
     shadow: Option[Arc[Page]]
@@ -17,7 +18,8 @@ pub fn inline_plan(slot: u64) -> InlinePlan noalloc {
         stamp: 0,
         children_first: false,
         children: list.new(),
-        rows: list.new(),
+        first_row: None,
+        rest_rows: list.new(),
         capacity: 0,
         buffer: None,
         shadow: None,
@@ -40,7 +42,7 @@ pub fn plan_inline_row(
 ) -> bool {
     let image = image_of(root)
     let map_page = key_domain(image) == CollectionMap
-    let fresh = list.len(plan.children) == 0 && list.len(plan.rows) == 0
+    let fresh = list.len(plan.children) == 0 && option.is_none(plan.first_row)
     if fresh {
         plan.capacity = list.len(root.image.raw)
         charge_bytes += inline_copy_charge(root)
@@ -59,6 +61,31 @@ pub fn plan_inline_row(
                 if count(image_of(kid)) == 1 {
                     return false
                 }
+            }
+        }
+    }
+    if map_page && level(image) == 0 {
+        let n = list.len(plan.children)
+        if n != 0 {
+            let last = n - 1
+            let prev_slot = plan.children[last].slot
+            if leaf_key_matches(image, prev_slot, collection) {
+                let Some(HotPage(kid)) = child_slot(root, prev_slot) else {
+                    return false
+                }
+                return plan_inline_row(
+                    mut plan.children[last],
+                    kid,
+                    collection,
+                    key,
+                    data,
+                    inline,
+                    row,
+                    batch,
+                    false,
+                    path,
+                    mut charge_bytes,
+                )
             }
         }
     }
@@ -119,12 +146,16 @@ pub fn plan_inline_row(
         plan.capacity = order.min(PRIVATE_MAX, order.max(2 * plan.capacity, fit.needed))
         charge_bytes += option.unwrap(charge.seq(1, plan.capacity))
     }
-    list.push(mut plan.rows, (row, fit))
+    if option.is_none(plan.first_row) {
+        plan.first_row = Some((row, fit))
+    } else {
+        list.push(mut plan.rest_rows, (row, fit))
+    }
     true
 }
 
 pub fn stamp_inline_plan(mut plan: InlinePlan, mut next: u64) -> Result[(), Error] noalloc {
-    if list.len(plan.rows) == 0 && list.len(plan.children) == 0 {
+    if option.is_none(plan.first_row) && list.len(plan.children) == 0 {
         return Ok(())
     }
     if !plan.children_first {
@@ -149,7 +180,12 @@ pub fn stamp_inline_plan(mut plan: InlinePlan, mut next: u64) -> Result[(), Erro
 
 /// Whether the plan preserves every existing row's key and slot.
 pub fn inline_preserves_slots(plan: InlinePlan) -> bool noalloc {
-    for write in plan.rows {
+    if let Some(write) = plan.first_row {
+        if !write.1.hit {
+            return false
+        }
+    }
+    for write in plan.rest_rows {
         if !write.1.hit {
             return false
         }
@@ -178,7 +214,13 @@ pub fn inline_shadow_pages(plan: InlinePlan) -> u64 noalloc {
 pub fn inline_plan_rows_delta(plan: InlinePlan) -> (u64, u64) noalloc {
     let mut old_total = 0u64
     let mut new_total = 0u64
-    for write in plan.rows {
+    if let Some(write) = plan.first_row {
+        if !write.1.rewrite {
+            old_total = int.saturating_add(old_total, write.1.old_charge)
+            new_total = int.saturating_add(new_total, write.1.charge)
+        }
+    }
+    for write in plan.rest_rows {
         if !write.1.rewrite {
             old_total = int.saturating_add(old_total, write.1.old_charge)
             new_total = int.saturating_add(new_total, write.1.charge)
@@ -262,7 +304,7 @@ fn inline_copy_charge(root: Arc[Page]) -> u64 {
 }
 
 fn reserve_inline_node(mut page: Page, mut plan: InlinePlan) -> Result[(), Capacity] {
-    if list.capacity(page.image.raw) != plan.capacity {
+    if list.capacity(page.image.raw) < plan.capacity {
         let mut reserved: Bytes = list.new()
         list.try_reserve(mut reserved, plan.capacity)?
         plan.buffer = Some(take reserved)
@@ -322,7 +364,24 @@ pub fn apply_inline_plan(mut root: Arc[Page], mut plan: InlinePlan, source: Inli
                 list.append(mut raw, page.image.raw)
                 page.image.raw = take raw
             }
-            for write in plan.rows {
+            if let Some(write) = plan.first_row {
+                source(
+                    write.0,
+                    scoped fn(key: Bytes, data: Bytes) {
+                        page_inline.write(mut page.image.raw, key, data, write.1)
+                    },
+                )
+                if !write.1.rewrite {
+                    changed_totals(
+                        mut page,
+                        write.1.old_rows,
+                        write.1.old_charge,
+                        1,
+                        write.1.charge,
+                    )
+                }
+            }
+            for write in plan.rest_rows {
                 source(
                     write.0,
                     scoped fn(key: Bytes, data: Bytes) {

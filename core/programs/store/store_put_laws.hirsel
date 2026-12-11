@@ -1390,3 +1390,404 @@ fn bucket(_k: u64, v: u64) -> Result[List[u64], Capacity] {
     list.push(mut keys, v % 4)
     Ok(take keys)
 }
+
+// SR-2(c) red-first bug law: a cached RowPath from fetch -> put NEVER survives
+// any intra-transaction write that deletes, inserts, resizes, splits, or moves
+// rows (including via nested callbacks or direct root mutation).
+@test
+fn test_tx_cached_row_path_invalidated_by_intra_tx_writes(c: Clock) -> Result[(), Error] waits {
+    let mut db = test_db(c, 1073741824)
+    let mut d = declare(db, Migrate)?
+    let t_decl = declare_table_with(mut d, "rmw_u64", std.codec.key_u64(), std.codec.of_u64())?
+    let ts_decl = declare_table_with(mut d, "rmw_str", std.codec.key_u64(), std.codec.of_string())?
+    let t = finish(mut d, take t_decl)?
+    let ts = finish(mut d, take ts_decl)?
+    let _ = seal(mut db, take d)?
+    let seeded = run(
+        mut db,
+        None,
+        (copy_env(t), copy_env(ts)),
+        fn(mut tx, env) -> Result[(), Error] {
+            for k in 0u64 .. 160 {
+                put(mut tx, env.0, k, k + 100)?
+            }
+            for k in 0u64 .. 80 {
+                put(mut tx, env.1, k, "aaaa")?
+            }
+            Ok(())
+        },
+    )?
+    let Committed(_) = seeded else {
+        fail("seed failed")
+    }
+
+    // 1) Positive RMW reuse: two fetches cache two RowPaths; two same-width puts consume them.
+    let rmw_ok = run(
+        mut db,
+        None,
+        copy_env(t),
+        fn(mut tx, tbl) -> Result[(), Error] {
+            if fetch(tx, tbl, 50)? != Some(150u64) || fetch(tx, tbl, 51)? != Some(151u64) {
+                fail("expected seeded values")
+            }
+            if txn.test_cached_row_path_count(tx.inner) != 2 {
+                fail("expected 2 cached RowPaths after two fetches")
+            }
+            put(mut tx, tbl, 50, 5000)?
+            if txn.test_cached_row_path_count(tx.inner) != 1
+                || txn.test_staged_row_path_count(tx.inner) != 1 {
+                fail("same-width put should consume own cached RowPath and preserve sibling")
+            }
+            put(mut tx, tbl, 51, 5100)?
+            if txn.test_cached_row_path_count(tx.inner) != 0
+                || txn.test_staged_row_path_count(tx.inner) != 2 {
+                fail("second same-width put should consume second cached RowPath")
+            }
+            Ok(())
+        },
+    )?
+    let Committed(_) = rmw_ok else {
+        fail("RMW commit failed")
+    }
+    let s1 = snapshot(db)
+    let r = reader(db)?
+    if get(r, s1, t, 50)? != Some(5000u64) || get(r, s1, t, 51)? != Some(5100u64) {
+        fail("RMW values mismatch")
+    }
+
+    // 2) Delete invalidates BOTH cached fetch RowPaths AND already-staged RowPaths.
+    let del_ok = run(
+        mut db,
+        None,
+        copy_env(t),
+        fn(mut tx, tbl) -> Result[(), Error] {
+            let _ = fetch(tx, tbl, 40)?
+            let _ = fetch(tx, tbl, 41)?
+            put(mut tx, tbl, 40, 4000)?
+            if txn.test_cached_row_path_count(tx.inner) != 1
+                || txn.test_staged_row_path_count(tx.inner) != 1 {
+                fail("expected 1 cached and 1 staged RowPath before delete")
+            }
+            let _ = delete(mut tx, tbl, 41)?
+            if txn.test_cached_row_path_count(tx.inner) != 0
+                || txn.test_staged_row_path_count(tx.inner) != 0 {
+                fail("delete MUST clear all cached and staged RowPaths")
+            }
+            let _ = fetch(tx, tbl, 42)?
+            let _ = delete(mut tx, tbl, 43)?
+            if txn.test_cached_row_path_count(tx.inner) != 0 {
+                fail("delete of another row MUST clear cached RowPath")
+            }
+            put(mut tx, tbl, 42, 4200)?
+            Ok(())
+        },
+    )?
+    let Committed(_) = del_ok else {
+        fail("delete invalidation tx failed")
+    }
+    let s2 = snapshot(db)
+    if get(r, s2, t, 40)? != Some(4000u64)
+        || get(r, s2, t, 41)? != None
+        || get(r, s2, t, 42)? != Some(4200u64)
+        || get(r, s2, t, 43)? != None {
+        fail("post-delete rows mismatch")
+    }
+
+    // 3) Insert, resizing overwrite, direct root split/move, and nested callback all invalidate.
+    let mut big_bytes: Bytes = list.with_capacity(600)
+    list.fill(mut big_bytes, 600, 120u8)
+    let big = result.unwrap(string.from_utf8(take big_bytes))
+    let struct_ok = run(
+        mut db,
+        None,
+        (copy_env(t), copy_env(ts), copy_env(big)),
+        fn(mut tx, env) -> Result[(), Error] {
+            // Insert invalidates cached and staged paths.
+            let _ = fetch(tx, env.1, 10)?
+            let _ = fetch(tx, env.1, 11)?
+            put(mut tx, env.1, 10, "bbbb")?
+            if txn.test_cached_row_path_count(tx.inner) != 1
+                || txn.test_staged_row_path_count(tx.inner) != 1 {
+                fail("expected cached + staged path before insert")
+            }
+            put(mut tx, env.1, 9999, "inserted-row")?
+            if txn.test_cached_row_path_count(tx.inner) != 0
+                || txn.test_staged_row_path_count(tx.inner) != 0 {
+                fail("insert MUST clear all cached and staged RowPaths")
+            }
+
+            // Resizing overwrite invalidates cached and staged paths.
+            let _ = fetch(tx, env.1, 20)?
+            let _ = fetch(tx, env.1, 21)?
+            put(mut tx, env.1, 20, env.2)?
+            if txn.test_cached_row_path_count(tx.inner) != 0
+                || txn.test_staged_row_path_count(tx.inner) != 0 {
+                fail("resizing overwrite MUST clear all cached and staged RowPaths")
+            }
+
+            // Nested callback returning Ok invalidates parent RowPaths.
+            let _ = fetch(tx, env.0, 60)?
+            if txn.test_cached_row_path_count(tx.inner) != 1 {
+                fail("expected cached RowPath before nested callback")
+            }
+            let nested = rollback_writes_on_error(
+                mut tx,
+                scoped fn(mut w: Tx) -> Result[(), Error] {
+                    put(mut w, env.0, 10000, 10000)
+                },
+            )
+            let Ok(()) = nested else {
+                fail("nested insert failed")
+            }
+            if txn.test_cached_row_path_count(tx.inner) != 0
+                || txn.test_staged_row_path_count(tx.inner) != 0 {
+                fail("nested callback install MUST invalidate parent RowPaths")
+            }
+            put(mut tx, env.0, 60, 6000)?
+
+            // Direct mid-transaction split/shift of collection pages invalidates RowPath.
+            let _ = fetch(tx, env.1, 30)?
+            if txn.test_cached_row_path_count(tx.inner) != 1 {
+                fail("expected cached RowPath before mid-tx tree split")
+            }
+            let mut pad: Bytes = list.with_capacity(64)
+            list.fill(mut pad, 64, 122u8)
+            failure_result_from_rep(txn.test_mutate_collection_move_rows(
+                mut tx.inner,
+                env.1.id,
+                50000,
+                120,
+                pad,
+            ))?
+            if txn.test_cached_row_path_count(tx.inner) != 0
+                || txn.test_staged_row_path_count(tx.inner) != 0 {
+                fail("collection root mutation MUST clear all cached and staged RowPaths")
+            }
+            put(mut tx, env.1, 30, "after-move")?
+            Ok(())
+        },
+    )?
+    let Committed(_) = struct_ok else {
+        fail("structural invalidation tx failed")
+    }
+    let s3 = snapshot(db)
+    if get(r, s3, t, 60)? != Some(6000u64)
+        || get(r, s3, ts, 10)? != Some(string.from("bbbb"))
+        || get(r, s3, ts, 30)? != Some(string.from("after-move"))
+        || get(r, s3, ts, 9999)? != Some(string.from("inserted-row")) {
+        fail("post-structural rows mismatch")
+    }
+    Ok(())
+}
+
+// SR-2(b) red-first bug law: cached catalog readability and empty-index answers
+// NEVER survive an intra-transaction catalog or index change.
+@test
+fn test_tx_cached_catalog_invalidated_by_intra_tx_catalog_change(
+    c: Clock,
+) -> Result[(), Error] waits {
+    // Prepare a real encoded index catalog row from a second db with the same table id.
+    let mut ref_db = test_db(c, 1073741824)
+    let mut rd = declare(ref_db, Migrate)?
+    let mut ref_tbl = declare_table_with(
+        mut rd,
+        "cat_tbl",
+        std.codec.key_u64(),
+        std.codec.of_u64(),
+    )?
+    let _ = index(mut rd, mut ref_tbl, "by_bucket", Many, bucket, std.codec.key_u64())?
+    let ref_t = finish(mut rd, take ref_tbl)?
+    let _ = seal(mut ref_db, take rd)?
+    let ref_snap = snapshot(ref_db)
+    let ix_key = failure_result_from_rep(catalog.catalog_index_key(ref_t.id, "by_bucket"))?
+    let Some(ix_raw_view) = pages.get_page_row(ref_snap.roots.catalog, ix_key) else {
+        fail("missing reference index catalog row")
+    }
+    let ix_raw = failure_result_from_rep(types.copied(ix_raw_view))?
+
+    // Now test against a fresh db where "cat_tbl" initially has NO indexes.
+    let mut db = test_db(c, 1073741824)
+    result.unwrap(law_table(mut db, "cat_tbl", std.codec.key_u64(), std.codec.of_u64()))
+    let t = result.unwrap(table(mut db, "cat_tbl", std.codec.key_u64(), std.codec.of_u64()))
+    if t.id != ref_t.id {
+        fail("expected matching table id")
+    }
+    let seeded = run(
+        mut db,
+        None,
+        copy_env(t),
+        fn(mut tx, tbl) -> Result[(), Error] {
+            put(mut tx, tbl, 1, 100)
+        },
+    )?
+    let Committed(_) = seeded else {
+        fail("seed failed")
+    }
+
+    // Subcase A: intra-tx catalog removal MUST invalidate cached readability so fetch & put fail Stale.
+    let sub_a = run(
+        mut db,
+        None,
+        copy_env(t),
+        fn(mut tx, tbl) -> Result[(), Error] {
+            if fetch(tx, tbl, 1)? != Some(100u64) {
+                fail("expected seeded value")
+            }
+            let (read_cached, no_ix_cached) = txn.test_cached_catalog_state(tx.inner, tbl.id)
+            if !read_cached || no_ix_cached {
+                fail("expected readability cached after fetch")
+            }
+            put(mut tx, tbl, 1, 101)?
+            let (read_cached2, no_ix_cached2) = txn.test_cached_catalog_state(tx.inner, tbl.id)
+            if !read_cached2 || !no_ix_cached2 {
+                fail("expected both readability and no_indexes cached after put")
+            }
+            // Remove the table's catalog row mid-transaction.
+            failure_result_from_rep(txn.test_mutate_catalog_row(
+                mut tx.inner,
+                tbl.catalog_key,
+                None,
+            ))?
+            let (r_after, ix_after) = txn.test_cached_catalog_state(tx.inner, tbl.id)
+            if r_after || ix_after {
+                fail("catalog mutation MUST clear cached catalog state")
+            }
+            match fetch(tx, tbl, 1) {
+                Error(Stale(_)) => (),
+                _ => fail("stale catalog readability survived intra-tx catalog removal on fetch"),
+            }
+            match put(mut tx, tbl, 1, 102) {
+                Error(Stale(_)) => (),
+                _ => fail("stale catalog readability survived intra-tx catalog removal on put"),
+            }
+            // Abort cleanly so db stays clean for Subcase B.
+            Error(Missing("expected-abort"))
+        },
+    )?
+    let Aborted(_) = sub_a else {
+        fail("subcase A should abort cleanly")
+    }
+
+    // Subcase B: intra-tx index addition MUST invalidate cached no_indexes (direct AND via nested tx).
+    let sub_b = run(
+        mut db,
+        None,
+        (copy_env(t), copy_env(ix_key), copy_env(ix_raw)),
+        fn(mut tx, env) -> Result[(), Error] {
+            put(mut tx, env.0, 2, 200)?
+            let (read_cached, no_ix_cached) = txn.test_cached_catalog_state(tx.inner, env.0.id)
+            if !read_cached || !no_ix_cached {
+                fail("expected no_indexes cached after put")
+            }
+            // Add an index catalog row mid-transaction inside a nested callback that commits.
+            let nested = rollback_writes_on_error(
+                mut tx,
+                scoped fn(mut w: Tx) -> Result[(), Error] {
+                    failure_result_from_rep(txn.test_mutate_catalog_row(
+                        mut w.inner,
+                        env.1,
+                        Some(clone(env.2)),
+                    ))
+                },
+            )
+            let Ok(()) = nested else {
+                fail("nested catalog mutation failed")
+            }
+            let (r_after, ix_after) = txn.test_cached_catalog_state(tx.inner, env.0.id)
+            if r_after || ix_after {
+                fail("nested catalog mutation MUST invalidate parent catalog cache")
+            }
+            // Because the new index is unregistered in db's IndexRows, bound_indexes MUST see it
+            // and fail Stale instead of returning a cached empty index list!
+            match put(mut tx, env.0, 2, 201) {
+                Error(Stale(_)) => (),
+                _ => fail("cached no_indexes survived intra-tx index addition"),
+            }
+            Error(Missing("expected-abort"))
+        },
+    )?
+    let Aborted(_) = sub_b else {
+        fail("subcase B should abort cleanly")
+    }
+    Ok(())
+}
+
+// SR-2(d) law: fixed-width Cell[u64] and Table[u64, u64]/[u64, u32] updates overwrite in place
+// on unshared leaves while preserving canonical layout and COW snapshot isolation.
+@test
+fn test_fixed_width_inplace_cell_and_row_updates(c: Clock) -> Result[(), Error] waits {
+    let mut db = test_db(c, 1073741824)
+    let mut d = declare(db, Migrate)?
+    let counter = declare_cell(mut d, "counter", std.codec.of_u64())?
+    let t64_decl = declare_table_with(mut d, "t64", std.codec.key_u64(), std.codec.of_u64())?
+    let t32_decl = declare_table_with(mut d, "t32", std.codec.key_u64(), std.codec.of_u32())?
+    let t64 = finish(mut d, take t64_decl)?
+    let t32 = finish(mut d, take t32_decl)?
+    let _ = seal(mut db, take d)?
+    let r = reader(db)?
+
+    let seeded = run(
+        mut db,
+        None,
+        (copy_env(counter), copy_env(t64), copy_env(t32)),
+        fn(mut tx, env) -> Result[(), Error] {
+            cell_set(mut tx, env.0, 1u64)?
+            put(mut tx, env.1, 7u64, 100u64)?
+            put(mut tx, env.2, 7u64, 50u32)?
+            Ok(())
+        },
+    )?
+    let Committed(_) = seeded else {
+        fail("seed failed")
+    }
+    // Repeated unshared fixed-width updates keep pages canonical and exact.
+    for step in 2u64 .. 20 {
+        let updated = run(
+            mut db,
+            None,
+            (copy_env(counter), copy_env(t64), copy_env(t32), step),
+            fn(mut tx, env) -> Result[(), Error] {
+                cell_set(mut tx, env.0, env.3)?
+                put(mut tx, env.1, 7u64, env.3 * 10)?
+                put(mut tx, env.2, 7u64, int.truncate(env.3 * 3))?
+                Ok(())
+            },
+        )?
+        let Committed(_) = updated else {
+            fail("fixed-width update failed")
+        }
+    }
+    // Hold a snapshot, then update again to verify COW isolation.
+    let before = snapshot(db)
+    if cell_get(r, before, counter)? != Some(19u64)
+        || get(r, before, t64, 7u64)? != Some(190u64)
+        || get(r, before, t32, 7u64)? != Some(57u32) {
+        fail("before snapshot values mismatch")
+    }
+    let after_tx = run(
+        mut db,
+        None,
+        (copy_env(counter), copy_env(t64), copy_env(t32)),
+        fn(mut tx, env) -> Result[(), Error] {
+            cell_set(mut tx, env.0, 999u64)?
+            put(mut tx, env.1, 7u64, 9990u64)?
+            put(mut tx, env.2, 7u64, 333u32)?
+            Ok(())
+        },
+    )?
+    let Committed(_) = after_tx else {
+        fail("post-snapshot update failed")
+    }
+    let after = snapshot(db)
+    if cell_get(r, before, counter)? != Some(19u64)
+        || get(r, before, t64, 7u64)? != Some(190u64)
+        || get(r, before, t32, 7u64)? != Some(57u32) {
+        fail("held snapshot was mutated by in-place update!")
+    }
+    if cell_get(r, after, counter)? != Some(999u64)
+        || get(r, after, t64, 7u64)? != Some(9990u64)
+        || get(r, after, t32, 7u64)? != Some(333u32) {
+        fail("after snapshot values mismatch")
+    }
+    Ok(())
+}
