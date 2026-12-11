@@ -428,6 +428,57 @@ class ReadyCutTest(unittest.TestCase):
         self.assertNotEqual(combined["sums_sha256"], record["sums_sha256"])
         self.assertEqual(combined["hosts"], receipt["hosts"])
 
+    def test_github_stage_uploads_when_new_draft_is_absent_from_release_list(self):
+        tag = "v0.4.5-pre"
+        notes = f"docs/releases/{tag}.md"
+        commit = self.commit(notes, "Release notes\n")
+        self.git("tag", "-a", tag, "-m", tag)
+        release = self.root / "release"
+        release.mkdir()
+        archive = release / f"hirsel-{tag}-x86_64-unknown-linux-gnu.tar.gz"
+        archive.write_bytes(b"fixture archive")
+        sums = release / "SHA256SUMS"
+        sums.write_text(f"{sha(archive)}  {archive.name}\n")
+        ready = {"candidate": {"sums_sha256": sha(sums)}}
+        marker = f"<!-- hirsel-candidate-sha256 {sha(sums)} -->"
+        metadata = dict(id=19, tag_name=tag, draft=True, prerelease=True, assets=[],
+                        html_url="https://github.com/hirsel-lang/hirsel/releases/tag/untagged-fixture",
+                        body=f"Release notes\n\n{marker}\n")
+        releases = "repos/hirsel-lang/hirsel/releases"
+        calls = []
+
+        def gh(tool, command, *args, **kwargs):
+            self.assertEqual((tool, command), ("gh", "api"))
+            calls.append((tool, command, *args))
+            if args == ("--paginate", "--slurp", releases):
+                body = [[]]
+            elif args[:3] == ("--method", "POST", releases):
+                self.assertIn(f"target_commitish={commit}", args)
+                self.assertIn(f"tag_name={tag}", args)
+                self.assertIn("draft=true", args)
+                self.assertIn("prerelease=true", args)
+                self.assertIn("make_latest=false", args)
+                self.assertIn(f"body=@{self.root / 'github-notes.md'}", args)
+                self.assertEqual((self.root / "github-notes.md").read_text(), metadata["body"])
+                body = metadata
+            elif args == (f"{releases}/19",):
+                body = metadata
+            else:
+                self.assertIn("https://uploads.github.com/repos/hirsel-lang/hirsel/releases/19/assets", args)
+                path = args[args.index("--input") + 1]
+                self.assertIn(path, (archive, sums))
+                self.assertIn(f"name={path.name}", args)
+                metadata["assets"].append(dict(name=path.name, state="uploaded", size=path.stat().st_size,
+                                               digest="sha256:" + sha(path)))
+                body = {}
+            return SimpleNamespace(stdout=json.dumps(body))
+
+        with patch.object(release_publish, "invoke", gh):
+            staged, inventory = release_publish.github_stage(self.queue, self.root, dict(tag=tag, commit=commit), ready)
+        self.assertTrue(staged["draft"])
+        self.assertEqual(inventory, {path.name: (path.stat().st_size, sha(path)) for path in (archive, sums)})
+        self.assertEqual(calls.count(("gh", "api", "--paginate", "--slurp", releases)), 1)
+
     def test_github_draft_resumes_after_an_upload_succeeds_before_disconnect(self):
         tag = "v0.4.5-pre"
         self.git("tag", "-a", tag, "-m", tag)
@@ -439,22 +490,27 @@ class ReadyCutTest(unittest.TestCase):
         sums = release / "SHA256SUMS"
         sums.write_text(f"{sha(archive)}  {archive.name}\n")
         ready = {"candidate": {"sums_sha256": sha(sums)}}
-        metadata = dict(draft=True, prerelease=True, published_at=None, assets=[],
+        metadata = dict(id=19, draft=True, prerelease=True, published_at=None, assets=[],
                         body=f"<!-- hirsel-candidate-sha256 {sha(sums)} -->")
         calls = []
 
         def asset(path):
             return dict(name=path.name, digest="sha256:" + sha(path), state="uploaded", size=path.stat().st_size)
 
-        def gh(tool, command, action, *options):
-            self.assertEqual((tool, command), ("gh", "release"))
-            calls.append(action)
-            if action == "upload":
+        def gh(tool, command, method, action, endpoint, *options, **kwargs):
+            self.assertEqual((tool, command, method), ("gh", "api", "--method"))
+            if action == "POST":
+                calls.append("upload")
+                self.assertEqual(endpoint, "https://uploads.github.com/repos/hirsel-lang/hirsel/releases/19/assets")
                 self.assertEqual(options[-1], sums)
                 metadata["assets"].append(asset(sums))
                 raise subprocess.CalledProcessError(1, ["connection lost"])
-            self.assertEqual(action, "edit")
+            self.assertEqual(action, "PATCH")
+            self.assertEqual(endpoint, "repos/hirsel-lang/hirsel/releases/19")
+            self.assertEqual(options, ("-F", "draft=false", "-f", "make_latest=false"))
+            calls.append("edit")
             metadata.update(draft=False, published_at="2026-12-04T10:00:00Z")
+            return SimpleNamespace(stdout=json.dumps(metadata))
 
         metadata["assets"].append(asset(archive))
         with patch.object(release_publish, "github_metadata", return_value=metadata), \

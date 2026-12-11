@@ -18,6 +18,7 @@ from release_record import check, checksums, encode, sha
 TOOLS = Path(__file__).resolve().parent
 TRUST = TOOLS / "release-trust"
 REPOSITORY = "hirsel-lang/hirsel"
+RELEASES_API = f"repos/{REPOSITORY}/releases"
 
 
 def invoke(*args, **kwargs):
@@ -72,8 +73,7 @@ def rolling_channels(queue, verifier):
 
 
 def github_metadata(tag):
-    endpoint = f"repos/{REPOSITORY}/releases"
-    pages = json.loads(output("gh", "api", "--paginate", "--slurp", endpoint))
+    pages = json.loads(output("gh", "api", "--paginate", "--slurp", RELEASES_API))
     matches = [row for page in pages for row in page if row["tag_name"] == tag]
     check(len(matches) <= 1, f"multiple GitHub releases for {tag}")
     return next(iter(matches), None)
@@ -162,26 +162,34 @@ def github_stage(queue, directory, request, ready):
         check(notes.strip(), f"missing release notes for {tag}")
         notes_path = directory / "github-notes.md"
         write_bytes(notes_path, (notes.rstrip() + "\n\n" + marker + "\n").encode())
-        invoke("gh", "release", "create", tag, "--repo", REPOSITORY, "--verify-tag", "--target", commit,
-               "--draft", "--prerelease", "--latest=false", "--notes-file", notes_path)
-        metadata = github_metadata(tag)
-        check(metadata is not None, f"GitHub draft for {tag} is missing")
+        # The create response carries the ID before the paginated list can see the draft.
+        metadata = json.loads(output("gh", "api", "--method", "POST", RELEASES_API,
+                                     "-f", f"tag_name={tag}", "-f", f"target_commitish={commit}",
+                                     "-F", "draft=true", "-F", "prerelease=true", "-f", "make_latest=false",
+                                     "-F", f"body=@{notes_path}"))
+        print(metadata["html_url"], flush=True)
     if metadata["draft"]:
         check(marker in (metadata["body"] or "").splitlines(), "GitHub draft belongs to another candidate")
+        endpoint = f"{RELEASES_API}/{metadata['id']}"
         # GitHub can leave a zero-byte starter row after an interrupted transfer.
+        retained = []
         for asset in metadata["assets"]:
             if (asset["name"] in expected and asset["state"] == "starter" and asset["size"] == 0
                     and asset["digest"] is None):
-                invoke("gh", "api", "--method", "DELETE", f"repos/{REPOSITORY}/releases/assets/{asset['id']}")
-        metadata = github_metadata(tag)
-        missing = expected.keys() - github_inventory(metadata, expected)
+                invoke("gh", "api", "--method", "DELETE", f"{RELEASES_API}/assets/{asset['id']}")
+            else:
+                retained.append(asset)
+        missing = expected.keys() - github_inventory(dict(metadata, assets=retained), expected)
         if missing:
             with ThreadPoolExecutor(max_workers=2) as pool:
-                transfers = [pool.submit(invoke, "gh", "release", "upload", tag, "--repo", REPOSITORY,
-                                         "--", sources[name][0]) for name in sorted(missing)]
+                transfers = [pool.submit(invoke, "gh", "api", "--method", "POST",
+                                         f"https://uploads.github.com/{endpoint}/assets",
+                                         "--header", "Content-Type: application/octet-stream", "--silent",
+                                         "-f", f"name={name}", "--input", sources[name][0])
+                             for name in sorted(missing)]
                 for transfer in transfers:
                     transfer.result()
-        metadata = github_metadata(tag)
+            metadata = json.loads(output("gh", "api", endpoint))
     check(github_inventory(metadata, expected) == expected.keys(),
           "GitHub prerelease lacks the exact qualified inventory")
     return metadata, expected
@@ -192,8 +200,8 @@ def github_publish(queue, directory, request, ready):
     metadata, expected = github_stage(queue, directory, request, ready)
     if metadata["draft"]:
         check(tag_on_origin(queue, tag) == commit, f"origin tag {tag} changed before publication")
-        invoke("gh", "release", "edit", tag, "--repo", REPOSITORY, "--draft=false", "--latest=false")
-        metadata = github_metadata(tag)
+        metadata = json.loads(output("gh", "api", "--method", "PATCH", f"{RELEASES_API}/{metadata['id']}",
+                                     "-F", "draft=false", "-f", "make_latest=false"))
     check(not metadata["draft"] and github_inventory(metadata, expected) == expected.keys(),
           "published GitHub prerelease differs from its qualified inventory")
     check(tag_on_origin(queue, tag) == commit, f"origin tag {tag} changed during publication")
