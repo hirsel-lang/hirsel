@@ -7,7 +7,8 @@ pub type PoolReach: send {
     // The pool root the Place's AUTHORITY fixes as its pack home; None for an `Own` Store.
     home: Option[String],
     // The head Store's writer directory, `<hi hex16><lo hex16>/`, and its MANIFEST's next
-    // pack: a pack of this writer at or past it may still be uploading.
+    // pack. An attached tail either names a pack the checkpoint already reaches or
+    // introduces one of this writer's packs at or past this frontier (§12.6 "Unnamed debris").
     writer: String,
     next_pack: u64,
     // Every pack name, relative to `home`, the head reaches.
@@ -20,9 +21,6 @@ pub type PoolReached: send =
     Reached(PoolReach)
     // A removal tombstone: the Place roots nothing.
     | Tombstoned
-    // A head whose roots this reader cannot enumerate completely (a HORIZON record keeps bases
-    // beyond MARK.retained, an attached stream keeps slot packs): the caller freezes its pool.
-    | Undecidable
 
 /// Read `head` through `client`, whose prefix is the Place's, and everything it roots.
 pub fn pool_reach(
@@ -37,10 +35,8 @@ pub fn pool_reach(
         Error(PlaceRemoved) => return Ok(Tombstoned),
         Error(take why) => return Error(take why),
     }
-    let (take capture, attach) = history.history_decode_head_attach(raw)?
-    if option.is_some(attach) {
-        return Ok(Undecidable)
-    }
+    let (take capture, _) = history.history_decode_head_attach(raw)?
+    history.history_check_namespace(capture, client)?
     let at = capture.head
     let home = clone(capture.config.home)
     let (take mark, take checkpoint) = history.history_checkpoint(mut client, at, deadline)?
@@ -51,9 +47,6 @@ pub fn pool_reach(
         at.checkpoint.seq,
         deadline,
     )?
-    if option.is_some(loaded.horizon) {
-        return Ok(Undecidable)
-    }
     let mut keep: Map[String, ()] = map.new()
     live_reclaim_checkpoint(
         mut client,
@@ -68,10 +61,18 @@ pub fn pool_reach(
     for item in mark.retained {
         retained_checkpoint_names(mut client, at, item, mut keep, deadline, clone(home))?
     }
-    let oldest = if list.len(mark.retained) == 0 {
+    let mut oldest = if list.len(mark.retained) == 0 {
         at.checkpoint
     } else {
         mark.retained[0u64]
+    }
+    if let Some(record) = view loaded.horizon {
+        if record.from != 0 {
+            let first = pool_horizon_bases(mut client, at, mark, record, mut keep, deadline, home)?
+            if first.seq < oldest.seq {
+                oldest = first
+            }
+        }
     }
     let _ = history.retained_entry_names(
         mut client,
@@ -104,4 +105,61 @@ pub fn pool_reach(
         next_pack: loaded.next_pack,
         names: take names,
     )))
+}
+
+// HORIZON retains every indexed base from `from` onward, in addition to the MARK rows.
+// The first row binds the predecessor walk through that run. Skip chunks wholly before it.
+fn pool_horizon_bases(
+    mut client: s3.Client,
+    at: history.HistoryHead,
+    mark: history.HistoryMark,
+    record: manifest.HorizonRecord,
+    mut keep: Map[String, ()],
+    deadline: u64,
+    home: pager.PackHome,
+) -> Result[pages.HistoryRef, types.Failure] waits {
+    if record.from == at.checkpoint.seq {
+        return Ok(at.checkpoint)
+    }
+    let mut first: Option[pages.HistoryRef] = None
+    let mut prior = 0u64
+    let count = list.len(record.chunks)
+    for i in 0u64 .. count + 1 {
+        let rows = if i == count {
+            clone(record.tail)
+        } else {
+            let bound = if i + 1 < count {
+                record.chunks[i + 1].seq
+            } else if list.len(record.tail) != 0 {
+                record.tail[0].entry.seq
+            } else {
+                at.checkpoint.seq
+            }
+            if bound <= record.from {
+                continue
+            }
+            let (
+                take rows,
+                _,
+            ) = horizon_index_chunk(mut client, at.store, record.chunks[i], deadline)?
+            take rows
+        }
+        for row in rows {
+            let item = row.entry
+            if item.seq < record.from {
+                continue
+            }
+            if item.seq >= at.checkpoint.seq || item.seq <= prior {
+                return Error(format.disk_fault("HORIZON", 0, Order))
+            }
+            prior = item.seq
+            if item.seq == record.from {
+                first = Some(item)
+            }
+            if !list.contains(mark.retained, item) {
+                retained_checkpoint_names(mut client, at, item, mut keep, deadline, home)?
+            }
+        }
+    }
+    Ok(first ?=> |_| format.disk_fault("HORIZON", 0, Order))
 }

@@ -11,6 +11,16 @@ fn janitor_client(
     random: Random,
     prefix: String,
 ) -> s3.Client waits {
+    janitor_client_lanes(objects, tasks, random, prefix, 1)
+}
+
+fn janitor_client_lanes(
+    objects: s3.bucket.Bucket,
+    tasks: Tasks,
+    random: Random,
+    prefix: String,
+    lanes: u64,
+) -> s3.Client waits {
     let root = result
         .unwrap(secret.seal(
         string.into_bytes(string.from("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")),
@@ -32,7 +42,7 @@ fn janitor_client(
         take credentials,
         objects.time,
         random,
-        s3.LaneConfig(requested_lanes: 1, lane_bytes: 1048576),
+        s3.LaneConfig(requested_lanes: lanes, lane_bytes: 1048576),
         clock.deadline_after_ms(host.mono_ns(objects.time), 15000),
     ))
 }
@@ -1172,15 +1182,19 @@ fn cut_law_verify(ck: CutLawSigner) -> store.CheckpointVerify {
 fn cut_law_authority(take client: s3.Client, ck: CutLawSigner, pool: String) -> store.Authority {
     let signed = store.with_checkpoint_signer(
         store.object_authority(take client, "bucket", 30000),
-        store.checkpoint_sign(
-            clone(ck.pubkey),
-            string.into_bytes(string.from("dep/cut-stage")),
-            string.into_bytes(string.from("ten/cut-stage")),
-            secret.share(ck.key),
-            cut_law_sign,
-        ),
+        gc_law_signer(ck),
     )
     result.unwrap(store.with_pack_pool(take signed, pool))
+}
+
+fn gc_law_signer(ck: CutLawSigner) -> store.CheckpointSign {
+    store.checkpoint_sign(
+        clone(ck.pubkey),
+        string.into_bytes(string.from("dep/cut-stage")),
+        string.into_bytes(string.from("ten/cut-stage")),
+        secret.share(ck.key),
+        cut_law_sign,
+    )
 }
 
 fn cut_law_parent(
@@ -1268,6 +1282,215 @@ fn cut_law_names(mut client: s3.Client) -> List[String] waits {
         list.push(mut out, take name)
     }
     take out
+}
+
+/// An indexed base outside MARK.retained remains mountable after the Fleet sweeps its pool.
+@test
+fn fleet_gc_marks_indexed_horizon_bases(
+    directory: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut law = janitor_law(directory, clock, random, tasks, s3.bucket.spec(9535))
+    let ck = cut_law_signer(b"9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+    let tag = result.unwrap(store.pack_pool_tag(cut_law_verify(ck)))
+    let base = result.unwrap(store.pack_pool_base("", gc_fleet()))
+    let pool = result.unwrap(store.pack_pool_root(base, tag))
+    let client = janitor_client(law.objects, tasks, random, "place/9/")
+    let mut db = cut_law_parent(take client, clock, random, tasks, ck, pool)
+    let mut schema = result.unwrap(store.declare(db, Migrate))
+    let declared = result
+        .unwrap(store.declare_table(mut schema, "items", std.codec.key_u64(), std.codec.of_u64()))
+    let items = result.unwrap(store.finish(mut schema, take declared))
+    let _ = result.unwrap(store.seal(mut db, take schema))
+    cut_law_put(mut db, items, 1)
+    let ticket = result.unwrap(store.checkpoint(mut db))
+    result.unwrap(store.durable(mut db, ticket))
+    let first = store.version(store.snapshot(db))
+    // More cuts than both MARK.retained (2) and the HORIZON tail (16) can hold.
+    for version in 2u64 .. 20 {
+        cut_law_write(mut db, items, 1, version * 10)
+        let ticket = result.unwrap(store.checkpoint(mut db))
+        result.unwrap(store.durable(mut db, ticket))
+    }
+    let last = store.version(store.snapshot(db))
+    result.unwrap(store.close(take db))
+    gc_set_hold(mut law, 9, Some(gc_hold(9, clone(tag))))
+
+    let mut packs = gc_pool(law, tasks, random, tag)
+    law_store(mut packs, gc_pack(1), b"orphan")
+    let now = host.wall_ms(clock)
+    let grace = law.control.pack_gc.grace_ms
+    gc_round_at(mut law, now)
+    assert(law_fetch(mut packs, gc_pack(1)) == Some(b"orphan"))
+    gc_round_at(mut law, now + grace)
+    assert(law_fetch(mut packs, gc_pack(1)) == None)
+
+    let mut source: store.RestoreSource = Place(store.PlaceSource(
+        place: janitor_client(law.objects, tasks, random, "place/9/"),
+        code: janitor_client(law.objects, tasks, random, "code/"),
+        pool: Some(clone(pool)),
+        checkpoint: cut_law_verify(ck),
+        op_ms: 30000,
+    ))
+    for (version, expected) in [(first, 10u64), (last, 190u64)] {
+        let Mounted(
+            take mount,
+        ) = result.unwrap(store.open_place_mount(mut source, Version(0, version))) else {
+            fail("GC made a retained HORIZON version unavailable")
+        }
+        let table = result
+            .unwrap(store.place_mount_table(
+            mount,
+            "items",
+            std.codec.key_u64(),
+            std.codec.of_u64(),
+        ))
+        let reader = result.unwrap(store.place_mount_reader(mount, store.READER_PIN_MIN))
+        assert(
+            result.unwrap(store.get(reader, store.place_mount_snapshot(mount), table, 1u64))
+                == Some(expected),
+        )
+    }
+    drop(take source)
+    drop(take packs)
+    let _ = janitor_report(take law)
+    Ok(())
+}
+
+fn gc_stream_service(law: JanitorLaw, tasks: Tasks, random: Random) -> store.JournalService waits {
+    let plan = store.StreamPlan(
+        sid: store.HostStreamId(hi: 9535, lo: 1),
+        prefix: "streams",
+        batching: store.Batching(max_wait_ms: Some(0), max_batch_bytes: Some(16781392)),
+        stream: store.StreamSettings(
+            max_slots: Some(3),
+            max_pins: Some(8),
+            hold_ms: Some(60000),
+            idle_poll_ms: Some(1000),
+            index_every: Some(512),
+            pin_ttl_s: Some(86400),
+            slot_bytes: Some(65536),
+            max_parked: Some(16),
+        ),
+        pool: store.StreamPool(lanes: Some(2), reserve: Some(1)),
+    )
+    let client = janitor_client(law.objects, tasks, random, "")
+    let pool = janitor_client_lanes(law.objects, tasks, random, "", 2)
+    let budget = result.unwrap(store.stream_service_bytes(plan, 15000))
+    result
+        .unwrap(store.journal_service(
+        tasks,
+        store.object_authority(take client, "bucket", 15000),
+        store.object_authority(take pool, "bucket", 15000),
+        plan,
+        budget,
+        law.objects.time,
+        random,
+        store.stream_links(s3.serve_link, s3.serve_link_stream, s3.relayed, net.split),
+    ))
+}
+
+/// A streamed Place's checkpoint and uncheckpointed direct pack both survive GC.
+@test
+fn fleet_gc_reclaims_with_an_attached_stream(
+    directory: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    network: Net,
+) -> Result[(), ()] waits {
+    let mut law = janitor_law(directory, clock, random, tasks, s3.bucket.spec(9535))
+    let ck = cut_law_signer(b"9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+    let tag = result.unwrap(store.pack_pool_tag(cut_law_verify(ck)))
+    let base = result.unwrap(store.pack_pool_base("", gc_fleet()))
+    let pool = result.unwrap(store.pack_pool_root(base, tag))
+    let mut service = gc_stream_service(law, tasks, random)
+    let (take listening, addr) = result.unwrap(host.listen(network, net.localhost(0u16), 4u16))
+    let mut listener = take listening
+    let due = core.At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 5000))
+    let worker = result.unwrap(host.connect(network, addr, due))
+    let (take helper, _) = result.unwrap(host.accept(mut listener, due))
+    let slot = result
+        .unwrap(store.journal_seat_slot(mut service, "place/9/", take helper, Some(clone(pool))))
+    let (take input, take output) = net.split(take worker)
+    let authority = result
+        .unwrap(store.streamed_seat(
+        tasks,
+        clock,
+        random,
+        take slot,
+        take input,
+        take output,
+        s3.relayed,
+    ))
+    let signed = store.with_checkpoint_signer(take authority, gc_law_signer(ck))
+    let mut settings = store.default_settings()
+    settings.create = Some(true)
+    settings.group_bytes = Some(65536)
+    settings.group_commits = Some(1)
+    let opening = store.writer_opening(StreamedBucket(Relayed(true)), 2147483648, take settings)
+    let mut db = match store.open_authority(tasks, take signed, clock, random, opening) {
+        Ok(take opened) => take opened,
+        Error(_) => fail("GC stream law: the pooled seat did not open"),
+    }
+    let mut schema = result.unwrap(store.declare(db, Migrate))
+    let declared = result
+        .unwrap(store.declare_table(mut schema, "items", std.codec.key_u64(), std.codec.of_u64()))
+    let items = result.unwrap(store.finish(mut schema, take declared))
+    let files = result
+        .unwrap(store.declare_blobs(
+        mut schema,
+        "files",
+        std.codec.key_u64(),
+        store.BlobLimits(chunk: 4096, max: 8192),
+    ))
+    let _ = result.unwrap(store.seal(mut db, take schema))
+    cut_law_put(mut db, items, 1)
+    let ticket = result.unwrap(store.checkpoint(mut db))
+    result.unwrap(store.durable(mut db, ticket))
+    let mut packs = gc_pool(law, tasks, random, tag)
+    let at_checkpoint = cut_law_names(mut packs)
+    assert(list.len(at_checkpoint) > 0)
+    let wrote = result
+        .unwrap(store.run(
+        mut db,
+        None,
+        clone(files),
+        fn(mut tx: store.Tx, f: store.Blobs[u64]) -> Result[(), store.Error] {
+            let upload = store.blob_begin(mut tx, f)?
+            let mut payload: Bytes = list.with_capacity(4096)
+            list.fill(mut payload, 4096, 42u8)
+            let _ = store.blob_append(mut tx, f, upload, payload)?
+            let _ = store.blob_attach(mut tx, f, 1u64, upload)?
+            Ok(())
+        },
+    ))
+    let Committed(done) = wrote else {
+        fail("GC stream law: the live tail did not commit")
+    }
+    result.unwrap(store.durable(mut db, done.ticket))
+    let live_packs = cut_law_names(mut packs)
+    assert(list.len(live_packs) > list.len(at_checkpoint))
+    let mut head = janitor_client(law.objects, tasks, random, "place/9/")
+    let raw = option.unwrap(law_fetch(mut head, "head"))
+    let (_, attach) = result.unwrap(store.history.history_decode_head_attach(raw))
+    assert(option.is_some(attach))
+    gc_set_hold(mut law, 9, Some(gc_hold(9, clone(tag))))
+    law_store(mut packs, gc_pack(1), b"orphan")
+    let now = host.wall_ms(clock)
+    let grace = law.control.pack_gc.grace_ms
+    gc_round_at(mut law, now)
+    gc_round_at(mut law, now + grace)
+    assert(cut_law_names(mut packs) == live_packs)
+
+    result.unwrap(store.close(take db))
+    result.unwrap(store.close_journal_service(take service))
+    drop(take head)
+    drop(take packs)
+    let _ = janitor_report(take law)
+    Ok(())
 }
 
 // The parent's cut at its second commit, as a worker mounting it selects it.
