@@ -37,7 +37,7 @@ fn drive_inline[R, A](
         call.attempts += 1
         let attempt = pager.call_attempt(
             call_captures_tiered(db, i),
-            pager.pin_partition(db.pager),
+            call_pin_partition(db),
             pager.tiered_window(call.pins),
         )
         let (
@@ -75,18 +75,19 @@ fn drive_inline[R, A](
             ) => return Ok(InlineDecided(Over(Refused(Allocation(problem))))),
             _ => (),
         }
-        let offered = option.unwrap(remaining)
-        count_rerun(mut db, offered - unused)
-        remaining = Some(unused)
-        if unused == 0 {
-            let site = match staged {
-                Over(Stopped(limit)) => limit.site,
-                _ => core.unknown_site(),
+        if let Some(offered) = remaining {
+            count_rerun(mut db, offered - unused)
+            remaining = Some(unused)
+            if unused == 0 {
+                let site = match staged {
+                    Over(Stopped(limit)) => limit.site,
+                    _ => core.unknown_site(),
+                }
+                return Ok(InlineDecided(Over(Stopped(OutOfTime(
+                    steps: option.unwrap(steps),
+                    site: site,
+                )))))
             }
-            return Ok(InlineDecided(Over(Stopped(OutOfTime(
-                steps: option.unwrap(steps),
-                site: site,
-            )))))
         }
         match state.stopped {
             // A write into a replay overlay waits for the fold cut, then reruns
@@ -97,6 +98,10 @@ fn drive_inline[R, A](
                 },
                 Error(Full(problem)) => return Ok(InlineDecided(Over(Refused(problem)))),
                 Error(take problem) => return Error(take problem),
+            },
+            Some(AttemptHydrate) => {
+                hydrate_checkpoint_holders(mut db)?
+                call.attempts -= 1
             },
             Some(
                 AttemptMiss(_),
@@ -181,7 +186,7 @@ fn start_run_draft_on[R, A](
     healthy(db)?
     let i = branch_index(db, b)?
     if let None = steps {
-        if call_captures_tiered(db, i) {
+        if call_captures_real_tiered(db, i) {
             return Error(Missing("steps"))
         }
     }
@@ -189,7 +194,7 @@ fn start_run_draft_on[R, A](
     let first = txn.CallRun(
         id: None,
         attempts: 0,
-        pins: pager.empty_tiered_pins(call_pin_root(db, i), pager.pin_partition(db.pager)),
+        pins: pager.empty_tiered_pins(call_pin_root(db, i), call_pin_partition(db)),
         pending: None,
         crowded: false,
     )
@@ -255,7 +260,7 @@ fn staged_until_decided[R, A](
     let first = txn.CallRun(
         id: None,
         attempts: 0,
-        pins: pager.empty_tiered_pins(call_pin_root(db, i), pager.pin_partition(db.pager)),
+        pins: pager.empty_tiered_pins(call_pin_root(db, i), call_pin_partition(db)),
         pending: None,
         crowded: false,
     )
@@ -314,6 +319,33 @@ fn call_pin_root(db: Db, i: u64) -> pager.TieredPinRoot {
         pages.holder_heads(db.holders)[i].roots.collections,
         pages.holder_bases(db.holders),
     )
+}
+
+fn call_pin_partition(db: Db) -> u64 {
+    order.max(pager.pin_partition(db.pager), pager.reader_pins(db.pager))
+}
+
+fn call_captures_real_tiered(db: Db, i: u64) -> bool {
+    captured_real_tiered(
+        pages.holder_heads(db.holders)[i].roots.collections,
+        pages.holder_bases(db.holders),
+        pages.holder_heads(db.holders)[i].id,
+    )
+}
+
+fn captured_real_tiered(primary: pages.PageTree, bases: pages.TailBases, branch_id: u32) -> bool {
+    if pages.tiered_collections(primary.root) {
+        return true
+    }
+    let Some(held) = view bases else {
+        return false
+    }
+    for k in 0 .. list.len(held) {
+        if held[k].branch == branch_id && pages.tiered_collections(held[k].roots.collections.root) {
+            return true
+        }
+    }
+    false
 }
 
 fn call_captures_tiered(db: Db, i: u64) -> bool {
@@ -710,9 +742,9 @@ fn look_with[R](
     app: bool,
 ) -> Result[Looked[R], Error] waits {
     read_access(r, s)?
-    let tiered = captured_tiered(s.roots.collections, s.bases, s.branch)
+    let mut snap = clone(s)
     if let None = steps {
-        if tiered {
+        if captured_real_tiered(snap.roots.collections, snap.bases, snap.branch) {
             return Error(Missing("steps"))
         }
     }
@@ -720,13 +752,14 @@ fn look_with[R](
         Some(grant) => grant.pin_bytes,
         None => read.checkpoint_pin_bytes(r.inner),
     }
-    let root = capture_pin_root(s.open, s.branch, s.roots.collections, s.bases)
+    let root = capture_pin_root(snap.open, snap.branch, snap.roots.collections, snap.bases)
     let mut remaining = steps
     let mut pins = pager.empty_tiered_pins(root, partition)
     let mut pending: Option[(format.TieredTarget, types.Failure)] = None
-    let witness = look_witness(r, s)
+    let witness = look_witness(r, snap)
     // Unbounded: reruns the attempt after pinning each missed page.
     loop forever {
+        let tiered = captured_tiered(snap.roots.collections, snap.bases, snap.branch)
         let attempt = if tiered {
             Some(pager.reader_attempt(partition, pager.tiered_window(pins)))
         } else {
@@ -735,7 +768,7 @@ fn look_with[R](
         let (
             take looked,
             unused,
-        ) = look_attempt_scoped(s, remaining, body, attempt, pins.frames, pins.faults, app)
+        ) = look_attempt_scoped(snap, remaining, body, attempt, pins.frames, pins.faults, app)
         let Some(state) = pager.call_attempt_finish(take attempt) else {
             return Ok(take looked)
         }
@@ -759,21 +792,37 @@ fn look_with[R](
             Some(AttemptPinLimit(problem)) => return Ok(Refused(Cache(problem), list.new())),
             Some(AttemptAllocation(problem)) => return Ok(Refused(Allocation(problem), list.new())),
             Some(AttemptFold(_)) => fail("store: a read attempt cannot wait for a fold"),
-            Some(AttemptMiss(target)) => {
-                remaining = Some(unused)
-                if unused == 0 {
-                    let site = match looked {
-                        Stopped(limit, _) => limit.site,
-                        _ => core.unknown_site(),
+            Some(AttemptHydrate) => {
+                let hydrated = {
+                    let Some(tree) = view snap.roots.collections.checkpoint else {
+                        fail("store: hydrate request without a checkpoint tree")
                     }
-                    return Ok(Stopped(
-                        OutOfTime(steps: option.unwrap(steps), site: site),
-                        list.new(),
-                    ))
+                    failure_result_from_rep(manifest.recover_indexed_collection_tree(
+                        snapshot_checkpoint_dir(snap)?,
+                        tree,
+                        snap.roots.collections.inline,
+                    ))?
+                }
+                snap.roots.collections = take hydrated
+                continue
+            },
+            Some(AttemptMiss(target)) => {
+                if let Some(_) = steps {
+                    remaining = Some(unused)
+                    if unused == 0 {
+                        let site = match looked {
+                            Stopped(limit, _) => limit.site,
+                            _ => core.unknown_site(),
+                        }
+                        return Ok(Stopped(
+                            OutOfTime(steps: option.unwrap(steps), site: site),
+                            list.new(),
+                        ))
+                    }
                 }
                 if let SeekCheckpoint(tree, domain) = view state.seek {
                     deliver_checkpoint_miss(
-                        snapshot_checkpoint_dir(s)?,
+                        snapshot_checkpoint_dir(snap)?,
                         tree,
                         domain,
                         state,
@@ -791,8 +840,8 @@ fn look_with[R](
                 let source = capture_page_source(
                     pager_link,
                     read.reader_direct(r.inner),
-                    s.roots.collections,
-                    s.bases,
+                    snap.roots.collections,
+                    snap.bases,
                     state.miss_source,
                 )?
                 if let Error(

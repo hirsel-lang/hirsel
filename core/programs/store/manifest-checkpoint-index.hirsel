@@ -19,6 +19,10 @@ type CheckpointChild {
 
 const CHECKPOINT_FANOUT: u64 = 32
 
+const CHECKPOINT_LEAF_FANOUT: u64 = 4
+
+const CHECKPOINT_BRANCH_FANOUT: u64 = 8
+
 const CHECKPOINT_BRANCH_WIDTH: u64 = 52
 
 const CHECKPOINT_LEAF_WIDTH: u64 = 117
@@ -74,7 +78,7 @@ pub fn encode_checkpoint_index(
     let mut last = 0u64
     loop forever {
         let start = list.len(raw)
-        let count = order.min(CHECKPOINT_FANOUT, list.len(frames) - from)
+        let count = order.min(CHECKPOINT_LEAF_FANOUT, list.len(frames) - from)
         types.capacity(list.try_reserve(mut raw, 1 + count * CHECKPOINT_LEAF_WIDTH))?
         list.push(mut raw, 0u8)
         for i in from .. from + count {
@@ -124,7 +128,7 @@ fn checkpoint_parents(
         let mut from = 0u64
         while from < list.len(children) limit list.len(children) {
             let start = list.len(raw)
-            let count = order.min(CHECKPOINT_FANOUT, list.len(children) - from)
+            let count = order.min(CHECKPOINT_BRANCH_FANOUT, list.len(children) - from)
             types.capacity(list.try_reserve(mut raw, 1 + count * CHECKPOINT_BRANCH_WIDTH))?
             list.push(mut raw, level)
             for i in from .. from + count {
@@ -405,12 +409,10 @@ pub fn indexed_list_page(
     Ok((take name, take image))
 }
 
-// The index file stays open across a lookup in the collection map and the
-// selected collection. A zero root represents an empty tree.
+// The index file stays open with cached B-tree nodes across a lookup in the
+// collection map and the selected collection. A zero root represents an empty tree.
 fn checkpoint_leaf(
-    d: Dir,
-    mut index: HostFile,
-    path: String,
+    mut source: CheckpointReader,
     tree: pages.DirectoryTree,
     root: page_layout.PagePtr,
     domain: page_layout.Domain,
@@ -423,9 +425,13 @@ fn checkpoint_leaf(
     let mut expected: Option[u8] = None
     loop forever {
         if ptr.stamp >= tree.next_stamp {
-            return Error(format.disk_fault(path, tree.index.node.offset, Dangling(ptr.stamp)))
+            return Error(format.disk_fault(
+                source.path,
+                tree.index.node.offset,
+                Dangling(ptr.stamp),
+            ))
         }
-        let wire = indexed_wire(d, mut index, path, tree.index, page_layout.page_frame(ptr), 0)?
+        let wire = recovery_frame(mut source, page_layout.page_frame(ptr), 0)?
         let name = paged_pack_path(ptr.pack)?
         let image = decode_memory_page(name, tree.store, ptr, take wire, domain)?
         let level = page_layout.level(image)
@@ -445,24 +451,55 @@ fn checkpoint_leaf(
 }
 
 fn checkpoint_leaf_row(
-    d: Dir,
-    mut index: HostFile,
-    path: String,
+    mut source: CheckpointReader,
     tree: pages.DirectoryTree,
     root: page_layout.PagePtr,
     domain: page_layout.Domain,
     key: Bytes,
 ) -> Result[Option[Bytes], types.Failure] waits {
-    let Some(
-        (ptr, take image),
-    ) = checkpoint_leaf(d, mut index, path, tree, root, domain, key)? else {
+    let Some((ptr, take image)) = checkpoint_leaf(mut source, tree, root, domain, key)? else {
         return Ok(None)
     }
     let (slot, hit) = page_layout.search(image, key)
     if !hit {
         return Ok(None)
     }
-    checkpoint_value(d, mut index, path, tree, ptr, image, slot)
+    checkpoint_value_reader(mut source, tree, ptr, image, slot)
+}
+
+fn checkpoint_value_reader(
+    mut source: CheckpointReader,
+    tree: pages.DirectoryTree,
+    ptr: page_layout.PagePtr,
+    image: page_layout.Image,
+    slot: u64,
+) -> Result[Option[Bytes], types.Failure] waits {
+    let entry = option.unwrap(page_layout.entry(image, slot))
+    let page_layout.Entry(cell: take contents, ..) = take entry
+    match take contents {
+        InlineValue(take row) => Ok(Some(take row)),
+        BlobValue(body) => {
+            if body.len > BLOB_LIMIT - 8 || body.wire != body.len {
+                return Error(format.disk_fault(paged_pack_path(ptr.pack)?, ptr.offset, Malformed))
+            }
+            let bytes_on_disk = recovery_frame(mut source, page_layout.blob_frame(body), 1)?
+            let mut zstd = zstd_slot()
+            let frame = read_tiered_frame(
+                paged_pack_path(body.pack)?,
+                tree.store,
+                TieredBlob(body),
+                bytes_on_disk,
+                body.offset,
+                tree.next_stamp,
+                mut zstd,
+            )?
+            let TieredValue(row) = view frame.payload else {
+                return Error(format.disk_fault(source.path, body.offset, Malformed))
+            }
+            Ok(Some(types.copied(row)?))
+        },
+        Child(_) => Error(format.disk_fault(paged_pack_path(ptr.pack)?, ptr.offset, Malformed)),
+    }
 }
 
 fn checkpoint_value(
@@ -514,9 +551,25 @@ pub fn checkpoint_row(
     tree: pages.DirectoryTree,
     key: Bytes,
 ) -> Result[Option[Bytes], types.Failure] waits {
-    let mut index = open_checkpoint_index(d, tree.store, tree.index)?
-    let path = paged_pack_path(tree.index.pack)?
-    checkpoint_leaf_row(d, mut index, path, tree, tree.root, Unprefixed, key)
+    let mut source = open_checkpoint_reader_for(d, tree)?
+    let found = checkpoint_leaf_row(mut source, tree, tree.root, Unprefixed, key)?
+    close_checkpoint_reader(take source)?
+    Ok(take found)
+}
+
+pub fn checkpoint_collection_child_row(
+    d: Dir,
+    tree: pages.DirectoryTree,
+    child: page_layout.PagePtr,
+    inner: Bytes,
+) -> Result[Option[Bytes], types.Failure] waits {
+    if child.stamp == 0 {
+        return Ok(None)
+    }
+    let mut source = open_checkpoint_reader_for(d, tree)?
+    let found = checkpoint_leaf_row(mut source, tree, child, Collection, inner)?
+    close_checkpoint_reader(take source)?
+    Ok(take found)
 }
 
 pub fn checkpoint_collection_row(
@@ -527,21 +580,45 @@ pub fn checkpoint_collection_row(
     if list.len(logical) < 4 {
         return Ok(None)
     }
-    let mut index = open_checkpoint_index(d, tree.store, tree.index)?
-    let path = paged_pack_path(tree.index.pack)?
+    let mut source = open_checkpoint_reader_for(d, tree)?
     let id = list.slice(logical, 0, 4)
-    let Some(child) = checkpoint_collection(d, mut index, path, tree, id)? else {
+    let Some(child) = checkpoint_collection_reader(mut source, tree, id)? else {
+        close_checkpoint_reader(take source)?
         return Ok(None)
     }
-    checkpoint_leaf_row(
-        d,
-        mut index,
-        path,
+    let found = checkpoint_leaf_row(
+        mut source,
         tree,
         child,
         Collection,
         list.slice(logical, 4, list.len(logical)),
-    )
+    )?
+    close_checkpoint_reader(take source)?
+    Ok(take found)
+}
+
+fn checkpoint_collection_reader(
+    mut source: CheckpointReader,
+    tree: pages.DirectoryTree,
+    id: Bytes,
+) -> Result[Option[page_layout.PagePtr], types.Failure] waits {
+    let Some(
+        (parent, take image),
+    ) = checkpoint_leaf(mut source, tree, tree.root, CollectionMap, id)? else {
+        return Ok(None)
+    }
+    let (slot, hit) = page_layout.search(image, id)
+    if !hit {
+        return Ok(None)
+    }
+    let Some(PageEdge(child)) = page_layout.owning_edge(image, slot) else {
+        return Error(format.disk_fault(source.path, parent.offset, Malformed))
+    }
+    if child.stamp == 0 {
+        return Ok(None)
+    }
+    format.page_edge_order(paged_pack_path(parent.pack)?, parent, child)?
+    Ok(Some(child))
 }
 
 fn checkpoint_collection(
@@ -551,23 +628,82 @@ fn checkpoint_collection(
     tree: pages.DirectoryTree,
     id: Bytes,
 ) -> Result[Option[page_layout.PagePtr], types.Failure] waits {
-    let Some(
-        (parent, take image),
-    ) = checkpoint_leaf(d, mut index, path, tree, tree.root, CollectionMap, id)? else {
-        return Ok(None)
+    let mut source = open_checkpoint_reader_for(d, tree)?
+    let found = checkpoint_collection_reader(mut source, tree, id)?
+    close_checkpoint_reader(take source)?
+    Ok(found)
+}
+
+fn checkpoint_rank(
+    mut source: CheckpointReader,
+    tree: pages.DirectoryTree,
+    root: page_layout.PagePtr,
+    key: Bytes,
+) -> Result[u64, types.Failure] waits {
+    if root.stamp == 0 {
+        return Ok(0u64)
     }
-    let (slot, hit) = page_layout.search(image, id)
-    if !hit {
-        return Ok(None)
+    let mut ptr = root
+    let mut expected: Option[u8] = None
+    let mut total = 0u64
+    loop forever {
+        if ptr.stamp >= tree.next_stamp {
+            return Error(format.disk_fault(
+                source.path,
+                tree.index.node.offset,
+                Dangling(ptr.stamp),
+            ))
+        }
+        let wire = recovery_frame(mut source, page_layout.page_frame(ptr), 0)?
+        let name = paged_pack_path(ptr.pack)?
+        let image = decode_memory_page(name, tree.store, ptr, take wire, Collection)?
+        let level = page_layout.level(image)
+        if level >= 65 || (option.is_some(expected) && expected != Some(level)) {
+            return Error(format.disk_fault(name, ptr.offset, Malformed))
+        }
+        let Some(slot) = page_layout.descend(image, key) else {
+            let (at, _) = page_layout.search(image, key)
+            return Ok(int.saturating_add(total, at))
+        }
+        for i in 0 .. slot {
+            let row = option.unwrap(page_layout.entry(image, i))
+            let Child(link) = view row.cell else {
+                return Error(format.disk_fault(name, ptr.offset, Malformed))
+            }
+            total = int.saturating_add(total, link.rows)
+        }
+        let Some(PageEdge(child)) = page_layout.owning_edge(image, slot) else {
+            return Error(format.disk_fault(name, ptr.offset, Malformed))
+        }
+        format.page_edge_order(name, ptr, child)?
+        ptr = child
+        expected = Some(level - 1)
     }
-    let Some(PageEdge(child)) = page_layout.owning_edge(image, slot) else {
-        return Error(format.disk_fault(path, parent.offset, Malformed))
-    }
+}
+
+pub fn checkpoint_count(
+    d: Dir,
+    tree: pages.DirectoryTree,
+    child: page_layout.PagePtr,
+    low: Bytes,
+    high: Option[Bytes],
+    total_rows: u64,
+) -> Result[u64, types.Failure] waits {
     if child.stamp == 0 {
-        return Ok(None)
+        return Ok(0u64)
     }
-    format.page_edge_order(paged_pack_path(parent.pack)?, parent, child)?
-    Ok(Some(child))
+    let mut source = open_checkpoint_reader_for(d, tree)?
+    let before = if list.len(low) == 0 {
+        0u64
+    } else {
+        checkpoint_rank(mut source, tree, child, low)?
+    }
+    let through = match high {
+        Some(end) => checkpoint_rank(mut source, tree, child, end)?,
+        None => total_rows,
+    }
+    close_checkpoint_reader(take source)?
+    Ok(int.saturating_sub(through, before))
 }
 
 pub fn checkpoint_pin(
@@ -576,45 +712,80 @@ pub fn checkpoint_pin(
     domain: page_layout.Domain,
     target: format.TieredTarget,
 ) -> Result[Arc[format.TieredFrame], types.Failure] waits {
-    let path = paged_pack_path(tree.index.pack)?
-    let mut index = open_checkpoint_index(d, tree.store, tree.index)?
     let identity = format.tiered_frame_id(target)
     let name = paged_pack_path(identity.pack)?
     if identity.stamp == 0 || identity.stamp >= tree.next_stamp {
         return Error(format.disk_fault(name, identity.offset, Malformed))
     }
-    match target {
+    let mut source = open_checkpoint_reader_for(d, tree)?
+    let built = match target {
         TieredPage(ptr) => {
-            let raw = indexed_wire(d, mut index, path, tree.index, page_layout.page_frame(ptr), 0)?
-            let image = decode_memory_page(name, tree.store, ptr, take raw, domain)?
-            for i in 0 .. page_layout.count(image) {
-                if let Some(PageEdge(child)) = page_layout.owning_edge(image, i) {
-                    if child.stamp != 0 {
-                        format.page_edge_order(name, ptr, child)?
+            let raw = recovery_frame(mut source, page_layout.page_frame(ptr), 0)
+            match take raw {
+                Ok(take wire) => {
+                    let image = decode_memory_page(name, tree.store, ptr, take wire, domain)
+                    match take image {
+                        Ok(take decoded) => {
+                            let mut bad: Option[types.Failure] = None
+                            for i in 0 .. page_layout.count(decoded) {
+                                if let Some(PageEdge(child)) = page_layout.owning_edge(decoded, i) {
+                                    if child.stamp != 0 {
+                                        if let Error(
+                                            take fault,
+                                        ) = format.page_edge_order(name, ptr, child) {
+                                            bad = Some(take fault)
+                                            break
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(take fault) = take bad {
+                                Error(take fault)
+                            } else {
+                                match page_layout.attach_checkpoint_page(take decoded) {
+                                    Ok(
+                                        take page,
+                                    ) => Ok(arc
+                                        .new(format.TieredFrame(
+                                        identity,
+                                        payload: TieredImage(take page),
+                                    ))),
+                                    Error(
+                                        _,
+                                    ) => Error(format.disk_fault(name, ptr.offset, Malformed)),
+                                }
+                            }
+                        },
+                        Error(take fault) => Error(take fault),
                     }
-                }
+                },
+                Error(take fault) => Error(take fault),
             }
-            let page = page_layout.attach_checkpoint_page(take image)
-                ?=> |_| format.disk_fault(name, ptr.offset, Malformed)
-            Ok(arc.new(format.TieredFrame(identity, payload: TieredImage(take page))))
         },
         TieredBlob(body) => {
             if body.len > BLOB_LIMIT - 8 || body.wire != body.len {
-                return Error(format.disk_fault(name, identity.offset, Malformed))
+                Error(format.disk_fault(name, identity.offset, Malformed))
+            } else {
+                match recovery_frame(mut source, page_layout.blob_frame(body), 1) {
+                    Ok(take raw) => {
+                        let mut zstd = zstd_slot()
+                        read_tiered_frame(
+                            name,
+                            tree.store,
+                            target,
+                            raw,
+                            identity.offset,
+                            tree.next_stamp,
+                            mut zstd,
+                        )
+                    },
+                    Error(take fault) => Error(take fault),
+                }
             }
-            let raw = indexed_wire(d, mut index, path, tree.index, page_layout.blob_frame(body), 1)?
-            let mut zstd = zstd_slot()
-            read_tiered_frame(
-                name,
-                tree.store,
-                target,
-                raw,
-                identity.offset,
-                tree.next_stamp,
-                mut zstd,
-            )
         },
     }
+    close_checkpoint_reader(take source)?
+    built
 }
 
 pub fn check_checkpoint_root(

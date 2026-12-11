@@ -347,10 +347,32 @@ fn load_cut_locations(mut db: Db) -> Result[(), Error] waits {
         if let None = view installed.pending {
             return Ok(())
         }
+        let mut actual_images: Map[u64, u16] = map.new()
+        let lists = manifest.pack_lists(disk_state(db).packs)
+        pages.collect_page_image_widths(lists.packs, mut actual_images)
+        pages.collect_page_image_widths(lists.deferred, mut actual_images)
+        pages.collect_page_image_widths(lists.lineage, mut actual_images)
+        for head in pages.holder_heads(db.holders) {
+            pages.collect_page_image_widths(head.roots.collections.root, mut actual_images)
+            pages.collect_page_image_widths(head.roots.streams.root, mut actual_images)
+            pages.collect_page_image_widths(head.roots.catalog.root, mut actual_images)
+            for tree in head.roots.keyed {
+                pages.collect_page_image_widths(tree.root, mut actual_images)
+            }
+        }
+        for held in pages.holder_pins(db.holders) {
+            pages.collect_page_image_widths(held.roots.collections.root, mut actual_images)
+            pages.collect_page_image_widths(held.roots.streams.root, mut actual_images)
+            pages.collect_page_image_widths(held.roots.catalog.root, mut actual_images)
+            for tree in held.roots.keyed {
+                pages.collect_page_image_widths(tree.root, mut actual_images)
+            }
+        }
         let known = failure_result_from_rep(manifest.load_checkpoint_locations(
             log_directory(db)?,
             store_key_to_rep(db.store),
             installed,
+            actual_images,
         ))?
         let added = manifest.location_storage_charge(known) -
             manifest.location_storage_charge(installed)
@@ -364,5 +386,164 @@ fn load_cut_locations(mut db: Db) -> Result[(), Error] waits {
         },
     )
     db.accounting.page_resident = int.saturating_add(db.accounting.page_resident, added)
+    Ok(())
+}
+
+fn has_lazy_checkpoint(db: Db) -> bool {
+    if let Some(state) = view db.disk {
+        return option.is_some(state.lazy_checkpoint)
+    }
+    false
+}
+
+// Materialize the resident collection trees of a lazily opened Directory
+// checkpoint on demand before a write, cut, fork, or schema publication.
+fn hydrate_checkpoint_holders(mut db: Db) -> Result[(), Error] waits {
+    let record = {
+        let Some(state) = view db.disk else {
+            return Ok(())
+        }
+        let Some(held) = view state.lazy_checkpoint else {
+            return Ok(())
+        }
+        clone(held)
+    }
+    let d = log_directory(db)?
+    let mut packs: Map[u64, pages.PagePack] = map.new()
+    let mut rows = std.omap.range(
+        manifest.pack_locations(disk_state(db).packs).packs.values,
+        Unbounded,
+        Unbounded,
+    )
+    while let Some((seq, pack)) = std.omap.next(mut rows) forever {
+        failure_result_from_rep(types.capacity(map.try_reserve(mut packs, 1)))?
+        map.insert(mut packs, seq, clone(pack))
+    }
+    let mut graph = failure_result_from_rep(manifest.recover_indexed_holders_from_packs(
+        d,
+        store_key_to_rep(db.store),
+        record,
+        packs,
+        true,
+    ))?
+    let before_roots = failure_result_from_rep(types
+        .capacity(pages.state_roots(failure_result_from_rep(types.capacity(current_state(db)))?)))?
+    let before_charge = manifest.resident_images(before_roots, None)
+    let empty_collection = disk_allocation(
+        fn() -> Result[Arc[page_layout.Page], Error] {
+            Ok(page_layout.empty(0, 0, Collection))
+        },
+    )?
+    let page_nodes = failure_result_from_rep(manifest.attach_page_graph(
+        mut graph,
+        empty_collection,
+    ))?
+    let all = disk_allocation(
+        scoped fn() -> Result[List[pages.PageRoots], Error] {
+            failure_result_from_rep(manifest.attach_manifest_holders(
+                record,
+                page_nodes,
+                empty_collection,
+            ))
+        },
+    )?
+    let after_charge = manifest.resident_images(all, None)
+    let added = int.saturating_sub(after_charge, before_charge)
+    pages.replace_holder_roots(mut db.holders, take all)
+    db.accounting.page_resident = int.saturating_add(db.accounting.page_resident, added)
+    edit_disk(
+        mut db.disk,
+        scoped fn(mut state: DiskState) {
+            state.lazy_checkpoint = None
+        },
+    )
+    Ok(())
+}
+
+fn hydrate_snapshot_roots(mut db: Db, s: Snapshot) -> Result[pages.Roots, Error] waits {
+    hydrate_checkpoint_holders(mut db)?
+    let mut roots = pages.share_roots(s.roots)
+    if let Some(tree) = view s.roots.collections.checkpoint {
+        let mut matched: Option[pages.PageTree] = None
+        for head in pages.holder_heads(db.holders) {
+            if pages.tree_stamp(head.roots.collections) == tree.root.stamp
+                && option.is_none(head.roots.collections.checkpoint) {
+                matched = Some(pages.share_page_tree(head.roots.collections))
+                break
+            }
+        }
+        if let None = view matched {
+            for held in pages.holder_pins(db.holders) {
+                if pages.tree_stamp(held.roots.collections) == tree.root.stamp
+                    && option.is_none(held.roots.collections.checkpoint) {
+                    matched = Some(pages.share_page_tree(held.roots.collections))
+                    break
+                }
+            }
+        }
+        roots.collections = match take matched {
+            Some(take ready) => take ready,
+            None => failure_result_from_rep(manifest.recover_indexed_collection_tree(
+                snapshot_checkpoint_dir(s)?,
+                tree,
+                roots.collections.inline,
+            ))?,
+        }
+    }
+    Ok(take roots)
+}
+
+fn hydrate_schema_collections(mut db: Db, mut plan: catalog.SchemaPlan) -> Result[(), Error] waits {
+    if !has_lazy_checkpoint(db) && option.is_none(plan.roots.collections.checkpoint) {
+        return Ok(())
+    }
+    let old_stamp = page_layout
+        .stamp(page_layout.image_of(pages.holder_heads(db.holders)[0u64].roots.collections.root))
+    hydrate_checkpoint_holders(mut db)?
+    if option.is_none(plan.roots.collections.checkpoint) {
+        return Ok(())
+    }
+    let hydrated = pages.share_page_tree(pages.holder_heads(db.holders)[0u64].roots.collections)
+    if page_layout.stamp(page_layout.image_of(plan.roots.collections.root)) == old_stamp {
+        plan.roots.collections = take hydrated
+        return Ok(())
+    }
+    let mut edits: List[(Bytes, Bytes, Arc[page_layout.Page])] = list.new()
+    let mut cursor = page_layout.cursor_open(plan.roots.collections.root, None, true, false)
+    let mut key: Bytes = list.new()
+    while let Some(_) = page_layout.cursor_next_key(mut cursor, mut key, b"") forever {
+        if let Some(
+            (ColdPage(_), descriptor),
+        ) = page_layout.collection_slot(plan.roots.collections.root, key) {
+            if pages.collection_descriptor(descriptor).residency == ResidentMemory {
+                if let Some((HotPage(child), _)) = page_layout.collection_slot(hydrated.root, key) {
+                    list.push(
+                        mut edits,
+                        (
+                            failure_result_from_rep(types.copied(key))?,
+                            failure_result_from_rep(types.copied(descriptor))?,
+                            arc.share(child),
+                        ),
+                    )
+                }
+            }
+        }
+        list.clear(mut key)
+    }
+    let first = plan.next_node + 1
+    for take item in take edits {
+        let (take id, take descriptor, take child) = take item
+        failure_result_from_rep(pages
+            .page_result(page_layout.insert(
+            mut plan.roots.collections.root,
+            id,
+            descriptor,
+            Some(take child),
+            plan.roots.collections.inline,
+            first,
+            mut plan.next_node,
+        )))?
+    }
+    plan.roots.collections.checkpoint = None
     Ok(())
 }

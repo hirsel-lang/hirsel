@@ -7,6 +7,7 @@ fn disk_start_selected(
     sources: List[RepairSource],
     take selected: Result[(StoreId, manifest.PageManifest, Option[manifest.ManifestMirror]), Error],
     evolution: Option[EvolutionOpen],
+    allow_lazy: bool,
 ) -> Result[journal.DiskStartup, Error] waits {
     let mut repaired: Map[u64, ()] = map.new()
     let mut loaded_pair = match take selected {
@@ -20,6 +21,7 @@ fn disk_start_selected(
                 take validated,
                 take prefix,
                 take cleanup,
+                stay_lazy,
             ) = select_page_manifest_repairing(
                 d,
                 id,
@@ -29,10 +31,12 @@ fn disk_start_selected(
                 repair_images(sources, store_key_to_rep(id)),
                 mut repaired,
                 options.diagnostics,
+                allow_lazy && option.is_none(evolution),
             )?
-            let loaded = failure_result_from_rep(history.disk_loaded(
+            let loaded = failure_result_from_rep(history.disk_loaded_lazy(
                 store_key_to_rep(id),
                 take validated,
+                stay_lazy,
             ))?
             // §13.8: a catalog with a Tiered collection opens only on a funded
             // plan, refused before the journal is read or a task is started.
@@ -47,7 +51,7 @@ fn disk_start_selected(
                 || page_layout.count(page_layout.image_of(loaded.lists.deferred)) != 0 {
                 pager_floor_funded(options, 0)?
             }
-            (take loaded, take prefix, take cleanup, take mirror)
+            (take loaded, take prefix, take cleanup, take mirror, stay_lazy)
         },
         Error(Io(NotFound)) => {
             if let Some(_) = options.expect {
@@ -94,13 +98,14 @@ fn disk_start_selected(
                 seq: 1,
                 prev_end: 0,
                 genesis_manifest: Some(take page_record),
+                lazy_checkpoint: None,
                 pages: take page_disk,
                 limits,
             ))
         },
         Error(take problem) => return Error(take problem),
     }
-    let (take loaded_init, take prefix, take cleanup, take mirror) = take loaded_pair
+    let (take loaded_init, take prefix, take cleanup, take mirror, stay_lazy) = take loaded_pair
     let mut loaded = take loaded_init
     let manifested = disk_allocation(
         scoped fn() -> Result[pages.State, Error] {
@@ -134,7 +139,11 @@ fn disk_start_selected(
         frames_replayed,
     ) = take recovered
     check_evolution_open(evolution, store_key_from_rep(loaded.store), replay.state)?
-    let live_bytes = failure_result_from_rep(journal.journal_account(replay))?
+    let live_bytes = if stay_lazy {
+        loaded.manifest.account_memory
+    } else {
+        failure_result_from_rep(journal.journal_account(replay))?
+    }
     let pager.JournalReplay(
         state: take state,
         next_node: next_node,
@@ -217,6 +226,11 @@ fn disk_start_selected(
         options.diagnostics,
         OpenStats(StoreOpenRecord(segments_replayed, frames_replayed, sweep_entries)),
     )
+    let lazy_checkpoint = if stay_lazy {
+        Some(arc.new(clone(page_record)))
+    } else {
+        None
+    }
     Ok(journal.DiskStartup(
         streams_max: page_record.streams_max,
         credit,
@@ -235,6 +249,7 @@ fn disk_start_selected(
         seq: seq,
         prev_end: last_end,
         genesis_manifest: None,
+        lazy_checkpoint: take lazy_checkpoint,
         pages: take page_disk,
         limits: page_record.limits,
     ))
@@ -271,7 +286,7 @@ fn selected_directory_lock(
 // Resolve the genesis-dependent journal and writer grants against the same
 // locked MANIFEST used by recovery. A failed bind cannot create a segment.
 pub fn open(tasks: Tasks, d: Dir, c: Clock, r: Random, input: Opening) -> Result[Db, Error] waits {
-    open_directory_settings(tasks, d, c, r, input, list.new(), None)
+    open_directory_settings(tasks, d, c, r, input, list.new(), None, true)
 }
 
 /// Open one Directory writer with a bounded local durable-wait capture.
@@ -283,7 +298,7 @@ pub fn open_wait_trace(
     input: Opening,
     take output: journal.WaitOutput,
 ) -> Result[Db, Error] waits {
-    open_directory_settings(tasks, d, c, r, input, list.new(), Some(take output))
+    open_directory_settings(tasks, d, c, r, input, list.new(), Some(take output), true)
 }
 
 /// `hirsel store repair DIR --from SRC --custody C` (STORE-SPEC §15.6): a repairing open of the
@@ -303,7 +318,7 @@ pub fn repair_open(
     input.settings.create = Some(false)
     let mut sources: List[RepairSource] = list.new()
     list.push(mut sources, Image(image, take grant))
-    let mut db = open_directory_settings(tasks, d, c, r, input, take sources, None)?
+    let mut db = open_directory_settings(tasks, d, c, r, input, take sources, None, false)?
     let status = repair_status(mut db)
     close(take db)?
     Ok(status)
@@ -317,6 +332,7 @@ fn open_directory_settings(
     input: Opening,
     take sources: List[RepairSource],
     take trace: Option[journal.WaitOutput],
+    allow_lazy: bool,
 ) -> Result[Db, Error] waits {
     if let Directory = input.kind {} else {
         return Error(Unsupported(1))
@@ -345,7 +361,16 @@ fn open_directory_settings(
     let selected = select_page_manifest_file(d)
     let limits = selected_directory_limits(supplied, expected, selected)?
     let options = bind_selected_writer(input, limits)?
-    let startup = disk_start_selected(d, c, r, options, sources, take selected, input.evolution)?
+    let startup = disk_start_selected(
+        d,
+        c,
+        r,
+        options,
+        sources,
+        take selected,
+        input.evolution,
+        allow_lazy,
+    )?
     let session = journal.DiskSession(lock: take lock, startup: take startup)
     open_started(
         tasks,
@@ -439,6 +464,7 @@ fn disk_session(
     r: Random,
     options: OpenPlan,
     sources: List[RepairSource],
+    allow_lazy: bool,
 ) -> Result[journal.DiskSession, Error] waits {
     require_writable_directory(d, "Store directory")?
     let lock = selected_directory_lock(d, clock, options.lock_wait_ms, options.lock_poll_ns, false)?
@@ -450,6 +476,7 @@ fn disk_session(
         sources,
         select_page_manifest_file(d),
         None,
+        allow_lazy,
     )?
     Ok(journal.DiskSession(lock: take lock, startup: take startup))
 }
@@ -484,6 +511,7 @@ fn open_started(
         seq: seq,
         prev_end: prev_end,
         genesis_manifest: take genesis_manifest,
+        lazy_checkpoint: take lazy_checkpoint,
         pages: take page_disk,
         limits: limits,
     ) = take startup
@@ -600,12 +628,21 @@ fn open_started(
         transfer: transfer.new_state(),
         retention: journal.record_retention(cut_first),
         packs: take page_disk,
+        lazy_checkpoint: take lazy_checkpoint,
         reader_holds: ReaderHolds(retained: list.new(), requested: list.new()),
         backend: DirBackend(take directory),
         tasks,
         tiered: take reader_state,
     ))
     repair_on_open(mut db)?
+    if has_lazy_checkpoint(db)
+        && option
+            .is_some(pages.get_page_row(
+            pages.holder_heads(db.holders)[0u64].roots.catalog,
+            failure_result_from_rep(catalog.table_key(PUBLICATION_TABLE))?,
+        )) {
+        hydrate_checkpoint_holders(mut db)?
+    }
     Ok(take db)
 }
 

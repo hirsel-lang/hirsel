@@ -106,27 +106,41 @@ fn load_listed_pack(
     Error(failure_from_rep(Corrupt(take fault)))
 }
 
-fn walk_directory_repairing(
+fn directory_list_roots(
     d: Dir,
     id: StoreId,
-    take page_record: manifest.PageManifest,
-    allow_tiered: bool,
-    walk_cold: bool,
-    settled: manifest.SettledPacks,
-    images: List[RepairSource],
-    mut repaired: Map[u64, ()],
-) -> Result[manifest.ValidatedPageManifest, Error] waits {
-    if let Some(index) = page_record.checkpoint {
-        if walk_cold {
-            failure_result_from_rep(manifest.scrub_checkpoint_index(
-                d,
-                store_key_to_rep(id),
-                index,
-            ))?
+    page_record: manifest.PageManifest,
+    indexed_inventory: bool,
+) -> Result[manifest.ListedPages, Error] waits {
+    let mut reader: Option[manifest.CheckpointReader] = if indexed_inventory {
+        if let Some(root) = page_record.checkpoint {
+            Some(
+                failure_result_from_rep(manifest.open_checkpoint_reader(
+                    d,
+                    store_key_to_rep(id),
+                    root,
+                    page_record.next_stamp,
+                ))?,
+            )
         } else {
-            failure_result_from_rep(manifest.check_checkpoint_root(d, store_key_to_rep(id), index))?
+            None
         }
+    } else {
+        None
     }
+    let lists = directory_list_roots_with_reader(d, id, page_record, mut reader)?
+    if let Some(take opened) = take reader {
+        failure_result_from_rep(manifest.close_checkpoint_reader(take opened))?
+    }
+    Ok(take lists)
+}
+
+fn directory_list_roots_with_reader(
+    d: Dir,
+    id: StoreId,
+    page_record: manifest.PageManifest,
+    mut reader: Option[manifest.CheckpointReader],
+) -> Result[manifest.ListedPages, Error] waits {
     let graph = manifest.PageGraph(stamps: map.new(), frames: map.new(), postorder: list.new())
     // A Directory inventory can still list class-3/4 packs after demotion.
     // The graph walk checks the residency of each reachable collection.
@@ -139,6 +153,9 @@ fn walk_directory_repairing(
         store: types.StoreKey,
         ptr: page_layout.PagePtr,
     ) -> Result[(String, page_layout.Image), types.Failure] waits {
+        if let Some(mut source) = reader {
+            return manifest.reader_list_page(mut source, ptr)
+        }
         if let Some(root) = checkpoint {
             return manifest.indexed_list_page(dir, store, root, ptr)
         }
@@ -189,15 +206,9 @@ fn walk_directory_repairing(
             return Error(failure_from_rep(format.disk_fault("MANIFEST", 72, Malformed)))
         }
     }
-    let mut data: Map[u64, manifest.LoadedPack] = map.new()
     for (seq, pack) in lists.class_two {
-        let checked = if !walk_cold && option.is_some(checkpoint) && list.len(images) == 0 {
-            let item = failure_result_from_rep(manifest.checkpoint_pack(
-                d,
-                store_key_to_rep(id),
-                option.unwrap(checkpoint),
-                seq,
-            ))?
+        let checked = if let Some(mut source) = reader {
+            let item = failure_result_from_rep(manifest.reader_checkpoint_pack(mut source, seq))?
             if item.class != 2 {
                 return Error(failure_from_rep(format.disk_fault("MANIFEST", 72, Malformed)))
             }
@@ -214,6 +225,32 @@ fn walk_directory_repairing(
         failure_result_from_rep(types.capacity(map.try_reserve(mut lists.packs, 1)))?
         map.insert(mut lists.packs, seq, checked)
     }
+    Ok(take lists)
+}
+
+fn walk_directory_repairing(
+    d: Dir,
+    id: StoreId,
+    take page_record: manifest.PageManifest,
+    allow_tiered: bool,
+    walk_cold: bool,
+    settled: manifest.SettledPacks,
+    images: List[RepairSource],
+    mut repaired: Map[u64, ()],
+) -> Result[manifest.ValidatedPageManifest, Error] waits {
+    if let Some(index) = page_record.checkpoint {
+        if walk_cold {
+            failure_result_from_rep(manifest.scrub_checkpoint_index(
+                d,
+                store_key_to_rep(id),
+                index,
+            ))?
+        } else {
+            failure_result_from_rep(manifest.check_checkpoint_root(d, store_key_to_rep(id), index))?
+        }
+    }
+    let lists = directory_list_roots(d, id, page_record, false)?
+    let mut data: Map[u64, manifest.LoadedPack] = map.new()
     for (seq, pack) in lists.packs {
         if pack.class != 2 && seq < settled.below {
             let Some(record) = manifest.disk_index_get(settled.locations.packs, seq) else {
@@ -332,6 +369,7 @@ fn walk_directory_repairing(
         lineage: take lineage,
         graph: take resolved,
         allow_tiered: allow_tiered,
+        checkpoint_cache: None,
     ))
 }
 
@@ -357,7 +395,12 @@ fn select_page_manifest_cleanup(
     Error,
 ] waits {
     let mut repaired: Map[u64, ()] = map.new()
-    select_page_manifest_repairing(
+    let (
+        take validated,
+        take prefix,
+        take cleanup,
+        _,
+    ) = select_page_manifest_repairing(
         d,
         id,
         take page_record,
@@ -366,7 +409,9 @@ fn select_page_manifest_cleanup(
         list.new(),
         mut repaired,
         None,
-    )
+        false,
+    )?
+    Ok((take validated, take prefix, take cleanup))
 }
 
 fn select_page_manifest_repairing(
@@ -378,11 +423,52 @@ fn select_page_manifest_repairing(
     images: List[RepairSource],
     mut repaired: Map[u64, ()],
     diagnostics: Option[OpenDiagnostics],
+    allow_lazy: bool,
 ) -> Result[
-    (manifest.ValidatedPageManifest, DirectoryJournalPrefix, manifest.DirectoryCleanup),
+    (manifest.ValidatedPageManifest, DirectoryJournalPrefix, manifest.DirectoryCleanup, bool),
     Error,
 ] waits {
     failure_result_from_rep(manifest.disk_io(host.sync_dir(d)))?
+    if list.len(images) == 0 && allow_lazy {
+        if let Some(index) = page_record.checkpoint {
+            let mut reader: Option[
+                manifest.CheckpointReader,
+            ] = Some(
+                failure_result_from_rep(manifest.open_checkpoint_reader(
+                    d,
+                    store_key_to_rep(id),
+                    index,
+                    page_record.next_stamp,
+                ))?,
+            )
+            let lists = directory_list_roots_with_reader(d, id, page_record, mut reader)?
+            note_open_event(diagnostics, WakePhase(WAKE_STORE_MANIFEST_DECODED))
+            let prefix = select_directory_prefix(d, id, page_record.first_live, c, poll_ns)?
+            let _ = failure_result_from_rep(catalog.stamp_after(prefix.high_stamp))?
+            let lazy_candidate = allow_lazy
+                && prefix.frames == 0
+                && page_record.deferred_frees.stamp == 0
+            let mut source = option.unwrap(take reader)
+            let (
+                lazy,
+                take validated,
+            ) = failure_result_from_rep(manifest.recover_indexed_with_reader(
+                mut source,
+                take page_record,
+                take lists,
+                lazy_candidate,
+                true,
+            ))?
+            failure_result_from_rep(manifest.close_checkpoint_reader(take source))?
+            let cleanup = failure_result_from_rep(manifest.directory_cleanup_plan(
+                d,
+                store_key_to_rep(id),
+                validated,
+                prefix.introduced,
+            ))?
+            return Ok((take validated, take prefix, take cleanup, lazy))
+        }
+    }
     let none = manifest.new_page_locations()
     let validated = walk_directory_repairing(
         d,
@@ -403,7 +489,7 @@ fn select_page_manifest_repairing(
         validated,
         prefix.introduced,
     ))?
-    Ok((take validated, take prefix, take cleanup))
+    Ok((take validated, take prefix, take cleanup, false))
 }
 
 fn clean_selected_directory(

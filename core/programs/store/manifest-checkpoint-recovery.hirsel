@@ -1,0 +1,620 @@
+// Restore the installed writer's in-memory pages from their exact disk extents.
+// Keep shared subtrees shared across every branch and pin of the generation.
+pub opaque type CheckpointReader {
+    d: Dir,
+    id: types.StoreKey,
+    root: page_layout.CheckpointRoot,
+    file: Option[HostFile],
+    path: String,
+    size: u64,
+    tables: CheckpointTables,
+    next_stamp: u64,
+    cached: Option[Arc[pages.CheckpointCache]],
+    nodes: Map[u64, CheckpointNode],
+    pack_nodes: Map[u64, CheckpointNode]
+}
+
+pub fn open_checkpoint_reader(
+    d: Dir,
+    id: types.StoreKey,
+    root: page_layout.CheckpointRoot,
+    next_stamp: u64,
+) -> Result[CheckpointReader, types.Failure] waits {
+    let path = paged_pack_path(root.pack)?
+    let mut file = open_checkpoint_index(d, id, root)?
+    let size = disk_io(host.stat_file(mut file))?.size
+    let tables = checkpoint_tables(mut file, path, root)?
+    Ok(CheckpointReader(
+        d,
+        id,
+        root,
+        file: Some(take file),
+        path: take path,
+        size,
+        tables,
+        next_stamp,
+        cached: None,
+        nodes: map.new(),
+        pack_nodes: map.new(),
+    ))
+}
+
+pub fn open_checkpoint_reader_for(
+    d: Dir,
+    tree: pages.DirectoryTree,
+) -> Result[CheckpointReader, types.Failure] waits {
+    if let Some(held) = view tree.cache {
+        let path = paged_pack_path(tree.index.pack)?
+        return Ok(CheckpointReader(
+            d,
+            id: tree.store,
+            root: tree.index,
+            file: None,
+            path: take path,
+            size: held.size,
+            tables: CheckpointTables(frames: held.frames, packs: held.packs),
+            next_stamp: tree.next_stamp,
+            cached: Some(arc.share(held)),
+            nodes: map.new(),
+            pack_nodes: map.new(),
+        ))
+    }
+    open_checkpoint_reader(d, tree.store, tree.index, tree.next_stamp)
+}
+
+pub fn close_checkpoint_reader(take source: CheckpointReader) -> Result[(), types.Failure] waits {
+    let CheckpointReader(file: take index, ..) = take source
+    if let Some(take opened) = take index {
+        return disk_io(host.close(take opened))
+    }
+    Ok(())
+}
+
+fn reader_ensure_file(mut source: CheckpointReader) -> Result[(), types.Failure] waits {
+    if option.is_some(source.file) {
+        return Ok(())
+    }
+    if option.is_some(source.cached) {
+        let opened = match host.open(source.d, source.path, Read) {
+            Ok(take handle) => take handle,
+            Error(NotFound) => return Error(format.disk_fault(source.path, 0, Absent)),
+            Error(e) => return Error(Io(e)),
+        }
+        source.file = Some(take opened)
+        return Ok(())
+    }
+    let opened = open_checkpoint_index(source.d, source.id, source.root)?
+    source.file = Some(take opened)
+    Ok(())
+}
+
+fn reader_search_node(
+    raw: Bytes,
+    level: u8,
+    count: u64,
+    stride: u64,
+    key: u64,
+    mut lower: u64,
+) -> Option[(u64, u64, bool)] {
+    let mut next: Option[u64] = None
+    for i in 0 .. count {
+        let at = 1 + stride * i
+        let upper: u64 = list.word_le(raw, at)
+        if key <= upper {
+            next = Some(at)
+            break
+        }
+        lower = upper
+    }
+    let Some(at) = next else {
+        return None
+    }
+    let upper: u64 = list.word_le(raw, at)
+    Some((at, upper, level == 0))
+}
+
+fn reader_find_entry(
+    mut source: CheckpointReader,
+    leaf_width: u64,
+    root: page_layout.CheckpointExtent,
+    key: u64,
+    use_pack_cache: bool,
+) -> Result[Option[(Bytes, u64)], types.Failure] waits {
+    let mut extent = root
+    let mut expected: Option[(u8, u64)] = None
+    let mut end = source.size
+    let mut lower = 0u64
+    loop forever {
+        if !use_pack_cache {
+            if let Some(held) = view source.cached {
+                let mut found_idx: Option[u64] = None
+                for i in 0 .. list.len(held.nodes) {
+                    if held.nodes[i].offset == extent.offset {
+                        found_idx = Some(i)
+                        break
+                    }
+                }
+                if let Some(idx) = found_idx {
+                    let cached_node = view held.nodes[idx]
+                    let mut next_lower = lower
+                    let Some(
+                        (at, upper, is_leaf),
+                    ) = reader_search_node(
+                        cached_node.raw,
+                        cached_node.level,
+                        cached_node.count,
+                        cached_node.stride,
+                        key,
+                        mut next_lower,
+                    ) else {
+                        return Ok(None)
+                    }
+                    lower = next_lower
+                    if is_leaf {
+                        if upper == key {
+                            return Ok(Some((clone(cached_node.raw), at)))
+                        }
+                        return Ok(None)
+                    }
+                    expected = Some((cached_node.level - 1, upper))
+                    end = extent.offset
+                    extent = checkpoint_child(cached_node.raw, at)
+                    continue
+                }
+            }
+        }
+        let cached = if use_pack_cache {
+            map.contains(source.pack_nodes, extent.offset)
+        } else {
+            map.contains(source.nodes, extent.offset)
+        }
+        if !cached {
+            reader_ensure_file(mut source)?
+            let node = match source.file {
+                Some(
+                    mut opened,
+                ) => read_checkpoint_node(
+                    leaf_width,
+                    mut opened,
+                    source.path,
+                    extent,
+                    end,
+                    lower,
+                    expected,
+                )?,
+                None => return Error(format.disk_fault(source.path, extent.offset, Absent)),
+            }
+            if use_pack_cache {
+                types.capacity(map.try_reserve(mut source.pack_nodes, 1))?
+                map.insert(mut source.pack_nodes, extent.offset, take node)
+            } else {
+                types.capacity(map.try_reserve(mut source.nodes, 1))?
+                map.insert(mut source.nodes, extent.offset, take node)
+            }
+        }
+        let node = if use_pack_cache {
+            option.unwrap(map.get(source.pack_nodes, extent.offset))
+        } else {
+            option.unwrap(map.get(source.nodes, extent.offset))
+        }
+        let mut next: Option[u64] = None
+        for i in 0 .. node.count {
+            let at = 1 + node.stride * i
+            let upper: u64 = list.word_le(node.raw, at)
+            if key <= upper {
+                next = Some(at)
+                break
+            }
+            lower = upper
+        }
+        let Some(at) = next else {
+            return Ok(None)
+        }
+        let upper: u64 = list.word_le(node.raw, at)
+        if node.level == 0 {
+            if upper == key {
+                return Ok(Some((clone(node.raw), at)))
+            }
+            return Ok(None)
+        }
+        expected = Some((node.level - 1, upper))
+        end = extent.offset
+        extent = checkpoint_child(node.raw, at)
+    }
+}
+
+fn recovery_frame(
+    mut source: CheckpointReader,
+    place: page_layout.LocatedFrame,
+    class: u8,
+) -> Result[Bytes, types.Failure] waits {
+    let path = paged_pack_path(place.pack)?
+    if place.stamp == 0 || place.stamp >= source.next_stamp {
+        return Error(format.disk_fault(path, place.offset, Malformed))
+    }
+    let frames = source.tables.frames
+    let Some(
+        (raw, at),
+    ) = reader_find_entry(mut source, CHECKPOINT_LEAF_WIDTH, frames, place.stamp, false)? else {
+        return Error(format.disk_fault(path, place.offset, Dangling(place.stamp)))
+    }
+    read_checkpoint_frame(source.d, checkpoint_frame(raw, at), place, class)
+}
+
+pub fn reader_list_page(
+    mut source: CheckpointReader,
+    ptr: page_layout.PagePtr,
+) -> Result[(String, page_layout.Image), types.Failure] waits {
+    let raw = recovery_frame(mut source, page_layout.page_frame(ptr), 2)?
+    let name = paged_pack_path(ptr.pack)?
+    let image = decode_list_page(name, source.id, ptr, take raw)?
+    Ok((take name, take image))
+}
+
+pub fn reader_checkpoint_pack(
+    mut source: CheckpointReader,
+    seq: u64,
+) -> Result[pages.PagePack, types.Failure] waits {
+    let pack_table = source.tables.packs
+    let Some(
+        (rows, at),
+    ) = reader_find_entry(mut source, CHECKPOINT_PACK_WIDTH, pack_table, seq, true)? else {
+        return Error(format.disk_fault(source.path, 0, Dangling(seq)))
+    }
+    decode_pack_record(source.path, 0, list.slice(rows, at + 8, at + 37), true)
+}
+
+fn recovery_page(
+    mut source: CheckpointReader,
+    inventory: Option[RecoveryInventory],
+    ptr: page_layout.PagePtr,
+    domain: page_layout.Domain,
+    expected: Option[u8],
+    descend_collections: bool,
+    mut has_tiered: bool,
+    mut graph: PageGraph,
+) -> Result[(), types.Failure] waits {
+    if ptr.stamp == 0 {
+        return Ok(())
+    }
+    let path = paged_pack_path(ptr.pack)?
+    if !mark_reached(mut graph.stamps, path, page_layout.page_frame(ptr))? {
+        if let Some(ReadPage(image, _, _)) = map.get(graph.frames, ptr.stamp) {
+            if page_layout.key_domain(image) == domain
+                && (expected == None || expected == Some(page_layout.level(image))) {
+                return Ok(())
+            }
+        }
+        return Error(format.disk_fault(path, ptr.offset, Malformed))
+    }
+    if let Some(held) = inventory {
+        let Some(pack) = map.get(held.packs, ptr.pack) else {
+            return Error(format.disk_fault(path, ptr.offset, Dangling(ptr.stamp)))
+        }
+        if pack.class != 0 {
+            return Error(format.disk_fault(path, ptr.offset, Malformed))
+        }
+    }
+    let raw = recovery_frame(mut source, page_layout.page_frame(ptr), 0)?
+    let image = decode_memory_page(path, source.id, ptr, take raw, domain)?
+    let height = page_layout.level(image)
+    if height >= 65 || (expected != None && expected != Some(height)) {
+        return Error(format.disk_fault(path, ptr.offset, Malformed))
+    }
+    let mut kids: List[u64] = list.new()
+    let mut blobs: List[u64] = list.new()
+    for slot in 0 .. page_layout.count(image) {
+        match page_layout.owning_edge(image, slot) {
+            Some(PageEdge(child)) => {
+                if child.stamp != 0 {
+                    format.page_edge_order(path, ptr, child)?
+                }
+                types.capacity(list.try_reserve(mut kids, 1))?
+                if let Some(_) = page_layout.tiered_root_at(image, slot) {
+                    has_tiered = true
+                    if let Some(held) = inventory {
+                        validate_cold_root(held, child)?
+                    }
+                    list.push(mut kids, 0)
+                } else if height == 0 {
+                    if descend_collections {
+                        recovery_page(
+                            mut source,
+                            inventory,
+                            child,
+                            Collection,
+                            None,
+                            descend_collections,
+                            mut has_tiered,
+                            mut graph,
+                        )?
+                    }
+                    list.push(mut kids, child.stamp)
+                } else {
+                    recovery_page(
+                        mut source,
+                        inventory,
+                        child,
+                        domain,
+                        Some(height - 1),
+                        descend_collections,
+                        mut has_tiered,
+                        mut graph,
+                    )?
+                    list.push(mut kids, child.stamp)
+                }
+            },
+            Some(BlobEdge(body)) => {
+                let name = paged_pack_path(body.pack)?
+                if mark_reached(mut graph.stamps, name, page_layout.blob_frame(body))? {
+                    let class = match inventory {
+                        Some(held) => {
+                            let Some(listed) = map.get(held.packs, body.pack) else {
+                                return Error(format.disk_fault(
+                                    name,
+                                    body.offset,
+                                    Dangling(body.stamp),
+                                ))
+                            }
+                            if listed.class != 1 && (listed.class != 4 || !held.allow_tiered) {
+                                return Error(format.disk_fault(name, body.offset, Malformed))
+                            }
+                            listed.class
+                        },
+                        None => 1u8,
+                    }
+                    let wire = recovery_frame(mut source, page_layout.blob_frame(body), class)?
+                    let mut zstd = zstd_slot()
+                    let frame = read_tiered_frame(
+                        name,
+                        source.id,
+                        TieredBlob(body),
+                        wire,
+                        body.offset,
+                        source.next_stamp,
+                        mut zstd,
+                    )?
+                    let TieredValue(row) = view frame.payload else {
+                        return Error(format.disk_fault(name, body.offset, Malformed))
+                    }
+                    graph_add(mut graph, body.stamp, ReadBlob(types.copied(row)?))?
+                } else {
+                    let Some(ReadBlob(_)) = map.get(graph.frames, body.stamp) else {
+                        return Error(format.disk_fault(name, body.offset, Malformed))
+                    }
+                }
+                types.capacity(list.try_reserve(mut blobs, 1))?
+                list.push(mut blobs, body.stamp)
+            },
+            None => (),
+        }
+    }
+    graph_add(mut graph, ptr.stamp, ReadPage(take image, take kids, take blobs))
+}
+
+fn recovery_roots(
+    mut source: CheckpointReader,
+    inventory: Option[RecoveryInventory],
+    roots: pages.LocatedRoots,
+    descend_collections: bool,
+    mut has_tiered: bool,
+    mut graph: PageGraph,
+) -> Result[(), types.Failure] waits {
+    recovery_page(
+        mut source,
+        inventory,
+        roots.collections,
+        CollectionMap,
+        None,
+        descend_collections,
+        mut has_tiered,
+        mut graph,
+    )?
+    recovery_page(
+        mut source,
+        inventory,
+        roots.catalog,
+        Unprefixed,
+        None,
+        descend_collections,
+        mut has_tiered,
+        mut graph,
+    )?
+    recovery_page(
+        mut source,
+        inventory,
+        roots.streams,
+        Unprefixed,
+        None,
+        descend_collections,
+        mut has_tiered,
+        mut graph,
+    )?
+    for ptr in roots.keyed {
+        recovery_page(
+            mut source,
+            inventory,
+            ptr,
+            Unprefixed,
+            None,
+            descend_collections,
+            mut has_tiered,
+            mut graph,
+        )?
+    }
+    Ok(())
+}
+
+pub fn recover_indexed_with_reader(
+    mut source: CheckpointReader,
+    take record: PageManifest,
+    take listed: ListedPages,
+    allow_lazy: bool,
+    allow_tiered: bool,
+) -> Result[(bool, ValidatedPageManifest), types.Failure] waits {
+    let ListedPages(
+        packs: take packs,
+        live_graph: take initial,
+        lineage: take lineage,
+        deferred: take deferred,
+        ..,
+    ) = take listed
+    let mut graph = clone(initial)
+    let mut has_tiered = false
+    {
+        let inventory = RecoveryInventory(
+            packs: view packs,
+            next_stamp: record.next_stamp,
+            allow_tiered,
+        )
+        for queued in deferred {
+            validate_deferred_target(inventory, queued.target)?
+        }
+        let descend = !allow_lazy
+        for tip in record.branches {
+            recovery_roots(
+                mut source,
+                Some(inventory),
+                tip.roots,
+                descend,
+                mut has_tiered,
+                mut graph,
+            )?
+        }
+        for held in record.pins {
+            recovery_roots(
+                mut source,
+                Some(inventory),
+                held.roots,
+                descend,
+                mut has_tiered,
+                mut graph,
+            )?
+        }
+        // If a lazy candidate turned out to hold a Tiered collection, finish the
+        // full resident walk cleanly in exact postorder using the cached index.
+        if allow_lazy && has_tiered {
+            graph = take initial
+            let mut tiered_seen = false
+            for tip in record.branches {
+                recovery_roots(
+                    mut source,
+                    Some(inventory),
+                    tip.roots,
+                    true,
+                    mut tiered_seen,
+                    mut graph,
+                )?
+            }
+            for held in record.pins {
+                recovery_roots(
+                    mut source,
+                    Some(inventory),
+                    held.roots,
+                    true,
+                    mut tiered_seen,
+                    mut graph,
+                )?
+            }
+        }
+    }
+    let lazy = allow_lazy && !has_tiered
+    let checkpoint_cache = if lazy {
+        let mut cached_nodes: List[pages.CheckpointCacheNode] = list.new()
+        types.capacity(list.try_reserve(mut cached_nodes, map.len(source.nodes)))?
+        for (offset, node) in source.nodes {
+            list.push(
+                mut cached_nodes,
+                pages.CheckpointCacheNode(
+                    offset,
+                    raw: types.copied(node.raw)?,
+                    level: node.level,
+                    count: node.count,
+                    stride: node.stride,
+                ),
+            )
+        }
+        Some(arc
+            .new(pages.CheckpointCache(
+            size: source.size,
+            frames: source.tables.frames,
+            packs: source.tables.packs,
+            nodes: take cached_nodes,
+        )))
+    } else {
+        None
+    }
+    Ok((
+        lazy,
+        ValidatedPageManifest(
+            manifest: take record,
+            inventory: take packs,
+            lineage: take lineage,
+            graph: take graph,
+            allow_tiered,
+            checkpoint_cache: take checkpoint_cache,
+        ),
+    ))
+}
+
+pub fn recover_indexed_holders_from_packs(
+    d: Dir,
+    id: types.StoreKey,
+    record: PageManifest,
+    packs: Map[u64, pages.PagePack],
+    allow_tiered: bool,
+) -> Result[PageGraph, types.Failure] waits {
+    let root = option.unwrap(record.checkpoint)
+    let mut source = open_checkpoint_reader(d, id, root, record.next_stamp)?
+    let mut graph = PageGraph(stamps: map.new(), frames: map.new(), postorder: list.new())
+    let inventory = RecoveryInventory(
+        packs: view packs,
+        next_stamp: record.next_stamp,
+        allow_tiered,
+    )
+    let mut has_tiered = false
+    for tip in record.branches {
+        recovery_roots(mut source, Some(inventory), tip.roots, true, mut has_tiered, mut graph)?
+    }
+    for held in record.pins {
+        recovery_roots(mut source, Some(inventory), held.roots, true, mut has_tiered, mut graph)?
+    }
+    close_checkpoint_reader(take source)?
+    Ok(take graph)
+}
+
+// Hydrate one snapshot's CollectionMap and all its collection trees locally
+// when a read-only `look` callback performs an in-transaction range or lookup.
+pub fn recover_indexed_collection_tree(
+    d: Dir,
+    tree: pages.DirectoryTree,
+    inline: u64,
+) -> Result[pages.PageTree, types.Failure] waits {
+    let mut source = open_checkpoint_reader_for(d, tree)?
+    let mut graph = PageGraph(stamps: map.new(), frames: map.new(), postorder: list.new())
+    let mut has_tiered = false
+    recovery_page(
+        mut source,
+        None,
+        tree.root,
+        CollectionMap,
+        None,
+        true,
+        mut has_tiered,
+        mut graph,
+    )?
+    close_checkpoint_reader(take source)?
+    let empty_collection = disk_allocation(
+        fn() -> Result[Arc[page_layout.Page], types.Failure] {
+            Ok(page_layout.empty(0, 0, Collection))
+        },
+    )?
+    let page_nodes = attach_page_graph(mut graph, empty_collection)?
+    Ok(pages.attach_page_tree(
+        page_nodes,
+        tree.root,
+        CollectionMap,
+        inline,
+        Some(take empty_collection),
+    ))
+}
