@@ -471,7 +471,7 @@ fn write_amp_index_schema(
 // Lane 30667 / 5533 S&R-2: Format-25-compatible journal Zstd1 compression
 // (`0x0014` COMMIT_ZSTD1, MUST=1, role 2) must shrink realistic multi-op commits
 // (~1.2 KB / ~2.1 KB with `pending#due` index updates) and 3,000-op bulk
-// compaction deletes while keeping `< 128 B` and incompressible commits raw
+// compaction deletes while keeping `< 768 B` and incompressible commits raw
 // (`0x0011`), preserving exact crash-reopen, AP21 lazy cold-open, scrub, and
 // index equivalence without bumping DISK_FORMAT past 25.
 @test
@@ -515,7 +515,7 @@ fn directory_journal_zstd1_write_amp_and_recovery(
     }
     let _ = checkpoint(mut db)?
 
-    // 1. Tiny commit (< 128 B logical): must remain raw 0x0011 without expansion.
+    // 1. Tiny commit (< 768 B logical): must remain raw 0x0011 without expansion.
     let tiny_start = file_end(db)
     let tiny_ran = run(
         mut db,
@@ -531,7 +531,7 @@ fn directory_journal_zstd1_write_amp_and_recovery(
     durable(mut db, tiny_done.ticket)?
     let tiny_bytes = file_end(db) - tiny_start
     if tiny_bytes > 96 {
-        fail("tiny <128B commit unexpectedly grew to \(tiny_bytes) B")
+        fail("tiny <768B commit unexpectedly grew to \(tiny_bytes) B")
     }
 
     // 2. Realistic ~1.2 KB and ~2.1 KB multi-op commits with `pending#due` index updates.
@@ -735,4 +735,150 @@ fn directory_journal_zstd1_envelope_refusals() -> Result[(), Error] {
         fail("0x0014 zip bomb was not refused as Malformed before allocation")
     }
     Ok(())
+}
+
+// Lane 30676 P0 #1: ~300 B transfer commits (< 768 B) must stay raw 0x0011 with
+// zero Zstd encoder work on Head, while 822 B+ commits still compress to 0x0014.
+@test
+fn directory_journal_zstd1_small_transfer_skips_compression(
+    d: Dir,
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+) -> Result[(), Error] waits {
+    let dir = disk_test_directory(d)
+    let mut options = csim_publication_options()
+    options.pack_bytes = 262144
+    options.checkpoint_bytes = 2097152
+    options.journal_limit = 16777216
+    options.resident_limit = 16777216
+    let mut db = open_funded(tasks, dir, c, r, options)?
+    let (accounts, notes) = {
+        let mut decl = declare(db, Migrate)?
+        let mut t_acc = declare_table_with(
+            mut decl,
+            "accounts",
+            std.codec.key_u32(),
+            std.codec.of_u64(),
+        )?
+        let acc_h = finish(mut decl, take t_acc)?
+        let mut t_notes = declare_table_with(
+            mut decl,
+            "notes",
+            std.codec.key_u64(),
+            std.codec.of_bytes(),
+        )?
+        let notes_h = finish(mut decl, take t_notes)?
+        let _ = seal(mut db, take decl)?
+        (acc_h, notes_h)
+    }
+    let seed = run(
+        mut db,
+        None,
+        copy_env(accounts),
+        fn(mut tx, acc) -> Result[(), Error] {
+            put(mut tx, acc, 1u32, 1000u64)?;
+            put(mut tx, acc, 2u32, 1000u64)
+        },
+    )?
+    let Committed(seed_done) = seed else {
+        fail("seed commit refused")
+    }
+    durable(mut db, seed_done.ticket)?
+    let _ = checkpoint(mut db)?
+
+    // 1. Transfer-sized commit (~300 B logical, >= 128 B and < 768 B):
+    //    must stay raw 0x0011 and never initialize the Zstd1 encoder.
+    let small_payload = write_amp_structured_row(1700000000000u64, 1u64, 220u64)
+    let small_start = file_end(db)
+    let small_ran = run(
+        mut db,
+        None,
+        (copy_env(accounts), copy_env(notes), copy_env(small_payload)),
+        fn(mut tx, env) -> Result[(), Error] {
+            put(mut tx, env.0, 1u32, 950u64)?;
+            put(mut tx, env.0, 2u32, 1050u64)?;
+            put(mut tx, env.1, 1u64, env.2)
+        },
+    )?
+    let Committed(small_done) = small_ran else {
+        fail("small transfer commit refused")
+    }
+    durable(mut db, small_done.ticket)?
+    let small_end = file_end(db)
+    let small_logical = small_end - small_start - 16u64
+    let file = result.unwrap(manifest.journal_path(file_seq(db), ""))
+    let wal1 = result.unwrap(manifest.disk_read_file(dir, file, 1048576u64))
+    let small_kind: u16 = int.truncate(format.read_le(wal1, small_start, 2))
+    if small_kind != 0x0011u16 {
+        fail("expected ~300 B transfer commit to stay raw 0x0011, got kind \(small_kind)")
+    }
+    if small_logical < 250u64 || small_logical > 450u64 {
+        fail("expected ~300 B transfer commit payload in [250, 450], got \(small_logical) B")
+    }
+    if option.is_some(disk_state(db).journal_zstd.encoder) {
+        fail("~300 B transfer commit initialized the Zstd1 encoder on Head")
+    }
+
+    // 2. 822 B+ structured commit (matching Lash's smallest durability commit):
+    //    must compress to 0x0014 COMMIT_ZSTD1 with wire < logical.
+    let big_payload = write_amp_structured_row(1700000001000u64, 2u64, 800u64)
+    let big_start = file_end(db)
+    let big_ran = run(
+        mut db,
+        None,
+        (copy_env(notes), copy_env(big_payload)),
+        fn(mut tx, env) -> Result[(), Error] {
+            put(mut tx, env.0, 2u64, env.1)
+        },
+    )?
+    let Committed(big_done) = big_ran else {
+        fail("822B+ commit refused")
+    }
+    durable(mut db, big_done.ticket)?
+    let big_end = file_end(db)
+    let wal2 = result.unwrap(manifest.disk_read_file(dir, file, 1048576u64))
+    let big_kind: u16 = int.truncate(format.read_le(wal2, big_start, 2))
+    let big_wire = format.read_le(wal2, big_start + 4, 4)
+    if big_kind != format.COMMIT_ZSTD1_KIND {
+        fail("expected 822 B+ commit to compress to 0x0014, got kind \(big_kind)")
+    }
+    if big_wire >= 800u64 || big_start + 16u64 + big_wire != big_end {
+        fail("822 B+ commit did not shrink cleanly: wire=\(big_wire) B")
+    }
+    if option.is_none(disk_state(db).journal_zstd.encoder) {
+        fail("822 B+ commit did not use the Zstd1 encoder")
+    }
+
+    close_without_cut(take db)?
+    options.create = false
+    let mut reopened = open_funded(tasks, dir, c, r, options)?
+    let (re_acc, re_notes) = {
+        let mut decl = declare(reopened, Open)?
+        let mut t_acc = declare_table_with(
+            mut decl,
+            "accounts",
+            std.codec.key_u32(),
+            std.codec.of_u64(),
+        )?
+        let acc_h = finish(mut decl, take t_acc)?
+        let mut t_notes = declare_table_with(
+            mut decl,
+            "notes",
+            std.codec.key_u64(),
+            std.codec.of_bytes(),
+        )?
+        let notes_h = finish(mut decl, take t_notes)?
+        let _ = seal(mut reopened, take decl)?
+        (acc_h, notes_h)
+    }
+    let rd = reader(reopened)?
+    let snap = snapshot(reopened)
+    if get(rd, snap, re_acc, 1u32)? != Some(950u64)
+        || get(rd, snap, re_acc, 2u32)? != Some(1050u64)
+        || get(rd, snap, re_notes, 1u64)? != Some(small_payload)
+        || get(rd, snap, re_notes, 2u64)? != Some(big_payload) {
+        fail("reopened state diverged after mixed 0x0011 + 0x0014 tail")
+    }
+    close(take reopened)
 }

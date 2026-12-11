@@ -1312,6 +1312,168 @@ fn ordered_outrun_server_zero_1013_closes(
     Ok(())
 }
 
+// Lane 30676 P0 #2 bug law: when Head inbox is full (PostHeld) with a pending
+// QueueCursor AND an elapsed ordered-queue retry_at (DueQueue <= now),
+// wire_row_turn MUST return Waiting (yielding to Head) instead of spinning
+// forever on DueQueue -> CreditWake -> wire_ordered_output early-return, and
+// must make clean forward progress once Head drains with zero 1013 closes.
+@test
+fn wire_row_turn_full_head_due_queue_no_livelock(
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    sink: Telemetry,
+) -> Result[(), String] waits {
+    let mut rig = w3c_rig(tasks, clock, random, sink)
+    let stream = w3c_stream(rig, 0u32)
+    let owner = ordered_law_claim(mut rig, stream, 1u64)
+    wire_install_queue(
+        mut rig.work,
+        stream,
+        1u64,
+        latest.new(arc.new(true)),
+        QueueReady(clone(owner), None, None),
+    )
+    let _ = replace(mut rig.work.state.retained.queue_ready, None)
+    let publishing = ordered_law_publisher(mut rig, tasks)
+    let (release, _returned): (Sender[CreditRelease], Receiver[CreditRelease]) = channel.new(16u64)
+
+    // 1. Seed one completed ordered call so an ordered queue and cursor exist.
+    cursor_backpressure_call(mut rig, release, 0u64, [])?
+    cursor_backpressure_call(mut rig, release, 1u64, [])?
+    if let PostTaken = wire_post(mut rig.work, wire_me(rig.owner)) {} else {
+        return Error("initial ordered calls did not post")
+    }
+    cursor_backpressure_replies(mut rig, 0u64)?
+
+    // 2. Fill Head's inbox to capacity (simulating Head paused on checkpoint I/O),
+    //    stage a QueueCursor + next ordered call, and let wire.retry_at elapse.
+    {
+        let LifecycleHead(head) = view rig.owner.head else {
+            return Error("missing Head inbox")
+        }
+        for _ in 0u64 .. 5u64 {
+            result.unwrap(channel.try_send(head, HeadWake))
+        }
+    }
+    cursor_backpressure_window(mut rig, 1u64)?
+    cursor_backpressure_call(mut rig, release, 2u64, [])?
+    if let Some(mut wire) = rig.work.state.retained.ordered {
+        wire.retry_at = Some(host.mono_ns(clock))
+    } else {
+        return Error("missing ordered wire state")
+    }
+
+    // 3. Run wire_row_slice with contested=true: must settle to Waiting in <= 2 turns,
+    //    never returning OtherRowReady forever (which livelocks serve_rows_loop).
+    let (pub_tx, _pub_rx) = publisher_channel(8u64, RowsOnly)
+    rig.owner.publisher = Some(take pub_tx)
+    let (take owned, take state, writes) = digest_law_seat(mut rig, 1u64, 1u64)
+    let mut row = take owned
+    let mut shared = take state
+    shared.steps = replace(mut row.turn.steps, None)
+    row.transport.hello_seen = true
+    row.turn.opening.hello_at = None
+    let mut effects: Deque[ServeInput] = deque.new()
+    let mut settled = false
+    for _ in 0u64 .. 16u64 {
+        match wire_row_slice(mut row, mut shared, mut effects, true) {
+            Waiting => {
+                settled = true
+                break
+            },
+            OtherRowReady => (),
+            Finished(_) => return Error("wire_row_slice ended session under full Head inbox"),
+        }
+    }
+    if !settled {
+        return Error(
+            "wire_row_slice livelocked (OtherRowReady x16) under full Head inbox + DueQueue",
+        )
+    }
+    if row.transport.closing {
+        return Error("wire_row_slice closed session (1013) under full Head inbox")
+    }
+    if option.is_none(row.transport.post_retry) {
+        return Error("wire_row_slice did not arm post_retry after PostHeld")
+    }
+    if list.len(row.work.state.retained.queue_cursors) != 1u64
+        || list.len(row.work.state.requests.posts) != 1u64 {
+        return Error("held cursor/call was lost while Head inbox was full")
+    }
+
+    // 4. Drain Head, trigger HeadRetry, and verify forward progress with zero closes.
+    cursor_backpressure_drain(mut rig)
+    deque.push_back(mut row.transport.mail, wire_event(HeadRetry))
+    let Waiting = wire_row_run(mut row, mut shared, mut effects) else {
+        return Error("wire_row_run did not settle after HeadRetry")
+    }
+    if row.transport.closing {
+        return Error("wire_row_run closed session after HeadRetry")
+    }
+    if list.len(row.work.state.retained.queue_cursors) != 0u64
+        || list.len(row.work.state.requests.posts) != 0u64 {
+        return Error("held cursor/call did not flush to Head after Head drained")
+    }
+    cursor_backpressure_drain(mut rig)
+    let _ = result.unwrap(channel.receive(rig.inbox))
+    deque.push_back(mut row.transport.mail, wire_event(CreditWake))
+    let Waiting = wire_row_run(mut row, mut shared, mut effects) else {
+        return Error("wire_row_run did not settle while checking ordered write")
+    }
+    cursor_backpressure_drain(mut rig)
+    let _ = result.unwrap(channel.receive(rig.inbox))
+    deque.push_back(mut row.transport.mail, wire_event(CreditWake))
+    let Waiting = wire_row_run(mut row, mut shared, mut effects) else {
+        return Error("wire_row_run did not settle while emitting ordered Batch")
+    }
+    if row.transport.closing {
+        return Error("wire_row_run closed session while emitting Batch")
+    }
+    let mut saw_batch = false
+    while let Ok(raw) = channel.try_receive(writes) {
+        if let Some(Unit(1u64, _, _)) = decode_front_output(raw) {
+            saw_batch = true
+        }
+    }
+    if !saw_batch {
+        return Error("ordered Batch reply never reached Front after Head drained")
+    }
+
+    // 5. Complete Sent and verify a stale DueQueue with empty port also clears cleanly.
+    deque.push_back(mut row.transport.mail, wire_event(Sent))
+    let Waiting = wire_row_run(mut row, mut shared, mut effects) else {
+        return Error("wire_row_run did not settle after Sent")
+    }
+    if let Some(mut wire) = row.work.state.retained.ordered {
+        wire.retry_at = Some(host.mono_ns(clock))
+    }
+    let mut cleared = false
+    for _ in 0u64 .. 16u64 {
+        match wire_row_slice(mut row, mut shared, mut effects, true) {
+            Waiting => {
+                cleared = true
+                break
+            },
+            OtherRowReady => (),
+            Finished(_) => return Error("wire_row_slice ended session on stale DueQueue"),
+        }
+    }
+    if !cleared {
+        return Error("wire_row_slice livelocked on stale DueQueue with empty queue port")
+    }
+    if let Some(wire) = row.work.state.retained.ordered {
+        if option.is_some(wire.retry_at) {
+            return Error("stale DueQueue with empty queue port did not clear retry_at")
+        }
+    }
+
+    digest_law_restore(mut rig, take row, take shared)
+    ordered_law_finish(mut rig, take publishing)
+    w3c_close(take rig)
+    Ok(())
+}
+
 // W1-8 L33 bug law: QueueSendPort's dense ring MUST NEVER reuse a ring index while its
 // position is still outstanding (including modulo wrap-around collisions) or after the
 // queue owner has changed (owner epoch rotation).
