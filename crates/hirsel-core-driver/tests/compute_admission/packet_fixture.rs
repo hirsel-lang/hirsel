@@ -272,7 +272,36 @@ fn packet_boundary() -> Result<(), Box<dyn std::error::Error>> {
     let app = dir.path().join("app");
     std::fs::create_dir(&app)?;
     let source = PathBuf::from(std::env::var_os("HIRSEL_PACKET_FIXTURE_SOURCE").unwrap());
-    std::fs::copy(source, app.join("main.hirsel"))?;
+    let source = std::fs::read_to_string(source)?;
+    std::fs::write(
+        app.join("main.hirsel"),
+        source
+            + r#"
+fn import_pair(take sending: Secret, take receiving: Secret) -> Result[
+    (packet.Sealer, packet.Opener), schedule.ScheduleError
+] {
+    let profile: schedule.Profile13 = Tls13(Aes128GcmSha256)
+    let mut tx = match schedule.import_traffic(profile, take sending) {
+        Ok(take schedule) => take schedule,
+        Error((error, _)) => return Error(error),
+    }
+    let rx = match schedule.import_traffic(profile, take receiving) {
+        Ok(take schedule) => take schedule,
+        Error((error, _)) => return Error(error),
+    }
+    let sealer = schedule.sealer(mut tx, Application, 0u64, 0u64)?
+    let opener = schedule.opener(rx, Application)?
+    Ok((take sealer, take opener))
+}
+
+pub fn open_pair(take tx: Secret, take rx: Secret, plan: u64) -> Result[Keys, Refusal] {
+    match import_pair(take tx, take rx) {
+        Ok((take sealer, take opener)) => Ok(Keys(send: Some(take sealer), receive: Some(take opener))),
+        Error(error) => Error(schedule_error(plan, error, false)),
+    }
+}
+"#,
+    )?;
     let mut request = CheckRequest::library_request(None, &dir.path().join("store"))?;
     let package = crate::package("local/app");
     let mut fixture =
@@ -280,7 +309,7 @@ fn packet_boundary() -> Result<(), Box<dyn std::error::Error>> {
     fixture.dependencies = vec![crate::package("core"), crate::package("std")];
     request.inputs.packages.push(fixture);
     let path = |name| DefPath::from_full(&format!("local/app@1/main/{name}")).unwrap();
-    let roots = ["open", "seal", "receive", "discard", "stop"].map(path);
+    let roots = ["open", "open_pair", "seal", "receive", "discard", "stop"].map(path);
     let mut driver = Driver::new(hirsel_compiler_id::IDENTITY);
     let profile = ComputeProfile {
         memory_pages: 8,
@@ -354,13 +383,13 @@ fn packet_boundary() -> Result<(), Box<dyn std::error::Error>> {
             .status,
         BAD_ARGUMENT
     );
-    for (machine, send, recv) in [
-        (&mut left, &left_send, &left_receive),
-        (&mut right, &right_send, &right_receive),
+    for (entry, machine, send, recv) in [
+        (open, &mut left, &left_send, &left_receive),
+        (entry("open_pair"), &mut right, &right_send, &right_receive),
     ] {
-        let answer = machine.open(open, 2, NORMAL_BYTES, send, recv);
+        let answer = machine.open(entry, 2, NORMAL_BYTES, send, recv);
         assert_eq!(answer.status, 0, "{:?}", answer.causes);
-        assert_eq!(answer.result, [0; 4]);
+        assert_eq!(answer.result, [0; 4], "{answer:?}");
         assert_eq!(machine.held(), (HELD, 2048));
         assert!(machine.contains_iv(&c2s));
         assert!(machine.contains_iv(&s2c));

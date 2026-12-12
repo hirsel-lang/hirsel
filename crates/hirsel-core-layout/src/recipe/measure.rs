@@ -186,6 +186,8 @@ pub(super) fn measure<'r>(
                 "a region block holds only plain or region data",
             ));
         }
+        // Packet operations and cleanup read opaque keys as u64 on both targets.
+        FieldTy::Handle(Handle::Secret | Handle::Media) => (8, 8, 8),
         FieldTy::Handle(Handle::Sender | Handle::Receiver) => (pointer, pointer, 24),
         FieldTy::Box(_)
         | FieldTy::Rc(_)
