@@ -1,0 +1,176 @@
+fn release_law_push(mut batch: CrossPubBatch, id: u64, n: u64, value: u8) {
+    push_cross_ordered(
+        mut batch,
+        CrossQueueDeliveryMeta(
+            row_id: 17u64,
+            send_id: id,
+            queue_id: 23u64,
+            position: id + 100u64,
+            pre_status: Some(CROSS_PRE_ISSUED),
+            pre_fence_epoch: 7u64,
+        ),
+        CrossNumbered(23u64, id + 100u64),
+        list.filled(n, value),
+        91u64,
+    )
+}
+
+// Hold the first reply in Serve mail across the next full-size receive. The
+// relay can hold exactly one inbox worth of content, even after a local send.
+@test
+fn w3_1_single_ordered_release_keeps_relay_room(tasks: Tasks) -> Result[(), String] waits {
+    let n = 65536u64
+    let (
+        to,
+        take inbox,
+    ): (core.Client[HeadToServe], Inbox[HeadToServe]) = result.unwrap(conn.new(2u64, bytes n))
+    let mut batch = new_cross_pub_batch(Some(conn.client(to)))
+    batch.version = Some(91u64)
+    batch.round = Some(91u64)
+    batch.owner_fence_epoch = 8u64
+    release_law_push(mut batch, 1u64, n, 1u8)
+    flush_cross_pub_batch(mut batch)
+    // A second slot is free, but the first payload occupies all byte room.
+    let Error(Full(_)) = conn.try_send(to, CrossQueueChecked(17u64, 4u64, b"x")) else {
+        return Error("release did not occupy the full connection room")
+    }
+    let (send, events): (Sender[ServeInput], Receiver[ServeInput]) = channel.new(2u64)
+    let (ack, consumed): (Sender[()], Receiver[()]) = channel.new(1u64)
+    let relay = task.spawn(
+        tasks,
+        bytes head_to_serve_relay_bytes(n),
+        (take inbox, take send, take consumed),
+        run_head_to_serve_relay,
+    )
+    let mut mail: Deque[WireEvent] = deque.new()
+    for id in 1u64 .. 3u64 {
+        let Ok(CrossHeadMsg(take boxed)) = channel.receive(events) else {
+            return Error("relay closed before a full-size reply")
+        }
+        let ReleasedBatch(
+            Some(91u64),
+            Some(round),
+            8u64,
+            take fences,
+            take body,
+        ) = box.unbox(take boxed) else {
+            return Error("lost release metadata")
+        }
+        assert(round == 90u64 + id && list.len(fences) == 0u64)
+        let ReleasedOrdered(_) = view body else {
+            return Error("single reply used the group codec")
+        }
+        let CrossReleasedPayload(
+            ordered: take replies,
+            ..,
+        ) = option.unwrap(decode_cross_released_payload(body))
+        push_cross_replies_to_mail(mut mail, take replies)
+        drop(take body)
+        if id == 1u64 {
+            batch.round = Some(92u64)
+            batch.version = Some(91u64)
+            release_law_push(mut batch, 2u64, n, 2u8)
+            flush_cross_pub_batch(mut batch)
+            assert(!result.is_ok(channel.try_receive(events)))
+        }
+        result.unwrap(channel.send(ack, ()))
+    }
+    drop(take batch)
+    drop(take to)
+    let Ok(CrossHeadClosed) = channel.receive(events) else {
+        return Error("unexpected relay tail")
+    }
+    result.unwrap(task.join(take relay))
+    let Some(WireEvent(e: CrossQueueRepliesEv(take replies))) = deque.pop_front(mut mail) else {
+        return Error("missing ordered mail")
+    }
+    assert(deque.len(mail) == 0u64 && list.len(replies) == 2u64)
+    for i in 0u64 .. 2u64 {
+        let row = view replies[i]
+        assert(row.row_id == 17u64 && row.send_id == i + 1u64 && row.queue_id == 23u64)
+        assert(row.position == i + 101u64 && row.kind == CROSS_QPOS_NUMBERED)
+        assert(row.settled_cursor == 0u64 && row.version == 91u64)
+        assert(row.pre_status == CROSS_PRE_ISSUED && row.pre_fence_epoch == 7u64)
+        assert(row.payload == list.filled(n, int.narrow(i + 1u64)))
+    }
+    Ok(())
+}
+
+// An ordered reply may share its release with room grants, owner updates or
+// other sends. Keep all of them on the one FIFO connection in the same batch.
+@test
+fn w3_1_ordered_release_keeps_companions() -> Result[(), String] waits {
+    let (
+        to,
+        inbox,
+    ): (
+        core.Client[HeadToServe],
+        Inbox[HeadToServe],
+    ) = result.unwrap(conn.new(4u64, bytes 65536u64))
+    let mut batch = new_cross_pub_batch(Some(take to))
+    for round in 1u64 .. 5u64 {
+        batch.round = Some(round)
+        if round < 4u64 {
+            release_law_push(mut batch, round, 9u64, 42u8)
+        }
+        if round == 1u64 {
+            list.push(
+                mut batch.room_grants,
+                CrossRoomGrantUpdatePayload(row_id: 17u64, round, slots: [None]),
+            )
+        } else if round == 2u64 {
+            push_cross_delivery(
+                mut batch,
+                31u64,
+                Update(
+                    version: 92u64,
+                    content: None,
+                    outcomes: [LocalDelivery(99u64, EncodedOutcome(b"later"), None)],
+                    exact: false,
+                    reader_age: None,
+                    slot: None,
+                ),
+            )
+        } else if round == 3u64 {
+            for id in 4u64 .. 43u64 {
+                release_law_push(mut batch, id, 9u64, 42u8)
+            }
+        }
+        flush_cross_pub_batch(mut batch)
+    }
+    for i in 1u64 .. 5u64 {
+        let Ok(ReleasedBatch(None, Some(round), _, _, take body)) = conn.receive(inbox) else {
+            return Error("release was split or lost")
+        }
+        assert(i == round)
+        if i == 4u64 {
+            let ReleaseOnly = view body else {
+                return Error("empty release retained a body")
+            }
+            continue
+        }
+        let ReleasedGroup(_) = view body else {
+            return Error("release lost companions")
+        }
+        let decoded = option.unwrap(decode_cross_released_payload(body))
+        assert(decoded.ordered[0u64].send_id == i)
+        if i == 1u64 {
+            assert(decoded.room_grants[0u64].row_id == 17u64)
+            assert(decoded.room_grants[0u64].round == i)
+        } else if i == 2u64 {
+            let row = view decoded.deliveries[0u64]
+            assert(row.row_id == 31u64 && row.version == 92u64)
+            let CrossLocalDone(99u64, CrossEncoded(raw), _) = view row.outcomes[0u64] else {
+                return Error("missing second owner outcome")
+            }
+            assert(raw == b"later")
+        } else {
+            assert(list.len(decoded.ordered) == 40u64)
+            for j in 0u64 .. 40u64 {
+                assert(decoded.ordered[j].send_id == j + 3u64)
+                assert(decoded.ordered[j].position == j + 103u64)
+            }
+        }
+    }
+    Ok(())
+}
