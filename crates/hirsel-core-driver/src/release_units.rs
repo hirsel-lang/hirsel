@@ -306,7 +306,7 @@ impl CheckProduct {
                 (
                     instance.annex(&sources)?,
                     Some(UnitModule::Encoded(
-                        instance.code.shared(),
+                        instance.code.clone(),
                         instance.values.clone(),
                     )),
                 )
@@ -462,4 +462,74 @@ fn classify(hash: ContentHash, bytes: &[u8]) -> io::Result<Option<wire::InlineGr
     )
     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     Ok(wire::InlineGroup::from_group(hash, &decoded))
+}
+
+#[cfg(test)]
+#[test]
+fn release_publication_leaves_each_assembly_body_compact() {
+    use crate::code_admission::packed;
+    use std::fmt::Write as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let app = dir.path().join("app");
+    std::fs::create_dir(&app).unwrap();
+    let mut source = String::new();
+    for leaf in 0..8 {
+        writeln!(
+            source,
+            "fn leaf_{leaf}(input: u64) -> u64 {{\n    let mut n = input"
+        )
+        .unwrap();
+        for offset in 1..96 {
+            writeln!(source, "    n = n + {}u64", offset + leaf).unwrap();
+        }
+        source.push_str("    n\n}\n");
+    }
+    source.push_str("fn main() -> Result[(), ()] {\n");
+    for leaf in 0..8 {
+        let expected = 1 + (1..96).map(|offset| offset + leaf).sum::<usize>();
+        writeln!(source, "    assert(leaf_{leaf}(1u64) == {expected}u64)").unwrap();
+    }
+    source.push_str("    Ok(())\n}\n");
+    std::fs::write(app.join("main.hirsel"), source).unwrap();
+    let libraries = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../core");
+    let request =
+        crate::CheckRequest::program(&app, &libraries, &dir.path().join("store")).unwrap();
+    let entry = request.entry.clone().unwrap();
+    let compiler = hirsel_compiler_id::IDENTITY;
+    let product = crate::Driver::new(compiler)
+        .check(request, &mut crate::Meter::new(false))
+        .unwrap();
+    let options = crate::test_fixtures::native_options(compiler, Backend::Cranelift, dir.path());
+    let reached = product.reachable_recipe(&entry, &options).unwrap();
+    let store = CodeStore::cache(&options.cas).unwrap();
+    let publication = product
+        .publish_release(&entry, &reached, &options, &store, 0)
+        .unwrap();
+
+    for leaf in 0..8 {
+        let definition = DefPath::from_full(&format!("local/app@1/main/leaf_{leaf}")).unwrap();
+        let identity = Identity::plain(definition);
+        let unit = &publication.units[&identity];
+        let UnitModule::Encoded(code, _) = &unit.module else {
+            panic!("{identity:?} was decoded during publication");
+        };
+        let body = &reached.materialized.get(&identity).code;
+        assert!(code.shares_storage(body));
+        let bytes = body.bytes();
+        assert!(matches!(&bytes, std::borrow::Cow::Owned(_)));
+        let stored = packed::read(&store, ObjectKind::Body, unit.code.body).unwrap();
+        assert_eq!(ObjectKind::Body.hash(&stored), unit.code.body.hash);
+        assert_eq!(stored, bytes.as_ref());
+    }
+
+    let counters = reached.counters;
+    drop(reached);
+    let build = publication.assemble_with(&options, counters, None).unwrap();
+    assert!(
+        std::process::Command::new(build.executable)
+            .status()
+            .unwrap()
+            .success()
+    );
 }

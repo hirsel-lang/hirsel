@@ -221,9 +221,8 @@ pub(super) struct Unit {
 #[derive(Clone)]
 enum UnitModule {
     Decoded(Box<Module>),
-    /// Shares the normal body already held by the materialized instance, with
-    /// the values its constant slots bind.
-    Encoded(Arc<[u8]>, crate::instances::Bindings),
+    /// Keep the instance's compact body until this unit is decoded for assembly.
+    Encoded(crate::instances::BodyCode, crate::instances::Bindings),
     /// Reopen the admitted body only when release lowering needs it.
     Admitted(Arc<crate::code_admission::AdmittedModule>),
 }
@@ -912,7 +911,7 @@ fn publish_adapter(
         .expect("Publish adapter is a 1-member non-recursive group");
     let unit = Unit {
         code,
-        module: UnitModule::Encoded(Arc::clone(&body_bytes), None),
+        module: UnitModule::Encoded(Arc::clone(&body_bytes).into(), None),
         values: None,
         annex: Arc::new(annex),
         builtins,

@@ -24,7 +24,7 @@ impl UnitModule {
     pub(super) fn into_bound(self, annex: &Annex, identity: &Identity) -> Module {
         let mut module = match self {
             Self::Decoded(module) => return *module,
-            Self::Encoded(bytes, values) => Self::decode_body(&bytes, &values),
+            Self::Encoded(code, values) => Self::decode_body(&code.bytes(), &values),
             Self::Admitted(body) => match Arc::try_unwrap(body) {
                 Ok(body) => body.into_module(),
                 Err(body) => body.decode_fresh(),
@@ -41,7 +41,7 @@ impl UnitModule {
     pub(super) fn decode(&mut self, rows: &mut HashSet<Row>) {
         let mut module = match self {
             Self::Decoded(_) => return,
-            Self::Encoded(bytes, values) => Self::decode_body(bytes, values),
+            Self::Encoded(code, values) => Self::decode_body(&code.bytes(), values),
             Self::Admitted(body) => body.decode_fresh(),
         };
         share_rows(&mut module, rows);
@@ -58,8 +58,8 @@ impl Unit {
     pub(in crate::native) fn unbound(&self) -> Cow<'_, Module> {
         match &self.module {
             UnitModule::Decoded(module) => Cow::Borrowed(module),
-            UnitModule::Encoded(bytes, values) => {
-                Cow::Owned(UnitModule::decode_body(bytes, values))
+            UnitModule::Encoded(code, values) => {
+                Cow::Owned(UnitModule::decode_body(&code.bytes(), values))
             }
             UnitModule::Admitted(body) => Cow::Owned(body.decode_fresh()),
         }
@@ -135,7 +135,10 @@ impl StagedStdUnit {
         .map_err(io::Error::other)?;
         Ok(Unit {
             code: self.code,
-            module: UnitModule::Encoded(self.body.read()?.into(), self.values.clone()),
+            module: UnitModule::Encoded(
+                Arc::<[u8]>::from(self.body.read()?).into(),
+                self.values.clone(),
+            ),
             values: self.values,
             annex: Arc::new(annex),
             builtins: self.builtins,
@@ -165,10 +168,10 @@ pub(in crate::native) fn prepare_std_unit(
             len: bytes.len() as u64,
         },
     );
-    let body_bytes = instance.code.shared();
+    let body_bytes = instance.code.bytes();
     let unit = Unit {
         code,
-        module: UnitModule::Encoded(Arc::clone(&body_bytes), instance.values.clone()),
+        module: UnitModule::Encoded(instance.code.clone(), instance.values.clone()),
         values: instance.values.clone(),
         annex: Arc::new(annex),
         builtins: instance_builtins(instance),

@@ -56,6 +56,11 @@ impl BodyCode {
             Storage::Frame { .. } => Arc::from(self.bytes().into_owned()),
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn shares_storage(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
 }
 
 impl From<Arc<[u8]>> for BodyCode {
