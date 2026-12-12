@@ -354,12 +354,15 @@ impl DirectoryRef {
 
 /// The exclusive dispatcher claim supplies mutation rights. Wait FIFOs keep a
 /// shared pointer to the directory and resolve generation-checked slots through it.
-pub struct MountedDirectory(DirectoryRef);
+pub struct MountedDirectory {
+    directory: DirectoryRef,
+    pub(super) cooling: super::stack_cooling::StackCooling,
+}
 
 impl std::ops::Deref for MountedDirectory {
     type Target = DirectoryRef;
     fn deref(&self) -> &DirectoryRef {
-        &self.0
+        &self.directory
     }
 }
 
@@ -368,7 +371,10 @@ impl MountedDirectory {
     /// The caller holds the only dispatcher's claim and pins this directory
     /// for all its turns and for every queue containing keys from this run.
     pub unsafe fn bind(directory: DirectoryRef) -> Self {
-        Self(directory)
+        Self {
+            directory,
+            cooling: super::stack_cooling::StackCooling::default(),
+        }
     }
 
     pub fn mount_root(&mut self, task: *mut Task) {
@@ -434,7 +440,7 @@ impl MountedDirectory {
 
     pub fn take_timer(&mut self, key: TaskKey, arm: u64) -> Option<ptr::NonNull<Task>> {
         // SAFETY: the serial dispatcher has the slot's only scheduling turn.
-        let timer = unsafe { &mut *self.0.timer(key, false)?.as_ptr() };
+        let timer = unsafe { &mut *self.directory.timer(key, false)?.as_ptr() };
         if !matches!(timer.armed(), Some(WaitTimer::Host(timer)) if timer.arm == arm) {
             return None;
         }
@@ -487,7 +493,13 @@ impl Positions<TaskKey> for MountedDirectory {
     )]
     fn timer(&mut self, task: TaskKey) -> &mut Timer {
         // SAFETY: the dispatcher holds sole custody of this task and timer.
-        let slot = unsafe { &mut *self.0.timer(task, true).expect("live timer").as_ptr() };
+        let slot = unsafe {
+            &mut *self
+                .directory
+                .timer(task, true)
+                .expect("live timer")
+                .as_ptr()
+        };
         let WaitTimer::Host(timer) = slot.timer_storage() else {
             unreachable!("host timer")
         };
@@ -497,7 +509,7 @@ impl Positions<TaskKey> for MountedDirectory {
     #[expect(clippy::unreachable, reason = "the task waits on a host timer")]
     fn remove_timer(&mut self, task: TaskKey) -> Option<Timer> {
         // SAFETY: only the serial dispatcher removes this registration.
-        let slot = unsafe { &mut *self.0.timer(task, false)?.as_ptr() };
+        let slot = unsafe { &mut *self.directory.timer(task, false)?.as_ptr() };
         match slot.disarm() {
             WaitTimer::Host(timer) => Some(timer),
             WaitTimer::Cell(_) => unreachable!("host timer"),
@@ -537,7 +549,7 @@ impl Task {
     /// The caller owns the live task's scheduling turn.
     pub(super) unsafe fn armed<'a>(task: *mut Self) -> Option<&'a WaitTimer> {
         unsafe {
-            let timer = (*(*task).run).tasks.0.timer((*task).key, false)?;
+            let timer = (*(*task).run).tasks.directory.timer((*task).key, false)?;
             (*timer.as_ptr()).armed()
         }
     }
@@ -548,7 +560,7 @@ impl Task {
         unsafe {
             (*(*task).run)
                 .tasks
-                .0
+                .directory
                 .timer((*task).key, false)
                 .map_or_else(WaitTimer::default, |timer| (*timer.as_ptr()).disarm())
         }
@@ -559,7 +571,7 @@ impl Task {
     #[expect(clippy::expect_used, reason = "the task is live in its run")]
     pub(super) unsafe fn timer_storage<'a>(task: *mut Self) -> &'a mut WaitTimer {
         unsafe {
-            let timer = (*(*task).run).tasks.0.timer((*task).key, true);
+            let timer = (*(*task).run).tasks.directory.timer((*task).key, true);
             (*timer.expect("live task").as_ptr()).timer_storage()
         }
     }
@@ -626,7 +638,7 @@ impl Waiters {
         // SAFETY: the active task owns the queue. An occupied queue belongs to this run.
         unsafe {
             let key = (*task).key;
-            (*queue).0.directory = (*(*task).run).tasks.0.erase();
+            (*queue).0.directory = (*(*task).run).tasks.directory.erase();
             let record = Task::continuation(task);
             (*record).waiting_on = queue;
             let Some(last) = (*queue).0.last.replace(key) else {

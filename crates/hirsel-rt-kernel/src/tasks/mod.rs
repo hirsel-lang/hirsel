@@ -73,6 +73,7 @@ pub use provider_op::{
 };
 use provider_op::{Wake, give_back};
 pub mod quiet;
+mod stack_cooling;
 pub mod stop;
 pub mod storage;
 use crate::tasks::timers::{Positions, Timer, TimerHeap};
@@ -163,10 +164,11 @@ pub struct Task {
     pub run: *mut Scheduler,
     pub key: TaskKey,
     pub operation: *mut Operation,
-    /// The scheduler's warm list: tasks a serial run dispatched since network
-    /// idle last released the stack pages below their parked frames.
+    /// Links in the dispatcher's stack cooling lists. The head's previous
+    /// link points to itself. An unlinked task has no previous link.
     pub warm_next: *mut Task,
     pub warm_previous: *mut Task,
+    /// Which cooling list holds this task, when linked.
     pub warm: bool,
     #[cfg(feature = "record")]
     pub channel_tape: ChannelTape,
@@ -248,8 +250,7 @@ pub struct Scheduler {
     pub vacates: bool,
     pub timers: TimerHeap<TaskKey>,
     pub next: u64,
-    /// Tasks dispatched since the last network idle, whose parked stacks may
-    /// hold pages below their live frames.
+    /// Tasks dispatched since the last batch began its cooling delay.
     pub warm: *mut Task,
     pub test_chooser: Option<TestChooser>,
     pub provider: SchedulerProvider,
@@ -562,71 +563,8 @@ impl Scheduler {
         }
         crate::task_heap::executing::idle_wait(
             timeout_ns,
-            self.stacks.has_warm_kept() || !self.warm.is_null() || deferred_trim,
+            self.stacks.has_warm_kept() || deferred_trim,
         )
-    }
-
-    /// Record a serial dispatch: until the next network idle, the task's
-    /// stack may grow below wherever it parks.
-    ///
-    /// # Safety
-    /// The serial dispatcher has exclusive custody of `task`, which is live.
-    #[inline]
-    unsafe fn mark_warm(&mut self, task: *mut Task) {
-        // SAFETY: per the contract; the warm list holds only live tasks.
-        unsafe {
-            if (*task).warm {
-                return;
-            }
-            (*task).warm = true;
-            (*task).warm_previous = ptr::null_mut();
-            (*task).warm_next = self.warm;
-            if !self.warm.is_null() {
-                (*self.warm).warm_previous = task;
-            }
-            self.warm = task;
-        }
-    }
-
-    /// # Safety
-    /// `task` is live and owned by this scheduler's dispatcher.
-    unsafe fn unmark_warm(&mut self, task: *mut Task) {
-        // SAFETY: per the contract; warm neighbours are live tasks.
-        unsafe {
-            if !(*task).warm {
-                return;
-            }
-            let (previous, next) = ((*task).warm_previous, (*task).warm_next);
-            if previous.is_null() {
-                self.warm = next;
-            } else {
-                (*previous).warm_next = next;
-            }
-            if !next.is_null() {
-                (*next).warm_previous = previous;
-            }
-            (*task).warm = false;
-        }
-    }
-
-    /// Release the pages below each parked frame of every task that ran since
-    /// the last network idle, however deep it went while running.
-    fn cool_warm(&mut self) {
-        let mut task = std::mem::replace(&mut self.warm, ptr::null_mut());
-        // SAFETY: the serial dispatcher has exclusive custody of these tasks.
-        // A waiting stack's saved SP begins the switch frame, below the
-        // caller's live frames and any caller red zone.
-        unsafe {
-            while !task.is_null() {
-                if ((*task).state.local_wait() || (*task).state == State::Provider)
-                    && let Some(stack) = &(*task).stack
-                {
-                    stack.discard_below((*task).sp.addr());
-                }
-                (*task).warm = false;
-                task = (*task).warm_next;
-            }
-        }
     }
 
     /// Wait for something to run. With `vacate`, a pooled run that holds no
@@ -665,6 +603,7 @@ impl Scheduler {
                 crate::readiness::quiescence::Decision::Park => {}
             }
         }
+        let deadline = self.stack_cooling_deadline(deadline);
         if crate::units::on_unit() {
             if vacate && self.mounted == 0 {
                 return Some(deadline);

@@ -416,9 +416,7 @@ pub(super) unsafe fn park_vacate_deadline(
 }
 
 impl Scheduler {
-    /// A stackful Unit parks outside the network poller. Give its parked
-    /// task frames and deferred heap trim the same idle grace period before
-    /// discarding dead pages.
+    /// Give a stackful Unit's heap the park-time trim grace period.
     ///
     /// # Safety
     /// The idle dispatcher has exclusive custody of the pinned root and its heap.
@@ -438,29 +436,11 @@ impl Scheduler {
         } else {
             None
         };
-        let stack_due = (!self.warm.is_null()).then(|| {
-            trim_due.unwrap_or_else(|| {
-                super::clock::turn_monotonic_ns()
-                    .saturating_add(crate::task_heap::RELEASE_DELAY_MS as u64 * 1_000_000)
-            })
-        });
-        let Some(release) = trim_due.or(stack_due) else {
-            crate::units::park(deadline);
-            return;
-        };
-        let park_deadline = Some(deadline.map_or(release, |at| at.min(release)));
+        let park_deadline = trim_due.into_iter().chain(deadline).min();
         crate::units::park(park_deadline);
-        let wake_now = super::clock::turn_monotonic_ns();
         if trim_due.is_some() {
             // SAFETY: caller grants exclusive custody of root and its heap.
-            unsafe {
-                if let Some(heap) = (*(*root).running.context).existing_heap() {
-                    heap.finish_park_trim_at(wake_now);
-                }
-            }
-        }
-        if stack_due.is_some_and(|at| super::clock::HostDeadline::expired_at(at, wake_now)) {
-            self.cool_warm();
+            unsafe { finish_park_trim(root) };
         }
     }
 
@@ -471,6 +451,5 @@ impl Scheduler {
         // SAFETY: this is the dispatcher's idle release.
         unsafe { release_idle(self, root) };
         self.stacks.cool_kept();
-        self.cool_warm();
     }
 }

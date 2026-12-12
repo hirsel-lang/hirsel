@@ -541,7 +541,7 @@ unsafe fn dispatch_root<const VACATE: bool>(
             ptr::null_mut()
         };
         if VACATE && matches!(turn, Turn::Parked(_)) {
-            debug_assert!(run.runnable.is_empty() && run.mounted == 0 && run.warm.is_null());
+            debug_assert!(run.runnable.is_empty() && run.mounted == 0 && run.warm_stacks_empty());
             run.tasks.children(|task| (*task).run = ptr::null_mut());
             let operations = RunOperations::park(worker, operation_storage);
             if operations.is_some() {
@@ -740,10 +740,16 @@ impl RunPtr {
                         // A note a task made due itself, as a credit raise does by
                         // queueing its member, is published after this poll: the poll
                         // must not wait for an edge or a timer first.
+                        let deadline = run.timers.deadline();
+                        let deadline = if wait_for_net {
+                            run.stack_cooling_deadline(deadline)
+                        } else {
+                            deadline
+                        };
                         let poll = if wait_for_net && run.shared.due() {
                             Some(0)
                         } else {
-                            HostDeadline::poll_timeout(run.timers.deadline())
+                            HostDeadline::poll_timeout(deadline)
                         };
                         let tied_trim_due = if wait_for_net && !untied && poll != Some(0) {
                             stop::prepare_park_trim(root)
@@ -765,11 +771,11 @@ impl RunPtr {
                                 **resume = Resume::Net;
                                 return Turn::Parked(stop::park_vacate_deadline(
                                     root,
-                                    run.timers.deadline(),
+                                    deadline,
                                     run.share_heap,
                                 ));
                             }
-                            run.park_unit(root, run.timers.deadline());
+                            run.park_unit(root, deadline);
                             run.take_wakes(Some(0));
                         } else {
                             if untied {
