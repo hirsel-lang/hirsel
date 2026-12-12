@@ -659,6 +659,9 @@ fn check_manifest_slot_header(
 
 pub fn check_page_manifest_headers(d: Dir) -> Result[(), types.Failure] waits {
     let a = check_manifest_slot_header(d, MANIFEST_A)?
+    if let Some(Ok(())) = view a {
+        return Ok(())
+    }
     let b = check_manifest_slot_header(d, MANIFEST_B)?
     match (take a, take b) {
         (Some(Ok(())), _) => Ok(()),
@@ -669,15 +672,32 @@ pub fn check_page_manifest_headers(d: Dir) -> Result[(), types.Failure] waits {
     }
 }
 
+pub fn check_existing_manifest_headers(d: Dir) -> Result[bool, types.Failure] waits {
+    let a = check_manifest_slot_header(d, MANIFEST_A)?
+    if let Some(Ok(())) = view a {
+        return Ok(true)
+    }
+    let b = check_manifest_slot_header(d, MANIFEST_B)?
+    match (take a, take b) {
+        (Some(Ok(())), _) => Ok(true),
+        (_, Some(Ok(()))) => Ok(true),
+        (Some(Error(take err)), _) => Error(take err),
+        (None, Some(Error(take err))) => Error(take err),
+        (None, None) => Ok(false),
+    }
+}
+
+type ManifestSlotRaw = RawAbsent | RawCorrupt(types.Failure) | RawBytes(Bytes)
+
 type ManifestSlotRead =
     SlotAbsent
     | SlotCorrupt(types.Failure)
     | SlotValid(Bytes, types.StoreKey, PageManifest)
 
-fn read_manifest_slot(d: Dir, slot: String) -> Result[ManifestSlotRead, types.Failure] waits {
+fn read_manifest_slot_raw(d: Dir, slot: String) -> Result[ManifestSlotRaw, types.Failure] waits {
     let mut handle = match host.open(d, slot, Read) {
         Ok(take opened) => take opened,
-        Error(NotFound) => return Ok(SlotAbsent),
+        Error(NotFound) => return Ok(RawAbsent),
         Error(e) => return Error(Io(e)),
     }
     let size = match host.stat_file(mut handle) {
@@ -689,13 +709,13 @@ fn read_manifest_slot(d: Dir, slot: String) -> Result[ManifestSlotRead, types.Fa
     }
     if size > PAGE_MANIFEST_FILE_LIMIT {
         let _ = host.close(take handle)
-        return Ok(SlotCorrupt(format.disk_fault(slot, PAGE_MANIFEST_FILE_LIMIT, Malformed)))
+        return Ok(RawCorrupt(format.disk_fault(slot, PAGE_MANIFEST_FILE_LIMIT, Malformed)))
     }
     let raw = match read_disk_bytes(mut handle, slot, 0, size) {
         Ok(take bytes_read) => take bytes_read,
         Error(Corrupt(take fault)) => {
             let _ = host.close(take handle)
-            return Ok(SlotCorrupt(Corrupt(take fault)))
+            return Ok(RawCorrupt(Corrupt(take fault)))
         },
         Error(take hard) => {
             let _ = host.close(take handle)
@@ -703,15 +723,28 @@ fn read_manifest_slot(d: Dir, slot: String) -> Result[ManifestSlotRead, types.Fa
         },
     }
     disk_io(host.close(take handle))?
-    let decoded = disk_allocation(
-        scoped fn() -> Result[(types.StoreKey, PageManifest), types.Failure] {
-            disk_read_page_manifest(slot, raw)
+    Ok(RawBytes(take raw))
+}
+
+fn decode_manifest_slot_raw(
+    slot: String,
+    take raw_in: ManifestSlotRaw,
+) -> Result[ManifestSlotRead, types.Failure] {
+    match take raw_in {
+        RawAbsent => Ok(SlotAbsent),
+        RawCorrupt(take err) => Ok(SlotCorrupt(take err)),
+        RawBytes(take raw) => {
+            let decoded = disk_allocation(
+                scoped fn() -> Result[(types.StoreKey, PageManifest), types.Failure] {
+                    disk_read_page_manifest(slot, raw)
+                },
+            )
+            match take decoded {
+                Ok((id, take parsed)) => Ok(SlotValid(take raw, id, take parsed)),
+                Error(Corrupt(take fault)) => Ok(SlotCorrupt(Corrupt(take fault))),
+                Error(take hard) => Error(take hard),
+            }
         },
-    )
-    match take decoded {
-        Ok((id, take parsed)) => Ok(SlotValid(take raw, id, take parsed)),
-        Error(Corrupt(take fault)) => Ok(SlotCorrupt(Corrupt(take fault))),
-        Error(take hard) => Error(take hard),
     }
 }
 
@@ -734,34 +767,56 @@ pub type ManifestMirror {
 }
 
 fn select_manifest_slot(d: Dir) -> Result[SelectedSlot, types.Failure] waits {
-    let a = read_manifest_slot(d, MANIFEST_A)?
-    let b = read_manifest_slot(d, MANIFEST_B)?
+    let raw_a = read_manifest_slot_raw(d, MANIFEST_A)?
+    let raw_b = read_manifest_slot_raw(d, MANIFEST_B)?
+    let same_raw = match (view raw_a, view raw_b) {
+        (RawBytes(ba), RawBytes(bb)) => ba == bb,
+        _ => false,
+    }
+    if same_raw {
+        return match decode_manifest_slot_raw(MANIFEST_A, take raw_a)? {
+            SlotValid(
+                take raw,
+                id,
+                take m,
+            ) => Ok(SelectedSlot(
+                raw: take raw,
+                id,
+                manifest: take m,
+                other: MANIFEST_B,
+                mirrored: true,
+            )),
+            SlotCorrupt(take err) => Error(take err),
+            SlotAbsent => Error(Io(NotFound)),
+        }
+    }
+    let a = decode_manifest_slot_raw(MANIFEST_A, take raw_a)?
+    let b = decode_manifest_slot_raw(MANIFEST_B, take raw_b)?
     match (take a, take b) {
-        (SlotValid(take raw_a, id_a, take m_a), SlotValid(take raw_b, id_b, take m_b)) => {
-            let mirrored = raw_a == raw_b
+        (SlotValid(take bytes_a, id_a, take m_a), SlotValid(take bytes_b, id_b, take m_b)) => {
             if m_b.generation > m_a.generation {
                 Ok(SelectedSlot(
-                    raw: take raw_b,
+                    raw: take bytes_b,
                     id: id_b,
                     manifest: take m_b,
                     other: MANIFEST_A,
-                    mirrored,
+                    mirrored: false,
                 ))
             } else {
                 Ok(SelectedSlot(
-                    raw: take raw_a,
+                    raw: take bytes_a,
                     id: id_a,
                     manifest: take m_a,
                     other: MANIFEST_B,
-                    mirrored,
+                    mirrored: false,
                 ))
             }
         },
         (
-            SlotValid(take raw_a, id_a, take m_a),
+            SlotValid(take bytes_a, id_a, take m_a),
             _,
         ) => Ok(SelectedSlot(
-            raw: take raw_a,
+            raw: take bytes_a,
             id: id_a,
             manifest: take m_a,
             other: MANIFEST_B,
@@ -769,9 +824,9 @@ fn select_manifest_slot(d: Dir) -> Result[SelectedSlot, types.Failure] waits {
         )),
         (
             _,
-            SlotValid(take raw_b, id_b, take m_b),
+            SlotValid(take bytes_b, id_b, take m_b),
         ) => Ok(SelectedSlot(
-            raw: take raw_b,
+            raw: take bytes_b,
             id: id_b,
             manifest: take m_b,
             other: MANIFEST_A,
@@ -1514,6 +1569,26 @@ pub fn cleanup_directory_files_status(
     journal_floor: u64,
     mut name: String,
 ) -> Result[(u64, bool), types.Failure] waits {
+    cleanup_directory_files_with_extras(
+        d,
+        inventory,
+        extra_protected,
+        journal_floor,
+        false,
+        None,
+        mut name,
+    )
+}
+
+pub fn cleanup_directory_files_with_extras(
+    d: Dir,
+    inventory: Map[u64, pages.PagePack],
+    extra_protected: Option[View[Map[u64, ()]]],
+    journal_floor: u64,
+    remove_manifest_tmp: bool,
+    orphan_end_seq: Option[u64],
+    mut name: String,
+) -> Result[(u64, bool), types.Failure] waits {
     let (
         take buf_init,
         take batch_init,
@@ -1526,9 +1601,11 @@ pub fn cleanup_directory_files_status(
     let mut batch = take batch_init
     let mut scanned = 0u64
     let mut mutated = false
+    let mut saw_manifest_tmp = false
     // Unbounded: batched directory rescans until a pass fits.
     loop forever {
         list.clear(mut batch)
+        saw_manifest_tmp = false
         let mut listing = disk_io(host.entries(d, None))?
         let mut full = false
         // Unbounded: directory entry batches until the host reports none.
@@ -1549,9 +1626,15 @@ pub fn cleanup_directory_files_status(
                 if kind == 1u8 || kind == 2u8 {
                     continue
                 }
+                if remove_manifest_tmp
+                    && offset - from == 12u64
+                    && list.slice(buf, from, offset) == b"MANIFEST.tmp" {
+                    saw_manifest_tmp = true
+                    continue
+                }
                 if let Some((journal, seq, suffixed)) = parse_cleanup_filename(buf, from, offset) {
                     let protected = if journal {
-                        seq >= journal_floor
+                        seq >= journal_floor && !(suffixed && orphan_end_seq == Some(seq))
                     } else {
                         !suffixed
                             && (
@@ -1576,11 +1659,23 @@ pub fn cleanup_directory_files_status(
             }
         }
         drop(take listing)
+        let mut removed_any = false
+        if saw_manifest_tmp {
+            if disk_remove_optional(d, "MANIFEST.tmp")? {
+                removed_any = true
+                mutated = true
+            }
+        }
         if list.len(batch) == 0 {
-            break
+            if !full {
+                break
+            }
+            if !removed_any {
+                break
+            }
+            continue
         }
         list.sort_ordered(mut batch)
-        let mut removed_any = false
         for (journal, seq, suffixed) in batch {
             string.truncate(mut name, 0)
             if journal {

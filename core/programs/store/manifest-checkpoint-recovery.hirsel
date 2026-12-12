@@ -1,18 +1,24 @@
 // Restore the installed writer's in-memory pages from their exact disk extents.
 // Keep shared subtrees shared across every branch and pin of the generation.
+const CHECKPOINT_INDEX_OPEN_BULK_LIMIT: u64 = 49152
+
 const CHECKPOINT_INDEX_BULK_LIMIT: u64 = 262144
 
 const CHECKPOINT_INDEX_BULK_AFTER: u64 = 2
 
+const CHECKPOINT_PACK_TINY_LIMIT: u64 = 32768
+
 const CHECKPOINT_PACK_BULK_LIMIT: u64 = 524288
 
-const CHECKPOINT_PACK_BULK_AFTER: u64 = 3
+const CHECKPOINT_PACK_BULK_AFTER: u64 = 2
+
+const CHECKPOINT_PIN_PACK_BULK_AFTER: u64 = 4
 
 type CachedCheckpointPack: send {
     file: Option[HostFile],
     size: u64,
     reads: u64,
-    buf: Option[Bytes]
+    buf: Option[Arc[Bytes]]
 }
 
 pub opaque type CheckpointReader: send {
@@ -30,8 +36,10 @@ pub opaque type CheckpointReader: send {
     index_raw_new: bool,
     index_reads: u64,
     allow_bulk: bool,
+    pack_bulk_after: u64,
     nodes: Map[u64, Arc[pages.CheckpointCacheNode]],
     dirty_nodes: List[u64],
+    dirty_packs: List[u64],
     pack_nodes: Map[u64, CheckpointNode],
     packs: Map[u64, CachedCheckpointPack]
 }
@@ -53,13 +61,76 @@ fn open_checkpoint_reader_mode(
     allow_bulk: bool,
 ) -> Result[CheckpointReader, types.Failure] waits {
     let path = paged_pack_path(root.pack)?
-    let mut file = open_checkpoint_index(d, id, root)?
+    let mut file = match host.open(d, path, Read) {
+        Ok(take opened) => take opened,
+        Error(NotFound) => return Error(format.disk_fault(path, 0, Absent)),
+        Error(e) => return Error(Io(e)),
+    }
     let size = match disk_io(host.stat_file(mut file)) {
         Ok(info) => info.size,
         Error(take e) => {
             let _ = host.close(take file)
             return Error(take e)
         },
+    }
+    if size >= 72u64 && size <= CHECKPOINT_INDEX_OPEN_BULK_LIMIT {
+        let raw = match read_disk_bytes(mut file, path, 0, size) {
+            Ok(take bytes_read) => take bytes_read,
+            Error(take e) => {
+                let _ = host.close(take file)
+                return Error(take e)
+            },
+        }
+        disk_io(host.close(take file))?
+        let header = disk_read_header(path, list.slice(raw, 0, 72), 3, Some(root.pack), Some(id))?
+        if header.class != 2 {
+            return Error(format.disk_fault(path, 0, Header))
+        }
+        let tables = checkpoint_tables_bytes(raw, path, root, size)?
+        return Ok(CheckpointReader(
+            d,
+            id,
+            root,
+            file: None,
+            path: take path,
+            size,
+            tables,
+            next_stamp,
+            cached: None,
+            shared: None,
+            index_raw: Some(arc.new(take raw)),
+            index_raw_new: true,
+            index_reads: 0,
+            allow_bulk,
+            pack_bulk_after: if allow_bulk {
+                CHECKPOINT_PACK_BULK_AFTER
+            } else {
+                0u64
+            },
+            nodes: map.new(),
+            dirty_nodes: list.new(),
+            dirty_packs: list.new(),
+            pack_nodes: map.new(),
+            packs: map.new(),
+        ))
+    }
+    let head = match read_disk_bytes(mut file, path, 0, 72) {
+        Ok(take bytes_read) => take bytes_read,
+        Error(take e) => {
+            let _ = host.close(take file)
+            return Error(take e)
+        },
+    }
+    let header = match disk_read_header(path, head, 3, Some(root.pack), Some(id)) {
+        Ok(h) => h,
+        Error(take e) => {
+            let _ = host.close(take file)
+            return Error(take e)
+        },
+    }
+    if header.class != 2 {
+        let _ = host.close(take file)
+        return Error(format.disk_fault(path, 0, Header))
     }
     let tables = match checkpoint_tables_sized(mut file, path, root, size) {
         Ok(found) => found,
@@ -83,8 +154,14 @@ fn open_checkpoint_reader_mode(
         index_raw_new: false,
         index_reads: 0,
         allow_bulk,
+        pack_bulk_after: if allow_bulk {
+            CHECKPOINT_PACK_BULK_AFTER
+        } else {
+            0u64
+        },
         nodes: map.new(),
         dirty_nodes: list.new(),
+        dirty_packs: list.new(),
         pack_nodes: map.new(),
         packs: map.new(),
     ))
@@ -102,6 +179,21 @@ pub fn open_checkpoint_reader_with_cache(
     tree: pages.DirectoryTree,
     take shared_in: Option[Arc[pages.CheckpointReadCache]],
     allow_bulk: bool,
+) -> Result[CheckpointReader, types.Failure] waits {
+    let pack_bulk_after = if allow_bulk {
+        CHECKPOINT_PACK_BULK_AFTER
+    } else {
+        0u64
+    }
+    open_checkpoint_reader_with_cache_mode(d, tree, take shared_in, allow_bulk, pack_bulk_after)
+}
+
+pub fn open_checkpoint_reader_with_cache_mode(
+    d: Dir,
+    tree: pages.DirectoryTree,
+    take shared_in: Option[Arc[pages.CheckpointReadCache]],
+    allow_bulk: bool,
+    pack_bulk_after: u64,
 ) -> Result[CheckpointReader, types.Failure] waits {
     let shared: Option[Arc[pages.CheckpointReadCache]] = match take shared_in {
         Some(
@@ -134,14 +226,20 @@ pub fn open_checkpoint_reader_with_cache(
             index_raw_new: false,
             index_reads: 0,
             allow_bulk,
+            pack_bulk_after,
             nodes: map.new(),
             dirty_nodes: list.new(),
+            dirty_packs: list.new(),
             pack_nodes: map.new(),
             packs: map.new(),
         ))
     }
     if let Some(held) = view tree.cache {
         let path = paged_pack_path(tree.index.pack)?
+        let index_raw = match view held.index_raw {
+            Some(raw) => Some(arc.share(raw)),
+            None => None,
+        }
         return Ok(CheckpointReader(
             d,
             id: tree.store,
@@ -153,17 +251,27 @@ pub fn open_checkpoint_reader_with_cache(
             next_stamp: tree.next_stamp,
             cached: Some(arc.share(held)),
             shared: None,
-            index_raw: None,
+            index_raw: take index_raw,
             index_raw_new: false,
             index_reads: 0,
             allow_bulk,
+            pack_bulk_after,
             nodes: map.new(),
             dirty_nodes: list.new(),
+            dirty_packs: list.new(),
             pack_nodes: map.new(),
             packs: map.new(),
         ))
     }
-    open_checkpoint_reader_mode(d, tree.store, tree.index, tree.next_stamp, allow_bulk)
+    let mut opened = open_checkpoint_reader_mode(
+        d,
+        tree.store,
+        tree.index,
+        tree.next_stamp,
+        allow_bulk,
+    )?
+    opened.pack_bulk_after = pack_bulk_after
+    Ok(take opened)
 }
 
 pub fn close_checkpoint_reader(take source: CheckpointReader) -> Result[(), types.Failure] waits {
@@ -216,6 +324,19 @@ pub fn reader_publish_cache(
         }
         list.clear(mut source.dirty_nodes)
     }
+    let mut new_packs: Map[u64, Arc[Bytes]] = map.new()
+    if list.len(source.dirty_packs) != 0 {
+        if let Ok(()) = map.try_reserve(mut new_packs, list.len(source.dirty_packs)) {
+            for seq in source.dirty_packs {
+                if let Some(pack) = map.get(source.packs, seq) {
+                    if let Some(whole) = view pack.buf {
+                        map.insert(mut new_packs, seq, arc.share(whole))
+                    }
+                }
+            }
+        }
+        list.clear(mut source.dirty_packs)
+    }
     let publish_raw: Option[Arc[Bytes]] = if source.index_raw_new {
         source.index_raw_new = false
         match view source.index_raw {
@@ -233,6 +354,7 @@ pub fn reader_publish_cache(
         source.tables.frames,
         source.tables.packs,
         take publish_raw,
+        take new_packs,
         take new_nodes,
         take new_pages,
         take new_blobs,
@@ -257,7 +379,7 @@ fn reader_ensure_file(mut source: CheckpointReader) -> Result[(), types.Failure]
     Ok(())
 }
 
-const CHECKPOINT_BULK_CHUNK_BYTES: u64 = 131072
+const CHECKPOINT_BULK_CHUNK_BYTES: u64 = 393216
 
 fn read_disk_bytes_chunked(
     mut handle: HostFile,
@@ -540,6 +662,156 @@ fn reader_find_entry(
     }
 }
 
+fn reader_find_frame(
+    mut source: CheckpointReader,
+    root: page_layout.CheckpointExtent,
+    key: u64,
+) -> Result[Option[CheckpointFrame], types.Failure] waits {
+    let mut extent = root
+    let mut expected: Option[(u8, u64)] = None
+    let mut end = source.size
+    let mut lower = 0u64
+    loop forever {
+        let mut hit_node: Option[Arc[pages.CheckpointCacheNode]] = None
+        if let Some(node) = map.get(source.nodes, extent.offset) {
+            hit_node = Some(arc.share(node))
+        } else if let Some(shared) = view source.shared {
+            if let Some(node) = map.get(shared.nodes, extent.offset) {
+                hit_node = Some(arc.share(node))
+            }
+        }
+        if let Some(cached_node) = view hit_node {
+            let mut next_lower = lower
+            let Some(
+                (at, upper, is_leaf),
+            ) = reader_search_node(
+                cached_node.raw,
+                cached_node.level,
+                cached_node.count,
+                cached_node.stride,
+                key,
+                mut next_lower,
+            ) else {
+                return Ok(None)
+            }
+            lower = next_lower
+            if is_leaf {
+                if upper == key {
+                    return Ok(Some(checkpoint_frame(cached_node.raw, at)))
+                }
+                return Ok(None)
+            }
+            expected = Some((cached_node.level - 1, upper))
+            end = extent.offset
+            extent = checkpoint_child(cached_node.raw, at)
+            continue
+        }
+        if let Some(held) = view source.cached {
+            let mut found_idx: Option[u64] = None
+            for i in 0 .. list.len(held.nodes) {
+                if held.nodes[i].offset == extent.offset {
+                    found_idx = Some(i)
+                    break
+                }
+            }
+            if let Some(idx) = found_idx {
+                let cached_node = view held.nodes[idx]
+                let mut next_lower = lower
+                let Some(
+                    (at, upper, is_leaf),
+                ) = reader_search_node(
+                    cached_node.raw,
+                    cached_node.level,
+                    cached_node.count,
+                    cached_node.stride,
+                    key,
+                    mut next_lower,
+                ) else {
+                    return Ok(None)
+                }
+                lower = next_lower
+                if is_leaf {
+                    if upper == key {
+                        return Ok(Some(checkpoint_frame(cached_node.raw, at)))
+                    }
+                    return Ok(None)
+                }
+                expected = Some((cached_node.level - 1, upper))
+                end = extent.offset
+                extent = checkpoint_child(cached_node.raw, at)
+                continue
+            }
+        }
+        reader_try_load_index_raw(mut source)?
+        let loaded_node = if let Some(raw_file) = view source.index_raw {
+            read_checkpoint_node_bytes(
+                CHECKPOINT_LEAF_WIDTH,
+                raw_file,
+                source.path,
+                extent,
+                end,
+                lower,
+                expected,
+            )?
+        } else {
+            reader_ensure_file(mut source)?
+            let node = match source.file {
+                Some(
+                    mut opened,
+                ) => read_checkpoint_node(
+                    CHECKPOINT_LEAF_WIDTH,
+                    mut opened,
+                    source.path,
+                    extent,
+                    end,
+                    lower,
+                    expected,
+                )?,
+                None => return Error(format.disk_fault(source.path, extent.offset, Absent)),
+            }
+            source.index_reads += 1
+            take node
+        }
+        let CheckpointNode(raw: take node_raw, level, count, stride) = take loaded_node
+        let cached_arc = arc
+            .new(pages.CheckpointCacheNode(
+            offset: extent.offset,
+            raw: take node_raw,
+            level,
+            count,
+            stride,
+        ))
+        types.capacity(map.try_reserve(mut source.nodes, 1))?
+        map.insert(mut source.nodes, extent.offset, arc.share(cached_arc))
+        if let Ok(()) = list.try_reserve(mut source.dirty_nodes, 1) {
+            list.push(mut source.dirty_nodes, extent.offset)
+        }
+        let mut next_lower = lower
+        let Some(
+            (at, upper, is_leaf),
+        ) = reader_search_node(
+            cached_arc.raw,
+            cached_arc.level,
+            cached_arc.count,
+            cached_arc.stride,
+            key,
+            mut next_lower,
+        ) else {
+            return Ok(None)
+        }
+        lower = next_lower
+        if is_leaf {
+            if upper == key {
+                return Ok(Some(checkpoint_frame(cached_arc.raw, at)))
+            }
+            return Ok(None)
+        }
+        expected = Some((cached_arc.level - 1, upper))
+        end = extent.offset
+        extent = checkpoint_child(cached_arc.raw, at)
+    }
+}
+
 fn reader_return_pack(
     mut source: CheckpointReader,
     seq: u64,
@@ -553,6 +825,20 @@ fn reader_return_pack(
             let _ = host.close(take opened)
         }
     }
+}
+
+fn reader_shared_pack_bytes(source: CheckpointReader, seq: u64) -> Option[Arc[Bytes]] {
+    if let Some(shared) = view source.shared {
+        if let Some(raw) = map.get(shared.packs_raw, seq) {
+            return Some(arc.share(raw))
+        }
+    }
+    if let Some(cached) = view source.cached {
+        if let Some(raw) = map.get(cached.packs_raw, seq) {
+            return Some(arc.share(raw))
+        }
+    }
+    None
 }
 
 fn reader_read_frame(
@@ -577,6 +863,19 @@ fn reader_read_frame(
         || int.widen(expected.logical) > limit {
         return Error(format.disk_fault(name, expected.offset, Malformed))
     }
+    if !map.contains(source.packs, expected.pack) {
+        if let Some(whole) = reader_shared_pack_bytes(source, expected.pack) {
+            let size = list.len(whole)
+            if expected.offset > size || 16 + width > size - expected.offset {
+                return Error(format.disk_fault(name, expected.offset, Truncated))
+            }
+            let slice = list.slice(whole, expected.offset, expected.offset + 16 + width)
+            if std.sha256.hash(slice) != indexed.digest {
+                return Error(format.disk_fault(name, expected.offset, Checksum))
+            }
+            return types.copied(slice)
+        }
+    }
     let mut pack = match map.remove(mut source.packs, expected.pack) {
         Some(take existing) => take existing,
         None => {
@@ -599,11 +898,23 @@ fn reader_read_frame(
         reader_return_pack(mut source, expected.pack, take pack)
         return Error(format.disk_fault(name, expected.offset, Truncated))
     }
+    let want_bulk = pack.size <= CHECKPOINT_PACK_TINY_LIMIT
+        || (
+            source.pack_bulk_after != 0u64
+                && pack.reads + 1 >= source.pack_bulk_after
+                && pack.size <= CHECKPOINT_PACK_BULK_LIMIT
+        )
+    let mut newly_buffered = false
+    let mut checked = false
     let raw_res: Result[Bytes, types.Failure] = if let Some(whole) = view pack.buf {
-        types.copied(list.slice(whole, expected.offset, expected.offset + 16 + width))
-    } else if source.allow_bulk
-        && pack.reads + 1 >= CHECKPOINT_PACK_BULK_AFTER
-        && pack.size <= CHECKPOINT_PACK_BULK_LIMIT {
+        let slice = list.slice(whole, expected.offset, expected.offset + 16 + width)
+        if std.sha256.hash(slice) != indexed.digest {
+            Error(format.disk_fault(name, expected.offset, Checksum))
+        } else {
+            checked = true
+            types.copied(slice)
+        }
+    } else if want_bulk {
         let bulk = match pack.file {
             Some(mut opened) => read_disk_bytes_chunked(mut opened, name, pack.size),
             None => Error(format.disk_fault(name, expected.offset, Absent)),
@@ -613,10 +924,18 @@ fn reader_read_frame(
                 if let Some(take opened) = replace(mut pack.file, None) {
                     let _ = host.close(take opened)
                 }
-                let sliced = types
-                    .copied(list.slice(whole, expected.offset, expected.offset + 16 + width))
-                pack.buf = Some(take whole)
-                take sliced
+                let res = {
+                    let slice = list.slice(whole, expected.offset, expected.offset + 16 + width)
+                    if std.sha256.hash(slice) != indexed.digest {
+                        Error(format.disk_fault(name, expected.offset, Checksum))
+                    } else {
+                        checked = true
+                        types.copied(slice)
+                    }
+                }
+                pack.buf = Some(arc.new(take whole))
+                newly_buffered = true
+                take res
             },
             Error(Full(Allocation(_))) => {
                 pack.reads += 1
@@ -637,8 +956,13 @@ fn reader_read_frame(
         }
     }
     reader_return_pack(mut source, expected.pack, take pack)
+    if newly_buffered {
+        if let Ok(()) = list.try_reserve(mut source.dirty_packs, 1) {
+            list.push(mut source.dirty_packs, expected.pack)
+        }
+    }
     let raw = (take raw_res)?
-    if std.sha256.hash(raw) != indexed.digest {
+    if !checked && std.sha256.hash(raw) != indexed.digest {
         return Error(format.disk_fault(name, expected.offset, Checksum))
     }
     Ok(take raw)
@@ -654,12 +978,55 @@ fn recovery_frame(
         return Error(format.disk_fault(path, place.offset, Malformed))
     }
     let frames = source.tables.frames
-    let Some(
-        (raw, at),
-    ) = reader_find_entry(mut source, CHECKPOINT_LEAF_WIDTH, frames, place.stamp, false)? else {
+    let Some(frame) = reader_find_frame(mut source, frames, place.stamp)? else {
         return Error(format.disk_fault(path, place.offset, Dangling(place.stamp)))
     }
-    reader_read_frame(mut source, checkpoint_frame(raw, at), place, class)
+    reader_read_frame(mut source, frame, place, class)
+}
+
+fn recovery_page_image(
+    mut source: CheckpointReader,
+    ptr: page_layout.PagePtr,
+    domain: page_layout.Domain,
+) -> Result[page_layout.Image, types.Failure] waits {
+    let place = page_layout.page_frame(ptr)
+    let path = paged_pack_path(place.pack)?
+    if place.stamp == 0 || place.stamp >= source.next_stamp {
+        return Error(format.disk_fault(path, place.offset, Malformed))
+    }
+    let frames = source.tables.frames
+    let Some(indexed) = reader_find_frame(mut source, frames, place.stamp)? else {
+        return Error(format.disk_fault(path, place.offset, Dangling(place.stamp)))
+    }
+    let width: u64 = int.widen(place.wire)
+    if indexed.place != place
+        || indexed.class != 0u8
+        || place.offset < 72
+        || width == 0
+        || place.wire > place.logical
+        || int.widen(place.logical) > PAGE_LIMIT {
+        return Error(format.disk_fault(path, place.offset, Malformed))
+    }
+    let buffered: Option[Arc[Bytes]] = match map.get(source.packs, place.pack) {
+        Some(pack) => match view pack.buf {
+            Some(whole) => Some(arc.share(whole)),
+            None => None,
+        },
+        None => reader_shared_pack_bytes(source, place.pack),
+    }
+    if let Some(whole) = view buffered {
+        let size = list.len(whole)
+        if place.offset > size || 16 + width > size - place.offset {
+            return Error(format.disk_fault(path, place.offset, Truncated))
+        }
+        let slice = list.slice(whole, place.offset, place.offset + 16 + width)
+        if std.sha256.hash(slice) != indexed.digest {
+            return Error(format.disk_fault(path, place.offset, Checksum))
+        }
+        return decode_memory_page_from_frame(path, source.id, ptr, slice, domain)
+    }
+    let raw = reader_read_frame(mut source, indexed, place, 0u8)?
+    decode_memory_page(path, source.id, ptr, take raw, domain)
 }
 
 pub fn reader_list_page(
@@ -949,27 +1316,7 @@ pub fn recover_indexed_with_reader(
     }
     let lazy = allow_lazy && !has_tiered
     let checkpoint_cache = if lazy {
-        let mut cached_nodes: List[pages.CheckpointCacheNode] = list.new()
-        types.capacity(list.try_reserve(mut cached_nodes, map.len(source.nodes)))?
-        for (offset, node) in source.nodes {
-            list.push(
-                mut cached_nodes,
-                pages.CheckpointCacheNode(
-                    offset,
-                    raw: types.copied(node.raw)?,
-                    level: node.level,
-                    count: node.count,
-                    stride: node.stride,
-                ),
-            )
-        }
-        Some(arc
-            .new(pages.CheckpointCache(
-            size: source.size,
-            frames: source.tables.frames,
-            packs: source.tables.packs,
-            nodes: take cached_nodes,
-        )))
+        Some(reader_checkpoint_cache(source)?)
     } else {
         None
     }
@@ -1088,11 +1435,40 @@ pub fn reader_checkpoint_cache(
             ),
         )
     }
+    let index_raw: Option[Arc[Bytes]] = match view source.index_raw {
+        Some(raw) => Some(arc.share(raw)),
+        None => match view source.cached {
+            Some(held) => match view held.index_raw {
+                Some(raw) => Some(arc.share(raw)),
+                None => None,
+            },
+            None => None,
+        },
+    }
+    let mut packs_raw: Map[u64, Arc[Bytes]] = map.new()
+    if let Some(held) = view source.cached {
+        if map.len(held.packs_raw) != 0 {
+            types.capacity(map.try_reserve(mut packs_raw, map.len(held.packs_raw)))?
+            for (seq, raw) in held.packs_raw {
+                map.insert(mut packs_raw, seq, arc.share(raw))
+            }
+        }
+    }
+    for (seq, pack) in source.packs {
+        if let Some(whole) = view pack.buf {
+            if !map.contains(packs_raw, seq) {
+                types.capacity(map.try_reserve(mut packs_raw, 1))?
+                map.insert(mut packs_raw, seq, arc.share(whole))
+            }
+        }
+    }
     Ok(arc
         .new(pages.CheckpointCache(
         size: source.size,
         frames: source.tables.frames,
         packs: source.tables.packs,
+        index_raw: take index_raw,
+        packs_raw: take packs_raw,
         nodes: take cached_nodes,
     )))
 }

@@ -22,6 +22,43 @@ fn drive_inline[R, A](
     take carry: txn.CallRun,
     body: scoped[view] fn(mut BodyDraft, WriteIndexes) -> Result[R, A],
 ) -> Result[InlineStage[R, A], Error] waits {
+    let read_cache: Option[Latest[pages.CheckpointReadCache]] = match view db.disk {
+        Some(disk) => Some(latest.handle(disk.lazy_read_cache)),
+        None => None,
+    }
+    let mut pin_session = manifest.new_checkpoint_pin_session(take read_cache)
+    let result = drive_inline_in_session(
+        mut db,
+        b,
+        i,
+        at,
+        steps,
+        remaining_steps,
+        keep_reply,
+        force_frame,
+        take carry,
+        mut pin_session,
+        body,
+    )
+    let closed = failure_result_from_rep(manifest.finish_checkpoint_pin_session(take pin_session))
+    let out = result?
+    closed?
+    Ok(take out)
+}
+
+fn drive_inline_in_session[R, A](
+    mut db: Db,
+    b: Branch,
+    i: u64,
+    at: u64,
+    steps: Option[u64],
+    remaining_steps: Option[u64],
+    keep_reply: Option[fn(A) -> bool],
+    force_frame: bool,
+    take carry: txn.CallRun,
+    mut pin_session: manifest.CheckpointPinSession,
+    body: scoped[view] fn(mut BodyDraft, WriteIndexes) -> Result[R, A],
+) -> Result[InlineStage[R, A], Error] waits {
     let mut call = take carry
     let mut remaining = remaining_steps
     let mut revoked = false
@@ -98,20 +135,31 @@ fn drive_inline[R, A](
         match state.stopped {
             // A write into a replay overlay waits for the fold cut, then reruns
             // at the head it publishes (§13.3); fold does not count as an attempt.
-            Some(AttemptFold(_)) => match cut_install(mut db, NoHolderChange) {
-                Ok(_) => {
-                    call.attempts -= 1
-                },
-                Error(Full(problem)) => return Ok(InlineDecided(Over(Refused(problem)))),
-                Error(take problem) => return Error(take problem),
+            Some(AttemptFold(_)) => {
+                failure_result_from_rep(manifest.flush_checkpoint_pin_session(mut pin_session))?
+                match cut_install(mut db, NoHolderChange) {
+                    Ok(_) => {
+                        call.attempts -= 1
+                    },
+                    Error(Full(problem)) => return Ok(InlineDecided(Over(Refused(problem)))),
+                    Error(take problem) => return Error(take problem),
+                }
             },
             Some(AttemptHydrate) => {
+                failure_result_from_rep(manifest.flush_checkpoint_pin_session(mut pin_session))?
                 hydrate_checkpoint_holders(mut db)?
                 call.attempts -= 1
             },
             Some(
                 AttemptMiss(_),
-            ) => match handle_call_miss(mut db, i, take state, take call, mut revoked)? {
+            ) => match handle_call_miss_in_session(
+                mut db,
+                i,
+                take state,
+                take call,
+                mut revoked,
+                mut pin_session,
+            )? {
                 MissRetried(take retry) => {
                     call = take retry
                     if checkpoint_miss {
@@ -506,6 +554,36 @@ fn deliver_call_miss(
         mut pins,
         mut pending,
     ))
+}
+
+fn deliver_checkpoint_miss_in_session(
+    d: Dir,
+    tree: pages.DirectoryTree,
+    domain: page_layout.Domain,
+    state: pager.TieredTouchSet,
+    mut pins: pager.TieredPins,
+    mut session: manifest.CheckpointPinSession,
+) -> Result[(), Error] waits {
+    let Some(AttemptMiss(target)) = view state.stopped else {
+        fail("checkpoint delivery without a missed frame")
+    }
+    let frame = failure_result_from_rep(manifest.checkpoint_pin_in_session(
+        d,
+        tree,
+        domain,
+        target,
+        mut session,
+    ))?
+    let root = clone(pins.root)
+    if !failure_result_from_rep(pager.checkpoint_install_pin(mut pins, root, frame))? {
+        return Error(Full(Cache(Capacity(
+            requested: state.touched_bytes,
+            available: pins.partition,
+        ))))
+    }
+    pins.faults = int.saturating_add(pins.faults, 1)
+    pins.demands = int.saturating_add(pins.demands, 1)
+    Ok(())
 }
 
 fn deliver_checkpoint_miss(
@@ -929,6 +1007,26 @@ fn look_with[R](
     body: scoped[view] fn(Tx) -> R,
     app: bool,
 ) -> Result[Looked[R], Error] waits {
+    let read_cache: Option[Latest[pages.CheckpointReadCache]] = match view r.lazy_cache {
+        Some(slot) => Some(latest.handle(slot)),
+        None => None,
+    }
+    let mut pin_session = manifest.new_checkpoint_pin_session(take read_cache)
+    let result = look_with_session(r, s, steps, mut pin_session, body, app)
+    let closed = failure_result_from_rep(manifest.finish_checkpoint_pin_session(take pin_session))
+    let out = result?
+    closed?
+    Ok(take out)
+}
+
+fn look_with_session[R](
+    r: Reader,
+    s: Snapshot,
+    steps: Option[u64],
+    mut pin_session: manifest.CheckpointPinSession,
+    body: scoped[view] fn(Tx) -> R,
+    app: bool,
+) -> Result[Looked[R], Error] waits {
     read_access(r, s)?
     let mut snap = clone(s)
     snap.roots.collections = resolve_reader_tree(r, snap.roots.collections)
@@ -945,7 +1043,6 @@ fn look_with[R](
     let mut remaining = steps
     let mut pins = pager.empty_tiered_pins(root, partition)
     let mut pending: Option[(format.TieredTarget, types.Failure)] = None
-    let mut index_cache: Option[Arc[pages.CheckpointCache]] = None
     let witness = look_witness(r, snap)
     // Unbounded: reruns the attempt after pinning each missed page.
     loop forever {
@@ -986,6 +1083,7 @@ fn look_with[R](
                 if option.is_none(snap.roots.collections.checkpoint) {
                     fail("store: hydrate request without a checkpoint tree")
                 }
+                failure_result_from_rep(manifest.flush_checkpoint_pin_session(mut pin_session))?
                 let hydrated = failure_result_from_rep(manifest.hydrate_page_tree(
                     snapshot_checkpoint_dir(snap)?,
                     snap.roots.collections,
@@ -995,20 +1093,13 @@ fn look_with[R](
             },
             Some(AttemptMiss(target)) => {
                 if let SeekCheckpoint(tree, domain) = view state.seek {
-                    let read_cache: Option[
-                        Latest[pages.CheckpointReadCache],
-                    ] = match view r.lazy_cache {
-                        Some(slot) => Some(latest.handle(slot)),
-                        None => None,
-                    }
-                    deliver_checkpoint_miss(
+                    deliver_checkpoint_miss_in_session(
                         snapshot_checkpoint_dir(snap)?,
                         tree,
                         domain,
                         state,
                         mut pins,
-                        mut index_cache,
-                        read_cache,
+                        mut pin_session,
                     )?
                     continue
                 }
