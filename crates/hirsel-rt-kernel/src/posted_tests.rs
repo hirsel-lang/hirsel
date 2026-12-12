@@ -23,7 +23,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
-static POOL_LOCK: StdMutex<()> = StdMutex::new(());
+pub(super) static POOL_LOCK: StdMutex<()> = StdMutex::new(());
 
 const PLAIN_U64_CHARGE: u64 = charge::SHARED_NODE + 8;
 

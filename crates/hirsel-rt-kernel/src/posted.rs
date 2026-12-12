@@ -663,3 +663,7 @@ unsafe fn clean_stand_in(root: *mut PostedRoot) {
 #[cfg(test)]
 #[path = "posted_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "posted_bench.rs"]
+mod bench;
