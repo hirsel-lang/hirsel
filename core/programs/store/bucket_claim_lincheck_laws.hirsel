@@ -1,0 +1,553 @@
+// The model is a CAS register over the observable head identity and position.
+// A transfer changes the pair, and an advance changes the position. Each
+// fixture uses distinct holder IDs and never writes two bodies for one value.
+type ClaimLinValue = (u64, u64, u64, u64)
+
+type ClaimLinInput: send = ClaimLinRead | ClaimLinCas(ClaimLinValue, ClaimLinValue)
+
+type ClaimLinOutput: key + send =
+    ClaimLinValueAt(ClaimLinValue)
+    | ClaimLinApplied(ClaimLinValue)
+    | ClaimLinMismatch
+
+type ClaimLinHistory = std.sim.lincheck.History[u64, ClaimLinInput, ClaimLinOutput]
+
+type ClaimLinReply = std.sim.lincheck.Completion[ClaimLinOutput]
+
+const CLAIM_LIN_INITIAL: ClaimLinValue = (1, 0, 1, 1)
+
+fn claim_lin_step(state: ClaimLinValue, input: ClaimLinInput) -> (ClaimLinValue, ClaimLinOutput) {
+    match input {
+        ClaimLinRead => (state, ClaimLinValueAt(state)),
+        ClaimLinCas(
+            expected,
+            candidate,
+        ) if state == expected => (candidate, ClaimLinApplied(candidate)),
+        ClaimLinCas(_, _) => (state, ClaimLinMismatch),
+    }
+}
+
+fn claim_lin_check(trace: ClaimLinHistory, initial: ClaimLinValue) -> std.sim.lincheck.Verdict {
+    std.sim.lincheck.check(
+        trace,
+        initial,
+        claim_lin_step,
+        std.sim.lincheck.Bounds(steps: 1000000, states: 4096, bytes: 1048576),
+    )
+}
+
+fn claim_lin_value(head: history.HistoryHead) -> ClaimLinValue {
+    (head.pair.epoch, head.pair.holder.hi, head.pair.holder.lo, head.entry.seq)
+}
+
+fn claim_lin_input(head: history.HistoryHead, holder: StoreId) -> ClaimLinInput {
+    ClaimLinCas(claim_lin_value(head), (head.pair.epoch + 1, holder.hi, holder.lo, head.entry.seq))
+}
+
+// Stamp the caller's interval on the same monotonic clock across tasks and
+// buckets. Simulator traces below certify fault delivery, never the replies.
+fn claim_lin_read(
+    mut trace: ClaimLinHistory,
+    key: u64,
+    time: Clock,
+    mut client: s3.Client,
+    mut raw: Bytes,
+) -> Result[history.HistoryHead, Error] waits {
+    let invoked = host.mono_ns(time)
+    let deadline = s3.deadline_after_ms(client, BUCKET_LAW_OP_MS)
+    let _ = failure_result_from_rep(history.history_fetch(mut client, "head", mut raw, deadline))?
+    let returned = host.mono_ns(time)
+    let (capture, _) = failure_result_from_rep(history.history_decode_head_attach(raw))?
+    let _ = std.sim.lincheck.record(
+        mut trace,
+        key,
+        invoked,
+        ClaimLinRead,
+        Returned(returned, ClaimLinValueAt(claim_lin_value(capture.head))),
+    )
+    Ok(capture.head)
+}
+
+type ClaimLinAttempt: send {
+    endpoint: s3.sim.Endpoint,
+    tasks: Tasks,
+    sim_time: Clock,
+    time: Clock,
+    incumbent: history.HistoryHead,
+    witness: Bytes,
+    holder: StoreId,
+    seed: u64,
+    budget_ms: u64
+}
+
+fn claim_lin_attempt(
+    take attempt: ClaimLinAttempt,
+) -> Result[(ClaimLinReply, Option[history.HistoryRegister]), Error] waits {
+    let ClaimLinAttempt(
+        endpoint,
+        tasks,
+        sim_time,
+        time,
+        incumbent,
+        witness,
+        holder,
+        seed,
+        budget_ms,
+    ) = attempt
+    let mut client = bucket_endpoint_client(
+        endpoint,
+        s3.sim.endpoint_network(endpoint),
+        sim_time,
+        tasks,
+        "s3.test",
+        seed,
+        true,
+        1,
+    )?
+    let deadline = s3.deadline_after_ms(client, budget_ms)
+    let mut buffers = failure_result_from_rep(history.history_buffers(1024))?
+    list.append(mut buffers.witness, witness)
+    let mut auth = bucket_law_adopt_auth()
+    auth.attempt[0] = int.truncate(holder.lo)
+    let outcome = history_replace_claim(
+        mut client,
+        incumbent,
+        holder,
+        take auth,
+        mut buffers,
+        deadline,
+        None,
+    )?
+    let returned = host.mono_ns(time)
+    match take outcome {
+        HistoryClaimed(
+            take reg,
+        ) => Ok((
+            Returned(returned, ClaimLinApplied(claim_lin_value(history.register_head(reg)))),
+            Some(take reg),
+        )),
+        HistoryClaimLost | HistoryClaimMoved(_) => Ok((Returned(returned, ClaimLinMismatch), None)),
+        HistoryClaimUncertain => Ok((Indeterminate, None)),
+    }
+}
+
+type ClaimLinFault: key =
+    Delayed
+    | ReplyLost
+    | OvertakenAfterApply
+    | TimedOut
+    | Crashed
+    | Throttled(u64)
+
+fn claim_lin_hold(nth: u64, take until: s3.sim.Until, then: s3.sim.Then) -> s3.sim.Hold {
+    s3.sim.Hold(method: "PUT", key: "head", from: nth, count: 1, until: take until, then)
+}
+
+fn claim_lin_fixture(
+    tasks: Tasks,
+    time: Clock,
+    seed: u64,
+    fault: ClaimLinFault,
+) -> s3.bucket.Bucket waits {
+    let mut spec = s3.bucket.spec(seed)
+    match fault {
+        Delayed => list.push(mut spec.holds, claim_lin_hold(2, Applied("PUT", "head", 3), Apply)),
+        ReplyLost | OvertakenAfterApply => {
+            list.push(mut spec.holds, claim_lin_hold(2, At(0), ApplyLoseReply))
+            if fault == OvertakenAfterApply {
+                list.push(mut spec.holds, claim_lin_hold(3, Applied("PUT", "head", 4), Apply))
+            }
+        },
+        TimedOut => list.push(mut spec.holds, claim_lin_hold(2, At(1000000000), Drop)),
+        Crashed => list.push(mut spec.holds, claim_lin_hold(2, Never, Drop)),
+        Throttled(connection) => {
+            list.push(mut spec.faults, Clean)
+            list.push(mut spec.faults, SlowDown)
+            let mut words: List[u64] = list.with_capacity(2 * (connection + 64))
+            for i in 1u64 .. connection + 65 {
+                list.push(
+                    mut words,
+                    if i == connection {
+                        1u64 << 63
+                    } else {
+                        0u64
+                    },
+                )
+                list.push(mut words, seed)
+            }
+            let mut streams: List[List[u64]] = list.with_capacity(1)
+            list.push(mut streams, take words)
+            spec
+                .plan = std.sim.world.plan_from(
+                std.sim.world.Script(tail: Some(seed), streams: take streams),
+                0,
+            )
+        },
+    }
+    s3.bucket.start(tasks, time, take spec)
+}
+
+fn claim_lin_advance(
+    mut trace: ClaimLinHistory,
+    key: u64,
+    time: Clock,
+    mut client: s3.Client,
+    mut reg: history.HistoryRegister,
+    authority: Bytes,
+    mut buffers: history.HistoryBuffers,
+    mutant: bool,
+) -> Result[u64, Error] waits {
+    let before = history.register_head(reg)
+    let value = claim_lin_value(before)
+    let next = (value.0, value.1, value.2, value.3 + 1)
+    if before.entry.epoch == before.pair.epoch {
+        bucket_m2_law_commit_packet(mut buffers.packet, before, value.3)?
+    } else {
+        failure_result_from_rep(history.history_claim_packet(mut buffers.packet, before))?
+    }
+    let deadline = s3.deadline_after_ms(client, BUCKET_LAW_OP_MS)
+    let invoked = host.mono_ns(time)
+    let wrote = failure_result_from_rep(history.history_register_advance(
+        mut client,
+        mut reg,
+        authority,
+        mut buffers,
+        deadline,
+    ))
+    let returned = host.mono_ns(time)
+    let output = match take wrote {
+        Ok(HistoryApplied(_)) => ClaimLinApplied(claim_lin_value(history.register_head(reg))),
+        Error(Fenced(epoch)) if epoch == value.0 => ClaimLinMismatch,
+        _ => fail("lincheck: unexpected advance outcome"),
+    }
+    // The mutation changes only the stale writer's returned result.
+    let observed = if mutant {
+        assert(output == ClaimLinMismatch)
+        ClaimLinApplied(next)
+    } else {
+        output
+    }
+    Ok(std.sim.lincheck.record(
+        mut trace,
+        key,
+        invoked,
+        ClaimLinCas(value, next),
+        Returned(returned, observed),
+    ))
+}
+
+// Returns the connection that carried the first claim PUT so the 503 case
+// can inject SlowDown at the same request, without relying on fixed ordinals.
+fn claim_lin_case(
+    mut trace: ClaimLinHistory,
+    key: u64,
+    time: Clock,
+    tasks: Tasks,
+    seed: u64,
+    fault: ClaimLinFault,
+    mutant: bool,
+) -> Result[(u64, u64), Error] waits {
+    let sim = claim_lin_fixture(tasks, time, seed, fault)
+    let mut client = bucket_law_client_with(sim, tasks, "s3.test", seed, true)?
+    let authority = failure_result_from_rep(history.history_config_bytes(
+        history.object_history_config(s3.bucket_config(client), Own, "bucket"),
+    ))?
+    let mut buffers = failure_result_from_rep(history.history_buffers(1024))?
+    let deadline = s3.deadline_after_ms(client, BUCKET_LAW_OP_MS)
+    let mut incumbent = failure_result_from_rep(history.history_publish_genesis(
+        mut client,
+        store_key_to_rep(StoreId(hi: 9, lo: key)),
+        store_key_to_rep(StoreId(hi: 0, lo: 1)),
+        1,
+        authority,
+        mut buffers,
+        deadline,
+        limits_to_rep(default_limits()),
+        0,
+        None,
+    ))?
+    let head = claim_lin_read(mut trace, key, time, mut client, mut buffers.witness)?
+    let holder = StoreId(hi: seed, lo: 2)
+    let mut attempt = ClaimLinAttempt(
+        endpoint: sim.endpoint,
+        tasks,
+        sim_time: sim.time,
+        time,
+        incumbent: head,
+        witness: clone(buffers.witness),
+        holder,
+        seed: seed + 1,
+        budget_ms: if fault == TimedOut {
+            100
+        } else {
+            BUCKET_LAW_OP_MS
+        },
+    )
+    let first_input = claim_lin_input(head, holder)
+    let invoked = host.mono_ns(time)
+    let mut running = task.spawn(tasks, bytes 16777216, clone(attempt), claim_lin_attempt)
+    let concurrent = fault == Delayed || fault == OvertakenAfterApply
+    let mut winner: Option[history.HistoryRegister] = None
+    if concurrent {
+        let nth = if fault == Delayed {
+            2u64
+        } else {
+            3u64
+        }
+        result.unwrap(s3.sim.requested(sim.endpoint, "PUT", "head", nth))
+        let seen = claim_lin_read(mut trace, key, time, mut client, mut buffers.witness)?
+        if fault == OvertakenAfterApply {
+            assert(
+                claim_lin_value(seen)
+                    == (head.pair.epoch + 1, holder.hi, holder.lo, head.entry.seq),
+            )
+        } else {
+            assert(claim_lin_value(seen) == claim_lin_value(head))
+        }
+        attempt.incumbent = seen
+        attempt.holder = StoreId(hi: seed, lo: 3)
+        attempt.witness = clone(buffers.witness)
+        attempt.seed += 1
+        let contender_input = claim_lin_input(seen, attempt.holder)
+        let started = host.mono_ns(time)
+        let (reply, take reg) = claim_lin_attempt(clone(attempt))?
+        winner = take reg
+        let _ = std.sim.lincheck.record(mut trace, key, started, contender_input, reply)
+        assert(option.is_some(winner))
+    }
+    let first: ClaimLinReply = if fault == Crashed {
+        result.unwrap(s3.sim.requested(sim.endpoint, "PUT", "head", 2))
+        task.cancel(mut running)
+        let Error(Cancelled(_)) = task.join(take running) else {
+            fail("lincheck: the crashed claim returned")
+        }
+        Indeterminate
+    } else {
+        let (reply, take reg) = result.unwrap(task.join(take running))?
+        if !concurrent {
+            winner = take reg
+        }
+        reply
+    }
+    match (fault, first) {
+        (Delayed, Returned(_, ClaimLinMismatch)) => (),
+        (ReplyLost | Throttled(_), Returned(_, ClaimLinApplied(_))) => (),
+        (
+            ReplyLost,
+            Indeterminate,
+        ) => fail("lincheck: lost reply did not settle on an exact witness"),
+        (OvertakenAfterApply, _) => (),
+        (Crashed | TimedOut, Indeterminate) => (),
+        _ => fail("lincheck: seed \(seed), case \(key), unexpected first reply"),
+    }
+    let _ = std.sim.lincheck.record(mut trace, key, invoked, first_input, first)
+    if fault == Crashed || fault == TimedOut {
+        let recovered = claim_lin_read(mut trace, key, time, mut client, mut buffers.witness)?
+        assert(claim_lin_value(recovered) == claim_lin_value(head))
+        attempt.incumbent = recovered
+        attempt.witness = clone(buffers.witness)
+        attempt.holder = StoreId(hi: seed, lo: 4)
+        attempt.seed += 1
+        attempt.budget_ms = BUCKET_LAW_OP_MS
+        let retry = claim_lin_input(recovered, attempt.holder)
+        let started = host.mono_ns(time)
+        let (reply, take reg) = claim_lin_attempt(take attempt)?
+        winner = take reg
+        let _ = std.sim.lincheck.record(mut trace, key, started, retry, reply)
+    }
+    let Some(take active) = take winner else {
+        fail("lincheck: seed \(seed), case \(key), no contender took over")
+    }
+    let mut active = take active
+    let stale = claim_lin_advance(
+        mut trace,
+        key,
+        time,
+        mut client,
+        mut incumbent,
+        authority,
+        mut buffers,
+        mutant,
+    )?
+    // Leave the stale response as the next outstanding return in the mutant.
+    claim_lin_advance(mut trace, key, time, mut client, mut active, authority, mut buffers, false)?
+    let _ = claim_lin_read(mut trace, key, time, mut client, mut buffers.witness)?
+    let _ = take client
+    let report = bucket_law_finish(take sim)
+    let mut mismatches = 0u64
+    let mut throttles = 0u64
+    for request in report.requests {
+        if request.method == "PUT" && request.key == "head" && !request.applied {
+            if request.status == 412 {
+                mismatches += 1
+            }
+            if request.status == 503 {
+                throttles += 1
+            }
+        }
+    }
+    // The stale write always gets 412. These cases each need one more
+    // 412 for the losing contender or an exact-body resend.
+    let extra_mismatch = concurrent || fault == ReplyLost
+    if mismatches
+        != (
+            if extra_mismatch {
+                2u64
+            } else {
+                1u64
+            }
+        ) {
+        fail("lincheck: seed \(seed), case \(key), unexpected head 412 count \(mismatches)")
+    }
+    if throttles
+        != (
+            if let Throttled(_) = fault {
+                1u64
+            } else {
+                0u64
+            }
+        ) {
+        fail("lincheck: seed \(seed), case \(key), unexpected head 503 count \(throttles)")
+    }
+    Ok((stale, report.head_writes[1].request))
+}
+
+@test
+fn bucket_claim_lincheck_faults(time: Clock, tasks: Tasks) -> Result[(), Error] waits {
+    for seed in [17u64, 53u64, 89u64] {
+        let mut trace: ClaimLinHistory = std.sim.lincheck.new()
+        claim_lin_case(mut trace, 0, time, tasks, seed, Delayed, false)?
+        let (_, connection) = claim_lin_case(mut trace, 1, time, tasks, seed, ReplyLost, false)?
+        claim_lin_case(mut trace, 2, time, tasks, seed, OvertakenAfterApply, false)?
+        claim_lin_case(mut trace, 3, time, tasks, seed, TimedOut, false)?
+        claim_lin_case(mut trace, 4, time, tasks, seed, Crashed, false)?
+        claim_lin_case(mut trace, 5, time, tasks, seed, Throttled(connection), false)?
+        let verdict = claim_lin_check(trace, CLAIM_LIN_INITIAL)
+        match verdict {
+            Linearizable => (),
+            NotLinearizable(
+                conflict,
+            ) => fail(
+                "lincheck: seed \(seed), operation \(conflict.operation), completed \(conflict.completed)",
+            ),
+            Incomplete(_) => fail("lincheck: seed \(seed) exhausted the checker budget"),
+            InvalidHistory(
+                operation,
+            ) => fail("lincheck: seed \(seed) recorded an invalid interval at \(operation)"),
+        }
+    }
+    Ok(())
+}
+
+@test
+fn bucket_claim_lincheck_stale_writer_mutant(time: Clock, tasks: Tasks) -> Result[(), Error] waits {
+    let mut trace: ClaimLinHistory = std.sim.lincheck.new()
+    let (stale, _) = claim_lin_case(mut trace, 0, time, tasks, 17, Delayed, true)?
+    let NotLinearizable(conflict) = claim_lin_check(trace, CLAIM_LIN_INITIAL) else {
+        fail("lincheck accepted the old writer's fabricated success")
+    }
+    assert(conflict.operation == stale)
+    assert(conflict.completed == stale)
+    Ok(())
+}
+
+type ClaimLinHeldAttempt: send {
+    tasks: Tasks,
+    time: Clock,
+    slot: JournalSlot,
+    seed: u64
+}
+
+fn claim_lin_held_attempt(take job: ClaimLinHeldAttempt) -> Result[(), Error] waits {
+    let ClaimLinHeldAttempt(tasks, time, slot: take slot, seed) = take job
+    let attached = streamed(tasks, time, provide.random(seed + 1), take slot, s3.relayed)?
+    let mut options = stream_unhold_options(false)
+    options.claim_ms = 6000
+    match open_authority_funded(tasks, take attached, time, provide.random(seed), options) {
+        Error(Refusal(error: Undecided, ..)) => Ok(()),
+        Error(Refusal(error: take problem, ..)) => Error(take problem),
+        Ok(take opened) => {
+            let _ = close(take opened)
+            fail("lincheck: the interrupted claim opened")
+        },
+    }
+}
+
+// A hold on the stream register can outlive an undecided open. The Place's
+// head remains a separate register: either the timed-out H applies or it does
+// not. Observe both outcomes through caller GETs.
+fn claim_lin_held_case(
+    time: Clock,
+    tasks: Tasks,
+    seed: u64,
+    apply: bool,
+) -> Result[(), Error] waits {
+    let mut spec = s3.bucket.spec(seed)
+    let release_at = 7000000000u64
+    list.push(
+        mut spec.holds,
+        s3.sim.Hold(
+            method: "PUT",
+            key: "p1/head",
+            from: 5,
+            count: 1,
+            until: At(release_at),
+            then: if apply {
+                ApplyLoseReply
+            } else {
+                Drop
+            },
+        ),
+    )
+    let sim = s3.bucket.start(tasks, time, take spec)
+    let r = provide.random(seed)
+    let mut service = stream_unhold_service(sim, tasks, r, 4)?
+    stream_unhold_make_place(sim, tasks, r)?
+    let mut incumbent = stream_unhold_open_attached(sim, tasks, r, mut service, 85)?
+    bucket_law_commit(mut incumbent, 1)?
+
+    let mut trace: ClaimLinHistory = std.sim.lincheck.new()
+    let mut client = stream_service_client(sim, tasks, seed + 2, "p1/", "us-east-1")?
+    let mut raw: Bytes = list.with_capacity(history.HISTORY_HEAD_ROOM)
+    let before = claim_lin_read(mut trace, 0, time, mut client, mut raw)?
+    let holder = failure_result_from_rep(types.capacity(types.disk_identity(provide.random(seed))))?
+    let input = claim_lin_input(before, store_key_from_rep(holder))
+    let slot = journal_slot(mut service, "p1/")?
+    let invoked = host.mono_ns(time)
+    let running = task.spawn(
+        tasks,
+        bytes 33554432,
+        ClaimLinHeldAttempt(tasks, time: sim.time, slot: take slot, seed),
+        claim_lin_held_attempt,
+    )
+    result.unwrap(s3.sim.requested(sim.endpoint, "PUT", "p1/head", 5))
+    result.unwrap(task.join(take running))?
+    let held = stream_q4_rows(sim, tasks, stream_service_key(string.from("reg")))?
+    let mut found = false
+    for row in held {
+        if row.store == before.store && row.epoch == before.pair.epoch && !row.abandoned {
+            found = true
+        }
+    }
+    assert(found)
+    let _ = std.sim.lincheck.record(mut trace, 0, invoked, input, Indeterminate)
+    host.sleep_until(sim.time, release_at + 100000000)
+    let after = claim_lin_read(mut trace, 0, time, mut client, mut raw)?
+    if apply {
+        assert(after.pair.epoch == before.pair.epoch + 1)
+    } else {
+        assert(after.pair.epoch == before.pair.epoch)
+    }
+    assert(claim_lin_check(trace, claim_lin_value(before)) == Linearizable)
+    let _ = take client
+    let _ = close(take incumbent)
+    close_journal_service(take service)?
+    let _ = bucket_law_finish(take sim)
+    Ok(())
+}
+
+@test
+fn bucket_claim_lincheck_held(time: Clock, tasks: Tasks) -> Result[(), Error] waits {
+    claim_lin_held_case(time, tasks, 112, false)?
+    claim_lin_held_case(time, tasks, 113, true)
+}
