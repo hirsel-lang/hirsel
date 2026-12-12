@@ -676,7 +676,7 @@ pub struct Sockets {
     slots: Vec<Slot>,
     free: Vec<u32>,
     poller: Option<Arc<Poller>>,
-    retire_registrations: Option<fn(&Sockets)>,
+    registrations: Option<&'static dispatch::Registrations>,
     live: usize,
     waiting: usize,
     /// mc-units-light: registered in the pool's slot pollers as this unit.
@@ -988,8 +988,8 @@ impl Sockets {
 impl Drop for Sockets {
     fn drop(&mut self) {
         self.close_shared();
-        if let Some(retire) = self.retire_registrations {
-            retire(self);
+        if let Some(operations) = self.registrations {
+            (operations.retire)(self);
         }
     }
 }

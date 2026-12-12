@@ -90,6 +90,7 @@ pub unsafe fn replace(
 /// As for `replace`, after admission. `framed` says `old` has a frame record.
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
+#[cfg_attr(hirsel_runtime_size, optimize(size))]
 unsafe fn replace_backing(
     context: &Context,
     carrier: *mut u8,

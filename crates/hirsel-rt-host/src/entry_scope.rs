@@ -197,7 +197,10 @@ impl OsProcess {
             let places = match ops.places_ops.as_ref() {
                 _ if describe_mode => None,
                 Some(ops) => (ops.receive)()?,
-                None => startup::refuse_unused_places()?,
+                None => {
+                    startup::refuse_unused_places()?;
+                    None
+                }
             };
             let assets = if describe_mode || preview_mode || preparing {
                 None
@@ -216,43 +219,56 @@ impl OsProcess {
             };
             let target = std::str::from_utf8(bytes(input.target))
                 .map_err(|_| io::Error::from_raw_os_error(libc::EILSEQ))?;
-            let mut launch = match digest {
-                Some(digest) => Metadata::embedded(Some(digest), target, n_place, describe_mode),
-                None => launch_metadata(target, n_place, describe_mode),
-            }
-            .with_launch_identity(input.revision.as_ref().copied(), n_place_explicit)
-            .with_cores(if describe_mode {
-                0
+            let revision = input.revision.as_ref().copied();
+            let mut launch = if OUTPUT_ONLY {
+                // Keep the inherited descriptor checks, even though no linked
+                // code reads the serving metadata in this entry.
+                startup::receive_retention::<false>(wake || installing)?;
+                startup::receive_hub_bindings::<false>(wake && !installing)?;
+                Metadata::source(target, n_place, describe_mode)
+                    .with_launch_identity(revision, n_place_explicit)
             } else {
-                input.cores_grant().unwrap_or(0)
-            })
-            .with_asset_generation(options.asset_generation)
-            .with_store_id(store_id)
-            .with_move_envelope(move_envelope)
-            .with_classes(classes)
-            .with_caller_birth(caller_birth)
-            .with_retention(startup::receive_retention(wake || installing)?)
-            .with_hub_binding_bytes(startup::receive_hub_bindings(wake && !installing)?);
-            if let Some(generation) = options.generation {
-                launch = launch.with_serving_generation(generation);
-            }
-            if !OUTPUT_ONLY {
+                let mut launch = match digest {
+                    Some(digest) => {
+                        Metadata::embedded(Some(digest), target, n_place, describe_mode)
+                    }
+                    None => launch_metadata(target, n_place, describe_mode),
+                }
+                .with_launch_identity(revision, n_place_explicit)
+                .with_cores(if describe_mode {
+                    0
+                } else {
+                    input.cores_grant().unwrap_or(0)
+                })
+                .with_asset_generation(options.asset_generation)
+                .with_store_id(store_id)
+                .with_move_envelope(move_envelope)
+                .with_classes(classes)
+                .with_caller_birth(caller_birth)
+                .with_retention(startup::receive_retention::<true>(wake || installing)?)
+                .with_hub_binding_bytes(startup::receive_hub_bindings::<true>(
+                    wake && !installing,
+                )?);
+                if let Some(generation) = options.generation {
+                    launch = launch.with_serving_generation(generation);
+                }
                 launch.foreign = options.foreign;
-            }
-            if wake {
-                launch = launch
-                    .with_wake(idle_ms.unwrap_or_default())
-                    .with_witness(witness);
-            }
-            if let Some(ops) = ops.place_ops.as_ref() {
-                launch = (ops.configure)(launch, &place, &args)?;
-            }
-            if let Some(predecessor) = install_predecessor {
-                launch = launch.with_install_predecessor(predecessor);
-            }
-            if let Some(activation) = install_child {
-                launch = launch.with_install_child(activation);
-            }
+                if wake {
+                    launch = launch
+                        .with_wake(idle_ms.unwrap_or_default())
+                        .with_witness(witness);
+                }
+                if let Some(ops) = ops.place_ops.as_ref() {
+                    launch = (ops.configure)(launch, &place, &args)?;
+                }
+                if let Some(predecessor) = install_predecessor {
+                    launch = launch.with_install_predecessor(predecessor);
+                }
+                if let Some(activation) = install_child {
+                    launch = launch.with_install_child(activation);
+                }
+                launch
+            };
             if preview_mode {
                 use std::io::Read;
                 let input = std::fs::File::from(duplicate(libc::STDIN_FILENO)?);
@@ -271,7 +287,9 @@ impl OsProcess {
                 if count > n_place {
                     return Err(io::Error::from_raw_os_error(libc::EFBIG).into());
                 }
-                launch = launch.with_preview(old);
+                if !OUTPUT_ONLY {
+                    launch = launch.with_preview(old);
+                }
             }
             let launch = Box::new(launch);
             // Receive before the first dup/open can reuse a missing activation fd.

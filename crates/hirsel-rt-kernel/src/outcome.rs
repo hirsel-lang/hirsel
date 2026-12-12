@@ -9,6 +9,7 @@ static OUTCOME_FD: AtomicI32 = AtomicI32::new(-1);
 /// Capture the inherited outcome descriptor named by `HIRSEL_OUTCOME_FD` once
 /// for a standalone process and mark it `FD_CLOEXEC` so child processes cannot
 /// overwrite this run's outcome record.
+#[cfg_attr(hirsel_runtime_size, optimize(size))]
 pub fn init_from_env() {
     if crate::run_stop::is_contained() || OUTCOME_FD.load(Ordering::Acquire) >= 0 {
         return;
@@ -57,6 +58,7 @@ pub fn write_stop_signal_safe(name: &[u8]) {
 }
 
 /// Write a structured outcome record to the inherited outcome descriptor, if any.
+#[cfg_attr(hirsel_runtime_size, optimize(size))]
 pub fn write_record(record: &OutcomeRecord) {
     if crate::run_stop::is_contained() {
         return;

@@ -270,6 +270,7 @@ pub(super) fn watch_for_spread(bump: usize, stride: usize, native: usize) -> usi
 /// slot of `class` and an empty free list.
 #[cold]
 #[inline(never)]
+#[cfg_attr(hirsel_runtime_size, optimize(size))]
 pub(super) unsafe fn extend(heap: &Heap, pages: &mut State, page: PagePointer, class: Class) {
     // SAFETY: the context custodian owns the slots. Every threaded slot lies in the
     // page's mapping below `limit`.
@@ -363,6 +364,7 @@ pub(super) unsafe fn discardable_bytes(page: PagePointer, native: usize) -> usiz
 /// its frontier to just past its highest live slot.
 /// # Safety
 /// The context custodian owns this live slab page.
+#[cfg_attr(hirsel_runtime_size, optimize(size))]
 pub(super) unsafe fn trim_page(page: PagePointer) {
     // SAFETY: the context custodian owns the slots, free list and spread record.
     // Free slots are not live, so their native pages may be discarded.
@@ -460,6 +462,7 @@ pub(super) fn discard(start: usize, bytes: usize) {
 /// As [`release`], with the page's exclusive heap custody held as `state`.
 #[cold]
 #[inline(never)]
+#[cfg_attr(hirsel_runtime_size, optimize(size))]
 unsafe fn release_slow(mut state: Local<'_>, page: PagePointer, payload: NonNull<u8>) {
     // SAFETY: the context custodian owns the free list and page lifecycle.
     unsafe {

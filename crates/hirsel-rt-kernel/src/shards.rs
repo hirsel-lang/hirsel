@@ -295,6 +295,7 @@ fn map_range(
 }
 
 #[inline(never)]
+#[cfg_attr(hirsel_runtime_size, optimize(size))]
 fn release_extent(
     shard_index: usize,
     range_pointer: NonNull<Range>,
@@ -322,6 +323,7 @@ fn release_extent(
 }
 
 /// Return every retained slab's native pages to the host.
+#[cfg_attr(hirsel_runtime_size, optimize(size))]
 pub fn purge() -> Result<(), HostMemory> {
     if RETAINED.load(Ordering::Relaxed) == 0 {
         return Ok(());

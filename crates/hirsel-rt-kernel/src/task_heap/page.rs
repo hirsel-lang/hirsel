@@ -35,6 +35,7 @@ impl Page {
         unsafe { Self::destroy_with(page, true) };
     }
 
+    #[cfg_attr(hirsel_runtime_size, optimize(size))]
     unsafe fn destroy_with(page: PagePointer, dispose: bool) {
         // SAFETY: no live slots or queues reference this page. Move its fields
         // out before dropping the owner and unmapping the payload.
@@ -75,6 +76,7 @@ impl Page {
         drop(page.heap);
     }
 
+    #[cfg_attr(hirsel_runtime_size, optimize(size))]
     pub(super) fn with_backing(
         heap: &Arc<Heap>,
         class: Class,

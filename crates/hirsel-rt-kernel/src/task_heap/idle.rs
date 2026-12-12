@@ -134,6 +134,7 @@ impl Heap {
 
     #[cold]
     #[inline(never)]
+    #[cfg_attr(hirsel_runtime_size, optimize(size))]
     unsafe fn park_trim_slow(&self) -> Option<u64> {
         // SAFETY: caller has exclusive custody of the open heap.
         unsafe {
@@ -252,6 +253,7 @@ impl Heap {
     /// The caller has exclusive context custody. The heap is open.
     #[cold]
     #[inline(never)]
+    #[cfg_attr(hirsel_runtime_size, optimize(size))]
     pub unsafe fn trim(&self) {
         // SAFETY: the dispatcher owns this heap throughout the trim.
         unsafe {

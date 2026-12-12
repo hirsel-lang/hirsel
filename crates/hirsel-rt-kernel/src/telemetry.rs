@@ -612,6 +612,7 @@ impl Mapping {
     /// Map the region `fd` holds. Its geometry is `config` when given, else its
     /// header's, and the object must be a shared memory object of exactly that
     /// region's size (sealed against resizing on Linux).
+    #[cfg_attr(hirsel_runtime_size, optimize(size))]
     pub fn open(fd: BorrowedFd<'_>, config: Option<Config>) -> io::Result<Self> {
         let raw = fd.as_raw_fd();
         // SAFETY: a stat record is plain data, valid when zeroed.

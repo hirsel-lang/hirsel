@@ -68,6 +68,7 @@ impl DedicatedCache {
         }
     }
 
+    #[cfg_attr(hirsel_runtime_size, optimize(size))]
     pub(super) fn take(&mut self, class: Class) -> Option<PagePointer> {
         let needed = class.stride.checked_next_multiple_of(page_bytes())?;
         // Preserve the reservation for a repeated growth sequence: the newest
@@ -113,6 +114,7 @@ impl DedicatedCache {
     }
 
     /// Move an emptied page's backing from live demand to retained stock.
+    #[cfg_attr(hirsel_runtime_size, optimize(size))]
     pub(super) fn retain(&mut self, page: PagePointer) {
         // SAFETY: this heap owns the empty page, its mapping and its key.
         let bytes = unsafe {
@@ -171,6 +173,7 @@ impl DedicatedCache {
 /// Both indexes order by size and newest first. Each shape contributes its
 /// first aligned candidate in the requested interval.
 #[inline(never)]
+#[cfg_attr(hirsel_runtime_size, optimize(size))]
 fn fitting_key(
     indexes: &[PageIndex],
     min: usize,

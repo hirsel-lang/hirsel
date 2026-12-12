@@ -187,6 +187,7 @@ impl Stack {
         Self::try_new_with_reserve(reserve())
     }
 
+    #[cfg_attr(hirsel_runtime_size, optimize(size))]
     fn try_new_with_reserve(reserve: usize) -> Result<Self, Stop> {
         let page_bytes = try_page()?;
         let commit = commit_for_page(page_bytes);

@@ -9,6 +9,18 @@ pub(super) struct Edges<'a> {
     pub(super) sets: &'a mut shared::Sets,
 }
 
+pub(super) struct Registrations {
+    dispatch: fn(&mut Sockets, u64, Ready, &mut dyn FnMut(u64)),
+    pub(super) retire: fn(&Sockets),
+}
+
+static REGISTRATIONS: Registrations = Registrations {
+    dispatch: |sockets, identity, flags, ready| {
+        Sockets::dispatch_edge(&mut sockets.edges(), identity, flags, ready);
+    },
+    retire: Sockets::retire_registrations,
+};
+
 impl Sockets {
     pub(super) fn register(&mut self, key: u64) -> io::Result<()> {
         let index = ((key >> 2) as u32) as usize;
@@ -28,8 +40,7 @@ impl Sockets {
         poller.add(record.watch_fd(&poller)?, tag, owner)?;
         record.home = home;
         record.registered = true;
-        // A Unit which never registered a socket needs no deregistration path.
-        self.retire_registrations = Some(Self::retire_registrations);
+        self.registrations = Some(&REGISTRATIONS);
         Ok(())
     }
 
@@ -67,8 +78,10 @@ impl Sockets {
     }
     /// An edge names a live socket. A direction's waiter still retries its
     /// syscall before committing a result, including after stale readiness.
-    pub fn dispatch(&mut self, identity: u64, flags: Ready, ready: impl FnMut(u64)) {
-        Self::dispatch_edge(&mut self.edges(), identity, flags, ready);
+    pub fn dispatch(&mut self, identity: u64, flags: Ready, mut ready: impl FnMut(u64)) {
+        if let Some(operations) = self.registrations {
+            (operations.dispatch)(self, identity, flags, &mut ready);
+        }
     }
 
     fn edges(&mut self) -> Edges<'_> {

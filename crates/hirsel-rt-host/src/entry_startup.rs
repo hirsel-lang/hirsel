@@ -334,7 +334,9 @@ pub unsafe fn report_startup(error: StartupError, stderr: i32, names: *const Vie
                 if let Missing::Grant { kind, .. } = missing
                     && let Some(capability) = GRANT_NAMES.get(usize::from(kind))
                 {
-                    let _ = write!(line, "`{capability}` for parameter ");
+                    line.push(b'`');
+                    line.extend_from_slice(capability.as_bytes());
+                    line.extend_from_slice(b"` for parameter ");
                 }
                 line.push(b'`');
                 line.extend_from_slice(name);
@@ -359,32 +361,21 @@ pub unsafe fn report_startup(error: StartupError, stderr: i32, names: *const Vie
                             Some(GrantKind::Env) => {
                                 line.extend_from_slice(b"; for example, pass --grant 'Env=APP_*'")
                             }
-                            Some(GrantKind::Clock) => {
-                                line.extend_from_slice(b"; pass --grant Clock")
-                            }
-                            Some(GrantKind::Random) => {
-                                line.extend_from_slice(b"; pass --grant Random")
-                            }
-                            Some(GrantKind::Stdout) => {
-                                line.extend_from_slice(b"; pass --grant Stdout")
-                            }
-                            Some(GrantKind::Stderr) => {
-                                line.extend_from_slice(b"; pass --grant Stderr")
-                            }
-                            Some(GrantKind::Stdin) => {
-                                line.extend_from_slice(b"; pass --grant Stdin")
-                            }
-                            Some(GrantKind::Process) => {
-                                line.extend_from_slice(b"; pass --grant Process")
-                            }
-                            Some(GrantKind::Tasks) => {
-                                line.extend_from_slice(b"; pass --grant Tasks")
-                            }
-                            Some(GrantKind::Telemetry) => {
-                                line.extend_from_slice(b"; pass --grant Telemetry")
-                            }
-                            Some(GrantKind::Compiler) => {
-                                line.extend_from_slice(b"; pass --grant Compiler")
+                            Some(
+                                kind @ (GrantKind::Clock
+                                | GrantKind::Random
+                                | GrantKind::Stdout
+                                | GrantKind::Stderr
+                                | GrantKind::Stdin
+                                | GrantKind::Process
+                                | GrantKind::Tasks
+                                | GrantKind::Telemetry
+                                | GrantKind::Compiler),
+                            ) => {
+                                if let Some(capability) = GRANT_NAMES.get(usize::from(kind as u8)) {
+                                    line.extend_from_slice(b"; pass --grant ");
+                                    line.extend_from_slice(capability.as_bytes());
+                                }
                             }
                             _ => {}
                         }
@@ -461,10 +452,10 @@ pub static hirsel_core_os_places_ops: PlacesOperations = PlacesOperations {
 };
 
 /// A build that does not take the `places` stream refuses its carrier.
-pub(crate) fn refuse_unused_places() -> Result<Option<OwnedFd>, StartupError> {
+pub(crate) fn refuse_unused_places() -> Result<(), StartupError> {
     match std::env::var_os(hirsel_core_ids::launch::PLACES_ENV) {
         Some(_) => Err(unused_places()),
-        None => Ok(None),
+        None => Ok(()),
     }
 }
 
@@ -513,17 +504,26 @@ pub(crate) fn receive_store() -> Result<Option<OwnedFd>, StartupError> {
     receive_directory(hirsel_core_ids::launch::STORE_ENV)
 }
 
-pub(crate) fn receive_retention(opening: bool) -> Result<Vec<u8>, StartupError> {
+pub(crate) fn receive_retention<const RETAIN: bool>(
+    opening: bool,
+) -> Result<Vec<u8>, StartupError> {
     use hirsel_core_ids::launch::{MAX_RETENTION_DELIVERY, RETENTION_ENV, RETENTION_FD};
-    receive_file(opening, RETENTION_ENV, RETENTION_FD, MAX_RETENTION_DELIVERY)
+    receive_file::<RETAIN>(opening, RETENTION_ENV, RETENTION_FD, MAX_RETENTION_DELIVERY)
 }
 
-pub(crate) fn receive_hub_bindings(serving: bool) -> Result<Vec<u8>, StartupError> {
+pub(crate) fn receive_hub_bindings<const RETAIN: bool>(
+    serving: bool,
+) -> Result<Vec<u8>, StartupError> {
     use hirsel_core_ids::launch::{HUB_BINDINGS_ENV, HUB_BINDINGS_FD, MAX_HUB_BINDINGS};
-    receive_file(serving, HUB_BINDINGS_ENV, HUB_BINDINGS_FD, MAX_HUB_BINDINGS)
+    receive_file::<RETAIN>(serving, HUB_BINDINGS_ENV, HUB_BINDINGS_FD, MAX_HUB_BINDINGS)
 }
 
-fn receive_file(opening: bool, name: &str, fd: i32, maximum: u64) -> Result<Vec<u8>, StartupError> {
+fn receive_file<const RETAIN: bool>(
+    opening: bool,
+    name: &str,
+    fd: i32,
+    maximum: u64,
+) -> Result<Vec<u8>, StartupError> {
     use std::io::Read;
     let Some(value) = std::env::var_os(name) else {
         return Ok(Vec::new());
@@ -537,8 +537,13 @@ fn receive_file(opening: bool, name: &str, fd: i32, maximum: u64) -> Result<Vec<
         return Err(StartupError::Exec(format!("invalid {name} delivery size")));
     }
     let mut raw = Vec::new();
-    file.take(maximum + 1).read_to_end(&mut raw)?;
-    if raw.len() as u64 != meta.len() {
+    let mut limited = file.take(maximum + 1);
+    let received = if RETAIN {
+        limited.read_to_end(&mut raw)? as u64
+    } else {
+        io::copy(&mut limited, &mut io::sink())?
+    };
+    if received != meta.len() {
         return Err(StartupError::Exec(format!("changed {name} delivery")));
     }
     Ok(raw)
@@ -804,7 +809,7 @@ fn resolve_directory(slot: &[u8]) -> Result<PathBuf, StartupError> {
 impl super::OsProcess {
     /// Bind parameters and report every missing grant in declaration order.
     #[cfg_attr(hirsel_runtime_size, optimize(size))]
-    pub(super) fn bind_parameters(
+    pub(super) fn bind_parameters<const OUTPUT_ONLY: bool>(
         &mut self,
         requirements: &[super::Requirement],
         unread: Vec<Missing>,
@@ -813,12 +818,12 @@ impl super::OsProcess {
         let mut unread = unread.into_iter().peekable();
         let mut missing = Vec::new();
         for (n, requirement) in requirements.iter().enumerate() {
-            if let Some(refusal) = unread.next_if(|refusal| refusal.index() == n) {
+            if !OUTPUT_ONLY && let Some(refusal) = unread.next_if(|refusal| refusal.index() == n) {
                 missing.push(refusal);
                 continue;
             }
             // A describe child has no pool. A metadata index is not a Loader handle.
-            if describe_mode && requirement.is(GrantKind::Loader) {
+            if !OUTPUT_ONLY && describe_mode && requirement.is(GrantKind::Loader) {
                 self.grants.push(0);
                 continue;
             }
@@ -831,7 +836,8 @@ impl super::OsProcess {
                 )
             } {
                 // A previous unread record can shift a later Cred or Secret's ordinal.
-                0 if !describe_mode
+                0 if !OUTPUT_ONLY
+                    && !describe_mode
                     && matches!(
                         requirement.grant(),
                         Some(GrantKind::Secret | GrantKind::Cred)

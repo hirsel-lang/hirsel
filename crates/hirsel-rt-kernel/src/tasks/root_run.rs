@@ -587,6 +587,7 @@ impl DirectoryRef {
 /// As for [`run_root`].
 #[allow(clippy::too_many_arguments)]
 #[expect(clippy::unreachable, reason = "a thread-bound run stays put")]
+#[cfg_attr(hirsel_runtime_size, optimize(size))]
 pub unsafe fn run_root_scheduler(
     context: *mut Context,
     body: Body,
@@ -688,6 +689,7 @@ impl RunPtr {
     /// whose tasks all gave their stacks back leaves the dispatcher instead
     /// of parking its Unit inside it: the turn ends `Parked` with nothing of
     /// the run on this stack, and the next turn continues from `resume`.
+    #[cfg_attr(hirsel_runtime_size, optimize(size))]
     unsafe fn dispatch_serial(self, root: *mut Task, mut resume: Option<&mut Resume>) -> Turn {
         // SAFETY: only this thread reads or writes task and scheduler state.
         unsafe {

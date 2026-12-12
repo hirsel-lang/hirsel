@@ -392,6 +392,7 @@ pub(crate) unsafe fn returned<T>(word: *mut u64, value: Option<T>, parked: T) ->
 }
 
 #[expect(clippy::unwrap_used, reason = "a mounted task has a stack")]
+#[cfg_attr(hirsel_runtime_size, optimize(size))]
 pub(super) unsafe extern "C" fn start(first: *mut u8, _: *mut u8) -> ! {
     let task = first.cast::<Task>();
     // SAFETY: start owns this fiber. The body cleans its input/temporaries;

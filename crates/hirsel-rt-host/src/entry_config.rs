@@ -11,6 +11,7 @@ use crate::{
 use hirsel_core_ids::launch::GrantKind;
 use hirsel_rt_kernel::{
     entry::Grant,
+    installed::Installed,
     process::{Config, View},
     provider::Provider,
     units::{self, DedicatedConfig},
@@ -121,7 +122,7 @@ impl OsConfig {
         describe: bool,
         provider: *const Provider,
         grants: &mut Vec<Grant>,
-    ) -> Option<CoresRoot> {
+    ) -> Option<Installed<CoresRoot>> {
         let count = if describe {
             Some(0)
         } else {
@@ -137,7 +138,7 @@ impl OsConfig {
             handle: root.word(),
             terminal: false,
         });
-        Some(root)
+        Some(Installed::new(root))
     }
 
     pub fn dedicated_config(&self) -> DedicatedConfig {

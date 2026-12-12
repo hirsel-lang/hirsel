@@ -220,6 +220,7 @@ thread_local! {
 impl Alternate {
     /// Install an owned alternate signal stack on the current thread and
     /// restore the previous one on drop.
+    #[cfg_attr(hirsel_runtime_size, optimize(size))]
     pub fn install() -> Result<Self, Stop> {
         let commit = commit_for_page(try_page()?);
         let stack = Stack::try_new_with_reserve(commit)?;

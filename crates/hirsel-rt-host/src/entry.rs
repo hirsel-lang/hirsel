@@ -42,12 +42,14 @@ use describe::describe_output;
 
 use crate::{os::OsProvider, stop_signals::StopSignals};
 use hirsel_core_ids::{host_op::DIR_READ_ONLY, launch::Metadata};
-use hirsel_rt_kernel::entry::{Grant, Requirement};
-use hirsel_rt_kernel::units::{HostCall, off_slot};
 use hirsel_rt_kernel::{
     Context, cause,
+    entry::{Grant, Requirement},
+    installed::Installed,
     process::{Config, Entry, View},
     provider::{Buffer, IoError, Outcome, Provider, Request},
+    units::{HostCall, off_slot},
+    units_lang::cores::CoresRoot,
 };
 use std::ffi::OsStr;
 use std::io;
@@ -144,8 +146,8 @@ pub struct OsProcess {
     _args: Vec<Vec<u8>>,
     _carriers: Vec<Buffer>,
     _metadata: Box<[Grant]>,
-    _cores: Option<hirsel_rt_kernel::units_lang::cores::CoresRoot>,
-    _net_rules: Option<hirsel_rt_kernel::installed::Installed<crate::net::RulesStorage>>,
+    _cores: Option<Installed<CoresRoot>>,
+    _net_rules: Option<Installed<crate::net::RulesStorage>>,
     secrets: Bindings<crate::secret::Granted>,
     _creds: Bindings<crate::cred::Granted>,
     _env: Option<crate::env::Binding>,
@@ -164,8 +166,6 @@ pub struct OsProcess {
     host: Option<(std::sync::Arc<ServingStartup>, InstallServing)>,
 }
 
-pub use launch_options::ServingStartup;
-
 unsafe extern "C" {
     /// The runtime's run of a Config and its entry.
     fn hirsel_core_run(config: *const Config, entry: Entry) -> u8;
@@ -173,7 +173,7 @@ unsafe extern "C" {
 
 #[cfg(feature = "testing")]
 pub use launch_options::hirsel_core_test_set_launch;
-pub use launch_options::launch_with;
+pub use launch_options::{ServingStartup, launch_with};
 
 /// An OS launch's run: the registered test launch, else `hirsel_core_run`.
 /// # Safety
@@ -259,12 +259,11 @@ impl OsProcess {
     ) -> Result<Box<Self>, StartupError> {
         // SAFETY: the caller pins the record's tables.
         unsafe {
+            if OUTPUT_ONLY {
+                return output::open(input, scope);
+            }
             use GrantKind::*;
-            let ops = if OUTPUT_ONLY {
-                &OsConfig::default()
-            } else {
-                input
-            };
+            let ops = input;
             let Scope {
                 args,
                 skip,
@@ -426,7 +425,7 @@ impl OsProcess {
             let mut secrets = Bindings::default();
             let mut creds = Bindings::default();
             let mut unread = Vec::new();
-            if !OUTPUT_ONLY && !describe_mode {
+            if !describe_mode {
                 unread = startup::Services {
                     resolver: os.resolver.present(),
                     resolves: !isolated && net_granted && rows.iter().any(|row| row.is_resolve()),
@@ -472,7 +471,7 @@ impl OsProcess {
                         });
                     }
                 }
-                for kind in GrantKind::MASKED {
+                for &kind in &GrantKind::MASKED {
                     if input.grant_mask & kind.bit() != 0 {
                         metadata.push(Grant {
                             kind: kind as u8,
@@ -613,7 +612,7 @@ impl OsProcess {
                 fault_install,
                 host,
             });
-            process.bind_parameters(requirements, unread, describe_mode)?;
+            process.bind_parameters::<false>(requirements, unread, describe_mode)?;
             // A grant awaiting creation holds its existing parent for this check.
             if !describe_mode && let Some(n) = requirements.iter().position(|r| r.is(Dir)) {
                 let at = ((process.grants[n] & !DIR_READ_ONLY) - 1) as usize;

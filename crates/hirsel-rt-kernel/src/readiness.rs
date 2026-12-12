@@ -310,7 +310,10 @@ impl WaiterChunk {
 type ChunkGroup = [OnceLock<Box<WaiterChunk>>; CHUNKS_PER_GROUP];
 
 /// O(1) waiter lookup with a lock per chunk indexed by `slot_idx = slot_id - 1`.
-static WAITERS: [OnceLock<Box<ChunkGroup>>; MAX_GROUPS] = [const { OnceLock::new() }; MAX_GROUPS];
+// Each group is published under REGISTRY's lock and lives for the process.
+// The all-zero table occupies no space in the executable file.
+static WAITERS: [std::sync::atomic::AtomicPtr<ChunkGroup>; MAX_GROUPS] =
+    [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; MAX_GROUPS];
 
 #[inline]
 fn chunk_coords(slot_idx: usize) -> (usize, usize, usize) {
@@ -322,14 +325,22 @@ fn chunk_coords(slot_idx: usize) -> (usize, usize, usize) {
 #[inline]
 fn get_chunk(slot_idx: usize) -> Option<(&'static WaiterChunk, usize)> {
     let (group, chunk, offset) = chunk_coords(slot_idx);
-    let chunks = WAITERS.get(group)?.get()?;
+    let chunks = WAITERS.get(group)?.load(Ordering::Acquire);
+    // SAFETY: publication pins each initialized group for the process lifetime.
+    let chunks = unsafe { chunks.as_ref() }?;
     Some((chunks[chunk].get()?.as_ref(), offset))
 }
 
-fn get_or_init_chunk(slot_idx: usize) -> (&'static WaiterChunk, usize) {
+fn get_or_init_chunk(_registry: &mut Registry, slot_idx: usize) -> (&'static WaiterChunk, usize) {
     let (group, chunk, offset) = chunk_coords(slot_idx);
-    let chunks =
-        WAITERS[group].get_or_init(|| Box::new([const { OnceLock::new() }; CHUNKS_PER_GROUP]));
+    let entry = &WAITERS[group];
+    let mut group = entry.load(Ordering::Relaxed);
+    if group.is_null() {
+        group = Box::into_raw(Box::new([const { OnceLock::new() }; CHUNKS_PER_GROUP]));
+        entry.store(group, Ordering::Release);
+    }
+    // SAFETY: the registry guard serializes creation, and published groups are never removed.
+    let chunks = unsafe { &*group };
     let chunk = chunks[chunk].get_or_init(WaiterChunk::new);
     (chunk.as_ref(), offset)
 }
@@ -417,6 +428,7 @@ impl Drop for Registered {
 }
 
 #[inline(never)]
+#[cfg_attr(hirsel_runtime_size, optimize(size))]
 pub fn register(waiter: &Readies) {
     debug_assert_eq!(waiter.slot.load(Ordering::Relaxed), 0);
     let execution = crate::run_stop::current_end().map_or(0, |end| std::ptr::from_ref(end).addr());
@@ -446,7 +458,7 @@ pub fn register(waiter: &Readies) {
         }
     }
 
-    let (chunk, offset) = get_or_init_chunk(slot_idx as usize);
+    let (chunk, offset) = get_or_init_chunk(&mut reg, slot_idx as usize);
     {
         let mut entries = chunk.0.lock().unwrap_or_else(|e| e.into_inner());
         let entry = &mut entries[offset];
@@ -464,6 +476,7 @@ pub fn unregister(waiter: &Readies) {
 /// A port holds at most one registration: each register pairs with one
 /// unregister. O(1) removal; its pin drops after all locks release.
 #[inline(never)]
+#[cfg_attr(hirsel_runtime_size, optimize(size))]
 fn unregister_port(port: &crate::unit::ledger::Port) {
     let slot_id = port.scheduler().slot.swap(0, Ordering::AcqRel);
     if slot_id == 0 {
@@ -524,6 +537,7 @@ impl Drop for SchedulerWake {
 }
 
 #[inline(never)]
+#[cfg_attr(hirsel_runtime_size, optimize(size))]
 fn collect_waiters(index: usize, key: usize) -> Vec<Readies> {
     let reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     let Some(slots) = reg.indexes[index].get(&key) else {

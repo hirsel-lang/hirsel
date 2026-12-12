@@ -7,6 +7,7 @@ pub mod directory_grant;
 pub mod launcher_paths;
 mod listing;
 pub(crate) mod metadata;
+mod output;
 pub(crate) mod path;
 pub mod random;
 mod sim_dir;
@@ -15,6 +16,7 @@ pub mod temp;
 mod write;
 use hirsel_rt_kernel::installed::Installed;
 use listing::Listing;
+use output::output_on_stack;
 pub(crate) use path::open_beneath;
 use path::{
     beneath, close_file, open_directory, parent, remove, remove_tree, rename_entry, valid_path,
@@ -855,25 +857,7 @@ unsafe extern "C" fn issue_on_stack(state: *mut u8, request: *mut Request) -> Ou
     let (os, r) = unsafe { (&*state.cast::<OsProvider>(), &mut *request) };
     match r.operation {
         SLEEP_UNTIL | SLEEP_UNTIL_WALL => Outcome::default(),
-        STDOUT | STDERR => unsafe {
-            off_slot_issue(
-                state,
-                request,
-                hirsel_rt_kernel::units::HostCall::PeerWait,
-                issue_stream,
-            )
-        },
-        TERM_SIZE => {
-            let fd = if r.mode == 2 {
-                os.stderr_fd()
-            } else {
-                os.stdout.as_ref().map_or(-1, AsRawFd::as_raw_fd)
-            };
-            Outcome {
-                value: crate::host::terminal_size(fd),
-                ..Outcome::default()
-            }
-        }
+        STDOUT | STDERR | TERM_SIZE => unsafe { output_on_stack(state, request) },
         RANDOM => random::issue(r),
         _ => match os.issue_file {
             Some(issue) => unsafe { issue(state, request) },
@@ -883,17 +867,6 @@ unsafe extern "C" fn issue_on_stack(state: *mut u8, request: *mut Request) -> Ou
             },
         },
     }
-}
-
-unsafe extern "C" fn issue_stream(state: *mut u8, request: *mut Request) -> Outcome {
-    // SAFETY: both the provider and its request stay pinned through this write.
-    let (os, r) = unsafe { (&*state.cast::<OsProvider>(), &*request) };
-    let fd = if r.operation == STDOUT {
-        os.stdout.as_ref().map_or(-1, AsRawFd::as_raw_fd)
-    } else {
-        os.stderr_fd()
-    };
-    write::write_stream(fd, r)
 }
 
 // The directory provider owns the scheduling policy for its descriptors.

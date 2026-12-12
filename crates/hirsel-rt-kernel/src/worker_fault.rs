@@ -198,6 +198,7 @@ thread_local! {
 }
 
 #[expect(clippy::unreachable, reason = "exhaustion stops with HostMemory")]
+#[cfg_attr(hirsel_runtime_size, optimize(size))]
 fn acquire_slot() -> usize {
     let existing = SLOT_INDEX.get();
     if existing != usize::MAX {

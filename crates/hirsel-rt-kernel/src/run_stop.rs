@@ -233,6 +233,7 @@ pub fn raise(stop: Stop) -> ! {
 /// `hirsel_core_step_out` in a busy pure-Hirsel peer worker).
 #[cold]
 #[inline(never)]
+#[cfg_attr(hirsel_runtime_size, optimize(size))]
 pub fn leave_on_ended() -> ! {
     if let Some(slot) = current_slot() {
         let idle_ptr = slot.idle_ptr();

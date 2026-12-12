@@ -27,6 +27,7 @@ unsafe extern "C" fn invoke(context: *mut Context, result: *mut u8, argument: *m
 /// Install the launcher's providers and admit the root snapshot before guest entry.
 /// # Safety
 /// The launcher pins the config, grant table, entry and result through the root run.
+#[cfg_attr(hirsel_runtime_size, optimize(size))]
 pub unsafe fn enter_root(
     context: &mut Context,
     config: &Config,

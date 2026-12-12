@@ -37,6 +37,7 @@ impl Scheduler {
     /// # Safety
     /// Called by the run's dispatcher while no task runs; the scheduler owns its tasks and their
     /// parked operation frames for the turn.
+    #[cfg_attr(hirsel_runtime_size, optimize(size))]
     pub unsafe fn take_wakes(&mut self, net_timeout_ns: Option<u64>) {
         // SAFETY: this scheduler owns its tasks and their parked operation frames for the turn.
         unsafe {

@@ -41,9 +41,7 @@ pub(super) fn write_request(fd: i32, request: &Request, ring: bool, room: bool) 
 }
 
 pub(super) fn write_stream(fd: i32, request: &Request) -> Outcome {
-    complete_request(fd, request, false, |bytes, at| {
-        crate::host::file::write_syscall(fd, bytes, at)
-    })
+    write_all(fd, request_bytes(request))
 }
 
 fn complete_request(
@@ -52,17 +50,20 @@ fn complete_request(
     ring: bool,
     part: impl FnMut(&[u8], Option<i64>) -> io::Result<usize>,
 ) -> Outcome {
-    let bytes = if request.buffer.len == 0 {
-        &[]
-    } else {
-        // SAFETY: the caller pins the readable input bytes through delivery.
-        unsafe { std::slice::from_raw_parts(request.buffer.data, request.buffer.len) }
-    };
+    let bytes = request_bytes(request);
     let offset = (request.operation == WRITE_AT).then(|| unsafe { request.offset() });
     let mut out = write_all_from(bytes, offset, ring, request.mode == MODE_DIRECT, part);
     // A Durable or Direct write completes once its bytes are durable.
     crate::host::sync::finish_write(fd, request.mode, &mut out);
     out
+}
+
+fn request_bytes(request: &Request) -> &[u8] {
+    if request.buffer.len == 0 {
+        return &[];
+    }
+    // SAFETY: the caller pins the readable input bytes through delivery.
+    unsafe { std::slice::from_raw_parts(request.buffer.data, request.buffer.len) }
 }
 
 pub(crate) fn write_all(fd: i32, bytes: &[u8]) -> Outcome {

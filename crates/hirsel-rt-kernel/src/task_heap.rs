@@ -800,6 +800,7 @@ impl Heap {
 
     #[cold]
     #[inline(never)]
+    #[cfg_attr(hirsel_runtime_size, optimize(size))]
     unsafe fn allocate_slow(
         heap: &Arc<Self>,
         payer: Payer,
@@ -887,6 +888,7 @@ impl Heap {
     ///
     /// # Safety
     /// The caller has exclusive context custody and closes this heap once.
+    #[cfg_attr(hirsel_runtime_size, optimize(size))]
     pub unsafe fn close(&self) {
         // SAFETY: exclusive context custody.
         unsafe { self.cancel_deferred_trim() };

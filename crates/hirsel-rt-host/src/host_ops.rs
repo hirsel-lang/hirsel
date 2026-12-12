@@ -61,6 +61,7 @@ unsafe fn carrier(operand: *mut Buffer) -> Buffer {
 /// Context is running and handle designates the checked capability. Operand is
 /// a live String or Bytes carrier, or null if the operation needs neither.
 #[unsafe(no_mangle)]
+#[cfg_attr(hirsel_runtime_size, optimize(size))]
 pub unsafe extern "C" fn hirsel_core_host_io(
     context: *mut Context,
     op: u8,
@@ -78,6 +79,7 @@ pub unsafe extern "C" fn hirsel_core_host_io(
     unsafe { host_io(context, op, handle, operand, mode, site) }
 }
 
+#[cfg_attr(hirsel_runtime_size, optimize(size))]
 unsafe extern "C" fn host_io(
     context: *mut Context,
     op: u8,

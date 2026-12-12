@@ -282,6 +282,7 @@ fn configure_place(
 }
 
 #[cfg_attr(hirsel_runtime_size, optimize(size))]
+#[inline(never)]
 pub(super) unsafe fn parse<'a, const OUTPUT_ONLY: bool>(
     views: &'a [super::View],
     config: &OsConfig,
@@ -518,84 +519,9 @@ pub(super) unsafe fn parse<'a, const OUTPUT_ONLY: bool>(
                 return Err(io::Error::from(io::ErrorKind::InvalidInput).into());
             }
         } else if let Some(value) = argument.strip_prefix(b"--hirsel-class=") {
-            let text = std::str::from_utf8(value)
-                .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
-            let mut parts = text.split(':');
-            let param = parts
-                .next()
-                .and_then(|s| s.parse::<u32>().ok())
-                .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
-            let tag_hex = parts
-                .next()
-                .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
-            let bound = parts
-                .next()
-                .and_then(|s| s.parse::<u32>().ok())
-                .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
-            let fence_hex = parts
-                .next()
-                .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
-            let key_bytes = parts
-                .next()
-                .and_then(|s| s.parse::<u32>().ok())
-                .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
-            let seed_bytes = parts
-                .next()
-                .and_then(|s| s.parse::<u32>().ok())
-                .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
-            let origin_hex = parts
-                .next()
-                .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
-            let name_hex = parts
-                .next()
-                .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
-            let incarnation = parts
-                .next()
-                .and_then(|s| s.parse::<u64>().ok())
-                .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
-            let room = parts
-                .next()
-                .and_then(hirsel_core_ids::launch::LaunchRoom::parse_argument)
-                .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
-            let tenant_hex = parts
-                .next()
-                .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
-            let hub_hex = parts
-                .next()
-                .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
-            let hub_incarnation = parts
-                .next()
-                .and_then(|s| s.parse::<u64>().ok())
-                .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
-            if parts.next().is_some() {
-                return Err(io::Error::from_raw_os_error(libc::EINVAL).into());
+            if let Some(class) = parse_class::<OUTPUT_ONLY>(value)? {
+                classes.push(class);
             }
-            let tag: [u8; 5] = prepare_hex(tag_hex.as_bytes())?;
-            let fence = hex_pairs(fence_hex.as_bytes())?.collect::<io::Result<Vec<u8>>>()?;
-            let origin = hex_pairs(origin_hex.as_bytes())?.collect::<io::Result<Vec<u8>>>()?;
-            let front_origin = String::from_utf8(origin)
-                .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
-            let text = |hex: &str| -> io::Result<String> {
-                let raw = hex_pairs(hex.as_bytes())?.collect::<io::Result<Vec<u8>>>()?;
-                String::from_utf8(raw).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))
-            };
-            let name = text(name_hex)?;
-            let tenant = text(tenant_hex)?;
-            let hub = (text(hub_hex)?, hub_incarnation);
-            classes.push(hirsel_core_ids::launch::LaunchClass {
-                param,
-                tag,
-                bound,
-                fence,
-                key_bytes: u64::from(key_bytes),
-                seed_bytes: u64::from(seed_bytes),
-                front_origin,
-                name,
-                incarnation,
-                room,
-                tenant,
-                hub,
-            });
         } else if let Some(value) = argument.strip_prefix(b"--hirsel-n-place=") {
             let bytes = std::str::from_utf8(value)
                 .ok()
@@ -652,6 +578,105 @@ pub(super) unsafe fn parse<'a, const OUTPUT_ONLY: bool>(
         prefix,
         exec_approvals,
     })
+}
+
+#[inline(never)]
+#[cfg_attr(hirsel_runtime_size, optimize(size))]
+fn parse_class<const OUTPUT_ONLY: bool>(
+    value: &[u8],
+) -> Result<Option<hirsel_core_ids::launch::LaunchClass>, StartupError> {
+    let text =
+        std::str::from_utf8(value).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+    let mut parts = text.split(':');
+    let param = parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
+    let tag_hex = parts
+        .next()
+        .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
+    let bound = parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
+    let fence_hex = parts
+        .next()
+        .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
+    let key_bytes = parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
+    let seed_bytes = parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
+    let origin_hex = parts
+        .next()
+        .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
+    let name_hex = parts
+        .next()
+        .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
+    let incarnation = parts
+        .next()
+        .and_then(|s| s.parse::<u64>().ok())
+        .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
+    let room = parts
+        .next()
+        .and_then(hirsel_core_ids::launch::LaunchRoom::parse_argument)
+        .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
+    let tenant_hex = parts
+        .next()
+        .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
+    let hub_hex = parts
+        .next()
+        .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
+    let hub_incarnation = parts
+        .next()
+        .and_then(|s| s.parse::<u64>().ok())
+        .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
+    if parts.next().is_some() {
+        return Err(io::Error::from_raw_os_error(libc::EINVAL).into());
+    }
+    let tag: [u8; 5] = prepare_hex(tag_hex.as_bytes())?;
+    if OUTPUT_ONLY {
+        // The output-only entry validates the launch words before discarding them.
+        // Reuse a single buffer for UTF-8 validation of the encoded text fields.
+        hex_pairs(fence_hex.as_bytes())?.try_for_each(|byte| byte.map(drop))?;
+        let mut bytes = Vec::new();
+        for field in [origin_hex, name_hex, tenant_hex, hub_hex] {
+            bytes.clear();
+            for byte in hex_pairs(field.as_bytes())? {
+                bytes.push(byte?);
+            }
+            std::str::from_utf8(&bytes).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+        }
+        return Ok(None);
+    }
+    let fence = hex_pairs(fence_hex.as_bytes())?.collect::<io::Result<Vec<u8>>>()?;
+    let origin = hex_pairs(origin_hex.as_bytes())?.collect::<io::Result<Vec<u8>>>()?;
+    let front_origin =
+        String::from_utf8(origin).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+    let text = |hex: &str| -> io::Result<String> {
+        let raw = hex_pairs(hex.as_bytes())?.collect::<io::Result<Vec<u8>>>()?;
+        String::from_utf8(raw).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))
+    };
+    let name = text(name_hex)?;
+    let tenant = text(tenant_hex)?;
+    let hub = (text(hub_hex)?, hub_incarnation);
+    Ok(Some(hirsel_core_ids::launch::LaunchClass {
+        param,
+        tag,
+        bound,
+        fence,
+        key_bytes: u64::from(key_bytes),
+        seed_bytes: u64::from(seed_bytes),
+        front_origin,
+        name,
+        incarnation,
+        room,
+        tenant,
+        hub,
+    }))
 }
 
 impl LaunchOptions<'_> {

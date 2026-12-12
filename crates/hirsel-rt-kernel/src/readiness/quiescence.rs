@@ -147,6 +147,7 @@ impl Quiet {
     /// arrival after publishing quiet and before leaving the active count: a
     /// member that has work never counts itself out, so no other member can
     /// be last while it runs on.
+    #[cfg_attr(hirsel_runtime_size, optimize(size))]
     pub fn decide(&self, view: &RunView, conn: bool, posted: &SchedulerWake) -> Decision {
         #[cfg(feature = "sim-world")]
         if crate::sim_hooks::is_active() {

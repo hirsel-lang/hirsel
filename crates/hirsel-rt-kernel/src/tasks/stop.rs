@@ -80,6 +80,7 @@ pub type UnitGroup = ();
 /// # Safety
 /// As for `run_root`.
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(hirsel_runtime_size, optimize(size))]
 pub unsafe fn run_root_with_unit_contained(
     context: *mut Context,
     body: Body,
@@ -339,6 +340,7 @@ pub unsafe fn recycle_ended(run: *mut Scheduler, task: *mut Task) {
 ///
 /// # Safety
 /// The idle dispatcher has exclusive custody of the pinned root and its heap.
+#[cfg_attr(hirsel_runtime_size, optimize(size))]
 pub unsafe fn release_idle(run: &mut Scheduler, root: *mut Task) {
     // SAFETY: the root context stays live and no task runs during idle release.
     unsafe {
@@ -464,6 +466,7 @@ impl Scheduler {
 
     /// # Safety
     /// The idle dispatcher has exclusive custody of the pinned root and its heap.
+    #[cfg_attr(hirsel_runtime_size, optimize(size))]
     pub(super) unsafe fn release_net_idle(&mut self, root: *mut Task) {
         // SAFETY: this is the dispatcher's idle release.
         unsafe { release_idle(self, root) };

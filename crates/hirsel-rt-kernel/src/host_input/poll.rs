@@ -33,6 +33,7 @@ impl Scheduler {
 /// Wait until this registered token is ready or its deadline passes.
 /// # Safety
 /// The direct ABI caller pins its context and socket registry throughout the wait.
+#[cfg_attr(hirsel_runtime_size, optimize(size))]
 pub(in crate::tasks) unsafe fn wait_alone(
     context: *mut Context,
     readies: &Readies,
