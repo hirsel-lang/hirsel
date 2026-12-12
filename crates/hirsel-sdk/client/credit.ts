@@ -52,20 +52,40 @@ export class OrderedFrameScratch {
   readonly onces: boolean[] = [];
   readonly cursors: SettledCursor[] = [];
 
-  clearRefs(): void { this.keys.length = this.args.length = 0; }
+  clearRefs(count = this.keys.length): void {
+    const empty = emptyBytes;
+    const n = count < this.keys.length ? count : this.keys.length;
+    for (let i = 0; i < n; i++) {
+      this.keys[i] = empty;
+      this.args[i] = empty;
+    }
+  }
 }
+
+const emptyBytes = new Uint8Array(0);
 
 // The socket snapshots each frame before this writer reuses the buffer.
 export class CallWriter {
   private bytes = new Uint8Array(0);
   private view = new DataView(this.bytes.buffer);
+  private lastSize = -1;
+  private lastSlice?: Uint8Array;
 
   private ensure(size: number): void {
     if (this.bytes.length < size) {
       const capacity = Math.max(size, this.bytes.length * 2, 256);
       this.bytes = new Uint8Array(capacity);
       this.view = new DataView(this.bytes.buffer);
+      this.lastSize = -1;
+      this.lastSlice = undefined;
     }
+  }
+
+  private viewOf(size: number): Uint8Array {
+    if (size === this.bytes.length) return this.bytes;
+    if (size === this.lastSize) return this.lastSlice!;
+    this.lastSize = size;
+    return this.lastSlice = this.bytes.subarray(0, size);
   }
 
   encode(starts: readonly CallStart[], cursors: readonly SettledCursor[]): Uint8Array {
@@ -132,7 +152,51 @@ export class CallWriter {
       view.setBigUint64(at + 16, cursor.through, true);
       at += 24;
     }
-    return size === bytes.length ? bytes : bytes.subarray(0, size);
+    return this.viewOf(size);
+  }
+
+  encodeOrderedOne(
+    handle: bigint,
+    epoch: bigint,
+    key: Uint8Array,
+    position: bigint,
+    slot: number,
+    deadline: number,
+    arg: Uint8Array,
+    once: boolean,
+    cursors: readonly SettledCursor[],
+    cursorCount: number,
+  ): Uint8Array {
+    const keyLen = key.length, argLen = arg.length;
+    const size = callHeader + 52 + keyLen + argLen + 24 * cursorCount;
+    this.ensure(size);
+    const {bytes, view} = this;
+    view.setUint32(0, 1, true);
+    view.setUint32(4, 1, true);
+    view.setUint32(8, once ? 3 : 2, true);
+    view.setUint32(12, argLen, true);
+    view.setBigUint64(16, handle, true);
+    view.setBigUint64(24, epoch, true);
+    view.setUint32(32, keyLen, true);
+    bytes.set(key, 36);
+    let at = 36 + keyLen;
+    view.setBigUint64(at, position, true);
+    view.setUint32(at + 8, slot, true);
+    view.setUint32(at + 12, deadline, true);
+    view.setUint32(at + 16, argLen, true);
+    bytes.set(arg, at + 20);
+    at += 20 + argLen;
+    view.setUint32(at, 0, true);
+    view.setUint32(at + 4, cursorCount, true);
+    at += 8;
+    for (let i = 0; i < cursorCount; i++) {
+      const cursor = cursors[i];
+      view.setBigUint64(at, cursor.handle, true);
+      view.setBigUint64(at + 8, cursor.epoch, true);
+      view.setBigUint64(at + 16, cursor.through, true);
+      at += 24;
+    }
+    return this.viewOf(size);
   }
 
   encodeOrdered(scratch: OrderedFrameScratch, count: number, cursorCount: number): Uint8Array {
@@ -171,7 +235,7 @@ export class CallWriter {
       view.setBigUint64(at + 16, cursor.through, true);
       at += 24;
     }
-    return size === bytes.length ? bytes : bytes.subarray(0, size);
+    return this.viewOf(size);
   }
 
   encodeWindow(
@@ -186,7 +250,7 @@ export class CallWriter {
   ): Uint8Array {
     const size = 48 + 24 * cursorCount;
     this.ensure(size);
-    const {bytes, view} = this;
+    const {view} = this;
     view.setUint32(0, 12, true);
     view.setBigUint64(4, epoch, true);
     view.setUint32(12, calls, true);
@@ -203,9 +267,11 @@ export class CallWriter {
       view.setBigUint64(at + 16, cursor.through, true);
       at += 24;
     }
-    return size === bytes.length ? bytes : bytes.subarray(0, size);
+    return this.viewOf(size);
   }
 }
+
+const maxSafeBigInt = BigInt(Number.MAX_SAFE_INTEGER);
 
 export class SendWindow {
   private smallCallFrame = false;
@@ -232,25 +298,38 @@ export class SendWindow {
   }
 
   apply(epoch: bigint, grant: CallCredit): boolean {
-    if (epoch !== this.epoch || grant.calls < this.grantCalls || grant.byte_count < this.grantBytes) return false;
-    const grew = grant.calls > this.grantCalls || grant.byte_count > this.grantBytes;
-    this.grantCalls = grant.calls;
-    this.grantBytes = grant.byte_count;
-    this.shareCalls = grant.share_calls;
-    this.shareBytes = grant.share_bytes;
-    const calls = this.grantCalls - this.spentCalls, bytes = this.grantBytes - this.spentBytes;
+    return this.applyRaw(epoch, grant.calls, grant.byte_count, grant.share_calls, grant.share_bytes);
+  }
+
+  applyRaw(epoch: bigint, grantCalls: bigint, grantBytes: bigint, shareCalls: number, shareBytes: bigint): boolean {
+    if (epoch !== this.epoch || grantCalls < this.grantCalls || grantBytes < this.grantBytes) return false;
+    const grew = grantCalls > this.grantCalls || grantBytes > this.grantBytes;
+    this.grantCalls = grantCalls;
+    this.grantBytes = grantBytes;
+    this.shareCalls = shareCalls;
+    this.shareBytes = shareBytes;
+    const calls = grantCalls - this.spentCalls, bytes = grantBytes - this.spentBytes;
     const head = this.hasWant ? this.wantHead : 0;
+    const minCalls = BigInt(head ? (shareCalls > 1 ? shareCalls : 1) : shareCalls);
     // Both dimensions need room before the pump can spend a new grant. A
     // smaller item on another queue can fit before the reported head does.
     // A share withdrawal may still require a forfeit without grant growth.
     return (grew && head > 0 && calls > 0n && bytes >= 32n) ||
-      calls > Math.max(this.shareCalls, head ? 1 : 0) || (bytes > this.shareBytes && bytes > head);
+      calls > minCalls || (bytes > shareBytes && bytes > BigInt(head));
   }
 
   get nextSend(): bigint { return this.spentCalls; }
   get spentByteCount(): bigint { return this.spentBytes; }
   get availableCalls(): bigint { return this.grantCalls - this.spentCalls; }
   get availableBytes(): bigint { return this.grantBytes - this.spentBytes; }
+  get availableCallsNum(): number {
+    const d = this.grantCalls - this.spentCalls;
+    return d > maxSafeBigInt ? Number.MAX_SAFE_INTEGER : Number(d);
+  }
+  get availableBytesNum(): number {
+    const d = this.grantBytes - this.spentBytes;
+    return d > maxSafeBigInt ? Number.MAX_SAFE_INTEGER : Number(d);
+  }
 
   refused(): void { this.hasWant = false; }
 
@@ -259,11 +338,12 @@ export class SendWindow {
   }
 
   spendOrdered(count: number, cost: number): void {
-    if (BigInt(count) > this.grantCalls - this.spentCalls || BigInt(cost) > this.grantBytes - this.spentBytes) {
+    const countB = BigInt(count), costB = BigInt(cost);
+    if (countB > this.grantCalls - this.spentCalls || costB > this.grantBytes - this.spentBytes) {
       throw new RangeError('Call credit exceeded');
     }
-    this.spentCalls += BigInt(count);
-    this.spentBytes += BigInt(cost);
+    this.spentCalls += countB;
+    this.spentBytes += costB;
     this.smallCallFrame = count < pipelineBatch;
   }
 

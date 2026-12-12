@@ -49,7 +49,7 @@ import { laneAttempt } from './state.js';
  * @typedef {readonly [stream: string, lease: Lease, binding?: Binding]} Leased
  */
 /**
- * @typedef {Waiter & { want: Want; args: Uint8Array; binding?: Binding; http?: HttpRequest; slotIndex?: number; alarmAt?: number; alarmIndex?: number; queue?: string; queueItem?: import('./queues.js').Item; failed?: (bytes: Uint8Array) => boolean }} QueuedCall
+ * @typedef {Waiter & { want: Want; args: Uint8Array; binding?: Binding; http?: HttpRequest; slotIndex?: number; alarmAt?: number; alarmIndex?: number; queue?: string; queueItem?: import('./queues.js').Item; pendingRow?: PendingIntent; failed?: (bytes: Uint8Array) => boolean }} QueuedCall
  */
 /**
  * @param {unknown} value
@@ -58,13 +58,8 @@ import { laneAttempt } from './state.js';
 function domainError(value) {
     return value !== null && typeof value === 'object' && 'tag' in value && value.tag === 'Error';
 }
-// A retained answer keeps only its decoded value.
-/**
- * @template R
- * @param {{value?: R}} decoded
- * @returns {() => boolean}
- */
-function domainStatus(decoded) { return () => domainError(decoded.value); }
+const noError = () => false;
+const yesError = () => true;
 // The validation pass and the completion read the same decoded value. The
 // bytes remain owned by this call through validation and publication.
 /**
@@ -89,9 +84,37 @@ export class TypedCall {
      */
     order;
     /**
+     * @type {PendingIntent}
+     */
+    pendingRow;
+    /**
      * @type {PendingCall<Outcome<R>>}
      */
     answer;
+    /**
+     * @type {(number) | undefined}
+     */
+    slotIndex = undefined;
+    /**
+     * @type {(number) | undefined}
+     */
+    alarmAt = undefined;
+    /**
+     * @type {(number) | undefined}
+     */
+    alarmIndex = undefined;
+    /**
+     * @type {(number) | undefined}
+     */
+    deadlineAt = undefined;
+    /**
+     * @type {(string) | undefined}
+     */
+    queue = undefined;
+    /**
+     * @type {(import('./queues.js').Item) | undefined}
+     */
+    queueItem = undefined;
     /**
      * @type {(outcome: Outcome<R>) => void}
      */
@@ -115,11 +138,11 @@ export class TypedCall {
     /**
      * @type {(Uint8Array) | undefined}
      */
-    bytes;
+    bytes = undefined;
     /**
-     * @type {{value?: R}}
+     * @type {(R) | undefined}
      */
-    decoded = {};
+    decodedValue = undefined;
     /**
      * @param {bigint} intent
      * @param {PendingIntent} row
@@ -135,6 +158,7 @@ export class TypedCall {
         this.want = row.entry;
         this.args = row.arguments;
         this.order = row.order;
+        this.pendingRow = row;
         const answer = (/**
          * @type {PendingCall<Outcome<R>> & {intent: bigint; domainError: () => boolean}}
          */
@@ -143,7 +167,7 @@ export class TypedCall {
          */
         (new Promise((ok, fail) => { this.accept = ok; this.reject = fail; })))));
         answer.intent = intent;
-        answer.domainError = domainStatus(this.decoded);
+        answer.domainError = noError;
         this.answer = answer;
     }
     /**
@@ -152,13 +176,19 @@ export class TypedCall {
      */
     read(bytes) {
         if (this.bytes !== bytes) {
-            this.decoded.value = this.decode(bytes);
+            const value = this.decode(bytes);
+            this.decodedValue = value;
             this.bytes = bytes;
+            if (domainError(value))
+                ((/**
+                 * @type {{domainError: () => boolean}}
+                 */
+                (this.answer))).domainError = yesError;
         }
         return (/**
          * @type {NonNullable<R>}
          */
-        (this.decoded.value));
+        (this.decodedValue));
     }
     /**
      * @param {Uint8Array} bytes
@@ -180,6 +210,7 @@ export class TypedCall {
             if (outcome.tag === 'Returned') {
                 const value = this.read(outcome.value);
                 this.bytes = undefined;
+                this.decodedValue = undefined;
                 this.accept({ tag: 'Returned', value });
             }
             else {
@@ -306,6 +337,12 @@ export const callSize = (/**
  * @returns {WindowWant}
  */
 export function callDemandInto(out, pending, lanes, local, queue) {
+    if (pending.wireCalls === 0 && pending.unsent === 0 && local.size === 0 && queue.size === 0) {
+        out.calls = 0;
+        out.byte_count = 0n;
+        out.head_bytes = 0;
+        return out;
+    }
     let calls = pending.wireCalls, bytes = pending.wireBytes, head = 0;
     if (pending.unsent)
         for (const lane of lanes.values()) {

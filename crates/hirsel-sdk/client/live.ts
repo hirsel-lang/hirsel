@@ -249,6 +249,11 @@ export class Client extends Session implements EventTransport {
       schedule: drain => { this.enqueueVoid(drain); },
       capacity: bytes => { this.enqueueVoid(() => this.publications.rawCapacity(bytes, epoch)); },
       frame: frame => this.advance({tag: 'Received', values: [attempt, frame]}),
+      credit: this.plainReduce ? (wireEpoch, calls, byteCount, shareCalls, shareBytes) => {
+        if (this.kernel.attempt !== attempt || (this.phase.tag !== 'Ready' && this.phase.tag !== 'Placing')) return false;
+        if (this.window?.applyRaw(wireEpoch, calls, byteCount, shareCalls, shareBytes)) this.schedulePump();
+        return true;
+      } : undefined,
       invalid: () => this.incompatible(1007, epoch),
       settle: frames => this.publications.receiveAdjacent(frames, epoch),
     });
@@ -510,12 +515,12 @@ export class Client extends Session implements EventTransport {
   private pump(): void | Promise<void> {
     if (this.phase.tag !== 'Ready' || !this.window) return;
     const {epoch} = this.phase, window = this.window;
-    if (this.queues.deadlines.due(this.clock.now())) return this.queues.sweep().then(() => this.pumpAfterSweep(epoch, window));
+    if (this.queues.deadlines.dueClock(this.clock)) return this.queues.sweep().then(() => this.pumpAfterSweep(epoch, window));
     return this.pumpAfterSweep(epoch, window);
   }
   private pumpAfterSweep(epoch: number, window: SendWindow): void | Promise<void> {
     const done = this.ordered.pump(window);
-    return done instanceof Promise ? done.then(() => this.pumpFinish(epoch, window)) : this.pumpFinish(epoch, window);
+    return done !== undefined && done instanceof Promise ? done.then(() => this.pumpFinish(epoch, window)) : this.pumpFinish(epoch, window);
   }
   private pumpFinish(epoch: number, window: SendWindow): void | Promise<void> {
     if (this.calls.size !== 0 || this.pendingLanes.candidates.size !== 0 || this.hasExpiredLane()) return this.pumpLegacy(epoch, window);
@@ -531,7 +536,11 @@ export class Client extends Session implements EventTransport {
     if (update) this.writeFrame(update, epoch);
   }
   private hasExpiredLane(): boolean {
-    for (const lane of this.lanes.values()) if (lane.call?.deadlineAt !== undefined && expired(lane.call, this.clock.now())) return true;
+    const list = this.lanesList;
+    for (let i = 0; i < list.length; i++) {
+      const call = list[i].call;
+      if (call !== undefined && call.deadlineAt !== undefined && expired(call, this.clock.now())) return true;
+    }
     return false;
   }
   private async pumpLegacy(epoch: number, window: SendWindow): Promise<void> {
@@ -747,12 +756,8 @@ export class Client extends Session implements EventTransport {
   }
   private async swapLease(lane: Lane, stream: string, lease: Lease): Promise<void> {
     const previous = lane.lease;
-    this.streams.delete(lane.stream);
-    lane.stream = stream;
-    this.streams.set(stream, lane);
-    lane.lease = lease;
-    this.watchLease(lane, lease);
-    await previous.release();
+    this.streams.delete(lane.stream); lane.stream = stream; this.streams.set(stream, lane);
+    this.lanesEpoch++; lane.lease = lease; this.watchLease(lane, lease); await previous.release();
   }
   // Each attempt these lanes had in flight may have been delivered. A granted one may have run
   // its body, and nothing is stored to dedup a re-send, so its call ends LocallyUnknown and the
@@ -902,10 +907,8 @@ export class Client extends Session implements EventTransport {
   }
   private finish(lane: Lane, outcome: Outcome<Uint8Array>, deliveryVersion?: bigint, storedIntent = lane.record.pending?.intent): void {
     void this.run({tag: 'CallFinished', epoch: this.phase.epoch, lane: lane.id});
-    const call = lane.call;
-    const intent = call?.intent ?? storedIntent ?? (this.intentPrefix | ++this.nextIntent);
-    lane.call = undefined;
-    lane.binding = undefined;
+    const call = lane.call, intent = call?.intent ?? storedIntent ?? (this.intentPrefix | ++this.nextIntent);
+    lane.call = lane.binding = undefined;
     this.publications.record({call, fate: {intent, outcome, ...(deliveryVersion !== undefined && {deliveryVersion})}});
   }
   // A stream whose history is gone ends its own call and lane; the client and other lanes go on.
@@ -921,10 +924,9 @@ export class Client extends Session implements EventTransport {
     await this.dropLane(lane);
   }
   private async dropLane(lane: Lane): Promise<void> {
-    this.lanes.delete(lane.id); this.streams.delete(lane.stream); this.pendingLanes.remove(lane); this.queues.dropped(lane);
+    this.removeLeased(lane);
     if (lane.retry !== undefined) this.clock.clear(lane.retry);
-    lane.abort?.abort();
-    await lane.lease.release();
+    lane.abort?.abort(); await lane.lease.release();
   }
   // `lane` sent the mismatching request: its call learns why, and every other call is unknown.
   private async fence(outcome: 'LocallyUnknown' | 'RequestMismatch', lane?: Lane, epoch = this.phase.epoch, deliveryVersion?: bigint): Promise<void> {
@@ -980,16 +982,13 @@ export class Client extends Session implements EventTransport {
       (frame, operation) => this.send(frame, this.phase.epoch, operation), () => this.incompatible(1008));
   }
   protected async send(frame: Frame, epoch: number, operation?: bigint): Promise<void> {
-    await this.installation(async () => {
-      if (this.phase.epoch === epoch) this.writeFrame(frame, epoch, operation);
-    });
+    await this.installation(async () => { if (this.phase.epoch === epoch) this.writeFrame(frame, epoch, operation); });
   }
   async close(): Promise<void> {
     this.removeBrowserWake?.(); this.removeBrowserWake = undefined;
     await this.enqueue(async () => {
       await this.apply({tag: 'Host', value: {tag: 'Close'}});
-      const lease = this.kernel.lease;
-      const operation = lease === undefined ? undefined : this.request({tag: 'Storage', value: {tag: 'Release', value: lease}});
+      const lease = this.kernel.lease, operation = lease === undefined ? undefined : this.request({tag: 'Storage', value: {tag: 'Release', value: lease}});
       for (const lane of this.lanes.values()) await lane.lease.release();
       await this.queues.close();
       if (operation !== undefined) await this.complete(operation, {tag: 'Done'});

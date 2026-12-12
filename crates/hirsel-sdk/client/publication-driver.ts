@@ -2,7 +2,7 @@ import type {Item} from './queues.js';
 import type {QueueReply} from './protocol/frame.js';
 import {eventCallback} from './event.js';
 import type {BatchFrame, Sub} from './image.js';
-import {frameFits, publishBatchDirect, releaseBatchDirect, type KernelEvent, type KernelState, type Transition} from './kernel.js';
+import {frameFitCost, frameFits, publishBatchDirect, releaseBatchDirect, type KernelEvent, type KernelState, type Transition} from './kernel.js';
 import type {Completion, Lane, Waiter} from './lanes.js';
 import type {Outcome} from './outcome.js';
 import type {Option} from './protocol/codec.js';
@@ -65,10 +65,13 @@ export class PublicationDriver {
   private deliveryPoolUsed = 0;
   private readonly completions: Completion[] = [];
   private readonly batchEnds: number[] = [];
+  private readonly scratchFrameCosts: number[] = [];
   private readonly seen = new Set<Lane>();
   private adjacentEpoch = 0;
+  private adjacentIndex = 0;
   private pendingVersion?: bigint;
   private pendingFrame?: BatchFrame;
+  private pendingBytes?: number;
   private version?: bigint;
   private terminal = false;
   // Counts invalidations, so a frame staged before one publishes none of its content after it.
@@ -154,17 +157,20 @@ export class PublicationDriver {
   }
 
   private clearScratchDeliveries(): void {
-    this.scratchDeliveries.length = 0;
-    for (let i = 0; i < this.deliveryPoolUsed; i++) {
-      const slot = this.deliveryPool[i];
-      slot.call = undefined as unknown as Waiter;
-      slot.fate.outcome = undefined as unknown as Outcome<Uint8Array>;
+    const used = this.deliveryPoolUsed;
+    if (used !== 0) {
+      for (let i = 0; i < used; i++) {
+        const slot = this.deliveryPool[i];
+        slot.call = undefined as unknown as Waiter;
+        slot.fate.outcome = undefined as unknown as Outcome<Uint8Array>;
+      }
+      this.deliveryPoolUsed = 0;
     }
-    this.deliveryPoolUsed = 0;
+    if (this.scratchDeliveries.length !== 0) this.scratchDeliveries.length = 0;
   }
 
   private readonly commitAdjacentBatch = (): boolean => {
-    return this.publishBatch(this.pendingVersion, emptyContent, emptyEvents, this.scratchDeliveries, this.pendingFrame);
+    return this.publishBatch(this.pendingVersion, emptyContent, emptyEvents, this.scratchDeliveries, this.pendingFrame, undefined, this.pendingBytes);
   };
 
   private readonly publishAdjacentUnit = (frame: BatchFrame): boolean | Promise<boolean> => {
@@ -180,15 +186,18 @@ export class PublicationDriver {
     this.version = version;
     this.pendingVersion = version;
     this.pendingFrame = frame;
+    this.pendingBytes = this.scratchFrameCosts[this.adjacentIndex++];
     const done = this.session.handoff(this.commitAdjacentBatch);
-    if (done instanceof Promise) {
+    if (done !== true && done !== false && done instanceof Promise) {
       return done.finally(() => {
         this.clearScratchDeliveries();
         this.pendingFrame = undefined;
+        this.pendingBytes = undefined;
       });
     }
     this.clearScratchDeliveries();
     this.pendingFrame = undefined;
+    this.pendingBytes = undefined;
     return done;
   };
 
@@ -197,6 +206,7 @@ export class PublicationDriver {
     this.deliveries = undefined;
     this.clearScratchDeliveries();
     this.pendingFrame = undefined;
+    this.pendingBytes = undefined;
     if (ok === undefined) return this.receiveAdjacentFallback(frames, count, prior, epoch);
     if (!ok) return this.session.incompatible(1008, epoch);
     if (count < frames.length) {
@@ -214,14 +224,19 @@ export class PublicationDriver {
     if (frames[0].values[6].length) {
       let count = 0, prior = phase.version;
       const state = this.session.state();
+      const costs = this.scratchFrameCosts;
       for (let i = 0; i < frames.length; i++) {
         const frame = frames[i];
-        if (frame.values[0] < prior || !frameFits(state, frame)) break;
+        if (frame.values[0] < prior) break;
+        const bytes = frameFitCost(state, frame);
+        if (bytes < 0) break;
+        costs[count] = bytes;
         prior = frame.values[0];
         count++;
       }
       if (count) {
         this.adjacentEpoch = epoch;
+        this.adjacentIndex = 0;
         this.clearScratchDeliveries();
         this.deliveries = this.scratchDeliveries;
         let ok: boolean | undefined | Promise<boolean | undefined>;
@@ -231,13 +246,15 @@ export class PublicationDriver {
           this.deliveries = undefined;
           this.clearScratchDeliveries();
           this.pendingFrame = undefined;
+          this.pendingBytes = undefined;
           throw error;
         }
-        if (ok instanceof Promise) {
+        if (ok !== true && ok !== false && ok !== undefined && ok instanceof Promise) {
           return ok.then(res => this.finishAdjacent(frames, count, prior, epoch, res), error => {
             this.deliveries = undefined;
             this.clearScratchDeliveries();
             this.pendingFrame = undefined;
+            this.pendingBytes = undefined;
             throw error;
           });
         }
@@ -458,10 +475,11 @@ export class PublicationDriver {
   }
   private publishBatch(version: bigint | undefined, content: Extract<Publication, {tag: 'Batch'}>['content'],
     events: Extract<Publication, {tag: 'Batch'}>['events'], deliveries: readonly Delivery[],
-    frame?: Frame, groups?: Extract<CodecPublication, {tag: 'Batch'}>['value']['groups']): boolean {
+    frame?: Frame, groups?: Extract<CodecPublication, {tag: 'Batch'}>['value']['groups'],
+    precomputedBytes?: number): boolean {
     if (this.session.plainReduce && content.length === 0 && events.length === 0) {
       const hasObservers = this.observers.size > 0;
-      const direct = publishBatchDirect(this.session.state(), frame, deliveries, hasObservers);
+      const direct = publishBatchDirect(this.session.state(), frame, deliveries, hasObservers, precomputedBytes);
       if (direct === true) {
         this.deliver(deliveries);
         return true;

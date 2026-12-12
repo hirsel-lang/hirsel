@@ -50,24 +50,56 @@ class PendingTable {
   private readonly slots = new Map<IntentKey, number>();
   private readonly rows: PendingIntent[] = [];
   private readonly keys: IntentKey[] = [];
+  private hasSingle = false;
+  private singleKey?: IntentKey;
+  private singleRow?: PendingIntent;
 
-  get size(): number { return this.rows.length; }
+  get size(): number { return this.hasSingle ? 1 : this.rows.length; }
   snapshotEntries(): Array<readonly [IntentKey, PendingIntent]> {
+    if (this.hasSingle) return [[this.singleKey!, this.singleRow!]];
     const out: Array<readonly [IntentKey, PendingIntent]> = [];
     for (let i = 0; i < this.rows.length; i++) out.push([this.keys[i], this.rows[i]]);
     return out;
   }
 
+  has(key: IntentKey): boolean {
+    if (this.hasSingle) return this.singleKey === key;
+    return this.rows.length !== 0 && this.slots.has(key);
+  }
+
   get(key: IntentKey): PendingIntent | undefined {
+    if (this.hasSingle) return this.singleKey === key ? this.singleRow : undefined;
     const slot = this.slots.get(key);
     return slot === undefined ? undefined : this.rows[slot];
   }
   add(key: IntentKey, row: PendingIntent): void {
+    if (!this.hasSingle && this.rows.length === 0) {
+      this.hasSingle = true;
+      this.singleKey = key;
+      this.singleRow = row;
+      return;
+    }
+    if (this.hasSingle) {
+      this.hasSingle = false;
+      this.slots.set(this.singleKey!, 0);
+      this.rows.push(this.singleRow!);
+      this.keys.push(this.singleKey!);
+      this.singleKey = undefined;
+      this.singleRow = undefined;
+    }
     this.slots.set(key, this.rows.length);
     this.rows.push(row);
     this.keys.push(key);
   }
   remove(key: IntentKey): PendingIntent | undefined {
+    if (this.hasSingle) {
+      if (this.singleKey !== key) return;
+      const row = this.singleRow!;
+      this.hasSingle = false;
+      this.singleKey = undefined;
+      this.singleRow = undefined;
+      return row;
+    }
     const slot = this.slots.get(key);
     if (slot === undefined) return;
     const row = this.rows[slot], last = this.rows.pop()!;
@@ -80,7 +112,36 @@ class PendingTable {
     }
     return row;
   }
-  clear(): void { this.rows.length = this.keys.length = 0; this.slots.clear(); }
+  removeIfNotRetained(key: IntentKey): PendingIntent | undefined {
+    if (this.hasSingle) {
+      if (this.singleKey !== key || this.singleRow!.phase.tag === 'Retained') return;
+      const row = this.singleRow!;
+      this.hasSingle = false;
+      this.singleKey = undefined;
+      this.singleRow = undefined;
+      return row;
+    }
+    const slot = this.slots.get(key);
+    if (slot === undefined) return;
+    const row = this.rows[slot];
+    if (row.phase.tag === 'Retained') return;
+    const last = this.rows.pop()!;
+    const lastKey = this.keys.pop()!;
+    this.slots.delete(key);
+    if (slot < this.rows.length) {
+      this.rows[slot] = last;
+      this.keys[slot] = lastKey;
+      this.slots.set(lastKey, slot);
+    }
+    return row;
+  }
+  clear(): void {
+    this.rows.length = this.keys.length = 0;
+    this.hasSingle = false;
+    this.singleKey = undefined;
+    this.singleRow = undefined;
+    this.slots.clear();
+  }
 }
 export interface KernelState {
   readonly bindings: StepContext;
@@ -314,6 +375,15 @@ export function frameFits(state: KernelState, frame: Frame): boolean {
     BigInt(frameCostWork(frame)) <= hard.work - reserve.work;
 }
 
+export function frameFitCost(state: KernelState, frame: Frame): number {
+  if (!state.open || state.ended) return -1;
+  const {hard, reserve} = state.open;
+  const bytes = frameCostBytes(frame);
+  if (BigInt(bytes) > hard.bytes - reserve.bytes) return -1;
+  if (BigInt(frameCostWork(frame)) > hard.work - reserve.work) return -1;
+  return bytes;
+}
+
 function owedRecoveries(state: KernelState): RecoveryIdentity[] {
   const scope = state.scope;
   return scope ? state.streams.flatMap(({stream, pending}) => {
@@ -349,7 +419,7 @@ export function pendingIntents(state: KernelState, includeArguments: boolean) {
 export function admitCallDirect(state: KernelState, key: bigint, entry: Want, copyEntry: boolean, args: Uint8Array,
   queue: Uint8Array): PendingIntent | 'Malformed' | 'Capacity' {
   if (state.order === maxU64 || (queue.byteLength !== 0 && queue.byteLength !== 16) ||
-      !state.open || state.ended || state.pending.get(key)) return 'Malformed';
+      !state.open || state.ended || state.pending.has(key)) return 'Malformed';
   const argLen = BigInt(args.byteLength);
   if (queue.byteLength !== 0) {
     const nextBytes = state.stored.bytes + argLen, nextWork = state.stored.work + 1n;
@@ -371,19 +441,35 @@ export function admitCallDirect(state: KernelState, key: bigint, entry: Want, co
   return row;
 }
 
-export function setSentPhase(state: KernelState, intent: bigint, position: bigint): void {
-  const row = state.pending.get(intent);
-  if (!row) return;
-  if (row.phase.tag === 'Sent') row.phase.value = position;
-  else row.phase = {tag: 'Sent', value: position};
+export function setSentPhase(state: KernelState, intent: bigint, position: bigint, row?: PendingIntent): void {
+  const target = row ?? state.pending.get(intent);
+  if (!target) return;
+  if (target.phase.tag === 'Sent') target.phase.value = position;
+  else target.phase = {tag: 'Sent', value: position};
 }
 
 // Fast-path Offer+Pull+Release for steady-state non-tapped reply batches when the queue is empty and within budget.
 export function publishBatchDirect(state: KernelState, frame: Frame | undefined,
-  deliveries: readonly {readonly fate: {readonly intent: bigint}}[], withObservers: boolean): true | Budget | undefined {
+  deliveries: readonly {readonly fate: {readonly intent: bigint}}[], withObservers: boolean,
+  precomputedBytes?: number): true | Budget | undefined {
   if (!state.open || state.ended || state.queue.size !== 0) return undefined;
-  const costBytes = frame ? BigInt(frameCostBytes(frame)) : 0n;
-  const costWork = frame ? BigInt(frameCostWork(frame)) : BigInt(deliveries.length);
+  const zeroCharged = state.charged.bytes === 0n && state.charged.work === 0n;
+  if (!withObservers && zeroCharged && precomputedBytes !== undefined) {
+    if (state.page === maxU64) throw new RangeError('Page IDs exhausted');
+    state.page++;
+    for (let i = 0; i < deliveries.length; i++) {
+      const intent = state.pending.removeIfNotRetained(deliveries[i].fate.intent);
+      if (intent) {
+        if (isStored(intent)) {
+          state.stored.bytes -= BigInt(intent.arguments.byteLength);
+          state.stored.work -= 1n;
+        } else state.pendingBytes -= intentBytes(intent);
+      }
+    }
+    return true;
+  }
+  const costBytes = frame ? BigInt(precomputedBytes !== undefined ? precomputedBytes : frameCostBytes(frame)) : 0n;
+  const costWork = frame ? BigInt(precomputedBytes !== undefined ? deliveries.length : frameCostWork(frame)) : BigInt(deliveries.length);
   const {hard, reserve} = state.open;
   const capBytes = hard.bytes - reserve.bytes, capWork = hard.work - reserve.work;
   if (costBytes > capBytes || costWork > capWork) return undefined;
@@ -391,8 +477,13 @@ export function publishBatchDirect(state: KernelState, frame: Frame | undefined,
   if (state.page === maxU64) throw new RangeError('Page IDs exhausted');
   state.page++;
   for (let i = 0; i < deliveries.length; i++) {
-    const key = deliveries[i].fate.intent;
-    if (state.pending.get(key)?.phase.tag !== 'Retained') forget(state, key);
+    const intent = state.pending.removeIfNotRetained(deliveries[i].fate.intent);
+    if (intent) {
+      if (isStored(intent)) {
+        state.stored.bytes -= BigInt(intent.arguments.byteLength);
+        state.stored.work -= 1n;
+      } else state.pendingBytes -= intentBytes(intent);
+    }
   }
   if (!withObservers) return true;
   state.charged.bytes += costBytes;

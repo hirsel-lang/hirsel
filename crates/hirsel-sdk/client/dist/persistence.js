@@ -57,8 +57,9 @@ export const RECOVERY_VERSION = 8;
  * @typedef {{ slot: MemorySlot; delivery: OwedDelivery; retained?: {readonly outcome: RetainedOutcome; readonly deliveryVersion?: bigint} }} MemorySettleEntry
  */
 /**
- * @typedef {{ readonly caller: Caller | null; stream(name: string): Readonly<StreamRecord> | undefined; nextDeliveryUnit(lastGroup: number): bigint; slot(queue: bigint, order: bigint, cached?: MemorySlot): MemorySlot | undefined; admit(records: readonly Stored[], slots: (MemorySlot | undefined)[], shareRequest: boolean, count?: number): void; commitIssue(entries: readonly MemoryIssueEntry[], count?: number): void; commitSettle(entries: readonly MemorySettleEntry[], settledStreams: readonly string[], settledPositions: readonly bigint[],
-    shareRequest: boolean, retiring?: string, entryCount?: number, settledCount?: number): void; commitReceipt(slots: readonly MemorySlot[], count?: number): void }} MemoryLedger
+ * @typedef {{ readonly caller: Caller | null; readonly epoch: number; matchesCaller(caller: Caller | null): boolean; stream(name: string): Readonly<StreamRecord> | undefined; nextDeliveryUnit(lastGroup: number): bigint; slot(queue: bigint, order: bigint, cached?: MemorySlot): MemorySlot | undefined; admit(records: readonly Stored[], slots: (MemorySlot | undefined)[], shareRequest: boolean, count?: number): void; admitOne(record: Stored, shareRequest: boolean): MemorySlot; commitIssue(entries: readonly MemoryIssueEntry[], count?: number): void; commitIssueOne(stream: string, slot: MemorySlot, position: bigint, once: boolean, allocate: boolean): void; commitSettle(entries: readonly MemorySettleEntry[], settledStreams: readonly string[], settledPositions: readonly bigint[],
+    shareRequest: boolean, retiring?: string, entryCount?: number, settledCount?: number): void; commitSettleOne(slot: MemorySlot, delivery: OwedDelivery, retained: Stored['retained'] | undefined,
+    stream: string, settled: bigint | undefined, shareRequest: boolean): void; commitReceipt(slots: readonly MemorySlot[], count?: number): void; commitReceiptOne(slot: MemorySlot): void }} MemoryLedger
  */
 // The installation shell, directory, stream records and pending records are mutable working
 // state between read and write. Nested caller, want, args, http and stream id are immutable once stored.

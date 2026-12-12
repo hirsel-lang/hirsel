@@ -18,13 +18,17 @@ export declare class OrderedFrameScratch {
     readonly args: Uint8Array[];
     readonly onces: boolean[];
     readonly cursors: SettledCursor[];
-    clearRefs(): void;
+    clearRefs(count?: number): void;
 }
 export declare class CallWriter {
     private bytes;
     private view;
+    private lastSize;
+    private lastSlice?;
     private ensure;
+    private viewOf;
     encode(starts: readonly CallStart[], cursors: readonly SettledCursor[]): Uint8Array;
+    encodeOrderedOne(handle: bigint, epoch: bigint, key: Uint8Array, position: bigint, slot: number, deadline: number, arg: Uint8Array, once: boolean, cursors: readonly SettledCursor[], cursorCount: number): Uint8Array;
     encodeOrdered(scratch: OrderedFrameScratch, count: number, cursorCount: number): Uint8Array;
     encodeWindow(epoch: bigint, calls: number, byteCount: bigint, headBytes: number, spentCalls: bigint, spentBytes: bigint, cursors: readonly SettledCursor[], cursorCount?: number): Uint8Array;
 }
@@ -46,10 +50,13 @@ export declare class SendWindow {
     private wantHead;
     constructor(epoch: bigint, grant: CallCredit, frameMax: number, itemMax: number, argumentMax: number, want: WindowWant | undefined);
     apply(epoch: bigint, grant: CallCredit): boolean;
+    applyRaw(epoch: bigint, grantCalls: bigint, grantBytes: bigint, shareCalls: number, shareBytes: bigint): boolean;
     get nextSend(): bigint;
     get spentByteCount(): bigint;
     get availableCalls(): bigint;
     get availableBytes(): bigint;
+    get availableCallsNum(): number;
+    get availableBytesNum(): number;
     refused(): void;
     available(): {
         calls: bigint;

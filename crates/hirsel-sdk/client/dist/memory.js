@@ -1,6 +1,6 @@
 import { copyWant } from './bindings.js';
 /**
- * @import {Caller, ImageIndex, Installation, InstallationRows, InstallationScope, Lease, MemoryIssueEntry, MemoryLedger, MemorySettleEntry, MemorySlot, QueueEdits, RetainedOutcome, Storage, Stored, StreamEdits, StreamRecord} from './persistence.js'
+ * @import {Caller, ImageIndex, Installation, InstallationRows, InstallationScope, Lease, MemoryIssueEntry, MemoryLedger, MemorySettleEntry, MemorySlot, OwedDelivery, QueueEdits, RetainedOutcome, Storage, Stored, StreamEdits, StreamRecord} from './persistence.js'
  */
 import { admitImage, intact, matchesRecords, matchesScope, maxU64, memoryLedger, patchMemory, queueKey, readInstallationRows, RECOVERY_VERSION, runMemoryInstallation, sameCaller, tryMemoryLock, unlockMemoryLock } from './persistence.js';
 const released = Promise.resolve();
@@ -8,23 +8,10 @@ const released = Promise.resolve();
  * @typedef {{ queue?: Array<() => void> }} LockCell
  */
 /**
- * @param {Map<string, LockCell>} locks
- * @param {string} name
- * @param {LockCell} cell
- * @returns {void}
- */
-function unlock(locks, name, cell) {
-    const next = cell.queue?.shift();
-    if (next)
-        next();
-    else
-        locks.delete(name);
-}
-/**
  * @implements {Lease}
  */
 class MemoryLease {
-    locks;
+    storage;
     name;
     cell;
     /**
@@ -37,12 +24,12 @@ class MemoryLease {
     loss;
     released = false;
     /**
-     * @param {Map<string, LockCell>} locks
+     * @param {MemoryStorage} storage
      * @param {string} name
      * @param {LockCell} cell
      */
-    constructor(locks, name, cell) {
-        this.locks = locks;
+    constructor(storage, name, cell) {
+        this.storage = storage;
         this.name = name;
         this.cell = cell;
     }
@@ -60,7 +47,7 @@ class MemoryLease {
             return released;
         this.released = true;
         this.end?.();
-        unlock(this.locks, this.name, this.cell);
+        this.storage.releaseLock(this.name, this.cell);
         return released;
     }
 }
@@ -183,6 +170,7 @@ class QueueLedger {
      */
     free = [];
     count = 0;
+    maxOrder = -1n;
     /**
      * @type {(Map<bigint, OwnedSlot>) | undefined}
      */
@@ -200,6 +188,8 @@ class QueueLedger {
         slot.live = true;
         this.slots[index] = slot;
         this.count++;
+        if (slot.order > this.maxOrder)
+            this.maxOrder = slot.order;
         this.byOrder?.set(slot.order, slot);
     }
     /**
@@ -216,6 +206,7 @@ class QueueLedger {
         this.byOrder?.delete(slot.order);
         if (this.count === 0) {
             this.byOrder = undefined;
+            this.maxOrder = -1n;
             if (this.slots.length > 64) {
                 this.slots.length = 0;
                 this.free.length = 0;
@@ -227,6 +218,8 @@ class QueueLedger {
      * @returns {OwnedSlot | undefined}
      */
     find(order) {
+        if (this.count === 0 || order > this.maxOrder)
+            return undefined;
         if (this.byOrder)
             return this.byOrder.get(order);
         if (this.count > 16) {
@@ -260,6 +253,7 @@ class QueueLedger {
         this.slots.length = 0;
         this.free.length = 0;
         this.count = 0;
+        this.maxOrder = -1n;
         this.byOrder = undefined;
     }
 }
@@ -289,10 +283,23 @@ export class MemoryStorage {
      */
     (new Map()));
     /**
+     * @type {(bigint) | undefined}
+     */
+    lastLedgerQueue;
+    /**
+     * @type {(QueueLedger) | undefined}
+     */
+    lastLedger;
+    /**
      * @type {(Map<string, Stored>) | undefined}
      */
     extraQueue;
     ledgerEpoch = 0;
+    mutationEpoch = 0;
+    /**
+     * @type {(Caller) | undefined}
+     */
+    matchedCaller;
     /**
      * @type {(boolean) | undefined}
      */
@@ -303,6 +310,11 @@ export class MemoryStorage {
     rows;
     deliveryCount = 0;
     deliveryNext = 0n;
+    installLocked = false;
+    /**
+     * @type {(LockCell) | undefined}
+     */
+    installCell;
     /**
      * @type {LockCell}
      */
@@ -321,21 +333,31 @@ export class MemoryStorage {
              * @type {Installation}
              */
             (storage.installation)).caller; },
+            /**
+             * @returns {number}
+             */
+            get epoch() { return storage.mutationEpoch; },
+            matchesCaller: caller => this.matchesBoundCaller(caller),
             stream: name => (/**
              * @type {Installation}
              */
             (this.installation)).streams[name],
-            nextDeliveryUnit: lastGroup => this.deliveryNext + BigInt(lastGroup) <= maxU64
-                ? this.deliveryNext : this.scanNextDeliveryUnit(),
+            nextDeliveryUnit: lastGroup => lastGroup === 0
+                ? (this.deliveryNext <= maxU64 ? this.deliveryNext : this.scanNextDeliveryUnit())
+                : (this.deliveryNext + BigInt(lastGroup) <= maxU64 ? this.deliveryNext : this.scanNextDeliveryUnit()),
             slot: (queue, order, cached) => {
                 if (cached && cached.live && cached.epoch === this.ledgerEpoch)
                     return cached;
                 return this.findSlot(queue, order);
             },
             admit: (records, slots, shareRequest, count = records.length) => this.admitSlots(records, slots, shareRequest, count),
+            admitOne: (record, shareRequest) => this.putSlot(record, shareRequest),
             commitIssue: (entries, count = entries.length) => this.applyIssue(entries, count),
+            commitIssueOne: (stream, slot, position, once, allocate) => this.applyIssueOne(stream, slot, position, once, allocate),
             commitSettle: (entries, settledStreams, settledPositions, shareRequest, retiring, entryCount = entries.length, settledCount = settledStreams.length) => this.applySettle(entries, settledStreams, settledPositions, shareRequest, retiring, entryCount, settledCount),
+            commitSettleOne: (slot, delivery, retained, stream, settled, shareRequest) => this.applySettleOne(slot, delivery, retained, stream, settled, shareRequest),
             commitReceipt: (slots, count = slots.length) => this.applyReceipt(slots, count),
+            commitReceiptOne: slot => this.applyReceiptOne(slot),
         };
     }
     /**
@@ -345,19 +367,46 @@ export class MemoryStorage {
         return this.lock === memoryLock && this.read === memoryRead && this.write === memoryWrite && this.patch === memoryPatch;
     }
     /**
+     * @param {string} name
+     * @param {LockCell} cell
+     * @returns {void}
+     */
+    releaseLock(name, cell) {
+        const next = cell.queue?.shift();
+        if (next)
+            next();
+        else if (name === 'install') {
+            if (this.installCell === cell)
+                this.installCell = undefined;
+        }
+        else
+            this.locks.delete(name);
+    }
+    /**
      * @returns {boolean}
      */
     [tryMemoryLock]() {
-        if (this.lock !== memoryLock || this.locks.has('install'))
+        if (this.lock !== memoryLock || this.installLocked || this.installCell !== undefined)
             return false;
-        this.locks.set('install', this.fastCell);
+        this.installLocked = true;
         return true;
     }
     /**
      * @returns {void}
      */
     [unlockMemoryLock]() {
-        unlock(this.locks, 'install', this.fastCell);
+        const queue = this.fastCell.queue;
+        if (queue !== undefined && queue.length !== 0) {
+            this.installLocked = false;
+            this.installCell = this.fastCell;
+            (/**
+             * @type {() => void}
+             */
+            (queue.shift()))();
+        }
+        else {
+            this.installLocked = false;
+        }
     }
     /**
      * @template T
@@ -365,21 +414,21 @@ export class MemoryStorage {
      * @returns {{value: T | Promise<T>} | undefined}
      */
     [runMemoryInstallation](work) {
-        if (this.lock !== memoryLock || this.locks.has('install'))
+        if (this.lock !== memoryLock || this.installLocked || this.installCell !== undefined)
             return;
-        this.locks.set('install', this.fastCell);
+        this.installLocked = true;
         let pending = false;
         try {
             const value = work();
-            if (value instanceof Promise) {
+            if (value !== undefined && value instanceof Promise) {
                 pending = true;
-                return { value: value.finally(() => unlock(this.locks, 'install', this.fastCell)) };
+                return { value: value.finally(() => this[unlockMemoryLock]()) };
             }
             return { value };
         }
         finally {
             if (!pending)
-                unlock(this.locks, 'install', this.fastCell);
+                this[unlockMemoryLock]();
         }
     }
     /**
@@ -388,6 +437,23 @@ export class MemoryStorage {
      * @returns {Promise<Lease | null>}
      */
     async lock(name, wait) {
+        if (name === 'install') {
+            if (!this.installLocked && this.installCell === undefined) {
+                /**
+                 * @type {LockCell}
+                 */
+                const owned = {};
+                this.installCell = owned;
+                return new MemoryLease(this, name, owned);
+            }
+            if (!wait)
+                return null;
+            const cell = this.installLocked ? this.fastCell : (/**
+             * @type {LockCell}
+             */
+            (this.installCell));
+            return new Promise(resolve => (cell.queue ??= []).push(() => resolve(new MemoryLease(this, name, cell))));
+        }
         const cell = this.locks.get(name);
         if (!cell) {
             /**
@@ -395,11 +461,11 @@ export class MemoryStorage {
              */
             const owned = {};
             this.locks.set(name, owned);
-            return new MemoryLease(this.locks, name, owned);
+            return new MemoryLease(this, name, owned);
         }
         if (!wait)
             return null;
-        return new Promise(resolve => (cell.queue ??= []).push(() => resolve(new MemoryLease(this.locks, name, cell))));
+        return new Promise(resolve => (cell.queue ??= []).push(() => resolve(new MemoryLease(this, name, cell))));
     }
     /**
      * @returns {Promise<Installation | null>}
@@ -451,8 +517,19 @@ export class MemoryStorage {
     async write(state) {
         const snapshot = structuredClone(state);
         this.clearLedgers();
+        this.mutationEpoch++;
+        this.matchedCaller = undefined;
         const rawQueue = snapshot.queue;
         snapshot.queue = {};
+        for (const name in snapshot.streams)
+            if (Object.hasOwn(snapshot.streams, name)) {
+                const stream = snapshot.streams[name];
+                if (sameCaller(stream.caller, snapshot.caller))
+                    ((/**
+                     * @type {{caller: Caller | null}}
+                     */
+                    (stream))).caller = snapshot.caller;
+            }
         this.installation = snapshot;
         this.isIntact = undefined;
         this.rows = undefined;
@@ -540,6 +617,8 @@ export class MemoryStorage {
         const state = this.installation;
         if (!state || !matchesScope(state, scope) || !matchesRecords(state, streams))
             return false;
+        this.mutationEpoch++;
+        this.matchedCaller = undefined;
         // Prepare the owned queue values before changing the committed installation.
         const keys = Object.keys(queue), values = (/**
          * @type {(Stored | null)[]}
@@ -552,11 +631,22 @@ export class MemoryStorage {
                 const record = streams[name];
                 const owned = state.streams[name];
                 if (!shareRequest) {
-                    state.streams[name] = copyStreamRecord(record, true);
+                    const copied = copyStreamRecord(record, true);
+                    if (sameCaller(copied.caller, state.caller))
+                        ((/**
+                         * @type {{caller: Caller | null}}
+                         */
+                        (copied))).caller = state.caller;
+                    state.streams[name] = copied;
                 }
                 else {
                     const previous = owned.pending;
                     Object.assign(owned, record);
+                    if (sameCaller(owned.caller, state.caller))
+                        ((/**
+                         * @type {{caller: Caller | null}}
+                         */
+                        (owned))).caller = state.caller;
                     if (record.ordered)
                         owned.ordered = { ...record.ordered, history: { ...record.ordered.history } };
                     if (record.pending)
@@ -585,6 +675,8 @@ export class MemoryStorage {
         for (const ledger of this.ledgers.values())
             ledger.invalidateAll();
         this.ledgers.clear();
+        this.lastLedgerQueue = undefined;
+        this.lastLedger = undefined;
         this.extraQueue = undefined;
     }
     /**
@@ -592,10 +684,25 @@ export class MemoryStorage {
      * @returns {QueueLedger}
      */
     getLedger(queue) {
+        if (this.lastLedger !== undefined && this.lastLedgerQueue === queue)
+            return this.lastLedger;
         let ledger = this.ledgers.get(queue);
         if (!ledger)
             this.ledgers.set(queue, ledger = new QueueLedger());
+        this.lastLedgerQueue = queue;
+        this.lastLedger = ledger;
         return ledger;
+    }
+    /**
+     * @param {bigint} queue
+     * @returns {void}
+     */
+    deleteLedger(queue) {
+        this.ledgers.delete(queue);
+        if (this.lastLedgerQueue === queue) {
+            this.lastLedgerQueue = undefined;
+            this.lastLedger = undefined;
+        }
     }
     /**
      * @param {bigint} queue
@@ -603,7 +710,8 @@ export class MemoryStorage {
      * @returns {OwnedSlot | undefined}
      */
     findSlot(queue, order) {
-        return this.ledgers.get(queue)?.find(order);
+        const ledger = this.lastLedger !== undefined && this.lastLedgerQueue === queue ? this.lastLedger : this.ledgers.get(queue);
+        return ledger?.find(order);
     }
     /**
      * @param {string} key
@@ -657,6 +765,27 @@ export class MemoryStorage {
     }
     /**
      * @param {Caller | null} caller
+     * @returns {boolean}
+     */
+    matchesBoundCaller(caller) {
+        const bound = (/**
+         * @type {Installation}
+         */
+        (this.installation)).caller;
+        if (caller === bound)
+            return true;
+        if (caller === null || bound === null)
+            return false;
+        if (caller === this.matchedCaller)
+            return true;
+        if (sameCaller(caller, bound)) {
+            this.matchedCaller = caller;
+            return true;
+        }
+        return false;
+    }
+    /**
+     * @param {Caller | null} caller
      * @returns {Caller | null}
      */
     ownedCaller(caller) {
@@ -666,7 +795,7 @@ export class MemoryStorage {
          * @type {Installation}
          */
         (this.installation)).caller;
-        return sameCaller(caller, bound) ? bound : copyCaller(caller);
+        return this.matchesBoundCaller(caller) ? bound : copyCaller(caller);
     }
     /**
      * @param {Stored} row
@@ -727,7 +856,7 @@ export class MemoryStorage {
                  * @type {QueueLedger}
                  */
                 (ledger)).count === 0 && this.ledgers.size > 64)
-                    this.ledgers.delete(parsed[0]);
+                    this.deleteLedger(parsed[0]);
                 return;
             }
         }
@@ -752,6 +881,34 @@ export class MemoryStorage {
     admitSlots(records, slots, shareRequest, count) {
         for (let i = 0; i < count; i++) {
             slots[i] = this.putSlot(records[i], shareRequest);
+        }
+    }
+    /**
+     * @param {string} stream
+     * @param {MemorySlot} slot
+     * @param {bigint} position
+     * @param {boolean} once
+     * @param {boolean} allocate
+     * @returns {void}
+     */
+    applyIssueOne(stream, slot, position, once, allocate) {
+        const owned = (/**
+         * @type {StreamRecord}
+         */
+        ((/**
+         * @type {Installation}
+         */
+        (this.installation)).streams[stream]));
+        owned.sent = true;
+        if (once)
+            slot.sent = true;
+        else {
+            slot.position = position;
+            if (allocate)
+                (/**
+                 * @type {import("./persistence.js").QueueHeader}
+                 */
+                (owned.ordered)).allocated = position;
         }
     }
     /**
@@ -784,6 +941,40 @@ export class MemoryStorage {
         }
     }
     /**
+     * @param {MemorySlot} slot
+     * @param {OwedDelivery} delivery
+     * @param {Stored['retained'] | undefined} retained
+     * @param {string} stream
+     * @param {bigint | undefined} settled
+     * @param {boolean} shareRequest
+     * @returns {void}
+     */
+    applySettleOne(slot, delivery, retained, stream, settled, shareRequest) {
+        if (settled !== undefined)
+            (/**
+             * @type {import("./persistence.js").QueueHeader}
+             */
+            ((/**
+             * @type {StreamRecord}
+             */
+            ((/**
+             * @type {Installation}
+             */
+            (this.installation)).streams[stream])).ordered)).settled = settled;
+        if (retained) {
+            const copiedDelivery = copyOutcome(delivery.outcome);
+            const copiedRetained = retained.outcome === delivery.outcome ? copiedDelivery : copyOutcome(retained.outcome);
+            slot.retained = retained.deliveryVersion !== undefined
+                ? { outcome: copiedRetained, deliveryVersion: retained.deliveryVersion }
+                : { outcome: copiedRetained };
+            slot.delivery = { ...delivery, outcome: copiedDelivery };
+        }
+        else {
+            slot.delivery = shareRequest ? delivery : { ...delivery, outcome: copyOutcome(delivery.outcome) };
+        }
+        this.noteDelivery(delivery.unit);
+    }
+    /**
      * @param {readonly MemorySettleEntry[]} entries
      * @param {readonly string[]} settledStreams
      * @param {readonly bigint[]} settledPositions
@@ -798,11 +989,13 @@ export class MemoryStorage {
          * @type {Installation}
          */
         (this.installation)).streams;
-        if (retiring !== undefined)
+        if (retiring !== undefined) {
             (/**
              * @type {StreamRecord}
              */
             (streams[retiring])).retired = true;
+            this.mutationEpoch++;
+        }
         for (let i = 0; i < settledCount; i++) {
             (/**
              * @type {import("./persistence.js").QueueHeader}
@@ -829,6 +1022,25 @@ export class MemoryStorage {
         }
     }
     /**
+     * @param {MemorySlot} raw
+     * @returns {void}
+     */
+    applyReceiptOne(raw) {
+        const slot = (/**
+         * @type {OwnedSlot}
+         */
+        (raw));
+        if (slot.delivery)
+            this.dropDelivery();
+        if (slot.retained)
+            slot.delivery = undefined;
+        else {
+            slot.ledger.remove(slot);
+            if (slot.ledger.count === 0 && this.ledgers.size > 64)
+                this.deleteLedger(slot.queue);
+        }
+    }
+    /**
      * @param {readonly MemorySlot[]} slots
      * @param {number} count
      * @returns {void}
@@ -846,7 +1058,7 @@ export class MemoryStorage {
             else {
                 slot.ledger.remove(slot);
                 if (slot.ledger.count === 0 && this.ledgers.size > 64)
-                    this.ledgers.delete(slot.queue);
+                    this.deleteLedger(slot.queue);
             }
         }
     }

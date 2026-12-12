@@ -23,11 +23,16 @@ declare class PendingTable {
     private readonly slots;
     private readonly rows;
     private readonly keys;
+    private hasSingle;
+    private singleKey?;
+    private singleRow?;
     get size(): number;
     snapshotEntries(): Array<readonly [IntentKey, PendingIntent]>;
+    has(key: IntentKey): boolean;
     get(key: IntentKey): PendingIntent | undefined;
     add(key: IntentKey, row: PendingIntent): void;
     remove(key: IntentKey): PendingIntent | undefined;
+    removeIfNotRetained(key: IntentKey): PendingIntent | undefined;
     clear(): void;
 }
 export interface KernelState {
@@ -116,6 +121,7 @@ export interface Transition extends StepOutput {
 }
 export declare function frameCost(frame: Frame): Budget;
 export declare function frameFits(state: KernelState, frame: Frame): boolean;
+export declare function frameFitCost(state: KernelState, frame: Frame): number;
 export declare function pendingIntents(state: KernelState, includeArguments: boolean): ({
     intent: Uint8Array<ArrayBufferLike>;
     queue: Uint8Array<ArrayBuffer>;
@@ -131,12 +137,12 @@ export declare function pendingIntents(state: KernelState, includeArguments: boo
     phase: IntentPhase;
 })[];
 export declare function admitCallDirect(state: KernelState, key: bigint, entry: Want, copyEntry: boolean, args: Uint8Array, queue: Uint8Array): PendingIntent | 'Malformed' | 'Capacity';
-export declare function setSentPhase(state: KernelState, intent: bigint, position: bigint): void;
+export declare function setSentPhase(state: KernelState, intent: bigint, position: bigint, row?: PendingIntent): void;
 export declare function publishBatchDirect(state: KernelState, frame: Frame | undefined, deliveries: readonly {
     readonly fate: {
         readonly intent: bigint;
     };
-}[], withObservers: boolean): true | Budget | undefined;
+}[], withObservers: boolean, precomputedBytes?: number): true | Budget | undefined;
 export declare function releaseBatchDirect(state: KernelState, cost: Budget): void;
 export declare function openRefusal(capabilities: KernelState['capabilities'], { required, hard, reserve }: Open): EndReason | undefined;
 /** Advance the owned session in place. Effects and publications outlive the step. */

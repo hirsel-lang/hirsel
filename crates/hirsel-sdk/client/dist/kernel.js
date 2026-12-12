@@ -88,14 +88,31 @@ class PendingTable {
      * @type {IntentKey[]}
      */
     keys = [];
+    hasSingle = false;
+    /**
+     * @type {(IntentKey) | undefined}
+     */
+    singleKey;
+    /**
+     * @type {(PendingIntent) | undefined}
+     */
+    singleRow;
     /**
      * @returns {number}
      */
-    get size() { return this.rows.length; }
+    get size() { return this.hasSingle ? 1 : this.rows.length; }
     /**
      * @returns {Array<readonly [IntentKey, PendingIntent]>}
      */
     snapshotEntries() {
+        if (this.hasSingle)
+            return [[(/**
+                     * @type {IntentKey}
+                     */
+                    (this.singleKey)), (/**
+                     * @type {PendingIntent}
+                     */
+                    (this.singleRow))]];
         /**
          * @type {Array<readonly [IntentKey, PendingIntent]>}
          */
@@ -106,9 +123,20 @@ class PendingTable {
     }
     /**
      * @param {IntentKey} key
+     * @returns {boolean}
+     */
+    has(key) {
+        if (this.hasSingle)
+            return this.singleKey === key;
+        return this.rows.length !== 0 && this.slots.has(key);
+    }
+    /**
+     * @param {IntentKey} key
      * @returns {PendingIntent | undefined}
      */
     get(key) {
+        if (this.hasSingle)
+            return this.singleKey === key ? this.singleRow : undefined;
         const slot = this.slots.get(key);
         return slot === undefined ? undefined : this.rows[slot];
     }
@@ -118,6 +146,29 @@ class PendingTable {
      * @returns {void}
      */
     add(key, row) {
+        if (!this.hasSingle && this.rows.length === 0) {
+            this.hasSingle = true;
+            this.singleKey = key;
+            this.singleRow = row;
+            return;
+        }
+        if (this.hasSingle) {
+            this.hasSingle = false;
+            this.slots.set((/**
+             * @type {IntentKey}
+             */
+            (this.singleKey)), 0);
+            this.rows.push((/**
+             * @type {PendingIntent}
+             */
+            (this.singleRow)));
+            this.keys.push((/**
+             * @type {IntentKey}
+             */
+            (this.singleKey)));
+            this.singleKey = undefined;
+            this.singleRow = undefined;
+        }
         this.slots.set(key, this.rows.length);
         this.rows.push(row);
         this.keys.push(key);
@@ -127,6 +178,18 @@ class PendingTable {
      * @returns {PendingIntent | undefined}
      */
     remove(key) {
+        if (this.hasSingle) {
+            if (this.singleKey !== key)
+                return;
+            const row = (/**
+             * @type {PendingIntent}
+             */
+            (this.singleRow));
+            this.hasSingle = false;
+            this.singleKey = undefined;
+            this.singleRow = undefined;
+            return row;
+        }
         const slot = this.slots.get(key);
         if (slot === undefined)
             return;
@@ -147,9 +210,57 @@ class PendingTable {
         return row;
     }
     /**
+     * @param {IntentKey} key
+     * @returns {PendingIntent | undefined}
+     */
+    removeIfNotRetained(key) {
+        if (this.hasSingle) {
+            if (this.singleKey !== key || (/**
+             * @type {PendingIntent}
+             */
+            (this.singleRow)).phase.tag === 'Retained')
+                return;
+            const row = (/**
+             * @type {PendingIntent}
+             */
+            (this.singleRow));
+            this.hasSingle = false;
+            this.singleKey = undefined;
+            this.singleRow = undefined;
+            return row;
+        }
+        const slot = this.slots.get(key);
+        if (slot === undefined)
+            return;
+        const row = this.rows[slot];
+        if (row.phase.tag === 'Retained')
+            return;
+        const last = (/**
+         * @type {PendingIntent}
+         */
+        (this.rows.pop()));
+        const lastKey = (/**
+         * @type {IntentKey}
+         */
+        (this.keys.pop()));
+        this.slots.delete(key);
+        if (slot < this.rows.length) {
+            this.rows[slot] = last;
+            this.keys[slot] = lastKey;
+            this.slots.set(lastKey, slot);
+        }
+        return row;
+    }
+    /**
      * @returns {void}
      */
-    clear() { this.rows.length = this.keys.length = 0; this.slots.clear(); }
+    clear() {
+        this.rows.length = this.keys.length = 0;
+        this.hasSingle = false;
+        this.singleKey = undefined;
+        this.singleRow = undefined;
+        this.slots.clear();
+    }
 }
 /**
  * @typedef {{ readonly bindings: StepContext; readonly identity: Pick<Scope, 'place' | 'history'>; readonly capabilities: readonly Capability['tag'][]; phase: Phase; positionDomain?: Omit<StorePosition, 'version'>; bookmark?: StorePosition; readonly queue: Fifo<Head>; readonly held: Map<bigint, Budget>; charged: Budget; page: bigint; operation: bigint; readonly operations: Map<bigint, Operation>; attempt?: bigint; lease?: bigint; scope?: Scope; streams: readonly StreamState[]; open?: Open; ended: boolean; order: bigint; readonly wants: Want[]; readonly findWant: FindWant; demand: WindowWant; readonly handles: Map<number, {id?: number; slot: number; args: Uint8Array}>; nextWire: number; readonly pending: PendingTable; pendingBytes: bigint; stored: Budget; readonly bounds: Budget; latest?: StreamId }} KernelState
@@ -442,6 +553,22 @@ export function frameFits(state, frame) {
 }
 /**
  * @param {KernelState} state
+ * @param {Frame} frame
+ * @returns {number}
+ */
+export function frameFitCost(state, frame) {
+    if (!state.open || state.ended)
+        return -1;
+    const { hard, reserve } = state.open;
+    const bytes = frameCostBytes(frame);
+    if (BigInt(bytes) > hard.bytes - reserve.bytes)
+        return -1;
+    if (BigInt(frameCostWork(frame)) > hard.work - reserve.work)
+        return -1;
+    return bytes;
+}
+/**
+ * @param {KernelState} state
  * @returns {RecoveryIdentity[]}
  */
 function owedRecoveries(state) {
@@ -504,7 +631,7 @@ export function pendingIntents(state, includeArguments) {
  */
 export function admitCallDirect(state, key, entry, copyEntry, args, queue) {
     if (state.order === maxU64 || (queue.byteLength !== 0 && queue.byteLength !== 16) ||
-        !state.open || state.ended || state.pending.get(key))
+        !state.open || state.ended || state.pending.has(key))
         return 'Malformed';
     const argLen = BigInt(args.byteLength);
     if (queue.byteLength !== 0) {
@@ -536,16 +663,17 @@ export function admitCallDirect(state, key, entry, copyEntry, args, queue) {
  * @param {KernelState} state
  * @param {bigint} intent
  * @param {bigint} position
+ * @param {PendingIntent} [row]
  * @returns {void}
  */
-export function setSentPhase(state, intent, position) {
-    const row = state.pending.get(intent);
-    if (!row)
+export function setSentPhase(state, intent, position, row) {
+    const target = row ?? state.pending.get(intent);
+    if (!target)
         return;
-    if (row.phase.tag === 'Sent')
-        row.phase.value = position;
+    if (target.phase.tag === 'Sent')
+        target.phase.value = position;
     else
-        row.phase = { tag: 'Sent', value: position };
+        target.phase = { tag: 'Sent', value: position };
 }
 // Fast-path Offer+Pull+Release for steady-state non-tapped reply batches when the queue is empty and within budget.
 /**
@@ -553,13 +681,32 @@ export function setSentPhase(state, intent, position) {
  * @param {Frame | undefined} frame
  * @param {readonly {readonly fate: {readonly intent: bigint}}[]} deliveries
  * @param {boolean} withObservers
+ * @param {number} [precomputedBytes]
  * @returns {true | Budget | undefined}
  */
-export function publishBatchDirect(state, frame, deliveries, withObservers) {
+export function publishBatchDirect(state, frame, deliveries, withObservers, precomputedBytes) {
     if (!state.open || state.ended || state.queue.size !== 0)
         return undefined;
-    const costBytes = frame ? BigInt(frameCostBytes(frame)) : 0n;
-    const costWork = frame ? BigInt(frameCostWork(frame)) : BigInt(deliveries.length);
+    const zeroCharged = state.charged.bytes === 0n && state.charged.work === 0n;
+    if (!withObservers && zeroCharged && precomputedBytes !== undefined) {
+        if (state.page === maxU64)
+            throw new RangeError('Page IDs exhausted');
+        state.page++;
+        for (let i = 0; i < deliveries.length; i++) {
+            const intent = state.pending.removeIfNotRetained(deliveries[i].fate.intent);
+            if (intent) {
+                if (isStored(intent)) {
+                    state.stored.bytes -= BigInt(intent.arguments.byteLength);
+                    state.stored.work -= 1n;
+                }
+                else
+                    state.pendingBytes -= intentBytes(intent);
+            }
+        }
+        return true;
+    }
+    const costBytes = frame ? BigInt(precomputedBytes !== undefined ? precomputedBytes : frameCostBytes(frame)) : 0n;
+    const costWork = frame ? BigInt(precomputedBytes !== undefined ? deliveries.length : frameCostWork(frame)) : BigInt(deliveries.length);
     const { hard, reserve } = state.open;
     const capBytes = hard.bytes - reserve.bytes, capWork = hard.work - reserve.work;
     if (costBytes > capBytes || costWork > capWork)
@@ -570,9 +717,15 @@ export function publishBatchDirect(state, frame, deliveries, withObservers) {
         throw new RangeError('Page IDs exhausted');
     state.page++;
     for (let i = 0; i < deliveries.length; i++) {
-        const key = deliveries[i].fate.intent;
-        if (state.pending.get(key)?.phase.tag !== 'Retained')
-            forget(state, key);
+        const intent = state.pending.removeIfNotRetained(deliveries[i].fate.intent);
+        if (intent) {
+            if (isStored(intent)) {
+                state.stored.bytes -= BigInt(intent.arguments.byteLength);
+                state.stored.work -= 1n;
+            }
+            else
+                state.pendingBytes -= intentBytes(intent);
+        }
     }
     if (!withObservers)
         return true;

@@ -18,6 +18,16 @@ export class RecoveryDriver {
     fence;
     shareRequest;
     /**
+     * @type {(MemoryLedger) | undefined}
+     */
+    verifiedLedger;
+    verifiedEpoch = -1;
+    verifiedLanesEpoch = -1;
+    /**
+     * @type {(Caller | null) | undefined}
+     */
+    verifiedCaller;
+    /**
      * @param {Storage} storage
      * @param {InstallationScope} scope
      * @param {() => Promise<void>} fence
@@ -47,14 +57,24 @@ export class RecoveryDriver {
      * @param {Caller | null} caller
      * @returns {MemoryLedger | false | undefined}
      */
-    currentLedger(lanes, caller) {
+    currentLedger(lanes, caller, lanesEpoch = -1) {
         const ledger = this.storage[memoryLedger]?.(this.scope);
         if (!ledger)
             return;
+        if (lanesEpoch >= 0 && ledger === this.verifiedLedger && ledger.epoch === this.verifiedEpoch &&
+            lanesEpoch === this.verifiedLanesEpoch && caller === this.verifiedCaller) {
+            return ledger;
+        }
         for (const { stream } of lanes.values()) {
             const record = ledger.stream(stream);
             if (!record || !sameCaller(record.caller, caller))
                 return false;
+        }
+        if (lanesEpoch >= 0) {
+            this.verifiedLedger = ledger;
+            this.verifiedEpoch = ledger.epoch;
+            this.verifiedLanesEpoch = lanesEpoch;
+            this.verifiedCaller = caller;
         }
         return ledger;
     }

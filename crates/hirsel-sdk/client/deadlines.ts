@@ -12,30 +12,40 @@ export class Deadlines {
   private readonly first = new Float64Array(slots).fill(Infinity);
   private next = Infinity;
   private armed = Infinity;
+  private count = 0;
   private timer?: unknown;
   constructor(private readonly clock: Clock, private readonly wake: () => void) {}
 
   due(now: number): boolean { return this.next <= now; }
+  dueClock(clock: Clock): boolean { return this.count !== 0 && this.next <= clock.now(); }
 
   remove(call: QueuedCall): void {
-    if (call.alarmAt === undefined) return;
-    const rows = this.buckets[bucket(call.alarmAt)], last = rows.pop()!;
+    const alarmAt = call.alarmAt;
+    if (alarmAt === undefined) return;
+    const rows = this.buckets[bucket(alarmAt)], last = rows.pop()!;
     if (last !== call) {
       rows[call.alarmIndex!] = last;
       last.alarmIndex = call.alarmIndex;
     }
     call.alarmAt = call.alarmIndex = undefined;
+    this.count--;
   }
   set(call: QueuedCall, at: number): void {
+    if (at === Infinity) {
+      if (call.alarmAt !== undefined) this.remove(call);
+      return;
+    }
     if (call.alarmAt === at) return;
-    this.remove(call);
-    if (at === Infinity) return;
+    if (call.alarmAt !== undefined) this.remove(call);
     const index = bucket(at);
     call.alarmAt = at;
     call.alarmIndex = this.buckets[index].push(call) - 1;
-    this.first[index] = Math.min(this.first[index], at);
-    this.next = Math.min(this.next, at);
-    this.arm();
+    this.count++;
+    if (at < this.first[index]) this.first[index] = at;
+    if (at < this.next) {
+      this.next = at;
+      this.arm();
+    }
   }
   private fire = () => {
     this.timer = undefined;
@@ -70,6 +80,7 @@ export class Deadlines {
     if (this.timer !== undefined) this.clock.clear(this.timer);
     this.timer = undefined;
     this.next = this.armed = Infinity;
+    this.count = 0;
     for (const rows of this.buckets) {
       for (const call of rows) call.alarmAt = call.alarmIndex = undefined;
       rows.length = 0;

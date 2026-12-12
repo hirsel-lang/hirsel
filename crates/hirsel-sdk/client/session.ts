@@ -42,6 +42,8 @@ export abstract class Session {
   protected readonly httpAuthority: HttpAuthority;
   protected caller: Caller | null;
   protected lanes = new Map<number, Lane>();
+  protected readonly lanesList: Lane[] = [];
+  protected lanesEpoch = 0;
   protected readonly streams = new LeasedStreams();
   protected readonly pendingLanes = new PendingLanes();
   protected nextLane = 0;
@@ -59,9 +61,11 @@ export abstract class Session {
   protected readonly callWriter = new CallWriter();
   protected readonly plainReduce: boolean;
   private readonly workFns: Array<(() => void | Promise<void>) | undefined> = [];
+  private readonly workPromises: Array<Promise<void> | undefined> = [];
   private readonly workResolves: Array<(() => void) | undefined> = [];
   private readonly workRejects: Array<((error: unknown) => void) | undefined> = [];
   private workHead = 0;
+  private workTail = 0;
   private workRunning = false;
   private workScheduled = false;
   protected pumpQueued = false;
@@ -119,7 +123,8 @@ export abstract class Session {
       locked: fn => this.installationLock(fn), patch: (streams, queue) => this.patchStorage(streams, queue),
       admitMemory: (records, slots, count) => this.admitMemory(records, slots, count),
       admitMemoryLocked: (records, slots, count) => this.admitMemoryLocked(records, slots, count),
-      noteSent: this.plainReduce ? (intent, position) => setSentPhase(this.kernel, intent, position) : undefined,
+      admitMemoryOneLocked: record => this.admitMemoryOneLocked(record),
+      noteSent: this.plainReduce ? (intent, position, row) => setSentPhase(this.kernel, intent, position, row) : undefined,
       reduce: event => this.reduce(event), record: delivery => this.publications.record(delivery),
       recordOrdered: (call, intent, outcome, version) => this.publications.recordOrdered(call, intent, outcome, version),
       withdrawn: () => this.intentsChanged(),
@@ -147,6 +152,9 @@ export abstract class Session {
       send: frame => this.writeFrame(frame, this.phase.epoch),
       sendOrdered: this.plainReduce && nativeCodec
         ? (scratch, count, cursorCount) => this.sendOrdered(scratch, count, cursorCount) : undefined,
+      sendOrderedOne: this.plainReduce && nativeCodec
+        ? (handle, epoch, key, position, slot, deadline, arg, once, cursors, cursorCount) =>
+            this.sendOrderedOne(handle, epoch, key, position, slot, deadline, arg, once, cursors, cursorCount) : undefined,
       pump: () => this.schedulePump(),
       retry: (ms, fn) => this.clock.set(fn, ms), fail: () => this.incompatible(1008),
     }, nativeCodec);
@@ -185,10 +193,24 @@ export abstract class Session {
   protected addLeased(stream: string, record: StreamRecord, lease: Lease, binding?: Binding): Lane {
     const lane: Lane = {id: this.nextLane++, stream, record, lease, binding};
     this.lanes.set(lane.id, lane);
+    this.lanesList.push(lane);
+    this.lanesEpoch++;
     this.streams.set(stream, lane);
     this.pendingLanes.add(lane);
     this.watchLease(lane, lease);
     return lane;
+  }
+  protected removeLeased(lane: Lane): void {
+    this.lanes.delete(lane.id);
+    const idx = this.lanesList.indexOf(lane);
+    if (idx >= 0) {
+      const last = this.lanesList.pop()!;
+      if (idx < this.lanesList.length) this.lanesList[idx] = last;
+    }
+    this.lanesEpoch++;
+    this.streams.delete(lane.stream);
+    this.pendingLanes.remove(lane);
+    this.queues.dropped(lane);
   }
   protected watchLease(lane: Lane, lease: Lease): void {
     void lease.lost.then(() => this.enqueue(async () => {
@@ -201,21 +223,25 @@ export abstract class Session {
   protected enqueue(fn: () => void | Promise<void>): Promise<void> {
     this.inbox.seal();
     this.queues.sealSubmissions();
-    const next = new Promise<void>((resolve, reject) => {
-      this.workFns.push(fn);
-      this.workResolves.push(resolve);
-      this.workRejects.push(reject);
-    });
-    void next.catch(silent);
+    let resolve!: () => void;
+    let reject!: (error: unknown) => void;
+    const next = new Promise<void>((ok, fail) => { resolve = ok; reject = fail; });
+    const i = this.workTail++;
+    this.workFns[i] = fn;
+    this.workPromises[i] = next;
+    this.workResolves[i] = resolve;
+    this.workRejects[i] = reject;
     this.scheduleWork();
     return next;
   }
   protected enqueueVoid(fn: () => void | Promise<void>): void {
     this.inbox.seal();
     this.queues.sealSubmissions();
-    this.workFns.push(fn);
-    this.workResolves.push(undefined);
-    this.workRejects.push(undefined);
+    const i = this.workTail++;
+    this.workFns[i] = fn;
+    this.workPromises[i] = undefined;
+    this.workResolves[i] = undefined;
+    this.workRejects[i] = undefined;
     this.scheduleWork();
   }
   private scheduleWork(): void {
@@ -226,13 +252,16 @@ export abstract class Session {
   }
   private readonly resumeWork = (): void => {
     this.workRunning = false;
-    if (this.workHead < this.workFns.length) this.drainWork();
+    if (this.workHead < this.workTail) this.drainWork();
   };
-  private failTask(reject: ((error: unknown) => void) | undefined, error: unknown): boolean {
-    reject?.(error);
+  private failTask(promise: Promise<void> | undefined, reject: ((error: unknown) => void) | undefined, error: unknown): boolean {
+    if (reject) {
+      reject(error);
+      promise?.catch(silent);
+    }
     if (error instanceof ClientError) return false;
     const stopped = this.unavailable(error);
-    if (stopped instanceof Promise) {
+    if (stopped !== undefined && stopped instanceof Promise) {
       stopped.then(this.resumeWork, this.resumeWork);
       return true;
     }
@@ -242,25 +271,26 @@ export abstract class Session {
     this.workScheduled = false;
     if (this.workRunning) return;
     this.workRunning = true;
-    const fns = this.workFns, resolves = this.workResolves, rejects = this.workRejects;
-    while (this.workHead < fns.length) {
+    const fns = this.workFns, promises = this.workPromises, resolves = this.workResolves, rejects = this.workRejects;
+    while (this.workHead < this.workTail) {
       const i = this.workHead++;
-      const fn = fns[i]!, resolve = resolves[i], reject = rejects[i];
-      fns[i] = resolves[i] = rejects[i] = undefined;
-      if (this.workHead === fns.length) fns.length = resolves.length = rejects.length = this.workHead = 0;
+      const fn = fns[i]!, promise = promises[i], resolve = resolves[i], reject = rejects[i];
+      fns[i] = undefined;
+      if (resolve !== undefined) { promises[i] = undefined; resolves[i] = undefined; rejects[i] = undefined; }
+      if (this.workHead === this.workTail) this.workHead = this.workTail = 0;
       let result: void | Promise<void>;
       try {
         result = fn();
       } catch (error) {
-        if (this.failTask(reject, error)) return;
+        if (this.failTask(promise, reject, error)) return;
         continue;
       }
-      if (result instanceof Promise) {
+      if (result !== undefined && result instanceof Promise) {
         result.then(() => {
           resolve?.();
           this.resumeWork();
         }, error => {
-          if (!this.failTask(reject, error)) this.resumeWork();
+          if (!this.failTask(promise, reject, error)) this.resumeWork();
         });
         return;
       }
@@ -279,7 +309,9 @@ export abstract class Session {
     if (state === 'Closed' || state === 'Fenced' || state === 'StorageUnavailable') this.queues.detachAll(connectionError(this.phase, state));
     // The snapshots go when the binding ends (CLIENT-SPEC §6 "Image snapshot").
     if (state === 'Unbound' || state === 'BindingRevoked') void this.enqueue(() => this.snapshots.clear()).catch(() => {});
-    for (const listen of [...this.stateListeners]) eventCallback(() => listen(state, this.closeCode));
+    if (this.stateListeners.size !== 0) {
+      for (const listen of [...this.stateListeners]) eventCallback(() => listen(state, this.closeCode));
+    }
   }
   /** The session Caller's intents, in every connection state. */
   pending(): Omit<PendingIntent, 'arguments'>[];
@@ -305,6 +337,7 @@ export abstract class Session {
     return () => this.intentListeners.delete(listener);
   }
   protected intentsChanged(): void {
+    if (this.intentListeners.size === 0) return;
     for (const listen of [...this.intentListeners]) eventCallback(listen);
   }
   protected async unavailable(error: unknown): Promise<void> {
@@ -320,14 +353,14 @@ export abstract class Session {
   private installationRows<T>(fn: (rows: InstallationRows) => T | Promise<T>): T | undefined | Promise<T | undefined> {
     return this.installationLock<T | undefined>(() => {
       const rows = this.recovery.currentRows(this.lanes, this.caller);
-      if (rows instanceof Promise) return rows.then(current => current ? fn(current) : this.installationFenced());
+      if (rows !== undefined && rows instanceof Promise) return rows.then(current => current ? fn(current) : this.installationFenced());
       return rows ? fn(rows) : this.installationFenced();
     });
   }
   private acquireMemoryLedger(): MemoryLedger | Promise<undefined> | undefined {
     const storage = this.options.storage;
     if (!storage[tryMemoryLock]?.()) return undefined;
-    const ledger = this.recovery.currentLedger(this.lanes, this.caller);
+    const ledger = this.recovery.currentLedger(this.lanes, this.caller, this.lanesEpoch);
     if (ledger === undefined) {
       storage[unlockMemoryLock]!();
       return undefined;
@@ -354,6 +387,17 @@ export abstract class Session {
       if (!ledger) return undefined;
       ledger.admit(records, slots, this.recovery.shareRequest, count);
       return true;
+    } finally {
+      storage[unlockMemoryLock]!();
+    }
+  }
+  protected admitMemoryOneLocked(record: Stored): MemorySlot | undefined {
+    const storage = this.options.storage;
+    if (!storage[tryMemoryLock]?.()) return undefined;
+    try {
+      const ledger = this.recovery.ledger();
+      if (!ledger) return undefined;
+      return ledger.admitOne(record, this.recovery.shareRequest);
     } finally {
       storage[unlockMemoryLock]!();
     }
@@ -434,6 +478,10 @@ export abstract class Session {
   }
   protected sendOrdered(scratch: OrderedFrameScratch, count: number, cursorCount: number): void {
     this.writeRaw(this.callWriter.encodeOrdered(scratch, count, cursorCount), this.phase.epoch);
+  }
+  protected sendOrderedOne(handle: bigint, epoch: bigint, key: Uint8Array, position: bigint, slot: number,
+    deadline: number, arg: Uint8Array, once: boolean, cursors: readonly import('./protocol/frame.js').SettledCursor[], cursorCount: number): void {
+    this.writeRaw(this.callWriter.encodeOrderedOne(handle, epoch, key, position, slot, deadline, arg, once, cursors, cursorCount), this.phase.epoch);
   }
   protected writeFrame(frame: Frame, epoch: number, operation?: bigint): void {
     if (!this.socket || this.phase.epoch !== epoch) return;

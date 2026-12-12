@@ -33,6 +33,7 @@ export interface QueuedCall extends Waiter {
     alarmIndex?: number;
     queue?: string;
     queueItem?: import('./queues.js').Item;
+    pendingRow?: PendingIntent;
     failed?: (bytes: Uint8Array) => boolean;
 }
 export declare class TypedCall<R> implements QueuedCall {
@@ -43,11 +44,18 @@ export declare class TypedCall<R> implements QueuedCall {
     readonly want: Want;
     readonly args: Uint8Array;
     readonly order: bigint;
+    readonly pendingRow: PendingIntent;
     readonly answer: PendingCall<Outcome<R>>;
+    slotIndex?: number;
+    alarmAt?: number;
+    alarmIndex?: number;
+    deadlineAt?: number;
+    queue?: string;
+    queueItem?: import('./queues.js').Item;
     private accept;
     reject: (error: unknown) => void;
     private bytes?;
-    private readonly decoded;
+    private decodedValue?;
     constructor(intent: bigint, row: PendingIntent, binding: Binding | undefined, http: HttpRequest | undefined, decode: (bytes: Uint8Array) => R);
     private read;
     validate(bytes: Uint8Array): void;

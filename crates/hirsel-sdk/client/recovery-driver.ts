@@ -9,6 +9,11 @@ import type {Lane} from './lanes.js';
 import type {Completion, DriverRequest, StepEffect, StreamState} from './protocol/step.js';
 
 export class RecoveryDriver {
+  private verifiedLedger?: MemoryLedger;
+  private verifiedEpoch = -1;
+  private verifiedLanesEpoch = -1;
+  private verifiedCaller?: Caller | null;
+
   constructor(private readonly storage: Storage, private readonly scope: InstallationScope,
     private readonly fence: () => Promise<void>, readonly shareRequest: boolean) {}
 
@@ -20,12 +25,22 @@ export class RecoveryDriver {
     return this.storage[memoryLedger]?.(this.scope);
   }
 
-  currentLedger(lanes: ReadonlyMap<number, Lane>, caller: Caller | null): MemoryLedger | false | undefined {
+  currentLedger(lanes: ReadonlyMap<number, Lane>, caller: Caller | null, lanesEpoch = -1): MemoryLedger | false | undefined {
     const ledger = this.storage[memoryLedger]?.(this.scope);
     if (!ledger) return;
+    if (lanesEpoch >= 0 && ledger === this.verifiedLedger && ledger.epoch === this.verifiedEpoch &&
+        lanesEpoch === this.verifiedLanesEpoch && caller === this.verifiedCaller) {
+      return ledger;
+    }
     for (const {stream} of lanes.values()) {
       const record = ledger.stream(stream);
       if (!record || !sameCaller(record.caller, caller)) return false;
+    }
+    if (lanesEpoch >= 0) {
+      this.verifiedLedger = ledger;
+      this.verifiedEpoch = ledger.epoch;
+      this.verifiedLanesEpoch = lanesEpoch;
+      this.verifiedCaller = caller;
     }
     return ledger;
   }

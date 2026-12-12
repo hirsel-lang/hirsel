@@ -422,6 +422,13 @@ export class Client extends Session {
             schedule: drain => { this.enqueueVoid(drain); },
             capacity: bytes => { this.enqueueVoid(() => this.publications.rawCapacity(bytes, epoch)); },
             frame: frame => this.advance({ tag: 'Received', values: [attempt, frame] }),
+            credit: this.plainReduce ? (wireEpoch, calls, byteCount, shareCalls, shareBytes) => {
+                if (this.kernel.attempt !== attempt || (this.phase.tag !== 'Ready' && this.phase.tag !== 'Placing'))
+                    return false;
+                if (this.window?.applyRaw(wireEpoch, calls, byteCount, shareCalls, shareBytes))
+                    this.schedulePump();
+                return true;
+            } : undefined,
             invalid: () => this.incompatible(1007, epoch),
             settle: frames => this.publications.receiveAdjacent(frames, epoch),
         });
@@ -860,7 +867,7 @@ export class Client extends Session {
         if (this.phase.tag !== 'Ready' || !this.window)
             return;
         const { epoch } = this.phase, window = this.window;
-        if (this.queues.deadlines.due(this.clock.now()))
+        if (this.queues.deadlines.dueClock(this.clock))
             return this.queues.sweep().then(() => this.pumpAfterSweep(epoch, window));
         return this.pumpAfterSweep(epoch, window);
     }
@@ -871,7 +878,7 @@ export class Client extends Session {
      */
     pumpAfterSweep(epoch, window) {
         const done = this.ordered.pump(window);
-        return done instanceof Promise ? done.then(() => this.pumpFinish(epoch, window)) : this.pumpFinish(epoch, window);
+        return done !== undefined && done instanceof Promise ? done.then(() => this.pumpFinish(epoch, window)) : this.pumpFinish(epoch, window);
     }
     /**
      * @param {number} epoch
@@ -898,9 +905,12 @@ export class Client extends Session {
      * @returns {boolean}
      */
     hasExpiredLane() {
-        for (const lane of this.lanes.values())
-            if (lane.call?.deadlineAt !== undefined && expired(lane.call, this.clock.now()))
+        const list = this.lanesList;
+        for (let i = 0; i < list.length; i++) {
+            const call = list[i].call;
+            if (call !== undefined && call.deadlineAt !== undefined && expired(call, this.clock.now()))
                 return true;
+        }
         return false;
     }
     /**
@@ -1308,6 +1318,7 @@ export class Client extends Session {
         this.streams.delete(lane.stream);
         lane.stream = stream;
         this.streams.set(stream, lane);
+        this.lanesEpoch++;
         lane.lease = lease;
         this.watchLease(lane, lease);
         await previous.release();
@@ -1600,10 +1611,8 @@ export class Client extends Session {
      */
     finish(lane, outcome, deliveryVersion, storedIntent = lane.record.pending?.intent) {
         void this.run({ tag: 'CallFinished', epoch: this.phase.epoch, lane: lane.id });
-        const call = lane.call;
-        const intent = call?.intent ?? storedIntent ?? (this.intentPrefix | ++this.nextIntent);
-        lane.call = undefined;
-        lane.binding = undefined;
+        const call = lane.call, intent = call?.intent ?? storedIntent ?? (this.intentPrefix | ++this.nextIntent);
+        lane.call = lane.binding = undefined;
         this.publications.record({ call, fate: { intent, outcome, ...(deliveryVersion !== undefined && { deliveryVersion }) } });
     }
     // A stream whose history is gone ends its own call and lane; the client and other lanes go on.
@@ -1634,10 +1643,7 @@ export class Client extends Session {
      * @returns {Promise<void>}
      */
     async dropLane(lane) {
-        this.lanes.delete(lane.id);
-        this.streams.delete(lane.stream);
-        this.pendingLanes.remove(lane);
-        this.queues.dropped(lane);
+        this.removeLeased(lane);
         if (lane.retry !== undefined)
             this.clock.clear(lane.retry);
         lane.abort?.abort();
@@ -1757,10 +1763,8 @@ export class Client extends Session {
      * @returns {Promise<void>}
      */
     async send(frame, epoch, operation) {
-        await this.installation(async () => {
-            if (this.phase.epoch === epoch)
-                this.writeFrame(frame, epoch, operation);
-        });
+        await this.installation(async () => { if (this.phase.epoch === epoch)
+            this.writeFrame(frame, epoch, operation); });
     }
     /**
      * @returns {Promise<void>}
@@ -1770,8 +1774,7 @@ export class Client extends Session {
         this.removeBrowserWake = undefined;
         await this.enqueue(async () => {
             await this.apply({ tag: 'Host', value: { tag: 'Close' } });
-            const lease = this.kernel.lease;
-            const operation = lease === undefined ? undefined : this.request({ tag: 'Storage', value: { tag: 'Release', value: lease } });
+            const lease = this.kernel.lease, operation = lease === undefined ? undefined : this.request({ tag: 'Storage', value: { tag: 'Release', value: lease } });
             for (const lane of this.lanes.values())
                 await lane.lease.release();
             await this.queues.close();

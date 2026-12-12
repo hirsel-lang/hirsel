@@ -5,68 +5,50 @@ export class Malformed extends Error {
 }
 const utf8 = new TextDecoder('utf-8', {fatal: true, ignoreBOM: true});
 const text = new TextEncoder();
+const bad = m => { throw new TypeError(m); }, oor = m => { throw new RangeError(m); }, mf = m => { throw new Malformed(m); };
 function stringBytes(value) {
-  if (typeof value !== 'string') throw new TypeError('expected String');
+  if (typeof value !== 'string') bad('expected String');
   const bytes = text.encode(value);
-  if (utf8.decode(bytes) !== value) throw new TypeError('unpaired surrogate');
+  if (utf8.decode(bytes) !== value) bad('unpaired surrogate');
   return bytes;
 }
 class Reader {
   reset(bytes) {
-    if (!(bytes instanceof Uint8Array)) throw new TypeError('expected Uint8Array');
+    if (!(bytes instanceof Uint8Array)) bad('expected Uint8Array');
     this.bytes = bytes; this.at = 0; this.inverted = false;
-    // Constructing the empty view also rejects a detached input, including a unit value.
     if (!byteLength.call(bytes)) this.scalarView = new DataView(byteBuffer.call(bytes), byteOffset.call(bytes), 0);
   }
-  get view() {
-    return this.scalarView ??= new DataView(byteBuffer.call(this.bytes), byteOffset.call(this.bytes), byteLength.call(this.bytes));
-  }
-  take(n) {
-    if (n > byteLength.call(this.bytes) - this.at) throw new Malformed('truncated');
-    const at = this.at; this.at += n; return at;
-  }
-  count() {
-    const at = this.take(4), b = this.bytes;
-    return (b[at] | b[at + 1] << 8 | b[at + 2] << 16 | b[at + 3] << 24) >>> 0;
-  }
+  get view() { return this.scalarView ??= new DataView(byteBuffer.call(this.bytes), byteOffset.call(this.bytes), byteLength.call(this.bytes)); }
+  take(n) { if (n > byteLength.call(this.bytes) - this.at) mf('truncated'); const at = this.at; this.at += n; return at; }
+  count() { const at = this.take(4), b = this.bytes; return (b[at] | b[at + 1] << 8 | b[at + 2] << 16 | b[at + 3] << 24) >>> 0; }
   byte() { return this.bytes[this.take(1)] ^ (this.inverted ? 255 : 0); }
-  done() { if (this.at !== byteLength.call(this.bytes)) throw new Malformed('trailing bytes'); }
+  done() { if (this.at !== byteLength.call(this.bytes)) mf('trailing bytes'); }
 }
 class Writer {
-  constructor() {
-    this.bytes = new Uint8Array(64); this.view = new DataView(this.bytes.buffer);
-    this.size = 0; this.inverted = false;
-  }
+  constructor() { this.bytes = new Uint8Array(64); this.view = new DataView(this.bytes.buffer); this.size = 0; this.inverted = false; }
   reserve(n) {
     const at = this.size, end = at + n;
     if (end > this.bytes.length) {
-      const bytes = new Uint8Array(Math.max(end, this.bytes.length * 2));
-      bytes.set(this.bytes.subarray(0, at));
-      this.bytes = bytes; this.view = new DataView(bytes.buffer);
+      const b = new Uint8Array(Math.max(end, this.bytes.length * 2));
+      b.set(this.bytes.subarray(0, at));
+      this.bytes = b; this.view = new DataView(b.buffer);
     }
-    this.size = end;
-    return at;
+    this.size = end; return at;
   }
-  put(bytes) {
-    const length = byteLength.call(bytes), at = this.reserve(length);
-    if (!this.inverted) this.bytes.set(bytes, at);
-    else for (let i = 0; i < length; i++) this.bytes[at + i] = bytes[i] ^ 255;
+  put(b) {
+    const n = byteLength.call(b), at = this.reserve(n);
+    if (!this.inverted) this.bytes.set(b, at);
+    else for (let i = 0; i < n; i++) this.bytes[at + i] = b[i] ^ 255;
   }
-  count(n) {
-    checkCount(n);
-    this.scalar(4, dataView.setUint32, this.inverted ? ~n : n, true);
-  }
-  scalar(width, set, value, little) {
-    const at = this.reserve(width);
-    set.call(this.view, at, value, little);
-  }
-  string(value, key) { writeBytes(stringBytes(value), this, key); }
-  identity(start) { return keyString(this.bytes.subarray(start, this.size)); }
-  byte(n) { const at = this.reserve(1); this.bytes[at] = this.inverted ? n ^ 255 : n; }
+  count(n) { checkCount(n); this.u32(n); }
+  u32(n) { const at = this.reserve(4), b = this.bytes, v = this.inverted ? ~n : n; b[at] = v; b[at + 1] = v >>> 8; b[at + 2] = v >>> 16; b[at + 3] = v >>> 24; }
+  u64(v) { const at = this.reserve(8); this.view.setBigUint64(at, this.inverted ? ~v : v, true); }
+  scalar(w, set, v, le) { const at = this.reserve(w); set.call(this.view, at, v, le); }
+  string(v, key) { writeBytes(stringBytes(v), this, key); }
+  identity(s) { return keyString(this.bytes.subarray(s, this.size)); }
+  byte(n) { this.bytes[this.reserve(1)] = this.inverted ? n ^ 255 : n; }
 }
-function checkCount(n) {
-  if (!Number.isInteger(n) || n < 0 || n > 0xffffffff) throw new RangeError('u32 count');
-}
+function checkCount(n) { if (!Number.isInteger(n) || n < 0 || n > 0xffffffff) oor('u32 count'); }
 
 const typedArray = Object.getPrototypeOf(Uint8Array.prototype);
 const typedGet = name => Object.getOwnPropertyDescriptor(typedArray, name).get;
@@ -83,118 +65,76 @@ export function stableSpan(bytes) {
 
 class FixedPlan {
   constructor(maxBytes, maxNodes, maxDepth) {
-    this.maxBytes = maxBytes;
-    this.remaining = maxNodes;
-    this.maxDepth = maxDepth;
-    this.depth = 0;
-    this.size = 0;
-    this.inverted = false;
-    this.writes = [];
+    this.maxBytes = maxBytes; this.remaining = maxNodes; this.maxDepth = maxDepth;
+    this.depth = 0; this.size = 0; this.inverted = false; this.writes = [];
   }
-  enter() {
-    if (--this.remaining < 0 || ++this.depth > this.maxDepth) {
-      throw new RangeError('compute codec traversal limit');
-    }
-  }
+  enter() { if (--this.remaining < 0 || ++this.depth > this.maxDepth) oor('compute codec traversal limit'); }
   leave() { this.depth--; }
-  reserve(width) {
-    if (width > this.maxBytes - this.size) throw new RangeError('compute wire size limit');
-    const at = this.size;
-    this.size += width;
-    return at;
-  }
-  scalar(width, set, value, little) {
-    const at = this.reserve(width);
-    this.writes.push({at, width, set, value, little});
-  }
+  reserve(w) { if (w > this.maxBytes - this.size) oor('compute wire size limit'); const at = this.size; this.size += w; return at; }
+  scalar(width, set, value, little) { this.writes.push({at: this.reserve(width), width, set, value, little}); }
   byte(n) { this.scalar(1, dataView.setUint8, this.inverted ? n ^ 255 : n, true); }
-  count(n) {
-    checkCount(n);
-    this.scalar(4, dataView.setUint32, this.inverted ? ~n : n, true);
-  }
+  count(n) { checkCount(n); this.u32(n); }
+  u32(n) { this.scalar(4, dataView.setUint32, this.inverted ? ~n : n, true); }
+  u64(v) { this.scalar(8, dataView.setBigUint64, this.inverted ? ~v : v, true); }
   put(bytes) {
-    const value = stableSpan(bytes);
-    const width = value.length;
-    const at = this.reserve(width);
-    // Later getters can detach or mutate the original buffer.
-    if (width) this.writes.push({at, width, value: new Uint8Array(value), inverted: this.inverted});
+    const v = stableSpan(bytes), width = v.length, at = this.reserve(width);
+    if (width) this.writes.push({at, width, value: new Uint8Array(v), inverted: this.inverted});
   }
-  string(value) {
-    if (typeof value !== 'string') throw new TypeError('expected String');
-    let width = 0;
-    const room = this.maxBytes - this.size - 4;
-    if (value.length > room) throw new RangeError('compute wire size limit');
-    for (let i = 0; i < value.length; i++) {
-      const unit = value.charCodeAt(i);
-      if (unit < 0x80) width++;
-      else if (unit < 0x800) width += 2;
-      else if (unit < 0xd800 || unit >= 0xe000) width += 3;
-      else {
-        const low = value.charCodeAt(++i);
-        if (unit >= 0xdc00 || !(low >= 0xdc00 && low < 0xe000)) {
-          throw new TypeError('unpaired surrogate');
-        }
-        width += 4;
-      }
-      if (width > room) throw new RangeError('compute wire size limit');
+  string(v) {
+    if (typeof v !== 'string') bad('expected String');
+    let width = 0; const room = this.maxBytes - this.size - 4;
+    if (v.length > room) oor('compute wire size limit');
+    for (let i = 0; i < v.length; i++) {
+      const u = v.charCodeAt(i);
+      if (u < 0x80) width++;
+      else if (u < 0x800) width += 2;
+      else if (u < 0xd800 || u >= 0xe000) width += 3;
+      else { const l = v.charCodeAt(++i); if (u >= 0xdc00 || !(l >= 0xdc00 && l < 0xe000)) bad('unpaired surrogate'); width += 4; }
+      if (width > room) oor('compute wire size limit');
     }
-    this.count(width);
-    const at = this.reserve(width);
-    if (width) this.writes.push({at, width, value});
+    this.count(width); const at = this.reserve(width);
+    if (width) this.writes.push({at, width, value: v});
   }
   identity(start) {
-    const key = new Uint8Array(this.size - start);
-    const view = new DataView(key.buffer);
-    // Only the just-written key participates in comparison.
+    const key = new Uint8Array(this.size - start), view = new DataView(key.buffer);
     for (let i = this.writes.length - 1; i >= 0; i--) {
-      const row = this.writes[i];
-      if (row.at < start) break;
-      this.writeRow(row, key, view, row.at - start);
+      const r = this.writes[i]; if (r.at < start) break; this.writeRow(r, key, view, r.at - start);
     }
     return keyString(key);
   }
-  writeRow(row, bytes, view, at) {
-    if (row.set) {
-      row.set.call(view, at, row.value, row.little);
-    } else if (typeof row.value === 'string') {
-      text.encodeInto(row.value, bytes.subarray(at, at + row.width));
-    } else {
-      if (!row.inverted) bytes.set(row.value, at);
-      else for (let i = 0; i < row.width; i++) bytes[at + i] = row.value[i] ^ 255;
-    }
+  writeRow(r, b, view, at) {
+    if (r.set) r.set.call(view, at, r.value, r.little);
+    else if (typeof r.value === 'string') text.encodeInto(r.value, b.subarray(at, at + r.width));
+    else if (!r.inverted) b.set(r.value, at);
+    else for (let i = 0; i < r.width; i++) b[at + i] = r.value[i] ^ 255;
   }
-  writeInto(bytes) {
-    if (!(bytes instanceof Uint8Array) || bytes.byteLength !== this.size) {
-      throw new TypeError('expected the measured frame destination');
-    }
-    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    for (const row of this.writes) this.writeRow(row, bytes, view, row.at);
+  writeInto(b) {
+    if (!(b instanceof Uint8Array) || b.byteLength !== this.size) bad('expected the measured frame destination');
+    const view = new DataView(b.buffer, b.byteOffset, b.byteLength);
+    for (const r of this.writes) this.writeRow(r, b, view, r.at);
   }
 }
 
+function checkInt(v, min, max) { if (!Number.isInteger(v)) bad('expected integer'); if (v < min || v > max) oor('integer out of range'); }
+function checkBig(v, min, max) { if (typeof v !== 'bigint') bad('expected bigint'); if (v < min || v > max) oor('integer out of range'); }
 function numberInteger(width, min, max, get, set) {
-  const signed = min < 0;
-  // Signed getters extend the sign bit, so their inversion mask is -1.
-  const mask = signed ? -1 : max;
+  const signed = min < 0, mask = signed ? -1 : max;
   return {
     reader(key) {
       if (!key && width === 4) return signed ? r => r.count() | 0 : r => r.count();
       if (!key && width === 1) return signed ? r => r.byte() << 24 >> 24 : r => r.byte();
       if (!key) return r => get.call(r.view, r.take(width), true);
-      return r => {
-        const value = get.call(r.view, r.take(width), false) ^ min ^ (r.inverted ? mask : 0);
-        return signed ? value : value >>> 0;
-      };
+      return r => { const v = get.call(r.view, r.take(width), false) ^ min ^ (r.inverted ? mask : 0); return signed ? v : v >>> 0; };
     },
-    write(value, w, key) {
-      if (!Number.isInteger(value)) throw new TypeError('expected integer');
-      if (value < min || value > max) throw new RangeError('integer out of range');
-      const raw = key ? value ^ min : value;
-      if (width === 1) {
-        w.byte(raw);
-      } else {
-        w.scalar(width, set, w.inverted ? ~raw : raw, !key);
-      }
+    writer(key) {
+      if (!key && width === 1) return (v, w) => { checkInt(v, min, max); w.byte(v); };
+      if (!key && width === 4) return (v, w) => { checkInt(v, min, max); w.u32(v); };
+      return (v, w) => {
+        checkInt(v, min, max);
+        const raw = key ? v ^ min : v;
+        if (width === 1) w.byte(raw);
+        else w.scalar(width, set, w.inverted ? ~raw : raw, !key);
+      };
     }
   };
 }
@@ -208,11 +148,9 @@ function bigInteger(min, max, get) {
       };
       return r => get.call(r.view, r.take(8), false) ^ min ^ (r.inverted ? mask : 0n);
     },
-    write(value, w, key) {
-      if (typeof value !== 'bigint') throw new TypeError('expected bigint');
-      if (value < min || value > max) throw new RangeError('integer out of range');
-      const raw = key ? value ^ min : value;
-      w.scalar(8, dataView.setBigUint64, w.inverted ? ~raw : raw, !key);
+    writer(key) {
+      if (!key) return (v, w) => { checkBig(v, min, max); w.u64(v); };
+      return (v, w) => { checkBig(v, min, max); w.scalar(8, dataView.setBigUint64, w.inverted ? ~(v ^ min) : v ^ min, false); };
     }
   };
 }
@@ -228,100 +166,52 @@ const integers = {
   10: bigInteger(-0x8000000000000000n, 0x7fffffffffffffffn, dataView.getBigInt64)
 };
 function readBytes(r, key, borrow = false) {
-  if (!key) {
-    const n = r.count(), bytes = r.bytes.subarray(r.take(n), r.at);
-    return borrow ? bytes : new Uint8Array(bytes);
-  }
-  const bytes = [];
+  if (!key) { const n = r.count(), b = r.bytes.subarray(r.take(n), r.at); return borrow ? b : new Uint8Array(b); }
+  const b = [];
   for (;;) {
-    const b = r.byte();
-    if (b !== 0) bytes.push(b);
-    else { const next = r.byte(); if (next === 0) return Uint8Array.from(bytes); if (next !== 255) throw new Malformed('key escape'); bytes.push(0); }
+    const x = r.byte();
+    if (x !== 0) b.push(x);
+    else { const n = r.byte(); if (n === 0) return Uint8Array.from(b); if (n !== 255) mf('key escape'); b.push(0); }
   }
 }
 function writeBytes(bytes, w, key) {
-  if (!(bytes instanceof Uint8Array)) throw new TypeError('expected Uint8Array');
+  if (!(bytes instanceof Uint8Array)) bad('expected Uint8Array');
   if (!key) { w.count(byteLength.call(bytes)); w.put(bytes); return; }
   for (const b of bytes) { w.byte(b); if (b === 0) w.byte(255); } w.byte(0); w.byte(0);
 }
-function decodeString(bytes) { try { return utf8.decode(bytes); } catch { throw new Malformed('invalid UTF-8'); } }
-function keyString(bytes) {
-  let key = ''; for (const byte of bytes) key += byte.toString(16).padStart(2,'0'); return key;
-}
-function readBool(r) {
-  const b = r.byte();
-  if (b > 1) throw new Malformed('bool');
-  return b === 1;
-}
-function readChar(r) {
-  const c = r.count();
-  if (c > 0x10ffff || c >= 0xd800 && c <= 0xdfff) throw new Malformed('char');
-  return String.fromCodePoint(c);
-}
-function readF32(r) {
-  const at = r.take(4), value = r.view.getFloat32(at, true);
-  if (Number.isNaN(value) && r.view.getUint32(at, true) !== 0x7fc00000) throw new Malformed('noncanonical NaN');
-  return value;
-}
-function readF64(r) {
-  const at = r.take(8), value = r.view.getFloat64(at, true);
-  if (Number.isNaN(value) && r.view.getBigUint64(at, true) !== 0x7ff8000000000000n) throw new Malformed('noncanonical NaN');
-  return value;
-}
-function readParts(parts, r) {
-  const values = new Array(parts.length);
-  for (let i = 0; i < parts.length; i++) values[i] = parts[i](r);
-  return values;
-}
-function compileReader(root, definitions, key, bounded = false, borrow = false) {
-  const readers = [];
-
-  function definition(index) {
-    if (readers[index]) return readers[index];
-    const d = definitions[index];
-    let read;
-    readers[index] = r => read(r);
-    if (d.kind === 2) {
-      read = compile(d.body);
-    } else if (d.kind === 0) {
-      const fields = d.body.filter(field => !field.removed)
-        .map(field => ({name: field.name, read: compile(field.type)}));
-      // Each declared name is an own data property, including "__proto__".
-      const shape = Object.fromEntries(fields.map(field => [field.name, undefined]));
-      read = r => {
-        const out = {...shape};
-        for (const field of fields) out[field.name] = field.read(r);
-        return out;
-      };
+function decodeString(b) { try { return utf8.decode(b); } catch { mf('invalid UTF-8'); } }
+function keyString(b) { let k = ''; for (const x of b) k += x.toString(16).padStart(2, '0'); return k; }
+function readBool(r) { const b = r.byte(); if (b > 1) mf('bool'); return b === 1; }
+function readChar(r) { const c = r.count(); if (c > 0x10ffff || c >= 0xd800 && c <= 0xdfff) mf('char'); return String.fromCodePoint(c); }
+function readF32(r) { const at = r.take(4), v = r.view.getFloat32(at, true); if (Number.isNaN(v) && r.view.getUint32(at, true) !== 0x7fc00000) mf('noncanonical NaN'); return v; }
+function readF64(r) { const at = r.take(8), v = r.view.getFloat64(at, true); if (Number.isNaN(v) && r.view.getBigUint64(at, true) !== 0x7ff8000000000000n) mf('noncanonical NaN'); return v; }
+function readParts(ps, r) { const vs = new Array(ps.length); for (let i = 0; i < ps.length; i++) vs[i] = ps[i](r); return vs; }
+function compileReader(root, defs, key, bounded = false, borrow = false) {
+  const rs = [];
+  function def(i) {
+    if (rs[i]) return rs[i];
+    const d = defs[i]; let read; rs[i] = r => read(r);
+    if (d.kind === 2) read = compile(d.body);
+    else if (d.kind === 0) {
+      const fs = d.body.filter(f => !f.removed).map(f => [f.name, compile(f.type)]);
+      const shape = Object.fromEntries(fs.map(([n]) => [n, undefined]));
+      read = r => { const o = {...shape}; for (let j = 0; j < fs.length; j++) o[fs[j][0]] = fs[j][1](r); return o; };
     } else {
-      const variants = d.body.map(v => {
+      const vs = d.body.map(v => {
         if (v.removed) return undefined;
-        const tag = v.name, parts = v.fields.map(compile);
-        if (parts.length === 0) return () => ({tag});
-        if (parts.length === 1) return r => ({tag, value: parts[0](r)});
-        return r => ({tag, values: readParts(parts, r)});
+        const tag = v.name, ps = v.fields.map(compile);
+        return !ps.length ? () => ({tag}) : ps.length === 1 ? r => ({tag, value: ps[0](r)}) : r => ({tag, values: readParts(ps, r)});
       });
-      read = r => {
-        const variant = variants[r.count()];
-        if (!variant) throw new Malformed('variant');
-        return variant(r);
-      };
+      read = r => { const v = vs[r.count()]; if (!v) mf('variant'); return v(r); };
     }
-    readers[index] = read;
-    return read;
+    return rs[i] = read;
   }
-
   function compile(t) {
     const read = node(t);
-    if (!bounded) return read;
-    return r => {
-      if (--r.remaining < 0 || ++r.depth > r.maxDepth) throw new Malformed('compute codec traversal limit');
-      try { return read(r); } finally { r.depth--; }
-    };
+    return bounded ? r => { if (--r.remaining < 0 || ++r.depth > r.maxDepth) mf('compute codec traversal limit'); try { return read(r); } finally { r.depth--; } } : read;
   }
   function node(t) {
-    const op = t[0];
-    if (integers[op]) return integers[op].reader(key);
+    const op = t[0]; if (integers[op]) return integers[op].reader(key);
     switch (op) {
       case 0: return () => undefined;
       case 1: return readBool;
@@ -331,163 +221,108 @@ function compileReader(root, definitions, key, bounded = false, borrow = false) 
       case 13: return r => decodeString(readBytes(r, key, true));
       case 14: {
         if (t[1][0] === 3) return r => readBytes(r, key, borrow);
-        const item = compile(t[1]);
-        return r => {
-          const n = r.count(), out = [];
-          for (let i = 0; i < n; i++) out.push(item(r));
-          return out;
-        };
+        const it = compile(t[1]);
+        return r => { const n = r.count(), o = []; for (let j = 0; j < n; j++) o.push(it(r)); return o; };
       }
       case 15: {
-        const readKey = compile(t[1]), readValue = compile(t[2]);
+        const rk = compile(t[1]), rv = compile(t[2]);
         return r => {
-          const n = r.count(), out = new Map(), seen = new Set();
-          for (let i = 0; i < n; i++) {
-            const start = r.at, k = readKey(r), identity = keyString(r.bytes.subarray(start, r.at));
-            if (seen.has(identity)) throw new Malformed('duplicate map key');
-            seen.add(identity);
-            out.set(k, readValue(r));
+          const n = r.count(), o = new Map(), seen = new Set();
+          for (let j = 0; j < n; j++) {
+            const s = r.at, k = rk(r), id = keyString(r.bytes.subarray(s, r.at));
+            if (seen.has(id)) mf('duplicate map key'); seen.add(id); o.set(k, rv(r));
           }
-          return out;
+          return o;
         };
       }
-      case 16: {
-        const some = compile(t[1]);
-        return r => {
-          const tag = r.count();
-          if (tag > 1) throw new Malformed('tag');
-          return tag === 0 ? {tag: 'None'} : {tag: 'Some', value: some(r)};
-        };
-      }
-      case 17: {
-        const ok = compile(t[1]), error = compile(t[2]);
-        return r => {
-          const tag = r.count();
-          if (tag > 1) throw new Malformed('tag');
-          return tag === 0 ? {tag: 'Ok', value: ok(r)} : {tag: 'Error', value: error(r)};
-        };
-      }
-      case 18: {
-        const parts = t[1].map(compile);
-        return r => readParts(parts, r);
-      }
-      case 20: return () => { throw new Malformed('Never'); };
-      case 21: {
-        if (!key) return definition(t[1]);
-        const inner = compile(t[1]);
-        return r => {
-          r.inverted = !r.inverted;
-          try { return {value: inner(r)}; }
-          finally { r.inverted = !r.inverted; }
-        };
-      }
-      default: return definition(t[1]);
+      case 16: { const some = compile(t[1]); return r => { const tg = r.count(); if (tg > 1) mf('tag'); return tg ? {tag: 'Some', value: some(r)} : {tag: 'None'}; }; }
+      case 17: { const ok = compile(t[1]), err = compile(t[2]); return r => { const tg = r.count(); if (tg > 1) mf('tag'); return tg ? {tag: 'Error', value: err(r)} : {tag: 'Ok', value: ok(r)}; }; }
+      case 18: { const ps = t[1].map(compile); return r => readParts(ps, r); }
+      case 20: return () => mf('Never');
+      case 21: { if (!key) return def(t[1]); const inner = compile(t[1]); return r => { r.inverted = !r.inverted; try { return {value: inner(r)}; } finally { r.inverted = !r.inverted; } }; }
+      default: return def(t[1]);
     }
   }
-
   return compile(root);
 }
-function write(t, defs, value, w, key) {
-  if (!w.enter) return writeNode(t, defs, value, w, key);
-  w.enter();
-  try { writeNode(t, defs, value, w, key); }
-  finally { w.leave(); }
+function writeUnit(v) { if (v !== undefined) bad('expected unit'); }
+function writeBool(v, w) { if (typeof v !== 'boolean') bad('expected bool'); w.byte(v ? 1 : 0); }
+function writeChar(v, w) {
+  if (typeof v !== 'string') bad('expected char');
+  const c = v.codePointAt(0);
+  if (v.length !== (c > 0xffff ? 2 : 1) || (c >= 0xd800 && c < 0xe000)) bad('expected char');
+  w.count(c);
 }
-function writeNode(t, defs, value, w, key) {
-  const op = t[0];
-  if (integers[op]) { integers[op].write(value,w,key); return; }
-  if (op === 0) { if (value !== undefined) throw new TypeError('expected unit'); return; }
-  if (op === 20) throw new TypeError('Never has no values');
-  if (op === 1) { if (typeof value !== 'boolean') throw new TypeError('expected bool'); w.byte(value ? 1 : 0); return; }
-  if (op === 2) {
-    if (typeof value !== 'string') throw new TypeError('expected char');
-    const c = value.codePointAt(0);
-    if (value.length !== (c > 0xffff ? 2 : 1) || (c >= 0xd800 && c < 0xe000)) {
-      throw new TypeError('expected char');
-    }
-    w.count(c); return;
-  }
-  if (op === 11 || op === 12) {
-    if (typeof value !== 'number') throw new TypeError('expected float');
-    // Float rows exist only in the value schema, so inversion never applies.
-    if (op === 11) {
-      if (Number.isNaN(value)) w.scalar(4, dataView.setUint32, 0x7fc00000, true);
-      else w.scalar(4, dataView.setFloat32, value, true);
+function writeF32(v, w) { if (typeof v !== 'number') bad('expected float'); Number.isNaN(v) ? w.scalar(4, dataView.setUint32, 0x7fc00000, true) : w.scalar(4, dataView.setFloat32, v, true); }
+function writeF64(v, w) { if (typeof v !== 'number') bad('expected float'); Number.isNaN(v) ? w.scalar(8, dataView.setBigUint64, 0x7ff8000000000000n, true) : w.scalar(8, dataView.setFloat64, v, true); }
+function writeNever() { bad('Never has no values'); }
+function compileWriter(root, defs, key, bounded = false) {
+  const ws = [];
+  function def(i) {
+    if (ws[i]) return ws[i];
+    const d = defs[i]; let fn; ws[i] = (v, w) => fn(v, w);
+    if (d.kind === 2) fn = compile(d.body);
+    else if (d.kind === 0) {
+      const fs = d.body.filter(f => !f.removed).map(f => [f.name, compile(f.type)]);
+      fn = (v, w) => { for (let j = 0; j < fs.length; j++) fs[j][1](v[fs[j][0]], w); };
     } else {
-      if (Number.isNaN(value)) w.scalar(8, dataView.setBigUint64, 0x7ff8000000000000n, true);
-      else w.scalar(8, dataView.setFloat64, value, true);
+      const vs = new Map();
+      for (let t = 0; t < d.body.length; t++) {
+        const vr = d.body[t]; if (vr.removed) continue;
+        const ps = vr.fields.map(compile), n = ps.length;
+        vs.set(vr.name, !n ? (_, w) => w.count(t) : n === 1 ? (v, w) => { w.count(t); ps[0](v.value, w); }
+          : (v, w) => { w.count(t); const xs = v.values; if (!Array.isArray(xs) || xs.length !== n) bad('variant arity'); for (let j = 0; j < n; j++) ps[j](xs[j], w); });
+      }
+      fn = (v, w) => { const f = vs.get(v?.tag); if (!f) bad('unknown variant'); f(v, w); };
     }
-    return;
+    return ws[i] = fn;
   }
-  if (op === 13) { w.string(value,key); return; }
-  if (op === 14) {
-    if (t[1][0] === 3) { writeBytes(value,w,key); return; }
-    if (!Array.isArray(value)) throw new TypeError('expected List');
-    const n = value.length;
-    w.count(n);
-    for (let i = 0; i < n; i++) write(t[1],defs,value[i],w,key);
-    return;
-  }
-  if (op === 15) {
-    if (!(value instanceof Map)) throw new TypeError('expected Map');
-    const seen = new Set(), n = value.size;
-    w.count(n);
-    for (const [k,v] of value) {
-      if (seen.size >= n) throw new TypeError('map changed during encoding');
-      const start = w.size;
-      write(t[1],defs,k,w,key);
-      const identity = w.identity(start);
-      if (seen.has(identity)) throw new TypeError('duplicate map key'); seen.add(identity);
-      write(t[2],defs,v,w,key);
+  function compile(t) { const fn = node(t); return bounded ? (v, w) => { w.enter(); try { fn(v, w); } finally { w.leave(); } } : fn; }
+  function node(t) {
+    const op = t[0]; if (integers[op]) return integers[op].writer(key);
+    switch (op) {
+      case 0: return writeUnit;
+      case 1: return writeBool;
+      case 2: return writeChar;
+      case 11: return writeF32;
+      case 12: return writeF64;
+      case 13: return (v, w) => w.string(v, key);
+      case 14: {
+        if (t[1][0] === 3) return (v, w) => writeBytes(v, w, key);
+        const it = compile(t[1]);
+        return (v, w) => { if (!Array.isArray(v)) bad('expected List'); const n = v.length; w.count(n); for (let j = 0; j < n; j++) it(v[j], w); };
+      }
+      case 15: {
+        const wk = compile(t[1]), wv = compile(t[2]);
+        return (v, w) => {
+          if (!(v instanceof Map)) bad('expected Map');
+          const seen = new Set(), n = v.size; w.count(n);
+          for (const [k, val] of v) {
+            if (seen.size >= n) bad('map changed during encoding');
+            const s = w.size; wk(k, w); const id = w.identity(s);
+            if (seen.has(id)) bad('duplicate map key'); seen.add(id); wv(val, w);
+          }
+          if (seen.size !== n) bad('map changed during encoding');
+        };
+      }
+      case 16: { const some = compile(t[1]); return (v, w) => { const tg = v?.tag === 'None' ? 0 : v?.tag === 'Some' ? 1 : -1; if (tg < 0) bad('unknown tag'); w.count(tg); if (tg) some(v.value, w); }; }
+      case 17: { const ok = compile(t[1]), err = compile(t[2]); return (v, w) => { const tg = v?.tag === 'Ok' ? 0 : v?.tag === 'Error' ? 1 : -1; if (tg < 0) bad('unknown tag'); w.count(tg); (tg ? err : ok)(v.value, w); }; }
+      case 18: { const ps = t[1].map(compile), n = ps.length; if (n === 2) { const [a, b] = ps; return (v, w) => { if (!Array.isArray(v) || v.length !== 2) bad('tuple arity'); a(v[0], w); b(v[1], w); }; } if (n === 3) { const [a, b, c] = ps; return (v, w) => { if (!Array.isArray(v) || v.length !== 3) bad('tuple arity'); a(v[0], w); b(v[1], w); c(v[2], w); }; } return (v, w) => { if (!Array.isArray(v) || v.length !== n) bad('tuple arity'); for (let j = 0; j < n; j++) ps[j](v[j], w); }; }
+      case 20: return writeNever;
+      case 21: { if (!key) return def(t[1]); const inner = compile(t[1]); return (v, w) => { w.inverted = !w.inverted; try { inner(v.value, w); } finally { w.inverted = !w.inverted; } }; }
+      default: return def(t[1]);
     }
-    if (seen.size !== n) throw new TypeError('map changed during encoding');
-    return;
   }
-  if (op === 16 || op === 17) {
-    const name = value?.tag;
-    const tag = op === 16 ? (name === 'None' ? 0 : name === 'Some' ? 1 : -1)
-      : (name === 'Ok' ? 0 : name === 'Error' ? 1 : -1);
-    if (tag < 0) throw new TypeError('unknown tag'); w.count(tag);
-    if (op === 17 || tag === 1) write(t[op === 16 ? 1 : tag + 1],defs,value.value,w,key); return;
-  }
-  if (op === 21 && key) {
-    w.inverted = !w.inverted;
-    try { write(t[1],defs,value.value,w,key); }
-    finally { w.inverted = !w.inverted; }
-    return;
-  }
-  if (op === 18) {
-    if (!Array.isArray(value) || value.length !== t[1].length) throw new TypeError('tuple arity');
-    for (let i = 0; i < t[1].length; i++) write(t[1][i],defs,value[i],w,key);
-    return;
-  }
-  const d = defs[t[1]];
-  if (d.kind === 2) { write(d.body,defs,value,w,key); return; }
-  if (d.kind === 0) { for (const field of d.body) if (!field.removed) write(field.type,defs,value[field.name],w,key); return; }
-  const name = value?.tag;
-  for (let tag = 0; tag < d.body.length; tag++) {
-    const variant = d.body[tag];
-    if (variant.removed || variant.name !== name) continue;
-    w.count(tag);
-    const fields = variant.fields;
-    if (fields.length === 1) write(fields[0],defs,value.value,w,key);
-    else if (fields.length > 1) {
-      const values = value.values;
-      if (!Array.isArray(values) || values.length !== fields.length) throw new TypeError('variant arity');
-      for (let i = 0; i < fields.length; i++) write(fields[i],defs,values[i],w,key);
-    }
-    return;
-  }
-  throw new TypeError('unknown variant');
+  return compile(root);
 }
 // One scratch writer per emitted module. A getter can reenter any codec, so a
 // writer belongs exclusively to the outer encode until it returns or throws.
 let spareWriter;
-function encodeValue(root, definitions, value, key) {
+function encodeValue(writeFn, value) {
   const w = spareWriter ?? new Writer();
   spareWriter = undefined;
   try {
-    write(root, definitions, value, w, key);
+    writeFn(value, w);
     return w.bytes.slice(0, w.size);
   } finally {
     w.size = 0;
@@ -510,8 +345,9 @@ function decodeValue(bytes, read, remaining, maxDepth) {
 }
 export function makeCodec(root, definitions = [], key = false) {
   const read = compileReader(root, definitions, key);
+  const writeFn = compileWriter(root, definitions, key);
   return Object.freeze({
-    encode(value) { return encodeValue(root, definitions, value, key); },
+    encode(value) { return encodeValue(writeFn, value); },
     decode(bytes) { return decodeValue(bytes, read); }
   });
 }
@@ -529,7 +365,7 @@ export function planArguments(parameters, values, {maxBytes, maxNodes, maxDepth}
     throw new RangeError('invalid compute codec limit');
   }
   const plan = new FixedPlan(maxBytes, maxNodes, maxDepth);
-  parameters.forEach(({root, definitions}, i) => write(root, definitions, values[i], plan, false));
+  parameters.forEach(({root, definitions}, i) => compileWriter(root, definitions, false, true)(values[i], plan));
   return Object.freeze({size: plan.size, writeInto: bytes => plan.writeInto(bytes)});
 }
 export const values = Object.freeze(Object.fromEntries(['unit','bool','char','u8','u16','u32','u64','i8','i16','i32','i64','f32','f64','string'].map((name,op) => [name,makeCodec([op])]).concat([['bytes',makeCodec([14,[3]])]])));

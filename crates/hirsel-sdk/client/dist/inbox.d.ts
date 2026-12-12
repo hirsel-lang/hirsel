@@ -6,6 +6,7 @@ type Batch = Extract<Frame, {
 interface Receive {
     schedule: (drain: () => void | Promise<void>) => void;
     frame: (frame: Frame) => void | Promise<void>;
+    credit?: (epoch: bigint, calls: bigint, byteCount: bigint, shareCalls: number, shareBytes: bigint) => boolean;
     settle: (frames: readonly Batch[]) => void | Promise<void>;
     invalid: () => void | Promise<void>;
     capacity: (bytes: bigint) => void;
@@ -13,6 +14,7 @@ interface Receive {
 export declare class Inbox {
     private tail?;
     private buffered;
+    private bufferedNum;
     private endedAttempt?;
     private activePool?;
     seal(): void;

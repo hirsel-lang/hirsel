@@ -49,10 +49,13 @@ export declare class PublicationDriver {
     private deliveryPoolUsed;
     private readonly completions;
     private readonly batchEnds;
+    private readonly scratchFrameCosts;
     private readonly seen;
     private adjacentEpoch;
+    private adjacentIndex;
     private pendingVersion?;
     private pendingFrame?;
+    private pendingBytes?;
     private version?;
     private terminal;
     private cleared;

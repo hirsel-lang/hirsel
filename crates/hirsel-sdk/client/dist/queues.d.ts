@@ -1,6 +1,6 @@
 import { Fifo } from './fifo.js';
 import { Deadlines } from './deadlines.js';
-import type { Clock } from './browser.js';
+import { type Clock } from './browser.js';
 import type { KernelEvent, Transition } from './kernel.js';
 import { type Binding, type Lane, type QueuedCall, type Waiter } from './lanes.js';
 import type { Outcome } from './outcome.js';
@@ -30,6 +30,7 @@ export interface Queue {
     records: number;
     ownKey?: string;
     lane?: Lane;
+    claim?: unknown;
 }
 export interface Settlement {
     readonly edits: QueueEdits;
@@ -52,7 +53,8 @@ interface Host {
     patch(streams: StreamEdits, queue: QueueEdits): true | Promise<boolean>;
     admitMemory(records: readonly Stored[], slots: (MemorySlot | undefined)[], count?: number): true | undefined;
     admitMemoryLocked(records: readonly Stored[], slots: (MemorySlot | undefined)[], count: number): true | undefined;
-    noteSent?(intent: bigint, position: bigint): void;
+    admitMemoryOneLocked(record: Stored): MemorySlot | undefined;
+    noteSent?(intent: bigint, position: bigint, row?: PendingIntent): void;
     reduce(event: KernelEvent): Transition;
     record(delivery: {
         fate: Fate;
@@ -71,18 +73,37 @@ export declare class Queues {
     private readonly host;
     private readonly own;
     private readonly held;
+    private readonly heldList;
+    private defaultQueue?;
     private readonly byKey;
     private readonly byIntent;
+    private hasSingleIntent;
+    private singleIntentKey;
+    private singleIntentItem?;
     private readonly scratchActive;
     private readonly scratchRecords;
     private readonly scratchSlots;
+    private readonly storeQueues;
+    private readonly storeItems;
+    private storeHead;
+    private storeTail;
     private spareItems?;
-    private submitting?;
+    private submitQueue?;
+    private submitItems?;
+    private submitReceipt?;
+    private readonly isDefaultClock;
     readonly deadlines: Deadlines;
     constructor(host: Host);
-    owned(): Iterable<Queue>;
+    private addHeld;
+    private removeHeld;
+    owned(): readonly Queue[];
     get width(): number;
     tokenBytes(key: string): Uint8Array;
+    private readonly drainStore;
+    private addIntent;
+    private getIntent;
+    private deleteIntent;
+    private allIntents;
     submit(call: QueuedCall, key: string, order: bigint, deadlineMs: number | undefined, signal: AbortSignal | undefined): Promise<void>;
     sealSubmissions(): void;
     private finishStore;
@@ -93,6 +114,7 @@ export declare class Queues {
     private watch;
     adopt(state: Installation, leased: ReadonlySet<string>): Promise<Adopted>;
     private pendingIntent;
+    dispatchedOne(item: Item): void;
     dispatched(items: readonly Item[], count?: number): void;
     attach(lane: Lane): boolean;
     waitingCalls(calls?: Fifo<QueuedCall>): QueuedCall[];

@@ -23,14 +23,13 @@ export interface QueuedCall extends Waiter {
   want: Want; args: Uint8Array; binding?: Binding; http?: HttpRequest;
   // A stored intent: its queue item, optional string key for legacy streams, and whether a returned Result carries `Error`.
   slotIndex?: number; alarmAt?: number; alarmIndex?: number;
-  queue?: string; queueItem?: import('./queues.js').Item; failed?: (bytes: Uint8Array) => boolean;
+  queue?: string; queueItem?: import('./queues.js').Item; pendingRow?: PendingIntent; failed?: (bytes: Uint8Array) => boolean;
 }
 function domainError(value: unknown): boolean {
   return value !== null && typeof value === 'object' && 'tag' in value && value.tag === 'Error';
 }
-
-// A retained answer keeps only its decoded value.
-function domainStatus<R>(decoded: {value?: R}): () => boolean { return () => domainError(decoded.value); }
+const noError = () => false;
+const yesError = () => true;
 
 // The validation pass and the completion read the same decoded value. The
 // bytes remain owned by this call through validation and publication.
@@ -38,25 +37,38 @@ export class TypedCall<R> implements QueuedCall {
   readonly want: Want;
   readonly args: Uint8Array;
   readonly order: bigint;
+  readonly pendingRow: PendingIntent;
   readonly answer: PendingCall<Outcome<R>>;
+  slotIndex?: number = undefined;
+  alarmAt?: number = undefined;
+  alarmIndex?: number = undefined;
+  deadlineAt?: number = undefined;
+  queue?: string = undefined;
+  queueItem?: import('./queues.js').Item = undefined;
   private accept!: (outcome: Outcome<R>) => void;
   reject!: (error: unknown) => void;
-  private bytes?: Uint8Array;
-  private readonly decoded: {value?: R} = {};
+  private bytes?: Uint8Array = undefined;
+  private decodedValue?: R = undefined;
 
   constructor(readonly intent: bigint, row: PendingIntent, readonly binding: Binding | undefined,
     readonly http: HttpRequest | undefined, private readonly decode: (bytes: Uint8Array) => R) {
     this.want = row.entry;
     this.args = row.arguments;
     this.order = row.order;
+    this.pendingRow = row;
     const answer = new Promise<Outcome<R>>((ok, fail) => { this.accept = ok; this.reject = fail; }) as PendingCall<Outcome<R>> & {intent: bigint; domainError: () => boolean};
     answer.intent = intent;
-    answer.domainError = domainStatus(this.decoded);
+    answer.domainError = noError;
     this.answer = answer;
   }
   private read(bytes: Uint8Array): R {
-    if (this.bytes !== bytes) { this.decoded.value = this.decode(bytes); this.bytes = bytes; }
-    return this.decoded.value!;
+    if (this.bytes !== bytes) {
+      const value = this.decode(bytes);
+      this.decodedValue = value;
+      this.bytes = bytes;
+      if (domainError(value)) (this.answer as {domainError: () => boolean}).domainError = yesError;
+    }
+    return this.decodedValue!;
   }
   validate(bytes: Uint8Array): void { if (!this.http) this.read(bytes); }
   failed(bytes: Uint8Array): boolean { return domainError(this.read(bytes)); }
@@ -65,6 +77,7 @@ export class TypedCall<R> implements QueuedCall {
       if (outcome.tag === 'Returned') {
         const value = this.read(outcome.value);
         this.bytes = undefined;
+        this.decodedValue = undefined;
         this.accept({tag: 'Returned', value});
       } else {
         this.accept(outcome);
@@ -133,6 +146,10 @@ export const unrecovered = (w: Want) => w.recovery.tag === 'Some' && w.recovery.
 export const callSize = (call: QueuedCall, frameMax: number) => unrecovered(call.want) ? localItemBytes(call.args, frameMax) : callItemBytes(call.args, frameMax);
 
 export function callDemandInto(out: WindowWant, pending: PendingLanes, lanes: ReadonlyMap<number, Lane>, local: ReadonlyMap<bigint, QueuedCall>, queue: {readonly size: number; [Symbol.iterator](): IterableIterator<QueuedCall>}): WindowWant {
+  if (pending.wireCalls === 0 && pending.unsent === 0 && local.size === 0 && queue.size === 0) {
+    out.calls = 0; out.byte_count = 0n; out.head_bytes = 0;
+    return out;
+  }
   let calls = pending.wireCalls, bytes = pending.wireBytes, head = 0;
   if (pending.unsent) for (const lane of lanes.values()) {
     const row = lane.record.pending;

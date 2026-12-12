@@ -33,6 +33,8 @@ export declare abstract class Session {
     protected readonly httpAuthority: HttpAuthority;
     protected caller: Caller | null;
     protected lanes: Map<number, Lane>;
+    protected readonly lanesList: Lane[];
+    protected lanesEpoch: number;
     protected readonly streams: LeasedStreams;
     protected readonly pendingLanes: PendingLanes;
     protected nextLane: number;
@@ -50,9 +52,11 @@ export declare abstract class Session {
     protected readonly callWriter: CallWriter;
     protected readonly plainReduce: boolean;
     private readonly workFns;
+    private readonly workPromises;
     private readonly workResolves;
     private readonly workRejects;
     private workHead;
+    private workTail;
     private workRunning;
     private workScheduled;
     protected pumpQueued: boolean;
@@ -78,6 +82,7 @@ export declare abstract class Session {
     protected ready: Promise<void>;
     protected constructor(options: Options, state: Installation, wants: Want[], bindingFor: FindBinding, leased: readonly Leased[], settings: BoundSettings, opened: KernelState);
     protected addLeased(stream: string, record: StreamRecord, lease: Lease, binding?: Binding): Lane;
+    protected removeLeased(lane: Lane): void;
     protected watchLease(lane: Lane, lease: Lease): void;
     whenReady(): Promise<void>;
     get roundTrip(): import('./round-trip.js').RoundTrip | undefined;
@@ -110,6 +115,7 @@ export declare abstract class Session {
     private releaseMemoryLedger;
     protected admitMemory(records: readonly Stored[], slots: (MemorySlot | undefined)[], count?: number): true | undefined;
     protected admitMemoryLocked(records: readonly Stored[], slots: (MemorySlot | undefined)[], count: number): true | undefined;
+    protected admitMemoryOneLocked(record: Stored): MemorySlot | undefined;
     private publishVersion;
     private installationFenced;
     protected installationLock<T>(fn: () => Promise<T>): Promise<T>;
@@ -124,6 +130,7 @@ export declare abstract class Session {
     protected request(request: DriverRequest): bigint;
     protected writeRaw(bytes: Uint8Array, epoch: number): void;
     protected sendOrdered(scratch: OrderedFrameScratch, count: number, cursorCount: number): void;
+    protected sendOrderedOne(handle: bigint, epoch: bigint, key: Uint8Array, position: bigint, slot: number, deadline: number, arg: Uint8Array, once: boolean, cursors: readonly import('./protocol/frame.js').SettledCursor[], cursorCount: number): void;
     protected writeFrame(frame: Frame, epoch: number, operation?: bigint): void;
     protected writeStorage(state: Installation): Promise<void>;
     protected patchStorage(patch: StreamEdits, queue?: QueueEdits): true | Promise<boolean>;

@@ -99,8 +99,21 @@ export class LinkProbe {
      * @returns {boolean}
      */
     receive(data) {
-        const bytes = data instanceof ArrayBuffer ? new Uint8Array(data) : data;
-        if (!(bytes instanceof Uint8Array) || bytes.byteLength !== 12)
+        /**
+         * @type {Uint8Array}
+         */
+        let bytes;
+        if (data instanceof ArrayBuffer) {
+            if (data.byteLength !== 12)
+                return false;
+            bytes = new Uint8Array(data);
+        }
+        else if (data instanceof Uint8Array) {
+            if (data.byteLength !== 12)
+                return false;
+            bytes = data;
+        }
+        else
             return false;
         const nowUs = this.nowUs();
         /**

@@ -55,8 +55,14 @@ export class LinkProbe {
   // True when `data` is this probe's business: a Pong, which no other reader sees. The
   // arrival is read here, on the socket's own event, ahead of the client's queued work.
   receive(data: unknown): boolean {
-    const bytes = data instanceof ArrayBuffer ? new Uint8Array(data) : data;
-    if (!(bytes instanceof Uint8Array) || bytes.byteLength !== 12) return false;
+    let bytes: Uint8Array;
+    if (data instanceof ArrayBuffer) {
+      if (data.byteLength !== 12) return false;
+      bytes = new Uint8Array(data);
+    } else if (data instanceof Uint8Array) {
+      if (data.byteLength !== 12) return false;
+      bytes = data;
+    } else return false;
     const nowUs = this.nowUs();
     let frame: Frame;
     try { frame = this.codec.decode(bytes); } catch { return false; }

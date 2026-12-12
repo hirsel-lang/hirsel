@@ -9,9 +9,20 @@
 export function equal(a, b) {
     if (a === b)
         return true;
-    if (a.length !== b.length)
+    const len = a.length;
+    if (len !== b.length)
         return false;
-    for (let i = 0; i < a.length; i++)
+    if (len === 0)
+        return true;
+    if (a[0] !== b[0] || a[len - 1] !== b[len - 1])
+        return false;
+    let i = 1;
+    const end = len - 4;
+    for (; i <= end; i += 4) {
+        if (a[i] !== b[i] || a[i + 1] !== b[i + 1] || a[i + 2] !== b[i + 2] || a[i + 3] !== b[i + 3])
+            return false;
+    }
+    for (; i < len - 1; i++)
         if (a[i] !== b[i])
             return false;
     return true;
@@ -23,36 +34,65 @@ export const copyWant = (/**
 (w) => ({ identity: new Uint8Array(w.identity), args_fp: w.args_fp, result_fp: w.result_fp,
     recovery: w.recovery.tag === 'Some' ? { tag: 'Some', value: { tag: w.recovery.value.tag } } : { tag: 'None' } }));
 /**
+ * @param {Want} entry
+ * @param {Want} want
+ * @returns {boolean}
+ */
+function matchesWant(entry, want) {
+    return entry.result_fp === want.result_fp && (entry.recovery.tag === 'None'
+        ? want.recovery.tag === 'None'
+        : want.recovery.tag === 'Some' && entry.recovery.value.tag === want.recovery.value.tag)
+        && equal(entry.identity, want.identity);
+}
+/**
  * @param {readonly Want[]} wants
  */
 export function indexWants(wants) {
-    const argumentsByFingerprint = (/**
-     * @type {Map<bigint, Map<bigint, number[]>>}
+    const byArgs = (/**
+     * @type {Map<bigint, number | number[]>}
      */
     (new Map()));
-    for (const [slot, want] of wants.entries()) {
-        let results = argumentsByFingerprint.get(want.args_fp);
-        if (!results)
-            argumentsByFingerprint.set(want.args_fp, results = new Map());
-        let slots = results.get(want.result_fp);
-        if (!slots)
-            results.set(want.result_fp, slots = []);
-        slots.push(slot);
+    for (let slot = 0; slot < wants.length; slot++) {
+        const fp = wants[slot].args_fp;
+        const existing = byArgs.get(fp);
+        if (existing === undefined)
+            byArgs.set(fp, slot);
+        else if (typeof existing === 'number')
+            byArgs.set(fp, [existing, slot]);
+        else
+            existing.push(slot);
     }
+    let lastSlot = -1;
+    /**
+     * @type {Want | undefined}
+     */
+    let lastEntry;
     // Different entries can have the same argument and result types.
     return (/**
      * @param {Want} want
      * @returns {number | undefined}
      */
     (want) => {
-        const slots = argumentsByFingerprint.get(want.args_fp)?.get(want.result_fp);
-        if (!slots)
+        if (lastEntry !== undefined && lastEntry.args_fp === want.args_fp && matchesWant(lastEntry, want)) {
+            return lastSlot;
+        }
+        const found = byArgs.get(want.args_fp);
+        if (found === undefined)
             return undefined;
-        for (let i = 0; i < slots.length; i++) {
-            const slot = slots[i], entry = wants[slot];
-            if (equal(entry.identity, want.identity) && (entry.recovery.tag === 'None'
-                ? want.recovery.tag === 'None'
-                : want.recovery.tag === 'Some' && entry.recovery.value.tag === want.recovery.value.tag)) {
+        if (typeof found === 'number') {
+            const entry = wants[found];
+            if (matchesWant(entry, want)) {
+                lastSlot = found;
+                lastEntry = entry;
+                return found;
+            }
+            return undefined;
+        }
+        for (let i = 0; i < found.length; i++) {
+            const slot = found[i], entry = wants[slot];
+            if (matchesWant(entry, want)) {
+                lastSlot = slot;
+                lastEntry = entry;
                 return slot;
             }
         }

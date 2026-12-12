@@ -98,10 +98,11 @@ class FramePool {
   }
 }
 
-type Incoming = {attempt: number; data: unknown[]; bytes: bigint; pool: FramePool; drain(): void | Promise<void>};
+type Incoming = {attempt: number; data: unknown[]; bytes: bigint; bytesNum: number; pool: FramePool; drain(): void | Promise<void>};
 interface Receive {
   schedule: (drain: () => void | Promise<void>) => void;
   frame: (frame: Frame) => void | Promise<void>;
+  credit?: (epoch: bigint, calls: bigint, byteCount: bigint, shareCalls: number, shareBytes: bigint) => boolean;
   settle: (frames: readonly Batch[]) => void | Promise<void>;
   invalid: () => void | Promise<void>;
   capacity: (bytes: bigint) => void;
@@ -117,10 +118,12 @@ function readU32(b: Uint8Array, at: number): number {
   return (b[at] | (b[at + 1] << 8) | (b[at + 2] << 16) | (b[at + 3] << 24)) >>> 0;
 }
 
+const smallBigInts = [0n, 1n, 2n, 3n, 4n, 5n, 6n, 7n];
+
 function readU64(b: Uint8Array, at: number): bigint {
   const lo = (b[at] | (b[at + 1] << 8) | (b[at + 2] << 16) | (b[at + 3] << 24)) >>> 0;
   const hi = (b[at + 4] | (b[at + 5] << 8) | (b[at + 6] << 16) | (b[at + 7] << 24)) >>> 0;
-  return hi === 0 ? BigInt(lo) : (BigInt(hi) << 32n) | BigInt(lo);
+  return hi === 0 ? (lo < 8 ? smallBigInts[lo] : BigInt(lo)) : (BigInt(hi) << 32n) | BigInt(lo);
 }
 
 function copyPayload(bytes: Uint8Array, start: number, length: number): Uint8Array {
@@ -144,8 +147,33 @@ function decodeReplyBatch(bytes: Uint8Array, pool: FramePool): Batch | undefined
   const count = legacy || readU32(bytes, 36), header = legacy ? 32 : 44;
   let at = legacy ? 32 : 40;
   if (!count || count > (limit - at) / header) return;
+  let scan: number;
+  if (count === 1 && !legacy) {
+    if (readU32(bytes, 72) !== 0 || readU32(bytes, 76) !== 0) return;
+    const length = readU32(bytes, 80);
+    scan = 84 + length;
+    if (scan > limit) return;
+    const creditTag = readU32(bytes, scan);
+    if (!((creditTag === 0 && scan + 4 === bytes.byteLength) || (creditTag === 1 && scan + 32 === bytes.byteLength))) return;
+    const slot = pool.takeBatch(), {values} = slot.frame;
+    const outcome: ReturnedOutcome = {tag: 'Returned', value: copyPayload(bytes, 84, length)};
+    values[6].push(pool.takeOrdered(readU64(bytes, 40), readU64(bytes, 48), readU64(bytes, 56), readU64(bytes, 64), outcome));
+    values[0] = readU64(bytes, 4);
+    values[1] = by === 0 ? holderServer : readerServer;
+    values[2] = readU64(bytes, 16);
+    if (creditTag === 0) values[7] = noCredit;
+    else {
+      const grant = slot.credit.value;
+      grant.calls = readU64(bytes, scan + 4);
+      grant.byte_count = readU64(bytes, scan + 12);
+      grant.share_calls = readU32(bytes, scan + 20);
+      grant.share_bytes = readU64(bytes, scan + 24);
+      values[7] = slot.credit;
+    }
+    return slot.frame;
+  }
   // Validate the full reply span before acquiring pooled shells or copying payloads.
-  let scan = at;
+  scan = at;
   for (let i = 0; i < count; i++) {
     if (scan > limit - header || readU32(bytes, scan + header - 8) !== 0) return;
     if (!legacy && readU32(bytes, scan + 32) !== 0) return;
@@ -192,10 +220,34 @@ function decodeCredit(bytes: Uint8Array, pool: FramePool): CreditFrame | undefin
   return pool.takeCredit(readU64(bytes, 4), readU64(bytes, 12), readU64(bytes, 20), readU32(bytes, 28), readU64(bytes, 32));
 }
 
+function isAdjacentBatch(frame: Batch): boolean {
+  const values = frame.values;
+  if (values[3].length !== 0 || values[5].length !== 0) return false;
+  const ordered = values[6];
+  if (ordered.length > 0) {
+    if (values[4].length !== 0) return false;
+    for (let i = 0; i < ordered.length; i++) {
+      const result = ordered[i].result;
+      if (result.tag !== 'Decided' || (result.value.tag !== 'Returned' && result.value.tag !== 'Failed')) return false;
+    }
+    return true;
+  }
+  const done = values[4];
+  if (done.length === 0) return false;
+  for (let i = 0; i < done.length; i++) {
+    const tag = done[i].outcome.tag;
+    if (tag !== 'Returned' && tag !== 'Failed') return false;
+  }
+  return true;
+}
+
+const maxSafeLimit = BigInt(Number.MAX_SAFE_INTEGER);
+
 // A host command seals the current read-ahead group.
 export class Inbox {
   private tail?: Incoming;
   private buffered = 0n;
+  private bufferedNum = 0;
   private endedAttempt?: number;
   private activePool?: FramePool;
 
@@ -203,22 +255,24 @@ export class Inbox {
 
   receiver(attempt: number, codec: Codec<Frame>, limit: bigint, receive: Receive): ({data}: {data: unknown}) => void {
     let spare: Incoming | undefined;
+    const fastLimit = limit <= maxSafeLimit ? Number(limit) : -1;
     const group = (): Incoming => {
       const data: unknown[] = [], adjacent: Batch[] = [], pool = new FramePool();
-      const batch: Incoming = {attempt, data, bytes: 0n, pool, drain: () => {
+      const finish = () => {
+        if (fastLimit >= 0) this.bufferedNum -= batch.bytesNum;
+        else this.buffered -= batch.bytes;
+        data.length = adjacent.length = 0;
+        pool.release();
+        if (this.activePool === pool) this.activePool = undefined;
+        spare = batch;
+      };
+      const batch: Incoming = {attempt, data, bytes: 0n, bytesNum: 0, pool, drain: () => {
         if (this.tail === batch) this.seal();
-        const finish = () => {
-          this.buffered -= batch.bytes;
-          data.length = adjacent.length = 0;
-          pool.release();
-          if (this.activePool === pool) this.activePool = undefined;
-          spare = batch;
-        };
         if (this.endedAttempt === attempt) { finish(); return; }
         this.activePool = pool;
         try {
           const drained = this.drain(data, adjacent, codec, receive, 0, pool);
-          if (drained instanceof Promise) return drained.finally(finish);
+          if (drained !== undefined && drained instanceof Promise) return drained.finally(finish);
           finish();
         } catch (error) {
           finish();
@@ -230,7 +284,30 @@ export class Inbox {
     return ({data}) => {
       if (this.endedAttempt === attempt) return;
       const length = data instanceof ArrayBuffer || data instanceof Uint8Array ? data.byteLength : 0;
-      const bytes = BigInt(Math.max(1, length));
+      const byteCount = length > 0 ? length : 1;
+      if (fastLimit >= 0) {
+        const required = this.bufferedNum + byteCount;
+        if (required > fastLimit) {
+          this.endedAttempt = attempt;
+          this.seal();
+          receive.capacity(BigInt(required));
+          return;
+        }
+        this.bufferedNum = required;
+        if (this.tail?.attempt === attempt) {
+          this.tail.data.push(data);
+          this.tail.bytesNum += byteCount;
+          return;
+        }
+        const batch = spare ?? group();
+        spare = undefined;
+        batch.bytesNum = byteCount;
+        batch.data.push(data);
+        receive.schedule(batch.drain);
+        this.tail = batch;
+        return;
+      }
+      const bytes = BigInt(byteCount);
       const required = this.buffered + bytes;
       if (required > limit) {
         this.endedAttempt = attempt;
@@ -254,29 +331,71 @@ export class Inbox {
   }
 
   private drain(messages: unknown[], adjacent: Batch[], codec: Codec<Frame>, receive: Receive, start = 0, pool = this.activePool!): void | Promise<void> {
+    const native = codec === Frame;
+    const creditFast = native ? receive.credit : undefined;
     for (let i = start; i < messages.length; i++) {
       const message = messages[i];
-      let frame: Frame;
-      try {
-        if (!(message instanceof ArrayBuffer) && !(message instanceof Uint8Array)) throw new Error('binary Frame required');
-        const bytes = message instanceof Uint8Array ? message : new Uint8Array(message);
-        frame = (codec === Frame ? decodeReplyBatch(bytes, pool) ?? decodeCredit(bytes, pool) : undefined) ?? codec.decode(bytes);
-      } catch {
+      let bytes: Uint8Array;
+      if (message instanceof ArrayBuffer) bytes = new Uint8Array(message);
+      else if (message instanceof Uint8Array) bytes = message;
+      else {
         if (adjacent.length) {
           const settled = receive.settle(adjacent);
-          if (settled instanceof Promise) return settled.then(() => receive.invalid());
+          if (settled !== undefined && settled instanceof Promise) return settled.then(() => receive.invalid());
         }
         return receive.invalid();
       }
-      const ordered = frame.tag === 'Batch' && frame.values[6].length > 0;
-      if (frame.tag === 'Batch' && !frame.values[3].length && !frame.values[5].length && (ordered
-        ? !frame.values[4].length && frame.values[6].every(({result}) => result.tag === 'Decided' &&
-          (result.value.tag === 'Returned' || result.value.tag === 'Failed'))
-        : frame.values[4].length > 0 && frame.values[4].every(({outcome}) =>
-          outcome.tag === 'Returned' || outcome.tag === 'Failed'))) {
-        if (adjacent.length && ordered !== (adjacent[0].values[6].length > 0)) {
+      if (native) {
+        const reply = decodeReplyBatch(bytes, pool);
+        if (reply !== undefined) {
+          if (adjacent.length && (reply.values[6].length > 0) !== (adjacent[0].values[6].length > 0)) {
+            const settled = receive.settle(adjacent);
+            if (settled !== undefined && settled instanceof Promise) {
+              return settled.then(() => {
+                adjacent.length = 0;
+                adjacent.push(reply);
+                return this.drain(messages, adjacent, codec, receive, i + 1, pool);
+              });
+            }
+            adjacent.length = 0;
+          }
+          adjacent.push(reply);
+          continue;
+        }
+        if (creditFast && bytes.byteLength === 40 && bytes[0] === 13 && readU32(bytes, 0) === 13) {
+          if (adjacent.length) {
+            const settled = receive.settle(adjacent);
+            if (settled !== undefined && settled instanceof Promise) {
+              return settled.then(() => {
+                adjacent.length = 0;
+                if (!creditFast(readU64(bytes, 4), readU64(bytes, 12), readU64(bytes, 20), readU32(bytes, 28), readU64(bytes, 32))) {
+                  const handled = receive.frame(decodeCredit(bytes, pool)!);
+                  if (handled !== undefined && handled instanceof Promise) {
+                    return handled.then(() => this.drain(messages, adjacent, codec, receive, i + 1, pool));
+                  }
+                }
+                return this.drain(messages, adjacent, codec, receive, i + 1, pool);
+              });
+            }
+            adjacent.length = 0;
+          }
+          if (creditFast(readU64(bytes, 4), readU64(bytes, 12), readU64(bytes, 20), readU32(bytes, 28), readU64(bytes, 32))) continue;
+        }
+      }
+      let frame: Frame;
+      try {
+        frame = (native ? decodeCredit(bytes, pool) : undefined) ?? codec.decode(bytes);
+      } catch {
+        if (adjacent.length) {
           const settled = receive.settle(adjacent);
-          if (settled instanceof Promise) {
+          if (settled !== undefined && settled instanceof Promise) return settled.then(() => receive.invalid());
+        }
+        return receive.invalid();
+      }
+      if (frame.tag === 'Batch' && isAdjacentBatch(frame)) {
+        if (adjacent.length && (frame.values[6].length > 0) !== (adjacent[0].values[6].length > 0)) {
+          const settled = receive.settle(adjacent);
+          if (settled !== undefined && settled instanceof Promise) {
             return settled.then(() => {
               adjacent.length = 0;
               adjacent.push(frame);
@@ -289,11 +408,11 @@ export class Inbox {
       } else {
         if (adjacent.length) {
           const settled = receive.settle(adjacent);
-          if (settled instanceof Promise) {
+          if (settled !== undefined && settled instanceof Promise) {
             return settled.then(() => {
               adjacent.length = 0;
               const handled = receive.frame(frame);
-              return handled instanceof Promise
+              return handled !== undefined && handled instanceof Promise
                 ? handled.then(() => this.drain(messages, adjacent, codec, receive, i + 1, pool))
                 : this.drain(messages, adjacent, codec, receive, i + 1, pool);
             });
@@ -301,7 +420,7 @@ export class Inbox {
           adjacent.length = 0;
         }
         const handled = receive.frame(frame);
-        if (handled instanceof Promise) return handled.then(() => this.drain(messages, adjacent, codec, receive, i + 1, pool));
+        if (handled !== undefined && handled instanceof Promise) return handled.then(() => this.drain(messages, adjacent, codec, receive, i + 1, pool));
       }
     }
     if (adjacent.length) return receive.settle(adjacent);

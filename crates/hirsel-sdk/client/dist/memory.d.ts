@@ -1,4 +1,7 @@
 import { memoryLedger, patchMemory, readInstallationRows, runMemoryInstallation, tryMemoryLock, unlockMemoryLock, type Installation, type InstallationRows, type InstallationScope, type Lease, type MemoryLedger, type QueueEdits, type Storage, type StreamEdits } from './persistence.js';
+interface LockCell {
+    queue?: Array<() => void>;
+}
 export declare class MemoryStorage implements Storage {
     readonly version = 8;
     private installation;
@@ -6,16 +9,23 @@ export declare class MemoryStorage implements Storage {
     private readonly images;
     private index;
     private readonly ledgers;
+    private lastLedgerQueue?;
+    private lastLedger?;
     private extraQueue?;
     private ledgerEpoch;
+    private mutationEpoch;
+    private matchedCaller?;
     private isIntact?;
     private rows?;
     private deliveryCount;
     private deliveryNext;
+    private installLocked;
+    private installCell?;
     private readonly fastCell;
     private readonly ledgerApi;
     constructor();
     private unoverridden;
+    releaseLock(name: string, cell: LockCell): void;
     [tryMemoryLock](): boolean;
     [unlockMemoryLock](): void;
     [runMemoryInstallation]<T>(work: () => T | Promise<T>): {
@@ -31,19 +41,25 @@ export declare class MemoryStorage implements Storage {
     private commitPatch;
     private clearLedgers;
     private getLedger;
+    private deleteLedger;
     private findSlot;
     private findByKey;
     private noteDelivery;
     private dropDelivery;
     private scanNextDeliveryUnit;
+    private matchesBoundCaller;
     private ownedCaller;
     private putSlot;
     private setRow;
     private admitSlots;
+    private applyIssueOne;
     private applyIssue;
+    private applySettleOne;
     private applySettle;
+    private applyReceiptOne;
     private applyReceipt;
     image(key: string): Promise<Uint8Array | null>;
     putImage(key: string, snapshot: Uint8Array, bytesMax: number): Promise<void>;
     clearImages(): Promise<void>;
 }
+export {};
