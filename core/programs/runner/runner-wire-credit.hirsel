@@ -415,10 +415,11 @@ fn place_credit(
 
 // §3.1 "Idle floor": F = (1, f) with f = min(FLOOR_ITEM_BYTES, max), and
 // N_floor = min(⌊W.calls/2⌋, ⌊W.bytes/2f⌋, ⌊(W.bytes − max)/f⌋). `pool` is the backing
-// floors may reserve beside one largest item.
+// floors may reserve beside one largest logical item. The byte-window
+// reservation uses the largest backed inline item.
 fn credit_floor_setup(mut book: PlaceCredit, maximum: u64, pool: u64, idle_ns: u64) noalloc {
     let f = order.min(FLOOR_ITEM_BYTES, maximum)
-    if f == 0u64 {
+    if f == 0u64 || book.caller_max < 2u64 {
         return
     }
     book.floor_item = CreditAmount(calls: 1u64, byte_count: f)
@@ -1005,7 +1006,8 @@ fn credit_floor_admit(mut book: PlaceCredit) {
                 Some((_, least)) => held < least,
                 None => true,
             }
-            if fewer {
+            // Leave a slot for a FIFO head on another connection of this Caller.
+            if fewer && held < book.caller_max - 1u64 {
                 chosen = Some((list.len(kept), held))
             }
             list.push(mut kept, epoch)
@@ -1450,6 +1452,7 @@ type CreditHolder: send {
     age: u64,
     maximum: u64,
     unused: CreditAmount,
+    protected: CreditAmount,
     same_caller: bool,
 }
 
@@ -1466,22 +1469,34 @@ fn credit_reclaim_plans(
     if shortage == NO_RECLAIM {
         return take plans
     }
+    // A chunked head can span the whole window. Protect parked floor bytes
+    // in join order up to what fits beside that head. Its own unused credit
+    // already counts toward the head. Only a real forfeit frees any room.
+    let mut room = int.saturating_sub(book.limit.byte_count, int.widen(head.window.want.head_bytes))
     let mut holders: List[CreditHolder] = list.new()
     for epoch in book.orders {
         let Some(peer) = seat_value(book.peers, epoch) else {
             continue
         }
-        if !peer.live {
+        if !peer.live || epoch == oldest {
             continue
         }
         let unused = credit_left(peer.window.granted, peer.window.arrived)
-        if epoch == oldest || credit_gap(unused, credit_floor_of(book, peer)) == NO_CREDIT {
+        let mut protected = credit_floor_of(book, peer)
+        if peer.window.arrived == peer.window.returned {
+            protected.byte_count = order.min(protected.byte_count, room)
+            room -= order.min(unused.byte_count, protected.byte_count)
+        }
+        if credit_gap(unused, protected) == NO_CREDIT {
             continue
         }
         let same_caller = peer.caller == head.caller
         let published = latest.read(option.unwrap(seat_value(owners, epoch)).state)
         if published.reclaim_head == oldest {
-            let keep = credit_min(grant_share(published.grant), peer.window.share)
+            let keep = credit_max(
+                protected,
+                credit_min(grant_share(published.grant), peer.window.share),
+            )
             credit_reduce_shortage(
                 mut shortage,
                 same_caller,
@@ -1492,7 +1507,14 @@ fn credit_reclaim_plans(
         }
         list.push(
             mut holders,
-            CreditHolder(epoch, age: peer.fifo_age, maximum: peer.maximum, unused, same_caller),
+            CreditHolder(
+                epoch,
+                age: peer.fifo_age,
+                maximum: peer.maximum,
+                unused,
+                protected,
+                same_caller,
+            ),
         )
     }
     list.sort(
@@ -1516,14 +1538,13 @@ fn credit_reclaim_plans(
             Some(prior) => credit_min(prior, holder.unused),
             None => holder.unused,
         }
-        // Reclaim takes only unused credit above the holder's floor.
-        let spare = credit_gap(keep, credit_floor_of(book, peer))
+        let spare = credit_gap(keep, holder.protected)
         let requested = credit_request_return(spare, holder.same_caller, shortage, holder.maximum)
         if requested != NO_CREDIT {
             let advertised = credit_min(peer.window.share, credit_left(keep, requested))
             let expected = credit_left(keep, advertised)
             credit_reduce_shortage(mut shortage, holder.same_caller, expected, holder.maximum)
-            map.insert(mut plans, holder.epoch, advertised)
+            map.insert(mut plans, holder.epoch, credit_max(holder.protected, advertised))
         }
     }
     take plans
@@ -1541,13 +1562,7 @@ fn credit_publish_shares(book: PlaceCredit, owners: SeatTable[u64, CreditOwner],
         let Some(owner) = seat_value(owners, epoch) else {
             continue
         }
-        // No reduction advertises a holder less than its floor.
-        let keep = match option.copied(map.get(plans, epoch)) {
-            Some(
-                cap,
-            ) => credit_min(peer.window.share, credit_max(credit_floor_of(book, peer), cap)),
-            None => peer.window.share,
-        }
+        let keep = option.unwrap_or(option.copied(map.get(plans, epoch)), peer.window.share)
         publish_credit_share(owner, peer.window, keep, oldest, book.reclaiming_head)
     }
 }

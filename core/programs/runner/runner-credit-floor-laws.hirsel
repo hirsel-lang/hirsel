@@ -70,6 +70,215 @@ fn floor_law_share(book: PlaceCredit, epoch: u64) -> CreditAmount {
     option.unwrap(seat_value(book.peers, epoch)).window.share
 }
 
+// Exercise the actual Place window and Hello path. A synthetic floor_law_book
+// with an inline-item maximum misses the distinct multi-frame Welcome limit.
+fn floor_law_place(
+    tasks: Tasks,
+    clock: Clock,
+    to: Sender[ServeInput],
+    want: WindowWant,
+    caller_max: u64,
+) -> (WireShared[WireSession[()]], CreditEpoch, u64) {
+    let config = wire_defaults(1048576u64, std.http_origin.native_origin())
+    let mut shared = result
+        .unwrap(wire_shared(
+        tasks,
+        config,
+        clock,
+        8388608u64,
+        128u64,
+        operator.call_window(operator.defaults()),
+        to,
+        wire_allocator_at(w3c_registry(), 1048576u64, 1u64, None),
+    ))
+    let sample = StreamTime(
+        queue_limits: (64u64, 16777216u64),
+        now_ms: 0u64,
+        retention_ms: store.STREAM_RETENTION_MS,
+        stream_max: 4096u64,
+        caller_max,
+        position: store.Position(
+            store: store.StoreId(hi: 0u64, lo: 0u64),
+            branch: 0u32,
+            version: 0u64,
+        ),
+    )
+    let (wake, _): (Sender[WireEvent], Receiver[WireEvent]) = channel.new(16u64)
+    let (
+        take lease,
+        maximum,
+    ) = result
+        .unwrap(shared_join(
+        mut shared,
+        CreditOwner(state: new_credit_update(), wake: wire_port(take wake)),
+        store.Caller(issuer: 1u8, subject: b"writer"),
+        want,
+        one_reply_bound(DEFAULT_REPLY_MAX),
+        sample,
+    ))
+    (take shared, take lease, maximum)
+}
+
+fn floor_law_grant(owners: SeatTable[u64, CreditOwner], epoch: u64) -> CallCredit {
+    latest.read(option.unwrap(seat_value(owners, epoch)).state).grant
+}
+
+@test
+fn wire_floor_warm_calls_need_no_window(tasks: Tasks, clock: Clock) -> Result[(), String] waits {
+    let size = 326u64
+    let want = floor_law_want(size)
+    let (to, events): (Sender[ServeInput], Receiver[ServeInput]) = channel.new(8u64)
+    let (take place, lease, maximum) = floor_law_place(tasks, clock, to, want, 256u64)
+    let mut shared = take place
+    let epoch = lease.epoch
+    let mut client = wire_client.ClientWindow(
+        epoch,
+        grant: floor_law_grant(shared.owners, epoch),
+        frame_max: int.narrow(shared.frame_max),
+        item_max: int.narrow(maximum),
+        argument_max: 1048576u32,
+        spent_calls: 0u64,
+        spent_bytes: 0u64,
+        reported: want,
+    )
+    let mut arguments: Map[u64, HeldArgument] = map.new()
+    let mut draining: Map[u64, (u32, u32)] = map.new()
+    let handles: Map[StreamId, WireQueueHandle] = map.new()
+    let trailer: Option[Bytes] = Some(list.filled(digest_trailer_bytes(1u64), 0u8))
+    // Withdraw the initial Hello demand once, just as the client does before its first Call.
+    let idle = wire_client.report_window(mut client, wire_idle_want(), want)
+    let Ok(
+        Some(Fragment),
+    ) = shared_message(
+        mut shared,
+        link_law_frame(idle),
+        Some(b""),
+        0u64,
+        epoch,
+        mut arguments,
+        mut draining,
+        handles,
+        maximum,
+    ) else {
+        return Error("initial Window refused")
+    }
+    for i in 0u64 .. 8u64 {
+        if !wire_client.can_send(client, size)
+            || wire_client.window_news(client, wire_idle_want(), want) {
+            return Error("write \(i) needs a Window before Call")
+        }
+        let call = inline_local(LocalItem(
+            id: i,
+            slot: 0u32,
+            deadline_ms: 1000u32,
+            arg: list.filled(size - LOCAL_ITEM_HEADER_BYTES, 0u8),
+            trace: None,
+        ))
+        let payload = link_law_frame(Call([take call], list.new()))
+        client.spent_calls += 1u64
+        client.spent_bytes += size
+        let Ok(
+            Some(Decoded(Call(..), _, take parts, _)),
+        ) = shared_message(
+            mut shared,
+            payload,
+            trailer,
+            i,
+            epoch,
+            mut arguments,
+            mut draining,
+            handles,
+            maximum,
+        ) else {
+            return Error("funded Call refused")
+        }
+        // The refill must already be published while both halves still hold the call.
+        wire_client.grant(mut client, epoch, floor_law_grant(shared.owners, epoch))
+        if !wire_client.can_send(client, size) {
+            return Error("no refill before reply, next write needs Window and Credit")
+        }
+        assert(credit_available(shared.ledger, epoch) == floor_law_item(FLOOR_ITEM_BYTES))
+        drop(take parts)
+        while shared.ledger.held.calls > 1u64 {
+            let Ok(CreditsBack(take batch)) = channel.receive(events) else {
+                return Error("credit return relay stopped")
+            }
+            shared_released(mut shared, take batch)
+        }
+        assert(shared.ledger.held == floor_law_item(FLOOR_ITEM_BYTES))
+    }
+    assert(shared.ledger.floor_cap == 96u64 && maximum == 786432u64)
+    Ok(())
+}
+
+@test
+fn wire_floor_exhaustion_and_chunked_head(tasks: Tasks, clock: Clock) -> Result[(), String] waits {
+    let size = 16384u64
+    let (to, _events): (Sender[ServeInput], Receiver[ServeInput]) = channel.new(8u64)
+    let (take place, lease, maximum) = floor_law_place(tasks, clock, to, floor_law_want(size), 2u64)
+    let mut shared = take place
+    let first = lease.epoch
+    assert(floor_law_send(mut shared.ledger, first, size, 1u64))
+    floor_law_finish(mut shared.ledger, first, size, 2u64)
+    let floor = floor_law_item(FLOOR_ITEM_BYTES)
+    if credit_available(shared.ledger, first) != floor {
+        return Error("missing floor after 16 KiB item")
+    }
+    assert(!credit_arrived(mut shared.ledger, first, floor_law_item(size)))
+    // The same Caller must retain one stream slot for another FIFO head.
+    let mut key: Bytes = list.new()
+    result.unwrap(caller_key(store.Caller(issuer: 1u8, subject: b"writer"), mut key))
+    let second = credit_join(
+        mut shared.ledger,
+        take key,
+        floor_law_want(size),
+        one_reply_bound(DEFAULT_REPLY_MAX),
+    )
+    let _ = credit_raises(mut shared.ledger)
+    assert(floor_law_send(mut shared.ledger, second, size, 3u64))
+    floor_law_finish(mut shared.ledger, second, size, 4u64)
+    assert(shared.ledger.floors == 1u64 && shared.ledger.held == floor)
+    // Fill the rest of the window. An additional byte, or a second call,
+    // cannot be spent. An arriving full-window head must wait for real returns.
+    let rest = maximum - FLOOR_ITEM_BYTES
+    let busy = credit_join(
+        mut shared.ledger,
+        b"busy",
+        floor_law_want(rest),
+        one_reply_bound(DEFAULT_REPLY_MAX),
+    )
+    let _ = credit_raises(mut shared.ledger)
+    assert(shared.ledger.held.byte_count == maximum)
+    assert(!credit_arrived(mut shared.ledger, busy, floor_law_item(rest + 1u64)))
+    assert(!credit_arrived(mut shared.ledger, busy, CreditAmount(calls: 2u64, byte_count: rest)))
+    assert(floor_law_send(mut shared.ledger, busy, rest, 5u64))
+    let head = credit_join(
+        mut shared.ledger,
+        b"head",
+        floor_law_want(maximum),
+        one_reply_bound(DEFAULT_REPLY_MAX),
+    )
+    let _ = credit_publish_raises(mut shared.ledger, shared.owners, true)
+    assert(credit_available(shared.ledger, head) == NO_CREDIT)
+    credit_finished(mut shared.ledger, busy, floor_law_item(rest), DEFAULT_REPLY_MAX)
+    let _ = credit_publish_raises(mut shared.ledger, shared.owners, true)
+    assert(credit_available(shared.ledger, head) == NO_CREDIT && shared.ledger.held == floor)
+    let grant = floor_law_grant(shared.owners, first)
+    if grant.share_bytes != 0u64 {
+        return Error("a parked floor stranded the largest legal chunked head")
+    }
+    let spent = CreditAmount(calls: grant.calls, byte_count: grant.byte_count)
+    assert(credit_window_update(mut shared.ledger, first, spent, wire_idle_want()) != InvalidWindow)
+    let _ = credit_publish_raises(mut shared.ledger, shared.owners, true)
+    assert(credit_available(shared.ledger, head) == floor_law_item(maximum))
+    assert(shared.ledger.held.byte_count == maximum && credit_window_balanced(shared.ledger))
+    for epoch in [first, second, busy, head] {
+        credit_leave(mut shared.ledger, epoch)
+    }
+    assert(shared.ledger.held == NO_CREDIT && shared.ledger.backing == 0u64)
+    Ok(())
+}
+
 /// Refreshing a lone holder's reclaim deadline leaves its charge constant.
 @test
 fn floor_refresh_retains_no_additional_charge() -> Result[(), String] {
