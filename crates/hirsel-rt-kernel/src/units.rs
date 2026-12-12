@@ -627,11 +627,16 @@ fn yield_unit_if_needed() {
         let Some(private) = p.work.private(ix) else {
             return Some(false);
         };
-        let has_private = !private.load(Ordering::Relaxed).is_null();
+        // SAFETY: called on the unit's own stack while it runs.
+        let turn = unsafe { &*turn_ptr.cast::<WorkerTurn>() };
+        let mut has_private = !private.load(Ordering::Relaxed).is_null();
+        let mut sampled_now = None;
         if p.work.queued(Ordering::Relaxed) == 0 && !has_private {
-            return None;
+            let sample = poll::poll_slice_if_due(p, ix, turn, private)?;
+            has_private = !private.load(Ordering::Relaxed).is_null();
+            sampled_now = Some(sample);
         }
-        let mut t = turn_now();
+        let mut t = sampled_now.unwrap_or_else(turn_now);
         // Past the grace, a woken unit goes where an idle, searching, or unspawned
         // worker can take it. With none, it stays first in line for this worker.
         let free = p.nsleep.load(Ordering::SeqCst) + p.searching.load(Ordering::SeqCst) > 0
@@ -659,8 +664,6 @@ fn yield_unit_if_needed() {
         if free && p.work.queued(Ordering::Relaxed) > 0 {
             notify_worker(p, 0, None);
         }
-        // SAFETY: called on the unit's own stack while it runs.
-        let turn = unsafe { &*turn_ptr.cast::<WorkerTurn>() };
         // A turn that started without competition did not claim a timed slice.
         // If work has arrived since then, yield at this checkpoint.
         if turn
@@ -746,22 +749,6 @@ fn wake_id(id: u32) {
     wake_unit(UnitKey::new(id, 0));
 }
 
-/// The running unit and the slot its registrations go to, for the slot
-/// pollers' tags: this thread's slot.
-pub fn here() -> Option<hirsel_rt_reactor::Here> {
-    let (slot, unit_ptr, _) = crate::worker_tls::unit_turn_snapshot();
-    if unit_ptr.is_null() {
-        return None;
-    }
-    // This callback runs before the registry can add a descriptor.
-    with_pool(|p| p.net_used.store(true, Ordering::Relaxed));
-    Some(hirsel_rt_reactor::Here {
-        // SAFETY: a live unit record.
-        unit: unsafe { (*unit_ptr.cast::<Unit>()).id() },
-        slot,
-    })
-}
-
 fn enqueue(p: &Pool, u: &Unit) {
     #[cfg(feature = "sim-world")]
     if crate::sim_hooks::is_active() {
@@ -812,8 +799,8 @@ pub fn in_unit() -> bool {
 #[path = "units_poll.rs"]
 pub mod poll;
 pub(crate) use hooks::{has_xready, take_xready};
-pub use poll::wake_slot;
-use poll::{check_slot, notify_worker, park_slot};
+use poll::{check_slot, has_poll_sources, notify_worker, park_slot};
+pub use poll::{here, wake_slot};
 
 fn find(p: &Pool, ix: usize) -> Option<UnitPointer<Unit>> {
     p.work.find(
@@ -829,12 +816,6 @@ fn find(p: &Pool, ix: usize) -> Option<UnitPointer<Unit>> {
         #[cfg(feature = "testing")]
         observe::found,
     )
-}
-
-/// Socket registrations and armed timers can make units runnable at any
-/// point in the turn. They keep the timed slice.
-fn has_poll_sources(p: &Pool, ix: usize) -> bool {
-    p.net_used.load(Ordering::Relaxed) || p.slots[ix].next_timer.load(Ordering::SeqCst) != u64::MAX
 }
 
 /// Run one queued unit until it parks, yields or ends.

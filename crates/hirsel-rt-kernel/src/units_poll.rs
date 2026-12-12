@@ -209,6 +209,62 @@ pub fn park_slot(p: &Pool, ix: usize) -> bool {
     handed
 }
 
+/// The running unit and the slot its registrations go to, for the slot
+/// pollers' tags: this thread's slot.
+pub fn here() -> Option<hirsel_rt_reactor::Here> {
+    let (slot, unit_ptr, _) = crate::worker_tls::unit_turn_snapshot();
+    if unit_ptr.is_null() {
+        return None;
+    }
+    // This callback runs before the registry can add a descriptor.
+    with_pool(|p| {
+        if !p.net_used.load(Ordering::Relaxed) {
+            p.net_used.store(true, Ordering::Relaxed);
+        }
+    });
+    Some(hirsel_rt_reactor::Here {
+        // SAFETY: a live unit record.
+        unit: unsafe { (*unit_ptr.cast::<Unit>()).id() },
+        slot,
+    })
+}
+
+/// Socket registrations and armed timers can make units runnable at any
+/// point in the turn. They keep the timed slice.
+pub(super) fn has_poll_sources(p: &Pool, ix: usize) -> bool {
+    p.net_used.load(Ordering::Relaxed) || p.slots[ix].next_timer.load(Ordering::SeqCst) != u64::MAX
+}
+
+/// Service this slot's poller and timers when a CPU-bound turn crosses a
+/// slice boundary with no other runnable units queued, preventing starvation
+/// of parked socket or timer units homed on `ix`. Returns `Some(sample)` if
+/// polling published runnable work so the caller proceeds to yield.
+pub(super) fn poll_slice_if_due(
+    p: &Pool,
+    ix: usize,
+    turn: &WorkerTurn,
+    private: &AtomicPtr<Unit>,
+) -> Option<u64> {
+    if !has_poll_sources(p, ix) {
+        return None;
+    }
+    let sample = turn_now();
+    match turn.slice_start.get() {
+        Some(start) if sample.saturating_sub(start) < SLICE_NS => return None,
+        None => {
+            turn.slice_start.set(Some(sample));
+            return None;
+        }
+        Some(_) => {}
+    }
+    check_slot(p, ix);
+    if p.work.queued(Ordering::Relaxed) == 0 && private.load(Ordering::Relaxed).is_null() {
+        turn.slice_start.set(Some(sample));
+        return None;
+    }
+    Some(sample)
+}
+
 /// The owning thread's check of its slot between units: take whatever its
 /// poller holds without blocking (an io_uring ring says so without a
 /// syscall; epoll is asked every `POLL_EVERY_NS` once sockets exist), then

@@ -787,3 +787,171 @@ fn concurrent_units_scale_workers_lazily_up_to_w_with_clean_shutdown() {
         },
     );
 }
+
+/// Liveness law (`units.rs:631`): a CPU-bound Unit calling `maybe_yield()` on a
+/// slot with live socket or timer poll sources must not starve parked Units on
+/// that slot when `p.work.queued == 0 && !has_private`.
+#[test]
+fn cpu_bound_maybe_yield_does_not_starve_slot_poll_sources() {
+    in_fresh_pool_process(
+        "cpu_bound_maybe_yield_does_not_starve_slot_poll_sources",
+        || {
+            use std::io::{Read, Write};
+            use std::net::{TcpListener, TcpStream};
+            use std::os::fd::OwnedFd;
+
+            // 1. Timer poll source (net_used == false, next_timer != u64::MAX).
+            run_pool_test(1, 0, &|| {
+                let root_key = crate::unit::current_key();
+                let cpu_active = Arc::new(StdBool::new(false));
+                let timer_woke = Arc::new(StdBool::new(false));
+                let stop = Arc::new(StdBool::new(false));
+
+                {
+                    let cpu_active = Arc::clone(&cpu_active);
+                    let stop = Arc::clone(&stop);
+                    must_spawn(one_turn(move || {
+                        cpu_active.store(true, Ordering::Release);
+                        while !stop.load(Ordering::Acquire) {
+                            maybe_yield();
+                        }
+                    }));
+                }
+
+                let watchdog = {
+                    let cpu_active = Arc::clone(&cpu_active);
+                    let timer_woke = Arc::clone(&timer_woke);
+                    let stop = Arc::clone(&stop);
+                    std::thread::spawn(move || {
+                        wait_for(
+                            Duration::from_secs(2),
+                            || cpu_active.load(Ordering::Acquire) || stop.load(Ordering::Acquire),
+                            "cpu-bound helper active (timer)",
+                        );
+                        let limit = Instant::now() + Duration::from_millis(600);
+                        while Instant::now() < limit && !timer_woke.load(Ordering::Acquire) {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        if !timer_woke.load(Ordering::Acquire) {
+                            stop.store(true, Ordering::Release);
+                            wake_unit(root_key);
+                        }
+                    })
+                };
+
+                let deadline = now().saturating_add(5_000_000);
+                while now() < deadline && !stop.load(Ordering::Acquire) {
+                    park(Some(deadline));
+                }
+                if !stop.load(Ordering::Acquire) {
+                    timer_woke.store(true, Ordering::Release);
+                    stop.store(true, Ordering::Release);
+                }
+                watchdog.join().unwrap();
+                assert!(
+                    timer_woke.load(Ordering::Acquire),
+                    "CPU-bound maybe_yield() starved slot timer while queued == 0"
+                );
+                0
+            });
+
+            // 2. TCP socket poll source (net_used == true) under both default
+            //    slot pollers (io_uring on Linux) and readiness/epoll pollers.
+            let run_socket_case = |mode: &'static str, use_default_launch: bool| {
+                let body = move || -> u8 {
+                    let root_key = crate::unit::current_key();
+                    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                    listener.set_nonblocking(true).unwrap();
+                    let addr = listener.local_addr().unwrap();
+
+                    let mut sockets = hirsel_rt_reactor::Sockets::default();
+                    let watch_fd: OwnedFd = listener.try_clone().unwrap().into();
+                    let key = sockets.insert(watch_fd).unwrap();
+                    sockets.arm(key, false, 1).unwrap();
+
+                    let cpu_active = Arc::new(StdBool::new(false));
+                    let echoed = Arc::new(StdBool::new(false));
+                    let stop = Arc::new(StdBool::new(false));
+
+                    {
+                        let cpu_active = Arc::clone(&cpu_active);
+                        let stop = Arc::clone(&stop);
+                        must_spawn(one_turn(move || {
+                            cpu_active.store(true, Ordering::Release);
+                            while !stop.load(Ordering::Acquire) {
+                                maybe_yield();
+                            }
+                        }));
+                    }
+
+                    let client = {
+                        let cpu_active = Arc::clone(&cpu_active);
+                        let echoed = Arc::clone(&echoed);
+                        let stop = Arc::clone(&stop);
+                        std::thread::spawn(move || {
+                            wait_for(
+                                Duration::from_secs(2),
+                                || {
+                                    cpu_active.load(Ordering::Acquire)
+                                        || stop.load(Ordering::Acquire)
+                                },
+                                "cpu-bound helper active (socket)",
+                            );
+                            // Ensure root is parked and queued == 0 while helper runs past SLICE_NS.
+                            std::thread::sleep(Duration::from_millis(5));
+                            let mut stream = TcpStream::connect(addr).unwrap();
+                            stream
+                                .set_read_timeout(Some(Duration::from_millis(600)))
+                                .unwrap();
+                            stream.write_all(b"p").unwrap();
+                            let mut buf = [0u8; 1];
+                            if stream.read_exact(&mut buf).is_ok() && buf == *b"p" {
+                                echoed.store(true, Ordering::Release);
+                            }
+                            stop.store(true, Ordering::Release);
+                            wake_unit(root_key);
+                        })
+                    };
+
+                    let mut served = false;
+                    while !stop.load(Ordering::Acquire) {
+                        take_xready(|_, _| {});
+                        match listener.accept() {
+                            Ok((mut conn, _)) => {
+                                conn.set_nonblocking(false).unwrap();
+                                let mut buf = [0u8; 1];
+                                if conn.read_exact(&mut buf).is_ok() {
+                                    let _ = conn.write_all(&buf);
+                                    served = true;
+                                }
+                                break;
+                            }
+                            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                                park(None);
+                            }
+                            Err(err) => panic!("unexpected accept error ({mode}): {err}"),
+                        }
+                    }
+                    client.join().unwrap();
+                    sockets.release(key);
+                    drop(sockets);
+                    assert!(
+                        served && echoed.load(Ordering::Acquire),
+                        "CPU-bound maybe_yield() starved TCP socket readiness ({mode}) while queued == 0"
+                    );
+                    0
+                };
+
+                if use_default_launch {
+                    let status = launch::launch(1, 1, 64 << 20, 2, &body);
+                    assert_eq!(status, 0);
+                } else {
+                    run_pool_test(1, 0, &body);
+                }
+            };
+
+            run_socket_case("default/io_uring", true);
+            run_socket_case("readiness/epoll", false);
+        },
+    );
+}
