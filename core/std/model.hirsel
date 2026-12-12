@@ -116,7 +116,17 @@ type HandlerError {
     cause: String
 }
 
-type Breadcrumb[A] = Initial(u64) | Action(u64, u64, A)
+type Link[A] {
+    parent: u64,
+    index: u64,
+    action: A
+}
+
+type Paths[A] {
+    // Discovery ordinals index the roots first, then the action links.
+    roots: List[u64],
+    links: List[Link[A]]
+}
 
 fn discovered[S: key](states: map.IndexSet[S], i: u64) -> View[S] in states noalloc {
     let Some(state) = map.key_at(states, i) else {
@@ -263,20 +273,20 @@ fn append_path(mut path: String, text: String) -> bool {
 fn make_failure[A](
     show: own fn(A, mut String),
     b: Bounds,
-    links: List[Breadcrumb[A]],
+    paths: Paths[A],
     tip: u64,
     take reason: Kind,
     take handler: Option[HandlerError],
 ) -> Failure {
     let mut reversed: List[u64] = list.new()
     let mut at = tip
-    while let Action(parent, _, _) = links[at] {
-        list.push(mut reversed, at)
-        at = parent
+    let roots = list.len(paths.roots)
+    while at >= roots {
+        let link = at - roots
+        list.push(mut reversed, link)
+        at = paths.links[link].parent
     }
-    let Initial(initial) = links[at] else {
-        fail("model: missing initial state on path")
-    }
+    let initial = paths.roots[at]
     let mut at_depth = list.len(reversed)
     let mut tape: List[u64] = list.with_capacity(at_depth + 1)
     let mut found = take reason
@@ -286,16 +296,14 @@ fn make_failure[A](
     string.push(mut path, "\(initial)")
     let mut fits = true
     while let Some(i) = list.pop(mut reversed) {
-        let Action(_, index, action) = links[i] else {
-            fail("model: missing action on path")
-        }
+        let link = view paths.links[i]
         if fits {
             let rendered = bounded(
                 b,
                 "show",
                 scoped fn() -> String {
                     let mut text = string.new()
-                    show(action, mut text)
+                    show(link.action, mut text)
                     take text
                 },
             )
@@ -311,7 +319,7 @@ fn make_failure[A](
                 },
             }
         }
-        list.push(mut tape, index)
+        list.push(mut tape, link.index)
     }
     Failure(
         reason: take found,
@@ -343,21 +351,32 @@ pub fn explore[S: key, A](m: Model[S, A], b: Bounds) -> Outcome {
     validate(m)
     let mut stats = Stats(states: 0, edges: 0, depth: 0, witnessed: witness_counts(m))
     let mut visited = map.index_set(m.init)
-    let mut depths: List[u64] = list.new()
-    let mut links: List[Breadcrumb[A]] = list.new()
+    let mut paths: Paths[A] = Paths(roots: list.new(), links: list.new())
     for i in 0 .. list.len(m.init) {
         let state = view m.init[i]
         let pseudo = violates(m, b, state, m.start, state)
         match take pseudo {
             Ok(Some(take label)) => {
-                let tip = list.len(links)
-                list.push(mut links, Initial(i))
-                return Failed(make_failure(m.show, b, links, tip, Violated(take label), None))
+                list.push(mut paths.roots, i)
+                return Failed(make_failure(
+                    m.show,
+                    b,
+                    paths,
+                    stats.states,
+                    Violated(take label),
+                    None,
+                ))
             },
             Error(take error) => {
-                let tip = list.len(links)
-                list.push(mut links, Initial(i))
-                return Failed(make_failure(m.show, b, links, tip, Handler, Some(take error)))
+                list.push(mut paths.roots, i)
+                return Failed(make_failure(
+                    m.show,
+                    b,
+                    paths,
+                    stats.states,
+                    Handler,
+                    Some(take error),
+                ))
             },
             Ok(None) => {},
         }
@@ -370,13 +389,18 @@ pub fn explore[S: key, A](m: Model[S, A], b: Bounds) -> Outcome {
         if map.include_source(mut visited, i) < stats.states {
             continue
         }
-        list.push(mut depths, 0u64)
-        list.push(mut links, Initial(i))
+        list.push(mut paths.roots, i)
         stats.states += 1
     }
     let mut from: u64 = 0
-    while from < list.len(depths) {
-        stats.depth = depths[from]
+    // At a layer boundary, every state discovered so far is in the next layer
+    // or has already been expanded.
+    let mut layer_end = stats.states
+    while from < stats.states {
+        if from == layer_end {
+            stats.depth += 1
+            layer_end = stats.states
+        }
         if stats.depth == b.depth {
             return ToDepth(take stats, Depth)
         }
@@ -385,15 +409,15 @@ pub fn explore[S: key, A](m: Model[S, A], b: Bounds) -> Outcome {
             Ok(take actions) => take actions,
             Error(
                 take error,
-            ) => return Failed(make_failure(m.show, b, links, from, Handler, Some(take error))),
+            ) => return Failed(make_failure(m.show, b, paths, from, Handler, Some(take error))),
         }
         if list.len(actions) == 0 {
             let done = terminal(m, b, discovered(visited, from))
             match take done {
-                Ok(false) => return Failed(make_failure(m.show, b, links, from, Stuck, None)),
+                Ok(false) => return Failed(make_failure(m.show, b, paths, from, Stuck, None)),
                 Error(
                     take error,
-                ) => return Failed(make_failure(m.show, b, links, from, Handler, Some(take error))),
+                ) => return Failed(make_failure(m.show, b, paths, from, Handler, Some(take error))),
                 Ok(true) => {},
             }
         }
@@ -404,21 +428,26 @@ pub fn explore[S: key, A](m: Model[S, A], b: Bounds) -> Outcome {
             let next = match take stepped {
                 Ok(Accepted(take next)) => take next,
                 Ok(Rejected(take label)) => {
-                    let tip = list.len(links)
-                    list.push(mut links, Action(from, index, take action))
-                    return Failed(make_failure(m.show, b, links, tip, Violated(take label), None))
+                    list.push(mut paths.links, Link(parent: from, index, action: take action))
+                    return Failed(make_failure(
+                        m.show,
+                        b,
+                        paths,
+                        stats.states,
+                        Violated(take label),
+                        None,
+                    ))
                 },
                 Error(
                     take error,
-                ) => return Failed(make_failure(m.show, b, links, from, Handler, Some(take error))),
+                ) => return Failed(make_failure(m.show, b, paths, from, Handler, Some(take error))),
             }
             if stats.states == b.states {
                 if let None = map.index_of(visited, next) {
                     return ToDepth(take stats, States)
                 }
             } else if map.include_owned(mut visited, take next) == stats.states {
-                list.push(mut depths, stats.depth + 1)
-                list.push(mut links, Action(from, index, take action))
+                list.push(mut paths.links, Link(parent: from, index, action: take action))
                 stats.states += 1
             }
             index += 1
@@ -580,16 +609,16 @@ pub fn replay[S: key, A](m: Model[S, A], b: Bounds, text: String) -> Replayed {
         bad_replay(0)
     }
     let mut current: Option[S] = None
-    let mut links: List[Breadcrumb[A]] = list.new()
-    list.push(mut links, Initial(initial))
+    let mut paths: Paths[A] = Paths(roots: list.new(), links: list.new())
+    list.push(mut paths.roots, initial)
     let pseudo = violates(m, b, m.init[initial], m.start, m.init[initial])
     match take pseudo {
         Ok(
             Some(take label),
-        ) => return Reproduced(make_failure(m.show, b, links, 0, Violated(take label), None)),
+        ) => return Reproduced(make_failure(m.show, b, paths, 0, Violated(take label), None)),
         Error(
             take error,
-        ) => return Reproduced(make_failure(m.show, b, links, 0, Handler, Some(take error))),
+        ) => return Reproduced(make_failure(m.show, b, paths, 0, Handler, Some(take error))),
         Ok(None) => {},
     }
     let mut counts = witness_counts(m)
@@ -608,7 +637,7 @@ pub fn replay[S: key, A](m: Model[S, A], b: Bounds, text: String) -> Replayed {
             ) => return Reproduced(make_failure(
                 m.show,
                 b,
-                links,
+                paths,
                 i - 1,
                 Handler,
                 Some(take error),
@@ -628,26 +657,26 @@ pub fn replay[S: key, A](m: Model[S, A], b: Bounds, text: String) -> Replayed {
         )
         match take stepped {
             Ok(Rejected(take label)) => {
-                list.push(mut links, Action(i - 1, index, take action))
-                return Reproduced(make_failure(m.show, b, links, i, Violated(take label), None))
+                list.push(mut paths.links, Link(parent: i - 1, index, action: take action))
+                return Reproduced(make_failure(m.show, b, paths, i, Violated(take label), None))
             },
             Error(
                 take error,
             ) => return Reproduced(make_failure(
                 m.show,
                 b,
-                links,
+                paths,
                 i - 1,
                 Handler,
                 Some(take error),
             )),
             Ok(Accepted(take next)) => {
                 current = Some(take next)
-                list.push(mut links, Action(i - 1, index, take action))
+                list.push(mut paths.links, Link(parent: i - 1, index, action: take action))
             },
         }
     }
-    let tip = list.len(links) - 1
+    let tip = list.len(paths.links)
     let gathered = with_replay_state(
         m.init[initial],
         current,
@@ -659,7 +688,7 @@ pub fn replay[S: key, A](m: Model[S, A], b: Bounds, text: String) -> Replayed {
         Ok(take actions) => take actions,
         Error(
             take error,
-        ) => return Reproduced(make_failure(m.show, b, links, tip, Handler, Some(take error))),
+        ) => return Reproduced(make_failure(m.show, b, paths, tip, Handler, Some(take error))),
     }
     if list.len(actions) == 0 {
         let done = with_replay_state(
@@ -671,10 +700,10 @@ pub fn replay[S: key, A](m: Model[S, A], b: Bounds, text: String) -> Replayed {
         )
         return match take done {
             Ok(true) => NoLongerFails,
-            Ok(false) => Reproduced(make_failure(m.show, b, links, tip, Stuck, None)),
+            Ok(false) => Reproduced(make_failure(m.show, b, paths, tip, Stuck, None)),
             Error(
                 take error,
-            ) => Reproduced(make_failure(m.show, b, links, tip, Handler, Some(take error))),
+            ) => Reproduced(make_failure(m.show, b, paths, tip, Handler, Some(take error))),
         }
     }
     // A failing handler on an outgoing edge has a path to this state.
@@ -691,7 +720,7 @@ pub fn replay[S: key, A](m: Model[S, A], b: Bounds, text: String) -> Replayed {
             Ok(Rejected(_)) => return NoLongerFails,
             Error(
                 take error,
-            ) => return Reproduced(make_failure(m.show, b, links, tip, Handler, Some(take error))),
+            ) => return Reproduced(make_failure(m.show, b, paths, tip, Handler, Some(take error))),
         }
     }
     NoLongerFails
