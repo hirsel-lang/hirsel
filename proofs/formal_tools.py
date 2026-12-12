@@ -4,14 +4,13 @@ The tools live outside the repository, under FORMAL_TOOLS (default
 ~/.local/opt/fleet-formal) and VEIL_DIR (default /tmp/ref-veil). A runner
 refuses a tool whose bytes or revision differ from its pin here.
 
-    python3 proofs/formal_tools.py --fetch [tlc] [quint] [veil]
+    python3 proofs/formal_tools.py --fetch [tlc] [veil]
         install each named tool (default tlc): the TLC and CommunityModules jars from their
-        release URLs into FORMAL_TOOLS, Quint from npm into FORMAL_TOOLS, Veil cloned into VEIL_DIR
+        release URLs into FORMAL_TOOLS, Veil cloned into VEIL_DIR
 """
 
 import functools
 import hashlib
-import json
 import os
 from pathlib import Path
 import subprocess
@@ -30,7 +29,6 @@ SOURCES = {
     TLC: "https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar",
     COMMUNITY: "https://github.com/tlaplus/CommunityModules/releases/download/202611191749/CommunityModules-deps.jar",
 }
-QUINT = ("0.34.0", "sha512-+lErYsupIixqctj52iu1ddw+0zQ5P9JUff66XjgNvxCVGht+SXT9OFuHVRbW5Wv25jYSe/A+w/lEar+Tu3SJbg==")
 VEIL = "b1128cc5e0df337443b268e3c78dd2aaabf2706e"
 VEIL_REPO = "https://github.com/verse-lab/veil"
 
@@ -103,20 +101,6 @@ def tlc_classpath():
     return os.pathsep.join(str(pinned_file(*pin).resolve()) for pin in (TLC, COMMUNITY))
 
 
-def quint():
-    version, integrity = QUINT
-    binary = TOOLS / "node_modules" / ".bin" / "quint"
-    lock = TOOLS / "node_modules" / ".package-lock.json"
-    if not binary.is_file() or not lock.is_file():
-        raise SystemExit(f"Missing quint under {TOOLS}; npm install --prefix {TOOLS} "
-                         f"@informalsystems/quint@{version}")
-    package = json.loads(lock.read_text())["packages"].get("node_modules/@informalsystems/quint", {})
-    if (package.get("version"), package.get("integrity")) != QUINT:
-        raise SystemExit(f"quint under {TOOLS} is {package.get('version')} "
-                         f"({package.get('integrity')}); the pin is {version} ({integrity})")
-    return binary
-
-
 def veil():
     if not VEIL_DIR.is_dir():
         raise SystemExit(f"Missing Veil checkout at {VEIL_DIR}; clone verse-lab/veil at {VEIL} there or set VEIL_DIR")
@@ -127,14 +111,6 @@ def veil():
     return VEIL_DIR
 
 
-def fetch_quint():
-    """Install the pinned Quint under FORMAL_TOOLS; quint() then checks its version and npm integrity."""
-    TOOLS.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["npm", "install", "--prefix", str(TOOLS), "--no-audit", "--no-fund", "--save-exact",
-                    f"@informalsystems/quint@{QUINT[0]}"], check=True)
-    print(quint())
-
-
 def fetch_veil():
     """Clone Veil at its pinned commit into VEIL_DIR; veil() then checks the revision."""
     if not VEIL_DIR.is_dir():
@@ -143,7 +119,7 @@ def fetch_veil():
     print(veil())
 
 
-FETCH = {"tlc": fetch_tlc, "quint": fetch_quint, "veil": fetch_veil}
+FETCH = {"tlc": fetch_tlc, "veil": fetch_veil}
 
 if __name__ == "__main__":
     if sys.argv[1:2] != ["--fetch"] or not set(sys.argv[2:]) <= set(FETCH):

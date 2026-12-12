@@ -12,8 +12,7 @@ set_option veil.smt.trust false
 Proves the Fleet per-Place move-authorization fencing invariants (docs/spec/fleet.md FLT-2,
 rules O1-O4 and Rule F1) inductively for **arbitrary cluster size N** (`type node`),
 **unbounded epochs** (`type epoch` with `TotalOrder` and successor relation `succ`),
-**unbounded holders** (`type holder`), and **unbounded attempts** (`type attempt`),
-cross-checked against the bounded TLC model in `FleetMove.tla`.
+**unbounded holders** (`type holder`), and **unbounded attempts** (`type attempt`).
 
 Assumptions explicitly encoded:
 - Per-key linearizable CAS on the objects@1 head (`ClaimAuth.expect` checked atomically before write).

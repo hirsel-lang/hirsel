@@ -35,7 +35,7 @@ ROOT = HERE.parent
 AREAS = ("store", "runner", "fleet")
 SHARED = {"proofs/formal_tools.py", "proofs/cells.py", "tools/lib/verdict.py", ".github/workflows/formal-proofs.yml"}
 # The tools a cell installs besides Java and the TLC jars.
-TOOLS = {"Quint": "quint", "Veil": "veil", "python": "none"}
+TOOLS = {"Veil": "veil", "python": "none"}
 # Cells only tier N runs, and their job timeout in minutes (others take TIMEOUT). The deep Store
 # baselines (the fork row and the export lease, S&R review on lane 5369) are 5-25 minutes each on
 # 8 workers locally, but the fork row alone took 103 min on a hosted runner (run 47554650272) and
@@ -73,7 +73,7 @@ def model_files(cell, removed=()):
     area = HERE / cell["area"]
     name = cell["module"].split("-", 1)[0]
     roots = [area / f"{name}.tla"]
-    if name == cell["module"]:
+    if name == cell["module"] and not name.startswith("Trace"):
         roots.append(area / f"Trace{name}.tla")
     files = {path for root in roots if root.is_file() or root in removed for path in local_closure(root, removed)}
     return files, roots
@@ -108,8 +108,6 @@ def selected(cell, changed, mutants):
     inputs = [path.removeprefix(prefix) for path in changed if path.startswith(prefix)]
     if name == "python":
         return any(path.startswith("python/") for path in inputs)
-    if name == "Quint":
-        return "fleet_move.qnt" in inputs
     if name == "Veil":
         return "FleetMoveVeil.lean" in inputs or "proofs/lean_check.py" in changed
     if "proofs/tlc.py" in changed:
@@ -119,7 +117,7 @@ def selected(cell, changed, mutants):
         return True
     if any(path.endswith(".cfg") and any(path.startswith(root.stem) for root in roots) for path in inputs):
         return True
-    if len(roots) == 1 or not roots[1].is_file():
+    if not any(root.stem.startswith("Trace") and root.is_file() for root in roots):
         return False
     return any(path.startswith("traces/") and path.endswith(".ndjson") or path == "sample_trace.ndjson"
                for path in inputs)

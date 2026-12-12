@@ -1,4 +1,4 @@
-// Independent concurrent register model of the objects@1 head (K8).
+// Executable abstract specification of the FLT-2 concurrent register (K8).
 // Written directly from docs/spec/fleet.md (FLT-2, O1-O4, F1), without importing move_kernel.
 // Checked exhaustively via `std.model.explore` and used as an independent conformance oracle
 // via `std.model.conforms_check`.
@@ -34,6 +34,12 @@ pub type InFlight: key + send {
     target_node: u64
 }
 
+pub type InstalledHead: key + send {
+    predecessor_epoch: u64,
+    epoch: u64,
+    holder: u64
+}
+
 pub type RegState: key + send {
     head: RegHead,
     incumbent_node: u64,
@@ -42,7 +48,7 @@ pub type RegState: key + send {
     next_continue_attempt: u64,
     open_permits: List[OpenPermit],
     inflight: List[InFlight],
-    epoch_winners: List[(u64, u64)],
+    epoch_winners: List[InstalledHead],
     authorized: List[(u64, u64, u64)],
     max_epoch: u64,
     max_nodes: u64
@@ -52,8 +58,8 @@ pub type RegAction: key + send =
     Init
     | AuthPermit(u64)
     | SpawnContinue(u64)
-    | ExecCas(u64)
-    | ReadSettle
+    | ExecCas(u64, bool)
+    | ReadSettle(bool)
 
 pub type RegLabel: key + send = LAuth | LCasWon | LCasSuperseded | LSettleWon | LSettleDead
 
@@ -74,8 +80,6 @@ pub fn initial_state(max_epoch: u64, max_nodes: u64) -> RegState {
         permit_epoch: 0,
         permit_attempt: 0,
     )
-    let mut winners: List[(u64, u64)] = list.new()
-    list.push(mut winners, (1u64, 1u64))
     RegState(
         head: genesis,
         incumbent_node: 1,
@@ -84,24 +88,43 @@ pub fn initial_state(max_epoch: u64, max_nodes: u64) -> RegState {
         next_continue_attempt: 1001,
         open_permits: list.new(),
         inflight: list.new(),
-        epoch_winners: take winners,
+        epoch_winners: [InstalledHead(predecessor_epoch: 0, epoch: 1, holder: 1)],
         authorized: list.new(),
         max_epoch: max_epoch,
         max_nodes: max_nodes,
     )
 }
 
-fn has_inflight_continue(inflight: List[InFlight]) -> bool {
-    for op in inflight {
-        if op.class == CLASS_CONTINUE {
+const MAX_IN_FLIGHT: u64 = 3
+
+fn has_current_continue(s: RegState) -> bool {
+    for op in s.inflight {
+        if op.class == CLASS_CONTINUE && op.expect_epoch == s.head.epoch {
             return true
         }
     }
     false
 }
 
+fn cas_matches(s: RegState, op: InFlight) -> bool {
+    op.expect_epoch == s.head.epoch
+        && op.expect_holder == s.head.holder
+        && s.head.epoch < s.max_epoch
+}
+
+fn settle_winner(s: RegState) -> Option[u64] {
+    for p in s.open_permits {
+        if s.head.epoch > p.expect_epoch
+            && s.head.permit_attempt == p.attempt
+            && s.head.permit_epoch >= p.expect_epoch + 1 {
+            return Some(p.target_node)
+        }
+    }
+    None
+}
+
 fn reg_actions(s: RegState, mut out: List[RegAction]) {
-    if s.head.epoch < s.max_epoch && list.len(s.inflight) < 3 {
+    if s.head.epoch < s.max_epoch && list.len(s.inflight) < MAX_IN_FLIGHT {
         if list.len(s.open_permits) == 0 {
             for node in 1u64 .. (s.max_nodes + 1) {
                 if node != s.incumbent_node {
@@ -116,17 +139,17 @@ fn reg_actions(s: RegState, mut out: List[RegAction]) {
                 }
             }
         }
+        if !has_current_continue(s) {
+            list.push(mut out, SpawnContinue(s.incumbent_node))
+        }
     }
-    if s.head.epoch < s.max_epoch
-        && !has_inflight_continue(s.inflight)
-        && list.len(s.inflight) < 3 {
-        list.push(mut out, SpawnContinue(s.incumbent_node))
-    }
+    // Boundary.label sees only the action. Carry the expected outcome on
+    // the action, then check it against the transition in the observer.
     for i in 0 .. list.len(s.inflight) {
-        list.push(mut out, ExecCas(i))
+        list.push(mut out, ExecCas(i, cas_matches(s, s.inflight[i])))
     }
     if list.len(s.open_permits) > 0 && s.head.epoch > s.open_permits[0].expect_epoch {
-        list.push(mut out, ReadSettle)
+        list.push(mut out, ReadSettle(settle_winner(s) != None))
     }
 }
 
@@ -188,9 +211,9 @@ fn reg_step(s: RegState, act: RegAction) -> RegState {
                 ),
             )
         },
-        ExecCas(idx) => {
+        ExecCas(idx, _) => {
             let op = list.remove(mut next.inflight, idx)
-            if op.expect_epoch == next.head.epoch && op.expect_holder == next.head.holder {
+            if cas_matches(s, op) {
                 let new_epoch = next.head.epoch + 1
                 let permit_epoch = if op.class == CLASS_PERMIT {
                     new_epoch
@@ -212,19 +235,18 @@ fn reg_step(s: RegState, act: RegAction) -> RegState {
                     permit_epoch: permit_epoch,
                     permit_attempt: permit_attempt,
                 )
-                list.push(mut next.epoch_winners, (new_epoch, op.holder))
+                list.push(
+                    mut next.epoch_winners,
+                    InstalledHead(
+                        predecessor_epoch: op.expect_epoch,
+                        epoch: new_epoch,
+                        holder: op.holder,
+                    ),
+                )
             }
         },
-        ReadSettle => {
-            let mut winner_node: Option[u64] = None
-            for p in next.open_permits {
-                if next.head.epoch > p.expect_epoch
-                    && next.head.permit_attempt == p.attempt
-                    && next.head.permit_epoch >= p.expect_epoch + 1 {
-                    winner_node = Some(p.target_node)
-                }
-            }
-            if let Some(node) = winner_node {
+        ReadSettle(_) => {
+            if let Some(node) = settle_winner(s) {
                 next.incumbent_node = node
             }
             list.clear(mut next.open_permits)
@@ -240,10 +262,10 @@ fn inv_origin_epoch_matches_head(_prev: RegState, _act: RegAction, s: RegState) 
 fn inv_unique_holder_per_epoch(_prev: RegState, _act: RegAction, s: RegState) -> bool {
     let n = list.len(s.epoch_winners)
     for i in 0 .. n {
-        let (e_i, h_i) = s.epoch_winners[i]
+        let a = s.epoch_winners[i]
         for j in (i + 1) .. n {
-            let (e_j, h_j) = s.epoch_winners[j]
-            if e_i == e_j || h_i == h_j {
+            let b = s.epoch_winners[j]
+            if a.epoch == b.epoch || a.holder == b.holder {
                 return false
             }
         }
@@ -265,16 +287,49 @@ fn inv_rule_f1_shared_expect(_prev: RegState, _act: RegAction, s: RegState) -> b
     true
 }
 
-fn inv_permit_winner_authorized(_prev: RegState, _act: RegAction, s: RegState) -> bool {
-    if s.head.origin_class != CLASS_PERMIT {
-        return true
-    }
-    for (att, exp_e, _) in s.authorized {
-        if att == s.head.origin_attempt && exp_e + 1 == s.head.epoch {
+fn authorized_at(s: RegState, attempt: u64, epoch: u64) -> bool {
+    for (att, predecessor_epoch, _) in s.authorized {
+        if att == attempt && predecessor_epoch + 1 == epoch {
             return true
         }
     }
     false
+}
+
+fn inv_permit_winner_authorized(_prev: RegState, _act: RegAction, s: RegState) -> bool {
+    s.head.origin_class != CLASS_PERMIT || authorized_at(s, s.head.origin_attempt, s.head.epoch)
+}
+
+fn inv_origin_lineage_preserved(prev: RegState, _act: RegAction, s: RegState) -> bool {
+    let head = s.head
+    if head.epoch > prev.head.epoch && head.origin_class == CLASS_PERMIT {
+        return head.permit_attempt == head.origin_attempt
+            && head.permit_epoch == head.epoch
+            && authorized_at(s, head.permit_attempt, head.permit_epoch)
+    }
+    head.permit_epoch == prev.head.permit_epoch
+        && head.permit_attempt == prev.head.permit_attempt
+        && (
+            head.permit_attempt == 0
+                || (
+                    head.permit_epoch >= 2
+                        && head.permit_epoch <= head.epoch
+                        && authorized_at(s, head.permit_attempt, head.permit_epoch)
+                )
+        )
+}
+
+fn inv_predecessor_consumed_at_most_once(_prev: RegState, _act: RegAction, s: RegState) -> bool {
+    let n = list.len(s.epoch_winners)
+    for i in 0 .. n {
+        let predecessor_epoch = s.epoch_winners[i].predecessor_epoch
+        for j in (i + 1) .. n {
+            if predecessor_epoch == s.epoch_winners[j].predecessor_epoch {
+                return false
+            }
+        }
+    }
+    true
 }
 
 fn show_reg_action(a: RegAction, mut out: String) {
@@ -286,10 +341,10 @@ fn show_reg_action(a: RegAction, mut out: String) {
         SpawnContinue(node) => {
             string.push(mut out, "SpawnContinue(\(node))")
         },
-        ExecCas(idx) => {
-            string.push(mut out, "ExecCas(\(idx))")
+        ExecCas(idx, won) => {
+            string.push(mut out, "ExecCas(\(idx), \(won))")
         },
-        ReadSettle => string.push(mut out, "ReadSettle"),
+        ReadSettle(won) => string.push(mut out, "ReadSettle(\(won))"),
     }
 }
 
@@ -298,29 +353,43 @@ fn reg_always() -> List[std.model.Always[RegState, RegAction]] {
     list.push(
         mut laws,
         std.model.Always(
-            label: string.from("O4 origin_epoch == head.epoch"),
+            label: string.from("OriginEpochMatchesHead"),
             holds: inv_origin_epoch_matches_head,
         ),
     )
     list.push(
         mut laws,
         std.model.Always(
-            label: string.from("unique holder per epoch"),
+            label: string.from("UniqueHolderPerEpoch"),
             holds: inv_unique_holder_per_epoch,
         ),
     )
     list.push(
         mut laws,
         std.model.Always(
-            label: string.from("Rule F1 shared expect"),
+            label: string.from("RuleF1SharedExpect"),
             holds: inv_rule_f1_shared_expect,
         ),
     )
     list.push(
         mut laws,
         std.model.Always(
-            label: string.from("Permit winner was authorized"),
+            label: string.from("PermitWinnerWasAuthorized"),
             holds: inv_permit_winner_authorized,
+        ),
+    )
+    list.push(
+        mut laws,
+        std.model.Always(
+            label: string.from("OriginLineagePreserved"),
+            holds: inv_origin_lineage_preserved,
+        ),
+    )
+    list.push(
+        mut laws,
+        std.model.Always(
+            label: string.from("PredecessorConsumedAtMostOnce"),
+            holds: inv_predecessor_consumed_at_most_once,
         ),
     )
     take laws
@@ -351,11 +420,61 @@ fn reg_sometimes() -> List[std.model.Sometimes[RegState]] {
     take w
 }
 
+fn label_witness(label: RegLabel, name: String) -> std.model.SometimesStep[RegState, RegAction] {
+    std.model.SometimesStep(
+        label: clone(name),
+        holds: fn(prev: RegState, action: RegAction, next: RegState) -> bool {
+            label_action(action) == label && observe_transition(prev, action, next) != None
+        },
+    )
+}
+
+fn competing_permit_won(_prev: RegState, action: RegAction, next: RegState) -> bool {
+    if label_action(action) != LCasWon
+        || next.head.origin_class != CLASS_PERMIT
+        || list.len(next.open_permits) != 2 {
+        return false
+    }
+    for p in next.open_permits {
+        if p.attempt == next.head.origin_attempt && p.expect_epoch + 1 == next.head.epoch {
+            for op in next.inflight {
+                if op.class == CLASS_PERMIT
+                    && op.attempt != p.attempt
+                    && op.expect_epoch == p.expect_epoch
+                    && op.expect_holder == p.expect_holder {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+fn reg_step_witnesses(max_nodes: u64) -> List[std.model.SometimesStep[RegState, RegAction]] {
+    let mut witnesses: List[
+        std.model.SometimesStep[RegState, RegAction],
+    ] = [
+        label_witness(LAuth, "LAuth"),
+        label_witness(LCasWon, "LCasWon"),
+        label_witness(LCasSuperseded, "LCasSuperseded"),
+        label_witness(LSettleWon, "LSettleWon"),
+        label_witness(LSettleDead, "LSettleDead"),
+    ]
+    if max_nodes >= 3 {
+        list.push(
+            mut witnesses,
+            std.model.SometimesStep(
+                label: string.from("competing Permit CAS winner"),
+                holds: competing_permit_won,
+            ),
+        )
+    }
+    take witnesses
+}
+
 pub fn register_model(max_epoch: u64, max_nodes: u64) -> std.model.Model[RegState, RegAction] {
-    let mut init: List[RegState] = list.new()
-    list.push(mut init, initial_state(max_epoch, max_nodes))
     std.model.Model(
-        init: take init,
+        init: [initial_state(max_epoch, max_nodes)],
         start: Init,
         actions: reg_actions,
         step: reg_step,
@@ -366,7 +485,7 @@ pub fn register_model(max_epoch: u64, max_nodes: u64) -> std.model.Model[RegStat
         },
         always: reg_always(),
         sometimes: reg_sometimes(),
-        sometimes_step: list.new(),
+        sometimes_step: reg_step_witnesses(max_nodes),
         show: show_reg_action,
     )
 }
@@ -376,8 +495,10 @@ fn label_action(act: RegAction) -> RegLabel {
         Init => LAuth,
         AuthPermit(_) => LAuth,
         SpawnContinue(_) => LAuth,
-        ExecCas(_) => LCasWon,
-        ReadSettle => LSettleWon,
+        ExecCas(_, true) => LCasWon,
+        ExecCas(_, false) => LCasSuperseded,
+        ReadSettle(true) => LSettleWon,
+        ReadSettle(false) => LSettleDead,
     }
 }
 
@@ -394,24 +515,23 @@ fn observe_transition(prev: RegState, act: RegAction, next: RegState) -> Option[
             ))
         },
         SpawnContinue(_) => None,
-        ExecCas(_) => {
-            if next.head.epoch > prev.head.epoch {
-                Some(RegObs(
-                    epoch: next.head.epoch,
-                    attempt: next.head.origin_attempt,
-                    permit_attempt: next.head.permit_attempt,
-                    class: next.head.origin_class,
-                ))
-            } else {
-                None
+        ExecCas(idx, won) => {
+            let op = prev.inflight[idx]
+            if won != (next.head.epoch > prev.head.epoch) || (!won && next.head != prev.head) {
+                fail("register CAS outcome disagrees with the head")
             }
+            Some(RegObs(
+                epoch: next.head.epoch,
+                attempt: op.attempt,
+                permit_attempt: next.head.permit_attempt,
+                class: op.class,
+            ))
         },
-        ReadSettle => {
-            let mut won = false
-            for p in prev.open_permits {
-                if prev.head.permit_attempt == p.attempt {
-                    won = true
-                }
+        ReadSettle(won) => {
+            if won != (next.incumbent_node != prev.incumbent_node)
+                || next.head != prev.head
+                || list.len(next.open_permits) != 0 {
+                fail("register settlement outcome disagrees with the state")
             }
             let cls = if won {
                 CLASS_PERMIT
@@ -446,28 +566,68 @@ pub fn reg_boundary() -> std.model.Boundary[RegState, RegAction, RegLabel, RegOb
     std.model.Boundary(label: label_action, observe: observe_transition, show: show_obs)
 }
 
-pub fn check_model_bfs(max_epoch: u64, max_nodes: u64) -> Result[(), ()] {
-    let bounds = std.model.Bounds(
-        depth: 32,
-        states: 16000,
-        step_steps: 200000,
-        step_bytes: 16777216,
-    )
-    check_model_within(max_epoch, max_nodes, bounds)
+fn exploration_bounds() -> std.model.Bounds {
+    std.model.Bounds(depth: 32, states: 500000, step_steps: 200000, step_bytes: 16777216)
 }
 
-// A pass means the exploration closed: a run cut off by its bounds saw only part of the
-// state space, so it is not exhaustive and passes nothing.
-pub fn check_model_within(
-    max_epoch: u64,
-    max_nodes: u64,
-    bounds: std.model.Bounds,
-) -> Result[(), ()] {
-    match std.model.explore(register_model(max_epoch, max_nodes), bounds) {
-        Closed(_) => Ok(()),
-        ToDepth(_, _) => Error(()),
-        Failed(_) => Error(()),
+/// bug: Permit competing writers, lose ORIGIN lineage or leave an FLT-2 outcome unexercised.
+/// oracle: Closed exploration of all six FLT-2 invariants at three nodes, four epochs and three in-flight claims.
+@test
+fn register_model_closes_flt2(out: Stdout) -> Result[(), ()] waits {
+    match std.model.explore(register_model(4, 3), exploration_bounds()) {
+        Closed(stats) => {
+            let mut report = string.from(
+                "FLT-2 Closed: \(stats.states) states, \(stats.edges) edges, depth \(stats.depth)\n",
+            )
+            for (label, count) in stats.witnessed {
+                string.push(mut report, "\(label): \(count)\n")
+            }
+            let _ = stdout.write(out, report)
+        },
+        ToDepth(
+            stats,
+            _,
+        ) => fail(
+            "FLT-2 exploration did not close at \(stats.states) states and depth \(stats.depth)",
+        ),
+        Failed(failure) => {
+            let mut report = string.new()
+            std.model.report(failure, mut report)
+            fail(take report)
+        },
     }
+    Ok(())
+}
+
+/// bug: Lose FLT-2 safety or fail to settle after repeated moves.
+/// oracle: Closed exploration of all six FLT-2 invariants at two nodes and five epochs.
+@test
+fn register_model_closes_at_five_epochs() -> Result[(), ()] {
+    std.model.check(register_model(5, 2), exploration_bounds())
+}
+
+/// bug: Accept stale ORIGIN on a successful CAS or report a bounded prefix as closed.
+/// oracle: The real reducer with a stale ORIGIN override violates OriginEpochMatchesHead. A short run returns ToDepth.
+@test
+fn register_model_rejects_stale_origin_and_depth_cut() -> Result[(), ()] {
+    let mut cut = exploration_bounds()
+    cut.depth = 2
+    let ToDepth(_, Depth) = std.model.explore(register_model(4, 3), cut) else {
+        fail("a depth-limited register exploration must return ToDepth")
+    }
+    let mut stale = register_model(2, 3)
+    stale.step = fn(prev: RegState, action: RegAction) -> RegState {
+        let mut next = reg_step(prev, action)
+        next.head.origin_epoch = prev.head.origin_epoch
+        take next
+    }
+    let Failed(failure) = std.model.explore(stale, exploration_bounds()) else {
+        fail("a stale ORIGIN epoch must fail exploration")
+    }
+    if std.model.kind(failure) != Violated(string.from("OriginEpochMatchesHead")) {
+        fail("the stale ORIGIN control must violate OriginEpochMatchesHead")
+    }
+    Ok(())
 }
 
 pub fn check_trace_conforms(

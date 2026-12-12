@@ -2,12 +2,9 @@
 """Standalone runner for Fleet T1/T2 formal specs and proofs (opt-in, not pre-push).
 
 Checks, by module (--module, a proofs/cells.py cell; --list prints them):
-  1. TLC bounded model checks with a witness and a negative control each: FleetMove
-     (competing-permit witness, stale-ORIGIN control) and FleetControl (Adopt witness,
-     pair-only claim control).
+  1. TLC bounded FleetControl checks, with an Adopt witness and a pair-only claim control.
   2. TLC NDJSON trace validation of proofs/fleet/TraceFleetMove.tla against SM1 traces.
-  3. Quint typecheck, randomized invariant check, and ITF MBT trace generation on fleet_move.qnt.
-  4. Veil (Lean 4) all-N inductive fencing proof in proofs/fleet/FleetMoveVeil.lean.
+  3. Veil (Lean 4) all-N inductive fencing proof in proofs/fleet/FleetMoveVeil.lean.
 
 External toolchains live under ~/.local/opt/fleet-formal and /tmp/ref-veil (never in the repo),
 pinned in proofs/formal_tools.py.
@@ -18,7 +15,6 @@ import json
 import os
 from pathlib import Path
 import re
-import subprocess
 import sys
 import tempfile
 import time
@@ -32,22 +28,9 @@ HERE = Path(__file__).resolve().parent
 TRACE_TEST = "hirsel.ai/fleet@1/laws/sim_sm1_trace_export_ndjson_and_itf"
 
 
-def run(cmd, cwd):
-    print(f"+ {' '.join(str(c) for c in cmd)}", flush=True)
-    res = subprocess.run(cmd, cwd=cwd)
-    if res.returncode != 0:
-        raise SystemExit(res.returncode)
-
-
-# module: (witness the bounded run must reach, the only invariant its negative control violates)
-TLC_MODULES = {
-    "FleetMove": ("NoCompetingPermitWinner", "OriginEpochMatchesHead"),
-    "FleetControl": ("NoAdoptApplied", "AdoptReplacesWatchedHead"),
-}
-
-
-def check_tlc(module):
-    witness, negative = TLC_MODULES[module]
+def check_control():
+    module = "FleetControl"
+    witness, negative = "NoAdoptApplied", "AdoptReplacesWatchedHead"
     with tempfile.TemporaryDirectory(prefix="tlc-fleet-") as meta:
         model = HERE / f'{module}.tla'
         for suffix, expect in (('', Expect()), ('Witness', Expect(violation=witness, witness=True)),
@@ -163,23 +146,6 @@ def check_trace(trace, report):
     print(f"PASS Fleet SM1 trace: {sum(map(len, places.values()))} rows across {len(places)} Place(s)", flush=True)
 
 
-def check_quint():
-    quint = formal_tools.quint()
-    run([quint, "typecheck", "fleet_move.qnt"], cwd=HERE)
-    run(
-        [quint, "run", "fleet_move.qnt",
-         "--invariant=all_invariants", "--max-samples=500", "--max-steps=25"],
-        cwd=HERE,
-    )
-    with tempfile.TemporaryDirectory(prefix="quint-fleet-") as out:
-        itf = Path(out) / "fleet_mbt.itf.json"
-        run(
-            [quint, "run", "fleet_move.qnt",
-             "--mbt", "--max-samples=10", "--max-steps=12", f"--out-itf={itf}"],
-            cwd=HERE,
-        )
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     trace = parser.add_mutually_exclusive_group()
@@ -193,13 +159,10 @@ def main():
     if args.trace_only:
         check_trace(args.trace or HERE / "sample_trace.ndjson", args.trace_from_tests)
         return 0
-    for module in TLC_MODULES:
-        if checks.want(module, f"tlc/{module}"):
-            check_tlc(module)
-    if checks.want("FleetMove", "trace"):
+    if checks.want("FleetControl", "tlc/FleetControl"):
+        check_control()
+    if checks.want("TraceFleetMove", "trace"):
         check_trace(args.trace or HERE / "sample_trace.ndjson", args.trace_from_tests)
-    if checks.want("Quint", "quint/fleet_move.qnt"):
-        check_quint()
     if checks.want("Veil", "veil/FleetMoveVeil.lean"):
         fleet_veil()
     # Each check exits on its first red, so reaching here means every selected check passed.

@@ -1195,7 +1195,7 @@ RUNNER-SPEC §16.6) use a distinct mutually pinned QUIC data profile with ALPN
 ## FLT-7: Proof-Ready Protocol Kernel contract (`K1`–`K13`)
 
 Every Fleet, Store and Cluster protocol core follows one deterministic kernel shape so that
-deterministic simulation, `std.model.conforms`, TLA+/TLC, Quint MBT and Veil/Lean proofs share
+deterministic simulation, `std.model.conforms`, TLA+/TLC and Veil/Lean proofs share
 one canonical transition surface with zero compiler extensions:
 
 ```text
@@ -1229,7 +1229,7 @@ The shell owns capabilities, storage, sockets, clocks and step budgets (`bound s
 | **K5** | Time enters only as typed events (`Tick` / `Timeout`); `step` never reads a clock. |
 | **K6** | Ghost and refinement observations leave as `Action::Observe(Obs)`, never read back by the shell for control decisions. Wherever a real `Action` exists, the conformance `Boundary` maps the real action; `Observe` never stands in for an unverified sink effect. |
 | **K7** | **K7a:** Safety at durable sinks is clock-free (enforced by `(epoch, holder)` / `term` CAS). **K7b:** Archetype B's lease exclusivity is a separate timed assume/guarantee proof at egress, kept outside the push-button safety kernel. |
-| **K8** | Every kernel ships with an independently written abstract specification (`std.model`, plus TLA+, Quint and Veil for fencing cores) and a `Boundary` mapping kernel observations to abstract labels. |
+| **K8** | Every kernel ships with an independently written abstract specification and a `Boundary` mapping kernel observations to abstract labels. For FLT-2 the executable specification is [`reg_step`](../../core/programs/fleet_kernel/register_model.hirsel), checked with `std.model.explore`. |
 | **K9** | Simulation captures `(Event, List[Action])` to a codec trace tape. In production, the shell captures it only under an explicitly enabled tape or trace setting, which may select a sample. |
 | **K10** | Monotone advisory state (routing hints, heartbeats, load scores) lives in a separate CALM kernel whose merge is a join-semilattice and never feeds fenced safety decisions. |
 | **K11** | **Atomic outbox (and volatile scope).** The shell persists the new `State` and emitted outbox actions atomically before releasing any send/grant action; actions may be delivered more than once and are replayed by id. **Volatile scope (K11-V):** a volatile ledger that persists nothing and releases directly is admissible only where every released execution either dies with its ledger or is accounted for before the slot is reused ([compute.md](compute.md)); durable control changes, limit-right transfers, receiver-committed effects and promised durable completions keep the durable rule at their owning authority. |
@@ -1251,11 +1251,11 @@ commits.
 - **T1 (Trace conformance & `SM1`).** Traces from simulation are checked in-process with
   `std.model.conforms` against the independent concurrent register model, and exported in
   `SM1` canonical format (lossless integers `> 2^53`) as NDJSON for TLA+/TLC trace validation
-  and ITF JSON for Quint model-based testing.
+  and ITF JSON for model-based testing.
 - **T2 (Unbounded-N inductive proof).** The abstract fencing protocol is proved inductive for
-  arbitrary node counts and epochs in Veil (Lean 4) — or TLAPS if Veil cannot express the
-  invariant — and cross-checked against bounded TLC before enabling production controller
-  takeovers.
+  arbitrary node counts and epochs in Veil (Lean 4). The executable FLT-2 specification
+  checks the six fencing invariants separately by exhaustively exploring three nodes, four
+  epochs and up to three in-flight claims.
 - **T3 (Code extraction gate).** `hirsel lean probe` runs directly on the production kernel
   reducer (`step` and `keys`). Only a clean probe opens CoreIR-to-Lean forward-simulation
   extraction; any unmodelled instruction kinds (such as `Alloc`, `Free`, `Grow` or `Release`)
