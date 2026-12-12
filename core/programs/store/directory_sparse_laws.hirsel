@@ -259,3 +259,337 @@ fn directory_sparse_park_byte_boundary(
     }
     Ok(())
 }
+
+// The two-rotation path took 2 pairs, 4 slot renames, 7 directory
+// barriers and 11 file syncs, including this fixture's three packs.
+// Observe the empty open and the first release separately. Root barriers
+// mark replies without settling any names in the child Store directory.
+fn genesis_io(trace: List[std.sim.fs.IoEvent]) {
+    let mut phase = 0u64
+    let mut syncs = 0u64
+    let mut fences = 0u64
+    let mut renames = 0u64
+    let mut packs = 0u64
+    let mut segments: Map[u64, ()] = map.new()
+    let mut ends: Map[u64, ()] = map.new()
+    for event in trace {
+        match event {
+            DirectorySynced(0, _) => {
+                if phase == 1
+                    && (
+                        syncs != 4
+                            || fences != 3
+                            || renames != 1
+                            || packs != 0
+                            || map.len(segments) != 1
+                            || map.len(ends) != 1
+                    ) {
+                    fail(
+                        "open: \(syncs) syncs, \(fences) fences, \(renames) renames, \(packs) packs",
+                    )
+                }
+                if phase == 2 {
+                    if syncs == 9
+                        && fences == 6
+                        && renames == 3
+                        && packs == 3
+                        && map.len(segments) == 1
+                        && map.len(ends) == 1 {
+                        return
+                    }
+                    fail(
+                        "activation: \(syncs) syncs, \(fences) fences, \(renames) renames, \(packs) packs, \(map.len(segments)) segments, \(map.len(ends)) ends",
+                    )
+                }
+                phase += 1
+            },
+            DirectorySynced(_, names) => {
+                fences += 1
+                for (name, node) in names {
+                    let path = option.unwrap(string.view_utf8(name))
+                    if csim_journal_segment(path) {
+                        map.insert(mut segments, node, ())
+                    } else if csim_journal_end(path) {
+                        map.insert(mut ends, node, ())
+                    }
+                }
+            },
+            FileSynced(_) => {
+                syncs += 1
+            },
+            Renamed(_, name, _, _) => {
+                if name == b"MANIFEST.a" || name == b"MANIFEST.b" {
+                    renames += 1
+                } else {
+                    packs += 1
+                }
+            },
+            _ => (),
+        }
+    }
+    fail("missing activation boundary")
+}
+
+fn genesis_activation(mut db: Db) -> Result[(), Error] waits {
+    let mut staging = install_old(db)?
+    let description = install_fixture_bytes(32, 65)
+    stage_activation(mut staging, 1, None, description, std.codec.of_bytes(), description)?
+    install_bound_activation(mut db, take staging, 1, description)
+}
+
+@test
+fn directory_genesis_io_and_reopen(tasks: Tasks, c: Clock, r: Random) -> Result[(), Error] waits {
+    let (
+        send,
+        recv,
+    ): (Sender[List[std.sim.fs.IoEvent]], Receiver[List[std.sim.fs.IoEvent]]) = channel.new(1)
+    let (
+        root,
+        server,
+    ) = sim_disk_mount_with(
+        tasks,
+        c,
+        std.sim.fs.new(),
+        std.sim.world.plan(30721),
+        8388608u64,
+        Some(IoOrder(take send)),
+    )
+    let dir = csim_publication_set_up(root, "store")?
+    let mut options = csim_publication_options()
+    options.pack_bytes = 262144
+    let mut db = open_funded(tasks, dir, c, r, options)?
+    host.sync_dir(root) ?=> Io
+    genesis_activation(mut db)?
+    host.sync_dir(root) ?=> Io
+    let id = identity(db)
+    drop(take db)
+    drop(take dir)
+    let mut image = sim_disk_unmount(take root, take server)
+    genesis_io(result.unwrap(channel.receive(recv)))
+    let mut cut = l66_cut(0)
+    std.sim.fs.crash(mut image, mut cut)
+    let (
+        after,
+        restarted,
+    ) = sim_disk_mount(tasks, c, take image, std.sim.world.plan(30722), 8388608u64)
+    let reopened_dir = host.open_dir(after, "store") ?=> Io
+    options.create = false
+    options.expect = Some(id)
+    let mut reopened = open_funded(tasks, reopened_dir, c, r, options)?
+    check_genesis_release(mut reopened, false)?
+    close(take reopened)?
+    drop(take reopened_dir)
+    let _ = sim_disk_unmount(take after, take restarted)
+    Ok(())
+}
+
+fn check_genesis_release(mut db: Db, written: bool) -> Result[(), Error] waits {
+    let rows = table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    let releases = system_table(
+        db,
+        "hirsel.runner.releases",
+        std.codec.key_u64(),
+        std.codec.of_bytes(),
+    )?
+    let (version_number, expected) = if written {
+        (2u64, Some(107u64))
+    } else {
+        (1u64, None)
+    }
+    let head = snapshot(db)
+    if version(head) != version_number
+        || get(reader(db)?, head, releases, 1)? != Some(install_fixture_bytes(32, 65))
+        || get(reader(db)?, head, rows, 7)? != expected {
+        fail("lost the first release or its acknowledged row")
+    }
+    Ok(())
+}
+
+@test
+fn directory_genesis_short_mirror_retry(
+    d: Dir,
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+) -> Result[(), Error] waits {
+    let backing = disk_test_directory(d)
+    let counts = latest.new(arc.new((0u64, 0u64)))
+    let (dir, port) = provide.dir(bytes 262144u64)
+    let proxy = task.spawn(
+        tasks,
+        bytes 8388608u64,
+        FdCountProxy(backing, port: take port, counts: latest.handle(counts)),
+        fn(take p: FdCountProxy) waits {
+            serve_fd_proxy(take p, true)
+        },
+    )
+    let mut options = csim_publication_options()
+    let Error(Io(Other(28))) = open_funded(tasks, dir, c, r, options) else {
+        fail("short genesis mirror did not refuse with ENOSPC")
+    }
+    host.sync_dir(dir) ?=> Io
+    let after = latest.read(counts)
+    assert(after.0 == 0)
+    let short = host.stat(backing, manifest.MANIFEST_A) ?=> Io
+    assert(short.size == 72)
+    let (id, first) = read_page_manifest_file(backing)?
+    assert(first.generation == 1 && first.first_live == 1)
+    options.create = false
+    options.expect = Some(id)
+    let mut retry = open_funded(tasks, backing, c, r, options)?
+    assert(version(snapshot(retry)) == 0)
+    let (_, _, mirror) = select_page_manifest_file(backing)?
+    assert(option.is_none(mirror))
+    genesis_activation(mut retry)?
+    check_genesis_release(mut retry, false)?
+    close(take retry)?
+    drop(take dir)
+    result.unwrap(task.join(take proxy))
+    Ok(())
+}
+
+// Native process-cut fixture. Run "write", SIGKILL after the ack while the
+// writer still holds LOCK, then run "read" against the same granted directory.
+pub fn directory_genesis_crash_main(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    argv: Args,
+    input: Stdin,
+    out: Stdout,
+) -> Result[(), Exit] waits {
+    let phase = option.unwrap(args.get(argv, 0))
+    let mut options = csim_publication_options()
+    options.create = phase == "write"
+    let mut db = result.unwrap(open_funded(tasks, d, c, r, options))
+    if options.create {
+        result.unwrap(genesis_activation(mut db))
+        let rows = result.unwrap(table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64()))
+        result.unwrap(retirement_put(mut db, rows, 7))
+        result.unwrap(stdout.write(out, "ACK\n"))
+        let mut stop: Bytes = list.with_capacity(1)
+        let _ = stdin.read(input, mut stop, Never)
+        return Error(Exit(status: 1))
+    }
+    assert(phase == "read")
+    result.unwrap(check_genesis_release(mut db, true))
+    result.unwrap(close(take db))
+    Ok(())
+}
+
+// Stop before each mutating open, write, sync or rename. Keep either all
+// pending names and bytes or only durable state. The primary rename may
+// survive one operation before its directory barrier in the former image.
+fn genesis_cut(tasks: Tasks, c: Clock, r: Random, k: u64) -> Result[(), Error] waits {
+    let (
+        tap,
+        _taps,
+    ): (Sender[std.sim.world.Receipt], Receiver[std.sim.world.Receipt]) = channel.new(8)
+    let (
+        arm,
+        gates,
+    ): (Sender[std.sim.fs.ServeGate], Receiver[std.sim.fs.ServeGate]) = channel.new(1)
+    let counts = latest
+        .new(arc.new(std.sim.fs.GateCounts(all: 0, writes: 0, barriers: 0, sync_dirs: 0)))
+    let room = 8388608u64
+    let (
+        root,
+        server,
+    ) = sim_disk_mount_tapped_gated(
+        tasks,
+        c,
+        std.sim.fs.new(),
+        std.sim.world.plan(30721),
+        room,
+        take tap,
+        take gates,
+        latest.handle(counts),
+    )
+    let dir = csim_publication_set_up(root, "store")?
+    let (fired, stop): (Sender[bool], Receiver[bool]) = channel.new(1)
+    let _ = channel.try_send(arm, ArmStop(after: k, scope: WriteOrBarrier, fired: take fired))
+    let mut options = csim_publication_options()
+    options.pack_bytes = 262144
+    let installed = match open_funded(tasks, dir, c, r, options) {
+        Ok(take opened) => {
+            let mut db = take opened
+            let result = genesis_activation(mut db)
+            if let Error(_) = result {
+                trust_opt_out("crash-sim/fault", mut db)
+            }
+            drop(take db)
+            take result
+        },
+        Error(take problem) => Error(take problem),
+    }
+    drop(take dir)
+    let image = sim_disk_unmount(take root, take server)
+    let stopped = match channel.try_receive(stop) {
+        Ok(true) => true,
+        _ => false,
+    }
+    if stopped != (k < 38) {
+        fail("missing or extra genesis stop at \(k)")
+    }
+    match installed {
+        Ok(()) if !stopped => (),
+        Error(Io(Closed)) | Error(Poisoned(Closed)) if stopped => (),
+        _ => fail("unexpected result at genesis stop \(k)"),
+    }
+    for keep in [false, true] {
+        let mut disk = clone(image)
+        let mut cut = if keep {
+            ss_cut(true)
+        } else {
+            l66_cut(0)
+        }
+        std.sim.fs.crash(mut disk, mut cut)
+        let (
+            after,
+            restarted,
+        ) = sim_disk_mount(tasks, c, take disk, std.sim.world.plan(30722), room)
+        let target = host.open_dir(after, "store") ?=> Io
+        // LOCK, five journal operations and five for the primary.
+        // Four for the sibling, three packs of four, one pack barrier
+        // and five for the next primary bring the second floor to 33.
+        let empty = k >= 11 || (keep && k == 10)
+        let schema = k >= 33 || (keep && k == 32)
+        options.create = false
+        match open_funded(tasks, target, c, r, options) {
+            Error(NotFound) if !empty => {
+                options.create = true
+                let retry = open_funded(tasks, target, c, r, options)?
+                assert(version(snapshot(retry)) == 0)
+                close(take retry)?
+            },
+            Ok(take opened) if empty => {
+                let mut db = take opened
+                if schema {
+                    check_genesis_release(mut db, false)?
+                } else {
+                    assert(version(snapshot(db)) == 0)
+                    genesis_activation(mut db)?
+                    check_genesis_release(mut db, false)?
+                }
+                close(take db)?
+            },
+            _ => fail("wrong recovery at genesis stop \(k), keep \(keep)"),
+        }
+        drop(take target)
+        let _ = sim_disk_unmount(take after, take restarted)
+    }
+    Ok(())
+}
+
+@test
+fn directory_genesis_publication_cuts(
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+) -> Result[(), Error] waits {
+    for k in 0u64 .. 39 {
+        genesis_cut(tasks, c, r, k)?
+    }
+    Ok(())
+}
