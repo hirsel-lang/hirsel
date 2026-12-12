@@ -834,6 +834,7 @@ fn run_slot(p: &Pool, ix: usize, initially_handed: bool) {
     // A wake or lazy spawn handed this worker the search role (already counted).
     let mut handed = initially_handed;
     let mut arena_warmed = false;
+    let mut collect = super::poll::WorkerCollect::new();
     loop {
         if !crate::run_stop::is_ended()
             && let Some(u) = find(p, ix)
@@ -843,6 +844,7 @@ fn run_slot(p: &Pool, ix: usize, initially_handed: bool) {
             }
             // SAFETY: a dequeued unit.
             unsafe { run_unit(p, ix, u, &mut host) };
+            collect.on_turn();
             continue;
         }
         if pool_done(p) {
@@ -877,13 +879,14 @@ fn run_slot(p: &Pool, ix: usize, initially_handed: bool) {
         if let Some(u) = got {
             // SAFETY: a dequeued unit.
             unsafe { run_unit(p, ix, u, &mut host) };
+            collect.on_turn();
             continue;
         }
         if pool_done(p) {
             break;
         }
         crate::code::worker_park();
-        handed = park_slot(p, ix);
+        handed = park_slot(p, ix, &mut collect);
     }
 }
 

@@ -68,6 +68,27 @@ impl AdmittedCache {
     }
 }
 
+/// Whether two launch plans give an Execution the same grant table and `places`
+/// stream. The root limit, Place allowance and target are not grants: a
+/// replacement registers under its own.
+pub(super) fn same_grants(head: &LaunchPlan, next: &LaunchPlan) -> bool {
+    let LaunchPlan {
+        parameters,
+        net_rules,
+        unix_roots,
+        env_patterns,
+        root_limit: _,
+        place_allowance: _,
+        accepts_place_links,
+        target: _,
+    } = head;
+    *parameters == next.parameters
+        && *accepts_place_links == next.accepts_place_links
+        && *net_rules == next.net_rules
+        && *unix_roots == next.unix_roots
+        && *env_patterns == next.env_patterns
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

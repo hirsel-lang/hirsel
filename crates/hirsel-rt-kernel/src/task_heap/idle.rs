@@ -25,30 +25,29 @@ pub fn has_retaining() -> bool {
 #[cfg_attr(hirsel_runtime_size, optimize(size))]
 pub fn purge() {
     returns::purge();
-    crate::shards::purge().unwrap_or_else(|_| host_memory());
-    if RETAINING_HEAPS.load(Ordering::Relaxed) == 0 {
-        return;
-    }
-    let heaps = std::mem::take(
-        &mut *RETAINING
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner),
-    );
-    RETAINING_HEAPS.fetch_sub(heaps.len(), Ordering::Relaxed);
-    // Returns list the heap while holding its page cache, so release
-    // the list lock before taking any cache lock.
-    for heap in heaps {
-        let mut cache = heap
-            .cache()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache.listed = false;
-        cache.purge_slabs();
-        heap.cached_slabs.store(0, Ordering::Relaxed);
-        while let Some(oldest) = cache.dedicated.remove_oldest() {
-            cache.dedicated.purge(oldest);
+    if RETAINING_HEAPS.load(Ordering::Relaxed) != 0 {
+        let heaps = std::mem::take(
+            &mut *RETAINING
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        RETAINING_HEAPS.fetch_sub(heaps.len(), Ordering::Relaxed);
+        // Returns list the heap while holding its page cache, so release
+        // the list lock before taking any cache lock.
+        for heap in heaps {
+            let mut cache = heap
+                .cache()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cache.listed = false;
+            cache.purge_slabs();
+            heap.cached_slabs.store(0, Ordering::Relaxed);
+            while let Some(oldest) = cache.dedicated.remove_oldest() {
+                cache.dedicated.purge(oldest);
+            }
         }
     }
+    crate::shards::purge().unwrap_or_else(|_| host_memory());
 }
 
 impl Heap {
@@ -203,6 +202,29 @@ impl Heap {
             }
         }
         if crate::unit::untied() {
+            for head in state.heads.as_flattened() {
+                if let Some(page) = *head {
+                    // SAFETY: every head is a live slab owned by this heap.
+                    unsafe {
+                        let slots = &*page.as_ref().slots.get();
+                        if slots.live == 0 {
+                            let spread = &*page.as_ref().spread.get();
+                            if spread.listed.is_some() {
+                                // Non-header pages were already counted in `state.listed`.
+                                total = total.saturating_add(native);
+                            } else {
+                                let pages = (spread.touched as usize)
+                                    .div_ceil(native)
+                                    .clamp(1, SLAB / native);
+                                let discarded = (slots.discarded.count_ones() as usize)
+                                    .min(pages.saturating_sub(1));
+                                total =
+                                    total.saturating_add(pages.saturating_sub(discarded) * native);
+                            }
+                        }
+                    }
+                }
+            }
             let slabs = self.cached_slabs.load(Ordering::Relaxed);
             total = total.saturating_add(slabs.saturating_mul(SLAB));
         }
@@ -243,15 +265,38 @@ impl Heap {
         };
         // Untied units trim via the park-time deferred-bytes cap / deadline
         // rather than the tied worker's idle purge.
-        if crate::unit::untied()
-            && self.cached_slabs.load(Ordering::Relaxed) != 0
-            && let Some(cache) = self.cache.get()
-        {
-            cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .purge_slabs();
-            self.cached_slabs.store(0, Ordering::Relaxed);
+        if crate::unit::untied() {
+            let native = page_bytes();
+            for kind in 0..NATIVE_KINDS {
+                for bin in 0..SLAB_BINS {
+                    // SAFETY: an empty head has no outstanding slots, including
+                    // foreign returns. Detach it from both lists before disposal.
+                    unsafe {
+                        if let Some(page) = state.heads[kind][bin]
+                            && (*page.as_ref().slots.get()).live == 0
+                        {
+                            let touched =
+                                ((*page.as_ref().spread.get()).touched as usize).min(SLAB);
+                            release::unlist(state, page);
+                            state.unlink(page, Page::class(page));
+                            if touched > native {
+                                let bytes = (touched - native).next_multiple_of(native);
+                                release::discard(page.as_ptr().addr() + native, bytes);
+                            }
+                            Page::dispose(page);
+                        }
+                    }
+                }
+            }
+            if self.cached_slabs.load(Ordering::Relaxed) != 0
+                && let Some(cache) = self.cache.get()
+            {
+                cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .purge_slabs();
+                self.cached_slabs.store(0, Ordering::Relaxed);
+            }
         }
         let mut listed = std::mem::take(&mut state.listed);
         for page in listed.drain(..) {

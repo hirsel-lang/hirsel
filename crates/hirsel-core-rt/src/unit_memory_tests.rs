@@ -660,3 +660,122 @@ fn native_metadata_digest_is_lazy_and_resolves_from_guest_fiber_on_memory_thread
         assert_eq!(helper_digest.lock().unwrap().as_slice(), expected.as_ref());
     });
 }
+
+#[test]
+fn untied_park_trim_disposes_empty_spare_slabs_and_retention_decays_cold_stocks() {
+    if hirsel_test_platform::process::run_isolated(
+        "units::memory::tests::untied_park_trim_disposes_empty_spare_slabs_and_retention_decays_cold_stocks",
+    ) {
+        return;
+    }
+    use hirsel_rt_kernel::block;
+    use hirsel_rt_kernel::extent::page_bytes;
+    use hirsel_rt_kernel::heap::SLAB;
+    use hirsel_rt_kernel::task_heap::{RELEASE_DELAY_MS, deferred_trim_bytes};
+
+    const WORKERS: usize = 2;
+    let plan = UntiedPlan::derive(
+        1,
+        WORKERS,
+        128 * MIB as u64,
+        HostEnvelope {
+            memory_limit: Some(1024 * MIB as u64),
+            ..HostEnvelope::UNLIMITED
+        },
+        ReactorChoice::Readiness(hirsel_rt_reactor::Fallback::Planned),
+    )
+    .unwrap();
+    let pollers = hirsel_rt_reactor::slot_readiness_pollers(WORKERS, here).unwrap();
+    assert_eq!(
+        launch_planned(
+            plan,
+            pollers,
+            &|| {
+                // 1. Unspread empty spare slabs across multiple size classes must be
+                // detected by `park_trim` and disposed after `RELEASE_DELAY_MS`.
+                let ctx = context::with_unit_heap(4 * MIB as u64, context::default_keys());
+                let sizes = [24usize, 48, 96, 192, 384, 768];
+                let mut slab_bases = Vec::new();
+                for &sz in &sizes {
+                    let b = block::Block::new(&ctx, Some(sz as u64), sz, 8).unwrap();
+                    // SAFETY: freshly allocated writable block of `sz` bytes.
+                    unsafe { b.pointer().as_ptr().write_bytes(0x55, sz) };
+                    slab_bases.push(b.pointer().addr().get() & !(SLAB - 1));
+                    // SAFETY: owning context frees each block once.
+                    unsafe { block::free_in(&ctx, b.into_raw(), sz as u64) };
+                }
+                let heap = ctx.existing_heap().unwrap();
+                assert!(
+                    unsafe { heap.pending() },
+                    "emptied unspread spare heads must arm untied park trim"
+                );
+                let due = unsafe { heap.park_trim() }
+                    .expect("small spare set must defer under DEFERRED_TRIM_CAP_BYTES");
+                assert!(deferred_trim_bytes() >= sizes.len() * page_bytes());
+                while hirsel_rt_kernel::units::now() <= due {
+                    hirsel_rt_kernel::units::park(Some(due + 1_000_000));
+                }
+                unsafe { heap.finish_park_trim() };
+                assert_eq!(deferred_trim_bytes(), 0);
+                assert!(
+                    !unsafe { heap.pending() },
+                    "trimmed untied heap must dispose all empty spare heads"
+                );
+                // Wait briefly for `hirsel-memory` to finish async `slab.dispose()`.
+                let memory = &hirsel_rt_kernel::units::pool().memory;
+                let wait_until = hirsel_rt_kernel::units::now() + 2_000_000_000;
+                loop {
+                    let any_res = slab_bases.iter().any(|&base| unsafe {
+                        hirsel_rt_kernel::host::resident_pages(base, SLAB) != 0
+                    });
+                    if !any_res {
+                        break;
+                    }
+                    assert!(
+                        hirsel_rt_kernel::units::now() < wait_until,
+                        "disposed empty spare slabs stayed resident"
+                    );
+                    hirsel_rt_kernel::units::park(Some(
+                        hirsel_rt_kernel::units::now() + 10_000_000,
+                    ));
+                }
+                drop(ctx);
+
+                // 2. Cold surplus task stacks in `Memory::retention` must decay even while
+                // this Unit stays active (preventing monotonic hold RSS growth).
+                let base_retained = memory.retained_used.load(Ordering::Acquire);
+                let mut stacks = Vec::new();
+                for _ in 0..24 {
+                    stacks.push(memory.take_task_stack().unwrap());
+                }
+                let stack_bytes = stacks[0].committed_bytes();
+                for stack in stacks {
+                    memory.put_task_stack(stack);
+                }
+                let peak_retained = memory.retained_used.load(Ordering::Acquire);
+                assert!(
+                    peak_retained >= base_retained + 20 * stack_bytes,
+                    "expected retained stacks to raise retained_used"
+                );
+                let target_retained = base_retained + 2 * stack_bytes;
+                let decay_deadline =
+                    hirsel_rt_kernel::units::now() + (4_000 + RELEASE_DELAY_MS as u64) * 1_000_000;
+                while memory.retained_used.load(Ordering::Acquire) > target_retained {
+                    assert!(
+                        hirsel_rt_kernel::units::now() < decay_deadline,
+                        "cold retained task stacks did not decay"
+                    );
+                    // Wake periodically so the pool is not continuously idle, proving
+                    // time-based cold decay reclaims surplus even under activity.
+                    hirsel_rt_kernel::units::park(Some(
+                        hirsel_rt_kernel::units::now() + 40_000_000,
+                    ));
+                }
+                0
+            },
+            0,
+        )
+        .unwrap(),
+        0,
+    );
+}

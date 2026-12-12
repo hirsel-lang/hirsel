@@ -439,7 +439,7 @@ pub(super) unsafe fn trim_page(page: PagePointer) {
         spread.touched = (32 - keep.leading_zeros()) * native as u32;
         spread.spread = spread.touched as usize > 2 * native;
         if !spread.spread {
-            slots.watch = usize::from(!slots.head);
+            slots.watch = usize::from(!slots.head || crate::unit::untied());
         } else {
             slots.watch = watch_for_spread(slots.bump, stride, native);
         }
@@ -497,7 +497,10 @@ unsafe fn release_slow(mut state: Local<'_>, page: PagePointer, payload: NonNull
                 pages.link(page, class);
             }
         } else if !was_out && slots.head {
-            // Already the queue head: it stays as the spare.
+            // Already the queue head: it stays as the spare until park trim.
+            if crate::unit::untied() {
+                heap.pending.set(true);
+            }
         } else if pages.spare(class).is_none() {
             // The emptied page becomes the spare, its key the current list's.
             if !was_out {
@@ -505,6 +508,9 @@ unsafe fn release_slow(mut state: Local<'_>, page: PagePointer, payload: NonNull
             }
             pages.file_current(class);
             pages.link(page, class);
+            if crate::unit::untied() {
+                heap.pending.set(true);
+            }
         } else {
             if !was_out {
                 pages.unlink(page, class);

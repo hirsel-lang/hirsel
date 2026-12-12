@@ -51,6 +51,7 @@ pub mod ingress {
 pub(crate) mod link_rights;
 #[cfg(target_os = "linux")]
 pub mod linux;
+pub(crate) mod places_watch;
 pub mod resolver;
 pub(crate) mod tcp_options;
 pub(crate) mod tcp_stamps;

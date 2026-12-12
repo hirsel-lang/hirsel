@@ -11,7 +11,7 @@ use std::{
     collections::VecDeque,
     sync::{
         Arc, Condvar, Mutex, OnceLock,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
 };
@@ -26,6 +26,11 @@ pub use stacks::UnitStack;
 const MAP_BURST_BEFORE_RECLAIM: usize = 8;
 const RECLAIM_TURN_ITEMS: usize = 8;
 const RECLAIM_TURN_BYTES: usize = 4 << 20;
+/// Cold entries untouched at the tail of LIFO retention past this age are
+/// returned to the OS even while workers stay busy, bounding hold RSS.
+const COLD_RETENTION_NS: u64 = 1_500_000_000;
+const DECAY_TICK_MS: u64 = 500;
+const DECAY_TICK_NS: u64 = DECAY_TICK_MS * 1_000_000;
 
 type Job = Box<dyn FnOnce() + Send>;
 
@@ -89,6 +94,9 @@ pub struct Memory {
     stackful: AtomicUsize,
     pub retained_used: AtomicUsize,
     retained_peak: AtomicUsize,
+    /// Set while `hirsel-memory` is parked in an unbounded `ready.wait` with no
+    /// evictable retention so `keep()` wakes it once to arm `DECAY_TICK_MS`.
+    decay_sleeping: AtomicBool,
     pub work: Mutex<Work>,
     ready: Condvar,
 }
@@ -129,6 +137,7 @@ impl Memory {
             stackful: AtomicUsize::new(0),
             retained_used: AtomicUsize::new(0),
             retained_peak: AtomicUsize::new(0),
+            decay_sleeping: AtomicBool::new(false),
             work: Mutex::new(Work {
                 maps: VecDeque::new(),
                 releases: VecDeque::with_capacity(plan.reclaim_slots.min(64)),
@@ -314,6 +323,16 @@ impl Memory {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .keep(select, item, bytes);
+                std::sync::atomic::fence(Ordering::SeqCst);
+                if self.decay_sleeping.load(Ordering::SeqCst)
+                    && self.decay_sleeping.swap(false, Ordering::AcqRel)
+                {
+                    let _work = self
+                        .work
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    self.ready.notify_one();
+                }
                 return;
             }
             let evicted = {
@@ -541,30 +560,104 @@ impl Memory {
         }
     }
 
+    fn has_evictable_retained(&self) -> bool {
+        if !self.has_retained() {
+            return false;
+        }
+        self.retention
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .has_evictable((self.plan.total_slots(), 1))
+    }
+
+    fn decay_cold_stocks(&self, now_ns: u64, limit: Option<usize>) {
+        let older_than_ns = now_ns.saturating_sub(COLD_RETENTION_NS);
+        let warm = (self.plan.total_slots(), 1);
+        let mut disposed = 0usize;
+        loop {
+            if limit.is_some_and(|max| disposed >= max) {
+                return;
+            }
+            if !self
+                .work
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .maps
+                .is_empty()
+            {
+                return;
+            }
+            let next = self
+                .retention
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .pop_expired(older_than_ns, warm);
+            match next {
+                Some((bytes, item)) => {
+                    self.release_retained(bytes);
+                    item.dispose();
+                    disposed += 1;
+                }
+                None => break,
+            }
+        }
+        if crate::shards::retaining()
+            && self
+                .work
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .maps
+                .is_empty()
+        {
+            let _ = crate::shards::purge();
+        }
+    }
+
     #[expect(clippy::unwrap_used, reason = "a nonempty queue pops a map")]
     fn run(&self) {
         enum Next {
             Map(Job),
             Reclaim(Vec<(usize, Reclaim)>),
             Purge,
+            Decay,
             Stop,
         }
         let mut maps_since_reclaim = 0usize;
+        let mut last_decay_ns = crate::tasks::clock::monotonic_ns();
         loop {
             let next = {
                 let mut work = self
                     .work
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut decay_due = false;
                 while work.maps.is_empty()
                     && work.releases.is_empty()
                     && !work.purge_idle
                     && !work.closing
                 {
-                    work = self
-                        .ready
-                        .wait(work)
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if self.has_evictable_retained() || crate::shards::retaining() {
+                        let (guard, wait) = self
+                            .ready
+                            .wait_timeout(work, std::time::Duration::from_millis(DECAY_TICK_MS))
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        work = guard;
+                        if wait.timed_out() {
+                            decay_due = true;
+                            break;
+                        }
+                    } else {
+                        self.decay_sleeping.store(true, Ordering::SeqCst);
+                        if self.has_evictable_retained() || crate::shards::retaining() {
+                            self.decay_sleeping.store(false, Ordering::Relaxed);
+                            continue;
+                        }
+                        work = self
+                            .ready
+                            .wait(work)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        self.decay_sleeping.store(false, Ordering::Relaxed);
+                    }
                 }
                 // Reclamation runs under its own service budget: urgent maps
                 // and waiter refills run ahead of background refills and
@@ -603,6 +696,11 @@ impl Memory {
                     maps_since_reclaim = 0;
                     work.purge_idle = false;
                     Next::Purge
+                } else if work.closing {
+                    Next::Stop
+                } else if decay_due {
+                    maps_since_reclaim = 0;
+                    Next::Decay
                 } else {
                     Next::Stop
                 }
@@ -630,10 +728,27 @@ impl Memory {
                     work.pending_slots -= disposed_slots;
                 }
                 Next::Purge => {
-                    crate::task_heap::purge();
                     self.purge_stocks(true);
+                    crate::task_heap::purge();
+                    super::collect_allocator(true);
+                    last_decay_ns = crate::tasks::clock::monotonic_ns();
+                    continue;
+                }
+                Next::Decay => {
+                    let now = crate::tasks::clock::monotonic_ns();
+                    last_decay_ns = now;
+                    self.decay_cold_stocks(now, None);
+                    super::collect_allocator(true);
+                    continue;
                 }
                 Next::Stop => break,
+            }
+            let now = crate::tasks::clock::monotonic_ns();
+            if now.saturating_sub(last_decay_ns) >= DECAY_TICK_NS {
+                last_decay_ns = now;
+                if self.has_evictable_retained() || crate::shards::retaining() {
+                    self.decay_cold_stocks(now, Some(64));
+                }
             }
         }
         self.purge_stocks(false);

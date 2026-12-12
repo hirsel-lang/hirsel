@@ -814,7 +814,8 @@ pub fn in_unit() -> bool {
 #[path = "units_poll.rs"]
 pub mod poll;
 pub(crate) use hooks::{has_xready, take_xready};
-use poll::{check_slot, has_poll_sources, notify_worker, park_slot};
+pub use poll::set_allocator_collect_hook;
+use poll::{check_slot, collect_allocator, has_poll_sources, notify_worker, park_slot};
 pub use poll::{here, wake_slot};
 
 fn find(p: &Pool, ix: usize) -> Option<UnitPointer<Unit>> {

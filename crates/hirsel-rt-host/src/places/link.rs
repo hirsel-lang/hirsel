@@ -15,10 +15,13 @@ use std::{
     io::Write,
     num::NonZeroU64,
     os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+        fd::{AsRawFd, OwnedFd},
         unix::net::UnixStream,
     },
-    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Instant,
 };
 
@@ -142,6 +145,9 @@ struct Job {
 
 struct State {
     open: bool,
+    /// Unstarted stream held while dormant; promoted to reader/writer threads on
+    /// first outbound traffic or inbound socket readiness.
+    dormant: Option<UnixStream>,
     /// Framed numbered issues (with their id) and cancels, in write order.
     sending: VecDeque<(Option<NonZeroU64>, Vec<u8>)>,
     management: VecDeque<Job>,
@@ -157,12 +163,16 @@ struct State {
 }
 
 pub(super) struct Link {
+    self_weak: Weak<Self>,
+    watch_id: u64,
     state: Mutex<State>,
     ready: Condvar,
     window: usize,
     /// The split Hub pair whose relay holds this link's Tier 1 carriers.
     relay: Option<u64>,
 }
+
+static NEXT_WATCH_ID: AtomicU64 = AtomicU64::new(1);
 
 /// A numbered issue before its id is minted: a call or a link open.
 pub(super) struct Issue<'a> {
@@ -171,16 +181,21 @@ pub(super) struct Issue<'a> {
 }
 
 impl Link {
-    /// Take the stream: one thread writes, one reads and routes answers.
+    /// Take the stream: keep dormant on the shared watcher until outbound traffic
+    /// or inbound socket readiness promotes it to dedicated reader/writer threads.
     pub(super) fn start(
         stream: UnixStream,
         window: exchange::SourceWindow,
         relay: Option<u64>,
     ) -> std::io::Result<Arc<Self>> {
-        let reader = stream.try_clone()?;
-        let link = Arc::new(Self {
+        let watch_id = NEXT_WATCH_ID.fetch_add(1, Ordering::Relaxed);
+        let fd = stream.as_raw_fd();
+        let link = Arc::new_cyclic(|weak| Self {
+            self_weak: weak.clone(),
+            watch_id,
             state: Mutex::new(State {
                 open: true,
+                dormant: Some(stream),
                 sending: VecDeque::new(),
                 management: VecDeque::new(),
                 awaiting: None,
@@ -194,19 +209,65 @@ impl Link {
             window: window.get() as usize,
             relay,
         });
-        let writer = link.clone();
+        let weak = Arc::downgrade(&link);
+        if crate::host::places_watch::register(watch_id, fd, move || {
+            if let Some(link) = weak.upgrade() {
+                link.activate_if_dormant();
+            }
+        }) {
+            return Ok(link);
+        }
+        let stream = link
+            .lock()
+            .dormant
+            .take()
+            .ok_or_else(|| std::io::Error::other("dormant stream missing"))?;
+        link.spawn_io(stream)?;
+        Ok(link)
+    }
+
+    fn spawn_io(self: &Arc<Self>, stream: UnixStream) -> std::io::Result<()> {
+        let reader = stream.try_clone()?;
+        let writer = self.clone();
         std::thread::Builder::new()
             .name("hirsel-places".into())
             .spawn(move || writer.write_loop(stream))?;
-        let routes = link.clone();
+        let routes = self.clone();
         if let Err(e) = std::thread::Builder::new()
             .name("hirsel-places-read".into())
             .spawn(move || routes.read_loop(reader))
         {
-            link.close();
+            self.close();
             return Err(e);
         }
-        Ok(link)
+        Ok(())
+    }
+
+    fn activate_taken(&self, stream: UnixStream) {
+        crate::host::places_watch::unregister(self.watch_id);
+        let Some(link) = self.self_weak.upgrade() else {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+            return;
+        };
+        if link.spawn_io(stream).is_err() {
+            link.close();
+        }
+    }
+
+    fn activate_if_dormant(self: &Arc<Self>) {
+        let dormant = {
+            let mut state = self.lock();
+            if !state.open {
+                None
+            } else {
+                state.dormant.take()
+            }
+        };
+        if let Some(stream) = dormant {
+            if self.spawn_io(stream).is_err() {
+                self.close();
+            }
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -215,12 +276,18 @@ impl Link {
 
     /// Queue a management request, answered after every earlier one.
     pub(super) fn manage(&self, frame: Vec<u8>, waiter: Waiter) -> Result<(), u8> {
-        let mut state = self.lock();
-        if !state.open {
-            return Err(UNAVAILABLE);
+        let dormant = {
+            let mut state = self.lock();
+            if !state.open {
+                return Err(UNAVAILABLE);
+            }
+            state.management.push_back(Job { frame, waiter });
+            self.ready.notify_all();
+            state.dormant.take()
+        };
+        if let Some(stream) = dormant {
+            self.activate_taken(stream);
         }
-        state.management.push_back(Job { frame, waiter });
-        self.ready.notify_all();
         Ok(())
     }
 
@@ -270,6 +337,11 @@ impl Link {
         }
         state.sending.push_back((Some(id), frame));
         self.ready.notify_all();
+        let dormant = state.dormant.take();
+        drop(state);
+        if let Some(stream) = dormant {
+            self.activate_taken(stream);
+        }
         Ok(id)
     }
 
@@ -601,35 +673,58 @@ impl Link {
     /// The stream is gone: management waiters hear `Unavailable`, a call that never left
     /// hears `Unavailable` and one that may have left hears `InDoubt`.
     pub(super) fn close(&self) {
-        let mut state = self.lock();
-        state.open = false;
-        if let Some(pair) = self.relay {
-            super::carrier::relay_release(pair, None);
-        }
-        state.sending.clear();
-        if let Some(acceptor) = state.acceptor.take() {
-            acceptor.finish((0, Vec::new()));
-        }
-        let jobs: Vec<Job> = state
-            .awaiting
-            .take()
-            .into_iter()
-            .chain(state.management.drain(..))
-            .collect();
-        for job in jobs {
-            job.waiter.finish((UNAVAILABLE, Vec::new()));
-        }
-        for (_, flight) in state.flights.drain() {
-            if let Some(waiter) = flight.waiter {
-                let tag = if flight.sent && !flight.link {
-                    IN_DOUBT
-                } else {
-                    UNAVAILABLE
-                };
-                waiter.finish((tag, Vec::new()));
+        let dormant = {
+            let mut state = self.lock();
+            state.open = false;
+            let dormant = state.dormant.take();
+            if let Some(pair) = self.relay {
+                super::carrier::relay_release(pair, None);
             }
+            state.sending.clear();
+            if let Some(acceptor) = state.acceptor.take() {
+                acceptor.finish((0, Vec::new()));
+            }
+            let jobs: Vec<Job> = state
+                .awaiting
+                .take()
+                .into_iter()
+                .chain(state.management.drain(..))
+                .collect();
+            for job in jobs {
+                job.waiter.finish((UNAVAILABLE, Vec::new()));
+            }
+            for (_, flight) in state.flights.drain() {
+                if let Some(waiter) = flight.waiter {
+                    let tag = if flight.sent && !flight.link {
+                        IN_DOUBT
+                    } else {
+                        UNAVAILABLE
+                    };
+                    waiter.finish((tag, Vec::new()));
+                }
+            }
+            self.ready.notify_all();
+            dormant
+        };
+        if let Some(stream) = dormant {
+            crate::host::places_watch::unregister(self.watch_id);
+            let _ = stream.shutdown(std::net::Shutdown::Both);
         }
-        self.ready.notify_all();
+    }
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        if let Some(stream) = self
+            .state
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .dormant
+            .take()
+        {
+            crate::host::places_watch::unregister(self.watch_id);
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
     }
 }
 

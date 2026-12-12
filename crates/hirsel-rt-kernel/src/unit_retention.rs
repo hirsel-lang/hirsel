@@ -3,7 +3,7 @@ use super::{Extent, Reclaim, Slab, Stack, UnitStack};
 use std::collections::VecDeque;
 
 pub struct Stock<T> {
-    idle: VecDeque<(T, usize, u64)>,
+    idle: VecDeque<(T, usize, u64, u64)>,
     stats: bool,
     bytes: usize,
     peak: usize,
@@ -29,13 +29,13 @@ impl<T> Stock<T> {
 
     #[expect(clippy::unwrap_used, reason = "the found index is in range")]
     fn take(&mut self, mut fits: impl FnMut(&T) -> bool) -> Option<(T, usize)> {
-        let Some(index) = self.idle.iter().rposition(|(item, _, _)| fits(item)) else {
+        let Some(index) = self.idle.iter().rposition(|(item, _, _, _)| fits(item)) else {
             if self.stats {
                 self.misses += 1;
             }
             return None;
         };
-        let (item, bytes, _) = self.idle.remove(index).unwrap();
+        let (item, bytes, _, _) = self.idle.remove(index).unwrap();
         if self.stats {
             self.bytes -= bytes;
             self.hits += 1;
@@ -43,8 +43,8 @@ impl<T> Stock<T> {
         Some((item, bytes))
     }
 
-    fn push(&mut self, item: T, bytes: usize, seq: u64) {
-        self.idle.push_back((item, bytes, seq));
+    fn push(&mut self, item: T, bytes: usize, seq: u64, kept_ns: u64) {
+        self.idle.push_back((item, bytes, seq, kept_ns));
         if self.stats {
             self.bytes += bytes;
             self.peak = self.peak.max(self.bytes);
@@ -52,11 +52,18 @@ impl<T> Stock<T> {
     }
 
     fn first(&self) -> Option<u64> {
-        self.idle.front().map(|(_, _, seq)| *seq)
+        self.idle.front().map(|(_, _, seq, _)| *seq)
+    }
+
+    fn first_if_older(&self, older_than_ns: u64) -> Option<u64> {
+        self.idle
+            .front()
+            .filter(|(_, _, _, kept_ns)| *kept_ns <= older_than_ns)
+            .map(|(_, _, seq, _)| *seq)
     }
 
     fn pop(&mut self) -> Option<(T, usize)> {
-        let (item, bytes, _) = self.idle.pop_front()?;
+        let (item, bytes, _, _) = self.idle.pop_front()?;
         if self.stats {
             self.bytes -= bytes;
         }
@@ -118,12 +125,71 @@ impl Retention {
     ) {
         let seq = self.next;
         self.next += 1;
-        select(self).push(item, bytes, seq);
+        let kept_ns = crate::tasks::clock::turn_monotonic_ns();
+        select(self).push(item, bytes, seq, kept_ns);
         self.used += bytes;
         #[cfg(feature = "unit-check")]
         {
             self.peak = self.peak.max(self.used);
         }
+    }
+
+    pub(super) fn has_evictable(&self, warm: (usize, usize)) -> bool {
+        let base = self.unit_stacks.idle.len() > warm.0
+            || self.task_stacks.idle.len() > warm.1
+            || !self.slabs.is_empty()
+            || !self.pages.is_empty();
+        #[cfg(feature = "record")]
+        {
+            base || !self.tapes.is_empty()
+        }
+        #[cfg(not(feature = "record"))]
+        base
+    }
+
+    /// The oldest item kept at or before `older_than_ns`, leaving the newest
+    /// `warm.0` unit stacks and `warm.1` task stacks in stock.
+    #[expect(clippy::unwrap_used, reason = "a found oldest entry pops")]
+    pub(super) fn pop_expired(
+        &mut self,
+        older_than_ns: u64,
+        warm: (usize, usize),
+    ) -> Option<(usize, Reclaim)> {
+        type Pop = fn(&mut Retention) -> Option<(usize, Reclaim)>;
+        let units = self.unit_stacks.idle.len() > warm.0;
+        let tasks = self.task_stacks.idle.len() > warm.1;
+        let stocks: &[(Option<u64>, Pop)] = &[
+            (
+                self.unit_stacks
+                    .first_if_older(older_than_ns)
+                    .filter(|_| units),
+                |s| s.unit_stacks.pop().map(|(x, n)| (n, Reclaim::UnitStack(x))),
+            ),
+            (
+                self.task_stacks
+                    .first_if_older(older_than_ns)
+                    .filter(|_| tasks),
+                |s| s.task_stacks.pop().map(|(x, n)| (n, Reclaim::TaskStack(x))),
+            ),
+            (self.slabs.first_if_older(older_than_ns), |s| {
+                s.slabs.pop().map(|(x, n)| (n, Reclaim::Slab(x)))
+            }),
+            (self.pages.first_if_older(older_than_ns), |s| {
+                s.pages.pop().map(|(x, n)| (n, Reclaim::Page(x)))
+            }),
+            #[cfg(feature = "record")]
+            (self.tapes.first_if_older(older_than_ns), |s| {
+                s.tapes.pop().map(|(x, n)| (n, Reclaim::Tape(x)))
+            }),
+        ];
+        let (_, pop) = stocks
+            .iter()
+            .copied()
+            .filter_map(|(seq, pop)| Some((seq?, pop)))
+            .min_by_key(|(seq, _)| *seq)?;
+        let (bytes, item) = pop(self).unwrap();
+        self.used -= bytes;
+        Some((bytes, item))
     }
 
     pub(super) fn cutoff(&self) -> u64 {

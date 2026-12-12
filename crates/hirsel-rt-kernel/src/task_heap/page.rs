@@ -177,8 +177,10 @@ impl Page {
             let slots = &mut *page.as_ref().slots.get();
             slots.head = head;
             if !(*page.as_ref().spread.get()).spread {
-                // An unspread head can become its own empty spare.
-                slots.watch = usize::from(!head);
+                // An unspread head can become its own empty spare. In untied
+                // mode, watch `1` so emptying a head enters `release_slow` and
+                // arms park-time spare disposal.
+                slots.watch = usize::from(!head || crate::unit::untied());
             }
         }
     }

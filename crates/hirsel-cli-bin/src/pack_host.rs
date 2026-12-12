@@ -1,3 +1,6 @@
+#[cfg(feature = "mimalloc")]
+hirsel_guard::install!(mimalloc::MiMalloc: mimalloc::MiMalloc);
+#[cfg(not(feature = "mimalloc"))]
 hirsel_guard::install!();
 
 // Prints wait while a standard stream is full (`hirsel_guard::output`).
@@ -21,6 +24,7 @@ fn generation_lease() -> Result<Option<std::os::fd::OwnedFd>, Box<dyn std::error
 }
 
 fn main() {
+    hirsel_core_driver::working_sets::configure_allocator();
     hirsel_cli::enable_wake_phases_from_env();
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     if let Some((first, rest)) = args.split_first() {

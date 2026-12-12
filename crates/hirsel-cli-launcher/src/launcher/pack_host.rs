@@ -10,7 +10,7 @@
 //! replacement whose launch plan names other grants than its head's Execution
 //! was opened with is refused at Stage; the launcher replaces that Place cold.
 mod admitted;
-use admitted::AdmittedCache;
+use admitted::{AdmittedCache, same_grants};
 mod describe;
 mod notices;
 pub use describe::{inspect_admitted_place, inspect_packed_place};
@@ -604,6 +604,7 @@ impl Host<'_> {
                         _ => {
                             board.places.remove(&ended);
                             board.tell(Notice::Ended(ended, status));
+                            board.notify_reap();
                         }
                     }
                 },
@@ -710,14 +711,56 @@ impl Host<'_> {
         stop_place(&mut self.board.lock().unwrap(), child, kill);
     }
 
+    fn reap_places(&mut self, runtime: &mut ContainedWorker) -> bool {
+        let ended: Vec<Held> = {
+            let board = self.board.lock().unwrap();
+            let gone: Vec<Child> = self
+                .places
+                .keys()
+                .filter(|c| !board.places.contains_key(*c))
+                .cloned()
+                .collect();
+            gone.into_iter()
+                .filter_map(|c| self.places.remove(&c))
+                .collect()
+        };
+        let reaped = !ended.is_empty();
+        drop(ended);
+        for held in self.places.values_mut() {
+            held.reap(runtime);
+        }
+        reaped
+    }
+
     fn orders(
         &mut self,
         runtime: &mut ContainedWorker,
         mut orders: UnixStream,
         room: &super::session::PoolId,
     ) -> io::Result<()> {
+        let mut reap_rx = self.board.lock().unwrap().take_reap_rx();
+        let (mut dirty_reap, mut last_collect) = (false, std::time::Instant::now());
         loop {
             self.board.lock().unwrap().check()?;
+            dirty_reap |= self.reap_places(runtime);
+            if let Some(rx) = reap_rx.as_mut() {
+                let polled = notices::poll_orders(&orders, rx, if dirty_reap { 500 } else { -1 })?;
+                if polled.reap_woken {
+                    dirty_reap |= self.reap_places(runtime);
+                }
+                if dirty_reap
+                    && (polled.timed_out
+                        || !polled.order_ready
+                        || last_collect.elapsed() >= std::time::Duration::from_millis(500))
+                {
+                    hirsel_core_driver::working_sets::release_unused_pages();
+                    dirty_reap = false;
+                    last_collect = std::time::Instant::now();
+                }
+                if !polled.order_ready {
+                    continue;
+                }
+            }
             let (bytes, rights) = match read_message(&mut orders) {
                 Ok(message) => message,
                 Err(error) => {
@@ -728,14 +771,7 @@ impl Host<'_> {
                     return Err(error);
                 }
             };
-            {
-                let board = self.board.lock().unwrap();
-                self.places
-                    .retain(|child, _| board.places.contains_key(child));
-            }
-            for held in self.places.values_mut() {
-                held.reap(runtime);
-            }
+            dirty_reap |= self.reap_places(runtime);
             match Order::decode(&bytes)? {
                 Order::Start(start) => {
                     let child = start.launch.child();
@@ -859,27 +895,6 @@ impl Host<'_> {
             }
         }
     }
-}
-
-/// Whether two launch plans give an Execution the same grant table and `places`
-/// stream. The root limit, Place allowance and target are not grants: a
-/// replacement registers under its own.
-fn same_grants(head: &LaunchPlan, next: &LaunchPlan) -> bool {
-    let LaunchPlan {
-        parameters,
-        net_rules,
-        unix_roots,
-        env_patterns,
-        root_limit: _,
-        place_allowance: _,
-        accepts_place_links,
-        target: _,
-    } = head;
-    *parameters == next.parameters
-        && *accepts_place_links == next.accepts_place_links
-        && *net_rules == next.net_rules
-        && *unix_roots == next.unix_roots
-        && *env_patterns == next.env_patterns
 }
 
 /// The pack host's process: one pool, and the launcher's orders until its

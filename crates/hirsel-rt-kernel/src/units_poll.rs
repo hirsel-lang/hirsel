@@ -153,10 +153,54 @@ fn poll_slot_into(p: &Pool, ix: usize, timeout_ns: Option<u64>, evs: &mut [Event
     }
 }
 
+static ALLOCATOR_COLLECT: std::sync::OnceLock<fn(bool)> = std::sync::OnceLock::new();
+
+/// Register a thread-local allocator collection hook (e.g. `mi_collect`) so
+/// pool workers and the memory thread flush cross-thread frees on idle and
+/// periodic hold ticks without coupling the kernel to a specific allocator.
+pub fn set_allocator_collect_hook(hook: fn(bool)) {
+    let _ = ALLOCATOR_COLLECT.set(hook);
+}
+
+pub(crate) fn has_allocator_collect_hook() -> bool {
+    ALLOCATOR_COLLECT.get().is_some()
+}
+
+pub(crate) fn collect_allocator(force: bool) {
+    if let Some(hook) = ALLOCATOR_COLLECT.get() {
+        hook(force);
+    }
+}
+
+/// Per-worker allocator collection tracker for periodic turn flushes and
+/// idle forced collection in `park_slot`.
+pub(crate) struct WorkerCollect {
+    dirty: bool,
+    turns: u32,
+}
+
+impl WorkerCollect {
+    pub(crate) const fn new() -> Self {
+        Self {
+            dirty: false,
+            turns: 0,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn on_turn(&mut self) {
+        self.dirty = true;
+        self.turns = self.turns.wrapping_add(1);
+        if self.turns & 0x3ff == 0 {
+            collect_allocator(false);
+        }
+    }
+}
+
 /// Wait for a wake, socket readiness, or the earliest timer. A wake sent
 /// after the slot joins the idle list stays pending until the poll returns.
 /// Return whether a notifier handed this slot the search role.
-pub fn park_slot(p: &Pool, ix: usize) -> bool {
+pub(crate) fn park_slot(p: &Pool, ix: usize, collect: &mut WorkerCollect) -> bool {
     let last = {
         let mut idle = p
             .idle
@@ -172,19 +216,32 @@ pub fn park_slot(p: &Pool, ix: usize) -> bool {
     };
     let nt = p.slots[ix].next_timer.load(Ordering::SeqCst);
     let wants_purge = last && (p.memory.has_retained() || crate::task_heap::has_retaining());
-    let before_poll_ns = (wants_purge || nt != u64::MAX).then(now);
+    let wants_collect = collect.dirty && has_allocator_collect_hook();
+    let before_poll_ns = (wants_purge || wants_collect || nt != u64::MAX).then(now);
     let purge_at = wants_purge.then(|| {
         before_poll_ns
             .unwrap_or_else(now)
             .saturating_add(p.plan.idle_release_ms * 1_000_000)
     });
-    let deadline = purge_at.map_or(nt, |at| at.min(nt));
+    let collect_at = wants_collect.then(|| {
+        before_poll_ns
+            .unwrap_or_else(now)
+            .saturating_add(500 * 1_000_000)
+    });
+    let mut deadline = nt;
+    if let Some(at) = purge_at {
+        deadline = deadline.min(at);
+    }
+    if let Some(at) = collect_at {
+        deadline = deadline.min(at);
+    }
     let timeout =
         (deadline != u64::MAX).then(|| deadline.saturating_sub(before_poll_ns.unwrap_or_else(now)));
     let polled = poll_slot(p, ix, timeout);
     let has_timer = p.slots[ix].next_timer.load(Ordering::SeqCst) != u64::MAX;
     let check_purge = polled.events == 0 && purge_at.is_some();
-    let wake_now = (check_purge || has_timer).then(now);
+    let check_collect = polled.events == 0 && collect_at.is_some();
+    let wake_now = (check_purge || check_collect || has_timer).then(now);
     // A notifier that already removed the slot gave it the search role.
     let mut idle = p
         .idle
@@ -194,6 +251,8 @@ pub fn park_slot(p: &Pool, ix: usize) -> bool {
         && purge_at.is_some_and(|at| wake_now.unwrap_or_else(now) >= at)
         && idle.len() == p.workers.live_count()
         && p.work.queued(Ordering::SeqCst) == 0;
+    let do_collect =
+        check_collect && collect_at.is_some_and(|at| wake_now.unwrap_or_else(now) >= at);
     if let Some(at) = idle.iter().position(|&w| w == ix) {
         idle.swap_remove(at);
         p.nsleep.fetch_sub(1, Ordering::SeqCst);
@@ -201,6 +260,10 @@ pub fn park_slot(p: &Pool, ix: usize) -> bool {
     drop(idle);
     if purge {
         p.memory.request_idle_purge();
+    }
+    if do_collect {
+        collect.dirty = false;
+        collect_allocator(true);
     }
     let handed = p.handed[ix].swap(false, Ordering::AcqRel);
     // This slot can take one arrival. A handed slot already counts as searching.
