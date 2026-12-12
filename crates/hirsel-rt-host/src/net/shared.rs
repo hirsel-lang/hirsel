@@ -17,10 +17,10 @@ use hirsel_rt_kernel::channel::Channel;
 #[cfg(feature = "record")]
 use hirsel_rt_kernel::recording::group::Group;
 use hirsel_rt_kernel::tasks::shared_receives::SharedReceives;
-use hirsel_rt_reactor::{SharedSent, SharedTaken};
+use hirsel_rt_reactor::{SharedReady, SharedReadyQueue, SharedSent, SharedTaken};
 #[cfg(feature = "record")]
 use hirsel_tape_format::Sent;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 mod detach;
 mod local;
@@ -109,6 +109,7 @@ struct Set {
     note: u64,
     /// The next thing to take publishes the note.
     armed: bool,
+    ready: SharedReady,
     members: BTreeMap<u64, Member>,
     writers: BTreeMap<u64, Writer>,
     served: served::Served,
@@ -139,7 +140,13 @@ impl Set {
 /// against reuse of the reactor slot, and keeps tape identities stable.
 #[derive(Default)]
 pub(crate) struct Sets {
-    live: BTreeMap<u64, Box<Set>>,
+    live: HashMap<u64, Box<Set>>,
+    ready: SharedReadyQueue,
+    work: Vec<u64>,
+    /// Still due, but the note could not fit in the channel on the last turn.
+    blocked: Vec<u64>,
+    #[cfg(feature = "sim-world")]
+    simulated: sim_world::SimSets,
     next: u64,
 }
 
@@ -182,9 +189,24 @@ impl SharedReceives for Sets {
     }
 
     unsafe fn due(&self) -> bool {
-        // SAFETY: the run pins its files; each set's sender pins its channel.
-        self.live.values().any(|set| unsafe {
-            set.takes_something() && hirsel_rt_kernel::channel::note_room(set.channel)
+        // A dirty set may have been queued by the running task. Give it a
+        // nonblocking turn to settle before the scheduler waits on the poller.
+        if !self.ready.is_empty() {
+            return true;
+        }
+        #[cfg(feature = "sim-world")]
+        if self.simulated.borrow().iter().any(|ordinal| {
+            let set = &self.live[ordinal];
+            // SAFETY: the run pins its files and sender.
+            unsafe { set.takes_something() && hirsel_rt_kernel::channel::note_room(set.channel) }
+        }) {
+            return true;
+        }
+        self.blocked.iter().any(|ordinal| {
+            // SAFETY: a live set's sender pins its channel.
+            self.live
+                .get(ordinal)
+                .is_some_and(|set| unsafe { hirsel_rt_kernel::channel::note_room(set.channel) })
         })
     }
 
@@ -211,20 +233,36 @@ impl SharedReceives for Sets {
             }
             return published;
         }
-        for (&ordinal, set) in &mut self.live {
+        for ordinal in self.blocked.drain(..) {
+            if let Some(set) = self.live.get(&ordinal) {
+                set.ready.mark();
+            }
+        }
+        // WorldSim supplies a scheduler wake without a per-set notification.
+        #[cfg(feature = "sim-world")]
+        for ordinal in self.simulated.borrow().iter() {
+            let set = &self.live[ordinal];
+            if set.armed && set.sim.pending() {
+                set.ready.mark();
+            }
+        }
+        self.ready.drain(&mut self.work);
+        for ordinal in self.work.drain(..) {
+            let set = self.live.get_mut(&ordinal).unwrap();
             set.settle_served();
             // SAFETY: the run pins its files; the set's sender pins the channel.
             unsafe {
-                if set.takes_something()
-                    && hirsel_rt_kernel::channel::deliver_note(set.channel, set.note)
-                {
-                    set.armed = false;
-                    published = true;
-                    #[cfg(feature = "record")]
-                    crate::recording::shared_ready(group, ordinal);
+                if set.takes_something() {
+                    if hirsel_rt_kernel::channel::deliver_note(set.channel, set.note) {
+                        set.armed = false;
+                        published = true;
+                        #[cfg(feature = "record")]
+                        crate::recording::shared_ready(group, ordinal);
+                    } else if hirsel_rt_kernel::channel::open(set.channel) {
+                        self.blocked.push(ordinal);
+                    }
                 }
             }
-            let _ = ordinal;
         }
         published
     }
@@ -251,10 +289,14 @@ fn failed(errno: i32) -> Outcome {
 unsafe fn set_of(key: u64) -> &'static mut Set {
     // SAFETY: a live carrier names a live set of the running task's run.
     unsafe {
-        (*sets())
+        let set = (*sets())
             .live
             .get_mut(&(key & !TAG_MASK))
-            .unwrap_or_else(|| hirsel_rt_kernel::run_stop::stop_static(b"HostHandles"))
+            .unwrap_or_else(|| hirsel_rt_kernel::run_stop::stop_static(b"HostHandles"));
+        // Task operations may change served or local work synchronously, or
+        // rearm a note after an empty take.
+        set.ready.mark();
+        set
     }
 }
 
@@ -356,18 +398,20 @@ pub unsafe extern "C" fn hirsel_core_host_shared_receive(
         }
         sets.next += 1;
         let files = host_file::files(context);
+        let ready = sets.ready.register(ordinal);
         let set = Set {
             files,
-            reactor: (*files).sockets.shared_open(),
+            reactor: (*files).sockets.shared_open_with_ready(ready.clone()),
             channel: hirsel_rt_kernel::channel::hirsel_core_channel_sender(channel),
             note,
             armed: true,
+            served: served::Served::new(ready.clone()),
+            ready,
             members: BTreeMap::new(),
             writers: BTreeMap::new(),
-            served: served::Served::new(),
             local: Default::default(),
             #[cfg(feature = "sim-world")]
-            sim: sim_world::SimShared::default(),
+            sim: sim_world::SimShared::new(ordinal, sets.simulated.clone()),
         };
         sets.live.insert(ordinal, Box::new(set));
         Outcome {

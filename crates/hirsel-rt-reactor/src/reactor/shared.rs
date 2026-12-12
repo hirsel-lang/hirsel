@@ -16,11 +16,13 @@
 //! queues its name once, however many edges follow.
 use super::*;
 use hirsel_core_net::tcp_options::{RxStamp, TimestampConfig, TxStamp};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 mod detach;
+mod ready;
 mod stamps;
 pub use detach::SharedDetached;
+pub use ready::{SharedReady, SharedReadyQueue};
 use stamps::drain_tx_errqueue_for_set;
 
 /// A socket's membership of a shared receive.
@@ -59,7 +61,9 @@ impl Writer {
             self.armed = false;
             self.queued = true;
             *waiting -= 1;
-            sets.get_mut(&self.set).unwrap().writable.push_back(key);
+            let set = sets.get_mut(&self.set).unwrap();
+            set.writable.push_back(key);
+            set.mark_ready();
         }
     }
 }
@@ -69,12 +73,13 @@ impl Member {
     fn readable(&mut self, key: u64, sets: &mut BTreeMap<u32, Set>) {
         if self.receive.is_none() && !self.queued && !self.done && !self.paused {
             self.queued = true;
-            sets.get_mut(&self.set).unwrap().ready.push_back(key);
+            sets.get_mut(&self.set).unwrap().push_readable(key);
         }
     }
 }
 
 struct Set {
+    notify: Option<SharedReady>,
     /// Read halves to try, oldest edge first.
     ready: VecDeque<u64>,
     /// Write halves whose blocked send can go on, oldest edge first.
@@ -96,9 +101,12 @@ struct Set {
 }
 
 impl Set {
-    fn new() -> Self {
+    fn new(notify: Option<SharedReady>) -> Self {
         let ts = crate::timestamp_settings().unwrap_or(crate::TimestampSettings::DEFAULT);
         Self {
+            #[cfg(target_os = "linux")]
+            arrivals: Arc::new(uring::recv::Arrivals::new(notify.clone())),
+            notify,
             ready: VecDeque::new(),
             writable: VecDeque::new(),
             tx_stamps: VecDeque::new(),
@@ -107,10 +115,19 @@ impl Set {
             tx_stamp_batch: ts.tx_stamp_batch as usize,
             errqueue_reschedule: VecDeque::new(),
             #[cfg(target_os = "linux")]
-            arrivals: Arc::default(),
-            #[cfg(target_os = "linux")]
             try_ready_first: false,
         }
+    }
+
+    fn mark_ready(&self) {
+        if let Some(notify) = &self.notify {
+            notify.mark();
+        }
+    }
+
+    fn push_readable(&mut self, key: u64) {
+        self.ready.push_back(key);
+        self.mark_ready();
     }
 
     fn push_tx_stamp(&mut self, stamp: TxStamp) {
@@ -118,29 +135,42 @@ impl Set {
             self.tx_stamps_dropped = self.tx_stamps_dropped.saturating_add(1);
         } else {
             self.tx_stamps.push_back(stamp);
+            self.mark_ready();
         }
     }
 }
 
 /// Opening the first shared receive installs its edge and teardown code.
-/// Before then the entries are an empty map with no storage to release.
+/// Before then both indexes are empty and have no storage to release.
 #[derive(Default)]
 pub(super) struct Sets {
     entries: ManuallyDrop<BTreeMap<u32, Set>>,
+    errqueue_pending: ManuallyDrop<BTreeSet<u32>>,
     operations: Option<&'static Operations>,
 }
 
 struct Operations {
     readable: fn(&mut Member, u64, &mut BTreeMap<u32, Set>),
     writable: fn(&mut Writer, u64, &mut BTreeMap<u32, Set>, &mut usize),
-    drain_tx_errqueue: fn(&mut BTreeMap<u32, Set>, u32, u64, u64, i32, TimestampConfig) -> i32,
-    has_errqueue_pending: fn(&BTreeMap<u32, Set>) -> bool,
+    drain_tx_errqueue: fn(&mut Sets, u32, u64, u64, i32, TimestampConfig) -> i32,
     drain_rescheduled: fn(&mut Sockets),
     close_all: fn(&mut Sockets),
-    release_entries: fn(&mut BTreeMap<u32, Set>),
+    release_entries: fn(&mut Sets),
 }
 
 impl Sets {
+    fn forget_writer(&mut self, writer: &Writer, key: u64) {
+        let set = self.entries.get_mut(&writer.set).unwrap();
+        if writer.queued {
+            set.writable.retain(|&queued| queued != key);
+        }
+        set.tx_stamps.retain(|stamp| stamp.key != writer.user);
+        set.errqueue_reschedule.retain(|&queued| queued != key);
+        if set.errqueue_reschedule.is_empty() {
+            self.errqueue_pending.remove(&writer.set);
+        }
+    }
+
     pub(super) fn readable(&mut self, member: &mut Member, key: u64) {
         let operations = self.operations.unwrap();
         (operations.readable)(member, key, &mut self.entries);
@@ -160,12 +190,11 @@ impl Sets {
         config: TimestampConfig,
     ) -> i32 {
         let operations = self.operations.unwrap();
-        (operations.drain_tx_errqueue)(&mut self.entries, set_id, writer_key, user, fd, config)
+        (operations.drain_tx_errqueue)(self, set_id, writer_key, user, fd, config)
     }
 
     pub(super) fn has_errqueue_pending(&self) -> bool {
-        self.operations
-            .is_some_and(|operations| (operations.has_errqueue_pending)(&self.entries))
+        !self.errqueue_pending.is_empty()
     }
 
     pub(super) fn drain_rescheduled(sockets: &mut Sockets) {
@@ -178,7 +207,7 @@ impl Sets {
 impl Drop for Sets {
     fn drop(&mut self) {
         if let Some(operations) = self.operations {
-            (operations.release_entries)(&mut self.entries);
+            (operations.release_entries)(self);
         }
     }
 }
@@ -244,18 +273,25 @@ fn slot_of(key: u64) -> usize {
 impl Sockets {
     /// A new shared receive with no sockets.
     pub fn shared_open(&mut self) -> u32 {
+        self.open_shared(None)
+    }
+
+    /// A shared receive whose sources mark `ready` when work arrives.
+    pub fn shared_open_with_ready(&mut self, ready: SharedReady) -> u32 {
+        self.open_shared(Some(ready))
+    }
+
+    fn open_shared(&mut self, ready: Option<SharedReady>) -> u32 {
         self.sets.operations = Some(&Operations {
             readable: Member::readable,
             writable: Writer::writable,
             drain_tx_errqueue: drain_tx_errqueue_for_set,
-            has_errqueue_pending: |entries| {
-                entries
-                    .values()
-                    .any(|set| !set.errqueue_reschedule.is_empty())
-            },
             drain_rescheduled: Self::shared_drain_rescheduled_errqueues,
             close_all: Self::shared_close_all,
-            release_entries: |entries| drop(std::mem::take(entries)),
+            release_entries: |sets| {
+                drop(std::mem::take(&mut *sets.entries));
+                drop(std::mem::take(&mut *sets.errqueue_pending));
+            },
         });
         let entries = &mut self.sets.entries;
         let set = entries
@@ -266,7 +302,7 @@ impl Sockets {
                     .find(|id| !entries.contains_key(id))
                     .expect("shared receive slots exhausted")
             });
-        entries.insert(set, Set::new());
+        entries.insert(set, Set::new(ready));
         set
     }
 
@@ -287,7 +323,12 @@ impl Sockets {
                 self.shared_unlend(key ^ 3);
             }
         }
-        self.sets.entries.remove(&set);
+        self.sets.errqueue_pending.remove(&set);
+        if let Some(entry) = self.sets.entries.remove(&set)
+            && let Some(ready) = entry.notify
+        {
+            ready.close();
+        }
     }
 
     pub(super) fn close_shared(&mut self) {
@@ -374,12 +415,7 @@ impl Sockets {
         }
         if member.receive.is_none() {
             member.queued = true;
-            self.sets
-                .entries
-                .get_mut(&set)
-                .unwrap()
-                .ready
-                .push_back(key);
+            self.sets.entries.get_mut(&set).unwrap().push_readable(key);
         }
         self.record_mut(key).shared = Some(member);
         Ok(())
@@ -677,8 +713,7 @@ impl Sockets {
                 .entries
                 .get_mut(&set)
                 .unwrap()
-                .ready
-                .push_back(socket);
+                .push_readable(socket);
         }
     }
 
@@ -712,12 +747,7 @@ impl Sockets {
         if writer.armed {
             self.waiting -= 1;
         }
-        let set = self.sets.entries.get_mut(&writer.set).unwrap();
-        if writer.queued {
-            set.writable.retain(|&queued| queued != key);
-        }
-        set.tx_stamps.retain(|stamp| stamp.key != writer.user);
-        set.errqueue_reschedule.retain(|&queued| queued != key);
+        self.sets.forget_writer(&writer, key);
         self.release(key)
     }
 

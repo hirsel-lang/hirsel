@@ -207,12 +207,7 @@ impl Sockets {
         if writer.armed {
             self.waiting -= 1;
         }
-        let set = self.sets.entries.get_mut(&writer.set).unwrap();
-        if writer.queued {
-            set.writable.retain(|&queued| queued != key);
-        }
-        set.tx_stamps.retain(|stamp| stamp.key != writer.user);
-        set.errqueue_reschedule.retain(|&queued| queued != key);
+        self.sets.forget_writer(&writer, key);
         true
     }
 }

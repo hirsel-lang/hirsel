@@ -4,15 +4,28 @@
 use super::*;
 use hirsel_core_net::tcp_options::{RxStamp, TxStamp};
 use hirsel_rt_kernel::sim_hooks::{self, SimObjectId, SimSharedSent, SimSharedTaken};
+use std::{cell::RefCell, collections::BTreeSet, rc::Rc};
 
-#[derive(Default)]
+pub(super) type SimSets = Rc<RefCell<BTreeSet<u64>>>;
+
 pub(super) struct SimShared {
     set_id: Option<SimObjectId>,
+    ordinal: u64,
+    sets: SimSets,
 }
 
 impl SimShared {
+    pub(super) fn new(ordinal: u64, sets: SimSets) -> Self {
+        Self {
+            set_id: None,
+            ordinal,
+            sets,
+        }
+    }
+
     fn ensure_open(&mut self) -> SimObjectId {
         *self.set_id.get_or_insert_with(|| {
+            self.sets.borrow_mut().insert(self.ordinal);
             #[expect(clippy::expect_used, reason = "shared receive is opened by a task")]
             let readies = hirsel_rt_kernel::tasks::run_readies()
                 .expect("a shared receive is opened by a task");
@@ -109,6 +122,7 @@ impl SimShared {
 
     pub(super) fn close(&mut self) {
         if let Some(set_id) = self.set_id.take() {
+            self.sets.borrow_mut().remove(&self.ordinal);
             sim_hooks::net_shared_close(set_id);
         }
     }

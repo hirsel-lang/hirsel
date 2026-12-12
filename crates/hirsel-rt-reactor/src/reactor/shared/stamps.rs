@@ -1,17 +1,16 @@
 //! P3 (`NET-1a`) Slice S3: `SharedReceive` TX timestamp sends, bounded errqueue ring, and batch drain.
 use super::*;
 use hirsel_core_net::tcp_options::{TimestampConfig, TxStamp};
-use std::collections::BTreeMap;
 
 pub(super) fn drain_tx_errqueue_for_set(
-    entries: &mut BTreeMap<u32, Set>,
+    sets: &mut Sets,
     set_id: u32,
     writer_key: u64,
     user: u64,
     fd: i32,
     config: TimestampConfig,
 ) -> i32 {
-    let Some(set) = entries.get_mut(&set_id) else {
+    let Some(set) = sets.entries.get_mut(&set_id) else {
         let (_hit_cap, so_error) = super::super::tcp::stamps::drain_errqueue_fd(
             fd,
             None,
@@ -28,6 +27,8 @@ pub(super) fn drain_tx_errqueue_for_set(
         });
     if hit_cap && !set.errqueue_reschedule.contains(&writer_key) {
         set.errqueue_reschedule.push_back(writer_key);
+        sets.errqueue_pending.insert(set_id);
+        set.mark_ready();
     }
     so_error
 }
@@ -88,13 +89,11 @@ impl Sockets {
         {
             return Some(stamp);
         }
-        let writer_key = self
-            .sets
-            .entries
-            .get_mut(&set)
-            .unwrap()
-            .errqueue_reschedule
-            .pop_front();
+        let pending = &mut self.sets.entries.get_mut(&set).unwrap().errqueue_reschedule;
+        let writer_key = pending.pop_front();
+        if pending.is_empty() {
+            self.sets.errqueue_pending.remove(&set);
+        }
         if let Some(writer_key) = writer_key {
             self.drain_one_rescheduled(set, writer_key);
             return self
@@ -152,7 +151,7 @@ impl Sockets {
         let user = writer.user;
         let fd = record.fd.as_raw_fd();
         let so_error =
-            drain_tx_errqueue_for_set(&mut self.sets.entries, set_id, writer_key, user, fd, config);
+            drain_tx_errqueue_for_set(&mut self.sets, set_id, writer_key, user, fd, config);
         if so_error != 0 {
             if let Some(tcp) = record.tcp.as_mut()
                 && tcp.pending_error.is_none()
@@ -173,13 +172,13 @@ impl Sockets {
 
     pub(super) fn shared_drain_rescheduled_errqueues(&mut self) {
         let mut work = Vec::new();
-        for (&set_id, set) in &mut *self.sets.entries {
-            let count = set.errqueue_reschedule.len();
-            for _ in 0..count {
-                if let Some(writer_key) = set.errqueue_reschedule.pop_front() {
-                    work.push((set_id, writer_key));
-                }
-            }
+        for set_id in std::mem::take(&mut *self.sets.errqueue_pending) {
+            let set = self.sets.entries.get_mut(&set_id).unwrap();
+            work.extend(
+                set.errqueue_reschedule
+                    .drain(..)
+                    .map(|writer_key| (set_id, writer_key)),
+            );
         }
         for (set_id, writer_key) in work {
             self.drain_one_rescheduled(set_id, writer_key);

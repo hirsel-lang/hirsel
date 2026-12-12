@@ -51,11 +51,28 @@ pub(in crate::reactor) struct Arrival {
 /// A shared receive's arrival queue: pushed by the rings its sockets are
 /// homed on, taken by its unit.
 #[derive(Default)]
-pub(in crate::reactor) struct Arrivals(Mutex<VecDeque<Arrival>>);
+pub(in crate::reactor) struct Arrivals {
+    queue: Mutex<VecDeque<Arrival>>,
+    notify: Option<crate::SharedReady>,
+}
 
 impl Arrivals {
+    pub(in crate::reactor) fn new(notify: Option<crate::SharedReady>) -> Self {
+        Self {
+            queue: Mutex::default(),
+            notify,
+        }
+    }
+
     pub(in crate::reactor) fn queue(&self) -> MutexGuard<'_, VecDeque<Arrival>> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.queue.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn push(&self, arrival: Arrival) {
+        self.queue().push_back(arrival);
+        if let Some(notify) = &self.notify {
+            notify.mark();
+        }
     }
 }
 
@@ -348,7 +365,7 @@ impl Uring {
                 receive.armed = more;
                 let tag = receive.tag;
                 if result > 0 {
-                    receive.arrivals.queue().push_back(Arrival {
+                    receive.arrivals.push(Arrival {
                         socket: receive.socket,
                         home: receive.home,
                         result,
@@ -362,7 +379,7 @@ impl Uring {
                             libc::ECANCELED | libc::EINTR | libc::EAGAIN | libc::ENOBUFS
                         )
                     {
-                        receive.arrivals.queue().push_back(Arrival {
+                        receive.arrivals.push(Arrival {
                             socket: receive.socket,
                             home: receive.home,
                             result,
@@ -400,7 +417,7 @@ impl Uring {
             self.arm_receive(id, receive);
         }
         let tag = receive.tag;
-        receive.arrivals.queue().push_back(Arrival {
+        receive.arrivals.push(Arrival {
             socket: receive.socket,
             home: receive.home,
             result,
@@ -422,7 +439,7 @@ impl Uring {
         let mut detached = Vec::new();
         for (&id, receive) in &receives.live {
             if receive.state != ReceiveState::Removing {
-                receive.arrivals.queue().push_back(Arrival {
+                receive.arrivals.push(Arrival {
                     socket: receive.socket,
                     home: receive.home,
                     result: -libc::EIO,

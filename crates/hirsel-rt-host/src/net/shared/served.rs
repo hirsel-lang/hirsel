@@ -30,6 +30,7 @@ static TOKENS: AtomicU64 = AtomicU64::new(1);
 pub struct Completions {
     done: Mutex<Vec<u64>>,
     readies: Readies,
+    ready: SharedReady,
 }
 
 impl Completions {
@@ -39,6 +40,7 @@ impl Completions {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(token);
+        self.ready.mark();
         self.readies.notify();
     }
 }
@@ -133,7 +135,7 @@ pub(super) struct Served {
 impl Served {
     /// # Safety
     /// A task is running.
-    pub(super) unsafe fn new() -> Self {
+    pub(super) unsafe fn new(ready: SharedReady) -> Self {
         #[expect(clippy::expect_used, reason = "the caller promises a running task")]
         let readies =
             hirsel_rt_kernel::tasks::run_readies().expect("a shared receive is opened by a task");
@@ -141,6 +143,7 @@ impl Served {
             done: Arc::new(Completions {
                 done: Mutex::new(Vec::new()),
                 readies,
+                ready,
             }),
             calls: BTreeMap::new(),
             readable: VecDeque::new(),

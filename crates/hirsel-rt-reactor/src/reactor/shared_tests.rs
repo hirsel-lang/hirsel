@@ -191,6 +191,102 @@ fn pattern(len: usize, seed: u8) -> Vec<u8> {
         .collect()
 }
 
+fn shared_ready_visits_only_active_sets(sockets: &mut Sockets, _: Backend) -> Trace {
+    let ready = crate::SharedReadyQueue::default();
+    let mut sets = Vec::new();
+    let mut work = Vec::new();
+    let mut bytes = [0; 8];
+    for ordinal in 0..1025 {
+        let set = sockets.shared_open_with_ready(ready.register(ordinal));
+        let (socket, peer) = pair();
+        let reader = join(sockets, set, socket, ordinal);
+        assert_eq!(sockets.shared_take(set, &mut bytes), SharedTaken::Empty);
+        sets.push((set, reader, peer));
+    }
+    turn(sockets);
+    ready.drain(&mut work);
+    work.clear(); // Discard the readiness backend's registration probes.
+    ready.drain(&mut work);
+    assert!(work.is_empty());
+
+    let mut trace = Trace::default();
+    let mut collect =
+        |sockets: &mut Sockets, sets: &mut [(u32, u64, TcpStream)], expected: &[u64]| {
+            for &ordinal in expected {
+                sets[ordinal as usize]
+                    .2
+                    .write_all(&[ordinal as u8])
+                    .unwrap();
+            }
+            let mut visited = Vec::new();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while visited.len() < expected.len() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "only notified {visited:?}"
+                );
+                turn(sockets);
+                ready.drain(&mut work);
+                for ordinal in work.drain(..) {
+                    assert!(
+                        expected.contains(&ordinal),
+                        "visited idle ordinal {ordinal}"
+                    );
+                    let set = sets[ordinal as usize].0;
+                    assert!(sockets.shared_pending(set));
+                    let taken = sockets.shared_take(set, &mut bytes);
+                    assert_eq!(
+                        taken,
+                        SharedTaken::Bytes {
+                            key: ordinal,
+                            len: 1
+                        }
+                    );
+                    assert_eq!(bytes[0], ordinal as u8);
+                    trace.take(taken, &bytes);
+                    assert_eq!(sockets.shared_take(set, &mut bytes), SharedTaken::Empty);
+                    visited.push(ordinal);
+                }
+            }
+            visited.sort_unstable();
+            assert_eq!(visited, expected);
+        };
+    collect(sockets, &mut sets, &[1024]);
+    collect(sockets, &mut sets, &[0, 1024]);
+
+    let (set, reader, peer) = &mut sets[1024];
+    assert_eq!(
+        detach_reader_blocking(sockets, *reader),
+        (SharedDetached::Live, Vec::new())
+    );
+    peer.write_all(b"detached").unwrap();
+    turn(sockets);
+    ready.drain(&mut work);
+    assert!(work.is_empty());
+
+    // Close with two queued ordinals. The survivor is still delivered once
+    // and a late mark for the closed reactor slot cannot recreate its entry.
+    let closed = ready.register(1025);
+    let closing_set = sockets.shared_open_with_ready(closed.clone());
+    closed.mark();
+    let survivor = ready.register(1026);
+    let surviving_set = sockets.shared_open_with_ready(survivor.clone());
+    survivor.mark();
+    sockets.shared_close(closing_set);
+    closed.mark();
+    survivor.mark();
+    ready.drain(&mut work);
+    assert_eq!(work, [1026]);
+    sockets.shared_close(surviving_set);
+    sockets.shared_close(*set);
+    trace
+}
+
+#[test]
+fn shared_ready_visits_only_active_sets_on_each_backend() {
+    on_each_backend(ReactorPlan::DEFAULT, shared_ready_visits_only_active_sets);
+}
+
 /// Bytes past the buffer ring stay in their sockets: once the ring is empty
 /// the receives end, and as buffers come back every byte is taken once and
 /// in order. An idle socket holds no buffer and a taken one is back in the
