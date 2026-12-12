@@ -22,11 +22,11 @@ impl Glues {
                 .filter_map(|f| f.body.as_ref())
                 .flat_map(|b| b.calls.iter())
                 .filter_map(|c| match c.callee {
-                    Callee::Runtime(RtOp::Spawn { x, r } | RtOp::SpawnUnit { x, r })
-                        if !transfer =>
-                    {
-                        Some((x, r))
-                    }
+                    Callee::Runtime(
+                        RtOp::Spawn { x, r }
+                        | RtOp::SpawnUnit { x, r }
+                        | RtOp::SpawnUnitOn { x, r },
+                    ) if !transfer => Some((x, r)),
                     Callee::Runtime(RtOp::Transfer { x, r }) if transfer => Some((x, r)),
                     _ => None,
                 })
@@ -70,7 +70,9 @@ impl Glues {
     ) -> Result<()> {
         for body in input.functions.iter().filter_map(|f| f.body.as_ref()) {
             for call in &body.calls {
-                let Callee::Runtime(RtOp::SpawnUnit { x, r }) = call.callee else {
+                let Callee::Runtime(RtOp::SpawnUnit { x, r } | RtOp::SpawnUnitOn { x, r }) =
+                    call.callee
+                else {
                     continue;
                 };
                 if self.units.contains_key(&(x, r)) {

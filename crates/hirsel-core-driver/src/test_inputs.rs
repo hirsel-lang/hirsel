@@ -133,7 +133,7 @@ fn outside(callee: Callee) -> Option<&'static str> {
         Callee::Direct(_) | Callee::Indirect(_) | Callee::Closure(_) => return None,
     };
     match op {
-        RtOp::SpawnUnit { .. } => Some("helper unit"),
+        RtOp::SpawnUnit { .. } | RtOp::SpawnUnitOn { .. } => Some("helper unit"),
         RtOp::FrontSession | RtOp::IngressRight => Some("Front connection"),
         RtOp::LaunchWord
         | RtOp::SeatRight
@@ -194,6 +194,7 @@ pub fn test_options(options: &NativeOptions) -> impl Serialize + '_ {
         // `native_entry::policy` keys these.
         root_limit: _,
         grant_mask: _,
+        cores: _,
         net_rules: _,
         unix_roots: _,
         secret_grants: _,

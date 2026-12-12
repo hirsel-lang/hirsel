@@ -105,9 +105,16 @@ impl Machine<'_> {
     pub(super) fn rt_world(&mut self, t: &mut Task, op: RtOp, a: &[u64]) -> X<Vec<u64>> {
         let cur = t.limits.last().unwrap();
         Ok(match op {
-            RtOp::Spawn { x, r } | RtOp::SpawnUnit { x, r } => {
+            RtOp::Spawn { x, r } | RtOp::SpawnUnit { x, r } | RtOp::SpawnUnitOn { x, r } => {
                 self.deny_describe_capability();
-                let unit = matches!(op, RtOp::SpawnUnit { .. });
+                let unit = matches!(op, RtOp::SpawnUnit { .. } | RtOp::SpawnUnitOn { .. });
+                let cores_idx =
+                    matches!(op, RtOp::SpawnUnitOn { .. }).then(|| (a[4] - CORES_BASE) as usize);
+                if let Some(ci) = cores_idx
+                    && self.host.world.cores[ci].available < 1
+                {
+                    return Ok(vec![0, 1, 0]);
+                }
                 let x = TypeRef(x.0);
                 let r = TypeRef(r.0);
                 let n = a[0];
@@ -130,6 +137,9 @@ impl Machine<'_> {
                 if unit && moved > n {
                     self.refund(cur.clone(), charge);
                     return Ok(vec![0, moved, n]);
+                }
+                if let Some(ci) = cores_idx {
+                    self.host.world.cores[ci].available -= 1;
                 }
                 // The child's limit serves the child, the next scheduler record.
                 let lim = Limit::new(n, (!unit).then(|| cur.clone()), self.host.sched.tasks.len());
@@ -202,6 +212,7 @@ impl Machine<'_> {
                     chain: Vec::new(),
                     primary: None,
                     steps,
+                    cores_loan: cores_idx,
                 });
                 // CONC-3: the child is readied at the tail and the parent goes on.
                 child.k = i + 1;
@@ -231,6 +242,8 @@ impl Machine<'_> {
                     vec![TASK_BASE + i as u64, 0]
                 }
             }
+            RtOp::CoresAvailable => self.rt_cores_available(a[0]),
+            RtOp::CoresSplit => self.rt_cores_split(cur, a[0], a[1] as u32),
             RtOp::Join { r } => {
                 let i = self.child(a[0]);
                 let id = self.host.sched.tasks[i + 1].id;
@@ -755,6 +768,10 @@ impl Machine<'_> {
                 self.posted_drop(t, self.load(at, 8));
                 false
             }
+            Handle::Cores => {
+                self.drop_cores_handle(at);
+                false
+            }
             Handle::Latest => {
                 let i = (self.load(at, 8) - LATEST_BASE) as usize;
                 self.host.latests[i].handles -= 1;
@@ -875,57 +892,6 @@ impl Machine<'_> {
             let chain = std::mem::take(&mut self.host.children[i].chain);
             vec![u64::from(status), self.deliver(chain, cells)?]
         })
-    }
-
-    pub(super) fn child_end_taken(&mut self, child: usize) -> bool {
-        if self.host.children[child].unit_owner.is_none() {
-            return self.host.sched.tasks[child + 1].state == State::Ended;
-        }
-        if !self.host.children[child].end_taken {
-            self.take_unit_notices();
-        }
-        self.host.children[child].end_taken
-    }
-
-    /// Refund a joined or abandoned task's record, result slot and unused primary
-    /// cell; the reserved `n` came back when the child's limit ended. The spawn's
-    /// charge holds the child's first primary cell, which may have left with a
-    /// chain: a used cell is among the cells returned to go with its `Causes`, or
-    /// went with one the child caught. A helper's end take returned all but
-    /// `size(R)`, the result's content and what it left behind; the join
-    /// returns the first two less the content `moved` into the result.
-    pub(super) fn settle_child(&mut self, i: usize, moved: u64) -> Vec<(Limit, u64)> {
-        let c = &mut self.host.children[i];
-        assert!(!c.joined, "task handle used twice");
-        c.joined = true;
-        let n = if c.unit_owner.is_some() {
-            c.end_kept - moved
-        } else {
-            c.charge - c.n - charge::CAUSE_CELL
-        };
-        let l = c.limit.take().unwrap();
-        let cells = std::mem::take(&mut c.cells);
-        let primary = c.primary.take();
-        let steps = c.steps.take();
-        self.refund(l, n);
-        if let Some(grant) = steps {
-            self.settle_steps(grant);
-        }
-        if let Some(p) = primary {
-            self.refund(p.limit, p.amount);
-        }
-        cells
-    }
-
-    pub(super) fn release_latest_holder(&mut self, t: &mut Task, node: u64, item: TypeRef) {
-        let place = self.block(8, None, 0, None);
-        self.put(place, &node.to_le_bytes());
-        assert!(
-            !self
-                .clean(t, cleanup::CleanupWork::value(place, item))
-                .expect("world cleanup"),
-            "a shareable root's release failed"
-        );
     }
 }
 

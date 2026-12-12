@@ -216,6 +216,8 @@ pub struct NativeOptions {
     pub instance_limit: usize,
     pub directories: Vec<String>,
     pub grant_mask: u64,
+    /// `Cores=<N>` entry grant budget (CAP-4, CONC-15).
+    pub cores: Option<u32>,
     pub net_rules: Vec<hirsel_core_net::GrantRule>,
     pub unix_roots: std::collections::BTreeMap<String, String>,
     pub hub_entries: std::collections::BTreeMap<String, String>,
@@ -283,6 +285,7 @@ impl NativeOptions {
     pub fn apply_grants(&mut self, grants: &hirsel_pkg::package_dir::Grants) {
         self.directories.clone_from(&grants.directories);
         self.grant_mask = grants.mask();
+        self.cores = grants.cores;
         self.net_rules.clone_from(&grants.net_rules);
         self.unix_roots.clone_from(&grants.unix_roots);
         self.hub_entries.clone_from(&grants.hub_entries);
@@ -388,6 +391,7 @@ impl NativeOptions {
             replay: None,
             directories: vec![],
             grant_mask: 0,
+            cores: None,
             net_rules: vec![],
             unix_roots: Default::default(),
             delegated_places: Default::default(),

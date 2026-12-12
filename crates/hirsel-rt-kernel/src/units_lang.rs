@@ -33,6 +33,12 @@ use hirsel_core_layout::{
 };
 use std::{collections::HashMap, mem::MaybeUninit, ptr, sync::Arc};
 
+pub mod cores;
+pub use cores::{
+    CoresNode, CoresSplit, hirsel_core_cores_available, hirsel_core_cores_drop,
+    hirsel_core_cores_split, hirsel_core_spawn_unit_on, hirsel_core_test_cores_root_drop,
+    hirsel_core_test_cores_root_new,
+};
 pub mod held;
 pub mod inbox;
 use held::{Held, UnitCharges};
@@ -91,6 +97,7 @@ pub(crate) struct UnitOperations {
     spawn_layout: Option<Arc<helper::SpawnLayout>>,
     sends: Option<Box<Map<u32, *mut SendWait>>>,
     charges: Option<Box<UnitCharges>>,
+    core_loans: Option<Box<Map<usize, cores::CoreLoan>>>,
 }
 
 pub struct LangUnit {
@@ -133,7 +140,7 @@ impl LangUnit {
         let waiter = sends.remove(&id);
         if sends.is_empty() {
             ops.sends = None;
-            if ops.spawn_layout.is_none() && ops.charges.is_none() {
+            if ops.spawn_layout.is_none() && ops.charges.is_none() && ops.core_loans.is_none() {
                 self.ctx.rare().operations = None;
             }
         }
@@ -770,11 +777,25 @@ pub struct SpawnUnit {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hirsel_core_spawn_unit(
     context: *mut Context,
+    tasks: u64,
+    n: u64,
+    input: *mut u8,
+    entry: *const SpawnEntry,
+    site: u64,
+) -> SpawnUnit {
+    // SAFETY: forwarded to `spawn_unit_inner` with no core loan.
+    unsafe { spawn_unit_inner(context, tasks, n, input, entry, site, None) }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn spawn_unit_inner(
+    context: *mut Context,
     _tasks: u64,
     n: u64,
     input: *mut u8,
     entry: *const SpawnEntry,
     _site: u64,
+    cores: Option<*const cores::CoresNode>,
 ) -> SpawnUnit {
     // SAFETY: the spawner owns its context and `input` until the spawn commits.
     unsafe {
@@ -842,6 +863,13 @@ pub unsafe extern "C" fn hirsel_core_spawn_unit(
             state: JoinState::Running(None),
         }));
         let k = h.expose_provenance();
+        if let Some(cores) = cores {
+            let loan = cores::take_core(cores);
+            u.operations()
+                .core_loans
+                .get_or_insert_with(|| Box::new(map()))
+                .insert(k, loan);
+        }
         let record = helper::HelperRecord::new(&terms.layout);
         let hctx = u.ctx.child_for_join(k, record.port());
         (*h).state = JoinState::Running(Some(hctx.port.clone()));

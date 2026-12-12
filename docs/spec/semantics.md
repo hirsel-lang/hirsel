@@ -318,7 +318,8 @@ check a charge against its logical bound.
 
 **As if.** An engine may do anything whose effects on the observables are those this
 specification gives. Anything not listed is the engine's choice: layout, addresses (of
-blocks or of functions), allocators, parallelism, timing, and the order of steps that change
+blocks or of functions), allocators, parallelism, dedicated-shard placement, timing, host
+wait duration, and the order of steps that change
 no observable between them, such as freeing blocks whose refunds no admission sees apart.
 Nothing observable depends on addresses, on the order of declarations in a source, on
 timing, on the host, on the Map hash seed ([SEM-5](#sem-5-maps)) or on unrecorded

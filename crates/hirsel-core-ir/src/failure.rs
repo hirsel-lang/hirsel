@@ -50,7 +50,8 @@ pub fn field_drop_can_fail(ty: &FieldTy, row: &mut impl FnMut(TypeId)) -> bool {
             | Handle::Socket
             | Handle::Flow
             | Handle::Secret
-            | Handle::Media,
+            | Handle::Media
+            | Handle::Cores,
         )
         | FieldTy::Text
         | FieldTy::FixedSpan(_)

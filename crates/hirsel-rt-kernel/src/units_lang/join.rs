@@ -13,11 +13,13 @@ pub(super) unsafe fn consume(
     unsafe {
         let u = unit();
         u.ctx.wait_sub();
+        let key = h.expose_provenance();
         let HelperH {
             state,
             charge: mut held,
             ..
         } = *Box::from_raw(h);
+        cores::refund_loan(u, key);
         let JoinState::Ended(outcome) = state else {
             unreachable!("join before end take")
         };

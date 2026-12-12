@@ -352,6 +352,7 @@ pub fn launch_plan(
                 }
                 GrantKind::Seed => LaunchBinding::Seed,
                 GrantKind::TelemetrySource => LaunchBinding::TelemetrySource,
+                GrantKind::Cores => LaunchBinding::Cores(options.cores),
                 other => LaunchBinding::Masked {
                     kind: MaskedGrant::from_kind(other).expect("all remaining kinds are masked"),
                     granted: sim_bound || options.grant_mask & other.bit() != 0,

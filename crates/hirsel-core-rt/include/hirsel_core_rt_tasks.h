@@ -92,6 +92,15 @@ HirselCorePostedSnapshot hirsel_core_posted_read(HirselCorePostedRoot *);
 HirselCorePostedSnapshot hirsel_core_posted_read_if_newer(HirselCorePostedRoot *, uint64_t since);
 void hirsel_core_posted_publisher_drop(HirselCoreContext *, HirselCorePostedRoot *);
 void hirsel_core_posted_reader_drop(HirselCoreContext *, HirselCorePostedRoot *);
+/* CAP-4 / CAP-7 / CONC-15 Cores budget handles and dedicated-shard unit spawn. */
+typedef struct HirselCoreCores HirselCoreCores;
+typedef struct { HirselCoreCores *cores; uint64_t requested; uint64_t available; } HirselCoreCoresSplit;
+typedef struct { HirselCoreTask *task; uint64_t requested; uint64_t available; uint8_t status; } HirselCoreSpawnUnit;
+uint32_t hirsel_core_cores_available(const HirselCoreCores *);
+HirselCoreCoresSplit hirsel_core_cores_split(HirselCoreContext *, const HirselCoreCores *, uint32_t n);
+void hirsel_core_cores_drop(HirselCoreContext *, HirselCoreCores *);
+HirselCoreSpawnUnit hirsel_core_spawn_unit_on(HirselCoreContext *, uint64_t tasks, const HirselCoreCores *,
+    uint64_t bytes, void *input, const void *entry, uint64_t site);
 /* Scheduler events include REFUND (foreign refund or hand-over), CHECK_CANCEL
    (no request) and CAPACITY (requested, available). Only Full, Empty, no-request
    check, failed Arc unwrap and Capacity count as polls. */

@@ -107,6 +107,7 @@ impl RtOp {
         let causes = tok(Handle::Causes);
         let held = tok(Handle::Held);
         let flow = tok(Handle::Flow);
+        let cores = tok(Handle::Cores);
         let rd = RtTy::Ptr(RtPtr::PlainReadBytes);
         let byte_storage = RtTy::Ptr(RtPtr::ByteStorage);
         let byte_carrier = RtTy::Ptr(RtPtr::ByteCarrier);
@@ -174,6 +175,22 @@ impl RtOp {
                 ],
                 vec![task, u64_, u64_],
             ),
+            RtOp::SpawnUnitOn { x, r } => (
+                vec![
+                    w(u64_),
+                    take(x),
+                    w(RtTy::Ptr(RtPtr::SpawnFn {
+                        x,
+                        r,
+                        with_env: true,
+                    })),
+                    w(u64_),
+                    w(cores),
+                ],
+                vec![task, u64_, u64_],
+            ),
+            RtOp::CoresAvailable => (vec![w(cores)], vec![u32_]),
+            RtOp::CoresSplit => (vec![w(cores), w(u32_)], vec![cores, u64_, u64_]),
             RtOp::LatestHandle => (vec![w(latest)], vec![latest]),
             RtOp::LatestRead { item } => {
                 (vec![w(latest)], vec![RtTy::Ptr(RtPtr::LatestArcNode(item))])

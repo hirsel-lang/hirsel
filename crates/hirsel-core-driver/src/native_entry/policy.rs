@@ -15,6 +15,7 @@ pub fn policy(options: &NativeOptions) -> Policy<'_> {
     let NativeOptions {
         root_limit,
         grant_mask,
+        cores,
         net_rules,
         unix_roots,
         secret_grants,
@@ -95,6 +96,7 @@ pub fn policy(options: &NativeOptions) -> Policy<'_> {
         replay.as_ref(),
         (*place_allowance, *default_place_root),
         entry_providers,
+        *cores,
     )
 }
 /// [`policy`]'s value.
@@ -121,4 +123,5 @@ pub type Policy<'a> = (
     Option<&'a crate::native::ReplayPlan>,
     (Option<u64>, Option<u64>),
     &'a [crate::native::EntryProvider],
+    Option<u32>,
 );

@@ -89,6 +89,9 @@ pub(crate) fn assert_no_ambient_input(p: &Program<'_>) {
             | Kernel::TryJoin
             | Kernel::ChannelNew
             | Kernel::SpawnUnit
+            | Kernel::SpawnUnitOn
+            | Kernel::CoresAvailable
+            | Kernel::CoresSplit
             | Kernel::ConnNew
             | Kernel::ConnClient
             | Kernel::SecretShare

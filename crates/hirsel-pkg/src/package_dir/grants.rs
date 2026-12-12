@@ -25,6 +25,7 @@ pub struct Grants {
     pub loader_pools: Vec<String>,
     pub exec: Vec<crate::exec_binding::ExecBinding>,
     pub env: Option<EnvPatterns>,
+    pub cores: Option<u32>,
     pub sim_providers: crate::grant::SimProviders,
 }
 
@@ -202,6 +203,13 @@ impl Grants {
             self.sim_providers.net = Some(crate::grant::SimNet);
         } else if value == "SimTelemetry" {
             self.sim_providers.telemetry = Some(crate::grant::SimTelemetry);
+        } else if value == "Cores" {
+            return Err("Cores requires --grant Cores=N (non-negative integer)".into());
+        } else if let Some(count) = value.strip_prefix("Cores=") {
+            let n = count
+                .parse::<u32>()
+                .map_err(|_| "Cores requires a non-negative 32-bit integer count")?;
+            self.cores = Some(n);
         } else if value == "Env" {
             return Err(EnvPatterns::SYNTAX.into());
         } else if let Some(patterns) = value.strip_prefix("Env=") {
@@ -231,6 +239,7 @@ impl Grants {
                     || self.sim_providers.net.is_some(),
             ),
             (Kind::Env, self.env.is_some()),
+            (Kind::Cores, self.cores.is_some()),
             (Kind::Clock, self.sim_providers.clock.is_some()),
             (Kind::Random, self.sim_providers.random.is_some()),
             (Kind::Telemetry, self.sim_providers.telemetry.is_some()),
@@ -253,6 +262,7 @@ impl Grants {
             && self.foreign.is_empty()
             && self.exec.is_empty()
             && self.loader_pools.is_empty()
+            && self.cores.is_none()
     }
 }
 
@@ -261,7 +271,7 @@ impl serde::Serialize for Grants {
         use serde::ser::SerializeStruct as _;
 
         // Test run identities hash these fields, in this order.
-        let mut row = serializer.serialize_struct("Grants", 14)?;
+        let mut row = serializer.serialize_struct("Grants", 15)?;
         row.serialize_field("directories", &self.directories)?;
         row.serialize_field("mask", &self.mask())?;
         row.serialize_field("net_rules", &self.net_rules)?;
@@ -276,6 +286,7 @@ impl serde::Serialize for Grants {
         row.serialize_field("hub_entries", &self.hub_entries)?;
         row.serialize_field("child_calls", &self.child_calls)?;
         row.serialize_field("delegated_places", &self.delegated_places)?;
+        row.serialize_field("cores", &self.cores)?;
         row.end()
     }
 }
@@ -572,7 +583,7 @@ mod tests {
             concat!(
                 r#"{"directories":[],"mask":4,"net_rules":[],"unix_roots":{},"secrets":[],"creds":[],"#,
                 r#""foreign":[],"loader_pools":[],"exec":[],"env":null,"sim_providers":{"clock":null,"random":null,"telemetry":null},"#,
-                r#""hub_entries":{},"child_calls":{},"delegated_places":{}}"#,
+                r#""hub_entries":{},"child_calls":{},"delegated_places":{},"cores":null}"#,
             ),
         );
 
@@ -624,5 +635,25 @@ mod tests {
         .err()
         .unwrap();
         assert!(err.contains("Net(UnixConnect("), "{err}");
+    }
+
+    #[test]
+    fn cores_grant_parsing_and_identity() {
+        let mut g = Grants::default();
+        let err = g.grant("Cores").unwrap_err().to_string();
+        assert!(err.contains("Cores=N"), "{err}");
+        assert!(g.grant("Cores=-1").is_err());
+        assert!(g.grant("Cores=abc").is_err());
+
+        g.grant("Cores=0").unwrap();
+        assert_eq!(g.cores, Some(0));
+        assert!(!g.is_empty());
+        assert_eq!(g.mask(), Kind::Cores.bit());
+
+        g.grant("Cores=4").unwrap();
+        assert_eq!(g.cores, Some(4));
+        let row = serde_json::to_value(&g).unwrap();
+        assert_eq!(row["cores"], 4);
+        assert_eq!(row["mask"], Kind::Cores.bit());
     }
 }

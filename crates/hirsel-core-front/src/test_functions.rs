@@ -7,7 +7,7 @@ use rustc_hash::FxHashSet as HashSet;
 
 /// The capability types the host grants (CAP-4). A test takes any of them; an entry
 /// takes these and `Args`.
-pub(crate) const GRANTS: [&str; 22] = [
+pub(crate) const GRANTS: [&str; 23] = [
     "Dir",
     "Net",
     "Clock",
@@ -18,6 +18,7 @@ pub(crate) const GRANTS: [&str; 22] = [
     "Env",
     "Process",
     "Tasks",
+    "Cores",
     "Secret",
     "Foreign",
     "Exec",

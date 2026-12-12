@@ -34,6 +34,7 @@ pub mod eval_host;
 mod exec_ops;
 mod field_steps;
 mod host_io;
+pub use host_io::run_stdio;
 mod instructions;
 mod memory;
 mod metering;
@@ -82,6 +83,8 @@ mod virtual_ports;
 mod widen;
 mod work_tally;
 mod world;
+mod world_cores;
+pub use world_cores::run_cores;
 mod world_ops;
 use scheduler::{
     Condition, Link, POLLS_PER_TURN, Rec, Sched, State, TASK_STACK_BASE, TASK_STACK_ROOM, Wait,
@@ -433,6 +436,9 @@ struct Child {
     /// A helper's step grant: its donor account and private root, settled
     /// when the handle is consumed or abandoned (`step_accounts`).
     steps: Option<(u64, u64)>,
+    /// A `spawn_unit_on` helper's lent core: the lending `Cores` node index,
+    /// refunded once when the handle is consumed or abandoned (CONC-15).
+    cores_loan: Option<usize>,
 }
 
 type FieldSteps = (bool, Box<[Box<[(u64, At)]>]>);
@@ -838,30 +844,6 @@ pub fn run_launch(
     )
     .0
 }
-/// Run against supplied input bytes and environment. The evaluator reads no host
-/// process state. An environment supplied here has designation zero.
-pub fn run_stdio(
-    m: &Module,
-    f: FuncId,
-    args: &[u64],
-    limit: u64,
-    stdin: &[u8],
-    env: Option<hirsel_core_net::EnvSnapshot>,
-) -> Report {
-    run_world(
-        m,
-        f,
-        args,
-        limit,
-        WorldInput {
-            stdin,
-            env,
-            ..WorldInput::default()
-        },
-    )
-    .0
-}
-
 #[derive(Default)]
 struct WorldInput<'a> {
     startup: Option<(u64, u64, u64)>,
@@ -871,6 +853,7 @@ struct WorldInput<'a> {
     network: Option<Network>,
     network_out: Option<&'a mut Network>,
     launch: Option<&'a hirsel_core_ids::launch::Metadata>,
+    cores: Option<u32>,
     revisions: Option<&'a Revisions>,
     argv: &'a [&'a str],
     env: Option<hirsel_core_net::EnvSnapshot>,

@@ -195,6 +195,11 @@ impl FunctionEmitter<'_> {
                 self.runtime_void(hirsel_core_posted_reader_drop, &[ptr(CONTEXT), ptr(handle)]);
                 None
             }
+            FieldTy::Handle(hirsel_core_layout::Handle::Cores) => {
+                let handle = self.load(&Type::Ptr, p, 1);
+                self.runtime_void(hirsel_core_cores_drop, &[ptr(CONTEXT), ptr(handle)]);
+                None
+            }
             // CONC-17: the drop seals and waits shielded in place, so it
             // cannot fail.
             FieldTy::Handle(hirsel_core_layout::Handle::Inbox) => {

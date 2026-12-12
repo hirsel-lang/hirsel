@@ -207,6 +207,7 @@ fn module_options(
         instance_limit: 0,
         directories: Vec::new(),
         grant_mask: 0,
+        cores: None,
         net_rules: Vec::new(),
         unix_roots: BTreeMap::new(),
         delegated_places: BTreeMap::new(),

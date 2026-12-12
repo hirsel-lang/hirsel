@@ -62,6 +62,7 @@ impl Function<'_, '_, '_> {
             | RtOp::ReceiveUntil { .. }
             | RtOp::Spawn { .. }
             | RtOp::SpawnUnit { .. }
+            | RtOp::SpawnUnitOn { .. }
             | RtOp::ConnNew { .. }
             | RtOp::ConnSend { .. }
             | RtOp::ConnTrySend { .. }
@@ -647,6 +648,39 @@ impl Function<'_, '_, '_> {
                     &[self.context, args[3], args[0], packed, entry, site],
                 )?;
                 self.call_failure(values[3], call.fail)?;
+                for i in 0..3 {
+                    outputs[i] = values[i];
+                }
+                3
+            }
+            RtOp::SpawnUnitOn { x, r } => {
+                let (packed, _) = self.task_input(x, args[2], args[1])?;
+                let entry = self.task_entries.units[&(x, r)];
+                let entry = self.object.declare_data_in_func(entry, self.b.func);
+                let entry = self.b.ins().symbol_value(types::I64, entry);
+                let values = self.c_call(
+                    hirsel_core_spawn_unit_on,
+                    &[P, U, P, U, P, P, U],
+                    &[P, U, U, K],
+                    &[self.context, args[3], args[4], args[0], packed, entry, site],
+                )?;
+                self.call_failure(values[3], call.fail)?;
+                for i in 0..3 {
+                    outputs[i] = values[i];
+                }
+                3
+            }
+            RtOp::CoresAvailable => {
+                outputs[0] = self.c_call(hirsel_core_cores_available, &[P], &[W], &[args[0]])?[0];
+                1
+            }
+            RtOp::CoresSplit => {
+                let values = self.c_call(
+                    hirsel_core_cores_split,
+                    &[P, P, W],
+                    &[P, U, U],
+                    &[self.context, args[0], args[1]],
+                )?;
                 for i in 0..3 {
                     outputs[i] = values[i];
                 }

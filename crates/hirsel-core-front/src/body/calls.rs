@@ -1049,9 +1049,9 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                     _ => "",
                 };
                 let transfer = crate::decls::SEND | crate::decls::CROSS;
+                let unit = path.0.name.starts_with("spawn_unit");
                 let rule = match module {
-                    // A unit's entry and result (CONC-15).
-                    "task" if path.0.name == "spawn_unit" && missing & transfer != 0 => "CONC-15",
+                    "task" if unit && missing & transfer != 0 => "CONC-15",
                     "task" | "channel" | "conn" if missing & transfer != 0 => "CONC-2",
                     _ => "LANG-12",
                 };

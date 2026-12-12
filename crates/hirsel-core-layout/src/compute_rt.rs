@@ -466,7 +466,8 @@ pub fn present(handle: Handle, packet_fixture: bool) -> bool {
         | Handle::HostFile
         | Handle::Socket
         | Handle::Flow
-        | Handle::Held => false,
+        | Handle::Held
+        | Handle::Cores => false,
     }
 }
 

@@ -140,6 +140,9 @@ pub fn grant_units(recipe: &Recipe) -> BTreeSet<String> {
                     .iter()
                     .map(|entry| format!("Hub[{}]={entry}", grant.ordinal)),
             ),
+            GrantKind::Cores => {
+                units.extend(grant.values.iter().map(|v| format!("{name}={v}")));
+            }
             // The program's own arguments, which every release reads.
             GrantKind::Args => {}
             _ => units.extend(grant.values.iter().cloned()),

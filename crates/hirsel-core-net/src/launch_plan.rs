@@ -50,7 +50,8 @@ impl MaskedGrant {
             | GrantKind::ChildCall
             | GrantKind::Places
             | GrantKind::Seed
-            | GrantKind::TelemetrySource => None,
+            | GrantKind::TelemetrySource
+            | GrantKind::Cores => None,
         }
     }
 
@@ -102,6 +103,8 @@ pub enum LaunchBinding {
     Seed,
     /// `TelemetrySource`, supplied by the host to the Telemetry Unit.
     TelemetrySource,
+    /// A `Cores` parameter (CAP-4): its granted dedicated-core count (`Some(0)` is legal), or `None` when unbound.
+    Cores(Option<u32>),
 }
 
 impl LaunchBinding {
@@ -120,6 +123,7 @@ impl LaunchBinding {
             Self::Places | Self::DelegatedPlaces(_) => GrantKind::Places,
             Self::Seed => GrantKind::Seed,
             Self::TelemetrySource => GrantKind::TelemetrySource,
+            Self::Cores(_) => GrantKind::Cores,
         }
     }
 
@@ -131,6 +135,7 @@ impl LaunchBinding {
             Self::Secret(grant) => grant.is_some(),
             Self::Cred(grant) => grant.is_some(),
             Self::Loader(pool) => pool.is_some(),
+            Self::Cores(count) => count.is_some(),
             Self::Masked { granted, .. } => *granted,
             Self::Args
             | Self::Foreign
@@ -196,6 +201,7 @@ pub fn derived_grant_mask(parameters: &[LaunchParameter]) -> u64 {
                 granted: true,
             } => mask | kind.kind().bit(),
             LaunchBinding::Foreign => mask | GrantKind::Foreign.bit(),
+            LaunchBinding::Cores(Some(_)) => mask | GrantKind::Cores.bit(),
             _ => mask,
         })
 }

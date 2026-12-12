@@ -63,6 +63,8 @@ impl Node {
             | RtOp::TryJoin { .. }
             | RtOp::Cancel
             | RtOp::Widen => &[GrantKind::Tasks],
+            RtOp::SpawnUnitOn { .. } => &[GrantKind::Tasks, GrantKind::Cores],
+            RtOp::CoresAvailable | RtOp::CoresSplit => &[GrantKind::Cores],
             RtOp::CodeLoad | RtOp::CodeSlotNew => &[GrantKind::Loader],
             RtOp::SecretShare => &[GrantKind::Secret],
             RtOp::TelemetryEmit

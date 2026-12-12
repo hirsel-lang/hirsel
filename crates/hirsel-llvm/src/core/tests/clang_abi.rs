@@ -216,6 +216,69 @@ b0(v0: u64, v1: u64):
 }"
         .into(),
     );
+    let cores_probe = "core v1
+type t0 = own \"Payload\" { a: u64 }
+type t1 = own \"Cores\" { h: cores }
+sig g0 = (borrow view p0, u64) -> (u32)
+sig g1 = (borrow view p0) -> (u32)
+sig g2 = (borrow view p0, u32) -> (own p0, u64, u64)
+sig g3 = (u64, &take t0, borrow view p2, u64, borrow view p0) -> (own p3, u64, u64)
+sig g4 = (borrow view p1, &take t0) -> () dest t0
+pointee p0 = token cores
+pointee p1 = token env
+pointee p2 = fn g4
+pointee p3 = token task
+pointee p4 = place t0
+inst n0 = test@0/abi/cores_entry [] []
+inst n1 = test@0/abi/cores_adapter [] []
+fn f0 = n0 g0 {
+  slot s0 = t1
+  slot s1 = t0
+  addr a0 = s0 : t1
+  addr a1 = s0 field 0 : ptr p0
+  addr a2 = s1 : t0
+  addr a3 = s1 field 0 : u64
+b0(v0: ptr p0, v1: u64):
+  live s0
+  live s1
+  v2: u32 = call rt.cores_available g1 (v0)
+  v3: ptr p0, v4: u64, v5: u64 = call rt.cores_split g2 (v0, v2)
+  address a0
+  address a1
+  store a1, v3
+  drop a0 t1
+  address a2
+  address a3
+  store a3, v1
+  v6: ptr p2 = fnref f1
+  v7: ptr p3, v8: u64, v9: u64 = call rt.spawn_unit_on[t0, t0] g3 (v1, &a2, v6, v1, v0) fail b1
+  dead s1
+  dead s0
+  return v2
+b1:
+  dead s1
+  dead s0
+  propagate
+}
+fn f1 = n1 g4 {
+  addr a0 = v2 : t0
+  addr a1 = a0 field 0 : u64
+  addr a2 = v0 : t0
+  addr a3 = a2 field 0 : u64
+b0(v0: ptr p4, v1: ptr p1, v2: ptr p4):
+  address a0
+  address a1
+  address a2
+  address a3
+  v3: u64 = read a1
+  store a3, v3
+  return
+}";
+    {
+        let probe_mod = text::parse(cores_probe).expect("cores clang_abi probe parses");
+        wf::module(&probe_mod).expect("cores clang_abi probe is well-formed");
+    }
+    sources.push(cores_probe.into());
     let mut out = BTreeMap::new();
     for source in sources {
         let Ok(module) = text::parse(&source) else {
@@ -235,6 +298,14 @@ b0(v0: u64, v1: u64):
         out.len()
     );
     assert!(out.contains_key("hirsel_core_seat_right"), "{target:?}");
+    for sym in [
+        "hirsel_core_cores_available",
+        "hirsel_core_cores_split",
+        "hirsel_core_cores_drop",
+        "hirsel_core_spawn_unit_on",
+    ] {
+        assert!(out.contains_key(sym), "{target:?}: missing {sym}");
+    }
     out
 }
 

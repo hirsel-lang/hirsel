@@ -505,8 +505,9 @@ A **unit** is a set of tasks that shares no mutable memory with any other unit, 
 a `posted` register (`Publisher[T]` / `Reader[T]`), whose sole mutable root holds one
 `Shared[T]` holder and exposes no view of its storage. The run's
 entry task is the root of the first unit, and `task.spawn` and `task.try_spawn` add the child
-to the spawner's unit, so a program that never calls `task.spawn_unit` is one unit. A value
-reaches another unit only as the `x` of a `spawn_unit`, as a helper's result at its join, or
+the spawner's unit, so a program that never calls `task.spawn_unit` or `task.spawn_unit_on`
+is one unit. A value reaches another unit only as the `x` of a `spawn_unit` or
+`spawn_unit_on`, as a helper's result at its join, or
 as an item of a connection ([CONC-17](#conc-17-connections)), and each of these has a
 `cross` type ([CONC-2](#conc-2-the-send-bound)). A plain value is copied. A `List` or
 `String` crosses as a copy of its content: its old storage is refunded where it was charged,
@@ -529,6 +530,19 @@ down, and the spawner's bound keeps the rest. The steps the helper leaves unused
 the bound that granted them once, when its handle is joined or cleaned, whatever its outcome
 ([MEM-30](budgets.md#mem-30-step-bounds)). An `X` or `R` that is not
 `cross` is refused at the call.
+
+`task.spawn_unit_on(tasks, cores, bytes n, take x, f) -> Result[Task[R], (Capacity, X)]`
+starts a helper unit like `task.spawn_unit` while lending one unlent core from `cores`
+([CAP-4](capabilities.md#cap-4-entry-grants)) to run that helper on a dedicated shard
+(an exclusive worker with co-located poller and timers) for its lifetime. Admission proceeds
+in fixed order: (1) one unlent core from `cores` (refusing with
+`Capacity { requested: 1, available: 0 }`), (2) the task byte charge `256 + size(R) + 32 + n`,
+and (3) `x`'s content charge `<= n`. Any refusal returns `Error((c, x))` leaving `x`, `cores`,
+and the caller's byte limit untouched. The lent core returns to `cores` (or to its nearest
+live ancestor if `cores` was a split handle that has since been dropped) once, when the
+returned `Task[R]` is joined (`task.join`, `task.try_join`) or cleaned. `Cores` is owned and
+`send`, so it may move among tasks within its unit, but is neither `cross` nor `shareable`,
+so it cannot cross into a helper unit or be placed in `Shared`, `Arc`, `Rc`, or `Posted`.
 
 The helper's `Task[R]` is a task handle (CONC-1). `task.join` waits for the helper to end and
 returns `Ok(r)`, `Failed(causes)` or `Cancelled(causes)` as [CONC-6](#conc-6-join) says, with
@@ -611,11 +625,14 @@ where an engine places that storage, and whether a waiting task keeps its stack,
 observable.
 
 **Workers.** A standalone executable runs its units on a pool of **workers** when it can
-reach `task.spawn_unit` or when its reach holds a function of a foreign module that
-declares `thread: Initial` ([FFI-7](foreign.md#ffi-7-host-stack-and-waits)). A worker is an OS thread that the
-run creates before `main` runs and joins after its last unit ends. Any worker may run any
-unit, a unit moves between workers whole, and at most one worker is inside a unit at a time.
-No unit has an OS thread of its own. [`build.workers`](hcfg.md#build-and-place) gives the
+reach `task.spawn_unit` or `task.spawn_unit_on` or when its reach holds a function of a
+foreign module that declares `thread: Initial` ([FFI-7](foreign.md#ffi-7-host-stack-and-waits)).
+A worker is an OS thread that the run creates before `main` runs and joins after its last
+unit ends. Any worker may run any general-pool unit, a unit moves between workers whole, and
+at most one worker is inside a unit at a time. No general-pool unit has an OS thread of its
+own; a helper spawned with `task.spawn_unit_on` runs on a dedicated shard owned by its lent
+core for its lifetime, and placement on a dedicated shard is not observable
+([SEM-8](semantics.md#sem-8-determinism)). [`build.workers`](hcfg.md#build-and-place) gives the
 number of workers and is its only source: no environment variable, argument or host file
 changes it. When the setting is omitted the count is `max(1, C − P)`. `C` is the number of
 CPUs the process may run on when it starts, and `P` is the number of pinned foreign

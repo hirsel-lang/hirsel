@@ -17,4 +17,5 @@ pub(super) const HANDLE_NAMES: &[(&str, Handle)] = &[
     ("secret", Handle::Secret),
     ("media", Handle::Media),
     ("held", Handle::Held),
+    ("cores", Handle::Cores),
 ];

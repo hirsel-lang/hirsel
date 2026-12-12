@@ -439,6 +439,8 @@ pub struct Metadata {
     pub source_window: exchange::SourceWindow,
     hub_bindings: Vec<u8>,
     caller_birth: Option<String>,
+    /// Granted `Cores` count for this launch (`CAP-4`, `CONC-15`, default `0`).
+    cores: u32,
 }
 
 mod embedded;
@@ -530,6 +532,7 @@ impl Metadata {
             source_window: exchange::SourceWindow::DEFAULT,
             hub_bindings: Vec::new(),
             caller_birth: None,
+            cores: 0,
         }
     }
 
@@ -691,6 +694,16 @@ impl Metadata {
 
     pub fn has_places(&self) -> bool {
         self.has_places
+    }
+
+    /// Granted `Cores` count for this launch (`CAP-4`, `CONC-15`).
+    pub fn cores(&self) -> u32 {
+        self.cores
+    }
+
+    pub fn with_cores(mut self, cores: u32) -> Self {
+        self.cores = cores;
+        self
     }
 
     /// Encode the fields available to the checked Packed Prepare entry.

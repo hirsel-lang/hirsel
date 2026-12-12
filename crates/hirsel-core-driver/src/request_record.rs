@@ -152,6 +152,7 @@ pub(crate) fn native_tuple(options: &NativeOptions) -> io::Result<Vec<u8>> {
         instance_limit,
         directories,
         grant_mask,
+        cores,
         net_rules,
         unix_roots,
         delegated_places,
@@ -215,6 +216,9 @@ pub(crate) fn native_tuple(options: &NativeOptions) -> io::Result<Vec<u8>> {
     // Appended only when on, so a plain request's key is the key it had.
     if let Some(bytes) = place_allowance {
         tuple.extend(encode(&("hirsel.place-allowance.v1", bytes))?);
+    }
+    if let Some(cores) = cores {
+        tuple.extend(encode(&("hirsel.cores.v1", cores))?);
     }
     if *stack_reserve != hirsel_core_layout::stack::RESERVATION {
         tuple.extend(encode(&("hirsel.stack-reserve.v1", stack_reserve))?);

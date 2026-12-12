@@ -115,7 +115,10 @@ impl RtOp {
             RtOp::Returnable(Wait::Host(_)) => {}
             RtOp::Returnable(Wait::Join { r }) => rewrite(r),
             RtOp::Returnable(Wait::ConnSend { item } | Wait::ConnReceive { item }) => rewrite(item),
-            RtOp::Spawn { x, r } | RtOp::SpawnUnit { x, r } | RtOp::Transfer { x, r } => {
+            RtOp::Spawn { x, r }
+            | RtOp::SpawnUnit { x, r }
+            | RtOp::SpawnUnitOn { x, r }
+            | RtOp::Transfer { x, r } => {
                 rewrite(x);
                 rewrite(r);
             }
@@ -213,6 +216,8 @@ impl RtOp {
             | RtOp::LifecycleSession
             | RtOp::StartupScratch
             | RtOp::SecretShare
+            | RtOp::CoresAvailable
+            | RtOp::CoresSplit
             | RtOp::ClassInstallReply
             | RtOp::DescribeEmit
             | RtOp::Flow(_)

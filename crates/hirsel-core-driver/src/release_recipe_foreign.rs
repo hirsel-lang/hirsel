@@ -496,6 +496,10 @@ fn bindings(
                 .map_or_else(Vec::new, |grant| {
                     vec![grant.source().text(), grant.policy().text()]
                 }),
+            GrantKind::Cores => options
+                .cores
+                .map(|n| vec![n.to_string()])
+                .unwrap_or_default(),
             // The host supplies both to every entry that may declare them.
             GrantKind::Args | GrantKind::TelemetrySource => vec![grant_name(kind).to_owned()],
             _ if index == 0 && options.grant_mask & (1 << tag) != 0 => {
@@ -539,6 +543,9 @@ pub fn display_grants(recipe: &Recipe) -> Vec<String> {
                 if let [source, _] = grant.values.as_slice() {
                     grants.push(format!("Cred={source}"));
                 }
+            }
+            GrantKind::Cores => {
+                grants.extend(grant.values.iter().map(|v| format!("Cores={v}")));
             }
             GrantKind::Args => {}
             _ => grants.extend(grant.values.iter().cloned()),

@@ -26,7 +26,9 @@ pub(super) fn runtime_call_cleanup(
 ) {
     use hirsel_core_ir::{Callee, RtOp};
     match callee {
-        Callee::Runtime(RtOp::Spawn { x, r } | RtOp::SpawnUnit { x, r }) => {
+        Callee::Runtime(
+            RtOp::Spawn { x, r } | RtOp::SpawnUnit { x, r } | RtOp::SpawnUnitOn { x, r },
+        ) => {
             values.insert(r.index());
             pending.push((x.index(), false));
             pending.push((r.index(), false));

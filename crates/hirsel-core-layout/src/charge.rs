@@ -28,6 +28,9 @@ pub const LATEST_ROOT: u64 = 32;
 /// A `Posted` cross-unit published register root (CONC-15): one 64-byte cache line
 /// holding the version, current `Shared[T]` holder, handle count and home port.
 pub const POSTED_ROOT: u64 = 64;
+/// A split `Cores` handle (`cores.split`, CAP-7, MEM-24): covers the `RcBox<CoresNode>`
+/// allocation (`2 * size_of::<usize>() + size_of::<CoresNode>()`, pinned by const assert).
+pub const CORES_HANDLE: u64 = 64;
 /// A `Shared` node's bookkeeping beside its payload (CONC-15): the atomic
 /// count, the home Unit's port, the payload's owners table and its length,
 /// and the node's own charge, so whichever Unit drops the last holder can

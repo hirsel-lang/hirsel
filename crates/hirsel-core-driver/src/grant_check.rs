@@ -200,6 +200,7 @@ fn check_entry(
                 loader_idx += 1;
                 ok
             }
+            GrantKind::Cores => grants.cores.is_some(),
             GrantKind::Env => auto_env || (grants.mask() & GrantKind::Env.bit()) != 0,
             GrantKind::Net
             | GrantKind::Clock
@@ -232,6 +233,9 @@ fn check_entry(
             ),
             (GrantKind::Dir, false) => {
                 format!("add `Dir(\"<dir>\")` to `{manifest_key}` in `{MANIFEST}`")
+            }
+            (GrantKind::Cores, _) => {
+                format!("add `Cores=<N>` to `{manifest_key}` in `{MANIFEST}`")
             }
             _ => format!("add `{capability}` to `{manifest_key}` in `{MANIFEST}`"),
         };

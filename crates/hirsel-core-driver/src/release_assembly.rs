@@ -158,6 +158,11 @@ pub(super) fn launch_options(
                 ),
                 _ => return Err(invalid()),
             },
+            GrantKind::Cores => match values.as_slice() {
+                [] => {}
+                [count] => options.cores = Some(count.parse::<u32>().map_err(|_| invalid())?),
+                _ => return Err(invalid()),
+            },
             GrantKind::Args if values.as_slice() == ["Args"] => {}
             _ if values.is_empty() => {}
             _ if index == 0 && values.as_slice() == [grant_name(kind)] => {

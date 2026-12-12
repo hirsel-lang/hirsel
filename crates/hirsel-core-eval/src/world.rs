@@ -109,7 +109,16 @@ pub(super) struct World {
     pub(super) udp: udp::UdpPorts,
     pub(super) shared: shared::Sets,
     pub(super) next_port_key: u64,
+    /// `Cores` budget tree nodes (CAP-4, CAP-7, CONC-15): handle `CORES_BASE + i`.
+    pub(super) cores: Vec<EvalCoresNode>,
 }
+pub(super) struct EvalCoresNode {
+    pub(super) parent: Option<usize>,
+    pub(super) available: u32,
+    pub(super) alive: bool,
+    pub(super) charge: Option<(Limit, u64)>,
+}
+pub(super) const CORES_BASE: u64 = 0xa0_0000;
 pub(super) const CELL_BASE: u64 = 0x80_0000;
 pub(super) const SCRAM_BASE: u64 = 1 << 60;
 pub(super) const PORT_HANDLE: u64 = 1 << 61;

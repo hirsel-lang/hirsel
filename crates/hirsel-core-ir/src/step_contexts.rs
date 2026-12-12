@@ -323,9 +323,9 @@ fn contexts(
                     None => {}
                 },
                 // The task inherits the current bound.
-                Callee::Runtime(RtOp::Spawn { .. } | RtOp::SpawnUnit { .. })
-                    if context == CHECKED =>
-                {
+                Callee::Runtime(
+                    RtOp::Spawn { .. } | RtOp::SpawnUnit { .. } | RtOp::SpawnUnitOn { .. },
+                ) if context == CHECKED => {
                     let args = site.args.get(&body.pools.args).unwrap_or_default();
                     let entries: Vec<FuncId> = args
                         .iter()

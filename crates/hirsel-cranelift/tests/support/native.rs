@@ -195,21 +195,7 @@ fn execute_cases_with_bindings(
         t.fields(None)
             .is_some_and(|fields| fields.iter().any(|f| has_hostfile(&f.ty)))
     });
-    let scheduled = !host_files
-        && fixture_entry::uses(module, |op| {
-            matches!(
-                op,
-                RtOp::Spawn { .. }
-                    | RtOp::SpawnUnit { .. }
-                    | RtOp::Join { .. }
-                    | RtOp::Cancel
-                    | RtOp::ChannelNew { .. }
-                    | RtOp::ChannelSender
-                    | RtOp::Send { .. }
-                    | RtOp::TrySend { .. }
-                    | RtOp::Receive { .. }
-            )
-        });
+    let scheduled = !host_files && fixture_entry::is_scheduled(module);
     let scratch = NativeArtifacts::new();
     let observing = std::env::var_os("HIRSEL_TEST_CHARGE_OBSERVATION").is_some();
     fs::write(

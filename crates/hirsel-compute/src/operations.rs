@@ -151,6 +151,9 @@ fn runtime(op: RtOp) -> Result<Runtime, String> {
         | RtOp::ConnReceiveUntil { .. }
         | RtOp::Argon2id
         | RtOp::SpawnUnit { .. }
+        | RtOp::SpawnUnitOn { .. }
+        | RtOp::CoresAvailable
+        | RtOp::CoresSplit
         | RtOp::LatestPublish { .. }
         | RtOp::LatestRead { .. }
         | RtOp::PostedNew { .. }

@@ -254,6 +254,17 @@ pub enum RtOp {
         x: TypeId,
         r: TypeId,
     },
+    /// `task.spawn_unit_on` (CONC-15): `SpawnUnit`'s operands plus a `Cores`
+    /// handle; `(task, requested, available)`; a null task is `Capacity`.
+    SpawnUnitOn {
+        x: TypeId,
+        r: TypeId,
+    },
+    /// `cores.available` (CAP-4, CONC-15): pure single-Unit read of unlent cores.
+    CoresAvailable,
+    /// `cores.split` (CAP-7, MEM-24): `(cores, n) -> (child, requested, available)`;
+    /// a null child is `Capacity`.
+    CoresSplit,
     /// Installs a node and returns the old root's node, which the caller releases.
     LatestPublish {
         item: TypeId,

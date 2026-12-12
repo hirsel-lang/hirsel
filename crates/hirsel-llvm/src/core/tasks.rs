@@ -234,6 +234,7 @@ impl FunctionEmitter<'_> {
                 | RtOp::ReceiveUntil { .. }
                 | RtOp::Spawn { .. }
                 | RtOp::SpawnUnit { .. }
+                | RtOp::SpawnUnitOn { .. }
                 | RtOp::ConnNew { .. }
                 | RtOp::ConnSend { .. }
                 | RtOp::ConnTrySend { .. }
@@ -647,6 +648,31 @@ impl FunctionEmitter<'_> {
                     ],
                 )
             }
+            RtOp::SpawnUnitOn { x, r } => {
+                let (packed, _) = self.task_input(x, &args[2], &args[1]);
+                let key = self.module.spawn_key(hirsel_core_ir::SpawnTypes { x, r });
+                self.native_call(
+                    hirsel_core_spawn_unit_on,
+                    &[P, U, U, K],
+                    &[
+                        ptr(CONTEXT),
+                        u(&args[3]),
+                        p(&args[4]),
+                        u(&args[0]),
+                        p(&packed),
+                        ptr(Value::global(hirsel_core_ir::spawn_entry_symbol(key))),
+                        u(&at),
+                    ],
+                )
+            }
+            RtOp::CoresAvailable => {
+                self.native_call(hirsel_core_cores_available, &[W], &[p(&args[0])])
+            }
+            RtOp::CoresSplit => self.native_call(
+                hirsel_core_cores_split,
+                &[P, U, U],
+                &[ptr(CONTEXT), p(&args[0]), arg(Type::I32, args[1].clone())],
+            ),
             RtOp::ConnNew { item } => {
                 let cross = self.cross(item, 0, false);
                 let logical = hirsel_core_layout::field_size(

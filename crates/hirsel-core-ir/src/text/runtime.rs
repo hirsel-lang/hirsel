@@ -292,6 +292,8 @@ pub(super) fn task(name: &str) -> Option<RtOp> {
         "channel_depth" => RtOp::ChannelDepth,
         "channel_sender" => RtOp::ChannelSender,
         "check_cancel" => RtOp::CheckCancel,
+        "cores_available" => RtOp::CoresAvailable,
+        "cores_split" => RtOp::CoresSplit,
         _ => return None,
     })
 }
@@ -479,6 +481,9 @@ pub(super) fn rt(op: RtOp) -> String {
         RtOp::ConnTryReceive { item } => format!("rt.conn_try_receive[t{}]", item.0),
         RtOp::ConnReceiveUntil { item } => format!("rt.conn_receive_until[t{}]", item.0),
         RtOp::SpawnUnit { x, r } => format!("rt.spawn_unit[t{}, t{}]", x.0, r.0),
+        RtOp::SpawnUnitOn { x, r } => format!("rt.spawn_unit_on[t{}, t{}]", x.0, r.0),
+        RtOp::CoresAvailable => "rt.cores_available".into(),
+        RtOp::CoresSplit => "rt.cores_split".into(),
         RtOp::LatestPublish { item } => format!("rt.latest_publish[t{}]", item.0),
         RtOp::LatestRead { item } => format!("rt.latest_read[t{}]", item.0),
         RtOp::PostedNew { item } => format!("rt.posted_new[t{}]", item.0),

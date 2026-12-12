@@ -72,6 +72,7 @@ tags!(Handle {
     16 => Held,
     17 => PostedPublisher,
     18 => PostedReader,
+    19 => Cores,
 });
 
 tags!(Repr {
@@ -625,6 +626,9 @@ tags!(RtOp {
     183 => PostedPublish { item },
     184 => PostedRead { item },
     185 => PostedReadIfNewer { item },
+    186 => CoresAvailable,
+    187 => CoresSplit,
+    188 => SpawnUnitOn { x, r },
 });
 
 tags!(Wait {

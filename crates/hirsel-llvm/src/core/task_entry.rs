@@ -59,7 +59,9 @@ pub(super) fn emit(
     inputs.visit(members, |_, body| {
         for call in &body.calls {
             match call.callee {
-                Callee::Runtime(RtOp::Spawn { x, r } | RtOp::SpawnUnit { x, r }) => {
+                Callee::Runtime(
+                    RtOp::Spawn { x, r } | RtOp::SpawnUnit { x, r } | RtOp::SpawnUnitOn { x, r },
+                ) => {
                     pairs.insert((x, r, Glue::Task));
                 }
                 Callee::Runtime(RtOp::Transfer { x, r }) => {
@@ -247,7 +249,8 @@ fn spawn_entries(
     }
     inputs.visit(members, |_, body| {
         for call in &body.calls {
-            if let Callee::Runtime(RtOp::SpawnUnit { x, r }) = call.callee
+            if let Callee::Runtime(RtOp::SpawnUnit { x, r } | RtOp::SpawnUnitOn { x, r }) =
+                call.callee
                 && !units.contains_key(&(x, r))
             {
                 units.insert((x, r), spawn_adapter(body, call)?);

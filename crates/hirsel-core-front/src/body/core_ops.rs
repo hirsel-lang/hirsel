@@ -84,6 +84,9 @@ pub(crate) enum Kernel {
     TryJoin,
     ChannelNew,
     SpawnUnit,
+    SpawnUnitOn,
+    CoresAvailable,
+    CoresSplit,
     ConnNew,
     ConnClient,
     SecretShare,
@@ -285,38 +288,23 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
                 kernel == Kernel::TrySpawn,
                 n,
             ),
-            Kernel::SpawnUnit => self.runtime_spawn_unit(
-                types[0], types[1], vals[0]?, vals[1]?, vals[2], vals[3]?, result, n,
-            ),
-            Kernel::ConnNew => self.runtime_conn_new(types[0], vals[0]?, vals[1]?, result, n),
-            Kernel::ConnClient => self.clone_handle(RtOp::ConnClient, vals[0]?, result, n),
+            Kernel::SpawnUnit
+            | Kernel::SpawnUnitOn
+            | Kernel::CoresAvailable
+            | Kernel::CoresSplit
+            | Kernel::ConnNew
+            | Kernel::ConnClient
+            | Kernel::ConnSend
+            | Kernel::ConnTrySend
+            | Kernel::ConnReceive
+            | Kernel::ConnTryReceive
+            | Kernel::ConnReceiveUntil => {
+                self.runtime_unit_kernel(kernel, f, types, vals, result, n)
+            }
             Kernel::SecretShare => {
                 let key = self.runtime_key(vals[0]?, n);
                 let [key, ..] = self.runtime_row(RtOp::SecretShare, &[Arg::Value(key)], n)?;
                 self.secret_carrier(result, key, n)
-            }
-            Kernel::ConnSend | Kernel::ConnTrySend => self.runtime_conn_send(
-                kernel == Kernel::ConnSend,
-                types[0],
-                vals[0]?,
-                vals[1],
-                result,
-                n,
-            ),
-            Kernel::ConnReceive | Kernel::ConnTryReceive | Kernel::ConnReceiveUntil => {
-                let until = if kernel == Kernel::ConnReceiveUntil {
-                    Some(self.net_until(self.p.fns[f].params[1].ty, vals[1]?, n)?)
-                } else {
-                    None
-                };
-                self.runtime_conn_receive(
-                    kernel == Kernel::ConnReceive,
-                    types[0],
-                    vals[0]?,
-                    until,
-                    result,
-                    n,
-                )
             }
             Kernel::CheckCancel | Kernel::Cancel | Kernel::Widen | Kernel::GiveBack => {
                 self.runtime_task_control(kernel, vals, result, n)

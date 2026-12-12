@@ -268,3 +268,422 @@ fn wire_socket_resources_are_move_only_send_and_size_eight() {
         assert!(!p.refusals.is_empty(), "{name} must not be shareable");
     }
 }
+
+#[test]
+fn cores_bounds_ownership_and_entry_grants() {
+    // Entry grants: unmarked `Cores` is admitted on `main` and `@test` (CAP-4, PROG-3, PROG-4).
+    let (index, modules) = canonical(
+        r#"
+pub fn main(tasks: Tasks, c: Cores) -> Result[(), String] {
+    let _ = cores.available(c)
+    Ok(())
+}
+@test fn t(tasks: Tasks, c: Cores) {
+    let _ = cores.available(c)
+}
+"#,
+    );
+    let mut p = Program::declare(&index, &modules);
+    assert!(p.refusals.is_empty(), "{:?}", p.refusals);
+    for (f, func) in p
+        .fns
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.path.package_is("app", "1"))
+        .map(|(f, func)| (f, func.path.clone()))
+        .collect::<Vec<_>>()
+    {
+        if func.0.name == "main" {
+            p.entry = Some(func.clone());
+        } else {
+            p.entry = None;
+        }
+        let mut emitter = Emitter::new();
+        let checked = p.check_lower(f, &mut emitter);
+        assert!(
+            checked.refusals.is_empty() && checked.gaps.is_empty(),
+            "{func}: {checked:?}"
+        );
+        wf::module(&emitter.module).unwrap();
+    }
+
+    // `take` or `mut` `Cores` on `main` or `@test` is refused (CAP-4 / PROG-3 / PROG-4).
+    for (source, rule) in [
+        (
+            "pub fn main(take c: Cores) -> Result[(), String] { Ok(()) }",
+            "PROG-3",
+        ),
+        (
+            "pub fn main(mut c: Cores) -> Result[(), String] { Ok(()) }",
+            "PROG-3",
+        ),
+        ("@test fn t(take c: Cores) {}", "PROG-4"),
+        ("@test fn t(mut c: Cores) {}", "PROG-4"),
+    ] {
+        let (index, modules) = canonical(source);
+        let mut p = Program::declare(&index, &modules);
+        let f = p
+            .fns
+            .iter()
+            .position(|f| f.path.package_is("app", "1"))
+            .unwrap();
+        if rule == "PROG-3" {
+            p.entry = Some(p.fns[f].path.clone());
+        }
+        let mut emitter = Emitter::new();
+        let checked = p.check_lower(f, &mut emitter);
+        let all_rules: Vec<&str> = p
+            .refusals
+            .iter()
+            .chain(checked.refusals.iter())
+            .map(|r| r.rule.as_str())
+            .collect();
+        assert!(
+            all_rules.contains(&rule),
+            "{source}: expected {rule}, got {all_rules:?}"
+        );
+    }
+
+    // `Cores` is `send` (movable within a unit via `task.spawn`), size 8, non-plain.
+    let (index, modules) = canonical(
+        r#"
+fn child(take c: Cores) -> u32 { cores.available(c) }
+fn move_within_unit(tasks: Tasks, c: Cores) -> u32 waits {
+    match cores.split(c, 1u32) {
+        Ok(sub) => {
+            let h = task.spawn(tasks, bytes 4096, take sub, child)
+            match task.join(take h) {
+                Ok(n) => n,
+                Error(_) => 0u32,
+            }
+        }
+        Error(_) => 0u32,
+    }
+}
+"#,
+    );
+    let p = Program::declare(&index, &modules);
+    assert!(p.refusals.is_empty(), "{:?}", p.refusals);
+    let mut emitter = Emitter::new();
+    for (f, func) in p
+        .fns
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.path.package_is("app", "1"))
+    {
+        let checked = p.check_lower(f, &mut emitter);
+        assert!(
+            checked.refusals.is_empty() && checked.gaps.is_empty(),
+            "{}: {checked:?}",
+            func.path
+        );
+    }
+    emitter.seal();
+    wf::module(&emitter.module).unwrap();
+    let recipes = hirsel_core_layout::compute(&emitter.module.types).unwrap();
+    let cores_idx = emitter
+        .module
+        .types
+        .iter()
+        .position(|t| t.name.ends_with("/Cores"))
+        .unwrap();
+    assert_eq!(recipes[cores_idx].logical_size, Some(8));
+    assert!(!recipes[cores_idx].plain);
+
+    // `Cores` is `!cross` (refused by `CONC-15` in `spawn_unit` / `spawn_unit_on`,
+    // `CONC-2` in `conn.new`) and `!shareable` (`Shared`, `Arc`, `Rc`, `Posted`),
+    // and affine (cannot be cloned or moved twice).
+    for (source, expected_rule) in [
+        (
+            r#"
+fn helper(take c: Cores) -> u32 { cores.available(c) }
+fn bad(tasks: Tasks, take c: Cores) {
+    let _ = task.spawn_unit(tasks, bytes 4096, take c, helper)
+}
+"#,
+            "CONC-15",
+        ),
+        (
+            r#"
+fn helper(take c: Cores) -> u32 { cores.available(c) }
+fn bad(tasks: Tasks, root: Cores, take sub: Cores) {
+    let _ = task.spawn_unit_on(tasks, root, bytes 4096, take sub, helper)
+}
+"#,
+            "CONC-15",
+        ),
+        (
+            r#"
+fn bad() {
+    let _ : Result[(Client[Cores], Inbox[Cores]), Capacity] = conn.new(1, bytes 64)
+}
+"#,
+            "LANG-12",
+        ),
+        (
+            "fn bad(take c: Cores) { let _ = shared.new(take c) }",
+            "LANG-12",
+        ),
+        (
+            "fn bad(take c: Cores) { let _ = arc.new(take c) }",
+            "LANG-12",
+        ),
+        (
+            "fn bad(take c: Cores) { let _ = rc.new(take c) }",
+            "LANG-12",
+        ),
+        ("fn bad(c: Cores) { let _ = core.clone(c) }", "LANG-12"),
+        (
+            "fn sink(take c: Cores) {}\nfn bad(take c: Cores) { sink(take c); sink(take c) }",
+            "OWN-4",
+        ),
+    ] {
+        let (index, modules) = canonical(source);
+        let p = Program::declare(&index, &modules);
+        let mut rules: Vec<String> = p.refusals.iter().map(|r| r.rule.clone()).collect();
+        for f in (0..p.fns.len()).filter(|&f| p.fns[f].path.package_is("app", "1")) {
+            let mut emitter = Emitter::new();
+            let checked = p.check_lower(f, &mut emitter);
+            rules.extend(checked.refusals.iter().map(|r| r.rule.clone()));
+        }
+        assert!(
+            !rules.is_empty(),
+            "{source}: expected refusal ({expected_rule}), got none"
+        );
+        if expected_rule == "CONC-15" || expected_rule == "CONC-2" {
+            assert!(
+                rules.iter().any(|r| r == expected_rule),
+                "{source}: expected {expected_rule}, got {rules:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn cores_split_and_spawn_unit_on_eval_semantics() {
+    let (index, modules) = canonical(
+        r#"
+fn add_one(take x: u64) -> u64 { x + 1 }
+fn bytes_len(take xs: List[u8]) -> u64 { list.len(xs) }
+
+fn check_zero(c: Cores) -> u64 {
+    let a: u64 = int.widen(cores.available(c))
+    match cores.split(c, 1u32) {
+        Ok(_) => 999,
+        Error(cap) => a * 100 + cap.requested * 10 + cap.available,
+    }
+}
+
+fn check_split_and_drop(c: Cores) -> u64 {
+    let a0 = cores.available(c)
+    let mut score: u64 = 0
+    // Splitting 0 succeeds and charges CORES_HANDLE uniformly; dropping refunds it.
+    match cores.split(c, 0u32) {
+        Ok(z) => {
+            if cores.available(z) == 0u32 && cores.available(c) == a0 {
+                score = score + 1
+            }
+        }
+        Error(_) => {}
+    }
+    // Tight 63-byte limit refuses cores.split(c, 0) with Capacity(64, 63).
+    let _ = bound bytes 63 {
+        match cores.split(c, 0u32) {
+            Ok(_) => {}
+            Error(cap) => {
+                if cap.requested == 64 && cap.available == 63 {
+                    score = score + 10
+                }
+            }
+        }
+    }
+    // Nested splits: drop inner then outer, verify remainder flows back to root.
+    match cores.split(c, 3u32) {
+        Ok(mid) => {
+            if cores.available(c) == 1u32 && cores.available(mid) == 3u32 {
+                score = score + 100
+            }
+            match cores.split(mid, 2u32) {
+                Ok(leaf) => {
+                    if cores.available(mid) == 1u32 && cores.available(leaf) == 2u32 {
+                        score = score + 1000
+                    }
+                }
+                Error(_) => {}
+            }
+            if cores.available(mid) == 3u32 {
+                score = score + 10000
+            }
+        }
+        Error(_) => {}
+    }
+    if cores.available(c) == 4u32 {
+        score = score + 100000
+    }
+    score
+}
+
+fn check_spawn_unit_on(tasks: Tasks, c: Cores) -> u64 waits {
+    let mut ok: u64 = 0
+    // 1. Core admission checked before bytes: 0-core split refuses with Capacity(1, 0)
+    // even when bytes n would fail.
+    match cores.split(c, 0u32) {
+        Ok(empty) => {
+            match task.spawn_unit_on(tasks, empty, bytes 100000000, 7u64, add_one) {
+                Ok(_) => {}
+                Error((cap, back)) => {
+                    if cap.requested == 1 && cap.available == 0 && back == 7 {
+                        ok = ok + 1
+                    }
+                }
+            }
+        }
+        Error(_) => {}
+    }
+    // 2. Task-byte refusal leaves cores.available untouched.
+    match task.spawn_unit_on(tasks, c, bytes 100000000, 9u64, add_one) {
+        Ok(_) => {}
+        Error((_, back)) => {
+            if back == 9 && cores.available(c) == 2u32 {
+                ok = ok + 10
+            }
+        }
+    }
+    // 3. Content-byte refusal leaves cores.available untouched.
+    let mut big: List[u8] = list.with_capacity(64)
+    let mut i: u64 = 0
+    while i < 64 {
+        list.push(mut big, 1u8)
+        i = i + 1
+    }
+    match task.spawn_unit_on(tasks, c, bytes 8, take big, bytes_len) {
+        Ok(_) => {}
+        Error((cap, back)) => {
+            if cap.requested == 64 && cap.available == 8 && list.len(back) == 64 && cores.available(c) == 2u32 {
+                ok = ok + 100
+            }
+        }
+    }
+    // 4. Spawn 2 helpers (exhausting budget), verify 3rd refuses, join 1st, abandon 2nd.
+    match task.spawn_unit_on(tasks, c, bytes 4096, 41u64, add_one) {
+        Ok(h1) => {
+            match task.spawn_unit_on(tasks, c, bytes 4096, 99u64, add_one) {
+                Ok(h2) => {
+                    if cores.available(c) == 0u32 {
+                        ok = ok + 1000
+                    }
+                    match task.spawn_unit_on(tasks, c, bytes 4096, 1u64, add_one) {
+                        Ok(_) => {}
+                        Error((cap, _)) => {
+                            if cap.requested == 1 && cap.available == 0 {
+                                ok = ok + 10000
+                            }
+                        }
+                    }
+                    match task.join(take h1) {
+                        Ok(v) => {
+                            if v == 42 && cores.available(c) == 1u32 {
+                                ok = ok + 100000
+                            }
+                        }
+                        Error(_) => {}
+                    }
+                    // Dropping h2 abandons it and returns the 2nd core.
+                    let _ = h2
+                }
+                Error(_) => {}
+            }
+        }
+        Error(_) => {}
+    }
+    if cores.available(c) == 2u32 {
+        ok = ok + 1000000
+    }
+    // 5. Dropped split with active loan: core returns to live ancestor on join.
+    let mut pending: Option[Task[u64]] = None
+    match cores.split(c, 1u32) {
+        Ok(sub) => {
+            match task.spawn_unit_on(tasks, sub, bytes 4096, 5u64, add_one) {
+                Ok(h) => {
+                    pending = Some(h)
+                }
+                Error(_) => {}
+            }
+            // `sub` drops here with available == 0 while `h` is still live.
+        }
+        Error(_) => {}
+    }
+    if cores.available(c) == 1u32 {
+        ok = ok + 10000000
+    }
+    match take pending {
+        Some(h) => {
+            match task.join(take h) {
+                Ok(v) => {
+                    if v == 6 && cores.available(c) == 2u32 {
+                        ok = ok + 100000000
+                    }
+                }
+                Error(_) => {}
+            }
+        }
+        None => {}
+    }
+    ok
+}
+"#,
+    );
+    let p = Program::declare(&index, &modules);
+    assert!(p.refusals.is_empty(), "{:?}", p.refusals);
+    let mut emitter = Emitter::new();
+    let mut fids = std::collections::HashMap::new();
+    for (f, func) in p
+        .fns
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.path.package_is("app", "1"))
+    {
+        let checked = p.check_lower(f, &mut emitter);
+        assert!(
+            checked.refusals.is_empty() && checked.gaps.is_empty(),
+            "{}: {checked:?}",
+            func.path
+        );
+        fids.insert(func.path.0.name.clone(), checked.function.unwrap());
+    }
+    emitter.seal();
+    wf::module(&emitter.module).unwrap();
+
+    let r_zero = hirsel_core_eval::run_cores(&emitter.module, fids["check_zero"], &[0], 65_536, 0);
+    assert_eq!(
+        r_zero.outcome,
+        hirsel_core_eval::Outcome::Returned(vec![10])
+    );
+    assert_eq!(r_zero.used, 0);
+
+    let r_split = hirsel_core_eval::run_cores(
+        &emitter.module,
+        fids["check_split_and_drop"],
+        &[0],
+        65_536,
+        4,
+    );
+    assert_eq!(
+        r_split.outcome,
+        hirsel_core_eval::Outcome::Returned(vec![111_111])
+    );
+    assert_eq!(r_split.used, 0);
+
+    let r_spawn = hirsel_core_eval::run_cores(
+        &emitter.module,
+        fids["check_spawn_unit_on"],
+        &[0, 0],
+        1_048_576,
+        2,
+    );
+    assert_eq!(
+        r_spawn.outcome,
+        hirsel_core_eval::Outcome::Returned(vec![111_111_111])
+    );
+    assert_eq!(r_spawn.used, 0);
+}

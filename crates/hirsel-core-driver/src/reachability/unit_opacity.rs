@@ -366,7 +366,7 @@ fn analyze_body(
         let site = &body.calls[call.index()];
         let is_unit = match site.callee {
             Callee::Runtime(RtOp::Spawn { .. }) => false,
-            Callee::Runtime(RtOp::SpawnUnit { .. }) => true,
+            Callee::Runtime(RtOp::SpawnUnit { .. } | RtOp::SpawnUnitOn { .. }) => true,
             Callee::Runtime(RtOp::Flow(hirsel_core_layout::flow::Op::Stage)) => {
                 has_flow_stage = true;
                 continue;
@@ -831,7 +831,10 @@ impl<'m> TypeHookCollector<'m> {
 
     fn visit_rtop(&mut self, op: RtOp) {
         match op {
-            RtOp::Spawn { x, r } | RtOp::SpawnUnit { x, r } | RtOp::Transfer { x, r } => {
+            RtOp::Spawn { x, r }
+            | RtOp::SpawnUnit { x, r }
+            | RtOp::SpawnUnitOn { x, r }
+            | RtOp::Transfer { x, r } => {
                 self.visit_type(x);
                 self.visit_type(r);
             }

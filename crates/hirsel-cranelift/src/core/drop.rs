@@ -80,7 +80,11 @@ impl Glues {
                         roots.insert(ty.index());
                     }
                     Inst::Call { call } => match body.calls[call.index()].callee {
-                        Callee::Runtime(RtOp::Spawn { x, r } | RtOp::SpawnUnit { x, r }) => {
+                        Callee::Runtime(
+                            RtOp::Spawn { x, r }
+                            | RtOp::SpawnUnit { x, r }
+                            | RtOp::SpawnUnitOn { x, r },
+                        ) => {
                             descriptors.extend([x.index(), r.index()]);
                             values.insert(r.index());
                             needed.extend([x.index(), r.index()]);
@@ -825,6 +829,10 @@ impl Glue<'_, '_, '_> {
                     &[],
                     &[self.ctx, handle],
                 )?;
+            }
+            FieldTy::Handle(hirsel_core_layout::Handle::Cores) => {
+                let handle = self.load(at, 0);
+                self.call(hirsel_core_cores_drop, &[P, P], &[], &[self.ctx, handle])?;
             }
             // CONC-17: the drop seals and waits shielded in place, so it
             // cannot fail.

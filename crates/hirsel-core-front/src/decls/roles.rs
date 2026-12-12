@@ -27,6 +27,8 @@ pub enum Role {
     Capability,
     /// `Secret` (TLS-5): a capability that is a resource, one holder of a designation.
     Secret,
+    /// `Cores` (CAP-4, CONC-15): an owned, non-`cross` entry grant for dedicated-shard cores.
+    Cores,
     Media,
     Task,
     Sender,
@@ -146,6 +148,7 @@ impl Role {
             | "Env" | "Process" | "Tasks" | "Foreign" | "Exec" | "Cred" | "Compiler"
             | "Telemetry" | "TelemetrySource" => Role::Capability,
             "Secret" => Role::Secret,
+            "Cores" => Role::Cores,
             _ => return None,
         })
     }
@@ -190,6 +193,7 @@ impl Role {
             | Role::Held
             | Role::CodeSlot
             | Role::Secret
+            | Role::Cores
             | Role::Media => Kind::Resource,
         }
     }
@@ -207,7 +211,7 @@ impl Role {
             Kind::Own | Kind::Counted | Kind::Plain | Kind::Generic => 0,
         };
         let extra = match self {
-            Role::Capability | Role::Secret | Role::Media => H_CAPABILITY,
+            Role::Capability | Role::Secret | Role::Cores | Role::Media => H_CAPABILITY,
             // A builder and `Causes` are owners with no copy contract (OWN-2); a
             // builder also holds its region's stable blob.
             Role::SpanBuilder | Role::Builder => H_REGION | H_OPAQUE,
@@ -274,6 +278,7 @@ impl Role {
             Self::Flow => Handle::Flow,
             Self::Held => Handle::Held,
             Self::Secret => Handle::Secret,
+            Self::Cores => Handle::Cores,
             Self::Media => Handle::Media,
             Self::Causes => Handle::Causes,
             _ => return None,
@@ -325,7 +330,8 @@ pub(crate) fn nominal_bounds(
             | Role::Latest
             | Role::Inbox
             | Role::Code
-            | Role::CodeSlot,
+            | Role::CodeSlot
+            | Role::Cores,
         ) => SEND,
         Some(Role::Client | Role::Publisher | Role::Reader | Role::Secret | Role::Media) => {
             SEND | CROSS

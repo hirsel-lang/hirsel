@@ -377,7 +377,8 @@ fn referenced(input: &[u8]) -> std::io::Result<Referenced> {
                 .symbol_by_index(index)
                 .map_err(std::io::Error::other)?;
             let name = link_name(format, symbol.name_bytes().map_err(std::io::Error::other)?);
-            spawns_units |= name == b"hirsel_core_spawn_unit";
+            spawns_units |=
+                name == b"hirsel_core_spawn_unit" || name == b"hirsel_core_spawn_unit_on";
             reads_secret |= name == b"hirsel_core_stdin_read_secret";
             reads_seat |= name == b"hirsel_core_seat_right";
             reads_launch_digest |= matches!(

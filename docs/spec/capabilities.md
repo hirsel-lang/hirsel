@@ -105,6 +105,14 @@ gives the run its unit's sink ([CAP-11](#cap-11-the-telemetry-sink)). No configu
 grants a `TelemetrySource`. The host supplies one to the entry of the toolchain's
 Telemetry Unit, and any other entry that declares one is refused (PROG-3).
 
+A `Cores` parameter is an owned, non-`cross`, non-`shareable` resource grant
+([CONC-15](tasks.md#conc-15-units)) received as an unmarked `view` parameter of `main` or
+`@test`. The run's configuration grants it with an explicit non-negative count (`Cores=N`,
+default `0` when a host supplies a zero budget): a run whose configuration omits the grant
+for a declared `Cores` parameter does not start, while `Cores=0` is legal and starts with
+`cores.available(c) == 0`. Nothing in a program forges a `Cores` handle; additional handles
+come only from `cores.split` (CAP-7).
+
 A `Dir` parameter is granted a writable path (`Dir`), a read-only path
 (`ReadOnlyDir`), or a writable directory relative to an XDG base (`ScopedDir`).
 The launcher creates missing writable directories after checking the other entry
@@ -322,14 +330,22 @@ combines two into more than either.
 
 `host.read_only(d: Dir) -> Dir` narrows a directory to read-only access without a host effect.
 
-`Tasks` authorizes `task.spawn`, `task.try_spawn` and `task.spawn_unit`. Each call
-takes a `bytes n` argument. Spawn charges the reservation and task overhead
-against the spawner's current limit and sets the child's root byte limit to `n`.
-The unused reservation returns when the child ends. `spawn` raises `Capacity` on
-refusal. `try_spawn` and `spawn_unit` return the capacity error with the spawn
-input. These limits apply at each spawn. The `task` module has no operation to
+`Tasks` authorizes `task.spawn`, `task.try_spawn`, `task.spawn_unit` and
+`task.spawn_unit_on`. Each call takes a `bytes n` argument. Spawn charges the reservation
+and task overhead against the spawner's current limit and sets the child's root byte limit
+to `n`. The unused reservation returns when the child ends. `spawn` raises `Capacity` on
+refusal. `try_spawn`, `spawn_unit` and `spawn_unit_on` return the capacity error with the
+spawn input. These limits apply at each spawn. The `task` module has no operation to
 narrow a `Tasks` value by child count.
 See [CONC-3](tasks.md#conc-3-spawn) and [CONC-15](tasks.md#conc-15-units).
+
+`cores.split(c: Cores, n: u32) -> Result[Cores, Capacity]` attenuates `c` by moving `n`
+unlent cores into a new owned `Cores` resource within the same unit, charging
+`charge::CORES_HANDLE` (64) bytes against the current limit ([MEM-24](budgets.md#mem-24-logical-charges))
+uniformly for every split including `n == 0`. Dropping a split refunds its 64-byte charge
+and returns its unlent remainder to its nearest live ancestor. Returning a lent core when a
+helper spawned with `task.spawn_unit_on` is joined or cleaned is a refund of previously lent
+capacity, never a widening.
 
 `ensure_only` drops both `remove` and `ensure_from`; `without_fork` drops only
 `ensure_from`. An excluded call answers `Error(Denied)` before any frame is sent.

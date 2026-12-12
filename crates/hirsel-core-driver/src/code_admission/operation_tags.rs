@@ -141,6 +141,9 @@ fn runtime_probes() -> Module {
         RtOp::ConnTryReceive { item: ITEM },
         RtOp::ConnReceiveUntil { item: ITEM },
         RtOp::SpawnUnit { x: ITEM, r: ITEM },
+        RtOp::SpawnUnitOn { x: ITEM, r: ITEM },
+        RtOp::CoresAvailable,
+        RtOp::CoresSplit,
         RtOp::FrameRecord(ITEM),
         RtOp::Returnable(Wait::Host(HostOp::RecvBounded)),
         RtOp::Returnable(Wait::Host(HostOp::RecvReady)),
@@ -260,7 +263,8 @@ fn runtime_probes() -> Module {
             match *param {
                 Param::Value(_) | Param::Own(_) | Param::Borrow { .. } => {
                     body.values.push(param.word(|_| probe_ptr));
-                    if index == 2 && matches!(op, RtOp::SpawnUnit { .. }) {
+                    if index == 2 && matches!(op, RtOp::SpawnUnit { .. } | RtOp::SpawnUnitOn { .. })
+                    {
                         body.insts.push(Inst::FunctionRef {
                             result: value,
                             function: FuncId(operation_count as u32),

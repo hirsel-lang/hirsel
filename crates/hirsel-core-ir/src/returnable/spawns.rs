@@ -50,7 +50,9 @@ pub(crate) fn spawns(module: &Module) -> Vec<Spawn> {
             let c = &body.calls[call.index()];
             if !matches!(
                 c.callee,
-                Callee::Runtime(RtOp::Spawn { .. } | RtOp::SpawnUnit { .. })
+                Callee::Runtime(
+                    RtOp::Spawn { .. } | RtOp::SpawnUnit { .. } | RtOp::SpawnUnitOn { .. },
+                )
             ) {
                 continue;
             }

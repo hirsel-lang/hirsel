@@ -542,6 +542,9 @@ fn refused_operation(op: RtOp, allow_scopes: bool) -> Option<&'static str> {
         | RtOp::ArgsGet
         | RtOp::Spawn { .. }
         | RtOp::SpawnUnit { .. }
+        | RtOp::SpawnUnitOn { .. }
+        | RtOp::CoresAvailable
+        | RtOp::CoresSplit
         | RtOp::Join { .. }
         | RtOp::TryJoin { .. }
         | RtOp::Cancel

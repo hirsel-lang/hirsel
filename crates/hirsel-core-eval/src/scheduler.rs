@@ -310,10 +310,45 @@ pub(super) fn run_world_module(
     let destination = mach
         .destination(f, input.destination.as_deref())
         .expect("host cannot allocate the root call's destination");
-    let arguments = destination
-        .into_iter()
-        .chain(args.iter().copied())
-        .collect();
+    let cores_count = input.cores.unwrap_or_else(|| {
+        input
+            .launch
+            .map_or(0, hirsel_core_ids::launch::Metadata::cores)
+    });
+    let mut root_cores_block: Option<u64> = None;
+    let mut arguments: Vec<u64> = destination.into_iter().collect();
+    for (param, &raw_arg) in signature.params.iter().zip(args.iter()) {
+        if let Param::Address {
+            place: PlaceTy::Declared(row),
+            ..
+        } = *param
+            && raw_arg == 0
+            && matches!(
+                m.types[row.index()].body,
+                Shaped::Record(ref fields)
+                    if fields.len() == 1 && fields[0].ty == FieldTy::Handle(Handle::Cores)
+            )
+        {
+            let block = *root_cores_block.get_or_insert_with(|| {
+                let idx = mach.host.world.cores.len() as u64;
+                mach.host.world.cores.push(EvalCoresNode {
+                    parent: None,
+                    available: cores_count,
+                    alive: true,
+                    charge: None,
+                });
+                let b = mach.block(8, None, 0, None);
+                mach.store(b, 8, CORES_BASE + idx);
+                b
+            });
+            arguments.push(block);
+        } else {
+            arguments.push(raw_arg);
+        }
+    }
+    if args.len() > signature.params.len() {
+        arguments.extend_from_slice(&args[signature.params.len()..]);
+    }
     mach.host.sched.tasks.push(Rec {
         id: 0,
         state: State::Ready,

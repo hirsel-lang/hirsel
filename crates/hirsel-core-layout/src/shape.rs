@@ -366,6 +366,8 @@ pub enum Handle {
     Media,
     /// A move-only erased payload (PACK-16).
     Held,
+    /// Owned single-Unit core budget handle (`Cores`, CAP-4, CONC-15).
+    Cores,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Eq, PartialEq, Hash)]

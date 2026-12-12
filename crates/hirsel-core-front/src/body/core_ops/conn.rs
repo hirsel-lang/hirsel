@@ -6,6 +6,66 @@ const WORD: Ty = Ty::Scalar(Scalar::U64);
 const BYTE: Ty = Ty::Scalar(Scalar::U8);
 
 impl Cx<'_, '_, '_> {
+    /// Dispatch unit, `Cores`, and connection kernels handled in this module.
+    pub(super) fn runtime_unit_kernel(
+        &mut self,
+        kernel: Kernel,
+        f: usize,
+        types: &[TyId],
+        vals: &[Option<ValueId>],
+        result: TyId,
+        n: NodeId,
+    ) -> Option<ValueId> {
+        match kernel {
+            Kernel::SpawnUnit => self.runtime_spawn_unit(
+                types[0], types[1], vals[0]?, None, vals[1]?, vals[2], vals[3]?, result, n,
+            ),
+            Kernel::SpawnUnitOn => self.runtime_spawn_unit(
+                types[0],
+                types[1],
+                vals[0]?,
+                Some(vals[1]?),
+                vals[2]?,
+                vals[3],
+                vals[4]?,
+                result,
+                n,
+            ),
+            Kernel::CoresAvailable => {
+                let cores = self.runtime_handle(vals[0]?, n);
+                self.runtime_row(RtOp::CoresAvailable, &[Arg::Value(cores)], n)
+                    .map(|values| values[0])
+            }
+            Kernel::CoresSplit => self.runtime_cores_split(vals[0]?, vals[1]?, result, n),
+            Kernel::ConnNew => self.runtime_conn_new(types[0], vals[0]?, vals[1]?, result, n),
+            Kernel::ConnClient => self.clone_handle(RtOp::ConnClient, vals[0]?, result, n),
+            Kernel::ConnSend | Kernel::ConnTrySend => self.runtime_conn_send(
+                kernel == Kernel::ConnSend,
+                types[0],
+                vals[0]?,
+                vals[1],
+                result,
+                n,
+            ),
+            Kernel::ConnReceive | Kernel::ConnTryReceive | Kernel::ConnReceiveUntil => {
+                let until = if kernel == Kernel::ConnReceiveUntil {
+                    Some(self.net_until(self.p.fns[f].params[1].ty, vals[1]?, n)?)
+                } else {
+                    None
+                };
+                self.runtime_conn_receive(
+                    kernel == Kernel::ConnReceive,
+                    types[0],
+                    vals[0]?,
+                    until,
+                    result,
+                    n,
+                )
+            }
+            _ => None,
+        }
+    }
+
     /// `conn.new[T](cap, bytes b)`: charge `64 + cap × size(T) + b`.
     pub(super) fn runtime_conn_new(
         &mut self,
@@ -192,14 +252,52 @@ impl Cx<'_, '_, '_> {
         )
     }
 
-    /// `task.spawn_unit`: `task.spawn`'s operands and entry glue, with the
-    /// runtime answering which admission refused (CONC-15).
+    /// `cores.split`: attenuate `c` by `n` unlent cores into a new owned `Cores` resource.
+    pub(super) fn runtime_cores_split(
+        &mut self,
+        cores: ValueId,
+        count: ValueId,
+        result: TyId,
+        n: NodeId,
+    ) -> Option<ValueId> {
+        let handle = self.runtime_handle(cores, n);
+        let [child, requested, available, ..] = self.runtime_row(
+            RtOp::CoresSplit,
+            &[Arg::Value(handle), Arg::Value(count)],
+            n,
+        )?;
+        let child_ty = self.b.values[child.index()];
+        let ok = self.runtime_nonzero(child_ty, child, n)?;
+        self.runtime_result(
+            result,
+            ok,
+            n,
+            |cx, to, ty| {
+                if let Some(at) =
+                    cx.runtime_field(to, &[Step::CaseField { case: 0, field: 0 }], ty, n)
+                {
+                    cx.runtime_store(at, &[Step::Field(0)], child_ty, child, n);
+                }
+            },
+            |cx, to, capacity| {
+                if let Some(at) =
+                    cx.runtime_field(to, &[Step::CaseField { case: 1, field: 0 }], capacity, n)
+                {
+                    cx.runtime_capacity(at, requested, available, n);
+                }
+            },
+        )
+    }
+
+    /// `task.spawn_unit` and `task.spawn_unit_on`: `task.spawn`'s operands and
+    /// entry glue, with the runtime answering which admission refused (CONC-15).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn runtime_spawn_unit(
         &mut self,
         x: TyId,
         r: TyId,
         tasks: ValueId,
+        cores: Option<ValueId>,
         bytes: ValueId,
         value: Option<ValueId>,
         function: ValueId,
@@ -209,16 +307,31 @@ impl Cx<'_, '_, '_> {
         let xrep = self.rep_at(x, n)?;
         let rid = self.runtime_type(r, n)?;
         let (xid, input, function, value) = self.task_entry_adapter(x, r, function, value, n)?;
-        let [task, requested, available, ..] = self.runtime_row(
-            RtOp::SpawnUnit { x: xid, r: rid },
-            &[
-                Arg::Value(bytes),
-                Arg::Address(input),
-                Arg::Value(function),
-                Arg::Value(tasks),
-            ],
-            n,
-        )?;
+        let [task, requested, available, ..] = if let Some(cores) = cores {
+            let cores = self.runtime_handle(cores, n);
+            self.runtime_row(
+                RtOp::SpawnUnitOn { x: xid, r: rid },
+                &[
+                    Arg::Value(bytes),
+                    Arg::Address(input),
+                    Arg::Value(function),
+                    Arg::Value(tasks),
+                    Arg::Value(cores),
+                ],
+                n,
+            )?
+        } else {
+            self.runtime_row(
+                RtOp::SpawnUnit { x: xid, r: rid },
+                &[
+                    Arg::Value(bytes),
+                    Arg::Address(input),
+                    Arg::Value(function),
+                    Arg::Value(tasks),
+                ],
+                n,
+            )?
+        };
         self.consume(value, n);
         let task_ty = self.b.values[task.index()];
         let ok = self.runtime_nonzero(task_ty, task, n)?;

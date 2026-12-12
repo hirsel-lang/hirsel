@@ -460,7 +460,10 @@ fn imports(
                 Callee::Direct(target) => target != callee,
                 Callee::Runtime(op) => !matches!(
                     op,
-                    RtOp::Spawn { .. } | RtOp::SpawnUnit { .. } | RtOp::Transfer { .. }
+                    RtOp::Spawn { .. }
+                        | RtOp::SpawnUnit { .. }
+                        | RtOp::SpawnUnitOn { .. }
+                        | RtOp::Transfer { .. }
                 ),
                 Callee::Indirect(_) | Callee::Closure(_) | Callee::PackExport(_) => false,
             });

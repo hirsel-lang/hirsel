@@ -195,7 +195,10 @@ impl FastReachState<'_, '_> {
 
     fn visit_rtop(&mut self, op: RtOp) {
         match op {
-            RtOp::Spawn { x, r } | RtOp::SpawnUnit { x, r } | RtOp::Transfer { x, r } => {
+            RtOp::Spawn { x, r }
+            | RtOp::SpawnUnit { x, r }
+            | RtOp::SpawnUnitOn { x, r }
+            | RtOp::Transfer { x, r } => {
                 self.visit_type(x.index(), false);
                 self.visit_type(r.index(), false);
             }
@@ -353,6 +356,8 @@ impl FastReachState<'_, '_> {
             | RtOp::PostedReader
             | RtOp::ConnClient
             | RtOp::SecretShare
+            | RtOp::CoresAvailable
+            | RtOp::CoresSplit
             | RtOp::DestId
             | RtOp::CompareBytes
             | RtOp::MapHashBytes

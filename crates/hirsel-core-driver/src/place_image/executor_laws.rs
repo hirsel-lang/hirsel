@@ -26,6 +26,7 @@ fn binding(kind: GrantKind, granted: bool) -> LaunchBinding {
         }
         GrantKind::Seed => LaunchBinding::Seed,
         GrantKind::TelemetrySource => LaunchBinding::TelemetrySource,
+        GrantKind::Cores => LaunchBinding::Cores(granted.then_some(0)),
         other => LaunchBinding::Masked {
             kind: MaskedGrant::from_kind(other).expect("remaining kinds are masked"),
             granted,

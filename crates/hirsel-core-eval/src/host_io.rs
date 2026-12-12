@@ -1,5 +1,29 @@
 use super::*;
 
+/// Run against supplied input bytes and environment. The evaluator reads no host
+/// process state. An environment supplied here has designation zero.
+pub fn run_stdio(
+    m: &Module,
+    f: FuncId,
+    args: &[u64],
+    limit: u64,
+    stdin: &[u8],
+    env: Option<hirsel_core_net::EnvSnapshot>,
+) -> Report {
+    run_world(
+        m,
+        f,
+        args,
+        limit,
+        WorldInput {
+            stdin,
+            env,
+            ..WorldInput::default()
+        },
+    )
+    .0
+}
+
 impl Machine<'_> {
     /// A `String` or `Bytes` carrier's bytes, data pointer, length and capacity.
     pub(super) fn carrier(&self, c: u64) -> (Vec<u8>, u64, u64, u64) {

@@ -1682,10 +1682,8 @@ impl BodyParser {
                     "conn_receive" => RtOp::ConnReceive { item: tys(1)?[0] },
                     "conn_try_receive" => RtOp::ConnTryReceive { item: tys(1)?[0] },
                     "conn_receive_until" => RtOp::ConnReceiveUntil { item: tys(1)?[0] },
-                    "spawn_unit" => {
-                        let ts = tys(2)?;
-                        RtOp::SpawnUnit { x: ts[0], r: ts[1] }
-                    }
+                    "spawn_unit" => tys(2).map(|ts| RtOp::SpawnUnit { x: ts[0], r: ts[1] })?,
+                    "spawn_unit_on" => tys(2).map(|ts| RtOp::SpawnUnitOn { x: ts[0], r: ts[1] })?,
                     "transfer" => {
                         let ts = tys(2)?;
                         RtOp::Transfer { x: ts[0], r: ts[1] }
