@@ -4,23 +4,14 @@
 
 `std.model` checks a pure reducer. It explores every state that a finite transition
 relation can reach, checking `always` invariants and counting witnesses for `sometimes`
-and `sometimes_step` coverage laws. It also checks whether an implementation's
-observed trace conforms to the same `Model`. It is ordinary
-Hirsel code: it takes no capability, reads no verdict, and returns ordinary values. A test
-runner may observe a result ([law table](../../../docs/laws.md)), but no
-program reads a runner's verdict.
+and `sometimes_step` coverage laws. It can follow a recorded action list or check
+whether an implementation's observations conform to the same `Model`. Its functions
+are deterministic, take no capabilities, and return ordinary Hirsel values.
 
-**Not in this version.** These planned extensions are deferred to a later pass:
-
-- `Env(skew, crash, drop, duplicate, reorder, delay, step_bytes, step_steps)`;
-- per-node clocks and `tick`;
-- `restart(n)`;
-- `std.model.serve`.
-
-Until then, a model writes faults as its own actions. The
-[bag example](#example-a-bag-of-messages) delivers from a `Bag` in any order, and drop and
-duplicate are actions of the same kind. `grounded` and every `refines` or `invariant` alias
-are also out of scope.
+A model represents faults and time as actions with budgets in its state. In the
+[bag example](#example-a-bag-of-messages), delivery can take any message from the bag.
+Drop and duplicate can be modeled as additional actions. `grounded` and every
+`refines` or `invariant` alias are out of scope.
 
 ## The model
 
@@ -195,6 +186,38 @@ The other kinds have the same layout: `model: stuck: …; at depth D; path: …`
 `model: unwitnessed: sometimes LABEL; closed with S states`, and
 `model: handler: …; CAUSE in HANDLER at depth D; path: …`, where CAUSE is
 `task.causes_text` of the raised failure. Rendered paths are cut at 1,024 bytes with `…`.
+
+## Following an action trace
+
+```hirsel
+pub type Followed = FollowedTrace(List[(String, u64)]) | FollowFailed(u64, FollowReason)
+pub type FollowReason: key = Disabled | FollowViolated(String) | FollowHandler(String, String) | FollowLimit(Limit)
+pub fn follow[S: key, A: key](m: Model[S, A], b: Bounds, actions: List[A]) -> Followed
+```
+
+Use `follow` when a recorded tape can be projected to the model's concrete actions.
+It checks `always` on the initial pseudo-edges at step 0, then on each real edge.
+It matches each supplied action by key against the enabled list at that step.
+It accepts a valid prefix, including the empty trace.
+
+With several distinct initial states, `follow` keeps their paths in `init` order.
+An action eliminates paths on which it is disabled. `FollowFailed(step, Disabled)`
+identifies the first action enabled on none of the remaining paths. A violated invariant
+or a handler failure on any path being evaluated ends replay at that step. Action steps
+are numbered from 1. `FollowViolated` carries the invariant label. `FollowHandler`
+carries the handler name and cause, including `OutOfTime` or `Capacity` for exhaustion
+of the per-call step or byte budget.
+
+`b.states` caps the number of distinct initial states. Exceeding it returns
+`FollowFailed(0, FollowLimit(States))`. `b.depth` caps the number of actions followed.
+An extra action returns `FollowFailed(step, FollowLimit(Depth))` before any handler
+runs for that action.
+
+`FollowedTrace` contains the positive witness counts for the first path in `init`
+order that completed the trace. As in `explore`, `sometimes` counts precede
+`sometimes_step` counts, each in declaration order. Each matching real edge adds
+one hit, including repeated traversals of an edge. Compare the returned labels with
+`explore`'s `Closed(stats).witnessed` to measure coverage of reachable labels.
 
 ## Bag
 
