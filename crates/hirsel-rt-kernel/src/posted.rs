@@ -50,8 +50,6 @@ pub struct PostedRoot {
     charge: u64,
     /// P1 DST `SimObjectId` raw value (`0` when `sim-world` is off or inactive).
     sim_id: u64,
-    /// Padding to exact 64-byte cache line on Linux (zero false sharing).
-    _pad: u64,
 }
 
 // SAFETY: `version` and `handles` are atomic, `current` is synchronized by
@@ -132,7 +130,6 @@ pub unsafe extern "C" fn hirsel_core_posted_new(
             home: unit.ctx.port.clone().into_raw(),
             charge,
             sim_id,
-            _pad: 0,
         });
         unit.home_node(root.addr(), charge);
         #[cfg(feature = "record")]
@@ -617,7 +614,6 @@ pub unsafe fn replay_stand_in(version: u64) -> *mut PostedRoot {
             home: ptr::null(),
             charge: 0,
             sim_id: 0,
-            _pad: 0,
         });
     }
     root
