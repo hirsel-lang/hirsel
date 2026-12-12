@@ -1080,7 +1080,7 @@ The native host binds this `bool` when creating the reactor. Defaults to false. 
 
 ## `host.tcp.kernel_bytes`
 
-The native host binds this `u64` at the first native TCP open. Defaults to 134,217,728 bytes (128 MiB) per native host process. Each native TCP socket and accepted connection reserves its nominal kernel buffers from the shared allowance. Zero disables native TCP opens. An unfunded reservation returns Exhausted before creating a descriptor.
+The native host binds this `u64` at the first native TCP open. Defaults to 2,147,483,648 bytes (2 GiB) per native host process. Each native TCP socket and accepted connection reserves its nominal kernel buffers from the shared allowance. Zero disables native TCP opens. An unfunded reservation returns Exhausted before creating a descriptor.
 
 <a id="host-net-send-messages"></a>
 

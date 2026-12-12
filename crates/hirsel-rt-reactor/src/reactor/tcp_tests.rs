@@ -11,7 +11,7 @@ fn tcp_settings_and_busy_poll_us_parsing() {
     assert_eq!(
         default.tcp,
         TcpSettings {
-            kernel_bytes: 134_217_728
+            kernel_bytes: 2_147_483_648
         }
     );
     assert_eq!(default.busy_poll_us, 0);
@@ -106,6 +106,46 @@ fn tcp_kernel_allowance_reserves_refuses_and_refunds_across_socket_transfer() {
     assert_eq!(allowance.available(), 2_097_152 - 147_456);
     drop(in_transit);
     assert_eq!(allowance.available(), 2_097_152);
+}
+
+#[test]
+fn default_tcp_kernel_bytes_admits_high_concurrency_without_exhaustion() {
+    use super::plan::NetworkSettings;
+
+    // Linux nominal default SO_RCVBUF + SO_SNDBUF (tcp_rmem[1] + tcp_wmem[1]).
+    const LINUX_DEFAULT_RECV: u64 = 131_072;
+    const LINUX_DEFAULT_SEND: u64 = 16_384;
+    const SIMULTANEOUS_SOCKETS: usize = 4_096;
+
+    let default = NetworkSettings::read(b"host_v1.Network()").unwrap();
+    let allowance = Arc::new(TcpKernelAllowance::new(
+        default.tcp.kernel_bytes,
+        LINUX_DEFAULT_RECV,
+        LINUX_DEFAULT_SEND,
+    ));
+
+    let mut charges = Vec::with_capacity(SIMULTANEOUS_SOCKETS);
+    for idx in 0..SIMULTANEOUS_SOCKETS {
+        let charge = TcpKernelAllowance::reserve_arc(&allowance, 0, 0).unwrap_or_else(|| {
+            panic!(
+                "default host.tcp.kernel_bytes ({}) exhausted at socket {} (need > 1,200 simultaneous Linux sockets)",
+                default.tcp.kernel_bytes,
+                idx + 1,
+            )
+        });
+        assert_eq!(charge.bytes(), LINUX_DEFAULT_RECV + LINUX_DEFAULT_SEND);
+        charges.push(charge);
+    }
+    assert_eq!(charges.len(), SIMULTANEOUS_SOCKETS);
+    let expected_charged =
+        (SIMULTANEOUS_SOCKETS as u64) * (LINUX_DEFAULT_RECV + LINUX_DEFAULT_SEND);
+    assert_eq!(
+        allowance.available(),
+        default.tcp.kernel_bytes - expected_charged
+    );
+
+    drop(charges);
+    assert_eq!(allowance.available(), default.tcp.kernel_bytes);
 }
 
 #[test]

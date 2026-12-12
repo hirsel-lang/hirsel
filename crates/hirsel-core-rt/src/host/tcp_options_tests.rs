@@ -480,7 +480,7 @@ unsafe fn run_law2_budget(context: *mut hirsel_rt_kernel::Context, files: &mut F
 unsafe fn run_law2_defaults_and_clamp(context: *mut hirsel_rt_kernel::Context, n: u64) {
     unsafe {
         let allowance = TcpKernelAllowance::configured().unwrap();
-        assert_eq!(allowance.limit(), 134_217_728);
+        assert_eq!(allowance.limit(), 2_147_483_648);
         let initial = allowance.available();
 
         // 1. Default host.net.busy_poll_us == 0 refuses any busy_poll_us > 0 with Exhausted.
@@ -491,7 +491,7 @@ unsafe fn run_law2_defaults_and_clamp(context: *mut hirsel_rt_kernel::Context, n
         assert_eq!(out.error, EXHAUSTED);
         assert_eq!(allowance.available(), initial);
 
-        // 2. Above kernel rmem_max (while still under 128 MiB allowance) refuses Exhausted, never clamps.
+        // 2. Above kernel rmem_max (while still under 2 GiB allowance) refuses Exhausted, never clamps.
         #[cfg(target_os = "linux")]
         {
             let rmem_max: u64 = std::fs::read_to_string("/proc/sys/net/core/rmem_max")

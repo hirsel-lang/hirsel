@@ -175,7 +175,7 @@ write pacing (such as Runner HTTP/TLS fronts) explicitly pass `notsent_lowat: 16
 
 **Host allowances and lifecycle.**
 
-- [`host.tcp.kernel_bytes`](../operator-settings.md#host-tcp-kernel-bytes) (default 128 MiB)
+- [`host.tcp.kernel_bytes`](../operator-settings.md#host-tcp-kernel-bytes) (default 2 GiB)
   and [`host.udp.kernel_bytes`](../operator-settings.md#host-udp-kernel-bytes) (default 64 MiB)
   bound process-wide nominal kernel buffer reservations. Default buffers (`0`) reserve the
   host default observed at first native open; nonzero sizes reserve the requested nominal
