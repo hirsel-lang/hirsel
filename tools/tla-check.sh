@@ -17,7 +17,6 @@ ${FORMAL_TOOLS:-~/.local/opt/fleet-formal}. Install everystate 0.4.1 at
 
 Conform reads everystate JSONL observations and prints its JSON report. Use the
 existing TLC replay commands for raw simulator captures:
-  python3 proofs/fleet/check_proofs.py --trace-only
   python3 proofs/store/check_proofs.py --trace-only
   python3 proofs/runner/check_proofs.py --trace-only
 Real TLC has no equivalent to the generic conform command. The generic

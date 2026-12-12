@@ -1236,7 +1236,7 @@ The shell owns capabilities, storage, sockets, clocks and step budgets (`bound s
 | **K12** | **Bounded read set.** Pure `keys(ev)` selects the bounded set of entity and budget keys read at one consistent version and committed conditionally; a fleet of a million Places never enters one `step` call. |
 | **K13** | **Total outcomes.** Every shell or sink outcome is fed back as a typed `Event`: `Won`, `Lost`, `Superseded`, `Held`, `Refused`, `Undecided`, `Timeout`, `Duplicate`, `WrongIncarnation`, `LateUnknownId`, `Crash`, `Restart` and `BoundExhausted`. Exhaustion before commit releases no actions. |
 
-## FLT-8: Verification tiers (`T0`–`T3`) and `SM1` traces
+## FLT-8: Verification tiers (`T0`–`T3`)
 
 Proof checks run as explicit targets or nightly campaigns and never gate ordinary pre-push
 commits.
@@ -1245,13 +1245,15 @@ commits.
   drives the production per-Place move kernel, advisory lattice and partitioned `Directory[K]`
   Places across simulated hosts (qualified at 50 and 1,000 hosts) with an independent concurrent
   register, message hold/release, node crash/restart, clock pause, controller kill mid-move,
-  zone isolation, Sieve stale-controller laws, Acto desired-state edit laws and SM1 trace
-  verification. It runs the simulator in the installed toolchain prefix. An explicit package
+  zone isolation, Sieve stale-controller laws and Acto desired-state edit laws.
+  It runs the simulator in the installed toolchain prefix. An explicit package
   directory selects a source build and admits build overrides.
-- **T1 (Trace conformance & `SM1`).** Traces from simulation are checked in-process with
-  `std.model.conforms` against the independent concurrent register model, and exported in
-  `SM1` canonical format (lossless integers `> 2^53`) as NDJSON for TLA+/TLC trace validation
-  and ITF JSON for model-based testing.
+- **T1 (Bounded refinement).** The Fleet kernel laws require a `Closed` `std.model` graph
+  over the production move reducer and claim rule. The world includes the register,
+  nodes, an unordered message bag and faults at the K11 persist boundary. Every edge
+  matches an enabled `reg_step` action or leaves the abstract state unchanged. Controller
+  transitions match through `Observe`. Node-side Continue and CAS match directly.
+  Simulation laws can also check traces in-process with `std.model.conforms`.
 - **T2 (Unbounded-N inductive proof).** The abstract fencing protocol is proved inductive for
   arbitrary node counts and epochs in Veil (Lean 4). The executable FLT-2 specification
   checks the six fencing invariants separately by exhaustively exploring three nodes, four

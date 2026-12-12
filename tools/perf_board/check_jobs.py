@@ -44,7 +44,6 @@ JOBS = {
     "launcher-cgroup": Job(3600),
     "laws": Job(7200, (TOOLCHAIN,), "boat-law"),
     "store-retention-trace": Job(2700, (TOOLCHAIN,)),
-    "fleet-sm1-trace": Job(2700, (TOOLCHAIN,)),
     "runner-gate-trace": Job(2700, (TOOLCHAIN,)),
     "s4-counts": Job(3600, (TOOLCHAIN, "//:bench-store-transfer", RUNTIME, "//tools/buck2:sdk-node",
                           "//tools/buck2:sdk-typescript", "//tools/buck2:sdk-node-types",
@@ -398,27 +397,22 @@ def laws(w):
     return law_package(w, w.subject, w.out, JOBS[w.job].seconds - 60)
 
 
-# job: (package, trace law, verifier, verifier flags, rerun)
+# job: (package, trace law, verifier)
 TRACES = {
-    "store-retention-trace": ("store", "store@1/store/test_store_retention_trace", "proofs/store/check_proofs.py",
-                              ["--trace-only"], False),
-    "fleet-sm1-trace": ("fleet", "hirsel.ai/fleet@1/laws/sim_sm1_trace_export_ndjson_and_itf",
-                        "proofs/fleet/check_proofs.py", ["--trace-only"], True),
-    "runner-gate-trace": ("runner", "runner@1/runner/test_runner_gate_trace", "proofs/runner/check_proofs.py",
-                          ["--trace-only"], False),
+    "store-retention-trace": ("store", "store@1/store/test_store_retention_trace", "proofs/store/check_proofs.py"),
+    "runner-gate-trace": ("runner", "runner@1/runner/test_runner_gate_trace", "proofs/runner/check_proofs.py"),
 }
 
 
 def trace(w):
-    package, case, verifier, flags, rerun = TRACES[w.job]
+    package, case, verifier = TRACES[w.job]
     evidence = w.out / "tests.json"
     code = w.command([w.toolchain(), "test", ROOT / "core/programs" / package, "--libraries", ROOT / "core",
-                      "--exact", case, "--json", "--test-timeout", "300", "--store", w.out / "objects",
-                      *(["--rerun"] if rerun else [])], timeout=900, output=evidence)
+                      "--exact", case, "--json", "--test-timeout", "300", "--store", w.out / "objects"], timeout=900, output=evidence)
     if code:
         status = verdict(code)
         return Result(status.outcome, reason=f"{case}: {status.reason}")
-    return verdict(w.command(python(verifier, *flags, "--trace-from-tests", evidence), timeout=1800))
+    return verdict(w.command(python(verifier, "--trace-only", "--trace-from-tests", evidence), timeout=1800))
 
 
 def s4_counts(w):
@@ -560,7 +554,7 @@ def decoders(w):
 
 CHECKS = {
     "fresh-bootstrap": fresh_bootstrap, "launcher-cgroup": launcher_cgroup, "laws": laws,
-    "store-retention-trace": trace, "fleet-sm1-trace": trace, "runner-gate-trace": trace, "s4-counts": s4_counts,
+    "store-retention-trace": trace, "runner-gate-trace": trace, "s4-counts": s4_counts,
     "containment": containment, "ownership": ownership, "media-vectors": media_vectors,
     "store-disk-bench": store_disk_bench,
     "w2-damage": w2_damage, "n1-browser-room": n1, "sanitizers-miri": sanitizers, "decoder-discovery": decoders,

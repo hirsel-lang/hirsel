@@ -34,17 +34,20 @@ digest = option('--key')
 assert digest == option('--config')
 record = Path(__file__).parent / (option('--domain') + ':' + digest)
 evidence = Path(option('--stdout')) if '--stdout' in args else None
+def reply(result, code=0, error=None):
+    print(json.dumps({'v': 2, 'exit': code, 'result': result, 'error': error}))
+    sys.exit(code)
+
 if cmd == 'put':
     record.write_text(json.dumps([json.loads(option('--outcome')), evidence.read_text() if evidence else None]))
-    print('{}')
+    reply({})
 elif record.exists():
     outcome, saved = json.loads(record.read_text())
     if evidence and saved is not None:
         evidence.write_text(saved)
-    print(json.dumps({'hit': True, 'outcome': outcome}))
+    reply({'hit': True, 'outcome': outcome})
 else:
-    print('{"hit": false}')
-    sys.exit(1)
+    reply({'hit': False}, 1, {'code': 'verdict_missing'})
 '''
 
 
@@ -189,11 +192,12 @@ Path(os.environ['HIRSEL_LAWS']).write_text(%r)
     def test_planner_selects_dependencies_not_areas(self):
         plan = {cell['cell']: cell for cell in cells.cells()}
         select = lambda name, path: cells.selected(plan[name], {path}, set())
-        self.assertTrue(select('fleet-TraceFleetMove', 'proofs/fleet/TraceFleetMove.tla'))
-        self.assertTrue(select('fleet-TraceFleetMove', 'proofs/fleet/TraceFleetMove.cfg'))
-        self.assertTrue(select('fleet-TraceFleetMove', 'proofs/fleet/sample_trace.ndjson'))
-        self.assertFalse(select('fleet-FleetControl', 'proofs/fleet/TraceFleetMove.tla'))
-        self.assertFalse(select('fleet-Veil', 'proofs/fleet/TraceFleetMove.tla'))
+        self.assertEqual({name for name in plan if name.startswith('fleet-')},
+                         {'fleet-FleetControl', 'fleet-Veil'})
+        self.assertTrue(select('fleet-FleetControl', 'proofs/fleet/FleetControlWitness.cfg'))
+        self.assertTrue(select('fleet-Veil', 'proofs/fleet/FleetMoveVeil.lean'))
+        self.assertFalse(select('fleet-Veil', 'proofs/fleet/FleetControl.tla'))
+        self.assertFalse(select('fleet-FleetControl', 'proofs/fleet/FleetMoveVeil.lean'))
         self.assertFalse(select('store-StoreRetention', 'core/programs/store/store.hirsel'))
         self.assertTrue(select('store-StoreRetention', 'proofs/store/traces/retention-trace-green.ndjson'))
         self.assertFalse(select('store-StoreRetention-build', 'proofs/store/traces/retention-trace-green.ndjson'))

@@ -1,0 +1,860 @@
+// One Place, three nodes, fixed incarnations, and an atomic objects@1 head.
+// Election and node availability are outside this FLT-2 model. A head poll samples
+// the register on delivery, as does live_control's read-only settlement path.
+const PLACE: u64 = 7
+
+const FAULT_EPOCHS: u64 = 3
+
+const CLEAN_EPOCHS: u64 = 5
+
+const MAX_NODES: u64 = 3
+
+const MAX_FLIGHTS: u64 = 3
+
+const FAULT_PERMITS: u64 = 2
+
+const CLEAN_PERMITS: u64 = 3
+
+pub type PersistCut: codec + key = Commit | BeforePersist | AfterPersist
+
+// Actions name attempts and nodes as they occur on a tape, without using queue
+// offsets or the ghost's allocation and search order.
+pub type WorldAction: codec + key =
+    Start
+    | Move(u64, PersistCut)
+    | Recover(u64, PersistCut)
+    | ReadHead(PersistCut)
+    | LocalRestart(u64, PersistCut)
+    | Undecided(u64, PersistCut)
+    | Timeout(u64, PersistCut)
+    | Duplicate(u64)
+    | Restart
+    | SpawnContinue(u64)
+    | ExecCas(u64)
+
+type Message: key + ordered = Claim(u64) | Poll | Timer(u64)
+
+type Opening: key {
+    target: u64,
+    auth: move_kernel.ClaimAuth,
+    holder: u64,
+}
+
+pub opaque type World: key {
+    kernel: move_kernel.State,
+    head: move_kernel.HeadView,
+    writer: u64,
+    nodes: List[u64],
+    flights: List[Opening],
+    net: std.model.Bag[Message],
+    max_epoch: u64,
+    max_permits: u64,
+    next_holder: u64,
+    next_continue: u64,
+    crash_left: bool,
+    lost_reply_left: bool,
+    timeout_left: bool,
+    crashed_after_undecided: bool,
+    recovered_undecided: bool,
+    ghost: register_model.RegState,
+    matched: bool,
+}
+
+fn permit_id(n: u64) -> move_kernel.Id16 {
+    move_kernel.Id16(lo: n, hi: PLACE)
+}
+
+fn abstract_head(h: register_model.RegHead) -> move_kernel.HeadView {
+    let (class, attempt): (move_kernel.ClaimClass, move_kernel.Id16) = match h.origin_class {
+        0 => (Permit, permit_id(h.origin_attempt)),
+        1 => (Continue, move_kernel.id16_from_u64(h.origin_attempt)),
+        _ => (Adopt, move_kernel.id16_zero()),
+    }
+    move_kernel.HeadView(
+        pair: move_kernel.HeadPair(epoch: h.epoch, holder: move_kernel.id16_from_u64(h.holder)),
+        origin: Some(move_kernel.OriginFrame(
+            epoch: h.origin_epoch,
+            attempt: attempt,
+            class: class,
+            permit_epoch: h.permit_epoch,
+            permit_attempt: if h.permit_attempt == 0 {
+                move_kernel.id16_zero()
+            } else {
+                permit_id(h.permit_attempt)
+            },
+        )),
+    )
+}
+
+fn initial(max_epoch: u64, faults: bool) -> World {
+    let head = move_kernel.HeadView(
+        pair: move_kernel.HeadPair(epoch: 1, holder: move_kernel.id16_from_u64(1)),
+        origin: Some(move_kernel.next_origin(None, 1, move_kernel.id16_zero(), Adopt)),
+    )
+    World(
+        kernel: move_kernel.init_state(PLACE, 1, 1, 1, head),
+        head: head,
+        writer: 1,
+        nodes: [1u64, 2u64, 3u64],
+        flights: list.new(),
+        net: std.model.bag_new(),
+        max_epoch: max_epoch,
+        max_permits: if faults {
+            FAULT_PERMITS
+        } else {
+            CLEAN_PERMITS
+        },
+        next_holder: 2,
+        next_continue: 1001,
+        crash_left: faults,
+        lost_reply_left: faults,
+        timeout_left: faults,
+        crashed_after_undecided: false,
+        recovered_undecided: false,
+        ghost: register_model.initial_state(max_epoch, MAX_NODES),
+        matched: true,
+    )
+}
+
+fn policy() -> move_kernel.Policy {
+    // One slot beyond the two claim sends. Settled history is diagnostic and
+    // the kernel makes no decisions from it.
+    result
+        .unwrap(move_kernel.resolve(
+        move_kernel.Settings(max_outbox: Some(3), max_history: Some(0), barrier_window_ms: None),
+        4096,
+    ))
+}
+
+fn flight_index(s: World, attempt: u64) -> Option[u64] {
+    for i in 0 .. list.len(s.flights) {
+        if s.flights[i].auth.attempt.lo == attempt {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn add_flight(mut s: World, target: u64, auth: move_kernel.ClaimAuth) {
+    list.push(mut s.flights, Opening(target: target, auth: auth, holder: s.next_holder))
+    s.next_holder += 1
+}
+
+fn publish(mut s: World, msg: Message) {
+    // Retransmission of an outstanding id or read demand is idempotent.
+    if std.model.bag_count(s.net, msg) == 0 {
+        std.model.bag_add(mut s.net, msg)
+    }
+}
+
+fn release(mut s: World, actions: List[move_kernel.Action]) {
+    for action in actions {
+        match action {
+            EmitOutbox(entry) => match entry.cmd {
+                IssueClaim(_, _, _, auth) => {
+                    // A replay of an already executed attempt is a duplicate.
+                    if flight_index(s, auth.attempt.lo) != None {
+                        publish(mut s, Claim(auth.attempt.lo))
+                    }
+                },
+                ReadHead(_) => publish(mut s, Poll),
+                _ => {},
+            },
+            ArmTimer(ClaimSettlement(attempt), _) => {
+                if s.timeout_left {
+                    publish(mut s, Timer(attempt.lo))
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+fn advance_ghost(mut s: World, action: register_model.RegAction) -> bool {
+    let mut enabled: List[register_model.RegAction] = list.new()
+    register_model.reg_actions(s.ghost, mut enabled)
+    for candidate in enabled {
+        if candidate == action {
+            s.ghost = register_model.reg_step(s.ghost, action)
+            return true
+        }
+    }
+    s.matched = false
+    false
+}
+
+fn observe_controller(mut s: World, ev: move_kernel.Event, actions: List[move_kernel.Action]) {
+    let mut observed: List[move_kernel.Obs] = list.new()
+    let mut abstract: Option[register_model.RegAction] = None
+    let before = clone(s.ghost)
+    for action in actions {
+        match action {
+            Observe(ObsMoveAuthorized(id, pair, target)) => {
+                if abstract != None || list.len(before.open_permits) != 0 {
+                    s.matched = false
+                }
+                abstract = Some(AuthPermit(target))
+                list.push(mut observed, ObsMoveAuthorized(id, pair, target))
+            },
+            Observe(ObsRecoveryAuthorized(id, pair, target)) => {
+                if abstract != None || list.len(before.open_permits) != 1 {
+                    s.matched = false
+                }
+                abstract = Some(AuthPermit(target))
+                list.push(mut observed, ObsRecoveryAuthorized(id, pair, target))
+            },
+            Observe(ObsSettledWon(id, epoch, pair)) => {
+                abstract = Some(ReadSettle(true))
+                list.push(mut observed, ObsSettledWon(id, epoch, pair))
+            },
+            Observe(ObsSettledDead(id, pair)) => {
+                if abstract == None {
+                    abstract = Some(ReadSettle(false))
+                }
+                list.push(mut observed, ObsSettledDead(id, pair))
+            },
+            _ => {},
+        }
+    }
+    let Some(act) = abstract else {
+        return
+    }
+    match (ev, act) {
+        (RequestMove(_, _, _, _), AuthPermit(_)) => {},
+        (RequestRecovery(_, _, _, _), AuthPermit(_)) => {},
+        (HeadRead(_), ReadSettle(_)) => {},
+        (LocalRestartObserved(_, _, _), ReadSettle(_)) => {},
+        _ => {
+            s.matched = false
+            return
+        },
+    }
+    if !advance_ghost(mut s, act) {
+        return
+    }
+    let mut expected: List[move_kernel.Obs] = list.new()
+    match act {
+        AuthPermit(target) => {
+            let count = list.len(before.open_permits)
+            let row = s.ghost.open_permits[count]
+            let id = permit_id(row.attempt)
+            let pair = move_kernel.HeadPair(
+                epoch: row.expect_epoch,
+                holder: move_kernel.id16_from_u64(row.expect_holder),
+            )
+            if count == 0 {
+                list.push(mut expected, ObsMoveAuthorized(id, pair, target))
+            } else {
+                list.push(mut expected, ObsRecoveryAuthorized(id, pair, target))
+            }
+        },
+        ReadSettle(won) => {
+            let pair = abstract_head(before.head).pair
+            for row in before.open_permits {
+                let id = permit_id(row.attempt)
+                if won && row.attempt == before.head.permit_attempt {
+                    list.push(mut expected, ObsSettledWon(id, before.head.permit_epoch, pair))
+                } else {
+                    list.push(mut expected, ObsSettledDead(id, pair))
+                }
+            }
+        },
+        _ => {},
+    }
+    s.matched = s.matched && observed == expected
+}
+
+fn persisted(
+    before: move_kernel.State,
+    after: move_kernel.State,
+    ev: move_kernel.Event,
+    actions: List[move_kernel.Action],
+) -> bool {
+    for action in actions {
+        if let PersistState = action {
+            return true
+        }
+    }
+    // live_control.head_seen also saves a newly observed head with no open permit.
+    if let HeadRead(_) = ev {
+        return before.known_head != after.known_head
+    }
+    false
+}
+
+fn controller(mut s: World, ev: move_kernel.Event, cut: PersistCut, forget_permit: bool) {
+    let mut input = clone(s.kernel)
+    if forget_permit {
+        list.clear(mut input.open_permits)
+    }
+    let (take next, take actions) = move_kernel.step_with(policy(), take input, ev)
+    let durable = persisted(s.kernel, next, ev, actions)
+    if !durable && ev != Restart && s.kernel != next
+        || cut != Commit && (!durable || !s.crash_left) {
+        s.matched = false
+        return
+    }
+    if cut != BeforePersist {
+        // The persisted outbox, independently of Observe, creates a pending CAS.
+        for entry in next.outbox {
+            if entry.id >= s.kernel.next_outbox_id {
+                if let IssueClaim(target, _, _, auth) = entry.cmd {
+                    let mut emits: u64 = 0
+                    for action in actions {
+                        if action == EmitOutbox(entry) {
+                            emits += 1
+                        }
+                    }
+                    s.matched = s.matched && durable && emits == 1
+                    add_flight(mut s, target, auth)
+                }
+            }
+        }
+        observe_controller(mut s, ev, actions)
+        if list.len(next.open_permits) == 0 {
+            s.recovered_undecided = false
+            for row in s.kernel.open_permits {
+                let _ = std.model.bag_remove(mut s.net, Timer(row.attempt.lo))
+            }
+        }
+        s.kernel = take next
+    }
+    if cut == Commit {
+        for action in actions {
+            if let EmitOutbox(entry) = action {
+                let mut stored = false
+                for candidate in s.kernel.outbox {
+                    stored = stored || candidate == entry
+                }
+                s.matched = s.matched && stored && (durable || ev == Restart)
+            }
+        }
+        release(mut s, actions)
+    } else {
+        s.crash_left = false
+        if let ClaimOutcome(_, ClaimUndecided) = ev {
+            s.crashed_after_undecided = cut == AfterPersist
+        }
+        let mut timers: List[Message] = list.new()
+        for (msg, _) in std.model.bag_entries(s.net) {
+            if let Timer(_) = msg {
+                list.push(mut timers, msg)
+            }
+        }
+        for msg in timers {
+            let _ = std.model.bag_remove(mut s.net, msg)
+        }
+        let (take crashed, _) = move_kernel.step_with(policy(), s.kernel, Crash)
+        s.kernel = take crashed
+    }
+}
+
+fn request(s: World, target: u64, recovery: bool) -> move_kernel.Event {
+    if recovery {
+        RequestRecovery(target, 1, s.kernel.open_permits[0].generation, 0)
+    } else {
+        RequestMove(target, 1, s.kernel.desired_generation + 1, 0)
+    }
+}
+
+fn may_crash(s: World, ev: move_kernel.Event) -> bool {
+    if !s.crash_left {
+        return false
+    }
+    let (next, actions) = move_kernel.step_with(policy(), s.kernel, ev)
+    persisted(s.kernel, next, ev, actions)
+}
+
+fn actions(s: World, mut out: List[WorldAction]) {
+    let room = s.head.pair.epoch < s.max_epoch && list.len(s.flights) < MAX_FLIGHTS
+    let permits = list.len(s.kernel.open_permits)
+    let permit_budget = s.kernel.next_attempt_seq <= s.max_permits
+    if s.kernel.crashed {
+        list.push(mut out, Restart)
+    } else {
+        if room {
+            for target in s.nodes {
+                if target == s.kernel.incumbent_node {
+                    continue
+                }
+                // The live shell refreshes the head before a primary. Keep offering
+                // requests while permits are open to check the kernel's refusal.
+                if (permit_budget && s.kernel.known_head == s.head) || permits != 0 {
+                    list.push(mut out, Move(target, Commit))
+                    if may_crash(s, request(s, target, false)) {
+                        list.push(mut out, Move(target, BeforePersist))
+                        list.push(mut out, Move(target, AfterPersist))
+                    }
+                }
+                if permit_budget && permits == 1 && target != s.kernel.open_permits[0].target_node {
+                    list.push(mut out, Recover(target, Commit))
+                    if may_crash(s, request(s, target, true)) {
+                        list.push(mut out, Recover(target, BeforePersist))
+                        list.push(mut out, Recover(target, AfterPersist))
+                    }
+                }
+            }
+        }
+        if s.kernel.known_head != s.head || std.model.bag_count(s.net, Poll) > 0 {
+            list.push(mut out, ReadHead(Commit))
+            if may_crash(s, HeadRead(s.head)) {
+                list.push(mut out, ReadHead(BeforePersist))
+                list.push(mut out, ReadHead(AfterPersist))
+            }
+        }
+        if s.writer == s.kernel.incumbent_node && s.kernel.known_head != s.head {
+            if let Some(origin) = s.head.origin {
+                if origin.class == Continue {
+                    let ev: move_kernel.Event = LocalRestartObserved(s.writer, 1, s.head)
+                    list.push(mut out, LocalRestart(s.writer, Commit))
+                    if may_crash(s, ev) {
+                        list.push(mut out, LocalRestart(s.writer, BeforePersist))
+                        list.push(mut out, LocalRestart(s.writer, AfterPersist))
+                    }
+                }
+            }
+        }
+        for row in s.kernel.open_permits {
+            if s.lost_reply_left
+                && (
+                    std.model.bag_count(s.net, Claim(row.attempt.lo)) > 0
+                        || flight_index(s, row.attempt.lo) == None
+                ) {
+                let ev: move_kernel.Event = ClaimOutcome(row.attempt, ClaimUndecided)
+                list.push(mut out, Undecided(row.attempt.lo, Commit))
+                if may_crash(s, ev) {
+                    list.push(mut out, Undecided(row.attempt.lo, BeforePersist))
+                    list.push(mut out, Undecided(row.attempt.lo, AfterPersist))
+                }
+            }
+        }
+        // A retransmitted packet can arrive even after its permit has settled.
+        if s.kernel.next_attempt_seq > 1 {
+            list.push(mut out, Duplicate(s.kernel.next_attempt_seq - 1))
+        }
+    }
+    let mut continuing = false
+    for op in s.flights {
+        if op.auth.class == Continue && op.auth.expect == Some(s.head.pair) {
+            continuing = true
+        }
+    }
+    if room && !continuing {
+        list.push(mut out, SpawnContinue(s.writer))
+    }
+    for (msg, _) in std.model.bag_entries(s.net) {
+        match msg {
+            Claim(attempt) => list.push(mut out, ExecCas(attempt)),
+            Timer(attempt) => {
+                if !s.kernel.crashed && s.timeout_left {
+                    list.push(mut out, Timeout(attempt, Commit))
+                    if may_crash(s, Timeout(ClaimSettlement(permit_id(attempt)))) {
+                        list.push(mut out, Timeout(attempt, BeforePersist))
+                        list.push(mut out, Timeout(attempt, AfterPersist))
+                    }
+                }
+            },
+            Poll => {},
+        }
+    }
+}
+
+fn node_cas(mut s: World, attempt: u64) {
+    let _ = std.model.bag_remove(mut s.net, Claim(attempt))
+    let Some(i) = flight_index(s, attempt) else {
+        s.matched = false
+        return
+    }
+    let take op = list.remove(mut s.flights, i)
+    let opened = move_kernel.claim_head(s.head, op.auth, move_kernel.id16_from_u64(op.holder))
+    let won = match opened {
+        Ok(head) => {
+            s.head = head
+            s.writer = op.target
+            true
+        },
+        Error(OpenSuperseded(_)) => false,
+        Error(OpenMalformed) => {
+            s.matched = false
+            false
+        },
+    }
+    let _ = advance_ghost(mut s, ExecCas(i, won))
+}
+
+fn step(s: World, act: WorldAction, negative: bool) -> World {
+    let mut next = clone(s)
+    match act {
+        Start => {},
+        Move(target, cut) => {
+            let ev = request(s, target, false)
+            controller(mut next, ev, cut, negative && s.recovered_undecided)
+        },
+        Recover(target, cut) => controller(mut next, request(s, target, true), cut, false),
+        ReadHead(cut) => {
+            let _ = std.model.bag_remove(mut next.net, Poll)
+            controller(mut next, HeadRead(s.head), cut, false)
+        },
+        LocalRestart(node, cut) => {
+            controller(mut next, LocalRestartObserved(node, 1, s.head), cut, false)
+        },
+        Undecided(attempt, cut) => {
+            next.lost_reply_left = false
+            controller(mut next, ClaimOutcome(permit_id(attempt), ClaimUndecided), cut, false)
+        },
+        Timeout(attempt, cut) => {
+            next.timeout_left = false
+            let _ = std.model.bag_remove(mut next.net, Timer(attempt))
+            controller(mut next, Timeout(ClaimSettlement(permit_id(attempt))), cut, false)
+        },
+        Duplicate(id) => controller(mut next, Duplicate(id), Commit, false),
+        Restart => {
+            controller(mut next, Restart, Commit, false)
+            next.recovered_undecided = s.crashed_after_undecided
+            next.crashed_after_undecided = false
+        },
+        SpawnContinue(node) => {
+            let attempt = s.next_continue
+            next.next_continue += 1
+            add_flight(
+                mut next,
+                node,
+                move_kernel.ClaimAuth(
+                    expect: Some(s.head.pair),
+                    attempt: move_kernel.id16_from_u64(attempt),
+                    class: Continue,
+                ),
+            )
+            publish(mut next, Claim(attempt))
+            let _ = advance_ghost(mut next, SpawnContinue(node))
+        },
+        ExecCas(attempt) => node_cas(mut next, attempt),
+    }
+    take next
+}
+
+fn refines(_prev: World, _act: WorldAction, s: World) -> bool {
+    if !s.matched
+        || s.head != abstract_head(s.ghost.head)
+        || s.writer != register_model.writer_node(s.ghost)
+        || s.kernel.incumbent_node != s.ghost.incumbent_node
+        || s.kernel.next_attempt_seq != s.ghost.next_permit_attempt
+        || s.next_continue != s.ghost.next_continue_attempt
+        || s.next_holder != s.ghost.next_holder
+        || list.len(s.kernel.open_permits) != list.len(s.ghost.open_permits)
+        || list.len(s.flights) != list.len(s.ghost.inflight) {
+        return false
+    }
+    for i in 0 .. list.len(s.kernel.open_permits) {
+        let p = s.kernel.open_permits[i]
+        let q = s.ghost.open_permits[i]
+        if p.attempt != permit_id(q.attempt)
+            || p.target_node != q.target_node
+            || p.expect.epoch != q.expect_epoch
+            || p.expect.holder != move_kernel.id16_from_u64(q.expect_holder)
+            || p.is_recovery != (i == 1) {
+            return false
+        }
+    }
+    for i in 0 .. list.len(s.flights) {
+        let a = s.flights[i]
+        let b = s.ghost.inflight[i]
+        let (class, id): (move_kernel.ClaimClass, move_kernel.Id16) = if b.class == 0 {
+            (Permit, permit_id(b.attempt))
+        } else {
+            (Continue, move_kernel.id16_from_u64(b.attempt))
+        }
+        if a.target != b.target_node
+            || a.holder != b.holder
+            || a.auth.class != class
+            || a.auth.attempt != id
+            || a.auth.expect
+                != Some(move_kernel.HeadPair(
+                    epoch: b.expect_epoch,
+                    holder: move_kernel.id16_from_u64(b.expect_holder),
+                )) {
+            return false
+        }
+    }
+    true
+}
+
+fn show_cut(cut: PersistCut, mut out: String) {
+    string.push(
+        mut out,
+        match cut {
+            Commit => "",
+            BeforePersist => " before persist",
+            AfterPersist => " after persist",
+        },
+    )
+}
+
+fn show(act: WorldAction, mut out: String) {
+    let cut = match act {
+        Start => return string.push(mut out, "Start"),
+        Move(node, cut) => {
+            string.push(mut out, "Move(\(node))")
+            cut
+        },
+        Recover(node, cut) => {
+            string.push(mut out, "Recover(\(node))")
+            cut
+        },
+        ReadHead(cut) => {
+            string.push(mut out, "ReadHead")
+            cut
+        },
+        LocalRestart(node, cut) => {
+            string.push(mut out, "LocalRestart(\(node))")
+            cut
+        },
+        Undecided(attempt, cut) => {
+            string.push(mut out, "ClaimUndecided(\(attempt))")
+            cut
+        },
+        Timeout(attempt, cut) => {
+            string.push(mut out, "Timeout(\(attempt))")
+            cut
+        },
+        Duplicate(id) => return string.push(mut out, "Duplicate(\(id))"),
+        Restart => return string.push(mut out, "Restart"),
+        SpawnContinue(node) => return string.push(mut out, "SpawnContinue(\(node))"),
+        ExecCas(attempt) => return string.push(mut out, "ExecCas(\(attempt))"),
+    }
+    show_cut(cut, mut out)
+}
+
+pub fn world_model(max_epoch: u64, faults: bool) -> std.model.Model[World, WorldAction] {
+    model(max_epoch, faults, false)
+}
+
+fn model(max_epoch: u64, faults: bool, negative: bool) -> std.model.Model[World, WorldAction] {
+    let mut m = std.model.Model(
+        init: [initial(max_epoch, faults)],
+        start: Start,
+        actions: actions,
+        step: fn(s: World, act: WorldAction) -> World {
+            step(s, act, negative)
+        },
+        done: fn(s: World) -> bool {
+            s.head.pair.epoch == s.max_epoch
+        },
+        always: [std.model.Always(label: "RegisterSimulation", holds: refines)],
+        sometimes: [
+            std.model.Sometimes(
+                label: "reached epoch bound",
+                holds: fn(s: World) -> bool {
+                    s.head.pair.epoch == s.max_epoch
+                },
+            ),
+            std.model.Sometimes(
+                label: "two competing permits",
+                holds: fn(s: World) -> bool {
+                    list.len(s.kernel.open_permits) == 2
+                },
+            ),
+            std.model.Sometimes(
+                label: "three pending CAS operations",
+                holds: fn(s: World) -> bool {
+                    list.len(s.flights) == MAX_FLIGHTS
+                },
+            ),
+            std.model.Sometimes(
+                label: "Continue preserved Permit lineage",
+                holds: fn(s: World) -> bool {
+                    if let Some(origin) = s.head.origin {
+                        return origin.class == Continue
+                            && origin.permit_attempt != move_kernel.id16_zero()
+                            && s.writer != s.kernel.incumbent_node
+                    }
+                    false
+                },
+            ),
+        ],
+        sometimes_step: [
+            std.model.SometimesStep(
+                label: "Permit won with a competitor",
+                holds: fn(a: World, act: WorldAction, b: World) -> bool {
+                    if let ExecCas(attempt) = act {
+                        if a.head == b.head || list.len(b.kernel.open_permits) != 2 {
+                            return false
+                        }
+                        for row in b.kernel.open_permits {
+                            if row.attempt.lo != attempt
+                                && flight_index(b, row.attempt.lo) != None {
+                                return true
+                            }
+                        }
+                    }
+                    false
+                },
+            ),
+            std.model.SometimesStep(
+                label: "CAS superseded",
+                holds: fn(a: World, act: WorldAction, b: World) -> bool {
+                    if let ExecCas(_) = act {
+                        return a.head == b.head && list.len(b.flights) < list.len(a.flights)
+                    }
+                    false
+                },
+            ),
+            std.model.SometimesStep(
+                label: "duplicate stutter",
+                holds: fn(a: World, act: WorldAction, b: World) -> bool {
+                    if let Duplicate(_) = act {
+                        return a.kernel == b.kernel && a.ghost == b.ghost
+                    }
+                    false
+                },
+            ),
+            std.model.SometimesStep(
+                label: "read settled Won",
+                holds: fn(a: World, act: WorldAction, b: World) -> bool {
+                    if let ReadHead(Commit) = act {
+                        return b.kernel.incumbent_node != a.kernel.incumbent_node
+                    }
+                    false
+                },
+            ),
+            std.model.SometimesStep(
+                label: "read settled Dead",
+                holds: fn(a: World, act: WorldAction, b: World) -> bool {
+                    if let ReadHead(Commit) = act {
+                        return list.len(a.kernel.open_permits) > 0
+                            && list.len(b.kernel.open_permits) == 0
+                            && b.kernel.incumbent_node == a.kernel.incumbent_node
+                    }
+                    false
+                },
+            ),
+        ],
+        show: show,
+    )
+    if faults {
+        let take fault_witnesses: List[
+            std.model.SometimesStep[World, WorldAction],
+        ] = [
+            std.model.SometimesStep(
+                label: "proved winner after lost reply and restart",
+                holds: fn(a: World, act: WorldAction, b: World) -> bool {
+                    if let ReadHead(Commit) = act {
+                        return a.recovered_undecided
+                            && b.kernel.incumbent_node != a.kernel.incumbent_node
+                    }
+                    false
+                },
+            ),
+            std.model.SometimesStep(
+                label: "timeout stutter",
+                holds: fn(a: World, act: WorldAction, b: World) -> bool {
+                    if let Timeout(_, Commit) = act {
+                        return a.ghost == b.ghost && std.model.bag_count(b.net, Poll) > 0
+                    }
+                    false
+                },
+            ),
+            std.model.SometimesStep(
+                label: "crash before permit commit",
+                holds: fn(a: World, act: WorldAction, b: World) -> bool {
+                    if let Move(_, BeforePersist) = act {
+                        return b.kernel.crashed && a.ghost == b.ghost && a.net == b.net
+                    }
+                    false
+                },
+            ),
+            std.model.SometimesStep(
+                label: "restart released committed permit",
+                holds: fn(a: World, act: WorldAction, b: World) -> bool {
+                    if let Restart = act {
+                        for p in b.kernel.open_permits {
+                            let msg = Claim(p.attempt.lo)
+                            if std.model.bag_count(a.net, msg) == 0
+                                && std.model.bag_count(b.net, msg) == 1 {
+                                return true
+                            }
+                        }
+                    }
+                    false
+                },
+            ),
+            std.model.SometimesStep(
+                label: "undecided crash restart refused another primary",
+                holds: fn(a: World, act: WorldAction, b: World) -> bool {
+                    if let Move(_, Commit) = act {
+                        return a.recovered_undecided
+                            && list.len(a.kernel.open_permits) > 0
+                            && a.kernel == b.kernel
+                    }
+                    false
+                },
+            ),
+        ]
+        for take witness in take fault_witnesses {
+            list.push(mut m.sometimes_step, take witness)
+        }
+    }
+    take m
+}
+
+fn bounds() -> std.model.Bounds {
+    std.model.Bounds(depth: 48, states: 500000, step_steps: 200000, step_bytes: 16777216)
+}
+
+/// bug: Lose FLT-2 refinement on an outbox, restart, delivery, or competing claim edge.
+/// oracle: Every reachable transition refines reg_step and the exact search closes with protocol witnesses.
+@test
+fn move_world_closes(out: Stdout) -> Result[(), ()] waits {
+    explore_closed(out, FAULT_EPOCHS, true)
+    Ok(())
+}
+
+/// bug: Lose FLT-2 refinement across later transfers and local restarts.
+/// oracle: The same world closes at five epochs without faults.
+@test
+fn move_world_closes_at_five_epochs(out: Stdout) -> Result[(), ()] waits {
+    explore_closed(out, CLEAN_EPOCHS, false)
+    Ok(())
+}
+
+fn explore_closed(out: Stdout, max_epoch: u64, faults: bool) waits {
+    match std.model.explore(world_model(max_epoch, faults), bounds()) {
+        Closed(stats) => {
+            let mut report = string.from(
+                "V1 Closed (epochs \(max_epoch), faults \(faults)): \(stats.states) states, \(stats.edges) edges, depth \(stats.depth)\n",
+            )
+            for (label, count) in stats.witnessed {
+                string.push(mut report, "\(label): \(count)\n")
+            }
+            let _ = stdout.write(out, report)
+        },
+        ToDepth(
+            stats,
+            _,
+        ) => fail(
+            "V1 (epochs \(max_epoch), faults \(faults)) did not close at \(stats.states) states, \(stats.edges) edges, depth \(stats.depth)",
+        ),
+        Failed(failure) => {
+            let mut report = string.new()
+            std.model.report(failure, mut report)
+            fail(take report)
+        },
+    }
+}
+
+/// bug: Run a primary after a persisted ClaimUndecided and restart as if no permit were open.
+/// oracle: The same model must reject the extra primary at RegisterSimulation.
+@test
+fn move_world_rejects_second_primary_after_restart() -> Result[(), ()] {
+    let Failed(failure) = std.model.explore(model(FAULT_EPOCHS, true, true), bounds()) else {
+        fail(
+            "restarted controller authorized a second primary without violating RegisterSimulation",
+        )
+    }
+    if std.model.kind(failure) != Violated("RegisterSimulation") || std.model.depth(failure) != 4 {
+        let mut report = string.new()
+        std.model.report(failure, mut report)
+        fail(take report)
+    }
+    Ok(())
+}

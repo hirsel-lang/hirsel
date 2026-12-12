@@ -1,4 +1,4 @@
-"""Pinned external tools for the Store, Runner and Fleet model runners.
+"""Pinned external tools for Store and Runner model checks, Fleet election and the Fleet Veil proof.
 
 The tools live outside the repository, under FORMAL_TOOLS (default
 ~/.local/opt/fleet-formal) and VEIL_DIR (default /tmp/ref-veil). A runner

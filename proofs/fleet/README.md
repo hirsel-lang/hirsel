@@ -1,9 +1,8 @@
 # Fleet specifications and proofs
 
 Verification artifacts for the Hirsel Fleet per-Place move-authorization protocol
-(`docs/spec/fleet.md`, `core/programs/fleet`). The nightly laws stage replays the
-fresh three-host SM1 capture. Run the bounded exploration and other proofs on demand
-via `python3 proofs/fleet/check_proofs.py`.
+(`docs/spec/fleet.md`, `core/programs/fleet`). Run the move laws with `hirsel test` and
+the election model and Veil proof with `python3 proofs/fleet/check_proofs.py`.
 
 ## Artifacts
 
@@ -13,6 +12,15 @@ via `python3 proofs/fleet/check_proofs.py`.
   claims. It checks all six FLT-2 invariants and witnesses each boundary label, including a
   Permit CAS winner while its competing Permit is still in flight. A negative control keeps
   the old ORIGIN epoch on a successful CAS and requires `OriginEpochMatchesHead` to fail.
+- [`move_world.hirsel`](../../core/programs/fleet_kernel/move_world.hirsel) checks the
+  production `move_kernel.step_with` and claim rule against `reg_step` on every edge of a
+  closed graph. Both runs model one Place on three nodes with three pending CAS operations.
+  The fault-enabled run reaches epoch three with up to two permit issues, one timeout,
+  one lost reply and one crash before or after a K11 persist. The fault-free run reaches
+  epoch five with up to three permit issues. Both use a three-entry outbox and zero
+  settled history. Restart replays committed outbox entries. A negative control forgets
+  the open permit when processing a primary request after an undecided claim, crash and
+  restart. `RegisterSimulation` must reject it.
 - **`FleetControl.tla` + `FleetControl.cfg`**: Bounded TLA+ model of shared controller
   election (FLT-3): the observer window and its reset rule, the progress-conditioned Adopt
   CAS, beats racing the Adopt, lost replies and deposed writers. TLC checks that at most one
@@ -22,14 +30,12 @@ via `python3 proofs/fleet/check_proofs.py`.
   checks the pair alone (`expect_progress = None`) and must violate only
   `AdoptReplacesWatchedHead`. The law `fleet_control_election_laws.hirsel` drives the
   same election loop against the S3 simulator.
-- **`TraceFleetMove.tla` + `TraceFleetMove.cfg`**: TLC validates SM1 NDJSON traces, such as
-  `sample_trace.ndjson` or traces exported from `std.sim.trace`.
 - **`FleetMoveVeil.lean`**: Veil (Lean 4) all-`N`, unbounded-epoch inductive fencing proof over
   uninterpreted `type node`. `#check_invariants` discharges seven safety properties and six
   inductive invariants.
 
-Hirsel and TLC cap the open permit set at two. Veil allows an unbounded open
-permit set and checks fencing without relying on that cap.
+The Hirsel move models cap the open permit set at two. Veil checks fencing
+with an unbounded open permit set.
 
 ## Running
 
@@ -45,11 +51,9 @@ as its own `proofs-tla` cell when its verification inputs change since the
 tested base; Linux full runs every cell nightly.
 
 ```sh
-hirsel test --libraries core --backend cranelift core/programs/fleet_kernel --filter register_model
+hirsel test --libraries core --backend cranelift core/programs/fleet_kernel
 python3 proofs/fleet/check_proofs.py                      # every check
 python3 proofs/fleet/check_proofs.py --list               # each check and its module
-python3 proofs/fleet/check_proofs.py --module TraceFleetMove
 python3 proofs/fleet/check_proofs.py --module FleetControl
 python3 proofs/fleet/check_proofs.py --module Veil
-python3 proofs/fleet/check_proofs.py --trace-only --trace-from-tests tests.json
 ```

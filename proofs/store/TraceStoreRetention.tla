@@ -1,7 +1,6 @@
 ------------------------- MODULE TraceStoreRetention -------------------------
 (*
- * Trace validation of the Store crash sim against StoreRetention (the way
- * proofs/fleet/TraceFleetMove.tla checks Fleet). The trace is the NDJSON
+ * Trace validation of the Store crash sim against StoreRetention. The trace is the NDJSON
  * test_store_retention_trace prints (core/programs/store/
  * store_retention_trace_laws.hirsel), with pack sequence numbers renumbered
  * 1..n in sequence order by check_proofs.py, which also writes the cfg.

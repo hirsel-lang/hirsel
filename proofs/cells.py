@@ -119,8 +119,7 @@ def selected(cell, changed, mutants):
         return True
     if not any(root.stem.startswith("Trace") and root.is_file() for root in roots):
         return False
-    return any(path.startswith("traces/") and path.endswith(".ndjson") or path == "sample_trace.ndjson"
-               for path in inputs)
+    return any(path.startswith("traces/") and path.endswith(".ndjson") for path in inputs)
 
 
 def plan(args):
