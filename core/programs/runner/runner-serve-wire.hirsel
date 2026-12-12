@@ -1,59 +1,405 @@
 // W3-1: Cross-Unit wire helpers and Serve row/service entrypoints.
 
-fn wire_post_cross(mut work: WireWork) -> HeadPost {
-    if list.len(work.state.requests.cross_posts) == 0u64
-        && list.len(work.state.retained.cross_queue_cursors) == 0u64
-        && option.is_none(work.state.retained.cross_queue_claim) {
-        return PostTaken
+const CROSS_RETRY_ID: u64 = 18446744073709551614u64
+
+const CROSS_OUTBOX_MAX_ITEMS: u64 = 64u64
+
+const SERVE_COALESCE_LIMIT: u64 = 32u64
+
+fn wire_needs_drained_wake(work: WireWork) -> bool noalloc {
+    if option.is_none(work.state.retained.cross_head) {
+        return true
     }
-    let Some(port) = view work.state.retained.cross_head else {
-        return PostLost
+    option.is_some(work.state.retained.round)
+}
+
+fn serve_input_coalescable(msg: ServeInput) -> bool noalloc {
+    match msg {
+        CrossHeadMsg(_) => true,
+        CreditsBack(_) => true,
+        RowEvent(_, _) => true,
+        RowNudge(_, _) => true,
+        FrontTraffic(WriteSent(_)) => true,
+        FrontTraffic(BufferedMessages(_)) => true,
+        FrontTraffic(BoxedReport(frame)) => match view frame {
+            Messages(..) | Control(..) | GuardProbe(_) | Sent(_) => true,
+            _ => false,
+        },
+        _ => false,
     }
-    if let Some(take claim) = replace(mut work.state.retained.cross_queue_claim, None) {
+}
+
+type ServeCrossOutbox {
+    to_head: core.Client[ServeToHead],
+    held_to_head: Option[ServeToHead],
+    held_retry_at: Option[u64],
+    head_lost: bool,
+    staged_cursors: List[CrossRowCursors],
+    staged_batches: List[CrossRowPosts],
+    staged_batch_index: Map[u64, u64],
+    staged_checks: List[CrossRowCheck],
+    staged_items: u64,
+    staged_bytes: u64,
+    staged_limit: u64,
+    pending_owner_left: Deque[u64],
+}
+
+fn new_serve_cross_outbox(
+    take to_head: core.Client[ServeToHead],
+    staged_limit: u64,
+) -> ServeCrossOutbox {
+    ServeCrossOutbox(
+        to_head: take to_head,
+        held_to_head: None,
+        held_retry_at: None,
+        head_lost: false,
+        staged_cursors: list.new(),
+        staged_batches: list.new(),
+        staged_batch_index: map.new(),
+        staged_checks: list.new(),
+        staged_items: 0u64,
+        staged_bytes: 0u64,
+        staged_limit,
+        pending_owner_left: deque.new(),
+    )
+}
+
+fn cross_head_item_est_bytes(item: CrossHeadItem) -> u64 noalloc {
+    match item {
+        CrossStreamReq(r) => 224u64 + list.len(r.stream) + list.len(r.key) + list.len(r.arg),
+        CrossLocalReq(r) => 192u64 + list.len(r.key) + list.len(r.arg),
+    }
+}
+
+fn try_send_to_head(mut outbox: ServeCrossOutbox, take msg: ServeToHead, now: u64) -> bool {
+    match conn.try_send(outbox.to_head, take msg) {
+        Ok(()) => true,
+        Error(Full(take back)) => {
+            outbox.held_to_head = Some(take back)
+            outbox.held_retry_at = Some(std.clock.deadline_after_ms(now, 2u64))
+            false
+        },
+        Error(_) => {
+            outbox.head_lost = true
+            outbox.held_retry_at = None
+            false
+        },
+    }
+}
+
+fn drain_pending_owner_left(mut outbox: ServeCrossOutbox, now: u64) -> bool {
+    while let Some(rid) = deque.pop_front(mut outbox.pending_owner_left) {
+        if !try_send_to_head(mut outbox, CrossOwnerLeft(rid), now) {
+            return false
+        }
+    }
+    true
+}
+
+fn try_flush_held_to_head(mut outbox: ServeCrossOutbox, now: u64) -> bool {
+    if outbox.head_lost {
+        return false
+    }
+    if let Some(take held) = replace(mut outbox.held_to_head, None) {
+        if !try_send_to_head(mut outbox, take held, now) {
+            return false
+        }
+        outbox.held_retry_at = None
+    }
+    drain_pending_owner_left(mut outbox, now)
+}
+
+fn flush_cross_turn_batch(mut outbox: ServeCrossOutbox, now: u64) -> bool {
+    if !try_flush_held_to_head(mut outbox, now) {
+        return false
+    }
+    if list.len(outbox.staged_cursors) == 0u64
+        && list.len(outbox.staged_batches) == 0u64
+        && list.len(outbox.staged_checks) == 0u64 {
+        return true
+    }
+    let payload = CrossTurnBatchPayload(
+        cursors: replace(mut outbox.staged_cursors, list.new()),
+        batches: replace(mut outbox.staged_batches, list.new()),
+        checks: replace(mut outbox.staged_checks, list.new()),
+    )
+    let est = outbox.staged_bytes
+    outbox.staged_items = 0u64
+    outbox.staged_bytes = 0u64
+    map.clear(mut outbox.staged_batch_index)
+    let codec: std.codec.Codec[CrossTurnBatchPayload] = std.codec.of()
+    let mut raw: Bytes = list.with_capacity(order.max(128u64, est))
+    result.unwrap(std.codec.encode(codec, mut raw, take payload))
+    if !try_send_to_head(mut outbox, CrossTurnBatch(take raw), now) {
+        return false
+    }
+    drain_pending_owner_left(mut outbox, now)
+}
+
+fn sync_cross_retry_due(outbox: ServeCrossOutbox, mut due: ServeDeadlines) {
+    match outbox.held_retry_at {
+        Some(at) => deadline_set(mut due, CROSS_RETRY_ID, at),
+        None => deadline_remove(mut due, CROSS_RETRY_ID),
+    }
+}
+
+fn row_has_ordered_staged(work: WireWork) -> bool noalloc {
+    match view work.state.retained.ordered {
+        Some(wire) => deque.len(wire.staged) != 0u64 || deque.len(wire.revoked) != 0u64,
+        None => false,
+    }
+}
+
+fn row_has_cross_outbox_work(work: WireWork) -> bool noalloc {
+    if list.len(work.state.requests.cross_posts) != 0u64
+        || list.len(work.state.retained.cross_queue_cursors) != 0u64
+        || option.is_some(work.state.retained.cross_queue_claim) {
+        return true
+    }
+    match view work.state.retained.ordered {
+        Some(wire) => option.is_some(wire.queued_check),
+        None => false,
+    }
+}
+
+fn collect_row_cross_outbox[C: send](
+    mut outbox: ServeCrossOutbox,
+    mut row: WireRow[C],
+    id: u64,
+    clock: Clock,
+) -> bool {
+    if !row_has_cross_outbox_work(row.work) {
+        return false
+    }
+    let now = host.mono_ns(clock)
+    if option.is_some(outbox.held_to_head) {
+        let _ = try_flush_held_to_head(mut outbox, now)
+    }
+    if outbox.head_lost {
+        if !row.transport.closing {
+            wire_owner_refuse(mut row, 1013u16)
+            return true
+        }
+        return false
+    }
+    if option.is_some(outbox.held_to_head) {
+        row.transport.post_retry = Some(std.clock.deadline_after_ms(now, 10u64))
+        return false
+    }
+    let mut cleared_gate = false
+    if let Some(take claim) = replace(mut row.work.state.retained.cross_queue_claim, None) {
+        if !flush_cross_turn_batch(mut outbox, now) {
+            row.work.state.retained.cross_queue_claim = Some(take claim)
+            if outbox.head_lost {
+                if !row.transport.closing {
+                    wire_owner_refuse(mut row, 1013u16)
+                    return true
+                }
+            } else {
+                row.transport.post_retry = Some(std.clock.deadline_after_ms(now, 10u64))
+            }
+            return false
+        }
         let codec: std.codec.Codec[CrossQueueClaimPayload] = std.codec.of()
         let mut raw: Bytes = list.new()
         result.unwrap(std.codec.encode(codec, mut raw, box.unbox(take claim)))
-        match conn.try_send(port.to_head, CrossClaimQueue(port.row_id, take raw)) {
-            Ok(()) => (),
-            Error(Full(CrossClaimQueue(_, take back))) => {
-                let decoded = result.unwrap(std.codec.decode(codec, back))
-                work.state.retained.cross_queue_claim = Some(box.new(take decoded))
-                return PostHeld
-            },
-            Error(_) => return PostLost,
+        let sent = try_send_to_head(mut outbox, CrossClaimQueue(id, take raw), now)
+        cleared_gate = true
+        if !sent {
+            if outbox.head_lost {
+                if !row.transport.closing {
+                    wire_owner_refuse(mut row, 1013u16)
+                    return true
+                }
+                return false
+            }
+            if row_has_cross_outbox_work(row.work) {
+                row.transport.post_retry = Some(std.clock.deadline_after_ms(now, 10u64))
+            }
+            return false
         }
     }
-    if list.len(work.state.retained.cross_queue_cursors) != 0u64 {
-        let cursors = replace(mut work.state.retained.cross_queue_cursors, list.new())
-        let codec: std.codec.Codec[List[CrossQueueCursorItem]] = std.codec.of()
-        let mut raw: Bytes = list.new()
-        result.unwrap(std.codec.encode(codec, mut raw, take cursors))
-        match conn.try_send(port.to_head, CrossQueueCursors(port.row_id, take raw)) {
-            Ok(()) => (),
-            Error(Full(CrossQueueCursors(_, take back))) => {
-                work
-                    .state
-                    .retained
-                    .cross_queue_cursors = result.unwrap(std.codec.decode(codec, back))
-                return PostHeld
-            },
-            Error(_) => return PostLost,
-        }
-    }
-    if list.len(work.state.requests.cross_posts) == 0u64 {
-        return PostTaken
-    }
-    let posts = replace(mut work.state.requests.cross_posts, list.new())
-    let codec: std.codec.Codec[List[CrossHeadItem]] = std.codec.of()
-    let mut raw: Bytes = list.new()
-    result.unwrap(std.codec.encode(codec, mut raw, take posts))
-    match conn.try_send(port.to_head, CrossRunBatch(port.row_id, take raw)) {
-        Ok(()) => PostTaken,
-        Error(Full(CrossRunBatch(_, take back))) => {
-            work.state.requests.cross_posts = result.unwrap(std.codec.decode(codec, back))
-            PostHeld
+    let cursor_count = list.len(row.work.state.retained.cross_queue_cursors)
+    let post_count = list.len(row.work.state.requests.cross_posts)
+    let check_count = match view row.work.state.retained.ordered {
+        Some(wire) => match view wire.queued_check {
+            Some((_, items)) => list.len(items),
+            None => 0u64,
         },
-        Error(_) => PostLost,
+        None => 0u64,
+    }
+    if cursor_count == 0u64 && post_count == 0u64 && check_count == 0u64 {
+        row.transport.post_retry = None
+        return cleared_gate
+            && !row.transport.busy
+            && !row.transport.closing
+            && row_has_ordered_staged(row.work)
+    }
+    let mut add_bytes = cursor_count * 64u64 + check_count * 40u64
+    for item in row.work.state.requests.cross_posts {
+        add_bytes += cross_head_item_est_bytes(item)
+    }
+    let add_items = cursor_count + post_count + check_count
+    if outbox.staged_items != 0u64
+        && (
+            outbox.staged_items + add_items > CROSS_OUTBOX_MAX_ITEMS
+                || outbox.staged_bytes + add_bytes > outbox.staged_limit
+        ) {
+        if !flush_cross_turn_batch(mut outbox, now) {
+            if outbox.head_lost {
+                if !row.transport.closing {
+                    wire_owner_refuse(mut row, 1013u16)
+                    return true
+                }
+            } else {
+                row.transport.post_retry = Some(std.clock.deadline_after_ms(now, 10u64))
+            }
+            return false
+        }
+    }
+    if cursor_count != 0u64 {
+        let cursors = replace(mut row.work.state.retained.cross_queue_cursors, list.new())
+        list.push(mut outbox.staged_cursors, CrossRowCursors(row_id: id, cursors: take cursors))
+        cleared_gate = true
+    }
+    if post_count != 0u64 {
+        let posts = replace(mut row.work.state.requests.cross_posts, list.new())
+        if let Some(idx) = option.copied(map.get(outbox.staged_batch_index, id)) {
+            for take item in posts {
+                list.push(mut outbox.staged_batches[idx].items, take item)
+            }
+        } else {
+            let idx = list.len(outbox.staged_batches)
+            map.insert(mut outbox.staged_batch_index, id, idx)
+            list.push(mut outbox.staged_batches, CrossRowPosts(row_id: id, items: take posts))
+        }
+    }
+    if let Some(mut wire) = row.work.state.retained.ordered {
+        if let Some((check_id, take items)) = replace(mut wire.queued_check, None) {
+            list.push(
+                mut outbox.staged_checks,
+                CrossRowCheck(row_id: id, check_id, reset: false, items: take items),
+            )
+        }
+    }
+    outbox.staged_items += add_items
+    outbox.staged_bytes += add_bytes
+    row.transport.post_retry = None
+    cleared_gate
+        && !row.transport.busy
+        && !row.transport.closing
+        && row_has_ordered_staged(row.work)
+}
+
+fn queue_cross_owner_left(mut outbox: ServeCrossOutbox, id: u64, now: u64) {
+    let _ = flush_cross_turn_batch(mut outbox, now)
+    if outbox.head_lost {
+        return
+    }
+    if option.is_some(outbox.held_to_head) || deque.len(outbox.pending_owner_left) != 0u64 {
+        deque.push_back(mut outbox.pending_owner_left, id)
+    } else {
+        let _ = try_send_to_head(mut outbox, CrossOwnerLeft(id), now)
+    }
+}
+
+fn push_cross_replies_to_mail(
+    mut mail: Deque[WireEvent],
+    take replies: List[CrossQueueReplyPayload],
+) {
+    let tail_is_replies = match deque.back(mail) {
+        Some(WireEvent(e: CrossQueueRepliesEv(_))) => true,
+        _ => false,
+    }
+    if tail_is_replies {
+        if let Some(WireEvent(e: CrossQueueRepliesEv(take existing0))) = deque.pop_back(mut mail) {
+            let mut existing = take existing0
+            for take r in replies {
+                list.push(mut existing, take r)
+            }
+            deque.push_back(mut mail, wire_event(CrossQueueRepliesEv(take existing)))
+            return
+        }
+    }
+    deque.push_back(mut mail, wire_event(CrossQueueRepliesEv(take replies)))
+}
+
+fn deliver_cross_queue_replies[C: send, S: send](
+    mut owners: SeatTable[u64, SessionTask[C, S]],
+    mut ready: Deque[u64],
+    id: u64,
+    take replies: List[CrossQueueReplyPayload],
+) {
+    let Some(i) = seat_position(owners, id) else {
+        return
+    }
+    let delivered = match owners.rows[i].1.row {
+        Some(Parked(mut row, _)) => {
+            push_cross_replies_to_mail(mut row.transport.mail, take replies)
+            true
+        },
+        Some(Resident(mut row)) => {
+            push_cross_replies_to_mail(mut row.transport.mail, take replies)
+            true
+        },
+        None => false,
+    }
+    if delivered && !replace(mut owners.rows[i].1.scheduled, true) {
+        deque.push_back(mut ready, id)
+    }
+}
+
+fn deliver_cross_batch[C: send, S: send](
+    mut owners: SeatTable[u64, SessionTask[C, S]],
+    mut ready: Deque[u64],
+    take ordered: List[CrossQueueReplyPayload],
+    take deliveries: List[CrossOwnerDeliveryPayload],
+) {
+    let n = list.len(ordered)
+    if n == 1u64 {
+        let rid = ordered[0u64].row_id
+        deliver_cross_queue_replies(mut owners, mut ready, rid, take ordered)
+    } else if n > 1u64 {
+        let first_rid = ordered[0u64].row_id
+        let mut same_row = true
+        for i in 1u64 .. n {
+            if ordered[i].row_id != first_rid {
+                same_row = false
+                break
+            }
+        }
+        if same_row {
+            deliver_cross_queue_replies(mut owners, mut ready, first_rid, take ordered)
+        } else {
+            let mut groups: List[(u64, List[CrossQueueReplyPayload])] = list.new()
+            let mut idx_map: Map[u64, u64] = map.new()
+            for take q in ordered {
+                let rid = q.row_id
+                if let Some(idx) = option.copied(map.get(idx_map, rid)) {
+                    list.push(mut groups[idx].1, take q)
+                } else {
+                    let idx = list.len(groups)
+                    map.insert(mut idx_map, rid, idx)
+                    let mut one: List[CrossQueueReplyPayload] = list.with_capacity(2u64)
+                    list.push(mut one, take q)
+                    list.push(mut groups, (rid, take one))
+                }
+            }
+            for take entry in groups {
+                let (rid, take replies) = take entry
+                deliver_cross_queue_replies(mut owners, mut ready, rid, take replies)
+            }
+        }
+    }
+    for take d in deliveries {
+        let rid = d.row_id
+        let upd = decode_cross_owner_delivery(take d)
+        deliver_row_event(
+            mut owners,
+            mut ready,
+            rid,
+            wire_event(FromRunner(Notice(e: Updated(take upd)))),
+        )
     }
 }
 
@@ -106,6 +452,15 @@ fn serve_rows_cross[C: send, S: send](
     let mut owners: SeatTable[u64, SessionTask[C, S]] = seat_table()
     let mut prepared_service: Option[(Box[Service[C]], Option[WireRetirement])] = None
     let mut deployment = take initial_deployment
+    let mut cross_outbox: Option[ServeCrossOutbox] = match view cross_init {
+        Some(
+            cx,
+        ) => Some(new_serve_cross_outbox(
+            conn.client(cx.to_head),
+            order.max(4096u64, serve_to_head_bytes(config.socket.max_frame, config.n_pool) / 4u64),
+        )),
+        None => None,
+    }
     let step_ops = scoped fn(
         front_fence: FrontFence,
         take op: ServeRowOp,
@@ -135,7 +490,7 @@ fn serve_rows_cross[C: send, S: send](
             )),
             PassingHeld => Ok(RowFlag(passing_held(owners))),
             StepReady(id) => {
-                step_ready_row(
+                step_ready_row_cross(
                     mut owners,
                     mut shared,
                     id,
@@ -152,6 +507,7 @@ fn serve_rows_cross[C: send, S: send](
                     mut wall_due,
                     mut effects,
                     mut ready,
+                    mut cross_outbox,
                 )
                 Ok(RowDone)
             },
@@ -173,7 +529,16 @@ fn serve_rows_cross[C: send, S: send](
                 )
                 Ok(RowIds(take closing_ids))
             },
-            RemoveOwner(id) => Ok(RowRemoved(remove_wire_owner(mut owners, id))),
+            RemoveOwner(id) => {
+                let removed = remove_wire_owner(mut owners, id)
+                if option.is_some(removed) {
+                    if let Some(mut outbox) = cross_outbox {
+                        queue_cross_owner_left(mut outbox, id, host.mono_ns(time))
+                        sync_cross_retry_due(outbox, mut due)
+                    }
+                }
+                Ok(RowRemoved(take removed))
+            },
             MeasureStatus => {
                 let mut quiet = map.len(shared.settling) == 0u64
                 for (_, owner_slot) in owners.rows {
@@ -574,7 +939,25 @@ fn serve_rows_cross[C: send, S: send](
                 }
                 Ok(RowDone)
             },
+            FlushCrossOutbox => {
+                if let Some(mut outbox) = cross_outbox {
+                    let _ = flush_cross_turn_batch(mut outbox, host.mono_ns(time))
+                    sync_cross_retry_due(outbox, mut due)
+                }
+                Ok(RowDone)
+            },
+            DeliverCrossBatch(take ordered, take deliveries) => {
+                deliver_cross_batch(mut owners, mut ready, take ordered, take deliveries)
+                Ok(RowDone)
+            },
             WakeHeldPostRows => {
+                if let Some(mut outbox) = cross_outbox {
+                    let cleared = try_flush_held_to_head(mut outbox, host.mono_ns(time))
+                    sync_cross_retry_due(outbox, mut due)
+                    if !cleared {
+                        return Ok(RowDone)
+                    }
+                }
                 for i in 0 .. list.len(owners.rows) {
                     let id = owners.rows[i].0
                     let held = match owners.rows[i].1.row {
@@ -1376,4 +1759,63 @@ resource type WireJoinLease: send {
 } drop(lease) {
     latest.publish(lease.register, arc.share(lease.retired))
     let _ = try_input(lease.publisher, Drained)
+}
+
+fn copy_write_notice(notice: Option[Sender[u64]]) -> Option[Sender[u64]] {
+    match notice {
+        Some(to) => Some(channel.sender(to)),
+        None => None,
+    }
+}
+
+// Only the Wire route upgrades. An exchange on any other route is answered within its
+// request deadline, so its owner holds a session slot only in passing.
+fn passing_exchange(arrival: WireArrival) -> bool noalloc {
+    let Web(exchange) = view arrival else {
+        return false
+    }
+    passing_target(exchange.target.target)
+}
+
+fn passing_target(uri: Bytes) -> bool noalloc {
+    let route = string.as_bytes("/hirsel")
+    let n = list.len(route)
+    if list.len(uri) < n || list.slice(uri, 0u64, n) != route {
+        return true
+    }
+    list.len(uri) > n && uri[n] != b'?' && uri[n] != b'#'
+}
+
+fn passing_held[C: send, S: send](owners: SeatTable[u64, SessionTask[C, S]]) -> bool noalloc {
+    for (_, entry) in owners.rows {
+        if entry.passing {
+            return true
+        }
+    }
+    false
+}
+
+fn deliver_row_event[C: send, S: send](
+    mut owners: SeatTable[u64, SessionTask[C, S]],
+    mut ready: Deque[u64],
+    id: u64,
+    take arrived: WireEvent,
+) {
+    let Some(i) = seat_position(owners, id) else {
+        return
+    }
+    let delivered = match owners.rows[i].1.row {
+        Some(Parked(mut row, _)) => {
+            deque.push_back(mut row.transport.mail, take arrived)
+            true
+        },
+        Some(Resident(mut row)) => {
+            deque.push_back(mut row.transport.mail, take arrived)
+            true
+        },
+        None => false,
+    }
+    if delivered && !replace(mut owners.rows[i].1.scheduled, true) {
+        deque.push_back(mut ready, id)
+    }
 }

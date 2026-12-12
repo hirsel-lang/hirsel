@@ -24,6 +24,11 @@ fn root_row_lease(
     mut rows: Map[u64, RootRowLease],
     row_id: u64,
 ) -> (Latest[HeadLife], Latest[OwnerNumber], Option[Arc[OwnerNumber]]) {
+    if let Some(entry) = map.get(rows, row_id) {
+        if latest.read(entry.identity).number != 0u64 {
+            return (latest.handle(entry.live), latest.handle(entry.identity), None)
+        }
+    }
     if let Some(take found) = map.remove(mut rows, row_id) {
         let mut entry = take found
         let live = latest.handle(entry.live)
@@ -77,7 +82,6 @@ fn root_head_ingress[G: send, H: shareable + inert + send](
         clock,
     ) = take job
     let mut rows: Map[u64, RootRowLease] = map.new()
-    let mut dummy_credit_to: Option[Sender[CreditRelease]] = None
     let mut helpers: List[Task[()]] = list.new()
     loop {
         prune_root_helpers(mut helpers)
@@ -87,7 +91,6 @@ fn root_head_ingress[G: send, H: shareable + inert + send](
         if !handle_serve_to_head(
             take first,
             mut rows,
-            mut dummy_credit_to,
             mut helpers,
             head_to,
             to_serve,
@@ -104,7 +107,6 @@ fn root_head_ingress[G: send, H: shareable + inert + send](
             if !handle_serve_to_head(
                 take more,
                 mut rows,
-                mut dummy_credit_to,
                 mut helpers,
                 head_to,
                 to_serve,
@@ -135,34 +137,183 @@ fn root_head_ingress[G: send, H: shareable + inert + send](
     }
 }
 
-fn root_dummy_credit(
-    mut credit_to: Option[Sender[CreditRelease]],
-    send_id: u64,
-    reply_max: u32,
-) -> CreditPart {
-    let sender = match view credit_to {
-        Some(to) => channel.sender(to),
-        None => {
-            let (to, _rx): (Sender[CreditRelease], Receiver[CreditRelease]) = channel.new(1u64)
-            let s = channel.sender(to)
-            credit_to = Some(take to)
-            take s
-        },
+fn build_cross_run_requests(
+    mut rows: Map[u64, RootRowLease],
+    row_id: u64,
+    take decoded: List[CrossHeadItem],
+    to_serve: core.Client[HeadToServe],
+    clock: Clock,
+) -> Option[Requests] {
+    if list.len(decoded) == 0u64 {
+        return None
     }
-    result
-        .unwrap(CreditPart(
-        to: take sender,
-        epoch: 0u64,
-        sequence: send_id,
-        byte_count: 0u32,
-        reply_max,
-    ))
+    let (take base_live, take base_identity, take first_seed) = root_row_lease(mut rows, row_id)
+    let mut pending_seed = take first_seed
+    let mut items: List[HeadIn] = list.with_capacity(list.len(decoded))
+    for take item in decoded {
+        let live = latest.handle(base_live)
+        let identity = latest.handle(base_identity)
+        let seed = match replace(mut pending_seed, None) {
+            Some(take s) => Some(take s),
+            None => if latest.read(base_identity).number == 0u64 {
+                Some(arc.new(OwnerNumber(number: 0u64)))
+            } else {
+                None
+            },
+        }
+        match take item {
+            CrossStreamReq(take req) => {
+                let CrossRequestItem(
+                    dispatch_ns,
+                    caller: take caller,
+                    stream: take stream,
+                    stream_id,
+                    p,
+                    key: take key,
+                    ordinal,
+                    arg: take arg,
+                    digest: take digest_bytes,
+                    deadline,
+                    ordered: take ordered,
+                    activation,
+                    ..,
+                ) = take req
+                let Some(digest) = store.read_request_digest(digest_bytes, 0u64) else {
+                    continue
+                }
+                let origin: Origin = match take ordered {
+                    Some(
+                        CrossOrderedMeta(
+                            queue_id,
+                            send_id: q_send_id,
+                            local,
+                            position,
+                            reply_max: q_reply_max,
+                            refusal: take refusal,
+                        ),
+                    ) => Ordered(QueueRecipient(
+                        wake: None,
+                        refusal: take refusal,
+                        owner: store.queue_owner_placeholder(),
+                        local,
+                        decision: AwaitQueueDecision,
+                        session: None,
+                        digest: Some(digest),
+                        position,
+                        reply_max: q_reply_max,
+                        head: None,
+                        writer: None,
+                        to: None,
+                        cross: Some(CrossQueueDeliveryMeta(
+                            row_id,
+                            send_id: q_send_id,
+                            queue_id,
+                            position,
+                            pre_status: None,
+                            pre_fence_epoch: 0u64,
+                        )),
+                    )),
+                    None => Wire(None),
+                }
+                list.push(
+                    mut items,
+                    Requested(Request(
+                        flight: flight_dispatched(Some(dispatch_ns)),
+                        caller: take caller,
+                        stream: take stream,
+                        stream_id,
+                        p,
+                        key: take key,
+                        ordinal,
+                        arg: take arg,
+                        digest,
+                        deadline,
+                        live: take live,
+                        identity: take identity,
+                        seed: take seed,
+                        origin: take origin,
+                        claim: None,
+                        activation,
+                    )),
+                )
+            },
+            CrossLocalReq(take req) => {
+                let CrossLocalItem(
+                    dispatch_ns,
+                    id,
+                    deadline,
+                    caller: take caller,
+                    key: take key,
+                    ordinal,
+                    arg: take arg,
+                    ordered: take ordered,
+                    activation,
+                    ..,
+                ) = take req
+                let origin: Origin = match take ordered {
+                    Some(
+                        CrossOrderedMeta(
+                            queue_id,
+                            send_id: q_send_id,
+                            local,
+                            position,
+                            reply_max: q_reply_max,
+                            refusal: take refusal,
+                        ),
+                    ) => Ordered(QueueRecipient(
+                        wake: None,
+                        refusal: take refusal,
+                        owner: store.queue_owner_placeholder(),
+                        local,
+                        decision: AwaitQueueDecision,
+                        session: None,
+                        digest: Some(store.request_digest(key, arg)),
+                        position,
+                        reply_max: q_reply_max,
+                        head: None,
+                        writer: None,
+                        to: None,
+                        cross: Some(CrossQueueDeliveryMeta(
+                            row_id,
+                            send_id: q_send_id,
+                            queue_id,
+                            position,
+                            pre_status: None,
+                            pre_fence_epoch: 0u64,
+                        )),
+                    )),
+                    None => Wire(None),
+                }
+                list.push(
+                    mut items,
+                    LocalRequested(LocalRequest(
+                        dispatch_ns,
+                        id,
+                        clock,
+                        deadline,
+                        origin: take origin,
+                        caller: take caller,
+                        key: take key,
+                        ordinal,
+                        arg: take arg,
+                        lease: take live,
+                        identity: take identity,
+                        seed: take seed,
+                        activation,
+                    )),
+                )
+            },
+        }
+    }
+    if list.len(items) == 0u64 {
+        return None
+    }
+    Some(Requests(to: Some(CrossPort(row_id, conn.client(to_serve))), items: take items))
 }
 
 fn handle_serve_to_head[G: send, H: shareable + inert + send](
     take msg: ServeToHead,
     mut rows: Map[u64, RootRowLease],
-    mut dummy_credit_to: Option[Sender[CreditRelease]],
     mut helpers: List[Task[()]],
     head_to: Sender[HeadInput],
     to_serve: core.Client[HeadToServe],
@@ -178,188 +329,81 @@ fn handle_serve_to_head[G: send, H: shareable + inert + send](
             let Ok(take decoded) = std.codec.decode(codec, payload) else {
                 return true
             }
-            if list.len(decoded) == 0u64 {
-                return true
-            }
-            let mut items: List[HeadIn] = list.with_capacity(list.len(decoded))
-            for take item in decoded {
-                let (take live, take identity, take seed) = root_row_lease(mut rows, row_id)
-                match take item {
-                    CrossStreamReq(take req) => {
-                        let CrossRequestItem(
-                            send_id,
-                            dispatch_ns,
-                            caller: take caller,
-                            stream: take stream,
-                            stream_id,
-                            p,
-                            key: take key,
-                            ordinal,
-                            arg: take arg,
-                            digest: take digest_bytes,
-                            deadline,
-                            ordered: take ordered,
-                            activation,
-                        ) = take req
-                        let Some(digest) = store.read_request_digest(digest_bytes, 0u64) else {
-                            continue
-                        }
-                        let origin: Origin = match take ordered {
-                            Some(
-                                CrossOrderedMeta(
-                                    queue_id,
-                                    send_id: q_send_id,
-                                    local,
-                                    position,
-                                    reply_max: q_reply_max,
-                                    refusal: take refusal,
-                                ),
-                            ) => {
-                                let (
-                                    dummy_to,
-                                    _dummy_rx,
-                                ): (Sender[QueueStaged], Receiver[QueueStaged]) = channel.new(1u64)
-                                Ordered(QueueRecipient(
-                                    wake: None,
-                                    refusal: take refusal,
-                                    owner: store.queue_owner_placeholder(),
-                                    local,
-                                    decision: AwaitQueueDecision,
-                                    session: None,
-                                    digest: Some(digest),
-                                    position,
-                                    head: root_dummy_credit(
-                                        mut dummy_credit_to,
-                                        q_send_id,
-                                        q_reply_max,
-                                    ),
-                                    writer: root_dummy_credit(
-                                        mut dummy_credit_to,
-                                        q_send_id,
-                                        q_reply_max,
-                                    ),
-                                    to: take dummy_to,
-                                    cross: Some(CrossQueueDeliveryMeta(
-                                        row_id,
-                                        send_id: q_send_id,
-                                        queue_id,
-                                        position,
-                                        pre_status: None,
-                                        pre_fence_epoch: 0u64,
-                                    )),
-                                ))
-                            },
-                            None => Wire(None),
-                        }
-                        list.push(
-                            mut items,
-                            Requested(Request(
-                                flight: flight_dispatched(Some(dispatch_ns)),
-                                caller: take caller,
-                                stream: take stream,
-                                stream_id,
-                                p,
-                                key: take key,
-                                ordinal,
-                                arg: take arg,
-                                digest,
-                                deadline,
-                                live: take live,
-                                identity: take identity,
-                                seed: take seed,
-                                origin: take origin,
-                                claim: None,
-                                activation,
-                            )),
-                        )
-                    },
-                    CrossLocalReq(take req) => {
-                        let CrossLocalItem(
-                            send_id,
-                            dispatch_ns,
-                            id,
-                            deadline,
-                            caller: take caller,
-                            key: take key,
-                            ordinal,
-                            arg: take arg,
-                            ordered: take ordered,
-                            activation,
-                        ) = take req
-                        let origin: Origin = match take ordered {
-                            Some(
-                                CrossOrderedMeta(
-                                    queue_id,
-                                    send_id: q_send_id,
-                                    local,
-                                    position,
-                                    reply_max: q_reply_max,
-                                    refusal: take refusal,
-                                ),
-                            ) => {
-                                let (
-                                    dummy_to,
-                                    _dummy_rx,
-                                ): (Sender[QueueStaged], Receiver[QueueStaged]) = channel.new(1u64)
-                                Ordered(QueueRecipient(
-                                    wake: None,
-                                    refusal: take refusal,
-                                    owner: store.queue_owner_placeholder(),
-                                    local,
-                                    decision: AwaitQueueDecision,
-                                    session: None,
-                                    digest: Some(store.request_digest(key, arg)),
-                                    position,
-                                    head: root_dummy_credit(
-                                        mut dummy_credit_to,
-                                        q_send_id,
-                                        q_reply_max,
-                                    ),
-                                    writer: root_dummy_credit(
-                                        mut dummy_credit_to,
-                                        q_send_id,
-                                        q_reply_max,
-                                    ),
-                                    to: take dummy_to,
-                                    cross: Some(CrossQueueDeliveryMeta(
-                                        row_id,
-                                        send_id: q_send_id,
-                                        queue_id,
-                                        position,
-                                        pre_status: None,
-                                        pre_fence_epoch: 0u64,
-                                    )),
-                                ))
-                            },
-                            None => Wire(None),
-                        }
-                        list.push(
-                            mut items,
-                            LocalRequested(LocalRequest(
-                                dispatch_ns,
-                                id,
-                                clock,
-                                deadline,
-                                origin: take origin,
-                                caller: take caller,
-                                key: take key,
-                                ordinal,
-                                arg: take arg,
-                                lease: take live,
-                                identity: take identity,
-                                seed: take seed,
-                                activation,
-                            )),
-                        )
-                    },
+            if let Some(
+                take batch,
+            ) = build_cross_run_requests(mut rows, row_id, take decoded, to_serve, clock) {
+                if let Error(_) = channel.send(head_to, RunRequests(take batch)) {
+                    return false
                 }
             }
-            let batch = Requests(
-                to: Some(CrossPort(row_id, conn.client(to_serve))),
-                items: take items,
-            )
-            if let Error(_) = channel.send(head_to, RunRequests(take batch)) {
-                return false
+        },
+        CrossTurnBatch(take payload) => {
+            let codec: std.codec.Codec[CrossTurnBatchPayload] = std.codec.of()
+            let Ok(
+                CrossTurnBatchPayload(
+                    cursors: take cursor_rows,
+                    batches: take post_rows,
+                    checks: take check_rows,
+                ),
+            ) = std.codec.decode(codec, payload) else {
+                return true
+            }
+            if list.len(cursor_rows) != 0u64 {
+                let mut cursor_batches: List[
+                    CrossHeadCursorBatch,
+                ] = list.with_capacity(list.len(cursor_rows))
+                for take cr in cursor_rows {
+                    let CrossRowCursors(row_id, cursors: take cursors) = take cr
+                    if list.len(cursors) == 0u64 {
+                        continue
+                    }
+                    let (take live, take identity, _) = root_row_lease(mut rows, row_id)
+                    list.push(
+                        mut cursor_batches,
+                        CrossHeadCursorBatch(
+                            row_id,
+                            cursors: take cursors,
+                            live: take live,
+                            identity: take identity,
+                            to_serve: conn.client(to_serve),
+                        ),
+                    )
+                }
+                if list.len(cursor_batches) != 0u64 {
+                    if let Error(
+                        _,
+                    ) = channel.send(head_to, CrossHeadQueueCursorsBatch(take cursor_batches)) {
+                        return false
+                    }
+                }
+            }
+            for take pr in post_rows {
+                let CrossRowPosts(row_id, items: take decoded) = take pr
+                if let Some(
+                    take batch,
+                ) = build_cross_run_requests(mut rows, row_id, take decoded, to_serve, clock) {
+                    if let Error(_) = channel.send(head_to, RunRequests(take batch)) {
+                        return false
+                    }
+                }
+            }
+            for take chk in check_rows {
+                let CrossRowCheck(row_id, check_id, reset, items: take items) = take chk
+                if let Error(
+                    _,
+                ) = channel.send(
+                    head_to,
+                    CrossHeadCheckQueueWrite(box
+                        .new(CrossHeadCheckRequest(
+                        row_id,
+                        check_id,
+                        reset,
+                        items: take items,
+                        to_serve: conn.client(to_serve),
+                    ))),
+                ) {
+                    return false
+                }
             }
         },
         CrossQueueCursors(row_id, take payload) => {

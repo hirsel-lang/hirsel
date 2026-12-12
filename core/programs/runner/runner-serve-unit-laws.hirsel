@@ -1233,3 +1233,226 @@ fn w3_1_cross_unit_subscription_lifecycle(
         _ => Error("cross-unit subscription place did not stop cleanly"),
     }
 }
+
+// Law 6 (W3-1b): Cross-Unit same-turn batching & coalescing across `Front <-> Serve <-> Root`:
+//   (a) N=1 single-call lean path (sequential ordered + piggybacked cursor + unordered call)
+//   (b) Multi-session pipelined burst (3 sessions x 20 ordered calls with batched cursors,
+//       batched `CrossTurnBatch` / `CrossHeadQueueCursorsBatch`, batched `CrossQueueRepliesEv`,
+//       and `BatchedLocalLink` `Front <-> Serve` framing) with strict FIFO & zero `1013` closes.
+@test
+fn w3_1_cross_unit_batching_burst_and_single_call(
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+) -> Result[(), String] waits {
+    let put_slot = wire_client.slot(w3_1_keys(), w3_1_put_key())
+    let get_slot = wire_client.slot(w3_1_keys(), w3_1_get_key())
+    let place = w3_1_start_place(
+        None,
+        false,
+        clock,
+        random,
+        tasks,
+        net,
+        trace_sink,
+        4u64,
+        4194304u64,
+        runner.Stop(lag_ms: 0u64, grace_ms: 60000u64),
+        None,
+        false,
+    )?
+    let sid_pair = latest.read(place.status).store_id
+    let store_id = store.StoreId(hi: sid_pair.0, lo: sid_pair.1)
+
+    // (a) N=1 single-call path: ordered call + piggybacked cursor + unordered call.
+    let c0 = w3_1_dial(place, tasks, clock, random, None)?
+    let q0 = wire_client.mint_stream(random, host.wall_ms(clock))
+    let b0 = store.queue_binding([60u8; 16], [61u8; 16])
+    let h0 = w3_1_claim_queue(c0, store_id, q0, b0, 1u64, None, None, true)?
+    for i in 0u64 .. 4u64 {
+        let cursors: List[runner.SettledCursor] = if i > 0u64 {
+            [runner.SettledCursor(handle: h0, epoch: 1u64, through: i - 1u64)]
+        } else {
+            list.new()
+        }
+        w3_1_send_ordered(
+            c0,
+            h0,
+            1u64,
+            w3_1_put_key(),
+            i,
+            put_slot,
+            w3_1_kv_arg(100u64 + i, 1000u64 + i),
+            take cursors,
+        )
+        if w3_1_await_ordered(c0, i)? != 1000u64 + i {
+            return Error("N=1 ordered put \(i) mismatch")
+        }
+    }
+    if w3_1_call_sync(c0, 0u64, get_slot, w3_1_u64_arg(103u64))? != 1003u64 {
+        return Error("N=1 unordered read after ordered put mismatch")
+    }
+
+    // (b) Multi-session pipelined burst across 3 concurrent sessions.
+    let c1 = w3_1_dial(place, tasks, clock, random, None)?
+    let c2 = w3_1_dial(place, tasks, clock, random, None)?
+    let c3 = w3_1_dial(place, tasks, clock, random, None)?
+    let q1 = wire_client.mint_stream(random, host.wall_ms(clock))
+    let q2 = wire_client.mint_stream(random, host.wall_ms(clock))
+    let q3 = wire_client.mint_stream(random, host.wall_ms(clock))
+    let h1 = w3_1_claim_queue(
+        c1,
+        store_id,
+        q1,
+        store.queue_binding([62u8; 16], [63u8; 16]),
+        1u64,
+        None,
+        None,
+        true,
+    )?
+    let h2 = w3_1_claim_queue(
+        c2,
+        store_id,
+        q2,
+        store.queue_binding([64u8; 16], [65u8; 16]),
+        1u64,
+        None,
+        None,
+        true,
+    )?
+    let h3 = w3_1_claim_queue(
+        c3,
+        store_id,
+        q3,
+        store.queue_binding([66u8; 16], [67u8; 16]),
+        1u64,
+        None,
+        None,
+        true,
+    )?
+
+    // Round 1: pipeline 12 ordered calls on each of the 3 sessions before draining any reply.
+    for i in 0u64 .. 12u64 {
+        w3_1_send_ordered(
+            c1,
+            h1,
+            1u64,
+            w3_1_put_key(),
+            i,
+            put_slot,
+            w3_1_kv_arg(200u64 + i, 2000u64 + i),
+            list.new(),
+        )
+        w3_1_send_ordered(
+            c2,
+            h2,
+            1u64,
+            w3_1_put_key(),
+            i,
+            put_slot,
+            w3_1_kv_arg(300u64 + i, 3000u64 + i),
+            list.new(),
+        )
+        w3_1_send_ordered(
+            c3,
+            h3,
+            1u64,
+            w3_1_put_key(),
+            i,
+            put_slot,
+            w3_1_kv_arg(400u64 + i, 4000u64 + i),
+            list.new(),
+        )
+    }
+    for i in 0u64 .. 12u64 {
+        if w3_1_await_ordered(c1, i)? != 2000u64 + i {
+            return Error("burst r1 c1 pos \(i) mismatch")
+        }
+        if w3_1_await_ordered(c2, i)? != 3000u64 + i {
+            return Error("burst r1 c2 pos \(i) mismatch")
+        }
+        if w3_1_await_ordered(c3, i)? != 4000u64 + i {
+            return Error("burst r1 c3 pos \(i) mismatch")
+        }
+    }
+
+    // Round 2: pipeline 8 more calls per session with piggybacked SettledCursors.
+    for j in 0u64 .. 8u64 {
+        let p = 12u64 + j
+        let cur1: List[runner.SettledCursor] = if j == 0u64 {
+            [runner.SettledCursor(handle: h1, epoch: 1u64, through: 11u64)]
+        } else {
+            list.new()
+        }
+        let cur2: List[runner.SettledCursor] = if j == 0u64 {
+            [runner.SettledCursor(handle: h2, epoch: 1u64, through: 11u64)]
+        } else {
+            list.new()
+        }
+        let cur3: List[runner.SettledCursor] = if j == 0u64 {
+            [runner.SettledCursor(handle: h3, epoch: 1u64, through: 11u64)]
+        } else {
+            list.new()
+        }
+        w3_1_send_ordered(
+            c1,
+            h1,
+            1u64,
+            w3_1_put_key(),
+            p,
+            put_slot,
+            w3_1_kv_arg(200u64 + p, 2000u64 + p),
+            take cur1,
+        )
+        w3_1_send_ordered(
+            c2,
+            h2,
+            1u64,
+            w3_1_put_key(),
+            p,
+            put_slot,
+            w3_1_kv_arg(300u64 + p, 3000u64 + p),
+            take cur2,
+        )
+        w3_1_send_ordered(
+            c3,
+            h3,
+            1u64,
+            w3_1_put_key(),
+            p,
+            put_slot,
+            w3_1_kv_arg(400u64 + p, 4000u64 + p),
+            take cur3,
+        )
+    }
+    for j in 0u64 .. 8u64 {
+        let p = 12u64 + j
+        if w3_1_await_ordered(c1, p)? != 2000u64 + p {
+            return Error("burst r2 c1 pos \(p) mismatch")
+        }
+        if w3_1_await_ordered(c2, p)? != 3000u64 + p {
+            return Error("burst r2 c2 pos \(p) mismatch")
+        }
+        if w3_1_await_ordered(c3, p)? != 4000u64 + p {
+            return Error("burst r2 c3 pos \(p) mismatch")
+        }
+    }
+
+    // Verify durable visibility of all burst keys on c0, then close cleanly.
+    if w3_1_call_sync(c0, 1u64, get_slot, w3_1_u64_arg(219u64))? != 2019u64
+        || w3_1_call_sync(c0, 2u64, get_slot, w3_1_u64_arg(319u64))? != 3019u64
+        || w3_1_call_sync(c0, 3u64, get_slot, w3_1_u64_arg(419u64))? != 4019u64 {
+        return Error("final cross-session burst state mismatch")
+    }
+    let _ = wire_client.close(take c1)
+    let _ = wire_client.close(take c2)
+    let _ = wire_client.close(take c3)
+    let _ = wire_client.close(take c0)
+    let _ = channel.send(place.stop, ())
+    match w3_1_join_place(take place) {
+        Ok(Ok(Stopped(_))) => Ok(()),
+        _ => Error("W3-1b batching place did not stop cleanly"),
+    }
+}
