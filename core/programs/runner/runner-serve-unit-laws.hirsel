@@ -73,9 +73,18 @@ fn w3_1_watch_row(tx: store.Tx, h: W31Hd, take k: u64) -> Result[runner.Answer[(
     runner.table_answer("data", h.t, Included(k), Included(k))
 }
 
+fn serve_sized_query(
+    _tx: store.Tx,
+    _h: W31Hd,
+    take n: u64,
+) -> Result[runner.Answer[Bytes], Capacity] {
+    Ok(runner.Answer(value: list.filled(n, 0x5au8), covers: runner.covers()))
+}
+
 fn w3_1_place(mut r: runner.Registry[(), W31Hd]) -> Result[(), runner.RegisterError] {
     runner.transact_recovered(mut r, code.describe(w3_1_put), 32768u64, runner.DEFAULT_STEPS)?;
     runner.transact_recovered(mut r, code.describe(w3_1_get), 32768u64, runner.DEFAULT_STEPS)?;
+    runner.query(mut r, serve_sized_query, runner.slots(), 983040u64, runner.DEFAULT_STEPS)?;
     runner.query(mut r, w3_1_watch_row, w3_1_query_slots()?, 65536u64, runner.DEFAULT_STEPS)
 }
 
@@ -364,6 +373,76 @@ fn w3_1_dial(
     )
         ?=> |_| "connect_dial failed"
     Ok(take conn)
+}
+
+@test
+fn w3_1_large_wire_query_replies_keep_serve_relay_alive(
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+) -> Result[(), String] waits {
+    let place = w3_1_start_place(
+        None,
+        false,
+        clock,
+        random,
+        tasks,
+        net,
+        trace_sink,
+        4u64,
+        4194304u64,
+        runner.Stop(lag_ms: 0u64, grace_ms: 60000u64),
+        None,
+        false,
+    )?
+    let entry = client.query_entry(serve_sized_query, runner.slots())
+    // The publication frame must also leave room for call outcomes.
+    let oversized = place.socket.max_frame - 64u64
+    for n in [1000u64, 32768u64, 65536u64, oversized, 1000u64, 1000u64] {
+        let mut connected = client.client_dial(
+            tasks,
+            client.worker_cost(SocketWorkers),
+            place.dialer,
+            clock,
+            random,
+            [client.view_entry_key(entry)],
+            place.socket,
+            Anonymous,
+            None,
+        )
+            ?=> |_| "connect failed before \(n)-byte query"
+        let answer = client.fence(mut connected, entry, n, tasks, 2000u64)
+        client.close(take connected)
+        match take answer {
+            Ok(seen) => if n == oversized || seen.value != list.filled(n, 0x5au8) {
+                return Error("wrong bytes in \(n)-byte query reply")
+            },
+            Error(
+                SubscriptionEnded(Refused(Budget(room))),
+            ) if n == oversized && room.requested >= n && room.available < n => (),
+            Error(Closed) => return Error("connection closed on \(n)-byte query reply"),
+            Error(PeerClosed(code)) => return Error("peer closed with \(code) on \(n)-byte query"),
+            Error(SubscriptionEnded(Refused(Budget(room)))) => {
+                return Error(
+                    "\(n)-byte query refused its budget: \(room.requested) > \(room.available)",
+                )
+            },
+            Error(SubscriptionEnded(Failed(OutOfBytes(room)))) => {
+                return Error(
+                    "\(n)-byte query ran out of bytes: \(room.requested) > \(room.available)",
+                )
+            },
+            Error(Protocol(why)) => return Error("\(n)-byte query protocol error: \(why)"),
+            Error(_) => return Error("\(n)-byte query failed"),
+        }
+    }
+    let _ = channel.send(place.stop, ())
+    match w3_1_join_place(take place) {
+        Ok(Ok(_)) => Ok(()),
+        _ => Error("Place failed to stop cleanly"),
+    }
 }
 
 fn w3_1_call_sync(
