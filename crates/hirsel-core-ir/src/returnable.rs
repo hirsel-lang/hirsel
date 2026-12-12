@@ -50,6 +50,7 @@ mod reuse;
 mod sites;
 mod slot_checks;
 mod spawns;
+mod verify;
 use crate::*;
 use hirsel_core_ids::ContentHash;
 pub use report::report;
@@ -57,6 +58,7 @@ use sites::{Calling, Site, sites_of};
 use spawns::Spawn;
 pub(crate) use spawns::spawns;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use verify::{tail_like, verify_variants};
 
 /// The record's area is only as aligned as its block and header make it,
 /// eight bytes (`tasks::FrameRecord`), so each level is laid out at that
@@ -81,115 +83,6 @@ pub enum Refusal {
     LiveAddress,
     SlotLayout,
     ResultPlace,
-}
-
-/// Whether the call at instruction `k` of `body` is the last thing its
-/// function does: it cannot fail, it writes its result into the caller's own
-/// result place (directly, or into a slot then copied whole into it), and only
-/// address arithmetic, that copy and a return of no values follow it. Its
-/// caller then holds nothing live across it and passes its result through
-/// unchanged.
-fn tail_like(module: &Module, f: &Function, body: &Body, k: usize) -> bool {
-    let Inst::Call { call } = body.insts[k] else {
-        return false;
-    };
-    let c = &body.calls[call.index()];
-    let own = &module.signatures[f.signature.index()];
-    let sig = &module.signatures[c.signature.index()];
-    let (Some(r), Some(mine)) = (sig.dest, own.dest) else {
-        return false;
-    };
-    if c.fail.is_some() || r != mine || !sig.results.is_empty() || !own.results.is_empty() {
-        return false;
-    }
-    let d = params(body, 0)[0];
-    let bare = |a: AddressId| {
-        let info = &body.addresses[a.index()];
-        info.steps
-            .get(&body.pools.steps)
-            .unwrap_or_default()
-            .is_empty()
-            && info.ty == PlaceTy::Declared(r)
-    };
-    let Some(&Arg::Address(to)) = c.args.get(&body.pools.args).unwrap_or_default().first() else {
-        return false;
-    };
-    if !bare(to) {
-        return false;
-    }
-    // The slot the callee writes, when it is not the caller's own place.
-    let relay = match body.addresses[to.index()].base {
-        AddressBase::Value(v) if v == d => None,
-        AddressBase::Slot(slot) => Some(slot),
-        _ => return false,
-    };
-    let on_slot = |a: AddressId| {
-        bare(a)
-            && matches!(body.addresses[a.index()].base, AddressBase::Slot(x) if Some(x) == relay)
-    };
-    let pointer_of = |v: ValueId| {
-        body.insts.iter().any(
-            |i| matches!(*i, Inst::Pointer { result, address } if result == v && on_slot(address)),
-        )
-    };
-    let mut copied = false;
-    let Some(mut bi) = body.blocks.iter().position(|b| {
-        (b.insts.start as usize..(b.insts.start + b.insts.len) as usize).contains(&k)
-    }) else {
-        return false;
-    };
-    let mut from = k + 1;
-    let mut seen = BTreeSet::new();
-    loop {
-        if !seen.insert(bi) {
-            return false;
-        }
-        let range = body.blocks[bi].insts;
-        for inst in &body.insts[from..(range.start + range.len) as usize] {
-            match *inst {
-                Inst::Pointer { .. }
-                | Inst::Address { fail: None, .. }
-                | Inst::LayoutConst { .. }
-                | Inst::Const { .. }
-                | Inst::StorageDead { .. } => {}
-                Inst::Copy { to, from, .. } if relay.is_some() && !copied => {
-                    let into_own = bare(to)
-                        && matches!(body.addresses[to.index()].base, AddressBase::Value(v) if v == d);
-                    let out_of_slot = on_slot(from)
-                        || bare(from)
-                            && matches!(body.addresses[from.index()].base, AddressBase::Value(v) if pointer_of(v));
-                    if !into_own || !out_of_slot {
-                        return false;
-                    }
-                    copied = true;
-                }
-                _ => return false,
-            }
-        }
-        match &body.terminators[bi] {
-            Terminator::Jump(e) => {
-                let edge = &body.edges[e.index()];
-                if !edge
-                    .args
-                    .get(&body.pools.values)
-                    .unwrap_or_default()
-                    .is_empty()
-                {
-                    return false;
-                }
-                bi = edge.target.index();
-                from = body.blocks[bi].insts.start as usize;
-            }
-            Terminator::Return(values) => {
-                return values
-                    .get(&body.pools.values)
-                    .unwrap_or_default()
-                    .is_empty()
-                    && copied == relay.is_some();
-            }
-            _ => return false,
-        }
-    }
 }
 
 /// Whether `f`'s own body makes an owned wait (a returnable row, [`Wait`]).
@@ -722,7 +615,8 @@ pub fn apply(module: &mut Module) -> Applied {
     // Shapes, callees first; a refusal changes its callers' sites, so start
     // over until none is refused. `transfers` names the transfer sites of
     // each function, by instruction.
-    let compute = |ok: &mut Vec<bool>,
+    let compute = |module: &Module,
+                   ok: &mut Vec<bool>,
                    why: &mut BTreeMap<usize, Refusal>,
                    transfers: &BTreeMap<usize, BTreeSet<usize>>|
      -> BTreeMap<usize, Shape> {
@@ -782,11 +676,24 @@ pub fn apply(module: &mut Module) -> Applied {
     // (MEM-30) gets a root of each body, and the checked root's symbol selects
     // the same way. Represented frames open no step bound, so a resume selects
     // the root the task first entered.
-    let free_of = |g: FuncId| module.step_free.get(&g).map_or(g, |s| s.body);
-    let make_roots = |ok: &[bool], shapes: &BTreeMap<usize, Shape>| {
+    let make_roots = |module: &Module,
+                      ok: &[bool],
+                      shapes: &BTreeMap<usize, Shape>,
+                      rejected_roots: &BTreeSet<(FuncId, FuncId)>| {
+        let free_of = |g: FuncId| module.step_free.get(&g).map_or(g, |s| s.body);
         let mut roots: Vec<(Spawn, Form, Option<Form>)> = vec![];
         let mut stackful = vec![];
         for spawn in spawns(module) {
+            if rejected_roots.contains(&(spawn.entry, spawn.callee)) {
+                if owns[spawn.callee.index()] {
+                    stackful.push((
+                        spawn.entry,
+                        spawn.callee,
+                        Stackful::Entry(Refusal::LiveAddress),
+                    ));
+                }
+                continue;
+            }
             let selects = module.step_free.get(&spawn.entry).filter(|s| s.dispatch);
             let form = |entry: FuncId, callee: FuncId| -> Result<Form, Stackful> {
                 // A task whose callee reaches only receives keeps its stack.
@@ -888,400 +795,471 @@ pub fn apply(module: &mut Module) -> Applied {
         }
         (needed, targets)
     };
-    let mut shapes = compute(&mut ok, &mut why, &BTreeMap::new());
-    let (mut roots, mut stackful) = make_roots(&ok, &shapes);
-    // Transfer sites: a tail call of `g` whose callers are all tail calls up
-    // to the root, so no frame above it holds anything live across it, made
-    // only where the job is smaller than the record it gives back, and only
-    // at the deepest such call on each path.
-    let (needed, _) = reached(&roots, &shapes);
-    let mut callers: BTreeMap<usize, Vec<(Option<usize>, bool)>> = BTreeMap::new();
-    for f in (0..n).filter(|&f| needed[f]) {
-        for (&k, site) in &shapes[&f].sites {
-            if let Site::Callee(g) = *site {
-                let tail = tail_like(module, &module.functions[f], forms[f].as_ref().unwrap(), k);
-                callers.entry(g.index()).or_default().push((Some(f), tail));
-            }
-        }
-    }
-    for (_, checked, free) in &roots {
-        for form in [Some(checked), free.as_ref()].into_iter().flatten() {
-            let entry = &module.functions[form.entry.index()];
-            for (&k, site) in &form.shape.sites {
+    let mut rejected_roots: BTreeSet<(FuncId, FuncId)> = BTreeSet::new();
+    let types_len = module.types.len();
+    let pointees_len = module.pointees.len();
+    let sigs_len = module.signatures.len();
+    let funcs_len = module.functions.len();
+    let (
+        roots,
+        variant,
+        transfer_root,
+        bodies,
+        root_bodies,
+        moved,
+        selecting,
+        rewrites,
+        shapes,
+        stackful,
+    ) = loop {
+        let mut shapes = compute(module, &mut ok, &mut why, &BTreeMap::new());
+        let (mut roots, mut stackful) = make_roots(module, &ok, &shapes, &rejected_roots);
+        // Transfer sites: a tail call of `g` whose callers are all tail calls up
+        // to the root, so no frame above it holds anything live across it, made
+        // only where the job is smaller than the record it gives back, and only
+        // at the deepest such call on each path.
+        let (needed, _) = reached(&roots, &shapes);
+        let mut callers: BTreeMap<usize, Vec<(Option<usize>, bool)>> = BTreeMap::new();
+        for f in (0..n).filter(|&f| needed[f]) {
+            for (&k, site) in &shapes[&f].sites {
                 if let Site::Callee(g) = *site {
-                    let tail = tail_like(module, entry, &form.body, k);
-                    callers.entry(g.index()).or_default().push((None, tail));
+                    let tail =
+                        tail_like(module, &module.functions[f], forms[f].as_ref().unwrap(), k);
+                    callers.entry(g.index()).or_default().push((Some(f), tail));
                 }
             }
         }
-    }
-    // `tails[f]`: every represented call of `f` is a tail call from a root or
-    // from a function with the same property (callers come first: the calls
-    // form no cycle).
-    let mut tails = vec![false; n];
-    loop {
-        let mut changed = false;
-        for f in 0..n {
-            if !needed[f] || tails[f] {
+        for (_, checked, free) in &roots {
+            for form in [Some(checked), free.as_ref()].into_iter().flatten() {
+                let entry = &module.functions[form.entry.index()];
+                for (&k, site) in &form.shape.sites {
+                    if let Site::Callee(g) = *site {
+                        let tail = tail_like(module, entry, &form.body, k);
+                        callers.entry(g.index()).or_default().push((None, tail));
+                    }
+                }
+            }
+        }
+        // `tails[f]`: every represented call of `f` is a tail call from a root or
+        // from a function with the same property (callers come first: the calls
+        // form no cycle).
+        let mut tails = vec![false; n];
+        loop {
+            let mut changed = false;
+            for f in 0..n {
+                if !needed[f] || tails[f] {
+                    continue;
+                }
+                let all = callers.get(&f).is_some_and(|cs| {
+                    cs.iter()
+                        .all(|&(c, tail)| tail && c.is_none_or(|c| tails[c]))
+                });
+                if all {
+                    tails[f] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let mut candidates: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+        for f in (0..n).filter(|&f| tails[f]) {
+            let body = forms[f].as_ref().unwrap();
+            for (&k, site) in &shapes[&f].sites {
+                let Site::Callee(g) = *site else { continue };
+                let Some((_, job)) = transfer_job(module, &recipes, g) else {
+                    continue;
+                };
+                if shapes[&g.index()].required.is_empty()
+                    && tail_like(module, &module.functions[f], body, k)
+                    && job < shapes[&f].area.saturating_sub(shapes[&g.index()].area)
+                {
+                    candidates.entry(f).or_default().insert(k);
+                }
+            }
+        }
+        // `deeper[g]`: `g` or a function it calls makes a candidate transfer.
+        let mut deeper = vec![false; n];
+        loop {
+            let mut changed = false;
+            for (&f, s) in &shapes {
+                if deeper[f] {
+                    continue;
+                }
+                if candidates.contains_key(&f)
+                    || s.sites
+                        .values()
+                        .any(|site| matches!(*site, Site::Callee(g) if deeper[g.index()]))
+                {
+                    deeper[f] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let mut transfers = candidates;
+        for (&f, ks) in transfers.iter_mut() {
+            ks.retain(|k| !matches!(shapes[&f].sites[k], Site::Callee(g) if deeper[g.index()]));
+        }
+        transfers.retain(|_, ks| !ks.is_empty());
+        if !transfers.is_empty() {
+            shapes = compute(module, &mut ok, &mut why, &transfers);
+            (roots, stackful) = make_roots(module, &ok, &shapes, &rejected_roots);
+        }
+        let (needed, targets) = reached(&roots, &shapes);
+        if roots.is_empty() {
+            applied.stackful_roots += stackful.len();
+            applied.stackful.extend(stackful);
+            for (&f, r) in &why {
+                applied.refused.push((FuncId(f as u32), *r));
+            }
+            return applied;
+        }
+        let u64_place_ptr =
+            Ty::Ptr(module.intern_pointee(Pointee::Place(PlaceTy::Value(Ty::Scalar(Scalar::U64)))));
+        // In a fixed order, so the signature table is a function of the module.
+        let leaves: Vec<(RtOp, SigId)> = shapes
+            .iter()
+            .filter(|(f, _)| needed[**f] || targets.contains(*f))
+            .map(|(&f, s)| (forms[f].as_ref().expect("represented body"), s))
+            .chain(
+                roots
+                    .iter()
+                    .flat_map(|(_, checked, free)| [Some(checked), free.as_ref()])
+                    .flatten()
+                    .map(|form| (&form.body, &form.shape)),
+            )
+            .flat_map(|(body, s)| {
+                s.sites.iter().filter_map(move |(&k, site)| match *site {
+                    Site::Leaf(op) => {
+                        let Inst::Call { call } = body.insts[k] else {
+                            unreachable!(
+                                "the leaf site table contains only calls to runtime leaves"
+                            )
+                        };
+                        Some((op, body.calls[call.index()].signature))
+                    }
+                    Site::Callee(_) | Site::Transfer(_) => None,
+                })
+            })
+            .collect();
+        let mut returnable: HashMap<(RtOp, SigId), SigId> = HashMap::new();
+        for (op, old_sig) in leaves {
+            if !returnable.contains_key(&(op, old_sig)) {
+                let mut sig = module.signatures[old_sig.index()].clone();
+                sig.params.insert(0, mut_borrow(u64_place_ptr));
+                let sig = sig_id(module, sig);
+                returnable.insert((op, old_sig), sig);
+            }
+        }
+        // Each represented function's frame row, callees' first: a caller keeps
+        // its callees' records in its own.
+        let mut rows: BTreeMap<usize, Row> = BTreeMap::new();
+        let mut stack: Vec<(usize, bool)> = (0..n)
+            .filter(|&f| needed[f] || targets.contains(&f))
+            .rev()
+            .map(|f| (f, false))
+            .collect();
+        while let Some((f, callees_done)) = stack.pop() {
+            if rows.contains_key(&f) {
                 continue;
             }
-            let all = callers.get(&f).is_some_and(|cs| {
-                cs.iter()
-                    .all(|&(c, tail)| tail && c.is_none_or(|c| tails[c]))
+            if !callees_done {
+                stack.push((f, true));
+                for site in shapes[&f].sites.values() {
+                    if let Site::Callee(g) = *site {
+                        stack.push((g.index(), false));
+                    }
+                }
+                continue;
+            }
+            let callee = |g: FuncId| (rows[&g.index()].ty, shapes[&g.index()].area);
+            let old = forms[f].as_ref().expect("represented body");
+            let row = row::declare(
+                module,
+                &recipes,
+                old,
+                &shapes[&f],
+                &callee,
+                format!("$hirsel.returnable.frame.f{f}"),
+            );
+            rows.insert(f, row);
+        }
+        let mut variant: BTreeMap<usize, (FuncId, SigId)> = BTreeMap::new();
+        for f in (0..n).filter(|&f| needed[f]) {
+            let canonical = &module.functions[f];
+            let mut sig = module.signatures[canonical.signature.index()].clone();
+            sig.params.push(mut_borrow(rows[&f].ptr));
+            let instance = canonical.instance;
+            let versioned = canonical.versioned;
+            let cold = canonical.cold;
+            let identity = module.code_identity(FuncId(f as u32));
+            let sig = sig_id(module, sig);
+            let id = FuncId(module.functions.len() as u32);
+            module.functions.push(Function {
+                instance,
+                signature: sig,
+                body: None,
+                versioned,
+                cold,
+                pack_export: false,
             });
-            if all {
-                tails[f] = true;
-                changed = true;
-            }
+            module.code_variants.insert(
+                id,
+                ContentHash::of_parts("hirsel.returnable.v1", [identity.0.as_slice()]),
+            );
+            variant.insert(f, (id, sig));
         }
-        if !changed {
-            break;
-        }
-    }
-    let mut candidates: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
-    for f in (0..n).filter(|&f| tails[f]) {
-        let body = forms[f].as_ref().unwrap();
-        for (&k, site) in &shapes[&f].sites {
-            let Site::Callee(g) = *site else { continue };
-            let Some((_, job)) = transfer_job(module, &recipes, g) else {
-                continue;
+        // A transfer target's root: `g`'s body as a root, with `g`'s signature,
+        // entered through the transfer's glue with no step window of its own.
+        let mut transfer_root: BTreeMap<usize, (FuncId, RtOp, SigId, Ty, bool)> = BTreeMap::new();
+        for &g in &targets {
+            let canonical = &module.functions[g];
+            let sig = &module.signatures[canonical.signature.index()];
+            let Param::Address {
+                place: PlaceTy::Declared(x),
+                ..
+            } = sig.params[0]
+            else {
+                unreachable!("a transfer target takes one job")
             };
-            if shapes[&g.index()].required.is_empty()
-                && tail_like(module, &module.functions[f], body, k)
-                && job < shapes[&f].area.saturating_sub(shapes[&g.index()].area)
-            {
-                candidates.entry(f).or_default().insert(k);
+            let op = RtOp::Transfer {
+                x,
+                r: sig
+                    .dest
+                    .expect("a transfer target returns through its place"),
+            };
+            let (instance, signature, versioned, cold) = (
+                canonical.instance,
+                canonical.signature,
+                canonical.versioned,
+                canonical.cold,
+            );
+            let identity = module.code_identity(FuncId(g as u32));
+            let id = FuncId(module.functions.len() as u32);
+            module.functions.push(Function {
+                instance,
+                signature,
+                body: None,
+                versioned,
+                cold,
+                pack_export: false,
+            });
+            module.code_variants.insert(
+                id,
+                ContentHash::of_parts("hirsel.returnable.transfer.v1", [identity.0.as_slice()]),
+            );
+            let fn_pt = module.intern_pointee(Pointee::Function(signature));
+            let fn_ty = Ty::Ptr(fn_pt);
+            let transfer_sig = sig_id(
+                module,
+                Signature::new(
+                    vec![
+                        Param::Address {
+                            place: PlaceTy::Declared(x),
+                            loan: Loan::Take,
+                        },
+                        Param::Borrow {
+                            pt: fn_pt,
+                            loan: Loan::View,
+                        },
+                        Param::Value(Ty::Scalar(Scalar::U8)),
+                    ],
+                    vec![Result_::Value(Ty::Scalar(Scalar::Bool))],
+                    None,
+                ),
+            );
+            transfer_root.insert(g, (id, op, transfer_sig, fn_ty, shapes[&g].sizes.job_dead));
+        }
+        let lookup = |g: FuncId| variant[&g.index()];
+        let ret = |op: RtOp, old_sig: SigId| returnable[&(op, old_sig)];
+        let target = |g: FuncId| transfer_root[&g.index()];
+        let calls = Calls {
+            variant: &lookup,
+            returnable: &ret,
+            transfer: &target,
+        };
+        // Each rebuilt body's source block ends, for coverage (`coverage::Moved`).
+        let mut moved = crate::coverage::Moved::new();
+        let built = |moved: &mut crate::coverage::Moved, id: FuncId, (body, ends)| {
+            moved.insert(id, ends);
+            body
+        };
+        let mut bodies = vec![];
+        for (&f, &(id, _)) in &variant {
+            let old = forms[f].as_ref().unwrap();
+            let results = module.signatures[module.functions[f].signature.index()]
+                .results
+                .iter()
+                .map(|r| r.ty())
+                .collect::<Vec<_>>();
+            let body = built(
+                &mut moved,
+                id,
+                build(
+                    &mut module.pointees,
+                    old,
+                    &shapes[&f],
+                    &rows[&f],
+                    false,
+                    &results,
+                    &calls,
+                ),
+            );
+            bodies.push((id, body));
+        }
+        for (&g, &(id, ..)) in &transfer_root {
+            let old = forms[g].as_ref().unwrap();
+            let results = module.signatures[module.functions[g].signature.index()]
+                .results
+                .iter()
+                .map(|r| r.ty())
+                .collect::<Vec<_>>();
+            let body = built(
+                &mut moved,
+                id,
+                build(
+                    &mut module.pointees,
+                    old,
+                    &shapes[&g],
+                    &rows[&g],
+                    true,
+                    &results,
+                    &calls,
+                ),
+            );
+            bodies.push((id, body));
+        }
+        let mut entries: BTreeMap<(FuncId, FuncId), FuncId> = BTreeMap::new();
+        let mut root_bodies = vec![];
+        let mut root_keys: Vec<(FuncId, FuncId)> = vec![];
+        let mut selecting = vec![];
+        let mut rewrites = vec![];
+        for (spawn, checked, free) in &roots {
+            let key = (spawn.entry, spawn.callee);
+            let id = match entries.get(&key) {
+                Some(&id) => id,
+                None => {
+                    let mut ids = vec![];
+                    for form in [Some(checked), free.as_ref()].into_iter().flatten() {
+                        let canonical = &module.functions[form.entry.index()];
+                        let (instance, signature, versioned, cold, pack_export) = (
+                            canonical.instance,
+                            canonical.signature,
+                            canonical.versioned,
+                            canonical.cold,
+                            canonical.pack_export,
+                        );
+                        let id = FuncId((module.functions.len() + root_bodies.len()) as u32);
+                        let identity = module.code_identity(form.entry);
+                        let callee = module.code_identity(form.callee);
+                        let results: Vec<Ty> = module.signatures[signature.index()]
+                            .results
+                            .iter()
+                            .map(|r| r.ty())
+                            .collect();
+                        let child = |g: FuncId| (rows[&g.index()].ty, shapes[&g.index()].area);
+                        let row = row::declare(
+                            module,
+                            &recipes,
+                            &form.body,
+                            &form.shape,
+                            &child,
+                            format!("$hirsel.returnable.frame.f{}", id.0),
+                        );
+                        root_bodies.push((
+                            Function {
+                                instance,
+                                signature,
+                                body: Some(built(
+                                    &mut moved,
+                                    id,
+                                    build(
+                                        &mut module.pointees,
+                                        &form.body,
+                                        &form.shape,
+                                        &row,
+                                        true,
+                                        &results,
+                                        &calls,
+                                    ),
+                                )),
+                                versioned,
+                                cold,
+                                pack_export,
+                            },
+                            ContentHash::of_parts(
+                                "hirsel.returnable.root.v1",
+                                [identity.0.as_slice(), callee.0.as_slice()],
+                            ),
+                        ));
+                        root_keys.push(key);
+                        ids.push(id);
+                    }
+                    if let [checked, free] = ids[..] {
+                        selecting.push((checked, free));
+                    }
+                    entries.insert(key, ids[0]);
+                    ids[0]
+                }
+            };
+            rewrites.push((spawn.function, spawn.reference, id));
+        }
+        let (bad_funcs, bad_roots) = verify_variants(
+            module,
+            &variant,
+            &transfer_root,
+            &bodies,
+            &root_keys,
+            &root_bodies,
+        );
+        if bad_funcs.is_empty() && bad_roots.is_empty() {
+            break (
+                roots,
+                variant,
+                transfer_root,
+                bodies,
+                root_bodies,
+                moved,
+                selecting,
+                rewrites,
+                shapes,
+                stackful,
+            );
+        }
+        module.types.truncate(types_len);
+        module.pointees.truncate(pointees_len);
+        module.signatures.truncate(sigs_len);
+        module.functions.truncate(funcs_len);
+        module.code_variants.retain(|id, _| id.index() < funcs_len);
+        if !bad_funcs.is_empty() {
+            for f in bad_funcs {
+                ok[f] = false;
+                why.insert(f, Refusal::LiveAddress);
+            }
+        } else {
+            for key in bad_roots {
+                rejected_roots.insert(key);
             }
         }
-    }
-    // `deeper[g]`: `g` or a function it calls makes a candidate transfer.
-    let mut deeper = vec![false; n];
-    loop {
-        let mut changed = false;
-        for (&f, s) in &shapes {
-            if deeper[f] {
-                continue;
-            }
-            if candidates.contains_key(&f)
-                || s.sites
-                    .values()
-                    .any(|site| matches!(*site, Site::Callee(g) if deeper[g.index()]))
-            {
-                deeper[f] = true;
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    let mut transfers = candidates;
-    for (&f, ks) in transfers.iter_mut() {
-        ks.retain(|k| !matches!(shapes[&f].sites[k], Site::Callee(g) if deeper[g.index()]));
-    }
-    transfers.retain(|_, ks| !ks.is_empty());
-    if !transfers.is_empty() {
-        shapes = compute(&mut ok, &mut why, &transfers);
-        (roots, stackful) = make_roots(&ok, &shapes);
-    }
-    let (needed, targets) = reached(&roots, &shapes);
+    };
     applied.stackful_roots += stackful.len();
     applied.stackful.extend(stackful);
     for (&f, r) in &why {
         applied.refused.push((FuncId(f as u32), *r));
     }
-    if roots.is_empty() {
-        return applied;
-    }
-    let u64_place_ptr =
-        Ty::Ptr(module.intern_pointee(Pointee::Place(PlaceTy::Value(Ty::Scalar(Scalar::U64)))));
-    // In a fixed order, so the signature table is a function of the module.
-    let leaves: Vec<(RtOp, SigId)> = shapes
-        .iter()
-        .filter(|(f, _)| needed[**f] || targets.contains(*f))
-        .map(|(&f, s)| (forms[f].as_ref().expect("represented body"), s))
-        .chain(
-            roots
-                .iter()
-                .flat_map(|(_, checked, free)| [Some(checked), free.as_ref()])
-                .flatten()
-                .map(|form| (&form.body, &form.shape)),
-        )
-        .flat_map(|(body, s)| {
-            s.sites.iter().filter_map(move |(&k, site)| match *site {
-                Site::Leaf(op) => {
-                    let Inst::Call { call } = body.insts[k] else {
-                        unreachable!("the leaf site table contains only calls to runtime leaves")
-                    };
-                    Some((op, body.calls[call.index()].signature))
-                }
-                Site::Callee(_) | Site::Transfer(_) => None,
-            })
-        })
-        .collect();
-    let mut returnable: HashMap<(RtOp, SigId), SigId> = HashMap::new();
-    for (op, old_sig) in leaves {
-        if !returnable.contains_key(&(op, old_sig)) {
-            let mut sig = module.signatures[old_sig.index()].clone();
-            sig.params.insert(0, mut_borrow(u64_place_ptr));
-            let sig = sig_id(module, sig);
-            returnable.insert((op, old_sig), sig);
-        }
-    }
-    // Each represented function's frame row, callees' first: a caller keeps
-    // its callees' records in its own.
-    let mut rows: BTreeMap<usize, Row> = BTreeMap::new();
-    let mut stack: Vec<(usize, bool)> = (0..n)
-        .filter(|&f| needed[f] || targets.contains(&f))
-        .rev()
-        .map(|f| (f, false))
-        .collect();
-    while let Some((f, callees_done)) = stack.pop() {
-        if rows.contains_key(&f) {
-            continue;
-        }
-        if !callees_done {
-            stack.push((f, true));
-            for site in shapes[&f].sites.values() {
-                if let Site::Callee(g) = *site {
-                    stack.push((g.index(), false));
-                }
-            }
-            continue;
-        }
-        let callee = |g: FuncId| (rows[&g.index()].ty, shapes[&g.index()].area);
-        let old = forms[f].as_ref().expect("represented body");
-        let row = row::declare(
-            module,
-            &recipes,
-            old,
-            &shapes[&f],
-            &callee,
-            format!("$hirsel.returnable.frame.f{f}"),
-        );
-        rows.insert(f, row);
-    }
-    let mut variant: BTreeMap<usize, (FuncId, SigId)> = BTreeMap::new();
-    for f in (0..n).filter(|&f| needed[f]) {
-        let canonical = &module.functions[f];
-        let mut sig = module.signatures[canonical.signature.index()].clone();
-        sig.params.push(mut_borrow(rows[&f].ptr));
-        let instance = canonical.instance;
-        let versioned = canonical.versioned;
-        let cold = canonical.cold;
-        let identity = module.code_identity(FuncId(f as u32));
-        let sig = sig_id(module, sig);
-        let id = FuncId(module.functions.len() as u32);
-        module.functions.push(Function {
-            instance,
-            signature: sig,
-            body: None,
-            versioned,
-            cold,
-            pack_export: false,
-        });
-        module.code_variants.insert(
-            id,
-            ContentHash::of_parts("hirsel.returnable.v1", [identity.0.as_slice()]),
-        );
-        variant.insert(f, (id, sig));
+    for &f in variant.keys() {
         applied.represented.push(FuncId(f as u32));
         applied.sizes.push((FuncId(f as u32), shapes[&f].sizes));
     }
-    // A transfer target's root: `g`'s body as a root, with `g`'s signature,
-    // entered through the transfer's glue with no step window of its own.
-    let mut transfer_root: BTreeMap<usize, (FuncId, RtOp, SigId, Ty, bool)> = BTreeMap::new();
-    for &g in &targets {
-        let canonical = &module.functions[g];
-        let sig = &module.signatures[canonical.signature.index()];
-        let Param::Address {
-            place: PlaceTy::Declared(x),
-            ..
-        } = sig.params[0]
-        else {
-            unreachable!("a transfer target takes one job")
-        };
-        let op = RtOp::Transfer {
-            x,
-            r: sig
-                .dest
-                .expect("a transfer target returns through its place"),
-        };
-        let (instance, signature, versioned, cold) = (
-            canonical.instance,
-            canonical.signature,
-            canonical.versioned,
-            canonical.cold,
-        );
-        let identity = module.code_identity(FuncId(g as u32));
-        let id = FuncId(module.functions.len() as u32);
-        module.functions.push(Function {
-            instance,
-            signature,
-            body: None,
-            versioned,
-            cold,
-            pack_export: false,
-        });
-        module.code_variants.insert(
-            id,
-            ContentHash::of_parts("hirsel.returnable.transfer.v1", [identity.0.as_slice()]),
-        );
-        let fn_pt = module.intern_pointee(Pointee::Function(signature));
-        let fn_ty = Ty::Ptr(fn_pt);
-        let transfer_sig = sig_id(
-            module,
-            Signature::new(
-                vec![
-                    Param::Address {
-                        place: PlaceTy::Declared(x),
-                        loan: Loan::Take,
-                    },
-                    Param::Borrow {
-                        pt: fn_pt,
-                        loan: Loan::View,
-                    },
-                    Param::Value(Ty::Scalar(Scalar::U8)),
-                ],
-                vec![Result_::Value(Ty::Scalar(Scalar::Bool))],
-                None,
-            ),
-        );
-        transfer_root.insert(g, (id, op, transfer_sig, fn_ty, shapes[&g].sizes.job_dead));
+    for &g in transfer_root.keys() {
         applied.transfers.push((FuncId(g as u32), shapes[&g].sizes));
     }
-    let lookup = |g: FuncId| variant[&g.index()];
-    let ret = |op: RtOp, old_sig: SigId| returnable[&(op, old_sig)];
-    let target = |g: FuncId| transfer_root[&g.index()];
-    let calls = Calls {
-        variant: &lookup,
-        returnable: &ret,
-        transfer: &target,
-    };
-    // Each rebuilt body's source block ends, for coverage (`coverage::Moved`).
-    let mut moved = crate::coverage::Moved::new();
-    let built = |moved: &mut crate::coverage::Moved, id: FuncId, (body, ends)| {
-        moved.insert(id, ends);
-        body
-    };
-    let mut bodies = vec![];
-    for (&f, &(id, _)) in &variant {
-        let old = forms[f].as_ref().unwrap();
-        let results = module.signatures[module.functions[f].signature.index()]
-            .results
-            .iter()
-            .map(|r| r.ty())
-            .collect::<Vec<_>>();
-        let body = built(
-            &mut moved,
-            id,
-            build(
-                &mut module.pointees,
-                old,
-                &shapes[&f],
-                &rows[&f],
-                false,
-                &results,
-                &calls,
-            ),
-        );
-        bodies.push((id, body));
-    }
-    for (&g, &(id, ..)) in &transfer_root {
-        let old = forms[g].as_ref().unwrap();
-        let results = module.signatures[module.functions[g].signature.index()]
-            .results
-            .iter()
-            .map(|r| r.ty())
-            .collect::<Vec<_>>();
-        let body = built(
-            &mut moved,
-            id,
-            build(
-                &mut module.pointees,
-                old,
-                &shapes[&g],
-                &rows[&g],
-                true,
-                &results,
-                &calls,
-            ),
-        );
-        bodies.push((id, body));
-    }
-    let mut entries: BTreeMap<(FuncId, FuncId), FuncId> = BTreeMap::new();
-    let mut root_bodies = vec![];
-    let mut selecting = vec![];
-    let mut rewrites = vec![];
-    for (spawn, checked, free) in &roots {
+    for (spawn, checked, _) in &roots {
         applied.sizes.push((spawn.entry, checked.shape.sizes));
-        let key = (spawn.entry, spawn.callee);
-        let id = match entries.get(&key) {
-            Some(&id) => id,
-            None => {
-                let mut ids = vec![];
-                for form in [Some(checked), free.as_ref()].into_iter().flatten() {
-                    let canonical = &module.functions[form.entry.index()];
-                    let (instance, signature, versioned, cold, pack_export) = (
-                        canonical.instance,
-                        canonical.signature,
-                        canonical.versioned,
-                        canonical.cold,
-                        canonical.pack_export,
-                    );
-                    let id = FuncId((module.functions.len() + root_bodies.len()) as u32);
-                    let identity = module.code_identity(form.entry);
-                    let callee = module.code_identity(form.callee);
-                    let results: Vec<Ty> = module.signatures[signature.index()]
-                        .results
-                        .iter()
-                        .map(|r| r.ty())
-                        .collect();
-                    let child = |g: FuncId| (rows[&g.index()].ty, shapes[&g.index()].area);
-                    let row = row::declare(
-                        module,
-                        &recipes,
-                        &form.body,
-                        &form.shape,
-                        &child,
-                        format!("$hirsel.returnable.frame.f{}", id.0),
-                    );
-                    root_bodies.push((
-                        Function {
-                            instance,
-                            signature,
-                            body: Some(built(
-                                &mut moved,
-                                id,
-                                build(
-                                    &mut module.pointees,
-                                    &form.body,
-                                    &form.shape,
-                                    &row,
-                                    true,
-                                    &results,
-                                    &calls,
-                                ),
-                            )),
-                            versioned,
-                            cold,
-                            pack_export,
-                        },
-                        ContentHash::of_parts(
-                            "hirsel.returnable.root.v1",
-                            [identity.0.as_slice(), callee.0.as_slice()],
-                        ),
-                    ));
-                    ids.push(id);
-                }
-                if let [checked, free] = ids[..] {
-                    selecting.push((checked, free));
-                }
-                entries.insert(key, ids[0]);
-                ids[0]
-            }
-        };
-        rewrites.push((spawn.function, spawn.reference, id));
     }
     for (id, body) in bodies {
         module.functions[id.index()].body = Some(body);

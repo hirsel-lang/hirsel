@@ -130,6 +130,25 @@ pub fn specialized_module(m: &Module) -> R {
     specialized_unit(m, &crate::extent::ViewImports::new())
 }
 
+/// Verify a batch of candidate bodies against `m`, sharing one layout table.
+/// Returns the indices of bodies that failed well-formedness.
+pub(crate) fn check_bodies<'a>(
+    m: &Module,
+    bodies: impl IntoIterator<Item = (SigId, &'a Body)>,
+) -> Vec<usize> {
+    let budget = DecodeBudget::built();
+    let debit = budget.debit();
+    let layout_scratch = debit.scratch();
+    let mut layouts = own_names::Layouts::new(m, &layout_scratch);
+    let mut failed = Vec::new();
+    for (idx, (sig, body)) in bodies.into_iter().enumerate() {
+        if body_with_layouts(m, &m.signatures[sig.index()], body, &mut layouts, &debit).is_err() {
+            failed.push(idx);
+        }
+    }
+    failed
+}
+
 /// Recheck a separately emitted unit against its resolved dependency contracts.
 pub fn specialized_unit(m: &Module, imported: &crate::extent::ViewImports) -> R {
     #[cfg(test)]

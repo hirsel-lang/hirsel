@@ -204,7 +204,8 @@ pub(crate) fn slot_conflicts(
     slots: &[usize],
 ) -> Vec<Vec<bool>> {
     let from = provenance(b, signatures);
-    let escapes = escaping(b, signatures, &from, Loans::Scoped, 0);
+    let mut escapes = escaping(b, signatures, &from, Loans::Scoped, 0);
+    preserve_fills(b, signatures, &from, &mut escapes);
     let anchored = anchored_views(b, signatures, &from);
     let ranges = needed_ranges(b, &from, slots);
     let open: Vec<bool> = slots.iter().map(|&s| !escapes[s] && !anchored[s]).collect();
