@@ -113,6 +113,65 @@ impl Rows {
     }
 }
 
+/// Unit-local work for a join. Keep the hashes with the immutable module
+/// they describe so preparation can run independently in any order.
+pub struct PreparedUnit<'a> {
+    identity: &'a Identity,
+    module: Cow<'a, Module>,
+    root_function: FuncId,
+    abi: Vec<ContentHash>,
+    symbols: Vec<ContentHash>,
+}
+
+impl<'a> PreparedUnit<'a> {
+    pub fn new(
+        identity: &'a Identity,
+        module: Cow<'a, Module>,
+        root_function: FuncId,
+        cache: &mut normal::AbiClosureCache,
+    ) -> Self {
+        let abi = cache.hashes(&module);
+        let mut symbols = Vec::with_capacity(module.functions.len());
+        let mut unit_closures = vec![[None::<ContentHash>; 4]; module.types.len()];
+        for (i, function) in module.functions.iter().enumerate() {
+            let f = FuncId(i as u32);
+            let digest = module.code_variants.get(&f).copied().unwrap_or_else(|| {
+                if f == root_function {
+                    identity.digest()
+                } else {
+                    let key = &module.instances[function.instance.index()];
+                    Identity {
+                        definition: key.definition.clone(),
+                        dictionaries: key.dictionaries.clone(),
+                        closures: key
+                            .arguments
+                            .iter()
+                            .enumerate()
+                            .map(|(arg_idx, &t)| {
+                                let kind = module.instance_arg_closure_kind(key, arg_idx);
+                                if kind == ClosureKind::Abi {
+                                    return abi[t.index()];
+                                }
+                                *unit_closures[t.index()][kind.index()]
+                                    .get_or_insert_with(|| module.closure_hash(t, kind))
+                            })
+                            .collect(),
+                    }
+                    .digest()
+                }
+            });
+            symbols.push(digest);
+        }
+        Self {
+            identity,
+            module,
+            root_function,
+            abi,
+            symbols,
+        }
+    }
+}
+
 /// A join in progress. Each added unit resolves its tables against the rows
 /// joined so far and gives up its bodies, and nothing of it is kept: a caller
 /// that makes its units one at a time holds one unit beside the joined module.
@@ -158,13 +217,25 @@ impl<'e> Join<'e> {
     pub fn add(
         &mut self,
         identity: &Identity,
-        mut module: Cow<'_, Module>,
+        module: Cow<'_, Module>,
         root_function: FuncId,
     ) -> Result<(), String> {
+        let unit = PreparedUnit::new(identity, module, root_function, &mut self.abi);
+        self.add_prepared(unit)
+    }
+
+    /// Resolve a prepared unit against all earlier units in link order.
+    pub fn add_prepared(&mut self, unit: PreparedUnit<'_>) -> Result<(), String> {
+        let PreparedUnit {
+            identity,
+            mut module,
+            root_function,
+            abi,
+            symbols,
+        } = unit;
         let out = &mut self.out;
         let mut map = Remap::default();
         let mut merge_hooks = Vec::new();
-        let abi = self.abi.hashes(&module);
         for (i, shape) in module.types.iter().enumerate() {
             let digest = abi[i];
             let (row, fresh) = intern_shape(
@@ -428,35 +499,9 @@ impl<'e> Join<'e> {
                 })
             })
             .collect();
-        let mut unit_closures = vec![[None::<ContentHash>; 4]; module.types.len()];
-        for (i, function) in module.functions.iter().enumerate() {
+        for (i, (function, digest)) in module.functions.iter().zip(symbols).enumerate() {
             let f = FuncId(i as u32);
             let instance = instance_ids[function.instance.index()];
-            let digest = module.code_variants.get(&f).copied().unwrap_or_else(|| {
-                if f == root_function {
-                    identity.digest()
-                } else {
-                    let key = &module.instances[function.instance.index()];
-                    Identity {
-                        definition: key.definition.clone(),
-                        dictionaries: key.dictionaries.clone(),
-                        closures: key
-                            .arguments
-                            .iter()
-                            .enumerate()
-                            .map(|(arg_idx, &t)| {
-                                let kind = module.instance_arg_closure_kind(key, arg_idx);
-                                if kind == ClosureKind::Abi {
-                                    return abi[t.index()];
-                                }
-                                *unit_closures[t.index()][kind.index()]
-                                    .get_or_insert_with(|| module.closure_hash(t, kind))
-                            })
-                            .collect(),
-                    }
-                    .digest()
-                }
-            });
             let id = *self.functions.entry(digest).or_insert_with(|| {
                 let id = FuncId(out.functions.len() as u32);
                 out.functions.push(Function {

@@ -10,6 +10,7 @@ use hirsel_core_ids::encoding::{read_compact_prefix, write_compact};
 use hirsel_core_ids::launch::Metadata;
 use hirsel_core_ir::release_recipe::ObjectRef;
 use hirsel_core_layout::{Layout, Tag, case_of};
+use hirsel_core_materialize::{Join, PreparedUnit};
 use std::io::{self, Write};
 
 impl VerifiedRelease {
@@ -43,7 +44,7 @@ impl VerifiedRelease {
             .iter()
             .map(|(identity, address)| (identity.digest(), hirsel_core_ir::code_revision(*address)))
             .collect();
-        let mut join = hirsel_core_materialize::Join::new(&entry);
+        let mut join = Join::new(&entry);
         for (identity, unit) in export.units {
             join.add(&identity, Cow::Owned(unit.module.into_module()), FuncId(0))
                 .map_err(NativeStop::Entry)?;
@@ -177,21 +178,34 @@ pub fn evaluate_packed_describe(
             "the Describe input names a different packed assembly".into(),
         ));
     }
-    // unbounded-ok: the launcher copies already-admitted packs into a private
-    // snapshot and runs this inspector under a process memory limit.
-    let budget = limits::local_budget();
     let mut seen = BTreeSet::new();
-    let mut join = hirsel_core_materialize::Join::new(&header.entry);
+    let mut join = Join::new(&header.entry);
     let mut result = None;
+    // Keep a small number of independent ABI caches across batches. Each
+    // worker holds about a MiB of member input, rounded up to whole packs.
+    // A loose chunk has no pack size bound, so stream it one unit at a time.
+    let width = hirsel_guard::jobs().min(6);
+    let mut caches: Vec<_> = (0..width)
+        .map(|_| normal::AbiClosureCache::default())
+        .collect();
+    let mut batch = Vec::new();
+    let mut size = 0_u64;
+    const GROUP_BYTES: u64 = 1 << 20;
     for _ in 0..header.chunks {
         let ((pack, count), rest): ((Option<ObjectRef>, usize), _) = read_compact_prefix(bytes)?;
         bytes = rest;
-        let pack = pack
-            .map(|pack| {
-                let frame = describe_frame(&mut bytes, pack)?;
-                Ok::<_, NativeStop>(packed::decode_pack(frame, pack.hash, &budget.debit())?)
+        if !batch.is_empty() && (pack.is_none() || (size >= GROUP_BYTES && batch.len() == width)) {
+            join_packs(&mut batch, &mut caches, &header, &mut join, &mut result)?;
+        }
+        let mut chunk = if let Some(pack) = pack {
+            Some(DescribePack {
+                hash: pack.hash,
+                frame: describe_frame(&mut bytes, pack)?,
+                members: Vec::new(),
             })
-            .transpose()?;
+        } else {
+            None
+        };
         for _ in 0..count {
             let ((identity, values, body), rest): ((Identity, Constants, ObjectRef), _) =
                 read_compact_prefix(bytes)?;
@@ -199,23 +213,31 @@ pub fn evaluate_packed_describe(
             if !seen.insert(identity.clone()) {
                 return Err(NativeStop::Entry("duplicate Describe member".into()));
             }
-            let mut module = match &pack {
-                Some(pack) => {
-                    let index = pack.find_body(body.hash).ok_or_else(|| {
-                        NativeStop::Entry("the Describe member is absent from its pack".into())
-                    })?;
-                    pack.unpack_module(index).map_err(AdmissionError::from)?
+            if let Some(chunk) = &mut chunk {
+                chunk.members.push((identity, values, body));
+            } else {
+                let mut module = normal::assembly_module(describe_frame(&mut bytes, body)?);
+                hirsel_code_admission::bind_module_constants(&mut module, &values);
+                if identity == header.entry {
+                    result = Some(result_layout(&identity, &header.decl, &module)?);
                 }
-                None => normal::assembly_module(describe_frame(&mut bytes, body)?),
-            };
-            hirsel_code_admission::bind_module_constants(&mut module, &values);
-            if identity == header.entry {
-                result = Some(result_layout(&identity, &header.decl, &module)?);
+                join.add(&identity, Cow::Owned(module), FuncId(0))
+                    .map_err(NativeStop::Entry)?;
             }
-            join.add(&identity, Cow::Owned(module), FuncId(0))
-                .map_err(NativeStop::Entry)?;
+        }
+        if let Some(chunk) = chunk {
+            if batch.is_empty() || size >= GROUP_BYTES {
+                batch.push(Vec::new());
+                size = 0;
+            }
+            for (_, _, body) in &chunk.members {
+                size = size.saturating_add(body.len);
+            }
+            batch.last_mut().unwrap().push(chunk);
         }
     }
+    join_packs(&mut batch, &mut caches, &header, &mut join, &mut result)?;
+    drop(caches);
     if !bytes.is_empty() {
         return Err(NativeStop::Entry("trailing Describe input".into()));
     }
@@ -230,6 +252,66 @@ pub fn evaluate_packed_describe(
         &header.revisions,
         &launch,
     )
+}
+
+struct DescribePack<'a> {
+    hash: ContentHash,
+    frame: &'a [u8],
+    members: Vec<(Identity, Constants, ObjectRef)>,
+}
+
+fn join_packs(
+    batch: &mut Vec<Vec<DescribePack<'_>>>,
+    caches: &mut [normal::AbiClosureCache],
+    header: &DescribeInput,
+    join: &mut Join<'_>,
+    result: &mut Option<ResultLayout>,
+) -> Result<(), NativeStop> {
+    let tasks = batch.iter().zip(caches).collect();
+    let prepared =
+        hirsel_guard::in_order(tasks, |(group, cache)| prepare_packs(group, cache, header))?;
+    for (units, layout) in prepared {
+        if layout.is_some() {
+            *result = layout;
+        }
+        for unit in units {
+            join.add_prepared(unit).map_err(NativeStop::Entry)?;
+        }
+    }
+    batch.clear();
+    Ok(())
+}
+
+fn prepare_packs<'a>(
+    group: &'a [DescribePack<'_>],
+    cache: &mut normal::AbiClosureCache,
+    header: &DescribeInput,
+) -> Result<(Vec<PreparedUnit<'a>>, Option<ResultLayout>), NativeStop> {
+    // unbounded-ok: the launcher copies already-admitted packs into a private
+    // snapshot and runs this inspector under a process memory limit.
+    let budget = limits::local_budget();
+    let mut units = Vec::new();
+    let mut result = None;
+    for chunk in group {
+        let pack = packed::decode_pack(chunk.frame, chunk.hash, &budget.debit())?;
+        for (identity, values, body) in &chunk.members {
+            let index = pack.find_body(body.hash).ok_or_else(|| {
+                NativeStop::Entry("the Describe member is absent from its pack".into())
+            })?;
+            let mut module = pack.unpack_module(index).map_err(AdmissionError::from)?;
+            hirsel_code_admission::bind_module_constants(&mut module, values);
+            if identity == &header.entry {
+                result = Some(result_layout(identity, &header.decl, &module)?);
+            }
+            units.push(PreparedUnit::new(
+                identity,
+                Cow::Owned(module),
+                FuncId(0),
+                cache,
+            ));
+        }
+    }
+    Ok((units, result))
 }
 
 fn describe_frame<'a>(bytes: &mut &'a [u8], object: ObjectRef) -> io::Result<&'a [u8]> {
@@ -387,7 +469,8 @@ b0:
         let (callee_body, callee_annex) =
             normal::encode_with_annex(&module, FuncId(1), &positions.positions());
         module.functions[1].body = None;
-        let (entry_body, _) = normal::encode_with_annex(&module, FuncId(0), &positions.positions());
+        let (entry_body, entry_annex) =
+            normal::encode_with_annex(&module, FuncId(0), &positions.positions());
         let mut builder = normal::PackedClosureBuilder::default();
         let callee_ref = object(&callee_body.bytes);
         builder
@@ -416,13 +499,35 @@ b0:
         let values = Constants::new();
         write_compact(&mut snapshot, &header).unwrap();
         write_compact(&mut snapshot, &(None::<ObjectRef>, 1_usize)).unwrap();
-        write_compact(&mut snapshot, &(entry, &values, object(&entry_body.bytes))).unwrap();
+        write_compact(&mut snapshot, &(&entry, &values, object(&entry_body.bytes))).unwrap();
         snapshot.extend_from_slice(&entry_body.bytes);
         write_compact(&mut snapshot, &(Some(object(&pack)), 1_usize)).unwrap();
         snapshot.extend_from_slice(&pack);
-        write_compact(&mut snapshot, &(callee, &values, callee_ref)).unwrap();
+        write_compact(&mut snapshot, &(&callee, &values, callee_ref)).unwrap();
 
         let result = evaluate_packed_describe(&snapshot, header.root, header.digest).unwrap();
         assert_eq!(result.status, 37, "{:?}", result.stderr);
+
+        // Link the same two units in reverse order, both from pools.
+        let mut builder = normal::PackedClosureBuilder::default();
+        let entry_ref = object(&entry_body.bytes);
+        builder
+            .add_body(entry_ref.hash, &entry_body.bytes, &entry_annex.encode())
+            .unwrap();
+        let entry_pack = packed::compress_pack(&builder.encode()).unwrap();
+        snapshot.clear();
+        write_compact(&mut snapshot, &header).unwrap();
+        for (frame, id, body) in [
+            (&pack, &callee, callee_ref),
+            (&entry_pack, &entry, entry_ref),
+        ] {
+            write_compact(&mut snapshot, &(Some(object(frame)), 1_usize)).unwrap();
+            snapshot.extend_from_slice(frame);
+            write_compact(&mut snapshot, &(id, &values, body)).unwrap();
+        }
+        let pooled = evaluate_packed_describe(&snapshot, header.root, header.digest).unwrap();
+        assert_eq!(pooled.status, result.status);
+        assert_eq!(pooled.stdout, result.stdout);
+        assert_eq!(pooled.stderr, result.stderr);
     }
 }
