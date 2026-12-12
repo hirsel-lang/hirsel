@@ -800,3 +800,419 @@ fn directory_idle_foreground_read_write_cycles(
     std.dir.remove_all(d, parent_name) ?=> Io
     Ok(())
 }
+
+fn cold_open_s1_blob_value(key: u64) -> Bytes {
+    let mut value: Bytes = list.with_capacity(1600)
+    list.fill(mut value, 1600, 83u8)
+    list.set_word_le(mut value, 0, key)
+    list.set_word_le(mut value, 1592, key + 17)
+    take value
+}
+
+fn cold_open_large_pack_scan_bytes(
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+    count: u64,
+) -> Result[(u64, u64), Error] waits {
+    let mut options = csim_publication_options()
+    options.pack_bytes = 1048576
+    options.checkpoint_bytes = 8388608
+    options.resident_limit = 16777216
+    let (
+        root,
+        server,
+    ) = sim_disk_mount_port(
+        tasks,
+        c,
+        std.sim.fs.new(),
+        std.sim.world.plan(5538),
+        2097152,
+        CSIM_ROOM,
+        None,
+    )
+    let dir = csim_publication_set_up(root, "store")?
+    let mut db = open_funded(tasks, dir, c, r, options)?
+    let rows = cold_open_fixture(mut db, count)?
+    close(take db)?
+    let (_, record) = read_page_manifest_file(dir)?
+    let mut pack_bytes = 0u64
+    for seq in 1u64 .. record.next_pack {
+        let path = failure_result_from_rep(manifest.paged_pack_path(seq))?
+        match host.stat(dir, path) {
+            Ok(file) => {
+                pack_bytes += file.size
+            },
+            Error(NotFound) => (),
+            Error(e) => return Error(Io(e)),
+        }
+    }
+    drop(take dir)
+    let image = sim_disk_unmount(take root, take server)
+    let (
+        send,
+        recv,
+    ): (Sender[List[std.sim.fs.IoEvent]], Receiver[List[std.sim.fs.IoEvent]]) = channel.new(1)
+    let (
+        fresh,
+        worker,
+    ) = sim_disk_mount_port(
+        tasks,
+        c,
+        take image,
+        std.sim.world.plan(5539),
+        2097152,
+        CSIM_ROOM,
+        Some(IoOrder(take send)),
+    )
+    let directory = host.open_dir(fresh, "store") ?=> Io
+    options.create = false
+    let reopened = open_funded(tasks, directory, c, r, options)?
+    let rd = reader(reopened)?
+    let snap = snapshot(reopened)
+    let mut cursor = scan(rd, snap, rows, Included(0u64), Excluded(1u64))?
+    let first = next(rd, mut cursor)?
+    if first != Some((0u64, cold_open_value(0u64))) || next(rd, mut cursor)? != None {
+        fail("large pack scan returned wrong first row")
+    }
+    host.sync_dir(fresh) ?=> Io
+    close(take reopened)?
+    drop(take directory)
+    let _ = sim_disk_unmount(take fresh, take worker)
+    let trace = result.unwrap(channel.receive(recv))
+    let mut read_bytes = 0u64
+    for event in trace {
+        match event {
+            FileRead(_, _, bytes_read) => {
+                read_bytes += bytes_read
+            },
+            DirectorySynced(0, _) => return Ok((pack_bytes, read_bytes)),
+            _ => (),
+        }
+    }
+    Error(Missing("large pack scan read measurement boundary"))
+}
+
+// 5538 Store S1+S2 regression law:
+// (a) multi-page + multi-BLOB checkpoint scan reuses cached index/pack state without per-frame open/read churn;
+// (b) read-cache promotion serves a second scan + point lookups on a fresh Reader with 0 pack reads;
+// (c) clean zero-tail reopen skips redundant sync_dir barriers and leaks 0 pack/index FDs on scan/idle/close;
+// (d) large packs (> 512 KiB) preserve k <= 0.10 cold read scaling.
+@test
+fn directory_cold_open_checkpoint_reader_cache_and_fd_bounds(
+    d: Dir,
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+) -> Result[(), Error] waits {
+    // Parts (a), (b), and S2 clean-reopen sync_dir gating on simulated disk with IoOrder tracing.
+    let mut options = csim_publication_options()
+    options.pack_bytes = 262144
+    options.checkpoint_bytes = 8388608
+    options.resident_limit = 16777216
+    let (
+        root,
+        server,
+    ) = sim_disk_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(5540), CSIM_ROOM)
+    let dir = csim_publication_set_up(root, "store")?
+    let mut db = open_funded(tasks, dir, c, r, options)?
+    let (
+        rows,
+        blobs,
+    ) = bind_declaration(
+        mut db,
+        Migrate,
+        fn(mut decl) -> Result[(Table[u64, Bytes], Table[u64, Bytes]), Error] {
+            let mut r_tbl = declare_table_with(
+                mut decl,
+                "rows",
+                std.codec.key_u64(),
+                std.codec.of_bytes(),
+            )?
+            let mut b_tbl = declare_table_with(
+                mut decl,
+                "blobs",
+                std.codec.key_u64(),
+                std.codec.of_bytes(),
+            )?
+            let t1 = finish(mut decl, take r_tbl)?
+            let t2 = finish(mut decl, take b_tbl)?
+            Ok((take t1, take t2))
+        },
+    )?
+    for batch in 0u64 .. 8u64 {
+        let Committed(
+            _,
+        ) = run(
+            mut db,
+            None,
+            (copy_env(rows), copy_env(blobs), copy_env(batch)),
+            fn(mut tx, env) -> Result[(), Error] {
+                for key in env.2 * 16 .. (env.2 + 1) * 16 {
+                    put(mut tx, env.0, key, cold_open_value(key))?
+                }
+                for key in env.2 * 8 .. (env.2 + 1) * 8 {
+                    put(mut tx, env.1, key, cold_open_s1_blob_value(key))?
+                }
+                Ok(())
+            },
+        )? else {
+            fail("S1/S2 law fixture refused its rows")
+        }
+    }
+    let _ = checkpoint(mut db)?
+    close(take db)?
+    drop(take dir)
+    let image = sim_disk_unmount(take root, take server)
+
+    let (
+        send,
+        recv,
+    ): (Sender[List[std.sim.fs.IoEvent]], Receiver[List[std.sim.fs.IoEvent]]) = channel.new(1)
+    let (
+        fresh,
+        worker,
+    ) = sim_disk_mount_with(
+        tasks,
+        c,
+        take image,
+        std.sim.world.plan(5541),
+        CSIM_ROOM,
+        Some(IoOrder(take send)),
+    )
+    let directory = host.open_dir(fresh, "store") ?=> Io
+    options.create = false
+    let reopened = open_funded(tasks, directory, c, r, options)?
+    if !has_lazy_checkpoint(reopened) {
+        fail("S1/S2 law: clean reopen did not stay lazy")
+    }
+    // Phase 0 -> 1 boundary: end of store.open.
+    host.sync_dir(fresh) ?=> Io
+
+    // Scan #1: read all 128 rows (~15 cold pages) and all 64 external BLOBs (~64 cold BLOB frames).
+    let rd1 = reader(reopened)?
+    let snap1 = snapshot(reopened)
+    let mut rcur1 = scan(rd1, snap1, rows, Unbounded, Unbounded)?
+    let mut row_seen1 = 0u64
+    while let Some((k, v)) = next(rd1, mut rcur1)? forever {
+        if k != row_seen1 || v != cold_open_value(k) {
+            fail("S1/S2 law: scan 1 row mismatch at \(k)")
+        }
+        row_seen1 += 1
+    }
+    let mut bcur1 = scan(rd1, snap1, blobs, Unbounded, Unbounded)?
+    let mut blob_seen1 = 0u64
+    while let Some((k, v)) = next(rd1, mut bcur1)? forever {
+        if k != blob_seen1 || v != cold_open_s1_blob_value(k) {
+            fail("S1/S2 law: scan 1 blob mismatch at \(k)")
+        }
+        blob_seen1 += 1
+    }
+    if row_seen1 != 128u64 || blob_seen1 != 64u64 {
+        fail("S1/S2 law: scan 1 saw \(row_seen1) rows and \(blob_seen1) blobs")
+    }
+    // Phase 1 -> 2 boundary: end of cold scan #1.
+    host.sync_dir(fresh) ?=> Io
+
+    // Scan #2 + point gets on a fresh Reader: must hit promoted read cache with 0 FileRead events.
+    let rd2 = reader(reopened)?
+    let snap2 = snapshot(reopened)
+    let mut rcur2 = scan(rd2, snap2, rows, Unbounded, Unbounded)?
+    let mut row_seen2 = 0u64
+    while let Some((k, v)) = next(rd2, mut rcur2)? forever {
+        if k != row_seen2 || v != cold_open_value(k) {
+            fail("S1/S2 law: scan 2 row mismatch at \(k)")
+        }
+        row_seen2 += 1
+    }
+    let mut bcur2 = scan(rd2, snap2, blobs, Unbounded, Unbounded)?
+    let mut blob_seen2 = 0u64
+    while let Some((k, v)) = next(rd2, mut bcur2)? forever {
+        if k != blob_seen2 || v != cold_open_s1_blob_value(k) {
+            fail("S1/S2 law: scan 2 blob mismatch at \(k)")
+        }
+        blob_seen2 += 1
+    }
+    if get(rd2, snap2, rows, 0u64)? != Some(cold_open_value(0u64))
+        || get(rd2, snap2, rows, 127u64)? != Some(cold_open_value(127u64))
+        || get(rd2, snap2, blobs, 0u64)? != Some(cold_open_s1_blob_value(0u64))
+        || get(rd2, snap2, blobs, 63u64)? != Some(cold_open_s1_blob_value(63u64)) {
+        fail("S1/S2 law: cached point lookups failed")
+    }
+    if row_seen2 != 128u64 || blob_seen2 != 64u64 {
+        fail("S1/S2 law: scan 2 saw \(row_seen2) rows and \(blob_seen2) blobs")
+    }
+    // Phase 2 -> 3 boundary: end of cached scan #2 + point gets.
+    host.sync_dir(fresh) ?=> Io
+
+    close(take reopened)?
+    drop(take directory)
+    let _ = sim_disk_unmount(take fresh, take worker)
+    let trace = result.unwrap(channel.receive(recv))
+    let mut phase = 0u64
+    let mut open_store_sync_dirs = 0u64
+    let mut scan1_reads = 0u64
+    let mut scan2_reads = 0u64
+    for event in trace {
+        match event {
+            DirectorySynced(0, _) => {
+                phase += 1
+            },
+            DirectorySynced(_, _) => {
+                if phase == 0 {
+                    open_store_sync_dirs += 1
+                }
+            },
+            FileRead(_, _, _) => {
+                if phase == 1 {
+                    scan1_reads += 1
+                } else if phase == 2 {
+                    scan2_reads += 1
+                }
+            },
+            _ => (),
+        }
+    }
+    if phase < 3u64 {
+        fail("S1/S2 law: missing phase boundaries (\(phase))")
+    }
+    // Clean zero-tail reopen skips both redundant open sync_dir barriers (leaving only new journal segment creation).
+    if open_store_sync_dirs > 1u64 {
+        fail(
+            "S2: clean zero-tail reopen performed \(open_store_sync_dirs) store sync_dir ops (expected <= 1)",
+        )
+    }
+    // ~80 cold frames (pages + BLOBs) must coalesce via bulk p-12 + pack buffers into <= 25 FileReads.
+    if scan1_reads == 0u64 || scan1_reads > 25u64 {
+        fail(
+            "S1: cold scan 1 performed \(scan1_reads) FileReads across ~80 frames (expected 1..=25)",
+        )
+    }
+    // Promoted read cache must serve scan 2 + point lookups with 0 disk FileReads.
+    if scan2_reads != 0u64 {
+        fail("S1: second scan + point lookups performed \(scan2_reads) FileReads (expected 0)")
+    }
+
+    // Part (c): verify 0 leaked pack/index FDs after active cold scan and 0 Store FDs when idle.
+    let mut parent_name = string.with_capacity(64)
+    let backing = std.dir.create_temp(d, mut parent_name) ?=> Io
+    let counts = latest.new(arc.new((0u64, 0u64)))
+    let (proxy_root, port) = provide.dir(bytes 2097152u64)
+    let proxy_task = task.spawn(
+        tasks,
+        bytes 16777216u64,
+        FdCountProxy(backing, port: take port, counts: latest.handle(counts)),
+        fd_count_proxy_run,
+    )
+    std.dir.create_dir(proxy_root, "sess") ?=> Io
+    let opening = writer_opening(Directory, 67108864u64, default_settings())
+    let seed_dir = host.open_dir(backing, "sess") ?=> Io
+    let mut seed_db = open(tasks, seed_dir, c, r, opening)?
+    let store_id = identity(seed_db)
+    let (
+        srows,
+        sblobs,
+    ) = bind_declaration(
+        mut seed_db,
+        Migrate,
+        fn(mut decl) -> Result[(Table[u64, Bytes], Table[u64, Bytes]), Error] {
+            let mut r_tbl = declare_table_with(
+                mut decl,
+                "rows",
+                std.codec.key_u64(),
+                std.codec.of_bytes(),
+            )?
+            let mut b_tbl = declare_table_with(
+                mut decl,
+                "blobs",
+                std.codec.key_u64(),
+                std.codec.of_bytes(),
+            )?
+            let t1 = finish(mut decl, take r_tbl)?
+            let t2 = finish(mut decl, take b_tbl)?
+            Ok((take t1, take t2))
+        },
+    )?
+    for batch in 0u64 .. 4u64 {
+        let Committed(
+            _,
+        ) = run(
+            mut seed_db,
+            None,
+            (copy_env(srows), copy_env(sblobs), copy_env(batch)),
+            fn(mut tx, env) -> Result[(), Error] {
+                for key in env.2 * 16 .. (env.2 + 1) * 16 {
+                    put(mut tx, env.0, key, cold_open_value(key))?
+                }
+                for key in env.2 * 8 .. (env.2 + 1) * 8 {
+                    put(mut tx, env.1, key, cold_open_s1_blob_value(key))?
+                }
+                Ok(())
+            },
+        )? else {
+            fail("S1 FD law seed failed")
+        }
+    }
+    let _ = checkpoint(mut seed_db)?
+    close(take seed_db)?
+
+    let cold_idle = idle_from_opening(Subdir(proxy_root, string.from("sess")), store_id, opening)?
+    let mut session = directory_session_idle(take cold_idle)
+    read_directory_session(
+        mut session,
+        tasks,
+        c,
+        r,
+        scoped fn(rd: Reader, snap: Snapshot) -> Result[(), Error] waits {
+            let mut rc = scan(rd, snap, srows, Unbounded, Unbounded)?
+            let mut n = 0u64
+            while let Some(_) = next(rd, mut rc)? forever {
+                n += 1
+            }
+            let mut bc = scan(rd, snap, sblobs, Unbounded, Unbounded)?
+            let mut nb = 0u64
+            while let Some(_) = next(rd, mut bc)? forever {
+                nb += 1
+            }
+            if n != 64u64 || nb != 32u64 {
+                fail("S1 FD law read wrong counts: \(n), \(nb)")
+            }
+            Ok(())
+        },
+    )?
+    host.sync_dir(proxy_root) ?=> Io
+    let after_scan = latest.read(counts)
+    if after_scan.0 != 3u64 || after_scan.1 != 1u64 {
+        fail(
+            "S1 FD law: expected 3 Store files and 1 dir after cold scan, got \(after_scan.0) files and \(after_scan.1) dirs",
+        )
+    }
+    deactivate_directory_session(mut session)?
+    host.sync_dir(proxy_root) ?=> Io
+    let after_idle = latest.read(counts)
+    if after_idle.0 != 0u64 || after_idle.1 != 1u64 {
+        fail(
+            "S1 FD law: expected 0 files and 1 dir while idle, got \(after_idle.0) files and \(after_idle.1) dirs",
+        )
+    }
+    close_directory_session(take session)?
+    drop(take proxy_root)
+    let _ = task.join(take proxy_task)
+    std.dir.remove_all(d, parent_name) ?=> Io
+
+    // Part (d): verify k <= 0.10 cold read scaling on large packs (> 512 KiB).
+    let (small, small_read) = cold_open_large_pack_scan_bytes(tasks, c, r, 1024)?
+    let (large, large_read) = cold_open_large_pack_scan_bytes(tasks, c, r, 8192)?
+    let read_ratio: f64 = float.from_int(large_read) / float.from_int(small_read)
+    let size_ratio: f64 = float.from_int(large) / float.from_int(small)
+    if small_read == 0
+        || large_read == 0
+        || large < 4 * small
+        || large_read * 10 > large
+        || float.lt(0.1 * std.float.ln(size_ratio), std.float.ln(read_ratio)) {
+        fail(
+            "S1 large-pack scan scaling read \(small_read)/\(small) and \(large_read)/\(large) bytes",
+        )
+    }
+    Ok(())
+}

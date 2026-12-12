@@ -17,7 +17,14 @@ fn plain_reader(id: StoreId, opened: u64) -> Result[Reader, Error] {
 }
 
 fn wrap_reader(take inner: read.ReaderState) -> Result[Reader, Error] {
-    match Reader(inner: take inner, hydrated: None, retiring: None, app: false, domain: 0) {
+    match Reader(
+        inner: take inner,
+        hydrated: None,
+        lazy_cache: None,
+        retiring: None,
+        app: false,
+        domain: 0,
+    ) {
         Ok(take opened_reader) => Ok(take opened_reader),
         Error((problem, _)) => Error(Full(Allocation(problem))),
     }
@@ -178,6 +185,7 @@ pub fn table_identity[K, V](t: Table[K, V]) -> (StoreId, u32) {
 pub opaque resource type Reader: send {
     inner: read.ReaderState,
     hydrated: Option[Latest[Map[u64, Arc[page_layout.Page]]]],
+    lazy_cache: Option[Latest[pages.CheckpointReadCache]],
     retiring: Option[Sender[()]],
     app: bool,
     domain: u64
@@ -202,6 +210,7 @@ pub fn reader(db: Db) -> Result[Reader, Error] waits {
     )?
     if let Some(disk) = view db.disk {
         r.hydrated = Some(latest.handle(disk.hydrated_holders))
+        r.lazy_cache = Some(latest.handle(disk.lazy_read_cache))
         if let Some(leases) = view disk.leases {
             let sender = object_sender_clone(disk)
             read.witness_holder(mut r.inner, db.clock, leases.floor, sender)
@@ -545,23 +554,31 @@ fn count_span(
         return match edge {
             ColdPage(
                 child,
-            ) => failure_result_from_rep(manifest.checkpoint_count(
+            ) => failure_result_from_rep(manifest.checkpoint_count_cached(
                 snapshot_checkpoint_dir(s)?,
                 backing,
                 child,
                 start,
                 take end,
                 fields.rows,
+                match view r.lazy_cache {
+                    Some(slot) => Some(latest.handle(slot)),
+                    None => None,
+                },
             )),
             HotPage(
                 child,
-            ) => failure_result_from_rep(manifest.checkpoint_mixed_count(
+            ) => failure_result_from_rep(manifest.checkpoint_mixed_count_cached(
                 snapshot_checkpoint_dir(s)?,
                 backing,
                 child,
                 start,
                 take end,
                 fields.rows,
+                match view r.lazy_cache {
+                    Some(slot) => Some(latest.handle(slot)),
+                    None => None,
+                },
             )),
         }
     }
@@ -746,10 +763,14 @@ pub fn next[K, V](r: Reader, mut rows: Rows[K, V]) -> Result[Option[(K, V)], Err
         let d = snapshot_checkpoint_dir(rows.capture)?
         let leading = failure_result_from_rep(catalog.prefix(rows.raw.source))?
         if let None = view rows.raw.checkpoint {
+            let lazy_slot: Option[Latest[pages.CheckpointReadCache]] = match view r.lazy_cache {
+                Some(slot) => Some(latest.handle(slot)),
+                None => None,
+            }
             rows
                 .raw
                 .checkpoint = Some(
-                failure_result_from_rep(manifest.checkpoint_cursor(
+                failure_result_from_rep(manifest.checkpoint_cursor_cached(
                     d,
                     tree,
                     rows.capture.roots.collections.root,
@@ -757,6 +778,7 @@ pub fn next[K, V](r: Reader, mut rows: Rows[K, V]) -> Result[Option[(K, V)], Err
                     rows.raw.low,
                     rows.raw.high,
                     rows.raw.reverse,
+                    take lazy_slot,
                 ))?,
             )
         }
@@ -770,14 +792,17 @@ pub fn next[K, V](r: Reader, mut rows: Rows[K, V]) -> Result[Option[(K, V)], Err
                 let decoded = decode_snapshot_next(r, rows.capture, rows.decoder, key, raw)
                 if let Error(problem) = view decoded {
                     rows.raw.fault = Some(clone(problem))
+                    rows.raw.checkpoint = None
                 }
                 return Ok(Some((take decoded)?))
             },
             Ok(None) => {
+                rows.raw.checkpoint = None
                 rows.raw.done = true
                 return Ok(None)
             },
             Error(take problem) => {
+                rows.raw.checkpoint = None
                 rows.raw.fault = Some(clone(problem))
                 return Error(take problem)
             },
@@ -1818,14 +1843,21 @@ fn snapshot_point[R](
                 }
             }
             let inner = list.slice(logical, 4, list.len(logical))
+            let lazy_slot: Option[Latest[pages.CheckpointReadCache]] = match view r.lazy_cache {
+                Some(slot) => Some(latest.handle(slot)),
+                None => None,
+            }
             match edge {
                 ColdPage(child) => {
-                    let row = failure_result_from_rep(manifest.checkpoint_collection_child_row(
-                        snapshot_checkpoint_dir(s)?,
-                        tree,
-                        child,
-                        inner,
-                    ))?
+                    let row = failure_result_from_rep(
+                        manifest.checkpoint_collection_child_row_cached(
+                            snapshot_checkpoint_dir(s)?,
+                            tree,
+                            child,
+                            inner,
+                            take lazy_slot,
+                        ),
+                    )?
                     return match row {
                         Some(data) => decode_row(Some(view data)),
                         None => decode_row(None),
@@ -1837,22 +1869,26 @@ fn snapshot_point[R](
                         Ok(Some((leaf, slot))) => match page_inline.read_row(leaf, slot) {
                             Some(ResidentValue(data)) => decode_row(Some(data)),
                             Some(ExternalValue(body)) => {
-                                let data = failure_result_from_rep(manifest.checkpoint_blob_row(
-                                    snapshot_checkpoint_dir(s)?,
-                                    tree,
-                                    body,
-                                ))?
+                                let data = failure_result_from_rep(
+                                    manifest.checkpoint_blob_row_cached(
+                                        snapshot_checkpoint_dir(s)?,
+                                        tree,
+                                        body,
+                                        take lazy_slot,
+                                    ),
+                                )?
                                 decode_row(Some(view data))
                             },
                             None => decode_row(None),
                         },
                         Error(child) => {
                             let row = failure_result_from_rep(
-                                manifest.checkpoint_collection_child_row(
+                                manifest.checkpoint_collection_child_row_cached(
                                     snapshot_checkpoint_dir(s)?,
                                     tree,
                                     child,
                                     inner,
+                                    take lazy_slot,
                                 ),
                             )?
                             match row {
@@ -1864,10 +1900,15 @@ fn snapshot_point[R](
                 },
             }
         }
-        let row = failure_result_from_rep(manifest.checkpoint_collection_row(
+        let lazy_slot: Option[Latest[pages.CheckpointReadCache]] = match view r.lazy_cache {
+            Some(slot) => Some(latest.handle(slot)),
+            None => None,
+        }
+        let row = failure_result_from_rep(manifest.checkpoint_collection_row_cached(
             snapshot_checkpoint_dir(s)?,
             tree,
             logical,
+            take lazy_slot,
         ))?
         return match row {
             Some(data) => decode_row(Some(view data)),

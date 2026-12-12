@@ -14,6 +14,231 @@ pub type CheckpointCache: shareable + send {
     nodes: List[CheckpointCacheNode]
 }
 
+// Bounded decoded checkpoint read cache shared across readers and cold misses
+// of one immutable lazy checkpoint generation. Holds zero file handles.
+pub const CHECKPOINT_READ_CACHE_MAX_BYTES: u64 = 4194304
+
+pub type CheckpointReadCache: shareable + send {
+    store: types.StoreKey,
+    index: page_layout.CheckpointRoot,
+    size: u64,
+    frames: page_layout.CheckpointExtent,
+    packs: page_layout.CheckpointExtent,
+    index_raw: Option[Arc[Bytes]],
+    nodes: Map[u64, Arc[CheckpointCacheNode]],
+    pages: Map[u64, Arc[page_layout.Page]],
+    blobs: Map[u64, Arc[Bytes]],
+    cached_bytes: u64
+}
+
+pub fn empty_checkpoint_read_cache() -> CheckpointReadCache {
+    let zero_extent = page_layout.CheckpointExtent(offset: 0, width: 0, digest: [0; 32])
+    CheckpointReadCache(
+        store: types.StoreKey(hi: 0, lo: 0),
+        index: page_layout.CheckpointRoot(pack: 0, node: zero_extent),
+        size: 0,
+        frames: zero_extent,
+        packs: zero_extent,
+        index_raw: None,
+        nodes: map.new(),
+        pages: map.new(),
+        blobs: map.new(),
+        cached_bytes: 0,
+    )
+}
+
+pub fn checkpoint_read_cache_matches(
+    cache: CheckpointReadCache,
+    store: types.StoreKey,
+    index: page_layout.CheckpointRoot,
+) -> bool {
+    cache.index.pack != 0
+        && types.same(cache.store.hi, cache.store.lo, store.hi, store.lo)
+        && cache.index == index
+}
+
+pub fn seed_checkpoint_read_cache(
+    store: types.StoreKey,
+    index: page_layout.CheckpointRoot,
+    initial: CheckpointCache,
+) -> CheckpointReadCache {
+    let mut nodes: Map[u64, Arc[CheckpointCacheNode]] = map.new()
+    let mut total_bytes = 0u64
+    if let Ok(()) = map.try_reserve(mut nodes, list.len(initial.nodes)) {
+        for node in initial.nodes {
+            let charge = list.len(node.raw)
+            if total_bytes + charge > CHECKPOINT_READ_CACHE_MAX_BYTES {
+                break
+            }
+            if let Ok(take copied) = types.copied(node.raw) {
+                map.insert(
+                    mut nodes,
+                    node.offset,
+                    arc
+                        .new(CheckpointCacheNode(
+                        offset: node.offset,
+                        raw: take copied,
+                        level: node.level,
+                        count: node.count,
+                        stride: node.stride,
+                    )),
+                )
+                total_bytes += charge
+            }
+        }
+    }
+    CheckpointReadCache(
+        store,
+        index,
+        size: initial.size,
+        frames: initial.frames,
+        packs: initial.packs,
+        index_raw: None,
+        nodes: take nodes,
+        pages: map.new(),
+        blobs: map.new(),
+        cached_bytes: total_bytes,
+    )
+}
+
+pub fn publish_checkpoint_read_cache(
+    slot: Latest[CheckpointReadCache],
+    store: types.StoreKey,
+    index: page_layout.CheckpointRoot,
+    size: u64,
+    frames: page_layout.CheckpointExtent,
+    packs: page_layout.CheckpointExtent,
+    take index_raw: Option[Arc[Bytes]],
+    take new_nodes: Map[u64, Arc[CheckpointCacheNode]],
+    take new_pages: Map[u64, Arc[page_layout.Page]],
+    take new_blobs: Map[u64, Arc[Bytes]],
+) {
+    if option.is_none(index_raw)
+        && map.len(new_nodes) == 0
+        && map.len(new_pages) == 0
+        && map.len(new_blobs) == 0 {
+        return ()
+    }
+    let held = latest.read(slot)
+    let matched = checkpoint_read_cache_matches(held, store, index)
+    if matched
+        && held.cached_bytes >= CHECKPOINT_READ_CACHE_MAX_BYTES
+        && option.is_none(index_raw)
+        && map.len(new_nodes) == 0 {
+        return ()
+    }
+    let mut merged = if matched {
+        let mut nodes: Map[u64, Arc[CheckpointCacheNode]] = map.new()
+        if let Error(_) = map.try_reserve(mut nodes, map.len(held.nodes) + map.len(new_nodes)) {
+            return ()
+        }
+        for (offset, node) in held.nodes {
+            map.insert(mut nodes, offset, arc.share(node))
+        }
+        let mut cached_pages: Map[u64, Arc[page_layout.Page]] = map.new()
+        if let Error(
+            _,
+        ) = map.try_reserve(mut cached_pages, map.len(held.pages) + map.len(new_pages)) {
+            return ()
+        }
+        for (stamp, page) in held.pages {
+            map.insert(mut cached_pages, stamp, arc.share(page))
+        }
+        let mut blobs: Map[u64, Arc[Bytes]] = map.new()
+        if let Error(_) = map.try_reserve(mut blobs, map.len(held.blobs) + map.len(new_blobs)) {
+            return ()
+        }
+        for (stamp, raw) in held.blobs {
+            map.insert(mut blobs, stamp, arc.share(raw))
+        }
+        let held_raw = match view held.index_raw {
+            Some(raw) => Some(arc.share(raw)),
+            None => None,
+        }
+        CheckpointReadCache(
+            store,
+            index,
+            size: held.size,
+            frames: held.frames,
+            packs: held.packs,
+            index_raw: take held_raw,
+            nodes: take nodes,
+            pages: take cached_pages,
+            blobs: take blobs,
+            cached_bytes: held.cached_bytes,
+        )
+    } else {
+        CheckpointReadCache(
+            store,
+            index,
+            size,
+            frames,
+            packs,
+            index_raw: None,
+            nodes: map.new(),
+            pages: map.new(),
+            blobs: map.new(),
+            cached_bytes: 0,
+        )
+    }
+    let mut changed = !matched
+    if let Some(take raw) = take index_raw {
+        if option.is_none(merged.index_raw) {
+            let charge = list.len(raw)
+            if charge <= 262144 && merged.cached_bytes + charge <= CHECKPOINT_READ_CACHE_MAX_BYTES {
+                merged.index_raw = Some(take raw)
+                merged.cached_bytes += charge
+                changed = true
+            }
+        }
+    }
+    for (offset, node) in new_nodes {
+        if map.contains(merged.nodes, offset) {
+            continue
+        }
+        let charge = list.len(node.raw)
+        if merged.cached_bytes + charge > CHECKPOINT_READ_CACHE_MAX_BYTES {
+            break
+        }
+        if let Ok(()) = map.try_reserve(mut merged.nodes, 1) {
+            map.insert(mut merged.nodes, offset, arc.share(node))
+            merged.cached_bytes += charge
+            changed = true
+        }
+    }
+    for (stamp, page) in new_pages {
+        if map.contains(merged.pages, stamp) {
+            continue
+        }
+        let charge = page_layout.sealed_size(page_layout.image_of(page))
+        if merged.cached_bytes + charge > CHECKPOINT_READ_CACHE_MAX_BYTES {
+            break
+        }
+        if let Ok(()) = map.try_reserve(mut merged.pages, 1) {
+            map.insert(mut merged.pages, stamp, arc.share(page))
+            merged.cached_bytes += charge
+            changed = true
+        }
+    }
+    for (stamp, blob) in new_blobs {
+        if map.contains(merged.blobs, stamp) {
+            continue
+        }
+        let charge = list.len(blob)
+        if charge > 262144 || merged.cached_bytes + charge > CHECKPOINT_READ_CACHE_MAX_BYTES {
+            continue
+        }
+        if let Ok(()) = map.try_reserve(mut merged.blobs, 1) {
+            map.insert(mut merged.blobs, stamp, arc.share(blob))
+            merged.cached_bytes += charge
+            changed = true
+        }
+    }
+    if changed {
+        latest.publish(slot, arc.new(take merged))
+    }
+}
+
 /// Refcounted lease token shared by every DirectoryTree of one lazy open.
 /// When DiskState holds the unique Arc, no live Snapshot references its packs.
 pub type LazyCheckpointLease: shareable + send {

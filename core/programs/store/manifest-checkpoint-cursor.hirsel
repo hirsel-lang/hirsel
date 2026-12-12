@@ -9,13 +9,19 @@ type CheckpointPosition: send {
 
 pub opaque type CheckpointCursor: send {
     tree: pages.DirectoryTree,
-    index: Option[HostFile],
+    reader: Option[CheckpointReader],
+    cache_slot: Option[Latest[pages.CheckpointReadCache]],
+    local_pages: Map[u64, Arc[page_layout.Page]],
+    local_blobs: Map[u64, Arc[Bytes]],
+    dirty_frames: u64,
     path: String,
     low: Bytes,
     high: Option[Bytes],
     reverse: bool,
     positions: List[CheckpointPosition]
 }
+
+const CURSOR_PUBLISH_BATCH: u64 = 32
 
 fn push_hot_position(
     mut cursor: CheckpointCursor,
@@ -54,12 +60,95 @@ fn push_hot_position(
     Ok(())
 }
 
-fn cursor_ensure_index(d: Dir, mut cursor: CheckpointCursor) -> Result[(), types.Failure] waits {
-    if option.is_none(cursor.index) {
-        let opened = open_checkpoint_index(d, cursor.tree.store, cursor.tree.index)?
-        cursor.index = Some(take opened)
+fn cursor_cached_page(cursor: CheckpointCursor, stamp: u64) -> Option[Arc[page_layout.Page]] {
+    if let Some(hit) = map.get(cursor.local_pages, stamp) {
+        return Some(arc.share(hit))
+    }
+    if let Some(slot) = view cursor.cache_slot {
+        let held = latest.read(slot)
+        if pages.checkpoint_read_cache_matches(held, cursor.tree.store, cursor.tree.index) {
+            if let Some(hit) = map.get(held.pages, stamp) {
+                return Some(arc.share(hit))
+            }
+        }
+    }
+    None
+}
+
+fn cursor_cached_blob(cursor: CheckpointCursor, stamp: u64) -> Option[Arc[Bytes]] {
+    if let Some(hit) = map.get(cursor.local_blobs, stamp) {
+        return Some(arc.share(hit))
+    }
+    if let Some(slot) = view cursor.cache_slot {
+        let held = latest.read(slot)
+        if pages.checkpoint_read_cache_matches(held, cursor.tree.store, cursor.tree.index) {
+            if let Some(hit) = map.get(held.blobs, stamp) {
+                return Some(arc.share(hit))
+            }
+        }
+    }
+    None
+}
+
+fn cursor_ensure_reader(d: Dir, mut cursor: CheckpointCursor) -> Result[(), types.Failure] waits {
+    if option.is_some(cursor.reader) {
+        return Ok(())
+    }
+    let shared: Option[Arc[pages.CheckpointReadCache]] = match view cursor.cache_slot {
+        Some(slot) => Some(latest.read(slot)),
+        None => None,
+    }
+    let opened = open_checkpoint_reader_with_cache(d, cursor.tree, take shared, true)?
+    cursor.reader = Some(take opened)
+    Ok(())
+}
+
+fn cursor_flush_cache(mut cursor: CheckpointCursor, force: bool) {
+    let Some(slot) = view cursor.cache_slot else {
+        return ()
+    }
+    let has_index_raw = match view cursor.reader {
+        Some(r) => r.index_raw_new,
+        None => false,
+    }
+    if !force && !has_index_raw && cursor.dirty_frames < CURSOR_PUBLISH_BATCH {
+        return ()
+    }
+    let new_pages = replace(mut cursor.local_pages, map.new())
+    let new_blobs = replace(mut cursor.local_blobs, map.new())
+    cursor.dirty_frames = 0
+    if let Some(mut reader) = cursor.reader {
+        reader_publish_cache(mut reader, slot, take new_pages, take new_blobs)
+    } else if map.len(new_pages) != 0 || map.len(new_blobs) != 0 {
+        let held = latest.read(slot)
+        if pages.checkpoint_read_cache_matches(held, cursor.tree.store, cursor.tree.index) {
+            pages.publish_checkpoint_read_cache(
+                slot,
+                cursor.tree.store,
+                cursor.tree.index,
+                held.size,
+                held.frames,
+                held.packs,
+                None,
+                map.new(),
+                take new_pages,
+                take new_blobs,
+            )
+        }
+    }
+}
+
+fn cursor_close_reader(mut cursor: CheckpointCursor) -> Result[(), types.Failure] waits {
+    cursor_flush_cache(mut cursor, true)
+    if let Some(take opened) = replace(mut cursor.reader, None) {
+        return close_checkpoint_reader(take opened)
     }
     Ok(())
+}
+
+pub fn close_checkpoint_cursor(take cursor: CheckpointCursor) -> Result[(), types.Failure] waits {
+    let mut owned = take cursor
+    cursor_close_reader(mut owned)
 }
 
 fn push_checkpoint_position(
@@ -72,18 +161,16 @@ fn push_checkpoint_position(
     if ptr.stamp == 0 || ptr.stamp >= cursor.tree.next_stamp {
         return Error(format.disk_fault(path, ptr.offset, Malformed))
     }
-    cursor_ensure_index(d, mut cursor)?
-    let wire = match cursor.index {
-        Some(
-            mut opened,
-        ) => indexed_wire(
-            d,
-            mut opened,
-            cursor.path,
-            cursor.tree.index,
-            page_layout.page_frame(ptr),
-            0,
-        )?,
+    if let Some(take cached_page) = cursor_cached_page(cursor, ptr.stamp) {
+        let level = page_layout.level(page_layout.image_of(cached_page))
+        if level >= 65 || (option.is_some(height) && height != Some(level)) {
+            return Error(format.disk_fault(path, ptr.offset, Malformed))
+        }
+        return push_hot_position(mut cursor, Some(ptr), take cached_page)
+    }
+    cursor_ensure_reader(d, mut cursor)?
+    let wire = match cursor.reader {
+        Some(mut opened) => recovery_frame(mut opened, page_layout.page_frame(ptr), 0)?,
         None => return Error(format.disk_fault(cursor.path, 0, Absent)),
     }
     let image = decode_memory_page(path, cursor.tree.store, ptr, take wire, Collection)?
@@ -94,6 +181,13 @@ fn push_checkpoint_position(
     let page = match page_layout.attach_checkpoint_page(take image) {
         Ok(take attached) => take attached,
         Error(_) => return Error(format.disk_fault(path, ptr.offset, Malformed)),
+    }
+    if option.is_some(cursor.cache_slot) {
+        if let Ok(()) = map.try_reserve(mut cursor.local_pages, 1) {
+            map.insert(mut cursor.local_pages, ptr.stamp, arc.share(page))
+            cursor.dirty_frames += 1
+        }
+        cursor_flush_cache(mut cursor, false)
     }
     push_hot_position(mut cursor, Some(ptr), take page)
 }
@@ -107,10 +201,27 @@ pub fn checkpoint_cursor(
     high: Bytes,
     reverse: bool,
 ) -> Result[CheckpointCursor, types.Failure] waits {
+    checkpoint_cursor_cached(d, tree, collections_root, leading, low, high, reverse, None)
+}
+
+pub fn checkpoint_cursor_cached(
+    d: Dir,
+    tree: pages.DirectoryTree,
+    collections_root: Arc[page_layout.Page],
+    leading: Bytes,
+    low: Bytes,
+    high: Bytes,
+    reverse: bool,
+    take cache_slot: Option[Latest[pages.CheckpointReadCache]],
+) -> Result[CheckpointCursor, types.Failure] waits {
     let path = paged_pack_path(tree.index.pack)?
     let mut cursor = CheckpointCursor(
         tree: clone(tree),
-        index: None,
+        reader: None,
+        cache_slot: take cache_slot,
+        local_pages: map.new(),
+        local_blobs: map.new(),
+        dirty_frames: 0,
         path: take path,
         low: list.new(),
         high: None,
@@ -137,19 +248,35 @@ pub fn checkpoint_cursor(
             },
             ColdPage(ptr) => {
                 if ptr.stamp != 0 {
-                    push_checkpoint_position(d, mut cursor, ptr, None)?
+                    if let Error(take e) = push_checkpoint_position(d, mut cursor, ptr, None) {
+                        let _ = cursor_close_reader(mut cursor)
+                        return Error(take e)
+                    }
                 }
             },
         }
         return Ok(take cursor)
     }
-    cursor_ensure_index(d, mut cursor)?
-    let child = match cursor.index {
-        Some(mut opened) => checkpoint_collection(d, mut opened, cursor.path, tree, leading)?,
-        None => None,
+    if let Error(take e) = cursor_ensure_reader(d, mut cursor) {
+        let _ = cursor_close_reader(mut cursor)
+        return Error(take e)
+    }
+    let child_res = match cursor.reader {
+        Some(mut opened) => checkpoint_collection_reader(mut opened, tree, leading),
+        None => Ok(None),
+    }
+    let child = match take child_res {
+        Ok(found) => found,
+        Error(take e) => {
+            let _ = cursor_close_reader(mut cursor)
+            return Error(take e)
+        },
     }
     if let Some(ptr) = child {
-        push_checkpoint_position(d, mut cursor, ptr, None)?
+        if let Error(take e) = push_checkpoint_position(d, mut cursor, ptr, None) {
+            let _ = cursor_close_reader(mut cursor)
+            return Error(take e)
+        }
     }
     Ok(take cursor)
 }
@@ -184,38 +311,41 @@ pub fn checkpoint_next(
                 Some(ExternalValue(body)) => {
                     if body.len > BLOB_LIMIT - 8 || body.wire != body.len {
                         let name = paged_pack_path(body.pack)?
+                        let _ = cursor_close_reader(mut cursor)
                         return Error(format.disk_fault(name, body.offset, Malformed))
                     }
-                    cursor_ensure_index(d, mut cursor)?
-                    let bytes_on_disk = match cursor.index {
-                        Some(
-                            mut opened,
-                        ) => indexed_wire(
-                            d,
-                            mut opened,
-                            cursor.path,
-                            cursor.tree.index,
-                            page_layout.blob_frame(body),
-                            1,
-                        )?,
-                        None => return Error(format.disk_fault(cursor.path, 0, Absent)),
+                    if let Some(take cached_blob) = cursor_cached_blob(cursor, body.stamp) {
+                        types.copied(cached_blob)?
+                    } else {
+                        if let Error(take e) = cursor_ensure_reader(d, mut cursor) {
+                            let _ = cursor_close_reader(mut cursor)
+                            return Error(take e)
+                        }
+                        let loaded = match cursor.reader {
+                            Some(mut opened) => reader_load_blob(mut opened, body),
+                            None => Error(format.disk_fault(cursor.path, 0, Absent)),
+                        }
+                        let blob_arc = match take loaded {
+                            Ok(take b) => take b,
+                            Error(take e) => {
+                                let _ = cursor_close_reader(mut cursor)
+                                return Error(take e)
+                            },
+                        }
+                        if option.is_some(cursor.cache_slot) && list.len(blob_arc) <= 262144 {
+                            if let Ok(()) = map.try_reserve(mut cursor.local_blobs, 1) {
+                                map.insert(mut cursor.local_blobs, body.stamp, arc.share(blob_arc))
+                                cursor.dirty_frames += 1
+                            }
+                            cursor_flush_cache(mut cursor, false)
+                        }
+                        types.copied(blob_arc)?
                     }
-                    let mut zstd = zstd_slot()
-                    let frame = read_tiered_frame(
-                        paged_pack_path(body.pack)?,
-                        cursor.tree.store,
-                        TieredBlob(body),
-                        bytes_on_disk,
-                        body.offset,
-                        cursor.tree.next_stamp,
-                        mut zstd,
-                    )?
-                    let TieredValue(val) = view frame.payload else {
-                        return Error(format.disk_fault(cursor.path, body.offset, Malformed))
-                    }
-                    types.copied(val)?
                 },
-                None => return Error(pages.malformed(0)),
+                None => {
+                    let _ = cursor_close_reader(mut cursor)
+                    return Error(pages.malformed(0))
+                },
             }
             return Ok(Some((take key, take row)))
         }
@@ -227,11 +357,20 @@ pub fn checkpoint_next(
             ColdPage(child) => {
                 if let Some(ptr) = parent_ptr {
                     let name = paged_pack_path(ptr.pack)?
-                    format.page_edge_order(name, ptr, child)?
+                    if let Error(take e) = format.page_edge_order(name, ptr, child) {
+                        let _ = cursor_close_reader(mut cursor)
+                        return Error(take e)
+                    }
                 }
-                push_checkpoint_position(d, mut cursor, child, Some(level - 1))?
+                if let Error(
+                    take e,
+                ) = push_checkpoint_position(d, mut cursor, child, Some(level - 1)) {
+                    let _ = cursor_close_reader(mut cursor)
+                    return Error(take e)
+                }
             },
         }
     }
+    cursor_close_reader(mut cursor)?
     Ok(None)
 }
