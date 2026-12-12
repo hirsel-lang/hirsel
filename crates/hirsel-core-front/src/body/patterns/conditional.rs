@@ -190,3 +190,46 @@ impl Cx<'_, '_, '_> {
         }
     }
 }
+
+pub(in crate::body) struct PatternCheckpoint {
+    loans_len: usize,
+    escaping_len: usize,
+    scopes_len: usize,
+    guard: bool,
+    scrutinee_value: Option<NodeId>,
+    in_alternative: bool,
+    rebind: bool,
+    guarding: bool,
+    selection: (usize, usize),
+    declared_anchors: Option<(anchors::Fact, NodeId, NodeId)>,
+}
+
+impl Patterns {
+    pub(in crate::body) fn checkpoint(&self) -> PatternCheckpoint {
+        PatternCheckpoint {
+            loans_len: self.loans.len(),
+            escaping_len: self.escaping.len(),
+            scopes_len: self.scopes.len(),
+            guard: self.guard,
+            scrutinee_value: self.scrutinee_value,
+            in_alternative: self.in_alternative,
+            rebind: self.rebind,
+            guarding: self.guarding,
+            selection: self.selection,
+            declared_anchors: self.declared_anchors,
+        }
+    }
+
+    pub(in crate::body) fn restore(&mut self, cp: PatternCheckpoint) {
+        self.loans.truncate(cp.loans_len);
+        self.escaping.truncate(cp.escaping_len);
+        self.scopes.truncate(cp.scopes_len);
+        self.guard = cp.guard;
+        self.scrutinee_value = cp.scrutinee_value;
+        self.in_alternative = cp.in_alternative;
+        self.rebind = cp.rebind;
+        self.guarding = cp.guarding;
+        self.selection = cp.selection;
+        self.declared_anchors = cp.declared_anchors;
+    }
+}

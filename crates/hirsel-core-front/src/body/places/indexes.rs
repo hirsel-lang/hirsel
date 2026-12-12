@@ -206,6 +206,13 @@ impl Cx<'_, '_, '_> {
         // Refused once; later uses are not refused again for it.
         self.set(s, Avail::Live, n);
     }
+
+    /// Re-install a freeze record that was already expanded through any pattern loans
+    /// (for example an escaping arm view or a joined alternative hold).
+    pub(in crate::body) fn restore_freeze(&mut self, f: Freeze) {
+        self.vars[f.place.slot as usize].as_mut().unwrap().holds += 1;
+        self.freezes.push(f);
+    }
 }
 /// The end of the LANG-11 message whose fix writes `view` before the place.
 pub const VIEW_THE_PLACE: &str = "write `view` before the place";

@@ -39,7 +39,36 @@ pub(super) struct Anchors {
     left: Vec<Root>,
     right: Vec<Root>,
 }
+pub(super) struct AnchorCheckpoint {
+    nodes_len: usize,
+    declared: HashMap<u32, Fact>,
+    mut_params: HashMap<u32, Fact>,
+    expressions: HashMap<NodeId, Fact>,
+    values: HashMap<ValueId, Fact>,
+    place: Option<(NodeId, At)>,
+    last: Fact,
+}
 impl Anchors {
+    pub(super) fn checkpoint(&mut self) -> AnchorCheckpoint {
+        AnchorCheckpoint {
+            nodes_len: self.nodes.len(),
+            declared: self.declared.clone(),
+            mut_params: self.mut_params.clone(),
+            expressions: self.expressions.clone(),
+            values: self.values.clone(),
+            place: self.place.take(),
+            last: self.last,
+        }
+    }
+    pub(super) fn restore(&mut self, cp: AnchorCheckpoint) {
+        self.nodes.truncate(cp.nodes_len);
+        self.declared = cp.declared;
+        self.mut_params = cp.mut_params;
+        self.expressions = cp.expressions;
+        self.values = cp.values;
+        self.place = cp.place;
+        self.last = cp.last;
+    }
     pub(super) fn clear_keep_capacity(&mut self) {
         self.nodes.clear();
         self.declared.clear();

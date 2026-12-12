@@ -432,6 +432,8 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let step_scopes_len = self.step_scopes.len();
         let freezes_len = self.freezes.len();
         let steps_len = self.steps.len();
+        let exits_len = self.exits.len();
+        let diffs_len = self.diffs.len();
         let owners_len = self.owners.len();
         let array_parts_len = self.array_parts.len();
         let scalar_calls_len = self.scalar_calls.len();
@@ -457,13 +459,12 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         let saved_pending = self.pending.take();
         let saved_column_mut = std::mem::replace(&mut self.column_mut, false);
         let saved_diag_callee = self.diagnostic_callee.take();
-        let saved_guard = self.patterns.guard;
+        let saved_patterns = self.patterns.checkpoint();
         let saved_depth = self.depth;
         let saved_born = self.born;
         let saved_frame_level = self.frame_level;
         let saved_has_work_code = self.has_work_code;
-        let saved_anchors_last = self.anchors.last;
-        let saved_anchors_place = self.anchors.place.take();
+        let saved_anchors = self.anchors.checkpoint();
         let frames_len = self.frames.len();
         let saved_frames: Vec<(Option<TyId>, bool)> =
             self.frames.iter().map(|f| (f.ty, f.left)).collect();
@@ -475,14 +476,27 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             && self.out.resource_refusal.is_none();
         let waiting = self.discovery.active == Some(true);
 
+        // Unfreeze before clearing probe-local slots so every hold count
+        // incremented by `refreeze` is balanced on both inner and outer slots.
+        self.unfreeze(freezes_len, |_| None);
+        let mut declared_in_probe = Vec::new();
+        for &(slot, ..) in &self.log[log_mark..] {
+            if self.vars[slot as usize].is_some_and(|v| v.born >= saved_born) {
+                declared_in_probe.push(slot);
+            }
+        }
         self.undo(log_mark);
+        for slot in declared_in_probe {
+            self.vars[slot as usize] = None;
+        }
         for &slot in &self.scope_slots[scope_slots_len..] {
             self.vars[slot as usize] = None;
         }
         self.scope_slots.truncate(scope_slots_len);
         self.step_scopes.truncate(step_scopes_len);
-        self.freezes.truncate(freezes_len);
         self.steps.truncate(steps_len);
+        self.exits.truncate(exits_len);
+        self.diffs.truncate(diffs_len);
         self.owners.truncate(owners_len);
         self.array_parts.truncate(array_parts_len);
         self.scalar_calls.truncate(scalar_calls_len);
@@ -508,13 +522,12 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         self.pending = saved_pending;
         self.column_mut = saved_column_mut;
         self.diagnostic_callee = saved_diag_callee;
-        self.patterns.guard = saved_guard;
+        self.patterns.restore(saved_patterns);
         self.depth = saved_depth;
         self.born = saved_born;
         self.frame_level = saved_frame_level;
         self.has_work_code = saved_has_work_code;
-        self.anchors.last = saved_anchors_last;
-        self.anchors.place = saved_anchors_place;
+        self.anchors.restore(saved_anchors);
         self.frames.truncate(frames_len);
         for (frame, (ty, left)) in self.frames.iter_mut().zip(saved_frames) {
             frame.ty = ty;

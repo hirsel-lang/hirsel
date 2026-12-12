@@ -250,8 +250,7 @@ impl Cx<'_, '_, '_> {
         // Each branch checked its own simultaneous loans. Outside the choice a
         // direct access to the scrutinee must respect every possible projection.
         for f in arm_holds {
-            self.vars[f.place.slot as usize].as_mut().unwrap().holds += 1;
-            self.freezes.push(f);
+            self.restore_freeze(f);
         }
     }
 }

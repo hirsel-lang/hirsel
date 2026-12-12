@@ -1162,7 +1162,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
     fn pattern_escapes(&mut self, mark: usize) {
         for i in mark..self.patterns.escaping.len() {
             let f = self.patterns.escaping[i];
-            self.refreeze(f);
+            self.restore_freeze(f);
         }
         self.patterns.escaping.truncate(mark);
     }
