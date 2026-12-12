@@ -390,6 +390,7 @@ unsafe extern "C" fn invoke(
         (*files).secret_mac_tape = Some(tape.secret_mac());
         let mut secret_grants = grants.secret_grants.into_iter();
         let mut cred_grants = grants.cred_grants.into_iter();
+        let mut replay_cores = None;
         if !run.units && (*config).capabilities_len != 0 {
             run.capabilities
                 .extend_from_slice(std::slice::from_raw_parts(
@@ -433,10 +434,16 @@ unsafe extern "C" fn invoke(
                     Ok(v) => (*files).registry.vector(v),
                     Err(f) => return stopped(run, f),
                 }
-            } else if req.is(GrantKind::Foreign) || req.is(GrantKind::Telemetry) {
-                // A contained Foreign[I] is a marker with no provider; its
-                // calls are recomputed on replay (FFI-14), so nothing is taped.
-                // A Telemetry names the unit's sink, which no replay point reads.
+            } else if run.mode != 0 && req.is(GrantKind::Cores) {
+                use hirsel_rt_kernel::units_lang::cores::CoresRoot;
+                replay_cores
+                    .get_or_insert_with(|| CoresRoot::new(run.launch.cores()))
+                    .word()
+            } else if matches!(
+                req.grant(),
+                Some(GrantKind::Cores | GrantKind::Foreign | GrantKind::Telemetry)
+            ) {
+                // Live Cores, contained Foreign[I] and Telemetry need no provider wrapper.
                 source
             } else {
                 let (provider, handle) = if run.mode == 0 {
@@ -645,7 +652,7 @@ pub(super) unsafe fn run_recording_config<const UNITS: bool>(
             }
             #[cfg(feature = "prof")]
             let _profile = hirsel_rt_kernel::prof::Run::start_replay();
-            return on_pool(UNITS, input, &|input| {
+            return on_pool(UNITS, false, input, &|input| {
                 run_taped(
                     input,
                     names,
@@ -675,9 +682,10 @@ pub(super) unsafe fn run_recording_config<const UNITS: bool>(
         std::env::remove_var("HIRSEL_RECORD");
         std::env::remove_var("HIRSEL_RECORD_ID");
         std::env::remove_var("HIRSEL_RECORD_KEEP_EPOCHS");
+        let pooled = UNITS || (*input).dedicated_config().cores != 0;
         let has_native_foreign = (*input).foreign_pins_len > 0 || foreign_waits;
         let Some(path) = path else {
-            return if UNITS && has_native_foreign {
+            return if pooled && has_native_foreign {
                 entry::hirsel_core_os_run_foreign_with_units(
                     input,
                     names,
@@ -685,7 +693,7 @@ pub(super) unsafe fn run_recording_config<const UNITS: bool>(
                     entry,
                     foreign_waits,
                 )
-            } else if UNITS {
+            } else if pooled {
                 entry::hirsel_core_os_run_with_units(input, names, sources, entry, false)
             } else {
                 entry::hirsel_core_os_run_with_sources(input, names, sources, entry)
@@ -717,7 +725,7 @@ pub(super) unsafe fn run_recording_config<const UNITS: bool>(
         super::panic_trace::install();
         super::writer::start();
         // Each helper unit's recorder writes its own stream of this file.
-        let status = if UNITS && has_native_foreign {
+        let status = if pooled && has_native_foreign {
             start::on_pool_foreign(input, foreign_waits, &|input, foreign_state| {
                 run_taped(
                     input,
@@ -738,7 +746,7 @@ pub(super) unsafe fn run_recording_config<const UNITS: bool>(
                 )
             })
         } else {
-            on_pool(UNITS, input, &|input| {
+            on_pool(UNITS, true, input, &|input| {
                 run_taped(
                     input,
                     names,
@@ -799,7 +807,7 @@ pub unsafe extern "C" fn hirsel_core_os_replay(
         identities::install_spawns(spawns);
         let path = CStr::from_ptr(path).to_bytes().to_vec();
         let units = !spawns.is_null();
-        on_pool(units, input, &|input| {
+        on_pool(units, false, input, &|input| {
             run_taped(
                 input,
                 names,

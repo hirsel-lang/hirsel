@@ -139,6 +139,7 @@ impl Fixture {
             workers: 0,
             foreign_pins: std::ptr::null(),
             foreign_pins_len: 0,
+            cores: 0,
             cred_grants: cred.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
             cred_grants_len: usize::from(cred.is_some()),
             target: hirsel_rt_kernel::process::View {

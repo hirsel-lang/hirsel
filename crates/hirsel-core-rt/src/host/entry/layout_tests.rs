@@ -10,6 +10,7 @@ fn published_entry_layout_matches_c_abi() {
         (offset_of!(OsConfig, places_ops), OS_CONFIG_PLACES_OPS),
         (offset_of!(OsConfig, place_ops), OS_CONFIG_PLACE_OPS),
         (offset_of!(OsConfig, workers), OS_CONFIG_WORKERS),
+        (offset_of!(OsConfig, cores), OS_CONFIG_CORES),
         (offset_of!(OsConfig, foreign_pins), OS_CONFIG_FOREIGN_PINS),
         (
             offset_of!(OsConfig, foreign_pins_len),

@@ -128,6 +128,7 @@ pub(super) fn try_launch(
 
 pub fn launch_foreign(
     configured_workers: u64,
+    dedicated: DedicatedConfig,
     root_limit: u64,
     stderr_fd: i32,
     foreign: &crate::foreign::Plan<'_>,
@@ -135,8 +136,15 @@ pub fn launch_foreign(
 ) -> u8 {
     let launch = || {
         let _reservation = reserve_pool()?;
-        let w = resolve_workers(configured_workers, foreign.pinned);
-        let (plan, pollers) = prepare_pool(1, w, root_limit, Some(foreign))?;
+        let (layout, core_plan) =
+            resolve_worker_layout(configured_workers, foreign.pinned, dedicated, None)?;
+        let (plan, pollers) = dedicated::prepare_pool_with_dedicated(
+            1,
+            layout.pool,
+            layout.shards,
+            root_limit,
+            Some(foreign),
+        )?;
         let foreign = Arc::new(
             foreign
                 .start_reserved()
@@ -149,7 +157,15 @@ pub fn launch_foreign(
             foreign.close_initial();
             status
         };
-        launch_with_initial_lane(plan, pollers, None, &root, IDLE_SPIN_NS, Some(&foreign))
+        let placement = (layout.shards != 0).then_some((core_plan, dedicated.spin_us));
+        launch_with_initial_lane(
+            plan,
+            pollers,
+            placement,
+            &root,
+            IDLE_SPIN_NS,
+            Some(&foreign),
+        )
     };
     match launch() {
         Ok(status) => status,

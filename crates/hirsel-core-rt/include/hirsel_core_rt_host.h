@@ -337,6 +337,7 @@ typedef struct {
     /* Reached native foreign interfaces' thread declarations (0 Any, 1 Own, 2 Initial). */
     const uint8_t *foreign_pins;
     size_t foreign_pins_len;
+    uint64_t cores; /* zero if ungranted, otherwise the Cores count plus one */
 } HirselCoreOsConfig;
 typedef struct HirselCoreOsProcess HirselCoreOsProcess;
 typedef struct { HirselCoreOsProcess *process; HirselCoreIoError error; } HirselCoreOpenProcess;

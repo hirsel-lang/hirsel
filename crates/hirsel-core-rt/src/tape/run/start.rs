@@ -33,6 +33,7 @@ pub(super) fn pinned_replay(input: &OsConfig) -> Option<(Vec<u8>, u64, Option<Ve
 /// `input` is pinned for the run.
 pub(super) unsafe fn on_pool(
     units: bool,
+    live: bool,
     input: *const OsConfig,
     run: &dyn Fn(*const OsConfig) -> u8,
 ) -> u8 {
@@ -44,12 +45,16 @@ pub(super) unsafe fn on_pool(
     struct Pinned(*const OsConfig);
     // SAFETY: the caller pins the configuration for the launch.
     unsafe impl Sync for Pinned {}
-    if units {
-        // SAFETY: the caller pins the configuration for the launch.
-        let config = unsafe { &*input };
-        let w = hirsel_rt_kernel::units::resolve_workers(config.workers, 0);
+    // SAFETY: the caller pins the configuration for the launch.
+    let config = unsafe { &*input };
+    let dedicated = if live {
+        config.dedicated_config()
+    } else {
+        Default::default()
+    };
+    if units || dedicated.cores != 0 {
         let input = Pinned(input);
-        hirsel_rt_kernel::units::launch(1, w, config.root_limit, config.stderr_fd, &move || {
+        config.launch_units(dedicated, &move || {
             let (Root(run), Pinned(input)) = (root, &input);
             run(*input)
         })
@@ -95,6 +100,7 @@ pub(super) unsafe fn on_pool_foreign(
     let input = Pinned(input);
     hirsel_rt_kernel::units::launch::launch_foreign(
         config.workers,
+        config.dedicated_config(),
         config.root_limit,
         config.stderr_fd,
         &plan,

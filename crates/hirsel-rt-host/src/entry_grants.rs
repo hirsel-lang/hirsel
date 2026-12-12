@@ -88,6 +88,7 @@ pub struct ExecutionGrants {
 
 // SAFETY: the pointers designate storage this owner pins. Startup is done, and
 // the provider's tables are shared across slot threads behind their own locks.
+// The packed host never supplies a Cores grant to OsProcess::open.
 unsafe impl Send for ExecutionGrants {}
 
 fn view(text: &str) -> View {

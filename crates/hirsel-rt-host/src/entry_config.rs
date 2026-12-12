@@ -9,7 +9,13 @@ use crate::{
     stop_signals::hirsel_core_os_process_ops,
 };
 use hirsel_core_ids::launch::GrantKind;
-use hirsel_rt_kernel::process::{Config, View};
+use hirsel_rt_kernel::{
+    entry::Grant,
+    process::{Config, View},
+    provider::Provider,
+    units::{self, DedicatedConfig},
+    units_lang::cores::CoresRoot,
+};
 use std::{io, os::fd::OwnedFd};
 
 /// Starts an OS Net grant and receives a launcher-owned listener.
@@ -101,8 +107,58 @@ pub struct OsConfig {
     /// in ascending foreign-leaf order (FFI-2, FFI-7). Empty when no native interface is reached.
     pub foreign_pins: *const u8,
     pub foreign_pins_len: usize,
+    /// Zero if ungranted, otherwise the `Cores` count plus one.
+    pub cores: u64,
 }
 impl OsConfig {
+    pub fn cores_grant(&self) -> Option<u32> {
+        u32::try_from(self.cores.checked_sub(1)?).ok()
+    }
+
+    pub(super) fn bind_cores(
+        &self,
+        requirements: &[Requirement],
+        describe: bool,
+        provider: *const Provider,
+        grants: &mut Vec<Grant>,
+    ) -> Option<CoresRoot> {
+        let count = if describe {
+            Some(0)
+        } else {
+            self.cores_grant()
+        }?;
+        if !requirements.iter().any(|r| r.is(GrantKind::Cores)) {
+            return None;
+        }
+        let root = CoresRoot::new(count);
+        grants.push(Grant {
+            kind: GrantKind::Cores as u8,
+            provider,
+            handle: root.word(),
+            terminal: false,
+        });
+        Some(root)
+    }
+
+    pub fn dedicated_config(&self) -> DedicatedConfig {
+        DedicatedConfig {
+            cores: self.cores_grant().unwrap_or(0) as usize,
+            ..DedicatedConfig::default()
+        }
+    }
+
+    pub fn launch_units(&self, dedicated: DedicatedConfig, run: &(dyn Fn() -> u8 + Sync)) -> u8 {
+        units::launch_with_dedicated(
+            1,
+            self.workers,
+            dedicated,
+            None,
+            self.root_limit,
+            self.stderr_fd,
+            run,
+        )
+    }
+
     pub(crate) fn with_default_operations(&self) -> Self {
         Self {
             directory_ops: &hirsel_core_os_directory_ops,
@@ -154,8 +210,8 @@ pub unsafe extern "C" fn hirsel_core_entry_grant(
             let grant = &*config.capabilities.add(n);
             if grant.kind == kind {
                 if index == 0 {
-                    // Loader operations consume the pool's issued handle directly.
-                    return if kind == GrantKind::Loader as u8 {
+                    // Loader and Cores take the handle itself as an entry operand.
+                    return if grant.is(GrantKind::Loader) || grant.is(GrantKind::Cores) {
                         grant.handle
                     } else if kind == GrantKind::Dir as u8 {
                         (n as u64 + 1) | (grant.handle & hirsel_core_ids::host_op::DIR_READ_ONLY)

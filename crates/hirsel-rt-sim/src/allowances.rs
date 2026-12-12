@@ -13,9 +13,11 @@ pub enum SimOsProfile {
     Darwin,
 }
 
-/// Host-level socket and kernel-memory allowances owned per `SimWorld`.
+/// Host allowances owned per `SimWorld`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SimAllowances {
+    /// Entry `Cores` count. All Units use the same simulated scheduler.
+    pub dedicated_cores: u32,
     /// Total simulated TCP kernel buffer allowance across all live sockets (bytes).
     pub tcp_kernel_bytes: u64,
     /// Total simulated UDP kernel buffer allowance across all live sockets (bytes).
@@ -39,6 +41,7 @@ pub struct SimAllowances {
 impl Default for SimAllowances {
     fn default() -> Self {
         Self {
+            dedicated_cores: 0,
             tcp_kernel_bytes: 64 << 20,
             udp_kernel_bytes: 64 << 20,
             busy_poll_us: 0,
@@ -62,6 +65,7 @@ impl SimAllowances {
         os_profile: SimOsProfile,
     ) -> Self {
         Self {
+            dedicated_cores: 0,
             tcp_kernel_bytes,
             udp_kernel_bytes,
             busy_poll_us,

@@ -345,6 +345,9 @@ pub unsafe fn report_startup(error: StartupError, stderr: i32, names: *const Vie
                         let kind = GrantKind::from_tag(kind);
                         match kind {
                             Some(GrantKind::Dir) => line.extend_from_slice(b"; pass --dir PATH"),
+                            Some(GrantKind::Cores) => {
+                                line.extend_from_slice(b"; pass --grant Cores=N")
+                            }
                             Some(GrantKind::Net) => line.extend_from_slice(
                                 b"; for example, pass --grant 'Net=Connect 127.0.0.1/32 8080-8080'",
                             ),

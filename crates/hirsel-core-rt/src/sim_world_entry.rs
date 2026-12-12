@@ -144,6 +144,8 @@ pub unsafe extern "C" fn hirsel_core_os_run_sim_world(
     if capture_path.is_some() {
         coordinator.enable_recording(true);
     }
+    let cores = os_config.cores_grant();
+    coordinator.world.allowances.dedicated_cores = cores.unwrap_or(0);
 
     struct Shared<T>(T);
     // SAFETY: single-worker `launch_sim_with` pins these pointers through completion.
@@ -152,10 +154,16 @@ pub unsafe extern "C" fn hirsel_core_os_run_sim_world(
 
     let result = launch_sim_with(coordinator, 1, os_config.root_limit, &|| {
         let &Shared((cfg, names, srcs)) = std::convert::identity(&shared);
+        let mut cfg = *cfg;
+        if cores.is_some()
+            && let Some(count) = with_active_world(|world| world.allowances.dedicated_cores)
+        {
+            cfg.cores = u64::from(count) + 1;
+        }
         // SAFETY: forwarded from `hirsel_core_os_run_sim_world` caller contract.
         unsafe {
             hirsel_rt_host::sim_world::run_sourced_sim(
-                cfg,
+                &cfg,
                 names,
                 srcs,
                 entry,

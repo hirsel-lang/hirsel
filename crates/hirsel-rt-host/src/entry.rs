@@ -144,6 +144,7 @@ pub struct OsProcess {
     _args: Vec<Vec<u8>>,
     _carriers: Vec<Buffer>,
     _metadata: Box<[Grant]>,
+    _cores: Option<hirsel_rt_kernel::units_lang::cores::CoresRoot>,
     _net_rules: Option<hirsel_rt_kernel::installed::Installed<crate::net::RulesStorage>>,
     secrets: Bindings<crate::secret::Granted>,
     _creds: Bindings<crate::cred::Granted>,
@@ -420,6 +421,8 @@ impl OsProcess {
                 })?;
             let places_upstream = places.as_mut().and_then(|p| p.upstream.take());
             let mut metadata = Vec::new();
+            let cores =
+                input.bind_cores(requirements, describe_mode, provider_pointer, &mut metadata);
             let mut secrets = Bindings::default();
             let mut creds = Bindings::default();
             let mut unread = Vec::new();
@@ -440,7 +443,7 @@ impl OsProcess {
                 // every provider operation and spawn, so these grant no authority.
                 for requirement in requirements {
                     let kind = requirement.kind;
-                    if kind != Args as u8 {
+                    if kind != Args as u8 && kind != Cores as u8 {
                         metadata.push(Grant {
                             kind,
                             provider: provider_pointer,
@@ -592,6 +595,7 @@ impl OsProcess {
                 _args: args,
                 _carriers: views,
                 _metadata: metadata,
+                _cores: cores,
                 _net_rules: net_rules,
                 secrets,
                 _creds: creds,
@@ -806,8 +810,7 @@ pub unsafe extern "C" fn hirsel_core_os_run_config_with_units(
     unsafe impl<T> Sync for Shared<T> {}
     // SAFETY: input and config stay valid until launch returns.
     let (os, shared) = unsafe { (&*input, Shared(config)) };
-    let w = hirsel_rt_kernel::units::resolve_workers(os.workers, 0);
-    hirsel_rt_kernel::units::launch(1, w, os.root_limit, os.stderr_fd, &|| unsafe {
+    os.launch_units(os.dedicated_config(), &|| unsafe {
         let &Shared(cfg) = std::convert::identity(&shared);
         match run {
             Some(f) => f(cfg, entry),
@@ -897,17 +900,10 @@ unsafe fn run_with_sources<const UNITS: bool>(
         unsafe impl<T> Sync for Shared<T> {}
         // SAFETY: the root unit borrows the pinned tables until its run returns.
         let (config, shared) = unsafe { (&*input, Shared((&*input, parameter_names, sources))) };
-        let w = hirsel_rt_kernel::units::resolve_workers(config.workers, 0);
-        return hirsel_rt_kernel::units::launch(
-            1,
-            w,
-            config.root_limit,
-            config.stderr_fd,
-            &|| unsafe {
-                let &Shared((config, names, sources)) = std::convert::identity(&shared);
-                run_sourced(config, names, sources, entry, launch_metadata, &run)
-            },
-        );
+        return config.launch_units(config.dedicated_config(), &|| unsafe {
+            let &Shared((config, names, sources)) = std::convert::identity(&shared);
+            run_sourced(config, names, sources, entry, launch_metadata, &run)
+        });
     }
     // SAFETY: all configuration and source storage is pinned by the caller.
     unsafe {

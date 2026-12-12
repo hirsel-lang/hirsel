@@ -182,6 +182,24 @@ fn launch_snapshot_bytes_and_the_managed_round_trip() {
     assert_eq!(arg, fixture);
     let (read, was_managed, _) = read_launch(&arg, [4; 32]).unwrap();
     assert!(!was_managed && read.is_wake() && read.idle_ms() == 250);
+    assert_eq!(read.cores(), 0);
+
+    let mut with_cores = vec![0];
+    write_launch(
+        &mut with_cores,
+        &plain.clone().with_cores(300),
+        false,
+        &build,
+    )
+    .unwrap();
+    let mut expected = fixture;
+    expected[1] |= 64;
+    let at = expected.len() - build.len();
+    expected.splice(at..at, [0xac, 0x02]);
+    assert_eq!(with_cores, expected);
+    assert_eq!(read_launch(&with_cores, [4; 32]).unwrap().0.cores(), 300);
+    expected.splice(at..at + 2, [0x80, 0x80, 0x80, 0x80, 0x10]);
+    assert!(matches!(read_launch(&expected, [4; 32]), Err(Corrupt)));
 
     // A caller birth outside a managed launch, or one that is no PlaceKey, has
     // no snapshot.
@@ -236,7 +254,7 @@ fn launch_snapshot_refuses_unknown_and_inconsistent_flags() {
         a
     };
     for flags in [
-        // Unknown bits 64 and 128.
+        // The count flag with no count, and the unknown bit 128.
         2 | 4 | 8 | 16 | 32 | 64,
         2 | 4 | 8 | 16 | 32 | 128,
         // Describe with managed.

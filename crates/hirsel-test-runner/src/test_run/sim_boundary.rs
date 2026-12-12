@@ -27,6 +27,9 @@ pub(crate) fn grant_parameters(decl: &EntryDecl, options: &mut NativeOptions) {
         }
     }
     options.grant_mask &= taken;
+    if taken & GrantKind::Cores.bit() == 0 {
+        options.cores = None;
+    }
     options.grant_mask |= taken & ((1 << named("Places")) | (1 << named("Seed")));
     options.directories.truncate(directories);
     options.limit_entry_grants(exec, loaders);

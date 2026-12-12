@@ -915,3 +915,56 @@ fn legacy_single_unit_clocks_stay_intact(tasks: Tasks) -> Result[(), ()] waits {
         assert_eq!(row["passed"], true, "S5 test failed: {row}");
     }
 }
+#[test]
+fn cores_conservation_under_sim() {
+    let law = PackageLaw::new();
+    let driver = hirsel_native_fixtures::ClosedTestDriver::install(&law);
+    law.manifest(
+        "app",
+        "local/app",
+        "1.0.0",
+        r#"sources: [("main.hirsel", "main")], dependencies: [],"#,
+    );
+    law.write(
+        "app/main.hirsel",
+        concat!(
+            include_str!("../../../../core/front/fixtures/recording/cores.hirsel"),
+            r#"
+@test
+fn cores_budget(tasks: Tasks, c: Cores) -> Result[(), ()] waits {
+    check_cores(tasks, c)
+    Ok(())
+}
+"#
+        ),
+    );
+    for backend in ["cranelift", "llvm"] {
+        let (status, stdout, stderr) = driver.run_sim(
+            &law,
+            &[
+                "test",
+                "app",
+                "--backend",
+                backend,
+                "--sim",
+                "--seed",
+                "7",
+                "--set",
+                "tests.root_limit=1048576",
+                "--grant",
+                "Tasks",
+                "--grant",
+                "Cores=1",
+                "--exact",
+                "local/app@1/main/cores_budget",
+                "--json",
+            ],
+        );
+        assert_eq!(status, Some(0), "{backend}: {stdout}\n{stderr}");
+        let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        let tests = report["result"]["tests"].as_array().unwrap();
+        assert_eq!(tests.len(), 1, "{backend}: {report}");
+        assert_eq!(tests[0]["passed"], true, "{backend}: {report}");
+        assert_eq!(tests[0]["seed"], 7, "{backend}: {report}");
+    }
+}

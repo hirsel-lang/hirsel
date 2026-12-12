@@ -26,6 +26,15 @@ pub(super) unsafe fn invoke_describe(
     // The describe entry keeps the signature's slots, but none designates
     // a capability. Only the private reply stream goes through the tape.
     run.grants.resize(run.requirements_len, 0);
+    let mut cores = None;
+    for (i, grant) in run.grants.iter_mut().enumerate() {
+        // SAFETY: the requirements table has exactly requirements_len entries.
+        if unsafe { (*run.requirements.add(i)).is(GrantKind::Cores) } {
+            *grant = cores
+                .get_or_insert_with(|| hirsel_rt_kernel::units_lang::cores::CoresRoot::new(0))
+                .word();
+        }
+    }
     let substituted = Config {
         grants: run.grants.as_ptr(),
         grants_len: run.grants.len(),

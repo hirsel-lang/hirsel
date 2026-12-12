@@ -221,6 +221,11 @@ impl OsProcess {
                 None => launch_metadata(target, n_place, describe_mode),
             }
             .with_launch_identity(input.revision.as_ref().copied(), n_place_explicit)
+            .with_cores(if describe_mode {
+                0
+            } else {
+                input.cores_grant().unwrap_or(0)
+            })
             .with_asset_generation(options.asset_generation)
             .with_store_id(store_id)
             .with_move_envelope(move_envelope)

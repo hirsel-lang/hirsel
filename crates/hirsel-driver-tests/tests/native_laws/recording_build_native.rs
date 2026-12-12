@@ -1,4 +1,4 @@
-#[path = "recording_build_native/record_only.rs"]
+#[path = "../support/record_only.rs"]
 mod record_only;
 #[path = "recording_build_native/network_settings.rs"]
 mod replay_network_settings;

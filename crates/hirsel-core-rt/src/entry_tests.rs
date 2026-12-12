@@ -5,6 +5,56 @@ use hirsel_rt_kernel::context;
 use hirsel_rt_kernel::{Context, cause, entry::*, isolate, process::*, provider::*};
 use std::{fs::File, os::fd::AsRawFd, ptr};
 
+#[test]
+fn cores_zero_starts_with_an_empty_handle_and_missing_grant_refuses() {
+    use hirsel_rt_kernel::{units::dedicated_shard_count, units_lang::hirsel_core_cores_available};
+
+    unsafe extern "C" fn entry(_: *mut Context, cfg: *const Config, _: *mut MainResult) -> u8 {
+        // SAFETY: startup pins one live Cores operand through this entry.
+        unsafe {
+            assert_eq!((*cfg).grants_len, 1);
+            assert_eq!(hirsel_core_cores_available((*(*cfg).grants) as *const _), 0);
+        }
+        assert_eq!(dedicated_shard_count(), 0);
+        0
+    }
+
+    let sink = tempfile::NamedTempFile::new().unwrap();
+    let req = Requirement {
+        kind: GrantKind::Cores as u8,
+        index: 0,
+    };
+    let name = View {
+        data: b"c".as_ptr(),
+        len: 1,
+    };
+    let config = OsConfig {
+        root_limit: 1 << 20,
+        stderr_fd: sink.as_raw_fd(),
+        parameters: &req,
+        parameters_len: 1,
+        workers: 1,
+        ..OsConfig::default()
+    };
+    let zero = OsConfig { cores: 1, ..config };
+    // SAFETY: both configurations use the same pinned requirement and name.
+    unsafe {
+        assert_eq!(
+            hirsel_core_os_run_with_units(&config, &name, ptr::null(), entry, true),
+            NOT_STARTED
+        );
+        assert_eq!(
+            hirsel_core_os_run_with_units(&zero, &name, ptr::null(), entry, true),
+            0
+        );
+    }
+    let stderr = std::fs::read_to_string(sink.path()).unwrap();
+    assert!(
+        stderr.contains("Cores") && stderr.contains("--grant Cores=N"),
+        "{stderr}"
+    );
+}
+
 fn launch_config(launch: &hirsel_core_ids::launch::Metadata) -> Config {
     unsafe extern "C" fn diagnostic(_: *mut u8, _: *const u8, _: usize) {
         panic!("launch identity emitted a diagnostic");
@@ -283,6 +333,7 @@ fn describe_launch_skips_directory_grants_and_owns_only_transport_fds() {
         workers: 0,
         foreign_pins: std::ptr::null(),
         foreign_pins_len: 0,
+        cores: 0,
         cred_grants: std::ptr::null(),
         cred_grants_len: 0,
         target: View {
@@ -401,6 +452,7 @@ fn c_entry_constructor_fills_main_order_with_u64_handles_and_copies_argv() {
         workers: 0,
         foreign_pins: std::ptr::null(),
         foreign_pins_len: 0,
+        cores: 0,
         cred_grants: std::ptr::null(),
         cred_grants_len: 0,
         target: hirsel_rt_kernel::process::View {
@@ -559,6 +611,7 @@ fn c_constructor_refuses_missing_grants_bad_descriptors_and_invalid_argv_before_
         workers: 0,
         foreign_pins: std::ptr::null(),
         foreign_pins_len: 0,
+        cores: 0,
         cred_grants: std::ptr::null(),
         cred_grants_len: 0,
         target: hirsel_rt_kernel::process::View {
@@ -675,6 +728,7 @@ fn c_u64_capability_operands_feed_host_requests_and_ok_is_initialized() {
         workers: 0,
         foreign_pins: std::ptr::null(),
         foreign_pins_len: 0,
+        cores: 0,
         cred_grants: std::ptr::null(),
         cred_grants_len: 0,
         target: hirsel_rt_kernel::process::View {
@@ -888,6 +942,7 @@ fn broken_pipe_child() {
             workers: 0,
             foreign_pins: std::ptr::null(),
             foreign_pins_len: 0,
+            cores: 0,
             cred_grants: std::ptr::null(),
             cred_grants_len: 0,
             target: hirsel_rt_kernel::process::View {

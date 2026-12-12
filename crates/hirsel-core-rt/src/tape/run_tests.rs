@@ -118,7 +118,7 @@ fn check_describe_replay(units: bool) {
         input.workers = 1;
         // SAFETY: all startup tables and names remain pinned until the run ends.
         let status = unsafe {
-            on_pool(units, &input, &|input| {
+            on_pool(units, mode == 0, &input, &|input| {
                 let status = run_taped(
                     input,
                     ptr::null(),
@@ -211,6 +211,7 @@ fn config(args: &[View], target: &[u8], stdout: i32, stderr: i32) -> OsConfig {
         workers: 0,
         foreign_pins: std::ptr::null(),
         foreign_pins_len: 0,
+        cores: 0,
         target: View {
             data: target.as_ptr(),
             len: target.len(),

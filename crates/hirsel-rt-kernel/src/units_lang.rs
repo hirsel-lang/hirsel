@@ -863,13 +863,19 @@ unsafe fn spawn_unit_inner(
             state: JoinState::Running(None),
         }));
         let k = h.expose_provenance();
-        if let Some(cores) = cores {
-            let loan = cores::take_core(cores);
+        #[cfg(feature = "record")]
+        let is_replay = replayed.is_some();
+        #[cfg(not(feature = "record"))]
+        let is_replay = false;
+        let shard = cores.and_then(|cores| {
+            let loan = cores::take_core(cores, is_replay);
+            let shard = loan.shard;
             u.operations()
                 .core_loans
                 .get_or_insert_with(|| Box::new(map()))
                 .insert(k, loan);
-        }
+            shard
+        });
         let record = helper::HelperRecord::new(&terms.layout);
         let hctx = u.ctx.child_for_join(k, record.port());
         (*h).state = JoinState::Running(Some(hctx.port.clone()));
@@ -918,7 +924,11 @@ unsafe fn spawn_unit_inner(
             tape,
             unit_pins,
         );
-        crate::units::spawn_language_job(job);
+        if let Some(shard) = shard {
+            crate::units::spawn_language_job_on_dedicated(job, shard);
+        } else {
+            crate::units::spawn_language_job(job);
+        }
         #[cfg(feature = "sim-world")]
         if crate::sim_hooks::is_active() {
             let child_id = helper_sim_id(h);

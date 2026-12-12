@@ -53,6 +53,8 @@ impl NativeInput for Engine<'_> {
     }
 }
 
+include!("support/cores.rs");
+
 /// The LLVM verifier (`LLVMVerifyModule`) on emitted IR text.
 fn verify_ir(ir: &str) {
     use llvm_sys::{

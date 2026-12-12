@@ -16,13 +16,35 @@ pub struct CoresNode {
     charge: Cell<Option<Held>>,
 }
 
-#[cfg(target_pointer_width = "64")]
-const _: () =
-    assert!(charge::CORES_HANDLE as usize >= 2 * size_of::<usize>() + size_of::<CoresNode>());
+const _: () = {
+    assert!(charge::CORES_HANDLE == 64);
+    assert!(2 * size_of::<usize>() + size_of::<CoresNode>() <= charge::CORES_HANDLE as usize);
+};
 
 /// Core loan held by an active `spawn_unit_on` helper until `consume`.
 pub(super) struct CoreLoan {
     lender: Rc<CoresNode>,
+    pub(super) shard: Option<usize>,
+}
+
+/// Owns the root from which the entry borrows its `Cores` grant.
+pub struct CoresRoot(*const CoresNode);
+
+impl CoresRoot {
+    pub fn new(available: u32) -> Self {
+        Self(root_new(available))
+    }
+
+    pub fn word(&self) -> u64 {
+        self.0 as u64
+    }
+}
+
+impl Drop for CoresRoot {
+    fn drop(&mut self) {
+        // SAFETY: this guard owns the root handle.
+        unsafe { root_drop(self.0) };
+    }
 }
 
 /// Multi-word C-ABI return for `hirsel_core_cores_split` (`cores == null` => `Capacity`).
@@ -103,11 +125,14 @@ pub(super) fn refund_loan(u: &mut LangUnit, key: usize) {
         }
     }
     if let Some(loan) = loan {
+        if let Some(shard) = loan.shard {
+            crate::units::release_dedicated_shard(shard);
+        }
         refund_to_live_ancestor(Some(&loan.lender), 1);
     }
 }
 
-pub(super) unsafe fn take_core(cores: *const CoresNode) -> CoreLoan {
+pub(super) unsafe fn take_core(cores: *const CoresNode, replaying: bool) -> CoreLoan {
     // SAFETY: `cores` is a live `Rc<CoresNode>` owned by the running Unit and checked >= 1.
     unsafe {
         let node = &*cores;
@@ -115,8 +140,21 @@ pub(super) unsafe fn take_core(cores: *const CoresNode) -> CoreLoan {
         debug_assert!(avail >= 1);
         node.available.set(avail - 1);
         Rc::increment_strong_count(cores);
+        let shard = if replaying
+            || crate::sim_hooks::is_active()
+            || crate::units::dedicated_shard_count() == 0
+        {
+            None
+        } else {
+            // Every live core loan on this run has a shard, admitted at launch.
+            Some(
+                crate::units::acquire_dedicated_shard()
+                    .unwrap_or_else(|| stop_static(b"CoresShardUnavailable")),
+            )
+        };
         CoreLoan {
             lender: Rc::from_raw(cores),
+            shard,
         }
     }
 }
@@ -204,8 +242,7 @@ pub unsafe extern "C" fn hirsel_core_cores_drop(_context: *mut Context, cores: *
 
 /// `task.spawn_unit_on(tasks, cores, bytes n, take x, f)`.
 ///
-/// Slice A-Compiler stub schedules on the general pool after checking core, task-byte,
-/// and content-byte admissions in exact CONC-15 order; Slice B wires dedicated shards.
+/// A helper uses its leased shard when the live pool has dedicated shards.
 ///
 /// # Safety
 /// As `hirsel_core_spawn_unit`; `cores` is a live `Cores` handle borrowed for this call.
@@ -350,6 +387,10 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         unsafe extern "C" fn helper_body(_c: *mut Context, out: *mut u8, input: *mut u8) -> u8 {
+            assert_eq!(
+                crate::units::on_dedicated_slot(),
+                crate::units::dedicated_shard_count() != 0,
+            );
             // SAFETY: input holds 8-byte code word + 8-byte u64 payload; out holds 8-byte u64.
             unsafe {
                 let x = input.add(8).cast::<u64>().read_unaligned();
@@ -528,7 +569,20 @@ mod tests {
                 0
             }
         }
-        let status = crate::units::launch(1, 2, 0, 0, &|| run_root_fn(1 << 20, root_body));
-        assert_eq!(status, 0);
+        for cores in [0, 2] {
+            let status = crate::units::launch_with_dedicated(
+                1,
+                2,
+                crate::units::DedicatedConfig {
+                    cores,
+                    ..Default::default()
+                },
+                None,
+                0,
+                2,
+                &|| run_root_fn(1 << 20, root_body),
+            );
+            assert_eq!(status, 0);
+        }
     }
 }

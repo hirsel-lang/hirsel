@@ -98,6 +98,7 @@ unsafe fn run_os_foreign<const UNITS: bool>(
         if pooled {
             units::launch::launch_foreign(
                 input.workers,
+                input.dedicated_config(),
                 input.root_limit,
                 input.stderr_fd,
                 &plan,

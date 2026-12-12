@@ -190,7 +190,18 @@ pub(super) fn emit(
         None => f.constant(0),
     };
     let foreign_pins_len = f.constant(plan.foreign_pins.len() as u64);
+    let cores = plan
+        .parameters
+        .iter()
+        .find_map(|parameter| match parameter.binding {
+            hirsel_core_net::LaunchBinding::Cores(count) => count,
+            _ => None,
+        });
     for (offset, value) in [
+        (
+            abi::OS_CONFIG_CORES,
+            f.constant(cores.map_or(0, |count| u64::from(count) + 1)),
+        ),
         (abi::OS_CONFIG_LOADERS, loaders),
         (abi::OS_CONFIG_FOREIGN_PINS, foreign_pins),
         (abi::OS_CONFIG_FOREIGN_PINS_LEN, foreign_pins_len),
@@ -333,13 +344,13 @@ pub(super) fn emit(
         )?
     } else if !plan.foreign.is_empty() {
         let waits = f.b.ins().iconst(I8, i64::from(foreign_waits));
-        let runner = if uses.spawns_units {
+        let runner = if uses.spawns_units || cores.unwrap_or(0) > 0 {
             "hirsel_core_os_run_foreign_with_units"
         } else {
             "hirsel_core_os_run_foreign_with_sources"
         };
         f.value_call(runner, I8, &[config, names, sources, entry, waits])?
-    } else if uses.spawns_units {
+    } else if uses.spawns_units || cores.unwrap_or(0) > 0 {
         let omit_digest = f.b.ins().iconst(I8, i64::from(plan.omit_digest(uses)));
         f.value_call(
             "hirsel_core_os_run_with_units",
