@@ -733,80 +733,21 @@ fn decode_snapshot_next[K, V](
 }
 
 pub fn next[K, V](r: Reader, mut rows: Rows[K, V]) -> Result[Option[(K, V)], Error] waits {
-    if !check_rows_next_pre(r, rows.capture, rows.raw)? {
+    if !prepare_rows_next(r, mut rows.capture, mut rows.raw, rows.decoder.table)? {
         return Ok(None)
     }
-    if option.is_some(rows.capture.roots.collections.checkpoint)
-        && option.is_none(rows.raw.checkpoint) {
-        let resolved = resolve_reader_tree(r, rows.capture.roots.collections)
-        if option.is_none(resolved.checkpoint) {
-            rows.capture.roots.collections = take resolved
-            let (
-                take cursor,
-                done,
-            ) = failure_result_from_rep(read.open_snapshot_rows(
-                rows.capture.roots.collections,
-                rows.raw.source,
-                rows.decoder.table,
-                rows.raw.low,
-                rows.raw.high,
-                rows.raw.reverse,
-            ))?
-            rows.raw.cursor = take cursor
-            rows.raw.done = done
-            if done {
-                return Ok(None)
-            }
-        }
-    }
     if let Some(tree) = view rows.capture.roots.collections.checkpoint {
-        let d = snapshot_checkpoint_dir(rows.capture)?
-        let leading = failure_result_from_rep(catalog.prefix(rows.raw.source))?
-        if let None = view rows.raw.checkpoint {
-            let lazy_slot: Option[Latest[pages.CheckpointReadCache]] = match view r.lazy_cache {
-                Some(slot) => Some(latest.handle(slot)),
-                None => None,
-            }
-            rows
-                .raw
-                .checkpoint = Some(
-                failure_result_from_rep(manifest.checkpoint_cursor_cached(
-                    d,
-                    tree,
-                    rows.capture.roots.collections.root,
-                    leading,
-                    rows.raw.low,
-                    rows.raw.high,
-                    rows.raw.reverse,
-                    take lazy_slot,
-                ))?,
-            )
+        let Some(
+            (take key, take raw),
+        ) = checkpoint_rows_next(r, rows.capture, tree, mut rows.raw)? else {
+            return Ok(None)
         }
-        let step = match rows.raw.checkpoint {
-            Some(mut cursor) => failure_result_from_rep(manifest.checkpoint_next(d, mut cursor)),
-            None => fail("missing checkpoint cursor"),
+        let decoded = decode_snapshot_next(r, rows.capture, rows.decoder, key, raw)
+        if let Error(problem) = view decoded {
+            rows.raw.fault = Some(clone(problem))
+            rows.raw.checkpoint = None
         }
-        match take step {
-            Ok(Some((take suffix, take raw))) => {
-                let key = pages.collection_row_key(leading, suffix)
-                let decoded = decode_snapshot_next(r, rows.capture, rows.decoder, key, raw)
-                if let Error(problem) = view decoded {
-                    rows.raw.fault = Some(clone(problem))
-                    rows.raw.checkpoint = None
-                }
-                return Ok(Some((take decoded)?))
-            },
-            Ok(None) => {
-                rows.raw.checkpoint = None
-                rows.raw.done = true
-                return Ok(None)
-            },
-            Error(take problem) => {
-                rows.raw.checkpoint = None
-                rows.raw.fault = Some(clone(problem))
-                return Error(take problem)
-            },
-        }
+        return Ok(Some((take decoded)?))
     }
     if let Some(mut sc) = rows.raw.shared_cursor {
         if let Some(shared) = view rows.capture.shared {
@@ -1809,6 +1750,95 @@ fn walk_snapshot_mixed_leaf(
     }
 }
 
+scoped type CheckpointPointRow = PointView(View[Bytes]) | PointBytes(Bytes)
+
+fn checkpoint_point_row(
+    r: Reader,
+    s: Snapshot,
+    tree: pages.DirectoryTree,
+    root: Arc[page_layout.Page],
+    logical: Bytes,
+) -> Result[Option[CheckpointPointRow], Error] in root waits {
+    if list.len(logical) >= 4 && page_layout.count(page_layout.image_of(root)) != 0 {
+        let Some(
+            (edge, descriptor),
+        ) = page_layout.collection_slot(root, list.slice(logical, 0, 4)) else {
+            return Ok(None)
+        }
+        let fields = pages.collection_descriptor(descriptor)
+        if fields.kind == CellCollection {
+            if list.len(logical) != 4 {
+                return Ok(None)
+            }
+            if let Some(raw) = pages.inline_cell(descriptor) {
+                return Ok(Some(PointView(raw)))
+            }
+        }
+        if fields.kind == LogCollection {
+            if list.len(logical) != 12 {
+                return Ok(None)
+            }
+            let sequence: u64 = list.word_be(logical, 4)
+            let window = pager.descriptor_bounds(descriptor)
+            if sequence < window.first || sequence >= window.next {
+                return Ok(None)
+            }
+        }
+        let inner = list.slice(logical, 4, list.len(logical))
+        let lazy_slot: Option[Latest[pages.CheckpointReadCache]] = match view r.lazy_cache {
+            Some(slot) => Some(latest.handle(slot)),
+            None => None,
+        }
+        let child = match edge {
+            ColdPage(child) => child,
+            HotPage(root) => {
+                match walk_snapshot_mixed_leaf(root, inner) {
+                    Ok(None) => return Ok(None),
+                    Ok(Some((leaf, slot))) => return match page_inline.read_row(leaf, slot) {
+                        Some(ResidentValue(data)) => Ok(Some(PointView(data))),
+                        Some(ExternalValue(body)) => {
+                            let data = failure_result_from_rep(manifest.checkpoint_blob_row_cached(
+                                snapshot_checkpoint_dir(s)?,
+                                tree,
+                                body,
+                                take lazy_slot,
+                            ))?
+                            Ok(Some(PointBytes(take data)))
+                        },
+                        None => Ok(None),
+                    },
+                    Error(child) => child,
+                }
+            },
+        }
+        let row = failure_result_from_rep(manifest.checkpoint_collection_child_row_cached(
+            snapshot_checkpoint_dir(s)?,
+            tree,
+            child,
+            inner,
+            take lazy_slot,
+        ))?
+        return match row {
+            Some(take data) => Ok(Some(PointBytes(take data))),
+            None => Ok(None),
+        }
+    }
+    let lazy_slot: Option[Latest[pages.CheckpointReadCache]] = match view r.lazy_cache {
+        Some(slot) => Some(latest.handle(slot)),
+        None => None,
+    }
+    let row = failure_result_from_rep(manifest.checkpoint_collection_row_cached(
+        snapshot_checkpoint_dir(s)?,
+        tree,
+        logical,
+        take lazy_slot,
+    ))?
+    match row {
+        Some(take data) => Ok(Some(PointBytes(take data))),
+        None => Ok(None),
+    }
+}
+
 fn snapshot_point[R](
     r: Reader,
     s: Snapshot,
@@ -1817,122 +1847,21 @@ fn snapshot_point[R](
 ) -> Result[R, Error] waits {
     let resolved = resolve_reader_tree(r, s.roots.collections)
     if let Some(tree) = view resolved.checkpoint {
-        if list.len(logical) >= 4 && page_layout.count(page_layout.image_of(resolved.root)) != 0 {
-            let Some(
-                (edge, descriptor),
-            ) = page_layout.collection_slot(resolved.root, list.slice(logical, 0, 4)) else {
-                return decode_row(None)
-            }
-            let fields = pages.collection_descriptor(descriptor)
-            if fields.kind == CellCollection {
-                if list.len(logical) != 4 {
-                    return decode_row(None)
-                }
-                if let Some(raw) = pages.inline_cell(descriptor) {
-                    return decode_row(Some(raw))
-                }
-            }
-            if fields.kind == LogCollection {
-                if list.len(logical) != 12 {
-                    return decode_row(None)
-                }
-                let sequence: u64 = list.word_be(logical, 4)
-                let window = pager.descriptor_bounds(descriptor)
-                if sequence < window.first || sequence >= window.next {
-                    return decode_row(None)
-                }
-            }
-            let inner = list.slice(logical, 4, list.len(logical))
-            let lazy_slot: Option[Latest[pages.CheckpointReadCache]] = match view r.lazy_cache {
-                Some(slot) => Some(latest.handle(slot)),
-                None => None,
-            }
-            match edge {
-                ColdPage(child) => {
-                    let row = failure_result_from_rep(
-                        manifest.checkpoint_collection_child_row_cached(
-                            snapshot_checkpoint_dir(s)?,
-                            tree,
-                            child,
-                            inner,
-                            take lazy_slot,
-                        ),
-                    )?
-                    return match row {
-                        Some(data) => decode_row(Some(view data)),
-                        None => decode_row(None),
-                    }
-                },
-                HotPage(root) => {
-                    return match walk_snapshot_mixed_leaf(root, inner) {
-                        Ok(None) => decode_row(None),
-                        Ok(Some((leaf, slot))) => match page_inline.read_row(leaf, slot) {
-                            Some(ResidentValue(data)) => decode_row(Some(data)),
-                            Some(ExternalValue(body)) => {
-                                let data = failure_result_from_rep(
-                                    manifest.checkpoint_blob_row_cached(
-                                        snapshot_checkpoint_dir(s)?,
-                                        tree,
-                                        body,
-                                        take lazy_slot,
-                                    ),
-                                )?
-                                decode_row(Some(view data))
-                            },
-                            None => decode_row(None),
-                        },
-                        Error(child) => {
-                            let row = failure_result_from_rep(
-                                manifest.checkpoint_collection_child_row_cached(
-                                    snapshot_checkpoint_dir(s)?,
-                                    tree,
-                                    child,
-                                    inner,
-                                    take lazy_slot,
-                                ),
-                            )?
-                            match row {
-                                Some(data) => decode_row(Some(view data)),
-                                None => decode_row(None),
-                            }
-                        },
-                    }
-                },
-            }
-        }
-        let lazy_slot: Option[Latest[pages.CheckpointReadCache]] = match view r.lazy_cache {
-            Some(slot) => Some(latest.handle(slot)),
-            None => None,
-        }
-        let row = failure_result_from_rep(manifest.checkpoint_collection_row_cached(
-            snapshot_checkpoint_dir(s)?,
-            tree,
-            logical,
-            take lazy_slot,
-        ))?
-        return match row {
-            Some(data) => decode_row(Some(view data)),
+        return match checkpoint_point_row(r, s, tree, resolved.root, logical)? {
+            Some(PointView(data)) => decode_row(Some(data)),
+            Some(PointBytes(data)) => decode_row(Some(view data)),
             None => decode_row(None),
         }
     }
-    if let Some(shared) = view s.shared {
-        return failure_result_from_rep(read.shared_snapshot_point(
-            r.inner,
-            s.lease,
-            resolved,
-            shared,
-            s.open,
-            s.branch,
-            logical,
-            scoped fn(row: Option[View[Bytes]]) -> Result[R, types.Failure] {
-                failure_result_to_rep(decode_row(row))
-            },
-        ))
+    let shared = match view s.shared {
+        Some(handle) => Some(view handle),
+        None => None,
     }
-    failure_result_from_rep(read.snapshot_point(
+    failure_result_from_rep(read.snapshot_point_with_shared(
         r.inner,
         s.lease,
         resolved,
+        shared,
         s.open,
         s.branch,
         logical,

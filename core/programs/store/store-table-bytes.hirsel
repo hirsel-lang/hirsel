@@ -129,10 +129,7 @@ fn finish_table_fetch_bytes(tx: Tx, take key: Bytes) -> Result[Option[View[Bytes
 }
 
 fn current_row_writer(raw: Bytes) -> Result[u16, Error] noalloc {
-    if list.len(raw) < 2 {
-        return Error(Decode(Truncated(0)))
-    }
-    Ok(list.word_le(raw, 0))
+    Ok(read.row_writer(raw) ?=> Decode)
 }
 
 fn table_fetch_many_loop(
@@ -715,6 +712,87 @@ fn rows_tiered_slot(
     Ok(None)
 }
 
+fn prepare_rows_next(
+    r: Reader,
+    mut capture: Snapshot,
+    mut raw: RawRows,
+    table: u32,
+) -> Result[bool, Error] waits {
+    if !check_rows_next_pre(r, capture, raw)? {
+        return Ok(false)
+    }
+    if option.is_some(capture.roots.collections.checkpoint) && option.is_none(raw.checkpoint) {
+        let resolved = resolve_reader_tree(r, capture.roots.collections)
+        if option.is_none(resolved.checkpoint) {
+            capture.roots.collections = take resolved
+            let (
+                take cursor,
+                done,
+            ) = failure_result_from_rep(read.open_snapshot_rows(
+                capture.roots.collections,
+                raw.source,
+                table,
+                raw.low,
+                raw.high,
+                raw.reverse,
+            ))?
+            raw.cursor = take cursor
+            raw.done = done
+            return Ok(!done)
+        }
+    }
+    Ok(true)
+}
+
+fn checkpoint_rows_next(
+    r: Reader,
+    capture: Snapshot,
+    tree: pages.DirectoryTree,
+    mut state: RawRows,
+) -> Result[Option[(Bytes, Bytes)], Error] waits {
+    let d = snapshot_checkpoint_dir(capture)?
+    let leading = failure_result_from_rep(catalog.prefix(state.source))?
+    if let None = view state.checkpoint {
+        let lazy_slot: Option[Latest[pages.CheckpointReadCache]] = match view r.lazy_cache {
+            Some(slot) => Some(latest.handle(slot)),
+            None => None,
+        }
+        state
+            .checkpoint = Some(
+            failure_result_from_rep(manifest.checkpoint_cursor_cached(
+                d,
+                tree,
+                capture.roots.collections.root,
+                leading,
+                state.low,
+                state.high,
+                state.reverse,
+                take lazy_slot,
+            ))?,
+        )
+    }
+    let step = match state.checkpoint {
+        Some(mut cursor) => failure_result_from_rep(manifest.checkpoint_next(d, mut cursor)),
+        None => fail("missing checkpoint cursor"),
+    }
+    match take step {
+        Ok(Some((take suffix, take raw))) => {
+            let key = pages.collection_row_key(leading, suffix)
+            Ok(Some((take key, take raw)))
+        },
+        Ok(None) => {
+            state.checkpoint = None
+            state.done = true
+            Ok(None)
+        },
+        Error(take problem) => {
+            state.checkpoint = None
+            state.fault = Some(clone(problem))
+            Error(take problem)
+        },
+    }
+}
+
 fn rows_resume_next_bytes(
     snap: Snapshot,
     mut raw: RawRows,
@@ -1111,7 +1189,7 @@ fn stage_create_named_commit(
     keep_schema(mut plan, take roots, charged, next_id)
 }
 
-fn stage_named_table_load(
+cold fn stage_named_table_load(
     plan: SchemaPlan,
     name: String,
     tag: catalog.CatalogPrefix,
@@ -1127,7 +1205,7 @@ fn stage_named_table_load(
     Ok((take k, take c))
 }
 
-fn stage_named_table_match(
+cold fn stage_named_table_match(
     mut plan: SchemaPlan,
     name: String,
     c: indexes.Catalog,
@@ -1151,7 +1229,7 @@ fn stage_named_table_match(
     Ok((number, found, rows, fp))
 }
 
-fn stage_named_table_commit(
+cold fn stage_named_table_commit(
     mut plan: SchemaPlan,
     take k: Bytes,
     mut c: indexes.Catalog,
@@ -1189,7 +1267,7 @@ fn stage_named_table_commit(
     Ok((take key_handle, take seen))
 }
 
-fn named_table_handle_load(
+cold fn named_table_handle_load(
     catalog_tree: pages.PageTree,
     name: String,
     tag: catalog.CatalogPrefix,
@@ -1205,7 +1283,7 @@ fn named_table_handle_load(
     Ok((take k, take c))
 }
 
-fn named_table_handle_match(
+cold fn named_table_handle_match(
     c: indexes.Catalog,
     key_schema: Bytes,
     schema: Bytes,
@@ -1222,7 +1300,7 @@ fn named_table_handle_match(
     Error(Schema(int.widen(c.next)))
 }
 
-fn named_table_handle_handles(
+cold fn named_table_handle_handles(
     catalog_tree: pages.PageTree,
     take k: Bytes,
 ) -> Result[(Arc[Bytes], Arc[Bytes]), Error] {
@@ -1230,6 +1308,40 @@ fn named_table_handle_handles(
         failure_result_from_rep(catalog.catalog_key_handle(take k))?,
         failure_result_from_rep(catalog.catalog_page(catalog_tree))?,
     ))
+}
+
+// A stored schema that does not resolve is recorded, one refusal for each part. It is
+// `Schema` at its first part, except that a plan carries on and leaves it without a Reader.
+cold fn resolve_reader_schemas(
+    c: indexes.Catalog,
+    current: u16,
+    mut noted: Evolution,
+    name: String,
+    rows: u64,
+    resolve: scoped fn(u16, Bytes) -> Result[(), List[std.codec.Mismatch]],
+) -> Result[(), Error] {
+    for old in c.schemas {
+        if old.number != current {
+            if let Error(found) = resolve(old.number, old.schema) {
+                for part in found {
+                    list.push(mut noted.refusals, mismatch_refusal(part, name, old.number, rows))
+                }
+                if !noted.planning {
+                    return Error(Schema(found[0].at))
+                }
+                list.push(mut noted.unreadable, c.id)
+            }
+        }
+    }
+    Ok(())
+}
+
+cold fn reader_schemas(key: Bytes, value: Bytes) -> Result[Arc[RowSchemas], Error] {
+    Ok(arc
+        .new(RowSchemas(
+        key: failure_result_from_rep(types.copied(key))?,
+        value: failure_result_from_rep(types.copied(value))?,
+    )))
 }
 
 fn active_table_bytes(
