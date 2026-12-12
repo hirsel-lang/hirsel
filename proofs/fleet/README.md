@@ -37,6 +37,17 @@ the election model and Veil proof with `python3 proofs/fleet/check_proofs.py`.
 The Hirsel move models cap the open permit set at two. Veil checks fencing
 with an unbounded open permit set.
 
+The Lean extraction workflow requires `reg_step` to probe with zero refusals
+and compiles the extracted reducer. The world model mechanically links
+`step_with` to `reg_step` at its stated bounds. The link from `reg_step` to Veil
+still relies on review. The proposed `reg_step_refines` theorem would map each
+successful, enabled register step from a reachable state to a `next` step of
+`FleetMoveVeil.relationalTransitionSystem` under a state projection. After a
+Permit CAS wins and before settlement, `reg_actions` enables a Continue at the
+winning node while Veil's `spawnContinue` records it at the old incumbent.
+A projection that preserves the node of an in-flight Continue exposes this
+difference.
+
 ## Running
 
 External tools live outside the repository (`~/.local/opt/fleet-formal` for TLC and CommunityModules
@@ -52,6 +63,8 @@ tested base; Linux full runs every cell nightly.
 
 ```sh
 hirsel test --libraries core --backend cranelift core/programs/fleet_kernel
+python3 tools/lean/check.py --hirsel "$(command -v hirsel)" --probe-fleet
+python3 tools/lean/check.py --hirsel "$(command -v hirsel)" --check-fleet
 python3 proofs/fleet/check_proofs.py                      # every check
 python3 proofs/fleet/check_proofs.py --list               # each check and its module
 python3 proofs/fleet/check_proofs.py --module FleetControl

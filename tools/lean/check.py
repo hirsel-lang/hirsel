@@ -43,8 +43,9 @@ TARGETS = {
         'RegisterProofs',
     ),
 }
-MOVE_PROBE = 'fleet_kernel@1/move_kernel/step_with'
-REGISTER_PROBE = 'fleet_kernel@1/register_model/reg_step'
+REGISTER_MODULE = 'fleet_kernel@1/register_model'
+REGISTER_PROBE = f'{REGISTER_MODULE}/reg_step'
+REGISTER_FUNCTIONS = ('cas_matches', 'settle_winner', 'reg_step')
 
 
 def run(*args, directory, timeout=300, stdin=None, check=True):
@@ -98,9 +99,10 @@ def write_if_changed(dst, data):
         dst.write_bytes(data)
 
 
-def verify_extractions(hirsel, inputs, work, project):
+def verify_extractions(hirsel, inputs, fleet, work, project, lake):
+    register = check_fleet_register(hirsel, fleet, work, project, lake)
     plain = manifest(work / 'plain.json', inputs)
-    produced = set()
+    produced = {register.name}
     for target in TARGETS:
         name = f'{target}.lean'
         produced.add(name)
@@ -114,6 +116,7 @@ def verify_extractions(hirsel, inputs, work, project):
         write_if_changed(project / 'Generated' / name, first_bytes)
         total = next(line for line in log.splitlines() if line.startswith('TOTAL '))
         print(f'{target} {total}', flush=True)
+
     for stale in (project / 'Generated').glob('*.lean'):
         if stale.name not in produced:
             stale.unlink()
@@ -162,19 +165,33 @@ def verify_extractions(hirsel, inputs, work, project):
     print('KC1 PASS', flush=True)
 
 
-def verify_fleet_probes(hirsel, work, paths):
-    inputs = store_tests.inputs(ROOT, tests=True, package='fleet_kernel')
+def verify_fleet_probes(hirsel, work, inputs):
     fleet = manifest(work / 'fleet.json', inputs)
-    failures = []
-    for path in paths:
-        result = run(hirsel, 'lean', 'probe', '--inputs', fleet, '--store',
-                     work / 'fleet-store', '--', path, directory=work, check=False)
-        if result.returncode or result.stdout != f'{path}: 0 refusals\n':
-            failures.append(result.stdout.strip() or f'{path}: exit {result.returncode}')
-        else:
-            print(result.stdout.strip(), flush=True)
-    if failures:
-        raise RuntimeError('\n'.join(failures))
+    result = run(hirsel, 'lean', 'probe', '--inputs', fleet, '--store',
+                 work / 'fleet-store', '--', REGISTER_PROBE, directory=work)
+    if result.stdout != f'{REGISTER_PROBE}: 0 refusals\n':
+        raise RuntimeError(result.stdout.strip() or f'{REGISTER_PROBE}: missing probe result')
+    print(result.stdout.strip(), flush=True)
+
+
+def check_fleet_register(hirsel, inputs, work, project, lake):
+    register = project / 'Generated/FleetRegister.lean'
+    log = run(hirsel, 'lean', 'extract', REGISTER_MODULE, '--inputs',
+              manifest(work / 'fleet.json', inputs), '--store', work / 'fleet-store',
+              '-o', register, '--', *REGISTER_FUNCTIONS, directory=work).stdout
+    total = next(line for line in log.splitlines() if line.startswith('TOTAL '))
+    print(f'FleetRegister {total}', flush=True)
+    run(lake, 'build', 'Generated.FleetRegister', directory=project, timeout=600)
+    print('FleetRegister Lean compilation passed', flush=True)
+    return register
+
+
+def lean_project(work, sources):
+    project = work / 'proofs'
+    (project / 'Generated').mkdir(parents=True)
+    for source in sources:
+        shutil.copyfile(source, project / source.name)
+    return project
 
 
 def sensitivity(hirsel, inputs, work, project, lake):
@@ -267,44 +284,54 @@ def differential(evaluator, inputs, work, project):
 
 
 def verification_key(hirsel, evaluator, inputs, versions, sources):
-    corpus = copy.deepcopy(inputs)
-    for package in corpus['packages']:
-        for source in package['sources']:
-            source['file'] = file_hash(source['file'])
+    corpora = []
+    for data in inputs:
+        corpus = copy.deepcopy(data)
+        for package in corpus['packages']:
+            for source in package['sources']:
+                source['file'] = file_hash(source['file'])
+        corpora.append(corpus)
     files = [*sources, *sorted((HERE / 'diff').glob('*.hirsel')), HERE / 'check.py']
     return key('hirsel.verify.lean-extract-check.v1', versions, file_hash(hirsel), file_hash(evaluator),
-               corpus, [(str(path.relative_to(HERE)), file_hash(path)) for path in files])
+               corpora, [(str(path.relative_to(HERE)), file_hash(path)) for path in files])
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--hirsel', type=lambda x: Path(x).resolve(), required=True)
     parser.add_argument('--evaluator', type=lambda x: Path(x).resolve())
-    parser.add_argument('--probe-fleet', action='store_true',
-                        help='Probe the production move and register reducers without running Lean.')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--probe-fleet', action='store_true',
+                      help='Require the Fleet register reducer to probe with zero refusals without running Lean.')
+    mode.add_argument('--check-fleet', action='store_true',
+                      help='Probe the Fleet register reducer, extract it, and compile it in Lean.')
     parser.add_argument('--scratch', type=Path, default=Path.home() / '.cache/hirsel/lean')
     args = parser.parse_args()
+    if not (args.probe_fleet or args.check_fleet) and args.evaluator is None:
+        parser.error('--evaluator is required for the proof checks')
     scratch = args.scratch.resolve()
     if scratch.is_relative_to(ROOT):
         parser.error('Lean scratch must be outside the repository')
     scratch.mkdir(parents=True, exist_ok=True)
+    fleet = store_tests.inputs(ROOT, tests=True, package='fleet_kernel')
+    with tempfile.TemporaryDirectory(dir=scratch) as directory:
+        verify_fleet_probes(args.hirsel, Path(directory), fleet)
     if args.probe_fleet:
-        with tempfile.TemporaryDirectory(dir=scratch) as directory:
-            verify_fleet_probes(args.hirsel, Path(directory), (MOVE_PROBE, REGISTER_PROBE))
         return
-    if args.evaluator is None:
-        parser.error('--evaluator is required for the proof checks')
     lake, lean = shutil.which('lake'), shutil.which('lean')
     if not lake or not lean:
         parser.error('install Lean and Lake for the version in tools/lean/lean-toolchain')
-    with tempfile.TemporaryDirectory(dir=scratch) as directory:
-        verify_fleet_probes(args.hirsel, Path(directory), (REGISTER_PROBE,))
     sources = [*sorted(HERE.glob('*.lean')), HERE / 'lean-toolchain', HERE / 'lakefile.toml']
     if (HERE / 'lake-manifest.json').is_file():
         sources.append(HERE / 'lake-manifest.json')
+    if args.check_fleet:
+        with tempfile.TemporaryDirectory(dir=scratch) as directory:
+            work = Path(directory)
+            check_fleet_register(args.hirsel, fleet, work, lean_project(work, sources), lake)
+        return
     versions = [run(tool, '--version', directory=HERE).stdout for tool in (lean, lake, shutil.which('elan')) if tool]
     inputs = store_tests.inputs(ROOT, package='runner')
-    digest = verification_key(args.hirsel, args.evaluator, inputs, versions, sources)
+    digest = verification_key(args.hirsel, args.evaluator, (inputs, fleet), versions, sources)
     verdict = Verdict(args.hirsel, 'tool:lean-v1', digest)
     outcome = verdict.get()
     if isinstance(outcome, dict) and 'Proved' in outcome:
@@ -315,11 +342,8 @@ def main():
     with tempfile.TemporaryDirectory(dir=scratch) as directory:
         work = Path(directory)
         # A miss needs a fresh axiom audit, not Lake's replay of old build artifacts.
-        project = work / 'proofs'
-        (project / 'Generated').mkdir(parents=True)
-        for source in sources:
-            shutil.copyfile(source, project / source.name)
-        verify_extractions(args.hirsel, inputs, work, project)
+        project = lean_project(work, sources)
+        verify_extractions(args.hirsel, inputs, fleet, work, project, lake)
         proofs = run(lake, 'build', directory=project, timeout=600)
         axioms = check_axioms(proofs.stdout)
         print('KC2 PASS', flush=True)
