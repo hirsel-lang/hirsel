@@ -1,0 +1,151 @@
+const DESIRED_NODE: u64 = 2
+
+type Progress: key = MoveRequest | ClaimDelivery | HeadObservation | ControllerRestart
+
+fn reconciled(s: World) -> bool {
+    s.kernel.incumbent_node == DESIRED_NODE
+}
+
+fn stable_request_actions(s: World, mut out: List[WorldAction]) {
+    let mut enabled: List[WorldAction] = list.new()
+    actions(s, mut enabled)
+    for action in enabled {
+        let allowed = match action {
+            Move(node, _) => node == DESIRED_NODE,
+            Recover(_, _) => false,
+            SpawnContinue(_) => s.next_continue == FIRST_CONTINUE,
+            _ => true,
+        }
+        if allowed {
+            list.push(mut out, action)
+        }
+    }
+}
+
+fn stable_request_world() -> std.model.Model[World, WorldAction] {
+    // The operator keeps one destination and issues no competing recovery order.
+    // One writer Continue can consume an epoch and supersede the first permit.
+    // The three-epoch world leaves room for that Continue and the retried move.
+    let mut m = world_model(FAULT_EPOCHS, true)
+    m.actions = stable_request_actions
+    list.push(
+        mut m.always,
+        std.model.Always(
+            label: "stays reconciled",
+            holds: fn(before: World, _action: WorldAction, after: World) -> bool {
+                !reconciled(before) || reconciled(after)
+            },
+        ),
+    )
+    m
+        .sometimes = [
+        std.model.Sometimes(
+            label: "reconciled on the second permit",
+            holds: fn(s: World) -> bool {
+                reconciled(s) && s.kernel.next_attempt_seq == FAULT_PERMITS + 1
+            },
+        ),
+    ]
+    m
+        .sometimes_step = [
+        std.model.SometimesStep(
+            label: "reconciled after a persisted undecided outcome and restart",
+            holds: fn(before: World, _action: WorldAction, after: World) -> bool {
+                before.recovered_undecided && !reconciled(before) && reconciled(after)
+            },
+        ),
+    ]
+    take m
+}
+
+fn reconciliation_law(fair_observation: bool) -> std.model.LeadsTo[World, WorldAction, Progress] {
+    std.model.LeadsTo(
+        // The destination is fixed from the start. All disruptions have finite
+        // budgets, so checking every state also checks every fault-free suffix.
+        premise: fn(_s: World) -> bool {
+            true
+        },
+        goal: reconciled,
+        fair_class: fn(action: WorldAction) -> Option[Progress] {
+            match action {
+                Move(_, Commit) => Some(MoveRequest),
+                ExecCas(_) => Some(ClaimDelivery),
+                ReadHead(Commit)
+                    | LocalRestart(_, Commit) if fair_observation => Some(HeadObservation),
+                Restart => Some(ControllerRestart),
+                _ => None,
+            }
+        },
+    )
+}
+
+/// bug: Leave the incumbent on the old node after a persist cut, lost reply, or superseded claim.
+/// oracle: The closed V1 graph stays reconciled after reaching the fixed desired node under weak fairness.
+@test
+fn move_world_eventually_stays_reconciled(out: Stdout) -> Result[(), ()] waits {
+    let m = stable_request_world()
+    let b = bounds()
+    let stats = match std.model.explore(m, b) {
+        Closed(take stats) => take stats,
+        ToDepth(_, _) => fail("reconciliation world did not close"),
+        Failed(failure) => {
+            let mut report = string.new()
+            std.model.report(failure, mut report)
+            fail(take report)
+        },
+    }
+    match std.model.leads_to(m, b, reconciliation_law(true)) {
+        Satisfied => {},
+        Inconclusive(_) => fail("reconciliation liveness search did not close"),
+        LivenessHandler(name, cause) => fail("reconciliation \(name): \(cause)"),
+        LivenessViolated(trace) => {
+            let mut report = string.from("reconciliation violated after prefix:")
+            for action in trace.prefix {
+                string.push(mut report, " ")
+                show(action, mut report)
+            }
+            string.push(mut report, "; cycle:")
+            for action in trace.cycle {
+                string.push(mut report, " ")
+                show(action, mut report)
+            }
+            fail(take report)
+        },
+    }
+    let _ = stdout.write(
+        out, "V5b Satisfied (Closed): \(stats.states) states, \(stats.edges) edges, depth \(stats.depth)\n",
+    )
+    Ok(())
+}
+
+/// bug: Treat indefinite starvation of head settlement as progress once a claim wins.
+/// oracle: Dropping only head-observation fairness yields an enabled, unreconciled lasso.
+@test
+fn move_world_unfair_head_observation_replays_lasso() -> Result[(), ()] {
+    let m = stable_request_world()
+    let b = bounds()
+    let LivenessViolated(trace) = std.model.leads_to(m, b, reconciliation_law(false)) else {
+        fail("unfair head observation must violate reconciliation")
+    }
+    assert(trace.initial == 0 && trace.trigger == 0 && list.len(trace.cycle) > 0)
+    let mut replay = clone(trace.prefix)
+    for action in trace.cycle {
+        list.push(mut replay, action)
+    }
+    let FollowedTrace(_) = std.model.follow(m, b, replay) else {
+        fail("the reconciliation lasso must follow enabled V1 edges")
+    }
+    let mut state = clone(m.init[trace.initial])
+    for action in trace.prefix {
+        assert(!reconciled(state))
+        state = m.step(state, action)
+    }
+    assert(state.writer == DESIRED_NODE && state.kernel.known_head != state.head)
+    let entry = clone(state)
+    for action in trace.cycle {
+        assert(!reconciled(state))
+        state = m.step(state, action)
+    }
+    assert(state == entry)
+    Ok(())
+}
