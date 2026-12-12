@@ -38,6 +38,13 @@ fn copy_len(s: String) -> u64 {
 
 ### LANG-7: Names
 
+`bytes` and `region` follow the same [keyword rule](syntax.md#lang-2-keywords) as
+other reserved words. Both may name record fields and labelled variant payloads.
+They are reserved as binding and parameter names, including in closures with
+inferred parameter types and after a parameter mode. LANG-2 reports the reserved
+word at its token when it appears in a parameter name position in
+[LANG-5](syntax.md#lang-5-grammar).
+
 Qualified lookup uses PROG-2 visibility. A merged core module admits a package-visible
 extension only for readers in its defining package, before deciding ambiguity. A contextual
 variant must be visible to the reader even when the expected type selects it.

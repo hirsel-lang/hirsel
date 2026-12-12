@@ -70,7 +70,7 @@ impl<const BORROWED: bool> Parser<'_, BORROWED> {
     }
     fn parameter(&mut self, header: Header) -> Parsed<NodeId> {
         let s = self.pos;
-        if self.token(0).kind.is_keyword() && self.word(1) == sym::COLON {
+        if self.reserved_parameter_name(header, 0) {
             return self.name_error();
         }
         let k = if self.eat(sym::TAKE) {
@@ -81,13 +81,16 @@ impl<const BORROWED: bool> Parser<'_, BORROWED> {
             NodeKind::BytesParameter
         } else if header != Header::Closure
             && self.at(sym::STEPS)
-            && self.token(1).kind == TokenKind::Ident
+            && (self.token(1).kind == TokenKind::Ident || self.reserved_parameter_name(header, 1))
         {
             self.bump();
             NodeKind::StepsParameter
         } else {
             NodeKind::Parameter
         };
+        if k != NodeKind::Parameter && self.reserved_parameter_name(header, 0) {
+            return self.name_error();
+        }
         if matches!(self.word(0), sym::TAKE | sym::MUT | sym::BYTES) {
             return self.fail("LANG-5", "a parameter has at most one mode");
         }
@@ -109,6 +112,15 @@ impl<const BORROWED: bool> Parser<'_, BORROWED> {
         };
         let t = self.ty()?;
         self.node(s, k, n, &[t])
+    }
+
+    fn reserved_parameter_name(&self, header: Header, offset: usize) -> bool {
+        self.token(offset).kind.is_keyword()
+            && match self.word(offset + 1) {
+                sym::COLON => true,
+                sym::COMMA | sym::RPAREN => header == Header::Closure,
+                _ => false,
+            }
     }
 }
 

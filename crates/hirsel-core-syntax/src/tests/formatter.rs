@@ -585,8 +585,14 @@ fn reserved_keywords_are_reported_at_the_name() {
         let word = symbols.text(symbol);
         for (prefix, suffix) in [
             ("fn f(", ": u8) {}"),
+            ("fn f(take ", ": u8) {}"),
+            ("fn f(steps ", ": u64) {}"),
             ("fn f() { let g = fn(", ": u8) {} }"),
+            ("fn f() { let g = fn(", ") {} }"),
+            ("fn f() { let g = fn(", ", x) {} }"),
+            ("fn f() { let g = fn(take ", ") {} }"),
             ("fn f(g: fn(", ": u8)) {}"),
+            ("fn f(g: fn(steps ", ": u64)) {}"),
             ("fn f() { let Some(mut ", ") = Some(0u8) else { return } }"),
         ] {
             let source = format!("{prefix}{word}{suffix}");
