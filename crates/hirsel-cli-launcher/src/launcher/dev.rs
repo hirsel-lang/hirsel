@@ -86,7 +86,7 @@ impl DevIngress {
         std::fs::create_dir_all(cwd.join("catalog"))?;
         Ok(Self {
             poll: Readiness::new()?,
-            ingress: Ingress::new(program, cwd, None, Vec::new(), None, WAKE_WAITERS),
+            ingress: Ingress::new(program, cwd, None, Vec::new(), None, WAKE_WAITERS, true),
             _staged: staged,
             held: None,
             key: key.map(str::to_owned),
@@ -580,8 +580,6 @@ impl Packed {
             },
         };
         let state = private_dir(state.to_path_buf())?;
-        // The host image opens its one Dir grant, `catalog`, before it reads its mode. An
-        // ingress never creates a store in it.
         let ingress = state.join("ingress");
         std::fs::create_dir_all(ingress.join("catalog"))?;
         let images = DevImages::default();
@@ -593,7 +591,16 @@ impl Packed {
             || Ok(opened),
             cgroup::delegated,
         )?;
-        launcher.supervise_ingress(program.clone(), ingress, None, Vec::new(), WAKE_WAITERS)?;
+        let front = Ingress::new(
+            program.clone(),
+            ingress,
+            None,
+            Vec::new(),
+            launcher.sinks(),
+            WAKE_WAITERS,
+            true,
+        );
+        launcher.supervisor.supervise_ingress(front);
         let pack_host = crate::operator_cli::installed("pack_host")
             .map_err(|error| io::Error::other(error.to_string()))?;
         launcher.supervisor.retired_code_bytes = retired_code_bytes;

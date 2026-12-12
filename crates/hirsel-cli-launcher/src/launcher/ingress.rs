@@ -113,6 +113,7 @@ pub(crate) struct Ingress {
     keks: Vec<u32>,
     sinks: Option<Sinks>,
     waiters: u64,
+    development: bool,
     running: Option<Running>,
     due: Option<Instant>,
     delay: Duration,
@@ -264,14 +265,10 @@ pub(crate) fn wake_waiters(
     }
 }
 
-/// The ingress helper `program`'s command: a helper's environment, its designation and
+/// The ingress `program`'s command: its environment, its designation and
 /// `host.wake.waiters`.
-pub(super) fn command(
-    program: &std::path::Path,
-    https: Option<bool>,
-    waiters: u64,
-) -> std::process::Command {
-    let mut command = crate::child_env::helper_command(program);
+pub(super) fn command(program: &Path, https: Option<bool>, waiters: u64, dev: bool) -> Command {
+    let mut command = crate::child_env::platform_command(program, dev);
     command.arg("ingress").arg(waiters.to_string());
     // SAFETY: getpid has no failure.
     let parent = unsafe { libc::getpid() };
@@ -288,6 +285,7 @@ impl Ingress {
         keks: Vec<u32>,
         sinks: Option<Sinks>,
         waiters: u64,
+        development: bool,
     ) -> Self {
         Self {
             program,
@@ -296,6 +294,7 @@ impl Ingress {
             keks,
             sinks,
             waiters,
+            development,
             running: None,
             due: Some(Instant::now()),
             delay: Duration::ZERO,
@@ -325,6 +324,7 @@ impl Ingress {
             &self.program,
             self.edge.as_ref().map(|edge| edge.https.is_some()),
             self.waiters,
+            self.development,
         );
         let null = File::options()
             .read(true)
@@ -753,6 +753,7 @@ mod tests {
             vec![1],
             None,
             WAKE_WAITERS,
+            false,
         );
         let error = ingress.start(&poll).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
@@ -793,6 +794,7 @@ mod tests {
             vec![1],
             None,
             WAKE_WAITERS,
+            false,
         );
         let error = ingress.start(&poll).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
@@ -822,6 +824,7 @@ mod tests {
             Vec::new(),
             None,
             WAKE_WAITERS,
+            false,
         );
         let error = ingress.start(&poll).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
@@ -841,6 +844,7 @@ mod tests {
             Vec::new(),
             None,
             WAKE_WAITERS,
+            false,
         );
         let error = ingress.start(&poll).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
@@ -970,6 +974,7 @@ mod tests {
             Vec::new(),
             None,
             WAKE_WAITERS,
+            false,
         );
         let mut notices = Vec::new();
         assert!(!ingress.turn(&poll, &[], &mut notices).unwrap());

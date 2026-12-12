@@ -120,7 +120,7 @@ pub(super) struct Rig<I = Scripts> {
 }
 
 /// A rig whose image `i` is the shell script body `scripts[i]`.
-fn rig(scripts: &[&str]) -> Rig {
+pub(super) fn rig(scripts: &[&str]) -> Rig {
     let dir = tempfile::tempdir().unwrap();
     let state = super::private_dir(dir.path().join("state")).unwrap();
     let launcher = Launcher::new(&state, Leader, || Ok(images(dir.path(), scripts))).unwrap();
@@ -932,6 +932,7 @@ fn hosted(rig: &mut Rig, script: &str) -> PathBuf {
         Some(operator),
         Default::default(),
         None,
+        super::bootstrap::CatalogMode::Service,
     ));
     work
 }

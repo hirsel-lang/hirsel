@@ -227,7 +227,15 @@ fn stock_ingress_funds_a_thousand_class_fronts() {
     let work = tempfile::tempdir().unwrap();
     fs::create_dir(work.path().join("catalog")).unwrap();
     let poll = Readiness::new().unwrap();
-    let mut ingress = Ingress::new(host, work.path().into(), None, vec![], None, WAKE_WAITERS);
+    let mut ingress = Ingress::new(
+        host,
+        work.path().into(),
+        None,
+        vec![],
+        None,
+        WAKE_WAITERS,
+        false,
+    );
     let mut events = [ReadyEvent::EMPTY; 8];
     let mut advance = |ingress: &mut Ingress| {
         let wait = ingress.timeout().unwrap_or(Duration::from_secs(5));

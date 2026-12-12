@@ -64,6 +64,7 @@ fn telemetry_exit_64_reaches_the_operator_socket() {
         Some(listener),
         policy,
         rig.launcher.sinks(),
+        super::bootstrap::CatalogMode::Service,
     ));
 
     let answer = std::thread::scope(|scope| {

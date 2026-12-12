@@ -234,6 +234,15 @@ pub fn helper_command(program: impl AsRef<OsStr>) -> Command {
     command
 }
 
+/// Production ingress and catalog use the host's default workers. Dev uses the helper cap.
+pub(crate) fn platform_command(program: &Path, development: bool) -> Command {
+    if development {
+        helper_command(program)
+    } else {
+        command(program, Kind::Helper)
+    }
+}
+
 /// `program` with an environment of exactly the names `kind` inherits from this process,
 /// and an application's own XDG bases.
 pub fn command(program: impl AsRef<OsStr>, kind: Kind) -> Command {

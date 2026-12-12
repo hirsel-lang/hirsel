@@ -36,9 +36,10 @@ fn an_operators_limit_holds() {
 }
 
 #[test]
-fn production_pack_host_is_uncapped_while_dev_pack_host_and_helpers_cap_default_workers() {
-    use super::{WorkspaceSettings, command, command_with_worker_cap};
-    use crate::child_env::{HELPER_DEFAULT_MAX_WORKERS, untied_workers};
+fn serving_process_worker_caps_follow_the_launcher_mode() {
+    use super::{WorkspaceSettings, command_with_worker_cap};
+    use crate::child_env::{HELPER_DEFAULT_MAX_WORKERS, helper_command, untied_workers};
+    use crate::launcher::{bootstrap, dev, ingress, journal, laws, link};
     use hirsel_rt_kernel::units::{UNTIED_WORKERS_ENV, capped_default_workers};
     use std::path::Path;
 
@@ -50,55 +51,73 @@ fn production_pack_host_is_uncapped_while_dev_pack_host_and_helpers_cap_default_
         )
     });
 
-    // Production PackHost (G-33 / host run) never injects a worker cap: when HIRSEL_UNTIED
-    // is unset, pack_host resolves full available_parallelism(); when set, it inherits it.
-    let prod = command(Path::new("/bin/true"), WorkspaceSettings::DEFAULT, 4 * GIB);
-    assert_eq!(untied_workers(&prod), env_override);
-    let prod_none = command_with_worker_cap(
-        Path::new("/bin/true"),
-        WorkspaceSettings::DEFAULT,
-        4 * GIB,
-        None,
+    let program = Path::new("/bin/true");
+    let mut rig = laws::rig(&[]);
+    let cwd = rig.dir.path();
+    let supervisor = &mut rig.launcher.supervisor;
+    supervisor.supervise_pack_host(program.into(), WorkspaceSettings::DEFAULT, 64, cwd.into());
+    let prod = supervisor.pack_config.take().unwrap();
+    supervisor
+        .supervise_dev_pack_host(program.into(), cwd.into(), cwd, cwd)
+        .unwrap();
+    let dev_pack = supervisor.pack_config.take().unwrap();
+    assert_eq!(prod.default_worker_cap, None);
+    assert_eq!(
+        dev_pack.default_worker_cap,
+        Some(HELPER_DEFAULT_MAX_WORKERS)
     );
-    assert_eq!(untied_workers(&prod_none), env_override);
+    let pack_command = |pack: &super::PackConfig| {
+        command_with_worker_cap(
+            &pack.program,
+            pack.workspace,
+            pack.memory_limit,
+            pack.default_worker_cap,
+        )
+    };
 
-    // Dev PackHost caps default workers to <= HELPER_DEFAULT_MAX_WORKERS unless HIRSEL_UNTIED
-    // was explicitly set in the environment.
-    let dev = command_with_worker_cap(
-        Path::new("/bin/true"),
-        WorkspaceSettings::DEFAULT,
-        4 * GIB,
-        Some(HELPER_DEFAULT_MAX_WORKERS),
-    );
-    assert_eq!(untied_workers(&dev), Some(expected_cap));
-    if env_override.is_none() {
-        assert!(expected_cap <= HELPER_DEFAULT_MAX_WORKERS);
+    for (name, cmd) in [
+        ("pack_host", pack_command(&prod)),
+        (
+            "platform_main ctl",
+            bootstrap::command(program, Some(0), bootstrap::CatalogMode::Service),
+        ),
+        (
+            "dev launcher ctl",
+            bootstrap::command(program, Some(0), bootstrap::CatalogMode::Development),
+        ),
+        (
+            "platform_main ingress",
+            ingress::command(program, None, ingress::WAKE_WAITERS, false),
+        ),
+    ] {
+        assert_eq!(untied_workers(&cmd), env_override, "{name}");
     }
 
-    // Single-purpose platform/fleet helpers cap default workers identically.
-    let bucket = crate::fleet_dev::local_bucket_command(Path::new("/bin/true"));
-    let ctl = crate::launcher::bootstrap::command(Path::new("/bin/true"), 0);
-    let ingress = crate::launcher::ingress::command(
-        Path::new("/bin/true"),
-        None,
-        crate::launcher::ingress::WAKE_WAITERS,
-    );
-    let janitor = crate::launcher::journal::command(Path::new("/bin/true")).unwrap();
-    let link = crate::launcher::link::command(Path::new("/bin/true")).unwrap();
     for (name, cmd) in [
-        ("local_bucket", bucket),
-        ("platform_main ctl", ctl),
-        ("platform_main ingress", ingress),
-        ("fleet_janitor", janitor),
-        ("fleet_link", link),
+        ("dev pack_host", pack_command(&dev_pack)),
+        (
+            "package dev ctl",
+            bootstrap::command(program, None, bootstrap::CatalogMode::PackageDev),
+        ),
+        (
+            "dev ingress",
+            ingress::command(program, None, ingress::WAKE_WAITERS, true),
+        ),
+        ("helper_command", helper_command(program)),
+        (
+            "local_bucket",
+            crate::fleet_dev::local_bucket_command(program),
+        ),
+        ("fleet_janitor", journal::command(program).unwrap()),
+        ("fleet_link", link::command(program).unwrap()),
     ] {
         assert_eq!(untied_workers(&cmd), Some(expected_cap), "{name}");
     }
 
     // Dev child environment preparation bounds default workers and honors explicit HIRSEL_UNTIED.
-    let mut dev_default = crate::launcher::dev::plain(Path::new("/bin/true"), &[]);
+    let mut dev_default = dev::plain(program, &[]);
     dev_default.env_remove(UNTIED_WORKERS_ENV);
-    crate::launcher::dev::prepare_environment(&mut dev_default);
+    dev::prepare_environment(&mut dev_default);
     assert_eq!(
         untied_workers(&dev_default),
         Some(capped_default_workers(
@@ -107,8 +126,8 @@ fn production_pack_host_is_uncapped_while_dev_pack_host_and_helpers_cap_default_
         ))
     );
 
-    let mut dev_explicit = crate::launcher::dev::plain(Path::new("/bin/true"), &[]);
+    let mut dev_explicit = dev::plain(program, &[]);
     dev_explicit.env(UNTIED_WORKERS_ENV, "12");
-    crate::launcher::dev::prepare_environment(&mut dev_explicit);
+    dev::prepare_environment(&mut dev_explicit);
     assert_eq!(untied_workers(&dev_explicit), Some(12));
 }

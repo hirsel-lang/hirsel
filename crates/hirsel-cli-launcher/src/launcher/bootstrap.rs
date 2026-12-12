@@ -77,8 +77,10 @@ pub(super) fn configure_host(
     );
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum CatalogMode {
     Service,
+    /// Full host catalog with loopback origins enabled for `dev launcher`.
     Development,
     PackageDev,
 }
@@ -145,6 +147,7 @@ impl<I: super::Images> super::Launcher<I> {
             operator,
             policy,
             self.sinks(),
+            settings.mode,
         ));
         Ok(())
     }
@@ -200,6 +203,7 @@ pub(super) struct Bootstrap {
     cwd: PathBuf,
     operator: Option<UnixListener>,
     uid: u32,
+    mode: CatalogMode,
     sinks: Option<Sinks>,
     schedule: Schedule,
     running: Option<Running>,
@@ -207,13 +211,15 @@ pub(super) struct Bootstrap {
     stopped: Option<i32>,
 }
 
-/// The host `program`'s command: a helper's environment and the operator listener's
-/// designation for `uid`.
-pub(super) fn command(program: &std::path::Path, uid: u32) -> Command {
-    let mut command = crate::child_env::helper_command(program);
-    // SAFETY: getpid has no failure.
-    let parent = unsafe { libc::getpid() };
-    command.env(OPERATOR_ENV, format!("{parent}:{OPERATOR_FD}:{uid}"));
+/// The catalog's environment and, when inherited, the operator listener's designation.
+pub(super) fn command(program: &std::path::Path, uid: Option<u32>, mode: CatalogMode) -> Command {
+    let mut command =
+        crate::child_env::platform_command(program, matches!(mode, CatalogMode::PackageDev));
+    if let Some(uid) = uid {
+        // SAFETY: getpid has no failure.
+        let parent = unsafe { libc::getpid() };
+        command.env(OPERATOR_ENV, format!("{parent}:{OPERATOR_FD}:{uid}"));
+    }
     command
 }
 
@@ -227,6 +233,7 @@ impl Bootstrap {
         operator: Option<UnixListener>,
         policy: HostPolicy,
         sinks: Option<Sinks>,
+        mode: CatalogMode,
     ) -> Self {
         // SAFETY: geteuid has no failure.
         let uid = unsafe { libc::geteuid() };
@@ -236,6 +243,7 @@ impl Bootstrap {
             cwd,
             operator,
             uid,
+            mode,
             sinks,
             schedule: Schedule {
                 policy,
@@ -284,11 +292,11 @@ impl Bootstrap {
                 std::fs::remove_file(path)?;
             }
         }
-        let mut command = if self.operator.is_some() {
-            command(&self.program, self.uid)
-        } else {
-            crate::child_env::helper_command(&self.program)
-        };
+        let mut command = command(
+            &self.program,
+            self.operator.as_ref().map(|_| self.uid),
+            self.mode,
+        );
         command.args(&self.args);
         let null = File::options().read(true).open("/dev/null")?;
         let mut slots = vec![

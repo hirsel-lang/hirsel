@@ -155,6 +155,34 @@ fn a_linked_xdg_base_refuses() {
 }
 
 #[test]
+fn ingress_worker_cap_is_a_dev_default() {
+    use super::super::ingress::{WAKE_WAITERS, command};
+    use crate::child_env::{HELPER_DEFAULT_MAX_WORKERS, untied_workers};
+    use hirsel_rt_kernel::units::{UNTIED_WORKERS_ENV, capped_default_workers, env_untied_workers};
+
+    let program = Path::new("/bin/true");
+    let production = command(program, Some(true), WAKE_WAITERS, false);
+    let inherited = std::env::var_os(UNTIED_WORKERS_ENV);
+    assert_eq!(
+        production
+            .get_envs()
+            .find(|(name, _)| *name == UNTIED_WORKERS_ENV)
+            .and_then(|(_, value)| value),
+        inherited.as_deref(),
+    );
+
+    let dev = command(program, None, WAKE_WAITERS, true);
+    let cap = capped_default_workers(
+        HELPER_DEFAULT_MAX_WORKERS,
+        hirsel_rt_kernel::host::sys::allowed_cpu_count(),
+    );
+    assert_eq!(
+        untied_workers(&dev),
+        Some(env_untied_workers().unwrap_or(cap))
+    );
+}
+
+#[test]
 fn children_inherit_only_their_allowlist() {
     if std::env::var_os(ROLE).is_none() {
         // The launcher is a fresh process whose environment holds the secrets, a random
@@ -373,9 +401,17 @@ fn children_inherit_only_their_allowlist() {
                 PACK_HOST_LIMIT,
             )
         }),
-        ("bootstrap", |p| super::super::bootstrap::command(p, 0)),
+        ("bootstrap", |p| {
+            use super::super::bootstrap;
+            bootstrap::command(p, Some(0), bootstrap::CatalogMode::Service)
+        }),
         ("ingress", |p| {
-            super::super::ingress::command(p, Some(true), super::super::ingress::WAKE_WAITERS)
+            super::super::ingress::command(
+                p,
+                Some(true),
+                super::super::ingress::WAKE_WAITERS,
+                false,
+            )
         }),
         ("journal", |p| super::super::journal::command(p).unwrap()),
         ("link", |p| super::super::link::command(p).unwrap()),
@@ -397,14 +433,13 @@ fn children_inherit_only_their_allowlist() {
             (kind == "pack host").then_some(PACK_HOST_LIMIT),
             "{kind}"
         );
-        // Single-purpose helpers bound default untied workers; production pack hosts stay
-        // uncapped so they use full available_parallelism() unless HIRSEL_UNTIED is set.
-        let expected_workers = (kind != "pack host").then(|| {
-            hirsel_rt_kernel::units::capped_default_workers(
-                crate::child_env::HELPER_DEFAULT_MAX_WORKERS,
-                hirsel_rt_kernel::host::sys::allowed_cpu_count(),
-            )
-        });
+        let expected_workers =
+            (!matches!(kind, "pack host" | "bootstrap" | "ingress")).then(|| {
+                hirsel_rt_kernel::units::capped_default_workers(
+                    crate::child_env::HELPER_DEFAULT_MAX_WORKERS,
+                    hirsel_rt_kernel::host::sys::allowed_cpu_count(),
+                )
+            });
         assert_eq!(
             crate::child_env::untied_workers(&started),
             expected_workers,
