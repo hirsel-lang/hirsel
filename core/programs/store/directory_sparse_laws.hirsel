@@ -1,0 +1,185 @@
+type SparseStop: key = CrashBeforeBound | CrashAtBound | ParkWithTail
+
+// Root barriers delimit the writes and the shutdown of the child Directory.
+// Count completed barriers independently of the Log's own ack counters.
+fn sparse_io(trace: List[std.sim.fs.IoEvent], stop: SparseStop) {
+    // The first root fence creates the child. The second ends setup.
+    let mut phase = 0u64
+    let mut writes = 0u64
+    let mut syncs = 0u64
+    let mut fences = 0u64
+    let mut renames = 0u64
+    for event in trace {
+        match event {
+            DirectorySynced(0, _) => {
+                let expected = if stop == CrashAtBound && phase == 33 {
+                    2u64
+                } else {
+                    1u64
+                }
+                if phase > 1 && (writes != 2 || syncs != expected || fences != 0 || renames != 0) {
+                    fail(
+                        "sparse group \(phase): \(writes) changes, \(syncs) syncs, \(fences) fences, \(renames) renames",
+                    )
+                }
+                phase += 1
+                writes = 0
+                syncs = 0
+                fences = 0
+                renames = 0
+            },
+            FileChanged(_) => {
+                writes += 1
+            },
+            FileSynced(_) => {
+                syncs += 1
+            },
+            DirectorySynced(..) => {
+                fences += 1
+            },
+            Renamed(..) => {
+                renames += 1
+            },
+            FileRead(..) => (),
+        }
+    }
+    if phase != 34 {
+        fail("missing sparse I/O boundaries")
+    }
+    if stop == ParkWithTail && (writes != 0 || syncs != 1 || fences != 0 || renames != 0) {
+        fail("park: \(writes) changes, \(syncs) syncs, \(fences) fences, \(renames) renames")
+    }
+}
+
+fn sparse_reopen(tasks: Tasks, stop: SparseStop) -> Result[(), Error] waits {
+    let (c, hand0) = provide.clock(0, 0)
+    let mut hand = take hand0
+    let r = provide.random(30711)
+    // Keep the mount alive between Log deadlines, as in L94.
+    let sentinel_at = 1000000000u64
+    let mut sentinel = task.spawn(
+        tasks,
+        bytes 0,
+        (c, sentinel_at),
+        fn(take wait_for: (Clock, u64)) waits {
+            host.sleep_until(wait_for.0, wait_for.1)
+        },
+    )
+    let (
+        send,
+        recv,
+    ): (Sender[List[std.sim.fs.IoEvent]], Receiver[List[std.sim.fs.IoEvent]]) = channel.new(1)
+    let room = 8388608u64
+    let (
+        root,
+        server,
+    ) = sim_disk_mount_with(
+        tasks,
+        c,
+        std.sim.fs.new(),
+        std.sim.world.plan(30711),
+        room,
+        Some(IoOrder(take send)),
+    )
+    let dir = csim_publication_set_up(root, "store")?
+    let mut options = csim_publication_options()
+    options.group_commits = if stop == CrashAtBound {
+        32u32
+    } else {
+        GROUP_COMMITS
+    }
+    let mut db = open_funded(tasks, dir, c, r, options)?
+    let _ = law_table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    let rows = table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    retirement_put(mut db, rows, 100)?
+    let _ = checkpoint(mut db)?
+    let seq = file_seq(db)
+    let id = store_key_to_rep(db.store)
+    host.sync_dir(root) ?=> Io
+    for key in 0u64 .. 32 {
+        retirement_put(mut db, rows, key)?
+        let due = (key + 1) * 10000000
+        // The last group at the count limit must flush without a clock tick.
+        if key + 1 < int.widen(options.group_commits) {
+            cadence_wait(mut hand, Some(due))
+            clock.advance_to(mut hand, due)
+        }
+        cadence_wait(mut hand, Some(sentinel_at))
+        if failure_result_from_rep(journal.disk_end(dir, id, seq))? != Some(file_end(db)) {
+            fail("timed END did not expose the acknowledged frame")
+        }
+        host.sync_dir(root) ?=> Io
+    }
+    let end = file_end(db)
+    let before = logical_waist_state(mut db)?
+    if stop == ParkWithTail {
+        park(take db)?
+    } else {
+        // Keep a sender until cancellation so the worker cannot observe
+        // graceful EOF and flush END before the simulated power loss.
+        let hold = match disk_state(db).dir {
+            Some(directory) => conn.client(journal.dir_sender(directory)),
+            None => fail("expected a Directory"),
+        }
+        drop(take db)
+        drop(take hold)
+    }
+    drop(take dir)
+    let mut image = sim_disk_unmount(take root, take server)
+    sparse_io(result.unwrap(channel.receive(recv)), stop)
+    let mut cut = l66_cut(0)
+    std.sim.fs.crash(mut image, mut cut)
+    let (after, restarted) = sim_disk_mount(tasks, c, take image, std.sim.world.plan(30713), room)
+    let reopened_dir = host.open_dir(after, "store") ?=> Io
+    let (_, record) = read_page_manifest_file(reopened_dir)?
+    if record.first_live != seq {
+        fail("tiny suffix unexpectedly retired")
+    }
+    let expected = if stop != CrashBeforeBound {
+        end
+    } else {
+        72u64
+    }
+    if failure_result_from_rep(journal.disk_end(reopened_dir, id, seq))? != Some(expected) {
+        fail("unexpected durable END after power loss")
+    }
+    options.create = false
+    let mut reopened = open_funded(tasks, reopened_dir, c, r, options)?
+    if !has_lazy_checkpoint(reopened)
+        || logical_waist_state(mut reopened)?.digest != before.digest {
+        fail("replaying the sparse suffix changed the checkpoint or logical state")
+    }
+    let rd = reader(reopened)?
+    let snap = snapshot(reopened)
+    for key in 0u64 .. 32 {
+        if get(rd, snap, rows, key)? != Some(key + 100) {
+            fail("lost sparse ack \(key)")
+        }
+    }
+    // A second park must bound replay and retire the original segment.
+    park(take reopened)?
+    let (_, installed) = read_page_manifest_file(reopened_dir)?
+    if installed.first_live <= seq + 1 {
+        fail("park deferred across a second live segment")
+    }
+    drop(take reopened_dir)
+    let _ = sim_disk_unmount(take after, take restarted)
+    task.cancel(mut sentinel)
+    let _ = task.join(take sentinel)
+    Ok(())
+}
+
+@test
+fn journal_sparse_crash_reopen(tasks: Tasks) -> Result[(), Error] waits {
+    sparse_reopen(tasks, CrashBeforeBound)
+}
+
+@test
+fn directory_sparse_park_reopen(tasks: Tasks) -> Result[(), Error] waits {
+    sparse_reopen(tasks, ParkWithTail)
+}
+
+@test
+fn journal_sparse_durable_group_bound(tasks: Tasks) -> Result[(), Error] waits {
+    sparse_reopen(tasks, CrashAtBound)
+}
