@@ -164,6 +164,18 @@ const BUILTIN_SEMANTICS: &[(&str, Definitions)] = &[
         ],
     ),
     (
+        "handover",
+        &[
+            ("adopt_listener", 1),
+            ("adopt_stream", 1),
+            ("exchange", 1),
+            ("inspect_listener", 1),
+            ("inspect_stream", 1),
+            ("metadata", 1),
+            ("open_claim", 1),
+        ],
+    ),
+    (
         "host",
         &[
             ("accept", 1),

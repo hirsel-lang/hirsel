@@ -238,6 +238,12 @@ session_wire!(Event, "event tag", w, r;
         c.put(w);
         why.put(w);
     } => Self::Refused(Child::get(r)?, Refusal::get(r)?),
+    56 => HandoverEnded(c,end,id,held,count) { c.put(w);end.put(w);w.u64(*id);w.bool(*held); w.bool(count.is_some()); if let Some(n)=count {w.u32(*n);} }
+        => Self::HandoverEnded(Child::get(r)?,End::get(r)?,r.u64()?,r.bool()?,if r.bool()? {Some(r.u32()?)}else{None}),
+    57 => HandoverClaimed(c,id,count) {c.put(w);w.u64(*id);w.u32(*count);}
+        => Self::HandoverClaimed(Child::get(r)?,r.u64()?,r.u32()?),
+    58 => HandoverRefused(c,id,reason) {c.put(w);w.u64(*id);w.bytes(reason.as_bytes());}
+        => Self::HandoverRefused(Child::get(r)?,r.u64()?,r.string()?),
     3 => Ended(c, end) {
         c.put(w);
         end.put(w);

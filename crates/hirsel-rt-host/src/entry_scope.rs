@@ -211,6 +211,9 @@ impl OsProcess {
                 return Err(io::Error::from_raw_os_error(libc::EINVAL).into());
             }
             let digest = crate::host::inherited::receive_launch_image()?;
+            if !OUTPUT_ONLY && ops.grant_mask & GrantKind::Handover.bit() != 0 {
+                crate::host::handover::receive_handover(launch_options::connected_stream)?;
+            }
             let env = if ops.grant_mask & GrantKind::Env.bit() != 0 {
                 let operations = ops.env_ops.as_ref().ok_or(StartupError::EnvPatterns)?;
                 (operations.load)(input, describe_mode)?

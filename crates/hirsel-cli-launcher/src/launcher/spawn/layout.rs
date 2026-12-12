@@ -2,6 +2,7 @@
 use std::collections::BTreeMap;
 use std::io::{self, Seek, Write};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
+use std::os::unix::net::UnixStream;
 use std::process::Command;
 
 use hirsel_core_ids::launch::*;
@@ -31,6 +32,7 @@ layout!(Application {
     Rights = 3, Control = resolver::SLOT, Telemetry = TELEMETRY_SINK_FD,
     Image = 6, Front = FRONT_SESSION_FD, Places = FIRST_INHERITED_FD,
     EdgeRights = FIRST_INHERITED_FD + 1, JournalData = 10, JournalControl = 11, Assets = 12, Store = 13,
+    Handover = HANDOVER_FD,
     JournalObject = 14, Retention = RETENTION_FD, HubBindings = HUB_BINDINGS_FD,
     #[cfg(hirsel_fault_laws)] FaultInstaller = hirsel_test_platform::fault::INSTALL_FD,
 });
@@ -228,5 +230,60 @@ impl FdTable {
 
     pub fn image(&self) -> Option<RawFd> {
         self.image.map(|target| self.slots[&target].as_raw_fd())
+    }
+}
+
+pub(super) fn handover(
+    command: &mut Command,
+    slots: &mut Vec<(OwnedFd, Application)>,
+    launch: &crate::launcher::session::Launch,
+    service: Option<(u16, u16, bool)>,
+    claimant: bool,
+) -> io::Result<Option<crate::launcher::handover::Endpoint>> {
+    let host_pid = std::process::id();
+    command.env_remove(hirsel_core_ids::launch::HANDOVER_ENV);
+    let handover = if let Some((_, _, foreign)) = service
+        && crate::launcher::handover::allowed(launch)
+    {
+        let wire = hirsel_core_net::handover_wire::Channel::new(front_session_pair(
+            slots,
+            Application::Handover,
+        )?)?;
+        let mode = if claimant { "claim" } else { "cold" };
+        command.env(
+            hirsel_core_ids::launch::HANDOVER_ENV,
+            format!("{host_pid}:{}:{mode}", hirsel_core_ids::launch::HANDOVER_FD),
+        );
+        Some(crate::launcher::handover::Endpoint {
+            wire,
+            foreign,
+            claimant,
+            hello: false,
+        })
+    } else {
+        None
+    };
+    Ok(handover)
+}
+
+/// Reserve the child end in the launcher's private descriptor table.
+pub(in crate::launcher) fn front_session_pair<D: Destination>(
+    slots: &mut Vec<(OwnedFd, D)>,
+    slot: D,
+) -> io::Result<UnixStream> {
+    let (front, place) = UnixStream::pair()?;
+    slots.push((
+        crate::launcher::above_launch_slots(place.as_raw_fd())?,
+        slot,
+    ));
+    Ok(front)
+}
+
+pub(in crate::launcher) fn move_envelope(command: &mut Command, envelope: &[u8]) {
+    if !envelope.is_empty() {
+        command.arg(format!(
+            "--hirsel-move-envelope={}",
+            hirsel_core_ids::hex::encode(envelope)
+        ));
     }
 }

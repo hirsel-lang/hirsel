@@ -146,7 +146,7 @@ impl Role {
 
             "Loader" | "Dir" | "Net" | "Clock" | "Random" | "Stdout" | "Stderr" | "Stdin"
             | "Env" | "Process" | "Tasks" | "Foreign" | "Exec" | "Cred" | "Compiler"
-            | "Telemetry" | "TelemetrySource" => Role::Capability,
+            | "Handover" | "Telemetry" | "TelemetrySource" => Role::Capability,
             "Secret" => Role::Secret,
             "Cores" => Role::Cores,
             _ => return None,

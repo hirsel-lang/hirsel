@@ -2210,3 +2210,52 @@ calls ([core](core.md#provide)), and only the note's publication is replayed.
 - [Runtime law](../../core/std/tests/net.hirsel)
 - [Replay law](../../crates/hirsel-core-rt/src/tape/schedule_cases/fifo.rs)
 - [Reactor laws](../../crates/hirsel-rt-reactor/src/reactor/shared_tests.rs)
+
+### NET-21: Live TCP handover
+
+A [dedicated serving process](launch.md#live-tcp-handover) can transfer a whole
+plain TCP stream or listener and application state to its replacement. The
+kernel retains the stream queues and listener backlog. The application must
+include any bytes it has already read but has yet to process in the state.
+For a shared receive, detach both halves, retain the reader's residual bytes
+in order and join the live halves before staging.
+
+```hirsel signatures core/handover
+pub fn claim(h: Handover, n: Net, clock: Option[Clock], until: Until) -> Result[HandoverClaim, HandoverError] waits
+pub fn wait_request(h: Handover, until: Until) -> Result[HandoverRequest, HandoverError] waits
+pub fn begin(h: Handover, req: HandoverRequest) -> Result[HandoverBatch, HandoverError]
+pub fn stage_socket(mut batch: HandoverBatch, take s: Socket, take state: Bytes) -> Result[(), (HandoverError, Socket, Bytes)]
+pub fn stage_listener(mut batch: HandoverBatch, take l: Listener, take state: Bytes) -> Result[(), (HandoverError, Listener, Bytes)]
+pub fn commit(h: Handover, take batch: HandoverBatch, until: Until) -> Result[HandoverCommit, HandoverError] waits
+pub fn decline(h: Handover, id: u64, reason: String) -> Result[(), HandoverError] waits
+```
+
+The first claim returns `Empty` on a cold or recorded run. A second claim
+fails with `AlreadyClaimed`. A live claim returns `Claimed` with the offer id
+and entries in staging order only after activation. Each stream carries its
+origin, local address, peer and state. A listening entry carries its address
+and state. State is opaque bytes with no descriptor or capability authority.
+
+A request sets the id, time budget, socket count and individual and total
+state limits. Only its active id can begin a batch. The batch owns staged
+entries until commit or drop. A failed stage returns the original endpoint
+and state. Split or busy endpoints, inherited fd-3 listeners, TLS sessions
+and pending hello inspection, Unix sockets, pipes, virtual sockets, UDP and
+transmit timestamping are ineligible. Dropping the batch closes its entries.
+
+Before preparing, the recipient checks the descriptor type, listening state,
+local address and stream peer. Accepted streams and listeners require Listen
+authority on their local address. Outgoing streams require Connect authority
+on the peer, including the public reach restriction. The recipient checks
+kernel TCP options, buffer sizes and timestamp flags against the offer and
+its own socket ceiling. Receive timestamps require a live Clock. It admits
+the kernel charges, entry list and state bytes before preparation. Refusal
+of any entry releases the entire incoming batch without delivering any part.
+
+Deadlines and cancellation apply until the complete offer or preparation
+has been sent. After that point only the broker's decision or loss of the
+channel settles the operation. On rollback the original process receives
+all entries with their charges intact. Commit closes its originals before
+acknowledging the fence. A successor cannot read, write or accept before
+activation. Bytes, queued accepts, EOF and reset remain observable by the
+active owner without replaying application data.

@@ -158,6 +158,9 @@ impl super::Image {
 }
 
 pub fn dev_pack_service_refusal(services: &hirsel_launch::Services) -> Option<&'static str> {
+    if services.handover.is_some() {
+        return Some("Handover requires a dedicated process");
+    }
     if services.cores.is_some_and(|n| n > 0) {
         return Some("positive Cores requires a dedicated process");
     }

@@ -493,6 +493,11 @@ and every launch constraint, so replacing the profile file changes what the bind
 approves. Every launch with an `Exec` grant, `hirsel run` included, loads the policy once,
 compares its digest with this binding and builds the grant from that same loaded policy
 (EXEC-1).
+A granted `Handover` parameter binds the single value `Handover` at its
+ordinal. The manifest uses the same spelling. The image's service declaration carries the
+handover protocol and TCP option layout versions and whether the entry holds
+`Foreign`. A pack pool refuses the binding.
+
 A `Loader` parameter takes one pool name from the package's `Loader(pool)` grant.
 The recipe binds that name at the parameter's ordinal. At launch the pack host resolves
 the approved binding to its own handle for the named pool. A missing binding, an
@@ -1700,6 +1705,60 @@ starts the pair, and `hirsel deploy DIR`, `hirsel deploy` and `hirsel tape repla
 operator clients ("The operator CLI" below). The cold-place wake contract they rely on is
 RUNNER-SPEC §14.
 
+### Live TCP handover
+
+A dedicated, unrecorded serving launch granted `Handover` receives a private
+connected Unix stream at fd 18. Startup checks the parent, slot and mode in
+`HIRSEL_HANDOVER`, removes it before exposing the environment and sends
+`ChildHello`. The launcher refuses live claims on a recording launch. A
+normal start is cold. `StartClaim` selects a claimant. These explicit session
+orders leave the ordinary deploy and Store ownership rules unchanged.
+
+Each frame has a four-byte little-endian body length, a two-byte version
+(`HANDOVER_WIRE_V1 = 1`), a one-byte tag and its fields. TCP option layout
+version 1 excludes the Clock designation. The length includes version and tag.
+Only an item carries a descriptor, exactly one via `SCM_RIGHTS` on its first
+length byte. The receiver checks the length, version, tag, descriptor count,
+request id, sequence, item count and total state before accepting a batch.
+
+* For `WarmOverlap` the launcher checks the successor's hello and
+  `ClaimStart` before requesting an offer from its predecessor. Both children
+  belong to the same group incarnation. After `OfferBegin`, the count must fit
+  both the launcher's and the claimant's free descriptor allowance before
+  `OfferGo`. A mismatch in either version leaves the predecessor serving.
+  A failed preparation reaps the claimant and drops the launcher's duplicates
+  before returning the originals to the predecessor.
+* For `ExportToEscrow` the launcher first checks the target image versions.
+  It keeps the complete offer across the predecessor's reap. Only then can a
+  successor open the Store. `ClaimEscrow` binds a claimant to the same group
+  incarnation and request. If preparation fails, a reopened predecessor may
+  claim the same batch until expiry. Group teardown releases the batch.
+* The launcher commits a complete offer only after preparation on the warm
+  path. A non-Foreign warm predecessor closes its originals and refunds their
+  charges before acknowledging the fence. A missing acknowledgment, a
+  `Foreign` grant or export across reap requires confirmed exit and reap,
+  including an empty child cgroup under cgroup custody. Control stream EOF
+  alone never suffices. The launcher enforces the fence deadline by killing
+  a hung predecessor. It closes the escrow copies before activation and
+  bounds the remaining lifetime of an acknowledged predecessor, escalating
+  from termination to kill.
+* A predecessor that dies after `OfferEnd` can still supply the entire batch.
+  The launcher reports its exit and the committed, held or lost outcome in a
+  single `HandoverEnded` event. A successful subsequent claim produces
+  `HandoverClaimed`. A refused operation produces `HandoverRefused`. A
+  committed batch cannot be reactivated after losing the activation reply.
+
+On Linux a launcher death kills its children through the parent-death signal.
+A Foreign participant requires cgroup custody so the launcher can fence
+descendants as well as the leader. On Darwin the launcher signals the child
+process group before reaping its leader. If the launcher dies, the control
+stream closes. A predecessor that has yet to receive commit can resume with
+its originals. A claimant that has yet to receive activation drops its
+pending entries. Losing the launcher between commit and activation can
+therefore close the connections.
+
+[NET-21](net.md#net-21-live-tcp-handover) defines the application boundary.
+
 ### Authority groups
 
 An **authority group** is the unit a platform runs. One group is one program, one release
@@ -2894,7 +2953,7 @@ peer return the secret bytes to the child. Births of every class in one named po
 or in one partition of a `ScopedPool` class, share a PID, memory and seed exposure, side
 channels and crash fate; preview names the pool, the partition bound and the host's
 `host.places.pack_processes` pack hosts, shared by every pool. Process-owning grants
-(Foreign, Exec, Stdin, Env, Compiler, Loader, unrouted UDP or Unix sockets, positive `CoreAllowances.dedicated`, and
+(Foreign, Exec, Stdin, Env, Compiler, Loader, Handover, unrouted UDP or Unix sockets, positive `CoreAllowances.dedicated`, and
 `NetAllowances` with `busy_poll_us > 0` or `hw_timestamps: true`) force
 `Room::Process` and cause preview to refuse an explicit `Room::Pool(name)` or
 `Room::ScopedPool`. Preview reports the host enclosure warning.

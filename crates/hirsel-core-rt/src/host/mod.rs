@@ -108,6 +108,8 @@ mod tls {
     mod tests;
 }
 #[cfg(test)]
+mod handover_tests;
+#[cfg(test)]
 mod tcp_options_tests;
 #[cfg(test)]
 mod tcp_stamps_tests;

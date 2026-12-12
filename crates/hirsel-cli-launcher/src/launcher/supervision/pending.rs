@@ -50,6 +50,9 @@ impl Cleanup {
 impl ChildSupervisor {
     pub(in crate::launcher) fn cleanup_timeout(&self) -> Option<Duration> {
         self.cleanup_at
+            .into_iter()
+            .chain(self.broker.next_expiry())
+            .min()
             .map(|at| at.saturating_duration_since(Instant::now()))
     }
 
@@ -58,6 +61,7 @@ impl ChildSupervisor {
         notices: &mut Vec<ChildNotice>,
     ) -> io::Result<()> {
         let now = Instant::now();
+        self.broker.expire(now);
         if self.cleanup_at.is_none_or(|at| now < at) {
             return Ok(());
         }

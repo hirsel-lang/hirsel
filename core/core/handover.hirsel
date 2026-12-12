@@ -1,0 +1,334 @@
+/// NET-21. Only plain, whole TCP endpoints can move between processes.
+pub type HandoverOrigin: codec + key =
+    Accepted(local_port: u16)
+    | Connected(peer: Addr)
+    | Listener(local_port: u16)
+
+pub type HandoverEntry: send =
+    Stream(socket: Socket, origin: HandoverOrigin, local: Addr, peer: Addr, state: Bytes)
+    | Listening(listener: Listener, local: Addr, state: Bytes)
+
+pub type HandoverRequest: codec + key + send {
+    id: u64,
+    deadline_ms: u64,
+    max_sockets: u32,
+    max_socket_state_bytes: u32,
+    max_total_state_bytes: u64
+}
+
+pub type HandoverClaim: send = Empty | Claimed(id: u64, items: List[HandoverEntry])
+
+pub type HandoverAbortReason: codec + key + send =
+    SuccessorFailed
+    | SuccessorRejected(detail: String)
+    | VersionMismatch
+    | HeadroomExhausted
+    | BrokerLost
+
+pub type HandoverError: codec + key + send =
+    RecordingUnsupported
+    | Unsupported
+    | AlreadyClaimed
+    | UnsupportedSocket
+    | LimitExceeded
+    | StaleRequest
+    | Denied
+    | Exhausted
+    | OptionUnsupported
+    | VersionMismatch
+    | BrokerLost
+    | TimedOut
+    | Aborted
+
+pub type HandoverCommit: send =
+    Committed
+    | RolledBack(reason: HandoverAbortReason, items: List[HandoverEntry])
+
+/// The batch owns the endpoints and state until commit or ordinary resource drop.
+pub opaque resource type Batch: send {
+    request: HandoverRequest,
+    items: List[HandoverEntry],
+    total: u64
+}
+
+fn exchange(h: Handover, action: u8, id: u64, mut reply: Bytes, until: Until) -> u64 waits
+
+fn open_claim(h: Handover, n: Net, stamp: Until, until: Until, mut reply: Bytes) -> u64 waits
+
+fn metadata(h: Handover, action: u8, index: u64, mut reply: Bytes) -> u64
+
+fn inspect_stream(s: Socket, kind: u8, id: u64, state: Bytes, mut reply: Bytes) -> u64
+
+fn inspect_listener(l: Listener, kind: u8, id: u64, state: Bytes, mut reply: Bytes) -> u64
+
+fn adopt_stream(h: Handover, n: Net, kind: u8, index: u64, mut state: Bytes) -> Socket
+
+fn adopt_listener(h: Handover, n: Net, kind: u8, index: u64, mut state: Bytes) -> Listener
+
+fn problem(code: u64) -> HandoverError {
+    match code {
+        1 => RecordingUnsupported,
+        2 => Unsupported,
+        3 => AlreadyClaimed,
+        4 => UnsupportedSocket,
+        5 => LimitExceeded,
+        6 => StaleRequest,
+        7 => Denied,
+        8 => Exhausted,
+        9 => OptionUnsupported,
+        10 => VersionMismatch,
+        12 => TimedOut,
+        13 => Aborted,
+        _ => BrokerLost,
+    }
+}
+
+fn request(b: Bytes) -> HandoverRequest {
+    HandoverRequest(
+        id: list.word_le(b, 0),
+        deadline_ms: list.word_le(b, 8),
+        max_sockets: list.word_le(b, 16),
+        max_socket_state_bytes: list.word_le(b, 24),
+        max_total_state_bytes: list.word_le(b, 32),
+    )
+}
+
+fn address(b: Bytes, at: u64) -> Addr {
+    let a = at + 1
+    let ip: Ip = if b[at] == 4 {
+        V4(b[a + 12], b[a + 13], b[a + 14], b[a + 15])
+    } else {
+        V6(
+            list.word_be(b, a),
+            list.word_be(b, a + 2),
+            list.word_be(b, a + 4),
+            list.word_be(b, a + 6),
+            list.word_be(b, a + 8),
+            list.word_be(b, a + 10),
+            list.word_be(b, a + 12),
+            list.word_be(b, a + 14),
+        )
+    }
+    Addr(ip: ip, port: list.word_be(b, a + 16))
+}
+
+fn stream(take s: Socket, b: Bytes, take state: Bytes) -> HandoverEntry {
+    let local = address(b, 1)
+    let peer = address(b, 20)
+    let origin: HandoverOrigin = if b[0] == 0 {
+        Accepted(local_port: local.port)
+    } else {
+        Connected(peer)
+    }
+    Stream(socket: take s, origin, local, peer, state: take state)
+}
+
+/// Wait silently on a standalone or recorded launch until cancellation or deadline.
+pub fn wait_request(h: Handover, until: Until) -> Result[HandoverRequest, HandoverError] waits {
+    let mut b: Bytes = list.with_capacity(40)
+    let code = exchange(h, 0, 0, mut b, until)
+    if code != 0 {
+        return Error(problem(code))
+    }
+    Ok(request(b))
+}
+
+pub fn begin(h: Handover, req: HandoverRequest) -> Result[HandoverBatch, HandoverError] {
+    let mut b: Bytes = list.with_capacity(40)
+    let code = metadata(h, 0, req.id, mut b)
+    if code != 0 {
+        return Error(problem(code))
+    }
+    let Ok(take batch) = Batch(request: request(b), items: list.new(), total: 0) else {
+        return Error(Exhausted)
+    }
+    Ok(take batch)
+}
+
+fn fits(batch: Batch, size: u64) -> bool {
+    list.len(batch.items) < int.widen(batch.request.max_sockets)
+        && size <= int.widen(batch.request.max_socket_state_bytes)
+        && size <= batch.request.max_total_state_bytes - batch.total
+}
+
+pub fn stage_socket(
+    mut batch: HandoverBatch,
+    take s: Socket,
+    take state: Bytes,
+) -> Result[(), (HandoverError, Socket, Bytes)] {
+    let size = list.len(state)
+    if !fits(batch, size) {
+        return Error((LimitExceeded, take s, take state))
+    }
+    let mut b: Bytes = list.with_capacity(47)
+    let code = inspect_stream(s, 0, 0, state, mut b)
+    if code != 0 {
+        return Error((problem(code), take s, take state))
+    }
+    if let Error(_) = list.try_reserve(mut batch.items, 1) {
+        return Error((Exhausted, take s, take state))
+    }
+    list.push(mut batch.items, stream(take s, b, take state))
+    batch.total += size
+    Ok(())
+}
+
+pub fn stage_listener(
+    mut batch: HandoverBatch,
+    take l: Listener,
+    take state: Bytes,
+) -> Result[(), (HandoverError, Listener, Bytes)] {
+    let size = list.len(state)
+    if !fits(batch, size) {
+        return Error((LimitExceeded, take l, take state))
+    }
+    let mut b: Bytes = list.with_capacity(47)
+    let code = inspect_listener(l, 1, 0, state, mut b)
+    if code != 0 {
+        return Error((problem(code), take l, take state))
+    }
+    if let Error(_) = list.try_reserve(mut batch.items, 1) {
+        return Error((Exhausted, take l, take state))
+    }
+    list.push(mut batch.items, Listening(listener: take l, local: address(b, 1), state: take state))
+    batch.total += size
+    Ok(())
+}
+
+pub fn decline(h: Handover, id: u64, reason: String) -> Result[(), HandoverError] waits {
+    let mut b: Bytes = list.new()
+    list.append(mut b, string.as_bytes(reason))
+    let code = exchange(h, 3, id, mut b, Never)
+    if code != 0 {
+        return Error(problem(code))
+    }
+    Ok(())
+}
+
+fn rollback(b: Bytes) -> HandoverAbortReason {
+    if list.len(b) == 0 {
+        return BrokerLost
+    }
+    match b[0] {
+        0 => SuccessorFailed,
+        1 => {
+            let mut text: Bytes = list.new()
+            list.append(mut text, list.slice(b, 1, list.len(b)))
+            let Ok(take detail) = string.from_utf8(take text) else {
+                return BrokerLost
+            }
+            SuccessorRejected(detail: take detail)
+        }
+        2 => VersionMismatch,
+        3 => HeadroomExhausted,
+        _ => BrokerLost,
+    }
+}
+
+/// The provider masks timeout and cancellation after OfferEnd. Drop every
+/// staged endpoint and refund its charge before sending Fenced.
+pub fn commit(
+    h: Handover,
+    take batch: HandoverBatch,
+    until: Until,
+) -> Result[HandoverCommit, HandoverError] waits {
+    let mut owned = take batch
+    let id = owned.request.id
+    let mut b: Bytes = list.with_capacity(256)
+    for i in 0u64 .. list.len(owned.items) {
+        let code = match owned.items[i] {
+            Stream(
+                socket: s,
+                origin: _,
+                local: _,
+                peer: _,
+                state,
+            ) => inspect_stream(s, 0, id, state, mut b),
+            Listening(listener: l, local: _, state) => inspect_listener(l, 1, id, state, mut b),
+        }
+        if code != 0 {
+            let _ = decline(h, id, "endpoint changed")
+            return Ok(RolledBack(
+                reason: SuccessorFailed,
+                items: replace(mut owned.items, list.new()),
+            ))
+        }
+    }
+    let code = exchange(h, 1, id, mut b, until)
+    if code == 15 {
+        return Ok(RolledBack(reason: rollback(b), items: replace(mut owned.items, list.new())))
+    }
+    if code != 0 {
+        return Error(problem(code))
+    }
+    list.clear(mut owned.items)
+    let _ = exchange(h, 2, id, mut b, Never)
+    Ok(Committed)
+}
+
+fn receive(
+    h: Handover,
+    n: Net,
+    count: u64,
+    mut b: Bytes,
+) -> Result[List[HandoverEntry], HandoverError] {
+    let mut items: List[HandoverEntry] = list.new()
+    if let Error(_) = list.try_reserve(mut items, count) {
+        return Error(Exhausted)
+    }
+    for i in 0u64 .. count {
+        list.clear(mut b)
+        let code = metadata(h, 1, i, mut b)
+        if code != 0 {
+            return Error(problem(code))
+        }
+        let mut state: Bytes = list.new()
+        if let Error(_) = list.try_reserve(mut state, list.word_le(b, 39)) {
+            return Error(Exhausted)
+        }
+        if b[0] == 2 {
+            let l = adopt_listener(h, n, 1, i, mut state)
+            list.push(
+                mut items,
+                Listening(listener: take l, local: address(b, 1), state: take state),
+            )
+        } else {
+            let s = adopt_stream(h, n, 0, i, mut state)
+            list.push(mut items, stream(take s, b, take state))
+        }
+    }
+    Ok(take items)
+}
+
+/// Claim once. All list storage and state bytes are admitted before Prepared.
+/// The private dormant entries only become observable on Activate.
+pub fn claim(
+    h: Handover,
+    n: Net,
+    clock: Option[Clock],
+    until: Until,
+) -> Result[HandoverClaim, HandoverError] waits {
+    let mut b: Bytes = list.with_capacity(47)
+    let stamp: Until = match clock {
+        Some(c) => At(c, 0),
+        None => Never
+    }
+    let code = open_claim(h, n, stamp, until, mut b)
+    if code == 14 {
+        return Ok(Empty)
+    }
+    if code != 0 {
+        return Error(problem(code))
+    }
+    let id: u64 = list.word_le(b, 0)
+    let count: u64 = list.word_le(b, 8)
+    let Ok(take items) = receive(h, n, count, mut b) else {
+        let _ = exchange(h, 5, id, mut b, Never)
+        return Error(Exhausted)
+    }
+    let decision = exchange(h, 4, id, mut b, until)
+    if decision != 0 {
+        return Error(problem(decision))
+    }
+    Ok(Claimed(id, items: take items))
+}

@@ -10,12 +10,8 @@ impl Machine<'_> {
         if op == HostOp::StdinSecret {
             return self.stdin_secret(t, a);
         }
-        if self.host.world.stale_port_operand(op, a) {
-            return if op == HostOp::Close {
-                Ok(vec![0; 4])
-            } else {
-                Err(Stop::Cause("Bounds"))
-            };
+        if let Some(reply) = self.stale_operand(op, a) {
+            return reply;
         }
         let mode = if op == HostOp::Open { a[2] as u8 } else { 0 };
         if needs_writable_dir(op.code(), mode) && a[0] & DIR_READ_ONLY != 0 {
@@ -134,13 +130,12 @@ impl Machine<'_> {
             |kind: u64, size: u64, time: u64, inode: u64| vec![size, 0, 0, time, kind, inode];
         let stat_error = |(tag, code)| vec![0, tag, code, 0, 0, 0];
         let file = |h: u64| (h - FILE_BASE) as usize;
-        // Every operation but a clock read is a cancellation point at entry
-        // (native provider `drive`, `cancellation_point`).
         if !matches!(
             op,
             HostOp::WallMs
                 | HostOp::MonoNs
                 | HostOp::BootNs
+                | HostOp::HandoverExchange
                 | HostOp::WaitUntil
                 | HostOp::ExecNarrow
                 | HostOp::ExecWait
@@ -174,7 +169,13 @@ impl Machine<'_> {
         {
             self.check_cancel(t)?;
         }
+        use HostOp::{
+            HandoverAdopt, HandoverClaim, HandoverExchange, HandoverInspect, HandoverMeta,
+        };
         Ok(match op {
+            HandoverAdopt | HandoverClaim | HandoverExchange | HandoverInspect | HandoverMeta => {
+                self.cold_handover(t, op, a)
+            }
             HostOp::Connect
             | HostOp::Listen
             | HostOp::Accept

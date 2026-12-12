@@ -99,6 +99,7 @@ pub(super) fn authority(tree: &Tree) -> Result<(), Failure> {
             Grant::Places { .. } => "Places".into(),
             Grant::Loader(_) => "Loader".into(),
             Grant::Compiler => "Compiler".into(),
+            Grant::Handover => "Handover".into(),
         };
         Err(Failure::Denied(format!(
             "law gate: {test} may not be granted {kind}"

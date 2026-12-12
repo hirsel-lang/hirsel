@@ -33,6 +33,7 @@ fn grant(g: G) -> String {
         G::ReadOnlyDir(p) => format!("ReadOnlyDir={p}"),
         G::Loader(pool) => format!("Loader={pool}"),
         G::Compiler => "Compiler".into(),
+        G::Handover => "Handover".into(),
         G::ScopedDir { kind, app } => format!(
             "Dir=xdg-{}:{app}",
             match kind {

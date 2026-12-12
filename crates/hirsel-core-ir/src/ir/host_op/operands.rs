@@ -508,6 +508,29 @@ impl HostOp {
             | HostOp::SharedCredit
             | HostOp::SharedAddWriter => (vec![v(u64_); 3], outcome),
             HostOp::SharedTake => (vec![v(u64_), v(bytes)], outcome),
+            HostOp::HandoverExchange => (
+                vec![v(u64_), v(u8_), v(u64_), v(bytes), v(u8_), v(u64_), v(u64_)],
+                outcome,
+            ),
+            HostOp::HandoverClaim => (
+                vec![
+                    v(u64_),
+                    v(u64_),
+                    v(u8_),
+                    v(u64_),
+                    v(u64_),
+                    v(u8_),
+                    v(u64_),
+                    v(u64_),
+                    v(bytes),
+                ],
+                outcome,
+            ),
+            HostOp::HandoverInspect => {
+                (vec![v(u64_), v(u8_), v(u64_), v(bytes), v(bytes)], outcome)
+            }
+            HostOp::HandoverAdopt => (vec![v(u64_), v(u64_), v(u8_), v(u64_), v(bytes)], outcome),
+            HostOp::HandoverMeta => (vec![v(u64_), v(u8_), v(u64_), v(bytes)], outcome),
             HostOp::SharedDetachReader => (vec![v(u64_), v(u64_), v(bytes)], outcome),
             HostOp::SharedAddCredit | HostOp::ScheduleSframeSealer => (vec![v(u64_); 4], outcome),
             HostOp::ScheduleFinished | HostOp::ScheduleVerifyFinished => {

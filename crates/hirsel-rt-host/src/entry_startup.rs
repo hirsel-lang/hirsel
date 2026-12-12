@@ -370,6 +370,7 @@ pub unsafe fn report_startup(error: StartupError, stderr: i32, names: *const Vie
                                 | GrantKind::Process
                                 | GrantKind::Tasks
                                 | GrantKind::Telemetry
+                                | GrantKind::Handover
                                 | GrantKind::Compiler),
                             ) => {
                                 if let Some(capability) = GRANT_NAMES.get(usize::from(kind as u8)) {

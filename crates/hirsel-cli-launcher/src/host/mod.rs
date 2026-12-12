@@ -286,3 +286,34 @@ pub(crate) fn inspect_process(pid: libc::pid_t) -> std::io::Result<ProcessLivene
         Ok(ProcessLiveness::Exited(None))
     }
 }
+
+/// A Darwin kill reaches the child session's process group. On Linux the
+/// pidfd pins only the leader, so descendant custody needs a cgroup.
+pub(crate) const KILL_INCLUDES_GROUP: bool = cfg!(target_os = "macos");
+
+#[cfg(test)]
+pub(crate) const TCP_RX_STAMPS: bool = cfg!(target_os = "linux");
+
+#[cfg(test)]
+pub(crate) fn enable_software_rx_stamps(socket: &std::net::TcpStream) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let flags = 24i32;
+        // SAFETY: Linux RX software timestamping on this owned TCP stream.
+        assert_eq!(
+            unsafe {
+                libc::setsockopt(
+                    socket.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_TIMESTAMPING,
+                    (&raw const flags).cast(),
+                    4,
+                )
+            },
+            0
+        );
+    }
+    #[cfg(target_os = "macos")]
+    panic!("RX timestamping unsupported on {socket:?}");
+}

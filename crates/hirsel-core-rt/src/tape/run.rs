@@ -439,11 +439,7 @@ unsafe extern "C" fn invoke(
                 replay_cores
                     .get_or_insert_with(|| CoresRoot::new(run.launch.cores()))
                     .word()
-            } else if matches!(
-                req.grant(),
-                Some(GrantKind::Cores | GrantKind::Foreign | GrantKind::Telemetry)
-            ) {
-                // Live Cores, contained Foreign[I] and Telemetry need no provider wrapper.
+            } else if startup::unwrapped(req.grant()) {
                 source
             } else {
                 let (provider, handle) = if run.mode == 0 {
@@ -896,6 +892,7 @@ unsafe fn run_taped(
             prepared: None,
             ending: None,
         };
+        hirsel_rt_host::host::handover::launch_recording();
         let opened = if mode == 0 {
             match entry::OsProcess::new(
                 input,

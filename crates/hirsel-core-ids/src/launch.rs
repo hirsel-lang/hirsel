@@ -76,6 +76,8 @@ pub const CALLED_PLACES: u64 = 1 << 63;
 pub const RETENTION_FD: i32 = 15;
 pub const HUB_BINDINGS_ENV: &str = "HIRSEL_HUB_BINDINGS";
 pub const HUB_BINDINGS_FD: i32 = 16;
+pub const HANDOVER_FD: i32 = 18;
+pub const HANDOVER_ENV: &str = "HIRSEL_HANDOVER";
 pub const MAX_HUB_BINDINGS: u64 = 1 << 20;
 pub const MAX_RETENTION_DELIVERY: u64 = 16 << 20;
 macro_rules! grant_kinds {
@@ -102,7 +104,7 @@ include!(concat!(env!("OUT_DIR"), "/grant_kinds.rs"));
 
 impl GrantKind {
     /// The kinds a launch grants from its `grant_mask` alone, one provider grant each.
-    pub const MASKED: [Self; 11] = [
+    pub const MASKED: [Self; 12] = [
         Self::Net,
         Self::Clock,
         Self::Random,
@@ -114,6 +116,7 @@ impl GrantKind {
         Self::Tasks,
         Self::Compiler,
         Self::Telemetry,
+        Self::Handover,
     ];
 
     pub fn from_tag(tag: u8) -> Option<Self> {

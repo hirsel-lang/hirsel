@@ -246,7 +246,7 @@ impl ChildSupervisor {
                     self.release_claim(&child);
                     return StartCheck::Refused(Refusal::Image(why));
                 }
-                StartCheck::Ready(ChildProgram::Application(image))
+                StartCheck::Ready(ChildProgram::Application(image, false))
             }
             Err(why) => {
                 self.release_claim(&child);
@@ -335,7 +335,7 @@ impl ChildSupervisor {
     ) -> Option<StartResult> {
         let scratch = self.scratch_of(&launch.group);
         Some(match program {
-            ChildProgram::Application(image) => {
+            ChildProgram::Application(image, claimant) => {
                 Self::apply_launched_recipe(&mut launch, &image);
                 // The child is handed its own generation's tree, which its read-only Dir
                 // grants open in first. A describing or previewing child binds no grant, and
@@ -380,6 +380,7 @@ impl ChildSupervisor {
                 spawn_child(
                     &self.protected,
                     settings.as_deref(),
+                    claimant,
                     poll,
                     self.cgroup_root.as_deref(),
                     state,
@@ -526,6 +527,7 @@ impl ChildSupervisor {
                 .opening(control::Open::Expect(&child, expected));
         }
         let process = Process {
+            handover: prepared.handover.take(),
             _opener: prepared.opener.take(),
             secret_delivery: prepared.secret_delivery.take(),
             watch,

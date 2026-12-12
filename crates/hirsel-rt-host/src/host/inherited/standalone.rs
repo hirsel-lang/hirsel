@@ -147,7 +147,10 @@ pub(crate) unsafe fn adopt_listener(request: *mut Request, fd: OwnedFd) -> Step 
         unsafe {
             (*n.sockets).set_tcp_state(
                 value,
-                hirsel_rt_reactor::TcpSocketState::new(opts, Some(charge)),
+                hirsel_rt_reactor::TcpSocketState {
+                    inherited: true,
+                    ..hirsel_rt_reactor::TcpSocketState::new(opts, Some(charge))
+                },
             );
         }
         n.address = address;

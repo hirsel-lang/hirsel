@@ -12,6 +12,7 @@ mod conn;
 #[cfg(test)]
 mod declarations;
 mod flow;
+mod handover;
 mod held;
 mod host;
 mod isolate;
@@ -273,7 +274,7 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             Kernel::Host(op) => self.runtime_host(op, f, vals, result, n),
             Kernel::ReadOnlyDir => self.runtime_read_only_dir(vals[0]?, n),
             Kernel::Service(op) => self.runtime_service(op, vals, result, n),
-            Kernel::Net(op) => self.runtime_net(op, f, vals, result, n),
+            Kernel::Net(op) => self.runtime_network(op, f, vals, result, n),
             Kernel::Media(op) => self.runtime_media(op, f, vals, result, n),
             Kernel::SecretSeal => self.runtime_secret_seal(f, vals, result, n),
             Kernel::SecretRender => self.static_string(b"[secret]", self.bare(result), true, n),
@@ -2068,7 +2069,6 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         self.jump(join, &[], n);
         self.start(join);
     }
-
     fn runtime_net(
         &mut self,
         op: HostOp,

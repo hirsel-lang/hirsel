@@ -68,7 +68,7 @@ fn set_int(fd: i32, level: i32, name: i32, value: i32) -> Result<(), i32> {
     .map(drop)
 }
 
-fn get_int(fd: i32, level: i32, name: i32) -> Result<i32, i32> {
+pub(super) fn get_int(fd: i32, level: i32, name: i32) -> Result<i32, i32> {
     let mut value = 0i32;
     let mut len = size_of::<i32>() as libc::socklen_t;
     // SAFETY: borrowed descriptor and writable int output sized by `len`.

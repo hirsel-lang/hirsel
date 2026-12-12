@@ -56,34 +56,10 @@ fn p3_s1_law2_zero_kernel_bytes_disables_native_tcp() {
 
 #[test]
 fn p3_s1_law2_inherited_listener_verifies_buffers_and_propagates_options() {
-    use std::os::fd::AsRawFd;
-    use std::os::unix::process::CommandExt;
-
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let listen_fd = listener.as_raw_fd();
-    let mut cmd = test_process::command();
-    cmd.arg("--nocapture")
-        .env("P3_S1_LAW", "law2_inherited_listener")
-        .env("LISTEN_FDS", "1")
+    let mut cmd = crate::net_tests::inherited_child(&listener, "handover");
+    cmd.env("P3_S1_LAW", "law2_inherited_listener")
         .env_remove("HIRSEL_NETWORK_SETTINGS");
-    // SAFETY: pre_exec runs between fork and exec with async-signal-safe syscalls only.
-    unsafe {
-        cmd.pre_exec(move || {
-            if listen_fd != 3 {
-                if libc::dup2(listen_fd, 3) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-            } else {
-                let flags = libc::fcntl(3, libc::F_GETFD);
-                if flags < 0 || libc::fcntl(3, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-            }
-            let pid = std::ffi::CString::new(libc::getpid().to_string()).unwrap();
-            libc::setenv(c"LISTEN_PID".as_ptr(), pid.as_ptr(), 1);
-            Ok(())
-        });
-    }
     test_process::run_exactly(cmd, CHILD_TEST);
     drop(listener);
 }
@@ -542,6 +518,14 @@ unsafe fn run_law2_inherited_listener(context: *mut hirsel_rt_kernel::Context, n
         let abi = TcpOptionsAbi::encode(&opts, 0);
         let l = hirsel_core_host_listen_with(context, n, 0, 0, 0x7f000001, 0, 8, &abi, 1);
         assert_eq!(l.error, IoError::OK);
+        assert_eq!(
+            l.port,
+            std::env::var("HIRSEL_TEST_LISTEN_PORT")
+                .unwrap()
+                .parse::<u16>()
+                .unwrap()
+        );
+        super::handover_tests::refused(&mut *context, l.value, true);
         let client = std::net::TcpStream::connect(("127.0.0.1", l.port)).unwrap();
         let accepted = hirsel_core_host_accept(context, l.value, 0, 0, 0, 1);
         assert_eq!(accepted.error, IoError::OK);

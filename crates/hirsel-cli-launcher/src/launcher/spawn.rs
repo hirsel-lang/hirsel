@@ -31,14 +31,7 @@ use layout::{Application, Destination, FdTable, Stdio, StoreControl};
 #[path = "spawn/packed_prepare.rs"]
 mod packed_prepare;
 
-pub(super) fn move_envelope(command: &mut Command, envelope: &[u8]) {
-    if !envelope.is_empty() {
-        command.arg(format!(
-            "--hirsel-move-envelope={}",
-            hirsel_core_ids::hex::encode(envelope)
-        ));
-    }
-}
+pub(super) use layout::move_envelope;
 
 pub(super) fn launch_arguments(
     command: &mut Command,
@@ -212,15 +205,7 @@ pub(super) fn cleanup_cgroup(group: cgroup::Group) -> io::Result<()> {
     group.reap_and_remove(Some(deadline))
 }
 
-/// Reserve the child end in the launcher's private descriptor table.
-pub(super) fn front_session_pair<D: Destination>(
-    slots: &mut Vec<(OwnedFd, D)>,
-    slot: D,
-) -> io::Result<UnixStream> {
-    let (front, place) = UnixStream::pair()?;
-    slots.push((above_launch_slots(place.as_raw_fd())?, slot));
-    Ok(front)
-}
+pub(super) use layout::front_session_pair;
 
 pub(super) enum ChildTelemetry {
     Host { lease: super::telemetry::Lease },
@@ -229,6 +214,7 @@ pub(super) enum ChildTelemetry {
 
 /// Prepared resources for a child whose exec acknowledgement is pending or just completed.
 pub(super) struct PreparedChild {
+    pub(super) handover: Option<super::handover::Endpoint>,
     pub(super) opener: Option<super::local_opener::Lease>,
     pub(super) secret_delivery: Option<SecretDelivery>,
     pub(super) opening: Option<super::store_open::ServingOpen>,
@@ -349,6 +335,7 @@ pub(super) fn spawn_store_control(
         Ok(outcome) => Ok((
             outcome,
             PreparedChild {
+                handover: None,
                 opener,
                 secret_delivery,
                 reattach_front: false,
@@ -383,6 +370,7 @@ pub(super) fn spawn_store_control(
 pub(super) fn spawn_child(
     protected: &hirsel_rt_host::os::launcher_paths::LauncherPaths,
     core_settings: Option<&Path>,
+    claimant: bool,
     poll: &Readiness,
     cgroup_root: Option<&Path>,
     state: &Path,
@@ -504,6 +492,13 @@ pub(super) fn spawn_child(
     let reattach_front = matches!(&launch.mode, Mode::Serving(..))
         && launch.assembly == super::CERTS_ASSEMBLY
         && launch.recording.is_none();
+    let handover = layout::handover(
+        &mut command,
+        &mut slots,
+        launch,
+        image.services.handover,
+        claimant,
+    )?;
     image.services.designate(&mut command)?;
     super::cores_settings::designate(&mut command, core_settings, image.services.cores);
     if let Some(service) = &image.services.places
@@ -860,6 +855,7 @@ pub(super) fn spawn_child(
         Ok(outcome) => Ok((
             outcome,
             PreparedChild {
+                handover,
                 opener,
                 secret_delivery,
                 reattach_front,
@@ -968,6 +964,7 @@ fn spawn_packed_inspection(
         Ok(outcome) => Ok((
             outcome,
             PreparedChild {
+                handover: None,
                 opener: None,
                 secret_delivery: None,
                 reattach_front: false,

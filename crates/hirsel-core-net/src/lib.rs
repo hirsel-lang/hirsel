@@ -9,6 +9,7 @@ use std::net::IpAddr;
 pub mod agreement_registry;
 mod env;
 pub mod exec;
+pub mod handover_wire;
 mod host;
 pub mod own_address;
 pub mod pq_exchange;

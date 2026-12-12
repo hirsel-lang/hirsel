@@ -210,6 +210,7 @@ fn check_entry(
             | GrantKind::Stdin
             | GrantKind::Process
             | GrantKind::Tasks
+            | GrantKind::Handover
             | GrantKind::Compiler
             | GrantKind::Telemetry => (grants.mask() & kind.bit()) != 0,
         };
@@ -292,6 +293,7 @@ pub(crate) fn manifest_fixes(product: &CheckProduct, r: &Refusal) -> Vec<Fix> {
             | "Stdin"
             | "Process"
             | "Tasks"
+            | "Handover"
             | "Compiler"
             | "Telemetry"
     ) {

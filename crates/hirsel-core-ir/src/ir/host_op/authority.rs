@@ -65,6 +65,10 @@ impl HostOp {
             | Self::SecretSignKey
             | Self::SecretKeyShare
             | Self::Hse1Seal => &[GrantKind::Random],
+            Self::HandoverClaim | Self::HandoverAdopt => &[GrantKind::Handover, GrantKind::Net],
+            Self::HandoverInspect | Self::HandoverMeta | Self::HandoverExchange => {
+                &[GrantKind::Handover]
+            }
             Self::Connect
             | Self::ConnectWith
             | Self::Listen

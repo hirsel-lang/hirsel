@@ -82,6 +82,11 @@ HirselCoreHostOutcome hirsel_core_host_shared_add(HirselCoreContext *, uint64_t 
 HirselCoreHostOutcome hirsel_core_host_shared_add_credit(HirselCoreContext *, uint64_t shared, uint64_t half, uint64_t name, uint64_t credit, uint64_t site);
 HirselCoreHostOutcome hirsel_core_host_shared_credit(HirselCoreContext *, uint64_t shared, uint64_t name, uint64_t credit, uint64_t site);
 HirselCoreHostOutcome hirsel_core_host_shared_remove(HirselCoreContext *, uint64_t shared, uint64_t name, uint64_t site);
+HirselCoreHostOutcome hirsel_core_host_handover_exchange(HirselCoreContext *, uint64_t, uint8_t, uint64_t, HirselCoreBuffer *, uint8_t, uint64_t, uint64_t, uint64_t site);
+HirselCoreHostOutcome hirsel_core_host_handover_claim(HirselCoreContext *, uint64_t, uint64_t, uint8_t, uint64_t, uint64_t, uint8_t, uint64_t, uint64_t, HirselCoreBuffer *, uint64_t site);
+HirselCoreHostOutcome hirsel_core_host_handover_inspect(HirselCoreContext *, uint64_t, uint8_t, uint64_t, HirselCoreBuffer *, HirselCoreBuffer *, uint64_t site);
+HirselCoreHostOutcome hirsel_core_host_handover_adopt(HirselCoreContext *, uint64_t, uint64_t, uint8_t, uint64_t, HirselCoreBuffer *, uint64_t site);
+HirselCoreHostOutcome hirsel_core_host_handover_meta(HirselCoreContext *, uint64_t, uint8_t, uint64_t, HirselCoreBuffer *, uint64_t site);
 HirselCoreHostOutcome hirsel_core_host_shared_detach_reader(HirselCoreContext *, uint64_t shared, uint64_t name, HirselCoreBuffer *residual, uint64_t site);
 HirselCoreHostOutcome hirsel_core_host_shared_take(HirselCoreContext *, uint64_t shared, HirselCoreBuffer *operand, uint64_t site);
 HirselCoreHostOutcome hirsel_core_host_shared_add_writer(HirselCoreContext *, uint64_t shared, uint64_t half, uint64_t name, uint64_t site);

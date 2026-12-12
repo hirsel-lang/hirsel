@@ -27,6 +27,7 @@ mod functions {
     pub(super) use hirsel_rt_host::env::*;
     pub(super) use hirsel_rt_host::exec::narrow::*;
     pub(super) use hirsel_rt_host::exec_runtime::*;
+    pub(super) use hirsel_rt_host::host::handover::abi::*;
     pub(super) use hirsel_rt_host::host_file::*;
     pub(super) use hirsel_rt_host::host_ops::*;
     pub(super) use hirsel_rt_host::media::agreement::*;

@@ -687,3 +687,29 @@ fn check_spawn_unit_on(tasks: Tasks, c: Cores) -> u64 waits {
     );
     assert_eq!(r_spawn.used, 0);
 }
+
+#[test]
+fn handover_public_operations_lower() {
+    let (index, modules) =
+        canonical("fn cold(h: Handover, n: Net) waits { let _ = handover.claim(h,n,None,Never) }");
+    let p = Program::declare(&index, &modules);
+    assert!(p.refusals.is_empty(), "{:?}", p.refusals);
+    let mut bodies = 0;
+    for (f, function) in p
+        .fns
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.path.package_is("app", "1") || f.path.0.modules == ["handover"])
+    {
+        let mut emitter = Emitter::new();
+        let checked = p.check_lower(f, &mut emitter);
+        assert!(
+            checked.refusals.is_empty() && checked.gaps.is_empty(),
+            "{}: {checked:?}",
+            function.path
+        );
+        wf::module(&emitter.module).unwrap_or_else(|e| panic!("{}: {e}", function.path));
+        bodies += 1;
+    }
+    assert!(bodies >= 8);
+}

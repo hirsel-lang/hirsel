@@ -19,6 +19,7 @@ use super::*;
 /// - Nothing is ever cancelled.
 #[derive(Default)]
 pub(super) struct World {
+    pub(super) handover_claimed: bool,
     pub(super) startup: serving::Startup,
     pub(super) serving: serving::Bindings,
     pub(super) compiler: Option<CompilerGrant>,
@@ -438,6 +439,55 @@ impl World {
                     directories.push(child);
                 }
             }
+        }
+    }
+}
+
+impl Machine<'_> {
+    pub(super) fn stale_operand(&self, op: HostOp, a: &[u64]) -> Option<X<Vec<u64>>> {
+        self.host.world.stale_port_operand(op, a).then(|| {
+            if op == HostOp::Close {
+                Ok(vec![0; 4])
+            } else {
+                Err(Stop::Cause("Bounds"))
+            }
+        })
+    }
+
+    /// The evaluator has no launcher descriptor. Claim is cold, and no
+    /// request can authorize a batch.
+    pub(super) fn cold_handover(&mut self, t: &mut Task, op: HostOp, a: &[u64]) -> Vec<u64> {
+        let answer = |code| vec![code, 0, 0, 0];
+        match op {
+            HostOp::HandoverClaim => answer(
+                if std::mem::replace(&mut self.host.world.handover_claimed, true) {
+                    3
+                } else {
+                    14
+                },
+            ),
+            HostOp::HandoverExchange if a[1] == 0 => {
+                if self.check_abort(t) {
+                    return answer(13);
+                }
+                if a[4] == 0 || a[6] > self.host.world.clock {
+                    self.host.sched.tasks[t.k].cancellable =
+                        t.shield == 0 && t.obligations.len() == 1;
+                    self.park(Some(if a[4] == 0 {
+                        Wait::Stop
+                    } else {
+                        Wait::Sleep(a[6])
+                    }));
+                    if std::mem::take(&mut self.host.sched.tasks[t.k].cancelled)
+                        && self.check_abort(t)
+                    {
+                        return answer(13);
+                    }
+                }
+                answer(12)
+            }
+            HostOp::HandoverExchange => answer(2),
+            _ => answer(6),
         }
     }
 }

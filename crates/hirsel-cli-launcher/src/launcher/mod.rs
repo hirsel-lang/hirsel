@@ -25,6 +25,7 @@ mod flight;
 pub mod found;
 mod grants;
 pub mod group_dir;
+mod handover;
 mod hub_calls;
 #[cfg(test)]
 mod incident_law;
@@ -571,6 +572,31 @@ impl<I: Images> Launcher<I> {
                 self.emit(ev);
             }
             Request::Start(launch) => self.start(launch),
+            Request::StartClaim(launch) => self.start_mode(launch, true),
+            Request::WarmOverlap(old, new, id) => {
+                let mut notices = Vec::new();
+                self.supervisor
+                    .handover(&self.poll, old, Some(new), id, None, &mut notices);
+                self.apply_notices(notices);
+            }
+            Request::ExportToEscrow(old, id, target) => {
+                let version = self
+                    .objects
+                    .images
+                    .resolve(target)
+                    .ok()
+                    .filter(|image| !image.recording)
+                    .and_then(|image| image.services.handover)
+                    .map(|(w, t, _)| (w, t));
+                let mut notices = Vec::new();
+                self.supervisor
+                    .handover(&self.poll, old, None, id, version, &mut notices);
+                self.apply_notices(notices);
+            }
+            Request::ClaimEscrow(new, id) => {
+                let event = self.supervisor.claim_escrow(new, id);
+                self.emit(event);
+            }
             Request::StartCapture(launch, a, ordinary) => self.start_capture(launch, a, &ordinary),
             Request::ReadCapture(a, offset, room) => self.read_capture(a, offset, room),
             Request::SampleWorkloads(conn, children) => {

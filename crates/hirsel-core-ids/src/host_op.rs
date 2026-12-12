@@ -258,6 +258,12 @@ host_ops! {
     /// R7 S0 (NET-20): detach a plain TCP ReadHalf or WriteHalf from `SharedReceive` without closing.
     SHARED_DETACH_READER = 246,
     SHARED_DETACH_WRITER = 247,
+    /// NET-21 live TCP escrow, claim and activation.
+    HANDOVER_EXCHANGE = 248,
+    HANDOVER_CLAIM = 249,
+    HANDOVER_INSPECT = 250,
+    HANDOVER_ADOPT = 251,
+    HANDOVER_META = 252,
 }
 
 // OpenMode's appended case numbers. Existing cases and tape records keep

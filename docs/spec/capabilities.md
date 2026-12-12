@@ -83,6 +83,13 @@ program code and has no host effect, and reports as
 [PROG-3](programs.md#prog-3-entry) says. Nothing else in a program receives authority from
 the host. A configuration is refused if it supplies a grant with no matching entry parameter.
 
+A `Handover` grant lets a dedicated process participate in its launcher's
+[live TCP handover](net.md#net-21-live-tcp-handover). It grants no address rules.
+The recipient must supply its own live `Net` and, for receive timestamps, a live
+`Clock`. A `Net` alone cannot request, offer or claim a batch. All Units in a
+process share one claim and one outstanding request. Recording applies to the
+entire process, including calls from an opaque Unit.
+
 A `Places` parameter is granted one **Place class**
 ([Place classes](launch.md#place-classes)): the right to register Places up to
 the class's bound. A Pinned class names an attested recipe. A Published class

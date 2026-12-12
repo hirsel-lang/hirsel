@@ -30,6 +30,7 @@ pub struct TcpKernelCharge {
 /// and transferred atomically inside `SocketTransfer` across Units.
 pub struct TcpSocketState {
     pub options: TcpOptions,
+    pub inherited: bool,
     pub charge: Option<TcpKernelCharge>,
     /// Wrapping mod `2^32` committed TX byte cursor for Linux `SOF_TIMESTAMPING_OPT_ID`
     /// correlation (`seq = old_cursor.wrapping_add(committed as u32).wrapping_sub(1)`).
@@ -44,6 +45,7 @@ pub struct TcpSocketState {
 impl TcpSocketState {
     pub const fn new(options: TcpOptions, charge: Option<TcpKernelCharge>) -> Self {
         Self {
+            inherited: false,
             options,
             charge,
             tx_byte_cursor: 0,
@@ -58,6 +60,7 @@ impl TcpSocketState {
             None => false,
         };
         Self {
+            inherited: false,
             options,
             charge,
             tx_byte_cursor: 0,

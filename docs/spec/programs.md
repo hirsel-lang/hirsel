@@ -61,6 +61,13 @@ ends when `main` returns and its cleanup is done: `Ok(())` is success, `Error(e)
 error outcome carrying `e`, a failure is a failure outcome
 ([FAIL-14](failure.md#fail-14-failure-boundary)).
 
+An unmarked `Handover` parameter requires an explicit `Handover` grant and a
+dedicated process. A missing grant prevents entry with status 103. A standalone
+entry with the grant may use the same startup path as a successor. Its first
+`handover.claim` returns `Ok(Empty)` and `handover.wait_request` waits until
+its deadline or cancellation. A recorded entry has the same cold behavior.
+See [NET-21](net.md#net-21-live-tcp-handover).
+
 A run in a process reports its outcome as the exit status, only after the run has ended, so
 every cleanup and finalizer has run; a run stop is the one exception, because it skips
 cleanup. A program chooses its status only through `main`'s result. Core's plain

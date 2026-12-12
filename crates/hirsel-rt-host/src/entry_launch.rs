@@ -857,7 +857,7 @@ fn receive_host_control(
 }
 
 #[cfg_attr(hirsel_runtime_size, optimize(size))]
-fn connected_stream(slot: i32) -> io::Result<OwnedFd> {
+pub(super) fn connected_stream(slot: i32) -> io::Result<OwnedFd> {
     let fd = super::startup::take_inherited(slot)?;
     // SAFETY: the launcher transfers this slot. The option and address outputs are writable.
     unsafe {

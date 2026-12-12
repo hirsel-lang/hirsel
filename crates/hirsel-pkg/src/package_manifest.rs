@@ -889,6 +889,7 @@ fn ceiling(kinds: &[cfg::Capability], field: &str) -> Result<u32, String> {
             C::Places => G::Places,
             C::Seed => G::Seed,
             C::Cores => G::Cores,
+            C::Handover => G::Handover,
             C::Telemetry => G::Telemetry,
         };
         let bit = 1u32 << tag as u8;

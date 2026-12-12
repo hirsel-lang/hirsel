@@ -689,7 +689,14 @@ impl<I: super::Images> super::Launcher<I> {
     }
 
     pub(super) fn start(&mut self, launch: Launch) {
+        self.start_mode(launch, false);
+    }
+
+    pub(super) fn start_mode(&mut self, launch: Launch, claim: bool) {
         let child = launch.child();
+        if claim && !super::handover::allowed(&launch) {
+            return self.emit(Event::Refused(child, Refusal::Mismatch));
+        }
         if self.journal.is_pending(&child) {
             return;
         }
@@ -706,6 +713,18 @@ impl<I: super::Images> super::Launcher<I> {
             }
             StartCheck::Pending => return,
             StartCheck::Refused(why) => return self.emit(Event::Refused(child, why)),
+            StartCheck::Ready(ChildProgram::Application(image, _)) if claim => {
+                if image.services.handover.is_none() || image.place().is_some() {
+                    self.supervisor.release_claim(&child);
+                    return self.emit(Event::Refused(
+                        child,
+                        Refusal::Image(
+                            "live handover requires an unrecorded dedicated Handover launch".into(),
+                        ),
+                    ));
+                }
+                ChildProgram::Application(image, true)
+            }
             StartCheck::Ready(program) => program,
         };
         if let Some((launch, program)) = self.offer_journal(launch, program) {

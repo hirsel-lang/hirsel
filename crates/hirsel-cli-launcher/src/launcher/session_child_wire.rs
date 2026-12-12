@@ -110,3 +110,21 @@ impl Wire for Launch {
         })
     }
 }
+
+impl Attempt {
+    pub fn bytes(self) -> [u8; 16] {
+        let mut out = [0; 16];
+        out[..8].copy_from_slice(&self.hi.to_le_bytes());
+        out[8..].copy_from_slice(&self.lo.to_le_bytes());
+        out
+    }
+}
+
+impl Launch {
+    pub fn child(&self) -> Child {
+        Child {
+            group: self.group.clone(),
+            role: self.mode.role(),
+        }
+    }
+}

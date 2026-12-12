@@ -31,6 +31,7 @@ mod dev;
 #[cfg(test)]
 mod fixtures;
 mod front;
+mod handover;
 mod listening;
 mod pack_slots;
 pub(super) mod packed;
@@ -66,6 +67,7 @@ enum WatchTarget {
 }
 
 struct Process {
+    handover: Option<super::handover::Endpoint>,
     _opener: Option<super::local_opener::Lease>,
     secret_delivery: Option<SecretDelivery>,
     watch: Option<Watch>,
@@ -112,7 +114,7 @@ struct Unconfirmed {
 }
 
 pub(super) enum ChildProgram {
-    Application(Image),
+    Application(Image, bool),
     StoreControl,
 }
 
@@ -128,6 +130,7 @@ pub(super) struct InstalledCalls {
 }
 
 pub(super) struct ChildSupervisor {
+    broker: super::handover::HandoverBroker,
     pub(super) cores: super::cores_settings::Leases,
     control: control::Control,
     draining: FxHashMap<Child, Unconfirmed>,
@@ -207,6 +210,7 @@ impl ChildSupervisor {
         places: super::place_dir::PlaceDirs,
     ) -> io::Result<Self> {
         Ok(Self {
+            broker: Default::default(),
             control: control::Control::start(poll, &scratch)?,
             draining: FxHashMap::default(),
             failed_cleanup: FxHashMap::default(),
@@ -398,6 +402,7 @@ impl ChildSupervisor {
     }
 
     pub(super) fn close(&mut self, group: Group) -> Event {
+        self.broker.discard(&group);
         self.withdraw_and_stop(&group);
         if self.listener(&group).is_some()
             && let Some(listener) = self.listeners.remove(group.name.as_str())
@@ -412,6 +417,7 @@ impl ChildSupervisor {
     }
 
     pub(super) fn retire(&mut self, group: &Group, notices: &mut Vec<ChildNotice>) {
+        self.broker.discard(group);
         if let Some(listener) = self.listener_mut(group) {
             listener.retiring = true;
             if let Some(socket) = &mut listener.socket {

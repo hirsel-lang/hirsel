@@ -371,3 +371,11 @@ unsafe fn finish_root(config: *const Config, entry: Entry, failed: u8, charge: u
         Err(fault) => stopped(run, fault),
     }
 }
+
+/// These entry grants never take a provider wrapper.
+pub(super) fn unwrapped(grant: Option<GrantKind>) -> bool {
+    matches!(
+        grant,
+        Some(GrantKind::Cores | GrantKind::Foreign | GrantKind::Telemetry | GrantKind::Handover)
+    )
+}

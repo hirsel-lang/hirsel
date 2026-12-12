@@ -218,6 +218,7 @@ fn served(run: &mut Run, server: &Server, name: &str, offered: &[&[u8]], alpn: &
     let key = run.take(server, &client);
     let hello = run.hello(key);
     assert_eq!(hello.error, IoError::OK);
+    crate::host::handover_tests::refused(&mut run.context, key, false);
     assert_eq!(run.server_name(hello.value), b"alpha.test");
     // The offers are the client's, byte for byte and in its order.
     assert_eq!(run.alpn_offers(hello.value), offered);
@@ -225,6 +226,7 @@ fn served(run: &mut Run, server: &Server, name: &str, offered: &[&[u8]], alpn: &
     let secret = run.serving_key(name, b"tls_serve");
     let accepted = run.serve(hello.value, &[&leaf], secret, alpn);
     assert_eq!(accepted.error, IoError::OK, "{name}");
+    crate::host::handover_tests::refused(&mut run.context, accepted.value, false);
     let receipt = run.files.tls_peer_evidence(accepted.value).unwrap();
     assert_eq!(receipt.version, rustls::ProtocolVersion::TLSv1_3);
     assert_eq!(receipt.group, Some(rustls::NamedGroup::X25519));

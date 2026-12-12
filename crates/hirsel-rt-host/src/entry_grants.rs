@@ -183,7 +183,7 @@ impl ExecutionGrants {
 
     fn open_bound(plan: &LaunchPlan, mut scope: Scope<'_>) -> Result<Self, ExecutionRefusal> {
         use GrantKind::*;
-        const DEDICATED: [GrantKind; 6] = [Stdin, Env, Foreign, Exec, Compiler, Loader];
+        const DEDICATED: [GrantKind; 7] = [Stdin, Env, Foreign, Exec, Compiler, Loader, Handover];
         if let Some(kind) = DEDICATED.into_iter().find(|&kind| plan.has_kind(kind)) {
             return Err(ExecutionRefusal::Kind(kind as u8));
         }

@@ -23,6 +23,7 @@ pub enum MaskedGrant {
     Tasks,
     Compiler,
     Telemetry,
+    Handover,
 }
 
 impl MaskedGrant {
@@ -38,6 +39,7 @@ impl MaskedGrant {
             GrantKind::Process => Some(Self::Process),
             GrantKind::Tasks => Some(Self::Tasks),
             GrantKind::Compiler => Some(Self::Compiler),
+            GrantKind::Handover => Some(Self::Handover),
             GrantKind::Telemetry => Some(Self::Telemetry),
             GrantKind::Dir
             | GrantKind::Args
@@ -67,6 +69,7 @@ impl MaskedGrant {
             Self::Process => GrantKind::Process,
             Self::Tasks => GrantKind::Tasks,
             Self::Compiler => GrantKind::Compiler,
+            Self::Handover => GrantKind::Handover,
             Self::Telemetry => GrantKind::Telemetry,
         }
     }
@@ -83,7 +86,7 @@ pub enum LaunchBinding {
     Cred(Option<CredGrant>),
     /// A `Loader` parameter: its resolved pool designation, or `None` when unbound.
     Loader(Option<String>),
-    /// One of the 11 mask-granted capability kinds, with whether the launch grants it.
+    /// A mask-granted capability kind, with whether the launch grants it.
     Masked {
         kind: MaskedGrant,
         granted: bool,

@@ -222,7 +222,7 @@ impl Grants {
             let kind = crate::grant::kind(value)
                 .and_then(Kind::from_tag)
                 .filter(|kind| Kind::MASKED.contains(kind))
-                .ok_or("expected Net, Clock, Random, Stdout, Stderr, Stdin, Env, Process, Tasks, Compiler or Telemetry; use --dir for Dir; Args is always present")?;
+                .ok_or("expected Net, Clock, Random, Stdout, Stderr, Stdin, Env, Process, Tasks, Compiler, Handover or Telemetry; use --dir for Dir; Args is always present")?;
             self.plain.insert(kind);
         }
         Ok(())
@@ -329,6 +329,7 @@ pub fn non_dir(g: O) -> G {
         O::Loader(pool) => G::Loader(pool),
         O::Clock => G::Clock,
         O::Cores(count) => G::Cores(count),
+        O::Handover => G::Handover,
         O::Telemetry => G::Telemetry,
         O::Random => G::Random,
         O::Tasks => G::Tasks,
@@ -481,6 +482,9 @@ pub fn decode(values: impl IntoIterator<Item = G>) -> Result<Grants, String> {
                 if out.cores.replace(count).is_some() {
                     return Err("duplicate Cores grant".into());
                 }
+            }
+            G::Handover => {
+                out.plain.insert(Kind::Handover);
             }
             G::Telemetry => {
                 out.plain.insert(Kind::Telemetry);

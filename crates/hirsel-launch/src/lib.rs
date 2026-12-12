@@ -57,6 +57,9 @@ pub struct PlacesService {
 
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Services {
+    /// Handover wire version, TCP option layout and mandatory Foreign exit fence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handover: Option<(u16, u16, bool)>,
     pub resolver: resolver::Ceiling,
     /// Entry grant embedded in this executable. Placement is assigned at launch.
     #[serde(default, skip_serializing_if = "Option::is_none")]

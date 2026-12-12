@@ -2,7 +2,11 @@
 use super::Sockets;
 use crate::TcpSocketState;
 use hirsel_core_net::tcp_options::{RxStamp, TcpOptions, TimestampDomain};
-use std::os::fd::AsRawFd;
+use std::{
+    io,
+    os::fd::{AsRawFd, OwnedFd},
+    sync::Arc,
+};
 
 pub(crate) mod stamps;
 
@@ -98,4 +102,82 @@ impl Sockets {
             .and_then(|state| state.charge.as_ref())
             .map(crate::TcpKernelCharge::bytes)
     }
+}
+
+impl Sockets {
+    /// A staged endpoint remains in its linear batch. Suspending it removes
+    /// poll interest while keeping its slot and charge reserved for rollback.
+    /// The next arm or shared receive registers it again on demand.
+    pub fn handover(
+        &mut self,
+        key: u64,
+        suspend: bool,
+    ) -> io::Result<(Arc<OwnedFd>, hirsel_core_net::tcp_options::TcpOptions, bool)> {
+        let invalid = || io::Error::from_raw_os_error(libc::EINVAL);
+        let index = ((key >> 2) as u32) as usize;
+        let slot = self.slots.get(index).ok_or_else(invalid)?;
+        let record = slot.record.as_ref().ok_or_else(invalid)?;
+        let state = record.tcp.as_ref().ok_or_else(invalid)?;
+        if key & 3 != 0
+            || record.owners != 1
+            || record.waiters != [None; 2]
+            || record.shared.is_some()
+            || record.lent.is_some()
+            || record.reset
+            || state.inherited
+            || state.pending_error.is_some()
+            || state.tx_opt_id_armed
+            || state.options.stamps.is_some_and(|s| s.mask.any_tx())
+        {
+            return Err(invalid());
+        }
+        let info = (record.fd.clone(), state.options, record.abandoned);
+        if suspend && record.registered {
+            let tag = Self::registration_tag(self.shared_unit(), index, slot.generation);
+            self.unregister(record, tag, false)?;
+            let record = self.record_mut(key);
+            record.registered = false;
+            record.read_drained = false;
+        }
+        Ok(info)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn handover_refuses_inherited_and_tx_stamped_descriptors_intact() {
+    use crate::TcpSocketState;
+    use hirsel_core_net::tcp_options::*;
+    let mut sockets = Sockets::default();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let _peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (stream, _) = listener.accept().unwrap();
+    let key = sockets.insert(stream.into()).unwrap();
+    let fd = sockets.fd(key);
+    let mut state = TcpSocketState::new(TcpOptions::default(), None);
+    state.inherited = true;
+    sockets.set_tcp_state(key, state);
+    assert!(sockets.handover(key, true).is_err());
+    let stamps = TimestampConfig {
+        domain: TimestampDomain::Software,
+        mask: TimestampMask {
+            tx_ack: true,
+            ..Default::default()
+        },
+    };
+    sockets.set_tcp_state(
+        key,
+        TcpSocketState::new(
+            TcpOptions {
+                stamps: Some(stamps),
+                ..Default::default()
+            },
+            None,
+        ),
+    );
+    assert!(sockets.handover(key, true).is_err());
+    assert_eq!(sockets.fd(key), fd);
+    sockets.set_tcp_state(key, TcpSocketState::new(TcpOptions::default(), None));
+    assert!(sockets.handover(key, true).is_ok());
+    sockets.release(key);
 }

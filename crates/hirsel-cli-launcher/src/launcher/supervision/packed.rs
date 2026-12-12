@@ -494,6 +494,7 @@ impl PackHost {
         let (mut stderr_tail, stderr_write) = super::super::stderr_tail::StderrTail::pipe(poll)?;
         let stderr_token = stderr_tail.arm()?;
         let prepared = PreparedChild {
+            handover: None,
             opener: None,
             secret_delivery,
             reattach_front: false,

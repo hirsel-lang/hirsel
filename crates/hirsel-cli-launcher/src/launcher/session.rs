@@ -15,15 +15,6 @@ pub struct Attempt {
     pub lo: u64,
 }
 
-impl Attempt {
-    pub fn bytes(self) -> [u8; 16] {
-        let mut out = [0; 16];
-        out[..8].copy_from_slice(&self.hi.to_le_bytes());
-        out[8..].copy_from_slice(&self.lo.to_le_bytes());
-        out
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Group {
     pub name: String,
@@ -66,15 +57,6 @@ pub struct Launch {
     pub core_allowances: Option<crate::operator::CoreAllowances>,
     /// Approved `NetAllowances` propagated into child network settings.
     pub net_allowances: Option<crate::operator::NetAllowances>,
-}
-
-impl Launch {
-    pub fn child(&self) -> Child {
-        Child {
-            group: self.group.clone(),
-            role: self.mode.role(),
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -353,6 +335,10 @@ pub enum Request {
     Bind(Group, String),
     Close(Group),
     Start(Launch),
+    StartClaim(Launch),
+    WarmOverlap(Child, Child, u64),
+    ExportToEscrow(Child, u64, [u8; 32]),
+    ClaimEscrow(Child, u64),
     Stop(Child),
     Kill(Child),
     Acknowledge(Child),
@@ -469,6 +455,10 @@ pub enum Event {
     Launched(Child, Phase),
     Refused(Child, Refusal),
     Ended(Child, End),
+    /// Old process exit and the socket decision form one supervisor report.
+    HandoverEnded(Child, End, u64, bool, Option<u32>),
+    HandoverClaimed(Child, u64, u32),
+    HandoverRefused(Child, u64, String),
     Arrived(Group),
     Bound(Group, String),
     BindFailed(Group, String),
@@ -761,6 +751,10 @@ session_wire!(Request, "request tag", w, r;
         w.bytes(address.as_bytes());
     } => Self::Bind(Group::get(r)?, r.string()?),
     2 => Close(g) { g.put(w); } => Self::Close(Group::get(r)?),
+    50 => StartClaim(launch) { launch.put(w); } => Self::StartClaim(Launch::get(r)?),
+    51 => WarmOverlap(old,new,id) { old.put(w);new.put(w);w.u64(*id); } => Self::WarmOverlap(Child::get(r)?,Child::get(r)?,r.u64()?),
+    52 => ExportToEscrow(old,id,target) { old.put(w);w.u64(*id);w.0.extend_from_slice(target); } => Self::ExportToEscrow(Child::get(r)?,r.u64()?,r.fixed::<32>()?),
+    53 => ClaimEscrow(new,id) { new.put(w);w.u64(*id); } => Self::ClaimEscrow(Child::get(r)?,r.u64()?),
     3 => Start(launch) { launch.put(w); } => Self::Start(Launch::get(r)?),
     4 => Stop(c) { c.put(w); } => Self::Stop(Child::get(r)?),
     5 => Kill(c) { c.put(w); } => Self::Kill(Child::get(r)?),
