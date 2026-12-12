@@ -36,8 +36,8 @@ fn set_worker_caps(
     mut cl: MoveCluster,
     clock: Clock,
     random: Random,
-    n1: live.NodeNetCapabilities,
-    n2: live.NodeNetCapabilities,
+    n1: platform.operator.NodeNetCapabilities,
+    n2: platform.operator.NodeNetCapabilities,
 ) waits {
     live.worker_set_net(mut cl.w1, n1)
     live.worker_set_net(mut cl.w2, n2)
@@ -92,13 +92,13 @@ fn fleet_net_allowances_forces_process_and_checks_capabilities(
         busy_poll_us: 0u32,
         hw_timestamps: false,
     )
-    let no_hw = live.NodeNetCapabilities(
+    let no_hw = platform.operator.NodeNetCapabilities(
         tcp_kernel_bytes_total: 128u64 * MIB,
         udp_kernel_bytes_total: 0u64,
         busy_poll_us_max: 50u32,
         hw_timestamps: false,
     )
-    let low_poll = live.NodeNetCapabilities(
+    let low_poll = platform.operator.NodeNetCapabilities(
         tcp_kernel_bytes_total: 128u64 * MIB,
         udp_kernel_bytes_total: 0u64,
         busy_poll_us_max: 25u32,
@@ -205,7 +205,7 @@ fn fleet_net_allowances_forces_process_and_checks_capabilities(
     assert(live.node_charged_net(cl.control, 1) == (64u64 * MIB, 0u64))
 
     // (c) Qualifying node 2 lets automatic placement skip unqualified node 1 and pick node 2.
-    let qualified = live.NodeNetCapabilities(
+    let qualified = platform.operator.NodeNetCapabilities(
         tcp_kernel_bytes_total: 128u64 * MIB,
         udp_kernel_bytes_total: 0u64,
         busy_poll_us_max: 50u32,
@@ -246,13 +246,13 @@ fn fleet_net_allowances_additive_ledger_across_batch_moves_and_restart(
     tasks: Tasks,
 ) -> Result[(), ()] waits {
     let mut cl = move_cluster_offering(network, clock, random, tasks, 8)
-    let caps1 = live.NodeNetCapabilities(
+    let caps1 = platform.operator.NodeNetCapabilities(
         tcp_kernel_bytes_total: 128u64 * MIB,
         udp_kernel_bytes_total: 32u64 * MIB,
         busy_poll_us_max: 50u32,
         hw_timestamps: true,
     )
-    let caps2 = live.NodeNetCapabilities(
+    let caps2 = platform.operator.NodeNetCapabilities(
         tcp_kernel_bytes_total: 64u64 * MIB,
         udp_kernel_bytes_total: 32u64 * MIB,
         busy_poll_us_max: 50u32,
@@ -382,13 +382,13 @@ fn fleet_net_allowances_drain_never_degrades_onto_unqualified_node(
     tasks: Tasks,
 ) -> Result[(), ()] waits {
     let mut cl = move_cluster_offering(network, clock, random, tasks, 8)
-    let qualified = live.NodeNetCapabilities(
+    let qualified = platform.operator.NodeNetCapabilities(
         tcp_kernel_bytes_total: 128u64 * MIB,
         udp_kernel_bytes_total: 0u64,
         busy_poll_us_max: 50u32,
         hw_timestamps: true,
     )
-    let unqualified = live.NodeNetCapabilities(
+    let unqualified = platform.operator.NodeNetCapabilities(
         tcp_kernel_bytes_total: 128u64 * MIB,
         udp_kernel_bytes_total: 0u64,
         busy_poll_us_max: 50u32,
@@ -446,5 +446,90 @@ fn fleet_net_allowances_drain_never_degrades_onto_unqualified_node(
     wait_settled_on(mut cl, clock, random, 1, 2)
     assert(live.node_charged_net(cl.control, 1) == (0u64, 0u64))
     assert(live.node_charged_net(cl.control, 2) == (64u64 * MIB, 0u64))
+    move_done(take cl)
+}
+
+fn poll_link_host(take env: (Net, Clock)) -> Option[(u64, live.Gauge)] waits {
+    fleet_link.poll_node(env.0, env.1)
+}
+
+/// bug: The Fleet link advertised zero network capacity even when the host funded a Place.
+/// oracle: FLT-4. The host's four-slot report replaces the two-slot worker's report. A pinned
+/// Place can consume the exact TCP, UDP, poll and timestamp allowances. One more TCP byte
+/// refuses NetAllowance without committing another Place.
+@test
+fn fleet_link_placement_at_network_capacity(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut cl = move_cluster(network, clock, random, tasks)
+    let mut catalog = fleet_host(clock, random, 1, 6, "funded")
+    platform.set_net_capabilities(
+        mut catalog,
+        platform.operator.NodeNetCapabilities(
+            tcp_kernel_bytes_total: 64u64 * MIB,
+            udp_kernel_bytes_total: 16u64 * MIB,
+            busy_poll_us_max: 50,
+            hw_timestamps: true,
+        ),
+    )
+    let mut listener = result.unwrap(host.listen_unix(network, "host", "fleet-link.sock", 8u16))
+    let poll = task.spawn(tasks, bytes 4194304u64, (network, clock), poll_link_host)
+    let socket = result.unwrap(host.accept_unix(mut listener, Never))
+    let (take rd, take wr) = net.split(take socket)
+    let mut r = take rd
+    let mut w = take wr
+    let body = option.unwrap(platform.operator.read_frame(mut r, Never))
+    let _ = platform.link_asked(mut catalog, 1, body, seat_now(clock))
+    let sent = platform.outgoing(mut catalog, host.mono_ns(clock))
+    let reply = option
+        .unwrap(platform.operator.encode_answer(sent[0].answer, live.REGISTRATION_FRAME))
+    assert(platform.operator.send_frame(mut w, reply, Never))
+    let (slots, take gauge) = option.unwrap(result.unwrap(task.join(take poll)))
+
+    // Drive the real link in place of the fixture worker, which would overwrite the report.
+    cl.offline1 = true
+    let start = host.mono_ns(clock)
+    loop {
+        fleet_link.report_node(mut cl.b.hub, 0, slots, gauge)
+        tick(mut cl.b, clock)
+        move_step(mut cl, clock, random)
+        if let Some(witness) = map.get(cl.control.witness, 1u64) {
+            if witness.slots == 4 {
+                break
+            }
+        }
+        check_time(clock, start, "Fleet link node report did not arrive")
+    }
+    let demand = platform.operator.NetAllowances(
+        tcp_kernel_bytes: 64u64 * MIB,
+        udp_kernel_bytes: 16u64 * MIB,
+        busy_poll_us: 50,
+        hw_timestamps: true,
+    )
+    let Deployed(
+        1,
+        6,
+    ) = operator_ask(
+        mut cl,
+        PlaceCommand(net_placement(1, 1, Some(1), "funded", false, Process, Some(demand))),
+    ) else {
+        fail("Fleet link refused placement at the reported network ceiling")
+    }
+    let before = result.unwrap(live.control_bytes(cl.db, cl.control))
+    let mut extra = platform.operator.default_net_allowances()
+    extra.tcp_kernel_bytes = 1
+    let DeployRefused(
+        NetAllowance,
+    ) = operator_ask(
+        mut cl,
+        PlaceCommand(net_placement(2, 2, Some(1), "extra", false, Process, Some(extra))),
+    ) else {
+        fail("one extra TCP byte did not refuse NetAllowance")
+    }
+    assert(result.unwrap(live.control_bytes(cl.db, cl.control)) == before)
+    assert(live.node_charged_net(cl.control, 1) == (64u64 * MIB, 16u64 * MIB))
     move_done(take cl)
 }

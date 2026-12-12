@@ -864,6 +864,12 @@ fn joined_host_retries_enroll_after_a_read_timeout() {
             awake: vec![],
             journal_ready: false,
             dedicated_total: 0,
+            net: crate::operator::NodeNetCapabilities {
+                tcp_kernel_bytes_total: 0,
+                udp_kernel_bytes_total: 0,
+                busy_poll_us_max: 0,
+                hw_timestamps: false,
+            },
         })
         .encode();
         retry

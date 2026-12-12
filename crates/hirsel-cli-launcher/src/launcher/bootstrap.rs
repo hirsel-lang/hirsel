@@ -139,7 +139,18 @@ impl<I: super::Images> super::Launcher<I> {
             CatalogMode::Development => args.push(OsString::from("development")),
             CatalogMode::PackageDev => args.push(OsString::from("package-dev")),
         }
-        args.push(OsString::from(policy.dedicated_total.to_string()));
+        // Use the reactor's validated, process-wide policy, including its defaults.
+        args.extend([
+            OsString::from(policy.dedicated_total.to_string()),
+            OsString::from(hirsel_rt_reactor::tcp_settings()?.kernel_bytes.to_string()),
+            OsString::from(hirsel_rt_reactor::udp_settings()?.kernel_bytes.to_string()),
+            OsString::from(hirsel_rt_reactor::busy_poll_us()?.to_string()),
+            OsString::from(if hirsel_rt_reactor::timestamp_settings()?.hw_timestamps {
+                "1"
+            } else {
+                "0"
+            }),
+        ]);
         crate::host::wsl_storage::create_store_dir_all(&state.join("catalog"))?;
         self.bootstrap = Some(Bootstrap::new(
             program,
