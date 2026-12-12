@@ -739,7 +739,8 @@ impl StackStock for Memory {
     }
 }
 // SAFETY: stock releases only detached, empty claims. take_page checks the
-// exact granule count, alignment and prefix before transferring the extent.
+// granule count, alignment and prefix before transferring the extent, which
+// covers at least the requested claim.
 unsafe impl crate::extent::HeapStock for Memory {
     fn take_slab(&self) -> Option<Slab> {
         self.take(|stock| &mut stock.slabs, |_| true)
@@ -761,11 +762,7 @@ unsafe impl crate::extent::HeapStock for Memory {
     fn take_page(&self, granules: usize, align: usize, prefix: usize) -> Option<Extent> {
         self.take(
             |stock| &mut stock.pages,
-            |extent| {
-                extent.granules() == granules
-                    && extent.prefix() == prefix
-                    && extent.payload_aligned(align)
-            },
+            |extent| extent.serves(granules, align, prefix),
         )
     }
 

@@ -8,8 +8,8 @@ use std::{cell::Cell, ptr::NonNull};
 
 /// Cross-worker stock of empty slab and dedicated page claims.
 /// # Safety
-/// Return only exclusively owned, empty mappings with the requested size,
-/// alignment and prefix. A returned mapping must cover the complete claim.
+/// Return only exclusively owned, empty mappings with at least the requested
+/// size, alignment and prefix. A returned mapping must cover the complete claim.
 pub unsafe trait HeapStock: Sync {
     fn take_slab(&self) -> Option<Slab>;
     fn put_slab(&self, slab: Slab);
@@ -121,8 +121,10 @@ impl Extent {
         let stock = stock();
         let memory = stock.as_deref();
         if let Some(extent) = memory.and_then(|memory| memory.take_page(granules, align, prefix)) {
-            extent.born.set(0);
-            extent.grown.set(false);
+            if extent.granules() == granules {
+                extent.born.set(0);
+                extent.grown.set(false);
+            }
             // SAFETY: `prefix` lies inside the extent.
             let payload = unsafe { extent.span.base().add(prefix) };
             return (extent, payload);
@@ -154,6 +156,30 @@ impl Extent {
 
     pub fn payload_aligned(&self, align: usize) -> bool {
         (self.span.base().addr().get() + self.prefix) & (align - 1) == 0
+    }
+
+    /// Whether this empty extent can serve a request for `granules` with this
+    /// alignment and prefix: an exact fit, or a reservation born at that size
+    /// that grew in place. The second case keeps a repeated growth sequence on
+    /// its resident extent; an exact-only match would miss it every time and
+    /// claim fresh granules that grow into another extent the stock keeps.
+    pub fn serves(&self, granules: usize, align: usize, prefix: usize) -> bool {
+        if self.prefix != prefix || !self.payload_aligned(align) {
+            return false;
+        }
+        if self.granules() == granules {
+            return true;
+        }
+        if !self.grown.get() || self.granules() < granules {
+            return false;
+        }
+        let born = self.born.get();
+        let born_granules = (born != 0)
+            .then(|| born.checked_next_multiple_of(page_bytes()))
+            .flatten()
+            .and_then(|bytes| bytes.checked_add(self.prefix))
+            .map(|total| total.div_ceil(SLAB));
+        born_granules == Some(granules)
     }
 
     pub fn committed_bytes(&self) -> usize {

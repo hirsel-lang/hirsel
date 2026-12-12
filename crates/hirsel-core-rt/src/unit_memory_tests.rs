@@ -423,6 +423,127 @@ fn parked_unit_deferred_trim_churn_stays_within_cap_and_releases_on_idle() {
     );
 }
 
+/// A sequence buffer that starts at one size and doubles in place each time
+/// (an agent's request body rebuilt every turn) must reuse its grown extent
+/// from the shared page stock. An exact-size-only stock missed that extent
+/// every time, so each rebuild claimed fresh granules and kept another
+/// resident copy until the stock filled: 5538 W-compact's +61 MiB.
+#[test]
+fn repeated_growth_reuses_grown_stock_extent_and_keeps_peak_rss_flat() {
+    if hirsel_test_platform::process::run_isolated(
+        "units::memory::tests::repeated_growth_reuses_grown_stock_extent_and_keeps_peak_rss_flat",
+    ) {
+        return;
+    }
+    use hirsel_rt_kernel::block;
+    #[repr(C)]
+    struct Carrier {
+        data: *mut u8,
+        len: u64,
+        capacity: u64,
+    }
+    const START: usize = 64 * 1024;
+    const END: usize = 512 * 1024;
+    const DOCUMENTS: usize = 96;
+    let peak_kib = || {
+        let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+        // SAFETY: getrusage writes the self usage record on success.
+        assert_eq!(
+            unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) },
+            0
+        );
+        // SAFETY: getrusage succeeded above.
+        usize::try_from(hirsel_test_platform::process::peak_kib(&unsafe {
+            usage.assume_init()
+        }))
+        .unwrap()
+    };
+    let plan = UntiedPlan::derive(
+        1,
+        1,
+        512 * MIB as u64,
+        HostEnvelope::UNLIMITED,
+        ReactorChoice::Readiness(hirsel_rt_reactor::Fallback::Planned),
+    )
+    .unwrap();
+    // Room for every document's copy: only reuse keeps the stock small.
+    assert!(plan.retained_bytes >= DOCUMENTS * END);
+    run(plan, || {
+        let memory = &super::super::pool().memory;
+        let context = context::with_unit_heap((2 * END) as u64, context::default_keys());
+        let payer = unsafe { context.current.payer() };
+        let document = |target_end: usize| {
+            block::admit_storage(payer, Some(START as u64)).unwrap();
+            let initial = hirsel_rt_kernel::task_heap::allocation::allocate(
+                &context,
+                payer,
+                START,
+                8,
+                block::PLAIN,
+                true,
+            );
+            let mut carrier = Carrier {
+                data: initial.as_ptr(),
+                len: 0,
+                capacity: START as u64,
+            };
+            let mut cap = START;
+            while cap < target_end {
+                let next = cap * 2;
+                // SAFETY: the fixture owns the carrier and passes exact charges.
+                let grown = unsafe {
+                    hirsel_rt_kernel::growth::replace(
+                        &context,
+                        (&raw mut carrier).cast(),
+                        next,
+                        8,
+                        next as u64,
+                        next as u64,
+                        0,
+                        cap as u64,
+                        false,
+                        block::PLAIN,
+                        true,
+                    )
+                    .unwrap()
+                };
+                // SAFETY: the grown buffer owns `next` writable bytes.
+                unsafe { grown.as_ptr().write_bytes(0x5a, next) };
+                cap = next;
+            }
+            // SAFETY: the owning context frees the buffer once with its final charge.
+            unsafe {
+                block::free_in(
+                    &context,
+                    std::ptr::NonNull::new(carrier.data).unwrap(),
+                    cap as u64,
+                );
+            }
+            assert_eq!(context.available(), (2 * END) as u64);
+        };
+        document(END);
+        // A short non-growing reuse must preserve the grown reservation in stock.
+        document(START);
+        document(END);
+        let first = peak_kib();
+        let warm = memory.retention.lock().unwrap().used;
+        for i in 0..DOCUMENTS {
+            document(if i % 8 == 0 { START } else { END });
+        }
+        let stocked = memory.retention.lock().unwrap().used.saturating_sub(warm);
+        assert!(
+            stocked <= END,
+            "shared stock gained {stocked} bytes over {DOCUMENTS} {END}-byte growth sequences"
+        );
+        let repeated = peak_kib();
+        assert!(
+            repeated.saturating_sub(first) <= 4 * END / 1024,
+            "peak RSS grew by {} KiB over {DOCUMENTS} repeated growth sequences",
+            repeated.saturating_sub(first)
+        );
+    });
+}
+
 #[test]
 fn native_metadata_digest_is_lazy_and_resolves_from_guest_fiber_on_memory_thread() {
     if hirsel_test_platform::process::run_isolated(
