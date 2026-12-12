@@ -64,4 +64,53 @@ impl Substitution<'_> {
         self.module.signatures.push(sig);
         id
     }
+    pub(super) fn fill_shape_codecs(&mut self, old: TypeId, shape: &mut hirsel_core_layout::Shape) {
+        shape.codec = shape.codec.map(|f| FuncRef(self.function(FuncId(f.0)).0));
+        if shape.codec.is_none()
+            && let Some(recipe) = self.codecs.get(&old).cloned()
+        {
+            shape.codec = self.codec(recipe).map(|f| FuncRef(f.0));
+        }
+        shape.key_codec = shape
+            .key_codec
+            .map(|f| FuncRef(self.function(FuncId(f.0)).0));
+        if shape.key_codec.is_none()
+            && let Some((of, rows)) = self.key_codecs.get(&old).cloned()
+        {
+            shape.key_codec = self
+                .composite_codec(&of, rows, ordered_codec::available)
+                .map(|f| FuncRef(f.0));
+        }
+    }
+    pub(super) fn fill_existing_codecs(&mut self, old: TypeId, row: TypeId) {
+        if self.module.types[row.index()].codec.is_none() {
+            let codec = self.module.types[old.index()]
+                .codec
+                .map(|f| FuncRef(self.function(FuncId(f.0)).0))
+                .or_else(|| {
+                    self.codecs
+                        .get(&old)
+                        .cloned()
+                        .and_then(|recipe| self.codec(recipe).map(|f| FuncRef(f.0)))
+                });
+            if let Some(codec) = codec {
+                std::sync::Arc::make_mut(&mut self.module.types[row.index()]).codec = Some(codec);
+            }
+        }
+        if self.module.types[row.index()].key_codec.is_none() {
+            let key_codec = self.module.types[old.index()]
+                .key_codec
+                .map(|f| FuncRef(self.function(FuncId(f.0)).0))
+                .or_else(|| {
+                    self.key_codecs.get(&old).cloned().and_then(|(of, rows)| {
+                        self.composite_codec(&of, rows, ordered_codec::available)
+                            .map(|f| FuncRef(f.0))
+                    })
+                });
+            if let Some(key_codec) = key_codec {
+                std::sync::Arc::make_mut(&mut self.module.types[row.index()]).key_codec =
+                    Some(key_codec);
+            }
+        }
+    }
 }

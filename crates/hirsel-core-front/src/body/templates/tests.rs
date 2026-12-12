@@ -185,3 +185,229 @@ fn logical_and_storage_constants() {
         hirsel_core_eval::Outcome::Returned(vec![0])
     );
 }
+
+/// Regression (durable@f21a7a4 `coordination/producer-laws.hirsel` `fanout_publication`):
+/// when a generic template substitutes a structural or tuple type (`Result[R, E]`,
+/// `(R, E)`) whose concrete row name (`core@1/core/Result[(), ()]`, `((), ())`)
+/// already exists in the module without a `codec` or `key_codec` hook,
+/// `Substitution::ty` must still install the recipe/hook onto that existing row so
+/// downstream `std.codec.of[A]()` / `std.codec.key_of[K]()` finds its maker.
+#[test]
+fn materialize_installs_codec_on_preexisting_row() {
+    let source = r#"
+        fn decode_any[A: codec](raw: Bytes) -> Result[A, std.codec.DecodeError] {
+            let c: std.codec.Codec[A] = std.codec.of()
+            std.codec.decode(c, raw)
+        }
+        fn recorded[R: codec, E: codec](raw: Bytes) -> Result[Result[R, E], std.codec.DecodeError] {
+            // Ensure closed `Result[(), ()]` already exists in this template's module
+            // with `codec: None` before `Result[R, E]` is substituted at `((), ())`.
+            let _seed: Result[(), ()] = Ok(())
+            decode_any(raw)
+        }
+        fn key_any[K: key](x: K) -> Bytes {
+            let k: std.codec.Key[K] = std.codec.key_of()
+            let mut out: Bytes = list.new()
+            std.codec.encode_key(k, mut out, x)
+            take out
+        }
+        fn encode_pair[A: key, B: key](take a: A, take b: B) -> Bytes {
+            let _seed: (u64, u64) = (0u64, 0u64)
+            key_any((take a, take b))
+        }
+        fn caller(raw: Bytes) -> Result[Result[(), ()], std.codec.DecodeError] {
+            let _ = encode_pair(1u64, 2u64)
+            recorded(raw)
+        }
+    "#;
+    let (index, modules) = crate::tests::inputs_with_std(source, "main");
+    let p = Program::declare(&index, &modules);
+    assert!(p.refusals.is_empty(), "{:?}", p.refusals);
+
+    let lower_one = |name: &str| {
+        let f = p
+            .fns
+            .iter()
+            .position(|f| f.path.package_is("app", "1") && f.path.0.name == name)
+            .unwrap();
+        let mut emitter = Emitter::new();
+        let check = p.check_lower(f, &mut emitter);
+        assert!(
+            check.refusals.is_empty() && check.gaps.is_empty(),
+            "{name}: {check:?}"
+        );
+        (emitter.module, check.function.unwrap(), check.template)
+    };
+    let (decode_mod, decode_fn, decode_tpl) = lower_one("decode_any");
+    let (recorded_mod, recorded_fn, recorded_tpl) = lower_one("recorded");
+    let (key_mod, key_fn, key_tpl) = lower_one("key_any");
+    let (pair_mod, pair_fn, pair_tpl) = lower_one("encode_pair");
+    let (caller_mod, _, _) = lower_one("caller");
+
+    // Materialize `recorded[(), ()]` from `caller`, then `decode_any[Result[(), ()]]`.
+    let rec_inst = caller_mod
+        .instances
+        .iter()
+        .position(|k| k.definition.0.name == "recorded" && !k.arguments.is_empty())
+        .unwrap();
+    let rec_key = &caller_mod.instances[rec_inst];
+    let rec_args: Vec<_> = rec_key
+        .arguments
+        .iter()
+        .enumerate()
+        .map(|(i, &ty)| {
+            caller_mod.closure_with_kind(ty, caller_mod.instance_arg_closure_kind(rec_key, i))
+        })
+        .collect();
+    let rec_refs: Vec<_> = rec_args.iter().collect();
+    let (rec_mat, _) = materialize(
+        &recorded_mod,
+        recorded_fn,
+        recorded_tpl.as_ref().unwrap(),
+        &caller_mod.identity(InstanceId(rec_inst as u32)),
+        &rec_refs,
+    )
+    .unwrap();
+    wf::module(&rec_mat).unwrap();
+
+    let dec_inst = rec_mat
+        .instances
+        .iter()
+        .position(|k| {
+            k.definition.0.name == "decode_any"
+                && !k.arguments.is_empty()
+                && k.arguments
+                    .iter()
+                    .all(|a| !rec_mat.types[a.index()].name.contains('$'))
+        })
+        .unwrap();
+    let dec_key = &rec_mat.instances[dec_inst];
+    let dec_arg = rec_mat.closure_with_kind(
+        dec_key.arguments[0],
+        rec_mat.instance_arg_closure_kind(dec_key, 0),
+    );
+    let (dec_mat, _) = materialize(
+        &decode_mod,
+        decode_fn,
+        decode_tpl.as_ref().unwrap(),
+        &rec_mat.identity(InstanceId(dec_inst as u32)),
+        &[&dec_arg],
+    )
+    .expect("Result[(), ()] must keep its codec maker when pre-existing in module");
+    wf::module(&dec_mat).unwrap();
+
+    // Same check for `key_codec` on a pre-existing tuple row `(u64, u64)`.
+    let pair_inst = caller_mod
+        .instances
+        .iter()
+        .position(|k| k.definition.0.name == "encode_pair" && !k.arguments.is_empty())
+        .unwrap();
+    let pair_key = &caller_mod.instances[pair_inst];
+    let pair_args: Vec<_> = pair_key
+        .arguments
+        .iter()
+        .enumerate()
+        .map(|(i, &ty)| {
+            caller_mod.closure_with_kind(ty, caller_mod.instance_arg_closure_kind(pair_key, i))
+        })
+        .collect();
+    let pair_refs: Vec<_> = pair_args.iter().collect();
+    let (pair_mat, _) = materialize(
+        &pair_mod,
+        pair_fn,
+        pair_tpl.as_ref().unwrap(),
+        &caller_mod.identity(InstanceId(pair_inst as u32)),
+        &pair_refs,
+    )
+    .unwrap();
+    wf::module(&pair_mat).unwrap();
+
+    let key_inst = pair_mat
+        .instances
+        .iter()
+        .position(|k| {
+            k.definition.0.name == "key_any"
+                && !k.arguments.is_empty()
+                && k.arguments
+                    .iter()
+                    .all(|a| !pair_mat.types[a.index()].name.contains('$'))
+        })
+        .unwrap();
+    let key_key = &pair_mat.instances[key_inst];
+    let key_arg = pair_mat.closure_with_kind(
+        key_key.arguments[0],
+        pair_mat.instance_arg_closure_kind(key_key, 0),
+    );
+    let (key_mat, _) = materialize(
+        &key_mod,
+        key_fn,
+        key_tpl.as_ref().unwrap(),
+        &pair_mat.identity(InstanceId(key_inst as u32)),
+        &[&key_arg],
+    )
+    .expect("(u64, u64) must keep its key_codec maker when pre-existing in module");
+    wf::module(&key_mat).unwrap();
+}
+
+/// Generic `clone` materialized at an owned type (`String`) must sync the call's
+/// signature to `core.$clone[String]` (without `RegionOf(0)`), keeping the
+/// materialized module well formed.
+#[test]
+fn materialize_generic_clone_syncs_signature_for_non_region_type() {
+    let source = r#"
+        fn dup[T: inert](x: T) -> T {
+            clone(x)
+        }
+        fn caller(s: String) -> String {
+            dup(s)
+        }
+    "#;
+    let (index, modules) = crate::tests::program_inputs(source);
+    let p = Program::declare(&index, &modules);
+    assert!(p.refusals.is_empty(), "{:?}", p.refusals);
+
+    let (mut dup_emitter, mut caller_emitter) = (Emitter::new(), Emitter::new());
+    let mut dup_info = None;
+    for (f, fd) in p.fns.iter().enumerate() {
+        if !fd.path.package_is("app", "1") {
+            continue;
+        }
+        let target = if fd.path.0.name == "dup" {
+            &mut dup_emitter
+        } else {
+            &mut caller_emitter
+        };
+        let check = p.check_lower(f, target);
+        assert!(
+            check.refusals.is_empty() && check.gaps.is_empty(),
+            "{check:?}"
+        );
+        if fd.path.0.name == "dup" {
+            dup_info = Some((check.function.unwrap(), check.template.unwrap()));
+        }
+    }
+    let (dup_fn, dup_tpl) = dup_info.unwrap();
+    let inst = caller_emitter
+        .module
+        .instances
+        .iter()
+        .position(|k| k.definition.0.name == "dup" && !k.arguments.is_empty())
+        .unwrap();
+    let arg = caller_emitter
+        .module
+        .closure(caller_emitter.module.instances[inst].arguments[0]);
+    let (mat, _) = materialize(
+        &dup_emitter.module,
+        dup_fn,
+        &dup_tpl,
+        &caller_emitter.module.identity(InstanceId(inst as u32)),
+        &[&arg],
+    )
+    .unwrap();
+    wf::module(&mat).unwrap_or_else(|e| {
+        panic!(
+            "materialized dup[String] failed wf: {e}\n{}",
+            hirsel_core_ir::text::print(&mat)
+        )
+    });
+}

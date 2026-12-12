@@ -4,6 +4,74 @@ pub(in crate::body) fn blob_carrier_row_in(module: &mut Module) -> TypeId {
     blob_row_in(module, crate::layout::Blob::View)
 }
 
+fn may_hold_region(types: &[hirsel_core_layout::Row], ty: TypeId) -> bool {
+    fn row(types: &[hirsel_core_layout::Row], id: u32, seen: &mut Vec<u32>) -> bool {
+        if seen.contains(&id) {
+            return false;
+        }
+        seen.push(id);
+        let shape = &types[id as usize];
+        if matches!(
+            shape.repr,
+            LRepr::Region | LRepr::Compact(_) | LRepr::Scoped
+        ) || shape.name.contains('$')
+        {
+            return true;
+        }
+        if shape
+            .held
+            .as_ref()
+            .is_some_and(|held| field(types, held, seen))
+        {
+            return true;
+        }
+        match &shape.body {
+            ShapeBody::Record(fs) => fs.iter().any(|f| field(types, &f.ty, seen)),
+            ShapeBody::Variant(cs) => cs
+                .iter()
+                .any(|c| c.fields.iter().any(|f| field(types, &f.ty, seen))),
+        }
+    }
+    fn field(types: &[hirsel_core_layout::Row], ty: &FieldTy, seen: &mut Vec<u32>) -> bool {
+        match ty {
+            FieldTy::RegionRef(_)
+            | FieldTy::Locator(_)
+            | FieldTy::View(_)
+            | FieldTy::Mut(_)
+            | FieldTy::ScopedFn(_)
+            | FieldTy::Dest
+            | FieldTy::Writer
+            | FieldTy::Ptr(_)
+            | FieldTy::BorrowMut(_)
+            | FieldTy::SealedBuilder(_)
+            | FieldTy::Text
+            | FieldTy::Link(_) => true,
+            FieldTy::Inline(t)
+            | FieldTy::Box(t)
+            | FieldTy::Rc(t)
+            | FieldTy::Arc(t)
+            | FieldTy::Shared(t) => row(types, t.0, seen),
+            FieldTy::Seq(x)
+            | FieldTy::Columns(x)
+            | FieldTy::Array(x, _)
+            | FieldTy::FixedSpan(x)
+            | FieldTy::SeqSpan(x)
+            | FieldTy::IndexedSpan(x) => field(types, x, seen),
+            FieldTy::Map(k, v) => field(types, k, seen) || field(types, v, seen),
+            FieldTy::Scalar(_)
+            | FieldTy::Vector(_)
+            | FieldTy::Fn(_)
+            | FieldTy::OwnFn(_)
+            | FieldTy::Handle(_)
+            | FieldTy::FrozenBytes
+            | FieldTy::Code(_)
+            | FieldTy::Descriptor(_)
+            | FieldTy::CodeSlot(_) => false,
+        }
+    }
+    row(types, ty.0, &mut vec![])
+}
+
 pub(super) fn clone_or_encode_signature(
     module: &mut Module,
     is_clone: bool,
@@ -15,16 +83,21 @@ pub(super) fn clone_or_encode_signature(
             place: scalar_abi::mut_place(&module.types, ty),
             loan: Loan::Mut,
         });
+        let anchors = if may_hold_region(&module.types, ty) {
+            vec![Kept {
+                into: Held::Param(1),
+                from: hirsel_core_ir::KeptFrom::RegionOf(0),
+                fields: vec![],
+            }]
+        } else {
+            vec![]
+        };
         return Signature {
             params,
             results: vec![],
             dest: None,
             never: false,
-            anchors: vec![Kept {
-                into: Held::Param(1),
-                from: hirsel_core_ir::KeptFrom::RegionOf(0),
-                fields: vec![],
-            }],
+            anchors,
         };
     }
     let blob_row = blob_row_in(module, crate::layout::Blob::Buffer);

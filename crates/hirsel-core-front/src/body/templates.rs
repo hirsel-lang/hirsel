@@ -401,6 +401,7 @@ impl Substitution<'_> {
         let row = TypeId(row.0);
         self.types.insert(old, row);
         if !added {
+            self.fill_existing_codecs(old, row);
             return row;
         }
         self.substitute_shape_fields(old, row, &mut shape);
@@ -419,22 +420,7 @@ impl Substitution<'_> {
             .finalizer
             .map(|f| FuncRef(self.function(FuncId(f.0)).0));
         shape.clone = shape.clone.map(|f| FuncRef(self.function(FuncId(f.0)).0));
-        shape.codec = shape.codec.map(|f| FuncRef(self.function(FuncId(f.0)).0));
-        if shape.codec.is_none()
-            && let Some(recipe) = self.codecs.get(&old).cloned()
-        {
-            shape.codec = self.codec(recipe).map(|f| FuncRef(f.0));
-        }
-        shape.key_codec = shape
-            .key_codec
-            .map(|f| FuncRef(self.function(FuncId(f.0)).0));
-        if shape.key_codec.is_none()
-            && let Some((of, rows)) = self.key_codecs.get(&old).cloned()
-        {
-            shape.key_codec = self
-                .composite_codec(&of, rows, ordered_codec::available)
-                .map(|f| FuncRef(f.0));
-        }
+        self.fill_shape_codecs(old, &mut shape);
         self.module.types[row.index()] = hirsel_core_layout::Row::new(shape);
         row
     }
@@ -854,10 +840,21 @@ fn fill(
             old_calls.push(scalar_abi::CallPlan::fixed(s.module, id));
         } else {
             let old = call.signature;
+            let key_clone = matches!(
+                call.callee,
+                Callee::Direct(f)
+                    if matches!(
+                        s.call_names.get(&f).and_then(|c| c.operation),
+                        Some(CallOperation::Key(key_glue::KeyOp::Clone, _))
+                    )
+            );
             if let Callee::Direct(f) = call.callee {
                 call.callee = Callee::Direct(s.function(f));
             }
             call.signature = s.signature(old);
+            if key_clone && let Callee::Direct(callee) = call.callee {
+                call.signature = s.module.functions[callee.index()].signature;
+            }
             old_calls.push(scalar_abi::CallPlan {
                 signature: old,
                 conversion: s.plans[&old].clone(),
