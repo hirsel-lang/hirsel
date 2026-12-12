@@ -708,7 +708,11 @@ manifest field or the export's definition path, then the reason.
 `S` never crosses the boundary, so it does not have to be `codec`, and it may name handles
 compute lacks ([compute admission](#compute-admission)). Every
 other parameter and every result follows the rules of a call: codec, owned,
-synchronous, closed and free of generics. In an open's `Result[S, E]`, `E`
+synchronous, closed and free of generics, with one exception. A Wasm32 open
+may take two leading owned `Secret` parameters, send first and receive second.
+The [trusted SDK host](sdk.md#browser-packet-grants) supplies them as directional
+traffic grants. The remaining arguments use the ordinary codec frame.
+In an open's `Result[S, E]`, `E`
 is such a result type. A nominal type that is not declared `codec` never
 crosses with a guessed encoding: the export is refused with
 `TYPE is not declared codec`, naming the parameter's or result's type.
@@ -728,6 +732,13 @@ A reached instance is refused when it is declared `waits`, when it is a foreign 
 retained code reaches `target.unsupported`, or when its retained code holds a
 [runtime operation compute does not provide](core.md), a dynamic pack export call, a host file
 buffer allocation, or an indirect call whose targets are not all reached functions.
+
+A Wasm32 artifact with a directional grant open admits `schedule.import_traffic`,
+`schedule.sealer`, `schedule.opener`, `schedule.retire`, `packet.seal_into` and
+`packet.open_into`. The available traffic profile is TLS 1.3 AES-128-GCM/SHA-256.
+Packet operations authenticate the seven-byte wire header and require empty
+extra AAD. Secrets, schedules and packet handles stay inside the instance.
+`compute parity` requires entries that can run with encoded arguments alone.
 
 Outside the [boundary](#compute-export-roles) a type is never a reason for refusal. A record, a
 variant, a parameter of a function that is not an export, a local and the state type may name

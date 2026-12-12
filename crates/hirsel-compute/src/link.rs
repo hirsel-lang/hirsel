@@ -433,6 +433,21 @@ pub fn has_f(module: &Module) -> bool {
     compute::has_f(module)
 }
 
+/// Validate the exact export set for the selected framed ABI.
+pub fn validate_abi(
+    wasm: &[u8],
+    pages: u32,
+    packet_grants: bool,
+) -> io::Result<hirsel_core_contained::compile::CallGraph> {
+    use hirsel_core_contained::compile::{check_compute_abi, check_compute_packet_fixture_abi};
+    let check = if packet_grants {
+        check_compute_packet_fixture_abi
+    } else {
+        check_compute_abi
+    };
+    check(wasm, pages).map_err(io::Error::other)
+}
+
 /// Lower `module` and link it behind `boundary`. A module the path does not
 /// lower is refused whole, naming the function and what it needs.
 #[allow(clippy::too_many_arguments)]
@@ -469,9 +484,7 @@ pub fn link(
         })
         .collect::<io::Result<Vec<_>>>()?;
     let bytes = u64::from(profile.memory_pages) * 65536;
-    // The private packet fixture's frame is the only one whose modules hold
-    // `Secret` and `Media` (cli.md "Compute admission").
-    let packet_fixture = matches!(
+    let packet_grants = matches!(
         boundary,
         compute::Boundary::Frame {
             packet_fixture: true,
@@ -489,7 +502,7 @@ pub fn link(
             stack_bytes: profile.stack_bytes,
             cleanup_bytes: profile.cleanup_bytes,
             trace: build.trace,
-            packet_fixture,
+            packet_fixture: packet_grants,
         },
         boundary,
         revisions,
@@ -538,7 +551,7 @@ pub fn link(
         .args(
             hirsel_core_layout::compute_rt::EXPORTS
                 .iter()
-                .filter(|f| packet_fixture || f.name != "hc_fixture_grants")
+                .filter(|f| packet_grants || f.name != "hc_fixture_grants")
                 .map(|f| format!("--export={}", f.name)),
         )
         .arg(format!("--initial-memory={bytes}"))
@@ -562,15 +575,18 @@ pub fn link(
         }
     })?;
     let wasm = std::fs::read(binary)?;
-    use hirsel_core_contained::compile::{check_compute_abi, check_compute_packet_fixture_abi};
-    let graph = if packet_fixture {
-        check_compute_packet_fixture_abi(&wasm, profile.memory_pages)
-    } else {
-        check_compute_abi(&wasm, profile.memory_pages)
-    }
-    .map_err(io::Error::other)?;
+    let graph = validate_abi(&wasm, profile.memory_pages, packet_grants)?;
     let map = std::fs::read_to_string(map)?;
     let names = attribution::code_functions(&map)?;
+    if packet_grants
+        && !names
+            .iter()
+            .any(|name| name == "hirsel_runtime_stage_packet_open")
+    {
+        return Err(io::Error::other(
+            "compute kit lacks the browser packet-open runtime",
+        ));
+    }
     if names.len() != graph.functions() {
         return Err(io::Error::other(
             "compute linker map differs from the linked code",

@@ -34,6 +34,16 @@ fn packet_symbol(op: HostOp) -> Option<&'static str> {
     })
 }
 
+fn packet_operation(
+    op: HostOp,
+    target: hirsel_core_layout::BuildTarget,
+    packet_grants: bool,
+) -> bool {
+    target == hirsel_core_layout::BuildTarget::Wasm32
+        && packet_grants
+        && packet_symbol(op).is_some()
+}
+
 fn runtime(op: RtOp) -> Result<Runtime, String> {
     match op {
         // Static carriers refer to the one fixed module's own immutable data.
@@ -231,7 +241,7 @@ pub fn instruction(
     inst: &Inst,
     body: &Body,
     target: hirsel_core_layout::BuildTarget,
-    packet_fixture: bool,
+    packet_grants: bool,
 ) -> Result<(), String> {
     match inst {
         Inst::Call { call } => match body.calls[call.index()].callee {
@@ -240,7 +250,7 @@ pub fn instruction(
             Callee::Runtime(
                 RtOp::Crc32 | RtOp::Crc32c | RtOp::Crc64Nvme | RtOp::TryAesRound | RtOp::TryClmul,
             ) if matches!(target, hirsel_core_layout::BuildTarget::Native(_)) => Ok(()),
-            Callee::Runtime(RtOp::Host(op)) if packet_fixture && packet_symbol(op).is_some() => {
+            Callee::Runtime(RtOp::Host(op)) if packet_operation(op, target, packet_grants) => {
                 Ok(())
             }
             Callee::Runtime(op) => runtime(op).map(|_| ()),

@@ -18,7 +18,7 @@ pub use hirsel_core_layout::{
 };
 pub use link::{
     ComputeKit, ComputeProfile, EngineDepth, LINK_PROFILE, LinkTools, ModuleBuild, ModuleLink,
-    ObjectCache, Observe, Units, has_f, link, link_module,
+    ObjectCache, Observe, Units, has_f, link, link_module, validate_abi,
 };
 
 #[cfg(test)]
@@ -39,6 +39,9 @@ pub struct ComputeExport {
     pub definition: DefPath,
     pub key: hirsel_sdk::ExportKey,
     pub role: Role,
+    /// An open whose two leading owned Secrets come from the trusted host.
+    #[serde(default)]
+    pub packet_grants: bool,
     /// The parameters that cross the boundary: a step or view omits its state.
     pub parameters: Vec<Schema>,
     pub parameter_names: Vec<String>,
@@ -46,6 +49,17 @@ pub struct ComputeExport {
     /// What crosses back. An open returns `()` or `Result[(), E]`.
     pub result: Schema,
     pub codecs: BTreeSet<Identity>,
+}
+
+impl ComputeExport {
+    /// The two kinds of open have distinct entries in the private role table.
+    pub fn runtime_role(&self) -> u8 {
+        if self.packet_grants {
+            4
+        } else {
+            self.role as u8
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize)]
@@ -72,6 +86,10 @@ pub struct ComputeDescriptor {
 }
 
 impl ComputeDescriptor {
+    pub fn packet_grants(&self) -> bool {
+        self.exports.iter().any(|export| export.packet_grants)
+    }
+
     pub fn hash(&self) -> io::Result<ContentHash> {
         hirsel_core_ids::encoding::key("hirsel.compute.admission.v2", self)
     }

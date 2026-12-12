@@ -287,7 +287,7 @@ fn packet_boundary() -> Result<(), Box<dyn std::error::Error>> {
         stack_bytes: 32768,
         cleanup_bytes: 4096,
     };
-    let (descriptor, wasm) = driver.compile_compute_boundary(
+    let (descriptor, wasm) = driver.compile_compute_abi(
         request,
         &package,
         &roots,
@@ -295,9 +295,7 @@ fn packet_boundary() -> Result<(), Box<dyn std::error::Error>> {
         &kit,
         profile,
         hirsel_core_ids::CodegenProfile::Speed,
-        Some(4096),
-        true,
-        None,
+        4096,
         &mut Meter::new(false),
     )?;
     assert!(

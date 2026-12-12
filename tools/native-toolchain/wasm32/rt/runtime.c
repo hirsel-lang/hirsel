@@ -82,8 +82,8 @@ static enum Status run_entry(unsigned entry, addr input, unsigned length) {
     cells[HIRSEL_ENTRY_RESULT] = (uintptr_t)&result_bytes;
     cells[HIRSEL_ENTRY_DETAIL] = (uintptr_t)&detail;
     cells[HIRSEL_ENTRY_STATE] = (uintptr_t)&state_slot;
-    if (hirsel_profile.packet_fixture && entry_roles[entry] == OPEN) {
-        if (packet_grants[0].live != 1 || packet_grants[1].live != 1) return BAD_ARGUMENT;
+    if (entry_roles[entry] == PACKET_OPEN) {
+        if (packet_grants[0].state != GRANT_STAGED || packet_grants[1].state != GRANT_STAGED) return BAD_ARGUMENT;
         cells[HIRSEL_ENTRY_SEND] = (uintptr_t)&send;
         cells[HIRSEL_ENTRY_RECEIVE] = (uintptr_t)&receive;
     }

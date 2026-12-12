@@ -23,6 +23,8 @@ struct Entry {
     #[serde(rename = "path", deserialize_with = "read_key")]
     key: ExportKey,
     role: String,
+    #[serde(rename = "packetGrants", default)]
+    packet_grants: bool,
     parameters: Vec<Schema>,
     #[serde(rename = "parameterNames")]
     parameter_names: Vec<String>,
@@ -115,7 +117,8 @@ pub fn files(
             .iter()
             .map(|e| (&e.key, e.definition.as_bytes())),
     )?;
-    let mut js = shipped(include_str!("sdk_compute.js"));
+    let packets = descriptor.entries.iter().any(|e| e.packet_grants);
+    let mut js = compute_loader(packets);
     js.push_str(&shipped(include_str!("sdk_namespace.js")));
     writeln!(
         js,
@@ -128,6 +131,7 @@ pub fn files(
     let mut typed = [(); 3].map(|()| StubTypes::default());
     let mut raw = [(); 3].map(|()| StubTypes::default());
     let mut opens = StubTypes::default();
+    let mut packet_opens = StubTypes::default();
     for e in descriptor.entries {
         let mut params = Vec::new();
         let mut used = BTreeSet::new();
@@ -147,7 +151,14 @@ pub fn files(
             "step" => (1, " | HeldRefusal"),
             "view" => (2, " | HeldRefusal"),
             "open" => {
-                opens.insert(&e.key, format!("({params}) => Outcome<Opened<{name}>>"));
+                if e.packet_grants {
+                    packet_opens.insert(
+                        &e.key,
+                        format!("({params}) => Promise<Outcome<Opened<{name}>> | GrantRefusal>"),
+                    );
+                } else {
+                    opens.insert(&e.key, format!("({params}) => Outcome<Opened<{name}>>"));
+                }
                 continue;
             }
             other => return Err(format!("unknown compute role {other}").into()),
@@ -172,8 +183,13 @@ pub fn files(
              export type Opened<R> = R extends undefined ? Machine : \
              R extends {{tag:'Ok'}} ? {{tag:'Ok'; value:Machine}} : R;\n\
              export interface Binding {{ readonly call: {calls}; readonly rawInto: {raw_calls}; \
-             readonly open: {} }}",
-            opens.render()
+             readonly open: {}{} }}",
+            opens.render(),
+            if packets {
+                "; reservePacketSeat(carrier: AbortSignal, mint: MintPacketGrant): Promise<PacketSeat>"
+            } else {
+                ""
+            }
         )?;
     } else {
         writeln!(
@@ -187,6 +203,16 @@ pub fn files(
         ("codec.d.ts", DECLARATIONS.to_owned()),
         ("index.d.ts", ts),
     ]);
+    if packets {
+        files.insert("packet.js", shipped(include_str!("sdk_compute_packet.js")));
+        let ts = files.get_mut("index.d.ts").unwrap();
+        ts.push_str(include_str!("sdk_compute_packet.d.ts"));
+        writeln!(
+            ts,
+            "export interface PacketSeat {{ readonly open: {}; close(): void }}",
+            packet_opens.render()
+        )?;
+    }
     if let Some(name) = package_name {
         let package = serde_json::json!({"name": name, "type": "module",
             "exports": {"types": "./index.d.ts", "default": "./index.js"}});
@@ -198,11 +224,28 @@ pub fn files(
     Ok(files)
 }
 
+// Ordinary artifacts ship only the loader for the six-function ABI.
+fn compute_loader(packets: bool) -> String {
+    let mut packet_section = false;
+    let lines = include_str!("sdk_compute.js").lines().filter(|line| {
+        match line.trim() {
+            "// #packet" => packet_section = true,
+            "// #endpacket" => packet_section = false,
+            _ => return !line.is_empty() && (packets || !packet_section),
+        }
+        false
+    });
+    shipped_lines(lines)
+}
+
 // Comments and indentation document a loader template; the shipped loader
 // leaves them out. The templates hold no multi-line string or template literal.
 fn shipped(template: &str) -> String {
-    template
-        .lines()
+    shipped_lines(template.lines())
+}
+
+fn shipped_lines<'a>(lines: impl Iterator<Item = &'a str>) -> String {
+    lines
         .map(str::trim)
         .filter(|line| !line.starts_with("//") || line.starts_with("// @"))
         .flat_map(|line| [line, "\n"])

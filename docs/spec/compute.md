@@ -38,6 +38,17 @@ compares outcomes and returned bytes frame by frame. It does not compare held
 bytes across targets, because a build may charge less than the logical charge
 ([MEM-28](budgets.md#mem-28-charges-are-an-upper-bound)).
 
+## Browser packet compute
+
+A freestanding Wasm32 machine can hold directional packet schedules, a sealer
+and an opener. The [SDK host](sdk.md#browser-packet-grants) binds an authenticated
+grant to the machine's instance and carrier lifetime. The runtime keeps the
+machine only if its open succeeds and it has imported both directional inputs.
+Each packet constructor charges the current payer and checks its instance table
+before issuing a resource. Close, retirement and a failed open erase the
+private packet state. Held calls keep it under the same byte and step limits as
+other compute calls.
+
 ## COMP-1: Separation from Archetypes A and B
 
 Compute admission is separate from durable `Place` and ephemeral `Directory[K]`

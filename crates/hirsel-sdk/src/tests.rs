@@ -747,6 +747,37 @@ fn sdk_compute_loader_fits_release_ceiling() {
         size < ceiling,
         "scalar compute index.js + codec.js is {size} bytes, ceiling {ceiling}"
     );
+    assert!(!files.contains_key("packet.js"));
+    assert!(!files["index.js"].contains("hc_fixture_grants"));
+}
+
+#[test]
+fn sdk_compute_packet_opens_use_the_reservation_type() {
+    let word = json!({"root": [6], "definitions": [], "key": false});
+    let unit = json!({"root": [0], "definitions": [], "key": false});
+    let digest = "0".repeat(64);
+    let section = json!({
+        "sha256": &digest,
+        "descriptor": {"state": "local/app@1/game/Keys", "entries": [{
+            "id": 0, "definition": "local/app@1/game/ordinary", "path": ["game", "ordinary"],
+            "role": "open", "parameters": [], "parameterNames": [], "result": &unit
+        }, {
+            "id": 1, "definition": "local/app@1/game/bound", "path": ["game", "bound"],
+            "role": "open", "packetGrants": true, "parameters": [&word],
+            "parameterNames": ["plan"], "result": &unit
+        }]}
+    });
+    let files =
+        crate::compute::files(&serde_json::to_vec(&section).unwrap(), &digest, None).unwrap();
+    assert!(files["modules.json"].contains("packet.js"));
+    let types = &files["index.d.ts"];
+    assert!(types.contains("reservePacketSeat(carrier: AbortSignal"));
+    assert!(types.contains("Promise<Outcome<Opened<Value1>> | GrantRefusal>"));
+    let (binding, seat) = types.split_once("export interface PacketSeat").unwrap();
+    assert!(binding.contains("ordinary"));
+    assert!(!binding.contains("\"bound\""));
+    assert!(seat.contains("bound"));
+    assert!(!seat.contains("ordinary"));
 }
 
 #[test]

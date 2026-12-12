@@ -43,7 +43,7 @@ pub(super) struct Proof<'a, 'p> {
     program: &'a Program<'p>,
     product: &'a CheckProduct,
     target: BuildTarget,
-    packet_fixture: bool,
+    pub(super) packet_grants: bool,
     units: Option<&'a mut Units>,
     pub resolver: Resolver,
     pub calls: super::calls::Calls,
@@ -55,14 +55,13 @@ impl<'a, 'p> Proof<'a, 'p> {
         program: &'a Program<'p>,
         product: &'a CheckProduct,
         target: BuildTarget,
-        packet_fixture: bool,
         units: Option<&'a mut Units>,
     ) -> Self {
         Self {
             program,
             product,
             target,
-            packet_fixture,
+            packet_grants: false,
             units,
             resolver: Resolver::default(),
             calls: Default::default(),
@@ -153,7 +152,7 @@ impl<'a, 'p> Proof<'a, 'p> {
         if let Some(reason) = hirsel_core_ir::unsupported_reason(module, made.function) {
             return Err(format!("target.unsupported: {reason}").into());
         }
-        inspect(self.program, module, target, self.packet_fixture)?;
+        inspect(self.program, module, target, self.packet_grants)?;
         self.calls
             .collect(module, chain, target.physical_layout())?;
         self.resolver.add(&made.children);
@@ -219,12 +218,12 @@ fn inspect(
     program: &Program<'_>,
     module: &Module,
     target: BuildTarget,
-    packet_fixture: bool,
+    packet_grants: bool,
 ) -> Result<(), Refused> {
     for fun in &module.functions {
         let Some(body) = &fun.body else { continue };
         for (i, inst) in body.insts.iter().enumerate() {
-            let mut checked = operations::instruction(inst, body, target, packet_fixture);
+            let mut checked = operations::instruction(inst, body, target, packet_grants);
             if let hirsel_core_ir::Inst::Call { call } = inst
                 && let hirsel_core_ir::Callee::Direct(target) = body.calls[call.index()].callee
             {

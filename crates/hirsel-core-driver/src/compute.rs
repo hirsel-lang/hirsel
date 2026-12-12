@@ -9,8 +9,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
 mod calls;
-#[cfg(test)]
-mod packet_fixture;
 mod schema;
 pub(crate) use schema::hub_schemas;
 mod signature;
@@ -55,7 +53,7 @@ pub(super) struct Selection<'a> {
     package: &'a PackageId,
     descriptor: Option<(ComputeDescriptor, bool)>,
     target: BuildTarget,
-    packet_fixture: bool,
+    allow_packet_grants: bool,
     units: Option<&'a mut Units>,
     adapters: Option<&'a BTreeMap<DefPath, Identity>>,
     state: Option<&'a DefPath>,
@@ -73,8 +71,7 @@ impl Driver {
         cached: Option<&ComputeDescriptor>,
         meter: &mut Meter,
     ) -> io::Result<ComputeDescriptor> {
-        let adapters =
-            self.compute_frames(&mut request, package, roots, state, grants, false, meter)?;
+        let adapters = self.compute_frames(&mut request, package, roots, state, grants, meter)?;
         self.compute_selection(
             request,
             package,
@@ -84,14 +81,13 @@ impl Driver {
             cached,
             meter,
             BuildTarget::Wasm32,
-            false,
+            true,
             None,
             Some(&adapters),
         )
         .map(|(descriptor, _)| descriptor)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn compute_frames(
         &mut self,
         request: &mut CheckRequest,
@@ -99,7 +95,6 @@ impl Driver {
         roots: &[DefPath],
         state: Option<&DefPath>,
         grants: &[GrantBinding],
-        packet_fixture: bool,
         meter: &mut Meter,
     ) -> io::Result<BTreeMap<DefPath, Identity>> {
         request.capture_sources()?;
@@ -112,7 +107,7 @@ impl Driver {
             None,
             meter,
             BuildTarget::Wasm32,
-            packet_fixture,
+            true,
             None,
             None,
         )?;
@@ -122,7 +117,6 @@ impl Driver {
             &source.exports,
             state,
             false,
-            packet_fixture,
         ))
     }
 
@@ -148,7 +142,6 @@ impl Driver {
             profile,
             hirsel_core_ids::CodegenProfile::Speed,
             None,
-            false,
             None,
             meter,
         )
@@ -213,7 +206,6 @@ impl Driver {
             profile,
             goal,
             Some(input_bytes),
-            false,
             None,
             meter,
         )
@@ -243,7 +235,6 @@ impl Driver {
             profile,
             goal,
             Some(input_bytes),
-            false,
             Some(&mut symbols),
             meter,
         )?;
@@ -261,7 +252,6 @@ impl Driver {
         profile: ComputeProfile,
         goal: hirsel_core_ids::CodegenProfile,
         input_bytes: Option<u32>,
-        packet_fixture: bool,
         symbols: Option<&mut Vec<RetainedSymbol>>,
         meter: &mut Meter,
     ) -> io::Result<(ComputeDescriptor, Vec<u8>)> {
@@ -269,15 +259,7 @@ impl Driver {
         let mut request = request;
         let store = request.store.clone();
         let adapters = if input_bytes.is_some() {
-            self.compute_frames(
-                &mut request,
-                package,
-                roots,
-                state,
-                &[],
-                packet_fixture,
-                meter,
-            )?
+            self.compute_frames(&mut request, package, roots, state, &[], meter)?
         } else {
             BTreeMap::new()
         };
@@ -291,7 +273,7 @@ impl Driver {
             None,
             meter,
             BuildTarget::Wasm32,
-            packet_fixture,
+            input_bytes.is_some(),
             Some(&mut units),
             Some(&adapters),
         )?;
@@ -312,7 +294,6 @@ impl Driver {
             .collect();
         let revisions = units.revisions(&public)?;
         let module = units.join(&exports)?;
-        let roles: Vec<u8> = descriptor.exports.iter().map(|e| e.role as u8).collect();
         let Some(input_bytes) = input_bytes else {
             let build = module_build(self.compiler.0);
             let words = hirsel_llvm_lazy::core::compute::Boundary::Words;
@@ -329,11 +310,17 @@ impl Driver {
             )?;
             return Ok((descriptor, linked.wasm));
         };
+        let roles: Vec<u8> = descriptor
+            .exports
+            .iter()
+            .map(ComputeExport::runtime_role)
+            .collect();
+        let packet_grants = descriptor.packet_grants();
         let boundary = hirsel_llvm_lazy::core::compute::Boundary::Frame {
             input_bytes,
             roles: &roles,
             map_key,
-            packet_fixture,
+            packet_fixture: packet_grants,
         };
         let identities: Vec<_> = exports.iter().map(frame::metadata).collect();
         let fingerprints = descriptor::fingerprints(&units, &identities, &revisions)?;
@@ -353,7 +340,7 @@ impl Driver {
             &(
                 &descriptor,
                 profile,
-                (input_bytes, &roles, map_key, packet_fixture),
+                (input_bytes, &roles, map_key, packet_grants),
                 kit.identity(
                     LINK_TOOLS.linker,
                     hirsel_host_tools::INSTALLED_LINKER_LIBRARY,
@@ -366,12 +353,10 @@ impl Driver {
             ),
         )?;
         let store = crate::Store::cas(&store)?;
-        if !packet_fixture
-            && symbols.is_none()
+        if symbols.is_none()
             && let Some(wasm) = store.get(key)?
         {
-            hirsel_core_contained::compile::check_compute_abi(&wasm, profile.memory_pages)
-                .map_err(io::Error::other)?;
+            hirsel_compute::validate_abi(&wasm, profile.memory_pages, packet_grants)?;
             hirsel_core_contained::compile::compute_descriptor(&wasm).map_err(io::Error::other)?;
             if !wasm.ends_with(&section) {
                 return Err(io::Error::other(
@@ -398,9 +383,7 @@ impl Driver {
         )?
         .wasm;
         wasm.extend(section);
-        if !packet_fixture {
-            store.put_keyed(key, &wasm)?;
-        }
+        store.put_keyed(key, &wasm)?;
         Ok((descriptor, wasm))
     }
 
@@ -415,7 +398,12 @@ impl Driver {
         options: &crate::NativeOptions,
         meter: &mut Meter,
     ) -> Result<(crate::BuildProduct, hirsel_core_ir::source::SourceMap), crate::NativeStop> {
-        let adapters = frame::install(&mut request.inputs, package, exports, state, true, false);
+        if exports.iter().any(|export| export.packet_grants) {
+            return Err(crate::NativeStop::Entry(
+                "compute parity does not supply browser traffic grants".into(),
+            ));
+        }
+        let adapters = frame::install(&mut request.inputs, package, exports, state, true);
         let roots: Vec<_> = exports.iter().map(|e| e.definition.clone()).collect();
         let target = hirsel_core_layout::Target::from_triple(&options.target).ok_or_else(|| {
             crate::NativeStop::Entry(format!(
@@ -454,7 +442,7 @@ impl Driver {
         cached: Option<&ComputeDescriptor>,
         meter: &mut Meter,
         target: BuildTarget,
-        packet_fixture: bool,
+        allow_packet_grants: bool,
         units: Option<&mut Units>,
         adapters: Option<&BTreeMap<DefPath, Identity>>,
     ) -> io::Result<(ComputeDescriptor, bool)> {
@@ -471,7 +459,7 @@ impl Driver {
             package,
             descriptor: None,
             target,
-            packet_fixture,
+            allow_packet_grants,
             units,
             adapters,
             state,
@@ -545,13 +533,7 @@ impl Selection<'_> {
         tests: &BTreeSet<hirsel_core_resolve::SourceId>,
     ) -> io::Result<()> {
         let mut exports = BTreeMap::new();
-        let mut proof = walk::Proof::new(
-            program,
-            product,
-            self.target,
-            self.packet_fixture,
-            self.units.as_deref_mut(),
-        );
+        let mut proof = walk::Proof::new(program, product, self.target, self.units.as_deref_mut());
         let mut state = self
             .state
             .map(|path| signature::State::new(program, self.package, path))
@@ -583,7 +565,7 @@ impl Selection<'_> {
                 program,
                 path,
                 state.as_mut(),
-                self.packet_fixture,
+                self.allow_packet_grants,
                 &mut proof.resolver,
             )?;
             exports.insert(path.clone(), export);
@@ -591,6 +573,7 @@ impl Selection<'_> {
         if let Some(state) = &state {
             state.finish(program)?;
         }
+        proof.packet_grants = exports.values().any(|export| export.packet_grants);
         if let Some(adapters) = self.adapters {
             for (path, export) in &exports {
                 proof.export(export, adapters.get(path))?;

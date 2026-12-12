@@ -3,14 +3,15 @@
 // declarations only; the state stays in runtime.o.
 #pragma once
 enum { PACKET_OK = 0, PACKET_FAULT = 255 };
+enum GrantState { GRANT_EMPTY, GRANT_STAGED, GRANT_IMPORTED };
 enum PacketKind { PACKET_SCHEDULE, PACKET_SEALER, PACKET_OPENER };
 enum { PACKET_SCHEDULE_BYTES = 512, PACKET_CIPHER_BYTES = 1024, PACKET_LEDGER_BYTES = 16 };
 
 typedef struct {
     uint8_t bytes[32];
-    uint32_t live;
+    uint32_t state;
 } PacketGrant;
-_Static_assert(sizeof(PacketGrant) == 36, "packet fixture grant width");
+_Static_assert(sizeof(PacketGrant) == 36, "packet grant width");
 
 typedef struct {
     word handle;

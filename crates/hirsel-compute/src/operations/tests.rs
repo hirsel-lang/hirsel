@@ -1,5 +1,34 @@
 use super::*;
 use hirsel_core_ir::{HostOp, TypeId};
+use hirsel_core_layout::{BuildTarget, Target};
+
+#[test]
+fn compute_packet_operations_need_the_wasm_grant_boundary() {
+    for op in [
+        HostOp::ScheduleImportTraffic,
+        HostOp::ScheduleSealer,
+        HostOp::ScheduleOpener,
+        HostOp::ScheduleRetire,
+        HostOp::PacketSealInto,
+        HostOp::PacketOpenInto,
+    ] {
+        assert!(packet_operation(op, BuildTarget::Wasm32, true));
+        assert!(!packet_operation(op, BuildTarget::Wasm32, false));
+        assert!(!packet_operation(
+            op,
+            BuildTarget::Native(Target::X86_64Linux),
+            true
+        ));
+    }
+    for op in [
+        HostOp::ScheduleImportSframe,
+        HostOp::ScheduleSframeSealer,
+        HostOp::SecretDeriveHmac,
+        HostOp::Random,
+    ] {
+        assert!(!packet_operation(op, BuildTarget::Wasm32, true));
+    }
+}
 
 #[test]
 fn compute_refuses_staged_compiler_socket_operations() {

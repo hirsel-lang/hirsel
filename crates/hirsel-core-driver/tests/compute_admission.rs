@@ -2,6 +2,10 @@ hirsel_guard::install!();
 
 #[path = "compute_admission/codec_parity.rs"]
 mod codec_parity;
+#[path = "compute_admission/packet_fixture.rs"]
+mod packet_fixture;
+#[path = "compute_admission/packet_grants.rs"]
+mod packet_grants;
 
 use hirsel_core_driver::{
     CheckRequest, Driver, LibraryInput, Meter,

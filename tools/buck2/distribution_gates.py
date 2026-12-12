@@ -68,7 +68,7 @@ def compute_kit_gate(out, call, Raw, host):
                             files_env={"HIRSEL_COMPUTE_COMPILER": "//:hirsel-cli-bin-hirsel",
                                        "HIRSEL_COMPUTE_KIT": kit,
                                        "HIRSEL_WASM_PACKET_ORACLE": "//:hirsel-core-driver-example-wasm_packet",
-                                       "HIRSEL_COMPUTE_PACKET_FIXTURE": "//:hirsel-core-driver-unittest-harness",
+                                       "HIRSEL_COMPUTE_PACKET_FIXTURE": "//:hirsel-core-driver-test-compute_admission-harness",
                                        "HIRSEL_RESERVATION_PACKAGE": "//:toolchain-package-reservation",
                                        "HIRSEL_NATIVE_LINK_KIT": "//tools/buck2/native-toolchain:kit",
                                        "HIRSEL_NATIVE_RUNTIME": "//:core-driver-runtime-pic",

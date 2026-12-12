@@ -41,7 +41,10 @@ word hirsel_rt_packet_import(word profile, word suite, word key) {
     word tag = hirsel_core_packet_import_traffic(profile, suite, use, grant->bytes, sizeof(grant->bytes),
         hirsel_runtime_packet_room(), &handle, value);
     if (!(tag & 256)) hirsel_runtime_packet_clear(grant);
-    if (tag == PACKET_OK) value[0] = hold_packet(handle, PACKET_SCHEDULE, PACKET_SCHEDULE_BYTES);
+    if (tag == PACKET_OK) {
+        value[0] = hold_packet(handle, PACKET_SCHEDULE, PACKET_SCHEDULE_BYTES);
+        if (value[0]) grant->state = GRANT_IMPORTED;
+    }
     return packet_result(tag, value[0], value[1]);
 }
 

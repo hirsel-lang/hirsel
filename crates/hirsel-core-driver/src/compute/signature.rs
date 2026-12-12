@@ -107,7 +107,7 @@ pub(super) fn export(
     program: &Program<'_>,
     path: &DefPath,
     mut state: Option<&mut State<'_>>,
-    packet_fixture: bool,
+    allow_packet_grants: bool,
     resolver: &mut hirsel_core_materialize::Resolver,
 ) -> io::Result<ComputeExport> {
     let fail = |why: &str| io::Error::other(format!("{path}: {why}"));
@@ -168,24 +168,22 @@ pub(super) fn export(
             state.opens = true;
         }
     }
-    if packet_fixture && role == Role::Open {
-        let takes_secret = |param: &hirsel_core_front::ParamDecl| {
-            param.mode == Mode::Take
-                && matches!(program.types.kind(param.ty), TyKind::Adt(id, args)
-                    if args.is_empty() && program.decls[id.index()].path.is_core("core.Secret"))
-        };
-        let [send, receive, rest @ ..] = params else {
-            return Err(fail(
-                "packet fixture open requires two leading owned Secret parameters",
-            ));
-        };
-        if !takes_secret(send) || !takes_secret(receive) {
-            return Err(fail(
-                "packet fixture open requires two leading owned Secret parameters",
-            ));
-        }
+    let takes_secret = |param: &hirsel_core_front::ParamDecl| {
+        param.mode == Mode::Take
+            && matches!(program.types.kind(param.ty), TyKind::Adt(id, args)
+                if args.is_empty() && program.decls[id.index()].path.is_core("core.Secret"))
+    };
+    let packet_grants = if allow_packet_grants
+        && role == Role::Open
+        && let [send, receive, rest @ ..] = params
+        && takes_secret(send)
+        && takes_secret(receive)
+    {
         params = rest;
-    }
+        true
+    } else {
+        false
+    };
     let mut codecs = BTreeSet::new();
     let admit = |ty: TyId| {
         let name = program.types.layout_name(&program.decls, ty);
@@ -240,6 +238,7 @@ pub(super) fn export(
         )
         .map_err(|error| io::Error::other(error.to_string()))?,
         role,
+        packet_grants,
         modes: params.iter().map(|p| p.mode).collect(),
         parameter_names: params
             .iter()

@@ -1,10 +1,12 @@
 // Public compute ABI v2. Keep guest-owned invocation state separate from the
 // control and detail projections in exported memory.
 enum Status {
-    OK, BAD_FRAME, GUEST_FAILURE, RUN_STOP, BAD_ARGUMENT, WIRE_LIMIT, END
+    OK, BAD_FRAME, GUEST_FAILURE, RUN_STOP, BAD_ARGUMENT, WIRE_LIMIT, END, INCOMPLETE_IMPORT
 };
 enum Phase { IDLE, STAGED, RETURNED, FAILED, RETIRED, HELD };
-enum Role { CALL, OPEN, STEP, VIEW };
+enum Role { CALL, OPEN, STEP, VIEW, PACKET_OPEN };
+
+static int opens(enum Role role) { return role == OPEN || role == PACKET_OPEN; }
 enum Detail {
     NO_DETAIL = 0,
     OVERFLOW = 1, BOUNDS, DIVISION, UNWRAP, FAIL, CANCELLED, CAPACITY, OUT_OF_TIME, STACK,
@@ -75,19 +77,22 @@ static enum Status stop_invocation(void) {
 }
 
 addr hc_control(void) { return (uintptr_t)&control; }
-addr hc_fixture_grants(void) {
+// The linker uses this symbol to distinguish the paired-import runtime from
+// an older kit with the same staging export and no import settlement check.
+HIRSEL_HIDDEN __attribute__((noinline)) addr hirsel_runtime_stage_packet_open(void) {
     if (!hirsel_profile.packet_fixture) return 0;
-    if (boundary.phase != STAGED || entry_roles[boundary.entry] != OPEN) return 0;
-    if (packet_grants[0].live || packet_grants[1].live) return 0;
+    if (boundary.phase != STAGED || entry_roles[boundary.entry] != PACKET_OPEN) return 0;
+    if (packet_grants[0].state || packet_grants[1].state) return 0;
     return (uintptr_t)packet_grants;
 }
+addr hc_fixture_grants(void) { return hirsel_runtime_stage_packet_open(); }
 
 unsigned hc_begin(unsigned entry, unsigned length, word bytes, word steps, word key_lo, word key_hi) {
     if ((boundary.phase != IDLE && boundary.phase != HELD) || entry >= ENTRY_COUNT) return BAD_ARGUMENT;
     enum Role role = entry_roles[entry];
     if (boundary.phase == IDLE) {
         if (role == STEP || role == VIEW) return BAD_ARGUMENT;
-    } else if (role == OPEN || key_lo || key_hi || boundary.held > bytes) {
+    } else if (opens(role) || key_lo || key_hi || boundary.held > bytes) {
         return BAD_ARGUMENT;
     }
     if (length > WIRE_INPUT_BYTES) return WIRE_LIMIT;
@@ -123,7 +128,12 @@ unsigned hc_run(void) {
     if (boundary.phase != STAGED) return BAD_ARGUMENT;
     enum Status status = run_entry(boundary.entry, boundary.input, boundary.input_length);
     if (stopped()) return stop_invocation();
-    if (hirsel_profile.packet_fixture) clear_packet_grants();
+    if (entry_roles[boundary.entry] == PACKET_OPEN) {
+        if (status == OK && state_slot.length
+            && (packet_grants[0].state != GRANT_IMPORTED || packet_grants[1].state != GRANT_IMPORTED))
+            status = INCOMPLETE_IMPORT;
+        clear_packet_grants();
+    }
     boundary.input = 0;
     boundary.input_length = 0;
     if (causes.head) {
@@ -180,7 +190,7 @@ unsigned hc_release(void) {
     enum Role role = entry_roles[boundary.entry];
     enum Phase next = boundary.rest;
     if (next == IDLE) {
-        if (role == OPEN && boundary.phase == RETURNED && state_slot.length) next = HELD;
+        if (opens(role) && boundary.phase == RETURNED && state_slot.length) next = HELD;
     } else if (role == STEP && boundary.phase == FAILED) {
         // The step failed while it held the state through `mut`.
         next = RETIRED;

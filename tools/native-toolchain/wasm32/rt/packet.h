@@ -5,7 +5,7 @@ static PacketGrant packet_grants[2];
 static void clear_packet_grant(PacketGrant *grant) {
     volatile uint8_t *bytes = grant->bytes;
     for (unsigned i = 0; i < sizeof(grant->bytes); i++) bytes[i] = 0;
-    grant->live = 0;
+    grant->state = GRANT_EMPTY;
 }
 
 static void clear_packet_grants(void) {
@@ -20,7 +20,7 @@ static void reset_packets(void) {
 
 static PacketGrant *packet_grant(word key) {
     for (unsigned i = 0; i < 2; i++)
-        if (key == (uintptr_t)&packet_grants[i] && packet_grants[i].live == 1) return &packet_grants[i];
+        if (key == (uintptr_t)&packet_grants[i] && packet_grants[i].state == GRANT_STAGED) return &packet_grants[i];
     return 0;
 }
 

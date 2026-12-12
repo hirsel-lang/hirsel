@@ -17,7 +17,6 @@ pub fn install(
     exports: &[ComputeExport],
     state: Option<&DefPath>,
     native: bool,
-    packet_fixture: bool,
 ) -> BTreeMap<DefPath, Identity> {
     let mut package = PackageId::v1("hirsel.compute/frames");
     while inputs.packages.iter().any(|p| p.package == package) {
@@ -28,14 +27,7 @@ pub fn install(
     let state = state.map(spelled);
     for (i, export) in exports.iter().enumerate() {
         let entry = format!("entry_{i}");
-        adapter(
-            &mut source,
-            i,
-            &entry,
-            export,
-            state.as_deref(),
-            packet_fixture,
-        );
+        adapter(&mut source, i, &entry, export, state.as_deref());
         let mut path = export.definition.clone();
         path.item_mut().package = package.clone();
         path.item_mut().modules = vec!["frame".into()];
@@ -125,14 +117,7 @@ fn spelled(path: &DefPath) -> String {
 /// lends it the state and a view shows it: the raw entry takes them from the
 /// instance's state slot, a list of at most one state, and the native runner
 /// from its own owner. An open's raw entry fills the slot.
-fn adapter(
-    out: &mut String,
-    id: usize,
-    entry: &str,
-    export: &ComputeExport,
-    state: Option<&str>,
-    packet_fixture: bool,
-) {
+fn adapter(out: &mut String, id: usize, entry: &str, export: &ComputeExport, state: Option<&str>) {
     let mut generics = Vec::new();
     let mut parameters = Vec::new();
     let mut arguments = Vec::new();
@@ -168,7 +153,7 @@ fn adapter(
             )
         }
     };
-    let (grants, take_grants) = if packet_fixture && export.role == Role::Open {
+    let (grants, take_grants) = if export.packet_grants {
         parameters.extend(["take Secret".into(), "take Secret".into()]);
         arguments.extend(["take send".into(), "take receive".into()]);
         (

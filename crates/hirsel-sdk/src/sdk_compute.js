@@ -1,5 +1,8 @@
 // @ts-nocheck
 import {boundedDecoder, planArguments, stableSpan} from './codec.js';
+// #packet
+import {reservePacketSeat, grantRefusal, stageTraffic} from './packet.js';
+// #endpacket
 
 const utf8 = new TextDecoder('utf-8', {fatal: true});
 const kindNames = ['None','Overflow','Bounds','Division','Unwrap','Fail','Cancelled','Capacity','OutOfTime','Stack'];
@@ -11,6 +14,9 @@ const typed = Object.getPrototypeOf(Uint8Array.prototype);
 const typedBuffer = Object.getOwnPropertyDescriptor(typed, 'buffer').get;
 const none = () => Object.create(null);
 const names = ['hc_control','hc_begin','hc_run','hc_detail','hc_release','hc_close'];
+// #packet
+names.push('hc_fixture_grants');
+// #endpacket
 const copyInto = Uint8Array.prototype.set;
 const typedLength = Object.getOwnPropertyDescriptor(typed, 'byteLength').get;
 
@@ -38,7 +44,7 @@ function counter(n) {
   return n;
 }
 function zero(words, from, to) {
-  for (let i = from; i < to; i++) if (words[i] !== 0) return false;
+  for (let i = from; i < to; i++) if (words[i]) return false;
   return true;
 }
 // Intrinsic getters refuse SharedArrayBuffer without allocating a view.
@@ -85,7 +91,7 @@ function instance(made, descriptor) {
   }
   function rest() {
     const phase = read();
-    abi(zero(words, 2, 8) && (phase === 5 || (phase === 0 || phase === 4) && !words[8] && !words[9]),
+    abi(zero(words, 2, 8) && (phase === 5 || (phase === 0 || phase === 4) && zero(words, 8, 10)),
       'invalid control at rest');
     return phase;
   }
@@ -191,6 +197,9 @@ export async function load(source, {crypto = globalThis.crypto} = {}) {
   const key = new Uint8Array(16), keyWords = new DataView(key.buffer);
   function retire(seat) {
     if (descriptor.privateMemory && seat.live) seat.live.memory.fill(0);
+    // #packet
+    seat.detach?.();
+    // #endpacket
     seat.live = undefined;
     seat.retired = seat.machine;
     if (seat === calls) refill(calls);
@@ -212,7 +221,7 @@ export async function load(source, {crypto = globalThis.crypto} = {}) {
     return value;
   }
   // `args` is null for an encoded call, which writes into `dest` and returns the length.
-  function execute(seat, entry, limits, frame, args, dest, result, use) {
+  function execute(seat, entry, limits, frame, args, dest, result, use, traffic) {
     if (seat.busy) throw new Error('reentrant compute call');
     if (seat.machine && !seat.live) throw new Error('compute machine is not held');
     seat.busy = true;
@@ -253,14 +262,27 @@ export async function load(source, {crypto = globalThis.crypto} = {}) {
       checkSpan(inputAt, size);
       if (plan) plan.writeInto(span(inputAt, size));
       else memory.set(frame, inputAt);
+      // #packet
+      if (seat.signal?.aborted) {
+        if (traffic) return grantRefusal('Revoked');
+        throw new Error('compute machine is not held');
+      }
+      if (traffic) stageTraffic(span, e.hc_fixture_grants(), traffic);
+      // #endpacket
       status = e.hc_run();
       if (status === 3) { staged = false; return give(seat, use, stop(seat)); }
       if (status === 1 || status === 2 || status === 5) return give(seat, use, details(status));
+      // #packet
+      if (status === 7 && traffic) {
+        abi(zero(control(3), 2, 8), 'invalid partial import refusal');
+        return grantRefusal('IncompleteImport');
+      }
+      // #endpacket
       abi(status === 0, 'invalid run status');
       returned = true;
       const row = control(2);
       const at = row[4], n = row[5];
-      abi(row[2] === 0 && row[3] === 0 && n <= descriptor.wireBytes && row[6] === 0 && row[7] === 0, 'invalid result header');
+      abi(zero(row, 2, 4) && zero(row, 6, 8) && n <= descriptor.wireBytes, 'invalid result header');
       checkSpan(at, n);
       if (plan) {
         const bytes = span(at, n);
@@ -319,53 +341,85 @@ export async function load(source, {crypto = globalThis.crypto} = {}) {
   const call = namespace(), rawInto = namespace();
   members(calls, 'call', call, rawInto);
   if (descriptor.state === null) return {call,rawInto};
+  // #packet
+  if (entries.some(entry => entry.role === 'open' && !entry.packetGrants))
+  // #endpacket
   pool.live = await ready();
   const open = namespace();
-  for (const entry of entries) {
-    if (entry.role !== 'open') continue;
-    const result = decoders[entry.id];
-    bind(open, entry.key, (...args) => {
-      const seat = {live:pool.live};
-      pool.live = undefined;
-      // `Result[S, E]` crossed as `Result[(), E]`, and `S` as the empty frame.
-      const whole = entry.result.root[0] === 0;
-      let made = false, outcome;
-      try {
-        outcome = execute(seat, entry, args.pop(), null, args, null, result);
-        made = seat.live?.rest() === 5;
-        abi(made === (outcome.tag === 'Returned' && (whole || outcome.value.tag === 'Ok')), 'invalid open result');
-      } catch (error) {
-        // An instance that broke the ABI is not reused.
-        if (error instanceof EngineFault) retire(seat);
-        throw error;
-      } finally {
+  function openEntry(entry, args, seat = {live:pool.live}, traffic) {
+    // #packet
+    const pooled = !seat.signal;
+    if (pooled)
+    // #endpacket
+    pool.live = undefined;
+    // `Result[S, E]` crossed as `Result[(), E]`, and `S` as the empty frame.
+    const whole = entry.result.root[0] === 0;
+    let made = false, outcome;
+    try {
+      outcome = execute(seat, entry, args.pop(), null, args, null, decoders[entry.id], undefined, traffic);
+      made = seat.live?.rest() === 5;
+      abi(made === (outcome.tag === 'Returned' && (whole || outcome.value.tag === 'Ok')), 'invalid open result');
+    } catch (error) {
+      if (error instanceof EngineFault) retire(seat);
+      throw error;
+    } finally {
+      // #packet
+      if (pooled) {
+      // #endpacket
         if (!made) pool.live ??= seat.live;
         refill(pool);
+      // #packet
       }
-      if (!made) return outcome;
-      seat.machine = true;
-      const rawInto = {}, value = {
-        rawInto,
-        get held() { return seat.live?.held() ?? 0n; },
-        get retired() { return !!seat.retired; },
-        close() {
-          if (seat.busy) throw new Error('reentrant compute call');
-          const live = seat.live;
-          if (!live) return;
-          try {
-            abi(live.e.hc_close() === 0 && live.rest() === 0, 'invalid close');
-          } catch (error) {
-            retire(seat);
-            throw error;
-          }
-          seat.live = undefined;
-          pool.live = live;
-        },
-      };
-      for (const role of ['step','view']) members(seat, role, value[role] = namespace(), rawInto[role] = namespace());
-      outcome.value = whole ? value : {tag:'Ok',value};
-      return outcome;
-    });
+      // #endpacket
+    }
+    if (!made) return outcome;
+    seat.machine = true;
+    function close() {
+      if (seat.busy) throw new Error('reentrant compute call');
+      const live = seat.live;
+      if (!live) return;
+      try {
+        abi(live.e.hc_close() === 0 && live.rest() === 0, 'invalid close');
+      } catch (error) {
+        retire(seat);
+        throw error;
+      }
+      seat.live = undefined;
+      // #packet
+      if (!pooled) {
+        seat.recycle(live);
+        return;
+      }
+      // #endpacket
+      pool.live = live;
+    }
+    // #packet
+    seat.close = close;
+    // #endpacket
+    const rawInto = {}, value = {
+      rawInto, close,
+      get held() { return seat.live?.held() ?? 0n; },
+      get retired() { return !!seat.retired; },
+    };
+    for (const role of ['step','view']) members(seat, role, value[role] = namespace(), rawInto[role] = namespace());
+    outcome.value = whole ? value : {tag:'Ok',value};
+    return outcome;
   }
+  for (const entry of entries) {
+    if (entry.role !== 'open') continue;
+    // #packet
+    if (entry.packetGrants) continue;
+    // #endpacket
+    bind(open, entry.key, (...args) => openEntry(entry, args));
+  }
+  // #packet
+  const reserve = (carrier, mint) => reservePacketSeat(ready, crypto, digest, carrier, mint, claim => {
+    const open = namespace();
+    for (const entry of entries)
+      if (entry.packetGrants) bind(open, entry.key, (...args) => claim(openEntry, entry, args));
+    return open;
+  });
+  return {call,rawInto,open,reservePacketSeat:reserve};
+  // #endpacket
   return {call,rawInto,open};
 }

@@ -1272,7 +1272,9 @@ exit 2 with a message on stderr.
 
 ## Compute call ABI v2
 
-An import-free compute module has a fixed memory32 and six function exports.
+An import-free compute module has a fixed memory32 and six standard function exports.
+A module with a [directional grant open](#browser-packet-grants) also exports a
+private SDK staging function.
 Its feature floor is WebAssembly 1.0 with sign extension, bulk memory,
 non-trapping float-to-int conversion and fixed-width SIMD (`simd128`), and it
 uses no other proposal, so a host that runs it supports `simd128`.
@@ -1316,6 +1318,7 @@ or free-list layout enters them.
 | Bad state or argument | 4 | The instance keeps its phase. |
 | Wire size limit | 5 | At rest for input refusal, failed for output refusal. |
 | End of details | 6 | Failed, with the detail span cleared. |
+| Incomplete import | 7 | Failed. A directional grant open tried to publish a state before importing both inputs. |
 
 Phase codes are idle 0, staged 1, returned 2, failed 3, retired 4 and held 5.
 An instance is **at rest** when it is idle or held: idle holds no state, and
@@ -1456,7 +1459,8 @@ The build and SDK commands use the same checked exports, including the package's
 memory profile, optimization goal and linker inputs. Both default to speed.
 Pass `--opt-goal size` to generate the companion for the size-optimized module. The generator publishes the directory after
 all files have been produced. The directory contains `compute.wasm`, `index.js`,
-`codec.js`, `index.d.ts`, `codec.d.ts` and `modules.json`. For freestanding Wasm
+`codec.js`, `index.d.ts`, `codec.d.ts` and `modules.json`. A package
+with a directional grant open also includes `packet.js`. For freestanding Wasm
 exports, `--package NAME` also emits `package.json` with the package name and ES
 module exports. The compiler generates the entry-specific companion from the
 module descriptor and uses the shared SEM-10 JavaScript codec.
@@ -1483,9 +1487,11 @@ boundary. A step's or view's `parameters` leave out its state parameter. An
 open's `result` puts `()` where its signature has the state type: an open that
 returns `S` returns the empty frame, and one that returns `Result[S, E]`
 returns the SEM-10 encoding of a `Result[(), E]`.
+A directional grant open has `packetGrants: true`. Its `parameters` omit the two
+host-supplied secrets.
 
-`load` refuses a module whose exports are not exactly the seven of
-[compute call ABI v2](#compute-call-abi-v2), a module with an import, and a
+`load` checks the exact
+[compute call ABI v2](#compute-call-abi-v2) exports for the descriptor. It refuses a module with an import and a
 module with no `hirsel.compute.v2` section or more than one. An artifact of
 any other compute ABI is refused in the same way, with no conversion.
 
@@ -1627,3 +1633,30 @@ binding keeps no table of machines and registers no finalizer.
 
 A machine keeps no borrowed view of guest memory: a typed result owns its
 bytes, and an encoded result is copied into `dest`.
+
+### Browser packet grants
+
+The trusted host calls `binding.reservePacketSeat(carrierSignal, mint)` to
+reserve one Wasm instance for one carrier generation. It supplies a fresh
+`AbortSignal` for each carrier generation and aborts it when that generation
+ends. The SDK draws a 32-byte recipient seed and calls
+`mint(seed, signal)`. The host sends this seed to its trusted issuer over
+the authenticated mint channel. The mint callback verifies the session,
+endpoint role and scope, and returns a grant with the lowercase SHA-256 hex
+of the recipient seed, exclusive expiry in Unix milliseconds, an optional
+revocation signal, and an `unwrap(seed, signal)` callback. The unwrap callback
+authenticates the envelope and returns distinct, owned 32-byte `send` and
+`receive` traffic inputs. The issuer creates fresh inputs for each reservation.
+Keep the seed and inputs out of logs, URLs, persisted
+state and the codec frame. The SDK erases its seed and the returned arrays.
+
+`seat.open.modules.<module>.entries.<name>(...arguments, limits)` claims the
+reservation before invoking `unwrap`. It returns a promise for the open outcome
+and exposes a machine only after both directional imports succeed. A competing
+claim returns `Spent`. Binding mismatches return `WrongBinding`. Expired,
+revoked and invalid grants return `Expired`, `Revoked` and `InvalidGrant`.
+The runtime reports `IncompleteImport` if a guest tries to return a machine
+after importing fewer than two inputs. A spent reservation requires a fresh
+mint even when the open failed. `seat.close()`, carrier abort, or grant
+revocation prevents a pending claim from installing a state and closes any
+machine the seat holds. The SDK discards late traffic inputs.
