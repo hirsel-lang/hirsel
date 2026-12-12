@@ -19,6 +19,7 @@ pub(super) enum Outgoing {
         end: Instant,
     },
     Link {
+        policy: exchange::LinkPolicy,
         birth: [u8; 41],
         base: Vec<u8>,
         tail: Vec<u8>,
@@ -133,6 +134,7 @@ pub(super) unsafe fn step_call(row: &mut Request, token: u64, first: bool) -> St
                 link.issue(issue, waiter).map(Some)
             }
             Some(Outgoing::Link {
+                policy,
                 birth,
                 base,
                 tail,
@@ -140,6 +142,7 @@ pub(super) unsafe fn step_call(row: &mut Request, token: u64, first: bool) -> St
             }) => {
                 let issue = link::Issue {
                     message: exchange::Message::Link {
+                        policy,
                         timeout_ms: exchange::MAX_TIMEOUT_MS,
                         birth: &birth,
                         base: &base,

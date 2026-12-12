@@ -151,6 +151,7 @@ pub fn check_link_carriers() -> std::io::Result<()> {
         let id = link.issue(
             link::Issue {
                 message: Message::Link {
+                    policy: exchange::LinkPolicy::AnyHostLink,
                     timeout_ms: exchange::MAX_TIMEOUT_MS,
                     birth: &birth,
                     base: b"ws://h/p",
@@ -514,6 +515,7 @@ pub fn check_dropped_tier0_offer_answers_gone() -> std::io::Result<()> {
         .issue(
             link::Issue {
                 message: Message::Link {
+                    policy: exchange::LinkPolicy::AnyHostLink,
                     timeout_ms: exchange::MAX_TIMEOUT_MS,
                     birth: &birth,
                     base: b"ws://127.0.0.1/p",
@@ -557,6 +559,7 @@ pub fn check_dropped_tier0_offer_answers_gone() -> std::io::Result<()> {
         .issue(
             link::Issue {
                 message: Message::Link {
+                    policy: exchange::LinkPolicy::AnyHostLink,
                     timeout_ms: exchange::MAX_TIMEOUT_MS,
                     birth: &birth,
                     base: b"ws://127.0.0.1/p",

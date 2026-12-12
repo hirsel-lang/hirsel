@@ -48,6 +48,7 @@ fn numbered_exchange_literals_bind_direction_birth_and_reply() {
             "Cancel" => Message::Cancel,
             "Answer" => Message::Answer(&[0, 0x34, 0x12]),
             "Link" => Message::Link {
+                policy: LinkPolicy::SamePack,
                 timeout_ms: 2500,
                 birth,
                 base: base.as_bytes(),
@@ -94,6 +95,9 @@ fn numbered_exchange_literals_bind_direction_birth_and_reply() {
                 wire[21] = b'A';
                 assert_eq!(Exchange::decode(&wire[8..]), None);
                 wire[21] = b'c';
+                *wire.last_mut().unwrap() = 3;
+                assert_eq!(Exchange::decode(&wire[8..]), None);
+                *wire.last_mut().unwrap() = 1;
                 wire.push(0);
             }
             OFFER => {

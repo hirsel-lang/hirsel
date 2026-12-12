@@ -278,7 +278,8 @@ pub fn check_link_ops_225_to_228() -> std::io::Result<()> {
         (1, &birth[..], &ws_denied_port[..]), // Connect rule denies port 9090
         (1, &birth[..], &wss_no_tls[..]),     // Tls rule denies other.example
     ] {
-        let p = view(place_bytes);
+        let target = [place_bytes, &[1]].concat();
+        let p = view(&target);
         let b = view(base_bytes);
         let mut out = empty_buf();
         let outcome = unsafe {
@@ -306,6 +307,7 @@ pub fn check_link_ops_225_to_228() -> std::io::Result<()> {
     let reg_t1: u64 = 42;
     let (tier1_ours, mut tier1_peer) = UnixStream::pair()?;
     let (accept_t1_ours, mut accept_t1_peer) = UnixStream::pair()?;
+    let target = [&birth[..], &[1]].concat();
     let peer_birth = birth;
     let server = std::thread::spawn(move || -> std::io::Result<()> {
         // 1. Public reply [0, 0]
@@ -319,6 +321,20 @@ pub fn check_link_ops_225_to_228() -> std::io::Result<()> {
             assert_eq!(op, exchange::LINK);
             peer.write_all(&encode_exchange(id, Message::Answer(&[code])))?;
         }
+
+        // Even a well-formed Tier 1 answer is invalid for a SamePack request.
+        let (op, id) = read_exchange(&mut peer)?;
+        assert_eq!(op, exchange::LINK);
+        let (wrong, mut observer) = UnixStream::pair()?;
+        observer.set_read_timeout(Some(Duration::from_secs(2)))?;
+        let reply = [&[0u8, 2][..], &reg_t1.to_le_bytes()].concat();
+        send_with_right(
+            &peer,
+            &encode_exchange(id, Message::Answer(&reply)),
+            wrong.as_fd(),
+        )?;
+        drop(wrong);
+        assert_eq!(observer.read(&mut [0])?, 0, "unexpected socket retained");
 
         // 3. Tier 0 open -> offer to holder first, then answer opener
         let (op, id) = read_exchange(&mut peer)?;
@@ -381,7 +397,7 @@ pub fn check_link_ops_225_to_228() -> std::io::Result<()> {
 
     // 1. Public (1)
     {
-        let (p, b) = (view(&birth), view(ws_ok));
+        let (p, b) = (view(&target), view(ws_ok));
         let mut out = empty_buf();
         let outcome = unsafe {
             hirsel_core_place_link_open(
@@ -402,8 +418,9 @@ pub fn check_link_ops_225_to_228() -> std::io::Result<()> {
     }
 
     // 2. Launcher refusal codes 3, 4, 5, 10, 20
-    for code in [3u64, 4, 5, 10, 20] {
-        let (p, b) = (view(&birth), view(ws_ok));
+    // The final 5 is the rejected socket. The following Tier 0 open still gets ordinal 1.
+    for code in [3u64, 4, 5, 10, 20, 5] {
+        let (p, b) = (view(&target), view(ws_ok));
         let mut out = empty_buf();
         let outcome = unsafe {
             hirsel_core_place_link_open(
@@ -426,7 +443,7 @@ pub fn check_link_ops_225_to_228() -> std::io::Result<()> {
 
     // 3. Tier 0 open -> ordinal 1
     let mut out = empty_buf();
-    let (p, b) = (view(&birth), view(ws_ok));
+    let (p, b) = (view(&target), view(ws_ok));
     let outcome = unsafe {
         hirsel_core_place_link_open(
             &raw mut context,
@@ -517,7 +534,8 @@ pub fn check_link_ops_225_to_228() -> std::io::Result<()> {
     assert_eq!(outcome.value, 10);
 
     // 4. Tier 1 open over wss:// -> ordinal 3
-    let (p, b) = (view(&birth), view(wss_ok));
+    let probe = [&birth[..], &[2]].concat();
+    let (p, b) = (view(&probe), view(wss_ok));
     let mut out_t1 = empty_buf();
     let outcome = unsafe {
         hirsel_core_place_link_open(

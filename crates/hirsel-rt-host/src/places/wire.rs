@@ -318,7 +318,13 @@ pub unsafe extern "C" fn hirsel_core_place_link_open(
             Ok(tail) => tail,
             Err(value) => return status(value),
         };
-        let Ok(birth) = <[u8; 41]>::try_from(bytes(place)) else {
+        let Some((&mode, place)) = bytes(place).split_last() else {
+            return status(DENIED as u8);
+        };
+        let Some(policy) = exchange::LinkPolicy::parse(mode) else {
+            return status(DENIED as u8);
+        };
+        let Ok(birth) = <[u8; 41]>::try_from(place) else {
             return status(DENIED as u8);
         };
         let base = bytes(base);
@@ -332,6 +338,7 @@ pub unsafe extern "C" fn hirsel_core_place_link_open(
         }
         let end = start + Duration::from_millis(u64::from(exchange::MAX_TIMEOUT_MS));
         let mut call = Call::new(Outgoing::Link {
+            policy,
             birth,
             base: base.to_vec(),
             tail,
@@ -360,9 +367,15 @@ pub unsafe extern "C" fn hirsel_core_place_link_open(
                 let (registration, token) = rest.split_at(8);
                 #[expect(clippy::unwrap_used, reason = "lengths checked above")]
                 let token: [u8; 16] = token.try_into().unwrap();
+                if policy == exchange::LinkPolicy::Public {
+                    carrier::abandon(token);
+                    return status(UNAVAILABLE);
+                }
                 (registration, carrier::meet(token, true))
             }
-            (OK, [2, registration @ ..], Some(fd)) if registration.len() == 8 => {
+            (OK, [2, registration @ ..], Some(fd))
+                if registration.len() == 8 && policy == exchange::LinkPolicy::AnyHostLink =>
+            {
                 (registration, carrier::pump(fd))
             }
             (3 | 4 | 5 | 10 | 20, [], None) => return status(tag),

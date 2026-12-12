@@ -49,9 +49,9 @@ struct Flight {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LinkStep {
     /// The host's Hub decides scope; the target's birth keys the directory step.
-    Scope([u8; 41]),
+    Scope([u8; 41], exchange::LinkPolicy),
     /// The ingress's directory answers under this Link ticket.
-    Directory(u64),
+    Directory(u64, exchange::LinkPolicy),
 }
 
 /// A `0c` the Hub admitted: the ingress's directory answers request `n` for `birth`
@@ -65,6 +65,7 @@ pub(super) struct Scoped {
 /// The directory's answer to a `0c` on a local holder: mint a carrier for this
 /// registration.
 pub(super) struct LocalLink {
+    policy: exchange::LinkPolicy,
     id: NonZeroU64,
     registration: u64,
 }
@@ -283,9 +284,14 @@ impl PlacesStream {
         notices: &mut Vec<ChildNotice>,
     ) {
         let Some(Exchange {
-            message: Message::Link {
-                birth, base, tail, ..
-            },
+            message:
+                Message::Link {
+                    birth,
+                    base,
+                    tail,
+                    policy,
+                    ..
+                },
             ..
         }) = Exchange::decode(body)
         else {
@@ -330,7 +336,7 @@ impl PlacesStream {
             Flight {
                 id,
                 end,
-                link: Some(LinkStep::Scope(*birth)),
+                link: Some(LinkStep::Scope(*birth, policy)),
             },
         );
         notices.push(ChildNotice::Event(Event::PlacesAsked(
@@ -381,8 +387,14 @@ impl PlacesStream {
         &mut self,
         registration: u64,
         same: bool,
+        policy: exchange::LinkPolicy,
         source: exchange::LinkSource<'_>,
     ) -> Minted {
+        if policy == exchange::LinkPolicy::Public
+            || (!same && policy == exchange::LinkPolicy::SamePack)
+        {
+            return Minted::Public;
+        }
         if self.conn.closed {
             return Minted::Refused(UNAVAILABLE);
         }
@@ -421,6 +433,7 @@ impl PlacesStream {
     pub(super) fn answer_link(&mut self, local: &LocalLink, minted: Minted) {
         let mut reply = vec![0];
         let right = match minted {
+            Minted::Public => return self.answer(local.id, &[0, 0]),
             Minted::Refused(status) => return self.answer(local.id, &[status]),
             Minted::Tier0(token) => {
                 reply.push(1);
@@ -485,13 +498,14 @@ impl PlacesStream {
             self.reply(reply);
         } else if let Some(Flight { id, end, link }) = self.flights.remove(&n) {
             if let Some(step) = link {
-                let LinkStep::Scope(birth) = step else {
+                let LinkStep::Scope(birth, policy) = step else {
                     // The directory step holds the open: a second host answer is stale.
                     self.flights.insert(n, Flight { id, end, link });
                     return None;
                 };
                 match reply {
                     _ if late(end) => self.answer(id, &[DEADLINE]),
+                    [0] if policy == exchange::LinkPolicy::Public => self.answer(id, &[0, 0]),
                     [0] => {
                         self.flights.insert(n, Flight { id, end, link });
                         return Some(Scoped { n, end, birth });
@@ -523,8 +537,11 @@ impl PlacesStream {
         let Some(flight) = self.flights.get_mut(&n) else {
             return;
         };
+        let Some(LinkStep::Scope(_, policy)) = flight.link else {
+            return;
+        };
         match ticket {
-            Some(ticket) => flight.link = Some(LinkStep::Directory(ticket)),
+            Some(ticket) => flight.link = Some(LinkStep::Directory(ticket, policy)),
             None => {
                 let id = flight.id;
                 self.flights.remove(&n);
@@ -545,7 +562,10 @@ impl PlacesStream {
         reply: &[u8],
         notices: &mut Vec<ChildNotice>,
     ) -> Option<LocalLink> {
-        if self.flights.get(&n)?.link != Some(LinkStep::Directory(ticket)) {
+        let LinkStep::Directory(expected, policy) = self.flights.get(&n)?.link? else {
+            return None;
+        };
+        if expected != ticket {
             return None;
         }
         let Flight { id, end, .. } = self.flights.remove(&n)?;
@@ -553,7 +573,13 @@ impl PlacesStream {
             _ if late(end) => self.answer(id, &[DEADLINE]),
             None => self.answer(id, &[UNAVAILABLE]),
             Some(Err(answer)) => self.answer(id, answer),
-            Some(Ok(registration)) => return Some(LocalLink { id, registration }),
+            Some(Ok(registration)) => {
+                return Some(LocalLink {
+                    id,
+                    registration,
+                    policy,
+                });
+            }
         }
         self.read(child, notices);
         None
@@ -595,10 +621,10 @@ impl PlacesStream {
         }
         for (n, f) in std::mem::take(&mut self.flights) {
             match f.link {
-                Some(LinkStep::Directory(_)) => {
+                Some(LinkStep::Directory(..)) => {
                     self.flights.insert(n, f);
                 }
-                Some(LinkStep::Scope(_)) => self.answer(f.id, &[UNAVAILABLE]),
+                Some(LinkStep::Scope(..)) => self.answer(f.id, &[UNAVAILABLE]),
                 None => self.answer(f.id, &[IN_DOUBT]),
             }
         }
@@ -631,15 +657,10 @@ fn late(end: u64) -> bool {
 /// The carrier minted for a caller's `0c`, its holder already offered the other end; or
 /// the status the caller hears instead.
 pub(super) enum Minted {
+    Public,
     Tier0([u8; 16]),
     Tier1(std::os::fd::OwnedFd),
     Refused(u8),
-}
-
-#[derive(PartialEq, Eq)]
-enum Process {
-    Pack(crate::launcher::session::PoolId),
-    Dedicated(Child),
 }
 
 /// The position of the `Places` parameter a request names: `Some(None)` for a request that
@@ -811,7 +832,7 @@ impl ChildSupervisor {
         let next = stream.deadline();
         self.update_places_deadline(&child, previous, next);
         if let Some(local) = local {
-            let minted = self.mint_link(&child, local.registration);
+            let minted = self.mint_link(&child, &local);
             if let Some(stream) = self.places_of(&child) {
                 stream.answer_link(&local, minted);
                 stream.read(&child, notices);
@@ -821,10 +842,11 @@ impl ChildSupervisor {
     }
 
     /// The carrier for a `0c` on a local holder. The holder is the child whose Front the
-    /// ingress accepts under `registration`; it shares the caller's process when both are
-    /// the same child or packed in the same pack host. A holder that is gone, withdrawing
+    /// ingress accepts under `registration`; only a single live PackHost holding
+    /// both children can supply a SamePack link. A holder that is gone, withdrawing
     /// or without an open `places` stream mints nothing (`5`).
-    fn mint_link(&mut self, caller: &Child, registration: u64) -> Minted {
+    fn mint_link(&mut self, caller: &Child, local: &LocalLink) -> Minted {
+        let registration = local.registration;
         let Some(holder) = self.fronts.holder(registration).cloned() else {
             return Minted::Refused(UNAVAILABLE);
         };
@@ -840,10 +862,12 @@ impl ChildSupervisor {
             None => exchange::LinkSource::Host,
         };
         let same = self
-            .process_of(caller)
-            .is_some_and(|p| Some(p) == self.process_of(&holder));
+            .named_packs
+            .values()
+            .any(|pack| pack.holds(caller) && pack.holds(&holder));
         let minted = match self.places_of(&holder) {
-            Some(stream) => stream.offer_link(registration, same, source),
+            Some(stream) => stream.offer_link(registration, same, local.policy, source),
+            None if !same && local.policy == exchange::LinkPolicy::SamePack => Minted::Public,
             None => Minted::Refused(UNAVAILABLE),
         };
         // The operator's record of which carrier each link got; the cross-Place bench
@@ -855,19 +879,9 @@ impl ChildSupervisor {
             Minted::Tier1(_) => {
                 eprintln!("hirsel host: link to registration {registration}: Tier 1")
             }
-            Minted::Refused(_) => {}
+            Minted::Public | Minted::Refused(_) => {}
         }
         minted
-    }
-
-    /// The OS process a child runs in: a packed child shares its pack host's.
-    fn process_of(&self, child: &Child) -> Option<Process> {
-        if let Some((room, _)) = self.named_packs.iter().find(|(_, pack)| pack.holds(child)) {
-            return Some(Process::Pack(room.clone()));
-        }
-        self.children
-            .contains_key(child)
-            .then(|| Process::Dedicated(child.clone()))
     }
 
     /// Hello: every request a host had is answered. A frame still arriving keeps its

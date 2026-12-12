@@ -379,7 +379,7 @@ def check_deployed_links(kit, output, cases, disk_root, *, gate_writes):
                 else:
                     subprocess.run([kit / "probe", str(port), case], cwd=work, env=env, check=True, timeout=120)
                 opened = opens(log.read_text())[before:]
-                expected = {"idle-floor": ["Tier 0"], "admission": ["Tier 0"] * 5,
+                expected = {"covered-reads": ["Tier 0"] * 2, "idle-floor": ["Tier 0"], "admission": ["Tier 0"] * 5,
                             "held-release": ["Tier 1"], "drain": ["Tier 1"],
                             "mid-call-close": ["Tier 1"] * 2}[case]
                 wire.require([tier for _, tier in opened] == expected, f"{case} minted {opened}")
@@ -422,7 +422,7 @@ def main():
     check = sub.add_parser("laws")
     check.add_argument("kit", type=Path)
     check.add_argument("output", type=Path)
-    check.add_argument("cases", nargs="+", choices=("idle-floor", "admission", "held-release", "drain", "mid-call-close"))
+    check.add_argument("cases", nargs="+", choices=("covered-reads", "idle-floor", "admission", "held-release", "drain", "mid-call-close"))
     check.add_argument("--disk-root", type=Path, default=Path("/var/tmp"))
     args = parser.parse_args()
     if args.action == "laws":

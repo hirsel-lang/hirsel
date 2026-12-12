@@ -57,8 +57,13 @@ export HIRSEL_CACHE_DIR="${HIRSEL_CACHE_DIR:-$HOME/.cache/hirsel/store}"
 export HIRSEL_JOBS=2 HIRSEL_MEMORY_LIMIT=8G
 tools/capped python3 bench/cross-place/cross_place_bench.py prepare TOOLCHAIN LAW_KIT --laws
 tools/capped python3 bench/cross-place/cross_place_bench.py \
-    laws LAW_KIT OUTPUT idle-floor admission held-release drain mid-call-close
+    laws LAW_KIT OUTPUT covered-reads idle-floor admission held-release drain mid-call-close
 ```
+
+The covered-reads case sends two 64-byte arguments, a 65-byte argument and
+another 64-byte argument to each placement. The near reader must reuse its
+first queue, switch to TCP and reopen a fresh queue. The apart reader must
+stay on TCP throughout. The launcher log must show exactly two Tier 0 opens.
 
 The law holder binds a named caller for recovery. The fence and drain cases
 use Linux FUSE, `fuse-overlayfs`, `fusermount3`, and a C compiler to hold one

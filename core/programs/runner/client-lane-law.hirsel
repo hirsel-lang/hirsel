@@ -1,3 +1,30 @@
+// Mock peers ignore the client's background RTT Ping frames while waiting for protocol frames.
+fn event_client_receive(
+    mut r: std.wsock.Reader,
+    mut w: std.wsock.Writer,
+    mut out: std.wsock.Outbound,
+    c: Clock,
+    until: Until,
+) -> Result[runner.Frame, std.wsock.Error] waits {
+    loop {
+        let frame = wire_client.receive(mut r, mut w, mut out, c, until)?
+        if let Ping(_) = frame {
+            continue
+        }
+        return Ok(take frame)
+    }
+}
+
+fn event_client_send(
+    mut writer: std.wsock.Writer,
+    mut output: std.wsock.Outbound,
+    clock: Clock,
+    frame: runner.Frame,
+) waits {
+    let bytes_out = result.unwrap(encoded((std.codec.of() : std.codec.Codec[runner.Frame]), frame))
+    result.unwrap(wire_client.send(mut writer, mut output, 2u8, bytes_out, clock))
+}
+
 fn start_entry() -> (Callee[u8, u8], List[Bytes]) {
     let key = entry_key(compute_entry(event_client_unrelated))
     let mut keys: List[Bytes] = list.new()
@@ -128,7 +155,16 @@ fn lane_peer(take job: LanePeer) waits {
             mut w,
             mut out,
             peer.clock,
-            Batch(wave + 1u64, Holder, 0u64, list.new(), take reversed, list.new(), list.new(), None),
+            Batch(
+                wave + 1u64,
+                Holder,
+                0u64,
+                list.new(),
+                take reversed,
+                list.new(),
+                list.new(),
+                None,
+            ),
         )
     }
     let _ = wire_client.receive(mut r, mut w, mut out, peer.clock, Never)
@@ -402,5 +438,70 @@ fn remote_client_slots_and_pending_book() -> Result[(), String] {
     if let Error(UnknownIntent) = acknowledge_intent(mut book, IntentId(id: 99u64)) {} else {
         return Error("expected UnknownIntent for absent id")
     }
+    Ok(())
+}
+
+fn covered_lookup(
+    _tx: store.Tx,
+    _h: (),
+    _caller: runner.Caller,
+    take arg: Bytes,
+) -> Result[u8, ()] {
+    Ok(arg[0u64])
+}
+
+/// A lost reply must not cause a second dispatch. The TCP peer sees exactly one
+/// 64-byte request followed by a fresh 65-byte request on the next session.
+@test
+fn covered_read_boundary_and_reopen(
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+) -> Result[(), ()] waits {
+    let (take listener, address) = result.unwrap(host.listen(net, std.net.localhost(0u16), 2u16))
+    let (ready, _heard): (Sender[()], Receiver[()]) = channel.new(1u64)
+    let peer = task.spawn(
+        tasks,
+        bytes 1048576u64,
+        CutPeer(listener: take listener, ready: take ready, clock, point: ReadReopen, once: true),
+        cut_peer,
+    )
+    let d = wire_client.Destination(
+        route: Tcp(net, address, b"127.0.0.1", "/hirsel"),
+        clock,
+        random,
+        socket: std.wsock.defaults(std.http_origin.native_origin()),
+        within_ms: 5000u64,
+        idle_ms: 5000u64,
+    )
+    let mut reader = result
+        .unwrap(covered_reader(
+        tasks,
+        worker_cost(SocketWorkers),
+        take d,
+        Anonymous,
+        code.describe(covered_lookup),
+    ))
+    let mut arg: Bytes = list.new()
+    for _ in 0u64 .. 60u64 {
+        list.push(mut arg, 7u8)
+    }
+    assert(read_policy(result.unwrap(encoded(reader.entry.args, arg))) == SamePack)
+    let Error(LocallyUnknown) = read_covered(mut reader, clone(arg), 5000u32) else {
+        fail("lost covered read was retried or treated as unsent")
+    }
+    assert(!client_connected(reader.client))
+    arg[0u64] = 8u8
+    list.push(mut arg, 8u8)
+    assert(read_policy(result.unwrap(encoded(reader.entry.args, arg))) == PublicOnly)
+    let Ok(
+        Replied(answer: Returned(Ok(9u8)), ..),
+    ) = read_covered(mut reader, take arg, 5000u32) else {
+        fail("fresh read did not reopen")
+    }
+    assert(!reader_over_link(reader))
+    close_reader(take reader)
+    result.unwrap(task.join(take peer))
     Ok(())
 }

@@ -470,6 +470,7 @@ fn link_opens_relay_by_parameter_and_offer_the_holder_first() {
         Exchange {
             id: NonZeroU64::new(n).unwrap(),
             message: Message::Link {
+                policy: exchange::LinkPolicy::AnyHostLink,
                 timeout_ms: 2500,
                 birth: &birth,
                 base: b"ws://h/p",
@@ -518,7 +519,12 @@ fn link_opens_relay_by_parameter_and_offer_the_holder_first() {
     );
     assert_eq!(
         packet,
-        [&[exchange::LINK][..], &end.to_le_bytes(), &open[8 + 13..]].concat()
+        [
+            &[exchange::LINK][..],
+            &end.to_le_bytes(),
+            &open[8 + 13..open.len() - 1]
+        ]
+        .concat()
     );
     // The Hub admits it, and the directory step is keyed by the relayed birth.
     let admit = |relay: &mut PlacesStream, n: u64, ticket: Option<u64>| {
@@ -628,7 +634,7 @@ fn link_opens_relay_by_parameter_and_offer_the_holder_first() {
     let local = relay
         .linked(&child, n, 16, &local, &mut Vec::new())
         .unwrap();
-    let minted = holder.offer_link(7, false, LinkSource::Hub);
+    let minted = holder.offer_link(7, false, exchange::LinkPolicy::AnyHostLink, LinkSource::Hub);
     client.set_nonblocking(true).unwrap();
     assert!(
         client.read(&mut [0]).is_err(),
@@ -664,7 +670,9 @@ fn link_opens_relay_by_parameter_and_offer_the_holder_first() {
     theirs.read_exact(&mut got).unwrap();
     assert_eq!(&got, b"hi", "the two ends are one pair");
     // The same process: one token on both, and no socket.
-    let (n, _) = ask(&mut relay, &mut client, &link(fixture_id + 17, 3)).unwrap();
+    let mut narrow = link(fixture_id + 17, 3);
+    *narrow.last_mut().unwrap() = 1;
+    let (n, _) = ask(&mut relay, &mut client, &narrow).unwrap();
     admit(&mut relay, n, Some(17));
     let local = relay
         .linked(
@@ -676,7 +684,8 @@ fn link_opens_relay_by_parameter_and_offer_the_holder_first() {
         )
         .unwrap();
     let birth = [b'c'; 41];
-    let minted = holder.offer_link(7, true, LinkSource::Child(&birth));
+    assert_eq!(local.policy, exchange::LinkPolicy::SamePack);
+    let minted = holder.offer_link(7, true, local.policy, LinkSource::Child(&birth));
     let Minted::Tier0(token) = minted else {
         panic!("a same-process holder gets a token")
     };
@@ -702,6 +711,40 @@ fn link_opens_relay_by_parameter_and_offer_the_holder_first() {
             &[&[0, 1][..], &7u64.to_le_bytes(), &token].concat()
         )
     );
+
+    // A fresh resolution of the same request after a move must not offer a socket.
+    let mut moved = link(fixture_id + 18, 3);
+    *moved.last_mut().unwrap() = 1;
+    let (n, _) = ask(&mut relay, &mut client, &moved).unwrap();
+    admit(&mut relay, n, Some(18));
+    let local = relay
+        .linked(
+            &child,
+            n,
+            18,
+            &[&[0, 1][..], &8u64.to_le_bytes()].concat(),
+            &mut notices,
+        )
+        .unwrap();
+    let minted = holder.offer_link(local.registration, false, local.policy, LinkSource::Hub);
+    relay.answer_link(&local, minted);
+    relay.read(&child, &mut notices);
+    assert_eq!(heard(&mut client), answer(fixture_id + 18, &[0, 0]));
+    assert_eq!(holder.last_offer, 2);
+    holder_client.set_nonblocking(true).unwrap();
+    assert_eq!(
+        (&holder_client).read(&mut [0]).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+
+    // Public-only requests still go through the scope check, including its denials.
+    for (offset, status, expected) in [(19, 4, &[4][..]), (20, 0, &[0, 0][..])] {
+        let mut public = link(fixture_id + offset, 3);
+        *public.last_mut().unwrap() = 0;
+        let (n, _) = ask(&mut relay, &mut client, &public).unwrap();
+        assert!(relay.answered(&child, n, &[status], &mut notices).is_none());
+        assert_eq!(heard(&mut client), answer(fixture_id + offset, expected));
+    }
 }
 
 /// G-131 Amendment v1.3 §3.2 (registration fence): a `0c` whose holder is withdrawing
@@ -774,6 +817,7 @@ fn withdrawing_holder_refuses_link_and_cutover_hands_new_registration() {
         Exchange {
             id: NonZeroU64::new(id).unwrap(),
             message: Message::Link {
+                policy: exchange::LinkPolicy::AnyHostLink,
                 timeout_ms: 2500,
                 birth: &birth,
                 base: b"ws://h/p",
@@ -800,9 +844,19 @@ fn withdrawing_holder_refuses_link_and_cutover_hands_new_registration() {
             return Minted::Refused(UNAVAILABLE);
         };
         if holder == &holder_old {
-            old.offer_link(registration, false, LinkSource::Hub)
+            old.offer_link(
+                registration,
+                false,
+                exchange::LinkPolicy::AnyHostLink,
+                LinkSource::Hub,
+            )
         } else if holder == &holder_new {
-            new.offer_link(registration, false, LinkSource::Hub)
+            new.offer_link(
+                registration,
+                false,
+                exchange::LinkPolicy::AnyHostLink,
+                LinkSource::Hub,
+            )
         } else {
             Minted::Refused(UNAVAILABLE)
         }

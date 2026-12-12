@@ -1,0 +1,78 @@
+/// A single read entry and its serial session. The underlying client cannot be used for
+/// start, subscribe, or a call to a different entry.
+pub opaque type CoveredReader[A, R] {
+    client: Client,
+    entry: Callee[A, R],
+}
+
+/// Bind a runner.covered_read entry. Open lazily so the encoded argument determines
+/// the carrier before the first handshake. Use wire_client.place_route for a Place.
+pub fn covered_reader[H, A: codec, R: codec, E: codec](
+    tasks: Tasks,
+    budget: WorkerBudget,
+    take destination: wire_client.Destination,
+    take source: credential.Credential,
+    f: StaticFn[fn(store.Tx, H, runner.Caller, take A) -> Result[R, E]],
+) -> Result[CoveredReader[A, Result[R, E]], CallError] {
+    let entry: Callee[
+        A,
+        Result[R, E],
+    ] = recovery_callee(f, Transact, Unrecovered, std.codec.of(), std.codec.of())
+    let keys: List[Bytes] = [entry_key(entry)]
+    let c = client_offline(tasks, budget, take destination, keys, take source)?
+    Ok(CoveredReader(client: take c, entry: take entry))
+}
+
+fn read_policy(arg: Bytes) -> places.WirePolicy noalloc {
+    if list.len(arg) <= 64u64 {
+        SamePack
+    } else {
+        PublicOnly
+    }
+}
+
+/// One serial H5 read. After possible dispatch a lost reply is LocallyUnknown.
+/// Only a subsequent call opens another session.
+pub fn read_covered[A: codec, R: codec](
+    mut reader: CoveredReader[A, R],
+    take a: A,
+    deadline_ms: u32,
+) -> Result[Replied[R], CallError] waits {
+    let arg = encoded(reader.entry.args, a)?
+    let ms: u64 = int.widen(deadline_ms)
+    if ms == 0u64 {
+        return Error(Deadline(ms))
+    }
+    let clock = reader.client.clock
+    let until = std.clock.deadline_after_ms(host.mono_ns(clock), ms)
+    prepare_read(mut reader.client, read_policy(arg), ms)?
+    let left = int.saturating_sub(until, host.mono_ns(clock))
+    if left == 0u64 {
+        return Error(Deadline(ms))
+    }
+    let remaining: u32 = int.narrow((left + 999999u64) / 1000000u64)
+    call_encoded(mut reader.client, reader.entry, 0u32, take arg, remaining, ignore_event)
+}
+
+fn prepare_read(mut c: Client, policy: places.WirePolicy, ms: u64) -> Result[(), CallError] waits {
+    // Drain queued loss before spending credit on a dead session. No other request can
+    // be outstanding on this client.
+    pump(mut c, ignore_event)
+    if wire_client.select_read_route(mut c.destination.route, policy) {
+        disconnect(mut c, ignore_event)
+    }
+    if let None = c.conn {
+        // There is no outstanding work to migrate across a new anonymous binding.
+        let _ = reconnect_session(mut c, order.min(ms, c.destination.within_ms))?
+    }
+    Ok(())
+}
+
+pub fn reader_over_link[A, R](reader: CoveredReader[A, R]) -> bool {
+    over_link(reader.client)
+}
+
+pub fn close_reader[A, R](take reader: CoveredReader[A, R]) waits {
+    let CoveredReader(client: take c, ..) = take reader
+    client_close(take c)
+}

@@ -3176,7 +3176,7 @@ Every call frame starts with `u64le(body length)`. Within the body, `id` and
 | `09 ‖ id ‖ slot ‖ ms ‖ field(A)` | Child → Hub, including delegated Places |
 | `0a ‖ id ‖ slot ‖ ms ‖ start:u8 ‖ birth:41 ‖ field(A)` | Hub → child; `0` running only, `1` allow wake; canonical ASCII birth |
 | `0b ‖ id` | Cancel one exchange; not proof its worker stopped |
-| `0c ‖ id ‖ ms:u32 ‖ birth:41 ‖ field(base) ‖ designation` | Child → launcher: a same-host link to `birth`; shares the `09`/`0a` ids, window and `0b` |
+| `0c ‖ id ‖ ms:u32 ‖ birth:41 ‖ field(base) ‖ designation ‖ policy:u8` | Child → launcher: a same-host link to `birth`; shares the `09`/`0a` ids, window and `0b` |
 | `80 ‖ id ‖ status:u8 ‖ payload` | Complete only this exchange; only success (`00`) carries bytes |
 | `80 ‖ id ‖ 00 ‖ 00`, `‖ 00 ‖ 01 ‖ registration ‖ token:16`, `‖ 00 ‖ 02 ‖ registration` | Answer to `0c` only: Public, Tier 0, or Tier 1 with exactly one descriptor; else one of `3 4 5 10 20` |
 | `81 ‖ offer ‖ kind ‖ carrier ‖ registration ‖ source ‖ [token:16]` | Launcher → holder: an inbound link (kind `00` Wire, `01` Lifecycle; carrier `01` Tier 0 with token, `02` Tier 1 with one descriptor; source `00` Hub, `01 ‖ birth:41`, `02` host); never answered |
@@ -3184,10 +3184,14 @@ Every call frame starts with `u64le(body length)`. Within the body, `id` and
 The launcher answers a `0c` in two steps. It first relays `0c ‖ end_ns ‖ birth ‖ field(base) ‖
 designation` to the host as `PlacesAsked`. The Hub's scope check answers `00` when the
 link is admitted, or one of `3 4 5 10 20`. Any other answer, including `00 00` or
-`00 01`, is `5`, because only the Front directory names a holder. On `00` the launcher
+`00 01`, is `5`, because only the Front directory names a holder. The launcher keeps the policy on the numbered request through both steps.
+After scope approval, policy `00` (PublicOnly) returns `00 00` immediately.
+For `01` (SamePack) and `02` (AnyHostLink) the launcher
 orders the ingress `Link(5, ticket, end_ns, birth)` (see "Ingress rights"), and the
-directory's `Linked` answer becomes the caller's `80`. The launcher mints a carrier for a
-local holder first. With no ready ingress, or when the ingress is lost before it answers,
+directory's `Linked` answer becomes the caller's `80`. For SamePack the launcher returns Public unless the same PackHost holds
+both children. This decision precedes any holder offer or socket creation. A matching
+pack gets a fresh Tier 0 token. Only the explicit AnyHostLink carrier probe can receive
+a Tier 1 socket for a separate holder. Other policy bytes are invalid. With no ready ingress, or when the ingress is lost before it answers,
 the caller hears `5`. A cancel or the cutoff still answers `20` at once, and a later
 answer is stale.
 
@@ -3202,7 +3206,7 @@ maximum. The entry may declare a smaller reply limit. Zero timeout returns
 failure in an admitted handler can return `Failed` after an effect. An explicit
 retry of an effect needs the application's own durable operation ID.
 
-`places.wire(p, n, reach)` returns `Result[places.WireOpen, places.HubError]` and
+`places.wire(p, n, reach, policy)` returns `Result[places.WireOpen, places.HubError]` and
 waits. `WireOpen` is `Linked(PlaceWire)` or `Public`. The host first checks, before it
 writes a byte, that `n` permits the public route of `reach.base`. The Hub's registry then
 checks that `reach.place` lies inside `p`'s scope and that `reach.base` equals the base it
@@ -4052,7 +4056,7 @@ launcher's copy of the listener keeps the backlog. The ingress asks `Sought(5, 0
 about a key under which no Place is live, and the launcher relays it to the catalog host
 as `PlaceSought(key)`. The host answers `PlaceFound(key, finding)`, which the launcher
 orders as `Found(3, finding, key)`: 1 no Place is registered under the key, 2 the host
-does not wake the Place, 3 the host is waking it. For a `0c` the Hub admitted, the launcher orders
+does not wake the Place, 3 the host is waking it. For a non-PublicOnly `0c` the Hub admitted, the launcher orders
 `Link(5, ticket, end_ns, key)`. Its key is the target's birth, and its ticket is never
 reused on an ingress. The ingress answers `Linked(8, ticket, answer)` off its order
 loop, so a cold key's wait never holds up the `Found` that ends it. The answer is `00 00`

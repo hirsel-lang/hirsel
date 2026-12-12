@@ -17,8 +17,8 @@ pub const MAX_ARGUMENT: usize = 65_536;
 pub const HUB_HEADER: usize = 29;
 pub const CHILD_HEADER: usize = HUB_HEADER + 42;
 pub const ANSWER_HEADER: usize = 10;
-/// `0c ‖ id ‖ timeout_ms ‖ birth[41] ‖ base_len`, before `base ‖ tail`.
-pub const LINK_HEADER: usize = 62;
+/// `0c ‖ id ‖ timeout_ms ‖ birth[41] ‖ base_len`, before `base ‖ tail ‖ policy`.
+pub const LINK_HEADER: usize = 63;
 /// `81 ‖ offer_id ‖ kind ‖ carrier ‖ registration ‖ 01 ‖ birth[41] ‖ token[16]`.
 pub const OFFER_MAX: usize = 77;
 pub const MAX_TIMEOUT_MS: u32 = 10_000;
@@ -76,7 +76,7 @@ pub fn valid_link_reply(reply: &[u8]) -> bool {
     }
 }
 
-/// A `0c` tail: exactly `Designation::frame`'s suffix, running to the frame's end:
+/// A `0c` tail: exactly `Designation::frame`'s suffix, up to the policy byte:
 /// `param ‖ n ‖ n×(len ‖ prefix) ‖ t∈{0,1} ‖ [len ‖ hash] ‖ (00 | 01 ‖ len ‖ label)`.
 pub fn valid_link_tail(tail: &[u8]) -> bool {
     fn word(rest: &mut &[u8]) -> Option<u64> {
@@ -110,6 +110,26 @@ pub fn valid_link_tail(tail: &[u8]) -> bool {
         Some(())
     })();
     parsed.is_some() && rest.is_empty()
+}
+
+/// Maximum carrier requested by a link open, after the Hub approves the scope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum LinkPolicy {
+    Public = 0,
+    SamePack = 1,
+    AnyHostLink = 2,
+}
+
+impl LinkPolicy {
+    pub fn parse(byte: u8) -> Option<Self> {
+        match byte {
+            0 => Some(Self::Public),
+            1 => Some(Self::SamePack),
+            2 => Some(Self::AnyHostLink),
+            _ => None,
+        }
+    }
 }
 
 /// Which session an inbound link serves.
@@ -156,6 +176,7 @@ pub enum Message<'a> {
         birth: &'a [u8; 41],
         base: &'a [u8],
         tail: &'a [u8],
+        policy: LinkPolicy,
     },
     /// `81`: an inbound link offered to its holder; the id is the offer's.
     Offer {
@@ -205,7 +226,8 @@ impl<'a> Exchange<'a> {
                 let (birth, rest) = rest.split_first_chunk()?;
                 let (len, rest) = rest.split_first_chunk()?;
                 let base_len = usize::try_from(u64::from_le_bytes(*len)).ok()?;
-                let (base, tail) = rest.split_at_checked(base_len)?;
+                let (base, rest) = rest.split_at_checked(base_len)?;
+                let (&policy, tail) = rest.split_last()?;
                 if !valid_birth(birth) || !valid_link_tail(tail) {
                     return None;
                 }
@@ -214,6 +236,7 @@ impl<'a> Exchange<'a> {
                     birth,
                     base,
                     tail,
+                    policy: LinkPolicy::parse(policy)?,
                 }
             }
             OFFER => {
@@ -318,6 +341,7 @@ impl<'a> Exchange<'a> {
                 birth,
                 base,
                 tail,
+                policy,
             } if valid_birth(birth)
                 && valid_link_tail(tail)
                 && base.len() + tail.len() <= MAX_ARGUMENT =>
@@ -329,6 +353,7 @@ impl<'a> Exchange<'a> {
                 body.extend((base.len() as u64).to_le_bytes());
                 body.extend_from_slice(base);
                 body.extend_from_slice(tail);
+                body.push(*policy as u8);
             }
             Message::Offer {
                 kind,

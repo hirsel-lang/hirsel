@@ -153,6 +153,7 @@ fn answer(
 /// A `0c` open of parameter 3's holder `birth`.
 fn link_open<'a>(birth: &'a [u8; 41], tail: &'a [u8]) -> Message<'a> {
     Message::Link {
+        policy: exchange::LinkPolicy::AnyHostLink,
         timeout_ms: exchange::MAX_TIMEOUT_MS,
         birth,
         base: b"ws://h/p",
@@ -243,7 +244,8 @@ fn check_ops_across_the_split(
         Ok(launcher)
     });
     let open = |context: &mut hirsel_rt_kernel::Context| {
-        let (p, b) = (view(&birth), view(base));
+        let target = [&birth[..], &[2]].concat();
+        let (p, b) = (view(&target), view(base));
         let mut out = empty_buf();
         let outcome = unsafe {
             hirsel_core_place_link_open(context, 1, 2, &raw const p, &raw const b, &raw mut out, 0)
