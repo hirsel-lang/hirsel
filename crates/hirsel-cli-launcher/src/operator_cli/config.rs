@@ -11,6 +11,15 @@ use hirsel_config_schema::{
 use hirsel_core_ids::hex;
 use std::path::{Path, PathBuf};
 
+fn cores(grants: &[G]) -> Option<crate::operator::CoreAllowances> {
+    grants.iter().find_map(|g| match g {
+        G::Cores(dedicated) => Some(crate::operator::CoreAllowances {
+            dedicated: *dedicated,
+        }),
+        _ => None,
+    })
+}
+
 fn grant(g: G) -> String {
     match g {
         G::Hub { parameter, entry } => format!("Hub:{parameter}={entry}"),
@@ -34,6 +43,7 @@ fn grant(g: G) -> String {
             }
         ),
         G::Clock => "Clock".into(),
+        G::Cores(n) => format!("Cores={n}"),
         G::Telemetry => "Telemetry".into(),
         G::Random => "Random".into(),
         G::Tasks => "Tasks".into(),
@@ -137,9 +147,12 @@ fn ceiling(grants: Vec<G>) -> Result<Vec<CeilingBinding>, Error> {
         });
     };
     for kind in Kind::MASKED {
-        if grants.mask() & kind.bit() != 0 && !matches!(kind, Kind::Net | Kind::Env) {
+        if grants.mask() & kind.bit() != 0 && !matches!(kind, Kind::Net | Kind::Env | Kind::Cores) {
             push(kind, None, vec![GRANT_NAMES[kind as usize].into()]);
         }
+    }
+    if let Some(count) = grants.cores {
+        push(Kind::Cores, None, vec![count.to_string()]);
     }
     for (kind, values) in [
         (Kind::Dir, grants.directories),
@@ -577,6 +590,7 @@ impl Declaration {
         let deploy = package.deploy.expect("checked Deploy");
         let program = package.program.expect("checked Program");
         let grants = program.grants.unwrap_or_default();
+        let core_allowances = cores(&grants);
         let sealed = grants
             .iter()
             .filter_map(|g| match g {
@@ -622,12 +636,21 @@ impl Declaration {
                 h::Code::Published(_, templates) => Code::Published(pins(&package)?, templates),
             };
             let program = package.program.expect("checked Program");
-            let ceiling = ceiling(program.grants.unwrap_or_default())?;
+            let grants = program.grants.unwrap_or_default();
+            let core_allowances = cores(&grants);
+            let ceiling = ceiling(grants)?;
             let room = room.map(|room| match room {
                 h::Room::Pool(name) => ClassRoom::Pool(name),
                 h::Room::Process => ClassRoom::Process,
                 h::Room::ScopedPool { max_pools } => ClassRoom::ScopedPool(max_pools),
             });
+            if matches!(room, Some(ClassRoom::Pool(_) | ClassRoom::ScopedPool(_)))
+                && core_allowances.as_ref().is_some_and(|c| c.dedicated > 0)
+            {
+                return Err(
+                    format!("Places `{param}`: positive cores require room: Process").into(),
+                );
+            }
             if matches!(room, Some(ClassRoom::Pool(_) | ClassRoom::ScopedPool(_)))
                 && let Some(grant) = ceiling.iter().find(|grant| grant.owns_process())
             {
@@ -651,6 +674,7 @@ impl Declaration {
                     .map(|h::ClassOrigin::Suffix(name)| crate::operator::ClassOrigin::Suffix(name)),
                 asset_bytes: asset_bytes.unwrap_or(0),
                 net_allowances: None,
+                core_allowances,
             });
         }
         let spread = deploy.spread.map(|h::Spread::Regions(regions)| regions);
@@ -800,6 +824,7 @@ impl Declaration {
                 pitr_days,
                 affinity: None,
                 net_allowances: None,
+                core_allowances,
             },
             desired_digest: desired.digest,
             approvals,

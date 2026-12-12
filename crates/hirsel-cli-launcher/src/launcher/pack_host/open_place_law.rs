@@ -11,7 +11,7 @@ use std::process::Command;
 use std::time::Duration;
 
 #[test]
-fn dev_pack_refuses_only_places_grants() {
+fn dev_pack_refuses_places_and_positive_core_grants() {
     use hirsel_launch::{CallSource, CalledSlot, PlacesService, Services};
 
     let services = |places| Services {
@@ -19,6 +19,13 @@ fn dev_pack_refuses_only_places_grants() {
         ..Services::default()
     };
     assert_eq!(dev_pack_service_refusal(&Services::default()), None);
+    let mut granted = Services {
+        cores: Some(0),
+        ..Services::default()
+    };
+    assert_eq!(dev_pack_service_refusal(&granted), None);
+    granted.cores = Some(1);
+    assert!(dev_pack_service_refusal(&granted).is_some());
     assert_eq!(
         dev_pack_service_refusal(&services(PlacesService::default())),
         None
@@ -374,6 +381,7 @@ fn packed_open_place_serves(backend: &str, optimize: bool) {
             seat: None,
             memory: None,
             net_allowances: None,
+            core_allowances: None,
         },
         root: listed(&code, root),
         decoded_bytes: decoded_limit,

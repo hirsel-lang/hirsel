@@ -355,6 +355,15 @@ impl ChildSupervisor {
                         }
                     }
                 };
+                let state = self.scratch.parent().expect("host state contains scratch");
+                let settings =
+                    match self
+                        .cores
+                        .reserve(state, &launch, image.services.cores.unwrap_or(0))
+                    {
+                        Ok(path) => path.map(std::path::Path::to_owned),
+                        Err(error) => return Some(Err(error)),
+                    };
                 let (launch, image, journal, assets) = self.start_packed(
                     poll,
                     launch,
@@ -370,6 +379,7 @@ impl ChildSupervisor {
                 let deferred_reap = &mut self.deferred_reap;
                 spawn_child(
                     &self.protected,
+                    settings.as_deref(),
                     poll,
                     self.cgroup_root.as_deref(),
                     state,

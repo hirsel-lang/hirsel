@@ -129,6 +129,7 @@ pub(super) fn try_launch(
 pub fn launch_foreign(
     configured_workers: u64,
     dedicated: DedicatedConfig,
+    placement: Option<CorePlan>,
     root_limit: u64,
     stderr_fd: i32,
     foreign: &crate::foreign::Plan<'_>,
@@ -137,7 +138,7 @@ pub fn launch_foreign(
     let launch = || {
         let _reservation = reserve_pool()?;
         let (layout, core_plan) =
-            resolve_worker_layout(configured_workers, foreign.pinned, dedicated, None)?;
+            resolve_worker_layout(configured_workers, foreign.pinned, dedicated, placement)?;
         let (plan, pollers) = dedicated::prepare_pool_with_dedicated(
             1,
             layout.pool,

@@ -611,6 +611,7 @@ define the two subsets used by test overrides.
 | `ReadOnlyDir(String)` | Read-only directory path. The directory must already exist. |
 | `ScopedDir` | Writable directory. `kind: DirectoryKind` is `ConfigDir`, `CacheDir`, `DataDir` or `StateDir`. `app: String` names the application. |
 | Bare cases | `Compiler`, `Clock`, `Random`, `Tasks`, `Stdin`, `Stdout`, `Stderr`, `Process`, `Telemetry`. |
+| `Cores(u32)` | Whole dedicated cores. A zero grant gives an empty capability. |
 | `Net(NetRule)` | A [network rule](#network-rules). |
 | `Env(List[String])` | Environment names. |
 | `Secret` | `parameter: String`, `source: Binding` and `policy: String`. `Binding` is `Environment(String)` or `File(String)`. |
@@ -709,6 +710,16 @@ continue to use the package specification. [Package identity](packages.md)
 A pinned compiler that does not satisfy a member's `min_hirsel` is refused by that
 compiler under MIN-4, which names `hirsel toolchain pin --update` and the manifest holding
 the pin.
+
+## Host dedicated cores
+
+The optional `host.cores` record in `host_v1.Host` has two unsigned 32-bit fields.
+`dedicated` defaults to 0 and offers that many whole physical cores to the host's
+Process rooms. The launcher must still leave a general pool after excluding
+those cores and their SMT siblings. `spin_us` defaults to 50. It bounds how long
+a leased shard polls while its Unit is parked before sleeping. Zero parks
+immediately. Idle unleased shards always sleep. Neither setting grants a
+program authority. See [Dedicated cores](launch.md#dedicated-cores).
 
 ## Pack host compiler settings
 

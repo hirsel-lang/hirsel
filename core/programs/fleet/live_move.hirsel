@@ -38,10 +38,15 @@ pub type MoveError: codec + key + send =
     | DisruptionFrozen
     | AffinityIncompatible
     | AffinitySplit
+    | CoreAllowance
     | NetAllowance
     | NetCapability
 
 /// Reported in each host Place worker's volatile incarnation report (fleet.md FLT-4).
+pub type NodeCoreCapabilities: codec + key + send {
+    dedicated_total: u32
+}
+
 pub type NodeNetCapabilities: codec + key + send {
     tcp_kernel_bytes_total: u64,
     udp_kernel_bytes_total: u64,
@@ -70,7 +75,8 @@ pub type Gauge: codec + key + send {
     wanted_bytes: u64,
     capacity_bytes: u64,
     owed_count: u64,
-    net: NodeNetCapabilities
+    net: NodeNetCapabilities,
+    cores: NodeCoreCapabilities
 }
 
 /// The gauge of a host that has not read its node view.
@@ -81,12 +87,15 @@ pub fn no_gauge() -> Gauge {
         capacity_bytes: 0,
         owed_count: 0,
         net: no_net_capabilities(),
+        cores: NodeCoreCapabilities(dedicated_total: 0),
     )
 }
 
 /// A host gauge reporting explicit network capabilities alongside empty awake/memory fields.
 pub fn gauge_with_net(net: NodeNetCapabilities) -> Gauge {
-    Gauge(awake: list.new(), wanted_bytes: 0, capacity_bytes: 0, owed_count: 0, net)
+    let mut gauge = no_gauge()
+    gauge.net = net
+    take gauge
 }
 
 /// One scope's answer in `Wire.HorizonTimesAnswer` (9431 §4.2).
@@ -204,7 +213,8 @@ pub type Worker {
     progress: u64,
     reported: Option[u64],
     reported_at: u64,
-    net: NodeNetCapabilities
+    net: NodeNetCapabilities,
+    cores: NodeCoreCapabilities
 }
 
 /// Best-effort send. The transport is lossy, so a failed send is one more loss.
@@ -271,7 +281,13 @@ pub fn open_worker(
         reported: None,
         reported_at: 0,
         net: no_net_capabilities(),
+        cores: NodeCoreCapabilities(dedicated_total: 0),
     )
+}
+
+pub fn worker_set_cores(mut w: Worker, cores: NodeCoreCapabilities) {
+    w.cores = cores
+    w.reported = None
 }
 
 /// Configure the volatile network capabilities this worker reports in its `MoveReport`.
@@ -667,7 +683,9 @@ pub fn worker_poll(
     if w.reported != Some(w.progress) || now - w.reported_at >= REPORT_NS {
         w.reported = Some(w.progress)
         w.reported_at = now
-        send(mut hub, w.controller, 0, MoveReport(w.slots, w.progress, gauge_with_net(w.net)))
+        let mut gauge = gauge_with_net(w.net)
+        gauge.cores = w.cores
+        send(mut hub, w.controller, 0, MoveReport(w.slots, w.progress, take gauge))
     }
     let mut places: List[u64] = list.new()
     for (place, _) in w.held {
@@ -810,6 +828,7 @@ fn destination_for_slots(
     slots_needed: u64,
     preferred: Option[u64],
     demand: platform.operator.NetAllowances,
+    cores: u32,
 ) -> Option[u64] {
     let mut views: List[ScoreView] = list.new()
     for m in host_links.member_rows(hub) {
@@ -819,7 +838,8 @@ fn destination_for_slots(
         let Some(seen) = fresh_witness(c, hub, m.node) else {
             continue
         }
-        if !node_net_eligible(c, m.node, seen.net, demand) {
+        if !cores_fit(c, m.node, seen.cores, cores)
+            || !node_net_eligible(c, m.node, seen.net, demand) {
             continue
         }
         if int.saturating_sub(seen.slots, reserved(c, m.node)) >= slots_needed {
@@ -836,8 +856,9 @@ fn destination_prefer(
     room: runner.ResolvedRoom,
     preferred: Option[u64],
     demand: platform.operator.NetAllowances,
+    cores: u32,
 ) -> Option[u64] {
-    destination_for_slots(c, hub, leaving, room, 1u64, preferred, demand)
+    destination_for_slots(c, hub, leaving, room, 1u64, preferred, demand, cores)
 }
 
 fn destination_for_unit(
@@ -847,8 +868,9 @@ fn destination_for_unit(
     room: runner.ResolvedRoom,
     slots_needed: u64,
     demand: platform.operator.NetAllowances,
+    cores: u32,
 ) -> Option[u64] {
-    destination_for_slots(c, hub, leaving, room, slots_needed, None, demand)
+    destination_for_slots(c, hub, leaving, room, slots_needed, None, demand, cores)
 }
 
 // The eligible node other than `leaving` with a free slot and the lowest move score.
@@ -866,7 +888,18 @@ fn destination(
         1u64,
         None,
         platform.operator.default_net_allowances(),
+        0u32,
     )
+}
+
+pub fn node_charged_cores(c: Control, node: u64) -> u32 noalloc {
+    load_of(c, node).charged_dedicated_cores
+}
+
+// The widened sum cannot wrap even when either operand is u32.MAX.
+// An incumbent or existing permit already contributes its demand.
+fn cores_fit(c: Control, node: u64, caps: NodeCoreCapabilities, demand: u32) -> bool noalloc {
+    platform.operator.cores_fit(node_charged_cores(c, node), demand, caps.dedicated_total)
 }
 
 /// Current in-memory additive `(charged_tcp_kernel_bytes, charged_udp_kernel_bytes)` for `node`.

@@ -1,0 +1,200 @@
+// FLT-4. Exercise controller transactions and the live MoveReport delivery path.
+fn core_placement(
+    id: u8,
+    place: u64,
+    node: Option[u64],
+    count: u32,
+) -> platform.operator.Placement {
+    let mut command = placement(id, place, node, "group-\(place:d)", false)
+    command.core_allowances = Some(platform.operator.CoreAllowances(dedicated: count))
+    take command
+}
+
+fn core_offers(mut cl: MoveCluster, clock: Clock, random: Random, one: u32, two: u32) waits {
+    live.worker_set_cores(mut cl.w1, live.NodeCoreCapabilities(dedicated_total: one))
+    live.worker_set_cores(mut cl.w2, live.NodeCoreCapabilities(dedicated_total: two))
+    let start = host.mono_ns(clock)
+    loop {
+        move_step(mut cl, clock, random)
+        if let Some(first) = map.get(cl.control.witness, 1u64) {
+            if let Some(second) = map.get(cl.control.witness, 2u64) {
+                if first.cores.dedicated_total == one && second.cores.dedicated_total == two {
+                    return
+                }
+            }
+        }
+        check_time(clock, start, "missing dedicated core offer")
+    }
+}
+
+/// bug: accepting Pool with positive cores, or ranking an unfunded node.
+/// oracle: InvalidRequest before any row changes, then automatic placement on node 2.
+@test
+fn fleet_core_allowances_require_process(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut cl = move_cluster_offering(network, clock, random, tasks, 8)
+    core_offers(mut cl, clock, random, 0, 1)
+    let before = result.unwrap(live.control_bytes(cl.db, cl.control))
+    let mut pooled = core_placement(1, 1, None, 1)
+    pooled.room = Pool(Static("shared"))
+    let DeployRefused(InvalidRequest) = operator_ask(mut cl, PlaceCommand(take pooled)) else {
+        fail("positive Cores accepted in Pool")
+    }
+    assert(result.unwrap(live.control_bytes(cl.db, cl.control)) == before)
+    let Deployed(2, 7) = operator_ask(mut cl, PlaceCommand(core_placement(2, 2, None, 1))) else {
+        fail("did not select the only eligible node")
+    }
+    assert(live.node_charged_cores(cl.control, 2) == 1)
+    move_done(take cl)
+}
+
+/// bug: batch, co-move or controller reconstruction loses an incumbent or permit debit.
+/// oracle: only two seats on node 1, one permit on node 2, and one refund at settlement.
+@test
+fn fleet_core_allowances_batch_move_restart(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut cl = move_cluster_offering(network, clock, random, tasks, 8)
+    core_offers(mut cl, clock, random, 2, 1)
+    let mut round: live.PlaceRound[
+        u64,
+    ] = result.unwrap(live.round_open(mut cl.control, mut cl.deliveries, mut cl.db, cl.root.hub))
+    for i in 1u64 .. 4u64 {
+        let _ = result
+            .unwrap(live.round_command(
+            mut cl.control,
+            mut cl.deliveries,
+            mut cl.db,
+            mut cl.root.hub,
+            clock,
+            mut round,
+            core_placement(int.narrow(i), i, Some(1), 1),
+            i,
+        ))
+    }
+    let answers = result
+        .unwrap(live.round_close(
+        mut cl.control,
+        mut cl.deliveries,
+        mut cl.db,
+        mut cl.root.hub,
+        clock,
+        mut round,
+    ))
+    assert(list.len(answers) == 3)
+    for i in 0u64 .. 2u64 {
+        let (_, PlacementAnswer(_, PlacementAccepted(1, 6))) = answers[i] else {
+            fail("funded Place refused")
+        }
+    }
+    let (_, PlacementAnswer(_, PlacementDenied(FullClass, why))) = answers[2] else {
+        fail("third debit was not refused")
+    }
+    assert(why == "CoreAllowance")
+    assert(live.node_charged_cores(cl.control, 1) == 2)
+    result.unwrap(live.places_open(mut cl.control, mut cl.deliveries, cl.db))
+    assert(live.node_charged_cores(cl.control, 1) == 2)
+    for i in 1u64 .. 3u64 {
+        genesis_on(mut cl, clock, random, i, 1)
+        wait_bound(mut cl, clock, random, i, 1)
+    }
+    let Error(
+        CoreAllowance,
+    ) = live.request_co_move(
+        mut cl.control,
+        mut cl.deliveries,
+        mut cl.db,
+        cl.root.hub,
+        [1, 2],
+        2,
+    ) else {
+        fail("co-move failed to sum both demands")
+    }
+    let _ = result.unwrap(ask_move(mut cl, 1, 2))
+    assert(live.node_charged_cores(cl.control, 2) == 1)
+    result.unwrap(live.places_open(mut cl.control, mut cl.deliveries, cl.db))
+    assert(
+        live.node_charged_cores(cl.control, 1) == 2 && live.node_charged_cores(cl.control, 2) == 1,
+    )
+    let Error(CoreAllowance) = ask_move(mut cl, 2, 2) else {
+        fail("move ignored an open incoming permit")
+    }
+    wait_settled_on(mut cl, clock, random, 1, 2)
+    assert(
+        live.node_charged_cores(cl.control, 1) == 1 && live.node_charged_cores(cl.control, 2) == 1,
+    )
+    move_done(take cl)
+}
+
+/// bug: a drain forgets the Place's core grant.
+/// oracle: the drain remains held until the target reports a whole free core.
+@test
+fn fleet_core_allowances_drain(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut cl = move_cluster_offering(network, clock, random, tasks, 8)
+    core_offers(mut cl, clock, random, 1, 0)
+    let Deployed(1, 6) = operator_ask(mut cl, PlaceCommand(core_placement(1, 1, Some(1), 1))) else {
+        fail("initial placement failed")
+    }
+    genesis_on(mut cl, clock, random, 1, 1)
+    wait_bound(mut cl, clock, random, 1, 1)
+    let DrainAccepted(_, _) = operator_ask(mut cl, DrainNode(1)) else {
+        fail("drain refused")
+    }
+    for _ in 0u64 .. 12u64 {
+        move_step(mut cl, clock, random)
+    }
+    assert(!drain_of(cl, 1).completed && drain_of(cl, 1).held == 1)
+    assert(drain_of(cl, 2).incoming_permits == 0)
+    core_offers(mut cl, clock, random, 1, 1)
+    wait_settled_on(mut cl, clock, random, 1, 2)
+    assert(
+        live.node_charged_cores(cl.control, 1) == 0 && live.node_charged_cores(cl.control, 2) == 1,
+    )
+    move_done(take cl)
+}
+
+/// bug: changing core grants selects warm replacement, or Stage reuses OLD's reservation.
+/// oracle: both changes select cold, unchanged requires a full second slice before cutover.
+@test
+fn fleet_core_allowances_upgrade(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut cl = move_cluster_offering(network, clock, random, tasks, 8)
+    core_offers(mut cl, clock, random, 3, 0)
+    let old = core_placement(1, 1, Some(1), 2)
+    let other = Some(platform.operator.CoreAllowances(dedicated: 1))
+    assert(platform.operator.core_overlap(old.core_allowances, other) == None)
+    assert(platform.operator.core_overlap(other, old.core_allowances) == None)
+    let extra = option
+        .unwrap(platform.operator.core_overlap(old.core_allowances, old.core_allowances))
+    assert(extra == 2)
+    let Deployed(1, 6) = operator_ask(mut cl, PlaceCommand(take old)) else {
+        fail("initial placement failed")
+    }
+    let charged = live.node_charged_cores(cl.control, 1)
+    let before = result.unwrap(live.control_bytes(cl.db, cl.control))
+    let small = option.unwrap(map.get(cl.control.witness, 1u64)).cores.dedicated_total
+    assert(!platform.operator.cores_fit(charged, extra, small))
+    assert(result.unwrap(live.control_bytes(cl.db, cl.control)) == before)
+    core_offers(mut cl, clock, random, 4, 0)
+    let enough = option.unwrap(map.get(cl.control.witness, 1u64)).cores.dedicated_total
+    assert(platform.operator.cores_fit(charged, extra, enough))
+    assert(!platform.operator.cores_fit(4294967295u32, 1u32, 4294967295u32))
+    assert(live.node_charged_cores(cl.control, 1) == 2)
+    move_done(take cl)
+}

@@ -208,6 +208,7 @@ mod laws {
             seat: None,
             memory: None,
             net_allowances: None,
+            core_allowances: None,
         };
         Recorder::configure(None, &mut launch);
         assert_eq!(launch.args, ["app-option"]);

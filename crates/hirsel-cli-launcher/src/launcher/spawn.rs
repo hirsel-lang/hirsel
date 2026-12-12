@@ -382,6 +382,7 @@ pub(super) fn spawn_store_control(
 #[expect(clippy::too_many_arguments, reason = "child launch context")]
 pub(super) fn spawn_child(
     protected: &hirsel_rt_host::os::launcher_paths::LauncherPaths,
+    core_settings: Option<&Path>,
     poll: &Readiness,
     cgroup_root: Option<&Path>,
     state: &Path,
@@ -504,6 +505,7 @@ pub(super) fn spawn_child(
         && launch.assembly == super::CERTS_ASSEMBLY
         && launch.recording.is_none();
     image.services.designate(&mut command)?;
+    super::cores_settings::designate(&mut command, core_settings, image.services.cores);
     if let Some(service) = &image.services.places
         && !service.called.is_empty()
         && matches!(&launch.mode, Mode::Serving(_, serve) if matches!(serve.room, super::session::ServingRoom::Required(_)))

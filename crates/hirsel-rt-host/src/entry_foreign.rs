@@ -96,9 +96,15 @@ unsafe fn run_os_foreign<const UNITS: bool>(
             )
         };
         if pooled {
+            let mut dedicated = input.dedicated_config();
+            let placement = match input.core_placement(&mut dedicated) {
+                Ok(plan) => plan,
+                Err(status) => return status,
+            };
             units::launch::launch_foreign(
                 input.workers,
-                input.dedicated_config(),
+                dedicated,
+                placement,
                 input.root_limit,
                 input.stderr_fd,
                 &plan,

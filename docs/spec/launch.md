@@ -1490,7 +1490,10 @@ Rules:
    serving Runner commits the activation on its current Store writer. Dev then orders
    Publish through the Catalog and selects NEW when the Runner acknowledges it. OLD's
    code stays pinned while its sessions drain. A Stage refusal before the activation
-   leaves OLD serving. A change of Room, grants or schema uses the cold path.
+   leaves OLD serving. A change of Room, grants (including `CoreAllowances`) or
+   schema uses the cold path. A process replacement with unchanged positive
+   `dedicated` needs a second lease before NEW starts, as described under
+   [Dedicated cores](#dedicated-cores).
 
    For a cold swap, send OLD SIGTERM, poll at [`host.dev.poll`](../launch-settings.md#host-dev-poll)
    for up to [`host.dev.stop_grace`](../launch-settings.md#host-dev-stop-grace), send SIGKILL, and reap it. Then install NEW
@@ -2891,7 +2894,7 @@ peer return the secret bytes to the child. Births of every class in one named po
 or in one partition of a `ScopedPool` class, share a PID, memory and seed exposure, side
 channels and crash fate; preview names the pool, the partition bound and the host's
 `host.places.pack_processes` pack hosts, shared by every pool. Process-owning grants
-(Foreign, Exec, Stdin, Env, Compiler, Loader, unrouted UDP or Unix sockets, and
+(Foreign, Exec, Stdin, Env, Compiler, Loader, unrouted UDP or Unix sockets, positive `CoreAllowances.dedicated`, and
 `NetAllowances` with `busy_poll_us > 0` or `hw_timestamps: true`) force
 `Room::Process` and cause preview to refuse an explicit `Room::Pool(name)` or
 `Room::ScopedPool`. Preview reports the host enclosure warning.
@@ -2936,6 +2939,33 @@ remains a dedicated process.
   make a hard edge unavailable.
 Laws `platform_affinity_refuses_impossible_same_pack_host_at_preview` and
 `platform_affinity_refuses_incompatible_start_and_move_accept`.
+
+#### Dedicated cores
+
+A Place or class declares `CoreAllowances { dedicated: u32 }`, default zero.
+Deploy preview shows `cores: N`. Changing the allowance requires a new operator
+decision. A class template may request at most the approved count (CAP-7).
+A positive count requires `Room::Process` even when the template uses fewer cores.
+An explicit pool or scoped pool is refused.
+
+The launcher plans the host's whole physical cores once from its allowed CPUs.
+Each process receives a disjoint lease and the remaining general pool. On Linux
+the pool excludes every dedicated core's SMT siblings. The launcher retains the
+lease through child exit and releases it on reap or failed start. A warm
+replacement reserves a full second allowance while OLD serves. If it cannot
+reserve that many cores it refuses before cutover and OLD keeps its lease.
+A changed allowance takes the cold path, releasing OLD before NEW starts.
+A Fleet assignment keeps its approved debit until removal. A change requires
+a new placement, and a Fleet class must have no outstanding births before
+replacing its allowance, as for a change of Room.
+
+The private child argument `--hirsel-cores=N`<!-- doc-ref: external --> agrees with the image's
+`--grant Cores=N`. Only the count enters launch metadata. The per-child
+`HIRSEL_CORES_SETTINGS` file supplies `spin_us`, dedicated CPUs and pool CPUs.
+These host choices never enter a tape. Zero grants and replay bypass placement.
+An impossible cpuset, an empty general pool or a Linux shard affinity failure
+refuses start before user code (exit 103). Darwin retains exclusive slots
+without affinity.
 
 #### Network allowances
 

@@ -84,6 +84,13 @@ fn process_only_grants_select_a_dedicated_process() {
             "{kind:?} granted parameter"
         );
     }
+    let mut cores = plan(&[Cores], &[Cores]);
+    assert_eq!(serving_executor(true, &cores), ServingExecutor::Packed);
+    cores.parameters[0].binding = LaunchBinding::Cores(Some(1));
+    assert_eq!(
+        serving_executor(true, &cores),
+        ServingExecutor::Dedicated("Cores")
+    );
     let mut network = plan(&[Net], &[Net]);
     for (rule, reason) in [
         ("UnixConnect peer service.sock", "UnixConnect"),

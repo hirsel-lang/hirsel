@@ -311,6 +311,8 @@ pub fn run(
             Ok(root)
         },
     )?;
+    let cores = file.as_ref().and_then(|host| host.cores.as_ref());
+    launcher.supervisor.cores = super::cores_settings::Leases::new(cores)?;
     launcher.supervisor.retired_code_bytes = policy.retired_code_bytes;
     launcher.supervisor.pack_slots =
         super::supervision::PackSlots::new(policy.place_pack_processes);

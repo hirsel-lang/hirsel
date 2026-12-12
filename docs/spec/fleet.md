@@ -667,6 +667,23 @@ can request local founder placement, which also verifies its Catalog attestation
   `fleet_move_vetoes_splitting_hard_affinity_pair_before_cut`,
   `fleet_co_move_and_drain_keep_hard_affinity_pair_colocated`, and
   `fleet_prefer_same_host_prefers_anchor_and_degrades_gracefully`.
+- **Whole-core admission.** Each live Place row persists `CoreAllowances { dedicated: u32 }`
+  (default zero). Positive demand requires `Room::Process`. Fleet refuses
+  `Room::Pool` with `InvalidRequest` before assigning the Place. Each incarnation's
+  `MoveReport` includes `NodeCoreCapabilities { dedicated_total: u32 }` from
+  `host.cores.dedicated`.
+  - `places_open` reconstructs each node's `charged_dedicated_cores` from live
+    incumbents and open incoming permits. A Place counts once per distinct node.
+    Each Place-row commit updates the counter before the next admission in a batch.
+  - A node must satisfy `charged_dedicated_cores + demand.dedicated <= dedicated_total`.
+    A pinned shortfall returns `PlacementDenied(FullClass, "CoreAllowance")`.
+    Automatic placement, moves, recovery and drain skip ineligible nodes. A co-move
+    must fit its aggregate incoming demand. Drain stays held until a target qualifies.
+  - A changed allowance requires a cold upgrade. With unchanged demand D, the
+    [launcher](launch.md#dedicated-cores) reserves D additional cores before
+    staging NEW. A shortfall leaves OLD serving.
+  Laws `fleet_core_allowances_require_process`, `fleet_core_allowances_batch_move_restart`,
+  `fleet_core_allowances_upgrade` and `fleet_core_allowances_drain`.
 - **Network allowances and capabilities.** Because [NET-1a](net.md#net-1a-socket-option-allowance-timestamp-and-info-contract)
   refuses rather than clamps socket options and allowances, a Place or Place class may
   declare `NetAllowances { tcp_kernel_bytes: u64, udp_kernel_bytes: u64, busy_poll_us: u32,

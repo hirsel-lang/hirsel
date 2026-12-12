@@ -113,6 +113,9 @@ fn serving_executor(place: bool, plan: &hirsel_core_net::LaunchPlan) -> ServingE
     if !place {
         return ServingExecutor::Dedicated("Program");
     }
+    if crate::native_entry::launch_config::cores(&plan.parameters).is_some_and(|n| n > 0) {
+        return ServingExecutor::Dedicated("Cores");
+    }
     for kind in [Exec, Foreign, Stdin, Env, Compiler, Loader] {
         if plan.has_kind(kind) {
             return ServingExecutor::Dedicated(hirsel_core_ids::launch::GRANT_NAMES[kind as usize]);

@@ -360,6 +360,7 @@ fn children_inherit_only_their_allowlist() {
         seat: None,
         memory: None,
         net_allowances: None,
+        core_allowances: None,
     }));
     rig.until(|e| ended(e, &control));
     let mut store_control_seen = names(&fs::read(control_dir.join("names")).unwrap());

@@ -76,6 +76,7 @@ fn fork_dispatch_unsupported_before_any_offer() {
         seat: None,
         memory: None,
         net_allowances: None,
+        core_allowances: None,
     }));
     assert_eq!(
         started,

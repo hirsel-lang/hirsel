@@ -163,6 +163,7 @@ fn stack_rollback_revision_end_to_end_without_manifest() {
         pitr_days: None,
         affinity: None,
         net_allowances: None,
+        core_allowances: None,
         desired: vec![],
     };
 

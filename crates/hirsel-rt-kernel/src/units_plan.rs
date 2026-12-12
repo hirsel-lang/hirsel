@@ -100,13 +100,31 @@ pub fn select_core_plan_with(
                 override_plan.pool_cpus.len()
             ));
         }
+        let pool: std::collections::BTreeSet<_> = override_plan.pool_cpus.iter().copied().collect();
+        if pool.len() != override_plan.pool_cpus.len()
+            || pool.iter().any(|cpu| !allowed_cpus.contains(cpu))
+        {
+            return Err("invalid or unavailable launcher pool CPU".into());
+        }
         if affinity {
+            if override_plan.dedicated_cpus.contains(&None) {
+                return Err("launcher omitted a dedicated CPU".into());
+            }
             let mut seen = std::collections::BTreeSet::new();
             for cpu in override_plan.dedicated_cpus.iter().flatten() {
+                if !allowed_cpus.contains(cpu) {
+                    return Err("dedicated CPU outside child cpuset".into());
+                }
                 if !seen.insert(*cpu) {
                     return Err(format!(
                         "dedicated cores ({dedicated_cores} requested): duplicate dedicated CPU {cpu} in launcher core plan"
                     ));
+                }
+                if siblings_of(*cpu)
+                    .iter()
+                    .any(|s| *s != *cpu && (seen.contains(s) || pool.contains(s)))
+                {
+                    return Err("launcher CPU plan overlaps SMT siblings".into());
                 }
                 if override_plan.pool_cpus.contains(cpu) {
                     return Err(format!(
@@ -114,6 +132,10 @@ pub fn select_core_plan_with(
                     ));
                 }
             }
+        } else if override_plan.dedicated_cpus.iter().any(Option::is_some)
+            || dedicated_cores > allowed_cpus.len().saturating_sub(pool.len())
+        {
+            return Err("invalid unpinned launcher core plan".into());
         }
         return Ok(override_plan);
     }

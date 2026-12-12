@@ -58,6 +58,9 @@ pub struct PlacesService {
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Services {
     pub resolver: resolver::Ceiling,
+    /// Entry grant embedded in this executable. Placement is assigned at launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cores: Option<u32>,
     pub compiler: bool,
     /// The run's `places` stream, present for link acceptance or Places grants.
     #[serde(default, skip_serializing_if = "Option::is_none")]

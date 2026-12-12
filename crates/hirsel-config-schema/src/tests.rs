@@ -765,3 +765,15 @@ fn compute_wire_bytes_defaults_and_bounds() {
         );
     }
 }
+
+#[test]
+fn host_cores_defaults_and_pure_park() {
+    for (fields, expected) in [("", (0, 50)), ("dedicated: 3, spin_us: 0", (3, 0))] {
+        let text = format!("host_v1.Host(cores: Some(CoresSettings({fields})))");
+        let settings = host_v1::Host::read(text.as_bytes(), Limits::default())
+            .unwrap()
+            .cores
+            .unwrap();
+        assert_eq!((settings.dedicated, settings.spin_us), expected);
+    }
+}

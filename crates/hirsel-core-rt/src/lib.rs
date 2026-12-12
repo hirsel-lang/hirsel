@@ -118,6 +118,8 @@ mod schedule_tests;
 mod sim_world_host_tests;
 
 #[cfg(test)]
+mod entry_cores_tests;
+#[cfg(test)]
 mod entry_tests;
 #[cfg(test)]
 mod host_file_tests;

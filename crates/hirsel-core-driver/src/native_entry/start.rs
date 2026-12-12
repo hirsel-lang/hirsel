@@ -190,13 +190,7 @@ pub(super) fn emit(
         None => f.constant(0),
     };
     let foreign_pins_len = f.constant(plan.foreign_pins.len() as u64);
-    let cores = plan
-        .parameters
-        .iter()
-        .find_map(|parameter| match parameter.binding {
-            hirsel_core_net::LaunchBinding::Cores(count) => count,
-            _ => None,
-        });
+    let cores = super::launch_config::cores(plan.parameters);
     for (offset, value) in [
         (
             abi::OS_CONFIG_CORES,

@@ -124,6 +124,7 @@ fn class_fill_checks_a_scoped_birth_owner(c: Clock, rnd: Random) -> Result[(), (
         retire: Keep,
         origin: None,
         net_allowances: None,
+        core_allowances: None,
     )
     approve_class_image(mut r, line, harness_class_image(image()))
     let hub_store = store.StoreId(hi: 7u64, lo: 9u64)
@@ -301,5 +302,145 @@ fn class_net_allowances_forces_process_displays_preview_and_holds_on_change(
         list.len(diff.added) == 1u64 && list.len(diff.dropped) == 1u64,
         "changing NetAllowances did not hold for operator approval",
     )
+    Ok(())
+}
+
+/// bug: a child acquires more cores than approved, shares a process, or silently changes its ceiling.
+/// oracle: numeric narrowing succeeds, preview shows the count, and any increase needs a decision.
+@test
+fn class_core_allowances_ceiling_room_and_approval(c: Clock, rnd: Random) -> Result[(), ()] waits {
+    let mut line = repos_class()
+    line.core_allowances = Some(operator.CoreAllowances(dedicated: 2))
+    line.ceiling = [operator.CeilingBinding(kind: Cores, parameter: None, values: ["2"])]
+    assert(option.is_none(class_refusal([clone(line)], list.new())))
+    let Process = class_room(clone(line), "ci", "hub") else {
+        fail("positive Cores did not select Process")
+    }
+    assert(string.contains(class_line(clone(line), "ci", "hub", 4u64), "cores: 2"))
+    assert(option
+        .is_none(unapproved_binding(line.ceiling, [bound(Cores, 0, "cores", ["1"], None)])))
+    assert(option
+        .is_some(unapproved_binding(line.ceiling, [bound(Cores, 0, "cores", ["10"], None)])))
+    let mut shared = clone(line)
+    shared.room = Some(Pool("shared"))
+    assert(option.is_some(class_refusal([clone(shared)], list.new())))
+    shared.room = Some(ScopedPool(max_pools: 2u32))
+    assert(option.is_some(class_refusal([take shared], list.new())))
+    let mut r = rig(c, rnd, 4u64)
+    add(mut r, "hub", "ci")
+    let _ = must(class_approve(mut r.h, repos(), approved_line(clone(line))), "approve")
+    let live = must(live_classes(r.h, "hub"), "live classes")
+    line.core_allowances = Some(operator.CoreAllowances(dedicated: 3))
+    line.ceiling = [operator.CeilingBinding(kind: Cores, parameter: None, values: ["3"])]
+    let wants = class_room_wants(true, live, "ci", "hub", [clone(line)])
+    assert(list.len(wants) == 1)
+    let (_, Vacant) = wants[0] else {
+        fail("a Fleet class changed a live placement debit")
+    }
+    assert(list.len(class_room_wants(false, live, "ci", "hub", [clone(line)])) == 0)
+    let (diff, _) = must(class_changes(r.h, "hub", live, "ci", [take line]), "class changes")
+    assert(list.len(diff.added) == 1u64 && list.len(diff.dropped) == 1u64)
+    Ok(())
+}
+
+fn approved_cores_image(mut r: Rig, count: u32, revision: u8) waits {
+    let mut line = repos_class()
+    line.core_allowances = Some(operator.CoreAllowances(dedicated: count))
+    line.ceiling = [operator.CeilingBinding(kind: Cores, parameter: None, values: ["\(count:d)"])]
+    let mut built = harness_class_image(bytes_of(32u64, revision))
+    built.executor = Dedicated("Cores")
+    built.selection.revision.lo = int.widen(revision)
+    approve_class_image(mut r, approved_line(line), take built)
+}
+
+/// bug: a class rollout cuts OLD without extra capacity or shares a changed grant.
+/// oracle: no outgoing request on shortfall, a cold Stop on change, a separate prepare when funded.
+@test
+fn class_core_allowances_stage_reserves_headroom(c: Clock, rnd: Random) -> Result[(), ()] waits {
+    let mut r = rig(c, rnd, 4u64)
+    add(mut r, "hub", "ci")
+    set_dedicated_total(mut r.h, 3)
+    approved_cores_image(mut r, 2, 1)
+    let _ = fill_fixed_child(mut r, PLACE_R1, "r-1", "seed-a")
+    let old = start_child(mut r, PLACE_R1)
+    answer_opened(mut r, PLACE_R1, 1)
+    approved_cores_image(mut r, 2, 2)
+    let mut out: List[launcher.Request] = list.new()
+    roll_class_child(mut r.h, PLACE_R1, None, mut out)
+    assert(list.len(out) == 0 && serves_ready(r.h, PLACE_R1, 1))
+    approved_cores_image(mut r, 1, 3)
+    roll_class_child(mut r.h, PLACE_R1, None, mut out)
+    assert(list.len(out) == 1)
+    let Stop(stopped) = view out[0] else {
+        fail("changed cores did not force a cold install")
+    }
+    assert(launcher.same_child(stopped, old))
+    approved_cores_image(mut r, 2, 4)
+    set_dedicated_total(mut r.h, 4)
+    let mut warm: List[launcher.Request] = list.new()
+    roll_class_child(mut r.h, PLACE_R1, None, mut warm)
+    assert(list.len(warm) > 0 && option.is_some(prep_of(r.h, PLACE_R1)))
+    let Error(Denied(why)) = stage_cores(r.h, 1) else {
+        fail("Preparing did not reserve the second slice")
+    }
+    assert(why == "CoreAllowance")
+    unplug(mut r)
+    Ok(())
+}
+
+/// bug: Begin rejects a reviewed core change as a group binding or overlaps OLD's lease.
+/// oracle: the decision names both counts and NEW starts only on OLD's End.
+@test
+fn root_core_allowances_change_waits_for_reap(c: Clock, rnd: Random) -> Result[(), ()] waits {
+    let mut r = rig(c, rnd, 4u64)
+    add(mut r, "g", "t")
+    op_wake(mut r, "g")
+    answer_opened(mut r, "g", 1u64)
+    let old = last(r, "g")
+    set_dedicated_total(mut r.h, 2)
+    r.conns += 1u64
+    let conn = r.conns
+    let id = request_id(conn)
+    let mut spec = fixture_policy(r, "g")
+    spec.core_allowances = Some(operator.CoreAllowances(dedicated: 2))
+    let target = original_subject(r, id, "g")
+    send(
+        mut r,
+        conn,
+        BeginAsk(
+            clone(id),
+            take target,
+            ungated(AttestedInput(image_two())),
+            list.new(),
+            list.new(),
+            take spec,
+            false,
+        ),
+    )
+    let a = option.unwrap(attempt_of(option.unwrap(phase_on(r, conn))))
+    let mut summary = summary_of(1, 1, launcher.no_grants())
+    summary.dedicated = Some("Cores")
+    summary.bindings = [bound(Cores, 0, "cores", ["2"], None)]
+    feed(mut r, [Admitted(a, image_two(), clone(summary), "")])
+    let Some(AwaitDecision(shown)) = status_of(mut r, id) else {
+        fail("no core grant decision")
+    }
+    assert(list.contains(shown.grants.added, "cores: 2"))
+    assert(list.contains(shown.grants.dropped, "cores: 0"))
+    let _ = decide_with(mut r, id, take shown, Approve(runner.fate.none()))
+    let again = r.a
+    feed(mut r, [Admitted(again, image_two(), take summary, "")])
+    assembled_new(mut r)
+    held_to_export(mut r, old, preview_answer(image_two(), release_two()))
+    let go = export_to_import(mut r, old)
+    assert(list.len(go) == 1 && command_kind(go[0]) == 2)
+    pump(mut r, take go)
+    answer(mut r, old, CutInstalled(2, true))
+    assert(launches(r, "g") == 1)
+    finish(mut r, old, Code(0), Some(None))
+    assert(launches(r, "g") == 2)
+    let installed = option.unwrap(result.unwrap(group_row(r.h, "g")))
+    assert(operator.dedicated(installed.core_allowances) == 2)
+    unplug(mut r)
     Ok(())
 }

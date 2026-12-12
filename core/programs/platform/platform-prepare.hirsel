@@ -54,6 +54,36 @@ fn prepare(
     )
 }
 
+// Count the incumbent and any second generation already reserved by a
+// Preparing or Pending deploy. The launcher owns the physical leases through
+// reap, including starts or exits that the catalog has not heard about yet.
+fn stage_cores(h: Host, demand: u32) -> Result[(), Refused] waits {
+    if demand == 0u32 {
+        return Ok(())
+    }
+    let mut charged = 0u32
+    let total = h.policy.dedicated_total
+    for (name, state) in h.vol {
+        let serving = option.is_some(state.run)
+        let staging = option.is_some(state.prep) || option.is_some(state.cut)
+        if !serving && !staging {
+            continue
+        }
+        let row = group_row(h, name)? ?=> |_| Unknown
+        let count = operator.dedicated(row.core_allowances)
+        if serving {
+            charged = int.saturating_add(charged, count)
+        }
+        if staging {
+            charged = int.saturating_add(charged, count)
+        }
+    }
+    if !operator.cores_fit(charged, demand, total) {
+        return Error(Denied("CoreAllowance"))
+    }
+    Ok(())
+}
+
 fn prepare_release(
     mut h: Host,
     name: String,
@@ -96,6 +126,20 @@ fn prepare_release(
         None => None,
     }
     let serving = run_gen(h, name)
+    let next_count = match view request {
+        Some((d, _)) => release_cores(h, Some(clone(d)), g)?,
+        None => operator.dedicated(g.core_allowances),
+    }
+    if next_count != operator.dedicated(g.core_allowances) {
+        if option.is_some(group_place(h, name)?) {
+            return Error(Denied("a changed core allowance requires a new Fleet placement"))
+        }
+        if next_count > h.policy.dedicated_total {
+            return Error(Denied("CoreAllowance"))
+        }
+    } else if option.is_some(serving) {
+        stage_cores(h, next_count)?
+    }
     let v = vol_read(h, name)
     if map.contains(h.captures, name)
         || option.is_some(g.capture_gen)
@@ -1352,6 +1396,7 @@ fn prep_pending(
         prep_fail(mut h, name, take p, "missing deploy record", true, mut out)
         return
     }
+    let mut cold = false
     if let Some(request) = deploying.request {
         let Ok(Some(requested)) = request_row(h, request) else {
             prep_fail(mut h, name, take p, "missing request record", true, mut out)
@@ -1369,6 +1414,12 @@ fn prep_pending(
             )
             return
         }
+        let Ok(Some(installed)) = group_row(h, name) else {
+            prep_fail(mut h, name, take p, "missing group", true, mut out)
+            return
+        }
+        cold = requested_cores(requested.begin, installed)
+            != operator.dedicated(installed.core_allowances)
         if prepared_needs_decision(requested, p.preview) {
             let mut held_prep = take p
             held_prep.holding = true
@@ -1524,6 +1575,7 @@ fn prep_pending(
     }
     let cut = Cut(
         control: p.control,
+        cold: cold,
         attempt: p.attempt,
         incarnation: g.incarnation,
         old: p.old,
@@ -1561,7 +1613,7 @@ fn prep_pending(
         clone(p.recipe),
         launch_generation(p.assets),
     )
-    if p.control {
+    if p.control || cold {
         list.push(mut out, take cutover)
         return
     }

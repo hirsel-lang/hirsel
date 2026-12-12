@@ -35,8 +35,13 @@ pub(super) fn class_json(
         .as_ref()
         .is_some_and(|n| n.busy_poll_us > 0 || n.hw_timestamps);
     let owner = if tenant.is_empty() { app } else { tenant };
-    let process =
-        process_owned || net_forces_process || matches!(class.room, Some(ClassRoom::Process));
+    let process = process_owned
+        || class
+            .core_allowances
+            .as_ref()
+            .is_some_and(|c| c.dedicated > 0)
+        || net_forces_process
+        || matches!(class.room, Some(ClassRoom::Process));
     const SHARED: &str = "share a PID, memory and seed exposure, side channels and crash fate";
     let mut warnings = Vec::new();
     if process_owned {
@@ -104,6 +109,9 @@ pub(super) fn class_json(
     }
     if let Some(ClassOrigin::Suffix(name)) = &class.origin {
         shown["origin"] = json!(name);
+    }
+    if let Some(cores) = &class.core_allowances {
+        shown["cores"] = json!(cores.dedicated);
     }
     if let Some(net) = &class.net_allowances {
         let mut net_obj = serde_json::Map::new();
@@ -257,7 +265,7 @@ mod tests {
 
     #[test]
     fn class_json_forces_process_and_renders_non_default_net_allowances() {
-        let class = ClassLine {
+        let mut class = ClassLine {
             param: "workers".into(),
             code: Code::Pinned([0xaa; 32]),
             ceiling: Vec::new(),
@@ -268,6 +276,7 @@ mod tests {
             fork: None,
             origin: None,
             asset_bytes: 0,
+            core_allowances: None,
             net_allowances: Some(NetAllowances {
                 tcp_kernel_bytes: 64 * 1024 * 1024,
                 udp_kernel_bytes: 16 * 1024 * 1024,
@@ -286,5 +295,10 @@ mod tests {
                 "hw_timestamps": true,
             })
         );
+        class.net_allowances = None;
+        class.core_allowances = Some(crate::operator::CoreAllowances { dedicated: 2 });
+        let shown = class_json(&class, "acme", "hub", false);
+        assert_eq!(shown["room"], "Process");
+        assert_eq!(shown["cores"], 2);
     }
 }

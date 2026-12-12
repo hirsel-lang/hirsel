@@ -135,10 +135,11 @@ impl<I: super::Images> super::Launcher<I> {
             crate::host::host_memory_capacity_bytes().to_string(),
         ));
         match settings.mode {
-            CatalogMode::Service => {}
+            CatalogMode::Service => args.push(OsString::from("-")),
             CatalogMode::Development => args.push(OsString::from("development")),
             CatalogMode::PackageDev => args.push(OsString::from("package-dev")),
         }
+        args.push(OsString::from(policy.dedicated_total.to_string()));
         crate::host::wsl_storage::create_store_dir_all(&state.join("catalog"))?;
         self.bootstrap = Some(Bootstrap::new(
             program,

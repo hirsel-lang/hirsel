@@ -863,6 +863,7 @@ fn joined_host_retries_enroll_after_a_read_timeout() {
             capacity_bytes: 0,
             awake: vec![],
             journal_ready: false,
+            dedicated_total: 0,
         })
         .encode();
         retry

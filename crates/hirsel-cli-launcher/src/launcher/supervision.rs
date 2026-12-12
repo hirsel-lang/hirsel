@@ -128,6 +128,7 @@ pub(super) struct InstalledCalls {
 }
 
 pub(super) struct ChildSupervisor {
+    pub(super) cores: super::cores_settings::Leases,
     control: control::Control,
     draining: FxHashMap<Child, Unconfirmed>,
     failed_cleanup: FxHashMap<Child, pending::Cleanup>,
@@ -229,6 +230,7 @@ impl ChildSupervisor {
             ordered_stops: BTreeSet::new(),
             hub_bindings: FxHashMap::default(),
             linked: FxHashMap::default(),
+            cores: Default::default(),
             group_live: FxHashMap::default(),
             group_serving: FxHashMap::default(),
             tokens: FxHashMap::default(),
@@ -373,6 +375,7 @@ impl ChildSupervisor {
     }
 
     fn dec_active(&mut self, child: &Child) -> io::Result<()> {
+        self.cores.release(child);
         self.ordered_stops.remove(child);
         self.hub_bindings.remove(child);
         self.dec_place(child);

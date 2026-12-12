@@ -433,6 +433,7 @@ fn launch_place_and_seat_carrier_invariants() {
             seat: seat.map(|home| (home, "acme".into())),
             memory: None,
             net_allowances: None,
+            core_allowances: None,
         })
     };
 
@@ -784,6 +785,7 @@ with open("streamed-ok", "w") as f:
         seat: Some((seat.clone(), "acme".into())),
         memory: None,
         net_allowances: None,
+        core_allowances: None,
     }));
     let offered = rig.until(|events| {
         events
@@ -884,6 +886,7 @@ with open("control-ok", "w") as f:
         )),
         memory: None,
         net_allowances: None,
+        core_allowances: None,
     }));
     if !offered
         .iter()
@@ -982,6 +985,7 @@ with open("standalone-ok", "w") as f:
         seat: Some((seat, "acme".into())),
         memory: None,
         net_allowances: None,
+        core_allowances: None,
     }));
     let events = rig.until(|e| ended(e, &serving(1)));
     let ok = events.iter().any(

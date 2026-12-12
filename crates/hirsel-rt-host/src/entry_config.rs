@@ -111,6 +111,36 @@ pub struct OsConfig {
     /// Zero if ungranted, otherwise the `Cores` count plus one.
     pub cores: u64,
 }
+// Launcher wire: spin duration, dedicated CPUs ("-" for an unpinned
+// Darwin shard), and pool CPUs. Topology is checked against the child cpuset.
+fn parse_cores(text: &str) -> Option<(u32, units::CorePlan)> {
+    let mut lines = text.lines();
+    let spin = lines.next()?.parse().ok()?;
+    let dedicated_cpus = lines
+        .next()?
+        .split_ascii_whitespace()
+        .map(|cpu| {
+            if cpu == "-" {
+                Some(None)
+            } else {
+                cpu.parse().ok().map(Some)
+            }
+        })
+        .collect::<Option<_>>()?;
+    let pool_cpus = lines
+        .next()?
+        .split_ascii_whitespace()
+        .map(|cpu| cpu.parse().ok())
+        .collect::<Option<_>>()?;
+    lines.next().is_none().then_some((
+        spin,
+        units::CorePlan {
+            dedicated_cpus,
+            pool_cpus,
+        },
+    ))
+}
+
 impl OsConfig {
     pub fn cores_grant(&self) -> Option<u32> {
         u32::try_from(self.cores.checked_sub(1)?).ok()
@@ -148,12 +178,45 @@ impl OsConfig {
         }
     }
 
-    pub fn launch_units(&self, dedicated: DedicatedConfig, run: &(dyn Fn() -> u8 + Sync)) -> u8 {
+    /// Replay supplies zero shards. Host placement never enters launch metadata.
+    pub fn core_placement(
+        &self,
+        dedicated: &mut DedicatedConfig,
+    ) -> Result<Option<units::CorePlan>, u8> {
+        if dedicated.cores == 0 {
+            return Ok(None);
+        }
+        let Some(path) = std::env::var_os("HIRSEL_CORES_SETTINGS") else {
+            return Ok(None);
+        };
+        let parsed = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|s| parse_cores(&s));
+        let Some((spin, plan)) = parsed else {
+            hirsel_rt_kernel::process::diagnostic(
+                self.stderr_fd,
+                b"not started: invalid HIRSEL_CORES_SETTINGS\n",
+            );
+            return Err(hirsel_rt_kernel::process::NOT_STARTED);
+        };
+        dedicated.spin_us = spin;
+        Ok(Some(plan))
+    }
+
+    pub fn launch_units(
+        &self,
+        mut dedicated: DedicatedConfig,
+        run: &(dyn Fn() -> u8 + Sync),
+    ) -> u8 {
+        let placement = match self.core_placement(&mut dedicated) {
+            Ok(plan) => plan,
+            Err(status) => return status,
+        };
         units::launch_with_dedicated(
             1,
             self.workers,
             dedicated,
-            None,
+            placement,
             self.root_limit,
             self.stderr_fd,
             run,

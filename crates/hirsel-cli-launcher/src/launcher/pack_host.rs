@@ -158,6 +158,9 @@ impl super::Image {
 }
 
 pub fn dev_pack_service_refusal(services: &hirsel_launch::Services) -> Option<&'static str> {
+    if services.cores.is_some_and(|n| n > 0) {
+        return Some("positive Cores requires a dedicated process");
+    }
     services
         .has_places_grants()
         .then_some("the Place has places grants")

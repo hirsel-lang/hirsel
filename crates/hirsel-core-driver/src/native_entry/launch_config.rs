@@ -26,6 +26,7 @@ impl Plan<'_> {
 /// records it.
 pub fn services(plan: &hirsel_core_net::LaunchPlan) -> Services {
     Services {
+        cores: cores(&plan.parameters),
         resolver: super::resolver::from_grants(&plan.net_rules, plan.cred_grants().flatten()),
         compiler: designates_compiler(&plan.parameters),
         places: places(&plan.parameters, plan.uses_places_stream()),
@@ -70,6 +71,15 @@ fn targets_linux(triple: &str) -> bool {
         },
         None => false,
     }
+}
+
+pub(crate) fn cores(parameters: &[hirsel_core_net::LaunchParameter]) -> Option<u32> {
+    parameters
+        .iter()
+        .find_map(|parameter| match parameter.binding {
+            hirsel_core_net::LaunchBinding::Cores(count) => count,
+            _ => None,
+        })
 }
 
 fn designates_compiler(parameters: &[hirsel_core_net::LaunchParameter]) -> bool {
@@ -145,6 +155,7 @@ pub(super) fn emit(
             hirsel_core_net::bound_cred_grants(plan.parameters).flatten(),
         );
         let services = Services {
+            cores: cores(plan.parameters),
             resolver: ceiling,
             compiler: plan.designates_compiler(),
             places: places(plan.parameters, plan.uses_places_stream()),
@@ -153,6 +164,7 @@ pub(super) fn emit(
         if services.compiler
             || services.needs_places()
             || services.resolver.needed()
+            || services.cores.is_some()
             || services.exec
         {
             serde_json::to_writer(&mut bytes, &services).map_err(error)?;

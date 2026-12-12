@@ -362,6 +362,7 @@ fn switch(install: &Path, work: &Path) {
             seat: None,
             memory: None,
             net_allowances: None,
+            core_allowances: None,
         },
         code: first.code.clone(),
         root: first.root,

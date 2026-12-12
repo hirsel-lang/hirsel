@@ -328,6 +328,7 @@ pub fn non_dir(g: O) -> G {
         O::Places { parameter, class } => G::Places { parameter, class },
         O::Loader(pool) => G::Loader(pool),
         O::Clock => G::Clock,
+        O::Cores(count) => G::Cores(count),
         O::Telemetry => G::Telemetry,
         O::Random => G::Random,
         O::Tasks => G::Tasks,
@@ -475,6 +476,11 @@ pub fn decode(values: impl IntoIterator<Item = G>) -> Result<Grants, String> {
             G::Loader(pool) => out.loader(&pool)?,
             G::Clock => {
                 out.plain.insert(Kind::Clock);
+            }
+            G::Cores(count) => {
+                if out.cores.replace(count).is_some() {
+                    return Err("duplicate Cores grant".into());
+                }
             }
             G::Telemetry => {
                 out.plain.insert(Kind::Telemetry);

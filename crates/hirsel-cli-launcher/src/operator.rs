@@ -51,7 +51,9 @@ impl CeilingBinding {
                 })
                 .collect::<Vec<_>>()
                 .join(";"),
-            Env | Exec | Foreign | Loader | Net => format!("{kind}={}", self.values.join(";")),
+            Cores | Env | Exec | Foreign | Loader | Net => {
+                format!("{kind}={}", self.values.join(";"))
+            }
             _ => kind.to_owned(),
         }
     }

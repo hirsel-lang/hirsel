@@ -61,9 +61,9 @@ pub struct Launch {
     pub place: Option<(u64, u64)>,
     /// The Bucket the launch's Store opens on.
     pub seat: Option<(Seat, String)>,
-    /// The group's release memory allowance (a class child's line `memory_bytes`): no
-    /// workspace widen takes the child's root limit past it. `None` states none.
+    /// The group's memory ceiling, including any workspace widen.
     pub memory: Option<u64>,
+    pub core_allowances: Option<crate::operator::CoreAllowances>,
     /// Approved `NetAllowances` propagated into child network settings.
     pub net_allowances: Option<crate::operator::NetAllowances>,
 }

@@ -85,6 +85,7 @@ pub(super) fn authority(tree: &Tree) -> Result<(), Failure> {
                 format!("Dir {dir:?}")
             }
             Grant::ScopedDir { .. } => "ScopedDir".into(),
+            Grant::Cores(_) => "Cores".into(),
             Grant::Stdin => "Stdin".into(),
             Grant::Process => "Process".into(),
             Grant::Net(_) => "Net".into(),

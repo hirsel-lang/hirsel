@@ -16,6 +16,7 @@ mod cli;
 pub(crate) mod code_job;
 pub(crate) mod code_publication;
 mod control_session;
+mod cores_settings;
 mod cutovers;
 mod deleting;
 pub mod dev;

@@ -291,6 +291,7 @@ pub(super) unsafe fn parse<'a, const OUTPUT_ONLY: bool>(
     let argv = unsafe { super::arguments(views) };
     let image_allowance = (config.place > 1).then(|| config.place - 1);
     let mut launch_allowance = None;
+    let mut cores_seen = false;
     let mut describe_mode = false;
     let mut preview_mode = false;
     let mut wake = false;
@@ -395,6 +396,17 @@ pub(super) unsafe fn parse<'a, const OUTPUT_ONLY: bool>(
             {
                 return Err(io::Error::other(format!("repeated setting {key}")).into());
             }
+        } else if !OUTPUT_ONLY && let Some(value) = argument.strip_prefix(b"--hirsel-cores=") {
+            let count = std::str::from_utf8(value)
+                .ok()
+                .and_then(|v| v.parse::<u32>().ok());
+            if cores_seen || count.is_none() || count != config.cores_grant() {
+                return Err(io::Error::other(
+                    "Cores count differs from the image grant or is repeated",
+                )
+                .into());
+            }
+            cores_seen = true;
         } else if let Some(path) = argument.strip_prefix(b"--hirsel-compiler-settings=") {
             let path = Path::new(OsStr::from_bytes(path));
             if compiler_worker.is_none()

@@ -25,7 +25,8 @@ pub type PlaceRow: codec + key + send {
     pool: Option[Bytes],
     room: runner.ResolvedRoom,
     affinity: Option[platform.operator.PlaceAffinity] = None,
-    net_allowances: Option[platform.operator.NetAllowances] = None
+    net_allowances: Option[platform.operator.NetAllowances] = None,
+    core_allowances: Option[platform.operator.CoreAllowances] = None
 }
 
 // Every assigned Place's head is read at this period.
@@ -49,7 +50,8 @@ pub type Witness: codec + key + send {
     progress: u64,
     heard_ns: u64,
     advanced_ns: u64,
-    net: NodeNetCapabilities
+    net: NodeNetCapabilities,
+    cores: NodeCoreCapabilities
 }
 
 /// One open permit as drain evidence. `witness` is the last report of the permitted
@@ -229,6 +231,7 @@ pub type Control {
     dns: Option[steering.State],
     founder: Option[(u64, u64)],
     founder_net: NodeNetCapabilities,
+    founder_cores: NodeCoreCapabilities,
     policy: fleet_kernel.move_kernel.Policy,
     me: u64,
     tables: ControlTables,
@@ -332,7 +335,8 @@ type NodeLoad {
     incoming: u64,
     reserved: u64,
     charged_tcp_kernel_bytes: u64,
-    charged_udp_kernel_bytes: u64
+    charged_udp_kernel_bytes: u64,
+    charged_dedicated_cores: u32
 }
 
 fn empty_load() -> NodeLoad noalloc {
@@ -340,6 +344,7 @@ fn empty_load() -> NodeLoad noalloc {
         held: 0,
         incoming: 0,
         reserved: 0,
+        charged_dedicated_cores: 0,
         charged_tcp_kernel_bytes: 0,
         charged_udp_kernel_bytes: 0,
     )
@@ -358,12 +363,14 @@ fn shift(mut load: Map[u64, NodeLoad], node: u64, by: NodeLoad, up: bool) {
         None => empty_load(),
     }
     if up {
+        n.charged_dedicated_cores += by.charged_dedicated_cores
         n.held += by.held
         n.incoming += by.incoming
         n.reserved += by.reserved
         n.charged_tcp_kernel_bytes += by.charged_tcp_kernel_bytes
         n.charged_udp_kernel_bytes += by.charged_udp_kernel_bytes
     } else {
+        n.charged_dedicated_cores -= by.charged_dedicated_cores
         n.held -= by.held
         n.incoming -= by.incoming
         n.reserved -= by.reserved
@@ -371,6 +378,7 @@ fn shift(mut load: Map[u64, NodeLoad], node: u64, by: NodeLoad, up: bool) {
         n.charged_udp_kernel_bytes -= by.charged_udp_kernel_bytes
     }
     if n.held == 0
+        && n.charged_dedicated_cores == 0
         && n.incoming == 0
         && n.reserved == 0
         && n.charged_tcp_kernel_bytes == 0
@@ -404,6 +412,7 @@ fn charge(mut c: Control, row: PlaceRow, up: bool) {
             held: 1,
             incoming: 0,
             reserved: 1,
+            charged_dedicated_cores: platform.operator.dedicated(row.core_allowances),
             charged_tcp_kernel_bytes: demand.tcp_kernel_bytes,
             charged_udp_kernel_bytes: demand.udp_kernel_bytes,
         ),
@@ -439,6 +448,11 @@ fn charge(mut c: Control, row: PlaceRow, up: bool) {
                 held: 0,
                 incoming: 1,
                 reserved: share,
+                charged_dedicated_cores: if fresh {
+                    platform.operator.dedicated(row.core_allowances)
+                } else {
+                    0u32
+                },
                 charged_tcp_kernel_bytes: tcp_share,
                 charged_udp_kernel_bytes: udp_share,
             ),
@@ -676,6 +690,7 @@ fn fixed_control_row_bytes() -> u64 {
         room: Process,
         affinity: Some(platform.operator.PlaceAffinity(kind: RequireSamePackHost, anchor: 0u64)),
         net_allowances: Some(platform.operator.default_net_allowances()),
+        core_allowances: Some(platform.operator.CoreAllowances(dedicated: 0)),
     )
     // The row's bytes without its Room: `room_bytes` bounds the encoded Room itself.
     let rooms: std.codec.Codec[runner.ResolvedRoom] = std.codec.of()
@@ -741,6 +756,7 @@ pub fn control_open(
         dns: None,
         founder: None,
         founder_net: no_net_capabilities(),
+        founder_cores: NodeCoreCapabilities(dedicated_total: 0),
         policy,
         me,
         tables: take tables,
@@ -1051,6 +1067,7 @@ fn head_seen(
                 room: clone(row.room),
                 affinity: clone(row.affinity),
                 net_allowances: clone(row.net_allowances),
+                core_allowances: clone(row.core_allowances),
             ),
             winner,
         )?
@@ -1140,6 +1157,7 @@ pub fn assign(
             room: Process,
             affinity: None,
             net_allowances: None,
+            core_allowances: None,
         ),
         None,
     )?
@@ -1227,6 +1245,9 @@ fn prepare_move(
         return Error(Busy)
     }
     let demand = effective_net_allowances(before_row.net_allowances)
+    if !cores_fit(c, target, seen.cores, platform.operator.dedicated(before_row.core_allowances)) {
+        return Error(CoreAllowance)
+    }
     check_net_eligibility(c, target, seen.net, demand)?
     if seen.slots <= reserved(c, target) {
         return Error(TargetFull)
@@ -1244,6 +1265,9 @@ fn prepare_move(
     permit_admission(mut c, mut db, hub)?
     let Some(seen2) = fresh_witness(c, hub, target) else {
         return Error(TargetUnhealthy)
+    }
+    if !cores_fit(c, target, seen2.cores, platform.operator.dedicated(row.core_allowances)) {
+        return Error(CoreAllowance)
     }
     check_net_eligibility(c, target, seen2.net, effective_net_allowances(row.net_allowances))?
     if seen2.slots <= reserved(c, target) {
@@ -1270,6 +1294,7 @@ fn prepare_move(
         room: clone(row.room),
         affinity: clone(row.affinity),
         net_allowances: clone(row.net_allowances),
+        core_allowances: clone(row.core_allowances),
     ))
 }
 
@@ -1897,6 +1922,7 @@ pub fn control_message(
             }
         },
         MoveReport(slots, progress, take gauge) => {
+            let cores = gauge.cores
             let net = gauge.net
             let _ = map.remove(mut c.gauge, from)
             map.insert(mut c.gauge, from, (incarnation, take gauge))
@@ -1910,7 +1936,16 @@ pub fn control_message(
             map.insert(
                 mut c.witness,
                 from,
-                Witness(node: from, incarnation, slots, progress, heard_ns: now, advanced_ns, net),
+                Witness(
+                    node: from,
+                    incarnation,
+                    slots,
+                    progress,
+                    heard_ns: now,
+                    advanced_ns,
+                    net,
+                    cores,
+                ),
             )
         },
         _ => (),

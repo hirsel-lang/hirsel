@@ -98,9 +98,15 @@ pub(super) unsafe fn on_pool_foreign(
         }
     };
     let input = Pinned(input);
+    let mut dedicated = config.dedicated_config();
+    let placement = match config.core_placement(&mut dedicated) {
+        Ok(plan) => plan,
+        Err(status) => return status,
+    };
     hirsel_rt_kernel::units::launch::launch_foreign(
         config.workers,
-        config.dedicated_config(),
+        dedicated,
+        placement,
         config.root_limit,
         config.stderr_fd,
         &plan,

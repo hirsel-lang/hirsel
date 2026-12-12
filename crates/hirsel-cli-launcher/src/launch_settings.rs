@@ -132,6 +132,7 @@ pub struct HostPolicy {
     /// `host.places.workspace.*`, the pool each pack host keeps for its Places' phases.
     pub place_workspace: crate::launcher::pack_host::WorkspaceSettings,
     pub fleet_background: u64,
+    pub dedicated_total: u32,
     pub retired_code_bytes: u64,
 }
 
@@ -703,6 +704,9 @@ impl HostPolicy {
                 hold_ms: number(PLACE_WORKSPACE_HOLD, workspace.and_then(|s| s.hold_ms))?,
             },
             fleet_background: number(FLEET_BACKGROUND, fleet.and_then(|s| s.background))?,
+            dedicated_total: file
+                .and_then(|h| h.cores.as_ref())
+                .map_or(0, |c| c.dedicated),
             retired_code_bytes: number(MODULE_RETIRED, None)?,
         };
         hirsel_config_schema::launch::check_bounds(&[
