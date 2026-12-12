@@ -61,9 +61,22 @@ fn w3_1_get(mut tx: store.Tx, h: W31Hd, _caller: runner.Caller, take k: u64) -> 
     }
 }
 
+fn w3_1_query_table(h: W31Hd) -> store.Table[u64, u64] {
+    clone(h.t)
+}
+
+fn w3_1_query_slots() -> Result[runner.Slots[W31Hd], runner.RegisterError] {
+    runner.table_slot("data", w3_1_query_table)
+}
+
+fn w3_1_watch_row(tx: store.Tx, h: W31Hd, take k: u64) -> Result[runner.Answer[()], Capacity] {
+    runner.table_answer("data", h.t, Included(k), Included(k))
+}
+
 fn w3_1_place(mut r: runner.Registry[(), W31Hd]) -> Result[(), runner.RegisterError] {
     runner.transact_recovered(mut r, code.describe(w3_1_put), 32768u64, runner.DEFAULT_STEPS)?;
-    runner.transact_recovered(mut r, code.describe(w3_1_get), 32768u64, runner.DEFAULT_STEPS)
+    runner.transact_recovered(mut r, code.describe(w3_1_get), 32768u64, runner.DEFAULT_STEPS)?;
+    runner.query(mut r, w3_1_watch_row, w3_1_query_slots()?, 65536u64, runner.DEFAULT_STEPS)
 }
 
 fn w3_1_put_key() -> Bytes {
@@ -84,10 +97,22 @@ fn w3_1_get_key() -> Bytes {
     result.unwrap(runner.transact_key(f, Recovered, arg_c, rep_c))
 }
 
+fn w3_1_watch_key() -> Bytes {
+    let result_schema = result
+        .unwrap(runner.query_result_schema(std.codec.of_unit(), result.unwrap(w3_1_query_slots())))
+    runner.entry_key(
+        code.identity(code.describe(w3_1_watch_row)),
+        result.unwrap(std.codec.schema_fingerprint(std.codec.of_u64())),
+        std.codec.fingerprint_of(result_schema),
+        None,
+    )
+}
+
 fn w3_1_keys() -> List[Bytes] {
     let mut keys: List[Bytes] = list.new()
     list.push(mut keys, w3_1_put_key())
     list.push(mut keys, w3_1_get_key())
+    list.push(mut keys, w3_1_watch_key())
     take keys
 }
 
@@ -1053,4 +1078,158 @@ fn w3_1_lifecycle_faults_and_service_bytes(
     let _ = wire_client.close(take c_cancel)
     let _ = std.dir.remove_all(parent, name)
     Ok(())
+}
+
+fn w3_1_await_sub_row(
+    conn: wire_client.Conn,
+    sub: u32,
+    want_complete: bool,
+    want_value: u64,
+) -> Result[(), String] waits {
+    let want_val = Some(w3_1_u64_arg(want_value))
+    loop {
+        match wire_client.next(conn) {
+            Ok(Batch(_, _, _, take groups, _, _, _, _)) => {
+                let mut saw_complete = false
+                for done_sub in runner.complete_subs(groups) {
+                    if done_sub == sub {
+                        saw_complete = true
+                    }
+                }
+                let mut saw_row = false
+                for row in runner.publication_rows(take groups) {
+                    if row.sub == sub {
+                        if row.value != want_val {
+                            return Error("sub \(sub) received wrong row value")
+                        }
+                        saw_row = true
+                    }
+                }
+                if saw_row {
+                    if want_complete && !saw_complete {
+                        return Error("sub \(sub) initial snapshot missing complete marker")
+                    }
+                    return Ok(())
+                }
+            },
+            Ok(Ended(ended_sub, Refused(Overloaded))) => {
+                return Error("sub \(ended_sub) ended with Refused(Overloaded)")
+            },
+            Ok(Ended(ended_sub, _)) => {
+                return Error("sub \(ended_sub) ended unexpectedly")
+            },
+            Ok(Reset(..)) => return Error("sub \(sub) saw unexpected Reset"),
+            Ok(Credit(..)) => (),
+            Ok(Pong(_)) => (),
+            Ok(_) => (),
+            Error(_) => return Error("connection closed waiting for sub \(sub)"),
+        }
+    }
+}
+
+// Law 5: Cross-Unit `Serve` subscription lifecycle (`CrossPubPost` + `WCrossAdmit`).
+// Regression law for the `c5055ee8` P0 where `wire_poll_admit` polled the local
+// `Join.told` channel dropped by `encode_pub_in_to_cross` and refused every cross-Unit
+// subscription with `Refused(Overloaded)` before `WCrossAdmit` arrived.
+// Covers: initial `Join` -> `WCrossAdmit` -> snapshot (`complete`), live mutation update,
+// second subscription while joined (`CrossPubSubscribed`), unsubscribe-all (`Left(who)`),
+// re-subscribe (`Join` -> `WCrossAdmit`), and clean shutdown.
+@test
+fn w3_1_cross_unit_subscription_lifecycle(
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+) -> Result[(), String] waits {
+    let place = w3_1_start_place(
+        None,
+        false,
+        clock,
+        random,
+        tasks,
+        net,
+        trace_sink,
+        4u64,
+        4194304u64,
+        runner.Stop(lag_ms: 0u64, grace_ms: 60000u64),
+        None,
+        false,
+    )?
+    let put_slot = wire_client.slot(w3_1_keys(), w3_1_put_key())
+    let watch_slot = wire_client.slot(w3_1_keys(), w3_1_watch_key())
+    let writer = w3_1_dial(place, tasks, clock, random, None)?
+    let subscriber = w3_1_dial(place, tasks, clock, random, None)?
+
+    // 1. Seed initial row k=7 -> 700, then subscribe on a separate cross-Unit session.
+    if w3_1_call_sync(writer, 0u64, put_slot, w3_1_kv_arg(7u64, 700u64))? != 700u64 {
+        let _ = wire_client.close(take subscriber)
+        let _ = wire_client.close(take writer)
+        w3_1_cancel_place(take place)
+        return Error("initial put k=7 failed")
+    }
+    wire_client.send_frame(
+        subscriber,
+        Subscribe(1u32, watch_slot, w3_1_u64_arg(7u64), None, None, None),
+    )
+    if let Error(take msg) = w3_1_await_sub_row(subscriber, 1u32, true, 700u64) {
+        let _ = wire_client.close(take subscriber)
+        let _ = wire_client.close(take writer)
+        w3_1_cancel_place(take place)
+        return Error("initial cross-unit subscribe failed: \(msg)")
+    }
+
+    // 2. Mutate k=7 -> 701 from writer and verify live update reaches subscriber.
+    if w3_1_call_sync(writer, 1u64, put_slot, w3_1_kv_arg(7u64, 701u64))? != 701u64 {
+        let _ = wire_client.close(take subscriber)
+        let _ = wire_client.close(take writer)
+        w3_1_cancel_place(take place)
+        return Error("live update put k=7 failed")
+    }
+    if let Error(take msg) = w3_1_await_sub_row(subscriber, 1u32, false, 701u64) {
+        let _ = wire_client.close(take subscriber)
+        let _ = wire_client.close(take writer)
+        w3_1_cancel_place(take place)
+        return Error("live cross-unit update failed: \(msg)")
+    }
+
+    // 3. Add a second concurrent subscription on the already-joined session (`CrossPubSubscribed`).
+    if w3_1_call_sync(writer, 2u64, put_slot, w3_1_kv_arg(8u64, 800u64))? != 800u64 {
+        let _ = wire_client.close(take subscriber)
+        let _ = wire_client.close(take writer)
+        w3_1_cancel_place(take place)
+        return Error("put k=8 failed")
+    }
+    wire_client.send_frame(
+        subscriber,
+        Subscribe(2u32, watch_slot, w3_1_u64_arg(8u64), None, None, None),
+    )
+    if let Error(take msg) = w3_1_await_sub_row(subscriber, 2u32, true, 800u64) {
+        let _ = wire_client.close(take subscriber)
+        let _ = wire_client.close(take writer)
+        w3_1_cancel_place(take place)
+        return Error("second cross-unit subscribe failed: \(msg)")
+    }
+
+    // 4. Unsubscribe both (leaving the join cleanly) and re-subscribe on the same session.
+    wire_client.send_frame(subscriber, Unsubscribe(1u32))
+    wire_client.send_frame(subscriber, Unsubscribe(2u32))
+    wire_client.send_frame(
+        subscriber,
+        Subscribe(3u32, watch_slot, w3_1_u64_arg(7u64), None, None, None),
+    )
+    if let Error(take msg) = w3_1_await_sub_row(subscriber, 3u32, true, 701u64) {
+        let _ = wire_client.close(take subscriber)
+        let _ = wire_client.close(take writer)
+        w3_1_cancel_place(take place)
+        return Error("re-subscribe after unsubscribe-all failed: \(msg)")
+    }
+
+    let _ = wire_client.close(take subscriber)
+    let _ = wire_client.close(take writer)
+    let _ = channel.send(place.stop, ())
+    match w3_1_join_place(take place) {
+        Ok(Ok(Stopped(_))) => Ok(()),
+        _ => Error("cross-unit subscription place did not stop cleanly"),
+    }
 }
