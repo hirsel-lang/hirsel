@@ -621,12 +621,12 @@ fn planned_closure(
 ) -> Option<ContentHash> {
     match meter {
         None => Some(module.closure_hash(ty, ClosureKind::Full)),
-        Some(meter) => {
-            meter.do_with(|budget| metered_closure_hash(module, ty, ClosureKind::Full, budget))
-        }
+        Some(meter) => meter.do_with(|b| metered_closure_hash(module, ty, ClosureKind::Full, b)),
     }
 }
 
+mod abi_cache;
+pub use abi_cache::AbiClosureCache;
 mod closure_hash;
 use closure_hash::metered_closure_hash;
 

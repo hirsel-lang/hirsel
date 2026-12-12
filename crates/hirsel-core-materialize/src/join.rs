@@ -119,7 +119,7 @@ impl Rows {
 pub struct Join<'e> {
     entry: &'e Identity,
     out: Module,
-    closed_shapes: HashMap<Row, ContentHash>,
+    abi: normal::AbiClosureCache,
     type_closures: HashMap<ContentHash, TypeRef>,
     signatures: HashMap<Signature, SigId>,
     pointees: HashMap<Pointee, PtId>,
@@ -139,7 +139,7 @@ impl<'e> Join<'e> {
         Self {
             entry,
             out: Module::default(),
-            closed_shapes: HashMap::default(),
+            abi: normal::AbiClosureCache::default(),
             type_closures: HashMap::default(),
             signatures: HashMap::default(),
             pointees: HashMap::default(),
@@ -164,20 +164,9 @@ impl<'e> Join<'e> {
         let out = &mut self.out;
         let mut map = Remap::default();
         let mut merge_hooks = Vec::new();
+        let abi = self.abi.hashes(&module);
         for (i, shape) in module.types.iter().enumerate() {
-            // Without row references or hooks, the shape alone determines
-            // its ABI closure digest across all units of this join.
-            let numbered = shape.numbered();
-            let closure = || module.abi_closure_hash(TypeId(i as u32));
-            let digest = if numbered {
-                closure()
-            } else if let Some(&digest) = self.closed_shapes.get(shape) {
-                digest
-            } else {
-                let digest = closure();
-                self.closed_shapes.insert(Row::clone(shape), digest);
-                digest
-            };
+            let digest = abi[i];
             let (row, fresh) = intern_shape(
                 &mut out.types,
                 &mut self.type_closures,
@@ -186,7 +175,7 @@ impl<'e> Join<'e> {
             );
             map.types.push(TypeId(row.0));
             if fresh {
-                if numbered {
+                if shape.numbered() {
                     map.fresh_types.push(i);
                 }
             } else if (shape.codec.is_some() && out.types[row.index()].codec.is_none())
@@ -457,6 +446,9 @@ impl<'e> Join<'e> {
                             .enumerate()
                             .map(|(arg_idx, &t)| {
                                 let kind = module.instance_arg_closure_kind(key, arg_idx);
+                                if kind == ClosureKind::Abi {
+                                    return abi[t.index()];
+                                }
                                 *unit_closures[t.index()][kind.index()]
                                     .get_or_insert_with(|| module.closure_hash(t, kind))
                             })
