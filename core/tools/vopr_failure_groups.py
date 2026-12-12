@@ -126,7 +126,8 @@ def publish(run, *, require_canary=False, probe_reds=(), not_run=False, scratch=
                 counts[key] += 1
                 sample = {"receipt": receipt.name, "build": row.get("build"),
                           "digest": row.get("digest"), "seed": row.get("seed")}
-                for field in ("reason", "sem8_tape_error", "script", "causality", "replay"):
+                for field in ("reason", "sem8_tape_error", "script", "causality", "replay",
+                              "phase", "corpus_seed", "tail_seed", "fault_point"):
                     if field in row:
                         sample[field] = row[field]
                 if "sem8_tape" in row:

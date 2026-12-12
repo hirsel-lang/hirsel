@@ -4,10 +4,22 @@
 type SeatProtocolEvent =
     GenesisRead(fleet_kernel.move_kernel.HeadView)
     | PermitStored(fleet_kernel.move_kernel.PermitRow)
+    | PermitCrashBeforePersist(u64)
+    | PermitCrashAfterPersist(fleet_kernel.move_kernel.PermitRow)
+    | RecoveryStored(fleet_kernel.move_kernel.PermitRow)
+    | RecoveryCrashBeforePersist(u64)
+    | RecoveryCrashAfterPersist(fleet_kernel.move_kernel.PermitRow)
+    | ClaimUndecidedObserved(fleet_kernel.move_kernel.Id16, fleet_kernel.move_world.PersistCut)
+    | TimeoutObserved(fleet_kernel.move_kernel.Id16, fleet_kernel.move_world.PersistCut)
+    | ControllerRestarted
+    | MoveRefusedAfterRestart(u64)
+    | HeadReadCrash(fleet_kernel.move_world.PersistCut)
     | HeadCas(fleet_kernel.move_kernel.HeadView)
+    | HeadCasSuperseded(fleet_kernel.move_kernel.Id16)
     | PermitReplay(fleet_kernel.move_kernel.Id16)
     | ContinueLaunched(fleet_kernel.move_kernel.ClaimAuth)
     | HeadSettled(fleet_kernel.move_kernel.HeadView, u64)
+    | HeadSettledDead(fleet_kernel.move_kernel.HeadView, u64)
     | HeadReadRefused
     | MoveFrozen
     | ClaimReplyLost
@@ -52,8 +64,12 @@ fn project_seat_protocol(
 ) -> List[fleet_kernel.move_world.WorldAction] {
     let mut actions: List[fleet_kernel.move_world.WorldAction] = list.new()
     let mut head: Option[fleet_kernel.move_kernel.HeadView] = None
-    let mut permit: Option[fleet_kernel.move_kernel.PermitRow] = None
+    let mut open_permits: List[fleet_kernel.move_kernel.PermitRow] = list.new()
+    let mut last_permit: Option[fleet_kernel.move_kernel.PermitRow] = None
     let mut continuation: Option[fleet_kernel.move_kernel.ClaimAuth] = None
+    let mut continue_attempt: u64 = fleet_kernel.move_world.FIRST_CONTINUE
+    let mut incumbent: u64 = 1
+    let mut writer: u64 = 1
     for event in tape {
         match event {
             GenesisRead(found) => {
@@ -62,51 +78,131 @@ fn project_seat_protocol(
                 head = Some(found)
             },
             PermitStored(row) => {
-                assert(permit == None && row.expect == option.unwrap(head).pair)
                 assert(row.attempt.hi == CLAIM_PLACE && !row.is_recovery)
-                permit = Some(row)
+                if list.len(open_permits) == 0 {
+                    assert(row.expect == option.unwrap(head).pair)
+                }
+                list.push(mut open_permits, row)
+                last_permit = Some(row)
                 list.push(mut actions, Move(row.target_node, Commit))
+            },
+            PermitCrashBeforePersist(target) => {
+                list.push(mut actions, Move(target, BeforePersist))
+            },
+            PermitCrashAfterPersist(row) => {
+                assert(row.attempt.hi == CLAIM_PLACE && !row.is_recovery)
+                assert(list.len(open_permits) == 0 && row.expect == option.unwrap(head).pair)
+                list.push(mut open_permits, row)
+                last_permit = Some(row)
+                list.push(mut actions, Move(row.target_node, AfterPersist))
+            },
+            RecoveryStored(row) => {
+                assert(row.attempt.hi == CLAIM_PLACE && row.is_recovery)
+                assert(list.len(open_permits) == 1 && row.expect == open_permits[0].expect)
+                list.push(mut open_permits, row)
+                last_permit = Some(row)
+                list.push(mut actions, Recover(row.target_node, Commit))
+            },
+            RecoveryCrashBeforePersist(target) => {
+                assert(list.len(open_permits) == 1)
+                list.push(mut actions, Recover(target, BeforePersist))
+            },
+            RecoveryCrashAfterPersist(row) => {
+                assert(row.attempt.hi == CLAIM_PLACE && row.is_recovery)
+                assert(list.len(open_permits) == 1 && row.expect == open_permits[0].expect)
+                list.push(mut open_permits, row)
+                last_permit = Some(row)
+                list.push(mut actions, Recover(row.target_node, AfterPersist))
+            },
+            ClaimUndecidedObserved(id, cut) => {
+                assert(id.hi == CLAIM_PLACE)
+                list.push(mut actions, Undecided(id.lo, cut))
+            },
+            TimeoutObserved(id, cut) => {
+                assert(id.hi == CLAIM_PLACE)
+                list.push(mut actions, Timeout(id.lo, cut))
+            },
+            ControllerRestarted => {
+                list.push(mut actions, Restart)
+            },
+            MoveRefusedAfterRestart(target) => {
+                list.push(mut actions, Move(target, Commit))
+            },
+            HeadReadCrash(cut) => {
+                list.push(mut actions, ReadHead(cut))
             },
             HeadCas(found) => {
                 let origin = option.unwrap(found.origin)
                 let prior = option.unwrap(head)
-                let row = option.unwrap(permit)
                 assert(
                     found.pair.epoch == prior.pair.epoch + 1
                         && found.pair.holder != prior.pair.holder,
                 )
-                assert(origin.epoch == found.pair.epoch && origin.permit_attempt == row.attempt)
+                assert(origin.epoch == found.pair.epoch)
                 let attempt = match origin.class {
                     Permit => {
-                        assert(origin.attempt == row.attempt && origin.permit_epoch == origin.epoch)
+                        let mut matched: Option[u64] = None
+                        for row in open_permits {
+                            if row.attempt == origin.attempt {
+                                assert(
+                                    origin.permit_attempt == row.attempt
+                                        && origin.permit_epoch == origin.epoch,
+                                )
+                                matched = Some(row.target_node)
+                            }
+                        }
+                        if let Some(target) = matched {
+                            writer = target
+                        }
                         origin.attempt.lo
                     },
                     Continue => {
                         let auth = option.unwrap(continuation)
-                        assert(
-                            origin.attempt == auth.attempt
-                                && origin.permit_epoch == prior.pair.epoch,
-                        )
-                        // This fixture launches one Continue.
-                        fleet_kernel.move_world.FIRST_CONTINUE
+                        assert(origin.attempt == auth.attempt)
+                        if origin.permit_attempt != fleet_kernel.move_kernel.id16_zero() {
+                            assert(origin.permit_epoch == prior.pair.epoch)
+                        }
+                        let seq = continue_attempt
+                        continue_attempt += 1
+                        seq
                     },
                     Adopt => fail("unexpected Adopt after genesis"),
                 }
                 list.push(mut actions, ExecCas(attempt))
                 head = Some(found)
             },
+            HeadCasSuperseded(id) => {
+                list.push(mut actions, ExecCas(id.lo))
+            },
             PermitReplay(id) => {
-                assert(id == option.unwrap(permit).attempt)
+                let mut found = false
+                for row in open_permits {
+                    if row.attempt == id {
+                        found = true
+                    }
+                }
+                if let Some(row) = last_permit {
+                    if row.attempt == id {
+                        found = true
+                    }
+                }
+                assert(found)
                 list.push(mut actions, Duplicate(id.lo))
             },
             ContinueLaunched(auth) => {
                 assert(auth.class == Continue && auth.expect == Some(option.unwrap(head).pair))
-                assert(continuation == None)
                 continuation = Some(auth)
-                list.push(mut actions, SpawnContinue(option.unwrap(permit).target_node))
+                list.push(mut actions, SpawnContinue(writer))
             },
-            HeadSettled(found, incumbent) => {
-                assert(head == Some(found) && incumbent == option.unwrap(permit).target_node)
+            HeadSettled(found, new_incumbent) => {
+                assert(head == Some(found))
+                incumbent = new_incumbent
+                list.clear(mut open_permits)
+                list.push(mut actions, ReadHead(Commit))
+            },
+            HeadSettledDead(found, same_incumbent) => {
+                assert(head == Some(found) && same_incumbent == incumbent)
+                list.clear(mut open_permits)
                 list.push(mut actions, ReadHead(Commit))
             },
             // Transport effects and failed reads have no V1 action. Losing the
@@ -122,13 +218,10 @@ fn project_seat_protocol(
     take actions
 }
 
-fn check_seat_protocol(
+fn follow_seat_protocol(
     tape: List[SeatProtocolEvent],
-    expected: List[String],
-    out: Option[Stdout],
-    negative: bool,
-) waits {
-    let mut actions = project_seat_protocol(tape)
+) -> (List[fleet_kernel.move_world.WorldAction], List[(String, u64)]) {
+    let actions = project_seat_protocol(tape)
     let model = fleet_kernel.move_world.world_model(3, true)
     let bounds = std.model.Bounds(depth: 48, states: 1, step_steps: 200000, step_bytes: 16777216)
     let witnesses = match std.model.follow(model, bounds, actions) {
@@ -147,6 +240,19 @@ fn check_seat_protocol(
             fail("Fleet move trace rejected at step \(step) (\(action)): \(why)")
         },
     }
+    (take actions, take witnesses)
+}
+
+fn check_seat_protocol(
+    tape: List[SeatProtocolEvent],
+    expected: List[String],
+    out: Option[Stdout],
+    negative: bool,
+) waits {
+    let (actions0, witnesses) = follow_seat_protocol(tape)
+    let mut actions = clone(actions0)
+    let model = fleet_kernel.move_world.world_model(3, true)
+    let bounds = std.model.Bounds(depth: 48, states: 1, step_steps: 200000, step_bytes: 16777216)
     assert(list.len(model.sometimes) == 4 && list.len(model.sometimes_step) == 10)
     let mut covered: Map[String, bool] = map.new()
     for (label, _) in witnesses {

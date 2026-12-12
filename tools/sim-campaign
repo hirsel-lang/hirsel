@@ -15,6 +15,7 @@ Coverage runs and campaigns that count fresh seeds always execute.
 import argparse
 from bisect import bisect_right
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import gzip
 import hashlib
@@ -34,6 +35,15 @@ TRACE = re.compile(r"^trace (\S+)$", re.MULTILINE)
 REPLAY_VERDICT = re.compile(r"^replay: (\S+)", re.MULTILINE)
 HISTORY_ANOMALY = re.compile(r"sim\.history violation seed=\d+ class=([a-z-]+) expected=")
 BOUNDED_PROGRESS_SITE = re.compile(r'^Fail\("bounded progress: .*"\) at (\S+)$', re.MULTILINE)
+RESTART_VIOLATION = re.compile(
+    r"fleet\.restart violation (?:seed=\d+ )?(?:point=([A-Za-z0-9_.:-]+) )?class=([a-z0-9-]+)"
+)
+MODEL_FOLLOW_FAILURE = re.compile(
+    r"Fleet move trace rejected at step \d+ \(([^\n]+?)\): "
+    r"(violated [A-Za-z0-9_.-]+|action disabled|replay limit)"
+)
+CORPUS_PREFIX = re.compile(r"^corpus-prefix (\S+) (\S+)$", re.MULTILINE)
+FAULT_POINTS = re.compile(r"^fault-points (\d+)$", re.MULTILINE)
 # A seeded law that draws a std.sim.world Script through std.prop reports the
 # shrunk Script (its tail a seed or `quiet`) and the token that replays it
 # (std@1/prop.hirsel `report`).
@@ -180,6 +190,10 @@ def failure_class(row):
         return f"history:{anomaly[1]}"
     if progress := BOUNDED_PROGRESS_SITE.search(text):
         return f"bounded_progress:{progress[1]}"
+    if restart := RESTART_VIOLATION.search(text):
+        return f"restart:{restart[2]}"
+    if follow := MODEL_FOLLOW_FAILURE.search(text):
+        return f"model_follow:{follow[2].replace(' ', '_')}"
     return None
 
 
@@ -334,7 +348,7 @@ def record_and_replay(row, recording, seed, root, directory, live, timeout, tape
 
 
 def run_seed(executable, seed, diagnose_red=False, recording=None, seed_timeout=SEED_TIMEOUT_SECONDS,
-             coverage=None, tape_path=None, *, sample=False):
+             coverage=None, tape_path=None, *, sample=False, extra_env=None):
     """`coverage` is the absolute raw file the seed's normal run writes; no
     other run of the seed names one, since the runtime opens it create_new."""
     with tempfile.TemporaryDirectory(prefix="hirsel-sim-") as root:
@@ -342,8 +356,8 @@ def run_seed(executable, seed, diagnose_red=False, recording=None, seed_timeout=
         directory = root / "run"
         directory.mkdir(mode=0o700)
         observation = root / "laws"
-        inputs = {"cwd": directory, "stdin": subprocess.DEVNULL,
-                  "env": {"HIRSEL_TEST_SIM_SEED": str(seed), "HIRSEL_LAWS": str(observation)}}
+        env = {**(extra_env or {}), "HIRSEL_TEST_SIM_SEED": str(seed), "HIRSEL_LAWS": str(observation)}
+        inputs = {"cwd": directory, "stdin": subprocess.DEVNULL, "env": env}
         covered = {**inputs, "env": {**inputs["env"], "HIRSEL_COVERAGE": str(coverage)}} if coverage else inputs
         ran, timed_out = run_timed([executable], seed_timeout, **covered)
         verdict = outcome(ran, observation)
@@ -395,11 +409,15 @@ def shard_rows(executable, start, stop, diagnose_red, recording, coverage, tapes
                        tape_path=tapes_dir / f"{Path(executable).name}-{seed}.tape", sample=sample)
 
 
-def replay_command(row, executable, recording):
+def replay_command(row, executable, recording, extra_env=None):
     seed = row["seed"]
     if script := row.get("script"):
-        return shlex.join(["env", f"HIRSEL_TEST_SIM_SEED={seed}",
+        env_args = [f"{k}={v}" for k, v in sorted((extra_env or {}).items())]
+        return shlex.join(["env", f"HIRSEL_TEST_SIM_SEED={seed}", *env_args,
                            f"LAW_SIM_REPLAY={script['replay_token']}", str(executable)])
+    if extra_env:
+        env_args = [f"{k}={v}" for k, v in sorted(extra_env.items())]
+        return shlex.join(["env", f"HIRSEL_TEST_SIM_SEED={seed}", *env_args, str(executable)])
     command = [str(Path(__file__).resolve()), "run", str(executable), str(seed), str(seed + 1)]
     if recording is not None:
         command += ["--recording", str(recording)]
@@ -913,6 +931,143 @@ def reds_first(manifest, run, dry_run, seed_timeout=SEED_TIMEOUT_SECONDS, invent
     return int(still_red > 0)
 
 
+def parse_extra_env(items):
+    env = {}
+    for item in items or ():
+        if "=" not in item:
+            raise ValueError(f"expected KEY=VALUE for --extra-env, got {item!r}")
+        key, value = item.split("=", 1)
+        if not key:
+            raise ValueError(f"empty key in --extra-env {item!r}")
+        env[key] = value
+    return env
+
+
+def corpus_sweep(args):
+    """Run N3 witness-driven prefix corpus discovery, tail-seed prefix replay,
+    and systematic single-draw fault-point sweep over one prebuilt law binary."""
+    executable = local_executable(args.executable)
+    digest = hashlib.sha256(executable.read_bytes()).hexdigest()
+    law_name = args.law or executable.name
+    base_env = parse_extra_env(args.extra_env)
+    seen_witnesses = set()
+    witness_totals = defaultdict(int)
+    corpus = []
+    seen_prefix_tags = set()
+    failures = 0
+
+    def run_one(seed, env_extra, meta):
+        row = run_seed(executable, seed, diagnose_red=True, extra_env=env_extra)
+        row.update({"law": law_name, "digest": digest, **meta})
+        row["replay"] = replay_command(row, executable, None, extra_env=env_extra)
+        return row
+
+    def record_row(results, row):
+        nonlocal failures
+        for label, count in (row.get("witnesses") or {}).items():
+            witness_totals[label] += count
+        if row["status"] != 0:
+            failures += 1
+        print(json.dumps(row), file=results, flush=True)
+
+    with args.results.open("x") as results, ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        # Phase 1: base seeds — retain every passing prefix that hits a new witness.
+        base_seeds = list(range(args.first_seed, args.first_seed + args.base_seeds))
+        base_rows = list(pool.map(
+            lambda seed: run_one(seed, base_env, {"phase": "base"}),
+            base_seeds,
+        ))
+        discovered_points = 0
+        for row in base_rows:
+            record_row(results, row)
+            if row["status"] != 0:
+                continue
+            witnesses = row.get("witnesses") or {}
+            new_labels = sorted(label for label, count in witnesses.items()
+                                if count > 0 and label not in seen_witnesses)
+            seen_witnesses.update(new_labels)
+            if found_points := FAULT_POINTS.search(row["stdout"]):
+                discovered_points = max(discovered_points, int(found_points[1]))
+            prefixes = CORPUS_PREFIX.findall(row["stdout"])
+            prefix_tag, prefix_value = prefixes[0] if prefixes else (f"seed-{row['seed']}", None)
+            if new_labels or prefix_tag not in seen_prefix_tags:
+                seen_prefix_tags.add(prefix_tag)
+                corpus.append({
+                    "seed": row["seed"],
+                    "tag": prefix_tag,
+                    "prefix": prefix_value,
+                    "new_witnesses": new_labels,
+                })
+
+        # Phase 2: witness-driven prefix replay with varied tail seeds.
+        prefix_jobs = []
+        for entry in corpus:
+            for tail_index in range(1, args.tail_seeds + 1):
+                tail_seed = entry["seed"] * 1009 + tail_index
+                env_extra = {**base_env, "LAW_SIM_MODE": "prefix-replay",
+                             "LAW_SIM_TAIL_SEED": str(tail_seed)}
+                if entry["prefix"] is not None:
+                    env_extra["LAW_SIM_PREFIX"] = entry["prefix"]
+                meta = {"phase": "prefix_replay", "corpus_seed": entry["seed"],
+                        "tail_seed": tail_seed, "corpus_witnesses": entry["new_witnesses"]}
+                prefix_jobs.append((entry["seed"], env_extra, meta))
+        prefix_rows = list(pool.map(lambda job: run_one(*job), prefix_jobs))
+        for row in prefix_rows:
+            record_row(results, row)
+
+        # Phase 3: systematic single-draw fault-point sweep across corpus prefixes.
+        points = args.fault_points if args.fault_points > 0 else discovered_points
+        sweep_entries = []
+        seen_proto = set()
+        for entry in corpus:
+            proto_key = (entry["prefix"].split(":", 1)[0] if entry["prefix"] else entry["seed"])
+            if proto_key not in seen_proto:
+                seen_proto.add(proto_key)
+                sweep_entries.append(entry)
+                if args.max_sweep_prefixes and len(sweep_entries) >= args.max_sweep_prefixes:
+                    break
+        if not sweep_entries and base_seeds:
+            sweep_entries = [{"seed": base_seeds[0], "prefix": None}]
+        sweep_jobs = []
+        for entry in sweep_entries:
+            for point in range(points):
+                env_extra = {**base_env, "LAW_SIM_MODE": "fault-sweep",
+                             "LAW_SIM_FAULT_POINT": str(point)}
+                if entry["prefix"] is not None:
+                    env_extra["LAW_SIM_PREFIX"] = entry["prefix"]
+                meta = {"phase": "fault_sweep", "corpus_seed": entry["seed"],
+                        "fault_point": point}
+                sweep_jobs.append((entry["seed"], env_extra, meta))
+        sweep_rows = list(pool.map(lambda job: run_one(*job), sweep_jobs))
+        for row in sweep_rows:
+            record_row(results, row)
+
+        # Phase 4: required-witness denominator gate.
+        for label in args.required_witness or ():
+            count = witness_totals.get(label)
+            if not count:
+                failures += 1
+                red = {"law": law_name, "digest": digest, "kind": "reach_red",
+                       "label": label, "true_calls": count}
+                print(json.dumps(red), file=results, flush=True)
+                print(f"{law_name}: witness {label!r} had "
+                      f"{'no observation' if count is None else 'zero true calls'}", file=sys.stderr)
+
+    hit_witnesses = sum(1 for count in witness_totals.values() if count > 0)
+    print(f"corpus-sweep {law_name}: base={len(base_rows)} corpus={len(corpus)} "
+          f"prefix_replays={len(prefix_rows)} fault_sweeps={len(sweep_rows)} "
+          f"witnesses={hit_witnesses}/{len(witness_totals)} failures={failures}",
+          file=sys.stderr, flush=True)
+    return int(failures > 0)
+
+
+def non_negative(value):
+    number = int(value)
+    if number < 0:
+        raise argparse.ArgumentTypeError("expected a non-negative integer")
+    return number
+
+
 def campaign_arguments(parser):
     parser.add_argument("--first-seed", type=positive, required=True, help="the campaign's first seed")
     parser.add_argument("--executor", choices=("local", "boat"), default="local",
@@ -965,10 +1120,27 @@ def main():
     first.add_argument("run", type=Path, help="this night's directory; its siblings are earlier nights")
     first.add_argument("--inventory", type=Path, help="replay only the reds of the laws listed here")
     first.add_argument("--dry-run", action="store_true", help="print the replay order without running")
+    csweep = commands.add_parser(
+        "corpus-sweep",
+        help="run witness-driven prefix corpus discovery, prefix replay, and single-draw fault-point sweep",
+    )
+    csweep.add_argument("executable", type=Path)
+    csweep.add_argument("--law", help="logical law name recorded in result rows")
+    csweep.add_argument("--results", type=Path, required=True)
+    csweep.add_argument("--first-seed", type=positive, required=True)
+    csweep.add_argument("--base-seeds", type=positive, default=8)
+    csweep.add_argument("--tail-seeds", type=non_negative, default=2)
+    csweep.add_argument("--fault-points", type=non_negative, default=0)
+    csweep.add_argument("--max-sweep-prefixes", type=non_negative, default=0)
+    csweep.add_argument("--required-witness", action="append", default=[])
+    csweep.add_argument("--extra-env", action="append", default=[])
+    csweep.add_argument("--jobs", type=positive, default=os.cpu_count() or 1)
     args = parser.parse_args()
     try:
         if args.command == "reds-first":
             return reds_first(args.manifest, args.run.resolve(strict=True), args.dry_run, inventory=args.inventory)
+        if args.command == "corpus-sweep":
+            return corpus_sweep(args)
         if args.command == "run":
             if not 0 <= args.start < args.stop <= 2**64:
                 parser.error("expected a nonempty u64 seed range")

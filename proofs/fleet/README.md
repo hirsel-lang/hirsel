@@ -29,6 +29,16 @@ the election model and Veil proof with `python3 proofs/fleet/check_proofs.py`.
   disabled at step 2. Seeded partition runs also check settlement with
   `std.model.follow`. Packet faults, failed head reads, and the Runner's lost
   reply before any controller notification have no V1 action.
+- [Fleet N3 prefix corpus and restart/fault-point sweep](../../core/programs/fleet/move_restart_sweep_laws.hirsel)
+  drives durable controller `PlaceRow` persistence on simulated disk across all
+  8 deterministic single-draw restart/fault points via `tools/sim-campaign corpus-sweep`
+  (wired into `//:core-fleet-n3-prefix-sweep` and nightly VOPR). Every restart checks
+  exact durable `PlaceRow.kernel` and encoded `control_bytes` restoration, checks
+  two-provider prefix replay across varied tail seeds, and follows every projected trace
+  through V1 covering all 14/14 witness labels. Deliberate V1 state-loss controls
+  (forgetting an open permit across restart after `ClaimUndecided`) are rejected by both
+  the durable restoration oracle (`restart:forgotten-open-permit`) and `std.model.follow`
+  (`model_follow:action_disabled`) and grouped cleanly by `core/tools/vopr_failure_groups.py`.
 - **`FleetControl.tla` + `FleetControl.cfg`**: Bounded TLA+ model of shared controller
   election (FLT-3): the observer window and its reset rule, the progress-conditioned Adopt
   CAS, beats racing the Adopt, lost replies and deposed writers. TLC checks that at most one

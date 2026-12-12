@@ -185,6 +185,66 @@ raise SystemExit(subprocess.call(job["command"], shell=True, cwd=manifest.parent
             row, = (json.loads(line) for line in (run / "reds-first.jsonl").read_text().splitlines())
             self.assertEqual((row["law"], row["seed"], row["still_red"]), ("mine", 4, True))
 
+    def test_corpus_sweep_retains_witness_prefixes_sweeps_fault_points_and_classifies_fleet_reds(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            binary = law(root, "fleet_n3", r'''
+mode="${LAW_SIM_MODE:-}"
+point="${LAW_SIM_FAULT_POINT:-$((HIRSEL_TEST_SIM_SEED % 3))}"
+prefix="${LAW_SIM_PREFIX:-10,20:$point}"
+if [ -n "${LAW_SIM_FLEET_N3_BUG:-}" ] && [ "$point" = "2" ]; then
+    if [ "$LAW_SIM_FLEET_N3_BUG" = "forget_open_permit" ]; then
+        echo 'Fail("fleet.restart violation seed=1 point=2 class=forgotten-open-permit") at fleet/move_restart_sweep_laws.hirsel:400:13' >&2
+    else
+        echo 'Fail("Fleet move trace rejected at step 5 (ExecCas(2)): action disabled") at fleet/move_network_trace.hirsel:220:13' >&2
+    fi
+    exit 101
+fi
+case "$point" in
+    0) hex="7730" ;;
+    1) hex="7731" ;;
+    2) hex="7732" ;;
+esac
+printf 'hirsel-laws-observation 4\nwitness\t1\t%s\nend\n' "$hex" > "$HIRSEL_LAWS"
+printf 'fault-points 3\ncorpus-prefix p%s %s\n' "$point" "$prefix"
+''')
+            pos = root / "pos.jsonl"
+            ran = subprocess.run([
+                SCRIPT, "corpus-sweep", binary, "--law", "hirsel.ai/fleet@1/laws/n3",
+                "--first-seed", "1", "--base-seeds", "3", "--tail-seeds", "2",
+                "--fault-points", "3", "--jobs", "2",
+                "--required-witness", "w0", "--required-witness", "w1", "--required-witness", "w2",
+                "--results", pos,
+            ], cwd=root, capture_output=True, text=True)
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+            rows = [json.loads(line) for line in pos.read_text().splitlines()]
+            self.assertEqual(sum(r["phase"] == "base" for r in rows), 3)
+            self.assertEqual(sum(r["phase"] == "prefix_replay" for r in rows), 6)
+            self.assertEqual(sum(r["phase"] == "fault_sweep" for r in rows), 3)
+            self.assertEqual(sorted(r["fault_point"] for r in rows if r["phase"] == "fault_sweep"), [0, 1, 2])
+            self.assertIn("witnesses=3/3 failures=0", ran.stderr)
+
+            for bug, expected_class in (
+                ("forget_open_permit", "restart:forgotten-open-permit"),
+                ("model_follow", "model_follow:action_disabled"),
+            ):
+                with self.subTest(bug=bug):
+                    neg = root / f"neg-{bug}.jsonl"
+                    bad = subprocess.run([
+                        SCRIPT, "corpus-sweep", binary, "--law", "hirsel.ai/fleet@1/laws/n3",
+                        "--first-seed", "1", "--base-seeds", "1", "--tail-seeds", "1",
+                        "--fault-points", "3", "--jobs", "2",
+                        "--extra-env", f"LAW_SIM_FLEET_N3_BUG={bug}",
+                        "--results", neg,
+                    ], cwd=root, capture_output=True, text=True)
+                    self.assertEqual(bad.returncode, 1, bad.stderr)
+                    reds = [json.loads(line) for line in neg.read_text().splitlines() if json.loads(line)["status"]]
+                    self.assertEqual(len(reds), 1)
+                    self.assertEqual(reds[0]["phase"], "fault_sweep")
+                    self.assertEqual(reds[0]["fault_point"], 2)
+                    self.assertEqual(reds[0]["failure_class"], expected_class)
+                    self.assertIn("LAW_SIM_FAULT_POINT=2", reds[0]["replay"])
+
 
 if __name__ == "__main__":
     unittest.main()

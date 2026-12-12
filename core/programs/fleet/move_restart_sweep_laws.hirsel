@@ -1,0 +1,909 @@
+// Fleet verification N3: witness-driven prefix corpus and deterministic
+// single-draw restart/fault-point sweep over durable controller state
+// (`live.Control`, `live.Deliveries`, `store.Db` on `std.sim.fs`), verified
+// against the closed V1 world via `std.model.follow`.
+const N3_PROVIDERS: u64 = 2
+
+const N3_MAX_DRAWS: u64 = 8
+
+const N3_FAULT_POINTS: u64 = 8
+
+const N3_SITE_TARGET: u64 = 10
+
+const N3_SITE_WINNER: u64 = 11
+
+const N3_SITE_CONTINUATION: u64 = 12
+
+const N3_SITE_FAULT_POINT: u64 = 20
+
+const N3_SITE_CRASH_CUT: u64 = 21
+
+type N3BugMode: key = BugNone | BugForgetOpenPermit | BugSecondPrimaryModelFollow
+
+type N3PrefixBoundary: key {
+    primary_target: u64,
+    recovery_target: u64,
+    competing_winner: u64,
+    kernel: fleet_kernel.move_kernel.State,
+    durable_bytes: Bytes,
+    head: fleet_kernel.move_kernel.HeadView
+}
+
+type N3ControllerFixture {
+    disk: SeatDisk,
+    catalog_id: store.StoreId,
+    db: store.Db,
+    tables: live.ControlTables,
+    delivery_tables: live.DeliveryTables,
+    control: live.Control,
+    deliveries: live.Deliveries,
+    head: fleet_kernel.move_kernel.HeadView,
+    next_holder: u64,
+    next_continue: u64,
+    protocol: List[SeatProtocolEvent],
+    tasks: Tasks,
+    clock: Clock,
+    seed: u64,
+    restarts: u64
+}
+
+fn n3_word_for(index: u64, arity: u64) -> u64 noalloc {
+    let mut lo: u64 = 0
+    let mut hi: u64 = 0xffffffffffffffff
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let (bucket, _) = int.mul_wide(mid, arity)
+        if bucket < index {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+fn n3_env_u64(grant: Env, key: String) -> Option[u64] {
+    match env.get(grant, key) {
+        Ok(Some(text)) => {
+            if text == "" {
+                return None
+            }
+            let parsed: Result[u64, ParseError] = int.parse(text)
+            match parsed {
+                Ok(n) => Some(n),
+                Error(_) => fail("fleet.n3: invalid u64 in \(key): \(text)"),
+            }
+        },
+        _ => None,
+    }
+}
+
+fn n3_env_str(grant: Env, key: String) -> String {
+    match env.get(grant, key) {
+        Ok(Some(text)) => string.from(text),
+        _ => string.new(),
+    }
+}
+
+fn n3_bug_mode(grant: Env) -> N3BugMode {
+    let mode = n3_env_str(grant, "LAW_SIM_FLEET_N3_BUG")
+    if mode == "" {
+        BugNone
+    } else if mode == "forget_open_permit_on_restart" {
+        BugForgetOpenPermit
+    } else if mode == "model_follow_second_primary" {
+        BugSecondPrimaryModelFollow
+    } else {
+        fail("fleet.n3: unknown LAW_SIM_FLEET_N3_BUG mode: \(mode)")
+    }
+}
+
+fn n3_parse_words(raw: String) -> List[u64] {
+    let mut words: List[u64] = list.new()
+    if raw == "" {
+        return take words
+    }
+    let mut start: u64 = 0
+    let bytes_data = string.as_bytes(raw)
+    let total = list.len(bytes_data)
+    for i in 0 .. total + 1 {
+        if i == total || bytes_data[i] == 44u8 {
+            let token = string.slice(raw, start, i)
+            let parsed: Result[u64, ParseError] = int.parse(token)
+            let Ok(value) = parsed else {
+                fail("fleet.n3: invalid prefix word \(token)")
+            }
+            list.push(mut words, value)
+            start = i + 1
+        }
+    }
+    take words
+}
+
+fn n3_parse_prefix(raw: String, tail: Option[u64]) -> std.sim.world.Script {
+    let bytes_data = string.as_bytes(raw)
+    let total = list.len(bytes_data)
+    let mut sep: Option[u64] = None
+    for i in 0 .. total {
+        if bytes_data[i] == 58u8 {
+            sep = Some(i)
+            break
+        }
+    }
+    let Some(colon) = sep else {
+        fail("fleet.n3: expected <p0_words>:<p1_words> in LAW_SIM_PREFIX, got \(raw)")
+    }
+    let p0 = n3_parse_words(string.slice(raw, 0, colon))
+    let p1 = n3_parse_words(string.slice(raw, colon + 1, total))
+    std.sim.world.Script(tail, streams: [take p0, take p1])
+}
+
+fn n3_format_prefix(s: std.sim.world.Script) -> String {
+    let mut out = string.new()
+    for p in 0 .. list.len(s.streams) {
+        if p > 0 {
+            string.push(mut out, ":")
+        }
+        let words = s.streams[p]
+        for i in 0 .. list.len(words) {
+            if i > 0 {
+                string.push(mut out, ",")
+            }
+            string.push(mut out, "\(words[i])")
+        }
+    }
+    take out
+}
+
+fn n3_make_script(
+    seed: u64,
+    tail_seed: u64,
+    raw_prefix: String,
+    fault_override: Option[u64],
+) -> std.sim.world.Script {
+    if raw_prefix != "" {
+        let mut parsed = n3_parse_prefix(raw_prefix, Some(tail_seed))
+        if let Some(point) = fault_override {
+            assert(point < N3_FAULT_POINTS)
+            assert(list.len(parsed.streams[1]) >= 1)
+            parsed.streams[1][0] = n3_word_for(point, N3_FAULT_POINTS)
+        }
+        return take parsed
+    }
+    let mut p0_plan = std.sim.world.plan(seed ^ 0x4e335030u64)
+    let target_word = n3_word_for(std.sim.world.pick(mut p0_plan, 2), 2)
+    let winner_word = n3_word_for(std.sim.world.pick(mut p0_plan, 2), 2)
+    let point = match fault_override {
+        Some(explicit) => {
+            assert(explicit < N3_FAULT_POINTS)
+            explicit
+        },
+        None => seed % N3_FAULT_POINTS,
+    }
+    let fault_word = n3_word_for(point, N3_FAULT_POINTS)
+    std.sim.world.Script(tail: Some(tail_seed), streams: [[target_word, winner_word], [fault_word]])
+}
+
+fn n3_has_witness(witnesses: List[(String, u64)], label: String) -> bool {
+    for (name, count) in witnesses {
+        if name == label && count > 0 {
+            return true
+        }
+    }
+    false
+}
+
+fn n3_genesis_head() -> fleet_kernel.move_kernel.HeadView {
+    fleet_kernel.move_kernel.HeadView(
+        pair: fleet_kernel.move_kernel.HeadPair(
+            epoch: 1,
+            holder: fleet_kernel.move_kernel.id16_from_u64(1),
+        ),
+        origin: Some(fleet_kernel.move_kernel.next_origin(
+            None,
+            1,
+            fleet_kernel.move_kernel.id16_zero(),
+            Adopt,
+        )),
+    )
+}
+
+fn n3_settings() -> fleet_kernel.move_kernel.Settings {
+    fleet_kernel.move_kernel.Settings(
+        max_outbox: Some(3),
+        max_history: Some(0),
+        barrier_window_ms: None,
+    )
+}
+
+fn n3_open_controller(tasks: Tasks, clock: Clock, seed: u64) -> N3ControllerFixture waits {
+    let disk = seat_disk(tasks, clock, std.sim.fs.new(), 1u64)
+    let mut db = seat_directory(tasks, disk.root, clock, 9500 + seed % 1000, None)
+    let catalog_id = store.identity(db)
+    let mut decl = result.unwrap(store.declare(db, Migrate))
+    let tables = result.unwrap(live.control_declare(mut decl))
+    let delivery_tables = result.unwrap(live.delivery_declare(mut decl, store.snapshot(db)))
+    let _ = result.unwrap(store.seal(mut db, take decl))
+    let head = n3_genesis_head()
+    let kernel = fleet_kernel.move_kernel.init_state(CLAIM_PLACE, 1, 1, 1, head)
+    let row = live.PlaceRow(
+        kernel: take kernel,
+        head_store: Some(catalog_id),
+        scope: None,
+        pool: None,
+        room: Process,
+        affinity: None,
+        net_allowances: None,
+    )
+    let ran = result
+        .unwrap(store.run(
+        mut db,
+        None,
+        (store.copy_env(tables.places), store.copy_env(row)),
+        fn(mut tx, e) -> Result[(), store.Error] {
+            store.put(mut tx, e.0, CLAIM_PLACE, clone(e.1))
+        },
+    ))
+    let Committed(done) = take ran else {
+        fail("fleet.n3: failed to commit genesis PlaceRow")
+    }
+    result.unwrap(store.durable(mut db, done.ticket))
+    let mut control = result
+        .unwrap(live.control_open(db, 0, clone(tables), n3_settings(), live.test_coordinates()))
+    let mut deliveries = result
+        .unwrap(live.delivery_open(
+        db,
+        control.tables.removals,
+        clone(delivery_tables),
+        fleet_signer(provide.random(9600 + seed % 1000)),
+    ))
+    result.unwrap(live.places_open(mut control, mut deliveries, db))
+    let mut protocol: List[SeatProtocolEvent] = list.new()
+    list.push(mut protocol, GenesisRead(head))
+    N3ControllerFixture(
+        disk: take disk,
+        catalog_id,
+        db: take db,
+        tables: take tables,
+        delivery_tables: take delivery_tables,
+        control: take control,
+        deliveries: take deliveries,
+        head,
+        next_holder: 2,
+        next_continue: fleet_kernel.move_world.FIRST_CONTINUE,
+        protocol: take protocol,
+        tasks,
+        clock,
+        seed,
+        restarts: 0,
+    )
+}
+
+fn n3_close_controller(take f: N3ControllerFixture) waits {
+    let N3ControllerFixture(disk: take disk, db: take db, ..) = take f
+    result.unwrap(store.close(take db))
+    let _ = unmount_seat_disk(take disk)
+}
+
+fn n3_stored_kernel(f: N3ControllerFixture) -> fleet_kernel.move_kernel.State waits {
+    let reader = result.unwrap(store.reader(f.db))
+    let row = option
+        .unwrap(result
+        .unwrap(store.get(reader, store.snapshot(f.db), f.tables.places, CLAIM_PLACE)))
+    clone(row.kernel)
+}
+
+fn n3_hot_kernel(f: N3ControllerFixture) -> fleet_kernel.move_kernel.State {
+    let Some(hot) = map.get(f.control.hot, CLAIM_PLACE) else {
+        fail("fleet.n3: CLAIM_PLACE missing from control.hot")
+    }
+    clone(hot.row.kernel)
+}
+
+fn n3_persist_kernel(mut f: N3ControllerFixture, take next: fleet_kernel.move_kernel.State) waits {
+    let row = live.PlaceRow(
+        kernel: take next,
+        head_store: Some(f.catalog_id),
+        scope: None,
+        pool: None,
+        room: Process,
+        affinity: None,
+        net_allowances: None,
+    )
+    let ran = result
+        .unwrap(store.run(
+        mut f.db,
+        None,
+        (store.copy_env(f.tables.places), store.copy_env(row)),
+        fn(mut tx, e) -> Result[(), store.Error] {
+            store.put(mut tx, e.0, CLAIM_PLACE, clone(e.1))
+        },
+    ))
+    let Committed(done) = take ran else {
+        fail("fleet.n3: failed to commit updated PlaceRow")
+    }
+    result.unwrap(store.durable(mut f.db, done.ticket))
+    result.unwrap(live.places_open(mut f.control, mut f.deliveries, f.db))
+}
+
+fn n3_persisted_actions(
+    before: fleet_kernel.move_kernel.State,
+    after: fleet_kernel.move_kernel.State,
+    ev: fleet_kernel.move_kernel.Event,
+    actions: List[fleet_kernel.move_kernel.Action],
+) -> bool {
+    for action in actions {
+        if let PersistState = action {
+            return true
+        }
+    }
+    if let HeadRead(_) = ev {
+        return before.known_head != after.known_head
+    }
+    false
+}
+
+fn n3_crash_and_restart(
+    take f: N3ControllerFixture,
+    point: u64,
+    crash_word: u64,
+    bug: N3BugMode,
+    after_undecided: bool,
+) -> N3ControllerFixture waits {
+    let expected_kernel = n3_stored_kernel(f)
+    let expected_bytes = result.unwrap(live.control_bytes(f.db, f.control))
+    let (
+        crashed_state,
+        _,
+    ) = fleet_kernel.move_kernel.step_with(f.control.policy, clone(expected_kernel), Crash)
+    assert(crashed_state.crashed)
+
+    // Power-cut the simulated disk after the durable barrier, then reopen the
+    // controller Store and run production `control_open` + `delivery_open` +
+    // `places_open`.
+    let N3ControllerFixture(
+        disk: take old_disk,
+        catalog_id,
+        db: take old_db,
+        tables: take tables,
+        delivery_tables: take delivery_tables,
+        head,
+        next_holder,
+        next_continue,
+        protocol: take protocol,
+        tasks,
+        clock,
+        seed,
+        restarts,
+        ..,
+    ) = take f
+    drop(take old_db)
+    let mut image = unmount_seat_disk(take old_disk)
+    let mut crash_plan = std.sim.world.plan(crash_word ^ (restarts + 1))
+    std.sim.fs.crash(mut image, mut crash_plan)
+    let next_disk = seat_disk(tasks, clock, take image, 2u64 + restarts)
+    let reopened_db = seat_directory(
+        tasks,
+        next_disk.root,
+        clock,
+        9700 + (seed + restarts) % 1000,
+        Some(catalog_id),
+    )
+    assert(store.identity(reopened_db) == catalog_id)
+    let mut control = result
+        .unwrap(live.control_open(
+        reopened_db,
+        0,
+        clone(tables),
+        n3_settings(),
+        live.test_coordinates(),
+    ))
+    let mut deliveries = result
+        .unwrap(live.delivery_open(
+        reopened_db,
+        control.tables.removals,
+        clone(delivery_tables),
+        fleet_signer(provide.random(9800 + (seed + restarts) % 1000)),
+    ))
+    result.unwrap(live.places_open(mut control, mut deliveries, reopened_db))
+    let mut restarted = N3ControllerFixture(
+        disk: take next_disk,
+        catalog_id,
+        db: take reopened_db,
+        tables: take tables,
+        delivery_tables: take delivery_tables,
+        control: take control,
+        deliveries: take deliveries,
+        head,
+        next_holder,
+        next_continue,
+        protocol: take protocol,
+        tasks,
+        clock,
+        seed,
+        restarts: restarts + 1,
+    )
+
+    // Deliberate V1 negative-control injection: simulate forgetting open
+    // permits across restart after an undecided claim.
+    if after_undecided && bug != BugNone {
+        let mut damaged = n3_hot_kernel(restarted)
+        list.clear(mut damaged.open_permits)
+        n3_persist_kernel(mut restarted, take damaged)
+    }
+
+    let restored_hot = n3_hot_kernel(restarted)
+    let restored_stored = n3_stored_kernel(restarted)
+    let restored_bytes = result.unwrap(live.control_bytes(restarted.db, restarted.control))
+    if bug != BugSecondPrimaryModelFollow {
+        if list.len(expected_kernel.open_permits) > 0 && list.len(restored_hot.open_permits) == 0 {
+            fail("fleet.restart violation seed=\(seed) point=\(point) class=forgotten-open-permit")
+        }
+        if restored_hot != expected_kernel
+            || restored_stored != expected_kernel
+            || restored_bytes != expected_bytes {
+            fail("fleet.restart violation seed=\(seed) point=\(point) class=state-mismatch")
+        }
+    }
+
+    // Verify kernel `Restart` replays every persisted outbox entry.
+    let (
+        recovered,
+        restart_actions,
+    ) = fleet_kernel.move_kernel.step_with(restarted.control.policy, take crashed_state, Restart)
+    assert(!recovered.crashed && recovered == expected_kernel)
+    let mut emitted: u64 = 0
+    for act in restart_actions {
+        if let EmitOutbox(_) = act {
+            emitted += 1
+        }
+    }
+    assert(emitted == list.len(expected_kernel.outbox))
+    list.push(mut restarted.protocol, ControllerRestarted)
+    take restarted
+}
+
+fn n3_step_controller(
+    mut f: N3ControllerFixture,
+    ev: fleet_kernel.move_kernel.Event,
+    cut: fleet_kernel.move_world.PersistCut,
+) -> (fleet_kernel.move_kernel.State, List[fleet_kernel.move_kernel.Action]) waits {
+    let before = n3_hot_kernel(f)
+    let (take next, take actions) = fleet_kernel.move_kernel.step_with(f.control.policy, before, ev)
+    let durable = n3_persisted_actions(before, next, ev, actions)
+    if cut != BeforePersist && durable {
+        n3_persist_kernel(mut f, clone(next))
+    }
+    (take next, take actions)
+}
+
+fn n3_exec_cas(mut f: N3ControllerFixture, auth: fleet_kernel.move_kernel.ClaimAuth) -> bool {
+    let holder = fleet_kernel.move_kernel.id16_from_u64(f.next_holder)
+    f.next_holder += 1
+    match fleet_kernel.move_kernel.claim_head(f.head, auth, holder) {
+        Ok(next_head) => {
+            f.head = next_head
+            list.push(mut f.protocol, HeadCas(next_head))
+            true
+        },
+        Error(OpenSuperseded(_)) => {
+            list.push(mut f.protocol, HeadCasSuperseded(auth.attempt))
+            false
+        },
+        Error(OpenMalformed) => fail("fleet.n3: malformed claim_head request"),
+    }
+}
+
+fn n3_spawn_continue(mut f: N3ControllerFixture) -> fleet_kernel.move_kernel.ClaimAuth {
+    let attempt = fleet_kernel.move_kernel.id16_from_u64(f.next_continue)
+    f.next_continue += 1
+    let auth = fleet_kernel.move_kernel.ClaimAuth(
+        expect: Some(f.head.pair),
+        attempt,
+        class: Continue,
+    )
+    list.push(mut f.protocol, ContinueLaunched(auth))
+    auth
+}
+
+fn n3_issue_primary(
+    mut f: N3ControllerFixture,
+    target: u64,
+    cut: fleet_kernel.move_world.PersistCut,
+) -> Option[fleet_kernel.move_kernel.PermitRow] waits {
+    let before = n3_hot_kernel(f)
+    let ev: fleet_kernel.move_kernel.Event = RequestMove(
+        target,
+        1,
+        before.desired_generation + 1,
+        0,
+    )
+    let (after, _) = n3_step_controller(mut f, ev, cut)
+    match cut {
+        BeforePersist => {
+            list.push(mut f.protocol, PermitCrashBeforePersist(target))
+            None
+        },
+        AfterPersist => {
+            let row = after.open_permits[0]
+            list.push(mut f.protocol, PermitCrashAfterPersist(row))
+            Some(row)
+        },
+        Commit => {
+            if list.len(after.open_permits) > list.len(before.open_permits) {
+                let row = after.open_permits[list.len(after.open_permits) - 1]
+                list.push(mut f.protocol, PermitStored(row))
+                Some(row)
+            } else {
+                list.push(mut f.protocol, MoveRefusedAfterRestart(target))
+                None
+            }
+        },
+    }
+}
+
+fn n3_issue_recovery(
+    mut f: N3ControllerFixture,
+    target: u64,
+    cut: fleet_kernel.move_world.PersistCut,
+) -> Option[fleet_kernel.move_kernel.PermitRow] waits {
+    let before = n3_hot_kernel(f)
+    let ev: fleet_kernel.move_kernel.Event = RequestRecovery(
+        target,
+        1,
+        before.open_permits[0].generation,
+        0,
+    )
+    let (after, _) = n3_step_controller(mut f, ev, cut)
+    match cut {
+        BeforePersist => {
+            list.push(mut f.protocol, RecoveryCrashBeforePersist(target))
+            None
+        },
+        AfterPersist => {
+            let row = after.open_permits[1]
+            list.push(mut f.protocol, RecoveryCrashAfterPersist(row))
+            Some(row)
+        },
+        Commit => {
+            let row = after.open_permits[1]
+            list.push(mut f.protocol, RecoveryStored(row))
+            Some(row)
+        },
+    }
+}
+
+fn n3_read_head_settle(
+    mut f: N3ControllerFixture,
+    cut: fleet_kernel.move_world.PersistCut,
+    expect_dead: bool,
+) waits {
+    let head = f.head
+    let (after, _) = n3_step_controller(mut f, HeadRead(head), cut)
+    match cut {
+        Commit => {
+            if expect_dead {
+                list.push(mut f.protocol, HeadSettledDead(f.head, after.incumbent_node))
+            } else {
+                list.push(mut f.protocol, HeadSettled(f.head, after.incumbent_node))
+            }
+        },
+        BeforePersist | AfterPersist => {
+            list.push(mut f.protocol, HeadReadCrash(cut))
+        },
+    }
+}
+
+fn n3_permit_auth(row: fleet_kernel.move_kernel.PermitRow) -> fleet_kernel.move_kernel.ClaimAuth {
+    fleet_kernel.move_kernel.ClaimAuth(
+        expect: Some(row.expect),
+        attempt: row.attempt,
+        class: Permit,
+    )
+}
+
+fn n3_run_case(
+    tasks: Tasks,
+    clock: Clock,
+    seed: u64,
+    script: std.sim.world.Script,
+    expected_boundary: Option[N3PrefixBoundary],
+    bug: N3BugMode,
+) -> (N3PrefixBoundary, u64, u64, List[(String, u64)]) waits {
+    // Two-provider explicit-prefix acceptance invariant (a10d7332): both
+    // providers must reach the prefix boundary entirely on explicit script words.
+    if std.sim.world.script_draw_index(script, N3_MAX_DRAWS, 0, 1) == None
+        || std.sim.world.script_draw_index(script, N3_MAX_DRAWS, 1, 0) == None {
+        fail("fleet.n3: truncated two-provider prefix")
+    }
+    let mut proto_plan = std.sim.world.plan_from(script, 0)
+    let mut fault_plan = std.sim.world.plan_from(script, 1)
+    let mut feedback = std.sim.world.new_feedback(N3_MAX_DRAWS)
+
+    let target_pick = std.sim.world.pick_observed(
+        mut proto_plan,
+        mut feedback,
+        0,
+        N3_SITE_TARGET,
+        2,
+    )
+    let winner_pick = std.sim.world.pick_observed(
+        mut proto_plan,
+        mut feedback,
+        0,
+        N3_SITE_WINNER,
+        2,
+    )
+    let primary_target = 2u64 + target_pick
+    let recovery_target = 3u64 - target_pick
+    let fault_point = std.sim.world.pick_observed(
+        mut fault_plan,
+        mut feedback,
+        1,
+        N3_SITE_FAULT_POINT,
+        N3_FAULT_POINTS,
+    )
+    let draws = std.sim.world.feedback_draws(feedback)
+    assert(draws[0].point.provider == 0 && draws[0].point.slot == 0)
+    assert(draws[1].point.provider == 0 && draws[1].point.slot == 1)
+    assert(draws[2].point.provider == 1 && draws[2].point.slot == 0)
+
+    let mut f = n3_open_controller(tasks, clock, seed)
+    let boundary = N3PrefixBoundary(
+        primary_target,
+        recovery_target,
+        competing_winner: winner_pick,
+        kernel: n3_stored_kernel(f),
+        durable_bytes: result.unwrap(live.control_bytes(f.db, f.control)),
+        head: f.head,
+    )
+    if let Some(expected) = expected_boundary {
+        if boundary != expected {
+            fail("fleet.n3: different durable controller state at prefix boundary")
+        }
+    }
+
+    // Post-boundary continuation draws come from the tail seed.
+    let continuation_word = std.sim.world.pick_observed(
+        mut proto_plan,
+        mut feedback,
+        0,
+        N3_SITE_CONTINUATION,
+        65536,
+    )
+    let crash_word = std.sim.world.pick_observed(
+        mut fault_plan,
+        mut feedback,
+        1,
+        N3_SITE_CRASH_CUT,
+        65536,
+    )
+
+    if fault_point == 0 {
+        // Point 0: clean primary move + settlement + Continue to epoch bound.
+        let p1 = option.unwrap(n3_issue_primary(mut f, primary_target, Commit))
+        assert(n3_exec_cas(mut f, n3_permit_auth(p1)))
+        n3_read_head_settle(mut f, Commit, false)
+        let cont = n3_spawn_continue(mut f)
+        assert(n3_exec_cas(mut f, cont))
+        n3_read_head_settle(mut f, Commit, false)
+    } else if fault_point == 1 {
+        // Point 1: controller crash BEFORE primary permit persist -> restart
+        // restores exact genesis state -> retry move -> settle.
+        let _ = n3_issue_primary(mut f, primary_target, BeforePersist)
+        let next_f = n3_crash_and_restart(take f, fault_point, crash_word, bug, false)
+        f = take next_f
+        let p1 = option.unwrap(n3_issue_primary(mut f, primary_target, Commit))
+        assert(n3_exec_cas(mut f, n3_permit_auth(p1)))
+        n3_read_head_settle(mut f, Commit, false)
+    } else if fault_point == 2 {
+        // Point 2: controller crash AFTER primary permit persist -> restart
+        // restores open permit & outbox and re-releases the committed permit.
+        let p1 = option.unwrap(n3_issue_primary(mut f, primary_target, AfterPersist))
+        let next_f = n3_crash_and_restart(take f, fault_point, crash_word, bug, false)
+        f = take next_f
+        assert(n3_exec_cas(mut f, n3_permit_auth(p1)))
+        n3_read_head_settle(mut f, Commit, false)
+    } else if fault_point == 3 {
+        // Point 3: ClaimUndecided persisted -> crash AFTER persist -> restart
+        // restores exact open permit -> second primary MUST be refused ->
+        // original primary wins CAS and settles Won.
+        let p1 = option.unwrap(n3_issue_primary(mut f, primary_target, Commit))
+        let _ = n3_step_controller(mut f, ClaimOutcome(p1.attempt, ClaimUndecided), AfterPersist)
+        list.push(mut f.protocol, ClaimUndecidedObserved(p1.attempt, AfterPersist))
+        let next_f = n3_crash_and_restart(take f, fault_point, crash_word, bug, true)
+        f = take next_f
+        let second = n3_issue_primary(mut f, recovery_target, Commit)
+        if bug == BugSecondPrimaryModelFollow {
+            // In the model-follow negative control, the buggy controller
+            // forgot `open_permits` and issued an unauthorized second primary;
+            // executing its CAS must be rejected by `std.model.follow`.
+            let p2 = option.unwrap(second)
+            assert(n3_exec_cas(mut f, n3_permit_auth(p2)))
+            n3_read_head_settle(mut f, Commit, false)
+        } else {
+            assert(second == None)
+            assert(n3_exec_cas(mut f, n3_permit_auth(p1)))
+            n3_read_head_settle(mut f, Commit, false)
+        }
+    } else if fault_point == 4 {
+        // Point 4: competing recovery permit (Rule F1) persisted -> crash AFTER
+        // persist -> restart restores BOTH open permits -> one wins CAS, the
+        // other is superseded -> settle Won.
+        let p1 = option.unwrap(n3_issue_primary(mut f, primary_target, Commit))
+        let p2 = option.unwrap(n3_issue_recovery(mut f, recovery_target, AfterPersist))
+        let next_f = n3_crash_and_restart(take f, fault_point, crash_word, bug, false)
+        f = take next_f
+        if winner_pick == 0 {
+            assert(n3_exec_cas(mut f, n3_permit_auth(p1)))
+            assert(!n3_exec_cas(mut f, n3_permit_auth(p2)))
+        } else {
+            assert(n3_exec_cas(mut f, n3_permit_auth(p2)))
+            assert(!n3_exec_cas(mut f, n3_permit_auth(p1)))
+        }
+        n3_read_head_settle(mut f, Commit, false)
+    } else if fault_point == 5 {
+        // Point 5: three pending CAS operations (primary + recovery + incumbent
+        // Continue) -> incumbent Continue wins -> both permits superseded ->
+        // crash BEFORE settlement persist -> restart restores both permits ->
+        // ReadHead settles Dead.
+        let p1 = option.unwrap(n3_issue_primary(mut f, primary_target, Commit))
+        let p2 = option.unwrap(n3_issue_recovery(mut f, recovery_target, Commit))
+        let cont = n3_spawn_continue(mut f)
+        assert(n3_exec_cas(mut f, cont))
+        assert(!n3_exec_cas(mut f, n3_permit_auth(p1)))
+        assert(!n3_exec_cas(mut f, n3_permit_auth(p2)))
+        n3_read_head_settle(mut f, BeforePersist, true)
+        let next_f = n3_crash_and_restart(take f, fault_point, crash_word, bug, false)
+        f = take next_f
+        n3_read_head_settle(mut f, Commit, true)
+    } else if fault_point == 6 {
+        // Point 6: Timeout stutter + Duplicate stutter + Permit CAS + winner
+        // Continue before settlement -> crash BEFORE settlement persist ->
+        // restart restores pre-settlement open permit -> settle Won at epoch 3.
+        let p1 = option.unwrap(n3_issue_primary(mut f, primary_target, Commit))
+        let _ = n3_step_controller(mut f, Timeout(ClaimSettlement(p1.attempt)), Commit)
+        list.push(mut f.protocol, TimeoutObserved(p1.attempt, Commit))
+        let _ = n3_step_controller(mut f, Duplicate(p1.attempt.lo), Commit)
+        list.push(mut f.protocol, PermitReplay(p1.attempt))
+        assert(n3_exec_cas(mut f, n3_permit_auth(p1)))
+        let cont = n3_spawn_continue(mut f)
+        assert(n3_exec_cas(mut f, cont))
+        n3_read_head_settle(mut f, BeforePersist, false)
+        let next_f = n3_crash_and_restart(take f, fault_point, crash_word, bug, false)
+        f = take next_f
+        n3_read_head_settle(mut f, Commit, false)
+    } else {
+        // Point 7: Timeout persisted -> crash AFTER persist -> restart restores
+        // open permit & ReadHead outbox -> Permit CAS + winner Continue ->
+        // settle Won at epoch 3.
+        let p1 = option.unwrap(n3_issue_primary(mut f, primary_target, Commit))
+        let _ = n3_step_controller(mut f, Timeout(ClaimSettlement(p1.attempt)), AfterPersist)
+        list.push(mut f.protocol, TimeoutObserved(p1.attempt, AfterPersist))
+        let next_f = n3_crash_and_restart(take f, fault_point, crash_word, bug, false)
+        f = take next_f
+        assert(n3_exec_cas(mut f, n3_permit_auth(p1)))
+        let cont = n3_spawn_continue(mut f)
+        assert(n3_exec_cas(mut f, cont))
+        n3_read_head_settle(mut f, Commit, false)
+    }
+
+    let tape = clone(f.protocol)
+    n3_close_controller(take f)
+    let (_, witnesses) = follow_seat_protocol(tape)
+    (take boundary, continuation_word, fault_point, take witnesses)
+}
+
+fn n3_record_v1_probes(w: List[(String, u64)]) {
+    let w1 = n3_has_witness(w, "reached epoch bound")
+    // vopr probe
+    let _ = std.prop.sometimes("reached epoch bound", w1)
+    let w2 = n3_has_witness(w, "two competing permits")
+    // vopr probe
+    let _ = std.prop.sometimes("two competing permits", w2)
+    let w3 = n3_has_witness(w, "three pending CAS operations")
+    // vopr probe
+    let _ = std.prop.sometimes("three pending CAS operations", w3)
+    let w4 = n3_has_witness(w, "Continue preserved Permit lineage")
+    // vopr probe
+    let _ = std.prop.sometimes("Continue preserved Permit lineage", w4)
+    let w5 = n3_has_witness(w, "Permit won with a competitor")
+    // vopr probe
+    let _ = std.prop.sometimes("Permit won with a competitor", w5)
+    let w6 = n3_has_witness(w, "CAS superseded")
+    // vopr probe
+    let _ = std.prop.sometimes("CAS superseded", w6)
+    let w7 = n3_has_witness(w, "duplicate stutter")
+    // vopr probe
+    let _ = std.prop.sometimes("duplicate stutter", w7)
+    let w8 = n3_has_witness(w, "read settled Won")
+    // vopr probe
+    let _ = std.prop.sometimes("read settled Won", w8)
+    let w9 = n3_has_witness(w, "read settled Dead")
+    // vopr probe
+    let _ = std.prop.sometimes("read settled Dead", w9)
+    let w10 = n3_has_witness(w, "proved winner after lost reply and restart")
+    // vopr probe
+    let _ = std.prop.sometimes("proved winner after lost reply and restart", w10)
+    let w11 = n3_has_witness(w, "timeout stutter")
+    // vopr probe
+    let _ = std.prop.sometimes("timeout stutter", w11)
+    let w12 = n3_has_witness(w, "crash before permit commit")
+    // vopr probe
+    let _ = std.prop.sometimes("crash before permit commit", w12)
+    let w13 = n3_has_witness(w, "restart released committed permit")
+    // vopr probe
+    let _ = std.prop.sometimes("restart released committed permit", w13)
+    let w14 = n3_has_witness(w, "undecided crash restart refused another primary")
+    // vopr probe
+    let _ = std.prop.sometimes("undecided crash restart refused another primary", w14)
+}
+
+/// bug: Controller restart loses durable move state (such as an open permit after
+/// ClaimUndecided) or diverges from the closed V1 move protocol under single-draw
+/// restart/fault-point deviations and prefix-replay continuations.
+/// oracle: Every fault point 0..7 restores the exact pre-crash durable PlaceRow
+/// and controller bytes after a simulated disk power cut, preserves identical
+/// prefix-boundary state across distinct tail seeds, and conforms to the closed V1
+/// world via `std.model.follow`, covering all 14 V1 protocol witnesses across seeds.
+@test
+fn fleet_move_prefix_restart_sweep(
+    tasks: Tasks,
+    clock: Clock,
+    seed_grant: Env,
+    out: Stdout,
+) -> Result[(), ()] waits {
+    let seed = match std.sim.world.test_seed(seed_grant) {
+        Some(n) => n,
+        None => 1,
+    }
+    let mode = n3_env_str(seed_grant, "LAW_SIM_MODE")
+    let raw_prefix = n3_env_str(seed_grant, "LAW_SIM_PREFIX")
+    let tail_override = n3_env_u64(seed_grant, "LAW_SIM_TAIL_SEED")
+    let fault_override = n3_env_u64(seed_grant, "LAW_SIM_FAULT_POINT")
+    let bug = n3_bug_mode(seed_grant)
+    let base_tail = seed ^ 0x51a7u64
+    let script = n3_make_script(seed, base_tail, raw_prefix, fault_override)
+    let (
+        boundary,
+        base_cont,
+        point,
+        witnesses,
+    ) = n3_run_case(tasks, clock, seed, clone(script), None, bug)
+    n3_record_v1_probes(witnesses)
+
+    if mode == "prefix-replay" {
+        let alt_tail = match tail_override {
+            Some(explicit) => explicit,
+            None => int.wrapping_add(base_tail, 1),
+        }
+        let mut branch: std.sim.world.Script = clone(script)
+        branch.tail = Some(alt_tail)
+        let (
+            _,
+            branch_cont,
+            _,
+            branch_witnesses,
+        ) = n3_run_case(tasks, clock, seed, take branch, Some(boundary), bug)
+        assert(branch_cont != base_cont)
+        n3_record_v1_probes(branch_witnesses)
+    } else if mode == "" && bug == BugNone {
+        // Every base seed also checks deterministic two-provider prefix replay:
+        // identical durable boundary state with a varied tail continuation.
+        let mut branch: std.sim.world.Script = clone(script)
+        branch.tail = Some(int.wrapping_add(base_tail, 1))
+        let (
+            _,
+            branch_cont,
+            _,
+            _,
+        ) = n3_run_case(tasks, clock, seed, take branch, Some(boundary), BugNone)
+        assert(branch_cont != base_cont)
+    }
+
+    let prefix_text = n3_format_prefix(script)
+    let _ = stdout.write(
+        out, "fault-points \(N3_FAULT_POINTS)\ncorpus-prefix p\(point) \(prefix_text)\n",
+    )
+    Ok(())
+}

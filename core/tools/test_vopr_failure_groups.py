@@ -516,6 +516,65 @@ print(json.dumps({"tests": rows}))
             "crash sim restored a backup leased on Tiered": True,
         })
 
+    def test_fleet_n3_restart_and_model_follow_failures_group_cleanly(self):
+        probes = {}
+        laws = prepare.seeded_package_laws(prepare.ROOT / "core/programs/fleet", probes)
+        law_name = "hirsel.ai/fleet@1/laws/fleet_move_prefix_restart_sweep"
+        self.assertIn(law_name, laws)
+        self.assertEqual(len(probes[law_name]), 14)
+        self.assertIn("undecided crash restart refused another primary", probes[law_name])
+        with tempfile.TemporaryDirectory() as directory:
+            run = Path(directory)
+            rows = [
+                {
+                    **red(
+                        'Fail("fleet.restart violation seed=1 point=3 class=forgotten-open-permit") '
+                        'at fleet/move_restart_sweep_laws.hirsel:400:13\n',
+                        law=law_name,
+                    ),
+                    "seed": 1,
+                    "phase": "fault_sweep",
+                    "corpus_seed": 1,
+                    "fault_point": 3,
+                },
+                {
+                    **red(
+                        'Fail("fleet.restart violation seed=9 point=3 class=forgotten-open-permit") '
+                        'at fleet/move_restart_sweep_laws.hirsel:400:13\n',
+                        law=law_name,
+                    ),
+                    "seed": 9,
+                    "phase": "fault_sweep",
+                    "corpus_seed": 9,
+                    "fault_point": 3,
+                },
+                {
+                    **red(
+                        'Fail("Fleet move trace rejected at step 5 (ExecCas(2)): action disabled") '
+                        'at fleet/move_network_trace.hirsel:220:13\n',
+                        law=law_name,
+                    ),
+                    "seed": 1,
+                    "phase": "fault_sweep",
+                    "corpus_seed": 1,
+                    "fault_point": 3,
+                },
+            ]
+            for row in rows:
+                row["failure_class"] = sim_campaign.failure_class(row)
+            with gzip.open(run / "fleet-n3.jsonl.gz", "wt") as stream:
+                for row in rows:
+                    print(json.dumps(row), file=stream)
+            self.assertEqual(publish(run), 0)
+            groups = [json.loads(line) for line in (run / "failure-groups.jsonl").read_text().splitlines()]
+            self.assertEqual(
+                [(g["group"], g["count"], g["phase"], g["fault_point"]) for g in groups],
+                [
+                    ([law_name, "seed_red", "restart:forgotten-open-permit"], 2, "fault_sweep", 3),
+                    ([law_name, "seed_red", "model_follow:action_disabled"], 1, "fault_sweep", 3),
+                ],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
