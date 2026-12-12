@@ -1482,6 +1482,117 @@ pub fn check_checkpoint_root(
     disk_io(host.close(take file))
 }
 
+// A resealed Directory foundation has no prior index. Verify inherited
+// frames against their recovered pointers before indexing their new wire bytes.
+fn unindexed_frame_digest(
+    d: Dir,
+    id: types.StoreKey,
+    row: FrameLocation,
+    mut zstd: ZstdSlot,
+) -> Result[Inline[u8, 32], types.Failure] waits {
+    let place = row.place
+    let path = paged_pack_path(place.pack)?
+    let blob = row.class == 1 || row.class == 4
+    let width: u64 = int.widen(place.wire)
+    let logical: u64 = int.widen(place.logical)
+    let limit = if blob {
+        BLOB_LIMIT
+    } else {
+        PAGE_LIMIT
+    }
+    let minimum = if blob {
+        8u64
+    } else {
+        page_layout.HEADER
+    }
+    if place.offset < 72 || width == 0 || width > logical || logical < minimum || logical > limit {
+        return Error(format.disk_fault(path, place.offset, Malformed))
+    }
+    let mut file = disk_io(host.open(d, path, Read))?
+    let pack = read_disk_bytes(mut file, path, 0, 72)?
+    let header = disk_read_header(path, pack, 3, Some(place.pack), Some(id))?
+    if header.class != row.class {
+        return Error(format.disk_fault(path, 0, Header))
+    }
+    let head = read_disk_bytes(mut file, path, place.offset, 16)?
+    let frame = disk_read_pack_frame_head(path, head, place.offset, row.class)?
+    disk_check_frame_kind(path, header.context, frame.kind, frame.flags, place.offset, row.class)?
+    let kind = if blob {
+        0x0022u16
+    } else {
+        0x0021u16
+    }
+    if frame.kind != kind
+        || frame.size != width
+        || (frame.flags & 2 != 0) != (place.wire < place.logical) {
+        return Error(format.disk_fault(path, place.offset, Checksum))
+    }
+    let digest = if frame.flags & 2 != 0 {
+        let target = if blob {
+            format.TieredBlob(page_layout.blob_place(place, 0))
+        } else {
+            format.TieredPage(page_layout.page_place(place))
+        }
+        let raw = read_disk_bytes(mut file, path, place.offset, 16 + width)?
+        let _ = read_tiered_frame(path, id, target, raw, place.offset, place.stamp + 1, mut zstd)?
+        std.sha256.hash(raw)
+    } else {
+        unindexed_raw_digest(mut file, path, header.context, place, head, frame, blob)?
+    }
+    disk_io(host.close(take file))?
+    Ok(digest)
+}
+
+fn unindexed_raw_digest(
+    mut file: HostFile,
+    path: String,
+    context: format.DiskContext,
+    place: page_layout.LocatedFrame,
+    head: Bytes,
+    frame: format.DiskFrameHead,
+    blob: bool,
+) -> Result[Inline[u8, 32], types.Failure] waits {
+    let mut envelope = types.capacity(format.disk_check_start(context, place.offset, head))?
+    let mut body = std.check.start()
+    let mut digest = std.sha256.start()
+    std.sha256.add(mut digest, head, 0, 16)
+    let mut read = 0u64
+    while read < frame.size limit frame.size {
+        let width = order.min(65536u64, frame.size - read)
+        let raw = read_disk_bytes(mut file, path, place.offset + 16 + read, width)?
+        if read == 0 {
+            let stamp: u64 = list.word_le(
+                raw,
+                if blob {
+                    0u64
+                } else {
+                    8u64
+                },
+            )
+            if stamp != place.stamp {
+                return Error(format.disk_fault(path, place.offset, Checksum))
+            }
+        }
+        std.check.add(mut envelope, raw, 0, width)
+        std.check.add(
+            mut body,
+            raw,
+            if blob && read == 0 {
+                8u64
+            } else {
+                0u64
+            },
+            width,
+        )
+        std.sha256.add(mut digest, raw, 0, width)
+        read += width
+    }
+    if std.check.finish(envelope) != frame.checksum || std.check.finish(body) != place.checksum {
+        return Error(format.disk_fault(path, place.offset, Checksum))
+    }
+    Ok(std.sha256.finish(digest))
+}
+
 pub fn write_checkpoint_index(
     d: Dir,
     id: types.StoreKey,
@@ -1490,6 +1601,7 @@ pub fn write_checkpoint_index(
     removals: List[u64],
 ) -> Result[page_layout.CheckpointRoot, types.Failure] waits {
     let mut prior: Option[(HostFile, CheckpointTables)] = None
+    let mut zstd = zstd_slot()
     let context = format.DiskContext(store: id, role: 3, seq)
     let mut raw = types.capacity(format.disk_header_bytes(context, 0, 0, 2))?
     let mut frames: List[CheckpointRecord] = list.new()
@@ -1498,10 +1610,7 @@ pub fn write_checkpoint_index(
     while let Some((stamp, row)) = std.omap.next(mut rows) forever {
         let frame = if let Some(digest) = row.wire_digest {
             CheckpointFrame(place: row.place, class: row.class, digest)
-        } else {
-            let Some(root) = locations.checkpoint else {
-                return Error(format.disk_fault("MANIFEST", 72, Dangling(stamp)))
-            }
+        } else if let Some(root) = locations.checkpoint {
             let path = paged_pack_path(root.pack)?
             if option.is_none(prior) {
                 let mut file = open_checkpoint_index(d, id, root)?
@@ -1521,6 +1630,9 @@ pub fn write_checkpoint_index(
                 return Error(format.disk_fault(path, root.node.offset, Malformed))
             }
             found
+        } else {
+            let digest = unindexed_frame_digest(d, id, row, mut zstd)?
+            CheckpointFrame(place: row.place, class: row.class, digest)
         }
         types.capacity(list.try_reserve(mut frames, 1))?
         let links = append_checkpoint_links(mut raw, stamp, row)?
