@@ -1,0 +1,486 @@
+type Op: send = Claim(u64, u64) | Renew(u64, u64, u64) | Release(u64, u64) | Read
+
+type Call: send {
+    op: Op,
+    boot: u64,
+    epoch: u64,
+}
+
+type Row: key {
+    holder: HolderId,
+    term: u64,
+    state: LeaseState,
+    epoch: u64,
+    until: u64,
+    updated: u64,
+    seq: u64,
+}
+
+type Reply: key = Granted(LeaseGrant) | Released | Observed(Row) | Refused(DirError)
+
+type History = std.sim.lincheck.History[u64, Call, Reply]
+
+const LEASE: u64 = 40
+
+const FIRST_RENEW: u64 = 16
+
+fn holder(id: u64) -> HolderId {
+    HolderId(node: 1, incarnation: id, session_key_digest: (id, 0, 0, 0))
+}
+
+fn grant(call: Call, term: u64, lease: u64, wait: u64, seq: u64) -> Reply {
+    Granted(LeaseGrant(
+        term,
+        lease_ns: lease,
+        wait_ns: wait,
+        dir_boot_ns: call.boot,
+        dir_epoch: call.epoch,
+        seq: seq,
+    ))
+}
+
+// Zero drift, one lease duration, and identical clock rates. The scripted writer
+// opens at boot zero each time. A definite renewal before the cut fixes the
+// global quarantine at LEASE on reopen, so each key has an independent model.
+fn spec(row: Option[Row], call: Call) -> (Option[Row], Reply) {
+    let quarantine = if call.epoch == 1 {
+        0u64
+    } else {
+        LEASE
+    }
+    match call.op {
+        Read => match row {
+            Some(current) => (row, Observed(current)),
+            None => (row, Refused(Unknown)),
+        },
+        Claim(id, expected) => {
+            if call.boot < quarantine {
+                return (row, Refused(Quarantined(quarantine - call.boot)))
+            }
+            let term = match row {
+                Some(current) => current.term,
+                None => 0u64,
+            }
+            if term != expected {
+                return (row, Refused(Stale(term)))
+            }
+            if let Some(current) = row {
+                if current.epoch == call.epoch {
+                    if call.boot < current.updated {
+                        return (row, Refused(RegressedHead))
+                    }
+                    if call.boot < current.until {
+                        return (row, Refused(Held(current.until - call.boot)))
+                    }
+                }
+            }
+            let next = Row(
+                holder: holder(id),
+                term: term + 1,
+                state: AwaitingRenew,
+                epoch: call.epoch,
+                until: call.boot + FIRST_RENEW,
+                updated: call.boot,
+                seq: 0,
+            )
+            (Some(next), grant(call, next.term, 0, FIRST_RENEW, 0))
+        },
+        Renew(id, term, seq) => {
+            let Some(current) = row else {
+                return (row, Refused(Unknown))
+            }
+            if current.holder != holder(id) || current.term != term {
+                return (row, Refused(Stale(current.term)))
+            }
+            if seq <= current.seq {
+                return (row, Refused(StaleSequence(current.seq)))
+            }
+            let live = if current.epoch == call.epoch {
+                if current.state != Retired && call.boot < current.updated {
+                    return (row, Refused(RegressedHead))
+                }
+                call.boot < current.until && current.state != Retired
+            } else {
+                call.boot < quarantine && current.state == Active
+            }
+            if !live {
+                return (row, Refused(Expired))
+            }
+            let next = Row(
+                holder: current.holder,
+                term,
+                state: Active,
+                epoch: call.epoch,
+                until: call.boot + LEASE,
+                updated: call.boot,
+                seq,
+            )
+            (Some(next), grant(call, term, LEASE, LEASE, seq))
+        },
+        Release(id, term) => {
+            let Some(current) = row else {
+                return (row, Refused(Unknown))
+            }
+            if current.holder != holder(id) || current.term != term {
+                return (row, Refused(Stale(current.term)))
+            }
+            if current.epoch != call.epoch
+                || current.state == Retired
+                || call.boot >= current.until {
+                return (row, Refused(Expired))
+            }
+            if call.boot < current.updated {
+                return (row, Refused(RegressedHead))
+            }
+            let mut retired = clone(current)
+            retired.state = Retired
+            retired.updated = call.boot
+            (Some(take retired), Released)
+        },
+    }
+}
+
+fn verify(history: History) -> std.sim.lincheck.Verdict {
+    std.sim.lincheck.check(
+        history,
+        None,
+        spec,
+        std.sim.lincheck.Bounds(steps: 1000000, states: 4096, bytes: 1048576),
+    )
+}
+
+fn open(
+    tasks: Tasks,
+    clock: Clock,
+    dir: Dir,
+    create: bool,
+) -> (store.Db, DirectoryHandles[u64], DirSession) waits {
+    let mut settings = store.default_settings()
+    settings.create = Some(create)
+    settings.group_commits = Some(1)
+    let opening = store.writer_opening(Directory, 67108864, settings)
+    let mut db = result.unwrap(store.open(tasks, dir, clock, provide.random(9565), opening))
+    let mut schema = result.unwrap(store.declare(
+        db,
+        if create {
+            Migrate
+        } else {
+            Open
+        },
+    ))
+    let handles = result.unwrap(declare_directory(mut schema, "linear", std.codec.key_u64()))
+    let schema_ticket = result.unwrap(store.seal(mut db, take schema))
+    result.unwrap(store.durable(mut db, schema_ticket))
+    let opened = result
+        .unwrap(store.run(
+        mut db,
+        None,
+        store.copy_env(handles),
+        fn(mut tx, h) -> Result[DirSession, DirError] {
+            let config = DirectoryConfig(
+                partition_id: 0,
+                drift_ppm: 0,
+                default_lease_ns: LEASE,
+                max_lease_cap_ns: LEASE,
+                first_renew_ns: FIRST_RENEW,
+                wait_unit: Nanoseconds,
+            )
+            open_writer_tx(mut tx, h, config, 1u64, 5u64, 0)
+        },
+    ))
+    let session = result.unwrap(durable_result(mut db, take opened))
+    (take db, take handles, session)
+}
+
+fn read_reply(tx: store.Tx, h: DirectoryHandles[u64], key: u64) -> Reply {
+    match read_tx(tx, h, key) {
+        Ok(
+            row,
+        ) => Observed(Row(
+            holder: row.holder,
+            term: row.term,
+            state: row.state,
+            epoch: row.dir_epoch,
+            until: row.exclusion_end_boot_ns,
+            updated: row.last_dir_boot_ns,
+            seq: row.seq,
+        )),
+        Error(StoreErr) => fail("lease lookup failed in Store"),
+        Error(error) => Refused(error),
+    }
+}
+
+fn apply(
+    mut db: store.Db,
+    handles: DirectoryHandles[u64],
+    session: DirSession,
+    key: u64,
+    call: Call,
+    delivery: u64,
+) -> Reply waits {
+    if let Read = call.op {
+        let read = result
+            .unwrap(store.look(
+            result.unwrap(store.reader(db)),
+            store.snapshot(db),
+            None,
+            (store.copy_env(handles), key),
+            fn(tx, input) -> Reply {
+                read_reply(tx, input.0, input.1)
+            },
+        ))
+        let Seen(seen) = read else {
+            fail("lease lookup did not return")
+        }
+        return seen.value
+    }
+    let outcome = result
+        .unwrap(store.run(
+        mut db,
+        None,
+        (store.copy_env(handles), session, key, call, delivery),
+        fn(mut tx, input) -> Result[Reply, DirError] {
+            let h = view input.0
+            let s = input.1
+            let k = input.2
+            let req = input.3
+            let holder_boot = input.4
+            match req.op {
+                Claim(
+                    id,
+                    term,
+                ) => Ok(Granted(
+                    claim_tx(
+                        mut tx,
+                        h,
+                        s,
+                        req.boot,
+                        ClaimReq(
+                            key: k,
+                            holder: holder(id),
+                            expect_term: term,
+                            holder_boot_ns: holder_boot,
+                            reported_drift_ppm: 0,
+                            payload: b"",
+                        ),
+                    )?,
+                )),
+                Renew(
+                    id,
+                    term,
+                    seq,
+                ) => Ok(Granted(
+                    renew_tx(
+                        mut tx,
+                        h,
+                        s,
+                        req.boot,
+                        RenewReq(
+                            key: k,
+                            holder: holder(id),
+                            term: term,
+                            seq: seq,
+                            lease_ns: LEASE,
+                            holder_boot_ns: holder_boot,
+                            reported_drift_ppm: 0,
+                            max_rtt_ns: 0,
+                        ),
+                    )?,
+                )),
+                Release(id, term) => {
+                    release_tx(
+                        mut tx,
+                        h,
+                        s,
+                        req.boot,
+                        ReleaseReq(key: k, holder: holder(id), term: term),
+                    )?
+                    Ok(Released)
+                },
+                Read => fail("read sent to write transaction"),
+            }
+        },
+    ))
+    match durable_result(mut db, take outcome) {
+        Ok(reply) => reply,
+        Error(StoreErr) => fail("lease transaction failed in Store"),
+        Error(error) => Refused(error),
+    }
+}
+
+type Response = At(u64) | Timeout(u64) | Witness(u64, Option[u64])
+
+type Request {
+    key: u64,
+    invoke: u64,
+    deliver: u64,
+    response: Response,
+    op: Op,
+}
+
+fn request(key: u64, invoke: u64, deliver: u64, response: Response, op: Op) -> Request {
+    Request(key, invoke, deliver, response, op)
+}
+
+// Calls overlap on the transport timeline. The exclusive writer takes them in
+// delivery order; response delivery can reorder them again. A timeout does
+// not cancel a queued request. A cut loses both queued requests and replies.
+fn replay(
+    mut history: History,
+    mut db: store.Db,
+    handles: DirectoryHandles[u64],
+    session: DirSession,
+    epoch: u64,
+    origin: u64,
+    cut: u64,
+    requests: List[Request],
+) waits {
+    let mut queue: List[(u64, u64)] = list.new()
+    for i in 0 .. list.len(requests) {
+        list.push(mut queue, (requests[i].deliver, i))
+    }
+    list.sort_ordered(mut queue)
+    for (delivery, i) in queue {
+        let r = view requests[i]
+        assert(r.invoke < delivery && r.invoke < cut)
+        let call = Call(op: r.op, boot: delivery - origin, epoch)
+        let completion: std.sim.lincheck.Completion[Reply] = if delivery >= cut {
+            Indeterminate
+        } else {
+            let reply = apply(mut db, handles, session, r.key, call, delivery)
+            match r.response {
+                At(at) => {
+                    assert(at > delivery)
+                    if at < cut {
+                        Returned(at, reply)
+                    } else {
+                        Indeterminate
+                    }
+                },
+                Timeout(at) => {
+                    assert(r.invoke < at && at < delivery)
+                    Indeterminate
+                },
+                Witness(at, expected_epoch) => {
+                    assert(delivery < at && at < cut)
+                    match reply {
+                        Observed(row) => assert(expected_epoch == Some(row.epoch)),
+                        Refused(Unknown) => assert(expected_epoch == None),
+                        _ => fail("expected a lookup result at the fault boundary"),
+                    }
+                    Returned(at, reply)
+                },
+            }
+        }
+        let _ = std.sim.lincheck.record(mut history, r.key, r.invoke, call, completion)
+    }
+}
+
+/// bug: A timeout, reply reordering, or power cut lets a lease operation escape its term or writer epoch.
+/// oracle: Real directory transactions and recovery must explain all definite replies under the independent per-key lease model.
+@test
+fn faulted_history_is_linearizable(tasks: Tasks, seed_grant: Env) -> Result[(), ()] waits {
+    let seed = option.unwrap_or(std.sim.world.test_seed(seed_grant), 0u64)
+    let mut schedule = std.sim.world.plan(seed)
+    let first = std.sim.world.pick(mut schedule, 2)
+    let late = 14 + std.sim.world.pick(mut schedule, 3)
+    let (clock, _hand) = provide.clock(0, 0)
+    let (disk, mount) = std.sim.fs.mount(tasks, clock, std.sim.fs.new(), 262144, bytes 8388608)
+    let (take opened, handles, writer) = open(tasks, clock, disk, true)
+    let mut db = take opened
+    assert(writer.dir_epoch == 1 && writer.quarantine_until_boot_ns == 0)
+    let mut history: History = std.sim.lincheck.new()
+    replay(
+        mut history,
+        mut db,
+        handles,
+        writer,
+        1,
+        0,
+        32,
+        [
+            request(1, 1, 2 + first, At(7), Claim(1, 0)),
+            request(1, 1, 3 - first, At(5), Claim(2, 0)),
+            request(2, 1, 4, At(5), Claim(1, 0)),
+            request(2, 8, 9, At(10), Renew(1, 1, 1)),
+            request(2, 11, 12, At(13), Renew(1, 1, 1)),
+            request(2, 19, 23, At(25), Renew(1, 1, 2)),
+            request(2, 20, 22, At(24), Renew(1, 1, 3)),
+            request(3, 1, late, Timeout(4), Claim(1, 0)),
+            request(3, 6, 8, Witness(9, None), Read),
+            request(3, 17, 18, Witness(19, Some(1)), Read),
+            request(3, 20, 21, At(23), Claim(1, 0)),
+            request(4, 28, 30, At(35), Claim(1, 0)),
+            request(5, 29, 33, At(35), Claim(1, 0)),
+        ],
+    )
+    drop(take db)
+    drop(take disk)
+    let image = result.unwrap(std.sim.fs.power_cut(take mount, std.sim.world.plan(seed)))
+    let (disk, mount) = std.sim.fs.mount(tasks, clock, take image, 262144, bytes 8388608)
+    let (take opened, handles, writer) = open(tasks, clock, disk, false)
+    let mut db = take opened
+    assert(writer.dir_epoch == 2 && writer.quarantine_until_boot_ns == LEASE)
+    replay(
+        mut history,
+        mut db,
+        handles,
+        writer,
+        2,
+        40,
+        128,
+        [
+            request(4, 41, 42, Witness(44, Some(1)), Read),
+            request(5, 41, 43, Witness(44, None), Read),
+            request(5, 42, 44, At(46), Claim(1, 0)),
+            request(2, 42, 45, At(46), Release(1, 1)),
+            request(2, 47, 48, At(49), Renew(1, 1, 4)),
+            request(2, 50, 52, At(53), Release(1, 1)),
+            request(2, 79, 80, At(81), Claim(2, 1)),
+            request(4, 81, 82, At(85), Claim(1, 0)),
+            request(5, 81, 83, At(85), Claim(1, 0)),
+            request(5, 86, 87, Witness(88, Some(2)), Read),
+            request(2, 89, 90, At(91), Claim(2, 1)),
+            request(2, 92, 93, At(94), Renew(1, 2, 1)),
+            request(2, 95, 96, At(97), Release(1, 2)),
+            request(2, 98, 99, Witness(100, Some(2)), Read),
+        ],
+    )
+    result.unwrap(store.close(take db))
+    drop(take disk)
+    let _ = result.unwrap(task.join(take mount))
+    match verify(history) {
+        Linearizable => Ok(()),
+        NotLinearizable(_) => fail("lease history has no sequential explanation"),
+        Incomplete(_) => fail("lease history exhausted the lincheck budget"),
+        InvalidHistory(_) => fail("lease history contains an invalid interval"),
+    }
+}
+
+/// bug: A previous holder can renew by supplying the new holder's current term.
+/// oracle: A successful stale-holder renew after a definite claim is a counterexample at that renew.
+@test
+fn rejects_stale_holder_success() -> Result[(), ()] {
+    let mut history: History = std.sim.lincheck.new()
+    let claim = Call(op: Claim(2, 0), boot: 2, epoch: 1)
+    let renew = Call(op: Renew(1, 1, 1), boot: 5, epoch: 1)
+    let _ = std.sim.lincheck.record(
+        mut history,
+        2u64,
+        1,
+        claim,
+        Returned(3, grant(claim, 1, 0, FIRST_RENEW, 0)),
+    )
+    let stale = std.sim.lincheck.record(
+        mut history,
+        2u64,
+        4,
+        renew,
+        Returned(6, grant(renew, 1, LEASE, LEASE, 1)),
+    )
+    let NotLinearizable(conflict) = verify(history) else {
+        fail("lincheck accepted a renewal from the wrong holder")
+    }
+    assert(conflict.operation == stale && conflict.completed == 1)
+    Ok(())
+}
