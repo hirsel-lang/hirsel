@@ -1,0 +1,139 @@
+fn h3_receive_events(
+    mut conn: H3Conn,
+    mut m: H3FrontMachine,
+    raw: List[quic.Event],
+    mut events: List[h3.Event],
+) -> bool {
+    for ev in raw {
+        if let Readable(c: c, s: id, early_data: true) = ev {
+            let sid = h3_stream_key(id)
+            if c == conn.handle && sid & 2u64 == 0u64 && !map.contains(conn.streams, sid) {
+                let _ = std.set.insert(mut conn.early_requests, sid)
+            }
+        }
+    }
+    if let Error(_) = h3.receive(mut conn.h3, mut m.ep, raw, mut events) {
+        return false
+    }
+    let deadline = std.clock.deadline_after_ms(host.mono_ns(m.clock), m.limits.head_ms)
+    for ev in raw {
+        if let Opened(c: c, s: id, ..) = ev {
+            let sid = h3_stream_key(id)
+            if c == conn.handle
+                && sid & 3u64 == 0u64
+                && h3.has_exchange(conn.h3, id)
+                && !map.contains(conn.head_deadlines, sid) {
+                map.insert(mut conn.head_deadlines, sid, deadline)
+                m.next_field_deadline = order.min(m.next_field_deadline, deadline)
+            }
+        }
+    }
+    true
+}
+
+// QPACK reports the stream and required insert count for each waiting section.
+// An initial section can unblock and its trailers block in the same receive.
+fn h3_sync_blocked(mut m: H3FrontMachine, mut conn: H3Conn) {
+    let mut i = 0u64
+    while let Some((id, required)) = h3.blocked_stream(conn.h3, i) {
+        if !map.contains(conn.blocked_deadlines, (h3_stream_key(id), required)) {
+            break
+        }
+        i += 1u64
+    }
+    if i == map.len(conn.blocked_deadlines) && h3.blocked_stream(conn.h3, i) == None {
+        return
+    }
+    let previous = replace(mut conn.blocked_deadlines, map.new())
+    let deadline = std.clock.deadline_after_ms(host.mono_ns(m.clock), m.limits.qpack_blocked_ms)
+    i = 0u64
+    while let Some((id, required)) = h3.blocked_stream(conn.h3, i) {
+        let key = (h3_stream_key(id), required)
+        let at = match option.copied(map.get(previous, key)) {
+            Some(original) => original,
+            None => deadline,
+        }
+        map.insert(mut conn.blocked_deadlines, key, at)
+        m.next_field_deadline = order.min(m.next_field_deadline, at)
+        i += 1u64
+    }
+}
+
+fn h3_expire_fields(mut m: H3FrontMachine, now: u64) waits {
+    m.next_field_deadline = H3_NEVER_NS
+    let ids: List[u32] = clone(m.conn_ids)
+    for cid in ids {
+        let Some(take held) = map.remove(mut m.conns, cid) else {
+            continue
+        }
+        let mut conn = take held
+        let mut expired: std.set.Set[u64] = std.set.new()
+        for (sid, at) in conn.head_deadlines {
+            if at <= now {
+                let _ = std.set.insert(mut expired, sid)
+            } else {
+                m.next_field_deadline = order.min(m.next_field_deadline, at)
+            }
+        }
+        for (key, at) in conn.blocked_deadlines {
+            if at <= now {
+                let _ = std.set.insert(mut expired, key.0)
+            } else {
+                m.next_field_deadline = order.min(m.next_field_deadline, at)
+            }
+        }
+        for (sid, _) in std.set.entries(expired) {
+            let id: quic.StreamId = StreamId(sid)
+            let _ = map.remove(mut conn.head_deadlines, sid)
+            let _ = std.set.remove(mut conn.early_requests, sid)
+            if h3.has_exchange(conn.h3, id) {
+                let _ = h3.reset_stream(mut conn.h3, mut m.ep, id, h3.wire.H3_REQUEST_CANCELLED)
+                h3_on_wire_cancel(mut m, mut conn, id)
+            }
+        }
+        h3_sync_blocked(mut m, mut conn)
+        map.insert(mut m.conns, cid, take conn)
+    }
+}
+
+fn h3_next_wake(m: H3FrontMachine, now: u64) -> u64 {
+    let mut w = if m.udp_send_flight {
+        H3_NEVER_NS
+    } else {
+        match m.next_quic_deadline {
+            Some(at) => at,
+            None => H3_NEVER_NS,
+        }
+    }
+    w = order.min(w, m.next_field_deadline)
+    if let Some(d) = m.stop_deadline {
+        w = order.min(w, d)
+    }
+    if m.relay_retry_at != H3_NEVER_NS {
+        w = order.min(w, m.relay_retry_at)
+    }
+    for cid in m.conn_ids {
+        if let Some(conn) = map.get(m.conns, cid) {
+            match conn.stop_phase {
+                H3DrainingPhase1(phase2_at, hard) => {
+                    w = order.min(w, order.min(phase2_at, hard))
+                },
+                H3DrainingPhase2(hard, Some(close_at)) => {
+                    w = order.min(w, order.min(close_at, hard))
+                },
+                H3DrainingPhase2(hard, None) => {
+                    w = order.min(w, hard)
+                },
+                H3Closing(hard) => {
+                    w = order.min(w, hard)
+                },
+                H3NotStopping => {},
+            }
+        }
+    }
+    if w != H3_NEVER_NS && w <= now {
+        int.saturating_add(now, 1000000u64)
+    } else {
+        w
+    }
+}

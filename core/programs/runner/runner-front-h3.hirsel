@@ -32,6 +32,8 @@ pub type EdgeH3Limits: shareable + send {
     initial_max_stream_data: u64,
     send_bytes: u64,
     max_idle_ms: u32,
+    head_ms: u64,
+    qpack_blocked_ms: u64,
     max_mtu: u16,
     /// Limits inbox messages and simultaneous Place lookups, including canceled work awaiting join.
     inbox_cap: u64,
@@ -70,6 +72,8 @@ pub fn edge_h3_limits() -> EdgeH3Limits {
         initial_max_stream_data: 262144u64,
         send_bytes: 1048576u64,
         max_idle_ms: 60000u32,
+        head_ms: std.http.defaults().head_ms,
+        qpack_blocked_ms: std.http.defaults().head_ms,
         max_mtu: 1200u16,
         inbox_cap: 512u64,
         grace_ms: 1000u64,
@@ -128,7 +132,15 @@ fn h3_charge(limits: EdgeH3Limits, recv_backing: u64) -> Option[u64] {
     let conns: u64 = int.widen(limits.connections_max)
     let stream_budget = int.checked_mul(limits.max_streams_bidi, 8192u64)?
     let per_conn_base = int.checked_add(65536u64, stream_budget)?
-    let receive = int.checked_add(per_conn_base, recv_backing)?
+    let head_clocks = charge.map(bytes[u64], bytes[u64], order.max(4u64, limits.max_streams_bidi))?
+    let waits = order.min(
+        limits.max_streams_bidi,
+        int.widen(h3_front_limits().qpack_blocked_streams),
+    )
+    let qpack_clocks = charge.map(bytes[(u64, u64)], bytes[u64], order.max(4u64, waits))?
+    let snapshots = int.checked_mul(2u64, qpack_clocks)?
+    let clocks = int.checked_add(head_clocks, snapshots)?
+    let receive = int.checked_add(int.checked_add(per_conn_base, clocks)?, recv_backing)?
     let per_conn = int.checked_add(receive, limits.send_bytes)?
     let conn_total = int.checked_mul(conns, per_conn)?
     let io_task = charge.task(bytes[()], H3_UDP_IO_BYTES)?
@@ -410,6 +422,8 @@ type H3Conn {
     streams: Map[u64, H3Stream],
     stream_ids: List[u64],
     early_requests: std.set.Set[u64],
+    head_deadlines: Map[u64, u64],
+    blocked_deadlines: Map[(u64, u64), u64],
     stop_phase: H3StopPhase,
 }
 
@@ -443,6 +457,7 @@ type H3FrontMachine {
     stopping: bool,
     stop_deadline: Option[u64],
     next_quic_deadline: Option[u64],
+    next_field_deadline: u64,
     resolve_tasks: Map[u64, Task[()]],
     // `RelayGone` notices deferred when a target FrontGroup inbox was full; retried on
     // subsequent ticks without blocking so H3 and FrontGroup cannot mutually deadlock.
@@ -1271,6 +1286,7 @@ fn h3_process_events(mut m: H3FrontMachine, mut conn: H3Conn, events: List[h3.Ev
         idx += 1u64
         match take ev {
             Requested(id, take req) => {
+                let _ = map.remove(mut conn.head_deadlines, h3_stream_key(id))
                 let ended = h3_events_have_finished(queue, idx, id)
                 h3_open_stream(mut m, mut conn, id, req, ended)
             },
@@ -1278,6 +1294,7 @@ fn h3_process_events(mut m: H3FrontMachine, mut conn: H3Conn, events: List[h3.Ev
             Trailers(id, _) => h3_on_request_body(mut m, mut conn, id, true, mut queue),
             Finished(id) => h3_on_request_body(mut m, mut conn, id, true, mut queue),
             Cancelled(id, _) => {
+                let _ = map.remove(mut conn.head_deadlines, h3_stream_key(id))
                 let _ = std.set.remove(mut conn.early_requests, h3_stream_key(id))
                 h3_on_wire_cancel(mut m, mut conn, id)
             },
@@ -1441,26 +1458,6 @@ fn h3_hold_early_event(mut pending: Map[u32, H3EarlyEvents], cid: u32, ev: quic.
     map.insert(mut pending, cid, take held)
 }
 
-fn h3_receive_events(
-    mut conn: H3Conn,
-    mut ep: quic.Endpoint,
-    raw: List[quic.Event],
-    mut events: List[h3.Event],
-) -> bool {
-    for ev in raw {
-        if let Readable(c: c, s: id, early_data: true) = ev {
-            let sid = h3_stream_key(id)
-            if c == conn.handle && sid & 2u64 == 0u64 && !map.contains(conn.streams, sid) {
-                let _ = std.set.insert(mut conn.early_requests, sid)
-            }
-        }
-    }
-    match h3.receive(mut conn.h3, mut ep, raw, mut events) {
-        Ok(()) => true,
-        Error(_) => false,
-    }
-}
-
 fn h3_handle_quic_events(
     mut m: H3FrontMachine,
     raw: List[quic.Event],
@@ -1516,6 +1513,8 @@ fn h3_handle_quic_events(
                 streams: map.new(),
                 stream_ids: list.new(),
                 early_requests: std.set.new(),
+                head_deadlines: map.new(),
+                blocked_deadlines: map.new(),
                 stop_phase: H3NotStopping,
             )
             h3_insert_conn(mut m, take entry)
@@ -1567,10 +1566,10 @@ fn h3_handle_quic_events(
         let mut conn = take held
         let mut h3_events: List[h3.Event] = list.new()
         let early_ok = match map.remove(mut m.early_events, cid) {
-            Some(early) => h3_receive_events(mut conn, mut m.ep, early.events, mut h3_events),
+            Some(early) => h3_receive_events(mut conn, mut m, early.events, mut h3_events),
             None => true,
         }
-        let ok = early_ok && h3_receive_events(mut conn, mut m.ep, raw, mut h3_events)
+        let ok = early_ok && h3_receive_events(mut conn, mut m, raw, mut h3_events)
         if list.len(h3_events) > 0u64 {
             h3_process_events(mut m, mut conn, h3_events)
         }
@@ -1615,6 +1614,7 @@ fn h3_handle_quic_events(
             h3_remove_conn_id_at(mut m, cid, conn.conn_idx)
             h3_abort_conn_legs(mut m, take conn)
         } else {
+            h3_sync_blocked(mut m, mut conn)
             map.insert(mut m.conns, cid, take conn)
         }
     }
@@ -1657,6 +1657,10 @@ fn h3_begin_stop(mut m: H3FrontMachine, deadline: u64) {
 }
 
 fn h3_on_command(mut m: H3FrontMachine, take cmd: H3FrontInbox) -> bool waits {
+    let now = host.mono_ns(m.clock)
+    if now >= m.next_field_deadline {
+        h3_expire_fields(mut m, now)
+    }
     match take cmd {
         H3UdpReceived(take buf0, take pkts, at) => {
             h3_sync_edge(mut m)
@@ -1733,6 +1737,7 @@ fn h3_on_command(mut m: H3FrontMachine, take cmd: H3FrontInbox) -> bool waits {
             } else if list.len(more) > 0u64 {
                 h3_process_events(mut m, mut conn, more)
             }
+            h3_sync_blocked(mut m, mut conn)
             map.insert(mut m.conns, cid, take conn)
             true
         },
@@ -1832,6 +1837,9 @@ fn h3_on_command(mut m: H3FrontMachine, take cmd: H3FrontInbox) -> bool waits {
 fn h3_on_time(mut m: H3FrontMachine) -> bool waits {
     h3_drain_relay_gone(mut m)
     let now = host.mono_ns(m.clock)
+    if now >= m.next_field_deadline {
+        h3_expire_fields(mut m, now)
+    }
     let mut raw: List[quic.Event] = list.new()
     quic.timeout(mut m.ep, mut raw, now)
     if list.len(raw) > 0u64 {
@@ -1900,47 +1908,6 @@ fn h3_on_time(mut m: H3FrontMachine) -> bool waits {
         return false
     }
     true
-}
-
-fn h3_next_wake(m: H3FrontMachine, now: u64) -> u64 {
-    let mut w = if m.udp_send_flight {
-        H3_NEVER_NS
-    } else {
-        match m.next_quic_deadline {
-            Some(at) => at,
-            None => H3_NEVER_NS,
-        }
-    }
-    if let Some(d) = m.stop_deadline {
-        w = order.min(w, d)
-    }
-    if m.relay_retry_at != H3_NEVER_NS {
-        w = order.min(w, m.relay_retry_at)
-    }
-    for cid in m.conn_ids {
-        if let Some(conn) = map.get(m.conns, cid) {
-            match conn.stop_phase {
-                H3DrainingPhase1(phase2_at, hard) => {
-                    w = order.min(w, order.min(phase2_at, hard))
-                },
-                H3DrainingPhase2(hard, Some(close_at)) => {
-                    w = order.min(w, order.min(close_at, hard))
-                },
-                H3DrainingPhase2(hard, None) => {
-                    w = order.min(w, hard)
-                },
-                H3Closing(hard) => {
-                    w = order.min(w, hard)
-                },
-                H3NotStopping => {},
-            }
-        }
-    }
-    if w != H3_NEVER_NS && w <= now {
-        int.saturating_add(now, 1000000u64)
-    } else {
-        w
-    }
 }
 
 fn h3_poll_and_send(mut m: H3FrontMachine) -> bool {
@@ -2120,6 +2087,7 @@ pub fn serve_edge_h3(
         stopping: false,
         stop_deadline: None,
         next_quic_deadline: None,
+        next_field_deadline: H3_NEVER_NS,
         resolve_tasks: take resolve_tasks,
         pending_relay_gone: deque.new(),
         relay_retry_at: H3_NEVER_NS,

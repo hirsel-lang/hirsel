@@ -233,6 +233,8 @@ fn h3_direct_law_server(take job: H3DirectLawJob) -> (u64, u64) waits {
                     streams: map.new(),
                     stream_ids: list.new(),
                     early_requests: std.set.new(),
+                    head_deadlines: map.new(),
+                    blocked_deadlines: map.new(),
                     stop_phase: H3NotStopping,
                 ))
             }
@@ -380,5 +382,176 @@ fn h3_direct_reply_law(r: Random, tasks: Tasks) -> Result[(), String] waits {
     if seen != 3u64 || retained != 0u64 {
         return Error("queued H3 direct reply retained Place data")
     }
+    Ok(())
+}
+
+// These are ordinary encoded sections on one negotiated connection. The peer sends
+// a request in fragments and delays the encoder instructions for two other streams.
+fn h3_law_field_clocks(
+    mut c: H3LawClient,
+    clock: Clock,
+    head_ms: u64,
+    blocked_ms: u64,
+) -> Result[(), String] waits {
+    let get = h3_law_req_fields(b"GET", b"web.test", b"/hello", list.new())
+    let partial = result.unwrap(quic.open(mut c.ep, c.handle, true))
+    let complete = h3.stream.headers(get)
+    let opened = host.mono_ns(clock)
+    let n = result
+        .unwrap(quic.write(mut c.ep, c.handle, partial, list.slice(complete, 0u64, 2u64), false))
+    assert(n == 2u64)
+    let waiting = result.unwrap(quic.open(mut c.ep, c.handle, true))
+    let trailers = result.unwrap(quic.open(mut c.ep, c.handle, true))
+    let mut encoder = result.unwrap(h3.qpack.encoder(4096u64, 512u64, 2u64, 4u64))
+    let mut instructions: Bytes = list.new()
+    let mut section: Bytes = list.new()
+    assert(result
+        .unwrap(h3.qpack.encode(
+        mut encoder,
+        h3_stream_key(waiting),
+        get,
+        mut instructions,
+        mut section,
+    )))
+    let head = h3.wire.frame(h3.wire.FRAME_HEADERS, section)
+    assert(result.unwrap(quic.write(mut c.ep, c.handle, waiting, head, true)) == list.len(head))
+    let mut request = h3
+        .stream
+        .headers(h3_law_req_fields(b"POST", b"web.test", b"/echo", list.new()))
+    list.append(mut request, h3.wire.frame(h3.wire.FRAME_DATA, b"x"))
+    list.clear(mut section)
+    assert(result
+        .unwrap(h3.qpack.encode(
+        mut encoder,
+        h3_stream_key(trailers),
+        [h3_law_field(b"x-check", b"done")],
+        mut instructions,
+        mut section,
+    )))
+    list.append(mut request, h3.wire.frame(h3.wire.FRAME_HEADERS, section))
+    assert(
+        result.unwrap(quic.write(mut c.ep, c.handle, trailers, request, true)) == list.len(request),
+    )
+    let independent = result.unwrap(h3.request(mut c.h, mut c.ep, get, true))
+    let mut resets: Map[u64, u64] = map.new()
+    let end = std.clock.deadline_after_ms(opened, head_ms + 25u64)
+    let mut continued = false
+    while host.mono_ns(clock) < end && map.len(resets) < 3u64 {
+        list.clear(mut c.raw)
+        h3_law_drive_step(mut c, clock, 1000000u64)?
+        let now = host.mono_ns(clock)
+        for ev in c.raw {
+            if let Reset(s: id, code: code, ..) = ev {
+                if code != h3.wire.H3_REQUEST_CANCELLED
+                    || (id != partial && id != waiting && id != trailers) {
+                    return Error("unexpected reset while waiting for field expiry")
+                }
+                let budget = if id == partial {
+                    head_ms
+                } else {
+                    blocked_ms
+                }
+                if now < std.clock.deadline_after_ms(opened, budget)
+                    || now >= std.clock.deadline_after_ms(opened, budget + 25u64) {
+                    return Error("field expiry outside its virtual delivery interval")
+                }
+                map.insert(mut resets, h3_stream_key(id), now)
+            }
+        }
+        if !continued && now >= std.clock.deadline_after_ms(opened, head_ms / 2u64) {
+            assert(
+                result
+                    .unwrap(quic.write(
+                    mut c.ep,
+                    c.handle,
+                    partial,
+                    list.slice(complete, 2u64, 3u64),
+                    false,
+                ))
+                    == 1u64,
+            )
+            continued = true
+        }
+    }
+    if map.len(resets) != 3u64 {
+        return Error("missing stream reset for the partial head or a QPACK wait")
+    }
+    let deadline = std.clock.deadline_after_ms(host.mono_ns(clock), 1000u64)
+    let (status, _, body) = h3_law_response(mut c, clock, independent, deadline)?
+    if status != 200u16 || body != b"web-hello" {
+        return Error("independent request lost its response during field expiry")
+    }
+    Ok(())
+}
+
+@test
+fn front_h3_field_deadlines_reclaim_and_serve(r: Random, tasks: Tasks) -> Result[(), String] waits {
+    let env = h3_sim_env(tasks, 30286u64, 1000000u64)
+    let clock = env.clock
+    let (take directory, take dir_task) = result.unwrap(front_directory(tasks, None))
+    let place = h3_law_start_place(tasks, clock, directory, 1u64, b"web", true)
+    let route = EdgeFeedRow(
+        group: "web",
+        incarnation: 1u64,
+        names: [EdgeFeedName(name: "web.test", challenge: TlsAlpn01)],
+        forward: EdgeFeedHttp("web", edge_default_routes()),
+    )
+    let (take edge, _, pins) = h3_law_multi_sni_setup(r, ["web.test"], [take route])
+    let (
+        take udp,
+        address,
+    ) = result.unwrap(host.udp_bind(env.udp_net, std.net.localhost(443u16), h3_law_udp_opts()))
+    let mut limits = edge_h3_limits()
+    limits.connections_max = 1u32
+    limits.unvalidated_max = 1u32
+    limits.max_streams_bidi = 4u64
+    limits.head_ms = 200u64
+    limits.qpack_blocked_ms = 60u64
+    let server = task.spawn(
+        tasks,
+        bytes option.unwrap(edge_h3_task_bytes(limits)),
+        H3EdgeServerJob(
+            socket: take udp,
+            edge: take edge,
+            directory: share_directory(directory),
+            limits,
+            stop: None,
+            r: provide.random(30287u64),
+            clock,
+            tasks,
+        ),
+        run_h3_law_server,
+    )
+    let pin = option.unwrap(map.get(pins, string.from("web.test")))
+    let deadline = std.clock.deadline_after_ms(host.mono_ns(clock), 1000u64)
+    let mut client = h3_law_connect(
+        env.udp_net,
+        clock,
+        provide.random(30288u64),
+        address,
+        string.from("web.test"),
+        pin,
+        4u64,
+        deadline,
+    )
+        ?=> |_| "H3 clock handshake failed"
+    h3_law_field_clocks(mut client, clock, limits.head_ms, limits.qpack_blocked_ms)?
+    let get = h3_law_req_fields(b"GET", b"web.test", b"/hello", list.new())
+    let mut ids: List[quic.StreamId] = list.new()
+    for _ in 0u64 .. limits.max_streams_bidi {
+        let id = h3.request(mut client.h, mut client.ep, get, true)
+            ?=> |_| "expired streams retained bidirectional credit"
+        list.push(mut ids, id)
+    }
+    for id in ids {
+        let (status, _, body) = h3_law_response(mut client, clock, id, deadline)?
+        if status != 200u16 || body != b"web-hello" {
+            return Error("a replacement stream failed to serve the routed GET")
+        }
+    }
+    let _ = task.cancel_join(take server)
+    h3_law_stop_place(take place)
+    let _ = task.cancel_join(take dir_task)
+    h3_sim_env_stop(take env)
     Ok(())
 }
