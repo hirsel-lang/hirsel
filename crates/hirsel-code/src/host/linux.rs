@@ -191,6 +191,27 @@ pub(crate) fn discard(at: usize, bytes: usize) {
     unsafe { libc::madvise(at as *mut libc::c_void, bytes, libc::MADV_DONTNEED) };
 }
 
+/// Batch the page faults a large text store would take through the writer alias.
+pub(crate) fn populate_writer(at: usize, bytes: usize) {
+    // Smaller writes leave fault handling to the store to avoid an extra syscall.
+    const MIN_BYTES: usize = 2 << 20;
+    if bytes < MIN_BYTES {
+        return;
+    }
+    let page = page();
+    let start = at.next_multiple_of(page);
+    let end = (at + bytes) & !(page - 1);
+    // SAFETY: the aligned interior lies in the caller's writable text range.
+    // Older kernels or partial population leave the remaining faults to the store.
+    unsafe {
+        libc::madvise(
+            start as *mut libc::c_void,
+            end - start,
+            libc::MADV_POPULATE_WRITE,
+        )
+    };
+}
+
 pub(crate) fn write(work: &mut dyn FnMut()) {
     work()
 }

@@ -373,6 +373,7 @@ impl Shared {
             return;
         };
         let ends = (self.pages(window.text.0), self.pages(window.data.0));
+        #[cfg(target_arch = "aarch64")]
         self.trap(window.text.0, ends.0);
         (window.text.0, window.data.0) = ends;
         (cohort.text.1, cohort.data.1) = ends;

@@ -102,6 +102,7 @@ impl Shared {
                             id
                         }
                     };
+                    #[cfg(target_arch = "aarch64")]
                     self.trap(free.0, at.0);
                     let window = slab.window.as_mut().unwrap();
                     (window.text.0, window.data.0) = (at.0 + text.0, at.1 + data.0);
@@ -124,23 +125,11 @@ impl Shared {
                 slab.text.give(code.0, code.1);
                 return None;
             };
-            // A page the band has never held reads as zero, which this target runs.
-            // Trap only the alignment prefix and trailing slack; the caller immediately
-            // overwrites `[at_text .. at_text + text.0]` with the module's text before
-            // publication (and `Room::drop` re-traps it on any refusal).
+            // Both runs start on page boundaries and fit the first image. That image
+            // fills its prefix or re-traps it on refusal. Trap the suffix here once
+            // so x86 alignment gaps and publication padding can leave it alone.
             #[cfg(target_arch = "x86_64")]
-            {
-                let at_text = code.0.next_multiple_of(text.1);
-                let at_data = words.0.next_multiple_of(data.1);
-                if at_text + text.0 <= code.0 + code.1 && at_data + data.0 <= words.0 + words.1 {
-                    let tail = at_text + text.0;
-                    if tail < code.0 + code.1 {
-                        self.trap(tail, code.0 + code.1);
-                    }
-                } else {
-                    self.trap(code.0, code.0 + code.1);
-                }
-            }
+            self.trap(code.0 + text.0, code.0 + code.1);
             slab.window = Some(Window {
                 text: (code.0, code.0 + code.1),
                 data: (words.0, words.0 + words.1),
@@ -213,6 +202,7 @@ impl Loader {
         let writer_text = (shared.writer + at) as *mut u8;
         let data_ptr = d as *mut u8;
         room.written = Some((at, owned, words, data_len));
+        host::populate_writer(writer_text as usize, logical);
         // SAFETY: `place` gave this install exclusive writable ranges in the text writer
         // window and the Access::Write data window, disjoint from `module` and each other.
         let mut fixup_result = Ok(());

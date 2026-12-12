@@ -214,6 +214,7 @@ impl Shared {
             .data_owners
             .retain(|row| bytes == 0 || !is(row.start, row.length, record.data));
         if let Some((writer, trap_bytes)) = trap {
+            host::populate_writer(writer, trap_bytes);
             // SAFETY: the range was checked before editing the tables. The last call
             // has returned, and the slab lock holds the extent until the write finishes.
             unsafe { write_traps(writer, trap_bytes) };
