@@ -23,7 +23,7 @@ pub use partitioning::{
     PARTITION_PEAK, RELEASE_BUDGET, RELEASE_JOBS, RELEASE_LOWERED, RELEASE_PARTITION, RELEASE_PEAK,
 };
 pub(crate) use partitioning::{compute_partition_workers, std_module_workers};
-use partitioning::{partition_bound, partition_workers};
+use partitioning::{partition_bound, program_workers};
 #[cfg(any(test, feature = "native-test-fixtures"))]
 use parts::PARTS_SCHEMA;
 #[cfg(any(test, feature = "native-test-fixtures"))]
@@ -147,7 +147,6 @@ fn emit_release_image(
     let lent_key = std.lent_key();
     let std_key = std.key;
     let summaries = &std.summaries;
-    let jobs = hirsel_guard::jobs() as u32;
     let entry = &instance.definition;
     let compiler = options.compiler.0;
     let llvm = crate::tool_inputs::llvm_library()?;
@@ -271,10 +270,11 @@ fn emit_release_image(
             (!body.parked_returns.is_empty()).then_some((index, &body.parked_returns))
         })
         .collect::<Vec<_>>();
+    let bound = partition_bound(module.pack_module);
     let inputs = (
         &generator,
         !hirsel_llvm_lazy::core::facts_enabled(),
-        partition_bound(),
+        bound,
         (instance, entered),
         closed_executable,
         options.output_kind,
@@ -340,9 +340,8 @@ fn emit_release_image(
         None => {
             let ([module], facts) = core.take().expect("the Core unit is not yet lowered");
             // A partition's bytes are a function of its lowering input, the
-            // generator, the std it is lowered over, whether the image is
-            // closed, and which of its functions the image exports (`exports`
-            // keep default visibility; every other body is hidden). The
+            // generator, whether the image is closed, and which of its
+            // functions the image exports (which keep default visibility). The
             // root entry reaches a partition only through `exports`, and
             // another Place's partition of the same bodies has the same key.
             let partition_key = |partition: &hirsel_llvm_lazy::ReleasePartition<'_>| {
@@ -350,13 +349,10 @@ fn emit_release_image(
                     .key
                     .map(|input| {
                         crate::native::key(
-                            "hirsel.core-release-partition.v5",
+                            "hirsel.core-release-partition.v6",
                             &(
                                 &generator,
                                 partition.exported(&exports),
-                                exports.is_empty(),
-                                std_key,
-                                lent_key,
                                 closed_executable,
                                 input,
                             ),
@@ -364,42 +360,56 @@ fn emit_release_image(
                     })
                     .transpose()
             };
-            let workers = partition_workers();
+            crate::working_sets::release_unused_pages();
+            let hirsel_jobs = hirsel_guard::jobs();
+            let (workers, codegen_jobs) = program_workers();
             // The partitions lowering now, which share the jobs.
             let running = std::sync::atomic::AtomicUsize::new(0);
             let peak = std::sync::atomic::AtomicUsize::new(0);
             let lent = std::sync::Mutex::new(None::<std::sync::Arc<Vec<u8>>>);
-            #[cfg(any(test, feature = "native-test-fixtures"))]
+            let reused_partitions = std::sync::atomic::AtomicUsize::new(0);
             let lowered_partitions = std::sync::atomic::AtomicUsize::new(0);
             let partition = |partition: hirsel_llvm_lazy::ReleasePartition<'_>| {
                 let key = partition_key(&partition)?;
                 if let Some(key) = key
                     && let Some(hit) = load_parts(store, spool, key, true)?
                 {
+                    reused_partitions.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     return Ok::<_, NativeStop>(hit);
                 }
-                #[cfg(any(test, feature = "native-test-fixtures"))]
                 lowered_partitions.fetch_add(
                     usize::from(key.is_some()),
                     std::sync::atomic::Ordering::Relaxed,
                 );
-                let bytes = {
+                // Only the whole-program pipeline consumes lent bodies. The
+                // partition pipeline inlines its own projected imports.
+                let projected = partition.uses_projected_imports();
+                let bytes = if projected {
+                    None
+                } else {
+                    // Coverage partitions lower from the whole unit. Share
+                    // the buffer across them as in a whole-program build.
                     let mut lent = lent.lock().unwrap_or_else(|e| e.into_inner());
-                    match &*lent {
+                    Some(match &*lent {
                         Some(bytes) => bytes.clone(),
                         None => lent.insert(std::sync::Arc::new(std.lent_bytes()?)).clone(),
-                    }
+                    })
                 };
-                let lend = if bytes.is_empty() {
-                    hirsel_llvm_lazy::Lend::None
-                } else {
-                    hirsel_llvm_lazy::Lend::Borrow(&bytes)
+                let lend = match bytes.as_deref() {
+                    Some(bytes) if !bytes.is_empty() => hirsel_llvm_lazy::Lend::Borrow(bytes),
+                    _ => hirsel_llvm_lazy::Lend::None,
                 };
                 let beside = running.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                 let new_peak = (cfg!(test) || memory.is_some())
                     && peak.fetch_max(beside, std::sync::atomic::Ordering::SeqCst) < beside;
-                // The partitions lowered beside this one share the jobs.
-                let jobs = (jobs / beside as u32).max(1);
+                // Share CPUs among the pipelines actually running. A cache
+                // hit never takes a share, even when the plan is wide.
+                let jobs = (hirsel_jobs / beside).max(1);
+                let jobs = if projected || options.coverage.is_some() {
+                    jobs.min(codegen_jobs)
+                } else {
+                    jobs
+                } as u32;
                 let generated = partition
                     .lower()
                     .map_err(emit)
@@ -431,13 +441,19 @@ fn emit_release_image(
                 target,
                 options.logical_charge_report.is_some(),
                 closed_executable,
-                partition_bound(),
+                bound,
                 workers,
                 || tempfile::tempfile_in(store.root()),
                 &partition,
             );
+            let lowered = lowered_partitions.into_inner();
+            crate::meter::trace::count("LLVM partitions lowered", lowered as u64);
+            crate::meter::trace::count(
+                "LLVM partitions reused",
+                reused_partitions.into_inner() as u64,
+            );
             #[cfg(any(test, feature = "native-test-fixtures"))]
-            RELEASE_LOWERED.set(RELEASE_LOWERED.get() + lowered_partitions.into_inner());
+            RELEASE_LOWERED.set(RELEASE_LOWERED.get() + lowered);
             #[cfg(any(test, feature = "native-test-fixtures"))]
             RELEASE_PEAK.set(RELEASE_PEAK.get().max(peak.into_inner()));
             let mut joined = Joined::default();
@@ -524,7 +540,12 @@ pub(super) fn release_objects(
         .map(|codegen| {
             key(
                 "hirsel.release-unit-selection.v1",
-                &(codegen, entry, closed_executable, partition_bound()),
+                &(
+                    codegen,
+                    entry,
+                    closed_executable,
+                    partition_bound(options.output_kind == OutputKind::Module),
+                ),
             )
         })
         .transpose()?;
@@ -583,6 +604,7 @@ fn prepare_release_unit(
     let phase = crate::meter::trace::span("release bind and specialize program");
     let memory = crate::assembly_memory::Probe::enabled()
         .map(|probe| (probe, units.values().map(|unit| unit.code.body.len).sum()));
+    let bind = crate::meter::trace::span("release bind and stage bodies");
     let reached = units.keys().cloned().collect::<Vec<_>>();
     let mut units = units;
     // A coverage build's unit decisions, by the symbol its anchors name.
@@ -617,6 +639,8 @@ fn prepare_release_unit(
             .collect();
         crate::callable_variants::Roots::All(&variant_roots)
     };
+    drop(bind);
+    let specialize = crate::meter::trace::span("release specialize callable variants");
     let body_keys = prepared.specialize(&reached, roots, options.instance_limit, |identity| {
         let owner = owners
             .next()
@@ -628,7 +652,10 @@ fn prepare_release_unit(
             !identity.closures.is_empty() || !identity.dictionaries.is_empty(),
         ))
     })?;
+    drop(specialize);
+    let join = crate::meter::trace::span("release join specialized bodies");
     let mut joined = prepared.join(entry, &reached)?;
+    drop(join);
     joined.0.coverage_rebound = options
         .coverage
         .is_some()
@@ -653,6 +680,88 @@ fn prepare_release_unit(
 #[cfg(any(test, feature = "native-test-fixtures"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_members_reuse_a_partition_across_std_sides() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut options = NativeOptions::development(
+            hirsel_compiler_id::IDENTITY,
+            crate::host::HOST_TARGET.triple().to_owned(),
+            PathBuf::new(),
+            Link::Driver(PathBuf::new()),
+            dir.path().join("place"),
+            dir.path().to_path_buf(),
+        );
+        options.backend = Backend::Llvm;
+        options.output_kind = OutputKind::Module;
+        options.codegen = hirsel_core_ids::CodegenProfile::Speed;
+        let assemble = |name: &str, value: u64| {
+            let store = Store::cas(&options.cas).unwrap();
+            let spool = super::super::object_product::Spool::new(&store);
+            let module = hirsel_core_ir::text::parse(&format!(
+                "core v1
+sig g0 = () -> (u64)
+inst n0 = {name}@1/main/serve [] []
+inst n1 = shared@1/main/value [] []
+fn f0 = n0 g0 {{
+b0:
+  step
+  v0: u64 = call f1 g0 ()
+  return v0
+}}
+fn f1 = n1 g0 {{
+b0:
+  v0: u64 = const {value}
+  return v0
+}}
+"
+            ))
+            .unwrap();
+            let entry = module.identity(module.functions[0].instance);
+            let std = StdSide {
+                key: ContentHash::of_bytes(name.as_bytes()),
+                roots: BTreeSet::new(),
+                summaries: BTreeMap::new(),
+                points: BTreeMap::new(),
+                parts: Default::default(),
+                lent: Vec::new(),
+                lowered: 0,
+            };
+            let parts = emit_release_image(
+                &entry,
+                &[],
+                &[],
+                (module, FuncId(0)),
+                &[],
+                &options,
+                hirsel_mod::abi(),
+                &store,
+                false,
+                &std,
+                None,
+                &spool,
+            )
+            .unwrap();
+            store.commit().unwrap();
+            parts
+        };
+        RELEASE_PARTITION.set(Some(1));
+        RELEASE_LOWERED.set(0);
+        let (_, _, actor) = assemble("actor", 43);
+        assert_eq!(RELEASE_LOWERED.replace(0), 2);
+        let (_, _, hub) = assemble("hub", 43);
+        assert_eq!(RELEASE_LOWERED.replace(0), 1);
+        let (_, _, changed) = assemble("hub", 44);
+        assert!(RELEASE_LOWERED.replace(0) >= 1);
+        RELEASE_PARTITION.set(None);
+        let shared = hub
+            .iter()
+            .find(|part| actor.iter().any(|first| first.key == part.key))
+            .expect("the Hub links the Actor's shared object");
+        assert!(!shared.compiled);
+        assert!(changed.iter().all(|part| part.key != shared.key));
+    }
+
     #[test]
     fn streamed_release_unit_key_matches_encoded_record() {
         use hirsel_core_ir::roles::{BodyFacts, ParamFacts};

@@ -386,6 +386,12 @@ pub struct ReleasePartition<'a> {
 }
 
 impl ReleasePartition<'_> {
+    /// Whether this partition lowers from a projection with its inlining
+    /// bodies already included. The partition optimizer needs no lent std.
+    pub fn uses_projected_imports(&self) -> bool {
+        self.symbols.is_some()
+    }
+
     /// The `exports` (sorted) that name a function of the partition's module:
     /// the only ones its emission reads, by name ([`Lowered::emit`]).
     pub fn exported<'e>(&self, exports: &'e [String]) -> Vec<&'e str> {
