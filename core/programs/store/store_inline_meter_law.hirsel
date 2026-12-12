@@ -1661,3 +1661,132 @@ fn test_turn_batch_single_call_equivalence(d: Dir, tasks: Tasks) -> Result[(), E
     tb_run_equivalence_phase(d, tasks, 2048u32, 4096u64, 16u64, 0x30682u64, false)?
     Ok(())
 }
+
+// Sum the individual drafts independently of the retry driver's grant. The
+// checkpoint pins accumulate, but no draft publishes a version or a reply.
+fn cold_draft_steps(
+    db: Db,
+    complete: Completion,
+    plan: Plan,
+    body: scoped[view] fn(mut BodyDraft, WriteIndexes) -> Result[Bytes, Bytes],
+) -> Result[(u64, u64, u64), Error] waits {
+    let partition = call_pin_partition(db)
+    let mut pins = pager.empty_tiered_pins(call_pin_root(db, 0), partition)
+    let mut cache: Option[Arc[pages.CheckpointCache]] = None
+    let mut discarded = 0u64
+    for misses in 0u64 .. 32 {
+        let attempt = pager.call_attempt(true, partition, pager.tiered_window(pins))
+        let draft = draft_call_with(
+            db,
+            complete,
+            next_call_info(db),
+            plan,
+            plan.s_e,
+            attempt,
+            pins.frames,
+            body,
+        )
+        let spent = plan.s_e - draft.remaining_steps
+        let state = option.unwrap(pager.call_attempt_finish(take attempt))
+        if let None = state.stopped {
+            assert(inline_admitted(draft) && discarded > 0 && spent > 0)
+            return Ok((discarded + spent, discarded, misses))
+        }
+        let SeekCheckpoint(tree, domain) = view state.seek else {
+            fail("expected a lazy checkpoint miss")
+        }
+        discarded += spent
+        deliver_checkpoint_miss(log_directory(db)?, tree, domain, state, mut pins, mut cache, None)?
+    }
+    fail("checkpoint path did not terminate")
+}
+
+fn cold_grant_fetch(tx: Tx, rows: Table[u64, Bytes]) -> Result[Option[Bytes], Error] {
+    for _ in 0u64 .. 30000 {}
+    fetch(tx, rows, 64)
+}
+
+@test
+fn directory_cold_open_cumulative_steps(
+    d: Dir,
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+) -> Result[(), Error] waits {
+    let dir = disk_test_directory(d)
+    let mut options = csim_publication_options()
+    let mut seed = open_funded(tasks, dir, c, r, options)?
+    let rows = cold_open_fixture(mut seed, 128)?
+    close(take seed)?
+    options.create = false
+    let mut db = open_funded(tasks, dir, c, r, options)?
+    assert(has_lazy_checkpoint(db))
+    // One prefix fits, two do not. Neither reader nor inline writer may renew it.
+    let before = version(snapshot(db))
+    let Stopped(
+        read_limit,
+        _,
+    ) = look(reader(db)?, snapshot(db), Some(55000), rows, cold_grant_fetch)? else {
+        fail("a bounded look renewed its checkpoint grant")
+    }
+    assert(read_limit.steps == 55000)
+    let Stopped(
+        write_limit,
+    ) = run(
+        mut db,
+        Some(55000),
+        rows,
+        fn(mut tx, table) -> Result[(), Error] {
+            let _ = cold_grant_fetch(tx, table)?
+            put(mut tx, table, 64, cold_open_value(999))
+        },
+    )? else {
+        fail("an inline write renewed its checkpoint grant")
+    }
+    assert(write_limit.steps == 55000 && version(snapshot(db)) == before)
+    assert(accounts(db).rerun_steps >= 30000 && accounts(db).rerun_steps <= 55000)
+
+    let stream = law_stream_name(b"cold", keyed_time(db))
+    let Admitted(take token) = admit(mut db, stream, 0, request_digest(b"cold", b"grant"))? else {
+        fail("expected cold stream admission")
+    }
+    let body: scoped[view] fn(
+        mut BodyDraft,
+        WriteIndexes,
+    ) -> Result[
+        Bytes,
+        Bytes,
+    ] = scoped fn(mut draft: BodyDraft, writes: WriteIndexes) -> Result[Bytes, Bytes] {
+        apply_body(
+            mut draft,
+            writes,
+            scoped fn(mut tx: Tx) -> Result[Bytes, Bytes] {
+                match cold_grant_fetch(tx, rows) {
+                    Ok(Some(value)) if value == cold_open_value(64) => Ok(types.key_word(64)),
+                    _ => Error(types.key_word(0)),
+                }
+            },
+        )
+    }
+    let mut plan = Plan(n_e: 1048576, s_e: 1048576, reply_max: 16, trace: None)
+    let (total, discarded, misses) = cold_draft_steps(db, token, plan, body)?
+    let initial = accounts(db)
+    plan.s_e = total - 1
+    let Ok(
+        Failed(take pending, OutOfSteps(grant)),
+    ) = serve_draft_scoped(mut db, take token, plan, body) else {
+        fail("one step short must not publish the reply")
+    }
+    assert(grant == total - 1 && version(snapshot(db)) == before)
+    assert(accounts(db).rerun_steps == initial.rerun_steps + discarded)
+    assert(accounts(db).rerun_attempts == initial.rerun_attempts + misses)
+    let Pending(completion: take retry) = take pending
+    plan.s_e = total
+    let Ok(Committed(receipt)) = serve_draft_scoped(mut db, take retry, plan, body) else {
+        fail("the exact cumulative grant must commit")
+    }
+    assert(receipt.reply == types.key_word(64) && version(snapshot(db)) == before + 1)
+    assert(accounts(db).rerun_steps == initial.rerun_steps + 2 * discarded)
+    assert(accounts(db).rerun_attempts == initial.rerun_attempts + 2 * misses)
+    close(take db)
+}

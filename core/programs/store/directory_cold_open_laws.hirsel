@@ -28,6 +28,21 @@ fn cold_open_fixture(mut db: Db, count: u64) -> Result[Table[u64, Bytes], Error]
     Ok(rows)
 }
 
+fn cold_open_pack_bytes(dir: Dir, next_pack: u64) -> Result[u64, Error] waits {
+    let mut pack_bytes = 0u64
+    for seq in 1u64 .. next_pack {
+        let path = failure_result_from_rep(manifest.paged_pack_path(seq))?
+        match host.stat(dir, path) {
+            Ok(file) => {
+                pack_bytes += file.size
+            },
+            Error(NotFound) => (),
+            Error(e) => return Error(Io(e)),
+        }
+    }
+    Ok(pack_bytes)
+}
+
 fn cold_open_bytes(
     tasks: Tasks,
     c: Clock,
@@ -47,17 +62,7 @@ fn cold_open_bytes(
     let rows = cold_open_fixture(mut db, count)?
     close(take db)?
     let (_, record) = read_page_manifest_file(dir)?
-    let mut pack_bytes = 0u64
-    for seq in 1u64 .. record.next_pack {
-        let path = failure_result_from_rep(manifest.paged_pack_path(seq))?
-        match host.stat(dir, path) {
-            Ok(file) => {
-                pack_bytes += file.size
-            },
-            Error(NotFound) => (),
-            Error(e) => return Error(Io(e)),
-        }
-    }
+    let pack_bytes = cold_open_pack_bytes(dir, record.next_pack)?
     drop(take dir)
     let image = sim_disk_unmount(take root, take server)
     let (
@@ -216,6 +221,20 @@ fn directory_cold_open_scoped_dependent_lookup(
     close(take reopened)
 }
 
+fn cold_open_leaf(
+    db: Db,
+    rows: Table[u64, Bytes],
+    rank: u64,
+) -> Result[page_layout.LocatedFrame, Error] {
+    let head = snapshot(db)
+    let prefix = failure_result_from_rep(catalog.prefix(rows.id))?
+    let tree = option.unwrap(page_layout.collection_child(head.roots.collections.root, prefix))
+    let leaf = option.unwrap(page_layout.leaf_at_rank(tree, rank))
+    let stamp = page_layout.stamp(page_layout.image_of(leaf))
+    let locations = manifest.pack_locations(disk_state(db).packs)
+    Ok(option.unwrap(std.omap.get(locations.frames.values, stamp)).place)
+}
+
 @test
 fn directory_cold_open_page_authentication(
     d: Dir,
@@ -227,22 +246,7 @@ fn directory_cold_open_page_authentication(
     let mut options = csim_publication_options()
     let mut db = open_funded(tasks, dir, c, r, options)?
     let rows = cold_open_fixture(mut db, 128)?
-    let ptr = {
-        let head = snapshot(db)
-        let prefix = failure_result_from_rep(catalog.prefix(rows.id))?
-        let Some(tree) = page_layout.collection_child(head.roots.collections.root, prefix) else {
-            fail("missing checkpoint collection")
-        }
-        let Some(leaf) = page_layout.leaf_at_rank(tree, 127) else {
-            fail("missing last checkpoint leaf")
-        }
-        let stamp = page_layout.stamp(page_layout.image_of(leaf))
-        let locations = manifest.pack_locations(disk_state(db).packs)
-        let Some(frame) = std.omap.get(locations.frames.values, stamp) else {
-            fail("missing checkpoint leaf location")
-        }
-        frame.place
-    }
+    let ptr = cold_open_leaf(db, rows, 127)?
     let name = failure_result_from_rep(manifest.paged_pack_path(ptr.pack))?
     close(take db)?
     l66_flip_byte(dir, name, ptr.offset + 16 + int.widen(ptr.wire) - 1)?
@@ -454,15 +458,7 @@ fn directory_checkpoint_publishes_frame_index(
     let mut options = csim_publication_options()
     let mut db = open_funded(tasks, dir, c, r, options)?
     let rows = cold_open_fixture(mut db, 128)?
-    let place = {
-        let head = snapshot(db)
-        let id = failure_result_from_rep(catalog.prefix(rows.id))?
-        let tree = option.unwrap(page_layout.collection_child(head.roots.collections.root, id))
-        let leaf = option.unwrap(page_layout.leaf_at_rank(tree, 127))
-        let stamp = page_layout.stamp(page_layout.image_of(leaf))
-        let records = manifest.pack_locations(disk_state(db).packs)
-        option.unwrap(std.omap.get(records.frames.values, stamp)).place
-    }
+    let place = cold_open_leaf(db, rows, 127)?
     close(take db)?
     options.create = false
     for pass in 0u64 .. 2 {
@@ -778,17 +774,7 @@ fn cold_open_tail_bytes(
     if record.first_live != cp_first_live || live_head <= cp_head {
         fail("non-empty tail fixture unexpectedly cut a checkpoint")
     }
-    let mut pack_bytes = 0u64
-    for seq in 1u64 .. record.next_pack {
-        let path = failure_result_from_rep(manifest.paged_pack_path(seq))?
-        match host.stat(dir, path) {
-            Ok(file) => {
-                pack_bytes += file.size
-            },
-            Error(NotFound) => (),
-            Error(e) => return Error(Io(e)),
-        }
-    }
+    let pack_bytes = cold_open_pack_bytes(dir, record.next_pack)?
     drop(take dir)
     let image = sim_disk_unmount(take root, take server)
     let (
@@ -1228,31 +1214,11 @@ fn directory_cold_open_non_empty_tail_corruption(
     options.checkpoint_bytes = 8388608
     let mut db = open_funded(tasks, dir, c, r, options)?
     let rows = cold_open_fixture(mut db, 256)?
-    let (touched_ptr, cold_ptr) = {
-        let head = snapshot(db)
-        let prefix = failure_result_from_rep(catalog.prefix(rows.id))?
-        let Some(tree) = page_layout.collection_child(head.roots.collections.root, prefix) else {
-            fail("missing checkpoint collection")
-        }
-        let Some(first_leaf) = page_layout.leaf_at_rank(tree, 0) else {
-            fail("missing first checkpoint leaf")
-        }
-        let Some(mid_leaf) = page_layout.leaf_at_rank(tree, 128) else {
-            fail("missing middle checkpoint leaf")
-        }
-        let Some(last_leaf) = page_layout.leaf_at_rank(tree, 255) else {
-            fail("missing last checkpoint leaf")
-        }
-        let locations = manifest.pack_locations(disk_state(db).packs)
-        let first_stamp = page_layout.stamp(page_layout.image_of(first_leaf))
-        let mid_stamp = page_layout.stamp(page_layout.image_of(mid_leaf))
-        let last_stamp = page_layout.stamp(page_layout.image_of(last_leaf))
-        if first_stamp == mid_stamp || mid_stamp == last_stamp {
-            fail("fixture needs distinct touched and cold leaves")
-        }
-        let first_frame = option.unwrap(std.omap.get(locations.frames.values, first_stamp))
-        let mid_frame = option.unwrap(std.omap.get(locations.frames.values, mid_stamp))
-        (first_frame.place, mid_frame.place)
+    let touched_ptr = cold_open_leaf(db, rows, 0)?
+    let cold_ptr = cold_open_leaf(db, rows, 128)?
+    if touched_ptr.stamp == cold_ptr.stamp
+        || cold_ptr.stamp == cold_open_leaf(db, rows, 255)?.stamp {
+        fail("fixture needs distinct touched and cold leaves")
     }
     // Append a non-empty journal tail touching key 0 (in first_leaf) without cutting.
     let tail_seq = file_seq(db)
@@ -1685,6 +1651,8 @@ fn directory_cold_open_held_and_followed_snapshots_survive_pack_retirement(
     let mut db = open_funded(tasks, dir, c, r, options)?
     let rows = cold_open_fixture(mut db, 128)?
     let (_, before_manifest) = read_page_manifest_file(dir)?
+    let old_data = cold_open_leaf(db, rows, 64)?
+    let old_data_name = failure_result_from_rep(manifest.paged_pack_path(old_data.pack))?
     let old_index_pack = option.unwrap(before_manifest.checkpoint).pack
     let old_index_name = failure_result_from_rep(manifest.paged_pack_path(old_index_pack))?
     close(take db)?
@@ -1702,14 +1670,16 @@ fn directory_cold_open_held_and_followed_snapshots_survive_pack_retirement(
         || get(rd, followed_snap, rows, 127)? != Some(cold_open_value(127)) {
         fail("lazy snapshots read wrong rows before cut")
     }
-    // Mutate and run two cuts so the old checkpoint index pack is retired and unlinked.
-    for edit_key in [0u64, 1u64] {
+    // Replace both halves, including the unread middle leaf, and retire their packs.
+    for start in [0u64, 64u64] {
         let written = run(
             mut reopened,
             Some(10000000),
-            (copy_env(rows), copy_env(edit_key)),
+            (copy_env(rows), start),
             fn(mut tx, env) -> Result[(), Error] {
-                put(mut tx, env.0, env.1, cold_open_value(env.1 + 1000))?
+                for key in env.1 .. env.1 + 64 {
+                    put(mut tx, env.0, key, cold_open_value(key + 1000))?
+                }
                 Ok(())
             },
         )?
@@ -1717,6 +1687,10 @@ fn directory_cold_open_held_and_followed_snapshots_survive_pack_retirement(
             fail("mutation after lazy open refused")
         }
         let _ = checkpoint(mut reopened)?
+    }
+    match host.stat(dir, old_data_name) {
+        Error(NotFound) => (),
+        _ => fail("old checkpoint data pack was not unlinked"),
     }
     match host.stat(dir, old_index_name) {
         Error(NotFound) => (),
@@ -1744,7 +1718,40 @@ fn directory_cold_open_held_and_followed_snapshots_survive_pack_retirement(
     if get(rd, fresh, rows, 0)? != Some(cold_open_value(1000)) {
         fail("follower feed did not advance to the committed row")
     }
-    close(take reopened)
+    // Remove each historical holder so the next operation cannot borrow its roots.
+    let _ = pin(mut reopened, "past", held)?
+    let _ = unpin(mut reopened, "past")?
+    let _ = pin(mut reopened, "replace", fresh)?
+    let _ = set_pin(mut reopened, "replace", followed_snap)?
+    let _ = unpin(mut reopened, "replace")?
+    let _ = fork(mut reopened, "then", held)?
+    let _ = pin(mut reopened, "past", held)?
+    let _ = set_pin(mut reopened, "replace", followed_snap)?
+    close(take reopened)?
+    let mut again = open_funded(tasks, dir, c, r, options)?
+    let read = reader(again)?
+    let child = snapshot_of(again, option.unwrap(branch(again, "then")))?
+    for past in [
+        option.unwrap(pinned(again, "past")),
+        option.unwrap(pinned(again, "replace")),
+        child,
+    ] {
+        if version(past) != version(held)
+            || get(read, past, rows, 64)? != Some(cold_open_value(64)) {
+            fail("historical holder lost the retired leaf on reopen")
+        }
+    }
+    if get(read, snapshot(again), rows, 64)? != Some(cold_open_value(1064)) {
+        fail("restoring historical holders changed the live head")
+    }
+    let Error(Foreign) = pin(mut again, "stale", held) else {
+        fail("accepted a snapshot from the previous open")
+    }
+    let Error(Foreign) = fork(mut again, "stale", held) else {
+        fail("fork accepted a snapshot from the previous open")
+    }
+    assert(has_lazy_checkpoint(again))
+    close(take again)
 }
 
 type FirstWriteHandles {
@@ -1814,17 +1821,7 @@ fn cold_open_first_write_bytes(
     let _ = checkpoint(mut db)?
     close(take db)?
     let (_, record) = read_page_manifest_file(dir)?
-    let mut pack_bytes = 0u64
-    for seq in 1u64 .. record.next_pack {
-        let path = failure_result_from_rep(manifest.paged_pack_path(seq))?
-        match host.stat(dir, path) {
-            Ok(file) => {
-                pack_bytes += file.size
-            },
-            Error(NotFound) => (),
-            Error(e) => return Error(Io(e)),
-        }
-    }
+    let pack_bytes = cold_open_pack_bytes(dir, record.next_pack)?
     drop(take dir)
     let image = sim_disk_unmount(take root, take server)
     let (
@@ -1945,15 +1942,7 @@ fn directory_cold_open_first_write_read_scaling(
     options.checkpoint_bytes = 8388608
     let mut db = open_funded(tasks, dir, c, r, options)?
     let rows = cold_open_fixture(mut db, 256)?
-    let cold_ptr = {
-        let head = snapshot(db)
-        let prefix = failure_result_from_rep(catalog.prefix(rows.id))?
-        let tree = option.unwrap(page_layout.collection_child(head.roots.collections.root, prefix))
-        let leaf = option.unwrap(page_layout.leaf_at_rank(tree, 255))
-        let stamp = page_layout.stamp(page_layout.image_of(leaf))
-        let locations = manifest.pack_locations(disk_state(db).packs)
-        option.unwrap(std.omap.get(locations.frames.values, stamp)).place
-    }
+    let cold_ptr = cold_open_leaf(db, rows, 255)?
     let cold_name = failure_result_from_rep(manifest.paged_pack_path(cold_ptr.pack))?
     close(take db)?
     l66_flip_byte(dir, cold_name, cold_ptr.offset + 16 + int.widen(cold_ptr.wire) - 1)?
