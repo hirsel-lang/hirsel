@@ -64,7 +64,7 @@ type ReportLawSlot {
     data: Client[SlotMsg],
     answers: Inbox[journal.SlotAck],
     steps: Client[SlotReport],
-    heads: Client[SlotReport]
+    head_readers: Client[Reader[Option[SlotReport]]]
 }
 
 fn report_law_attach(
@@ -79,11 +79,11 @@ fn report_law_attach(
         Capacity,
     ] = conn.new(STREAM_SLOT_STEPS, bytes 0)
     let (take step_client, take step_inbox) = types.capacity(take steps)?
-    let heads: Result[
-        (Client[SlotReport], Inbox[SlotReport]),
+    let head_readers: Result[
+        (Client[Reader[Option[SlotReport]]], Inbox[Reader[Option[SlotReport]]]),
         Capacity,
-    ] = conn.new(STREAM_SLOT_HEADS, bytes 0)
-    let (take head_client, take head_inbox) = types.capacity(take heads)?
+    ] = conn.new(STREAM_SLOT_HEAD_READERS, bytes 0)
+    let (take head_client, take head_inbox) = types.capacity(take head_readers)?
     let answers: Result[
         (Client[journal.SlotAck], Inbox[journal.SlotAck]),
         Capacity,
@@ -102,7 +102,9 @@ fn report_law_attach(
         ServiceSlot(
             inbox: Some(take data_inbox),
             steps: Some(take step_inbox),
-            heads: Some(take head_inbox),
+            head_readers: Some(take head_inbox),
+            head_reader: None,
+            head_version: 1,
             place: Some(take place),
             held: None,
             unsent,
@@ -121,7 +123,7 @@ fn report_law_attach(
         data: take data_client,
         answers: take answer_inbox,
         steps: take step_client,
-        heads: take head_client,
+        head_readers: take head_client,
     ))
 }
 
@@ -131,7 +133,7 @@ fn report_law_handle(service: StreamService, slot: ReportLawSlot) -> ServiceSlot
         data: conn.client(slot.data),
         bell: conn.client(service.bell),
         steps: conn.client(slot.steps),
-        heads: conn.client(slot.heads),
+        heads: PostedHeads(conn.client(slot.head_readers)),
         slot: 0,
         sid: service.plan.sid,
         endpoint: string.from("http://s3.test:8080"),
@@ -167,7 +169,7 @@ pub fn stream_reap_pending_settle(
         data: take data_client,
         answers: take answer_inbox,
         steps: take step_client,
-        heads: take head_client,
+        head_readers: take head_client,
     ) = report_law_attach(mut service, store, Some(SlotSettle(1, 0, 1)))?
     list.push(
         mut service.active_settles,
@@ -468,16 +470,16 @@ fn bucket_stream_full_slot_keeps_place_send(
         Capacity,
     ] = conn.new(STREAM_SLOT_STEPS, bytes 0)
     let (take step_client, take step_inbox) = types.capacity(take steps)?
-    let heads: Result[
-        (Client[SlotReport], Inbox[SlotReport]),
+    let head_readers: Result[
+        (Client[Reader[Option[SlotReport]]], Inbox[Reader[Option[SlotReport]]]),
         Capacity,
-    ] = conn.new(STREAM_SLOT_HEADS, bytes 0)
-    let (take head_client, take head_inbox) = types.capacity(take heads)?
+    ] = conn.new(STREAM_SLOT_HEAD_READERS, bytes 0)
+    let (take head_client, take head_inbox) = types.capacity(take head_readers)?
     let handle = ServiceSlotHandle(
         data: take data_client,
         bell: take bell,
         steps: take step_client,
-        heads: take head_client,
+        heads: PostedHeads(take head_client),
         slot: 0,
         sid: types.HostStreamIdRep(hi: 3134, lo: 0),
         endpoint: string.from("http://s3.test:8080"),
@@ -1091,18 +1093,17 @@ fn bucket_stream_delayed_hold_stays_unknown(
 }
 
 pub opaque type PausedLawReport {
-    inbox: Inbox[SlotReport],
-    target: Client[SlotReport],
+    reader: Reader[Option[SlotReport]],
+    target: ReporterHeads,
     bell: Client[u32],
     slot: u32
 }
 
 pub fn pause_law_report(mut link: SlotLink) -> Result[PausedLawReport, types.Failure] {
-    let made: Result[(Client[SlotReport], Inbox[SlotReport]), Capacity] = conn.new(2, bytes 0)
-    let (take sending, take inbox) = types.capacity(take made)?
-    let target = replace(mut link.reports.heads, take sending)
+    let (take intercept_pub, take intercept_reader) = types.capacity(posted_head_new())?
+    let target = replace(mut link.reports.heads, PostedHead(Some(take intercept_pub)))
     Ok(PausedLawReport(
-        inbox: take inbox,
+        reader: take intercept_reader,
         target: take target,
         bell: conn.client(link.bell),
         slot: link.slot,
@@ -1110,19 +1111,186 @@ pub fn pause_law_report(mut link: SlotLink) -> Result[PausedLawReport, types.Fai
 }
 
 pub fn finish_law_report(take paused: PausedLawReport, store: types.StoreKey, deliver: bool) {
-    let Ok(take actual) = conn.try_receive(paused.inbox) else {
+    let PausedLawReport(
+        reader: take reader,
+        target: take target,
+        bell: take bell,
+        slot: paused_slot,
+    ) = take paused
+    let Some(take snap) = posted.read_if_newer(reader, 1) else {
         fail("missing residency cut report")
     }
+    let Some(take actual) = read_posted_head(snap.value) else {
+        fail("missing residency cut report")
+    }
+    let _ = take snap
     {
         let ReportHead(slot, hi, lo, ..) = view actual else {
             fail("wrong residency cut report")
         }
-        if slot != paused.slot || hi != store.hi || lo != store.lo {
+        if slot != paused_slot || hi != store.hi || lo != store.lo {
             fail("cut reported another Place")
         }
     }
     if deliver {
-        result.unwrap(conn.try_send(paused.target, take actual))
-        result.unwrap(conn.try_send(paused.bell, paused.slot))
+        match take target {
+            PostedHead(Some(take publisher)) => {
+                let _ = posted.publish(publisher, shared.new(Some(take actual)))
+            },
+            PostedHead(None) => fail("missing target head publisher"),
+            RelayHead(take lane, _) => {
+                result.unwrap(conn.try_send(lane, take actual))
+            },
+        }
+        result.unwrap(conn.try_send(bell, paused_slot))
     }
+}
+
+type BurstPostedJob: cross {
+    handle: ServiceSlotHandle,
+    store: types.StoreKey,
+    burst: u64
+}
+
+// Cross-unit Place helper: publishes a rapid burst of `ReportHead`s interleaved
+// with a settle answer and final closing head + detach, then exits.
+fn burst_posted_reporter(take job: BurstPostedJob) -> Result[u64, types.Failure] {
+    let BurstPostedJob(handle: take handle, store, burst) = take job
+    let mut reporter = try_slot_reporter(handle)?
+    let ranges = empty_head_ranges()
+    for seq in 1u64 .. burst + 1 {
+        if !report_offer(mut reporter, ReportHead(0, store.hi, store.lo, 0, seq, ranges)) {
+            fail("burst ReportHead publish failed")
+        }
+    }
+    if !report_offer(mut reporter, ReportSettled(0, store, 1, 1, false, 0, 0, 0)) {
+        fail("burst ReportSettled failed")
+    }
+    let final_seq = burst + 100
+    if !report_offer(mut reporter, ReportHead(0, store.hi, store.lo, 0, final_seq, ranges)) {
+        fail("closing ReportHead publish failed")
+    }
+    if !report_offer(mut reporter, ReportDetached(0, store, 1)) {
+        fail("burst ReportDetached failed")
+    }
+    Ok(final_seq)
+}
+
+// P2 S5 law: `SlotReporter` publishes heads onto `Posted[Option[SlotReport]]`
+// across Units — burst updates while the service is busy coalesce onto the
+// latest head with zero retry plumbing, `steps` ordering and wake-only `bell`
+// delivery stay intact, tight `bound bytes` refuses cleanly, and slot teardown
+// after helper exit leaves zero leaked bytes.
+@test
+fn bucket_stream_posted_slot_reporter_burst_and_teardown(
+    c: Clock,
+    tasks: Tasks,
+    r: Random,
+) -> Result[(), types.Failure] waits {
+    // 1. Tight `bound bytes` refusal leaves no leaked root or partial state.
+    let share_need = option.unwrap(charge.shared(bytes[Option[SlotReport]]))
+    let posted_need = option.unwrap(charge.posted())
+    let exact_need = share_need + posted_need
+    let short = bound bytes (exact_need - 1) {
+        posted_head_new()
+    }
+    match take short {
+        Ok(Error(_)) => (),
+        Error(_) => (),
+        Ok(Ok(_)) => fail("posted_head_new succeeded below exact Shared + Posted charge"),
+    }
+    let exact = bound bytes exact_need {
+        let (take p, take rdr) = result.unwrap(posted_head_new())
+        let _ = (take p, take rdr)
+    }
+    result.unwrap(take exact)
+
+    // 2. Cross-unit burst head publication + settle + closing head + detach
+    // while the service is busy (not draining yet).
+    let (take started, take server) = report_law_started(c, tasks, r)?
+    let mut service = take started
+    let store = types.StoreKey(hi: 9421, lo: 5)
+    let ReportLawSlot(
+        data: take data_client,
+        answers: take answer_inbox,
+        steps: take step_client,
+        head_readers: take head_client,
+    ) = report_law_attach(mut service, store, None)?
+    list.push(
+        mut service.active_settles,
+        ActiveSettle(id: 1, slot: 0, store, epoch: 1, tokens: list.new()),
+    )
+    service.slots[0u64].asked = 1
+    let handle = ServiceSlotHandle(
+        data: take data_client,
+        bell: conn.client(service.bell),
+        steps: take step_client,
+        heads: PostedHeads(take head_client),
+        slot: 0,
+        sid: service.plan.sid,
+        endpoint: string.from("http://s3.test:8080"),
+        aws_region: string.from("us-east-1"),
+        bucket: string.from("bucket"),
+        root: string.from("stream/"),
+        place: string.from("p/"),
+        pool: None,
+        link: LinkAuthority(
+            kind: 1,
+            level_name: string.from("bucket"),
+            op_ms: 2000,
+            simulated: true,
+        ),
+        slot_bytes: 4096,
+        max_batch_bytes: 1048576,
+        max_rows: 8,
+        genesis: None,
+        restriction: None,
+        janitor: false,
+    )
+    let burst = 64u64
+    let helper = result
+        .unwrap(task.spawn_unit(
+        tasks,
+        bytes 65536,
+        BurstPostedJob(handle: take handle, store, burst),
+        burst_posted_reporter,
+    ))
+    let expected_seq = result.unwrap(task.join(take helper))?
+
+    // Wake-only bell must have been rung for slot 0.
+    match conn.try_receive(service.rings) {
+        Ok(0u32) => (),
+        _ => fail("SlotReporter did not ring wake-only bell"),
+    }
+
+    // Drain reports once: coalesced burst lands directly on `expected_seq`,
+    // `ReportSettled` clears `active_settles` and `asked`, `ReportDetached`
+    // detaches `place`, and closed lanes drop `head_reader` for clean reap.
+    stream_service_reports(mut service)?
+    if stream_has_active_settle(service, store, 1) || service.slots[0u64].asked != 0 {
+        fail("ReportSettled lost after burst Posted head updates")
+    }
+    if option.is_some(service.slots[0u64].place) {
+        fail("ReportDetached lost after burst Posted head updates")
+    }
+    let observed_seq = match map.get(service.gc.heads, store) {
+        Some(head) => head.obs_seq,
+        None => 0u64,
+    }
+    if observed_seq != expected_seq {
+        fail("coalesced Posted head did not land on the final burst sequence")
+    }
+    // Version advanced from 1 -> 1 + burst + 1 (64 burst heads + 1 closing head).
+    let expected_ver = 1 + burst + 1
+    if service.slots[0u64].head_version != expected_ver {
+        fail("Posted head_version did not match burst publish count")
+    }
+
+    // Reap slot and verify full teardown (0 lingering handles / 0-byte leak).
+    stream_reap_closed_slots(mut service)
+    if !stream_slot_unused(service.slots[0u64]) {
+        fail("reaped slot retained Posted reader or open report lane")
+    }
+    let _ = (take answer_inbox, take server)
+    Ok(())
 }
