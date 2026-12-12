@@ -36,10 +36,16 @@ H3SPEC_CASES = 86
 #     H3_FRAME_ERROR (0x106): RFC 9114 §7.1 says a frame payload with bytes beyond its fields
 #     "MUST be treated as a connection error of type H3_FRAME_ERROR", and §10.5 makes
 #     H3_EXCESSIVE_LOAD a MAY. h3spec rejects the MUST-conformant code.
-# Enforced as an exact set: any other failure, or this case passing, fails the gate.
-UPSTREAM_H3SPEC_0_1_15_BUGS = frozenset({
-    'HTTP/3 servers/MUST NOT buffer an over-long frame on a control stream [HTTP/3 7.1]',
-})
+# Enforced as an exact map of case -> required wire close snippet: any other failure, this case
+# passing, or a different/missing close error (e.g., timeout or wrong code) fails the gate.
+UPSTREAM_H3SPEC_0_1_15_BUGS = {
+    'HTTP/3 servers/MUST NOT buffer an over-long frame on a control stream [HTTP/3 7.1]': (
+        'ApplicationProtocolErrorIsReceived (ApplicationProtocolError 262)'
+    ),
+}
+
+# Positive control reused for the negative CA trust check (must fail with TLSUnknownCa, 0 ALPN).
+CA_NEGATIVE_CONTROL = 'HTTP/3 servers/MUST accept TE with trailers [HTTP/3 4.2]'
 
 # Real Front reds, each a //:core-h3spec-<slug> leaf with a tools/ci/known-reds.toml entry. The fix
 # that turns one green deletes it here, its leaf in tools/buck2/runner_gates.py and its entry, so
@@ -50,17 +56,21 @@ RED_RUNS = 20
 GROUPS = ('QUIC servers', 'HTTP/3 servers')
 CASE_RE = re.compile(r'^  (\S.*) \[([✔✘‐])\]$')
 SUMMARY_RE = re.compile(r'^(\d+) examples?, (\d+) failures?(?:, (\d+) pending)?$')
+ALPN_RE = re.compile(r'^ALPN: (.+)$')
+REMOTE_ADDR_RE = re.compile(r'^Remote SockAddr: (.+)$')
 
 
 def parse_h3spec_stdout(stdout):
-    """Map each case (`<group>/<name>`) to '✔', '✘' or '‐' (pending), checked against the summary."""
-    results, group = {}, None
+    """Map each case (`<group>/<name>`) to ('✔'|'✘'|'‐', debug_lines), checked against summary."""
+    results, traces, group, pending_lines = {}, {}, None, []
     for line in stdout.split('\n'):
         if line in GROUPS:
             group = line
+            pending_lines = []
             continue
         if line == 'Failures:' or line.startswith('Finished in '):
             group = None
+            pending_lines = []
             continue
         if match := SUMMARY_RE.match(line.strip()):
             summary = tuple(int(n or 0) for n in match.groups())
@@ -70,6 +80,10 @@ def parse_h3spec_stdout(stdout):
             if case in results:
                 raise ValueError(f'duplicate h3spec case result: {case}')
             results[case] = match.group(2)
+            traces[case] = pending_lines
+            pending_lines = []
+        elif group:
+            pending_lines.append(line)
     try:
         examples, failures, pending = summary
     except NameError:
@@ -77,12 +91,13 @@ def parse_h3spec_stdout(stdout):
     parsed = (len(results), sum(r == '✘' for r in results.values()), sum(r == '‐' for r in results.values()))
     if parsed != (examples, failures, pending):
         raise ValueError(f'stdout parse mismatch: summary={summary} vs parsed={parsed}')
-    return results
+    return results, traces
 
 
-def evaluate(results, skipped, expected_failed):
+def evaluate(results, skipped, expected_failed, *, traces=None, port=None):
     """Violations of the exact contract: H3SPEC_CASES - len(skipped) cases executed, none pending,
-    the failures exactly `expected_failed`."""
+    the failures exactly `expected_failed` with their required wire close evidence, and every
+    HTTP/3 case negotiating ALPN `h3` against `127.0.0.1:<port>`."""
     errors = []
     expected_executed = H3SPEC_CASES - len(skipped)
     if len(results) != expected_executed:
@@ -92,10 +107,25 @@ def evaluate(results, skipped, expected_failed):
     if pending := sorted(case for case, r in results.items() if r == '‐'):
         errors.append(f'pending ({len(pending)}): {", ".join(pending)}')
     failed = {case for case, r in results.items() if r == '✘'}
-    if unexpected := sorted(failed - expected_failed):
+    expected_keys = set(expected_failed)
+    if unexpected := sorted(failed - expected_keys):
         errors.append(f'unexpected failures ({len(unexpected)}): {", ".join(unexpected)}')
-    if missing := sorted(expected_failed - failed):
+    if missing := sorted(expected_keys - failed):
         errors.append(f'expected failures passed or did not run ({len(missing)}): {", ".join(missing)}')
+    if traces is not None:
+        for case, required_close in sorted(expected_failed.items()):
+            if case in failed and not any(required_close in line for line in traces.get(case, ())):
+                errors.append(f'{case}: missing required close evidence {required_close!r}')
+        expected_addr = f'127.0.0.1:{port}' if port is not None else None
+        for case in sorted(c for c in results if c.startswith('HTTP/3 servers/')):
+            lines = traces.get(case, ())
+            alpns = [m.group(1) for line in lines if (m := ALPN_RE.match(line))]
+            if alpns != ['h3']:
+                errors.append(f'{case}: expected ALPN [\'h3\'], got {alpns!r}')
+            if expected_addr is not None:
+                addrs = [m.group(1) for line in lines if (m := REMOTE_ADDR_RE.match(line))]
+                if addrs != [expected_addr]:
+                    errors.append(f'{case}: expected Remote SockAddr [{expected_addr!r}], got {addrs!r}')
     return errors
 
 
@@ -116,15 +146,36 @@ def build(compiler, runtime, cc, out):
     return binary, hq
 
 
-def run_h3spec(h3spec, port, hq, out, selection):
-    """One h3spec run against the fixture on `port`; returns (stdout, stderr)."""
-    # Trust only the fixture's self-signed certificate.
+def run_h3spec(h3spec, port, hq, out, selection, *, trust_fixture_ca=True):
+    """One h3spec run against the fixture on `port`; returns (returncode, stdout, stderr)."""
+    # Trust only the fixture's self-signed certificate (or nothing for the negative CA control).
     no_system_roots = out / 'no-system-roots'
     no_system_roots.mkdir(exist_ok=True)
-    env = dict(os.environ, SSL_CERT_FILE=str(hq / 'cert.pem'), SSL_CERT_DIR=str(no_system_roots),
+    if trust_fixture_ca:
+        cert_file = hq / 'cert.pem'
+    else:
+        cert_file = out / 'empty-ca.pem'
+        cert_file.touch()
+    env = dict(os.environ, SSL_CERT_FILE=str(cert_file), SSL_CERT_DIR=str(no_system_roots),
                SYSTEM_CERTIFICATE_PATH=str(no_system_roots))
-    run = subprocess.run([str(h3spec), *selection, 'localhost', str(port)], env=env, capture_output=True)
-    return run.stdout.decode('utf-8', errors='replace'), run.stderr.decode('utf-8', errors='replace')
+    run = subprocess.run([str(h3spec), '--debug', *selection, 'localhost', str(port)], env=env, capture_output=True)
+    return run.returncode, run.stdout.decode('utf-8', errors='replace'), run.stderr.decode('utf-8', errors='replace')
+
+
+def verify_negative_ca_control(h3spec, port, hq, out):
+    """Prove h3spec rejects the server when the isolated fixture CA is absent."""
+    code, stdout, stderr = run_h3spec(h3spec, port, hq, out, ['-m', f'/{CA_NEGATIVE_CONTROL}/'],
+                                      trust_fixture_ca=False)
+    combined = stdout + '\n' + stderr
+    results, _ = parse_h3spec_stdout(stdout)
+    errors = []
+    if code == 0 or results != {CA_NEGATIVE_CONTROL: '✘'}:
+        errors.append(f'negative CA control did not fail as expected: exit={code} results={results}')
+    if 'TLSUnknownCa' not in combined:
+        errors.append('negative CA control missing TLSUnknownCa diagnostic')
+    if any(ALPN_RE.match(line) for line in combined.splitlines()):
+        errors.append('negative CA control unexpectedly negotiated ALPN')
+    return errors, combined
 
 
 def main():
@@ -152,9 +203,9 @@ def main():
                 # racy red stays red.
                 case = REAL_REDS[args.red]
                 for attempt in range(RED_RUNS):
-                    stdout, stderr = run_h3spec(h3spec, port, hq, out, ['-m', f'/{case}/'])
+                    _, stdout, stderr = run_h3spec(h3spec, port, hq, out, ['-m', f'/{case}/'])
                     try:
-                        results = parse_h3spec_stdout(stdout)
+                        results, _ = parse_h3spec_stdout(stdout)
                     except ValueError as error:
                         results = {'parse': str(error)}
                     if results != {case: '✔'}:
@@ -163,14 +214,21 @@ def main():
                         return 1
                 print(f'{label}: PASS ({RED_RUNS}/{RED_RUNS} runs)')
                 return 0
+            ca_errors, ca_output = verify_negative_ca_control(h3spec, port, hq, out)
+            if ca_errors:
+                print(ca_output[-4000:])
+                for error in ca_errors:
+                    print(f'{label} DIFF: {error}')
+                print(f'{label}: FAILED')
+                return 1
             skipped = set(REAL_REDS.values())
             selection = [arg for case in sorted(skipped) for arg in ('-s', f'/{case}/')]
-            stdout, stderr = run_h3spec(h3spec, port, hq, out, selection)
+            _, stdout, stderr = run_h3spec(h3spec, port, hq, out, selection)
         finally:
             stop_process(process)
     print(stdout[-6000:])
     try:
-        results = parse_h3spec_stdout(stdout)
+        results, traces = parse_h3spec_stdout(stdout)
     except ValueError as error:
         print(stderr[-4000:])
         print(f'{label}: FAILED ({error})')
@@ -178,8 +236,8 @@ def main():
     passed = sum(r == '✔' for r in results.values())
     print(f'{label}: {len(results)} executed, {passed} passed, {len(results) - passed} failed or pending '
           f'(expected upstream h3spec 0.1.15 failures: {len(UPSTREAM_H3SPEC_0_1_15_BUGS)}; '
-          f'real reds run by their own targets: {len(skipped)})')
-    violations = evaluate(results, skipped, set(UPSTREAM_H3SPEC_0_1_15_BUGS))
+          f'real reds run by their own targets: {len(skipped)}; negative CA control: TLSUnknownCa)')
+    violations = evaluate(results, skipped, UPSTREAM_H3SPEC_0_1_15_BUGS, traces=traces, port=port)
     if violations:
         print(stderr[-4000:])
         for violation in violations:
