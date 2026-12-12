@@ -109,6 +109,59 @@ fn a_capacity_threshold_crossed_and_recrossed_links_as_a_clean_link() {
     assert_eq!(images[0], images[2]);
 }
 
+/// A serving root calls four or five one-byte members. Their cells take one
+/// 16-byte slot each, followed by one 32-byte caller slot beyond the stubs.
+/// Exercise both an equal-size patch and a full relink across a class change.
+#[test]
+fn edit_place_packs_text_and_keeps_warm_bytes_equal_to_streaming() {
+    use hirsel_mod::{Density, EntryRole, TextBand};
+    let h = Header {
+        density: Density::Edit,
+        ..header()
+    };
+    let mut roots = root();
+    roots[0].role = EntryRole::ServingFactory;
+    let mut layout = Layout::default();
+    let mut members = Vec::new();
+    let mut original = None;
+    for (n, patch) in [(4, false), (4, true), (5, false), (4, false)] {
+        if patch {
+            let mut obj = x86();
+            let text = section(&mut obj, ".text", SectionKind::Text, &[0xcb], 16);
+            symbol(&mut obj, "f0", Some((text, 1)), true);
+            members[1] = Arc::new(LinkMember::read(&obj.write().unwrap()).unwrap());
+        } else {
+            let callees: Vec<_> = (0..n).map(|i| format!("f{i}")).collect();
+            members = callers(&callees)
+                .iter()
+                .map(|raw| Arc::new(LinkMember::read(raw).unwrap()))
+                .collect();
+        }
+        link_members_in_place(h, &members, &roots, vec![], None, &mut layout).unwrap();
+        let image = layout.image().unwrap();
+        assert_eq!(image.header.density, Density::Edit);
+        assert_eq!(image.text.byte_len(), 8192 + n * 16 + 32);
+        let warm = image.encode_ref();
+        let cold = link_streaming(
+            h,
+            members.len(),
+            |i| Ok(members[i].raw()),
+            &roots,
+            vec![],
+            None,
+        )
+        .unwrap()
+        .encode();
+        assert_eq!(warm, cold);
+        if patch {
+            assert_eq!(layout.refusal(), None);
+            assert_ne!(original.as_ref(), Some(&warm));
+        } else if n == 4 {
+            assert_eq!(original.get_or_insert_with(|| warm.clone()), &warm);
+        }
+    }
+}
+
 /// Member order never reaches the bytes: not through placement, a constant's
 /// copy, or the weak definition two members of one name set give.
 #[test]

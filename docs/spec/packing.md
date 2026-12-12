@@ -85,8 +85,11 @@ the module.
 installs a module only when its policy bits equal the pool's.
 
 **Density.** The Cranelift backend links at edit density and the LLVM backend at packed
-density. At edit density every cell table and section capacity is the power of two at
-least twice its count, so an edit moves little; packed, each is exactly its count.
+density. Packed tables have one slot per item. At edit density the linker reserves
+the power of two at least twice the count for cell tables and section capacities,
+except that a module with a serving factory always packs its text cells. This keeps
+unused slots out of the code slab. Edits that preserve the text cell keys, alignments
+and size classes retain their addresses. Data cells and metadata still have room to grow.
 
 **Module key.** `key = SHA-256("hirsel.mod-key.v2", target, [backend, density], policy,
 abi, compiler, coreir)`. Two modules with one key are the same code. The backend and the

@@ -568,7 +568,18 @@ where
     // Pass 1: place the cells. Text holds a 16-byte stub slot for every slot in
     // data, then the text cells; data holds the slots, then the data cells.
     let density = header.density;
-    let text_placed = cells::place(&text_items, density, 16)?;
+    // A serving Place installs and retires the whole text band on each edit.
+    // Pack its code cells even on a cold link, so both paths assign identical
+    // addresses. Data and the block tables keep their edit slack.
+    let text_density = if roots
+        .iter()
+        .any(|root| root.role == hirsel_mod::EntryRole::ServingFactory)
+    {
+        hirsel_mod::Density::Packed
+    } else {
+        density
+    };
+    let text_placed = cells::place(&text_items, text_density, 16)?;
     let (data_placed, protected) = if imports == Imports::Executable {
         data_align = data_align.max(match arch {
             Arch::X86_64 => PAGE,
