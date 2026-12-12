@@ -42,6 +42,9 @@ pub(crate) mod page_backing;
 #[cfg(target_os = "linux")]
 pub mod file_buffers;
 
+#[cfg(all(test, target_os = "linux", not(miri)))]
+mod stack_tests;
+
 /// Make the whole anonymous pages of `[start, start + bytes)` inaccessible
 /// (`PROT_NONE`) so they no longer count against `RLIMIT_DATA` (`VmData`).
 /// Callers discard resident pages first so RSS drops too. False if the host

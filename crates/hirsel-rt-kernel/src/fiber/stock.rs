@@ -40,6 +40,10 @@ impl<P: PoolStacks> Default for Stock<P> {
     }
 }
 
+/// A small process-wide reserve for immediate reuse after a burst. Network
+/// traffic can interrupt every idle wait, so idle release alone cannot bound it.
+const MAX_SURPLUS: usize = 64;
+
 /// Surplus stacks held by every stock, so an idle worker with none skips the release.
 static SURPLUS: AtomicUsize = AtomicUsize::new(0);
 
@@ -108,10 +112,15 @@ impl<P: PoolStacks> Stock<P> {
                 local.cooled = local.cooled.min(local.kept.len());
                 local.kept.push((stack, held));
             }
-            None => {
-                SURPLUS.fetch_add(1, Relaxed);
+            None if SURPLUS
+                .fetch_update(Relaxed, Relaxed, |count| {
+                    (count < MAX_SURPLUS).then_some(count + 1)
+                })
+                .is_ok() =>
+            {
                 local.surplus.push(stack);
             }
+            None => drop(stack),
         }
     }
 }
@@ -121,8 +130,9 @@ impl<P> Stock<P> {
     #[inline]
     pub fn release(&mut self) {
         if let Some(local) = &mut self.local {
-            SURPLUS.fetch_sub(local.surplus.len(), Relaxed);
+            let count = local.surplus.len();
             local.surplus.clear();
+            SURPLUS.fetch_sub(count, Relaxed);
         }
     }
 
