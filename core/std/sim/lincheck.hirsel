@@ -1,0 +1,285 @@
+/// A definite response ends the operation's interval. An indeterminate
+/// operation can take effect at any time after invocation or be omitted.
+pub type Completion[O] = Returned(u64, O) | Indeterminate
+
+type Operation[I, O] {
+    index: u64,
+    invoked: u64,
+    input: I,
+    completion: Completion[O]
+}
+
+pub opaque type History[K: key, I, O] {
+    by_key: Map[K, u64],
+    groups: List[List[Operation[I, O]]],
+    len: u64,
+    invalid: Option[u64]
+}
+
+/// An empty history.
+pub fn new[K: key, I, O]() -> History[K, I, O] {
+    History(by_key: map.new(), groups: list.new(), len: 0, invalid: None)
+}
+
+/// Record an interval after observing its completion or lack of a definite
+/// result. Returns the operation's zero-based index in this history.
+pub fn record[K: key, I, O](
+    mut history: History[K, I, O],
+    take key: K,
+    invoked: u64,
+    take input: I,
+    take completion: Completion[O],
+) -> u64 {
+    let index = history.len
+    let reversed = match completion {
+        Returned(at, _) => at < invoked,
+        Indeterminate => false,
+    }
+    let op = Operation(index, invoked, input: take input, completion: take completion)
+    if let Some(group) = map.get(history.by_key, key) {
+        list.push(mut history.groups[group], take op)
+    } else {
+        let mut group: List[Operation[I, O]] = list.new()
+        list.push(mut group, take op)
+        let slot = list.len(history.groups)
+        list.reserve(mut history.groups, 1)
+        map.insert(mut history.by_key, take key, slot)
+        list.push(mut history.groups, take group)
+    }
+    history.len += 1
+    if reversed && !option.is_some(history.invalid) {
+        history.invalid = Some(index)
+    }
+    index
+}
+
+pub type Bounds {
+    steps: u64,
+    states: u64,
+    bytes: u64
+}
+
+pub type Limit: key = Steps | States | Memory
+
+pub type Conflict: key {
+    operation: u64,
+    completed: u64
+}
+
+pub type Verdict: key =
+    Linearizable
+    | NotLinearizable(Conflict)
+    | Incomplete(Limit)
+    | InvalidHistory(u64)
+
+type Frame[S: key] {
+    state: Option[S],
+    next: u64,
+    entered: u64
+}
+
+// For n operations, invocation slots are 0..n, return slots are n..2*n,
+// and 2*n is the sentinel. Sorting by (time, slot) makes equal times overlap.
+fn event_links[I, O](rows: List[Operation[I, O]]) -> (List[(u64, u64)], u64) {
+    let n = list.len(rows)
+    let end = 2 * n
+    let mut events: List[(u64, u64)] = list.new()
+    let mut completed: u64 = 0
+    for i in 0 .. n {
+        let op = view rows[i]
+        list.push(mut events, (op.invoked, i))
+        if let Returned(at, _) = op.completion {
+            list.push(mut events, (at, n + i))
+            completed += 1
+        }
+    }
+    list.sort_ordered(mut events)
+    let mut links: List[(u64, u64)] = list.new()
+    list.fill(mut links, end + 1, (end, end))
+    let mut prev = end
+    for (_, slot) in events {
+        links[slot].0 = prev
+        links[prev].1 = slot
+        prev = slot
+    }
+    links[end].0 = prev
+    (take links, completed)
+}
+
+fn unlink(mut links: List[(u64, u64)], at: u64) noalloc {
+    let (prev, next) = links[at]
+    links[prev].1 = next
+    links[next].0 = prev
+}
+
+fn relink(mut links: List[(u64, u64)], at: u64) noalloc {
+    let (prev, next) = links[at]
+    links[prev].1 = at
+    links[next].0 = at
+}
+
+fn search[S: key, I, O: key](
+    rows: List[Operation[I, O]],
+    initial: S,
+    step: own fn(S, I) -> (S, O),
+    states: u64,
+) -> Verdict {
+    let (take chain, total) = event_links(rows)
+    if total == 0 {
+        return Linearizable
+    }
+    let mut links = take chain
+    let n = list.len(rows)
+    let end = 2 * n
+    let mut remaining = total
+    let mut stack: List[Frame[S]] = list.new()
+    list.push(mut stack, Frame(state: None, next: links[end].1, entered: end))
+    let mut picked: List[u64] = list.new()
+    list.fill(mut picked, (n - 1) / 64 + 1, 0u64)
+    let mut memo: Map[List[u64], u64] = map.new()
+    let mut memo_states: List[Map[S, ()]] = list.new()
+    let mut memo_count: u64 = 0
+    let mut conflict = Conflict(operation: rows[0].index, completed: 0)
+    loop {
+        let depth = list.len(stack) - 1
+        let candidate = stack[depth].next
+        if candidate < n {
+            stack[depth].next = links[candidate].1
+            let op = view rows[candidate]
+            let (take next, take output) = match stack[depth].state {
+                Some(state) => step(state, op.input),
+                None => step(initial, op.input),
+            }
+            let definite = match op.completion {
+                Returned(_, observed) => {
+                    if output != observed {
+                        continue
+                    }
+                    true
+                },
+                Indeterminate => false,
+            }
+            if definite && remaining == 1 {
+                return Linearizable
+            }
+            let word = candidate / 64
+            let bit = 1u64 << int.truncate(candidate % 64)
+            picked[word] = picked[word] ^ bit
+            if let Some(i) = map.get(memo, picked) {
+                if let Some(()) = map.get(memo_states[i], next) {
+                    picked[word] = picked[word] ^ bit
+                    continue
+                }
+            }
+            unlink(mut links, candidate)
+            if definite {
+                unlink(mut links, n + candidate)
+                remaining -= 1
+            }
+            list.push(
+                mut stack,
+                Frame(state: Some(take next), next: links[end].1, entered: candidate),
+            )
+        } else {
+            // The first outstanding return prevents every later invocation
+            // from being the next operation in the sequential explanation.
+            if total - remaining >= conflict.completed {
+                conflict = Conflict(
+                    operation: rows[candidate - n].index,
+                    completed: total - remaining,
+                )
+            }
+            if depth == 0 {
+                return NotLinearizable(conflict)
+            }
+            if memo_count == states {
+                return Incomplete(States)
+            }
+            let Some(Frame(state: Some(take state), entered, ..)) = list.pop(mut stack) else {
+                fail("lincheck: missing search frame")
+            }
+            let i: u64 = match map.get(memo, picked) {
+                Some(i) => i,
+                None => {
+                    let slot = list.len(memo_states)
+                    map.insert(mut memo, clone(picked), slot)
+                    list.push(mut memo_states, map.new())
+                    slot
+                },
+            }
+            map.insert(mut memo_states[i], take state, ())
+            memo_count += 1
+            let word = entered / 64
+            let bit = 1u64 << int.truncate(entered % 64)
+            picked[word] = picked[word] ^ bit
+            if let Returned(_, _) = rows[entered].completion {
+                relink(mut links, n + entered)
+                remaining += 1
+            }
+            relink(mut links, entered)
+        }
+    }
+}
+
+fn partitions[K: key, S: key, I, O: key](
+    history: History[K, I, O],
+    initial: S,
+    step: own fn(S, I) -> (S, O),
+    states: u64,
+) -> Verdict {
+    for rows in history.groups {
+        match search(rows, initial, step, states) {
+            Linearizable => (),
+            verdict => return verdict,
+        }
+    }
+    Linearizable
+}
+
+fn capacity_only(causes: Causes) -> bool {
+    let mut found = false
+    for cause in causes {
+        if found {
+            return false
+        }
+        let Capacity(_) = cause.kind else {
+            return false
+        }
+        found = true
+    }
+    found
+}
+
+/// Check a history against a deterministic sequential spec. Each key starts
+/// at initial. Steps and bytes bound the check, including spec calls.
+/// States bounds each key's memo.
+pub fn check[K: key, S: key, I, O: key](
+    history: History[K, I, O],
+    initial: S,
+    step: own fn(S, I) -> (S, O),
+    bounds: Bounds,
+) -> Verdict {
+    if let Some(index) = history.invalid {
+        return InvalidHistory(index)
+    }
+    let outcome = bound bytes bounds.bytes {
+        isolate(
+            scoped fn() -> Result[Verdict, OutOfTime] {
+                bound steps <= bounds.steps {
+                    partitions(history, initial, step, bounds.states)
+                }
+            },
+        )
+    }
+    match take outcome {
+        Ok(Ok(Ok(Ok(verdict)))) => verdict,
+        Ok(Ok(Ok(Error(_)))) => Incomplete(Steps),
+        Ok(Ok(Error(take causes))) => {
+            if capacity_only(causes) {
+                return Incomplete(Memory)
+            }
+            fail_causes(take causes)
+        },
+        _ => Incomplete(Memory),
+    }
+}
