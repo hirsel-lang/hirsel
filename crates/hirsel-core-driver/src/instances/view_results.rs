@@ -116,15 +116,19 @@ pub(crate) fn defines_view(module: &Module) -> bool {
 pub(crate) fn recipe_contracts<'a>(
     units: impl IntoIterator<Item = (&'a Identity, std::borrow::Cow<'a, Module>)>,
 ) -> Result<ViewContracts, crate::NativeStop> {
-    let units: Vec<_> = units
+    let mut units = units
         .into_iter()
-        .filter(|(_, m)| defines_view(m))
-        .map(|(id, m)| (id, m, FuncId(0)))
-        .collect();
-    let Some(&(entry, _, _)) = units.first() else {
+        .filter(|(_, module)| defines_view(module))
+        .peekable();
+    let Some(&(entry, _)) = units.peek() else {
         return Ok(ViewContracts::default());
     };
-    let (joined, _) =
-        hirsel_core_materialize::join_units(units, entry).map_err(crate::NativeStop::Module)?;
+    // Drop each decoded unit as soon as the join has taken its bodies and rows.
+    let mut join = hirsel_core_materialize::Join::new(entry);
+    for (identity, module) in units {
+        join.add(identity, module, FuncId(0))
+            .map_err(crate::NativeStop::Module)?;
+    }
+    let (joined, _) = join.finish().map_err(crate::NativeStop::Module)?;
     ViewContracts::resolve(joined).map_err(crate::NativeStop::Module)
 }
