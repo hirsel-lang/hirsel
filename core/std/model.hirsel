@@ -469,6 +469,479 @@ pub fn explore[S: key, A](m: Model[S, A], b: Bounds) -> Outcome {
     Closed(take stats)
 }
 
+pub type LeadsTo[S: key, A, C: key] {
+    premise: own fn(S) -> bool,
+    goal: own fn(S) -> bool,
+    fair_class: own fn(A) -> Option[C]
+}
+
+pub type LivenessTrace[A] {
+    initial: u64,
+    prefix: List[A],
+    trigger: u64,
+    cycle: List[A]
+}
+
+pub type Liveness[
+    A,
+] =
+    Satisfied
+    | Inconclusive(Limit)
+    | LivenessViolated(LivenessTrace[A])
+    | LivenessHandler(String, String)
+
+type Arrival = Initial(u64) | Via(u64)
+
+type LivenessVertex {
+    premise: bool,
+    goal: bool,
+    first: u64,
+    end: u64
+}
+
+type LivenessEdge {
+    from: u64,
+    to: u64,
+    class: u64
+}
+
+type LivenessGraph {
+    arrivals: List[Arrival],
+    vertices: List[LivenessVertex],
+    edges: List[LivenessEdge],
+    limit: Option[Limit]
+}
+
+fn liveness_graph[S: key, A, C: key](
+    m: Model[S, A],
+    b: Bounds,
+    law: LeadsTo[S, A, C],
+    mut states: map.IndexSet[S],
+) -> Result[LivenessGraph, HandlerError] {
+    assert(list.len(m.init) != 0)
+    let mut graph = LivenessGraph(
+        arrivals: list.new(),
+        vertices: list.new(),
+        edges: list.new(),
+        limit: None,
+    )
+    let empty: List[C] = list.new()
+    let mut classes = map.index_set(empty)
+    for i in 0 .. list.len(m.init) {
+        let count = list.len(graph.arrivals)
+        if count == b.states {
+            if let None = map.index_of(states, m.init[i]) {
+                graph.limit = Some(States)
+            }
+        } else if map.include_source(mut states, i) == count {
+            list.push(mut graph.arrivals, Initial(i))
+        }
+    }
+
+    let mut from: u64 = 0
+    let mut depth: u64 = 0
+    let mut layer_end = list.len(graph.arrivals)
+    while from < list.len(graph.arrivals) {
+        if from == layer_end {
+            depth += 1
+            layer_end = list.len(graph.arrivals)
+        }
+        if depth == b.depth {
+            if let None = graph.limit {
+                graph.limit = Some(Depth)
+            }
+            break
+        }
+        let (premise, goal) = {
+            let state = discovered(states, from)
+            let goal = bounded(
+                b,
+                "goal",
+                scoped fn() -> bool {
+                    law.goal(state)
+                },
+            )?
+            let premise = !goal
+                && bounded(
+                    b,
+                    "premise",
+                    scoped fn() -> bool {
+                        law.premise(state)
+                    },
+                )?
+            (premise, goal)
+        }
+        let first = list.len(graph.edges)
+        let actions = enabled(m, b, discovered(states, from))?
+        for take action in take actions {
+            let class = bounded(
+                b,
+                "fair_class",
+                scoped fn() -> Option[C] {
+                    law.fair_class(action)
+                },
+            )?
+            let class: u64 = match take class {
+                None => 0,
+                Some(take key) => map.include_owned(mut classes, take key) + 1,
+            }
+            let next = advance(m, b, discovered(states, from), action)?
+            let count = list.len(graph.arrivals)
+            // Even when the state cap excludes a target, its action is enabled here.
+            let mut to = b.states
+            if count == b.states {
+                if let Some(known) = map.index_of(states, next) {
+                    to = known
+                } else {
+                    graph.limit = Some(States)
+                }
+            } else {
+                to = map.include_owned(mut states, take next)
+                if to == count {
+                    list.push(mut graph.arrivals, Via(list.len(graph.edges)))
+                }
+            }
+            list.push(mut graph.edges, LivenessEdge(from, to, class))
+        }
+        list.push(
+            mut graph.vertices,
+            LivenessVertex(premise, goal, first, end: list.len(graph.edges)),
+        )
+        from += 1
+    }
+    Ok(take graph)
+}
+
+type Visit: plain {
+    order: u64,
+    low: u64,
+    active: bool,
+    component: u64,
+    via: u64
+}
+
+type FairnessWitness {
+    enabled_prefix: u64,
+    edge: Option[u64]
+}
+
+fn internal_edge(visits: List[Visit], to: u64, component: u64) -> bool noalloc {
+    to < list.len(visits) && visits[to].component == component
+}
+
+type CycleVisit = StateWitness(u64) | EdgeWitness(u64)
+
+fn fair_cycle(
+    graph: LivenessGraph,
+    visits: List[Visit],
+    members: List[u64],
+    component: u64,
+) -> Option[List[CycleVisit]] {
+    let mut classes: Map[u64, FairnessWitness] = map.new()
+    let mut first_edge: Option[u64] = None
+    for i in 0 .. list.len(members) {
+        let vertex = view graph.vertices[members[i]]
+        for j in vertex.first .. vertex.end {
+            let edge = view graph.edges[j]
+            let inside = internal_edge(visits, edge.to, component)
+            if first_edge == None && inside {
+                first_edge = Some(j)
+            }
+            if edge.class == 0 {
+                continue
+            }
+            // A class absent at the entry is already disabled on every witness walk.
+            let updated = map.update(
+                mut classes,
+                edge.class,
+                scoped fn(mut witness: FairnessWitness) {
+                    if witness.enabled_prefix == i {
+                        witness.enabled_prefix += 1
+                    }
+                    if witness.edge == None && inside {
+                        witness.edge = Some(j)
+                    }
+                },
+            )
+            if i == 0 && updated == None {
+                map.insert(
+                    mut classes,
+                    edge.class,
+                    FairnessWitness(
+                        enabled_prefix: 1,
+                        edge: if inside {
+                            Some(j)
+                        } else {
+                            None
+                        },
+                    ),
+                )
+            }
+        }
+    }
+    let Some(first) = first_edge else {
+        return None
+    }
+    let mut walk: List[CycleVisit] = list.new()
+    let mut has_edge = false
+    for (_, witness) in classes {
+        if let Some(edge) = witness.edge {
+            list.push(mut walk, EdgeWitness(edge))
+            has_edge = true
+        } else if witness.enabled_prefix < list.len(members) {
+            // The first missing member is a concrete witness of disablement.
+            list.push(mut walk, StateWitness(members[witness.enabled_prefix]))
+        } else {
+            return None
+        }
+    }
+    if !has_edge {
+        list.push(mut walk, EdgeWitness(first))
+    }
+    Some(take walk)
+}
+
+fn return_edges(
+    graph: LivenessGraph,
+    visits: List[Visit],
+    members: List[u64],
+    component: u64,
+) -> Map[u64, u64] {
+    let mut incoming: Map[u64, List[u64]] = map.new()
+    for from in members {
+        let vertex = view graph.vertices[from]
+        for i in vertex.first .. vertex.end {
+            let to = graph.edges[i].to
+            if internal_edge(visits, to, component) {
+                let updated = map.update(
+                    mut incoming,
+                    to,
+                    scoped fn(mut edges: List[u64]) {
+                        list.push(mut edges, i)
+                    },
+                )
+                if updated == None {
+                    map.insert(mut incoming, to, [i])
+                }
+            }
+        }
+    }
+    let entry = members[0]
+    let mut back: Map[u64, u64] = map.new()
+    let mut queue: List[u64] = [entry]
+    map.insert(mut back, entry, list.len(graph.edges))
+    let mut cursor: u64 = 0
+    while cursor < list.len(queue) {
+        if let Some(edges) = map.get(incoming, queue[cursor]) {
+            for i in edges {
+                let from = graph.edges[i].from
+                if !map.contains(back, from) {
+                    map.insert(mut back, from, i)
+                    list.push(mut queue, from)
+                }
+            }
+        }
+        cursor += 1
+    }
+    take back
+}
+
+fn cycle_edges(
+    graph: LivenessGraph,
+    visits: List[Visit],
+    members: List[u64],
+    walk: List[CycleVisit],
+) -> List[u64] {
+    let entry = members[0]
+    let back = return_edges(graph, visits, members, visits[entry].component)
+    let mut cycle: List[u64] = list.new()
+    let mut reverse: List[u64] = list.new()
+    for witness in walk {
+        let from = match witness {
+            StateWitness(state) => state,
+            EdgeWitness(edge) => graph.edges[edge].from,
+        }
+        // The DFS tree from the SCC root to any member stays in the SCC.
+        let mut at = from
+        while at != entry {
+            let i = visits[at].via
+            list.push(mut reverse, i)
+            at = graph.edges[i].from
+        }
+        while let Some(i) = list.pop(mut reverse) {
+            list.push(mut cycle, i)
+        }
+        at = from
+        if let EdgeWitness(i) = witness {
+            list.push(mut cycle, i)
+            at = graph.edges[i].to
+        }
+        while at != entry {
+            let i = option.unwrap(map.get(back, at))
+            list.push(mut cycle, i)
+            at = graph.edges[i].to
+        }
+    }
+    take cycle
+}
+
+fn liveness_trace(
+    graph: LivenessGraph,
+    visits: List[Visit],
+    tip: u64,
+    take cycle: List[u64],
+) -> LivenessTrace[u64] {
+    let mut prefix: List[u64] = list.new()
+    let mut at = tip
+    let no_edge = list.len(graph.edges)
+    while visits[at].via != no_edge {
+        let i = visits[at].via
+        list.push(mut prefix, i)
+        at = graph.edges[i].from
+    }
+    let suffix = list.len(prefix)
+    while let Via(i) = graph.arrivals[at] {
+        list.push(mut prefix, i)
+        at = graph.edges[i].from
+    }
+    let Initial(initial) = graph.arrivals[at] else {
+        fail("model: missing liveness trace root")
+    }
+    let trigger = list.len(prefix) - suffix
+    list.reverse(mut prefix)
+    LivenessTrace(initial, prefix: take prefix, trigger, cycle: take cycle)
+}
+
+fn liveness_counterexample(graph: LivenessGraph) -> Option[LivenessTrace[u64]] {
+    let no_edge = list.len(graph.edges)
+    let mut visits = list.filled(
+        list.len(graph.vertices),
+        Visit(order: 0, low: 0, active: false, component: 0, via: no_edge),
+    )
+    let mut next_order: u64 = 0
+    let mut frames: List[(u64, u64)] = list.new()
+    let mut active: List[u64] = list.new()
+    let mut members: List[u64] = list.new()
+    for root in 0 .. list.len(graph.vertices) {
+        if !graph.vertices[root].premise || visits[root].order != 0 {
+            continue
+        }
+        list.push(mut frames, (root, graph.vertices[root].first))
+        while list.len(frames) != 0 {
+            let frame = list.len(frames) - 1
+            let (at, next_edge) = frames[frame]
+            if visits[at].order == 0 {
+                next_order += 1
+                visits[at].order = next_order
+                visits[at].low = next_order
+                visits[at].active = true
+                list.push(mut active, at)
+            }
+            let vertex = view graph.vertices[at]
+            if next_edge < vertex.end {
+                frames[frame].1 += 1
+                let to = graph.edges[next_edge].to
+                if to >= list.len(graph.vertices) || graph.vertices[to].goal {
+                    continue
+                }
+                if visits[to].order == 0 {
+                    visits[to].via = next_edge
+                    list.push(mut frames, (to, graph.vertices[to].first))
+                } else if visits[to].active {
+                    visits[at].low = order.min(visits[at].low, visits[to].order)
+                }
+                continue
+            }
+            if vertex.first == vertex.end {
+                return Some(liveness_trace(graph, visits, at, list.new()))
+            }
+            if visits[at].low == visits[at].order {
+                list.clear(mut members)
+                let component = visits[at].order
+                while let Some(member) = list.pop(mut active) {
+                    visits[member].active = false
+                    visits[member].component = component
+                    list.push(mut members, member)
+                    if member == at {
+                        break
+                    }
+                }
+                list.reverse(mut members)
+                let walk = fair_cycle(graph, visits, members, component)
+                if let Some(take walk) = take walk {
+                    let cycle = cycle_edges(graph, visits, members, walk)
+                    return Some(liveness_trace(graph, visits, at, take cycle))
+                }
+            }
+            let _ = list.pop(mut frames)
+            if frame != 0 {
+                let parent = frames[frame - 1].0
+                visits[parent].low = order.min(visits[parent].low, visits[at].low)
+            }
+        }
+    }
+    None
+}
+
+fn liveness_actions[S: key, A](
+    m: Model[S, A],
+    b: Bounds,
+    states: map.IndexSet[S],
+    graph: LivenessGraph,
+    path: List[u64],
+) -> Result[List[A], HandlerError] {
+    let mut actions: List[A] = list.with_capacity(list.len(path))
+    for i in path {
+        let from = graph.edges[i].from
+        let mut enabled_actions = enabled(m, b, discovered(states, from))?
+        list.push(
+            mut actions,
+            list.swap_remove(mut enabled_actions, i - graph.vertices[from].first),
+        )
+    }
+    Ok(take actions)
+}
+
+fn check_liveness[S: key, A, C: key](
+    m: Model[S, A],
+    b: Bounds,
+    law: LeadsTo[S, A, C],
+) -> Result[Liveness[A], HandlerError] {
+    let mut states = map.index_set(m.init)
+    let graph = liveness_graph(m, b, law, mut states)?
+    if let Some(trace) = liveness_counterexample(graph) {
+        let prefix = liveness_actions(m, b, states, graph, trace.prefix)?
+        let cycle = liveness_actions(m, b, states, graph, trace.cycle)?
+        return Ok(LivenessViolated(LivenessTrace(
+            initial: trace.initial,
+            prefix: take prefix,
+            trigger: trace.trigger,
+            cycle: take cycle,
+        )))
+    }
+    Ok(
+        match graph.limit {
+            Some(limit) => Inconclusive(limit),
+            None => Satisfied,
+        },
+    )
+}
+
+/// Check that every reachable premise is followed by a goal under weak fairness.
+pub fn leads_to[S: key, A, C: key](
+    m: Model[S, A],
+    b: Bounds,
+    law: LeadsTo[S, A, C],
+) -> Liveness[A] {
+    let outcome = check_liveness(m, b, law)
+    match take outcome {
+        Ok(take outcome) => take outcome,
+        Error(
+            HandlerError(name: take name, cause: take cause),
+        ) => LivenessHandler(take name, take cause),
+    }
+}
+
 pub fn kind(f: Failure) -> Kind {
     clone(f.reason)
 }

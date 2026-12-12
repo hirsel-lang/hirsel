@@ -4,9 +4,10 @@
 
 `std.model` checks a pure reducer. It explores every state that a finite transition
 relation can reach, checking `always` invariants and counting witnesses for `sometimes`
-and `sometimes_step` coverage laws. It can follow a recorded action list or check
-whether an implementation's observations conform to the same `Model`. Its functions
-are deterministic, take no capabilities, and return ordinary Hirsel values.
+and `sometimes_step` coverage laws. It can check liveness under weak fairness, follow
+a recorded action list, or check whether an implementation's observations conform
+to the same `Model`. Its functions are deterministic, take no capabilities, and
+return ordinary Hirsel values.
 
 A model represents faults and time as actions with budgets in its state. In the
 [bag example](#example-a-bag-of-messages), delivery can take any message from the bag.
@@ -218,6 +219,65 @@ order that completed the trace. As in `explore`, `sometimes` counts precede
 `sometimes_step` counts, each in declaration order. Each matching real edge adds
 one hit, including repeated traversals of an edge. Compare the returned labels with
 `explore`'s `Closed(stats).witnessed` to measure coverage of reachable labels.
+
+## Liveness
+
+```hirsel
+pub type LeadsTo[S: key, A, C: key] {
+    premise: own fn(S) -> bool,
+    goal: own fn(S) -> bool,
+    fair_class: own fn(A) -> Option[C]
+}
+pub type LivenessTrace[A] { initial: u64, prefix: List[A], trigger: u64, cycle: List[A] }
+pub type Liveness[A] = Satisfied | Inconclusive(Limit) | LivenessViolated(LivenessTrace[A]) | LivenessHandler(String, String)
+pub fn leads_to[S: key, A, C: key](m: Model[S, A], b: Bounds, law: LeadsTo[S, A, C]) -> Liveness[A]
+```
+
+`leads_to` checks `p ~> q`. Every time `premise` holds on a reachable state, `goal`
+must hold at that state or at a later state on every weakly fair execution.
+Return `Some(key)` from `fair_class` to put an action in a fairness class. A class
+is enabled at a state if any enabled action belongs to it. Weak fairness requires
+a class that remains enabled forever to run infinitely often. Classes may contain
+multiple actions. Return `None` for actions without a fairness obligation,
+including faults. Model finitely many faults with a budget in the state.
+
+The checker finds strongly connected components with Tarjan's algorithm, starting
+from each reachable state where the premise holds and the goal is false. Once a
+path enters a goal state, that premise is discharged. A cycle can witness a
+violation if every class either runs on the cycle or is disabled at some state on
+it. The checker may join several paths through a component to produce such a
+cycle. A finite execution can also violate the law if it reaches a state with no
+enabled actions before the goal. This applies to both legitimate terminal states
+and states that `explore` would report as `Stuck`.
+
+- `Satisfied` means the reachable graph closed without a fair counterexample.
+- `Inconclusive(limit)` means the depth or state bound prevented closure and the
+  explored portion yielded no counterexample. An unexpanded state supplies
+  neither outgoing edges nor evidence of disablement or deadlock. At the state
+  cap, the checker still records all enabled classes and edges to known states.
+- `LivenessViolated(trace)` is conclusive even if the graph did not close.
+- `LivenessHandler(name, cause)` reports a failed or budget-exhausted callback.
+  The bounds on each call apply to `premise`, `goal`, and `fair_class` as well as
+  `actions` and `step`.
+
+The trace identifies the zero-based index in `m.init`. Apply its `prefix` actions
+from there. The premise holds after the first `trigger` actions, and the goal is
+false from that point onward. For a lasso, apply `cycle` at the end of the prefix
+to return to the exact same state. The cycle is non-empty and can repeat forever.
+An empty `cycle` represents a deadlock or terminal state at the end of the prefix.
+For key actions, check action enablement with `follow`. Select that initial state
+and pass the prefix followed by one cycle, with room in the replay depth bound
+for both lists.
+
+`leads_to` checks the transition graph given by `init`, `actions`, and `step`.
+Use `explore` to check `done`, `always`, and coverage witnesses. Each check
+deduplicates states by their full keys. Only `leads_to` keeps the graph's edges.
+
+For eventually stable reconciliation, use `premise` to recognize when the desired
+node and fault schedule have frozen, and `goal` to check that the incumbent is the
+desired node. Declare the controller's progress actions fair. Use an `always`
+law to check that a reconciled incumbent stays at the desired node while the world
+remains stable.
 
 ## Bag
 
