@@ -81,12 +81,19 @@ pub fn diagnostic(fd: i32, mut bytes: &[u8]) {
 /// Only async-signal-safe writes and _exit are used so
 /// the stack overflow handler can take the same path from its alternate stack.
 pub fn stop(name: &[u8]) -> ! {
+    stop_to(stop_fd(), name)
+}
+
+/// The same process stop with an explicit diagnostic destination, for
+/// callers that have no worker or task diagnostic binding.
+#[cold]
+#[inline(never)]
+pub(crate) fn stop_to(fd: i32, name: &[u8]) -> ! {
     // A secret read's terminal modes go back before the process ends.
     restore_input_now();
     crate::outcome::write_stop_signal_safe(name);
     // SAFETY: static/borrowed bytes remain live until _exit, no Rust unwinding.
     unsafe {
-        let fd = stop_fd();
         libc::write(fd, b"run stop: ".as_ptr().cast(), 10);
         libc::write(fd, name.as_ptr().cast(), name.len());
         libc::write(fd, b"\n".as_ptr().cast(), 1);

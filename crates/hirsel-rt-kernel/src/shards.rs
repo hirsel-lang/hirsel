@@ -310,6 +310,8 @@ fn release_extent(
     let empties_range = unsafe { range_pointer.as_ref().live_granules() } == count as usize;
     if !empties_range {
         drop(shard);
+        // A destructive refusal leaves the claim pinned. Releasing it could
+        // offer an unmapped granule or let a later munmap cover that hole.
         // SAFETY: the granules are still claimed and exclusively owned by this caller.
         unsafe { crate::host::discard(base.addr().get(), count as usize * SLAB)? };
         shard = SHARDS[shard_index]

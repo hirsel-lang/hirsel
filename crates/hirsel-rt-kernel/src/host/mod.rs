@@ -87,6 +87,33 @@ pub(crate) unsafe fn decommit(start: usize, bytes: usize) -> bool {
     }
 }
 
+/// Discard whole anonymous private writable pages without moving the range.
+/// `Ok(true)` guarantees fresh zero pages. `Ok(false)` leaves the old pages
+/// mapped. `Err(HostMemory)` means the range may be unmapped and must never
+/// be accessed or returned to stock.
+/// # Safety
+/// The caller owns the range, which holds no live data.
+#[inline]
+pub unsafe fn discard(start: usize, bytes: usize) -> Result<bool, HostMemory> {
+    #[cfg(all(test, not(miri)))]
+    if REFUSE_DISCARD.with(|refuse| refuse.get() == Some(start)) {
+        // Model a refusal that destroys access to the old mapping.
+        // SAFETY: the caller owns these page-aligned dead pages.
+        assert_eq!(
+            unsafe { libc::mprotect(start as *mut libc::c_void, bytes, libc::PROT_NONE) },
+            0
+        );
+        return Err(HostMemory);
+    }
+    // SAFETY: per the contract.
+    unsafe { discard_pages(start, bytes) }
+}
+
+#[cfg(all(test, not(miri)))]
+thread_local! {
+    pub(crate) static REFUSE_DISCARD: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
 #[cfg(target_os = "linux")]
 /// Return the whole anonymous private writable pages of `[start, start + bytes)`
 /// to the host and keep the range mapped: its next reads are zero. False if
@@ -94,7 +121,7 @@ pub(crate) unsafe fn decommit(start: usize, bytes: usize) -> bool {
 /// # Safety
 /// The caller owns the range, which holds no live data.
 #[inline]
-pub unsafe fn discard(start: usize, bytes: usize) -> Result<bool, HostMemory> {
+unsafe fn discard_pages(start: usize, bytes: usize) -> Result<bool, HostMemory> {
     #[cfg(miri)]
     {
         let _ = (start, bytes);
@@ -120,7 +147,7 @@ pub unsafe fn discard(start: usize, bytes: usize) -> Result<bool, HostMemory> {
 /// # Safety
 /// The caller owns the range, which holds no live data.
 #[inline]
-pub unsafe fn discard(start: usize, bytes: usize) -> Result<bool, HostMemory> {
+unsafe fn discard_pages(start: usize, bytes: usize) -> Result<bool, HostMemory> {
     // SAFETY: per the contract; the fixed mapping replaces only the caller's range.
     let fresh = unsafe {
         libc::mmap(

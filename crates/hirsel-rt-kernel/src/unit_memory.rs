@@ -5,6 +5,7 @@
 use crate::Joined;
 use crate::extent::Extent;
 use crate::fiber::{Stack, stock::StackStock};
+use crate::heap::HostMemory;
 use crate::shards::Slab;
 use hirsel_core_ids::launch::Metadata;
 use std::{
@@ -44,16 +45,23 @@ pub enum Reclaim {
 }
 
 impl Reclaim {
-    fn dispose(self) {
+    fn dispose(self) -> Result<(), HostMemory> {
         match self {
             Self::UnitStack(stack) => drop(stack),
             Self::TaskStack(stack) => drop(stack),
-            Self::Slab(slab) => slab
-                .dispose()
-                .unwrap_or_else(|_| crate::run_stop::stop_static(b"HostMemory")),
+            Self::Slab(slab) => return slab.dispose(),
             Self::Page(page) => drop(page),
             #[cfg(feature = "record")]
             Self::Tape(bytes) => drop(bytes),
+        }
+        Ok(())
+    }
+
+    fn dispose_background(self) {
+        if self.dispose().is_err() {
+            // A shared-stock reclaim has no task to abandon or execution
+            // to charge. Report the process stop without consulting worker TLS.
+            crate::process::stop_to(libc::STDERR_FILENO, b"HostMemory");
         }
     }
 }
@@ -468,7 +476,9 @@ impl Memory {
     pub fn release(&self, bytes: usize, release: Reclaim) {
         #[cfg(feature = "sim-world")]
         if crate::sim_hooks::is_active() {
-            release.dispose();
+            release
+                .dispose()
+                .unwrap_or_else(|_| crate::extent::host_memory());
             return;
         }
         let mut work = self
@@ -484,7 +494,9 @@ impl Memory {
                 work.sync_dispose_bytes += bytes;
             }
             drop(work);
-            release.dispose();
+            release
+                .dispose()
+                .unwrap_or_else(|_| crate::extent::host_memory());
             return;
         }
         work.releases.push_back((bytes, release));
@@ -553,7 +565,7 @@ impl Memory {
             match next {
                 Some((bytes, item)) => {
                     self.release_retained(bytes);
-                    item.dispose();
+                    item.dispose_background();
                 }
                 None => return,
             }
@@ -595,7 +607,7 @@ impl Memory {
             match next {
                 Some((bytes, item)) => {
                     self.release_retained(bytes);
-                    item.dispose();
+                    item.dispose_background();
                     disposed += 1;
                 }
                 None => break,
@@ -713,7 +725,7 @@ impl Memory {
                     let mut disposed_bytes = 0usize;
                     let disposed_slots = batch.len();
                     for (bytes, release) in batch {
-                        release.dispose();
+                        release.dispose_background();
                         disposed_bytes += bytes;
                     }
                     let mut work = self
@@ -810,7 +822,7 @@ impl Drop for Memory {
             .releases
             .drain(..)
         {
-            release.dispose();
+            release.dispose_background();
         }
     }
 }
@@ -963,3 +975,7 @@ pub(crate) fn warm_arena() {
     let room: Vec<Vec<u8>> = (0..16).map(|_| Vec::with_capacity(64 << 10)).collect();
     drop(std::hint::black_box(room));
 }
+
+#[cfg(all(test, not(miri)))]
+#[path = "unit_memory_tests.rs"]
+mod tests;
