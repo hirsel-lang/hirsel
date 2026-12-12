@@ -62,15 +62,7 @@ type WireTurn[C: send] {
 }
 
 type WireParkedTurn {
-    activity: Option[Box[WireTurnActivity]],
     binding: Option[Box[WireBindingTurn]]
-}
-
-type WireTurnActivity {
-    opening: Option[Box[WireOpeningTurn]],
-    requests: Option[Box[WireRequestTurn]],
-    output: Option[Box[WireOutputTurn]],
-    deferred: Option[Box[WireDeferredTurn]]
 }
 
 type WireOpeningTurn {
@@ -139,7 +131,7 @@ fn wire_open_refusal(why: WireOpenRefusal) -> Frame {
 
 type WireRow[C: send] = WireRowWithWork[C, WireWork, WireTurn[C]]
 
-type ParkedWireRow[C: send] = WireRowWithWork[C, WireParkedWork, WireParkedTurn]
+type ParkedWireRow[C: send] = WireRowWithWork[C, WireRetainedProgress, WireParkedTurn]
 
 fn wire_work_is_quiet(work: WireWork) -> bool noalloc {
     let state = view work.state
@@ -158,6 +150,11 @@ fn wire_work_is_quiet(work: WireWork) -> bool noalloc {
         || option.is_some(req.first_timer)
         || list.len(req.posts) != 0u64
         || list.len(req.cross_posts) != 0u64
+        || option.is_some(req.queue_ready)
+        || option.is_some(req.queue_claim)
+        || list.len(req.queue_cursors) != 0u64
+        || option.is_some(req.cross_queue_claim)
+        || list.len(req.cross_queue_cursors) != 0u64
         || state.reading
         || map.len(state.granted) != 0u64 {
         return false
@@ -177,15 +174,7 @@ fn wire_work_is_quiet(work: WireWork) -> bool noalloc {
         || option.is_some(wr.pong) {
         return false
     }
-    let ret = view state.retained
-    if option.is_some(ret.queue_ready)
-        || option.is_some(ret.queue_claim)
-        || list.len(ret.queue_cursors) != 0u64
-        || option.is_some(ret.cross_queue_claim)
-        || list.len(ret.cross_queue_cursors) != 0u64 {
-        return false
-    }
-    if let Some(wire) = view ret.ordered {
+    if let Some(wire) = view state.retained.ordered {
         if queue_port_len(wire.port) != 0u64
             || list.len(wire.writing) != 0u64
             || option.is_some(wire.checking)
@@ -330,24 +319,7 @@ fn wire_parked_message[C: send](
     payload: Bytes,
     separate: Option[Bytes],
 ) {
-    let relay_to: Option[Sender[ReaderLegCommand]] = match row.work.activity {
-        Some(active) => match active.writes {
-            Some(writes) => match writes.reader_relay {
-                Some(relay) => Some(channel.sender(relay.to)),
-                None => None,
-            },
-            None => None,
-        },
-        None => None,
-    }
-    wire_row_message(
-        mut row.transport,
-        row.work.retained,
-        take relay_to,
-        mut shared,
-        payload,
-        separate,
-    )
+    wire_row_message(mut row.transport, row.work, None, mut shared, payload, separate)
 }
 
 fn wire_resident_message[C: send](
@@ -516,46 +488,34 @@ fn row_is_quiet[C: send](row: WireRow[C]) -> bool noalloc {
         && wire_work_is_quiet(row.work)
 }
 
-fn wire_release_empty_work(mut work: WireWork, mut running: WireTasks) {
-    if map.len(running.granted) == 0u64 {
-        running.granted = map.new()
-    }
-    if map.len(work.state.granted) == 0u64 {
-        work.state.granted = map.new()
-    }
-    if map.len(work.state.requests.timers) == 0u64 {
-        work.state.requests.timers = map.new()
-    }
-    if list.len(work.state.writes.output) == 0u64 {
-        work.state.writes.output = list.new()
-    }
-    if deque.len(work.state.requests.call_credits) == 0u64 {
-        work.state.requests.call_credits = deque.new()
-    }
-}
-
+// Only quiet rows park. Opening, request and write work stay on resident rows.
+// Keep the binding live for Front probes and discard empty collection backing.
 fn park_wire_row[C: send](take row: WireRow[C]) -> ParkedWireRow[C] {
     let WireRowWithWork(
         transport: take held_transport,
         service: take service,
-        work: take held_work,
-        turn: take held_turn,
+        work: take work,
+        turn: take turn,
     ) = take row
     let mut transport = take held_transport
-    let mut work = take held_work
-    let mut turn = take held_turn
-    if deque.len(transport.mail) == 0u64 {
-        transport.mail = deque.new()
+    transport.mail = deque.new()
+    transport.arguments = map.new()
+    let WireWork(state: take state, ..) = take work
+    let WireProgress(retained: take retained, ..) = take state
+    let WireTurn(binding: take binding_work, ..) = take turn
+    let binding = if option.is_some(binding_work.auth_guard)
+        || option.is_some(binding_work.auth_watch)
+        || option.is_some(binding_work.auth_close)
+        || option.is_some(binding_work.front_probe) {
+        Some(box.new(take binding_work))
+    } else {
+        None
     }
-    if list.len(turn.deferred.deferred) == 0u64 {
-        turn.deferred.deferred = list.new()
-    }
-    wire_release_empty_work(mut work, mut turn.requests.running)
     WireRowWithWork(
         transport: take transport,
         service: take service,
-        work: park_wire_work(take work),
-        turn: park_wire_turn(take turn),
+        work: take retained,
+        turn: WireParkedTurn(binding: take binding),
     )
 }
 
@@ -570,12 +530,26 @@ fn resume_wire_row[C: send](
         work: take work,
         turn: take turn,
     ) = take row
+    let WireParkedTurn(binding: take binding_work) = take turn
+    let binding = match take binding_work {
+        Some(take active) => box.unbox(take active),
+        None => wire_binding_turn(),
+    }
     let framing = result.unwrap(row_framing(transport.port, config))
     WireRowWithWork(
         transport: take transport,
         service: take service,
-        work: resume_wire_work(take work),
-        turn: resume_wire_turn(take turn, take turn_route, take framing),
+        work: wire_work_of(wire_progress_with(take work)),
+        turn: WireTurn(
+            framing: take framing,
+            turn_route: take turn_route,
+            steps: None,
+            opening: wire_opening_turn(None, None),
+            requests: wire_requests_turn(),
+            output: wire_output_turn(None),
+            deferred: wire_deferred_turn(),
+            binding: take binding,
+        ),
     )
 }
 
@@ -625,129 +599,6 @@ fn wire_binding_turn() -> WireBindingTurn {
         auth_close: None,
         front_probe: None,
         auth_tick: 0u64,
-    )
-}
-
-// A parked row stores only obligations that survive its last turn.
-fn park_wire_turn[C: send](take turn: WireTurn[C]) -> WireParkedTurn {
-    let WireTurn(
-        framing: _,
-        turn_route: _,
-        steps: _,
-        opening: take opening_work,
-        requests: take requests_work,
-        output: take output_work,
-        deferred: take deferred_work,
-        binding: take binding_work,
-    ) = take turn
-    let opening = if option.is_some(opening_work.opening)
-        || option.is_some(opening_work.lease)
-        || option.is_some(opening_work.hello_at)
-        || option.is_some(opening_work.hello_refusal)
-        || opening_work.deciding {
-        Some(box.new(take opening_work))
-    } else {
-        None
-    }
-    let requests = if option.is_some(requests_work.running.asking)
-        || option.is_some(requests_work.running.reading)
-        || map.len(requests_work.running.granted) != 0u64
-        || deque.len(requests_work.queued) != 0u64
-        || option.is_some(requests_work.write_fault)
-        || list.len(requests_work.flush_posts) != 0u64
-        || requests_work.flush_open {
-        Some(box.new(take requests_work))
-    } else {
-        None
-    }
-    let output = if option.is_some(output_work.first_write)
-        || option.is_some(output_work.done)
-        || option.is_some(output_work.unit)
-        || option.is_some(output_work.control)
-        || option.is_some(output_work.room_pass)
-        || option.is_some(output_work.credit_write) {
-        Some(box.new(take output_work))
-    } else {
-        None
-    }
-    let deferred = if option.is_some(deferred_work.held)
-        || deferred_work.held_credit
-        || list.len(deferred_work.deferred) != 0u64 {
-        Some(box.new(take deferred_work))
-    } else {
-        None
-    }
-    let binding = if option.is_some(binding_work.auth_guard)
-        || option.is_some(binding_work.auth_watch)
-        || option.is_some(binding_work.auth_close)
-        || option.is_some(binding_work.front_probe) {
-        Some(box.new(take binding_work))
-    } else {
-        None
-    }
-    // Wire emits whole frames and keeps its Close unencoded, so the next turn's framing
-    // is a fresh one for the row's transport.
-    let activity = if option.is_none(opening)
-        && option.is_none(requests)
-        && option.is_none(output)
-        && option.is_none(deferred) {
-        None
-    } else {
-        Some(box
-            .new(WireTurnActivity(
-            opening: take opening,
-            requests: take requests,
-            output: take output,
-            deferred: take deferred,
-        )))
-    }
-    WireParkedTurn(activity: take activity, binding: take binding)
-}
-
-fn resume_wire_turn[C: send](
-    take turn: WireParkedTurn,
-    take turn_route: WireDispatch,
-    take framing: RowFraming,
-) -> WireTurn[C] {
-    let WireParkedTurn(activity: take pending, binding: take binding_work) = take turn
-    let WireTurnActivity(
-        opening: take opening_work,
-        requests: take requests_work,
-        output: take output_work,
-        deferred: take deferred_work,
-    ) = match take pending {
-        Some(take active) => box.unbox(take active),
-        None => WireTurnActivity(opening: None, requests: None, output: None, deferred: None),
-    }
-    let opening = match take opening_work {
-        Some(take active_opening) => box.unbox(take active_opening),
-        None => wire_opening_turn(None, None),
-    }
-    let requests = match take requests_work {
-        Some(take active_requests) => box.unbox(take active_requests),
-        None => wire_requests_turn(),
-    }
-    let output = match take output_work {
-        Some(take active_output) => box.unbox(take active_output),
-        None => wire_output_turn(None),
-    }
-    let deferred = match take deferred_work {
-        Some(take active_deferred) => box.unbox(take active_deferred),
-        None => wire_deferred_turn(),
-    }
-    let binding = match take binding_work {
-        Some(take active_binding) => box.unbox(take active_binding),
-        None => wire_binding_turn(),
-    }
-    WireTurn(
-        framing: take framing,
-        turn_route: take turn_route,
-        steps: None,
-        opening: take opening,
-        requests: take requests,
-        output: take output,
-        deferred: take deferred,
-        binding: take binding,
     )
 }
 

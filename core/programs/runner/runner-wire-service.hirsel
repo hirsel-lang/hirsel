@@ -59,6 +59,11 @@ type WireRequestProgress: send {
     first_timer: Option[(u64, u64)],
     posts: List[HeadIn],
     cross_posts: List[CrossHeadItem],
+    queue_ready: Option[Box[Frame]],
+    queue_claim: Option[Box[QueueClaim]],
+    queue_cursors: List[QueueCursorRequest],
+    cross_queue_claim: Option[Box[CrossQueueClaimPayload]],
+    cross_queue_cursors: List[CrossQueueCursorItem],
 }
 
 type WireWriteProgress: send {
@@ -82,21 +87,14 @@ type WireRetainedProgress: send {
     ordered: Option[Box[WireOrdered]],
     queue_handles: Map[StreamId, WireQueueHandle],
     next_handle: u64,
-    queue_ready: Option[Box[Frame]],
-    queue_claim: Option[Box[QueueClaim]],
-    queue_cursors: List[QueueCursorRequest],
     cursor_valid: Option[Latest[bool]],
     window: Option[Latest[CreditUpdate]],
     announced: Option[Arc[CreditUpdate]],
     head: WireHeadUse,
-    cross_head: Option[CrossHeadPort],
+    cross_unit: bool,
     cross_watermark: Option[Latest[ReleaseWatermark]],
     cross_queue_ids: Map[u64, u64],
     cross_emitted: Map[u64, Option[u64]],
-    cross_queue_claim: Option[Box[CrossQueueClaimPayload]],
-    cross_queue_cursors: List[CrossQueueCursorItem],
-    cross_latest_req_id: u64,
-    cross_bind_req_id: u64,
     cross_granted_reqs: Map[u64, Tick],
     cross_next_req_id: u64,
     deadline: Option[u64],
@@ -148,46 +146,43 @@ fn wire_work_of(take state: WireProgress) -> WireWork {
     WireWork(state: take state, spawned: wire_tasks())
 }
 
-fn wire_progress() -> WireProgress {
+fn wire_progress_with(take retained: WireRetainedProgress) -> WireProgress {
     WireProgress(
         reading: false,
         granted: map.new(),
         opening: wire_opening_progress(),
         requests: wire_request_progress(),
         writes: wire_write_progress(),
-        retained: WireRetainedProgress(
-            history: None,
-            item_max: 0u64,
-            ordered: None,
-            queue_handles: map.new(),
-            next_handle: 1u64,
-            queue_ready: None,
-            queue_claim: None,
-            queue_cursors: list.new(),
-            cursor_valid: None,
-            window: None,
-            announced: None,
-            head: NoHead,
-            cross_head: None,
-            cross_watermark: None,
-            cross_queue_ids: map.new(),
-            cross_emitted: map.new(),
-            cross_queue_claim: None,
-            cross_queue_cursors: list.new(),
-            cross_latest_req_id: 0u64,
-            cross_bind_req_id: 0u64,
-            cross_granted_reqs: map.new(),
-            cross_next_req_id: 1u64,
-            deadline: None,
-            drain: None,
-            abandoned: 0u64,
-            fence: None,
-            round: None,
-            batching: false,
-            rooms: None,
-            splice: false,
-        ),
+        retained: take retained,
     )
+}
+
+fn wire_progress() -> WireProgress {
+    wire_progress_with(WireRetainedProgress(
+        history: None,
+        item_max: 0u64,
+        ordered: None,
+        queue_handles: map.new(),
+        next_handle: 1u64,
+        cursor_valid: None,
+        window: None,
+        announced: None,
+        head: NoHead,
+        cross_unit: false,
+        cross_watermark: None,
+        cross_queue_ids: map.new(),
+        cross_emitted: map.new(),
+        cross_granted_reqs: map.new(),
+        cross_next_req_id: 1u64,
+        deadline: None,
+        drain: None,
+        abandoned: 0u64,
+        fence: None,
+        round: None,
+        batching: false,
+        rooms: None,
+        splice: false,
+    ))
 }
 
 fn wire_opening_progress() -> WireOpeningProgress {
@@ -208,6 +203,11 @@ fn wire_request_progress() -> WireRequestProgress {
         first_timer: None,
         posts: list.new(),
         cross_posts: list.new(),
+        queue_ready: None,
+        queue_claim: None,
+        queue_cursors: list.new(),
+        cross_queue_claim: None,
+        cross_queue_cursors: list.new(),
     )
 }
 
@@ -226,126 +226,6 @@ fn wire_write_progress() -> WireWriteProgress {
         packing: list.new(),
         pong: None,
     )
-}
-
-// Empty step state is reconstructed for the turn. Only live work owns heap storage.
-type WireParkedWork {
-    retained: WireRetainedProgress,
-    activity: Option[Box[WireWorkActivity]],
-}
-
-type WireWorkActivity {
-    opening: Option[Box[WireOpeningProgress]],
-    requests: Option[Box[WireParkedRequest]],
-    writes: Option[Box[WireWriteProgress]],
-}
-
-type WireParkedRequest {
-    input: WireRequestProgress,
-    reading: bool,
-    granted: Map[u64, u64],
-}
-
-fn park_wire_work(take work: WireWork) -> WireParkedWork {
-    let WireWork(state: take state, ..) = take work
-    let WireProgress(
-        reading,
-        granted: take live,
-        opening: take opening_work,
-        requests: take request_work,
-        writes: take write_work,
-        retained: take stable,
-    ) = take state
-    let opening = if option.is_some(opening_work.hello_want)
-        || option.is_some(opening_work.hello_bookmark)
-        || option.is_some(opening_work.hello_deadline)
-        || option.is_some(opening_work.stream_time) {
-        Some(box.new(take opening_work))
-    } else {
-        None
-    }
-    let requests = if request_work.plan_call
-        || option.is_some(request_work.active_credit)
-        || deque.len(request_work.call_credits) != 0u64
-        || map.len(request_work.timers) != 0u64
-        || option.is_some(request_work.first_timer)
-        || list.len(request_work.posts) != 0u64
-        || list.len(request_work.cross_posts) != 0u64
-        || reading
-        || map.len(live) != 0u64 {
-        Some(box.new(WireParkedRequest(input: take request_work, reading, granted: take live)))
-    } else {
-        None
-    }
-    let writes = if list.len(write_work.output) != 0u64
-        || list.len(write_work.sending) != 0u64
-        || option.is_some(write_work.check)
-        || option.is_some(write_work.sending_rows)
-        || option.is_some(write_work.join)
-        || write_work.sending_complete
-        || write_work.sending_reader_reset
-        || option.is_some(write_work.reader_relay)
-        || option.is_some(write_work.reader_named)
-        || list.len(write_work.encoded) != 0u64
-        || list.len(write_work.packing) != 0u64
-        || option.is_some(write_work.pong) {
-        Some(box.new(take write_work))
-    } else {
-        None
-    }
-    let activity = if option.is_none(opening)
-        && option.is_none(requests)
-        && option.is_none(writes) {
-        None
-    } else {
-        Some(box
-            .new(WireWorkActivity(
-            opening: take opening,
-            requests: take requests,
-            writes: take writes,
-        )))
-    }
-    WireParkedWork(retained: take stable, activity: take activity)
-}
-
-fn resume_wire_work(take stored_work: WireParkedWork) -> WireWork {
-    let WireParkedWork(retained: take stable, activity: take pending) = take stored_work
-    let WireWorkActivity(
-        opening: take opening_work,
-        requests: take request_work,
-        writes: take write_work,
-    ) = match take pending {
-        Some(take active) => box.unbox(take active),
-        None => WireWorkActivity(opening: None, requests: None, writes: None),
-    }
-    let opening = match take opening_work {
-        Some(take active_opening) => box.unbox(take active_opening),
-        None => wire_opening_progress(),
-    }
-    let WireParkedRequest(
-        input: take requests,
-        reading,
-        granted: take live,
-    ) = match take request_work {
-        Some(take active_requests) => box.unbox(take active_requests),
-        None => WireParkedRequest(
-            input: wire_request_progress(),
-            reading: false,
-            granted: map.new(),
-        ),
-    }
-    let writes = match take write_work {
-        Some(take active_writes) => box.unbox(take active_writes),
-        None => wire_write_progress(),
-    }
-    wire_work_of(WireProgress(
-        reading,
-        granted: take live,
-        opening: take opening,
-        requests: take requests,
-        writes: take writes,
-        retained: take stable,
-    ))
 }
 
 fn wire_cut(work: WireWork, clock: Clock) -> bool {
@@ -1672,7 +1552,7 @@ fn wire_step_input[G: send](
                 frame = wire_place_frame(mut s, mut work)?
                 return Ok(())
             }
-            if let Some(take ready) = replace(mut work.state.retained.queue_ready, None) {
+            if let Some(take ready) = replace(mut work.state.requests.queue_ready, None) {
                 frame = Some(box.unbox(take ready))
                 return Ok(())
             }
@@ -1737,7 +1617,7 @@ fn wire_owned_input[G: send](
             s.publisher = Some(take pub_to);
             if let CrossHead(mut port) = s.head {
                 port.row_id = rid
-                work.state.retained.cross_head = Some(copy_cross_head_port(port))
+                work.state.retained.cross_unit = true
             }
             if let AwaitHello(_) = s.seat.handshake {
                 s.seat.handshake = AwaitHello(take offered)
@@ -1871,7 +1751,6 @@ fn wire_owned_input[G: send](
                     }
                     let req_id = work.state.retained.cross_next_req_id
                     work.state.retained.cross_next_req_id += 1u64
-                    work.state.retained.cross_latest_req_id = req_id
                     if let Error(
                         _,
                     ) = conn.try_send(
@@ -1950,7 +1829,7 @@ fn wire_owned_input[G: send](
                 } else {
                     let _ = replace(mut s.seat.join_lease, None)
                     let _ = replace(mut s.seat.taken, None)
-                    if option.is_none(work.state.retained.cross_head) {
+                    if !work.state.retained.cross_unit {
                         work.state.retained.fence = None
                     }
                     wire_end(mut s, mut work.state.writes.output, sub, Refused(Overloaded))
