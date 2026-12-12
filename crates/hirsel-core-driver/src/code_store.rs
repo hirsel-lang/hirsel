@@ -12,13 +12,127 @@ use crate::store::{hpack, packs};
 use hirsel_core_ids::ContentHash;
 use hirsel_core_ir::release_recipe::ObjectRef;
 use hirsel_durable_publish::{durable_publish_new, sync_dir};
+use rustc_hash::FxHashMap;
 use std::{
     fs::{self, File, OpenOptions, Permissions},
     io::{self, Read, Write},
+    os::fd::AsRawFd,
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
+
+/// Durable store `(root, kind)` objects confirmed present and freshly touched
+/// during the current dev build session, with their byte lengths. Avoids
+/// tens of thousands of redundant `open`+`flock`+`futimens` syscalls per warm
+/// edit on prepared-covered library objects.
+pub(crate) struct DurableFresh {
+    touched_at: Instant,
+    objects: FxHashMap<ContentHash, u64>,
+}
+
+/// TTL for skipping redundant `utimensat` refreshes on durable dev code stores.
+const DURABLE_FRESH_TTL: Duration = Duration::from_secs(30);
+
+pub(crate) static DURABLE_FRESH: crate::working_sets::WorkingMemo<
+    (PathBuf, u8),
+    Arc<Mutex<DurableFresh>>,
+> = crate::working_sets::WorkingMemo::for_dev_capped(16);
+
+fn hex_cstr(hash: ContentHash) -> [u8; 65] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut buf = [0u8; 65];
+    for (i, &byte) in hash.0.iter().enumerate() {
+        buf[2 * i] = HEX[(byte >> 4) as usize];
+        buf[2 * i + 1] = HEX[(byte & 0x0f) as usize];
+    }
+    buf[64] = 0;
+    buf
+}
+
+fn touch_at(dir_fd: libc::c_int, hash: ContentHash) -> io::Result<bool> {
+    let name = hex_cstr(hash);
+    let times = [
+        libc::timespec {
+            tv_sec: 0,
+            tv_nsec: libc::UTIME_OMIT,
+        },
+        libc::timespec {
+            tv_sec: 0,
+            tv_nsec: libc::UTIME_NOW,
+        },
+    ];
+    // SAFETY: `name` is a NUL-terminated 64-byte hex filename, `dir_fd` is an open
+    // directory descriptor, and `times` is a valid 2-element timespec array.
+    let rc = unsafe {
+        libc::utimensat(
+            dir_fd,
+            name.as_ptr().cast(),
+            times.as_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc == 0 {
+        return Ok(true);
+    }
+    let err = io::Error::last_os_error();
+    if err.kind() == io::ErrorKind::NotFound {
+        Ok(false)
+    } else {
+        Err(err)
+    }
+}
+
+fn stat_and_touch_at(dir_fd: libc::c_int, hash: ContentHash) -> io::Result<Option<u64>> {
+    let name = hex_cstr(hash);
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `name` is NUL-terminated and `stat` is valid writable memory.
+    let rc = unsafe {
+        libc::fstatat(
+            dir_fd,
+            name.as_ptr().cast(),
+            &mut stat,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc != 0 {
+        let err = io::Error::last_os_error();
+        return if err.kind() == io::ErrorKind::NotFound {
+            Ok(None)
+        } else {
+            Err(err)
+        };
+    }
+    let times = [
+        libc::timespec {
+            tv_sec: 0,
+            tv_nsec: libc::UTIME_OMIT,
+        },
+        libc::timespec {
+            tv_sec: 0,
+            tv_nsec: libc::UTIME_NOW,
+        },
+    ];
+    // SAFETY: `name` is NUL-terminated, `dir_fd` is open, `times` is valid.
+    let rc = unsafe {
+        libc::utimensat(
+            dir_fd,
+            name.as_ptr().cast(),
+            times.as_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc != 0 {
+        let err = io::Error::last_os_error();
+        return if err.kind() == io::ErrorKind::NotFound {
+            Ok(None)
+        } else {
+            Err(err)
+        };
+    }
+    Ok(Some(stat.st_size as u64))
+}
 
 /// Each cache store's packs as a resident compiler has read them, by its
 /// directory.
@@ -403,13 +517,191 @@ impl CodeStore {
             Err(error) => return Err(error),
         };
         fence.lock_shared()?;
-        match File::open(&path) {
-            Ok(file) => {
-                file.set_modified(std::time::SystemTime::now())?;
-                Ok(true)
+        touch_at(fence.as_raw_fd(), object.hash)
+    }
+
+    /// Batched [`Self::republish`] for many objects of one kind under a single
+    /// directory lock (or a single cache pack lock). In a resident dev session,
+    /// objects confirmed fresh in this durable store within `DURABLE_FRESH_TTL`
+    /// are answered without re-touching disk.
+    pub(crate) fn republish_batch(
+        &self,
+        kind: ObjectKind,
+        objects: &[ObjectRef],
+    ) -> io::Result<Vec<bool>> {
+        if objects.is_empty() {
+            return Ok(Vec::new());
+        }
+        if let Some(packs) = &self.packs {
+            let mut guard = packs.lock().unwrap();
+            let code = super::store::kind::CODE + kind.code();
+            let mut out = Vec::with_capacity(objects.len());
+            for object in objects {
+                let hit = guard
+                    .get((code, object.hash.0), hpack::LOCAL)?
+                    .is_some_and(|entry| entry.as_ref().len() as u64 == object.len);
+                out.push(hit);
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(error),
+            return Ok(out);
+        }
+        let dev = crate::working_sets::building_dev();
+        let fresh_slot = if dev {
+            Some(
+                DURABLE_FRESH.get_or(Some((self.root.clone(), kind.code())), || {
+                    Ok::<_, io::Error>(Arc::new(Mutex::new(DurableFresh {
+                        touched_at: Instant::now(),
+                        objects: FxHashMap::default(),
+                    })))
+                })?,
+            )
+        } else {
+            None
+        };
+        let mut out = vec![false; objects.len()];
+        let mut to_check = Vec::new();
+        if let Some(slot) = &fresh_slot {
+            let mut guard = slot.lock().unwrap();
+            if guard.touched_at.elapsed() >= DURABLE_FRESH_TTL {
+                guard.objects.clear();
+                guard.touched_at = Instant::now();
+            }
+            for (i, object) in objects.iter().enumerate() {
+                if guard.objects.get(&object.hash) == Some(&object.len) {
+                    out[i] = true;
+                } else {
+                    to_check.push(i);
+                }
+            }
+        } else {
+            to_check.extend(0..objects.len());
+        }
+        if to_check.is_empty() {
+            return Ok(out);
+        }
+        let parent = self.root.join(directory(kind));
+        let fence = match File::open(&parent) {
+            Ok(fence) => fence,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(out),
+            Err(error) => return Err(error),
+        };
+        fence.lock_shared()?;
+        let dir_fd = fence.as_raw_fd();
+        let mut newly_fresh = Vec::new();
+        for idx in to_check {
+            let object = objects[idx];
+            if touch_at(dir_fd, object.hash)? {
+                out[idx] = true;
+                if fresh_slot.is_some() {
+                    newly_fresh.push((object.hash, object.len));
+                }
+            }
+        }
+        drop(fence);
+        if let Some(slot) = fresh_slot
+            && !newly_fresh.is_empty()
+        {
+            let mut guard = slot.lock().unwrap();
+            guard.objects.extend(newly_fresh);
+        }
+        Ok(out)
+    }
+
+    /// Batched presence check and refresh for group objects whose encoded lengths
+    /// are not yet known, returning `Some(len)` for each group already stored.
+    pub(crate) fn republish_groups_batch(
+        &self,
+        hashes: &[ContentHash],
+    ) -> io::Result<Vec<Option<u64>>> {
+        if hashes.is_empty() {
+            return Ok(Vec::new());
+        }
+        if let Some(packs) = &self.packs {
+            let mut guard = packs.lock().unwrap();
+            let code = super::store::kind::CODE + ObjectKind::Group.code();
+            let mut out = Vec::with_capacity(hashes.len());
+            for &hash in hashes {
+                let len = guard
+                    .get((code, hash.0), hpack::LOCAL)?
+                    .map(|entry| entry.as_ref().len() as u64);
+                out.push(len);
+            }
+            return Ok(out);
+        }
+        let dev = crate::working_sets::building_dev();
+        let fresh_slot = if dev {
+            Some(DURABLE_FRESH.get_or(
+                Some((self.root.clone(), ObjectKind::Group.code())),
+                || {
+                    Ok::<_, io::Error>(Arc::new(Mutex::new(DurableFresh {
+                        touched_at: Instant::now(),
+                        objects: FxHashMap::default(),
+                    })))
+                },
+            )?)
+        } else {
+            None
+        };
+        let mut out = vec![None; hashes.len()];
+        let mut to_check = Vec::new();
+        if let Some(slot) = &fresh_slot {
+            let mut guard = slot.lock().unwrap();
+            if guard.touched_at.elapsed() >= DURABLE_FRESH_TTL {
+                guard.objects.clear();
+                guard.touched_at = Instant::now();
+            }
+            for (i, &hash) in hashes.iter().enumerate() {
+                if let Some(&len) = guard.objects.get(&hash) {
+                    out[i] = Some(len);
+                } else {
+                    to_check.push(i);
+                }
+            }
+        } else {
+            to_check.extend(0..hashes.len());
+        }
+        if to_check.is_empty() {
+            return Ok(out);
+        }
+        let parent = self.root.join(directory(ObjectKind::Group));
+        let fence = match File::open(&parent) {
+            Ok(fence) => fence,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(out),
+            Err(error) => return Err(error),
+        };
+        fence.lock_shared()?;
+        let dir_fd = fence.as_raw_fd();
+        let mut newly_fresh = Vec::new();
+        for idx in to_check {
+            let hash = hashes[idx];
+            if let Some(len) = stat_and_touch_at(dir_fd, hash)? {
+                out[idx] = Some(len);
+                if fresh_slot.is_some() {
+                    newly_fresh.push((hash, len));
+                }
+            }
+        }
+        drop(fence);
+        if let Some(slot) = fresh_slot
+            && !newly_fresh.is_empty()
+        {
+            let mut guard = slot.lock().unwrap();
+            guard.objects.extend(newly_fresh);
+        }
+        Ok(out)
+    }
+
+    fn record_durable_fresh(&self, kind: ObjectKind, object: ObjectRef) {
+        if self.packs.is_some() || !crate::working_sets::building_dev() {
+            return;
+        }
+        if let Ok(slot) = DURABLE_FRESH.get_or(Some((self.root.clone(), kind.code())), || {
+            Ok::<_, io::Error>(Arc::new(Mutex::new(DurableFresh {
+                touched_at: Instant::now(),
+                objects: FxHashMap::default(),
+            })))
+        }) {
+            let mut guard = slot.lock().unwrap();
+            guard.objects.insert(object.hash, object.len);
         }
     }
 
@@ -447,6 +739,7 @@ impl CodeStore {
         if path.try_exists()? {
             // Published again: refresh it, so collection keeps it as long as a new object.
             File::open(&path)?.set_modified(std::time::SystemTime::now())?;
+            self.record_durable_fresh(kind, object);
             return Ok(object);
         }
         let mut staged = tempfile::NamedTempFile::new_in(parent)?;
@@ -463,6 +756,7 @@ impl CodeStore {
             Err(error) => return Err(error),
         }
         sync_dir(&self.root)?;
+        self.record_durable_fresh(kind, object);
         Ok(object)
     }
 }

@@ -453,3 +453,104 @@ where
     }
     Ok(headers)
 }
+
+/// An entry the image exports: optional explicit entry identity (else derived from
+/// `symbol`), its exported function symbol, optional PROG-9 descriptor symbol, the
+/// PACK-14 `hirsel.pack-export.v1` signature digest, and whether it waits.
+pub struct Root<'a> {
+    pub role: hirsel_mod::EntryRole,
+    pub identity: Option<ContentHash>,
+    pub symbol: &'a str,
+    pub descriptor: Option<&'a str>,
+    pub signature: ContentHash,
+    pub waits: bool,
+}
+
+/// The closed adapters a Place's instances define for its binding table, named
+/// by the code identity of each one's local callable descriptor.
+#[derive(Default)]
+pub struct Binding {
+    /// One row per closed adapter; its text offset is filled at link.
+    pub candidates: Vec<hirsel_mod::BindingCandidate>,
+    /// The table's `fact`, `key` and `release` adapters.
+    pub accessors: [Option<ContentHash>; 3],
+    pub schema: Option<ContentHash>,
+    pub prepare: Option<hirsel_mod::PinnedDescriptor>,
+    pub class_install: Option<hirsel_mod::PinnedDescriptor>,
+    /// The table's size and alignment.
+    pub table: (u32, u32),
+    pub table_type: Option<ContentHash>,
+    /// Private transfer referenced by the serving factory. The three hashes
+    /// identify its descriptor, its registered table type and its result type.
+    pub handoff: Option<(ContentHash, ContentHash, ContentHash)>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub(super) enum Band {
+    Text,
+    Data,
+}
+
+/// A section of one object: `(object, dense_section_pos)`.
+pub(super) type Part = (usize, usize);
+
+/// Sentinel dense section position for a symbol referencing an unallocated or missing section.
+pub(super) const MISSING_SECTION: usize = usize::MAX;
+
+/// The cells of each band start on a page past its stubs or slots, so neither the
+/// rows a link reaches nor its alignments below a page move a cell.
+pub(super) const PAGE: u64 = 4096;
+
+/// A data cell: a kept section of this many bytes, or the pointer a load reads.
+#[derive(Clone, Copy)]
+pub(super) enum DataCell {
+    Section(Part, usize),
+    Pointer(Target),
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub(super) enum Target {
+    /// An import: a runtime row of a pack image, or the index of a host symbol's
+    /// name in a slab image.
+    Import(u32),
+    /// An offset in a section the image holds.
+    Place(Part, u64),
+    Absolute(u64),
+}
+
+/// What an undefined name may resolve to.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum Imports {
+    /// A runtime row a pack loader admits (PACK-7).
+    Rows,
+    /// Any symbol of the slab host, by name.
+    Host,
+    Executable,
+}
+
+/// One resolved relocation of a kept section.
+#[derive(Clone, Copy)]
+pub(super) struct Reference {
+    pub(super) part: Part,
+    pub(super) site: u64,
+    pub(super) kind: Use,
+    pub(super) target: Target,
+    pub(super) addend: i64,
+    pub(super) subtract: Option<Target>,
+    pub(super) takes_address: bool,
+}
+
+/// The fixups the relocations of one section produced, as ranges of the
+/// image's fixup sequences.
+pub(super) struct Applied {
+    pub(super) text_fixups: std::ops::Range<usize>,
+    pub(super) data_fixups: std::ops::Range<usize>,
+}
+
+pub(super) fn refuse<T>(reason: impl std::fmt::Display) -> Result<T, String> {
+    Err(reason.to_string())
+}
+
+pub(super) fn offset32(value: u64, what: &str) -> Result<u32, String> {
+    u32::try_from(value).map_err(|_| format!("{what} exceeds a module's 4 GiB"))
+}

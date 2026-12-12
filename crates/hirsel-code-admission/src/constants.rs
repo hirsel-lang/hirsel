@@ -45,17 +45,21 @@ pub(super) fn bind_constant_slots(
             ));
         }
     }
+    let mut const_bodies: crate::fast_map::FxHashMap<ContentHash, usize> = Default::default();
+    for (at, body) in bodies.iter().enumerate() {
+        if !body.constant_slots.is_empty() {
+            const_bodies.insert(recipe.bodies[at].body.hash, at);
+        }
+    }
     let mut with_constants = Vec::new();
-    for member in groups.iter().flat_map(|group| &group.members) {
-        budget
-            .check()
-            .map_err(|e| AdmissionError::from(e).with_limit_context(Some(root), None, None))?;
-        let at = recipe
-            .bodies
-            .binary_search_by_key(&member.body, |row| row.body.hash)
-            .map_err(|_| AdmissionError::Missing(member.body))?;
-        if !bodies[at].constant_slots.is_empty() {
-            with_constants.push((recipe.bodies[at].pack, at, member));
+    if !const_bodies.is_empty() {
+        for member in groups.iter().flat_map(|group| &group.members) {
+            budget
+                .check()
+                .map_err(|e| AdmissionError::from(e).with_limit_context(Some(root), None, None))?;
+            if let Some(&at) = const_bodies.get(&member.body) {
+                with_constants.push((recipe.bodies[at].pack, at, member));
+            }
         }
     }
     with_constants.sort_by_key(|&(pack, _, _)| pack);

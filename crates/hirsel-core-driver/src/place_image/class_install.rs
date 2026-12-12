@@ -49,18 +49,24 @@ pub(super) fn ordinary(
     bodies: &[ContentHash],
     source: &Arc<BodySource>,
 ) -> ExportClosure<AdmittedModule> {
-    let units: BTreeMap<_, _> = serving
-        .units
-        .iter()
-        .filter(|(_, u)| bodies.binary_search(&u.code.body.hash).is_ok())
-        .map(|(id, u)| (id.clone(), stored(source, u)))
-        .collect();
-    let addresses = serving
-        .addresses
-        .iter()
-        .filter(|(id, _)| units.contains_key(*id) || !serving.units.contains_key(*id))
-        .map(|(id, address)| (id.clone(), *address))
-        .collect();
+    let body_set: FxHashSet<ContentHash> = bodies.iter().copied().collect();
+    let mut units = BTreeMap::new();
+    let mut addresses = BTreeMap::new();
+    let mut unit_iter = serving.units.iter().peekable();
+    for (id, &address) in serving.addresses.iter() {
+        while unit_iter.peek().is_some_and(|(uid, _)| *uid < id) {
+            unit_iter.next();
+        }
+        if let Some(&(_, u)) = unit_iter.peek().filter(|(uid, _)| *uid == id) {
+            unit_iter.next();
+            if body_set.contains(&u.code.body.hash) {
+                units.insert(id.clone(), stored(source, u));
+                addresses.insert(id.clone(), address);
+            }
+        } else {
+            addresses.insert(id.clone(), address);
+        }
+    }
     ExportClosure {
         units,
         addresses: Arc::new(addresses),
@@ -77,6 +83,75 @@ fn stored(source: &Arc<BodySource>, unit: &AssemblyUnit<()>) -> AssemblyUnit<Adm
         has_pack_exports: unit.has_pack_exports,
         annex: unit.annex.for_source(source),
         module: AdmittedModule::new(source.clone(), unit.code, unit.values.clone()),
+    }
+}
+
+struct ReverseCallers<'a> {
+    ids: Vec<&'a Identity>,
+    addr_to_idx: FxHashMap<ContentHash, usize>,
+    offsets: Vec<u32>,
+    edges: Vec<u32>,
+}
+
+impl<'a> ReverseCallers<'a> {
+    fn build(serving: &'a ExportClosure<()>) -> Self {
+        let n = serving.units.len();
+        let mut ids = Vec::with_capacity(n);
+        let mut addr_to_idx = FxHashMap::with_capacity_and_hasher(n, Default::default());
+        let mut addr_iter = serving.addresses.iter().peekable();
+        for (idx, (id, _)) in serving.units.iter().enumerate() {
+            ids.push(id);
+            while addr_iter.peek().is_some_and(|(aid, _)| *aid < id) {
+                addr_iter.next();
+            }
+            if let Some(&(_, &at)) = addr_iter.peek().filter(|(aid, _)| *aid == id) {
+                addr_iter.next();
+                addr_to_idx.insert(at, idx);
+            }
+        }
+        let mut counts = vec![0u32; n];
+        let mut total = 0usize;
+        for unit in serving.units.values() {
+            for &dep in &unit.dependencies {
+                if let Some(&callee) = addr_to_idx.get(&dep) {
+                    counts[callee] += 1;
+                    total += 1;
+                }
+            }
+        }
+        let mut offsets = Vec::with_capacity(n + 1);
+        let mut sum = 0u32;
+        for &c in &counts {
+            offsets.push(sum);
+            sum += c;
+        }
+        offsets.push(sum);
+        let mut cursor = offsets[..n].to_vec();
+        let mut edges = vec![0u32; total];
+        for (caller, unit) in serving.units.values().enumerate() {
+            for &dep in &unit.dependencies {
+                if let Some(&callee) = addr_to_idx.get(&dep) {
+                    let pos = cursor[callee] as usize;
+                    cursor[callee] += 1;
+                    edges[pos] = caller as u32;
+                }
+            }
+        }
+        Self {
+            ids,
+            addr_to_idx,
+            offsets,
+            edges,
+        }
+    }
+
+    fn callers_of(&self, address: ContentHash) -> &[u32] {
+        let Some(&idx) = self.addr_to_idx.get(&address) else {
+            return &[];
+        };
+        let start = self.offsets[idx] as usize;
+        let end = self.offsets[idx + 1] as usize;
+        &self.edges[start..end]
     }
 }
 
@@ -108,19 +183,19 @@ pub(super) fn project(
     let mut by_address =
         FxHashMap::with_capacity_and_hasher(serving.addresses.len(), Default::default());
     let out_addresses = Arc::make_mut(&mut out.addresses);
+    let mut unit_iter = serving.units.keys().peekable();
     for (id, &at) in serving.addresses.iter() {
         by_address.insert(at, id);
-        if !serving.units.contains_key(id) {
+        while unit_iter.peek().is_some_and(|uid| *uid < id) {
+            unit_iter.next();
+        }
+        if unit_iter.peek().is_some_and(|uid| *uid == id) {
+            unit_iter.next();
+        } else {
             out_addresses.insert(id.clone(), at);
         }
     }
-    let mut callers: FxHashMap<ContentHash, Vec<&Identity>> =
-        FxHashMap::with_capacity_and_hasher(serving.units.len(), Default::default());
-    for (id, unit) in &serving.units {
-        for &dep in &unit.dependencies {
-            callers.entry(dep).or_default().push(id);
-        }
-    }
+    let callers = ReverseCallers::build(serving);
     let mut project = |helper| {
         project_helper(
             helper,
@@ -154,7 +229,7 @@ fn project_helper<'a>(
     toolchain: &[hirsel_core_ids::PackageId],
     serving: &'a ExportClosure<()>,
     by_address: &FxHashMap<ContentHash, &'a Identity>,
-    callers: &FxHashMap<ContentHash, Vec<&'a Identity>>,
+    callers: &ReverseCallers<'a>,
     source: &Arc<BodySource>,
     out: &mut ExportClosure<AdmittedModule>,
     (prior, next): (Option<&Helpers>, &mut Helpers),
@@ -170,16 +245,17 @@ fn project_helper<'a>(
         .find(|(_, name)| crate::placement::runner_member(&id.definition, name, checked))
         .map(|(role, _)| role == helper)
     };
-    let mut changed = BTreeSet::new();
+    let mut changed_fast = FxHashSet::default();
     let mut pending = vec![main, factory];
     pending.extend(serving.units.keys().filter(|id| predicate(id).is_some()));
     while let Some(id) = pending.pop() {
-        if changed.insert(id)
-            && let Some(parents) = callers.get(&serving.addresses[id])
-        {
-            pending.extend(parents.iter().copied());
+        if changed_fast.insert(id) {
+            for &caller_idx in callers.callers_of(serving.addresses[id]) {
+                pending.push(callers.ids[caller_idx as usize]);
+            }
         }
     }
+    let changed: BTreeSet<_> = changed_fast.iter().copied().collect();
     let scope = key(
         "hirsel.place-helper-scope.v1",
         &(
@@ -200,7 +276,7 @@ fn project_helper<'a>(
             continue;
         }
         let unit = &serving.units[id];
-        if !changed.contains(id) {
+        if !changed_fast.contains(id) {
             if out.units.contains_key(id) {
                 continue;
             }

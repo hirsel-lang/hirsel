@@ -240,7 +240,7 @@ fn llvm_packed_module_refuses_single_unit_loop() {
             (&store, None),
             Vec::new(),
             &options,
-            &ViewContracts::default(),
+            &std::sync::Arc::new(ViewContracts::default()),
         )
         .err()
         .expect("Members::units must refuse Backend::Llvm");

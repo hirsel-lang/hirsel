@@ -956,6 +956,7 @@ fn release_tier(tier: ShedTier, drop: &dyn Fn(SetId, u64) -> bool) {
             PARSED.release(drop);
             RESOLVED.release(drop);
             crate::code_store::PACKS.release(drop);
+            crate::code_store::DURABLE_FRESH.0.release(drop);
             crate::source_delta::STATE.0.release(drop);
         }
     }

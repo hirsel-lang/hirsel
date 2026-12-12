@@ -28,10 +28,12 @@ use member::{MemberHeader, Section};
 mod cells;
 mod tables;
 use tables::{
-    HeaderStore, Placement, PrehashedMap, PrehashedName, ResolvedLink, check_member_target,
-    chunk_size_for, expected_arch, fx_hash_bytes, parallel_in_order, parse_headers_streaming,
-    resolve_symbol,
+    Applied, Band, DataCell, HeaderStore, Imports, MISSING_SECTION, PAGE, Part, Placement,
+    PrehashedMap, PrehashedName, Reference, ResolvedLink, Target, check_member_target,
+    chunk_size_for, expected_arch, fx_hash_bytes, offset32, parallel_in_order,
+    parse_headers_streaming, refuse, resolve_symbol,
 };
+pub use tables::{Binding, Root};
 mod layout;
 mod text;
 pub use layout::{Layout, Text};
@@ -43,112 +45,11 @@ pub use slab::{ExecutableAtoms, archive_demands, link_executable, link_slab};
 #[cfg(test)]
 mod tests;
 
-/// An entry the image exports: optional explicit entry identity (else derived from
-/// `symbol`), its exported function symbol, optional PROG-9 descriptor symbol, the
-/// PACK-14 `hirsel.pack-export.v1` signature digest, and whether it waits.
-pub struct Root<'a> {
-    pub role: hirsel_mod::EntryRole,
-    pub identity: Option<ContentHash>,
-    pub symbol: &'a str,
-    pub descriptor: Option<&'a str>,
-    pub signature: ContentHash,
-    pub waits: bool,
-}
-
-/// The closed adapters a Place's instances define for its binding table, named
-/// by the code identity of each one's local callable descriptor.
-#[derive(Default)]
-pub struct Binding {
-    /// One row per closed adapter; its text offset is filled at link.
-    pub candidates: Vec<hirsel_mod::BindingCandidate>,
-    /// The table's `fact`, `key` and `release` adapters.
-    pub accessors: [Option<ContentHash>; 3],
-    pub schema: Option<ContentHash>,
-    pub prepare: Option<hirsel_mod::PinnedDescriptor>,
-    pub class_install: Option<hirsel_mod::PinnedDescriptor>,
-    /// The table's size and alignment.
-    pub table: (u32, u32),
-    pub table_type: Option<ContentHash>,
-    /// Private transfer referenced by the serving factory. The three hashes
-    /// identify its descriptor, its registered table type and its result type.
-    pub handoff: Option<(ContentHash, ContentHash, ContentHash)>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-enum Band {
-    Text,
-    Data,
-}
-
-/// A section of one object: `(object, dense_section_pos)`.
-type Part = (usize, usize);
-
-/// Sentinel dense section position for a symbol referencing an unallocated or missing section.
-const MISSING_SECTION: usize = usize::MAX;
-
-/// The cells of each band start on a page past its stubs or slots, so neither the
-/// rows a link reaches nor its alignments below a page move a cell.
-const PAGE: u64 = 4096;
-
-/// A data cell: a kept section of this many bytes, or the pointer a load reads.
-#[derive(Clone, Copy)]
-enum DataCell {
-    Section(Part, usize),
-    Pointer(Target),
-}
-
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-enum Target {
-    /// An import: a runtime row of a pack image, or the index of a host symbol's
-    /// name in a slab image.
-    Import(u32),
-    /// An offset in a section the image holds.
-    Place(Part, u64),
-    Absolute(u64),
-}
-
-/// What an undefined name may resolve to.
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum Imports {
-    /// A runtime row a pack loader admits (PACK-7).
-    Rows,
-    /// Any symbol of the slab host, by name.
-    Host,
-    Executable,
-}
-
-/// One resolved relocation of a kept section.
-#[derive(Clone, Copy)]
-struct Reference {
-    part: Part,
-    site: u64,
-    kind: Use,
-    target: Target,
-    addend: i64,
-    subtract: Option<Target>,
-    takes_address: bool,
-}
-
-/// The fixups the relocations of one section produced, as ranges of the
-/// image's fixup sequences.
-struct Applied {
-    text_fixups: std::ops::Range<usize>,
-    data_fixups: std::ops::Range<usize>,
-}
-
-fn refuse<T>(reason: impl std::fmt::Display) -> Result<T, String> {
-    Err(reason.to_string())
-}
-
 mod relocation;
 use relocation::Use;
 mod pass2;
 use pass2::{KeptSectionSpec, emit_stubs, relocate_pass};
 mod reuse;
-
-fn offset32(value: u64, what: &str) -> Result<u32, String> {
-    u32::try_from(value).map_err(|_| format!("{what} exceeds a module's 4 GiB"))
-}
 
 /// Link `objects` into an image whose entries are `roots`.
 pub fn link(
@@ -174,16 +75,60 @@ pub fn link_members(
     binding: Option<Binding>,
     layout: Option<&mut Layout>,
 ) -> Result<Image<Text>, String> {
-    let linked = link_core(
+    match layout {
+        Some(layout) => {
+            link_members_in_place(header, objects, roots, sites, binding, layout)?;
+            Ok(layout.image().expect("retained link holds image").clone())
+        }
+        None => {
+            let linked = link_core(header, objects, roots, sites, binding, None, Imports::Rows)?;
+            Ok(linked.image)
+        }
+    }
+}
+
+/// Link predecoded members into `layout` in place so the caller can borrow the
+/// linked image via [`Layout::image`] without cloning `Image<Text>` on full links
+/// or warm edits.
+pub fn link_members_in_place(
+    header: Header,
+    objects: &[Arc<LinkMember>],
+    roots: &[Root<'_>],
+    sites: Vec<u8>,
+    binding: Option<Binding>,
+    layout: &mut Layout,
+) -> Result<(), String> {
+    let activation_root = roots
+        .iter()
+        .any(|root| root.role == hirsel_mod::EntryRole::Activation);
+    let refused = match layout.edit_in_place(header, objects, roots) {
+        Ok(edit_dirty) => {
+            layout.finish_edit(edit_dirty, sites, binding, activation_root)?;
+            return Ok(());
+        }
+        Err(reason) => Some(reason),
+    };
+    let expected = expected_arch(header.target.arch());
+    for member in objects {
+        check_member_target(&member.header, header.target, expected)?;
+    }
+    let prior = Some(std::mem::take(layout));
+    let store = HeaderStore::Loaded(objects);
+    let no_loader: Option<&fn(usize) -> Result<&'static [u8], String>> = None;
+    let _ = link_engine(
         header,
-        objects,
+        &store,
+        Some(objects),
+        no_loader,
         roots,
         sites,
         binding,
-        layout,
+        Some(layout),
+        prior,
+        refused,
         Imports::Rows,
     )?;
-    Ok(linked.image)
+    Ok(())
 }
 
 /// Two-pass streaming cold module link: Pass 1 parses compact symbol/section headers
@@ -243,22 +188,13 @@ fn link_core(
         .iter()
         .any(|root| root.role == hirsel_mod::EntryRole::Activation);
     let refused = match layout
-        .as_deref()
-        .map(|prior| prior.edit(header, objects, roots))
+        .as_deref_mut()
+        .map(|prior| prior.edit_in_place(header, objects, roots))
     {
-        Some(Ok((mut image, edit_dirty))) => {
-            let (pre_bind_data, pre_bind_df) = (image.data.len(), image.data_fixups.len());
-            image.sites = sites;
-            finish_bindings(&mut image, activation_root, binding)?;
-            if let Some(layout) = layout {
-                layout.record_edit_dirty(
-                    edit_dirty,
-                    pre_bind_data,
-                    pre_bind_df,
-                    &image,
-                    activation_root,
-                );
-            }
+        Some(Ok(edit_dirty)) => {
+            let layout = layout.expect("layout present");
+            layout.finish_edit(edit_dirty, sites, binding, activation_root)?;
+            let image = layout.image().expect("retained link").clone();
             return Ok(Linked {
                 image,
                 hosts: Vec::new(),
@@ -796,7 +732,7 @@ where
     }
 
     // Keep the ranges in the linked image. The member objects still own their input bytes.
-    let mut next_layout = retain_layout.then(|| {
+    let next_layout = retain_layout.then(|| {
         Layout::from_sections(
             loaded.expect("retained layout requires loaded members"),
             &kept_sections,
@@ -947,7 +883,7 @@ where
     } else {
         Default::default()
     };
-    if let Some(next) = &mut next_layout {
+    if let Some(next) = next_layout {
         let names = reuse::build_names(&resolved.headers, &resolved.at, &resolved.globals, shared);
         let reuse_meta = reuse::build_reuse_meta(
             arch,
@@ -958,32 +894,35 @@ where
             ordered_row_stubs,
             text_align_4k_parts,
         );
-        next.refused = refused;
-        next.reused_sections = reused_count;
-        next.relocated_sections = relocated_count;
-        next.remember(roots, &image, resolved.at, applied, names, reuse_meta);
+        let next = next.finalize_full_link(
+            roots,
+            image,
+            resolved.at,
+            applied,
+            names,
+            reuse_meta,
+            refused,
+            reused_count,
+            relocated_count,
+            sites,
+            activation.is_some(),
+            binding,
+            reuse_dirty,
+        )?;
+        *layout.expect("retained layout") = next;
+        return Ok(Linked {
+            image: Layout::empty_image(header),
+            hosts: match imports {
+                Imports::Rows => Vec::new(),
+                Imports::Host | Imports::Executable => host_names,
+            },
+            words,
+            sections,
+            protected,
+        });
     }
-    let (pre_bind_data, pre_bind_df) = (image.data.len(), image.data_fixups.len());
     image.sites = sites;
     finish_bindings(&mut image, activation.is_some(), binding)?;
-    if let (Some(next), Some(dirty)) = (&mut next_layout, reuse_dirty) {
-        let ptr_ranges = &next
-            .linked
-            .as_ref()
-            .expect("retained link")
-            .reuse
-            .pointer_ranges;
-        next.last_dirty = Some(reuse::finish_reuse_dirty(
-            dirty,
-            ptr_ranges,
-            pre_bind_data,
-            pre_bind_df,
-            &image,
-        ));
-    }
-    if let (Some(layout), Some(next)) = (layout, next_layout) {
-        *layout = next;
-    }
     Ok(Linked {
         image,
         hosts: match imports {

@@ -125,8 +125,22 @@ impl Shared {
                 return None;
             };
             // A page the band has never held reads as zero, which this target runs.
+            // Trap only the alignment prefix and trailing slack; the caller immediately
+            // overwrites `[at_text .. at_text + text.0]` with the module's text before
+            // publication (and `Room::drop` re-traps it on any refusal).
             #[cfg(target_arch = "x86_64")]
-            self.trap(code.0, code.0 + code.1);
+            {
+                let at_text = code.0.next_multiple_of(text.1);
+                let at_data = words.0.next_multiple_of(data.1);
+                if at_text + text.0 <= code.0 + code.1 && at_data + data.0 <= words.0 + words.1 {
+                    let tail = at_text + text.0;
+                    if tail < code.0 + code.1 {
+                        self.trap(tail, code.0 + code.1);
+                    }
+                } else {
+                    self.trap(code.0, code.0 + code.1);
+                }
+            }
             slab.window = Some(Window {
                 text: (code.0, code.0 + code.1),
                 data: (words.0, words.0 + words.1),

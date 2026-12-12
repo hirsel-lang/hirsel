@@ -6,6 +6,77 @@ mod constants;
 mod dev_frames;
 pub mod engine;
 pub mod entry_show;
+pub(crate) mod fast_map {
+    use std::collections::HashMap;
+    use std::hash::{BuildHasherDefault, Hasher};
+
+    #[derive(Default)]
+    pub(crate) struct FxHasher {
+        hash: u64,
+    }
+
+    const K: u64 = 0x517cc1b727220a95;
+
+    impl FxHasher {
+        #[inline]
+        fn mix(&mut self, word: u64) {
+            self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(K);
+        }
+    }
+
+    impl Hasher for FxHasher {
+        #[inline]
+        fn finish(&self) -> u64 {
+            self.hash
+        }
+
+        #[inline]
+        fn write(&mut self, mut bytes: &[u8]) {
+            while bytes.len() >= 8 {
+                self.mix(u64::from_ne_bytes(bytes[..8].try_into().unwrap()));
+                bytes = &bytes[8..];
+            }
+            if bytes.len() >= 4 {
+                self.mix(u32::from_ne_bytes(bytes[..4].try_into().unwrap()) as u64);
+                bytes = &bytes[4..];
+            }
+            if bytes.len() >= 2 {
+                self.mix(u16::from_ne_bytes(bytes[..2].try_into().unwrap()) as u64);
+                bytes = &bytes[2..];
+            }
+            if let Some(&b) = bytes.first() {
+                self.mix(b as u64);
+            }
+        }
+
+        #[inline]
+        fn write_u8(&mut self, i: u8) {
+            self.mix(i as u64);
+        }
+
+        #[inline]
+        fn write_u16(&mut self, i: u16) {
+            self.mix(i as u64);
+        }
+
+        #[inline]
+        fn write_u32(&mut self, i: u32) {
+            self.mix(i as u64);
+        }
+
+        #[inline]
+        fn write_u64(&mut self, i: u64) {
+            self.mix(i);
+        }
+
+        #[inline]
+        fn write_usize(&mut self, i: usize) {
+            self.mix(i as u64);
+        }
+    }
+
+    pub(crate) type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+}
 pub mod foreign;
 pub mod foreign_header;
 pub use archives::verify_archives;
@@ -138,10 +209,14 @@ pub fn verify_release<A>(
         VerifyCore::Dev { frames, reread, .. } => dev_frames::Frames::new(Some(frames), *reread),
         _ => dev_frames::Frames::new(None, false),
     };
+    let trusted = match verify_core {
+        VerifyCore::Admission | VerifyCore::Runtime(_) | VerifyCore::Dev { .. } => prepared,
+        VerifyCore::Strict => None,
+    };
     let groups_phase = hirsel_meter::trace::span("admission groups");
     let loose_groups = decode_rows(&recipe.groups, budget, |object, budget| {
         frames
-            .group(object, budget, || {
+            .group(object, trusted, budget, || {
                 let raw_scratch = budget.scratch();
                 load(ObjectKind::Group, object, &raw_scratch)
             })
@@ -150,14 +225,10 @@ pub fn verify_release<A>(
             })
     })
     .map_err(|e| e.with_limit_context(Some(root), Some(ObjectKind::Group), None))?;
-    let (groups, group_hashes, group_is_loose) =
+    let (groups, group_hashes, group_is_loose, group_addresses) =
         packed::merge_groups(root, recipe, loose_groups, budget)?;
     drop(groups_phase);
     let decode = hirsel_meter::trace::span("admission stream-verify bodies and contracts");
-    let trusted = match verify_core {
-        VerifyCore::Admission | VerifyCore::Runtime(_) | VerifyCore::Dev { .. } => prepared,
-        VerifyCore::Strict => None,
-    };
     let mut first_engine_err: Option<AdmissionError> = None;
     let mut first_wf_err: Option<AdmissionError> = None;
     let mut entry_candidate: Option<(usize, DecodedBody, std::sync::Arc<Annex>)> = None;
@@ -187,6 +258,7 @@ pub fn verify_release<A>(
         &groups,
         &group_hashes,
         &group_is_loose,
+        &group_addresses,
         &bodies,
         semantics,
         budget,

@@ -68,9 +68,17 @@ pub fn decode_pack(
 pub(super) fn merge_groups(
     root: ContentHash,
     recipe: &Recipe,
-    loose_groups: Vec<Group>,
+    loose_groups: Vec<(Group, Option<Arc<[ContentHash]>>)>,
     budget: &Debit<'_>,
-) -> Result<(Vec<Group>, Vec<ContentHash>, Vec<bool>), AdmissionError> {
+) -> Result<
+    (
+        Vec<Group>,
+        Vec<ContentHash>,
+        Vec<bool>,
+        Vec<Option<Arc<[ContentHash]>>>,
+    ),
+    AdmissionError,
+> {
     let total = recipe.total_groups();
     charge_rows::<Group>(budget, recipe.inline_groups.len())
         .map_err(|e| e.with_limit_context(Some(root), Some(ObjectKind::Group), None))?;
@@ -81,39 +89,44 @@ pub(super) fn merge_groups(
     let mut groups = Vec::with_capacity(total);
     let mut hashes = Vec::with_capacity(total);
     let mut is_loose = Vec::with_capacity(total);
+    let mut addresses = Vec::with_capacity(total);
     let mut loose_iter = recipe.groups.iter().zip(loose_groups).peekable();
     let mut inline_iter = recipe.inline_groups.iter().peekable();
     loop {
         match (loose_iter.peek(), inline_iter.peek()) {
             (Some((loose_ref, _)), Some(inline)) => {
                 if loose_ref.hash < inline.hash {
-                    let (obj, group) = loose_iter.next().unwrap();
+                    let (obj, (group, addrs)) = loose_iter.next().unwrap();
                     hashes.push(obj.hash);
                     groups.push(group);
                     is_loose.push(true);
+                    addresses.push(addrs);
                 } else {
                     let inline = inline_iter.next().unwrap();
                     hashes.push(inline.hash);
                     groups.push(inline.to_group());
                     is_loose.push(false);
+                    addresses.push(None);
                 }
             }
             (Some(_), None) => {
-                let (obj, group) = loose_iter.next().unwrap();
+                let (obj, (group, addrs)) = loose_iter.next().unwrap();
                 hashes.push(obj.hash);
                 groups.push(group);
                 is_loose.push(true);
+                addresses.push(addrs);
             }
             (None, Some(_)) => {
                 let inline = inline_iter.next().unwrap();
                 hashes.push(inline.hash);
                 groups.push(inline.to_group());
                 is_loose.push(false);
+                addresses.push(None);
             }
             (None, None) => break,
         }
     }
-    Ok((groups, hashes, is_loose))
+    Ok((groups, hashes, is_loose, addresses))
 }
 
 /// Stream-verify all loose and packed bodies in `recipe`, keeping peak live memory

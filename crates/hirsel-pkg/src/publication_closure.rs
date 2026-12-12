@@ -1,7 +1,6 @@
 //! Exact membership for publication inventories. Each root kind derives its edges
 //! using its own canonical decoder and binding rules.
 
-use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::io::{BufRead, Read};
 
@@ -158,22 +157,26 @@ impl<R: BufRead> BundleReader<R> {
     }
 }
 
-pub struct ExactClosure<K>(BTreeMap<K, bool>);
+pub struct ExactClosure<K>(Vec<(K, bool)>);
 
 impl<K: Copy + Ord> ExactClosure<K> {
     pub fn new(keys: impl IntoIterator<Item = K>) -> Self {
-        Self(keys.into_iter().map(|key| (key, false)).collect())
+        let mut entries: Vec<(K, bool)> = keys.into_iter().map(|key| (key, false)).collect();
+        entries.sort_unstable_by_key(|&(key, _)| key);
+        entries.dedup_by_key(|&mut (key, _)| key);
+        Self(entries)
     }
 
     /// Records a required key. None means the input inventory omitted it.
     /// A repeated reference is satisfied by the same row.
     pub fn require(&mut self, key: K) -> Option<bool> {
-        Some(!std::mem::replace(self.0.get_mut(&key)?, true))
+        let idx = self.0.binary_search_by_key(&key, |&(k, _)| k).ok()?;
+        Some(!std::mem::replace(&mut self.0[idx].1, true))
     }
 
     pub fn extra(&self) -> Option<K> {
         self.0
             .iter()
-            .find_map(|(&key, &reached)| (!reached).then_some(key))
+            .find_map(|&(key, reached)| (!reached).then_some(key))
     }
 }

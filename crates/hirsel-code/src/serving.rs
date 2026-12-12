@@ -226,7 +226,7 @@ impl ServingInstaller {
                 err
             })
         });
-        let assembly = match assembled {
+        let mut assembly = match assembled {
             Ok(assembly) => assembly,
             Err(hirsel_mod::Refused::Read(_)) if create_failed => {
                 // Restricted environments without a writable temporary directory still
@@ -234,7 +234,7 @@ impl ServingInstaller {
                 let assembly =
                     hirsel_mod::assemble(source, assembly_digest, None).map_err(map_refused)?;
                 drop(pin);
-                return self.place(recipe, assembly.module.bytes(), assembly_digest);
+                return self.place(recipe, assembly.module.bytes(), assembly_digest, None);
             }
             Err(refused) => return Err(map_refused(refused)),
         };
@@ -243,9 +243,21 @@ impl ServingInstaller {
             .map_err(|err| Refusal::Read(err.kind()))?;
         let edit = hirsel_mod::Header::read(mapped.as_bytes())
             .is_ok_and(|header| header.density == hirsel_mod::Density::Edit);
-        let installation = self.place(recipe, mapped.as_bytes(), assembly_digest);
+        let mut parsed_ok = false;
+        let installation = self.place_checked(
+            recipe,
+            mapped.as_bytes(),
+            assembly_digest,
+            assembly.delta.as_ref(),
+            &mut parsed_ok,
+        );
         drop(mapped);
-        backing::advise_cold(assembly.module.file());
+        if parsed_ok {
+            assembly.module.mark_validated();
+        }
+        if !edit {
+            backing::advise_cold(assembly.module.file());
+        }
         // The bytes are verified whatever the recipe checks said; a later take
         // uses them only while this digest's image is live.
         let mut slab = self.loader.0.slab.lock().unwrap();
@@ -278,8 +290,26 @@ impl ServingInstaller {
         recipe: &ServingRecipe,
         bytes: &[u8],
         assembly_digest: ContentHash,
+        delta: Option<&hirsel_mod::VerifiedDelta>,
     ) -> Result<ServingInstallation, Refusal> {
-        let module = Module::parse(bytes).map_err(Refusal::Malformed)?;
+        let mut parsed_ok = false;
+        self.place_checked(recipe, bytes, assembly_digest, delta, &mut parsed_ok)
+    }
+
+    fn place_checked(
+        &self,
+        recipe: &ServingRecipe,
+        bytes: &[u8],
+        assembly_digest: ContentHash,
+        delta: Option<&hirsel_mod::VerifiedDelta>,
+        parsed_ok: &mut bool,
+    ) -> Result<ServingInstallation, Refusal> {
+        let module = match delta {
+            Some(delta) => Module::parse_incremental(bytes, delta),
+            None => Module::parse(bytes),
+        }
+        .map_err(Refusal::Malformed)?;
+        *parsed_ok = true;
         if module.header.coreir != recipe.root {
             return Err(Refusal::Mismatch("release recipe"));
         }

@@ -14,6 +14,7 @@
 use super::*;
 use crate::store::Bare;
 use hirsel_native_link::module_link::LinkMember;
+use rustc_hash::FxHashMap;
 use std::sync::{Mutex, OnceLock};
 
 pub(super) type Member = Arc<LinkMember>;
@@ -76,17 +77,17 @@ pub(super) struct Held {
 /// unit that requires it.
 pub(super) struct Cleanups<'a> {
     pub(super) retain: bool,
-    pub(super) prior: Option<&'a BTreeMap<(bool, ContentHash), Member>>,
+    pub(super) prior: Option<&'a FxHashMap<(bool, ContentHash), Member>>,
     pub(super) store: &'a Store,
     pub(super) environment: ContentHash,
     pub(super) reads: &'a super::place_members::Reads,
-    slots: Mutex<BTreeMap<(bool, ContentHash), Arc<OnceLock<Result<Held, String>>>>>,
+    slots: Mutex<FxHashMap<(bool, ContentHash), Arc<OnceLock<Result<Held, String>>>>>,
 }
 
 impl<'a> Cleanups<'a> {
     pub(super) fn new(
         retain: bool,
-        prior: Option<&'a BTreeMap<(bool, ContentHash), Member>>,
+        prior: Option<&'a FxHashMap<(bool, ContentHash), Member>>,
         store: &'a Store,
         environment: ContentHash,
         reads: &'a super::place_members::Reads,

@@ -107,6 +107,24 @@ impl<'a> Module<'a> {
     /// records. The block table is checked by [`crate::digest`], which a reader
     /// that trusts the bytes compares with the digest it expects.
     pub fn parse(bytes: &'a [u8]) -> Result<Self, Malformed> {
+        Self::parse_with_delta(bytes, None)
+    }
+
+    /// Structural parse over a file assembled from an already-validated base with
+    /// identical geometry (`delta` names every changed block). Clean partitioned
+    /// sections (`TextFixups`, `DataFixups`, `Spans`, `Names`) whose blocks are
+    /// unchanged are not re-scanned; every other check runs in full.
+    pub fn parse_incremental(
+        bytes: &'a [u8],
+        delta: &crate::assemble::VerifiedDelta,
+    ) -> Result<Self, Malformed> {
+        Self::parse_with_delta(bytes, Some(delta))
+    }
+
+    fn parse_with_delta(
+        bytes: &'a [u8],
+        delta: Option<&crate::assemble::VerifiedDelta>,
+    ) -> Result<Self, Malformed> {
         let header = Header::read(bytes)?;
         let (geometry_len, _) = crate::geometry::front_lengths(bytes);
         let front = bytes
@@ -117,13 +135,13 @@ impl<'a> Module<'a> {
             return Err(Malformed::Sections);
         }
         let table_end = file.front + 32 * file.blocks;
-        if bytes[table_end..file.sections[0].0].iter().any(|b| *b != 0) {
+        if !crate::geometry::is_all_zero(&bytes[table_end..file.sections[0].0]) {
             return Err(Malformed::Sections);
         }
         let mut sections = [&bytes[..0]; SECTIONS];
         for (section, &(offset, len)) in sections.iter_mut().zip(&file.sections) {
             let padded = (offset + len).next_multiple_of(8);
-            if bytes[offset + len..padded].iter().any(|b| *b != 0) {
+            if !crate::geometry::is_all_zero(&bytes[offset + len..padded]) {
                 return Err(Malformed::Sections);
             }
             *section = &bytes[offset..offset + len];
@@ -134,7 +152,7 @@ impl<'a> Module<'a> {
             table: &bytes[file.front..table_end],
             sections,
         };
-        module.check()?;
+        module.check(delta)?;
         Ok(module)
     }
 
@@ -187,12 +205,49 @@ impl<'a> Module<'a> {
         Geometry::decode(self.header.density, self.geometry).expect("checked by parse")
     }
 
-    fn check(&self) -> Result<(), Malformed> {
+    fn find_span_name(
+        &self,
+        geometry: &Geometry,
+        span_layout: &crate::geometry::PartLayout,
+        name_layout: &crate::geometry::PartLayout,
+        text_offset: u32,
+    ) -> Option<&'a str> {
+        let part = text_offset as usize / BLOCK;
+        let &(sp_off, _) = span_layout.parts.get(part)?;
+        let sp_count = geometry.spans.get(part)?.count as usize;
+        let live = &self.sections[SectionId::Spans as usize][sp_off..sp_off + sp_count * SPAN];
+        let records = live.as_chunks::<SPAN>().0;
+        let idx = records
+            .binary_search_by_key(&text_offset, |r| u32_at(r, 0))
+            .ok()?;
+        let from = if idx == 0 {
+            0
+        } else {
+            u32_at(&records[idx - 1], 8) as usize
+        };
+        let to = u32_at(&records[idx], 8) as usize;
+        let nm_off = name_layout.parts[part].0;
+        std::str::from_utf8(&self.sections[SectionId::Names as usize][nm_off + from..nm_off + to])
+            .ok()
+    }
+
+    fn check(&self, delta: Option<&crate::assemble::VerifiedDelta>) -> Result<(), Malformed> {
         let (text, data) = (self.text().len() as u64, self.data().len() as u64);
         let arch = self.header.target.arch();
 
         let geometry = self.geometry();
-        let zeros = |bytes: &[u8]| bytes.iter().all(|b| *b == 0);
+        let zeros = crate::geometry::is_all_zero;
+        let dirty_blocks_for = |id: SectionId| -> Option<Vec<u32>> {
+            let delta = delta?;
+            let mut blocks: Vec<u32> = delta
+                .changed_blocks
+                .iter()
+                .filter_map(|&(sec, idx)| (sec == id).then_some(idx))
+                .collect();
+            blocks.sort_unstable();
+            blocks.dedup();
+            Some(blocks)
+        };
         let check_parted_zeros = |id: SectionId, layout: &[(usize, usize)]| -> bool {
             let section = self.sections[id as usize];
             let counts = geometry.parts(id);
@@ -212,6 +267,48 @@ impl<'a> Module<'a> {
             }
             zeros(&section[cursor..])
         };
+        let check_parted_zeros_dirty =
+            |id: SectionId, layout: &[(usize, usize)], dirty: &[u32]| -> bool {
+                let section = self.sections[id as usize];
+                let counts = geometry.parts(id);
+                let record = id.record();
+                let mut live: Vec<(usize, usize)> = layout
+                    .iter()
+                    .zip(counts)
+                    .map(|(&(off, _), part)| (off, part.count as usize * record))
+                    .collect();
+                live.sort_unstable();
+                let mut cursor = 0usize;
+                for (off, len) in live {
+                    if off < cursor || off + len > section.len() {
+                        return false;
+                    }
+                    if off > cursor {
+                        for &b in dirty {
+                            let b_lo = b as usize * BLOCK;
+                            let b_hi = (b_lo + BLOCK).min(section.len());
+                            let lo = cursor.max(b_lo);
+                            let hi = off.min(b_hi);
+                            if lo < hi && !zeros(&section[lo..hi]) {
+                                return false;
+                            }
+                        }
+                    }
+                    cursor = off + len;
+                }
+                if cursor < section.len() {
+                    for &b in dirty {
+                        let b_lo = b as usize * BLOCK;
+                        let b_hi = (b_lo + BLOCK).min(section.len());
+                        let lo = cursor.max(b_lo);
+                        let hi = section.len().min(b_hi);
+                        if lo < hi && !zeros(&section[lo..hi]) {
+                            return false;
+                        }
+                    }
+                }
+                true
+            };
         let imports = self.sections[2];
         let count = self.word(3) as usize;
         let mut last = None;
@@ -229,15 +326,24 @@ impl<'a> Module<'a> {
             (SectionId::TextFixups, true, Malformed::TextFixups),
             (SectionId::DataFixups, false, Malformed::DataFixups),
         ] {
+            let dirty = dirty_blocks_for(id);
+            if matches!(dirty.as_deref(), Some([])) {
+                continue;
+            }
             let layout = geometry.part_layout(id);
-            if !check_parted_zeros(id, &layout.parts) {
+            let zeros_ok = match dirty.as_deref() {
+                Some(dirty) => check_parted_zeros_dirty(id, &layout.parts, dirty),
+                None => check_parted_zeros(id, &layout.parts),
+            };
+            if !zeros_ok {
                 return Err(error);
             }
             let section = if in_text { text } else { data };
             let bytes = self.sections[id as usize];
-            let mut free = if in_text { 0 } else { SLOTS as u64 };
-            for (part, (&(off, _), desc)) in layout.parts.iter().zip(geometry.parts(id)).enumerate()
-            {
+            let counts = geometry.parts(id);
+            let check_part = |part: usize, mut free: u64| -> Result<u64, Malformed> {
+                let (off, _) = layout.parts[part];
+                let desc = counts[part];
                 let live = &bytes[off..off + desc.count as usize * FIXUP];
                 let block = (part * BLOCK) as u64..((part + 1) * BLOCK) as u64;
                 for record in live.chunks_exact(FIXUP) {
@@ -268,45 +374,94 @@ impl<'a> Module<'a> {
                     }
                     free = end;
                 }
+                Ok(free)
+            };
+            if let Some(dirty) = dirty {
+                let mut parts_to_check = Vec::new();
+                for (part, &(off, slot)) in layout.parts.iter().enumerate() {
+                    if slot == 0 {
+                        continue;
+                    }
+                    let first_b = (off / BLOCK) as u32;
+                    let last_b = ((off + slot - 1) / BLOCK) as u32;
+                    if dirty.iter().any(|&b| b >= first_b && b <= last_b) {
+                        parts_to_check.push(part);
+                        if part + 1 < layout.parts.len() {
+                            parts_to_check.push(part + 1);
+                        }
+                    }
+                }
+                parts_to_check.sort_unstable();
+                parts_to_check.dedup();
+                for part in parts_to_check {
+                    let mut free = if in_text { 0 } else { SLOTS as u64 };
+                    // Find the end of the last fixup in the closest preceding non-empty partition.
+                    for prev in (0..part).rev() {
+                        let c = counts[prev].count as usize;
+                        if c != 0 {
+                            let off = layout.parts[prev].0 + (c - 1) * FIXUP;
+                            let rec = &bytes[off..off + FIXUP];
+                            let kind = Kind::of(rec[4]).ok_or(error)?;
+                            let (site, bias) = (u64::from(u32_at(rec, 0)), rec[5]);
+                            free = site + u64::from(kind.width()).max(u64::from(bias));
+                            break;
+                        }
+                    }
+                    check_part(part, free)?;
+                }
+            } else {
+                let mut free = if in_text { 0 } else { SLOTS as u64 };
+                for part in 0..layout.parts.len() {
+                    free = check_part(part, free)?;
+                }
             }
         }
 
         let span_layout = geometry.part_layout(SectionId::Spans);
         let name_layout = geometry.part_layout(SectionId::Names);
-        if !check_parted_zeros(SectionId::Spans, &span_layout.parts)
-            || !check_parted_zeros(SectionId::Names, &name_layout.parts)
-        {
-            return Err(Malformed::Spans);
-        }
-        let mut free = 0;
-        let span_bytes = self.sections[SectionId::Spans as usize];
-        let names = self.sections[SectionId::Names as usize];
-        for (part, ((&(sp_off, _), sp_desc), (&(nm_off, _), nm_desc))) in span_layout
-            .parts
-            .iter()
-            .zip(&geometry.spans)
-            .zip(name_layout.parts.iter().zip(&geometry.names))
-            .enumerate()
-        {
-            let live = &span_bytes[sp_off..sp_off + sp_desc.count as usize * SPAN];
-            let used = nm_desc.count as usize;
-            let own = &names[nm_off..nm_off + used];
-            let block = (part * BLOCK) as u64..((part + 1) * BLOCK) as u64;
-            let mut from = 0;
-            for record in live.chunks_exact(SPAN) {
-                let (start, length) = (u64::from(u32_at(record, 0)), u64::from(u32_at(record, 4)));
-                let to = u32_at(record, 8) as usize;
-                if start < free || length == 0 || start + length > text || !block.contains(&start) {
-                    return Err(Malformed::Spans);
+        let spans_clean = matches!(dirty_blocks_for(SectionId::Spans).as_deref(), Some([]))
+            && matches!(dirty_blocks_for(SectionId::Names).as_deref(), Some([]));
+        if !spans_clean {
+            if !check_parted_zeros(SectionId::Spans, &span_layout.parts)
+                || !check_parted_zeros(SectionId::Names, &name_layout.parts)
+            {
+                return Err(Malformed::Spans);
+            }
+            let mut free = 0;
+            let span_bytes = self.sections[SectionId::Spans as usize];
+            let names = self.sections[SectionId::Names as usize];
+            for (part, ((&(sp_off, _), sp_desc), (&(nm_off, _), nm_desc))) in span_layout
+                .parts
+                .iter()
+                .zip(&geometry.spans)
+                .zip(name_layout.parts.iter().zip(&geometry.names))
+                .enumerate()
+            {
+                let live = &span_bytes[sp_off..sp_off + sp_desc.count as usize * SPAN];
+                let used = nm_desc.count as usize;
+                let own = &names[nm_off..nm_off + used];
+                let block = (part * BLOCK) as u64..((part + 1) * BLOCK) as u64;
+                let mut from = 0;
+                for record in live.chunks_exact(SPAN) {
+                    let (start, length) =
+                        (u64::from(u32_at(record, 0)), u64::from(u32_at(record, 4)));
+                    let to = u32_at(record, 8) as usize;
+                    if start < free
+                        || length == 0
+                        || start + length > text
+                        || !block.contains(&start)
+                    {
+                        return Err(Malformed::Spans);
+                    }
+                    if to < from || to > used || std::str::from_utf8(&own[from..to]).is_err() {
+                        return Err(Malformed::Names);
+                    }
+                    free = start + length;
+                    from = to;
                 }
-                if to < from || to > used || std::str::from_utf8(&own[from..to]).is_err() {
+                if from != used {
                     return Err(Malformed::Names);
                 }
-                free = start + length;
-                from = to;
-            }
-            if from != used {
-                return Err(Malformed::Names);
             }
         }
 
@@ -322,7 +477,6 @@ impl<'a> Module<'a> {
 
         let entries = self.entry_table();
         let mut last = None;
-        let starts: Vec<u32> = self.spans().map(|(span, _)| span.start).collect();
         let mut activation_descriptor = None;
         let mut factory_descriptor = None;
         let mut install_descriptor = None;
@@ -331,7 +485,9 @@ impl<'a> Module<'a> {
             let role = EntryRole::decode(u32_at(record, 76)).ok_or(Malformed::Entries)?;
             let entry = entry(record, role);
             let key = (role == EntryRole::LocalCallable, entry.identity);
-            let starts = starts.binary_search(&entry.text).is_ok();
+            let starts = self
+                .find_span_name(&geometry, &span_layout, &name_layout, entry.text)
+                .is_some();
             // A descriptor is whole words of the data past the import slots.
             let descriptor = u64::from(entry.descriptor);
             let described = entry.descriptor == NO_DESCRIPTOR
@@ -414,7 +570,6 @@ impl<'a> Module<'a> {
             return Err(Malformed::Sites);
         }
 
-        let names: Vec<&str> = self.spans().map(|(_, name)| name).collect();
         for install in self
             .entries()
             .filter(|row| matches!(row.role, EntryRole::ClassInstall | EntryRole::Prepare))
@@ -424,19 +579,21 @@ impl<'a> Module<'a> {
             } else {
                 crate::CLASS_INSTALL
             };
-            let at = starts
-                .binary_search(&install.text)
-                .map_err(|_| Malformed::Entries)?;
-            if names[at] != symbol
+            let name = self
+                .find_span_name(&geometry, &span_layout, &name_layout, install.text)
+                .ok_or(Malformed::Entries)?;
+            if name != symbol
                 || self
                     .descriptor(&install)?
                     .and_then(|d| d.revision)
                     .is_none()
-                || !self.data_fixups().any(|fixup| {
-                    fixup.site == install.descriptor
-                        && fixup.kind == Kind::Rel64Text
-                        && fixup.addend == i64::from(install.text)
-                })
+                || !self
+                    .data_fixups_near(install.descriptor as usize..install.descriptor as usize + 8)
+                    .any(|fixup| {
+                        fixup.site == install.descriptor
+                            && fixup.kind == Kind::Rel64Text
+                            && fixup.addend == i64::from(install.text)
+                    })
                 || self
                     .entry_records()
                     .any(|row| row.role != install.role && row.text == install.text)

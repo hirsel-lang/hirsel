@@ -225,6 +225,14 @@ pub fn assemble(
     })
 }
 
+/// Blocks changed relative to an already-validated base file of identical geometry,
+/// allowing [`crate::Module::parse_incremental`] to skip re-validating clean partitioned
+/// sections.
+#[derive(Debug)]
+pub struct VerifiedDelta {
+    pub(crate) changed_blocks: Vec<(SectionId, u32)>,
+}
+
 /// A module's verified file bytes held in a private backing file rather than in
 /// anonymous heap memory. Only [`assemble_file`] makes one, so a `VerifiedFile`
 /// is the proof that a later [`assemble_file`] may keep its unchanged blocks
@@ -233,6 +241,9 @@ pub struct VerifiedFile {
     file: std::fs::File,
     len: usize,
     digest: ContentHash,
+    validated: bool,
+    layout: File,
+    geometry: Vec<u8>,
 }
 
 impl VerifiedFile {
@@ -247,6 +258,11 @@ impl VerifiedFile {
     }
     pub fn digest(&self) -> ContentHash {
         self.digest
+    }
+    /// Record that the bytes in this backing file passed structural validation
+    /// (`Module::parse` or `Module::parse_incremental`).
+    pub fn mark_validated(&mut self) {
+        self.validated = true;
     }
 }
 
@@ -267,6 +283,9 @@ pub struct FileAssembly {
     pub read: usize,
     /// The blocks kept from the base file.
     pub reused: usize,
+    /// Present when `module` was assembled over a validated base with identical
+    /// geometry, naming every block whose bytes changed.
+    pub delta: Option<VerifiedDelta>,
 }
 
 const STREAM_CHUNK_BYTES: usize = 4 << 20;
@@ -350,16 +369,24 @@ pub fn assemble_file(
         return Err(Refused::Digest);
     }
     let file = front.file;
-    let (held, target, fresh) = match base {
+    let (held, target, fresh, can_delta) = match base {
         Some(base) if base.digest == expected && base.len == file.len => {
+            let delta = base.validated.then(|| VerifiedDelta {
+                changed_blocks: Vec::new(),
+            });
             return Ok(FileAssembly {
                 module: base,
                 read: 0,
                 reused: file.blocks,
+                delta,
             });
         }
-        Some(base) => (read_held_blocks(&base.file)?, base.file, false),
-        None => (HashMap::new(), create()?, true),
+        Some(base) => {
+            let can_delta =
+                base.validated && base.layout == file && base.geometry == front.bytes[HEADER..];
+            (read_held_blocks(&base.file)?, base.file, false, can_delta)
+        }
+        None => (HashMap::new(), create()?, true, false),
     };
     target.set_len(file.len as u64)?;
     target.write_all_at(&front.bytes, 0)?;
@@ -377,6 +404,7 @@ pub fn assemble_file(
             .is_some_and(|held| (held.0, held.1, &held.2[..]) == (offset, len, digest))
     };
     let (mut read, mut reused) = (0, 0);
+    let mut changed_blocks = Vec::new();
     let mut buf = Vec::new();
     let mut at = 0;
     while at < blocks.len() {
@@ -409,6 +437,9 @@ pub fn assemble_file(
                 if block_digest(id, index, offset, block).0 != digest {
                     return Err(Refused::Digest);
                 }
+                if can_delta {
+                    changed_blocks.push((id, index));
+                }
             }
             if fresh {
                 write_sparse_at(&target, &buf, from as u64)?;
@@ -425,8 +456,12 @@ pub fn assemble_file(
             file: target,
             len: file.len,
             digest: expected,
+            validated: false,
+            layout: file,
+            geometry: front.bytes[HEADER..].to_vec(),
         },
         read,
         reused,
+        delta: can_delta.then_some(VerifiedDelta { changed_blocks }),
     })
 }

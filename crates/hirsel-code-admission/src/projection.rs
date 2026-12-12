@@ -1,6 +1,37 @@
 //! Project each verified export onto the groups retained by its executable image.
 use super::*;
 
+pub(super) fn check_adapter(
+    adapter_idx: usize,
+    adapter: &BodySummary,
+    export: &Export,
+    load_body: &mut impl FnMut(usize, &Debit<'_>) -> Result<std::sync::Arc<DecodedBody>, AdmissionError>,
+    budget: &Debit<'_>,
+) -> Result<(), AdmissionError> {
+    let body_scratch = budget.scratch();
+    let decoded = load_body(adapter_idx, &body_scratch)?;
+    let module = &decoded.module;
+    let Some(body) = module.functions[0].body.as_ref() else {
+        return Err(AdmissionError::Binding("missing Publish adapter body"));
+    };
+    let member = adapter.slots.iter().find_map(|slot| {
+        (slot.identity == export.identity)
+            .then_some(slot.func)
+            .flatten()
+    });
+    for call in &body.calls {
+        budget.check()?;
+        if let Callee::Direct(function) = call.callee
+            && Some(function) == member
+        {
+            return Ok(());
+        }
+    }
+    Err(AdmissionError::Binding(
+        "Publish adapter does not call its member",
+    ))
+}
+
 pub(crate) struct CheckedGroups {
     pub(crate) exports: Vec<Vec<usize>>,
     pub(crate) place: Option<Vec<usize>>,
@@ -11,6 +42,7 @@ pub(super) fn export_groups(
     secondary: &[(usize, usize)],
     out: &[Vec<usize>],
     group_hashes: &[ContentHash],
+    group_by_hash: &FxHashMap<ContentHash, usize>,
     prepared: Option<super::super::PreparedEvidence<'_>>,
     retained: &Debit<'_>,
 ) -> Result<Vec<Vec<usize>>, AdmissionError> {
@@ -47,9 +79,9 @@ pub(super) fn export_groups(
             {
                 for hash in closure {
                     budget.check()?;
-                    let idx = group_hashes
-                        .binary_search(&hash)
-                        .map_err(|_| AdmissionError::Missing(hash))?;
+                    let idx = *group_by_hash
+                        .get(&hash)
+                        .ok_or(AdmissionError::Missing(hash))?;
                     add(idx)?;
                 }
             } else {

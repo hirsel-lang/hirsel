@@ -4,10 +4,11 @@
 //! otherwise read again: the Serve entry before its constants bind, and the bodies the
 //! binding checks open.
 use super::*;
+use crate::fast_map::FxHashMap;
 use hirsel_core_ir::release_recipe::BodyRef;
 use hirsel_core_ir::static_data::StaticValue;
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 type Key = (ContentHash, u64);
@@ -28,7 +29,7 @@ struct AnnexSummary {
 struct CachedBody {
     identity: Identity,
     signature: ContentHash,
-    slots: Vec<SlotContract>,
+    slots: Arc<[SlotContract]>,
     constant_slots: Vec<hirsel_core_ids::DefPath>,
     pack_export: bool,
     has_pack_exports: bool,
@@ -37,19 +38,40 @@ struct CachedBody {
     wf_ok: bool,
 }
 
+struct CachedGroup {
+    group: Group,
+    addresses: Arc<[ContentHash]>,
+}
+
+struct CachedInstalledBody {
+    identity: Identity,
+    signature: ContentHash,
+    slots: Arc<[SlotContract]>,
+    pack_export: bool,
+    has_pack_exports: bool,
+    function_count: usize,
+    has_error_desc: bool,
+    export_decl: Option<hirsel_core_ir::normal::ExportDeclaration>,
+    requirements: Box<[u16]>,
+    members_debit: usize,
+    slots_debit: usize,
+    bytes_debit: usize,
+}
+
 /// Verified facts retained between builds or serving admissions in one dev session.
 #[derive(Default)]
 pub struct DevFrames {
-    groups: BTreeMap<Key, Group>,
-    bodies: BTreeMap<Key, CachedBody>,
-    annexes: BTreeMap<(Key, Key), AnnexSummary>,
-    values: BTreeMap<Key, (ContentHash, ContentHash, StaticValue)>,
+    groups: FxHashMap<Key, Arc<CachedGroup>>,
+    bodies: FxHashMap<Key, CachedBody>,
+    annexes: FxHashMap<(Key, Key), AnnexSummary>,
+    installed_bodies: FxHashMap<PairKey, Arc<CachedInstalledBody>>,
+    values: FxHashMap<Key, (ContentHash, ContentHash, StaticValue)>,
     /// The exact recipe member table of each pack object whose chunk verified.
-    packs: BTreeMap<Key, Arc<[PairKey]>>,
+    packs: FxHashMap<Key, Arc<[PairKey]>>,
     /// The Serve entry as it decoded, before its constants bound.
     entry: Option<RetainedEntry>,
     /// Bodies a binding check decoded, by body key, with the bytes each charged.
-    decoded: BTreeMap<Key, (Arc<DecodedBody>, usize)>,
+    decoded: FxHashMap<Key, (Arc<DecodedBody>, usize)>,
     /// Constant-slot pairs whose slots bound these (claim, value object) rows
     /// and whose bound body passed WF.
     bound: BTreeSet<BoundFact>,
@@ -95,6 +117,7 @@ impl<'a> Frames<'a> {
     pub(super) fn merge_bodies(&mut self, other: DevFrames) {
         self.next.bodies.extend(other.bodies);
         self.next.annexes.extend(other.annexes);
+        self.next.installed_bodies.extend(other.installed_bodies);
         if self.next.entry.is_none() {
             self.next.entry = other.entry;
         }
@@ -156,23 +179,36 @@ impl<'a> Frames<'a> {
     pub(super) fn group(
         &mut self,
         object: &ObjectRef,
+        trusted: Option<PreparedEvidence<'_>>,
         budget: &Debit<'_>,
         load: impl FnOnce() -> Result<Vec<u8>, AdmissionError>,
-    ) -> Result<Group, AdmissionError> {
+    ) -> Result<(Group, Option<Arc<[ContentHash]>>), AdmissionError> {
         let k = key(object);
-        let group = match self.previous.and_then(|prior| prior.groups.get(&k)) {
-            Some(group) => {
-                if self.reread {
+        let cached = match self.previous.and_then(|prior| prior.groups.get(&k)) {
+            Some(cached) => {
+                if self.reread
+                    && !trusted.is_some_and(|p| p.contains(ObjectKind::Group, object.hash))
+                {
                     load()?;
                 }
-                group.clone()
+                Arc::clone(cached)
             }
-            None => Group::decode(&load()?, budget)?,
+            None => {
+                let group = Group::decode(&load()?, budget)?;
+                if self.previous.is_some() {
+                    let addresses: Arc<[ContentHash]> = (0..group.members.len())
+                        .map(|m| Group::member_address(object.hash, m as u32))
+                        .collect();
+                    Arc::new(CachedGroup { group, addresses })
+                } else {
+                    return Ok((group, None));
+                }
+            }
         };
         if self.previous.is_some() {
-            self.next.groups.insert(k, group.clone());
+            self.next.groups.insert(k, Arc::clone(&cached));
         }
-        Ok(group)
+        Ok((cached.group.clone(), Some(Arc::clone(&cached.addresses))))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -192,7 +228,7 @@ impl<'a> Frames<'a> {
         entry_candidate: &mut Option<(usize, DecodedBody, Arc<Annex>)>,
         mut load: impl FnMut(ObjectKind, &ObjectRef, &Debit<'_>) -> Result<Vec<u8>, AdmissionError>,
     ) -> Result<BodySummary, AdmissionError> {
-        if let Some(summary) = installed_body(
+        if let Some(summary) = self.installed_body(
             root,
             pair,
             recipe,
@@ -283,7 +319,7 @@ impl<'a> Frames<'a> {
             return Err(AdmissionError::Hash(pair.annex.hash));
         }
         check_hash(ObjectKind::Annex.hash(annex_bytes), pair.annex.hash)?;
-        if let Some(summary) = installed_body(
+        if let Some(summary) = self.installed_body(
             root,
             pair,
             recipe,
@@ -392,13 +428,15 @@ impl<'a> Frames<'a> {
                 Some(pair.body.hash),
             )
         })?;
-        let slots = SlotContract::read_all(&mut decoded, budget).map_err(|e| {
-            AdmissionError::from(e).with_limit_context(
-                Some(root),
-                Some(ObjectKind::Body),
-                Some(pair.body.hash),
-            )
-        })?;
+        let slots: Arc<[SlotContract]> = SlotContract::read_all(&mut decoded, budget)
+            .map_err(|e| {
+                AdmissionError::from(e).with_limit_context(
+                    Some(root),
+                    Some(ObjectKind::Body),
+                    Some(pair.body.hash),
+                )
+            })?
+            .into();
         if !decoded.constant_slots.is_empty() {
             budget
                 .allocation::<hirsel_core_ids::DefPath>(decoded.constant_slots.len())
@@ -715,53 +753,133 @@ impl<'a> Frames<'a> {
         }
         Ok(value)
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn installed_body(
-    root: ContentHash,
-    pair: &BodyRef,
-    recipe: &Recipe,
-    budget: &Debit<'_>,
-    prepared: Option<PreparedEvidence<'_>>,
-    supports_tag: &mut impl FnMut(EngineTag) -> bool,
-    seen_tags: &mut [u8; engine::ROW],
-    first_engine_err: &mut Option<AdmissionError>,
-) -> Result<Option<BodySummary>, AdmissionError> {
-    let Some(prepared) = prepared else {
-        return Ok(None);
-    };
-    let Some((abi, requirements)) = prepared.member_abi(pair, budget).map_err(|error| {
-        error.with_limit_context(Some(root), Some(ObjectKind::Body), Some(pair.body.hash))
-    })?
-    else {
-        return Ok(None);
-    };
-    for code in requirements.as_chunks::<2>().0 {
-        check_requirement(
-            engine::Requirement::from_code(u16::from_le_bytes(*code))?,
-            &abi.identity,
-            recipe,
-            budget,
-            supports_tag,
-            seen_tags,
-            first_engine_err,
-        )?;
+    #[allow(clippy::too_many_arguments)]
+    fn installed_body(
+        &mut self,
+        root: ContentHash,
+        pair: &BodyRef,
+        recipe: &Recipe,
+        budget: &Debit<'_>,
+        prepared: Option<PreparedEvidence<'_>>,
+        supports_tag: &mut impl FnMut(EngineTag) -> bool,
+        seen_tags: &mut [u8; engine::ROW],
+        first_engine_err: &mut Option<AdmissionError>,
+    ) -> Result<Option<BodySummary>, AdmissionError> {
+        let Some(prepared) = prepared else {
+            return Ok(None);
+        };
+        if budget.limit_depth() < hirsel_core_ir::decode::NESTING {
+            return Ok(None);
+        }
+        let pair_key = (key(&pair.body), key(&pair.annex));
+        if let Some(hit) = self
+            .previous
+            .and_then(|prior| prior.installed_bodies.get(&pair_key))
+            && prepared.covers_installed_pair(pair)
+        {
+            let ctx = |e: AdmissionError| {
+                e.with_limit_context(Some(root), Some(ObjectKind::Body), Some(pair.body.hash))
+            };
+            budget
+                .charge_members(hit.members_debit)
+                .map_err(|e| ctx(AdmissionError::from(e)))?;
+            budget
+                .charge_slots(hit.slots_debit)
+                .map_err(|e| ctx(AdmissionError::from(e)))?;
+            budget
+                .charge_bytes(hit.bytes_debit)
+                .map_err(|e| ctx(AdmissionError::from(e)))?;
+            for &code in &hit.requirements {
+                check_requirement(
+                    engine::Requirement::from_code(code)?,
+                    &hit.identity,
+                    recipe,
+                    budget,
+                    supports_tag,
+                    seen_tags,
+                    first_engine_err,
+                )?;
+            }
+            self.next.installed_bodies.insert(pair_key, Arc::clone(hit));
+            hirsel_meter::trace::count("admission installed pairs", 1);
+            return Ok(Some(BodySummary {
+                identity: hit.identity.clone(),
+                signature: hit.signature,
+                slots: Arc::clone(&hit.slots),
+                constant_slots: Vec::new(),
+                pack_export: hit.pack_export,
+                has_pack_exports: hit.has_pack_exports,
+                function_count: hit.function_count,
+                has_entry_params: false,
+                has_error_desc: hit.has_error_desc,
+                export_decl: hit.export_decl.clone(),
+                values: Vec::new(),
+            }));
+        }
+        let before = budget.held_bytes();
+        let Some((abi, requirements, members_debit, slots_debit)) =
+            prepared.member_abi(pair, budget).map_err(|error| {
+                error.with_limit_context(Some(root), Some(ObjectKind::Body), Some(pair.body.hash))
+            })?
+        else {
+            return Ok(None);
+        };
+        let bytes_debit = budget.held_bytes().saturating_sub(before);
+        let mut req_codes = if self.previous.is_some() {
+            Vec::with_capacity(requirements.len() / 2)
+        } else {
+            Vec::new()
+        };
+        for code in requirements.as_chunks::<2>().0 {
+            let raw = u16::from_le_bytes(*code);
+            if self.previous.is_some() {
+                req_codes.push(raw);
+            }
+            check_requirement(
+                engine::Requirement::from_code(raw)?,
+                &abi.identity,
+                recipe,
+                budget,
+                supports_tag,
+                seen_tags,
+                first_engine_err,
+            )?;
+        }
+        let slots: Arc<[SlotContract]> = abi.slots.into();
+        if self.previous.is_some() {
+            self.next.installed_bodies.insert(
+                pair_key,
+                Arc::new(CachedInstalledBody {
+                    identity: abi.identity.clone(),
+                    signature: abi.signature,
+                    slots: Arc::clone(&slots),
+                    pack_export: abi.pack_export,
+                    has_pack_exports: abi.has_pack_exports,
+                    function_count: abi.function_count,
+                    has_error_desc: abi.has_error_desc,
+                    export_decl: abi.export_decl.clone(),
+                    requirements: req_codes.into_boxed_slice(),
+                    members_debit,
+                    slots_debit,
+                    bytes_debit,
+                }),
+            );
+        }
+        hirsel_meter::trace::count("admission installed pairs", 1);
+        Ok(Some(BodySummary {
+            identity: abi.identity,
+            signature: abi.signature,
+            slots,
+            constant_slots: Vec::new(),
+            pack_export: abi.pack_export,
+            has_pack_exports: abi.has_pack_exports,
+            function_count: abi.function_count,
+            has_entry_params: false,
+            has_error_desc: abi.has_error_desc,
+            export_decl: abi.export_decl,
+            values: Vec::new(),
+        }))
     }
-    hirsel_meter::trace::count("admission installed pairs", 1);
-    Ok(Some(BodySummary {
-        identity: abi.identity,
-        signature: abi.signature,
-        slots: abi.slots,
-        constant_slots: Vec::new(),
-        pack_export: abi.pack_export,
-        has_pack_exports: abi.has_pack_exports,
-        function_count: abi.function_count,
-        has_entry_params: false,
-        has_error_desc: abi.has_error_desc,
-        export_decl: abi.export_decl,
-        values: Vec::new(),
-    }))
 }
 
 fn check_requirement(
@@ -787,16 +905,31 @@ fn check_requirement(
     Ok(())
 }
 
+fn cap_fx_rows<K: Eq + std::hash::Hash, V>(rows: &mut FxHashMap<K, V>, cap: usize) {
+    if rows.len() > cap {
+        let mut keep = cap;
+        rows.retain(|_, _| {
+            if keep > 0 {
+                keep -= 1;
+                true
+            } else {
+                false
+            }
+        });
+    }
+}
+
 impl DevFrames {
     /// Keep at most [`GENERATION_ROWS`] rows of each
     /// replay table.
     pub(super) fn capped(mut self) -> Self {
-        cap_rows(&mut self.groups, GENERATION_ROWS);
-        cap_rows(&mut self.bodies, GENERATION_ROWS);
-        cap_rows(&mut self.annexes, GENERATION_ROWS);
-        cap_rows(&mut self.values, GENERATION_ROWS);
-        cap_rows(&mut self.packs, GENERATION_ROWS);
-        cap_rows(&mut self.decoded, GENERATION_ROWS);
+        cap_fx_rows(&mut self.groups, GENERATION_ROWS);
+        cap_fx_rows(&mut self.bodies, GENERATION_ROWS);
+        cap_fx_rows(&mut self.annexes, GENERATION_ROWS);
+        cap_fx_rows(&mut self.installed_bodies, GENERATION_ROWS);
+        cap_fx_rows(&mut self.values, GENERATION_ROWS);
+        cap_fx_rows(&mut self.packs, GENERATION_ROWS);
+        cap_fx_rows(&mut self.decoded, GENERATION_ROWS);
         while self.bound.len() > GENERATION_ROWS {
             self.bound.pop_last();
         }

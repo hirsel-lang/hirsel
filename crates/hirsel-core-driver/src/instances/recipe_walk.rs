@@ -182,6 +182,8 @@ pub(crate) struct RecipeWalk {
     pub(crate) verifier: Option<DefPath>,
     /// Sorted by `RecipeEntry::identity` (matches `reached` order).
     pub(crate) entries: Vec<RecipeEntry>,
+    /// O(1) lookup index into `entries`.
+    index: FxHashMap<Identity, u32>,
     /// Flat CSR pool of non-foreign child indices into `entries`.
     children_pool: Vec<u32>,
     /// Sparse map from entry index to its foreign child identities.
@@ -195,10 +197,7 @@ impl RecipeWalk {
     }
 
     pub(crate) fn lookup(&self, key: &Identity) -> Option<u32> {
-        self.entries
-            .binary_search_by(|entry| entry.identity.cmp(key))
-            .ok()
-            .map(|i| i as u32)
+        self.index.get(key).copied()
     }
 
     fn entry_children(&self, entry: &RecipeEntry) -> &[u32] {
@@ -350,11 +349,16 @@ impl RecipeWalk {
             "recipe walk closure bytes",
             closures.compressed_bytes() as u64,
         );
+        let mut index = FxHashMap::with_capacity_and_hasher(entries.len(), Default::default());
+        for (i, entry) in entries.iter().enumerate() {
+            index.insert(entry.identity.clone(), i as u32);
+        }
         Arc::new(Self {
             image,
             store_teardown,
             verifier,
             entries,
+            index,
             children_pool,
             foreign_children,
             closures,

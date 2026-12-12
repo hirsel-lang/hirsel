@@ -2,6 +2,7 @@ use super::{
     AdmissionError, BackendSemantics, BodySummary, Limit, LimitContext, ObjectKey, ObjectKind,
     SlotContract, charge_map, charge_rows, require_object,
 };
+use crate::fast_map::FxHashMap;
 use crate::{PreparedEvidence, foreign_header::Abi};
 use hirsel_core_ids::launch::GrantKind;
 use hirsel_core_ids::{ContentHash, DefPath};
@@ -13,7 +14,8 @@ use hirsel_core_ir::{Callee, Identity, Param, PlaceTy};
 use hirsel_core_layout::{Scalar, Ty};
 use hirsel_pkg::publication_closure::ExactClosure;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 #[path = "activation.rs"]
 mod placement;
@@ -22,7 +24,7 @@ mod projection;
 #[path = "replay.rs"]
 mod replay;
 pub(super) use projection::CheckedGroups;
-use projection::{InternalEdges, acyclic, export_groups};
+use projection::{InternalEdges, acyclic, check_adapter, export_groups};
 
 #[derive(Clone, Copy)]
 struct MemberIndex {
@@ -37,7 +39,7 @@ struct Member {
 
 struct GroupIndex {
     members: Vec<Vec<Member>>,
-    addresses: HashMap<ContentHash, MemberIndex>,
+    addresses: FxHashMap<ContentHash, MemberIndex>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -48,7 +50,7 @@ enum BoundIdentity {
 }
 
 struct ForeignIndex<'a> {
-    addresses: HashMap<ContentHash, usize>,
+    addresses: FxHashMap<ContentHash, usize>,
     functions: Vec<ForeignSlot<'a>>,
 }
 
@@ -63,7 +65,7 @@ struct ForeignSlot<'a> {
 impl<'a> ForeignIndex<'a> {
     fn new(recipe: &'a Recipe, budget: &Debit<'_>) -> Result<Self, AdmissionError> {
         let mut index = Self {
-            addresses: HashMap::new(),
+            addresses: FxHashMap::default(),
             functions: Vec::new(),
         };
         for leaf in &recipe.foreign_modules {
@@ -143,6 +145,7 @@ pub(super) fn check_bindings(
     groups: &[Group],
     group_hashes: &[ContentHash],
     group_is_loose: &[bool],
+    group_addresses: &[Option<Arc<[ContentHash]>>],
     bodies: &[BodySummary],
     semantics: &impl BackendSemantics,
     retained: &Debit<'_>,
@@ -154,7 +157,12 @@ pub(super) fn check_bindings(
 ) -> Result<CheckedGroups, AdmissionError> {
     let scratch = retained.scratch();
     let budget = &scratch;
-    let index = index(recipe, groups, group_hashes, budget)?;
+    let index = index(recipe, groups, group_hashes, group_addresses, budget)?;
+    let group_by_hash: FxHashMap<ContentHash, usize> = group_hashes
+        .iter()
+        .enumerate()
+        .map(|(i, &h)| (h, i))
+        .collect();
     let GroupIndex { members, addresses } = &index;
     let mut main = None;
     let mut previous = None;
@@ -230,7 +238,7 @@ pub(super) fn check_bindings(
     let mut body_reached = vec![false; recipe.bodies.len()];
     let member_count = addresses.len();
     charge_map::<&Identity, BoundIdentity>(budget, member_count)?;
-    let mut identities = HashMap::with_capacity(member_count);
+    let mut identities = FxHashMap::with_capacity_and_hasher(member_count, Default::default());
     for root in roots.iter().chain(&dispatch_roots) {
         if !std::mem::replace(&mut group_reached[root.group], true) {
             if group_is_loose[root.group] {
@@ -256,9 +264,9 @@ pub(super) fn check_bindings(
         if let Some(projection) = prepared.and_then(|p| p.projected(group_hashes[group])) {
             for hash in projection {
                 budget.check()?;
-                let child = group_hashes
-                    .binary_search(&hash)
-                    .map_err(|_| AdmissionError::Missing(hash))?;
+                let child = *group_by_hash
+                    .get(&hash)
+                    .ok_or(AdmissionError::Missing(hash))?;
                 if std::mem::replace(&mut imported[child], true) {
                     continue;
                 }
@@ -581,6 +589,7 @@ pub(super) fn check_bindings(
         &secondary,
         &out,
         group_hashes,
+        &group_by_hash,
         prepared,
         retained,
     )?;
@@ -604,37 +613,6 @@ pub(super) fn check_bindings(
         exports: projections,
         place,
     })
-}
-
-fn check_adapter(
-    adapter_idx: usize,
-    adapter: &BodySummary,
-    export: &Export,
-    load_body: &mut impl FnMut(usize, &Debit<'_>) -> Result<std::sync::Arc<DecodedBody>, AdmissionError>,
-    budget: &Debit<'_>,
-) -> Result<(), AdmissionError> {
-    let body_scratch = budget.scratch();
-    let decoded = load_body(adapter_idx, &body_scratch)?;
-    let module = &decoded.module;
-    let Some(body) = module.functions[0].body.as_ref() else {
-        return Err(AdmissionError::Binding("missing Publish adapter body"));
-    };
-    let member = adapter.slots.iter().find_map(|slot| {
-        (slot.identity == export.identity)
-            .then_some(slot.func)
-            .flatten()
-    });
-    for call in &body.calls {
-        budget.check()?;
-        if let Callee::Direct(function) = call.callee
-            && Some(function) == member
-        {
-            return Ok(());
-        }
-    }
-    Err(AdmissionError::Binding(
-        "Publish adapter does not call its member",
-    ))
 }
 
 fn check_export(
@@ -721,6 +699,7 @@ fn index(
     recipe: &Recipe,
     groups: &[Group],
     group_hashes: &[ContentHash],
+    group_addresses: &[Option<Arc<[ContentHash]>>],
     budget: &Debit<'_>,
 ) -> Result<GroupIndex, AdmissionError> {
     charge_rows::<Vec<Member>>(budget, groups.len())?;
@@ -737,10 +716,17 @@ fn index(
     })?;
     charge_rows::<Member>(budget, count)?;
     charge_map::<ContentHash, MemberIndex>(budget, count)?;
-    let mut addresses = HashMap::with_capacity(count);
+    let body_by_hash: FxHashMap<ContentHash, usize> = recipe
+        .bodies
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.body.hash, i))
+        .collect();
+    let mut addresses = FxHashMap::with_capacity_and_hasher(count, Default::default());
     let mut members = Vec::with_capacity(groups.len());
     for (group, rows) in groups.iter().enumerate() {
         let group_hash = group_hashes[group];
+        let cached_addrs = group_addresses.get(group).and_then(|a| a.as_deref());
         let mut indexed = Vec::with_capacity(rows.members.len());
         for (member, row) in rows.members.iter().enumerate() {
             budget.check()?;
@@ -756,17 +742,16 @@ fn index(
                     },
                 )
             })?;
-            let address = Group::member_address(group_hash, ordinal);
+            let address = cached_addrs
+                .and_then(|addrs| addrs.get(member).copied())
+                .unwrap_or_else(|| Group::member_address(group_hash, ordinal));
             if addresses
                 .insert(address, MemberIndex { group, member })
                 .is_some()
             {
                 return Err(AdmissionError::Binding("duplicate member address"));
             }
-            let body = recipe
-                .bodies
-                .binary_search_by_key(&row.body, |body| body.body.hash)
-                .ok();
+            let body = body_by_hash.get(&row.body).copied();
             indexed.push(Member { address, body });
         }
         members.push(indexed);
@@ -775,7 +760,7 @@ fn index(
 }
 
 fn record_identity<'a>(
-    identities: &mut HashMap<&'a Identity, BoundIdentity>,
+    identities: &mut FxHashMap<&'a Identity, BoundIdentity>,
     identity: &'a Identity,
     target: BoundIdentity,
     conflict: &mut Option<&'a Identity>,
@@ -957,7 +942,7 @@ pub fn send_order(
     // Only the order outlives the walk.
     let work = budget.scratch();
     let loose_hashes: Vec<ContentHash> = recipe.groups.iter().map(|g| g.hash).collect();
-    let GroupIndex { addresses, .. } = index(recipe, groups, &loose_hashes, &work)?;
+    let GroupIndex { addresses, .. } = index(recipe, groups, &loose_hashes, &[], &work)?;
     let count = groups.len();
     charge_rows::<Vec<usize>>(&work, count)?;
     charge_rows::<usize>(&work, count.saturating_mul(2))?;

@@ -4,6 +4,72 @@
 use crate::{ENTRY, FIXUP, HEADER, IMPORT, MAGIC, Malformed, SECTIONS, SLOTS, SPAN};
 use hirsel_core_ids::ContentHash;
 
+#[inline]
+pub(crate) fn is_all_zero(bytes: &[u8]) -> bool {
+    // SAFETY: aligning byte slices to u128 for read-only zero checks is sound.
+    let (prefix, middle, suffix) = unsafe { bytes.align_to::<u128>() };
+    prefix.iter().all(|&b| b == 0)
+        && middle.iter().all(|&w| w == 0)
+        && suffix.iter().all(|&b| b == 0)
+}
+
+pub(crate) fn fixup_bytes(fixup: &crate::Fixup) -> [u8; FIXUP] {
+    let mut buf = [0u8; FIXUP];
+    buf[0..4].copy_from_slice(&fixup.site.to_le_bytes());
+    buf[4] = fixup.kind as u8;
+    buf[5] = fixup.bias;
+    buf[8..16].copy_from_slice(&fixup.addend.to_le_bytes());
+    buf
+}
+
+pub(crate) fn entry_bytes(entry: &crate::Entry) -> [u8; ENTRY] {
+    let mut buf = [0u8; ENTRY];
+    buf[0..32].copy_from_slice(&entry.identity.0);
+    buf[32..64].copy_from_slice(&entry.signature.0);
+    buf[64..68].copy_from_slice(&entry.text.to_le_bytes());
+    buf[68..72].copy_from_slice(&entry.descriptor.to_le_bytes());
+    buf[72..76].copy_from_slice(&u32::from(entry.waits).to_le_bytes());
+    buf[76..80].copy_from_slice(&(entry.role as u32).to_le_bytes());
+    buf
+}
+
+pub(crate) fn copy_overlap(
+    dst: &mut [u8],
+    b_start: usize,
+    b_end: usize,
+    rec_start: usize,
+    rec: &[u8],
+) {
+    let rec_end = rec_start + rec.len();
+    if rec_end <= b_start || rec_start >= b_end {
+        return;
+    }
+    let lo = rec_start.max(b_start);
+    let hi = rec_end.min(b_end);
+    dst[lo - b_start..hi - b_start].copy_from_slice(&rec[lo - rec_start..hi - rec_start]);
+}
+
+pub(crate) fn partition_ranges(
+    len: usize,
+    parts: usize,
+    at: impl Fn(usize) -> usize,
+) -> Result<Vec<std::ops::Range<usize>>, &'static str> {
+    let mut out = Vec::with_capacity(parts);
+    let mut cur = 0usize;
+    for p in 0..parts {
+        let start = cur;
+        let limit = (p + 1) * BLOCK;
+        while cur < len && at(cur) < limit {
+            cur += 1;
+        }
+        out.push(start..cur);
+    }
+    if cur != len {
+        return Err("a record lies outside its band");
+    }
+    Ok(out)
+}
+
 /// The unit of the block table, and of the band blocks that partition fixups, spans
 /// and names.
 pub const BLOCK: usize = 1 << 16;

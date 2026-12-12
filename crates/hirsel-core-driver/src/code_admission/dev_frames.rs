@@ -5,6 +5,7 @@ use super::*;
 pub struct DevFrames {
     compiler: Option<CompilerIdentity>,
     frames: hirsel_code_admission::DevFrames,
+    prepared: Option<super::prepared::CachedPrepared>,
 }
 
 impl DevFrames {
@@ -18,7 +19,7 @@ impl DevFrames {
         limits: &super::AdmissionLimits,
     ) -> Result<VerifiedRelease, AdmissionError> {
         self.checked_by(compiler);
-        let verified = super::prepared::admit_local_with_verifier::<false>(
+        let verified = super::prepared::admit_local_with_verifier_cached::<false>(
             store,
             root,
             limits,
@@ -29,6 +30,7 @@ impl DevFrames {
                 reread: !store.is_cache(),
                 hold: false,
             },
+            Some(&mut self.prepared),
         );
         self.compiler = Some(compiler);
         verified
@@ -51,7 +53,7 @@ impl DevFrames {
         root: ContentHash,
     ) -> Result<VerifiedRelease, AdmissionError> {
         self.checked_by(compiler);
-        let verified = super::prepared::admit_local_with_verifier::<true>(
+        let verified = super::prepared::admit_local_with_verifier_cached::<true>(
             store,
             root,
             &limits::local_admission_limits(),
@@ -62,6 +64,7 @@ impl DevFrames {
                 reread: !store.is_cache(),
                 hold: true,
             },
+            Some(&mut self.prepared),
         );
         self.compiler = Some(compiler);
         verified

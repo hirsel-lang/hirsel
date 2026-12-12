@@ -97,6 +97,17 @@ impl ModulePlacement {
         binding: &Placement,
         install: &hirsel_core_ids::DefPath,
     ) -> Self {
+        let entries: Vec<_> = module.entries().collect();
+        let imports: Vec<_> = module.imports().collect();
+        Self::place_from_parts(&imports, &entries, binding, install)
+    }
+
+    pub(crate) fn place_from_parts(
+        imports: &[u32],
+        entries: &[hirsel_mod::Entry],
+        binding: &Placement,
+        install: &hirsel_core_ids::DefPath,
+    ) -> Self {
         let mut roots: Vec<_> = [
             ("registration", &binding.registration.identity),
             ("serving_factory", &binding.factory.identity),
@@ -112,8 +123,8 @@ impl ModulePlacement {
             (hirsel_mod::EntryRole::ClassInstall, "class_install"),
             (hirsel_mod::EntryRole::Prepare, "prepare"),
         ] {
-            let entry = module
-                .entries()
+            let entry = entries
+                .iter()
                 .find(|row| row.role == role)
                 .expect("parsed Place");
             roots.push(Root {
@@ -122,19 +133,25 @@ impl ModulePlacement {
                 role: label,
             });
         }
-        Self::new(roots, module)
+        Self::from_imports(roots, imports)
     }
 
     /// The host binds runtime rows after the PACK-7 check.
     fn new(roots: Vec<Root>, module: &Module<'_>) -> Self {
+        let imports: Vec<u32> = module.imports().collect();
+        Self::from_imports(roots, &imports)
+    }
+
+    fn from_imports(roots: Vec<Root>, imports: &[u32]) -> Self {
         let pools = [
             ("pure", Mask::PURE, false),
             ("provider", Mask::PROVIDER, false),
             ("serving", Mask::PROVIDER, true),
         ]
         .map(|(pool, mask, serving)| {
-            let imports: Vec<_> = module
-                .imports()
+            let imports: Vec<_> = imports
+                .iter()
+                .copied()
                 .filter(|&row| !mask.admits_row(row, serving))
                 .map(|row| {
                     let (symbol, class) = ROWS[row as usize];

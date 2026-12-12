@@ -4,9 +4,10 @@ use super::*;
 use crate::native::module::activation;
 use hirsel_core_ir::extent::{ViewContracts, ViewUses};
 use hirsel_native_link::module_link::{Binding, Layout, LinkMember};
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use place_objects::{Member, PlaceMember};
-type Definitions = BTreeMap<ContentHash, Member>;
+type Definitions = Arc<[(ContentHash, Member)]>;
 type PlaceDefinitions = BTreeMap<ContentHash, PlaceMember>;
 type Unit = crate::code_admission::AssemblyUnit<crate::code_admission::AdmittedModule>;
 
@@ -69,17 +70,29 @@ fn held_place(definitions: BTreeMap<ContentHash, place_objects::Held>) -> PlaceD
 
 #[derive(Clone)]
 struct Product {
+    body: ContentHash,
     annex: ContentHash,
+    optimized: bool,
+    builtins: Arc<[u32]>,
+    values: Arc<[(DefPath, Arc<hirsel_core_ir::StaticValue>)]>,
     member: Member,
     sites: Arc<binding::Bound>,
     definitions: Definitions,
 }
 
+enum UnitDefs {
+    Retained(Definitions),
+    Fresh(PlaceDefinitions),
+}
+
 struct UnitProduct {
+    body: ContentHash,
     annex: ContentHash,
+    builtins: Arc<[u32]>,
+    values: Arc<[(DefPath, Arc<hirsel_core_ir::StaticValue>)]>,
     member: PlaceMember,
     sites: Arc<binding::Bound>,
-    definitions: PlaceDefinitions,
+    definitions: UnitDefs,
 }
 
 /// What a unit's body decides alone. An equal body hash decodes to an equal
@@ -110,15 +123,16 @@ type Contracts = (Vec<(Identity, ContentHash)>, Arc<ViewContracts>);
 #[derive(Default)]
 pub struct PlaceLink {
     pub(super) admission: crate::code_admission::DevFrames,
-    units: BTreeMap<ContentHash, Product>,
-    shapes: BTreeMap<ContentHash, ContentHash>,
-    facts: BTreeMap<ContentHash, Arc<Facts>>,
+    units: FxHashMap<ContentHash, Product>,
+    by_pair: FxHashMap<(ContentHash, ContentHash), ContentHash>,
+    shapes: FxHashMap<ContentHash, ContentHash>,
+    facts: FxHashMap<ContentHash, Arc<Facts>>,
     contracts: Option<Contracts>,
-    support: BTreeMap<ContentHash, Member>,
+    support: FxHashMap<ContentHash, Member>,
     pub(super) sources: Option<ProjectionSources>,
     revisions: Option<(super::place_revisions::Carriers, Member)>,
     cleanup_environment: Option<ContentHash>,
-    definitions: BTreeMap<(bool, ContentHash), Member>,
+    definitions: FxHashMap<(bool, ContentHash), Member>,
     pub(super) layout: Layout,
     /// Retained block digests and Merkle tree from the last written Place module.
     pub(super) written: Option<hirsel_mod::WriteState>,
@@ -230,12 +244,13 @@ impl ProjectionSources {
 #[derive(Default)]
 pub(super) struct Members {
     retain: bool,
-    units: BTreeMap<ContentHash, Product>,
-    shapes: BTreeMap<ContentHash, ContentHash>,
-    facts: BTreeMap<ContentHash, Arc<Facts>>,
+    units: FxHashMap<ContentHash, Product>,
+    by_pair: FxHashMap<(ContentHash, ContentHash), ContentHash>,
+    shapes: FxHashMap<ContentHash, ContentHash>,
+    facts: FxHashMap<ContentHash, Arc<Facts>>,
     contracts: Option<Contracts>,
-    support: BTreeMap<ContentHash, Member>,
-    definitions: BTreeMap<(bool, ContentHash), Member>,
+    support: FxHashMap<ContentHash, Member>,
+    definitions: FxHashMap<(bool, ContentHash), Member>,
     pub(super) glue: PlaceDefinitions,
     pub(super) emitted: usize,
     pub(super) reads: Reads,
@@ -325,13 +340,14 @@ impl Members {
         prior: Option<&PlaceLink>,
         units: &BTreeMap<Identity, Unit>,
     ) -> Result<Vec<Arc<Facts>>, NativeStop> {
-        let mut by_hash: BTreeMap<ContentHash, Arc<Facts>> = BTreeMap::new();
+        let mut by_hash: FxHashMap<ContentHash, Arc<Facts>> =
+            FxHashMap::with_capacity_and_hasher(units.len(), Default::default());
         let mut misses: Vec<(
             Option<u32>,
             ContentHash,
             &crate::code_admission::AdmittedModule,
         )> = Vec::new();
-        let mut seen_miss: BTreeSet<ContentHash> = BTreeSet::new();
+        let mut seen_miss: FxHashSet<ContentHash> = FxHashSet::default();
         for unit in units.values() {
             let hash = unit.code.body.hash;
             if by_hash.contains_key(&hash) || seen_miss.contains(&hash) {
@@ -402,13 +418,20 @@ impl Members {
         (store, published): (&Store, Option<&crate::code_admission::BodySource>),
         mut units: Vec<(usize, Identity, Unit, &Facts)>,
         options: &NativeOptions,
-        contracts: &ViewContracts,
+        contracts: &Arc<ViewContracts>,
     ) -> Result<Vec<(Identity, PlaceMember, Arc<binding::Bound>)>, NativeStop> {
         if options.backend == Backend::Llvm {
             return Err(NativeStop::Entry(
                 "LLVM Place modules assemble through partitioned release emission".into(),
             ));
         }
+        let fast_prior = prior.filter(|link| {
+            link.cleanup_environment == Some(environment)
+                && link
+                    .contracts
+                    .as_ref()
+                    .is_some_and(|(_, c)| Arc::ptr_eq(c, contracts))
+        });
         let cleanups = place_objects::Cleanups::new(
             self.retain,
             prior
@@ -424,11 +447,42 @@ impl Members {
         units.sort_unstable_by_key(|(index, _, unit, _)| (unit.code.pack, *index));
         let mut misses = Vec::new();
         for (index, identity, unit, facts) in units {
+            let body = unit.code.body.hash;
+            let annex = unit.code.annex.hash;
+            let optimized = crate::native::options::optimized(options, &identity);
+            if let Some(link) = fast_prior
+                && let Some(&key) = link.by_pair.get(&(body, annex))
+                && let Some(hit) = link.units.get(&key)
+                && hit.annex == annex
+                && hit.optimized == optimized
+                && *hit.builtins == *unit.builtins
+                && *hit.values == *unit.values
+            {
+                if self.retain
+                    && let Some(&shape) = link.shapes.get(&annex)
+                {
+                    self.shapes.insert(annex, shape);
+                }
+                placed[index] = Some((
+                    identity,
+                    key,
+                    optimized,
+                    Some(UnitProduct {
+                        body,
+                        annex,
+                        builtins: Arc::clone(&hit.builtins),
+                        values: Arc::clone(&hit.values),
+                        member: PlaceMember::Loaded(hit.member.clone()),
+                        sites: hit.sites.clone(),
+                        definitions: UnitDefs::Retained(Arc::clone(&hit.definitions)),
+                    }),
+                ));
+                continue;
+            }
             // The annex binds unit-local site ordinals. Their final locations
             // and all transitive revision words are supplied by this recipe's
             // support.
             let imports = contracts.bind(&facts.uses);
-            let annex = unit.code.annex.hash;
             let shape = match prior.and_then(|p| p.shapes.get(&annex)) {
                 Some(shape) => *shape,
                 None => binding::emission_shape(&unit.annex)?,
@@ -440,43 +494,46 @@ impl Members {
                 "hirsel.place-unit.v3",
                 &(
                     environment,
-                    unit.code.body.hash,
+                    body,
                     shape,
                     &unit.builtins,
                     &unit.values,
                     &imports,
                 ),
             )?;
-            let optimized = crate::native::options::optimized(options, &identity);
             let product = match prior.and_then(|p| p.units.get(&key)) {
                 Some(hit) if hit.annex == annex => Some(UnitProduct {
+                    body,
                     annex,
+                    builtins: Arc::clone(&hit.builtins),
+                    values: Arc::clone(&hit.values),
                     member: PlaceMember::Loaded(hit.member.clone()),
                     sites: hit.sites.clone(),
-                    definitions: hit
-                        .definitions
-                        .iter()
-                        .map(|(&h, m)| (h, PlaceMember::Loaded(m.clone())))
-                        .collect(),
+                    definitions: UnitDefs::Retained(Arc::clone(&hit.definitions)),
                 }),
                 Some(hit) => Some(UnitProduct {
+                    body,
                     annex,
+                    builtins: Arc::clone(&hit.builtins),
+                    values: Arc::clone(&hit.values),
                     member: PlaceMember::Loaded(hit.member.clone()),
                     sites: Arc::new(hit.sites.at(&unit.annex)),
-                    definitions: hit
-                        .definitions
-                        .iter()
-                        .map(|(&h, m)| (h, PlaceMember::Loaded(m.clone())))
-                        .collect(),
+                    definitions: UnitDefs::Retained(Arc::clone(&hit.definitions)),
                 }),
                 None => place_objects::read(&cleanups, key, optimized)?.map(|stored| UnitProduct {
+                    body,
                     annex,
+                    builtins: unit.builtins.clone().into(),
+                    values: unit.values.clone().into(),
                     member: stored.member,
                     sites: Arc::new(binding::Bound::with(&unit.annex, stored.anchored)),
-                    definitions: held_place(stored.definitions),
+                    definitions: UnitDefs::Fresh(held_place(stored.definitions)),
                 }),
             };
             if product.is_none() {
+                let builtins: Arc<[u32]> = unit.builtins.clone().into();
+                let values_arc: Arc<[(DefPath, Arc<hirsel_core_ir::StaticValue>)]> =
+                    unit.values.clone().into();
                 let pending = match published {
                     Some(source)
                         if !self.retain
@@ -491,11 +548,20 @@ impl Members {
                     }
                     _ => PendingUnit::Decoded(Box::new(unit)),
                 };
-                misses.push((index, key, optimized, identity.clone(), pending, imports));
+                misses.push((
+                    index,
+                    key,
+                    optimized,
+                    identity.clone(),
+                    pending,
+                    imports,
+                    builtins,
+                    values_arc,
+                ));
             }
             placed[index] = Some((identity, key, optimized, product));
         }
-        misses.sort_by_key(|(_, _, _, _, pending, _)| pending.pack());
+        misses.sort_by_key(|(_, _, _, _, pending, _, _, _)| pending.pack());
         if let Some(source) = published {
             source.clear_pack_cache();
             crate::working_sets::release_unused_pages();
@@ -505,7 +571,7 @@ impl Members {
         // per worker.
         let emitted = hirsel_guard::in_order(
             misses,
-            |(index, key, optimized, identity, pending, imports)| {
+            |(index, key, optimized, identity, pending, imports, builtins, values)| {
                 let _phase = crate::meter::trace::span("Place unit emit");
                 let mut required = place_objects::Required::new(&cleanups, optimized);
                 let (mut module, annex, code) = pending.into_parts()?;
@@ -555,10 +621,13 @@ impl Members {
                     crate::working_sets::release_unused_pages();
                 }
                 let product = UnitProduct {
+                    body: code.body.hash,
                     annex: code.annex.hash,
+                    builtins,
+                    values,
                     member,
                     sites: Arc::new(sites),
-                    definitions: held_place(required.definitions),
+                    definitions: UnitDefs::Fresh(held_place(required.definitions)),
                 };
                 Ok::<_, NativeStop>((index, product))
             },
@@ -585,37 +654,70 @@ impl Members {
             let product = product.expect("every miss was emitted");
             if self.retain {
                 let loaded = product.member.into_loaded(store, &self.reads)?;
-                let mut retained_defs = Definitions::new();
-                for (hash, definition) in product.definitions {
-                    use std::collections::btree_map::Entry;
-                    let member = match self.definitions.entry((optimized, hash)) {
-                        Entry::Occupied(entry) => entry.get().clone(),
-                        Entry::Vacant(entry) => entry
-                            .insert(definition.into_loaded(store, &self.reads)?)
-                            .clone(),
-                    };
-                    self.glue
-                        .entry(hash)
-                        .or_insert_with(|| PlaceMember::Loaded(member.clone()));
-                    retained_defs.insert(hash, member);
-                }
+                let retained_defs: Definitions = match product.definitions {
+                    UnitDefs::Retained(defs) => {
+                        for (hash, member) in defs.iter() {
+                            self.definitions
+                                .entry((optimized, *hash))
+                                .or_insert_with(|| member.clone());
+                            self.glue
+                                .entry(*hash)
+                                .or_insert_with(|| PlaceMember::Loaded(member.clone()));
+                        }
+                        defs
+                    }
+                    UnitDefs::Fresh(defs) => {
+                        let mut vec = Vec::with_capacity(defs.len());
+                        for (hash, definition) in defs {
+                            let member = match self.definitions.entry((optimized, hash)) {
+                                std::collections::hash_map::Entry::Occupied(entry) => {
+                                    entry.get().clone()
+                                }
+                                std::collections::hash_map::Entry::Vacant(entry) => entry
+                                    .insert(definition.into_loaded(store, &self.reads)?)
+                                    .clone(),
+                            };
+                            self.glue
+                                .entry(hash)
+                                .or_insert_with(|| PlaceMember::Loaded(member.clone()));
+                            vec.push((hash, member));
+                        }
+                        vec.into()
+                    }
+                };
                 members.push((
                     identity,
                     PlaceMember::Loaded(loaded.clone()),
                     product.sites.clone(),
                 ));
+                self.by_pair.insert((product.body, product.annex), key);
                 self.units.insert(
                     key,
                     Product {
+                        body: product.body,
                         annex: product.annex,
+                        optimized,
+                        builtins: product.builtins,
+                        values: product.values,
                         member: loaded,
                         sites: product.sites,
                         definitions: retained_defs,
                     },
                 );
             } else {
-                for (hash, definition) in product.definitions {
-                    self.glue.entry(hash).or_insert(definition);
+                match product.definitions {
+                    UnitDefs::Retained(defs) => {
+                        for (hash, member) in defs.iter() {
+                            self.glue
+                                .entry(*hash)
+                                .or_insert_with(|| PlaceMember::Loaded(member.clone()));
+                        }
+                    }
+                    UnitDefs::Fresh(defs) => {
+                        for (hash, definition) in defs {
+                            self.glue.entry(hash).or_insert(definition);
+                        }
+                    }
                 }
                 members.push((identity, product.member, product.sites));
             }
@@ -688,15 +790,30 @@ impl Members {
     }
 
     pub(super) fn retain(mut self, next: &mut PlaceLink, environment: ContentHash) {
-        use crate::working_sets::{GENERATION_ROWS, cap_rows};
-        cap_rows(&mut self.definitions, GENERATION_ROWS);
-        cap_rows(&mut self.units, GENERATION_ROWS);
-        cap_rows(&mut self.shapes, GENERATION_ROWS);
-        cap_rows(&mut self.facts, GENERATION_ROWS);
-        cap_rows(&mut self.support, GENERATION_ROWS);
+        use crate::working_sets::GENERATION_ROWS;
+        fn cap_fx<K: Eq + std::hash::Hash, V>(rows: &mut FxHashMap<K, V>, cap: usize) {
+            if rows.len() > cap {
+                let mut keep = cap;
+                rows.retain(|_, _| {
+                    if keep > 0 {
+                        keep -= 1;
+                        true
+                    } else {
+                        false
+                    }
+                });
+            }
+        }
+        cap_fx(&mut self.definitions, GENERATION_ROWS);
+        cap_fx(&mut self.units, GENERATION_ROWS);
+        self.by_pair.retain(|_, key| self.units.contains_key(key));
+        cap_fx(&mut self.shapes, GENERATION_ROWS);
+        cap_fx(&mut self.facts, GENERATION_ROWS);
+        cap_fx(&mut self.support, GENERATION_ROWS);
         next.cleanup_environment = Some(environment);
         next.definitions = self.definitions;
         next.units = self.units;
+        next.by_pair = self.by_pair;
         next.shapes = self.shapes;
         next.facts = self.facts;
         next.contracts = self.contracts;

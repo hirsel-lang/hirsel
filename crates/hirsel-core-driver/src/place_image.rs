@@ -8,7 +8,6 @@ use hirsel_native_link::module_link;
 
 #[path = "place_image/cold.rs"]
 mod cold;
-use crate::read_only_map::ReadOnlyMap;
 use cold::{ColdBytes, ColdInput, PlaceInputs};
 
 #[path = "place_image/class_install.rs"]
@@ -389,7 +388,6 @@ fn assemble_place_closure(
         &launch,
         &options,
     )?;
-    let error = |msg: String| NativeStop::Link(format!("Place module: {msg}"));
     let private_plan = |id: &Identity, abi| {
         crate::native_entry::Plan::new(
             id.symbol(),
@@ -733,7 +731,9 @@ fn assemble_place_closure(
         NativeStop::Module(reason)
     };
     let phase = crate::meter::trace::span("Place link and encode");
-    let linked = if use_retained && retained.is_some() {
+    let (file, identity, write_error, placement_summary) = if use_retained
+        && let Some(link) = retained.as_deref_mut()
+    {
         let mut inputs = vec![carriers, symbols, wrapper];
         if let Some(baseline) = baseline {
             inputs.push(baseline);
@@ -760,17 +760,52 @@ fn assemble_place_closure(
         if let Some(probe) = &memory {
             probe.sample("link", 0, 0);
         }
-        let linked = module_link::link_members(
+        module_link::link_members_in_place(
             header,
             &inputs,
             &link_roots,
             sites,
             Some(table),
-            retained.as_deref_mut().map(|r| &mut r.layout),
+            &mut link.layout,
         )
         .map_err(map_link_err)?;
         drop(inputs);
-        linked
+        let linked = link.layout.image().expect("retained link holds image");
+        crate::native::placement::check_serving_pack7_imports(&linked.imports)?;
+        let placement_summary = crate::native::placement::ModulePlacement::place_from_parts(
+            &linked.imports,
+            &linked.entries,
+            placement,
+            &main.definition,
+        );
+        let opened = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&options.output);
+        let (file, identity, write_error) = match opened {
+            Ok(mut file) => {
+                let dirty = link.layout.dirty();
+                let out = linked.write_and_digest_over_ref(&mut file, &mut link.written, dirty);
+                if let (Ok(_), Some(state)) = (&out, &link.written) {
+                    link.layout.record_written(state.id());
+                }
+                match out {
+                    Ok(written) => (Some(file), written.digest, None),
+                    Err(error) => {
+                        drop(file);
+                        let _ = std::fs::remove_file(&options.output);
+                        (None, ContentHash::default(), Some(error))
+                    }
+                }
+            }
+            Err(error) => {
+                let identity = hirsel_mod::digest(&linked.encode_ref());
+                (None, identity, Some(error))
+            }
+        };
+        (file, identity, write_error, placement_summary)
     } else {
         let mut cold_inputs = vec![
             ColdInput::Raw(carriers.raw_bytes(), true),
@@ -845,42 +880,34 @@ fn assemble_place_closure(
         .map_err(map_link_err)?;
         drop(cold_inputs);
         crate::working_sets::release_unused_pages();
-        linked
-    };
-    crate::native::placement::check_serving_pack7_imports(&linked.imports)?;
-    let opened = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&options.output);
-    let (file, identity, write_error) = match opened {
-        // Over the module the last build left, only the blocks that changed are hashed and stored.
-        Ok(mut file) => {
-            let result = if use_retained && let Some(link) = retained.as_deref_mut() {
-                let dirty = link.layout.dirty().cloned();
-                let out =
-                    linked.write_and_digest_over(&mut file, &mut link.written, dirty.as_ref());
-                if let (Ok(_), Some(state)) = (&out, &link.written) {
-                    link.layout.record_written(state.id());
-                }
-                out
-            } else {
-                linked.write_and_digest(&mut file)
-            };
-            match result {
+        crate::native::placement::check_serving_pack7_imports(&linked.imports)?;
+        let placement_summary = crate::native::placement::ModulePlacement::place_from_parts(
+            &linked.imports,
+            &linked.entries,
+            placement,
+            &main.definition,
+        );
+        let opened = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&options.output);
+        let (file, identity, write_error) = match opened {
+            Ok(mut file) => match linked.write_and_digest(&mut file) {
                 Ok(written) => (Some(file), written.digest, None),
                 Err(error) => {
                     drop(file);
                     let _ = std::fs::remove_file(&options.output);
                     (None, ContentHash::default(), Some(error))
                 }
+            },
+            Err(error) => {
+                let identity = hirsel_mod::digest(&linked.encode());
+                (None, identity, Some(error))
             }
-        }
-        Err(error) => {
-            let identity = hirsel_mod::digest(&linked.encode());
-            (None, identity, Some(error))
-        }
+        };
+        (file, identity, write_error, placement_summary)
     };
     if retained.is_none() {
         crate::working_sets::release_unused_pages();
@@ -892,31 +919,8 @@ fn assemble_place_closure(
         crate::meter::trace::mark(reason);
     }
     let summary = if let Some(file) = file {
-        let phase = crate::meter::trace::span("Place parse and digest");
-        let mapped = ReadOnlyMap::open(&file).map_err(|e| {
-            let _ = std::fs::remove_file(&options.output);
-            error(e.to_string())
-        })?;
-        let parsed = hirsel_mod::Module::parse(mapped.bytes())
-            .map_err(|e| error(format!("{e:?}")))
-            .and_then(|module| {
-                crate::native::placement::check_serving_pack7(&module)?;
-                Ok(crate::native::placement::ModulePlacement::place(
-                    &module,
-                    placement,
-                    &main.definition,
-                ))
-            });
-        drop(mapped);
         drop(file);
-        drop(phase);
-        match parsed {
-            Ok(summary) => Some(summary),
-            Err(stop) => {
-                let _ = std::fs::remove_file(&options.output);
-                return Err(stop);
-            }
-        }
+        Some(placement_summary)
     } else {
         None
     };

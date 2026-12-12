@@ -663,7 +663,7 @@ impl CheckProduct {
         let installed =
             crate::installation::Installed::discover(&hirsel_host_tools::compiler_executable()?)?;
         let mut prepared = Vec::new();
-        let mut covered_by_prepared = BTreeSet::new();
+        let mut covered_by_prepared: rustc_hash::FxHashSet<ContentHash> = Default::default();
         if let Some(installed) = installed {
             let mut candidates = Vec::new();
             if let Some(image) = self.prepared_image
@@ -697,10 +697,16 @@ impl CheckProduct {
                             installed_groups.push(hash);
                         }
                     }
-                    for hash in installed_groups {
+                    let existing = store.republish_groups_batch(&installed_groups)?;
+                    for (hash, present_len) in installed_groups.into_iter().zip(existing) {
                         let group = inline_groups.remove(&hash).expect("selected group");
-                        let bytes = group.to_group().encode();
-                        let object = store.put_addressed(ObjectKind::Group, hash, &bytes)?;
+                        let object = match present_len {
+                            Some(len) => ObjectRef { hash, len },
+                            None => {
+                                let bytes = group.to_group().encode();
+                                store.put_addressed(ObjectKind::Group, hash, &bytes)?
+                            }
+                        };
                         groups.insert(hash, object);
                     }
                     prepared.push(digest);
@@ -741,26 +747,38 @@ impl CheckProduct {
             ))
         };
         let mut to_pack = Vec::new();
+        let mut covered_list = Vec::with_capacity(covered_by_prepared.len());
+        let mut covered_bodies = Vec::with_capacity(covered_by_prepared.len());
+        let mut covered_annexes = Vec::with_capacity(covered_by_prepared.len());
         for (&hash, pair) in &bodies {
             let covered = covered_by_prepared.contains(&hash);
             let payload = raw_bodies.remove(&hash);
             if covered {
-                let body_present = store.republish(ObjectKind::Body, pair.body)?;
-                let annex_present = store.republish(ObjectKind::Annex, pair.annex)?;
-                if !body_present || !annex_present {
-                    let (body, annex) = match payload {
-                        Some(payload) => payload,
-                        None => load_missing(pair.body, pair.annex)?,
-                    };
-                    if !body_present {
-                        store.put_shared(ObjectKind::Body, hash, &body.shared())?;
-                    }
-                    if !annex_present {
-                        store.put(ObjectKind::Annex, &annex)?;
-                    }
-                }
+                covered_bodies.push(pair.body);
+                covered_annexes.push(pair.annex);
+                covered_list.push((hash, *pair, payload));
             } else {
                 to_pack.push((pair.body, pair.annex, payload));
+            }
+        }
+        let body_present = store.republish_batch(ObjectKind::Body, &covered_bodies)?;
+        let annex_present = store.republish_batch(ObjectKind::Annex, &covered_annexes)?;
+        for (((hash, pair, payload), body_ok), annex_ok) in covered_list
+            .into_iter()
+            .zip(body_present)
+            .zip(annex_present)
+        {
+            if !body_ok || !annex_ok {
+                let (body, annex) = match payload {
+                    Some(payload) => payload,
+                    None => load_missing(pair.body, pair.annex)?,
+                };
+                if !body_ok {
+                    store.put_shared(ObjectKind::Body, hash, &body.shared())?;
+                }
+                if !annex_ok {
+                    store.put(ObjectKind::Annex, &annex)?;
+                }
             }
         }
         drop(pack_phase);

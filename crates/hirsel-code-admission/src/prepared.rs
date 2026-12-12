@@ -82,6 +82,10 @@ impl PreparedIndex {
         self.contains(ObjectKind::Body, body.body.hash)
     }
 
+    pub fn index_len(&self) -> usize {
+        self.index.len()
+    }
+
     pub fn contains(&self, kind: ObjectKind, hash: ContentHash) -> bool {
         let rows = match kind {
             ObjectKind::Group => &self.index[56..self.body_offset],
@@ -97,6 +101,17 @@ impl PreparedIndex {
 pub struct PreparedEvidence<'a>(pub &'a [PreparedIndex]);
 
 impl<'a> PreparedEvidence<'a> {
+    pub(crate) fn contains(self, kind: ObjectKind, hash: ContentHash) -> bool {
+        self.0.iter().any(|library| library.contains(kind, hash))
+    }
+
+    pub(crate) fn covers_installed_pair(self, pair: &BodyRef) -> bool {
+        self.0
+            .iter()
+            .find_map(|library| library.pair_abi(pair))
+            .is_some_and(|bytes| bytes[0] == 0)
+    }
+
     pub(crate) fn projected(
         self,
         group: ContentHash,
@@ -108,7 +123,7 @@ impl<'a> PreparedEvidence<'a> {
         self,
         pair: &BodyRef,
         budget: &Debit<'_>,
-    ) -> Result<Option<(MemberAbi, &'a [u8])>, AdmissionError> {
+    ) -> Result<Option<(MemberAbi, &'a [u8], usize, usize)>, AdmissionError> {
         if budget.limit_depth() < NESTING {
             return Ok(None);
         }
@@ -121,11 +136,18 @@ impl<'a> PreparedEvidence<'a> {
         let bytes = &bytes[1..];
         let counts = bytes[..16].as_chunks::<8>().0;
         let limit = |_| AdmissionError::Binding("prepared member debit");
-        budget.charge_members(usize::try_from(u64::from_le_bytes(counts[0])).map_err(limit)?)?;
-        budget.charge_slots(usize::try_from(u64::from_le_bytes(counts[1])).map_err(limit)?)?;
+        let members = usize::try_from(u64::from_le_bytes(counts[0])).map_err(limit)?;
+        let slots = usize::try_from(u64::from_le_bytes(counts[1])).map_err(limit)?;
+        budget.charge_members(members)?;
+        budget.charge_slots(slots)?;
         let count = u16::from_le_bytes(bytes[16..18].try_into().unwrap()) as usize;
         let (requirements, abi) = bytes[18..].split_at(count * 2);
-        Ok(Some((MemberAbi::decode(abi, budget)?, requirements)))
+        Ok(Some((
+            MemberAbi::decode(abi, budget)?,
+            requirements,
+            members,
+            slots,
+        )))
     }
 }
 

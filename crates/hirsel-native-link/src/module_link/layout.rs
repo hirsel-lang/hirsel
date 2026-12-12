@@ -44,16 +44,16 @@ impl hirsel_mod::TextBand for Text {
         }
     }
 
-    fn write_to(self, out: &mut impl Write) -> io::Result<()> {
-        match self.0 {
-            TextStorage::Owned(bytes) => out.write_all(&bytes),
+    fn write_to(&self, out: &mut impl Write) -> io::Result<()> {
+        match &self.0 {
+            TextStorage::Owned(bytes) => out.write_all(bytes),
             TextStorage::Shared { base, patches } => {
                 let mut scratch = vec![0; base.len.min(hirsel_mod::BLOCK)];
                 for start in (0..base.len).step_by(hirsel_mod::BLOCK) {
                     let len = scratch.len().min(base.len - start);
                     let block = &mut scratch[..len];
                     base.copy_range(start, block);
-                    patch_range(&patches, start, block);
+                    patch_range(patches, start, block);
                     out.write_all(block)?;
                 }
                 Ok(())
@@ -175,6 +175,92 @@ impl Layout {
         self.last_dirty.as_ref()
     }
 
+    /// Borrow the linked image held by this layout after [`super::link_members_in_place`].
+    pub fn image(&self) -> Option<&Image<Text>> {
+        self.linked.as_ref().map(|linked| &linked.image)
+    }
+
+    pub(super) fn finish_edit(
+        &mut self,
+        edit_dirty: EditDirty,
+        sites: Vec<u8>,
+        binding: Option<Binding>,
+        activation_root: bool,
+    ) -> Result<(), String> {
+        let linked = self.linked.as_mut().expect("edited retained link");
+        let (pre_bind_data, pre_bind_df) =
+            (linked.image.data.len(), linked.image.data_fixups.len());
+        linked.snapshot_for_bindings();
+        linked.image.sites = sites;
+        finish_bindings(&mut linked.image, activation_root, binding)?;
+        let image_ptr: *const Image<Text> = &linked.image;
+        // SAFETY: `record_edit_dirty` only reads `image` and mutates disjoint fields of `self`.
+        self.record_edit_dirty(
+            edit_dirty,
+            pre_bind_data,
+            pre_bind_df,
+            unsafe { &*image_ptr },
+            activation_root,
+        );
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn finalize_full_link(
+        mut self,
+        roots: &[Root<'_>],
+        image: Image<Text>,
+        at: Placement,
+        applied: FxHashMap<Part, Applied>,
+        names: Names,
+        reuse_meta: reuse::ReuseMeta,
+        refused: Option<&'static str>,
+        reused_count: usize,
+        relocated_count: usize,
+        sites: Vec<u8>,
+        activation: bool,
+        binding: Option<Binding>,
+        reuse_dirty: Option<reuse::ReuseDirty>,
+    ) -> Result<Self, String> {
+        self.refused = refused;
+        self.reused_sections = reused_count;
+        self.relocated_sections = relocated_count;
+        self.remember_owned(roots, image, at, applied, names, reuse_meta);
+        let linked = self.linked.as_mut().expect("retained link");
+        let (pre_bind_data, pre_bind_df) =
+            (linked.image.data.len(), linked.image.data_fixups.len());
+        linked.snapshot_for_bindings();
+        linked.image.sites = sites;
+        finish_bindings(&mut linked.image, activation, binding)?;
+        if let Some(dirty) = reuse_dirty {
+            let ptr_ranges = &linked.reuse.pointer_ranges;
+            self.last_dirty = Some(reuse::finish_reuse_dirty(
+                dirty,
+                ptr_ranges,
+                pre_bind_data,
+                pre_bind_df,
+                &linked.image,
+            ));
+        }
+        Ok(self)
+    }
+
+    pub(super) fn empty_image(header: Header) -> Image<Text> {
+        Image {
+            header,
+            text: Text::owned(Vec::new()),
+            data: Vec::new(),
+            imports: Vec::new(),
+            text_fixups: Vec::new(),
+            data_fixups: Vec::new(),
+            entries: Vec::new(),
+            spans: Vec::new(),
+            cfi: Vec::new(),
+            sites: Vec::new(),
+            names: Vec::new(),
+        }
+    }
+
     /// Record the [`hirsel_mod::WriteState::id`] produced by writing the last linked
     /// image so the next edit can hash only its changed blocks.
     pub fn record_written(&mut self, write_id: u64) {
@@ -240,6 +326,19 @@ pub(super) struct Names {
     pub(super) shared_aliases: FxHashSet<Box<[u8]>>,
 }
 
+/// Reversible delta applied on top of `Linked::image` during an in-place edit or
+/// binding suffix so `Linked::image` never needs to be cloned across warm edits.
+#[derive(Default)]
+pub(super) struct EditUndo {
+    header: Option<Header>,
+    base_data_len: Option<usize>,
+    base_df_len: Option<usize>,
+    base_entries: Option<Vec<Entry>>,
+    saved_data: Vec<(Range<usize>, Vec<u8>)>,
+    saved_tf: Vec<(Range<usize>, Vec<Fixup>)>,
+    saved_df: Vec<(Range<usize>, Vec<Fixup>)>,
+}
+
 pub(super) struct Linked {
     roots: Vec<RootSpec>,
     pub(super) image: Image<Text>,
@@ -247,6 +346,52 @@ pub(super) struct Linked {
     pub(super) applied: FxHashMap<Part, Applied>,
     pub(super) names: Names,
     pub(super) reuse: reuse::ReuseMeta,
+    pub(super) undo: EditUndo,
+}
+
+impl Linked {
+    /// Restore `self.image` to its exact pre-edit, pre-`finish_bindings` base state.
+    pub(super) fn restore_base(&mut self) {
+        if let Some(header) = self.undo.header.take() {
+            self.image.header = header;
+        }
+        if let TextStorage::Shared { patches, .. } = &mut self.image.text.0 {
+            patches.clear();
+        }
+        self.image.sites.clear();
+        if let Some(len) = self.undo.base_data_len.take() {
+            self.image.data.truncate(len);
+        }
+        if let Some(len) = self.undo.base_df_len.take() {
+            self.image.data_fixups.truncate(len);
+        }
+        if let Some(entries) = self.undo.base_entries.take() {
+            self.image.entries = entries;
+        }
+        for (range, old) in self.undo.saved_data.drain(..).rev() {
+            self.image.data[range].copy_from_slice(&old);
+        }
+        for (range, old) in self.undo.saved_tf.drain(..).rev() {
+            self.image.text_fixups[range].copy_from_slice(&old);
+        }
+        for (range, old) in self.undo.saved_df.drain(..).rev() {
+            self.image.data_fixups[range].copy_from_slice(&old);
+        }
+    }
+
+    /// Snapshot the pre-`finish_bindings` lengths and entries before mutating
+    /// `self.image` with `sites` and `finish_bindings`.
+    pub(super) fn snapshot_for_bindings(&mut self) {
+        if self.undo.base_data_len.is_none() {
+            self.undo.base_data_len = Some(self.image.data.len());
+        }
+        if self.undo.base_df_len.is_none() {
+            self.undo.base_df_len = Some(self.image.data_fixups.len());
+        }
+        if self.undo.base_entries.is_none() {
+            self.undo.base_entries = Some(self.image.entries.clone());
+        }
+    }
 }
 
 #[derive(PartialEq)]
@@ -273,10 +418,10 @@ impl From<&Root<'_>> for RootSpec {
 }
 
 impl Layout {
-    pub(super) fn remember(
+    pub(super) fn remember_owned(
         &mut self,
         roots: &[Root<'_>],
-        image: &Image<Text>,
+        image: Image<Text>,
         at: Placement,
         applied: FxHashMap<Part, Applied>,
         names: Names,
@@ -284,12 +429,23 @@ impl Layout {
     ) {
         self.linked = Some(Linked {
             roots: roots.iter().map(RootSpec::from).collect(),
-            image: image.clone(),
+            image,
             at,
             applied,
             names,
             reuse,
+            undo: EditUndo::default(),
         });
+    }
+
+    #[cfg(test)]
+    pub(super) fn edit(
+        &mut self,
+        header: Header,
+        members: &[Arc<LinkMember>],
+        roots: &[Root<'_>],
+    ) -> Result<EditDirty, &'static str> {
+        self.edit_in_place(header, members, roots)
     }
 
     /// An equal-sized edit with the same symbols and relocations leaves every
@@ -300,20 +456,16 @@ impl Layout {
     /// and its fixups replace the ones it had. Roots and binding tables come
     /// from the new verified publication.
     ///
-    /// A replacement may rename a debug alias it defines (an emitter names an
-    /// object's aliases by the object's key), which no cell key reads. A local
-    /// name reaches no resolution. An alias is taken only when it resolved to
-    /// this member alone and no member, root or callable row reads the old or
-    /// the new name, so the full link would resolve every reference as before.
-    /// Any other global name keys the cells of its member, and a constant's
-    /// bytes key its cell, so a change to either moves cells: the full link.
-    pub(super) fn edit(
-        &self,
+    /// Mutates `self.linked.image` in place (recording a tiny undo delta) to avoid
+    /// cloning all spans, names, fixups and data on every warm edit.
+    pub(super) fn edit_in_place(
+        &mut self,
         header: Header,
         members: &[Arc<LinkMember>],
         roots: &[Root<'_>],
-    ) -> Result<(Image<Text>, EditDirty), &'static str> {
-        let linked = self.linked.as_ref().ok_or("no retained link")?;
+    ) -> Result<EditDirty, &'static str> {
+        let linked = self.linked.as_mut().ok_or("no retained link")?;
+        linked.restore_base();
         if linked.image.header.target != header.target
             || roots.len() != linked.roots.len()
             || roots
@@ -442,15 +594,19 @@ impl Layout {
                     None
                 } else {
                     match next.format() {
-                        ObjectFormat::Elf => Some((
-                            object,
-                            pos,
-                            section,
-                            linked
+                        ObjectFormat::Elf => {
+                            let applied = linked
                                 .applied
                                 .get(&(object, pos))
-                                .ok_or("a changed section has no retained fixups")?,
-                        )),
+                                .ok_or("a changed section has no retained fixups")?;
+                            Some((
+                                object,
+                                pos,
+                                section,
+                                applied.text_fixups.clone(),
+                                applied.data_fixups.clone(),
+                            ))
+                        }
                         // A Mach-O relocation reads its addend from the bytes it
                         // relocates, so the retained references name the old ones.
                         ObjectFormat::MachO => {
@@ -461,112 +617,131 @@ impl Layout {
                 patches.push((*band, range.clone(), raw, relocated));
             }
         }
-        let mut image = linked.image.clone();
-        image.header = Header {
-            text_align: image.header.text_align,
-            data_align: image.header.data_align,
-            ..header
-        };
         let slots = 8 * u64::from(linked.at.row_count);
-        let text_len = hirsel_mod::TextBand::byte_len(&image.text) as u64;
-        let TextStorage::Shared {
-            patches: text_patches,
-            ..
-        } = &mut image.text.0
-        else {
-            unreachable!("the retained image shares its text")
-        };
-        let data_len = image.data.len() as u64;
-        let mut text_align = u64::from(image.header.text_align);
-        // The compared relocations name the prior link's symbols, so resolve them
-        // through its members and names as that link did.
+        let text_len = hirsel_mod::TextBand::byte_len(&linked.image.text) as u64;
+        let data_len = linked.image.data.len() as u64;
+        let mut text_align = u64::from(linked.image.header.text_align);
         let global = |name: PrehashedName<'_>| {
             linked
                 .names
                 .get(&headers, name)
                 .map(reuse::DefinedGlobal::location)
         };
+        let mut staged_text: Vec<(usize, Vec<u8>)> = Vec::new();
+        let mut staged_data: Vec<(Range<usize>, Vec<u8>)> = Vec::new();
+        let mut staged_tf: Vec<(Range<usize>, Vec<Fixup>)> = Vec::new();
+        let mut staged_df: Vec<(Range<usize>, Vec<Fixup>)> = Vec::new();
         let mut edit_dirty = EditDirty::default();
         for (band, range, raw, relocated) in patches {
-            let bytes: &mut [u8] = match band {
+            let mut buf = raw.to_vec();
+            if let Some((object, pos, section, applied_tf, applied_df)) = relocated {
+                let (mut text_fixups, mut data_fixups, mut words) =
+                    (Vec::new(), Vec::new(), Vec::new());
+                let prior = headers.get(object).section_at(pos);
+                for relocation in &*prior.relocations {
+                    let reference = relocation::resolve_relocation_with(
+                        &headers,
+                        |obj, sym, addend| {
+                            resolve_symbol(
+                                &headers,
+                                global,
+                                Imports::Rows,
+                                |_| unreachable!("a pack link has no host imports"),
+                                obj,
+                                sym,
+                                addend,
+                            )
+                        },
+                        header.target.arch(),
+                        (object, pos),
+                        prior,
+                        relocation,
+                    )
+                    .map_err(|_| "a retained relocation no longer resolves")?;
+                    let mut out = relocation::SectionOut {
+                        bytes: &mut buf,
+                        text_len,
+                        data_len,
+                        text_fixups: &mut text_fixups,
+                        data_fixups: &mut data_fixups,
+                        words: &mut words,
+                        text_align: &mut text_align,
+                        rip_source: relocation::RipSource::Retained {
+                            member: &members[object],
+                            section,
+                        },
+                    };
+                    linked
+                        .at
+                        .apply(header.target.arch(), slots, &reference, &mut out)
+                        .map_err(|_| "a retained reference no longer applies")?;
+                }
+                if text_fixups.len() != applied_tf.len() || data_fixups.len() != applied_df.len() {
+                    return Err("a changed section's fixup count changed");
+                }
+                for fixup in &text_fixups {
+                    edit_dirty
+                        .text_fixups_parts
+                        .push(fixup.site as usize / hirsel_mod::BLOCK);
+                }
+                for fixup in &data_fixups {
+                    edit_dirty
+                        .data_fixups_parts
+                        .push(fixup.site as usize / hirsel_mod::BLOCK);
+                }
+                if !applied_tf.is_empty() {
+                    staged_tf.push((applied_tf, text_fixups));
+                }
+                if !applied_df.is_empty() {
+                    staged_df.push((applied_df, data_fixups));
+                }
+            }
+            match band {
                 Band::Text => {
                     edit_dirty.text.push(range.clone());
-                    text_patches.push((range.start, raw.to_vec()));
-                    &mut text_patches.last_mut().expect("added text patch").1
+                    staged_text.push((range.start, buf));
                 }
                 Band::Data => {
                     edit_dirty.data.push(range.clone());
-                    let slot = &mut image.data[range];
-                    slot.copy_from_slice(raw);
-                    slot
+                    staged_data.push((range, buf));
                 }
-            };
-            let Some((object, pos, section, applied)) = relocated else {
-                continue;
-            };
-            let (mut text_fixups, mut data_fixups, mut words) =
-                (Vec::new(), Vec::new(), Vec::new());
-            let prior = headers.get(object).section_at(pos);
-            for relocation in &*prior.relocations {
-                let reference = relocation::resolve_relocation_with(
-                    &headers,
-                    |obj, sym, addend| {
-                        resolve_symbol(
-                            &headers,
-                            global,
-                            Imports::Rows,
-                            |_| unreachable!("a pack link has no host imports"),
-                            obj,
-                            sym,
-                            addend,
-                        )
-                    },
-                    header.target.arch(),
-                    (object, pos),
-                    prior,
-                    relocation,
-                )
-                .map_err(|_| "a retained relocation no longer resolves")?;
-                let mut out = relocation::SectionOut {
-                    bytes,
-                    text_len,
-                    data_len,
-                    text_fixups: &mut text_fixups,
-                    data_fixups: &mut data_fixups,
-                    words: &mut words,
-                    text_align: &mut text_align,
-                    rip_source: relocation::RipSource::Retained {
-                        member: &members[object],
-                        section,
-                    },
-                };
-                linked
-                    .at
-                    .apply(header.target.arch(), slots, &reference, &mut out)
-                    .map_err(|_| "a retained reference no longer applies")?;
             }
-            if text_fixups.len() != applied.text_fixups.len()
-                || data_fixups.len() != applied.data_fixups.len()
-            {
-                return Err("a changed section's fixup count changed");
-            }
-            for fixup in &text_fixups {
-                edit_dirty
-                    .text_fixups_parts
-                    .push(fixup.site as usize / hirsel_mod::BLOCK);
-            }
-            for fixup in &data_fixups {
-                edit_dirty
-                    .data_fixups_parts
-                    .push(fixup.site as usize / hirsel_mod::BLOCK);
-            }
-            image.text_fixups[applied.text_fixups.clone()].copy_from_slice(&text_fixups);
-            image.data_fixups[applied.data_fixups.clone()].copy_from_slice(&data_fixups);
         }
-        text_patches.sort_unstable_by_key(|(start, _)| *start);
-        if text_align != u64::from(image.header.text_align) {
+        if text_align != u64::from(linked.image.header.text_align) {
             return Err("the text alignment changed");
         }
-        Ok((image, edit_dirty))
+        // All fallible checks passed — commit the staged patches onto `linked.image`
+        // and record their exact undo slices.
+        linked.undo.header = Some(linked.image.header);
+        linked.image.header = Header {
+            text_align: linked.image.header.text_align,
+            data_align: linked.image.header.data_align,
+            ..header
+        };
+        let TextStorage::Shared {
+            patches: text_patches,
+            ..
+        } = &mut linked.image.text.0
+        else {
+            unreachable!("the retained image shares its text")
+        };
+        staged_text.sort_unstable_by_key(|(start, _)| *start);
+        *text_patches = staged_text;
+        for (range, new_bytes) in staged_data {
+            let old = linked.image.data[range.clone()].to_vec();
+            linked.undo.saved_data.push((range.clone(), old));
+            linked.image.data[range].copy_from_slice(&new_bytes);
+        }
+        for (range, new_tf) in staged_tf {
+            let old = linked.image.text_fixups[range.clone()].to_vec();
+            linked.undo.saved_tf.push((range.clone(), old));
+            linked.image.text_fixups[range].copy_from_slice(&new_tf);
+        }
+        for (range, new_df) in staged_df {
+            let old = linked.image.data_fixups[range.clone()].to_vec();
+            linked.undo.saved_df.push((range.clone(), old));
+            linked.image.data_fixups[range].copy_from_slice(&new_df);
+        }
+        Ok(edit_dirty)
     }
 }

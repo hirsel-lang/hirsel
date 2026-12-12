@@ -320,7 +320,7 @@ impl VerifiedRelease {
         lazy: bool,
     ) -> ExportClosure<M> {
         let serve_id = self.recipe.serve().map(|e| e.identity.clone());
-        let mut bodies: BTreeMap<_, _> = self
+        let mut bodies: rustc_hash::FxHashMap<_, _> = self
             .recipe
             .bodies
             .iter()

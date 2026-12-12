@@ -1,6 +1,25 @@
 //! Resolve recipe inputs against the host's selected installation before Need.
 use super::*;
 use crate::installation::Installed;
+use std::sync::Arc;
+
+#[derive(Clone, Eq, PartialEq)]
+struct PreparedStamp {
+    compiler: CompilerIdentity,
+    target: String,
+    root: PathBuf,
+    files: Vec<(
+        ContentHash,
+        Option<ContentHash>,
+        crate::store::hpack::verified::FileId,
+    )>,
+}
+
+pub(super) struct CachedPrepared {
+    stamp: PreparedStamp,
+    objects: Arc<PreparedObjects>,
+    index_bytes: usize,
+}
 
 /// The installation whose prepared libraries a recipe may name, and the identity
 /// of the running compiler those libraries must have been prepared by.
@@ -35,6 +54,81 @@ impl HostInstallation<'_> {
         )?;
         hirsel_code_admission::prepared::check_used(recipe, &libraries.libraries, budget)?;
         Ok(Some(libraries))
+    }
+
+    fn resolve_cached(
+        self,
+        recipe: &Recipe,
+        budget: &Debit<'_>,
+        cache: Option<&mut Option<CachedPrepared>>,
+    ) -> Result<Option<Arc<PreparedObjects>>, AdmissionError> {
+        if recipe.prepared.is_empty() {
+            return Ok(None);
+        }
+        let Some(cache) = cache else {
+            return Ok(self.resolve(recipe, budget)?.map(Arc::new));
+        };
+        let refusal = || AdmissionError::Binding("prepared library digest");
+        let current;
+        let (installed, compiler) = match self {
+            Self::Current(compiler) => {
+                current = Installed::discover(&hirsel_host_tools::compiler_executable()?)?;
+                (current.as_ref().ok_or_else(refusal)?, compiler)
+            }
+            Self::Selected(installed, compiler) => (installed, compiler),
+        };
+        let digests = installed.prepared_digests(&recipe.launch.target);
+        let stamp = recipe
+            .prepared
+            .iter()
+            .map(|&record| {
+                let image = digests
+                    .iter()
+                    .find(|(_, r)| *r == record)
+                    .map(|(img, _)| *img);
+                let meta = std::fs::metadata(hirsel_code_admission_host::prepared::path(
+                    &installed.root,
+                    record,
+                ))
+                .ok()?;
+                Some((
+                    record,
+                    image,
+                    crate::store::hpack::verified::FileId::of(&meta),
+                ))
+            })
+            .collect::<Option<Vec<_>>>()
+            .map(|files| PreparedStamp {
+                compiler,
+                target: recipe.launch.target.clone(),
+                root: installed.root.clone(),
+                files,
+            });
+        if let Some(stamp) = &stamp
+            && let Some(cached) = cache.as_ref()
+            && cached.stamp == *stamp
+        {
+            budget.charge_bytes(cached.index_bytes)?;
+            hirsel_code_admission::prepared::check_used(recipe, &cached.objects.libraries, budget)?;
+            return Ok(Some(Arc::clone(&cached.objects)));
+        }
+        let libraries = installed.prepared_objects_multi(
+            compiler,
+            &recipe.launch.target,
+            &recipe.prepared,
+            budget,
+        )?;
+        hirsel_code_admission::prepared::check_used(recipe, &libraries.libraries, budget)?;
+        let index_bytes = libraries.libraries.iter().map(|l| l.index_len()).sum();
+        let objects = Arc::new(libraries);
+        if let Some(stamp) = stamp {
+            *cache = Some(CachedPrepared {
+                stamp,
+                objects: Arc::clone(&objects),
+                index_bytes,
+            });
+        }
+        Ok(Some(objects))
     }
 }
 
@@ -84,6 +178,26 @@ pub(super) fn admit_local_with_verifier<const ASSEMBLY: bool>(
     host: HostInstallation,
     verify_core: VerifyCore<'_>,
 ) -> Result<VerifiedRelease, AdmissionError> {
+    admit_local_with_verifier_cached::<ASSEMBLY>(
+        store,
+        root,
+        limits,
+        semantics,
+        host,
+        verify_core,
+        None,
+    )
+}
+
+pub(super) fn admit_local_with_verifier_cached<const ASSEMBLY: bool>(
+    store: &CodeStore,
+    root: ContentHash,
+    limits: &AdmissionLimits,
+    semantics: &impl BackendSemantics,
+    host: HostInstallation,
+    verify_core: VerifyCore<'_>,
+    prepared_cache: Option<&mut Option<CachedPrepared>>,
+) -> Result<VerifiedRelease, AdmissionError> {
     let budget = budget(limits, None);
     let held = budget.debit();
     let phase = crate::meter::trace::span("admission recipe read");
@@ -99,7 +213,7 @@ pub(super) fn admit_local_with_verifier<const ASSEMBLY: bool>(
     }
     let phase = crate::meter::trace::span("admission prepared libraries");
     let prepared = host
-        .resolve(&recipe, &held)
+        .resolve_cached(&recipe, &held, prepared_cache)
         .map_err(|e| e.with_limit_context(Some(root), None, None))?;
     drop(phase);
     let phase = crate::meter::trace::span("admission listing");
@@ -129,7 +243,7 @@ pub(super) fn admit_local_with_verifier<const ASSEMBLY: bool>(
         &held,
         semantics,
         verify_core,
-        prepared.as_ref(),
+        prepared.as_deref(),
         source,
         |kind, object, budget| {
             request.read_held(

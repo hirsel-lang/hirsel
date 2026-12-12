@@ -3,14 +3,41 @@
 
 use crate::geometry::{
     BLOCK, Counts, DIGEST, File, Geometry, PartLayout, SectionId, block_digest, blocks_of,
-    composed_root, front_lengths, read_front,
+    composed_root, copy_overlap, entry_bytes, fixup_bytes, front_lengths, is_all_zero,
+    partition_ranges, read_front,
 };
 use crate::merkle::MerkleTree;
 use crate::{FIXUP, Fixup, HEADER, Image, MAGIC, SECTIONS, SLOTS};
 use hirsel_core_ids::ContentHash;
+use std::borrow::Cow;
 use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+const SPARSE_PAGE: usize = 4096;
+
+fn write_sparse_block(out: &mut impl ModuleFile, offset: u64, buf: &[u8]) -> io::Result<()> {
+    let mut at = 0usize;
+    while at < buf.len() {
+        let page_end = (at + SPARSE_PAGE).min(buf.len());
+        if is_all_zero(&buf[at..page_end]) {
+            at = page_end;
+            continue;
+        }
+        let run_start = at;
+        at = page_end;
+        while at < buf.len() {
+            let next_end = (at + SPARSE_PAGE).min(buf.len());
+            if is_all_zero(&buf[at..next_end]) {
+                break;
+            }
+            at = next_end;
+        }
+        out.seek(SeekFrom::Start(offset + run_start as u64))?;
+        out.write_all(&buf[run_start..at])?;
+    }
+    Ok(())
+}
 
 static NEXT_WRITE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -22,7 +49,7 @@ fn next_write_id() -> u64 {
 /// `byte_len` bytes of text before the other sections.
 pub trait TextBand {
     fn byte_len(&self) -> usize;
-    fn write_to(self, out: &mut impl Write) -> io::Result<()>;
+    fn write_to(&self, out: &mut impl Write) -> io::Result<()>;
     /// Copy `dst.len()` bytes starting at `start` into `dst`.
     fn copy_range(&self, start: usize, dst: &mut [u8]);
 }
@@ -32,8 +59,8 @@ impl TextBand for Vec<u8> {
         self.len()
     }
 
-    fn write_to(self, out: &mut impl Write) -> io::Result<()> {
-        out.write_all(&self)
+    fn write_to(&self, out: &mut impl Write) -> io::Result<()> {
+        out.write_all(self)
     }
 
     fn copy_range(&self, start: usize, dst: &mut [u8]) {
@@ -119,25 +146,42 @@ pub struct Written {
     pub merkle_ops: usize,
 }
 
-/// Records of one partitioned section, by partition.
-struct Partitioned<T> {
-    parts: Vec<Vec<T>>,
+enum SpanOrder<'a> {
+    Identity(&'a [crate::Span], &'a [String]),
+    Permuted(&'a [crate::Span], &'a [String], Vec<usize>),
 }
 
-impl<T> Partitioned<T> {
-    fn new(count: usize) -> Self {
-        Self {
-            parts: (0..count).map(|_| Vec::new()).collect(),
+impl<'a> SpanOrder<'a> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Identity(spans, _) => spans.len(),
+            Self::Permuted(_, _, order) => order.len(),
+        }
+    }
+
+    #[inline]
+    fn get(&self, idx: usize) -> (crate::Span, &'a str) {
+        match self {
+            Self::Identity(spans, names) => (spans[idx], names[idx].as_str()),
+            Self::Permuted(spans, names, order) => {
+                let i = order[idx];
+                (spans[i], names[i].as_str())
+            }
         }
     }
 }
 
-struct Plan {
+struct Plan<'a> {
     geometry: Geometry,
     file: File,
-    text_fixups: Partitioned<Fixup>,
-    data_fixups: Partitioned<Fixup>,
-    spans: Partitioned<(crate::Span, String)>,
+    imports: Cow<'a, [u32]>,
+    entries: Cow<'a, [crate::Entry]>,
+    text_fixups: Cow<'a, [Fixup]>,
+    text_fixups_parts: Vec<Range<usize>>,
+    data_fixups: Cow<'a, [Fixup]>,
+    data_fixups_parts: Vec<Range<usize>>,
+    spans: SpanOrder<'a>,
+    spans_parts: Vec<Range<usize>>,
 }
 
 struct PartLayouts {
@@ -174,6 +218,7 @@ struct Sink<'a, F: ModuleFile> {
     out: &'a mut F,
     prior: Option<Vec<u8>>,
     reuse: Option<(&'a [u8], &'a [bool])>,
+    sparse: bool,
     blocks: Vec<(SectionId, u32, u64, u32)>,
     next: usize,
     buf: Vec<u8>,
@@ -208,8 +253,12 @@ impl<F: ModuleFile> Sink<'_, F> {
             .as_ref()
             .is_none_or(|prior| prior[at..at + DIGEST] != digest.0)
         {
-            self.out.seek(SeekFrom::Start(offset))?;
-            self.out.write_all(&self.buf)?;
+            if self.sparse {
+                write_sparse_block(self.out, offset, &self.buf)?;
+            } else {
+                self.out.seek(SeekFrom::Start(offset))?;
+                self.out.write_all(&self.buf)?;
+            }
             self.stored += 1;
         }
         self.table.extend_from_slice(&digest.0);
@@ -220,7 +269,23 @@ impl<F: ModuleFile> Sink<'_, F> {
 
     fn zeros(&mut self, mut len: usize) -> io::Result<()> {
         const ZERO: [u8; 4096] = [0; 4096];
+        // Fast path: when writing sparsely to a fresh zero-filled file and reusing
+        // cached block digests, skip whole clean all-zero blocks in O(1).
         while len > 0 {
+            if self.sparse
+                && self.buf.is_empty()
+                && let Some((cached, mask)) = self.reuse
+                && let Some(&(_, _, _, blen)) = self.blocks.get(self.next)
+                && len >= blen as usize
+                && !mask[self.next]
+            {
+                let at = DIGEST * self.next;
+                self.table.extend_from_slice(&cached[at..at + DIGEST]);
+                self.stored += 1;
+                self.next += 1;
+                len -= blen as usize;
+                continue;
+            }
             let chunk = len.min(ZERO.len());
             self.write_all(&ZERO[..chunk])?;
             len -= chunk;
@@ -251,55 +316,9 @@ impl<F: ModuleFile> Write for Sink<'_, F> {
     }
 }
 
-fn partition<T>(
-    records: impl IntoIterator<Item = T>,
-    parts: usize,
-    at: impl Fn(&T) -> usize,
-) -> Result<Partitioned<T>, &'static str> {
-    let mut out = Partitioned::new(parts);
-    for record in records {
-        let p = at(&record) / BLOCK;
-        out.parts
-            .get_mut(p)
-            .ok_or("a record lies outside its band")?
-            .push(record);
-    }
-    Ok(out)
-}
-
-fn fixup_bytes(fixup: &Fixup) -> [u8; FIXUP] {
-    let mut buf = [0u8; FIXUP];
-    buf[0..4].copy_from_slice(&fixup.site.to_le_bytes());
-    buf[4] = fixup.kind as u8;
-    buf[5] = fixup.bias;
-    buf[8..16].copy_from_slice(&fixup.addend.to_le_bytes());
-    buf
-}
-
-fn entry_bytes(entry: &crate::Entry) -> [u8; crate::ENTRY] {
-    let mut buf = [0u8; crate::ENTRY];
-    buf[0..32].copy_from_slice(&entry.identity.0);
-    buf[32..64].copy_from_slice(&entry.signature.0);
-    buf[64..68].copy_from_slice(&entry.text.to_le_bytes());
-    buf[68..72].copy_from_slice(&entry.descriptor.to_le_bytes());
-    buf[72..76].copy_from_slice(&u32::from(entry.waits).to_le_bytes());
-    buf[76..80].copy_from_slice(&(entry.role as u32).to_le_bytes());
-    buf
-}
-
-fn copy_overlap(dst: &mut [u8], b_start: usize, b_end: usize, rec_start: usize, rec: &[u8]) {
-    let rec_end = rec_start + rec.len();
-    if rec_end <= b_start || rec_start >= b_end {
-        return;
-    }
-    let lo = rec_start.max(b_start);
-    let hi = rec_end.min(b_end);
-    dst[lo - b_start..hi - b_start].copy_from_slice(&rec[lo - rec_start..hi - rec_start]);
-}
-
 fn dirty_block_mask(
     file: &File,
-    plan: &Plan,
+    plan: &Plan<'_>,
     layouts: &PartLayouts,
     prev: &WriteState,
     dirty: &Dirty,
@@ -389,57 +408,88 @@ fn dirty_block_mask(
 }
 
 impl<Text: TextBand> Image<Text> {
-    /// Sort the tables into canonical order (fixups by site, entries by identity,
-    /// spans by start with their names), partition them and fix the geometry.
-    fn plan(&mut self) -> io::Result<Plan> {
+    /// Order the tables into canonical order (fixups by site, entries by identity,
+    /// spans by start with their names), partition them as index ranges and fix the geometry.
+    fn plan(&self) -> io::Result<Plan<'_>> {
         let invalid = |e: &str| io::Error::new(io::ErrorKind::InvalidInput, e.to_owned());
-        self.text_fixups.sort_by_key(|f| f.site);
-        self.data_fixups.sort_by_key(|f| f.site);
-        self.entries
-            .sort_by_key(|e| (e.role == crate::EntryRole::LocalCallable, e.identity));
+        let text_fixups = if self.text_fixups.is_sorted_by_key(|f| f.site) {
+            Cow::Borrowed(self.text_fixups.as_slice())
+        } else {
+            let mut v = self.text_fixups.clone();
+            v.sort_by_key(|f| f.site);
+            Cow::Owned(v)
+        };
+        let data_fixups = if self.data_fixups.is_sorted_by_key(|f| f.site) {
+            Cow::Borrowed(self.data_fixups.as_slice())
+        } else {
+            let mut v = self.data_fixups.clone();
+            v.sort_by_key(|f| f.site);
+            Cow::Owned(v)
+        };
+        let entries = if self
+            .entries
+            .is_sorted_by_key(|e| (e.role == crate::EntryRole::LocalCallable, e.identity))
+        {
+            Cow::Borrowed(self.entries.as_slice())
+        } else {
+            let mut v = self.entries.clone();
+            v.sort_by_key(|e| (e.role == crate::EntryRole::LocalCallable, e.identity));
+            Cow::Owned(v)
+        };
         if self.names.len() != self.spans.len() {
             return Err(invalid("a span without a name"));
         }
-        let mut spans: Vec<_> = std::mem::take(&mut self.spans)
-            .into_iter()
-            .zip(std::mem::take(&mut self.names))
-            .collect();
-        spans.sort_by_key(|(span, _)| span.start);
-        self.imports.sort_unstable();
+        let spans = if self.spans.is_sorted_by_key(|s| s.start) {
+            SpanOrder::Identity(&self.spans, &self.names)
+        } else {
+            let mut order: Vec<usize> = (0..self.spans.len()).collect();
+            order.sort_by_key(|&i| self.spans[i].start);
+            SpanOrder::Permuted(&self.spans, &self.names, order)
+        };
+        let imports = if self.imports.is_sorted() {
+            Cow::Borrowed(self.imports.as_slice())
+        } else {
+            let mut v = self.imports.clone();
+            v.sort_unstable();
+            Cow::Owned(v)
+        };
         let text = self.text.byte_len();
         let data = SLOTS + self.data.len();
         let (pt, pd) = (blocks_of(text), blocks_of(data));
-        let text_fixups = partition(std::mem::take(&mut self.text_fixups), pt, |f| {
-            f.site as usize
-        })
-        .map_err(invalid)?;
-        let data_fixups = partition(std::mem::take(&mut self.data_fixups), pd, |f| {
-            f.site as usize
-        })
-        .map_err(invalid)?;
-        let spans = partition(spans, pt, |(span, _)| span.start as usize).map_err(invalid)?;
+        let text_fixups_parts =
+            partition_ranges(text_fixups.len(), pt, |i| text_fixups[i].site as usize)
+                .map_err(invalid)?;
+        let data_fixups_parts =
+            partition_ranges(data_fixups.len(), pd, |i| data_fixups[i].site as usize)
+                .map_err(invalid)?;
+        let spans_parts = partition_ranges(spans.len(), pt, |i| spans.get(i).0.start as usize)
+            .map_err(invalid)?;
         let counts = Counts {
-            imports: self.imports.len(),
-            entries: self.entries.len(),
+            imports: imports.len(),
+            entries: entries.len(),
             cfi: self.cfi.len(),
             sites: self.sites.len(),
-            text_fixups: text_fixups.parts.iter().map(Vec::len).collect(),
-            spans: spans.parts.iter().map(Vec::len).collect(),
-            names: spans
-                .parts
+            text_fixups: text_fixups_parts.iter().map(Range::len).collect(),
+            spans: spans_parts.iter().map(Range::len).collect(),
+            names: spans_parts
                 .iter()
-                .map(|part| part.iter().map(|(_, name)| name.len()).sum())
+                .map(|r| r.clone().map(|i| spans.get(i).1.len()).sum())
                 .collect(),
-            data_fixups: data_fixups.parts.iter().map(Vec::len).collect(),
+            data_fixups: data_fixups_parts.iter().map(Range::len).collect(),
         };
         let geometry = Geometry::new(self.header.density, text, data, counts).map_err(invalid)?;
         let file = geometry.file();
         Ok(Plan {
             geometry,
             file,
+            imports,
+            entries,
             text_fixups,
+            text_fixups_parts,
             data_fixups,
+            data_fixups_parts,
             spans,
+            spans_parts,
         })
     }
 
@@ -467,7 +517,7 @@ impl<Text: TextBand> Image<Text> {
     /// the rest of the image.
     fn fill_block(
         &self,
-        plan: &Plan,
+        plan: &Plan<'_>,
         layouts: &PartLayouts,
         id: SectionId,
         block_idx: usize,
@@ -488,23 +538,23 @@ impl<Text: TextBand> Image<Text> {
             }
             SectionId::Imports => {
                 let first = b_start / crate::IMPORT;
-                let last = b_end.div_ceil(crate::IMPORT).min(self.imports.len());
-                for (i, &row) in self.imports[first..last].iter().enumerate() {
+                let last = b_end.div_ceil(crate::IMPORT).min(plan.imports.len());
+                for (i, &row) in plan.imports[first..last].iter().enumerate() {
                     let rec_start = (first + i) * crate::IMPORT;
                     copy_overlap(dst, b_start, b_end, rec_start, &row.to_le_bytes());
                 }
             }
             SectionId::TextFixups | SectionId::DataFixups => {
-                let fixups = if id == SectionId::TextFixups {
-                    &plan.text_fixups
+                let (fixups, parts) = if id == SectionId::TextFixups {
+                    (plan.text_fixups.as_ref(), &plan.text_fixups_parts)
                 } else {
-                    &plan.data_fixups
+                    (plan.data_fixups.as_ref(), &plan.data_fixups_parts)
                 };
                 for (p, &(off, slot)) in layouts.get(id).parts.iter().enumerate() {
                     if off + slot <= b_start || off >= b_end {
                         continue;
                     }
-                    let records = &fixups.parts[p];
+                    let records = &fixups[parts[p].clone()];
                     let first = b_start.saturating_sub(off) / FIXUP;
                     let last = b_end.saturating_sub(off).div_ceil(FIXUP).min(records.len());
                     for (r, fixup) in records[first..last].iter().enumerate() {
@@ -515,8 +565,8 @@ impl<Text: TextBand> Image<Text> {
             }
             SectionId::Entries => {
                 let first = b_start / crate::ENTRY;
-                let last = b_end.div_ceil(crate::ENTRY).min(self.entries.len());
-                for (i, entry) in self.entries[first..last].iter().enumerate() {
+                let last = b_end.div_ceil(crate::ENTRY).min(plan.entries.len());
+                for (i, entry) in plan.entries[first..last].iter().enumerate() {
                     let rec_start = (first + i) * crate::ENTRY;
                     copy_overlap(dst, b_start, b_end, rec_start, &entry_bytes(entry));
                 }
@@ -527,7 +577,8 @@ impl<Text: TextBand> Image<Text> {
                         continue;
                     }
                     let mut end = 0u32;
-                    for (r, (span, name)) in plan.spans.parts[p].iter().enumerate() {
+                    for (r, idx) in plan.spans_parts[p].clone().enumerate() {
+                        let (span, name) = plan.spans.get(idx);
                         end += name.len() as u32;
                         let rec_start = off + crate::SPAN * r;
                         if rec_start + crate::SPAN <= b_start {
@@ -550,7 +601,8 @@ impl<Text: TextBand> Image<Text> {
                         continue;
                     }
                     let mut cur = off;
-                    for (_, name) in &plan.spans.parts[p] {
+                    for idx in plan.spans_parts[p].clone() {
+                        let (_, name) = plan.spans.get(idx);
                         let bytes = name.as_bytes();
                         if cur + bytes.len() > b_start && cur < b_end {
                             copy_overlap(dst, b_start, b_end, cur, bytes);
@@ -570,47 +622,41 @@ impl<Text: TextBand> Image<Text> {
     /// Stream every section through `sink` in file order, each padded to its
     /// capacity and to eight bytes.
     fn sections<F: ModuleFile>(
-        self,
-        plan: &Plan,
+        &self,
+        plan: &Plan<'_>,
         layouts: &PartLayouts,
         sink: &mut Sink<'_, F>,
     ) -> io::Result<()> {
-        let Self {
-            header: _,
-            text,
-            data,
-            imports,
-            text_fixups: _,
-            data_fixups: _,
-            entries,
-            spans: _,
-            cfi,
-            sites,
-            names: _,
-        } = self;
         let pad = |sink: &mut Sink<'_, F>, id: SectionId| {
             let len = plan.file.sections[id as usize].1;
             sink.zeros(len.next_multiple_of(8) - len)
         };
-        text.write_to(sink)?;
+        self.text.write_to(sink)?;
         pad(sink, SectionId::Text)?;
 
         sink.zeros(SLOTS)?;
-        sink.write_all(&data)?;
-        drop(data);
+        sink.write_all(&self.data)?;
         pad(sink, SectionId::Data)?;
 
-        for row in &imports {
+        for row in plan.imports.as_ref() {
             sink.write_all(&row.to_le_bytes())?;
         }
         sink.zeros(
-            plan.file.sections[SectionId::Imports as usize].1 - crate::IMPORT * imports.len(),
+            plan.file.sections[SectionId::Imports as usize].1 - crate::IMPORT * plan.imports.len(),
         )?;
         pad(sink, SectionId::Imports)?;
 
-        for (fixups, id) in [
-            (&plan.text_fixups, SectionId::TextFixups),
-            (&plan.data_fixups, SectionId::DataFixups),
+        for (fixups, parts, id) in [
+            (
+                plan.text_fixups.as_ref(),
+                &plan.text_fixups_parts,
+                SectionId::TextFixups,
+            ),
+            (
+                plan.data_fixups.as_ref(),
+                &plan.data_fixups_parts,
+                SectionId::DataFixups,
+            ),
         ] {
             let mut order: Vec<(usize, usize, usize)> = layouts
                 .get(id)
@@ -623,7 +669,7 @@ impl<Text: TextBand> Image<Text> {
             let mut cursor = 0usize;
             for (off, slot, p) in order {
                 sink.zeros(off - cursor)?;
-                let records = &fixups.parts[p];
+                let records = &fixups[parts[p].clone()];
                 for fixup in records {
                     sink.write_all(&fixup_bytes(fixup))?;
                 }
@@ -634,11 +680,11 @@ impl<Text: TextBand> Image<Text> {
             pad(sink, id)?;
         }
 
-        for entry in &entries {
+        for entry in plan.entries.as_ref() {
             sink.write_all(&entry_bytes(entry))?;
         }
         sink.zeros(
-            plan.file.sections[SectionId::Entries as usize].1 - crate::ENTRY * entries.len(),
+            plan.file.sections[SectionId::Entries as usize].1 - crate::ENTRY * plan.entries.len(),
         )?;
         pad(sink, SectionId::Entries)?;
 
@@ -654,15 +700,17 @@ impl<Text: TextBand> Image<Text> {
             let mut cursor = 0usize;
             for (off, slot, p) in order {
                 sink.zeros(off - cursor)?;
-                let records = &plan.spans.parts[p];
+                let range = plan.spans_parts[p].clone();
+                let count = range.len();
                 let mut end = 0u32;
-                for (span, name) in records {
+                for idx in range {
+                    let (span, name) = plan.spans.get(idx);
                     end += name.len() as u32;
                     sink.write_all(&span.start.to_le_bytes())?;
                     sink.write_all(&span.length.to_le_bytes())?;
                     sink.write_all(&end.to_le_bytes())?;
                 }
-                sink.zeros(slot - crate::SPAN * records.len())?;
+                sink.zeros(slot - crate::SPAN * count)?;
                 cursor = off + slot;
             }
             sink.zeros(plan.file.sections[SectionId::Spans as usize].1 - cursor)?;
@@ -680,8 +728,8 @@ impl<Text: TextBand> Image<Text> {
             let mut cursor = 0usize;
             for (off, slot, p) in order {
                 sink.zeros(off - cursor)?;
-                let records = &plan.spans.parts[p];
-                for (_, name) in records {
+                for idx in plan.spans_parts[p].clone() {
+                    let (_, name) = plan.spans.get(idx);
                     sink.write_all(name.as_bytes())?;
                 }
                 sink.zeros(slot - plan.geometry.names[p].count as usize)?;
@@ -691,7 +739,7 @@ impl<Text: TextBand> Image<Text> {
             pad(sink, SectionId::Names)?;
         }
 
-        for (bytes, id) in [(&cfi, SectionId::Cfi), (&sites, SectionId::Sites)] {
+        for (bytes, id) in [(&self.cfi, SectionId::Cfi), (&self.sites, SectionId::Sites)] {
             sink.write_all(bytes)?;
             sink.zeros(plan.file.sections[id as usize].1 - bytes.len())?;
             pad(sink, id)?;
@@ -703,6 +751,15 @@ impl<Text: TextBand> Image<Text> {
     pub fn encode(self) -> Vec<u8> {
         let mut out = Cursor::new(Vec::new());
         self.write_and_digest(&mut out)
+            .expect("writing into Vec<u8> cannot fail");
+        out.into_inner()
+    }
+
+    /// The file bytes, without consuming `self`.
+    pub fn encode_ref(&self) -> Vec<u8> {
+        let mut out = Cursor::new(Vec::new());
+        let mut state = None;
+        self.write_and_digest_over_ref(&mut out, &mut state, None)
             .expect("writing into Vec<u8> cannot fail");
         out.into_inner()
     }
@@ -720,7 +777,18 @@ impl<Text: TextBand> Image<Text> {
     /// the file layout is unchanged. When `out` also holds that prior module on disk,
     /// clean blocks are neither hashed nor streamed.
     pub fn write_and_digest_over(
-        mut self,
+        self,
+        out: &mut impl ModuleFile,
+        state: &mut Option<WriteState>,
+        dirty: Option<&Dirty>,
+    ) -> io::Result<Written> {
+        self.write_and_digest_over_ref(out, state, dirty)
+    }
+
+    /// Borrowed form of [`Self::write_and_digest_over`] that avoids cloning a retained
+    /// linked image before writing.
+    pub fn write_and_digest_over_ref(
+        &self,
         out: &mut impl ModuleFile,
         state: &mut Option<WriteState>,
         dirty: Option<&Dirty>,
@@ -736,26 +804,27 @@ impl<Text: TextBand> Image<Text> {
         } else {
             None
         };
+        let sparse = held == 0 && on_disk.is_none();
 
         let can_reuse = state
             .as_ref()
             .zip(dirty)
             .is_some_and(|(st, d)| st.id == d.base_id && st.file == file);
 
-        if can_reuse {
-            let mut st = state.take().unwrap();
+        let mut reused = if can_reuse {
+            let st = state.take().unwrap();
             let d = dirty.unwrap();
             let mask = dirty_block_mask(&file, &plan, &layouts, &st, d);
             let same_file = on_disk.as_ref().is_some_and(|(pf, pt)| {
                 pt == &st.table && composed_root(pf, st.merkle.root()) == st.digest
             });
-
             if same_file {
                 // Invalidate magic before modifying section bytes so a cut-short
                 // write never leaves a trusted table.
                 out.seek(SeekFrom::Start(0))?;
                 out.write_all(&[0; 8])?;
                 out.flush()?;
+                let mut st = st;
                 let blocks: Vec<_> = file.blocks().collect();
                 let mut buf = vec![0u8; BLOCK];
                 let mut changed_leaves = Vec::new();
@@ -793,61 +862,11 @@ impl<Text: TextBand> Image<Text> {
                     merkle_ops,
                 });
             }
+            Some((st, mask))
+        } else {
+            None
+        };
 
-            // Different/fresh file on disk: stream all bytes to disk, while reusing
-            // cached block digests and Merkle nodes for every clean block.
-            if held >= 8 {
-                out.seek(SeekFrom::Start(0))?;
-                out.write_all(&[0; 8])?;
-                out.flush()?;
-            }
-            if held != file.len as u64 {
-                out.set_len(file.len as u64)?;
-            }
-            let mut sink = Sink {
-                out,
-                prior: on_disk.map(|(_, t)| t),
-                reuse: Some((&st.table, &mask)),
-                blocks: file.blocks().collect(),
-                next: 0,
-                buf: Vec::with_capacity(BLOCK),
-                table: Vec::with_capacity(table_len),
-                changed_leaves: Vec::new(),
-                stored: 0,
-                hashed: 0,
-            };
-            self.sections(&plan, &layouts, &mut sink)?;
-            if sink.next != sink.blocks.len() || !sink.buf.is_empty() {
-                return Err(io::Error::other(
-                    "the sections fell short of the module geometry",
-                ));
-            }
-            let Sink {
-                out,
-                table,
-                changed_leaves,
-                stored,
-                hashed,
-                ..
-            } = sink;
-            let (root, merkle_ops) = st.merkle.update(&changed_leaves, &table);
-            let digest = composed_root(&front, root);
-            write_front_and_table(out, &front, &table, &file)?;
-            st.id = next_write_id();
-            st.geometry = plan.geometry;
-            st.table = table;
-            st.digest = digest;
-            *state = Some(st);
-            return Ok(Written {
-                digest,
-                blocks: file.blocks,
-                stored,
-                hashed,
-                merkle_ops,
-            });
-        }
-
-        // Cold path: hash every block and build a fresh Merkle tree.
         if held >= 8 {
             out.seek(SeekFrom::Start(0))?;
             out.write_all(&[0; 8])?;
@@ -857,9 +876,12 @@ impl<Text: TextBand> Image<Text> {
             out.set_len(file.len as u64)?;
         }
         let mut sink = Sink {
-            out,
+            out: &mut *out,
             prior: on_disk.map(|(_, t)| t),
-            reuse: None,
+            reuse: reused
+                .as_ref()
+                .map(|(st, mask)| (st.table.as_slice(), mask.as_slice())),
+            sparse,
             blocks: file.blocks().collect(),
             next: 0,
             buf: Vec::with_capacity(BLOCK),
@@ -875,15 +897,24 @@ impl<Text: TextBand> Image<Text> {
             ));
         }
         let Sink {
-            out,
             table,
+            changed_leaves,
             stored,
             hashed,
             ..
         } = sink;
-        let merkle = MerkleTree::from_table(&table);
-        let merkle_ops = file.blocks.saturating_sub(1);
-        let digest = composed_root(&front, merkle.root());
+        let (merkle, root, merkle_ops) = match reused.take() {
+            Some((mut st, _)) => {
+                let (root, ops) = st.merkle.update(&changed_leaves, &table);
+                (st.merkle, root, ops)
+            }
+            None => {
+                let merkle = MerkleTree::from_table(&table);
+                let root = merkle.root();
+                (merkle, root, file.blocks.saturating_sub(1))
+            }
+        };
+        let digest = composed_root(&front, root);
         write_front_and_table(out, &front, &table, &file)?;
         *state = Some(WriteState {
             id: next_write_id(),

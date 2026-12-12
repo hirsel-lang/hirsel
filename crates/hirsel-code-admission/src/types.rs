@@ -194,7 +194,7 @@ pub use hirsel_core_ir::normal::SlotContract;
 pub struct BodySummary {
     pub identity: Identity,
     pub(super) signature: ContentHash,
-    pub slots: Vec<SlotContract>,
+    pub slots: Arc<[SlotContract]>,
     pub constant_slots: Vec<hirsel_core_ids::DefPath>,
     pub(super) pack_export: bool,
     pub has_pack_exports: bool,
