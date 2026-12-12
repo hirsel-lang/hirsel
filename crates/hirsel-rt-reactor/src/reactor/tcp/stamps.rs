@@ -1,7 +1,9 @@
 //! Linux `SO_TIMESTAMPING` RX cmsg extraction, per-send TX `cmsg`, and `MSG_ERRQUEUE` draining.
-use hirsel_core_net::tcp_options::{RxStamp, TimestampConfig, TimestampMask, TxStamp};
+use hirsel_core_net::tcp_options::{
+    RxStamp, TimestampConfig, TimestampDomain, TimestampMask, TxStamp,
+};
 #[cfg(target_os = "linux")]
-use hirsel_core_net::tcp_options::{StampQuality, TimestampDomain, TxStage};
+use hirsel_core_net::tcp_options::{StampQuality, TxStage};
 #[cfg(target_os = "linux")]
 use std::{io, mem::size_of, ptr};
 

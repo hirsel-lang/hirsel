@@ -96,6 +96,9 @@ impl Sockets {
             let set = self.sets.entries.get_mut(&member.set).unwrap();
             set.ready.retain(|&queued| queued != key);
         }
+        #[cfg(not(target_os = "linux"))]
+        let _ = residual;
+        #[cfg_attr(not(target_os = "linux"), expect(unused_mut))]
         let mut terminal: Option<i32> = None;
         #[cfg(target_os = "linux")]
         let had_receive = member.receive.is_some();
