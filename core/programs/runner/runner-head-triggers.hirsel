@@ -159,7 +159,8 @@ type ArmedTimer {
 // row's relaunched attempt.
 type Watcher {
     attempt: u64,
-    task_handle: Task[Outcome]
+    task_handle: Task[Outcome],
+    settled_at: Option[u64]
 }
 
 type TriggerDrive[G: send] {
@@ -262,7 +263,7 @@ fn clear_trigger_drive_timer[G: send](mut owned: Box[TriggerDrive[G]], at: u64) 
 fn restamp_trigger_drive[G: send](mut drive: Box[TriggerDrive[G]], take stamp: Bytes) -> () waits {
     let active = replace(mut drive.active, map.new())
     for take (_, take running) in take active {
-        let Watcher(attempt: _, task_handle: take watcher) = take running
+        let Watcher(task_handle: take watcher, ..) = take running
         let _ = task.cancel_join(take watcher)
     }
     let fires = replace(mut drive.fires, map.new())
@@ -305,7 +306,7 @@ fn stop_triggers[G: send](take drive: Box[TriggerDrive[G]]) -> triggers.Tables w
         let _ = task.cancel_join(take armed)
     }
     for take (_, take running) in take active {
-        let Watcher(attempt: _, task_handle: take watcher) = take running
+        let Watcher(task_handle: take watcher, ..) = take running
         let _ = task.cancel_join(take watcher)
     }
     for take (_, take fire) in take fires {
@@ -866,6 +867,13 @@ fn run_due_granted[G: send, H: shareable + inert + send](
     }
 }
 
+fn copy_trigger_launch_bytes(source: Bytes) -> Result[Bytes, Refusal] {
+    let mut copied: Bytes = list.new()
+    list.try_reserve(mut copied, list.len(source)) ?=> |cap| Budget(capacity_room(cap))
+    list.append(mut copied, source)
+    Ok(take copied)
+}
+
 fn launch_trigger[G: send, H: shareable + inert + send](
     r: Registry[G, H],
     mut drive: Box[TriggerDrive[G]],
@@ -883,20 +891,23 @@ fn launch_trigger[G: send, H: shareable + inert + send](
         Some(grants) => channel.sender(grants),
         None => return Error(NoEntry),
     }
-    map.reserve(mut drive.active, 1u64)
+    map.try_reserve(mut drive.active, 1u64) ?=> |cap| Budget(capacity_room(cap))
+    map.try_reserve(mut drive.fires, 1u64) ?=> |cap| Budget(capacity_room(cap))
     let context = TriggerContext(attempt: a, to: channel.sender(drive.to), t, at)
     let source = FromAttempt(take grant_to, take context)
-    let raw: Bytes = match copy_bytes(triggers.argument(p)) {
-        Ok(take payload) => take payload,
-        Error(Full(cap)) => return Error(Budget(capacity_room(store_capacity(cap)))),
-        Error(_) => return Error(NoEntry),
-    }
+    let raw = copy_trigger_launch_bytes(triggers.argument(p))?
     let notice = TriggerNotice(attempt: a, to: channel.sender(drive.to))
-    let copied: Caller = clone(drive.author)
-    let caller = take copied
+    let caller = store.Caller(
+        issuer: drive.author.issuer,
+        subject: copy_trigger_launch_bytes(drive.author.subject)?,
+    )
     match go(drive.tasks, take source, take caller, take raw, Some(Triggered(take notice))) {
         Ok(take watcher) => {
-            let running = Watcher(attempt: triggers.number(a), task_handle: take watcher)
+            let running = Watcher(
+                attempt: triggers.number(a),
+                task_handle: take watcher,
+                settled_at: None,
+            )
             map.insert(mut drive.active, triggers.run_id(a), take running)
             Ok(())
         },
@@ -908,16 +919,32 @@ fn finish_trigger[G: send, H: shareable + inert + send](
     mut hd: Head[G, H],
     drive: Box[TriggerDrive[G]],
     a: triggers.Attempt,
-    outcome: triggers.Terminal,
+    take outcome: Outcome,
 ) -> Result[(), store.Error] waits {
     if !triggers.can_finish(store.reader(hd.db)?, store.snapshot(hd.db), drive.tables, a)? {
         return Ok(())
     }
+    let launch_refused = match outcome {
+        Refused(Budget(_)) => true,
+        _ => false,
+    }
+    let terminal = trigger_terminal(take outcome)
     let settled = store.run(
         mut hd.db,
         None,
-        (store.copy_env(a), store.copy_env(drive.tables), store.copy_env(outcome)),
+        (store.copy_env(a), store.copy_env(drive.tables), take terminal, launch_refused),
         fn(mut tx, call_env) -> Result[(), triggers.Error] {
+            if call_env.3 {
+                if let OutOfBytes(requested, available) = call_env.2 {
+                    return triggers.finish_launch_refused(
+                        mut tx,
+                        call_env.1,
+                        call_env.0,
+                        requested,
+                        available,
+                    )
+                }
+            }
             triggers.finish(mut tx, call_env.1, call_env.0, call_env.2)
         },
     )
@@ -963,8 +990,20 @@ fn advance_trigger[G: send, H: shareable + inert + send](
         drive.tables,
         scoped fn(p: triggers.Pending) -> bool {
             let id = triggers.pending_id(p)
-            triggers.cancelling(p)
-                || (!map.contains(drive.active, id) && !map.contains(drive.deferred, id))
+            if triggers.cancelling(p) {
+                return true
+            }
+            if map.contains(drive.active, id) || map.contains(drive.deferred, id) {
+                return false
+            }
+            if triggers.is_granted(p) {
+                for (_, watcher) in drive.active {
+                    if watcher.settled_at == Some(id.version) {
+                        return false
+                    }
+                }
+            }
+            true
         },
     )?
     let Some(take p) = take next else {
@@ -1093,7 +1132,7 @@ fn start_granted[G: send, H: shareable + inert + send](
             if let Error(
                 take problem,
             ) = launch_trigger(hd.r, mut drive, p, a, wanted, hd.tel.t, at) {
-                finish_trigger(mut hd, drive, a, trigger_terminal(Refused(take problem)))?
+                finish_trigger(mut hd, drive, a, Refused(take problem))?
                 end_fire(take fire, Refused, 0)
                 return Ok(GrantedSettled)
             }
@@ -1136,14 +1175,14 @@ fn trigger_done[G: send, H: shareable + inert + send](
     }
     let watched = map.remove(mut drive.active, triggers.run_id(a))
     let fire = map.remove(mut drive.fires, triggers.run_id(a))
-    let completed = if let Some(Watcher(attempt: _, task_handle: take watcher)) = take watched {
+    let completed = if let Some(Watcher(task_handle: take watcher, ..)) = take watched {
         let _ = task.join(take watcher)
         if let Some(take result) = take outcome {
             if let Some(take open) = take fire {
                 end_held_fire(take open, body_tag(result), 0)
             }
             if !closed {
-                finish_trigger(mut hd, drive, a, trigger_terminal(take result))
+                finish_trigger(mut hd, drive, a, take result)
             } else {
                 Ok(())
             }
@@ -1169,10 +1208,11 @@ fn trigger_message[G: send, H: shareable + inert + send](
     closed: bool,
 ) -> Result[(), store.Error] waits {
     let TriggerInput(action: take action) = box.unbox(take pending)
-    let Some(take drive) = replace(mut hd.trigger_drive, None) else {
+    let Some(take selected) = replace(mut hd.trigger_drive, None) else {
         return Ok(())
     }
-    let result = answer_trigger(mut hd, drive, take action, closed)
+    let mut drive = take selected
+    let result = answer_trigger(mut hd, mut drive, take action, closed)
     hd.trigger_drive = Some(take drive)
     take result
 }
@@ -1188,7 +1228,7 @@ fn checked_boundary(take seen: Result[bool, triggers.Error]) -> Result[(), Trigg
 
 fn answer_trigger[G: send, H: shareable + inert + send](
     mut hd: Head[G, H],
-    drive: Box[TriggerDrive[G]],
+    mut drive: Box[TriggerDrive[G]],
     take action: TriggerAction,
     closed: bool,
 ) -> Result[(), store.Error] waits {
@@ -1201,7 +1241,7 @@ fn answer_trigger[G: send, H: shareable + inert + send](
             let reply: Result[Outcome, TriggerCallError] = if stopped {
                 Error(Closed)
             } else {
-                trigger_effect(mut hd, drive.tables, drive.author, a, key, arg)?
+                answer_trigger_call(mut hd, mut drive, a, key, arg, None)?
             }
             let _ = channel.send(answer, take reply)
         },
@@ -1209,15 +1249,7 @@ fn answer_trigger[G: send, H: shareable + inert + send](
             let reply: Result[Outcome, TriggerCallError] = if stopped {
                 Error(Closed)
             } else {
-                trigger_effect_with_finish(
-                    mut hd,
-                    drive.tables,
-                    drive.author,
-                    a,
-                    key,
-                    arg,
-                    Some(take terminal),
-                )?
+                answer_trigger_call(mut hd, mut drive, a, key, arg, Some(take terminal))?
             }
             let _ = channel.send(answer, take reply)
         },
@@ -1266,6 +1298,41 @@ fn answer_trigger[G: send, H: shareable + inert + send](
         },
     }
     Ok(())
+}
+
+fn answer_trigger_call[G: send, H: shareable + inert + send](
+    mut hd: Head[G, H],
+    mut drive: Box[TriggerDrive[G]],
+    a: triggers.Attempt,
+    key: Bytes,
+    arg: Bytes,
+    take finish: Option[triggers.Terminal],
+) -> Result[Result[Outcome, TriggerCallError], store.Error] waits {
+    let before = store.main_commit_version(hd.db)
+    let reply = trigger_effect_with_finish(
+        mut hd,
+        drive.tables,
+        drive.author,
+        a,
+        key,
+        arg,
+        take finish,
+    )?
+    let after = store.main_commit_version(hd.db)
+    // Both trigger_call_finish and a fenced body can finish the attempt in this
+    // commit. Its new granted triggers share the version and wait for TriggerDone's join.
+    if after != before
+        && !hd.cut
+        && !triggers.can_finish(store.reader(hd.db)?, store.snapshot(hd.db), drive.tables, a)? {
+        let _ = map.update(
+            mut drive.active,
+            triggers.run_id(a),
+            scoped fn(mut watcher: Watcher) {
+                watcher.settled_at = Some(after)
+            },
+        )
+    }
+    Ok(take reply)
 }
 
 fn mark_trigger_hold[G: send, H: shareable + inert + send](
