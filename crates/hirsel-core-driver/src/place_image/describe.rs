@@ -3,11 +3,12 @@
 //! registration and factory, so this launch evaluates the retained CoreIR.
 use super::*;
 use crate::AssemblyRecord;
-use crate::code_admission::{AdmittedModule, ReleaseLease, RuntimeRelease};
+use crate::code_admission::{AdmittedModule, ReleaseLease, RuntimeRelease, limits, packed};
 use crate::test_eval::Evaluated;
 use hirsel_core_eval::{EntryObservations, Nans, Outcome};
 use hirsel_core_ids::encoding::{read_compact_prefix, write_compact};
 use hirsel_core_ids::launch::Metadata;
+use hirsel_core_ir::release_recipe::ObjectRef;
 use hirsel_core_layout::{Layout, Tag, case_of};
 use std::io::{self, Write};
 
@@ -66,7 +67,7 @@ struct DescribeInput {
     entry: Identity,
     decl: EntryDecl,
     revisions: hirsel_core_eval::Revisions,
-    members: usize,
+    chunks: usize,
 }
 
 type Constants = Vec<(hirsel_core_ids::DefPath, Arc<hirsel_core_ir::StaticValue>)>;
@@ -82,6 +83,7 @@ impl RuntimeRelease {
         mut out: impl Write,
         mut checkpoint: impl FnMut() -> io::Result<()>,
     ) -> Result<(), NativeStop> {
+        let _phase = crate::meter::trace::span("packed Describe snapshot");
         checkpoint()?;
         let (head, digest) = hirsel_mod::named(module)
             .map_err(|why| NativeStop::Entry(format!("module: {why:?}")))?;
@@ -108,6 +110,9 @@ impl RuntimeRelease {
             .identity
             .clone();
         let export = &self.closure.export;
+        let mut members: Vec<_> = export.units.iter().collect();
+        members.sort_by_key(|(_, unit)| unit.code.pack);
+        let chunks = members.chunk_by(|(_, a), (_, b)| a.code.pack == b.code.pack);
         let header =
             DescribeInput {
                 root: self.root(),
@@ -130,17 +135,28 @@ impl RuntimeRelease {
                     .iter()
                     .map(|(id, at)| (id.digest(), hirsel_core_ir::code_revision(*at)))
                     .collect(),
-                members: export.units.len(),
+                chunks: chunks.clone().count(),
             };
         write_compact(&mut out, &header)?;
-        let source = lease.body_source(&self.recipe().packs);
-        let mut members: Vec<_> = export.units.iter().collect();
-        members.sort_by_key(|(_, unit)| unit.code.pack);
-        for (identity, unit) in members {
+        let packs = &self.recipe().packs;
+        let source = lease.body_source(packs);
+        for chunk in chunks {
             checkpoint()?;
-            let body = source.read_body(&unit.code)?;
-            write_compact(&mut out, &(identity, &unit.values, body.len()))?;
-            out.write_all(&body)?;
+            let pack = chunk[0].1.code.pack.map(|index| packs[index as usize]);
+            write_compact(&mut out, &(pack, chunk.len()))?;
+            if let Some(pack) = pack {
+                // Admission already checked each member against this content-addressed pack.
+                // Give the inspector the pooled rows directly.
+                out.write_all(&source.read_verified(ObjectKind::Body, &pack)?)?;
+            }
+            for (identity, unit) in chunk {
+                checkpoint()?;
+                let body = unit.code.body;
+                write_compact(&mut out, &(identity, &unit.values, body))?;
+                if pack.is_none() {
+                    out.write_all(&source.read_verified(ObjectKind::Body, &body)?)?;
+                }
+            }
         }
         checkpoint()?;
         out.flush()?;
@@ -161,31 +177,47 @@ pub fn evaluate_packed_describe(
             "the Describe input names a different packed assembly".into(),
         ));
     }
-    let mut members = BTreeMap::new();
-    for _ in 0..header.members {
-        let ((identity, values, len), rest): ((Identity, Constants, usize), _) =
-            read_compact_prefix(bytes)?;
-        let (body, rest) = rest
-            .split_at_checked(len)
-            .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
-        if members.insert(identity, (body, values)).is_some() {
-            return Err(NativeStop::Entry("duplicate Describe member".into()));
-        }
+    // unbounded-ok: the launcher copies already-admitted packs into a private
+    // snapshot and runs this inspector under a process memory limit.
+    let budget = limits::local_budget();
+    let mut seen = BTreeSet::new();
+    let mut join = hirsel_core_materialize::Join::new(&header.entry);
+    let mut result = None;
+    for _ in 0..header.chunks {
+        let ((pack, count), rest): ((Option<ObjectRef>, usize), _) = read_compact_prefix(bytes)?;
         bytes = rest;
+        let pack = pack
+            .map(|pack| {
+                let frame = describe_frame(&mut bytes, pack)?;
+                Ok::<_, NativeStop>(packed::decode_pack(frame, pack.hash, &budget.debit())?)
+            })
+            .transpose()?;
+        for _ in 0..count {
+            let ((identity, values, body), rest): ((Identity, Constants, ObjectRef), _) =
+                read_compact_prefix(bytes)?;
+            bytes = rest;
+            if !seen.insert(identity.clone()) {
+                return Err(NativeStop::Entry("duplicate Describe member".into()));
+            }
+            let mut module = match &pack {
+                Some(pack) => {
+                    let index = pack.find_body(body.hash).ok_or_else(|| {
+                        NativeStop::Entry("the Describe member is absent from its pack".into())
+                    })?;
+                    pack.unpack_module(index).map_err(AdmissionError::from)?
+                }
+                None => normal::assembly_module(describe_frame(&mut bytes, body)?),
+            };
+            hirsel_code_admission::bind_module_constants(&mut module, &values);
+            if identity == header.entry {
+                result = Some(result_layout(&identity, &header.decl, &module)?);
+            }
+            join.add(&identity, Cow::Owned(module), FuncId(0))
+                .map_err(NativeStop::Entry)?;
+        }
     }
     if !bytes.is_empty() {
         return Err(NativeStop::Entry("trailing Describe input".into()));
-    }
-    let mut join = hirsel_core_materialize::Join::new(&header.entry);
-    let mut result = None;
-    for (identity, (body, values)) in members {
-        let mut module = normal::assembly_module(body);
-        hirsel_code_admission::bind_module_constants(&mut module, &values);
-        if identity == header.entry {
-            result = Some(result_layout(&identity, &header.decl, &module)?);
-        }
-        join.add(&identity, Cow::Owned(module), FuncId(0))
-            .map_err(NativeStop::Entry)?;
     }
     let (module, function) = join.finish().map_err(NativeStop::Entry)?;
     let launch = Metadata::embedded(Some(digest.0), &header.target, header.n_place, true)
@@ -198,6 +230,15 @@ pub fn evaluate_packed_describe(
         &header.revisions,
         &launch,
     )
+}
+
+fn describe_frame<'a>(bytes: &mut &'a [u8], object: ObjectRef) -> io::Result<&'a [u8]> {
+    let len = usize::try_from(object.len).map_err(io::Error::other)?;
+    let (frame, rest) = bytes
+        .split_at_checked(len)
+        .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
+    *bytes = rest;
+    Ok(frame)
 }
 
 struct ResultLayout {
@@ -298,4 +339,90 @@ fn evaluate_description(
         wall_time: std::time::Duration::ZERO,
         outcome_record: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packed_describe_evaluates_a_callee_from_pooled_rows() {
+        let mut module = hirsel_core_ir::text::parse(
+            r#"core v1
+type t0 = own "core@1/core/Exit" { status: u8 }
+type t1 = own "Result" | Ok { } | Error { error: t0 }
+sig g0 = () -> () dest t1
+sig g1 = () -> (u8)
+inst n0 = app@1/main/serve [] []
+inst n1 = app@1/main/status [] []
+fn f0 = n0 g0 {
+  addr a0 = v0 : t1
+  addr a1 = a0 case 1 0 : t0
+  addr a2 = a1 field 0 : u8
+b0(v0: ptr(place t1)):
+  step
+  v1: u8 = call f1 g1 ()
+  address a0
+  set_case a0, 1
+  address a1
+  address a2
+  store a2, v1
+  return
+}
+fn f1 = n1 g1 {
+b0:
+  v0: u8 = const 37
+  return v0
+}
+"#,
+        )
+        .unwrap();
+        let entry = module.identity(module.functions[0].instance);
+        let callee = module.identity(module.functions[1].instance);
+        let positions = hirsel_core_ir::source::SourceMap::default();
+        let object = |bytes: &[u8]| ObjectRef {
+            hash: ObjectKind::Body.hash(bytes),
+            len: bytes.len() as u64,
+        };
+        let (callee_body, callee_annex) =
+            normal::encode_with_annex(&module, FuncId(1), &positions.positions());
+        module.functions[1].body = None;
+        let (entry_body, _) = normal::encode_with_annex(&module, FuncId(0), &positions.positions());
+        let mut builder = normal::PackedClosureBuilder::default();
+        let callee_ref = object(&callee_body.bytes);
+        builder
+            .add_body(callee_ref.hash, &callee_body.bytes, &callee_annex.encode())
+            .unwrap();
+        let pack = packed::compress_pack(&builder.encode()).unwrap();
+
+        let header = DescribeInput {
+            root: ContentHash::of_bytes(b"recipe"),
+            digest: ContentHash::of_bytes(b"assembly"),
+            target: crate::host::HOST_TARGET.triple().to_owned(),
+            n_place: 4096,
+            revision: ContentHash::default(),
+            limit: 1 << 20,
+            decl: EntryDecl {
+                unit: false,
+                exit: true,
+                parameters: Vec::new(),
+                error: None,
+            },
+            entry: entry.clone(),
+            revisions: Default::default(),
+            chunks: 2,
+        };
+        let mut snapshot = Vec::new();
+        let values = Constants::new();
+        write_compact(&mut snapshot, &header).unwrap();
+        write_compact(&mut snapshot, &(None::<ObjectRef>, 1_usize)).unwrap();
+        write_compact(&mut snapshot, &(entry, &values, object(&entry_body.bytes))).unwrap();
+        snapshot.extend_from_slice(&entry_body.bytes);
+        write_compact(&mut snapshot, &(Some(object(&pack)), 1_usize)).unwrap();
+        snapshot.extend_from_slice(&pack);
+        write_compact(&mut snapshot, &(callee, &values, callee_ref)).unwrap();
+
+        let result = evaluate_packed_describe(&snapshot, header.root, header.digest).unwrap();
+        assert_eq!(result.status, 37, "{:?}", result.stderr);
+    }
 }
