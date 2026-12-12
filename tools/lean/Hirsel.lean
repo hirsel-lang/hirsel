@@ -322,6 +322,12 @@ def getIndex {C α : Type} {valid : C → Nat → Prop} [GetElem? C Nat α valid
   | some x => .ok x
   | none => .error .bounds
 
+def list.clear (_ : List α) : List α := []
+
+def list.remove (xs : List α) (i : UInt64) : Except Cause (α × List α) := do
+  let removed ← getIndex xs i
+  return (removed, xs.eraseIdx i.toNat)
+
 def checkedAdd [Width α] (a b : α) : Except Cause α :=
   match int.checked_add a b with
   | some x => .ok x

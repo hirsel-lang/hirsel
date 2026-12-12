@@ -1,5 +1,11 @@
 use super::*;
 
+struct MatchArm {
+    pattern: NodeId,
+    guard: Option<String>,
+    body: NodeId,
+}
+
 impl Fx<'_, '_> {
     // ---- statements ----
 
@@ -52,6 +58,15 @@ impl Fx<'_, '_> {
                     Some(t) => format!(" : {}", self.m.ty(s, t, &self.f.generics)?),
                     None => String::new(),
                 };
+                if self.s.kind(value) == K::Call
+                    && let Some(v) = self.list_update(out, value, ind)?
+                {
+                    if els.is_some() {
+                        bail!("{}: a list update in `let … else`", self.f.name);
+                    }
+                    writeln!(out, "{p}{kw} {pat_s}{ty_s} := {v}").unwrap();
+                    return Ok(());
+                }
                 if s.kind(value) == K::Match {
                     let (m, effectful) = self.match_expr(value, ind + 2)?;
                     let bind = if effectful { "←" } else { ":=" };
@@ -73,12 +88,10 @@ impl Fx<'_, '_> {
                 }
             }
             K::Assign => {
-                if s.tok(n) != "=" {
-                    bail!("{}: compound assignment `{}`", self.f.name, s.text(n));
-                }
-                let lhs = s.text(s.kid(n, 0)?);
+                let place = s.kid(n, 0)?;
+                let lhs = s.text(place);
                 let rhs = self.expr(s.kid(n, 1)?)?;
-                let segs: Vec<&str> = lhs.split('.').collect();
+                let segs: Vec<&str> = lhs.split('.').map(str::trim).collect();
                 if Some(segs[0]) == self.state_param() {
                     bail!("{}: assignment to the state `{lhs}`", self.f.name);
                 }
@@ -88,6 +101,14 @@ impl Fx<'_, '_> {
                         self.f.name
                     );
                 }
+                let rhs = match s.tok(n) {
+                    "=" => rhs,
+                    "+=" if matches!(s.kind(place), K::Path | K::Projection) => {
+                        let old = self.expr(place)?;
+                        self.checked_add(n, old, rhs)?
+                    }
+                    _ => bail!("{}: compound assignment `{}`", self.f.name, s.text(n)),
+                };
                 writeln!(out, "{p}{} := {}", mangle(segs[0]), update(&segs, &rhs)).unwrap();
             }
             K::ExpressionStatement => {
@@ -165,6 +186,20 @@ impl Fx<'_, '_> {
             }
             _ => {}
         }
+        if s.kind(e) == K::Call
+            && let Some(v) = self.list_update(out, e, ind)?
+        {
+            if tail == Tail::Result {
+                bail!(
+                    "{}: a list update as the result of a fallible body",
+                    self.f.name
+                );
+            }
+            if tail == Tail::Pure {
+                writeln!(out, "{p}pure {v}").unwrap();
+            }
+            return Ok(());
+        }
         if tail == Tail::Result {
             if let Some(x) = self.result_ctor(e, "Ok")? {
                 writeln!(out, "{p}pure {}", atom(x)).unwrap();
@@ -222,6 +257,63 @@ impl Fx<'_, '_> {
             ),
         }
         Ok(())
+    }
+
+    fn list_update(&mut self, out: &mut String, call: NodeId, ind: usize) -> R<Option<String>> {
+        let s = self.s;
+        let callee = s.text(s.kid(call, 0)?);
+        if !matches!(callee.rsplit('.').next(), Some("clear" | "remove")) {
+            return Ok(None);
+        }
+        let (lean, removes) = match self.resolve(call)? {
+            Resolved::Builtin(path @ "core@1/list/clear") => {
+                (BUILTINS.iter().find(|(p, _)| *p == path).unwrap().1, false)
+            }
+            Resolved::Prelude(p) if p.path == "std@1/list/remove" => (p.lean, true),
+            _ => return Ok(None),
+        };
+        let target = s.kid(call, 1)?;
+        let place = s.kid(target, 0)?;
+        let segs: Vec<_> = s.text(place).split('.').map(str::trim).collect();
+        if s.kind(target) != K::Unary
+            || s.tok(target) != "mut"
+            || !matches!(s.kind(place), K::Path | K::Projection)
+            || segs
+                .iter()
+                .any(|seg| !seg.chars().all(|c| c.is_alphanumeric() || c == '_'))
+            || !self.muts.contains(segs[0])
+            || Some(segs[0]) == self.state_param()
+        {
+            bail!(
+                "{}: `{callee}` needs a mutable local or its field",
+                self.f.name
+            );
+        }
+        let p = pad(ind);
+        let current = segs
+            .iter()
+            .map(|seg| mangle(seg))
+            .collect::<Vec<_>>()
+            .join(".");
+        let (value, replacement) = if removes {
+            if !self.has_causes || self.f.prog.is_some() {
+                bail!("{}: list.remove needs a cause-only body", self.f.name);
+            }
+            let index = atom(self.expr(s.kid(call, 2)?)?);
+            let temp = "«list.removed»";
+            writeln!(out, "{p}let {temp} ← {lean} {current} {index}").unwrap();
+            (format!("{temp}.1"), format!("{temp}.2"))
+        } else {
+            ("()".into(), format!("{lean} {current}"))
+        };
+        writeln!(
+            out,
+            "{p}{} := {}",
+            mangle(segs[0]),
+            update(&segs, &replacement)
+        )
+        .unwrap();
+        Ok(Some(value))
     }
 
     pub(super) fn is_prog_call(&mut self, call: NodeId) -> R<bool> {
@@ -287,19 +379,16 @@ impl Fx<'_, '_> {
     ) -> R<()> {
         let s = self.s;
         let p = pad(ind);
-        let kids = s.kids(n);
-        let sc = self.scrutinee(kids[0])?;
-        writeln!(out, "{p}match {sc} with").unwrap();
-        for &arm in &kids[1..] {
-            if s.kids(arm).len() == 3 {
-                bail!(
-                    "{}: guarded match arms are unsupported in Lean extraction",
-                    self.f.name
-                );
-            }
-            let pat = self.arm_pattern(s.kid(arm, 0)?)?;
+        let sc = self.scrutinee(s.kid(n, 0)?)?;
+        let arms = self.match_arms(n)?;
+        let (subject, patterns) = self.match_subject(out, sc, &arms, ind)?;
+        writeln!(out, "{p}match {subject} with").unwrap();
+        for (arm, pat) in arms.into_iter().zip(patterns) {
             writeln!(out, "{p}| {pat} =>").unwrap();
-            let body = s.kid(arm, 1)?;
+            if arm.guard.is_some() {
+                self.use_pattern_names(out, arm.pattern, ind + 2);
+            }
+            let body = arm.body;
             if s.kind(body) == K::Block {
                 self.block(out, body, ind + 2, tail)?;
             } else {
@@ -311,32 +400,133 @@ impl Fx<'_, '_> {
 
     /// A `match` value; arms one per line at `arm_ind`.
     pub(super) fn match_expr(&mut self, n: NodeId, arm_ind: usize) -> R<(String, bool)> {
-        let s = self.s;
-        let kids = s.kids(n);
-        let sc = self.scrutinee(kids[0])?;
-        let mut arms = Vec::new();
-        for &arm in &kids[1..] {
-            if s.kids(arm).len() == 3 {
-                bail!(
-                    "{}: guarded match arms are unsupported in Lean extraction",
-                    self.f.name
-                );
-            }
-            let pat = self.arm_pattern(s.kid(arm, 0)?)?;
-            let v = self.block_value(s.kid(arm, 1)?)?;
-            arms.push((pat, v));
+        let sc = self.scrutinee(self.s.kid(n, 0)?)?;
+        let arms = self.match_arms(n)?;
+        let values = arms
+            .iter()
+            .map(|arm| self.block_value(arm.body))
+            .collect::<R<Vec<_>>>()?;
+        let guarded = arms.iter().any(|arm| arm.guard.is_some());
+        let effectful = values.iter().any(|v| v.contains('←'))
+            || arms
+                .iter()
+                .filter_map(|arm| arm.guard.as_ref())
+                .any(|g| g.contains('←'))
+            || (guarded && sc.contains('←'));
+        let mut out = String::new();
+        let p = pad(arm_ind);
+        let (subject, patterns) = self.match_subject(&mut out, sc, &arms, arm_ind)?;
+        if guarded {
+            let prefix = if effectful { "(do" } else { "_root_.Id.run do" };
+            out.insert_str(0, &format!("{prefix}\n"));
+            write!(out, "{p}match {subject} with").unwrap();
+        } else {
+            write!(out, "match {subject} with").unwrap();
         }
-        let effectful = arms.iter().any(|(_, v)| v.contains('←'));
-        let mut out = format!("match {sc} with");
-        for (pat, v) in arms {
-            let branch = if effectful {
+        for ((arm, pat), v) in arms.into_iter().zip(patterns).zip(values) {
+            if arm.guard.is_some() {
+                write!(out, "\n{p}| {pat} =>\n").unwrap();
+                self.use_pattern_names(&mut out, arm.pattern, arm_ind + 2);
+                write!(out, "{p}  pure {}", atom(v)).unwrap();
+                continue;
+            }
+            let branch = if guarded {
+                format!("pure {}", atom(v))
+            } else if effectful {
                 format!("do pure {}", atom(v))
             } else {
                 v
             };
             write!(out, "\n{}| {pat} => {branch}", pad(arm_ind)).unwrap();
         }
+        if guarded && effectful {
+            out.push(')');
+        }
         Ok((out, effectful))
+    }
+
+    fn match_arms(&mut self, n: NodeId) -> R<Vec<MatchArm>> {
+        self.s.kids(n)[1..]
+            .iter()
+            .map(|&arm| {
+                let kids = self.s.kids(arm);
+                Ok(MatchArm {
+                    pattern: kids[0],
+                    guard: (kids.len() == 3).then(|| self.cond(kids[1])).transpose()?,
+                    body: kids[kids.len() - 1],
+                })
+            })
+            .collect()
+    }
+
+    fn match_subject(
+        &mut self,
+        out: &mut String,
+        sc: String,
+        arms: &[MatchArm],
+        ind: usize,
+    ) -> R<(String, Vec<String>)> {
+        let Some(last_guard) = arms.iter().rposition(|arm| arm.guard.is_some()) else {
+            let patterns = arms
+                .iter()
+                .map(|arm| self.arm_pattern(arm.pattern))
+                .collect::<R<_>>()?;
+            return Ok((sc, patterns));
+        };
+        let subject = "«match.subject»";
+        let tag = "«_match.arm»";
+        let p = pad(ind);
+        writeln!(out, "{p}let {subject} := {sc}").unwrap();
+        let effectful = arms
+            .iter()
+            .filter_map(|arm| arm.guard.as_ref())
+            .any(|g| g.contains('←'));
+        let bind = if effectful {
+            "← (do"
+        } else {
+            ":= _root_.Id.run do"
+        };
+        writeln!(out, "{p}let {tag} : _root_.Nat {bind}").unwrap();
+        // Select the first matching guarded arm. Zero leaves dispatch to the
+        // unguarded arms, which still provide the original exhaustive coverage.
+        for (i, arm) in arms[..=last_guard].iter().enumerate() {
+            // The outer Option makes the fallback valid for irrefutable patterns too.
+            let pat =
+                self.map_arm_pattern(arm.pattern, &|pat| format!("_root_.Option.some ({pat})"))?;
+            writeln!(
+                out,
+                "{p}  match _root_.Option.some {subject} with\n{p}  | {pat} =>"
+            )
+            .unwrap();
+            self.use_pattern_names(out, arm.pattern, ind + 4);
+            match &arm.guard {
+                Some(guard) => writeln!(out, "{p}    if {guard} then return {}", i + 1).unwrap(),
+                None => writeln!(out, "{p}    return 0").unwrap(),
+            }
+            writeln!(out, "{p}  | _ => pure ()").unwrap();
+        }
+        let end = if effectful { ")" } else { "" };
+        writeln!(out, "{p}  return 0{end}").unwrap();
+        let patterns = arms
+            .iter()
+            .enumerate()
+            .map(|(i, arm)| {
+                let index = arm
+                    .guard
+                    .as_ref()
+                    .map_or_else(|| "_".to_owned(), |_| (i + 1).to_string());
+                self.map_arm_pattern(arm.pattern, &|pat| format!("{index}, {pat}"))
+            })
+            .collect::<R<_>>()?;
+        Ok((format!("{tag}, {subject}"), patterns))
+    }
+
+    fn use_pattern_names(&self, out: &mut String, pattern: NodeId, ind: usize) {
+        let mut names = Vec::new();
+        self.pattern_names(pattern, &mut names);
+        for name in names {
+            writeln!(out, "{}let _ := {name}", pad(ind)).unwrap();
+        }
     }
 
     /// `while let P = e { body }`: a fuel-bounded `Hirsel.loop` over the one local it updates.

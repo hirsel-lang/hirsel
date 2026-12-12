@@ -130,7 +130,7 @@ impl<'a, 'm> Fx<'a, 'm> {
         {
             return Ok(format!("({bits} : UInt{width})"));
         }
-        let segs: Vec<&str> = text.split('.').collect();
+        let segs: Vec<&str> = text.split('.').map(str::trim).collect();
         let head = segs[0];
         let mut out = if Some(head) == self.state_param() {
             "(← Hirsel.get)".to_owned()
@@ -234,7 +234,16 @@ impl<'a, 'm> Fx<'a, 'm> {
             }
             K::Binary => self.binary(n, false)?,
             K::Projection => {
-                let e = self.expr(s.kid(n, 0)?)?;
+                let base = s.kid(n, 0)?;
+                let e = self.expr(base)?;
+                // CoreIR may anchor an index check at the whole indexed field access.
+                let mut place = base;
+                while matches!(s.kind(place), K::Projection | K::Group) {
+                    place = s.kid(place, 0)?;
+                }
+                if s.kind(place) == K::Index {
+                    self.joined_failures.insert(s.span(n));
+                }
                 format!("{}.{}", atom(e), mangle(s.tok(n)))
             }
             K::Call => self.call(n, false)?,
@@ -248,9 +257,14 @@ impl<'a, 'm> Fx<'a, 'm> {
                 let a = self.block_value(kids[1])?;
                 let b = self.block_value(kids[2])?;
                 if a.contains('←') || b.contains('←') {
-                    bail!("{}: an effect inside an `if` value", self.f.name);
+                    format!(
+                        "(← (if {c} then (do pure {}) else (do pure {})))",
+                        atom(a),
+                        atom(b)
+                    )
+                } else {
+                    format!("if {c} then {a} else {b}")
                 }
-                format!("if {c} then {a} else {b}")
             }
             other => bail!(
                 "{}: unsupported expression {other:?} `{}`",
@@ -316,20 +330,23 @@ impl<'a, 'm> Fx<'a, 'm> {
                     format!("decide ({l} {op} {r})")
                 }
             }
-            "+" if self.has_causes && self.f.prog.is_none() => {
-                let checked = self.join.at(span).any(|inst| matches!(inst, Inst::Binary { op: hirsel_core_ir::BinaryOp::Add, left, .. } if self.join.body.values[left.index()].int().is_some_and(|(signed, _)| !signed)));
-                if !checked {
-                    bail!(
-                        "{}: no checked unsigned addition at `{}`",
-                        self.f.name,
-                        s.text(n)
-                    );
-                }
-                self.joined_failures.insert(span);
-                format!("(← Hirsel.checkedAdd {} {})", atom(l), atom(r))
-            }
+            "+" => self.checked_add(n, l, r)?,
             _ => bail!("{}: unsupported operator `{op}`", self.f.name),
         })
+    }
+
+    pub(super) fn checked_add(&mut self, n: NodeId, l: String, r: String) -> R<String> {
+        let span = self.s.span(n);
+        let checked = self.join.at(span).any(|inst| matches!(inst, Inst::Binary { op: hirsel_core_ir::BinaryOp::Add, left, .. } if self.join.body.values[left.index()].int().is_some_and(|(signed, _)| !signed)));
+        if !self.has_causes || self.f.prog.is_some() || !checked {
+            bail!(
+                "{}: no checked unsigned addition at `{}`",
+                self.f.name,
+                self.s.text(n)
+            );
+        }
+        self.joined_failures.insert(span);
+        Ok(format!("(← Hirsel.checkedAdd {} {})", atom(l), atom(r)))
     }
 
     /// An `if` condition: comparisons stay propositions.
@@ -489,6 +506,12 @@ impl<'a, 'm> Fx<'a, 'm> {
                         bail!("{}: list.slice needs a cause-only body", self.f.name)
                     }
                     "core@1/core/clone" => self.expr(args[0]),
+                    "core@1/list/clear" => {
+                        bail!(
+                            "{}: list.clear needs a statement or let binding",
+                            self.f.name
+                        )
+                    }
                     "core@1/list/push" => {
                         let place = if s.kind(args[0]) == K::Unary {
                             s.kid(args[0], 0)?
@@ -542,7 +565,7 @@ impl<'a, 'm> Fx<'a, 'm> {
 
     // ---- patterns ----
 
-    fn pattern_names(&self, n: NodeId, names: &mut Vec<String>) {
+    pub(super) fn pattern_names(&self, n: NodeId, names: &mut Vec<String>) {
         let s = self.s;
         match s.kind(n) {
             K::OrPattern => self.pattern_names(s.kids(n)[0], names),
@@ -559,16 +582,24 @@ impl<'a, 'm> Fx<'a, 'm> {
     }
 
     pub(super) fn arm_pattern(&mut self, n: NodeId) -> R<String> {
+        self.map_arm_pattern(n, &|pat| pat)
+    }
+
+    pub(super) fn map_arm_pattern(
+        &mut self,
+        n: NodeId,
+        wrap: &impl Fn(String) -> String,
+    ) -> R<String> {
         if self.s.kind(n) == K::OrPattern {
             return self
                 .s
                 .kids(n)
                 .iter()
-                .map(|&alt| self.arm_pattern(alt))
+                .map(|&alt| self.map_arm_pattern(alt, wrap))
                 .collect::<R<Vec<_>>>()
                 .map(|alts| alts.join(" | "));
         }
-        self.pattern(n)
+        self.pattern(n).map(wrap)
     }
 
     pub(super) fn pattern(&mut self, n: NodeId) -> R<String> {

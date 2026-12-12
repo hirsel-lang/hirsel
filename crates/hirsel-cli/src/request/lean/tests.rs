@@ -178,3 +178,152 @@ fn bad_float(x: f64) -> f64 {
         "{batched}"
     );
 }
+
+#[test]
+fn lean_list_updates_write_back_and_return_the_removed_element() {
+    let lean = extract_fixture(
+        r#"
+type Row { items: List[u64] }
+type Removed { item: u64, row: Row }
+
+fn clear_items(row: Row) -> Row {
+    let mut next = clone(row)
+    list.clear(mut next.items)
+    take next
+}
+
+fn remove_item(row: Row, i: u64, offset: u64) -> Removed {
+    let mut next = clone(row)
+    let item = list.remove(mut next.items, i + offset)
+    Removed(item: item, row: take next)
+}
+"#,
+        &["clear_items", "remove_item"],
+        true,
+    );
+    assert!(
+        lean.contains("next := { next with items := Hirsel.list.clear next.items }"),
+        "{lean}"
+    );
+    assert!(
+        lean.contains(
+            "let «list.removed» ← Hirsel.list.remove next.items (← Hirsel.checkedAdd i offset)\n  \
+             next := { next with items := «list.removed».2 }\n  \
+             let item := «list.removed».1"
+        ),
+        "{lean}"
+    );
+}
+
+#[test]
+fn lean_guard_failure_reaches_later_arms_in_statements_and_values() {
+    let lean = extract_fixture(
+        r#"
+type Choice = A(u64) | B(u64) | Unset
+
+fn guarded_stmt(x: Choice) -> u64 {
+    let mut result = 0u64
+    match x {
+        B(b) => { result = b },
+        A(a) if a == 1 => { result = 11u64 },
+        A(a) if a == 2 => { return 22u64 },
+        A(a) => { result = a },
+        Unset => {},
+    }
+    result
+}
+
+fn guarded_value(x: Choice) -> u64 {
+    let result = match x {
+        A(a) | B(a) if a == 1 => 11u64,
+        A(a) if a == 2 => 22u64,
+        A(a) | B(a) => a,
+        Unset => 0u64,
+    }
+    result
+}
+
+fn guarded_effect(x: Choice, offset: u64) -> u64 {
+    let result = match x {
+        B(b) => b,
+        A(a) if a + offset == 1 => 11u64,
+        A(a) if a == 2 => 22u64,
+        A(a) => a,
+        Unset => 0u64,
+    }
+    result
+}
+"#,
+        &["guarded_stmt", "guarded_value", "guarded_effect"],
+        false,
+    );
+    assert!(
+        lean.contains("match _root_.Option.some «match.subject» with"),
+        "{lean}"
+    );
+    assert!(
+        lean.contains("| _root_.Option.some (Choice.B b) =>\n      let _ := b\n      return 0"),
+        "{lean}"
+    );
+    assert!(
+        lean.contains("if a == (1 : UInt64) then return 2\n    | _ => pure ()"),
+        "{lean}"
+    );
+    assert!(
+        lean.contains("| 3, Choice.A a =>\n    let _ := a\n    return (22 : UInt64)"),
+        "{lean}"
+    );
+    assert!(
+        lean.contains("| _root_.Option.some (Choice.A a) | _root_.Option.some (Choice.B a) =>"),
+        "{lean}"
+    );
+    assert!(
+        lean.contains(
+            "| 1, Choice.A a | 1, Choice.B a =>\n      let _ := a\n      pure (11 : UInt64)"
+        ),
+        "{lean}"
+    );
+    assert!(
+        lean.contains("| _, Choice.A a | _, Choice.B a => pure a"),
+        "{lean}"
+    );
+    assert!(
+        lean.contains("let «_match.arm» : _root_.Nat ← (do")
+            && lean.contains("(← Hirsel.checkedAdd a offset)"),
+        "{lean}"
+    );
+}
+
+fn extract_fixture(source: &str, names: &[&str], with_std: bool) -> String {
+    use hirsel_core_ids::PackageId;
+
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = dir.path().join("inputs.json");
+    let mut inputs = hirsel_driver_fixtures::request_inputs(source, dir.path());
+    if with_std {
+        let root = super::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut libraries = hirsel_driver_fixtures::langarena_inputs(
+            &root,
+            &root.join("core/core"),
+            &root.join("core/langarena"),
+        );
+        libraries.packages.pop();
+        inputs.packages[0].dependencies = vec![PackageId::v1("core"), PackageId::v1("std")];
+        libraries.packages.append(&mut inputs.packages);
+        inputs = libraries;
+    }
+    std::fs::write(&manifest, serde_json::to_vec(&inputs).unwrap()).unwrap();
+    let product = super::check(
+        hirsel_compiler_id::IDENTITY,
+        &manifest,
+        &dir.path().join("store"),
+    )
+    .unwrap();
+    let names = names
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect::<Vec<_>>();
+    let extracted = super::extract(&product, "app@1/main", &names).unwrap();
+    assert!(extracted.refusals.is_empty(), "{}", extracted.report);
+    extracted.lean
+}

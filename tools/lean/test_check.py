@@ -37,10 +37,15 @@ class LeanVerdict(unittest.TestCase):
                     key = args[args.index('--key') + 1]
                     if args[3] == 'put':
                         stored[key] = json.loads(args[args.index('--outcome') + 1])
+                        return subprocess.CompletedProcess(args, 0,
+                                                           json.dumps(dict(v=2, exit=0, result={})), '')
                     else:
                         outcome = stored.get(key)
-                        return subprocess.CompletedProcess(args, 0 if outcome else 1,
-                                                           json.dumps({'hit': bool(outcome), 'outcome': outcome}), '')
+                        status = 0 if outcome else 1
+                        reply = dict(v=2, exit=status,
+                                     result=dict(hit=bool(outcome), outcome=outcome),
+                                     error=None if outcome else dict(code='verdict_missing'))
+                        return subprocess.CompletedProcess(args, status, json.dumps(reply), '')
                 if list(args[:2]) == ['lake', 'build'] and 'bad change' in proof.read_text():
                     return subprocess.CompletedProcess(args, 1, 'Lean rejected the changed proof', None)
                 return subprocess.CompletedProcess(args, 0, '', '')
@@ -51,6 +56,7 @@ class LeanVerdict(unittest.TestCase):
                   patch.object(check.sys, 'argv', argv), patch.object(check.shutil, 'which', side_effect=lambda name: name),
                   patch.object(check.store_tests, 'inputs', return_value=inputs),
                   patch.object(check.subprocess, 'run', side_effect=invoke),
+                  patch.object(check, 'verify_fleet_probes'),
                   patch.object(check, 'verify_extractions') as extract,
                   patch.object(check, 'check_axioms', return_value=[]),
                   patch.object(check, 'sensitivity'), patch.object(check, 'differential', return_value=True),

@@ -43,6 +43,8 @@ TARGETS = {
         'RegisterProofs',
     ),
 }
+MOVE_PROBE = 'fleet_kernel@1/move_kernel/step_with'
+REGISTER_PROBE = 'fleet_kernel@1/register_model/reg_step'
 
 
 def run(*args, directory, timeout=300, stdin=None, check=True):
@@ -160,6 +162,21 @@ def verify_extractions(hirsel, inputs, work, project):
     print('KC1 PASS', flush=True)
 
 
+def verify_fleet_probes(hirsel, work, paths):
+    inputs = store_tests.inputs(ROOT, tests=True, package='fleet_kernel')
+    fleet = manifest(work / 'fleet.json', inputs)
+    failures = []
+    for path in paths:
+        result = run(hirsel, 'lean', 'probe', '--inputs', fleet, '--store',
+                     work / 'fleet-store', '--', path, directory=work, check=False)
+        if result.returncode or result.stdout != f'{path}: 0 refusals\n':
+            failures.append(result.stdout.strip() or f'{path}: exit {result.returncode}')
+        else:
+            print(result.stdout.strip(), flush=True)
+    if failures:
+        raise RuntimeError('\n'.join(failures))
+
+
 def sensitivity(hirsel, inputs, work, project, lake):
     for target, (_, source, _, before, after, theorem_file) in TARGETS.items():
         original = ROOT / source
@@ -262,16 +279,26 @@ def verification_key(hirsel, evaluator, inputs, versions, sources):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--hirsel', type=lambda x: Path(x).resolve(), required=True)
-    parser.add_argument('--evaluator', type=lambda x: Path(x).resolve(), required=True)
+    parser.add_argument('--evaluator', type=lambda x: Path(x).resolve())
+    parser.add_argument('--probe-fleet', action='store_true',
+                        help='Probe the production move and register reducers without running Lean.')
     parser.add_argument('--scratch', type=Path, default=Path.home() / '.cache/hirsel/lean')
     args = parser.parse_args()
-    lake, lean = shutil.which('lake'), shutil.which('lean')
-    if not lake or not lean:
-        parser.error('install Lean and Lake for the version in tools/lean/lean-toolchain')
     scratch = args.scratch.resolve()
     if scratch.is_relative_to(ROOT):
         parser.error('Lean scratch must be outside the repository')
     scratch.mkdir(parents=True, exist_ok=True)
+    if args.probe_fleet:
+        with tempfile.TemporaryDirectory(dir=scratch) as directory:
+            verify_fleet_probes(args.hirsel, Path(directory), (MOVE_PROBE, REGISTER_PROBE))
+        return
+    if args.evaluator is None:
+        parser.error('--evaluator is required for the proof checks')
+    lake, lean = shutil.which('lake'), shutil.which('lean')
+    if not lake or not lean:
+        parser.error('install Lean and Lake for the version in tools/lean/lean-toolchain')
+    with tempfile.TemporaryDirectory(dir=scratch) as directory:
+        verify_fleet_probes(args.hirsel, Path(directory), (REGISTER_PROBE,))
     sources = [*sorted(HERE.glob('*.lean')), HERE / 'lean-toolchain', HERE / 'lakefile.toml']
     if (HERE / 'lake-manifest.json').is_file():
         sources.append(HERE / 'lake-manifest.json')

@@ -49,6 +49,13 @@ pub(super) const PRELUDE_FNS: &[PreludeFn] = &[
         tx_args: &[],
         mut_out: Some(1),
     },
+    PreludeFn {
+        path: "std@1/list/remove",
+        lean: "Hirsel.list.remove",
+        effect: false,
+        tx_args: &[],
+        mut_out: Some(0),
+    },
 ];
 
 /// Builtins, by the definition the IR's `BuiltinUse` names.
@@ -61,6 +68,7 @@ pub(super) const BUILTINS: &[(&str, &str)] = &[
     ("core@1/list/slice", "Hirsel.list.slice"),
     ("core@1/arc/share", "id"),
     ("core@1/list/push", "Hirsel.list.push"),
+    ("core@1/list/clear", "Hirsel.list.clear"),
     ("core@1/core/clone", "clone"),
 ];
 
