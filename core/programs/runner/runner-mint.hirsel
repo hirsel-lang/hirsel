@@ -813,3 +813,107 @@ fn registers_granted[G: send](t: Template[G], path: Bytes, schema: Bytes) -> boo
     }
     false
 }
+
+// Authority for calls from a granted trigger attempt.
+pub opaque type TriggerContext: send {
+    attempt: triggers.Attempt,
+    to: Sender[HeadInput],
+    // The head's sink and the attempt's `trigger.fire` context.
+    t: Option[Telemetry],
+    at: std.telemetry.Context
+}
+
+pub fn share_trigger_context(ctx: TriggerContext) -> TriggerContext {
+    TriggerContext(attempt: ctx.attempt, to: channel.sender(ctx.to), t: ctx.t, at: ctx.at)
+}
+
+pub fn trigger_attempt(ctx: TriggerContext) -> triggers.Attempt {
+    ctx.attempt
+}
+
+/// The scope of a granted trigger attempt: the head's sink and the attempt's `trigger.fire`
+/// context. The body's `std.telemetry.event` and `count` calls go through it.
+pub fn trigger_scope(ctx: TriggerContext) -> Option[std.telemetry.Scope] {
+    let sink = ctx.t?
+    Some(std.telemetry.scope(sink, Some(ctx.at)))
+}
+
+type TriggerNotice: send {
+    attempt: triggers.Attempt,
+    to: Sender[HeadInput]
+}
+
+type WireGrantReport: send {
+    tick: Tick,
+    to: WirePort,
+    clock: Clock,
+    deadline: u64
+}
+
+const GRANTED_WATCH_BYTES: u64 = 4096u64
+
+type JobReport: send =
+    Triggered(TriggerNotice)
+    | WireGrant(WireGrantReport)
+    | HttpGrant(Sender[HttpGrantNote])
+
+type WatchedJob[J: send]: send {
+    job: J,
+    run: fn(take J) -> Outcome waits,
+    report: JobReport,
+    tasks: Tasks,
+    allowance: u64
+}
+
+fn watch_granted[J: send](take watched: WatchedJob[J]) -> Outcome waits {
+    let WatchedJob(
+        job: take work,
+        run,
+        report: take report,
+        tasks: tasks,
+        allowance: n,
+    ) = take watched
+    let finished: Option[Outcome] = match task.spawn(tasks, bytes n, take work, run) {
+        take running => match task.join(take running) {
+            Ok(take outcome) => Some(take outcome),
+            Error(Failed(causes)) => Some(Failed(Raised(raised(causes)))),
+            Error(Cancelled(_)) => None,
+        },
+    }
+    match take report {
+        Triggered(note) => {
+            let _ = channel.send(note.to, TriggerDone(note.attempt, take finished))
+        },
+        // The waiter's channel holds this note and the cut's.
+        HttpGrant(to) => {
+            // try_send-drop-ok: the waiter's channel holds this note and the cut's
+            let _ = channel.try_send(
+                to,
+                GrantFinished(
+                    match take finished {
+                        Some(take outcome) => take outcome,
+                        None => InDoubt,
+                    },
+                ),
+            )
+        },
+        WireGrant(take note) => {
+            let WireGrantReport(
+                tick: take tick,
+                to: take to,
+                clock: clock,
+                deadline: deadline,
+            ) = take note
+            let outcome: Outcome = if host.mono_ns(clock) >= deadline {
+                Abandoned
+            } else {
+                match take finished {
+                    Some(take result) => take result,
+                    None => Abandoned
+                }
+            }
+            let _ = port_send(to, wire_event(GrantedDone(take tick, take outcome)))
+        },
+    }
+    Abandoned
+}

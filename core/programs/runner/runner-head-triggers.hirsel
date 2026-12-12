@@ -173,11 +173,15 @@ type TriggerDrive[G: send] {
     grants: Option[Sender[MintRequest[TriggerContext, G]]],
     active: Map[triggers.Id, Watcher],
     // The `trigger.fire` span of each running granted attempt.
-    fires: Map[triggers.Id, Fire],
+    fires: Map[triggers.Id, HeldFire],
     deferred: Map[triggers.Id, ()],
     retries: Deque[(u64, triggers.Id)],
     retry_alarm: Option[ArmedTimer],
-    timer: Option[ArmedTimer]
+    timer: Option[ArmedTimer],
+    stop_fn: fn(take Box[TriggerDrive[G]]) -> triggers.Tables waits,
+    next_due_fn: fn(store.Db, triggers.Tables) -> Result[Option[u64], store.Error] waits,
+    clear_timer_fn: fn(mut Box[TriggerDrive[G]], u64) -> () waits,
+    restamp_fn: fn(mut Box[TriggerDrive[G]], take Bytes) -> () waits,
 }
 
 fn make_trigger_drive[G: send](
@@ -206,6 +210,10 @@ fn make_trigger_drive[G: send](
         retries: deque.new(),
         retry_alarm: None,
         timer: None,
+        stop_fn: stop_triggers,
+        next_due_fn: next_trigger_due,
+        clear_timer_fn: clear_trigger_drive_timer,
+        restamp_fn: restamp_trigger_drive,
     )
     Ok(box.new(take drive))
 }
@@ -239,14 +247,7 @@ fn arm_wall_timer(
     ArmedTimer(at: at, task_handle: take waiting)
 }
 
-fn clear_trigger_timer[G: send, H: shareable + inert + send](
-    mut hd: Head[G, H],
-    at: u64,
-) -> () waits {
-    let Some(take drive) = replace(mut hd.trigger_drive, None) else {
-        return ()
-    }
-    let mut owned = take drive
+fn clear_trigger_drive_timer[G: send](mut owned: Box[TriggerDrive[G]], at: u64) -> () waits {
     let clear = match owned.timer {
         Some(armed) => armed.at == at,
         None => false
@@ -256,6 +257,38 @@ fn clear_trigger_timer[G: send, H: shareable + inert + send](
             let _ = task.cancel_join(take elapsed)
         }
     }
+}
+
+fn restamp_trigger_drive[G: send](mut drive: Box[TriggerDrive[G]], take stamp: Bytes) -> () waits {
+    let active = replace(mut drive.active, map.new())
+    for take (_, take running) in take active {
+        let Watcher(attempt: _, task_handle: take watcher) = take running
+        let _ = task.cancel_join(take watcher)
+    }
+    let fires = replace(mut drive.fires, map.new())
+    for take (_, take fire) in take fires {
+        abandon_held_fire(take fire)
+    }
+    drive.deferred = map.new()
+    drive.retries = deque.new()
+    if let Some(ArmedTimer(at: _, task_handle: take armed)) = replace(mut drive.retry_alarm, None) {
+        let _ = task.cancel_join(take armed)
+    }
+    if let Some(ArmedTimer(at: _, task_handle: take armed)) = replace(mut drive.timer, None) {
+        let _ = task.cancel_join(take armed)
+    }
+    drive.revision = take stamp
+}
+
+fn clear_trigger_timer[G: send, H: shareable + inert + send](
+    mut hd: Head[G, H],
+    at: u64,
+) -> () waits {
+    let Some(take drive) = replace(mut hd.trigger_drive, None) else {
+        return ()
+    }
+    let mut owned = take drive
+    clear_trigger_drive_timer(mut owned, at)
     hd.trigger_drive = Some(take owned)
 }
 
@@ -263,6 +296,7 @@ fn stop_triggers[G: send](take drive: Box[TriggerDrive[G]]) -> triggers.Tables w
     let TriggerDrive(
         tables: take tables,
         active: take active,
+        fires: take fires,
         timer: take timer,
         grants: take grants,
         ..,
@@ -273,6 +307,9 @@ fn stop_triggers[G: send](take drive: Box[TriggerDrive[G]]) -> triggers.Tables w
     for take (_, take running) in take active {
         let Watcher(attempt: _, task_handle: take watcher) = take running
         let _ = task.cancel_join(take watcher)
+    }
+    for take (_, take fire) in take fires {
+        abandon_held_fire(take fire)
     }
     let _ = take grants
     take tables
@@ -331,36 +368,6 @@ fn trigger_commit[R](
         Ok(Refused(cap)) => Error(Full(cap)),
         Error(take problem) => Error(take problem),
         _ => Error(Missing("trigger commit")),
-    }
-}
-
-fn publish_trigger[G: send, H: shareable + inert + send](
-    mut hd: Head[G, H],
-    ticket: store.Ticket,
-) -> Result[(), store.Error] waits {
-    hd.last = Some(ticket)
-    gate(mut hd)
-}
-
-// A commit with no writes: it observes its call info, so it commits and its commit time passes
-// the instant a view's `store.is_due` waits on. The publisher's round reruns that view.
-fn clock_tick[G: send, H: shareable + inert + send](
-    mut hd: Head[G, H],
-) -> Result[(), store.Error] waits {
-    let ran = store.run(
-        mut hd.db,
-        None,
-        (),
-        fn(mut tx: store.Tx, _nothing: ()) -> Result[(), ()] {
-            let _ = store.info(mut tx)
-            Ok(())
-        },
-    )
-    match take ran {
-        Ok(Committed(take done)) => publish_trigger(mut hd, done.ticket),
-        Ok(Refused(cap)) => Error(Full(cap)),
-        Error(take problem) => Error(take problem),
-        _ => Error(Missing("clock tick")),
     }
 }
 
@@ -859,86 +866,6 @@ fn run_due_granted[G: send, H: shareable + inert + send](
     }
 }
 
-type TriggerNotice: send {
-    attempt: triggers.Attempt,
-    to: Sender[HeadInput]
-}
-
-type WireGrantReport: send {
-    tick: Tick,
-    to: WirePort,
-    clock: Clock,
-    deadline: u64
-}
-
-const GRANTED_WATCH_BYTES: u64 = 4096u64
-
-type JobReport: send =
-    Triggered(TriggerNotice)
-    | WireGrant(WireGrantReport)
-    | HttpGrant(Sender[HttpGrantNote])
-
-type WatchedJob[J: send]: send {
-    job: J,
-    run: fn(take J) -> Outcome waits,
-    report: JobReport,
-    tasks: Tasks,
-    allowance: u64
-}
-
-fn watch_granted[J: send](take watched: WatchedJob[J]) -> Outcome waits {
-    let WatchedJob(
-        job: take work,
-        run,
-        report: take report,
-        tasks: tasks,
-        allowance: n,
-    ) = take watched
-    let finished: Option[Outcome] = match task.spawn(tasks, bytes n, take work, run) {
-        take running => match task.join(take running) {
-            Ok(take outcome) => Some(take outcome),
-            Error(Failed(causes)) => Some(Failed(Raised(raised(causes)))),
-            Error(Cancelled(_)) => None,
-        },
-    }
-    match take report {
-        Triggered(note) => {
-            let _ = channel.send(note.to, TriggerDone(note.attempt, take finished))
-        },
-        // The waiter's channel holds this note and the cut's.
-        HttpGrant(to) => {
-            // try_send-drop-ok: the waiter's channel holds this note and the cut's
-            let _ = channel.try_send(
-                to,
-                GrantFinished(
-                    match take finished {
-                        Some(take outcome) => take outcome,
-                        None => InDoubt,
-                    },
-                ),
-            )
-        },
-        WireGrant(take note) => {
-            let WireGrantReport(
-                tick: take tick,
-                to: take to,
-                clock: clock,
-                deadline: deadline,
-            ) = take note
-            let outcome: Outcome = if host.mono_ns(clock) >= deadline {
-                Abandoned
-            } else {
-                match take finished {
-                    Some(take result) => take result,
-                    None => Abandoned
-                }
-            }
-            let _ = port_send(to, wire_event(GrantedDone(take tick, take outcome)))
-        },
-    }
-    Abandoned
-}
-
 fn launch_trigger[G: send, H: shareable + inert + send](
     r: Registry[G, H],
     mut drive: Box[TriggerDrive[G]],
@@ -1062,7 +989,7 @@ fn advance_trigger[G: send, H: shareable + inert + send](
         }
         let ticket = cancel_trigger(mut hd.db, drive.tables, p)?
         if let Some(take fire) = map.remove(mut drive.fires, id) {
-            end_fire(take fire, Settled, 0)
+            end_held_fire(take fire, Settled, 0)
         }
         publish_trigger(mut hd, ticket)?
         return Ok(true)
@@ -1170,7 +1097,7 @@ fn start_granted[G: send, H: shareable + inert + send](
                 end_fire(take fire, Refused, 0)
                 return Ok(GrantedSettled)
             }
-            map.insert(mut drive.fires, triggers.run_id(a), take fire)
+            map.insert(mut drive.fires, triggers.run_id(a), hold_fire(take fire))
             Ok(GrantedRunning)
         },
     }
@@ -1213,7 +1140,7 @@ fn trigger_done[G: send, H: shareable + inert + send](
         let _ = task.join(take watcher)
         if let Some(take result) = take outcome {
             if let Some(take open) = take fire {
-                end_fire(take open, body_tag(result), 0)
+                end_held_fire(take open, body_tag(result), 0)
             }
             if !closed {
                 finish_trigger(mut hd, drive, a, trigger_terminal(take result))
@@ -1221,9 +1148,15 @@ fn trigger_done[G: send, H: shareable + inert + send](
                 Ok(())
             }
         } else {
+            if let Some(take open) = take fire {
+                abandon_held_fire(take open)
+            }
             Ok(())
         }
     } else {
+        if let Some(take open) = take fire {
+            abandon_held_fire(take open)
+        }
         Ok(())
     }
     hd.trigger_drive = Some(take drive)

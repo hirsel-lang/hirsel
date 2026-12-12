@@ -173,11 +173,11 @@ fn add_http_query(
     Ok(index)
 }
 
-fn add_http_handler[G: send, H: shareable + inert + send, A: send](
-    mut builder: std.router.Builder[HttpConnection[G, H, A]],
+fn add_http_handler[A: send](
+    mut builder: std.router.Builder[std.http.PlannedState[HttpShared[A], HttpContext[A]]],
     mut plan: HttpRoutes,
     mut callbacks: List[HttpHandler[A]],
-    registered: Registry[G, H],
+    registered: HttpRegData,
     take route: HttpHandlerRoute[A],
 ) -> Result[(), BindError] {
     let invalid = scoped fn(take check: BindCheck) -> BindError {
@@ -189,8 +189,8 @@ fn add_http_handler[G: send, H: shareable + inert + send, A: send](
         }
     }
     for key in route.calls {
-        let index = find_binding_entry(registered.t.exported, key) ?=> |_| invalid(NoEntry)
-        let entry = view registered.t.exported[index].described
+        let index = find_binding_entry(registered.exported, key) ?=> |_| invalid(NoEntry)
+        let entry = view registered.exported[index].described
         if entry.kind != Compute && entry.kind != Transact && entry.kind != Granted {
             return Error(invalid(Mode))
         }
@@ -204,7 +204,9 @@ fn add_http_handler[G: send, H: shareable + inert + send, A: send](
             ?=> |take check| invalid(take check)
     }
     let tag = list.len(plan.operations) + list.len(plan.handlers) + 1u64
-    let mut entry: std.router.Route[HttpConnection[G, H, A]] = std.router.raw(http_managed_handler)
+    let mut entry: std.router.Route[
+        std.http.PlannedState[HttpShared[A], HttpContext[A]],
+    ] = std.router.raw(http_managed_handler)
     entry.body_max = route.body_max
     entry.steps = route.steps
     entry.stream_bytes = route.stream_bytes
@@ -254,14 +256,14 @@ fn add_http_handler[G: send, H: shareable + inert + send, A: send](
     Ok(())
 }
 
-fn add_handler_query[G: send, H: shareable + inert + send](
+fn add_handler_query(
     mut queries: List[HttpQueryPlan],
-    registered: Registry[G, H],
+    registered: HttpRegData,
     key: Bytes,
     stream: bool,
 ) -> Result[(), BindCheck] {
-    let index = find_binding_entry(registered.t.exported, key) ?=> |_| NoEntry
-    let entry = view registered.t.exported[index]
+    let index = find_binding_entry(registered.exported, key) ?=> |_| NoEntry
+    let entry = view registered.exported[index]
     if entry.described.kind != Query && !(stream && entry.described.kind == Event) {
         return Error(Mode)
     }
@@ -270,11 +272,11 @@ fn add_handler_query[G: send, H: shareable + inert + send](
     Ok(())
 }
 
-fn http_managed_handler[G: send, H: shareable + inert + send, A: send](
+fn http_managed_handler[A: send](
     req: std.http.Request,
     scratch: Region,
     mut resp: std.http.Responder,
-    state: HttpConnection[G, H, A],
+    state: std.http.PlannedState[HttpShared[A], HttpContext[A]],
 ) -> Result[std.http.Outcome, std.http.HandlerError] waits {
     let routes = view state.shared.routes
     let conn = view state.connection
@@ -284,7 +286,7 @@ fn http_managed_handler[G: send, H: shareable + inert + send, A: send](
     if !reserve_http_session(conn.sessions, conn.clock, deadline) {
         return Ok(Reply(http_reply(503u16, "", false, None, false)?))
     }
-    let context = match bind_http(
+    let context = match http_bind_request(
         conn.wire,
         http_credential(req),
         list.new(),
@@ -313,8 +315,7 @@ fn http_managed_handler[G: send, H: shareable + inert + send, A: send](
         }
         return Ok(Reply(http_reply(401u16, "", false, None, false)?))
     }
-    let held_reg = http_registry(state)
-    let reg = registry_view(held_reg)
+    let reg = http_reg_view(state)
     let invoke: scoped[view] fn(
         take CallWant,
     ) -> Outcome waits = fn(take want: CallWant) -> Outcome waits {
@@ -325,14 +326,11 @@ fn http_managed_handler[G: send, H: shareable + inert + send, A: send](
             || std.stream.auth_lapsed(conn.clock, context.expires_at_ms) {
             return Refused(NotAllowed)
         }
-        let is_compute = match registered_adapter(reg, want.key) {
-            Some(Compute(_)) => true,
-            _ => false,
-        }
-        if !is_compute && entry_recovery(reg, want.key) != Some(Recovered) {
+        let is_compute = http_is_compute(reg, want.key)
+        if !is_compute && http_reg_recovery(reg, want.key) != Some(Recovered) {
             return Refused(NotAllowed)
         }
-        let validated = match validate_admitted_call(
+        let validated = match http_reg_validate_admitted(
             reg,
             context,
             want.key,
@@ -345,11 +343,11 @@ fn http_managed_handler[G: send, H: shareable + inert + send, A: send](
         if host.mono_ns(conn.clock) >= order.min(validated, deadline) {
             return Refused(Deadline)
         }
-        if let Some(Compute(run)) = registered_adapter(reg, want.key) {
-            return run(want.arg)
+        if is_compute {
+            return http_run_compute(state, reg, want.key, want.arg)
         }
         let CallWant(key: take key, stream, p, arg: take arg, digest, ..) = take want
-        let maximum = entry_reply_max(reg, key)
+        let maximum = http_reg_reply_max(reg, key)
         let sent = prepare_send(context, maximum, take key, stream, p, take arg, validated, digest)
         match http_relay_send(state, take sent, deadline, work) {
             Answered(take answer) => {
@@ -372,18 +370,20 @@ fn http_managed_handler[G: send, H: shareable + inert + send, A: send](
             || std.stream.auth_lapsed(conn.clock, context.expires_at_ms) {
             return Refused(NotAllowed)
         }
-        let allowed = match registered_adapter(reg, key) {
-            Some(Compute(_)) => true,
-            _ => match entry_recovery(reg, key) {
+        let is_compute = http_is_compute(reg, key)
+        let allowed = if is_compute {
+            true
+        } else {
+            match http_reg_recovery(reg, key) {
                 Some(Unrecovered) => true,
                 Some(Participating) => true,
                 _ => false,
-            },
+            }
         }
         if !allowed {
             return Refused(NotAllowed)
         }
-        let validated = match validate_admitted_call(
+        let validated = match http_reg_validate_admitted(
             reg,
             context,
             key,
@@ -396,10 +396,10 @@ fn http_managed_handler[G: send, H: shareable + inert + send, A: send](
         if host.mono_ns(conn.clock) >= order.min(validated, deadline) {
             return Refused(Deadline)
         }
-        if let Some(Compute(run)) = registered_adapter(reg, key) {
-            return run(arg)
+        if is_compute {
+            return http_run_compute(state, reg, key, arg)
         }
-        let maximum = entry_reply_max(reg, key)
+        let maximum = http_reg_reply_max(reg, key)
         let sent = prepare_local_send(context, maximum, take key, take arg, validated)
         match http_relay_send_local(state, take sent, deadline, work) {
             Answered(take answer) => {
@@ -583,9 +583,9 @@ fn http_managed_handler[G: send, H: shareable + inert + send, A: send](
     Ok(take result)
 }
 
-fn http_context_query[G: send, H: shareable + inert + send, A: send](
-    state: HttpConnection[G, H, A],
-    reg: Registry[G, H],
+fn http_context_query[A: send](
+    state: std.http.PlannedState[HttpShared[A], HttpContext[A]],
+    reg: HttpRegData,
     context: Admitted,
     key: Bytes,
     arg: Bytes,
@@ -599,6 +599,6 @@ fn http_context_query[G: send, H: shareable + inert + send, A: send](
         || std.stream.auth_lapsed(conn.clock, context.expires_at_ms) {
         return Error(NotAllowed)
     }
-    let _ = validate_admitted_call(reg, context, key, arg, 18446744073709551615u64)?
+    let _ = http_reg_validate_admitted(reg, context, key, arg, 18446744073709551615u64)?
     Ok(())
 }

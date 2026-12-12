@@ -175,7 +175,7 @@ fn serve_generations[G: send, H: shareable + inert + send, A: send](
     let mut input: Option[HeadInput] = None
     head.upkeep.project_checked = store.main_commit_version(head.db)
     loop {
-        let wait = head_until_wait(
+        let wait = match head_until_wait(
             mut head,
             inbox,
             orders,
@@ -187,21 +187,42 @@ fn serve_generations[G: send, H: shareable + inert + send, A: send](
             generations,
             mut staged,
             mailbox_to,
-        )?
+        ) {
+            Ok(w) => w,
+            Error(take problem) => {
+                abandon_parked_spans(mut head.parked)
+                return Error(take problem)
+            },
+        }
         match wait {
-            HeadDone(done) => return Ok(done),
+            HeadDone(done) => {
+                abandon_parked_spans(mut head.parked)
+                return Ok(done)
+            },
             _ => match head_next(inbox, true) {
                 Some(take message) => {
                     input = Some(take message)
                 },
                 None => {
                     if let AwaitHeld = wait {
-                        gate(mut head)?
+                        if let Error(take problem) = gate(mut head) {
+                            abandon_parked_spans(mut head.parked)
+                            return Error(take problem)
+                        }
                     }
+                    abandon_parked_spans(mut head.parked)
                     return Ok(false)
                 },
             },
         }
+    }
+}
+
+fn abandon_parked_spans(mut parked: List[ParkedCall]) {
+    let remaining = replace(mut parked, list.new())
+    for take entry in take remaining {
+        let ParkedCall(span: take span, ..) = take entry
+        abandon_held_span(take span)
     }
 }
 
@@ -296,7 +317,8 @@ fn head_until_wait[G: send, H: shareable + inert + send, A: send](
                     // A drain cuts running attempts. Their current rows stay until
                     // the next open, which starts a higher attempt.
                     if let Some(take scheduled) = replace(mut head.trigger_drive, None) {
-                        tables = Some(stop_triggers(take scheduled))
+                        let stop_fn = scheduled.stop_fn
+                        tables = Some(stop_fn(take scheduled))
                     }
                 } else if let Some(ms) = control.idle {
                     let eligible = option.is_none(state.pause)
@@ -336,7 +358,14 @@ fn head_until_wait[G: send, H: shareable + inert + send, A: send](
                     state.resuming = list.len(head.waiting) != 0u64
                 }
                 // One due trigger per turn, then give queued requests a dispatch opportunity.
-                trigger_progress = advance_triggers(mut head)?
+                trigger_progress = if option.is_some(head.trigger_drive) {
+                    match view head.r.trigger_ops {
+                        Some(ops) => (ops.advance)(mut head)?,
+                        None => false,
+                    }
+                } else {
+                    false
+                }
                 if head.cut {
                     return Ok(HeadDone(false))
                 }
@@ -813,8 +842,12 @@ fn head_until_wait[G: send, H: shareable + inert + send, A: send](
                     store.DeployError,
                 ] = if state.closed || option.is_some(state.pause) {
                     Error(AttemptBusy)
+                } else if let Some(settle) = head.ports.settle_for_fork {
+                    settle(mut head.db, expected)
+                } else if store.identity(head.db) != expected {
+                    Error(Store(Foreign))
                 } else {
-                    store.settle_for_fork(mut head.db, expected)
+                    Error(UnsupportedResidency)
                 }
                 if let Error(Store(Poisoned(e))) = settled {
                     return Error(Poisoned(e))
@@ -1009,7 +1042,12 @@ fn head_until_wait[G: send, H: shareable + inert + send, A: send](
                 continue
             },
             Some(TriggerWake(at)) => {
-                clear_trigger_timer(mut head, at);
+                if let Some(take drive) = replace(mut head.trigger_drive, None) {
+                    let mut owned = take drive
+                    let clear_fn = owned.clear_timer_fn
+                    clear_fn(mut owned, at)
+                    head.trigger_drive = Some(take owned)
+                }
                 continue
             },
             // A write pause holds the tick until it ends.
@@ -1018,11 +1056,19 @@ fn head_until_wait[G: send, H: shareable + inert + send, A: send](
                 continue
             },
             Some(TriggerMessage(take message)) => {
-                trigger_message(mut head, take message, state.closed)?;
+                if option.is_some(head.trigger_drive) {
+                    if let Some(ops) = view head.r.trigger_ops {
+                        (ops.message)(mut head, take message, state.closed)?
+                    }
+                }
                 continue
             },
             Some(TriggerDone(a, take outcome)) => {
-                trigger_done(mut head, a, take outcome, state.closed)?;
+                if option.is_some(head.trigger_drive) {
+                    if let Some(ops) = view head.r.trigger_ops {
+                        (ops.done)(mut head, a, take outcome, state.closed)?
+                    }
+                }
                 continue
             },
             Some(_) => continue,
@@ -1412,7 +1458,7 @@ fn head_awake[G: send, H: shareable + inert + send](
         return Ok(Some(ExportLease))
     }
     if let Some(drive) = head.trigger_drive {
-        if let Some(due) = next_trigger_due(head.db, drive.tables)? {
+        if let Some(due) = (drive.next_due_fn)(head.db, drive.tables)? {
             let at = store.next_call_info(head.db).at
             if due < at || due - at < idle {
                 return Ok(Some(TriggerDue))
@@ -1495,5 +1541,35 @@ fn abort_matches(held: Bytes, attempt: Bytes, retry_of: Option[Bytes]) -> bool {
     match retry_of {
         Some(previous) => held == previous,
         None => false,
+    }
+}
+
+fn publish_trigger[G: send, H: shareable + inert + send](
+    mut hd: Head[G, H],
+    ticket: store.Ticket,
+) -> Result[(), store.Error] waits {
+    hd.last = Some(ticket)
+    gate(mut hd)
+}
+
+// A commit with no writes: it observes its call info, so it commits and its commit time passes
+// the instant a view's `store.is_due` waits on. The publisher's round reruns that view.
+fn clock_tick[G: send, H: shareable + inert + send](
+    mut hd: Head[G, H],
+) -> Result[(), store.Error] waits {
+    let ran = store.run(
+        mut hd.db,
+        None,
+        (),
+        fn(mut tx: store.Tx, _nothing: ()) -> Result[(), ()] {
+            let _ = store.info(mut tx)
+            Ok(())
+        },
+    )
+    match take ran {
+        Ok(Committed(take done)) => publish_trigger(mut hd, done.ticket),
+        Ok(Refused(cap)) => Error(Full(cap)),
+        Error(take problem) => Error(take problem),
+        _ => Error(Missing("clock tick")),
     }
 }

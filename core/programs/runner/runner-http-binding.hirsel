@@ -429,3 +429,669 @@ fn query_shape(plan: std.json.JsonPlan, shape: u64) -> bool noalloc {
         _ => false,
     }
 }
+
+// Type-erased HTTP boundary types and ops table so Places without `PlaceHttp`
+// do not statically reach HTTP routing, JSON schema, SSE, or HTTP server code.
+
+// What a granted call's waiter receives: its job's outcome, or the cut of the generation
+// the call launched on.
+type HttpGrantNote: send = GrantFinished(Outcome) | GrantCut
+
+// A granted call in flight on the generation `handle`, which the serving task keeps until
+// that generation is cut. `alive` closes once the call's waiter has ended.
+type HttpGrantWatch: send {
+    handle: u64,
+    cut: Sender[HttpGrantNote],
+    alive: Receiver[()],
+}
+
+// What the serving task asks of the app HTTP front: publish the activated generation and
+// cut the calls on the replaced one, check whether a connection state still holds the
+// replaced one, keep a granted call until its generation is cut, start the installed
+// workers once the Place opens, or stop them when it drains or retires.
+type FrontStep: send =
+    PublishFront
+    | CheckFront
+    | WatchFrontGrant(Box[HttpGrantWatch])
+    | OpenFront
+    | CloseFront
+
+// What a granted call's job checks before and after its mint: the request's admission and
+// the call's deadline.
+type HttpGrantAuthority: send {
+    clock: Clock,
+    guard: Option[std.stream_watch.Guard],
+    expires: Option[u64],
+    deadline: u64,
+}
+
+type HttpMint[G: send]: send {
+    to: Sender[MintRequest[(), G]],
+    authority: HttpGrantAuthority,
+    started: Latest[bool],
+}
+
+fn http_grant_authority(context: Admitted, clock: Clock, deadline: u64) -> HttpGrantAuthority {
+    HttpGrantAuthority(
+        clock,
+        guard: std.stream_watch.copy_guard(context.guard),
+        expires: context.expires_at_ms,
+        deadline,
+    )
+}
+
+fn http_grant_refusal(authority: HttpGrantAuthority) -> Option[Refusal] waits {
+    if std.stream_watch.revoked(authority.guard, authority.clock)
+        || std.stream.auth_lapsed(authority.clock, authority.expires) {
+        return Some(NotAllowed)
+    }
+    if host.mono_ns(authority.clock) >= authority.deadline {
+        return Some(Deadline)
+    }
+    None
+}
+
+// A call stopped before its result is released: refused while its mint has not been taken,
+// in doubt after.
+fn http_grant_unsettled(started: Latest[bool], take why: Refusal) -> Outcome {
+    let minted: bool = latest.read(started)
+    if minted {
+        InDoubt
+    } else {
+        Refused(take why)
+    }
+}
+
+// What a connection's projection runs of one registered row: a Compute body in its own
+// task, a Granted job with its byte allowance, or nothing.
+type HttpRowKind: shareable + send = OtherRow | ComputeRow | GrantedRow(u64)
+
+// What a generation's session registration seeds each connection's projection with:
+// its checked arguments and scalar limits, and what each of its rows runs.
+type HttpSeed: send {
+    deployment: Arc[Bytes],
+    fallback: Option[HttpFallbackResponder],
+    arguments: List[Option[CheckedArgument]],
+    reply_max: u64,
+    emission_limits: EventLimits,
+    event_width: u64,
+    event_bytes: u64,
+    rows: List[HttpRowKind],
+}
+
+// Non-generic metadata of one keyed HTTP registration.
+type HttpKeyedInfo: shareable + send {
+    route: String,
+    method: Method,
+    keys_max: u64,
+    policy: Option[store.KeyedPolicy],
+    claim_identity: Bytes,
+    headers: List[String],
+    claim_bytes: u64,
+    claim_steps: u64,
+}
+
+// Type-erased projection of a `Registry[G, H]` and its `Template[G]` for HTTP routing,
+// request validation, and service dispatch.
+type HttpRegData: shareable + send {
+    exported: List[Exported],
+    rows: List[SlotRow],
+    by_key: Map[Bytes, u64],
+    bindings: List[HttpDescribe],
+    keyed: Map[Bytes, HttpKeyedInfo],
+    gone: Map[Bytes, u64],
+    ingress_only: Map[Bytes, ()],
+    arguments: List[Option[CheckedArgument]],
+    reply_max: u64,
+    emission_limits: EventLimits,
+    event_width: u64,
+    event_bytes: u64,
+    fallback_http: Option[HttpFallbackResponder],
+    row_kinds: List[HttpRowKind],
+}
+
+fn slot_kind[G: send, H: shareable + inert + send](adapter: Slot[G, H]) -> HttpRowKind {
+    match adapter {
+        Compute(_) => ComputeRow,
+        Granted(launch) => GrantedRow(launch().allowance),
+        _ => OtherRow,
+    }
+}
+
+fn row_kinds[G: send, H: shareable + inert + send](seed: Registry[G, H]) -> List[HttpRowKind] {
+    let mut kinds: List[HttpRowKind] = list.new()
+    match view seed.slots {
+        TaskRows(_, rows) => for row in rows {
+            list.push(
+                mut kinds,
+                match row {
+                    Some(adapter) => slot_kind(adapter),
+                    None => OtherRow,
+                },
+            )
+        },
+        CapturedRows(rows) => for row in rows {
+            list.push(mut kinds, slot_kind(row.adapter))
+        },
+    }
+    take kinds
+}
+
+fn http_seed[G: send, H: shareable + inert + send](
+    sessions: Registry[G, H],
+    deployment: Arc[Bytes],
+) -> HttpSeed {
+    HttpSeed(
+        deployment: arc.share(deployment),
+        fallback: sessions.fallback_http,
+        arguments: clone(sessions.arguments),
+        reply_max: sessions.reply_max,
+        emission_limits: sessions.emission_limits,
+        event_width: sessions.event_width,
+        event_bytes: sessions.event_bytes,
+        rows: row_kinds(sessions),
+    )
+}
+
+fn http_reg_data[G: send, H: shareable + inert + send](r: Registry[G, H]) -> HttpRegData {
+    let mut keyed: Map[Bytes, HttpKeyedInfo] = map.new()
+    for (name, reg) in r.t.keyed {
+        map.insert(
+            mut keyed,
+            clone(name),
+            HttpKeyedInfo(
+                route: string.from(reg.route),
+                method: reg.method,
+                keys_max: reg.keys_max,
+                policy: clone(reg.policy),
+                claim_identity: clone(code.identity(reg.claim.f)),
+                headers: clone(reg.claim.headers),
+                claim_bytes: reg.claim.claim_bytes,
+                claim_steps: reg.claim.claim_steps,
+            ),
+        )
+    }
+    HttpRegData(
+        exported: clone(r.t.exported),
+        rows: clone(r.t.rows),
+        by_key: clone(r.t.by_key),
+        bindings: clone(r.t.bindings),
+        keyed: take keyed,
+        gone: clone(r.t.gone),
+        ingress_only: clone(r.t.ingress_only),
+        arguments: clone(r.arguments),
+        reply_max: r.reply_max,
+        emission_limits: r.emission_limits,
+        event_width: r.event_width,
+        event_bytes: r.event_bytes,
+        fallback_http: r.fallback_http,
+        row_kinds: row_kinds(r),
+    )
+}
+
+fn apply_http_gone[G: send, H: shareable + inert + send](
+    mut reg: Registry[G, H],
+    gone: List[(Bytes, u64)],
+) {
+    if list.len(gone) == 0u64 {
+        return
+    }
+    edit_template(
+        mut reg,
+        scoped fn(mut t: Template[G]) {
+            for (key, maximum) in gone {
+                map.insert(mut t.gone, clone(key), maximum)
+            }
+        },
+    )
+}
+
+// Type-erased binder handle for HTTP connections and installed service workers.
+type HttpBindOps: send {
+    bind: own[send] fn(
+        take Option[Bytes],
+        take List[Bytes],
+        Random,
+        Clock,
+        Tasks,
+        u64,
+        u64,
+        u64,
+    ) -> Result[Admitted, HttpBindError] waits,
+}
+
+type HttpBindFactory: send {
+    make: own[send] fn() -> Option[HttpBindOps],
+}
+
+fn make_http_bind_ops[G: send](take supplied: Option[BindGrant[G]]) -> Option[HttpBindOps] {
+    if option.is_none(supplied) {
+        return None
+    }
+    Some(HttpBindOps(
+        bind: fn(
+            take credential: Option[Bytes],
+            take entries: List[Bytes],
+            random: Random,
+            clock: Clock,
+            tasks: Tasks,
+            deadline: u64,
+            budget: u64,
+            arg_max: u64,
+        ) -> Result[Admitted, HttpBindError] waits {
+            let held = copy_bind_grant(supplied)
+            bind_http(
+                held,
+                take credential,
+                take entries,
+                random,
+                clock,
+                tasks,
+                deadline,
+                budget,
+                arg_max,
+            )
+        },
+    ))
+}
+
+fn http_bind_factory[G: send](take supplied: Option[BindGrant[G]]) -> HttpBindFactory {
+    HttpBindFactory(
+        make: fn() -> Option[HttpBindOps] {
+            make_http_bind_ops(copy_bind_grant(supplied))
+        },
+    )
+}
+
+fn no_http_bind_factory() -> HttpBindFactory {
+    HttpBindFactory(
+        make: fn() -> Option[HttpBindOps] {
+            None
+        },
+    )
+}
+
+// Type-erased granted-call launcher for managed HTTP routes.
+type HttpGrantOps: send {
+    entries: Arc[triggers.Entries],
+    launch: own[send] fn(
+        u64,
+        u64,
+        u64,
+        Tasks,
+        take HttpGrantAuthority,
+        take Latest[bool],
+        take Caller,
+        take Bytes,
+        take Sender[HttpGrantNote],
+    ) -> Result[Task[Outcome], Capacity],
+}
+
+type HttpGrantFactory: send {
+    make: own[send] fn() -> Option[HttpGrantOps],
+}
+
+fn http_grant_factory[G: send](take calls: Option[CallGrant[G]]) -> HttpGrantFactory {
+    HttpGrantFactory(
+        make: fn() -> Option[HttpGrantOps] {
+            let Some(take g) = copy_call_grants(calls) else {
+                return None
+            }
+            let entries = arc.share(g.entries)
+            Some(HttpGrantOps(
+                entries: take entries,
+                launch: fn(
+                    handle: u64,
+                    ordinal: u64,
+                    allowance: u64,
+                    tasks: Tasks,
+                    take authority: HttpGrantAuthority,
+                    take started: Latest[bool],
+                    take caller: Caller,
+                    take arg: Bytes,
+                    take cut: Sender[HttpGrantNote],
+                ) -> Result[Task[Outcome], Capacity] {
+                    let slot: Slot[G, ()] = installed_grant_slot(handle, ordinal, allowance)
+                    let Granted(launch) = slot else {
+                        return Error(Capacity(requested: 0u64, available: 0u64))
+                    }
+                    let source = HttpMint(
+                        to: call_mint_of(g),
+                        authority: take authority,
+                        started: take started,
+                    )
+                    let prepared = launch()
+                    (prepared.go)(
+                        tasks,
+                        FromHttp(box.new(take source)),
+                        take caller,
+                        take arg,
+                        Some(HttpGrant(take cut)),
+                    )
+                },
+            ))
+        },
+    )
+}
+
+fn no_http_grant_factory() -> HttpGrantFactory {
+    HttpGrantFactory(
+        make: fn() -> Option[HttpGrantOps] {
+            None
+        },
+    )
+}
+
+// Type-erased keyed-claim runner for HTTP keyed operations.
+type ClaimJob[G: send]: send {
+    seed: G,
+    derive: StaticFn[fn(G, ClaimRequest) -> Result[Claimed, ()] waits],
+    request: ClaimRequest,
+    steps: u64,
+}
+
+resource type ClaimCompletionSignal: send {
+    to: Sender[Result[Claimed, BindRefusal]],
+    sent: bool,
+} drop(completion) {
+    if !completion.sent {
+        // try_send-drop-ok: requester-owned reply; failure means it gave up
+        let _ = channel.try_send(completion.to, Error(Rejected))
+    }
+}
+
+fn run_http_claim[G: send](take job: ClaimJob[G]) -> Result[Claimed, BindRefusal] waits {
+    let ClaimJob(seed: take seed, derive, request: take request, steps) = take job
+    let invoke = code.callable(derive)
+    let attempted = bound steps steps {
+        invoke(seed, request)
+    }
+    match take attempted {
+        Ok(Ok(claimed)) if claimed.caller.issuer == 1u8 => Error(ReservedIssuer),
+        Ok(Ok(take claimed)) => {
+            check_subject_length(list.len(claimed.caller.subject))?
+            Ok(take claimed)
+        },
+        _ => Error(Rejected),
+    }
+}
+
+fn claim_job_reply[G: send](take work: (ClaimJob[G], ClaimCompletionSignal)) waits {
+    let (take job, take signal) = take work
+    let mut completion = take signal
+    let outcome = run_http_claim(take job)
+    // try_send-drop-ok: requester-owned reply; a bounced value runs cleanup
+    let _ = channel.try_send(completion.to, take outcome)
+    completion.sent = true
+}
+
+// Runs a keyed claim over an already-assembled `ClaimRequest`.
+fn derive_claim_request[G: send](
+    mint: Sender[MintRequest[(), G]],
+    claim: Claim[G],
+    take request: ClaimRequest,
+    tasks: Tasks,
+    clock: Clock,
+    deadline: u64,
+) -> Result[Result[Claimed, BindRefusal], Fault] waits {
+    let seed = ask_mint(mint, ())?
+    let job = ClaimJob(
+        seed: take seed,
+        derive: claim.f,
+        request: take request,
+        steps: claim.claim_steps,
+    )
+    let (
+        to,
+        from,
+    ): (
+        Sender[Result[Claimed, BindRefusal]],
+        Receiver[Result[Claimed, BindRefusal]],
+    ) = channel.new(1u64)
+    let Ok(take completion) = ClaimCompletionSignal(to: channel.sender(to), sent: false) else {
+        return Ok(Error(Rejected))
+    }
+    let alarm = std.clock.alarm(tasks, clock, deadline, to, Error(Rejected))
+    let runner: fn(take (ClaimJob[G], ClaimCompletionSignal)) -> () waits = claim_job_reply
+    let Ok(
+        take child,
+    ) = task.try_spawn(tasks, bytes claim.claim_bytes, (take job, take completion), runner) else {
+        let _ = std.task.cancel_join(take alarm)
+        return Ok(Error(Rejected))
+    }
+    let result = channel.receive(from)
+    let _ = std.task.cancel_join(take child)
+    let _ = std.task.cancel_join(take alarm)
+    match take result {
+        Ok(take value) => Ok(take value),
+        Error(_) => Ok(Error(Rejected)),
+    }
+}
+
+type HttpClaimOps: send {
+    derive: own[send] fn(
+        u64,
+        Bytes,
+        take ClaimRequest,
+        Tasks,
+        Clock,
+        u64,
+    ) -> Result[Result[Claimed, BindRefusal], Fault] waits,
+}
+
+type HttpClaimFactory: send {
+    make: own[send] fn() -> Option[HttpClaimOps],
+}
+
+type HttpClaimStore[G: send] = Latest[Map[u64, Arc[Map[Bytes, Claim[G]]]]]
+
+fn new_http_claim_store[G: send]() -> HttpClaimStore[G] {
+    let empty: Map[u64, Arc[Map[Bytes, Claim[G]]]] = map.new()
+    latest.new(arc.new(take empty))
+}
+
+fn extract_claims[G: send](keyed: Map[Bytes, KeyedRegistration[G]]) -> Map[Bytes, Claim[G]] {
+    let mut claims: Map[Bytes, Claim[G]] = map.new()
+    for (name, reg) in keyed {
+        map.insert(mut claims, clone(name), clone(reg.claim))
+    }
+    take claims
+}
+
+fn register_http_claims[G: send](
+    store: HttpClaimStore[G],
+    handle: u64,
+    keyed: Map[Bytes, KeyedRegistration[G]],
+) {
+    let mut updated: Map[u64, Arc[Map[Bytes, Claim[G]]]] = clone(latest.read(store))
+    map.insert(mut updated, handle, arc.new(extract_claims(keyed)))
+    latest.publish(store, arc.new(take updated))
+}
+
+fn http_claim_factory[G: send](
+    take mint: Option[Sender[MintRequest[(), G]]],
+    take store: HttpClaimStore[G],
+) -> HttpClaimFactory {
+    HttpClaimFactory(
+        make: fn() -> Option[HttpClaimOps] {
+            let Some(m) = view mint else {
+                return None
+            }
+            let sender = channel.sender(m)
+            let claims_root = latest.handle(store)
+            Some(HttpClaimOps(
+                derive: fn(
+                    handle: u64,
+                    name: Bytes,
+                    take request: ClaimRequest,
+                    tasks: Tasks,
+                    clock: Clock,
+                    deadline: u64,
+                ) -> Result[Result[Claimed, BindRefusal], Fault] waits {
+                    let table = latest.read(claims_root)
+                    let Some(gen_claims) = map.get(table, handle) else {
+                        return Ok(Error(Rejected))
+                    }
+                    let Some(claim) = map.get(gen_claims, name) else {
+                        return Ok(Error(Rejected))
+                    }
+                    derive_claim_request(sender, claim, take request, tasks, clock, deadline)
+                },
+            ))
+        },
+    )
+}
+
+fn http_claim_ops_from_map[G: send](
+    take mint: Sender[MintRequest[(), G]],
+    take keyed: Map[Bytes, Claim[G]],
+) -> HttpClaimOps {
+    let claims = arc.new(take keyed)
+    HttpClaimOps(
+        derive: fn(
+            _handle: u64,
+            name: Bytes,
+            take request: ClaimRequest,
+            tasks: Tasks,
+            clock: Clock,
+            deadline: u64,
+        ) -> Result[Result[Claimed, BindRefusal], Fault] waits {
+            let Some(claim) = map.get(claims, name) else {
+                return Ok(Error(Rejected))
+            }
+            derive_claim_request(mint, claim, take request, tasks, clock, deadline)
+        },
+    )
+}
+
+fn no_http_claim_factory() -> HttpClaimFactory {
+    HttpClaimFactory(
+        make: fn() -> Option[HttpClaimOps] {
+            None
+        },
+    )
+}
+
+// Type-erased unpacked fields of `PlaceHttp[G, H, A]`.
+type PlaceHttpParts[A: send]: send {
+    raw: std.router.Builder[std.http.PlannedState[HttpShared[A], HttpContext[A]]],
+    app: HttpApp[A],
+    managed: List[HttpHandlerRoute[A]],
+    fallback: Option[HttpFallback],
+    http: std.http.Config,
+    err: Stderr,
+    relay: RelayConfig,
+    services: Services[A],
+}
+
+// Function-pointer ops table stored inside opaque `Services[A]` and populated ONLY by
+// `no_services()`. Places with `http: None` never reference `no_services()`, severing
+// static reachability to all PlaceHttp, router, JSON schema, SSE, and HTTP server code.
+type PlaceHttpOps[A: send]: send {
+    reserve: fn(
+        operator.BoundPlace,
+        Option[u64],
+        std.router.Builder[std.http.PlannedState[HttpShared[A], HttpContext[A]]],
+        std.http.Config,
+        HttpAllowances,
+    ) -> Result[(u64, u64), StartError],
+    funding: fn(operator.BoundPlace, HttpAllowances) -> Result[HttpFunding, StartError],
+    server_bytes: fn(HttpFunding) -> Result[u64, Capacity],
+    split: fn(
+        take PlaceHttpParts[A],
+        take HttpFunding,
+        take HttpBindFactory,
+        take HttpBindFactory,
+        operator.BoundPlace,
+        PlaceAdmission,
+    ) -> (HeadHttp[A], ServeHttp[A], Sender[u64]),
+    prepare: fn(
+        store.Db,
+        HttpRegData,
+        take HeadHttp[A],
+        take HttpClaimFactory,
+        mut HeadTelemetry,
+    ) -> Result[(HttpRebind[A], List[(Bytes, u64)]), StartError] waits,
+    rebind: fn(
+        HttpRebind[A],
+        store.Db,
+        HttpRegData,
+        u64,
+        take HttpSeed,
+    ) -> Result[(HttpPlan[A], List[(Bytes, u64)]), OpenError] waits,
+    send: fn(
+        HttpRebind[A],
+        store.Db,
+        HttpRegData,
+        take HttpPlan[A],
+    ) -> Result[(), store.Error] waits,
+    start: fn(
+        take ServeHttp[A],
+        HttpRegData,
+        RoomPlan,
+        Arc[Bytes],
+        u64,
+        take Option[HttpAdmission],
+        Option[Telemetry],
+        Sender[HeadInput],
+        Sender[ServeInput],
+        PublisherPost,
+        Clock,
+        Tasks,
+        Random,
+        take HttpGrantFactory,
+    ) -> Result[PlaceHttpTasks[A], StartError] waits,
+    step: fn(mut PlaceHttpTasks[A], take FrontStep) -> bool waits,
+    finish: fn(take PlaceHttpTasks[A], Clock) -> Result[(), StartError] waits,
+}
+
+fn place_http_allowances[G: send, H: shareable + inert + send, A: send](
+    publishing: Option[u64],
+    app: PlaceHttp[G, H, A],
+) -> HttpAllowances {
+    HttpAllowances(
+        publisher_bytes: publishing,
+        server_bytes: app.server_bytes,
+        state_bytes: app.state_bytes,
+        request_bytes: app.request_bytes,
+        subscription_read_bytes: app.subscription_read_bytes,
+        frame_bytes: app.frame_bytes,
+        stream_queue: app.stream_queue,
+    )
+}
+
+fn http_admission_live(cfg: std.http.Config, managed: bool) -> u64 noalloc {
+    if !managed || cfg.sockets_max == 0u64 || cfg.http_max == 0u64 {
+        return 0u64
+    }
+    order.min(WIRE_OWNER_LIMIT, int.saturating_add(cfg.conns_max, cfg.streams_max))
+}
+
+fn place_http_admission_live[G: send, H: shareable + inert + send, A: send](
+    http: Option[PlaceHttp[G, H, A]],
+    bindings: bool,
+) -> u64 noalloc {
+    match http {
+        Some(app) => http_admission_live(app.http, bindings || list.len(app.managed) > 0u64),
+        None => 0u64,
+    }
+}
+
+fn place_app_reservation[G: send, H: shareable + inert + send, A: send](
+    settings: operator.BoundPlace,
+    publisher_bytes: Option[u64],
+    http: Option[PlaceHttp[G, H, A]],
+) -> Result[(u64, u64), StartError] {
+    match http {
+        Some(
+            app,
+        ) => (app.services.ops.reserve)(
+            settings,
+            publisher_bytes,
+            app.raw,
+            app.http,
+            place_http_allowances(publisher_bytes, app),
+        ),
+        None => Ok((wire_publisher_allowance(settings, publisher_bytes)?, 0u64)),
+    }
+}

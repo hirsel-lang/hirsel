@@ -254,8 +254,8 @@ fn http_trace_method(method: Bytes) -> u8 noalloc {
     }
 }
 
-fn open_http_request[G: send, H: shareable + inert + send, A: send](
-    mut own: HttpContext[G, H, A],
+fn open_http_request[A: send](
+    mut own: HttpContext[A],
     input: Bytes,
     head: std.http1.Head,
 ) -> Option[std.http.RequestTrace] noalloc {
@@ -481,6 +481,142 @@ fn note_park(span: Option[CallSpan], name: u32, facts: CallFacts) {
     if let Some(s) = span {
         telemetry.emit(s.t, telemetry.Name(id: name), ParkRecord(span: s.id, entry: facts.entry))
     }
+}
+
+// Plain data representation of an open `CallSpan` parked on a long-lived Head structure
+// (`ParkedCall` / `TriggerDrive.fires`), keeping `Head` and `Registry` free of `CallSpan`'s
+// static `TelemetryClose` destructor. Explicit teardown calls `abandon_held_span`.
+type HeldSpan: send {
+    t: Telemetry,
+    id: u64,
+    name: u32,
+}
+
+fn hold_span(take span: CallSpan) -> HeldSpan {
+    let (t, id, name) = end_span(take span)
+    HeldSpan(t, id: id.id, name: name.id)
+}
+
+fn hold_option_span(take span: Option[CallSpan]) -> Option[HeldSpan] {
+    match take span {
+        Some(take s) => Some(hold_span(take s)),
+        None => None,
+    }
+}
+
+fn restore_span(take held: HeldSpan) -> Option[CallSpan] {
+    match CallSpan(t: held.t, id: held.id, name: held.name) {
+        Ok(span) => Some(span),
+        Error(_) => {
+            telemetry.close(
+                held.t,
+                telemetry.SpanId(id: held.id),
+                std.telemetry.failed(telemetry.Name(id: held.name)),
+                Dropped(result: ABANDONED),
+            )
+            None
+        },
+    }
+}
+
+fn restore_option_span(take held: Option[HeldSpan]) -> Option[CallSpan] {
+    match take held {
+        Some(take h) => restore_span(take h),
+        None => None,
+    }
+}
+
+fn note_held_park(span: Option[HeldSpan], name: u32, facts: CallFacts) {
+    if let Some(s) = span {
+        telemetry.emit(s.t, telemetry.Name(id: name), ParkRecord(span: s.id, entry: facts.entry))
+    }
+}
+
+fn abandon_held_span(take span: Option[HeldSpan]) {
+    if let Some(s) = take span {
+        telemetry.close(
+            s.t,
+            telemetry.SpanId(id: s.id),
+            std.telemetry.failed(telemetry.Name(id: s.name)),
+            Dropped(result: ABANDONED),
+        )
+    }
+}
+
+fn end_held_call(
+    t: Option[Telemetry],
+    take span: Option[HeldSpan],
+    facts: CallFacts,
+    tag: CallTag,
+    number: u32,
+    version: u64,
+) {
+    if let Some(sink) = t {
+        telemetry.add(sink, telemetry.Cell(index: int.narrow(telemetry.dim(tag))), 1)
+    }
+    let Some(s) = take span else {
+        return
+    }
+    let named = match tag {
+        Returned => telemetry.Name(id: s.name),
+        _ => std.telemetry.failed(telemetry.Name(id: s.name)),
+    }
+    telemetry.close(
+        s.t,
+        telemetry.SpanId(id: s.id),
+        named,
+        CallRecord(
+            result: int.narrow(telemetry.dim(tag)),
+            number,
+            entry: facts.entry,
+            arg_bytes: facts.arg_bytes,
+            version,
+            deadline: facts.deadline,
+            replayed: false,
+        ),
+    )
+}
+
+// Plain data representation of an active granted trigger's `Fire` span on `TriggerDrive`.
+type HeldFire: send {
+    span: Option[HeldSpan],
+    facts: FireFacts,
+}
+
+fn hold_fire(take fire: Fire) -> HeldFire {
+    let Fire(span: take span, facts: facts) = take fire
+    HeldFire(span: hold_option_span(take span), facts)
+}
+
+fn end_held_fire(take fire: HeldFire, tag: FireTag, retry_ms: u64) {
+    let HeldFire(span: take span, facts: facts) = take fire
+    let Some(s) = take span else {
+        return
+    }
+    let name = telemetry.Name(id: s.name)
+    let named = match tag {
+        Settled => name,
+        NotDue => name,
+        Held => name,
+        _ => std.telemetry.failed(name),
+    }
+    telemetry.close(
+        s.t,
+        telemetry.SpanId(id: s.id),
+        named,
+        FireRecord(
+            result: int.narrow(telemetry.dim(tag)),
+            entry: facts.entry,
+            attempt: facts.attempt,
+            lateness_ms: facts.lateness_ms,
+            retry_ms,
+        ),
+    )
+}
+
+fn abandon_held_fire(take fire: HeldFire) {
+    let HeldFire(span: take span, ..) = take fire
+    abandon_held_span(take span)
 }
 
 /// How a trigger attempt ended, the first byte of its `trigger.fire` record: its work

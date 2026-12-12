@@ -128,37 +128,47 @@ fn wire_route_count() -> u64 {
     list.len(opening_routes())
 }
 
+fn place_http_funding_allowances(
+    settings: operator.BoundPlace,
+    supplied: HttpAllowances,
+) -> Result[HttpFunding, StartError] {
+    let selected = operator.place_allowances(settings, supplied) ?=> DuplicateSetting
+    http_funding(selected, supplied)
+}
+
 fn place_http_funding[G: send, H: shareable + inert + send, A: send](
     settings: operator.BoundPlace,
     publishing: Option[u64],
     app: PlaceHttp[G, H, A],
 ) -> Result[HttpFunding, StartError] {
-    let supplied = HttpAllowances(
-        publisher_bytes: publishing,
-        server_bytes: app.server_bytes,
-        state_bytes: app.state_bytes,
-        request_bytes: app.request_bytes,
-        subscription_read_bytes: app.subscription_read_bytes,
-        frame_bytes: app.frame_bytes,
-        stream_queue: app.stream_queue,
-    )
-    let selected = operator.place_allowances(settings, supplied) ?=> DuplicateSetting
-    http_funding(selected, supplied)
+    place_http_funding_allowances(settings, place_http_allowances(publishing, app))
 }
 
-fn place_app_reservation[G: send, H: shareable + inert + send, A: send](
+fn place_app_reservation_impl[A: send](
     settings: operator.BoundPlace,
-    publisher_bytes: Option[u64],
-    http: Option[PlaceHttp[G, H, A]],
+    _publisher_bytes: Option[u64],
+    raw: std.router.Builder[std.http.PlannedState[HttpShared[A], HttpContext[A]]],
+    http: std.http.Config,
+    supplied: HttpAllowances,
 ) -> Result[(u64, u64), StartError] {
-    match http {
-        Some(app) => {
-            check_place_upgrades(app.raw, app.http)?
-            let funds = place_http_funding(settings, publisher_bytes, app)?
-            Ok((funds.publisher_bytes, place_http_server_bytes(funds) ?=> hosting_shortage))
-        },
-        None => Ok((wire_publisher_allowance(settings, publisher_bytes)?, 0u64)),
-    }
+    check_place_upgrades(raw, http)?
+    let funds = place_http_funding_allowances(settings, supplied)?
+    Ok((funds.publisher_bytes, place_http_server_bytes(funds) ?=> hosting_shortage))
+}
+
+fn default_place_http_ops[A: send]() -> PlaceHttpOps[A] {
+    PlaceHttpOps(
+        reserve: place_app_reservation_impl,
+        funding: place_http_funding_allowances,
+        server_bytes: place_http_server_bytes,
+        split: split_place_http_parts,
+        prepare: prepare_place_http_data,
+        rebind: rebind_place_http_data,
+        send: send_place_http_data,
+        start: start_place_http_data,
+        step: step_place_http_running,
+        finish: finish_place_http,
+    )
 }
 
 // std.http still handles exhaustion when a live upgrade is offered. A Place
@@ -206,16 +216,17 @@ fn place_http_grant_bytes(server: u64) -> Result[u64, Capacity] {
 // The head's share: it holds the Store that names the previous activation and
 // the retired keyed operations, so it builds the router and sends it to the serving
 // task on `prepared`.
-type HeadHttp[G: send, H: shareable + inert + send, A: send]: send {
-    source: HttpSource[G, H, A],
-    prepared: Sender[Box[HttpPrepared[G, H, A]]],
-    successor: Sender[Box[HttpSuccessor[G, H, A]]],
+type HeadHttp[A: send]: send {
+    source: HttpSource[A],
+    prepared: Sender[Box[HttpPrepared[A]]],
+    successor: Sender[Box[HttpSuccessor[A]]],
+    ops: PlaceHttpOps[A],
 }
 
 // The route source each generation's router is bound from. The head keeps it for its
 // whole life.
-type HttpSource[G: send, H: shareable + inert + send, A: send]: send {
-    raw: std.router.Builder[HttpConnection[G, H, A]],
+type HttpSource[A: send]: send {
+    raw: std.router.Builder[std.http.PlannedState[HttpShared[A], HttpContext[A]]],
     managed: List[HttpHandlerRoute[A]],
     fallback: Option[HttpFallback],
     http: std.http.Config,
@@ -241,34 +252,18 @@ type HttpSizing: send {
 // What the head keeps to bind a staged successor against the running front: the
 // route source, the running front's sizing, and where it sends the successor once
 // the switch commits.
-type HttpRebind[G: send, H: shareable + inert + send, A: send]: send {
-    source: HttpSource[G, H, A],
+type HttpRebind[A: send]: send {
+    source: HttpSource[A],
     running: HttpSizing,
-    successor: Sender[Box[HttpSuccessor[G, H, A]]],
+    successor: Sender[Box[HttpSuccessor[A]]],
+    ops: PlaceHttpOps[A],
 }
 
 // A staged successor's bind, which the head completes after the commit.
-type HttpPlan[G: send, H: shareable + inert + send, A: send]: send {
-    bound: HttpBound[G, H, A],
+type HttpPlan[A: send]: send {
+    bound: HttpBound[A],
     handle: u64,
     seed: HttpSeed,
-}
-
-// What a connection's projection runs of one registered row: a Compute body in its own
-// task, a Granted job with its byte allowance, or nothing.
-type HttpRowKind: shareable + send = OtherRow | ComputeRow | GrantedRow(u64)
-
-// What a generation's session registration seeds each connection's projection with:
-// its checked arguments and scalar limits, and what each of its rows runs.
-type HttpSeed: send {
-    deployment: Arc[Bytes],
-    fallback: Option[HttpFallbackResponder],
-    arguments: List[Option[CheckedArgument]],
-    reply_max: u64,
-    emission_limits: EventLimits,
-    event_width: u64,
-    event_bytes: u64,
-    rows: List[HttpRowKind],
 }
 
 // The activated generation the serving task publishes to the front when its sessions
@@ -276,27 +271,27 @@ type HttpSeed: send {
 // Hirsel gap: it travels on its own channel beside `GenerationRetire`, not in it. The
 // retire path erases the app type `A` through `own[send]` closures, and an owning
 // closure cannot hold the `Latest` it would publish to (LANG-14), so no erased cut fits.
-type HttpSuccessor[G: send, H: shareable + inert + send, A: send]: send {
-    generation: HttpGeneration[G, H, A],
+type HttpSuccessor[A: send]: send {
+    generation: HttpGeneration[A],
 }
 
 // A generation's router, plans and handler table, bound from the head's source.
-type HttpBound[G: send, H: shareable + inert + send, A: send]: send {
-    routes: std.router.Router[HttpConnection[G, H, A]],
+type HttpBound[A: send]: send {
+    routes: std.router.Router[std.http.PlannedState[HttpShared[A], HttpContext[A]]],
     plans: Arc[HttpRoutes],
     managed: Arc[List[HttpHandler[A]]],
 }
 
-type HttpPrepared[G: send, H: shareable + inert + send, A: send]: send {
-    routes: std.router.Router[HttpConnection[G, H, A]],
+type HttpPrepared[A: send]: send {
+    routes: std.router.Router[std.http.PlannedState[HttpShared[A], HttpContext[A]]],
     plans: Arc[HttpRoutes],
     managed: Arc[List[HttpHandler[A]]],
     labels: Map[u32, String],
     held: store.StoreId,
     read_bytes: u64,
-    // The head's Template, with the retired routes its prepare added.
-    template: Arc[Template[G]],
-    claims: Option[Sender[MintRequest[(), G]]],
+    // The head's registration metadata, with the retired routes its prepare added.
+    reg_data: HttpRegData,
+    claims: HttpClaimFactory,
     relay_key: u64,
     relay_sizing: (u64, u64, u64),
     trace: Option[HeadTelemetry],
@@ -306,35 +301,33 @@ type HttpPrepared[G: send, H: shareable + inert + send, A: send]: send {
 // the published generation via `std.http.serve_planned`, so its router, plans, handler
 // table and session projection all come from one immutable value. The per-connection
 // grants, relay, sessions and claims live in `HttpContext`.
-type HttpGeneration[G: send, H: shareable + inert + send, A: send]: shareable + send {
-    routes: Arc[std.router.Router[HttpConnection[G, H, A]]],
-    shared: Arc[HttpShared[G, A]],
+type HttpGeneration[A: send]: shareable + send {
+    routes: Arc[std.router.Router[std.http.PlannedState[HttpShared[A], HttpContext[A]]]],
+    shared: Arc[HttpShared[A]],
     handle: u64,
 }
 
-fn http_plan_routes[G: send, H: shareable + inert + send, A: send](
-    plan: HttpGeneration[G, H, A],
-) -> Arc[std.router.Router[HttpConnection[G, H, A]]] noalloc {
+fn http_plan_routes[A: send](
+    plan: HttpGeneration[A],
+) -> Arc[std.router.Router[std.http.PlannedState[HttpShared[A], HttpContext[A]]]] noalloc {
     arc.share(plan.routes)
 }
 
-fn http_plan_state[G: send, H: shareable + inert + send, A: send](
-    plan: HttpGeneration[G, H, A],
-) -> Arc[HttpShared[G, A]] noalloc {
+fn http_plan_state[A: send](plan: HttpGeneration[A]) -> Arc[HttpShared[A]] noalloc {
     arc.share(plan.shared)
 }
 
-// A bound generation over its Template, its session registration's seed and the
+// A bound generation over its registration metadata, its session seed and the
 // catalog's labels. A cold start and a switch both build theirs here.
-fn seeded_generation[G: send, H: shareable + inert + send, A: send](
-    take bound: HttpBound[G, H, A],
+fn seeded_generation[A: send](
+    take bound: HttpBound[A],
     handle: u64,
-    take template: Arc[Template[G]],
+    take reg_data: HttpRegData,
     take seed: HttpSeed,
     take labels: Map[u32, String],
     fallback: Option[HttpFallback],
     err: Stderr,
-) -> HttpGeneration[G, H, A] {
+) -> HttpGeneration[A] {
     let HttpBound(routes: take routes, plans: take plans, managed: take callbacks) = take bound
     let HttpSeed(
         deployment: take deployment,
@@ -346,17 +339,14 @@ fn seeded_generation[G: send, H: shareable + inert + send, A: send](
         event_bytes,
         rows: take rows,
     ) = take seed
-    let plan_seed = HttpPlanSeed(
-        handle,
-        template: take template,
-        arguments: take arguments,
-        reply_max,
-        emission_limits,
-        event_width: width,
-        event_bytes,
-        rows: take rows,
-        labels: arc.new(take labels),
-    )
+    let mut merged = take reg_data
+    merged.arguments = take arguments
+    merged.reply_max = reply_max
+    merged.emission_limits = emission_limits
+    merged.event_width = width
+    merged.event_bytes = event_bytes
+    merged.row_kinds = take rows
+    let plan_seed = HttpPlanSeed(handle, data: arc.new(take merged), labels: arc.new(take labels))
     let bound_fallback = match fallback {
         Some(
             fb,
@@ -391,91 +381,9 @@ fn seeded_generation[G: send, H: shareable + inert + send, A: send](
     HttpGeneration(routes: arc.new(take installed), shared: arc.new(take shared), handle)
 }
 
-fn http_seed[G: send, H: shareable + inert + send](
-    sessions: Registry[G, H],
-    deployment: Arc[Bytes],
-) -> HttpSeed {
-    HttpSeed(
-        deployment: arc.share(deployment),
-        fallback: sessions.fallback_http,
-        arguments: clone(sessions.arguments),
-        reply_max: sessions.reply_max,
-        emission_limits: sessions.emission_limits,
-        event_width: sessions.event_width,
-        event_bytes: sessions.event_bytes,
-        rows: row_kinds(sessions),
-    )
-}
-
-// What each of a session registration's rows runs on a connection.
-fn row_kinds[G: send, H: shareable + inert + send](seed: Registry[G, H]) -> List[HttpRowKind] {
-    let mut kinds: List[HttpRowKind] = list.new()
-    match view seed.slots {
-        TaskRows(_, rows) => for row in rows {
-            list.push(
-                mut kinds,
-                match row {
-                    Some(adapter) => slot_kind(adapter),
-                    None => OtherRow,
-                },
-            )
-        },
-        CapturedRows(rows) => for row in rows {
-            list.push(mut kinds, slot_kind(row.adapter))
-        },
-    }
-    take kinds
-}
-
-fn slot_kind[G: send, H: shareable + inert + send](adapter: Slot[G, H]) -> HttpRowKind {
-    match adapter {
-        Compute(_) => ComputeRow,
-        Granted(launch) => GrantedRow(launch().allowance),
-        _ => OtherRow,
-    }
-}
-
-// One session projection of a generation, built per request for a Place whose calls
-// other than Compute and Granted run on its head: the generation's Template and this
-// task's own Compute and Granted adapters on its handle.
-fn generation_owner[G: send, H: shareable + inert + send](
-    current: HttpPlanSeed[G],
-    plan: RoomPlan,
-) -> Registry[G, H] {
-    let mut owner: Registry[
-        G,
-        H,
-    ] = seeded_projection(
-        current.template,
-        current.arguments,
-        current.reply_max,
-        current.emission_limits,
-        current.event_width,
-        current.event_bytes,
-        plan,
-    )
-    let handle = current.handle
-    let mut next = 0u64
-    for kind in current.rows {
-        let ordinal = next
-        let member: Option[Slot[G, H]] = match kind {
-            ComputeRow => Some(Compute(
-                fn(raw: Bytes) -> Outcome {
-                    installed_compute(handle, ordinal, raw)
-                },
-            )),
-            GrantedRow(allowance) => Some(installed_grant_slot(handle, ordinal, allowance)),
-            OtherRow => None,
-        }
-        push_task_slot(mut owner, take member)
-        next = next + 1u64
-    }
-    take owner
-}
-
 // The serving task's share. `front` is set once the Place's Front is attached.
-type ServeHttp[G: send, H: shareable + inert + send, A: send]: send {
-    prepared: Receiver[Box[HttpPrepared[G, H, A]]],
+type ServeHttp[A: send]: send {
+    prepared: Receiver[Box[HttpPrepared[A]]],
     front: Option[http_front.Front],
     app: HttpApp[A],
     fallback: Option[HttpFallback],
@@ -483,23 +391,26 @@ type ServeHttp[G: send, H: shareable + inert + send, A: send]: send {
     err: Stderr,
     relay: RelayConfig,
     funds: HttpFunding,
-    binding: Option[BindGrant[G]],
+    binding: HttpBindFactory,
+    worker_binding: HttpBindFactory,
     principal_max: u64,
     stop: Receiver[u64],
     stopping: Sender[u64],
     services: Services[A],
     // Where the head sends each activated generation.
-    successors: Receiver[Box[HttpSuccessor[G, H, A]]],
+    successors: Receiver[Box[HttpSuccessor[A]]],
+    ops: PlaceHttpOps[A],
 }
 
-fn split_place_http[G: send, H: shareable + inert + send, A: send](
-    take app: PlaceHttp[G, H, A],
+fn split_place_http_parts[A: send](
+    take app: PlaceHttpParts[A],
     take funds: HttpFunding,
-    take binding: Option[BindGrant[G]],
+    take binding: HttpBindFactory,
+    take worker_binding: HttpBindFactory,
     settings: operator.BoundPlace,
     admission: PlaceAdmission,
-) -> (HeadHttp[G, H, A], ServeHttp[G, H, A], Sender[u64]) {
-    let PlaceHttp(
+) -> (HeadHttp[A], ServeHttp[A], Sender[u64]) {
+    let PlaceHttpParts(
         raw: take raw,
         app: take state,
         managed: take managed,
@@ -508,23 +419,17 @@ fn split_place_http[G: send, H: shareable + inert + send, A: send](
         err,
         relay,
         services: take services,
-        ..,
     ) = take app
+    let ops = services.ops
     let (
         prepared,
         awaited,
-    ): (
-        Sender[Box[HttpPrepared[G, H, A]]],
-        Receiver[Box[HttpPrepared[G, H, A]]],
-    ) = channel.new(1u64)
+    ): (Sender[Box[HttpPrepared[A]]], Receiver[Box[HttpPrepared[A]]]) = channel.new(1u64)
     let (stopping, stop): (Sender[u64], Receiver[u64]) = channel.new(1u64)
     let (
         successor,
         successors,
-    ): (
-        Sender[Box[HttpSuccessor[G, H, A]]],
-        Receiver[Box[HttpSuccessor[G, H, A]]],
-    ) = channel.new(1u64)
+    ): (Sender[Box[HttpSuccessor[A]]], Receiver[Box[HttpSuccessor[A]]]) = channel.new(1u64)
     let head_funds = HttpFunding(
         publisher_bytes: funds.publisher_bytes,
         server_bytes: funds.server_bytes,
@@ -550,6 +455,7 @@ fn split_place_http[G: send, H: shareable + inert + send, A: send](
         ),
         prepared: take prepared,
         successor: take successor,
+        ops,
     )
     let serving = ServeHttp(
         prepared: take awaited,
@@ -561,13 +467,53 @@ fn split_place_http[G: send, H: shareable + inert + send, A: send](
         relay,
         funds: take funds,
         binding: take binding,
+        worker_binding: take worker_binding,
         principal_max: operator.http_policy(settings).relay_principal_max,
         stop: take stop,
         stopping: channel.sender(stopping),
         services: take services,
         successors: take successors,
+        ops,
     )
     (take head, take serving, take stopping)
+}
+
+fn split_place_http[G: send, H: shareable + inert + send, A: send](
+    take app: PlaceHttp[G, H, A],
+    take funds: HttpFunding,
+    take binding: Option[BindGrant[G]],
+    settings: operator.BoundPlace,
+    admission: PlaceAdmission,
+) -> (HeadHttp[A], ServeHttp[A], Sender[u64]) {
+    let PlaceHttp(
+        raw: take raw,
+        app: take state,
+        managed: take managed,
+        fallback: take fallback,
+        http: take http,
+        err,
+        relay,
+        services: take services,
+        ..,
+    ) = take app
+    let worker_bind = http_bind_factory(copy_bind_grant(binding))
+    split_place_http_parts(
+        PlaceHttpParts(
+            raw: take raw,
+            app: take state,
+            managed: take managed,
+            fallback: take fallback,
+            http: take http,
+            err,
+            relay,
+            services: take services,
+        ),
+        take funds,
+        http_bind_factory(take binding),
+        take worker_bind,
+        settings,
+        admission,
+    )
 }
 
 // An app route may not sit under the Place's Wire (`/hirsel`) or under the Front's
@@ -593,28 +539,26 @@ fn reserved_app_route(table: List[(String, String)]) -> Option[BindError] {
 // Runs in the head once the registration is prepared and the grants are running:
 // sizes the front, binds the start generation and reads the catalog labels. The
 // sizing it returns is the running front's reservations.
-fn prepare_place_http[G: send, H: shareable + inert + send, A: send](
+fn prepare_place_http_data[A: send](
     db: store.Db,
-    mut reg: Registry[G, H],
-    app: Option[HeadHttp[G, H, A]],
-    grants: Option[PlaceGrants[G]],
+    reg: HttpRegData,
+    take head: HeadHttp[A],
+    take claims: HttpClaimFactory,
     mut tel: HeadTelemetry,
-) -> Result[Option[HttpSizing], StartError] waits {
-    let Some(head) = app else {
-        return Ok(None)
-    }
-    let source = head.source
-    let claims = match grants {
-        Some(running) => grant_claims_of(running),
-        None => None
-    }
+) -> Result[(HttpRebind[A], List[(Bytes, u64)]), StartError] waits {
+    let HeadHttp(
+        source: take source,
+        prepared: take prepared_tx,
+        successor: take successor,
+        ops,
+    ) = take head
     let previous = http_previous(db) ?=> |take problem| Open(Store(take problem))
     let sizing = place_http_sizing(reg, source, previous)?
-    let HttpBound(
-        routes: take routes,
-        plans: take plans,
-        managed: take callbacks,
-    ) = bind_place_http(db, mut reg, source, previous)?
+    let mut reg_with_gone = clone(reg)
+    let (
+        HttpBound(routes: take routes, plans: take plans, managed: take callbacks),
+        take gone,
+    ) = bind_place_http(db, mut reg_with_gone, source, previous)?
     let labels = place_http_labels(db) ?=> |take problem| Open(Store(take problem))
     let ready = HttpPrepared(
         routes: take routes,
@@ -623,7 +567,7 @@ fn prepare_place_http[G: send, H: shareable + inert + send, A: send](
         labels: take labels,
         held: store.identity(db),
         read_bytes: sizing.read_bytes,
-        template: arc.share(reg.t),
+        reg_data: take reg_with_gone,
         claims: take claims,
         relay_key: sizing.relay_key,
         relay_sizing: sizing.relay_sizing,
@@ -633,36 +577,43 @@ fn prepare_place_http[G: send, H: shareable + inert + send, A: send](
         },
     )
     // try_send-drop-ok: requester-owned reply; a bounced value runs cleanup
-    let _ = channel.try_send(head.prepared, box.new(take ready))
-    Ok(Some(take sizing))
+    let _ = channel.try_send(prepared_tx, box.new(take ready))
+    Ok((
+        HttpRebind(source: take source, running: take sizing, successor: take successor, ops),
+        take gone,
+    ))
 }
 
 // Binds a staged successor against the running front: the same sizing and bind a
 // cold start runs, against the current activation as previous, refused when the
 // successor needs more than the running front reserved.
-fn rebind_place_http[G: send, H: shareable + inert + send, A: send](
-    rebind: HttpRebind[G, H, A],
+fn rebind_place_http_data[A: send](
+    rebind: HttpRebind[A],
     db: store.Db,
-    mut next: Registry[G, H],
-    previous: Option[Describe],
+    next: HttpRegData,
     handle: u64,
     take seed: HttpSeed,
-) -> Result[HttpPlan[G, H, A], OpenError] {
+) -> Result[(HttpPlan[A], List[(Bytes, u64)]), OpenError] waits {
+    let previous = http_current(db) ?=> Store
     let need = place_http_sizing(next, rebind.source, previous) ?=> generation_http_refusal
     http_fits_running(rebind.running, need, rebind.source.funds.server_bytes)
         ?=> |cap| Place(Full(cap))
-    let bound = bind_place_http(db, mut next, rebind.source, previous) ?=> generation_http_refusal
-    Ok(HttpPlan(bound: take bound, handle, seed: take seed))
+    let mut next_copy = clone(next)
+    let (
+        take bound,
+        take gone,
+    ) = bind_place_http(db, mut next_copy, rebind.source, previous) ?=> generation_http_refusal
+    Ok((HttpPlan(bound: take bound, handle, seed: take seed), take gone))
 }
 
-// After the commit: completes the successor's plan with the activated Template and the
+// After the commit: completes the successor's plan with the activated metadata and the
 // catalog's labels, and sends it to the serving task, which publishes it to the front
 // when its sessions take the activated allocator.
-fn send_place_http[G: send, H: shareable + inert + send, A: send](
-    rebind: HttpRebind[G, H, A],
+fn send_place_http_data[A: send](
+    rebind: HttpRebind[A],
     db: store.Db,
-    reg: Registry[G, H],
-    take plan: HttpPlan[G, H, A],
+    reg: HttpRegData,
+    take plan: HttpPlan[A],
 ) -> Result[(), store.Error] waits {
     let labels = place_http_labels(db)?
     let HttpPlan(
@@ -673,7 +624,7 @@ fn send_place_http[G: send, H: shareable + inert + send, A: send](
     let generation = seeded_generation(
         HttpBound(routes: take routes, plans: take plans, managed: take callbacks),
         handle,
-        arc.share(reg.t),
+        clone(reg),
         take seed,
         take labels,
         rebind.source.fallback,
@@ -684,19 +635,27 @@ fn send_place_http[G: send, H: shareable + inert + send, A: send](
     Ok(())
 }
 
+fn step_place_http_running[A: send](
+    mut running: PlaceHttpTasks[A],
+    take asked: FrontStep,
+) -> bool waits {
+    match take asked {
+        PublishFront => return publish_place_http(mut running),
+        CheckFront => return place_http_holds(mut running),
+        WatchFrontGrant(take watch) => watch_place_http_grant(mut running, take watch),
+        OpenFront => open_place_workers(mut running),
+        CloseFront => stop_place_workers(mut running.workers),
+    }
+    false
+}
+
 // Applies a serving-loop step. Publication and checks report outstanding generation holds.
-fn step_place_http[G: send, H: shareable + inert + send, A: send](
-    mut front: Option[PlaceHttpTasks[G, H, A]],
+fn step_place_http[A: send](
+    mut front: Option[PlaceHttpTasks[A]],
     take asked: FrontStep,
 ) -> bool waits {
     if let Some(mut running) = front {
-        match take asked {
-            PublishFront => return publish_place_http(mut running),
-            CheckFront => return place_http_holds(mut running),
-            WatchFrontGrant(take watch) => watch_place_http_grant(mut running, take watch),
-            OpenFront => open_place_workers(mut running),
-            CloseFront => stop_place_workers(mut running.workers),
-        }
+        return step_place_http_running(mut running, take asked)
     }
     false
 }
@@ -704,9 +663,7 @@ fn step_place_http[G: send, H: shareable + inert + send, A: send](
 // Runs at the sessions' regenerate, before any row renews: publishes the activated
 // generation to the front, so each request head parsed after it binds the successor, and
 // keeps the generation it replaced. Answers whether any in-flight head or stream still holds it.
-fn publish_place_http[G: send, H: shareable + inert + send, A: send](
-    mut running: PlaceHttpTasks[G, H, A],
-) -> bool waits {
+fn publish_place_http[A: send](mut running: PlaceHttpTasks[A]) -> bool waits {
     if let Ok(take next) = channel.try_receive(running.successors) {
         let HttpSuccessor(generation: take generation) = box.unbox(take next)
         let next_handle = generation.handle
@@ -730,13 +687,11 @@ fn publish_place_http[G: send, H: shareable + inert + send, A: send](
 // one the serving task finds unshared it drops, the last reference; the front drains
 // until it has dropped them all, so a later cut never releases an earlier generation an
 // exchange still holds.
-fn place_http_holds[G: send, H: shareable + inert + send, A: send](
-    mut running: PlaceHttpTasks[G, H, A],
-) -> bool {
+fn place_http_holds[A: send](mut running: PlaceHttpTasks[A]) -> bool {
     if list.len(running.replaced) == 0u64 {
         return false
     }
-    let mut kept: List[Arc[HttpGeneration[G, H, A]]] = list.new()
+    let mut kept: List[Arc[HttpGeneration[A]]] = list.new()
     let mut waiting = replace(mut running.replaced, list.new())
     while let Some(take generation) = list.pop(mut waiting) {
         if let Error(take shared) = arc.try_unwrap(take generation) {
@@ -793,9 +748,9 @@ fn generation_http_refusal(take problem: StartError) -> OpenError {
 // Sizing of one registration against `previous`: the configuration, the publisher's
 // slots and the server reservation. At start it is the reservation the front runs
 // within for the life of the head.
-fn place_http_sizing[G: send, H: shareable + inert + send, A: send](
-    reg: Registry[G, H],
-    source: HttpSource[G, H, A],
+fn place_http_sizing[A: send](
+    reg: HttpRegData,
+    source: HttpSource[A],
     previous: Option[Describe],
 ) -> Result[HttpSizing, StartError] {
     let funds = source.funds
@@ -866,15 +821,15 @@ fn place_http_sizing[G: send, H: shareable + inert + send, A: send](
         largest,
     ) = place_handover_bounds(source.raw, source.managed, http, has_subscriptions)
         ?=> |_| Missing("HTTP configuration")
-    let layout = HttpTransportLayout(context: bytes[HttpContext[G, H, A]])
+    let layout = HttpTransportLayout(context: bytes[HttpContext[A]])
     let Some(
         transport,
     ) = quote_place_http_transport(http, layout, funds.state_bytes, upgrade_bound, largest) else {
         return Error(Missing("HTTP configuration"))
     }
     let sessions = quote_place_http_sessions(source.admission) ?=> hosting_shortage
-    let mut reply_max = template_reply_max(reg.t)
-    let mut relay_key = relay_key_max(reg.t, list.len(reg.t.rows))
+    let mut reply_max = http_reg_template_reply_max(reg)
+    let mut relay_key = http_reg_relay_key_max(reg)
     if let Some(earlier) = previous {
         for entry in earlier.exported {
             reply_max = order.max(reply_max, entry.described.reply_max)
@@ -883,7 +838,7 @@ fn place_http_sizing[G: send, H: shareable + inert + send, A: send](
     }
     let Some(
         relay_sizing,
-    ) = sized_relay(source.relay, relay_key, reply_max, map.len(reg.t.keyed) != 0) else {
+    ) = sized_relay(source.relay, relay_key, reply_max, map.len(reg.keyed) != 0) else {
         return Error(Missing("HTTP relay"))
     }
     let server_need = place_http_server_need(transport, sessions, relay_sizing.2)
@@ -908,19 +863,19 @@ fn place_http_sizing[G: send, H: shareable + inert + send, A: send](
 }
 
 // Binds one generation's router from the head's route source against `reg`, and
-// records in its Template the retired routes the bind added.
-fn bind_place_http[G: send, H: shareable + inert + send, A: send](
+// returns the retired routes the bind added so the head records them on its Template.
+fn bind_place_http[A: send](
     db: store.Db,
-    mut reg: Registry[G, H],
-    source: HttpSource[G, H, A],
+    mut reg: HttpRegData,
+    source: HttpSource[A],
     previous: Option[Describe],
-) -> Result[HttpBound[G, H, A], StartError] {
+) -> Result[(HttpBound[A], List[(Bytes, u64)]), StartError] {
     let Some(
         managed_bound,
     ) = std.stream.managed_ceiling(source.http.out_cap, source.http.state_max) else {
         return Error(Missing("HTTP configuration"))
     }
-    let retired = http_retirements(db, reg) ?=> Open
+    let retired = http_retirements_data(db, reg) ?=> Open
     let (
         take routes,
         take plans,
@@ -939,18 +894,13 @@ fn bind_place_http[G: send, H: shareable + inert + send, A: send](
     if let Some(take conflict) = reserved_app_route(std.router.published_routes(routes)) {
         return Error(Route(take conflict))
     }
-    if list.len(plans.gone) != 0u64 {
-        edit_template(
-            mut reg,
-            scoped fn(mut t: Template[G]) {
-                for (key, maximum) in plans.gone {
-                    let copied = std.http.copy_bytes(key)
-                    map.insert(mut t.gone, take copied, maximum)
-                }
-            },
-        )
+    let mut gone: List[(Bytes, u64)] = list.new()
+    for (key, maximum) in plans.gone {
+        let copied = std.http.copy_bytes(key)
+        map.insert(mut reg.gone, clone(copied), maximum)
+        list.push(mut gone, (take copied, maximum))
     }
-    Ok(HttpBound(routes: take routes, plans: take plans, managed: take callbacks))
+    Ok((HttpBound(routes: take routes, plans: take plans, managed: take callbacks), take gone))
 }
 
 // The catalog's table labels, which the serving task's read publisher names.
@@ -963,12 +913,9 @@ fn place_http_labels(db: store.Db) -> Result[Map[u32, String], store.Error] wait
     Ok(take labels)
 }
 
-fn place_has_subscriptions[G: send, H: shareable + inert + send, A: send](
-    reg: Registry[G, H],
-    managed: List[HttpHandlerRoute[A]],
-) -> bool {
+fn place_has_subscriptions[A: send](reg: HttpRegData, managed: List[HttpHandlerRoute[A]]) -> bool {
     let mut has_subscriptions = false
-    for route in reg.t.bindings {
+    for route in reg.bindings {
         if route.binding.mode == Subscribe {
             has_subscriptions = true
             break
@@ -1050,49 +997,34 @@ fn quote_place_http_transport(
     )
 }
 
-fn http_admission_live(cfg: std.http.Config, managed: bool) -> u64 noalloc {
-    if !managed || cfg.sockets_max == 0u64 || cfg.http_max == 0u64 {
-        return 0u64
-    }
-    order.min(WIRE_OWNER_LIMIT, int.saturating_add(cfg.conns_max, cfg.streams_max))
-}
-
-fn place_http_admission_live[G: send, H: shareable + inert + send, A: send](
-    http: Option[PlaceHttp[G, H, A]],
-    bindings: bool,
-) -> u64 noalloc {
-    match http {
-        Some(app) => http_admission_live(app.http, bindings || list.len(app.managed) > 0u64),
-        None => 0u64,
-    }
-}
-
 fn place_http_server_need(transport: u64, sessions: u64, relay: u64) -> Result[u64, Capacity] {
     add_place_bytes(add_place_bytes(transport, sessions)?, relay)
 }
 
-type PlaceHttpTasks[G: send, H: shareable + inert + send, A: send] {
+type PlaceHttpTasks[A: send] {
     server: Task[Result[(), HttpServeError]],
     relaying: Task[()],
     stopping: Sender[u64],
     // The serving task publishes each generation the front serves here.
-    generations: Latest[HttpGeneration[G, H, A]],
+    generations: Latest[HttpGeneration[A]],
     published_handle: Latest[u64],
     draining: Latest[bool],
-    successors: Receiver[Box[HttpSuccessor[G, H, A]]],
+    successors: Receiver[Box[HttpSuccessor[A]]],
     // The generations publications replaced, each until no head or stream holds it.
-    replaced: List[Arc[HttpGeneration[G, H, A]]],
+    replaced: List[Arc[HttpGeneration[A]]],
     // The granted calls in flight, each until its waiter ends or its generation is cut.
     granted: List[HttpGrantWatch],
     // The installed workers, which run on the published generation once the Place opens.
-    workers: PlaceWorkers[G, H, A],
+    workers: PlaceWorkers[A],
+    ops: PlaceHttpOps[A],
 }
 
 // Runs in the serving task before it publishes the route table. The app router
 // publishes its routes as it starts, and the Wire listener appends them to its own.
-fn start_place_http[G: send, H: shareable + inert + send, A: send](
-    take app: ServeHttp[G, H, A],
-    seed: Registry[G, H],
+fn start_place_http_data[A: send](
+    take app: ServeHttp[A],
+    seed_data: HttpRegData,
+    rooms: RoomPlan,
     deployment: Arc[Bytes],
     handle: u64,
     take admission: Option[HttpAdmission],
@@ -1103,8 +1035,8 @@ fn start_place_http[G: send, H: shareable + inert + send, A: send](
     clock: Clock,
     tasks: Tasks,
     random: Random,
-    take calls: Option[CallGrant[G]],
-) -> Result[PlaceHttpTasks[G, H, A], StartError] waits {
+    take calls: HttpGrantFactory,
+) -> Result[PlaceHttpTasks[A], StartError] waits {
     let ServeHttp(
         prepared: take prepared,
         front: take attached,
@@ -1115,11 +1047,13 @@ fn start_place_http[G: send, H: shareable + inert + send, A: send](
         relay,
         funds,
         binding: take binding,
+        worker_binding: take worker_binding,
         principal_max,
         stop: take stop,
         stopping: take stopping,
-        services: Services(policies: take policies, workers: take registered_workers),
+        services: Services(policies: take policies, workers: take registered_workers, ops),
         successors: take successors,
+        ops: _,
     ) = take app
     let Some(take front) = take attached else {
         return Error(Missing("Front stream"))
@@ -1134,7 +1068,7 @@ fn start_place_http[G: send, H: shareable + inert + send, A: send](
         labels: take labels,
         held,
         read_bytes,
-        template: take template,
+        reg_data: take head_reg_data,
         claims: take claims,
         relay_key,
         relay_sizing,
@@ -1159,14 +1093,21 @@ fn start_place_http[G: send, H: shareable + inert + send, A: send](
     }
     // Each connection's labels come from the generation its state binds.
     let reads = http_read_labels(pub_to, map.new(), funds.frame_bytes, read_bytes, err, held)
-    let TaskRows(rooms, _) = view seed.slots else {
-        fail("runner: task registration")
-    }
+    let start_seed = HttpSeed(
+        deployment: arc.share(deployment),
+        fallback: seed_data.fallback_http,
+        arguments: clone(seed_data.arguments),
+        reply_max: seed_data.reply_max,
+        emission_limits: seed_data.emission_limits,
+        event_width: seed_data.event_width,
+        event_bytes: seed_data.event_bytes,
+        rows: clone(seed_data.row_kinds),
+    )
     let generation = seeded_generation(
         HttpBound(routes: take routes, plans: take plans, managed: take callbacks),
         handle,
-        take template,
-        http_seed(seed, deployment),
+        take head_reg_data,
+        take start_seed,
         take labels,
         fallback,
         err,
@@ -1175,8 +1116,6 @@ fn start_place_http[G: send, H: shareable + inert + send, A: send](
     let published_handle = latest.new(arc.new(handle))
     let draining = latest.new(arc.new(false))
     let workers: PlaceWorkers[
-        G,
-        H,
         A,
     ] = PlaceWorkers(
         registered: take registered_workers,
@@ -1184,7 +1123,7 @@ fn start_place_http[G: send, H: shareable + inert + send, A: send](
         connect: state.connect,
         rooms,
         relay: relay_endpoint(endpoint),
-        binding: copy_bind_grant(binding),
+        binding: take worker_binding,
         clock,
         tasks,
         random,
@@ -1224,9 +1163,7 @@ fn start_place_http[G: send, H: shareable + inert + send, A: send](
         services: take policies,
         trace: take trace,
     )
-    let run: fn(
-        take HttpPlaceFront[G, H, A],
-    ) -> Result[(), HttpServeError] waits = serve_http_place_front
+    let run: fn(take HttpPlaceFront[A]) -> Result[(), HttpServeError] waits = serve_http_place_front
     let server = match task.try_spawn(
         tasks,
         bytes funds.server_bytes - relay_sizing.2,
@@ -1250,13 +1187,14 @@ fn start_place_http[G: send, H: shareable + inert + send, A: send](
         replaced: list.new(),
         granted: list.new(),
         workers: take workers,
+        ops,
     ))
 }
 
 // The Wire side has ended. An app router still admitting stops now, and one
 // already draining keeps the deadline it was given.
-fn finish_place_http[G: send, H: shareable + inert + send, A: send](
-    take running: PlaceHttpTasks[G, H, A],
+fn finish_place_http[A: send](
+    take running: PlaceHttpTasks[A],
     clock: Clock,
 ) -> Result[(), StartError] waits {
     let PlaceHttpTasks(
@@ -1442,12 +1380,12 @@ fn publisher_frame_slots(reads: u64, streams: u64, queue: u64) -> Option[u64] {
     )
 }
 
-type HttpPlaceFront[G: send, H: shareable + inert + send, A: send]: send {
+type HttpPlaceFront[A: send]: send {
     front: http_front.Front,
     app: HttpApp[A],
     http: std.http.Config,
     err: Stderr,
-    generations: Latest[HttpGeneration[G, H, A]],
+    generations: Latest[HttpGeneration[A]],
     published_handle: Latest[u64],
     draining: Latest[bool],
     // Where a finished head or retired connection wakes the serving task while draining.
@@ -1459,9 +1397,9 @@ type HttpPlaceFront[G: send, H: shareable + inert + send, A: send]: send {
     relay: Relay,
     outcome: Arc[std.json.JsonPlan],
     head: Sender[HeadInput],
-    binding: Option[BindGrant[G]],
-    calls: Option[CallGrant[G]],
-    claims: Option[Sender[MintRequest[(), G]]],
+    binding: HttpBindFactory,
+    calls: HttpGrantFactory,
+    claims: HttpClaimFactory,
     clock: Clock,
     tasks: Tasks,
     random: Random,
@@ -1473,8 +1411,8 @@ type HttpPlaceFront[G: send, H: shareable + inert + send, A: send]: send {
     trace: Option[HeadTelemetry],
 }
 
-fn serve_http_place_front[G: send, H: shareable + inert + send, A: send](
-    take job: HttpPlaceFront[G, H, A],
+fn serve_http_place_front[A: send](
+    take job: HttpPlaceFront[A],
 ) -> Result[(), HttpServeError] waits {
     let HttpPlaceFront(
         front: take front,
@@ -1512,7 +1450,7 @@ fn serve_http_place_front[G: send, H: shareable + inert + send, A: send](
     check_http_config(http, has_subscriptions, stream_queue)?
     let Some(
         connection_bytes,
-    ) = place_http_connection_bytes(state_bytes, bytes[HttpContext[G, H, A]]) else {
+    ) = place_http_connection_bytes(state_bytes, bytes[HttpContext[A]]) else {
         return Error(Transport(Configuration))
     }
     let (
@@ -1537,7 +1475,7 @@ fn serve_http_place_front[G: send, H: shareable + inert + send, A: send](
     // Per-connection context `C`: holds app state, grants, relay, sessions, claims and the
     // link to the serving task, never a generation plan. Each parsed request head binds the
     // published generation via `serve_planned`.
-    let make_connection: scoped[view] fn() -> HttpContext[G, H, A] = fn() -> HttpContext[G, H, A] {
+    let make_connection: scoped[view] fn() -> HttpContext[A] = fn() -> HttpContext[A] {
         let (producer, producer_rx) = if option.is_some(raw_drive) {
             let (take to, take from): (Sender[A], Receiver[A]) = channel.new(1u64)
             (Some(take to), Some(take from))
@@ -1555,19 +1493,15 @@ fn serve_http_place_front[G: send, H: shareable + inert + send, A: send](
             ))),
             None => None,
         }
-        let claim_sender = match claims {
-            Some(claim_mint) => Some(channel.sender(claim_mint)),
-            None => None,
-        }
         HttpContext(
             registered: None,
             rooms,
             app: (state.connect)(state.seed),
             producer: take producer,
             producer_rx: take producer_rx,
-            wire: copy_bind_grant(supplied),
-            grants: take claim_sender,
-            calls: copy_call_grants(calls),
+            wire: (supplied.make)(),
+            grants: (claims.make)(),
+            calls: (calls.make)(),
             relay: relay_endpoint(endpoint),
             random,
             clock,
@@ -1600,14 +1534,11 @@ fn serve_http_place_front[G: send, H: shareable + inert + send, A: send](
         )
     }
     let make_stream: scoped[view] fn(
-        Arc[HttpGeneration[G, H, A]],
-        mut HttpContext[G, H, A],
+        Arc[HttpGeneration[A]],
+        mut HttpContext[A],
     ) -> Option[
         HttpPromotion[A],
-    ] = fn(
-        plan: Arc[HttpGeneration[G, H, A]],
-        mut own: HttpContext[G, H, A],
-    ) -> Option[HttpPromotion[A]] {
+    ] = fn(plan: Arc[HttpGeneration[A]], mut own: HttpContext[A]) -> Option[HttpPromotion[A]] {
         if let Some(run) = raw_drive {
             if let Some(from) = view own.producer_rx {
                 if let Ok(take offered) = channel.try_receive(from) {
@@ -1644,9 +1575,9 @@ fn serve_http_place_front[G: send, H: shareable + inert + send, A: send](
         let _ = try_input(reads.publisher, Drained)
     }
     let serving: std.http.PlanServing[
-        HttpGeneration[G, H, A],
-        HttpShared[G, A],
-        HttpContext[G, H, A],
+        HttpGeneration[A],
+        HttpShared[A],
+        HttpContext[A],
         HttpPromotion[A],
         (),
     ] = std.http.PlanServing(
