@@ -21,6 +21,14 @@ the election model and Veil proof with `python3 proofs/fleet/check_proofs.py`.
   settled history. Restart replays committed outbox entries. A negative control forgets
   the open permit when processing a primary request after an undecided claim, crash and
   restart. `RegisterSimulation` must reject it.
+- [Fleet move network laws](../../core/programs/fleet/move_network_laws.hirsel)
+  follow the V1 model over the fixture's committed permit, conditional head write,
+  replayed Permit, Continue launch and controller settlement observations. The
+  directed UDP law requires four of the fault-enabled world's 14 witness labels,
+  including two of its 10 transition labels. Its corrupted CAS attempt must be
+  disabled at step 2. Seeded partition runs also check settlement with
+  `std.model.follow`. Packet faults, failed head reads, and the Runner's lost
+  reply before any controller notification have no V1 action.
 - **`FleetControl.tla` + `FleetControl.cfg`**: Bounded TLA+ model of shared controller
   election (FLT-3): the observer window and its reset rule, the progress-conditioned Adopt
   CAS, beats racing the Adopt, lost replies and deposed writers. TLC checks that at most one

@@ -1,0 +1,193 @@
+// The fixture records at the durable controller row, authenticated launch, and
+// register boundaries. The seat law independently checks the register's
+// applied writes and conditional tags against the heads read here.
+type SeatProtocolEvent =
+    GenesisRead(fleet_kernel.move_kernel.HeadView)
+    | PermitStored(fleet_kernel.move_kernel.PermitRow)
+    | HeadCas(fleet_kernel.move_kernel.HeadView)
+    | PermitReplay(fleet_kernel.move_kernel.Id16)
+    | ContinueLaunched(fleet_kernel.move_kernel.ClaimAuth)
+    | HeadSettled(fleet_kernel.move_kernel.HeadView, u64)
+    | HeadReadRefused
+    | MoveFrozen
+    | ClaimReplyLost
+    | HostLinkCuts(u64)
+    | ImpairedPackets(std.sim.udp.LinkStats)
+
+fn seat_control_state(f: SeatFleet) -> fleet_kernel.move_kernel.State waits {
+    let reader = result.unwrap(store.reader(f.catalog))
+    let row = option
+        .unwrap(result
+        .unwrap(store.get(reader, store.snapshot(f.catalog), f.control.tables.places, CLAIM_PLACE)))
+    clone(row.kernel)
+}
+
+fn record_seat_genesis(mut f: SeatFleet) waits {
+    let state = seat_control_state(f)
+    assert(state.incumbent_node == 1 && list.len(state.open_permits) == 0)
+    list.push(mut f.protocol, GenesisRead(state.known_head))
+}
+
+fn record_seat_permit(mut f: SeatFleet) waits {
+    let state = seat_control_state(f)
+    assert(list.len(state.open_permits) == 1)
+    list.push(mut f.protocol, PermitStored(state.open_permits[0]))
+}
+
+fn record_seat_settlement(
+    mut f: SeatFleet,
+    mut observer: s3.Client,
+    id: store.StoreId,
+    applied: fleet_kernel.move_kernel.HeadView,
+) waits {
+    let state = seat_control_state(f)
+    let (_, head) = result.unwrap(live.place_head(mut observer, Some(id), CLAIM_MS))
+    assert(head.pair.epoch >= applied.pair.epoch)
+    assert(state.known_head == head && list.len(state.open_permits) == 0)
+    list.push(mut f.protocol, HeadSettled(head, state.incumbent_node))
+}
+
+fn project_seat_protocol(
+    tape: List[SeatProtocolEvent],
+) -> List[fleet_kernel.move_world.WorldAction] {
+    let mut actions: List[fleet_kernel.move_world.WorldAction] = list.new()
+    let mut head: Option[fleet_kernel.move_kernel.HeadView] = None
+    let mut permit: Option[fleet_kernel.move_kernel.PermitRow] = None
+    let mut continuation: Option[fleet_kernel.move_kernel.ClaimAuth] = None
+    for event in tape {
+        match event {
+            GenesisRead(found) => {
+                // V1 starts after the controller has bound the genesis head.
+                assert(head == None && found.pair.epoch == 1)
+                head = Some(found)
+            },
+            PermitStored(row) => {
+                assert(permit == None && row.expect == option.unwrap(head).pair)
+                assert(row.attempt.hi == CLAIM_PLACE && !row.is_recovery)
+                permit = Some(row)
+                list.push(mut actions, Move(row.target_node, Commit))
+            },
+            HeadCas(found) => {
+                let origin = option.unwrap(found.origin)
+                let prior = option.unwrap(head)
+                let row = option.unwrap(permit)
+                assert(
+                    found.pair.epoch == prior.pair.epoch + 1
+                        && found.pair.holder != prior.pair.holder,
+                )
+                assert(origin.epoch == found.pair.epoch && origin.permit_attempt == row.attempt)
+                let attempt = match origin.class {
+                    Permit => {
+                        assert(origin.attempt == row.attempt && origin.permit_epoch == origin.epoch)
+                        origin.attempt.lo
+                    },
+                    Continue => {
+                        let auth = option.unwrap(continuation)
+                        assert(
+                            origin.attempt == auth.attempt
+                                && origin.permit_epoch == prior.pair.epoch,
+                        )
+                        // This fixture launches one Continue.
+                        fleet_kernel.move_world.FIRST_CONTINUE
+                    },
+                    Adopt => fail("unexpected Adopt after genesis"),
+                }
+                list.push(mut actions, ExecCas(attempt))
+                head = Some(found)
+            },
+            PermitReplay(id) => {
+                assert(id == option.unwrap(permit).attempt)
+                list.push(mut actions, Duplicate(id.lo))
+            },
+            ContinueLaunched(auth) => {
+                assert(auth.class == Continue && auth.expect == Some(option.unwrap(head).pair))
+                assert(continuation == None)
+                continuation = Some(auth)
+                list.push(mut actions, SpawnContinue(option.unwrap(permit).target_node))
+            },
+            HeadSettled(found, incumbent) => {
+                assert(head == Some(found) && incumbent == option.unwrap(permit).target_node)
+                list.push(mut actions, ReadHead(Commit))
+            },
+            // Transport effects and failed reads have no V1 action. Losing the
+            // Runner's reply is not a ClaimUndecided received by the controller.
+            HeadReadRefused
+                | MoveFrozen
+                | ClaimReplyLost
+                | HostLinkCuts(_)
+                | ImpairedPackets(_) => {},
+        }
+    }
+    assert(list.len(actions) > 0)
+    take actions
+}
+
+fn check_seat_protocol(
+    tape: List[SeatProtocolEvent],
+    expected: List[String],
+    out: Option[Stdout],
+    negative: bool,
+) waits {
+    let mut actions = project_seat_protocol(tape)
+    let model = fleet_kernel.move_world.world_model(3, true)
+    let bounds = std.model.Bounds(depth: 48, states: 1, step_steps: 200000, step_bytes: 16777216)
+    let witnesses = match std.model.follow(model, bounds, actions) {
+        FollowedTrace(take hits) => take hits,
+        FollowFailed(step, reason) => {
+            let mut action = string.new()
+            if step > 0 && step <= list.len(actions) {
+                model.show(actions[step - 1], mut action)
+            }
+            let why = match reason {
+                Disabled => "action disabled",
+                FollowViolated(label) => "violated \(label)",
+                FollowHandler(name, cause) => "\(name): \(cause)",
+                FollowLimit(_) => "replay limit",
+            }
+            fail("Fleet move trace rejected at step \(step) (\(action)): \(why)")
+        },
+    }
+    assert(list.len(model.sometimes) == 4 && list.len(model.sometimes_step) == 10)
+    let mut covered: Map[String, bool] = map.new()
+    for (label, _) in witnesses {
+        map.insert(mut covered, clone(label), true)
+    }
+    assert(map.len(covered) == list.len(expected))
+    for label in expected {
+        if !map.contains(covered, label) {
+            fail("Fleet move trace missed required witness \(label)")
+        }
+    }
+    let mut transition_hits = 0u64
+    let mut missing = string.new()
+    for witness in model.sometimes {
+        if !map.contains(covered, witness.label) {
+            string.push(mut missing, "  \(witness.label)\n")
+        }
+    }
+    for witness in model.sometimes_step {
+        if map.contains(covered, witness.label) {
+            transition_hits += 1
+        } else {
+            string.push(mut missing, "  \(witness.label)\n")
+        }
+    }
+    let total = list.len(model.sometimes) + list.len(model.sometimes_step)
+    seat_witness(
+        out, "Fleet V1 accepted \(list.len(actions)) actions, witnessed \(map.len(covered))/\(total) labels (\(transition_hits)/\(list.len(model.sometimes_step)) transitions)",
+    )
+    seat_witness(out, "Missing Fleet V1 witnesses:\n\(missing)")
+
+    // Negative control over the already accepted trace. The real first action
+    // stays in place. At step 2 the wrong attempt has no pending CAS.
+    if negative {
+        let ExecCas(attempt) = actions[1] else {
+            fail("negative control needs an observed CAS at step 2")
+        }
+        actions[1] = ExecCas(attempt + 1)
+        let FollowFailed(2, Disabled) = std.model.follow(model, bounds, actions) else {
+            fail("Fleet V1 did not reject the corrupted CAS at step 2")
+        }
+        seat_witness(out, "Fleet V1 rejected the corrupted CAS at step 2")
+    }
+}
