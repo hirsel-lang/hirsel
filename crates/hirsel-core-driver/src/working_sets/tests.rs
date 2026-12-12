@@ -141,12 +141,7 @@ fn both() -> u64 { id(Pair(a: 1u64, b: 2u64)).a + id(Pair(a: 3u64, b: 4u64)).b }
         let heavy_val = || {
             (
                 Arc::new(hirsel_core_ir::source::SourceMap::default()),
-                crate::native_entry::RuntimeUses {
-                    spawns_units: false,
-                    reads_secret: false,
-                    reads_seat: false,
-                    no_launch_digest: false,
-                },
+                crate::native_entry::RuntimeUses::default(),
             )
         };
         RUNTIME_SOURCES.insert(
@@ -269,11 +264,7 @@ fn both() -> u64 { id(Pair(a: 1u64, b: 2u64)).a + id(Pair(a: 3u64, b: 4u64)).b }
             (ContentHash::of_bytes(b"workspace-heavy"), Vec::new()),
             (
                 Arc::new(hirsel_core_ir::source::SourceMap::default()),
-                crate::native_entry::RuntimeUses {
-                    spawns_units: false,
-                    reads_secret: false,
-                    reads_seat: false,
-                },
+                crate::native_entry::RuntimeUses::default(),
             ),
         );
         assert!(memo_len(&MATERIALISED) > 0, "MATERIALISED populated");
