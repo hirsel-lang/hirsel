@@ -374,7 +374,11 @@ impl HelperJob {
         if crate::units::on_unit() {
             let stock = &crate::run_stop::current_execution().unwrap().helper_heaps;
             // SAFETY: this turn detaches every context or finishes the run.
-            unsafe { stock.with_heap(crate::units::pool().w, |heap| self.dispatch(Some(heap))) }
+            unsafe {
+                stock.with_heap(crate::units::pool().total_slots(), |heap| {
+                    self.dispatch(Some(heap))
+                })
+            }
         } else {
             match tasks::OwnThread::enter() {
                 Ok(_thread) => self.dispatch(None),

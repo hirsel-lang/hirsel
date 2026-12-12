@@ -36,6 +36,9 @@ pub unsafe fn run_beside(jobs: &mut [&mut (dyn FnMut() + '_)]) -> bool {
     if !CALLBACK_TASK.get().is_null() {
         return false;
     }
+    if crate::units::on_dedicated_slot() {
+        return false;
+    }
     let helpers = jobs.len().min(crate::units::pool().w.saturating_sub(1));
     let (parallel, local) = jobs.split_at_mut(helpers);
     let left = Left {

@@ -707,7 +707,6 @@ impl RunPtr {
                 (*run).after_idle_park();
             }
             let untied = crate::units::on_unit();
-            let spinning = crate::units::spin();
             loop {
                 if (*root).state == State::Ended || crate::run_stop::is_ended() {
                     break;
@@ -744,12 +743,11 @@ impl RunPtr {
                         } else {
                             HostDeadline::poll_timeout(run.timers.deadline())
                         };
-                        let tied_trim_due =
-                            if wait_for_net && !untied && !spinning && poll != Some(0) {
-                                stop::prepare_park_trim(root)
-                            } else {
-                                None
-                            };
+                        let tied_trim_due = if wait_for_net && !untied && poll != Some(0) {
+                            stop::prepare_park_trim(root)
+                        } else {
+                            None
+                        };
                         let (timeout, release) = if wait_for_net && untied {
                             (poll, None)
                         } else if wait_for_net {
@@ -757,8 +755,6 @@ impl RunPtr {
                         } else {
                             (Some(0), None)
                         };
-                        // mc-units-proto: HIRSEL_XSPIN busy-polls instead of sleeping.
-                        let timeout = spinning.then_some(Some(0)).unwrap_or(timeout);
                         if untied && timeout != Some(0) {
                             // mc-units-untied: the unit parks; any worker resumes it.
                             if run.mounted == 0

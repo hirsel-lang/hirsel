@@ -232,6 +232,20 @@ pub(super) fn name_pool(st: &mut super::State, p: &super::super::Pool, w: usize,
         n(addr(&p.slots[ix].next_timer), format!("slot {ix} timer"));
         n(addr(&p.slots[ix].last_poll), format!("slot {ix} last_poll"));
     }
+    if !p.dedicated.is_empty() {
+        n(addr(&p.dedicated.free), "dedicated free list".into());
+        for offset in 0..p.dedicated.len() {
+            let ix = p.w + offset;
+            let shard = &p.dedicated.shards[offset];
+            n(addr(&shard.pending), format!("shard {offset} pending"));
+            n(addr(&shard.leased), format!("shard {offset} leased"));
+            n(addr(&shard.parked), format!("shard {offset} parked"));
+            n(addr(&p.handed[ix]), format!("handed {ix}"));
+            n(addr(&p.slots[ix].timers), format!("slot {ix} timers"));
+            n(addr(&p.slots[ix].next_timer), format!("slot {ix} timer"));
+            n(addr(&p.slots[ix].last_poll), format!("slot {ix} last_poll"));
+        }
+    }
     for id in 0..units {
         let u = super::unit_raw(id).unwrap();
         n(addr(u.state()), format!("unit {id} state"));

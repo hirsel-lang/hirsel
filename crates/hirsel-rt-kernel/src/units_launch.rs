@@ -6,7 +6,7 @@ use super::{
 /// How long an idle worker spins before it parks. Sized to catch immediate
 /// intra-process cross-Unit handoffs (~0.3–1.5 us) while avoiding excessive
 /// SMT PAUSE burn on idle hyperthread siblings.
-const IDLE_SPIN_NS: u64 = 2_000;
+pub(super) const IDLE_SPIN_NS: u64 = 2_000;
 static NEXT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub(super) struct Installation;
@@ -112,7 +112,7 @@ pub(super) fn reserve_pool() -> Result<std::sync::MutexGuard<'static, ()>, Strin
     Ok(reservation)
 }
 
-fn try_launch(
+pub(super) fn try_launch(
     k: usize,
     w: usize,
     root_limit: u64,
@@ -123,7 +123,7 @@ fn try_launch(
     }
     let _reservation = reserve_pool()?;
     let (plan, pollers) = prepare_pool(k, w, root_limit, None)?;
-    launch_with_initial_lane(plan, pollers, run, IDLE_SPIN_NS, None)
+    launch_with_initial_lane(plan, pollers, None, run, IDLE_SPIN_NS, None)
 }
 
 pub fn launch_foreign(
@@ -149,7 +149,7 @@ pub fn launch_foreign(
             foreign.close_initial();
             status
         };
-        launch_with_initial_lane(plan, pollers, &root, IDLE_SPIN_NS, Some(&foreign))
+        launch_with_initial_lane(plan, pollers, None, &root, IDLE_SPIN_NS, Some(&foreign))
     };
     match launch() {
         Ok(status) => status,
@@ -166,34 +166,7 @@ fn prepare_pool(
     root_limit: u64,
     foreign: Option<&crate::foreign::Plan<'_>>,
 ) -> Result<(UntiedPlan, Arc<hirsel_rt_reactor::SlotPollers>), String> {
-    let host = HostEnvelope::observe().map_err(|e| format!("untied host envelope: {e}"))?;
-    let choice = ReactorChoice::configured().map_err(|e| e.to_string())?;
-    let reservation = foreign
-        .map(|foreign| foreign.reservation(host))
-        .transpose()
-        .map_err(|e| format!("foreign helpers: {e}"))?
-        .unwrap_or_default();
-    let derive = |choice| {
-        UntiedPlan::with_foreign(k, w, root_limit, host, choice, reservation).map_err(|error| {
-            if reservation.threads == 0 {
-                error
-            } else {
-                format!("foreign helpers: {error}")
-            }
-        })
-    };
-    let mut plan = derive(choice)?;
-    // One poller per worker slot for the descriptors its units register.
-    let pollers = hirsel_rt_reactor::slot_pollers(w, plan.reactor, here)
-        .map_err(|e| format!("untied pollers for {w} workers: {e}"))?;
-    // The process's reactor fell back where the plan funded rings: plan for
-    // readiness pollers, carrying the pollers' reason.
-    if let hirsel_rt_reactor::Choice::Readiness(why) = pollers.choice()
-        && plan.reactor.readiness.is_none()
-    {
-        plan = derive(ReactorChoice::Readiness(why))?;
-    }
-    Ok((plan, pollers))
+    super::dedicated::prepare_pool_with_dedicated(k, w, 0, root_limit, foreign)
 }
 
 pub fn launch_planned(
@@ -203,12 +176,13 @@ pub fn launch_planned(
     spin_ns: u64,
 ) -> Result<u8, String> {
     let _reservation = reserve_pool()?;
-    launch_with_initial_lane(plan, pollers, run, spin_ns, None)
+    launch_with_initial_lane(plan, pollers, None, run, spin_ns, None)
 }
 
-fn launch_with_initial_lane(
+pub(super) fn launch_with_initial_lane(
     plan: UntiedPlan,
     pollers: Arc<hirsel_rt_reactor::SlotPollers>,
+    dedicated: Option<(CorePlan, u32)>,
     run: &(dyn Fn() -> u8 + Sync),
     spin_ns: u64,
     foreign: Option<&Arc<crate::foreign::Run>>,
@@ -221,7 +195,7 @@ fn launch_with_initial_lane(
         execution.bind_lane_wake(move || foreign.close_lanes());
     }
     let roots = vec![&execution; plan.initial_units];
-    with_workers(plan, pollers, &roots, spin_ns, || {
+    with_workers(plan, pollers, dedicated, &roots, spin_ns, || {
         if let Some(foreign) = foreign {
             foreign.serve_initial();
         }
@@ -239,7 +213,7 @@ pub fn launch_executions(
     spin_ns: u64,
 ) -> Result<(), String> {
     let _reservation = reserve_pool()?;
-    with_workers(plan, pollers, roots, spin_ns, || ())
+    with_workers(plan, pollers, None, roots, spin_ns, || ())
 }
 
 pub(super) struct SlotIo {
@@ -385,7 +359,7 @@ impl WorkerSpawner {
         clippy::disallowed_methods,
         reason = "join every spawned worker before resuming the first worker panic"
     )]
-    fn join_all(&self) {
+    fn join_all_returning(&self) -> Option<Box<dyn std::any::Any + Send>> {
         let mut panic: Option<Box<dyn std::any::Any + Send>> = None;
         loop {
             let handles = {
@@ -407,11 +381,7 @@ impl WorkerSpawner {
                 }
             }
         }
-        if let Some(err) = panic
-            && !std::thread::panicking()
-        {
-            std::panic::resume_unwind(err);
-        }
+        panic
     }
 }
 
@@ -435,6 +405,12 @@ fn lazy_worker_main(p: Arc<Pool>, ix: usize) {
         abort_lazy_worker(&p);
         return;
     };
+    if let Some(pool_cpus) = p.dedicated_pool_cpus()
+        && crate::host::sys::pin_current_thread_to_cpus(pool_cpus).is_err()
+    {
+        abort_lazy_worker(&p);
+        return;
+    }
     let Ok(poller) = p.pollers.get_or_init(ix) else {
         abort_lazy_worker(&p);
         return;
@@ -449,13 +425,20 @@ struct JoinWorkers<'a>(&'a Pool);
 
 impl Drop for JoinWorkers<'_> {
     fn drop(&mut self) {
-        self.0.workers.join_all();
+        let worker_panic = self.0.workers.join_all_returning();
+        let shard_panic = self.0.dedicated.join_all();
+        if let Some(err) = worker_panic.or(shard_panic)
+            && !std::thread::panicking()
+        {
+            std::panic::resume_unwind(err);
+        }
     }
 }
 
 fn with_workers<R>(
     plan: UntiedPlan,
     pollers: Arc<hirsel_rt_reactor::SlotPollers>,
+    dedicated: Option<(CorePlan, u32)>,
     roots: &[&crate::run_stop::Execution],
     spin_ns: u64,
     body: impl FnOnce() -> R,
@@ -466,18 +449,21 @@ fn with_workers<R>(
     if w == 0 {
         return Err("workers (0 requested): at least one worker required".into());
     }
-    install_pool(new_pool_with(plan, pollers, spin_ns, true)?)?;
+    install_pool(new_pool_with_dedicated(
+        plan, pollers, dedicated, spin_ns, true,
+    )?)?;
     let _installation = Installation;
     LIVE.store(k, Ordering::SeqCst);
     let p = pool();
+    let memory_cpus = p.dedicated_pool_cpus().map(<[usize]>::to_vec);
     let memory_thread = p
         .memory
-        .start(p.plan.memory_stack_bytes)
+        .start_with_cpus(p.plan.memory_stack_bytes, memory_cpus)
         .map_err(|error| format!("untied memory thread: {error}"))?;
     let output = {
         let _join = JoinWorkers(&p);
-        start_initial_worker(&p, || {
-            // SAFETY: worker 0 and the memory thread have started.
+        start_initial_workers(&p, || {
+            // SAFETY: worker 0, any dedicated shards, and the memory thread have started.
             unsafe { crate::unit::enable_pool() };
             if crate::wake_phases::enabled() {
                 crate::wake_phases::record_phase(None, "pool_adopted");
@@ -503,7 +489,7 @@ fn with_workers<R>(
     Ok(output)
 }
 
-type StartGate = (std::sync::Mutex<Option<bool>>, std::sync::Condvar);
+pub(super) type StartGate = (std::sync::Mutex<Option<bool>>, std::sync::Condvar);
 
 /// Release waiting startup worker(s), to work only if the start succeeded.
 struct Release<'a>(&'a StartGate, bool);
@@ -518,42 +504,73 @@ impl Drop for Release<'_> {
     }
 }
 
-/// Start worker `0` synchronously and hold it until `adopt` finishes. Workers
-/// `1..w` spawn lazily on demand when concurrent work exceeds active searchers.
-fn start_initial_worker(p: &Arc<Pool>, adopt: impl FnOnce()) -> Result<(), String> {
+pub(super) fn wait_start_gate(gate: &StartGate) -> bool {
+    let (ready, changed) = gate;
+    changed
+        .wait_while(
+            ready
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            |go| go.is_none(),
+        )
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .unwrap_or(false)
+}
+
+/// Start worker `0` and any eager dedicated shards (`D > 0`) synchronously and
+/// hold all of them on `StartGate` until every fallible setup step succeeds and
+/// `adopt` finishes. Workers `1..w` spawn lazily on demand; when `D == 0` zero
+/// shard threads or affinity calls run.
+fn start_initial_workers(p: &Arc<Pool>, adopt: impl FnOnce()) -> Result<(), String> {
     let start: Arc<StartGate> = Arc::new((std::sync::Mutex::new(None), std::sync::Condvar::new()));
     let mut release = Release(&start, false);
     let (started, reported) = std::sync::mpsc::channel();
-    let worker_pool = Arc::clone(p);
-    let worker_start = Arc::clone(&start);
-    let handle = std::thread::Builder::new()
-        .name("hirsel-w0".into())
-        .stack_size(p.plan.worker_stack_bytes)
-        .spawn(move || {
-            let prepared = crate::fiber::Alternate::install().map_err(|s| s.name().to_owned());
-            let _ = started.send(prepared.as_ref().map(|_| ()).map_err(Clone::clone));
-            drop(started);
-            let (ready, changed) = &*worker_start;
-            let go = changed
-                .wait_while(
-                    ready
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner),
-                    |go| go.is_none(),
-                )
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .unwrap_or(false);
-            if go && let Ok(alternate) = prepared {
-                worker_main_with(&worker_pool, 0, true);
-                drop(alternate);
-            }
-        })
-        .map_err(|error| error.to_string())?;
-    p.workers.push_initial(handle);
-    match reported.recv() {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => return Err(error),
-        Err(_) => return Err("1 of 1 workers stopped before starting".into()),
+
+    // 1. Spawn general worker 0.
+    {
+        let worker_pool = Arc::clone(p);
+        let worker_start = Arc::clone(&start);
+        let started = started.clone();
+        let handle = std::thread::Builder::new()
+            .name("hirsel-w0".into())
+            .stack_size(p.plan.worker_stack_bytes)
+            .spawn(move || {
+                let prepared = (|| -> Result<crate::fiber::Alternate, String> {
+                    let alternate =
+                        crate::fiber::Alternate::install().map_err(|s| s.name().to_owned())?;
+                    if let Some(pool_cpus) = worker_pool.dedicated_pool_cpus() {
+                        crate::host::sys::pin_current_thread_to_cpus(pool_cpus)?;
+                    }
+                    Ok(alternate)
+                })();
+                let _ = started.send(prepared.as_ref().map(|_| ()).map_err(Clone::clone));
+                drop(started);
+                if wait_start_gate(&worker_start)
+                    && let Ok(alternate) = prepared
+                {
+                    worker_main_with(&worker_pool, 0, true);
+                    drop(alternate);
+                }
+            })
+            .map_err(|error| error.to_string())?;
+        p.workers.push_initial(handle);
+    }
+
+    // 2. When `D > 0`, eagerly start all `D` dedicated shards.
+    let shards = super::dedicated::spawn_dedicated_shards(p, &start, &started)?;
+
+    drop(started);
+    let expected = 1 + shards;
+    let mut received = 0usize;
+    for report in reported {
+        report?;
+        received += 1;
+    }
+    if received != expected {
+        return Err(format!(
+            "{} of {expected} workers stopped before starting",
+            expected - received
+        ));
     }
     // Count worker 0 as searching before `adopt` queues initial roots so a
     // single-root launch does not eagerly spawn worker 1.
@@ -677,7 +694,7 @@ impl HostPool {
         pollers: Arc<hirsel_rt_reactor::SlotPollers>,
         serve: impl FnOnce(&Self) -> R,
     ) -> Result<R, String> {
-        with_workers(plan, pollers, &[], IDLE_SPIN_NS, || {
+        with_workers(plan, pollers, None, &[], IDLE_SPIN_NS, || {
             pool().units.open_admission();
             let host = Self { _private: () };
             serve(&host)
@@ -691,21 +708,24 @@ impl Drop for HostPool {
     }
 }
 
+#[cfg(feature = "sim-world")]
 pub(super) fn new_pool(
     plan: UntiedPlan,
     pollers: Arc<hirsel_rt_reactor::SlotPollers>,
     spin_ns: u64,
 ) -> Result<Pool, String> {
-    new_pool_with(plan, pollers, spin_ns, false)
+    new_pool_with_dedicated(plan, pollers, None, spin_ns, false)
 }
 
-fn new_pool_with(
+pub(super) fn new_pool_with_dedicated(
     plan: UntiedPlan,
     pollers: Arc<hirsel_rt_reactor::SlotPollers>,
+    dedicated: Option<(CorePlan, u32)>,
     spin_ns: u64,
     lazy_workers: bool,
 ) -> Result<Pool, String> {
     let w = plan.workers;
+    let total_slots = plan.total_slots();
     let generation =
         u32::try_from(NEXT_GENERATION.load(Ordering::Acquire)).map_err(|_| "UnitIdSpace")?;
     let slots = (0..pollers.len())
@@ -716,9 +736,11 @@ fn new_pool_with(
     } else {
         WorkerSpawner::external(w)
     };
+    let dedicated_table = super::dedicated::build_dedicated_table(&plan, dedicated)?;
     Ok(Pool {
         w,
         work: WorkQueues::new(w),
+        dedicated: dedicated_table,
         plan,
         units: UnitDirectory::new(
             plan.initial_units,
@@ -729,9 +751,9 @@ fn new_pool_with(
         helpers: Helpers::default(),
         memory: Arc::new(Memory::try_new(plan).map_err(|s| s.name().to_owned())?),
         searching: CachePadded(AtomicUsize::new(0)),
-        idle: Mutex::new(Vec::with_capacity(w)),
+        idle: Mutex::new(Vec::with_capacity(total_slots)),
         nsleep: CachePadded(AtomicUsize::new(0)),
-        handed: (0..w).map(|_| AtomicBool::new(false)).collect(),
+        handed: (0..total_slots).map(|_| AtomicBool::new(false)).collect(),
         workers,
         slots,
         pollers,
@@ -741,7 +763,7 @@ fn new_pool_with(
     })
 }
 
-fn pool_done(p: &Pool) -> bool {
+pub(super) fn pool_done(p: &Pool) -> bool {
     crate::run_stop::is_ended()
         || (p.stop.load(Ordering::SeqCst) && p.work.queued(Ordering::SeqCst) == 0)
 }
@@ -780,7 +802,7 @@ fn idle_search(p: &Pool, ix: usize) -> Option<UnitPointer<Unit>> {
     }
 }
 
-struct ClearPoolTls;
+pub(super) struct ClearPoolTls;
 impl Drop for ClearPoolTls {
     fn drop(&mut self) {
         crate::worker_tls::set_pool_here(std::ptr::null());

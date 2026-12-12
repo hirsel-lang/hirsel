@@ -409,6 +409,7 @@ impl Job {
     }
 }
 
+#[derive(Debug)]
 pub enum SpawnErr {
     NotPooled,
     Exhausted {
@@ -421,10 +422,29 @@ pub enum SpawnErr {
 /// Run a new helper beside the caller. Claim its directory slot before
 /// changing LIVE, allocating a record or publishing runnable work.
 pub fn spawn_job(job: Job) -> Result<(), SpawnErr> {
+    spawn_job_placed(job, None)
+}
+
+/// Run a new helper bound for its entire lifetime to dedicated shard
+/// `shard_offset` (`0..pool().dedicated_shards()`). The caller must have
+/// acquired `shard_offset` via [`super::acquire_dedicated_shard`].
+pub fn spawn_job_on_dedicated(job: Job, shard_offset: usize) -> Result<(), SpawnErr> {
+    spawn_job_placed(job, Some(shard_offset))
+}
+
+fn spawn_job_placed(job: Job, shard_offset: Option<usize>) -> Result<(), SpawnErr> {
     if !untied() || cur().is_null() {
         return Err(SpawnErr::NotPooled);
     }
     let p = pool();
+    let dedicated_slot = shard_offset.map(|offset| {
+        assert!(
+            offset < p.dedicated_shards(),
+            "dedicated shard offset {offset} out of range (shards={})",
+            p.dedicated_shards()
+        );
+        p.w + offset
+    });
     // SAFETY: the caller is the running Unit until it yields.
     let spawner = unsafe { &*cur() };
     let execution = spawner.execution();
@@ -455,7 +475,7 @@ pub fn spawn_job(job: Job) -> Result<(), SpawnErr> {
             }
         }
     };
-    publish_job(&p, claim, execution, job, || spawner.view());
+    publish_job_placed(&p, claim, execution, job, dedicated_slot, || spawner.view());
     Ok(())
 }
 
@@ -509,24 +529,55 @@ fn publish_job(
     job: Job,
     beside: impl FnOnce() -> Arc<RunView>,
 ) {
+    publish_job_placed(p, key, execution, job, None, beside);
+}
+
+fn publish_job_placed(
+    p: &Pool,
+    key: UnitKey,
+    execution: &crate::run_stop::Execution,
+    job: Job,
+    dedicated_slot: Option<usize>,
+    beside: impl FnOnce() -> Arc<RunView>,
+) {
     let (record, view) = match &job {
         Job::Helper(helper) => (helper.directory_record(), helper.launch_view()),
         _ => (UnitPin::dormant(Unit::unpublished()), beside()),
     };
-    publish_unit(p, record, key, view, execution, Dispatch::Job(job));
+    publish_unit_placed(
+        p,
+        record,
+        key,
+        view,
+        execution,
+        Dispatch::Job(job),
+        dedicated_slot,
+    );
 }
 
 pub fn spawn_language_job(job: Job) {
-    match spawn_job(job) {
-        Ok(()) => {}
-        Err(SpawnErr::NotPooled) => {
+    if let Err(err) = spawn_job(job) {
+        handle_spawn_err(err);
+    }
+}
+
+/// Spawn a language helper bound to dedicated shard `shard_offset`.
+pub fn spawn_language_job_on_dedicated(job: Job, shard_offset: usize) {
+    if let Err(err) = spawn_job_on_dedicated(job, shard_offset) {
+        handle_spawn_err(err);
+    }
+}
+
+fn handle_spawn_err(err: SpawnErr) {
+    match err {
+        SpawnErr::NotPooled => {
             crate::run_stop::raise(crate::run_stop::Stop::from_static(b"UnitsNotPooled"));
         }
-        Err(SpawnErr::Exhausted {
+        SpawnErr::Exhausted {
             live,
             max_units,
             physical,
-        }) => {
+        } => {
             if !crate::run_stop::is_contained() {
                 crate::process::diagnostic(
                     crate::process::stop_fd(),
@@ -603,7 +654,6 @@ pub(super) fn publish_initial_job(
     publish_unit(p, unit, key, view, execution, dispatch);
 }
 
-#[expect(clippy::unwrap_used, reason = "creation stamps created_ns")]
 fn publish_unit(
     p: &Pool,
     unit: UnitPin,
@@ -612,10 +662,28 @@ fn publish_unit(
     execution: &crate::run_stop::Execution,
     dispatch: Dispatch,
 ) {
+    publish_unit_placed(p, unit, key, view, execution, dispatch, None);
+}
+
+#[expect(clippy::unwrap_used, reason = "creation stamps created_ns")]
+fn publish_unit_placed(
+    p: &Pool,
+    unit: UnitPin,
+    key: UnitKey,
+    view: Arc<RunView>,
+    execution: &crate::run_stop::Execution,
+    dispatch: Dispatch,
+    dedicated_slot: Option<usize>,
+) {
     // Only the spawner can initialize the unpublished record. The chunk lock
     // publishes all of these fields before the first lookup or enqueue.
     view.adopt(ptr::from_ref(execution).expose_provenance());
     unit.port().publish_unit(key, view);
+    if let Some(shard_ix) = dedicated_slot {
+        unit.wake()
+            .last_worker
+            .store(shard_ix as u32, Ordering::Relaxed);
+    }
     unit.state().store(QUEUED, Ordering::Relaxed);
     unit.set_dispatch(dispatch);
     if xstats_enabled() {

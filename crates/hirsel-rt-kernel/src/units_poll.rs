@@ -78,13 +78,13 @@ pub fn wake_slot(p: &Pool, ix: usize) {
 
 /// Poll one slot and return the number of units queued by socket arrivals.
 /// `None` waits for an event and `Some(0)` is nonblocking.
-struct SlotPoll {
-    published: usize,
-    events: usize,
-    preferred: Option<usize>,
+pub(super) struct SlotPoll {
+    pub(super) published: usize,
+    pub(super) events: usize,
+    pub(super) preferred: Option<usize>,
 }
 
-fn poll_slot(p: &Pool, ix: usize, timeout_ns: Option<u64>) -> SlotPoll {
+pub(super) fn poll_slot(p: &Pool, ix: usize, timeout_ns: Option<u64>) -> SlotPoll {
     EVENTS.with_borrow_mut(|evs| {
         evs.resize(2 * p.plan.reactor.poll_batch as usize, Event::EMPTY);
         poll_slot_into(p, ix, timeout_ns, evs)
@@ -137,10 +137,12 @@ fn poll_slot_into(p: &Pool, ix: usize, timeout_ns: Option<u64>, evs: &mut [Event
             if mark_ready(&u) {
                 #[cfg(feature = "testing")]
                 observe::queued(&u);
-                // Put arrivals on this slot's queue in event order.
-                p.work.push(Some(ix), UnitPointer(&*u));
-                preferred = u.last_worker(p.w);
-                published += 1;
+                // Put arrivals on this slot's queue in event order (or route
+                // dedicated Units to their exclusive shard via `push_unit`).
+                if push_unit(p, Some(ix), UnitPointer(&*u)) {
+                    preferred = u.last_worker(p.w);
+                    published += 1;
+                }
             }
         }
     }
@@ -265,6 +267,26 @@ pub(super) fn poll_slice_if_due(
     Some(sample)
 }
 
+/// Service a dedicated shard's own poller and timers at slice-boundary cadence
+/// without yielding the bound Unit.
+pub(super) fn check_slot_if_due_dedicated(p: &Pool, ix: usize, turn: &WorkerTurn) {
+    if !has_poll_sources(p, ix) {
+        return;
+    }
+    let sample = turn_now();
+    match turn.slice_start.get() {
+        Some(start) if sample.saturating_sub(start) < SLICE_NS => return,
+        None => {
+            turn.slice_start.set(Some(sample));
+            return;
+        }
+        Some(_) => {}
+    }
+    let _ = poll_slot(p, ix, Some(0));
+    fire_timers_at(p, ix, Some(sample));
+    turn.slice_start.set(Some(sample));
+}
+
 /// The owning thread's check of its slot between units: take whatever its
 /// poller holds without blocking (an io_uring ring says so without a
 /// syscall; epoll is asked every `POLL_EVERY_NS` once sockets exist), then
@@ -352,7 +374,7 @@ pub(super) fn has_ready() -> bool {
 pub(super) fn take_ready(each: &mut dyn FnMut(u64, Ready)) {
     let (ix, unit_ptr, _) = crate::worker_tls::unit_turn_snapshot();
     let ready_scratch_bytes = with_pool(|p| {
-        if ix < p.w {
+        if ix < p.total_slots() {
             check_slot(p, ix);
         }
         p.plan.ready_scratch_bytes

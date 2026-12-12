@@ -518,12 +518,35 @@ pub const AFFINITY: bool = false;
 /// Darwin has no affinity masks: the process keeps every CPU.
 pub fn confine_to_cpus(_n: usize) {}
 
-/// The CPUs this process may run on, for tests that pin one child per CPU.
+/// The CPUs this process may run on.
 /// Darwin has no affinity masks, so this is every CPU.
-#[cfg(feature = "unit-check")]
 #[inline]
 pub fn allowed_cpus() -> Vec<usize> {
-    (0..std::thread::available_parallelism().map_or(1, usize::from)).collect()
+    (0..allowed_cpu_count()).collect()
+}
+
+/// Darwin cannot pin a thread to a CPU; honest scheduler-level exclusivity only.
+#[inline]
+pub fn pin_current_thread_to_cpu(_cpu: usize) -> Result<(), String> {
+    Ok(())
+}
+
+/// Darwin cannot pin a thread to a CPU set; honest scheduler-level exclusivity only.
+#[inline]
+pub fn pin_current_thread_to_cpus(_cpus: &[usize]) -> Result<(), String> {
+    Ok(())
+}
+
+/// Darwin exposes no Linux sysfs SMT topology.
+#[inline]
+pub fn thread_siblings(cpu: usize) -> Vec<usize> {
+    vec![cpu]
+}
+
+/// Darwin exposes no Linux kernel-isolated CPU list.
+#[inline]
+pub fn isolated_cpus() -> Vec<usize> {
+    Vec::new()
 }
 
 /// Darwin cannot pin a thread to a CPU; the scheduler places it.

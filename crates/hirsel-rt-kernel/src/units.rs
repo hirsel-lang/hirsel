@@ -24,7 +24,10 @@ pub(crate) use memory::{Memory, SharedMemory};
 #[path = "units_directory.rs"]
 pub mod directory;
 use directory::{UnitDirectory, create_unit};
-pub use directory::{admit_root, spawn_job, spawn_language_job};
+pub use directory::{
+    admit_root, spawn_job, spawn_job_on_dedicated, spawn_language_job,
+    spawn_language_job_on_dedicated,
+};
 #[cfg(feature = "unit-check")]
 #[path = "units_check.rs"]
 pub mod check;
@@ -34,6 +37,17 @@ pub mod hooks;
 pub mod host_calls;
 use host_calls::Helpers;
 pub use host_calls::{HostCall, off_slot, off_slot_charged};
+#[path = "units_dedicated.rs"]
+pub(super) mod dedicated;
+#[cfg(feature = "unit-check")]
+use dedicated::dedicated_worker_main_check;
+pub(crate) use dedicated::on_dedicated_slot;
+use dedicated::{DedicatedTable, push_unit};
+pub use dedicated::{
+    acquire_dedicated_shard, dedicated_shard_count, dedicated_slot_of,
+    launch_planned_with_dedicated, launch_with_dedicated, release_dedicated_shard,
+    resolve_worker_layout, resolve_worker_layout_with,
+};
 #[path = "units_launch.rs"]
 pub mod launch;
 #[path = "units_ledger.rs"]
@@ -51,7 +65,10 @@ use hooks::{POOL, installed_pool, with_installed_pool, with_pool};
 pub use hooks::{PoolHooks, Stock, install_pool, memory, pool, pool_hooks};
 #[cfg(feature = "sim-world")]
 pub use hooks::{SimPoolHooks, SimPoolHooksGuard, install_sim_pool_hooks};
-use plan::UntiedPlan;
+pub use plan::{
+    CorePlan, DEFAULT_DEDICATED_SPIN_US, DedicatedConfig, UntiedPlan, WorkerLayout,
+    select_core_plan, select_core_plan_with,
+};
 #[path = "units_reply.rs"]
 pub mod reply;
 pub use reply::{Reply, file_poller, file_request, uses_file_ring};
@@ -95,18 +112,6 @@ pub fn current() -> u32 {
         NONE
     } else {
         unsafe { (*u).id() }
-    }
-}
-
-pub(crate) fn spin() -> bool {
-    #[cfg(not(feature = "standalone"))]
-    {
-        false
-    }
-    #[cfg(feature = "standalone")]
-    {
-        static SPIN: OnceLock<bool> = OnceLock::new();
-        *SPIN.get_or_init(|| std::env::var_os("HIRSEL_XSPIN").is_some())
     }
 }
 
@@ -357,6 +362,7 @@ use crate::unit::work::{Queue, UnitPointer, WorkQueues};
 pub struct Pool {
     pub w: usize,
     work: WorkQueues<Unit>,
+    pub(super) dedicated: DedicatedTable,
     plan: UntiedPlan,
     pub units: UnitDirectory,
     pub helpers: Helpers,
@@ -366,11 +372,11 @@ pub struct Pool {
     /// Parked workers, most recent last, and their count for a lock-free check.
     idle: Mutex<Vec<usize>>,
     nsleep: CachePadded<AtomicUsize>,
-    /// Per worker: whether a wake handed it the search role.
+    /// Per worker slot (`0..w + D`): whether a wake handed it the search role.
     handed: Vec<AtomicBool>,
     /// Lazy worker lifecycle and live worker count (`1..=w`).
     pub(super) workers: launch::WorkerSpawner,
-    /// Per worker slot: its poller, which only the slot's thread waits in.
+    /// Per worker slot (`0..w + D`): its poller, which only the slot's thread waits in.
     slots: Vec<Slot>,
     /// A socket registry has registered in the slot pollers.
     net_used: AtomicBool,
@@ -595,15 +601,16 @@ pub(crate) fn spin_connection(key: UnitKey, mut ready: impl FnMut() -> bool) -> 
             return false;
         };
         let running = || matches!(peer.state().load(Ordering::Relaxed), RUNNING | NOTIFIED);
-        if p.w == 1 || peer.key() != key || !running() || ptr::eq(&*peer, cur()) {
+        if p.total_slots() == 1 || peer.key() != key || !running() || ptr::eq(&*peer, cur()) {
             return false;
         }
         let ix = worker_ix();
-        if ix >= p.w {
+        if ix >= p.total_slots() {
             return false;
         }
+        let dedicated = p.is_dedicated_slot(ix);
         for _ in 0..CONNECTION_SPINS {
-            if work_waiting(p, ix) || !running() {
+            if (!dedicated && work_waiting(p, ix)) || !running() {
                 break;
             }
             if ready() {
@@ -624,11 +631,15 @@ pub fn maybe_yield() {
 fn yield_unit_if_needed() {
     let (ix, unit_ptr, turn_ptr) = crate::worker_tls::unit_turn_snapshot();
     let decision = with_pool(|p| {
+        // SAFETY: called on the unit's own stack while it runs.
+        let turn = unsafe { &*turn_ptr.cast::<WorkerTurn>() };
+        if p.is_dedicated_slot(ix) {
+            poll::check_slot_if_due_dedicated(p, ix, turn);
+            return None;
+        }
         let Some(private) = p.work.private(ix) else {
             return Some(false);
         };
-        // SAFETY: called on the unit's own stack while it runs.
-        let turn = unsafe { &*turn_ptr.cast::<WorkerTurn>() };
         let mut has_private = !private.load(Ordering::Relaxed).is_null();
         let mut sampled_now = None;
         if p.work.queued(Ordering::Relaxed) == 0 && !has_private {
@@ -757,6 +768,10 @@ fn enqueue(p: &Pool, u: &Unit) {
     }
     #[cfg(feature = "testing")]
     observe::queued(u);
+    if let Some(shard_ix) = u.dedicated_slot(p) {
+        p.enqueue_dedicated(shard_ix, UnitPointer(u));
+        return;
+    }
     let (ix, sender, turn_ptr) = crate::worker_tls::unit_turn_snapshot();
     let turn = (ix < p.w && !sender.is_null()).then(turn_now);
     if let Some(at) = turn {
@@ -793,7 +808,7 @@ fn enqueue(p: &Pool, u: &Unit) {
 /// park on a `Reply`.
 pub fn in_unit() -> bool {
     let (ix, unit_ptr, _) = crate::worker_tls::unit_turn_snapshot();
-    !unit_ptr.is_null() && with_pool(|p| ix < p.w)
+    !unit_ptr.is_null() && with_pool(|p| ix < p.total_slots())
 }
 
 #[path = "units_poll.rs"]
@@ -823,9 +838,10 @@ unsafe fn run_unit(p: &Pool, ix: usize, up: UnitPointer<Unit>, host: &mut *mut u
     // SAFETY: the dequeued record is live; this worker alone dequeued it.
     unsafe {
         let u = &*up.0;
+        let dedicated = p.is_dedicated_slot(ix);
         // We already claimed our next Unit. Wake a parked searcher for any
         // remaining stealable work before this guest can itself block.
-        if p.work.queued(Ordering::SeqCst) != 0 {
+        if !dedicated && p.work.queued(Ordering::SeqCst) != 0 {
             notify_worker(p, 0, None);
         }
         // A parked Unit can resume on another worker. Bind its stop domain on
@@ -871,7 +887,7 @@ unsafe fn run_unit(p: &Pool, ix: usize, up: UnitPointer<Unit>, host: &mut *mut u
             .and_then(|ext| (*ext.local.get()).stop_fd.get())
             .unwrap_or(2);
         let prev_fd = crate::process::set_stop_fd_here(stop_fd);
-        let timed = has_poll_sources(p, ix) || work_waiting(p, ix);
+        let timed = has_poll_sources(p, ix) || (!dedicated && work_waiting(p, ix));
         let slice_start = timed.then(now);
         let turn = WorkerTurn {
             host,
@@ -940,7 +956,7 @@ unsafe fn run_unit(p: &Pool, ix: usize, up: UnitPointer<Unit>, host: &mut *mut u
                 #[cfg(feature = "testing")]
                 observe::queued(u);
                 u.state().swap(QUEUED, Ordering::SeqCst);
-                p.work.push(None, up);
+                let _ = push_unit(p, None, up);
             }
             After::Wait(deadline) | After::Vacate(deadline) => {
                 if let Some(at) = deadline {
@@ -955,7 +971,7 @@ unsafe fn run_unit(p: &Pool, ix: usize, up: UnitPointer<Unit>, host: &mut *mut u
                     #[cfg(feature = "testing")]
                     observe::queued(u);
                     u.state().swap(QUEUED, Ordering::SeqCst);
-                    p.work.push(Some(ix), up);
+                    let _ = push_unit(p, Some(ix), up);
                 }
             }
             After::Run => crate::run_stop::stop_static(b"UnitLeftWithoutReason"),
@@ -977,3 +993,7 @@ unsafe fn retire(p: &Pool, up: UnitPointer<Unit>) {
 #[cfg(test)]
 #[path = "units_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "units_dedicated_tests.rs"]
+mod dedicated_tests;

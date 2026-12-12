@@ -303,6 +303,9 @@ impl Helpers {
     /// A peer serves calls until it idles out. The only idle peer stays, so
     /// a wake's peer call starts no thread and discards no stack.
     fn peer(p: &Pool, mut job: HostJob) {
+        if let Some(pool_cpus) = p.dedicated_pool_cpus() {
+            let _ = crate::host::sys::pin_current_thread_to_cpus(pool_cpus);
+        }
         let pool = &p.helpers;
         loop {
             let done = Completion(Some(job));
@@ -332,6 +335,9 @@ impl Helpers {
     }
 
     fn run(p: &Pool, which: usize) {
+        if let Some(pool_cpus) = p.dedicated_pool_cpus() {
+            let _ = crate::host::sys::pin_current_thread_to_cpus(pool_cpus);
+        }
         let pool = &p.helpers;
         let seat = Seat { pool, which };
         let mut s = pool.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -586,6 +592,7 @@ pub(super) fn stop_pool(p: &Pool) {
             p.nsleep.fetch_sub(1, Ordering::SeqCst);
             wake_slot(p, w);
         }
+        p.wake_all_dedicated();
     }
 }
 

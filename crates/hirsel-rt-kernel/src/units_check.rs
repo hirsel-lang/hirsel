@@ -74,8 +74,8 @@
     reason = "a model checker fails a schedule by panicking"
 )]
 use super::{
-    USTATS, create_unit, current as this_unit, install_pool, maybe_yield, park as unit_park, pool,
-    take_xready, wake_id, worker_main,
+    USTATS, create_unit, current as this_unit, maybe_yield, park as unit_park, pool, take_xready,
+    wake_id,
 };
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
@@ -492,6 +492,7 @@ fn pool_state() -> String {
                 .peek(|entries| super::timers::snapshot(entries, rel))
         );
     }
+    dedicated::dump_dedicated(&p, &mut s);
     let _ = writeln!(
         s,
         "  injector {:?}, idle {:?}",
@@ -639,6 +640,8 @@ pub fn draw(lo: u64, hi: u64) -> u64 {
 /// Iterations of the looping unit in the stale-bound case.
 const TICKS: u32 = 40;
 
+#[path = "units_dedicated_check.rs"]
+mod dedicated;
 #[path = "units_deferred_check.rs"]
 mod deferred;
 #[path = "units_outside_check.rs"]
@@ -909,6 +912,8 @@ pub static CASES: &[Case] = &[
         },
         pct: None,
     },
+    dedicated::CASE_L2,
+    dedicated::CASE_RESPAWN_L2,
 ];
 
 /// Run one schedule of `case` and exit the process with its verdict.
@@ -935,14 +940,16 @@ pub fn run_one(case: &Case, seed: u64, out: &str, exiting: fn(i32)) -> ! {
             .and_then(|v| v.parse().ok())
             .unwrap_or(d)
     };
-    let pollers = hirsel_rt_reactor::slot_readiness_pollers(case.workers, super::here).unwrap();
+    let (dedicated_shards, dedicated_spin_us) = dedicated::case_dedicated(case.name);
+    let w = case.workers;
+    let total_slots = w + dedicated_shards;
+    let pollers = hirsel_rt_reactor::slot_readiness_pollers(total_slots, super::here).unwrap();
     // Setup stamps (unit creation) use the real clock; start the model 10 s
     // ahead of it so no setup stamp is later than modelled time.
     T0V.store(
         crate::tasks::clock::monotonic_ns() + 10_000_000_000,
         Ordering::Relaxed,
     );
-    let w = case.workers;
     let mut st = State {
         threads: Vec::new(),
         cur: usize::MAX,
@@ -975,15 +982,7 @@ pub fn run_one(case: &Case, seed: u64, out: &str, exiting: fn(i32)) -> ! {
     (case.params)(&mut |lo, hi| lo + st.rand() % (hi - lo + 1));
     NEEDED.store(case.goals, Ordering::Relaxed);
     super::LIVE.store(case.units as usize, Ordering::SeqCst);
-    let plan = super::UntiedPlan::derive(
-        case.units as usize,
-        w,
-        0,
-        super::plan::HostEnvelope::UNLIMITED,
-        super::plan::ReactorChoice::Readiness(hirsel_rt_reactor::Fallback::Planned),
-    )
-    .unwrap();
-    install_pool(super::launch::new_pool(plan, pollers, 5_000).unwrap()).unwrap();
+    dedicated::install_check_pool(case, dedicated_shards, dedicated_spin_us, pollers);
     pool().net_used.store(true, Ordering::Relaxed);
     static BODY: std::sync::OnceLock<fn(u32) -> u8> = std::sync::OnceLock::new();
     let _ = BODY.set(case.body);
@@ -999,13 +998,9 @@ pub fn run_one(case: &Case, seed: u64, out: &str, exiting: fn(i32)) -> ! {
     }
     // Names for the trace.
     seam::name_pool(&mut st, &p, w, case.units);
-    let nthreads = w + case.producers.len();
+    let nthreads = total_slots + case.producers.len();
     for i in 0..nthreads {
-        let (name, producer) = if i < w {
-            (format!("w{i}"), false)
-        } else {
-            (case.producers[i - w].0.to_string(), true)
-        };
+        let (name, producer) = dedicated::thread_label(i, w, total_slots, case.producers);
         st.threads.push(Th {
             name,
             wait: Wait::Run,
@@ -1044,7 +1039,10 @@ pub fn run_one(case: &Case, seed: u64, out: &str, exiting: fn(i32)) -> ! {
     seam::SCHED_ON.store(true, Ordering::SeqCst);
     let mut handles = Vec::new();
     for i in 0..nthreads {
-        let producer = i.checked_sub(w).map(|index| case.producers[index].1);
+        let producer = i
+            .checked_sub(total_slots)
+            .map(|index| case.producers[index].1);
+        let is_dedicated = i >= w && i < total_slots;
         let h = std::thread::Builder::new()
             .name(format!("check-{i}"))
             .stack_size(1 << 20)
@@ -1056,9 +1054,7 @@ pub fn run_one(case: &Case, seed: u64, out: &str, exiting: fn(i32)) -> ! {
                 if let Some(f) = producer {
                     f();
                 } else {
-                    crate::fiber::arm();
-                    let _alternate = crate::fiber::Alternate::install().unwrap();
-                    worker_main(&pool(), i);
+                    dedicated::run_worker(is_dedicated, i);
                 }
                 let mut st = lock();
                 st.threads[i].wait = Wait::Done;

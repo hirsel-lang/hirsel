@@ -115,7 +115,7 @@ impl Memory {
             stats,
             launch: OnceLock::new(),
             retention: Mutex::new(Retention::new(stats)),
-            spares: (0..plan.workers)
+            spares: (0..plan.total_slots())
                 .map(|ix| {
                     let stack = if ix == 0 {
                         Some(UnitStack::try_new(plan.unit_stack_bytes)?)
@@ -156,6 +156,47 @@ impl Memory {
             memory: self.clone(),
             thread: Some(thread),
         })
+    }
+
+    /// Start `hirsel-memory`, optionally pinning it to `pool_cpus` when
+    /// dedicated shards are configured so Linux CFS never co-schedules it onto
+    /// a dedicated physical core.
+    pub(super) fn start_with_cpus(
+        self: &Arc<Self>,
+        stack_bytes: usize,
+        pool_cpus: Option<Vec<usize>>,
+    ) -> Result<MemoryThread, String> {
+        let Some(cpus) = pool_cpus else {
+            return self.start(stack_bytes).map_err(|e| e.to_string());
+        };
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let memory = self.clone();
+        let thread = thread::Builder::new()
+            .name("hirsel-memory".into())
+            .stack_size(stack_bytes)
+            .spawn(move || {
+                let pinned = crate::host::sys::pin_current_thread_to_cpus(&cpus);
+                let ok = pinned.is_ok();
+                let _ = tx.send(pinned);
+                if ok {
+                    memory.run();
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        match rx.recv() {
+            Ok(Ok(())) => Ok(MemoryThread {
+                memory: self.clone(),
+                thread: Some(thread),
+            }),
+            Ok(Err(error)) => {
+                thread.joined();
+                Err(error)
+            }
+            Err(_) => {
+                thread.joined();
+                Err("memory thread stopped before pinning".into())
+            }
+        }
     }
 
     fn try_reserve_retained(&self, bytes: usize) -> bool {
@@ -470,7 +511,7 @@ impl Memory {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .cutoff();
         let warm = if yield_to_maps {
-            (self.plan.workers, 1)
+            (self.plan.total_slots(), 1)
         } else {
             (0, 0)
         };

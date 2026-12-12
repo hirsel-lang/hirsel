@@ -408,16 +408,96 @@ pub fn confine_to_cpus(n: usize) {
     }
 }
 
-/// The CPUs this process may run on, for tests that pin one child per CPU.
-#[cfg(feature = "unit-check")]
+/// The CPUs this process may run on (`sched_getaffinity`).
 #[inline]
 pub fn allowed_cpus() -> Vec<usize> {
     // SAFETY: zeroed is the empty set; the call fills it.
     let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
-    unsafe { libc::sched_getaffinity(0, size_of::<libc::cpu_set_t>(), &mut set) };
-    (0..libc::CPU_SETSIZE as usize)
-        .filter(|&c| unsafe { libc::CPU_ISSET(c, &set) })
-        .collect()
+    let rc = unsafe { libc::sched_getaffinity(0, size_of::<libc::cpu_set_t>(), &mut set) };
+    if rc == 0 {
+        let cpus: Vec<usize> = (0..libc::CPU_SETSIZE as usize)
+            .filter(|&c| unsafe { libc::CPU_ISSET(c, &set) })
+            .collect();
+        if !cpus.is_empty() {
+            return cpus;
+        }
+    }
+    (0..std::thread::available_parallelism().map_or(1, usize::from)).collect()
+}
+
+/// Pin the calling OS thread to a single CPU (`sched_setaffinity`).
+pub fn pin_current_thread_to_cpu(cpu: usize) -> Result<(), String> {
+    pin_current_thread_to_cpus(std::slice::from_ref(&cpu))
+}
+
+/// Pin the calling OS thread to `cpus` (`sched_setaffinity`).
+pub fn pin_current_thread_to_cpus(cpus: &[usize]) -> Result<(), String> {
+    if cpus.is_empty() {
+        return Err("sched_setaffinity requires at least one CPU".into());
+    }
+    // SAFETY: zeroed is the empty set; every CPU is bounds-checked against CPU_SETSIZE.
+    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    for &cpu in cpus {
+        if cpu >= libc::CPU_SETSIZE as usize {
+            return Err(format!(
+                "CPU {cpu} exceeds libc::CPU_SETSIZE ({})",
+                libc::CPU_SETSIZE
+            ));
+        }
+        // SAFETY: `cpu < CPU_SETSIZE`.
+        unsafe { libc::CPU_SET(cpu, &mut set) };
+    }
+    // SAFETY: `set` is a valid initialized cpu_set_t.
+    let rc = unsafe { libc::sched_setaffinity(0, size_of::<libc::cpu_set_t>(), &set) };
+    if rc != 0 {
+        return Err(format!(
+            "sched_setaffinity failed: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+/// Parse a Linux sysfs CPU list such as `"0,8"` or `"0-3,8-11"`.
+pub fn parse_cpu_list(text: &str) -> Vec<usize> {
+    let mut cpus = Vec::new();
+    for part in text.trim().split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if let Some((lo, hi)) = part.split_once('-') {
+            if let (Ok(lo), Ok(hi)) = (lo.trim().parse::<usize>(), hi.trim().parse::<usize>())
+                && lo <= hi
+            {
+                cpus.extend(lo..=hi);
+            }
+        } else if let Ok(cpu) = part.parse::<usize>() {
+            cpus.push(cpu);
+        }
+    }
+    cpus.sort_unstable();
+    cpus.dedup();
+    cpus
+}
+
+/// Logical SMT siblings sharing `cpu`'s physical core, read from sysfs.
+/// Falls back to `[cpu]` if sysfs is unavailable.
+pub fn thread_siblings(cpu: usize) -> Vec<usize> {
+    let path = format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list");
+    let parsed = std::fs::read_to_string(path)
+        .ok()
+        .map(|s| parse_cpu_list(&s))
+        .unwrap_or_default();
+    if parsed.is_empty() { vec![cpu] } else { parsed }
+}
+
+/// Kernel-isolated CPUs listed in `/sys/devices/system/cpu/isolated`, if any.
+pub fn isolated_cpus() -> Vec<usize> {
+    std::fs::read_to_string("/sys/devices/system/cpu/isolated")
+        .ok()
+        .map(|s| parse_cpu_list(&s))
+        .unwrap_or_default()
 }
 
 /// Pins this process's main thread, and the threads it starts later, to `cpu`.

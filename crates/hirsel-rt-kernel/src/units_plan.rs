@@ -31,10 +31,199 @@ impl ReactorChoice {
     }
 }
 
+/// Default dedicated-shard wait spin duration in microseconds (`9554b` locked default).
+pub const DEFAULT_DEDICATED_SPIN_US: u32 = 50;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DedicatedConfig {
+    pub cores: usize,
+    /// Host wait duration (µs) while a bound Unit is parked on a shard.
+    /// `0` = park immediately; `> 0` = spin calling `poll_slot(Some(0))` up to `spin_us` µs then park.
+    /// Unleased shards ALWAYS park unconditionally (`0%` CPU).
+    pub spin_us: u32,
+}
+
+impl Default for DedicatedConfig {
+    fn default() -> Self {
+        Self {
+            cores: 0,
+            spin_us: DEFAULT_DEDICATED_SPIN_US,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CorePlan {
+    /// Physical CPUs for dedicated shards (`len == dedicated`; `None` entries on Darwin).
+    pub dedicated_cpus: Vec<Option<usize>>,
+    /// Remaining logical CPUs whose physical cores do NOT overlap any dedicated shard.
+    pub pool_cpus: Vec<usize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WorkerLayout {
+    /// General work-stealing workers: slots `0..pool`.
+    pub pool: usize,
+    /// Dedicated shard slots: slots `pool..pool + shards`.
+    pub shards: usize,
+}
+
+/// Pure topology planner for dedicated shards: selects `dedicated_cores` distinct
+/// physical cores (preferring isolated CPUs when present), excludes their SMT
+/// siblings from `pool_cpus`, and refuses launch when `pool_cpus` cannot fit at
+/// least one general pool worker after `pinned_lanes`.
+pub fn select_core_plan_with(
+    allowed_cpus: &[usize],
+    dedicated_cores: usize,
+    pinned_lanes: usize,
+    affinity: bool,
+    siblings_of: impl Fn(usize) -> Vec<usize>,
+    isolated: &[usize],
+    launcher_override: Option<CorePlan>,
+) -> Result<CorePlan, String> {
+    if dedicated_cores == 0 {
+        return Ok(CorePlan {
+            dedicated_cpus: Vec::new(),
+            pool_cpus: allowed_cpus.to_vec(),
+        });
+    }
+    if let Some(override_plan) = launcher_override {
+        if override_plan.dedicated_cpus.len() != dedicated_cores {
+            return Err(format!(
+                "dedicated cores ({dedicated_cores} requested): launcher core plan supplied {} shards",
+                override_plan.dedicated_cpus.len()
+            ));
+        }
+        if override_plan.pool_cpus.is_empty() || override_plan.pool_cpus.len() <= pinned_lanes {
+            return Err(format!(
+                "dedicated cores ({dedicated_cores} requested): launcher core plan leaves {} pool CPUs for {pinned_lanes} pinned lanes",
+                override_plan.pool_cpus.len()
+            ));
+        }
+        if affinity {
+            let mut seen = std::collections::BTreeSet::new();
+            for cpu in override_plan.dedicated_cpus.iter().flatten() {
+                if !seen.insert(*cpu) {
+                    return Err(format!(
+                        "dedicated cores ({dedicated_cores} requested): duplicate dedicated CPU {cpu} in launcher core plan"
+                    ));
+                }
+                if override_plan.pool_cpus.contains(cpu) {
+                    return Err(format!(
+                        "dedicated cores ({dedicated_cores} requested): dedicated CPU {cpu} overlaps pool_cpus"
+                    ));
+                }
+            }
+        }
+        return Ok(override_plan);
+    }
+    if !affinity {
+        let total = allowed_cpus.len();
+        if dedicated_cores
+            .checked_add(1)
+            .is_none_or(|need| need > total.saturating_sub(pinned_lanes))
+        {
+            return Err(format!(
+                "dedicated cores ({dedicated_cores} requested): only {total} CPUs available with {pinned_lanes} pinned lanes; at least 1 pool CPU must remain"
+            ));
+        }
+        let pool_len = total - dedicated_cores;
+        return Ok(CorePlan {
+            dedicated_cpus: vec![None; dedicated_cores],
+            pool_cpus: allowed_cpus[..pool_len].to_vec(),
+        });
+    }
+
+    let allowed: std::collections::BTreeSet<usize> = allowed_cpus.iter().copied().collect();
+    let isolated_set: std::collections::BTreeSet<usize> = isolated.iter().copied().collect();
+    let mut visited = std::collections::BTreeSet::new();
+    // Each physical core group: (has_isolated, preferred_cpu, all_allowed_logical_cpus).
+    let mut groups: Vec<(bool, usize, Vec<usize>)> = Vec::new();
+    for &cpu in &allowed {
+        if !visited.insert(cpu) {
+            continue;
+        }
+        let mut members: Vec<usize> = siblings_of(cpu)
+            .into_iter()
+            .filter(|c| allowed.contains(c))
+            .collect();
+        if !members.contains(&cpu) {
+            members.push(cpu);
+        }
+        members.sort_unstable();
+        members.dedup();
+        for &m in &members {
+            visited.insert(m);
+        }
+        let iso_cpu = members.iter().copied().find(|c| isolated_set.contains(c));
+        let preferred = iso_cpu.unwrap_or(members[0]);
+        groups.push((iso_cpu.is_some(), preferred, members));
+    }
+
+    // Prefer isolated physical cores first, then deterministic ascending CPU order.
+    groups.sort_by_key(|&(has_iso, preferred, _)| (!has_iso, preferred));
+
+    if groups.len() < dedicated_cores {
+        return Err(format!(
+            "dedicated cores ({dedicated_cores} requested): only {} distinct physical cores in allowed CPU set",
+            groups.len()
+        ));
+    }
+
+    let dedicated_cpus: Vec<Option<usize>> = groups[..dedicated_cores]
+        .iter()
+        .map(|&(_, preferred, _)| Some(preferred))
+        .collect();
+    let mut pool_cpus: Vec<usize> = groups[dedicated_cores..]
+        .iter()
+        .flat_map(|(_, _, members)| members.iter().copied())
+        .collect();
+    pool_cpus.sort_unstable();
+    pool_cpus.dedup();
+
+    if pool_cpus.is_empty() || pool_cpus.len() <= pinned_lanes {
+        return Err(format!(
+            "dedicated cores ({dedicated_cores} requested): {} pool CPUs remain after excluding dedicated physical cores and SMT siblings ({pinned_lanes} pinned lanes); at least 1 pool CPU must remain",
+            pool_cpus.len()
+        ));
+    }
+
+    Ok(CorePlan {
+        dedicated_cpus,
+        pool_cpus,
+    })
+}
+
+/// Select the host's SMT-safe dedicated/pool core plan from the process's
+/// allowed CPU set and sysfs topology.
+pub fn select_core_plan(
+    allowed_cpus: &[usize],
+    dedicated_cores: usize,
+    pinned_lanes: usize,
+    launcher_override: Option<CorePlan>,
+) -> Result<CorePlan, String> {
+    let isolated =
+        if dedicated_cores > 0 && launcher_override.is_none() && crate::host::sys::AFFINITY {
+            crate::host::sys::isolated_cpus()
+        } else {
+            Vec::new()
+        };
+    select_core_plan_with(
+        allowed_cpus,
+        dedicated_cores,
+        pinned_lanes,
+        crate::host::sys::AFFINITY,
+        crate::host::sys::thread_siblings,
+        &isolated,
+        launcher_override,
+    )
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UntiedPlan {
     pub(super) initial_units: usize,
     pub(super) workers: usize,
+    pub(super) dedicated_shards: usize,
     pub(super) root_limit: u64,
     pub worker_stack_bytes: usize,
     pub host_stack_bytes: usize,
@@ -117,6 +306,10 @@ fn reactor_plan(
 }
 
 impl UntiedPlan {
+    pub fn total_slots(&self) -> usize {
+        self.workers + self.dedicated_shards
+    }
+
     pub fn derive(
         k: usize,
         w: usize,
@@ -124,7 +317,26 @@ impl UntiedPlan {
         host: HostEnvelope,
         choice: ReactorChoice,
     ) -> Result<Self, String> {
-        Self::with_foreign(k, w, root_limit, host, choice, Default::default())
+        Self::with_dedicated(k, w, 0, root_limit, host, choice, Default::default())
+    }
+
+    pub fn derive_with_dedicated(
+        k: usize,
+        w: usize,
+        dedicated_shards: usize,
+        root_limit: u64,
+        host: HostEnvelope,
+        choice: ReactorChoice,
+    ) -> Result<Self, String> {
+        Self::with_dedicated(
+            k,
+            w,
+            dedicated_shards,
+            root_limit,
+            host,
+            choice,
+            Default::default(),
+        )
     }
 
     pub(super) fn with_foreign(
@@ -135,8 +347,27 @@ impl UntiedPlan {
         choice: ReactorChoice,
         foreign: crate::foreign::Reservation,
     ) -> Result<Self, String> {
-        if k > RESERVED_UNIT as usize || w == 0 || w > usize::MAX / (4 * MIB) {
-            return Err(format!("invalid untied plan for {k} roots and {w} workers"));
+        Self::with_dedicated(k, w, 0, root_limit, host, choice, foreign)
+    }
+
+    pub(super) fn with_dedicated(
+        k: usize,
+        w: usize,
+        dedicated_shards: usize,
+        root_limit: u64,
+        host: HostEnvelope,
+        choice: ReactorChoice,
+        foreign: crate::foreign::Reservation,
+    ) -> Result<Self, String> {
+        let Some(total_slots) = w.checked_add(dedicated_shards) else {
+            return Err(format!(
+                "invalid untied plan for {k} roots, {w} workers and {dedicated_shards} dedicated shards"
+            ));
+        };
+        if k > RESERVED_UNIT as usize || w == 0 || total_slots > usize::MAX / (4 * MIB) {
+            return Err(format!(
+                "invalid untied plan for {k} roots, {w} workers and {dedicated_shards} dedicated shards"
+            ));
         }
         let page = host.page_bytes;
         let worker_stack = MIB;
@@ -144,28 +375,30 @@ impl UntiedPlan {
         let memory_stack = 256 * KIB;
         let unit_stack = MIB;
         let commit = crate::fiber::commit_for_page(page);
-        let (reactor, pinned, io_workers) = reactor_plan(w, host, choice, foreign.threads)?;
-        let fixed_threads = w + 1 + io_workers + foreign.threads;
+        let (reactor, pinned, io_workers) =
+            reactor_plan(total_slots, host, choice, foreign.threads)?;
+        let fixed_threads = total_slots + 1 + io_workers + foreign.threads;
         let occupied = fixed_threads + THREAD_HEADROOM;
         if let Some(limit) = host.thread_limit
             && occupied + 1 > limit
         {
             return Err(format!(
-                "untied plan for {w} workers needs {fixed_threads} fixed threads and {} spare, pids.max/RLIMIT_NPROC allows {limit}",
+                "untied plan for {total_slots} workers needs {fixed_threads} fixed threads and {} spare, pids.max/RLIMIT_NPROC allows {limit}",
                 THREAD_HEADROOM + 1
             ));
         }
 
-        let poll_events = w * (2 * reactor.poll_batch as usize) * size_of::<Event>();
+        let poll_events = total_slots * (2 * reactor.poll_batch as usize) * size_of::<Event>();
         let stack_total = |bytes: usize| {
             bytes
                 .checked_add(foreign.stack_bytes)
                 .ok_or_else(|| "foreign helpers: combined stack reservations overflow".to_owned())
         };
-        let fixed_memory =
-            stack_total(w * (worker_stack + commit + page) + memory_stack + pinned + poll_events)?;
+        let fixed_memory = stack_total(
+            total_slots * (worker_stack + commit + page) + memory_stack + pinned + poll_events,
+        )?;
         let fixed_physical =
-            stack_total(w * (2 * commit + page) + 64 * KIB + pinned + poll_events)?;
+            stack_total(total_slots * (2 * commit + page) + 64 * KIB + pinned + poll_events)?;
         for (limit, bytes, name) in [
             (host.address_space_limit, fixed_memory, "RLIMIT_AS"),
             (host.memory_limit, fixed_physical, "memory.max/RLIMIT_DATA"),
@@ -174,7 +407,7 @@ impl UntiedPlan {
                 && bytes as u64 > limit
             {
                 return Err(format!(
-                    "untied plan for {w} workers needs {bytes} bytes, {name} allows {limit}"
+                    "untied plan for {total_slots} workers needs {bytes} bytes, {name} allows {limit}"
                 ));
             }
         }
@@ -189,7 +422,7 @@ impl UntiedPlan {
             .map(|a| a / (4 * host_stack))
             .or_else(|| memory_left.map(|m| m / (8 * 128 * KIB)));
         let host_thread_capacity = host.thread_limit.map_or(usize::MAX, |t| t - occupied);
-        let max_host_threads = (8 * w)
+        let max_host_threads = (8 * total_slots)
             .clamp(16, 256)
             .min(host_thread_capacity)
             .min(memory_threads.unwrap_or(usize::MAX))
@@ -227,7 +460,7 @@ impl UntiedPlan {
 
         let scale = host.memory_limit.map_or(root_limit, |m| root_limit.min(m));
         let worker_retention = (64 * MIB)
-            .saturating_add((16 * MIB).saturating_mul(w))
+            .saturating_add((16 * MIB).saturating_mul(total_slots))
             .min(256 * MIB);
         let host_retention = memory_left.map_or(usize::MAX, |m| m / 4);
         let retained = ((scale / 8) as usize)
@@ -247,6 +480,7 @@ impl UntiedPlan {
         Ok(Self {
             initial_units: k,
             workers: w,
+            dedicated_shards,
             root_limit,
             worker_stack_bytes: worker_stack,
             host_stack_bytes: host_stack,
@@ -258,7 +492,7 @@ impl UntiedPlan {
             physical_unit_limit,
             host_thread_capacity,
             max_host_threads,
-            kept_host_threads: (2 * w).min(max_host_threads).min(16),
+            kept_host_threads: (2 * total_slots).min(max_host_threads).min(16),
             reserved_system_threads: if max_host_threads >= 4 { 2 } else { 0 },
             host_idle_ms: 10_000,
             reactor,
