@@ -1,4 +1,11 @@
-"""Signed clean controls, dual-mode MinIO relay faults, and product Bucket Store histories (Law N2)."""
+"""Signed controls, MinIO relay faults and Bucket Store histories (N2), plus Fleet provider checks (N6).
+
+Build the native fixture with build.py HIRSEL FIXTURE --bucket --runtime ARCHIVE.
+Set HIRSEL to the same executable for the launcher's resolver (defaults to hirsel on PATH).
+Run just the conditional PUT sample with minio.sh --bucket-fixture FIXTURE --case lincheck
+or, with the development bucket environment, s3.py --tigris --bucket-fixture FIXTURE --case lincheck.
+Each run qualifies one endpoint and a fresh prefix. It cannot certify consistency across regions.
+"""
 import argparse
 import http.client
 import json
@@ -102,8 +109,8 @@ def transport(relay, ca, signed, fault):
     return 'complete'
 
 
-def emit(row, status, **fields):
-    print(json.dumps(dict(law='N2', row=row, status=status, **fields)), flush=True)
+def emit(row, status, law='N2', **fields):
+    print(json.dumps(dict(law=law, row=row, status=status, **fields)), flush=True)
 
 
 def put_lost_reply(args, origin, obj):
@@ -136,14 +143,18 @@ def bucket_env(cert, settings):
     return env
 
 
+def bucket_command(fixture, *args):
+    return [os.environ.get('HIRSEL', 'hirsel'), 'launcher', 'run', str(fixture), '--', *args]
+
+
 def run_bucket(fixture, mode, endpoint, region, bucket, prefix, access_id, cert, extra=(), timeout=30):
-    cmd = [str(fixture), mode, endpoint, region, bucket, prefix, access_id, *extra]
+    cmd = bucket_command(fixture, mode, endpoint, region, bucket, prefix, access_id, *extra)
     with tempfile.NamedTemporaryFile(suffix='.hcfg') as settings:
         return subprocess.run(cmd, env=bucket_env(cert, settings), capture_output=True, text=True, timeout=timeout)
 
 
 def open_bucket_writer(fixture, endpoint, region, bucket, prefix, access_id, cert):
-    cmd = [str(fixture), 'serve', endpoint, region, bucket, prefix, access_id]
+    cmd = bucket_command(fixture, 'serve', endpoint, region, bucket, prefix, access_id)
     with tempfile.NamedTemporaryFile(suffix='.hcfg') as settings:
         proc = subprocess.Popen(cmd, env=bucket_env(cert, settings), stdin=subprocess.PIPE,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -425,7 +436,22 @@ def minio(args, origin, obj, tag):
             emit('tcp-' + (fault or 'clean'), 'pass', scheduled=fault, client=outcome, native=relay.outcome)
 
 
-def main():
+def provider_lincheck(args, bucket, prefix):
+    endpoint = 'https://fly.storage.tigris.dev' if args.tigris else f'https://localhost:{args.port}'
+    result = run_bucket(args.bucket_fixture.resolve(), 'lincheck', endpoint,
+                        'auto' if args.tigris else 'us-east-1', bucket, prefix,
+                        os.environ['AWS_ACCESS_KEY_ID'], args.ca or args.cert)
+    if result.returncode:
+        for line in result.stderr.splitlines():
+            if 'provider lincheck:' in line:
+                print(line[line.index('provider lincheck:'):], file=sys.stderr)
+    require(result.returncode == 0 and result.stdout == 'LINEARIZABLE STALE_REJECTED\n',
+            f'provider lincheck failed (exit {result.returncode})')
+    emit('conditional-put', 'pass', law='N6', origin=bucket, prefix=prefix,
+         linearizable=True, stale_rejected=True)
+
+
+def command():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--tigris', action='store_true')
     p.add_argument('--port', type=int)
@@ -433,19 +459,31 @@ def main():
     p.add_argument('--cert')
     p.add_argument('--key')
     p.add_argument('--bucket-fixture', type=Path)
-    p.add_argument('--case', choices=['put_lost_reply'])
+    p.add_argument('--case', choices=['put_lost_reply', 'lincheck'])
     args = p.parse_args()
+    if args.case == 'lincheck' and not args.bucket_fixture:
+        p.error('--case lincheck requires --bucket-fixture')
+    return args
+
+
+def main(args, law):
     if args.tigris:
-        require(not any((args.port, args.ca, args.cert, args.key, args.case)), 'Tigris accepts clean controls only')
+        require(not any((args.port, args.ca, args.cert, args.key, args.case == 'put_lost_reply')),
+                'Tigris accepts clean controls only')
         bucket = 'divine-glitter-523'
         origin = client('https://fly.storage.tigris.dev', True, 'auto')
     else:
         bucket = 'store-chaos'
         origin = client(f'https://127.0.0.1:{args.port}', args.ca or args.cert, 'us-east-1')
         origin.create_bucket(Bucket=bucket)
-    prefix = 'store-pitr-phase6/' + uuid.uuid4().hex + '/'
+    lane = 'fleet-n6' if args.case == 'lincheck' else 'store-pitr-phase6'
+    prefix = f'{lane}/{uuid.uuid4().hex}/'
     obj = dict(Bucket=bucket, Key=prefix + 'head')
     try:
+        if args.bucket_fixture and args.case != 'put_lost_reply':
+            provider_lincheck(args, bucket, prefix + 'n6/')
+            if args.case == 'lincheck':
+                return
         if not args.tigris:
             put_lost_reply(args, origin, obj)
         if args.case:
@@ -461,15 +499,17 @@ def main():
                 bucket_minio(args, origin, bucket, prefix)
     finally:
         cleanup(origin, bucket, prefix)
-        emit('cleanup', 'pass', origin=bucket, prefix=prefix, objects=0, uploads=0)
+        emit('cleanup', 'pass', law=law, origin=bucket, prefix=prefix, objects=0, uploads=0)
 
 
 if __name__ == '__main__':
+    args = command()
+    law = 'N6' if args.case == 'lincheck' else 'N2'
     try:
-        main()
+        main(args, law)
     except Exception as exc:
         import traceback
         print(' -> '.join(f.name for f in traceback.extract_tb(exc.__traceback__) if f.filename == __file__), file=sys.stderr)
-        emit('qualification', 'fail', error=type(exc).__name__,
+        emit('qualification', 'fail', law=law, error=type(exc).__name__,
              reason=str(exc) if isinstance(exc, ValueError) else 'see failing operation')
         sys.exit(1)

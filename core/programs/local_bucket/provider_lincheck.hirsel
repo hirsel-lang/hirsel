@@ -1,0 +1,151 @@
+// N6. The same client-side sample runs against local_bucket and the live
+// store-chaos endpoints. Each PUT uses a distinct one-byte holder identity.
+// The provider chooses the opaque new validator. Only the old validator
+// decides admission, and GET must return the installed body and tag together.
+type ProviderHead = (u8, Option[s3.ETag])
+
+type ProviderCall = ProviderGet | ProviderPut(Option[s3.ETag], ProviderHead)
+
+type ProviderReply: key = ProviderValue(ProviderHead) | ProviderWrote(bool)
+
+type ProviderRow = (u64, ProviderCall, u64, ProviderReply)
+
+fn provider_step(head: ProviderHead, call: ProviderCall) -> (ProviderHead, ProviderReply) {
+    match call {
+        ProviderGet => (head, ProviderValue(head)),
+        ProviderPut(expect, next) if head.1 == expect => (next, ProviderWrote(true)),
+        ProviderPut(_, _) => (head, ProviderWrote(false)),
+    }
+}
+
+fn provider_check(rows: List[ProviderRow]) -> std.sim.lincheck.Verdict {
+    let mut trace: std.sim.lincheck.History[
+        (),
+        ProviderCall,
+        ProviderReply,
+    ] = std.sim.lincheck.new()
+    for (started, call, ended, reply) in rows {
+        let _ = std.sim.lincheck.record(mut trace, (), started, call, Returned(ended, reply))
+    }
+    std.sim.lincheck.check(
+        trace,
+        (0u8, None),
+        provider_step,
+        std.sim.lincheck.Bounds(steps: 1000000, states: 4096, bytes: 1048576),
+    )
+}
+
+fn provider_read(mut rows: List[ProviderRow], time: Clock, mut client: s3.Client) -> s3.ETag waits {
+    let deadline = s3.deadline_after_ms(client, 15000)
+    let started = host.mono_ns(time)
+    let (result, body) = s3.fetch(mut client, "head", list.with_capacity(64), deadline)
+    let ended = host.mono_ns(time)
+    let Ok(meta) = result else {
+        fail("provider lincheck: head GET failed")
+    }
+    assert(list.len(body) == 1 && meta.size == 1 && meta.etag.len > 0)
+    list.push(mut rows, (started, ProviderGet, ended, ProviderValue((body[0], Some(meta.etag)))))
+    meta.etag
+}
+
+type ProviderPending {
+    started: u64,
+    expect: Option[s3.ETag],
+    holder: u8,
+    pending: s3.PendingStore,
+}
+
+fn provider_issue(
+    time: Clock,
+    mut client: s3.Client,
+    expect: Option[s3.ETag],
+    holder: u8,
+) -> ProviderPending waits {
+    let condition: s3.Precondition = match expect {
+        None => Absent,
+        Some(tag) => Match(tag),
+    }
+    let body: Bytes = [holder]
+    let deadline = s3.deadline_after_ms(client, 15000)
+    let started = host.mono_ns(time)
+    let Ok(
+        take pending,
+    ) = s3.store_if_issue(mut client, "head", condition, take body, deadline) else {
+        fail("provider lincheck: could not issue conditional PUT")
+    }
+    ProviderPending(started, expect, holder, pending: take pending)
+}
+
+fn provider_finish(
+    mut rows: List[ProviderRow],
+    time: Clock,
+    mut client: s3.Client,
+    take request: ProviderPending,
+) waits {
+    let ProviderPending(started, expect, holder, pending: take pending) = take request
+    let (reply, _) = s3.store_if_finish(mut client, take pending)
+    let ended = host.mono_ns(time)
+    let tag = match reply {
+        Ok(Applied(meta)) => {
+            assert(meta.etag.len > 0 && Some(meta.etag) != expect)
+            Some(meta.etag)
+        },
+        Ok(Mismatch) => None,
+        // A transport failure or ambiguous reply cannot qualify a provider.
+        Error(_) => fail("provider lincheck: no definite conditional PUT reply"),
+    }
+    list.push(
+        mut rows,
+        (started, ProviderPut(expect, (holder, tag)), ended, ProviderWrote(option.is_some(tag))),
+    )
+}
+
+// Issue both operations on independent S3 clients before receiving either
+// reply. The first GET overlaps the outstanding PUT. The second follows both.
+fn provider_race(
+    mut rows: List[ProviderRow],
+    time: Clock,
+    mut a: s3.Client,
+    mut b: s3.Client,
+    expect: Option[s3.ETag],
+    first: u8,
+) -> s3.ETag waits {
+    let left = provider_issue(time, mut a, expect, first)
+    let right = provider_issue(time, mut b, expect, first + 1)
+    provider_finish(mut rows, time, mut a, take left)
+    let _ = provider_read(mut rows, time, mut a)
+    provider_finish(mut rows, time, mut b, take right)
+    provider_read(mut rows, time, mut b)
+}
+
+fn provider_lincheck(time: Clock, mut a: s3.Client, mut b: s3.Client) waits {
+    let mut rows: List[ProviderRow] = list.new()
+    let incumbent = provider_race(mut rows, time, mut a, mut b, None, 1)
+    let takeover = provider_race(mut rows, time, mut b, mut a, Some(incumbent), 3)
+    assert(incumbent != takeover)
+    let stale = list.len(rows)
+    let old = provider_issue(time, mut a, Some(incumbent), 5)
+    provider_finish(mut rows, time, mut a, take old)
+    let _ = provider_read(mut rows, time, mut b)
+    let advance = provider_issue(time, mut b, Some(takeover), 6)
+    provider_finish(mut rows, time, mut b, take advance)
+    let final_tag = provider_read(mut rows, time, mut a)
+    assert(final_tag != incumbent && final_tag != takeover)
+    match provider_check(rows) {
+        Linearizable => (),
+        NotLinearizable(
+            conflict,
+        ) => fail("provider lincheck: conflict at operation \(conflict.operation)"),
+        InvalidHistory(i) => fail("provider lincheck: invalid interval at operation \(i)"),
+        Incomplete(_) => fail("provider lincheck: exhausted search budget"),
+    }
+
+    // Keep every real interval and read. Change only the fenced writer's
+    // acknowledgement and require the checker to identify that exact PUT.
+    assert(rows[stale].3 == ProviderWrote(false))
+    rows[stale].3 = ProviderWrote(true)
+    let NotLinearizable(conflict) = provider_check(rows) else {
+        fail("provider lincheck: missed stale PUT success")
+    }
+    assert(conflict.operation == stale && conflict.completed == stale)
+}

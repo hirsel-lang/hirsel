@@ -37,6 +37,8 @@ def main():
         dir_grant = True
     elif args.bucket:
         source, entry = 'bucket_fixture', 'chaos_bucket_main'
+        provider = ROOT / 'core/programs/local_bucket/provider_lincheck.hirsel'
+        corpus['packages'][-1]['sources'].append(dict(file=str(provider), modules=['store'], signatures=False))
         grants = ('Clock', 'Random', 'Tasks', 'Stdout', 'Stdin',
                   'Secret:root=env:AWS_SECRET_ACCESS_KEY kdf', BUCKET_NET)
         dir_grant = False
