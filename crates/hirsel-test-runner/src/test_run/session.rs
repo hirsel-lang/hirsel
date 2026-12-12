@@ -704,7 +704,7 @@ impl TestSession {
         // Native test sessions (Cranelift and LLVM, development and release)
         // stage their builds before assembly so the checked product is dropped
         // ahead of linking and execution (`release-memory.md`, slice 3).
-        let handoff = finish::stage_native_handoff(&mut units, &prepare);
+        let (handoff, staged_objects) = finish::stage_native_handoff(&mut units, &prepare);
         for (unit, budget) in units.iter().zip(&mut memory) {
             if matches!(unit.phase, Phase::Cached(_)) {
                 *budget = 0;
@@ -716,6 +716,10 @@ impl TestSession {
         let product = if handoff {
             drop(prepare.product);
             hirsel_core_driver::working_sets::settle_for_link();
+            if let Some(shared) = staged_objects {
+                finish::pre_emit_staged_objects(&mut units, shared);
+                hirsel_core_driver::working_sets::settle_for_link();
+            }
             None
         } else {
             // An explanation needs only its snapshot when checking its comparison revision.

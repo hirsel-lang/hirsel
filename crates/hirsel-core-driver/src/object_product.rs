@@ -26,11 +26,12 @@ impl AsRef<[u8]> for LinkBytes {
 }
 
 impl LinkBytes {
-    pub(super) fn into_shared(self) -> std::sync::Arc<[u8]> {
+    /// The bytes as a link member, without copying an entry read in place.
+    pub(super) fn into_member(self) -> super::link_input::Member {
         match self {
-            Self::Shared(bytes) => bytes,
-            Self::Entry(bytes) => std::sync::Arc::from(bytes.as_ref()),
-            Self::Staged(bytes) => bytes.into(),
+            Self::Shared(bytes) => crate::store::Entry::Pending(bytes),
+            Self::Entry(bytes) => bytes,
+            Self::Staged(bytes) => crate::store::Entry::Pending(bytes.into()),
         }
     }
 }
@@ -185,15 +186,13 @@ impl ObjectProduct {
             return Ok(None);
         };
         let bare = self.bare();
-        if let Some(bytes) = crate::working_sets::get_link_blob(bare) {
-            return Ok(Some(LinkBytes::Shared(bytes)));
+        if let Some(entry) = crate::working_sets::get_link_blob(bare) {
+            return Ok(Some(LinkBytes::Entry(entry)));
         }
         let Some(entry) = store.get_blob(bare)? else {
             return Ok(None);
         };
-        if let Some(shared) = crate::working_sets::insert_link_blob(bare, entry.as_ref()) {
-            return Ok(Some(LinkBytes::Shared(shared)));
-        }
+        let entry = crate::working_sets::insert_link_blob(bare, entry);
         Ok(Some(LinkBytes::Entry(entry)))
     }
 

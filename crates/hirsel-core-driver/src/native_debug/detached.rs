@@ -230,6 +230,51 @@ fn deliver(
     Ok(target)
 }
 
+/// A linked executable's bytes: built in memory, or the file the linker or a
+/// link slot wrote, mapped read-only so the image is never also a heap copy
+/// counted against `RLIMIT_DATA` (crate::read_only_map).
+#[derive(Clone)]
+pub(crate) enum ImageBytes {
+    /// Shared with the resident incremental link, which patches it next time.
+    Built(Arc<Vec<u8>>),
+    Mapped(Arc<crate::read_only_map::ReadOnlyMap>),
+}
+
+impl ImageBytes {
+    /// The finished file `path`, mapped.
+    pub(crate) fn map(path: &Path) -> io::Result<Self> {
+        Self::map_file(&File::open(path)?)
+    }
+
+    pub(crate) fn map_file(file: &File) -> io::Result<Self> {
+        Ok(Self::Mapped(Arc::new(
+            crate::read_only_map::ReadOnlyMap::open(file)?,
+        )))
+    }
+}
+
+impl std::ops::Deref for ImageBytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Built(bytes) => bytes,
+            Self::Mapped(map) => map.bytes(),
+        }
+    }
+}
+
+impl From<Arc<Vec<u8>>> for ImageBytes {
+    fn from(bytes: Arc<Vec<u8>>) -> Self {
+        Self::Built(bytes)
+    }
+}
+
+impl From<Vec<u8>> for ImageBytes {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self::Built(Arc::new(bytes))
+    }
+}
+
 /// A linked executable and its detached debug file.
 ///
 /// Neither ever enters the content store. A build or run keeps its image in a
@@ -237,7 +282,7 @@ fn deliver(
 /// links into its session's scratch directory and keeps nothing.
 pub(crate) struct NativeImage {
     pub(crate) private_variants: usize,
-    pub(crate) bytes: Arc<Vec<u8>>,
+    pub(crate) bytes: ImageBytes,
     pub(crate) debug: Vec<u8>,
     /// Raw SHA-256 computed with the detached digest on a fresh ELF assembly.
     pub(crate) assembly_digest: Option<ContentHash>,
@@ -266,7 +311,6 @@ pub(crate) mod slots {
     use std::fs::{self, File};
     use std::io::{self, Read as _};
     use std::path::{Path, PathBuf};
-    use std::sync::Arc;
     use std::time::SystemTime;
 
     /// How many linked images a store keeps.
@@ -310,13 +354,16 @@ pub(crate) mod slots {
         }
     }
 
-    /// The file at `path` when its bytes check against `check`.
-    fn checked(path: &Path, check: u64) -> io::Result<Option<(Vec<u8>, File)>> {
+    /// The file at `path`, read by `read`, when its bytes check against `check`.
+    fn checked<T: std::ops::Deref<Target = [u8]>>(
+        path: &Path,
+        check: u64,
+        read: impl FnOnce(&mut File) -> io::Result<T>,
+    ) -> io::Result<Option<(T, File)>> {
         let Some(mut file) = present(File::open(path))? else {
             return Ok(None);
         };
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
+        let bytes = read(&mut file)?;
         Ok((crate::store::checksum(&bytes) == check).then_some((bytes, file)))
     }
 
@@ -330,15 +377,23 @@ pub(crate) mod slots {
         else {
             return Ok(None);
         };
-        let Some((bytes, image)) = checked(&path.join(IMAGE), image)? else {
+        let Some((bytes, image)) = checked(&path.join(IMAGE), image, |file| {
+            super::ImageBytes::map_file(file)
+        })?
+        else {
             return Ok(None);
         };
-        let Some((debug, detached)) = checked(&path.join(DEBUG), debug)? else {
+        let Some((debug, detached)) = checked(&path.join(DEBUG), debug, |file| {
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            Ok(bytes)
+        })?
+        else {
             return Ok(None);
         };
         touch(&path);
         Ok(Some(NativeImage {
-            bytes: Arc::new(bytes),
+            bytes,
             debug,
             private_variants,
             assembly_digest: None,
@@ -433,7 +488,7 @@ pub(crate) mod slots {
 }
 
 impl NativeImage {
-    pub(crate) fn new(bytes: Arc<Vec<u8>>, debug: Vec<u8>, private_variants: usize) -> Self {
+    pub(crate) fn new(bytes: ImageBytes, debug: Vec<u8>, private_variants: usize) -> Self {
         Self {
             bytes,
             debug,

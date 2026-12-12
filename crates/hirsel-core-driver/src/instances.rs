@@ -17,6 +17,7 @@ mod step;
 mod teardown;
 pub(crate) mod view_results;
 pub use code::BodyCode;
+pub(crate) use code::CompactSites;
 pub(crate) use materialise::{Bindings, Materialised, bind_values};
 use materialise::{MaterializedModule, materialise};
 pub(crate) use recipe_walk::{InstanceMeta, RecipeWalk};

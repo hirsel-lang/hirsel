@@ -12,7 +12,20 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
-use std::sync::Arc;
+
+/// One object a link reads: checked bytes in memory, or read in place from
+/// the store or a mapped file, so a large one (an image unit) is never also
+/// a heap copy counted against the data limit.
+pub(crate) type Member = crate::store::Entry;
+
+/// `member`'s bytes, owned, for a reader that keeps them (`module_link`, the
+/// resident incremental link): a member read in place is copied.
+pub(crate) fn shared(member: &Member) -> std::sync::Arc<[u8]> {
+    match member {
+        Member::Pending(bytes) => bytes.clone(),
+        Member::Packed(bytes) => std::sync::Arc::from(bytes.as_ref()),
+    }
+}
 
 /// A link's objects, in link order, as the members of an archive without a
 /// symbol table, in a sealed memory file: a GNU archive for ELF, and for
@@ -36,7 +49,7 @@ impl Bundle {
         self.file.path()
     }
     /// The bundle of `members`, in order.
-    pub(crate) fn of(members: &[Arc<[u8]>], format: ObjectFormat) -> io::Result<Self> {
+    pub(crate) fn of(members: &[Member], format: ObjectFormat) -> io::Result<Self> {
         let mut bundle = BundleWriter::new(format)?;
         for member in members {
             bundle.push(member)?;
@@ -45,7 +58,7 @@ impl Bundle {
     }
     /// Stream `members` into a bundle while dropping each member as it is
     /// written so the heap copies and sealed bundle never both peak together.
-    pub(crate) fn from_vec(mut members: Vec<Arc<[u8]>>, format: ObjectFormat) -> io::Result<Self> {
+    pub(crate) fn from_vec(mut members: Vec<Member>, format: ObjectFormat) -> io::Result<Self> {
         let mut bundle = BundleWriter::new(format)?;
         for (index, member) in members.drain(..).enumerate() {
             bundle.push(&member)?;
@@ -59,7 +72,7 @@ impl Bundle {
     }
 
     pub(crate) fn release_points(
-        members: impl IntoIterator<Item = Arc<[u8]>>,
+        members: impl IntoIterator<Item = Member>,
         entry: &[u8],
         sources: &hirsel_core_ir::source::SourceMap,
         target: hirsel_core_layout::Target,
@@ -109,13 +122,13 @@ impl Bundle {
 /// patches its last executable reads them and never makes the bundle. The
 /// bundle is the link's second input, after the entry object.
 pub(crate) struct Members {
-    members: Vec<Arc<[u8]>>,
+    members: Vec<Member>,
     format: ObjectFormat,
     bundle: std::cell::OnceCell<Bundle>,
 }
 
 impl Members {
-    pub(crate) fn new(members: Vec<Arc<[u8]>>, format: ObjectFormat) -> Self {
+    pub(crate) fn new(members: Vec<Member>, format: ObjectFormat) -> Self {
         Self {
             members,
             format,
@@ -134,13 +147,13 @@ impl Members {
             None => Bundle::from_vec(self.members, self.format),
         }
     }
-    pub(crate) fn into_vec(self) -> Vec<Arc<[u8]>> {
+    pub(crate) fn into_vec(self) -> Vec<Member> {
         self.members
     }
 }
 
 impl std::ops::Deref for Members {
-    type Target = [Arc<[u8]>];
+    type Target = [Member];
     fn deref(&self) -> &Self::Target {
         &self.members
     }
@@ -277,7 +290,7 @@ pub(crate) fn refused_objects(objects: &[ObjectProduct]) -> io::Result<Vec<Ident
                 let present = if crate::working_sets::get_link_blob(bare).is_some() {
                     true
                 } else if let Some(entry) = store.get_blob(bare)? {
-                    let _ = crate::working_sets::insert_link_blob(bare, entry.as_ref());
+                    let _ = crate::working_sets::insert_link_blob(bare, entry);
                     true
                 } else {
                     false
@@ -305,7 +318,7 @@ pub(crate) fn refused_objects(objects: &[ObjectProduct]) -> io::Result<Vec<Ident
 pub(crate) fn object_members(
     objects: &[&ObjectProduct],
     counters: &mut crate::reach::ReachCounters,
-) -> Result<Result<Vec<Arc<[u8]>>, Vec<Identity>>, NativeStop> {
+) -> Result<Result<Vec<Member>, Vec<Identity>>, NativeStop> {
     let mut refused = Vec::new();
     let mut members = Vec::with_capacity(objects.len());
     for &object in objects {
@@ -313,7 +326,7 @@ pub(crate) fn object_members(
             counters.objects_verified += 1;
         }
         match object.link_bytes()? {
-            Some(bytes) => members.push(bytes.into_shared()),
+            Some(bytes) => members.push(bytes.into_member()),
             None => refused.push(object.instance.clone()),
         }
     }

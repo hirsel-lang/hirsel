@@ -97,7 +97,7 @@ fn damaged_disk_bytes_are_a_miss() {
     assert_eq!(store.get(key).unwrap().unwrap(), payload);
     assert_eq!(&*store.get_blob(bare).unwrap().unwrap(), object);
     let loaded = slots::load(dir.path(), link_key).unwrap().unwrap();
-    assert!(*loaded.bytes == image && loaded.debug == debug);
+    assert!(*loaded.bytes == *image && loaded.debug == debug);
 }
 
 /// G4: a store keeps at most `slots::CAPACITY` linked images, the most

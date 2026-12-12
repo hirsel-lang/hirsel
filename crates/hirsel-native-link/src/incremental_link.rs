@@ -60,7 +60,7 @@ use std::sync::Arc;
 /// weak definition of a name is the one it keeps.
 pub enum Slot<'a> {
     Bytes(&'a [u8]),
-    Keyed((ContentHash, u64), &'a Arc<[u8]>),
+    Keyed((ContentHash, u64), Arc<[u8]>),
 }
 
 /// What a full link collected (`--gc-sections`) and keeps by name. The

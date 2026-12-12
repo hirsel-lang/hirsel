@@ -13,7 +13,7 @@
 //! under another key, is a miss and is prelinked again.
 use crate::Store;
 use crate::native::NativeStop;
-use crate::store::Bare;
+use crate::store::{Bare, Entry};
 use hirsel_core_ids::ContentHash;
 use std::io;
 
@@ -42,10 +42,8 @@ pub(crate) fn key(
 }
 
 /// The unit stored under `key`, with its checked bytes.
-pub(crate) fn load(store: &Store, key: ContentHash) -> io::Result<Option<(Bare, Vec<u8>)>> {
-    Ok(store
-        .get_keyed_blob(key)?
-        .map(|(bare, bytes)| (bare, bytes.to_vec())))
+pub(crate) fn load(store: &Store, key: ContentHash) -> io::Result<Option<(Bare, Entry)>> {
+    store.get_keyed_blob(key)
 }
 
 /// Prelink `in_image` into a sealed bundle, dropping member heap copies and
@@ -57,7 +55,7 @@ pub(crate) fn prelink_members(
     in_image: &[&crate::native::ObjectProduct],
     format: hirsel_core_layout::ObjectFormat,
     counters: &mut crate::reach::ReachCounters,
-) -> Result<Result<(Bare, Vec<u8>), Vec<hirsel_core_ir::Identity>>, NativeStop> {
+) -> Result<Result<(Bare, Entry), Vec<hirsel_core_ir::Identity>>, NativeStop> {
     let held = match crate::native::link_input::object_members(in_image, counters)? {
         Ok(held) => held,
         Err(refused) => return Ok(Err(refused)),
@@ -70,13 +68,16 @@ pub(crate) fn prelink_members(
 }
 
 /// Prelink `objects`, the bundle of the image objects' checked bytes in link
-/// order, with `linker`; store the unit under `key` and return its bytes.
+/// order, with `linker`; store the unit under `key` and return its bytes,
+/// mapped from the linker's output: the unit is as large as the image, and a
+/// heap copy of it is counted against the data limit after it is freed
+/// (docs/implementation/release-memory.md).
 pub(crate) fn prelink(
     store: &Store,
     key: ContentHash,
     linker: &crate::tool_inputs::LinkEditor,
     objects: &crate::native::link_input::Bundle,
-) -> Result<(Bare, Vec<u8>), NativeStop> {
+) -> Result<(Bare, Entry), NativeStop> {
     let scratch = store.scratch()?;
     let output = scratch.path().join("unit.o");
     let mut process = linker.command();
@@ -88,28 +89,44 @@ pub(crate) fn prelink(
         .arg("--pop-state");
     process.arg("-o").arg(&output);
     crate::native::command(&mut process)?;
-    let mut bytes = std::fs::read(&output)?;
-    link_extended_indices(&mut bytes)?;
-    let unit = store.put_keyed_blob(key, &bytes)?;
-    Ok((unit, bytes))
+    link_extended_indices(&output)?;
+    Ok(store.put_keyed_blob_file(key, &output)?)
 }
 
 /// LLD 23 sizes `.symtab_shndx` before pruning empty output sections. Near
 /// SHN_LORESERVE it can retain that table but skip finalizing its `sh_link`.
-/// Bind it to the prelink's symbol table before publishing the ELF unit.
-fn link_extended_indices(bytes: &mut [u8]) -> Result<(), NativeStop> {
+/// Bind it to the prelink's symbol table in the file before publishing the
+/// ELF unit.
+fn link_extended_indices(unit: &std::path::Path) -> Result<(), NativeStop> {
+    use std::os::unix::fs::FileExt as _;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(unit)?;
+    let map = crate::read_only_map::ReadOnlyMap::open(&file)?;
+    let Some((link, symtab)) = extended_indices_link(map.bytes())? else {
+        return Ok(());
+    };
+    drop(map);
+    file.write_all_at(&symtab.to_le_bytes(), link as u64)?;
+    Ok(())
+}
+
+/// Where an unbound `.symtab_shndx`'s `sh_link` lies in `bytes`, and the
+/// symbol table index it must name.
+fn extended_indices_link(bytes: &[u8]) -> Result<Option<(usize, u32)>, NativeStop> {
     use object::LittleEndian as Le;
     use object::elf::{self, FileHeader64, SectionHeader64};
     use object::read::elf::FileHeader as _;
 
     let invalid = |e: object::Error| NativeStop::Link(format!("prelinked ELF: {e}"));
-    let header = FileHeader64::<Le>::parse(&*bytes).map_err(invalid)?;
-    let sections = header.section_headers(Le, &*bytes).map_err(invalid)?;
+    let header = FileHeader64::<Le>::parse(bytes).map_err(invalid)?;
+    let sections = header.section_headers(Le, bytes).map_err(invalid)?;
     let Some(index) = sections
         .iter()
         .position(|s| s.sh_type.get(Le) == elf::SHT_SYMTAB_SHNDX && s.sh_link.get(Le) == 0)
     else {
-        return Ok(());
+        return Ok(None);
     };
     let mut symtabs = sections
         .iter()
@@ -124,6 +141,5 @@ fn link_extended_indices(bytes: &mut [u8]) -> Result<(), NativeStop> {
     let link = header.e_shoff.get(Le) as usize
         + index * size_of::<SectionHeader64<Le>>()
         + std::mem::offset_of!(SectionHeader64<Le>, sh_link);
-    bytes[link..link + 4].copy_from_slice(&(symtab as u32).to_le_bytes());
-    Ok(())
+    Ok(Some((link, symtab as u32)))
 }

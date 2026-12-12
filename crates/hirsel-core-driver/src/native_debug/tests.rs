@@ -104,7 +104,7 @@ fn opening_the_store_keeps_a_live_link_stage() {
     slots::keep(Some(&store), key, &mut image).unwrap();
     slots::STEP.set(None);
     let loaded = slots::load(store.root(), key).unwrap().unwrap();
-    assert_eq!(loaded.bytes, image.bytes);
+    assert_eq!(*loaded.bytes, *image.bytes);
     assert_eq!(loaded.debug, image.debug);
 }
 
@@ -677,6 +677,10 @@ fn link_macho(
     optimize: bool,
 ) {
     use hirsel_core_layout::{ObjectFormat, Target};
+    let objects: Vec<_> = objects
+        .into_iter()
+        .map(crate::store::Entry::Pending)
+        .collect();
     let held = crate::native::link_input::Bundle::of(&objects, ObjectFormat::MachO).unwrap();
     let bundle = held.path().unwrap();
     let recipe = crate::tool_inputs::LinkRecipe {

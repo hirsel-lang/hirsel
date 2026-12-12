@@ -8,7 +8,8 @@ use hirsel_native_link::module_link;
 
 #[path = "place_image/cold.rs"]
 mod cold;
-use cold::{ColdBytes, ColdInput, PlaceInputs, ReadOnlyMap};
+use crate::read_only_map::ReadOnlyMap;
+use cold::{ColdBytes, ColdInput, PlaceInputs};
 
 #[path = "place_image/class_install.rs"]
 mod class_install;

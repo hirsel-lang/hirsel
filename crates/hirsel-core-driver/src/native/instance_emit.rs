@@ -8,14 +8,24 @@ use super::*;
 /// module's items.
 pub(super) type Emitted = (Bare, Option<Bare>, glue::Definitions, Vec<DefPath>);
 
+/// Bound worker concurrency for per-instance codegen when a process memory
+/// limit is active so dozens of simultaneous emitters, decoded modules and
+/// thread stacks cannot overshoot `RLIMIT_DATA`.
+pub(super) fn codegen_workers() -> usize {
+    let jobs = hirsel_guard::jobs().max(1);
+    match hirsel_guard::limit() {
+        Some(limit) => jobs.min(((limit / (512 << 20)) as usize).max(2)),
+        None => jobs,
+    }
+}
+
 /// Partition missed development instances into worker batches so each worker
 /// amortizes Cranelift ISA/CIE/scratch setup and cleanup-glue store lookups
 /// while preserving exact instance order and parallel load balance.
-fn batches<'a>(misses: &'a [&'a Identity]) -> Vec<&'a [&'a Identity]> {
+fn batches<'a>(misses: &'a [&'a Identity], workers: usize) -> Vec<&'a [&'a Identity]> {
     if misses.is_empty() {
         return Vec::new();
     }
-    let workers = hirsel_guard::jobs().max(1);
     if workers <= 1 {
         return vec![misses];
     }
@@ -35,9 +45,15 @@ impl CheckProduct {
         options: &NativeOptions,
     ) -> Result<std::vec::IntoIter<Emitted>, NativeStop> {
         let reach = self.reach(options)?;
-        let batches = hirsel_guard::in_order(batches(misses), |batch| {
+        let workers = codegen_workers();
+        let pool = hirsel_guard::Pool {
+            threads: workers,
+            stack: hirsel_guard::JOB_STACK,
+        };
+        let batches = hirsel_guard::in_order_on(pool, batches(misses, workers), |batch| {
             self.emit_record_batch(batch, materialized, records, names, options, reach)
         })?;
+        self.shared.prune();
         let mut emitted = Vec::with_capacity(misses.len());
         for chunk in batches {
             emitted.extend(chunk);
@@ -117,6 +133,8 @@ impl CheckProduct {
                 crate::working_sets::release_unused_pages();
             }
         }
+        drop(emitter);
+        hirsel_cranelift::core::BatchEmitter::clear_thread_scratch();
         Ok(out)
     }
 }

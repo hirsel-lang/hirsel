@@ -42,8 +42,22 @@ pub fn stage(
     staged
 }
 
+/// Bound parallel link workers against the active memory limit so many
+/// simultaneous linker runs do not stack bundle/debug buffers past `RLIMIT_DATA`.
+fn link_pool() -> hirsel_guard::Pool {
+    let jobs = hirsel_guard::jobs().max(1);
+    let threads = match hirsel_guard::limit() {
+        Some(limit) => jobs.min(((limit / (1 << 30)) as usize).clamp(1, 4)),
+        None => jobs,
+    };
+    hirsel_guard::Pool {
+        threads,
+        stack: hirsel_guard::JOB_STACK,
+    }
+}
+
 /// Stage and link all selected tests, sharing object emission and link caches
-/// across the batch and linking in parallel across `hirsel_guard::jobs()`.
+/// across the batch and linking in parallel within the process memory budget.
 pub fn link_all(
     product: Arc<CheckProduct>,
     options: &NativeOptions,
@@ -59,27 +73,18 @@ pub fn link_all(
             let batch = tests.len() > 1;
             let mut staged = Vec::with_capacity(tests.len());
             if batch && !options.codegen.optimized() {
-                if let Some((first, rest)) = tests.split_first() {
+                // Stage one test at a time while each test's instance walk
+                // parallelizes internally; running many walks concurrently
+                // multiplies live Resolver/InstanceSet memory.
+                for test in tests {
                     staged.push(stage_one_llvm_objects(
                         &product,
                         options,
                         runs,
-                        first,
+                        test,
                         &shared.objects,
                     ));
-                    if !rest.is_empty() {
-                        let tail = hirsel_guard::in_order(rest.to_vec(), |test| {
-                            Ok::<_, std::io::Error>(stage_one_llvm_objects(
-                                &product,
-                                options,
-                                runs,
-                                &test,
-                                &shared.objects,
-                            ))
-                        })
-                        .expect("in_order task returns Ok");
-                        staged.extend(tail);
-                    }
+                    hirsel_core_driver::working_sets::release_unused_pages();
                 }
             } else {
                 for test in tests {
@@ -95,7 +100,7 @@ pub fn link_all(
             let t_stage = t0.elapsed();
             let rss_stage = rss_mb();
             drop(product);
-            hirsel_core_driver::working_sets::release_unused_pages();
+            hirsel_core_driver::working_sets::settle_for_link();
             let rss_handoff = rss_mb();
             let t1 = std::time::Instant::now();
             if batch {
@@ -115,11 +120,14 @@ pub fn link_all(
                         .collect();
                 }
             }
+            hirsel_core_driver::working_sets::settle_for_link();
             let t_emit = t1.elapsed();
             let rss_emit = rss_mb();
             let t2 = std::time::Instant::now();
-            let results = hirsel_guard::in_order(staged, |item| {
-                Ok::<_, std::io::Error>(item.and_then(Staged::link))
+            let results = hirsel_guard::in_order_on(link_pool(), staged, |item| {
+                let result = item.and_then(Staged::link);
+                hirsel_core_driver::working_sets::release_unused_pages();
+                Ok::<_, std::io::Error>(result)
             })
             .expect("in_order task returns Ok");
             if trace {
@@ -137,42 +145,29 @@ pub fn link_all(
             }
             return results;
         }
-        // Cranelift development batches: warm shared views and common instance
-        // records on the first test, stage the remaining tests in parallel
-        // across `hirsel_guard::jobs()`, drop `CheckProduct`, then link all
-        // tests in parallel.
+        // Cranelift development batches: stage one test at a time (each walk
+        // and miss-emission batch already uses the worker pool) so peak memory
+        // stays bounded to one live walk, drop `CheckProduct`, then link in
+        // parallel within the process memory budget.
         let t0 = std::time::Instant::now();
         let batch = tests.len() > 1;
         if batch && !options.codegen.optimized() {
             let shared = StagedBatch::default();
             let mut staged = Vec::with_capacity(tests.len());
-            if let Some((first, rest)) = tests.split_first() {
+            for test in tests {
                 staged.push(stage_one_cranelift_objects(
                     &product,
                     options,
                     runs,
-                    first,
+                    test,
                     &shared.objects,
                 ));
                 hirsel_core_driver::working_sets::release_unused_pages();
-                if !rest.is_empty() {
-                    let tail = hirsel_guard::in_order(rest.to_vec(), |test| {
-                        Ok::<_, std::io::Error>(stage_one_cranelift_objects(
-                            &product,
-                            options,
-                            runs,
-                            &test,
-                            &shared.objects,
-                        ))
-                    })
-                    .expect("in_order task returns Ok");
-                    staged.extend(tail);
-                }
             }
             let t_stage = t0.elapsed();
             let rss_stage = rss_mb();
             drop(product);
-            hirsel_core_driver::working_sets::release_unused_pages();
+            hirsel_core_driver::working_sets::settle_for_link();
             let rss_handoff = rss_mb();
             let object_builds: Vec<_> = staged
                 .iter()
@@ -189,9 +184,12 @@ pub fn link_all(
                     .map(|_| Err(NativeStop::Link(error.to_string())))
                     .collect();
             }
+            hirsel_core_driver::working_sets::settle_for_link();
             let t1 = std::time::Instant::now();
-            let results = hirsel_guard::in_order(staged, |item| {
-                Ok::<_, std::io::Error>(item.and_then(Staged::link))
+            let results = hirsel_guard::in_order_on(link_pool(), staged, |item| {
+                let result = item.and_then(Staged::link);
+                hirsel_core_driver::working_sets::release_unused_pages();
+                Ok::<_, std::io::Error>(result)
             })
             .expect("in_order task returns Ok");
             if trace {

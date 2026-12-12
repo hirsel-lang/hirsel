@@ -113,7 +113,7 @@ fn darwin_archive_admits_and_links_against_the_kit() {
     ))
     .unwrap();
     let held = crate::native::link_input::Bundle::of(
-        &[std::sync::Arc::<[u8]>::from(entry)],
+        &[crate::store::Entry::Pending(entry.into())],
         ObjectFormat::MachO,
     )
     .unwrap();

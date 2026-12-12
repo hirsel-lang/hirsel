@@ -675,9 +675,17 @@ impl Store {
     }
     /// Put an immutable file's bytes as a keyed record without copying it onto the heap.
     pub fn put_keyed_file(&self, key: ContentHash, path: &Path) -> io::Result<()> {
+        self.put_file(kind::RECORD, key, path)?;
+        wrote("record");
+        Ok(())
+    }
+    /// Put an immutable file's bytes as an `of` entry under `key`. A store
+    /// with a bounded cache publishes the file in its own pack, never on the
+    /// heap; a spool or a product store holds the bytes until it commits.
+    fn put_file(&self, of: u8, key: ContentHash, path: &Path) -> io::Result<()> {
         let _timing = crate::meter::law_report::store_write();
         if let Some(records) = &self.records {
-            return records.write((kind::RECORD, key.0), Arc::from(fs::read(path)?));
+            return records.write((of, key.0), Arc::from(fs::read(path)?));
         }
         #[cfg(any(test, feature = "test-internals"))]
         if crashed(&self.root) {
@@ -689,9 +697,7 @@ impl Store {
                 "signed package is read-only",
             )
         })?;
-        own.with(|packs| packs.put_file((kind::RECORD, key.0), self.origin, path))?;
-        wrote("record");
-        Ok(())
+        own.with(|packs| packs.put_file((of, key.0), self.origin, path))
     }
     /// Whether this store uses its own, rather than a borrowed local, origin.
     pub fn has_nonlocal_origin(&self) -> bool {

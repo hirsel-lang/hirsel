@@ -131,7 +131,7 @@ pub fn settle_packs() {
 /// linking, or idle retention. Keep the check, recipe and link state that the
 /// next edit can reuse.
 pub fn finish_materialisation() {
-    if retaining() {
+    if retaining() || workspace() {
         let (id, _) = current();
         release_tier(ShedTier::Materialisation, &|owner, _| owner == id);
     }
@@ -749,11 +749,11 @@ pub(crate) static MATERIALISED: Memo<
 // Once the memo owns them the request's walk can no longer compact them in place.
 static TYPE_CLOSURES: Memo<ContentHash, Arc<hirsel_core_ir::Closure>> = Memo::for_dev();
 
-pub(crate) fn share_retained_closures(children: &mut [hirsel_core_materialize::Child]) {
-    if !retaining() {
+pub(crate) fn share_retained_closures(closures: &mut [Arc<hirsel_core_ir::Closure>]) {
+    if !(retaining() || workspace()) {
         return;
     }
-    for closure in children.iter_mut().flat_map(|child| &mut child.closures) {
+    for closure in closures {
         let held = TYPE_CLOSURES
             .get_or(Some(closure.hash), || {
                 Ok::<_, std::convert::Infallible>(Arc::clone(closure))

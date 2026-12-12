@@ -232,7 +232,7 @@ impl CheckProduct {
         let reach_tripwires = self.reach(&options)?.cloned();
         let foreign = std::mem::take(&mut reached.materialized.foreign);
         let counters = reached.finish();
-        if !crate::working_sets::in_link_batch() && objects.iter().any(|o| o.compiled) {
+        if objects.iter().any(|o| o.compiled) {
             let _ = crate::store::commit_all();
         }
         let draft = reached.reach.as_mut().and_then(|reach| reach.draft.take());
@@ -302,7 +302,7 @@ impl CheckProduct {
             .take()
             .expect("an object build's reachable set");
         drop(reached);
-        crate::working_sets::release_unused_pages();
+        crate::working_sets::settle_for_link();
         let library_store = inputs.library.as_ref();
         let mut pool = shared
             .0

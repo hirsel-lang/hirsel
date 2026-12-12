@@ -229,7 +229,7 @@ fn script(
     prefix: &[u8],
     target: &str,
     entry: &[u8],
-    members: Vec<Arc<[u8]>>,
+    members: Vec<link_input::Member>,
     instances: &[ObjectProduct],
 ) -> Result<Vec<u8>, NativeStop> {
     let _phase = crate::meter::trace::span("slab link");
@@ -248,7 +248,7 @@ fn script(
     };
     let mut raw = Vec::with_capacity(members.len() + 1);
     raw.push(Arc::from(entry));
-    raw.extend(members);
+    raw.extend(members.iter().map(link_input::shared));
     let objects = hirsel_native_link::module_link::LinkMember::read_all_shared(raw)
         .map_err(|e| NativeStop::Link(format!("slab member: {e}")))?;
     let mut image = hirsel_native_link::module_link::link_slab(target, &objects, launch)

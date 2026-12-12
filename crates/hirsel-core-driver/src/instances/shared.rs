@@ -37,8 +37,8 @@ impl Shared {
                 .instances
                 .get_or(key, || {
                     let mut made = make()?;
-                    if let Some(children) = Arc::get_mut(&mut made.children) {
-                        self.share_closures(children);
+                    if let Some(closures) = Arc::get_mut(&mut made.closures) {
+                        self.share_closures(closures);
                     }
                     made.code = self.intern_body(made.body, made.code);
                     Ok(made)
@@ -79,12 +79,12 @@ impl Shared {
         }
     }
 
-    /// Memoized recipes hold their children until emission. Intern the
+    /// Memoized recipes hold their child closures until emission. Intern the
     /// closures before storing a recipe, since the walk only interns the
     /// copies it merges into its own instance table.
-    fn share_closures(&self, children: &mut [Child]) {
+    fn share_closures(&self, child_closures: &mut [Arc<hirsel_core_ir::Closure>]) {
         let mut closures = self.closures.lock().unwrap_or_else(PoisonError::into_inner);
-        for closure in children.iter_mut().flat_map(|child| &mut child.closures) {
+        for closure in child_closures {
             let slot = closures.entry(closure.hash).or_default();
             if let Some(shared) = slot.upgrade() {
                 *closure = shared;
@@ -94,13 +94,17 @@ impl Shared {
         }
     }
 
-    /// Drop dead weak closure and body entries once a walk completes.
-    pub(super) fn prune(&self) {
+    /// Drop dead weak closure and body entries once a walk or emit completes.
+    pub(crate) fn prune(&self) {
         let mut closures = self.closures.lock().unwrap_or_else(PoisonError::into_inner);
         closures.retain(|_, weak| weak.strong_count() > 0);
+        closures.shrink_to_fit();
         drop(closures);
         let mut bodies = self.bodies.lock().unwrap_or_else(PoisonError::into_inner);
         bodies.retain(|_, weak| weak.strong_count() > 0);
+        bodies.shrink_to_fit();
+        drop(bodies);
+        self.instances.shrink();
     }
 
     pub(super) fn views(
@@ -123,9 +127,36 @@ impl Shared {
 type Slot<V> = Arc<Mutex<Option<V>>>;
 type Variant = (Option<ContentHash>, hirsel_core_layout::BuildTarget);
 
+enum Variants<V> {
+    One(Variant, Slot<V>),
+    Many(Vec<(Variant, Slot<V>)>),
+}
+
+impl<V> Variants<V> {
+    fn slot(&mut self, variant: Variant) -> Slot<V> {
+        match self {
+            Self::One(existing, slot) if *existing == variant => Arc::clone(slot),
+            Self::One(existing, slot) => {
+                let first = (*existing, Arc::clone(slot));
+                let next = Slot::default();
+                *self = Self::Many(vec![first, (variant, Arc::clone(&next))]);
+                next
+            }
+            Self::Many(entries) => {
+                if let Some((_, slot)) = entries.iter().find(|(v, _)| *v == variant) {
+                    return Arc::clone(slot);
+                }
+                let next = Slot::default();
+                entries.push((variant, Arc::clone(&next)));
+                next
+            }
+        }
+    }
+}
+
 /// Each key's value, made by the first caller while later callers of the
 /// same key wait for it, so tests walking side by side make it once.
-struct Once<V>(Mutex<HashMap<Identity, HashMap<Variant, Slot<V>>>>);
+struct Once<V>(Mutex<HashMap<Identity, Variants<V>>>);
 
 impl<V> Default for Once<V> {
     fn default() -> Self {
@@ -136,10 +167,17 @@ impl<V> Default for Once<V> {
 impl<V: Clone> Once<V> {
     fn get_or<E>(&self, key: &ShareKey, make: impl FnOnce() -> Result<V, E>) -> Result<V, E> {
         let (identity, own, target) = key;
+        let variant = (*own, *target);
         let slot = {
             let mut slots = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-            let variants = slots.entry(identity.clone()).or_default();
-            Arc::clone(variants.entry((*own, *target)).or_default())
+            match slots.get_mut(identity) {
+                Some(variants) => variants.slot(variant),
+                None => {
+                    let slot = Slot::default();
+                    slots.insert(identity.clone(), Variants::One(variant, Arc::clone(&slot)));
+                    slot
+                }
+            }
         };
         let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(value) = &*slot {
@@ -155,6 +193,13 @@ impl<V: Clone> Once<V> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(identity);
+    }
+
+    fn shrink(&self) {
+        let mut slots = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if slots.len() * 4 <= slots.capacity() {
+            slots.shrink_to_fit();
+        }
     }
 }
 
@@ -231,12 +276,15 @@ fn both() -> u64 { first() + second() }
         });
         let mut held = Vec::new();
         working_sets::MATERIALISED.each(|made| {
-            for child in made
-                .children
+            for (_, identity) in made
+                .externals
                 .iter()
-                .filter(|child| child.identity.definition == id)
+                .filter(|(_, identity)| identity.definition == id)
             {
-                held.push(Arc::clone(&child.closures[0]));
+                let pair_hash = identity.closures[0];
+                if let Some(closure) = made.closures.iter().find(|c| c.hash == pair_hash) {
+                    held.push(Arc::clone(closure));
+                }
             }
         });
         assert_eq!(held.len(), 2);

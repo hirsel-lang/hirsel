@@ -62,6 +62,7 @@ mod native_object;
 pub mod native_sources;
 pub mod parse_cache;
 mod prebuild;
+mod read_only_map;
 mod unsupported_reach;
 pub mod validation;
 pub use prebuild::Prebuilt;

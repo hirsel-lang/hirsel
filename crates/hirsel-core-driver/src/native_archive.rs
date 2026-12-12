@@ -482,7 +482,7 @@ pub(super) fn archive(
     work: &Path,
     build: &str,
     entry: &[u8],
-    objects: &[Arc<[u8]>],
+    objects: &[super::link_input::Member],
     foreign: &crate::foreign_archive::LinkArchives,
 ) -> Result<Vec<u8>, NativeStop> {
     let target = Target::from_triple(&options.target)

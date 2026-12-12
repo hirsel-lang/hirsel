@@ -44,7 +44,7 @@ pub struct RuntimeUses {
 pub(crate) fn runtime_sources(
     sources: &SourceMap,
     map: Option<hirsel_core_ids::ContentHash>,
-    members: &[std::sync::Arc<[u8]>],
+    members: &[crate::native::link_input::Member],
     keys: &[(hirsel_core_ids::ContentHash, u64)],
 ) -> std::io::Result<(std::sync::Arc<SourceMap>, RuntimeUses)> {
     runtime_sources_checked(sources, map, keys, |index| Ok(&members[index]))
@@ -115,7 +115,7 @@ fn scan_inputs<B: AsRef<[u8]>>(
 /// objects define. None unless `indexed`.
 pub(super) fn descriptors(
     indexed: bool,
-    members: &[std::sync::Arc<[u8]>],
+    members: &[crate::native::link_input::Member],
     keys: &[(hirsel_core_ids::ContentHash, u64)],
 ) -> std::io::Result<Descriptors> {
     let mut names = BTreeSet::new();
@@ -686,7 +686,12 @@ mod tests {
             assert_eq!(plan.item(item), Some(*binding));
         }
         assert_eq!(plan.item(&unit_item("unused", "040".into())), None);
-        let (prior, _) = runtime_sources(&eager, None, &members, &keys).unwrap();
+        let member_entries: Vec<_> = members
+            .iter()
+            .cloned()
+            .map(crate::store::Entry::Pending)
+            .collect();
+        let (prior, _) = runtime_sources(&eager, None, &member_entries, &keys).unwrap();
         assert_eq!(actual.files, prior.files);
         assert_eq!(actual.points, prior.points);
         assert_eq!(actual.items, prior.items);

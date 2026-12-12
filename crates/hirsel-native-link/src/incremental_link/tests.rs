@@ -101,7 +101,7 @@ fn a_patched_link_is_the_lld_link_of_the_edited_objects() {
         let member: Arc<[u8]> = unit.as_slice().into();
         let objects = [
             Slot::Bytes(&main),
-            Slot::Keyed((ContentHash::of_bytes(&unit), 0), &member),
+            Slot::Keyed((ContentHash::of_bytes(&unit), 0), member.clone()),
         ];
         let want = lld(dir, &[&main, &unit]);
         match linker.patch(frame, &objects, &|_| Some(())) {
@@ -138,7 +138,7 @@ fn seeded_member_edits_match_lld_across_decline_retry_and_recovery() {
     fn slots<'a>(start: &'a [u8], members: &'a [Arc<[u8]>; 2]) -> [Slot<'a>; 3] {
         let keyed = |n: usize| {
             let bytes = &members[n];
-            Slot::Keyed((ContentHash::of_bytes(bytes), 0), bytes)
+            Slot::Keyed((ContentHash::of_bytes(bytes), 0), bytes.clone())
         };
         [Slot::Bytes(start), keyed(0), keyed(1)]
     }
@@ -280,8 +280,8 @@ fn an_edited_static_patches_beside_another_members_static_of_its_index() {
         let members: [Arc<[u8]>; 2] = [left.as_slice().into(), right.into()];
         let objects = [
             Slot::Bytes(&start),
-            Slot::Keyed((ContentHash::of_bytes(&left), 0), &members[0]),
-            Slot::Keyed((ContentHash::of_bytes(right), 0), &members[1]),
+            Slot::Keyed((ContentHash::of_bytes(&left), 0), members[0].clone()),
+            Slot::Keyed((ContentHash::of_bytes(right), 0), members[1].clone()),
         ];
         let want = Arc::new(lld(dir, &[&start, &left, right]));
         let patched = linker.patch(frame, &objects, &|_| Some(())).ok();
@@ -316,8 +316,8 @@ fn a_function_body_edit_patches_the_weak_definition_lld_kept() {
         let members: [Arc<[u8]>; 2] = [left.as_slice().into(), right.as_slice().into()];
         let objects = [
             Slot::Bytes(&start),
-            Slot::Keyed((ContentHash::of_bytes(&left), 0), &members[0]),
-            Slot::Keyed((ContentHash::of_bytes(&right), 0), &members[1]),
+            Slot::Keyed((ContentHash::of_bytes(&left), 0), members[0].clone()),
+            Slot::Keyed((ContentHash::of_bytes(&right), 0), members[1].clone()),
         ];
         let want = Arc::new(lld(dir, &[&start, &left, &right]));
         match linker.patch(frame, &objects, &|_| Some(())) {
@@ -378,8 +378,8 @@ fn an_edited_weak_copy_lld_did_not_keep_falls_back() {
             let members: [Arc<[u8]>; 2] = [units[0].as_slice().into(), units[1].as_slice().into()];
             let objects = [
                 Slot::Bytes(&main),
-                Slot::Keyed((ContentHash::of_bytes(&units[0]), 0), &members[0]),
-                Slot::Keyed((ContentHash::of_bytes(&units[1]), 0), &members[1]),
+                Slot::Keyed((ContentHash::of_bytes(&units[0]), 0), members[0].clone()),
+                Slot::Keyed((ContentHash::of_bytes(&units[1]), 0), members[1].clone()),
             ];
             let mut inputs = vec![main.as_slice(), &units[0], &units[1]];
             inputs.extend(outside.iter().map(|(bytes, _)| bytes.as_slice()));
@@ -492,7 +492,7 @@ fn an_edit_in_a_section_lld_collected_patches() {
         let member: Arc<[u8]> = unit.as_slice().into();
         let objects = [
             Slot::Bytes(&main),
-            Slot::Keyed((ContentHash::of_bytes(&unit), 0), &member),
+            Slot::Keyed((ContentHash::of_bytes(&unit), 0), member.clone()),
         ];
         let (want, collection) = collecting_lld(dir, &[&main, &unit], "rooted_a");
         match linker.patch(frame, &objects, &|_| Some(())) {

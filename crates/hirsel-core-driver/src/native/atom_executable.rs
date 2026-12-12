@@ -14,7 +14,7 @@ pub(super) fn link(
     store: &Store,
     entry_path: &Path,
     entry: &[u8],
-    members: &[Arc<[u8]>],
+    members: &[crate::native::link_input::Member],
 ) -> Result<Option<Arc<Vec<u8>>>, NativeStop> {
     let _phase = crate::meter::trace::span("atom executable");
     // Run the same archive, generated-symbol and system import checks on a
@@ -22,7 +22,7 @@ pub(super) fn link(
     let mut inputs = vec![entry_path.to_owned()];
     archives.append_link_inputs(&mut inputs, members, &options.runtime, recipe)?;
     let raw = std::iter::once(Arc::from(entry))
-        .chain(members.iter().cloned())
+        .chain(members.iter().map(crate::native::link_input::shared))
         .collect();
     let atoms = module_link::LinkMember::read_all_shared(raw).and_then(|objects| {
         let atoms = module_link::link_executable(target, &objects)?;

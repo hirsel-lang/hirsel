@@ -1,5 +1,6 @@
 //! Compiler inputs to native test planning and evidence.
 
+use crate::instances::CompactSites;
 use crate::{CheckProduct, NativeOptions, NativeStop, Reachable};
 use hirsel_core_ids::{ContentHash, DefPath};
 use hirsel_core_ir::{
@@ -11,7 +12,7 @@ use std::sync::Arc;
 
 #[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct PassFacts {
-    pub(crate) sites: Arc<RetainedSites>,
+    pub(crate) sites: Arc<CompactSites>,
     pub(crate) view_reads: std::collections::BTreeSet<DefPath>,
     pub(crate) law_sites: Vec<(u64, DefPath, u32)>,
     outside: Option<String>,
@@ -21,7 +22,7 @@ impl PassFacts {
     pub(crate) fn of(module: &Module) -> Self {
         let (outside, law_sites) = Self::scan(module);
         Self {
-            sites: Arc::new(RetainedSites::read(module)),
+            sites: Arc::new(CompactSites::from_sites(RetainedSites::read(module))),
             view_reads: Default::default(),
             law_sites,
             outside,
@@ -31,7 +32,7 @@ impl PassFacts {
     pub(crate) fn take(module: Module) -> Self {
         let (outside, law_sites) = Self::scan(&module);
         Self {
-            sites: Arc::new(RetainedSites::take(module)),
+            sites: Arc::new(CompactSites::from_sites(RetainedSites::take(module))),
             view_reads: Default::default(),
             law_sites,
             outside,

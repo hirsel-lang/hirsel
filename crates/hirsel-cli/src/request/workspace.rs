@@ -224,31 +224,27 @@ fn run_manifest(
     if members.is_empty() && !list && !json && !rerun_failures {
         return conclude(Outcome::Exit(0));
     }
-    let threads = if test_mode {
-        1
-    } else {
-        hirsel_guard::jobs().min(members.len())
-    };
+    // Run workspace members one at a time on a dedicated stack while each
+    // member still uses the full job pool internally. Between members, settle
+    // and fit working sets plus pack pages so peak RSS scales with the largest
+    // member rather than the sum of every member in the workspace.
     let pool = hirsel_guard::Pool {
-        threads,
+        threads: 1,
         stack: MEMBER_STACK,
     };
     let (retain, pressure, remembered_links) =
         test_memory_budget(hirsel_guard::limit().unwrap_or(hirsel_guard::DEFAULT_LIMIT));
-    struct MemoryGuard(bool);
+    struct MemoryGuard;
     impl Drop for MemoryGuard {
         fn drop(&mut self) {
-            if self.0 {
-                hirsel_core_driver::working_sets::serve_under(u64::MAX);
-                hirsel_core_driver::working_sets::sets().forget();
-                hirsel_core_driver::working_sets::release_unused_pages();
-            }
+            hirsel_core_driver::working_sets::serve_under(u64::MAX);
+            hirsel_core_driver::working_sets::sets().forget();
+            hirsel_core_driver::working_sets::settle_packs();
+            hirsel_core_driver::working_sets::release_unused_pages();
         }
     }
-    let _memory_guard = MemoryGuard(test_mode);
-    if test_mode {
-        hirsel_core_driver::working_sets::serve_under(pressure);
-    }
+    let _memory_guard = MemoryGuard;
+    hirsel_core_driver::working_sets::serve_under(pressure);
     let turn = Turn::default();
     let report = super::test_command::WorkspaceReport::default();
     let results = hirsel_core_driver::working_sets::share_workspace(|| {
@@ -263,14 +259,14 @@ fn run_manifest(
                         filters.iter().map(|s| s.to_string()).collect(),
                     ));
                 }
-                // Workspace tests prepare and run one member at a time. Give
+                // Workspace requests prepare and run one member at a time. Give
                 // backend workers the same diagnostic label as the member thread.
                 let preparing = test_mode.then(|| {
                     hirsel_guard::process_memory_context(format_args!(
                         "preparing workspace tests for {root}/{member}"
                     ))
                 });
-                if test_mode {
+                {
                     let mut sets = hirsel_core_driver::working_sets::sets();
                     sets.begin(hirsel_core_driver::working_sets::Input::Package(
                         PathBuf::from(format!("{root}/{member}")),
@@ -327,7 +323,7 @@ fn run_manifest(
                 } else {
                     result
                 };
-                if test_mode {
+                {
                     let mut sets = hirsel_core_driver::working_sets::sets();
                     if result.code() == 101 {
                         sets.forget();
@@ -337,6 +333,7 @@ fn run_manifest(
                     hirsel_core_driver::working_sets::trim_links(remembered_links);
                     sets.fit(retain);
                     drop(sets);
+                    hirsel_core_driver::working_sets::settle_packs();
                     hirsel_core_driver::working_sets::release_unused_pages();
                 }
                 Ok::<_, std::io::Error>((result, misses))

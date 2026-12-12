@@ -176,7 +176,7 @@ fn a_patched_macho_link_is_the_lld_link_of_the_edited_objects() {
         let member: Arc<[u8]> = unit.as_slice().into();
         let objects = [
             Slot::Bytes(&main),
-            Slot::Keyed((ContentHash::of_bytes(&unit), 0), &member),
+            Slot::Keyed((ContentHash::of_bytes(&unit), 0), member.clone()),
         ];
         let want = lld(dir, &[&main, &unit]);
         let image = match linker.patch(frame, &objects, &|_| Some(())) {
@@ -257,8 +257,8 @@ fn an_edited_weak_copy_is_not_patched_over_the_copy_lld_kept() {
         let members: [Arc<[u8]>; 2] = [first.as_slice().into(), second.as_slice().into()];
         let objects = [
             Slot::Bytes(&main),
-            Slot::Keyed((ContentHash::of_bytes(&first), 0), &members[0]),
-            Slot::Keyed((ContentHash::of_bytes(&second), 0), &members[1]),
+            Slot::Keyed((ContentHash::of_bytes(&first), 0), members[0].clone()),
+            Slot::Keyed((ContentHash::of_bytes(&second), 0), members[1].clone()),
         ];
         let want = lld(dir, &[&main, &first, &second]);
         let patched = linker.patch(frame, &objects, &|_| Some(())).ok();
@@ -309,13 +309,13 @@ fn an_edited_weak_copy_under_a_strong_definition_falls_back() {
             let members: [Arc<[u8]>; 2] = [first.as_slice().into(), strong_copy.as_slice().into()];
             let mut objects = vec![
                 Slot::Bytes(&main),
-                Slot::Keyed((ContentHash::of_bytes(&first), 0), &members[0]),
+                Slot::Keyed((ContentHash::of_bytes(&first), 0), members[0].clone()),
             ];
             let mut paths = Vec::new();
             if in_slots {
                 objects.push(Slot::Keyed(
                     (ContentHash::of_bytes(&strong_copy), 0),
-                    &members[1],
+                    members[1].clone(),
                 ));
             } else {
                 paths.push(outside.clone());
@@ -379,8 +379,8 @@ fn an_edited_static_patches_a_macho_image() {
         let members: [Arc<[u8]>; 2] = [left.as_slice().into(), right.into()];
         let objects = [
             Slot::Bytes(&start),
-            Slot::Keyed((ContentHash::of_bytes(&left), 0), &members[0]),
-            Slot::Keyed((ContentHash::of_bytes(right), 0), &members[1]),
+            Slot::Keyed((ContentHash::of_bytes(&left), 0), members[0].clone()),
+            Slot::Keyed((ContentHash::of_bytes(right), 0), members[1].clone()),
         ];
         let want = Arc::new(lld(dir, &[&start, &left, right]));
         let patched = linker.patch(frame, &objects, &|_| Some(())).ok();
@@ -432,8 +432,8 @@ fn a_function_body_edit_patches_a_macho_image() {
         let members: [Arc<[u8]>; 2] = [left.as_slice().into(), right.as_slice().into()];
         let objects = [
             Slot::Bytes(&main),
-            Slot::Keyed((ContentHash::of_bytes(&left), 0), &members[0]),
-            Slot::Keyed((ContentHash::of_bytes(&right), 0), &members[1]),
+            Slot::Keyed((ContentHash::of_bytes(&left), 0), members[0].clone()),
+            Slot::Keyed((ContentHash::of_bytes(&right), 0), members[1].clone()),
         ];
         let want = Arc::new(lld(dir, &[&main, &left, &right]));
         let image = match linker.patch(frame, &objects, &|_| Some(())) {

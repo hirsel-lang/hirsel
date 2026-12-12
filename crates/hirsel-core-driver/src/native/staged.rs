@@ -143,14 +143,18 @@ fn emit_missing_rows(
     let names = materialized.symbol_names();
     let library_store = inputs.library.as_ref();
     let empty = ViewImports::new();
-    let workers = hirsel_guard::jobs().max(1);
+    let workers = super::instance_emit::codegen_workers();
     let chunks: Vec<&[u32]> = if workers <= 1 || missing.len() <= 1 {
         vec![missing]
     } else {
         let chunk = missing.len().div_ceil(workers * 4).clamp(1, 32);
         missing.chunks(chunk).collect()
     };
-    let batches = hirsel_guard::in_order(chunks, |chunk| -> Result<Vec<_>, NativeStop> {
+    let pool = hirsel_guard::Pool {
+        threads: workers,
+        stack: hirsel_guard::JOB_STACK,
+    };
+    let batches = hirsel_guard::in_order_on(pool, chunks, |chunk| -> Result<Vec<_>, NativeStop> {
         let mut scratch = Vec::new();
         let mut out = Vec::with_capacity(chunk.len());
         let mut compiled_since_release = 0usize;
@@ -865,7 +869,7 @@ pub(super) fn emit_v4_instances<'v>(
     + Sync,
 ) -> Result<Vec<ObjectProduct>, NativeStop> {
     let library_store = inputs.library.as_ref();
-    let workers = hirsel_guard::jobs().max(1);
+    let workers = super::instance_emit::codegen_workers();
     let indices: Vec<usize> = (0..instances.len()).collect();
     let chunks: Vec<&[usize]> = if workers <= 1 || indices.len() <= 1 {
         if indices.is_empty() {
@@ -877,7 +881,11 @@ pub(super) fn emit_v4_instances<'v>(
         let chunk = indices.len().div_ceil(workers * 4).clamp(1, 32);
         indices.chunks(chunk).collect()
     };
-    let batches = hirsel_guard::in_order(chunks, |chunk| -> Result<Vec<_>, NativeStop> {
+    let pool = hirsel_guard::Pool {
+        threads: workers,
+        stack: hirsel_guard::JOB_STACK,
+    };
+    let batches = hirsel_guard::in_order_on(pool, chunks, |chunk| -> Result<Vec<_>, NativeStop> {
         let mut scratch = Vec::new();
         let mut out = Vec::with_capacity(chunk.len());
         let mut compiled = 0usize;

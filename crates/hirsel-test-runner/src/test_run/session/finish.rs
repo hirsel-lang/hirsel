@@ -18,7 +18,10 @@ struct Finished {
 /// up front so `TestSession` can drop `CheckProduct` before linking and running
 /// (`release-memory.md`, slice 3). Returns true when every unit was staged or
 /// cached.
-pub(super) fn stage_native_handoff(units: &mut [Unit], prepare: &Prepare) -> bool {
+pub(super) fn stage_native_handoff(
+    units: &mut [Unit],
+    prepare: &Prepare,
+) -> (bool, Option<hirsel_core_driver::native::StagedObjects>) {
     let can_handoff = !prepare.explain
         && !prepare.replay
         && prepare.replay_tape.is_none()
@@ -31,7 +34,7 @@ pub(super) fn stage_native_handoff(units: &mut [Unit], prepare: &Prepare) -> boo
                 && matches!(unit.phase, Phase::Start(Err(_)) | Phase::Start(Ok(_)))
         });
     if !can_handoff {
-        return false;
+        return (false, None);
     }
     let recorded =
         (prepare.laws || prepare.debug.is_some()).then_some(prepare.plain_runtime.as_deref());
@@ -77,7 +80,32 @@ pub(super) fn stage_native_handoff(units: &mut [Unit], prepare: &Prepare) -> boo
         }
     }
     staged.objects.finish_staging();
-    all_staged
+    (all_staged, batch.then_some(staged.objects))
+}
+
+/// Emit every unique staged object row once in parallel after `CheckProduct`
+/// has dropped, then release the shared compact IR bodies before linking.
+pub(super) fn pre_emit_staged_objects(
+    units: &mut [Unit],
+    shared: hirsel_core_driver::native::StagedObjects,
+) {
+    let builds: Vec<_> = units
+        .iter()
+        .filter_map(|unit| match &unit.phase {
+            Phase::Staged(staged) => staged.object_build(),
+            _ => None,
+        })
+        .collect();
+    if builds.is_empty() {
+        return;
+    }
+    if let Err(error) = shared.pre_emit_and_release(&builds) {
+        for unit in units {
+            if matches!(unit.phase, Phase::Staged(ref staged) if staged.object_build().is_some()) {
+                unit.phase = Phase::Start(Err(NativeStop::Link(error.to_string())));
+            }
+        }
+    }
 }
 
 impl TestSession {

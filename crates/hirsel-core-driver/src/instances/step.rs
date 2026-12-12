@@ -401,7 +401,7 @@ impl CheckProduct {
                     let Materialised {
                         module,
                         function,
-                        children,
+                        closures: child_closures,
                         externals,
                         body,
                         code,
@@ -435,12 +435,8 @@ impl CheckProduct {
                     let target_inputs = selected_target || values.is_some();
                     let fields = records.is_some();
                     let closures = {
-                        let mut seen = rustc_hash::FxHashSet::default();
                         let mut out = Vec::new();
-                        for closure in children.iter().flat_map(|c| &c.closures) {
-                            if !seen.insert(closure.hash) {
-                                continue;
-                            }
+                        for closure in child_closures.iter() {
                             if let Some(existing) = resolver.get(closure.hash) {
                                 if fields {
                                     out.push(Arc::clone(existing));

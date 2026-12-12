@@ -40,6 +40,24 @@ impl Store {
         self.put_keyed(key, &encode_bare(bare))?;
         Ok(bare)
     }
+    /// Put the immutable file at `path` as a blob and a record under `key`
+    /// naming it, and return the blob with the file's bytes, mapped: neither
+    /// the put nor the bytes copy the file onto the heap (`put_file`).
+    pub fn put_keyed_blob_file(
+        &self,
+        key: ContentHash,
+        path: &std::path::Path,
+    ) -> io::Result<(Bare, Entry)> {
+        let file = std::fs::File::open(path)?;
+        let len = usize::try_from(file.metadata()?.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a blob is at most usize"))?;
+        let bytes = super::hpack::Bytes::map_file(&file, len)?;
+        let bare = Bare::of(bytes.as_ref());
+        self.put_file(kind::BLOB, bare.address, path)?;
+        wrote("bare");
+        self.put_keyed(key, &encode_bare(bare))?;
+        Ok((bare, Entry::Packed(bytes)))
+    }
     /// The blob the record under `key` names, with its bytes, when both
     /// check.
     pub fn get_keyed_blob(&self, key: ContentHash) -> io::Result<Option<(Bare, Entry)>> {
@@ -68,5 +86,28 @@ impl Store {
                 .entry(kind::BLOB, bare.address)?
                 .filter(|bytes| checksum(bytes) == bare.check))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn put_keyed_blob_file_stores_and_maps_file_without_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::cas(dir.path()).unwrap();
+        let file = dir.path().join("unit.o");
+        let payload = vec![0xA5u8; 64 * 1024];
+        std::fs::write(&file, &payload).unwrap();
+
+        let key = ContentHash::of_bytes(b"unit-key");
+        let (bare, entry) = store.put_keyed_blob_file(key, &file).unwrap();
+        assert!(matches!(entry, Entry::Packed(_)));
+        assert_eq!(&*entry, payload.as_slice());
+
+        let (loaded_bare, loaded_entry) = store.get_keyed_blob(key).unwrap().unwrap();
+        assert_eq!(loaded_bare, bare);
+        assert_eq!(&*loaded_entry, payload.as_slice());
     }
 }

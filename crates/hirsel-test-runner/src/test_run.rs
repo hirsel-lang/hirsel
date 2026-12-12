@@ -376,6 +376,13 @@ struct StagedLaunch {
 }
 
 impl StagedLaunch {
+    fn object_build(&self) -> Option<&hirsel_core_driver::native::StagedObjectBuild> {
+        match &self.build {
+            StagedBuild::Objects(objects) => Some(objects),
+            StagedBuild::Release(_) => None,
+        }
+    }
+
     fn assemble(self, runner: &Runner) -> Result<TestLaunch, NativeStop> {
         let (built, options) = self.build.assemble_with_options()?;
         finish_test_launch(

@@ -305,7 +305,12 @@ impl CheckProduct {
         )?;
         for (i, bytes) in members
             .into_iter()
-            .chain(glue.0.into_values().flatten().map(Arc::from))
+            .chain(
+                glue.0
+                    .into_values()
+                    .flatten()
+                    .map(|bytes| crate::store::Entry::Pending(bytes.into())),
+            )
             .enumerate()
         {
             std::fs::write(options.output.join(format!("member-{i}.o")), bytes)?;
@@ -346,7 +351,7 @@ impl CheckProduct {
         target
             .admits(crate::OutputKind::Module)
             .map_err(|reason| NativeStop::Module(reason.into()))?;
-        let mut seen_instances: BTreeMap<Identity, Arc<[u8]>> = BTreeMap::new();
+        let mut seen_instances: BTreeMap<Identity, super::link_input::Member> = BTreeMap::new();
         let mut all_revisions: BTreeMap<Identity, ContentHash> = BTreeMap::new();
         let mut all_items: BTreeSet<DefPath> = BTreeSet::new();
         let mut address_parts: Vec<ContentHash> = Vec::with_capacity(exports.len());

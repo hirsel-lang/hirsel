@@ -243,3 +243,67 @@ fn pressure_evicts_whole_working_sets_in_lru_order() {
     assert_eq!(links.len(), 1);
     assert_eq!(links[&5].value, "A link");
 }
+
+#[test]
+fn workspace_mode_releases_materialisation_and_fits_per_member_working_sets() {
+    if hirsel_test_platform::process::run_isolated(std::thread::current().name().unwrap()) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let source = "\
+type Pair { a: u64, b: u64 }
+fn id[T](take x: T) -> T { x }
+fn both() -> u64 { id(Pair(a: 1u64, b: 2u64)).a + id(Pair(a: 3u64, b: 4u64)).b }
+";
+    let entry = hirsel_core_ids::DefPath::from_full("app@1/main/both").unwrap();
+    share_workspace(|| {
+        sets().begin(Input::Package(dir.path().to_owned(), None));
+        let product = crate::Driver::new(hirsel_compiler_id::IDENTITY)
+            .check(
+                crate::tests::request(source, dir.path()),
+                &mut crate::Meter::new(false),
+            )
+            .unwrap();
+        product.reachable(&entry, 1024).unwrap().require().unwrap();
+        RUNTIME_SOURCES.insert(
+            (ContentHash::of_bytes(b"workspace-heavy"), Vec::new()),
+            (
+                Arc::new(hirsel_core_ir::source::SourceMap::default()),
+                crate::native_entry::RuntimeUses {
+                    spawns_units: false,
+                    reads_secret: false,
+                    reads_seat: false,
+                },
+            ),
+        );
+        assert!(memo_len(&MATERIALISED) > 0, "MATERIALISED populated");
+        assert!(memo_len(&TYPE_CLOSURES) > 0, "TYPE_CLOSURES populated");
+        assert_eq!(memo_len(&RUNTIME_SOURCES), 1, "RUNTIME_SOURCES populated");
+
+        finish_materialisation();
+        assert_eq!(
+            memo_len(&MATERIALISED),
+            0,
+            "workspace finish_materialisation released MATERIALISED"
+        );
+        assert_eq!(
+            memo_len(&TYPE_CLOSURES),
+            0,
+            "workspace finish_materialisation released TYPE_CLOSURES"
+        );
+        assert_eq!(
+            memo_len(&RUNTIME_SOURCES),
+            1,
+            "RUNTIME_SOURCES preserved until fit"
+        );
+
+        sets().settle();
+        sets().fit(1);
+        assert_eq!(
+            memo_len(&RUNTIME_SOURCES),
+            0,
+            "workspace fit(1) shed RUNTIME_SOURCES"
+        );
+        sets().forget();
+    });
+}

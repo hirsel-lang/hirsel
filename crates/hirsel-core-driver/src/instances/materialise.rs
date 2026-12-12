@@ -21,12 +21,12 @@ pub(crate) fn bind_values(module: &mut Module, values: &[(DefPath, hirsel_core_i
 }
 
 pub(super) struct MaterializedModule {
-    pub(super) sites: Arc<hirsel_core_ir::normal::RetainedSites>,
+    pub(super) sites: Arc<CompactSites>,
     decoded: std::sync::OnceLock<Module>,
 }
 
 impl MaterializedModule {
-    pub(super) fn recipe(sites: Arc<hirsel_core_ir::normal::RetainedSites>) -> Self {
+    pub(super) fn recipe(sites: Arc<CompactSites>) -> Self {
         Self {
             sites,
             decoded: std::sync::OnceLock::new(),
@@ -73,7 +73,8 @@ impl MaterializedModule {
 pub(crate) struct Materialised {
     pub(super) module: Option<Arc<MaterializedModule>>,
     pub(super) function: hirsel_core_ir::FuncId,
-    pub(super) children: Arc<[Child]>,
+    /// Distinct child argument closures reached by this instance, by hash.
+    pub(super) closures: Arc<[Arc<hirsel_core_ir::Closure>]>,
     pub(super) externals: Arc<[(hirsel_core_ir::FuncId, Identity)]>,
     pub(super) body: ContentHash,
     pub(super) code: BodyCode,
@@ -121,7 +122,7 @@ pub(super) fn materialise(
         definition: key.definition.clone(),
         message,
     };
-    let mut built = match (product, placement) {
+    let built = match (product, placement) {
         (_, Some(decl)) => {
             hirsel_core_materialize::retain_checked(&decl.module, decl.adapter, target.into())
         }
@@ -250,16 +251,23 @@ pub(super) fn materialise(
     let mut module = built.module.expect("materialized module");
     bind_values(&mut module, bindings.as_deref().unwrap_or_default());
     let pass = Arc::new(crate::test_inputs::PassFacts::take(module));
-    crate::working_sets::share_retained_closures(&mut built.children);
-    let mut externals: Vec<_> = built
-        .children
-        .iter()
-        .map(
-            |Child {
-                 function, identity, ..
-             }| (*function, identity.clone()),
-        )
-        .collect();
+    let mut seen_closures = rustc_hash::FxHashSet::default();
+    let mut closures: Vec<Arc<hirsel_core_ir::Closure>> = Vec::new();
+    let mut externals: Vec<_> = Vec::with_capacity(built.children.len());
+    for Child {
+        function,
+        identity,
+        closures: child_closures,
+    } in built.children
+    {
+        externals.push((function, identity));
+        for closure in child_closures {
+            if seen_closures.insert(closure.hash) {
+                closures.push(closure);
+            }
+        }
+    }
+    crate::working_sets::share_retained_closures(&mut closures);
     externals.sort_by_key(|(function, _)| *function);
     Ok(Materialised {
         module: Some(Arc::new(MaterializedModule::recipe(Arc::clone(
@@ -267,7 +275,7 @@ pub(super) fn materialise(
         )))),
         pass,
         function: built.function,
-        children: built.children.into(),
+        closures: closures.into(),
         externals: externals.into(),
         body,
         code: BodyCode::new(built.code.bytes),

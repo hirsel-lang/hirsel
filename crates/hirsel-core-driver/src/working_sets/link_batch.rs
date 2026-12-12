@@ -20,7 +20,7 @@ static DEPTH: AtomicUsize = AtomicUsize::new(0);
 #[derive(Default)]
 struct BlobCache {
     bytes: usize,
-    entries: FxHashMap<(ContentHash, u64), Arc<[u8]>>,
+    entries: FxHashMap<(ContentHash, u64), crate::store::Entry>,
 }
 
 #[derive(Default)]
@@ -89,7 +89,7 @@ pub(super) fn active() -> bool {
     DEPTH.load(Ordering::Acquire) > 0
 }
 
-pub(crate) fn get_blob(bare: Bare) -> Option<Arc<[u8]>> {
+pub(crate) fn get_blob(bare: Bare) -> Option<crate::store::Entry> {
     if !active() {
         return None;
     }
@@ -101,22 +101,26 @@ pub(crate) fn get_blob(bare: Bare) -> Option<Arc<[u8]>> {
         .cloned()
 }
 
-pub(crate) fn insert_blob(bare: Bare, bytes: &[u8]) -> Option<Arc<[u8]>> {
+pub(crate) fn insert_blob(bare: Bare, entry: crate::store::Entry) -> crate::store::Entry {
     if !active() {
-        return None;
+        return entry;
     }
     let mut cache = BLOBS.lock().unwrap_or_else(PoisonError::into_inner);
     let key = (bare.address, bare.check);
     if let Some(existing) = cache.entries.get(&key) {
-        return Some(Arc::clone(existing));
+        return existing.clone();
     }
-    if cache.bytes.saturating_add(bytes.len()) > BLOB_BUDGET {
-        return None;
+    // Packed entries reference mapped pack files rather than private heap copies.
+    let heap_bytes = match &entry {
+        crate::store::Entry::Pending(bytes) => bytes.len(),
+        crate::store::Entry::Packed(_) => 64,
+    };
+    if cache.bytes.saturating_add(heap_bytes) > BLOB_BUDGET {
+        return entry;
     }
-    let shared: Arc<[u8]> = Arc::from(bytes);
-    cache.bytes += shared.len();
-    cache.entries.insert(key, Arc::clone(&shared));
-    Some(shared)
+    cache.bytes += heap_bytes;
+    cache.entries.insert(key, entry.clone());
+    entry
 }
 
 pub(crate) fn get_debug(bare: Bare) -> Option<Arc<NativeDebug>> {

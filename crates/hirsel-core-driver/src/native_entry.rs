@@ -45,7 +45,7 @@ pub(crate) use sites::{
 type Result<T> = std::result::Result<T, String>;
 /// The link's members and their keys (`runtime_sources`).
 type Inputs<'a> = (
-    &'a [std::sync::Arc<[u8]>],
+    &'a [crate::native::link_input::Member],
     &'a [(hirsel_core_ids::ContentHash, u64)],
 );
 fn error(e: impl std::fmt::Display) -> String {
@@ -418,7 +418,7 @@ impl<'a> Plan<'a> {
     pub(crate) fn descriptors(
         &self,
         spawns_units: bool,
-        members: &[std::sync::Arc<[u8]>],
+        members: &[crate::native::link_input::Member],
         keys: &[(hirsel_core_ids::ContentHash, u64)],
     ) -> std::io::Result<sites::Descriptors> {
         sites::descriptors(self.recording_units(spawns_units), members, keys)

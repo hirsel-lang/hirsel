@@ -183,7 +183,7 @@ impl LinkArchives {
     pub fn append_link_inputs(
         &self,
         inputs: &mut Vec<PathBuf>,
-        members: &[std::sync::Arc<[u8]>],
+        members: &[crate::native::link_input::Member],
         runtime: &Path,
         recipe: &crate::tool_inputs::LinkRecipe,
     ) -> Result<(), AdmissionError> {

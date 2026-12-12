@@ -14,19 +14,19 @@ use std::{
 fn slots<'a>(
     entry: &'a [u8],
     keys: &[(ContentHash, u64)],
-    members: &'a [Arc<[u8]>],
+    members: &'a [crate::native::link_input::Member],
 ) -> Vec<Slot<'a>> {
     let keyed = keys
         .iter()
         .zip(members)
-        .map(|(&key, bytes)| Slot::Keyed(key, bytes));
+        .map(|(&key, bytes)| Slot::Keyed(key, crate::native::link_input::shared(bytes)));
     std::iter::once(Slot::Bytes(entry)).chain(keyed).collect()
 }
 
 pub(crate) fn frame<'a>(
     entry: &'a [u8],
     keys: &[(ContentHash, u64)],
-    members: &'a [Arc<[u8]>],
+    members: &'a [crate::native::link_input::Member],
     recipe: &crate::tool_inputs::LinkRecipe,
     archive_pins: &[ContentHash],
     options: &crate::NativeOptions,

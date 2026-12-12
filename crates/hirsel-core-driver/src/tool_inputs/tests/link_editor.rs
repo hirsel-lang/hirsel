@@ -34,12 +34,12 @@ fn image_unit_near_extended_section_numbering_links() {
             });
         }
     }
-    let member = object.write().unwrap().into();
+    let member = crate::store::Entry::Pending(object.write().unwrap().into());
     let bundle = crate::native::link_input::Bundle::of(&[member], ObjectFormat::Elf).unwrap();
     let (_, bytes) =
         crate::image_unit::prelink(&store, ContentHash([0; 32]), &linker, &bundle).unwrap();
     let unit = work.path().join("unit.o");
-    std::fs::write(&unit, bytes).unwrap();
+    std::fs::write(&unit, &bytes[..]).unwrap();
     crate::native::command(
         linker
             .command()
@@ -143,17 +143,17 @@ fn multicall_editor_links_cold_and_warm_recipes() {
         let link = |recipe: &LinkRecipe, output: &Path, runtime: Option<&Path>| {
             let mut input = object.clone();
             if elf {
-                let member = std::fs::read(&object).unwrap().into();
+                let member = crate::store::Entry::Pending(std::fs::read(&object).unwrap().into());
                 let bundle = crate::native::link_input::Bundle::of(&[member], format).unwrap();
                 let key = crate::image_unit::key(recipe.identity, recipe, triple, &[]).unwrap();
                 let (_, bytes) =
                     crate::image_unit::prelink(&units, key, &recipe.linker, &bundle).unwrap();
                 assert_eq!(
-                    object::File::parse(bytes.as_slice()).unwrap().kind(),
+                    object::File::parse(&bytes[..]).unwrap().kind(),
                     ObjectKind::Relocatable
                 );
                 input = output.with_extension("o");
-                std::fs::write(&input, bytes).unwrap();
+                std::fs::write(&input, &bytes[..]).unwrap();
             }
             let inputs: Vec<_> = std::iter::once(input)
                 .chain(runtime.map(Path::to_owned))

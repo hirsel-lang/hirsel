@@ -161,7 +161,7 @@ pub(super) fn link_objects(
         };
         let private_variants = objects.iter().map(|o| o.private_variants).sum();
         // A slab program has no detached debug file (CS-1).
-        let mut binary = NativeImage::new(Arc::new(script), Vec::new(), private_variants);
+        let mut binary = NativeImage::new(script.into(), Vec::new(), private_variants);
         slots::keep(link_store, slot_key, &mut binary)?;
         (binary, true)
     } else {
@@ -213,7 +213,7 @@ pub(super) fn link_objects(
                 image.is_some_and(|image| o.store.as_ref().is_some_and(|s| s.same_entries(image)))
             });
         // The objects' checked bytes, bundled only for lld (`link_input::Members`).
-        let mut members: Vec<std::sync::Arc<[u8]>> = Vec::new();
+        let mut members: Vec<crate::native::link_input::Member> = Vec::new();
         let unit = match image.filter(|_| !in_image.is_empty()) {
             None => None,
             Some(image) => {
@@ -242,7 +242,7 @@ pub(super) fn link_objects(
                     unit: _unit,
                     prelinked: _prelinked,
                 }));
-                members.push(bytes.into());
+                members.push(bytes);
                 Some(unit_key)
             }
         };
@@ -415,8 +415,8 @@ pub(super) fn link_objects(
         counters.link_patched = u64::from(route.get() == StandaloneLink::Patch);
         counters.standalone_link = standalone.then(|| route.get());
         let bytes = match bytes {
-            Some(patched) => patched,
-            None => Arc::new(std::fs::read(output)?),
+            Some(patched) => patched.into(),
+            None => crate::native_debug::detached::ImageBytes::map(&output)?,
         };
         drop(runtime_sources);
         crate::native_entry::check_linked_sites(&bytes).map_err(NativeStop::Link)?;
@@ -433,6 +433,7 @@ pub(super) fn link_objects(
             options.debug_lines,
             assembly.is_some(),
             bytes,
+            temp.path(),
             &rows,
             sources,
             sources_key,
