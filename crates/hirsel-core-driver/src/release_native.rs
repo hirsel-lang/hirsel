@@ -698,11 +698,15 @@ mod tests {
         let assemble = |name: &str, value: u64| {
             let store = Store::cas(&options.cas).unwrap();
             let spool = super::super::object_product::Spool::new(&store);
-            let module = hirsel_core_ir::text::parse(&format!(
+            let mut module = hirsel_core_ir::text::parse(&format!(
                 "core v1
+type t0 = own \"Item\" codec f2 {{ value: u64 }}
+type t1 = own \"Codec[Item]\" {{ value: u64 }}
 sig g0 = () -> (u64)
+sig g1 = () -> () dest t1
 inst n0 = {name}@1/main/serve [] []
-inst n1 = shared@1/main/value [] []
+inst n1 = shared@1/main/value [t0] []
+inst n2 = library@1/main/codec [] []
 fn f0 = n0 g0 {{
 b0:
   step
@@ -714,9 +718,23 @@ b0:
   v0: u64 = const {value}
   return v0
 }}
+fn f2 = n2 g1 {{
+  addr a0 = v0 field 0 : u64
+b0(v0: ptr(place t1)):
+  step
+  address a0
+  v1: u64 = const 1
+  store a0, v1
+  return
+}}
 "
             ))
             .unwrap();
+            // The Hub gets the maker from its installed library. The shared
+            // body's type names the maker but the body never calls it.
+            if name == "hub" {
+                module.functions[2].body = None;
+            }
             let entry = module.identity(module.functions[0].instance);
             let std = StdSide {
                 key: ContentHash::of_bytes(name.as_bytes()),
@@ -748,7 +766,7 @@ b0:
         RELEASE_PARTITION.set(Some(1));
         RELEASE_LOWERED.set(0);
         let (_, _, actor) = assemble("actor", 43);
-        assert_eq!(RELEASE_LOWERED.replace(0), 2);
+        assert_eq!(RELEASE_LOWERED.replace(0), 3);
         let (_, _, hub) = assemble("hub", 43);
         assert_eq!(RELEASE_LOWERED.replace(0), 1);
         let (_, _, changed) = assemble("hub", 44);

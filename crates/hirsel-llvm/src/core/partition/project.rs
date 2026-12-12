@@ -127,6 +127,7 @@ impl Projection {
         }
         drop(bytes);
         let descriptors = project_descriptors(module, analyses, &member, &mut map);
+        let code_functions = map.functions.old.len();
         // Each function's rows, then each row's, until no row names another.
         let mut functions = Vec::new();
         let mut step_dispatch = Vec::new();
@@ -213,6 +214,29 @@ impl Projection {
                 break;
             }
         }
+        // Bodies and descriptors have named all their functions before the
+        // row walk. Of the additional rows, only finalizers and step targets
+        // can be entered implicitly. Clone and codec hooks are selected by the
+        // front and invoked by ordinary calls. Keep their signature for type
+        // identity, but a metadata-only reference is always a declaration,
+        // whichever side of the library boundary defines it.
+        let mut implicit = vec![false; functions.len()];
+        for row in &types {
+            if let Some(f) = row.finalizer {
+                implicit[f.0 as usize] = true;
+            }
+        }
+        for f in step_dispatch.iter().flatten() {
+            implicit[f.index()] = true;
+        }
+        for free in step_free.values() {
+            implicit[free.body.index()] = true;
+        }
+        for (i, function) in functions.iter_mut().enumerate().skip(code_functions) {
+            if !implicit[i] {
+                function.body = None;
+            }
+        }
         let order: Vec<FuncId> = map.functions.old.iter().map(|&f| FuncId(f)).collect();
         let mut sub = Module {
             items: map
@@ -296,7 +320,11 @@ impl Projection {
                 })
                 .collect(),
             result_cases: analyses.result_cases.project(&order),
-            inline: order.iter().map(|f| analyses.inline[f.index()]).collect(),
+            inline: order
+                .iter()
+                .zip(&sub.functions)
+                .map(|(f, row)| row.body.as_ref().and(analyses.inline[f.index()]))
+                .collect(),
             noreturn: by(&analyses.noreturn),
             step_neutral: by(&analyses.step_neutral),
             call_layouts: hirsel_core_ir::native_layout::CallLayouts::new(&sub.types, &recipes),

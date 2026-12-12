@@ -978,14 +978,11 @@ pub fn apply(module: &mut Module) -> Applied {
             }
             let callee = |g: FuncId| (rows[&g.index()].ty, shapes[&g.index()].area);
             let old = forms[f].as_ref().expect("represented body");
-            let row = row::declare(
-                module,
-                &recipes,
-                old,
-                &shapes[&f],
-                &callee,
-                format!("$hirsel.returnable.frame.f{f}"),
-            );
+            // A frame travels into every partition that calls this variant.
+            // The joined function number is local to one program.
+            let identity = module.code_identity(FuncId(f as u32));
+            let name = format!("$hirsel.returnable.frame.{identity}");
+            let row = row::declare(module, &recipes, old, &shapes[&f], &callee, name);
             rows.insert(f, row);
         }
         let mut variant: BTreeMap<usize, (FuncId, SigId)> = BTreeMap::new();
@@ -1156,6 +1153,10 @@ pub fn apply(module: &mut Module) -> Applied {
                         let id = FuncId((module.functions.len() + root_bodies.len()) as u32);
                         let identity = module.code_identity(form.entry);
                         let callee = module.code_identity(form.callee);
+                        let root = ContentHash::of_parts(
+                            "hirsel.returnable.root.v1",
+                            [identity.0.as_slice(), callee.0.as_slice()],
+                        );
                         let results: Vec<Ty> = module.signatures[signature.index()]
                             .results
                             .iter()
@@ -1168,7 +1169,7 @@ pub fn apply(module: &mut Module) -> Applied {
                             &form.body,
                             &form.shape,
                             &child,
-                            format!("$hirsel.returnable.frame.f{}", id.0),
+                            format!("$hirsel.returnable.frame.{root}"),
                         );
                         root_bodies.push((
                             Function {
@@ -1191,10 +1192,7 @@ pub fn apply(module: &mut Module) -> Applied {
                                 cold,
                                 pack_export,
                             },
-                            ContentHash::of_parts(
-                                "hirsel.returnable.root.v1",
-                                [identity.0.as_slice(), callee.0.as_slice()],
-                            ),
+                            root,
                         ));
                         root_keys.push(key);
                         ids.push(id);

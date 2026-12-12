@@ -63,7 +63,7 @@ pub(super) fn declare(
         items.push((
             off,
             area,
-            format!("c{}", g.0),
+            format!("c{off}"),
             FieldTy::Inline(TypeRef(row.0)),
             false,
         ));
