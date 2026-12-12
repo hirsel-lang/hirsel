@@ -169,6 +169,72 @@ impl<T, D: Copy> SlotPool<T, D> {
         }
     }
 
+    /// Reserve `out.len()` slots under a single mutex acquisition, amortizing
+    /// pool locking across a caller's local free cache.
+    pub fn reserve_batch(&'static self, out: &mut [MaybeUninit<NonNull<MaybeUninit<T>>>]) {
+        if out.is_empty() {
+            return;
+        }
+        let mut list = self
+            .available
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // SAFETY: the lock grants exclusive access to the free lists and
+        // claimed vacant slots.
+        unsafe {
+            for dst in out.iter_mut() {
+                if list.head.is_null() {
+                    list.refill();
+                }
+                let page = list.head;
+                let hot = page.cast::<u8>().add(Self::START).cast::<MaybeUninit<T>>();
+                let slot = if (*page).free == END {
+                    let index = (*page).fresh;
+                    (*page).fresh += 1;
+                    hot.add(usize::from(index))
+                } else {
+                    let slot = hot.add(usize::from((*page).free));
+                    (*page).free = slot.cast::<u16>().read();
+                    slot
+                };
+                (*page).live += 1;
+                if (*page).live == Self::COUNT {
+                    list.remove(page);
+                }
+                dst.write(NonNull::new_unchecked(slot));
+            }
+        }
+    }
+
+    /// Return a batch of slots under a single mutex acquisition.
+    /// # Safety
+    /// Every slot in `slots` satisfies [`Self::release`]'s contract.
+    #[inline(never)]
+    pub unsafe fn release_batch(&'static self, slots: &[NonNull<MaybeUninit<T>>]) {
+        if slots.is_empty() {
+            return;
+        }
+        let mut list = self
+            .available
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // SAFETY: each occupied slot pins its page; this lock serializes all
+        // free-list and live-count updates.
+        unsafe {
+            for &slot in slots {
+                let page = slot.as_ptr().map_addr(|n| n & !(PAGE - 1)).cast::<Page>();
+                let hot = page.cast::<u8>().add(Self::START).cast::<MaybeUninit<T>>();
+                let index = slot.as_ptr().offset_from_unsigned(hot) as u16;
+                if (*page).live == Self::COUNT {
+                    list.insert(page);
+                }
+                slot.as_ptr().cast::<u16>().write((*page).free);
+                (*page).free = index;
+                (*page).live -= 1;
+            }
+        }
+    }
+
     /// # Safety
     /// The caller returns the sole claim after ending every borrow and taking
     /// or dropping any initialized value. A reserved slot may be unwritten.

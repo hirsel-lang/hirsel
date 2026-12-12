@@ -1,6 +1,80 @@
 use super::*;
 
 impl Page {
+    pub(super) fn new(
+        heap: &Arc<Heap>,
+        class: Class,
+        dedicated_payer: Option<Payer>,
+    ) -> PagePointer {
+        if returns::orphaned_pending() {
+            returns::purge();
+        }
+        let slab = class.fits_slab();
+        let (backing, start) = if slab {
+            let (allocation, start) = slabs::allocate_slab(heap.shard);
+            (Backing::Slab(allocation), start)
+        } else {
+            let headroom = if own_prefix(class.kind) == 0 { 0 } else { SLAB };
+            // SAFETY: a dedicated class has a positive stride and its payload
+            // starts after either zero or one slab of headroom.
+            let (extent, start) = unsafe {
+                slabs::Extent::allocate(heap.shard, class.stride, class.align.max(SLAB), headroom)
+            };
+            (Backing::Dedicated(extent), start)
+        };
+        Self::with_backing(heap, class, dedicated_payer, backing, start)
+    }
+
+    pub(super) unsafe fn destroy(page: PagePointer) {
+        // SAFETY: the caller owns the unreachable page.
+        unsafe { Self::destroy_with(page, false) };
+    }
+
+    pub(super) unsafe fn dispose(page: PagePointer) {
+        // SAFETY: the caller owns the unreachable page.
+        unsafe { Self::destroy_with(page, true) };
+    }
+
+    unsafe fn destroy_with(page: PagePointer, dispose: bool) {
+        // SAFETY: no live slots or queues reference this page. Move its fields
+        // out before dropping the owner and unmapping the payload.
+        let page = unsafe {
+            let first = (*page.as_ref().slots.get()).first;
+            if first.addr().get() & (SLAB - 1) == 0 {
+                dedicated_index(first)
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_mut()
+                    .and_then(|index| index.remove(&first.addr().get()));
+                *Box::from_raw(page.as_ptr())
+            } else {
+                page.as_ptr().read()
+            }
+        };
+        if dispose {
+            match page.backing {
+                Backing::Slab(slab) => {
+                    if let Some(memory) = crate::extent::stock() {
+                        memory.dispose_slab(slab);
+                    } else {
+                        slab.dispose().unwrap_or_else(|_| {
+                            crate::run_stop::raise(crate::run_stop::Stop::from_static(
+                                b"HostMemory",
+                            ))
+                        });
+                    }
+                }
+                #[expect(clippy::unreachable, reason = "only slabs are disposed here")]
+                _ => unreachable!("only slabs are disposed here"),
+            }
+        } else if let Some(memory) = crate::extent::stock() {
+            page.backing.return_to(memory.as_ref());
+        } else {
+            drop(page.backing);
+        }
+        drop(page.heap);
+    }
+
     pub(super) fn with_backing(
         heap: &Arc<Heap>,
         class: Class,
@@ -10,16 +84,16 @@ impl Page {
     ) -> PagePointer {
         let slab = class.fits_slab();
         let data = Self {
+            slots: Self::slots(start, class).into(),
+            class: class.into(),
+            payer_delta: (class.payer_offset as usize).into(),
             heap: Arc::clone(heap),
-            returned: Inbox::new(),
-            backing,
+            spread: Spread::default().into(),
             dedicated_payer: dedicated_payer
                 .map_or_else(MaybeUninit::uninit, MaybeUninit::new)
                 .into(),
-            payer_delta: (class.payer_offset as usize).into(),
-            class: class.into(),
-            slots: Self::slots(start, class).into(),
-            spread: Spread::default().into(),
+            backing,
+            returned: CachePadded(Inbox::new()),
         };
         if slab {
             let page: PagePointer = start.cast();

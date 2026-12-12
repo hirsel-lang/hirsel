@@ -103,6 +103,8 @@ struct WorkerState {
     turn_clock_uses: Cell<u8>,
     turn_clock_active: Cell<bool>,
     callback_task: Cell<*mut ()>,
+    /// Pinned `&Pool` while this OS thread executes `units_launch::run_slot`.
+    pool: Cell<*const ()>,
 }
 
 impl WorkerState {
@@ -118,6 +120,7 @@ impl WorkerState {
         turn_clock_uses: Cell::new(0),
         turn_clock_active: Cell::new(false),
         callback_task: Cell::new(ptr::null_mut()),
+        pool: Cell::new(ptr::null()),
     };
 }
 
@@ -324,6 +327,16 @@ pub(crate) fn turn() -> *const () {
 #[inline(always)]
 pub(crate) fn set_turn_here(turn: *const ()) {
     STATE.with(|s| s.turn.set(turn));
+}
+
+#[inline(never)]
+pub(crate) fn pool_ptr() -> *const () {
+    STATE.with(|s| s.pool.get())
+}
+
+#[inline(always)]
+pub(crate) fn set_pool_here(pool: *const ()) {
+    STATE.with(|s| s.pool.set(pool));
 }
 
 /// Combined snapshot for unit scheduler hot paths (`enqueue`, `yield_unit_if_needed`,

@@ -226,13 +226,18 @@ pub(crate) unsafe fn on_take(
     wake_inboxes: bool,
     directory: Option<&tasks::Continuations>,
 ) {
-    let (took, id) = arrival.into_parts();
+    let (took, id, inbox) = arrival.into_parts();
     // SAFETY: by the contract.
     unsafe {
         match took {
             Took::Item | Took::Close | Took::SealAnswer => {
                 local::took(u, id);
-                if let Some(h) = u.inbox_handle(id) {
+                let handle = if took == Took::Item {
+                    inbox.map(std::ptr::NonNull::as_ptr)
+                } else {
+                    u.inbox_handle(id)
+                };
+                if let Some(h) = handle {
                     if took == Took::Item {
                         take_sockets(u, &*h);
                     }

@@ -44,6 +44,7 @@ pub fn purge() {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         cache.listed = false;
         cache.purge_slabs();
+        heap.cached_slabs.store(0, Ordering::Relaxed);
         while let Some(oldest) = cache.dedicated.remove_oldest() {
             cache.dedicated.purge(oldest);
         }
@@ -163,7 +164,10 @@ impl Heap {
         }
     }
 
-    /// Upper bound on native-page bytes `trim()` can currently discard.
+    /// Upper bound on native-page bytes `trim()` can currently discard, pruning
+    /// listed pages that currently have nothing discardable (and arming their
+    /// `slots.watch` threshold so `release_slow` re-lists them as soon as a
+    /// native page can be freed again).
     /// # Safety
     /// Caller has exclusive custody of the open heap and already collected returns.
     unsafe fn pending_discardable_bytes(&self) -> usize {
@@ -171,19 +175,35 @@ impl Heap {
         let Some(state) = local.pages() else {
             return 0;
         };
+        let native = page_bytes();
         let mut total = 0usize;
-        for &page in &state.listed {
+        let mut i = 0usize;
+        while i < state.listed.len() {
+            let page = state.listed[i];
             // SAFETY: every listed page is a live slab owned by this heap.
-            total = total.saturating_add(unsafe { release::discardable_bytes(page) });
+            let bytes = unsafe { release::discardable_bytes(page, native) };
+            if bytes == 0 {
+                state.listed.swap_remove(i);
+                // SAFETY: custodian owns both the removed page and any moved entry.
+                unsafe {
+                    if let Some(&moved) = state.listed.get(i) {
+                        (*moved.as_ref().spread.get()).listed = NonZeroUsize::new(i + 1);
+                    }
+                    let spread = &mut *page.as_ref().spread.get();
+                    spread.listed = None;
+                    if spread.spread {
+                        let slots = &mut *page.as_ref().slots.get();
+                        slots.watch =
+                            release::watch_for_spread(slots.bump, Page::class(page).stride, native);
+                    }
+                }
+            } else {
+                total = total.saturating_add(bytes);
+                i += 1;
+            }
         }
-        if crate::unit::untied()
-            && let Some(cache) = self.cache.get()
-        {
-            let slabs = cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .slabs
-                .len();
+        if crate::unit::untied() {
+            let slabs = self.cached_slabs.load(Ordering::Relaxed);
             total = total.saturating_add(slabs.saturating_mul(SLAB));
         }
         total
@@ -224,12 +244,14 @@ impl Heap {
         // Untied units trim via the park-time deferred-bytes cap / deadline
         // rather than the tied worker's idle purge.
         if crate::unit::untied()
+            && self.cached_slabs.load(Ordering::Relaxed) != 0
             && let Some(cache) = self.cache.get()
         {
             cache
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .purge_slabs();
+            self.cached_slabs.store(0, Ordering::Relaxed);
         }
         let mut listed = std::mem::take(&mut state.listed);
         for page in listed.drain(..) {

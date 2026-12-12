@@ -41,11 +41,12 @@ impl SlotState {
                 #[cfg(feature = "record")]
                 ordinal: 0,
             }),
-            pending: AtomicU64::new(0),
-            pending_zeros: AtomicUsize::new(0),
+            pending: Cell::new(0),
+            pending_zeros: Cell::new(0),
             next_pending: UnsafeCell::new(None),
             queue: UnsafeCell::new(Queue::EMPTY),
             handover: Cell::new(None),
+            has_cells: Cell::new(false),
             #[cfg(feature = "unit-check")]
             id: _id,
         }

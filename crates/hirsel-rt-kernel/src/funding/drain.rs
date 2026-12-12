@@ -122,7 +122,7 @@ impl Funding {
             if domain.inbox.owner() == owner {
                 return;
             }
-            self.task_owner_slow(payer, owner);
+            let _ = self.task_owner_slow(payer, owner);
             return;
         }
         // SAFETY: expanded domain; running owner exclusively owns routing links.
@@ -130,7 +130,7 @@ impl Funding {
         if links.parent.is_none() && links.live.owner == owner {
             return;
         }
-        self.task_owner_slow(payer, owner);
+        let _ = self.task_owner_slow(payer, owner);
     }
 
     /// Update `task_owner` and bind this funding's inbox in one lookup of the
@@ -141,31 +141,31 @@ impl Funding {
         let domain = payer.slot().domain;
         // SAFETY: every occupied slot pins its table's domain.
         let d = unsafe { domain.as_ref() };
-        if d.compact() {
-            if d.inbox.owner() == owner {
-                Self::bind_inbox(domain, NonNull::from(&d.inbox));
+        if !d.compact() {
+            // SAFETY: expanded domain; running owner exclusively owns routing links.
+            let links = unsafe { &*payer.links_expanded() };
+            if links.parent.is_none() && links.live.owner == owner {
+                Self::bind_inbox(domain, links.live.inbox);
                 return;
             }
-            self.task_owner_slow(payer, owner);
-            self.bind();
+            let inbox = self.task_owner_slow(payer, owner);
+            Self::bind_inbox(domain, inbox);
             return;
         }
-        // SAFETY: expanded domain; running owner exclusively owns routing links.
-        let links = unsafe { &*payer.links_expanded() };
-        if links.parent.is_none() && links.live.owner == owner {
-            Self::bind_inbox(domain, links.live.inbox);
+        if d.inbox.owner() == owner {
+            Self::bind_inbox(domain, NonNull::from(&d.inbox));
             return;
         }
-        self.task_owner_slow(payer, owner);
-        self.bind();
+        let inbox = self.task_owner_slow(payer, owner);
+        Self::bind_inbox(domain, inbox);
     }
 
     #[cold]
     #[inline(never)]
-    fn task_owner_slow(&self, payer: Payer, owner: u64) {
+    fn task_owner_slow(&self, payer: Payer, owner: u64) -> NonNull<Inbox> {
         let payer = payer.canonical();
         if payer.domain().compact() && payer.domain().inbox.owner() == owner {
-            return;
+            return NonNull::from(&payer.domain().inbox);
         }
         let old = payer.forest().record(payer).live;
         if old.owner != owner {
@@ -182,6 +182,9 @@ impl Funding {
             // SAFETY: the map retains the previous inbox until the next reap.
             unsafe { old.inbox.as_ref().release(domain) };
             remote.relink(payer.0, old.inbox);
+            inbox
+        } else {
+            old.inbox
         }
     }
 

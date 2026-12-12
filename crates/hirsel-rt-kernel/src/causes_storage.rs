@@ -5,6 +5,106 @@ pub(super) type DisplayBytes = [u8; hirsel_core_layout::show::DETAIL_BYTES];
 type Cells = crate::slot_pool::SlotPool<Cell, DisplayBytes>;
 static CELLS: Cells = Cells::new();
 
+const CELL_CACHE_CAP: usize = 16;
+const CELL_CACHE_BATCH: usize = 8;
+
+/// Bounded per-thread free cache of uninitialized `Cell` slots, avoiding global
+/// `CELLS` mutex contention across workers on resource creation/finalization.
+struct CellCache {
+    len: usize,
+    slots: [MaybeUninit<NonNull<MaybeUninit<Cell>>>; CELL_CACHE_CAP],
+}
+
+impl CellCache {
+    const fn new() -> Self {
+        Self {
+            len: 0,
+            slots: [const { MaybeUninit::uninit() }; CELL_CACHE_CAP],
+        }
+    }
+
+    fn pop(&mut self) -> NonNull<MaybeUninit<Cell>> {
+        if self.len == 0 {
+            CELLS.reserve_batch(&mut self.slots[..CELL_CACHE_BATCH]);
+            self.len = CELL_CACHE_BATCH;
+        }
+        self.len -= 1;
+        // SAFETY: `slots[..self.len + 1]` are initialized live reservations.
+        unsafe { self.slots[self.len].assume_init() }
+    }
+
+    unsafe fn push(&mut self, slot: NonNull<MaybeUninit<Cell>>) {
+        if self.len == CELL_CACHE_CAP {
+            let keep = CELL_CACHE_CAP - CELL_CACHE_BATCH;
+            // SAFETY: `slots[keep..CELL_CACHE_CAP]` are initialized unowned slots.
+            let flush = unsafe {
+                std::slice::from_raw_parts(
+                    self.slots
+                        .as_ptr()
+                        .add(keep)
+                        .cast::<NonNull<MaybeUninit<Cell>>>(),
+                    CELL_CACHE_BATCH,
+                )
+            };
+            self.len = keep;
+            // SAFETY: forwarded caller contract for every flushed slot.
+            unsafe { CELLS.release_batch(flush) };
+        }
+        self.slots[self.len].write(slot);
+        self.len += 1;
+    }
+}
+
+impl Drop for CellCache {
+    fn drop(&mut self) {
+        if self.len != 0 {
+            // SAFETY: `slots[..self.len]` are initialized unowned slots.
+            let flush = unsafe {
+                std::slice::from_raw_parts(
+                    self.slots.as_ptr().cast::<NonNull<MaybeUninit<Cell>>>(),
+                    self.len,
+                )
+            };
+            self.len = 0;
+            // SAFETY: every cached slot is uninitialized and exclusively owned by this cache.
+            unsafe { CELLS.release_batch(flush) };
+        }
+    }
+}
+
+thread_local! {
+    static CELL_CACHE: std::cell::UnsafeCell<CellCache> = const { std::cell::UnsafeCell::new(CellCache::new()) };
+}
+
+/// Never inlined so a Unit migrating across worker threads never holds a
+/// stale TLS address across a stack switch.
+#[inline(never)]
+fn reserve_cell_slot() -> NonNull<MaybeUninit<Cell>> {
+    match CELL_CACHE.try_with(|cache| {
+        // SAFETY: thread-local access does not re-enter.
+        unsafe { (*cache.get()).pop() }
+    }) {
+        Ok(slot) => slot,
+        Err(_) => CELLS.reserve(),
+    }
+}
+
+/// # Safety
+/// As [`Cells::release`]. Never inlined for worker-migration safety.
+#[inline(never)]
+unsafe fn release_cell_slot(slot: NonNull<MaybeUninit<Cell>>) {
+    if CELL_CACHE
+        .try_with(|cache| {
+            // SAFETY: thread-local access does not re-enter; caller transfers `slot`.
+            unsafe { (*cache.get()).push(slot) };
+        })
+        .is_err()
+    {
+        // SAFETY: forwarded caller contract during thread teardown.
+        unsafe { CELLS.release(slot) };
+    }
+}
+
 /// Exclusive raw-pointer owner of a page-allocated [`Cell`], avoiding `Box`
 /// noalias retagging over the inline [`OwnerPair`] address stored in `owner`.
 pub struct OwnedCell(NonNull<Cell>);
@@ -53,7 +153,7 @@ impl Drop for OwnedCell {
         // SAFETY: this last owner settles the cell before returning its slot.
         unsafe {
             self.0.as_ptr().drop_in_place();
-            CELLS.release(self.0.cast());
+            release_cell_slot(self.0.cast());
         }
     }
 }
@@ -63,7 +163,7 @@ pub struct ReservedStorage(NonNull<MaybeUninit<Cell>>);
 
 impl ReservedStorage {
     pub fn new_uninit() -> Self {
-        Self(CELLS.reserve())
+        Self(reserve_cell_slot())
     }
 
     pub fn write(self, cell: Cell) -> OwnedCell {
@@ -79,7 +179,7 @@ impl ReservedStorage {
 impl Drop for ReservedStorage {
     fn drop(&mut self) {
         // SAFETY: this sole reservation never initialized the cell.
-        unsafe { CELLS.release(self.0) };
+        unsafe { release_cell_slot(self.0) };
     }
 }
 
@@ -180,4 +280,19 @@ pub unsafe fn assert_detail(cause: &crate::cause::Cause) -> &str {
     // SAFETY: a cell's cause is at its start, and the caller's cause is a cell's.
     let cell = unsafe { &*std::ptr::from_ref(cause).cast::<Cell>() };
     std::str::from_utf8(assert_bytes(cell)).expect("rendered assert detail")
+}
+
+#[cfg(feature = "unit-check")]
+impl Cell {
+    pub fn assert_prefix_layout() {
+        use hirsel_core_layout::abi_layout::*;
+        assert_eq!(std::mem::offset_of!(Cell, cause), CAUSE_CELL_VALUE);
+        assert_eq!(std::mem::offset_of!(Cell, next), CAUSE_CELL_NEXT);
+    }
+
+    pub fn assert_owner_layout() {
+        assert_eq!(std::mem::offset_of!(Cell, cause), 0);
+        assert_eq!(std::mem::offset_of!(Cell, next), 32);
+        assert_eq!(std::mem::offset_of!(Cell, owner), 40);
+    }
 }

@@ -26,8 +26,8 @@ impl Funding {
             balance.available, balance.outstanding, r.refs, r.parent.map(|p| p.slot().state().id), r.rank, r.live.owner, r.live.capacity,
             r.live.parent.map(|p| p.slot().state().id),
             r.occupied.then(|| unsafe { r.live.inbox.as_ref().debug_state() }),
-            slot_id(r.next_free), r.occupied, s.state().pending.load(Ordering::Relaxed),
-            s.state().pending_zeros.load(Ordering::Relaxed), slot_id(unsafe { *s.state().next_pending.get() })
+            slot_id(r.next_free), r.occupied, s.state().pending.get(),
+            s.state().pending_zeros.get(), slot_id(unsafe { *s.state().next_pending.get() })
         ));
         }
         rows.push(format!(

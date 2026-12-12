@@ -100,12 +100,16 @@ union SlotDetail {
 struct SlotState {
     children: UnsafeCell<Option<std::sync::Arc<DomainPool>>>,
     links: UnsafeCell<Links>,
-    pending: AtomicU64,
-    pending_zeros: AtomicUsize,
+    /// Single-consumer pending refund balances (owner Unit or retired lock only).
+    pending: Cell<u64>,
+    pending_zeros: Cell<usize>,
     next_pending: UnsafeCell<Option<NonNull<Slot>>>,
     /// The dirty slots this record leads, while it is a union-find root.
     queue: UnsafeCell<Queue>,
     handover: Cell<Option<Handover>>,
+    /// Whether any withdrawable provide cell has been charged to this slot
+    /// (gates global `BY_LIMIT` mutex lookups on `withdraw_limit`/`rekey_limit`).
+    has_cells: Cell<bool>,
     #[cfg(feature = "unit-check")]
     id: usize,
 }
@@ -184,6 +188,7 @@ impl Forest {
                 r.occupied = false;
             }
             unsafe { &mut *payer.slot().state().children.get() }.take();
+            payer.slot().state().has_cells.set(false);
             self.return_vacant(payer.0);
             if let Some(parent) = parent {
                 payer = parent;
@@ -515,7 +520,10 @@ impl Funding {
         if owner != running {
             self.payer.get().domain().operations.before_commit();
         }
-        let withdrew = crate::cell::withdraw_limit(self.payer.get().address());
+        let payer = self.payer.get();
+        // SAFETY: `end` closes a child scope, which always belongs to an expanded domain.
+        let withdrew = unsafe { payer.slot().state_expanded().has_cells.replace(false) }
+            && crate::cell::withdraw_limit(payer.address());
         if withdrew || cfg!(feature = "record") {
             owner = self.handover_destination().1;
         }
@@ -551,7 +559,9 @@ impl Funding {
             self.drain();
         }
         let child = self.payer.get();
-        let withdrew = crate::cell::withdraw_limit(child.address());
+        // SAFETY: `handover` closes a child scope, which always belongs to an expanded domain.
+        let withdrew = unsafe { child.slot().state_expanded().has_cells.replace(false) }
+            && crate::cell::withdraw_limit(child.address());
         if drained || withdrew || cfg!(feature = "record") {
             owner = self.handover_destination().1;
         }
@@ -776,6 +786,7 @@ impl Funding {
             if children.is_some() {
                 drop_scope_children(children);
             }
+            state.has_cells.set(false);
             r.next_free = f.free;
             f.free = Some(old.0);
             self.payer.set(parent);

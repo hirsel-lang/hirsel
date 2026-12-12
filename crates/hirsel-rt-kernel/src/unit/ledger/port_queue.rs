@@ -126,15 +126,22 @@ impl Port {
 
     /// Arm the port before parking. False if something is already published.
     pub fn arm(&self) -> bool {
-        self.head
-            .compare_exchange(
-                ptr::null_mut(),
-                WAITING,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
-            || self.head.load(Ordering::Acquire) == WAITING
+        let head = self.head.load(Ordering::Acquire);
+        if head == WAITING {
+            return true;
+        }
+        if !head.is_null() {
+            return false;
+        }
+        match self.head.compare_exchange(
+            ptr::null_mut(),
+            WAITING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => true,
+            Err(current) => current == WAITING,
+        }
     }
 
     /// Disarm after a wake or a timeout; true if nothing was published.

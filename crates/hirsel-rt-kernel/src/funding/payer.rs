@@ -132,9 +132,10 @@ impl Payer {
     #[inline(never)]
     fn settle_in_slow(self, context: &crate::Context, bytes: u64) {
         if self.same_domain(context.payer()) {
+            let task = std::ptr::with_exposed_provenance_mut(context.events);
             // SAFETY: `context.current` is a live handle in this domain, so the
             // calling task is running on its owner Unit and `handles != 0`.
-            self.settle_local(bytes, context.running_id());
+            self.settle_local(bytes, context.running_id(), task);
         } else {
             self.settle(bytes);
         }
@@ -208,7 +209,7 @@ impl Payer {
                 // SAFETY: the executing worker pins its RunningTask through this settle.
                 unsafe { (*current_task.cast::<crate::tasks::running::RunningTask>()).id }
             };
-            self.settle_local(bytes, running);
+            self.settle_local(bytes, running, current_task);
         } else {
             self.remote_refund_counted(bytes);
         }
@@ -227,14 +228,14 @@ impl Payer {
                 // SAFETY: the executing worker pins its RunningTask through this settle.
                 unsafe { (*current_task.cast::<crate::tasks::running::RunningTask>()).id }
             };
-            self.settle_local(bytes, running);
+            self.settle_local(bytes, running, current_task);
         } else {
             self.remote_refund(bytes);
         }
     }
 
     #[inline(always)]
-    fn settle_local(self, bytes: u64, running: u64) {
+    fn settle_local(self, bytes: u64, running: u64, task: *mut ()) {
         let d = self.domain();
         if d.compact() && d.inbox.owner() == running {
             return d.refund_root(bytes);
@@ -259,9 +260,14 @@ impl Payer {
             if bytes == 0 {
                 publish();
             } else {
-                d.operations.record_refund(live.owner, bytes);
+                // SAFETY: `task` is null or the currently executing `tasks::Task`.
+                unsafe {
+                    d.operations
+                        .record_refund_with_task(task, live.owner, bytes)
+                };
                 publish();
-                d.operations.poll_after_refund();
+                // SAFETY: `task` is null or the currently executing `tasks::Task`.
+                unsafe { d.operations.poll_after_refund_with_task(task) };
             }
             return;
         }

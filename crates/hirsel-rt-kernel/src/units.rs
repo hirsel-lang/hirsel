@@ -47,7 +47,7 @@ pub use launch::{
 #[path = "units_plan.rs"]
 pub mod plan;
 pub use crate::unit::untied;
-use hooks::{POOL, installed_pool};
+use hooks::{POOL, installed_pool, with_installed_pool, with_pool};
 pub use hooks::{PoolHooks, Stock, install_pool, memory, pool, pool_hooks};
 #[cfg(feature = "sim-world")]
 pub use hooks::{SimPoolHooks, SimPoolHooksGuard, install_sim_pool_hooks};
@@ -338,7 +338,7 @@ impl crate::unit::ledger::PortHeader for Unit {
 }
 
 fn unit_ref(id: u32) -> Option<UnitPin> {
-    installed_pool()?.units.get(id)
+    with_installed_pool(|p| p.units.get(id)).flatten()
 }
 
 /// The unit running on this worker. Never inlined: a unit resumes on any
@@ -351,6 +351,7 @@ pub(crate) fn cur() -> *mut Unit {
 fn worker_ix() -> usize {
     crate::worker_tls::worker_ix()
 }
+use crate::returns::CachePadded;
 use crate::unit::work::{Queue, UnitPointer, WorkQueues};
 
 pub struct Pool {
@@ -361,10 +362,10 @@ pub struct Pool {
     pub helpers: Helpers,
     pub memory: Arc<Memory>,
     pollers: Arc<hirsel_rt_reactor::SlotPollers>,
-    searching: AtomicUsize,
+    searching: CachePadded<AtomicUsize>,
     /// Parked workers, most recent last, and their count for a lock-free check.
     idle: Mutex<Vec<usize>>,
-    nsleep: AtomicUsize,
+    nsleep: CachePadded<AtomicUsize>,
     /// Per worker: whether a wake handed it the search role.
     handed: Vec<AtomicBool>,
     /// Lazy worker lifecycle and live worker count (`1..=w`).
@@ -500,7 +501,7 @@ fn park_unit(deadline: Option<u64>) {
     // the Unit's own execution stops by name; no other Unit is refused.
     if !turn.stackful.get() {
         let ended = u.execution().is_ended();
-        if !pool().memory.admit_stackful(ended) {
+        if !with_pool(|p| p.memory.admit_stackful(ended)) {
             crate::run_stop::record(crate::run_stop::Stop::from_static(b"StackfulUnits"));
             return;
         }
@@ -589,30 +590,30 @@ fn work_waiting(p: &Pool, ix: usize) -> bool {
 /// Spin only while a peer can make progress on another worker. Check work
 /// on every iteration, including the private slot that queued excludes.
 pub(crate) fn spin_connection(key: UnitKey, mut ready: impl FnMut() -> bool) -> bool {
-    let Some(p) = installed_pool() else {
-        return false;
-    };
-    let Some(peer) = p.units.get(key.slot()) else {
-        return false;
-    };
-    let running = || matches!(peer.state().load(Ordering::Relaxed), RUNNING | NOTIFIED);
-    if p.w == 1 || peer.key() != key || !running() || ptr::eq(&*peer, cur()) {
-        return false;
-    }
-    let ix = worker_ix();
-    if ix >= p.w {
-        return false;
-    }
-    for _ in 0..CONNECTION_SPINS {
-        if work_waiting(&p, ix) || !running() {
-            break;
+    with_installed_pool(|p| {
+        let Some(peer) = p.units.get(key.slot()) else {
+            return false;
+        };
+        let running = || matches!(peer.state().load(Ordering::Relaxed), RUNNING | NOTIFIED);
+        if p.w == 1 || peer.key() != key || !running() || ptr::eq(&*peer, cur()) {
+            return false;
         }
-        if ready() {
-            return true;
+        let ix = worker_ix();
+        if ix >= p.w {
+            return false;
         }
-        std::hint::spin_loop();
-    }
-    false
+        for _ in 0..CONNECTION_SPINS {
+            if work_waiting(p, ix) || !running() {
+                break;
+            }
+            if ready() {
+                return true;
+            }
+            std::hint::spin_loop();
+        }
+        false
+    })
+    .unwrap_or(false)
 }
 
 /// Requeue the running unit when another unit waits and its slice is over.
@@ -621,72 +622,78 @@ pub fn maybe_yield() {
 }
 
 fn yield_unit_if_needed() {
-    let p = pool();
     let (ix, unit_ptr, turn_ptr) = crate::worker_tls::unit_turn_snapshot();
-    let Some(private) = p.work.private(ix) else {
-        requeue_detached();
-        return;
-    };
-    let has_private = !private.load(Ordering::Relaxed).is_null();
-    if p.work.queued(Ordering::Relaxed) == 0 && !has_private {
-        return;
-    }
-    let mut t = turn_now();
-    // Past the grace, a woken unit goes where an idle, searching, or unspawned
-    // worker can take it. With none, it stays first in line for this worker.
-    let free = p.nsleep.load(Ordering::SeqCst) + p.searching.load(Ordering::SeqCst) > 0
-        || p.workers.has_unspawned(p.w);
-    if free && has_private {
-        let mut shared = p
-            .work
-            .share_private_from(ix, t.saturating_sub(LIFO_GRACE_NS), |up| {
-                preferred_worker(&p, up)
-            });
-        // If a cached turn sample has not yet crossed the 3 us grace, sample
-        // the real clock so a woken unit is never held past LIFO_GRACE_NS.
-        if shared.is_none() {
-            t = now();
-            shared = p
+    let decision = with_pool(|p| {
+        let Some(private) = p.work.private(ix) else {
+            return Some(false);
+        };
+        let has_private = !private.load(Ordering::Relaxed).is_null();
+        if p.work.queued(Ordering::Relaxed) == 0 && !has_private {
+            return None;
+        }
+        let mut t = turn_now();
+        // Past the grace, a woken unit goes where an idle, searching, or unspawned
+        // worker can take it. With none, it stays first in line for this worker.
+        let free = p.nsleep.load(Ordering::SeqCst) + p.searching.load(Ordering::SeqCst) > 0
+            || p.workers.has_unspawned(p.w);
+        if free && has_private {
+            let mut shared = p
                 .work
                 .share_private_from(ix, t.saturating_sub(LIFO_GRACE_NS), |up| {
-                    preferred_worker(&p, up)
+                    preferred_worker(p, up)
                 });
+            // If a cached turn sample has not yet crossed the 3 us grace, sample
+            // the real clock so a woken unit is never held past LIFO_GRACE_NS.
+            if shared.is_none() {
+                t = now();
+                shared = p
+                    .work
+                    .share_private_from(ix, t.saturating_sub(LIFO_GRACE_NS), |up| {
+                        preferred_worker(p, up)
+                    });
+            }
+            if let Some(preferred) = shared {
+                notify_worker(p, 0, preferred);
+            }
         }
-        if let Some(preferred) = shared {
-            notify_worker(&p, 0, preferred);
+        if free && p.work.queued(Ordering::Relaxed) > 0 {
+            notify_worker(p, 0, None);
         }
-    }
-    if free && p.work.queued(Ordering::Relaxed) > 0 {
-        notify_worker(&p, 0, None);
-    }
-    // SAFETY: called on the unit's own stack while it runs.
-    let u = unsafe { &*unit_ptr.cast::<Unit>() };
-    let turn = unsafe { &*turn_ptr.cast::<WorkerTurn>() };
-    // A turn that started without competition did not claim a timed slice.
-    // If work has arrived since then, yield at this checkpoint.
-    if turn
-        .slice_start
-        .get()
-        .is_some_and(|start| t.saturating_sub(start) < SLICE_NS)
-    {
-        return;
-    }
-    // A queued Unit holds its stack: past the budget it runs on instead.
-    if !turn.stackful.get() {
-        if !p.memory.admit_stackful(false) {
-            // This sender cannot leave its stack. A private helper would be
-            // inaccessible to another worker until the sender next parks.
-            let preferred = p
-                .work
-                .share_private(ix, |up| preferred_worker(&p, up))
-                .flatten();
-            notify_worker(&p, 0, preferred);
-            return;
+        // SAFETY: called on the unit's own stack while it runs.
+        let turn = unsafe { &*turn_ptr.cast::<WorkerTurn>() };
+        // A turn that started without competition did not claim a timed slice.
+        // If work has arrived since then, yield at this checkpoint.
+        if turn
+            .slice_start
+            .get()
+            .is_some_and(|start| t.saturating_sub(start) < SLICE_NS)
+        {
+            return None;
         }
-        turn.stackful.set(true);
+        // A queued Unit holds its stack: past the budget it runs on instead.
+        if !turn.stackful.get() {
+            if !p.memory.admit_stackful(false) {
+                // This sender cannot leave its stack. A private helper would be
+                // inaccessible to another worker until the sender next parks.
+                let preferred = p
+                    .work
+                    .share_private(ix, |up| preferred_worker(p, up))
+                    .flatten();
+                notify_worker(p, 0, preferred);
+                return None;
+            }
+            turn.stackful.set(true);
+        }
+        Some(true)
+    });
+    if let Some(local) = decision {
+        if !local {
+            return requeue_detached();
+        }
+        bump(S_YIELDS);
+        // SAFETY: called on the unit's own stack while it runs.
+        leave(unsafe { &*unit_ptr.cast::<Unit>() }, After::Yield);
     }
-    bump(S_YIELDS);
-    leave(u, After::Yield);
 }
 
 #[cold]
@@ -695,7 +702,9 @@ fn requeue_detached() {
         // SAFETY: this worker holds the Unit through the switch.
         let unit = unsafe { &*cur() };
         if !unit.active_turn().stackful.replace(true) {
-            pool().memory.admit_stackful(true);
+            with_pool(|p| {
+                p.memory.admit_stackful(true);
+            });
         }
         leave(unit, After::Yield);
     }
@@ -716,19 +725,20 @@ fn mark_ready(u: &Unit) -> bool {
 // The caller holds the current occupant live, e.g. under timer or directory custody.
 pub fn wake(u: &Unit) {
     if mark_ready(u) {
-        enqueue(&pool(), u);
+        with_pool(|p| enqueue(p, u));
     }
 }
 
 fn wake_unit(key: UnitKey) {
     // A reused slot holds a later generation, which a stale key must not wake.
-    if let Some(p) = installed_pool()
-        && let Some(u) = p.units.get(key.slot())
-        && u.key() == key
-        && mark_ready(&u)
-    {
-        enqueue(&p, &u);
-    }
+    with_installed_pool(|p| {
+        if let Some(u) = p.units.get(key.slot())
+            && u.key() == key
+            && mark_ready(&u)
+        {
+            enqueue(p, &u);
+        }
+    });
 }
 
 #[cfg(feature = "unit-check")]
@@ -744,7 +754,7 @@ pub fn here() -> Option<hirsel_rt_reactor::Here> {
         return None;
     }
     // This callback runs before the registry can add a descriptor.
-    pool().net_used.store(true, Ordering::Relaxed);
+    with_pool(|p| p.net_used.store(true, Ordering::Relaxed));
     Some(hirsel_rt_reactor::Here {
         // SAFETY: a live unit record.
         unit: unsafe { (*unit_ptr.cast::<Unit>()).id() },
@@ -796,7 +806,7 @@ fn enqueue(p: &Pool, u: &Unit) {
 /// park on a `Reply`.
 pub fn in_unit() -> bool {
     let (ix, unit_ptr, _) = crate::worker_tls::unit_turn_snapshot();
-    !unit_ptr.is_null() && ix < pool().w
+    !unit_ptr.is_null() && with_pool(|p| ix < p.w)
 }
 
 #[path = "units_poll.rs"]

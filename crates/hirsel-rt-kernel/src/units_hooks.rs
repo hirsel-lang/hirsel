@@ -13,6 +13,25 @@ pub(super) fn installed_pool() -> Option<Arc<Pool>> {
         .clone()
 }
 
+/// Borrow the installed `Pool` without touching the global `POOL` mutex or
+/// cloning `Arc<Pool>` when called on a pool worker thread.
+#[inline(always)]
+pub(super) fn with_installed_pool<R>(f: impl FnOnce(&Pool) -> R) -> Option<R> {
+    let ptr = crate::worker_tls::pool_ptr();
+    if !ptr.is_null() {
+        // SAFETY: `run_slot` installs this pointer for the worker's lifetime and
+        // `JoinWorkers` joins every worker before `Installation::drop` frees `Pool`.
+        return Some(f(unsafe { &*ptr.cast::<Pool>() }));
+    }
+    installed_pool().map(|p| f(&p))
+}
+
+#[inline(always)]
+#[expect(clippy::expect_used, reason = "a running Unit has its pool")]
+pub(super) fn with_pool<R>(f: impl FnOnce(&Pool) -> R) -> R {
+    with_installed_pool(f).expect("running Unit pool")
+}
+
 #[expect(clippy::expect_used, reason = "a running Unit has its pool")]
 pub fn pool() -> Arc<Pool> {
     installed_pool().expect("running Unit pool")
@@ -22,9 +41,11 @@ pub fn memory() -> Option<Arc<dyn SharedMemory>> {
 }
 
 fn pool_memory() -> Option<Arc<dyn SharedMemory>> {
-    let p = installed_pool()?;
-    (!p.stop.load(std::sync::atomic::Ordering::Acquire))
-        .then(|| p.memory.clone() as Arc<dyn SharedMemory>)
+    with_installed_pool(|p| {
+        (!p.stop.load(std::sync::atomic::Ordering::Acquire))
+            .then(|| p.memory.clone() as Arc<dyn SharedMemory>)
+    })
+    .flatten()
 }
 
 fn pool_heap() -> std::sync::Arc<crate::task_heap::Heap> {
@@ -47,7 +68,7 @@ fn pool_abandon_charged_call() {
     if let Some(unit) = unsafe { super::cur().as_ref() }
         && let Some(call) = unit.take_charged_call()
     {
-        call.abandon(&self::pool());
+        with_pool(|p| call.abandon(p));
     }
 }
 

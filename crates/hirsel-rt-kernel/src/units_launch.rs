@@ -3,8 +3,10 @@ use super::{
     *,
 };
 
-/// How long an idle worker spins before it parks.
-const IDLE_SPIN_NS: u64 = 5_000;
+/// How long an idle worker spins before it parks. Sized to catch immediate
+/// intra-process cross-Unit handoffs (~0.3–1.5 us) while avoiding excessive
+/// SMT PAUSE burn on idle hyperthread siblings.
+const IDLE_SPIN_NS: u64 = 2_000;
 static NEXT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub(super) struct Installation;
@@ -726,9 +728,9 @@ fn new_pool_with(
         ),
         helpers: Helpers::default(),
         memory: Arc::new(Memory::try_new(plan).map_err(|s| s.name().to_owned())?),
-        searching: AtomicUsize::new(0),
+        searching: CachePadded(AtomicUsize::new(0)),
         idle: Mutex::new(Vec::with_capacity(w)),
-        nsleep: AtomicUsize::new(0),
+        nsleep: CachePadded(AtomicUsize::new(0)),
         handed: (0..w).map(|_| AtomicBool::new(false)).collect(),
         workers,
         slots,
@@ -746,31 +748,50 @@ fn pool_done(p: &Pool) -> bool {
 
 #[inline(always)]
 fn idle_search(p: &Pool, ix: usize) -> Option<UnitPointer<Unit>> {
+    // Poll ready slot completions once before spinning so an already-posted
+    // CQE is claimed immediately without burning PAUSE iterations.
+    check_slot(p, ix);
+    if p.work.queued(Ordering::Relaxed) > 0
+        && let Some(u) = find(p, ix)
+    {
+        return Some(u);
+    }
     let t0 = now();
     let mut i = 0u32;
     loop {
-        if p.work.queued(Ordering::SeqCst) > 0
+        if p.work.queued(Ordering::Relaxed) > 0
             && let Some(u) = find(p, ix)
         {
             return Some(u);
         }
         i = i.wrapping_add(1);
-        if i % 64 == 0 {
+        if i & 15 == 0 {
             if now() - t0 > p.spin_ns
                 || p.stop.load(Ordering::Relaxed)
                 || crate::run_stop::is_ended()
             {
                 return None;
             }
-            check_slot(p, ix);
+            if i & 63 == 0 {
+                check_slot(p, ix);
+            }
         }
         std::hint::spin_loop();
+    }
+}
+
+struct ClearPoolTls;
+impl Drop for ClearPoolTls {
+    fn drop(&mut self) {
+        crate::worker_tls::set_pool_here(std::ptr::null());
     }
 }
 
 /// Run slot `ix` on this thread until the pool stops.
 fn run_slot(p: &Pool, ix: usize, initially_handed: bool) {
     crate::worker_tls::set_worker_ix_here(ix);
+    crate::worker_tls::set_pool_here(std::ptr::from_ref(p).cast());
+    let _clear_pool = ClearPoolTls;
     let mut host: *mut u8 = std::ptr::null_mut();
     // A wake or lazy spawn handed this worker the search role (already counted).
     let mut handed = initially_handed;

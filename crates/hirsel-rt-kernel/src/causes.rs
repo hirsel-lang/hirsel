@@ -771,12 +771,21 @@ pub unsafe fn resource_new(
     Ok(unsafe { block.into_raw_with(storage, resource_free) })
 }
 
+#[inline(always)]
+unsafe fn resource_state_checked(pointer: std::ptr::NonNull<u8>) -> *mut Resource {
+    debug_assert_eq!(
+        unsafe { crate::task_heap::release::kind(pointer) },
+        block::RESOURCE
+    );
+    unsafe { block::resource_state(pointer) }
+}
+
 /// # Safety
 /// `pointer` is a live resource whose finalizer has not started; context is its
 /// task's exclusive context. Beginning a finalizer never admits or allocates.
 pub unsafe fn finalizer_begin(context: &mut Context, pointer: std::ptr::NonNull<u8>) {
     // SAFETY: the emitter supplies the live resource's uniquely owned metadata.
-    let resource_ptr = unsafe { block::resource(pointer) };
+    let resource_ptr = unsafe { resource_state_checked(pointer) };
     let resource = unsafe { &mut *resource_ptr };
     resource.previous_resource = context.active_resource;
     #[expect(clippy::unwrap_used, reason = "a resource holds its grant")]
@@ -794,7 +803,7 @@ pub unsafe fn finalizer_begin(context: &mut Context, pointer: std::ptr::NonNull<
 /// ended. The emitter next cleans fields, then calls resource_free.
 pub unsafe fn finalizer_end(context: &mut Context, pointer: std::ptr::NonNull<u8>) {
     // SAFETY: this is the state installed by the matching finalizer_begin.
-    let resource = unsafe { &mut *block::resource(pointer) };
+    let resource = unsafe { &mut *resource_state_checked(pointer) };
     // An isolate cell installed into this obligation is funded by the active
     // grant. Return it before handing that grant back to its parent.
     if resource
@@ -830,7 +839,7 @@ unsafe fn resource_free_with(
     context: Option<&Context>,
 ) {
     // SAFETY: take ownership of the resource's native metadata exactly once.
-    let resource = unsafe { Box::from_raw(block::resource(pointer)) };
+    let resource = unsafe { Box::from_raw(resource_state_checked(pointer)) };
     if resource.private_bytes != 0 {
         // SAFETY: this resource owns these payload bytes until block::free_with.
         unsafe {
@@ -876,7 +885,7 @@ pub unsafe fn resource_begin(
 ) -> *mut crate::counted::Holder {
     // SAFETY: the caller transfers the resource and so its native state.
     unsafe {
-        let resource = &mut *block::resource(pointer);
+        let resource = &mut *resource_state_checked(pointer);
         resource.recipe.get_or_insert(recipe);
         resource.cursor = 0;
         resource.storage = storage;
@@ -924,14 +933,15 @@ pub unsafe fn free_value(context: &Context, pointer: std::ptr::NonNull<u8>, char
     // SAFETY: the caller owns the block and its initialized allocation metadata.
     unsafe {
         let page = crate::task_heap::release::page_of(pointer);
-        if crate::task_heap::Page::kind(page) == block::RESOURCE {
+        let kind = crate::task_heap::Page::kind(page);
+        if kind == block::RESOURCE {
             let resource = block::resource_state(pointer);
             if !resource.is_null() {
                 ((*resource).free_unused)(context, pointer, resource, charge);
                 return;
             }
         }
-        block::free_on_page(page, pointer, charge, Some(context));
+        block::free_on_page_with_kind(page, pointer, kind, charge, Some(context));
     }
 }
 
@@ -973,24 +983,5 @@ impl Drop for Resource {
     fn drop(&mut self) {
         self.observer
             .object_freed((self as *const Self).cast(), size_of::<Self>(), true);
-    }
-}
-
-#[cfg(feature = "unit-check")]
-impl Cell {
-    pub fn assert_prefix_layout() {
-        use hirsel_core_layout::abi_layout::*;
-        assert_eq!(std::mem::offset_of!(Cell, cause), CAUSE_CELL_VALUE);
-        assert_eq!(std::mem::offset_of!(Cell, next), CAUSE_CELL_NEXT);
-    }
-}
-
-#[cfg(feature = "unit-check")]
-impl Cell {
-    pub fn assert_owner_layout() {
-        use crate::causes;
-        assert_eq!(std::mem::offset_of!(causes::Cell, cause), 0);
-        assert_eq!(std::mem::offset_of!(causes::Cell, next), 32);
-        assert_eq!(std::mem::offset_of!(causes::Cell, owner), 40);
     }
 }

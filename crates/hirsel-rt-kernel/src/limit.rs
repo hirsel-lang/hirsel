@@ -260,6 +260,14 @@ impl crate::funding::Operations for Scheduler {
     fn poll_after_refund(&self) {
         crate::tasks::poll_after_refund();
     }
+    unsafe fn record_refund_with_task(&self, task: *mut (), owner: u64, amount: u64) {
+        // SAFETY: caller guarantees `task` is null or the active `tasks::Task`.
+        unsafe { crate::tasks::record_refund_with_task(task, owner, amount) };
+    }
+    unsafe fn poll_after_refund_with_task(&self, task: *mut ()) {
+        // SAFETY: caller guarantees `task` is null or the active `tasks::Task`.
+        unsafe { crate::tasks::poll_after_refund_with_task(task) };
+    }
     #[cfg(feature = "record")]
     fn before_commit(&self) {
         crate::tasks::before_commit();

@@ -8,6 +8,19 @@ use std::{
     sync::atomic::{AtomicPtr, Ordering},
 };
 
+/// 64-byte cache-line isolation wrapper for contended atomics and foreign-written
+/// return queues, eliminating cross-core false sharing with custodian-hot fields.
+#[repr(C, align(64))]
+pub(crate) struct CachePadded<T>(pub(crate) T);
+
+impl<T> std::ops::Deref for CachePadded<T> {
+    type Target = T;
+    #[inline(always)]
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
 const CLOSED: usize = 1;
 
 /// # Safety

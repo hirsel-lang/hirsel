@@ -126,9 +126,24 @@ pub unsafe fn release_page(
     payload: NonNull<u8>,
     owns_heap: impl FnOnce(&Arc<Heap>) -> bool,
 ) {
+    // SAFETY: the outstanding slot pins its immutable kind.
+    let kind = unsafe { Page::kind(page) };
+    // SAFETY: forwarded caller contract with the page's exact kind.
+    unsafe { release_page_with_kind(page, payload, kind, owns_heap) };
+}
+
+/// # Safety
+/// As [`release_page`], with `kind == Page::kind(page)` already loaded.
+#[inline(always)]
+pub unsafe fn release_page_with_kind(
+    page: PagePointer,
+    payload: NonNull<u8>,
+    kind: u8,
+    owns_heap: impl FnOnce(&Arc<Heap>) -> bool,
+) {
     // SAFETY: the outstanding slot pins the page through publication.
     let header = unsafe { page.as_ref() };
-    if unsafe { Page::kind(page) } == abi_layout::NATIVE_PRIVATE_BYTES {
+    if kind == abi_layout::NATIVE_PRIVATE_BYTES {
         // SAFETY: this kind reserves an exact length word immediately before
         // its payload. The last owner still holds the whole slot exclusively.
         unsafe {
@@ -154,7 +169,7 @@ pub unsafe fn release_page(
     #[cfg(feature = "memcheck")]
     // SAFETY: the outstanding slot pins its immutable kind.
     unsafe {
-        allocation_check::freed(payload, Page::kind(page))
+        allocation_check::freed(payload, kind)
     };
     if owns_heap(heap) {
         // SAFETY: this context is the page's custodian and the heap is open.
@@ -240,6 +255,15 @@ pub(super) unsafe fn unlist(pages: &mut State, page: PagePointer) {
     }
 }
 
+/// Live-slot watch threshold for an unlisted spread page: the exact `live`
+/// value whose next release reaches `(bump - live) * stride >= native` (or
+/// `live == 0`), triggering `release_slow` to re-list the page for trimming.
+#[inline(always)]
+pub(super) fn watch_for_spread(bump: usize, stride: usize, native: usize) -> usize {
+    let needed = native.div_ceil(stride);
+    (bump.saturating_sub(needed) + 1).max(1)
+}
+
 /// Thread fresh slots onto an empty free list.
 /// # Safety
 /// The context custodian owns `pages` and `page`. The page has a free
@@ -264,6 +288,15 @@ pub(super) unsafe fn extend(heap: &Heap, pages: &mut State, page: PagePointer, c
                 }
             }
             slots.discarded = 0;
+            if class.fits_slab() {
+                let spread = &*page.as_ref().spread.get();
+                if spread.spread && spread.listed.is_none() {
+                    slots.watch = watch_for_spread(slots.bump, stride, native);
+                    if slots.bump.saturating_sub(slots.live + 1) * stride >= native {
+                        list(heap, pages, page);
+                    }
+                }
+            }
             return;
         }
         let start = region + slots.bump * stride;
@@ -282,7 +315,11 @@ pub(super) unsafe fn extend(heap: &Heap, pages: &mut State, page: PagePointer, c
                 spread.touched = end;
                 if end as usize > 2 * native {
                     spread.spread = true;
-                    slots.watch = (slots.bump / 8).max(1);
+                }
+            }
+            if spread.spread && spread.listed.is_none() {
+                slots.watch = watch_for_spread(slots.bump, stride, native);
+                if slots.bump.saturating_sub(slots.live + 1) * stride >= native {
                     list(heap, pages, page);
                 }
             }
@@ -303,12 +340,12 @@ fn overlaps(mask: u16, start: usize, stride: usize, native: usize) -> bool {
 /// Returns `0` when `trim_page` would discard nothing.
 /// # Safety
 /// The context custodian owns this live slab page.
-pub(super) unsafe fn discardable_bytes(page: PagePointer) -> usize {
+#[inline(always)]
+pub(super) unsafe fn discardable_bytes(page: PagePointer, native: usize) -> usize {
     // SAFETY: the context custodian owns the slots, class and spread record.
     unsafe {
         let class = Page::class(page);
         let slots = &*page.as_ref().slots.get();
-        let native = page_bytes();
         if slots.live != 0 && (slots.bump - slots.live) * class.stride < native {
             return 0;
         }
@@ -403,6 +440,8 @@ pub(super) unsafe fn trim_page(page: PagePointer) {
         spread.spread = spread.touched as usize > 2 * native;
         if !spread.spread {
             slots.watch = usize::from(!slots.head);
+        } else {
+            slots.watch = watch_for_spread(slots.bump, stride, native);
         }
     }
 }
@@ -479,6 +518,8 @@ unsafe fn release_slow(mut state: Local<'_>, page: PagePointer, payload: NonNull
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 cache.slabs.push(page);
+                heap.cached_slabs
+                    .store(cache.slabs.len(), Ordering::Relaxed);
                 cache.list_retaining(&page.as_ref().heap);
                 heap.pending.set(true);
             }

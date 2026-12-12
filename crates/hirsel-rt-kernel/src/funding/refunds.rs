@@ -128,7 +128,9 @@ impl Inbox {
         self.pending.load(Ordering::Acquire)
     }
     fn notify(&self) {
-        self.pending.store(true, Ordering::Release);
+        if !self.pending.load(Ordering::Relaxed) {
+            self.pending.store(true, Ordering::Release);
+        }
     }
     fn clear(&self) {
         self.pending.store(false, Ordering::Release);
@@ -318,30 +320,47 @@ impl Remote {
         }
     }
     pub(super) fn enqueue(&mut self, payer: Payer, bytes: u64, root: Option<Payer>) {
-        self.queue(payer, root);
-        let slot = payer.slot();
+        let queued_now = self.queue(payer, root);
+        let state = payer.slot().state();
         if bytes != 0 {
-            slot.state().pending.fetch_add(bytes, Ordering::Relaxed);
+            state.pending.set(state.pending.get().wrapping_add(bytes));
         } else {
-            slot.state().pending_zeros.fetch_add(1, Ordering::Relaxed);
+            state
+                .pending_zeros
+                .set(state.pending_zeros.get().wrapping_add(1));
         }
-        self.notify(payer, root);
+        if !queued_now || root.is_none() {
+            self.notify(payer, root);
+        } else {
+            let domain = payer.domain();
+            if !domain.pending.load(Ordering::Relaxed) {
+                domain.pending.store(true, Ordering::Release);
+            }
+        }
     }
 
     pub(super) fn enqueue_handover(&mut self, payer: Payer, unused: u64, root: Payer) {
-        self.queue(payer, Some(root));
+        let queued_now = self.queue(payer, Some(root));
         payer.slot().state().handover.set(Some(Handover {
             unused,
             settle: settle_handover,
         }));
-        self.notify(payer, Some(root));
+        if !queued_now {
+            self.notify(payer, Some(root));
+        } else {
+            let domain = payer.domain();
+            if !domain.pending.load(Ordering::Relaxed) {
+                domain.pending.store(true, Ordering::Release);
+            }
+        }
     }
 
-    fn queue(&mut self, payer: Payer, root: Option<Payer>) {
+    fn queue(&mut self, payer: Payer, root: Option<Payer>) -> bool {
         let slot = payer.slot();
-        if slot.state().pending.load(Ordering::Relaxed) == 0
-            && slot.state().handover.get().is_none()
-            && slot.state().pending_zeros.load(Ordering::Relaxed) == 0
+        let state = slot.state();
+        if state.pending.get() == 0
+            && state.handover.get().is_none()
+            && state.pending_zeros.get() == 0
         {
             let pointer = NonNull::from(slot);
             self.queued += 1;
@@ -349,9 +368,12 @@ impl Remote {
                 Self::push(root.0, pointer);
             } else {
                 // SAFETY: owner Unit owns this slot's unpublished list link.
-                unsafe { *slot.state().next_pending.get() = self.unassigned };
+                unsafe { *state.next_pending.get() = self.unassigned };
                 self.unassigned = Some(pointer);
             }
+            true
+        } else {
+            false
         }
     }
 
@@ -364,7 +386,10 @@ impl Remote {
                 inbox.notify();
             }
         }
-        payer.domain().pending.store(true, Ordering::Release);
+        let domain = payer.domain();
+        if !domain.pending.load(Ordering::Relaxed) {
+            domain.pending.store(true, Ordering::Release);
+        }
     }
     pub(super) fn route_unassigned(&mut self) {
         let mut head = self.unassigned.take();
@@ -413,7 +438,11 @@ impl Remote {
     /// provide cells (MEM-24).
     #[expect(clippy::unwrap_used, reason = "a headed queue has tail and inbox")]
     pub(super) fn unite(&mut self, winner: NonNull<Slot>, loser: NonNull<Slot>) {
-        crate::cell::rekey_limit(loser.as_ptr().addr(), winner.as_ptr().addr());
+        // SAFETY: `unite` runs on an expanded domain; both slots have initialized `SlotState`.
+        if unsafe { loser.as_ref().state_expanded().has_cells.replace(false) } {
+            unsafe { winner.as_ref().state_expanded().has_cells.set(true) };
+            crate::cell::rekey_limit(loser.as_ptr().addr(), winner.as_ptr().addr());
+        }
         self.follow(winner);
         // SAFETY: owner Unit owns both queues; the loser is no longer a root.
         unsafe {
@@ -750,14 +779,14 @@ impl Funding {
             })
             .ok_or("no limit record with that ordinal")?;
         if amount == 0 {
-            let pending_zeros = payer.slot().state().pending_zeros.load(Ordering::Relaxed);
+            let pending_zeros = payer.slot().state().pending_zeros.get();
             if pending_zeros >= f.zeros {
                 return Err("a zero refund for a limit with no zero pin");
             }
         } else {
             // SAFETY: the owning unit has exclusive custody of local balances.
             let outstanding = unsafe { (*payer.local()).outstanding };
-            let pending = payer.slot().state().pending.load(Ordering::Relaxed);
+            let pending = payer.slot().state().pending.get();
             if pending
                 .checked_add(amount)
                 .is_none_or(|sum| sum > outstanding)
@@ -856,8 +885,8 @@ impl Funding {
             if let Some(handover) = slot.state().handover.take() {
                 (handover.settle)(f, remote, payer, handover.unused);
             }
-            let bytes = slot.state().pending.swap(0, Ordering::Relaxed);
-            let zeros = slot.state().pending_zeros.swap(0, Ordering::Relaxed);
+            let bytes = slot.state().pending.replace(0);
+            let zeros = slot.state().pending_zeros.replace(0);
             if bytes != 0 {
                 f.refund(payer, bytes);
                 if retired {
@@ -886,6 +915,11 @@ impl Payer {
     pub fn address(self) -> usize {
         self.0.as_ptr().addr()
     }
+    /// Record that at least one withdrawable virtual cell is charged to this
+    /// slot, enabling `withdraw_limit`/`rekey_limit` lookups when it ends or unites.
+    pub fn mark_has_cells(self) {
+        self.slot().state().has_cells.set(true);
+    }
     /// Refund a run-owned charge that is freed before the run ends.
     pub fn refund_run_owned(self, bytes: u64) {
         self.domain().run_owned.fetch_sub(bytes, Ordering::Relaxed);
@@ -899,7 +933,10 @@ impl Funding {
     #[cold]
     pub(super) fn withdraw_cells(&mut self) -> bool {
         let payer = self.payer.get();
-        if !crate::cell::withdraw_limit(payer.address()) {
+        // SAFETY: `withdraw_cells` runs only while exiting a nested scope (expanded domain).
+        if !unsafe { payer.slot().state_expanded().has_cells.replace(false) }
+            || !crate::cell::withdraw_limit(payer.address())
+        {
             return false;
         }
         // SAFETY: the active context pins its canonical record exclusively.

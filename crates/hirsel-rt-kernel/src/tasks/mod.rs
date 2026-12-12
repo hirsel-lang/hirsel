@@ -40,7 +40,8 @@ pub use events::before_port_next_entry;
 pub use events::prof_current_task;
 pub use events::{arc_unobserved, before_commit, before_provider_entry, event, event_in};
 pub(crate) use events::{
-    before_commit_for, capacity_refused, event_committed, poll_after_refund, record_refund,
+    before_commit_for, capacity_refused, event_committed, latest_read_and_share, poll_after_refund,
+    poll_after_refund_with_task, record_refund, record_refund_with_task,
 };
 use events::{poll_event, record_event};
 #[cfg(feature = "prof")]

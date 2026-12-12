@@ -3,7 +3,7 @@ use crate::unit::ledger::{LedgerTake, Took, conn::ConnCore};
 use crate::units_lang::{self, LangUnit};
 
 /// An effective ledger take at the receiving domain's current position.
-pub(crate) struct UnitArrival(Took, usize);
+pub(crate) struct UnitArrival(Took, usize, Option<std::ptr::NonNull<ConnCore>>);
 
 impl UnitArrival {
     #[inline(always)]
@@ -11,6 +11,7 @@ impl UnitArrival {
         unit: &mut LangUnit,
         took: Took,
         id: usize,
+        inbox: Option<std::ptr::NonNull<ConnCore>>,
         #[cfg(feature = "record")] send_seq: u64,
     ) -> Self {
         // SAFETY: callers hold the unit commit and have just taken the arrival.
@@ -23,11 +24,11 @@ impl UnitArrival {
                 send_seq,
             )
         };
-        Self(took, id)
+        Self(took, id, inbox)
     }
 
-    pub(crate) fn into_parts(self) -> (Took, usize) {
-        (self.0, self.1)
+    pub(crate) fn into_parts(self) -> (Took, usize, Option<std::ptr::NonNull<ConnCore>>) {
+        (self.0, self.1, self.2)
     }
 
     /// Apply the takes through a last-release notice under the owner's commit.
@@ -40,6 +41,7 @@ impl UnitArrival {
                 unit,
                 took,
                 id,
+                None,
                 #[cfg(feature = "record")]
                 info.send_seq,
             );
@@ -59,6 +61,7 @@ impl UnitArrival {
                 unit,
                 Took::Item,
                 std::ptr::from_ref(conn).addr(),
+                Some(std::ptr::NonNull::from(conn)),
                 #[cfg(feature = "record")]
                 0,
             )
@@ -88,7 +91,7 @@ pub(crate) unsafe fn pump_unit(
     loop {
         #[cfg(feature = "record")]
         let took_replay = unsafe { units_lang::replay::take_one(u, directory) };
-        while let Some((took, id, info)) = u.ctx.take() {
+        while let Some(((took, id, info), inbox)) = u.ctx.take_for_pump() {
             #[cfg(not(feature = "record"))]
             let _ = info;
             unsafe {
@@ -96,6 +99,7 @@ pub(crate) unsafe fn pump_unit(
                     u,
                     took,
                     id,
+                    inbox,
                     #[cfg(feature = "record")]
                     info.send_seq,
                 );

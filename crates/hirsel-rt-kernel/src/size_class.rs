@@ -84,6 +84,18 @@ const DIRECT: [(u16, u8); DIRECT_WORDS + 1] = {
     table
 };
 
+/// Compact 1-byte-per-word bin lookup for the release allocation fast path
+/// (137 B = 3 cache lines vs 548 B for `DIRECT`), where `stride` is unused.
+const DIRECT_BIN: [u8; DIRECT_WORDS + 1] = {
+    let mut table = [0u8; DIRECT_WORDS + 1];
+    let mut words = 1;
+    while words <= DIRECT_WORDS {
+        table[words] = DIRECT[words].1;
+        words += 1;
+    }
+    table
+};
+
 // Direct classes fit a slab through DIRECT_MAX_BYTES plus the largest native prefix.
 const _: () = {
     let max_direct_stride = class_stride(DIRECT_MAX_BYTES + MAX_DIRECT_PREFIX, 8).unwrap();
@@ -176,6 +188,26 @@ impl Class {
         })
     }
 
+    /// Fast `(bin, payer_offset)` lookup for word-aligned slab allocations up to
+    /// `DIRECT_MAX_BYTES`, skipping `stride` computation when observation is off.
+    #[inline(always)]
+    pub fn direct_bin_offset(bytes: usize, align: usize, kind: u8) -> Option<(u8, i8)> {
+        if align > 8 || bytes > DIRECT_MAX_BYTES {
+            return None;
+        }
+        let prefix = own_prefix(kind) + PAYER_BYTES;
+        let total = bytes.max(1) + prefix;
+        let bin = if total <= KIB_PAYLOAD_SLOT {
+            DIRECT_BIN[(total + 7) >> 3]
+        } else {
+            let n = total - 1;
+            let group = n.ilog2();
+            let q = n >> (group - 2);
+            (9 + (group as usize - 6) * 4 + (q & 3)) as u8
+        };
+        Some((bin, -(prefix as i8)))
+    }
+
     #[inline(always)]
     const fn payer_offset(kind: u8) -> i8 {
         -((own_prefix(kind) + PAYER_BYTES) as i8)
@@ -229,6 +261,11 @@ mod tests {
                         assert_eq!(
                             direct.bin, rounded.bin,
                             "bin mismatch at bytes={bytes} kind={kind}"
+                        );
+                        assert_eq!(
+                            Class::direct_bin_offset(bytes, align, kind),
+                            Some((direct.bin, direct.payer_offset)),
+                            "direct_bin_offset mismatch at bytes={bytes} kind={kind}"
                         );
                         assert_eq!(direct.growable, rounded.growable);
                         assert_eq!(direct.slab, rounded.slab);

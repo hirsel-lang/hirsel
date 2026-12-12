@@ -706,6 +706,8 @@ impl RunPtr {
                 resumed = Resume::Fresh;
                 (*run).after_idle_park();
             }
+            let untied = crate::units::on_unit();
+            let spinning = crate::units::spin();
             loop {
                 if (*root).state == State::Ended || crate::run_stop::is_ended() {
                     break;
@@ -725,7 +727,6 @@ impl RunPtr {
                         let no_live_tapes = run.tape.is_none();
                         #[cfg(not(feature = "record"))]
                         let no_live_tapes = true;
-                        let untied = crate::units::on_unit();
                         let wait_for_net = !run.net.is_null()
                             && run.runnable.is_empty()
                             && no_live_tapes
@@ -743,7 +744,6 @@ impl RunPtr {
                         } else {
                             HostDeadline::poll_timeout(run.timers.deadline())
                         };
-                        let spinning = crate::units::spin();
                         let tied_trim_due =
                             if wait_for_net && !untied && !spinning && poll != Some(0) {
                                 stop::prepare_park_trim(root)

@@ -16,7 +16,7 @@ use crate::extent as slabs;
 
 use crate::block::own_prefix;
 use crate::funding::Payer;
-use crate::returns::{Inbox, Queue};
+use crate::returns::{CachePadded, Inbox, Queue};
 use crate::size_class::{Class, SLAB_BINS};
 use dedicated::DedicatedCache;
 use hirsel_core_layout::abi_layout;
@@ -107,16 +107,20 @@ fn dedicated_page(payload: NonNull<u8>) -> PagePointer {
         .0
 }
 
+/// Custodian-hot slab header fields sit together in the leading cache lines,
+/// while `returned` (written via CAS by foreign workers during cross-Unit frees)
+/// is isolated on its own 64-byte cache line to eliminate false sharing.
+#[repr(C)]
 pub struct Page {
-    heap: Arc<Heap>,
-    returned: Inbox<Page>,
-    backing: Backing,
-    dedicated_payer: UnsafeCell<MaybeUninit<Payer>>,
-    payer_delta: UnsafeCell<usize>,
-    class: UnsafeCell<Class>,
     slots: std::cell::UnsafeCell<Slots>,
+    class: UnsafeCell<Class>,
+    payer_delta: UnsafeCell<usize>,
+    heap: Arc<Heap>,
     // Survives class changes: it describes the mapping's resident pages.
     spread: std::cell::UnsafeCell<Spread>,
+    dedicated_payer: UnsafeCell<MaybeUninit<Payer>>,
+    backing: Backing,
+    returned: CachePadded<Inbox<Page>>,
 }
 
 #[derive(Default)]
@@ -137,20 +141,21 @@ use crate::host::page_backing::Backing;
 /// the frontier reaches `limit`.
 /// A release that leaves `watch` or fewer live slots takes the slow path,
 /// where a spread page is trimmed or listed for trimming.
+#[repr(C)]
 struct Slots {
-    first: NonNull<u8>,
-    limit: usize,
-    bump: usize,
-    live: usize,
     free: *mut u8,
-    discarded: u16,
+    live: usize,
+    limit: usize,
     watch: usize,
-    #[cfg(feature = "memcheck")]
-    checked_bytes: usize,
-    /// Whether this page is first in its class's current list.
-    head: bool,
+    bump: usize,
+    first: NonNull<u8>,
     previous: Option<PagePointer>,
     next: Option<PagePointer>,
+    #[cfg(feature = "memcheck")]
+    checked_bytes: usize,
+    discarded: u16,
+    /// Whether this page is first in its class's current list.
+    head: bool,
 }
 
 impl Page {
@@ -195,76 +200,6 @@ impl Page {
         // SAFETY: a live slot keeps its native kind.
         unsafe { (*page.as_ref().class.get()).kind }
     }
-
-    fn new(heap: &Arc<Heap>, class: Class, dedicated_payer: Option<Payer>) -> PagePointer {
-        if returns::orphaned_pending() {
-            returns::purge();
-        }
-        let slab = class.fits_slab();
-        let (backing, start) = if slab {
-            let (allocation, start) = slabs::allocate_slab(heap.shard);
-            (Backing::Slab(allocation), start)
-        } else {
-            let headroom = if own_prefix(class.kind) == 0 { 0 } else { SLAB };
-            // SAFETY: a dedicated class has a positive stride and its payload
-            // starts after either zero or one slab of headroom.
-            let (extent, start) = unsafe {
-                slabs::Extent::allocate(heap.shard, class.stride, class.align.max(SLAB), headroom)
-            };
-            (Backing::Dedicated(extent), start)
-        };
-        Self::with_backing(heap, class, dedicated_payer, backing, start)
-    }
-
-    unsafe fn destroy(page: PagePointer) {
-        // SAFETY: the caller owns the unreachable page.
-        unsafe { Self::destroy_with(page, false) };
-    }
-
-    unsafe fn dispose(page: PagePointer) {
-        // SAFETY: the caller owns the unreachable page.
-        unsafe { Self::destroy_with(page, true) };
-    }
-
-    unsafe fn destroy_with(page: PagePointer, dispose: bool) {
-        // SAFETY: no live slots or queues reference this page. Move its fields
-        // out before dropping the owner and unmapping the payload.
-        let page = unsafe {
-            let first = (*page.as_ref().slots.get()).first;
-            if first.addr().get() & (SLAB - 1) == 0 {
-                dedicated_index(first)
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .as_mut()
-                    .and_then(|index| index.remove(&first.addr().get()));
-                *Box::from_raw(page.as_ptr())
-            } else {
-                page.as_ptr().read()
-            }
-        };
-        if dispose {
-            match page.backing {
-                Backing::Slab(slab) => {
-                    if let Some(memory) = crate::extent::stock() {
-                        memory.dispose_slab(slab);
-                    } else {
-                        slab.dispose().unwrap_or_else(|_| {
-                            crate::run_stop::raise(crate::run_stop::Stop::from_static(
-                                b"HostMemory",
-                            ))
-                        });
-                    }
-                }
-                #[expect(clippy::unreachable, reason = "only slabs are disposed here")]
-                _ => unreachable!("only slabs are disposed here"),
-            }
-        } else if let Some(memory) = crate::extent::stock() {
-            page.backing.return_to(memory.as_ref());
-        } else {
-            drop(page.backing);
-        }
-        drop(page.heap);
-    }
 }
 
 /// A serial dispatcher owns the local lists. Foreign workers may publish a
@@ -275,26 +210,31 @@ pub trait Observation: Sync {
     fn freed(&self, pointer: NonNull<u8>, bytes: usize);
 }
 
+#[repr(C)]
 pub struct Heap {
+    // Either EMPTY_HEADS or the start of this heap's State allocation.
+    heads: Cell<NonNull<Heads>>,
+    raw_storage: Option<std::sync::Weak<dyn crate::custody::Ledger>>,
+    /// `State::listed` has slabs to trim, or `cached_slabs != 0`.
+    pending: Cell<bool>,
+    /// Discardable bytes this heap currently reserves in `DEFERRED_TRIM_BYTES`.
+    deferred_trim: Cell<usize>,
+    /// Monotonic deadline (ns) after which a parked custodian must trim.
+    deferred_trim_due: Cell<Option<u64>>,
+    shard: usize,
+    // An idle worker can purge detached stock while the task runs.
+    cache: OnceLock<Box<Mutex<PageCache>>>,
+    /// Lock-free count of detached slabs in `cache.slabs` (always 0 when pool stock is active).
+    cached_slabs: AtomicUsize,
     #[cfg(any(
         feature = "prof",
         feature = "unit-check",
         feature = "charge-observation"
     ))]
     observation: &'static dyn Observation,
-    raw_storage: Option<std::sync::Weak<dyn crate::custody::Ledger>>,
-    shard: usize,
-    returned: Queue<Page>,
-    // An idle worker can purge detached stock while the task runs.
-    cache: OnceLock<Box<Mutex<PageCache>>>,
-    /// `State::listed` has slabs to trim.
-    pending: Cell<bool>,
-    /// Discardable bytes this heap currently reserves in `DEFERRED_TRIM_BYTES`.
-    deferred_trim: Cell<usize>,
-    /// Monotonic deadline (ns) after which a parked custodian must trim.
-    deferred_trim_due: Cell<Option<u64>>,
-    // Either EMPTY_HEADS or the start of this heap's State allocation.
-    heads: Cell<NonNull<Heads>>,
+    /// Isolated on its own 64-byte cache line so foreign cross-Unit frees
+    /// publishing returned pages never invalidate custodian-hot `heads`/`raw_storage`.
+    returned: CachePadded<Queue<Page>>,
 }
 impl Heap {
     pub fn new(
@@ -302,20 +242,21 @@ impl Heap {
         _observation: &'static dyn Observation,
     ) -> Self {
         Self {
+            heads: Cell::new(empty_heads()),
             raw_storage,
+            pending: Cell::new(false),
+            deferred_trim: Cell::new(0),
+            deferred_trim_due: Cell::new(None),
+            shard: crate::shards::next_shard(),
+            cache: OnceLock::new(),
+            cached_slabs: AtomicUsize::new(0),
             #[cfg(any(
                 feature = "prof",
                 feature = "unit-check",
                 feature = "charge-observation"
             ))]
             observation: _observation,
-            shard: crate::shards::next_shard(),
-            returned: Queue::new(),
-            cache: OnceLock::new(),
-            pending: Cell::new(false),
-            deferred_trim: Cell::new(0),
-            deferred_trim_due: Cell::new(None),
-            heads: Cell::new(empty_heads()),
+            returned: CachePadded(Queue::new()),
         }
     }
 }
@@ -345,10 +286,21 @@ struct Local<'a>(&'a Heap);
 
 impl Local<'_> {
     #[inline(always)]
-    fn head(&self, class: Class) -> Option<PagePointer> {
+    fn head_at(&self, kind: u8, bin: u8) -> Option<PagePointer> {
         // SAFETY: the context custodian owns the private heads, or reads the sentinel.
         let heads = unsafe { self.0.heads.get().as_ref() };
-        heads[usize::from(class.kind)][usize::from(class.bin)]
+        heads[usize::from(kind)][usize::from(bin)]
+    }
+
+    #[cfg(any(
+        feature = "prof",
+        feature = "unit-check",
+        feature = "charge-observation",
+        feature = "memcheck"
+    ))]
+    #[inline(always)]
+    fn head(&self, class: Class) -> Option<PagePointer> {
+        self.head_at(class.kind, class.bin)
     }
 
     fn pages(&mut self) -> Option<&mut State> {
@@ -722,29 +674,71 @@ impl Heap {
         kind: u8,
         growable: bool,
     ) -> NonNull<u8> {
-        // Keep heap creation and allocation misses out of the hit path.
-        let Some(class) = Class::direct(bytes, align, kind, growable) else {
-            // SAFETY: the custodian owns the open heap.
-            return unsafe { Self::allocate_slow(heap, payer, bytes, align, kind, growable) };
-        };
-        let state = Local(heap);
-        // SAFETY: this heap owns its queues. A matching head can hand out
-        // a free slot and may stay linked when full until the list next moves.
-        // Direct classes cover word-aligned payloads up to 16 KiB and always fit a slab.
-        unsafe {
-            if let Some(page) = state.head(class)
-                && (*page.as_ref().class.get()).align == class.align
-            {
-                let slots = &*page.as_ref().slots.get();
-                if !slots.free.is_null() {
-                    let pointer = Self::take(page, payer, class, bytes);
-                    return finish_allocation(heap, pointer, class);
+        #[cfg(not(any(
+            feature = "prof",
+            feature = "unit-check",
+            feature = "charge-observation",
+            feature = "memcheck"
+        )))]
+        {
+            // Keep heap creation, stride calculation, and allocation misses out of the hit path.
+            let Some((bin, payer_offset)) = Class::direct_bin_offset(bytes, align, kind) else {
+                // SAFETY: the custodian owns the open heap.
+                return unsafe { Self::allocate_slow(heap, payer, bytes, align, kind, growable) };
+            };
+            let state = Local(heap);
+            // SAFETY: this heap owns its queues. Direct classes are word-aligned (align == 8)
+            // and always fit a slab.
+            unsafe {
+                if let Some(page) = state.head_at(kind, bin)
+                    && (*page.as_ref().class.get()).align == 8
+                {
+                    let slots = &mut *page.as_ref().slots.get();
+                    if !slots.free.is_null() {
+                        let free = NonNull::new_unchecked(slots.free);
+                        slots.free = free.cast::<*mut u8>().read();
+                        Page::payer_tag(free, payer_offset).write(payer);
+                        slots.live += 1;
+                        return free;
+                    }
+                    if slots.live < slots.limit && !heap.returned.pending() {
+                        return Self::extend_take(state, page, payer, bytes);
+                    }
                 }
-                if slots.live < slots.limit && !heap.returned.pending() {
-                    return Self::extend_take(state, page, payer, bytes);
-                }
+                Self::allocate_slow(heap, payer, bytes, align, kind, growable)
             }
-            Self::allocate_slow(heap, payer, bytes, align, kind, growable)
+        }
+        #[cfg(any(
+            feature = "prof",
+            feature = "unit-check",
+            feature = "charge-observation",
+            feature = "memcheck"
+        ))]
+        {
+            // Keep heap creation and allocation misses out of the hit path.
+            let Some(class) = Class::direct(bytes, align, kind, growable) else {
+                // SAFETY: the custodian owns the open heap.
+                return unsafe { Self::allocate_slow(heap, payer, bytes, align, kind, growable) };
+            };
+            let state = Local(heap);
+            // SAFETY: this heap owns its queues. A matching head can hand out
+            // a free slot and may stay linked when full until the list next moves.
+            // Direct classes cover word-aligned payloads up to 16 KiB and always fit a slab.
+            unsafe {
+                if let Some(page) = state.head(class)
+                    && (*page.as_ref().class.get()).align == class.align
+                {
+                    let slots = &*page.as_ref().slots.get();
+                    if !slots.free.is_null() {
+                        let pointer = Self::take(page, payer, class, bytes);
+                        return finish_allocation(heap, pointer, class);
+                    }
+                    if slots.live < slots.limit && !heap.returned.pending() {
+                        return Self::extend_take(state, page, payer, bytes);
+                    }
+                }
+                Self::allocate_slow(heap, payer, bytes, align, kind, growable)
+            }
         }
     }
 
@@ -832,7 +826,12 @@ impl Heap {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if slab {
-                    cache.slabs.pop()
+                    let page = cache.slabs.pop();
+                    if page.is_some() {
+                        heap.cached_slabs
+                            .store(cache.slabs.len(), Ordering::Relaxed);
+                    }
+                    page
                 } else {
                     cache.dedicated.take(class)
                 }
@@ -913,6 +912,7 @@ impl Heap {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner),
             );
+            self.cached_slabs.store(0, Ordering::Relaxed);
             if cache.listed {
                 // An idle worker may have taken the entry already.
                 let mut heaps = RETAINING

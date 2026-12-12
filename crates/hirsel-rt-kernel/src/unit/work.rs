@@ -27,6 +27,8 @@ pub enum Queue {
     Stolen,
 }
 
+use crate::returns::CachePadded;
+
 pub struct WorkQueues<T> {
     locals: Vec<Mutex<VecDeque<UnitPointer<T>>>>,
     /// Approximate count of units queued on each worker's local queue, used as
@@ -37,7 +39,9 @@ pub struct WorkQueues<T> {
     lifo_at: Vec<AtomicU64>,
     lifo_runs: Vec<AtomicU32>,
     injector: Mutex<VecDeque<UnitPointer<T>>>,
-    queued: AtomicUsize,
+    /// Isolated on its own cache line so `idle_search`'s spin-loop loads never
+    /// false-share with `injector` lock traffic.
+    queued: CachePadded<AtomicUsize>,
 }
 
 const LIFO_RUNS: u32 = 3;
@@ -59,7 +63,7 @@ impl<T> WorkQueues<T> {
             lifo_at: (0..workers).map(|_| AtomicU64::new(0)).collect(),
             lifo_runs: (0..workers).map(|_| AtomicU32::new(0)).collect(),
             injector: Mutex::new(VecDeque::new()),
-            queued: AtomicUsize::new(0),
+            queued: CachePadded(AtomicUsize::new(0)),
         }
     }
 

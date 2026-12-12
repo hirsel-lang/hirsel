@@ -361,6 +361,7 @@ impl Cells {
             .entry(payer.address())
             .or_default()
             .push((address, std::ptr::from_ref(cells) as usize));
+        payer.mark_has_cells();
         WITHDRAWABLE.fetch_add(1, Ordering::Relaxed);
         Ok((
             cells,

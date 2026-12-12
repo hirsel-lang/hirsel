@@ -192,7 +192,7 @@ pub unsafe extern "C" fn hirsel_core_private_resource_alloc(
     let allocation = unsafe { hirsel_core_resource_alloc(context, bytes, align, storage, grant) };
     if let Some(pointer) = NonNull::new(allocation.pointer) {
         // SAFETY: the freshly admitted resource has not been published.
-        unsafe { (*crate::block::resource(pointer)).private_bytes = bytes };
+        unsafe { (*crate::block::resource_state(pointer)).private_bytes = bytes };
     }
     allocation
 }

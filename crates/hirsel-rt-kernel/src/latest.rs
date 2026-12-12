@@ -125,8 +125,7 @@ pub unsafe extern "C" fn hirsel_core_latest_read(latest: *mut Latest) -> *mut u8
     unsafe {
         tasks::before_commit();
         let node = NonNull::new_unchecked((*latest).root);
-        tasks::event(tasks::LATEST_READ, (*latest).id, 0);
-        counted::share(node, true);
+        tasks::latest_read_and_share((*latest).id, node);
         node.as_ptr()
     }
 }

@@ -131,11 +131,108 @@ pub(crate) fn record_refund(owner: u64, bytes: u64) {
     }
 }
 
+/// # Safety
+/// `task` is null or the currently executing `Task` pointer.
+#[inline(always)]
+pub(crate) unsafe fn record_refund_with_task(task: *mut (), owner: u64, bytes: u64) {
+    let task: *mut Task = if task.is_null() {
+        crate::tasks::current_task()
+    } else {
+        task.cast()
+    };
+    if !task.is_null() {
+        // SAFETY: the running task pins the scheduler. Recording cannot switch.
+        unsafe { record_event(task, REFUND, owner, bytes) };
+    }
+}
+
 pub(crate) fn poll_after_refund() {
     let task = crate::tasks::current_task();
     if !task.is_null() {
         // SAFETY: the running task pins its scheduler; the refund is published.
-        unsafe { poll_event(task, REFUND, 0) };
+        unsafe { poll_event_nonpoll(task) };
+    }
+}
+
+/// # Safety
+/// `task` is null or the currently executing `Task` pointer.
+#[inline(always)]
+pub(crate) unsafe fn poll_after_refund_with_task(task: *mut ()) {
+    let task: *mut Task = if task.is_null() {
+        crate::tasks::current_task()
+    } else {
+        task.cast()
+    };
+    if !task.is_null() {
+        // SAFETY: the running task pins its scheduler; the refund is published.
+        unsafe { poll_event_nonpoll(task) };
+    }
+}
+
+/// Fused `LATEST_READ` + `ARC_SHARE` fast path for `hirsel_core_latest_read`:
+/// avoids duplicate `current_task()` TLS lookups, duplicate `current.drain()`,
+/// and redundant `is_poll` checks while preserving exact event ordering under
+/// recording and provider hooks.
+/// # Safety
+/// The caller holds a live `Latest` handle pinning `node` through this share.
+#[inline(always)]
+pub(crate) unsafe fn latest_read_and_share(id: u64, node: NonNull<u8>) {
+    let task = crate::tasks::current_task();
+    if task.is_null() {
+        // SAFETY: a live holder keeps the initialized count word alive.
+        unsafe {
+            let count = &mut *node.cast::<u64>().as_ptr();
+            *count = count
+                .checked_add(1)
+                .unwrap_or_else(|| crate::run_stop::stop_static(b"CountOverflow"));
+        }
+        return;
+    }
+    // SAFETY: `task` is the running task, pinning its context and scheduler.
+    unsafe {
+        #[cfg(feature = "record")]
+        {
+            record_event(task, LATEST_READ, id, 0);
+            let count = &mut *node.cast::<u64>().as_ptr();
+            *count = count
+                .checked_add(1)
+                .unwrap_or_else(|| crate::run_stop::stop_static(b"CountOverflow"));
+            record_event(task, ARC_SHARE, 0, *count);
+            poll_event_nonpoll(task);
+        }
+        #[cfg(not(feature = "record"))]
+        {
+            (*(*task).running.context).current.drain();
+            let run = NonNull::new_unchecked((*task).run).as_ref();
+            let count = &mut *node.cast::<u64>().as_ptr();
+            let next = count
+                .checked_add(1)
+                .unwrap_or_else(|| crate::run_stop::stop_static(b"CountOverflow"));
+            if let Some(event) = run.provider.event {
+                event(
+                    run.provider.state,
+                    Event {
+                        kind: LATEST_READ,
+                        task: (*task).running.id,
+                        object: id,
+                        value: 0,
+                    },
+                );
+                *count = next;
+                event(
+                    run.provider.state,
+                    Event {
+                        kind: ARC_SHARE,
+                        task: (*task).running.id,
+                        object: 0,
+                        value: next,
+                    },
+                );
+            } else {
+                *count = next;
+            }
+            poll_event_nonpoll(task);
+        }
     }
 }
 
@@ -161,10 +258,10 @@ pub unsafe fn event_in(context: *const Context, kind: u8, object: u64, value: u6
     // SAFETY: the emitted gate proves the word is this running task.
     unsafe { event_for((*context).events as *mut Task, kind, object, value) }
 }
-/// The one trigger for the spec's no-effect poll family. Record the result
-/// before scheduling; never observe cancellation or change that result here.
+/// The net/readiness portion of [`poll_event`], for events statically known
+/// not to belong to the poll family (such as `REFUND` and `ARC_SHARE`).
 #[inline(always)]
-pub(super) unsafe fn poll_event(task: *mut Task, kind: u8, value: u64) {
+pub(super) unsafe fn poll_event_nonpoll(task: *mut Task) {
     // SAFETY: this synchronous poll only queues tokens, never invokes task callbacks.
     unsafe {
         let run = (*task).run;
@@ -189,6 +286,14 @@ pub(super) unsafe fn poll_event(task: *mut Task, kind: u8, value: u64) {
             }
         }
     }
+}
+
+/// The one trigger for the spec's no-effect poll family. Record the result
+/// before scheduling; never observe cancellation or change that result here.
+#[inline(always)]
+pub(super) unsafe fn poll_event(task: *mut Task, kind: u8, value: u64) {
+    // SAFETY: forwarded caller contract.
+    unsafe { poll_event_nonpoll(task) };
     if hirsel_core_layout::event::is_poll(kind, value) {
         // SAFETY: the active task exclusively owns its counter and event turn.
         unsafe {

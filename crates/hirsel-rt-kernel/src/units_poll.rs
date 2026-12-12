@@ -294,11 +294,13 @@ pub(super) fn has_ready() -> bool {
 /// the slot this unit runs on, so each scheduler turn takes it here first
 /// rather than going dry, parking and resuming for readiness already there.
 pub(super) fn take_ready(each: &mut dyn FnMut(u64, Ready)) {
-    let p = pool();
     let (ix, unit_ptr, _) = crate::worker_tls::unit_turn_snapshot();
-    if ix < p.w {
-        check_slot(&p, ix);
-    }
+    let ready_scratch_bytes = with_pool(|p| {
+        if ix < p.w {
+            check_slot(p, ix);
+        }
+        p.plan.ready_scratch_bytes
+    });
     // SAFETY: called by the running unit's scheduler.
     let u = unsafe { &*unit_ptr.cast::<Unit>() };
     let Some(ext) = u.installed_extensions() else {
@@ -320,7 +322,7 @@ pub(super) fn take_ready(each: &mut dyn FnMut(u64, Ready)) {
     for (id, flags) in batch.drain(..) {
         each(id, flags);
     }
-    if batch.capacity() <= p.plan.ready_scratch_bytes / size_of::<(u64, Ready)>() {
+    if batch.capacity() <= ready_scratch_bytes / size_of::<(u64, Ready)>() {
         ext.arrivals
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

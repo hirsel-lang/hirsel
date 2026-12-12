@@ -641,6 +641,13 @@ impl UnitCtx {
     /// into the language pump, its hot caller; `release_take` is cold.
     #[inline(always)]
     pub fn take(&mut self) -> Option<LedgerTake> {
+        self.take_for_pump().map(|(take, _)| take)
+    }
+
+    /// As [`Self::take`], also returning the live guest inbox handle directly
+    /// for `Took::Item` so `pump_unit` avoids probing `other_connections`.
+    #[inline(always)]
+    pub fn take_for_pump(&mut self) -> Option<(LedgerTake, Option<NonNull<ConnCore>>)> {
         #[cfg(any(
             feature = "unit-check",
             feature = "testing",
@@ -677,9 +684,14 @@ impl UnitCtx {
                 // SAFETY: as in `intake_one`.
                 let core = unsafe { &*c };
                 core.side().taken.push_back(core, item);
-                Some((Took::Item, c.addr(), info))
+                let inbox = core.has_guest_inbox().then(|| NonNull::from(core));
+                debug_assert_eq!(
+                    inbox.map(|p| p.addr().get()),
+                    self.inbox_handle(c.addr()).map(|p| p.addr().get())
+                );
+                Some(((Took::Item, c.addr(), info), inbox))
             }
-            Err(notice) => Some(self.take_notice(notice)),
+            Err(notice) => Some((self.take_notice(notice), None)),
         }
     }
 
