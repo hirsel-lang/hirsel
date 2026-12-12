@@ -46,13 +46,22 @@ fn rows_allowance_keeps_the_v211_refusal_reserve() {
                 .admit(stream(0), 0, 0, 30000, &0u32.to_le_bytes()),
             Admission::Forward
         ));
-        assert!(peer.send(Frame::Batch(1, Server::Holder, 0, groups, done, vec![])));
+        assert!(peer.send(Frame::Batch(
+            1,
+            Server::Holder,
+            0,
+            groups,
+            done,
+            vec![],
+            vec![],
+            None
+        )));
         rx.try_recv().unwrap()
     }
-    // The row allowance is 262,144 - 5 * 8,228 = 221,004 B. The envelope (36 B), one Complete
-    // header (16 B) and one Delta header (20 B) leave 220,932 B: 2,454 rows of 90 B.
+    // The row allowance is 262,144 - 5 * 8,228 = 221,004 B. The envelope (44 B), one Complete
+    // header (16 B) and one Delta header (20 B) leave 220,924 B: 2,454 rows of 90 B.
     assert!(matches!(send(2454), Output::Frame(Frame::Batch(1, ..))));
-    let Output::Frame(Frame::Reset(1, _, _, done, _)) = send(2455) else {
+    let Output::Frame(Frame::Reset(1, _, _, done, ..)) = send(2455) else {
         panic!("must retain the V1 refusal reserve");
     };
     assert_eq!(done[0].outcome, Outcome::Returned(vec![0, 0, 0, 0, 1]));
@@ -164,7 +173,9 @@ fn slow_reader_coalesces_latest_chunk_without_losing_outcomes() {
                 p: n,
                 outcome: Outcome::Returned(vec![1])
             }],
-            vec![]
+            vec![],
+            vec![],
+            None
         )));
     }
     assert!(matches!(
@@ -172,15 +183,24 @@ fn slow_reader_coalesces_latest_chunk_without_losing_outcomes() {
         Output::Frame(Frame::Batch(1, ..))
     ));
     assert!(p.flush());
-    let Output::Frame(Frame::Batch(v, _, _, rows, done, _)) = rx.try_recv().unwrap() else {
+    let Output::Frame(Frame::Batch(v, _, _, rows, done, ..)) = rx.try_recv().unwrap() else {
         panic!()
     };
     assert_eq!(v, 3);
     assert_eq!(rows[0].rows()[0].value, Some(vec![3]));
     assert_eq!(done.iter().map(|d| d.p).collect::<Vec<_>>(), [2, 3]);
-    let Some(Frame::Reset(version, _, _, kept, _)) = coalesce(
-        Frame::Batch(3, Server::Holder, 0, vec![], done.clone(), vec![]),
-        Frame::Reset(4, Server::Holder, 0, vec![], vec![]),
+    let Some(Frame::Reset(version, _, _, kept, ..)) = coalesce(
+        Frame::Batch(
+            3,
+            Server::Holder,
+            0,
+            vec![],
+            done.clone(),
+            vec![],
+            vec![],
+            None,
+        ),
+        Frame::Reset(4, Server::Holder, 0, vec![], vec![], vec![]),
     ) else {
         panic!("Reset must retain pending outcomes");
     };

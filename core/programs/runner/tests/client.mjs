@@ -97,7 +97,7 @@ class Server {
   // The credential rides the upgrade: the one `hirsel.bearer.<base64url>` entry offered beside the wire revision.
   socket=(_url,protocols=[])=>{
     const entry=protocols.find(p=>p.startsWith('hirsel.bearer.'));
-    const s={token:entry===undefined?undefined:new Uint8Array(Buffer.from(entry.slice(14),'base64url')),epoch:BigInt(this.sockets.length+1),credit:this.emptyCredit(),spentCalls:0n,spentBytes:0n,
+    const s={protocols,token:entry===undefined?undefined:new Uint8Array(Buffer.from(entry.slice(14),'base64url')),epoch:BigInt(this.sockets.length+1),credit:this.emptyCredit(),spentCalls:0n,spentBytes:0n,
       active:new Map(),demand:{calls:0,byte_count:0n,head_bytes:0},onopen:null,onmessage:null,onclose:null,onerror:null,binaryType:'',closed:false,
       send:data=>{
         const f=this.codec.decode(data);this.sent.push(f);
@@ -1509,6 +1509,7 @@ export async function laws(codec, only, mutant, entries, http, corpus) {
     const h=await setup(new Memory(),{prepare:server=>{server.welcome=false;}});
     h.client.observeState((state,code)=>states.push([state,code]));
     const refused=assert.rejects(h.client.whenReady(),{code:'Incompatible'});
+    assert.deepEqual(h.server.sockets[0].protocols.slice(0,2),['hirsel.15','hirsel']);
     h.server.close(h.server.sockets[0],4405);
     await refused;await h.time.advance(120000);
     assert.equal(h.client.state,'Incompatible');assert.deepEqual(states.at(-1),['Incompatible',4405]);

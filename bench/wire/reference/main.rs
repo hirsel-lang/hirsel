@@ -49,7 +49,7 @@ async fn serve() -> Result<()> {
     println!(
         "LISTEN {} limits={limits:?} max_frame={MAX_FRAME} done_max={DONE_MAX} reply_max={REPLY_MAX} outcome_reserve={OUTCOME_RESERVE} rows_allowance_one={} budget=1048576 read_buffer={WS_READ_BUFFER} write_buffer=0 max_write_buffer={WS_MAX_WRITE_BUFFER}",
         listener.local_addr()?,
-        MAX_FRAME - OUTCOME_RESERVE - 28
+        MAX_FRAME - OUTCOME_RESERVE - codec::BATCH_BYTES - 16
     );
     let stats = reference::serve(
         listener,

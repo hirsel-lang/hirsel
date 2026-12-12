@@ -174,7 +174,7 @@ pub fn room_full(file: &Path) -> Law {
         codec(decode::<Frame>(&bytes))? == expected && codec(encode(&expected))? == bytes,
         "membership quota frame",
     )?;
-    require(SUBPROTOCOL == "hirsel.14", "Rust kernel must advertise hirsel.14")?;
+    require(SUBPROTOCOL == "hirsel.15", "Rust kernel must advertise hirsel.15")?;
     for test in cases.get("waiting").list() {
         let reason = test.get("reason").text().unwrap_or("");
         let vector = unhex(test.get("live").text().unwrap_or(""));

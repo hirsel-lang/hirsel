@@ -1,5 +1,5 @@
 use crate::MAX_FRAME;
-use crate::codec::{self, CallCredit, CallItem, Frame, WindowWant};
+use crate::codec::{self, CallCredit, CallStart, Frame, WindowWant};
 
 /// One session's call credit (RUNNER-SPEC §3 "Call credit"). The reference keeps the unspent
 /// grant at the demand, capped at its admission slots, and tops it up as soon as credit is spent.
@@ -72,9 +72,17 @@ impl Credit {
         Some(self.grant())
     }
     /// Spend credit for a Call frame's items: None (overspent) closes the session.
-    pub fn spend(&mut self, items: &[CallItem]) -> Option<Option<Frame>> {
+    pub fn spend(&mut self, items: &[CallStart]) -> Option<Option<Frame>> {
         self.spent_calls += items.len() as u64;
-        self.spent_bytes += items.iter().map(CallItem::credit_bytes).sum::<u64>();
+        for start in items {
+            let CallStart::StreamStart(size, item) = start else {
+                return None;
+            };
+            if *size as usize != item.arg.len() {
+                return None;
+            }
+            self.spent_bytes += item.credit_bytes();
+        }
         if self.spent_calls > self.granted.calls || self.spent_bytes > self.granted.byte_count {
             return None;
         }

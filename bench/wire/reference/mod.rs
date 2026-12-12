@@ -1,6 +1,8 @@
 mod admission;
+mod batch;
 mod credit;
 use admission::{Admission, Calls, HeldRefusal, Rates};
+use batch::{coalesce, group_bytes, row_bytes};
 use credit::Credit;
 
 use crate::codec::{
@@ -10,7 +12,7 @@ use crate::codec::{
 use crate::{BITS, CHUNKS, IMAGE_BYTES, MAX_FRAME, Result, flip};
 use futures_util::{SinkExt, StreamExt};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -284,14 +286,14 @@ impl Peer {
         };
         let rows_over = match &combined {
             Frame::Batch(_, _, _, rows, ..) => {
-                36 + rows.iter().map(group_bytes).sum::<usize>()
+                codec::BATCH_BYTES + rows.iter().map(group_bytes).sum::<usize>()
                     > MAX_FRAME - crate::OUTCOME_RESERVE
             }
             _ => false,
         };
         if rows_over {
             let (version, done) = match combined {
-                Frame::Batch(v, _, _, _, d, _) | Frame::Reset(v, _, _, d, _) => (v, d),
+                Frame::Batch(v, _, _, _, d, ..) | Frame::Reset(v, _, _, d, ..) => (v, d),
                 _ => return false,
             };
             if self.overrun {
@@ -300,95 +302,18 @@ impl Peer {
             }
             self.overrun = true;
             self.subs.clear();
-            self.pending = Some(Frame::Reset(version, Server::Holder, 0, done, vec![]));
+            self.pending = Some(Frame::Reset(
+                version,
+                Server::Holder,
+                0,
+                done,
+                vec![],
+                vec![],
+            ));
         } else {
             self.pending = Some(combined);
         }
         self.flush()
-    }
-}
-
-fn row_bytes(row: &Row) -> usize {
-    2 + 4 + row.key.len() + 4 + row.value.as_ref().map_or(0, |v| 4 + v.len())
-}
-
-fn group_bytes(group: &Group) -> usize {
-    let head = match group {
-        Group::Complete(_, value, _) => 16 + value.len(),
-        Group::Delta(_, value, _, events) => {
-            20 + value.as_ref().map_or(0, |v| 4 + v.len())
-                + events.iter().map(|e| 8 + e.payload.len()).sum::<usize>()
-        }
-    };
-    head + group.rows().iter().map(row_bytes).sum::<usize>()
-}
-
-fn merge_rows(prior: &mut Vec<Row>, newer: Vec<Row>) {
-    let mut rows: BTreeMap<(u16, Vec<u8>), Row> = std::mem::take(prior)
-        .into_iter()
-        .map(|row| ((row.slot, row.key.clone()), row))
-        .collect();
-    for row in newer {
-        rows.insert((row.slot, row.key.clone()), row);
-    }
-    *prior = rows.into_values().collect();
-}
-
-fn coalesce(old: Frame, new: Frame) -> Option<Frame> {
-    match (old, new) {
-        (
-            Frame::Batch(_, _, _, groups, mut done, _),
-            Frame::Batch(version, _, _, newer, outcomes, _),
-        ) => {
-            // One group per subscription: a Complete replaces what is pending, and a Delta
-            // folds into it, so a pending Complete stays one whole image.
-            let mut kept: BTreeMap<u32, Group> = BTreeMap::new();
-            for group in groups.into_iter().chain(newer) {
-                match (kept.get_mut(&group.sub()), group) {
-                    (Some(Group::Complete(_, value, rows)), Group::Delta(_, changed, newer, _)) => {
-                        merge_rows(rows, newer);
-                        if let Some(changed) = changed {
-                            *value = changed;
-                        }
-                    }
-                    (
-                        Some(Group::Delta(_, value, rows, events)),
-                        Group::Delta(_, changed, newer, later),
-                    ) => {
-                        merge_rows(rows, newer);
-                        if changed.is_some() {
-                            *value = changed;
-                        }
-                        events.extend(later);
-                    }
-                    (_, group) => {
-                        kept.insert(group.sub(), group);
-                    }
-                }
-            }
-            done.extend(outcomes);
-            Some(Frame::Batch(
-                version,
-                Server::Holder,
-                0,
-                kept.into_values().collect(),
-                done,
-                vec![],
-            ))
-        }
-        (Frame::Reset(_, _, _, mut done, _), Frame::Batch(version, _, _, _, outcomes, _)) => {
-            done.extend(outcomes);
-            Some(Frame::Reset(version, Server::Holder, 0, done, vec![]))
-        }
-        (
-            Frame::Batch(_, _, _, _, mut done, _) | Frame::Reset(_, _, _, mut done, _),
-            Frame::Reset(version, _, _, outcomes, _),
-        ) => {
-            done.extend(outcomes);
-            Some(Frame::Reset(version, Server::Holder, 0, done, vec![]))
-        }
-        // Control output cannot be coalesced. Closing preserves the bounded queue contract.
-        _ => None,
     }
 }
 
@@ -452,7 +377,14 @@ impl Head {
                     };
                     match f {
                         Frame::Call(items, _) => {
-                            for CallItem { stream, p, arg, .. } in items {
+                            for start in items {
+                                let codec::CallStart::StreamStart(
+                                    _,
+                                    CallItem { stream, p, arg, .. },
+                                ) = start
+                                else {
+                                    unreachable!("only complete stream calls are admitted")
+                                };
                                 let (outcome, written) = self.wal.toggle(
                                     peer.principal,
                                     stream,
@@ -481,6 +413,7 @@ impl Head {
                                         self.wal.version,
                                         Server::Holder,
                                         0,
+                                        vec![],
                                         vec![],
                                         vec![],
                                     ),
@@ -539,7 +472,9 @@ impl Head {
         for (id, frame) in controls {
             if let Some(peer) = self.peers.get_mut(&id) {
                 let f = match frame {
-                    Frame::Reset(_, _, _, d, l) => Frame::Reset(version, Server::Holder, 0, d, l),
+                    Frame::Reset(_, _, _, d, l, ordered) => {
+                        Frame::Reset(version, Server::Holder, 0, d, l, ordered)
+                    }
                     other => other,
                 };
                 if !peer.send(f) {
@@ -560,7 +495,7 @@ impl Head {
                     .map(|c| codec::chunk_row(c, &self.wal.bitmap))
                     .collect();
                 let requested = rows.iter().map(row_bytes).sum::<usize>();
-                let available = MAX_FRAME - crate::OUTCOME_RESERVE - 36 - 16;
+                let available = MAX_FRAME - crate::OUTCOME_RESERVE - codec::BATCH_BYTES - 16;
                 if requested > available {
                     peer.subs.remove(sub);
                     if !peer.send(Frame::Ended(
@@ -579,6 +514,8 @@ impl Head {
                     vec![Group::whole(*sub, rows)],
                     std::mem::take(&mut done),
                     vec![],
+                    vec![],
+                    None,
                 )) {
                     return false;
                 }
@@ -598,7 +535,16 @@ impl Head {
                 }
             }
             if !rows.is_empty() || !done.is_empty() {
-                peer.send(Frame::Batch(version, Server::Holder, 0, rows, done, vec![]))
+                peer.send(Frame::Batch(
+                    version,
+                    Server::Holder,
+                    0,
+                    rows,
+                    done,
+                    vec![],
+                    vec![],
+                    None,
+                ))
             } else {
                 peer.flush()
             }
@@ -723,6 +669,7 @@ struct Ingress {
     reason = "Tungstenite's Callback API requires an HTTP response by value."
 )]
 fn handshake(
+    revision: &mut bool,
     presented: &mut Option<Vec<u8>>,
     request: &tokio_tungstenite::tungstenite::handshake::server::Request,
     mut response: tokio_tungstenite::tungstenite::handshake::server::Response,
@@ -734,16 +681,21 @@ fn handshake(
     if request.uri().path() != "/hirsel" {
         return Err(Response::builder().status(404).body(None).unwrap());
     }
-    let current = request
+    let offered = request
         .headers()
         .get("Sec-WebSocket-Protocol")
         .and_then(|value| value.to_str().ok())
         .unwrap_or("")
         .split(',')
-        .any(|token| token.trim() == "hirsel.14");
-    if !current {
+        .map(str::trim);
+    let selected = if offered.clone().any(|token| token == codec::SUBPROTOCOL) {
+        codec::SUBPROTOCOL
+    } else if offered.clone().any(|token| token == "hirsel") {
+        *revision = true;
+        "hirsel"
+    } else {
         return Err(Response::builder().status(400).body(None).unwrap());
-    }
+    };
     *presented = request
         .headers()
         .get("Authorization")
@@ -751,7 +703,7 @@ fn handshake(
         .and_then(crate::codec::bearer_credential);
     response
         .headers_mut()
-        .insert("Sec-WebSocket-Protocol", "hirsel.14".parse().unwrap());
+        .insert("Sec-WebSocket-Protocol", selected.parse().unwrap());
     Ok(response)
 }
 
@@ -766,17 +718,26 @@ async fn session(
 ) -> Result<()> {
     socket.set_nodelay(true)?;
     let mut credential = None;
+    let mut revision = false;
     let mut ws = tokio::time::timeout(
         Duration::from_millis(5000),
         tokio_tungstenite::accept_hdr_async_with_config(
             socket,
             |request: &tokio_tungstenite::tungstenite::handshake::server::Request, response| {
-                handshake(&mut credential, request, response)
+                handshake(&mut revision, &mut credential, request, response)
             },
             Some(crate::websocket_config()),
         ),
     )
     .await??;
+    if revision {
+        ws.close(Some(CloseFrame {
+            code: CloseCode::from(4405),
+            reason: "WireRevision".into(),
+        }))
+        .await?;
+        return Ok(());
+    }
     let first = tokio::time::timeout(Duration::from_millis(10000), async {
         loop {
             match ws.next().await.transpose()? {
@@ -821,7 +782,7 @@ async fn session(
     if bookmark
         .is_some_and(|p| p.store != at.store || p.branch != at.branch || p.version > at.version)
     {
-        let reset = Frame::Reset(at.version, Server::Holder, 0, vec![], vec![]);
+        let reset = Frame::Reset(at.version, Server::Holder, 0, vec![], vec![], vec![]);
         ws.send(Message::Binary(codec::encode(&reset).into()))
             .await?;
         ws.close(None).await?;
@@ -848,6 +809,11 @@ async fn session(
             u64::MAX,
             at.store,
             at.branch,
+            codec::QueueLimits {
+                item_bytes: MAX_FRAME as u32,
+                positions: 0,
+                retained_bytes: 0,
+            },
         ))
         .into(),
     ))
@@ -912,7 +878,10 @@ async fn session(
                 return Ok(1008);
             }
             let items = match f {
-                Frame::Window(epoch, demand, spent_calls, spent_bytes) => {
+                Frame::Window(epoch, demand, spent_calls, spent_bytes, cursors) => {
+                    if !cursors.is_empty() {
+                        return Ok(1008);
+                    }
                     match credit.window(epoch, demand, spent_calls, spent_bytes) {
                         Some(raised) => {
                             if let Some(grant) = raised {
@@ -923,8 +892,8 @@ async fn session(
                         None => return Ok(1008),
                     }
                 }
-                // The checkbox has no unrecovered entry, so a local item is malformed.
-                Frame::Call(items, local) if local.is_empty() => items,
+                // Checkbox only accepts complete recovered calls, without queue cursors.
+                Frame::Call(starts, cursors) if cursors.is_empty() => starts,
                 Frame::Call(..) => return Ok(1008),
                 f => {
                     tx.send(Command::Frame(id, f)).await?;
@@ -935,9 +904,12 @@ async fn session(
                 return Ok(1008);
             };
             let mut admitted = Vec::new();
-            for item in items {
+            for start in items {
+                let codec::CallStart::StreamStart(_, ref item) = start else {
+                    return Ok(1008);
+                };
                 match calls.admit(item.stream, item.p, item.slot, item.deadline_ms, &item.arg) {
-                    Admission::Forward => admitted.push(item),
+                    Admission::Forward => admitted.push(start),
                     Admission::Refused(row) => refused
                         .try_send(row)
                         .unwrap_or_else(|_| unreachable!("refusal permits bound the queue")),
@@ -962,7 +934,7 @@ async fn session(
                 row = refusals.recv() => {
                     let Some(HeldRefusal { done, unit }) = row else { return Ok(1008); };
                     drop(unit);
-                    writer.send(Message::Binary(codec::encode(&Frame::Batch(last_version, Server::Holder, 0, vec![], vec![done], vec![])).into())).await?;
+                    writer.send(Message::Binary(codec::encode(&Frame::Batch(last_version, Server::Holder, 0, vec![], vec![done], vec![], vec![], None)).into())).await?;
                     continue;
                 }
             };

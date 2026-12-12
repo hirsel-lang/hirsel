@@ -38,6 +38,43 @@ fn bit_and_chunk_law_uses_key_codec_and_zero_tail() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn previous_revision_gets_close_before_welcome() -> Result<()> {
+    use futures_util::StreamExt;
+    use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
+    let dir = tempfile::tempdir()?;
+    let wal = dir.path().join("wal");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let mut request = format!("ws://{}/hirsel", listener.local_addr()?).into_client_request()?;
+    request
+        .headers_mut()
+        .insert("Sec-WebSocket-Protocol", "hirsel.14, hirsel".parse()?);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        reference::serve(
+            listener,
+            &wal,
+            codec::checkbox_wants(),
+            reference::Limits::default(),
+            launch(),
+            async {
+                let _ = rx.await;
+            },
+        )
+        .await
+    });
+    let (mut socket, response) = tokio_tungstenite::connect_async(request).await?;
+    assert_eq!(response.headers()["Sec-WebSocket-Protocol"], "hirsel");
+    let Some(Message::Close(Some(close))) = socket.next().await.transpose()? else {
+        panic!("expected Close before Welcome");
+    };
+    assert_eq!(u16::from(close.code), 4405);
+    assert_eq!(close.reason, "WireRevision");
+    tx.send(()).unwrap();
+    server.await??;
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn default_session_limit_refuses_excess_sockets() -> Result<()> {
     use tokio_tungstenite::tungstenite::Error;

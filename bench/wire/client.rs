@@ -75,21 +75,34 @@ impl Client {
         bookmark: Option<Position>,
     ) -> Result<Self> {
         let mut request = url.into_client_request()?;
-        request
-            .headers_mut()
-            .insert("Sec-WebSocket-Protocol", "hirsel.14".parse()?);
+        request.headers_mut().insert(
+            "Sec-WebSocket-Protocol",
+            format!("{}, hirsel", codec::SUBPROTOCOL).parse()?,
+        );
         // The credential rides the upgrade, never a frame (RUNNER-SPEC "Upgrade credential").
         let credential = credential.unwrap_or_else(|| rand::random::<[u8; 16]>().to_vec());
         request.headers_mut().insert(
             "Authorization",
             format!("Bearer {}", codec::bearer_token(&credential)).parse()?,
         );
-        let (mut socket, _) = tokio_tungstenite::connect_async_with_config(
+        let (mut socket, response) = tokio_tungstenite::connect_async_with_config(
             request,
             Some(crate::websocket_config()),
             true,
         )
         .await?;
+        if response
+            .headers()
+            .get("Sec-WebSocket-Protocol")
+            .is_some_and(|s| s == "hirsel")
+        {
+            return match socket.next().await.transpose()? {
+                Some(Message::Close(Some(close))) if u16::from(close.code) == 4405 => {
+                    Err("WireRevision (4405)".into())
+                }
+                _ => Err("expected WireRevision close".into()),
+            };
+        }
         if let MaybeTlsStream::Plain(tcp) = socket.get_ref() {
             tcp.set_nodelay(true)?;
         }
@@ -110,13 +123,27 @@ impl Client {
             .await?;
         // Mint at the server's keyed time, so the stream is never in its future.
         let (epoch, grant, frame_max, keyed_at, domain) = match read_frame(&mut socket).await? {
-            Frame::Welcome(_, epoch, grant, frame_max, _, _, _, _, keyed_at, _, store, branch) => {
-                (epoch, grant, frame_max, keyed_at, (store, branch))
-            }
+            Frame::Welcome(
+                _,
+                epoch,
+                grant,
+                frame_max,
+                _,
+                _,
+                _,
+                _,
+                keyed_at,
+                _,
+                store,
+                branch,
+                _,
+            ) => (epoch, grant, frame_max, keyed_at, (store, branch)),
             Frame::RefusedOpen(Refusal::Behind(applied)) => {
                 return Err(format!("open refused: Behind({applied:?})").into());
             }
-            Frame::Reset(_, _, _, done, local) if done.is_empty() && local.is_empty() => {
+            Frame::Reset(_, _, _, done, local, ordered)
+                if done.is_empty() && local.is_empty() && ordered.is_empty() =>
+            {
                 return Err("open refused: bookmark Reset".into());
             }
             _ => return Err("expected Welcome first".into()),
@@ -257,6 +284,10 @@ impl Client {
                 self.window.grant(epoch, credit);
                 Ok(None)
             }
+            Frame::Batch(_, _, _, _, _, _, _, Some(credit)) => {
+                self.window.grant(self.window.epoch, credit);
+                Ok(Some((at, frame)))
+            }
             frame => Ok(Some((at, frame))),
         }
     }
@@ -277,7 +308,7 @@ impl Client {
                 byte_count: amount,
                 head_bytes,
             };
-            let window = Frame::Window(w.epoch, demand, w.spent_calls, w.spent_bytes);
+            let window = Frame::Window(w.epoch, demand, w.spent_calls, w.spent_bytes, vec![]);
             let epoch = w.epoch;
             self.send(window).await?;
             while !self.window.can_send(amount) {
@@ -309,7 +340,11 @@ impl Client {
             trace: None,
         };
         self.spend(item.credit_bytes()).await?;
-        self.send_timed(Frame::Call(vec![item], vec![])).await
+        self.send_timed(Frame::Call(
+            vec![codec::CallStart::StreamStart(4, item)],
+            vec![],
+        ))
+        .await
     }
     pub async fn finish_call(&mut self, p: u64) -> Result<bool> {
         loop {
@@ -402,7 +437,7 @@ mod tests {
 }
 pub fn outcomes(frame: Frame) -> Vec<Done> {
     match frame {
-        Frame::Batch(_, _, _, _, done, _) | Frame::Reset(_, _, _, done, _) => done,
+        Frame::Batch(_, _, _, _, done, ..) | Frame::Reset(_, _, _, done, ..) => done,
         _ => vec![],
     }
 }

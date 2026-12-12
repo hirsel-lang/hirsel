@@ -29,6 +29,10 @@ fn base64_encode(bytes: &[u8]) -> String {
 }
 
 fn accept_ws(listener: &TcpListener) -> TcpStream {
+    accept_protocol(listener, SUBPROTOCOL)
+}
+
+fn accept_protocol(listener: &TcpListener, selected: &str) -> TcpStream {
     let (mut stream, _) = listener.accept().unwrap();
     stream.set_nodelay(true).unwrap();
     let mut head = Vec::new();
@@ -38,6 +42,7 @@ fn accept_ws(listener: &TcpListener) -> TcpStream {
         head.push(byte[0]);
     }
     let head = String::from_utf8(head).unwrap();
+    assert!(head.contains("Sec-WebSocket-Protocol: hirsel.15, hirsel\r\n"));
     let key = head
         .split("\r\n")
         .find_map(|line| line.strip_prefix("Sec-WebSocket-Key: "))
@@ -47,7 +52,7 @@ fn accept_ws(listener: &TcpListener) -> TcpStream {
     ));
     write!(
         stream,
-        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\nSec-WebSocket-Protocol: {SUBPROTOCOL}\r\n\r\n"
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\nSec-WebSocket-Protocol: {selected}\r\n\r\n"
     )
     .unwrap();
     stream.flush().unwrap();
@@ -346,6 +351,39 @@ fn wait_bounds_write_and_read_under_single_deadline() {
 }
 
 #[test]
+fn previous_revision_closes_before_welcome() {
+    assert_eq!(SUBPROTOCOL, "hirsel.15");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = Address::parse(&format!("ws://{}/hirsel", listener.local_addr().unwrap())).unwrap();
+    let server = thread::spawn(move || {
+        // A hirsel.14 server can only select the neutral token from this offer.
+        let mut stream = accept_protocol(&listener, "hirsel");
+        stream.write_all(b"\x88\x0e\x11\x35WireRevision").unwrap();
+        // Selecting an unoffered revision instead violates RFC 6455 section 4.1.
+        accept_protocol(&listener, "hirsel.14");
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut socket = WebSocket::connect(&addr, None, deadline, 65_536).unwrap();
+    loop {
+        match socket.read(65_536) {
+            WsRead::Idle => {
+                assert!(Instant::now() < deadline);
+                socket.wait(deadline.saturating_duration_since(Instant::now()));
+            }
+            first => {
+                assert_eq!(first, WsRead::Closed(4405, true));
+                break;
+            }
+        }
+    }
+    let err = WebSocket::connect(&addr, None, deadline, 65_536)
+        .err()
+        .expect("hirsel.14 response must be refused");
+    assert_eq!(err.code, 1007);
+    server.join().unwrap();
+}
+
+#[test]
 fn waiting_room_part_has_only_subscription_and_reason() {
     use hirsel_client::bindings::{EntryRole, EntryValidation, PlaceConfiguration};
     use hirsel_client::codec::{decode, encode};
@@ -355,40 +393,6 @@ fn waiting_room_part_has_only_subscription_and_reason() {
         HostCommand, Open, Part, Publication, PullResult, RoomFullReason, RoomUpdate, StepInput,
         StoreId, Want,
     };
-
-    assert_eq!(SUBPROTOCOL, "hirsel.14");
-    // Old contract identity hirsel.13 must fail handshake negotiation.
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = Address::parse(&format!("ws://{}/hirsel", listener.local_addr().unwrap())).unwrap();
-    let server = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        let mut head = Vec::new();
-        while !head.ends_with(b"\r\n\r\n") {
-            let mut byte = [0u8; 1];
-            stream.read_exact(&mut byte).unwrap();
-            head.push(byte[0]);
-        }
-        let head = String::from_utf8(head).unwrap();
-        assert!(head.contains("Sec-WebSocket-Protocol: hirsel.14, hirsel\r\n"));
-        let key = head
-            .split("\r\n")
-            .find_map(|line| line.strip_prefix("Sec-WebSocket-Key: "))
-            .unwrap();
-        let accept = base64_encode(&sha1(
-            format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes(),
-        ));
-        write!(
-            stream,
-            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\nSec-WebSocket-Protocol: hirsel.13\r\n\r\n"
-        )
-        .unwrap();
-        stream.flush().unwrap();
-    });
-    let err = WebSocket::connect(&addr, None, Instant::now() + Duration::from_secs(5), 65_536)
-        .err()
-        .expect("hirsel.13 response must be refused");
-    assert_eq!(err.code, 1007);
-    server.join().unwrap();
 
     let open_room = || {
         let want = Want {

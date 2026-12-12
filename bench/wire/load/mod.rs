@@ -388,7 +388,7 @@ async fn caller(
             }
             frame = client.receive() => {
                 let frame = frame?;
-                let (version, done) = match frame { Frame::Batch(v, _, _, _, d, _) | Frame::Reset(v, _, _, d, _) => (v, d), _ => continue };
+                let (version, done) = match frame { Frame::Batch(v, _, _, _, d, ..) | Frame::Reset(v, _, _, d, ..) => (v, d), _ => continue };
                 for d in done {
                     if d.stream != client.stream || inflight != Some(d.p) { return Err("load saw an unexpected final outcome".into()); }
                     returned(&d)?;

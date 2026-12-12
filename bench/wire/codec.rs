@@ -1,4 +1,4 @@
-//! WIRE-SPEC §3 and core/std/api/codec.md. Values are LE; logical keys are BE.
+//! RUNNER-SPEC §3 and core/std/api/codec.md. Values are LE; logical keys are BE.
 use crate::{MAX_FRAME, Result};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,9 +45,9 @@ pub struct CallItem {
 }
 
 impl CallItem {
-    /// The bytes this item spends from the call credit (RUNNER-SPEC §3): its encoded size.
+    /// The bytes this item spends from the call credit (RUNNER-SPEC §3): its tagged StreamStart size.
     pub fn credit_bytes(&self) -> u64 {
-        40 + self.arg.len() as u64 + if self.trace.is_some() { 25 } else { 0 }
+        48 + self.arg.len() as u64 + if self.trace.is_some() { 25 } else { 0 }
     }
 }
 
@@ -71,6 +71,9 @@ pub struct LocalDone {
 pub const CALLS_MAX: u32 = 256;
 /// The Call frame's tag and its two list lengths.
 pub const CALL_FRAME_HEADER_BYTES: u64 = 12;
+/// Four empty lists and the absent credit tag after the Batch header.
+pub const BATCH_BYTES: usize = 44;
+pub const SUBPROTOCOL: &str = "hirsel.15";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Entry {
@@ -237,9 +240,98 @@ pub enum Part {
     Delta(u32, RoomUpdate),
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CallStart {
+    StreamStart(u32, CallItem),
+    LocalStart(u32, LocalItem),
+    NumberedStart(u32, QueueCallItem),
+    OnceStart(u32, QueueCallItem),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueueCallItem {
+    pub handle: u64,
+    pub epoch: u64,
+    pub key: Vec<u8>,
+    pub position: u64,
+    pub slot: u32,
+    pub deadline_ms: u32,
+    pub arg: Vec<u8>,
+    pub trace: Option<[u8; 25]>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettledCursor {
+    pub handle: u64,
+    pub epoch: u64,
+    pub through: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueueLimits {
+    pub item_bytes: u32,
+    pub positions: u32,
+    pub retained_bytes: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueueReply {
+    pub send_id: u64,
+    pub handle: u64,
+    pub epoch: u64,
+    pub position: u64,
+    pub result: QueueResult,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QueueResult {
+    Decided(Outcome),
+    OnceDecided(Outcome),
+    RetryNumbered(Outcome),
+    RetryOnce(Outcome),
+    Settled(u64),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResumeQueue {
+    pub history: StoreId,
+    pub branch: u32,
+    pub stream: StreamId,
+    pub binding: QueueBinding,
+    pub epoch: u64,
+    pub settled: Option<u64>,
+    pub allocated: Option<u64>,
+    pub genesis: bool,
+    pub pending: Vec<QueuePendingSize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueueBinding {
+    pub generation: [u8; 16],
+    pub token: [u8; 16],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueuePendingSize {
+    pub slot: u32,
+    pub argument_bytes: u32,
+    pub request_bytes: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QueuePlacementStatus {
+    Owned(u64, Option<u64>, Option<u64>),
+    OwnershipLost,
+    HistoryMissing,
+    InvalidCursor,
+    QueueFull,
+    TooEarly(u64),
+    QueueCapacity(u64, u64, u64),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Frame {
     Hello(Vec<Want>, WindowWant, Option<Position>),
-    Call(Vec<CallItem>, Vec<LocalItem>),
+    Call(Vec<CallStart>, Vec<SettledCursor>),
     Subscribe(
         u32,
         u32,
@@ -250,7 +342,7 @@ pub enum Frame {
     ),
     Unsubscribe(u32),
     /// Caller, epoch, initial credit, frame limit, budget, executable, target, n_place,
-    /// keyed time, retention, store and branch.
+    /// keyed time, retention, store, branch and queue limits.
     Welcome(
         Caller,
         u64,
@@ -264,16 +356,26 @@ pub enum Frame {
         u64,
         StoreId,
         u32,
+        QueueLimits,
     ),
     Placed(Entry),
-    Batch(u64, Server, u64, Vec<Group>, Vec<Done>, Vec<LocalDone>),
+    Batch(
+        u64,
+        Server,
+        u64,
+        Vec<Group>,
+        Vec<Done>,
+        Vec<LocalDone>,
+        Vec<QueueReply>,
+        Option<CallCredit>,
+    ),
     Ended(u32, Outcome),
-    Reset(u64, Server, u64, Vec<Done>, Vec<LocalDone>),
+    Reset(u64, Server, u64, Vec<Done>, Vec<LocalDone>, Vec<QueueReply>),
     Set(u32, Option<Vec<u8>>),
     Send(u32, Option<u32>, Vec<u8>),
     Live(Vec<Part>),
     /// Epoch, demand, spent calls and spent bytes.
-    Window(u64, WindowWant, u64, u64),
+    Window(u64, WindowWant, u64, u64, Vec<SettledCursor>),
     Credit(u64, CallCredit),
     /// Epoch, head bytes and the largest admissible item.
     WindowRefused(u64, u32, u32),
@@ -286,20 +388,27 @@ pub enum Frame {
     /// The stream's latest completed position and its request digest.
     LatestPosition(StreamId, Option<(u64, Vec<u8>)>),
     RefusedOpen(Refusal),
+    QueueResume(ResumeQueue),
+    QueueReady(StreamId, u64, QueuePlacementStatus),
+    CallPiece(u64, u32, Vec<u8>),
+    Revoked(u64),
 }
 
 impl Frame {
     /// One recovered call, the shape every bench client sends.
     pub fn call(stream: StreamId, p: u64, slot: u32, deadline_ms: u32, arg: Vec<u8>) -> Self {
         Self::Call(
-            vec![CallItem {
-                stream,
-                p,
-                slot,
-                deadline_ms,
-                arg,
-                trace: None,
-            }],
+            vec![CallStart::StreamStart(
+                arg.len().try_into().unwrap(),
+                CallItem {
+                    stream,
+                    p,
+                    slot,
+                    deadline_ms,
+                    arg,
+                    trace: None,
+                },
+            )],
             vec![],
         )
     }
@@ -357,12 +466,12 @@ impl<T: Wire> Wire for Vec<T> {
         (0..n).map(|_| T::get(r)).collect()
     }
 }
-impl Wire for [u8; 25] {
+impl<const N: usize> Wire for [u8; N] {
     fn put(&self, b: &mut Vec<u8>) {
         b.extend_from_slice(self);
     }
     fn get(r: &mut Reader<'_>) -> Result<Self> {
-        Ok(r.take(25)?.try_into()?)
+        Ok(r.take(N)?.try_into()?)
     }
 }
 impl<T: Wire> Wire for Option<T> {
@@ -508,20 +617,69 @@ sum!(Freshness { 0 => Primary, 1 => AtLeast(position), 2 => BoundedStale(ms) });
 sum!(Server { 0 => Holder, 1 => Reader });
 sum!(Fault { 0 => Raised(kind), 1 => OutOfBytes(room), 2 => OutOfTime(ticks), 3 => Gone, 4 => Conflict(index), 5 => ReplyMax(over) });
 sum!(Outcome { 0 => Returned(bytes), 1 => Failed(fault), 2 => Refused(refusal), 3 => Abandoned, 4 => InDoubt });
+sum!(CallStart { 0 => StreamStart(f0, f1), 1 => LocalStart(f0, f1), 2 => NumberedStart(f0, f1), 3 => OnceStart(f0, f1), });
+record!(QueueCallItem {
+    handle,
+    epoch,
+    key,
+    position,
+    slot,
+    deadline_ms,
+    arg,
+    trace
+});
+record!(SettledCursor {
+    handle,
+    epoch,
+    through
+});
+record!(QueueLimits {
+    item_bytes,
+    positions,
+    retained_bytes
+});
+record!(QueueReply {
+    send_id,
+    handle,
+    epoch,
+    position,
+    result
+});
+sum!(QueueResult { 0 => Decided(f0), 1 => OnceDecided(f0), 2 => RetryNumbered(f0), 3 => RetryOnce(f0), 4 => Settled(f0), });
+record!(ResumeQueue {
+    history,
+    branch,
+    stream,
+    binding,
+    epoch,
+    settled,
+    allocated,
+    genesis,
+    pending
+});
+record!(QueueBinding { generation, token });
+record!(QueuePendingSize {
+    slot,
+    argument_bytes,
+    request_bytes
+});
+sum!(QueuePlacementStatus { 0 => Owned(f0, f1, f2), 1 => OwnershipLost, 2 => HistoryMissing, 3 => InvalidCursor, 4 => QueueFull, 5 => TooEarly(f0), 6 => QueueCapacity(f0, f1, f2), });
 sum!(Frame {
-    0 => Hello(wants, demand, bookmark), 1 => Call(calls, local),
+    0 => Hello(wants, demand, bookmark), 1 => Call(starts, cursors),
     2 => Subscribe(sub, slot, arg, resume, freshness, trace), 3 => Unsubscribe(sub),
-    4 => Welcome(caller, epoch, credit, frame_max, budget, executable, target, n_place, keyed_at, retention, store, branch),
+    4 => Welcome(caller, epoch, credit, frame_max, budget, executable, target, n_place, keyed_at, retention, store, branch, limits),
     5 => Placed(entry),
-    6 => Batch(version, by, age_ms, groups, done, local), 7 => Ended(sub, outcome),
-    8 => Reset(version, by, age_ms, done, local),
+    6 => Batch(version, by, age_ms, groups, done, local, ordered, grant), 7 => Ended(sub, outcome),
+    8 => Reset(version, by, age_ms, done, local, ordered),
     9 => Set(sub, state), 10 => Send(sub, to, message), 11 => Live(parts),
-    12 => Window(epoch, demand, spent_calls, spent_bytes), 13 => Credit(epoch, credit),
+    12 => Window(epoch, demand, spent_calls, spent_bytes, cursors), 13 => Credit(epoch, credit),
     14 => WindowRefused(epoch, head_bytes, maximum),
     15 => SubjectTooLong(limit, actual),
     16 => SendCredit(total), 17 => Ping(nonce), 18 => Pong(nonce),
     19 => Latest(stream), 20 => LatestPosition(stream, latest),
     21 => RefusedOpen(refusal),
+    22 => QueueResume(claim), 23 => QueueReady(stream, epoch, status),
+    24 => CallPiece(send, offset, bytes), 25 => Revoked(send),
 });
 
 pub fn encode(frame: &Frame) -> Vec<u8> {

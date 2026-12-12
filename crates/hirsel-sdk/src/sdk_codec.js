@@ -42,11 +42,11 @@ class Writer {
   }
   count(n) { checkCount(n); this.u32(n); }
   u32(n) { const at = this.reserve(4), b = this.bytes, v = this.inverted ? ~n : n; b[at] = v; b[at + 1] = v >>> 8; b[at + 2] = v >>> 16; b[at + 3] = v >>> 24; }
-  u64(v) { const at = this.reserve(8); this.view.setBigUint64(at, this.inverted ? ~v : v, true); }
+  u64(v) { this.scalar(8, dataView.setBigUint64, this.inverted ? ~v : v, true); }
   scalar(w, set, v, le) { const at = this.reserve(w); set.call(this.view, at, v, le); }
   string(v, key) { writeBytes(stringBytes(v), this, key); }
   identity(s) { return keyString(this.bytes.subarray(s, this.size)); }
-  byte(n) { this.bytes[this.reserve(1)] = this.inverted ? n ^ 255 : n; }
+  byte(n) { this.scalar(1, dataView.setUint8, this.inverted ? ~n : n); }
 }
 function checkCount(n) { if (!Number.isInteger(n) || n < 0 || n > 0xffffffff) oor('u32 count'); }
 
