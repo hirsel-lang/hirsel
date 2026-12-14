@@ -361,7 +361,8 @@ def first_party(meta: dict, resolution: Resolution) -> str:
     out.append("\n" + call("export_file", name="reviewed-http1-bundle", src="core/tests/decoder-corpus/http1.json", visibility=["PUBLIC"]))
     out.append("\n" + call("hirsel_core_image", name="hirsel-core-image", srcs=Raw('glob(["core/core/*.hirsel", "core/std/**/*.hirsel", "core/std/hirsel.hcfg"], exclude = ["core/std/tests/**"])')))
     out.append("\n" + call("hirsel_script_test", name="test-filter", script="tools/tests/test_filter.py",
-                           data=["tools/test-filter", "tools/consumers", "//tools/buck2:event_logs.py"]))
+                           data=["tools/test-filter", "tools/consumers", "//tools/buck2:event_logs.py",
+                                 "//tools/buck2:stall_watch.py"]))
     out.append("\n" + call("hirsel_script_test", name="test-consumers", script="tools/tests/consumers.py",
                            args=["-v"],
                            data=Raw('["tools/consumers", "tools/capped", '

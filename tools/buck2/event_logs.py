@@ -379,6 +379,7 @@ def progress(path, record):
 
 def run(arguments, *, buck2=None, runner=None, batch_size=None, batch_concurrency=None, **kwargs):
     """Run Buck2, retaining every build/test unless its caller owns the log."""
+    custom_runner = runner is not None
     runner = runner or subprocess.run
     size = int(os.environ.get('HIRSEL_TEST_BATCH_SIZE', '0')) if batch_size is None else batch_size
     if size < 0:
@@ -390,7 +391,7 @@ def run(arguments, *, buck2=None, runner=None, batch_size=None, batch_concurrenc
         workers = min(concurrency, size)
         batches = test_batches(arguments, max(1, size // workers))
         def execute(batch):
-            return run(batch, buck2=buck2, runner=runner, batch_size=0, **kwargs)
+            return run(batch, buck2=buck2, runner=runner if custom_runner else None, batch_size=0, **kwargs)
         # Up to `size` prepared requests, replenished in small groups instead
         # of waiting for the slowest of 32 before admitting any next test.
         with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -406,15 +407,43 @@ def run(arguments, *, buck2=None, runner=None, batch_size=None, batch_concurrenc
     options = list(arguments)
     options = options[:options.index('--')] if '--' in options else options
     if arguments and arguments[0] in ('build', 'test') and '--event-log' not in options:
+        stall_signal = None
         with recorded(arguments[0]) as path:
             stage = kwargs.get('env', os.environ).get('HIRSEL_MAIN_RUN_PROGRESS')
             record = dict(stage=stage, command=arguments, start=time.time(), event_log=str(path))
+            progress_path = path.with_suffix('.progress.json')
             if stage:
-                progress(path.with_suffix('.progress.json'), record)
-            result = runner([command[0], command[1], '--event-log', str(path), *command[2:]], **kwargs)
+                progress(progress_path, record)
+            logged_command = [command[0], command[1], '--event-log', str(path), *command[2:]]
+            if custom_runner:
+                result = runner(logged_command, **kwargs)
+            else:
+                here = str(Path(__file__).resolve().parent)
+                if here not in sys.path:
+                    sys.path.insert(0, here)
+                try:
+                    import stall_watch
+                except ImportError:
+                    result = runner(logged_command, **kwargs)
+                else:
+                    def record_stall(signal_record):
+                        if stage:
+                            progress(progress_path, record | dict(stall_signal=signal_record))
+                    result, stall_signal = stall_watch.run_watched(
+                        logged_command,
+                        wrapper='event-logs',
+                        mode='buck2-test' if arguments[0] == 'test' else 'buck2-build',
+                        event_log=path,
+                        buck2=buck2 or BUCK2,
+                        on_signal=record_stall,
+                        **kwargs,
+                    )
         # Publish completion only after recorded releases its writer lock.
         if stage:
-            progress(path.with_suffix('.progress.json'), record | dict(end=time.time(), exit_status=result.returncode))
+            completion = record | dict(end=time.time(), exit_status=result.returncode)
+            if stall_signal is not None:
+                completion['stall_signal'] = stall_signal
+            progress(progress_path, completion)
         return result
     return runner(command, **kwargs)
 

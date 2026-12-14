@@ -13,6 +13,27 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[2]
 
 
+class FakePopen:
+    """Test double at the real Popen launch boundary of tools/test-filter."""
+
+    def __init__(self, returncode=0, output=''):
+        self.returncode = returncode
+        self.output = output
+        self.calls = []
+
+    def __call__(self, command, **kwargs):
+        self.calls.append((command, kwargs))
+        out = StringIO(self.output) if kwargs.get('stdout') is not None else None
+        return SimpleNamespace(
+            pid=1,
+            stdout=out,
+            stderr=None,
+            returncode=self.returncode,
+            wait=lambda timeout=None: self.returncode,
+            poll=lambda: self.returncode,
+        )
+
+
 class FilterOwners(unittest.TestCase):
     def setUp(self):
         self.tool = runpy.run_path(str(ROOT / 'tools/test-filter'))
@@ -83,12 +104,12 @@ class FilterOwners(unittest.TestCase):
                 self.assertEqual(closed, [True])
                 return {'suite': {'details': 'z: test\n'}}
             events = self.globals['event_logs']
+            launcher = FakePopen(returncode=0)
             with self.subTest(inventory=inventory), patch.object(events, 'recorded', recorded), \
                     patch.object(events, 'test_results', reports), \
-                    patch.object(self.globals['subprocess'], 'run',
-                                 return_value=SimpleNamespace(returncode=0)) as run:
+                    patch.object(self.globals['subprocess'], 'Popen', launcher):
                 self.assertEqual(self.tool['listing']('suite', graph, [], ['z']), {'z'})
-                command = run.call_args.args[0]
+                command = launcher.calls[0][0]
                 self.assertIn('//:suite-inventory' if inventory else '//:suite', command)
                 self.assertEqual(command.count('--test-arg=--list'), 0 if inventory else 1)
 
@@ -125,33 +146,35 @@ class FilterOwners(unittest.TestCase):
             (events.PASS, f'test {name} ... body output\nok\n', 0),
             (events.FAIL, f'test {name} ... ok\n', 2),
         ):
+            launcher = FakePopen(returncode=0)
             with self.subTest(status=status), patch.dict(
                 self.globals, plan=lambda *_: ({'root//:' + target: [name]}, {'suite': {name}}),
                 print_execution_route=lambda _: None,
             ), patch.object(events, 'recorded', recorded), patch.object(
                 events, 'test_results', return_value=[(target, dict(
                     status=status, details=details, provenance=dict(execution='fresh', command_succeeded=True)))],
-            ), patch.object(self.globals['subprocess'], 'run', return_value=SimpleNamespace(returncode=0)) as run:
+            ), patch.object(self.globals['subprocess'], 'Popen', launcher):
                 argv = ['suite', '--', name, '--exact', '--nocapture']
                 if code:
                     with self.assertRaisesRegex(ValueError, 'missing verified pass'):
                         self.tool['main'](argv)
                 else:
                     self.assertEqual(self.tool['main'](argv), 0)
-                self.assertIn(f'HIRSEL_TEST_FILTER_CASES=root//:{target} {name}', run.call_args.args[0])
+                self.assertIn(f'HIRSEL_TEST_FILTER_CASES=root//:{target} {name}', launcher.calls[0][0])
 
     def test_selector_matching_no_body_fails_the_run_and_its_listing(self):
         # Docstring contract: "The run ... requires a body." libtest filters are
         # substrings, so 'a|b' matches nothing; neither form may report success.
         for options in ([], ['--list']):
+            launcher = FakePopen(returncode=0)
             with self.subTest(options=options), patch.dict(
                 self.globals, graph_for=lambda *_: self.graph, print_execution_route=lambda _: None,
                 listing=lambda *_a, **_k: set(),
-            ), patch.object(self.globals['subprocess'], 'run') as run, \
+            ), patch.object(self.globals['subprocess'], 'Popen', launcher), \
                     patch('sys.stdout', new_callable=StringIO):
                 with self.assertRaisesRegex(ValueError, r"'a\|b'.*no runnable test bodies.*suite-shard-1"):
                     self.tool['main']([*options, 'suite', '--', 'a|b'])
-                run.assert_not_called()
+                self.assertEqual(launcher.calls, [])
 
     def test_scenario_listing_uses_canonical_selectors(self):
         target = 'root//:scenario-gate'
@@ -179,13 +202,14 @@ class FilterOwners(unittest.TestCase):
                                   provenance=dict(execution='fresh', command_succeeded=True)))]
 
         for details, code in (('', 2), (marker, 0), (marker + '\n' + marker, 2)):
+            launcher = FakePopen(returncode=0)
             with self.subTest(details=details), patch.dict(
                 self.globals, graph_for=lambda *_: graph, print_execution_route=lambda _: None,
             ), patch.object(events, 'recorded', recorded), patch.object(events, 'test_results', reports), \
-                    patch.object(self.globals['subprocess'], 'run', return_value=SimpleNamespace(returncode=0)) as run, \
+                    patch.object(self.globals['subprocess'], 'Popen', launcher), \
                     patch('sys.stdout', new_callable=StringIO):
                 self.assertEqual(self.tool['main']([target, '--', case, '--exact']), code)
-                self.assertIn('--test-arg=' + case, run.call_args.args[0])
+                self.assertIn('--test-arg=' + case, launcher.calls[0][0])
 
     def test_scenario_replay_requires_matching_fresh_evidence_with_warm_builds(self):
         case, target = 'pkg@1/leaf/seeded_case', 'scenario-gate'
@@ -211,14 +235,15 @@ class FilterOwners(unittest.TestCase):
                 invocation.update(git_revision='a' * 40, has_local_changes=False)
                 return [(target, row)] if result_case else []
 
+            launcher = FakePopen(returncode=0)
             with self.subTest(case=result_case, execution=execution, status=status), patch.dict(
                 self.globals, graph_for=lambda *_: graph, print_execution_route=lambda _: None,
                 SCENARIOS={target: {case: ('seeded',)}},
             ), patch.object(events, 'recorded', recorded), patch.object(events, 'test_results', reports), \
-                    patch.object(self.globals['subprocess'], 'run', return_value=SimpleNamespace(returncode=0)) as run, \
+                    patch.object(self.globals['subprocess'], 'Popen', launcher), \
                     patch('sys.stdout', new_callable=StringIO) as output:
                 self.assertEqual(self.tool['main'](['--seed', '41', target, '--', case, '--exact']), code)
-                command = run.call_args.args[0]
+                command = launcher.calls[0][0]
                 self.assertIn('--test-arg=' + case, command)
                 self.assertIn('--test-arg=41', command)
                 receipt = json.loads(output.getvalue().splitlines()[-1])

@@ -117,7 +117,8 @@ def python_gates(out, reads, root):
     out.append("\n" + call("hirsel_script_test", name="test-affected", script="tools/tests/affected.py", host=True,
                            data=["tools/affected", "//tools/toolchain-dist:hcfg.py"], files_env=exporter))
     qualification = ["//tools/toolchain-dist:full-tests", "//tools/buck2:event_logs.py",
-                     "//tools/buck2:sentinel_depot.py", "//tools/buck2:test_qualification.py", "//tools/buck2:test_supervisor.py"]
+                     "//tools/buck2:stall_watch.py", "//tools/buck2:sentinel_depot.py",
+                     "//tools/buck2:test_qualification.py", "//tools/buck2:test_supervisor.py"]
     out.append("\n" + call("hirsel_script_test", name="test-main-sentinel", script="tools/tests/main_sentinel.py",
                            host=True, needs_llvm=False, data=["tools/main-sentinel", "tools/ci/tiers.py",
                            *qualification,
@@ -395,8 +396,10 @@ def python_gates(out, reads, root):
                          '"crates/hirsel-sdk/client/tests/packed-counts.json"]')
     for target, script, data in [
         ("test-capped", "tools/tests/capped.py",
-         ["tools/capped", "core/tools/timing_shield.py", "core/tools/bench_cpus.py", "bench/wire/Cargo.toml"]),
-        ("test-event-logs", "tools/tests/event_logs.py", [event_log_source]),
+         ["tools/capped", "//tools/buck2:stall_watch.py", "core/tools/timing_shield.py", "core/tools/bench_cpus.py", "bench/wire/Cargo.toml"]),
+        ("test-event-logs", "tools/tests/event_logs.py", [event_log_source, "//tools/buck2:stall_watch.py"]),
+        ("test-stall-watch", "tools/tests/stall_watch.py",
+         ["tools/capped", "tools/test-filter", "tools/consumers", event_log_source, "//tools/buck2:stall_watch.py"]),
         ("test-fmt-checkers", "tools/tests/fmt_checkers.py",
          ["tools/check_agent_docs.py", "tools/check_doc_refs.py", "tools/check_repo_hygiene.py", "tools/check_spec_narration.py",
           "tools/check_workflows.py", "tools/doc_gate.py", "tools/doc_constants.py", "tools/sanitizers/run.py"]),

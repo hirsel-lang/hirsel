@@ -102,6 +102,7 @@ class Cycle(unittest.TestCase):
         shutil.copyfile(ROOT / 'tools/toolchain-dist/full-tests', self.author / 'tools/toolchain-dist/full-tests')
         (self.author / 'tools/toolchain-dist/full-tests').chmod(0o755)
         shutil.copyfile(ROOT / 'tools/buck2/event_logs.py', self.author / 'tools/buck2/event_logs.py')
+        shutil.copyfile(ROOT / 'tools/buck2/stall_watch.py', self.author / 'tools/buck2/stall_watch.py')
         shutil.copyfile(ROOT / 'tools/buck2/sentinel_depot.py', self.author / 'tools/buck2/sentinel_depot.py')
         shutil.copyfile(ROOT / 'tools/buck2/test_qualification.py', self.author / 'tools/buck2/test_qualification.py')
         shutil.copyfile(ROOT / 'tools/buck2/test_supervisor.py', self.author / 'tools/buck2/test_supervisor.py')

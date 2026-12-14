@@ -246,6 +246,7 @@ class FullTestsCliTest(unittest.TestCase):
         shutil.copyfile(SCRIPT, self.root / "tools/toolchain-dist/full-tests")
         (self.root / "tools/toolchain-dist/full-tests").chmod(0o755)
         shutil.copyfile(EVENT_LOGS, self.root / "tools/buck2/event_logs.py")
+        shutil.copyfile(ROOT / "tools/buck2/stall_watch.py", self.root / "tools/buck2/stall_watch.py")
         shutil.copyfile(ROOT / 'tools/buck2/sentinel_depot.py', self.root / 'tools/buck2/sentinel_depot.py')
         shutil.copyfile(QUALIFICATION, self.root / "tools/buck2/test_qualification.py")
         shutil.copyfile(SUPERVISOR, self.root / "tools/buck2/test_supervisor.py")

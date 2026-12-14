@@ -511,7 +511,7 @@ def emit_core_and_tool_script_gates(out: list[str], std_schema_vectors: str, emi
          host=True, needs_llvm=False, extra_env={"HIRSEL_TEST_OWNS_NETNS": "1"},
          files_env={"HIRSEL_TEST_DEPOT_HIRSEL": "//:hirsel-cli-bin-hirsel"},
          data=["//tools/buck2:test_launcher.sh", "//tools/buck2:test_body.sh", "//tools/buck2:depot_sandbox.py", "//tools/buck2:scratch.py", "//tools/buck2:test_qualification.py",
-               "//tools/buck2:test_supervisor.py", "//tools/buck2:sentinel_depot.py", "//tools/buck2:event_logs.py"])
+               "//tools/buck2:test_supervisor.py", "//tools/buck2:sentinel_depot.py", "//tools/buck2:event_logs.py", "//tools/buck2:stall_watch.py"])
     emit(out, "hirsel_script_test", name="test-buck2-launcher", script="tools/tests/buck2_launcher.py",
          data=["tools/tests/buck2_launcher.py"],
          files_env={"HIRSEL_TEST_LAUNCHER": "//tools/buck2:test_body.sh",
