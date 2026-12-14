@@ -3,8 +3,9 @@
 crates/hirsel-build-inputs/src/compiler_source.rs names the compiler's source:
 the pins and extra directories of compiler_source.toml and its crate closure
 (path dependencies, normal and build), each without the toml's skipped
-directories. The crate compiles that toml in and the build script hashes those
-files, so Buck must lay out exactly them; this module reads the same toml.
+directories or its ignored names at any depth. The crate compiles that toml in
+and the build script hashes those files, so Buck must lay out exactly them;
+this module reads the same toml.
 """
 
 from __future__ import annotations
@@ -41,10 +42,10 @@ def toolchain_packages(reads, root: pathlib.Path) -> list[str]:
     return hcfg.read(path, "toolchain_v1.Packages")["packages"]
 
 
-def lists(reads, root: pathlib.Path) -> tuple[list[str], list[str], list[str]]:
-    """compiler_source.toml's pins, extra and skipped lists."""
+def lists(reads, root: pathlib.Path) -> tuple[list[str], list[str], list[str], list[str]]:
+    """compiler_source.toml's pins, extra, skipped and ignored lists."""
     table = tomllib.loads(reads.text(root / LISTS))
-    return table["pins"], table["extra"], table["skipped"]
+    return table["pins"], table["extra"], table["skipped"], table["ignored"]
 
 
 def closure(root: pathlib.Path, start: str, nodes: dict, packages: dict, members) -> list[str]:
@@ -96,10 +97,11 @@ def bundle_inputs(reads, root: pathlib.Path):
 
 def identity_inputs(reads, root: pathlib.Path, start: str, nodes: dict, packages: dict, members):
     """The source closure, with explicit filegroups at nested Buck boundaries."""
-    pins, extra, skipped = lists(reads, root)
+    pins, extra, skipped, ignored = lists(reads, root)
     roots = closure(root, start, nodes, packages, members) + extra
     globs = OPERATOR_WIRE + [path for path in pins if path != PRODUCT] + [f"{r}/**" for r in roots]
     exclude = [f"{r}/{skip}/**" for r in roots for skip in skipped]
+    exclude += [f"{r}/**/{name}{tail}" for r in roots for name in ignored for tail in ("", "/**")]
     paths = {
         PRODUCT: "//tools/toolchain-dist:product.hcfg",
     }

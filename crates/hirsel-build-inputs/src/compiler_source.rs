@@ -9,6 +9,7 @@ pub struct Lists {
     pub pins: Vec<String>,
     pub extra: Vec<String>,
     pub skipped: Vec<String>,
+    pub ignored: Vec<String>,
 }
 
 pub fn lists() -> Lists {
@@ -19,6 +20,7 @@ pub fn lists() -> Lists {
         pins: array("pins"),
         extra: array("extra"),
         skipped: array("skipped"),
+        ignored: array("ignored"),
     }
 }
 
@@ -313,7 +315,7 @@ pub fn files(root: &Path, crate_dir: &str) -> io::Result<Vec<String>> {
     let lists = lists();
     let mut files = lists.pins.clone();
     for dir in roots(root, crate_dir, &lists)? {
-        walk(root, &dir, true, &lists.skipped, &mut files)?;
+        walk(root, &dir, true, &lists, &mut files)?;
     }
     files.sort();
     files.dedup();
@@ -330,7 +332,7 @@ fn walk(
     root: &Path,
     dir: &str,
     top: bool,
-    skipped: &[String],
+    lists: &Lists,
     files: &mut Vec<String>,
 ) -> io::Result<()> {
     for entry in fs::read_dir(root.join(dir))? {
@@ -339,18 +341,29 @@ fn walk(
         let name = name
             .to_str()
             .ok_or_else(|| io::Error::other(format!("{dir}: a non-UTF-8 name")))?;
-        if name.starts_with('.') || name == "BUCK" || (top && skipped.iter().any(|s| s == name)) {
+        if name.starts_with('.')
+            || name == "BUCK"
+            || (top && lists.skipped.iter().any(|s| s == name))
+            || lists.ignored.iter().any(|pattern| ignores(pattern, name))
+        {
             continue;
         }
         let path = format!("{dir}/{name}");
         // Buck lays inputs out as symbolic links: follow them.
         if fs::metadata(entry.path())?.is_dir() {
-            walk(root, &path, false, skipped, files)?;
+            walk(root, &path, false, lists, files)?;
         } else {
             files.push(path);
         }
     }
     Ok(())
+}
+
+fn ignores(pattern: &str, name: &str) -> bool {
+    match pattern.strip_prefix('*') {
+        Some(suffix) => name.ends_with(suffix),
+        None => name == pattern,
+    }
 }
 
 pub fn digest(root: &Path, crate_dir: &str) -> io::Result<([u8; 32], Vec<PathBuf>)> {
@@ -423,6 +436,9 @@ mod tests {
                 "SDK exports",
             ),
             ("crates/a/src/new.rs", "new"),
+            ("crates/a/src/deep/nested/mod.rs", "nested"),
+            ("crates/a/src/deep/nested/gen.py", "tool"),
+            ("crates/a/src/deep/tests/case.rs", "nested tests"),
         ] {
             write(path, text);
             let next = digest();
@@ -435,10 +451,29 @@ mod tests {
             "crates/hirsel-llvm/src/core/tests/law.rs",
             "crates/a/src/BUCK",
             "crates/t/src/lib.rs",
+            "crates/a/__pycache__/build.cpython-312.pyc",
+            "crates/a/src/deep/nested/__pycache__/gen.cpython-312.pyc",
+            "crates/a/src/deep/nested/gen.pyc",
+            "crates/a/src/deep/nested/gen.pyo",
+            "crates/hirsel-llvm/bridge/tools/__pycache__/gen.cpython-312.pyc",
         ] {
             write(path, "x");
             assert_eq!(digest(), last, "{path} is in the digest");
         }
+        let files = super::files(root, "crates/hirsel-core-driver").unwrap();
+        for path in [
+            "crates/a/src/deep/nested/mod.rs",
+            "crates/a/src/deep/nested/gen.py",
+            "crates/a/src/deep/tests/case.rs",
+        ] {
+            assert!(files.iter().any(|f| f == path), "{path} is not inventoried");
+        }
+        assert!(
+            !files
+                .iter()
+                .any(|f| f.contains("__pycache__") || f.ends_with(".pyc") || f.ends_with(".pyo")),
+            "{files:?}"
+        );
     }
 
     #[test]

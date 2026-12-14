@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 import json
+import re
 import subprocess
 import threading
 import tomllib
@@ -882,8 +883,44 @@ class CompilerSourceLists(unittest.TestCase):
             path.parent.mkdir(parents=True)
             text = (sync.ROOT / lists).read_text()
             path.write_text(text.replace('pins = [', 'pins = [\n    "tools/new.lock",', 1))
-            pins, _, _ = compiler_source.lists(sync.generated.Reads(root), root)
+            pins, *_ = compiler_source.lists(sync.generated.Reads(root), root)
         self.assertIn('tools/new.lock', pins)
+
+    def test_identity_inputs_drop_python_bytecode_at_any_depth_and_keep_nested_sources(self):
+        """Buck lays out what the compiler-id build script hashes; a bytecode
+        cache a tool run leaves in a crate must change neither."""
+        import compiler_source
+
+        def matches(pattern, path):
+            regex = re.escape(pattern).replace(r'\*\*/', '(?:.*/)?').replace(r'/\*\*', '(?:/.*)?')
+            return re.fullmatch(regex.replace(r'\*', '[^/]*'), path) is not None
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            lists = root / compiler_source.LISTS
+            lists.parent.mkdir(parents=True)
+            lists.write_bytes((sync.ROOT / compiler_source.LISTS).read_bytes())
+            sources = ['crates/d/src/main.rs', 'crates/a/src/lib.rs', 'crates/a/src/deep/nested/mod.rs',
+                       'crates/a/src/deep/nested/gen.py', 'crates/a/src/deep/tests/case.rs',
+                       'crates/a/src/deep/fixture.hirsel', 'crates/hirsel-llvm/bridge/tools/gen.py']
+            ignored = ['crates/a/tests/law.rs', 'crates/a/__pycache__/build.cpython-312.pyc',
+                       'crates/a/src/deep/nested/__pycache__/gen.cpython-312.pyc',
+                       'crates/a/src/deep/nested/gen.pyc', 'crates/a/src/deep/nested/gen.pyo',
+                       'crates/hirsel-llvm/bridge/tools/__pycache__/gen.cpython-312.pyc']
+            for path in sources + ignored:
+                (root / path).parent.mkdir(parents=True, exist_ok=True)
+                (root / path).write_text(path)
+            packages = {
+                'd': {'manifest_path': str(root / 'crates/d/Cargo.toml'),
+                      'dependencies': [{'kind': None, 'path': str(root / 'crates/a')}]},
+                'a': {'manifest_path': str(root / 'crates/a/Cargo.toml'), 'dependencies': []},
+            }
+            nodes = {'d': {'deps': []}, 'a': {'deps': []}}
+            globs, exclude, _ = compiler_source.identity_inputs(
+                sync.generated.Reads(root), root, 'd', nodes, packages, set(packages))
+        laid_out = {path for path in sources + ignored
+                    if any(matches(g, path) for g in globs) and not any(matches(e, path) for e in exclude)}
+        self.assertEqual(laid_out, set(sources))
 
 
 class NativePoolRouting(unittest.TestCase):
