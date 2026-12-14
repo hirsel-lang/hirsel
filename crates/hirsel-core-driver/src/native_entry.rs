@@ -34,6 +34,9 @@ pub(crate) mod testing {
 #[cfg(test)]
 mod child_call_class_law;
 #[cfg(test)]
+mod engine_law;
+pub use hirsel_pkg::installed::registration::Engine;
+#[cfg(test)]
 mod recording_slots_law;
 pub(crate) mod slab_host;
 mod start;
@@ -574,8 +577,14 @@ impl<'a> Plan<'a> {
                 || self.entry_providers.is_empty() && self.sim_providers.fs.is_some())
     }
 
+    /// The runtime archive this link needs, from the contained modules its
+    /// checked reachable foreign leaves call into.
+    pub(crate) fn engine(&self) -> Engine {
+        foreign::engine(&self.contained)
+    }
+
     pub(crate) fn runs_in_atom_executable(&self) -> bool {
-        self.contained.is_empty() && !self.coverage && !self.is_place() && !self.sim_world()
+        self.engine() == Engine::Base && !self.coverage && !self.is_place() && !self.sim_world()
     }
 
     /// Whether the program runs in a slab host: nothing it links is foreign or
@@ -584,7 +593,7 @@ impl<'a> Plan<'a> {
     /// image it launched.
     pub(crate) fn runs_in_slab(&self) -> bool {
         self.foreign.is_empty()
-            && self.contained.is_empty()
+            && self.engine() == Engine::Base
             && !self.coverage
             && !self.place
             && self.activation.is_none()

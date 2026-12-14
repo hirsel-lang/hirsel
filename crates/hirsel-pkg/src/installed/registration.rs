@@ -17,6 +17,16 @@ pub enum Observation {
     Observed,
 }
 
+/// The target runtime archive a link needs: the base archive, or the
+/// contained archive, which is the base plus the contained module engine.
+/// A link's checked reachable foreign code decides it, never its caller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Engine {
+    Base,
+    Contained,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Flavour {
     pub observation: Observation,

@@ -79,6 +79,15 @@ impl<'a> Function<'a> {
     }
 }
 
+/// Contained exactly when a reached leaf is a contained module; native
+/// foreign leaves link against the base archive.
+pub(super) fn engine(modules: &[Contained<'_>]) -> super::Engine {
+    match modules.is_empty() {
+        true => super::Engine::Base,
+        false => super::Engine::Contained,
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Runtime {
     Foreign,
