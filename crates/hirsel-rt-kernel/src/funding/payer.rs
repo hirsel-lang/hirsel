@@ -109,23 +109,46 @@ impl Payer {
             self.settle(bytes);
         }
     }
-    /// A pointer match proves this is the canonical current record. The slow
-    /// path follows unions, reusing `context` to avoid TLS lookups on the same
-    /// domain.
+    /// A pointer match proves this is the canonical current record. An
+    /// expanded same-domain root the running task owns, still pinned, is
+    /// credited in place: exactly `settle_local`'s `root == self` arm. The
+    /// slow path follows unions and foreign owners, reusing `context` to
+    /// avoid TLS lookups on the same domain.
     #[inline(always)]
     pub fn settle_in(self, context: &crate::Context, bytes: u64) {
-        if bytes != 0 && self.0.as_ptr().cast::<LimitRecord>() == context.limit_record() {
-            // SAFETY: current is canonical and task-exclusive; this block's
-            // outstanding bytes prevent reuse of its stored payer slot.
-            unsafe {
-                let r = &mut *self.local();
-                #[cfg(feature = "prof")]
-                self.observe(r.available);
-                r.refund_block(bytes);
+        if bytes != 0 {
+            let current = context.limit_record();
+            if self.0.as_ptr().cast::<LimitRecord>() == current
+                || self.owned_root_in(context, current)
+            {
+                // SAFETY: current is canonical and task-exclusive, or this is
+                // a pinned root the running task owns; this block's
+                // outstanding bytes prevent reuse of its stored payer slot.
+                unsafe {
+                    let r = &mut *self.local();
+                    #[cfg(feature = "prof")]
+                    self.observe(r.available);
+                    r.refund_block(bytes);
+                }
+                return;
             }
-        } else {
-            self.settle_in_slow(context, bytes);
         }
+        self.settle_in_slow(context, bytes);
+    }
+
+    /// Whether `self` is a root of `current`'s expanded domain with no union
+    /// parent, a structural pin, and the running task as its live owner.
+    #[inline(always)]
+    fn owned_root_in(self, context: &crate::Context, current: *mut LimitRecord) -> bool {
+        // SAFETY: Context keeps its current record's complete slot live.
+        let current = unsafe { Self::from_current(current) };
+        if self.slot().domain != current.slot().domain || self.domain().compact() {
+            return false;
+        }
+        // SAFETY: the domain is expanded and the running task serializes
+        // routing reads in its own domain.
+        let links = unsafe { &*self.links_expanded() };
+        links.parent.is_none() && links.refs != 0 && links.live.owner == context.running_id()
     }
 
     #[cold]

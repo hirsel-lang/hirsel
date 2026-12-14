@@ -195,6 +195,26 @@ fn nested_limits_keep_their_charges_through_growth_and_exit() {
     assert_eq!(context.available(), 4096);
 }
 
+/// A context-carrying free of an outer-scope block inside a nested limit
+/// credits the outer root in place, never the nested current record; the
+/// nested block, freed after its limit exits, follows the union to the root.
+#[test]
+fn an_outer_free_inside_a_nested_limit_credits_the_outer_root() {
+    let mut context = context::new(4096);
+    let outer = Block::new(&context, Some(40), 40, 8).unwrap().into_raw();
+    context.limit_enter(1000).unwrap();
+    let inner = Block::new(&context, Some(24), 24, 8).unwrap().into_raw();
+    assert_eq!(context.available(), 976);
+    // SAFETY: this context allocated both blocks and frees each once.
+    unsafe { hirsel_rt_kernel::block::free_in(&context, outer, 40) };
+    assert_eq!(context.available(), 976);
+    context.limit_exit();
+    // 4096 - 40 - 1000 + 40 (outer refund) + 976 (unused nested capacity).
+    assert_eq!(context.available(), 4072);
+    unsafe { hirsel_rt_kernel::block::free_in(&context, inner, 24) };
+    assert_eq!(context.available(), 4096);
+}
+
 #[test]
 fn dirty_inbox_aggregates_bytes_and_zero_pins_among_many_clean_records() {
     let context = context::new(64);
