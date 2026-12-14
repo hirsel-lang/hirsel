@@ -9,6 +9,10 @@ use hirsel_core_net::tcp_options::{
 use hirsel_rt_host::{
     entry::*,
     host_file::Files,
+    net::{
+        hirsel_core_net_narrow, hirsel_core_net_narrow_begin, hirsel_core_net_narrow_ceiling,
+        hirsel_core_net_narrow_end,
+    },
     udp_net::{
         abi::{
             hirsel_core_host_udp_bind, hirsel_core_host_udp_open, hirsel_core_host_udp_recv,
@@ -119,6 +123,14 @@ fn p3_s5_udp_hw_timestamps_enabled_loopback_unavailable() {
 }
 
 #[test]
+fn p3_s5_udp_dscp_host_grant_narrowing_and_batch_prevalidation() {
+    run_child(
+        "dscp_host_grant_and_narrowing",
+        Some("host_v1.Network(net: Some(NetSettings(udp_dscp: Some([0, 46]))))"),
+    );
+}
+
+#[test]
 fn p3_s5_udp_child() {
     let Ok(law) = std::env::var("P3_S5_LAW") else {
         return;
@@ -157,6 +169,7 @@ fn p3_s5_udp_child() {
             "busy_poll_ceiling" => run_busy_poll_ceiling(&mut context, n),
             #[cfg(target_os = "linux")]
             "hw_loopback_unavailable" => run_hw_loopback(&mut context, n, c),
+            "dscp_host_grant_and_narrowing" => run_dscp_host_grant_and_narrowing(&mut context, n),
             other => panic!("unknown P3_S5_LAW: {other}"),
         }
 
@@ -382,5 +395,126 @@ unsafe fn run_hw_loopback(context: *mut hirsel_rt_kernel::Context, n: u64, clock
                 ns: 0,
             })
         );
+    }
+}
+
+unsafe fn narrow_udp_dscp(
+    context: *mut hirsel_rt_kernel::Context,
+    parent: u64,
+    allowed_dscp: u64,
+) -> u64 {
+    unsafe {
+        let b = hirsel_core_net_narrow_begin(context, parent, 1).value;
+        assert_eq!(
+            hirsel_core_net_narrow(context, b, 3, 0, 0, 0x7f000001, 32, 0, 1, 65535, 1).error,
+            IoError::OK
+        );
+        assert_eq!(
+            hirsel_core_net_narrow_ceiling(context, b, 0, 0, 0, 0, allowed_dscp, 1).error,
+            IoError::OK
+        );
+        let narrowed = hirsel_core_net_narrow_end(context, b, 1);
+        assert_eq!(narrowed.error, IoError::OK);
+        narrowed.value
+    }
+}
+
+unsafe fn run_dscp_host_grant_and_narrowing(context: *mut hirsel_rt_kernel::Context, n: u64) {
+    const DENIED: IoError = IoError { tag: 1, code: 0 };
+    unsafe {
+        let plain = UdpOptionsAbi::encode_raw(4, 1536, 0, 0, 0, None, 0);
+        let bound = hirsel_core_host_udp_bind(context, n, 0, 0, 0x7f000001, 0, &plain, 1);
+        assert_eq!(bound.error, IoError::OK);
+        let to = CoreAddr {
+            ip: hirsel_core_net::Ip::from(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+            port: bound.port,
+        };
+        let payload = b"ab";
+        let tx_data = Buffer {
+            data: payload.as_ptr().cast_mut(),
+            len: payload.len(),
+            capacity: payload.len(),
+        };
+        let send_batch = |sender: u64, pkts: &[TestTxCarrier]| {
+            let tx_pkts = Buffer {
+                data: pkts.as_ptr().cast_mut().cast(),
+                len: pkts.len(),
+                capacity: pkts.len(),
+            };
+            hirsel_core_host_udp_send(context, sender, &tx_data, &tx_pkts, 0, 0, 0, 1)
+        };
+        let pkt = |at: u64, ecn: u8, dscp: u8| TestTxCarrier {
+            case: 0,
+            at,
+            len: 1,
+            to,
+            ecn,
+            dscp,
+        };
+
+        let root_sender = hirsel_core_host_udp_open(context, n, false, &plain, 1);
+        assert_eq!(root_sender.error, IoError::OK);
+        assert_eq!(
+            send_batch(root_sender.value, &[pkt(0, 1, 46), pkt(1, 2, 10)]).error,
+            DENIED
+        );
+
+        let voice = narrow_udp_dscp(context, n, 1u64 << 46);
+        let voice_sender = hirsel_core_host_udp_open(context, voice, false, &plain, 1);
+        assert_eq!(voice_sender.error, IoError::OK);
+        assert_eq!(
+            send_batch(voice_sender.value, &[pkt(0, 1, 0)]).error,
+            DENIED
+        );
+        let ok = send_batch(voice_sender.value, &[pkt(1, 2, 46)]);
+        assert_eq!(ok.error, IoError::OK);
+        assert_eq!(ok.value, 1);
+
+        let empty = narrow_udp_dscp(context, voice, 1u64 | (1u64 << 10));
+        let empty_sender = hirsel_core_host_udp_open(context, empty, false, &plain, 1);
+        assert_eq!(empty_sender.error, IoError::OK);
+        for code in [0u8, 10, 46] {
+            assert_eq!(
+                send_batch(empty_sender.value, &[pkt(0, 0, code)]).error,
+                DENIED
+            );
+        }
+
+        let mut rx_storage = [0u8; 8];
+        let mut rx_data = Buffer {
+            data: rx_storage.as_mut_ptr(),
+            len: 0,
+            capacity: rx_storage.len(),
+        };
+        let mut rx_pkts_storage = [TestPacketCarrier {
+            case: 0,
+            stamp: TestStampCarrier {
+                ns: 0,
+                domain_or_none: 2,
+                quality: 0,
+                _pad: [0; 6],
+            },
+            at: 0,
+            len: 0,
+            peer: CoreAddr {
+                ip: hirsel_core_net::Ip::from(std::net::IpAddr::V4(
+                    std::net::Ipv4Addr::UNSPECIFIED,
+                )),
+                port: 0,
+            },
+            truncated: false,
+            ecn: 0,
+        }; 4];
+        let mut rx_pkts = Buffer {
+            data: rx_pkts_storage.as_mut_ptr().cast(),
+            len: 0,
+            capacity: rx_pkts_storage.len(),
+        };
+        let got =
+            hirsel_core_host_udp_recv(context, bound.value, &mut rx_data, &mut rx_pkts, 0, 0, 0, 1);
+        assert_eq!(got.error, IoError::OK);
+        assert_eq!(got.value, 1);
+        assert_eq!(&rx_storage[..rx_data.len], b"b");
+        assert_eq!(rx_pkts_storage[0].ecn, 2);
     }
 }

@@ -133,10 +133,12 @@ fn server(take port: Served[NetOp]) -> bool waits {
                 handled = handled + 1
             },
             TcpInfo(socket: _, room: _) => {
-                let mut info_buf: Bytes = list.with_capacity(96)
+                let mut info_buf: Bytes = list.with_capacity(104)
                 let mut j: u64 = 0
-                while j < 96 {
-                    let b: u8 = if j == 8 {
+                while j < 104 {
+                    let b: u8 = if j == 2 {
+                        0x08u8
+                    } else if j == 8 {
                         250u8
                     } else if j == 20 {
                         0xa8u8
@@ -148,7 +150,7 @@ fn server(take port: Served[NetOp]) -> bool waits {
                     list.push(mut info_buf, b)
                     j = j + 1
                 }
-                assert(provide.fill(mut server, mut call, info_buf) == 96)
+                assert(provide.fill(mut server, mut call, info_buf) == 104)
                 let _ = provide.reply(mut server, take call, provide.net_reply(TransportInfo))
                 handled = handled + 1
             },
@@ -258,7 +260,11 @@ fn roundtrip(tasks: Tasks) -> bool waits {
         return false
     }
     let Ok(info) = net.info(sock) else { return false }
-    if info.rtt_us != 250 || info.snd_mss != 1448 {
+    if info.rtt_us != 250
+        || info.snd_mss != 1448
+        || info.unsent_bytes != Some(0u32)
+        || info.peer_window_bytes != None
+    {
         return false
     }
     let (r, w) = net.split(take sock)
