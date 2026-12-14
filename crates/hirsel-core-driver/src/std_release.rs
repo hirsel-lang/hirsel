@@ -71,7 +71,7 @@ mod selection;
 mod stored;
 use stored::{code_name, load_record, named_rows, record_files, whole};
 
-const STD_SCHEMA: u32 = 19;
+const STD_SCHEMA: u32 = 20;
 
 /// The largest body, in LLVM instructions after the std's optimiser, the std
 /// lends a program's inliner. LLVM's inline cost decides each call site; this
@@ -130,6 +130,8 @@ struct StdModule {
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 enum Edge {
     Inlined(u32),
+    /// The part consumes its module's members ([`StdModule::members`]).
+    Module,
     Private(u32),
     Shared(u32),
     Imported(u32),

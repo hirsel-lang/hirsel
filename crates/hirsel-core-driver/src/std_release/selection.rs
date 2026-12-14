@@ -189,7 +189,13 @@ fn node_name(record: &StdRecord, node: usize) -> String {
             unit.identity.definition.to_string()
         }
         Some(unit) => format!("{}[{}]", unit.identity.definition, unit.identity.symbol()),
-        None => format!("part:{}", record.parts[node - record.units.len()].def.name),
+        None => match record.parts.get(node - record.units.len()) {
+            Some(part) => format!("part:{}", part.def.name),
+            None => {
+                let module = node - record.units.len() - record.parts.len();
+                format!("module:{}", record.modules[module].namespace)
+            }
+        },
     }
 }
 
@@ -199,21 +205,37 @@ struct Reached {
     via: Vec<Option<Option<usize>>>,
 }
 
-/// Nodes are members, then parts. A member reaches its callers, the parts
-/// that consume it, and nothing else; a part reaches the parts that name it
-/// and the member it defines.
+/// Nodes are members, then parts, then modules. A member reaches its
+/// callers, the parts that define it, and its modules; a module reaches
+/// the parts that consume it; a part reaches the parts that name it and the
+/// member it defines.
 fn reach(record: &StdRecord, seeds: impl Iterator<Item = usize>) -> Reached {
     let units = record.units.len();
-    let mut reverse = vec![Vec::new(); units + record.parts.len()];
+    let modules = units + record.parts.len();
+    let mut reverse = vec![Vec::new(); modules + record.modules.len()];
     for (at, unit) in record.units.iter().enumerate() {
         for &callee in &unit.edges {
             reverse[callee as usize].push(at);
+        }
+    }
+    let mut consumed = vec![false; record.modules.len()];
+    for part in &record.parts {
+        if part.edges.contains(&Edge::Module) {
+            consumed[part.def.module] = true;
+        }
+    }
+    for (m, module) in record.modules.iter().enumerate() {
+        if consumed[m] {
+            for &member in &module.members {
+                reverse[member as usize].push(modules + m);
+            }
         }
     }
     for (p, part) in record.parts.iter().enumerate() {
         for edge in &part.edges {
             let from = match *edge {
                 Edge::Inlined(at) => at as usize,
+                Edge::Module => modules + part.def.module,
                 Edge::Private(q) | Edge::Shared(q) | Edge::Imported(q) => units + q as usize,
             };
             reverse[from].push(units + p);
@@ -299,13 +321,8 @@ mod laws {
             edges,
             object: None,
         };
-        let inlined = |names: &[&str]| -> Vec<Edge> {
-            sorted(names.iter().map(|n| at(n)).collect())
-                .into_iter()
-                .map(Edge::Inlined)
-                .collect()
-        };
-        let mut client_a = inlined(&["cb_a", "client_a", "ctl"]);
+        let inlined = |name: &str| vec![Edge::Inlined(at(name))];
+        let mut client_a = inlined("client_a");
         client_a.push(Edge::Private(3));
         StdRecord {
             schema: STD_SCHEMA,
@@ -337,16 +354,11 @@ mod laws {
                     id("client_b").symbol(),
                     1,
                     Some("client_b"),
-                    inlined(&["cb_b", "client_b", "ctl"]),
+                    inlined("client_b"),
                 ),
-                part(id("other").symbol(), 2, Some("other"), inlined(&["other"])),
-                part(
-                    "private".into(),
-                    0,
-                    None,
-                    inlined(&["cb_a", "client_a", "ctl"]),
-                ),
-                part(id("ctl").symbol(), 1, Some("ctl"), inlined(&["ctl"])),
+                part(id("other").symbol(), 2, Some("other"), inlined("other")),
+                part("private".into(), 0, None, vec![Edge::Module]),
+                part(id("ctl").symbol(), 1, Some("ctl"), inlined("ctl")),
             ],
             shared: BTreeSet::new(),
         }

@@ -158,6 +158,7 @@ fn unsound(record: &StdRecord) -> Option<&'static str> {
     }
     let edge_in_range = |edge: &Edge| match *edge {
         Edge::Inlined(at) => (at as usize) < units,
+        Edge::Module => true,
         Edge::Private(at) | Edge::Shared(at) | Edge::Imported(at) => (at as usize) < parts,
     };
     if !record.parts.iter().all(|part| {

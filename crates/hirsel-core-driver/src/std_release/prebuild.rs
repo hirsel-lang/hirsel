@@ -309,8 +309,8 @@ impl StdRecord {
     }
 
     /// Order the record canonically and give each part its key and edges:
-    /// the member it defines, every member it consumes, and every part its
-    /// object names.
+    /// the member it defines or else its module's members, and every part
+    /// its object names.
     fn close(
         &mut self,
         kin: ContentHash,
@@ -353,6 +353,7 @@ impl StdRecord {
             .filter(|(p, name)| !name.is_empty() && self.parts[*p].def.strong)
             .map(|(p, name)| (name.as_slice(), p as u32))
             .collect();
+        let mut module_digests = vec![None; self.modules.len()];
         let mut keyed = Vec::with_capacity(self.parts.len());
         for (p, part) in self.parts.iter().enumerate() {
             let name = part.def.name.as_bytes();
@@ -360,16 +361,31 @@ impl StdRecord {
                 .and_then(|stem| symbols.get(stem))
                 .or_else(|| symbols.get(name))
                 .copied();
-            let consumed = match unit {
-                Some(at) => closure(&self.units, at),
-                None if content_named(&part.def.name) => Vec::new(),
-                None => self.modules[part.def.module].members.clone(),
+            // A member's digest covers its whole closure, and a selection
+            // reaches a member from every member of that closure, so one
+            // edge stands for all of it.
+            let (digest, mut edges) = match unit {
+                Some(at) => (Some(digests[at as usize]), vec![Edge::Inlined(at)]),
+                None if content_named(&part.def.name) => (None, Vec::new()),
+                None => {
+                    let module = part.def.module;
+                    let digest = match module_digests[module] {
+                        Some(digest) => digest,
+                        None => {
+                            let members: Vec<ContentHash> = (self.modules[module].members)
+                                .iter()
+                                .map(|&at| digests[at as usize])
+                                .collect();
+                            let digest = hirsel_core_ids::encoding::key(
+                                "hirsel.core-std-module.v1",
+                                &members,
+                            )?;
+                            *module_digests[module].insert(digest)
+                        }
+                    };
+                    (Some(digest), vec![Edge::Module])
+                }
             };
-            let digest: Vec<ContentHash> = match unit {
-                Some(at) => vec![digests[at as usize]],
-                None => consumed.iter().map(|&at| digests[at as usize]).collect(),
-            };
-            let mut edges: Vec<Edge> = consumed.into_iter().map(Edge::Inlined).collect();
             for referenced in part.object.iter().flat_map(|o| &o.adjacency.referenced) {
                 let Some(&q) = named.get(referenced.as_slice()) else {
                     continue;
@@ -389,7 +405,7 @@ impl StdRecord {
             edges.sort_unstable();
             edges.dedup();
             let key = hirsel_core_ids::encoding::key(
-                "hirsel.core-std-part.v2",
+                "hirsel.core-std-part.v3",
                 &(kin, scope, &finals[p], part.def.strong, digest),
             )?;
             keyed.push((key, unit, edges));
@@ -405,18 +421,6 @@ impl StdRecord {
 
 fn content_named(name: &str) -> bool {
     name.starts_with("hirsel.g.") || name.starts_with("hirsel.llvm.cleanup.")
-}
-
-/// The members `at` reaches over call edges, itself included, in order.
-fn closure(units: &[StdUnit], at: u32) -> Vec<u32> {
-    let mut seen = BTreeSet::new();
-    let mut pending = vec![at];
-    while let Some(at) = pending.pop() {
-        if seen.insert(at) {
-            pending.extend(units[at as usize].edges.iter().copied());
-        }
-    }
-    seen.into_iter().collect()
 }
 
 /// Each member's digest over its whole consumed closure: its strongly
@@ -933,5 +937,59 @@ mod key_laws {
         assert_ne!(callee[0], base[0]);
         assert_ne!(callee[1], base[1]);
         assert_eq!(callee[2], base[2]);
+    }
+
+    /// The encoded record of a call chain `m0 → … → m(n-1)` in one module,
+    /// one part per member and a private part beside them.
+    fn chain_record_bytes(n: u32) -> usize {
+        let name = |i: u32| format!("m{i:05}");
+        let units = (0..n)
+            .map(|i| StdUnit {
+                identity: id(&name(i)),
+                owner: ContentHash::of_bytes(name(i).as_bytes()),
+                member: None,
+                files: Vec::new(),
+                edges: if i + 1 < n { vec![i + 1] } else { Vec::new() },
+            })
+            .collect();
+        let mut record = StdRecord::new(true, None, Vec::new(), units, BTreeSet::new());
+        record.modules = vec![StdModule {
+            namespace: "$m0$std".into(),
+            exports: BTreeSet::new(),
+            lends: false,
+            lent: Bare::default(),
+            members: (0..n).collect(),
+        }];
+        record.parts = (0..n)
+            .map(|i| id(&name(i)).symbol())
+            .chain(["private".to_owned()])
+            .map(|name| StdPart {
+                key: ContentHash::default(),
+                def: Part {
+                    name,
+                    strong: false,
+                    module: 0,
+                },
+                unit: None,
+                edges: Vec::new(),
+                object: None,
+            })
+            .collect();
+        record
+            .close(ContentHash::of_bytes(b"kin"), None, &[])
+            .unwrap();
+        encode(&record).unwrap().len()
+    }
+
+    /// Every member of a chain consumes the rest of it, so a record that
+    /// spelled out each part's closure would quadruple when the chain
+    /// doubles. A packed library's record has thousands of members.
+    #[test]
+    fn a_closed_record_grows_linearly_with_a_call_chain() {
+        let (small, large) = (chain_record_bytes(1024), chain_record_bytes(2048));
+        assert!(
+            large * 2 < small * 5,
+            "{small} bytes at 1024 members, {large} at 2048"
+        );
     }
 }
