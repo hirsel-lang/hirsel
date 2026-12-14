@@ -1,5 +1,7 @@
 //! Symmetric native TCP option application, refuse-never-clamp readback,
 //! `host.tcp.kernel_bytes` / `host.net.busy_poll_us` allowances, and live updates.
+#[cfg(all(feature = "unit-check", target_os = "linux"))]
+use crate::os_net::BUSY_POLL_READ_FAULTS;
 #[cfg(feature = "unit-check")]
 use crate::os_net::NODELAY_FAULTS;
 use crate::{
@@ -448,9 +450,17 @@ fn read_tcp_effective_options(
         .max(0) as u32;
 
     #[cfg(target_os = "linux")]
-    let busy_poll_us = get_int(fd, libc::SOL_SOCKET, libc::SO_BUSY_POLL)
-        .unwrap_or(0)
-        .max(0) as u32;
+    let busy_poll_us = {
+        #[cfg(feature = "unit-check")]
+        let fault = BUSY_POLL_READ_FAULTS.with_borrow_mut(|queue| queue.pop_front());
+        #[cfg(not(feature = "unit-check"))]
+        let fault: Option<i32> = None;
+        let raw = match fault {
+            Some(code) => Err(code),
+            None => get_int(fd, libc::SOL_SOCKET, libc::SO_BUSY_POLL),
+        };
+        raw.map_err(map_option_errno)?.max(0) as u32
+    };
     #[cfg(not(target_os = "linux"))]
     let busy_poll_us = 0;
 

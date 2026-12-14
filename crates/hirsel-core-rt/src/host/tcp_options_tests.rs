@@ -205,6 +205,8 @@ fn p3_s1_child() {
             "law2_defaults_and_clamp" => run_law2_defaults_and_clamp(&mut context, n),
             "law2_zero_kernel_bytes" => run_law2_zero_kernel_bytes(&mut context, n),
             "law2_inherited_listener" => run_law2_inherited_listener(&mut context, n),
+            #[cfg(target_os = "linux")]
+            "law_busy_poll_readback_fault" => run_busy_poll_readback_fault(&mut context, n),
             other => panic!("unknown P3_S1_LAW: {other}"),
         }
 
@@ -536,5 +538,72 @@ unsafe fn run_law2_inherited_listener(context: *mut hirsel_rt_kernel::Context, n
         hirsel_core_socket_drop(context, accepted.value);
         hirsel_core_socket_drop(context, l.value);
         drop(client);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn p3_s1_busy_poll_readback_error_propagates() {
+    run_child("law_busy_poll_readback_fault", None);
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn run_busy_poll_readback_fault(context: *mut hirsel_rt_kernel::Context, n: u64) {
+    use hirsel_rt_host::os_net::BUSY_POLL_READ_FAULTS;
+
+    unsafe {
+        let def_abi = TcpOptionsAbi::encode(&TcpOptions::defaults(), 0);
+        let l = hirsel_core_host_listen_with(context, n, 0, 0, 0x7f000001, 0, 8, &def_abi, 1);
+        assert_eq!(l.error, IoError::OK);
+        let c = hirsel_core_host_connect_with(
+            context, n, 0, 0, 0x7f000001, l.port, &def_abi, 0, 0, 0, 1,
+        );
+        assert_eq!(c.error, IoError::OK);
+
+        let baseline = read_effective(context, c.value);
+        assert_eq!(baseline.busy_poll_us, 0);
+
+        for (errno, expected) in [
+            (
+                libc::ENOPROTOOPT,
+                IoError {
+                    tag: 8,
+                    code: OPTION_UNSUPPORTED,
+                },
+            ),
+            (
+                libc::EOPNOTSUPP,
+                IoError {
+                    tag: 8,
+                    code: OPTION_UNSUPPORTED,
+                },
+            ),
+            (
+                libc::EINVAL,
+                IoError {
+                    tag: 8,
+                    code: libc::EINVAL as u32,
+                },
+            ),
+            (libc::EACCES, IoError { tag: 1, code: 0 }),
+        ] {
+            BUSY_POLL_READ_FAULTS.with_borrow_mut(|q| q.push_back(errno));
+            let mut abi = TcpEffectiveOptionsAbi::default();
+            let out = hirsel_core_net_tcp_options(context, c.value, &mut abi, 1);
+            assert!(
+                BUSY_POLL_READ_FAULTS.with_borrow(|q| q.is_empty()),
+                "fault queue not drained for errno {errno}"
+            );
+            assert_eq!(
+                out.error, expected,
+                "getsockopt(SO_BUSY_POLL) errno {errno} must propagate, not fabricate busy_poll_us: 0"
+            );
+        }
+
+        let after = read_effective(context, c.value);
+        assert_eq!(after.busy_poll_us, 0);
+
+        hirsel_core_socket_drop(context, c.value);
+        hirsel_core_socket_drop(context, l.value);
     }
 }

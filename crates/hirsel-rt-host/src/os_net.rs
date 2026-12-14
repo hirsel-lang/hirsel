@@ -159,6 +159,9 @@ thread_local! {
     /// Queued errnos injected in place of `TCP_NODELAY` on a freshly accepted socket.
     pub static NODELAY_FAULTS: std::cell::RefCell<std::collections::VecDeque<i32>> =
         const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+    /// Queued errnos injected in place of `getsockopt(SOL_SOCKET, SO_BUSY_POLL)` in unit tests.
+    pub static BUSY_POLL_READ_FAULTS: std::cell::RefCell<std::collections::VecDeque<i32>> =
+        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
 }
 
 /// Per-connection failures one accept call absorbs: `EPERM` and `EOPNOTSUPP` can recur
