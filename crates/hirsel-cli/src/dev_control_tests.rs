@@ -48,6 +48,40 @@ fn selected_receipt_retains_first_cause_across_newer_saves() {
     );
 }
 
+/// A failed install that reopens the previous generation keeps the edit's
+/// failure and names both the attempted and the actually serving image, so a
+/// waiter can never read the predecessor as the activated edit.
+#[test]
+fn failed_receipt_names_attempted_and_serving_images() {
+    let state = State::new(None, json!({}));
+    let edit = "d".repeat(64);
+    let serving = json!({"generation":"4","release":"0a".repeat(32)});
+    state.active(Some(serving.clone()));
+    state.begin(edit.clone()).unwrap();
+    // A recovered pending generation failed; the edit's own attempt replaces it.
+    state.generation(3);
+    state.failed(Cause::Failure {
+        summary: "migration failed; OLD reopened",
+    });
+    state.generation(5);
+    state.release([0x0b; 32]);
+    state.failed(Cause::Failure {
+        summary: "install outcome uncertain",
+    });
+    let (receipt, refusal) = state.finish(Outcome::Failed, None);
+    assert_eq!(receipt["state"], "Failed");
+    assert_eq!(
+        receipt["attempted"],
+        json!({"edit":edit,"sequence":"1","generation":"5","release":"0b".repeat(32)})
+    );
+    assert_eq!(receipt["active"], serving);
+    assert_eq!(
+        receipt["cause"],
+        json!({"kind":"Failure","summary":"install outcome uncertain"})
+    );
+    assert!(refusal.is_some());
+}
+
 fn read_test_frame(stream: &mut UnixStream) -> Vec<u8> {
     let mut header = [0u8; 4];
     stream.read_exact(&mut header).unwrap();

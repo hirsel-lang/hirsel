@@ -185,6 +185,7 @@ struct Supervisor<'a> {
     places: std::cell::OnceCell<hirsel_launch::places::Harness>,
     admission: std::cell::RefCell<hirsel_core_driver::code_admission::DevFrames>,
     superseded: Option<([Option<u64>; 3], u64)>,
+    attempt: Option<cycle::Attempt>,
 }
 
 impl<'a> Supervisor<'a> {
@@ -246,6 +247,7 @@ impl<'a> Supervisor<'a> {
     ) -> Result<(), Error> {
         self.prune_superseded();
         let previous = self.locator.generations();
+        self.reported(image.reference);
         self.locator.active = Some(image.reference);
         self.locator.pending = None;
         self.directory.save(&self.locator)?;
@@ -679,6 +681,9 @@ impl<'a> Supervisor<'a> {
                 if let Err(error) = result {
                     eprintln!("hirsel dev: install outcome uncertain: {error}");
                 }
+                self.control.failed(control::Cause::Failure {
+                    summary: "install outcome uncertain",
+                });
                 self.recover(pending, None)?;
             }
         }
@@ -941,6 +946,7 @@ fn serve_place(
         places: std::cell::OnceCell::new(),
         admission: Default::default(),
         superseded: None,
+        attempt: None,
     };
     let mut result = watch(&mut dev, discovery);
     dev.prune_superseded();

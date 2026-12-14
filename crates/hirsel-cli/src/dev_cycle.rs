@@ -1,6 +1,6 @@
 use super::{
-    Error, Sources, Supervisor, compiler, control, fallback_sources, image_ref_json, notifications,
-    source_state, sources, stopped, web_assets,
+    Error, ImageRef, Sources, Supervisor, compiler, control, fallback_sources, image_ref_json,
+    notifications, packed::UNREPORTED, source_state, sources, stopped, web_assets,
 };
 use std::{
     collections::BTreeMap,
@@ -12,6 +12,27 @@ pub(super) enum Cycle {
     Unchanged,
     Settled,
     Superseded,
+}
+
+/// The image a build cycle tries to serve. `release` stays unknown until the
+/// candidate exists, and for a module image until that generation reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Attempt {
+    pub(super) generation: u64,
+    pub(super) release: Option<[u8; 32]>,
+}
+
+/// An edit activates only when the serving image is exactly the attempted
+/// generation and release. A predecessor that reopens after a failed or
+/// uncertain install, a restarted older image, or an unreported release all
+/// leave the edit unactivated, whatever generation number serves.
+pub(super) fn activated(attempt: Option<Attempt>, serving: Option<ImageRef>) -> bool {
+    matches!(
+        (attempt, serving),
+        (Some(attempt), Some(serving))
+            if attempt.generation == serving.number
+                && attempt.release == Some(serving.identity)
+    )
 }
 
 pub(super) fn watch(
@@ -60,6 +81,7 @@ pub(super) fn watch(
         dev.prune_superseded();
         if build {
             build = false;
+            dev.attempt = None;
             dev.cycle_started = Some(Instant::now());
             if tracing {
                 trace::begin();
@@ -95,9 +117,8 @@ pub(super) fn watch(
                     Ok(Cycle::Settled)
                 }
             };
-            let current = dev.active.as_ref().map(|active| active.image.reference);
-            let advanced =
-                current.is_some_and(|new| predecessor.is_none_or(|old| new.number != old.number));
+            let serving = dev.active.as_ref().map(|active| active.image.reference);
+            let advanced = result.is_ok() && activated(dev.attempt, serving);
             let superseded = predecessor.filter(|_| advanced).map(image_ref_json);
             let outcome = if stopped() {
                 Outcome::Interrupted
@@ -108,7 +129,7 @@ pub(super) fn watch(
             } else if matches!(result, Ok(Cycle::Unchanged)) {
                 eprintln!("hirsel dev: unchanged");
                 Outcome::Unchanged
-            } else if result.is_ok() && advanced {
+            } else if advanced {
                 Outcome::Activated
             } else {
                 dev.control.failed(Cause::Failure {
@@ -272,6 +293,30 @@ fn web_url_path(path: &Path, dist_root: &Path, web_root: &Path) -> String {
 }
 
 impl Supervisor<'_> {
+    fn attempt(&mut self, generation: u64, release: [u8; 32]) {
+        let release = (release != UNREPORTED).then_some(release);
+        self.attempt = Some(Attempt {
+            generation,
+            release,
+        });
+        self.control.generation(generation);
+        if let Some(release) = release {
+            self.control.release(release);
+        }
+    }
+
+    /// Learns the attempted module release from its own generation's report.
+    pub(super) fn reported(&mut self, serving: ImageRef) {
+        if let Some(attempt) = &mut self.attempt
+            && attempt.generation == serving.number
+            && attempt.release.is_none()
+            && serving.identity != UNREPORTED
+        {
+            attempt.release = Some(serving.identity);
+            self.control.release(serving.identity);
+        }
+    }
+
     fn build(&mut self, inputs: &Sources, changed: &dyn Fn() -> bool) -> Result<Cycle, Error> {
         use compiler::{RequestKind, ResultKind};
         if let Err(error) = self.directory.verify(&inputs.protected) {
@@ -279,14 +324,18 @@ impl Supervisor<'_> {
             return Ok(Cycle::Settled);
         }
         if let Some(pending) = self.locator.pending {
-            self.control.generation(pending.new.number);
+            self.attempt(pending.new.number, pending.new.identity);
             self.recover(pending, None)?;
-            return Ok(Cycle::Settled);
+            // A recovered generation may predate this edit, so it never answers
+            // for it: once recovery settles, the edit gets its own attempt.
+            if self.locator.pending.is_some() || stopped() {
+                return Ok(Cycle::Settled);
+            }
         }
         let generation = self.directory.allocate()?;
         let number = generation.number();
         let path = generation.path().to_path_buf();
-        self.control.generation(number);
+        self.attempt(number, UNREPORTED);
         let args = self.options.module_args(self.directory, &path, inputs)?;
         let program_args = self.options.build_args(self.directory, &path, inputs)?;
         self.executable_args =
@@ -355,6 +404,9 @@ impl Supervisor<'_> {
                 if stopped() {
                     return Ok(Cycle::Settled);
                 }
+                if let Ok(candidate) = &image {
+                    self.attempt(number, candidate.reference.identity);
+                }
                 match image {
                     Ok(_) if changed() => Ok(Cycle::Superseded),
                     Ok(candidate) => {
@@ -405,3 +457,7 @@ impl Supervisor<'_> {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "dev_cycle_tests.rs"]
+mod tests;

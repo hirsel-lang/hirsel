@@ -156,6 +156,8 @@ struct Attempt {
     sequence: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     generation: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    release: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -290,6 +292,7 @@ impl State {
                 edit,
                 sequence: sequence.to_string(),
                 generation: None,
+                release: None,
             },
             active: state.active.clone(),
             superseded: None,
@@ -303,9 +306,22 @@ impl State {
         Ok(sequence)
     }
 
+    /// Names the generation the latest edit attempts. A new attempt within the
+    /// same cycle drops the release and cause recorded for an earlier one.
     pub(super) fn generation(&self, generation: u64) {
         if let Some(receipt) = self.session.lock().unwrap().receipts.back_mut() {
-            receipt.attempted.generation = Some(generation.to_string());
+            let generation = Some(generation.to_string());
+            if receipt.attempted.generation != generation {
+                receipt.attempted.release = None;
+                receipt.cause = None;
+            }
+            receipt.attempted.generation = generation;
+        }
+    }
+
+    pub(super) fn release(&self, release: [u8; 32]) {
+        if let Some(receipt) = self.session.lock().unwrap().receipts.back_mut() {
+            receipt.attempted.release = Some(hirsel_core_ids::hex::encode(&release));
         }
     }
 
