@@ -6,9 +6,11 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -19,7 +21,10 @@ import generated
 from llvm_projection_fixture import install as setUpModule
 
 
-class BuckClient(unittest.TestCase):
+class ClientCheckout(unittest.TestCase):
+    # The fake client records exactly when Buck itself was reached.
+    BINARY = '#!/bin/sh\nprintf "%s\\n" "$@" > "$(dirname "$0")/called"\nexit 17\n'
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -34,8 +39,7 @@ class BuckClient(unittest.TestCase):
         dist.mkdir()
         for name in ('product.py', 'hcfg.py', 'product.hcfg'):
             shutil.copy(SCRIPTS.parent / 'toolchain-dist' / name, dist / name)
-        # The fake client records exactly when Buck itself was reached.
-        binary = '#!/bin/sh\nprintf "%s\\n" "$@" > "$(dirname "$0")/called"\nexit 17\n'
+        binary = self.BINARY
         state = self.root / '.buck2'
         (state / 'bin').mkdir(parents=True)
         pin = {'executable_sha256': hashlib.sha256(binary.encode()).hexdigest()}
@@ -85,6 +89,8 @@ class BuckClient(unittest.TestCase):
     def run_client(self, *args):
         return subprocess.run([str(self.client), *args], cwd=self.root, capture_output=True, text=True)
 
+
+class BuckClient(ClientCheckout):
     def test_changed_or_added_input_refuses_before_buck(self):
         for change in ('edit', 'add'):
             with self.subTest(change=change):
@@ -207,6 +213,125 @@ class BuckClient(unittest.TestCase):
                 self.assertIn('python3 tools/buck2/prepare.py', result.stderr)
                 self.assertEqual(len(result.stderr.splitlines()), 1)
                 self.assertFalse(self.called.exists())
+
+
+def eventually(condition, what, seconds=30):
+    deadline = time.monotonic() + seconds
+    while not condition():
+        if time.monotonic() > deadline:
+            raise AssertionError(f'timed out waiting for {what}')
+        time.sleep(0.05)
+
+
+def descendants(pid):
+    found, stack = [], [pid]
+    while stack:
+        for task in Path(f'/proc/{stack.pop()}/task').glob('*'):
+            try:
+                kids = [int(kid) for kid in (task / 'children').read_text().split()]
+            except OSError:
+                continue
+            found += kids
+            stack += kids
+    return found
+
+
+@unittest.skipUnless(Path('/proc/self/task').is_dir(), 'walks the process tree through /proc')
+class DetachedRun(ClientCheckout):
+    """A build whose waiter an agent tool kills on its wall clock (Buck builds 9a3d992f at 30 min,
+    932af165 at 10 min) kept no exit status, and the daemon cancelled its in-flight kit actions, which
+    the next build re-executed from zero (535a1ab8, 32c43f62)."""
+
+    # Each call appends its pid, prints on both streams, waits for its own gate ($GATE), and exits
+    # with $EXIT.
+    BINARY = ('#!/bin/sh\nd="$(dirname "$0")"\necho $$ >> "$d/calls"\necho "out $GATE $*"\necho "err $GATE" >&2\n'
+              'while [ ! -e "$d/release-$GATE" ]; do sleep 0.05; done\nexit "$EXIT"\n')
+
+    def setUp(self):
+        super().setUp()
+        self.bin = self.root / '.buck2/bin'
+        self.waiters = []
+        self.addCleanup(self.finish)
+        logs = tempfile.TemporaryDirectory()
+        self.addCleanup(logs.cleanup)
+        self.logs = Path(logs.name)
+
+    def finish(self):
+        for gate in ('a', 'b'):
+            (self.bin / f'release-{gate}').touch()
+        for waiter in self.waiters:
+            waiter.kill()
+            waiter.wait()
+
+    def calls_made(self):
+        calls = self.bin / 'calls'
+        return [int(pid) for pid in calls.read_text().split()] if calls.exists() else []
+
+    def start(self, *args, gate='a', code=0, detach=True):
+        log = self.logs / f'waiter-{len(self.waiters)}.err'
+        env = dict(os.environ, GATE=gate, EXIT=str(code))
+        if detach:
+            env['HIRSEL_BUCK2_DETACH'] = '1'
+        waiter = subprocess.Popen([str(self.client), *args], cwd=self.root, stdout=subprocess.PIPE,
+                                  stderr=log.open('wb'), start_new_session=True, env=env)
+        self.waiters.append(waiter)
+        return waiter, log
+
+    def run_name(self, log):
+        eventually(lambda: 'detached run ' in log.read_text(), 'the run name')
+        return log.read_text().split('detached run ', 1)[1].split(';', 1)[0]
+
+    def test_a_killed_waiter_leaves_the_run_to_finish_and_reattach_returns_its_status(self):
+        args = ['build', '--target-platforms', '//tools/buck2:release', '//:hirsel-toolchain', '--show-full-output']
+        first, log = self.start(*args, code=17)
+        run = self.run_name(log)
+        eventually(lambda: self.calls_made(), 'the client to start')
+        # As an agent tool's timeout does: the whole tree and process group, without warning.
+        for pid in [first.pid, *descendants(first.pid)]:
+            os.kill(pid, signal.SIGKILL)
+        first.wait()
+        (client,) = self.calls_made()
+        os.kill(client, 0)  # still running: the daemon has not been told to cancel
+
+        again = subprocess.Popen([str(self.client), 'reattach', run], cwd=self.root, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE)
+        self.waiters.append(again)
+        (self.bin / 'release-a').touch()
+        out, err = again.communicate(timeout=30)
+        self.assertEqual(again.returncode, 17, err)
+        self.assertEqual(self.calls_made(), [client])
+        # The whole run's output, from its start, reaches the waiter that reattached.
+        self.assertEqual(out.decode(), f'out a {" ".join(args)}\n')
+        self.assertIn(b'err a', err)
+        # A finished run still answers with its own status.
+        self.assertEqual(self.run_client('reattach', run).returncode, 17)
+
+    def test_overlapping_identical_runs_each_report_their_own_status(self):
+        """An identical invocation started while an earlier one is running or finishing never
+        shares, replaces or removes the earlier run's directory or exit status."""
+        args = ['build', '//:hirsel-toolchain']
+        old, old_log = self.start(*args, gate='a', code=0)
+        eventually(lambda: len(self.calls_made()) == 1, 'the first run')
+        new, new_log = self.start(*args, gate='b', code=3)
+        eventually(lambda: len(self.calls_made()) == 2, 'the second run')
+        self.assertNotEqual(self.run_name(old_log), self.run_name(new_log))
+        (self.bin / 'release-a').touch()
+        self.assertEqual(old.wait(timeout=30), 0, old_log.read_text())
+        # A third identical invocation after the first finished must not touch its record either.
+        third, third_log = self.start(*args, gate='b', code=5)
+        (self.bin / 'release-b').touch()
+        self.assertEqual(new.wait(timeout=30), 3, new_log.read_text())
+        self.assertEqual(third.wait(timeout=30), 5, third_log.read_text())
+        for log, code in ((old_log, 0), (new_log, 3), (third_log, 5)):
+            self.assertEqual(self.run_client('reattach', self.run_name(log)).returncode, code)
+
+    def test_without_the_opt_in_the_client_runs_in_the_callers_own_process(self):
+        """Watched and capped wrappers and CI probe, cap and time the process they started."""
+        (self.bin / 'release-a').touch()
+        waiter, log = self.start('test', '//:target', code=17, detach=False)
+        self.assertEqual(waiter.wait(timeout=30), 17, log.read_text())
+        self.assertEqual(self.calls_made(), [waiter.pid])
+        self.assertFalse((self.root / 'buck-out/client-runs').exists())
 
 
 class PrivateLlvmTree(unittest.TestCase):
