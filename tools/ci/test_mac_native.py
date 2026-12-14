@@ -1,6 +1,6 @@
 """Drive the Mac unittest runner with libtest-shaped subprocess output."""
 
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout
 from io import StringIO
 import json
 import os
@@ -8,6 +8,7 @@ from pathlib import Path
 import signal
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -191,7 +192,13 @@ class NativeDriverTest(unittest.TestCase):
 
 class FastMacTest(unittest.TestCase):
     def test_build_uses_only_cli_and_asan_runtime_harnesses(self):
+        @contextmanager
+        def fake_cargo_home(env=None):
+            yield dict(os.environ if env is None else env, CARGO_HOME="/tmp/patched-cargo")
+
         with tempfile.TemporaryDirectory() as scratch, patch.object(
+            mac_native, "patched_cargo_home", side_effect=fake_cargo_home,
+        ), patch.object(
             mac_native, "cargo_executable", side_effect=["cli", "runtime"],
         ) as cargo:
             manifest = Path(scratch) / "native-tests.json"
@@ -199,9 +206,54 @@ class FastMacTest(unittest.TestCase):
             self.assertEqual(json.loads(manifest.read_text()), {"hirsel-cli": "cli", "hirsel-core-rt": "runtime"})
             cli, runtime = cargo.call_args_list
             self.assertEqual(cli.args[0], ["cargo", "test", "--locked", "--no-run", "-p", "hirsel-cli", "--lib"])
+            self.assertEqual(cli.args[1]["CARGO_HOME"], "/tmp/patched-cargo")
             self.assertEqual(runtime.args[0], ["cargo", "test", "--locked", "--no-run", "-p",
                                                "hirsel-core-rt", "--lib", "--target=aarch64-apple-darwin"])
+            self.assertEqual(runtime.args[1]["CARGO_HOME"], "/tmp/patched-cargo")
             self.assertIn("-Zsanitizer=address", runtime.args[1]["RUSTFLAGS"])
+
+    def test_patched_cargo_home_extracts_and_patches_wasmtime_without_touching_base(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            base_home = root / "base-cargo"
+            index_name = "index.crates.io-test"
+            cache_dir = base_home / "registry/cache" / index_name
+            cache_dir.mkdir(parents=True)
+            (base_home / "registry/index").mkdir(parents=True)
+            (base_home / "config.toml").write_text("[build]\njobs = 2\n")
+
+            staging = root / "staging" / mac_native.WASMTIME_CRATE
+            staging.mkdir(parents=True)
+            (staging / "marker.txt").write_text("unpatched\n")
+            archive = cache_dir / f"{mac_native.WASMTIME_CRATE}.crate"
+            with tarfile.open(archive, "w:gz") as crate:
+                crate.add(staging, arcname=mac_native.WASMTIME_CRATE)
+
+            fake_patch = root / "patch.py"
+            fake_patch.write_text(
+                "from pathlib import Path\n"
+                "import sys\n"
+                "(Path(sys.argv[1]) / 'marker.txt').write_text('patched\\n')\n"
+            )
+
+            with patch.object(mac_native, "WASMTIME_PATCH", fake_patch):
+                with mac_native.patched_cargo_home({"CARGO_HOME": str(base_home)}) as patched_env:
+                    iso_home = Path(patched_env["CARGO_HOME"])
+                    self.assertNotEqual(iso_home, base_home)
+                    self.assertTrue((iso_home / "registry/cache").is_symlink())
+                    self.assertTrue((iso_home / "registry/index").is_symlink())
+                    self.assertTrue((iso_home / "config.toml").is_symlink())
+                    unpacked = iso_home / "registry/src" / index_name / mac_native.WASMTIME_CRATE
+                    self.assertEqual((unpacked / "marker.txt").read_text(), "patched\n")
+                    self.assertEqual((unpacked / ".cargo-ok").read_text(), '{"v":1}')
+                    self.assertFalse((base_home / "registry/src").exists())
+                self.assertFalse(iso_home.exists())
+
+    def test_patched_cargo_home_refuses_missing_wasmtime_archive(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            with self.assertRaisesRegex(SystemExit, f"missing {mac_native.WASMTIME_CRATE}.crate"):
+                with mac_native.patched_cargo_home({"CARGO_HOME": scratch}):
+                    pass
 
     def test_runs_every_fast_selector_and_refuses_a_zero_body(self):
         with tempfile.TemporaryDirectory() as scratch:

@@ -3,7 +3,7 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 import json
 import os
 from pathlib import Path
@@ -12,6 +12,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tarfile
 import tempfile
 
 RUNTIME_TESTS = ("--lib", (
@@ -102,6 +103,8 @@ COMMAND_DIR = ROOT / "crates" / COMMAND
 LINUX_ONLY = "launcher::laws::cgroup_lifecycle"
 COMPILER_IDENTITY_LAW = "a_link_id_is_not_the_compiler"
 LINK_KIT = "root//tools/buck2/native-toolchain:kit"
+WASMTIME_CRATE = "wasmtime-48.0.10"
+WASMTIME_PATCH = ROOT / "third-party/fixups/wasmtime/checkpoints.py"
 DRIVER_RUNTIMES = {
     "HIRSEL_CORE_RT_ARCHIVE": "hirsel-core-rt-archives",
     "HIRSEL_CORE_RT_SCRIPTED_ARCHIVE": "core-scripted-runtime-archives",
@@ -111,6 +114,44 @@ DRIVER_RUNTIMES = {
     "HIRSEL_CORE_RT_PROF_ARCHIVE": "hirsel-core-rt-prof-archives",
     "HIRSEL_CORE_RT_PROF_RECORD_ARCHIVE": "hirsel-core-rt-prof-record-archives",
 }
+
+
+@contextmanager
+def patched_cargo_home(env=None):
+    """Build Cargo crates against a private CARGO_HOME carrying the Wasmtime checkpoint patch."""
+    base_env = os.environ if env is None else env
+    base_home = Path(base_env.get("CARGO_HOME") or Path.home() / ".cargo")
+    cache_root = base_home / "registry/cache"
+    archives = sorted(cache_root.glob(f"*/{WASMTIME_CRATE}.crate"))
+    if not archives:
+        raise SystemExit(
+            f"missing {WASMTIME_CRATE}.crate in {cache_root}; run `cargo fetch --locked` "
+            "or review the Wasmtime continuation patch before upgrading"
+        )
+    with tempfile.TemporaryDirectory(prefix="hirsel-cargo-home-") as scratch:
+        home = Path(scratch)
+        registry = home / "registry"
+        src_root = registry / "src"
+        src_root.mkdir(parents=True)
+        os.symlink(cache_root, registry / "cache")
+        for relative in ("registry/index", "git", "config.toml", "config"):
+            source = base_home / relative
+            if source.exists():
+                os.symlink(source, home / relative)
+        for archive in archives:
+            index_src = src_root / archive.parent.name
+            index_src.mkdir(parents=True, exist_ok=True)
+            with tarfile.open(archive, "r:gz") as crate:
+                if hasattr(tarfile, "data_filter"):
+                    crate.extractall(index_src, filter="data")
+                else:
+                    crate.extractall(index_src)
+            unpacked = index_src / WASMTIME_CRATE
+            if not unpacked.is_dir():
+                raise SystemExit(f"{archive}: expected extracted directory {WASMTIME_CRATE}")
+            subprocess.run([sys.executable, str(WASMTIME_PATCH), str(unpacked)], check=True)
+            (unpacked / ".cargo-ok").write_text('{"v":1}')
+        yield dict(base_env, CARGO_HOME=str(home))
 
 
 def cargo_executable(command, env, *, test):
@@ -134,14 +175,15 @@ def cargo_executable(command, env, *, test):
 
 def build(destination, suites=SUITES):
     harnesses = {}
-    for package, (selection, _) in suites.items():
-        command = ["cargo", "test", "--locked", "--no-run", "-p", package, selection]
-        env = os.environ.copy()
-        if package == "hirsel-core-rt":
-            command.append("--target=aarch64-apple-darwin")
-            env["RUSTC_BOOTSTRAP"] = "1"
-            env["RUSTFLAGS"] = f"{env.get('RUSTFLAGS', '')} -Zsanitizer=address"
-        harnesses[package] = cargo_executable(command, env, test=True)
+    with patched_cargo_home(os.environ) as base_env:
+        for package, (selection, _) in suites.items():
+            command = ["cargo", "test", "--locked", "--no-run", "-p", package, selection]
+            env = base_env.copy()
+            if package == "hirsel-core-rt":
+                command.append("--target=aarch64-apple-darwin")
+                env["RUSTC_BOOTSTRAP"] = "1"
+                env["RUSTFLAGS"] = f"{env.get('RUSTFLAGS', '')} -Zsanitizer=address"
+            harnesses[package] = cargo_executable(command, env, test=True)
     destination.write_text(json.dumps(harnesses) + "\n")
 
 
@@ -207,8 +249,12 @@ def buck_outputs(*targets):
 
 
 def build_driver(destination, inputs):
+    with patched_cargo_home(os.environ) as env:
+        _build_driver_with_env(destination, inputs, env)
+
+
+def _build_driver_with_env(destination, inputs, env):
     options = ["--locked", "--profile", "checked", "-p", DRIVER]
-    env = os.environ.copy()
     fault_env = dict(env, RUSTFLAGS=f"{env.get('RUSTFLAGS', '')} --cfg hirsel_fault_laws")
     harness = cargo_executable(["cargo", "test", *options, "--lib", "--no-run"], env, test=True)
     cli = ["--locked", "--profile", "checked", "-p", "hirsel-cli"]
