@@ -574,6 +574,72 @@ test('[loopback] DS03: a full publisher keeps the success visible until Complete
   await idle(a);
 });
 
+test(`[loopback] DS08: only the delivered image advances until Complete repairs the due view`, async () => {
+  const slots = 1;
+  const net = new Loopback(seed());
+  // Distinct codec instances give the same tally two independent wire interests.
+  const codec = net.binding.subscription;
+  const isolated = new class extends Loopback {
+    override readonly binding = {...net.binding, subscription: (kind: Parameters<typeof codec>[0]) => ({...codec(kind)})};
+  }(seed());
+  track(isolated);
+  const first = await isolated.install('A', 'A');
+  assert.ok(first instanceof RealInstallation);
+  const wire = new BatchTrace();
+  const a = await first.restart(wire);
+  a.connect();
+  await settled(a);
+  const views = Array.from({length: slots + 1}, () => {
+    const handle = a.api.boardTally(1n);
+    const view = local(handle, tallyRules(a.api));
+    const rows: Visible[] = [];
+    view.watch(tallyValue, 1n, answer => rows.push(wire.callback(handle, view, answer)));
+    return {view, rows};
+  });
+  await settled(a);
+  assert.equal(a.serving, views.length);
+  const ids = views.map(v => v.rows.at(-1)!.sub!);
+  assert.equal(new Set(ids).size, views.length);
+  for (const {view, rows} of views) {
+    assert.equal(ready(view.read(tallyValue, 1n)), 4n);
+    rows.length = 0;
+  }
+  a.hold(true);
+  isolated.groupSlots = slots;
+  const call = quiet(a.api.increment({counter: 1n, by: 1n}));
+  await settled(a);
+  for (const {view} of views) assert.equal(ready(view.read(tallyValue, 1n)), 5n);
+  a.release('all');
+  await settled(a);
+  assert.deepEqual(await isolated.effects(), [{intent: 'a1', op: 1}]);
+  assert.deepEqual(a.outbox(), []);
+  const batches = () => views.flatMap(v => v.rows.flatMap(r => r.batch ? [r.batch] : []));
+  assert.equal(batches().length, 1);
+  const [batch] = batches();
+  assert.deepEqual(batch.replies, [[1n, 0n]]);
+  assert.deepEqual(batch.round, {advances: [[1n, {tag: 'Some', value: 0n}]], due: [ids[slots]]});
+  assert.deepEqual(batch.groups, ids.slice(0, slots).map(id => [id, 'Complete']));
+  const beforeRepair = views.map(v => v.rows.at(-1)!);
+  isolated.repair();
+  a.hold(false);
+  await settled(a);
+  for (const [i, last] of beforeRepair.entries()) {
+    assert.deepEqual([last.due, last.proof, last.committed, last.displayed, last.decided], i === slots
+      ? [true, [null], 4n, 5n, [call.intent]] : [false, [0n], 5n, 5n, []]);
+  }
+  assert.equal(batches().length, 2);
+  assert.deepEqual(batches()[1].groups, [[ids[slots], 'Complete']]);
+  assert.deepEqual(batches()[1].replies, []);
+  for (const {view, rows} of views) {
+    const last = rows.at(-1)!;
+    assert.deepEqual([last.due, last.proof, last.committed, last.decided], [false, [0n], 5n, []]);
+    for (const row of rows) assert.equal(row.displayed, 5n);
+    view.close();
+  }
+  await settled(a);
+  await idle(a);
+});
+
 type Order = 'together' | 'fate' | 'content' | 'peer';
 async function increments(open: Open, order: Order, mutants?: Mutants) {
   const net = open(seed(), mutants);

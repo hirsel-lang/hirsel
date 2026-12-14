@@ -190,7 +190,35 @@ export function localFeeds(session, { intentArgs, label = '', onError } = {}) {
             known.clear();
             undecodable.clear();
         }
+        retire();
         changed();
+    }
+    // A delivered success is dropped once no open feed's image still owes it: one image covering it
+    // must not take it from another whose proof is older (a due image keeps it until Complete repairs it).
+    function retire() {
+        for (const k of known.values()) {
+            if (!k.decided)
+                continue;
+            let owed = false;
+            for (const entry of entries.values()) {
+                const state = (/**
+                 * @type {Sub | undefined}
+                 */
+                (subscriptionReader((/**
+                 * @type {never}
+                 */
+                (entry.handle)))?.state));
+                if (!state?.active)
+                    continue;
+                const current = !!state.image && !state.restored;
+                if (standing(k, current ? state.proof : undefined, current && !state.due, false) !== undefined) {
+                    owed = true;
+                    break;
+                }
+            }
+            if (!owed)
+                known.delete(k.id);
+        }
     }
     // The session is observed only while a feed is attached, so a client without feeds pays nothing per exchange.
     /**
@@ -200,7 +228,7 @@ export function localFeeds(session, { intentArgs, label = '', onError } = {}) {
     function watch() {
         stops = [
             session.observe(published),
-            session.observeIntents(() => { learn(); units++; changed(); }),
+            session.observeIntents(() => { learn(); retire(); units++; changed(); }),
             session.observeState(changed),
         ];
         learn();
@@ -228,11 +256,8 @@ export function localFeeds(session, { intentArgs, label = '', onError } = {}) {
             const s = standing(k, current ? state.proof : undefined, current && !state.due, blocked);
             if (s === 'withheld')
                 blocked = true;
-            if (s === undefined) {
-                if (k.decided)
-                    known.delete(k.id);
+            if (s === undefined)
                 continue;
-            }
             out.push({ id: k.id, order: k.order, want: k.want, args: k.args, standing: s });
         }
         return out;
@@ -374,6 +399,8 @@ export function localFeeds(session, { intentArgs, label = '', onError } = {}) {
                         entries.delete(handle);
                         if (entries.size === 0 && !closed)
                             unwatch();
+                        else
+                            retire();
                         handle.unsubscribe();
                     },
                     ...(pin && { pin }),
