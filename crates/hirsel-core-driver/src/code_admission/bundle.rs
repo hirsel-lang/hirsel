@@ -190,7 +190,7 @@ fn publication_entries(
                 }
                 Err(err) => return Err(err),
             };
-            let bytes = read_verified(file, kind, object, budget)?;
+            let bytes = read_unverified(file, kind, object, budget)?;
             entries.lock().unwrap().insert(key, copy(&bytes)?);
             Ok(bytes)
         },

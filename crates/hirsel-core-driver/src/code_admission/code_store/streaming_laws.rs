@@ -662,18 +662,19 @@ fn resident_admission_replays_unchanged_packs_and_keeps_durable_refusals() {
     let reused = (0..recipe.packs.len() as u32)
         .find(|&idx| Some(idx) != entry.pack)
         .unwrap();
-    let path = store.path(ObjectKind::Body, recipe.packs[reused as usize].hash);
+    let pack = recipe.packs[reused as usize].hash;
+    let path = store.path(ObjectKind::Body, pack);
     let mut bytes = std::fs::read(&path).unwrap();
     *bytes.last_mut().unwrap() ^= 1;
     std::fs::remove_file(&path).unwrap();
     std::fs::write(&path, bytes).unwrap();
     let refusal = cold(root);
-    assert!(refusal.is_err());
+    assert_eq!(refusal, Err(format!("{:?}", AdmissionError::Hash(pack))));
     assert_eq!(resident(root).0, refusal);
 }
 
 #[test]
-fn resident_admission_rereads_a_cached_loose_group() {
+fn resident_admission_rereads_each_cached_loose_object() {
     let fixture = Fixture::leaf();
     let dir = tempfile::tempdir().unwrap();
     let store = CodeStore::new(dir.path());
@@ -700,19 +701,20 @@ fn resident_admission_rereads_a_cached_loose_group() {
     assert_eq!(resident(), Ok(1));
     assert_eq!(resident(), Ok(1));
 
-    let path = store.path(ObjectKind::Group, fixture.recipe.groups[0].hash);
-    let original = std::fs::read(&path).unwrap();
-    let mut bytes = original.clone();
-    *bytes.last_mut().unwrap() ^= 1;
-    std::fs::remove_file(&path).unwrap();
-    std::fs::write(&path, bytes).unwrap();
-    let refusal = cold();
-    assert!(refusal.is_err());
-    assert_eq!(resident(), refusal);
+    for key in fixture.objects.keys() {
+        let path = store.path(key.kind, key.hash);
+        let original = std::fs::read(&path).unwrap();
+        let mut bytes = original.clone();
+        *bytes.last_mut().unwrap() ^= 1;
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        let refusal = Err(format!("{:?}", AdmissionError::Hash(key.hash)));
+        assert_eq!((cold(), resident()), (refusal.clone(), refusal), "{key:?}");
 
-    std::fs::remove_file(&path).unwrap();
-    std::fs::write(&path, original).unwrap();
-    assert_eq!(resident(), Ok(1));
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, original).unwrap();
+        assert_eq!(resident(), Ok(1));
+    }
 }
 
 #[test]

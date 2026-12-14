@@ -256,18 +256,15 @@ pub(super) fn admit_local_with_verifier_cached<const ASSEMBLY: bool>(
         prepared.as_deref(),
         source,
         |kind, object, budget| {
-            request.read_held(
-                kind,
-                object,
-                budget,
-                |kind, object, budget| match read_stored_object(store, kind, object, budget) {
+            request.read_held(kind, object, budget, |kind, object, budget| {
+                match read_stored_unverified(store, kind, object, budget) {
                     Ok(bytes) => Ok(bytes),
                     Err(AdmissionError::Missing(_))
                         if prepared
                             .as_ref()
                             .is_some_and(|p| p.contains(kind, object.hash)) =>
                     {
-                        read_stored_object(
+                        read_stored_unverified(
                             &prepared.as_ref().unwrap().objects,
                             kind,
                             object,
@@ -275,8 +272,8 @@ pub(super) fn admit_local_with_verifier_cached<const ASSEMBLY: bool>(
                         )
                     }
                     Err(err) => Err(err),
-                },
-            )
+                }
+            })
         },
     )
 }
@@ -347,7 +344,7 @@ impl AdmissionStore {
                     VerifyCore::Admission,
                     reservation.prepared.as_ref(),
                     source,
-                    |kind, object, budget| reservation.read(kind, object, budget),
+                    |kind, object, budget| reservation.read_unverified(kind, object, budget),
                 )
             },
         )

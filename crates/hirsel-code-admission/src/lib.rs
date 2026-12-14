@@ -202,10 +202,7 @@ pub fn verify_release<A>(
 ) -> Result<(VerifiedCore, A), AdmissionError> {
     let load = |kind: ObjectKind, object: &ObjectRef, debit: &Debit<'_>| {
         let bytes = load(kind, object, debit)?;
-        if bytes.len() as u64 != object.len {
-            return Err(AdmissionError::Hash(object.hash));
-        }
-        check_hash(kind.hash(&bytes), object.hash)?;
+        check_object(kind, object, &bytes)?;
         Ok(bytes)
     };
     let previous = match &verify_core {
@@ -526,6 +523,17 @@ pub fn check_recipe_hash(bytes: &[u8], root: ContentHash) -> Result<(), Admissio
         return Err(AdmissionError::Unsupported("code frame version"));
     }
     check_hash(Recipe::hash(bytes), root)
+}
+
+pub fn check_object(
+    kind: ObjectKind,
+    object: &ObjectRef,
+    bytes: &[u8],
+) -> Result<(), AdmissionError> {
+    if bytes.len() as u64 != object.len {
+        return Err(AdmissionError::Hash(object.hash));
+    }
+    check_hash(kind.hash(bytes), object.hash)
 }
 
 pub fn check_hash(actual: ContentHash, expected: ContentHash) -> Result<(), AdmissionError> {

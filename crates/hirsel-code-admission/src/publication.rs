@@ -345,12 +345,9 @@ pub fn load_member(
     kind: ObjectKind,
     object: &ObjectRef,
 ) -> Result<Vec<u8>, AdmissionError> {
-    let bytes = entries
-        .get(&bundle_key(kind, object.hash))
-        .ok_or(AdmissionError::Missing(object.hash))?;
-    if bytes.len() as u64 != object.len {
-        return Err(AdmissionError::Hash(object.hash));
-    }
-    check_hash(kind.hash(bytes), object.hash)?;
-    copy(bytes)
+    copy(
+        entries
+            .get(&bundle_key(kind, object.hash))
+            .ok_or(AdmissionError::Missing(object.hash))?,
+    )
 }

@@ -682,7 +682,7 @@ impl AdmissionStore {
                     .upgrade()
                     .filter(|pass| pass.root == root && pass.limits == *limits);
                 let load = |kind, object: &ObjectRef, budget: &Debit<'_>| {
-                    reservation.read(kind, object, budget)
+                    reservation.read_unverified(kind, object, budget)
                 };
                 let release = if let Some(pass) = hit {
                     for (&key, row) in &reservation.objects {
@@ -708,7 +708,12 @@ impl AdmissionStore {
                             return Err(AdmissionError::Unsupported("engine operation tag"));
                         }
                     }
-                    let link_archives = verify_archives(root, &recipe, held, load)?;
+                    let link_archives =
+                        verify_archives(root, &recipe, held, |kind, object, budget| {
+                            let bytes = load(kind, object, budget)?;
+                            check_object(kind, object, &bytes)?;
+                            Ok(bytes)
+                        })?;
                     RuntimeRelease {
                         closure: pass,
                         recipe_bytes,

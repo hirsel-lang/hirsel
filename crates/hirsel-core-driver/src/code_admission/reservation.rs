@@ -371,12 +371,27 @@ impl Reservation<'_> {
         object: &hirsel_core_ir::release_recipe::ObjectRef,
         budget: &hirsel_core_ir::decode::Debit<'_>,
     ) -> Result<Vec<u8>, AdmissionError> {
-        let file = self
-            .open(ObjectKey {
-                kind,
-                hash: object.hash,
-            })
-            .map_err(|error| super::object_error(object.hash, error))?;
-        super::read_verified(file, kind, object, budget)
+        super::read_verified(self.file(kind, object)?, kind, object, budget)
+    }
+
+    pub(super) fn read_unverified(
+        &self,
+        kind: ObjectKind,
+        object: &hirsel_core_ir::release_recipe::ObjectRef,
+        budget: &hirsel_core_ir::decode::Debit<'_>,
+    ) -> Result<Vec<u8>, AdmissionError> {
+        super::read_unverified(self.file(kind, object)?, kind, object, budget)
+    }
+
+    fn file(
+        &self,
+        kind: ObjectKind,
+        object: &hirsel_core_ir::release_recipe::ObjectRef,
+    ) -> Result<Object, AdmissionError> {
+        self.open(ObjectKey {
+            kind,
+            hash: object.hash,
+        })
+        .map_err(|error| super::object_error(object.hash, error))
     }
 }

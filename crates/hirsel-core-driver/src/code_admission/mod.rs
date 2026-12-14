@@ -28,7 +28,9 @@ pub(crate) use hirsel_code_admission::SlotContract;
 pub use hirsel_code_admission::{
     AdmissionError, AdmissionLimits, BackendSemantics, EngineTag, Limit, LimitContext, ObjectKey,
 };
-use hirsel_code_admission::{charge_rows, check_hash, check_recipe_hash, decode_rows};
+use hirsel_code_admission::{
+    charge_rows, check_hash, check_object, check_recipe_hash, decode_rows,
+};
 pub(crate) use types::BodySource;
 mod verdict;
 pub(crate) use verdict::{
@@ -491,7 +493,33 @@ pub(crate) fn read_stored_object(
     read_verified(open_object(store, kind, object.hash)?, kind, object, budget)
 }
 
+/// `hirsel_code_admission::verify_release` checks every loaded object's
+/// length and digest, so its loaders read with this and skip a second hash.
+fn read_stored_unverified(
+    store: &CodeStore,
+    kind: ObjectKind,
+    object: &ObjectRef,
+    budget: &Debit<'_>,
+) -> Result<Vec<u8>, AdmissionError> {
+    read_unverified(open_object(store, kind, object.hash)?, kind, object, budget)
+}
+
 fn read_verified(
+    file: Object,
+    kind: ObjectKind,
+    object: &ObjectRef,
+    budget: &Debit<'_>,
+) -> Result<Vec<u8>, AdmissionError> {
+    let bytes = read_unverified(file, kind, object, budget)?;
+    if kind == ObjectKind::Recipe {
+        check_recipe_hash(&bytes, object.hash)?;
+    } else {
+        check_hash(kind.hash(&bytes), object.hash)?;
+    }
+    Ok(bytes)
+}
+
+fn read_unverified(
     mut file: Object,
     kind: ObjectKind,
     object: &ObjectRef,
@@ -539,11 +567,6 @@ fn read_verified(
     }
     if file.read(&mut [0; 1]).map_err(AdmissionError::Io)? != 0 {
         return Err(AdmissionError::Hash(object.hash));
-    }
-    if kind == ObjectKind::Recipe {
-        check_recipe_hash(&bytes, object.hash)?;
-    } else {
-        check_hash(kind.hash(&bytes), object.hash)?;
     }
     budget.check().map_err(|e| {
         AdmissionError::from(e).with_limit_context(None, Some(kind), Some(object.hash))
