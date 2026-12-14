@@ -100,6 +100,9 @@ with subprocess.Popen([cli, "dev", ".", "--platform-host", host, "--json"], env=
 
     Thread(target=read, daemon=True).start()
 
+    # A fresh cache builds the installed std natively on about one core (over
+    # 300 s), so a build gets its own bound and the guest's answer starts its
+    # 300 s once the build ends.
     def answer(expected):
         from queue import Empty
         path = root / "hostplace/web/answer"
@@ -112,8 +115,10 @@ with subprocess.Popen([cli, "dev", ".", "--platform-host", host, "--json"], env=
             except Empty:
                 continue
             assert event is not None, process.poll()
-            payload = event["payload"]
-            assert payload.get("state") not in ("Failed", "RestartFailed"), event
+            state = event["payload"].get("state")
+            assert state not in ("Failed", "RestartFailed"), event
+            if state is not None:
+                deadline = monotonic() + (1800 if state == "Building" else 300)
         raise AssertionError(f"dev guest failed to produce {expected}")
 
     try:
